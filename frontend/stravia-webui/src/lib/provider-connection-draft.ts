@@ -157,6 +157,14 @@ function preservedOptions(target: ProviderConnectionDraftTarget): Record<string,
   return target.kind === 'edit' ? (target.provider.vendor_options ?? {}) : {}
 }
 
+// Antigravity 的 ACP 推理选项不参与 OAuth；未确认用途的字段继续使授权失效。
+const antigravityAcpPromptKeys: Record<string, true> = {
+  acp_workspace_dir: true,
+  acp_app_data_dir: true,
+  acp_append_prompt: true,
+  acp_system_prompt_ack: true,
+}
+
 /**
  * Provider 连接草稿的编排状态机：草稿有效性、preview 代际与失效、
  * 提交互斥与 preview → write → bind 时序、OAuth session 协调与手动提交、
@@ -258,16 +266,32 @@ export class ProviderConnectionDraftController {
   }
 
   /**
-   * 连接配置变化（base_url / protocol / options / credentials）：preview 作废，
-   * OAuth session 一并取消 —— 包括尚未返回的 init（cancel 由子组件代际守卫覆盖在途结果）。
+   * 连接配置变化始终使 preview 作废。只有明确属于推理配置的字段改动才保留 OAuth；
+   * 不传字段键（例如修改 Base URL 或协议）时，一并取消会话及尚未返回的 init。
    */
-  configurationChanged(): void {
+  configurationChanged(fieldKeys?: readonly string[]): void {
     if (this.#disposed) return
     this.#invalidate()
-    this.#oauthSessionId = undefined
-    this.#oauthReady = false
-    void this.#deps.oauth.cancel()
+    if (!this.#isAcpPromptChange(fieldKeys)) {
+      this.#oauthSessionId = undefined
+      this.#oauthReady = false
+      void this.#deps.oauth.cancel()
+    }
     this.#deps.onSnapshot?.(this.snapshot)
+  }
+
+  #isAcpPromptChange(fieldKeys: readonly string[] | undefined): boolean {
+    if (!fieldKeys?.length) return false
+    const target = this.#deps.target()
+    return (
+      target?.descriptor.provider_id === 'antigravity' &&
+      target.channel.id === 'oauth' &&
+      fieldKeys.every(
+        (key) =>
+          Object.hasOwn(antigravityAcpPromptKeys, key) &&
+          target.descriptor.config_fields.some((field) => field.key === key && !field.secret),
+      )
+    )
   }
 
   /** 代理切换：preview 失效；ready session 不能换代理直接丢弃，其余交给子组件 updateProxy。 */

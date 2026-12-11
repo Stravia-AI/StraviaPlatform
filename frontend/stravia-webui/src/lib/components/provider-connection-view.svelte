@@ -211,9 +211,9 @@ function nameChanged(): void {
   draft.nameChanged()
 }
 
-function configurationChanged(): void {
+function configurationChanged(fieldKeys?: readonly string[]): void {
   invalidateConnectionCheck()
-  draft.configurationChanged()
+  draft.configurationChanged(fieldKeys)
 }
 
 function proxyModeChanged(next: string): void {
@@ -303,7 +303,7 @@ async function testConnection(): Promise<void> {
               required={!supportsConfigValidation}
               disabled={busy}
               aria-invalid={baseUrlIssues.length > 0 || undefined}
-              oninput={configurationChanged} />
+              oninput={() => configurationChanged()} />
             {#each baseUrlIssues as issue, index (`${issue.field}:${issue.code}:${index}`)}
               <Field.Error>{resolvePluginText(issue.message, localeState.current)}</Field.Error>
             {/each}

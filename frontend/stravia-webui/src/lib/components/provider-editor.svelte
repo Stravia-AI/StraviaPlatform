@@ -441,7 +441,7 @@ function saveProvider(): void {
               idPrefix={`new-provider-${selectedOption.key}`}
               vendorName={selectedOption.metadata.display_name}
               disabled={draft.submitting}
-              onChanged={() => draft.configurationChanged()} />
+              onChanged={draft.configurationChanged} />
           </Field.Group>
 
           {#if oauthProvider}

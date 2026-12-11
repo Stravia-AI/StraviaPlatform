@@ -40,7 +40,8 @@ export interface ProviderConfigGroupGeneratorDeps {
   getLocale: () => Locale
   getValues: () => Record<string, unknown>
   getGroupFields: (groupId: string) => readonly VendorConfigField[] | undefined
-  applyValues: (nextValues: Record<string, unknown>) => void
+  /** 应用合并后的草稿，并通知调用方本次回填了哪些字段。 */
+  applyValues: (nextValues: Record<string, unknown>, appliedKeys: readonly string[]) => void
   onSuccess?: (groupId: string, appliedKeys: string[], fallbackApplied: boolean) => void
   onSetupError?: (groupId: string) => void
   onSnapshot?: (snapshot: ProviderConfigGroupGeneratorSnapshot) => void
@@ -194,7 +195,7 @@ export class ProviderConfigGroupGeneratorController {
 
       this.#generatingGroups.delete(groupId)
       this.#errors.delete(groupId)
-      this.#deps.applyValues(merged.values)
+      this.#deps.applyValues(merged.values, merged.appliedKeys)
       this.#emit()
       this.#deps.onSuccess?.(groupId, merged.appliedKeys, Boolean(result.fallback_applied))
       return 'applied'

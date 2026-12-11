@@ -1245,6 +1245,142 @@ test('Provider draft keeps partial save failure visible and blocks navigation du
   }
 })
 
+for (const mode of ['create', 'reconnect'] as const) {
+  test(`Antigravity ACP generation retains OAuth through ${mode} and save`, async ({ page }) => {
+    const baseUrl = 'https://antigravity.fixture.invalid'
+    const sessionId = 'antigravity-oauth-session'
+    const fields = [
+      ['acp_workspace_dir', 'Workspace directory', '/work/fixture'],
+      ['acp_app_data_dir', 'Application data directory', '/data/fixture'],
+      ['acp_append_prompt', 'Append instructions', 'Read the current workspace before editing.'],
+      ['acp_system_prompt_ack', 'Acknowledgment', 'Understood.'],
+    ] as const
+    const generated = Object.fromEntries(fields.map(([key, , value]) => [key, value]))
+    const descriptor = {
+      provider_id: 'antigravity',
+      catalog_id: null,
+      display_name: 'Antigravity',
+      description: null,
+      plugin: { id: 'antigravity', name: 'Antigravity' },
+      channels: [
+        {
+          id: 'oauth',
+          name: { 'en-US': 'Antigravity OAuth' },
+          description: { 'en-US': 'OAuth account' },
+          auth: { flow: 'authorization_code' },
+          protocol: 'google-gemini',
+          default_base_url: baseUrl,
+          capabilities: ['infer', 'auth_oauth', 'config_validation'],
+          model_capabilities: [],
+        },
+      ],
+      capabilities: ['infer', 'auth_oauth', 'config_validation'],
+      config_fields: fields.map(([key, label]) => ({
+        key,
+        label: { 'en-US': label },
+        kind: { type: 'string', multiline: key === 'acp_append_prompt' },
+        group: 'acp_prompt',
+        required: false,
+        secret: false,
+      })),
+      config_groups: [
+        {
+          id: 'acp_prompt',
+          label: { 'en-US': 'ACP system prompt configuration' },
+          generator: { label: { 'en-US': 'Generate unique config' } },
+        },
+      ],
+      network: { base_url_field: null, extra_origins: [], field_origins: [] },
+      data_compat: { config_fields_format: 1, private_state_format: 1, credentials_format: 1, model_metadata_format: 1 },
+    } satisfies ProviderMetadata
+    const provider = {
+      id: 'antigravity-provider',
+      name: 'Antigravity',
+      vendor: 'antigravity',
+      channel: 'oauth',
+      protocol: 'google-gemini',
+      base_url: baseUrl,
+      proxy_mode: 'none',
+      vendor_options: {},
+      configured_credential_fields: [],
+      is_enabled: true,
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+    }
+    let saved = provider
+    let createInput: unknown
+    let updateInput: unknown
+    let bindInput: unknown
+    let cancelled = false
+    await page.route('**/api/v1/vendors*', (route) => route.fulfill({ json: { data: [descriptor] } }))
+    await page.route('**/api/v1/platform-llm', (route) => route.fulfill({ json: { data: { status: 'available' } } }))
+    await page.route('**/api/v1/platform-llm/provider-config-group', (route) =>
+      route.fulfill({ json: { data: { values: generated } } }),
+    )
+    await page.route('**/api/v1/oauth/sessions/init', (route) =>
+      route.fulfill({
+        json: {
+          data: { session_id: sessionId, vendor_id: 'antigravity', channel: 'oauth', flow: 'authorization_code' },
+        },
+      }),
+    )
+    await page.route(`**/api/v1/oauth/sessions/${sessionId}/status`, (route) =>
+      route.fulfill({ json: { data: { status: 'ready', expires_in: 600 } } }),
+    )
+    await page.route(`**/api/v1/oauth/sessions/${sessionId}/cancel`, (route) => {
+      cancelled = true
+      return route.fulfill({ json: { data: null } })
+    })
+    await page.route('**/api/v1/providers/oauth', (route) => {
+      createInput = route.request().postDataJSON()
+      return route.fulfill({ json: { data: provider } })
+    })
+    await page.route('**/api/v1/providers', (route) =>
+      route.fulfill({ json: { data: mode === 'reconnect' || createInput ? [saved] : [] } }),
+    )
+    await page.route(`**/api/v1/providers/${provider.id}`, (route) => {
+      if (route.request().method() === 'PUT') {
+        updateInput = route.request().postDataJSON()
+        saved = { ...saved, ...route.request().postDataJSON() }
+      }
+      return route.fulfill({ json: { data: saved } })
+    })
+    await page.route(`**/api/v1/providers/${provider.id}/oauth/bind`, (route) => {
+      bindInput = route.request().postDataJSON()
+      return route.fulfill({ json: { data: saved } })
+    })
+
+    if (mode === 'create') {
+      await page.goto('/providers')
+      await page.getByRole('button', { name: /Add (your first )?provider/ }).click()
+      await page.getByRole('button', { name: /Antigravity.*OAuth account/ }).click()
+    } else {
+      await page.goto(`/providers/${provider.id}?view=connection`)
+    }
+    const authorized = page.getByText('Authorization complete', { exact: true })
+    await page.getByRole('button', { name: 'Get sign-in link', exact: true }).click()
+    await expect(authorized).toBeVisible()
+    await page.getByRole('button', { name: 'Generate unique config', exact: true }).click()
+    for (const [, label, value] of fields) await expect(page.getByLabel(label, { exact: true })).toHaveValue(value)
+    await expect(authorized).toBeVisible()
+    await page.getByLabel('Acknowledgment', { exact: true }).fill('Confirmed.')
+    await expect(authorized).toBeVisible()
+
+    const options = { ...generated, acp_system_prompt_ack: 'Confirmed.' }
+    if (mode === 'create') {
+      await page.getByRole('button', { name: 'Connect', exact: true }).click()
+      await expect.poll(() => createInput).toMatchObject({ session_id: sessionId, input: { vendor_options: options } })
+      await expect(page).toHaveURL(`/providers/${provider.id}?view=connection`)
+    } else {
+      await page.getByRole('button', { name: 'Save connection', exact: true }).click()
+      await expect.poll(() => updateInput).toMatchObject({ vendor_options: options })
+      await expect.poll(() => bindInput).toEqual({ session_id: sessionId })
+      await expect(page.locator('[data-sonner-toast]').getByText('Connection settings saved')).toBeVisible()
+    }
+    expect(cancelled).toBe(false)
+  })
+}
+
 test('Provider Model specifications preserve direction, precision, and unknown states without per-row requests', async ({
   page,
 }) => {

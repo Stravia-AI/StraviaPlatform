@@ -73,7 +73,8 @@ export class ProviderConnectionDraft {
   submit = (): Promise<ProviderConnectionSubmitOutcome> => this.#controller.submit()
   dispose = (): void => this.#controller.dispose()
   nameChanged = (): void => this.#controller.nameChanged()
-  configurationChanged = (): void => this.#controller.configurationChanged()
+  /** 无字段键时按可能影响 OAuth 的连接变更处理。 */
+  configurationChanged = (fieldKeys?: readonly string[]): void => this.#controller.configurationChanged(fieldKeys)
   proxyModeChanged = (): void => this.#controller.proxyModeChanged()
   oauthStateChanged = (sessionId: string | undefined, ready: boolean): void =>
     this.#controller.oauthStateChanged(sessionId, ready)
