@@ -1,10 +1,11 @@
 //! 凭据保护的运行策略：总开关、被禁用的内置规则，以及由此得出「哪些已记住的凭据仍参与出站替换」。
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use super::custom::ID_PREFIX;
 use super::store::{Mapping, expiry_cutoff};
+use stravia_runtime_contract::Principal;
 use stravia_runtime_contract::redaction::RedactionError;
 
 /// 保存被禁用内置规则 ID 的设置键，值为 JSON 字符串数组；缺省表示全部启用。
@@ -28,6 +29,10 @@ pub struct RedactionPolicy {
     pub disabled_rules: Arc<BTreeSet<String>>,
     /// 映射的保留时长 N（`log_retention_days`）：规则超过它没有再检出的映射停止出站替换。
     pub retention: Duration,
+    /// 归属项目；`None` 表示仅使用全局自定义规则，`Some(id)` 表示叠加该项目的内部自定义规则。
+    pub project_id: Option<String>,
+    /// 项目级对全局自定义规则的逐条启停覆写（key 为全局自定义规则 ID）。
+    pub global_custom_rule_overrides: Arc<BTreeMap<String, bool>>,
 }
 
 impl RedactionPolicy {
@@ -58,6 +63,20 @@ pub fn encode_disabled_rules(rules: &BTreeSet<String>) -> String {
 #[async_trait::async_trait]
 pub trait RuleScopeSource: Send + Sync {
     async fn rule_scope(&self) -> Result<RuleScope, RedactionError>;
+
+    async fn rule_scope_for_principal(
+        &self,
+        _principal: &Principal,
+    ) -> Result<RuleScope, RedactionError> {
+        self.rule_scope().await
+    }
+
+    async fn rule_scope_for_project(
+        &self,
+        _project_id: &str,
+    ) -> Result<RuleScope, RedactionError> {
+        self.rule_scope().await
+    }
 }
 
 /// 某一时刻哪些映射仍参与出站替换与管理端遮罩。

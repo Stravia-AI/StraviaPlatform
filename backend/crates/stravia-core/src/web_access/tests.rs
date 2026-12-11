@@ -268,20 +268,12 @@ async fn configured_adapters_observe_proxy_snapshot_empty_success_and_failover()
     .expect("gateway");
     let admin = gateway.admin();
     let key = admin
-        .create_api_key(crate::db::models::CreateApiKey {
-            key: None,
-            name: "Web key".into(),
-            rpm_limit: None,
-            expires_at: None,
-            mcp_access_enabled: false,
-            transparent_injection_enabled: true,
-            transparent_injections: crate::db::models::TransparentInjectionSet::from_items([
-                crate::db::models::TransparentInjection::WebSearch,
-            ]),
-            allow_all_models: None,
-            model_ids: vec![],
-            spend_limit: None,
-        })
+        .create_api_key(crate::db::models::CreateApiKey { project_id: None,
+        key: None,
+        name: "Web key".into(),
+        rpm_limit: None,
+        expires_at: None,
+        transparent_injection_enabled: true, spend_limit: None, })
         .await
         .expect("API key");
     admin
@@ -614,20 +606,12 @@ async fn unavailable_factory_skips_offline_provider_while_retaining_available_so
         .unwrap();
     let key = gateway
         .admin()
-        .create_api_key(crate::db::models::CreateApiKey {
-            key: None,
-            name: "Web key".into(),
-            rpm_limit: None,
-            expires_at: None,
-            mcp_access_enabled: false,
-            transparent_injection_enabled: true,
-            transparent_injections: crate::db::models::TransparentInjectionSet::from_items([
-                crate::db::models::TransparentInjection::WebSearch,
-            ]),
-            allow_all_models: None,
-            model_ids: vec![],
-            spend_limit: None,
-        })
+        .create_api_key(crate::db::models::CreateApiKey { project_id: None,
+        key: None,
+        name: "Web key".into(),
+        rpm_limit: None,
+        expires_at: None,
+        transparent_injection_enabled: true, spend_limit: None, })
         .await
         .unwrap();
     assert_eq!(
@@ -705,20 +689,12 @@ async fn legacy_switch_does_not_block_snapshots_and_source_changes_preserve_acti
         .expect("legacy disabled setting");
     let admin = gateway.admin();
     let key = admin
-        .create_api_key(crate::db::models::CreateApiKey {
-            key: None,
-            name: "Web key".into(),
-            rpm_limit: None,
-            expires_at: None,
-            mcp_access_enabled: false,
-            transparent_injection_enabled: true,
-            transparent_injections: crate::db::models::TransparentInjectionSet::from_items([
-                crate::db::models::TransparentInjection::WebSearch,
-            ]),
-            allow_all_models: None,
-            model_ids: vec![],
-            spend_limit: None,
-        })
+        .create_api_key(crate::db::models::CreateApiKey { project_id: None,
+        key: None,
+        name: "Web key".into(),
+        rpm_limit: None,
+        expires_at: None,
+        transparent_injection_enabled: true, spend_limit: None, })
         .await
         .expect("API key");
     let provider = admin
@@ -898,20 +874,12 @@ async fn configured_fetch_retries_only_failed_urls_on_secondary_provider() {
     .expect("gateway");
     let admin = gateway.admin();
     let key = admin
-        .create_api_key(crate::db::models::CreateApiKey {
-            key: None,
-            name: "Web key".into(),
-            rpm_limit: None,
-            expires_at: None,
-            mcp_access_enabled: false,
-            transparent_injection_enabled: true,
-            transparent_injections: crate::db::models::TransparentInjectionSet::from_items([
-                crate::db::models::TransparentInjection::WebSearch,
-            ]),
-            allow_all_models: None,
-            model_ids: vec![],
-            spend_limit: None,
-        })
+        .create_api_key(crate::db::models::CreateApiKey { project_id: None,
+        key: None,
+        name: "Web key".into(),
+        rpm_limit: None,
+        expires_at: None,
+        transparent_injection_enabled: true, spend_limit: None, })
         .await
         .expect("API key");
     let primary = admin

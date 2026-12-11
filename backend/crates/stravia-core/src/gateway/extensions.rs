@@ -55,6 +55,9 @@ pub(super) async fn configure_gateway_extensions(
     .with_tool_authorizer(Arc::new(GatewayAgentToolAuthorizer {
         storage: Arc::clone(&gateway.storage),
     }))
+    .with_definition_config_resolver(Arc::new(
+        crate::project_features::GatewayAgentDefinitionConfigResolver(gateway.background_clone()),
+    ))
     .with_artifact_store(gateway.artifact_store.clone())
     .with_run_lifecycles(vec![Arc::new(WebAccessAgentRunLifecycle {
         service: gateway.web_access(),
@@ -130,10 +133,8 @@ pub(super) async fn configure_gateway_extensions(
         )));
     }
     let search_runner = stravia_web_search::WebSearchRunner::new(
-        Arc::new(stravia_web_search::SettingsWebSearchConfigStore::new(
-            Arc::new(web_search::host::SearchSettings(Arc::clone(
-                &gateway.storage,
-            ))),
+        Arc::new(web_search::host::ProjectWebSearchConfigStore(
+            gateway.background_clone(),
         )),
         Arc::clone(&gateway.turn_chains),
         Arc::new(stravia_web_search::ExternalSearchBackend::new(Arc::new(

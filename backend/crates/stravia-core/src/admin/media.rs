@@ -66,19 +66,21 @@ impl MediaAdminHost for AdminHost {
     }
 }
 impl AdminService {
+    pub(crate) fn media_admin(&self) -> MediaAdmin {
+        MediaAdmin::new(Arc::new(AdminHost(self.clone())))
+    }
+
     pub async fn get_media_understanding_config(
         &self,
     ) -> Result<MediaUnderstandingConfigView, MediaUnderstandingConfigError> {
-        MediaAdmin::new(Arc::new(AdminHost(self.clone())))
-            .get_media_understanding_config()
-            .await
+        self.media_admin().get_media_understanding_config().await
     }
     pub async fn update_media_understanding_config(
         &self,
         kind: MediaKind,
         update: MediaUnderstandingConfigUpdate,
     ) -> Result<MediaUnderstandingConfigView, MediaUnderstandingConfigError> {
-        MediaAdmin::new(Arc::new(AdminHost(self.clone())))
+        self.media_admin()
             .update_media_understanding_config(kind, update)
             .await
     }

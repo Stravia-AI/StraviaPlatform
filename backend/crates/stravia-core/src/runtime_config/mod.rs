@@ -90,6 +90,7 @@ struct Values {
     account_held_providers: Option<HashSet<String>>,
     auth_by_token_hash: HashMap<[u8; 32], ApiKeyAccessRecord>,
     auth_by_id: HashMap<String, ApiKeyAccessRecord>,
+    projects_by_id: HashMap<String, ProjectAccessRecord>,
     bound_models: HashMap<String, Arc<Vec<String>>>,
 }
 
@@ -127,6 +128,7 @@ impl Values {
         if domains.contains(Domain::Auth) {
             self.auth_by_token_hash.clear();
             self.auth_by_id.clear();
+            self.projects_by_id.clear();
             self.bound_models.clear();
         }
     }
@@ -323,6 +325,9 @@ impl Storage for RuntimeConfig {
     }
     fn money(&self) -> &dyn crate::storage::traits::MoneyStore {
         self
+    }
+    fn projects(&self) -> Option<&dyn ProjectStore> {
+        self.source.projects().map(|_| self as &dyn ProjectStore)
     }
     fn api_keys(&self) -> Option<&dyn ApiKeyStore> {
         self.source.api_keys().map(|_| self as &dyn ApiKeyStore)

@@ -19,7 +19,19 @@ import type { UpdateChannel, UpdateReleaseNotes, UpdateStatus } from '#lib/produ
 import type {
   ApiKey,
   ApiKeySpend,
+  AudioUnderstandingOverride,
   CapabilitiesResponse,
+  CreateProject,
+  EffectiveProjectConfigView,
+  FeatureOverride,
+  HistoryRecallConfig,
+  HistoryRecallProjectOverride,
+  ImageUnderstandingOverride,
+  MediaGenerationCapabilityConfig,
+  Project,
+  ReversibleRedactionProjectOverride,
+  UpdateProject,
+  WebSearchOverride,
   ConversationTitleInput,
   ConversationTitleResult,
   CustomCurrency,
@@ -51,6 +63,7 @@ import type {
   ModelChangeRecord,
   CanonicalModelList,
   ApiKeyStats,
+  ProjectStats,
   CreateApiKey,
   BindRouteInput,
   CreateRoute,
@@ -297,6 +310,7 @@ function statsPath(
     provider_ids: filter && 'provider_ids' in filter ? filter.provider_ids.join(',') : undefined,
     api_key_ids: filter && 'api_key_ids' in filter ? filter.api_key_ids.join(',') : undefined,
     worker_ids: filter && 'worker_ids' in filter ? filter.worker_ids.join(',') : undefined,
+    project_ids: filter && 'project_ids' in filter ? filter.project_ids.join(',') : undefined,
   }
   return `${path}${queryString({ ...window, bucket, ...ids, ...extra })}`
 }
@@ -785,8 +799,103 @@ export const admin = {
         ),
     },
   },
+  projects: {
+    list: () => request<Project[]>('GET', '/projects'),
+    get: (id: string) => request<Project>('GET', `/projects/${encodeURIComponent(id)}`),
+    create: (input: CreateProject) => request<Project>('POST', '/projects', input),
+    update: (id: string, input: UpdateProject) =>
+      request<Project>('PUT', `/projects/${encodeURIComponent(id)}`, input),
+    delete: (id: string) => request<void>('DELETE', `/projects/${encodeURIComponent(id)}`),
+    resetSpend: (id: string) =>
+      request<ApiKeySpend>('POST', `/projects/${encodeURIComponent(id)}/spend/reset`),
+    effectiveConfig: (id: string) =>
+      request<EffectiveProjectConfigView>('GET', `/projects/${encodeURIComponent(id)}/effective-config`),
+    features: {
+      updateWebSearch: (id: string, input: FeatureOverride<WebSearchOverride>) =>
+        request<EffectiveProjectConfigView>(
+          'PUT',
+          `/projects/${encodeURIComponent(id)}/features/web-search`,
+          input,
+        ),
+      updateMediaUnderstandingImage: (id: string, input: FeatureOverride<ImageUnderstandingOverride>) =>
+        request<EffectiveProjectConfigView>(
+          'PUT',
+          `/projects/${encodeURIComponent(id)}/features/media-understanding/image`,
+          input,
+        ),
+      updateMediaUnderstandingAudio: (id: string, input: FeatureOverride<AudioUnderstandingOverride>) =>
+        request<EffectiveProjectConfigView>(
+          'PUT',
+          `/projects/${encodeURIComponent(id)}/features/media-understanding/audio`,
+          input,
+        ),
+      updateMediaGenerationImage: (id: string, input: FeatureOverride<MediaGenerationCapabilityConfig>) =>
+        request<EffectiveProjectConfigView>(
+          'PUT',
+          `/projects/${encodeURIComponent(id)}/features/media-generation/image`,
+          input,
+        ),
+      updateMediaGenerationSpeech: (id: string, input: FeatureOverride<MediaGenerationCapabilityConfig>) =>
+        request<EffectiveProjectConfigView>(
+          'PUT',
+          `/projects/${encodeURIComponent(id)}/features/media-generation/speech`,
+          input,
+        ),
+      updateHistoryRecall: (id: string, input: FeatureOverride<HistoryRecallProjectOverride>) =>
+        request<EffectiveProjectConfigView>(
+          'PUT',
+          `/projects/${encodeURIComponent(id)}/features/history-recall`,
+          input,
+        ),
+      updateReversibleRedaction: (id: string, input: FeatureOverride<ReversibleRedactionProjectOverride>) =>
+        request<EffectiveProjectConfigView>(
+          'PUT',
+          `/projects/${encodeURIComponent(id)}/features/reversible-redaction`,
+          input,
+        ),
+    },
+    redaction: {
+      customRules: {
+        list: (projectId: string) =>
+          request<CustomCredentialRule[]>(
+            'GET',
+            `/projects/${encodeURIComponent(projectId)}/redaction/custom-rules`,
+          ),
+        create: (projectId: string, input: CustomCredentialRuleInput) =>
+          request<CustomCredentialRule>(
+            'POST',
+            `/projects/${encodeURIComponent(projectId)}/redaction/custom-rules`,
+            input,
+          ),
+        update: (projectId: string, ruleId: string, input: CustomCredentialRuleInput) =>
+          request<CustomCredentialRule>(
+            'PUT',
+            `/projects/${encodeURIComponent(projectId)}/redaction/custom-rules/${encodeURIComponent(ruleId)}`,
+            input,
+          ),
+        delete: (projectId: string, ruleId: string) =>
+          request<void>(
+            'DELETE',
+            `/projects/${encodeURIComponent(projectId)}/redaction/custom-rules/${encodeURIComponent(ruleId)}`,
+          ),
+      },
+      test: (projectId: string, text: string) =>
+        request<{ matches: CredentialMatch[] }>(
+          'POST',
+          `/projects/${encodeURIComponent(projectId)}/redaction/test`,
+          { text },
+        ),
+    },
+  },
+  historyRecall: {
+    getConfig: () => request<HistoryRecallConfig>('GET', '/history-recall/config'),
+    updateConfig: (input: HistoryRecallConfig) =>
+      request<HistoryRecallConfig>('PUT', '/history-recall/config', input),
+  },
   apiKeys: {
     list: () => request<ApiKey[]>('GET', '/api-keys'),
+    listByProject: (projectId: string) =>
+      request<ApiKey[]>('GET', `/api-keys${queryString({ project_id: projectId })}`),
     create: (input: CreateApiKey) => request<ApiKey>('POST', '/api-keys', input),
     update: (id: string, input: UpdateApiKey) => request<ApiKey>('PUT', `/api-keys/${id}`, input),
     delete: (id: string) => request<void>('DELETE', `/api-keys/${id}`),
@@ -893,6 +1002,7 @@ export const admin = {
     providers: (window?: StatsWindow) => request<ProviderStats[]>('GET', statsPath('/stats/providers', window)),
     workers: (window?: StatsWindow) => request<WorkerStats[]>('GET', statsPath('/stats/workers', window)),
     apiKeys: (window?: StatsWindow) => request<ApiKeyStats[]>('GET', statsPath('/stats/api-keys', window)),
+    projects: (window?: StatsWindow) => request<ProjectStats[]>('GET', statsPath('/stats/projects', window)),
   },
   allowances: {
     list: () => request<ProviderAllowanceTarget[]>('GET', '/provider-allowances'),

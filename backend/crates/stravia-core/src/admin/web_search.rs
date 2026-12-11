@@ -6,7 +6,7 @@ use stravia_web_search::{
 };
 
 impl AdminService {
-    fn search_admin(&self) -> SearchAdmin {
+    pub(crate) fn search_admin(&self) -> SearchAdmin {
         SearchAdmin::new(Arc::new(crate::web_search::host::SearchHost(
             self.gw.clone(),
         )))

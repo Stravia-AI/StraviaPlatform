@@ -11,7 +11,10 @@ export interface StatsWindow {
  * `api_key_ids` 具备完整请求级与上游尝试级指标；`provider_ids` / `worker_ids` 仅提供上游尝试级指标。
  */
 export type StatsFilter =
-  { provider_ids: readonly string[] } | { api_key_ids: readonly string[] } | { worker_ids: readonly string[] }
+  | { provider_ids: readonly string[] }
+  | { api_key_ids: readonly string[] }
+  | { worker_ids: readonly string[] }
+  | { project_ids: readonly string[] }
 
 export interface PhysicalMetricsTotals {
   image_count?: number
@@ -168,6 +171,28 @@ export interface ApiKeyStats {
   api_key_id: string
   api_key_name: string
   request_count: number
+  total_input_tokens: number | null
+  total_output_tokens: number | null
+  cache_read_tokens: number | null
+  cache_write_tokens: number | null
+  reasoning_tokens: number | null
+  last_used_at: number
+  currency: DisplayCurrency
+  cost: MoneyAmount
+  billing: MoneyAmount
+}
+
+export interface ProjectStats {
+  deleted: boolean
+  project_id: string
+  project_name: string
+  request_count: number
+  terminal_request_count: number
+  failed_request_count: number
+  recovered_request_count: number
+  recovery_known_request_count: number
+  upstream_request_count: number
+  upstream_error_count: number
   total_input_tokens: number | null
   total_output_tokens: number | null
   cache_read_tokens: number | null

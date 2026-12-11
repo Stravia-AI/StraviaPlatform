@@ -4,7 +4,9 @@ use rust_decimal::Decimal;
 use super::*;
 use crate::pricing::{Amount, CostBasis, CustomCurrency};
 use crate::storage::money;
-use crate::storage::traits::{ApiKeySpend, MoneyStore, NewProviderCostPlan, ProviderCostPlan};
+use crate::storage::traits::{
+    ApiKeySpend, MoneyStore, NewProviderCostPlan, ProjectSpend, ProviderCostPlan,
+};
 
 type PlanRow = (
     String,
@@ -99,6 +101,20 @@ impl MoneyStore for SqliteStorage {
                     let converted = crate::pricing::display_nanos(0, nanos, Some(&currency))
                         .context("spend limit exceeds the supported range")?;
                     sqlx::query("UPDATE api_keys SET spend_limit_nanos = ? WHERE id = ?")
+                        .bind(converted)
+                        .bind(id)
+                        .execute(&mut *tx)
+                        .await?;
+                }
+                let project_limits: Vec<(String, i64)> = sqlx::query_as(
+                    "SELECT id, spend_limit_nanos FROM projects WHERE spend_limit_nanos IS NOT NULL",
+                )
+                .fetch_all(&mut *tx)
+                .await?;
+                for (id, nanos) in project_limits {
+                    let converted = crate::pricing::display_nanos(0, nanos, Some(&currency))
+                        .context("project spend limit exceeds the supported range")?;
+                    sqlx::query("UPDATE projects SET spend_limit_nanos = ? WHERE id = ?")
                         .bind(converted)
                         .bind(id)
                         .execute(&mut *tx)
@@ -268,6 +284,53 @@ impl MoneyStore for SqliteStorage {
         .await?;
         tx.commit().await?;
         Ok(ApiKeySpend {
+            spent_custom_nanos: 0,
+            spent_usd_unconverted_nanos: 0,
+            reset_at: Some(now),
+        })
+    }
+
+    async fn project_spend(&self, project_id: &str) -> anyhow::Result<ProjectSpend> {
+        let row: Option<(i64, i64, Option<String>)> = sqlx::query_as(
+            "SELECT spent_custom_nanos, spent_usd_unconverted_nanos, reset_at \
+             FROM project_spend WHERE project_id = ?",
+        )
+        .bind(project_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row
+            .map(
+                |(spent_custom_nanos, spent_usd_unconverted_nanos, reset_at)| ProjectSpend {
+                    spent_custom_nanos,
+                    spent_usd_unconverted_nanos,
+                    reset_at,
+                },
+            )
+            .unwrap_or_default())
+    }
+
+    async fn reset_project_spend(&self, project_id: &str) -> anyhow::Result<ProjectSpend> {
+        let now = Self::now_rfc3339();
+        let mut tx = self.pool.begin_write().await?;
+        let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?)")
+            .bind(project_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        anyhow::ensure!(exists, "project not found: {project_id}");
+        sqlx::query(
+            "INSERT INTO project_spend (project_id, spent_custom_nanos, \
+             spent_usd_unconverted_nanos, reset_at, updated_at) VALUES (?, 0, 0, ?, ?) \
+             ON CONFLICT(project_id) DO UPDATE SET spent_custom_nanos = 0, \
+             spent_usd_unconverted_nanos = 0, reset_at = excluded.reset_at, \
+             updated_at = excluded.updated_at",
+        )
+        .bind(project_id)
+        .bind(&now)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(ProjectSpend {
             spent_custom_nanos: 0,
             spent_usd_unconverted_nanos: 0,
             reset_at: Some(now),

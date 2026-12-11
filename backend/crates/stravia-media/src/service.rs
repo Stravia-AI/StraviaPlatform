@@ -69,6 +69,20 @@ impl MediaUnderstandingService {
             .map(|(model_id, _)| model_id)
     }
 
+    pub async fn model_id_for_principal(
+        &self,
+        principal: &Principal,
+        kind: MediaKind,
+    ) -> Option<String> {
+        self.runner
+            .definition_model_with_thinking_level_for_principal(
+                principal,
+                &AgentDefinitionId::new(kind.definition_id()),
+            )
+            .await
+            .map(|(model_id, _)| model_id)
+    }
+
     /// 判定本次调用属于哪种理解模态：新 Artifact 的 MIME 决定模态，且不能混用；
     /// 仅续接时沿用父 Turn 的 Definition。
     pub async fn resolve_kind(
@@ -232,7 +246,7 @@ impl MediaUnderstandingService {
                     "Audio preprocessing completed"
                 );
                 let audio_cfg = if let Some(bridge) = self.stt_bridge.as_ref() {
-                    bridge.audio_config().await?
+                    bridge.audio_config_for_principal(&principal).await?
                 } else {
                     crate::host::SttBridgeAudioConfig::default()
                 };

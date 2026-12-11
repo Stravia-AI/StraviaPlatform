@@ -39,6 +39,7 @@ static SUPPORTED_PROTOCOL_VERSIONS: [ProtocolVersion; 3] = [
 #[derive(Clone)]
 struct AuthenticatedApiKey {
     id: String,
+    project_id: String,
 }
 
 #[derive(Clone)]
@@ -297,6 +298,7 @@ impl ServerHandler for StraviaMcpServer {
     async fn listen(&self, context: SubscriptionContext) -> Result<(), McpError> {
         let (initial_ctx, scope) = mcp_context_and_scope(context.request_context())?;
         let api_key_id = initial_ctx.api_key_id;
+        let project_id = initial_ctx.project_id;
         let sink = context.sink().clone();
         let mut interval = tokio::time::interval(SUBSCRIPTION_POLL_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -308,7 +310,7 @@ impl ServerHandler for StraviaMcpServer {
                 _ = interval.tick() => {
                     // Availability caches are request-scoped. A subscription poll is a new
                     // observation and must see permission, catalog, or provider changes made meanwhile.
-                    let mcp_context = McpContext::new(api_key_id.clone());
+                    let mcp_context = McpContext::new(api_key_id.clone()).with_project_id(project_id.clone());
                     let visible = tokio::time::timeout(
                         SUBSCRIPTION_POLL_INTERVAL,
                         self.gateway.mcp_catalog_provider.list_visible_tools(
@@ -359,7 +361,10 @@ fn mcp_context_and_scope(
         .get::<ResolvedScope>()
         .map(|resolved| resolved.0.clone())
         .unwrap_or_else(|| "unified".to_owned());
-    Ok((McpContext::new(principal.id.clone()), scope))
+    Ok((
+        McpContext::new(principal.id.clone()).with_project_id(principal.project_id.clone()),
+        scope,
+    ))
 }
 
 fn tool_definition(tool: &dyn McpTool) -> Tool {
@@ -453,7 +458,12 @@ async fn authenticate_request(
 
     if let Err(error) = gateway
         .mcp_catalog_provider
-        .authorize_endpoint(&gateway, authenticated.principal.api_key_id(), &scope)
+        .authorize_endpoint(
+            &gateway,
+            authenticated.principal.api_key_id(),
+            &authenticated.project_id,
+            &scope,
+        )
         .await
     {
         let op = gateway.start_platform_op(
@@ -502,6 +512,7 @@ async fn authenticate_request(
         .policy_resolver
         .resolve(&crate::policy::PolicyRequestContext::mcp(
             authenticated.principal.api_key_id(),
+            &authenticated.project_id,
         ))
         .await
     {
@@ -549,6 +560,7 @@ async fn authenticate_request(
         let is_tool_call = is_mcp_tool_call(&body);
         parts.extensions.insert(AuthenticatedApiKey {
             id: authenticated.principal.api_key_id().to_owned(),
+            project_id: authenticated.project_id.clone(),
         });
         parts.extensions.insert(ResolvedScope(scope));
         let request = Request::from_parts(parts, Body::from(body));
@@ -556,15 +568,20 @@ async fn authenticate_request(
         // never consumes an RPM window. Other MCP methods are not model calls.
         let admission = if is_tool_call {
             match gateway
-                .check_api_key_spend_limit(
+                .check_dual_spend_limits(
+                    &authenticated.project_id,
+                    authenticated.project_spend_limit_nanos,
                     authenticated.principal.api_key_id(),
                     effective_spend_limit_nanos,
                 )
                 .await
             {
-                Ok(()) => gateway
-                    .principal_admission
-                    .acquire(&authenticated.principal, effective_rpm_limit),
+                Ok(()) => gateway.acquire_dual_rpm(
+                    &authenticated.project_id,
+                    authenticated.project_rpm_limit,
+                    &authenticated.principal,
+                    effective_rpm_limit,
+                ),
                 Err(error) => Err(error),
             }
         } else {
@@ -575,7 +592,9 @@ async fn authenticate_request(
             Err(error) => {
                 let rejection_code = match &error {
                     GatewayError::ApiKeySpendLimitReached => Some("spend_limit"),
+                    GatewayError::ProjectSpendLimitReached => Some("project_spend_limit"),
                     GatewayError::PrincipalRpmExceeded { .. } => Some("rpm_limit"),
+                    GatewayError::ProjectRpmExceeded { .. } => Some("project_rpm_limit"),
                     _ => None,
                 };
                 let response = error.render(None);
@@ -584,6 +603,8 @@ async fn authenticate_request(
                         &gateway,
                         authenticated.principal.api_key_id(),
                         &authenticated.api_key_name,
+                        &authenticated.project_id,
+                        &authenticated.project_name,
                         request.method(),
                         request.uri().path(),
                         code,
@@ -597,6 +618,7 @@ async fn authenticate_request(
 
     parts.extensions.insert(AuthenticatedApiKey {
         id: authenticated.principal.api_key_id().to_owned(),
+        project_id: authenticated.project_id.clone(),
     });
     parts.extensions.insert(ResolvedScope(scope));
     next.run(Request::from_parts(parts, body)).await
@@ -604,10 +626,13 @@ async fn authenticate_request(
 
 /// MCP admission rejections take the same observation path as proxy ingress:
 /// one rejected row, with the stable reason code rather than the wire code.
+#[allow(clippy::too_many_arguments)]
 fn record_admission_rejection(
     gateway: &Gateway,
     api_key_id: &str,
     api_key_name: &str,
+    project_id: &str,
+    project_name: &str,
     method: &Method,
     path: &str,
     code: &str,
@@ -622,6 +647,7 @@ fn record_admission_rejection(
         protocol: "mcp".into(),
     });
     observer.set_authenticated_source(api_key_id, api_key_name);
+    observer.set_authenticated_project(project_id, project_name);
     let failure = response
         .extensions()
         .get::<crate::interaction_observation::FailureDiagnostic>()

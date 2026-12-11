@@ -43,12 +43,6 @@ CREATE TABLE agent_definition_revisions (
     UNIQUE (slug, version)
 );
 
-CREATE TABLE "api_key_models" (
-    api_key_id TEXT NOT NULL REFERENCES api_keys(id) ON DELETE CASCADE,
-    model_id   TEXT NOT NULL REFERENCES models(id) ON DELETE CASCADE,
-    PRIMARY KEY (api_key_id, model_id)
-);
-
 CREATE TABLE api_key_spend (
     api_key_id TEXT PRIMARY KEY REFERENCES api_keys(id) ON DELETE CASCADE,
     spent_custom_nanos INTEGER NOT NULL DEFAULT 0,
@@ -65,9 +59,8 @@ CREATE TABLE api_keys (
     expires_at TEXT,
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-, mcp_access_enabled INTEGER NOT NULL DEFAULT 0, transparent_injection_enabled INTEGER NOT NULL DEFAULT 0, rpm_limit INTEGER CHECK (rpm_limit IS NULL OR rpm_limit > 0), spend_limit_nanos INTEGER
-    CHECK (spend_limit_nanos IS NULL OR spend_limit_nanos > 0), transparent_injections TEXT NOT NULL DEFAULT '[]'
-    CHECK (json_valid(transparent_injections) AND json_type(transparent_injections) = 'array'), allow_all_models INTEGER NOT NULL DEFAULT 1);
+, transparent_injection_enabled INTEGER NOT NULL DEFAULT 0, rpm_limit INTEGER CHECK (rpm_limit IS NULL OR rpm_limit > 0), spend_limit_nanos INTEGER
+    CHECK (spend_limit_nanos IS NULL OR spend_limit_nanos > 0), project_id TEXT REFERENCES projects(id) ON DELETE RESTRICT);
 
 CREATE TABLE artifact_download_grants (
     token_hash TEXT PRIMARY KEY,
@@ -144,7 +137,7 @@ CREATE TABLE credential_custom_rules (
     spec        TEXT NOT NULL,
     created_at  INTEGER NOT NULL,
     updated_at  INTEGER NOT NULL
-);
+, project_id TEXT REFERENCES projects(id) ON DELETE CASCADE);
 
 CREATE TABLE credential_mapping_reuses (
 marker TEXT NOT NULL,
@@ -272,7 +265,7 @@ CREATE TABLE interaction_observations (
     last_active_at INTEGER NOT NULL,
     observation_gap INTEGER NOT NULL DEFAULT 0,
     last_event_sequence INTEGER NOT NULL DEFAULT 0,
-    input_sequence BIGINT);
+    input_sequence BIGINT, project_id TEXT, project_name TEXT);
 
 CREATE TABLE "media_derivatives" (
     principal              TEXT NOT NULL,
@@ -349,7 +342,7 @@ CREATE TABLE model_turn_observations (
 , estimated_input_tokens INTEGER
         CHECK (estimated_input_tokens IS NULL OR
                (typeof(estimated_input_tokens) = 'integer' AND estimated_input_tokens >= 0)), route_purpose TEXT
-    CHECK (route_purpose IS NULL OR route_purpose IN ('inference', 'image_generation', 'web_search', 'audio_speech', 'audio_transcription')));
+    CHECK (route_purpose IS NULL OR route_purpose IN ('inference', 'image_generation', 'web_search', 'audio_speech', 'audio_transcription')), project_id TEXT, project_name TEXT);
 
 CREATE TABLE "models" (
     id                     TEXT PRIMARY KEY,
@@ -471,6 +464,36 @@ CREATE TABLE observation_tool_results (
     content_id BIGINT NOT NULL REFERENCES contents(id) ON DELETE RESTRICT,
     PRIMARY KEY(sequence, ordinal)
 ) WITHOUT ROWID;
+
+CREATE TABLE project_models (
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    model_id   TEXT NOT NULL REFERENCES models(id) ON DELETE CASCADE,
+    PRIMARY KEY (project_id, model_id)
+);
+
+CREATE TABLE project_spend (
+    project_id                  TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+    spent_custom_nanos          INTEGER NOT NULL DEFAULT 0,
+    spent_usd_unconverted_nanos INTEGER NOT NULL DEFAULT 0,
+    reset_at                    TEXT,
+    updated_at                  TEXT NOT NULL
+);
+
+CREATE TABLE projects (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    is_default INTEGER NOT NULL DEFAULT 0,
+    is_enabled INTEGER NOT NULL DEFAULT 1,
+    expires_at TEXT,
+    rpm_limit INTEGER CHECK (rpm_limit IS NULL OR rpm_limit > 0),
+    spend_limit_nanos INTEGER CHECK (spend_limit_nanos IS NULL OR spend_limit_nanos > 0),
+    allow_all_models INTEGER NOT NULL DEFAULT 1,
+    feature_overrides_json TEXT NOT NULL DEFAULT '{}'
+        CHECK (json_valid(feature_overrides_json) AND json_type(feature_overrides_json) = 'object'),
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
 
 CREATE TABLE prompt_admission_epoch (id INTEGER PRIMARY KEY CHECK (id = 1), epoch BIGINT NOT NULL);
 
@@ -705,7 +728,7 @@ CREATE TABLE rejected_request_observations (
     id TEXT PRIMARY KEY, occurred_at INTEGER NOT NULL, method TEXT NOT NULL, path TEXT NOT NULL,
     ingress_protocol TEXT NOT NULL, stage TEXT NOT NULL, code TEXT NOT NULL, status_code INTEGER NOT NULL,
     debug_enabled INTEGER NOT NULL, last_event_sequence INTEGER NOT NULL,
-    failure_json TEXT, request_model TEXT, api_key_id TEXT, api_key_name TEXT, started_at INTEGER, duration_ms INTEGER);
+    failure_json TEXT, request_model TEXT, api_key_id TEXT, api_key_name TEXT, started_at INTEGER, duration_ms INTEGER, project_id TEXT, project_name TEXT);
 
 CREATE TABLE "reversible_redaction_mappings" (
     reference TEXT PRIMARY KEY NOT NULL,
@@ -856,7 +879,7 @@ CREATE TABLE "target_attempt_observations" (
     billing_state       TEXT,
     billing_usd_nanos   INTEGER,
     billing_custom_nanos INTEGER, route_purpose TEXT
-    CHECK (route_purpose IS NULL OR route_purpose IN ('inference', 'image_generation', 'web_search', 'audio_speech', 'audio_transcription')),
+    CHECK (route_purpose IS NULL OR route_purpose IN ('inference', 'image_generation', 'web_search', 'audio_speech', 'audio_transcription')), project_id TEXT,
     CHECK (
         (
             backend_kind = 'provider'
@@ -1337,7 +1360,7 @@ CREATE INDEX idx_admin_sessions_expiry ON admin_sessions(expires_at);
 CREATE INDEX idx_agent_definition_revisions_slug
     ON agent_definition_revisions(slug, version);
 
-CREATE INDEX idx_api_key_models_model_id ON api_key_models(model_id);
+CREATE INDEX idx_api_keys_project_id ON api_keys (project_id);
 
 CREATE INDEX idx_api_keys_token ON api_keys(token);
 
@@ -1354,11 +1377,16 @@ CREATE INDEX idx_artifacts_expiry ON artifacts(expires_at);
 CREATE INDEX idx_audio_transcript_derivatives_derivative
     ON audio_transcript_derivatives (derivative_artifact_id);
 
+CREATE INDEX idx_credential_custom_rules_project_id
+    ON credential_custom_rules (project_id);
+
 CREATE INDEX idx_history_markers_execution
 ON history_markers(execution_state, lease_expires_at, execution_deadline);
 
 CREATE INDEX idx_history_markers_principal_reference
 ON history_markers(principal, reference);
+
+CREATE INDEX idx_interaction_observations_project_id ON interaction_observations (project_id);
 
 CREATE INDEX idx_media_derivatives_derivative ON media_derivatives(derivative_artifact_id);
 
@@ -1367,6 +1395,8 @@ CREATE INDEX idx_model_backends_model_id ON model_backends(model_id);
 CREATE INDEX idx_model_backends_worker
     ON model_backends (worker_id, worker_engine_id, model)
     WHERE worker_id IS NOT NULL;
+
+CREATE INDEX idx_model_turn_observations_project_id ON model_turn_observations (project_id);
 
 CREATE UNIQUE INDEX idx_models_route_id ON models(model_id);
 
@@ -1382,6 +1412,10 @@ CREATE INDEX idx_oauth_creds_expires ON provider_oauth_credentials(expires_at);
 
 CREATE INDEX idx_oauth_creds_status ON provider_oauth_credentials(status);
 
+CREATE UNIQUE INDEX idx_projects_single_default
+    ON projects (is_default)
+    WHERE is_default = 1;
+
 CREATE INDEX idx_provider_allowance_samples_item_time
     ON provider_allowance_samples(provider_id, allowance_key, sampled_at);
 
@@ -1396,6 +1430,8 @@ CREATE INDEX idx_provider_models_provider_name
 
 CREATE INDEX idx_provider_models_provider_state
     ON provider_models(provider_id, presence, lifecycle_status, selection_policy);
+
+CREATE INDEX idx_rejected_request_observations_project_id ON rejected_request_observations (project_id);
 
 CREATE INDEX idx_reversible_redaction_mappings_principal_pending
 ON reversible_redaction_mappings(principal, pending_until);
@@ -1810,6 +1846,60 @@ FROM target_attempt_observations a
 JOIN model_turn_observations t ON t.id = a.model_turn_id
 WHERE a.status = 'completed'
   AND t.api_key_id IS NOT NULL AND t.api_key_id <> ''
+  AND t.route_id <> ''
+UNION ALL
+SELECT
+    'attempt' AS source_kind,
+    a.id AS source_id,
+    'project' AS filter_scope,
+    COALESCE(NULLIF(a.project_id, ''), t.project_id) AS filter_id,
+    'upstream' AS model_kind,
+    (t.started_at / 900000) * 900000 AS bucket_start,
+    CASE WHEN a.backend_kind = 'worker' THEN a.worker_id ELSE a.provider_id END AS provider_id,
+    a.upstream_model AS model_key,
+    a.upstream_model AS label,
+    1 AS request_count,
+    CASE WHEN a.status='completed' AND a.input_tokens IS NOT NULL AND a.cache_read_tokens IS NOT NULL THEN CASE WHEN a.input_tokens>a.cache_read_tokens THEN a.input_tokens-a.cache_read_tokens ELSE 0 END ELSE 0 END AS input_tokens_sum,
+    CASE WHEN a.status='completed' AND a.input_tokens IS NOT NULL AND a.cache_read_tokens IS NOT NULL THEN 1 ELSE 0 END AS input_tokens_known,
+    CASE WHEN a.status='completed' AND a.output_tokens IS NOT NULL THEN a.output_tokens ELSE 0 END AS output_tokens_sum,
+    CASE WHEN a.status='completed' AND a.output_tokens IS NOT NULL THEN 1 ELSE 0 END AS output_tokens_known,
+    CASE WHEN a.status='completed' AND a.cache_read_tokens IS NOT NULL THEN a.cache_read_tokens ELSE 0 END AS cache_read_tokens_sum,
+    CASE WHEN a.status='completed' AND a.cache_read_tokens IS NOT NULL THEN 1 ELSE 0 END AS cache_read_tokens_known,
+    CASE WHEN a.status='completed' AND a.cache_write_tokens IS NOT NULL THEN a.cache_write_tokens ELSE 0 END AS cache_write_tokens_sum,
+    CASE WHEN a.status='completed' AND a.cache_write_tokens IS NOT NULL THEN 1 ELSE 0 END AS cache_write_tokens_known
+FROM target_attempt_observations a
+JOIN model_turn_observations t ON t.id = a.model_turn_id
+WHERE (a.status = 'completed' OR (a.status = 'failed' AND a.error_source = 'upstream'))
+  AND (
+      (a.backend_kind = 'provider' AND a.provider_id IS NOT NULL AND a.provider_id <> '')
+      OR (a.backend_kind = 'worker' AND a.worker_id IS NOT NULL AND a.worker_id <> '')
+  )
+  AND a.upstream_model <> ''
+  AND COALESCE(NULLIF(a.project_id, ''), t.project_id) IS NOT NULL AND COALESCE(NULLIF(a.project_id, ''), t.project_id) <> ''
+UNION ALL
+SELECT
+    'attempt' AS source_kind,
+    a.id AS source_id,
+    'project' AS filter_scope,
+    COALESCE(NULLIF(a.project_id, ''), t.project_id) AS filter_id,
+    'route' AS model_kind,
+    (t.started_at / 900000) * 900000 AS bucket_start,
+    '' AS provider_id,
+    t.route_id AS model_key,
+    COALESCE(NULLIF(t.model_display_name, ''), t.route_id) AS label,
+    0 AS request_count,
+    CASE WHEN a.status='completed' AND a.input_tokens IS NOT NULL AND a.cache_read_tokens IS NOT NULL THEN CASE WHEN a.input_tokens>a.cache_read_tokens THEN a.input_tokens-a.cache_read_tokens ELSE 0 END ELSE 0 END AS input_tokens_sum,
+    CASE WHEN a.status='completed' AND a.input_tokens IS NOT NULL AND a.cache_read_tokens IS NOT NULL THEN 1 ELSE 0 END AS input_tokens_known,
+    CASE WHEN a.status='completed' AND a.output_tokens IS NOT NULL THEN a.output_tokens ELSE 0 END AS output_tokens_sum,
+    CASE WHEN a.status='completed' AND a.output_tokens IS NOT NULL THEN 1 ELSE 0 END AS output_tokens_known,
+    CASE WHEN a.status='completed' AND a.cache_read_tokens IS NOT NULL THEN a.cache_read_tokens ELSE 0 END AS cache_read_tokens_sum,
+    CASE WHEN a.status='completed' AND a.cache_read_tokens IS NOT NULL THEN 1 ELSE 0 END AS cache_read_tokens_known,
+    CASE WHEN a.status='completed' AND a.cache_write_tokens IS NOT NULL THEN a.cache_write_tokens ELSE 0 END AS cache_write_tokens_sum,
+    CASE WHEN a.status='completed' AND a.cache_write_tokens IS NOT NULL THEN 1 ELSE 0 END AS cache_write_tokens_known
+FROM target_attempt_observations a
+JOIN model_turn_observations t ON t.id = a.model_turn_id
+WHERE a.status = 'completed'
+  AND COALESCE(NULLIF(a.project_id, ''), t.project_id) IS NOT NULL AND COALESCE(NULLIF(a.project_id, ''), t.project_id) <> ''
   AND t.route_id <> '';
 
 CREATE VIEW stats_model_breakdown_turn_source AS
@@ -1834,6 +1924,29 @@ SELECT
     0 AS cache_write_tokens_known
 FROM model_turn_observations t
 WHERE t.api_key_id IS NOT NULL AND t.api_key_id <> ''
+  AND t.route_id <> ''
+UNION ALL
+SELECT
+    'turn' AS source_kind,
+    t.id AS source_id,
+    'project' AS filter_scope,
+    t.project_id AS filter_id,
+    'route' AS model_kind,
+    (t.started_at / 900000) * 900000 AS bucket_start,
+    '' AS provider_id,
+    t.route_id AS model_key,
+    COALESCE(NULLIF(t.model_display_name, ''), t.route_id) AS label,
+    1 AS request_count,
+    0 AS input_tokens_sum,
+    0 AS input_tokens_known,
+    0 AS output_tokens_sum,
+    0 AS output_tokens_known,
+    0 AS cache_read_tokens_sum,
+    0 AS cache_read_tokens_known,
+    0 AS cache_write_tokens_sum,
+    0 AS cache_write_tokens_known
+FROM model_turn_observations t
+WHERE t.project_id IS NOT NULL AND t.project_id <> ''
   AND t.route_id <> '';
 
 CREATE VIEW stats_usage_attempt_source AS
@@ -2460,7 +2573,133 @@ SELECT
     END
 )) <> 'inference' THEN 1 ELSE 0 END AS tps_excluded_attempt_count
 FROM target_attempt_observations a JOIN model_turn_observations t ON t.id = a.model_turn_id
-WHERE a.backend_kind = 'worker';
+WHERE a.backend_kind = 'worker'
+UNION ALL
+SELECT
+    'attempt' AS source_kind,
+    a.id AS source_id,
+    'project' AS scope,
+    COALESCE(NULLIF(a.project_id, ''), t.project_id) AS identity,
+    (t.started_at / 900000) * 900000 AS bucket_start,
+    COALESCE(NULLIF(a.project_id, ''), t.project_id) AS entity_id,
+    COALESCE(NULLIF(t.project_name, ''), (SELECT p.name FROM projects p WHERE p.id = COALESCE(NULLIF(a.project_id, ''), t.project_id)), COALESCE(NULLIF(a.project_id, ''), t.project_id)) AS label,
+    0 AS request_count,
+    0 AS terminal_request_count,
+    0 AS failed_request_count,
+    0 AS recovered_request_count,
+    0 AS recovery_known_request_count,
+    CASE WHEN a.status='completed' OR (a.status='failed' AND a.error_source='upstream') THEN 1 ELSE 0 END AS upstream_request_count,
+    CASE WHEN a.status='failed' AND a.error_source='upstream' THEN 1 ELSE 0 END AS upstream_error_count,
+    CASE WHEN a.status='completed' AND a.input_tokens IS NOT NULL AND (a.cache_read_tokens IS NOT NULL OR (COALESCE(
+    a.route_purpose,
+    t.route_purpose,
+    (SELECT m.purpose FROM models m WHERE m.id = t.route_id LIMIT 1),
+    CASE
+        WHEN (a.image_count IS NOT NULL OR a.input_characters IS NOT NULL OR a.audio_duration_ms IS NOT NULL)
+         AND a.input_tokens IS NULL AND a.output_tokens IS NULL
+        THEN 'non_inference'
+        ELSE 'inference'
+    END
+)) <> 'inference') THEN CASE WHEN a.input_tokens > COALESCE(a.cache_read_tokens, 0) THEN a.input_tokens - COALESCE(a.cache_read_tokens, 0) ELSE 0 END ELSE 0 END AS input_tokens_sum,
+    CASE WHEN a.status='completed' AND a.input_tokens IS NOT NULL AND (a.cache_read_tokens IS NOT NULL OR (COALESCE(
+    a.route_purpose,
+    t.route_purpose,
+    (SELECT m.purpose FROM models m WHERE m.id = t.route_id LIMIT 1),
+    CASE
+        WHEN (a.image_count IS NOT NULL OR a.input_characters IS NOT NULL OR a.audio_duration_ms IS NOT NULL)
+         AND a.input_tokens IS NULL AND a.output_tokens IS NULL
+        THEN 'non_inference'
+        ELSE 'inference'
+    END
+)) <> 'inference') THEN 1 ELSE 0 END AS input_tokens_known,
+    CASE WHEN a.status='completed' AND a.output_tokens IS NOT NULL THEN a.output_tokens ELSE 0 END AS output_tokens_sum,
+    CASE WHEN a.status='completed' AND a.output_tokens IS NOT NULL THEN 1 ELSE 0 END AS output_tokens_known,
+    CASE WHEN a.status='completed' AND a.cache_read_tokens IS NOT NULL THEN a.cache_read_tokens ELSE 0 END AS cache_read_tokens_sum,
+    CASE WHEN a.status='completed' AND a.cache_read_tokens IS NOT NULL THEN 1 ELSE 0 END AS cache_read_tokens_known,
+    CASE WHEN a.status='completed' AND a.cache_write_tokens IS NOT NULL THEN a.cache_write_tokens ELSE 0 END AS cache_write_tokens_sum,
+    CASE WHEN a.status='completed' AND a.cache_write_tokens IS NOT NULL THEN 1 ELSE 0 END AS cache_write_tokens_known,
+    CASE WHEN a.status='completed' AND a.reasoning_tokens IS NOT NULL THEN a.reasoning_tokens ELSE 0 END AS reasoning_tokens_sum,
+    CASE WHEN a.status='completed' AND a.reasoning_tokens IS NOT NULL THEN 1 ELSE 0 END AS reasoning_tokens_known,
+    0 AS duration_ms_sum,
+    0 AS duration_ms_count,
+    CASE WHEN a.status='completed' THEN COALESCE(a.first_token_ms, 0) ELSE 0 END AS first_token_ms_sum,
+    CASE WHEN a.status='completed' AND a.first_token_ms IS NOT NULL THEN 1 ELSE 0 END AS first_token_ms_count,
+    CASE WHEN a.status='completed' THEN 1 ELSE 0 END AS successful_attempt_count,
+    CASE WHEN a.status='completed' AND (COALESCE(
+    a.route_purpose,
+    t.route_purpose,
+    (SELECT m.purpose FROM models m WHERE m.id = t.route_id LIMIT 1),
+    CASE
+        WHEN (a.image_count IS NOT NULL OR a.input_characters IS NOT NULL OR a.audio_duration_ms IS NOT NULL)
+         AND a.input_tokens IS NULL AND a.output_tokens IS NULL
+        THEN 'non_inference'
+        ELSE 'inference'
+    END
+)) = 'inference' AND a.output_tokens IS NOT NULL THEN 1 ELSE 0 END AS successful_output_known_count,
+    CASE WHEN a.status='completed' AND (COALESCE(
+    a.route_purpose,
+    t.route_purpose,
+    (SELECT m.purpose FROM models m WHERE m.id = t.route_id LIMIT 1),
+    CASE
+        WHEN (a.image_count IS NOT NULL OR a.input_characters IS NOT NULL OR a.audio_duration_ms IS NOT NULL)
+         AND a.input_tokens IS NULL AND a.output_tokens IS NULL
+        THEN 'non_inference'
+        ELSE 'inference'
+    END
+)) = 'inference' AND a.output_tokens IS NOT NULL AND a.duration_ms IS NOT NULL THEN 1 ELSE 0 END AS successful_duration_known_count,
+    CASE WHEN a.status='completed' AND (COALESCE(
+    a.route_purpose,
+    t.route_purpose,
+    (SELECT m.purpose FROM models m WHERE m.id = t.route_id LIMIT 1),
+    CASE
+        WHEN (a.image_count IS NOT NULL OR a.input_characters IS NOT NULL OR a.audio_duration_ms IS NOT NULL)
+         AND a.input_tokens IS NULL AND a.output_tokens IS NULL
+        THEN 'non_inference'
+        ELSE 'inference'
+    END
+)) = 'inference' THEN COALESCE(a.output_tokens, 0) ELSE 0 END AS successful_output_sum,
+    CASE WHEN a.status='completed' AND (COALESCE(
+    a.route_purpose,
+    t.route_purpose,
+    (SELECT m.purpose FROM models m WHERE m.id = t.route_id LIMIT 1),
+    CASE
+        WHEN (a.image_count IS NOT NULL OR a.input_characters IS NOT NULL OR a.audio_duration_ms IS NOT NULL)
+         AND a.input_tokens IS NULL AND a.output_tokens IS NULL
+        THEN 'non_inference'
+        ELSE 'inference'
+    END
+)) = 'inference' AND a.output_tokens IS NOT NULL AND a.duration_ms IS NOT NULL THEN a.duration_ms ELSE 0 END AS successful_duration_sum,
+    t.started_at AS last_used_at,
+    CASE WHEN a.cost_custom_nanos IS NOT NULL THEN a.cost_custom_nanos ELSE 0 END AS cost_custom_nanos,
+    CASE WHEN a.cost_custom_nanos IS NULL THEN COALESCE(a.cost_usd_nanos, 0) ELSE 0 END AS cost_usd_unconverted_nanos,
+    CASE WHEN a.cost_usd_nanos IS NOT NULL THEN 1 ELSE 0 END AS cost_known_count,
+    CASE WHEN a.status <> 'running' AND a.cost_basis IS NOT NULL AND a.cost_usd_nanos IS NULL THEN 1 ELSE 0 END AS cost_unknown_count,
+    CASE WHEN a.cost_basis='usage' AND a.cost_custom_nanos IS NOT NULL THEN a.cost_custom_nanos ELSE 0 END AS payg_cost_custom_nanos,
+    CASE WHEN a.cost_basis='usage' AND a.cost_custom_nanos IS NULL THEN COALESCE(a.cost_usd_nanos, 0) ELSE 0 END AS payg_cost_usd_unconverted_nanos,
+    CASE WHEN a.cost_basis='usage' AND a.cost_usd_nanos IS NOT NULL THEN 1 ELSE 0 END AS payg_cost_known_count,
+    CASE WHEN a.status <> 'running' AND a.cost_basis='usage' AND a.cost_usd_nanos IS NULL THEN 1 ELSE 0 END AS payg_cost_unknown_count,
+    CASE WHEN a.billing_state='charged' AND a.billing_custom_nanos IS NOT NULL THEN a.billing_custom_nanos ELSE 0 END AS billing_custom_nanos,
+    CASE WHEN a.billing_state='charged' AND a.billing_custom_nanos IS NULL THEN COALESCE(a.billing_usd_nanos, 0) ELSE 0 END AS billing_usd_unconverted_nanos,
+    CASE WHEN a.billing_state='charged' THEN 1 ELSE 0 END AS billing_charged_count,
+    CASE WHEN a.billing_state='unknown' THEN 1 ELSE 0 END AS billing_unknown_count,
+    CASE WHEN a.status='completed' THEN COALESCE(a.image_count, 0) ELSE 0 END AS image_count_sum,
+    CASE WHEN a.status='completed' THEN COALESCE(a.input_characters, 0) ELSE 0 END AS input_characters_sum,
+    CASE WHEN a.status='completed' THEN COALESCE(a.audio_duration_ms, 0) ELSE 0 END AS audio_duration_ms_sum,
+    CASE WHEN a.status='completed' AND a.audio_duration_ms IS NOT NULL THEN 1 ELSE 0 END AS audio_duration_known_count,
+    CASE WHEN a.status='completed' AND (COALESCE(
+    a.route_purpose,
+    t.route_purpose,
+    (SELECT m.purpose FROM models m WHERE m.id = t.route_id LIMIT 1),
+    CASE
+        WHEN (a.image_count IS NOT NULL OR a.input_characters IS NOT NULL OR a.audio_duration_ms IS NOT NULL)
+         AND a.input_tokens IS NULL AND a.output_tokens IS NULL
+        THEN 'non_inference'
+        ELSE 'inference'
+    END
+)) <> 'inference' THEN 1 ELSE 0 END AS tps_excluded_attempt_count
+FROM target_attempt_observations a JOIN model_turn_observations t ON t.id = a.model_turn_id
+
+WHERE COALESCE(NULLIF(a.project_id, ''), t.project_id) IS NOT NULL AND COALESCE(NULLIF(a.project_id, ''), t.project_id) <> '';
 
 CREATE VIEW stats_usage_rejection_source AS
 SELECT
@@ -2784,6 +3023,67 @@ WHERE i.api_key_id IS NOT NULL AND i.api_key_id <> ''
   AND r.status IN ('completed','failed','waiting_client','superseded')
   AND r.finished_at IS NOT NULL
   AND (r.failure_json IS NOT NULL OR COALESCE(r.terminal_reason,'') NOT IN ('cancelled','client_disconnected','websocket_delivery_dropped','request_aborted'))
+  AND r.rejected_before_target = 0
+UNION ALL
+SELECT
+    'run' AS source_kind,
+    r.id AS source_id,
+    'project' AS scope,
+    i.project_id AS identity,
+    (r.started_at / 900000) * 900000 AS bucket_start,
+    i.project_id AS entity_id,
+    COALESCE(NULLIF(i.project_name, ''), (SELECT p.name FROM projects p WHERE p.id = i.project_id), i.project_id) AS label,
+    0 AS request_count,
+    1 AS terminal_request_count,
+    CASE WHEN r.status='failed' THEN 1 ELSE 0 END AS failed_request_count,
+    recovery.recovered_request_count,
+    recovery.recovery_known_request_count,
+    0 AS upstream_request_count,
+    0 AS upstream_error_count,
+    0 AS input_tokens_sum,
+    0 AS input_tokens_known,
+    0 AS output_tokens_sum,
+    0 AS output_tokens_known,
+    0 AS cache_read_tokens_sum,
+    0 AS cache_read_tokens_known,
+    0 AS cache_write_tokens_sum,
+    0 AS cache_write_tokens_known,
+    0 AS reasoning_tokens_sum,
+    0 AS reasoning_tokens_known,
+    0 AS duration_ms_sum,
+    0 AS duration_ms_count,
+    0 AS first_token_ms_sum,
+    0 AS first_token_ms_count,
+    0 AS successful_attempt_count,
+    0 AS successful_output_known_count,
+    0 AS successful_duration_known_count,
+    0 AS successful_output_sum,
+    0 AS successful_duration_sum,
+    r.started_at AS last_used_at,
+    0 AS cost_custom_nanos,
+    0 AS cost_usd_unconverted_nanos,
+    0 AS cost_known_count,
+    0 AS cost_unknown_count,
+    0 AS payg_cost_custom_nanos,
+    0 AS payg_cost_usd_unconverted_nanos,
+    0 AS payg_cost_known_count,
+    0 AS payg_cost_unknown_count,
+    0 AS billing_custom_nanos,
+    0 AS billing_usd_unconverted_nanos,
+    0 AS billing_charged_count,
+    0 AS billing_unknown_count,
+    0 AS image_count_sum,
+    0 AS input_characters_sum,
+    0 AS audio_duration_ms_sum,
+    0 AS audio_duration_known_count,
+    0 AS tps_excluded_attempt_count
+FROM inference_run_observations r
+JOIN interaction_observations i ON i.id = r.interaction_id
+JOIN stats_usage_run_recovery_source AS recovery ON recovery.run_id = r.id
+WHERE i.project_id IS NOT NULL AND i.project_id <> ''
+  AND r.status IN ('completed','failed','waiting_client','superseded')
+  AND r.finished_at IS NOT NULL
+  AND (r.failure_json IS NOT NULL OR COALESCE(r.terminal_reason,'') NOT IN ('cancelled','client_disconnected','websocket_delivery_dropped','request_aborted'))
   AND r.rejected_before_target = 0;
 
 CREATE VIEW stats_usage_turn_source AS
@@ -2947,7 +3247,62 @@ SELECT
     0 AS audio_duration_ms_sum,
     0 AS audio_duration_known_count,
     0 AS tps_excluded_attempt_count
-FROM model_turn_observations t;
+FROM model_turn_observations t
+UNION ALL
+SELECT
+    'turn' AS source_kind,
+    t.id AS source_id,
+    'project' AS scope,
+    t.project_id AS identity,
+    (t.started_at / 900000) * 900000 AS bucket_start,
+    t.project_id AS entity_id,
+    COALESCE(NULLIF(t.project_name, ''), (SELECT p.name FROM projects p WHERE p.id = t.project_id), t.project_id) AS label,
+    1 AS request_count,
+    0 AS terminal_request_count,
+    0 AS failed_request_count,
+    0 AS recovered_request_count,
+    0 AS recovery_known_request_count,
+    0 AS upstream_request_count,
+    0 AS upstream_error_count,
+    0 AS input_tokens_sum,
+    0 AS input_tokens_known,
+    0 AS output_tokens_sum,
+    0 AS output_tokens_known,
+    0 AS cache_read_tokens_sum,
+    0 AS cache_read_tokens_known,
+    0 AS cache_write_tokens_sum,
+    0 AS cache_write_tokens_known,
+    0 AS reasoning_tokens_sum,
+    0 AS reasoning_tokens_known,
+    COALESCE(t.finished_at - t.started_at, 0) AS duration_ms_sum,
+    CASE WHEN t.finished_at IS NOT NULL THEN 1 ELSE 0 END AS duration_ms_count,
+    0 AS first_token_ms_sum,
+    0 AS first_token_ms_count,
+    0 AS successful_attempt_count,
+    0 AS successful_output_known_count,
+    0 AS successful_duration_known_count,
+    0 AS successful_output_sum,
+    0 AS successful_duration_sum,
+    t.started_at AS last_used_at,
+    0 AS cost_custom_nanos,
+    0 AS cost_usd_unconverted_nanos,
+    0 AS cost_known_count,
+    0 AS cost_unknown_count,
+    0 AS payg_cost_custom_nanos,
+    0 AS payg_cost_usd_unconverted_nanos,
+    0 AS payg_cost_known_count,
+    0 AS payg_cost_unknown_count,
+    0 AS billing_custom_nanos,
+    0 AS billing_usd_unconverted_nanos,
+    0 AS billing_charged_count,
+    0 AS billing_unknown_count,
+    0 AS image_count_sum,
+    0 AS input_characters_sum,
+    0 AS audio_duration_ms_sum,
+    0 AS audio_duration_known_count,
+    0 AS tps_excluded_attempt_count
+FROM model_turn_observations t
+WHERE t.project_id IS NOT NULL AND t.project_id <> '';
 
 CREATE TRIGGER api_key_spend_credit_insert AFTER INSERT ON target_attempt_observations
 WHEN NEW.billing_state = 'charged'
@@ -3003,17 +3358,27 @@ END;
 
 CREATE TRIGGER api_keys_boolean_insert BEFORE INSERT ON api_keys
 WHEN (typeof(NEW.is_enabled) <> 'integer' OR NEW.is_enabled NOT IN (0, 1))
-  OR (typeof(NEW.mcp_access_enabled) <> 'integer' OR NEW.mcp_access_enabled NOT IN (0, 1))
   OR (typeof(NEW.transparent_injection_enabled) <> 'integer' OR NEW.transparent_injection_enabled NOT IN (0, 1))
-  OR (typeof(NEW.allow_all_models) <> 'integer' OR NEW.allow_all_models NOT IN (0, 1))
 BEGIN SELECT RAISE(ABORT, 'invalid boolean value'); END;
 
 CREATE TRIGGER api_keys_boolean_update BEFORE UPDATE ON api_keys
 WHEN (typeof(NEW.is_enabled) <> 'integer' OR NEW.is_enabled NOT IN (0, 1))
-  OR (typeof(NEW.mcp_access_enabled) <> 'integer' OR NEW.mcp_access_enabled NOT IN (0, 1))
   OR (typeof(NEW.transparent_injection_enabled) <> 'integer' OR NEW.transparent_injection_enabled NOT IN (0, 1))
-  OR (typeof(NEW.allow_all_models) <> 'integer' OR NEW.allow_all_models NOT IN (0, 1))
 BEGIN SELECT RAISE(ABORT, 'invalid boolean value'); END;
+
+CREATE TRIGGER api_keys_project_id_default_insert
+AFTER INSERT ON api_keys
+WHEN NEW.project_id IS NULL
+BEGIN
+    UPDATE api_keys SET project_id = 'default' WHERE id = NEW.id;
+END;
+
+CREATE TRIGGER api_keys_project_id_not_null_update
+BEFORE UPDATE OF project_id ON api_keys
+WHEN NEW.project_id IS NULL OR trim(NEW.project_id) = ''
+BEGIN
+    SELECT RAISE(ABORT, 'api_keys.project_id must not be null or empty');
+END;
 
 CREATE TRIGGER history_search_segments_delete AFTER DELETE ON history_search_segments BEGIN
     DELETE FROM history_search_segments_fts WHERE rowid = old.id;
@@ -3131,6 +3496,78 @@ BEGIN
       );
 END;
 
+CREATE TRIGGER project_spend_credit_insert AFTER INSERT ON target_attempt_observations
+WHEN NEW.billing_state = 'charged'
+BEGIN
+    INSERT INTO project_spend (
+        project_id,
+        spent_custom_nanos,
+        spent_usd_unconverted_nanos,
+        reset_at,
+        updated_at
+    )
+    SELECT
+        COALESCE(NULLIF(NEW.project_id, ''), NULLIF(t.project_id, ''), k.project_id),
+        CASE WHEN NEW.billing_custom_nanos IS NOT NULL THEN NEW.billing_custom_nanos ELSE 0 END,
+        CASE WHEN NEW.billing_custom_nanos IS NULL THEN COALESCE(NEW.billing_usd_nanos, 0) ELSE 0 END,
+        NULL,
+        strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+    FROM model_turn_observations t
+    LEFT JOIN api_keys k ON k.id = t.api_key_id
+    WHERE t.id = NEW.model_turn_id
+      AND COALESCE(NULLIF(NEW.project_id, ''), NULLIF(t.project_id, ''), k.project_id) IS NOT NULL
+      AND EXISTS (
+          SELECT 1 FROM projects p
+          WHERE p.id = COALESCE(NULLIF(NEW.project_id, ''), NULLIF(t.project_id, ''), k.project_id)
+      )
+    ON CONFLICT(project_id) DO UPDATE SET
+        spent_custom_nanos = project_spend.spent_custom_nanos + excluded.spent_custom_nanos,
+        spent_usd_unconverted_nanos = project_spend.spent_usd_unconverted_nanos + excluded.spent_usd_unconverted_nanos,
+        updated_at = excluded.updated_at;
+END;
+
+CREATE TRIGGER project_spend_credit_update AFTER UPDATE OF billing_state ON target_attempt_observations
+WHEN NEW.billing_state = 'charged' AND OLD.billing_state IS NOT 'charged'
+BEGIN
+    INSERT INTO project_spend (
+        project_id,
+        spent_custom_nanos,
+        spent_usd_unconverted_nanos,
+        reset_at,
+        updated_at
+    )
+    SELECT
+        COALESCE(NULLIF(NEW.project_id, ''), NULLIF(t.project_id, ''), k.project_id),
+        CASE WHEN NEW.billing_custom_nanos IS NOT NULL THEN NEW.billing_custom_nanos ELSE 0 END,
+        CASE WHEN NEW.billing_custom_nanos IS NULL THEN COALESCE(NEW.billing_usd_nanos, 0) ELSE 0 END,
+        NULL,
+        strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+    FROM model_turn_observations t
+    LEFT JOIN api_keys k ON k.id = t.api_key_id
+    WHERE t.id = NEW.model_turn_id
+      AND COALESCE(NULLIF(NEW.project_id, ''), NULLIF(t.project_id, ''), k.project_id) IS NOT NULL
+      AND EXISTS (
+          SELECT 1 FROM projects p
+          WHERE p.id = COALESCE(NULLIF(NEW.project_id, ''), NULLIF(t.project_id, ''), k.project_id)
+      )
+    ON CONFLICT(project_id) DO UPDATE SET
+        spent_custom_nanos = project_spend.spent_custom_nanos + excluded.spent_custom_nanos,
+        spent_usd_unconverted_nanos = project_spend.spent_usd_unconverted_nanos + excluded.spent_usd_unconverted_nanos,
+        updated_at = excluded.updated_at;
+END;
+
+CREATE TRIGGER projects_boolean_insert BEFORE INSERT ON projects
+WHEN (typeof(NEW.is_default) <> 'integer' OR NEW.is_default NOT IN (0, 1))
+  OR (typeof(NEW.is_enabled) <> 'integer' OR NEW.is_enabled NOT IN (0, 1))
+  OR (typeof(NEW.allow_all_models) <> 'integer' OR NEW.allow_all_models NOT IN (0, 1))
+BEGIN SELECT RAISE(ABORT, 'invalid boolean value'); END;
+
+CREATE TRIGGER projects_boolean_update BEFORE UPDATE ON projects
+WHEN (typeof(NEW.is_default) <> 'integer' OR NEW.is_default NOT IN (0, 1))
+  OR (typeof(NEW.is_enabled) <> 'integer' OR NEW.is_enabled NOT IN (0, 1))
+  OR (typeof(NEW.allow_all_models) <> 'integer' OR NEW.allow_all_models NOT IN (0, 1))
+BEGIN SELECT RAISE(ABORT, 'invalid boolean value'); END;
+
 CREATE TRIGGER providers_boolean_insert BEFORE INSERT ON providers
 WHEN (NEW.last_test_success IS NOT NULL AND (typeof(NEW.last_test_success) <> 'integer' OR NEW.last_test_success NOT IN (0, 1)))
 BEGIN SELECT RAISE(ABORT, 'invalid boolean value'); END;
@@ -3231,9 +3668,10 @@ BEGIN
 END;
 
 CREATE TRIGGER stats_model_breakdown_attempt_update
-AFTER UPDATE OF id, model_turn_id, backend_kind, provider_id, worker_id, upstream_model, status, error_source, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens ON target_attempt_observations
+AFTER UPDATE OF id, model_turn_id, project_id, backend_kind, provider_id, worker_id, upstream_model, status, error_source, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens ON target_attempt_observations
 WHEN OLD.id IS NOT NEW.id
   OR OLD.model_turn_id IS NOT NEW.model_turn_id
+  OR OLD.project_id IS NOT NEW.project_id
   OR OLD.backend_kind IS NOT NEW.backend_kind
   OR OLD.provider_id IS NOT NEW.provider_id
   OR OLD.worker_id IS NOT NEW.worker_id
@@ -3410,7 +3848,7 @@ END;
 
 CREATE TRIGGER stats_model_breakdown_turn_insert
 AFTER INSERT ON model_turn_observations
-WHEN NEW.api_key_id IS NOT NULL AND NEW.api_key_id <> '' AND NEW.route_id <> ''
+WHEN ((NEW.api_key_id IS NOT NULL AND NEW.api_key_id <> '') OR (NEW.project_id IS NOT NULL AND NEW.project_id <> '')) AND NEW.route_id <> ''
 BEGIN
     INSERT INTO stats_model_breakdown_checkpoints (
         source_kind, source_id, filter_scope, filter_id, model_kind,
@@ -3444,11 +3882,12 @@ BEGIN
 END;
 
 CREATE TRIGGER stats_model_breakdown_turn_update
-AFTER UPDATE OF id, route_id, model_display_name, api_key_id, started_at ON model_turn_observations
+AFTER UPDATE OF id, route_id, model_display_name, api_key_id, project_id, started_at ON model_turn_observations
 WHEN OLD.id IS NOT NEW.id
   OR OLD.route_id IS NOT NEW.route_id
   OR OLD.model_display_name IS NOT NEW.model_display_name
   OR OLD.api_key_id IS NOT NEW.api_key_id
+  OR OLD.project_id IS NOT NEW.project_id
   OR OLD.started_at IS NOT NEW.started_at
 BEGIN
     DELETE FROM stats_model_breakdown_checkpoints
@@ -3518,10 +3957,11 @@ BEGIN
 END;
 
 CREATE TRIGGER stats_usage_attempt_update
-AFTER UPDATE OF id, model_turn_id, run_id, backend_kind, provider_id, provider_name, worker_id, worker_name, engine_id, route_purpose, status, error_source, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, first_token_ms, duration_ms, image_count, input_characters, audio_duration_ms, cost_basis, cost_usd_nanos, cost_custom_nanos, billing_state, billing_usd_nanos, billing_custom_nanos ON target_attempt_observations
+AFTER UPDATE OF id, model_turn_id, run_id, project_id, backend_kind, provider_id, provider_name, worker_id, worker_name, engine_id, route_purpose, status, error_source, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, first_token_ms, duration_ms, image_count, input_characters, audio_duration_ms, cost_basis, cost_usd_nanos, cost_custom_nanos, billing_state, billing_usd_nanos, billing_custom_nanos ON target_attempt_observations
 WHEN OLD.id IS NOT NEW.id
     OR OLD.model_turn_id IS NOT NEW.model_turn_id
     OR OLD.run_id IS NOT NEW.run_id
+    OR OLD.project_id IS NOT NEW.project_id
     OR OLD.backend_kind IS NOT NEW.backend_kind
     OR OLD.provider_id IS NOT NEW.provider_id
     OR OLD.provider_name IS NOT NEW.provider_name
@@ -3879,13 +4319,15 @@ BEGIN
 END;
 
 CREATE TRIGGER stats_usage_turn_update
-AFTER UPDATE OF id, route_id, route_purpose, model_display_name, api_key_id, api_key_name, started_at, finished_at ON model_turn_observations
+AFTER UPDATE OF id, route_id, route_purpose, model_display_name, api_key_id, api_key_name, project_id, project_name, started_at, finished_at ON model_turn_observations
 WHEN OLD.id IS NOT NEW.id
     OR OLD.route_id IS NOT NEW.route_id
     OR OLD.route_purpose IS NOT NEW.route_purpose
     OR OLD.model_display_name IS NOT NEW.model_display_name
     OR OLD.api_key_id IS NOT NEW.api_key_id
     OR OLD.api_key_name IS NOT NEW.api_key_name
+    OR OLD.project_id IS NOT NEW.project_id
+    OR OLD.project_name IS NOT NEW.project_name
     OR OLD.started_at IS NOT NEW.started_at
     OR OLD.finished_at IS NOT NEW.finished_at
 BEGIN

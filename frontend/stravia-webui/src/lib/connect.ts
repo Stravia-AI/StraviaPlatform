@@ -1,7 +1,7 @@
 import * as m from '#lib/paraglide/messages.js'
 import type { CapabilityStatus } from '#lib/capability-status.js'
 import { effectiveModelDisplayName } from '#lib/logical-model.js'
-import type { ApiKey, Route, RoutePurpose, ThinkingLevel } from '#lib/types.js'
+import type { ApiKey, Project, Route, RoutePurpose, ThinkingLevel } from '#lib/types.js'
 
 export type CodeLanguage = 'python' | 'typescript' | 'curl'
 export type GatewayProtocol = 'openai-compatible' | 'open-responses' | 'anthropic-messages' | 'google-gemini'
@@ -153,14 +153,29 @@ export function defineClientModel(model: Route): ClientModelDefinition {
   }
 }
 
-export function apiKeyAllowsModel(key: Pick<ApiKey, 'allow_all_models' | 'model_ids'>, modelId: string): boolean {
-  return key.allow_all_models || key.model_ids.includes(modelId)
+export type ProjectRouteScope = Pick<Project, 'id' | 'is_enabled' | 'expires_at' | 'allow_all_models' | 'model_ids'>
+
+export function projectAllowsModel(
+  project: Pick<Project, 'allow_all_models' | 'model_ids'> | undefined,
+  modelId: string,
+): boolean {
+  if (!project) return false
+  return project.allow_all_models || project.model_ids.includes(modelId)
+}
+
+export function apiKeyAllowsModel(
+  key: Pick<ApiKey, 'project_id'>,
+  modelId: string,
+  projectsById?: ReadonlyMap<string, Pick<Project, 'allow_all_models' | 'model_ids'>>,
+): boolean {
+  if (!projectsById) return true
+  return projectAllowsModel(projectsById.get(key.project_id), modelId)
 }
 
 export function apiKeyHasWebSearch(
-  key: Pick<ApiKey, 'transparent_injection_enabled' | 'transparent_injections'>,
+  key: Pick<ApiKey, 'transparent_injection_enabled'>,
 ): boolean {
-  return key.transparent_injection_enabled && key.transparent_injections.includes('web_search')
+  return key.transparent_injection_enabled
 }
 
 export function cliToolSupportsWebSearchNotice(toolId: CliToolId): boolean {
@@ -172,7 +187,7 @@ export type ConnectWebSearchNoticeState =
 
 export function connectWebSearchNoticeState(
   webSearchStatus: CapabilityStatus,
-  apiKey: Pick<ApiKey, 'transparent_injection_enabled' | 'transparent_injections'> | undefined,
+  apiKey: Pick<ApiKey, 'transparent_injection_enabled'> | undefined,
 ): ConnectWebSearchNoticeState {
   const keyHasWebSearch = apiKey ? apiKeyHasWebSearch(apiKey) : undefined
   if (webSearchStatus === 'enabled') {
@@ -223,10 +238,30 @@ export function apiKeyReadOnlyReason(
   return null
 }
 
-export function eligibleConnectKeys(keys: readonly ApiKey[], models: readonly Route[]): ApiKey[] {
+export function projectReadOnlyReason(
+  project: Pick<Project, 'is_enabled' | 'expires_at'> | undefined,
+  now = Date.now(),
+): 'deleted' | 'disabled' | 'expired' | null {
+  if (!project) return 'deleted'
+  if (!project.is_enabled) return 'disabled'
+  if (!(apiKeyExpiryTime(project.expires_at) > now)) return 'expired'
+  return null
+}
+
+export function eligibleConnectKeys(
+  keys: readonly ApiKey[],
+  models: readonly Route[],
+  projects?: readonly ProjectRouteScope[],
+): ApiKey[] {
   const now = Date.now()
+  const projectsById = projects ? new Map(projects.map((project) => [project.id, project])) : undefined
   return keys.filter((key) => {
     if (apiKeyReadOnlyReason(key, now)) return false
+    if (projectsById) {
+      const project = projectsById.get(key.project_id)
+      if (projectReadOnlyReason(project, now)) return false
+      return models.some((model) => model.is_enabled && projectAllowsModel(project, model.id))
+    }
     return models.some((model) => model.is_enabled && apiKeyAllowsModel(key, model.id))
   })
 }

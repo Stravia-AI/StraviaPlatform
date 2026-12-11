@@ -255,20 +255,32 @@ impl ImageGatewayError {
                 AuthFailure::Missing => Self::unauthorized("missing_api_key", "Missing API key"),
                 AuthFailure::Invalid => Self::unauthorized("invalid_api_key", "Invalid API key"),
                 AuthFailure::Expired => Self::unauthorized("expired_api_key", "API key expired"),
+                AuthFailure::ProjectExpired => {
+                    Self::unauthorized("expired_project", "Project expired")
+                }
             },
             GatewayError::Forbidden { reason } => match reason {
                 AccessDenial::ModelNotAllowed => Self::forbidden(
                     "model_not_allowed",
                     "API key is not authorized for the requested model",
                 ),
+                AccessDenial::ProjectDisabled => {
+                    Self::forbidden("project_disabled", "Project disabled")
+                }
                 AccessDenial::IpDenied => Self::forbidden("ip_denied", "Client IP is not allowed"),
                 AccessDenial::Custom(msg) => Self::forbidden("access_denied", msg),
             },
             GatewayError::ApiKeySpendLimitReached => {
                 Self::rate_limited("api_key_spend_limit_reached", "API key spend limit reached")
             }
+            GatewayError::ProjectSpendLimitReached => {
+                Self::rate_limited("project_spend_limit_reached", "Project spend limit reached")
+            }
             GatewayError::PrincipalRpmExceeded { .. } => {
                 Self::rate_limited("rate_limit_exceeded", "API key RPM limit exceeded")
+            }
+            GatewayError::ProjectRpmExceeded { .. } => {
+                Self::rate_limited("project_rate_limit_exceeded", "Project RPM limit exceeded")
             }
             other => Self::internal(other.to_string()),
         }
@@ -1320,9 +1332,15 @@ impl ImageGenerationService {
         let principal = authenticated.principal.clone();
         ingress_observer
             .set_authenticated_source(principal.api_key_id(), &authenticated.api_key_name);
+        ingress_observer
+            .set_authenticated_project(&authenticated.project_id, &authenticated.project_name);
 
         // 2. Execution policy check (`PolicyResolver`).
-        let policy_ctx = PolicyRequestContext::inference(principal.api_key_id(), &validated.model);
+        let policy_ctx = PolicyRequestContext::inference(
+            principal.api_key_id(),
+            &authenticated.project_id,
+            &validated.model,
+        );
         let execution_policy = match self.gateway.policy_resolver.resolve(&policy_ctx).await {
             Ok(policy) => {
                 if !policy.allows_route(&validated.model) {
@@ -1353,34 +1371,48 @@ impl ImageGenerationService {
             }
         };
 
-        // 3. SpendLimit pre-check & API Key Root RPM admission.
+        // 3. SpendLimit pre-check & Dual-Layer Root RPM admission.
         let rpm_limit = execution_policy.tighten_rpm_limit(authenticated.rpm_limit);
         let spend_limit_nanos =
             execution_policy.tighten_spend_limit(authenticated.spend_limit_nanos);
 
         if let Err(err) = self
             .gateway
-            .check_api_key_spend_limit(principal.api_key_id(), spend_limit_nanos)
+            .check_dual_spend_limits(
+                &authenticated.project_id,
+                authenticated.project_spend_limit_nanos,
+                principal.api_key_id(),
+                spend_limit_nanos,
+            )
             .await
         {
+            let code = match &err {
+                GatewayError::ProjectSpendLimitReached => "project_spend_limit",
+                _ => "spend_limit",
+            };
             let image_err = ImageGatewayError::from_gateway_error(err);
             ingress_observer.reject_pending(RejectedOutcome {
                 stage: "admission".to_owned(),
-                code: "spend_limit".to_owned(),
+                code: code.to_owned(),
                 status_code: image_err.status_code,
                 failure: None,
             });
             return Err(image_err);
         }
-        if let Err(err) = self
-            .gateway
-            .principal_admission
-            .acquire(&principal, rpm_limit)
-        {
+        if let Err(err) = self.gateway.acquire_dual_rpm(
+            &authenticated.project_id,
+            authenticated.project_rpm_limit,
+            &principal,
+            rpm_limit,
+        ) {
+            let code = match &err {
+                GatewayError::ProjectRpmExceeded { .. } => "project_rpm_limit",
+                _ => "rpm_limit",
+            };
             let image_err = ImageGatewayError::from_gateway_error(err);
             ingress_observer.reject_pending(RejectedOutcome {
                 stage: "admission".to_owned(),
-                code: "rpm_limit".to_owned(),
+                code: code.to_owned(),
                 status_code: image_err.status_code,
                 failure: None,
             });

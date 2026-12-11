@@ -49,8 +49,12 @@ pub struct ReadExposureScope {
 
 impl ReadExposureScope {
     pub const NONE: Self = Self::new(false, false);
-    /// Explicit declarations and MCP; never includes History Recall.
-    pub const FULL: Self = Self::new(true, true);
+    /// Explicit declarations and MCP; execution still checks live project capability gates.
+    pub const FULL: Self = Self {
+        networking: true,
+        media: true,
+        history: true,
+    };
 
     pub const fn new(networking: bool, media: bool) -> Self {
         Self {
@@ -60,8 +64,6 @@ impl ReadExposureScope {
         }
     }
 
-    /// History Recall is granted only by transparent-injection read planning for
-    /// a Key that selects it; no constructor or constant includes it implicitly.
     pub const fn with_history(self) -> Self {
         Self {
             history: true,
@@ -94,27 +96,23 @@ impl ReadExposureScope {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TransparentInjectionSnapshot {
     pub enabled: bool,
-    pub web_search: bool,
-    pub media_understanding: bool,
-    pub media_generation: bool,
-    pub history_recall: bool,
 }
 
 impl TransparentInjectionSnapshot {
     pub const fn effective_web_search(self) -> bool {
-        self.enabled && self.web_search
+        self.enabled
     }
 
     pub const fn effective_media_understanding(self) -> bool {
-        self.enabled && self.media_understanding
+        self.enabled
     }
 
     pub const fn effective_media_generation(self) -> bool {
-        self.enabled && self.media_generation
+        self.enabled
     }
 
     pub const fn effective_history_recall(self) -> bool {
-        self.enabled && self.history_recall
+        self.enabled
     }
 }
 

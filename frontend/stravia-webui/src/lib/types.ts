@@ -1,5 +1,6 @@
 export * from './types/provider'
 export * from './types/route'
+export * from './types/project'
 export * from './types/api-key'
 export * from './types/web'
 export * from './types/stats'
@@ -36,6 +37,7 @@ export type CustomCredentialRuleSpec =
 
 export interface CustomCredentialRule {
   id: string
+  project_id?: string | null
   name: string
   description: string
   enabled: boolean

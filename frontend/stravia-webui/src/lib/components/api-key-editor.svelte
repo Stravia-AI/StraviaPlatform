@@ -2,7 +2,6 @@
 import * as m from '#lib/paraglide/messages.js'
 import { resolve } from '$app/paths'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
-import ChevronsUpDownIcon from '@lucide/svelte/icons/chevrons-up-down'
 import CopyIcon from '@lucide/svelte/icons/copy'
 import type { MouseEventHandler } from 'svelte/elements'
 import { toast } from 'svelte-sonner'
@@ -12,12 +11,10 @@ import { copyText } from '#lib/clipboard.js'
 import { DraftBaseline, DraftGuard } from '#lib/draft-guard.svelte.js'
 import { formatLogTime } from '#lib/format.js'
 
-import { effectiveModelDisplayName, logicalModelSecondaryId, sortLogicalModels } from '#lib/logical-model.js'
 import type { CapabilityStatus } from '#lib/capability-status.js'
 import { displayCurrency, formatAmount } from '#lib/money.js'
 
 import type { ApiKey, Route } from '#lib/types.js'
-import { TRANSPARENT_INJECTIONS, type TransparentInjection } from '#lib/types/api-key.js'
 import DraftDiscardDialog from '#lib/components/draft-discard-dialog.svelte'
 import ExtensionSlot from '#lib/components/extension-slot.svelte'
 import PageHeader from '#lib/components/page-header.svelte'
@@ -25,33 +22,31 @@ import SettingRow from '#lib/components/setting-row.svelte'
 import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js'
 import * as Field from '#lib/components/ui/field/index.js'
 import { Button, buttonVariants } from '#lib/components/ui/button/index.js'
-import * as Command from '#lib/components/ui/command/index.js'
 import SecretInput from '#lib/components/secret-input.svelte'
 import * as InputGroup from '#lib/components/ui/input-group/index.js'
 import { Input } from '#lib/components/ui/input/index.js'
-import * as Popover from '#lib/components/ui/popover/index.js'
+import * as Select from '#lib/components/ui/select/index.js'
 import * as Sheet from '#lib/components/ui/sheet/index.js'
 import { Spinner } from '#lib/components/ui/spinner/index.js'
 import { Switch } from '#lib/components/ui/switch/index.js'
+import { DEFAULT_PROJECT_ID } from '#lib/types/project.js'
 
 interface KeyForm {
   key: string
   customKey: boolean
   name: string
+  projectId: string
   rpmLimit: string
   spendLimit: string
   expiresAt: string
   enabled: boolean
-  mcpAccessEnabled: boolean
   transparentInjectionEnabled: boolean
-  transparentInjections: TransparentInjection[]
-  allowAllModels: boolean
-  modelIds: string[]
 }
 
 interface Props {
   open?: boolean
   apiKey?: ApiKey
+  defaultProjectId?: string
   models: Route[]
   webSearchStatus: CapabilityStatus
   mediaUnderstandingStatus: CapabilityStatus
@@ -63,6 +58,7 @@ interface Props {
 let {
   open = $bindable(false),
   apiKey,
+  defaultProjectId,
   models,
   webSearchStatus,
   mediaUnderstandingStatus,
@@ -72,18 +68,24 @@ let {
 }: Props = $props()
 
 const queryClient = useQueryClient()
+const projectsQuery = createQuery(() => ({ queryKey: ['projects'], queryFn: admin.projects.list }))
+const projects = $derived(projectsQuery.data ?? [])
 const capabilitiesQuery = createQuery(() => capabilitiesQueryOptions())
 const capabilities = $derived(capabilitiesQuery.data?.capabilities ?? [])
 const currencyQuery = createQuery(() => currencyQueryOptions())
 const currency = $derived(currencyQuery.data ?? null)
 const display = $derived(displayCurrency(currency))
 let form = $state(keyForm())
+const selectedProjectLabel = $derived(
+  projects.find((project) => project.id === form.projectId)?.name ??
+    apiKey?.project_name ??
+    form.projectId,
+)
 let saving = $state(false)
 let resettingSpend = $state(false)
 let resetConfirmOpen = $state(false)
 let createdSecret = $state<string>()
 const secretResetKey = $derived(`${open}:${apiKey?.id ?? 'new'}`)
-let modelPickerOpen = $state(false)
 // 草稿离开保护：创建成功后密钥只读展示，不再是草稿。
 const baseline = new DraftBaseline(() => form)
 const guard = new DraftGuard({ dirty: () => !createdSecret && baseline.dirty, busy: () => saving })
@@ -92,24 +94,18 @@ const spendLimitIssue = $derived.by(() => {
   if (!value) return ''
   return /^(?:0|[1-9]\d*)(?:\.\d+)?$/.test(value) && Number(value) > 0 ? '' : m.spend_limit_invalid()
 })
-const sortedModels = $derived(sortLogicalModels(models))
-const allowedModels = $derived(sortedModels.filter((model) => form.modelIds.includes(model.id)))
-const unallowedModels = $derived(sortedModels.filter((model) => !form.modelIds.includes(model.id)))
 
 function keyForm(source: ApiKey | undefined = apiKey): KeyForm {
   return {
     key: source?.key ?? '',
     customKey: source != null,
     name: source?.name ?? '',
+    projectId: source?.project_id ?? defaultProjectId ?? DEFAULT_PROJECT_ID,
     rpmLimit: source?.rpm_limit ? String(source.rpm_limit) : '',
     spendLimit: source?.spend_limit == null ? '' : String(source.spend_limit),
     expiresAt: source?.expires_at ? toDateTimeLocal(source.expires_at) : '',
     enabled: source?.is_enabled ?? true,
-    mcpAccessEnabled: source?.mcp_access_enabled ?? false,
     transparentInjectionEnabled: source?.transparent_injection_enabled ?? false,
-    transparentInjections: [...(source?.transparent_injections ?? [])],
-    allowAllModels: source?.allow_all_models ?? true,
-    modelIds: source ? [...source.model_ids] : [],
   }
 }
 
@@ -118,34 +114,6 @@ function toDateTimeLocal(value: string): string {
   if (Number.isNaN(date.valueOf())) return ''
   const offset = date.getTimezoneOffset() * 60_000
   return new Date(date.valueOf() - offset).toISOString().slice(0, 16)
-}
-
-function setInjectionChecked(injection: TransparentInjection, checked: boolean): void {
-  form.transparentInjections = TRANSPARENT_INJECTIONS.filter((item) =>
-    item === injection ? checked : form.transparentInjections.includes(item),
-  )
-}
-
-function setModelChecked(modelId: string, checked: boolean): void {
-  if (checked) {
-    if (!form.modelIds.includes(modelId)) form.modelIds = [...form.modelIds, modelId]
-    return
-  }
-  form.modelIds = form.modelIds.filter((id) => id !== modelId)
-}
-
-function setAllowAllModels(checked: boolean): void {
-  form.allowAllModels = checked
-  if (checked) {
-    form.modelIds = []
-    modelPickerOpen = false
-    return
-  }
-  if (!apiKey) {
-    form.modelIds = []
-    return
-  }
-  form.modelIds = apiKey.allow_all_models ? models.map((model) => model.id) : [...apiKey.model_ids]
 }
 
 function setOpen(next: boolean): void {
@@ -209,14 +177,11 @@ async function saveKey(): Promise<void> {
     const input = {
       key: apiKey || form.customKey ? form.key.trim() : undefined,
       name: form.name.trim(),
+      project_id: form.projectId || DEFAULT_PROJECT_ID,
       rpm_limit: form.rpmLimit === '' || form.rpmLimit == null ? null : Number(form.rpmLimit),
       spend_limit: form.spendLimit.trim() || null,
-      mcp_access_enabled: form.mcpAccessEnabled,
       transparent_injection_enabled: form.transparentInjectionEnabled,
-      transparent_injections: form.transparentInjections,
       expires_at: form.expiresAt ? new Date(form.expiresAt).toISOString() : undefined,
-      allow_all_models: form.allowAllModels,
-      model_ids: form.allowAllModels ? [] : form.modelIds,
     }
     if (apiKey) {
       await admin.apiKeys.update(apiKey.id, { ...input, is_enabled: form.enabled })
@@ -229,7 +194,10 @@ async function saveKey(): Promise<void> {
       baseline.reset()
       toast.success(m.api_key_editor_api_key_created_copy_now_not_shown_again())
     }
-    await queryClient.invalidateQueries({ queryKey: ['api-keys'] })
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ['api-keys'] }),
+      queryClient.invalidateQueries({ queryKey: ['projects'] }),
+    ])
     savedExisting = apiKey != null
   } catch (error) {
     toast.error(localizeBackendErrorMessage(error))
@@ -262,6 +230,31 @@ async function saveKey(): Promise<void> {
     <Field.Field>
       <Field.Label for="api-key-name">{m.common_name()}</Field.Label>
       <Input id="api-key-name" bind:value={form.name} required />
+    </Field.Field>
+    <Field.Field>
+      <Field.Label for="api-key-project" hint={m.api_key_editor_project_hint()}>
+        {m.api_key_editor_project()}
+      </Field.Label>
+      <Select.Root
+        type="single"
+        value={form.projectId}
+        onValueChange={(value) => {
+          if (value) form.projectId = value
+        }}>
+        <Select.Trigger id="api-key-project" class="w-full">
+          <span class="truncate">{selectedProjectLabel}</span>
+        </Select.Trigger>
+        <Select.Content>
+          {#each projects as project (project.id)}
+            <Select.Item value={project.id} label={project.name}>
+              <span>{project.name}</span>
+              {#if project.is_default}
+                <span class="ms-2 text-xs text-muted-foreground">({m.projects_default_badge()})</span>
+              {/if}
+            </Select.Item>
+          {/each}
+        </Select.Content>
+      </Select.Root>
     </Field.Field>
     {#if !apiKey}
       <SettingRow
@@ -365,104 +358,8 @@ async function saveKey(): Promise<void> {
       </SettingRow>
     {/if}
     <SettingRow
-      title={m.api_key_editor_allow_all_models()}
-      description={m.api_key_editor_unrestricted_model_scope_help()}
-      layout="inline">
-      {#snippet children({ titleId, descriptionId })}
-        <Switch
-          id="api-key-allow-all-models"
-          aria-labelledby={titleId}
-          aria-describedby={descriptionId}
-          checked={form.allowAllModels}
-          onCheckedChange={setAllowAllModels} />
-      {/snippet}
-    </SettingRow>
-    {#if !form.allowAllModels}
-      <SettingRow title={m.api_key_editor_allowed_models()} layout="stacked" nested>
-        <Popover.Root bind:open={modelPickerOpen}>
-          <Popover.Trigger>
-            {#snippet child({ props })}
-              <Button
-                {...props}
-                id="api-key-model-picker"
-                type="button"
-                variant="outline"
-                class="w-full min-w-0 justify-between font-normal"
-                role="combobox"
-                aria-label={m.api_key_editor_select_allowed_models()}
-                aria-expanded={modelPickerOpen}>
-                <span class="truncate text-left">
-                  {m.api_key_editor_allowed_model_count({ count: allowedModels.length })}
-                </span>
-                <ChevronsUpDownIcon data-icon="inline-end" class="ml-auto opacity-50" />
-              </Button>
-            {/snippet}
-          </Popover.Trigger>
-          <Popover.Content align="start" class="w-(--bits-popover-anchor-width) p-0">
-            <Command.Root label={m.api_key_editor_select_allowed_models()}>
-              <Command.Input
-                placeholder={m.api_key_editor_search_models()}
-                aria-label={m.api_key_editor_search_models()} />
-              <Command.List>
-                <Command.Empty forceMount={sortedModels.length === 0}>
-                  {m.api_key_editor_no_models_found()}
-                </Command.Empty>
-                {#if allowedModels.length > 0}
-                  <Command.Group heading={m.api_key_editor_allowed_models()}>
-                    {#each allowedModels as model (model.id)}
-                      <Command.Item
-                        value={model.id}
-                        keywords={[effectiveModelDisplayName(model), model.model_id]}
-                        data-checked
-                        onSelect={() => setModelChecked(model.id, false)}>
-                        <span class="min-w-0 flex-1 truncate">{effectiveModelDisplayName(model)}</span>
-                        {#if logicalModelSecondaryId(model)}
-                          <span class="truncate font-technical text-xs text-muted-foreground">{model.model_id}</span>
-                        {/if}
-                      </Command.Item>
-                    {/each}
-                  </Command.Group>
-                {/if}
-                {#if allowedModels.length > 0 && unallowedModels.length > 0}
-                  <Command.Separator />
-                {/if}
-                {#if unallowedModels.length > 0}
-                  <Command.Group heading={m.api_key_editor_unallowed_models()}>
-                    {#each unallowedModels as model (model.id)}
-                      <Command.Item
-                        value={model.id}
-                        keywords={[effectiveModelDisplayName(model), model.model_id]}
-                        onSelect={() => setModelChecked(model.id, true)}>
-                        <span class="min-w-0 flex-1 truncate">{effectiveModelDisplayName(model)}</span>
-                        {#if logicalModelSecondaryId(model)}
-                          <span class="truncate font-technical text-xs text-muted-foreground">{model.model_id}</span>
-                        {/if}
-                      </Command.Item>
-                    {/each}
-                  </Command.Group>
-                {/if}
-              </Command.List>
-            </Command.Root>
-          </Popover.Content>
-        </Popover.Root>
-      </SettingRow>
-    {/if}
-    <SettingRow
-      title={m.api_key_editor_allow_mcp_clients()}
-      description={m.api_key_editor_lets_key_call_stravia_tools_mcp()}
-      layout="inline">
-      {#snippet children({ titleId, descriptionId })}
-        <Switch
-          id="api-key-mcp-access"
-          aria-labelledby={titleId}
-          aria-describedby={descriptionId}
-          bind:checked={form.mcpAccessEnabled} />
-      {/snippet}
-    </SettingRow>
-    <SettingRow
       title={m.api_key_editor_transparent_injection()}
       description={m.api_key_editor_transparent_injection_help()}
-      hint={m.api_key_editor_choose_automatic_capabilities()}
       layout="inline">
       {#snippet children({ titleId, descriptionId })}
         <Switch
@@ -472,59 +369,6 @@ async function saveKey(): Promise<void> {
           bind:checked={form.transparentInjectionEnabled} />
       {/snippet}
     </SettingRow>
-    {#if form.transparentInjectionEnabled}
-      <SettingRow title={m.api_key_editor_media_understanding()} layout="inline" nested>
-        {#snippet note()}{@render capabilityNote(mediaUnderstandingStatus, 'media-understanding')}{/snippet}
-        {#snippet children({ titleId })}
-          <Switch
-            id="api-key-inject-media-understanding"
-            aria-labelledby={titleId}
-            checked={form.transparentInjections.includes('media_understanding')}
-            onCheckedChange={(checked: boolean) => setInjectionChecked('media_understanding', checked)}
-            disabled={mediaUnderstandingStatus !== 'enabled'}
-            aria-busy={mediaUnderstandingStatus === 'loading'} />
-        {/snippet}
-      </SettingRow>
-      <SettingRow title={m.api_key_editor_media_generation()} layout="inline" nested>
-        {#snippet note()}{@render capabilityNote(mediaGenerationStatus, 'media-generation')}{/snippet}
-        {#snippet children({ titleId })}
-          <Switch
-            id="api-key-inject-media-generation"
-            aria-labelledby={titleId}
-            checked={form.transparentInjections.includes('media_generation')}
-            onCheckedChange={(checked: boolean) => setInjectionChecked('media_generation', checked)}
-            disabled={mediaGenerationStatus !== 'enabled'}
-            aria-busy={mediaGenerationStatus === 'loading'} />
-        {/snippet}
-      </SettingRow>
-      <SettingRow
-        title={m.api_key_editor_history_recall()}
-        description={m.api_key_editor_history_recall_risk()}
-        hint={m.api_key_editor_history_recall_help()}
-        layout="inline"
-        nested>
-        {#snippet children({ titleId, descriptionId })}
-          <Switch
-            id="api-key-inject-history-recall"
-            aria-labelledby={titleId}
-            aria-describedby={descriptionId}
-            checked={form.transparentInjections.includes('history_recall')}
-            onCheckedChange={(checked: boolean) => setInjectionChecked('history_recall', checked)} />
-        {/snippet}
-      </SettingRow>
-      <SettingRow title={m.api_key_editor_web_search()} layout="inline" nested>
-        {#snippet note()}{@render capabilityNote(webSearchStatus, 'web-search')}{/snippet}
-        {#snippet children({ titleId })}
-          <Switch
-            id="api-key-inject-web-search"
-            aria-labelledby={titleId}
-            checked={form.transparentInjections.includes('web_search')}
-            onCheckedChange={(checked: boolean) => setInjectionChecked('web_search', checked)}
-            disabled={webSearchStatus !== 'enabled'}
-            aria-busy={webSearchStatus === 'loading'} />
-        {/snippet}
-      </SettingRow>
-    {/if}
   </div>
 {/snippet}
 
@@ -534,7 +378,7 @@ async function saveKey(): Promise<void> {
     {capabilities}
     props={{
       apiKeyId: apiKey?.id ?? null,
-      mcpAccessEnabled: form.mcpAccessEnabled,
+      mcpAccessEnabled: true,
       transparentInjectionEnabled: form.transparentInjectionEnabled,
       capabilities,
     }} />
@@ -543,7 +387,7 @@ async function saveKey(): Promise<void> {
     {capabilities}
     props={{
       apiKeyId: apiKey?.id ?? null,
-      mcpAccessEnabled: form.mcpAccessEnabled,
+      mcpAccessEnabled: true,
       transparentInjectionEnabled: form.transparentInjectionEnabled,
       capabilities,
     }} />

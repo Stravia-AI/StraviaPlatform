@@ -105,6 +105,7 @@ const workersQuery = createQuery(() => ({
 }))
 const modelsQuery = createQuery(() => ({ queryKey: ['models'], queryFn: admin.models.list }))
 const keysQuery = createQuery(() => ({ queryKey: ['api-keys'], queryFn: admin.apiKeys.list }))
+const projectsQuery = createQuery(() => ({ queryKey: ['projects'], queryFn: admin.projects.list }))
 
 const TAB_QUERY_DEFAULTS = { tab: 'interactions' } as const
 const WORKER_QUERY_DEFAULTS = { worker: 'all' } as const
@@ -126,6 +127,7 @@ interface LogsPersistedViewState {
   workerFilter?: string
   modelFilter?: string
   apiKeyFilter?: string
+  projectFilter?: string
   statusFilter?: ObservationStatusFilter
   minRunStop?: number
   clientErrorTypeFilter?: ClientErrorType | 'all'
@@ -148,6 +150,8 @@ function parseLogsViewState(value: unknown): LogsPersistedViewState | undefined 
   if (modelFilter) parsed.modelFilter = modelFilter
   const apiKeyFilter = parseString(value.apiKeyFilter)
   if (apiKeyFilter) parsed.apiKeyFilter = apiKeyFilter
+  const projectFilter = parseString(value.projectFilter)
+  if (projectFilter) parsed.projectFilter = projectFilter
   const statusFilter = parseEnum(value.statusFilter, OBSERVATION_STATUS_FILTERS)
   if (statusFilter !== undefined) parsed.statusFilter = statusFilter
   const minRunStop = parseFiniteNumber(value.minRunStop)
@@ -394,6 +398,7 @@ onMount(() => {
         workerFilter: urlWorker !== 'all' ? urlWorker : stored.workerFilter,
         modelFilter: stored.modelFilter,
         apiKeyFilter: stored.apiKeyFilter,
+        projectFilter: stored.projectFilter,
         statusFilter: stored.statusFilter,
         minRunStop: stored.minRunStop,
         clientErrorTypeFilter: stored.clientErrorTypeFilter,
@@ -447,6 +452,7 @@ $effect(() => {
     workerFilter: ws.workerFilter,
     modelFilter: ws.modelFilter,
     apiKeyFilter: ws.apiKeyFilter,
+    projectFilter: ws.projectFilter,
     statusFilter: parseEnum(ws.statusFilter, OBSERVATION_STATUS_FILTERS) ?? 'all',
     minRunStop: ws.minRunStop,
     clientErrorTypeFilter: ws.clientErrorTypeFilter,
@@ -1054,6 +1060,25 @@ async function downloadBundle(): Promise<void> {
                   {m.observation_all()}
                 </Select.Item>{#each keysQuery.data ?? [] as key (key.id)}<Select.Item value={key.id} label={key.name}>
                     {key.name}
+                  </Select.Item>{/each}
+              </Select.Group>
+            </Select.Content>
+          </Select.Root>
+        </Field.Field>
+        <Field.Field>
+          <Field.FieldLabel for="observation-project">{m.common_project()}</Field.FieldLabel><Select.Root
+            type="single"
+            bind:value={() => ws.projectFilter, (value: string) => ws.setProjectFilter(value)}>
+            <Select.Trigger id="observation-project" class="w-full">
+              {projectsQuery.data?.find((item) => item.id === ws.projectFilter)?.name ?? m.observation_all()}
+            </Select.Trigger><Select.Content>
+              <Select.Group>
+                <Select.Item value="all">
+                  {m.observation_all()}
+                </Select.Item>{#each projectsQuery.data ?? [] as project (project.id)}<Select.Item
+                    value={project.id}
+                    label={project.name}>
+                    {project.name}
                   </Select.Item>{/each}
               </Select.Group>
             </Select.Content>

@@ -166,7 +166,12 @@ async fn read_head_and_tail(
         let (_, bytes) = store
             .read_artifact_bounded(principal, artifact_id, SNIFF_HEAD_BYTES as u64)
             .await
-            .map_err(|_| {
+            .map_err(|error| {
+                tracing::warn!(
+                    artifact_id = artifact_id.as_str(),
+                    %error,
+                    "failed to read audio artifact for container sniffing"
+                );
                 MediaUnderstandingError::new(
                     "media_artifact_unavailable",
                     "Audio Artifact is unavailable",
@@ -177,7 +182,12 @@ async fn read_head_and_tail(
     let (_, head) = store
         .read_artifact_prefix(principal, artifact_id, SNIFF_HEAD_BYTES)
         .await
-        .map_err(|_| {
+        .map_err(|error| {
+            tracing::warn!(
+                artifact_id = artifact_id.as_str(),
+                %error,
+                "failed to read audio artifact prefix for container sniffing"
+            );
             MediaUnderstandingError::new(
                 "media_artifact_unavailable",
                 "Audio Artifact is unavailable",
@@ -277,12 +287,36 @@ pub(crate) struct GatewayAudioSttBridgeHost(pub Gateway);
 #[async_trait]
 impl AudioSttBridgeHost for GatewayAudioSttBridgeHost {
     async fn audio_config(&self) -> Result<SttBridgeAudioConfig, MediaUnderstandingError> {
-        let cfg = load_audio_config(&self.0.storage).await.map_err(|_| {
+        let cfg = load_audio_config(&self.0.storage).await.map_err(|error| {
+            tracing::warn!(%error, "failed to load global audio understanding config");
             MediaUnderstandingError::new(
                 "media_understanding_unavailable",
                 "Audio Understanding configuration is unavailable",
             )
         })?;
+        Ok(cfg.into())
+    }
+
+    async fn audio_config_for_principal(
+        &self,
+        principal: &Principal,
+    ) -> Result<SttBridgeAudioConfig, MediaUnderstandingError> {
+        let cfg = self
+            .0
+            .effective_project_config()
+            .resolve_audio_config_for_principal(principal)
+            .await
+            .map_err(|error| {
+                tracing::warn!(
+                    api_key_id = principal.api_key_id(),
+                    %error,
+                    "failed to resolve effective audio understanding config for principal"
+                );
+                MediaUnderstandingError::new(
+                    "media_understanding_unavailable",
+                    "Audio Understanding configuration is unavailable",
+                )
+            })?;
         Ok(cfg.into())
     }
 

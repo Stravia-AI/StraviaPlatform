@@ -7,6 +7,7 @@ use tokio::sync::RwLock;
 
 use crate::db::models::{
     ApiKeyStats, CreateProviderRecord, DEFAULT_FIRST_TOKEN_TIMEOUT_MS, DEFAULT_TARGET_COOLDOWN_MS,
+    ProjectStats,
     DEFAULT_TARGET_PRIORITY, DEFAULT_TARGET_RETRY_BUDGET, ModelStats, OAuthCredential, Provider,
     ProviderCredentialVersion, ProviderStats, PutRoute, RouteConfig, StatsOverview, StatsSeries,
     TargetConfig, UpdateProvider, UpsertOAuthCredential, WorkerStats,
@@ -22,9 +23,9 @@ use crate::provider_models::{
 
 use super::traits::{
     ApiKeySpend, ApiKeyStore, AuthAccessStore, MoneyStore, NewProviderCostPlan,
-    OAuthCredentialStore, ProviderConnectionCheckWrite, ProviderCostPlan, ProviderModelStore,
-    ProviderStore, RouteStore, SettingsStore, Storage, StorageBackend, StorageBootstrap,
-    StorageHealth, UsageStatsStore,
+    OAuthCredentialStore, ProjectSpend, ProviderConnectionCheckWrite, ProviderCostPlan,
+    ProviderModelStore, ProviderStore, RouteStore, SettingsStore, Storage, StorageBackend,
+    StorageBootstrap, StorageHealth, UsageStatsStore,
 };
 use crate::storage::money;
 
@@ -73,6 +74,8 @@ pub struct MemoryStorage {
         Arc<RwLock<std::collections::HashMap<String, crate::db::models::ProviderAccountHoldState>>>,
     provider_cost_plans: Arc<RwLock<Vec<ProviderCostPlan>>>,
     api_key_spends: Arc<RwLock<std::collections::HashMap<String, ApiKeySpend>>>,
+    project_spends: Arc<RwLock<std::collections::HashMap<String, ProjectSpend>>>,
+    projects: Arc<RwLock<Vec<crate::db::models::ProjectWithBindings>>>,
     plugin_store: PluginStore,
     pub(super) worker_state: Arc<RwLock<super::memory_workers::MemoryWorkerState>>,
 }
@@ -123,6 +126,24 @@ impl MemoryStorage {
             account_holds: Arc::new(RwLock::new(std::collections::HashMap::new())),
             provider_cost_plans: Arc::new(RwLock::new(Vec::new())),
             api_key_spends: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            project_spends: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            projects: Arc::new(RwLock::new(vec![crate::db::models::ProjectWithBindings {
+                id: crate::db::models::DEFAULT_PROJECT_ID.to_owned(),
+                name: "Default".to_owned(),
+                description: String::new(),
+                is_default: true,
+                is_enabled: true,
+                expires_at: None,
+                rpm_limit: None,
+                spend_limit_nanos: None,
+                spend: crate::storage::traits::ProjectSpend::default(),
+                allow_all_models: true,
+                model_ids: Vec::new(),
+                feature_overrides: serde_json::json!({}),
+                api_key_count: 0,
+                created_at: chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                updated_at: chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+            }])),
             plugin_store,
             worker_state: Arc::new(RwLock::new(
                 super::memory_workers::MemoryWorkerState::default(),
@@ -354,6 +375,9 @@ impl Storage for MemoryStorage {
     fn money(&self) -> &dyn MoneyStore {
         self
     }
+    fn projects(&self) -> Option<&dyn super::traits::ProjectStore> {
+        Some(self)
+    }
     fn api_keys(&self) -> Option<&dyn ApiKeyStore> {
         None
     }
@@ -368,6 +392,172 @@ impl Storage for MemoryStorage {
     }
     fn bootstrap(&self) -> &dyn StorageBootstrap {
         self
+    }
+}
+
+#[async_trait]
+impl super::traits::ProjectStore for MemoryStorage {
+    async fn list(&self) -> anyhow::Result<Vec<crate::db::models::ProjectWithBindings>> {
+        let spends = self.project_spends.read().await;
+        let mut projects = self.projects.read().await.clone();
+        for project in &mut projects {
+            project.spend = spends.get(&project.id).cloned().unwrap_or_default();
+        }
+        projects.sort_by(|a, b| {
+            b.is_default
+                .cmp(&a.is_default)
+                .then_with(|| a.created_at.cmp(&b.created_at))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(projects)
+    }
+
+    async fn get(&self, id: &str) -> anyhow::Result<Option<crate::db::models::ProjectWithBindings>> {
+        let spend = self
+            .project_spends
+            .read()
+            .await
+            .get(id)
+            .cloned()
+            .unwrap_or_default();
+        Ok(self
+            .projects
+            .read()
+            .await
+            .iter()
+            .find(|project| project.id == id)
+            .cloned()
+            .map(|mut project| {
+                project.spend = spend;
+                project
+            }))
+    }
+
+    async fn get_default(&self) -> anyhow::Result<Option<crate::db::models::ProjectWithBindings>> {
+        let spends = self.project_spends.read().await;
+        Ok(self
+            .projects
+            .read()
+            .await
+            .iter()
+            .find(|project| project.is_default)
+            .cloned()
+            .map(|mut project| {
+                project.spend = spends.get(&project.id).cloned().unwrap_or_default();
+                project
+            }))
+    }
+
+    async fn create(
+        &self,
+        input: crate::db::models::CreateProject,
+    ) -> anyhow::Result<crate::db::models::ProjectWithBindings> {
+        let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        let spend_limit_nanos = crate::storage::money::parse_spend_limit(input.spend_limit.as_deref())?;
+        let (allow_all_models, model_ids) =
+            crate::storage::resolve_create_model_scope(input.allow_all_models, &input.model_ids)?;
+        let project = crate::db::models::ProjectWithBindings {
+            id: stravia_runtime_contract::identifier::new_id(),
+            name: input.name.trim().to_owned(),
+            description: input.description.trim().to_owned(),
+            is_default: false,
+            is_enabled: input.is_enabled.unwrap_or(true),
+            expires_at: input
+                .expires_at
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty()),
+            rpm_limit: input.rpm_limit,
+            spend_limit_nanos,
+            spend: crate::storage::traits::ProjectSpend::default(),
+            allow_all_models,
+            model_ids,
+            feature_overrides: serde_json::json!({}),
+            api_key_count: 0,
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        self.projects.write().await.push(project.clone());
+        Ok(project)
+    }
+
+    async fn update(
+        &self,
+        id: &str,
+        input: crate::db::models::UpdateProject,
+    ) -> anyhow::Result<crate::db::models::ProjectWithBindings> {
+        let mut projects = self.projects.write().await;
+        let project = projects
+            .iter_mut()
+            .find(|project| project.id == id)
+            .context("project not found for update")?;
+        let current = crate::db::models::Project {
+            id: project.id.clone(),
+            name: project.name.clone(),
+            description: project.description.clone(),
+            is_default: project.is_default,
+            is_enabled: project.is_enabled,
+            expires_at: project.expires_at.clone(),
+            rpm_limit: project.rpm_limit,
+            spend_limit_nanos: project.spend_limit_nanos,
+            allow_all_models: project.allow_all_models,
+            feature_overrides_json: project.feature_overrides.clone(),
+            created_at: project.created_at.clone(),
+            updated_at: project.updated_at.clone(),
+        };
+        let merged = crate::storage::merge_project_update(current, input)?;
+        project.name = merged.name.trim().to_owned();
+        project.description = merged.description.trim().to_owned();
+        project.is_enabled = merged.is_enabled;
+        project.expires_at = merged
+            .expires_at
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty());
+        project.rpm_limit = merged.rpm_limit;
+        project.spend_limit_nanos = merged.spend_limit_nanos;
+        project.allow_all_models = merged.allow_all_models;
+        if let Some(model_ids) = merged.model_ids {
+            project.model_ids = model_ids;
+        }
+        project.updated_at = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        Ok(project.clone())
+    }
+
+    async fn update_feature_overrides(
+        &self,
+        id: &str,
+        feature_overrides: serde_json::Value,
+    ) -> anyhow::Result<crate::db::models::ProjectWithBindings> {
+        if !feature_overrides.is_object() {
+            anyhow::bail!("project feature overrides must be a JSON object");
+        }
+        let mut projects = self.projects.write().await;
+        let project = projects
+            .iter_mut()
+            .find(|project| project.id == id)
+            .context("project not found for update")?;
+        project.feature_overrides = feature_overrides;
+        project.updated_at = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        Ok(project.clone())
+    }
+
+    async fn delete(&self, id: &str) -> anyhow::Result<()> {
+        self.projects.write().await.retain(|project| project.id != id);
+        Ok(())
+    }
+
+    async fn exists_by_name(&self, name: &str, exclude_id: Option<&str>) -> anyhow::Result<bool> {
+        let needle = name.trim().to_lowercase();
+        Ok(self.projects.read().await.iter().any(|project| {
+            project.name.trim().to_lowercase() == needle
+                && exclude_id.is_none_or(|excluded| project.id != excluded)
+        }))
+    }
+
+    async fn list_api_key_ids_and_names(
+        &self,
+        _project_id: &str,
+    ) -> anyhow::Result<Vec<(String, String)>> {
+        Ok(Vec::new())
     }
 }
 
@@ -1238,6 +1428,14 @@ impl UsageStatsStore for MemoryStorage {
         &self,
         window: crate::db::models::StatsWindow,
     ) -> anyhow::Result<Vec<ApiKeyStats>> {
+        window.validate()?;
+        Ok(vec![])
+    }
+
+    async fn stats_by_project(
+        &self,
+        window: crate::db::models::StatsWindow,
+    ) -> anyhow::Result<Vec<ProjectStats>> {
         window.validate()?;
         Ok(vec![])
     }
@@ -2117,6 +2315,36 @@ impl MoneyStore for MemoryStorage {
             .write()
             .await
             .insert(api_key_id.to_string(), spend.clone());
+        Ok(spend)
+    }
+
+    async fn project_spend(&self, project_id: &str) -> anyhow::Result<ProjectSpend> {
+        Ok(self
+            .project_spends
+            .read()
+            .await
+            .get(project_id)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    async fn reset_project_spend(&self, project_id: &str) -> anyhow::Result<ProjectSpend> {
+        let exists = self
+            .projects
+            .read()
+            .await
+            .iter()
+            .any(|project| project.id == project_id);
+        anyhow::ensure!(exists, "project not found: {project_id}");
+        let spend = ProjectSpend {
+            spent_custom_nanos: 0,
+            spent_usd_unconverted_nanos: 0,
+            reset_at: Some(now_rfc3339()),
+        };
+        self.project_spends
+            .write()
+            .await
+            .insert(project_id.to_string(), spend.clone());
         Ok(spend)
     }
 }

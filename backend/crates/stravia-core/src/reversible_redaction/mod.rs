@@ -48,6 +48,87 @@ pub(crate) async fn read_policy(
         enabled,
         disabled_rules: Arc::new(policy::parse_disabled_rules(disabled.as_deref())?),
         retention: retention.window(),
+        project_id: None,
+        global_custom_rule_overrides: Arc::default(),
+    })
+}
+
+/// 按项目解析有效脱敏策略：先读取全局策略，再与项目的 `feature_overrides_json` 合并。
+/// 任一存储读取或 JSON 反序列化失败均 fail-closed 返回 `RedactionError::Storage`。
+pub(crate) async fn read_policy_for_project(
+    storage: &DynStorage,
+    retention: &HistoryRetention,
+    project_id: &str,
+) -> Result<RedactionPolicy, RedactionError> {
+    let global = read_policy(storage, retention).await?;
+    let overrides_json = if let Some(auth) = storage.auth() {
+        match auth.find_project_by_id(project_id).await {
+            Ok(Some(project)) => project.feature_overrides_json,
+            Ok(None) => {
+                if let Some(store) = storage.projects() {
+                    store
+                        .get(project_id)
+                        .await
+                        .map_err(|error| {
+                            tracing::warn!(
+                                project_id,
+                                %error,
+                                "failed to load project for reversible redaction policy"
+                            );
+                            RedactionError::Storage
+                        })?
+                        .ok_or(RedactionError::Storage)?
+                        .feature_overrides
+                } else {
+                    return Err(RedactionError::Storage);
+                }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    project_id,
+                    %error,
+                    "failed to query auth project for reversible redaction policy"
+                );
+                return Err(RedactionError::Storage);
+            }
+        }
+    } else if let Some(store) = storage.projects() {
+        store
+            .get(project_id)
+            .await
+            .map_err(|error| {
+                tracing::warn!(
+                    project_id,
+                    %error,
+                    "failed to load project for reversible redaction policy"
+                );
+                RedactionError::Storage
+            })?
+            .ok_or(RedactionError::Storage)?
+            .feature_overrides
+    } else {
+        serde_json::json!({})
+    };
+    let overrides = crate::project_features::ProjectFeatureOverrides::from_json(&overrides_json)
+        .map_err(|error| {
+            tracing::warn!(
+                project_id,
+                %error,
+                "failed to parse project feature overrides for reversible redaction policy"
+            );
+            RedactionError::Storage
+        })?;
+    let effective = crate::project_features::merge_reversible_redaction(
+        global.enabled,
+        &global.disabled_rules,
+        &overrides.reversible_redaction,
+    );
+    Ok(RedactionPolicy {
+        enabled: effective.enabled,
+        disabled_rules: Arc::new(effective.disabled_builtin_rules.into_iter().collect()),
+        retention: global.retention,
+        project_id: Some(project_id.to_owned()),
+        global_custom_rule_overrides: Arc::new(effective.global_custom_rule_overrides),
     })
 }
 
@@ -55,6 +136,37 @@ pub(crate) async fn read_policy(
 impl RedactionHost for SettingsHost {
     async fn policy(&self) -> Result<RedactionPolicy, RedactionError> {
         read_policy(&self.storage, &self.retention).await
+    }
+
+    async fn policy_for_project(&self, project_id: &str) -> Result<RedactionPolicy, RedactionError> {
+        read_policy_for_project(&self.storage, &self.retention, project_id).await
+    }
+
+    async fn policy_for_principal(
+        &self,
+        principal: &Principal,
+    ) -> Result<RedactionPolicy, RedactionError> {
+        let Some(auth) = self.storage.auth() else {
+            return read_policy(&self.storage, &self.retention).await;
+        };
+        let record = auth
+            .find_api_key_by_id(principal.api_key_id())
+            .await
+            .map_err(|error| {
+                tracing::warn!(
+                    api_key_id = principal.api_key_id(),
+                    %error,
+                    "failed to load API key for reversible redaction policy"
+                );
+                RedactionError::Storage
+            })?;
+        match record {
+            Some(key) if !key.project_id.trim().is_empty() => {
+                read_policy_for_project(&self.storage, &self.retention, &key.project_id).await
+            }
+            Some(_) => read_policy(&self.storage, &self.retention).await,
+            None => read_policy(&self.storage, &self.retention).await,
+        }
     }
 }
 
@@ -145,6 +257,14 @@ impl ReversibleRedaction {
         self.capability.test_text(text).await
     }
 
+    pub(crate) async fn test_text_for_project(
+        &self,
+        project_id: &str,
+        text: String,
+    ) -> Result<Vec<stravia_credential_protection::CredentialMatch>, RedactionError> {
+        self.capability.test_text_for_project(project_id, text).await
+    }
+
     pub(crate) async fn locate_text(
         &self,
         text: String,
@@ -191,6 +311,17 @@ impl RuleScopeSource for ReversibleRedaction {
     async fn rule_scope(&self) -> Result<RuleScope, RedactionError> {
         self.capability.rule_scope().await
     }
+
+    async fn rule_scope_for_principal(
+        &self,
+        principal: &Principal,
+    ) -> Result<RuleScope, RedactionError> {
+        self.capability.rule_scope_for_principal(principal).await
+    }
+
+    async fn rule_scope_for_project(&self, project_id: &str) -> Result<RuleScope, RedactionError> {
+        self.capability.rule_scope_for_project(project_id).await
+    }
 }
 
 #[cfg(test)]
@@ -203,3 +334,5 @@ mod disabled_rule_tests;
 mod expiry_tests;
 #[cfg(test)]
 mod mapping_tests;
+#[cfg(test)]
+mod project_redaction_tests;

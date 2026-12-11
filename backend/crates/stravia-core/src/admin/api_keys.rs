@@ -24,20 +24,18 @@ impl AdminService {
         }
         let rpm_limit = validate_rpm_limit(input.rpm_limit)?;
         let expires_at = normalize_api_key_expiry(input.expires_at)?;
-        let (allow_all_models, model_ids) =
-            crate::storage::resolve_create_model_scope(input.allow_all_models, &input.model_ids)?;
+        let project_id = self
+            .resolve_project_id_for_api_key(input.project_id.as_deref())
+            .await?;
         let result = self
             .api_keys_store()?
             .create(crate::db::models::CreateApiKey {
                 key,
                 name,
+                project_id: Some(project_id),
                 rpm_limit,
-                mcp_access_enabled: input.mcp_access_enabled,
                 transparent_injection_enabled: input.transparent_injection_enabled,
-                transparent_injections: input.transparent_injections,
                 expires_at,
-                allow_all_models: Some(allow_all_models),
-                model_ids,
                 spend_limit: input.spend_limit,
             })
             .await?;
@@ -73,25 +71,23 @@ impl AdminService {
             None => current.rpm_limit,
         };
         let is_enabled = input.is_enabled.unwrap_or(current.is_enabled);
-        let mcp_access_enabled = input
-            .mcp_access_enabled
-            .unwrap_or(current.mcp_access_enabled);
         let transparent_injection_enabled = input
             .transparent_injection_enabled
             .unwrap_or(current.transparent_injection_enabled);
-        let transparent_injections = input
-            .transparent_injections
-            .unwrap_or(current.transparent_injections);
         let expires_at = match input.expires_at {
             Some(value) => Some(normalize_api_key_expiry(value)?),
             None => None,
         };
-        let (allow_all_models, model_ids) = crate::storage::resolve_update_model_scope(
-            current.allow_all_models,
-            input.allow_all_models,
-            input.model_ids.as_deref(),
-        )?;
-
+        let project_id = match input.project_id {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    anyhow::bail!("project_id must not be empty");
+                }
+                Some(self.resolve_project_id_for_api_key(Some(trimmed)).await?)
+            }
+            None => None,
+        };
         let result = self
             .api_keys_store()?
             .update(
@@ -99,14 +95,11 @@ impl AdminService {
                 UpdateApiKey {
                     key,
                     name: Some(name),
+                    project_id,
                     rpm_limit: Some(rpm_limit),
                     is_enabled: Some(is_enabled),
-                    mcp_access_enabled: Some(mcp_access_enabled),
                     transparent_injection_enabled: Some(transparent_injection_enabled),
-                    transparent_injections: Some(transparent_injections),
                     expires_at,
-                    allow_all_models: Some(allow_all_models),
-                    model_ids,
                     spend_limit: input.spend_limit,
                 },
             )
@@ -230,18 +223,12 @@ mod expiry_tests {
         .expect("gateway");
         let admin = gateway.admin();
         let created = admin
-            .create_api_key(crate::db::models::CreateApiKey {
-                key: None,
-                name: "RPM test".into(),
-                rpm_limit: None,
-                expires_at: None,
-                mcp_access_enabled: false,
-                transparent_injection_enabled: false,
-                transparent_injections: Default::default(),
-                allow_all_models: None,
-                model_ids: Vec::new(),
-                spend_limit: None,
-            })
+            .create_api_key(crate::db::models::CreateApiKey { project_id: None,
+            key: None,
+            name: "RPM test".into(),
+            rpm_limit: None,
+            expires_at: None,
+            transparent_injection_enabled: false, spend_limit: None, })
             .await
             .expect("API key");
         assert_eq!(created.rpm_limit, None);
@@ -249,19 +236,13 @@ mod expiry_tests {
         let set = admin
             .update_api_key(
                 &created.id,
-                crate::db::models::UpdateApiKey {
-                    key: None,
-                    name: None,
-                    rpm_limit: Some(Some(3)),
-                    is_enabled: None,
-                    mcp_access_enabled: None,
-                    transparent_injection_enabled: None,
-                    transparent_injections: None,
-                    expires_at: None,
-                    allow_all_models: None,
-                    model_ids: None,
-                    spend_limit: None,
-                },
+                crate::db::models::UpdateApiKey { project_id: None,
+                key: None,
+                name: None,
+                rpm_limit: Some(Some(3)),
+                is_enabled: None,
+                transparent_injection_enabled: None,
+                expires_at: None, spend_limit: None, },
             )
             .await
             .expect("set RPM limit");
@@ -270,19 +251,13 @@ mod expiry_tests {
         let preserved = admin
             .update_api_key(
                 &created.id,
-                crate::db::models::UpdateApiKey {
-                    key: None,
-                    name: None,
-                    rpm_limit: None,
-                    is_enabled: None,
-                    mcp_access_enabled: None,
-                    transparent_injection_enabled: None,
-                    transparent_injections: None,
-                    expires_at: None,
-                    allow_all_models: None,
-                    model_ids: None,
-                    spend_limit: None,
-                },
+                crate::db::models::UpdateApiKey { project_id: None,
+                key: None,
+                name: None,
+                rpm_limit: None,
+                is_enabled: None,
+                transparent_injection_enabled: None,
+                expires_at: None, spend_limit: None, },
             )
             .await
             .expect("preserve RPM limit");
@@ -291,19 +266,13 @@ mod expiry_tests {
         let cleared = admin
             .update_api_key(
                 &created.id,
-                crate::db::models::UpdateApiKey {
-                    key: None,
-                    name: None,
-                    rpm_limit: Some(None),
-                    is_enabled: None,
-                    mcp_access_enabled: None,
-                    transparent_injection_enabled: None,
-                    transparent_injections: None,
-                    expires_at: None,
-                    allow_all_models: None,
-                    model_ids: None,
-                    spend_limit: None,
-                },
+                crate::db::models::UpdateApiKey { project_id: None,
+                key: None,
+                name: None,
+                rpm_limit: Some(None),
+                is_enabled: None,
+                transparent_injection_enabled: None,
+                expires_at: None, spend_limit: None, },
             )
             .await
             .expect("clear RPM limit");
@@ -316,15 +285,12 @@ mod expiry_tests {
             assert!(
                 admin
                     .create_api_key(crate::db::models::CreateApiKey {
+                        project_id: None,
                         key: None,
                         name: name.into(),
                         rpm_limit,
                         expires_at: None,
-                        mcp_access_enabled: false,
                         transparent_injection_enabled: false,
-                        transparent_injections: Default::default(),
-                        allow_all_models: None,
-                        model_ids: Vec::new(),
                         spend_limit: None,
                     })
                     .await
@@ -519,138 +485,5 @@ mod expiry_tests {
                 "{legacy_field} must not remain in the update contract"
             );
         }
-    }
-
-    #[tokio::test]
-    async fn api_key_model_scope_distinguishes_allow_all_from_empty_allowlist() {
-        let data_dir = tempfile::tempdir().expect("temporary data dir");
-        let gateway = Gateway::new(crate::config::GatewayConfig {
-            data_dir: data_dir.path().to_path_buf(),
-            ..Default::default()
-        })
-        .await
-        .expect("gateway");
-        let admin = gateway.admin();
-        let auth = gateway.storage.auth().expect("auth store");
-
-        let zero_models = admin
-            .create_api_key(
-                serde_json::from_value(serde_json::json!({
-                    "name": "Zero models key",
-                    "allow_all_models": false,
-                    "model_ids": []
-                }))
-                .expect("zero-model key input"),
-            )
-            .await
-            .expect("create zero-model key");
-        assert!(!zero_models.allow_all_models);
-        assert!(zero_models.model_ids.is_empty());
-        assert!(
-            !auth
-                .model_access_allowed(&zero_models.id, "any-route")
-                .await
-                .unwrap()
-        );
-
-        let unrestricted = admin
-            .create_api_key(
-                serde_json::from_value(serde_json::json!({
-                    "name": "Unrestricted key",
-                    "allow_all_models": true,
-                    "model_ids": []
-                }))
-                .expect("unrestricted key input"),
-            )
-            .await
-            .expect("create unrestricted key");
-        assert!(unrestricted.allow_all_models);
-        assert!(unrestricted.model_ids.is_empty());
-        assert!(
-            auth.model_access_allowed(&unrestricted.id, "any-route")
-                .await
-                .unwrap()
-        );
-
-        // Contradictory input is rejected on both create and update.
-        assert!(
-            admin
-                .create_api_key(
-                    serde_json::from_value(serde_json::json!({
-                        "name": "Contradictory key",
-                        "allow_all_models": true,
-                        "model_ids": ["route-1"]
-                    }))
-                    .expect("contradictory create input"),
-                )
-                .await
-                .is_err()
-        );
-        assert!(
-            admin
-                .update_api_key(
-                    &zero_models.id,
-                    serde_json::from_value(serde_json::json!({
-                        "allow_all_models": true,
-                        "model_ids": ["route-1"]
-                    }))
-                    .expect("contradictory update input"),
-                )
-                .await
-                .is_err()
-        );
-
-        // Switching an unrestricted key to allow_all_models=false with empty model_ids denies access.
-        let narrowed = admin
-            .update_api_key(
-                &unrestricted.id,
-                serde_json::from_value(serde_json::json!({
-                    "allow_all_models": false,
-                    "model_ids": []
-                }))
-                .expect("narrow update"),
-            )
-            .await
-            .expect("narrow key");
-        assert!(!narrowed.allow_all_models);
-        assert!(narrowed.model_ids.is_empty());
-        assert!(
-            !auth
-                .model_access_allowed(&narrowed.id, "any-route")
-                .await
-                .unwrap()
-        );
-
-        // Sending model_ids=[] without allow_all_models on a restricted key must not escalate.
-        let still_restricted = admin
-            .update_api_key(
-                &narrowed.id,
-                serde_json::from_value(serde_json::json!({ "model_ids": [] })).unwrap(),
-            )
-            .await
-            .expect("keep restricted");
-        assert!(!still_restricted.allow_all_models);
-        assert!(
-            !auth
-                .model_access_allowed(&still_restricted.id, "any-route")
-                .await
-                .unwrap()
-        );
-
-        // Switching back to allow_all_models=true restores unrestricted access.
-        let widened = admin
-            .update_api_key(
-                &narrowed.id,
-                serde_json::from_value(serde_json::json!({ "allow_all_models": true })).unwrap(),
-            )
-            .await
-            .expect("widen key");
-        assert!(widened.allow_all_models);
-        assert!(widened.model_ids.is_empty());
-        assert!(
-            auth.model_access_allowed(&widened.id, "any-route")
-                .await
-                .unwrap()
-        );
     }
 }

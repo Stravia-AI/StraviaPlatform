@@ -259,10 +259,18 @@ impl InferenceRun {
         }
         if !self.dynamic_tools_loaded && !self.context.tools_fixed {
             self.dynamic_tools_loaded = true;
-            for loader in self.dynamic_tool_loaders.iter() {
-                let extra_tools = loader.load(&self.context.principal).await;
-                if let Err(error) = self.tools.extend(extra_tools) {
-                    tracing::warn!(%error, "failed to register dynamic platform tools for inference run");
+            let allow_dynamic = self
+                .context
+                .transparent_injections
+                .map_or(true, |snapshot| snapshot.enabled);
+            if allow_dynamic {
+                for loader in self.dynamic_tool_loaders.iter() {
+                    let extra_tools = loader
+                        .load(&self.context.principal, &self.context.project_id)
+                        .await;
+                    if let Err(error) = self.tools.extend(extra_tools) {
+                        tracing::warn!(%error, "failed to register dynamic platform tools for inference run");
+                    }
                 }
             }
         }

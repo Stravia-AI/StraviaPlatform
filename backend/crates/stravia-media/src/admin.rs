@@ -145,6 +145,16 @@ impl MediaAdmin {
         })
     }
 
+    pub async fn kind_view_for(
+        &self,
+        kind: MediaKind,
+        record: AgentDefinitionConfig,
+        audio_cfg: Option<AudioUnderstandingConfig>,
+    ) -> Result<MediaUnderstandingKindView, MediaUnderstandingConfigError> {
+        let models = self.host.models().await.map_err(|_| config_unavailable())?;
+        Ok(self.build_kind_view(kind, record, audio_cfg, &models))
+    }
+
     async fn kind_view(
         &self,
         kind: MediaKind,
@@ -155,13 +165,29 @@ impl MediaAdmin {
             .config(kind)
             .await
             .map_err(|_| config_unavailable())?;
+        let audio_cfg = if kind == MediaKind::Audio {
+            Some(
+                self.host
+                    .audio_config()
+                    .await
+                    .map_err(|_| config_unavailable())?,
+            )
+        } else {
+            None
+        };
+        Ok(self.build_kind_view(kind, record, audio_cfg, models))
+    }
+
+    fn build_kind_view(
+        &self,
+        kind: MediaKind,
+        record: AgentDefinitionConfig,
+        audio_cfg: Option<AudioUnderstandingConfig>,
+        models: &[MediaAdminModel],
+    ) -> MediaUnderstandingKindView {
         let eligible_models = eligible_models(kind, models);
         if kind == MediaKind::Audio {
-            let audio_cfg = self
-                .host
-                .audio_config()
-                .await
-                .map_err(|_| config_unavailable())?;
+            let audio_cfg = audio_cfg.unwrap_or_default();
             let eligible_stt = eligible_stt_routes(models);
             let eligible_text = eligible_text_models(models);
             let state = if !record.enabled {
@@ -205,7 +231,7 @@ impl MediaAdmin {
                     }
                 }
             };
-            return Ok(MediaUnderstandingKindView {
+            return MediaUnderstandingKindView {
                 enabled: record.enabled,
                 model_id: record.model_id,
                 thinking_level: record.thinking_level,
@@ -218,7 +244,7 @@ impl MediaAdmin {
                 max_audio_duration_sec: audio_cfg.max_audio_duration_sec,
                 eligible_stt_routes: Some(eligible_stt),
                 eligible_text_models: Some(eligible_text),
-            });
+            };
         }
         let state = if !record.enabled {
             MediaUnderstandingState::Disabled
@@ -236,7 +262,7 @@ impl MediaAdmin {
         } else {
             MediaUnderstandingState::Unavailable
         };
-        Ok(MediaUnderstandingKindView {
+        MediaUnderstandingKindView {
             enabled: record.enabled,
             model_id: record.model_id,
             thinking_level: record.thinking_level,
@@ -249,14 +275,15 @@ impl MediaAdmin {
             max_audio_duration_sec: None,
             eligible_stt_routes: None,
             eligible_text_models: None,
-        })
+        }
     }
 
-    pub async fn update_media_understanding_config(
+    pub async fn validate_media_understanding_update(
         &self,
         kind: MediaKind,
-        update: MediaUnderstandingConfigUpdate,
-    ) -> Result<MediaUnderstandingConfigView, MediaUnderstandingConfigError> {
+        update: &MediaUnderstandingConfigUpdate,
+        fallback_audio_mode: Option<AudioUnderstandingMode>,
+    ) -> Result<Option<AudioUnderstandingConfig>, MediaUnderstandingConfigError> {
         if kind == MediaKind::Image && update.mode == Some(AudioUnderstandingMode::SttBridge) {
             return Err(MediaUnderstandingConfigError::new(
                 "MEDIA_UNDERSTANDING_MODE_UNSUPPORTED",
@@ -271,12 +298,19 @@ impl MediaAdmin {
         }
 
         let effective_audio_cfg = if kind == MediaKind::Audio {
-            let existing = self
-                .host
-                .audio_config()
-                .await
-                .map_err(|_| config_unavailable())?;
-            let mode = update.mode.unwrap_or(existing.mode);
+            let mode = match update.mode {
+                Some(mode) => mode,
+                None => match fallback_audio_mode {
+                    Some(mode) => mode,
+                    None => {
+                        self.host
+                            .audio_config()
+                            .await
+                            .map_err(|_| config_unavailable())?
+                            .mode
+                    }
+                },
+            };
             let normalize_opt =
                 |opt: Option<String>| opt.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
             Some(AudioUnderstandingConfig {
@@ -348,6 +382,17 @@ impl MediaAdmin {
                 ));
             }
         }
+        Ok(effective_audio_cfg)
+    }
+
+    pub async fn update_media_understanding_config(
+        &self,
+        kind: MediaKind,
+        update: MediaUnderstandingConfigUpdate,
+    ) -> Result<MediaUnderstandingConfigView, MediaUnderstandingConfigError> {
+        let effective_audio_cfg = self
+            .validate_media_understanding_update(kind, &update, None)
+            .await?;
         self.host
             .patch_config(
                 kind,

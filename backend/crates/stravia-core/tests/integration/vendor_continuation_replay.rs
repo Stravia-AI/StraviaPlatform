@@ -256,18 +256,23 @@ impl Harness {
                 billing: None,
             })
             .await?;
+        let project = gateway
+            .admin()
+            .create_project(stravia_core::db::models::CreateProject {
+                name: "Claude replay project".into(),
+                model_ids: vec![route.id.to_string()],
+                ..Default::default()
+            })
+            .await?;
         let token = gateway
             .admin()
             .create_api_key(CreateApiKey {
                 key: None,
                 name: "Claude replay key".into(),
+                project_id: Some(project.id),
                 rpm_limit: None,
                 expires_at: None,
-                mcp_access_enabled: false,
                 transparent_injection_enabled: false,
-                transparent_injections: Default::default(),
-                allow_all_models: None,
-                model_ids: vec![route.id.to_string()],
                 spend_limit: None,
             })
             .await?

@@ -1,9 +1,12 @@
 import type { Component } from 'svelte'
+import type { Project } from '#lib/types/project.js'
 import type { WebAccessSettings } from '#lib/types/web.js'
 import type { WorkerDetailView } from '#lib/types/worker.js'
 
 export const WEB_SEARCH_FETCH_EXTENSIONS_SLOT = 'web-search:fetch-extensions' as const
 export const WORKER_DETAIL_TABS_SLOT = 'worker-detail:tabs' as const
+export const PROJECT_DETAIL_TABS_SLOT = 'project-detail:tabs' as const
+export const PROJECT_WEB_SEARCH_FETCH_EXTENSIONS_SLOT = 'project-web-search:fetch-extensions' as const
 export const API_KEY_TOOL_POLICIES_SLOT = 'api-key:tool-policies' as const
 
 export type WebUiExtensionSlotName =
@@ -11,6 +14,8 @@ export type WebUiExtensionSlotName =
   | 'api-key:mcp-policy'
   | typeof WEB_SEARCH_FETCH_EXTENSIONS_SLOT
   | typeof WORKER_DETAIL_TABS_SLOT
+  | typeof PROJECT_DETAIL_TABS_SLOT
+  | typeof PROJECT_WEB_SEARCH_FETCH_EXTENSIONS_SLOT
   | typeof API_KEY_TOOL_POLICIES_SLOT
   | (string & {})
 
@@ -21,6 +26,11 @@ export interface WebSearchFetchExtensionSlotProps {
 
 export interface WorkerDetailTabSlotProps {
   worker: WorkerDetailView
+  capabilities: readonly string[]
+}
+
+export interface ProjectDetailTabSlotProps {
+  project: Project
   capabilities: readonly string[]
 }
 
@@ -95,12 +105,25 @@ export interface MatchedExtensionRoute {
   params: Record<string, string>
 }
 
+export interface ProjectDetailTabContribution {
+  id: string
+  /** URL query value for `?view=<view>` on `/projects/[id]`. */
+  view: string
+  capability: ExtensionCapabilityRequirement
+  label: () => string
+  badge?: (project: Project) => string | number | null | undefined
+  order?: number
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  component: () => Promise<{ default: Component<any> }>
+}
+
 export interface WebUiExtensionModule {
   id: string
   navItems?: readonly ExtensionNavItem[]
   settingsGroups?: readonly ExtensionSettingsGroup[]
   slots?: readonly ExtensionSlotContribution[]
   workerDetailTabs?: readonly WorkerDetailTabContribution[]
+  projectDetailTabs?: readonly ProjectDetailTabContribution[]
   routes?: readonly ExtensionRoute[]
   /** Standalone unauthenticated routes matched before admin auth redirect and AppShell. */
   publicRoutes?: readonly ExtensionRoute[]
@@ -235,6 +258,18 @@ export class WebUiExtensionRegistry {
       for (const tab of mod.workerDetailTabs ?? []) {
         if (!matchesCapability(active, tab.capability)) continue
         if (tab.workerCapability !== undefined && !matchesCapability(activeWorkerCaps, tab.workerCapability)) continue
+        tabs.push(tab)
+      }
+    }
+    return sortByOrder(tabs)
+  }
+
+  activeProjectDetailTabs(capabilities: readonly string[]): ProjectDetailTabContribution[] {
+    const active = new Set(capabilities)
+    const tabs: ProjectDetailTabContribution[] = []
+    for (const mod of this.#modules.values()) {
+      for (const tab of mod.projectDetailTabs ?? []) {
+        if (!matchesCapability(active, tab.capability)) continue
         tabs.push(tab)
       }
     }

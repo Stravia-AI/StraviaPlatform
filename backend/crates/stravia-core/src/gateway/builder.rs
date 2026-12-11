@@ -13,6 +13,7 @@ pub struct GatewayBuilder {
     public_read_fetch_policy_hook: Option<Arc<dyn crate::web_access::PublicReadFetchPolicyHook>>,
     policy_resolver: Option<Arc<dyn crate::policy::PolicyResolver>>,
     extension_factory: Option<Arc<dyn GatewayExtensionFactory>>,
+    project_lifecycle_hook: Option<Arc<dyn crate::project::ProjectLifecycleHook>>,
     worker_delete_guard: Option<Arc<dyn crate::worker::WorkerDeleteGuard>>,
     maintenance_sweep_hook: Option<Arc<dyn crate::worker::MaintenanceSweepHook>>,
     worker_entitlement_provider: Option<Arc<dyn crate::worker::WorkerEntitlementProvider>>,
@@ -39,6 +40,7 @@ impl GatewayBuilder {
             public_read_fetch_policy_hook: None,
             policy_resolver: None,
             extension_factory: None,
+            project_lifecycle_hook: None,
             worker_delete_guard: None,
             maintenance_sweep_hook: None,
             worker_entitlement_provider: None,
@@ -124,6 +126,14 @@ impl GatewayBuilder {
         self
     }
 
+    pub fn project_lifecycle_hook(
+        mut self,
+        hook: Arc<dyn crate::project::ProjectLifecycleHook>,
+    ) -> Self {
+        self.project_lifecycle_hook = Some(hook);
+        self
+    }
+
     pub fn worker_delete_guard(mut self, guard: Arc<dyn crate::worker::WorkerDeleteGuard>) -> Self {
         self.worker_delete_guard = Some(guard);
         self
@@ -199,6 +209,7 @@ impl GatewayBuilder {
             mut public_read_fetch_policy_hook,
             mut policy_resolver,
             extension_factory,
+            mut project_lifecycle_hook,
             mut worker_delete_guard,
             mut maintenance_sweep_hook,
             mut worker_entitlement_provider,
@@ -228,6 +239,9 @@ impl GatewayBuilder {
             }
             if policy_resolver.is_none() {
                 policy_resolver = ext.policy_resolver;
+            }
+            if project_lifecycle_hook.is_none() {
+                project_lifecycle_hook = ext.project_lifecycle_hook;
             }
             if worker_delete_guard.is_none() {
                 worker_delete_guard = ext.worker_delete_guard;
@@ -262,6 +276,9 @@ impl GatewayBuilder {
         }
         if let Some(provider) = mcp_catalog_provider {
             gateway.mcp_catalog_provider = provider;
+        }
+        if let Some(hook) = project_lifecycle_hook {
+            *gateway.project_lifecycle_hook.write() = hook;
         }
         if let Some(guard) = worker_delete_guard {
             *gateway.worker_delete_guard.write() = guard;

@@ -361,12 +361,52 @@ fn to_validation(
     }
 }
 
+pub(crate) async fn validation_for_image(
+    gateway: &Gateway,
+    config: &ImageGenerationConfig,
+) -> Result<MediaGenerationValidation, GenerationError> {
+    to_validation(validate_image(gateway, config).await)
+}
+
+pub(crate) async fn validation_for_speech(
+    gateway: &Gateway,
+    config: &SpeechGenerationConfig,
+) -> Result<MediaGenerationValidation, GenerationError> {
+    to_validation(validate_speech(gateway, config).await)
+}
+
+pub(crate) async fn validate_image_override(
+    gateway: &Gateway,
+    previous: Option<&ImageGenerationConfig>,
+    config: &ImageGenerationConfig,
+) -> Result<(), GenerationError> {
+    let disabling =
+        !config.enabled && previous.is_some_and(|prev| prev.route_id == config.route_id);
+    if !disabling && (config.enabled || config.route_id.is_some()) {
+        validate_image(gateway, config).await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn validate_speech_override(
+    gateway: &Gateway,
+    previous: Option<&SpeechGenerationConfig>,
+    config: &SpeechGenerationConfig,
+) -> Result<(), GenerationError> {
+    let disabling =
+        !config.enabled && previous.is_some_and(|prev| prev.route_id == config.route_id);
+    if !disabling && (config.enabled || config.route_id.is_some()) {
+        validate_speech(gateway, config).await?;
+    }
+    Ok(())
+}
+
 pub(crate) async fn view(
     gateway: &Gateway,
     config: MediaGenerationConfig,
 ) -> Result<MediaGenerationConfigView, GenerationError> {
-    let image = to_validation(validate_image(gateway, &config.image).await)?;
-    let speech = to_validation(validate_speech(gateway, &config.speech).await)?;
+    let image = validation_for_image(gateway, &config.image).await?;
+    let speech = validation_for_speech(gateway, &config.speech).await?;
     Ok(MediaGenerationConfigView {
         config,
         validation: MediaGenerationValidationView { image, speech },
@@ -416,10 +456,14 @@ pub(crate) async fn eligible_routes(
     Ok(result)
 }
 
-pub(crate) async fn validated_image_route(
+pub(crate) async fn validated_image_route_for_principal(
     gateway: &Gateway,
+    principal: &stravia_runtime_contract::Principal,
 ) -> Result<RouteConfig, GenerationError> {
-    let config = load(gateway).await?;
+    let config = gateway
+        .effective_project_config()
+        .resolve_media_generation_for_principal(principal)
+        .await?;
     if !config.image.enabled {
         return Err(GenerationError::new(
             "media_generation_disabled",
@@ -429,10 +473,14 @@ pub(crate) async fn validated_image_route(
     validate_image(gateway, &config.image).await
 }
 
-pub(crate) async fn validated_speech_route(
+pub(crate) async fn validated_speech_route_for_principal(
     gateway: &Gateway,
+    principal: &stravia_runtime_contract::Principal,
 ) -> Result<RouteConfig, GenerationError> {
-    let config = load(gateway).await?;
+    let config = gateway
+        .effective_project_config()
+        .resolve_media_generation_for_principal(principal)
+        .await?;
     if !config.speech.enabled {
         return Err(GenerationError::new(
             "media_generation_disabled",

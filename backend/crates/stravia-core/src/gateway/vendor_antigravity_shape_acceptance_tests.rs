@@ -139,15 +139,12 @@ async fn antigravity_real_wasm_inference_matches_inference_capture() -> anyhow::
     let key = gateway
         .admin()
         .create_api_key(CreateApiKey {
+            project_id: None,
             key: None,
             name: "shape acceptance".into(),
             rpm_limit: None,
             expires_at: None,
-            mcp_access_enabled: false,
             transparent_injection_enabled: false,
-            transparent_injections: Default::default(),
-            allow_all_models: None,
-            model_ids: vec![route.id.into()],
             spend_limit: None,
         })
         .await?;
@@ -334,15 +331,12 @@ async fn native_tool_feedback_case(stream: bool, caller_tool: &str) -> anyhow::R
     let key = gateway
         .admin()
         .create_api_key(CreateApiKey {
+            project_id: None,
             key: None,
             name: "native tool feedback".into(),
             rpm_limit: None,
             expires_at: None,
-            mcp_access_enabled: false,
             transparent_injection_enabled: false,
-            transparent_injections: Default::default(),
-            allow_all_models: None,
-            model_ids: vec![route.id.into()],
             spend_limit: None,
         })
         .await?;
@@ -1550,18 +1544,12 @@ async fn assert_antigravity_vendor_invalid_request_routing(
     let key = gateway
         .admin()
         .create_api_key(CreateApiKey {
+            project_id: None,
             key: None,
             name: key_name.into(),
             rpm_limit: None,
             expires_at: None,
-            mcp_access_enabled: false,
             transparent_injection_enabled: false,
-            transparent_injections: Default::default(),
-            allow_all_models: None,
-            model_ids: vec![
-                mixed_route.id.clone().into(),
-                ag_only_route.id.clone().into(),
-            ],
             spend_limit: None,
         })
         .await?;
@@ -1913,21 +1901,27 @@ async fn antigravity_foreign_thought_signature_rejection_strips_only_foreign_and
         .admin()
         .create_model(make_route("ag-target-route", &ag2.id))
         .await?;
+    let project = gateway
+        .admin()
+        .create_project(crate::db::models::CreateProject {
+            name: "antigravity-thought-sig-recovery".into(),
+            allow_all_models: Some(false),
+            model_ids: vec![
+                foreign_route.id.clone().into(),
+                target_route.id.clone().into(),
+            ],
+            ..Default::default()
+        })
+        .await?;
     let key = gateway
         .admin()
         .create_api_key(CreateApiKey {
             key: None,
             name: "antigravity-thought-sig-recovery".into(),
+            project_id: Some(project.id),
             rpm_limit: None,
             expires_at: None,
-            mcp_access_enabled: false,
             transparent_injection_enabled: false,
-            transparent_injections: Default::default(),
-            allow_all_models: None,
-            model_ids: vec![
-                foreign_route.id.clone().into(),
-                target_route.id.clone().into(),
-            ],
             spend_limit: None,
         })
         .await?;
@@ -2349,18 +2343,24 @@ async fn antigravity_google_ai_ultra_real_wasm_inference_matches_opencode_captur
         })
         .await?;
 
+    let project = gateway
+        .admin()
+        .create_project(crate::db::models::CreateProject {
+            name: "ultra-shape".into(),
+            allow_all_models: Some(false),
+            model_ids: vec![route.id.into()],
+            ..Default::default()
+        })
+        .await?;
     let key = gateway
         .admin()
         .create_api_key(CreateApiKey {
             key: None,
             name: "ultra-shape-key".into(),
+            project_id: Some(project.id),
             rpm_limit: None,
             expires_at: None,
-            mcp_access_enabled: false,
             transparent_injection_enabled: false,
-            transparent_injections: Default::default(),
-            allow_all_models: None,
-            model_ids: vec![route.id.into()],
             spend_limit: None,
         })
         .await?;

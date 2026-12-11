@@ -16,22 +16,12 @@ async fn merged_full_read_scope_does_not_count_as_client_declaration() {
     .expect("Gateway");
     let key = gateway
         .admin()
-        .create_api_key(crate::db::models::CreateApiKey {
-            key: None,
-            name: "Merged scope reader".into(),
-            rpm_limit: None,
-            expires_at: None,
-            mcp_access_enabled: false,
-            transparent_injection_enabled: true,
-            transparent_injections: crate::db::models::TransparentInjectionSet::from_items([
-                crate::db::models::TransparentInjection::WebSearch,
-                crate::db::models::TransparentInjection::MediaUnderstanding,
-                crate::db::models::TransparentInjection::HistoryRecall,
-            ]),
-            allow_all_models: None,
-            model_ids: vec![],
-            spend_limit: None,
-        })
+        .create_api_key(crate::db::models::CreateApiKey { project_id: None,
+        key: None,
+        name: "Merged scope reader".into(),
+        rpm_limit: None,
+        expires_at: None,
+        transparent_injection_enabled: true, spend_limit: None, })
         .await
         .expect("API key");
     let hook = crate::mcp::read::ReadPlanningHook {
@@ -45,6 +35,7 @@ async fn merged_full_read_scope_does_not_count_as_client_declaration() {
         ingress: stravia_runtime_contract::protocol::ids::OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
         transport: TransportKind::Http,
         principal: stravia_runtime_contract::Principal::new(key.id),
+        project_id: crate::db::models::DEFAULT_PROJECT_ID.into(),
         transparent_injections: None,
         cancellation: stravia_runtime_contract::CancellationToken::new(),
         inherited_media_turns: Vec::new(),
@@ -94,20 +85,12 @@ async fn disabled_transparent_injection_does_not_expose_history_reader() {
     .expect("Gateway");
     let admin = gateway.admin();
     let key = admin
-        .create_api_key(crate::db::models::CreateApiKey {
-            key: None,
-            name: "Disabled history reader".into(),
-            rpm_limit: None,
-            expires_at: None,
-            mcp_access_enabled: false,
-            transparent_injection_enabled: false,
-            transparent_injections: crate::db::models::TransparentInjectionSet::from_items([
-                crate::db::models::TransparentInjection::HistoryRecall,
-            ]),
-            allow_all_models: None,
-            model_ids: vec![],
-            spend_limit: None,
-        })
+        .create_api_key(crate::db::models::CreateApiKey { project_id: None,
+        key: None,
+        name: "Disabled history reader".into(),
+        rpm_limit: None,
+        expires_at: None,
+        transparent_injection_enabled: false, spend_limit: None, })
         .await
         .expect("API key");
     let (url, _, requests) =
@@ -156,20 +139,12 @@ async fn internal_agent_reader_cannot_access_history_for_history_key() {
     .expect("Gateway");
     let key = gateway
         .admin()
-        .create_api_key(crate::db::models::CreateApiKey {
-            key: None,
-            name: "Agent history key".into(),
-            rpm_limit: None,
-            expires_at: None,
-            mcp_access_enabled: false,
-            transparent_injection_enabled: true,
-            transparent_injections: crate::db::models::TransparentInjectionSet::from_items([
-                crate::db::models::TransparentInjection::HistoryRecall,
-            ]),
-            allow_all_models: None,
-            model_ids: vec![],
-            spend_limit: None,
-        })
+        .create_api_key(crate::db::models::CreateApiKey { project_id: None,
+        key: None,
+        name: "Agent history key".into(),
+        rpm_limit: None,
+        expires_at: None,
+        transparent_injection_enabled: true, spend_limit: None, })
         .await
         .expect("API key");
     let read = crate::mcp::read::ReadTool::new(&gateway);
@@ -208,24 +183,15 @@ async fn history_recall_injection_gates_history_paths_in_transparent_read() {
         .await
         .expect("Gateway");
         let admin = gateway.admin();
-        let injections = if history {
-            crate::db::models::TransparentInjectionSet::from_items([
-                crate::db::models::TransparentInjection::HistoryRecall,
-            ])
-        } else {
-            Default::default()
-        };
+        let _ = history;
         let key = admin
             .create_api_key(crate::db::models::CreateApiKey {
+                project_id: None,
                 key: None,
                 name: "History reader".into(),
                 rpm_limit: None,
                 expires_at: None,
-                mcp_access_enabled: false,
                 transparent_injection_enabled: true,
-                transparent_injections: injections,
-                allow_all_models: None,
-                model_ids: vec![],
                 spend_limit: None,
             })
             .await

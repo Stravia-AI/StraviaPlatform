@@ -85,7 +85,7 @@ pub async fn is_available(
     let Some(service) = service else {
         return false;
     };
-    let Some(model_id) = service.model_id(kind).await else {
+    let Some(model_id) = service.model_id_for_principal(principal, kind).await else {
         return false;
     };
     let model = gateway.host.active_route(&model_id).await;
@@ -93,7 +93,7 @@ pub async fn is_available(
         return false;
     };
     if kind == MediaKind::Audio {
-        let audio_cfg = gateway.host.audio_config().await;
+        let audio_cfg = gateway.host.audio_config_for_principal(principal).await;
         match audio_cfg.mode {
             crate::admin::AudioUnderstandingMode::NativeInference => {
                 if !model_is_eligible(&model, kind) {

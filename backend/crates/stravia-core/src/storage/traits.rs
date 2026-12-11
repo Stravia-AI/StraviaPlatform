@@ -5,11 +5,13 @@ use std::time::Duration;
 use async_trait::async_trait;
 
 use crate::db::models::{
-    ApiKeyStats, ApiKeyWithBindings, CreateApiKey, CreateProviderRecord, CreateWebProvider,
-    ModelStats, OAuthCredential, Provider, ProviderCredentialVersion, ProviderStats, PutRoute,
-    RouteConfig, StatsFilter, StatsOverview, StatsSeries, StatsWindow, TransparentInjectionSet,
-    UpdateApiKey, UpdateProvider, UpdateWebProvider, UpsertOAuthCredential,
-    UpstreamModelBreakdownRow, WebAccessSettings, WebProvider, WorkerStats,
+    ApiKeyStats, ApiKeyWithBindings, CreateApiKey, CreateProject, CreateProviderRecord,
+    ProjectStats,
+    CreateWebProvider, ModelStats, OAuthCredential, ProjectWithBindings, Provider,
+    ProviderCredentialVersion, ProviderStats, PutRoute, RouteConfig, StatsFilter, StatsOverview,
+    StatsSeries, StatsWindow, UpdateApiKey, UpdateProject, UpdateProvider,
+    UpdateWebProvider, UpsertOAuthCredential, UpstreamModelBreakdownRow, WebAccessSettings,
+    WebProvider, WorkerStats,
 };
 
 use crate::pricing::{Amount, CostBasis, CurrencyKind, CustomCurrency, SubscriptionPeriod};
@@ -41,14 +43,27 @@ pub struct ProviderConnectionCheckWrite {
 pub struct ApiKeyAccessRecord {
     pub id: String,
     pub name: String,
+    pub project_id: String,
     pub is_enabled: bool,
     pub expires_at: Option<String>,
     pub rpm_limit: Option<i32>,
     /// Display-currency nanos; `None` means unlimited.
     pub spend_limit_nanos: Option<i64>,
     pub transparent_injection_enabled: bool,
-    pub transparent_injections: TransparentInjectionSet,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectAccessRecord {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+    pub is_enabled: bool,
+    pub expires_at: Option<String>,
+    pub rpm_limit: Option<i32>,
+    /// Display-currency nanos; `None` means unlimited.
+    pub spend_limit_nanos: Option<i64>,
     pub allow_all_models: bool,
+    pub feature_overrides_json: serde_json::Value,
 }
 
 #[derive(Debug, Clone)]
@@ -647,6 +662,9 @@ pub struct ApiKeySpend {
     pub reset_at: Option<String>,
 }
 
+/// Durable cumulative spend for one Project. A missing row is zero.
+pub type ProjectSpend = ApiKeySpend;
+
 /// One append-only Provider cost-plan effective record.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProviderCostPlan {
@@ -711,6 +729,10 @@ pub trait MoneyStore: Send + Sync {
     async fn api_key_spend(&self, api_key_id: &str) -> anyhow::Result<ApiKeySpend>;
     /// Resets the cumulative columns only; details and stats stay untouched.
     async fn reset_api_key_spend(&self, api_key_id: &str) -> anyhow::Result<ApiKeySpend>;
+    /// A missing row returns zero, never an error.
+    async fn project_spend(&self, project_id: &str) -> anyhow::Result<ProjectSpend>;
+    /// Resets the cumulative columns only; details, stats, and API key spend stay untouched.
+    async fn reset_project_spend(&self, project_id: &str) -> anyhow::Result<ProjectSpend>;
 }
 
 struct UnsupportedMoneyStore;
@@ -757,6 +779,34 @@ impl MoneyStore for UnsupportedMoneyStore {
     async fn reset_api_key_spend(&self, _api_key_id: &str) -> anyhow::Result<ApiKeySpend> {
         anyhow::bail!("selected storage backend does not support money configuration")
     }
+
+    async fn project_spend(&self, _project_id: &str) -> anyhow::Result<ProjectSpend> {
+        anyhow::bail!("selected storage backend does not support money configuration")
+    }
+
+    async fn reset_project_spend(&self, _project_id: &str) -> anyhow::Result<ProjectSpend> {
+        anyhow::bail!("selected storage backend does not support money configuration")
+    }
+}
+
+#[async_trait]
+pub trait ProjectStore: Send + Sync {
+    async fn list(&self) -> anyhow::Result<Vec<ProjectWithBindings>>;
+    async fn get(&self, id: &str) -> anyhow::Result<Option<ProjectWithBindings>>;
+    async fn get_default(&self) -> anyhow::Result<Option<ProjectWithBindings>>;
+    async fn create(&self, input: CreateProject) -> anyhow::Result<ProjectWithBindings>;
+    async fn update(&self, id: &str, input: UpdateProject) -> anyhow::Result<ProjectWithBindings>;
+    async fn update_feature_overrides(
+        &self,
+        id: &str,
+        feature_overrides: serde_json::Value,
+    ) -> anyhow::Result<ProjectWithBindings>;
+    async fn delete(&self, id: &str) -> anyhow::Result<()>;
+    async fn exists_by_name(&self, name: &str, exclude_id: Option<&str>) -> anyhow::Result<bool>;
+    async fn list_api_key_ids_and_names(
+        &self,
+        project_id: &str,
+    ) -> anyhow::Result<Vec<(String, String)>>;
 }
 
 #[async_trait]
@@ -774,6 +824,9 @@ pub trait ApiKeyStore: Send + Sync {
 pub trait AuthAccessStore: Send + Sync {
     async fn find_api_key(&self, raw_key: &str) -> anyhow::Result<Option<ApiKeyAccessRecord>>;
     async fn find_api_key_by_id(&self, id: &str) -> anyhow::Result<Option<ApiKeyAccessRecord>>;
+    async fn find_project_by_id(&self, _id: &str) -> anyhow::Result<Option<ProjectAccessRecord>> {
+        Ok(None)
+    }
     /// Returns whether the API key is authorized to access `model_id` (either
     /// via `allow_all_models` or an explicit `api_key_models` binding).
     async fn model_access_allowed(&self, api_key_id: &str, model_id: &str) -> anyhow::Result<bool>;
@@ -819,6 +872,7 @@ pub trait UsageStatsStore: Send + Sync {
     async fn stats_by_provider(&self, window: StatsWindow) -> anyhow::Result<Vec<ProviderStats>>;
     async fn stats_by_worker(&self, window: StatsWindow) -> anyhow::Result<Vec<WorkerStats>>;
     async fn stats_by_api_key(&self, window: StatsWindow) -> anyhow::Result<Vec<ApiKeyStats>>;
+    async fn stats_by_project(&self, window: StatsWindow) -> anyhow::Result<Vec<ProjectStats>>;
 }
 
 #[async_trait]
@@ -2396,6 +2450,9 @@ pub trait Storage: Send + Sync {
     fn audio_transcript_derivatives(&self) -> &dyn AudioTranscriptDerivativeStore;
     fn money(&self) -> &dyn MoneyStore {
         &UNSUPPORTED_MONEY
+    }
+    fn projects(&self) -> Option<&dyn ProjectStore> {
+        None
     }
     fn api_keys(&self) -> Option<&dyn ApiKeyStore> {
         None

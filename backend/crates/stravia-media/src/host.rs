@@ -15,6 +15,13 @@ pub trait MediaAgentHost: Send + Sync {
         &self,
         id: &AgentDefinitionId,
     ) -> Option<(String, ThinkingLevel)>;
+    async fn definition_model_with_thinking_level_for_principal(
+        &self,
+        _principal: &Principal,
+        id: &AgentDefinitionId,
+    ) -> Option<(String, ThinkingLevel)> {
+        self.definition_model_with_thinking_level(id).await
+    }
     async fn parent_artifact_ids(
         &self,
         principal: &Principal,
@@ -95,6 +102,12 @@ pub struct SttTranscriptResult {
 #[async_trait]
 pub trait AudioSttBridgeHost: Send + Sync {
     async fn audio_config(&self) -> Result<SttBridgeAudioConfig, crate::MediaUnderstandingError>;
+    async fn audio_config_for_principal(
+        &self,
+        _principal: &Principal,
+    ) -> Result<SttBridgeAudioConfig, crate::MediaUnderstandingError> {
+        self.audio_config().await
+    }
 
     async fn transcribe_source(
         &self,
@@ -137,6 +150,9 @@ pub trait MediaHost: Send + Sync {
     async fn active_route(&self, id: &str) -> Option<MediaRoute>;
     async fn audio_config(&self) -> SttBridgeAudioConfig {
         SttBridgeAudioConfig::default()
+    }
+    async fn audio_config_for_principal(&self, _principal: &Principal) -> SttBridgeAudioConfig {
+        self.audio_config().await
     }
     async fn authorize_capability(&self, principal: &Principal) -> bool;
     async fn transparent_injection_enabled(&self, principal: &Principal) -> bool;

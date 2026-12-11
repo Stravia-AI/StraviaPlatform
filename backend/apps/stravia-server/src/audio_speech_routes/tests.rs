@@ -300,18 +300,13 @@ async fn create_api_key(
 ) -> anyhow::Result<(String, String)> {
     let created = gateway
         .admin()
-        .create_api_key(CreateApiKey {
-            key: None,
-            name: name.to_owned(),
-            rpm_limit: None,
-            spend_limit: spend_limit.map(str::to_owned),
-            expires_at: None,
-            mcp_access_enabled: false,
-            transparent_injection_enabled: false,
-            transparent_injections: Default::default(),
-            allow_all_models: Some(true),
-            model_ids: Vec::new(),
-        })
+        .create_api_key(CreateApiKey { project_id: None,
+        key: None,
+        name: name.to_owned(),
+        rpm_limit: None,
+        spend_limit: spend_limit.map(str::to_owned),
+        expires_at: None,
+        transparent_injection_enabled: false,  })
         .await?;
     Ok((created.id, created.token))
 }
@@ -1681,20 +1676,13 @@ async fn stravia_generate_speech_e2e_with_mock_worker_artifact_billing_and_schem
 
     let api_key = gateway
         .admin()
-        .create_api_key(CreateApiKey {
-            key: None,
-            name: "speech-tool-caller".into(),
-            rpm_limit: None,
-            spend_limit: None,
-            expires_at: None,
-            mcp_access_enabled: true,
-            transparent_injection_enabled: true,
-            transparent_injections: stravia_core::db::models::TransparentInjectionSet::from_items(
-                [stravia_core::db::models::TransparentInjection::MediaGeneration],
-            ),
-            allow_all_models: Some(true),
-            model_ids: Vec::new(),
-        })
+        .create_api_key(CreateApiKey { project_id: None,
+        key: None,
+        name: "speech-tool-caller".into(),
+        rpm_limit: None,
+        spend_limit: None,
+        expires_at: None,
+        transparent_injection_enabled: true,  })
         .await?;
     let principal = Principal::new(api_key.id.clone());
     let mcp_ctx = stravia_core::mcp::McpContext::new(api_key.id.clone());

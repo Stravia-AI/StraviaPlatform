@@ -43,10 +43,32 @@ fn reject_managed_or_reserved_setting(key: &str) -> anyhow::Result<()> {
     if key == stravia_credential_protection::policy::DISABLED_RULES_KEY {
         anyhow::bail!("{key} is managed through the credential rules API");
     }
+    if key == crate::history_recall::HISTORY_RECALL_ENABLED_KEY {
+        anyhow::bail!("history_recall_enabled is managed through the history recall API");
+    }
     Ok(())
 }
 
 impl AdminService {
+    // ── History Recall ──
+
+    pub async fn get_history_recall_config(
+        &self,
+    ) -> anyhow::Result<crate::project_features::HistoryRecallConfig> {
+        crate::history_recall::load_global_config(self.gw.storage.settings()).await
+    }
+
+    pub async fn update_history_recall_config(
+        &self,
+        input: crate::project_features::HistoryRecallConfig,
+    ) -> anyhow::Result<crate::project_features::HistoryRecallConfig> {
+        let _save = crate::rpm::CONFIG_WRITE.lock().await;
+        let saved =
+            crate::history_recall::save_global_config(self.gw.storage.settings(), input).await?;
+        crate::storage::bump_config_epoch(self.gw.storage.settings()).await?;
+        Ok(saved)
+    }
+
     // ── Settings ──
 
     pub async fn get_setting(&self, key: &str) -> anyhow::Result<Option<String>> {

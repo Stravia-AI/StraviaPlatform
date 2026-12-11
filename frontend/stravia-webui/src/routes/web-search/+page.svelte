@@ -248,7 +248,7 @@ async function selectFetchProxyMode(nextMode: string): Promise<void> {
 <svelte:head><title>{m.web_search_title()} · Stravia</title></svelte:head>
 
 <div class="route-page route-page-column">
-  <PageHeader title={m.web_search_title()} />
+  <PageHeader title={m.web_search_title()} description={m.global_default_template_banner()} />
 
   <section id="web-search" class="route-section" aria-labelledby="web-search-section-title">
     <h2 id="web-search-section-title" class="sr-only">{m.web_search_title()}</h2>

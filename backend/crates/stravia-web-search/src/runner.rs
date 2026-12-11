@@ -356,7 +356,7 @@ impl WebSearchRunner {
             ));
         }
 
-        let current_config = self.config.load().await?;
+        let current_config = self.config.load_for_principal(&input.principal).await?;
         let current_binding = resolve_enabled_config(&current_config)?;
         let snapshot = SearchSnapshot {
             backend: current_binding,

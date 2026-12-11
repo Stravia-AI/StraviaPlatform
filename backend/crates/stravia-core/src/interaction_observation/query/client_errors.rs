@@ -10,7 +10,7 @@ fn client_error_select() -> String {
         "
 SELECT r.id,'rejection' AS kind,'rejected' AS error_type,
 COALESCE(r.started_at,r.occurred_at) AS started_at,
-r.duration_ms,r.api_key_id,r.api_key_name,r.request_model AS model,
+r.duration_ms,r.api_key_id,r.api_key_name,r.project_id,r.project_name,r.request_model AS model,
 (SELECT id FROM models WHERE model_id=r.request_model) AS route_id,
 NULL AS model_display_name,NULL AS interaction_id,NULL AS root_id,NULL AS run_id,
 r.failure_json,r.code,CAST(r.status_code AS BIGINT) AS status_code,
@@ -22,7 +22,7 @@ UNION ALL
 SELECT r.id,'run' AS kind,
 CASE WHEN r.rejected_before_target THEN 'rejected' ELSE 'failed' END AS error_type,
 r.started_at,r.finished_at-r.started_at AS duration_ms,
-i.api_key_id,i.api_key_name,r.request_model AS model,r.route_id,r.model_display_name,
+i.api_key_id,i.api_key_name,i.project_id,i.project_name,r.request_model AS model,r.route_id,r.model_display_name,
 i.id AS interaction_id,i.root_id,r.id AS run_id,r.failure_json,r.terminal_reason AS code,
 CAST(NULL AS BIGINT) AS status_code,
 CASE WHEN NOT r.debug_enabled THEN 'none' ELSE 'partial' END AS debug_status,
@@ -42,6 +42,8 @@ struct ClientErrorRow {
     duration_ms: Option<i64>,
     api_key_id: Option<String>,
     api_key_name: Option<String>,
+    project_id: Option<String>,
+    project_name: Option<String>,
     model: Option<String>,
     model_display_name: Option<String>,
     interaction_id: Option<String>,
@@ -83,6 +85,8 @@ impl ClientErrorRow {
             duration_ms: self.duration_ms,
             api_key_id: self.api_key_id,
             api_key_name: self.api_key_name,
+            project_id: self.project_id,
+            project_name: self.project_name,
             client: None,
             model: self.model,
             model_display_name: self.model_display_name,
@@ -122,6 +126,9 @@ macro_rules! client_error_rows {
                 if let Some(key) = &q.api_key {
                     sql.push(" AND (f.api_key_id=").push_bind(key)
                         .push(" OR f.api_key_name=").push_bind(key).push(")");
+                }
+                if let Some(project_id) = &q.project_id {
+                    sql.push(" AND f.project_id=").push_bind(project_id);
                 }
                 if let Some(provider) = &q.provider {
                     sql.push(" AND EXISTS(SELECT 1 FROM target_attempt_observations a WHERE a.run_id=f.run_id AND a.provider_id=")

@@ -81,13 +81,10 @@ impl TestHarness {
             .create_api_key(CreateApiKey {
                 key: None,
                 name: "Capability contract owner".into(),
+                project_id: None,
                 rpm_limit: None,
                 expires_at: None,
-                mcp_access_enabled: true,
                 transparent_injection_enabled: false,
-                transparent_injections: Default::default(),
-                allow_all_models: None,
-                model_ids: Vec::new(),
                 spend_limit: None,
             })
             .await?;
@@ -124,13 +121,10 @@ impl TestHarness {
             .create_api_key(CreateApiKey {
                 key: None,
                 name: name.into(),
+                project_id: None,
                 rpm_limit: None,
                 expires_at: None,
-                mcp_access_enabled: true,
                 transparent_injection_enabled: false,
-                transparent_injections: Default::default(),
-                allow_all_models: None,
-                model_ids: Vec::new(),
                 spend_limit: None,
             })
             .await?;
@@ -4206,18 +4200,23 @@ async fn newer_builtin_removes_bound_search_and_media_without_confirmation_or_re
     .await?;
     configure_external_search(&first, &search_route.model_id).await?;
     configure_image_generation(&first, &image_route.model_id).await?;
+    let project = first
+        .admin()
+        .create_project(stravia_core::db::models::CreateProject {
+            name: "Previous builtin capability project".into(),
+            model_ids: vec![image_route.id.clone().into()],
+            ..Default::default()
+        })
+        .await?;
     let key = first
         .admin()
         .create_api_key(CreateApiKey {
             key: None,
             name: "Previous builtin capability owner".into(),
+            project_id: Some(project.id),
             rpm_limit: None,
             expires_at: None,
-            mcp_access_enabled: true,
             transparent_injection_enabled: false,
-            transparent_injections: Default::default(),
-            allow_all_models: None,
-            model_ids: vec![image_route.id.clone().into()],
             spend_limit: None,
         })
         .await?;
@@ -4411,18 +4410,23 @@ async fn dedicated_profile_wholly_replaces_base_and_never_falls_back_when_its_ar
         stravia_core::db::models::RoutePurpose::Inference,
     )
     .await?;
+    let project = gateway
+        .admin()
+        .create_project(stravia_core::db::models::CreateProject {
+            name: "Dedicated takeover project".into(),
+            model_ids: vec![inference_route.id.clone().into()],
+            ..Default::default()
+        })
+        .await?;
     let key = gateway
         .admin()
         .create_api_key(CreateApiKey {
             key: None,
             name: "Dedicated takeover owner".into(),
+            project_id: Some(project.id),
             rpm_limit: None,
             expires_at: None,
-            mcp_access_enabled: true,
             transparent_injection_enabled: false,
-            transparent_injections: Default::default(),
-            allow_all_models: None,
-            model_ids: vec![inference_route.id.clone().into()],
             spend_limit: None,
         })
         .await?;
@@ -4598,18 +4602,23 @@ async fn dedicated_profile_wholly_replaces_base_and_never_falls_back_when_its_ar
         stravia_core::db::models::RoutePurpose::Inference,
     )
     .await?;
+    let project = restarted
+        .admin()
+        .create_project(stravia_core::db::models::CreateProject {
+            name: "Unaffected base inference project".into(),
+            model_ids: vec![openai_route.id.clone().into()],
+            ..Default::default()
+        })
+        .await?;
     let openai_key = restarted
         .admin()
         .create_api_key(CreateApiKey {
             key: None,
             name: "Unaffected base inference owner".into(),
+            project_id: Some(project.id),
             rpm_limit: None,
             expires_at: None,
-            mcp_access_enabled: false,
             transparent_injection_enabled: false,
-            transparent_injections: Default::default(),
-            allow_all_models: None,
-            model_ids: vec![openai_route.id.clone().into()],
             spend_limit: None,
         })
         .await?;

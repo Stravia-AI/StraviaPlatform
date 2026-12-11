@@ -853,7 +853,11 @@ impl Gateway {
             ),
             oauth_refresh: Arc::new(crate::admin::OAuthRefreshRuntime::default()),
             principal_admission: Arc::new(admission::PrincipalAdmission::new()),
+            project_admission: Arc::new(admission::ProjectAdmission::new()),
             rpm_admission,
+            project_lifecycle_hook: Arc::new(parking_lot::RwLock::new(Arc::new(
+                crate::project::NoopProjectLifecycleHook,
+            ))),
             worker_delete_guard: Arc::new(parking_lot::RwLock::new(Arc::new(
                 crate::worker::NoopWorkerDeleteGuard,
             ))),
@@ -914,6 +918,9 @@ impl Gateway {
         }
         if let Some(provider) = ext.mcp_catalog_provider.take() {
             gw.mcp_catalog_provider = provider;
+        }
+        if let Some(hook) = ext.project_lifecycle_hook.take() {
+            *gw.project_lifecycle_hook.write() = hook;
         }
         if let Some(guard) = ext.worker_delete_guard.take() {
             *gw.worker_delete_guard.write() = guard;
@@ -1178,6 +1185,15 @@ impl Gateway {
                                     }
                                     gw_poll.principal_admission.retain_principals(&active_ids);
                                 }
+                                if let Some(projects) = gw_poll.storage.projects() {
+                                    let listed = projects.list().await?;
+                                    let mut active_ids = std::collections::HashSet::with_capacity(listed.len());
+                                    for project in listed {
+                                        gw_poll.project_admission.set_limit(&project.id, project.rpm_limit);
+                                        active_ids.insert(project.id);
+                                    }
+                                    gw_poll.project_admission.retain_projects(&active_ids);
+                                }
                                 Ok::<(), anyhow::Error>(())
                             } => result,
                         };
@@ -1359,6 +1375,83 @@ impl Gateway {
             return Err(crate::error::GatewayError::ApiKeySpendLimitReached);
         }
         Ok(())
+    }
+
+    /// Project spend admission. Reads one cumulative row and never writes.
+    /// A configured limit fails closed when the row cannot be read; an
+    /// unlimited Project skips the read entirely.
+    pub(crate) async fn check_project_spend_limit(
+        &self,
+        project_id: &str,
+        spend_limit_nanos: Option<i64>,
+    ) -> Result<(), crate::error::GatewayError> {
+        let Some(limit) = spend_limit_nanos else {
+            return Ok(());
+        };
+        let spend = self
+            .storage
+            .money()
+            .project_spend(project_id)
+            .await
+            .map_err(|error| {
+                tracing::warn!(
+                    project_id,
+                    %error,
+                    "Project spend could not be read; rejecting the root request"
+                );
+                crate::error::GatewayError::internal(anyhow::anyhow!(
+                    "Project spend could not be read"
+                ))
+            })?;
+        let spent = crate::pricing::display_nanos(
+            spend.spent_custom_nanos,
+            spend.spent_usd_unconverted_nanos,
+            self.custom_currency_snapshot().as_deref(),
+        )
+        .ok_or_else(|| {
+            tracing::warn!(
+                project_id,
+                "Project spend display amount overflowed; rejecting the root request"
+            );
+            crate::error::GatewayError::internal(anyhow::anyhow!(
+                "Project spend could not be represented"
+            ))
+        })?;
+        if spent >= limit {
+            return Err(crate::error::GatewayError::ProjectSpendLimitReached);
+        }
+        Ok(())
+    }
+
+    /// Dual-layer spend admission (`Project ∩ API Key`).
+    pub(crate) async fn check_dual_spend_limits(
+        &self,
+        project_id: &str,
+        project_spend_limit_nanos: Option<i64>,
+        api_key_id: &str,
+        api_key_spend_limit_nanos: Option<i64>,
+    ) -> Result<(), crate::error::GatewayError> {
+        self.check_project_spend_limit(project_id, project_spend_limit_nanos)
+            .await?;
+        self.check_api_key_spend_limit(api_key_id, api_key_spend_limit_nanos)
+            .await
+    }
+
+    /// Dual-layer RPM admission (`Project ∩ API Key`).
+    pub(crate) fn acquire_dual_rpm(
+        &self,
+        project_id: &str,
+        project_rpm_limit: Option<i32>,
+        principal: &stravia_runtime_contract::Principal,
+        api_key_rpm_limit: Option<i32>,
+    ) -> Result<(), crate::error::GatewayError> {
+        self.principal_admission.acquire_with_project(
+            &self.project_admission,
+            project_id,
+            project_rpm_limit,
+            principal,
+            api_key_rpm_limit,
+        )
     }
 
     /// Registered external Web Provider factories injected via [`GatewayBuilder::web_provider_factory`].

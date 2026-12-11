@@ -8,6 +8,7 @@ import BlocksIcon from '@lucide/svelte/icons/blocks'
 import ChartNoAxesCombinedIcon from '@lucide/svelte/icons/chart-no-axes-combined'
 import CogIcon from '@lucide/svelte/icons/cog'
 import CpuIcon from '@lucide/svelte/icons/cpu'
+import FolderKanbanIcon from '@lucide/svelte/icons/folder-kanban'
 import GaugeIcon from '@lucide/svelte/icons/gauge'
 import KeyRoundIcon from '@lucide/svelte/icons/key-round'
 import ImagesIcon from '@lucide/svelte/icons/images'
@@ -176,7 +177,7 @@ const builtInNavigationGroups: readonly NavigationGroup[] = [
       { href: '/providers', label: m.app_shell_nav_model_services, icon: PlugZapIcon },
       { href: '/workers', label: m.app_shell_nav_workers, icon: CpuIcon, experimentalFeature: 'workers' },
       { href: '/models', label: m.app_shell_nav_models, icon: ListTreeIcon },
-
+      { href: '/projects', label: m.app_shell_nav_projects, icon: FolderKanbanIcon },
       { href: '/api-keys', label: m.app_shell_nav_api_keys, icon: KeyRoundIcon },
 
       { href: '/connect', label: m.app_shell_nav_connect_apps, icon: RadioTowerIcon },
@@ -245,6 +246,11 @@ const breadcrumbWorkersQuery = createQuery(() => ({
   queryFn: admin.workers.list,
   enabled: Boolean(breadcrumbWorkerId) && experimentalFeatures.isEnabled('workers'),
 }))
+const breadcrumbProjectsQuery = createQuery(() => ({
+  queryKey: ['projects'],
+  queryFn: admin.projects.list,
+  enabled: page.route.id === '/projects/[id]',
+}))
 const breadcrumbItems = $derived.by((): BreadcrumbItem[] => {
   if (currentPath === '/') return [{ label: m.console_chat_chat() }]
 
@@ -285,6 +291,12 @@ const breadcrumbItems = $derived.by((): BreadcrumbItem[] => {
   }
   if (page.route.id === '/models/[id]') {
     return [{ ...parent, href: navigationItem.href }, { label: m.common_edit() }]
+  }
+  if (page.route.id === '/projects/[id]') {
+    const projectId = page.params.id
+    const matchedProject = breadcrumbProjectsQuery.data?.find((project) => project.id === projectId)
+    const projectName = matchedProject?.name.trim() || projectId || m.projects_detail_title()
+    return [{ ...parent, href: navigationItem.href }, { label: projectName }]
   }
   if (page.route.id === '/api-keys/[id]') {
     return [{ ...parent, href: navigationItem.href }, { label: m.common_edit() }]

@@ -11,7 +11,7 @@ r.request_model AS model,r.model_display_name,
 a.started_at,a.duration_ms,a.backend_kind,a.provider_id,a.provider_name,
 a.worker_id,a.worker_name,a.engine_id,a.upstream_model,
 a.image_count,a.input_characters,a.audio_duration_ms,
-i.api_key_id,i.api_key_name,
+i.api_key_id,i.api_key_name,COALESCE(NULLIF(a.project_id,''),i.project_id) AS project_id,i.project_name,
 CAST(a.status_code AS BIGINT) AS status_code,
 a.error_code,a.error_source,a.error_message,a.upstream_error_code,
 -- 已交付客户端工具调用的 waiting_client 与随后被续接的 superseded 都是成功响应；
@@ -58,6 +58,8 @@ struct UpstreamErrorRow {
     audio_duration_ms: Option<i64>,
     api_key_id: Option<String>,
     api_key_name: Option<String>,
+    project_id: Option<String>,
+    project_name: Option<String>,
     status_code: Option<i64>,
     error_code: Option<String>,
     error_source: Option<String>,
@@ -98,6 +100,8 @@ impl UpstreamErrorRow {
             model_display_name: self.model_display_name,
             api_key_id: self.api_key_id,
             api_key_name: self.api_key_name,
+            project_id: self.project_id,
+            project_name: self.project_name,
             client: None,
             error: FailureDiagnostic {
                 source: self.error_source,
@@ -153,6 +157,9 @@ macro_rules! upstream_error_rows {
                         .push(" OR f.api_key_name=")
                         .push_bind(key)
                         .push(")");
+                }
+                if let Some(project_id) = &q.project_id {
+                    sql.push(" AND f.project_id=").push_bind(project_id);
                 }
                 if let Some(outcome) = &q.outcome {
                     sql.push(" AND f.outcome=").push_bind(outcome);

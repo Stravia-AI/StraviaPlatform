@@ -578,18 +578,12 @@ async fn route_key(
         .await?;
     Ok(gateway
         .admin()
-        .create_api_key(CreateApiKey {
-            key: None,
-            name: route_name.into(),
-            rpm_limit: None,
-            expires_at: None,
-            mcp_access_enabled: false,
-            transparent_injection_enabled: false,
-            transparent_injections: Default::default(),
-            allow_all_models: None,
-            model_ids: vec![route.id.into()],
-            spend_limit: None,
-        })
+        .create_api_key(CreateApiKey { project_id: None,
+        key: None,
+        name: route_name.into(),
+        rpm_limit: None,
+        expires_at: None,
+        transparent_injection_enabled: false, spend_limit: None, })
         .await?
         .token)
 }

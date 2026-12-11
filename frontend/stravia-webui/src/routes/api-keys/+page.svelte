@@ -1,5 +1,6 @@
 <script lang="ts">
 import * as m from '#lib/paraglide/messages.js'
+import { resolve } from '$app/paths'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
 import { renderSnippet } from '@tanstack/svelte-table'
 import MoreHorizontalIcon from '@lucide/svelte/icons/more-horizontal'
@@ -29,6 +30,7 @@ import {
 } from '#lib/components/ui/data-table/index.js'
 import * as DropdownMenu from '#lib/components/ui/dropdown-menu/index.js'
 import * as Empty from '#lib/components/ui/empty/index.js'
+import * as Select from '#lib/components/ui/select/index.js'
 import { Skeleton } from '#lib/components/ui/skeleton/index.js'
 import { capabilityStatus } from '#lib/capability-status.js'
 
@@ -40,7 +42,10 @@ onMount(() => {
     openCreate()
   }
 })
-const apiKeysQuery = createQuery(() => ({ queryKey: ['api-keys'], queryFn: admin.apiKeys.list }))
+let selectedProjectFilter = $state<string>('__all__')
+const projectsQuery = createQuery(() => ({ queryKey: ['projects'], queryFn: admin.projects.list }))
+const projects = $derived(projectsQuery.data ?? [])
+const apiKeysQuery = createQuery(() => ({ queryKey: ['api-keys'], queryFn: () => admin.apiKeys.list() }))
 const modelsQuery = createQuery(() => ({ queryKey: ['models'], queryFn: admin.models.list }))
 const currencyQuery = createQuery(() => currencyQueryOptions())
 const display = $derived(displayCurrency(currencyQuery.data ?? null))
@@ -66,6 +71,16 @@ let deleteOpen = $state(false)
 let actingKeyId = $state<string>()
 
 const apiKeys = $derived(apiKeysQuery.data ?? [])
+const filteredApiKeys = $derived(
+  selectedProjectFilter === '__all__'
+    ? apiKeys
+    : apiKeys.filter((apiKey) => apiKey.project_id === selectedProjectFilter),
+)
+const selectedProjectFilterLabel = $derived(
+  selectedProjectFilter === '__all__'
+    ? m.api_keys_filter_all_projects()
+    : (projects.find((project) => project.id === selectedProjectFilter)?.name ?? selectedProjectFilter),
+)
 const models = $derived(modelsQuery.data ?? [])
 // 先读取全部查询状态，避免短路跳过订阅后错过先完成的依赖。
 const resourcesPending = $derived.by(() => {
@@ -92,6 +107,13 @@ const apiKeyColumns = apiKeyColumnHelper.columns([
   apiKeyColumnHelper.accessor('name', {
     header: () => m.common_name(),
     meta: { label: () => m.common_name(), cellClass: 'font-medium', width: 'fill' },
+    size: 160,
+  }),
+  apiKeyColumnHelper.accessor((apiKey) => apiKey.project_name || apiKey.project_id, {
+    id: 'project',
+    header: () => m.api_keys_project(),
+    cell: (context) => renderSnippet(projectCell, context),
+    meta: { label: () => m.api_keys_project(), width: 'compact' },
     size: 160,
   }),
   apiKeyColumnHelper.accessor('key', {
@@ -231,7 +253,29 @@ async function deleteKey(): Promise<void> {
 <svelte:head><title>{m.api_keys_api_keys()} · Stravia</title></svelte:head>
 
 {#snippet createKeyAction()}
-  <Button onclick={openCreate}><PlusIcon data-icon="inline-start" />{m.common_create_api_key()}</Button>
+  <div class="flex items-center gap-2">
+    {#if projects.length > 0}
+      <Select.Root
+        type="single"
+        value={selectedProjectFilter}
+        onValueChange={(value) => {
+          selectedProjectFilter = value || '__all__'
+        }}>
+        <Select.Trigger class="h-8 w-44 text-xs" aria-label={m.api_keys_project()}>
+          <span class="truncate">{selectedProjectFilterLabel}</span>
+        </Select.Trigger>
+        <Select.Content>
+          <Select.Item value="__all__" label={m.api_keys_filter_all_projects()}>
+            {m.api_keys_filter_all_projects()}
+          </Select.Item>
+          {#each projects as project (project.id)}
+            <Select.Item value={project.id} label={project.name}>{project.name}</Select.Item>
+          {/each}
+        </Select.Content>
+      </Select.Root>
+    {/if}
+    <Button onclick={openCreate}><PlusIcon data-icon="inline-start" />{m.common_create_api_key()}</Button>
+  </div>
 {/snippet}
 
 {#snippet keyActions(apiKey: ApiKey)}
@@ -261,6 +305,15 @@ async function deleteKey(): Promise<void> {
       </DropdownMenu.Group>
     </DropdownMenu.Content>
   </DropdownMenu.Root>
+{/snippet}
+
+{#snippet projectCell(context: DataTableCellContext<ApiKey>)}
+  {@const apiKey = context.row.original}
+  <a
+    href={resolve('/projects/[id]', { id: apiKey.project_id })}
+    class="inline-flex items-center truncate text-sm text-foreground underline-offset-2 hover:underline">
+    {apiKey.project_name || apiKey.project_id}
+  </a>
 {/snippet}
 
 {#snippet maskedKeyCell(context: DataTableCellContext<ApiKey>)}
@@ -312,7 +365,7 @@ async function deleteKey(): Promise<void> {
       <div class="route-desktop-table min-h-0 flex-1">
         <DataTable
           workbench
-          data={apiKeys}
+          data={filteredApiKeys}
           columns={apiKeyColumns}
           labels={tableLabels}
           getRowId={getApiKeyRowId}
@@ -325,7 +378,7 @@ async function deleteKey(): Promise<void> {
           onRowClick={handleApiKeyTableRowClick} />
       </div>
       <div class="route-mobile-list">
-        {#each apiKeys as apiKey (apiKey.id)}
+        {#each filteredApiKeys as apiKey (apiKey.id)}
           <div class="route-mobile-row">
             <button type="button" class="min-w-0 cursor-pointer text-start" onclick={() => openEditor(apiKey)}>
               <span class="block truncate font-medium">{apiKey.name}</span>

@@ -51,11 +51,12 @@ fn filtered_scope(filter: &StatsFilter) -> Option<&'static str> {
         StatsFilter::Providers(_) => Some("provider"),
         StatsFilter::ApiKeys(_) => Some("api_key"),
         StatsFilter::Workers(_) => Some("worker"),
+        StatsFilter::Projects(_) => Some("project"),
     }
 }
 
 /// Provider / Worker 口径的“请求数”是带上游结论的 Target 尝试数；请求级分类列不按 Provider / Worker 记账。
-/// API key 口径沿用自身请求数，同时提供完整请求级终态/自动恢复与上游尝试指标。
+/// API key / Project 口径沿用自身请求数，同时提供完整请求级终态/自动恢复与上游尝试指标。
 fn filtered_columns(filter: &StatsFilter, request_alias: &str) -> Option<(String, &'static str)> {
     let columns = match filter {
         StatsFilter::All => return None,
@@ -68,7 +69,7 @@ fn filtered_columns(filter: &StatsFilter, request_alias: &str) -> Option<(String
        COALESCE(SUM(upstream_request_count), 0) AS upstream_request_count,
        COALESCE(SUM(upstream_error_count), 0) AS upstream_error_count"
         ),
-        StatsFilter::ApiKeys(_) => format!(
+        StatsFilter::ApiKeys(_) | StatsFilter::Projects(_) => format!(
             "COALESCE(SUM(request_count), 0) AS {request_alias},
        COALESCE(SUM(terminal_request_count), 0) AS terminal_request_count,
        COALESCE(SUM(failed_request_count), 0) AS failed_request_count,
@@ -84,9 +85,10 @@ fn filtered_columns(filter: &StatsFilter, request_alias: &str) -> Option<(String
 fn filter_identities_json(filter: &StatsFilter) -> anyhow::Result<Option<String>> {
     match filter {
         StatsFilter::All => Ok(None),
-        StatsFilter::Providers(ids) | StatsFilter::ApiKeys(ids) | StatsFilter::Workers(ids) => {
-            Ok(Some(serde_json::to_string(ids)?))
-        }
+        StatsFilter::Providers(ids)
+        | StatsFilter::ApiKeys(ids)
+        | StatsFilter::Workers(ids)
+        | StatsFilter::Projects(ids) => Ok(Some(serde_json::to_string(ids)?)),
     }
 }
 
@@ -457,6 +459,39 @@ ORDER BY request_count DESC, provider_id, model_key",
         )
         .bind(start_at)
         .bind(end_at)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    async fn stats_by_project(&self, window: StatsWindow) -> anyhow::Result<Vec<ProjectStats>> {
+        window.validate()?;
+        Ok(sqlx::query_as::<_, ProjectStats>(sqlx::AssertSqlSafe(format!(
+            "SELECT COALESCE(entity_id, '') AS project_id,
+       COALESCE((SELECT live.name FROM projects live WHERE live.id = b.entity_id), MAX(label)) AS project_name,
+       NOT EXISTS (SELECT 1 FROM projects live WHERE live.id = b.entity_id) AS deleted,
+       COALESCE(SUM(request_count), 0) AS request_count,
+       COALESCE(SUM(terminal_request_count), 0) AS terminal_request_count,
+       COALESCE(SUM(failed_request_count), 0) AS failed_request_count,
+       COALESCE(SUM(recovered_request_count), 0) AS recovered_request_count,
+       COALESCE(SUM(recovery_known_request_count), 0) AS recovery_known_request_count,
+       COALESCE(SUM(upstream_request_count), 0) AS upstream_request_count,
+       COALESCE(SUM(upstream_error_count), 0) AS upstream_error_count,
+       CASE WHEN SUM(input_tokens_known) > 0 THEN SUM(input_tokens_sum) END AS total_input_tokens,
+       CASE WHEN SUM(output_tokens_known) > 0 THEN SUM(output_tokens_sum) END AS total_output_tokens,
+       CASE WHEN SUM(cache_read_tokens_known) > 0 THEN SUM(cache_read_tokens_sum) END AS cache_read_tokens,
+       CASE WHEN SUM(cache_write_tokens_known) > 0 THEN SUM(cache_write_tokens_sum) END AS cache_write_tokens,
+       CASE WHEN SUM(reasoning_tokens_known) > 0 THEN SUM(reasoning_tokens_sum) END AS reasoning_tokens,
+       MAX(last_used_at) AS last_used_at,
+       {MONEY_TOTALS_COLUMNS}
+FROM stats_usage_buckets b
+WHERE scope = 'project'
+  AND bucket_start >= COALESCE(?1, -9223372036854775808)
+  AND bucket_start < COALESCE(?2, 9223372036854775807)
+GROUP BY identity, entity_id
+ORDER BY request_count DESC, identity")),
+        )
+        .bind(window.start_at)
+        .bind(window.end_at)
         .fetch_all(&self.pool)
         .await?)
     }
@@ -2526,19 +2561,30 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert!(StatsFilter::from_query_params(Some("provider-a"), Some("key-a"), None).is_err());
-        assert!(StatsFilter::from_query_params(Some(""), None, None).is_err());
-        assert!(StatsFilter::from_query_params(None, Some("key-a,,key-b"), None).is_err());
+        assert!(
+            StatsFilter::from_query_params(Some("provider-a"), Some("key-a"), None, None).is_err()
+        );
+        assert!(StatsFilter::from_query_params(Some(""), None, None, None).is_err());
+        assert!(StatsFilter::from_query_params(None, Some("key-a,,key-b"), None, None).is_err());
         let too_many = (0..=StatsFilter::MAX_IDS)
             .map(|index| format!("provider-{index}"))
             .collect::<Vec<_>>()
             .join(",");
-        assert!(StatsFilter::from_query_params(Some(&too_many), None, None).is_err());
-        assert!(StatsFilter::from_query_params(Some("provider-a"), None, Some("w1")).is_err());
-        assert!(StatsFilter::from_query_params(None, Some("key-a"), Some("w1")).is_err());
+        assert!(StatsFilter::from_query_params(Some(&too_many), None, None, None).is_err());
+        assert!(
+            StatsFilter::from_query_params(Some("provider-a"), None, Some("w1"), None).is_err()
+        );
+        assert!(StatsFilter::from_query_params(None, Some("key-a"), Some("w1"), None).is_err());
+        assert!(
+            StatsFilter::from_query_params(None, None, Some("w1"), Some("proj-a")).is_err()
+        );
         assert_eq!(
-            StatsFilter::from_query_params(None, None, Some("w1,w2")).unwrap(),
+            StatsFilter::from_query_params(None, None, Some("w1,w2"), None).unwrap(),
             StatsFilter::Workers(vec!["w1".to_owned(), "w2".to_owned()])
+        );
+        assert_eq!(
+            StatsFilter::from_query_params(None, None, None, Some("p1,p2")).unwrap(),
+            StatsFilter::Projects(vec!["p1".to_owned(), "p2".to_owned()])
         );
 
         pool.close().await;

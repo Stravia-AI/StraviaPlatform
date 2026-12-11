@@ -63,7 +63,7 @@ const ROOT_RUN_COUNT_SQL: &str = concat!(
 // 按 400 分批，避免 UNION ALL 候选根触顶，同时远低于绑定变量上限。
 const ROOT_QUERY_CHUNK: usize = 400;
 // 直接从当前窗口的 attempts 派生累计与覆盖信息，旧版持久化的 NULL 汇总无需回填。
-const INTERACTION_SELECT: &str = "SELECT i.id,i.root_id,i.parent_interaction_id,i.generation_root_id,i.first_route_id,i.first_model_display_name,i.status,i.started_at,i.last_active_at,
+const INTERACTION_SELECT: &str = "SELECT i.id,i.root_id,i.parent_interaction_id,i.generation_root_id,i.first_route_id,i.first_model_display_name,i.project_id,i.project_name,i.status,i.started_at,i.last_active_at,
 CAST(SUM(CASE WHEN a.input_tokens IS NOT NULL AND (a.cache_read_tokens IS NOT NULL OR COALESCE(a.route_purpose,(SELECT mdl.purpose FROM models mdl WHERE mdl.id=r.route_id LIMIT 1),'inference')<>'inference') THEN CASE WHEN a.input_tokens>COALESCE(a.cache_read_tokens,0) THEN a.input_tokens-COALESCE(a.cache_read_tokens,0) ELSE 0 END END) AS BIGINT) input_tokens,
 CAST(SUM(a.output_tokens) AS BIGINT) output_tokens,
 CAST(SUM(a.cache_read_tokens) AS BIGINT) cache_read_tokens,
@@ -186,6 +186,8 @@ struct InteractionRow {
     generation_root_id: Option<String>,
     first_route_id: String,
     first_model_display_name: Option<String>,
+    project_id: Option<String>,
+    project_name: Option<String>,
     status: String,
     started_at: i64,
     last_active_at: i64,
@@ -477,6 +479,8 @@ struct RejectionRow {
     stage: String,
     code: String,
     status_code: i64,
+    project_id: Option<String>,
+    project_name: Option<String>,
     debug_enabled: bool,
     debug_status: String,
 }
@@ -2126,6 +2130,9 @@ fn add_filters_sqlite(b: &mut QueryBuilder<sqlx::Sqlite>, q: &ForestQuery) {
             .push_bind(v)
             .push(")");
     }
+    if let Some(v) = &q.project_id {
+        b.push(" AND i.project_id=").push_bind(v);
+    }
     if let Some(v) = &q.model {
         b.push(" AND EXISTS (SELECT 1 FROM model_turn_observations mt WHERE mt.interaction_id=i.id AND (mt.route_id=").push_bind(v).push(" OR mt.model_display_name=").push_bind(v).push("))");
     }
@@ -2146,6 +2153,9 @@ fn add_filters_postgres(b: &mut QueryBuilder<sqlx::Postgres>, q: &ForestQuery) {
             .push(" OR i.api_key_name=")
             .push_bind(v)
             .push(")");
+    }
+    if let Some(v) = &q.project_id {
+        b.push(" AND i.project_id=").push_bind(v);
     }
     if let Some(v) = &q.model {
         b.push(" AND EXISTS (SELECT 1 FROM model_turn_observations mt WHERE mt.interaction_id=i.id AND (mt.route_id=").push_bind(v).push(" OR mt.model_display_name=").push_bind(v).push("))");
@@ -2169,6 +2179,9 @@ fn add_root_filters_sqlite(b: &mut QueryBuilder<sqlx::Sqlite>, q: &ForestQuery) 
             .push_bind(v)
             .push(")");
     }
+    if let Some(v) = &q.project_id {
+        b.push(" AND f.project_id=").push_bind(v);
+    }
     if let Some(v) = &q.model {
         b.push(" AND EXISTS (SELECT 1 FROM model_turn_observations mt WHERE mt.interaction_id=f.id AND (mt.route_id=").push_bind(v).push(" OR mt.model_display_name=").push_bind(v).push("))");
     }
@@ -2191,6 +2204,9 @@ fn add_root_filters_postgres(b: &mut QueryBuilder<sqlx::Postgres>, q: &ForestQue
             .push(" OR f.api_key_name=")
             .push_bind(v)
             .push(")");
+    }
+    if let Some(v) = &q.project_id {
+        b.push(" AND f.project_id=").push_bind(v);
     }
     if let Some(v) = &q.model {
         b.push(" AND EXISTS (SELECT 1 FROM model_turn_observations mt WHERE mt.interaction_id=f.id AND (mt.route_id=").push_bind(v).push(" OR mt.model_display_name=").push_bind(v).push("))");
@@ -2513,7 +2529,7 @@ async fn matching_in_roots_postgres(
         .collect())
 }
 
-const REJECTION_SELECT: &str = "SELECT r.id,r.occurred_at,r.method,r.path,r.ingress_protocol,r.stage,r.code,r.status_code,r.debug_enabled,CASE WHEN NOT r.debug_enabled THEN 'none' ELSE 'partial' END debug_status FROM rejected_request_observations r ";
+const REJECTION_SELECT: &str = "SELECT r.id,r.occurred_at,r.method,r.path,r.ingress_protocol,r.stage,r.code,r.status_code,r.project_id,r.project_name,r.debug_enabled,CASE WHEN NOT r.debug_enabled THEN 'none' ELSE 'partial' END debug_status FROM rejected_request_observations r ";
 async fn rejections_sqlite(
     p: &sqlx::SqlitePool,
     q: &RejectionQuery,
@@ -2522,20 +2538,24 @@ async fn rejections_sqlite(
     bounded_end: bool,
     limit: i64,
 ) -> anyhow::Result<(i64, Vec<RejectionRow>)> {
-    let total: i64 = if !bounded_end {
-        sqlx::query_scalar(
-            "SELECT COUNT(*) FROM rejected_request_observations WHERE occurred_at>=?",
-        )
-        .bind(start)
-        .fetch_one(p)
-        .await?
-    } else {
-        sqlx::query_scalar("SELECT COUNT(*) FROM rejected_request_observations WHERE occurred_at>=? AND occurred_at<?").bind(start).bind(end).fetch_one(p).await?
-    };
+    let mut count_b = QueryBuilder::<sqlx::Sqlite>::new(
+        "SELECT COUNT(*) FROM rejected_request_observations r WHERE r.occurred_at>=",
+    );
+    count_b.push_bind(start);
+    if bounded_end {
+        count_b.push(" AND r.occurred_at<").push_bind(end);
+    }
+    if let Some(v) = &q.project_id {
+        count_b.push(" AND r.project_id=").push_bind(v);
+    }
+    let total: i64 = count_b.build_query_scalar().fetch_one(p).await?;
     let mut b = QueryBuilder::<sqlx::Sqlite>::new(REJECTION_SELECT);
     b.push("WHERE r.occurred_at>=").push_bind(start);
     if bounded_end {
         b.push(" AND r.occurred_at<").push_bind(end);
+    }
+    if let Some(v) = &q.project_id {
+        b.push(" AND r.project_id=").push_bind(v);
     }
     if let Some(c) = &q.cursor {
         b.push(" AND r.id>").push_bind(c);
@@ -2551,20 +2571,24 @@ async fn rejections_postgres(
     bounded_end: bool,
     limit: i64,
 ) -> anyhow::Result<(i64, Vec<RejectionRow>)> {
-    let total: i64 = if !bounded_end {
-        sqlx::query_scalar(
-            "SELECT COUNT(*) FROM rejected_request_observations WHERE occurred_at>=$1",
-        )
-        .bind(start)
-        .fetch_one(p)
-        .await?
-    } else {
-        sqlx::query_scalar("SELECT COUNT(*) FROM rejected_request_observations WHERE occurred_at>=$1 AND occurred_at<$2").bind(start).bind(end).fetch_one(p).await?
-    };
+    let mut count_b = QueryBuilder::<sqlx::Postgres>::new(
+        "SELECT COUNT(*) FROM rejected_request_observations r WHERE r.occurred_at>=",
+    );
+    count_b.push_bind(start);
+    if bounded_end {
+        count_b.push(" AND r.occurred_at<").push_bind(end);
+    }
+    if let Some(v) = &q.project_id {
+        count_b.push(" AND r.project_id=").push_bind(v);
+    }
+    let total: i64 = count_b.build_query_scalar().fetch_one(p).await?;
     let mut b = QueryBuilder::<sqlx::Postgres>::new(REJECTION_SELECT);
     b.push("WHERE r.occurred_at>=").push_bind(start);
     if bounded_end {
         b.push(" AND r.occurred_at<").push_bind(end);
+    }
+    if let Some(v) = &q.project_id {
+        b.push(" AND r.project_id=").push_bind(v);
     }
     if let Some(c) = &q.cursor {
         b.push(" AND r.id>").push_bind(c);
@@ -3162,6 +3186,8 @@ fn summary(
         generation_root_id: r.generation_root_id,
         first_route_id: r.first_route_id,
         first_model_display_name: r.first_model_display_name,
+        project_id: r.project_id,
+        project_name: r.project_name,
         status: r.status,
         started_at: r.started_at,
         last_active_at: r.last_active_at,
@@ -3196,6 +3222,8 @@ fn rejection_summary(r: RejectionRow) -> RejectionSummary {
         stage: r.stage,
         code: r.code,
         status_code: u16::try_from(r.status_code).unwrap_or(500),
+        project_id: r.project_id,
+        project_name: r.project_name,
         debug_enabled: r.debug_enabled,
         debug_status: r.debug_status,
     }

@@ -722,7 +722,7 @@ mod tests {
                     .header(header::CONTENT_TYPE, "application/json")
                     .header("x-stravia-csrf", "1")
                     .body(Body::from(
-                        r#"{"name":"ce-mcp-key","mcp_access_enabled":true,"transparent_injection_enabled":false,"transparent_injections":[],"model_ids":[]}"#,
+                        r#"{"name":"ce-mcp-key","transparent_injection_enabled":false}"#,
                     ))
                     .unwrap(),
             )

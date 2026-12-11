@@ -407,18 +407,12 @@ async fn claude_code_anthropic_streaming_native_web_search_and_multiturn_replay(
         .expect("create route");
     // Exact Claude Code Connect key: no MCP, no transparent injection.
     let key = admin
-        .create_api_key(crate::db::models::CreateApiKey {
-            key: None,
-            name: "Claude Code native search".into(),
-            rpm_limit: None,
-            expires_at: None,
-            mcp_access_enabled: false,
-            transparent_injection_enabled: false,
-            transparent_injections: Default::default(),
-            allow_all_models: None,
-            model_ids: vec![route.id.into()],
-            spend_limit: None,
-        })
+        .create_api_key(crate::db::models::CreateApiKey { project_id: None,
+        key: None,
+        name: "Claude Code native search".into(),
+        rpm_limit: None,
+        expires_at: None,
+        transparent_injection_enabled: false, spend_limit: None, })
         .await
         .expect("create API key");
     let router = crate::proxy::server::create_router(gateway.clone());
@@ -752,18 +746,12 @@ async fn anthropic_native_web_search_cross_protocol_openai_upstream_non_stream()
     let route_id = configure_route_with_id(&gateway, "openai-backed-claude", &[openai_url]).await;
     let key = gateway
         .admin()
-        .create_api_key(crate::db::models::CreateApiKey {
-            key: None,
-            name: "Cross-protocol Anthropic search".into(),
-            rpm_limit: None,
-            expires_at: None,
-            mcp_access_enabled: false,
-            transparent_injection_enabled: false,
-            transparent_injections: Default::default(),
-            allow_all_models: None,
-            model_ids: vec![route_id],
-            spend_limit: None,
-        })
+        .create_api_key(crate::db::models::CreateApiKey { project_id: None,
+        key: None,
+        name: "Cross-protocol Anthropic search".into(),
+        rpm_limit: None,
+        expires_at: None,
+        transparent_injection_enabled: false, spend_limit: None, })
         .await
         .expect("create API key");
     let router = crate::proxy::server::create_router(gateway.clone());

@@ -1582,6 +1582,13 @@ mod tests {
         ) -> anyhow::Result<Vec<crate::db::models::ApiKeyStats>> {
             self.delegate.stats_by_api_key(window).await
         }
+
+        async fn stats_by_project(
+            &self,
+            window: crate::db::models::StatsWindow,
+        ) -> anyhow::Result<Vec<crate::db::models::ProjectStats>> {
+            self.delegate.stats_by_project(window).await
+        }
     }
 
     struct FixtureProviderModels {

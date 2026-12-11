@@ -1,0 +1,829 @@
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use async_trait::async_trait;
+use axum::body::{Body, to_bytes};
+use axum::http::{Method, Request, StatusCode};
+use serde_json::{Value, json};
+use stravia_core::admin::identity::AdminAuth;
+use stravia_core::config::GatewayConfig;
+use stravia_core::db::models::DEFAULT_PROJECT_ID;
+use stravia_core::{Gateway, ProjectLifecycleHook, ResourceBlocker};
+use tower::ServiceExt;
+
+use super::*;
+use crate::AdminMode;
+
+async fn sqlite_app_fixture(
+    hook: Option<Arc<dyn ProjectLifecycleHook>>,
+) -> anyhow::Result<(tempfile::TempDir, Gateway, axum::Router, String)> {
+    stravia_core::test_support::enable_shared_test_cache();
+    let dir = tempfile::tempdir()?;
+    let gateway = Gateway::new(GatewayConfig {
+        data_dir: dir.path().to_path_buf(),
+        ..Default::default()
+    })
+    .await?;
+    if let Some(hook) = hook {
+        gateway.set_project_lifecycle_hook(hook);
+    }
+    let auth = AdminAuth::new(gateway.storage.clone());
+    auth.ensure_native_admin().await?;
+    let app = create_router(
+        gateway.clone(),
+        AdminHttpState::single_admin(auth.clone(), AdminMode::Desktop),
+        Arc::new(crate::CeCapabilityProvider),
+        None,
+        None,
+    );
+    let tokens = auth.login_native().await?;
+    Ok((dir, gateway, app, tokens.access_token))
+}
+
+async fn send_json(
+    app: &axum::Router,
+    token: &str,
+    method: Method,
+    uri: &str,
+    body: Option<Value>,
+) -> anyhow::Result<(StatusCode, Value)> {
+    let mut req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("authorization", format!("Bearer {token}"));
+    let body = if let Some(payload) = body {
+        req = req.header("content-type", "application/json");
+        Body::from(serde_json::to_vec(&payload)?)
+    } else {
+        Body::empty()
+    };
+    let response = app.clone().oneshot(req.body(body)?).await?;
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), usize::MAX).await?;
+    let json = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&bytes) }))
+    };
+    Ok((status, json))
+}
+
+#[derive(Default)]
+struct RecordingProjectLifecycleHook {
+    block_delete: AtomicBool,
+    before_calls: Mutex<Vec<String>>,
+    deleted_calls: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl ProjectLifecycleHook for RecordingProjectLifecycleHook {
+    async fn before_delete_project(
+        &self,
+        project_id: &str,
+    ) -> anyhow::Result<Vec<ResourceBlocker>> {
+        self.before_calls.lock().unwrap().push(project_id.to_owned());
+        if self.block_delete.load(Ordering::SeqCst) {
+            return Ok(vec![ResourceBlocker {
+                kind: "extension_resource".to_owned(),
+                id: "ext-1".to_owned(),
+                label: "Active extension resource".to_owned(),
+                detail: None,
+            }]);
+        }
+        Ok(Vec::new())
+    }
+
+    async fn on_project_deleted(&self, project_id: &str) -> anyhow::Result<()> {
+        self.deleted_calls.lock().unwrap().push(project_id.to_owned());
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn default_project_exists_can_be_renamed_and_cannot_be_deleted() -> anyhow::Result<()> {
+    let (_dir, _gw, app, token) = sqlite_app_fixture(None).await?;
+
+    // List starts with the single built-in protected default project.
+    let (status, body) = send_json(&app, &token, Method::GET, "/api/v1/projects", None).await?;
+    assert_eq!(status, StatusCode::OK);
+    let list = body["data"].as_array().expect("projects array");
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["id"], DEFAULT_PROJECT_ID);
+    assert_eq!(list[0]["is_default"], true);
+    assert_eq!(list[0]["name"], "Default");
+
+    // Default project can be renamed and edited.
+    let (status, updated) = send_json(
+        &app,
+        &token,
+        Method::PUT,
+        &format!("/api/v1/projects/{DEFAULT_PROJECT_ID}"),
+        Some(json!({
+            "name": "Primary Workspace",
+            "description": "Default container for new keys"
+        })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(updated["data"]["name"], "Primary Workspace");
+    assert_eq!(updated["data"]["description"], "Default container for new keys");
+    assert_eq!(updated["data"]["is_default"], true);
+
+    // Deleting the default project is rejected with 409 Conflict.
+    let (status, err_body) = send_json(
+        &app,
+        &token,
+        Method::DELETE,
+        &format!("/api/v1/projects/{DEFAULT_PROJECT_ID}"),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(err_body["code"], "PROJECT_DEFAULT_PROTECTED_CONFLICT");
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn project_crud_delete_guards_and_lifecycle_hook_contract() -> anyhow::Result<()> {
+    let hook = Arc::new(RecordingProjectLifecycleHook::default());
+    let (_dir, _gw, app, token) = sqlite_app_fixture(Some(hook.clone())).await?;
+
+    // Create a non-default project.
+    let (status, created) = send_json(
+        &app,
+        &token,
+        Method::POST,
+        "/api/v1/projects",
+        Some(json!({
+            "name": "Project Alpha",
+            "description": "Alpha workload",
+            "rpm_limit": 120
+        })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let alpha_id = created["data"]["id"].as_str().expect("alpha id").to_owned();
+    assert_eq!(created["data"]["is_default"], false);
+    assert_eq!(created["data"]["rpm_limit"], 120);
+
+    // Duplicate project name is rejected with 409.
+    let (status, dup) = send_json(
+        &app,
+        &token,
+        Method::POST,
+        "/api/v1/projects",
+        Some(json!({ "name": "project alpha" })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(dup["code"], "PROJECT_NAME_CONFLICT");
+
+    // Default project stays pinned first in list.
+    let (status, listed) = send_json(&app, &token, Method::GET, "/api/v1/projects", None).await?;
+    assert_eq!(status, StatusCode::OK);
+    let items = listed["data"].as_array().expect("list");
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["id"], DEFAULT_PROJECT_ID);
+    assert_eq!(items[1]["id"], alpha_id);
+
+    // Assign an API key to Project Alpha; deleting Project Alpha must be blocked (409).
+    let (status, key_resp) = send_json(
+        &app,
+        &token,
+        Method::POST,
+        "/api/v1/api-keys",
+        Some(json!({
+            "name": "Alpha Key",
+            "project_id": alpha_id
+        })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let key_id = key_resp["data"]["id"].as_str().expect("key id").to_owned();
+    assert_eq!(key_resp["data"]["project_id"], alpha_id);
+    assert_eq!(key_resp["data"]["project_name"], "Project Alpha");
+
+    let (status, blocked) = send_json(
+        &app,
+        &token,
+        Method::DELETE,
+        &format!("/api/v1/projects/{alpha_id}"),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(blocked["code"], "resource_in_use");
+    assert_eq!(blocked["params"]["blockers"][0]["kind"], "api_key");
+    assert_eq!(blocked["params"]["blockers"][0]["id"], key_id);
+
+    // Move the key to the default project; now Project Alpha is empty.
+    let (status, moved) = send_json(
+        &app,
+        &token,
+        Method::PUT,
+        &format!("/api/v1/api-keys/{key_id}"),
+        Some(json!({ "project_id": DEFAULT_PROJECT_ID })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(moved["data"]["project_id"], DEFAULT_PROJECT_ID);
+
+    // Extension hook can still block deletion before delete.
+    hook.block_delete.store(true, Ordering::SeqCst);
+    let (status, hook_blocked) = send_json(
+        &app,
+        &token,
+        Method::DELETE,
+        &format!("/api/v1/projects/{alpha_id}"),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(hook_blocked["code"], "resource_in_use");
+    assert_eq!(
+        hook_blocked["params"]["blockers"][0]["kind"],
+        "extension_resource"
+    );
+    assert!(hook.deleted_calls.lock().unwrap().is_empty());
+
+    // Once unblocked, deletion succeeds and invokes on_project_deleted.
+    hook.block_delete.store(false, Ordering::SeqCst);
+    let (status, deleted) = send_json(
+        &app,
+        &token,
+        Method::DELETE,
+        &format!("/api/v1/projects/{alpha_id}"),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(deleted["ok"], true);
+    assert_eq!(
+        hook.deleted_calls.lock().unwrap().as_slice(),
+        &[alpha_id.as_str()]
+    );
+
+    let (status, _) = send_json(
+        &app,
+        &token,
+        Method::GET,
+        &format!("/api/v1/projects/{alpha_id}"),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn api_key_defaults_to_default_project_supports_rebind_and_filter() -> anyhow::Result<()> {
+    let (_dir, gw, app, token) = sqlite_app_fixture(None).await?;
+
+    let (status, p2) = send_json(
+        &app,
+        &token,
+        Method::POST,
+        "/api/v1/projects",
+        Some(json!({ "name": "Project Beta" })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let beta_id = p2["data"]["id"].as_str().expect("beta id").to_owned();
+
+    // Creating API key without project_id assigns it to the default project.
+    let (status, k1) = send_json(
+        &app,
+        &token,
+        Method::POST,
+        "/api/v1/api-keys",
+        Some(json!({ "name": "Default Bound Key" })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let k1_id = k1["data"]["id"].as_str().expect("k1 id").to_owned();
+    let k1_token = k1["data"]["key"].as_str().expect("k1 token").to_owned();
+    assert_eq!(k1["data"]["project_id"], DEFAULT_PROJECT_ID);
+
+    // AuthAccessStore propagates project_id on lookup.
+    let auth_record = gw
+        .storage
+        .auth()
+        .expect("auth store")
+        .find_api_key(&k1_token)
+        .await?
+        .expect("auth record");
+    assert_eq!(auth_record.project_id, DEFAULT_PROJECT_ID);
+
+    // Nonexistent project rejected on create and update.
+    let (status, _) = send_json(
+        &app,
+        &token,
+        Method::POST,
+        "/api/v1/api-keys",
+        Some(json!({ "name": "Bad Project Key", "project_id": "does-not-exist" })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, _) = send_json(
+        &app,
+        &token,
+        Method::PUT,
+        &format!("/api/v1/api-keys/{k1_id}"),
+        Some(json!({ "project_id": "does-not-exist" })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Rebind k1 to Project Beta and verify AuthAccessStore cache invalidates.
+    let (status, updated) = send_json(
+        &app,
+        &token,
+        Method::PUT,
+        &format!("/api/v1/api-keys/{k1_id}"),
+        Some(json!({ "project_id": beta_id })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(updated["data"]["project_id"], beta_id);
+    assert_eq!(updated["data"]["project_name"], "Project Beta");
+
+    let refreshed_record = gw
+        .storage
+        .auth()
+        .expect("auth store")
+        .find_api_key(&k1_token)
+        .await?
+        .expect("refreshed auth record");
+    assert_eq!(refreshed_record.project_id, beta_id);
+
+    // Filter GET /api/v1/api-keys?project_id=...
+    let (status, filtered_beta) = send_json(
+        &app,
+        &token,
+        Method::GET,
+        &format!("/api/v1/api-keys?project_id={beta_id}"),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(filtered_beta["data"].as_array().unwrap().len(), 1);
+    assert_eq!(filtered_beta["data"][0]["id"], k1_id);
+
+    let (status, filtered_default) = send_json(
+        &app,
+        &token,
+        Method::GET,
+        &format!("/api/v1/api-keys?project_id={DEFAULT_PROJECT_ID}"),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(filtered_default["data"].as_array().unwrap().is_empty());
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn principals_in_same_project_remain_strictly_isolated() -> anyhow::Result<()> {
+    let (_dir, gw, app, token) = sqlite_app_fixture(None).await?;
+
+    let (status, proj) = send_json(
+        &app,
+        &token,
+        Method::POST,
+        "/api/v1/projects",
+        Some(json!({ "name": "Shared Project" })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let project_id = proj["data"]["id"].as_str().unwrap().to_owned();
+
+    // Two distinct API keys sharing the exact same Project.
+    let (status, k1) = send_json(
+        &app,
+        &token,
+        Method::POST,
+        "/api/v1/api-keys",
+        Some(json!({ "name": "Key A", "project_id": project_id })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let key_a_id = k1["data"]["id"].as_str().unwrap().to_owned();
+
+    let (status, k2) = send_json(
+        &app,
+        &token,
+        Method::POST,
+        "/api/v1/api-keys",
+        Some(json!({ "name": "Key B", "project_id": project_id })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let key_b_id = k2["data"]["id"].as_str().unwrap().to_owned();
+
+    // Seed observation content & redaction mapping for Key A only; Key B must remain isolated.
+    let secret = "sk-live-sharedprojectsecret1234567890";
+    let text = format!("token is {secret}");
+    let admin = gw.admin();
+    let obs_a = admin.seed_observation_input(&key_a_id, &text).await?;
+    let obs_b = admin.seed_observation_input(&key_b_id, &text).await?;
+    admin.seed_credential_mapping(&key_a_id, secret).await?;
+
+    assert_ne!(
+        obs_a.input_content_ids[0], obs_b.input_content_ids[0],
+        "principals in the same project must not share content rows"
+    );
+
+    let (status, body) = send_json(
+        &app,
+        &token,
+        Method::GET,
+        &format!(
+            "/api/v1/observations/contents?ids={},{}",
+            obs_a.input_content_ids[0], obs_b.input_content_ids[0]
+        ),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let contents = body["data"]["contents"].as_array().unwrap();
+    assert_eq!(contents.len(), 2);
+    // Key A's content is masked by Key A's redaction mapping; Key B's is unmasked because
+    // redaction mappings are strictly Principal-scoped, not Project-scoped.
+    assert_ne!(contents[0]["body"].as_str().unwrap(), text);
+    assert_eq!(contents[1]["body"].as_str().unwrap(), text);
+
+    Ok(())
+}
+
+async fn full_app_fixture() -> anyhow::Result<(tempfile::TempDir, Gateway, axum::Router, String)> {
+    stravia_core::test_support::enable_shared_test_cache();
+    let dir = tempfile::tempdir()?;
+    let gateway = Gateway::new(GatewayConfig {
+        data_dir: dir.path().to_path_buf(),
+        ..Default::default()
+    })
+    .await?;
+    let auth = AdminAuth::new(gateway.storage.clone());
+    auth.ensure_native_admin().await?;
+    let admin_router = create_router(
+        gateway.clone(),
+        AdminHttpState::single_admin(auth.clone(), AdminMode::Desktop),
+        Arc::new(crate::CeCapabilityProvider),
+        None,
+        None,
+    );
+    let proxy_router = stravia_core::proxy::server::create_router(gateway.clone());
+    let app = proxy_router.merge(admin_router);
+    let tokens = auth.login_native().await?;
+    Ok((dir, gateway, app, tokens.access_token))
+}
+
+async fn start_mock_openai_upstream() -> anyhow::Result<(String, tokio::task::JoinHandle<()>)> {
+    use axum::{Router, routing::post};
+    let mock_app = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            axum::Json(json!({
+                "id": "chatcmpl-mock",
+                "object": "chat.completion",
+                "created": 1_700_000_000,
+                "model": "upstream-model",
+                "choices": [{
+                    "index": 0,
+                    "message": { "role": "assistant", "content": "ok" },
+                    "finish_reason": "stop"
+                }],
+                "usage": {
+                    "prompt_tokens": 10,
+                    "completion_tokens": 5,
+                    "total_tokens": 15
+                }
+            }))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_app).await;
+    });
+    Ok((format!("http://{addr}/v1"), handle))
+}
+
+async fn send_proxy_json(
+    app: &axum::Router,
+    api_key: &str,
+    method: Method,
+    uri: &str,
+    body: Option<Value>,
+) -> anyhow::Result<(StatusCode, axum::http::HeaderMap, Value)> {
+    let mut req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("authorization", format!("Bearer {api_key}"));
+    let body = if let Some(payload) = body {
+        req = req.header("content-type", "application/json");
+        Body::from(serde_json::to_vec(&payload)?)
+    } else {
+        Body::empty()
+    };
+    let response = app.clone().oneshot(req.body(body)?).await?;
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = to_bytes(response.into_body(), usize::MAX).await?;
+    let json = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&bytes) }))
+    };
+    Ok((status, headers, json))
+}
+
+#[tokio::test]
+async fn admin_api_removes_per_key_model_whitelist_from_create_update_and_read() -> anyhow::Result<()> {
+    let (_dir, _gw, app, token) = full_app_fixture().await?;
+
+    // Creating an API key with allow_all_models or model_ids is rejected.
+    let (status, _) = send_json(
+        &app,
+        &token,
+        Method::POST,
+        "/api/v1/api-keys",
+        Some(json!({
+            "name": "Bad Key",
+            "allow_all_models": false,
+            "model_ids": []
+        })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Creating a valid API key succeeds and its JSON omits allow_all_models & model_ids.
+    let (status, created) = send_json(
+        &app,
+        &token,
+        Method::POST,
+        "/api/v1/api-keys",
+        Some(json!({ "name": "Clean Key" })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let key_id = created["data"]["id"].as_str().unwrap().to_owned();
+    assert!(created["data"].get("allow_all_models").is_none());
+    assert!(created["data"].get("model_ids").is_none());
+
+    // Updating an API key with allow_all_models is rejected.
+    let (status, _) = send_json(
+        &app,
+        &token,
+        Method::PUT,
+        &format!("/api/v1/api-keys/{key_id}"),
+        Some(json!({ "allow_all_models": false })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn project_route_allowlist_and_dual_layer_quotas_enforce_distinguishable_errors() -> anyhow::Result<()> {
+    let (_dir, gw, app, token) = full_app_fixture().await?;
+    let (upstream_url, upstream_handle) = start_mock_openai_upstream().await?;
+
+    // Create provider + two inference routes: route-a and route-b.
+    let provider = gw
+        .storage
+        .providers()
+        .create(stravia_core::db::models::CreateProviderRecord {
+            name: "mock-openai".into(),
+            vendor: Some("openai".into()),
+            protocol: "openai-compatible".into(),
+            base_url: upstream_url,
+            preset_key: Some("openai".into()),
+            channel: Some("default".into()),
+            models_source: Some("catalog".into()),
+            static_models: None,
+            api_key: "sk-upstream-test".into(),
+            adapter_credentials: r#"{"apiKey":"sk-upstream-test"}"#.into(),
+            vendor_options: "{}".into(),
+            auth_mode: "apikey".into(),
+            proxy_mode: "none".into(),
+        })
+        .await?;
+    let provider_id = provider.id;
+
+    for upstream_model in ["upstream-a", "upstream-b"] {
+        let (status, pm) = send_json(
+            &app,
+            &token,
+            Method::POST,
+            &format!("/api/v1/providers/{provider_id}/models"),
+            Some(json!({
+                "model_id": upstream_model,
+                "metadata": {
+                    "id": upstream_model,
+                    "name": upstream_model,
+                    "modalities": { "input": ["text"], "output": ["text"] }
+                }
+            })),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED, "create provider model {upstream_model}: {pm}");
+    }
+
+    let (status, route_a) = send_json(
+        &app,
+        &token,
+        Method::POST,
+        "/api/v1/models",
+        Some(json!({
+            "purpose": "inference",
+            "model_id": "route-a",
+            "targets": [{ "backend_kind": "provider", "provider_id": provider_id, "model": "upstream-a" }]
+        })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "create route-a: {route_a}");
+    let route_a_id = route_a["data"]["id"].as_str().unwrap().to_owned();
+
+    let (status, route_b) = send_json(
+        &app,
+        &token,
+        Method::POST,
+        "/api/v1/models",
+        Some(json!({
+            "purpose": "inference",
+            "model_id": "route-b",
+            "targets": [{ "backend_kind": "provider", "provider_id": provider_id, "model": "upstream-b" }]
+        })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "create route-b: {route_b}");
+
+    // Create a project restricted to route-a.
+    let (status, proj) = send_json(
+        &app,
+        &token,
+        Method::POST,
+        "/api/v1/projects",
+        Some(json!({
+            "name": "Restricted Project",
+            "allow_all_models": false,
+            "model_ids": [route_a_id]
+        })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "create project: {proj}");
+    let project_id = proj["data"]["id"].as_str().unwrap().to_owned();
+
+    // Create two API keys in this project.
+    let (status, k1) = send_json(
+        &app,
+        &token,
+        Method::POST,
+        "/api/v1/api-keys",
+        Some(json!({ "name": "Key 1", "project_id": project_id, "rpm_limit": 10 })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let key1_id = k1["data"]["id"].as_str().unwrap().to_owned();
+    let key1_secret = k1["data"]["key"].as_str().unwrap().to_owned();
+
+    let (status, k2) = send_json(
+        &app,
+        &token,
+        Method::POST,
+        "/api/v1/api-keys",
+        Some(json!({ "name": "Key 2", "project_id": project_id, "rpm_limit": 10 })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let key2_secret = k2["data"]["key"].as_str().unwrap().to_owned();
+
+    // 1. /v1/models only exposes route-a.
+    let (status, _, models_body) = send_proxy_json(&app, &key1_secret, Method::GET, "/v1/models", None).await?;
+    assert_eq!(status, StatusCode::OK);
+    let model_ids: Vec<&str> = models_body["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["id"].as_str())
+        .collect();
+    assert_eq!(model_ids, vec!["route-a"]);
+
+    // 2. Requesting route-b is rejected with 403 before upstream.
+    let chat_req = |model: &str| {
+        json!({
+            "model": model,
+            "messages": [{ "role": "user", "content": "hi" }]
+        })
+    };
+    let (status, _, denied) = send_proxy_json(
+        &app,
+        &key1_secret,
+        Method::POST,
+        "/v1/chat/completions",
+        Some(chat_req("route-b")),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN, "route-b denied: {denied}");
+
+    // 3. Project RPM = 2 shared across Key 1 and Key 2: first 2 pass admission (reaching
+    // upstream/vendor dispatch), 3rd hits project RPM with 429 STRAVIA_PROJECT_RPM_LIMIT.
+    let (status, _) = send_json(
+        &app,
+        &token,
+        Method::PUT,
+        &format!("/api/v1/projects/{project_id}"),
+        Some(json!({ "rpm_limit": 2 })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let (s1, _, b1) = send_proxy_json(&app, &key1_secret, Method::POST, "/v1/chat/completions", Some(chat_req("route-a"))).await?;
+    assert!(!matches!(s1, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS), "req 1 should pass admission: {s1} {b1}");
+    let (s2, _, b2) = send_proxy_json(&app, &key2_secret, Method::POST, "/v1/chat/completions", Some(chat_req("route-a"))).await?;
+    assert!(!matches!(s2, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS), "req 2 should pass admission: {s2} {b2}");
+    let (s3, h3, b3) = send_proxy_json(&app, &key2_secret, Method::POST, "/v1/chat/completions", Some(chat_req("route-a"))).await?;
+    assert_eq!(s3, StatusCode::TOO_MANY_REQUESTS, "req 3 should hit project RPM: {b3}");
+    assert!(h3.contains_key("retry-after"));
+    assert_eq!(b3["error"]["type"], "STRAVIA_PROJECT_RPM_LIMIT");
+
+    // 4. Disable project -> 403 with project-specific message (distinguishable from key disabled).
+    let (status, _) = send_json(
+        &app,
+        &token,
+        Method::PUT,
+        &format!("/api/v1/projects/{project_id}"),
+        Some(json!({ "is_enabled": false, "rpm_limit": null })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, body) = send_proxy_json(&app, &key1_secret, Method::POST, "/v1/chat/completions", Some(chat_req("route-a"))).await?;
+    assert_eq!(status, StatusCode::FORBIDDEN, "disabled project: {body}");
+    assert!(body["error"]["message"].as_str().unwrap_or("").to_lowercase().contains("project"), "expected project message: {body}");
+
+    // 5. Expire project -> 401 with project-specific message.
+    let (status, _) = send_json(
+        &app,
+        &token,
+        Method::PUT,
+        &format!("/api/v1/projects/{project_id}"),
+        Some(json!({ "is_enabled": true, "expires_at": "2020-01-01T00:00:00Z" })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, body) = send_proxy_json(&app, &key1_secret, Method::POST, "/v1/chat/completions", Some(chat_req("route-a"))).await?;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "expired project: {body}");
+    assert!(body["error"]["message"].as_str().unwrap_or("").to_lowercase().contains("project"), "expected project message: {body}");
+
+    // Restore project & verify project spend reset endpoint works independently of key spend.
+    let (status, _) = send_json(
+        &app,
+        &token,
+        Method::PUT,
+        &format!("/api/v1/projects/{project_id}"),
+        Some(json!({ "expires_at": null })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+
+    // Reset project spend via admin endpoint.
+    let (status, reset_body) = send_json(
+        &app,
+        &token,
+        Method::POST,
+        &format!("/api/v1/projects/{project_id}/spend/reset"),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "reset project spend: {reset_body}");
+    assert_eq!(reset_body["data"]["spent"], "0");
+    assert!(reset_body["data"]["reset_at"].is_string());
+
+    // Disable Key 1 while project is active -> 403 with key-specific message (distinct from project disabled).
+    let (status, _) = send_json(
+        &app,
+        &token,
+        Method::PUT,
+        &format!("/api/v1/api-keys/{key1_id}"),
+        Some(json!({ "is_enabled": false })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, body) = send_proxy_json(&app, &key1_secret, Method::POST, "/v1/chat/completions", Some(chat_req("route-a"))).await?;
+    assert_eq!(status, StatusCode::FORBIDDEN, "disabled key: {body}");
+    assert!(!body["error"]["message"].as_str().unwrap_or("").to_lowercase().contains("project"), "expected key message, not project: {body}");
+
+    // Key 2 in the same project still passes auth/policy/quota admission!
+    let (status, _, body) = send_proxy_json(&app, &key2_secret, Method::POST, "/v1/chat/completions", Some(chat_req("route-a"))).await?;
+    assert!(!matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS), "key 2 still passes admission: {status} {body}");
+
+    let _ = gw;
+    upstream_handle.abort();
+    Ok(())
+}

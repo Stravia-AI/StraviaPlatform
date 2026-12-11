@@ -5,6 +5,7 @@ pub trait DynamicPlatformToolLoader: Send + Sync + 'static {
     async fn load(
         &self,
         principal: &stravia_runtime_contract::Principal,
+        project_id: &str,
     ) -> Vec<Arc<dyn stravia_runtime_contract::hook::PlatformTool>>;
 }
 

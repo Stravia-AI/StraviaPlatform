@@ -1,8 +1,5 @@
 use super::*;
-use crate::db::models::{
-    CreateApiKey, CreateRoute, CreateTarget, RoutePurpose, TransparentInjection,
-    TransparentInjectionSet, UpdateRoute,
-};
+use crate::db::models::{CreateApiKey, CreateRoute, CreateTarget, RoutePurpose, UpdateRoute};
 use stravia_runtime_contract::{
     CancellationToken, Principal,
     hook::{PlatformTool, ReadExposureScope, ToolExecutionContext},
@@ -151,20 +148,12 @@ async fn deepseek_search_follows_bound_flash_thinking_level_through_stravia_read
 
     let key = gateway
         .admin()
-        .create_api_key(CreateApiKey {
-            key: None,
-            name: "deepseek search acceptance".into(),
-            rpm_limit: None,
-            expires_at: None,
-            mcp_access_enabled: false,
-            transparent_injection_enabled: true,
-            transparent_injections: TransparentInjectionSet::from_items([
-                TransparentInjection::WebSearch,
-            ]),
-            allow_all_models: None,
-            model_ids: vec![route.id.into()],
-            spend_limit: None,
-        })
+        .create_api_key(CreateApiKey { project_id: None,
+        key: None,
+        name: "deepseek search acceptance".into(),
+        rpm_limit: None,
+        expires_at: None,
+        transparent_injection_enabled: true, spend_limit: None, })
         .await?;
 
     let reader = crate::mcp::read::ReadTool::new(&gateway);
@@ -352,20 +341,12 @@ async fn deepseek_search_live_upstream_smoke() -> anyhow::Result<()> {
 
     let key = gateway
         .admin()
-        .create_api_key(CreateApiKey {
-            key: None,
-            name: "deepseek live search".into(),
-            rpm_limit: None,
-            expires_at: None,
-            mcp_access_enabled: false,
-            transparent_injection_enabled: true,
-            transparent_injections: TransparentInjectionSet::from_items([
-                TransparentInjection::WebSearch,
-            ]),
-            allow_all_models: None,
-            model_ids: vec![route.id.into()],
-            spend_limit: None,
-        })
+        .create_api_key(CreateApiKey { project_id: None,
+        key: None,
+        name: "deepseek live search".into(),
+        rpm_limit: None,
+        expires_at: None,
+        transparent_injection_enabled: true, spend_limit: None, })
         .await?;
 
     let reader = crate::mcp::read::ReadTool::new(&gateway);

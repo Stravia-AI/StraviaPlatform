@@ -340,24 +340,12 @@ async fn generation_http_fixture_with_usage(
 
     let key = gateway
         .admin()
-        .create_api_key(CreateApiKey {
-            key: None,
-            name: "media-generation-http-key".into(),
-            rpm_limit: None,
-            expires_at: None,
-            mcp_access_enabled: false,
-            transparent_injection_enabled,
-            transparent_injections: if media_generation_selected {
-                crate::db::models::TransparentInjectionSet::from_items([
-                    crate::db::models::TransparentInjection::MediaGeneration,
-                ])
-            } else {
-                Default::default()
-            },
-            allow_all_models: None,
-            model_ids: vec![parent_route_id],
-            spend_limit: None,
-        })
+        .create_api_key(CreateApiKey { key: None,
+        name: "media-generation-http-key".into(),
+        project_id: None,
+        rpm_limit: None,
+        expires_at: None,
+        transparent_injection_enabled: transparent_injection_enabled && media_generation_selected, spend_limit: None, })
         .await
         .expect("Media Generation HTTP API key");
     let headers = bearer_headers(&key.token);
@@ -407,25 +395,15 @@ async fn set_generation_injection(
         .admin()
         .update_api_key(
             &fixture.key_id,
-            UpdateApiKey {
-                key: None,
-                name: None,
-                rpm_limit: None,
-                is_enabled: None,
-                mcp_access_enabled: None,
-                transparent_injection_enabled: Some(transparent_injection_enabled),
-                transparent_injections: Some(if media_generation_selected {
-                    crate::db::models::TransparentInjectionSet::from_items([
-                        crate::db::models::TransparentInjection::MediaGeneration,
-                    ])
-                } else {
-                    Default::default()
-                }),
-                expires_at: None,
-                allow_all_models: None,
-                model_ids: None,
-                spend_limit: None,
-            },
+            UpdateApiKey { key: None,
+            name: None,
+            project_id: None,
+            rpm_limit: None,
+            is_enabled: None,
+            transparent_injection_enabled: Some(
+                transparent_injection_enabled && media_generation_selected,
+            ),
+            expires_at: None, spend_limit: None, },
         )
         .await
         .expect("update Media Generation injection flags");

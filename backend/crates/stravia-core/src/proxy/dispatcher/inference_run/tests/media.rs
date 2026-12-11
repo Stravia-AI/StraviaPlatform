@@ -19,18 +19,12 @@ async fn master_only_injection_can_download_owned_artifacts_without_media_or_net
             .await
             .expect("download settings");
         let key = admin
-            .create_api_key(crate::db::models::CreateApiKey {
-                key: None,
-                name: "Basic reader".into(),
-                rpm_limit: None,
-                expires_at: None,
-                mcp_access_enabled: false,
-                transparent_injection_enabled: enabled,
-                transparent_injections: Default::default(),
-                allow_all_models: None,
-                model_ids: vec![],
-                spend_limit: None,
-            })
+            .create_api_key(crate::db::models::CreateApiKey { project_id: None,
+            key: None,
+            name: "Basic reader".into(),
+            rpm_limit: None,
+            expires_at: None,
+            transparent_injection_enabled: enabled, spend_limit: None, })
             .await
             .expect("API key");
         let artifact = gateway
@@ -197,20 +191,12 @@ async fn media_only_injection_rejects_guessed_search_before_research_execution()
     .await
     .expect("enable Networking globally");
     let key = admin
-        .create_api_key(crate::db::models::CreateApiKey {
-            key: None,
-            name: "Media-only reader".into(),
-            rpm_limit: None,
-            expires_at: None,
-            mcp_access_enabled: false,
-            transparent_injection_enabled: true,
-            transparent_injections: crate::db::models::TransparentInjectionSet::from_items([
-                crate::db::models::TransparentInjection::MediaUnderstanding,
-            ]),
-            allow_all_models: None,
-            model_ids: vec![parent.id.into()],
-            spend_limit: None,
-        })
+        .create_api_key(crate::db::models::CreateApiKey { project_id: None,
+        key: None,
+        name: "Media-only reader".into(),
+        rpm_limit: None,
+        expires_at: None,
+        transparent_injection_enabled: true, spend_limit: None, })
         .await
         .expect("media-only API key");
     let mut user = stravia_runtime_contract::protocol::ir::AiItem::output_text(
@@ -390,20 +376,12 @@ async fn non_vision_parent_uses_capability_owned_media_model() {
         .await
         .expect("enable Media Understanding");
     let api_key = admin
-        .create_api_key(crate::db::models::CreateApiKey {
-            key: None,
-            name: "Media caller".into(),
-            rpm_limit: None,
-            expires_at: None,
-            mcp_access_enabled: true,
-            transparent_injection_enabled: true,
-            transparent_injections: crate::db::models::TransparentInjectionSet::from_items([
-                crate::db::models::TransparentInjection::MediaUnderstanding,
-            ]),
-            allow_all_models: None,
-            model_ids: vec![parent_model.id.into()],
-            spend_limit: None,
-        })
+        .create_api_key(crate::db::models::CreateApiKey { project_id: None,
+        key: None,
+        name: "Media caller".into(),
+        rpm_limit: None,
+        expires_at: None,
+        transparent_injection_enabled: true, spend_limit: None, })
         .await
         .expect("API key");
     let repeated_image = || {
@@ -783,20 +761,12 @@ async fn mixed_media_route_prefers_eligible_native_then_bridges_after_output_dri
         .expect("enable Media Understanding for bridge");
     let key = gateway
         .admin()
-        .create_api_key(crate::db::models::CreateApiKey {
-            key: None,
-            name: "Native Media caller".into(),
-            rpm_limit: None,
-            expires_at: None,
-            mcp_access_enabled: false,
-            transparent_injection_enabled: true,
-            transparent_injections: crate::db::models::TransparentInjectionSet::from_items([
-                crate::db::models::TransparentInjection::MediaUnderstanding,
-            ]),
-            allow_all_models: None,
-            model_ids: vec![mixed_model.id.into(), unsupported_model.id.into()],
-            spend_limit: None,
-        })
+        .create_api_key(crate::db::models::CreateApiKey { project_id: None,
+        key: None,
+        name: "Native Media caller".into(),
+        rpm_limit: None,
+        expires_at: None,
+        transparent_injection_enabled: true, spend_limit: None, })
         .await
         .expect("Media API key");
     let image_data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";

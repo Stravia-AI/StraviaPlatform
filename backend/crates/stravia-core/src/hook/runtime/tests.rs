@@ -155,6 +155,7 @@ fn session_context() -> SessionContext {
         ingress: stravia_runtime_contract::protocol::ids::OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
         transport: TransportKind::Http,
         principal: Principal::new("test-key"),
+        project_id: crate::db::models::DEFAULT_PROJECT_ID.into(),
         transparent_injections: None,
         cancellation: stravia_runtime_contract::CancellationToken::new(),
         inherited_media_turns: Vec::new(),
@@ -415,18 +416,12 @@ async fn marker_reference_delivery_is_fixed_after_background_completion_and_hook
     );
     let key = gateway
         .admin()
-        .create_api_key(crate::db::models::CreateApiKey {
-            key: None,
-            name: "marker query owner".into(),
-            rpm_limit: None,
-            expires_at: None,
-            mcp_access_enabled: true,
-            transparent_injection_enabled: false,
-            transparent_injections: Default::default(),
-            allow_all_models: None,
-            model_ids: vec![],
-            spend_limit: None,
-        })
+        .create_api_key(crate::db::models::CreateApiKey { project_id: None,
+        key: None,
+        name: "marker query owner".into(),
+        rpm_limit: None,
+        expires_at: None,
+        transparent_injection_enabled: false, spend_limit: None, })
         .await
         .unwrap();
     let mut context = session_context();
@@ -1861,4 +1856,62 @@ async fn early_abort_cancellation_cancels_abandoned_marker_delivery_on_drop() {
     };
     assert_eq!(is_error, Some(true));
     assert_eq!(content["error"]["code"], "cancelled");
+}
+
+#[tokio::test]
+async fn dynamic_platform_tool_loader_receives_project_id_and_respects_transparent_injection() {
+    use stravia_runtime_contract::hook::TransparentInjectionSnapshot;
+
+    struct RecordingLoader {
+        calls: Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    }
+
+    #[async_trait]
+    impl DynamicPlatformToolLoader for RecordingLoader {
+        async fn load(&self, principal: &Principal, project_id: &str) -> Vec<Arc<dyn PlatformTool>> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((principal.api_key_id().to_owned(), project_id.to_owned()));
+            Vec::new()
+        }
+    }
+
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let runtime = HookRuntime::new(vec![]).with_dynamic_tool_loaders(vec![Arc::new(
+        RecordingLoader {
+            calls: Arc::clone(&calls),
+        },
+    )]);
+
+    let mut request = AiRequest::new("gpt-5", vec![]);
+
+    // 1. transparent_injection_enabled = false -> loader must NOT run.
+    let mut ctx_off = session_context();
+    ctx_off.principal = Principal::new("key-off");
+    ctx_off.project_id = "proj-alpha".into();
+    ctx_off.transparent_injections = Some(TransparentInjectionSnapshot { enabled: false });
+    let mut run_off = runtime
+        .begin(ctx_off, &request, ContextCompleteness::Full, 0)
+        .unwrap();
+    let _ = run_off.on_request_with_provenance(&mut request).await;
+    assert!(
+        calls.lock().unwrap().is_empty(),
+        "DynamicPlatformToolLoader must not run when transparent_injection_enabled is false"
+    );
+
+    // 2. transparent_injection_enabled = true -> loader receives exact (principal, project_id).
+    let mut ctx_on = session_context();
+    ctx_on.principal = Principal::new("key-on");
+    ctx_on.project_id = "proj-alpha".into();
+    ctx_on.transparent_injections = Some(TransparentInjectionSnapshot { enabled: true });
+    let mut run_on = runtime
+        .begin(ctx_on, &request, ContextCompleteness::Full, 0)
+        .unwrap();
+    let _ = run_on.on_request_with_provenance(&mut request).await;
+    assert_eq!(
+        calls.lock().unwrap().as_slice(),
+        &[("key-on".to_owned(), "proj-alpha".to_owned())],
+        "DynamicPlatformToolLoader must receive exact (principal, project_id)"
+    );
 }

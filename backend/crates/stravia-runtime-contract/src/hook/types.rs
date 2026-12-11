@@ -113,6 +113,7 @@ pub struct SessionContext {
     pub ingress: ProtocolId,
     pub transport: TransportKind,
     pub principal: Principal,
+    pub project_id: String,
     /// 请求规划阶段预加载的透明注入偏好快照；未预加载时（如独立 Hook 测试）为 `None`。
     pub transparent_injections: Option<super::tool::TransparentInjectionSnapshot>,
     pub cancellation: crate::CancellationToken,

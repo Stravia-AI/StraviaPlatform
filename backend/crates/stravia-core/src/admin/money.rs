@@ -145,6 +145,48 @@ impl AdminService {
         self.gw.storage.money().reset_api_key_spend(id).await
     }
 
+    pub async fn project_spend(
+        &self,
+        id: &str,
+    ) -> anyhow::Result<crate::storage::traits::ProjectSpend> {
+        self.projects_store()?
+            .get(id)
+            .await?
+            .context("project not found")?;
+        self.gw.storage.money().project_spend(id).await
+    }
+
+    pub async fn reset_project_spend(
+        &self,
+        id: &str,
+    ) -> anyhow::Result<crate::storage::traits::ProjectSpend> {
+        self.gw.storage.money().reset_project_spend(id).await
+    }
+
+    pub async fn project_spend_json(
+        &self,
+        spend: &crate::storage::traits::ProjectSpend,
+    ) -> anyhow::Result<serde_json::Value> {
+        let custom = self.custom_currency().await?;
+        Self::project_spend_json_with_currency(spend, custom.as_ref())
+    }
+
+    pub fn project_spend_json_with_currency(
+        spend: &crate::storage::traits::ProjectSpend,
+        custom: Option<&CustomCurrency>,
+    ) -> anyhow::Result<serde_json::Value> {
+        let spent = crate::pricing::display_nanos(
+            spend.spent_custom_nanos,
+            spend.spent_usd_unconverted_nanos,
+            custom,
+        )
+        .context("spent amount exceeds the supported range")?;
+        Ok(serde_json::json!({
+            "spent": crate::pricing::nanos_to_decimal_string(spent),
+            "reset_at": spend.reset_at,
+        }))
+    }
+
     pub async fn api_key_spend_json(
         &self,
         spend: &ApiKeySpend,
@@ -212,6 +254,59 @@ impl AdminService {
         object.insert(
             "spend_available".to_string(),
             key.spend_limit_nanos
+                .map(|limit| {
+                    serde_json::Value::String(crate::pricing::nanos_to_decimal_string(
+                        limit.saturating_sub(spent).max(0),
+                    ))
+                })
+                .unwrap_or(serde_json::Value::Null),
+        );
+        Ok(value)
+    }
+
+    pub async fn project_json(
+        &self,
+        project: &crate::db::models::ProjectWithBindings,
+    ) -> anyhow::Result<serde_json::Value> {
+        let custom = self.custom_currency().await?;
+        self.project_json_with_currency(project, custom.as_ref())
+    }
+
+    pub fn project_json_with_currency(
+        &self,
+        project: &crate::db::models::ProjectWithBindings,
+        custom: Option<&CustomCurrency>,
+    ) -> anyhow::Result<serde_json::Value> {
+        let spent = crate::pricing::display_nanos(
+            project.spend.spent_custom_nanos,
+            project.spend.spent_usd_unconverted_nanos,
+            custom,
+        )
+        .context("spent amount exceeds the supported range")?;
+        let mut value = serde_json::to_value(project)?;
+        let object = value
+            .as_object_mut()
+            .context("project projection is not an object")?;
+        object.insert(
+            "spend_limit".to_string(),
+            project
+                .spend_limit_nanos
+                .map(|nanos| {
+                    serde_json::Value::String(crate::pricing::nanos_to_decimal_string(nanos))
+                })
+                .unwrap_or(serde_json::Value::Null),
+        );
+        object.insert(
+            "spend".to_string(),
+            serde_json::json!({
+                "spent": crate::pricing::nanos_to_decimal_string(spent),
+                "reset_at": project.spend.reset_at,
+            }),
+        );
+        object.insert(
+            "spend_available".to_string(),
+            project
+                .spend_limit_nanos
                 .map(|limit| {
                     serde_json::Value::String(crate::pricing::nanos_to_decimal_string(
                         limit.saturating_sub(spent).max(0),

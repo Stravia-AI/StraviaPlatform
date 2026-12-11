@@ -1166,6 +1166,7 @@ mod tests {
                     ingress: INGRESS,
                     transport: stravia_runtime_contract::hook::TransportKind::Http,
                     principal: principal.clone(),
+                    project_id: crate::db::models::DEFAULT_PROJECT_ID.to_owned(),
                     transparent_injections: None,
                     cancellation: stravia_runtime_contract::CancellationToken::new(),
                     inherited_media_turns: Vec::new(),

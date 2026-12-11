@@ -6,18 +6,19 @@ use sqlx::SqlitePool;
 use std::time::Duration;
 
 use crate::db::models::{
-    ApiKey, ApiKeyStats, ApiKeyWithBindings, CreateApiKey, CreateProviderRecord,
+    ApiKey, ApiKeyStats, ApiKeyWithBindings, CreateApiKey, CreateProviderRecord, ProjectStats,
     DEFAULT_FIRST_TOKEN_TIMEOUT_MS, DEFAULT_TARGET_COOLDOWN_MS, DEFAULT_TARGET_PRIORITY,
     DEFAULT_TARGET_RETRY_BUDGET, ModelStats, OAuthCredential, Provider, ProviderCredentialVersion,
     ProviderStats, PutRoute, RouteConfig, StatsOverview, StatsSeries, TargetConfig,
-    TransparentInjectionSet, UpdateApiKey, UpdateProvider, UpsertOAuthCredential, WorkerStats,
+    UpdateApiKey, UpdateProvider, UpsertOAuthCredential, WorkerStats,
     is_valid_provider_auth_mode,
 };
 use crate::plugin::PluginStore;
 use crate::storage::traits::{
     AdminIdentityStore, ApiKeyAccessRecord, ApiKeyStore, AuthAccessStore, OAuthCredentialStore,
-    ProviderConnectionCheckWrite, ProviderModelStore, ProviderStore, RouteStore, SettingsStore,
-    Storage, StorageBackend, StorageBootstrap, StorageHealth, UsageStatsStore, WebProviderStore,
+    ProjectAccessRecord, ProjectStore, ProviderConnectionCheckWrite, ProviderModelStore,
+    ProviderStore, RouteStore, SettingsStore, Storage, StorageBackend, StorageBootstrap,
+    StorageHealth, UsageStatsStore, WebProviderStore,
 };
 mod admin_identity;
 pub(crate) mod prompt_admissions;
@@ -34,6 +35,7 @@ pub struct SqliteStorage {
     web_provider_store: Arc<SqliteWebProviderStore>,
     model_store: Arc<SqliteRouteStore>,
     settings_store: Arc<SqliteSettingsStore>,
+    project_store: Arc<SqliteProjectStore>,
     api_key_store: Arc<SqliteApiKeyStore>,
     auth_store: Arc<SqliteAuthAccessStore>,
     admin_identity_store: Arc<SqliteAdminIdentityStore>,
@@ -52,6 +54,7 @@ impl SqliteStorage {
         let web_provider_store = Arc::new(SqliteWebProviderStore { pool: pool.clone() });
         let model_store = Arc::new(SqliteRouteStore { pool: pool.clone() });
         let settings_store = Arc::new(SqliteSettingsStore { pool: pool.clone() });
+        let project_store = Arc::new(SqliteProjectStore { pool: pool.clone() });
         let api_key_store = Arc::new(SqliteApiKeyStore { pool: pool.clone() });
         let auth_store = Arc::new(SqliteAuthAccessStore { pool: pool.clone() });
         let admin_identity_store = Arc::new(SqliteAdminIdentityStore { pool: pool.clone() });
@@ -68,6 +71,7 @@ impl SqliteStorage {
             web_provider_store,
             model_store,
             settings_store,
+            project_store,
             api_key_store,
             auth_store,
             admin_identity_store,
@@ -124,6 +128,10 @@ impl Storage for SqliteStorage {
         self
     }
 
+    fn projects(&self) -> Option<&dyn ProjectStore> {
+        Some(self.project_store.as_ref())
+    }
+
     fn api_keys(&self) -> Option<&dyn ApiKeyStore> {
         Some(self.api_key_store.as_ref())
     }
@@ -153,6 +161,7 @@ mod api_keys;
 mod bootstrap;
 mod money;
 mod oauth;
+mod projects;
 mod providers;
 mod routes;
 mod settings;
@@ -163,6 +172,7 @@ use admin_identity::*;
 use api_keys::*;
 use bootstrap::*;
 use oauth::*;
+use projects::*;
 use providers::*;
 use routes::*;
 use settings::*;

@@ -689,18 +689,12 @@ async fn audio_understanding_stt_bridge_e2e_cache_miss_hit_route_switch_and_isol
     // Create an API key with rpm_limit = 1 to verify hidden STT does NOT double-count Root RPM.
     let api_key = gateway
         .admin()
-        .create_api_key(CreateApiKey {
-            name: "stt-bridge-caller".into(),
-            key: None,
-            model_ids: Vec::new(),
-            allow_all_models: Some(true),
-            rpm_limit: Some(1),
-            spend_limit: None,
-            mcp_access_enabled: true,
-            transparent_injection_enabled: true,
-            transparent_injections: Default::default(),
-            expires_at: None,
-        })
+        .create_api_key(CreateApiKey { project_id: None,
+        name: "stt-bridge-caller".into(),
+        key: None, rpm_limit: Some(1),
+        spend_limit: None,
+        transparent_injection_enabled: true,
+        expires_at: None, })
         .await?;
     let principal = Principal::new(api_key.id.clone());
 

@@ -229,18 +229,12 @@ async fn codex_native_compaction_preserves_errors_and_account_identity() {
         .unwrap();
     let key = gateway
         .admin()
-        .create_api_key(crate::db::models::CreateApiKey {
-            key: None,
-            name: "native compact".into(),
-            rpm_limit: None,
-            expires_at: None,
-            mcp_access_enabled: false,
-            transparent_injection_enabled: false,
-            transparent_injections: Default::default(),
-            allow_all_models: None,
-            model_ids: vec![route.id.into()],
-            spend_limit: None,
-        })
+        .create_api_key(crate::db::models::CreateApiKey { project_id: None,
+        key: None,
+        name: "native compact".into(),
+        rpm_limit: None,
+        expires_at: None,
+        transparent_injection_enabled: false, spend_limit: None, })
         .await
         .unwrap();
     let principal = Principal::new(key.id);

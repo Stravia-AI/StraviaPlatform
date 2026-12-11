@@ -56,6 +56,7 @@ const workersQuery = createQuery(() => ({
   enabled: workersEnabled,
 }))
 const apiKeysQuery = createQuery(() => ({ queryKey: ['api-keys'], queryFn: admin.apiKeys.list }))
+const projectsQuery = createQuery(() => ({ queryKey: ['projects'], queryFn: admin.projects.list }))
 
 const mediaUnderstandingQuery = createQuery(() => ({
   queryKey: ['media-understanding-config'],
@@ -108,6 +109,8 @@ const resourcesEmpty = $derived(
 )
 
 const apiKeys = $derived(apiKeysQuery.data ?? [])
+const projects = $derived(projectsQuery.data ?? [])
+const projectsById = $derived(new Map(projects.map((project) => [project.id, project])))
 const modelTableLabels = $derived({
   ...getDataTableLabels(),
   search: m.models_table_search(),
@@ -209,12 +212,19 @@ function getModelRowId(model: Route): string {
 const routeDependenciesUnavailable = $derived(
   apiKeysQuery.isPending ||
     apiKeysQuery.isError ||
+    projectsQuery.isPending ||
+    projectsQuery.isError ||
     mediaUnderstandingQuery.isPending ||
     mediaUnderstandingQuery.isError,
 )
 
 const deleteApiKeyReferences = $derived(
-  deleteTarget ? apiKeys.filter((apiKey) => apiKey.model_ids.includes(deleteTarget!.id)) : [],
+  deleteTarget
+    ? apiKeys.filter((apiKey) => {
+        const project = projectsById.get(apiKey.project_id)
+        return Boolean(project && !project.allow_all_models && project.model_ids.includes(deleteTarget!.id))
+      })
+    : [],
 )
 
 const deletesWebSearchRoute = $derived(Boolean(deleteTarget?.web_search_bound))

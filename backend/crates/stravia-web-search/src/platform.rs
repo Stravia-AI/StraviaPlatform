@@ -51,7 +51,13 @@ async fn authorized_search_access(
     principal: &Principal,
 ) -> Option<crate::host::SearchAccess> {
     let access = gateway.authorize(principal).await?;
-    if !gateway.runner_ready().await || !gateway.config().await.ok()?.enabled {
+    if !gateway.runner_ready().await
+        || !gateway
+            .config_for_principal(principal)
+            .await
+            .ok()?
+            .enabled
+    {
         return None;
     }
     Some(access)

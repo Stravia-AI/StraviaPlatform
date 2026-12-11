@@ -118,18 +118,12 @@ async fn setup_fixture() -> ImageRouteFixture {
 
     let api_key = gateway
         .admin()
-        .create_api_key(CreateApiKey {
-            key: None,
-            name: "Image Client Key".into(),
-            rpm_limit: None,
-            expires_at: None,
-            mcp_access_enabled: false,
-            transparent_injection_enabled: false,
-            transparent_injections: Default::default(),
-            allow_all_models: Some(true),
-            model_ids: Vec::new(),
-            spend_limit: None,
-        })
+        .create_api_key(CreateApiKey { project_id: None,
+        key: None,
+        name: "Image Client Key".into(),
+        rpm_limit: None,
+        expires_at: None,
+        transparent_injection_enabled: false, spend_limit: None, })
         .await
         .expect("api key");
 

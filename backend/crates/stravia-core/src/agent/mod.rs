@@ -11,7 +11,10 @@ pub use adapters::{
 };
 pub use artifact::LocalArtifactStore;
 pub use definition::AgentDefinitionRegistry;
-pub(crate) use runner::{AgentRunGuard, AgentRunLifecycle, AgentRunner, AgentToolAuthorizer};
+pub(crate) use runner::{
+    AgentDefinitionConfigResolver, AgentRunGuard, AgentRunLifecycle, AgentRunner,
+    AgentToolAuthorizer,
+};
 use stravia_runtime_contract::agent::*;
 use stravia_runtime_contract::artifact::*;
 pub use tool::{AgentTool, AgentToolContext, AgentToolError, AgentToolOutput};

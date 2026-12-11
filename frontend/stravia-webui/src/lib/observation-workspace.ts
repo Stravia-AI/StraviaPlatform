@@ -38,6 +38,7 @@ export interface ObservationWorkspacePersistedState {
   workerFilter: string
   modelFilter: string
   apiKeyFilter: string
+  projectFilter: string
   statusFilter: string
   minRunStop: number
   clientErrorTypeFilter: ClientErrorType | 'all'
@@ -130,6 +131,7 @@ export interface ObservationWorkspaceSnapshot {
   workerFilter: string
   modelFilter: string
   apiKeyFilter: string
+  projectFilter: string
   statusFilter: string
   minRunStop: number
   minRunsFilter: number
@@ -292,6 +294,7 @@ export class ObservationWorkspaceController {
   #workerFilter = 'all'
   #modelFilter = 'all'
   #apiKeyFilter = 'all'
+  #projectFilter = 'all'
   #statusFilter = 'all'
   #clientErrorTypeFilter: ClientErrorType | 'all' = 'all'
   #upstreamErrorOutcomeFilter: UpstreamErrorOutcome | 'all' = 'all'
@@ -384,6 +387,7 @@ export class ObservationWorkspaceController {
       workerFilter: this.#workerFilter,
       modelFilter: this.#modelFilter,
       apiKeyFilter: this.#apiKeyFilter,
+      projectFilter: this.#projectFilter,
       statusFilter: this.#statusFilter,
       minRunStop: this.#minRunStop,
       clientErrorTypeFilter: this.#clientErrorTypeFilter,
@@ -405,6 +409,7 @@ export class ObservationWorkspaceController {
     if (typeof state.workerFilter === 'string') this.#workerFilter = state.workerFilter
     if (typeof state.modelFilter === 'string') this.#modelFilter = state.modelFilter
     if (typeof state.apiKeyFilter === 'string') this.#apiKeyFilter = state.apiKeyFilter
+    if (typeof state.projectFilter === 'string') this.#projectFilter = state.projectFilter
     if (typeof state.statusFilter === 'string') this.#statusFilter = state.statusFilter
     if (
       typeof state.minRunStop === 'number' &&
@@ -599,6 +604,7 @@ export class ObservationWorkspaceController {
     this.#workerFilter = 'all'
     this.#modelFilter = 'all'
     this.#apiKeyFilter = 'all'
+    this.#projectFilter = 'all'
     this.#statusFilter = 'all'
     this.#clientErrorTypeFilter = 'all'
     this.#upstreamErrorOutcomeFilter = 'all'
@@ -624,6 +630,11 @@ export class ObservationWorkspaceController {
 
   setApiKeyFilter(value: string): void {
     this.#apiKeyFilter = value
+    this.#publish()
+  }
+
+  setProjectFilter(value: string): void {
+    this.#projectFilter = value
     this.#publish()
   }
 
@@ -900,6 +911,7 @@ export class ObservationWorkspaceController {
       worker: this.#workerFilter === 'all' ? undefined : this.#workerFilter,
       model: this.#modelFilter === 'all' ? undefined : this.#modelFilter,
       api_key: this.#apiKeyFilter === 'all' ? undefined : this.#apiKeyFilter,
+      project_id: this.#projectFilter === 'all' ? undefined : this.#projectFilter,
       type: this.#clientErrorTypeFilter === 'all' ? undefined : this.#clientErrorTypeFilter,
     })
   }
@@ -914,6 +926,7 @@ export class ObservationWorkspaceController {
       worker: this.#workerFilter === 'all' ? undefined : this.#workerFilter,
       model: this.#modelFilter === 'all' ? undefined : this.#modelFilter,
       api_key: this.#apiKeyFilter === 'all' ? undefined : this.#apiKeyFilter,
+      project_id: this.#projectFilter === 'all' ? undefined : this.#projectFilter,
       outcome: this.#upstreamErrorOutcomeFilter === 'all' ? undefined : this.#upstreamErrorOutcomeFilter,
     })
   }
@@ -1047,6 +1060,7 @@ export class ObservationWorkspaceController {
       worker: this.#workerFilter === 'all' ? undefined : this.#workerFilter,
       model: this.#modelFilter === 'all' ? undefined : this.#modelFilter,
       api_key: this.#apiKeyFilter === 'all' ? undefined : this.#apiKeyFilter,
+      project_id: this.#projectFilter === 'all' ? undefined : this.#projectFilter,
       status: this.#statusFilter === 'all' ? undefined : this.#statusFilter,
       min_runs: this.#activeTab === 'interactions' && minRuns > 1 ? minRuns : undefined,
     }
@@ -1753,6 +1767,7 @@ export class ObservationWorkspaceController {
       workerFilter: this.#workerFilter,
       modelFilter: this.#modelFilter,
       apiKeyFilter: this.#apiKeyFilter,
+      projectFilter: this.#projectFilter,
       statusFilter: this.#statusFilter,
       minRunStop: this.#minRunStop,
       minRunsFilter,
@@ -1762,6 +1777,7 @@ export class ObservationWorkspaceController {
           this.#workerFilter,
           this.#modelFilter,
           this.#apiKeyFilter,
+          this.#projectFilter,
           ...(this.#activeTab === 'interactions' ? [this.#statusFilter] : []),
           ...(this.#activeTab === 'client-errors' ? [this.#clientErrorTypeFilter] : []),
           ...(this.#activeTab === 'upstream-errors' ? [this.#upstreamErrorOutcomeFilter] : []),

@@ -23,11 +23,17 @@ describe('Connect clients', () => {
     }
   })
 
-  test('respects explicit allow_all_models and allows empty restricted allowlists', () => {
-    expect(apiKeyAllowsModel({ allow_all_models: true, model_ids: [] }, 'model-id')).toBe(true)
-    expect(apiKeyAllowsModel({ allow_all_models: false, model_ids: [] }, 'model-id')).toBe(false)
-    expect(apiKeyAllowsModel({ allow_all_models: false, model_ids: ['model-id'] }, 'model-id')).toBe(true)
-    expect(apiKeyAllowsModel({ allow_all_models: false, model_ids: ['other-model-id'] }, 'model-id')).toBe(false)
+  test('derives route access from the API key project', () => {
+    const projectsById = new Map([
+      ['proj-all', { allow_all_models: true, model_ids: [] }],
+      ['proj-restricted', { allow_all_models: false, model_ids: ['model-a'] }],
+      ['proj-empty', { allow_all_models: false, model_ids: [] }],
+    ])
+    expect(apiKeyAllowsModel({ project_id: 'proj-all' }, 'model-a', projectsById)).toBe(true)
+    expect(apiKeyAllowsModel({ project_id: 'proj-restricted' }, 'model-a', projectsById)).toBe(true)
+    expect(apiKeyAllowsModel({ project_id: 'proj-restricted' }, 'model-b', projectsById)).toBe(false)
+    expect(apiKeyAllowsModel({ project_id: 'proj-empty' }, 'model-a', projectsById)).toBe(false)
+    expect(apiKeyAllowsModel({ project_id: 'proj-missing' }, 'model-a', projectsById)).toBe(false)
   })
 
   test('masks API Keys consistently without exposing most of the prefix', () => {
@@ -146,17 +152,11 @@ describe('Connect clients', () => {
   })
 
   test('derives web search notice states from platform status and API key grant', () => {
-    const granted = { transparent_injection_enabled: true, transparent_injections: ['web_search'] as const }
-    const denied = { transparent_injection_enabled: true, transparent_injections: [] as const }
-    const injectionOff = { transparent_injection_enabled: false, transparent_injections: ['web_search'] as const }
+    const withGrant = { transparent_injection_enabled: true }
+    const withoutGrant = { transparent_injection_enabled: false }
 
-    expect(apiKeyHasWebSearch({ ...granted, transparent_injections: [...granted.transparent_injections] })).toBe(true)
-    expect(
-      apiKeyHasWebSearch({ ...injectionOff, transparent_injections: [...injectionOff.transparent_injections] }),
-    ).toBe(false)
-
-    const withGrant = { ...granted, transparent_injections: [...granted.transparent_injections] }
-    const withoutGrant = { ...denied, transparent_injections: [...denied.transparent_injections] }
+    expect(apiKeyHasWebSearch(withGrant)).toBe(true)
+    expect(apiKeyHasWebSearch(withoutGrant)).toBe(false)
 
     expect(connectWebSearchNoticeState('enabled', withGrant)).toBe('ready')
     expect(connectWebSearchNoticeState('enabled', withoutGrant)).toBe('missing_key')

@@ -113,12 +113,10 @@ async fn conditional_credential_and_allowance_changes_preserve_storage_contract(
     .await
 }
 
-#[tokio::test]
-async fn api_key_auth_projection_caches_reads_and_invalidates_immediately() -> anyhow::Result<()> {
-    use crate::db::models::{CreateApiKey, CreateTarget, PutRoute, RoutePurpose, UpdateApiKey};
+/// Creates a durable route for project model-visibility tests.
+pub(super) async fn auth_route(config: &DynStorage) -> anyhow::Result<String> {
+    use crate::db::models::{CreateTarget, PutRoute, RoutePurpose};
 
-    let (_directory, _pool, source) = source().await?;
-    let config = RuntimeConfig::attach(source).await?;
     let target_provider = config.providers().create(provider()).await?;
     let route = config
         .routes()
@@ -147,22 +145,38 @@ async fn api_key_auth_projection_caches_reads_and_invalidates_immediately() -> a
             billing: None,
         })
         .await?;
-    let route_id = route.id.to_string();
+    Ok(route.id.to_string())
+}
+
+#[tokio::test]
+async fn api_key_auth_projection_caches_reads_and_invalidates_immediately() -> anyhow::Result<()> {
+    use crate::db::models::{CreateApiKey, CreateProject, UpdateApiKey};
+
+    let (_directory, _pool, source) = source().await?;
+    let config = RuntimeConfig::attach(source).await?;
+    let route_id = auth_route(&config).await?;
+    let project = config
+        .projects()
+        .expect("projects")
+        .create(CreateProject {
+            name: "restricted project".into(),
+            allow_all_models: Some(false),
+            model_ids: vec![route_id.clone()],
+            spend_limit: Some("20.00".into()),
+            ..Default::default()
+        })
+        .await?;
 
     let api_keys = config.api_keys().expect("api keys");
     let auth = config.auth().expect("auth");
     let created = api_keys
         .create(CreateApiKey {
+            project_id: Some(project.id.clone()),
             name: "hot-key".into(),
             key: Some("sk-hot-secret-1".into()),
             rpm_limit: Some(60),
             spend_limit: Some("10.00".into()),
-            mcp_access_enabled: false,
-            transparent_injection_enabled: false,
-            transparent_injections: Default::default(),
-            expires_at: None,
-            allow_all_models: Some(false),
-            model_ids: vec![route_id.clone()],
+            ..Default::default()
         })
         .await?;
 
@@ -206,16 +220,8 @@ async fn api_key_auth_projection_caches_reads_and_invalidates_immediately() -> a
             &created.id,
             UpdateApiKey {
                 key: Some("sk-hot-secret-2".into()),
-                name: None,
-                rpm_limit: None,
-                spend_limit: None,
                 is_enabled: Some(false),
-                mcp_access_enabled: None,
-                transparent_injection_enabled: None,
-                transparent_injections: None,
-                expires_at: None,
-                allow_all_models: None,
-                model_ids: None,
+                ..Default::default()
             },
         )
         .await?;
@@ -228,6 +234,11 @@ async fn api_key_auth_projection_caches_reads_and_invalidates_immediately() -> a
 
     // Custom currency setup converts spend_limit_nanos in DB and must invalidate cached records.
     let original_limit = rotated.spend_limit_nanos.expect("spend limit");
+    let original_project_limit = auth
+        .find_project_by_id(&project.id)
+        .await?
+        .expect("project before currency conversion")
+        .spend_limit_nanos;
     config
         .money()
         .save_custom_currency("CNY", rust_decimal::Decimal::new(72, 1))
@@ -237,9 +248,15 @@ async fn api_key_auth_projection_caches_reads_and_invalidates_immediately() -> a
         .await?
         .expect("key after currency conversion");
     assert_ne!(converted.spend_limit_nanos, Some(original_limit));
+    assert_ne!(
+        auth.find_project_by_id(&project.id)
+            .await?
+            .expect("project after currency conversion")
+            .spend_limit_nanos,
+        original_project_limit
+    );
 
-    // Deleting the bound route cascades into api_key_models; cache must invalidate immediately
-    // and restricted keys must remain restricted (never escalating to allow_all_models).
+    // 存储删除接口使用公开模型名；项目白名单仍绑定内部 Route ID。
     config.routes().delete("route-a").await?;
     assert!(auth.list_bound_model_ids(&created.id).await?.is_empty());
     assert!(!auth.model_access_allowed(&created.id, "any-route").await?);
@@ -249,5 +266,142 @@ async fn api_key_auth_projection_caches_reads_and_invalidates_immediately() -> a
     assert!(auth.find_api_key("sk-hot-secret-2").await?.is_none());
     assert!(auth.find_api_key_by_id(&created.id).await?.is_none());
     assert!(!auth.model_access_allowed(&created.id, "any-route").await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn project_policy_changes_and_key_rebinding_refresh_auth_permissions() -> anyhow::Result<()> {
+    use crate::db::models::{CreateApiKey, CreateProject, UpdateApiKey, UpdateProject};
+
+    let (_directory, _pool, source) = source().await?;
+    let config = RuntimeConfig::attach(source).await?;
+    let route_id = auth_route(&config).await?;
+    let projects = config.projects().expect("projects");
+    let keys = config.api_keys().expect("api keys");
+    let auth = config.auth().expect("auth");
+    let restricted = projects
+        .create(CreateProject {
+            name: "restricted".into(),
+            allow_all_models: Some(false),
+            model_ids: vec![route_id.clone()],
+            ..Default::default()
+        })
+        .await?;
+    let unrestricted = projects
+        .create(CreateProject {
+            name: "unrestricted".into(),
+            allow_all_models: Some(true),
+            ..Default::default()
+        })
+        .await?;
+    let key = keys
+        .create(CreateApiKey {
+            name: "moving key".into(),
+            project_id: Some(restricted.id.clone()),
+            ..Default::default()
+        })
+        .await?;
+    let sibling = keys
+        .create(CreateApiKey {
+            name: "remaining key".into(),
+            project_id: Some(restricted.id.clone()),
+            ..Default::default()
+        })
+        .await?;
+
+    assert_eq!(
+        auth.find_api_key(&key.token).await?.unwrap().project_id,
+        restricted.id
+    );
+    assert_eq!(
+        auth.find_api_key_by_id(&key.id).await?.unwrap().project_id,
+        restricted.id
+    );
+    assert_eq!(
+        auth.list_bound_model_ids(&key.id).await?,
+        vec![route_id.clone()]
+    );
+    assert!(auth.model_access_allowed(&sibling.id, &route_id).await?);
+    assert!(!auth.model_access_allowed(&key.id, "unbound-model").await?);
+
+    keys.update(
+        &key.id,
+        UpdateApiKey {
+            project_id: Some(unrestricted.id.clone()),
+            ..Default::default()
+        },
+    )
+    .await?;
+    assert_eq!(
+        auth.find_api_key(&key.token).await?.unwrap().project_id,
+        unrestricted.id
+    );
+    assert_eq!(
+        auth.find_api_key_by_id(&key.id).await?.unwrap().project_id,
+        unrestricted.id
+    );
+    assert!(auth.list_bound_model_ids(&key.id).await?.is_empty());
+    assert!(auth.model_access_allowed(&key.id, "unbound-model").await?);
+    assert_eq!(
+        auth.list_bound_model_ids(&sibling.id).await?,
+        vec![route_id.clone()]
+    );
+    assert!(
+        !auth
+            .model_access_allowed(&sibling.id, "unbound-model")
+            .await?
+    );
+
+    projects
+        .update(
+            &unrestricted.id,
+            UpdateProject {
+                allow_all_models: Some(false),
+                model_ids: Some(vec![route_id.clone()]),
+                is_enabled: Some(false),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let policy = auth.find_project_by_id(&unrestricted.id).await?.unwrap();
+    assert!(!policy.is_enabled);
+    assert!(!policy.allow_all_models);
+    assert!(!auth.model_access_allowed(&key.id, "unbound-model").await?);
+    assert!(auth.model_access_allowed(&key.id, &route_id).await?);
+    assert_eq!(
+        auth.list_bound_model_ids(&key.id).await?,
+        vec![route_id.clone()]
+    );
+
+    projects
+        .update(
+            &unrestricted.id,
+            UpdateProject {
+                model_ids: Some(Vec::new()),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert!(auth.list_bound_model_ids(&key.id).await?.is_empty());
+    assert!(!auth.model_access_allowed(&key.id, &route_id).await?);
+    assert!(auth.model_access_allowed(&sibling.id, &route_id).await?);
+
+    let overrides = serde_json::json!({"redaction": {"enabled": false}});
+    projects
+        .update_feature_overrides(&unrestricted.id, overrides.clone())
+        .await?;
+    assert_eq!(
+        auth.find_project_by_id(&unrestricted.id)
+            .await?
+            .unwrap()
+            .feature_overrides_json,
+        overrides
+    );
+    keys.delete(&key.id).await?;
+    projects.delete(&unrestricted.id).await?;
+    assert!(auth.find_project_by_id(&unrestricted.id).await?.is_none());
+    assert!(auth.find_api_key(&key.token).await?.is_none());
+    assert!(auth.find_api_key_by_id(&key.id).await?.is_none());
+    assert!(!auth.model_access_allowed(&key.id, &route_id).await?);
     Ok(())
 }

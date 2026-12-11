@@ -31,6 +31,32 @@ const CHAIN_PAGE: usize = 50;
 const MEMBER_PAGE: usize = 100;
 const EVENT_BATCH: usize = 200;
 
+/// Global default setting key in `settings` table for History Recall (defaults to `false`).
+pub const HISTORY_RECALL_ENABLED_KEY: &str = "history_recall_enabled";
+
+pub(crate) async fn load_global_config(
+    settings: &dyn crate::storage::traits::SettingsStore,
+) -> anyhow::Result<crate::project_features::HistoryRecallConfig> {
+    let raw = settings.get(HISTORY_RECALL_ENABLED_KEY).await?;
+    let enabled = raw.as_deref().is_some_and(|value| {
+        matches!(value.trim().to_ascii_lowercase().as_str(), "true" | "1")
+    });
+    Ok(crate::project_features::HistoryRecallConfig { enabled })
+}
+
+pub(crate) async fn save_global_config(
+    settings: &dyn crate::storage::traits::SettingsStore,
+    config: crate::project_features::HistoryRecallConfig,
+) -> anyhow::Result<crate::project_features::HistoryRecallConfig> {
+    settings
+        .set(
+            HISTORY_RECALL_ENABLED_KEY,
+            if config.enabled { "true" } else { "false" },
+        )
+        .await?;
+    Ok(config)
+}
+
 /// 读取一个历史路径。凭据映射在每次读取时重新加载，Key 的映射变化从下一次读取起生效。
 pub(crate) async fn read(
     gateway: &crate::Gateway,

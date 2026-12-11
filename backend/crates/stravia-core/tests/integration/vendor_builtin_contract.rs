@@ -265,18 +265,23 @@ async fn provider_route_and_key(
             billing: None,
         })
         .await?;
+    let project = gateway
+        .admin()
+        .create_project(stravia_core::db::models::CreateProject {
+            name: format!("{name} project"),
+            model_ids: vec![route.id.clone().into()],
+            ..Default::default()
+        })
+        .await?;
     let key = gateway
         .admin()
         .create_api_key(CreateApiKey {
             key: None,
             name: format!("{name} key"),
+            project_id: Some(project.id),
             rpm_limit: None,
             expires_at: None,
-            mcp_access_enabled: true,
             transparent_injection_enabled: false,
-            transparent_injections: Default::default(),
-            allow_all_models: None,
-            model_ids: vec![route.id.into()],
             spend_limit: None,
         })
         .await?;
@@ -2958,18 +2963,23 @@ async fn manually_installed_devin_discovers_families_assigns_a_router_and_stream
             billing: None,
         })
         .await?;
+    let project = gateway
+        .admin()
+        .create_project(stravia_core::db::models::CreateProject {
+            name: "Devin contract project".into(),
+            model_ids: vec![route.id.clone().into()],
+            ..Default::default()
+        })
+        .await?;
     let key = gateway
         .admin()
         .create_api_key(CreateApiKey {
             key: None,
             name: "Devin contract key".into(),
+            project_id: Some(project.id),
             rpm_limit: None,
             expires_at: None,
-            mcp_access_enabled: true,
             transparent_injection_enabled: false,
-            transparent_injections: Default::default(),
-            allow_all_models: None,
-            model_ids: vec![route.id.into()],
             spend_limit: None,
         })
         .await?;
@@ -3396,18 +3406,23 @@ async fn manually_installed_devin_sends_valid_connect_protobuf_images_uncompress
             billing: None,
         })
         .await?;
+    let project = gateway
+        .admin()
+        .create_project(stravia_core::db::models::CreateProject {
+            name: "Devin image project".into(),
+            model_ids: vec![route.id.clone().into()],
+            ..Default::default()
+        })
+        .await?;
     let key = gateway
         .admin()
         .create_api_key(CreateApiKey {
             key: None,
             name: "Devin image key".into(),
+            project_id: Some(project.id),
             rpm_limit: None,
             expires_at: None,
-            mcp_access_enabled: true,
             transparent_injection_enabled: false,
-            transparent_injections: Default::default(),
-            allow_all_models: None,
-            model_ids: vec![route.id.into()],
             spend_limit: None,
         })
         .await?;

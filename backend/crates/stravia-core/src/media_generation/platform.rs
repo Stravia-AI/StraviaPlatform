@@ -142,7 +142,42 @@ impl GenerateTool {
             .map_err(|_| {
                 GenerationError::new("authorization_failed", "Principal authorization failed")
             })?;
-        let cfg = config::load(&self.gateway).await?;
+        let cfg = self
+            .gateway
+            .effective_project_config()
+            .resolve_media_generation_for_principal(principal)
+            .await?;
+        Ok((cfg.image.enabled, cfg.speech.enabled))
+    }
+
+    async fn resolve_mcp_project_id(&self, context: &McpContext) -> String {
+        let trimmed = context.project_id.trim();
+        if !trimmed.is_empty() && trimmed != crate::db::models::DEFAULT_PROJECT_ID {
+            return trimmed.to_owned();
+        }
+        self.gateway
+            .effective_project_config()
+            .resolve_project_id_for_principal(&Principal::new(context.api_key_id.clone()))
+            .await
+    }
+
+    async fn enabled_kinds_for_mcp(
+        &self,
+        context: &McpContext,
+    ) -> Result<(bool, bool), GenerationError> {
+        let principal = Principal::new(context.api_key_id.clone());
+        self.gateway
+            .authorize_capability(&principal, crate::policy::PolicyCapability::MediaGeneration)
+            .await
+            .map_err(|_| {
+                GenerationError::new("authorization_failed", "Principal authorization failed")
+            })?;
+        let project_id = self.resolve_mcp_project_id(context).await;
+        let cfg = self
+            .gateway
+            .effective_project_config()
+            .resolve_media_generation(&project_id)
+            .await?;
         Ok((cfg.image.enabled, cfg.speech.enabled))
     }
 
@@ -342,15 +377,27 @@ impl McpTool for GenerateTool {
     fn description(&self) -> Option<&str> {
         Some(IMAGE_DESCRIPTION)
     }
-    async fn description_for(&self, _context: &McpContext) -> Option<String> {
-        let cfg = config::load(&self.gateway).await.unwrap_or_default();
+    async fn description_for(&self, context: &McpContext) -> Option<String> {
+        let project_id = self.resolve_mcp_project_id(context).await;
+        let cfg = self
+            .gateway
+            .effective_project_config()
+            .resolve_media_generation(&project_id)
+            .await
+            .unwrap_or_default();
         Some(render_description(cfg.image.enabled, cfg.speech.enabled))
     }
     fn input_schema(&self) -> Value {
         input_schema()
     }
-    async fn input_schema_for(&self, _context: &McpContext) -> Value {
-        let cfg = config::load(&self.gateway).await.unwrap_or_default();
+    async fn input_schema_for(&self, context: &McpContext) -> Value {
+        let project_id = self.resolve_mcp_project_id(context).await;
+        let cfg = self
+            .gateway
+            .effective_project_config()
+            .resolve_media_generation(&project_id)
+            .await
+            .unwrap_or_default();
         input_schema_for(cfg.image.enabled, cfg.speech.enabled)
     }
     fn deadline(&self) -> Duration {
@@ -365,12 +412,20 @@ impl McpTool for GenerateTool {
             .map(|cfg| cfg.any_enabled())
             .unwrap_or(false)
     }
+    async fn platform_capability_available_for_project(&self, project_id: &str) -> bool {
+        self.gateway
+            .effective_project_config()
+            .resolve_media_generation(project_id)
+            .await
+            .map(|cfg| cfg.any_enabled())
+            .unwrap_or(false)
+    }
     async fn available(&self, context: &McpContext) -> Result<bool, McpToolError> {
         if !crate::mcp::bridge::api_key_allows_mcp(&self.gateway, &context.api_key_id).await? {
             return Ok(false);
         }
         let (image, speech) = self
-            .enabled_kinds(&Principal::new(context.api_key_id.clone()))
+            .enabled_kinds_for_mcp(context)
             .await
             .map_err(|error| McpToolError::new(error.code, error.message))?;
         Ok(image || speech)
@@ -450,12 +505,12 @@ impl HookSession for GenerateSession {
         self.forced_generate = explicit
             && matches!(&current.tool_choice, Some(ToolChoice::Named { name }) if name == TOOL_NAME);
         let inject = match session.transparent_injections {
-            Some(snapshot) => snapshot.effective_media_generation(),
+            Some(snapshot) => snapshot.enabled,
             None => Security::new(self.tool.gateway.storage.auth())
                 .authorize_transparent_injections(&self.principal)
                 .await
                 .map_err(|error| error.to_string())?
-                .contains(crate::db::models::TransparentInjection::MediaGeneration),
+                .enabled,
         };
         if !explicit && !inject {
             return Ok(ActionBatch::default());

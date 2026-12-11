@@ -67,6 +67,7 @@ import {
 } from '#lib/stats-workers.js'
 import type {
   ApiKeyStats,
+  ProjectStats,
   ModelStats,
   ProviderStats,
   StatsModelGroupBy,
@@ -114,6 +115,15 @@ const API_KEY_SORT_IDS = [
   'cache_write_tokens',
   'last_used_at',
 ] as const
+const PROJECT_SORT_IDS = [
+  'project',
+  'request_count',
+  'total_input_tokens',
+  'total_output_tokens',
+  'cache_read_tokens',
+  'cache_write_tokens',
+  'last_used_at',
+] as const
 const WORKER_SORT_IDS = [
   'worker',
   'upstream_request_count',
@@ -133,9 +143,11 @@ interface StatsPersistedViewState {
   modelGroupBy: StatsModelGroupBy
   providerSorting: SortingState
   apiKeySorting: SortingState
+  projectSorting: SortingState
   workerSorting: SortingState
   showAllProviders: boolean
   showAllApiKeys: boolean
+  showAllProjects: boolean
   showAllWorkers: boolean
 }
 
@@ -147,9 +159,11 @@ interface StatsRestoredViewState {
   modelGroupBy?: StatsModelGroupBy
   providerSorting?: SortingState
   apiKeySorting?: SortingState
+  projectSorting?: SortingState
   workerSorting?: SortingState
   showAllProviders?: boolean
   showAllApiKeys?: boolean
+  showAllProjects?: boolean
   showAllWorkers?: boolean
 }
 
@@ -208,9 +222,11 @@ function parseStatsViewState(value: unknown): StatsRestoredViewState | undefined
     modelGroupBy: parseEnum(value.modelGroupBy, STATS_MODEL_GROUP_BYS),
     providerSorting: parseSortingState(value.providerSorting, PROVIDER_SORT_IDS),
     apiKeySorting: parseSortingState(value.apiKeySorting, API_KEY_SORT_IDS),
+    projectSorting: parseSortingState(value.projectSorting, PROJECT_SORT_IDS),
     workerSorting: parseSortingState(value.workerSorting, WORKER_SORT_IDS),
     showAllProviders: parseBoolean(value.showAllProviders),
     showAllApiKeys: parseBoolean(value.showAllApiKeys),
+    showAllProjects: parseBoolean(value.showAllProjects),
     showAllWorkers: parseBoolean(value.showAllWorkers),
   }
 }
@@ -256,6 +272,7 @@ const activityPlan = $derived(
 // 选择以行 id 记录；供应商与执行节点只有 id 非空的行可选。
 let providerSelection = $state.raw<RowSelectionState>({})
 let apiKeySelection = $state.raw<RowSelectionState>({})
+let projectSelection = $state.raw<RowSelectionState>({})
 let workerSelection = $state.raw<RowSelectionState>({})
 
 // 明细表是选择来源，永远显示全部对象，不随筛选缩小。
@@ -267,6 +284,11 @@ const providersQuery = createQuery(() => ({
 const apiKeysQuery = createQuery(() => ({
   queryKey: ['stats-api-keys', window.start_at, window.end_at],
   queryFn: ({ queryKey }) => admin.stats.apiKeys({ start_at: Number(queryKey[1]), end_at: Number(queryKey[2]) }),
+  refetchInterval: 30_000,
+}))
+const projectsStatsQuery = createQuery(() => ({
+  queryKey: ['stats-projects', window.start_at, window.end_at],
+  queryFn: ({ queryKey }) => admin.stats.projects({ start_at: Number(queryKey[1]), end_at: Number(queryKey[2]) }),
   refetchInterval: 30_000,
 }))
 const workersEnabled = $derived(experimentalFeatures.isEnabled('workers'))
@@ -284,6 +306,7 @@ const workersStatsQuery = createQuery(() => ({
 }))
 const providerStats = $derived(providersQuery.data ?? [])
 const apiKeyStats = $derived(apiKeysQuery.data ?? [])
+const projectStats = $derived(projectsStatsQuery.data ?? [])
 const registeredWorkers = $derived(workersEnabled ? (workersListQuery.data ?? []) : [])
 const registeredWorkersById = $derived(
   new Map<string, WorkerSummaryView>(registeredWorkers.map((worker) => [worker.id, worker])),
@@ -295,18 +318,25 @@ const showWorkersSection = $derived(
 
 const statsFilter = $derived(
   deriveStatsFilter(
-    { providers: providerSelection, apiKeys: apiKeySelection, workers: workersEnabled ? workerSelection : {} },
+    {
+      providers: providerSelection,
+      apiKeys: apiKeySelection,
+      workers: workersEnabled ? workerSelection : {},
+      projects: projectSelection,
+    },
     {
       providerIds: providersQuery.data?.flatMap((provider) => (provider.provider_id ? [provider.provider_id] : [])),
       apiKeyIds: apiKeysQuery.data?.flatMap((apiKey) => (apiKey.api_key_id ? [apiKey.api_key_id] : [])),
       workerIds: workersEnabled
         ? workersStatsQuery.data?.flatMap((worker) => (worker.worker_id ? [worker.worker_id] : []))
         : [],
+      projectIds: projectsStatsQuery.data?.flatMap((project) => (project.project_id ? [project.project_id] : [])),
     },
   ),
 )
 const filteredByProviders = $derived(statsFilter != null && 'provider_ids' in statsFilter)
 const filteredByWorkers = $derived(statsFilter != null && 'worker_ids' in statsFilter)
+const filteredByProjects = $derived(statsFilter != null && 'project_ids' in statsFilter)
 const filtered = $derived(statsFilter != null)
 // 占位数据正在被新结果替换时淡化面板；延迟 150ms 再淡化，本地快速返回的查询不会闪烁。
 const BUSY = 'transition-opacity duration-[140ms] data-[busy=true]:opacity-60 data-[busy=true]:delay-150'
@@ -317,7 +347,9 @@ const selectedCount = $derived(
       ? statsFilter.provider_ids.length
       : 'worker_ids' in statsFilter
         ? statsFilter.worker_ids.length
-        : statsFilter.api_key_ids.length,
+        : 'project_ids' in statsFilter
+          ? statsFilter.project_ids.length
+          : statsFilter.api_key_ids.length,
 )
 
 // 查询键末尾固定附带所选窗口：筛选变化时，同一所选窗口内的旧数据可作占位继续显示并淡化；
@@ -430,11 +462,16 @@ function clearSelection(): void {
   providerSelection = empty.providers
   apiKeySelection = empty.apiKeys
   workerSelection = empty.workers
+  projectSelection = empty.projects
 }
 // 手机列表没有 DataTable，选择动作在此复用；互斥规则与表格的 onSelectionChange 一致。
-function applySelectionToggle(dimension: 'providers' | 'apiKeys' | 'workers', id: string, selected: boolean): void {
+function applySelectionToggle(
+  dimension: 'providers' | 'apiKeys' | 'workers' | 'projects',
+  id: string,
+  selected: boolean,
+): void {
   const next = toggleStatsSelection(
-    { providers: providerSelection, apiKeys: apiKeySelection, workers: workerSelection },
+    { providers: providerSelection, apiKeys: apiKeySelection, workers: workerSelection, projects: projectSelection },
     dimension,
     id,
     selected,
@@ -442,11 +479,13 @@ function applySelectionToggle(dimension: 'providers' | 'apiKeys' | 'workers', id
   providerSelection = next.providers
   apiKeySelection = next.apiKeys
   workerSelection = next.workers
+  projectSelection = next.projects
 }
 const providerSelectable = (provider: ProviderStats): boolean =>
   provider.provider_id != null && provider.provider_id !== ''
 // 空 id 表示未知或已删除的对象，后端无法按它筛选。
 const apiKeySelectable = (apiKey: ApiKeyStats): boolean => apiKey.api_key_id !== ''
+const projectSelectable = (project: ProjectStats): boolean => project.project_id !== ''
 const workerSelectable = (worker: WorkerStats): boolean => worker.worker_id != null && worker.worker_id !== ''
 
 // 表格不渲染复选框列，选中态由行底色（加 aria-selected / aria-pressed）表达；
@@ -466,6 +505,9 @@ function providerLabel(provider: ProviderStats): string {
 function apiKeyLabel(apiKey: ApiKeyStats): string {
   return `${apiKey.api_key_name || apiKey.api_key_id}${apiKey.deleted ? ` · ${m.stats_deleted_resource()}` : ''}`
 }
+function projectLabel(project: ProjectStats): string {
+  return `${project.project_name || project.project_id}${project.deleted ? ` · ${m.stats_deleted_resource()}` : ''}`
+}
 function workerLabel(worker: WorkerStats): string {
   return `${worker.worker_name || worker.worker_id || '—'}${worker.deleted ? ` · ${m.stats_deleted_resource()}` : ''}`
 }
@@ -476,10 +518,12 @@ function modelLabel(item: ModelStats): string {
 // 排序作用于完整集合，再取前 N 项；表格只展示结果，不自行排序。
 let providerSorting = $state.raw<SortingState>(storedView?.providerSorting ?? [])
 let apiKeySorting = $state.raw<SortingState>(storedView?.apiKeySorting ?? [])
+let projectSorting = $state.raw<SortingState>(storedView?.projectSorting ?? [])
 let workerSorting = $state.raw<SortingState>(storedView?.workerSorting ?? [])
 let modelMediaSorting = $state.raw<SortingState>([])
 let showAllProviders = $state(storedView?.showAllProviders ?? false)
 let showAllApiKeys = $state(storedView?.showAllApiKeys ?? false)
+let showAllProjects = $state(storedView?.showAllProjects ?? false)
 let showAllWorkers = $state(storedView?.showAllWorkers ?? false)
 let showAllPhysicalModels = $state(false)
 
@@ -493,9 +537,11 @@ $effect(() => {
     modelGroupBy,
     providerSorting,
     apiKeySorting,
+    projectSorting,
     workerSorting,
     showAllProviders,
     showAllApiKeys,
+    showAllProjects,
     showAllWorkers,
   })
 })
@@ -549,6 +595,17 @@ const apiKeyRows = $derived(
     last_used_at: (apiKey) => apiKey.last_used_at,
   }),
 )
+const projectRows = $derived(
+  sortStatsRows(projectStats, projectSorting, {
+    project: projectLabel,
+    request_count: (project) => project.request_count,
+    total_input_tokens: (project) => project.total_input_tokens,
+    total_output_tokens: (project) => project.total_output_tokens,
+    cache_read_tokens: (project) => project.cache_read_tokens,
+    cache_write_tokens: (project) => project.cache_write_tokens,
+    last_used_at: (project) => project.last_used_at,
+  }),
+)
 const workerRows = $derived(
   sortStatsRows(workerStats, workerSorting, {
     worker: workerLabel,
@@ -583,6 +640,7 @@ const physicalModelRows = $derived(
 )
 const visibleProviders = $derived(visibleStatsRows(providerRows, showAllProviders))
 const visibleApiKeys = $derived(visibleStatsRows(apiKeyRows, showAllApiKeys))
+const visibleProjects = $derived(visibleStatsRows(projectRows, showAllProjects))
 const visibleWorkers = $derived(visibleStatsRows(workerRows, showAllWorkers))
 const visiblePhysicalModels = $derived(visibleStatsRows(physicalModelRows, showAllPhysicalModels))
 
@@ -663,6 +721,44 @@ const apiKeyStatsColumns = apiKeyStatsColumnHelper.columns([
     meta: { label: () => m.stats_cache_write_tokens(), align: 'end', cellClass: 'font-technical tabular-nums' },
   }),
   apiKeyStatsColumnHelper.accessor('last_used_at', {
+    header: () => m.stats_last_used(),
+    cell: (context) => formatLogTime(context.getValue()),
+    meta: { label: () => m.stats_last_used(), align: 'end', cellClass: 'font-technical text-xs text-muted-foreground' },
+  }),
+])
+const projectStatsColumnHelper = createDataTableColumnHelper<ProjectStats>()
+const projectStatsColumns = projectStatsColumnHelper.columns([
+  projectStatsColumnHelper.accessor(projectLabel, {
+    id: 'project',
+    header: () => m.common_project(),
+    meta: { label: () => m.common_project(), headerClass: 'w-full', cellClass: 'font-medium' },
+  }),
+  projectStatsColumnHelper.accessor('request_count', {
+    header: () => m.common_request_count_label(),
+    cell: (context) => formatCompactCount(context.getValue()),
+    meta: { label: () => m.common_request_count_label(), align: 'end', cellClass: 'font-technical tabular-nums' },
+  }),
+  projectStatsColumnHelper.accessor('total_input_tokens', {
+    header: () => m.stats_input_tokens(),
+    cell: (context) => formatCompactCount(context.getValue()),
+    meta: { label: () => m.stats_input_tokens(), align: 'end', cellClass: 'font-technical tabular-nums' },
+  }),
+  projectStatsColumnHelper.accessor('total_output_tokens', {
+    header: () => m.stats_output_tokens(),
+    cell: (context) => formatCompactCount(context.getValue()),
+    meta: { label: () => m.stats_output_tokens(), align: 'end', cellClass: 'font-technical tabular-nums' },
+  }),
+  projectStatsColumnHelper.accessor('cache_read_tokens', {
+    header: () => m.stats_cache_read_tokens(),
+    cell: (context) => formatCompactCount(context.getValue()),
+    meta: { label: () => m.stats_cache_read_tokens(), align: 'end', cellClass: 'font-technical tabular-nums' },
+  }),
+  projectStatsColumnHelper.accessor('cache_write_tokens', {
+    header: () => m.stats_cache_write_tokens(),
+    cell: (context) => formatCompactCount(context.getValue()),
+    meta: { label: () => m.stats_cache_write_tokens(), align: 'end', cellClass: 'font-technical tabular-nums' },
+  }),
+  projectStatsColumnHelper.accessor('last_used_at', {
     header: () => m.stats_last_used(),
     cell: (context) => formatLogTime(context.getValue()),
     meta: { label: () => m.stats_last_used(), align: 'end', cellClass: 'font-technical text-xs text-muted-foreground' },
@@ -936,6 +1032,7 @@ const anyError = $derived(
     activityQuery.error ??
     providersQuery.error ??
     apiKeysQuery.error ??
+    projectsStatsQuery.error ??
     (workersEnabled ? workersStatsQuery.error : null) ??
     modelsQuery.error,
 )
@@ -946,9 +1043,10 @@ const analyticsPending = $derived.by(() => {
   const series = seriesQuery.isPending
   const providers = providersQuery.isPending
   const apiKeys = apiKeysQuery.isPending
+  const projects = projectsStatsQuery.isPending
   const workers = workersEnabled && workersStatsQuery.isPending
   const models = modelsQuery.isPending
-  return overview || series || providers || apiKeys || workers || models
+  return overview || series || providers || apiKeys || projects || workers || models
 })
 const analyticsFetching = $derived.by(() => {
   const overview = overviewQuery.isFetching
@@ -956,9 +1054,10 @@ const analyticsFetching = $derived.by(() => {
   const activity = activityQuery.isFetching
   const providers = providersQuery.isFetching
   const apiKeys = apiKeysQuery.isFetching
+  const projects = projectsStatsQuery.isFetching
   const workers = workersEnabled && workersStatsQuery.isFetching
   const models = modelsQuery.isFetching
-  return overview || series || activity || providers || apiKeys || workers || models
+  return overview || series || activity || providers || apiKeys || projects || workers || models
 })
 const failedAnalyticsLabels = $derived.by(() => {
   const labels: string[] = []
@@ -969,6 +1068,7 @@ const failedAnalyticsLabels = $derived.by(() => {
   if (providersQuery.error) labels.push(m.common_model_services())
   if (workersEnabled && workersStatsQuery.error) labels.push(m.stats_workers())
   if (apiKeysQuery.error) labels.push(m.app_shell_nav_api_keys())
+  if (projectsStatsQuery.error) labels.push(m.app_shell_nav_projects())
   return labels
 })
 
@@ -978,6 +1078,10 @@ function getProviderStatsRowId(provider: ProviderStats): string {
 
 function getApiKeyStatsRowId(apiKey: ApiKeyStats): string {
   return apiKey.api_key_id
+}
+
+function getProjectStatsRowId(project: ProjectStats): string {
+  return project.project_id
 }
 
 function getWorkerStatsRowId(worker: WorkerStats): string {
@@ -999,6 +1103,7 @@ function retryAll(): void {
     activityQuery.refetch(),
     providersQuery.refetch(),
     apiKeysQuery.refetch(),
+    projectsStatsQuery.refetch(),
     modelsQuery.refetch(),
   ]
   if (workersEnabled) {
@@ -1072,7 +1177,9 @@ const selectedPresetLabel = $derived(
           ? m.stats_filtered_by_providers({ count: selectedCount })
           : filteredByWorkers
             ? m.stats_filtered_by_workers({ count: selectedCount })
-            : m.stats_filtered_by_api_keys({ count: selectedCount })}
+            : filteredByProjects
+              ? m.stats_filtered_by_projects({ count: selectedCount })
+              : m.stats_filtered_by_api_keys({ count: selectedCount })}
       </span>
       <Button type="button" variant="ghost" size="sm" onclick={clearSelection}>{m.stats_selection_clear()}</Button>
     </div>
@@ -1526,6 +1633,7 @@ const selectedPresetLabel = $derived(
                 if (rows.length > 0) {
                   apiKeySelection = {}
                   workerSelection = {}
+                  projectSelection = {}
                 }
               }}
               stripedRows />
@@ -1592,6 +1700,7 @@ const selectedPresetLabel = $derived(
                 if (rows.length > 0) {
                   providerSelection = {}
                   workerSelection = {}
+                  projectSelection = {}
                 }
               }}
               stripedRows />
@@ -1630,6 +1739,73 @@ const selectedPresetLabel = $derived(
       </section>
     </div>
 
+    <section class="route-section" aria-labelledby="analytics-project-title">
+      <div class="route-section-header">
+        <h2 id="analytics-project-title" class="route-section-title">{m.stats_project_usage()}</h2>
+        {@render topRange(projectStats.length, showAllProjects, () => (showAllProjects = !showAllProjects))}
+      </div>
+      {#if projectsStatsQuery.error && projectsStatsQuery.data === undefined}
+        {@render queryFailure(projectsStatsQuery.error, projectsStatsQuery.refetch, projectsStatsQuery.isFetching)}
+      {:else if projectStats.length === 0}
+        {@render stateLine(m.stats_no_project_traffic())}
+      {:else}
+        <div class="route-desktop-table">
+          <DataTable
+            data={visibleProjects}
+            columns={projectStatsColumns}
+            labels={tableLabels}
+            getRowId={getProjectStatsRowId}
+            ariaLabel={m.stats_project_usage()}
+            manualSorting
+            bind:sorting={projectSorting}
+            selectionMode="multiple"
+            showSelectionControl={false}
+            metaKeySelection={false}
+            rowSelectable={projectSelectable}
+            rowClass={selectedRowClass}
+            bind:rowSelection={projectSelection}
+            onSelectionChange={(rows: ProjectStats[]) => {
+              if (rows.length > 0) {
+                providerSelection = {}
+                apiKeySelection = {}
+                workerSelection = {}
+              }
+            }}
+            stripedRows />
+        </div>
+        <div class="route-mobile-list">
+          {#each visibleProjects as project (project.project_id)}{@const selectable =
+              projectSelectable(project)}{@const selected = selectable && Boolean(projectSelection[project.project_id])}
+            <div
+              class={['route-mobile-row', selectable && MOBILE_SELECTABLE, selected && 'bg-accent']}
+              role="button"
+              tabindex={selectable ? 0 : -1}
+              aria-pressed={selected}
+              aria-disabled={!selectable}
+              onclick={() => selectable && applySelectionToggle('projects', project.project_id, !selected)}
+              onkeydown={(event) =>
+                selectable &&
+                activateOnKey(event, () => applySelectionToggle('projects', project.project_id, !selected))}>
+              <div class="min-w-0">
+                <p class="truncate font-medium">{projectLabel(project)}</p>
+                <p class="font-technical mt-1 text-xs text-muted-foreground">
+                  {m.observation_usage_input()}
+                  {formatCompactCount(project.total_input_tokens)} · {m.observation_usage_output()}
+                  {formatCompactCount(project.total_output_tokens)} ·
+                  {m.observation_usage_cache_read()}
+                  {formatCompactCount(project.cache_read_tokens)} · {m.observation_usage_cache_write()}
+                  {formatCompactCount(project.cache_write_tokens)}
+                </p>
+                <p class="font-technical mt-1 text-xs text-muted-foreground">
+                  {formatLogTime(project.last_used_at)}
+                </p>
+              </div>
+              <p class="font-technical tabular-nums">{formatCompactCount(project.request_count)}</p>
+            </div>{/each}
+        </div>
+      {/if}
+    </section>
+
     {#if showWorkersSection}
       <section class="route-section" aria-labelledby="analytics-worker-title" data-stats-workers-section="">
         <div class="route-section-header">
@@ -1661,6 +1837,7 @@ const selectedPresetLabel = $derived(
                 if (rows.length > 0) {
                   providerSelection = {}
                   apiKeySelection = {}
+                  projectSelection = {}
                 }
               }}
               stripedRows />

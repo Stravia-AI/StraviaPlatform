@@ -626,18 +626,12 @@ async fn main() -> anyhow::Result<()> {
         .await?;
 
     let api_key = admin
-        .create_api_key(CreateApiKey {
-            key: None,
-            name: format!("{backend}-e2e-key"),
-            rpm_limit: Some(10),
-            mcp_access_enabled: false,
-            transparent_injection_enabled: false,
-            transparent_injections: Default::default(),
-            expires_at: None,
-            allow_all_models: Some(false),
-            model_ids: vec![route.id.clone().into()],
-            spend_limit: None,
-        })
+        .create_api_key(CreateApiKey { key: None,
+        name: format!("{backend}-e2e-key"),
+        project_id: None,
+        rpm_limit: Some(10),
+        transparent_injection_enabled: false,
+        expires_at: None, spend_limit: None, })
         .await?;
 
     ensure!(
@@ -645,18 +639,12 @@ async fn main() -> anyhow::Result<()> {
         "explicit model bindings start restricted"
     );
     let zero_model_key = admin
-        .create_api_key(CreateApiKey {
-            key: None,
-            name: format!("{backend}-zero-model-key"),
-            rpm_limit: None,
-            mcp_access_enabled: false,
-            transparent_injection_enabled: false,
-            transparent_injections: Default::default(),
-            expires_at: None,
-            allow_all_models: Some(false),
-            model_ids: Vec::new(),
-            spend_limit: None,
-        })
+        .create_api_key(CreateApiKey { key: None,
+        name: format!("{backend}-zero-model-key"),
+        project_id: None,
+        rpm_limit: None,
+        transparent_injection_enabled: false,
+        expires_at: None, spend_limit: None, })
         .await?;
     ensure!(
         !zero_model_key.allow_all_models && zero_model_key.model_ids.is_empty(),
@@ -695,25 +683,21 @@ async fn main() -> anyhow::Result<()> {
         .await?;
 
     ensure!(
-        !api_key
-            .transparent_injections
-            .contains(stravia_core::db::models::TransparentInjection::MediaGeneration),
-        "new keys must not auto-inject media generation"
+        !api_key.transparent_injection_enabled,
+        "new keys default transparent_injection_enabled to false"
     );
     admin
         .update_api_key(
             &api_key.id,
             serde_json::from_value(serde_json::json!({
-                "transparent_injections": ["media_generation"]
+                "transparent_injection_enabled": true
             }))?,
         )
         .await?;
     let reread_key = admin.get_api_key(&api_key.id).await?;
     ensure!(
-        reread_key
-            .transparent_injections
-            .contains(stravia_core::db::models::TransparentInjection::MediaGeneration),
-        "media generation injection selection persists independently"
+        reread_key.transparent_injection_enabled,
+        "transparent_injection_enabled persists across updates"
     );
     ensure!(
         reread_key.rpm_limit == Some(10),

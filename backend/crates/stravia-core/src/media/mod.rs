@@ -35,6 +35,15 @@ impl MediaAgentHost for AgentHost {
     ) -> Option<(String, stravia_runtime_contract::thinking::ThinkingLevel)> {
         self.0.definition_model_with_thinking_level(id).await
     }
+    async fn definition_model_with_thinking_level_for_principal(
+        &self,
+        principal: &Principal,
+        id: &AgentDefinitionId,
+    ) -> Option<(String, stravia_runtime_contract::thinking::ThinkingLevel)> {
+        self.0
+            .definition_model_with_thinking_level_for_principal(principal, id)
+            .await
+    }
     async fn parent_artifact_ids(
         &self,
         principal: &Principal,
@@ -142,10 +151,37 @@ impl MediaHost for GatewayHost {
         Some(route_metadata(&self.0, &route).await)
     }
     async fn audio_config(&self) -> stravia_media::host::SttBridgeAudioConfig {
-        stt_bridge::load_audio_config(&self.0.storage)
+        match stt_bridge::load_audio_config(&self.0.storage).await {
+            Ok(cfg) => cfg.into(),
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "failed to load global audio understanding config; falling back to default"
+                );
+                stravia_media::admin::AudioUnderstandingConfig::default().into()
+            }
+        }
+    }
+    async fn audio_config_for_principal(
+        &self,
+        principal: &Principal,
+    ) -> stravia_media::host::SttBridgeAudioConfig {
+        match self
+            .0
+            .effective_project_config()
+            .resolve_audio_config_for_principal(principal)
             .await
-            .unwrap_or_default()
-            .into()
+        {
+            Ok(cfg) => cfg.into(),
+            Err(error) => {
+                tracing::warn!(
+                    api_key_id = principal.api_key_id(),
+                    %error,
+                    "failed to resolve effective audio understanding config; falling back to default"
+                );
+                stravia_media::admin::AudioUnderstandingConfig::default().into()
+            }
+        }
     }
     async fn authorize_capability(&self, principal: &Principal) -> bool {
         self.0
@@ -160,9 +196,7 @@ impl MediaHost for GatewayHost {
         crate::proxy::security::Security::new(self.0.storage.auth())
             .authorize_transparent_injections(principal)
             .await
-            .is_ok_and(|injections| {
-                injections.contains(crate::db::models::TransparentInjection::MediaUnderstanding)
-            })
+            .is_ok_and(|injections| injections.enabled)
     }
     async fn fetch_public_file(
         &self,

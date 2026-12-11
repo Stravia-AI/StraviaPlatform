@@ -88,7 +88,7 @@ pub(super) fn attachment_ingest_error_response(
 pub(super) fn inference_access_error_response(error: GatewayError) -> Response {
     match error {
         GatewayError::Unauthorized {
-            reason: AuthFailure::Expired,
+            reason: AuthFailure::Expired | AuthFailure::ProjectExpired,
         } => error.render(None),
         GatewayError::Unauthorized { .. } => error_response(401, "invalid api key"),
         GatewayError::Forbidden {

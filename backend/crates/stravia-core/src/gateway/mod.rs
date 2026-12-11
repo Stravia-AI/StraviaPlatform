@@ -27,6 +27,7 @@ pub struct GatewayExtensions {
     pub mcp_tools: Vec<Arc<dyn McpTool>>,
     pub mcp_catalog_provider: Option<Arc<dyn crate::mcp::McpCatalogProvider>>,
     pub policy_resolver: Option<Arc<dyn crate::policy::PolicyResolver>>,
+    pub project_lifecycle_hook: Option<Arc<dyn crate::project::ProjectLifecycleHook>>,
     pub worker_delete_guard: Option<Arc<dyn crate::worker::WorkerDeleteGuard>>,
     pub maintenance_sweep_hook: Option<Arc<dyn crate::worker::MaintenanceSweepHook>>,
     pub worker_entitlement_provider: Option<Arc<dyn crate::worker::WorkerEntitlementProvider>>,
@@ -110,6 +111,7 @@ pub struct Gateway {
     pub(crate) provider_allowance_state: admin::provider_allowance::ProviderAllowanceState,
     pub(crate) allowance_samples: admin::provider_allowance::AllowanceSampleStore,
     pub(crate) principal_admission: Arc<admission::PrincipalAdmission>,
+    pub(crate) project_admission: Arc<admission::ProjectAdmission>,
     pub(crate) rpm_admission: crate::rpm::TargetAdmission,
     pub model_cache: Arc<tokio::sync::RwLock<router::RouteCache>>,
     pub(crate) cache_affinity: router::cache_affinity::CacheAffinity,
@@ -154,6 +156,8 @@ pub struct Gateway {
     pub(crate) lifecycle: Arc<GatewayLifecycle>,
     pub(crate) provider_model_sync: Arc<provider_model_sync::ProviderModelSyncRuntime>,
     pub(crate) oauth_refresh: Arc<crate::admin::OAuthRefreshRuntime>,
+    pub(crate) project_lifecycle_hook:
+        Arc<parking_lot::RwLock<Arc<dyn crate::project::ProjectLifecycleHook>>>,
     pub(crate) worker_delete_guard:
         Arc<parking_lot::RwLock<Arc<dyn crate::worker::WorkerDeleteGuard>>>,
     pub(crate) maintenance_sweep_hook:
@@ -204,6 +208,7 @@ impl Gateway {
             provider_allowance_state: self.provider_allowance_state.clone(),
             allowance_samples: self.allowance_samples.clone(),
             principal_admission: Arc::clone(&self.principal_admission),
+            project_admission: Arc::clone(&self.project_admission),
             rpm_admission: self.rpm_admission.clone(),
             model_cache: Arc::clone(&self.model_cache),
             cache_affinity: self.cache_affinity.clone(),
@@ -242,6 +247,7 @@ impl Gateway {
             lifecycle: Arc::clone(&self.lifecycle),
             provider_model_sync: Arc::clone(&self.provider_model_sync),
             oauth_refresh: Arc::clone(&self.oauth_refresh),
+            project_lifecycle_hook: Arc::clone(&self.project_lifecycle_hook),
             worker_delete_guard: Arc::clone(&self.worker_delete_guard),
             maintenance_sweep_hook: Arc::clone(&self.maintenance_sweep_hook),
             worker_entitlement_provider: Arc::clone(&self.worker_entitlement_provider),
@@ -273,6 +279,23 @@ impl Gateway {
         &self,
     ) -> Option<Arc<dyn crate::web_access::PublicReadFetchPolicyHook>> {
         self.public_read_fetch_policy_hook.read().clone()
+    }
+
+    pub fn project_lifecycle_hook(&self) -> Arc<dyn crate::project::ProjectLifecycleHook> {
+        Arc::clone(&self.project_lifecycle_hook.read())
+    }
+
+    pub fn set_project_lifecycle_hook(
+        &self,
+        hook: Arc<dyn crate::project::ProjectLifecycleHook>,
+    ) {
+        *self.project_lifecycle_hook.write() = hook;
+    }
+
+    pub fn effective_project_config(
+        &self,
+    ) -> crate::project_features::EffectiveProjectConfigResolver {
+        crate::project_features::EffectiveProjectConfigResolver::new(self.clone())
     }
 
     pub fn worker_delete_guard(&self) -> Arc<dyn crate::worker::WorkerDeleteGuard> {
@@ -614,7 +637,23 @@ impl Gateway {
         api_key_id: &str,
         capability: crate::policy::PolicyCapability,
     ) -> Result<(), crate::policy::PolicyDenial> {
-        let ctx = crate::policy::PolicyRequestContext::capability(api_key_id, capability);
+        let project_id = match self.storage.auth() {
+            Some(auth) => match auth.find_api_key_by_id(api_key_id).await {
+                Ok(Some(record)) => record.project_id,
+                Ok(None) => crate::db::models::DEFAULT_PROJECT_ID.to_owned(),
+                Err(error) => {
+                    tracing::warn!(
+                        api_key_id,
+                        %error,
+                        "failed to load API key project for capability policy; falling back to default project"
+                    );
+                    crate::db::models::DEFAULT_PROJECT_ID.to_owned()
+                }
+            },
+            None => crate::db::models::DEFAULT_PROJECT_ID.to_owned(),
+        };
+        let ctx =
+            crate::policy::PolicyRequestContext::capability(api_key_id, &project_id, capability);
         let policy = self.policy_resolver.resolve(&ctx).await?;
         if !policy.allows_capability(capability) {
             return Err(crate::policy::PolicyDenial::forbidden(

@@ -87,6 +87,7 @@ const initial = untrack(() => setup.draft)
 setup.draft = undefined
 const modelsQuery = createQuery(() => ({ queryKey: ['models'], queryFn: admin.models.list }))
 const keysQuery = createQuery(() => ({ queryKey: ['api-keys'], queryFn: admin.apiKeys.list }))
+const projectsQuery = createQuery(() => ({ queryKey: ['projects'], queryFn: admin.projects.list }))
 const proxyQuery = createQuery(() => ({
   queryKey: ['proxy-base'],
   queryFn: proxyBase,
@@ -184,24 +185,31 @@ const codeModels = $derived(
   models.filter((model) => (codeIsImage ? model.purpose === 'image_generation' : model.purpose === 'inference')),
 )
 const apiKeys = $derived(keysQuery.data ?? [])
-const cliKeys = $derived(eligibleConnectKeys(apiKeys, models))
+const projects = $derived(projectsQuery.data ?? [])
+const projectsById = $derived(new Map(projects.map((project) => [project.id, project])))
+const cliKeys = $derived(eligibleConnectKeys(apiKeys, models, projects))
 const host = $derived(proxyQuery.data ?? window.location.origin)
-const resourcesPending = $derived(modelsQuery.isPending || keysQuery.isPending || proxyQuery.isPending)
-const resourceError = $derived(modelsQuery.error ?? keysQuery.error ?? proxyQuery.error)
+const resourcesPending = $derived(
+  modelsQuery.isPending || keysQuery.isPending || projectsQuery.isPending || proxyQuery.isPending,
+)
+const resourceError = $derived(modelsQuery.error ?? keysQuery.error ?? projectsQuery.error ?? proxyQuery.error)
 const blockingResourceError = $derived(
   (modelsQuery.data === undefined ? modelsQuery.error : null) ??
     (keysQuery.data === undefined ? keysQuery.error : null) ??
+    (projectsQuery.data === undefined ? projectsQuery.error : null) ??
     (proxyQuery.data === undefined ? proxyQuery.error : null),
 )
 const codeModel = $derived(codeModels.find((model) => model.id === codeModelId))
-const codeKeys = $derived(codeModel ? eligibleConnectKeys(apiKeys, [codeModel]) : [])
+const codeKeys = $derived(codeModel ? eligibleConnectKeys(apiKeys, [codeModel], projects) : [])
 const selectedCodeKey = $derived(
   codeKeys.find((key) => key.id === codeKeyId) ?? (codeKeys.length === 1 ? codeKeys[0] : undefined),
 )
 const selectedCliKey = $derived(
   cliKeys.find((key) => key.id === cliKeyId) ?? (cliKeys.length === 1 ? cliKeys[0] : undefined),
 )
-const cliModels = $derived(selectedCliKey ? models.filter((model) => apiKeyAllowsModel(selectedCliKey, model.id)) : [])
+const cliModels = $derived(
+  selectedCliKey ? models.filter((model) => apiKeyAllowsModel(selectedCliKey, model.id, projectsById)) : [],
+)
 const selectedTool = $derived(CLI_TOOLS.find((tool) => tool.id === cliToolId) ?? CLI_TOOLS[0])
 const needsWebSearchConfig = $derived(cliToolSupportsWebSearchNotice(cliToolId))
 const webSearchQuery = createQuery(() => ({
@@ -233,9 +241,7 @@ const connectClientInput = $derived.by((): ConnectClientApplyRequest | undefined
     host,
     apiKey: selectedCliKey.key,
     models: clientConfigModels,
-    transparentImageInputEnabled:
-      selectedCliKey.transparent_injection_enabled &&
-      selectedCliKey.transparent_injections.includes('media_understanding'),
+    transparentImageInputEnabled: selectedCliKey.transparent_injection_enabled,
   }
 })
 const connectPlanQuery = createQuery(() => ({
@@ -247,7 +253,6 @@ const connectPlanQuery = createQuery(() => ({
     clientConfigModels,
     claudeMappings,
     selectedCliKey?.transparent_injection_enabled,
-    selectedCliKey?.transparent_injections.includes('media_understanding'),
   ],
   queryFn: () => planConnectClient(connectClientInput!),
   enabled: connectClientInput !== undefined,
@@ -1033,22 +1038,11 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
 
                 {#if !hasConnectMcpSlot && selectedMcpKey}
                   <div class="mt-4">
-                    {#if selectedMcpKey.mcp_access_enabled}
-                      <StatusIndicator tone="healthy" label={m.connect_mcp_auth_ok()} />
-                    {:else}
-                      <Alert.Root variant="warning" role="status">
-                        <Alert.Title>{m.connect_mcp_auth_disabled_title()}</Alert.Title>
-                        <Alert.Description class="flex flex-col items-start gap-2">
-                          <p>{m.connect_mcp_auth_disabled_unified()}</p>
-                          <Button
-                            variant="outline"
-                            size="sm"
-                            href={resolve(`api-keys/${encodeURIComponent(selectedMcpKey.id)}`)}>
-                            {m.connect_mcp_edit_key_access()}
-                          </Button>
-                        </Alert.Description>
-                      </Alert.Root>
-                    {/if}
+                    <StatusIndicator
+                      tone="healthy"
+                      label={m.connect_mcp_project_scope({
+                        project: selectedMcpKey.project_name || selectedMcpKey.project_id,
+                      })} />
                   </div>
                 {/if}
               </section>

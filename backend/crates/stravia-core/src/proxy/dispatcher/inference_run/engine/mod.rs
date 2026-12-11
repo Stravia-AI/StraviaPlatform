@@ -667,12 +667,16 @@ fn prepare_orchestration<'a>(
             }
         };
         let api_key_name = authenticated_principal.api_key_name;
+        let project_id = authenticated_principal.project_id;
+        let project_name = authenticated_principal.project_name;
         let principal = authenticated_principal.principal;
         ingress_observer.set_authenticated_source(principal.api_key_id(), &api_key_name);
+        ingress_observer.set_authenticated_project(&project_id, &project_name);
         let execution_policy = match gw
             .policy_resolver
             .resolve(&crate::policy::PolicyRequestContext::inference(
                 principal.api_key_id(),
+                &project_id,
                 &request.model,
             ))
             .await
@@ -704,6 +708,8 @@ fn prepare_orchestration<'a>(
         let rpm_limit = execution_policy.tighten_rpm_limit(authenticated_principal.rpm_limit);
         let spend_limit_nanos =
             execution_policy.tighten_spend_limit(authenticated_principal.spend_limit_nanos);
+        let project_rpm_limit = authenticated_principal.project_rpm_limit;
+        let project_spend_limit_nanos = authenticated_principal.project_spend_limit_nanos;
         let compact = compaction::standalone_compaction_requested(&request);
         let warmup = ingress == stravia_runtime_contract::protocol::ids::OPEN_RESPONSES_2026_04_24
             && request.parameters.generate == Some(false);
@@ -722,23 +728,38 @@ fn prepare_orchestration<'a>(
         // Spend admission runs before attachment ingestion & RPM so a rejected root
         // request never downloads external attachments or consumes an RPM window.
         if let Err(error) = gw
-            .check_api_key_spend_limit(principal.api_key_id(), spend_limit_nanos)
+            .check_dual_spend_limits(
+                &project_id,
+                project_spend_limit_nanos,
+                principal.api_key_id(),
+                spend_limit_nanos,
+            )
             .await
         {
+            let code = match &error {
+                GatewayError::ProjectSpendLimitReached => "project_spend_limit",
+                _ => "spend_limit",
+            };
             let response = inference_access_error_response(error);
             return OrchestrationPreparation::Finished(reject_before_admission(
                 &mut Some(ingress_observer),
                 "admission",
-                "spend_limit",
+                code,
                 response,
             ));
         }
-        if let Err(error) = gw.principal_admission.acquire(&principal, rpm_limit) {
+        if let Err(error) =
+            gw.acquire_dual_rpm(&project_id, project_rpm_limit, &principal, rpm_limit)
+        {
+            let code = match &error {
+                GatewayError::ProjectRpmExceeded { .. } => "project_rpm_limit",
+                _ => "rpm_limit",
+            };
             let response = inference_access_error_response(error);
             return OrchestrationPreparation::Finished(reject_before_admission(
                 &mut Some(ingress_observer),
                 "admission",
-                "rpm_limit",
+                code,
                 response,
             ));
         }
@@ -1180,6 +1201,10 @@ fn prepare_orchestration<'a>(
             .await
             .ok()
             .map(Into::into);
+        let project_id = gw
+            .effective_project_config()
+            .resolve_project_id_for_principal(&principal)
+            .await;
         let session_context = stravia_runtime_contract::hook::SessionContext {
             tools_fixed: false,
             request_id: ctx.request_id.clone(),
@@ -1191,6 +1216,7 @@ fn prepare_orchestration<'a>(
             transport: stravia_runtime_contract::hook::TransportKind::Http,
             inherited_media_turns,
             principal,
+            project_id,
             transparent_injections,
             cancellation: ctx.cancellation.clone(),
             response_id: generation.write.as_ref().map(|write| write.id().to_owned()),

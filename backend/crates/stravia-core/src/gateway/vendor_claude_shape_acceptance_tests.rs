@@ -222,18 +222,12 @@ async fn claude_inference_uses_genuine_tls_shape_and_ordered_http1() -> anyhow::
         .await?;
     let key = gateway
         .admin()
-        .create_api_key(crate::db::models::CreateApiKey {
-            key: None,
-            name: "Claude acceptance".into(),
-            rpm_limit: None,
-            expires_at: None,
-            mcp_access_enabled: true,
-            transparent_injection_enabled: false,
-            transparent_injections: Default::default(),
-            allow_all_models: None,
-            model_ids: vec![route.id.into()],
-            spend_limit: None,
-        })
+        .create_api_key(crate::db::models::CreateApiKey { project_id: None,
+        key: None,
+        name: "Claude acceptance".into(),
+        rpm_limit: None,
+        expires_at: None,
+        transparent_injection_enabled: false, spend_limit: None, })
         .await?;
     let response = tokio::time::timeout(
         Duration::from_secs(30),

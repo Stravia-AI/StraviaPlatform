@@ -176,7 +176,7 @@ async fn generate_speech_parsed(
     cancellation: CancellationToken,
     deadline: Instant,
 ) -> Result<Value, GenerationError> {
-    let route = config::validated_speech_route(gateway).await?;
+    let route = config::validated_speech_route_for_principal(gateway, &principal).await?;
     let download_settings = crate::media::ingest::settings(gateway)
         .await
         .map_err(|error| {
@@ -203,7 +203,8 @@ async fn generate_speech_parsed(
             model_display_name: route.display_name.clone(),
             client_request: observation_request.clone(),
         }
-    });
+    })
+    .await;
     let observer = scope.observer();
     let speech_request = crate::audio_speech::SpeechArtifactRequest {
         text: input.text,
@@ -313,7 +314,7 @@ async fn generate_image_parsed(
     deadline: Instant,
 ) -> Result<Value, GenerationError> {
     let references = input.reference_images.unwrap_or_default();
-    let route = config::validated_image_route(gateway).await?;
+    let route = config::validated_image_route_for_principal(gateway, &principal).await?;
     let download_settings = crate::media::ingest::settings(gateway)
         .await
         .map_err(|error| {
@@ -340,7 +341,8 @@ async fn generate_image_parsed(
             model_display_name: route.display_name.clone(),
             client_request: observation_request.clone(),
         }
-    });
+    })
+    .await;
     let observer = scope.observer();
     let result = scope
         .run(

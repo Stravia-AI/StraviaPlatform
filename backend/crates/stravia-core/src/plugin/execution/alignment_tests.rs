@@ -940,15 +940,12 @@ async fn run(input: Input, details: &mut ReportDetails) -> Result<usize, &'stati
                 let key = gateway
                     .admin()
                     .create_api_key(crate::db::models::CreateApiKey {
+                        project_id: None,
                         key: None,
                         name: "alignment".into(),
                         rpm_limit: None,
                         expires_at: None,
-                        mcp_access_enabled: false,
                         transparent_injection_enabled: false,
-                        transparent_injections: Default::default(),
-                        allow_all_models: None,
-                        model_ids: Vec::new(),
                         spend_limit: None,
                     })
                     .await?;
@@ -1039,13 +1036,10 @@ async fn run(input: Input, details: &mut ReportDetails) -> Result<usize, &'stati
                     .create_api_key(crate::db::models::CreateApiKey {
                         key: None,
                         name: "alignment-capability".into(),
+                        project_id: None,
                         rpm_limit: None,
                         expires_at: None,
-                        mcp_access_enabled: false,
                         transparent_injection_enabled: false,
-                        transparent_injections: Default::default(),
-                        allow_all_models: None,
-                        model_ids: Vec::new(),
                         spend_limit: None,
                     })
                     .await?;

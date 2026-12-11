@@ -6,19 +6,20 @@ use sqlx::{Pool, Postgres, postgres::PgPoolOptions};
 use std::time::Duration;
 
 use crate::db::models::{
-    ApiKey, ApiKeyStats, ApiKeyWithBindings, CreateApiKey, CreateProviderRecord,
+    ApiKey, ApiKeyStats, ApiKeyWithBindings, CreateApiKey, CreateProviderRecord, ProjectStats,
     DEFAULT_FIRST_TOKEN_TIMEOUT_MS, DEFAULT_TARGET_COOLDOWN_MS, DEFAULT_TARGET_PRIORITY,
     DEFAULT_TARGET_RETRY_BUDGET, ModelStats, OAuthCredential, Provider, ProviderCredentialVersion,
     ProviderStats, PutRoute, RouteConfig, StatsOverview, StatsSeries, TargetConfig,
-    TransparentInjectionSet, UpdateApiKey, UpdateProvider, UpsertOAuthCredential, WorkerStats,
+    UpdateApiKey, UpdateProvider, UpsertOAuthCredential, WorkerStats,
     is_valid_provider_auth_mode,
 };
 use crate::plugin::PluginStore;
 use crate::storage::sql::config::SqlBackendConfig;
 use crate::storage::traits::{
     AdminIdentityStore, ApiKeyAccessRecord, ApiKeyStore, AuthAccessStore, OAuthCredentialStore,
-    ProviderConnectionCheckWrite, ProviderModelStore, ProviderStore, RouteStore, SettingsStore,
-    Storage, StorageBackend, StorageBootstrap, StorageHealth, UsageStatsStore, WebProviderStore,
+    ProjectAccessRecord, ProjectStore, ProviderConnectionCheckWrite, ProviderModelStore,
+    ProviderStore, RouteStore, SettingsStore, Storage, StorageBackend, StorageBootstrap,
+    StorageHealth, UsageStatsStore, WebProviderStore,
 };
 mod admin_identity;
 pub(crate) mod prompt_admissions;
@@ -85,6 +86,7 @@ pub struct PostgresStorage {
     web_provider_store: Arc<PostgresWebProviderStore>,
     model_store: Arc<PostgresRouteStore>,
     settings_store: Arc<PostgresSettingsStore>,
+    project_store: Arc<PostgresProjectStore>,
     api_key_store: Arc<PostgresApiKeyStore>,
     auth_store: Arc<PostgresAuthAccessStore>,
     admin_identity_store: Arc<PostgresAdminIdentityStore>,
@@ -108,6 +110,7 @@ impl PostgresStorage {
         let web_provider_store = Arc::new(PostgresWebProviderStore { pool: pool.clone() });
         let model_store = Arc::new(PostgresRouteStore { pool: pool.clone() });
         let settings_store = Arc::new(PostgresSettingsStore { pool: pool.clone() });
+        let project_store = Arc::new(PostgresProjectStore { pool: pool.clone() });
         let api_key_store = Arc::new(PostgresApiKeyStore { pool: pool.clone() });
         let auth_store = Arc::new(PostgresAuthAccessStore { pool: pool.clone() });
         let admin_identity_store = Arc::new(PostgresAdminIdentityStore { pool: pool.clone() });
@@ -126,6 +129,7 @@ impl PostgresStorage {
             web_provider_store,
             model_store,
             settings_store,
+            project_store,
             api_key_store,
             auth_store,
             admin_identity_store,
@@ -182,6 +186,10 @@ impl Storage for PostgresStorage {
         self
     }
 
+    fn projects(&self) -> Option<&dyn ProjectStore> {
+        Some(self.project_store.as_ref())
+    }
+
     fn api_keys(&self) -> Option<&dyn ApiKeyStore> {
         Some(self.api_key_store.as_ref())
     }
@@ -211,6 +219,7 @@ mod api_keys;
 mod bootstrap;
 mod money;
 mod oauth;
+mod projects;
 mod providers;
 mod routes;
 mod settings;
@@ -221,6 +230,7 @@ use admin_identity::*;
 use api_keys::*;
 use bootstrap::*;
 use oauth::*;
+use projects::*;
 use providers::*;
 use routes::*;
 use settings::*;

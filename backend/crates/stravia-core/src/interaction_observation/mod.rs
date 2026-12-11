@@ -829,6 +829,8 @@ pub(super) struct RequestMetadata {
     model: Option<String>,
     api_key_id: Option<String>,
     api_key_name: Option<String>,
+    project_id: Option<String>,
+    project_name: Option<String>,
 }
 
 pub(crate) struct IngressObserver {
@@ -886,6 +888,11 @@ impl IngressObserver {
     pub(crate) fn set_authenticated_source(&mut self, key_id: &str, key_name: &str) {
         self.metadata.api_key_id = Some(key_id.to_owned());
         self.metadata.api_key_name = Some(key_name.to_owned());
+    }
+
+    pub(crate) fn set_authenticated_project(&mut self, project_id: &str, project_name: &str) {
+        self.metadata.project_id = Some(project_id.to_owned());
+        self.metadata.project_name = Some(project_name.to_owned());
     }
 
     pub(crate) fn set_unknown_field_paths(&mut self, paths: Vec<String>) {

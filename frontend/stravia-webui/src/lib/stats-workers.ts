@@ -2,18 +2,20 @@ import type { RowSelectionState } from '@tanstack/svelte-table'
 import type { StatsFilter, WorkerStats } from '#lib/types/stats.js'
 import type { WorkerSummaryView } from '#lib/types/worker.js'
 
-export type StatsSelectionDimension = 'providers' | 'apiKeys' | 'workers'
+export type StatsSelectionDimension = 'providers' | 'apiKeys' | 'workers' | 'projects'
 
 export interface StatsSelectionState {
   providers: RowSelectionState
   apiKeys: RowSelectionState
   workers: RowSelectionState
+  projects: RowSelectionState
 }
 
 export interface AvailableStatsSelectionIds {
   providerIds?: readonly string[]
   apiKeyIds?: readonly string[]
   workerIds?: readonly string[]
+  projectIds?: readonly string[]
 }
 
 /** 零 Worker 纯云端不变量：仅当已注册至少一个节点或当前时间窗有节点流量时展示 Workers 统计表。 */
@@ -22,10 +24,10 @@ export function shouldShowWorkersStatsSection(registeredWorkersCount: number, wo
 }
 
 export function clearStatsSelection(): StatsSelectionState {
-  return { providers: {}, apiKeys: {}, workers: {} }
+  return { providers: {}, apiKeys: {}, workers: {}, projects: {} }
 }
 
-/** 单行点选切换；选中某个维度的行时清空另外两个互斥维度。 */
+/** 单行点选切换；选中某个维度的行时清空另外几个互斥维度。 */
 export function toggleStatsSelection(
   state: StatsSelectionState,
   dimension: StatsSelectionDimension,
@@ -38,7 +40,7 @@ export function toggleStatsSelection(
   return applyStatsSelectionChange(state, dimension, nextDimension)
 }
 
-/** 表格整批选择变更；非空时清空另外两个互斥维度。 */
+/** 表格整批选择变更；非空时清空另外几个互斥维度。 */
 export function applyStatsSelectionChange(
   state: StatsSelectionState,
   dimension: StatsSelectionDimension,
@@ -51,6 +53,7 @@ export function applyStatsSelectionChange(
     providers: dimension === 'providers' ? next : {},
     apiKeys: dimension === 'apiKeys' ? next : {},
     workers: dimension === 'workers' ? next : {},
+    projects: dimension === 'projects' ? next : {},
   }
 }
 
@@ -73,6 +76,8 @@ export function deriveStatsFilter(
   if (providerIds.length > 0) return { provider_ids: providerIds }
   const workerIds = selectedIds(state.workers, available.workerIds)
   if (workerIds.length > 0) return { worker_ids: workerIds }
+  const projectIds = selectedIds(state.projects, available.projectIds)
+  if (projectIds.length > 0) return { project_ids: projectIds }
   const apiKeyIds = selectedIds(state.apiKeys, available.apiKeyIds)
   return apiKeyIds.length > 0 ? { api_key_ids: apiKeyIds } : undefined
 }

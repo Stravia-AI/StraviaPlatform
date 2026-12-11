@@ -555,7 +555,7 @@ function selectMatch(match: CredentialMatch): void {
 <div class={['route-page', { 'table-workspace': tab !== 'test' }]}>
   <PageHeader
     title={m.reversible_redaction_title()}
-    description={m.credential_protection_scope_brief()}
+    description={m.reversible_redaction_global_banner()}
     actions={pageActions}>
     {#snippet meta()}
       <div class="flex items-center gap-2">

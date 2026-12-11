@@ -97,9 +97,14 @@
 
 ## 2. 主体、访问控制与流量准入
 
+### 项目与默认项目（Project / Default Project）
+- **项目（Project）**：一组 API Key 共享的配置、模型路由范围、总配额（启停、有效期、总 RPM 上限、总消费上限）与高级能力覆写容器。每把 API Key 严格归属一个项目（N:1），可在后续改绑至其他已存在项目；改绑后历史统计与已累加的项目消费留在原项目，新请求起按新项目生效。删除非默认项目时，若其下仍有 API Key 或扩展生命周期钩子返回阻塞项则拒绝删除。
+- **默认项目（Default Project）**：实例迁移后始终存在且唯一（`is_default = true`）的受保护项目。默认项目不可删除，但允许修改名称、描述与配置；创建 API Key 时未指定项目则自动归入默认项目。
+- **避免混用**：租户（Tenant）、组织（Organization）、RBAC 角色、数据隔离边界（由 Principal 承担）。
+
 ### 主体（Principal）
-由有效 Stravia API Key 建立的认证客户端身份，是生成链、轮次链、文件资产、脱敏映射与请求频率限额的隔离边界。Stravia 不存在匿名主体，也不用网络连接或 Session 代替主体身份。
-- **避免混用**：匿名主体（Anonymous Principal）、Client Session。
+由有效 Stravia API Key 建立的认证客户端身份，是生成链、轮次链、文件资产、历史回看与脱敏映射的严格数据隔离边界，也是单 Key 请求频率与消费上限的计量主体。即使多把 API Key 归属同一项目、共享项目配置与路由范围，不同 Principal 之间的对话数据与凭据映射依然严格隔离。Stravia 不存在匿名主体，也不用网络连接或 Session 代替主体身份。
+- **避免混用**：项目（Project）、匿名主体（Anonymous Principal）、Client Session。
 
 ### 根请求与 API Key 入口限流（RootRequest / API Key Root RPM）
 - **根请求（RootRequest）**：一次已准入的客户端请求所共享的执行上下文，贯穿其内部的隐藏模型轮次、平台工具调用与后台执行；独立的客户端续接构成新的根请求。
@@ -310,41 +315,41 @@
 - **上传授权（Artifact Upload Grant）**：允许向指定 Principal 上传文件的临时受限凭据，不授予模型调用、读取或管理权限。
 - **避免混用**：把资产引用当成公开 URL 或下载凭据；把上传授权当成 Stravia API Key。
 
-### 高级能力、平台能力门禁与透明注入
-- **高级能力（Advanced Capability）**：面向用户提供、受平台总开关控制的能力，包括联网搜索（含网页读取）、多模态理解、媒体生成等。
-- **平台能力门禁（Platform Capability Gate）**：实例级能力总开关。关闭时任何 API Key 都不能通过显式调用、MCP 或透明注入使用该能力。
-- **透明注入（Transparent Injection）**：客户端未显式声明工具时，平台按 API Key 的已选集合自动注入工具的偏好设置（不是高级能力授权，也不限制显式调用或 MCP；唯独历史回看由 Key 侧配置决定在推理请求中的可用性）。总开关关闭期间，已选择的注入项保留但不生效，重新打开后恢复。商业版扩展可通过 `DynamicPlatformToolLoader` 扩展外部工具透明注入。
-- **避免混用**：把透明注入开关当成 API Key 的能力权限开关。
+### 高级能力、全局默认配置与项目覆写、透明注入
+- **高级能力（Advanced Capability）**：面向用户提供、支持全局默认与项目级覆写的能力，包括联网搜索（含网页读取）、多模态理解（图片/音频）、媒体生成（图片/语音）、历史回看与可逆脱敏。
+- **全局默认配置与项目覆写（Global Default & Project Override）**：实例级配置作为默认模板（`inherit`），各 Project 可按能力维度独立声明覆写（`override`）——即使全局默认关闭，也可以在单个 Project 内独立启用并绑定路由；反之亦可在单个 Project 内独立关闭。
+- **透明注入（Transparent Injection）**：API Key 仅保留布尔总开关 `transparent_injection_enabled`。开启时，若客户端未显式声明工具，平台自动注入所属 Project 当前有效启用的内置能力工具；关闭时仍可通过客户端显式工具声明或 MCP 使用项目有效能力。宿主扩展可通过 `DynamicPlatformToolLoader` 扩展外部工具透明注入。
+- **避免混用**：把透明注入总开关当成 API Key 的能力权限开关。
 
 ### 联网搜索、网页读取与外部 Web Provider
 - **联网搜索（Web Search）**：将查询转为带来源校验的 **搜索报告（Search Report）** 的能力，提交不可变的 **搜索轮次（Search Turn）**，每个经核验的引用条目为 **搜索来源（Search Source）**（`stravia://turns/<id>/sources/<ordinal>`）。
 - **搜索后端（Search Backend）**：由具备完整搜索能力的供应商插件路由（**External Route**，用途为 `web_search`）单次执行，不支持续接。
-- **网页读取（Web Fetch）**：外层模型经 `StraviaRead` 读取指定公网 URL 并提取正文（**Fetched Page**）的能力，与联网搜索共用平台门禁与透明注入项。全版本 Platform 均内置轻量 HTTP 抓取与 Markdown 正文提取（遵守联网搜索独立抓取代理配置）；商业版（EE）可在此基础上通过 `WebProviderFactory` 叠加 `StraviaIris` 动态渲染补强与域名级强制规则（支持匿名临时上下文与受控已登录命名 Profile）。
-- **Web Access 与 Web Provider**：管理员配置的内部联网来源层，由宿主通过扩展缝（`WebProviderFactory`）注入实现；开源核心默认不内置本地搜索/浏览器适配器，外部搜索路由通过供应商插件使用。
+- **网页读取（Web Fetch）**：外层模型经 `StraviaRead` 读取指定公网 URL 并提取正文（**Fetched Page**）的能力，与联网搜索共用项目有效配置与透明注入开关。平台内置轻量 HTTP 抓取与 Markdown 正文提取（遵守联网搜索独立抓取代理配置）；宿主可通过扩展缝（`WebProviderFactory`）叠加动态渲染与域名级抓取规则。
+- **Web Access 与 Web Provider**：管理员配置的内部联网来源层，由宿主通过扩展缝（`WebProviderFactory`）注入实现；核心默认不内置本地搜索/浏览器适配器，外部搜索路由通过供应商插件使用。
 - **避免混用**：把普通网页读取当成完整研究搜索；把底层 Web Provider 当成模型路由 Target。
 
 ### 多模态理解与媒体生成（Media Understanding / Media Generation）
-- **多模态理解（Media Understanding）**：针对图片（JPEG/PNG/WebP）、Office 文档或音频回答开放问题的能力，返回带引用校验的 **多模态报告（Media Report）**，提交不可变的 **理解轮次（Media Understanding Turn）**；为源资产生成并复用的规范化图、文档提取清单或转写文本称为 **媒体派生物（Media Derivative / Transcript Derivative）**。音频理解支持「原生多模态音频推理（`native_inference`）」与「语音转写桥接（`stt_bridge`，经 `audio_transcription` Route 产出不可变转写派生物再交文本推理）」双模式。
-- **媒体生成（Media Generation）**：按提示词及可选参考素材生成新媒体 Artifact 的能力，按子类型（图片 `image`、语音 `speech`）独立启停并分别绑定对应用途的 Route（`image_generation` / `audio_speech`），统一经公开工具 `StraviaGenerate` 暴露，API Key 共用 `media_generation` 透明注入项并按已启用子类型动态裁剪工具声明。解除绑定前不得修改关联路由用途。
+- **多模态理解（Media Understanding）**：针对图片（JPEG/PNG/WebP）、Office 文档或音频回答开放问题的能力，返回带引用校验的 **多模态报告（Media Report）**，提交不可变的 **理解轮次（Media Understanding Turn）**；为源资产生成并复用的规范化图、文档提取清单或转写文本称为 **媒体派生物（Media Derivative / Transcript Derivative）**。音频理解支持「原生多模态音频推理（`native_inference`）」与「语音转写桥接（`stt_bridge`，经 `audio_transcription` Route 产出不可变转写派生物再交文本推理）」双模式。图片与音频均支持全局默认与 Project 级独立覆写。
+- **媒体生成（Media Generation）**：按提示词及可选参考素材生成新媒体 Artifact 的能力，按子类型（图片 `image`、语音 `speech`）独立启停并分别绑定对应用途的 Route（`image_generation` / `audio_speech`），均支持全局默认与 Project 级独立覆写，统一经公开工具 `StraviaGenerate` 暴露并按所属 Project 已启用子类型动态裁剪工具声明。解除绑定前不得修改关联路由用途。
 - **避免混用**：把多模态理解局限称为 OCR；把媒体生成与多模态理解混淆；把媒体生成路由绑定混同于 Route 内的 Target 绑定。
 
 ### 历史回看与交互转录（History Recall / Interaction Transcript）
-- **历史回看（History Recall）**：允许开启该透明注入项的 API Key 通过 `StraviaRead` 的 `stravia://history/` 路径，只读浏览、读取与检索同一 Principal 在保留期内的交互链路。默认关闭，绝不经 MCP 提供；共用同一 Key 的人可见彼此对话。
+- **历史回看（History Recall）**：由全局默认配置与 Project 覆写共同决定有效开关，允许所属 Project 启用该能力且开启透明注入（或显式调用）的 API Key 通过 `StraviaRead` 的 `stravia://history/` 路径，只读浏览、读取与检索同一 Principal 在保留期内的交互链路。默认关闭，绝不经 MCP 提供；共用同一 Key 的人可见彼此对话。
 - **交互转录（Interaction Transcript）**：单次交互在历史回看中按观测事件渲染的只追加只读文本文件，已完成交互的行号稳定，用于检索结果定位；它不是调试抓包，也不用于重建模型上下文。
 - **避免混用**：Session 存储、长期记忆（Memory）、控制台对话的浏览器本地历史、调试包。
 
-### 内置 MCP 与商业版集中式 MCP 管控边界（Built-in MCP / Commercial MCP Hub）
-- **内置 MCP（Built-in MCP，社区版 CE）**：社区版仅通过统一 `/mcp` 端点暴露平台内置工具（如 `StraviaRead`、`StraviaGenerate`、联网搜索等），按 API Key 的 `mcp_access_enabled` 总开关控制可见性；不提供外部 MCP 接入、HTTP 转 MCP 桥接、分组编排或细粒度作用域子路径（`/mcp/category/*`、`/mcp/server/*`、`/mcp/group/*` 返回 404）。
-- **集中式 MCP 管控与 HTTP 转 MCP 桥接（商业版 `StraviaPlatformEE` Pro / Enterprise）**：通过社区版暴露的 `McpCatalogProvider`、`DynamicPlatformToolLoader`、`GatewayExtensionFactory`、`HttpAppExtensions` 与 WebUI 扩展点在商业版仓库中实现并受离线 License capability（`mcp_external`、`mcp_http_bridge`）门禁控制，提供外部 MCP（Streamable HTTP）接入与透明注入、HTTP 转 MCP 桥接（含 Artifact 附件上传与纯文本绑定）、自定义分组、多作用域 `/mcp*` 入口及独立的 API Key MCP 策略表。
-- **避免混用**：MCP Provider、插件、Agent Definition、Route、Webhook、模型绑定、Platform Capability Gate。
+### 内置 MCP 与扩展目录边界（Built-in MCP / Catalog Extension）
+- **内置 MCP（Built-in MCP）**：默认通过统一 `/mcp` 端点暴露平台内置工具（如 `StraviaRead`、`StraviaGenerate`、内置 Agent 工具等），可见性由 API Key 有效性、所属 Project 状态及有效能力配置共同决定；未注册的子路径返回 404。
+- **MCP 目录扩展缝（`McpCatalogProvider`）**：核心通过 `McpCatalogProvider`、`DynamicPlatformToolLoader`、`GatewayExtensionFactory`、`HttpAppExtensions` 与前端扩展槽暴露编排边界，允许宿主注入自定义作用域路由、外部工具目录与访问策略。
+- **避免混用**：MCP Provider、插件、Agent Definition、Route、Webhook、模型绑定、全局默认配置。
 
 ---
 
 ## 7. 凭据保护（可逆脱敏）
 
-### 可逆脱敏与总开关（Reversible Redaction / Master Toggle）
+### 可逆脱敏与项目覆写（Reversible Redaction / Project Override）
 - **可逆脱敏**：在发往模型的 **受保护模型文本**（系统指令、消息、历史及工具入/出参，不含图片或二进制附件）中，通过本地内置规则与自定义规则识别凭据类秘密并替换为占位符，在模型返回的回答与工具调用参数中再还原为真值。仅限规则可识别的凭据，不覆盖通用个人隐私或业务机密；检测或存储异常时直接失败（fail-closed），绝不静默泄露明文。
-- **可逆脱敏总开关**：实例级开关，默认关闭；开启后对全部有效 API Key 生效，无 Key 级豁免。关闭后不再新建脱敏映射，但已有未过期占位符仍继续还原。
+- **全局默认策略与项目覆写**：全局可逆脱敏策略默认关闭；各 Project 可选择继承全局默认（`inherit`）或独立覆写（`override`）启停状态、内置规则禁用列表及全局自定义规则开关，并可维护仅对本 Project 生效的私有自定义规则。关闭后不再新建脱敏映射，但已有未过期占位符仍继续还原。
 - **避免混用**：日志脱敏、永久脱敏、加密、通用敏感信息识别。
 
 ### 可逆脱敏映射与凭据标记（Redaction Mapping / Redaction Marker）

@@ -10,6 +10,12 @@ pub const WEB_SEARCH_CONFIG_KEY: &str = "web_search_config";
 #[async_trait]
 pub trait WebSearchConfigStore: Send + Sync {
     async fn load(&self) -> Result<WebSearchConfig, WebSearchError>;
+    async fn load_for_principal(
+        &self,
+        _principal: &stravia_runtime_contract::Principal,
+    ) -> Result<WebSearchConfig, WebSearchError> {
+        self.load().await
+    }
 }
 
 #[derive(Clone)]

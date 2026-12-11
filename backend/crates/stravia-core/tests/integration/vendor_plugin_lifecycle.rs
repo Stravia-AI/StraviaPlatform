@@ -331,18 +331,23 @@ async fn connection(
 }
 
 async fn api_key(gateway: &Gateway, routes: &[&str]) -> anyhow::Result<String> {
+    let project = gateway
+        .admin()
+        .create_project(stravia_core::db::models::CreateProject {
+            name: "Lifecycle fixture project".into(),
+            model_ids: routes.iter().map(|route| (*route).into()).collect(),
+            ..Default::default()
+        })
+        .await?;
     Ok(gateway
         .admin()
         .create_api_key(CreateApiKey {
             key: None,
             name: "Lifecycle fixture key".into(),
+            project_id: Some(project.id),
             rpm_limit: None,
             expires_at: None,
-            mcp_access_enabled: false,
             transparent_injection_enabled: false,
-            transparent_injections: Default::default(),
-            allow_all_models: None,
-            model_ids: routes.iter().map(|route| (*route).into()).collect(),
             spend_limit: None,
         })
         .await?

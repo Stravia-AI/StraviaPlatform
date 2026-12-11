@@ -119,7 +119,25 @@ impl SearchAdmin {
                 "Web Search configuration is unavailable",
             )
         })?;
-        if config.backend != current.backend
+        self.validate_web_search_override(&config, current.backend.as_ref())
+            .await?;
+        config.revision = current.revision.saturating_add(1);
+        config.updated_at = chrono::Utc::now().to_rfc3339();
+        store.save(&config).await.map_err(|_| {
+            WebSearchConfigError::new(
+                "WEB_SEARCH_CONFIG_UNAVAILABLE",
+                "Web Search configuration could not be saved",
+            )
+        })?;
+        Ok(config)
+    }
+
+    pub async fn validate_web_search_override(
+        &self,
+        config: &WebSearchConfig,
+        previous_backend: Option<&WebSearchBackendDraft>,
+    ) -> Result<(), WebSearchConfigError> {
+        if config.backend.as_ref() != previous_backend
             && let Some(WebSearchBackendDraft::External { route_id: Some(id) }) =
                 config.backend.as_ref()
         {
@@ -140,17 +158,9 @@ impl SearchAdmin {
             }
         }
         if config.enabled {
-            self.validate_enabled_web_search(&config).await?;
+            self.validate_enabled_web_search(config).await?;
         }
-        config.revision = current.revision.saturating_add(1);
-        config.updated_at = chrono::Utc::now().to_rfc3339();
-        store.save(&config).await.map_err(|_| {
-            WebSearchConfigError::new(
-                "WEB_SEARCH_CONFIG_UNAVAILABLE",
-                "Web Search configuration could not be saved",
-            )
-        })?;
-        Ok(config)
+        Ok(())
     }
 
     async fn validate_enabled_web_search(

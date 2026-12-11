@@ -35,6 +35,8 @@ pub mod platform_llm;
 pub mod plugin;
 pub mod policy;
 pub mod pricing;
+pub mod project;
+pub mod project_features;
 pub mod protocol;
 pub mod provider_catalog;
 pub mod provider_models;
@@ -60,6 +62,15 @@ pub(crate) mod web_search;
 pub mod worker;
 
 pub use error::{ResourceBlocker, ResourceInUseError};
+pub use project::{NoopProjectLifecycleHook, ProjectLifecycleHook};
+pub use project_features::{
+    AudioUnderstandingOverride, EffectiveHistoryRecallView, EffectiveProjectConfig,
+    EffectiveProjectConfigResolver, EffectiveProjectConfigView, EffectiveReversibleRedactionConfig,
+    EffectiveReversibleRedactionView, FeatureOverride, FeatureOverrideMode, HistoryRecallConfig,
+    HistoryRecallProjectOverride, ImageUnderstandingOverride, MediaGenerationOverrides,
+    MediaUnderstandingOverrides, ProjectFeatureOverrides, ReversibleRedactionProjectOverride,
+    WebSearchOverride,
+};
 pub use gateway::{
     Gateway, GatewayBuilder, GatewayExtensionFactory, GatewayExtensions, PreparedGateway,
     RuntimeStorageKind,

@@ -989,8 +989,10 @@ impl ObservationStore {
                     .as_deref()
                     .or(admission.generation_root_id)
                     .unwrap_or(admission.interaction_id);
-                sqlx::query("INSERT OR IGNORE INTO interaction_observations (id,principal,api_key_id,api_key_name,generation_root_id,parent_interaction_id,root_id,root_run_id,first_route_id,first_model_display_name,status,started_at,last_active_at,last_event_sequence) VALUES (?,?,?,?,?,?,?,?,?,?,'running',?,?,?)")
+                sqlx::query("INSERT OR IGNORE INTO interaction_observations (id,principal,api_key_id,api_key_name,project_id,project_name,generation_root_id,parent_interaction_id,root_id,root_run_id,first_route_id,first_model_display_name,status,started_at,last_active_at,last_event_sequence) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'running',?,?,?)")
                     .bind(admission.interaction_id).bind(&admission.start.principal).bind(&admission.start.api_key_id).bind(&admission.start.api_key_name)
+                    .bind(admission.metadata.and_then(|m| m.project_id.as_deref()))
+                    .bind(admission.metadata.and_then(|m| m.project_name.as_deref()))
                     .bind(admission.generation_root_id).bind(admission.parent_interaction_id)
                     .bind(root_id).bind(&admission.start.id)
                     .bind(&admission.start.route_id).bind(&admission.start.model_display_name).bind(admission.now).bind(admission.now).bind(sequence).execute(&mut *tx).await?;
@@ -1091,8 +1093,10 @@ impl ObservationStore {
                     .as_deref()
                     .or(admission.generation_root_id)
                     .unwrap_or(admission.interaction_id);
-                sqlx::query("INSERT INTO interaction_observations (id,principal,api_key_id,api_key_name,generation_root_id,parent_interaction_id,root_id,root_run_id,first_route_id,first_model_display_name,status,started_at,last_active_at,last_event_sequence) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'running',$11,$12,$13) ON CONFLICT (id) DO NOTHING")
+                sqlx::query("INSERT INTO interaction_observations (id,principal,api_key_id,api_key_name,project_id,project_name,generation_root_id,parent_interaction_id,root_id,root_run_id,first_route_id,first_model_display_name,status,started_at,last_active_at,last_event_sequence) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'running',$13,$14,$15) ON CONFLICT (id) DO NOTHING")
                     .bind(admission.interaction_id).bind(&admission.start.principal).bind(&admission.start.api_key_id).bind(&admission.start.api_key_name)
+                    .bind(admission.metadata.and_then(|m| m.project_id.as_deref()))
+                    .bind(admission.metadata.and_then(|m| m.project_name.as_deref()))
                     .bind(admission.generation_root_id).bind(admission.parent_interaction_id)
                     .bind(root_id).bind(&admission.start.id)
                     .bind(&admission.start.route_id).bind(&admission.start.model_display_name).bind(admission.now).bind(admission.now).bind(sequence).execute(&mut *tx).await?;
@@ -2670,7 +2674,7 @@ impl ObservationStore {
         match self {
             Self::Sqlite(pool, _) => sqlite_write!(pool, |tx| {
                 let seq = next_sqlite(&mut tx).await?;
-                sqlx::query("INSERT INTO rejected_request_observations (id,occurred_at,method,path,ingress_protocol,stage,code,status_code,debug_enabled,last_event_sequence,started_at,duration_ms,failure_json,request_model,api_key_id,api_key_name) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+                sqlx::query("INSERT INTO rejected_request_observations (id,occurred_at,method,path,ingress_protocol,stage,code,status_code,debug_enabled,last_event_sequence,started_at,duration_ms,failure_json,request_model,api_key_id,api_key_name,project_id,project_name) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
                     .bind(&ingress.id)
                     .bind(now)
                     .bind(&ingress.method)
@@ -2687,6 +2691,8 @@ impl ObservationStore {
                     .bind(&metadata.model)
                     .bind(&metadata.api_key_id)
                     .bind(&metadata.api_key_name)
+                    .bind(&metadata.project_id)
+                    .bind(&metadata.project_name)
                     .execute(&mut *tx).await?;
                 insert_event_sqlite(
                     &mut tx,
@@ -2716,9 +2722,9 @@ impl ObservationStore {
                 let seq: i64 = sqlx::query_scalar("SELECT nextval('observation_event_sequence')")
                     .fetch_one(&mut *tx)
                     .await?;
-                sqlx::query("INSERT INTO rejected_request_observations (id,occurred_at,method,path,ingress_protocol,stage,code,status_code,debug_enabled,last_event_sequence,started_at,duration_ms,failure_json,request_model,api_key_id,api_key_name) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)")
+                sqlx::query("INSERT INTO rejected_request_observations (id,occurred_at,method,path,ingress_protocol,stage,code,status_code,debug_enabled,last_event_sequence,started_at,duration_ms,failure_json,request_model,api_key_id,api_key_name,project_id,project_name) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)")
                     .bind(&ingress.id).bind(now).bind(&ingress.method).bind(&ingress.path).bind(&ingress.protocol).bind(&outcome.stage).bind(&outcome.code).bind(i64::from(outcome.status_code)).bind(debug).bind(seq)
-                    .bind(started_at).bind(duration_ms).bind(&failure).bind(&metadata.model).bind(&metadata.api_key_id).bind(&metadata.api_key_name).execute(&mut *tx).await?;
+                    .bind(started_at).bind(duration_ms).bind(&failure).bind(&metadata.model).bind(&metadata.api_key_id).bind(&metadata.api_key_name).bind(&metadata.project_id).bind(&metadata.project_name).execute(&mut *tx).await?;
                 insert_event_postgres(
                     &mut tx,
                     EventInsert {
@@ -3532,13 +3538,13 @@ async fn apply_sqlite(
             route_purpose,
             estimated_input_tokens,
         } => {
-            let key: (Option<String>, Option<String>) = sqlx::query_as(
-                "SELECT api_key_id,api_key_name FROM interaction_observations WHERE id=?",
+            let key: (Option<String>, Option<String>, Option<String>, Option<String>) = sqlx::query_as(
+                "SELECT api_key_id,api_key_name,project_id,project_name FROM interaction_observations WHERE id=?",
             )
             .bind(iid)
             .fetch_one(&mut *tx)
             .await?;
-            sqlx::query("INSERT INTO model_turn_observations (id,run_id,interaction_id,route_id,model_display_name,route_purpose,api_key_id,api_key_name,status,started_at,last_event_sequence,estimated_input_tokens) VALUES (?,?,?,?,?,?,?,?, 'running',?,?,?)").bind(model_turn_id).bind(rid).bind(iid).bind(route_id).bind(model_display_name).bind(route_purpose.map(crate::db::models::RoutePurpose::as_str)).bind(key.0).bind(key.1).bind(now).bind(seq).bind(estimated_input_tokens).execute(&mut *tx).await?;
+            sqlx::query("INSERT INTO model_turn_observations (id,run_id,interaction_id,route_id,model_display_name,route_purpose,api_key_id,api_key_name,project_id,project_name,status,started_at,last_event_sequence,estimated_input_tokens) VALUES (?,?,?,?,?,?,?,?,?,?,'running',?,?,?)").bind(model_turn_id).bind(rid).bind(iid).bind(route_id).bind(model_display_name).bind(route_purpose.map(crate::db::models::RoutePurpose::as_str)).bind(key.0).bind(key.1).bind(key.2).bind(key.3).bind(now).bind(seq).bind(estimated_input_tokens).execute(&mut *tx).await?;
             if !retention_detached {
                 sqlx::query("UPDATE inference_run_observations SET background_active=background_active+1 WHERE id=?").bind(rid).execute(&mut *tx).await?;
             }
@@ -3569,7 +3575,14 @@ async fn apply_sqlite(
             cost_basis,
             ..
         } => {
-            sqlx::query("INSERT OR IGNORE INTO target_attempt_observations (id,model_turn_id,run_id,interaction_id,target_id,backend_kind,provider_id,provider_name,worker_id,worker_name,engine_id,upstream_model,protocol,route_purpose,cost_basis,status,started_at,last_event_sequence) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'running',?,?)").bind(attempt_id).bind(model_turn_id).bind(rid).bind(iid).bind(target_id).bind(backend_kind.as_str()).bind(provider_id).bind(provider_name).bind(worker_id).bind(worker_name).bind(engine_id).bind(upstream_model).bind(protocol).bind(route_purpose.map(crate::db::models::RoutePurpose::as_str)).bind(cost_basis_column(*cost_basis)).bind(now).bind(seq).execute(&mut *tx).await?;
+            let project_id: Option<String> = sqlx::query_scalar(
+                "SELECT COALESCE((SELECT project_id FROM model_turn_observations WHERE id=?), (SELECT project_id FROM interaction_observations WHERE id=?))",
+            )
+            .bind(model_turn_id)
+            .bind(iid)
+            .fetch_one(&mut *tx)
+            .await?;
+            sqlx::query("INSERT OR IGNORE INTO target_attempt_observations (id,model_turn_id,run_id,interaction_id,project_id,target_id,backend_kind,provider_id,provider_name,worker_id,worker_name,engine_id,upstream_model,protocol,route_purpose,cost_basis,status,started_at,last_event_sequence) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'running',?,?)").bind(attempt_id).bind(model_turn_id).bind(rid).bind(iid).bind(project_id).bind(target_id).bind(backend_kind.as_str()).bind(provider_id).bind(provider_name).bind(worker_id).bind(worker_name).bind(engine_id).bind(upstream_model).bind(protocol).bind(route_purpose.map(crate::db::models::RoutePurpose::as_str)).bind(cost_basis_column(*cost_basis)).bind(now).bind(seq).execute(&mut *tx).await?;
         }
         RunEvent::TargetAttemptFinished {
             attempt_id,
@@ -3696,13 +3709,13 @@ async fn apply_postgres(
             route_purpose,
             estimated_input_tokens,
         } => {
-            let key: (Option<String>, Option<String>) = sqlx::query_as(
-                "SELECT api_key_id,api_key_name FROM interaction_observations WHERE id=$1",
+            let key: (Option<String>, Option<String>, Option<String>, Option<String>) = sqlx::query_as(
+                "SELECT api_key_id,api_key_name,project_id,project_name FROM interaction_observations WHERE id=$1",
             )
             .bind(iid)
             .fetch_one(&mut *tx)
             .await?;
-            sqlx::query("INSERT INTO model_turn_observations (id,run_id,interaction_id,route_id,model_display_name,route_purpose,api_key_id,api_key_name,status,started_at,last_event_sequence,estimated_input_tokens) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'running',$9,$10,$11)").bind(model_turn_id).bind(rid).bind(iid).bind(route_id).bind(model_display_name).bind(route_purpose.map(crate::db::models::RoutePurpose::as_str)).bind(key.0).bind(key.1).bind(now).bind(seq).bind(estimated_input_tokens).execute(&mut *tx).await?;
+            sqlx::query("INSERT INTO model_turn_observations (id,run_id,interaction_id,route_id,model_display_name,route_purpose,api_key_id,api_key_name,project_id,project_name,status,started_at,last_event_sequence,estimated_input_tokens) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'running',$11,$12,$13)").bind(model_turn_id).bind(rid).bind(iid).bind(route_id).bind(model_display_name).bind(route_purpose.map(crate::db::models::RoutePurpose::as_str)).bind(key.0).bind(key.1).bind(key.2).bind(key.3).bind(now).bind(seq).bind(estimated_input_tokens).execute(&mut *tx).await?;
             if !retention_detached {
                 sqlx::query("UPDATE inference_run_observations SET background_active=background_active+1 WHERE id=$1").bind(rid).execute(&mut *tx).await?;
             }
@@ -3733,7 +3746,14 @@ async fn apply_postgres(
             cost_basis,
             ..
         } => {
-            sqlx::query("INSERT INTO target_attempt_observations (id,model_turn_id,run_id,interaction_id,target_id,backend_kind,provider_id,provider_name,worker_id,worker_name,engine_id,upstream_model,protocol,route_purpose,cost_basis,status,started_at,last_event_sequence) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,'running',$16,$17) ON CONFLICT (id) DO NOTHING").bind(attempt_id).bind(model_turn_id).bind(rid).bind(iid).bind(target_id).bind(backend_kind.as_str()).bind(provider_id).bind(provider_name).bind(worker_id).bind(worker_name).bind(engine_id).bind(upstream_model).bind(protocol).bind(route_purpose.map(crate::db::models::RoutePurpose::as_str)).bind(cost_basis_column(*cost_basis)).bind(now).bind(seq).execute(&mut *tx).await?;
+            let project_id: Option<String> = sqlx::query_scalar(
+                "SELECT COALESCE((SELECT project_id FROM model_turn_observations WHERE id=$1), (SELECT project_id FROM interaction_observations WHERE id=$2))",
+            )
+            .bind(model_turn_id)
+            .bind(iid)
+            .fetch_one(&mut *tx)
+            .await?;
+            sqlx::query("INSERT INTO target_attempt_observations (id,model_turn_id,run_id,interaction_id,project_id,target_id,backend_kind,provider_id,provider_name,worker_id,worker_name,engine_id,upstream_model,protocol,route_purpose,cost_basis,status,started_at,last_event_sequence) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,'running',$17,$18) ON CONFLICT (id) DO NOTHING").bind(attempt_id).bind(model_turn_id).bind(rid).bind(iid).bind(project_id).bind(target_id).bind(backend_kind.as_str()).bind(provider_id).bind(provider_name).bind(worker_id).bind(worker_name).bind(engine_id).bind(upstream_model).bind(protocol).bind(route_purpose.map(crate::db::models::RoutePurpose::as_str)).bind(cost_basis_column(*cost_basis)).bind(now).bind(seq).execute(&mut *tx).await?;
         }
         RunEvent::TargetAttemptFinished {
             attempt_id,

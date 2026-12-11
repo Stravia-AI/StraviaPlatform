@@ -131,18 +131,14 @@ test('console streaming and saved response expose the same interleaved blocks', 
 })
 
 function key(id = 'key-a', overrides: Partial<ConsoleApiKey> = {}): ConsoleApiKey {
-  const modelIds = overrides.model_ids ?? []
   return {
     id,
     name: id,
+    project_id: 'default',
     is_enabled: true,
     expires_at: null,
-    allow_all_models: overrides.allow_all_models ?? modelIds.length === 0,
-    model_ids: modelIds,
     rpm_limit: null,
-    mcp_access_enabled: false,
     transparent_injection_enabled: false,
-    transparent_injections: [],
     created_at: '',
     updated_at: '',
     ...overrides,
@@ -355,19 +351,17 @@ describe('selection and onboarding', () => {
     await h.controller.send('Cannot reach an upstream')
     expect(h.requests).toEqual([])
   })
-  test('valid identities are independent of model availability and bindings constrain routes', async () => {
+  test('disabled and expired identities are excluded and block sending when no valid keys remain', async () => {
     const h = harness({
       keys: [
-        key('valid', { model_ids: ['route-b'] }),
         key('disabled', { is_enabled: false }),
         key('expired', { expires_at: '2025-12-31 23:59:59' }),
       ],
       models: [model(), model('route-b', { is_enabled: false })],
     })
     await h.controller.start()
-    expect(h.controller.snapshot.keyCandidates.map((item) => item.id)).toEqual(['valid'])
-    expect(h.controller.snapshot.selectedKeyId).toBe('valid')
-    expect(h.controller.snapshot.modelCandidates).toEqual([])
+    expect(h.controller.snapshot.keyCandidates).toEqual([])
+    expect(h.controller.snapshot.selectedKeyId).toBeNull()
     expect(h.controller.snapshot.blocker).toBe('unavailable-keys')
     await h.controller.send('Cannot send yet')
     expect(h.requests).toEqual([])

@@ -261,18 +261,12 @@ mod tests {
             .expect("unnamed model");
         let key = gateway
             .admin()
-            .create_api_key(crate::db::models::CreateApiKey {
-                key: None,
-                name: "Models list key".into(),
-                rpm_limit: None,
-                expires_at: None,
-                mcp_access_enabled: false,
-                transparent_injection_enabled: false,
-                transparent_injections: Default::default(),
-                allow_all_models: Some(false),
-                model_ids: vec![bound.id.clone().into()],
-                spend_limit: None,
-            })
+            .create_api_key(crate::db::models::CreateApiKey { project_id: None,
+            key: None,
+            name: "Models list key".into(),
+            rpm_limit: None,
+            expires_at: None,
+            transparent_injection_enabled: false, spend_limit: None, })
             .await
             .expect("API key");
 
@@ -318,19 +312,13 @@ mod tests {
             .admin()
             .update_api_key(
                 &key.id,
-                crate::db::models::UpdateApiKey {
-                    key: None,
-                    name: None,
-                    rpm_limit: None,
-                    is_enabled: None,
-                    mcp_access_enabled: None,
-                    transparent_injection_enabled: None,
-                    transparent_injections: None,
-                    expires_at: None,
-                    allow_all_models: Some(false),
-                    model_ids: Some(Vec::new()),
-                    spend_limit: None,
-                },
+                crate::db::models::UpdateApiKey { project_id: None,
+                key: None,
+                name: None,
+                rpm_limit: None,
+                is_enabled: None,
+                transparent_injection_enabled: None,
+                expires_at: None, spend_limit: None, },
             )
             .await
             .expect("restrict to zero models");
@@ -350,19 +338,13 @@ mod tests {
             .admin()
             .update_api_key(
                 &key.id,
-                crate::db::models::UpdateApiKey {
-                    key: None,
-                    name: None,
-                    rpm_limit: None,
-                    is_enabled: None,
-                    mcp_access_enabled: None,
-                    transparent_injection_enabled: None,
-                    transparent_injections: None,
-                    expires_at: None,
-                    allow_all_models: Some(true),
-                    model_ids: Some(Vec::new()),
-                    spend_limit: None,
-                },
+                crate::db::models::UpdateApiKey { project_id: None,
+                key: None,
+                name: None,
+                rpm_limit: None,
+                is_enabled: None,
+                transparent_injection_enabled: None,
+                expires_at: None, spend_limit: None, },
             )
             .await
             .expect("allow every model");
@@ -416,19 +398,13 @@ mod tests {
             .admin()
             .update_api_key(
                 &key.id,
-                crate::db::models::UpdateApiKey {
-                    key: None,
-                    name: None,
-                    rpm_limit: None,
-                    is_enabled: Some(false),
-                    mcp_access_enabled: None,
-                    transparent_injection_enabled: None,
-                    transparent_injections: None,
-                    expires_at: None,
-                    allow_all_models: None,
-                    model_ids: None,
-                    spend_limit: None,
-                },
+                crate::db::models::UpdateApiKey { project_id: None,
+                key: None,
+                name: None,
+                rpm_limit: None,
+                is_enabled: Some(false),
+                transparent_injection_enabled: None,
+                expires_at: None, spend_limit: None, },
             )
             .await
             .expect("disable API key");
@@ -439,19 +415,13 @@ mod tests {
             .admin()
             .update_api_key(
                 &key.id,
-                crate::db::models::UpdateApiKey {
-                    key: None,
-                    name: None,
-                    rpm_limit: None,
-                    is_enabled: Some(true),
-                    mcp_access_enabled: None,
-                    transparent_injection_enabled: None,
-                    transparent_injections: None,
-                    expires_at: Some(Some("2000-01-01T00:00:00Z".into())),
-                    allow_all_models: None,
-                    model_ids: None,
-                    spend_limit: None,
-                },
+                crate::db::models::UpdateApiKey { project_id: None,
+                key: None,
+                name: None,
+                rpm_limit: None,
+                is_enabled: Some(true),
+                transparent_injection_enabled: None,
+                expires_at: Some(Some("2000-01-01T00:00:00Z".into())), spend_limit: None, },
             )
             .await
             .expect("expire API key");
@@ -631,23 +601,12 @@ mod tests {
                 .expect("Route");
             routes.insert(model_id, route);
         }
-        let create_key = |name: &str, media_understanding: bool| crate::db::models::CreateApiKey {
-            key: None,
-            name: name.into(),
-            rpm_limit: None,
-            expires_at: None,
-            mcp_access_enabled: false,
-            transparent_injection_enabled: media_understanding,
-            transparent_injections: crate::db::models::TransparentInjectionSet::from_items(
-                media_understanding
-                    .then_some(crate::db::models::TransparentInjection::MediaUnderstanding),
-            ),
-            allow_all_models: Some(false),
-            model_ids: ["vision-route", "text-route", "image-route"]
-                .map(|model_id| routes[model_id].id.clone().into())
-                .to_vec(),
-            spend_limit: None,
-        };
+        let create_key = |name: &str, media_understanding: bool| crate::db::models::CreateApiKey { project_id: None,
+        key: None,
+        name: name.into(),
+        rpm_limit: None,
+        expires_at: None,
+        transparent_injection_enabled: media_understanding, spend_limit: None, };
         let plain_key = gateway
             .admin()
             .create_api_key(create_key("Codex plain key", false))
@@ -1004,18 +963,12 @@ mod tests {
 
         let api_key = gateway
             .admin()
-            .create_api_key(crate::db::models::CreateApiKey {
-                key: None,
-                name: "All routes key".into(),
-                rpm_limit: None,
-                expires_at: None,
-                mcp_access_enabled: false,
-                transparent_injection_enabled: false,
-                transparent_injections: Default::default(),
-                allow_all_models: Some(true),
-                model_ids: Vec::new(),
-                spend_limit: None,
-            })
+            .create_api_key(crate::db::models::CreateApiKey { project_id: None,
+            key: None,
+            name: "All routes key".into(),
+            rpm_limit: None,
+            expires_at: None,
+            transparent_injection_enabled: false, spend_limit: None, })
             .await
             .expect("api key");
 

@@ -934,6 +934,39 @@ impl AdminService {
         }
         Ok(rows)
     }
+
+    pub async fn get_stats_by_project(
+        &self,
+        window: StatsWindow,
+    ) -> anyhow::Result<Vec<ProjectStats>> {
+        window.validate()?;
+        let mut rows = self
+            .gw
+            .storage
+            .usage_stats()
+            .stats_by_project(window)
+            .await?;
+        let currency = self.gw.custom_currency_snapshot();
+        for row in &mut rows {
+            let money = row.money;
+            row.cost = display_money(
+                Some(money.cost_custom_nanos),
+                Some(money.cost_usd_unconverted_nanos),
+                money.cost_known_count,
+                money.cost_unknown_count,
+                currency.as_deref(),
+            );
+            row.billing = display_money(
+                Some(money.billing_custom_nanos),
+                Some(money.billing_usd_unconverted_nanos),
+                money.billing_charged_count,
+                money.billing_unknown_count,
+                currency.as_deref(),
+            );
+            row.currency = DisplayCurrency::from_snapshot(currency.as_deref());
+        }
+        Ok(rows)
+    }
 }
 
 fn display_money(
@@ -1217,7 +1250,9 @@ fn filter_stats_plans(plans: &mut BTreeMap<String, Vec<CostPlanEntry>>, filter: 
                 ids.iter().map(String::as_str).collect();
             plans.retain(|provider_id, _| selected.contains(provider_id.as_str()));
         }
-        StatsFilter::ApiKeys(_) | StatsFilter::Workers(_) => plans.clear(),
+        StatsFilter::ApiKeys(_) | StatsFilter::Workers(_) | StatsFilter::Projects(_) => {
+            plans.clear()
+        }
     }
 }
 

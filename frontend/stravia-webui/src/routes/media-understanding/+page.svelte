@@ -18,7 +18,7 @@ const configQuery = createQuery(() => ({
 <svelte:head><title>{m.media_understanding_title()} · Stravia</title></svelte:head>
 
 <div class="route-page route-page-column">
-  <PageHeader title={m.media_understanding_title()} />
+  <PageHeader title={m.media_understanding_title()} description={m.global_default_template_banner()} />
 
   {#if configQuery.isError}
     <RequestFailure

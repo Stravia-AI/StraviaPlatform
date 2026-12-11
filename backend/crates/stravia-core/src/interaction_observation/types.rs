@@ -260,6 +260,8 @@ pub struct ClientErrorQuery {
     pub worker: Option<String>,
     pub model: Option<String>,
     pub api_key: Option<String>,
+    #[serde(default, alias = "project")]
+    pub project_id: Option<String>,
     /// 客户端错误的类型（`failed` / `rejected`）；缺省为全部，非法值 400。
     /// 与记录种类（拒绝记录 / 运行）正交。
     #[serde(rename = "type")]
@@ -284,6 +286,10 @@ pub struct ClientErrorSummary {
     pub duration_ms: Option<i64>,
     pub api_key_id: Option<String>,
     pub api_key_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_name: Option<String>,
     pub client: Option<String>,
     pub model: Option<String>,
     pub model_display_name: Option<String>,
@@ -326,6 +332,8 @@ pub struct UpstreamErrorQuery {
     pub worker: Option<String>,
     pub model: Option<String>,
     pub api_key: Option<String>,
+    #[serde(default, alias = "project")]
+    pub project_id: Option<String>,
     /// 查询时派生的结果（`recovered` / `caused_failure` / `in_progress` / `interrupted`）。
     pub outcome: Option<String>,
 }
@@ -365,6 +373,10 @@ pub struct UpstreamErrorSummary {
     pub model_display_name: Option<String>,
     pub api_key_id: Option<String>,
     pub api_key_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_name: Option<String>,
     pub client: Option<String>,
     pub error: FailureDiagnostic,
     pub outcome: String,
@@ -1020,6 +1032,8 @@ pub struct ForestQuery {
     pub worker: Option<String>,
     pub model: Option<String>,
     pub api_key: Option<String>,
+    #[serde(default, alias = "project")]
+    pub project_id: Option<String>,
     pub status: Option<String>,
     /// 隐藏根 DAG 总轮次数（含子孙交互的全部 Inference Run）低于此值的链路；
     /// 0、1 或缺省表示不过滤。
@@ -1114,6 +1128,10 @@ pub struct InteractionSummary {
     pub generation_root_id: Option<String>,
     pub first_route_id: String,
     pub first_model_display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_name: Option<String>,
     pub status: String,
     pub started_at: i64,
     pub last_active_at: i64,
@@ -1269,6 +1287,8 @@ pub struct RejectionQuery {
     pub window_index: Option<u32>,
     pub cursor: Option<String>,
     pub limit: Option<u32>,
+    #[serde(default, alias = "project")]
+    pub project_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1281,6 +1301,10 @@ pub struct RejectionSummary {
     pub stage: String,
     pub code: String,
     pub status_code: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_name: Option<String>,
     pub debug_enabled: bool,
     pub debug_status: String,
 }

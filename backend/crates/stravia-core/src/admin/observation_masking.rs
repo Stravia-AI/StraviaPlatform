@@ -99,11 +99,15 @@ impl CredentialMasker {
             .values()
             .filter_map(|principal| maskable_principal(principal))
             .collect();
-        // 只在确有映射时读取规则状态，没有映射的响应不付出这次查询。
-        let scope = rules.rule_scope().await?;
+        // 只在确有映射时按主体（及其所属项目）读取规则状态，没有映射的响应不付出这次查询。
         let mut loaded = BTreeMap::new();
         for principal in principals {
-            let active = mappings.active(&Principal::new(principal)).await?;
+            let principal_id = Principal::new(principal);
+            let active = mappings.active(&principal_id).await?;
+            if active.is_empty() {
+                continue;
+            }
+            let scope = rules.rule_scope_for_principal(&principal_id).await?;
             // 创建它的规则已全部停用的映射不再遮罩：与出站替换一致，其明文不再被当作受保护内容。
             let secrets = ProtectedSecrets::from_snapshot(active, &scope);
             if secrets.is_empty() {
@@ -317,9 +321,10 @@ impl LiveCredentialMasker {
         }
         let mut secrets = None;
         if let Some(principal) = self.principal.as_deref().and_then(maskable_principal) {
-            let active = self.mappings.active(&Principal::new(principal)).await?;
+            let principal_id = Principal::new(principal);
+            let active = self.mappings.active(&principal_id).await?;
             if !active.is_empty() {
-                let scope = self.rules.rule_scope().await?;
+                let scope = self.rules.rule_scope_for_principal(&principal_id).await?;
                 let protected = ProtectedSecrets::from_snapshot(active, &scope);
                 if !protected.is_empty() {
                     secrets = Some(protected);
@@ -634,6 +639,8 @@ mod tests {
             first_route_id: "route".into(),
             first_model_display_name: None,
             status: "completed".into(),
+            project_id: None,
+            project_name: None,
             started_at: 0,
             last_active_at: 1,
             input: Default::default(),
@@ -967,6 +974,8 @@ mod tests {
                     duration_ms: Some(1),
                     api_key_id: Some("owner".into()),
                     api_key_name: None,
+                    project_id: None,
+                    project_name: None,
                     client: None,
                     model: None,
                     model_display_name: None,
@@ -987,6 +996,8 @@ mod tests {
                     duration_ms: Some(1),
                     api_key_id: None,
                     api_key_name: None,
+                    project_id: None,
+                    project_name: None,
                     client: None,
                     model: None,
                     model_display_name: None,
@@ -1040,6 +1051,8 @@ mod tests {
                 model_display_name: None,
                 api_key_id: Some("owner".into()),
                 api_key_name: None,
+                project_id: None,
+                project_name: None,
                 client: None,
                 error: failure(&format!("body {PLAINTEXT}")),
                 outcome: "caused_failure".into(),

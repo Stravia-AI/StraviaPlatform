@@ -100,6 +100,8 @@ pub enum AuthFailure {
     Invalid,
     /// The credential is valid but expired.
     Expired,
+    /// The API key's Project has expired.
+    ProjectExpired,
 }
 
 impl AuthFailure {
@@ -108,6 +110,7 @@ impl AuthFailure {
             AuthFailure::Missing => "missing_credential",
             AuthFailure::Invalid => "invalid_api_key",
             AuthFailure::Expired => "expired_api_key",
+            AuthFailure::ProjectExpired => "expired_project",
         }
     }
 }
@@ -115,8 +118,10 @@ impl AuthFailure {
 /// Why a request was denied after authentication passed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AccessDenial {
-    /// The key is not authorised to access this model.
+    /// The key's project is not authorised to access this model.
     ModelNotAllowed,
+    /// The key's project is disabled.
+    ProjectDisabled,
     /// IP / CIDR block deny-list hit.
     IpDenied,
     /// Custom reason (e.g. admin-set flag).
@@ -145,9 +150,15 @@ pub enum GatewayError {
     /// Principal 的严格滑动窗口已满，客户端应等待后重新提交根请求。
     PrincipalRpmExceeded { retry_after_secs: u64 },
 
+    /// Project 的严格滑动窗口已满，客户端应等待后重新提交根请求。
+    ProjectRpmExceeded { retry_after_secs: u64 },
+
     /// 根 API Key 的已消费已达到消费上限；不会自动恢复，因此不提供
     /// `Retry-After`。Key 本身不被禁用。
     ApiKeySpendLimitReached,
+
+    /// 所属 Project 的累计已消费已达到项目消费上限；不会自动恢复。
+    ProjectSpendLimitReached,
 
     /// No model matched the requested model / path.
     ModelNotFound { model: String },
@@ -191,9 +202,10 @@ impl GatewayError {
             GatewayError::BadRequest { .. } => StatusCode::BAD_REQUEST,
             GatewayError::Unauthorized { .. } => StatusCode::UNAUTHORIZED,
             GatewayError::Forbidden { .. } => StatusCode::FORBIDDEN,
-            GatewayError::PrincipalRpmExceeded { .. } | GatewayError::ApiKeySpendLimitReached => {
-                StatusCode::TOO_MANY_REQUESTS
-            }
+            GatewayError::PrincipalRpmExceeded { .. }
+            | GatewayError::ProjectRpmExceeded { .. }
+            | GatewayError::ApiKeySpendLimitReached
+            | GatewayError::ProjectSpendLimitReached => StatusCode::TOO_MANY_REQUESTS,
             GatewayError::ModelNotFound { .. } => StatusCode::NOT_FOUND,
             GatewayError::ProtocolUnsupported { .. } => StatusCode::BAD_REQUEST,
             GatewayError::ProtocolLossyRejected { .. } => StatusCode::UNPROCESSABLE_ENTITY,
@@ -217,7 +229,9 @@ impl GatewayError {
             GatewayError::Unauthorized { .. } => "STRAVIA_AUTH_ERROR",
             GatewayError::Forbidden { .. } => "STRAVIA_FORBIDDEN",
             GatewayError::PrincipalRpmExceeded { .. } => "STRAVIA_RPM_LIMIT",
+            GatewayError::ProjectRpmExceeded { .. } => "STRAVIA_PROJECT_RPM_LIMIT",
             GatewayError::ApiKeySpendLimitReached => "STRAVIA_SPEND_LIMIT",
+            GatewayError::ProjectSpendLimitReached => "STRAVIA_PROJECT_SPEND_LIMIT",
             GatewayError::ModelNotFound { .. } => "STRAVIA_NOT_FOUND",
             GatewayError::ProtocolUnsupported { .. } => "STRAVIA_PROTOCOL_UNSUPPORTED",
             GatewayError::ProtocolLossyRejected { .. } => "STRAVIA_PROTOCOL_LOSSY_REJECTED",
@@ -239,11 +253,14 @@ impl GatewayError {
             }
             GatewayError::Forbidden { reason } => match reason {
                 AccessDenial::ModelNotAllowed => "access to this model is not permitted".into(),
+                AccessDenial::ProjectDisabled => "project disabled".into(),
                 AccessDenial::IpDenied => "request origin is blocked".into(),
                 AccessDenial::Custom(msg) => msg.clone(),
             },
             GatewayError::PrincipalRpmExceeded { .. } => "Principal RPM limit exceeded.".into(),
+            GatewayError::ProjectRpmExceeded { .. } => "Project RPM limit exceeded.".into(),
             GatewayError::ApiKeySpendLimitReached => "API key spend limit reached.".into(),
+            GatewayError::ProjectSpendLimitReached => "Project spend limit reached.".into(),
             GatewayError::ModelNotFound { model } => {
                 format!("no model found for model: {model}")
             }
@@ -327,7 +344,9 @@ impl GatewayError {
         }
         let mut response =
             (status, Json(serde_json::json!({ "error": error_obj }))).into_response();
-        if let Self::PrincipalRpmExceeded { retry_after_secs } = self {
+        if let Self::PrincipalRpmExceeded { retry_after_secs }
+        | Self::ProjectRpmExceeded { retry_after_secs } = self
+        {
             response.headers_mut().insert(
                 axum::http::header::RETRY_AFTER,
                 retry_after_secs

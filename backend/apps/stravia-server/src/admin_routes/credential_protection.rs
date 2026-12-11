@@ -11,7 +11,7 @@ use super::*;
 // 不实现 Debug：提交文本不得进入请求诊断或错误日志。
 #[derive(Deserialize)]
 pub(super) struct CredentialTestInput {
-    text: String,
+    pub(super) text: String,
 }
 
 pub(super) async fn credential_rules(State(gateway): State<Gateway>) -> Response {
@@ -193,14 +193,16 @@ fn discovery_error(error: CredentialDiscoveryError) -> Response {
         .into_response()
 }
 
-fn custom_rule_response<T: serde::Serialize>(result: Result<T, CustomRuleError>) -> Response {
+pub(super) fn custom_rule_response<T: serde::Serialize>(
+    result: Result<T, CustomRuleError>,
+) -> Response {
     match result {
         Ok(data) => Json(serde_json::json!({ "data": data })).into_response(),
         Err(error) => custom_rule_error(error),
     }
 }
 
-fn custom_rule_error(error: CustomRuleError) -> Response {
+pub(super) fn custom_rule_error(error: CustomRuleError) -> Response {
     let (status, code, params) = match error {
         CustomRuleError::Invalid { field, reason } => (
             StatusCode::BAD_REQUEST,

@@ -1,5 +1,19 @@
 use super::*;
 
+fn resolve_project_filter_param<'a>(
+    project_id: Option<&'a str>,
+    project_ids: Option<&'a str>,
+) -> Result<Option<&'a str>, StatsQueryError> {
+    match (project_id, project_ids) {
+        (Some(_), Some(_)) => Err(StatsQueryError(
+            "project_id and project_ids cannot be combined",
+        )),
+        (Some(single), None) => Ok(Some(single)),
+        (None, Some(many)) => Ok(Some(many)),
+        (None, None) => Ok(None),
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct OverviewParams {
@@ -8,6 +22,8 @@ pub(super) struct OverviewParams {
     provider_ids: Option<String>,
     api_key_ids: Option<String>,
     worker_ids: Option<String>,
+    project_ids: Option<String>,
+    project_id: Option<String>,
 }
 
 pub(super) async fn stats_overview(
@@ -18,10 +34,18 @@ pub(super) async fn stats_overview(
         start_at: params.start_at,
         end_at: params.end_at,
     };
+    let project_param = match resolve_project_filter_param(
+        params.project_id.as_deref(),
+        params.project_ids.as_deref(),
+    ) {
+        Ok(value) => value,
+        Err(error) => return stats_error(error.into()),
+    };
     let filter = match StatsFilter::from_query_params(
         params.provider_ids.as_deref(),
         params.api_key_ids.as_deref(),
         params.worker_ids.as_deref(),
+        project_param,
     ) {
         Ok(filter) => filter,
         Err(error) => return stats_error(error.into()),
@@ -41,6 +65,8 @@ pub(super) struct SeriesParams {
     provider_ids: Option<String>,
     api_key_ids: Option<String>,
     worker_ids: Option<String>,
+    project_ids: Option<String>,
+    project_id: Option<String>,
 }
 
 pub(super) async fn stats_series(
@@ -51,10 +77,18 @@ pub(super) async fn stats_series(
         start_at: params.start_at,
         end_at: params.end_at,
     };
+    let project_param = match resolve_project_filter_param(
+        params.project_id.as_deref(),
+        params.project_ids.as_deref(),
+    ) {
+        Ok(value) => value,
+        Err(error) => return stats_error(error.into()),
+    };
     let filter = match StatsFilter::from_query_params(
         params.provider_ids.as_deref(),
         params.api_key_ids.as_deref(),
         params.worker_ids.as_deref(),
+        project_param,
     ) {
         Ok(filter) => filter,
         Err(error) => return stats_error(error.into()),
@@ -77,6 +111,8 @@ pub(super) struct ModelStatsParams {
     provider_ids: Option<String>,
     api_key_ids: Option<String>,
     worker_ids: Option<String>,
+    project_ids: Option<String>,
+    project_id: Option<String>,
     group_by: Option<String>,
 }
 
@@ -88,10 +124,18 @@ pub(super) async fn stats_by_model(
         start_at: params.start_at,
         end_at: params.end_at,
     };
+    let project_param = match resolve_project_filter_param(
+        params.project_id.as_deref(),
+        params.project_ids.as_deref(),
+    ) {
+        Ok(value) => value,
+        Err(error) => return stats_error(error.into()),
+    };
     let filter = match StatsFilter::from_query_params(
         params.provider_ids.as_deref(),
         params.api_key_ids.as_deref(),
         params.worker_ids.as_deref(),
+        project_param,
     ) {
         Ok(filter) => filter,
         Err(error) => return stats_error(error.into()),
@@ -135,6 +179,16 @@ pub(super) async fn stats_by_api_key(
     Query(window): Query<StatsWindow>,
 ) -> impl IntoResponse {
     match gw.admin().get_stats_by_api_key(window).await {
+        Ok(v) => Json(serde_json::json!({ "data": v })).into_response(),
+        Err(e) => stats_error(e),
+    }
+}
+
+pub(super) async fn stats_by_project(
+    State(gw): State<Gateway>,
+    Query(window): Query<StatsWindow>,
+) -> impl IntoResponse {
+    match gw.admin().get_stats_by_project(window).await {
         Ok(v) => Json(serde_json::json!({ "data": v })).into_response(),
         Err(e) => stats_error(e),
     }
