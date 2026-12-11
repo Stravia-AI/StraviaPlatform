@@ -427,6 +427,7 @@ pub(crate) struct UserPromptMetadata {
 
 pub(crate) struct PreparedCompactionInput {
     pub request: Arc<AiRequest>,
+    history_delta_start: Option<usize>,
     pub parent_id: Option<String>,
     pub root_id: Option<String>,
     pub has_new_user: bool,
@@ -700,8 +701,28 @@ impl GenerationChain {
         };
         let parent_target = write.parent_target();
         let discovery_workspace = write.take_discovery_workspace();
+        let suffix_start = |delta: &[AiItem]| {
+            write
+                .request
+                .items
+                .len()
+                .checked_sub(delta.len())
+                .filter(|start| {
+                    admission::same_item_positions(&write.request.items[*start..], delta)
+                })
+        };
+        let history_delta_start = suffix_start(&write.request_delta.items).or_else(|| {
+            // 过滤旧历史后可能仍有原始 leading control；只有双方确为同一载体
+            // 才可跳过它。新根或新加入的 developer 历史仍由原始后缀覆盖。
+            let control = project::canonical_instructions(&write.request)?;
+            if project::canonical_instructions(&write.request_delta) != Some(control) {
+                return None;
+            }
+            suffix_start(&write.request_delta.items[1..])
+        });
         Ok(PreparedCompactionInput {
             request: write.request,
+            history_delta_start,
             parent_id,
             root_id,
             has_new_user,

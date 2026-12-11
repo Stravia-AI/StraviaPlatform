@@ -167,9 +167,11 @@ impl VendorPlugins {
             }
             Err(error) => return Err(error),
         };
-        let artifacts = store
-            .is_persistent()
-            .then(|| PluginArtifacts::new(plugin_directory));
+        let artifacts = if store.is_persistent() {
+            Some(PluginArtifacts::open(plugin_directory, &store).await?)
+        } else {
+            None
+        };
         let mut entries = HashMap::new();
         for mut record in store.list().await? {
             let embedded = bundled
@@ -182,12 +184,34 @@ impl VendorPlugins {
                 // 与其他安装一样按 digest 读取 artifact，不能因与当前内嵌字节不同
                 // 就判为不可用。
                 Some(bundle) if record.source == PluginSource::Builtin.as_str() => {
+                    // 为旧版本未落盘的 builtin 幂等补齐回退文件；已存在时不解压内嵌字节。
+                    if let Some(artifacts) = &artifacts
+                        && !artifacts.is_available(&record.digest).await
+                    {
+                        let backfill = async {
+                            artifacts.store(&record.digest, bundle.component_bytes().await?).await
+                        }.await;
+                        if let Err(error) = backfill {
+                            tracing::warn!(vendor_id = %record.vendor_id, %error,
+                                "builtin plugin artifact backfill failed; using embedded component");
+                        }
+                    }
                     Ok(bundle.loaded.clone())
                 }
                 _ => match &artifacts {
                     Some(artifacts) if !artifacts.is_available(&record.digest).await => {
                         let error = anyhow::anyhow!("plugin artifact is missing or has an invalid size");
-                        tracing::warn!(vendor_id = %record.vendor_id, %error, "installed plugin artifact is unavailable");
+                        let pending_builtin_update = record.source == PluginSource::Builtin.as_str()
+                            && bundled.plugins.get(&record.vendor_id).is_some_and(|bundle| {
+                                Version::parse(&record.version).is_ok_and(|version| {
+                                    bundle.loaded.descriptor().version >= version
+                                })
+                            });
+                        if pending_builtin_update {
+                            tracing::debug!(vendor_id = %record.vendor_id, "bundled plugin update awaits reconciliation");
+                        } else {
+                            tracing::warn!(vendor_id = %record.vendor_id, %error, "installed plugin artifact is unavailable");
+                        }
                         Err(error)
                     }
                     _ => match embedded {
@@ -1015,14 +1039,14 @@ impl VendorPlugins {
                 == pending.provider_fingerprint,
             "provider configuration or plugin data changed; review the update again"
         );
-        if pending.preview.target_source != PluginSource::Builtin
-            && let Some(artifacts) = &self.artifacts
-        {
+        if let Some(artifacts) = &self.artifacts {
             artifacts
                 .store(&pending.record.digest, pending.record.component.clone())
                 .await?;
             // 预览期已完整校验；记录让下次启动不必再实例化它。
-            record_admission(&self.runtime, &pending.loaded.component).await;
+            if pending.preview.target_source != PluginSource::Builtin {
+                record_admission(&self.runtime, &pending.loaded.component).await;
+            }
         }
         let quiescent = if pending.data_incompatible {
             let quiescent = futures::future::try_join_all(
@@ -1841,6 +1865,108 @@ mod tests {
         assert_eq!(retained.source, PluginSource::Local.as_str());
         assert_eq!(retained.digest, manual.digest);
         assert_eq!(retained.revision, manual.revision);
+        gw.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn builtin_upgrade_reconcile_persists_artifacts_without_missing_artifact_warn()
+    -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let gw = Gateway::new(crate::config::GatewayConfig {
+            data_dir: directory.path().to_owned(),
+            update_source_url: Some("https://127.0.0.1:1".into()),
+            ..Default::default()
+        })
+        .await?;
+        let vendor = "base";
+        let current = gw.vendor_plugins.store.get(vendor).await?.unwrap();
+        // 模拟旧版本 builtin 安装记录（无本地 artifact，与升级前的 0.7.18 -> 0.7.19 现场一致）。
+        let mut old_record = current.clone();
+        old_record.version = "0.1.0".into();
+        old_record.digest = "0".repeat(64);
+        gw.vendor_plugins
+            .store
+            .install(&old_record, Some(current.revision), &[])
+            .await?;
+
+        // 同时写入一个陈旧孤立 .wasm 文件和一个临时 staging 文件，验证只清理孤立 .wasm。
+        let artifacts_dir = directory.path().join("plugins").join("artifacts");
+        std::fs::create_dir_all(&artifacts_dir)?;
+        let stale_wasm = artifacts_dir.join(format!("{}.wasm", "a".repeat(64)));
+        let staging_tmp = artifacts_dir.join(".install-active.tmp");
+        std::fs::write(&stale_wasm, b"\0asm stale")?;
+        std::fs::write(&staging_tmp, b"staging")?;
+
+        // 重新 open：待升级的 builtin 不应打 "installed plugin artifact is unavailable" 告警。
+        let store = gw.vendor_plugins.store.clone();
+        let captured = std::sync::Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        struct WarnCapture(std::sync::Arc<parking_lot::Mutex<Vec<String>>>);
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for WarnCapture {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _ctx: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                if *event.metadata().level() <= tracing::Level::WARN {
+                    struct Msg(String);
+                    impl tracing::field::Visit for Msg {
+                        fn record_debug(
+                            &mut self,
+                            field: &tracing::field::Field,
+                            value: &dyn std::fmt::Debug,
+                        ) {
+                            if field.name() == "message" {
+                                self.0 = format!("{value:?}");
+                            }
+                        }
+                    }
+                    let mut msg = Msg(String::new());
+                    event.record(&mut msg);
+                    self.0.lock().push(msg.0);
+                }
+            }
+        }
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let subscriber =
+            tracing_subscriber::registry().with(WarnCapture(std::sync::Arc::clone(&captured)));
+        let reopened = tracing::instrument::WithSubscriber::with_subscriber(
+            VendorPlugins::open(
+                store.clone(),
+                directory.path().join("plugins"),
+                None,
+                Arc::clone(&gw.vendor_plugins.shapes),
+            ),
+            subscriber,
+        )
+        .await?;
+        assert!(
+            !captured
+                .lock()
+                .iter()
+                .any(|msg| msg.contains("installed plugin artifact is unavailable")),
+            "pending bundled builtin upgrade must not warn that old builtin artifact is unavailable; got {:?}",
+            *captured.lock()
+        );
+        reopened.reconcile_bundled(&gw).await?;
+        assert!(
+            stale_wasm.exists(),
+            "another running instance still holds artifact sources"
+        );
+        assert!(
+            staging_tmp.exists(),
+            "active .install-*.tmp staging files must not be deleted by pruning"
+        );
+        let installed = reopened.store.get(vendor).await?.unwrap();
+        assert!(
+            reopened
+                .artifacts
+                .as_ref()
+                .unwrap()
+                .is_available(&installed.digest)
+                .await
+        );
+        drop(reopened);
         gw.shutdown().await;
         Ok(())
     }

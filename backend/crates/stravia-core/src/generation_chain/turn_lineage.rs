@@ -401,7 +401,8 @@ impl TurnLineage {
         }
     }
 
-    /// Standalone `Compact` (`ModelTurnPurpose::Compact`) admission.
+    /// 独立压缩准入：沿用已验证的来源与差量位置，按 Marker 展开后的 gap 投影边界。
+    /// 无法证明差量位置时保留未知状态，不向供应商伪造完整历史边界。
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn for_compaction(
         admissions: &dyn PromptAdmissionStore,
@@ -409,7 +410,8 @@ impl TurnLineage {
         principal: &Principal,
         cancellation: &CancellationToken,
         history_epoch: i64,
-        prepared: Option<&PreparedCompactionInput>,
+        prepared: &PreparedCompactionInput,
+        history_boundary_gaps: Vec<usize>,
         parent_checkpoint_id: Option<&str>,
         compaction_source_generation_id: Option<String>,
         generation_root_id: Option<String>,
@@ -433,31 +435,24 @@ impl TurnLineage {
         )
         .await?;
 
-        let metadata = prepared.and_then(|prepared| {
-            prepared.user_prompt_metadata_for_admission(prompt_uuid, created_at_ms)
+        let metadata = prepared.user_prompt_metadata_for_admission(prompt_uuid, created_at_ms);
+        let logical_turn = prepared.logical_turn_for_admission(prompt_uuid, created_at_ms);
+        let window = prepared.source_window_for_admission(uuid::Uuid::new_v4());
+        let virtual_window = Some(window);
+        let (id, created_at_ms) =
+            prepared.client_conversation_for_admission(prompt_uuid, created_at_ms);
+        let client_conversation = Some(ClientConversation { id, created_at_ms });
+        let candidate = prepared.history_delta_start.and_then(|gap| {
+            history_boundary_candidate(&atomic.context.admission_id, window, &prepared.request, gap)
         });
-        let logical_turn = prepared
-            .and_then(|prepared| prepared.logical_turn_for_admission(prompt_uuid, created_at_ms));
-        let virtual_window = prepared
-            .map(|prepared| prepared.source_window_for_admission(uuid::Uuid::new_v4()))
-            .or_else(|| {
-                metadata
-                    .as_ref()
-                    .and_then(|meta| meta.context_window_id.zip(meta.context_window_index))
-                    .map(|(id, index)| VirtualWindow { id, index })
-            });
-        let client_conversation = prepared
-            .map(|prepared| {
-                let (id, created_at_ms) =
-                    prepared.client_conversation_for_admission(prompt_uuid, created_at_ms);
-                ClientConversation { id, created_at_ms }
-            })
-            .or_else(|| {
-                metadata.as_ref().map(|meta| ClientConversation {
-                    id: meta.client_conversation_id.clone(),
-                    created_at_ms: meta.client_conversation_created_at_ms,
-                })
-            });
+        let boundary = candidate.map(|candidate| BoundaryProvenance {
+            source: Arc::clone(&prepared.request),
+            writer_source: Arc::clone(&prepared.request),
+            gaps: history_boundary_gaps,
+            parent_id: prepared.parent_id.clone(),
+            exposed_tools: Vec::new(),
+            candidate,
+        });
         let user_prompt = metadata.map(|meta| UserPromptFacts {
             user_prompt_index: meta.user_prompt_index,
             user_turn_index: meta.user_turn_index,
@@ -476,7 +471,7 @@ impl TurnLineage {
             generation_parent_target: parent_target,
             compaction_source_generation_id,
             compaction: CompactionState::Unresolved,
-            boundary: None,
+            boundary,
         })
     }
 
@@ -539,7 +534,7 @@ impl TurnLineage {
         plugin_store: &PluginStore,
         compaction: &Compaction,
         principal: &Principal,
-        request: &AiRequest,
+        request: &Arc<AiRequest>,
         cancellation: &CancellationToken,
     ) -> Result<Self, TurnLineageError> {
         if let Some(lineage) = lineage {
@@ -585,7 +580,7 @@ impl TurnLineage {
         plugin_store: &PluginStore,
         compaction: &Compaction,
         principal: &Principal,
-        request: &AiRequest,
+        request: &Arc<AiRequest>,
         cancellation: &CancellationToken,
     ) -> Result<Self, TurnLineageError> {
         let memory_guard = match admissions.memory_history_lock() {
@@ -654,6 +649,27 @@ impl TurnLineage {
             .client_conversation
             .get_or_insert(client_conversation);
         lineage.compaction = CompactionState::Resolved(resolved);
+        // 独立执行没有父历史，整个请求是本次准入的差量；同样提供真实根边界。
+        let source = Arc::clone(request);
+        lineage.boundary = Some(BoundaryProvenance {
+            candidate: history_boundary_candidate(
+                &lineage
+                    .atomic
+                    .as_ref()
+                    .expect("independent admission")
+                    .context
+                    .admission_id,
+                virtual_window,
+                request,
+                0,
+            )
+            .expect("root boundary at gap zero"),
+            source: Arc::clone(&source),
+            writer_source: source,
+            gaps: (0..=request.items.len()).collect(),
+            parent_id: None,
+            exposed_tools: Vec::new(),
+        });
         Ok(lineage)
     }
 
@@ -1805,5 +1821,217 @@ mod tests {
         .err()
         .expect("unleased identity rejected");
         assert_eq!(err.code(), "atomic_state_unavailable");
+    }
+
+    #[tokio::test]
+    async fn for_compaction_projects_history_boundaries_for_codex_lite_history() {
+        let principal = Principal::new("key-compact-boundaries");
+        let pool = test_sqlite_pool().await;
+        let storage = crate::storage::SqliteStorage::from_pool(pool.clone());
+        let compaction = Compaction::sqlite(pool.clone());
+        let chain = GenerationChain::from_turn_chain(
+            Arc::new(crate::turn_chain::SqlTurnChainStore::sqlite(
+                pool.clone(),
+                crate::history_retention::HistoryRetention::for_tests(),
+            )),
+            None,
+            crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+            crate::history_retention::HistoryRetention::for_tests(),
+        )
+        .with_prompt_admissions(storage.prompt_admissions())
+        .with_atomic_state(storage.vendor_plugins().clone());
+        let plugin_store = storage.vendor_plugins().clone();
+        let admissions = storage.prompt_admissions();
+        let mappings = SqlMappingStore::sqlite(pool);
+
+        plugin_store
+            .install(
+                &crate::plugin::store::InstalledPlugin {
+                    vendor_id: "openai-codex".into(),
+                    version: "test".into(),
+                    source: "local".into(),
+                    descriptor: "{}".into(),
+                    component: bytes::Bytes::new(),
+                    digest: "test".into(),
+                    revision: 1,
+                    data_epoch: 1,
+                    installed_at: 1,
+                    origin: None,
+                },
+                None,
+                &[],
+            )
+            .await
+            .expect("install test vendor");
+        let provider = storage
+            .providers()
+            .create(crate::db::models::CreateProviderRecord {
+                name: "Codex".into(),
+                vendor: Some("openai-codex".into()),
+                protocol: "open-responses".into(),
+                base_url: "http://127.0.0.1:9".into(),
+                preset_key: None,
+                channel: Some("default".into()),
+                models_source: None,
+                static_models: None,
+                api_key: String::new(),
+                adapter_credentials: "{}".into(),
+                vendor_options: "{}".into(),
+                auth_mode: "apikey".into(),
+                proxy_mode: "none".into(),
+            })
+            .await
+            .expect("create test provider");
+
+        // 模拟一条包含历史消息与 trailing compaction_trigger 的独立压缩请求。
+        let compact_request = Arc::new(AiRequest::new(
+            "gpt-6.2-sol",
+            vec![
+                user_item("inspect the repository"),
+                AiItem {
+                    role: stravia_runtime_contract::protocol::ir::Role::User,
+                    content: stravia_runtime_contract::protocol::ir::MessageContent::Blocks(vec![
+                        stravia_runtime_contract::protocol::ir::ContentBlock::CompactionTrigger {},
+                    ]),
+                    tool_calls: None,
+                    tool_call_id: None,
+                    meta: None,
+                },
+            ],
+        ));
+        let history_epoch = admissions.history_epoch().await.expect("history epoch");
+        for case in 0..5 {
+            let inherited = matches!(case, 1 | 2 | 4);
+            let cancellation = CancellationToken::new();
+            let mut compact_request = Arc::clone(&compact_request);
+            let mut expected_gap = if inherited {
+                let mut source_request =
+                    AiRequest::new("gpt-6.2-sol", vec![user_item("inspect the repository")]);
+                if case == 2 {
+                    let mut control =
+                        AiItem::output_text("Use the current compaction instructions");
+                    control.role = Role::Developer;
+                    source_request.items.insert(0, control);
+                }
+                let mut source = chain
+                    .begin(principal.clone(), source_request)
+                    .await
+                    .expect("begin parent");
+                source.admit_user_prompt().await.expect("admit parent");
+                let mut response = stravia_runtime_contract::protocol::ir::AiResponse::new(
+                    "parent",
+                    "gpt-6.2-sol",
+                );
+                response
+                    .items
+                    .push(AiItem::output_text("inspection completed"));
+                assert!(source.stage(
+                    &mut response,
+                    &super::super::GenerationSource::Hook {
+                        protocol:
+                            stravia_runtime_contract::protocol::ids::OPEN_RESPONSES_2026_04_24,
+                    },
+                    None
+                ));
+                source.persist().await.expect("persist delivered parent");
+                Arc::make_mut(&mut compact_request)
+                    .items
+                    .insert(1, response.items[0].clone());
+                2
+            } else {
+                0
+            };
+            if matches!(case, 2..=4) {
+                let mut control = AiItem::output_text("Use the current compaction instructions");
+                control.role = Role::Developer;
+                let items = &mut Arc::make_mut(&mut compact_request).items;
+                if case == 4 {
+                    items.insert(items.len() - 1, control);
+                } else {
+                    items.insert(0, control);
+                    if inherited {
+                        expected_gap += 1;
+                    }
+                }
+            }
+            let prepared = chain
+                .prepare_compaction(principal.clone(), Arc::clone(&compact_request))
+                .await
+                .expect("prepare compaction");
+            assert_eq!(
+                prepared.parent_id.is_some(),
+                inherited,
+                "case {case}: source ancestry"
+            );
+
+            let lineage = TurnLineage::for_compaction(
+                admissions.as_ref(),
+                &plugin_store,
+                &principal,
+                &cancellation,
+                history_epoch,
+                &prepared,
+                (0..=prepared.request.items.len()).collect(),
+                prepared.atomic_parent_checkpoint_id.as_deref(),
+                prepared.parent_id.clone(),
+                prepared.root_id.clone(),
+                prepared.parent_target.clone(),
+            )
+            .await
+            .expect("for_compaction lineage");
+
+            let mut sealed_request = Arc::clone(&prepared.request);
+            let (sealed, ()) = lineage
+                .seal_before_redaction(&mut sealed_request, &compaction, &principal, async |_| {
+                    Ok::<_, ModelTurnError>(())
+                })
+                .await
+                .expect("seal compaction lineage");
+
+            let boundaries = sealed
+                .prepare_attempt_boundaries(
+                    &plugin_store,
+                    &chain,
+                    &mappings,
+                    &principal,
+                    "openai-codex",
+                    &provider.id,
+                    &sealed_request,
+                )
+                .await
+                .expect("prepare compaction attempt boundaries");
+
+            let mut metadata = BTreeMap::new();
+            sealed.project_vendor_metadata(&mut metadata, &principal, "provider-codex:gpt-6.2-sol");
+            let mut context = crate::plugin::execution::VendorCallContext::new(
+                cancellation.clone(),
+                stravia_runtime_contract::Deadline::never(),
+            );
+            context.metadata = metadata;
+            boundaries.apply_to_vendor_context(&mut context);
+
+            let raw = context.metadata.get("history_boundaries").expect(
+                "standalone compaction must supply history_boundaries for Codex lite_history",
+            );
+            assert_eq!(raw["version"], 1);
+            assert_eq!(raw["coverage"], "complete");
+            assert_eq!(raw["window_id"], context.metadata["context_window_id"]);
+            assert!(
+                raw["boundaries"]
+                    .as_array()
+                    .is_some_and(|entries| !entries.is_empty()),
+                "history_boundaries must contain at least current_boundary_id"
+            );
+            let current = raw["boundaries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["id"] == raw["current_boundary_id"])
+                .unwrap();
+            assert_eq!(
+                current["item_index"], expected_gap,
+                "case {case}: current boundary gap"
+            );
+        }
     }
 }

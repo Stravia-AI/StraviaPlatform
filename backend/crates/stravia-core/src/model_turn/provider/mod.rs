@@ -32,15 +32,17 @@ impl ObservedThinkingItems {
         let MessageContent::Blocks(blocks) = &item.content else {
             return;
         };
+        // 纯签名／密文载体没有诊断正文，复制和剥离前即跳过；权威历史仍保留它。
         if self.emitted.contains(&index)
             || item
                 .id_ref()
                 .is_some_and(|id| self.emitted_ids.contains(id))
-            || !blocks.iter().any(|block| {
-                matches!(
-                    block,
-                    ContentBlock::Thinking { .. } | ContentBlock::Reasoning { .. }
-                )
+            || !blocks.iter().any(|block| match block {
+                ContentBlock::Thinking { thinking, .. } => !thinking.is_empty(),
+                ContentBlock::Reasoning {
+                    summary, content, ..
+                } => summary.iter().chain(content).any(|text| !text.is_empty()),
+                _ => false,
             })
         {
             return;
@@ -839,6 +841,92 @@ mod diagnostic_tests {
         ] {
             assert!(!diagnostic.contains(private));
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn observed_thinking_skips_empty_signature_only_carrier() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let pool = crate::test_support::migrated_sqlite_pool().await?;
+        let observation = InteractionObservation::new(
+            Some(pool.clone()),
+            None,
+            directory.path().to_path_buf(),
+            crate::history_retention::HistoryRetention::new(1),
+            false,
+            crate::generation_chain::test_chain().await,
+        )
+        .await;
+        let run = observation
+            .observe_ingress(IngressStart {
+                id: "thinking-empty-carrier".into(),
+                method: "POST".into(),
+                path: "/v1/responses".into(),
+                protocol: "responses".into(),
+            })
+            .admit(
+                RunStart {
+                    id: "thinking-empty-carrier".into(),
+                    principal: "owner".into(),
+                    api_key_id: None,
+                    api_key_name: None,
+                    route_id: "route".into(),
+                    model_display_name: None,
+                    ingress_protocol: "responses".into(),
+                },
+                AdmissionFacts {
+                    client_request: AiRequest::new("model", Vec::new()).into(),
+                    has_new_user: true,
+                    has_matching_pending_tool_result: false,
+                    generation_root_id: None,
+                    generation_parent_id: None,
+                },
+            );
+        run.record(RunEvent::ModelTurnStarted {
+            retention_detached: false,
+            model_turn_id: "turn-thinking".into(),
+            route_id: "route".into(),
+            model_display_name: None,
+            route_purpose: None,
+            estimated_input_tokens: None,
+        });
+        let attempt = AttemptObservation::new(
+            Some(run),
+            "turn-thinking".into(),
+            "target".into(),
+            "provider".into(),
+            "Provider".into(),
+            "gemini-4-neon".into(),
+            "google-gemini/generate-content/v1beta".into(),
+            "http://localhost".into(),
+            None,
+            super::AttemptCostContext::default(),
+        );
+        attempt.observe_delta(&AiStreamDelta::ThinkingDelta("real thought".into()));
+        attempt.observe_delta(&AiStreamDelta::ItemDone {
+            index: 0,
+            item: stravia_runtime_contract::protocol::ir::AiItem::thinking("real thought", None),
+        });
+        attempt.observe_delta(&AiStreamDelta::ThinkingDelta(String::new()));
+        attempt.observe_delta(&AiStreamDelta::ItemDone {
+            index: 1,
+            item: stravia_runtime_contract::protocol::ir::AiItem::thinking(
+                "",
+                Some("native-call-signature".into()),
+            ),
+        });
+        attempt.finish("completed", Some(200), None, None, None);
+        observation.flush().await?;
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM observation_blocks WHERE run_id = 'thinking-empty-carrier' AND channel = 'thinking'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(
+            count, 1,
+            "signature-only empty thinking carrier must not create a blank observation_blocks row"
+        );
+        observation.shutdown().await;
         Ok(())
     }
 }

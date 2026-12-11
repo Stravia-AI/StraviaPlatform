@@ -2,7 +2,7 @@ use super::*;
 use stravia_runtime_contract::protocol::ir::Role;
 use stravia_runtime_contract::protocol::ir::canonical;
 
-fn same_item_positions(left: &[AiItem], right: &[AiItem]) -> bool {
+pub(super) fn same_item_positions(left: &[AiItem], right: &[AiItem]) -> bool {
     left.len() == right.len()
         && left.iter().zip(right).all(|(left, right)| {
             canonical::history_items_equal(std::slice::from_ref(left), std::slice::from_ref(right))

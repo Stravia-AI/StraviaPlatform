@@ -700,6 +700,10 @@ impl ResponsesStreamFormatter {
         obfuscation: Option<&str>,
     ) {
         self.ensure_reasoning_started(events);
+        // 空增量只负责为随后到达的密文打开条目，不代表一个可读正文片段。
+        if text.is_empty() {
+            return;
+        }
         self.accumulated_reasoning_content.push_str(text);
         let mut event = serde_json::json!({
             "type": "response.reasoning_text.delta",
@@ -908,6 +912,9 @@ impl ResponsesStreamFormatter {
         obfuscation: Option<&str>,
     ) {
         self.ensure_indexed_reasoning(events, output_index, None);
+        if text.is_empty() {
+            return;
+        }
         let reasoning = self
             .indexed_reasoning
             .get_mut(&output_index)

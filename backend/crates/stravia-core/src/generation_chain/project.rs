@@ -720,31 +720,37 @@ pub(super) fn resolve_catalog_references(
     Ok(())
 }
 
+/// 只认定单个无歧义的纯文本 developer 指令载体，不分配或改写请求。
+pub(super) fn canonical_instructions(request: &AiRequest) -> Option<&str> {
+    use stravia_runtime_contract::protocol::ir::Role;
+    let first = request.items.first()?;
+    if request.instructions.is_none()
+        && first.role == Role::Developer
+        && request
+            .items
+            .get(1)
+            .is_none_or(|item| item.role != Role::Developer)
+        && let MessageContent::Text(instructions) = &first.content
+        && !instructions.is_empty()
+        && first.tool_calls.is_none()
+        && first.tool_call_id.is_none()
+        && first.meta.is_none()
+    {
+        Some(instructions.as_str())
+    } else {
+        None
+    }
+}
+
 pub(super) fn canonical_client_history_request(
     request: &AiRequest,
 ) -> std::borrow::Cow<'_, AiRequest> {
     let mut canonical = std::borrow::Cow::Borrowed(request);
-    if canonical.instructions.is_none() {
-        let leading_developer_items = canonical
-            .items
-            .iter()
-            .take_while(|item| item.role == stravia_runtime_contract::protocol::ir::Role::Developer)
-            .count();
-        // Only the unambiguous Responses instructions carrier is equivalent to
-        // one plain developer message. Never flatten multiple messages or rich
-        // blocks: doing so erases role boundaries and model-visible content.
-        if leading_developer_items == 1
-            && let MessageContent::Text(instructions) = &canonical.items[0].content
-            && !instructions.is_empty()
-            && canonical.items[0].tool_calls.is_none()
-            && canonical.items[0].tool_call_id.is_none()
-            && canonical.items[0].meta.is_none()
-        {
-            let instructions = instructions.as_ref().clone();
-            let canonical = canonical.to_mut();
-            canonical.instructions = Some(instructions);
-            canonical.items.remove(0);
-        }
+    if let Some(instructions) = canonical_instructions(request) {
+        let instructions = instructions.to_owned();
+        let canonical = canonical.to_mut();
+        canonical.instructions = Some(instructions);
+        canonical.items.remove(0);
     }
 
     if ProtocolTransform::inferred_ingress(&canonical)

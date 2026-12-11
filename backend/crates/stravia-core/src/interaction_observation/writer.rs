@@ -2414,7 +2414,9 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                                 terminal_reason,
                                 occurred_at,
                             })
-                        } else if !failed_attempts.is_empty() {
+                        } else if matches!(status.as_str(), "completed" | "waiting_client")
+                            && !failed_attempts.is_empty()
+                        {
                             Some(PendingPromotion {
                                 owner,
                                 reason: crate::flight_recorder::PromotionReason::RecoveredRequest,

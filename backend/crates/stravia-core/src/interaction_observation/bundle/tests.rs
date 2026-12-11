@@ -1197,3 +1197,68 @@ async fn bundle_recovered_request_serves_full_rolling_then_marks_partial_after_s
     pool.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn interrupted_observer_dropped_with_aborted_attempt_is_not_promoted_as_recovered()
+-> anyhow::Result<()> {
+    let (directory, pool, observation) = fixture().await?;
+    let run = admit(&observation, "observer-dropped-aborted-run", None);
+    run.record(RunEvent::ModelTurnStarted {
+        retention_detached: false,
+        model_turn_id: "turn-drop".into(),
+        route_id: "route".into(),
+        route_purpose: None,
+        model_display_name: None,
+        estimated_input_tokens: None,
+    });
+    run.record(RunEvent::TargetAttemptStarted {
+        model_turn_id: "turn-drop".into(),
+        attempt_id: "att-aborted".into(),
+        target_id: "target-1".into(),
+        backend_kind: crate::db::identity::BackendKind::Provider,
+        provider_id: Some("prov-1".into()),
+        provider_name: Some("Prov 1".into()),
+        worker_id: None,
+        worker_name: None,
+        engine_id: None,
+        route_purpose: None,
+        upstream_model: "model".into(),
+        protocol: "google-gemini/generate-content/v1beta".into(),
+        upstream_url: "http://127.0.0.1".into(),
+        cost_basis: None,
+    });
+    run.record(RunEvent::TargetAttemptFinished {
+        model_turn_id: "turn-drop".into(),
+        attempt_id: "att-aborted".into(),
+        status: "failed".into(),
+        status_code: None,
+        error_code: Some("attempt_aborted".into()),
+        error: None,
+        duration_ms: 10,
+        first_token_ms: None,
+        usage: None,
+        amounts: None,
+    });
+    // 模拟客户端在首字节前断开：未调用 finish() 即 Drop，触发 interrupted / observer_dropped。
+    drop(run);
+    observation.flush().await?;
+
+    let manifests_dir = directory
+        .path()
+        .join("observation-debug")
+        .join("pinned")
+        .join("manifests");
+    let pinned_count = std::fs::read_dir(&manifests_dir)?
+        .collect::<std::io::Result<Vec<_>>>()?
+        .into_iter()
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+        .count();
+    assert_eq!(
+        pinned_count, 0,
+        "interrupted observer_dropped run must not be promoted as RecoveredRequest"
+    );
+
+    observation.shutdown().await;
+    pool.close().await;
+    Ok(())
+}

@@ -3375,6 +3375,181 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn gemini_unsigned_thought_before_signed_call_preserves_replay_without_empty_delta() {
+        use serde_json::json;
+        use stravia_protocol_codec::accumulator::StreamResponseAccumulator;
+        use stravia_protocol_codec::transform::ProtocolTransform;
+
+        let (_, store, principal) =
+            projection_session_fixture("gemini-unsigned-thought-signed-call").await;
+        let source = replay_source(GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA, "gemini-4-neon");
+        let mut session = ClientProjectionSession::new(
+            Arc::clone(&store),
+            principal.clone(),
+            OPEN_RESPONSES_2026_04_24,
+        );
+        let pair = ProtocolTransform::global()
+            .bind(
+                OPEN_RESPONSES_2026_04_24,
+                GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA,
+            )
+            .expect("Gemini source Responses client pair");
+        session.begin_model_leg(
+            pair.thinking_carrier_facts(),
+            Vec::new(),
+            Some(source.clone()),
+        );
+        let (mut decoder, mut encoder) = pair.stream().expect("native stream stages").into_parts();
+        let frames = [
+            json!({"candidates": [{"content": {"role": "model", "parts": [{"text": "I will inspect Cargo.toml", "thought": true}]}}], "modelVersion": "gemini-4-neon"}),
+            json!({"candidates": [{"content": {"role": "model", "parts": [{"functionCall": {"id": "call_read", "name": "read", "args": {"path": "Cargo.toml"}}, "thoughtSignature": "native-call-signature"}]}, "finishReason": "STOP"}]}),
+        ];
+        let mut accumulator = StreamResponseAccumulator::default();
+        let mut events = Vec::new();
+        for frame in frames {
+            let bytes = format!("data: {frame}\n\n");
+            let deltas = decoder
+                .decode_chunk(bytes.as_bytes())
+                .expect("decode Gemini SSE");
+            accumulator.apply_all(&deltas);
+            for batch in session
+                .project_live_deltas(deltas, false)
+                .await
+                .expect("project live Gemini deltas")
+            {
+                events.extend(
+                    encoder
+                        .encode_deltas(batch.deltas())
+                        .expect("encode Responses deltas"),
+                );
+                session
+                    .report_delivery(batch, ProjectionDelivery::Sent)
+                    .await
+                    .expect("publish live markers");
+            }
+        }
+        let final_deltas = decoder.finish().expect("finish Gemini parser");
+        accumulator.apply_all(&final_deltas);
+        for batch in session
+            .project_live_deltas(final_deltas, true)
+            .await
+            .expect("complete live projection")
+        {
+            events.extend(
+                encoder
+                    .encode_deltas(batch.deltas())
+                    .expect("encode final deltas"),
+            );
+            session
+                .report_delivery(batch, ProjectionDelivery::Sent)
+                .await
+                .expect("publish final markers");
+        }
+
+        // 不得为纯签名载体发出空字符串 response.reasoning_text.delta。
+        let empty_reasoning_deltas = events
+            .iter()
+            .filter(|event| event.event.as_deref() == Some("response.reasoning_text.delta"))
+            .filter(|event| {
+                serde_json::from_str::<serde_json::Value>(&event.data)
+                    .ok()
+                    .and_then(|value| {
+                        value
+                            .get("delta")
+                            .and_then(|d| d.as_str())
+                            .map(str::is_empty)
+                    })
+                    .unwrap_or(false)
+            })
+            .count();
+        assert_eq!(
+            empty_reasoning_deltas, 0,
+            "signature-only reasoning carrier must not emit empty reasoning_text.delta events"
+        );
+
+        let completed = events
+            .iter()
+            .find(|event| event.event.as_deref() == Some("response.completed"))
+            .map(|event| {
+                serde_json::from_str::<serde_json::Value>(&event.data).unwrap()["response"].clone()
+            })
+            .expect("Responses terminal event");
+        let output = completed["output"]
+            .as_array()
+            .expect("Responses terminal output");
+
+        // 文本与工具签名是不同的权威块，各自保留 Marker，避免回放时误配签名。
+        let client_pair = ProtocolTransform::global()
+            .bind(OPEN_RESPONSES_2026_04_24, OPEN_RESPONSES_2026_04_24)
+            .expect("Responses replay pair");
+        let mut replay = client_pair
+            .decode_request(json!({"model": "gemini-4-neon", "input": output}))
+            .expect("decode client terminal output");
+        let live_references = crate::history_marker::history_marker_references(&replay.items);
+        assert_eq!(
+            live_references.len(),
+            2,
+            "thought text and the native call signature retain independent replay boundaries"
+        );
+
+        // 回放回到 Gemini 时，无签名思考与带签名的 functionCall 都必须完整还原。
+        crate::history_marker::resolve_request_markers(store.as_ref(), &principal, &mut replay)
+            .await
+            .expect("restore thinking marker");
+        let gemini_pair = ProtocolTransform::global()
+            .bind(
+                GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA,
+                GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA,
+            )
+            .expect("Gemini pair");
+        let replayed = gemini_pair
+            .encode_request(replay)
+            .expect("encode replay back to Gemini");
+        assert_eq!(
+            replayed.body["contents"][0]["parts"],
+            json!([
+                {"text": "I will inspect Cargo.toml", "thought": true},
+                {
+                    "functionCall": {
+                        "id": "call_read",
+                        "name": "read",
+                        "args": {"path": "Cargo.toml"}
+                    },
+                    "thoughtSignature": "native-call-signature"
+                }
+            ])
+        );
+
+        // 实时流式投影与非流式 staged 投影必须产生完全一致的客户端历史结构。
+        let mut canonical = accumulator.into_ai_response();
+        let staged = session
+            .project_staged(&mut canonical, &[])
+            .await
+            .expect("settle canonical response");
+        assert!(staged.references.is_empty());
+        assert_eq!(
+            crate::history_marker::history_marker_references(&canonical.items),
+            live_references
+        );
+        let unary =
+            stravia_protocol_codec::codec::open_responses::formatter::ResponsesResponseFormatter
+                .format_response(&canonical);
+        let live_history = client_pair
+            .decode_request(json!({"model": "gemini-4-neon", "input": output}))
+            .expect("live history");
+        let unary_history = client_pair
+            .decode_request(json!({"model": "gemini-4-neon", "input": unary["output"]}))
+            .expect("unary history");
+        assert!(
+            stravia_runtime_contract::protocol::ir::canonical::history_items_equal(
+                &live_history.items,
+                &unary_history.items,
+            ),
+            "live and unary projections must preserve the native signature boundaries"
+        );
+    }
+
+    #[tokio::test]
     async fn late_reasoning_completion_keeps_marker_before_following_text() {
         let (mut session, store, principal) =
             projection_session_fixture("late-marker-boundary-owner").await;
