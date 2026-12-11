@@ -31,6 +31,7 @@ fn anthropic_descriptor() -> ProviderDescriptor {
     ProviderDescriptor {
         provider_id: VENDOR_ID.into(),
         icon_svg: None,
+        image_reference_limits: Default::default(),
         catalog_id: Some(VENDOR_ID.into()),
         display_name: "Anthropic".into(),
         description: Some("Anthropic Messages API.".into()),

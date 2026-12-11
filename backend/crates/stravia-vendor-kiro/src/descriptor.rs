@@ -108,6 +108,7 @@ pub(super) fn descriptor() -> VendorDescriptor {
             description: None,
             website: Some("https://kiro.dev".into()),
             implementation: None,
+            image_reference_limits: Default::default(),
             channels: vec![
                 channel(
                     GOOGLE_CHANNEL,

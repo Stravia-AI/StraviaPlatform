@@ -31,8 +31,8 @@ use stravia_vendor_sdk::{
 
 use super::GenerationError;
 use super::execution::{
-    MAX_IMAGE_BYTES, MAX_REFERENCE_IMAGES, check_execution, deadline_error, inspect_image_async,
-    interruption, output_storage_error, publication_error, vendor_route_error,
+    MAX_IMAGE_BYTES, check_execution, deadline_error, inspect_image_async, interruption,
+    output_storage_error, publication_error, vendor_route_error,
 };
 use crate::Gateway;
 use crate::db::models::{RouteConfig, RoutePurpose};
@@ -48,7 +48,6 @@ use crate::rpm::RootRequest;
 
 pub const MAX_CLIENT_IMAGE_COUNT: usize = 10;
 pub const MAX_CLIENT_IMAGE_BYTES: usize = MAX_IMAGE_BYTES;
-pub const MAX_CLIENT_REFERENCE_IMAGES: usize = MAX_REFERENCE_IMAGES;
 const MAX_CONCURRENT_GENERATIONS: usize = 4;
 const DEFAULT_IMAGE_TIMEOUT: Duration = Duration::from_secs(600);
 
@@ -701,12 +700,6 @@ fn validate_openai_fields(
             "prompt must not be empty",
         ));
     }
-    if references.len() > MAX_REFERENCE_IMAGES {
-        return Err(ImageGatewayError::invalid_request(
-            Some("image"),
-            format!("Image generation accepts at most {MAX_REFERENCE_IMAGES} reference images"),
-        ));
-    }
     let count = validate_count(n, "n")?;
     let (size_ratio, size_res) = match size.as_deref() {
         Some(raw) => parse_openai_size(raw)?,
@@ -812,14 +805,6 @@ fn parse_gemini_image_request(
                         "inlineData must be a JSON object",
                     ));
                 };
-                if references.len() >= MAX_REFERENCE_IMAGES {
-                    return Err(ImageGatewayError::invalid_request(
-                        Some("contents.parts.inlineData"),
-                        format!(
-                            "Image generation accepts at most {MAX_REFERENCE_IMAGES} reference images"
-                        ),
-                    ));
-                }
                 let data = inline_obj
                     .get("data")
                     .and_then(Value::as_str)
@@ -1469,6 +1454,22 @@ impl ImageGenerationService {
             return Err(image_err);
         }
 
+        let deadline = Instant::now() + DEFAULT_IMAGE_TIMEOUT;
+        if let Err(error) = self
+            .gateway
+            .validate_vendor_image_references(&route, validated.references.len())
+            .await
+        {
+            let err = ImageGatewayError::from_generation_error(vendor_route_error(
+                error.into(),
+                &cancellation,
+                deadline,
+                None,
+            ));
+            reject_ingress(ingress_observer, "routing", &err);
+            return Err(err);
+        }
+
         // 5. Fail-fast URL download settings check before burning upstream quota.
         let download_settings = if validated.response_format == ImageResponseFormat::Url {
             if self.gateway.artifact_store().is_none() {
@@ -1508,8 +1509,6 @@ impl ImageGenerationService {
         } else {
             None
         };
-
-        let deadline = Instant::now() + DEFAULT_IMAGE_TIMEOUT;
 
         // 6. Validate and decode all reference images before starting upstream calls.
         let mut materialized_references = Vec::with_capacity(validated.references.len());
@@ -1933,7 +1932,7 @@ mod tests {
     }
 
     #[test]
-    fn gemini_image_request_collects_ordered_inline_data_across_turns_and_enforces_limit() {
+    fn gemini_image_request_collects_ordered_inline_data_across_turns() {
         let png = tiny_png_bytes();
         let b64 = BASE64_STANDARD.encode(&png);
         let body = json!({
@@ -1973,16 +1972,6 @@ mod tests {
         assert_eq!(parsed.count, 2);
         assert_eq!(parsed.aspect_ratio, Some(MediaImageAspectRatio::Wide));
         assert_eq!(parsed.resolution, Some(MediaImageResolution::TwoK));
-
-        // 6 inline images must fail with 400.
-        let six_parts: Vec<Value> = (0..6)
-            .map(|_| json!({ "inlineData": { "mimeType": "image/png", "data": b64 } }))
-            .collect();
-        let mut parts = vec![json!({ "text": "Too many refs" })];
-        parts.extend(six_parts);
-        let overflow = json!({ "contents": [{ "role": "user", "parts": parts }] });
-        let err = parse_gemini_image_request("nano-banana", &overflow).expect_err("over 5 refs");
-        assert_eq!(err.status_code, 400);
     }
 
     #[test]

@@ -32,6 +32,10 @@ struct ImageRouteFixture {
 }
 
 async fn setup_fixture() -> ImageRouteFixture {
+    setup_fixture_at("http://127.0.0.1:9/v1").await
+}
+
+async fn setup_fixture_at(base_url: &str) -> ImageRouteFixture {
     let data_dir = tempfile::tempdir().expect("temp data dir");
     let config = GatewayConfig {
         data_dir: data_dir.path().to_path_buf(),
@@ -43,10 +47,10 @@ async fn setup_fixture() -> ImageRouteFixture {
         .create_provider(CreateProvider {
             name: Some("Test Provider".into()),
             source: ProviderSourceInput::Custom {
-                vendor: "custom".into(),
+                vendor: "minimax".into(),
                 channel: "default".into(),
-                protocol: Some("openai-compatible".into()),
-                base_url: "http://127.0.0.1:9/v1".into(),
+                protocol: None,
+                base_url: base_url.into(),
                 models_source: None,
                 static_models: None,
             },
@@ -65,6 +69,10 @@ async fn setup_fixture() -> ImageRouteFixture {
             "img-upstream",
             json!({"input":["text","image"],"output":["image"]}),
         ),
+        (
+            "h3-alias",
+            json!({"input":["text","image"],"output":["image"]}),
+        ),
     ] {
         gateway
             .admin()
@@ -76,6 +84,8 @@ async fn setup_fixture() -> ImageRouteFixture {
                         "id": upstream,
                         "name": upstream,
                         "modalities": modalities,
+                        "capabilities": [if upstream == "chat-upstream" { "infer" } else { "media_image" }],
+                        "selector": (upstream == "h3-alias").then_some("MiniMax-H3-Image"),
                     }),
                     template_id: None,
                 },
@@ -84,9 +94,22 @@ async fn setup_fixture() -> ImageRouteFixture {
             .expect("manual model");
     }
 
-    for (model_id, purpose, upstream) in [
-        ("chat-route", RoutePurpose::Inference, "chat-upstream"),
-        ("img-route", RoutePurpose::ImageGeneration, "img-upstream"),
+    for (model_id, purpose, targets) in [
+        (
+            "chat-route",
+            RoutePurpose::Inference,
+            &[("chat-upstream", 0)][..],
+        ),
+        (
+            "img-route",
+            RoutePurpose::ImageGeneration,
+            &[("img-upstream", 1)][..],
+        ),
+        (
+            "img-mixed",
+            RoutePurpose::ImageGeneration,
+            &[("img-upstream", 1), ("h3-alias", 0)][..],
+        ),
     ] {
         gateway
             .admin()
@@ -95,20 +118,23 @@ async fn setup_fixture() -> ImageRouteFixture {
                 model_id: model_id.into(),
                 display_name: None,
                 balance: Some("traffic_equalization".into()),
-                targets: vec![CreateTarget {
-                    provider_id: provider.id.clone(),
-                    worker_id: None,
-                    worker_engine_id: None,
-                    model: upstream.into(),
-                    enabled: true,
-                    priority: Some(0),
-                    first_token_timeout_ms: None,
-                    target_retry_budget: None,
-                    target_cooldown_ms: None,
-                    max_queue_wait_ms: None,
-                    config_mode: None,
-                    thinking_level_map: Vec::new(),
-                }],
+                targets: targets
+                    .iter()
+                    .map(|&(upstream, priority)| CreateTarget {
+                        provider_id: provider.id.clone(),
+                        worker_id: None,
+                        worker_engine_id: None,
+                        model: upstream.into(),
+                        enabled: true,
+                        priority: Some(priority),
+                        first_token_timeout_ms: None,
+                        target_retry_budget: None,
+                        target_cooldown_ms: None,
+                        max_queue_wait_ms: None,
+                        config_mode: None,
+                        thinking_level_map: Vec::new(),
+                    })
+                    .collect(),
                 default_thinking_level: None,
                 billing: None,
             })
@@ -320,7 +346,13 @@ async fn openai_images_edits_parses_multipart_and_rejects_mask_and_overflow() {
         .unwrap();
     let (status, body) = read_json(response).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(body["error"]["message"].as_str().unwrap().contains("5"));
+    assert_eq!(body["error"]["code"], "reference_image_limit_exceeded");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("maximum: 5")
+    );
 }
 
 #[tokio::test]
@@ -380,4 +412,127 @@ async fn gemini_image_route_validates_auth_and_inline_data_limit_on_generate_and
 
     // Keep gateway alive cleanly.
     drop(fixture.gateway);
+}
+
+#[tokio::test]
+async fn image_reference_count_routes_only_to_compatible_targets() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let (tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let upstream = axum::Router::new().route(
+        "/v1/images/edits",
+        axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+            let tx = tx.clone();
+            async move {
+                tx.send(body).unwrap();
+                axum::Json(json!({"data":[{"b64_json": TINY_PNG_BASE64}], "output_format":"png"}))
+            }
+        }),
+    );
+    let upstream = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let fixture = setup_fixture_at(&base_url).await;
+    let data_uri = format!("data:image/png;base64,{TINY_PNG_BASE64}");
+
+    for (count, model) in [
+        (5, "img-upstream"),
+        (6, "MiniMax-H3-Image"),
+        (16, "MiniMax-H3-Image"),
+    ] {
+        let response = fixture
+            .app
+            .clone()
+            .oneshot(
+                Request::post("/v1/images/edits")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, format!("Bearer {}", fixture.api_key))
+                    .body(Body::from(
+                        json!({
+                            "model": "img-mixed", "prompt": "combine the images",
+                            "image": vec![&data_uri; count - 1],
+                            "images": [{"image_url": &data_uri}],
+                            "response_format": "b64_json"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (status, body) = read_json(response).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let wire = requests.try_recv().unwrap();
+        assert_eq!(wire["model"], model);
+        assert_eq!(wire["images"].as_array().unwrap().len(), count);
+    }
+
+    let boundary = "----ImageReferenceBoundary";
+    let mut multipart = format!("--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nimg-mixed\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\ncombine the images\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\nb64_json\r\n").into_bytes();
+    for _ in 0..6 {
+        multipart.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"image[]\"; filename=\"ref.png\"\r\nContent-Type: image/png\r\n\r\n").as_bytes());
+        multipart.extend_from_slice(TINY_PNG_BYTES);
+        multipart.extend_from_slice(b"\r\n");
+    }
+    multipart.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    let response = fixture
+        .app
+        .clone()
+        .oneshot(
+            Request::post("/v1/images/edits")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .header(header::AUTHORIZATION, format!("Bearer {}", fixture.api_key))
+                .body(Body::from(multipart))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (status, body) = read_json(response).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let wire = requests.try_recv().unwrap();
+    assert_eq!(wire["model"], "MiniMax-H3-Image");
+    assert_eq!(wire["images"].as_array().unwrap().len(), 6);
+
+    for count in [6, 17] {
+        let mut parts = vec![json!({"text":"combine the images"})];
+        parts.extend(
+            (0..count)
+                .map(|_| json!({"inlineData": {"mimeType":"image/png", "data":TINY_PNG_BASE64}})),
+        );
+        let response = fixture
+            .app
+            .clone()
+            .oneshot(
+                Request::post("/v1beta/models/img-mixed:generateContent")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, format!("Bearer {}", fixture.api_key))
+                    .body(Body::from(
+                        json!({"contents": [{"role":"user", "parts":parts}]}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (status, body) = read_json(response).await;
+        if count == 6 {
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let wire = requests.try_recv().unwrap();
+            assert_eq!(wire["model"], "MiniMax-H3-Image");
+            assert_eq!(wire["images"].as_array().unwrap().len(), count);
+        } else {
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("maximum: 16")
+            );
+            assert!(
+                requests.try_recv().is_err(),
+                "must not call any upstream on overflow"
+            );
+        }
+    }
+    upstream.abort();
 }

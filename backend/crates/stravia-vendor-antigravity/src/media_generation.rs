@@ -11,6 +11,10 @@ use stravia_vendor_sdk::{
 
 use crate::{client, wire};
 
+/// Known catalog/AICode image Model IDs governed by the captured agy tool contract.
+/// Do not extend this to unknown image models or Gemini public API limits.
+pub(crate) const IMAGE_REFERENCE_LIMITS: &[(&str, usize)] = &[("gemini-3.1-flash-image", 3)];
+
 const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_ENCODED_IMAGE_BYTES: usize = MAX_IMAGE_BYTES.div_ceil(3) * 4;
 const MAX_RESPONSE_BYTES: usize = MAX_ENCODED_IMAGE_BYTES + 2 * 1024 * 1024;
@@ -59,7 +63,14 @@ pub(crate) fn generate(
             .as_deref()
             .filter(|model| !model.trim().is_empty()))
         .ok_or_else(|| invalid("Antigravity requires an upstream image model"))?;
-    let body = build_request(&request)?;
+    let body = build_request(
+        provider.model.as_deref().unwrap_or_default(),
+        provider
+            .model_metadata
+            .as_ref()
+            .and_then(|metadata| metadata.selector.as_deref()),
+        &request,
+    )?;
     let project = client::project(host, provider)?;
     let envelope = build_envelope(
         &project,
@@ -93,9 +104,24 @@ pub(crate) fn generate(
     decode_response(response, &headers)
 }
 
-fn build_request(request: &MediaImageRequest) -> Result<Value, PluginError> {
+fn build_request(
+    model: &str,
+    selector: Option<&str>,
+    request: &MediaImageRequest,
+) -> Result<Value, PluginError> {
     if request.prompt.trim().is_empty() {
         return Err(invalid("Antigravity image prompt must not be empty"));
+    }
+    let limit = stravia_vendor_sdk::resolve_image_reference_limit(model, selector, |model| {
+        IMAGE_REFERENCE_LIMITS
+            .iter()
+            .find_map(|&(id, limit)| (id == model).then_some(limit))
+    });
+    if request.references.len() > limit {
+        return Err(common::plugin_error(
+            ErrorKind::Invalid,
+            format!("Antigravity image editing accepts at most {limit} reference images"),
+        ));
     }
     let mut parts = Vec::with_capacity(request.references.len() + 1);
     parts.push(json!({"text":request.prompt}));
@@ -354,7 +380,9 @@ mod tests {
             resolution: None,
         };
         assert!(matches!(
-            build_request(&request).unwrap_err().kind,
+            build_request("gemini-3.1-flash-image", None, &request)
+                .unwrap_err()
+                .kind,
             ErrorKind::Invalid
         ));
         request.prompt = "paint".into();
@@ -378,9 +406,104 @@ mod tests {
         ] {
             request.references = vec![reference];
             assert!(matches!(
-                build_request(&request).unwrap_err().kind,
+                build_request("gemini-3.1-flash-image", None, &request)
+                    .unwrap_err()
+                    .kind,
                 ErrorKind::Invalid
             ));
+        }
+    }
+
+    #[test]
+    fn reference_limits_match_descriptor_for_known_and_unknown_model_boundaries() {
+        let descriptor = crate::descriptor().providers.remove(0);
+        assert_eq!(
+            descriptor.image_reference_limits,
+            std::collections::BTreeMap::from([("gemini-3.1-flash-image".to_owned(), 3)])
+        );
+        for (model, selector, limit) in [
+            ("gemini-3.1-flash-image", None, 3),
+            ("unknown-image-model", None, 5),
+            ("gemini-3.1-flash-image-preview", None, 5),
+            ("imagen-4", None, 5),
+            ("account-image-model", Some("gemini-3.1-flash-image"), 3),
+            ("account-image-model", Some(" gemini-3.1-flash-image "), 3),
+            ("gemini-3.1-flash-image", Some("unknown-selector"), 3),
+            ("gemini-3.1-flash-image", Some(" "), 3),
+            ("account-image-model", Some("unknown-selector"), 5),
+            ("account-image-model", Some(" "), 5),
+        ] {
+            assert_eq!(descriptor.max_image_references_for(model, selector), limit);
+            let mut request = MediaImageRequest {
+                prompt: "Edit the references".into(),
+                references: (0..limit)
+                    .map(|_| MediaReference {
+                        media_type: "image/png".into(),
+                        bytes: png(),
+                    })
+                    .collect(),
+                aspect_ratio: None,
+                resolution: None,
+            };
+            let body = build_request(model, selector, &request).unwrap();
+            assert_eq!(
+                body["contents"][0]["parts"].as_array().unwrap().len(),
+                limit + 1
+            );
+            request.references.push(request.references[0].clone());
+            assert!(matches!(
+                build_request(model, selector, &request).unwrap_err().kind,
+                ErrorKind::Invalid
+            ));
+        }
+    }
+
+    #[test]
+    fn reference_limit_resolves_known_selector_then_route_model_id() {
+        for (model, selector, limit) in [
+            ("gemini-3.1-flash-image", "account-image-selector", 3),
+            ("account-image-model", "gemini-3.1-flash-image", 3),
+            ("account-image-model", " gemini-3.1-flash-image ", 3),
+            ("gemini-3.1-flash-image", " ", 3),
+            ("account-image-model", "account-image-selector", 5),
+            ("account-image-model", " ", 5),
+        ] {
+            let provider = ProviderSnapshot {
+                provider_id: "antigravity".into(),
+                channel: "oauth".into(),
+                base_url: crate::BASE_URL.into(),
+                protocol: "google-gemini".into(),
+                options: Default::default(),
+                credentials: Default::default(),
+                model: Some(model.into()),
+                model_metadata: Some(stravia_vendor_sdk::ModelMetadata {
+                    selector: Some(selector.into()),
+                    ..Default::default()
+                }),
+                client_headers: Vec::new(),
+                operation_metadata: Default::default(),
+            };
+            let error = generate(
+                &GuestHost::new(),
+                &provider,
+                MediaImageRequest {
+                    prompt: "Edit the references".into(),
+                    references: (0..=limit)
+                        .map(|_| MediaReference {
+                            media_type: "image/png".into(),
+                            bytes: png(),
+                        })
+                        .collect(),
+                    aspect_ratio: None,
+                    resolution: None,
+                },
+            )
+            .unwrap_err();
+            assert!(matches!(error.kind, ErrorKind::Invalid));
+            assert_eq!(
+                error.message,
+                format!("Antigravity image editing accepts at most {limit} reference images")
+            );
         }
     }
 
@@ -399,15 +522,19 @@ mod tests {
 
     #[test]
     fn image_envelope_matches_cli_1_5_20_shape_and_omits_image_size() {
-        let body = build_request(&MediaImageRequest {
-            prompt: "a red cube".into(),
-            references: vec![MediaReference {
-                media_type: "image/png".into(),
-                bytes: png(),
-            }],
-            aspect_ratio: Some(MediaImageAspectRatio::Wide),
-            resolution: Some(stravia_vendor_sdk::MediaImageResolution::TwoK),
-        })
+        let body = build_request(
+            "imagen-4",
+            None,
+            &MediaImageRequest {
+                prompt: "a red cube".into(),
+                references: vec![MediaReference {
+                    media_type: "image/png".into(),
+                    bytes: png(),
+                }],
+                aspect_ratio: Some(MediaImageAspectRatio::Wide),
+                resolution: Some(stravia_vendor_sdk::MediaImageResolution::TwoK),
+            },
+        )
         .unwrap();
         assert_eq!(
             body["generationConfig"]["imageConfig"],

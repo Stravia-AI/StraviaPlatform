@@ -176,6 +176,7 @@ impl VendorGuest for ManagementContractVendor {
                 capabilities,
                 website: None,
                 implementation: None,
+                image_reference_limits: Default::default(),
                 config_groups: vec![ConfigGroup {
                     id: "connection".into(),
                     label: crate::messages::connection(),
@@ -806,6 +807,7 @@ fn core_test_descriptor() -> VendorDescriptor {
             capabilities: union_caps,
             website: None,
             implementation: None,
+            image_reference_limits: Default::default(),
             config_groups: Vec::new(),
             config_fields: vec![
                 ConfigField {

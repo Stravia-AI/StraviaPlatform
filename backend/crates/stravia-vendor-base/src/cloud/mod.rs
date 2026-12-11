@@ -1911,6 +1911,7 @@ fn descriptor_base(
     ProviderDescriptor {
         provider_id: vendor_id.into(),
         icon_svg: None,
+        image_reference_limits: Default::default(),
         catalog_id: Some(vendor_id.into()),
         display_name: display_name.into(),
         description: Some(format!("Built-in {display_name} vendor integration")),

@@ -261,6 +261,7 @@ impl Operation<'_, '_> {
                     .media_routing
                     .as_ref()
                     .is_some_and(|plan| plan.mode == MediaRoutingMode::Native),
+                image_reference_count: 0,
             }),
         };
         if std::mem::take(&mut prepared.continuation_send_reset) {

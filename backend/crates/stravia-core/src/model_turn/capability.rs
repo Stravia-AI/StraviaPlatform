@@ -198,6 +198,32 @@ impl Gateway {
         Ok(())
     }
 
+    fn independent_vendor_selector(&self, image_reference_count: usize) -> RouteSelector {
+        RouteSelector::new(
+            self.storage.clone(),
+            self.cache_affinity.clone(),
+            self.generation_chains.continuation_lookup(),
+            self.route_policy_state.clone(),
+            self.custom_currency.clone(),
+        )
+        .with_worker_registry(self.worker_connection_registry.clone())
+        .with_image_references(&self.vendor_plugins, image_reference_count)
+    }
+
+    /// Reject unsupported image counts before acquiring the reference bytes.
+    pub(crate) async fn validate_vendor_image_references(
+        &self,
+        route: &RouteConfig,
+        count: usize,
+    ) -> Result<(), super::ModelTurnError> {
+        if count == 0 {
+            return Ok(());
+        }
+        self.independent_vendor_selector(count)
+            .check_image_references(route)
+            .await
+    }
+
     /// Executes one independent full-search or image operation through the
     /// same Route policy as model turns. Only a typed upstream failure after a
     /// real `UpstreamStarted` event is eligible for retry or failover.
@@ -227,20 +253,16 @@ impl Gateway {
         .await?;
         self.validate_vendor_route_capability(route, capability).await?;
 
-        let requires_image =
-            matches!(&request, VendorRequest::MediaImage(request) if !request.references.is_empty());
+        let image_reference_count = match &request {
+            VendorRequest::MediaImage(request) => request.references.len(),
+            _ => 0,
+        };
+        let requires_image = image_reference_count > 0;
         let estimated_input_tokens = estimated_input_tokens(&request);
         let mut capability_observation =
             CapabilityObservation::new(context.observer.clone(), route, estimated_input_tokens);
 
-        let selector = RouteSelector::new(
-            self.storage.clone(),
-            self.cache_affinity.clone(),
-            self.generation_chains.continuation_lookup(),
-            self.route_policy_state.clone(),
-            self.custom_currency.clone(),
-        )
-        .with_worker_registry(self.worker_connection_registry.clone());
+        let selector = self.independent_vendor_selector(image_reference_count);
         let mut last_error: Option<RouteFailure> = None;
         let mut vendor_leases: BTreeMap<String, PreparedVendorExecution> = BTreeMap::new();
         let mut excluded = std::collections::HashSet::new();
@@ -405,7 +427,11 @@ impl Gateway {
                     target_provider_id.as_str(),
                     target_model_id.as_str(),
                     capability,
-                ).await? {
+                ).await? || (image_reference_count > 0 && prepared.as_ref().is_some_and(|execution| {
+                    let selector = execution.provider().model_metadata.as_ref()
+                        .and_then(|metadata| metadata.selector.as_deref());
+                    image_reference_count > execution.descriptor().max_image_references_for(target_model_id.as_str(), selector)
+                })) {
                     break;
                 }
                 let sent = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -456,6 +482,7 @@ impl Gateway {
                             capability,
                             requires_video: false,
                             requires_image,
+                            image_reference_count,
                         }),
                     });
                     attempt_context.model_turn_id = Some(capability_observation.id.clone());

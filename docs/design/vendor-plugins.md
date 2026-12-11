@@ -54,6 +54,7 @@
 同一连接可声明普通推理、完整搜索、媒体生成及独立的额度读取，也可仅有其中一项。按实际 Profile、channel 和 Provider Model 校验，不能从同包其他 Profile 推定。
 推理、完整搜索与生图都通过 Provider Model → Target → Route，专用模型不冒充聊天模型。完整搜索不是 Local Web Provider；独立执行与报告见[联网搜索](web-search.md)，图片能力与适配器见[媒体生成](media-generation.md#route-与-provider-接入)。
 
+- 支持生图的 Profile 在 `image_reference_limits` 中维护模型 ID 到参考图张数上限。精确命中的上游 selector 优先，其次是登记的模型 ID；均未知时按 5 张处理。此映射不赋予图片输入或输出资格，修改无需重新同步目录。
 - `base` 用上次成功目录快照启动，无快照用内嵌清单；后台成功刷新整体切换，失败保留当前版本。只注册能映射到已实现认证和协议的 Profile。
 - 删除目录条目后禁止用它新建连接，保留存量连接执行；使用已删除 Catalog scope 的模型同步明确报告 `ProviderNotFound`。
 - 模型集合由显式配置、账号发现或 channel 声明的目录策略决定。账号发现失败不伪装为目录成功；Core Canonical Model 仅可富化已经确定的成员，不扩展集合。

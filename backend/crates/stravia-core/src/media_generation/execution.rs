@@ -20,9 +20,8 @@ use crate::{
     plugin::{VendorCallContext, VendorRequest},
 };
 
-// 平台对一次调用的素材预算；供应商更小的限制必须由插件明确拒绝。
-pub(crate) const MAX_REFERENCE_IMAGES: usize = 5;
 pub(super) const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_REFERENCE_BYTES: usize = 160 * 1024 * 1024;
 const MAX_IMAGE_EDGE: u32 = 8192;
 const MAX_IMAGE_PIXELS: u64 = 25_000_000;
 
@@ -99,14 +98,6 @@ pub(crate) fn parse_input(input: &Value) -> Result<GenerateRequest, GenerationEr
                 ));
             }
             let references = input.reference_images.as_deref().unwrap_or_default();
-            if references.len() > MAX_REFERENCE_IMAGES {
-                return Err(GenerationError::new(
-                    "reference_image_limit_exceeded",
-                    format!(
-                        "Image generation accepts at most {MAX_REFERENCE_IMAGES} reference images"
-                    ),
-                ));
-            }
             if references.iter().any(|reference| {
                 if reference.starts_with("stravia://artifacts/") {
                     ArtifactId::from_reference(reference).is_err()
@@ -315,6 +306,11 @@ async fn generate_image_parsed(
 ) -> Result<Value, GenerationError> {
     let references = input.reference_images.unwrap_or_default();
     let route = config::validated_image_route_for_principal(gateway, &principal).await?;
+    check_execution(&cancellation, deadline)?;
+    gateway
+        .validate_vendor_image_references(&route, references.len())
+        .await
+        .map_err(|error| vendor_route_error(error.into(), &cancellation, deadline, None))?;
     let download_settings = crate::media::ingest::settings(gateway)
         .await
         .map_err(|error| {
@@ -577,6 +573,7 @@ async fn materialize_references(
         })
         .unwrap_or_default();
     let mut references = Vec::with_capacity(blocks.len().saturating_sub(1));
+    let mut total_bytes = 0;
     for block in blocks {
         let ContentBlock::Image {
             source: MediaSource::Url(reference),
@@ -596,6 +593,13 @@ async fn materialize_references(
             return Err(GenerationError::new(
                 "unsupported_reference_image",
                 "Reference image exceeds the 32 MiB limit",
+            ));
+        }
+        total_bytes += bytes.len();
+        if total_bytes > MAX_REFERENCE_BYTES {
+            return Err(GenerationError::new(
+                "unsupported_reference_image",
+                "Reference images exceed the combined 160 MiB limit",
             ));
         }
         let (media_type, _, _) = inspect_image_async(
@@ -778,10 +782,21 @@ pub(super) fn vendor_route_error(
             }
             GenerationError::new("upstream_generation_failed", message)
         }
-        _ => GenerationError::new(
-            "upstream_generation_failed",
-            "Upstream image generation failed",
-        ),
+        _ => {
+            if let Some(error) =
+                error.downcast_ref::<stravia_runtime_contract::model_turn::ModelTurnError>()
+                && error.code == "reference_image_limit_exceeded"
+            {
+                return GenerationError::new(
+                    "reference_image_limit_exceeded",
+                    error.message.clone(),
+                );
+            }
+            GenerationError::new(
+                "upstream_generation_failed",
+                "Upstream image generation failed",
+            )
+        }
     }
 }
 

@@ -338,6 +338,20 @@ impl VendorPlugins {
             .ok_or_else(|| anyhow::anyhow!("vendor plugin is unavailable"))
     }
 
+    /// Read the installed profile's per-model editing limit without cloning its descriptor.
+    pub(crate) fn max_image_references(
+        &self,
+        vendor_id: &str,
+        model_id: &str,
+        selector: Option<&str>,
+    ) -> anyhow::Result<usize> {
+        resolved_entry(&self.entries.read(), vendor_id)
+            .and_then(|entry| entry.loaded.as_ref())
+            .and_then(|plugin| plugin.component.descriptor().provider(vendor_id))
+            .map(|profile| profile.max_image_references_for(model_id, selector))
+            .ok_or_else(|| anyhow::anyhow!("vendor plugin is unavailable"))
+    }
+
     /// Replace the base vendor's reported provider set with the profiles the
     /// guest derived from the latest catalog snapshot. The swap only changes
     /// the effective descriptor view — the compiled component, install record

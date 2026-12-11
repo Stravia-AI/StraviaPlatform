@@ -17,7 +17,8 @@ use super::{
 /// image model identifier sent to `/backend-api/codex/images/{generations,edits}`.
 pub(crate) const IMAGE_MODEL: &str = "gpt-image-2";
 
-const MAX_EDIT_IMAGES: usize = 5;
+/// Exact upstream Model IDs covered by the captured Codex CLI reference limit.
+pub(crate) const IMAGE_REFERENCE_LIMITS: &[(&str, usize)] = &[(IMAGE_MODEL, 5)];
 const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_ENCODED_IMAGE_BYTES: usize = MAX_IMAGE_BYTES.div_ceil(3) * 4;
 // Non-streaming Images API JSON carries one `b64_json` image plus small metadata.
@@ -88,9 +89,13 @@ fn encode_request(
     if request.prompt.trim().is_empty() {
         return Err(invalid("image prompt must not be empty"));
     }
-    if request.references.len() > MAX_EDIT_IMAGES {
+    let limit = IMAGE_REFERENCE_LIMITS
+        .iter()
+        .find_map(|&(id, limit)| (id == model).then_some(limit))
+        .unwrap_or(stravia_vendor_sdk::DEFAULT_IMAGE_REFERENCE_LIMIT);
+    if request.references.len() > limit {
         return Err(invalid(format!(
-            "Codex image editing accepts at most {MAX_EDIT_IMAGES} reference images"
+            "Codex image editing accepts at most {limit} reference images"
         )));
     }
     let quality = mapped_quality(request.resolution);
@@ -399,6 +404,39 @@ mod tests {
             resolution: None,
         };
         assert!(encode_request(IMAGE_MODEL, &too_many).is_err());
+    }
+
+    #[test]
+    fn reference_limits_match_descriptor_for_known_and_unknown_model_boundaries() {
+        let descriptor = crate::descriptor().providers.remove(0);
+        assert_eq!(
+            descriptor.image_reference_limits,
+            BTreeMap::from([(IMAGE_MODEL.to_owned(), 5)])
+        );
+        for model in [IMAGE_MODEL, "unknown-image-model", "gpt-image-2-preview"] {
+            assert_eq!(descriptor.max_image_references(model), 5);
+            let mut request = MediaImageRequest {
+                prompt: "Edit the references".into(),
+                references: (0..5)
+                    .map(|_| MediaReference {
+                        media_type: "image/png".into(),
+                        bytes: sample_png(),
+                    })
+                    .collect(),
+                aspect_ratio: None,
+                resolution: None,
+            };
+            let (path, body) = encode_request(model, &request).unwrap();
+            assert_eq!(path, "/images/edits");
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["model"], model);
+            assert_eq!(body["images"].as_array().unwrap().len(), 5);
+            request.references.push(request.references[0].clone());
+            assert!(matches!(
+                encode_request(model, &request).unwrap_err().kind,
+                stravia_vendor_sdk::ErrorKind::Invalid
+            ));
+        }
     }
 
     #[test]

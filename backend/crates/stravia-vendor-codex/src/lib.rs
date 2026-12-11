@@ -70,6 +70,10 @@ pub fn descriptor() -> VendorDescriptor {
         kind: VendorKind::Dedicated,
         providers: vec![ProviderDescriptor {
             provider_id: VENDOR_ID.into(),
+            image_reference_limits: media_generation::IMAGE_REFERENCE_LIMITS
+                .iter()
+                .map(|&(model, limit)| (model.to_owned(), limit))
+                .collect(),
             catalog_id: Some(CATALOG_ID.into()),
             icon_svg: Some(
                 include_str!("../../../../frontend/stravia-webui/src/assets/icons/openai.svg")

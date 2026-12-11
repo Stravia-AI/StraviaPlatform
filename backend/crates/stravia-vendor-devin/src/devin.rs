@@ -133,6 +133,7 @@ pub(crate) fn descriptor() -> VendorDescriptor {
             capabilities,
             website: None,
             implementation: None,
+            image_reference_limits: Default::default(),
             config_groups: Vec::new(),
             config_fields: Vec::new(),
             network: NetworkDeclaration {

@@ -1064,7 +1064,6 @@ async fn invalid_arguments_and_unsafe_references_never_start_generation() {
         json!({"type":"image","input":{"prompt":"hello","quality":"high"}}),
         json!({"type":"image","input":{"prompt":"hello","aspect_ratio":"2:1"}}),
         json!({"type":"image","input":{"prompt":"hello","resolution":null}}),
-        json!({"type":"image","input":{"prompt":"hello","reference_images":vec![reference.clone();6]}}),
         json!({"type":"image","input":{"prompt":"hello","reference_images":[format!("{reference}:download")]}}),
         json!({"type":"image","input":{"prompt":"hello","reference_images":[format!("data:image/png;base64,{PNG}")]}}),
         json!({"type":"image","input":{"prompt":"hello","reference_images":["http://127.0.0.1/private.png"]}}),
@@ -1073,6 +1072,16 @@ async fn invalid_arguments_and_unsafe_references_never_start_generation() {
         assert_eq!(result.is_error, Some(true), "{arguments}: {result:?}");
         assert!(result.structured_content.unwrap().get("path").is_none());
     }
+    let result = call_generate(
+        &client,
+        json!({"type":"image","input":{"prompt":"hello","reference_images":vec![reference;6]}}),
+    )
+    .await;
+    assert_eq!(result.is_error, Some(true), "{result:?}");
+    assert_eq!(
+        result.structured_content.unwrap()["error"]["code"],
+        "reference_image_limit_exceeded"
+    );
     assert!(fixture.requests.lock().is_empty());
 }
 

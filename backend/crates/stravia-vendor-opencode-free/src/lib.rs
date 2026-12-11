@@ -448,6 +448,7 @@ pub fn descriptor() -> VendorDescriptor {
             capabilities,
             website: Some("https://opencode.ai".into()),
             implementation: None,
+            image_reference_limits: Default::default(),
             config_groups: vec![
                 ConfigGroup {
                     id: "credentials".into(),

@@ -24,7 +24,7 @@
 | `input.prompt` | 必填非空白。 |
 | `input.aspect_ratio` | 可选，`1:1`、`3:4`、`4:3`、`9:16`、`16:9`。 |
 | `input.resolution` | 可选，`1K`、`2K`、`4K`。 |
-| `input.reference_images` | 最多 5 项；顺序对应「图 1、图 2……」。省略或空数组表示文生图。 |
+| `input.reference_images` | 顺序对应「图 1、图 2……」；数量取决于所选 Route 的模型。省略或空数组表示文生图。 |
 
 拒绝未知字段；不接受调用方覆盖 model、provider、route，也不接受 count、action 或历史图片索引。
 尺寸档位只是偏好，映射由所选适配器决定，可能近似或使用供应商默认值。
@@ -32,7 +32,7 @@
 
 ## 图片输入与产物
 
-接受不带选择器的所属 Principal Artifact 引用或公网 HTTP(S) 图片 URL。参考图只支持 JPEG、PNG、WebP，每张最多 32 MiB、25 百万像素，单边不超过 8,192 像素；供应商可有更严限制。
+接受不带选择器的所属 Principal Artifact 引用或公网 HTTP(S) 图片 URL。参考图只支持 JPEG、PNG、WebP，每张最多 32 MiB、25 百万像素，单边不超过 8,192 像素；工具的参考图合计最多 160 MiB，供应商可有更严限制。
 不接受客户端路径或 inline base64；本地文件走 [Artifact 上传](agent-core.md#artifact-与单请求上传)。
 公网输入先安全收存并校验，不透传原始 URL；上游不接收 `stravia://` 引用。
 
@@ -58,8 +58,8 @@ Route 的 `purpose` 是单一用途，不和 `inference`（对话推理）或 `w
 
 - 图片输出资格按 Provider Model 的原始登记判定。缺失、空输出集合、仅有图片输入都不等于图片输出；
   强制可用不能绕过资格。绑定、候选查询和执行前均校验。
-- 一个图片 Route 可混合文本输入与支持参考图的模型。带参考图时还要求实际模型明确登记图片输入；
-  资格在重新选路与发送前复验，不依据旧附件标志。
+- 一个图片 Route 可混合文本输入与支持参考图的模型。带参考图时只调度明确登记图片输入且支持该张数的 Target；
+  插件按模型声明上限，未声明的模型最多 5 张，不设统一张数上限。若 Route 内没有模型支持该张数，返回 `reference_image_limit_exceeded`，不会截断，也不会改走别的 Route。资格在重新选路与发送前复验，不依据旧附件标志。
 - 输出模态漂移时保留 Target 及绑定，排除失配项，兼容目标仍可执行。
   适配器能力与输出登记分开校验：其他适配器不兼容不能静默跳过，禁用项不参与运行态适配器检查。
 - 没有可执行目标时在上游发送前失败。`media_generation_targets_purpose_mismatch` 指向登记或 Target 失配，不是启用状态错误。
@@ -174,8 +174,8 @@ Antigravity 只给明确政策 `finishMessage` 的拒绝也归类为 `ContentFil
 - **OpenAI 端点契约**：
   - 支持 `size`（`auto` 或 `WxH`，映射为平台 `aspect_ratio` / `resolution`）、可选扩展字段 `aspect_ratio` / `resolution`、`n`（1–10，默认 1；`n > 1` 以有界并发多次调用上游，首错即取消其余并发调用并按序返回）及 `response_format`（`b64_json` 默认，或 `url`）。
   - `response_format: "url"` 将生成图片收存到当前 Principal 的 `ArtifactStore`，并签发 15 分钟有效 `download_url`（需已配置 `client_base_url`，生成前校验）。
-  - `/v1/images/edits` 支持 `image` / `image[]` 多图上传及 JSON `image` / `images`；遵循同一参考图预算（JPEG/PNG/WebP、单张 ≤ 32 MiB、≤ 25MP、单边 ≤ 8,192 像素、最多 5 张）。传入 `mask` 返回 `400 unsupported_parameter`，不静默忽略；`quality` / `style` / `user` 等通用字段接受兼容。
+  - `/v1/images/edits` 支持 `image` / `image[]` 多图上传及 JSON `image` / `images`；参考图为 JPEG/PNG/WebP、单张 ≤ 32 MiB、≤ 25 MP、单边 ≤ 8,192 像素。张数沿用 Route 的模型限制，不兼容时返回 `400 reference_image_limit_exceeded`。请求体预算独立于张数。传入 `mask` 返回 `400 unsupported_parameter`，不静默忽略；`quality` / `style` / `user` 等通用字段接受兼容。
 - **Gemini 端点契约**：
   - 复用 `/v1beta/models/{model}:generateContent` 与 `:streamGenerateContent`；按 `model` 查找 Route 用途，`image_generation` 分流到生图执行器，`inference` 维持原对话管线不变。
-  - 按顺序收集全部 `contents[].parts[]` 中的 `inlineData` 作为参考图（最多 5 张，超出返回 `400 INVALID_ARGUMENT`），支持多轮连续改图；支持 `generationConfig.candidateCount`（1–10）、`imageConfig.aspectRatio` 与 `imageConfig.imageSize`。
+  - 按顺序收集全部 `contents[].parts[]` 中的 `inlineData` 作为参考图，不兼容 Route 内模型张数时返回 `400 INVALID_ARGUMENT`。支持多轮连续改图、`generationConfig.candidateCount`（1–10）、`imageConfig.aspectRatio` 与 `imageConfig.imageSize`。
   - `:streamGenerateContent` 在生成完成后以单帧 SSE（`data: <GenerateContentResponse>\n\n`）返回，兼容固定走流式端点的 Gemini SDK。

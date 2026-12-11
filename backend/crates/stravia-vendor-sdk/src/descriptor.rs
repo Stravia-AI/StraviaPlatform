@@ -614,6 +614,11 @@ pub struct ProviderDescriptor {
     pub channels: Vec<ChannelDescriptor>,
     /// Union of all channel capabilities, used for coarse admission.
     pub capabilities: BTreeSet<Capability>,
+    /// Maximum reference images per image editing request, keyed by exact model ID.
+    /// Omitted model IDs use [`DEFAULT_IMAGE_REFERENCE_LIMIT`]. This does not
+    /// grant image input or output capability to any model.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub image_reference_limits: BTreeMap<String, usize>,
     /// Named form sections referenced by config fields.
     #[serde(default)]
     pub config_groups: Vec<ConfigGroup>,
@@ -671,7 +676,37 @@ pub struct VendorDescriptor {
 /// Maximum number of transport shapes declared by one component.
 pub const MAX_EGRESS_SHAPES: usize = 64;
 
+/// Reference image limit when a media plugin does not declare a model limit.
+pub const DEFAULT_IMAGE_REFERENCE_LIMIT: usize = 5;
+
+/// Resolve an editing limit by known upstream selector, then configured model ID.
+/// An omitted or unrecognized selector does not override a known model ID.
+pub fn resolve_image_reference_limit(
+    model_id: &str,
+    selector: Option<&str>,
+    lookup: impl Fn(&str) -> Option<usize>,
+) -> usize {
+    selector
+        .map(str::trim)
+        .filter(|selector| !selector.is_empty() && *selector != model_id)
+        .and_then(&lookup)
+        .or_else(|| lookup(model_id))
+        .unwrap_or(DEFAULT_IMAGE_REFERENCE_LIMIT)
+}
+
 impl ProviderDescriptor {
+    /// Resolve the maximum reference count for the configured model ID.
+    pub fn max_image_references(&self, model_id: &str) -> usize {
+        self.max_image_references_for(model_id, None)
+    }
+
+    /// Resolve the editing limit, preferring a recognized upstream selector when present.
+    pub fn max_image_references_for(&self, model_id: &str, selector: Option<&str>) -> usize {
+        resolve_image_reference_limit(model_id, selector, |id| {
+            self.image_reference_limits.get(id).copied()
+        })
+    }
+
     /// Resolve the effective catalog provider scope id for a channel, falling
     /// back from the selected channel's `catalog_id` to the provider-level
     /// `catalog_id`. Blank values are treated as unset.
@@ -732,6 +767,7 @@ mod tests {
             capabilities,
             website: None,
             implementation: None,
+            image_reference_limits: Default::default(),
             config_groups: Vec::new(),
             config_fields: Vec::new(),
             network: NetworkDeclaration::default(),

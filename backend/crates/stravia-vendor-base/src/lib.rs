@@ -653,6 +653,91 @@ stravia_vendor_sdk::export_vendor!(BaseVendor);
 mod tests {
     use super::*;
 
+    pub(super) fn assert_image_reference_boundary(
+        provider_id: &str,
+        model: &str,
+        selector: Option<&str>,
+        limit: usize,
+        build: impl Fn(
+            Option<&str>,
+            &stravia_vendor_sdk::MediaImageRequest,
+        ) -> Result<Vec<u8>, PluginError>,
+        generate: impl Fn(
+            &GuestHost,
+            &ProviderSnapshot,
+            stravia_vendor_sdk::MediaImageRequest,
+        ) -> Result<stravia_vendor_sdk::MediaImageResponse, PluginError>,
+    ) {
+        let npm = metadata::bundled_catalog_profile(provider_id)
+            .map_or("@ai-sdk/openai-compatible", |profile| profile.npm);
+        let profile = metadata::catalog_profile_descriptor(provider_id, provider_id, npm, None)
+            .expect("image provider profile");
+        assert_eq!(profile.max_image_references_for(model, selector), limit);
+        let mut request = stravia_vendor_sdk::MediaImageRequest {
+            prompt: "combine reference images".into(),
+            references: (0..limit)
+                .map(|_| stravia_vendor_sdk::MediaReference {
+                    media_type: "image/png".into(),
+                    bytes: vec![1],
+                })
+                .collect(),
+            aspect_ratio: None,
+            resolution: None,
+        };
+        let normalized_selector = selector.map(str::trim).filter(|s| !s.is_empty());
+        let body: serde_json::Value = serde_json::from_slice(
+            &build(normalized_selector, &request).expect("exact limit must be accepted"),
+        )
+        .expect("request JSON");
+        assert_eq!(body["model"], normalized_selector.unwrap_or(model));
+        let encoded_count = body
+            .get("images")
+            .or_else(|| body.get("image"))
+            .and_then(serde_json::Value::as_array)
+            .map(Vec::len)
+            .unwrap_or_else(|| {
+                body.pointer("/input/messages/0/content")
+                    .and_then(serde_json::Value::as_array)
+                    .expect("reference image array")
+                    .iter()
+                    .filter(|part| part.get("image").is_some())
+                    .count()
+            });
+        assert_eq!(encoded_count, limit);
+        request.references.push(stravia_vendor_sdk::MediaReference {
+            media_type: "image/png".into(),
+            bytes: vec![1],
+        });
+        let error = build(normalized_selector, &request).expect_err("limit + 1 must be rejected");
+        assert!(matches!(error.kind, ErrorKind::Invalid));
+        let expected = format!(
+            "Image model {} allows at most {limit} reference images",
+            normalized_selector.unwrap_or(model)
+        );
+        assert_eq!(error.message, expected);
+        let provider = ProviderSnapshot {
+            provider_id: provider_id.into(),
+            channel: "default".into(),
+            base_url: "https://example.invalid/v1".into(),
+            protocol: "openai-compatible".into(),
+            credentials: [("apiKey".into(), serde_json::json!("test-key"))].into(),
+            options: Default::default(),
+            operation_metadata: Default::default(),
+            client_headers: Vec::new(),
+            model: Some(model.into()),
+            model_metadata: selector.map(|selector| stravia_vendor_sdk::ModelMetadata {
+                selector: Some(selector.into()),
+                ..Default::default()
+            }),
+        };
+        // Native GuestHost has no generation imports: reaching emit_started or
+        // HTTP would trap, rather than return this local validation error.
+        let error = generate(&GuestHost::new(), &provider, request)
+            .expect_err("excess references must never reach the host send boundary");
+        assert!(matches!(error.kind, ErrorKind::Invalid));
+        assert_eq!(error.message, expected);
+    }
+
     #[test]
     fn fallback_manifest_preserves_every_bundled_catalog_profile() {
         let descriptor = descriptor();

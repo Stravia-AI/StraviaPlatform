@@ -256,6 +256,7 @@ pub fn descriptor() -> VendorDescriptor {
             capabilities,
             website: None,
             implementation: None,
+            image_reference_limits: Default::default(),
             config_groups: vec![ConfigGroup {
                 id: "advanced".into(),
                 label: crate::messages::advanced_group(),

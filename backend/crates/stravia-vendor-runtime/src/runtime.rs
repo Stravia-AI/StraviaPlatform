@@ -2431,6 +2431,7 @@ mod profile_admission_tests {
             data_compat: DataCompatibility::default(),
             website: None,
             implementation: None,
+            image_reference_limits: Default::default(),
         }
     }
 

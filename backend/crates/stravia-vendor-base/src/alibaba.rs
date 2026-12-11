@@ -18,7 +18,26 @@ const REQUEST_LIMIT: usize = 64 * 1024 * 1024;
 const REFERENCE_LIMIT: usize = 20 * 1024 * 1024;
 const IMAGE_LIMIT: usize = 32 * 1024 * 1024;
 const RESPONSE_LIMIT: usize = IMAGE_LIMIT.div_ceil(3) * 4 + 2 * 1024 * 1024;
-const MAX_REFERENCES: usize = 10;
+// Exact IDs only: regional DashScope APIs, not unrelated Wan video/edit endpoints.
+// https://help.aliyun.com/zh/model-studio/qwen-image-generation-and-editing-api-reference
+// https://help.aliyun.com/zh/model-studio/qwen-image-edit-api
+// https://help.aliyun.com/zh/model-studio/wan-image-generation-and-editing-api-reference
+// https://help.aliyun.com/zh/model-studio/wan-image-generation-api-reference
+const IMAGE_REFERENCE_LIMITS: &[(&str, usize)] = &[
+    ("qwen-image-3.0-pro", 3),
+    ("qwen-image-3.0", 3),
+    ("qwen-image-2.1-pro", 10),
+    ("qwen-image-2.1-turbo", 10),
+    ("qwen-image-2.0-pro", 3),
+    ("qwen-image-2.0-pro-2026-06-22", 3),
+    ("qwen-image-2.0-pro-2026-04-22", 3),
+    ("qwen-image-2.0-pro-2026-03-03", 3),
+    ("qwen-image-2.0", 3),
+    ("qwen-image-2.0-2026-03-03", 3),
+    ("wan2.7-image-pro", 9),
+    ("wan2.7-image", 9),
+    ("wan2.6-image", 4),
+];
 
 /// DashScope generated image URLs are hosted on Alibaba Cloud OSS buckets such as
 /// `dashscope-a717.oss-accelerate.aliyuncs.com` or `dashscope-result-bj.oss-cn-beijing.aliyuncs.com`.
@@ -35,6 +54,11 @@ pub(crate) fn configure_descriptor(descriptor: &mut ProviderDescriptor) {
     if !supports(&descriptor.provider_id) {
         return;
     }
+    descriptor.image_reference_limits.extend(
+        IMAGE_REFERENCE_LIMITS
+            .iter()
+            .map(|&(model, limit)| (model.to_owned(), limit)),
+    );
     if let Some(channel) = descriptor.channels.iter_mut().find(|c| c.id == "default") {
         channel.capabilities.insert(Capability::MediaImage);
         descriptor.capabilities.insert(Capability::MediaImage);
@@ -419,16 +443,22 @@ pub(crate) fn generate(
     provider: &ProviderSnapshot,
     request: MediaImageRequest,
 ) -> Result<MediaImageResponse, PluginError> {
-    let model = provider
+    let selector = provider
         .model_metadata
         .as_ref()
         .and_then(|m| m.selector.as_deref())
-        .filter(|s| !s.trim().is_empty())
-        .or(provider.model.as_deref().filter(|s| !s.trim().is_empty()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let model = provider
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(selector)
         .ok_or_else(|| invalid("Alibaba image model is missing"))?;
     let key = api_key(provider)
         .ok_or_else(|| common::plugin_error(ErrorKind::Auth, "Alibaba apiKey is missing"))?;
-    let body = build_request(model, &request)?;
+    let body = build_request(model, selector, &request)?;
     let url = images_endpoint(&provider.base_url)?;
     let headers = crate::fields(vec![
         ("authorization".into(), format!("Bearer {key}")),
@@ -580,12 +610,24 @@ fn map_size(
     }
 }
 
-fn build_request(model: &str, request: &MediaImageRequest) -> Result<Vec<u8>, PluginError> {
+fn build_request(
+    model: &str,
+    selector: Option<&str>,
+    request: &MediaImageRequest,
+) -> Result<Vec<u8>, PluginError> {
     if request.prompt.trim().is_empty() {
         return Err(invalid("Alibaba image prompt is empty"));
     }
-    if request.references.len() > MAX_REFERENCES {
-        return Err(invalid("Alibaba allows at most 10 reference images"));
+    let limit = stravia_vendor_sdk::resolve_image_reference_limit(model, selector, |model_id| {
+        IMAGE_REFERENCE_LIMITS
+            .iter()
+            .find_map(|&(id, limit)| (id == model_id).then_some(limit))
+    });
+    let model = selector.unwrap_or(model);
+    if request.references.len() > limit {
+        return Err(invalid(&format!(
+            "Image model {model} allows at most {limit} reference images"
+        )));
     }
     let mut content = Vec::with_capacity(request.references.len() + 1);
     let mut encoded_size = 0usize;
@@ -933,6 +975,56 @@ mod tests {
     use stravia_vendor_sdk::MediaReference;
 
     #[test]
+    fn image_reference_limits_enforce_exact_boundaries_before_send() {
+        for provider_id in [
+            "alibaba",
+            "alibaba-cn",
+            "alibaba-token-plan",
+            "alibaba-token-plan-cn",
+        ] {
+            for &(model, limit) in IMAGE_REFERENCE_LIMITS {
+                crate::tests::assert_image_reference_boundary(
+                    provider_id,
+                    model,
+                    None,
+                    limit,
+                    |selector, request| build_request(model, selector, request),
+                    generate,
+                );
+            }
+            for model in [
+                "qwen-image-3.0-future",
+                "qwen-image-edit-plus",
+                "wan2.7-image-future",
+            ] {
+                crate::tests::assert_image_reference_boundary(
+                    provider_id,
+                    model,
+                    None,
+                    5,
+                    |selector, request| build_request(model, selector, request),
+                    generate,
+                );
+            }
+            for (model, selector, limit) in [
+                ("custom-alias", Some("  qwen-image-2.1-pro  "), 10),
+                ("qwen-image-2.1-pro", Some("qwen-image-3.0-pro"), 3),
+                ("qwen-image-2.1-pro", Some("custom-deployment"), 10),
+                ("qwen-image-2.1-pro", Some("  "), 10),
+            ] {
+                crate::tests::assert_image_reference_boundary(
+                    provider_id,
+                    model,
+                    selector,
+                    limit,
+                    |selector, request| build_request(model, selector, request),
+                    generate,
+                );
+            }
+        }
+    }
+
+    #[test]
     fn profile_support_excludes_coding_plan() {
         for id in [
             "alibaba",
@@ -1152,7 +1244,8 @@ mod tests {
             resolution: None,
         };
         let body: Value =
-            serde_json::from_slice(&build_request("qwen-image-3.0-pro", &plain).unwrap()).unwrap();
+            serde_json::from_slice(&build_request("qwen-image-3.0-pro", None, &plain).unwrap())
+                .unwrap();
         assert_eq!(
             body,
             json!({
@@ -1182,7 +1275,8 @@ mod tests {
             resolution: Some(MediaImageResolution::TwoK),
         };
         let body: Value =
-            serde_json::from_slice(&build_request("wan2.7-image-pro", &edit).unwrap()).unwrap();
+            serde_json::from_slice(&build_request("wan2.7-image-pro", None, &edit).unwrap())
+                .unwrap();
         assert_eq!(
             body,
             json!({

@@ -23,6 +23,7 @@ use tokio::time::Instant;
 use crate::db::identity::TargetDestination;
 use crate::db::models::{RouteConfig, RoutePurpose, TargetConfig};
 use crate::interaction_observation::{RunEvent, RunObserver};
+use crate::plugin::manager::VendorPlugins;
 use crate::rpm::{AdmissionError, RootRequest, TargetAdmission};
 use crate::storage::DynStorage;
 use crate::worker::{
@@ -47,6 +48,11 @@ pub(crate) enum SelectionError {
     SchedulingEvidence(anyhow::Error),
     /// Eligibility filtering left the Route without any Target to attempt.
     NoEligibleTarget,
+    /// No enabled image-output Target supports the requested number of references.
+    ImageReferenceLimitExceeded {
+        requested: usize,
+        supported: usize,
+    },
     /// Allowance suspension mixed with other eligibility exclusions.
     MixedAllowanceExclusions,
     AllowanceSuspended,
@@ -73,6 +79,15 @@ impl SelectionError {
             Self::NoEligibleTarget => {
                 ModelTurnError::new("model_unavailable", "Model has no eligible Target")
             }
+            Self::ImageReferenceLimitExceeded {
+                requested,
+                supported,
+            } => ModelTurnError::new(
+                "reference_image_limit_exceeded",
+                format!(
+                    "No Target on this Route supports {requested} reference images (maximum: {supported})"
+                ),
+            ),
             Self::MixedAllowanceExclusions => crate::model_turn::mixed_allowance_exclusions_error(),
             Self::AllowanceSuspended => crate::model_turn::allowance_suspended_error(),
             Self::AccountHeld => crate::model_turn::account_held_error(),
@@ -98,6 +113,7 @@ pub(crate) struct RouteSelector {
     /// fields are converted into USD at this rate before deriving weights.
     custom_currency: Arc<parking_lot::RwLock<Option<Arc<crate::pricing::CustomCurrency>>>>,
     worker_registry: Option<Arc<dyn WorkerConnectionRegistry>>,
+    image_references: Option<(Arc<VendorPlugins>, usize)>,
 }
 
 #[derive(Default)]
@@ -122,6 +138,7 @@ impl RouteSelector {
             policy_state,
             custom_currency,
             worker_registry: None,
+            image_references: None,
         }
     }
 
@@ -131,6 +148,29 @@ impl RouteSelector {
     ) -> Self {
         self.worker_registry = Some(worker_registry);
         self
+    }
+
+    /// Apply the live vendor model limits before priority, cooldown, and RPM selection.
+    pub(crate) fn with_image_references(
+        mut self,
+        plugins: &Arc<VendorPlugins>,
+        count: usize,
+    ) -> Self {
+        self.image_references = (count > 0).then(|| (Arc::clone(plugins), count));
+        self
+    }
+
+    /// Check the same eligibility used at dispatch before fetching or decoding images.
+    pub(crate) async fn check_image_references(
+        &self,
+        route: &RouteConfig,
+    ) -> Result<(), ModelTurnError> {
+        if self.image_references.is_some() {
+            self.modality_eligible_targets(route, true)
+                .await
+                .map_err(SelectionError::into_model_error)?;
+        }
+        Ok(())
     }
 
     /// Assemble a ready-to-drive `RouteAttemptPolicy` for one request.
@@ -873,6 +913,8 @@ impl RouteSelector {
     ) -> Result<TargetEligibility, SelectionError> {
         let purpose = route.purpose.ok_or(SelectionError::UnconfiguredRoute)?;
         let mut eligibility = TargetEligibility::default();
+        let mut vendor_by_provider = HashMap::new();
+        let mut max_supported = 0;
         let mut worker_models_cache: HashMap<String, Vec<WorkerModelRecord>> = HashMap::new();
         let mut worker_records_cache: HashMap<String, Option<crate::worker::WorkerRecord>> =
             HashMap::new();
@@ -903,6 +945,43 @@ impl RouteSelector {
                                         stravia_media::platform::supports_image(&modalities.input)
                                     }))
                     }) {
+                        if let Some((plugins, count)) = &self.image_references {
+                            let vendor = match vendor_by_provider.entry(provider_id.as_str()) {
+                                std::collections::hash_map::Entry::Occupied(entry) => {
+                                    entry.into_mut()
+                                }
+                                std::collections::hash_map::Entry::Vacant(entry) => {
+                                    let provider = self
+                                        .storage
+                                        .providers()
+                                        .get(provider_id.as_str())
+                                        .await
+                                        .map_err(SelectionError::SchedulingEvidence)?;
+                                    entry.insert(provider.and_then(|p| p.vendor))
+                                }
+                            };
+                            let vendor = vendor
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|id| !id.is_empty())
+                                .ok_or_else(|| {
+                                    SelectionError::SchedulingEvidence(anyhow::anyhow!(
+                                        "Target Provider has no Vendor plugin"
+                                    ))
+                                })?;
+                            let selector = model
+                                .metadata
+                                .extensions
+                                .get("selector")
+                                .and_then(serde_json::Value::as_str);
+                            let max = plugins
+                                .max_image_references(vendor, model_id.as_str(), selector)
+                                .map_err(SelectionError::SchedulingEvidence)?;
+                            max_supported = max_supported.max(max);
+                            if *count > max {
+                                continue;
+                            }
+                        }
                         if model.model_id != model_id.as_str() {
                             eligibility
                                 .provider_model_aliases
@@ -940,6 +1019,14 @@ impl RouteSelector {
                     eligibility.worker_targets.insert(key, state);
                 }
             }
+        }
+        if let Some((_, count)) = &self.image_references
+            && *count > max_supported
+        {
+            return Err(SelectionError::ImageReferenceLimitExceeded {
+                requested: *count,
+                supported: max_supported,
+            });
         }
         Ok(eligibility)
     }

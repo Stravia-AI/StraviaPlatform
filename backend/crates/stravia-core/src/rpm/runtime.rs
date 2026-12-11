@@ -444,6 +444,7 @@ pub(crate) struct SendEligibility {
     pub(crate) capability: stravia_vendor_sdk::Capability,
     pub(crate) requires_video: bool,
     pub(crate) requires_image: bool,
+    pub(crate) image_reference_count: usize,
 }
 
 impl SendEligibility {
@@ -565,6 +566,18 @@ impl SendEligibility {
         if let Some(model) = &model {
             if !model.effective_available() {
                 return Err(rejected());
+            }
+            if self.image_reference_count > 0 {
+                let selector = model
+                    .metadata
+                    .extensions
+                    .get("selector")
+                    .and_then(serde_json::Value::as_str);
+                if self.image_reference_count
+                    > descriptor.max_image_references_for(model_id, selector)
+                {
+                    return Err(rejected());
+                }
             }
             let suspensions = self
                 .storage
