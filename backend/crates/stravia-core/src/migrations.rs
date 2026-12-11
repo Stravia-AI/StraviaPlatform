@@ -125,7 +125,7 @@ async fn ensure_sqlite_foreign_keys(
 
 /// 已审查外键策略的 SQLite 迁移版本上界；新增迁移必须审查后推进该常量，
 /// 若涉及重建被外键引用的父表，须同时登记到 `SQLITE_FK_REBUILD_VERSIONS`。
-const SQLITE_FK_POLICY_AUDITED_THROUGH: i64 = 84;
+const SQLITE_FK_POLICY_AUDITED_THROUGH: i64 = 85;
 /// 需要关闭外键约束并在迁移前后做全库 `PRAGMA foreign_key_check` 审计的重构/重建迁移。
 const SQLITE_FK_REBUILD_VERSIONS: &[i64] = &[2, 7, 8, 12, 24, 32, 33, 37, 38, 40, 72];
 
@@ -150,6 +150,7 @@ fn sqlite_migration_keeps_foreign_keys(migration: &sqlx::migrate::Migration) -> 
     // 82 仅给 credential_custom_rules 追加可空外键列 project_id（REFERENCES projects(id) ON DELETE CASCADE）及索引，不重建任何父表；
     // 83 仅给观测表追加可空非外键列 project_id / project_name、更新 project_spend 触发器并重建统计源视图与更新触发器，不重建父表；
     // 84 完成存量 API Key 聚类迁移至 projects/project_models、删除无入站外键子表 api_key_models 及 api_keys 废弃非外键列并重建布尔触发器，不重建父表；
+    // 85 仅新增上游模型额度暂停子表（复合外键引用 provider_models），不修改既有父表；
     // 其余已审查的非重建迁移不删除或重建父表，始终保持外键约束开启。
     // 新迁移须审查后推进 SQLITE_FK_POLICY_AUDITED_THROUGH；未知 SQL 不凭版本号继承已审核 SQL 的检查策略。
     if migration.version < 1

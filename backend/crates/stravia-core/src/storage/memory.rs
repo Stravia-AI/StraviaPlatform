@@ -70,6 +70,7 @@ pub struct MemoryStorage {
         Arc<RwLock<std::collections::HashMap<String, std::collections::BTreeMap<String, String>>>>,
     allowance_suspensions:
         Arc<RwLock<std::collections::HashMap<String, crate::db::models::AllowanceSuspensionState>>>,
+    model_allowance_suspensions: Arc<RwLock<HashMap<String, HashMap<String, (i64, i64)>>>>,
     account_holds:
         Arc<RwLock<std::collections::HashMap<String, crate::db::models::ProviderAccountHoldState>>>,
     provider_cost_plans: Arc<RwLock<Vec<ProviderCostPlan>>>,
@@ -123,6 +124,7 @@ impl MemoryStorage {
             oauth_credentials,
             allowance_guards: Arc::new(RwLock::new(std::collections::HashMap::new())),
             allowance_suspensions: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            model_allowance_suspensions: Arc::new(RwLock::new(HashMap::new())),
             account_holds: Arc::new(RwLock::new(std::collections::HashMap::new())),
             provider_cost_plans: Arc::new(RwLock::new(Vec::new())),
             api_key_spends: Arc::new(RwLock::new(std::collections::HashMap::new())),
@@ -744,6 +746,7 @@ impl ProviderStore for MemoryStorage {
         oauth_credentials.remove(id);
         self.allowance_guards.write().await.remove(id);
         self.allowance_suspensions.write().await.remove(id);
+        self.model_allowance_suspensions.write().await.remove(id);
         self.account_holds.write().await.remove(id);
         for route in routes.iter_mut() {
             route
@@ -994,6 +997,72 @@ impl ProviderStore for MemoryStorage {
             .filter(|(_, state)| state.suspended)
             .map(|(id, _)| id.clone())
             .collect())
+    }
+
+    async fn model_allowance_suspensions(
+        &self,
+    ) -> anyhow::Result<Arc<HashMap<String, HashMap<String, i64>>>> {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let states = self.model_allowance_suspensions.read().await;
+        let mut snapshot = HashMap::new();
+        for (provider_id, models) in states.iter() {
+            let active: HashMap<String, i64> = models
+                .iter()
+                .filter(|(_, (_, until_ms))| *until_ms > now_ms)
+                .map(|(model_id, (_, until_ms))| (model_id.clone(), *until_ms))
+                .collect();
+            if !active.is_empty() {
+                snapshot.insert(provider_id.clone(), active);
+            }
+        }
+        Ok(Arc::new(snapshot))
+    }
+
+    async fn record_model_allowance_suspension(
+        &self,
+        provider_id: &str,
+        model_id: &str,
+        observed_at_micros: i64,
+        until_ms: i64,
+    ) -> anyhow::Result<()> {
+        // Hold parent reads through the write, matching deletion's lock order.
+        let providers = self.providers.read().await;
+        let models = self.provider_models.read().await;
+        anyhow::ensure!(
+            providers.iter().any(|provider| provider.id == provider_id)
+                && models
+                    .iter()
+                    .any(|model| model.provider_id == provider_id && model.model_id == model_id),
+            "Provider Model not found"
+        );
+        let mut states = self.model_allowance_suspensions.write().await;
+        let evidence = states
+            .entry(provider_id.to_owned())
+            .or_default()
+            .entry(model_id.to_owned())
+            .or_insert((observed_at_micros, until_ms));
+        evidence.0 = evidence.0.max(observed_at_micros);
+        evidence.1 = evidence.1.max(until_ms);
+        Ok(())
+    }
+
+    async fn clear_model_allowance_suspensions(
+        &self,
+        provider_id: &str,
+        model_id: Option<&str>,
+        observed_through_micros: i64,
+    ) -> anyhow::Result<()> {
+        let mut states = self.model_allowance_suspensions.write().await;
+        if let Some(models) = states.get_mut(provider_id) {
+            models.retain(|id, (observed_at_micros, _)| {
+                model_id.is_some_and(|selected| selected != id)
+                    || *observed_at_micros > observed_through_micros
+            });
+            if models.is_empty() {
+                states.remove(provider_id);
+            }
+        }
+        Ok(())
     }
 
     async fn record_account_hold(
@@ -1472,6 +1541,19 @@ fn parse_datetime_utc(value: &str) -> Option<chrono::DateTime<chrono::Utc>> {
 
 #[async_trait]
 impl ProviderModelStore for MemoryStorage {
+    async fn available_model_ids_by_provider(
+        &self,
+    ) -> anyhow::Result<HashMap<String, std::collections::HashSet<String>>> {
+        let models = self.provider_models.read().await;
+        let mut ids = HashMap::<String, std::collections::HashSet<String>>::new();
+        for model in models.iter().filter(|model| model.effective_available()) {
+            ids.entry(model.provider_id.clone())
+                .or_default()
+                .insert(model.model_id.clone());
+        }
+        Ok(ids)
+    }
+
     async fn list_for_provider(
         &self,
         provider_id: &str,
@@ -1961,7 +2043,17 @@ impl ProviderModelStore for MemoryStorage {
                 || item.model_id != model_id
                 || item.source_kind != ProviderModelSourceKind::Manual
         });
-        Ok(items.len() != old_len)
+        let deleted = items.len() != old_len;
+        if deleted {
+            let mut states = self.model_allowance_suspensions.write().await;
+            if let Some(models) = states.get_mut(provider_id) {
+                models.remove(model_id);
+                if models.is_empty() {
+                    states.remove(provider_id);
+                }
+            }
+        }
+        Ok(deleted)
     }
 }
 
@@ -2930,6 +3022,15 @@ mod tests {
                 .expect("ids")
                 .contains("p1")
         );
+    }
+
+    #[tokio::test]
+    async fn model_allowance_suspension_storage_contract() -> anyhow::Result<()> {
+        let storage = MemoryStorage::new(vec![provider("p1"), provider("p2")], vec![], vec![]);
+        crate::storage::traits::verify_model_allowance_suspension_storage_contract(
+            &storage, &storage, "p1", "p2",
+        )
+        .await
     }
 
     #[tokio::test]

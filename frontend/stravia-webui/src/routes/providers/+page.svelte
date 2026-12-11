@@ -10,6 +10,7 @@ import SearchIcon from '@lucide/svelte/icons/search'
 import { tick } from 'svelte'
 import { toast } from 'svelte-sonner'
 import { admin, currencyQueryOptions } from '#lib/admin-client.js'
+import { resumeModelAllowances } from '#lib/model-allowance-suspension.js'
 import { getModelChanges } from '#lib/model-changes.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { accountHoldReasonLabel } from '#lib/provider-account-hold.js'
@@ -41,6 +42,7 @@ import type {
   VendorChannelDescriptor,
 } from '#lib/types.js'
 import PageHeader from '#lib/components/page-header.svelte'
+import RequestFailure from '#lib/components/request-failure.svelte'
 import ProviderEditor from '#lib/components/provider-editor.svelte'
 import ProviderOAuthAuthorization from '#lib/components/provider-oauth-authorization.svelte'
 import ProviderMark from '#lib/components/provider-mark.svelte'
@@ -70,7 +72,9 @@ import { Skeleton } from '#lib/components/ui/skeleton/index.js'
 const queryClient = useQueryClient()
 // 成本列固定展示近 30 天；详情页的成本页签提供 24 小时 / 7 天 / 30 天切换。
 const COST_WINDOW_MS = 30 * 86_400_000
-const providersQuery = createQuery(() => ({ queryKey: ['providers'], queryFn: admin.providers.list }))
+const providersQuery = createQuery(() => ({
+  queryKey: ['providers'], queryFn: admin.providers.list, refetchInterval: 15_000,
+}))
 const modelsQuery = createQuery(() => ({ queryKey: ['models'], queryFn: admin.models.list }))
 const currencyQuery = createQuery(() => currencyQueryOptions())
 const statsQuery = createQuery(() => ({
@@ -102,6 +106,7 @@ let copyTarget = $state<Provider>()
 let copyOpen = $state(false)
 let appendTargets = $state(false)
 let actingProviderId = $state<string>()
+let resumingProviderIds = $state<string[]>([])
 let reauthorizationTarget = $state<Provider>()
 let reauthorizationOpen = $state(false)
 let reauthorizationSessionId = $state<string>()
@@ -109,7 +114,7 @@ let reauthorizationBinding = $state(false)
 let reauthorizationError = $state('')
 let reauthorization = $state<{ begin: () => Promise<void>; consume: () => void }>()
 const providers = $derived(providersQuery.data ?? [])
-const providersEmpty = $derived(!providersQuery.isPending && !providersQuery.isError && providers.length === 0)
+const providersEmpty = $derived(providersQuery.isSuccess && providers.length === 0)
 const normalizedQuery = $derived(query.trim().toLocaleLowerCase())
 const statsByProvider = $derived(
   new Map((statsQuery.data ?? []).flatMap((row) => (row.provider_id ? [[row.provider_id, row] as const] : []))),
@@ -235,6 +240,16 @@ function providerSearchText(provider: Provider): string {
 
 function oauthStatusLabel(status: ProviderOAuthStatus | undefined): string | undefined {
   return status ? providerOAuthStatusLabel(status) : undefined
+}
+
+async function resumeProviderModels(provider: Provider): Promise<void> {
+  if (resumingProviderIds.includes(provider.id)) return
+  resumingProviderIds.push(provider.id)
+  try {
+    await resumeModelAllowances(queryClient, provider.id)
+  } finally {
+    resumingProviderIds = resumingProviderIds.filter((id) => id !== provider.id)
+  }
 }
 
 function openCreate(): void {
@@ -449,13 +464,21 @@ async function copyProvider(): Promise<void> {
           {...props}
           size="icon"
           variant="ghost"
-          aria-label={m.providers_more_actions_value({ name: provider.name })}>
-          <MoreHorizontalIcon />
+          aria-label={m.providers_more_actions_value({ name: provider.name })}
+          aria-busy={resumingProviderIds.includes(provider.id)}>
+          {#if resumingProviderIds.includes(provider.id)}<Spinner />{:else}<MoreHorizontalIcon />{/if}
         </Button>
       {/snippet}
     </DropdownMenu.Trigger>
     <DropdownMenu.Content class="w-52" align="end">
       <DropdownMenu.Group>
+        {#if provider.model_allowance_suspension}
+          <DropdownMenu.Item
+            onSelect={() => void resumeProviderModels(provider)}
+            disabled={resumingProviderIds.includes(provider.id)}>
+            {m.model_allowance_resume_all()}
+          </DropdownMenu.Item>
+        {/if}
         {#if channel?.auth}
           <DropdownMenu.Item
             onSelect={() => void reauthorizeProvider(provider)}
@@ -598,7 +621,7 @@ async function copyProvider(): Promise<void> {
   {@const credentialInvalid = provider.credential_status === 'invalid'}
   {@const accountHold = provider.account_hold}
   <div class="flex flex-wrap items-center gap-x-2 gap-y-1">
-    {#if credentialInvalid || !provider.is_enabled || (!accountHold && !provider.allowance_suspension)}
+    {#if credentialInvalid || !provider.is_enabled || (!accountHold && !provider.allowance_suspension && provider.model_allowance_suspension !== 'all')}
       <StatusIndicator
         compact
         label={credentialInvalid && provider.is_enabled
@@ -610,6 +633,10 @@ async function copyProvider(): Promise<void> {
     {/if}
     {#if accountHold}<AccountHoldBadge hold={accountHold} />{/if}
     {#if provider.allowance_suspension}<AllowanceSuspension suspension={provider.allowance_suspension} />{/if}
+    {#if provider.model_allowance_suspension}
+      <StatusIndicator compact tone="warning" label={provider.model_allowance_suspension === 'partial'
+        ? m.model_allowance_partial() : m.model_allowance_all()} />
+    {/if}
   </div>
   {#if credentialInvalid && !provider.is_enabled}
     <p class="mt-1 text-xs text-destructive">{m.providers_credential_invalid()}</p>
@@ -655,6 +682,12 @@ async function copyProvider(): Promise<void> {
   <section class={['route-section', !providersEmpty && 'providers-workspace']} aria-labelledby="provider-table-title">
     <h2 id="provider-table-title" class="sr-only">{m.providers_connected_services()}</h2>
 
+    {#if providersQuery.isError}
+      <RequestFailure title={m.providers_model_services_not_loaded()}
+        message={localizeBackendErrorMessage(providersQuery.error)}
+        retry={() => providersQuery.refetch()} retrying={providersQuery.isFetching} />
+    {/if}
+
     {#if providersQuery.isPending}
       <div class="flex flex-col gap-0 border-y" aria-label={m.providers_loading_model_services()}>
         {#each Array(5) as _, index (index)}
@@ -663,22 +696,12 @@ async function copyProvider(): Promise<void> {
           </div>
         {/each}
       </div>
-    {:else if providersQuery.isError}
-      <div class="border-y py-6">
-        <p class="text-sm font-medium text-destructive">
-          {m.providers_model_services_not_loaded()}
-        </p>
-        <p class="mt-1 text-sm text-muted-foreground">
-          {localizeBackendErrorMessage(providersQuery.error)}
-        </p>
-        <Button class="mt-3" variant="outline" onclick={() => void providersQuery.refetch()}>{m.common_retry()}</Button>
-      </div>
-    {:else if providers.length === 0}
+    {:else if providersQuery.data && providers.length === 0}
       <Empty.Root class="mx-auto my-auto w-full max-w-xl py-10">
         <Empty.Header><Empty.Title>{m.providers_no_model_services_connected()}</Empty.Title></Empty.Header>
         <Empty.Content><Button onclick={openCreate}>{m.providers_add_first()}</Button></Empty.Content>
       </Empty.Root>
-    {:else}
+    {:else if providersQuery.data}
       <div class="route-desktop-table min-h-0 flex-1">
         <DataTable
           workbench
@@ -732,7 +755,7 @@ async function copyProvider(): Promise<void> {
                 </div>
               </div>
               <div class="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1">
-                {#if credentialInvalid || !provider.is_enabled || (!provider.account_hold && !provider.allowance_suspension)}
+                {#if credentialInvalid || !provider.is_enabled || (!provider.account_hold && !provider.allowance_suspension && provider.model_allowance_suspension !== 'all')}
                   <StatusIndicator
                     compact
                     label={credentialInvalid && provider.is_enabled
@@ -749,6 +772,10 @@ async function copyProvider(): Promise<void> {
                 {#if provider.account_hold}<AccountHoldBadge hold={provider.account_hold} />{/if}
                 {#if provider.allowance_suspension}<AllowanceSuspension
                     suspension={provider.allowance_suspension} />{/if}
+                {#if provider.model_allowance_suspension}
+                  <StatusIndicator compact tone="warning" label={provider.model_allowance_suspension === 'partial'
+                    ? m.model_allowance_partial() : m.model_allowance_all()} />
+                {/if}
               </div>
               {#if credentialInvalid && !provider.is_enabled}
                 <p class="mt-1 text-xs text-destructive">{m.providers_credential_invalid()}</p>

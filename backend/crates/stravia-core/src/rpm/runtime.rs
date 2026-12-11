@@ -537,6 +537,7 @@ impl SendEligibility {
         {
             return Err(rejected());
         }
+        let model_id = self.target.model().ok_or_else(rejected)?.as_str();
         if provider.vendor.as_deref().map(str::trim) != Some(self.admitted_provider_id.as_str()) {
             return Err(rejected());
         }
@@ -553,10 +554,7 @@ impl SendEligibility {
         let model = self
             .storage
             .provider_models()
-            .find(
-                self.target.provider_id().ok_or_else(rejected)?.as_str(),
-                self.target.model().ok_or_else(rejected)?.as_str(),
-            )
+            .find(&provider.id, model_id)
             .await
             .map_err(|error| {
                 AdmissionError::Rejected(ModelTurnError::new(
@@ -564,11 +562,29 @@ impl SendEligibility {
                     error.to_string(),
                 ))
             })?;
-        if model
-            .as_ref()
-            .is_some_and(|model| !model.effective_available())
-        {
-            return Err(rejected());
+        if let Some(model) = &model {
+            if !model.effective_available() {
+                return Err(rejected());
+            }
+            let suspensions = self
+                .storage
+                .providers()
+                .model_allowance_suspensions()
+                .await
+                .map_err(|error| {
+                    AdmissionError::Rejected(ModelTurnError::new(
+                        "provider_unavailable",
+                        error.to_string(),
+                    ))
+                })?;
+            if crate::router::selector::model_allowance_is_suspended(
+                &suspensions,
+                &provider.id,
+                &model.model_id,
+                chrono::Utc::now().timestamp_millis(),
+            ) {
+                return Err(rejected());
+            }
         }
         if !model
             .as_ref()

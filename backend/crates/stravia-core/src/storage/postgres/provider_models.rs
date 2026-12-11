@@ -139,6 +139,26 @@ impl ProviderModelStore for PostgresStorage {
         ))
     }
 
+    async fn available_model_ids_by_provider(
+        &self,
+    ) -> anyhow::Result<HashMap<String, std::collections::HashSet<String>>> {
+        let rows: Vec<(String, String, String, String, String, Option<String>)> = sqlx::query_as(
+            "SELECT provider_id, model_id, selection_policy, source_kind, presence, lifecycle_status FROM provider_models",
+        ).fetch_all(&self.pool).await?;
+        let mut ids = HashMap::<String, std::collections::HashSet<String>>::new();
+        for (provider_id, model_id, policy, source, presence, lifecycle) in rows {
+            if crate::provider_models::effective_availability(
+                ProviderModelSelectionPolicy::from_str(&policy)?,
+                ProviderModelSourceKind::from_str(&source)?,
+                ProviderModelPresence::from_str(&presence)?,
+                lifecycle.as_deref(),
+            ) {
+                ids.entry(provider_id).or_default().insert(model_id);
+            }
+        }
+        Ok(ids)
+    }
+
     async fn get(
         &self,
         provider_id: &str,
@@ -466,10 +486,8 @@ impl ProviderModelStore for PostgresStorage {
                 separated.push_bind(id);
             }
             separated.push_unseparated(")");
-            let rows: Vec<(String, bool, bool, Option<String>)> = query
-                .build_query_as()
-                .fetch_all(&mut *connection)
-                .await?;
+            let rows: Vec<(String, bool, bool, Option<String>)> =
+                query.build_query_as().fetch_all(&mut *connection).await?;
             for (provider_id, automatic_sync, has_successful_sync, last_check) in rows {
                 states.insert(
                     provider_id,

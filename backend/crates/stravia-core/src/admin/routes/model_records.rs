@@ -25,6 +25,7 @@ pub enum RouteTargetStatus {
         /// ADR-0073：Provider 凭据失效时置位。失效压过冷却态呈现——凭据死了
         /// 冷却无意义；与 `state` 熔断状态机正交，不新增枚举值。
         credential_invalid: bool,
+        /// Provider allowance guard or this exact upstream model is suspended.
         allowance_suspended: bool,
         cooldown_remaining_ms: Option<u64>,
     },
@@ -127,6 +128,13 @@ impl RouteModule<'_> {
             .providers()
             .allowance_suspended_provider_ids()
             .await?;
+        let model_allowance_suspensions = self
+            .gw
+            .storage
+            .providers()
+            .model_allowance_suspensions()
+            .await?;
+        let now_ms = chrono::Utc::now().timestamp_millis();
         let mut worker_runtime_cache: BTreeMap<
             String,
             Option<crate::worker::WorkerRuntimeSnapshot>,
@@ -144,7 +152,26 @@ impl RouteModule<'_> {
                     model_id,
                 } => {
                     let is_cred_invalid = credential_invalid.contains(provider_id.as_str());
-                    let is_allowance_suspended = allowance_suspended.contains(provider_id.as_str());
+                    let is_allowance_suspended =
+                        if allowance_suspended.contains(provider_id.as_str()) {
+                            true
+                        } else if model_allowance_suspensions.contains_key(provider_id.as_str()) {
+                            self.gw
+                                .storage
+                                .provider_models()
+                                .find(provider_id.as_str(), model_id.as_str())
+                                .await?
+                                .is_some_and(|model| {
+                                    crate::router::selector::model_allowance_is_suspended(
+                                        &model_allowance_suspensions,
+                                        provider_id.as_str(),
+                                        &model.model_id,
+                                        now_ms,
+                                    )
+                                })
+                        } else {
+                            false
+                        };
                     statuses.push(RouteTargetStatus::Provider {
                         target_id: target.id.into(),
                         provider_id: provider_id.into(),

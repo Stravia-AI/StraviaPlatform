@@ -15,7 +15,7 @@ import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { effectiveModelDisplayName, logicalModelSecondaryId } from '#lib/logical-model.js'
 import { countLinkedModels } from '#lib/provider-list.js'
 import { parseEnumParam } from '#lib/url-query-state.js'
-import type { Provider, ProviderAccountHoldResumeResult, ProviderModelSyncSummary } from '#lib/types.js'
+import type { Provider, ProviderModelSyncSummary } from '#lib/types.js'
 import PageHeader from '#lib/components/page-header.svelte'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import ProviderAccountHoldPanel from '#lib/components/provider-account-hold-panel.svelte'
@@ -39,7 +39,9 @@ type ProviderDetailView = (typeof PROVIDER_DETAIL_VIEWS)[number]
 
 const view = $derived(parseEnumParam(page.url.searchParams, 'view', PROVIDER_DETAIL_VIEWS, 'connection'))
 const queryClient = useQueryClient()
-const providersQuery = createQuery(() => ({ queryKey: ['providers'], queryFn: admin.providers.list }))
+const providersQuery = createQuery(() => ({
+  queryKey: ['providers'], queryFn: admin.providers.list, refetchInterval: 15_000,
+}))
 
 const providerDescriptorsQuery = createQuery(() => ({
   queryKey: ['provider-descriptors'],
@@ -52,11 +54,8 @@ let syncProviderId = $state('')
 const changesSheet = getModelChanges()
 let syncError = $state('')
 let autoSyncStarted = $state(false)
-let savedProvider = $state<Provider>()
 let accountHoldExpanded = $state(true)
-const provider = $derived(
-  savedProvider?.id === providerId ? savedProvider : providersQuery.data?.find((item) => item.id === providerId),
-)
+const provider = $derived(providersQuery.data?.find((item) => item.id === providerId))
 const descriptor = $derived(providerDescriptorsQuery.data?.find((item) => item.provider_id === provider?.vendor))
 const channel = $derived(descriptor?.channels.find((item) => item.id === provider?.channel))
 const supportsAllowance = $derived(channel?.capabilities.includes('allowance') ?? false)
@@ -96,13 +95,9 @@ $effect(() => {
   }
 })
 
-function handleAccountHoldResult(result: ProviderAccountHoldResumeResult): void {
-  if (savedProvider?.id === providerId) {
-    savedProvider = {
-      ...savedProvider,
-      account_hold: result.status === 'still_held' ? (result.account_hold ?? null) : null,
-    }
-  }
+function handleProviderSaved(saved: Provider): void {
+  queryClient.setQueryData<Provider[]>(['providers'], (items) =>
+    items?.map((item) => item.id === saved.id ? saved : item))
 }
 
 async function syncModels(id = providerId): Promise<ProviderModelSyncSummary | undefined> {
@@ -174,7 +169,7 @@ async function syncModels(id = providerId): Promise<ProviderModelSyncSummary | u
             name={provider.name}
             logo={provider.id} />
           {#if provider.vendor}<TechnicalValue value={provider.vendor} copyable class="text-muted-foreground" />{/if}
-          {#if credentialInvalid || !provider.is_enabled || (!accountHold && !provider.allowance_suspension)}
+          {#if credentialInvalid || !provider.is_enabled || (!accountHold && !provider.allowance_suspension && provider.model_allowance_suspension !== 'all')}
             <StatusIndicator
               compact
               label={credentialInvalid && provider.is_enabled
@@ -191,6 +186,10 @@ async function syncModels(id = providerId): Promise<ProviderModelSyncSummary | u
               onclick={() => (accountHoldExpanded = !accountHoldExpanded)} />
           {/if}
           {#if provider.allowance_suspension}<AllowanceSuspension suspension={provider.allowance_suspension} />{/if}
+          {#if provider.model_allowance_suspension}
+            <StatusIndicator compact tone="warning" label={provider.model_allowance_suspension === 'partial'
+              ? m.model_allowance_partial() : m.model_allowance_all()} />
+          {/if}
           {#if credentialInvalid && !provider.is_enabled}
             <Badge variant="destructive">{m.providers_credential_invalid()}</Badge>
           {/if}
@@ -204,6 +203,11 @@ async function syncModels(id = providerId): Promise<ProviderModelSyncSummary | u
         {/if}
       {/snippet}
     </PageHeader>
+    {#if providersQuery.isError}
+      <RequestFailure title={m.providers_model_services_not_loaded()}
+        message={localizeBackendErrorMessage(providersQuery.error)}
+        retry={() => providersQuery.refetch()} retrying={providersQuery.isFetching} />
+    {/if}
     <nav class={tabsListVariants()} data-variant="default" aria-label={m.common_model_service_details()}>
       {#each detailTabs as item (item.id)}
         <a
@@ -225,11 +229,10 @@ async function syncModels(id = providerId): Promise<ProviderModelSyncSummary | u
           hold={provider.account_hold}
           collapsible
           bind:open={accountHoldExpanded}
-          class={effectiveView === 'connection' ? 'mx-auto w-full max-w-(--content-column-max-width)' : 'w-full'}
-          onResult={handleAccountHoldResult} />
+          class={effectiveView === 'connection' ? 'mx-auto w-full max-w-(--content-column-max-width)' : 'w-full'} />
       {/if}
       {#if effectiveView === 'connection'}
-        <ProviderConnectionView {provider} onSaved={(saved: Provider) => (savedProvider = saved)} />
+        <ProviderConnectionView {provider} onSaved={handleProviderSaved} />
       {:else if effectiveView === 'cost'}
         <ProviderCostView {provider} {supportsAllowance} />
       {:else if effectiveView === 'models' && usesProviderModels}

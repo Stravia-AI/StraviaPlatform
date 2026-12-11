@@ -1902,6 +1902,18 @@ CREATE TABLE public.provider_cost_plans (
 
 
 --
+-- Name: provider_model_allowance_suspensions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.provider_model_allowance_suspensions (
+    provider_id text NOT NULL,
+    model_id text NOT NULL,
+    observed_at_micros bigint NOT NULL,
+    until_ms bigint NOT NULL
+);
+
+
+--
 -- Name: provider_model_cost_rules; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -5961,6 +5973,14 @@ ALTER TABLE ONLY public.provider_cost_plans
 
 
 --
+-- Name: provider_model_allowance_suspensions provider_model_allowance_suspensions_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.provider_model_allowance_suspensions
+    ADD CONSTRAINT provider_model_allowance_suspensions_pkey PRIMARY KEY (provider_id, model_id);
+
+
+--
 -- Name: provider_model_cost_rules provider_model_cost_rules_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -8114,6 +8134,14 @@ ALTER TABLE ONLY public.provider_allowance_samples
 
 ALTER TABLE ONLY public.provider_allowance_suspensions
     ADD CONSTRAINT provider_allowance_suspensions_provider_id_fkey FOREIGN KEY (provider_id) REFERENCES public.providers(id) ON DELETE CASCADE;
+
+
+--
+-- Name: provider_model_allowance_suspensions provider_model_allowance_suspensions_provider_id_model_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.provider_model_allowance_suspensions
+    ADD CONSTRAINT provider_model_allowance_suspensions_provider_id_model_id_fkey FOREIGN KEY (provider_id, model_id) REFERENCES public.provider_models(provider_id, model_id) ON DELETE CASCADE;
 
 
 --

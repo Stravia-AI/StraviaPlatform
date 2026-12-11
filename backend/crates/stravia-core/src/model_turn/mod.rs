@@ -15,6 +15,72 @@ pub(super) fn is_retryable_same_target_status(status: u16) -> bool {
     matches!(status, 408 | 429 | 500 | 502 | 503 | 529)
 }
 
+/// 只把超过首 Token 窗口的上游限流/额度信号转换为模型暂停；其他 Retry-After 仍走冷却策略。
+fn model_allowance_retry_after(
+    target: &crate::router::selector::SelectedTarget,
+    kind: Option<&stravia_runtime_contract::protocol::ir::AiErrorKind>,
+    status: Option<u16>,
+    retry_after: Option<std::time::Duration>,
+) -> Option<std::time::Duration> {
+    use stravia_runtime_contract::protocol::ir::AiErrorKind;
+
+    retry_after.filter(|&delay| {
+        target.provider_id().is_some()
+            && (status == Some(429)
+                || matches!(
+                    kind,
+                    Some(AiErrorKind::QuotaExceeded | AiErrorKind::RateLimitError)
+                ))
+            && crate::router::selector::retry_after_exceeds_first_token(target, delay)
+    })
+}
+
+/// 返回是否已持久化暂停；写失败保留原始上游错误并沿用原冷却策略。
+async fn suspend_model_allowance(
+    gateway: &crate::Gateway,
+    target: &crate::router::selector::SelectedTarget,
+    delay: std::time::Duration,
+) -> bool {
+    let Some((provider_id, model_id)) = target.destination.as_provider() else {
+        return false;
+    };
+    let now = chrono::Utc::now();
+    let observed_at = now.timestamp_micros();
+    let delay_micros = i64::try_from(delay.as_nanos().div_ceil(1_000)).unwrap_or(i64::MAX);
+    let until_ms = observed_at
+        .saturating_add(delay_micros)
+        .saturating_add(999)
+        .div_euclid(1_000)
+        .min(chrono::DateTime::<chrono::Utc>::MAX_UTC.timestamp_millis());
+    let result = async {
+        // 清单上的精确 ID 是暂停身份：同一模型的不同 Route 可使用宽松匹配名称。
+        let model = gateway
+            .storage
+            .provider_models()
+            .find(provider_id.as_str(), model_id.as_str())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("Provider Model no longer exists"))?;
+        gateway
+            .storage
+            .providers()
+            .record_model_allowance_suspension(
+                provider_id.as_str(),
+                &model.model_id,
+                observed_at,
+                until_ms,
+            )
+            .await
+    }
+    .await;
+    match result {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(%provider_id, %model_id, %error, "failed to suspend upstream model allowance");
+            false
+        }
+    }
+}
+
 /// Whether a Route purpose permits this operation.
 pub(crate) fn route_purpose_supports_capability(
     purpose: crate::db::models::RoutePurpose,

@@ -84,6 +84,8 @@ struct Values {
     providers: HashMap<String, Option<Provider>>,
     models: HashMap<String, Arc<ModelIndex>>,
     model_counts: Option<HashMap<String, crate::provider_models::ProviderModelCounts>>,
+    available_model_ids: Option<HashMap<String, HashSet<String>>>,
+    model_allowance_suspensions: Option<Arc<HashMap<String, HashMap<String, i64>>>>,
     settings: HashMap<String, Option<String>>,
     invalid_providers: Option<HashSet<String>>,
     suspended_providers: Option<HashSet<String>>,
@@ -106,6 +108,8 @@ impl Values {
         }
         if domains.contains(Domain::Models) {
             self.model_counts = None;
+            self.available_model_ids = None;
+            self.model_allowance_suspensions = None;
             match provider_scope {
                 Some(id) => {
                     self.models.remove(id);
@@ -231,6 +235,8 @@ impl RuntimeConfig {
                 .insert(provider.id.clone(), Arc::new(ModelIndex::new(models)));
             values.providers.insert(provider.id.clone(), Some(provider));
         }
+        values.model_allowance_suspensions =
+            Some(source.providers().model_allowance_suspensions().await?);
         values.invalid_providers =
             Some(source.providers().credential_invalid_provider_ids().await?);
         values.suspended_providers = Some(

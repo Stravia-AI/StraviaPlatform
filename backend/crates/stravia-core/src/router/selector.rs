@@ -128,9 +128,30 @@ pub struct RouteSchedulingSnapshot {
     /// 在资格装配时被排除，与 `is_enabled` 同一层，不进入熔断状态机。
     pub(super) credential_invalid_providers: HashSet<String>,
     pub(super) allowance_suspended_providers: HashSet<String>,
+    pub(super) model_allowance_suspensions: Arc<HashMap<String, HashMap<String, i64>>>,
+    pub(super) provider_model_aliases: HashMap<String, String>,
     /// ADR-0111：账号受限或需人工验证而挂起的 Provider id 集合。
     pub(super) account_held_providers: HashSet<String>,
     pub(super) worker_targets: HashMap<String, WorkerTargetSchedulingState>,
+}
+
+impl RouteSchedulingSnapshot {
+    pub(super) fn model_allowance_suspended(
+        &self,
+        target_key: &str,
+        provider_id: &str,
+        model_id: &str,
+        now_unix_ms: i64,
+    ) -> bool {
+        model_allowance_is_suspended(
+            &self.model_allowance_suspensions,
+            provider_id,
+            self.provider_model_aliases
+                .get(target_key)
+                .map_or(model_id, String::as_str),
+            now_unix_ms,
+        )
+    }
 }
 
 /// Evidence `router::selection` assembles for one selection. Fields stay
@@ -806,6 +827,7 @@ impl RouteAttemptPolicy {
             .map(|item| (item.target_key.as_str(), item))
             .collect::<HashMap<_, _>>();
         let mut priority_groups = BTreeMap::<Reverse<i32>, Vec<&TargetConfig>>::new();
+        let now_unix_ms = chrono::Utc::now().timestamp_millis();
         let inner = state.inner.lock();
         for target in targets {
             if !target.enabled {
@@ -813,7 +835,10 @@ impl RouteAttemptPolicy {
             }
             let key = persisted_target_key(target);
             match &target.destination {
-                TargetDestination::Model { provider_id, .. } => {
+                TargetDestination::Model {
+                    provider_id,
+                    model_id,
+                } => {
                     // ADR-0073 / ADR-0078 / ADR-0111：凭据失效、额度守护暂停或账号挂起
                     // 的 Provider 不参与调度——均为持久化资格状态，不进入瞬态冷却探活。
                     if snapshot
@@ -822,6 +847,12 @@ impl RouteAttemptPolicy {
                         || snapshot
                             .allowance_suspended_providers
                             .contains(provider_id.as_str())
+                        || snapshot.model_allowance_suspended(
+                            &key,
+                            provider_id.as_str(),
+                            model_id.as_str(),
+                            now_unix_ms,
+                        )
                         || snapshot
                             .account_held_providers
                             .contains(provider_id.as_str())
@@ -1551,9 +1582,7 @@ fn retry_after_policy(
     retry_after: Option<Duration>,
 ) -> Option<RetryAfterPolicy> {
     retry_after.map(|delay| {
-        if target.first_token_timeout_ms > 0
-            && delay > Duration::from_millis(target.first_token_timeout_ms as u64)
-        {
+        if retry_after_exceeds_first_token(target, delay) {
             RetryAfterPolicy::Cooldown(delay.min(Duration::from_millis(
                 target.target_cooldown_ms.max(0) as u64,
             )))
@@ -1561,6 +1590,25 @@ fn retry_after_policy(
             RetryAfterPolicy::Wait(delay)
         }
     })
+}
+
+/// 比较配置的基准值，不使用本次尝试的随机抖动或剩余请求时间。0 表示关闭此阈值。
+pub(crate) fn retry_after_exceeds_first_token(target: &SelectedTarget, delay: Duration) -> bool {
+    target.first_token_timeout_ms > 0
+        && delay > Duration::from_millis(target.first_token_timeout_ms as u64)
+}
+
+/// 缓存可保留已到期的证据；资格在到期毫秒即恢复，不等待缓存失效或半开探测。
+pub(crate) fn model_allowance_is_suspended(
+    suspensions: &HashMap<String, HashMap<String, i64>>,
+    provider_id: &str,
+    model_id: &str,
+    now_unix_ms: i64,
+) -> bool {
+    suspensions
+        .get(provider_id)
+        .and_then(|models| models.get(model_id))
+        .is_some_and(|until| *until > now_unix_ms)
 }
 
 fn release_reservation(
@@ -1914,6 +1962,33 @@ mod tests {
 
         assert_eq!(next_provider(&mut policy).as_deref(), Some("alive"));
         assert_eq!(next_provider(&mut policy), None);
+    }
+
+    #[test]
+    fn expired_model_allowance_reenters_selection_without_probe() {
+        let until = chrono::Utc::now().timestamp_millis();
+        let snapshot = RouteSchedulingSnapshot {
+            model_allowance_suspensions: Arc::new(HashMap::from([(
+                "provider".into(),
+                HashMap::from([("model".into(), until)]),
+            )])),
+            ..Default::default()
+        };
+        assert!(model_allowance_is_suspended(
+            &snapshot.model_allowance_suspensions,
+            "provider",
+            "model",
+            until - 1
+        ));
+        let mut policy = RouteAttemptPolicy::new(
+            "traffic_equalization",
+            &[target("provider", 0)],
+            context(0),
+            &snapshot,
+            RoutePolicyState::default(),
+        );
+        assert_eq!(next_provider(&mut policy).as_deref(), Some("provider"));
+        assert!(!policy.current_is_probe());
     }
 
     #[test]

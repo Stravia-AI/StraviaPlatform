@@ -1,4 +1,7 @@
-use std::collections::HashSet;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use async_trait::async_trait;
 
@@ -174,6 +177,51 @@ impl ProviderStore for RuntimeConfig {
         .await
     }
 
+    async fn model_allowance_suspensions(
+        &self,
+    ) -> anyhow::Result<Arc<HashMap<String, HashMap<String, i64>>>> {
+        self.read(
+            Domain::Models,
+            |values| values.model_allowance_suspensions.clone(),
+            |values, states| values.model_allowance_suspensions = Some(states),
+            || self.source.providers().model_allowance_suspensions(),
+        )
+        .await
+    }
+
+    async fn record_model_allowance_suspension(
+        &self,
+        provider_id: &str,
+        model_id: &str,
+        observed_at_micros: i64,
+        until_ms: i64,
+    ) -> anyhow::Result<()> {
+        let mutation = self.projection.begin_provider(Domains::MODELS, provider_id);
+        let result = self
+            .source
+            .providers()
+            .record_model_allowance_suspension(provider_id, model_id, observed_at_micros, until_ms)
+            .await;
+        mutation.finish();
+        result
+    }
+
+    async fn clear_model_allowance_suspensions(
+        &self,
+        provider_id: &str,
+        model_id: Option<&str>,
+        observed_through_micros: i64,
+    ) -> anyhow::Result<()> {
+        let mutation = self.projection.begin_provider(Domains::MODELS, provider_id);
+        let result = self
+            .source
+            .providers()
+            .clear_model_allowance_suspensions(provider_id, model_id, observed_through_micros)
+            .await;
+        mutation.finish();
+        result
+    }
+
     async fn record_account_hold(
         &self,
         id: &str,
@@ -214,8 +262,9 @@ impl ProviderStore for RuntimeConfig {
     async fn list_account_holds(
         &self,
         provider_ids: &[String],
-    ) -> anyhow::Result<std::collections::HashMap<String, crate::db::models::ProviderAccountHoldState>>
-    {
+    ) -> anyhow::Result<
+        std::collections::HashMap<String, crate::db::models::ProviderAccountHoldState>,
+    > {
         self.source
             .providers()
             .list_account_holds(provider_ids)

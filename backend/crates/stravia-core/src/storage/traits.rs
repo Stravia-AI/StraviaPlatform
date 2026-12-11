@@ -136,6 +136,31 @@ pub trait ProviderStore: Send + Sync {
         }
         Ok(states)
     }
+    /// Batch snapshot of Provider + exact upstream model suspensions, with Unix millisecond
+    /// deadlines. Readers must compare every deadline with their current time, including
+    /// cached snapshots. Storage errors propagate; this does not change Provider guards.
+    async fn model_allowance_suspensions(
+        &self,
+    ) -> anyhow::Result<Arc<HashMap<String, HashMap<String, i64>>>>;
+    /// Persist evidence for an existing Provider Model. Concurrent observations retain
+    /// both the greatest deadline and the latest observation (Unix microseconds).
+    /// Missing Provider Models and storage failures are errors.
+    async fn record_model_allowance_suspension(
+        &self,
+        provider_id: &str,
+        model_id: &str,
+        observed_at_micros: i64,
+        until_ms: i64,
+    ) -> anyhow::Result<()>;
+    /// Delete only evidence observed no later than the Unix-microsecond boundary.
+    /// `None` selects all models of the Provider; missing rows are a no-op.
+    /// Storage failures propagate and newer evidence is never removed.
+    async fn clear_model_allowance_suspensions(
+        &self,
+        provider_id: &str,
+        model_id: Option<&str>,
+        observed_through_micros: i64,
+    ) -> anyhow::Result<()>;
     async fn allowance_suspended_provider_ids(&self) -> anyhow::Result<HashSet<String>>;
     /// ADR-0111 条件写：按 `providers.revision`、OAuth `connection_id` 与
     /// `started_at_micros > cleared_at_micros` 持久化账号挂起。
@@ -164,6 +189,125 @@ pub trait ProviderStore: Send + Sync {
         Ok(states)
     }
     async fn account_held_provider_ids(&self) -> anyhow::Result<HashSet<String>>;
+}
+
+#[cfg(test)]
+pub(crate) async fn verify_model_allowance_suspension_storage_contract(
+    providers: &dyn ProviderStore,
+    models: &dyn ProviderModelStore,
+    provider_id: &str,
+    other_provider_id: &str,
+) -> anyhow::Result<()> {
+    use crate::provider_models::{
+        ProviderModelMetadata, ProviderModelPresence, ProviderModelSourceKind, SnapshotState,
+    };
+    for (id, model_id) in [
+        (provider_id, "a"),
+        (provider_id, "b"),
+        (provider_id, "expired"),
+        (other_provider_id, "a"),
+    ] {
+        models
+            .create(
+                NewProviderModelRecord {
+                    provider_id: id.into(),
+                    model_id: model_id.into(),
+                    source_kind: ProviderModelSourceKind::Manual,
+                    snapshot_state: SnapshotState::Unregistered,
+                    source_metadata: None,
+                    metadata_source_provider_id: None,
+                    presence: ProviderModelPresence::Present,
+                    selection_policy: ProviderModelSelectionPolicy::Auto,
+                    metadata: ProviderModelMetadata::bare(model_id),
+                },
+                None,
+            )
+            .await?;
+    }
+    let until_ms = chrono::Utc::now().timestamp_millis() + 86_400_000;
+    tokio::try_join!(
+        providers.record_model_allowance_suspension(provider_id, "a", 10, until_ms + 100),
+        providers.record_model_allowance_suspension(provider_id, "a", 30, until_ms),
+        providers.record_model_allowance_suspension(provider_id, "a", 20, until_ms + 50),
+    )?;
+    providers
+        .record_model_allowance_suspension(provider_id, "b", 10, until_ms)
+        .await?;
+    providers
+        .record_model_allowance_suspension(provider_id, "expired", 40, 1)
+        .await?;
+    providers
+        .record_model_allowance_suspension(other_provider_id, "a", 10, until_ms)
+        .await?;
+    assert!(
+        providers
+            .record_model_allowance_suspension(provider_id, "missing", 10, until_ms)
+            .await
+            .is_err()
+    );
+    assert!(
+        providers
+            .record_model_allowance_suspension("missing", "a", 10, until_ms)
+            .await
+            .is_err()
+    );
+    providers
+        .clear_model_allowance_suspensions(provider_id, None, 20)
+        .await?;
+    let states = providers.model_allowance_suspensions().await?;
+    assert_eq!(
+        states[provider_id]["a"],
+        until_ms + 100,
+        "newest evidence retains the longest overlapping deadline"
+    );
+    assert!(!states[provider_id].contains_key("b"));
+    assert!(!states[provider_id].contains_key("expired"));
+    assert_eq!(states[other_provider_id]["a"], until_ms);
+    tokio::try_join!(
+        providers.clear_model_allowance_suspensions(provider_id, Some("a"), 30),
+        providers.record_model_allowance_suspension(provider_id, "a", 40, until_ms + 100),
+    )?;
+    assert_eq!(
+        providers.model_allowance_suspensions().await?[provider_id]["a"],
+        until_ms + 100
+    );
+    providers
+        .record_model_allowance_suspension(provider_id, "b", 40, until_ms)
+        .await?;
+    providers
+        .clear_model_allowance_suspensions(provider_id, Some("b"), 40)
+        .await?;
+    assert_eq!(
+        providers.model_allowance_suspensions().await?[provider_id]["a"],
+        until_ms + 100
+    );
+    assert!(
+        providers
+            .guarded_allowance_keys(provider_id)
+            .await?
+            .is_empty()
+    );
+    assert!(
+        !providers
+            .allowance_suspended_provider_ids()
+            .await?
+            .contains(provider_id)
+    );
+    assert!(models.delete_manual(provider_id, "a").await?);
+    assert!(
+        !providers
+            .model_allowance_suspensions()
+            .await?
+            .contains_key(provider_id)
+    );
+    providers.delete(other_provider_id).await?;
+    assert!(
+        !providers
+            .model_allowance_suspensions()
+            .await?
+            .contains_key(other_provider_id)
+    );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -534,6 +678,12 @@ pub trait ProviderModelStore: Send + Sync {
     /// 可用性与用途判定分别与 [`ProviderModelRecord::effective_available`] 和
     /// [`crate::provider_models::ProviderModelMetadata::supports_route_purpose`] 同源。
     async fn count_by_provider(&self) -> anyhow::Result<HashMap<String, ProviderModelCounts>>;
+    /// Batch exact IDs of effectively available models, using the same availability
+    /// rule as `ProviderModelRecord::effective_available`. Missing Providers are omitted;
+    /// storage and decoding errors propagate.
+    async fn available_model_ids_by_provider(
+        &self,
+    ) -> anyhow::Result<HashMap<String, HashSet<String>>>;
     async fn get(
         &self,
         provider_id: &str,

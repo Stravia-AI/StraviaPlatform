@@ -830,11 +830,23 @@ pub(crate) fn upstream_error(status: u16, headers: &Fields, body: &[u8]) -> Plug
     let Some(base_kind) = error.kind.model_error_kind() else {
         return error;
     };
-    let details = serde_json::from_slice::<Value>(body)
-        .ok()
-        .map(|value| parse_google_rpc_details(&value))
+    let payload = serde_json::from_slice::<Value>(body).ok();
+    let google_error = payload.as_ref().and_then(|value| value.get("error"));
+    let details = google_error
+        .map(parse_google_rpc_details)
         .unwrap_or_default();
-    let retry_after = error.kind.retry_after().or(details.retry_delay);
+    let message = google_error
+        .and_then(|value| value.get("message"))
+        .and_then(Value::as_str)
+        .unwrap_or(&error.message);
+    let quota_reset = (status == 429)
+        .then(|| reported_quota_reset(message))
+        .flatten();
+    let retry_after = error
+        .kind
+        .retry_after()
+        .or(details.retry_delay)
+        .or(quota_reset);
     if status == 429 && retry_after.is_none() {
         // 既无 HTTP Retry-After 也无 Google RetryInfo/quotaResetDelay 的 429：
         // 按同类 Provider 非法请求处理，由宿主跳过同 vendor 目标、不计重试/冷却并缓存该请求指纹。
@@ -846,7 +858,7 @@ pub(crate) fn upstream_error(status: u16, headers: &Fields, body: &[u8]) -> Plug
             reason.eq_ignore_ascii_case("QUOTA_EXHAUSTED")
                 || reason.eq_ignore_ascii_case("INSUFFICIENT_G1_CREDITS_BALANCE")
         });
-        if quota_reason {
+        if quota_reason || quota_reset.is_some() {
             AiErrorKind::QuotaExceeded
         } else {
             base_kind
@@ -859,15 +871,15 @@ pub(crate) fn upstream_error(status: u16, headers: &Fields, body: &[u8]) -> Plug
 }
 
 #[derive(Default)]
-struct GoogleRpcErrorDetails {
+pub(crate) struct GoogleRpcErrorDetails {
     reason: Option<String>,
-    retry_delay: Option<Duration>,
+    pub(crate) retry_delay: Option<Duration>,
 }
 
-fn parse_google_rpc_details(value: &Value) -> GoogleRpcErrorDetails {
+pub(crate) fn parse_google_rpc_details(error: &Value) -> GoogleRpcErrorDetails {
     let mut out = GoogleRpcErrorDetails::default();
     let mut quota_reset_delay = None;
-    let Some(details) = value.pointer("/error/details").and_then(Value::as_array) else {
+    let Some(details) = error.get("details").and_then(Value::as_array) else {
         return out;
     };
     for detail in details {
@@ -907,6 +919,20 @@ fn parse_google_rpc_details(value: &Value) -> GoogleRpcErrorDetails {
         out.retry_delay = quota_reset_delay;
     }
     out
+}
+
+/// Antigravity 有时只在 429 的额度拒绝文案中报告明确的重置时长。
+pub(crate) fn reported_quota_reset(message: &str) -> Option<Duration> {
+    let (reason, reset) = message.split_once(". Resets in ")?;
+    let reason = reason.to_ascii_lowercase();
+    if !["usage limit reached", "quota reached", "quota exhausted"]
+        .iter()
+        .any(|marker| reason.contains(marker))
+    {
+        return None;
+    }
+    let duration = reset.split_ascii_whitespace().next()?.strip_suffix('.')?;
+    parse_go_duration(duration).filter(|delay| !delay.is_zero())
 }
 
 fn parse_go_duration(raw: &str) -> Option<Duration> {
@@ -1059,6 +1085,41 @@ mod tests {
             Some(AiErrorKind::RateLimitError)
         );
         assert_eq!(error.kind.retry_after(), Some(Duration::from_secs(12)));
+    }
+
+    #[test]
+    fn upstream_429_extracts_explicit_quota_reset_from_message() {
+        for (message, seconds) in [
+            (
+                "5-hour third-party usage limit reached. Switch to Gemini models or wait for your limit to reset. Resets in 3h27m38s.",
+                12_458,
+            ),
+            (
+                "Third-party quota reached. Please switch to Gemini models. Resets in 47h25m42s.",
+                170_742,
+            ),
+            (
+                "Individual quota reached. Please upgrade your subscription. Resets in 39h35m7s.",
+                142_507,
+            ),
+        ] {
+            let body = serde_json::to_vec(&json!({"error": {"message": message}})).unwrap();
+            let error = upstream_error(429, &Fields::new(), &body);
+            assert_eq!(
+                error.kind.model_error_kind(),
+                Some(AiErrorKind::QuotaExceeded)
+            );
+            assert_eq!(error.kind.retry_after(), Some(Duration::from_secs(seconds)));
+        }
+        for message in [
+            "Individual quota reached. Resets in unknown.",
+            "Temporarily unavailable. Resets in 3h.",
+        ] {
+            let body = serde_json::to_vec(&json!({"error": {"message": message}})).unwrap();
+            let error = upstream_error(429, &Fields::new(), &body);
+            assert!(error.kind.is_vendor_invalid_request());
+            assert_eq!(error.kind.retry_after(), None);
+        }
     }
 
     #[test]

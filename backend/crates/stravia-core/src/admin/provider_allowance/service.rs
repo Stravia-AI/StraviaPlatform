@@ -628,7 +628,6 @@ impl AdminService {
                 self,
                 &provider,
                 identity,
-                previous,
                 AllowanceFetchPurpose::GuardSave,
             )
             .await;
@@ -867,15 +866,9 @@ impl AdminService {
         {
             return;
         }
-        let previous = state.cached(&identity).await;
-        let fetch = register_allowance_fetch(
-            self,
-            &provider,
-            identity,
-            previous,
-            AllowanceFetchPurpose::Sample,
-        )
-        .await;
+        let fetch =
+            register_allowance_fetch(self, &provider, identity, AllowanceFetchPurpose::Sample)
+                .await;
         spawn_registered_allowance_fetch(self, &provider.id, fetch);
     }
 
@@ -1127,7 +1120,7 @@ async fn fetch_provider_allowance_outcome(
         } else {
             purpose
         };
-        register_allowance_fetch(admin, &provider, identity, previous, purpose).await
+        register_allowance_fetch(admin, &provider, identity, purpose).await
     };
 
     let result = shared_fetch
@@ -1156,7 +1149,6 @@ async fn register_allowance_fetch(
     admin: &AdminService,
     provider: &Provider,
     identity: String,
-    previous: Option<Arc<CacheEntry>>,
     purpose: AllowanceFetchPurpose,
 ) -> SharedFetch {
     let inflight_key = format!("{}:{identity}", provider.id);
@@ -1187,13 +1179,12 @@ async fn register_allowance_fetch(
             let provider_id = provider.id.clone();
             let inflight_key_for_future = inflight_key.clone();
             let fetch = async move {
-                let mut previous = previous;
                 if let Some(barrier) = publication_barrier {
                     let _ = barrier.await;
-                    previous = state.cached(&identity_for_future).await;
                 }
                 let operation_lock = state.operation_lock(&provider_id).await;
                 let _operation_guard = operation_lock.lock().await;
+                let previous = state.cached(&identity_for_future).await;
                 let result: anyhow::Result<Option<AllowanceProbeOutcome>> = async {
                     let Some(current) = admin.gw.storage.providers().get(&provider_id).await?
                     else {
@@ -1508,6 +1499,18 @@ async fn register_allowance_fetch(
                         return Ok(None);
                     }
                     if snapshot.status == ProviderAllowanceStatus::Fresh {
+                        if previous
+                            .as_ref()
+                            .is_some_and(|entry| allowance_increased(&entry.snapshot, &snapshot))
+                            && let Err(error) = resume_models_after_allowance_increase(
+                                &admin,
+                                &provider_id,
+                                fetch_started_at,
+                            )
+                            .await
+                        {
+                            tracing::warn!(%provider_id, %error, "failed to resume models after allowance increased");
+                        }
                         if let Err(error) = admin.gw.clear_provider_account_hold(&provider_id).await
                         {
                             tracing::warn!(
@@ -2242,7 +2245,15 @@ fn allowance_condition(allowance: &Allowance) -> Option<AllowanceCondition> {
     {
         return Some(AllowanceCondition::Exhausted);
     }
-    let remaining_percent = allowance
+    Some(if allowance_remaining_percent(allowance)? < 20.0 {
+        AllowanceCondition::Tight
+    } else {
+        AllowanceCondition::Normal
+    })
+}
+
+fn allowance_remaining_percent(allowance: &Allowance) -> Option<f64> {
+    allowance
         .used_percent
         .filter(|used| used.is_finite())
         .map(|used| 100.0 - used)
@@ -2255,12 +2266,66 @@ fn allowance_condition(allowance: &Allowance) -> Option<AllowanceCondition> {
                     remaining.value.is_finite() && limit.value.is_finite() && limit.value > 0.0
                 })
                 .map(|(remaining, limit)| remaining.value / limit.value * 100.0)
-        })?;
-    Some(if remaining_percent < 20.0 {
-        AllowanceCondition::Tight
-    } else {
-        AllowanceCondition::Normal
-    })
+        })
+        .filter(|value| value.is_finite())
+}
+
+fn allowance_increased(
+    previous: &ProviderAllowanceSnapshot,
+    current: &ProviderAllowanceSnapshot,
+) -> bool {
+    fn any_increased(previous: &[Allowance], current: &[Allowance]) -> bool {
+        current.iter().any(|new| {
+            previous.iter().any(|old| {
+                old.key == new.key
+                    && old.kind == new.kind
+                    && (allowance_remaining_percent(new)
+                        .zip(allowance_remaining_percent(old))
+                        .is_some_and(|(new, old)| new > old)
+                        || new.kind == AllowanceKind::Balance
+                            && new
+                                .remaining
+                                .as_ref()
+                                .zip(old.remaining.as_ref())
+                                .is_some_and(|(new, old)| {
+                                    new.unit == old.unit
+                                        && new.currency == old.currency
+                                        && new.value > old.value
+                                }))
+            })
+        })
+    }
+
+    // 失败刷新可能保留上次成功的数值；没有上一份成功读数时，这次只建立基线。
+    previous.fetched_at.is_some()
+        && current.status == ProviderAllowanceStatus::Fresh
+        && (any_increased(&previous.allowances, &current.allowances)
+            || current.models.iter().any(|model| {
+                previous.models.iter().any(|old| {
+                    old.model == model.model && any_increased(&old.allowances, &model.allowances)
+                })
+            }))
+}
+
+async fn resume_models_after_allowance_increase(
+    admin: &AdminService,
+    provider_id: &str,
+    fetch_started_at: i64,
+) -> anyhow::Result<()> {
+    let providers = admin.gw.storage.providers();
+    let now = chrono::Utc::now().timestamp_millis();
+    if providers
+        .model_allowance_suspensions()
+        .await?
+        .get(provider_id)
+        .is_some_and(|models| models.values().any(|&until| until > now))
+    {
+        // 刷新开始后收到的新拒绝不可被这次读取解除。
+        providers
+            .clear_model_allowance_suspensions(provider_id, None, fetch_started_at)
+            .await?;
+    }
+    Ok(())
 }
 
 async fn apply_forecasts(
@@ -2585,6 +2650,53 @@ mod tests {
             suspension: None,
             account_hold: None,
         }
+    }
+
+    #[test]
+    fn allowance_increase_requires_a_comparable_last_good_reading() {
+        let mut previous = cached_snapshot(ProviderAllowanceStatus::Stale);
+        previous.allowances[0].kind = AllowanceKind::Balance;
+        previous.allowances[0].remaining = Some(AllowanceAmount {
+            value: 2.0,
+            unit: "currency".into(),
+            currency: Some("USD".into()),
+        });
+        previous.allowances[0].used_percent = None;
+        previous.allowances[0].limit = None;
+        let mut current = previous.clone();
+        current.status = ProviderAllowanceStatus::Fresh;
+        assert!(!allowance_increased(&previous, &current));
+        let balance = current.allowances[0].remaining.as_mut().unwrap();
+        balance.value = 1.0;
+        assert!(!allowance_increased(&previous, &current));
+        let balance = current.allowances[0].remaining.as_mut().unwrap();
+        balance.value = 3.0;
+        balance.currency = Some("EUR".into());
+        assert!(!allowance_increased(&previous, &current));
+        current.allowances[0].remaining.as_mut().unwrap().currency = Some("USD".into());
+        assert!(allowance_increased(&previous, &current));
+        current.status = ProviderAllowanceStatus::Stale;
+        assert!(!allowance_increased(&previous, &current));
+
+        current.status = ProviderAllowanceStatus::Fresh;
+        current.allowances.clear();
+        let mut quota = previous.allowances[0].clone();
+        quota.kind = AllowanceKind::QuotaWindow;
+        quota.used_percent = Some(80.0);
+        previous.models = vec![ModelAllowance {
+            model: "model".into(),
+            allowances: vec![quota.clone()],
+        }];
+        quota.used_percent = Some(60.0);
+        current.models = vec![ModelAllowance {
+            model: "new-model".into(),
+            allowances: vec![quota],
+        }];
+        assert!(!allowance_increased(&previous, &current));
+        current.models[0].model = "model".into();
+        assert!(allowance_increased(&previous, &current));
+        previous.fetched_at = None;
+        assert!(!allowance_increased(&previous, &current));
     }
 
     #[tokio::test]

@@ -95,6 +95,22 @@ impl ProviderModelStore for RuntimeConfig {
         .await
     }
 
+    async fn available_model_ids_by_provider(
+        &self,
+    ) -> anyhow::Result<HashMap<String, std::collections::HashSet<String>>> {
+        self.read(
+            Domain::Models,
+            |values| values.available_model_ids.clone(),
+            |values, ids| values.available_model_ids = Some(ids),
+            || {
+                self.source
+                    .provider_models()
+                    .available_model_ids_by_provider()
+            },
+        )
+        .await
+    }
+
     async fn get(
         &self,
         provider_id: &str,

@@ -782,7 +782,10 @@ fn execute_inner(
                     if last_error.is_some()
                         && matches!(
                             error.code.as_str(),
-                            "model_unavailable" | "provider_unavailable" | "invalid_request"
+                            "model_unavailable"
+                                | "provider_unavailable"
+                                | "invalid_request"
+                                | "allowance_suspended"
                         ) =>
                 {
                     break;
@@ -980,6 +983,14 @@ fn execute_inner(
                     excluded.insert(selected_target_key(&target));
                     last_error = Some(failure);
                     continue 'targets;
+                }
+                if failure.suspend_model_allowance(gateway, &target).await {
+                    attempts.skip_current();
+                    if native_compaction_requested {
+                        return Err(failure.finish(input.observer.as_ref()));
+                    }
+                    last_error = Some(failure);
+                    break;
                 }
                 if native_compaction_requested {
                     if failure.error.code == "vendor_operation_unsupported" {
@@ -1298,6 +1309,23 @@ impl AttemptFailure {
     fn is_upstream(&self) -> bool {
         self.diagnostic.source.as_deref() == Some("upstream")
     }
+
+    async fn suspend_model_allowance(&self, gateway: &Gateway, target: &SelectedTarget) -> bool {
+        if self.is_upstream()
+            && !self.vendor_invalid_request
+            && let Some(delay) = super::model_allowance_retry_after(
+                target,
+                self.error.upstream_error_kind.as_ref(),
+                self.diagnostic.status_code,
+                self.retry_after,
+            )
+            && !request_level_failure(self)
+        {
+            return super::suspend_model_allowance(gateway, target, delay).await;
+        }
+        false
+    }
+
     fn reroutable(code: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
             error: Box::new(ModelTurnError::new(code, message)),
@@ -2796,6 +2824,7 @@ async fn finish_vendor_failure(
         && failure.error.code != "deadline_exceeded"
         && !failure.vendor_invalid_request
         && !request_level_failure(&failure)
+        && !failure.suspend_model_allowance(gateway, target).await
     {
         policy.record_failure(target, failure.retry_after);
     }

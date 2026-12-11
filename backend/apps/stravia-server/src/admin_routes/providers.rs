@@ -21,6 +21,7 @@ fn provider_value_from_parts(
     configured_credential_fields: Vec<String>,
     allowance_suspension: Option<stravia_core::db::models::AllowanceSuspension>,
     account_hold: Option<stravia_core::db::models::ProviderAccountHold>,
+    model_allowance_suspension: Option<&str>,
 ) -> anyhow::Result<serde_json::Value> {
     let mut value = serde_json::to_value(provider)?;
     let fields = value
@@ -35,6 +36,10 @@ fn provider_value_from_parts(
         serde_json::to_value(allowance_suspension)?,
     );
     fields.insert("account_hold".into(), serde_json::to_value(account_hold)?);
+    fields.insert(
+        "model_allowance_suspension".into(),
+        serde_json::to_value(model_allowance_suspension)?,
+    );
     fields.insert(
         "cost_plan".into(),
         cost_plan.unwrap_or(serde_json::Value::Null),
@@ -56,12 +61,18 @@ async fn provider_value_with_plan(
         .get_provider_allowance_suspension(&provider.id)
         .await?;
     let account_hold = gw.admin().get_provider_account_hold(&provider.id).await?;
+    let model_allowance_suspension = gw
+        .admin()
+        .provider_model_allowance_suspension_summaries()
+        .await?
+        .remove(&provider.id);
     provider_value_from_parts(
         provider,
         cost_plan,
         configured_credential_fields,
         allowance_suspension,
         account_hold,
+        model_allowance_suspension,
     )
 }
 
@@ -78,20 +89,29 @@ pub(super) async fn list_providers(State(gw): State<Gateway>) -> impl IntoRespon
                 Ok(inventories) => inventories,
                 Err(error) => return err(error),
             };
-            let mut credential_fields =
-                match admin.configured_provider_credential_fields_batch(&providers).await {
-                    Ok(fields) => fields,
-                    Err(error) => return err(error),
-                };
-            let mut suspensions =
-                match admin.list_provider_allowance_suspensions(&provider_ids).await {
-                    Ok(suspensions) => suspensions,
-                    Err(error) => return err(error),
-                };
+            let mut credential_fields = match admin
+                .configured_provider_credential_fields_batch(&providers)
+                .await
+            {
+                Ok(fields) => fields,
+                Err(error) => return err(error),
+            };
+            let mut suspensions = match admin
+                .list_provider_allowance_suspensions(&provider_ids)
+                .await
+            {
+                Ok(suspensions) => suspensions,
+                Err(error) => return err(error),
+            };
             let mut account_holds = match admin.list_provider_account_holds(&provider_ids).await {
                 Ok(holds) => holds,
                 Err(error) => return err(error),
             };
+            let mut model_suspensions =
+                match admin.provider_model_allowance_suspension_summaries().await {
+                    Ok(suspensions) => suspensions,
+                    Err(error) => return err(error),
+                };
             let mut data = Vec::with_capacity(providers.len());
             for provider in providers {
                 let provider_id = provider.id.clone();
@@ -106,7 +126,12 @@ pub(super) async fn list_providers(State(gw): State<Gateway>) -> impl IntoRespon
                 let suspension = suspensions.remove(&provider_id);
                 let hold = account_holds.remove(&provider_id);
                 let mut provider = match provider_value_from_parts(
-                    provider, cost_plan, fields, suspension, hold,
+                    provider,
+                    cost_plan,
+                    fields,
+                    suspension,
+                    hold,
+                    model_suspensions.remove(&provider_id),
                 ) {
                     Ok(provider) => provider,
                     Err(error) => return err(error),
@@ -403,6 +428,29 @@ pub(super) async fn provider_models_handler(
         Ok(models) => Json(serde_json::json!({ "data": models })).into_response(),
         Err(error) => provider_model_err(error),
     }
+}
+
+/// DELETE /providers/{id}/model-allowance-suspension[?model_id=...].
+/// An omitted model ID resumes all models; IDs are URL-decoded exactly, never normalized.
+/// Success is idempotent (204); Core preserves newer evidence and unrelated gates.
+pub(super) async fn clear_provider_model_allowance_suspensions_handler(
+    State(gw): State<Gateway>,
+    Path(id): Path<String>,
+    Query(query): Query<ModelAllowanceSuspensionQuery>,
+) -> axum::response::Response {
+    match gw
+        .admin()
+        .clear_provider_model_allowance_suspensions(&id, query.model_id.as_deref())
+        .await
+    {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => err(error),
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct ModelAllowanceSuspensionQuery {
+    model_id: Option<String>,
 }
 
 pub(super) async fn sync_provider_models_handler(

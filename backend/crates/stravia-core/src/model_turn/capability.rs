@@ -268,7 +268,10 @@ impl Gateway {
                     if last_error.is_some()
                         && matches!(
                             error.code.as_str(),
-                            "model_unavailable" | "provider_unavailable" | "invalid_request"
+                            "model_unavailable"
+                                | "provider_unavailable"
+                                | "invalid_request"
+                                | "allowance_suspended"
                         ) =>
                 {
                     break 'targets;
@@ -622,6 +625,17 @@ impl Gateway {
                         let Some(kind) = failure.retry_kind.clone() else {
                             return Err(failure.error);
                         };
+                        if let Some(delay) = super::model_allowance_retry_after(
+                            &target,
+                            Some(&kind),
+                            diagnostic.status_code,
+                            failure.retry_after,
+                        ) && super::suspend_model_allowance(self, &target, delay).await
+                        {
+                            policy.skip_current();
+                            last_error = Some(failure);
+                            break;
+                        }
                         let disposition = policy.record_failure(
                             &target,
                             AttemptFailureSignal {

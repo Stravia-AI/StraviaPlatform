@@ -1797,6 +1797,104 @@ async fn route_get_uses_exact_route_id_and_never_storage_id() -> anyhow::Result<
 }
 
 #[tokio::test]
+async fn target_statuses_combine_provider_and_exact_model_allowance_suspensions()
+-> anyhow::Result<()> {
+    let (_directory, gateway, provider) = route_fixture().await?;
+    let admin = gateway.admin();
+    for id in ["other-model", "expired-model"] {
+        register_output_model(
+            &admin,
+            &provider.id,
+            id,
+            json!({
+                "modalities": {"input": ["text"], "output": ["text"]}
+            }),
+        )
+        .await?;
+    }
+    admin
+        .create_model(modality_route_input(
+            "allowance-status",
+            &provider.id,
+            crate::db::models::RoutePurpose::Inference,
+            &[
+                ("upstream-model", true),
+                ("other-model", true),
+                ("expired-model", true),
+            ],
+        ))
+        .await?;
+    let providers = gateway.storage.providers();
+    let now = chrono::Utc::now();
+    for (id, until) in [
+        ("upstream-model", now.timestamp_millis() + 3_600_000),
+        ("expired-model", now.timestamp_millis() - 1),
+    ] {
+        providers
+            .record_model_allowance_suspension(&provider.id, id, now.timestamp_micros(), until)
+            .await?;
+    }
+    let statuses =
+        serde_json::to_value(admin.get_model_target_statuses("allowance-status").await?)?;
+    let states: std::collections::BTreeMap<_, _> = statuses
+        .as_array()
+        .expect("statuses")
+        .iter()
+        .map(|status| {
+            (
+                status["model"].as_str().expect("model"),
+                status["allowance_suspended"].as_bool().expect("suspended"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        states,
+        std::collections::BTreeMap::from([
+            ("upstream-model", true),
+            ("other-model", false),
+            ("expired-model", false),
+        ])
+    );
+    let guards = vec!["credits".to_owned()];
+    providers
+        .replace_guarded_allowance_keys(&provider.id, &guards)
+        .await?;
+    let current = providers.get(&provider.id).await?.expect("provider");
+    assert!(
+        providers
+            .write_allowance_suspension(
+                &provider.id,
+                crate::db::models::ProviderCredentialVersion {
+                    provider_revision: current.revision,
+                    oauth_status_version: None,
+                },
+                &crate::db::models::AllowanceSuspensionState {
+                    suspended: true,
+                    suspended_at: Some(now.to_rfc3339()),
+                    triggered_keys: guards.clone(),
+                    earliest_reset_at: None,
+                    evidence_completed_at: now.timestamp_micros(),
+                },
+                &guards,
+            )
+            .await?
+    );
+    admin
+        .clear_provider_model_allowance_suspensions(&provider.id, None)
+        .await?;
+    for status in serde_json::to_value(admin.get_model_target_statuses("allowance-status").await?)?
+        .as_array()
+        .expect("statuses")
+    {
+        assert_eq!(
+            status["allowance_suspended"], true,
+            "the Provider guard remains independent"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn target_statuses_use_exact_route_id_and_never_storage_id() -> anyhow::Result<()> {
     let (_data_dir, gateway, provider) = route_fixture().await?;
     let admin = gateway.admin();

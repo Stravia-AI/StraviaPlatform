@@ -30,6 +30,122 @@ fn provider() -> CreateProviderRecord {
 }
 
 #[tokio::test]
+async fn model_allowance_suspension_survives_restart_and_invalidates_snapshots()
+-> anyhow::Result<()> {
+    use crate::provider_models::{
+        NewProviderModelRecord, ProviderModelMetadata, ProviderModelPresence,
+        ProviderModelSelectionPolicy, ProviderModelSourceKind, SnapshotState,
+    };
+    let (directory, pool, source) = source().await?;
+    let config = RuntimeConfig::attach(source.clone()).await?;
+    let provider = config.providers().create(provider()).await?;
+    config
+        .provider_models()
+        .create(
+            NewProviderModelRecord {
+                provider_id: provider.id.clone(),
+                model_id: "model/a".into(),
+                source_kind: ProviderModelSourceKind::Manual,
+                snapshot_state: SnapshotState::Unregistered,
+                source_metadata: None,
+                metadata_source_provider_id: None,
+                presence: ProviderModelPresence::Present,
+                selection_policy: ProviderModelSelectionPolicy::Auto,
+                metadata: ProviderModelMetadata::bare("model/a"),
+            },
+            None,
+        )
+        .await?;
+    assert!(
+        config
+            .providers()
+            .model_allowance_suspensions()
+            .await?
+            .is_empty()
+    );
+    let until_ms = chrono::Utc::now().timestamp_millis() + 86_400_000;
+    config
+        .providers()
+        .record_model_allowance_suspension(&provider.id, "model/a", 20, until_ms)
+        .await?;
+    let snapshot = config.providers().model_allowance_suspensions().await?;
+    assert_eq!(snapshot[&provider.id]["model/a"], until_ms);
+    assert!(Arc::ptr_eq(
+        &snapshot,
+        &config.providers().model_allowance_suspensions().await?
+    ));
+    // Cached deadlines stay absolute: consumers can reject expiry without a write or reload.
+    assert!(
+        !snapshot[&provider.id]
+            .values()
+            .any(|deadline| *deadline > until_ms)
+    );
+    assert!(
+        config
+            .provider_models()
+            .available_model_ids_by_provider()
+            .await?[&provider.id]
+            .contains("model/a")
+    );
+    drop(config);
+    drop(source);
+    pool.close().await;
+    let reopened_pool = crate::db::init_pool(directory.path()).await?;
+    let reopened: DynStorage = Arc::new(SqliteStorage::from_pool(reopened_pool.clone()));
+    let config = RuntimeConfig::attach(reopened).await?;
+    assert_eq!(
+        config.providers().model_allowance_suspensions().await?[&provider.id]["model/a"],
+        until_ms
+    );
+    config
+        .providers()
+        .clear_model_allowance_suspensions(&provider.id, None, 19)
+        .await?;
+    assert_eq!(
+        config.providers().model_allowance_suspensions().await?[&provider.id]["model/a"],
+        until_ms
+    );
+    config
+        .providers()
+        .clear_model_allowance_suspensions(&provider.id, Some("model/a"), 20)
+        .await?;
+    assert!(
+        config
+            .providers()
+            .model_allowance_suspensions()
+            .await?
+            .is_empty()
+    );
+    config
+        .providers()
+        .record_model_allowance_suspension(&provider.id, "model/a", 30, until_ms)
+        .await?;
+    assert!(
+        config
+            .provider_models()
+            .delete_manual(&provider.id, "model/a")
+            .await?
+    );
+    assert!(
+        config
+            .providers()
+            .model_allowance_suspensions()
+            .await?
+            .is_empty()
+    );
+    assert!(
+        !config
+            .provider_models()
+            .available_model_ids_by_provider()
+            .await?
+            .contains_key(&provider.id)
+    );
+    drop(config);
+    reopened_pool.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn provider_changes_and_restart_keep_committed_configuration() -> anyhow::Result<()> {
     let (_directory, _pool, source) = source().await?;
     let config = RuntimeConfig::attach(source.clone()).await?;

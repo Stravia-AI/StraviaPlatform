@@ -435,8 +435,9 @@ impl ProviderStore for PostgresProviderStore {
     async fn list_allowance_suspensions(
         &self,
         provider_ids: &[String],
-    ) -> anyhow::Result<std::collections::HashMap<String, crate::db::models::AllowanceSuspensionState>>
-    {
+    ) -> anyhow::Result<
+        std::collections::HashMap<String, crate::db::models::AllowanceSuspensionState>,
+    > {
         let mut states = std::collections::HashMap::with_capacity(provider_ids.len());
         if provider_ids.is_empty() {
             return Ok(states);
@@ -451,10 +452,8 @@ impl ProviderStore for PostgresProviderStore {
                 separated.push_bind(id);
             }
             separated.push_unseparated(")");
-            let rows: Vec<(String, bool, Option<String>, String, Option<i64>, i64)> = query
-                .build_query_as()
-                .fetch_all(&self.pool)
-                .await?;
+            let rows: Vec<(String, bool, Option<String>, String, Option<i64>, i64)> =
+                query.build_query_as().fetch_all(&self.pool).await?;
             for (
                 provider_id,
                 suspended,
@@ -489,6 +488,57 @@ impl ProviderStore for PostgresProviderStore {
         .await?
         .into_iter()
         .collect())
+    }
+
+    async fn model_allowance_suspensions(
+        &self,
+    ) -> anyhow::Result<
+        std::sync::Arc<std::collections::HashMap<String, std::collections::HashMap<String, i64>>>,
+    > {
+        let rows: Vec<(String, String, i64)> = sqlx::query_as(
+            "SELECT provider_id, model_id, until_ms FROM provider_model_allowance_suspensions WHERE until_ms > $1",
+        ).bind(chrono::Utc::now().timestamp_millis()).fetch_all(&self.pool).await?;
+        let mut states =
+            std::collections::HashMap::<String, std::collections::HashMap<String, i64>>::new();
+        for (provider_id, model_id, until_ms) in rows {
+            states
+                .entry(provider_id)
+                .or_default()
+                .insert(model_id, until_ms);
+        }
+        Ok(std::sync::Arc::new(states))
+    }
+
+    async fn record_model_allowance_suspension(
+        &self,
+        provider_id: &str,
+        model_id: &str,
+        observed_at_micros: i64,
+        until_ms: i64,
+    ) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO provider_model_allowance_suspensions (provider_id, model_id, observed_at_micros, until_ms) VALUES ($1, $2, $3, $4) ON CONFLICT (provider_id, model_id) DO UPDATE SET observed_at_micros = GREATEST(provider_model_allowance_suspensions.observed_at_micros, excluded.observed_at_micros), until_ms = GREATEST(provider_model_allowance_suspensions.until_ms, excluded.until_ms)",
+        ).bind(provider_id).bind(model_id).bind(observed_at_micros).bind(until_ms).execute(&self.pool).await?;
+        Ok(())
+    }
+
+    async fn clear_model_allowance_suspensions(
+        &self,
+        provider_id: &str,
+        model_id: Option<&str>,
+        observed_through_micros: i64,
+    ) -> anyhow::Result<()> {
+        match model_id {
+            Some(model_id) => {
+                sqlx::query("DELETE FROM provider_model_allowance_suspensions WHERE provider_id = $1 AND model_id = $2 AND observed_at_micros <= $3")
+                    .bind(provider_id).bind(model_id).bind(observed_through_micros).execute(&self.pool).await?;
+            }
+            None => {
+                sqlx::query("DELETE FROM provider_model_allowance_suspensions WHERE provider_id = $1 AND observed_at_micros <= $2")
+                    .bind(provider_id).bind(observed_through_micros).execute(&self.pool).await?;
+            }
+        }
+        Ok(())
     }
 
     async fn record_account_hold(
@@ -688,8 +738,9 @@ impl ProviderStore for PostgresProviderStore {
     async fn list_account_holds(
         &self,
         provider_ids: &[String],
-    ) -> anyhow::Result<std::collections::HashMap<String, crate::db::models::ProviderAccountHoldState>>
-    {
+    ) -> anyhow::Result<
+        std::collections::HashMap<String, crate::db::models::ProviderAccountHoldState>,
+    > {
         let mut states = std::collections::HashMap::with_capacity(provider_ids.len());
         if provider_ids.is_empty() {
             return Ok(states);
@@ -897,6 +948,17 @@ mod tests {
             PostgresProviderStore,
         )>,
     > {
+        store_with_connections(1).await
+    }
+
+    async fn store_with_connections(
+        max_connections: u32,
+    ) -> anyhow::Result<
+        Option<(
+            crate::test_support::IsolatedPostgresSchema,
+            PostgresProviderStore,
+        )>,
+    > {
         let Ok(url) = std::env::var("DB_URL") else {
             eprintln!("skip PostgreSQL provider credential verification: DB_URL is not set");
             return Ok(None);
@@ -904,7 +966,7 @@ mod tests {
         let isolated = crate::test_support::IsolatedPostgresSchema::connect_latest(
             &url,
             "stravia_provider_test",
-            1,
+            max_connections,
         )
         .await?;
         let pool = isolated.pool.clone();
@@ -930,6 +992,28 @@ mod tests {
             crate::storage::traits::verify_oauth_refresh_recovery_storage_contract(
                 &oauth,
                 &provider.id,
+            )
+            .await
+        }
+        .await;
+        cleanup(isolated, store).await?;
+        result
+    }
+
+    #[tokio::test]
+    async fn model_allowance_suspension_storage_contract() -> anyhow::Result<()> {
+        let Some((isolated, store)) = store_with_connections(3).await? else {
+            return Ok(());
+        };
+        let result = async {
+            let provider = create_provider(&store, "model-suspension").await?;
+            let other = create_provider(&store, "model-suspension-other").await?;
+            let storage = crate::storage::PostgresStorage::from_pool(store.pool.clone());
+            crate::storage::traits::verify_model_allowance_suspension_storage_contract(
+                &store,
+                &storage,
+                &provider.id,
+                &other.id,
             )
             .await
         }

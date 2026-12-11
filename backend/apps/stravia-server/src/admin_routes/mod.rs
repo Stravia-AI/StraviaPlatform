@@ -291,6 +291,10 @@ fn create_router_inner(
         .route("/providers/{id}", providers_item)
         .route("/providers/{id}/test", post(test_provider_handler))
         .route(
+            "/providers/{id}/model-allowance-suspension",
+            delete(clear_provider_model_allowance_suspensions_handler),
+        )
+        .route(
             "/providers/{id}/account-hold/resume",
             post(resume_provider_account_hold_handler),
         )

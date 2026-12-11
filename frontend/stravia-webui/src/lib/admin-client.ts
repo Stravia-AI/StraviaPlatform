@@ -511,6 +511,12 @@ export const admin = {
       request<ProviderAccountHoldResumeResult>('POST', `/providers/${encodeURIComponent(id)}/account-hold/resume`, {
         force,
       }),
+    /** Clear upstream-model allowance pauses only; omitted modelId clears every model on this provider. */
+    clearModelAllowanceSuspensions: (id: string, modelId?: string) =>
+      request<void>(
+        'DELETE',
+        `/providers/${encodeURIComponent(id)}/model-allowance-suspension${modelId === undefined ? '' : `?model_id=${encodeURIComponent(modelId)}`}`,
+      ),
     capabilityDrifts: () => request<ImageCapabilityDrift[]>('GET', '/providers/image-capability-drifts'),
     costPlans: (id: string) => request<ProviderCostPlan[]>('GET', `/providers/${encodeURIComponent(id)}/cost-plans`),
     appendCostPlan: (id: string, input: NewProviderCostPlan) =>

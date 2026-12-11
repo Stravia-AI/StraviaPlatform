@@ -15,6 +15,7 @@ import SearchIcon from '@lucide/svelte/icons/search'
 import { SvelteURLSearchParams } from 'svelte/reactivity'
 import { toast } from 'svelte-sonner'
 import { admin } from '#lib/admin-client.js'
+import { resumeModelAllowances } from '#lib/model-allowance-suspension.js'
 
 import {
   getModelChanges,
@@ -292,6 +293,8 @@ let specificationDirty = $state(false)
 let rpmDirty = $state(false)
 let rpmSaving = $state(false)
 let addingRouteModelId = $state('')
+let resumingModelId = $state<string | null>(null)
+let allowanceNow = $state(Date.now())
 let confirmBindModel = $state<ProviderModelSummary | null>(null)
 let confirmBindPreferredPurpose = $state<RoutePurpose | undefined>(undefined)
 let confirmBindError = $state('')
@@ -305,7 +308,8 @@ const syncStateQuery = createQuery(() => ({
 const modelsQuery = createQuery(() => ({
   queryKey: ['provider-models', providerId],
   queryFn: () => admin.providers.models(providerId),
-  refetchInterval: () => (syncStateQuery.data?.in_progress || syncing ? 15_000 : 60_000),
+  refetchInterval: (query) => (syncStateQuery.data?.in_progress || syncing ||
+    Object.keys(query.state.data?.allowance_suspensions ?? {}).length > 0 ? 15_000 : 60_000),
 }))
 const currencyQuery = createQuery(() => ({ queryKey: ['currency'], queryFn: () => admin.currency.get() }))
 const customCurrency = $derived(currencyQuery.data ? { symbol: currencyQuery.data.symbol } : null)
@@ -645,6 +649,36 @@ async function confirmAddModelToRoute(
   }
 }
 
+function modelAllowanceUntil(modelId: string): number | undefined {
+  const until = modelsQuery.data?.allowance_suspensions?.[modelId]
+  return until !== undefined && until > allowanceNow ? until : undefined
+}
+
+// Expiry removes the local pause at its actual deadline, even between polling reads.
+$effect(() => {
+  const expiries = Object.values(modelsQuery.data?.allowance_suspensions ?? {}).filter((until) => until > allowanceNow)
+  if (expiries.length === 0) return
+  const id = providerId
+  const timer = setTimeout(() => {
+    allowanceNow = Date.now()
+    void queryClient.invalidateQueries({ queryKey: ['provider-models', id] })
+    void queryClient.invalidateQueries({ queryKey: ['providers'] })
+    void queryClient.invalidateQueries({ queryKey: ['model-target-statuses'] })
+  }, Math.min(Math.max(0, expiries.reduce((earliest, until) => Math.min(earliest, until), Infinity) - Date.now()), 2_147_483_647))
+  return () => clearTimeout(timer)
+})
+
+async function resumeModel(modelId: string): Promise<void> {
+  if (resumingModelId !== null) return
+  resumingModelId = modelId
+  const id = providerId
+  try {
+    await resumeModelAllowances(queryClient, id, modelId)
+  } finally {
+    resumingModelId = null
+  }
+}
+
 function availabilityReason(model: ProviderModelSummary): string | null {
   if (model.available) return null
   if (model.selection_policy === 'force_disabled') return m.provider_model_catalog_hidden_adding_models()
@@ -821,13 +855,30 @@ function clearManualTemplate(): void {
 
 {#snippet modelAvailability(model: ProviderModelSummary, compact = false)}
   {@const reason = availabilityReason(model)}
-
+  {@const until = modelAllowanceUntil(model.id)}
   <ModelCellEditor {providerId} {model} field="availability" {compact}>
-    <Badge variant={model.available ? 'secondary' : 'outline'}>
-      {model.available ? m.model_specification_available() : m.common_unavailable()}
-    </Badge>
+    {#if until !== undefined && model.available}
+      <StatusIndicator compact tone="warning" label={m.model_allowance_all()} />
+    {:else}
+      <Badge variant={model.available ? 'secondary' : 'outline'}>
+        {model.available ? m.model_specification_available() : m.common_unavailable()}
+      </Badge>
+    {/if}
   </ModelCellEditor>
   {#if reason}<p class="mt-1 text-xs text-muted-foreground">{reason}</p>{/if}
+  {#if until !== undefined}
+    <div class="flex flex-col items-start gap-1">
+      {#if !model.available}<StatusIndicator compact tone="warning" label={m.model_allowance_all()} />{/if}
+      <time class="font-technical text-xs text-muted-foreground tabular-nums" datetime={new Date(until).toISOString()}>
+        {m.model_allowance_until({ time: formatLogTime(new Date(until).toISOString(), localeState.current) })}
+      </time>
+      <Button variant="ghost" size="sm" disabled={resumingModelId !== null}
+        aria-busy={resumingModelId === model.id} onclick={() => void resumeModel(model.id)}>
+        {#if resumingModelId === model.id}<Spinner data-icon="inline-start" aria-hidden="true" />{/if}
+        {m.model_allowance_resume()}
+      </Button>
+    </div>
+  {/if}
 {/snippet}
 
 {#snippet providerModelRpmCell(context: DataTableCellContext<ProviderModelSummary>)}

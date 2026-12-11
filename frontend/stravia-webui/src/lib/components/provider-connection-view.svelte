@@ -99,21 +99,21 @@ const draft = new ProviderConnectionDraft({
     onSaved: async (saved) => {
       baseline.reset()
       invalidateConnectionCheck()
+      onSaved?.(saved)
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ['providers'] }),
         queryClient.invalidateQueries({ queryKey: ['provider-models', provider.id] }),
       ])
       toast.success(m.provider_connection_view_connection_settings_saved())
-      onSaved?.(saved)
     },
     onPartialSave: (saved) => {
       baseline.reset()
       invalidateConnectionCheck()
+      onSaved?.(saved)
       void Promise.all([
         queryClient.invalidateQueries({ queryKey: ['providers'] }),
         queryClient.invalidateQueries({ queryKey: ['provider-models', provider.id] }),
       ]).catch((error) => toast.error(localizeBackendErrorMessage(error)))
-      onSaved?.(saved)
     },
   },
 })

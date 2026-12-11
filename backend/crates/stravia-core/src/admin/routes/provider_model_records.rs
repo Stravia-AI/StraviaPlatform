@@ -19,6 +19,8 @@ use crate::provider_models::{
 #[derive(Debug, Clone, Serialize)]
 pub struct ProviderModelList {
     pub models: Vec<ProviderModelSummary>,
+    /// Active model-specific allowance suspensions: exact upstream model ID to Unix milliseconds.
+    pub allowance_suspensions: BTreeMap<String, i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -30,6 +32,74 @@ pub struct PreparedProviderModel {
 }
 
 impl AdminService {
+    /// Batch projection for Provider payloads. Only active suspensions are reported;
+    /// `partial` requires an inventory-available model that is not suspended.
+    /// Storage failures propagate, and this does not change any Provider gate.
+    pub async fn provider_model_allowance_suspension_summaries(
+        &self,
+    ) -> anyhow::Result<std::collections::HashMap<String, &'static str>> {
+        let suspensions = self
+            .gw
+            .storage
+            .providers()
+            .model_allowance_suspensions()
+            .await?;
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        if !suspensions
+            .values()
+            .any(|models| models.values().any(|until| *until > now_ms))
+        {
+            return Ok(std::collections::HashMap::new());
+        }
+        let available = self
+            .gw
+            .storage
+            .provider_models()
+            .available_model_ids_by_provider()
+            .await?;
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        Ok(suspensions
+            .iter()
+            .filter_map(|(provider_id, models)| {
+                if !models.values().any(|until| *until > now_ms) {
+                    return None;
+                }
+                let has_available_model = available.get(provider_id).is_some_and(|ids| {
+                    ids.iter()
+                        .any(|id| !models.get(id).is_some_and(|until| *until > now_ms))
+                });
+                Some((
+                    provider_id.clone(),
+                    if has_available_model {
+                        "partial"
+                    } else {
+                        "all"
+                    },
+                ))
+            })
+            .collect())
+    }
+
+    /// Manually resume one exact upstream model, or all models when `model_id` is absent.
+    /// Only model-specific evidence observed through this invocation is removed; later
+    /// evidence and all other Provider gates are preserved. Missing Providers and storage
+    /// failures are returned to the caller; a missing suspension is an idempotent success.
+    pub async fn clear_provider_model_allowance_suspensions(
+        &self,
+        provider_id: &str,
+        model_id: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let observed_through_micros = chrono::Utc::now().timestamp_micros();
+        RouteModule::new(&self.gw).get_provider(provider_id).await?;
+        self.gw
+            .storage
+            .providers()
+            .clear_model_allowance_suspensions(provider_id, model_id, observed_through_micros)
+            .await
+    }
+
+    /// Read the Provider inventory plus active, exact-ID model suspension deadlines.
+    /// A missing Provider or storage failure is returned without altering routing gates.
     pub async fn list_provider_models(
         &self,
         provider_id: &str,
@@ -225,7 +295,24 @@ impl RouteModule<'_> {
                 .cmp(&right.name.to_lowercase())
                 .then_with(|| left.id.cmp(&right.id))
         });
-        Ok(ProviderModelList { models })
+        let suspensions = self
+            .gw
+            .storage
+            .providers()
+            .model_allowance_suspensions()
+            .await?;
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let allowance_suspensions = suspensions
+            .get(provider_id)
+            .into_iter()
+            .flatten()
+            .filter(|(_, until)| **until > now_ms)
+            .map(|(model_id, until)| (model_id.clone(), *until))
+            .collect();
+        Ok(ProviderModelList {
+            models,
+            allowance_suspensions,
+        })
     }
 
     pub(crate) async fn get_provider_model(

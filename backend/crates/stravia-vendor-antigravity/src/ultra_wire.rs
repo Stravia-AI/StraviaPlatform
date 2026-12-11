@@ -1676,6 +1676,10 @@ fn classify_parsed_error(
         };
     }
     if status == 429 {
+        let quota_reset = crate::client::reported_quota_reset(message);
+        let retry_after = retry_after
+            .or_else(|| crate::client::parse_google_rpc_details(payload).retry_delay)
+            .or(quota_reset);
         let is_not_on_plan = lower.contains("limit: 0")
             || lower.contains("limit of 0")
             || (lower.contains("upgrade your tier") && retry_after.is_none());
@@ -1686,7 +1690,8 @@ fn classify_parsed_error(
                 upstream_status: Some(status),
             };
         }
-        let is_allowance = retry_after.is_some_and(|d| d >= Duration::from_secs(300))
+        let is_allowance = quota_reset.is_some()
+            || retry_after.is_some_and(|d| d >= Duration::from_secs(300))
             || lower.contains("monthly")
             || lower.contains("daily")
             || lower.contains("allowance");
@@ -2129,6 +2134,20 @@ mod tests {
             br#"{"error":{"message":"Request had insufficient authentication scopes."}}"#,
         );
         assert!(matches!(scope.kind, ErrorKind::Auth));
+    }
+
+    #[test]
+    fn classify_ultra_quota_reset_preserves_delay_from_message() {
+        let error = classify_http_error(
+            429,
+            &Fields::new(),
+            br#"{"error":{"message":"Individual quota reached. Please upgrade your subscription. Resets in 39h35m7s."}}"#,
+        );
+        assert_eq!(
+            error.kind.model_error_kind(),
+            Some(AiErrorKind::QuotaExceeded)
+        );
+        assert_eq!(error.kind.retry_after(), Some(Duration::from_secs(142_507)));
     }
 
     #[test]

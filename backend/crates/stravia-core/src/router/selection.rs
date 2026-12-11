@@ -100,6 +100,13 @@ pub(crate) struct RouteSelector {
     worker_registry: Option<Arc<dyn WorkerConnectionRegistry>>,
 }
 
+#[derive(Default)]
+struct TargetEligibility {
+    eligible: HashSet<String>,
+    worker_targets: HashMap<String, WorkerTargetSchedulingState>,
+    provider_model_aliases: HashMap<String, String>,
+}
+
 impl RouteSelector {
     pub(crate) fn new(
         storage: DynStorage,
@@ -154,7 +161,11 @@ impl RouteSelector {
             return Err(SelectionError::NoEligibleTarget);
         }
         let purpose = route.purpose.ok_or(SelectionError::UnconfiguredRoute)?;
-        let (eligible, worker_targets) = self.modality_eligible_targets(route, false).await?;
+        let TargetEligibility {
+            eligible,
+            worker_targets,
+            provider_model_aliases,
+        } = self.modality_eligible_targets(route, false).await?;
         let conversation = (purpose == RoutePurpose::Inference)
             .then(|| conversation_identity(request))
             .flatten();
@@ -181,6 +192,7 @@ impl RouteSelector {
             .await
             .map_err(SelectionError::SchedulingEvidence)?;
         snapshot.worker_targets = worker_targets;
+        snapshot.provider_model_aliases = provider_model_aliases;
         let context = RouteAttemptContext {
             cooldown: cooldown.clone(),
             principal: principal.continuation_key(),
@@ -379,7 +391,11 @@ impl RouteSelector {
         cooldown: &CooldownAttempts,
     ) -> Result<RouteAttemptPolicy, SelectionError> {
         let purpose = route.purpose.ok_or(SelectionError::UnconfiguredRoute)?;
-        let (eligible, worker_targets) = self
+        let TargetEligibility {
+            eligible,
+            worker_targets,
+            provider_model_aliases,
+        } = self
             .modality_eligible_targets(route, requires_image)
             .await?;
         let mut snapshot = self
@@ -387,6 +403,7 @@ impl RouteSelector {
             .await
             .map_err(SelectionError::SchedulingEvidence)?;
         snapshot.worker_targets = worker_targets;
+        snapshot.provider_model_aliases = provider_model_aliases;
         let context = RouteAttemptContext {
             cooldown: cooldown.clone(),
             principal: principal.continuation_key(),
@@ -853,16 +870,9 @@ impl RouteSelector {
         &self,
         route: &RouteConfig,
         requires_image: bool,
-    ) -> Result<
-        (
-            HashSet<String>,
-            HashMap<String, WorkerTargetSchedulingState>,
-        ),
-        SelectionError,
-    > {
+    ) -> Result<TargetEligibility, SelectionError> {
         let purpose = route.purpose.ok_or(SelectionError::UnconfiguredRoute)?;
-        let mut eligible = HashSet::new();
-        let mut worker_states = HashMap::new();
+        let mut eligibility = TargetEligibility::default();
         let mut worker_models_cache: HashMap<String, Vec<WorkerModelRecord>> = HashMap::new();
         let mut worker_records_cache: HashMap<String, Option<crate::worker::WorkerRecord>> =
             HashMap::new();
@@ -882,7 +892,7 @@ impl RouteSelector {
                         .find(provider_id.as_str(), model_id.as_str())
                         .await
                         .map_err(SelectionError::SchedulingEvidence)?;
-                    if model.is_some_and(|model| {
+                    if let Some(model) = model.filter(|model| {
                         model.metadata.supports_route_purpose(purpose)
                             && (!requires_image
                                 || model
@@ -893,7 +903,12 @@ impl RouteSelector {
                                         stravia_media::platform::supports_image(&modalities.input)
                                     }))
                     }) {
-                        eligible.insert(key);
+                        if model.model_id != model_id.as_str() {
+                            eligibility
+                                .provider_model_aliases
+                                .insert(key.clone(), model.model_id);
+                        }
+                        eligibility.eligible.insert(key);
                     }
                 }
                 TargetDestination::WorkerEngine {
@@ -902,7 +917,9 @@ impl RouteSelector {
                     model_id,
                 } => {
                     if requires_image {
-                        worker_states.insert(key, WorkerTargetSchedulingState::default());
+                        eligibility
+                            .worker_targets
+                            .insert(key, WorkerTargetSchedulingState::default());
                         continue;
                     }
                     let state = self
@@ -918,13 +935,13 @@ impl RouteSelector {
                         .await
                         .map_err(SelectionError::SchedulingEvidence)?;
                     if state.eligible {
-                        eligible.insert(key.clone());
+                        eligibility.eligible.insert(key.clone());
                     }
-                    worker_states.insert(key, state);
+                    eligibility.worker_targets.insert(key, state);
                 }
             }
         }
-        Ok((eligible, worker_states))
+        Ok(eligibility)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1084,6 +1101,7 @@ impl RouteSelector {
         let mut any_unpaused = false;
         let mut any_held = false;
         let mut all_only_held = true;
+        let now_unix_ms = chrono::Utc::now().timestamp_millis();
         for target in route
             .targets
             .iter()
@@ -1098,12 +1116,19 @@ impl RouteSelector {
                 continue;
             };
             let provider_id = provider_id.as_str();
-            let is_paused = snapshot.allowance_suspended_providers.contains(provider_id);
+            let key = target_key(provider_id, model.as_str());
+            let is_paused = snapshot.allowance_suspended_providers.contains(provider_id)
+                || snapshot.model_allowance_suspended(
+                    &key,
+                    provider_id,
+                    model.as_str(),
+                    now_unix_ms,
+                );
             let is_held = snapshot.account_held_providers.contains(provider_id);
             let is_invalid = snapshot.credential_invalid_providers.contains(provider_id);
             let is_cooling = self
                 .policy_state
-                .target_status(&target_key(provider_id, model.as_str()))
+                .target_status(&key)
                 .cooldown_remaining_ms
                 .is_some();
             let is_enabled = self
@@ -1159,18 +1184,25 @@ impl RouteSelector {
             });
         }
         let providers = self.storage.providers();
-        let (credential_invalid_providers, allowance_suspended_providers, account_held_providers) =
-            tokio::try_join!(
-                providers.credential_invalid_provider_ids(),
-                providers.allowance_suspended_provider_ids(),
-                providers.account_held_provider_ids(),
-            )?;
+        let (
+            credential_invalid_providers,
+            allowance_suspended_providers,
+            account_held_providers,
+            model_allowance_suspensions,
+        ) = tokio::try_join!(
+            providers.credential_invalid_provider_ids(),
+            providers.allowance_suspended_provider_ids(),
+            providers.account_held_provider_ids(),
+            providers.model_allowance_suspensions(),
+        )?;
         let mut snapshot = RouteSchedulingSnapshot {
             targets: usage.targets,
             credential_invalid_providers,
             allowance_suspended_providers,
             account_held_providers,
+            model_allowance_suspensions,
             worker_targets: HashMap::new(),
+            provider_model_aliases: HashMap::new(),
         };
         for target in targets {
             let key = persisted_target_key(target);
@@ -1619,6 +1651,12 @@ mod tests {
             std::collections::HashMap<String, crate::provider_models::ProviderModelCounts>,
         > {
             ProviderModelStore::count_by_provider(&self.delegate).await
+        }
+
+        async fn available_model_ids_by_provider(
+            &self,
+        ) -> anyhow::Result<HashMap<String, HashSet<String>>> {
+            self.delegate.available_model_ids_by_provider().await
         }
 
         async fn find(

@@ -237,11 +237,26 @@ async fn retry_after_outside_fixed_window_fails_over() {
 async fn retry_after_outside_shared_window_preserves_upstream_error() {
     let (_dir, gateway, key, calls) =
         retry_window_fixture("retry-window-no-backup", false, 11450).await;
+    let provider_id = gateway
+        .admin()
+        .get_model("retry-window-no-backup")
+        .await
+        .unwrap()
+        .targets[0]
+        .provider_id()
+        .unwrap()
+        .to_string();
+    let mut limited = thinking_target(&provider_id, &[], 20);
+    limited.model = "UPSTREAM-MODEL".into();
+    limited.target_retry_budget = Some(5);
+    limited.target_cooldown_ms = Some(0);
+    set_thinking_targets(&gateway, "retry-window-no-backup", vec![limited.clone()]).await;
+    let started_at = chrono::Utc::now().timestamp_millis();
     let result = tokio::time::timeout(
         Duration::from_secs(2),
         gateway.model_turn.execute(
             TurnInput::new(
-                Principal::new(key.id),
+                Principal::new(key.id.clone()),
                 AiRequest::new("retry-window-no-backup", Vec::new()),
             )
             .with_execution(
@@ -259,10 +274,62 @@ async fn retry_after_outside_shared_window_preserves_upstream_error() {
     assert_eq!(error.upstream_status, Some(429));
     assert_ne!(error.code, "deadline_exceeded");
     assert_eq!(calls.lock().len(), 1);
+
+    let finished_at = chrono::Utc::now().timestamp_millis();
+    let suspensions = gateway
+        .storage
+        .providers()
+        .model_allowance_suspensions()
+        .await
+        .unwrap();
+    let until = suspensions[&provider_id]["upstream-model"];
+    assert!((started_at + 11_450_000..=finished_at + 11_450_001).contains(&until));
+
+    let blocked = gateway
+        .model_turn
+        .execute(TurnInput::new(
+            Principal::new(key.id.clone()),
+            AiRequest::new("retry-window-no-backup", Vec::new()),
+        ))
+        .await;
+    assert!(matches!(blocked, Err(error) if error.code == "allowance_suspended"));
+    assert_eq!(calls.lock().len(), 1, "must not dispatch a paused model");
+
+    gateway
+        .admin()
+        .create_manual_provider_model(
+            &provider_id,
+            "sibling",
+            CreateManualProviderModel {
+                metadata: serde_json::json!({
+                    "id": "sibling", "name": "Sibling",
+                    "modalities": {"input": ["text"], "output": ["text"]},
+                }),
+                template_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    let mut sibling = thinking_target(&provider_id, &[], 10);
+    sibling.model = "sibling".into();
+    set_thinking_targets(&gateway, "retry-window-no-backup", vec![limited, sibling]).await;
+    let turn = gateway
+        .model_turn
+        .execute(TurnInput::new(
+            Principal::new(key.id),
+            AiRequest::new("retry-window-no-backup", Vec::new()),
+        ))
+        .await
+        .expect("another model on the same Provider can still run");
+    let output = turn.output.collect::<Vec<_>>().await;
+    assert!(
+        matches!(output.last(), Some(Ok(CanonicalEvent::Completed(response))) if response.output_text() == "retry succeeded")
+    );
+    assert_eq!(calls.lock().len(), 2);
 }
 
 #[tokio::test]
-async fn retry_after_within_window_respects_delay() {
+async fn retry_after_equal_to_window_respects_delay() {
     let (_dir, gateway, key, calls) = retry_window_fixture("retry-window-delay", false, 1).await;
     let provider = gateway
         .admin()
@@ -274,7 +341,7 @@ async fn retry_after_within_window_respects_delay() {
         .unwrap()
         .to_string();
     let mut configured = thinking_target(&provider, &[], 20);
-    configured.first_token_timeout_ms = Some(2_000);
+    configured.first_token_timeout_ms = Some(1_000);
     configured.target_retry_budget = Some(5);
     configured.target_cooldown_ms = Some(100);
     set_thinking_targets(&gateway, "retry-window-delay", vec![configured]).await;

@@ -411,8 +411,9 @@ impl ProviderStore for SqliteProviderStore {
     async fn list_allowance_suspensions(
         &self,
         provider_ids: &[String],
-    ) -> anyhow::Result<std::collections::HashMap<String, crate::db::models::AllowanceSuspensionState>>
-    {
+    ) -> anyhow::Result<
+        std::collections::HashMap<String, crate::db::models::AllowanceSuspensionState>,
+    > {
         let mut states = std::collections::HashMap::with_capacity(provider_ids.len());
         if provider_ids.is_empty() {
             return Ok(states);
@@ -427,10 +428,8 @@ impl ProviderStore for SqliteProviderStore {
                 separated.push_bind(id);
             }
             separated.push_unseparated(")");
-            let rows: Vec<(String, bool, Option<String>, String, Option<i64>, i64)> = query
-                .build_query_as()
-                .fetch_all(&self.pool)
-                .await?;
+            let rows: Vec<(String, bool, Option<String>, String, Option<i64>, i64)> =
+                query.build_query_as().fetch_all(&self.pool).await?;
             for (
                 provider_id,
                 suspended,
@@ -465,6 +464,61 @@ impl ProviderStore for SqliteProviderStore {
         .await?
         .into_iter()
         .collect())
+    }
+
+    async fn model_allowance_suspensions(
+        &self,
+    ) -> anyhow::Result<
+        std::sync::Arc<std::collections::HashMap<String, std::collections::HashMap<String, i64>>>,
+    > {
+        let rows: Vec<(String, String, i64)> = sqlx::query_as(
+            "SELECT provider_id, model_id, until_ms FROM provider_model_allowance_suspensions WHERE until_ms > ?",
+        ).bind(chrono::Utc::now().timestamp_millis()).fetch_all(&self.pool).await?;
+        let mut states =
+            std::collections::HashMap::<String, std::collections::HashMap<String, i64>>::new();
+        for (provider_id, model_id, until_ms) in rows {
+            states
+                .entry(provider_id)
+                .or_default()
+                .insert(model_id, until_ms);
+        }
+        Ok(std::sync::Arc::new(states))
+    }
+
+    async fn record_model_allowance_suspension(
+        &self,
+        provider_id: &str,
+        model_id: &str,
+        observed_at_micros: i64,
+        until_ms: i64,
+    ) -> anyhow::Result<()> {
+        let mut tx = self.pool.begin_write().await?;
+        sqlx::query(
+            "INSERT INTO provider_model_allowance_suspensions (provider_id, model_id, observed_at_micros, until_ms) VALUES (?, ?, ?, ?) ON CONFLICT (provider_id, model_id) DO UPDATE SET observed_at_micros = MAX(provider_model_allowance_suspensions.observed_at_micros, excluded.observed_at_micros), until_ms = MAX(provider_model_allowance_suspensions.until_ms, excluded.until_ms)",
+        ).bind(provider_id).bind(model_id).bind(observed_at_micros).bind(until_ms).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn clear_model_allowance_suspensions(
+        &self,
+        provider_id: &str,
+        model_id: Option<&str>,
+        observed_through_micros: i64,
+    ) -> anyhow::Result<()> {
+        let mut tx = self.pool.begin_write().await?;
+        match model_id {
+            Some(model_id) => {
+                sqlx::query("DELETE FROM provider_model_allowance_suspensions WHERE provider_id = ? AND model_id = ? AND observed_at_micros <= ?")
+                    .bind(provider_id).bind(model_id).bind(observed_through_micros).execute(&mut *tx).await?;
+            }
+            None => {
+                sqlx::query("DELETE FROM provider_model_allowance_suspensions WHERE provider_id = ? AND observed_at_micros <= ?")
+                    .bind(provider_id).bind(observed_through_micros).execute(&mut *tx).await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(())
     }
 
     async fn record_account_hold(
@@ -656,8 +710,9 @@ impl ProviderStore for SqliteProviderStore {
     async fn list_account_holds(
         &self,
         provider_ids: &[String],
-    ) -> anyhow::Result<std::collections::HashMap<String, crate::db::models::ProviderAccountHoldState>>
-    {
+    ) -> anyhow::Result<
+        std::collections::HashMap<String, crate::db::models::ProviderAccountHoldState>,
+    > {
         let mut states = std::collections::HashMap::with_capacity(provider_ids.len());
         if provider_ids.is_empty() {
             return Ok(states);
@@ -925,6 +980,21 @@ mod tests {
         };
         crate::storage::traits::verify_oauth_refresh_recovery_storage_contract(&oauth, &provider.id)
             .await
+    }
+
+    #[tokio::test]
+    async fn model_allowance_suspension_storage_contract() -> anyhow::Result<()> {
+        let store = store().await;
+        let provider = create_provider(&store, "model-suspension").await;
+        let other = create_provider(&store, "model-suspension-other").await;
+        let storage = crate::storage::SqliteStorage::from_pool(store.pool.clone());
+        crate::storage::traits::verify_model_allowance_suspension_storage_contract(
+            &store,
+            &storage,
+            &provider.id,
+            &other.id,
+        )
+        .await
     }
 
     #[tokio::test]
