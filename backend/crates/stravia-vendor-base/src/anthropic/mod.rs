@@ -139,7 +139,8 @@ fn infer(
     }
     // Only the confirmed Anthropic API adapter adds this display default.
     // Messages-compatible vendors retain their natural return behavior.
-    if request.reasoning.summary.is_none()
+    if provider.provider_id == VENDOR_ID
+        && request.reasoning.summary.is_none()
         && request.reasoning.level != Some(stravia_protocol_contract::thinking::ThinkingLevel::Off)
         && request
             .reasoning
@@ -185,14 +186,16 @@ fn infer(
     if let Some(api_key) = credential(&provider, "apiKey") {
         headers.append("x-api-key", api_key.as_bytes());
     }
+    let url = common::endpoint_url(&provider.base_url, &egress_path)?;
+    let body =
+        serde_json::to_vec(&body).map_err(|_| invalid("Anthropic request could not be encoded"))?;
     host.emit_started()?;
     let response = host.http_start(
         stravia_vendor_sdk::net::Request {
             method: "POST".into(),
-            url: endpoint(&provider.base_url, &egress_path),
+            url,
             headers,
-            body: serde_json::to_vec(&body)
-                .map_err(|_| invalid("Anthropic request could not be encoded"))?,
+            body,
         },
         &crate::net_options(),
     )?;
@@ -219,14 +222,16 @@ fn discover(
     provider: ProviderSnapshot,
     request: DiscoverRequest,
 ) -> Result<OperationOutput, PluginError> {
-    let mut url = provider
+    let mut url = match provider
         .operation_metadata
         .get("models_source")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|source| !source.is_empty() && *source != MODELS_SOURCE_CATALOG)
-        .map(str::to_owned)
-        .unwrap_or_else(|| endpoint(&provider.base_url, "/v1/models"));
+    {
+        Some(source) => source.to_owned(),
+        None => common::endpoint_url(&provider.base_url, "/v1/models")?,
+    };
     if let Some(cursor) = request
         .cursor
         .as_deref()
@@ -352,7 +357,7 @@ pub(crate) fn connection_check(
     host: &GuestHost,
     provider: &ProviderSnapshot,
 ) -> Result<ConnectionCheckResponse, PluginError> {
-    let url = endpoint(&provider.base_url, "/v1/models");
+    let url = common::endpoint_url(&provider.base_url, "/v1/models")?;
     let api_key = credential(provider, "apiKey");
     let mut headers = vec![
         ("accept".into(), "application/json".into()),
@@ -407,14 +412,6 @@ fn validate_config(options: &BTreeMap<String, Value>) -> Vec<ValidationIssue> {
 fn set_header(headers: &mut stravia_vendor_sdk::net::Fields, name: &str, value: String) {
     headers.remove(name);
     headers.append(name, value.into_bytes());
-}
-
-fn endpoint(base_url: &str, path: &str) -> String {
-    format!(
-        "{}/{}",
-        base_url.trim_end_matches('/'),
-        path.trim_start_matches('/')
-    )
 }
 
 fn percent_encode(value: &str) -> String {

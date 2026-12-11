@@ -126,7 +126,7 @@ fn requests_for(monitor: Monitor, credential: &str) -> Vec<Request> {
         Monitor::MiniMaxCnCodingPlan => (
             "GET",
             &[
-                "https://api.minimaxi.com/v1/token_plan/remains",
+                "https://api.minimax.cn/v1/token_plan/remains",
                 "https://www.minimaxi.com/v1/api/openplatform/coding_plan/remains",
             ],
             vec![],
@@ -215,5 +215,19 @@ mod tests {
             field.name.eq_ignore_ascii_case("user-agent")
                 && field.bytes == crate::OPENCODE_USER_AGENT.as_bytes()
         }));
+    }
+
+    #[test]
+    fn minimax_cn_allowance_uses_migrated_minimax_cn_endpoint_with_legacy_fallback() {
+        let requests = requests_for(Monitor::MiniMaxCnCodingPlan, "sk-cp-test");
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[0].url,
+            "https://api.minimax.cn/v1/token_plan/remains"
+        );
+        assert_eq!(
+            requests[1].url,
+            "https://www.minimaxi.com/v1/api/openplatform/coding_plan/remains"
+        );
     }
 }

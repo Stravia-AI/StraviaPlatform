@@ -3503,3 +3503,154 @@ async fn devin_oauth_start_is_owned_by_the_manually_installed_component_without_
         .await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn anthropic_adapter_deduplicates_versioned_base_urls_and_scopes_display_default()
+-> anyhow::Result<()> {
+    let cases = [
+        (
+            "minimax-cn-coding-plan-with-v1",
+            "minimax-cn-coding-plan",
+            "/anthropic/v1",
+            "/anthropic/v1/messages",
+            "/anthropic/v1/models",
+            false,
+        ),
+        (
+            "minimax-cn-coding-plan-without-v1",
+            "minimax-cn-coding-plan",
+            "/anthropic",
+            "/anthropic/v1/messages",
+            "/anthropic/v1/models",
+            false,
+        ),
+        (
+            "anthropic-with-v1",
+            "anthropic",
+            "/v1",
+            "/v1/messages",
+            "/v1/models",
+            true,
+        ),
+    ];
+
+    for (name, vendor, base_suffix, expected_messages_path, expected_models_path, expect_display) in
+        cases
+    {
+        let expected_messages = expected_messages_path.to_string();
+        let expected_models = expected_models_path.to_string();
+        let expected_requests = if vendor == "anthropic" { 3 } else { 2 };
+        let (origin, server) = local_upstream(expected_requests, move |request| {
+            if request.path == expected_messages {
+                MockResponse::json(json!({
+                    "id": "msg-dedup",
+                    "model": "MiniMax-M4",
+                    "role": "assistant",
+                    "content": [
+                        {"type": "thinking", "thinking": "checked", "signature": "sig"},
+                        {"type": "text", "text": "ok"}
+                    ],
+                    "stop_reason": "end_turn",
+                    "usage": {"input_tokens": 2, "output_tokens": 3}
+                }))
+            } else if request.path == expected_models {
+                MockResponse::json(json!({
+                    "data": [
+                        {"id": "MiniMax-M4", "display_name": "MiniMax-M4"},
+                        {"id": "claude-discovered", "display_name": "Claude Discovered"}
+                    ]
+                }))
+            } else {
+                MockResponse::status_json(
+                    "404 Not Found",
+                    json!({"error": {"type": "not_found_error", "message": format!("unexpected path {}", request.path)}}),
+                )
+            }
+        })
+        .await?;
+
+        let (_directory, gateway) = gateway().await?;
+        let (route, token) = provider_route_and_key(
+            &gateway,
+            name,
+            ProviderSourceInput::Custom {
+                vendor: vendor.to_string(),
+                channel: "default".to_string(),
+                protocol: Some("anthropic-messages".to_string()),
+                base_url: format!("{origin}{base_suffix}"),
+                models_source: None,
+                static_models: None,
+            },
+            "MiniMax-M4",
+            ProviderCredentialInput::ApiKey {
+                value: "test-key".into(),
+            },
+            Default::default(),
+            json!({
+                "id": "MiniMax-M4",
+                "name": "MiniMax-M4",
+                "reasoning_efforts": ["low", "medium", "high", "xhigh", "max"]
+            }),
+        )
+        .await?;
+        let provider_id = gateway.admin().list_providers().await?[0].id.clone();
+
+        let check = gateway
+            .admin()
+            .test_provider(
+                &provider_id,
+                stravia_core::admin::ProviderConnectionCheckInput::default(),
+            )
+            .await?;
+        assert!(
+            matches!(
+                check,
+                stravia_core::db::models::ProviderConnectionCheckResult::Passed { .. }
+            ),
+            "{name}: connection check failed: {check:?}"
+        );
+
+        if vendor == "anthropic" {
+            let synced = gateway.admin().sync_provider_models(&provider_id).await?;
+            assert!(
+                synced.added >= 1,
+                "{name}: expected live discovery to sync at least 1 model"
+            );
+        }
+
+        let (status, response) = chat(
+            gateway,
+            &token,
+            json!({
+                "model": route,
+                "stream": false,
+                "reasoning_effort": "high",
+                "messages": [{"role": "user", "content": "你好"}]
+            }),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{name}: {response}");
+        assert_eq!(response["choices"][0]["message"]["content"], "ok", "{name}");
+
+        let requests = server.await??;
+        assert_eq!(requests.len(), expected_requests, "{name}");
+        assert_eq!(requests[0].path, expected_models_path, "{name}");
+        if vendor == "anthropic" {
+            assert_eq!(requests[1].path, expected_models_path, "{name}");
+        }
+        let infer_request = requests.last().expect("inference request");
+        assert_eq!(infer_request.path, expected_messages_path, "{name}");
+
+        let body: Value = serde_json::from_slice(&infer_request.body)?;
+        assert_eq!(body["output_config"]["effort"], "high", "{name}");
+        if expect_display {
+            assert_eq!(body["thinking"]["display"], "summarized", "{name}");
+        } else {
+            assert!(
+                body.pointer("/thinking/display").is_none(),
+                "{name}: unexpected thinking.display in {body}"
+            );
+        }
+    }
+    Ok(())
+}
