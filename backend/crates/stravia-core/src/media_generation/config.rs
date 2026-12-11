@@ -35,16 +35,16 @@ impl MediaGenerationConfig {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+/// Enables image generation; the available models are derived from authorized Routes.
 pub struct ImageGenerationConfig {
     pub enabled: bool,
-    pub route_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+/// Enables speech generation; the available models are derived from authorized Routes.
 pub struct SpeechGenerationConfig {
     pub enabled: bool,
-    pub route_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -72,78 +72,16 @@ pub struct EligibleGenerationRoute {
     pub name: Option<String>,
 }
 
-/// Private deserialization helper strictly for reading pre-cutover rows in `settings`.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LegacyMediaGenerationConfig {
-    enabled: bool,
-    image: LegacyImageGenerationConfig,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LegacyImageGenerationConfig {
-    route_id: Option<String>,
-}
-
 pub(crate) async fn load(gateway: &Gateway) -> Result<MediaGenerationConfig, GenerationError> {
     let Some(raw) = gateway.storage.settings().get(SETTINGS_KEY).await? else {
         return Ok(MediaGenerationConfig::default());
     };
-    if let Ok(config) = serde_json::from_str::<MediaGenerationConfig>(&raw) {
-        return Ok(config);
-    }
-    if let Ok(legacy) = serde_json::from_str::<LegacyMediaGenerationConfig>(&raw) {
-        return Ok(MediaGenerationConfig {
-            image: ImageGenerationConfig {
-                enabled: legacy.enabled,
-                route_id: legacy.image.route_id,
-            },
-            speech: SpeechGenerationConfig::default(),
-        });
-    }
-    Err(GenerationError::new(
-        "media_generation_config_invalid",
-        "Media generation configuration could not be read",
-    ))
-}
-
-pub(crate) async fn validate_image_route(
-    gateway: &Gateway,
-    route_id: &str,
-) -> Result<RouteConfig, GenerationError> {
-    let route = gateway
-        .storage
-        .routes()
-        .get(route_id)
-        .await?
-        .ok_or_else(|| {
-            GenerationError::new(
-                "media_generation_route_missing",
-                "Select an existing image generation Route",
-            )
-        })?;
-    validate_image_targets(gateway, &route).await?;
-    Ok(route)
-}
-
-pub(crate) async fn validate_speech_route(
-    gateway: &Gateway,
-    route_id: &str,
-) -> Result<RouteConfig, GenerationError> {
-    let route = gateway
-        .storage
-        .routes()
-        .get(route_id)
-        .await?
-        .ok_or_else(|| {
-            GenerationError::new(
-                "media_generation_route_missing",
-                "Select an existing speech generation Route",
-            )
-        })?;
-    validate_speech_targets(gateway, &route).await?;
-    Ok(route)
+    serde_json::from_str(&raw).map_err(|_| {
+        GenerationError::new(
+            "media_generation_config_invalid",
+            "Media generation configuration could not be read",
+        )
+    })
 }
 
 async fn validate_image_targets(
@@ -309,96 +247,34 @@ async fn validate_speech_targets(
     Ok(())
 }
 
-async fn validate_image(
-    gateway: &Gateway,
-    config: &ImageGenerationConfig,
-) -> Result<RouteConfig, GenerationError> {
-    let route_id = config
-        .route_id
-        .as_deref()
-        .filter(|id| !id.trim().is_empty())
-        .ok_or_else(|| {
-            GenerationError::new(
-                "media_generation_route_missing",
-                "Select an image generation Route",
-            )
-        })?;
-    validate_image_route(gateway, route_id).await
-}
-
-async fn validate_speech(
-    gateway: &Gateway,
-    config: &SpeechGenerationConfig,
-) -> Result<RouteConfig, GenerationError> {
-    let route_id = config
-        .route_id
-        .as_deref()
-        .filter(|id| !id.trim().is_empty())
-        .ok_or_else(|| {
-            GenerationError::new(
-                "media_generation_route_missing",
-                "Select a speech generation Route",
-            )
-        })?;
-    validate_speech_route(gateway, route_id).await
-}
-
-fn to_validation(
-    result: Result<RouteConfig, GenerationError>,
-) -> Result<MediaGenerationValidation, GenerationError> {
-    match result {
-        Ok(_) => Ok(MediaGenerationValidation {
-            valid: true,
-            code: None,
-            message: None,
-        }),
-        Err(error) if error.code == "media_generation_unavailable" => Err(error),
-        Err(error) => Ok(MediaGenerationValidation {
-            valid: false,
-            code: Some(error.code),
-            message: Some(error.message),
-        }),
+fn candidate_validation(available: bool) -> MediaGenerationValidation {
+    MediaGenerationValidation {
+        valid: available,
+        code: (!available).then_some("media_generation_no_eligible_routes"),
+        message: (!available).then(|| "No eligible generation Routes are available".to_owned()),
     }
 }
 
 pub(crate) async fn validation_for_image(
     gateway: &Gateway,
-    config: &ImageGenerationConfig,
+    _config: &ImageGenerationConfig,
 ) -> Result<MediaGenerationValidation, GenerationError> {
-    to_validation(validate_image(gateway, config).await)
+    Ok(candidate_validation(
+        !eligible_routes(gateway, MediaGenerationKind::Image)
+            .await?
+            .is_empty(),
+    ))
 }
 
 pub(crate) async fn validation_for_speech(
     gateway: &Gateway,
-    config: &SpeechGenerationConfig,
+    _config: &SpeechGenerationConfig,
 ) -> Result<MediaGenerationValidation, GenerationError> {
-    to_validation(validate_speech(gateway, config).await)
-}
-
-pub(crate) async fn validate_image_override(
-    gateway: &Gateway,
-    previous: Option<&ImageGenerationConfig>,
-    config: &ImageGenerationConfig,
-) -> Result<(), GenerationError> {
-    let disabling =
-        !config.enabled && previous.is_some_and(|prev| prev.route_id == config.route_id);
-    if !disabling && (config.enabled || config.route_id.is_some()) {
-        validate_image(gateway, config).await?;
-    }
-    Ok(())
-}
-
-pub(crate) async fn validate_speech_override(
-    gateway: &Gateway,
-    previous: Option<&SpeechGenerationConfig>,
-    config: &SpeechGenerationConfig,
-) -> Result<(), GenerationError> {
-    let disabling =
-        !config.enabled && previous.is_some_and(|prev| prev.route_id == config.route_id);
-    if !disabling && (config.enabled || config.route_id.is_some()) {
-        validate_speech(gateway, config).await?;
-    }
-    Ok(())
+    Ok(candidate_validation(
+        !eligible_routes(gateway, MediaGenerationKind::Speech)
+            .await?
+            .is_empty(),
+    ))
 }
 
 pub(crate) async fn view(
@@ -417,21 +293,20 @@ pub(crate) async fn save(
     gateway: &Gateway,
     config: MediaGenerationConfig,
 ) -> Result<MediaGenerationConfigView, GenerationError> {
-    let _mutation = gateway.route_media_mutation.lock().await;
-    let previous = load(gateway).await?;
-    // 配置失效不能阻止关闭对应子能力；保留原绑定供管理员修复，不接受新无效绑定。
-    let image_disabling = !config.image.enabled && previous.image.route_id == config.image.route_id;
-    if !image_disabling && (config.image.enabled || config.image.route_id.is_some()) {
-        validate_image(gateway, &config.image).await?;
-    }
-    let speech_disabling =
-        !config.speech.enabled && previous.speech.route_id == config.speech.route_id;
-    if !speech_disabling && (config.speech.enabled || config.speech.route_id.is_some()) {
-        validate_speech(gateway, &config.speech).await?;
-    }
     let value = serde_json::to_string(&config).map_err(anyhow::Error::from)?;
     gateway.storage.settings().set(SETTINGS_KEY, &value).await?;
     view(gateway, config).await
+}
+
+async fn validate_route_targets(
+    gateway: &Gateway,
+    kind: MediaGenerationKind,
+    route: &RouteConfig,
+) -> Result<(), GenerationError> {
+    match kind {
+        MediaGenerationKind::Image => validate_image_targets(gateway, route).await,
+        MediaGenerationKind::Speech => validate_speech_targets(gateway, route).await,
+    }
 }
 
 pub(crate) async fn eligible_routes(
@@ -440,11 +315,7 @@ pub(crate) async fn eligible_routes(
 ) -> Result<Vec<EligibleGenerationRoute>, GenerationError> {
     let mut result = Vec::new();
     for route in gateway.storage.routes().list().await? {
-        let valid = match kind {
-            MediaGenerationKind::Image => validate_image_targets(gateway, &route).await,
-            MediaGenerationKind::Speech => validate_speech_targets(gateway, &route).await,
-        };
-        match valid {
+        match validate_route_targets(gateway, kind, &route).await {
             Ok(()) => result.push(EligibleGenerationRoute {
                 id: route.model_id.into(),
                 name: route.display_name,
@@ -456,36 +327,85 @@ pub(crate) async fn eligible_routes(
     Ok(result)
 }
 
-pub(crate) async fn validated_image_route_for_principal(
-    gateway: &Gateway,
-    principal: &stravia_runtime_contract::Principal,
-) -> Result<RouteConfig, GenerationError> {
-    let config = gateway
-        .effective_project_config()
-        .resolve_media_generation_for_principal(principal)
-        .await?;
-    if !config.image.enabled {
-        return Err(GenerationError::new(
-            "media_generation_disabled",
-            "Image generation is disabled",
-        ));
-    }
-    validate_image(gateway, &config.image).await
+/// A single principal-scoped snapshot drives the tool's description and schema.
+#[derive(Default)]
+pub(crate) struct AvailableGenerationModels {
+    pub image: Vec<String>,
+    pub speech: Vec<String>,
 }
 
-pub(crate) async fn validated_speech_route_for_principal(
+impl AvailableGenerationModels {
+    pub fn is_empty(&self) -> bool {
+        self.image.is_empty() && self.speech.is_empty()
+    }
+}
+
+pub(crate) async fn available_models(
     gateway: &Gateway,
     principal: &stravia_runtime_contract::Principal,
+    config: &MediaGenerationConfig,
+) -> Result<AvailableGenerationModels, GenerationError> {
+    let mut models = AvailableGenerationModels::default();
+    if !config.any_enabled() {
+        return Ok(models);
+    }
+    let visible = crate::proxy::security::Security::new(gateway.storage.auth())
+        .visible_models_for_principal(principal)
+        .await
+        .map_err(|error| GenerationError::new("authorization_failed", error.to_string()))?;
+    for route in gateway.storage.routes().list().await? {
+        if !route.is_enabled || !visible.allows(route.id.as_str()) {
+            continue;
+        }
+        let destination = match route.purpose {
+            Some(RoutePurpose::ImageGeneration) if config.image.enabled => &mut models.image,
+            Some(RoutePurpose::AudioSpeech) if config.speech.enabled => &mut models.speech,
+            _ => continue,
+        };
+        let kind = if route.purpose == Some(RoutePurpose::ImageGeneration) {
+            MediaGenerationKind::Image
+        } else {
+            MediaGenerationKind::Speech
+        };
+        match validate_route_targets(gateway, kind, &route).await {
+            Ok(()) => destination.push(route.model_id.into()),
+            Err(error) if error.code == "media_generation_unavailable" => return Err(error),
+            Err(_) => {}
+        }
+    }
+    Ok(models)
+}
+
+pub(crate) async fn validated_route_for_principal(
+    gateway: &Gateway,
+    principal: &stravia_runtime_contract::Principal,
+    kind: MediaGenerationKind,
+    model: &str,
 ) -> Result<RouteConfig, GenerationError> {
     let config = gateway
         .effective_project_config()
         .resolve_media_generation_for_principal(principal)
         .await?;
-    if !config.speech.enabled {
+    let enabled = match kind {
+        MediaGenerationKind::Image => config.image.enabled,
+        MediaGenerationKind::Speech => config.speech.enabled,
+    };
+    if !enabled {
         return Err(GenerationError::new(
             "media_generation_disabled",
-            "Speech generation is disabled",
+            "Media generation is disabled",
         ));
     }
-    validate_speech(gateway, &config.speech).await
+    let route = gateway.storage.routes().get(model).await?.ok_or_else(|| {
+        GenerationError::new(
+            "media_generation_route_missing",
+            "Select an existing generation Route ID",
+        )
+    })?;
+    crate::proxy::security::Security::new(gateway.storage.auth())
+        .authorize_principal_model(principal, &route)
+        .await
+        .map_err(|error| GenerationError::new("authorization_failed", error.to_string()))?;
+    validate_route_targets(gateway, kind, &route).await?;
+    Ok(route)
 }

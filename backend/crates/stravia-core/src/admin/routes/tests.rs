@@ -762,7 +762,7 @@ async fn unconfigured_route_rejects_new_same_suffix_target_but_retains_legacy_al
 }
 
 #[tokio::test]
-async fn historical_route_requires_explicit_modality_and_disabled_image_reference_blocks_text()
+async fn historical_route_requires_explicit_modality_and_generation_does_not_bind_it()
 -> anyhow::Result<()> {
     use crate::db::models::RoutePurpose::{ImageGeneration, Inference};
     let (_dir, gateway, provider) = route_fixture().await?;
@@ -823,31 +823,6 @@ async fn historical_route_requires_explicit_modality_and_disabled_image_referenc
         .await
         .expect_err("historical duplicate binding cannot recover route");
     assert!(error.to_string().contains("ROUTE_PURPOSE_UNCONFIGURED"));
-    gateway
-        .storage
-        .settings()
-        .set(
-            crate::media_generation::config::SETTINGS_KEY,
-            &json!({"enabled":false,"image":{"route_id":"historical"}}).to_string(),
-        )
-        .await?;
-    assert!(admin.get_model("historical").await?.image_generation_bound);
-    let error = admin
-        .update_model(
-            "historical",
-            UpdateRoute {
-                purpose: Some(Inference),
-                ..Default::default()
-            },
-        )
-        .await
-        .expect_err("disabled image generation still retains its reference");
-    let in_use = error
-        .downcast_ref::<crate::ResourceInUseError>()
-        .expect("bound route purpose change returns ResourceInUseError");
-    assert_eq!(in_use.blockers.len(), 1);
-    assert_eq!(in_use.blockers[0].kind, "media_generation");
-    assert_eq!(in_use.blockers[0].id, "image");
     let recovered = admin
         .update_model(
             "historical",
@@ -863,10 +838,7 @@ async fn historical_route_requires_explicit_modality_and_disabled_image_referenc
     assert_eq!(recovered.targets[0].id, route.targets[0].id);
     admin
         .update_media_generation_config(crate::media_generation::MediaGenerationConfig {
-            image: crate::media_generation::ImageGenerationConfig {
-                enabled: false,
-                route_id: None,
-            },
+            image: crate::media_generation::ImageGenerationConfig { enabled: false },
             speech: Default::default(),
         })
         .await?;
@@ -880,7 +852,6 @@ async fn historical_route_requires_explicit_modality_and_disabled_image_referenc
         )
         .await?;
     assert_eq!(switched.purpose, Some(Inference));
-    assert!(!switched.image_generation_bound);
     Ok(())
 }
 
@@ -3829,25 +3800,8 @@ async fn polymorphic_audio_routes_bind_unbind_billing_and_blockers_roundtrip() -
         } if worker_id == &worker.id && engine_id == "audiocpp" && model == "kokoro-tts"
     )));
 
-    // 6. Unified 409 resource_in_use blockers on delete & purpose change (media_generation + media_understanding + web_search)
-    gateway
-        .storage
-        .settings()
-        .set(
-            crate::media_generation::config::SETTINGS_KEY,
-            &json!({"enabled": false, "image": {"route_id": "img-billed"}}).to_string(),
-        )
-        .await?;
-    let del_err = admin
-        .delete_model("img-billed")
-        .await
-        .expect_err("deleting route bound to media_generation must fail with ResourceInUseError");
-    let in_use = del_err
-        .downcast_ref::<crate::ResourceInUseError>()
-        .expect("ResourceInUseError");
-    assert_eq!(in_use.blockers.len(), 1);
-    assert_eq!(in_use.blockers[0].kind, "media_generation");
-    assert_eq!(in_use.blockers[0].id, "image");
+    // Generation discovery does not retain a Route reference.
+    admin.delete_model("img-billed").await?;
 
     // Bind an inference route to media_understanding (image) and verify delete + purpose change return ResourceInUseError
     register_output_model(

@@ -48,11 +48,11 @@ function commitConfig(
   {:else if configQuery.isPending}
     <div class="flex flex-col gap-8" aria-label={m.common_settings_loading()} aria-busy="true">
       <div class="flex flex-col gap-2">
-        <Skeleton class="h-5 w-28" />
+        <Skeleton class="h-7 w-28" />
         <Skeleton class="h-32 rounded-xl" />
       </div>
       <div class="flex flex-col gap-2">
-        <Skeleton class="h-5 w-28" />
+        <Skeleton class="h-7 w-28" />
         <Skeleton class="h-32 rounded-xl" />
       </div>
     </div>

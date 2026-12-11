@@ -11,8 +11,6 @@ export type RouteBilling =
 export interface Route {
   id: string
   purpose: RoutePurpose | null
-  image_generation_bound: boolean
-  speech_generation_bound?: boolean
   model_id: string
   web_search_bound: boolean
   display_name?: string | null

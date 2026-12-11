@@ -9,7 +9,7 @@ import PlusIcon from '@lucide/svelte/icons/plus'
 import SearchIcon from '@lucide/svelte/icons/search'
 import { tick } from 'svelte'
 import { toast } from 'svelte-sonner'
-import { admin, currencyQueryOptions } from '#lib/admin-client.js'
+import { admin, currencyQueryOptions, invalidateRouteCatalogs } from '#lib/admin-client.js'
 import { resumeModelAllowances } from '#lib/model-allowance-suspension.js'
 import { getModelChanges } from '#lib/model-changes.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
@@ -73,7 +73,9 @@ const queryClient = useQueryClient()
 // 成本列固定展示近 30 天；详情页的成本页签提供 24 小时 / 7 天 / 30 天切换。
 const COST_WINDOW_MS = 30 * 86_400_000
 const providersQuery = createQuery(() => ({
-  queryKey: ['providers'], queryFn: admin.providers.list, refetchInterval: 15_000,
+  queryKey: ['providers'],
+  queryFn: admin.providers.list,
+  refetchInterval: 15_000,
 }))
 const modelsQuery = createQuery(() => ({ queryKey: ['models'], queryFn: admin.models.list }))
 const currencyQuery = createQuery(() => currencyQueryOptions())
@@ -316,7 +318,7 @@ async function deleteModelTarget(route: Route, targetId: string): Promise<void> 
       current?.map((model) => (model.id === updated.id ? updated : model)),
     )
     toast.success(m.providers_destination_deleted())
-    await queryClient.invalidateQueries({ queryKey: ['models'] })
+    await invalidateRouteCatalogs(queryClient)
   } catch (error) {
     targetDeletionError = localizeBackendErrorMessage(error)
   } finally {
@@ -634,8 +636,12 @@ async function copyProvider(): Promise<void> {
     {#if accountHold}<AccountHoldBadge hold={accountHold} />{/if}
     {#if provider.allowance_suspension}<AllowanceSuspension suspension={provider.allowance_suspension} />{/if}
     {#if provider.model_allowance_suspension}
-      <StatusIndicator compact tone="warning" label={provider.model_allowance_suspension === 'partial'
-        ? m.model_allowance_partial() : m.model_allowance_all()} />
+      <StatusIndicator
+        compact
+        tone="warning"
+        label={provider.model_allowance_suspension === 'partial'
+          ? m.model_allowance_partial()
+          : m.model_allowance_all()} />
     {/if}
   </div>
   {#if credentialInvalid && !provider.is_enabled}
@@ -683,9 +689,11 @@ async function copyProvider(): Promise<void> {
     <h2 id="provider-table-title" class="sr-only">{m.providers_connected_services()}</h2>
 
     {#if providersQuery.isError}
-      <RequestFailure title={m.providers_model_services_not_loaded()}
+      <RequestFailure
+        title={m.providers_model_services_not_loaded()}
         message={localizeBackendErrorMessage(providersQuery.error)}
-        retry={() => providersQuery.refetch()} retrying={providersQuery.isFetching} />
+        retry={() => providersQuery.refetch()}
+        retrying={providersQuery.isFetching} />
     {/if}
 
     {#if providersQuery.isPending}
@@ -773,8 +781,12 @@ async function copyProvider(): Promise<void> {
                 {#if provider.allowance_suspension}<AllowanceSuspension
                     suspension={provider.allowance_suspension} />{/if}
                 {#if provider.model_allowance_suspension}
-                  <StatusIndicator compact tone="warning" label={provider.model_allowance_suspension === 'partial'
-                    ? m.model_allowance_partial() : m.model_allowance_all()} />
+                  <StatusIndicator
+                    compact
+                    tone="warning"
+                    label={provider.model_allowance_suspension === 'partial'
+                      ? m.model_allowance_partial()
+                      : m.model_allowance_all()} />
                 {/if}
               </div>
               {#if credentialInvalid && !provider.is_enabled}

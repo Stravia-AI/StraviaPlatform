@@ -516,8 +516,6 @@ function targetPurposeMismatch(target: RouteTargetForm): boolean {
 const purposeBlockers = $derived(targets.filter(targetPurposeMismatch))
 const bindingBlocker = $derived.by(() => {
   if (!form.purpose || form.purpose === model?.purpose) return
-  if (model?.image_generation_bound && form.purpose !== 'image_generation') return 'image_generation'
-  if (model?.speech_generation_bound && form.purpose !== 'audio_speech') return 'speech_generation'
   if (model?.web_search_bound && form.purpose !== 'web_search') return 'web_search'
 })
 
@@ -1814,7 +1812,6 @@ async function deleteCurrentModel(): Promise<void> {
       queryClient.invalidateQueries({ queryKey: ['api-keys'] }),
       queryClient.invalidateQueries({ queryKey: ['web-search-config'] }),
       queryClient.invalidateQueries({ queryKey: ['media-understanding-config'] }),
-      queryClient.invalidateQueries({ queryKey: ['media-generation-config'] }),
     ])
     savedDraft = draftSnapshot()
     await tick()
@@ -2159,20 +2156,8 @@ async function retryConflictAction(): Promise<void> {
       {/if}
       {#if bindingBlocker}
         <p class="mt-3 text-sm text-warning" role="status">
-          {#if bindingBlocker === 'image_generation'}
-            {m.backend_error_route_image_generation_bound()}
-            <a class="underline underline-offset-2" href={resolve('media-generation')}>
-              {m.route_purpose_open_media()}
-            </a>
-          {:else if bindingBlocker === 'speech_generation'}
-            {m.backend_error_route_speech_generation_bound()}
-            <a class="underline underline-offset-2" href={resolve('media-generation')}>
-              {m.route_purpose_open_media()}
-            </a>
-          {:else}
-            {m.backend_error_route_web_search_bound()}
-            <a class="underline underline-offset-2" href={resolve('web-search')}>{m.route_purpose_open_search()}</a>
-          {/if}
+          {m.backend_error_route_web_search_bound()}
+          <a class="underline underline-offset-2" href={resolve('web-search')}>{m.route_purpose_open_search()}</a>
         </p>
       {/if}
       {#if saveError}<p class="mt-3 text-sm text-destructive" role="alert">{saveError}</p>{/if}

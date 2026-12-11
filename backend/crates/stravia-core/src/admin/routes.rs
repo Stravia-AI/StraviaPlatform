@@ -221,30 +221,7 @@ impl<'a> RouteModule<'a> {
         let mut blockers = Vec::new();
         let route_id = route.model_id.as_str();
 
-        // 1. Media Generation (Image & Speech)
-        let media_gen = crate::media_generation::config::load(self.gw).await?;
-        if media_gen.image.route_id.as_deref() == Some(route_id)
-            && next_purpose != Some(RoutePurpose::ImageGeneration)
-        {
-            blockers.push(ResourceBlocker::new(
-                "media_generation",
-                "image",
-                "Media Generation (Image)",
-                Some("image".to_owned()),
-            ));
-        }
-        if media_gen.speech.route_id.as_deref() == Some(route_id)
-            && next_purpose != Some(RoutePurpose::AudioSpeech)
-        {
-            blockers.push(ResourceBlocker::new(
-                "media_generation",
-                "speech",
-                "Media Generation (Speech)",
-                Some("speech".to_owned()),
-            ));
-        }
-
-        // 2. Media Understanding (Image + Audio / Audio STT Bridge)
+        // Media Understanding (Image + Audio / Audio STT Bridge)
         let image_def_id = stravia_runtime_contract::agent::AgentDefinitionId::new(
             stravia_media::MediaKind::Image.definition_id(),
         );
@@ -268,7 +245,7 @@ impl<'a> RouteModule<'a> {
                 .await?,
         );
 
-        // 3. Web Search (External Route)
+        // Web Search (External Route)
         let search_route_id = self
             .gw
             .admin()

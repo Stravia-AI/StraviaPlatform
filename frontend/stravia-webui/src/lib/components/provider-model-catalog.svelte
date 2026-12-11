@@ -14,7 +14,7 @@ import { onDestroy, tick, untrack } from 'svelte'
 import SearchIcon from '@lucide/svelte/icons/search'
 import { SvelteURLSearchParams } from 'svelte/reactivity'
 import { toast } from 'svelte-sonner'
-import { admin } from '#lib/admin-client.js'
+import { admin, invalidateRouteCatalogs } from '#lib/admin-client.js'
 import { resumeModelAllowances } from '#lib/model-allowance-suspension.js'
 
 import {
@@ -308,8 +308,10 @@ const syncStateQuery = createQuery(() => ({
 const modelsQuery = createQuery(() => ({
   queryKey: ['provider-models', providerId],
   queryFn: () => admin.providers.models(providerId),
-  refetchInterval: (query) => (syncStateQuery.data?.in_progress || syncing ||
-    Object.keys(query.state.data?.allowance_suspensions ?? {}).length > 0 ? 15_000 : 60_000),
+  refetchInterval: (query) =>
+    syncStateQuery.data?.in_progress || syncing || Object.keys(query.state.data?.allowance_suspensions ?? {}).length > 0
+      ? 15_000
+      : 60_000,
 }))
 const currencyQuery = createQuery(() => ({ queryKey: ['currency'], queryFn: () => admin.currency.get() }))
 const customCurrency = $derived(currencyQuery.data ? { symbol: currencyQuery.data.symbol } : null)
@@ -616,7 +618,7 @@ async function addModelToRoute(model: ProviderModelSummary): Promise<void> {
     } else {
       toast.success(m.provider_model_catalog_model_route_created({ id: model.id }))
     }
-    await queryClient.invalidateQueries({ queryKey: ['models'] })
+    await invalidateRouteCatalogs(queryClient)
   } catch (error) {
     toast.error(localizeBackendErrorMessage(error))
   } finally {
@@ -641,7 +643,7 @@ async function confirmAddModelToRoute(
     }
     confirmBindModel = null
     confirmBindPreferredPurpose = undefined
-    await queryClient.invalidateQueries({ queryKey: ['models'] })
+    await invalidateRouteCatalogs(queryClient)
   } catch (error) {
     confirmBindError = localizeBackendErrorMessage(error)
   } finally {
@@ -659,12 +661,18 @@ $effect(() => {
   const expiries = Object.values(modelsQuery.data?.allowance_suspensions ?? {}).filter((until) => until > allowanceNow)
   if (expiries.length === 0) return
   const id = providerId
-  const timer = setTimeout(() => {
-    allowanceNow = Date.now()
-    void queryClient.invalidateQueries({ queryKey: ['provider-models', id] })
-    void queryClient.invalidateQueries({ queryKey: ['providers'] })
-    void queryClient.invalidateQueries({ queryKey: ['model-target-statuses'] })
-  }, Math.min(Math.max(0, expiries.reduce((earliest, until) => Math.min(earliest, until), Infinity) - Date.now()), 2_147_483_647))
+  const timer = setTimeout(
+    () => {
+      allowanceNow = Date.now()
+      void queryClient.invalidateQueries({ queryKey: ['provider-models', id] })
+      void queryClient.invalidateQueries({ queryKey: ['providers'] })
+      void queryClient.invalidateQueries({ queryKey: ['model-target-statuses'] })
+    },
+    Math.min(
+      Math.max(0, expiries.reduce((earliest, until) => Math.min(earliest, until), Infinity) - Date.now()),
+      2_147_483_647,
+    ),
+  )
   return () => clearTimeout(timer)
 })
 
@@ -872,8 +880,12 @@ function clearManualTemplate(): void {
       <time class="font-technical text-xs text-muted-foreground tabular-nums" datetime={new Date(until).toISOString()}>
         {m.model_allowance_until({ time: formatLogTime(new Date(until).toISOString(), localeState.current) })}
       </time>
-      <Button variant="ghost" size="sm" disabled={resumingModelId !== null}
-        aria-busy={resumingModelId === model.id} onclick={() => void resumeModel(model.id)}>
+      <Button
+        variant="ghost"
+        size="sm"
+        disabled={resumingModelId !== null}
+        aria-busy={resumingModelId === model.id}
+        onclick={() => void resumeModel(model.id)}>
         {#if resumingModelId === model.id}<Spinner data-icon="inline-start" aria-hidden="true" />{/if}
         {m.model_allowance_resume()}
       </Button>

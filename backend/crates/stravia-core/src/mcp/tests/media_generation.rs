@@ -190,7 +190,7 @@ async fn generation_app() -> GenerationApp {
         .update_api_key(
             &app.key_id,
             serde_json::from_value(json!({
-                "mcp_access_enabled":true,"transparent_injection_enabled":false
+                "transparent_injection_enabled":false
             }))
             .unwrap(),
         )
@@ -210,10 +210,7 @@ async fn generation_app() -> GenerationApp {
     app.gateway
         .admin()
         .update_media_generation_config(MediaGenerationConfig {
-            image: ImageGenerationConfig {
-                enabled: true,
-                route_id: Some(route.model_id.clone().into()),
-            },
+            image: ImageGenerationConfig { enabled: true },
             speech: Default::default(),
         })
         .await
@@ -237,6 +234,183 @@ async fn call_generate(client: &SdkClient, input: Value) -> rmcp::model::CallToo
         )
         .await
         .unwrap()
+}
+
+#[tokio::test]
+async fn generation_models_are_exact_authorized_and_revalidated_without_cross_route_fallback() {
+    let fixture = generation_app().await;
+    let admin = fixture.app.gateway.admin();
+    let first = admin.get_model(&fixture.route_id).await.unwrap();
+    let provider = first.targets[0].provider_id().unwrap().to_string();
+    admin.create_manual_provider_model(&provider, "gpt-5.2", crate::provider_models::CreateManualProviderModel {
+        metadata: json!({"id":"gpt-5.2","capabilities":["media_image"],"modalities":{"input":["text","image"],"output":["image"]}}),
+        template_id: None,
+    }).await.unwrap();
+    let second = admin
+        .create_model(CreateRoute {
+            purpose: crate::db::models::RoutePurpose::ImageGeneration,
+            model_id: "Other-Image".into(),
+            display_name: Some("Another image".into()),
+            balance: None,
+            targets: vec![crate::db::models::CreateTarget {
+                model: "gpt-5.2".into(),
+                ..crate::db::models::CreateTarget::from_target_config(&first.targets[0])
+            }],
+            default_thinking_level: None,
+            billing: None,
+        })
+        .await
+        .unwrap();
+    admin
+        .update_media_generation_config(MediaGenerationConfig {
+            image: ImageGenerationConfig { enabled: true },
+            speech: crate::media_generation::SpeechGenerationConfig { enabled: true },
+        })
+        .await
+        .unwrap();
+    let tool = crate::media_generation::platform::GenerateTool::new(&fixture.app.gateway);
+    let context = McpContext::new(fixture.app.key_id.clone());
+    let metadata = McpTool::resolve_metadata(&tool, &context).await.unwrap();
+    let schema = jsonschema::validator_for(&metadata.input_schema).unwrap();
+    assert_eq!(
+        metadata.input_schema["properties"]["type"]["enum"],
+        json!(["image"])
+    );
+    for model in [&fixture.route_id, &second.model_id.to_string()] {
+        assert!(
+            schema.is_valid(&json!({"type":"image","model":model,"input":{"prompt":"square"}}))
+        );
+        assert!(
+            metadata
+                .description
+                .as_ref()
+                .unwrap()
+                .contains(model.as_str())
+        );
+    }
+    assert!(!schema.is_valid(&json!({"type":"image","input":{"prompt":"square"}})));
+    assert!(
+        !metadata
+            .description
+            .as_ref()
+            .unwrap()
+            .contains("Available speech Route IDs")
+    );
+    for model in [
+        first.id.as_str(),
+        "IMAGE-GENERATION",
+        "gpt-5.4",
+        " image-generation",
+        "other-image",
+    ] {
+        let result = McpTool::call(
+            &tool,
+            json!({"type":"image","model":model,"input":{"prompt":"must not send"}}),
+            &context,
+        )
+        .await
+        .unwrap();
+        assert!(result.is_error, "{model}: {result:?}");
+        assert_eq!(
+            result.structured_content["error"]["code"],
+            "media_generation_route_missing"
+        );
+    }
+    let mismatched = McpTool::call(
+        &tool,
+        json!({"type":"speech","model":fixture.route_id,"input":{"text":"must not send"}}),
+        &context,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        mismatched.structured_content["error"]["code"],
+        "media_generation_route_purpose_mismatch"
+    );
+    assert!(fixture.requests.lock().is_empty());
+    for model in [&fixture.route_id, &second.model_id.to_string()] {
+        let result = McpTool::call(
+            &tool,
+            json!({"type":"image","model":model,"input":{"prompt":"square"}}),
+            &context,
+        )
+        .await
+        .unwrap();
+        assert!(!result.is_error, "{result:?}");
+    }
+    assert_eq!(
+        fixture
+            .requests
+            .lock()
+            .iter()
+            .map(|request| request["model"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>(),
+        ["gpt-5.4", "gpt-5.2"]
+    );
+    // A failed selected Route must not silently choose the other valid Route.
+    fixture.replies.lock().push_back(GenerationReply::Status(
+        axum::http::StatusCode::BAD_REQUEST,
+        "selected model rejected generation",
+    ));
+    let failed = McpTool::call(
+        &tool,
+        json!({"type":"image","model":second.model_id,"input":{"prompt":"no fallback"}}),
+        &context,
+    )
+    .await
+    .unwrap();
+    assert!(failed.is_error);
+    assert_eq!(fixture.requests.lock().len(), 3);
+    assert_eq!(fixture.requests.lock()[2]["model"], "gpt-5.2");
+
+    admin
+        .update_project(
+            crate::db::models::DEFAULT_PROJECT_ID,
+            serde_json::from_value(json!({
+                "allow_all_models": false, "model_ids": [first.id]
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let metadata = McpTool::resolve_metadata(&tool, &context).await.unwrap();
+    assert_eq!(
+        metadata.input_schema["properties"]["model"]["enum"],
+        json!([fixture.route_id])
+    );
+    assert!(!metadata.description.unwrap().contains("Other-Image"));
+    let denied = McpTool::call(
+        &tool,
+        json!({"type":"image","model":second.model_id,"input":{"prompt":"forbidden"}}),
+        &context,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        denied.structured_content["error"]["code"],
+        "authorization_failed"
+    );
+    assert_eq!(fixture.requests.lock().len(), 3);
+    admin
+        .update_model(
+            &fixture.route_id,
+            serde_json::from_value(json!({"is_enabled":false})).unwrap(),
+        )
+        .await
+        .unwrap();
+    let stale = McpTool::call(
+        &tool,
+        json!({"type":"image","model":fixture.route_id,"input":{"prompt":"stale"}}),
+        &context,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        stale.structured_content["error"]["code"],
+        "media_generation_route_disabled"
+    );
+    assert!(!McpTool::available(&tool, &context).await.unwrap());
+    assert_eq!(fixture.requests.lock().len(), 3);
 }
 
 struct HandoffBarrierStore {
@@ -467,7 +641,7 @@ async fn cancellation_before_handoff_commit_releases_generation_gate_without_ups
     let call = tokio::spawn(async move {
         McpTool::call(
             &tool,
-            json!({"type":"image","input":{"prompt":"Cancelled before handoff"}}),
+            json!({"type":"image","model":"image-generation","input":{"prompt":"Cancelled before handoff"}}),
             &context,
         )
         .await
@@ -492,7 +666,7 @@ async fn cancellation_before_handoff_commit_releases_generation_gate_without_ups
         Duration::from_secs(10),
         call_generate(
             &client,
-            json!({"type":"image","input":{"prompt":"Independent next square"}}),
+            json!({"type":"image","model":"image-generation","input":{"prompt":"Independent next square"}}),
         ),
     )
     .await
@@ -525,7 +699,7 @@ async fn cancellation_after_handoff_commit_before_ack_preserves_original_generat
     let call = tokio::spawn(async move {
         McpTool::call(
             &tool,
-            json!({"type":"image","input":{"prompt":"Committed original square"}}),
+            json!({"type":"image","model":"image-generation","input":{"prompt":"Committed original square"}}),
             &context,
         )
         .await
@@ -611,7 +785,7 @@ async fn bounded_generation_queries_share_a_durable_result_and_preserve_artifact
     let call = tokio::spawn(async move {
         McpTool::call(
             &tool,
-            json!({"type":"image","input":{"prompt":"A controlled square"}}),
+            json!({"type":"image","model":"image-generation","input":{"prompt":"A controlled square"}}),
             &context,
         )
         .await
@@ -766,7 +940,7 @@ async fn execution_storage_failure_never_claims_handoff_or_success_or_retries_ge
         let call = tokio::spawn(async move {
             McpTool::call(
                 &tool,
-                json!({"type":"image","input":{"prompt":"A storage-bound square"}}),
+                json!({"type":"image","model":"image-generation","input":{"prompt":"A storage-bound square"}}),
                 &context,
             )
             .await
@@ -786,7 +960,7 @@ async fn execution_storage_failure_never_claims_handoff_or_success_or_retries_ge
                 Duration::from_secs(10),
                 McpTool::call(
                     &tool,
-                    json!({"type":"image","input":{"prompt":"A new independent square"}}),
+                    json!({"type":"image","model":"image-generation","input":{"prompt":"A new independent square"}}),
                     &McpContext::new(fixture.app.key_id.clone()),
                 ),
             )
@@ -818,7 +992,7 @@ async fn execution_storage_failure_never_claims_handoff_or_success_or_retries_ge
 }
 
 #[tokio::test]
-async fn registered_image_output_changes_gate_real_requests_and_recover_the_same_binding() {
+async fn registered_image_output_changes_gate_real_requests_and_recover_the_same_route() {
     let fixture = generation_app().await;
     let admin = fixture.app.gateway.admin();
     let route = admin.get_model(&fixture.route_id).await.unwrap();
@@ -879,7 +1053,7 @@ async fn registered_image_output_changes_gate_real_requests_and_recover_the_same
 
     let first = call_generate(
         &client,
-        json!({"type":"image","input":{"prompt":"Before change"}}),
+        json!({"type":"image","model":"image-generation","input":{"prompt":"Before change"}}),
     )
     .await;
     assert_ne!(first.is_error, Some(true), "{first:?}");
@@ -906,7 +1080,7 @@ async fn registered_image_output_changes_gate_real_requests_and_recover_the_same
         .unwrap();
     let fallback = call_generate(
         &client,
-        json!({"type":"image","input":{"prompt":"Use conforming fallback"}}),
+        json!({"type":"image","model":"image-generation","input":{"prompt":"Use conforming fallback"}}),
     )
     .await;
     assert_ne!(fallback.is_error, Some(true), "{fallback:?}");
@@ -936,7 +1110,7 @@ async fn registered_image_output_changes_gate_real_requests_and_recover_the_same
         .unwrap();
     let rejected = call_generate(
         &client,
-        json!({"type":"image","input":{"prompt":"Must not send"}}),
+        json!({"type":"image","model":"image-generation","input":{"prompt":"Must not send"}}),
     )
     .await;
     assert_eq!(rejected.is_error, Some(true), "{rejected:?}");
@@ -973,7 +1147,7 @@ async fn registered_image_output_changes_gate_real_requests_and_recover_the_same
         .unwrap();
     let recovered = call_generate(
         &client,
-        json!({"type":"image","input":{"prompt":"After repair"}}),
+        json!({"type":"image","model":"image-generation","input":{"prompt":"After repair"}}),
     )
     .await;
     assert_ne!(recovered.is_error, Some(true), "{recovered:?}");
@@ -1027,7 +1201,7 @@ async fn uploaded_references_keep_order_and_do_not_forward_source_identities() {
     let first_ref = upload_image(&fixture.app, first.clone(), "image/png").await;
     let second_ref = upload_image(&fixture.app, second.clone(), "image/png").await;
     let client = connect(&fixture.app).await;
-    let result = call_generate(&client, json!({"type":"image","input":{"prompt":"Use image 1 layout and image 2 colors","reference_images":[first_ref,second_ref]}})).await;
+    let result = call_generate(&client, json!({"type":"image","model":"image-generation","input":{"prompt":"Use image 1 layout and image 2 colors","reference_images":[first_ref,second_ref]}})).await;
     assert_ne!(result.is_error, Some(true), "{result:?}");
     let requests = fixture.requests.lock();
     let paths = fixture.paths.lock();
@@ -1058,15 +1232,19 @@ async fn invalid_arguments_and_unsafe_references_never_start_generation() {
     let client = connect(&fixture.app).await;
     let reference = upload_image(&fixture.app, png_bytes(2, 2), "image/png").await;
     for arguments in [
-        json!({"type":"video","input":{"prompt":"hello"}}),
-        json!({"type":"image","input":{"prompt":"   "}}),
-        json!({"type":"image","route":"override","input":{"prompt":"hello"}}),
-        json!({"type":"image","input":{"prompt":"hello","quality":"high"}}),
-        json!({"type":"image","input":{"prompt":"hello","aspect_ratio":"2:1"}}),
-        json!({"type":"image","input":{"prompt":"hello","resolution":null}}),
-        json!({"type":"image","input":{"prompt":"hello","reference_images":[format!("{reference}:download")]}}),
-        json!({"type":"image","input":{"prompt":"hello","reference_images":[format!("data:image/png;base64,{PNG}")]}}),
-        json!({"type":"image","input":{"prompt":"hello","reference_images":["http://127.0.0.1/private.png"]}}),
+        json!({"type":"image","input":{"prompt":"hello"}}),
+        json!({"type":"image","model":null,"input":{"prompt":"hello"}}),
+        json!({"type":"image","model":"","input":{"prompt":"hello"}}),
+        json!({"type":"image","model":" \t","input":{"prompt":"hello"}}),
+        json!({"type":"video","model":"image-generation","input":{"prompt":"hello"}}),
+        json!({"type":"image","model":"image-generation","input":{"prompt":"   "}}),
+        json!({"type":"image","model":"image-generation","route":"override","input":{"prompt":"hello"}}),
+        json!({"type":"image","model":"image-generation","input":{"prompt":"hello","quality":"high"}}),
+        json!({"type":"image","model":"image-generation","input":{"prompt":"hello","aspect_ratio":"2:1"}}),
+        json!({"type":"image","model":"image-generation","input":{"prompt":"hello","resolution":null}}),
+        json!({"type":"image","model":"image-generation","input":{"prompt":"hello","reference_images":[format!("{reference}:download")]}}),
+        json!({"type":"image","model":"image-generation","input":{"prompt":"hello","reference_images":[format!("data:image/png;base64,{PNG}")]}}),
+        json!({"type":"image","model":"image-generation","input":{"prompt":"hello","reference_images":["http://127.0.0.1/private.png"]}}),
     ] {
         let result = call_generate(&client, arguments.clone()).await;
         assert_eq!(result.is_error, Some(true), "{arguments}: {result:?}");
@@ -1074,7 +1252,7 @@ async fn invalid_arguments_and_unsafe_references_never_start_generation() {
     }
     let result = call_generate(
         &client,
-        json!({"type":"image","input":{"prompt":"hello","reference_images":vec![reference;6]}}),
+        json!({"type":"image","model":"image-generation","input":{"prompt":"hello","reference_images":vec![reference;6]}}),
     )
     .await;
     assert_eq!(result.is_error, Some(true), "{result:?}");
@@ -1141,7 +1319,7 @@ async fn foreign_expired_missing_and_corrupt_artifacts_fail_before_generation() 
     for reference in [foreign.reference(), invalid, expired, missing] {
         let result = call_generate(
             &client,
-            json!({"type":"image","input":{"prompt":"Edit this","reference_images":[reference]}}),
+            json!({"type":"image","model":"image-generation","input":{"prompt":"Edit this","reference_images":[reference]}}),
         )
         .await;
         assert_eq!(result.is_error, Some(true), "{result:?}");
@@ -1166,7 +1344,7 @@ async fn unusable_completed_outputs_are_errors_not_regeneration_requests() {
             .push_back(GenerationReply::Images(images));
         let result = call_generate(
             &client,
-            json!({"type":"image","input":{"prompt":"A square"}}),
+            json!({"type":"image","model":"image-generation","input":{"prompt":"A square"}}),
         )
         .await;
         assert_eq!(result.is_error, Some(true), "{result:?}");
@@ -1186,7 +1364,7 @@ async fn artifact_save_failure_does_not_repeat_successful_upstream_generation() 
     let client = connect(&fixture.app).await;
     let result = call_generate(
         &client,
-        json!({"type":"image","input":{"prompt":"A square"}}),
+        json!({"type":"image","model":"image-generation","input":{"prompt":"A square"}}),
     )
     .await;
     assert_eq!(result.is_error, Some(true), "{result:?}");
@@ -1239,7 +1417,7 @@ async fn route_failover_handles_typed_status_and_transport_failures() {
         let client = connect(&fixture.app).await;
         let result = call_generate(
             &client,
-            json!({"type":"image","input":{"prompt":"A square"}}),
+            json!({"type":"image","model":"image-generation","input":{"prompt":"A square"}}),
         )
         .await;
         assert_ne!(result.is_error, Some(true), "{result:?}");
@@ -1267,7 +1445,7 @@ async fn cancellation_stops_an_accepted_generation_without_retry() {
     let call = tokio::spawn(async move {
         McpTool::call(
             &tool,
-            json!({"type":"image","input":{"prompt":"A square"}}),
+            json!({"type":"image","model":"image-generation","input":{"prompt":"A square"}}),
             &context,
         )
         .await
@@ -1298,7 +1476,7 @@ async fn upstream_business_refusal_reaches_platform_tool_without_retry() {
     let client = connect(&fixture.app).await;
     let result = call_generate(
         &client,
-        json!({"type":"image","input":{"prompt":"A square"}}),
+        json!({"type":"image","model":"image-generation","input":{"prompt":"A square"}}),
     )
     .await;
     assert_eq!(result.is_error, Some(true));
@@ -1323,7 +1501,7 @@ async fn upstream_business_refusal_redacts_credentials_in_public_message() {
     let client = connect(&fixture.app).await;
     let result = call_generate(
         &client,
-        json!({"type":"image","input":{"prompt":"A square"}}),
+        json!({"type":"image","model":"image-generation","input":{"prompt":"A square"}}),
     )
     .await;
     assert_eq!(result.is_error, Some(true));
@@ -1344,7 +1522,7 @@ async fn upstream_credential_errors_do_not_echo_credentials_or_retry() {
     let client = connect(&fixture.app).await;
     let result = call_generate(
         &client,
-        json!({"type":"image","input":{"prompt":"A square"}}),
+        json!({"type":"image","model":"image-generation","input":{"prompt":"A square"}}),
     )
     .await;
     assert_eq!(result.is_error, Some(true));
@@ -1368,7 +1546,7 @@ async fn missing_upstream_usage_remains_unknown() {
     let client = connect(&fixture.app).await;
     let result = call_generate(
         &client,
-        json!({"type":"image","input":{"prompt":"A square"}}),
+        json!({"type":"image","model":"image-generation","input":{"prompt":"A square"}}),
     )
     .await;
     assert_ne!(result.is_error, Some(true), "{result:?}");
@@ -1398,7 +1576,7 @@ async fn missing_upstream_usage_remains_unknown() {
 async fn generated_image_downloads_real_bytes_and_can_be_edited() {
     let fixture = generation_app().await;
     let client = connect(&fixture.app).await;
-    let result = call_generate(&client, json!({"type":"image","input":{"prompt":"A blue square","aspect_ratio":"16:9","resolution":"4K"}})).await;
+    let result = call_generate(&client, json!({"type":"image","model":"image-generation","input":{"prompt":"A blue square","aspect_ratio":"16:9","resolution":"4K"}})).await;
     assert_ne!(result.is_error, Some(true), "{result:?}");
     let image = result.structured_content.unwrap();
     assert_eq!(image["mime_type"], "image/png");
@@ -1435,7 +1613,7 @@ async fn generated_image_downloads_real_bytes_and_can_be_edited() {
     assert_eq!((decoded.width(), decoded.height()), (1, 1));
     let edited = call_generate(
         &client,
-        json!({"type":"image","input":{"prompt":"Edit image 1","reference_images":[reference]}}),
+        json!({"type":"image","model":"image-generation","input":{"prompt":"Edit image 1","reference_images":[reference]}}),
     )
     .await;
     assert_ne!(edited.is_error, Some(true), "{edited:?}");
@@ -1458,38 +1636,8 @@ async fn generated_image_downloads_real_bytes_and_can_be_edited() {
 
 #[tokio::test]
 async fn generation_gate_controls_discovery_without_injection_permission() {
-    let app = test_app().await;
-    app.gateway
-        .admin()
-        .update_api_key(
-            &app.key_id,
-            serde_json::from_value(json!({
-                "mcp_access_enabled": true,
-                "transparent_injection_enabled": false
-            }))
-            .unwrap(),
-        )
-        .await
-        .unwrap();
-    let client = connect(&app).await;
-    assert!(
-        client
-            .list_tools(None)
-            .await
-            .unwrap()
-            .tools
-            .iter()
-            .all(|tool| tool.name != "StraviaGenerate")
-    );
-    app.gateway
-        .storage
-        .settings()
-        .set(
-            "media_generation_config",
-            r#"{"enabled":true,"image":{"route_id":null}}"#,
-        )
-        .await
-        .unwrap();
+    let fixture = generation_app().await;
+    let client = connect(&fixture.app).await;
     assert!(
         client
             .list_tools(None)
@@ -1499,28 +1647,39 @@ async fn generation_gate_controls_discovery_without_injection_permission() {
             .iter()
             .any(|tool| tool.name == "StraviaGenerate")
     );
-    let result = client
-        .call_tool(
-            CallToolRequestParams::new("StraviaGenerate").with_arguments(
-                json!({"type":"image","input":{"prompt":"A blue square"}})
-                    .as_object()
-                    .unwrap()
-                    .clone(),
-            ),
-        )
+    fixture
+        .app
+        .gateway
+        .admin()
+        .update_media_generation_config(MediaGenerationConfig::default())
         .await
         .unwrap();
-    assert_eq!(
-        result.is_error,
-        Some(true),
-        "missing binding cannot yield an image"
+    assert!(
+        client
+            .list_tools(None)
+            .await
+            .unwrap()
+            .tools
+            .iter()
+            .all(|tool| tool.name != "StraviaGenerate")
     );
-    app.gateway
-        .storage
-        .settings()
-        .set(
-            "media_generation_config",
-            r#"{"enabled":false,"image":{"route_id":null}}"#,
+    fixture
+        .app
+        .gateway
+        .admin()
+        .update_media_generation_config(MediaGenerationConfig {
+            image: ImageGenerationConfig { enabled: true },
+            speech: Default::default(),
+        })
+        .await
+        .unwrap();
+    fixture
+        .app
+        .gateway
+        .admin()
+        .update_model(
+            &fixture.route_id,
+            serde_json::from_value(json!({"is_enabled":false})).unwrap(),
         )
         .await
         .unwrap();
@@ -1544,7 +1703,7 @@ async fn generation_reports_usage_and_preserves_raw_media_in_debug_exports() {
     let client = connect(&fixture.app).await;
     let result = call_generate(
         &client,
-        json!({"type":"image","input":{"prompt":"A square"}}),
+        json!({"type":"image","model":"image-generation","input":{"prompt":"A square"}}),
     )
     .await;
     assert_ne!(result.is_error, Some(true), "{result:?}");

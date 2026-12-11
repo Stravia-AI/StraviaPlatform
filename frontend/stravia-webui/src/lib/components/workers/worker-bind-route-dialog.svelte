@@ -6,7 +6,7 @@ import PlusIcon from '@lucide/svelte/icons/plus'
 import { untrack } from 'svelte'
 import { toast } from 'svelte-sonner'
 
-import { admin } from '#lib/admin-client.js'
+import { admin, invalidateRouteCatalogs } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { effectiveModelDisplayName, logicalModelSecondaryId } from '#lib/logical-model.js'
 import type { SearchComboboxOption } from '#lib/search-combobox-option.js'
@@ -158,7 +158,7 @@ async function submitBind(event: SubmitEvent): Promise<void> {
       ...(maxQueueWaitMs !== null ? { max_queue_wait_ms: maxQueueWaitMs } : {}),
     })
     await Promise.all([
-      queryClient.invalidateQueries({ queryKey: ['models'] }),
+      invalidateRouteCatalogs(queryClient),
       queryClient.invalidateQueries({ queryKey: ['worker', worker.id] }),
       queryClient.invalidateQueries({ queryKey: ['workers'] }),
       queryClient.invalidateQueries({ queryKey: ['worker-models', worker.id] }),

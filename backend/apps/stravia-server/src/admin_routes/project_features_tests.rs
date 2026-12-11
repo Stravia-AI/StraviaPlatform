@@ -8,13 +8,11 @@ use serde_json::{Value, json};
 use stravia_core::admin::identity::AdminAuth;
 use stravia_core::config::GatewayConfig;
 use stravia_core::db::models::{
-    CreateApiKey, CreateProviderRecord, CreateRoute, CreateTarget, DEFAULT_PROJECT_ID,
-    RoutePurpose,
+    CreateApiKey, CreateProviderRecord, CreateRoute, CreateTarget, DEFAULT_PROJECT_ID, RoutePurpose,
 };
 use stravia_core::provider_models::CreateManualProviderModel;
 use stravia_core::{
-    Gateway, PublicReadFetchPolicyDecision, PublicReadFetchPolicyHook,
-    PublicReadFetchPolicyRequest,
+    Gateway, PublicReadFetchPolicyDecision, PublicReadFetchPolicyHook, PublicReadFetchPolicyRequest,
 };
 use stravia_runtime_contract::Principal;
 use tower::ServiceExt;
@@ -186,12 +184,15 @@ async fn create_key_in_project(
     project_id: Option<&str>,
 ) -> anyhow::Result<stravia_core::db::models::ApiKeyWithBindings> {
     gw.admin()
-        .create_api_key(CreateApiKey { project_id: project_id.map(str::to_owned),
-        key: None,
-        name: name.into(),
-        rpm_limit: None,
-        expires_at: None,
-        transparent_injection_enabled: true, spend_limit: None, })
+        .create_api_key(CreateApiKey {
+            project_id: project_id.map(str::to_owned),
+            key: None,
+            name: name.into(),
+            rpm_limit: None,
+            expires_at: None,
+            transparent_injection_enabled: true,
+            spend_limit: None,
+        })
         .await
 }
 
@@ -261,10 +262,22 @@ async fn effective_config_inherits_global_validates_routes_and_preserves_unknown
     )
     .await?;
 
-    let text_route =
-        create_route(&gw, &provider_id, "text-route", "text-only", RoutePurpose::Inference).await?;
-    let vision_route =
-        create_route(&gw, &provider_id, "vision-route", "vision-a", RoutePurpose::Inference).await?;
+    let text_route = create_route(
+        &gw,
+        &provider_id,
+        "text-route",
+        "text-only",
+        RoutePurpose::Inference,
+    )
+    .await?;
+    let vision_route = create_route(
+        &gw,
+        &provider_id,
+        "vision-route",
+        "vision-a",
+        RoutePurpose::Inference,
+    )
+    .await?;
     let stt_route = create_route(
         &gw,
         &provider_id,
@@ -273,7 +286,7 @@ async fn effective_config_inherits_global_validates_routes_and_preserves_unknown
         RoutePurpose::AudioTranscription,
     )
     .await?;
-    let speech_route = create_route(
+    let _speech_route = create_route(
         &gw,
         &provider_id,
         "speech-route",
@@ -308,10 +321,19 @@ async fn effective_config_inherits_global_validates_routes_and_preserves_unknown
     assert_eq!(status, StatusCode::OK, "effective-config failed: {body}");
     assert_eq!(body["data"]["web_search"]["mode"], "inherit");
     assert_eq!(body["data"]["web_search"]["effective"]["enabled"], false);
-    assert_eq!(body["data"]["media_understanding"]["image"]["mode"], "inherit");
-    assert_eq!(body["data"]["media_understanding"]["audio"]["mode"], "inherit");
+    assert_eq!(
+        body["data"]["media_understanding"]["image"]["mode"],
+        "inherit"
+    );
+    assert_eq!(
+        body["data"]["media_understanding"]["audio"]["mode"],
+        "inherit"
+    );
     assert_eq!(body["data"]["media_generation"]["image"]["mode"], "inherit");
-    assert_eq!(body["data"]["media_generation"]["speech"]["mode"], "inherit");
+    assert_eq!(
+        body["data"]["media_generation"]["speech"]["mode"],
+        "inherit"
+    );
 
     // Route purpose mismatch validations MUST fail with 400.
     // 1. Web Search rejects inference route.
@@ -369,23 +391,6 @@ async fn effective_config_inherits_global_validates_routes_and_preserves_unknown
     .await?;
     assert_eq!(status, StatusCode::CONFLICT, "expected 409: {err_body}");
 
-    // 4. Speech Generation rejects inference route.
-    let (status, err_body) = send_json(
-        &app,
-        &token,
-        Method::PUT,
-        &format!("/api/v1/projects/{project_id}/features/media-generation/speech"),
-        Some(json!({
-            "mode": "override",
-            "config": {
-                "enabled": true,
-                "route_id": text_route.model_id
-            }
-        })),
-    )
-    .await?;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "expected 400: {err_body}");
-
     // Valid overrides succeed and preserve sibling keys in feature_overrides_json.
     let (status, body) = send_json(
         &app,
@@ -403,7 +408,10 @@ async fn effective_config_inherits_global_validates_routes_and_preserves_unknown
     )
     .await?;
     assert_eq!(status, StatusCode::OK, "image override failed: {body}");
-    assert_eq!(body["data"]["media_understanding"]["image"]["mode"], "override");
+    assert_eq!(
+        body["data"]["media_understanding"]["image"]["mode"],
+        "override"
+    );
     assert_eq!(
         body["data"]["media_understanding"]["image"]["effective"]["enabled"],
         true
@@ -434,7 +442,10 @@ async fn effective_config_inherits_global_validates_routes_and_preserves_unknown
     )
     .await?;
     assert_eq!(status, StatusCode::OK, "audio override failed: {body}");
-    assert_eq!(body["data"]["media_understanding"]["audio"]["mode"], "override");
+    assert_eq!(
+        body["data"]["media_understanding"]["audio"]["mode"],
+        "override"
+    );
     assert_eq!(
         body["data"]["media_understanding"]["audio"]["effective"]["mode"],
         "stt_bridge"
@@ -452,14 +463,16 @@ async fn effective_config_inherits_global_validates_routes_and_preserves_unknown
         Some(json!({
             "mode": "override",
             "config": {
-                "enabled": true,
-                "route_id": speech_route.model_id
+                "enabled": true
             }
         })),
     )
     .await?;
     assert_eq!(status, StatusCode::OK, "speech override failed: {body}");
-    assert_eq!(body["data"]["media_generation"]["speech"]["mode"], "override");
+    assert_eq!(
+        body["data"]["media_generation"]["speech"]["mode"],
+        "override"
+    );
     assert_eq!(
         body["data"]["media_generation"]["speech"]["effective"]["enabled"],
         true
@@ -482,7 +495,10 @@ async fn effective_config_inherits_global_validates_routes_and_preserves_unknown
     )
     .await?;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["data"]["media_generation"]["speech"]["mode"], "inherit");
+    assert_eq!(
+        body["data"]["media_generation"]["speech"]["mode"],
+        "inherit"
+    );
     assert_eq!(
         body["data"]["media_generation"]["speech"]["effective"]["enabled"],
         false
@@ -533,12 +549,30 @@ async fn media_understanding_runtime_respects_global_off_project_on_and_global_o
     )
     .await?;
 
-    let vision_a =
-        create_route(&gw, &provider_id, "vision-a", "vision-a", RoutePurpose::Inference).await?;
-    let vision_b =
-        create_route(&gw, &provider_id, "vision-b", "vision-b", RoutePurpose::Inference).await?;
-    let text_a =
-        create_route(&gw, &provider_id, "text-a", "text-a", RoutePurpose::Inference).await?;
+    let vision_a = create_route(
+        &gw,
+        &provider_id,
+        "vision-a",
+        "vision-a",
+        RoutePurpose::Inference,
+    )
+    .await?;
+    let vision_b = create_route(
+        &gw,
+        &provider_id,
+        "vision-b",
+        "vision-b",
+        RoutePurpose::Inference,
+    )
+    .await?;
+    let text_a = create_route(
+        &gw,
+        &provider_id,
+        "text-a",
+        "text-a",
+        RoutePurpose::Inference,
+    )
+    .await?;
     let stt_a = create_route(
         &gw,
         &provider_id,
@@ -704,10 +738,22 @@ async fn media_generation_runtime_respects_per_project_overrides_and_routes() ->
     )
     .await?;
 
-    let speech_a =
-        create_route(&gw, &provider_id, "speech-a", "tts-a", RoutePurpose::AudioSpeech).await?;
-    let speech_b =
-        create_route(&gw, &provider_id, "speech-b", "tts-b", RoutePurpose::AudioSpeech).await?;
+    let _speech_a = create_route(
+        &gw,
+        &provider_id,
+        "speech-a",
+        "tts-a",
+        RoutePurpose::AudioSpeech,
+    )
+    .await?;
+    let _speech_b = create_route(
+        &gw,
+        &provider_id,
+        "speech-b",
+        "tts-b",
+        RoutePurpose::AudioSpeech,
+    )
+    .await?;
 
     let project_b = create_project_via_http(&app, &token, "Project Gen B").await?;
     let key_default = create_key_in_project(&gw, "key-default", Some(DEFAULT_PROJECT_ID)).await?;
@@ -715,7 +761,7 @@ async fn media_generation_runtime_respects_per_project_overrides_and_routes() ->
     let principal_default = Principal::new(key_default.id.clone());
     let principal_b = Principal::new(key_b.id.clone());
 
-    // 1. Global OFF + Project B Speech ON (speech_b)
+    // 1. Global OFF + Project B Speech ON
     let (status, _) = send_json(
         &app,
         &token,
@@ -723,7 +769,7 @@ async fn media_generation_runtime_respects_per_project_overrides_and_routes() ->
         &format!("/api/v1/projects/{project_b}/features/media-generation/speech"),
         Some(json!({
             "mode": "override",
-            "config": { "enabled": true, "route_id": speech_b.model_id }
+            "config": { "enabled": true }
         })),
     )
     .await?;
@@ -739,20 +785,16 @@ async fn media_generation_runtime_respects_per_project_overrides_and_routes() ->
         .await?;
     assert!(!cfg_default.speech.enabled);
     assert!(cfg_b.speech.enabled);
-    assert_eq!(
-        cfg_b.speech.route_id.as_deref(),
-        Some(speech_b.model_id.as_str())
-    );
 
-    // 2. Global Speech ON (speech_a) + Project B keeps speech_b override
+    // 2. Global Speech ON + Project B keeps its enablement override
     let (status, _) = send_json(
         &app,
         &token,
         Method::PUT,
         "/api/v1/media-generation/config",
         Some(json!({
-            "image": { "enabled": false, "route_id": null },
-            "speech": { "enabled": true, "route_id": speech_a.model_id }
+            "image": { "enabled": false },
+            "speech": { "enabled": true }
         })),
     )
     .await?;
@@ -767,15 +809,7 @@ async fn media_generation_runtime_respects_per_project_overrides_and_routes() ->
         .resolve_media_generation_for_principal(&principal_b)
         .await?;
     assert!(cfg_default.speech.enabled);
-    assert_eq!(
-        cfg_default.speech.route_id.as_deref(),
-        Some(speech_a.model_id.as_str())
-    );
     assert!(cfg_b.speech.enabled);
-    assert_eq!(
-        cfg_b.speech.route_id.as_deref(),
-        Some(speech_b.model_id.as_str())
-    );
 
     // 3. Global Speech ON + Project B Speech OFF
     let (status, _) = send_json(
@@ -785,7 +819,7 @@ async fn media_generation_runtime_respects_per_project_overrides_and_routes() ->
         &format!("/api/v1/projects/{project_b}/features/media-generation/speech"),
         Some(json!({
             "mode": "override",
-            "config": { "enabled": false, "route_id": speech_b.model_id }
+            "config": { "enabled": false }
         })),
     )
     .await?;
@@ -811,8 +845,8 @@ async fn media_generation_runtime_respects_per_project_overrides_and_routes() ->
         .expect("StraviaGenerate MCP tool");
     let ctx_default = stravia_core::mcp::McpContext::new(key_default.id.clone())
         .with_project_id(DEFAULT_PROJECT_ID.to_owned());
-    let ctx_b = stravia_core::mcp::McpContext::new(key_b.id.clone())
-        .with_project_id(project_b.clone());
+    let ctx_b =
+        stravia_core::mcp::McpContext::new(key_b.id.clone()).with_project_id(project_b.clone());
     assert!(generate_tool.available(&ctx_default).await?);
     assert!(!generate_tool.available(&ctx_b).await?);
 
@@ -877,8 +911,8 @@ async fn web_search_and_public_read_fetch_policy_hook_receive_exact_project_id()
         .find(|tool| tool.name() == "StraviaRead")
         .expect("StraviaRead MCP tool");
 
-    let ctx_b = stravia_core::mcp::McpContext::new(key_b.id.clone())
-        .with_project_id(project_b.clone());
+    let ctx_b =
+        stravia_core::mcp::McpContext::new(key_b.id.clone()).with_project_id(project_b.clone());
     let output_b = read_tool
         .call(json!({ "path": "https://example.com/project-b" }), &ctx_b)
         .await;

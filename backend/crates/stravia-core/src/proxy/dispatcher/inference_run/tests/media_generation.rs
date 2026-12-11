@@ -148,6 +148,7 @@ async fn generation_http_fixture_with_usage(
                         "name": platform_name,
                         "arguments": json!({
                             "type": "image",
+                            "model": "local-image-generation",
                             "input": {
                                 "prompt": "A blue square",
                                 "aspect_ratio": "16:9",
@@ -237,7 +238,7 @@ async fn generation_http_fixture_with_usage(
     crate::plugin::test_support::install_distributed_vendor(&gateway, "openai-codex")
         .await
         .expect("Codex vendor plugin");
-    let parent_route_id = configure_route_with_protocol(
+    let _parent_route_id = configure_route_with_protocol(
         &gateway,
         PARENT_MODEL,
         &[format!("{base_url}/v1")],
@@ -300,7 +301,7 @@ async fn generation_http_fixture_with_usage(
         )
         .await
         .expect("local Codex model");
-    let generation_route = gateway
+    let _generation_route = gateway
         .admin()
         .create_model(CreateRoute {
             purpose: crate::db::models::RoutePurpose::ImageGeneration,
@@ -331,7 +332,6 @@ async fn generation_http_fixture_with_usage(
         .update_media_generation_config(MediaGenerationConfig {
             image: ImageGenerationConfig {
                 enabled: generation_enabled,
-                route_id: Some(generation_route.model_id.into()),
             },
             speech: Default::default(),
         })
@@ -340,12 +340,16 @@ async fn generation_http_fixture_with_usage(
 
     let key = gateway
         .admin()
-        .create_api_key(CreateApiKey { key: None,
-        name: "media-generation-http-key".into(),
-        project_id: None,
-        rpm_limit: None,
-        expires_at: None,
-        transparent_injection_enabled: transparent_injection_enabled && media_generation_selected, spend_limit: None, })
+        .create_api_key(CreateApiKey {
+            key: None,
+            name: "media-generation-http-key".into(),
+            project_id: None,
+            rpm_limit: None,
+            expires_at: None,
+            transparent_injection_enabled: transparent_injection_enabled
+                && media_generation_selected,
+            spend_limit: None,
+        })
         .await
         .expect("Media Generation HTTP API key");
     let headers = bearer_headers(&key.token);
@@ -395,15 +399,18 @@ async fn set_generation_injection(
         .admin()
         .update_api_key(
             &fixture.key_id,
-            UpdateApiKey { key: None,
-            name: None,
-            project_id: None,
-            rpm_limit: None,
-            is_enabled: None,
-            transparent_injection_enabled: Some(
-                transparent_injection_enabled && media_generation_selected,
-            ),
-            expires_at: None, spend_limit: None, },
+            UpdateApiKey {
+                key: None,
+                name: None,
+                project_id: None,
+                rpm_limit: None,
+                is_enabled: None,
+                transparent_injection_enabled: Some(
+                    transparent_injection_enabled && media_generation_selected,
+                ),
+                expires_at: None,
+                spend_limit: None,
+            },
         )
         .await
         .expect("update Media Generation injection flags");
@@ -633,13 +640,27 @@ async fn explicit_generate_executes_without_injection_permission_and_stays_platf
         "the forced image call is fulfilled before the answer turn"
     );
     assert_eq!(exposed["strict"], false);
+    assert_eq!(
+        exposed["parameters"]["properties"]["model"]["enum"],
+        json!(["local-image-generation"])
+    );
+    assert!(
+        exposed["description"]
+            .as_str()
+            .unwrap()
+            .contains("local-image-generation")
+    );
     let schema = jsonschema::validator_for(&exposed["parameters"]).unwrap();
-    assert!(schema.is_valid(&json!({"type":"image","input":{"prompt":"A square"}})));
-    assert!(schema.is_valid(&json!({"type":"image","input":{
-        "prompt":"Edit image 1","aspect_ratio":"16:9","resolution":"4K",
-        "reference_images":["https://example.com/image.png"]
-    }})));
-    assert!(!schema.is_valid(&json!({"type":"image","input":{"prompt":"A square","seed":42}})));
+    assert!(schema.is_valid(
+        &json!({"type":"image","model":"local-image-generation","input":{"prompt":"A square"}})
+    ));
+    assert!(schema.is_valid(
+        &json!({"type":"image","model":"local-image-generation","input":{
+            "prompt":"Edit image 1","aspect_ratio":"16:9","resolution":"4K",
+            "reference_images":["https://example.com/image.png"]
+        }})
+    ));
+    assert!(!schema.is_valid(&json!({"type":"image","model":"local-image-generation","input":{"prompt":"A square","seed":42}})));
     let generated_result = parent_requests[1]["input"]
         .as_array()
         .and_then(|items| {
@@ -771,5 +792,8 @@ async fn transparent_exposure_requires_both_switches_and_preserves_fixed_client_
         .find(|tool| tool["name"] == "StraviaGenerate")
         .expect("transparent Media Generation tool");
     assert_eq!(platform["strict"], false);
-    assert_eq!(platform["parameters"]["required"], json!(["type", "input"]));
+    assert_eq!(
+        platform["parameters"]["required"],
+        json!(["type", "model", "input"])
+    );
 }

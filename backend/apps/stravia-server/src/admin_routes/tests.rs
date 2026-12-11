@@ -2379,7 +2379,8 @@ async fn route_purpose_http_contract_rejects_invalid_and_mismatched_writes() -> 
     let read: serde_json::Value =
         serde_json::from_slice(&to_bytes(read.into_body(), usize::MAX).await?)?;
     assert_eq!(read["data"]["purpose"], "inference");
-    assert_eq!(read["data"]["image_generation_bound"], false);
+    assert!(read["data"].get("image_generation_bound").is_none());
+    assert!(read["data"].get("speech_generation_bound").is_none());
     assert_eq!(read["data"]["targets"][0]["purpose_mismatch"], false);
 
     let null_update = app
@@ -4245,7 +4246,7 @@ async fn polymorphic_models_http_api_bind_unbind_target_statuses_and_409_blocker
         .await?;
     assert_eq!(unbind_resp.status(), StatusCode::OK);
 
-    // 5. 409 resource_in_use blockers[] on PUT purpose change & DELETE of bound route
+    // 5. Generation enablement is not a Route deletion reference
     let img_create = app
         .clone()
         .oneshot(
@@ -4264,44 +4265,17 @@ async fn polymorphic_models_http_api_bind_unbind_target_statuses_and_409_blocker
         .await?;
     assert_eq!(img_create.status(), StatusCode::OK);
     gateway
-        .storage
-        .settings()
-        .set(
-            "media_generation_config",
-            &serde_json::json!({"enabled": false, "image": {"route_id": "img-http-bound"}})
-                .to_string(),
-        )
+        .admin()
+        .update_media_generation_config(stravia_core::media_generation::MediaGenerationConfig {
+            image: stravia_core::media_generation::ImageGenerationConfig { enabled: true },
+            speech: Default::default(),
+        })
         .await?;
-
-    let conflict_put = app
-        .clone()
-        .oneshot(
-            Request::put("/api/v1/models/img-http-bound")
-                .header("content-type", "application/json")
-                .body(Body::from(r#"{"purpose":"inference"}"#))?,
-        )
-        .await?;
-    assert_eq!(conflict_put.status(), StatusCode::CONFLICT);
-    let conflict_put_json: serde_json::Value =
-        serde_json::from_slice(&to_bytes(conflict_put.into_body(), usize::MAX).await?)?;
-    assert_eq!(conflict_put_json["code"], "resource_in_use");
-    assert_eq!(
-        conflict_put_json["params"]["blockers"][0]["kind"],
-        "media_generation"
-    );
-
-    let conflict_del = app
+    let delete = app
         .clone()
         .oneshot(Request::delete("/api/v1/models/img-http-bound").body(Body::empty())?)
         .await?;
-    assert_eq!(conflict_del.status(), StatusCode::CONFLICT);
-    let conflict_del_json: serde_json::Value =
-        serde_json::from_slice(&to_bytes(conflict_del.into_body(), usize::MAX).await?)?;
-    assert_eq!(conflict_del_json["code"], "resource_in_use");
-    assert_eq!(
-        conflict_del_json["params"]["blockers"][0]["kind"],
-        "media_generation"
-    );
+    assert_eq!(delete.status(), StatusCode::OK);
 
     drop(client_stream);
     serve_handle.abort();

@@ -1,7 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 
 import { isResourceConflictError, parseResourceBlockers, ResourceConflictError } from '../src/lib/auth'
-import { isRouteBindingError, localizeBackendErrorMessage } from '../src/lib/backend-error'
 import { blockerDisplayId, blockerHref, blockerKindLabel, groupBlockersByKind } from '../src/lib/resource-conflict'
 import type { ResourceBlocker } from '../src/lib/types/worker'
 
@@ -76,26 +75,5 @@ describe('resource conflict parsing and helpers', () => {
         expect(label.trim().length).toBeGreaterThan(0)
       }
     }
-  })
-
-  test('distinguishes speech_generation vs image_generation media_generation blockers in backend error localization', () => {
-    const imageErr = new ResourceConflictError(
-      'Route is still in use',
-      [{ kind: 'media_generation', id: 'image', label: 'Media Generation (Image)' }],
-      { blockers: [{ kind: 'media_generation', id: 'image', label: 'Media Generation (Image)' }] },
-    )
-    const speechErr = new ResourceConflictError(
-      'Route is still in use',
-      [{ kind: 'media_generation', id: 'speech', label: 'Media Generation (Speech)' }],
-      { blockers: [{ kind: 'media_generation', id: 'speech', label: 'Media Generation (Speech)' }] },
-    )
-
-    expect(isRouteBindingError(imageErr)).toBe(true)
-    expect(isRouteBindingError(speechErr)).toBe(true)
-    const imageMsg = localizeBackendErrorMessage(imageErr)
-    const speechMsg = localizeBackendErrorMessage(speechErr)
-    expect(imageMsg).not.toBe(speechMsg)
-    expect(speechMsg.toLowerCase()).toMatch(/speech|语音/)
-    expect(imageMsg.toLowerCase()).toMatch(/image|图片/)
   })
 })

@@ -1,8 +1,8 @@
 export type MediaGenerationKind = 'image' | 'speech'
 
+/** Global defaults and project overrides only control availability; models are derived from eligible routes. */
 export interface MediaGenerationCapabilityConfig {
   enabled: boolean
-  route_id: string | null
 }
 
 export interface MediaGenerationConfig {

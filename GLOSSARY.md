@@ -330,8 +330,8 @@
 
 ### 多模态理解与媒体生成（Media Understanding / Media Generation）
 - **多模态理解（Media Understanding）**：针对图片（JPEG/PNG/WebP）、Office 文档或音频回答开放问题的能力，返回带引用校验的 **多模态报告（Media Report）**，提交不可变的 **理解轮次（Media Understanding Turn）**；为源资产生成并复用的规范化图、文档提取清单或转写文本称为 **媒体派生物（Media Derivative / Transcript Derivative）**。音频理解支持「原生多模态音频推理（`native_inference`）」与「语音转写桥接（`stt_bridge`，经 `audio_transcription` Route 产出不可变转写派生物再交文本推理）」双模式。图片与音频均支持全局默认与 Project 级独立覆写。
-- **媒体生成（Media Generation）**：按提示词及可选参考素材生成新媒体 Artifact 的能力，按子类型（图片 `image`、语音 `speech`）独立启停并分别绑定对应用途的 Route（`image_generation` / `audio_speech`），均支持全局默认与 Project 级独立覆写，统一经公开工具 `StraviaGenerate` 暴露并按所属 Project 已启用子类型动态裁剪工具声明。解除绑定前不得修改关联路由用途。
-- **避免混用**：把多模态理解局限称为 OCR；把媒体生成与多模态理解混淆；把媒体生成路由绑定混同于 Route 内的 Target 绑定。
+- **媒体生成（Media Generation）**：按提示词及可选参考素材生成新媒体 Artifact 的能力，按子类型（图片 `image`、语音 `speech`）独立启停，支持全局默认与 Project 级独立覆写。调用方通过公开工具 `StraviaGenerate` 明确选择对应用途的 Route（`image_generation` / `audio_speech`）；可用模型来自已有 Route 及项目访问范围，不另维护绑定或白名单。
+- **避免混用**：把多模态理解局限称为 OCR；把媒体生成与多模态理解混淆；把媒体生成的模型选择混同于 Route 内的 Target 调度。
 
 ### 历史回看与交互转录（History Recall / Interaction Transcript）
 - **历史回看（History Recall）**：由全局默认配置与 Project 覆写共同决定有效开关，允许所属 Project 启用该能力且开启透明注入（或显式调用）的 API Key 通过 `StraviaRead` 的 `stravia://history/` 路径，只读浏览、读取与检索同一 Principal 在保留期内的交互链路。默认关闭，绝不经 MCP 提供；共用同一 Key 的人可见彼此对话。

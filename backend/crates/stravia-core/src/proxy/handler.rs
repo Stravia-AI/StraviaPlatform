@@ -261,12 +261,15 @@ mod tests {
             .expect("unnamed model");
         let key = gateway
             .admin()
-            .create_api_key(crate::db::models::CreateApiKey { project_id: None,
-            key: None,
-            name: "Models list key".into(),
-            rpm_limit: None,
-            expires_at: None,
-            transparent_injection_enabled: false, spend_limit: None, })
+            .create_api_key(crate::db::models::CreateApiKey {
+                project_id: None,
+                key: None,
+                name: "Models list key".into(),
+                rpm_limit: None,
+                expires_at: None,
+                transparent_injection_enabled: false,
+                spend_limit: None,
+            })
             .await
             .expect("API key");
 
@@ -312,13 +315,16 @@ mod tests {
             .admin()
             .update_api_key(
                 &key.id,
-                crate::db::models::UpdateApiKey { project_id: None,
-                key: None,
-                name: None,
-                rpm_limit: None,
-                is_enabled: None,
-                transparent_injection_enabled: None,
-                expires_at: None, spend_limit: None, },
+                crate::db::models::UpdateApiKey {
+                    project_id: None,
+                    key: None,
+                    name: None,
+                    rpm_limit: None,
+                    is_enabled: None,
+                    transparent_injection_enabled: None,
+                    expires_at: None,
+                    spend_limit: None,
+                },
             )
             .await
             .expect("restrict to zero models");
@@ -338,13 +344,16 @@ mod tests {
             .admin()
             .update_api_key(
                 &key.id,
-                crate::db::models::UpdateApiKey { project_id: None,
-                key: None,
-                name: None,
-                rpm_limit: None,
-                is_enabled: None,
-                transparent_injection_enabled: None,
-                expires_at: None, spend_limit: None, },
+                crate::db::models::UpdateApiKey {
+                    project_id: None,
+                    key: None,
+                    name: None,
+                    rpm_limit: None,
+                    is_enabled: None,
+                    transparent_injection_enabled: None,
+                    expires_at: None,
+                    spend_limit: None,
+                },
             )
             .await
             .expect("allow every model");
@@ -398,13 +407,16 @@ mod tests {
             .admin()
             .update_api_key(
                 &key.id,
-                crate::db::models::UpdateApiKey { project_id: None,
-                key: None,
-                name: None,
-                rpm_limit: None,
-                is_enabled: Some(false),
-                transparent_injection_enabled: None,
-                expires_at: None, spend_limit: None, },
+                crate::db::models::UpdateApiKey {
+                    project_id: None,
+                    key: None,
+                    name: None,
+                    rpm_limit: None,
+                    is_enabled: Some(false),
+                    transparent_injection_enabled: None,
+                    expires_at: None,
+                    spend_limit: None,
+                },
             )
             .await
             .expect("disable API key");
@@ -415,13 +427,16 @@ mod tests {
             .admin()
             .update_api_key(
                 &key.id,
-                crate::db::models::UpdateApiKey { project_id: None,
-                key: None,
-                name: None,
-                rpm_limit: None,
-                is_enabled: Some(true),
-                transparent_injection_enabled: None,
-                expires_at: Some(Some("2000-01-01T00:00:00Z".into())), spend_limit: None, },
+                crate::db::models::UpdateApiKey {
+                    project_id: None,
+                    key: None,
+                    name: None,
+                    rpm_limit: None,
+                    is_enabled: Some(true),
+                    transparent_injection_enabled: None,
+                    expires_at: Some(Some("2000-01-01T00:00:00Z".into())),
+                    spend_limit: None,
+                },
             )
             .await
             .expect("expire API key");
@@ -435,8 +450,6 @@ mod tests {
             Vec::new(),
             vec![RouteConfig {
                 purpose: Some(crate::db::models::RoutePurpose::Inference),
-                image_generation_bound: false,
-                speech_generation_bound: false,
                 web_search_bound: false,
                 id: "model-id".into(),
                 model_id: "model".into(),
@@ -601,12 +614,15 @@ mod tests {
                 .expect("Route");
             routes.insert(model_id, route);
         }
-        let create_key = |name: &str, media_understanding: bool| crate::db::models::CreateApiKey { project_id: None,
-        key: None,
-        name: name.into(),
-        rpm_limit: None,
-        expires_at: None,
-        transparent_injection_enabled: media_understanding, spend_limit: None, };
+        let create_key = |name: &str, media_understanding: bool| crate::db::models::CreateApiKey {
+            project_id: None,
+            key: None,
+            name: name.into(),
+            rpm_limit: None,
+            expires_at: None,
+            transparent_injection_enabled: media_understanding,
+            spend_limit: None,
+        };
         let plain_key = gateway
             .admin()
             .create_api_key(create_key("Codex plain key", false))
@@ -963,12 +979,15 @@ mod tests {
 
         let api_key = gateway
             .admin()
-            .create_api_key(crate::db::models::CreateApiKey { project_id: None,
-            key: None,
-            name: "All routes key".into(),
-            rpm_limit: None,
-            expires_at: None,
-            transparent_injection_enabled: false, spend_limit: None, })
+            .create_api_key(crate::db::models::CreateApiKey {
+                project_id: None,
+                key: None,
+                name: "All routes key".into(),
+                rpm_limit: None,
+                expires_at: None,
+                transparent_injection_enabled: false,
+                spend_limit: None,
+            })
             .await
             .expect("api key");
 

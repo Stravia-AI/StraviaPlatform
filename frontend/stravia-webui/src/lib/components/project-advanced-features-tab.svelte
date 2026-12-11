@@ -1,5 +1,6 @@
 <script lang="ts">
 import * as m from '#lib/paraglide/messages.js'
+import { resolve } from '$app/paths'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
 import { toast } from 'svelte-sonner'
 
@@ -15,6 +16,8 @@ import type {
 } from '#lib/types.js'
 import ExtensionSlot from '#lib/components/extension-slot.svelte'
 import ProjectHistoryRecallSection from '#lib/components/project-history-recall-section.svelte'
+import MediaGenerationModelList from '#lib/components/media-generation-model-list.svelte'
+import { localizeMediaGenerationValidation } from '#lib/media-generation.js'
 import ProjectRedactionSection from '#lib/components/project-redaction-section.svelte'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import StatusIndicator from '#lib/components/status-indicator.svelte'
@@ -97,13 +100,11 @@ let muAudSaving = $state(false)
 // Media Generation - Image draft
 let mgImgMode = $state<FeatureOverrideMode>('inherit')
 let mgImgEnabled = $state(false)
-let mgImgRouteId = $state('')
 let mgImgSaving = $state(false)
 
 // Media Generation - Speech draft
 let mgSpeechMode = $state<FeatureOverrideMode>('inherit')
 let mgSpeechEnabled = $state(false)
-let mgSpeechRouteId = $state('')
 let mgSpeechSaving = $state(false)
 
 type CapabilityCard = 'web_search' | 'mu_image' | 'mu_audio' | 'mg_image' | 'mg_speech'
@@ -142,14 +143,12 @@ function syncMediaUnderstandingAudio(view: EffectiveProjectConfigView): void {
 function syncMediaGenerationImage(view: EffectiveProjectConfigView): void {
   mgImgMode = view.media_generation.image.mode
   mgImgEnabled = view.media_generation.image.effective.enabled
-  mgImgRouteId = view.media_generation.image.effective.route_id ?? ''
   syncedMgImgKey = `${view.project_id}:${JSON.stringify(view.media_generation.image)}`
 }
 
 function syncMediaGenerationSpeech(view: EffectiveProjectConfigView): void {
   mgSpeechMode = view.media_generation.speech.mode
   mgSpeechEnabled = view.media_generation.speech.effective.enabled
-  mgSpeechRouteId = view.media_generation.speech.effective.route_id ?? ''
   syncedMgSpeechKey = `${view.project_id}:${JSON.stringify(view.media_generation.speech)}`
 }
 
@@ -292,13 +291,7 @@ async function saveMediaGenerationImage(): Promise<void> {
     const payload =
       mgImgMode === 'inherit'
         ? ({ mode: 'inherit' } as const)
-        : ({
-            mode: 'override',
-            config: {
-              enabled: mgImgEnabled,
-              route_id: mgImgRouteId.trim() || null,
-            },
-          } as const)
+        : ({ mode: 'override', config: { enabled: mgImgEnabled } } as const)
     const updated = await admin.projects.features.updateMediaGenerationImage(project.id, payload)
     await applyUpdated('mg_image', updated)
     toast.success(m.projects_features_saved())
@@ -316,13 +309,7 @@ async function saveMediaGenerationSpeech(): Promise<void> {
     const payload =
       mgSpeechMode === 'inherit'
         ? ({ mode: 'inherit' } as const)
-        : ({
-            mode: 'override',
-            config: {
-              enabled: mgSpeechEnabled,
-              route_id: mgSpeechRouteId.trim() || null,
-            },
-          } as const)
+        : ({ mode: 'override', config: { enabled: mgSpeechEnabled } } as const)
     const updated = await admin.projects.features.updateMediaGenerationSpeech(project.id, payload)
     await applyUpdated('mg_speech', updated)
     toast.success(m.projects_features_saved())
@@ -390,9 +377,10 @@ async function saveMediaGenerationSpeech(): Promise<void> {
         {#if wsMode === 'inherit'}
           <p class="text-sm text-muted-foreground">
             {m.projects_features_inherit_summary({
-              status: (effective.web_search.global_enabled ?? effective.web_search.effective.enabled)
-                ? m.common_enabled_status()
-                : m.common_disabled_status(),
+              status:
+                (effective.web_search.global_enabled ?? effective.web_search.effective.enabled)
+                  ? m.common_enabled_status()
+                  : m.common_disabled_status(),
             })}
           </p>
         {:else}
@@ -425,10 +413,7 @@ async function saveMediaGenerationSpeech(): Promise<void> {
         </div>
 
         <div>
-          <ExtensionSlot
-            slot="project-web-search:fetch-extensions"
-            {capabilities}
-            props={{ project, capabilities }} />
+          <ExtensionSlot slot="project-web-search:fetch-extensions" {capabilities} props={{ project, capabilities }} />
         </div>
       </Card.Content>
     </Card.Root>
@@ -479,10 +464,11 @@ async function saveMediaGenerationSpeech(): Promise<void> {
           {#if muImgMode === 'inherit'}
             <p class="text-sm text-muted-foreground">
               {m.projects_features_inherit_summary({
-                status: (effective.media_understanding.image.global_enabled ??
+                status:
+                  (effective.media_understanding.image.global_enabled ??
                   effective.media_understanding.image.effective.enabled)
-                  ? m.common_enabled_status()
-                  : m.common_disabled_status(),
+                    ? m.common_enabled_status()
+                    : m.common_disabled_status(),
               })}
             </p>
           {:else}
@@ -566,10 +552,11 @@ async function saveMediaGenerationSpeech(): Promise<void> {
           {#if muAudMode === 'inherit'}
             <p class="text-sm text-muted-foreground">
               {m.projects_features_inherit_summary({
-                status: (effective.media_understanding.audio.global_enabled ??
+                status:
+                  (effective.media_understanding.audio.global_enabled ??
                   effective.media_understanding.audio.effective.enabled)
-                  ? m.common_enabled_status()
-                  : m.common_disabled_status(),
+                    ? m.common_enabled_status()
+                    : m.common_disabled_status(),
               })}
             </p>
           {:else}
@@ -633,11 +620,7 @@ async function saveMediaGenerationSpeech(): Promise<void> {
                   </Field.Field>
                   <Field.Field>
                     <Field.Label for="proj-mu-aud-max-duration">{m.projects_features_max_audio_duration()}</Field.Label>
-                    <Input
-                      id="proj-mu-aud-max-duration"
-                      type="number"
-                      min="1"
-                      bind:value={muAudMaxDuration} />
+                    <Input id="proj-mu-aud-max-duration" type="number" min="1" bind:value={muAudMaxDuration} />
                   </Field.Field>
                 </div>
                 <div class="grid gap-4 sm:grid-cols-2">
@@ -685,7 +668,10 @@ async function saveMediaGenerationSpeech(): Promise<void> {
                 label={effective.media_generation.image.effective.enabled
                   ? m.common_enabled_status()
                   : m.common_disabled_status()}
-                tone={effective.media_generation.image.effective.enabled && effective.media_generation.image.validation.valid
+                tone={eligibleImageGenRoutesQuery.isSuccess &&
+                eligibleImageGenRoutes.length > 0 &&
+                effective.media_generation.image.effective.enabled &&
+                effective.media_generation.image.validation.valid
                   ? 'healthy'
                   : 'neutral'} />
             </div>
@@ -711,36 +697,47 @@ async function saveMediaGenerationSpeech(): Promise<void> {
           {#if mgImgMode === 'inherit'}
             <p class="text-sm text-muted-foreground">
               {m.projects_features_inherit_summary({
-                status: (effective.media_generation.image.global_enabled ??
+                status:
+                  (effective.media_generation.image.global_enabled ??
                   effective.media_generation.image.effective.enabled)
-                  ? m.common_enabled_status()
-                  : m.common_disabled_status(),
+                    ? m.common_enabled_status()
+                    : m.common_disabled_status(),
               })}
             </p>
           {:else}
-            <div class="space-y-4">
-              <div class="flex items-center justify-between gap-4">
-                <div class="text-sm font-medium">{m.common_enabled_status()}</div>
-                <Switch bind:checked={mgImgEnabled} />
-              </div>
-              <Field.Field>
-                <Field.Label for="proj-mg-img-route">{m.projects_features_bound_route()}</Field.Label>
-                <select
-                  id="proj-mg-img-route"
-                  bind:value={mgImgRouteId}
-                  class="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm shadow-xs">
-                  <option value="">{m.projects_features_select_route()}</option>
-                  {#each eligibleImageGenRoutes as route (route.id)}
-                    <option value={route.id}>{route.name || route.id}</option>
-                  {/each}
-                </select>
-              </Field.Field>
+            <div class="flex items-center justify-between gap-4">
+              <div class="text-sm font-medium">{m.common_enabled_status()}</div>
+              <Switch bind:checked={mgImgEnabled} />
             </div>
           {/if}
 
-          {#if effective.media_generation.image.effective.enabled && !effective.media_generation.image.validation.valid && effective.media_generation.image.validation.message}
+          <Field.Field>
+            <Field.Label>{m.media_generation_image_route_title()}</Field.Label>
+            {#if eligibleImageGenRoutesQuery.isSuccess && eligibleImageGenRoutes.length === 0}
+              <div class="flex flex-col items-start gap-3">
+                <p class="text-sm text-muted-foreground" role="status">
+                  {m.media_generation_image_no_eligible_routes()}
+                </p>
+                <Button type="button" variant="outline" size="sm" href={resolve('/models/new')}>
+                  {m.connect_add_a_model()}
+                </Button>
+              </div>
+            {:else}
+              <MediaGenerationModelList
+                kind="image"
+                routes={eligibleImageGenRoutes}
+                loading={eligibleImageGenRoutesQuery.isPending}
+                error={eligibleImageGenRoutesQuery.error}
+                retry={() => eligibleImageGenRoutesQuery.refetch()}
+                retrying={eligibleImageGenRoutesQuery.isFetching} />
+            {/if}
+          </Field.Field>
+
+          {#if effective.media_generation.image.effective.enabled && !effective.media_generation.image.validation.valid}
             <Alert.Root variant="destructive">
-              <Alert.Description>{effective.media_generation.image.validation.message}</Alert.Description>
+              <Alert.Description>
+                {localizeMediaGenerationValidation('image', effective.media_generation.image.validation)}
+              </Alert.Description>
             </Alert.Root>
           {/if}
 
@@ -766,7 +763,10 @@ async function saveMediaGenerationSpeech(): Promise<void> {
                 label={effective.media_generation.speech.effective.enabled
                   ? m.common_enabled_status()
                   : m.common_disabled_status()}
-                tone={effective.media_generation.speech.effective.enabled && effective.media_generation.speech.validation.valid
+                tone={eligibleSpeechGenRoutesQuery.isSuccess &&
+                eligibleSpeechGenRoutes.length > 0 &&
+                effective.media_generation.speech.effective.enabled &&
+                effective.media_generation.speech.validation.valid
                   ? 'healthy'
                   : 'neutral'} />
             </div>
@@ -792,36 +792,47 @@ async function saveMediaGenerationSpeech(): Promise<void> {
           {#if mgSpeechMode === 'inherit'}
             <p class="text-sm text-muted-foreground">
               {m.projects_features_inherit_summary({
-                status: (effective.media_generation.speech.global_enabled ??
+                status:
+                  (effective.media_generation.speech.global_enabled ??
                   effective.media_generation.speech.effective.enabled)
-                  ? m.common_enabled_status()
-                  : m.common_disabled_status(),
+                    ? m.common_enabled_status()
+                    : m.common_disabled_status(),
               })}
             </p>
           {:else}
-            <div class="space-y-4">
-              <div class="flex items-center justify-between gap-4">
-                <div class="text-sm font-medium">{m.common_enabled_status()}</div>
-                <Switch bind:checked={mgSpeechEnabled} />
-              </div>
-              <Field.Field>
-                <Field.Label for="proj-mg-speech-route">{m.projects_features_bound_route()}</Field.Label>
-                <select
-                  id="proj-mg-speech-route"
-                  bind:value={mgSpeechRouteId}
-                  class="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm shadow-xs">
-                  <option value="">{m.projects_features_select_route()}</option>
-                  {#each eligibleSpeechGenRoutes as route (route.id)}
-                    <option value={route.id}>{route.name || route.id}</option>
-                  {/each}
-                </select>
-              </Field.Field>
+            <div class="flex items-center justify-between gap-4">
+              <div class="text-sm font-medium">{m.common_enabled_status()}</div>
+              <Switch bind:checked={mgSpeechEnabled} />
             </div>
           {/if}
 
-          {#if effective.media_generation.speech.effective.enabled && !effective.media_generation.speech.validation.valid && effective.media_generation.speech.validation.message}
+          <Field.Field>
+            <Field.Label>{m.media_generation_speech_route_title()}</Field.Label>
+            {#if eligibleSpeechGenRoutesQuery.isSuccess && eligibleSpeechGenRoutes.length === 0}
+              <div class="flex flex-col items-start gap-3">
+                <p class="text-sm text-muted-foreground" role="status">
+                  {m.media_generation_speech_no_eligible_routes()}
+                </p>
+                <Button type="button" variant="outline" size="sm" href={resolve('/models/new')}>
+                  {m.connect_add_a_model()}
+                </Button>
+              </div>
+            {:else}
+              <MediaGenerationModelList
+                kind="speech"
+                routes={eligibleSpeechGenRoutes}
+                loading={eligibleSpeechGenRoutesQuery.isPending}
+                error={eligibleSpeechGenRoutesQuery.error}
+                retry={() => eligibleSpeechGenRoutesQuery.refetch()}
+                retrying={eligibleSpeechGenRoutesQuery.isFetching} />
+            {/if}
+          </Field.Field>
+
+          {#if effective.media_generation.speech.effective.enabled && !effective.media_generation.speech.validation.valid}
             <Alert.Root variant="destructive">
-              <Alert.Description>{effective.media_generation.speech.validation.message}</Alert.Description>
+              <Alert.Description>
+                {localizeMediaGenerationValidation('speech', effective.media_generation.speech.validation)}
+              </Alert.Description>
             </Alert.Root>
           {/if}
 
@@ -834,9 +845,7 @@ async function saveMediaGenerationSpeech(): Promise<void> {
       </Card.Content>
     </Card.Root>
 
-    <ProjectHistoryRecallSection
-      projectId={project.id}
-      historyRecall={effective.history_recall} />
+    <ProjectHistoryRecallSection projectId={project.id} historyRecall={effective.history_recall} />
 
     <ProjectRedactionSection projectId={project.id} effective={effective.reversible_redaction} />
   </div>

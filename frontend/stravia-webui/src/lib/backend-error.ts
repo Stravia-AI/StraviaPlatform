@@ -106,31 +106,6 @@ export function extractBackendErrorCode(error: unknown): string | null {
   return typeof code === 'string' && code.length > 0 ? code : null
 }
 
-function findMediaGenerationBlockerKind(params?: Record<string, unknown>): 'image' | 'speech' | null {
-  const blockers = params?.blockers
-  if (!Array.isArray(blockers)) return null
-  let foundGeneric = false
-  for (const blocker of blockers) {
-    if (!blocker || typeof blocker !== 'object') continue
-    const record = blocker as Record<string, unknown>
-    if (record.kind !== 'media_generation') continue
-    if (record.id === 'speech') return 'speech'
-    if (record.id === 'image') return 'image'
-    foundGeneric = true
-  }
-  return foundGeneric ? 'image' : null
-}
-
-export function isRouteBindingError(error: unknown): boolean {
-  const payload = resolveErrorPayload(error).payload
-  const code = payload?.code
-  return (
-    code === 'ROUTE_IMAGE_GENERATION_BOUND' ||
-    code === 'ROUTE_WEB_SEARCH_BOUND' ||
-    (code === 'resource_in_use' && findMediaGenerationBlockerKind(payload?.params) !== null)
-  )
-}
-
 export function isPlatformLlmSetupError(error: unknown): boolean {
   const code = resolveErrorPayload(error).payload?.code
   return code === 'platform_llm_not_configured' || code === 'platform_llm_route_unavailable'
@@ -342,22 +317,10 @@ export function localizeBackendErrorMessage(error: unknown, locale: Locale = get
     }
     case 'target_purpose_mismatch':
       return m.backend_error_route_purpose_mismatch({}, options)
-    case 'resource_in_use': {
-      const mediaGenerationBlocker = findMediaGenerationBlockerKind(payload.params)
-      if (mediaGenerationBlocker === 'speech') {
-        return m.backend_error_route_speech_generation_bound({}, options)
-      }
-      if (mediaGenerationBlocker === 'image') {
-        return m.backend_error_route_image_generation_bound({}, options)
-      }
+    case 'resource_in_use':
       return m.backend_error_resource_in_use({}, options)
-    }
-    case 'ROUTE_IMAGE_GENERATION_BOUND':
     case 'ROUTE_WEB_SEARCH_BOUND': {
-      const message =
-        payload.code === 'ROUTE_IMAGE_GENERATION_BOUND'
-          ? m.backend_error_route_image_generation_bound({}, options)
-          : m.backend_error_route_web_search_bound({}, options)
+      const message = m.backend_error_route_web_search_bound({}, options)
       const route_id = extractRouteId(payload.params)
       return route_id ? m.backend_error_route_context({ route_id, message }, options) : message
     }
@@ -520,8 +483,8 @@ export function localizeBackendErrorMessage(error: unknown, locale: Locale = get
       return m.media_generation_config_invalid({}, options)
     case 'media_generation_config_unavailable':
       return m.media_generation_config_unavailable({}, options)
-    case 'media_generation_route_missing':
-      return m.media_generation_route_required({}, options)
+    case 'media_generation_no_eligible_routes':
+      return m.media_generation_no_eligible_routes({}, options)
     case 'media_generation_route_disabled':
       return m.media_generation_route_disabled({}, options)
     case 'media_generation_route_purpose_mismatch':

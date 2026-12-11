@@ -809,20 +809,14 @@ export const admin = {
     list: () => request<Project[]>('GET', '/projects'),
     get: (id: string) => request<Project>('GET', `/projects/${encodeURIComponent(id)}`),
     create: (input: CreateProject) => request<Project>('POST', '/projects', input),
-    update: (id: string, input: UpdateProject) =>
-      request<Project>('PUT', `/projects/${encodeURIComponent(id)}`, input),
+    update: (id: string, input: UpdateProject) => request<Project>('PUT', `/projects/${encodeURIComponent(id)}`, input),
     delete: (id: string) => request<void>('DELETE', `/projects/${encodeURIComponent(id)}`),
-    resetSpend: (id: string) =>
-      request<ApiKeySpend>('POST', `/projects/${encodeURIComponent(id)}/spend/reset`),
+    resetSpend: (id: string) => request<ApiKeySpend>('POST', `/projects/${encodeURIComponent(id)}/spend/reset`),
     effectiveConfig: (id: string) =>
       request<EffectiveProjectConfigView>('GET', `/projects/${encodeURIComponent(id)}/effective-config`),
     features: {
       updateWebSearch: (id: string, input: FeatureOverride<WebSearchOverride>) =>
-        request<EffectiveProjectConfigView>(
-          'PUT',
-          `/projects/${encodeURIComponent(id)}/features/web-search`,
-          input,
-        ),
+        request<EffectiveProjectConfigView>('PUT', `/projects/${encodeURIComponent(id)}/features/web-search`, input),
       updateMediaUnderstandingImage: (id: string, input: FeatureOverride<ImageUnderstandingOverride>) =>
         request<EffectiveProjectConfigView>(
           'PUT',
@@ -863,10 +857,7 @@ export const admin = {
     redaction: {
       customRules: {
         list: (projectId: string) =>
-          request<CustomCredentialRule[]>(
-            'GET',
-            `/projects/${encodeURIComponent(projectId)}/redaction/custom-rules`,
-          ),
+          request<CustomCredentialRule[]>('GET', `/projects/${encodeURIComponent(projectId)}/redaction/custom-rules`),
         create: (projectId: string, input: CustomCredentialRuleInput) =>
           request<CustomCredentialRule>(
             'POST',
@@ -886,17 +877,14 @@ export const admin = {
           ),
       },
       test: (projectId: string, text: string) =>
-        request<{ matches: CredentialMatch[] }>(
-          'POST',
-          `/projects/${encodeURIComponent(projectId)}/redaction/test`,
-          { text },
-        ),
+        request<{ matches: CredentialMatch[] }>('POST', `/projects/${encodeURIComponent(projectId)}/redaction/test`, {
+          text,
+        }),
     },
   },
   historyRecall: {
     getConfig: () => request<HistoryRecallConfig>('GET', '/history-recall/config'),
-    updateConfig: (input: HistoryRecallConfig) =>
-      request<HistoryRecallConfig>('PUT', '/history-recall/config', input),
+    updateConfig: (input: HistoryRecallConfig) => request<HistoryRecallConfig>('PUT', '/history-recall/config', input),
   },
   apiKeys: {
     list: () => request<ApiKey[]>('GET', '/api-keys'),
@@ -1117,11 +1105,13 @@ export function platformLlmQueryOptions() {
   return { queryKey: platformLlmQueryKey, queryFn: admin.platformLlm.get, staleTime: 60_000 }
 }
 
-/** Changing a route can also change which routes can be bound in the advanced settings. */
+/** Refresh route-derived catalogs and global/project capability validation after a route or destination mutation. */
 export function invalidateRouteCatalogs(client: QueryClient) {
   return Promise.all([
     client.invalidateQueries({ queryKey: ['models'] }),
     client.invalidateQueries({ queryKey: ['media-generation-eligible-routes'] }),
+    client.invalidateQueries({ queryKey: ['media-generation-config'] }),
+    client.invalidateQueries({ queryKey: ['project-effective-config'] }),
     client.invalidateQueries({ queryKey: ['web-search-external-routes'] }),
     client.invalidateQueries({ queryKey: platformLlmQueryKey }),
   ])

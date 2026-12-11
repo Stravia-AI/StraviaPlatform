@@ -300,13 +300,15 @@ async fn create_api_key(
 ) -> anyhow::Result<(String, String)> {
     let created = gateway
         .admin()
-        .create_api_key(CreateApiKey { project_id: None,
-        key: None,
-        name: name.to_owned(),
-        rpm_limit: None,
-        spend_limit: spend_limit.map(str::to_owned),
-        expires_at: None,
-        transparent_injection_enabled: false,  })
+        .create_api_key(CreateApiKey {
+            project_id: None,
+            key: None,
+            name: name.to_owned(),
+            rpm_limit: None,
+            spend_limit: spend_limit.map(str::to_owned),
+            expires_at: None,
+            transparent_injection_enabled: false,
+        })
         .await?;
     Ok((created.id, created.token))
 }
@@ -1426,7 +1428,7 @@ async fn reusable_execute_speech_to_artifact_for_ticket_09() -> anyhow::Result<(
 }
 
 #[tokio::test]
-async fn media_generation_config_http_roundtrip_and_route_blockers() -> anyhow::Result<()> {
+async fn media_generation_config_http_roundtrip_and_dynamic_candidates() -> anyhow::Result<()> {
     use axum::body::{Body, to_bytes};
     use axum::http::{Request, StatusCode};
     use tower::ServiceExt;
@@ -1469,7 +1471,7 @@ async fn media_generation_config_http_roundtrip_and_route_blockers() -> anyhow::
     assert_eq!(get_json["data"]["config"]["speech"]["enabled"], false);
     assert!(get_json["data"]["config"].get("enabled").is_none());
     assert_eq!(get_json["data"]["validation"]["image"]["valid"], false);
-    assert_eq!(get_json["data"]["validation"]["speech"]["valid"], false);
+    assert_eq!(get_json["data"]["validation"]["speech"]["valid"], true);
 
     // 2. Legacy flat { enabled, image } payload is rejected on PUT.
     let legacy_resp = app
@@ -1521,28 +1523,18 @@ async fn media_generation_config_http_roundtrip_and_route_blockers() -> anyhow::
             .all(|r| r["id"] != "tts-admin-route")
     );
 
-    // 4. Reject binding tts-admin-route as image route (purpose mismatch).
+    // Persisted Route bindings are not part of the enabled-only write contract.
     let bad_image_resp = app
         .clone()
         .oneshot(
             Request::put("/api/v1/media-generation/config")
                 .header("content-type", "application/json")
                 .body(Body::from(
-                    json!({
-                        "image": {"enabled": true, "route_id": "tts-admin-route"},
-                        "speech": {"enabled": false, "route_id": null}
-                    })
-                    .to_string(),
+                    json!({"image":{"enabled":true,"route_id":"tts-admin-route"}}).to_string(),
                 ))?,
         )
         .await?;
-    assert_eq!(bad_image_resp.status(), StatusCode::BAD_REQUEST);
-    let bad_image_json: serde_json::Value =
-        serde_json::from_slice(&to_bytes(bad_image_resp.into_body(), usize::MAX).await?)?;
-    assert_eq!(
-        bad_image_json["code"],
-        "media_generation_route_purpose_mismatch"
-    );
+    assert!(bad_image_resp.status().is_client_error());
 
     // 5. PUT valid speech-only config round-trips cleanly.
     let put_resp = app
@@ -1552,8 +1544,8 @@ async fn media_generation_config_http_roundtrip_and_route_blockers() -> anyhow::
                 .header("content-type", "application/json")
                 .body(Body::from(
                     json!({
-                        "image": {"enabled": false, "route_id": null},
-                        "speech": {"enabled": true, "route_id": "tts-admin-route"}
+                        "image": {"enabled": false},
+                        "speech": {"enabled": true}
                     })
                     .to_string(),
                 ))?,
@@ -1563,68 +1555,30 @@ async fn media_generation_config_http_roundtrip_and_route_blockers() -> anyhow::
     let put_json: serde_json::Value =
         serde_json::from_slice(&to_bytes(put_resp.into_body(), usize::MAX).await?)?;
     assert_eq!(put_json["data"]["config"]["speech"]["enabled"], true);
-    assert_eq!(
-        put_json["data"]["config"]["speech"]["route_id"],
-        "tts-admin-route"
+    assert!(
+        put_json["data"]["config"]["speech"]
+            .get("route_id")
+            .is_none()
     );
     assert_eq!(put_json["data"]["validation"]["speech"]["valid"], true);
     assert_eq!(put_json["data"]["validation"]["image"]["valid"], false);
 
-    // 6. Changing purpose on bound speech route returns 409 resource_in_use with blockers[].
-    let purpose_resp = app
-        .clone()
-        .oneshot(
-            Request::put("/api/v1/models/tts-admin-route")
-                .header("content-type", "application/json")
-                .body(Body::from(json!({"purpose": "inference"}).to_string()))?,
-        )
-        .await?;
-    assert_eq!(purpose_resp.status(), StatusCode::CONFLICT);
-    let purpose_json: serde_json::Value =
-        serde_json::from_slice(&to_bytes(purpose_resp.into_body(), usize::MAX).await?)?;
-    assert_eq!(purpose_json["code"], "resource_in_use");
-    assert_eq!(
-        purpose_json["params"]["blockers"][0]["kind"],
-        "media_generation"
-    );
-    assert_eq!(purpose_json["params"]["blockers"][0]["id"], "speech");
-
-    // 7. Deleting bound speech route returns 409 resource_in_use with blockers[].
-    let delete_resp = app
-        .clone()
-        .oneshot(Request::delete("/api/v1/models/tts-admin-route").body(Body::empty())?)
-        .await?;
-    assert_eq!(delete_resp.status(), StatusCode::CONFLICT);
-    let delete_json: serde_json::Value =
-        serde_json::from_slice(&to_bytes(delete_resp.into_body(), usize::MAX).await?)?;
-    assert_eq!(delete_json["code"], "resource_in_use");
-    assert_eq!(
-        delete_json["params"]["blockers"][0]["kind"],
-        "media_generation"
-    );
-    assert_eq!(delete_json["params"]["blockers"][0]["id"], "speech");
-
-    // 8. Unbinding speech route allows deletion.
-    let unbind_resp = app
-        .clone()
-        .oneshot(
-            Request::put("/api/v1/media-generation/config")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    json!({
-                        "image": {"enabled": false, "route_id": null},
-                        "speech": {"enabled": false, "route_id": null}
-                    })
-                    .to_string(),
-                ))?,
-        )
-        .await?;
-    assert_eq!(unbind_resp.status(), StatusCode::OK);
-
+    // Enabled generation does not retain a deletion reference to the Route.
     let delete_ok = app
+        .clone()
         .oneshot(Request::delete("/api/v1/models/tts-admin-route").body(Body::empty())?)
         .await?;
     assert_eq!(delete_ok.status(), StatusCode::OK);
+    let get_resp = app
+        .oneshot(Request::get("/api/v1/media-generation/config").body(Body::empty())?)
+        .await?;
+    let get_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(get_resp.into_body(), usize::MAX).await?)?;
+    assert_eq!(get_json["data"]["config"]["speech"]["enabled"], true);
+    assert_eq!(
+        get_json["data"]["validation"]["speech"]["code"],
+        "media_generation_no_eligible_routes"
+    );
 
     let _ = ws.close(None).await;
     server.shutdown().await?;
@@ -1676,13 +1630,15 @@ async fn stravia_generate_speech_e2e_with_mock_worker_artifact_billing_and_schem
 
     let api_key = gateway
         .admin()
-        .create_api_key(CreateApiKey { project_id: None,
-        key: None,
-        name: "speech-tool-caller".into(),
-        rpm_limit: None,
-        spend_limit: None,
-        expires_at: None,
-        transparent_injection_enabled: true,  })
+        .create_api_key(CreateApiKey {
+            project_id: None,
+            key: None,
+            name: "speech-tool-caller".into(),
+            rpm_limit: None,
+            spend_limit: None,
+            expires_at: None,
+            transparent_injection_enabled: true,
+        })
         .await?;
     let principal = Principal::new(api_key.id.clone());
     let mcp_ctx = stravia_core::mcp::McpContext::new(api_key.id.clone());
@@ -1700,27 +1656,25 @@ async fn stravia_generate_speech_e2e_with_mock_worker_artifact_billing_and_schem
     let saved = gateway
         .admin()
         .update_media_generation_config(MediaGenerationConfig {
-            image: ImageGenerationConfig {
-                enabled: false,
-                route_id: None,
-            },
-            speech: SpeechGenerationConfig {
-                enabled: true,
-                route_id: Some("tts-tool-route".into()),
-            },
+            image: ImageGenerationConfig { enabled: false },
+            speech: SpeechGenerationConfig { enabled: true },
         })
         .await?;
     assert!(saved.validation.speech.valid);
     assert!(mcp_tool.available(&mcp_ctx).await?);
     let schema = mcp_tool.input_schema_for(&mcp_ctx).await;
     assert_eq!(schema["properties"]["type"]["enum"], json!(["speech"]));
+    assert_eq!(
+        schema["properties"]["model"]["enum"],
+        json!(["tts-tool-route"])
+    );
     assert!(schema["properties"]["input"]["properties"]["text"].is_object());
     assert!(schema["properties"]["input"]["properties"]["prompt"].is_null());
 
     // 3. Reject pcm & aac & disabled image subtype before hitting Worker.
     let pcm_out = mcp_tool
         .call(
-            json!({"type": "speech", "input": {"text": "hello", "format": "pcm"}}),
+            json!({"type": "speech", "model": "tts-tool-route", "input": {"text": "hello", "format": "pcm"}}),
             &mcp_ctx,
         )
         .await?;
@@ -1732,7 +1686,7 @@ async fn stravia_generate_speech_e2e_with_mock_worker_artifact_billing_and_schem
 
     let aac_out = mcp_tool
         .call(
-            json!({"type": "speech", "input": {"text": "hello", "format": "aac"}}),
+            json!({"type": "speech", "model": "tts-tool-route", "input": {"text": "hello", "format": "aac"}}),
             &mcp_ctx,
         )
         .await?;
@@ -1744,7 +1698,7 @@ async fn stravia_generate_speech_e2e_with_mock_worker_artifact_billing_and_schem
 
     let img_out = mcp_tool
         .call(
-            json!({"type": "image", "input": {"prompt": "a blue cat"}}),
+            json!({"type": "image", "model": "tts-tool-route", "input": {"prompt": "a blue cat"}}),
             &mcp_ctx,
         )
         .await?;
@@ -1753,6 +1707,58 @@ async fn stravia_generate_speech_e2e_with_mock_worker_artifact_billing_and_schem
         img_out.structured_content["error"]["code"],
         "media_generation_disabled"
     );
+
+    // An enabled type with no candidates is omitted independently of the other type.
+    let saved = gateway
+        .admin()
+        .update_media_generation_config(MediaGenerationConfig {
+            image: ImageGenerationConfig { enabled: true },
+            speech: SpeechGenerationConfig { enabled: true },
+        })
+        .await?;
+    assert!(!saved.validation.image.valid);
+    assert!(saved.validation.speech.valid);
+    let metadata = mcp_tool.resolve_metadata(&mcp_ctx).await?;
+    assert_eq!(
+        metadata.input_schema["properties"]["type"]["enum"],
+        json!(["speech"])
+    );
+    assert_eq!(
+        metadata.input_schema["properties"]["model"]["enum"],
+        json!(["tts-tool-route"])
+    );
+    assert!(
+        metadata
+            .description
+            .as_ref()
+            .unwrap()
+            .contains("tts-tool-route")
+    );
+    assert!(
+        !metadata
+            .description
+            .as_ref()
+            .unwrap()
+            .contains("Available image Route IDs")
+    );
+    let mismatch = mcp_tool.call(json!({"type":"image","model":"tts-tool-route","input":{"prompt":"no speech as image"}}), &mcp_ctx).await?;
+    assert_eq!(
+        mismatch.structured_content["error"]["code"],
+        "media_generation_route_purpose_mismatch"
+    );
+    let internal_id = gateway.admin().get_model("tts-tool-route").await?.id;
+    for model in [internal_id.as_str(), "TTS-TOOL-ROUTE"] {
+        let rejected = mcp_tool
+            .call(
+                json!({"type":"speech","model":model,"input":{"text":"must not send"}}),
+                &mcp_ctx,
+            )
+            .await?;
+        assert_eq!(
+            rejected.structured_content["error"]["code"],
+            "media_generation_route_missing"
+        );
+    }
 
     // 4. Execute StraviaGenerate(type: "speech") end-to-end with Mock Worker!
     let mp3 = valid_mp3_bytes();
@@ -1807,7 +1813,7 @@ async fn stravia_generate_speech_e2e_with_mock_worker_artifact_billing_and_schem
 
     let ok_out = mcp_tool
         .call(
-            json!({"type": "speech", "input": {"text": "你好世界", "format": "mp3"}}),
+            json!({"type": "speech", "model": "tts-tool-route", "input": {"text": "你好世界", "format": "mp3"}}),
             &mcp_ctx,
         )
         .await?;

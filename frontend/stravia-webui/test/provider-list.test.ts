@@ -32,7 +32,6 @@ const target = (providerId: string): Target => ({
 const route = (id: string, ...providerIds: string[]): Route => ({
   id,
   purpose: 'inference',
-  image_generation_bound: false,
   web_search_bound: false,
   model_id: id,
   balance: 'traffic_equalization',

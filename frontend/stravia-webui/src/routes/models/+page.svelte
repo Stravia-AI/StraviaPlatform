@@ -274,7 +274,6 @@ async function performDelete(target: Route): Promise<boolean> {
       queryClient.invalidateQueries({ queryKey: ['api-keys'] }),
       queryClient.invalidateQueries({ queryKey: ['web-search-config'] }),
       queryClient.invalidateQueries({ queryKey: ['media-understanding-config'] }),
-      queryClient.invalidateQueries({ queryKey: ['media-generation-config'] }),
     ])
     deleteOpen = false
     deleteTarget = undefined

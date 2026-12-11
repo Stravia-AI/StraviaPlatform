@@ -439,10 +439,10 @@ fn apply_request_actions_staged(
                         invalid_action(hook_id, EventKind::Request, error.to_string())
                     })?;
                 exposed.spec.description = Some(
-                    crate::media_generation::platform::render_description(image, speech),
+                    crate::media_generation::platform::render_description(&image, &speech),
                 );
                 let raw_gen_schema =
-                    crate::media_generation::platform::input_schema_for(image, speech);
+                    crate::media_generation::platform::input_schema_for(&image, &speech);
                 exposed.spec.parameters = if exposure.inject_activity_title {
                     crate::hook::activity::inject_activity_title_parameter(
                         raw_gen_schema,

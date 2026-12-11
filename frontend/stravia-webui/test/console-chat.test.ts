@@ -148,7 +148,6 @@ function model(id = 'route-a', overrides: Partial<Route> = {}): Route {
   return {
     id,
     purpose: 'inference',
-    image_generation_bound: false,
     web_search_bound: false,
     model_id: id === 'route-a' ? 'model-a' : 'model-b',
     balance: 'traffic_equalization',
@@ -353,10 +352,7 @@ describe('selection and onboarding', () => {
   })
   test('disabled and expired identities are excluded and block sending when no valid keys remain', async () => {
     const h = harness({
-      keys: [
-        key('disabled', { is_enabled: false }),
-        key('expired', { expires_at: '2025-12-31 23:59:59' }),
-      ],
+      keys: [key('disabled', { is_enabled: false }), key('expired', { expires_at: '2025-12-31 23:59:59' })],
       models: [model(), model('route-b', { is_enabled: false })],
     })
     await h.controller.start()

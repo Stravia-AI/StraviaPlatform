@@ -15,8 +15,8 @@ status: accepted
   - 执行 Strict 参数校验：目标模型不支持语速、风格指令、时间戳粒度、说话人分离或流式 SSE 时一律明确返回 `400 unsupported_parameter`，绝不静默丢弃；针对硬编码 OpenAI 标准音色名的第三方客户端，在 `WorkerModel` 运营配置提供显式 `default_voice`、`voice_aliases` 与默认关闭的 `fallback_unknown_voice_to_default` 规则。
   - 全部音频解码（9 种封装）、声道混缩、重采样与输出容器编码（`mp3`/`opus`/`flac`/`wav`/`pcm`）统一由 `stravia-worker` 主进程的受限 `spawn_blocking` 池以纯 Rust 编解码器完成：既避免 Platform 承担重媒体 CPU 负载并与未来云端 STT 原样透传对称，又彻底避开上游冲突编解码模块；底层引擎子进程仅收发标准化 PCM 分块与样本级时间戳。
 - **`StraviaGenerate` 扩展 `speech` 子类型（补充 ADR-0061）**：
-  - 将 [ADR-0061](0061-bind-media-generation-to-routes.md) 的媒体生成配置演进为按子类型（`image` / `speech`）独立启停并分别绑定 `image_generation` / `audio_speech` Route，解除绑定前不得修改关联路由用途。
-  - `StraviaGenerate(type: "speech")` 不暴露模型或推理超参，`input.voice` 省略时采用目标 `default_voice`；输出限定自描述容器格式（禁止无头 `pcm` 进入持久化 `ArtifactStore`），经 `Worker Transfer Grant` 上传校验入库并返回实际 `duration_ms` 与下载链接，全程对齐 [ADR-0082](0082-expose-queryable-tool-executions-after-bounded-wait.md) 有界同步等待与后台交接。
+  - 媒体生成按子类型（`image` / `speech`）独立启停，对应 `image_generation` / `audio_speech` Route。模型范围自动派生自已有 Route 与项目访问范围，不再保存单模型绑定或因此限制路由用途修改，见修订后的 [ADR-0061](0061-bind-media-generation-to-routes.md)。
+  - `StraviaGenerate(type: "speech")` 通过必填顶层 `model` 明确选择 Route，不暴露供应商推理超参，`input.voice` 省略时采用目标 `default_voice`；输出限定自描述容器格式（禁止无头 `pcm` 进入持久化 `ArtifactStore`），经 `Worker Transfer Grant` 上传校验入库并返回实际 `duration_ms` 与下载链接，全程对齐 [ADR-0082](0082-expose-queryable-tool-executions-after-bounded-wait.md) 有界同步等待与后台交接。
   - API Key 透明注入集合（[ADR-0097](0097-store-api-key-transparent-injections-as-a-set.md)）继续复用单一 `media_generation` 项，按已启用子类型动态裁剪公开工具声明，零破坏既有 Key 配置。
 - **`audio-understanding` 双模式与 write-once `Transcript Derivative`**：
   - 在 [ADR-0009](0009-add-media-understanding-as-capability-tool.md) 既有原生多模态音频推理（`native_inference`）之外新增语音转写桥接（`stt_bridge`），分别绑定 `audio_transcription` Route 与文本 `inference` Route，使任意纯文本推理路由均可承接音频理解；上层 `StraviaRead` 契约保持不变，不新增 `:transcribe` 文本选择器（守住 [0091-read-paths-with-colon-selectors-and-plain-fields.md](0091-read-paths-with-colon-selectors-and-plain-fields.md)）。

@@ -532,6 +532,7 @@ class MultiProtocolHandler(BaseHTTPRequestHandler):
                             "arguments": json.dumps(
                                 {
                                     "type": "image",
+                                    "model": "mt-image-route",
                                     "input": {"prompt": "neon skyline at dusk"},
                                     "activity_title": "绘制霓虹天际线",
                                 },
@@ -1378,7 +1379,7 @@ def multiturn_env(admin_env: dict[str, Any], repo_root: Path):
                 "updated_at": "",
             },
         )
-        _admin(
+        image_route = _admin(
             admin_env,
             "POST",
             "models",
@@ -1401,8 +1402,8 @@ def multiturn_env(admin_env: dict[str, Any], repo_root: Path):
             "PUT",
             "media-generation/config",
             {
-                "image": {"enabled": True, "route_id": "mt-image-route"},
-                "speech": {"enabled": False, "route_id": None},
+                "image": {"enabled": True},
+                "speech": {"enabled": False},
             },
         )
 
@@ -1447,7 +1448,7 @@ def multiturn_env(admin_env: dict[str, Any], repo_root: Path):
         api_key = _create_key(
             admin_env,
             "multiturn-all-tools",
-            [chat_route, anth_route, resp_route, gem_route],
+            [chat_route, anth_route, resp_route, gem_route, image_route["id"]],
             ["history_recall", "web_search", "media_generation"],
         )
         _set_display_mode(admin_env, "auto")

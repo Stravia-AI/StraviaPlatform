@@ -78,9 +78,8 @@ async fn send_admin_json(
     let json = if bytes.is_empty() {
         Value::Null
     } else {
-        serde_json::from_slice(&bytes).unwrap_or_else(|_| {
-            json!({ "_raw": String::from_utf8_lossy(&bytes).into_owned() })
-        })
+        serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| json!({ "_raw": String::from_utf8_lossy(&bytes).into_owned() }))
     };
     Ok((status, json))
 }
@@ -150,7 +149,10 @@ async fn init_mcp_session(app: &axum::Router, api_key: &str) -> anyhow::Result<O
         }),
     )
     .await?;
-    anyhow::ensure!(status == StatusCode::OK, "initialize failed: {status} {body}");
+    anyhow::ensure!(
+        status == StatusCode::OK,
+        "initialize failed: {status} {body}"
+    );
     let _ = send_mcp_rpc(
         app,
         api_key,
@@ -219,8 +221,14 @@ async fn history_recall_global_default_and_project_override_http_api() -> anyhow
     let (_dir, gw, app, token) = full_http_app_fixture(None).await?;
 
     // 1. Global History Recall defaults to disabled (false).
-    let (status, body) =
-        send_admin_json(&app, &token, Method::GET, "/api/v1/history-recall/config", None).await?;
+    let (status, body) = send_admin_json(
+        &app,
+        &token,
+        Method::GET,
+        "/api/v1/history-recall/config",
+        None,
+    )
+    .await?;
     assert_eq!(status, StatusCode::OK, "body={body}");
     assert_eq!(body["data"]["enabled"], json!(false));
 
@@ -533,33 +541,39 @@ async fn history_recall_project_toggle_and_principal_isolation_in_mcp() -> anyho
     // Two keys in Project ON (to verify strict Principal isolation), one key in Project OFF.
     let key_a1 = gw
         .admin()
-        .create_api_key(CreateApiKey { project_id: Some(proj_on.id.clone()),
-        key: None,
-        name: "key-a1".into(),
-        rpm_limit: None,
-        spend_limit: None,
-        expires_at: None,
-        transparent_injection_enabled: false,  })
+        .create_api_key(CreateApiKey {
+            project_id: Some(proj_on.id.clone()),
+            key: None,
+            name: "key-a1".into(),
+            rpm_limit: None,
+            spend_limit: None,
+            expires_at: None,
+            transparent_injection_enabled: false,
+        })
         .await?;
     let key_a2 = gw
         .admin()
-        .create_api_key(CreateApiKey { project_id: Some(proj_on.id.clone()),
-        key: None,
-        name: "key-a2".into(),
-        rpm_limit: None,
-        spend_limit: None,
-        expires_at: None,
-        transparent_injection_enabled: false,  })
+        .create_api_key(CreateApiKey {
+            project_id: Some(proj_on.id.clone()),
+            key: None,
+            name: "key-a2".into(),
+            rpm_limit: None,
+            spend_limit: None,
+            expires_at: None,
+            transparent_injection_enabled: false,
+        })
         .await?;
     let key_b1 = gw
         .admin()
-        .create_api_key(CreateApiKey { project_id: Some(proj_off.id.clone()),
-        key: None,
-        name: "key-b1".into(),
-        rpm_limit: None,
-        spend_limit: None,
-        expires_at: None,
-        transparent_injection_enabled: true,  })
+        .create_api_key(CreateApiKey {
+            project_id: Some(proj_off.id.clone()),
+            key: None,
+            name: "key-b1".into(),
+            rpm_limit: None,
+            spend_limit: None,
+            expires_at: None,
+            transparent_injection_enabled: true,
+        })
         .await?;
 
     seed_history_interaction(&gw, "int-a1", "run-a1", &key_a1.id, "key-a1").await?;
@@ -627,7 +641,11 @@ async fn history_recall_project_toggle_and_principal_isolation_in_mcp() -> anyho
     )
     .await?;
     assert_eq!(status, StatusCode::OK, "call_a1={call_a1}");
-    assert_eq!(call_a1["result"]["isError"], json!(false), "call_a1={call_a1}");
+    assert_eq!(
+        call_a1["result"]["isError"],
+        json!(false),
+        "call_a1={call_a1}"
+    );
     let text_a1 = call_a1["result"]["structuredContent"]["content"]
         .as_str()
         .unwrap_or("");
@@ -781,13 +799,15 @@ async fn mcp_catalog_provider_receives_project_id_and_reflects_project_capabilit
 
     let key = gw
         .admin()
-        .create_api_key(CreateApiKey { project_id: Some(project.id.clone()),
-        key: None,
-        name: "key-seam".into(),
-        rpm_limit: None,
-        spend_limit: None,
-        expires_at: None,
-        transparent_injection_enabled: false,  })
+        .create_api_key(CreateApiKey {
+            project_id: Some(project.id.clone()),
+            key: None,
+            name: "key-seam".into(),
+            rpm_limit: None,
+            spend_limit: None,
+            expires_at: None,
+            transparent_injection_enabled: false,
+        })
         .await?;
 
     // 1. McpCatalogProvider::authorize_endpoint receives exact project_id.
@@ -839,7 +859,7 @@ async fn mcp_catalog_provider_receives_project_id_and_reflects_project_capabilit
             },
         )
         .await?;
-    let speech_route = gw
+    let _speech_route = gw
         .admin()
         .create_model(CreateRoute {
             purpose: RoutePurpose::AudioSpeech,
@@ -875,7 +895,7 @@ async fn mcp_catalog_provider_receives_project_id_and_reflects_project_capabilit
         ),
         Some(json!({
             "mode": "override",
-            "config": { "enabled": true, "route_id": speech_route.model_id }
+            "config": { "enabled": true }
         })),
     )
     .await?;

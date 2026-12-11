@@ -30,12 +30,13 @@ const MAX_IMAGE_PIXELS: u64 = 25_000_000;
 struct RawGenerateRequest {
     #[serde(rename = "type")]
     media_type: String,
+    model: String,
     input: Value,
 }
 
 pub(crate) enum GenerateRequest {
-    Image(ImageInput),
-    Speech(SpeechInput),
+    Image(String, ImageInput),
+    Speech(String, SpeechInput),
 }
 
 #[derive(Deserialize)]
@@ -83,6 +84,12 @@ pub(crate) fn parse_input(input: &Value) -> Result<GenerateRequest, GenerationEr
             format!("Invalid media generation input: {error}"),
         )
     })?;
+    if raw.model.trim().is_empty() {
+        return Err(GenerationError::new(
+            "invalid_generation_input",
+            "model must be a non-empty Route ID",
+        ));
+    }
     match raw.media_type.as_str() {
         "image" => {
             let input = ImageInput::deserialize(raw.input).map_err(|error| {
@@ -116,7 +123,7 @@ pub(crate) fn parse_input(input: &Value) -> Result<GenerateRequest, GenerationEr
                     "Reference images must be plain Artifact References without selectors, or public HTTP(S) URLs",
                 ));
             }
-            Ok(GenerateRequest::Image(input))
+            Ok(GenerateRequest::Image(raw.model, input))
         }
         "speech" => {
             let input = SpeechInput::deserialize(raw.input).map_err(|error| {
@@ -134,7 +141,7 @@ pub(crate) fn parse_input(input: &Value) -> Result<GenerateRequest, GenerationEr
             };
             crate::audio_speech::validate_speech_artifact_request("speech", &probe)
                 .map_err(|error| GenerationError::new(error.code, error.message))?;
-            Ok(GenerateRequest::Speech(input))
+            Ok(GenerateRequest::Speech(raw.model, input))
         }
         _ => Err(GenerationError::new(
             "unsupported_generation_type",
@@ -151,23 +158,30 @@ pub(crate) async fn generate_parsed(
     deadline: Instant,
 ) -> Result<Value, GenerationError> {
     match input {
-        GenerateRequest::Image(input) => {
-            generate_image_parsed(gateway, input, principal, cancellation, deadline).await
+        GenerateRequest::Image(model, input) => {
+            generate_image_parsed(gateway, model, input, principal, cancellation, deadline).await
         }
-        GenerateRequest::Speech(input) => {
-            generate_speech_parsed(gateway, input, principal, cancellation, deadline).await
+        GenerateRequest::Speech(model, input) => {
+            generate_speech_parsed(gateway, model, input, principal, cancellation, deadline).await
         }
     }
 }
 
 async fn generate_speech_parsed(
     gateway: &Gateway,
+    model: String,
     input: SpeechInput,
     principal: Principal,
     cancellation: CancellationToken,
     deadline: Instant,
 ) -> Result<Value, GenerationError> {
-    let route = config::validated_speech_route_for_principal(gateway, &principal).await?;
+    let route = config::validated_route_for_principal(
+        gateway,
+        &principal,
+        config::MediaGenerationKind::Speech,
+        &model,
+    )
+    .await?;
     let download_settings = crate::media::ingest::settings(gateway)
         .await
         .map_err(|error| {
@@ -299,13 +313,20 @@ fn speech_route_error(
 
 async fn generate_image_parsed(
     gateway: &Gateway,
+    model: String,
     input: ImageInput,
     principal: Principal,
     cancellation: CancellationToken,
     deadline: Instant,
 ) -> Result<Value, GenerationError> {
     let references = input.reference_images.unwrap_or_default();
-    let route = config::validated_image_route_for_principal(gateway, &principal).await?;
+    let route = config::validated_route_for_principal(
+        gateway,
+        &principal,
+        config::MediaGenerationKind::Image,
+        &model,
+    )
+    .await?;
     check_execution(&cancellation, deadline)?;
     gateway
         .validate_vendor_image_references(&route, references.len())

@@ -457,11 +457,11 @@ export async function prepareApp(page: Page): Promise<void> {
       return
     }
     if (path === '/media-generation/config') {
-      const missing = { valid: false, code: 'media_generation_route_missing', message: null }
+      const missing = { valid: false, code: 'media_generation_no_eligible_routes', message: null }
       await route.fulfill({
         json: {
           data: {
-            config: { image: { enabled: false, route_id: null }, speech: { enabled: false, route_id: null } },
+            config: { image: { enabled: false }, speech: { enabled: false } },
             validation: { image: missing, speech: missing },
           },
         },

@@ -182,12 +182,9 @@ impl GenerationRouteFixture {
             .await
     }
 
-    fn config(route: &RouteConfig, enabled: bool) -> MediaGenerationConfig {
+    fn config(_route: &RouteConfig, enabled: bool) -> MediaGenerationConfig {
         MediaGenerationConfig {
-            image: ImageGenerationConfig {
-                enabled,
-                route_id: Some(route.model_id.clone().into()),
-            },
+            image: ImageGenerationConfig { enabled },
             speech: SpeechGenerationConfig::default(),
         }
     }
@@ -209,7 +206,8 @@ impl GenerationRouteFixture {
 }
 
 #[tokio::test]
-async fn route_qualification_is_atomic_and_a_stale_binding_can_be_disabled() -> anyhow::Result<()> {
+async fn route_qualification_is_dynamic_and_enabled_can_be_saved_without_candidates()
+-> anyhow::Result<()> {
     let fixture = GenerationRouteFixture::new().await?;
     let admin = fixture.gateway.admin();
 
@@ -218,10 +216,6 @@ async fn route_qualification_is_atomic_and_a_stale_binding_can_be_disabled() -> 
         .update_media_generation_config(GenerationRouteFixture::config(&eligible_route, true))
         .await?;
     assert!(saved.validation.image.valid);
-    assert_eq!(
-        saved.config.image.route_id.as_deref(),
-        Some("public-image-model")
-    );
 
     let mixed_route = fixture.create_route("mixed-image-model", true).await?;
     let eligible = admin
@@ -285,20 +279,6 @@ async fn route_qualification_is_atomic_and_a_stale_binding_can_be_disabled() -> 
     );
     assert_eq!(fixture.upstream_calls.load(Ordering::SeqCst), 0);
 
-    let error = admin
-        .update_media_generation_config(GenerationRouteFixture::config(&mixed_route, true))
-        .await
-        .expect_err("an enabled incompatible Target must reject the whole binding");
-    assert_eq!(error.code, "media_generation_target_incompatible");
-    let after_rejection = admin.get_media_generation_config().await?;
-    assert!(after_rejection.config.image.enabled);
-    assert_eq!(
-        after_rejection.config.image.route_id.as_deref(),
-        Some("public-image-model"),
-        "a rejected binding must not overwrite the active configuration"
-    );
-    assert!(after_rejection.validation.image.valid);
-
     admin
         .update_model(
             &eligible_route.model_id,
@@ -312,17 +292,13 @@ async fn route_qualification_is_atomic_and_a_stale_binding_can_be_disabled() -> 
     assert!(!stale.validation.image.valid);
     assert_eq!(
         stale.validation.image.code,
-        Some("media_generation_target_incompatible")
+        Some("media_generation_no_eligible_routes")
     );
 
     let disabled = admin
         .update_media_generation_config(GenerationRouteFixture::config(&eligible_route, false))
         .await?;
     assert!(!disabled.config.image.enabled);
-    assert_eq!(
-        disabled.config.image.route_id.as_deref(),
-        Some("public-image-model")
-    );
     let persisted_disabled = admin.get_media_generation_config().await?;
     assert!(!persisted_disabled.config.image.enabled);
     assert_eq!(fixture.upstream_calls.load(Ordering::SeqCst), 0);
@@ -330,46 +306,14 @@ async fn route_qualification_is_atomic_and_a_stale_binding_can_be_disabled() -> 
 }
 
 #[tokio::test]
-async fn image_reference_blocks_text_even_when_disabled_until_explicitly_cleared()
+async fn generation_enablement_does_not_block_route_purpose_changes_or_deletion()
 -> anyhow::Result<()> {
     let fixture = GenerationRouteFixture::new().await?;
     let admin = fixture.gateway.admin();
-    let route = fixture.create_route("referenced-image", false).await?;
+    let route = fixture.create_route("unbound-image", false).await?;
     admin
-        .update_media_generation_config(GenerationRouteFixture::config(&route, false))
+        .update_media_generation_config(GenerationRouteFixture::config(&route, true))
         .await?;
-    let error = admin
-        .update_model(
-            &route.model_id,
-            UpdateRoute {
-                purpose: Some(crate::db::models::RoutePurpose::Inference),
-                ..Default::default()
-            },
-        )
-        .await
-        .expect_err("disabled image generation still holds its Route reference");
-    let in_use = error
-        .downcast_ref::<crate::ResourceInUseError>()
-        .expect("bound route purpose change returns ResourceInUseError");
-    assert_eq!(in_use.blockers.len(), 1);
-    assert_eq!(in_use.blockers[0].kind, "media_generation");
-    assert_eq!(in_use.blockers[0].id, "image");
-    assert_eq!(
-        admin.get_model(&route.model_id).await?.purpose,
-        Some(crate::db::models::RoutePurpose::ImageGeneration)
-    );
-
-    let cleared = admin
-        .update_media_generation_config(MediaGenerationConfig {
-            image: ImageGenerationConfig {
-                enabled: false,
-                route_id: None,
-            },
-            speech: SpeechGenerationConfig::default(),
-        })
-        .await?;
-    assert!(!cleared.config.image.enabled);
-    assert!(cleared.config.image.route_id.is_none());
     admin
         .update_model(
             &route.model_id,
@@ -383,14 +327,25 @@ async fn image_reference_blocks_text_even_when_disabled_until_explicitly_cleared
         admin
             .list_eligible_media_generation_routes(MediaGenerationKind::Image)
             .await?
-            .iter()
-            .all(|candidate| candidate.id != route.model_id.as_str())
+            .is_empty()
     );
-    let error = admin
-        .update_media_generation_config(GenerationRouteFixture::config(&route, true))
-        .await
-        .expect_err("a text-output Route cannot be bound as image generation");
-    assert_eq!(error.code, "media_generation_route_purpose_mismatch");
+    assert!(
+        !admin
+            .get_media_generation_config()
+            .await?
+            .validation
+            .image
+            .valid
+    );
+    admin.delete_model(&route.model_id).await?;
+    assert!(
+        admin
+            .get_media_generation_config()
+            .await?
+            .config
+            .image
+            .enabled
+    );
     assert_eq!(fixture.upstream_calls.load(Ordering::SeqCst), 0);
     Ok(())
 }
@@ -453,7 +408,7 @@ async fn modality_filter_excludes_only_mismatches_before_real_adapter_validation
     let invalid = admin.get_media_generation_config().await?;
     assert_eq!(
         invalid.validation.image.code,
-        Some("media_generation_target_incompatible")
+        Some("media_generation_no_eligible_routes")
     );
     for provider_id in [
         &fixture.compatible_provider.id,
@@ -478,7 +433,7 @@ async fn modality_filter_excludes_only_mismatches_before_real_adapter_validation
     assert!(!drifted.validation.image.valid);
     assert_eq!(
         drifted.validation.image.code,
-        Some("media_generation_targets_purpose_mismatch")
+        Some("media_generation_no_eligible_routes")
     );
     assert!(
         admin
@@ -487,29 +442,15 @@ async fn modality_filter_excludes_only_mismatches_before_real_adapter_validation
             .iter()
             .all(|candidate| candidate.id != route.model_id.as_str())
     );
-    let error = admin
+    let saved = admin
         .update_media_generation_config(GenerationRouteFixture::config(&route, true))
-        .await
-        .expect_err("enabled Targets with output drift cannot qualify an image Route");
-    assert_eq!(error.code, "media_generation_targets_purpose_mismatch");
+        .await?;
+    assert!(saved.config.image.enabled);
+    assert!(!saved.validation.image.valid);
     let disabled = admin
         .update_media_generation_config(GenerationRouteFixture::config(&route, false))
         .await?;
     assert!(!disabled.config.image.enabled);
-    assert_eq!(
-        disabled.config.image.route_id.as_deref(),
-        Some("filtered-image")
-    );
-    let cleared = admin
-        .update_media_generation_config(MediaGenerationConfig {
-            image: ImageGenerationConfig {
-                enabled: false,
-                route_id: None,
-            },
-            speech: SpeechGenerationConfig::default(),
-        })
-        .await?;
-    assert!(cleared.config.image.route_id.is_none());
     assert_eq!(fixture.upstream_calls.load(Ordering::SeqCst), 0);
     Ok(())
 }

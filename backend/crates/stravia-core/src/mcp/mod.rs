@@ -153,6 +153,18 @@ pub trait McpTool: Send + Sync + 'static {
     async fn input_schema_for(&self, _context: &McpContext) -> Value {
         self.input_schema()
     }
+    /// Resolves description and schemas together so a tool can share one scoped snapshot.
+    async fn resolve_metadata(
+        &self,
+        context: &McpContext,
+    ) -> Result<ResolvedMcpTool, McpToolError> {
+        Ok(ResolvedMcpTool {
+            exposed_name: self.name().to_owned(),
+            description: self.description_for(context).await,
+            input_schema: self.input_schema_for(context).await,
+            output_schema: self.output_schema(),
+        })
+    }
     fn deadline(&self) -> Duration {
         TOOL_DEADLINE
     }
@@ -450,15 +462,7 @@ impl McpCatalogProvider for BuiltinMcpCatalogProvider {
         let available = gateway.mcp_registry.available(context).await;
         let mut resolved = Vec::with_capacity(available.len());
         for tool in available {
-            let input_schema = tool.input_schema_for(context).await;
-            let description = tool.description_for(context).await;
-            let output_schema = tool.output_schema();
-            resolved.push(ResolvedMcpTool {
-                exposed_name: tool.name().to_owned(),
-                description,
-                input_schema,
-                output_schema,
-            });
+            resolved.push(tool.resolve_metadata(context).await?);
         }
         Ok(resolved)
     }

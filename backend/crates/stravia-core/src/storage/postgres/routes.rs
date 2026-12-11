@@ -23,8 +23,6 @@ impl RouteRow {
             model_id: self.model_id.into(),
             display_name: self.display_name,
             purpose: self.purpose,
-            image_generation_bound: false,
-            speech_generation_bound: false,
             web_search_bound: false,
             default_thinking_level: self.default_thinking_level,
             billing: self.billing_json.map(|billing| billing.0),
@@ -162,11 +160,16 @@ pub(super) async fn load_routes(
         .collect::<Vec<_>>();
     let mut targets_by_route = load_targets_for_routes(
         conn,
-        &routes.iter().map(|route| route.id.as_str()).collect::<Vec<_>>(),
+        &routes
+            .iter()
+            .map(|route| route.id.as_str())
+            .collect::<Vec<_>>(),
     )
     .await?;
     for route in &mut routes {
-        route.targets = targets_by_route.remove(route.id.as_str()).unwrap_or_default();
+        route.targets = targets_by_route
+            .remove(route.id.as_str())
+            .unwrap_or_default();
         route.refresh_supported_thinking_levels();
     }
     Ok(routes)

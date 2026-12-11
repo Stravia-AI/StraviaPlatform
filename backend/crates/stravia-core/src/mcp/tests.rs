@@ -290,12 +290,15 @@ async fn test_app_with_tools(mcp_tools: Vec<Arc<dyn McpTool>>) -> TestApp {
     let gateway = builder.build().await.expect("gateway");
     let key = gateway
         .admin()
-        .create_api_key(crate::db::models::CreateApiKey { project_id: None,
-        key: None,
-        name: "MCP key".into(),
-        rpm_limit: None,
-        expires_at: None,
-        transparent_injection_enabled: true, spend_limit: None, })
+        .create_api_key(crate::db::models::CreateApiKey {
+            project_id: None,
+            key: None,
+            name: "MCP key".into(),
+            rpm_limit: None,
+            expires_at: None,
+            transparent_injection_enabled: true,
+            spend_limit: None,
+        })
         .await
         .expect("API key");
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
@@ -322,13 +325,16 @@ async fn set_rpm_limit(app: &TestApp, limit: i32) {
         .admin()
         .update_api_key(
             &app.key_id,
-            crate::db::models::UpdateApiKey { project_id: None,
-            key: None,
-            name: None,
-            rpm_limit: Some(Some(limit)),
-            is_enabled: None,
-            transparent_injection_enabled: None,
-            expires_at: None, spend_limit: None, },
+            crate::db::models::UpdateApiKey {
+                project_id: None,
+                key: None,
+                name: None,
+                rpm_limit: Some(Some(limit)),
+                is_enabled: None,
+                transparent_injection_enabled: None,
+                expires_at: None,
+                spend_limit: None,
+            },
         )
         .await
         .expect("set RPM limit");
@@ -410,12 +416,15 @@ async fn media_test_app_with_answer(
     let gateway = crate::Gateway::new(config).await.expect("Gateway");
     let key = gateway
         .admin()
-        .create_api_key(crate::db::models::CreateApiKey { project_id: None,
-        key: None,
-        name: "Media MCP key".into(),
-        rpm_limit: None,
-        expires_at: None,
-        transparent_injection_enabled: false, spend_limit: None, })
+        .create_api_key(crate::db::models::CreateApiKey {
+            project_id: None,
+            key: None,
+            name: "Media MCP key".into(),
+            rpm_limit: None,
+            expires_at: None,
+            transparent_injection_enabled: false,
+            spend_limit: None,
+        })
         .await
         .expect("API key");
     let principal = stravia_runtime_contract::Principal::new(key.id.clone());
@@ -1264,12 +1273,15 @@ async fn artifact_download_remains_available_without_media_and_rejects_other_pri
     let other = app
         .gateway
         .admin()
-        .create_api_key(crate::db::models::CreateApiKey { project_id: None,
-        key: None,
-        name: "Other MCP owner".into(),
-        rpm_limit: None,
-        expires_at: None,
-        transparent_injection_enabled: false, spend_limit: None, })
+        .create_api_key(crate::db::models::CreateApiKey {
+            project_id: None,
+            key: None,
+            name: "Other MCP owner".into(),
+            rpm_limit: None,
+            expires_at: None,
+            transparent_injection_enabled: false,
+            spend_limit: None,
+        })
         .await
         .expect("other API key");
     let transport = StreamableHttpClientTransport::with_client(
@@ -1302,13 +1314,16 @@ async fn media_tool_requires_mcp_access_independently_from_transparent_injection
         .admin()
         .update_api_key(
             &app.key_id,
-            crate::db::models::UpdateApiKey { project_id: None,
-            key: None,
-            name: None,
-            rpm_limit: None,
-            is_enabled: None,
-            transparent_injection_enabled: None,
-            expires_at: None, spend_limit: None, },
+            crate::db::models::UpdateApiKey {
+                project_id: None,
+                key: None,
+                name: None,
+                rpm_limit: None,
+                is_enabled: None,
+                transparent_injection_enabled: None,
+                expires_at: None,
+                spend_limit: None,
+            },
         )
         .await
         .expect("disable MCP access");
@@ -1325,13 +1340,16 @@ async fn web_search_requires_mcp_access_independently_from_transparent_injection
         .admin()
         .update_api_key(
             &app.key_id,
-            crate::db::models::UpdateApiKey { project_id: None,
-            key: None,
-            name: None,
-            rpm_limit: None,
-            is_enabled: None,
-            transparent_injection_enabled: Some(false),
-            expires_at: None, spend_limit: None, },
+            crate::db::models::UpdateApiKey {
+                project_id: None,
+                key: None,
+                name: None,
+                rpm_limit: None,
+                is_enabled: None,
+                transparent_injection_enabled: Some(false),
+                expires_at: None,
+                spend_limit: None,
+            },
         )
         .await
         .expect("enable MCP access");
@@ -1355,13 +1373,16 @@ async fn web_search_requires_mcp_access_independently_from_transparent_injection
         .admin()
         .update_api_key(
             &app.key_id,
-            crate::db::models::UpdateApiKey { project_id: None,
-            key: None,
-            name: None,
-            rpm_limit: None,
-            is_enabled: None,
-            transparent_injection_enabled: None,
-            expires_at: None, spend_limit: None, },
+            crate::db::models::UpdateApiKey {
+                project_id: None,
+                key: None,
+                name: None,
+                rpm_limit: None,
+                is_enabled: None,
+                transparent_injection_enabled: None,
+                expires_at: None,
+                spend_limit: None,
+            },
         )
         .await
         .expect("disable MCP access");
@@ -1420,13 +1441,16 @@ async fn mcp_transport_preserves_bearer_only_authentication_mappings() {
         .admin()
         .update_api_key(
             &app.key_id,
-            crate::db::models::UpdateApiKey { project_id: None,
-            key: None,
-            name: None,
-            rpm_limit: None,
-            is_enabled: Some(false),
-            transparent_injection_enabled: None,
-            expires_at: None, spend_limit: None, },
+            crate::db::models::UpdateApiKey {
+                project_id: None,
+                key: None,
+                name: None,
+                rpm_limit: None,
+                is_enabled: Some(false),
+                transparent_injection_enabled: None,
+                expires_at: None,
+                spend_limit: None,
+            },
         )
         .await
         .expect("disable API key");
@@ -1485,13 +1509,16 @@ async fn expired_mcp_credential_uses_canonical_unauthorized_status() {
         .admin()
         .update_api_key(
             &app.key_id,
-            crate::db::models::UpdateApiKey { project_id: None,
-            key: None,
-            name: None,
-            rpm_limit: None,
-            is_enabled: None,
-            transparent_injection_enabled: None,
-            expires_at: Some(Some("2000-01-01T00:00:00Z".into())), spend_limit: None, },
+            crate::db::models::UpdateApiKey {
+                project_id: None,
+                key: None,
+                name: None,
+                rpm_limit: None,
+                is_enabled: None,
+                transparent_injection_enabled: None,
+                expires_at: Some(Some("2000-01-01T00:00:00Z".into())),
+                spend_limit: None,
+            },
         )
         .await
         .expect("expire API key");
@@ -1621,9 +1648,7 @@ async fn standalone_mcp_observation_records_authenticated_project_snapshot() {
         }
     })
     .await;
-    let _: Result<(), ()> = scope
-        .run(async { Ok(()) }, |_| ("completed", None))
-        .await;
+    let _: Result<(), ()> = scope.run(async { Ok(()) }, |_| ("completed", None)).await;
     let admin = app.gateway.admin();
     admin.observation_flush().await.expect("flush observations");
 
@@ -1684,10 +1709,8 @@ async fn generate_tool_project_override_on_when_global_default_off() {
 
     // Global media generation is OFF by default; enable image generation only on `project`.
     let mut overrides = crate::project_features::ProjectFeatureOverrides::default();
-    overrides.media_generation.image = FeatureOverride::Override(ImageGenerationConfig {
-        enabled: true,
-        route_id: Some("img-route".into()),
-    });
+    overrides.media_generation.image =
+        FeatureOverride::Override(ImageGenerationConfig { enabled: true });
     app.gateway
         .storage
         .projects()
@@ -1709,18 +1732,26 @@ async fn generate_tool_project_override_on_when_global_default_off() {
     );
 
     let default_ctx = McpContext::new(app.key_id.clone());
-    assert!(!tool.available(&default_ctx).await.expect("default available"));
+    assert!(
+        !tool
+            .available(&default_ctx)
+            .await
+            .expect("default available")
+    );
 
     let project_ctx = McpContext::new(project_key.id.clone()).with_project_id(project.id.clone());
-    assert!(tool.available(&project_ctx).await.expect("project available"));
+    assert!(
+        !tool
+            .available(&project_ctx)
+            .await
+            .expect("no eligible Routes in project")
+    );
 }
 
 #[tokio::test]
 async fn agent_call_mcp_tool_project_override_on_when_global_default_off() {
     use crate::db::models::{CreateApiKey, CreateProject};
-    use crate::project_features::{
-        FeatureOverride, ImageUnderstandingOverride, WebSearchOverride,
-    };
+    use crate::project_features::{FeatureOverride, ImageUnderstandingOverride, WebSearchOverride};
     use stravia_runtime_contract::agent::AgentDefinitionId;
 
     let app = test_app().await;
@@ -1729,8 +1760,6 @@ async fn agent_call_mcp_tool_project_override_on_when_global_default_off() {
         model_id: crate::db::identity::RouteId::from("proj-override-model"),
         display_name: None,
         purpose: Some(crate::db::models::RoutePurpose::Inference),
-        image_generation_bound: false,
-        speech_generation_bound: false,
         web_search_bound: false,
         default_thinking_level: None,
         billing: None,

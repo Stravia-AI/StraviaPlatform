@@ -6,7 +6,7 @@ import PlusIcon from '@lucide/svelte/icons/plus'
 import UnlinkIcon from '@lucide/svelte/icons/unlink'
 import { toast } from 'svelte-sonner'
 
-import { admin, isResourceConflictError } from '#lib/admin-client.js'
+import { admin, invalidateRouteCatalogs, isResourceConflictError } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { effectiveModelDisplayName, logicalModelSecondaryId } from '#lib/logical-model.js'
 import type { Route, WorkerTarget, WorkerTargetRuntimeStatus } from '#lib/types/route.js'
@@ -138,7 +138,7 @@ async function executeUnbind(ref: RouteReference, fromConflictRetry = false): Pr
       model: ref.target.model,
     })
     await Promise.all([
-      queryClient.invalidateQueries({ queryKey: ['models'] }),
+      invalidateRouteCatalogs(queryClient),
       queryClient.invalidateQueries({ queryKey: ['worker', worker.id] }),
       queryClient.invalidateQueries({ queryKey: ['workers'] }),
       queryClient.invalidateQueries({ queryKey: ['worker-models', worker.id] }),

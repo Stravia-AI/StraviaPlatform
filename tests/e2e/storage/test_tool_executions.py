@@ -127,7 +127,7 @@ class ToolHandler(BaseHTTPRequestHandler):
             name = next(tool["name"] for tool in request["tools"] if tool["name"] == "StraviaGenerate")
             items = [{"role": "assistant", "content": "", "tool_calls": [{
                 "id": "fixture_generate", "name": name,
-                "arguments": json.dumps({"type": "image", "input": {"prompt": "source-owned square"}}),
+                "arguments": json.dumps({"type": "image", "model": "fixture-image", "input": {"prompt": "source-owned square"}}),
             }]}]
         self.send_json({
             "id": "fixture-infer", "model": "fixture-model", "items": items,
@@ -222,17 +222,17 @@ def test_public_tool_execution_cleanup_and_restart(
                              "first_token_timeout_ms": 200_000}],
             })
         admin(session, "PUT", "/api/v1/media-generation/config", {
-            "image": {"enabled": True, "route_id": routes["image"]["model_id"]},
-            "speech": {"enabled": False, "route_id": None},
+            "image": {"enabled": True},
+            "speech": {"enabled": False},
         })
         key = admin(session, "POST", "/api/v1/api-keys", {
-            "name": "Tool execution caller", "model_ids": [routes["text"]["id"]],
+            "name": "Tool execution caller", "model_ids": [routes["text"]["id"], routes["image"]["id"]],
             "mcp_access_enabled": True, "transparent_injection_enabled": False,
         })["key"]
         other = admin(session, "POST", "/api/v1/api-keys", {
             "name": "Other Principal", "model_ids": [], "mcp_access_enabled": True,
         })["key"]
-        first = pool.submit(call, key, "StraviaGenerate", {"type": "image", "input": {"prompt": "durable square"}})
+        first = pool.submit(call, key, "StraviaGenerate", {"type": "image", "model": "fixture-image", "input": {"prompt": "durable square"}})
         release_first = upstream.images.get(timeout=30)
 
         def inference() -> tuple[dict[str, Any], dict[str, Any]]:
@@ -252,7 +252,7 @@ def test_public_tool_execution_cleanup_and_restart(
         source_delivery, source_message = source.result(timeout=90)
         source_path = source_delivery["path"]
         # 来源任务已进入上游并交接后才提交下一项，保持上游请求顺序确定，不依赖线程调度。
-        pending = pool.submit(call, key, "StraviaGenerate", {"type": "image", "input": {"prompt": "interrupted square"}})
+        pending = pool.submit(call, key, "StraviaGenerate", {"type": "image", "model": "fixture-image", "input": {"prompt": "interrupted square"}})
         release_pending = upstream.images.get(timeout=30)
         pending_path = pending.result(timeout=90)["structuredContent"]["path"]
         assert read(key, first_path)["structuredContent"]["status"] == "running"
@@ -313,7 +313,7 @@ def test_public_tool_execution_cleanup_and_restart(
                 connection.request("POST", "/mcp", json.dumps({
                     "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
                         "name": "StraviaGenerate", "arguments": {
-                            "type": "image", "input": {"prompt": "disconnected square"},
+                            "type": "image", "model": "fixture-image", "input": {"prompt": "disconnected square"},
                         }, "_meta": {
                             "io.modelcontextprotocol/protocolVersion": "2026-07-28",
                             "io.modelcontextprotocol/clientCapabilities": {},
@@ -341,7 +341,7 @@ def test_public_tool_execution_cleanup_and_restart(
         with pytest.raises((http.client.RemoteDisconnected, ConnectionResetError)):
             disconnect.result(timeout=30)
         following = pool.submit(call, key, "StraviaGenerate", {
-            "type": "image", "input": {"prompt": "after disconnect"},
+            "type": "image", "model": "fixture-image", "input": {"prompt": "after disconnect"},
         })
         # handoff 和旧上游仍阻塞；新上游受理证明断线已释放本地执行门。
         release_following = upstream.images.get(timeout=30)
@@ -396,7 +396,7 @@ def test_public_tool_execution_cleanup_and_restart(
             connection.close()
 
         following = pool.submit(call, key, "StraviaGenerate", {
-            "type": "image", "input": {"prompt": "after marker disconnect"},
+            "type": "image", "model": "fixture-image", "input": {"prompt": "after marker disconnect"},
         })
         # 后续调用被供应商受理，证明断连已释放本地执行门；不要求上游撤销旧请求。
         release_following = upstream.images.get(timeout=30)

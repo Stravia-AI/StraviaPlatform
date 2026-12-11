@@ -7,10 +7,9 @@ use tokio::sync::RwLock;
 
 use crate::db::models::{
     ApiKeyStats, CreateProviderRecord, DEFAULT_FIRST_TOKEN_TIMEOUT_MS, DEFAULT_TARGET_COOLDOWN_MS,
-    ProjectStats,
-    DEFAULT_TARGET_PRIORITY, DEFAULT_TARGET_RETRY_BUDGET, ModelStats, OAuthCredential, Provider,
-    ProviderCredentialVersion, ProviderStats, PutRoute, RouteConfig, StatsOverview, StatsSeries,
-    TargetConfig, UpdateProvider, UpsertOAuthCredential, WorkerStats,
+    DEFAULT_TARGET_PRIORITY, DEFAULT_TARGET_RETRY_BUDGET, ModelStats, OAuthCredential,
+    ProjectStats, Provider, ProviderCredentialVersion, ProviderStats, PutRoute, RouteConfig,
+    StatsOverview, StatsSeries, TargetConfig, UpdateProvider, UpsertOAuthCredential, WorkerStats,
 };
 use crate::plugin::PluginStore;
 use crate::pricing::{CostBasis, CustomCurrency};
@@ -414,7 +413,10 @@ impl super::traits::ProjectStore for MemoryStorage {
         Ok(projects)
     }
 
-    async fn get(&self, id: &str) -> anyhow::Result<Option<crate::db::models::ProjectWithBindings>> {
+    async fn get(
+        &self,
+        id: &str,
+    ) -> anyhow::Result<Option<crate::db::models::ProjectWithBindings>> {
         let spend = self
             .project_spends
             .read()
@@ -455,7 +457,8 @@ impl super::traits::ProjectStore for MemoryStorage {
         input: crate::db::models::CreateProject,
     ) -> anyhow::Result<crate::db::models::ProjectWithBindings> {
         let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
-        let spend_limit_nanos = crate::storage::money::parse_spend_limit(input.spend_limit.as_deref())?;
+        let spend_limit_nanos =
+            crate::storage::money::parse_spend_limit(input.spend_limit.as_deref())?;
         let (allow_all_models, model_ids) =
             crate::storage::resolve_create_model_scope(input.allow_all_models, &input.model_ids)?;
         let project = crate::db::models::ProjectWithBindings {
@@ -543,7 +546,10 @@ impl super::traits::ProjectStore for MemoryStorage {
     }
 
     async fn delete(&self, id: &str) -> anyhow::Result<()> {
-        self.projects.write().await.retain(|project| project.id != id);
+        self.projects
+            .write()
+            .await
+            .retain(|project| project.id != id);
         Ok(())
     }
 
@@ -1275,8 +1281,6 @@ impl RouteStore for MemoryStorage {
             route.model_id = input.model_id;
             route.display_name = input.display_name;
             route.purpose = input.purpose;
-            route.image_generation_bound = false;
-            route.speech_generation_bound = false;
             route.balance = input.selection_strategy;
             route.is_enabled = input.is_enabled;
             route.default_thinking_level = input
@@ -1360,8 +1364,6 @@ impl RouteStore for MemoryStorage {
             model_id: input.model_id,
             display_name: input.display_name,
             purpose: input.purpose,
-            image_generation_bound: false,
-            speech_generation_bound: false,
             web_search_bound: false,
             balance: input.selection_strategy,
             is_enabled: input.is_enabled,

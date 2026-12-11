@@ -626,14 +626,22 @@ async fn configure_image_generation(gateway: &Gateway, route_id: &str) -> anyhow
     let view = gateway
         .admin()
         .update_media_generation_config(MediaGenerationConfig {
-            image: ImageGenerationConfig {
-                enabled: true,
-                route_id: Some(route_id.into()),
-            },
+            image: ImageGenerationConfig { enabled: true },
             speech: Default::default(),
         })
         .await?;
     anyhow::ensure!(view.validation.image.valid, "image Route must be valid");
+    anyhow::ensure!(
+        gateway
+            .admin()
+            .list_eligible_media_generation_routes(
+                stravia_core::media_generation::MediaGenerationKind::Image
+            )
+            .await?
+            .iter()
+            .any(|candidate| candidate.id == route_id),
+        "selected image Route must be eligible"
+    );
     Ok(())
 }
 
@@ -763,7 +771,12 @@ async fn mark_base_as_previous_builtin(directory: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn call_generate(client: &McpClient, input: Value) -> rmcp::model::CallToolResult {
+async fn call_generate(
+    client: &McpClient,
+    model: &str,
+    mut input: Value,
+) -> rmcp::model::CallToolResult {
+    input["model"] = json!(model);
     client
         .call_tool(
             CallToolRequestParams::new("StraviaGenerate")
@@ -1576,6 +1589,7 @@ async fn image_route_filters_reference_inputs_before_priority_and_failover() -> 
         .await;
     let generated = call_generate(
         &client,
+                &route.model_id,
         json!({"type":"image","input":{"prompt":"generate without a reference","reference_images":[]}}),
     )
     .await;
@@ -1600,6 +1614,7 @@ async fn image_route_filters_reference_inputs_before_priority_and_failover() -> 
         .await;
     let fallback = call_generate(
         &client,
+        &route.model_id,
         json!({"type":"image","input":{"prompt":"generate through the fallback"}}),
     )
     .await;
@@ -1615,6 +1630,7 @@ async fn image_route_filters_reference_inputs_before_priority_and_failover() -> 
         .await;
     let edited = call_generate(
         &client,
+                &route.model_id,
         json!({"type":"image","input":{"prompt":"edit the reference","reference_images":[reference]}}),
     )
     .await;
@@ -1639,6 +1655,7 @@ async fn image_route_filters_reference_inputs_before_priority_and_failover() -> 
     configure_image_generation(&harness.gateway, &text_only_route.model_id).await?;
     let rejected = call_generate(
         &client,
+        &text_only_route.model_id,
         json!({"type":"image","input":{"prompt":"cannot edit","reference_images":[reference]}}),
     )
     .await;
@@ -1669,6 +1686,7 @@ async fn image_route_filters_reference_inputs_before_priority_and_failover() -> 
     configure_image_generation(&harness.gateway, &route.model_id).await?;
     let drifted = call_generate(
         &client,
+                &route.model_id,
         json!({"type":"image","input":{"prompt":"cannot edit after input drift","reference_images":[reference]}}),
     )
     .await;
@@ -1739,6 +1757,7 @@ async fn minimax_profiles_generate_and_edit_owned_images_through_base() -> anyho
             .await;
         let generated = call_generate(
             &client,
+            &route.model_id,
             json!({
                 "type":"image",
                 "input":{"prompt":"a controlled image","aspect_ratio":"16:9","resolution":"4K"}
@@ -1782,6 +1801,7 @@ async fn minimax_profiles_generate_and_edit_owned_images_through_base() -> anyho
                 .await;
             let second = call_generate(
                 &client,
+                &route.model_id,
                 json!({"type":"image","input":{"prompt":"second image"}}),
             )
             .await;
@@ -1797,7 +1817,8 @@ async fn minimax_profiles_generate_and_edit_owned_images_through_base() -> anyho
                     response(PNG_BASE64),
                 )
                 .await;
-            let edited = call_generate(&client, json!({
+            let edited = call_generate(&client,
+                &route.model_id, json!({
                 "type":"image",
                 "input":{"prompt":"edit both images","reference_images":[first_reference.as_ref().unwrap(),second_reference],"aspect_ratio":"16:9","resolution":"4K"}
             })).await;
@@ -2176,6 +2197,7 @@ async fn volcengine_profiles_discover_generate_and_edit_owned_images_through_bas
             .await;
         let generated = call_generate(
             &client,
+                &route.model_id,
             json!({
                 "type": "image",
                 "input": {"prompt": "a controlled volc image", "aspect_ratio": "16:9", "resolution": "4K"}
@@ -2215,6 +2237,7 @@ async fn volcengine_profiles_discover_generate_and_edit_owned_images_through_bas
                 .await;
             let second = call_generate(
                 &client,
+                &route.model_id,
                 json!({"type": "image", "input": {"prompt": "second volc image"}}),
             )
             .await;
@@ -2230,6 +2253,7 @@ async fn volcengine_profiles_discover_generate_and_edit_owned_images_through_bas
                 .await;
             let edited = call_generate(
                 &client,
+                &route.model_id,
                 json!({
                     "type": "image",
                     "input": {
@@ -2560,6 +2584,7 @@ async fn alibaba_profiles_discover_generate_and_edit_owned_images_through_base()
 
         let generated = call_generate(
             &client,
+            &route.model_id,
             json!({
                 "type": "image",
                 "input": {
@@ -2614,6 +2639,7 @@ async fn alibaba_profiles_discover_generate_and_edit_owned_images_through_base()
                 .await;
             let second = call_generate(
                 &client,
+                &route.model_id,
                 json!({"type": "image", "input": {"prompt": "second alibaba image"}}),
             )
             .await;
@@ -2646,6 +2672,7 @@ async fn alibaba_profiles_discover_generate_and_edit_owned_images_through_base()
                 .await;
             let edited = call_generate(
                 &client,
+                &route.model_id,
                 json!({
                     "type": "image",
                     "input": {
@@ -2762,20 +2789,24 @@ async fn pure_image_vendor_stores_real_owned_png_and_cannot_chat() -> anyhow::Re
         stravia_core::db::models::RoutePurpose::ImageGeneration,
     )
     .await?;
+    harness
+        .gateway
+        .admin()
+        .update_media_generation_config(MediaGenerationConfig {
+            image: ImageGenerationConfig { enabled: true },
+            speech: Default::default(),
+        })
+        .await?;
     assert!(
         harness
             .gateway
             .admin()
-            .update_media_generation_config(MediaGenerationConfig {
-                image: ImageGenerationConfig {
-                    enabled: true,
-                    route_id: Some(mixed_route.model_id.into()),
-                },
-                speech: Default::default(),
-            })
-            .await
-            .is_err(),
-        "one incompatible enabled Target must reject the whole media Route"
+            .list_eligible_media_generation_routes(
+                stravia_core::media_generation::MediaGenerationKind::Image
+            )
+            .await?
+            .iter()
+            .all(|candidate| candidate.id != mixed_route.model_id.as_str())
     );
 
     configure_image_generation(&harness.gateway, &route.model_id).await?;
@@ -2794,6 +2825,7 @@ async fn pure_image_vendor_stores_real_owned_png_and_cannot_chat() -> anyhow::Re
 
     let generated = call_generate(
         &client,
+        &route.model_id,
         json!({
             "type":"image",
             "input":{"prompt":"a controlled one pixel image","aspect_ratio":"1:1","resolution":"1K"}
@@ -2833,6 +2865,7 @@ async fn pure_image_vendor_stores_real_owned_png_and_cannot_chat() -> anyhow::Re
     let calls_before_foreign_reference = upstream.call_count("/image").await;
     let foreign = call_generate(
         &other_client,
+        &route.model_id,
         json!({
             "type":"image",
             "input":{"prompt":"attempt a foreign edit","reference_images":[reference]}
@@ -3228,6 +3261,7 @@ async fn mixed_capability_channel_keeps_image_only_models_out_of_chat() -> anyho
     let client = harness.connect().await;
     let generated = call_generate(
         &client,
+        &image_route.model_id,
         json!({"type":"image","input":{"prompt":"mixed-channel image remains available"}}),
     )
     .await;
@@ -3300,6 +3334,7 @@ async fn mixed_capability_channel_keeps_image_only_models_out_of_chat() -> anyho
             .await?;
         let rejected = call_generate(
             &client,
+            &image_route.model_id,
             json!({"type":"image","input":{"prompt":"must not incur a paid call"}}),
         )
         .await;
@@ -3320,9 +3355,11 @@ async fn mixed_capability_channel_keeps_image_only_models_out_of_chat() -> anyho
         .await;
     let pending = {
         let client = harness.connect().await;
+        let image_model = image_route.model_id.clone();
         tokio::spawn(async move {
             call_generate(
                 &client,
+                &image_model,
                 json!({"type":"image","input":{"prompt":"retain this paid image"}}),
             )
             .await
@@ -3446,9 +3483,11 @@ async fn compatible_update_keeps_search_and_image_retries_on_the_pinned_componen
     };
     let image_task = {
         let client = harness.connect().await;
+        let image_model = image_route.model_id.clone();
         tokio::spawn(async move {
             call_generate(
                 &client,
+                &image_model,
                 json!({"type":"image","input":{"prompt":"compatible retry image"}}),
             )
             .await
@@ -3589,9 +3628,11 @@ async fn compatible_update_keeps_search_and_image_failover_on_the_supplier_compo
     };
     let image_task = {
         let client = harness.connect().await;
+        let image_model = image_route.model_id.clone();
         tokio::spawn(async move {
             call_generate(
                 &client,
+                &image_model,
                 json!({"type":"image","input":{"prompt":"compatible failover image"}}),
             )
             .await
@@ -3724,9 +3765,11 @@ async fn incompatible_update_cancels_search_and_image_retry_backoff_without_repl
     };
     let image_task = {
         let client = harness.connect().await;
+        let image_model = image_route.model_id.clone();
         tokio::spawn(async move {
             call_generate(
                 &client,
+                &image_model,
                 json!({"type":"image","input":{"prompt":"cancelled retry image"}}),
             )
             .await
@@ -4001,9 +4044,11 @@ async fn incompatible_update_cancels_late_inference_search_and_image_without_har
     };
     let image_task = {
         let client = harness.connect().await;
+        let image_model = image_route.model_id.clone();
         tokio::spawn(async move {
             call_generate(
                 &client,
+                &image_model,
                 json!({"type":"image","input":{"prompt":"late incompatible image"}}),
             )
             .await
@@ -4266,6 +4311,7 @@ async fn newer_builtin_removes_bound_search_and_media_without_confirmation_or_re
     let first_client = connect_mcp(&first_endpoint, &key.token).await;
     let prior_image = call_generate(
         &first_client,
+        &image_route.model_id,
         json!({"type":"image","input":{"prompt":"bound before bundled update"}}),
     )
     .await;
@@ -4316,14 +4362,11 @@ async fn newer_builtin_removes_bound_search_and_media_without_confirmation_or_re
             if id.as_str() == search_route.model_id.as_str()
     ));
     let media_config = restarted.admin().get_media_generation_config().await?;
-    assert_eq!(
-        media_config.config.image.route_id.as_deref(),
-        Some(image_route.model_id.as_str())
-    );
+    assert!(media_config.config.image.enabled);
     assert!(!media_config.validation.image.valid);
     assert_eq!(
         media_config.validation.image.code,
-        Some("media_generation_target_incompatible")
+        Some("media_generation_no_eligible_routes")
     );
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -4358,6 +4401,7 @@ async fn newer_builtin_removes_bound_search_and_media_without_confirmation_or_re
     let restarted_client = connect_mcp(&restarted_endpoint, &key.token).await;
     let rejected_image = call_generate(
         &restarted_client,
+        &image_route.model_id,
         json!({"type":"image","input":{"prompt":"removed builtin image capability"}}),
     )
     .await;
@@ -5043,6 +5087,7 @@ async fn manually_installed_codex_component_reuses_one_connection_for_search_and
     let client = harness.connect().await;
     let generated = call_generate(
         &client,
+        &image_route.model_id,
         json!({"type":"image","input":{"prompt":"Codex hosted image"}}),
     )
     .await;
@@ -5076,6 +5121,7 @@ async fn manually_installed_codex_component_reuses_one_connection_for_search_and
         .await;
     let edited = call_generate(
         &client,
+        &image_route.model_id,
         json!({
             "type":"image",
             "input":{"prompt":"Edit the owned Codex image","reference_images":[reference]}

@@ -116,7 +116,6 @@ describe('Connect clients', () => {
     const route = {
       id: 'route',
       purpose: 'inference',
-      image_generation_bound: false,
       web_search_bound: false,
       model_id: 'shared-model',
       display_name: 'Shared Model',

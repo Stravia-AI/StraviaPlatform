@@ -8,7 +8,6 @@ const model: Route = {
   display_name: 'My model',
   balance: 'traffic_equalization',
   purpose: 'inference',
-  image_generation_bound: false,
   web_search_bound: false,
   target_provider: 'provider-one',
   target_model: 'upstream-exact',

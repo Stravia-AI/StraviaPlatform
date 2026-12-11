@@ -266,8 +266,6 @@ pub struct RouteConfig {
     /// `None` identifies a historical Route awaiting explicit reconfiguration.
     pub purpose: Option<RoutePurpose>,
     /// Read-only management projection; never persisted with the Route.
-    pub image_generation_bound: bool,
-    pub speech_generation_bound: bool,
     pub web_search_bound: bool,
     /// 客户端未表达任何推理意图时应用的 Canonical Thinking Level；
     /// `None` 表示不加控制，由上游模型自行决定。
@@ -336,8 +334,6 @@ pub struct RouteView<'a> {
     pub model_id: &'a str,
     pub display_name: Option<&'a str>,
     pub purpose: Option<RoutePurpose>,
-    pub image_generation_bound: bool,
-    pub speech_generation_bound: bool,
     pub web_search_bound: bool,
     pub default_thinking_level: Option<&'a str>,
     pub billing: Option<&'a crate::pricing::BillingConfig>,
@@ -369,8 +365,6 @@ impl<'a> From<&'a RouteConfig> for RouteView<'a> {
             model_id: &route.model_id,
             display_name: route.display_name.as_deref(),
             purpose: route.purpose,
-            image_generation_bound: route.image_generation_bound,
-            speech_generation_bound: route.speech_generation_bound,
             web_search_bound: route.web_search_bound,
             default_thinking_level: route.default_thinking_level.as_deref(),
             billing: route.billing.as_ref(),

@@ -43,7 +43,6 @@ function routeWithTargets(): Route {
   return {
     id: 'route-id',
     purpose: 'inference',
-    image_generation_bound: false,
     web_search_bound: false,
     model_id: 'route',
     display_name: null,

@@ -47,7 +47,6 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
       display_name: 'Retained route',
       balance: 'traffic_equalization',
       purpose: 'inference',
-      image_generation_bound: false,
       web_search_bound: false,
       is_enabled: true,
       supported_thinking_levels: [],
@@ -181,7 +180,6 @@ test('historical model alias can repair its purpose without replacing its destin
     display_name: 'Historical alias',
     balance: 'traffic_equalization',
     purpose: null,
-    image_generation_bound: false,
     web_search_bound: false,
     is_enabled: true,
     supported_thinking_levels: [],
@@ -235,7 +233,6 @@ test('historical model alias can repair its purpose without replacing its destin
 })
 
 for (const [purpose, next, settings, linkLabel, blockerKind] of [
-  ['image_generation', 'Inference', 'media-generation', 'Open media generation', 'media_generation'],
   ['web_search', 'Image Generation', 'web-search', 'Open web search settings', 'web_search'],
 ] as const) {
   test(`${purpose}-bound route switching exposes a rebind link and conflict dialog without losing its draft`, async ({
@@ -246,7 +243,6 @@ for (const [purpose, next, settings, linkLabel, blockerKind] of [
       model_id: 'bound-route',
       balance: 'traffic_equalization',
       purpose,
-      image_generation_bound: purpose === 'image_generation',
       web_search_bound: purpose === 'web_search',
       is_enabled: true,
       supported_thinking_levels: [],
@@ -259,15 +255,7 @@ for (const [purpose, next, settings, linkLabel, blockerKind] of [
           json: {
             code: 'resource_in_use',
             error: 'Route is still in use',
-            params: {
-              blockers: [
-                {
-                  kind: blockerKind,
-                  id: purpose,
-                  label: purpose === 'image_generation' ? 'Media Generation' : 'Web Search',
-                },
-              ],
-            },
+            params: { blockers: [{ kind: blockerKind, id: purpose, label: 'Web Search' }] },
           },
         })
         return
@@ -293,6 +281,35 @@ for (const [purpose, next, settings, linkLabel, blockerKind] of [
     await conflictDialog.getByRole('button', { name: 'Close', exact: true }).click()
     await expect(page.locator('#route-display-name')).toHaveValue('Unsaved switch')
     await expect(selector).toHaveText(next)
+  })
+}
+
+for (const purpose of ['image_generation', 'audio_speech'] as const) {
+  test(`${purpose} models can change purpose without a media generation binding`, async ({ page }) => {
+    const saved = {
+      id: 'media-route',
+      model_id: 'media-route',
+      balance: 'traffic_equalization',
+      purpose,
+      web_search_bound: false,
+      is_enabled: true,
+      supported_thinking_levels: [],
+      targets: [],
+    }
+    let submitted: Record<string, unknown> | undefined
+    await page.route('**/api/v1/models/media-route', (route) => {
+      if (route.request().method() === 'PUT') submitted = route.request().postDataJSON()
+      return route.fulfill({ json: { data: { ...saved, ...submitted } } })
+    })
+    await page.route('**/api/v1/models/media-route/target-statuses', (route) => route.fulfill({ json: { data: [] } }))
+    await page.goto('/models/media-route')
+    const selector = page.getByRole('combobox', { name: 'Purpose', exact: true })
+    await selector.click()
+    await page.getByRole('option', { name: 'Inference', exact: true }).click()
+    await page.getByRole('button', { name: 'Save model', exact: true }).click()
+    await expect.poll(() => submitted?.purpose).toBe('inference')
+    await expect(selector).toHaveText('Inference')
+    await expect(page.locator('[data-slot="resource-conflict-dialog"]')).toHaveCount(0)
   })
 }
 
@@ -661,7 +678,6 @@ test('Models table fits the desktop content width without horizontal scrolling',
           display_name: modelId === 'gpt-5.6-sol' ? 'GPT 5.6 Sol' : null,
           balance: 'weighted',
           purpose: 'inference',
-          image_generation_bound: false,
           web_search_bound: false,
           is_enabled: true,
           targets: [
@@ -757,7 +773,6 @@ for (const { width, locale } of [
               model_id: 'writing-client',
               display_name: 'Writing assistant',
               purpose: 'inference',
-              image_generation_bound: false,
               web_search_bound: false,
               balance: 'traffic_equalization',
               is_enabled: true,
@@ -771,7 +786,6 @@ for (const { width, locale } of [
               model_id: 'art-client',
               display_name: 'Art studio',
               purpose: 'image_generation',
-              image_generation_bound: false,
               web_search_bound: false,
               balance: 'traffic_equalization',
               is_enabled: false,
@@ -859,7 +873,6 @@ test('Model destinations summarize the preferred layer across any number of laye
     display_name: null,
     balance: 'traffic_equalization',
     purpose: 'inference',
-    image_generation_bound: false,
     web_search_bound: false,
     is_enabled: true,
     targets,
@@ -943,7 +956,6 @@ test('Mobile model links preserve new-tab navigation and keep row actions indepe
             display_name: 'Mobile model',
             balance: 'traffic_equalization',
             purpose: 'inference',
-            image_generation_bound: false,
             web_search_bound: false,
             is_enabled: true,
             targets: [],
@@ -990,7 +1002,6 @@ test('Model Route curl always includes the selected API Key', async ({ page }) =
             display_name: 'GPT 5.4',
             balance: 'priority',
             purpose: 'inference',
-            image_generation_bound: false,
             web_search_bound: false,
             target_provider: 'provider',
             target_model: 'gpt-5.4',
@@ -1042,7 +1053,6 @@ test('Model Route editor omits API Key and payload toggles', async ({ page }) =>
     display_name: 'Team GPT',
     balance: 'priority',
     purpose: 'inference',
-    image_generation_bound: false,
     web_search_bound: false,
     target_provider: 'provider',
     target_model: 'gpt-5.4',
@@ -1165,7 +1175,6 @@ test('Model Route editor derives thinking levels and identifies blocking destina
     target_model: 'wide-model',
     is_enabled: true,
     purpose: 'inference',
-    image_generation_bound: false,
     web_search_bound: false,
     created_at: '2026-08-17T00:00:00Z',
     supported_thinking_levels: ['off', 'low', 'high', 'xhigh'],
@@ -1258,7 +1267,6 @@ test('Model Route editor derives thinking levels and identifies blocking destina
           display_name: null,
           balance: 'priority',
           purpose: 'inference',
-          image_generation_bound: false,
           web_search_bound: false,
           target_provider: 'provider',
           target_model: 'wide-model',
@@ -1780,7 +1788,6 @@ test('Destination status reflects runtime state without overwriting the editor d
     target_model: 'upstream-model',
     is_enabled: true,
     purpose: 'inference',
-    image_generation_bound: false,
     web_search_bound: false,
     created_at: '2026-08-17T00:00:00Z',
     supported_thinking_levels: [],
@@ -2050,7 +2057,6 @@ test('Model editor keeps lanes, disabled area and footer on the form column at e
     display_name: 'Wide route',
     balance: 'traffic_equalization',
     purpose: 'inference',
-    image_generation_bound: false,
     web_search_bound: false,
     is_enabled: true,
     supported_thinking_levels: [],
@@ -2138,7 +2144,6 @@ async function mockScrollRoute(page: Page): Promise<void> {
     display_name: 'Scroll route',
     balance: 'traffic_equalization',
     purpose: 'inference',
-    image_generation_bound: false,
     web_search_bound: false,
     is_enabled: true,
     supported_thinking_levels: [],
@@ -2322,7 +2327,6 @@ test('Destination provider options filter by route purpose and keep readable nam
     display_name: 'Mismatched route',
     balance: 'traffic_equalization',
     purpose: 'inference',
-    image_generation_bound: false,
     web_search_bound: false,
     is_enabled: true,
     supported_thinking_levels: [],
@@ -2460,7 +2464,6 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
       display_name: 'Unconfigured route',
       balance: 'traffic_equalization',
       purpose: null,
-      image_generation_bound: false,
       web_search_bound: false,
       is_enabled: true,
       supported_thinking_levels: [],
@@ -2604,7 +2607,6 @@ test('Model editor pools same-model accounts, deduplicates strategy labels, and 
     display_name: 'Pooled Neon',
     balance: 'traffic_equalization',
     purpose: 'inference',
-    image_generation_bound: false,
     web_search_bound: false,
     is_enabled: true,
     supported_thinking_levels: ['medium'],
@@ -2765,7 +2767,6 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
       display_name: 'Shared Account Route',
       balance: 'traffic_equalization',
       purpose: 'inference',
-      image_generation_bound: false,
       web_search_bound: false,
       is_enabled: true,
       supported_thinking_levels: [],
@@ -2850,7 +2851,6 @@ test('Model editor separates same model across different provider types into ind
     display_name: 'Cross Type Route',
     balance: 'traffic_equalization',
     purpose: 'inference',
-    image_generation_bound: false,
     web_search_bound: false,
     is_enabled: true,
     supported_thinking_levels: ['medium'],
@@ -2970,7 +2970,6 @@ test('Batch add sheet filters strictly to same provider type accounts that have 
     display_name: 'Batch Filter Route',
     balance: 'traffic_equalization',
     purpose: 'inference',
-    image_generation_bound: false,
     web_search_bound: false,
     is_enabled: true,
     supported_thinking_levels: [],
@@ -3069,7 +3068,6 @@ test('Single-account target renders as flat row and upgrades to pooled group whe
     display_name: 'Flat to Pooled Route',
     balance: 'traffic_equalization',
     purpose: 'inference',
-    image_generation_bound: false,
     web_search_bound: false,
     is_enabled: true,
     supported_thinking_levels: [],

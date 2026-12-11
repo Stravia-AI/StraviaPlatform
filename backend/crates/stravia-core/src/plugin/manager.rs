@@ -1852,16 +1852,6 @@ async fn binding_impacts(
                 .insert(Capability::Search);
         }
     }
-    if let Some(id) = crate::media_generation::config::load(gw)
-        .await?
-        .image
-        .route_id
-    {
-        bound_capabilities
-            .entry(id)
-            .or_default()
-            .insert(Capability::MediaImage);
-    }
     let providers: HashMap<_, _> = providers
         .iter()
         .map(|provider| (provider.id.as_str(), provider))
@@ -1896,6 +1886,9 @@ async fn binding_impacts(
                 .get(route.model_id.as_str())
                 .cloned()
                 .unwrap_or_default();
+            if route.purpose == Some(crate::db::models::RoutePurpose::ImageGeneration) {
+                required.insert(Capability::MediaImage);
+            }
             if required.is_empty()
                 || previous_channel
                     .is_some_and(|channel| channel.capabilities.contains(&Capability::Infer))

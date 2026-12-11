@@ -157,16 +157,38 @@ impl<'a> Security<'a> {
         credential: &ClientCredential,
     ) -> Result<VisibleModels, GatewayError> {
         let (auth, key, project) = self.authenticated_key(credential).await?;
+        Self::visible_models_for_key(auth, &key, &project).await
+    }
+
+    /// Resolves the principal's Route scope once for a dynamically generated tool catalog.
+    pub(crate) async fn visible_models_for_principal(
+        &self,
+        principal: &stravia_runtime_contract::Principal,
+    ) -> Result<VisibleModels, GatewayError> {
+        let (key, project) = self.principal_key_and_project(principal).await?;
+        validate_project_state(&project)?;
+        validate_key_state(&key)?;
+        let auth = self.auth.ok_or_else(|| {
+            GatewayError::internal(anyhow::anyhow!("API key authentication is unavailable"))
+        })?;
+        Self::visible_models_for_key(auth, &key, &project).await
+    }
+
+    async fn visible_models_for_key(
+        auth: &dyn AuthAccessStore,
+        key: &ApiKeyAccessRecord,
+        project: &ProjectAccessRecord,
+    ) -> Result<VisibleModels, GatewayError> {
         if project.allow_all_models {
             return Ok(VisibleModels::All);
         }
-        let bound_route_ids = auth
-            .list_bound_model_ids(&key.id)
-            .await
-            .map_err(auth_storage_error)?
-            .into_iter()
-            .collect();
-        Ok(VisibleModels::Restricted(bound_route_ids))
+        Ok(VisibleModels::Restricted(
+            auth.list_bound_model_ids(&key.id)
+                .await
+                .map_err(auth_storage_error)?
+                .into_iter()
+                .collect(),
+        ))
     }
 
     /// 一次 Key 查询同时给出模型可见范围与透明注入授权，供客户端模型目录使用。
@@ -175,17 +197,7 @@ impl<'a> Security<'a> {
         credential: &ClientCredential,
     ) -> Result<ModelCatalogAccess, GatewayError> {
         let (auth, key, project) = self.authenticated_key(credential).await?;
-        let visible_models = if project.allow_all_models {
-            VisibleModels::All
-        } else {
-            VisibleModels::Restricted(
-                auth.list_bound_model_ids(&key.id)
-                    .await
-                    .map_err(auth_storage_error)?
-                    .into_iter()
-                    .collect(),
-            )
-        };
+        let visible_models = Self::visible_models_for_key(auth, &key, &project).await?;
         Ok(ModelCatalogAccess {
             visible_models,
             injections: EffectiveInjections {
@@ -197,7 +209,14 @@ impl<'a> Security<'a> {
     async fn authenticated_key(
         &self,
         credential: &ClientCredential,
-    ) -> Result<(&'a dyn AuthAccessStore, ApiKeyAccessRecord, ProjectAccessRecord), GatewayError> {
+    ) -> Result<
+        (
+            &'a dyn AuthAccessStore,
+            ApiKeyAccessRecord,
+            ProjectAccessRecord,
+        ),
+        GatewayError,
+    > {
         let raw_key = credential.secret().ok_or(GatewayError::Unauthorized {
             reason: AuthFailure::Missing,
         })?;
@@ -515,14 +534,16 @@ mod tests {
     impl TestStore {
         fn valid() -> Self {
             Self {
-                key: Some(ApiKeyAccessRecord { id: "key-id".into(),
-                name: "Test key".into(),
-                project_id: crate::db::models::DEFAULT_PROJECT_ID.into(),
-                is_enabled: true,
-                expires_at: None,
-                rpm_limit: None,
-                spend_limit_nanos: None,
-                transparent_injection_enabled: true,  }),
+                key: Some(ApiKeyAccessRecord {
+                    id: "key-id".into(),
+                    name: "Test key".into(),
+                    project_id: crate::db::models::DEFAULT_PROJECT_ID.into(),
+                    is_enabled: true,
+                    expires_at: None,
+                    rpm_limit: None,
+                    spend_limit_nanos: None,
+                    transparent_injection_enabled: true,
+                }),
                 project: Some(crate::storage::traits::ProjectAccessRecord {
                     id: crate::db::models::DEFAULT_PROJECT_ID.into(),
                     name: "Default".into(),
@@ -593,8 +614,6 @@ mod tests {
     fn protected_model() -> RouteConfig {
         RouteConfig {
             purpose: Some(crate::db::models::RoutePurpose::Inference),
-            image_generation_bound: false,
-            speech_generation_bound: false,
             web_search_bound: false,
             id: "protected-model-id".into(),
             model_id: "protected-model".into(),
@@ -641,7 +660,11 @@ mod tests {
         );
 
         let mut allow_all = TestStore::valid();
-        allow_all.project.as_mut().expect("test project").allow_all_models = true;
+        allow_all
+            .project
+            .as_mut()
+            .expect("test project")
+            .allow_all_models = true;
         allow_all.visible_model_ids.clear();
         assert_eq!(
             Security::new(Some(&allow_all))

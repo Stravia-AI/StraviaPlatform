@@ -235,9 +235,10 @@ pub enum HookAction {
     PatchResponse(ResponsePatch),
     PatchToolResult(ToolResultPatch),
     ExposeTool(ToolId),
+    /// Principal-authorized generation Route IDs, resolved once by the request hook.
     ExposeGenerate {
-        image: bool,
-        speech: bool,
+        image: Vec<String>,
+        speech: Vec<String>,
     },
     ExposeRead {
         scope: super::tool::ReadExposureScope,

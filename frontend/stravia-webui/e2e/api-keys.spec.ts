@@ -49,10 +49,10 @@ test('API Key editor preserves disabled transparent injection selections', async
     await route.fulfill({
       json: {
         data: {
-          config: { image: { enabled: false, route_id: null }, speech: { enabled: false, route_id: null } },
+          config: { image: { enabled: false }, speech: { enabled: false } },
           validation: {
-            image: { valid: false, code: 'media_generation_route_missing', message: null },
-            speech: { valid: false, code: 'media_generation_route_missing', message: null },
+            image: { valid: false, code: 'media_generation_no_eligible_routes', message: null },
+            speech: { valid: false, code: 'media_generation_no_eligible_routes', message: null },
           },
         },
       },
@@ -182,10 +182,10 @@ test('API Key editor saves injection selections in canonical order', async ({ pa
     await route.fulfill({
       json: {
         data: {
-          config: { image: { enabled: true, route_id: 'image' }, speech: { enabled: false, route_id: null } },
+          config: { image: { enabled: true }, speech: { enabled: false } },
           validation: {
             image: { valid: true, code: null, message: null },
-            speech: { valid: false, code: 'media_generation_route_missing', message: null },
+            speech: { valid: false, code: 'media_generation_no_eligible_routes', message: null },
           },
         },
       },
@@ -611,10 +611,10 @@ async function mockLayoutKey(page: Page, update?: (route: Route) => Promise<void
     route.fulfill({
       json: {
         data: {
-          config: { image: { enabled: false, route_id: null }, speech: { enabled: false, route_id: null } },
+          config: { image: { enabled: false }, speech: { enabled: false } },
           validation: {
-            image: { valid: false, code: 'media_generation_route_missing', message: null },
-            speech: { valid: false, code: 'media_generation_route_missing', message: null },
+            image: { valid: false, code: 'media_generation_no_eligible_routes', message: null },
+            speech: { valid: false, code: 'media_generation_no_eligible_routes', message: null },
           },
         },
       },

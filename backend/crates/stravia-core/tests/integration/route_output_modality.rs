@@ -141,7 +141,7 @@ async fn assert_reference(storage: &dyn Storage) -> anyhow::Result<()> {
     )?;
     assert_eq!(
         reference,
-        json!({"enabled": false, "image": {"route_id": "disabled-route"}})
+        json!({"image": {"enabled": false}, "speech": {"enabled": false}})
     );
     Ok(())
 }

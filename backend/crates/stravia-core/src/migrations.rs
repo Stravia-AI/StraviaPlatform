@@ -125,7 +125,7 @@ async fn ensure_sqlite_foreign_keys(
 
 /// 已审查外键策略的 SQLite 迁移版本上界；新增迁移必须审查后推进该常量，
 /// 若涉及重建被外键引用的父表，须同时登记到 `SQLITE_FK_REBUILD_VERSIONS`。
-const SQLITE_FK_POLICY_AUDITED_THROUGH: i64 = 85;
+const SQLITE_FK_POLICY_AUDITED_THROUGH: i64 = 86;
 /// 需要关闭外键约束并在迁移前后做全库 `PRAGMA foreign_key_check` 审计的重构/重建迁移。
 const SQLITE_FK_REBUILD_VERSIONS: &[i64] = &[2, 7, 8, 12, 24, 32, 33, 37, 38, 40, 72];
 
@@ -151,6 +151,7 @@ fn sqlite_migration_keeps_foreign_keys(migration: &sqlx::migrate::Migration) -> 
     // 83 仅给观测表追加可空非外键列 project_id / project_name、更新 project_spend 触发器并重建统计源视图与更新触发器，不重建父表；
     // 84 完成存量 API Key 聚类迁移至 projects/project_models、删除无入站外键子表 api_key_models 及 api_keys 废弃非外键列并重建布尔触发器，不重建父表；
     // 85 仅新增上游模型额度暂停子表（复合外键引用 provider_models），不修改既有父表；
+    // 86 仅转换 settings 与 projects 中的媒体生成 JSON，不修改表结构或外键；
     // 其余已审查的非重建迁移不删除或重建父表，始终保持外键约束开启。
     // 新迁移须审查后推进 SQLITE_FK_POLICY_AUDITED_THROUGH；未知 SQL 不凭版本号继承已审核 SQL 的检查策略。
     if migration.version < 1
@@ -917,6 +918,128 @@ mod tests {
         migrate::{Migration, MigrationType, Migrator},
         sqlite::SqlitePoolOptions,
     };
+
+    macro_rules! generation_config_upgrade_fixture {
+        ($name:ident, $pool:ty, $migrate:ident, $project_update:expr, $project_select:expr) => {
+            async fn $name(pool: &$pool, old: serde_json::Value, image: bool, speech: bool) {
+                sqlx::query("INSERT INTO settings(name,value) VALUES ('media_generation_config',$1) ON CONFLICT(name) DO UPDATE SET value=excluded.value")
+                    .bind(old.to_string()).execute(pool).await.unwrap();
+                let overrides = serde_json::json!({
+                    "media_generation": {
+                        "image": {"mode":"override","config":{"enabled":false,"route_id":"deleted-image","model_ids":["gone"]}},
+                        "speech": {"mode":"override","config":{"enabled":true,"route_id":"deleted-speech"}}
+                    },
+                    "history_recall":{"mode":"override","config":{"enabled":true}},
+                    "future_feature":{"kept":42}
+                });
+                sqlx::query($project_update).bind(overrides.to_string()).execute(pool).await.unwrap();
+                // A separate project exercises explicit inheritance and the inverse booleans.
+                sqlx::query("INSERT INTO projects(id,name) VALUES ('inherit-gen','Inherit generation'),('inverse-gen','Inverse generation')")
+                    .execute(pool).await.unwrap();
+                let inherit = serde_json::json!({"media_generation":{"image":{"mode":"inherit"},"speech":{"mode":"inherit"}},"kept":true});
+                let update_inherit = $project_update.replace("id='default'", "id='inherit-gen'");
+                sqlx::query(sqlx::AssertSqlSafe(update_inherit)).bind(inherit.to_string()).execute(pool).await.unwrap();
+                let inverse = serde_json::json!({"media_generation":{"image":{"mode":"override","config":{"enabled":true,"route_id":null}},"speech":{"mode":"override","config":{"enabled":false,"route_id":"stale"}}}});
+                let update_inverse = $project_update.replace("id='default'", "id='inverse-gen'");
+                sqlx::query(sqlx::AssertSqlSafe(update_inverse)).bind(inverse.to_string()).execute(pool).await.unwrap();
+                $migrate(pool, None).await.unwrap();
+                let raw: String = sqlx::query_scalar("SELECT value FROM settings WHERE name='media_generation_config'").fetch_one(pool).await.unwrap();
+                assert_eq!(serde_json::from_str::<serde_json::Value>(&raw).unwrap(), serde_json::json!({"image":{"enabled":image},"speech":{"enabled":speech}}));
+                let projects: Vec<(String,String)> = sqlx::query_as($project_select).fetch_all(pool).await.unwrap();
+                let read = |id: &str| -> serde_json::Value { serde_json::from_str(&projects.iter().find(|(key,_)| key == id).unwrap().1).unwrap() };
+                let default = read("default");
+                assert_eq!(default["media_generation"], serde_json::json!({"image":{"mode":"override","config":{"enabled":false}},"speech":{"mode":"override","config":{"enabled":true}}}));
+                assert_eq!(default["history_recall"], overrides["history_recall"]);
+                assert_eq!(default["future_feature"], overrides["future_feature"]);
+                assert_eq!(read("inherit-gen"), inherit);
+                assert_eq!(read("inverse-gen")["media_generation"], serde_json::json!({"image":{"mode":"override","config":{"enabled":true}},"speech":{"mode":"override","config":{"enabled":false}}}));
+                let before: Vec<(i64, Vec<u8>)> = sqlx::query_as("SELECT version,checksum FROM _sqlx_migrations ORDER BY version").fetch_all(pool).await.unwrap();
+                $migrate(pool, None).await.unwrap();
+                let after: Vec<(i64, Vec<u8>)> = sqlx::query_as("SELECT version,checksum FROM _sqlx_migrations ORDER BY version").fetch_all(pool).await.unwrap();
+                assert_eq!(before, after);
+                assert_eq!(sqlx::query_scalar::<_,String>("SELECT value FROM settings WHERE name='media_generation_config'").fetch_one(pool).await.unwrap(), raw);
+                assert_eq!(sqlx::query_as::<_,(String,String)>($project_select).fetch_all(pool).await.unwrap(), projects);
+            }
+        };
+    }
+
+    generation_config_upgrade_fixture!(
+        sqlite_generation_config_fixture,
+        sqlx::SqlitePool,
+        migrate_sqlite,
+        "UPDATE projects SET feature_overrides_json=$1 WHERE id='default'",
+        "SELECT id,feature_overrides_json FROM projects ORDER BY id"
+    );
+    generation_config_upgrade_fixture!(
+        postgres_generation_config_fixture,
+        sqlx::PgPool,
+        migrate_postgres,
+        "UPDATE projects SET feature_overrides_json=$1::jsonb WHERE id='default'",
+        "SELECT id,feature_overrides_json::text FROM projects ORDER BY id"
+    );
+
+    fn old_generation_configs() -> [(serde_json::Value, bool, bool); 5] {
+        [
+            (
+                serde_json::json!({"enabled":true,"image":{"route_id":"deleted-route"}}),
+                true,
+                false,
+            ),
+            (
+                serde_json::json!({"enabled":false,"image":{"route_id":null}}),
+                false,
+                false,
+            ),
+            (
+                serde_json::json!({"image":{"enabled":false,"route_id":"stale"},"speech":{"enabled":true,"route_id":"missing"}}),
+                false,
+                true,
+            ),
+            (
+                serde_json::json!({"image":{"enabled":true,"route_id":"missing","model_ids":["removed"]},"speech":{"enabled":false,"route_id":"gone"}}),
+                true,
+                false,
+            ),
+            (
+                serde_json::json!({"enabled":true,"image":{"enabled":false,"route_id":"missing"},"speech":{"enabled":false,"route_id":null}}),
+                false,
+                false,
+            ),
+        ]
+    }
+
+    #[tokio::test]
+    async fn sqlite_generation_config_upgrade_preserves_enablement_and_project_overrides() {
+        for (old, image, speech) in old_generation_configs() {
+            let pool = sqlite_pool_through(85).await;
+            sqlite_generation_config_fixture(&pool, old, image, speech).await;
+            pool.close().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn postgres_generation_config_upgrade_preserves_enablement_and_project_overrides_when_configured()
+     {
+        let Some(url) = std::env::var("STRAVIA_TEST_POSTGRES_URL")
+            .ok()
+            .or_else(|| std::env::var("DB_URL").ok())
+            .or_else(|| std::env::var("DATABASE_URL").ok())
+        else {
+            return;
+        };
+        for (old, image, speech) in old_generation_configs() {
+            let isolated = crate::test_support::IsolatedPostgresSchema::connect_through(
+                &url,
+                "generation_config",
+                85,
+                2,
+            )
+            .await
+            .unwrap();
+            postgres_generation_config_fixture(&isolated.pool, old, image, speech).await;
+            isolated.close().await.unwrap();
+        }
+    }
 
     const RETAINED_VALUE_SQL: &str = "CREATE TABLE retained_value (\n    id INTEGER PRIMARY KEY,\n    value TEXT NOT NULL\n);\nINSERT INTO retained_value VALUES (1, 'kept');\n";
 

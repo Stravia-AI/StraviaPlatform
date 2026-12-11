@@ -14,7 +14,10 @@ impl AdminService {
             .context("project not found")
     }
 
-    pub async fn create_project(&self, input: CreateProject) -> anyhow::Result<ProjectWithBindings> {
+    pub async fn create_project(
+        &self,
+        input: CreateProject,
+    ) -> anyhow::Result<ProjectWithBindings> {
         let _save = crate::rpm::CONFIG_WRITE.lock().await;
         let name = normalize_name(&input.name, "project name")?;
         self.ensure_project_name_unique(None, &name).await?;
@@ -183,8 +186,9 @@ impl AdminService {
         let _save = crate::rpm::CONFIG_WRITE.lock().await;
         let _media_lock = self.gw.route_media_mutation.lock().await;
         let project = self.get_project(project_id).await?;
-        let mut overrides =
-            crate::project_features::ProjectFeatureOverrides::from_json(&project.feature_overrides)?;
+        let mut overrides = crate::project_features::ProjectFeatureOverrides::from_json(
+            &project.feature_overrides,
+        )?;
         let previous_backend = overrides
             .web_search
             .as_override()
@@ -227,8 +231,9 @@ impl AdminService {
         let _save = crate::rpm::CONFIG_WRITE.lock().await;
         let _media_lock = self.gw.route_media_mutation.lock().await;
         let project = self.get_project(project_id).await?;
-        let mut overrides =
-            crate::project_features::ProjectFeatureOverrides::from_json(&project.feature_overrides)?;
+        let mut overrides = crate::project_features::ProjectFeatureOverrides::from_json(
+            &project.feature_overrides,
+        )?;
 
         if let crate::project_features::FeatureOverride::Override(img) = &input {
             let update = stravia_media::admin::MediaUnderstandingConfigUpdate {
@@ -267,8 +272,9 @@ impl AdminService {
         let _save = crate::rpm::CONFIG_WRITE.lock().await;
         let _media_lock = self.gw.route_media_mutation.lock().await;
         let project = self.get_project(project_id).await?;
-        let mut overrides =
-            crate::project_features::ProjectFeatureOverrides::from_json(&project.feature_overrides)?;
+        let mut overrides = crate::project_features::ProjectFeatureOverrides::from_json(
+            &project.feature_overrides,
+        )?;
 
         let normalized = match input {
             crate::project_features::FeatureOverride::Inherit => {
@@ -332,28 +338,10 @@ impl AdminService {
         >,
     ) -> anyhow::Result<crate::project_features::EffectiveProjectConfigView> {
         let _save = crate::rpm::CONFIG_WRITE.lock().await;
-        let _media_lock = self.gw.route_media_mutation.lock().await;
         let project = self.get_project(project_id).await?;
-        let mut overrides =
-            crate::project_features::ProjectFeatureOverrides::from_json(&project.feature_overrides)?;
-        let previous = overrides.media_generation.image.as_override().cloned();
-
-        if let crate::project_features::FeatureOverride::Override(img) = &input {
-            crate::media_generation::config::validate_image_override(
-                &self.gw,
-                previous.as_ref(),
-                img,
-            )
-            .await
-            .map_err(|error| {
-                coded_error(
-                    error.code,
-                    &error.message,
-                    serde_json::json!({ "project_id": project_id, "feature": "media_generation.image" }),
-                )
-            })?;
-        }
-
+        let mut overrides = crate::project_features::ProjectFeatureOverrides::from_json(
+            &project.feature_overrides,
+        )?;
         overrides.media_generation.image = input;
         self.projects_store()?
             .update_feature_overrides(project_id, overrides.to_json()?)
@@ -370,28 +358,10 @@ impl AdminService {
         >,
     ) -> anyhow::Result<crate::project_features::EffectiveProjectConfigView> {
         let _save = crate::rpm::CONFIG_WRITE.lock().await;
-        let _media_lock = self.gw.route_media_mutation.lock().await;
         let project = self.get_project(project_id).await?;
-        let mut overrides =
-            crate::project_features::ProjectFeatureOverrides::from_json(&project.feature_overrides)?;
-        let previous = overrides.media_generation.speech.as_override().cloned();
-
-        if let crate::project_features::FeatureOverride::Override(speech) = &input {
-            crate::media_generation::config::validate_speech_override(
-                &self.gw,
-                previous.as_ref(),
-                speech,
-            )
-            .await
-            .map_err(|error| {
-                coded_error(
-                    error.code,
-                    &error.message,
-                    serde_json::json!({ "project_id": project_id, "feature": "media_generation.speech" }),
-                )
-            })?;
-        }
-
+        let mut overrides = crate::project_features::ProjectFeatureOverrides::from_json(
+            &project.feature_overrides,
+        )?;
         overrides.media_generation.speech = input;
         self.projects_store()?
             .update_feature_overrides(project_id, overrides.to_json()?)
@@ -409,8 +379,9 @@ impl AdminService {
     ) -> anyhow::Result<crate::project_features::EffectiveProjectConfigView> {
         let _save = crate::rpm::CONFIG_WRITE.lock().await;
         let project = self.get_project(project_id).await?;
-        let mut overrides =
-            crate::project_features::ProjectFeatureOverrides::from_json(&project.feature_overrides)?;
+        let mut overrides = crate::project_features::ProjectFeatureOverrides::from_json(
+            &project.feature_overrides,
+        )?;
         overrides.history_recall = input;
         self.projects_store()?
             .update_feature_overrides(project_id, overrides.to_json()?)
@@ -428,8 +399,9 @@ impl AdminService {
     ) -> anyhow::Result<crate::project_features::EffectiveProjectConfigView> {
         let _save = crate::rpm::CONFIG_WRITE.lock().await;
         let project = self.get_project(project_id).await?;
-        let mut overrides =
-            crate::project_features::ProjectFeatureOverrides::from_json(&project.feature_overrides)?;
+        let mut overrides = crate::project_features::ProjectFeatureOverrides::from_json(
+            &project.feature_overrides,
+        )?;
 
         let normalized = match input {
             crate::project_features::FeatureOverride::Inherit => {
@@ -452,10 +424,8 @@ impl AdminService {
                 }
                 if !cfg.global_custom_rule_overrides.is_empty() {
                     let global_rules = self.gw.redaction.custom_rules.list().await?;
-                    let known_global: std::collections::BTreeSet<&str> = global_rules
-                        .iter()
-                        .map(|rule| rule.id.as_str())
-                        .collect();
+                    let known_global: std::collections::BTreeSet<&str> =
+                        global_rules.iter().map(|rule| rule.id.as_str()).collect();
                     if let Some(unknown) = cfg
                         .global_custom_rule_overrides
                         .keys()
