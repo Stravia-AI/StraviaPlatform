@@ -1519,8 +1519,31 @@ pub async fn resolve_request_markers(
                 .collect(),
         })
         .collect::<HashSet<_>>();
+    // 一次性批量预热所有涉及的 Marker（含 Projection 引用），避免逐条 `resolve` 触发 N+1 查询。
+    let mut batch_references = Vec::new();
+    let mut batch_seen = HashSet::new();
+    for item in &parsed_items {
+        if let ParsedItem::Parsed { atoms, .. } = item {
+            for atom in atoms {
+                let reference = match atom {
+                    CarrierAtom::Marker(reference)
+                    | CarrierAtom::Projection { reference, .. } => reference,
+                    _ => continue,
+                };
+                if batch_seen.insert(reference.as_str()) {
+                    batch_references.push(reference.clone());
+                }
+            }
+        }
+    }
     let mut seen = HashSet::new();
-    let mut cache = HashMap::new();
+    let mut cache = HashMap::with_capacity(batch_references.len());
+    if !batch_references.is_empty() {
+        let resolved_batch = store.resolve_many(principal, &batch_references).await?;
+        for (reference, marker) in batch_references.into_iter().zip(resolved_batch) {
+            cache.insert(reference, marker);
+        }
+    }
     let mut resolved_items = Vec::with_capacity(parsed_items.len());
     let mut legacy_duplicate_candidate: Option<AiItem> = None;
     let mut items_modified = false;

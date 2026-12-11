@@ -587,9 +587,62 @@ impl AdminService {
             // restoring the owning profile makes the configured field names visible again.
             return Ok(Vec::new());
         };
-        let values = self
-            .provider_configuration_credentials(provider, &descriptor)
+        let oauth = self
+            .gw
+            .storage
+            .oauth_credentials()
+            .get(&provider.id)
             .await?;
+        self.configured_provider_credential_fields_from_oauth(provider, &descriptor, oauth)
+    }
+
+    pub async fn configured_provider_credential_fields_batch(
+        &self,
+        providers: &[Provider],
+    ) -> anyhow::Result<std::collections::HashMap<String, Vec<String>>> {
+        let mut oauth_lookup_ids = Vec::new();
+        let mut descriptors = Vec::with_capacity(providers.len());
+        for provider in providers {
+            let descriptor = provider
+                .vendor
+                .as_deref()
+                .and_then(|vendor_id| self.gw.vendor_plugins.descriptor(vendor_id).ok());
+            if descriptor.is_some() {
+                oauth_lookup_ids.push(provider.id.clone());
+            }
+            descriptors.push(descriptor);
+        }
+        let mut oauth_by_provider = self
+            .gw
+            .storage
+            .oauth_credentials()
+            .list_for_providers(&oauth_lookup_ids)
+            .await?;
+        let mut out = std::collections::HashMap::with_capacity(providers.len());
+        for (provider, descriptor) in providers.iter().zip(descriptors) {
+            let fields = match descriptor {
+                Some(descriptor) => {
+                    let oauth = oauth_by_provider.remove(&provider.id);
+                    self.configured_provider_credential_fields_from_oauth(
+                        provider,
+                        &descriptor,
+                        oauth,
+                    )?
+                }
+                None => Vec::new(),
+            };
+            out.insert(provider.id.clone(), fields);
+        }
+        Ok(out)
+    }
+
+    fn configured_provider_credential_fields_from_oauth(
+        &self,
+        provider: &Provider,
+        descriptor: &stravia_vendor_sdk::ProviderDescriptor,
+        oauth: Option<crate::db::models::OAuthCredential>,
+    ) -> anyhow::Result<Vec<String>> {
+        let values = provider_configuration_credentials_with_oauth(provider, descriptor, oauth)?;
         let mut configured: Vec<_> = descriptor
             .config_fields
             .iter()
@@ -606,39 +659,50 @@ impl AdminService {
         provider: &Provider,
         descriptor: &stravia_vendor_sdk::ProviderDescriptor,
     ) -> anyhow::Result<std::collections::BTreeMap<String, Value>> {
-        let mut values: std::collections::BTreeMap<String, Value> =
-            serde_json::from_str(&provider.adapter_credentials)?;
-        if !provider.api_key.trim().is_empty()
-            && let Ok(key) = legacy_credential_field(descriptor, "apiKey")
-        {
-            values
-                .entry(key.to_owned())
-                .or_insert_with(|| Value::String(provider.api_key.clone()));
-        }
-        if let Some(oauth) = self
+        let oauth = self
             .gw
             .storage
             .oauth_credentials()
             .get(&provider.id)
-            .await?
-        {
-            if let Value::Object(meta) = serde_json::from_str::<Value>(&oauth.meta)? {
-                values.extend(meta);
-            }
-            values.insert("access_token".into(), Value::String(oauth.access_token));
-            if let Some(value) = oauth.refresh_token {
-                values.insert("refresh_token".into(), Value::String(value));
-            }
-            if let Some(value) = oauth.resource_url {
-                values.insert("resource_url".into(), Value::String(value));
-            }
-            values.insert(
-                "scopes".into(),
-                serde_json::from_str(&oauth.scopes).unwrap_or(Value::Array(Vec::new())),
-            );
-        }
-        Ok(values)
+            .await?;
+        provider_configuration_credentials_with_oauth(provider, descriptor, oauth)
     }
+}
+
+fn provider_configuration_credentials_with_oauth(
+    provider: &Provider,
+    descriptor: &stravia_vendor_sdk::ProviderDescriptor,
+    oauth: Option<crate::db::models::OAuthCredential>,
+) -> anyhow::Result<std::collections::BTreeMap<String, Value>> {
+    let mut values: std::collections::BTreeMap<String, Value> =
+        serde_json::from_str(&provider.adapter_credentials)?;
+    if !provider.api_key.trim().is_empty()
+        && let Ok(key) = legacy_credential_field(descriptor, "apiKey")
+    {
+        values
+            .entry(key.to_owned())
+            .or_insert_with(|| Value::String(provider.api_key.clone()));
+    }
+    if let Some(oauth) = oauth {
+        if let Value::Object(meta) = serde_json::from_str::<Value>(&oauth.meta)? {
+            values.extend(meta);
+        }
+        values.insert("access_token".into(), Value::String(oauth.access_token));
+        if let Some(value) = oauth.refresh_token {
+            values.insert("refresh_token".into(), Value::String(value));
+        }
+        if let Some(value) = oauth.resource_url {
+            values.insert("resource_url".into(), Value::String(value));
+        }
+        values.insert(
+            "scopes".into(),
+            serde_json::from_str(&oauth.scopes).unwrap_or(Value::Array(Vec::new())),
+        );
+    }
+    Ok(values)
+}
+
+impl AdminService {
 
     pub async fn list_providers(&self) -> anyhow::Result<Vec<Provider>> {
         ProviderConnection::new(self).list().await

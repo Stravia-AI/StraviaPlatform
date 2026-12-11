@@ -15,15 +15,37 @@ struct Mirror {
     subscribers: HashMap<String, Vec<Weak<Mailbox>>>,
     gaps: HashMap<(String, String), String>,
 }
+#[derive(Default)]
+struct MailboxQueue {
+    items: VecDeque<ObservationUpdate>,
+    bytes: usize,
+}
+impl MailboxQueue {
+    fn push_back(&mut self, update: ObservationUpdate) {
+        self.bytes = self.bytes.saturating_add(update_bytes(&update));
+        self.items.push_back(update);
+    }
+    fn pop_front(&mut self) -> Option<ObservationUpdate> {
+        let update = self.items.pop_front()?;
+        self.bytes = self.bytes.saturating_sub(update_bytes(&update));
+        Some(update)
+    }
+    fn clear(&mut self) {
+        self.items.clear();
+        self.bytes = 0;
+    }
+}
 struct Mailbox {
-    pending: Mutex<VecDeque<ObservationUpdate>>,
+    pending: Mutex<MailboxQueue>,
     signal: watch::Sender<u64>,
 }
 impl Mailbox {
     fn push(&self, update: ObservationUpdate) {
-        let mut pending = self.pending.lock();
+        let mut queue = self.pending.lock();
+        let incoming_bytes = update_bytes(&update);
         if let ObservationUpdate::LiveContent(block) = &update {
-            let boundary = pending
+            let boundary = queue
+                .items
                 .iter()
                 .rposition(|value| {
                     matches!(value,
@@ -31,36 +53,36 @@ impl Mailbox {
                     )
                 })
                 .map_or(0, |index| index + 1);
-            if let Some(index) = pending.iter().enumerate().skip(boundary).find_map(|(index, value)|
+            if let Some(index) = queue.items.iter().enumerate().skip(boundary).find_map(|(index, value)|
                 matches!(value, ObservationUpdate::LiveContent(old) if old.block_id == block.block_id).then_some(index)
             ) {
-                let other_bytes: usize = pending.iter().enumerate().filter(|(at, _)| *at != index)
-                    .map(|(_, value)| update_bytes(value)).sum();
-                if other_bytes.saturating_add(block.text.len()) <= MAX_LIVE_BYTES {
-                    pending[index] = update;
+                let replaced_bytes = update_bytes(&queue.items[index]);
+                let other_bytes = queue.bytes.saturating_sub(replaced_bytes);
+                if other_bytes.saturating_add(incoming_bytes) <= MAX_LIVE_BYTES {
+                    queue.items[index] = update;
+                    queue.bytes = other_bytes.saturating_add(incoming_bytes);
                     self.signal.send_modify(|value| *value += 1);
                     return;
                 }
-                pending.remove(index);
+                queue.items.remove(index);
+                queue.bytes = other_bytes;
             }
         }
-        let pending_bytes: usize = pending.iter().map(update_bytes).sum();
-        let incoming_bytes = update_bytes(&update);
-        if pending.len() >= 256 || pending_bytes.saturating_add(incoming_bytes) > MAX_LIVE_BYTES {
-            pending.clear();
+        if queue.items.len() >= 256 || queue.bytes.saturating_add(incoming_bytes) > MAX_LIVE_BYTES {
+            queue.clear();
             let interaction_id = match &update {
                 ObservationUpdate::LiveContent(block) => block.interaction_id.clone(),
                 ObservationUpdate::LiveGap { interaction_id, .. }
                 | ObservationUpdate::LiveFinished { interaction_id, .. } => interaction_id.clone(),
                 _ => String::new(),
             };
-            pending.push_back(ObservationUpdate::LiveGap {
+            queue.push_back(ObservationUpdate::LiveGap {
                 interaction_id,
                 run_id: String::new(),
                 reason: "live_capacity".into(),
             });
         }
-        pending.push_back(update);
+        queue.push_back(update);
         self.signal.send_modify(|value| *value += 1);
     }
 }
@@ -98,7 +120,7 @@ impl LiveState {
         }
         let (signal, receiver) = watch::channel(0);
         let mailbox = Arc::new(Mailbox {
-            pending: Mutex::new(VecDeque::new()),
+            pending: Mutex::new(MailboxQueue::default()),
             signal,
         });
         {

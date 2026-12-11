@@ -3,6 +3,8 @@ use super::*;
 const REFRESH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 // 存储只能在活跃操作的完整时限之后回收租约。
 const STALE_REFRESH_AGE: std::time::Duration = std::time::Duration::from_secs(125);
+const REFRESH_ERROR_BACKOFF_INITIAL: std::time::Duration = std::time::Duration::from_secs(15);
+const REFRESH_ERROR_BACKOFF_MAX: std::time::Duration = std::time::Duration::from_secs(300);
 
 pub(crate) fn provider_oauth_needs_refresh(credential: &OAuthCredential) -> bool {
     credential
@@ -28,9 +30,59 @@ type RefreshFlightEntry = (
     tokio::sync::watch::Receiver<Option<SharedRefreshResult>>,
 );
 
+struct RefreshBackoff {
+    failures: u32,
+    retry_after: std::time::Instant,
+}
+
 #[derive(Default)]
 pub(crate) struct OAuthRefreshRuntime {
     flights: parking_lot::Mutex<std::collections::HashMap<RefreshKey, RefreshFlightEntry>>,
+    backoff: parking_lot::Mutex<std::collections::HashMap<(String, String), RefreshBackoff>>,
+}
+
+impl OAuthRefreshRuntime {
+    pub(crate) fn is_in_backoff(&self, provider_id: &str, connection_id: &str) -> bool {
+        let now = std::time::Instant::now();
+        let mut backoff = self.backoff.lock();
+        let key = (provider_id.to_owned(), connection_id.to_owned());
+        match backoff.get(&key) {
+            Some(entry) if entry.retry_after > now => true,
+            Some(_) => {
+                backoff.remove(&key);
+                false
+            }
+            None => false,
+        }
+    }
+
+    pub(crate) fn record_failure(&self, provider_id: &str, connection_id: &str) {
+        let mut backoff = self.backoff.lock();
+        let entry = backoff
+            .entry((provider_id.to_owned(), connection_id.to_owned()))
+            .or_insert_with(|| RefreshBackoff {
+                failures: 0,
+                retry_after: std::time::Instant::now(),
+            });
+        entry.failures = entry.failures.saturating_add(1);
+        let shift = entry.failures.saturating_sub(1).min(5);
+        let delay = REFRESH_ERROR_BACKOFF_INITIAL
+            .saturating_mul(1u32 << shift)
+            .min(REFRESH_ERROR_BACKOFF_MAX);
+        entry.retry_after = std::time::Instant::now() + delay;
+    }
+
+    pub(crate) fn clear_backoff(&self, provider_id: &str, connection_id: &str) {
+        self.backoff
+            .lock()
+            .remove(&(provider_id.to_owned(), connection_id.to_owned()));
+    }
+
+    pub(crate) fn clear_provider_backoff(&self, provider_id: &str) {
+        self.backoff
+            .lock()
+            .retain(|(existing_provider, _), _| existing_provider != provider_id);
+    }
 }
 
 struct RefreshFlight {
@@ -642,6 +694,14 @@ impl AdminService {
                 oauth_store
                     .fail_refresh(provider_id, locked.status_version, &error.to_string())
                     .await?;
+                if !matches!(
+                    error.downcast_ref::<stravia_vendor_runtime::RuntimeError>(),
+                    Some(stravia_vendor_runtime::RuntimeError::Cancelled)
+                ) {
+                    self.gw
+                        .oauth_refresh
+                        .record_failure(provider_id, &credential.connection_id);
+                }
                 refresh_lease.disarm();
                 drop(fence);
                 return Err(error.context("refresh provider OAuth credential"));
@@ -698,6 +758,9 @@ impl AdminService {
             )
             .await?;
         // ADR-0073：刷新成功=上游已接受新凭据，清除失效标记。
+        self.gw
+            .oauth_refresh
+            .clear_backoff(provider_id, &credential.connection_id);
         self.gw.clear_provider_credential_invalid(provider_id).await;
         if was_credential_invalid {
             // 同一 connection_id 下额度缓存键在令牌续期时保持稳定；
@@ -743,6 +806,13 @@ impl AdminService {
             if !provider.is_enabled || provider.credential_invalid() {
                 continue;
             }
+            if self
+                .gw
+                .oauth_refresh
+                .is_in_backoff(&credential.provider_id, &credential.connection_id)
+            {
+                continue;
+            }
             if credential
                 .refresh_token
                 .as_deref()
@@ -770,6 +840,7 @@ impl AdminService {
         id: &str,
     ) -> anyhow::Result<ProviderOAuthStatusData> {
         let provider = self.get_provider(id).await?;
+        self.gw.oauth_refresh.clear_provider_backoff(id);
         let credential = self.force_refresh_provider_oauth(id).await?;
         Ok(build_provider_oauth_status_from_credential(
             &provider,

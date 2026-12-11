@@ -2,7 +2,7 @@ use std::{collections::HashMap, sync::Arc};
 
 use async_trait::async_trait;
 
-use super::RuntimeConfig;
+use super::{Domain, Domains, RuntimeConfig};
 use crate::provider_models::*;
 use crate::storage::traits::ProviderModelStore;
 
@@ -55,6 +55,7 @@ impl ModelIndex {
 impl RuntimeConfig {
     async fn model_index(&self, provider_id: &str) -> anyhow::Result<Arc<ModelIndex>> {
         self.read(
+            Domain::Models,
             |values| values.models.get(provider_id).cloned(),
             |values, index| {
                 values.models.insert(provider_id.to_owned(), index);
@@ -81,9 +82,17 @@ impl ProviderModelStore for RuntimeConfig {
         Ok(self.model_index(provider_id).await?.records.clone())
     }
 
-    /// 管理列表用的一次性聚合，直接读存储，不预热或占用逐 Provider 的运行时索引缓存。
+    /// 缓存按 Provider 聚合的模型统计，仅在 Models/Providers 写入时失效，避免管理列表轮询反复全表解析 JSON。
     async fn count_by_provider(&self) -> anyhow::Result<HashMap<String, ProviderModelCounts>> {
-        self.source.provider_models().count_by_provider().await
+        self.read(
+            Domain::Models,
+            |values| values.model_counts.clone(),
+            |values, counts| {
+                values.model_counts = Some(counts);
+            },
+            || self.source.provider_models().count_by_provider(),
+        )
+        .await
     }
 
     async fn get(
@@ -108,7 +117,7 @@ impl ProviderModelStore for RuntimeConfig {
         reconciliation: ProviderModelReconciliation,
         validate_map: &ProviderModelThinkingMapValidator<'_>,
     ) -> anyhow::Result<()> {
-        let mutation = self.projection.begin();
+        let mutation = self.projection.begin_provider(Domains::MODELS, provider_id);
         let result = self
             .source
             .provider_models()
@@ -123,7 +132,9 @@ impl ProviderModelStore for RuntimeConfig {
         input: NewProviderModelRecord,
         change_record: Option<ModelChangeRecord>,
     ) -> anyhow::Result<ProviderModelMutation> {
-        let mutation = self.projection.begin();
+        let mutation = self
+            .projection
+            .begin_provider(Domains::MODELS, &input.provider_id);
         let result = self
             .source
             .provider_models()
@@ -141,7 +152,7 @@ impl ProviderModelStore for RuntimeConfig {
         snapshot_state: SnapshotState,
         expected_revision: i64,
     ) -> anyhow::Result<ProviderModelMutation> {
-        let mutation = self.projection.begin();
+        let mutation = self.projection.begin_provider(Domains::MODELS, provider_id);
         let result = self
             .source
             .provider_models()
@@ -165,7 +176,7 @@ impl ProviderModelStore for RuntimeConfig {
         validate_map: &ProviderModelThinkingMapValidator<'_>,
         before_commit: &(dyn Fn() -> anyhow::Result<()> + Send + Sync),
     ) -> anyhow::Result<ProviderModelRestore> {
-        let mutation = self.projection.begin();
+        let mutation = self.projection.begin_provider(Domains::MODELS, provider_id);
         let result = self
             .source
             .provider_models()
@@ -183,7 +194,7 @@ impl ProviderModelStore for RuntimeConfig {
         expected_revision: i64,
         change_record: Option<ModelChangeRecord>,
     ) -> anyhow::Result<ProviderModelMutation> {
-        let mutation = self.projection.begin();
+        let mutation = self.projection.begin_provider(Domains::MODELS, provider_id);
         let result = self
             .source
             .provider_models()
@@ -201,6 +212,16 @@ impl ProviderModelStore for RuntimeConfig {
 
     async fn sync_state(&self, provider_id: &str) -> anyhow::Result<ProviderModelSyncState> {
         self.source.provider_models().sync_state(provider_id).await
+    }
+
+    async fn list_sync_states(
+        &self,
+        provider_ids: &[String],
+    ) -> anyhow::Result<HashMap<String, ProviderModelSyncState>> {
+        self.source
+            .provider_models()
+            .list_sync_states(provider_ids)
+            .await
     }
 
     async fn set_automatic_sync(
@@ -239,7 +260,7 @@ impl ProviderModelStore for RuntimeConfig {
     }
 
     async fn delete_manual(&self, provider_id: &str, model_id: &str) -> anyhow::Result<bool> {
-        let mutation = self.projection.begin();
+        let mutation = self.projection.begin_provider(Domains::MODELS, provider_id);
         let result = self
             .source
             .provider_models()

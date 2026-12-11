@@ -1071,6 +1071,7 @@ async fn run(input: Input, details: &mut ReportDetails) -> Result<usize, &'stati
                     &provider.id,
                     &input.provider.vendor,
                     input.model.as_deref(),
+                    true,
                 )
                 .await?;
             if let Some(expiry) = connection

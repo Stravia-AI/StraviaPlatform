@@ -568,10 +568,42 @@ impl RouteModule<'_> {
         if !record.effective_available() {
             return false;
         }
+        // 在调用插件协议选择前，先以 Provider 代际 + 插件 data_epoch + 模型代际查运行时缓存；
+        // 且探针走 `prepare_vendor_protocol_probe`，绝不触发上游 OAuth 刷新。
+        let cache_key = match self.gw.storage.providers().get(provider_id).await {
+            Ok(Some(provider)) if provider.is_enabled => {
+                let Some(vendor_id) = provider
+                    .vendor
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|vendor| !vendor.is_empty())
+                else {
+                    return false;
+                };
+                match self.gw.vendor_plugins.acquire(vendor_id) {
+                    Ok((_, _, data_epoch)) => Some(format!(
+                        "{provider_id}:{}:{vendor_id}:{data_epoch}:{model}:{}",
+                        provider.revision, record.revision
+                    )),
+                    Err(_) => return false,
+                }
+            }
+            Ok(_) => return false,
+            Err(_) => None,
+        };
+        if let Some(key) = cache_key.as_deref()
+            && let Some(cached) = self
+                .gw
+                .runtime_cache
+                .get::<bool>("route.remote_compaction", key)
+                .await
+        {
+            return *cached;
+        }
         // 复用实际执行的组件准入与纯协议选择，不探测上游，也不凭保存的协议猜能力。
         let selected = async {
             // 执行准备包含其他操作的异步分支，不能把整棵 future 布局嵌入管理读路径。
-            let mut prepared = Box::pin(self.gw.prepare_vendor_execution(
+            let mut prepared = Box::pin(self.gw.prepare_vendor_protocol_probe(
                 provider_id,
                 Some(model),
                 Operation::Compact,
@@ -607,7 +639,21 @@ impl RouteModule<'_> {
         }
         .await;
         match selected {
-            Ok(supported) => supported,
+            Ok(supported) => {
+                if let Some(key) = cache_key {
+                    self.gw
+                        .runtime_cache
+                        .put(
+                            "route.remote_compaction",
+                            &key,
+                            std::sync::Arc::new(supported),
+                            128,
+                            std::time::Duration::from_secs(300),
+                        )
+                        .await;
+                }
+                supported
+            }
             Err(error) => {
                 tracing::debug!(provider_id, model, %error, "Remote compaction capability is unavailable");
                 false

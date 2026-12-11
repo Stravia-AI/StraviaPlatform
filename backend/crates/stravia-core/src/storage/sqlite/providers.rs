@@ -408,6 +408,53 @@ impl ProviderStore for SqliteProviderStore {
         .transpose()
     }
 
+    async fn list_allowance_suspensions(
+        &self,
+        provider_ids: &[String],
+    ) -> anyhow::Result<std::collections::HashMap<String, crate::db::models::AllowanceSuspensionState>>
+    {
+        let mut states = std::collections::HashMap::with_capacity(provider_ids.len());
+        if provider_ids.is_empty() {
+            return Ok(states);
+        }
+        for chunk in provider_ids.chunks(400) {
+            let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                "SELECT provider_id, suspended, suspended_at, triggered_keys, earliest_reset_at, evidence_completed_at \
+                 FROM provider_allowance_suspensions WHERE provider_id IN (",
+            );
+            let mut separated = query.separated(", ");
+            for id in chunk {
+                separated.push_bind(id);
+            }
+            separated.push_unseparated(")");
+            let rows: Vec<(String, bool, Option<String>, String, Option<i64>, i64)> = query
+                .build_query_as()
+                .fetch_all(&self.pool)
+                .await?;
+            for (
+                provider_id,
+                suspended,
+                suspended_at,
+                json,
+                earliest_reset_at,
+                evidence_completed_at,
+            ) in rows
+            {
+                states.insert(
+                    provider_id,
+                    crate::db::models::AllowanceSuspensionState {
+                        suspended,
+                        suspended_at,
+                        triggered_keys: serde_json::from_str(&json)?,
+                        earliest_reset_at,
+                        evidence_completed_at,
+                    },
+                );
+            }
+        }
+        Ok(states)
+    }
+
     async fn allowance_suspended_provider_ids(
         &self,
     ) -> anyhow::Result<std::collections::HashSet<String>> {
@@ -606,6 +653,88 @@ impl ProviderStore for SqliteProviderStore {
         .transpose()
     }
 
+    async fn list_account_holds(
+        &self,
+        provider_ids: &[String],
+    ) -> anyhow::Result<std::collections::HashMap<String, crate::db::models::ProviderAccountHoldState>>
+    {
+        let mut states = std::collections::HashMap::with_capacity(provider_ids.len());
+        if provider_ids.is_empty() {
+            return Ok(states);
+        }
+        for chunk in provider_ids.chunks(400) {
+            let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                "SELECT provider_id, held, reason, source_operation, account_label, action_url, learn_more_url, \
+                 held_at, updated_at, evidence_revision, evidence_oauth_connection_id, \
+                 evidence_at_micros, cleared_at_micros \
+                 FROM provider_account_holds WHERE provider_id IN (",
+            );
+            let mut separated = query.separated(", ");
+            for id in chunk {
+                separated.push_bind(id);
+            }
+            separated.push_unseparated(")");
+            let rows: Vec<(
+                String,
+                bool,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                String,
+                i64,
+                Option<String>,
+                i64,
+                i64,
+            )> = query.build_query_as().fetch_all(&self.pool).await?;
+            for (
+                provider_id,
+                held,
+                reason,
+                source_operation,
+                account_label,
+                action_url,
+                learn_more_url,
+                held_at,
+                updated_at,
+                evidence_revision,
+                evidence_oauth_connection_id,
+                evidence_at_micros,
+                cleared_at_micros,
+            ) in rows
+            {
+                let parsed_reason = match reason.as_deref() {
+                    Some(raw) => Some(
+                        stravia_vendor_sdk::AccountHoldReason::parse(raw).ok_or_else(|| {
+                            anyhow::anyhow!("invalid provider account hold reason `{raw}`")
+                        })?,
+                    ),
+                    None => None,
+                };
+                states.insert(
+                    provider_id,
+                    crate::db::models::ProviderAccountHoldState {
+                        held,
+                        reason: parsed_reason,
+                        source_operation,
+                        account_label,
+                        action_url,
+                        learn_more_url,
+                        held_at,
+                        updated_at,
+                        evidence_revision,
+                        evidence_oauth_connection_id,
+                        evidence_at_micros,
+                        cleared_at_micros,
+                    },
+                );
+            }
+        }
+        Ok(states)
+    }
+
     async fn account_held_provider_ids(&self) -> anyhow::Result<std::collections::HashSet<String>> {
         Ok(sqlx::query_scalar::<_, String>(
             "SELECT provider_id FROM provider_account_holds WHERE held = TRUE",
@@ -631,6 +760,7 @@ impl ProviderStore for SqliteProviderStore {
          revision = revision + 1
      WHERE id = ?
        AND revision = ?
+       AND credential_status != 'invalid'
        AND ((? IS NULL AND NOT EXISTS (
                SELECT 1 FROM provider_oauth_credentials WHERE provider_id = providers.id))
             OR (? IS NOT NULL AND EXISTS (

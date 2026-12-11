@@ -109,6 +109,18 @@ pub trait ProviderStore: Send + Sync {
         &self,
         id: &str,
     ) -> anyhow::Result<Option<crate::db::models::AllowanceSuspensionState>>;
+    async fn list_allowance_suspensions(
+        &self,
+        provider_ids: &[String],
+    ) -> anyhow::Result<HashMap<String, crate::db::models::AllowanceSuspensionState>> {
+        let mut states = HashMap::with_capacity(provider_ids.len());
+        for id in provider_ids {
+            if let Some(state) = self.allowance_suspension(id).await? {
+                states.insert(id.clone(), state);
+            }
+        }
+        Ok(states)
+    }
     async fn allowance_suspended_provider_ids(&self) -> anyhow::Result<HashSet<String>>;
     /// ADR-0111 条件写：按 `providers.revision`、OAuth `connection_id` 与
     /// `started_at_micros > cleared_at_micros` 持久化账号挂起。
@@ -124,6 +136,18 @@ pub trait ProviderStore: Send + Sync {
         &self,
         id: &str,
     ) -> anyhow::Result<Option<crate::db::models::ProviderAccountHoldState>>;
+    async fn list_account_holds(
+        &self,
+        provider_ids: &[String],
+    ) -> anyhow::Result<HashMap<String, crate::db::models::ProviderAccountHoldState>> {
+        let mut states = HashMap::with_capacity(provider_ids.len());
+        for id in provider_ids {
+            if let Some(state) = self.account_hold(id).await? {
+                states.insert(id.clone(), state);
+            }
+        }
+        Ok(states)
+    }
     async fn account_held_provider_ids(&self) -> anyhow::Result<HashSet<String>>;
 }
 
@@ -569,6 +593,16 @@ pub trait ProviderModelStore: Send + Sync {
         change_record: Option<ModelChangeRecord>,
     ) -> anyhow::Result<ProviderModelMutation>;
     async fn sync_state(&self, provider_id: &str) -> anyhow::Result<ProviderModelSyncState>;
+    async fn list_sync_states(
+        &self,
+        provider_ids: &[String],
+    ) -> anyhow::Result<HashMap<String, ProviderModelSyncState>> {
+        let mut states = HashMap::with_capacity(provider_ids.len());
+        for id in provider_ids {
+            states.insert(id.clone(), self.sync_state(id).await?);
+        }
+        Ok(states)
+    }
     async fn set_automatic_sync(
         &self,
         provider_id: &str,
@@ -790,6 +824,18 @@ pub trait UsageStatsStore: Send + Sync {
 #[async_trait]
 pub trait OAuthCredentialStore: Send + Sync {
     async fn get(&self, provider_id: &str) -> anyhow::Result<Option<OAuthCredential>>;
+    async fn list_for_providers(
+        &self,
+        provider_ids: &[String],
+    ) -> anyhow::Result<HashMap<String, OAuthCredential>> {
+        let mut creds = HashMap::with_capacity(provider_ids.len());
+        for id in provider_ids {
+            if let Some(cred) = self.get(id).await? {
+                creds.insert(id.clone(), cred);
+            }
+        }
+        Ok(creds)
+    }
     async fn upsert(
         &self,
         provider_id: &str,

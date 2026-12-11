@@ -125,7 +125,7 @@ async fn ensure_sqlite_foreign_keys(
 
 /// 已审查外键策略的 SQLite 迁移版本上界；新增迁移必须审查后推进该常量，
 /// 若涉及重建被外键引用的父表，须同时登记到 `SQLITE_FK_REBUILD_VERSIONS`。
-const SQLITE_FK_POLICY_AUDITED_THROUGH: i64 = 78;
+const SQLITE_FK_POLICY_AUDITED_THROUGH: i64 = 79;
 /// 需要关闭外键约束并在迁移前后做全库 `PRAGMA foreign_key_check` 审计的重构/重建迁移。
 const SQLITE_FK_REBUILD_VERSIONS: &[i64] = &[2, 7, 8, 12, 24, 32, 33, 37, 38, 40, 72];
 
@@ -143,6 +143,8 @@ fn sqlite_migration_keeps_foreign_keys(migration: &sqlx::migrate::Migration) -> 
     // 75 仅通过前置 Rust 钩子原地升级 Antigravity 连接的 `providers.vendor_options` JSON 并写入完成标记，不修改表结构或外键；
     // 76 仅新增独立子表 worker_telemetry_gpu_buckets（复合外键引用 worker_telemetry_buckets(worker_id, bucket_start_ms) ON DELETE CASCADE），不修改既有父表；
     // 77 仅清空非 inference 路由下 model_backends.thinking_level_map 的存量非空数组，不修改表结构或外键；
+    // 78 仅给 artifact 表补充摘要列/索引，不重建父表；
+    // 79 仅给 vendor_atomic_cells 新增 (provider_id) 二级索引以覆盖 providers(id) ON DELETE CASCADE，不修改或重建任何表；
     // 其余已审查的非重建迁移不删除或重建父表，始终保持外键约束开启。
     // 新迁移须审查后推进 SQLITE_FK_POLICY_AUDITED_THROUGH；未知 SQL 不凭版本号继承已审核 SQL 的检查策略。
     if migration.version < 1

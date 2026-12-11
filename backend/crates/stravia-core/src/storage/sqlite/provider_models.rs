@@ -96,10 +96,20 @@ impl ProviderModelStore for SqliteStorage {
                       presence,
                       lifecycle_status,
                       selection_policy,
-                      CASE WHEN json_type(metadata_json, '$.modalities.output') = 'array'
+                      CASE WHEN (selection_policy = 'force_enabled'
+                                 OR (selection_policy = 'auto'
+                                     AND (source_kind = 'manual' OR presence = 'present')
+                                     AND (lifecycle_status IS NULL OR lifecycle_status != 'deprecated')))
+                                AND metadata_json LIKE '%"output"%'
+                                AND json_type(metadata_json, '$.modalities.output') = 'array'
                            THEN json_extract(metadata_json, '$.modalities.output')
                       END AS output_modalities,
-                      CASE WHEN json_type(metadata_json, '$.capabilities') = 'array'
+                      CASE WHEN (selection_policy = 'force_enabled'
+                                 OR (selection_policy = 'auto'
+                                     AND (source_kind = 'manual' OR presence = 'present')
+                                     AND (lifecycle_status IS NULL OR lifecycle_status != 'deprecated')))
+                                AND metadata_json LIKE '%"capabilities"%'
+                                AND json_type(metadata_json, '$.capabilities') = 'array'
                            THEN json_extract(metadata_json, '$.capabilities')
                       END AS capabilities,
                       COUNT(*)
@@ -417,6 +427,46 @@ impl ProviderModelStore for SqliteStorage {
 
     async fn sync_state(&self, provider_id: &str) -> anyhow::Result<ProviderModelSyncState> {
         load_sync_state(&mut *self.pool.acquire().await?, provider_id).await
+    }
+
+    async fn list_sync_states(
+        &self,
+        provider_ids: &[String],
+    ) -> anyhow::Result<HashMap<String, ProviderModelSyncState>> {
+        let mut states = HashMap::with_capacity(provider_ids.len());
+        if provider_ids.is_empty() {
+            return Ok(states);
+        }
+        let mut connection = self.pool.acquire().await?;
+        for chunk in provider_ids.chunks(400) {
+            let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                "SELECT provider_id, automatic_sync, has_successful_sync, last_check \
+                 FROM provider_model_sync_state WHERE provider_id IN (",
+            );
+            let mut separated = query.separated(", ");
+            for id in chunk {
+                separated.push_bind(id);
+            }
+            separated.push_unseparated(")");
+            let rows: Vec<(String, bool, bool, Option<String>)> = query
+                .build_query_as()
+                .fetch_all(&mut *connection)
+                .await?;
+            for (provider_id, automatic_sync, has_successful_sync, last_check) in rows {
+                states.insert(
+                    provider_id,
+                    ProviderModelSyncState {
+                        automatic_sync,
+                        has_successful_sync,
+                        last_check: last_check
+                            .map(|json| serde_json::from_str(&json))
+                            .transpose()?,
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        Ok(states)
     }
 
     async fn set_automatic_sync(

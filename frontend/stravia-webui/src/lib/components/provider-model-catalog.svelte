@@ -297,15 +297,15 @@ let confirmBindPreferredPurpose = $state<RoutePurpose | undefined>(undefined)
 let confirmBindError = $state('')
 let internalNavigation = false
 
-const modelsQuery = createQuery(() => ({
-  queryKey: ['provider-models', providerId],
-  queryFn: () => admin.providers.models(providerId),
-  refetchInterval: 15_000,
-}))
 const syncStateQuery = createQuery(() => ({
   queryKey: ['provider-model-sync-state', providerId],
   queryFn: () => admin.providers.syncState(providerId),
-  refetchInterval: 5_000,
+  refetchInterval: (query) => (query.state.data?.in_progress || syncing ? 5_000 : 30_000),
+}))
+const modelsQuery = createQuery(() => ({
+  queryKey: ['provider-models', providerId],
+  queryFn: () => admin.providers.models(providerId),
+  refetchInterval: () => (syncStateQuery.data?.in_progress || syncing ? 15_000 : 60_000),
 }))
 const currencyQuery = createQuery(() => ({ queryKey: ['currency'], queryFn: () => admin.currency.get() }))
 const customCurrency = $derived(currencyQuery.data ? { symbol: currencyQuery.data.symbol } : null)

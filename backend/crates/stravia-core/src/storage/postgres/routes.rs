@@ -160,11 +160,51 @@ pub(super) async fn load_routes(
         .into_iter()
         .map(RouteRow::into_route)
         .collect::<Vec<_>>();
+    let mut targets_by_route = load_targets_for_routes(
+        conn,
+        &routes.iter().map(|route| route.id.as_str()).collect::<Vec<_>>(),
+    )
+    .await?;
     for route in &mut routes {
-        route.targets = load_targets(conn, &route.id).await?;
+        route.targets = targets_by_route.remove(route.id.as_str()).unwrap_or_default();
         route.refresh_supported_thinking_levels();
     }
     Ok(routes)
+}
+
+async fn load_targets_for_routes(
+    conn: &mut sqlx::PgConnection<'_>,
+    route_storage_ids: &[&str],
+) -> anyhow::Result<std::collections::HashMap<String, Vec<TargetConfig>>> {
+    let mut grouped: std::collections::HashMap<String, Vec<TargetConfig>> =
+        std::collections::HashMap::with_capacity(route_storage_ids.len());
+    if route_storage_ids.is_empty() {
+        return Ok(grouped);
+    }
+    for chunk in route_storage_ids.chunks(400) {
+        let mut query = sqlx::QueryBuilder::<sqlx::Postgres>::new(
+            "SELECT id, model_id, backend_kind, provider_id, worker_id, worker_engine_id, model, \
+             enabled, priority, first_token_timeout_ms, target_retry_budget, target_cooldown_ms, \
+             config_mode, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS created_at, \
+             thinking_level_map, max_queue_wait_ms \
+             FROM model_backends WHERE model_id IN (",
+        );
+        let mut separated = query.separated(", ");
+        for id in chunk {
+            separated.push_bind(*id);
+        }
+        separated.push_unseparated(") ORDER BY model_id ASC, priority DESC, created_at ASC");
+        let rows = query
+            .build_query_as::<TargetRow>()
+            .fetch_all(&mut *conn)
+            .await?;
+        for row in rows {
+            let route_id = row.model_id.clone();
+            let target = row.try_into_target()?;
+            grouped.entry(route_id).or_default().push(target);
+        }
+    }
+    Ok(grouped)
 }
 
 async fn load_targets(

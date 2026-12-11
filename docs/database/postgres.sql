@@ -6776,6 +6776,13 @@ CREATE INDEX vendor_atomic_cells_admission_idx ON public.vendor_atomic_cells USI
 
 
 --
+-- Name: vendor_atomic_cells_provider_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX vendor_atomic_cells_provider_idx ON public.vendor_atomic_cells USING btree (provider_id);
+
+
+--
 -- Name: vendor_atomic_checkpoint_cells_provider_idx; Type: INDEX; Schema: public; Owner: -
 --
 

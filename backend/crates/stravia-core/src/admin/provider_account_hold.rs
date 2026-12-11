@@ -78,6 +78,21 @@ impl AdminService {
             .and_then(|state| state.hold()))
     }
 
+    pub async fn list_provider_account_holds(
+        &self,
+        provider_ids: &[String],
+    ) -> anyhow::Result<std::collections::HashMap<String, ProviderAccountHold>> {
+        Ok(self
+            .gw
+            .storage
+            .providers()
+            .list_account_holds(provider_ids)
+            .await?
+            .into_iter()
+            .filter_map(|(id, state)| state.hold().map(|h| (id, h)))
+            .collect())
+    }
+
     /// ADR-0111: Resume a held provider either via upstream verification probe
     /// (`force = false`) or explicit administrator manual reset (`force = true`).
     /// Returns `Ok(None)` when the provider does not exist.

@@ -1646,6 +1646,9 @@ CREATE INDEX vendor_atomic_boundary_facts_previous_idx ON vendor_atomic_boundary
 
 CREATE INDEX vendor_atomic_cells_admission_idx ON vendor_atomic_cells(principal, admission_id);
 
+CREATE INDEX vendor_atomic_cells_provider_idx
+    ON vendor_atomic_cells(provider_id);
+
 CREATE INDEX vendor_atomic_checkpoint_cells_provider_idx ON vendor_atomic_checkpoint_cells(provider_id, vendor_id);
 
 CREATE INDEX vendor_atomic_checkpoints_created_idx ON vendor_atomic_checkpoints(created_at_ms);

@@ -644,7 +644,9 @@ impl ProviderStore for MemoryStorage {
         let Some(index) = providers.iter().position(|provider| provider.id == id) else {
             return Ok(false);
         };
-        if providers[index].revision != expected.provider_revision {
+        if providers[index].revision != expected.provider_revision
+            || providers[index].credential_invalid()
+        {
             return Ok(false);
         }
         let oauth_status_version = self

@@ -141,16 +141,18 @@ impl AdminService {
         Ok(state)
     }
 
-    /// 供应商列表行内的清单概况：计数与用途支持一次聚合查询，同步状态按主键逐个读取（与列表其余按行读取一致）。
+    /// 供应商列表行内的清单概况：计数、用途与同步状态均批量读取，消除列表 N+1。
     pub async fn provider_model_inventories(
         &self,
         providers: &[Provider],
     ) -> anyhow::Result<std::collections::HashMap<String, ProviderModelInventory>> {
         let models = self.gw.storage.provider_models();
         let mut counts = models.count_by_provider().await?;
+        let provider_ids: Vec<String> = providers.iter().map(|p| p.id.clone()).collect();
+        let mut sync_states = models.list_sync_states(&provider_ids).await?;
         let mut inventories = std::collections::HashMap::with_capacity(providers.len());
         for provider in providers {
-            let state = models.sync_state(&provider.id).await?;
+            let state = sync_states.remove(&provider.id).unwrap_or_default();
             let counts = counts.remove(&provider.id).unwrap_or_default();
             let search_channel = provider_supports_web_search(&self.gw, provider);
             inventories.insert(

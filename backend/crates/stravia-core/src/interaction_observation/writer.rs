@@ -1562,7 +1562,16 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                 }
                 command => command,
             };
-            attribution.sweep(now());
+            if !matches!(
+                &command,
+                Some(WriterCommand::Event {
+                    event: RunEvent::ClientVisibleContentDelta { .. }
+                        | RunEvent::ModelThinkingDelta { .. },
+                    ..
+                })
+            ) {
+                attribution.sweep(now());
+            }
             if let Some(WriterCommand::Finalize {
                 run_id: Some(run_id),
                 ..

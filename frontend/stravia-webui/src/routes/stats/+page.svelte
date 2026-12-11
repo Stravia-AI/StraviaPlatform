@@ -380,7 +380,7 @@ const modelsQuery = createQuery(() => {
 })
 onMount(() => {
   const timer = setInterval(() => {
-    if (!live) return
+    if (!live || document.hidden) return
     const current = liveStatsWindow(spanMs)
     if (current.end_at !== window.end_at) window = current
   }, 30_000)

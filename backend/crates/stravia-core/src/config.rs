@@ -82,7 +82,7 @@ impl std::fmt::Debug for GatewayCacheConfig {
 impl Default for GatewayCacheConfig {
     fn default() -> Self {
         Self {
-            capacity_bytes: 16 * 1024 * 1024,
+            capacity_bytes: 64 * 1024 * 1024,
             redis_url: None,
         }
     }

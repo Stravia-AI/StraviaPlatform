@@ -533,6 +533,22 @@ impl AdminService {
             .and_then(|state| state.suspension()))
     }
 
+    pub async fn list_provider_allowance_suspensions(
+        &self,
+        provider_ids: &[String],
+    ) -> anyhow::Result<std::collections::HashMap<String, crate::db::models::AllowanceSuspension>>
+    {
+        Ok(self
+            .gw
+            .storage
+            .providers()
+            .list_allowance_suspensions(provider_ids)
+            .await?
+            .into_iter()
+            .filter_map(|(id, state)| state.suspension().map(|s| (id, s)))
+            .collect())
+    }
+
     /// Commits guard keys locally and registers a coalesced forced background
     /// read before returning; never waits for upstream allowance evidence.
     pub async fn replace_provider_allowance_guards(

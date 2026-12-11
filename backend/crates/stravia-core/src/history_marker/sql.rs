@@ -263,8 +263,20 @@ impl SqlHistoryMarkerStore {
         let Some(row) = self.row(principal, reference).await? else {
             return Ok(());
         };
+        let _ = self
+            .interrupt_if_stale_row(principal, reference, &row)
+            .await?;
+        Ok(())
+    }
+
+    async fn interrupt_if_stale_row(
+        &self,
+        principal: &str,
+        reference: &str,
+        row: &MarkerRow,
+    ) -> Result<bool, HistoryMarkerError> {
         if !matches!(row.execution_state.as_deref(), Some("pending" | "running")) {
-            return Ok(());
+            return Ok(false);
         }
         let now = Self::now();
         let deadline_expired = row
@@ -276,7 +288,7 @@ impl SqlHistoryMarkerStore {
             _ => false,
         };
         if !deadline_expired && !lease_expired {
-            return Ok(());
+            return Ok(false);
         }
         let (terminal_state, message) = if lease_expired {
             (
@@ -308,6 +320,7 @@ impl SqlHistoryMarkerStore {
             call,
         };
         let payload = super::content::encode_segment(&segment).map_err(segment_storage)?;
+        let mut interrupted = false;
         match self {
             Self::Sqlite(pool) => {
                 // 先读正文 scope 再写，原因同 `insert_thinking`。
@@ -328,7 +341,7 @@ impl SqlHistoryMarkerStore {
                 .bind(now)
                 .bind(principal)
                 .bind(reference)
-                .bind(row.execution_state.expect("stale execution state"))
+                .bind(row.execution_state.as_deref().expect("stale execution state"))
                 .bind(deadline_expired)
                 .bind(now)
                 .bind(deadline_expired)
@@ -342,6 +355,7 @@ impl SqlHistoryMarkerStore {
                         .await
                         .map_err(segment_storage)?;
                     transaction.commit().await.map_err(storage)?;
+                    interrupted = true;
                 } else {
                     transaction.rollback().await.map_err(storage)?;
                 }
@@ -364,7 +378,7 @@ impl SqlHistoryMarkerStore {
                 .bind(now)
                 .bind(principal)
                 .bind(reference)
-                .bind(row.execution_state.expect("stale execution state"))
+                .bind(row.execution_state.as_deref().expect("stale execution state"))
                 .bind(deadline_expired)
                 .bind(now)
                 .execute(&mut *transaction)
@@ -376,12 +390,13 @@ impl SqlHistoryMarkerStore {
                         .await
                         .map_err(segment_storage)?;
                     transaction.commit().await.map_err(storage)?;
+                    interrupted = true;
                 } else {
                     transaction.rollback().await.map_err(storage)?;
                 }
             }
         }
-        Ok(())
+        Ok(interrupted)
     }
 }
 
@@ -768,14 +783,19 @@ impl HistoryMarkerStore for SqlHistoryMarkerStore {
         principal: &Principal,
         reference: &str,
     ) -> Result<Option<ResolvedHistoryMarker>, HistoryMarkerError> {
-        self.interrupt_if_stale(&principal.continuation_key(), reference)
-            .await?;
-        let Some(row) = self.row(&principal.continuation_key(), reference).await? else {
+        let key = principal.continuation_key();
+        let Some(row) = self.row(&key, reference).await? else {
             return Ok(None);
         };
-        let mut resolved = self
-            .decode_rows(&principal.continuation_key(), vec![row])
-            .await?;
+        let row = if self.interrupt_if_stale_row(&key, reference, &row).await? {
+            let Some(refreshed) = self.row(&key, reference).await? else {
+                return Ok(None);
+            };
+            refreshed
+        } else {
+            row
+        };
+        let mut resolved = self.decode_rows(&key, vec![row]).await?;
         Ok(resolved.pop())
     }
 

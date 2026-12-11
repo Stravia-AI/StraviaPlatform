@@ -499,6 +499,48 @@ impl Gateway {
             model,
             kind,
             context,
+            true,
+        )
+        .await
+    }
+
+    /// 仅用于纯本地协议选择/能力探测的准备路径：沿用组件准入与快照校验，
+    /// 但绝不触发上游 OAuth 预刷新，也不做执行态二次快照重读。
+    pub(crate) async fn prepare_vendor_protocol_probe(
+        &self,
+        provider_id: &str,
+        model: Option<&str>,
+        kind: Operation,
+        context: &VendorCallContext,
+    ) -> anyhow::Result<PreparedVendorExecution> {
+        let vendor_id = {
+            let provider = tokio::select! {
+                biased;
+                _ = context.cancellation.cancelled() => return Err(RuntimeError::Cancelled.into()),
+                () = context.deadline.wait() => return Err(RuntimeError::DeadlineExceeded.into()),
+                result = self.storage.providers().get(provider_id) => result?,
+            }
+            .ok_or_else(|| anyhow::anyhow!("provider was not found"))?;
+            provider
+                .vendor
+                .as_deref()
+                .map(str::trim)
+                .filter(|vendor| !vendor.is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| anyhow::anyhow!("provider is not backed by a vendor plugin"))?
+        };
+
+        let (plugin, operation, data_epoch) = self.vendor_plugins.acquire(&vendor_id)?;
+        self.prepare_vendor_execution_with_admission(
+            &vendor_id,
+            plugin,
+            operation,
+            data_epoch,
+            provider_id,
+            model,
+            kind,
+            context,
+            false,
         )
         .await
     }
@@ -523,6 +565,7 @@ impl Gateway {
             model,
             kind,
             context,
+            true,
         )
         .await
     }
@@ -538,11 +581,17 @@ impl Gateway {
         model: Option<&str>,
         kind: Operation,
         context: &VendorCallContext,
+        allow_oauth_refresh: bool,
     ) -> anyhow::Result<PreparedVendorExecution> {
         let cancellation = operation.cancellation().clone();
         let prepare = async {
             let connection = self
-                .read_connection_after_admission(provider_id, vendor_id, model)
+                .read_connection_after_admission(
+                    provider_id,
+                    vendor_id,
+                    model,
+                    allow_oauth_refresh,
+                )
                 .await?;
             anyhow::ensure!(
                 connection.provider.is_enabled
@@ -685,12 +734,16 @@ impl Gateway {
                 credential_version,
                 started_at_micros: chrono::Utc::now().timestamp_micros(),
             };
-            if kind != Operation::Auth
+            if allow_oauth_refresh
+                && kind != Operation::Auth
                 && connection.provider.auth_mode.trim() == "oauth"
-                && connection
-                    .oauth
-                    .as_ref()
-                    .is_some_and(crate::admin::provider_oauth_needs_refresh)
+                && !connection.provider.credential_invalid()
+                && connection.oauth.as_ref().is_some_and(|oauth| {
+                    crate::admin::provider_oauth_needs_refresh(oauth)
+                        && !self
+                            .oauth_refresh
+                            .is_in_backoff(provider_id, &oauth.connection_id)
+                })
             {
                 // Auth 本身不触发预刷新；共享协调器只为刷新慢路径装箱。
                 self.admin()
@@ -704,7 +757,7 @@ impl Gateway {
                     )
                     .await?;
                 let current = self
-                    .read_connection_after_admission(provider_id, vendor_id, model)
+                    .read_connection_after_admission(provider_id, vendor_id, model, true)
                     .await?;
                 anyhow::ensure!(
                     same_provider_generation(&connection.provider, &current.provider)
@@ -1095,6 +1148,7 @@ impl Gateway {
         provider_id: &str,
         vendor_id: &str,
         model: Option<&str>,
+        verify_snapshot: bool,
     ) -> anyhow::Result<ConnectionSnapshot> {
         let provider = self
             .storage
@@ -1120,6 +1174,17 @@ impl Gateway {
             }
             None => None,
         };
+
+        if !verify_snapshot {
+            if provider.auth_mode.trim() == "oauth" {
+                anyhow::ensure!(oauth.is_some(), "provider OAuth credential is missing");
+            }
+            return Ok(ConnectionSnapshot {
+                provider,
+                oauth,
+                model: model_record,
+            });
+        }
 
         // Storage backends do not expose a cross-store transaction through the
         // aggregate interface. Re-reading all participating generations keeps

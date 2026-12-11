@@ -21,6 +21,38 @@ impl OAuthCredentialStore for SqliteOAuthCredentialStore {
         Ok(row)
     }
 
+    async fn list_for_providers(
+        &self,
+        provider_ids: &[String],
+    ) -> anyhow::Result<std::collections::HashMap<String, OAuthCredential>> {
+        let mut creds = std::collections::HashMap::with_capacity(provider_ids.len());
+        if provider_ids.is_empty() {
+            return Ok(creds);
+        }
+        for chunk in provider_ids.chunks(400) {
+            let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                "SELECT provider_id, connection_id, driver_key, scheme, access_token, refresh_token, \
+                 expires_at, resource_url, subject_id, scopes, meta, \
+                 status, status_version, last_error, last_refresh_at, \
+                 created_at, updated_at \
+                 FROM provider_oauth_credentials WHERE provider_id IN (",
+            );
+            let mut separated = query.separated(", ");
+            for id in chunk {
+                separated.push_bind(id);
+            }
+            separated.push_unseparated(")");
+            let rows = query
+                .build_query_as::<OAuthCredential>()
+                .fetch_all(&self.pool)
+                .await?;
+            for row in rows {
+                creds.insert(row.provider_id.clone(), row);
+            }
+        }
+        Ok(creds)
+    }
+
     async fn upsert(
         &self,
         provider_id: &str,
