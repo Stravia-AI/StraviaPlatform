@@ -1554,7 +1554,7 @@ fn process_sse_event(
                 let cached = usage
                     .get("total_cached_tokens")
                     .and_then(Value::as_u64)
-                    .unwrap_or(0) as u32;
+                    .map(|tokens| tokens as u32);
                 let output = usage
                     .get("total_output_tokens")
                     .and_then(Value::as_u64)
@@ -1577,7 +1577,7 @@ fn process_sse_event(
                         completion_tokens,
                         total_tokens,
                         required_components_known: true,
-                        cache_read_tokens: (cached > 0).then_some(cached),
+                        cache_read_tokens: cached,
                         reasoning_tokens: (thought > 0).then_some(thought),
                         cache_creation_tokens: None,
                         server_tool_use: None,

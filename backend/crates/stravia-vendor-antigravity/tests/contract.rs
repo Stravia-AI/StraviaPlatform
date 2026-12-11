@@ -5537,17 +5537,25 @@ async fn google_ai_ultra_channel_declares_google_catalog_scope_and_forwards_xhig
         "data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"model_output\"}}\n\n",
         "event: step.delta\n",
         "data: {\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"text\",\"text\":\"ok\"}}\n\n",
-        "event: interaction.completed\n",
-        "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"int_1\",\"usage\":{\"total_input_tokens\":5,\"total_output_tokens\":2}}}\n\n",
     );
+    let response_usage = Arc::new(Mutex::new(json!({})));
+    let upstream_usage = Arc::clone(&response_usage);
     let captured_body: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
     let capture = Arc::clone(&captured_body);
 
     let app = Router::new().fallback(move |_headers: HeaderMap, uri: OriginalUri, body: Bytes| {
         let capture = Arc::clone(&capture);
+        let usage = Arc::clone(&upstream_usage);
         async move {
             if uri.path().ends_with("/interactions:createPerUserQuota") {
                 *capture.lock() = Some(serde_json::from_slice(&body).unwrap());
+                let sse = format!(
+                    "{sse}event: interaction.completed\ndata: {}\n\n",
+                    json!({
+                        "event_type": "interaction.completed",
+                        "interaction": {"id": "int_1", "usage": usage.lock().clone()},
+                    }),
+                );
                 (StatusCode::OK, [("content-type", "text/event-stream")], sse).into_response()
             } else {
                 StatusCode::NOT_FOUND.into_response()
@@ -5674,28 +5682,50 @@ async fn google_ai_ultra_channel_declares_google_catalog_scope_and_forwards_xhig
         value: "xhigh".into(),
     });
 
-    let (infer_op, infer_payload) = OperationInput::Infer {
-        provider: ultra_provider,
-        request,
-    }
-    .encode_for_host()
-    .unwrap();
-    let output = runtime
-        .execute(
-            plugin,
-            "google-ai-ultra",
-            infer_op,
-            infer_payload,
-            OperationScope::new(
-                Arc::clone(&services) as Arc<dyn HostServices>,
-                CancellationToken::new(),
-                Deadline::from_now(Duration::from_secs(60)),
-                0,
-            ),
-        )
-        .await
+    // 明确上报的 0 与正值都须穿过真实 Wasm 边界；缺字段仍保持未知。
+    for cached in [Some(0u32), Some(3), None] {
+        let mut usage = json!({"total_input_tokens": 5, "total_output_tokens": 2});
+        if let Some(cached) = cached {
+            usage["total_cached_tokens"] = json!(cached);
+        }
+        *response_usage.lock() = usage;
+        services.deltas.lock().clear();
+
+        let (infer_op, infer_payload) = OperationInput::Infer {
+            provider: ultra_provider.clone(),
+            request: request.clone(),
+        }
+        .encode_for_host()
         .unwrap();
-    assert!(matches!(output, OperationOutput::Infer(_)));
+        let output = runtime
+            .execute(
+                plugin,
+                "google-ai-ultra",
+                infer_op,
+                infer_payload,
+                OperationScope::new(
+                    Arc::clone(&services) as Arc<dyn HostServices>,
+                    CancellationToken::new(),
+                    Deadline::from_now(Duration::from_secs(60)),
+                    0,
+                ),
+            )
+            .await
+            .unwrap();
+        let OperationOutput::Infer(response) = output else {
+            panic!("expected Infer output");
+        };
+        assert_eq!(response.usage.prompt_tokens, 5);
+        assert_eq!(response.usage.completion_tokens, 2);
+        assert_eq!(response.usage.cache_read_tokens, cached);
+        assert!(services.deltas.lock().iter().any(|delta| matches!(
+            delta,
+            AiStreamDelta::Usage(usage)
+                if usage.prompt_tokens == 5
+                    && usage.completion_tokens == 2
+                    && usage.cache_read_tokens == cached
+        )));
+    }
 
     let sent = captured_body.lock().clone().expect("request captured");
     assert_eq!(sent["generation_config"]["thinking_level"], "xhigh");
