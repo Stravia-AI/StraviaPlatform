@@ -208,8 +208,15 @@ impl VendorGuest for LifecycleContractVendor {
                 ],
                 network: NetworkDeclaration {
                     base_url_field: None,
-                    extra_origins: Vec::new(),
-                    field_origins: vec!["auxUrl".into()],
+                    extra_origins: serde_json::from_str(
+                        option_env!("STRAVIA_FIXTURE_ORIGINS_JSON").unwrap_or("[]"),
+                    )
+                    .expect("fixture origins must be valid declarations"),
+                    field_origins: serde_json::from_str(
+                        option_env!("STRAVIA_FIXTURE_FIELD_ORIGINS_JSON")
+                            .unwrap_or(r#"["auxUrl"]"#),
+                    )
+                    .expect("fixture field origins must be valid declarations"),
                 },
                 data_compat: DataCompatibility {
                     private_state_format: build_value("STRAVIA_FIXTURE_STATE_FORMAT", "1")

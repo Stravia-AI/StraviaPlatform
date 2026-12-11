@@ -78,6 +78,45 @@ impl PluginStore {
         source: &PluginSourceSummary,
         expected: Option<&PluginSourceSummary>,
     ) -> Result<()> {
+        self.put_source_inner(source, expected, false).await.map(|_| ())
+    }
+
+    /// 写入来源变更并推进自动更新授权代际，值未变化同样推进，使准备中的自动任务失效。
+    /// 持久后端在同一事务内先取门锁再写代际与来源行；仅内存存储返回 `false`，
+    /// 其代际设置由调用方在管理器锁内推进。失败的事务不留下任何变更。
+    pub(crate) async fn put_source_with_authorization(
+        &self,
+        source: &PluginSourceSummary,
+        expected: &PluginSourceSummary,
+    ) -> Result<bool> {
+        self.put_source_inner(source, Some(expected), true).await
+    }
+
+    /// 读取自动更新授权代际，缺失为 `0`；`None` 表示内存存储，由调用方读取其设置。
+    pub(crate) async fn get_automatic_revision(&self) -> Result<Option<String>> {
+        macro_rules! load {
+            ($pool:expr) => {{
+                let revision: Option<String> = sqlx::query_scalar(
+                    "SELECT value FROM settings WHERE name='vendor_plugin_auto_update_revision'",
+                )
+                .fetch_optional($pool)
+                .await?;
+                Ok(Some(revision.unwrap_or_else(|| "0".to_owned())))
+            }};
+        }
+        match &self.backend {
+            PluginStoreBackend::Memory(_) => Ok(None),
+            PluginStoreBackend::Sqlite(pool) => load!(pool),
+            PluginStoreBackend::Postgres(pool) => load!(pool),
+        }
+    }
+
+    async fn put_source_inner(
+        &self,
+        source: &PluginSourceSummary,
+        expected: Option<&PluginSourceSummary>,
+        advance_authorization: bool,
+    ) -> Result<bool> {
         anyhow::ensure!(
             expected.is_none_or(|old| old.id == source.id),
             "source identity mismatch"
@@ -115,8 +154,13 @@ impl PluginStore {
                 serde_json::to_string(&normalized)
             })
             .transpose()?;
-        macro_rules! put { ($pool:expr) => {{
+        macro_rules! put { ($pool:expr, $gate:literal, $revision:literal) => {{
             let mut tx = $pool.begin_write().await?;
+            if advance_authorization {
+                // 与安装事务同序：门锁 → 授权代际 → 来源行；条件写入失败时整笔回滚。
+                sqlx::query($gate).execute(&mut *tx).await?;
+                sqlx::query($revision).execute(&mut *tx).await?;
+            }
             let result = if let Some(old) = &expected_json {
                 sqlx::query("UPDATE vendor_plugin_sources SET source_json=$2, repository_id=$3, repository=$4, fingerprint=$5, trust_revision=$6, enabled=$7 WHERE id=$1 AND source_json=$8")
                     .bind(&source.id).bind(&json).bind(source.repository_id.to_string()).bind(&source.repository).bind(&source.fingerprint).bind(source.trust_revision).bind(source.enabled).bind(old).execute(&mut *tx).await?
@@ -130,7 +174,7 @@ impl PluginStore {
                 sqlx::query("UPDATE vendor_plugin_sources SET incomplete=$2 WHERE id=$1").bind(&source.id).bind(false).execute(&mut *tx).await?;
             }
             tx.commit().await?;
-            Ok(())
+            Ok(true)
         }} }
         match &self.backend {
             PluginStoreBackend::Memory(store) => {
@@ -156,10 +200,18 @@ impl PluginStore {
                     data.marketplace.incomplete.remove(&source.id);
                 }
                 data.marketplace.sources.insert(source.id.clone(), stored);
-                Ok(())
+                Ok(false)
             }
-            PluginStoreBackend::Sqlite(pool) => put!(pool),
-            PluginStoreBackend::Postgres(pool) => put!(pool),
+            PluginStoreBackend::Sqlite(pool) => put!(
+                pool,
+                "UPDATE vendor_atomic_revision SET revision=revision WHERE id=1",
+                "INSERT INTO settings (name,value,updated_at) VALUES ('vendor_plugin_auto_update_revision','1',datetime('now')) ON CONFLICT(name) DO UPDATE SET value=CAST(COALESCE(CAST(settings.value AS INTEGER),0)+1 AS TEXT),updated_at=excluded.updated_at"
+            ),
+            PluginStoreBackend::Postgres(pool) => put!(
+                pool,
+                "SELECT pg_advisory_xact_lock(7342179085017261)",
+                "INSERT INTO settings (name,value,updated_at) VALUES ('vendor_plugin_auto_update_revision','1',CURRENT_TIMESTAMP) ON CONFLICT(name) DO UPDATE SET value=(CASE WHEN settings.value ~ '^[0-9]+$' THEN settings.value::bigint ELSE 0 END+1)::text,updated_at=EXCLUDED.updated_at"
+            ),
         }
     }
 
@@ -685,6 +737,7 @@ mod tests {
             trust_revision: 1,
             enabled: true,
             include_prerelease: false,
+            auto_update: false,
             mirrored: None,
             checked_at: None,
             succeeded_at: None,

@@ -432,7 +432,7 @@ export const admin = {
     preview: (input: { url: string; fingerprint?: string | null }) =>
       request<SourcePreview>('POST', '/plugin-sources/preview', input),
     confirm: (input: { preview_id: string }) => request<PluginSourceSummary>('POST', '/plugin-sources', input),
-    update: (id: string, input: { enabled?: boolean; include_prerelease?: boolean }) =>
+    update: (id: string, input: { enabled?: boolean; include_prerelease?: boolean; auto_update?: boolean }) =>
       request<PluginSourceSummary>('PATCH', `/plugin-sources/${encodeURIComponent(id)}`, input),
     delete: (id: string) => request<void>('DELETE', `/plugin-sources/${encodeURIComponent(id)}`),
     trustPreview: (id: string) =>

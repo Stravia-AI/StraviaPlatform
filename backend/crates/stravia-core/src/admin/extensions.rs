@@ -2,6 +2,7 @@ use super::*;
 
 impl AdminService {
     pub async fn list_vendor_plugins(&self) -> anyhow::Result<Vec<crate::plugin::PluginSummary>> {
+        self.gw.vendor_plugins.synchronize(&self.gw).await?;
         self.gw.vendor_plugins.list(&self.gw).await
     }
 

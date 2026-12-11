@@ -153,8 +153,14 @@ def _create_connection(
 def _create_api_key(session: WebSession, route_ids: list[str]) -> dict[str, str]:
     status, body = session.request(
         "POST",
+        "/api/v1/projects",
+        {"name": "vendor lifecycle project", "model_ids": route_ids},
+    )
+    assert status == 200, body
+    status, body = session.request(
+        "POST",
         "/api/v1/api-keys",
-        {"name": "vendor lifecycle storage key", "model_ids": route_ids},
+        {"name": "vendor lifecycle storage key", "project_id": body["data"]["id"]},
     )
     assert status == 200, body
     return {"id": body["data"]["id"], "key": body["data"]["key"]}

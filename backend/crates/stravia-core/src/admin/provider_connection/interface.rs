@@ -114,7 +114,34 @@ impl<'a> ProviderConnection<'a> {
             .ok_or_else(|| anyhow::anyhow!("provider not found: {provider_id}"))
     }
 
+    async fn synchronize_saved(&self, provider_id: &str) -> anyhow::Result<()> {
+        let provider = self.get(provider_id).await?;
+        let vendor = provider
+            .vendor
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("provider vendor is missing"))?;
+        self.admin
+            .gw
+            .vendor_plugins
+            .synchronize_vendor(&self.admin.gw, vendor)
+            .await
+    }
+
     pub(crate) async fn save(&self, input: ProviderSave) -> anyhow::Result<Provider> {
+        match &input {
+            ProviderSave::Catalog { input, .. } | ProviderSave::Custom(input) => {
+                let vendor = match &input.source {
+                    ProviderSourceInput::Catalog { provider_id, .. } => provider_id,
+                    ProviderSourceInput::Custom { vendor, .. } => vendor,
+                };
+                self.admin
+                    .gw
+                    .vendor_plugins
+                    .synchronize_vendor(&self.admin.gw, vendor)
+                    .await?;
+            }
+            ProviderSave::Update { provider_id, .. } => self.synchronize_saved(provider_id).await?,
+        }
         let input = match input {
             ProviderSave::Catalog {
                 input,
@@ -150,6 +177,7 @@ impl<'a> ProviderConnection<'a> {
         provider_id: &str,
         options: CopyProviderOptions,
     ) -> anyhow::Result<Provider> {
+        self.synchronize_saved(provider_id).await?;
         self.admin.copy_provider_record(provider_id, options).await
     }
 
@@ -161,6 +189,25 @@ impl<'a> ProviderConnection<'a> {
         &self,
         input: ProviderReconnect,
     ) -> anyhow::Result<ProviderReconnectResult> {
+        match &input {
+            ProviderReconnect::Start(ProviderReconnectStart::Authorization {
+                candidate, ..
+            })
+            | ProviderReconnect::Start(ProviderReconnectStart::RefreshToken {
+                candidate, ..
+            }) => {
+                self.admin
+                    .gw
+                    .vendor_plugins
+                    .synchronize_vendor(&self.admin.gw, &candidate.vendor_id)
+                    .await?;
+            }
+            ProviderReconnect::Start(ProviderReconnectStart::Existing { provider_id }) => {
+                self.synchronize_saved(provider_id).await?;
+            }
+            // Completion continues the component pinned by the original session.
+            ProviderReconnect::Callback(_) => {}
+        }
         match input {
             ProviderReconnect::Start(ProviderReconnectStart::Authorization {
                 candidate,

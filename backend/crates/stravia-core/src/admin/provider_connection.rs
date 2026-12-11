@@ -109,6 +109,20 @@ impl AdminService {
         &self,
         input: ProviderConfigurationPreviewInput,
     ) -> anyhow::Result<ProviderConfigurationPreview> {
+        self.gw
+            .vendor_plugins
+            .synchronize_vendor(&self.gw, &input.vendor_id)
+            .await?;
+        self.preview_provider_configuration_current(input).await
+    }
+
+    /// Previews against the admitted snapshot after the caller synchronized.
+    /// Save/auth publication paths use this while holding their publication
+    /// fence: awaiting the update lock there would deadlock an incompatible drain.
+    pub(in crate::admin) async fn preview_provider_configuration_current(
+        &self,
+        input: ProviderConfigurationPreviewInput,
+    ) -> anyhow::Result<ProviderConfigurationPreview> {
         let descriptor = require_descriptor(&self.gw.vendor_plugins, &input.vendor_id)?;
         anyhow::ensure!(
             input.provider_id.is_some()
@@ -703,7 +717,6 @@ fn provider_configuration_credentials_with_oauth(
 }
 
 impl AdminService {
-
     pub async fn list_providers(&self) -> anyhow::Result<Vec<Provider>> {
         ProviderConnection::new(self).list().await
     }
@@ -885,7 +898,7 @@ impl AdminService {
                 let base_url = validate_provider_base_url(selected_base_url)?;
                 if auth_mode != "oauth" {
                     let preview = self
-                        .preview_provider_configuration(ProviderConfigurationPreviewInput {
+                        .preview_provider_configuration_current(ProviderConfigurationPreviewInput {
                             provider_id: None,
                             vendor_id: provider.id.clone(),
                             channel: channel.id.clone(),
@@ -1010,7 +1023,7 @@ impl AdminService {
                 let base_url = validate_provider_base_url(&base_url)?;
                 if !oauth_requested {
                     let preview = self
-                        .preview_provider_configuration(ProviderConfigurationPreviewInput {
+                        .preview_provider_configuration_current(ProviderConfigurationPreviewInput {
                             provider_id: None,
                             vendor_id: vendor.clone(),
                             channel: channel.id.clone(),
@@ -1315,7 +1328,7 @@ impl AdminService {
         )?;
         let base_url = validate_provider_base_url(raw_base_url)?;
         let preview = self
-            .preview_provider_configuration(ProviderConfigurationPreviewInput {
+            .preview_provider_configuration_current(ProviderConfigurationPreviewInput {
                 provider_id: Some(id.to_owned()),
                 vendor_id: vendor.clone(),
                 channel: channel.clone(),

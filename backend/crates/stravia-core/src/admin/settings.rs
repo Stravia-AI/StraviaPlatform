@@ -16,7 +16,14 @@ fn reject_removed_proxy_setting(key: &str) -> anyhow::Result<()> {
 }
 
 fn reject_managed_or_reserved_setting(key: &str) -> anyhow::Result<()> {
-    if key == "artifact_upload_signing_key"
+    if key == "vendor_plugin_auto_update" {
+        anyhow::bail!(
+            "removed setting; set auto_update on the plugin source instead"
+        );
+    }
+    if key == "vendor_plugin_auto_update_revision"
+        || key.starts_with("vendor_plugin_auto_update_status:")
+        || key == "artifact_upload_signing_key"
         || key == crate::worker::INSTANCE_ID_KEY
         || key == crate::worker::WORKER_HUB_CREDENTIALS_KEY_SETTING
     {
@@ -71,6 +78,7 @@ impl AdminService {
 
     // ── Settings ──
 
+    /// Read a public instance setting, rejecting reserved keys.
     pub async fn get_setting(&self, key: &str) -> anyhow::Result<Option<String>> {
         reject_managed_or_reserved_setting(key)?;
         if key == crate::outbound_proxy::SETTINGS_KEY {
@@ -111,6 +119,7 @@ impl AdminService {
         Ok(value)
     }
 
+    /// Validate and save a public instance setting, rejecting reserved keys.
     pub async fn set_setting(&self, key: &str, value: &str) -> anyhow::Result<()> {
         reject_managed_or_reserved_setting(key)?;
         if key == crate::outbound_proxy::SETTINGS_KEY {

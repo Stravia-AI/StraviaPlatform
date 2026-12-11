@@ -284,6 +284,12 @@ async fn check_draft(
     started: Instant,
     context: VendorCallContext,
 ) -> anyhow::Result<ProviderConnectionCheckResult> {
+    tokio::select! {
+        biased;
+        _ = context.cancellation.cancelled() => return Err(stravia_vendor_runtime::RuntimeError::Cancelled.into()),
+        () = context.deadline.wait() => return Err(stravia_vendor_runtime::RuntimeError::DeadlineExceeded.into()),
+        result = admin.gw.vendor_plugins.synchronize_vendor(&admin.gw, &configuration.vendor_id) => result?,
+    }
     if let Some(provider_id) = configuration.provider_id.as_deref()
         && provider_id != path_provider_id
     {

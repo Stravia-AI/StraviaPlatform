@@ -24,6 +24,8 @@ use super::store::{
 };
 use super::types::*;
 
+mod sync;
+
 const MAX_PREVIEWS: usize = 8;
 const PREVIEW_LIFETIME: Duration = Duration::from_secs(15 * 60);
 
@@ -132,6 +134,8 @@ pub(crate) struct VendorPlugins {
     artifacts: Option<PluginArtifacts>,
     pending: Mutex<HashMap<String, Pending>>,
     updates: Mutex<()>,
+    recovery_locks: parking_lot::Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>,
+    recovery_failures: RwLock<HashMap<String, sync::RecoveryFailure>>,
 }
 
 impl VendorPlugins {
@@ -262,6 +266,8 @@ impl VendorPlugins {
             artifacts,
             pending: Mutex::new(HashMap::new()),
             updates: Mutex::new(()),
+            recovery_locks: parking_lot::Mutex::new(HashMap::new()),
+            recovery_failures: RwLock::new(HashMap::new()),
         }))
     }
 
@@ -612,6 +618,50 @@ impl VendorPlugins {
         expected_canonical_format_version: Option<u32>,
         origin: Option<PluginInstallOrigin>,
     ) -> anyhow::Result<PluginPreview> {
+        let prepared = self
+            .prepare(
+                gw,
+                bytes,
+                source,
+                expected_vendor,
+                expected_version,
+                expected_canonical_format_version,
+                origin,
+            )
+            .await?;
+        let preview = prepared.preview.clone();
+        let mut pending = self.pending.lock().await;
+        pending.retain(|_, pending| {
+            if pending.preview.target_source == PluginSource::Builtin {
+                source != PluginSource::Builtin || pending.preview.vendor_id != preview.vendor_id
+            } else {
+                pending.created.elapsed() < PREVIEW_LIFETIME
+            }
+        });
+        anyhow::ensure!(
+            source == PluginSource::Builtin
+                || pending
+                    .values()
+                    .filter(|pending| pending.preview.target_source != PluginSource::Builtin)
+                    .count()
+                    < MAX_PREVIEWS,
+            "too many pending plugin updates; complete or let an existing preview expire"
+        );
+        pending.insert(preview.id.clone(), prepared);
+        Ok(preview)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn prepare(
+        &self,
+        gw: &Gateway,
+        bytes: Bytes,
+        source: PluginSource,
+        expected_vendor: Option<&str>,
+        expected_version: Option<&str>,
+        expected_canonical_format_version: Option<u32>,
+        origin: Option<PluginInstallOrigin>,
+    ) -> anyhow::Result<Pending> {
         anyhow::ensure!(
             !bytes.is_empty() && bytes.len() <= MAX_COMPONENT_BYTES,
             "plugin component must contain between 1 byte and 64 MiB"
@@ -624,17 +674,21 @@ impl VendorPlugins {
                 .ok_or_else(|| anyhow::anyhow!("bundled vendor component is unavailable"))?
                 .loaded
                 .clone(),
-            _ => self
-                .runtime
-                .load(&bytes)
-                .await
-                .map_err(|error| match error {
-                    error @ (stravia_vendor_runtime::LoadError::IncompatibleAbi { .. }
-                    | stravia_vendor_runtime::LoadError::RequiresNewerHost { .. }) => error.into(),
-                    _ => anyhow::anyhow!("invalid or incompatible vendor component"),
-                })?,
+            _ => self.runtime.load(&bytes).await?,
         };
-        let loaded = AdmittedPlugin::new(loaded, &self.shapes)?;
+        let loaded = match AdmittedPlugin::new(loaded, &self.shapes) {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                let digest = stravia_runtime_contract::protocol::ir::canonical::hash_hex(
+                    &Sha256::digest(&bytes).into(),
+                );
+                let error = stravia_vendor_runtime::LoadError::DescriptorInvalid(error.to_string());
+                if let Err(cache_error) = self.runtime.record_rejection(&digest, &error).await {
+                    tracing::warn!(%cache_error, "failed to cache plugin shape admission rejection");
+                }
+                return Err(error.into());
+            }
+        };
         let descriptor = loaded.component.descriptor();
         if source == PluginSource::Marketplace {
             anyhow::ensure!(
@@ -961,40 +1015,19 @@ impl VendorPlugins {
                 .ok_or_else(|| anyhow::anyhow!("plugin data epochs exhausted"))?,
             installed_at: chrono::Utc::now().timestamp_millis(),
         };
-        let mut pending = self.pending.lock().await;
-        pending.retain(|_, pending| {
-            if pending.preview.target_source == PluginSource::Builtin {
-                source != PluginSource::Builtin || pending.preview.vendor_id != descriptor.vendor_id
-            } else {
-                pending.created.elapsed() < PREVIEW_LIFETIME
-            }
-        });
-        anyhow::ensure!(
-            source == PluginSource::Builtin
-                || pending
-                    .values()
-                    .filter(|pending| pending.preview.target_source != PluginSource::Builtin)
-                    .count()
-                    < MAX_PREVIEWS,
-            "too many pending plugin updates; complete or let an existing preview expire"
-        );
-        pending.insert(
-            preview.id.clone(),
-            Pending {
-                preview: preview.clone(),
-                expected_revision: old.map(|record| record.revision),
-                provider_fingerprint: provider_fingerprint(&states, false)?,
-                data_fingerprint: provider_fingerprint(&states, true)?,
-                resolution_fingerprint,
-                scope_ids,
-                record,
-                loaded,
-                resets,
-                data_incompatible,
-                created: Instant::now(),
-            },
-        );
-        Ok(preview)
+        Ok(Pending {
+            preview,
+            expected_revision: old.map(|record| record.revision),
+            provider_fingerprint: provider_fingerprint(&states, false)?,
+            data_fingerprint: provider_fingerprint(&states, true)?,
+            resolution_fingerprint,
+            scope_ids,
+            record,
+            loaded,
+            resets,
+            data_incompatible,
+            created: Instant::now(),
+        })
     }
 
     pub(crate) async fn confirm(
@@ -1021,6 +1054,72 @@ impl VendorPlugins {
                 .remove(&input.preview_id)
                 .ok_or_else(|| anyhow::anyhow!("plugin update preview is no longer available"))?
         };
+        self.commit(gw, pending, None).await
+    }
+
+    /// 后台准备不登记管理员预览，不消费预览配额，也不授予任何丢弃数据或扩权许可。
+    pub(crate) async fn install_automatic(
+        &self,
+        gw: &Gateway,
+        verified: super::marketplace::VerifiedInstall,
+        authorization: &super::marketplace::AutomaticAuthorization,
+    ) -> Result<PluginSummary, super::marketplace::MarketError> {
+        use super::marketplace::MarketError;
+        let pending = self
+            .prepare(
+                gw,
+                verified.component.clone(),
+                PluginSource::Marketplace,
+                Some(&verified.release.vendor_id),
+                Some(&verified.release.version),
+                Some(verified.release.compatibility.canonical_format_version),
+                Some(verified.origin.clone()),
+            )
+            .await
+            .map_err(|error| {
+                error
+                    .downcast_ref::<stravia_vendor_runtime::LoadError>()
+                    .map(super::marketplace::admission_error)
+                    .unwrap_or_else(|| MarketError::new("install_failed", error.to_string()))
+            })?;
+        // 格式改变即使暂无连接数据也必须人工确认，不能用空影响列表放行。
+        if pending.data_incompatible || !pending.resets.is_empty() {
+            return Err(MarketError::new(
+                "data_reset_required",
+                "Plugin data compatibility changed; manual confirmation is required",
+            ));
+        }
+        if pending
+            .preview
+            .network_permissions
+            .iter()
+            .any(|permission| permission.added)
+        {
+            return Err(MarketError::new(
+                "network_permission_expansion",
+                "Outbound authorization may expand; manual confirmation is required",
+            ));
+        }
+        let _update = self.updates.lock().await;
+        let _policy = gw.marketplace.policy_guard().await;
+        gw.marketplace
+            .validate_automatic(gw, &verified.origin, authorization)
+            .await?;
+        self.commit(gw, pending, Some(authorization))
+            .await
+            .map_err(|error| {
+                super::marketplace::confirm_error(&error)
+                    .unwrap_or_else(|| MarketError::new("install_failed", error.to_string()))
+            })
+    }
+
+    /// 手动与持续授权共用同一不可变产物落盘、并发复检和事务提交路径。
+    async fn commit(
+        &self,
+        gw: &Gateway,
+        pending: Pending,
+        automatic: Option<&super::marketplace::AutomaticAuthorization>,
+    ) -> anyhow::Result<PluginSummary> {
         let vendor_id = &pending.record.vendor_id;
         anyhow::ensure!(
             self.entries
@@ -1078,9 +1177,28 @@ impl VendorPlugins {
                 || provider_fingerprint(&current, true)? == pending.data_fingerprint,
             "plugin data changed; review the update again"
         );
-        self.store
-            .install(&pending.record, pending.expected_revision, &pending.resets)
-            .await?;
+        if let Some(authorization) = automatic {
+            let providers: Vec<_> = current
+                .iter()
+                .map(|state| (state.provider.id.as_str(), state.provider.revision))
+                .collect();
+            self.store
+                .install_automatic(
+                    &pending.record,
+                    pending.expected_revision,
+                    &super::store::AutomaticInstall {
+                        revision: &authorization.revision,
+                        include_prerelease: authorization.include_prerelease,
+                        scope_ids: &pending.scope_ids,
+                        providers: &providers,
+                    },
+                )
+                .await?;
+        } else {
+            self.store
+                .install(&pending.record, pending.expected_revision, &pending.resets)
+                .await?;
+        }
         let vendor_id = vendor_id.clone();
         // 本地插件已落盘；预览期编译的产物沿用，空闲后释放并按摘要恢复。
         // 内置版本沿用内嵌来源的句柄。

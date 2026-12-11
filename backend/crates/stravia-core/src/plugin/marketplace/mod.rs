@@ -1,10 +1,16 @@
 //! Signed, administrator-trusted vendor plugin sources and marketplace.
+mod automatic;
+#[cfg(test)]
+mod automatic_tests;
 pub mod client;
 mod install;
 #[cfg(test)]
 mod tests;
 mod view;
 
+pub(crate) use automatic::AutomaticAuthorization;
+pub use automatic::AutoUpdateStatus;
+pub(crate) use install::VerifiedInstall;
 pub use install::{PreviewInstallRequest, Progress};
 pub use view::{MarketplaceEntry, MarketplaceRelease, MarketplaceView};
 
@@ -62,6 +68,15 @@ impl std::fmt::Display for MarketError {
 }
 impl std::error::Error for MarketError {}
 
+pub(crate) fn admission_error(error: &stravia_vendor_runtime::LoadError) -> MarketError {
+    use stravia_vendor_runtime::LoadError;
+    let code = match error {
+        LoadError::CompilationCache(_) | LoadError::DescriptorExecution(_) => "install_failed",
+        _ => "host_incompatible",
+    };
+    MarketError::new(code, error.to_string())
+}
+
 /// Preserve actionable marketplace trust failures from the atomic install transaction.
 pub fn confirm_error(error: &anyhow::Error) -> Option<MarketError> {
     use crate::plugin::store::PluginStorageError;
@@ -109,6 +124,9 @@ pub struct PluginSourceSummary {
     pub trust_revision: i64,
     pub enabled: bool,
     pub include_prerelease: bool,
+    /// 来源级自动更新开关，默认关闭；随 `source_json` 持久化，缺失即关闭。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub auto_update: bool,
     pub mirrored: Option<bool>,
     pub checked_at: Option<i64>,
     pub succeeded_at: Option<i64>,
@@ -169,6 +187,9 @@ pub struct PluginMarketplace {
     previews: Mutex<HashMap<String, PendingSource>>,
     refresh_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     active_refreshes: Arc<Mutex<HashMap<String, usize>>>,
+    automatic_work: Mutex<(bool, bool)>,
+    automatic_coordinator: tokio::sync::Mutex<()>,
+    policy_updates: tokio::sync::Mutex<()>,
 }
 
 struct ActiveRefreshGuard {
@@ -210,6 +231,9 @@ impl PluginMarketplace {
             previews: Mutex::new(HashMap::new()),
             refresh_locks: Mutex::new(HashMap::new()),
             active_refreshes: Arc::new(Mutex::new(HashMap::new())),
+            automatic_work: Mutex::new((false, false)),
+            automatic_coordinator: tokio::sync::Mutex::new(()),
+            policy_updates: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -229,6 +253,7 @@ impl PluginMarketplace {
         }
         let marketplace = Arc::clone(self);
         let cancel = gw.lifecycle.cancellation.clone();
+        let gateway = gw.clone();
         gw.lifecycle.spawn(async move {
             let source = match marketplace.store.get_source(&source_id).await {
                 Ok(Some(source)) if source.enabled => source,
@@ -246,6 +271,7 @@ impl PluginMarketplace {
                     {
                         tracing::warn!(%source_id, %error, "Background plugin source refresh failed");
                     }
+                    marketplace.spawn_automatic_evaluation(&gateway);
                 }
             }
         });
@@ -268,6 +294,7 @@ impl PluginMarketplace {
             trust_revision: 1,
             enabled: true,
             include_prerelease,
+            auto_update: false,
             mirrored: None,
             checked_at: None,
             succeeded_at: None,
@@ -597,6 +624,7 @@ impl PluginMarketplace {
                 trust_revision: 1,
                 enabled: true,
                 include_prerelease: false,
+                auto_update: false,
                 mirrored: Some(p.mirrored),
                 checked_at: None,
                 succeeded_at: None,
@@ -636,11 +664,15 @@ impl PluginMarketplace {
     ) -> Result<PluginSourceSummary, MarketError> {
         self.confirm_source(session, preview_id, Some(id)).await
     }
+    /// 更新来源开关。写入「自动更新」时同一事务推进授权代际，再异步评估已有候选；
+    /// 其余字段沿用普通条件写入。失败不报告成功，此操作不添加来源或信任公钥。
     pub async fn patch_source(
-        &self,
+        self: &Arc<Self>,
+        gw: &Gateway,
         id: &str,
         enabled: Option<bool>,
         include_prerelease: Option<bool>,
+        auto_update: Option<bool>,
     ) -> Result<PluginSourceSummary, MarketError> {
         let mut source = self
             .store
@@ -670,10 +702,17 @@ impl PluginMarketplace {
             source.include_prerelease = v;
             source.succeeded_at = None;
         }
-        self.store
-            .put_source(&source, Some(&expected))
-            .await
-            .map_err(storage_error)?;
+        if let Some(v) = auto_update {
+            source.auto_update = v;
+        }
+        if auto_update.is_some() {
+            self.set_source_auto_update(gw, &source, &expected).await?;
+        } else {
+            self.store
+                .put_source(&source, Some(&expected))
+                .await
+                .map_err(storage_error)?;
+        }
         Ok(source)
     }
     pub async fn delete_source(&self, id: &str) -> Result<(), MarketError> {
@@ -716,11 +755,13 @@ impl PluginMarketplace {
             .into_iter()
             .filter(|s| s.enabled && id.is_none_or(|id| id == s.id))
             .collect::<Vec<_>>();
-        self.refresh_sources(targets).await?;
+        let refreshed = self.refresh_sources(gw, targets).await;
+        self.evaluate_automatic(gw).await?;
+        refreshed?;
         self.view(gw).await
     }
 
-    pub async fn refresh_due(&self, _gw: &Gateway) -> Result<(), MarketError> {
+    pub async fn refresh_due(&self, gw: &Gateway) -> Result<(), MarketError> {
         let current_ts = now();
         let targets = self
             .store
@@ -730,10 +771,16 @@ impl PluginMarketplace {
             .into_iter()
             .filter(|s| source_is_due(s, current_ts))
             .collect::<Vec<_>>();
-        self.refresh_sources(targets).await
+        let refreshed = self.refresh_sources(gw, targets).await;
+        self.evaluate_automatic(gw).await?;
+        refreshed
     }
 
-    async fn refresh_sources(&self, targets: Vec<PluginSourceSummary>) -> Result<(), MarketError> {
+    async fn refresh_sources(
+        &self,
+        gw: &Gateway,
+        targets: Vec<PluginSourceSummary>,
+    ) -> Result<(), MarketError> {
         let mut failure = None;
         let mut stream = stream::iter(targets)
             .map(|source| async move {
@@ -743,6 +790,7 @@ impl PluginMarketplace {
             })
             .buffered(MAX_CONCURRENT_SOURCE_REFRESHES);
         while let Some((source_id, result)) = stream.next().await {
+            gw.vendor_plugins.clear_recovery_failures(&source_id);
             if let Err(error) = result
                 && error.code != "source_changed"
             {

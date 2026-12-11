@@ -684,20 +684,56 @@ impl MarketSession<'_> {
                 "Release asset exceeds its size limit",
             ));
         }
+        let bytes = self
+            .pinned_asset(repository, &release.tag, filename, limit, progress)
+            .await?;
+        if bytes.len() as u64 != asset.size {
+            return Err(error(
+                "artifact_corrupt",
+                "Release asset size does not match metadata",
+            ));
+        }
+        Ok(bytes)
+    }
+
+    /// 从固定仓库及 Release tag 补齐历史安装；大小有界，调用方必须校验已提交的签名和摘要。
+    /// 不要求该 Release 仍在有限页数的发现列表中，也不解析任意下载地址。
+    pub(crate) async fn pinned_asset(
+        &self,
+        repository: &Repository,
+        tag: &str,
+        filename: &str,
+        limit: usize,
+        progress: Option<DownloadProgress>,
+    ) -> Result<Vec<u8>, MarketError> {
+        if tag.is_empty()
+            || tag == "."
+            || tag == ".."
+            || tag.chars().any(char::is_control)
+            || filename.is_empty()
+            || filename == "."
+            || filename == ".."
+            || filename
+                .chars()
+                .any(|c| c.is_control() || c == '/' || c == '\\')
+        {
+            return Err(error("artifact_corrupt", "Invalid pinned release asset"));
+        }
+        let limit = limit.min(MAX_ARTIFACT);
         // The caller resolves and pins identity once for the entire operation.
         let current = repository;
         let (owner, repo) = current.name.split_once('/').expect("validated name");
         let url = if repository.mirrored {
             MarketClient::updater_path(
                 &self.base,
-                &[owner, repo, "releases", &release.tag, "assets", filename],
+                &[owner, repo, "releases", tag, "assets", filename],
             )?
         } else {
             let mut url = self.market.web_base();
             url.path_segments_mut()
                 .expect("hierarchical URL")
                 .pop_if_empty()
-                .extend([owner, repo, "releases", "download", &release.tag, filename]);
+                .extend([owner, repo, "releases", "download", tag, filename]);
             url
         };
         let (status, bytes) = self
@@ -708,12 +744,6 @@ impl MarketSession<'_> {
             return Err(error(
                 "network",
                 format!("Asset request returned HTTP {status}"),
-            ));
-        }
-        if bytes.len() as u64 != asset.size {
-            return Err(error(
-                "artifact_corrupt",
-                "Release asset size does not match metadata",
             ));
         }
         Ok(bytes)

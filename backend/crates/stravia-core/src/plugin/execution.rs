@@ -365,6 +365,7 @@ struct ConnectionSnapshot {
 impl Gateway {
     /// Captures the currently loaded component and data epoch for an
     /// unpersisted connection candidate without retaining an operation lease.
+    /// The caller must synchronize installations before capturing the scope.
     /// Execution reacquires admission and validates this epoch before use.
     pub(crate) fn create_vendor_session_scope(
         &self,
@@ -489,6 +490,12 @@ impl Gateway {
                 .ok_or_else(|| anyhow::anyhow!("provider is not backed by a vendor plugin"))?
         };
 
+        tokio::select! {
+            biased;
+            _ = context.cancellation.cancelled() => return Err(RuntimeError::Cancelled.into()),
+            () = context.deadline.wait() => return Err(RuntimeError::DeadlineExceeded.into()),
+            result = self.vendor_plugins.synchronize_vendor(self, &vendor_id) => result?,
+        }
         let (plugin, operation, data_epoch) = self.vendor_plugins.acquire(&vendor_id)?;
         self.prepare_vendor_execution_with_admission(
             &vendor_id,
@@ -530,6 +537,12 @@ impl Gateway {
                 .ok_or_else(|| anyhow::anyhow!("provider is not backed by a vendor plugin"))?
         };
 
+        tokio::select! {
+            biased;
+            _ = context.cancellation.cancelled() => return Err(RuntimeError::Cancelled.into()),
+            () = context.deadline.wait() => return Err(RuntimeError::DeadlineExceeded.into()),
+            result = self.vendor_plugins.synchronize_vendor(self, &vendor_id) => result?,
+        }
         let (plugin, operation, data_epoch) = self.vendor_plugins.acquire(&vendor_id)?;
         self.prepare_vendor_execution_with_admission(
             &vendor_id,
@@ -586,12 +599,7 @@ impl Gateway {
         let cancellation = operation.cancellation().clone();
         let prepare = async {
             let connection = self
-                .read_connection_after_admission(
-                    provider_id,
-                    vendor_id,
-                    model,
-                    allow_oauth_refresh,
-                )
+                .read_connection_after_admission(provider_id, vendor_id, model, allow_oauth_refresh)
                 .await?;
             anyhow::ensure!(
                 connection.provider.is_enabled

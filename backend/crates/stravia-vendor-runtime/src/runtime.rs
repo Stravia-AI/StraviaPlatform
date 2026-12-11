@@ -130,6 +130,7 @@ pub struct VendorRuntime {
     idle_unload: Option<Duration>,
     /// 已通过准入校验的组件记录，让启动可以跳过对这些组件的实例化校验。
     admissions: Option<Arc<AdmissionRecords>>,
+    rejections: Arc<admission::Rejections>,
     cache: Option<Arc<CompilationCache>>,
     /// 启用 Wasmtime 池化分配器时用于排队控制并发槽位，避免突发并发触发池满报错。
     pool_slots: Option<Arc<Semaphore>>,
@@ -381,6 +382,7 @@ impl VendorRuntime {
             compiled: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_COMPILED_ENTRIES))),
             idle_unload,
             admissions: None,
+            rejections: Arc::new(admission::Rejections::default()),
             cache,
             pool_slots,
             epoch_ticker,
@@ -424,7 +426,7 @@ impl VendorRuntime {
             let mut entries = self
                 .compiled
                 .lock()
-                .map_err(|_| LoadError::InvalidComponent("component cache lock poisoned".into()))?;
+                .map_err(|_| LoadError::CompilationCache("component cache lock poisoned".into()))?;
             if let Some(index) = entries.iter().position(|entry| entry.digest == *digest) {
                 let entry = entries.remove(index).expect("located compiled entry");
                 let slot = Arc::clone(&entry.component);
@@ -487,7 +489,32 @@ impl VendorRuntime {
     /// blueprint.
     pub async fn load(&self, bytes: &[u8]) -> Result<LoadedPlugin, LoadError> {
         let digest = stravia_runtime_contract::protocol::ir::canonical::hash_bytes(bytes);
-        let identity = stravia_runtime_contract::identifier::encode_digest(&digest);
+        let result = self.load_component(bytes, digest).await;
+        if let Err(error) = &result {
+            let digest_hex = stravia_runtime_contract::protocol::ir::canonical::hash_hex(&digest);
+            if let Err(cache_error) = self.record_rejection(&digest_hex, error).await {
+                tracing::warn!(%cache_error, "cannot persist component rejection");
+            }
+        } else {
+            self.rejections.forget(&digest);
+            if let Some(records) = self.admissions.clone() {
+                match tokio::task::spawn_blocking(move || records.forget_rejection(&digest)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        tracing::warn!(%error, "cannot remove obsolete component rejection")
+                    }
+                    Err(error) => tracing::warn!(%error, "component rejection removal task failed"),
+                }
+            }
+        }
+        result
+    }
+
+    async fn load_component(
+        &self,
+        bytes: &[u8],
+        digest: [u8; 32],
+    ) -> Result<LoadedPlugin, LoadError> {
         let component = self
             .compiled_component(&digest, || async { self.compile_component(bytes, &digest) })
             .await?;
@@ -502,7 +529,7 @@ impl VendorRuntime {
                 Resident::new(component, prepared),
             ),
             descriptor,
-            identity,
+            stravia_runtime_contract::identifier::encode_digest(&digest),
         ))
     }
 
@@ -947,9 +974,9 @@ impl VendorRuntime {
             .map_err(|error| LoadError::DescriptorExecution(error.to_string()))?;
         let instance_pre = linker
             .instantiate_pre(component)
-            .map_err(|error| LoadError::DescriptorExecution(error.to_string()))?;
+            .map_err(|error| LoadError::IncompatibleComponent(error.to_string()))?;
         bindings::VendorPre::new(instance_pre)
-            .map_err(|error| LoadError::DescriptorExecution(error.to_string()))
+            .map_err(|error| LoadError::IncompatibleComponent(error.to_string()))
     }
 
     async fn read_descriptor(

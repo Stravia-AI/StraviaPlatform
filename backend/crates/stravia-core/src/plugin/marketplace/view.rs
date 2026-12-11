@@ -16,6 +16,7 @@ pub struct MarketplaceView {
     pub entries: Vec<MarketplaceEntry>,
     pub update_count: usize,
     pub refreshing: bool,
+    pub auto_updates: Vec<super::AutoUpdateStatus>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -136,18 +137,6 @@ pub(super) fn compatibility(release: &CatalogRelease) -> Option<String> {
         return Some(format!(
             "Requires host {}",
             release.compatibility.host_version_req
-        ));
-    }
-    if release.compatibility.wit_version != "0.6.0" {
-        return Some(format!(
-            "Requires WIT {}",
-            release.compatibility.wit_version
-        ));
-    }
-    if release.compatibility.canonical_format_version != 1 {
-        return Some(format!(
-            "Requires canonical format {}",
-            release.compatibility.canonical_format_version
         ));
     }
     None
@@ -321,7 +310,8 @@ impl PluginMarketplace {
                         .find(|r| {
                             r.compatible
                                 && !r.conflict
-                                && Version::parse(&r.catalog.version).is_ok_and(|v| v > version)
+                                && Version::parse(&r.catalog.version)
+                                    .is_ok_and(|v| v.cmp_precedence(&version).is_gt())
                         })
                         .cloned();
                 }
@@ -333,7 +323,11 @@ impl PluginMarketplace {
                 }
             }
         }
+        let auto_updates = self
+            .auto_update_statuses(gw, &sources, installed.values())
+            .await?;
         Ok(MarketplaceView {
+            auto_updates,
             sources,
             entries,
             update_count,

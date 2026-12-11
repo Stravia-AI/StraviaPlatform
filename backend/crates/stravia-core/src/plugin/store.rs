@@ -18,7 +18,10 @@ mod atomic_journal_gc;
 #[cfg(test)]
 #[path = "atomic_journal_tests.rs"]
 mod atomic_journal_tests;
+mod automatic;
 mod marketplace;
+
+pub(super) use automatic::AutomaticInstall;
 
 /// Storage-backed vendor plugin packages and their provider-scoped state.
 #[derive(Clone)]
@@ -233,7 +236,7 @@ pub(crate) enum PluginStorageError {
     Storage,
 }
 
-fn parse_install_origin(
+pub(super) fn parse_install_origin(
     next: &InstalledPlugin,
 ) -> Result<Option<crate::plugin::types::PluginInstallOrigin>, PluginStorageError> {
     next.origin
@@ -349,6 +352,7 @@ async fn install_memory(
     next: &InstalledPlugin,
     expected_revision: Option<i64>,
     resets: &[ProviderReset],
+    automatic: Option<&AutomaticInstall<'_>>,
 ) -> Result<(), PluginStorageError> {
     // All multi-store memory mutations take locks in this order. Provider deletion
     // follows the same order before it reaches plugin data.
@@ -357,12 +361,24 @@ async fn install_memory(
     let mut oauth_credentials = store.oauth_credentials.credentials.write().await;
     let mut data = store.data.write().await;
 
+    if let Some(automatic) = automatic {
+        automatic.validate_providers(providers.iter().map(|provider| {
+            (
+                provider.id.as_str(),
+                provider.vendor.as_deref(),
+                provider.revision,
+            )
+        }))?;
+    }
     if let Some(origin) = parse_install_origin(next)? {
         let source = data
             .marketplace
             .sources
             .get(&origin.source_id)
             .ok_or(PluginStorageError::Changed)?;
+        if let Some(automatic) = automatic {
+            automatic.validate_install(next, data.installed.get(&next.vendor_id), source)?;
+        }
         if !source.enabled
             || source.trust_revision != origin.trust_revision
             || source.repository_id != origin.repository_id
@@ -389,6 +405,10 @@ async fn install_memory(
         {
             return Err(PluginStorageError::VersionConflict);
         }
+    }
+
+    if automatic.is_some() && (next.origin.is_none() || !resets.is_empty()) {
+        return Err(PluginStorageError::Changed);
     }
 
     let revision_matches = match expected_revision {
@@ -1277,6 +1297,32 @@ impl PluginStore {
         expected_revision: Option<i64>,
         resets: &[ProviderReset],
     ) -> Result<(), PluginStorageError> {
+        self.install_authorized(next, expected_revision, resets, None)
+            .await
+    }
+
+    /// Commits a same-origin, strictly higher market version without resetting
+    /// data. SQL backends recheck policy revision, authorization, source trust
+    /// and channel in the installation transaction. The caller must hold the
+    /// manager settings lock for the memory backend. A stale authorization or
+    /// installation returns `Changed` without modifying the installed package.
+    pub(crate) async fn install_automatic(
+        &self,
+        next: &InstalledPlugin,
+        expected_revision: Option<i64>,
+        automatic: &AutomaticInstall<'_>,
+    ) -> Result<(), PluginStorageError> {
+        self.install_authorized(next, expected_revision, &[], Some(automatic))
+            .await
+    }
+
+    async fn install_authorized(
+        &self,
+        next: &InstalledPlugin,
+        expected_revision: Option<i64>,
+        resets: &[ProviderReset],
+        automatic: Option<&AutomaticInstall<'_>>,
+    ) -> Result<(), PluginStorageError> {
         let volatile = self.volatile_store();
         let guard = match &volatile {
             Some(store) => Some(store.lock().await),
@@ -1293,7 +1339,9 @@ impl PluginStore {
             .config_projection
             .as_ref()
             .map(|projection| projection.begin());
-        let result = self.install_inner(next, expected_revision, resets).await;
+        let result = self
+            .install_inner(next, expected_revision, resets, automatic)
+            .await;
         if result.is_ok()
             && let Some(guard) = &guard
         {
@@ -1324,11 +1372,30 @@ impl PluginStore {
         next: &InstalledPlugin,
         expected_revision: Option<i64>,
         resets: &[ProviderReset],
+        automatic: Option<&AutomaticInstall<'_>>,
     ) -> Result<(), PluginStorageError> {
         macro_rules! install {
-    ($pool:expr, $lock:literal, $source:literal) => {{
+    ($pool:expr, $lock:literal, $source:literal, $settings:literal, $configuration_lock:expr) => {{
         let mut tx = $pool.begin_write().await.map_err(storage_error)?;
         sqlx::query($lock).execute(&mut *tx).await.map_err(storage_error)?;
+        if let Some(automatic) = automatic {
+            let settings: Vec<(String, String)> = sqlx::query_as($settings)
+                .fetch_all(&mut *tx).await.map_err(storage_error)?;
+            automatic.validate_settings(&settings)?;
+            if next.origin.is_none() || !resets.is_empty() {
+                return Err(PluginStorageError::Changed);
+            }
+            // PostgreSQL 的普通配置写入不取插件门锁；表级共享锁也覆盖新建与改绑。
+            // SQLite 的 begin_write 已排除所有并发写入。
+            if let Some(lock) = $configuration_lock {
+                sqlx::query(lock).execute(&mut *tx).await.map_err(storage_error)?;
+            }
+            let providers: Vec<(String, Option<String>, i64)> = sqlx::query_as("SELECT id, vendor, revision FROM providers")
+                .fetch_all(&mut *tx).await.map_err(storage_error)?;
+            automatic.validate_providers(providers.iter().map(|(id, vendor, revision)| {
+                (id.as_str(), vendor.as_deref(), *revision)
+            }))?;
+        }
         if let Some(origin) = parse_install_origin(next)? {
             let source: Option<(String, String, String, i64, bool)> = sqlx::query_as($source)
                 .bind(&origin.source_id).fetch_optional(&mut *tx).await.map_err(storage_error)?;
@@ -1336,6 +1403,11 @@ impl PluginStore {
                 return Err(PluginStorageError::Changed);
             };
             let source: crate::plugin::marketplace::PluginSourceSummary = serde_json::from_str(&json).map_err(|_| PluginStorageError::Storage)?;
+            if let Some(automatic) = automatic {
+                let previous: Option<InstalledPlugin> = sqlx::query_as("SELECT vendor_id, version, source, descriptor, digest, revision, data_epoch, installed_at, origin FROM vendor_plugins WHERE vendor_id=$1")
+                    .bind(&next.vendor_id).fetch_optional(&mut *tx).await.map_err(storage_error)?;
+                automatic.validate_install(next, previous.as_ref(), &source)?;
+            }
             if !enabled || revision != origin.trust_revision || repository_id != origin.repository_id.to_string()
                 || fingerprint != origin.public_key_fingerprint {
                 return Err(PluginStorageError::Changed);
@@ -1498,17 +1570,21 @@ impl PluginStore {
             }
         match &self.backend {
             PluginStoreBackend::Memory(store) => {
-                install_memory(store, next, expected_revision, resets).await
+                install_memory(store, next, expected_revision, resets, automatic).await
             }
             PluginStoreBackend::Sqlite(pool) => install!(
                 pool,
                 "UPDATE vendor_atomic_revision SET revision=revision WHERE id=1",
-                "SELECT repository_id, fingerprint, source_json, trust_revision, enabled FROM vendor_plugin_sources WHERE id=$1"
+                "SELECT repository_id, fingerprint, source_json, trust_revision, enabled FROM vendor_plugin_sources WHERE id=$1",
+                "SELECT name, value FROM settings WHERE name='vendor_plugin_auto_update_revision'",
+                None::<&str>
             ),
             PluginStoreBackend::Postgres(pool) => install!(
                 pool,
                 "SELECT pg_advisory_xact_lock(7342179085017261)",
-                "SELECT repository_id, fingerprint, source_json, trust_revision, enabled FROM vendor_plugin_sources WHERE id=$1 FOR UPDATE"
+                "SELECT repository_id, fingerprint, source_json, trust_revision, enabled FROM vendor_plugin_sources WHERE id=$1 FOR UPDATE",
+                "SELECT name, value FROM settings WHERE name='vendor_plugin_auto_update_revision' FOR UPDATE",
+                Some("LOCK TABLE providers IN SHARE MODE")
             ),
         }
     }

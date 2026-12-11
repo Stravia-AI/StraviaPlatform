@@ -220,6 +220,7 @@ impl VendorCatalogSync {
     /// and WebSockets stay unavailable and no provider identity reaches the
     /// guest through host imports.
     async fn run(&self, request: CatalogSyncRequest) -> anyhow::Result<CatalogSyncOutcome> {
+        self.plugins.synchronize_catalog().await?;
         let (plugin, operation, _epoch) = self.plugins.acquire_fallback_package()?;
         let cancellation = CancellationToken::new();
         let deadline = Deadline::fixed(Instant::now() + SYNC_DEADLINE);

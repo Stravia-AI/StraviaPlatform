@@ -243,7 +243,7 @@ export async function prepareApp(page: Page): Promise<void> {
     const path = new URL(request.url()).pathname.replace('/api/v1', '')
 
     if (path === '/plugin-marketplace') {
-      await route.fulfill({ json: { data: { sources: [], entries: [], update_count: 0 } } })
+      await route.fulfill({ json: { data: { sources: [], entries: [], update_count: 0, auto_updates: [] } } })
       return
     }
     if (path === '/startup') {

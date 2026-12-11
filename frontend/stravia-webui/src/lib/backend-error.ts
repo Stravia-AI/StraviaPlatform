@@ -158,6 +158,15 @@ export function catalogSelectionStale(error: unknown): boolean {
 export function localizeMarketplaceError(error: unknown, locale: Locale = getLocale()): string {
   const options = { locale }
   switch (resolveErrorPayload(error).payload?.code) {
+    case 'data_reset_required':
+      return m.market_auto_update_data_reset({}, options)
+    case 'network_permission_expansion':
+      return m.market_auto_update_network_expansion({}, options)
+    case 'host_incompatible':
+    case 'newer_host':
+      return m.market_auto_update_host_reason({}, options)
+    case 'source_changed':
+      return m.market_auto_update_source_changed({}, options)
     case 'not_cataloged':
       return m.plugin_sources_error_not_cataloged({}, options)
     case 'key_changed':
@@ -176,6 +185,8 @@ export function localizeMarketplaceError(error: unknown, locale: Locale = getLoc
       return m.market_error_incompatible({}, options)
     case 'artifact_corrupt':
       return m.market_error_artifact_corrupt({}, options)
+    case 'install_failed':
+      return m.market_error_install_failed({}, options)
     case 'preview_expired':
       return m.market_error_preview_expired({}, options)
     case 'source_disabled':

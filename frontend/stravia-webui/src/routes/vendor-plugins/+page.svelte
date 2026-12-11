@@ -126,8 +126,24 @@ function parseVendorPluginsView(value: unknown): Partial<VendorPluginsSnapshot> 
 const storedView = readViewState(VIEW_STORAGE_KEY, parseVendorPluginsView)
 const marketQuery = createQuery(() => ({
   queryKey: ['plugin-marketplace'],
-  queryFn: admin.pluginMarketplace.get,
-  refetchInterval: (query) => (query.state.data?.refreshing ? 2_000 : false),
+  queryFn: async () => {
+    const view = await admin.pluginMarketplace.get()
+    const cached = queryClient.getQueryData<PluginSummary[]>(['vendor-plugins'])
+    if (
+      view.auto_updates.some((update) =>
+        cached?.some((plugin) => plugin.vendor_id === update.vendor_id && plugin.version !== update.installed_version),
+      )
+    ) {
+      await queryClient.invalidateQueries({ queryKey: ['vendor-plugins'] })
+    }
+    return view
+  },
+  refetchInterval: (query) =>
+    query.state.data?.refreshing || query.state.data?.auto_updates.some((update) => update.state === 'preparing')
+      ? 2_000
+      : query.state.data?.sources.some((source) => source.auto_update)
+        ? 15_000
+        : false,
 }))
 let sourceOpen = $state(false)
 let search = $state(storedView?.search ?? '')
@@ -223,13 +239,16 @@ const rows = $derived.by(() => {
 const filteredRows = $derived(
   rows.filter((row) => {
     const attached = attachedVersion(row) !== undefined
+    const automatic = rowAutoUpdate(row)
     return (
       (!search || `${rowName(row)} ${row.vendorId}`.toLowerCase().includes(search.toLowerCase())) &&
       (!sourceFilter || row.entry?.source_id === sourceFilter) &&
       (tab === 'all' ||
         (tab === 'installed' && attached) ||
-        // 随附合并行算已安装，但更新只认后端 entry.update 与真实市场安装来源。
-        (tab === 'updates' && row.entry?.update && row.installed?.origin?.source_id === row.entry.source_id))
+        // 后端实际准入阻塞也属于更新，不能因目录没有可安装候选而从更新页消失。
+        (tab === 'updates' &&
+          ((row.entry?.update && row.installed?.origin?.source_id === row.entry.source_id) ||
+            (automatic !== undefined && automatic.state !== 'up_to_date'))))
     )
   }),
 )
@@ -262,9 +281,33 @@ function attachedVersion(row: MarketRow): string | undefined {
     : undefined
 }
 type StatusTone = NonNullable<ComponentProps<typeof StatusIndicator>['tone']>
-type RowStatus = { label: string; tone: StatusTone; primary: boolean }
+type RowStatus = { label: string; tone: StatusTone; primary: boolean; pending?: true }
+function rowAutoUpdate(row: MarketRow) {
+  if (row.installed?.source !== 'marketplace' || attachedVersion(row) === undefined) return undefined
+  return marketQuery.data?.auto_updates.find(
+    (update) => update.vendor_id === row.vendorId && update.source_id === row.installed?.origin?.source_id,
+  )
+}
+/** 实际准入已判定当前宿主无法运行的目标版本：状态列已说明原因，手动重试只会得到误导性的错误。 */
+function hostBlocksRelease(row: MarketRow, release: MarketplaceRelease): boolean {
+  const automatic = rowAutoUpdate(row)
+  return automatic?.state === 'host_incompatible' && automatic.target_version === release.version
+}
 function rowStatus(row: MarketRow): RowStatus {
   const status = marketplaceStatus(row.entry, row.source, row.installed)
+  // Source/trust failures remain visible; otherwise the actual component evaluation outranks catalog metadata.
+  if (!['conflict', 'source-error', 'source-disabled', 'source-removed'].includes(status)) {
+    switch (rowAutoUpdate(row)?.state) {
+      case 'preparing':
+        return { label: m.market_auto_update_preparing(), tone: 'neutral', primary: false, pending: true }
+      case 'manual_required':
+        return { label: m.market_auto_update_manual_required(), tone: 'warning', primary: true }
+      case 'host_incompatible':
+        return { label: m.market_host_upgrade(), tone: 'warning', primary: false }
+      case 'failed':
+        return { label: m.market_auto_update_failed(), tone: 'error', primary: false }
+    }
+  }
   // 合并行的官方候选正常时显示已安装；冲突、来源停用/异常与需升级宿主照常透出。
   switch (status === 'available' && isBundledOfficial(row) ? 'installed' : status) {
     case 'conflict':
@@ -411,7 +454,7 @@ const marketColumns = marketColumnHelper.columns([
     id: 'status',
     header: () => m.common_status(),
     cell: (context) => renderSnippet(marketStatus, context),
-    meta: { label: () => m.common_status(), width: 'compact' },
+    meta: { label: () => m.common_status(), width: 'fill' },
     size: 150,
   }),
   marketColumnHelper.display({
@@ -787,11 +830,30 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
 {#snippet statusCell(row: MarketRow)}
   {@const status = rowStatus(row)}
   {@const release = rowRelease(row)}
-  <div class="min-w-0">
-    <StatusIndicator compact label={status.label} tone={status.tone} />
-    {#if release && !release.compatible}<p class="mt-0.5 text-xs break-words text-muted-foreground">
+  {@const automatic = rowAutoUpdate(row)}
+  <!-- 原因在限宽内换行，不撑宽表格把操作列挤出视口。 -->
+  <div class="min-w-0 max-w-72 break-words whitespace-normal">
+    {#if status.pending}
+      <span class="inline-flex min-h-5 items-center gap-1.5 text-xs font-medium text-muted-foreground" role="status">
+        <Spinner class="size-3.5" aria-hidden="true" />{status.label}
+      </span>
+    {:else}
+      <StatusIndicator compact label={status.label} tone={status.tone} />
+    {/if}
+    <!-- 「可用」列已展示同一版本时不再重复；被阻塞的目标不在目录候选里时才单独说明。 -->
+    {#if automatic?.target_version && automatic.target_version !== release?.version}
+      <p class="mt-0.5 text-xs text-muted-foreground">
+        {m.market_auto_update_target()}: <span class="font-technical tabular-nums">{automatic.target_version}</span>
+      </p>
+    {/if}
+    {#if automatic?.reason}
+      <p class="mt-0.5 text-xs text-muted-foreground">{localizeMarketplaceError(automatic.reason)}</p>
+    {/if}
+    {#if release && !release.compatible}
+      <p class="mt-0.5 text-xs text-muted-foreground">
         {release.incompatibility ?? release.compatibility.host_version_req}
-      </p>{/if}
+      </p>
+    {/if}
   </div>
 {/snippet}
 {#snippet marketActions(context: DataTableCellContext<MarketRow>)}
@@ -804,7 +866,12 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
       <Button
         size="sm"
         variant={rowStatus(row).primary ? 'default' : 'outline'}
-        disabled={preparing || !row.source?.enabled || release.conflict || !release.compatible || !!row.source?.error}
+        disabled={preparing ||
+          !row.source?.enabled ||
+          release.conflict ||
+          !release.compatible ||
+          !!row.source?.error ||
+          hostBlocksRelease(row, release)}
         onclick={() => prepare(row, release)}>
         {actionLabel(row)}
       </Button>

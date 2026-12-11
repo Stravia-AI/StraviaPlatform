@@ -887,6 +887,7 @@ impl Gateway {
             0,
             None,
         );
+        gw.vendor_plugins.synchronize(&gw).await?;
         #[cfg(debug_assertions)]
         if let Some(manifest) = std::env::var_os("STRAVIA_DEV_VENDOR_MANIFEST") {
             crate::plugin::development::reconcile(&gw, std::path::Path::new(&manifest)).await?;
@@ -1022,6 +1023,27 @@ impl Gateway {
                     };
                     if let Err(error) = check {
                         tracing::warn!(error = ?error, "background product update check failed");
+                    }
+                }
+            });
+        }
+
+        {
+            let gw_sync = gw.background_clone();
+            let cancellation = gw.lifecycle.cancellation.clone();
+            gw.lifecycle.spawn(async move {
+                let mut interval = tokio::time::interval(Duration::from_secs(30));
+                loop {
+                    tokio::select! {
+                        _ = cancellation.cancelled() => return,
+                        _ = interval.tick() => {}
+                    }
+                    let synchronized = tokio::select! {
+                        _ = cancellation.cancelled() => return,
+                        result = gw_sync.vendor_plugins.synchronize(&gw_sync) => result,
+                    };
+                    if let Err(error) = synchronized {
+                        tracing::warn!(%error, "vendor plugin runtime synchronization failed");
                     }
                 }
             });

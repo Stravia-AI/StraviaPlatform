@@ -595,7 +595,7 @@ impl RouteModule<'_> {
         if !record.effective_available() {
             return false;
         }
-        // 在调用插件协议选择前，先以 Provider 代际 + 插件 data_epoch + 模型代际查运行时缓存；
+        // 在调用插件协议选择前，以 Provider/插件身份与数据/模型代际查运行时缓存；
         // 且探针走 `prepare_vendor_protocol_probe`，绝不触发上游 OAuth 刷新。
         let cache_key = match self.gw.storage.providers().get(provider_id).await {
             Ok(Some(provider)) if provider.is_enabled => {
@@ -607,10 +607,22 @@ impl RouteModule<'_> {
                 else {
                     return false;
                 };
+                let synchronized = tokio::select! {
+                    biased;
+                    _ = context.cancellation.cancelled() => return false,
+                    () = context.deadline.wait() => return false,
+                    result = self.gw.vendor_plugins.synchronize_vendor(&self.gw, vendor_id) => result,
+                };
+                if let Err(error) = synchronized {
+                    tracing::warn!(%error, "vendor plugin synchronization failed during capability projection");
+                    return false;
+                }
                 match self.gw.vendor_plugins.acquire(vendor_id) {
-                    Ok((_, _, data_epoch)) => Some(format!(
-                        "{provider_id}:{}:{vendor_id}:{data_epoch}:{model}:{}",
-                        provider.revision, record.revision
+                    Ok((plugin, _, data_epoch)) => Some(format!(
+                        "{provider_id}:{}:{vendor_id}:{}:{data_epoch}:{model}:{}",
+                        provider.revision,
+                        plugin.component.identity(),
+                        record.revision
                     )),
                     Err(_) => return false,
                 }

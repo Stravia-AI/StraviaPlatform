@@ -9,7 +9,7 @@ test.beforeEach(async ({ page }) => {
 test('navigation shows the marketplace update count from the API', async ({ page }) => {
   await page.setViewportSize({ width: 1200, height: 800 })
   await page.route('**/api/v1/plugin-marketplace', (route) =>
-    route.fulfill({ json: { data: { sources: [], entries: [], update_count: 2 } } }),
+    route.fulfill({ json: { data: { sources: [], entries: [], update_count: 2, auto_updates: [] } } }),
   )
   await page.goto('/settings')
   const navigation = page.getByRole('navigation', { name: 'Primary navigation' })

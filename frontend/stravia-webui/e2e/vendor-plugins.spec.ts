@@ -102,6 +102,7 @@ const installed: PluginSummary = {
 }
 function view(update = false): MarketplaceView {
   return {
+    auto_updates: [],
     sources: [source],
     entries: [
       {
@@ -123,6 +124,233 @@ async function mockMarketplace(page: Page, plugins: PluginSummary[] = [], update
   await page.route('**/api/v1/plugin-marketplace', (route) => route.fulfill({ json: { data: view(update) } }))
   await page.route('**/api/v1/plugin-marketplace/refresh', (route) => route.fulfill({ json: { data: view(update) } }))
 }
+
+async function mockSourceSwitch(
+  page: Page,
+  allowSave: (input: { auto_update?: boolean }) => Promise<boolean> = () => Promise.resolve(true),
+) {
+  let current: PluginSourceSummary = { ...source }
+  await page.route(/\/api\/v1\/plugin-sources(?:\/community)?$/, async (route) => {
+    if (route.request().method() === 'GET') return route.fulfill({ json: { data: [current] } })
+    expect(route.request().method()).toBe('PATCH')
+    const input = route.request().postDataJSON() as { auto_update?: boolean }
+    expect(Object.keys(input)).toEqual(['auto_update'])
+    if (!(await allowSave(input))) {
+      return route.fulfill({ status: 503, json: { message: 'Source storage unavailable' } })
+    }
+    current = { ...current, auto_update: input.auto_update }
+    return route.fulfill({ json: { data: current } })
+  })
+}
+
+const autoUpdateSwitch = (page: Page) =>
+  page.getByRole('dialog').getByRole('switch', { name: 'Auto-update', exact: true })
+
+test('automatic-update switch defaults off for each source and persists through the plugin sources sheet', async ({
+  page,
+}) => {
+  await mockMarketplace(page)
+  const { promise: pending, resolve: finishSave } = Promise.withResolvers<void>()
+  const saves: boolean[] = []
+  await mockSourceSwitch(page, async (input) => {
+    saves.push(input.auto_update!)
+    if (saves.length === 1) await pending
+    return true
+  })
+  await page.goto('/vendor-plugins')
+  await page.getByRole('button', { name: 'Plugin sources' }).click()
+  const toggle = autoUpdateSwitch(page)
+  await expect(toggle).not.toBeChecked()
+  await toggle.click()
+  // 开关只反映服务端已确认的值：保存期间不提前显示为开启。
+  await expect(toggle).toBeDisabled()
+  await expect(toggle).not.toBeChecked()
+  finishSave()
+  await expect(toggle).toBeChecked()
+  await page.reload()
+  await page.getByRole('button', { name: 'Plugin sources' }).click()
+  await expect(autoUpdateSwitch(page)).toBeChecked()
+  await autoUpdateSwitch(page).click()
+  await expect(autoUpdateSwitch(page)).not.toBeChecked()
+  expect(saves).toEqual([true, false])
+})
+
+test('automatic-update switch keeps the confirmed state after a failed save and can be retried', async ({ page }) => {
+  await mockMarketplace(page)
+  let fail = true
+  await mockSourceSwitch(page, () => Promise.resolve(!fail))
+  await page.goto('/vendor-plugins')
+  await page.getByRole('button', { name: 'Plugin sources' }).click()
+  const dialog = page.getByRole('dialog')
+  const toggle = autoUpdateSwitch(page)
+  await toggle.click()
+  await expect(dialog.getByRole('alert')).toContainText('HTTP 503')
+  await expect(toggle).toBeEnabled()
+  await expect(toggle).not.toBeChecked()
+  fail = false
+  await toggle.click()
+  await expect(toggle).toBeChecked()
+  await expect(dialog.getByRole('alert')).toHaveCount(0)
+})
+
+test('automatic-update completion refreshes the installed version without a success toast', async ({ page }) => {
+  await page.clock.install()
+  await mockMarketplace(page, [installed])
+  let current = installed
+  const catalog = view()
+  catalog.auto_updates = [
+    {
+      vendor_id: installed.vendor_id,
+      source_id: source.id,
+      installed_version: installed.version,
+      target_version: release.version,
+      state: 'preparing',
+      reason: null,
+    },
+  ]
+  await page.route('**/api/v1/vendor-plugins', (route) => route.fulfill({ json: { data: [current] } }))
+  await page.route('**/api/v1/plugin-marketplace', (route) => route.fulfill({ json: { data: catalog } }))
+  await page.goto('/vendor-plugins')
+  const row = page.getByRole('row').filter({ hasText: 'WorkBuddy' })
+  await expect(row).toContainText('Preparing automatic update')
+  current = { ...installed, version: release.version }
+  catalog.auto_updates[0] = {
+    ...catalog.auto_updates[0],
+    installed_version: release.version,
+    target_version: null,
+    state: 'up_to_date',
+  }
+  await page.clock.fastForward(2_100)
+  await expect(row.getByRole('cell', { name: '1.0.0', exact: true })).toHaveCount(0)
+  await expect(row.getByRole('cell').nth(2)).toHaveText('2.0.0')
+  await expect(row).toContainText('Up to date')
+  await expect(row).not.toContainText('Preparing automatic update')
+  await expect(page.locator('[data-sonner-toast]')).toHaveCount(0)
+})
+
+for (const locale of ['en-US', 'zh-CN'] as const) {
+  test(`automatic-update switch is labeled and operable in ${locale}`, async ({ page }) => {
+    await page.setViewportSize({ width: 320, height: 900 })
+    await mockMarketplace(page)
+    await mockSourceSwitch(page)
+    await page.addInitScript((value) => localStorage.setItem('stravia-locale', value), locale)
+    await page.goto('/vendor-plugins')
+    await page.getByRole('button', { name: locale === 'en-US' ? 'Plugin sources' : '插件源' }).click()
+    const dialog = page.getByRole('dialog')
+    const toggle = dialog.getByRole('switch', { name: locale === 'en-US' ? 'Auto-update' : '自动更新', exact: true })
+    await expect(toggle).not.toBeChecked()
+    await toggle.focus()
+    await page.keyboard.press('Space')
+    await expect(toggle).toBeChecked()
+    await expect(dialog.getByRole('alert')).toHaveCount(0)
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)
+  })
+  const cases = [
+    { state: 'preparing', code: null, en: 'Preparing automatic update', zh: '正在准备自动更新' },
+    {
+      state: 'manual_required',
+      code: 'data_reset_required',
+      en: 'Needs confirmation',
+      zh: '需要人工确认',
+      enReason: /Discards connection data or interrupts active requests/,
+      zhReason: /会丢弃连接数据或中断进行中的请求/,
+    },
+    {
+      state: 'manual_required',
+      code: 'network_permission_expansion',
+      en: 'Needs confirmation',
+      zh: '需要人工确认',
+      enReason: /Requests broader outbound access/,
+      zhReason: /需要扩大出站授权/,
+    },
+    {
+      state: 'host_incompatible',
+      code: 'host_incompatible',
+      en: 'Update Stravia first',
+      zh: '需升级 Stravia',
+      enReason: /This Stravia version cannot run this plugin version/,
+      zhReason: /当前 Stravia 版本无法运行此插件版本/,
+    },
+    {
+      state: 'failed',
+      code: 'network',
+      en: 'Update failed',
+      zh: '更新失败',
+      enReason: /Could not reach the source/,
+      zhReason: /无法连接来源/,
+    },
+    {
+      state: 'failed',
+      code: 'install_failed',
+      en: 'Update failed',
+      zh: '更新失败',
+      enReason: /storage and connection settings/,
+      zhReason: /存储和连接设置/,
+    },
+  ] as const
+  for (const scenario of cases) {
+    test(`automatic-update ${scenario.state} ${scenario.code} shows blocked target instead of latest in ${locale}`, async ({
+      page,
+    }) => {
+      await mockMarketplace(page, [installed])
+      await page.addInitScript((value) => localStorage.setItem('stravia-locale', value), locale)
+      const catalog = view()
+      catalog.entries[0].latest = { ...release, version: installed.version }
+      catalog.auto_updates = [
+        {
+          vendor_id: installed.vendor_id,
+          source_id: source.id,
+          installed_version: installed.version,
+          target_version: '2.0.0',
+          state: scenario.state,
+          reason: scenario.code ? { code: scenario.code, message: 'Automatic update blocked' } : null,
+        },
+      ]
+      await page.route('**/api/v1/plugin-marketplace', (route) => route.fulfill({ json: { data: catalog } }))
+      await page.goto('/vendor-plugins')
+      const row = page.getByRole('row').filter({ hasText: 'WorkBuddy' })
+      await expect(row).toContainText(locale === 'en-US' ? scenario.en : scenario.zh)
+      await expect(row).toContainText(locale === 'en-US' ? 'Target version: 2.0.0' : '目标版本: 2.0.0')
+      await expect(row.getByRole('cell', { name: '1.0.0', exact: true }).first()).toBeVisible()
+      await expect(row).not.toContainText(locale === 'en-US' ? 'Up to date' : '已是最新')
+      if ('enReason' in scenario) {
+        await expect(row).toContainText(locale === 'en-US' ? scenario.enReason : scenario.zhReason)
+      }
+      await page.getByRole('tab', { name: locale === 'en-US' ? /updates/i : '有更新' }).click()
+      await expect(row).toBeVisible()
+      await page.setViewportSize({ width: 320, height: 900 })
+      const mobile = page.getByRole('listitem').filter({ hasText: 'WorkBuddy' })
+      await expect(mobile).toContainText(locale === 'en-US' ? scenario.en : scenario.zh)
+      await expect(mobile).toContainText('2.0.0')
+    })
+  }
+}
+
+test('a target the current host cannot run leaves no manual update action', async ({ page }) => {
+  await mockMarketplace(page, [installed], true)
+  const catalog = view(true)
+  catalog.auto_updates = [
+    {
+      vendor_id: installed.vendor_id,
+      source_id: source.id,
+      installed_version: installed.version,
+      target_version: release.version,
+      state: 'host_incompatible',
+      reason: { code: 'host_incompatible', message: 'Automatic update blocked' },
+    },
+  ]
+  await page.route('**/api/v1/plugin-marketplace', (route) => route.fulfill({ json: { data: catalog } }))
+  await page.goto('/vendor-plugins')
+  const row = page.getByRole('row').filter({ hasText: 'WorkBuddy' })
+  await expect(row).toContainText('Update Stravia first')
+  // 手动重试同一目标只会复现准入失败：行内保留状态说明，不提供注定失败的动作。
+  await expect(row.getByRole('button', { name: 'Update', exact: true })).toBeDisabled()
+  // 目录候选与被阻塞的目标不是同一版本时，行内动作不受影响。
+  catalog.entries[0].latest = { ...release, version: installed.version }
+  catalog.entries[0].update = null
+  await page.reload()
+  await expect(row.getByRole('button', { name: 'Reinstall from source', exact: true })).toBeEnabled()
+})
 
 test('marketplace browsing, search and installed filters use the cached catalog', async ({ page }) => {
   await mockMarketplace(page)

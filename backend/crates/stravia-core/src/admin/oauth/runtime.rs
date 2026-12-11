@@ -198,6 +198,8 @@ impl AdminService {
             .vendor
             .as_deref()
             .ok_or_else(|| anyhow::anyhow!("provider vendor is missing"))?;
+        // Runtime writeback belongs to an already admitted execution. Taking
+        // the update lock here could wait on a drain of that same execution.
         let (_, operation, _) = self.gw.vendor_plugins.acquire(vendor_id)?;
         let _permit = operation.write_permit().await?;
         let current = self
