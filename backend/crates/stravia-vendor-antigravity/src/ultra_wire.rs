@@ -618,7 +618,6 @@ fn convert_items_to_steps(
                 let mut turn_steps = Vec::new();
                 let mut pending_text: Vec<Value> = Vec::new();
                 let mut has_signed_thought = false;
-                let mut has_function_call = false;
 
                 let flush_text = |pending: &mut Vec<Value>, out: &mut Vec<Value>| {
                     if !pending.is_empty() {
@@ -718,13 +717,17 @@ fn convert_items_to_steps(
                                         flush_text(&mut pending_text, &mut turn_steps);
                                         let call_id = id.to_string();
                                         tool_names_by_id.insert(call_id.clone(), name.clone());
-                                        has_function_call = true;
-                                        turn_steps.push(json!({
+                                        let mut step = json!({
                                             "type": "function_call",
                                             "id": call_id,
                                             "name": name,
                                             "arguments": ensure_object_args(input.clone())
-                                        }));
+                                        });
+                                        // 后到的思考签名不能覆盖此前的调用；仅修改出站副本。
+                                        if !has_signed_thought {
+                                            step["signature"] = THOUGHT_SIGNATURE_SKIP.into();
+                                        }
+                                        turn_steps.push(step);
                                     }
                                     _ => {}
                                 }
@@ -737,38 +740,23 @@ fn convert_items_to_steps(
                             flush_text(&mut pending_text, &mut turn_steps);
                             let call_id = call.id.to_string();
                             tool_names_by_id.insert(call_id.clone(), call.name.clone());
-                            has_function_call = true;
                             let parsed_args = serde_json::from_str::<Value>(&call.arguments)
                                 .unwrap_or_else(|_| json!({}));
-                            turn_steps.push(json!({
+                            let mut step = json!({
                                 "type": "function_call",
                                 "id": call_id,
                                 "name": call.name,
                                 "arguments": ensure_object_args(parsed_args)
-                            }));
+                            });
+                            if !has_signed_thought {
+                                step["signature"] = THOUGHT_SIGNATURE_SKIP.into();
+                            }
+                            turn_steps.push(step);
                         }
                     }
                     idx += 1;
                 }
                 flush_text(&mut pending_text, &mut turn_steps);
-
-                if has_function_call && !has_signed_thought {
-                    // Per OpenCode `google-interactions.ts`: when no prior signed step exists in
-                    // the turn, attach the sentinel signature so replay without thinking stays valid.
-                    let insert_pos = turn_steps
-                        .iter()
-                        .position(|step| {
-                            step.get("type").and_then(Value::as_str) == Some("function_call")
-                        })
-                        .unwrap_or(0);
-                    turn_steps.insert(
-                        insert_pos,
-                        json!({
-                            "type": "thought",
-                            "signature": THOUGHT_SIGNATURE_SKIP
-                        }),
-                    );
-                }
                 steps.extend(turn_steps);
             }
             Role::Tool => {
@@ -1932,6 +1920,114 @@ mod tests {
         assert_eq!(body["generation_config"]["max_output_tokens"], 65536);
         assert_eq!(body["generation_config"]["thinking_level"], "low");
         assert_eq!(body["generation_config"]["thinking_summaries"], "auto");
+    }
+
+    #[test]
+    fn replay_tool_calls_before_thought_signature_remain_valid() {
+        for prefix_enabled in [false, true] {
+            for block_calls in [false, true] {
+                for thought in [
+                    AiItem::thinking("", Some("native-signature".into())),
+                    AiItem::reasoning(vec![], vec![], Some("native-signature".into())),
+                ] {
+                    let mut req = base_request(None, "Inspect", true);
+                    for id in ["call_1", "call_2"] {
+                        let call = if block_calls {
+                            AiItem {
+                                role: Role::Assistant,
+                                content: MessageContent::Blocks(vec![ContentBlock::ToolUse {
+                                    id: id.into(),
+                                    name: "read".into(),
+                                    input: json!({"path": "demo.txt"}),
+                                    cache_control: None,
+                                }]),
+                                tool_calls: None,
+                                tool_call_id: None,
+                                meta: None,
+                            }
+                        } else {
+                            AiItem::function_call(
+                                serde_json::from_value(json!({
+                                    "id": id,
+                                    "name": "read",
+                                    "arguments": "{\"path\":\"demo.txt\"}"
+                                }))
+                                .unwrap(),
+                            )
+                        };
+                        req.items.push(call);
+                    }
+                    req.items.push(thought);
+                    req.items
+                        .push(AiItem::function_call_output("call_1", json!("one")));
+                    req.items
+                        .push(AiItem::function_call_output("call_2", json!("two")));
+                    let original = serde_json::to_value(&req.items).unwrap();
+                    let (body, _) = build_request_body(
+                        &ultra_provider(prefix_enabled),
+                        &req,
+                        "gemini-4-neon",
+                        prefix_enabled,
+                    )
+                    .unwrap();
+                    for step in body.input.iter().filter(|s| s["type"] == "function_call") {
+                        assert_eq!(step["signature"], THOUGHT_SIGNATURE_SKIP);
+                    }
+                    assert_eq!(body.input[3]["type"], "thought");
+                    assert_eq!(body.input[3]["signature"], "native-signature");
+                    assert_eq!(serde_json::to_value(&req.items).unwrap(), original);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn replay_thought_signatures_only_cover_subsequent_calls_in_the_same_turn() {
+        let call = |id: &str| {
+            AiItem::function_call(
+                serde_json::from_value(json!({"id": id, "name": "read", "arguments": "{}"}))
+                    .unwrap(),
+            )
+        };
+        let mut req = base_request(None, "Inspect", true);
+        req.items.extend([
+            AiItem::thinking("Plan", Some("first-signature".into())),
+            call("signed_call"),
+            AiItem::function_call_output("signed_call", json!("done")),
+            AiItem::thinking("Unsigned summary", Some("  ".into())),
+            call("unsigned_call"),
+            call("parallel_call"),
+            AiItem::thinking("", Some("late-signature".into())),
+            call("later_signed_call"),
+            AiItem::function_call_output("unsigned_call", json!("one")),
+            AiItem::function_call_output("parallel_call", json!("two")),
+            AiItem::function_call_output("later_signed_call", json!("three")),
+            call("next_turn_call"),
+            AiItem::function_call_output("next_turn_call", json!("four")),
+        ]);
+        let (body, _) =
+            build_request_body(&ultra_provider(false), &req, "gemini-4-neon", false).unwrap();
+        let calls: Vec<_> = body
+            .input
+            .iter()
+            .filter(|step| step["type"] == "function_call")
+            .map(|step| {
+                (
+                    step["id"].as_str().unwrap(),
+                    step.get("signature").and_then(Value::as_str),
+                )
+            })
+            .collect();
+        assert_eq!(
+            calls,
+            vec![
+                ("signed_call", None),
+                ("unsigned_call", Some(THOUGHT_SIGNATURE_SKIP)),
+                ("parallel_call", Some(THOUGHT_SIGNATURE_SKIP)),
+                ("later_signed_call", None),
+                ("next_turn_call", Some(THOUGHT_SIGNATURE_SKIP)),
+            ]
+        );
     }
 
     #[test]

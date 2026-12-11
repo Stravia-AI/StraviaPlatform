@@ -5682,6 +5682,27 @@ async fn google_ai_ultra_channel_declares_google_catalog_scope_and_forwards_xhig
         value: "xhigh".into(),
     });
 
+    // 无状态客户端可能先回传工具调用，再回传受保护思考；晚到签名不能覆盖先前调用。
+    request.items.extend([
+        AiItem::function_call(
+            serde_json::from_value(json!({
+                "id": "replayed_call",
+                "name": "read",
+                "arguments": "{\"path\":\"demo.txt\"}"
+            }))
+            .unwrap(),
+        ),
+        AiItem::thinking("", Some("native-signature".into())),
+        AiItem::function_call_output("replayed_call", json!("file content")),
+    ]);
+    request.tools = Some(vec![
+        serde_json::from_value(json!({
+            "name": "read",
+            "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}
+        }))
+        .unwrap(),
+    ]);
+
     // 明确上报的 0 与正值都须穿过真实 Wasm 边界；缺字段仍保持未知。
     for cached in [Some(0u32), Some(3), None] {
         let mut usage = json!({"total_input_tokens": 5, "total_output_tokens": 2});
@@ -5736,5 +5757,21 @@ async fn google_ai_ultra_channel_declares_google_catalog_scope_and_forwards_xhig
             { "type": "document", "mime_type": "application/pdf", "data": "cGRm" },
         ])
     );
+    assert_eq!(
+        sent["input"][1],
+        json!({
+            "type": "function_call",
+            "id": "replayed_call",
+            "name": "read",
+            "arguments": {"path": "demo.txt"},
+            "signature": "skip_thought_signature_validator"
+        })
+    );
+    assert_eq!(
+        sent["input"][2],
+        json!({"type": "thought", "signature": "native-signature"})
+    );
+    assert_eq!(sent["input"][3]["type"], "function_result");
+    assert_eq!(sent["input"][3]["call_id"], "replayed_call");
     server.abort();
 }
