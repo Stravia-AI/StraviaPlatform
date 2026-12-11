@@ -185,11 +185,7 @@ impl LocalArtifactStore {
                 let key = format!("digest:{digest_hex}");
                 let lock = {
                     let mut locks = self.upload_locks.lock().await;
-                    Arc::clone(
-                        locks
-                            .entry(key)
-                            .or_insert_with(|| Arc::new(Mutex::new(()))),
-                    )
+                    Arc::clone(locks.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
                 };
                 let local = lock.lock_owned().await;
                 let directory = self.root.join("locks").join("digests");

@@ -596,7 +596,9 @@ mod tests {
         assert!(!is_valid_type_id("key_01h455vb4pex5vsknk084sn02o")); // 'o' excluded
         assert!(!is_valid_type_id("key_01h455vb4pex5vsknk084sn02u")); // 'u' excluded
         assert!(!is_valid_type_id("unknown_01h455vb4pex5vsknk084sn02q"));
-        assert!(!is_valid_type_id("toolongprefix_01h455vb4pex5vsknk084sn02q"));
+        assert!(!is_valid_type_id(
+            "toolongprefix_01h455vb4pex5vsknk084sn02q"
+        ));
     }
 
     #[test]

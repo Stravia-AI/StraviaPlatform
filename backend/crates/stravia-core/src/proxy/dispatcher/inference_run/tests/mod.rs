@@ -458,10 +458,7 @@ async fn hidden_round_request_hook_response_is_delivered_impl() {
         .await
         .expect("hidden-round Hook response body");
     let body = String::from_utf8_lossy(&body);
-    assert!(
-        body.contains("[Stravia · Ref · "),
-        "{body}"
-    );
+    assert!(body.contains("[Stravia · Ref · "), "{body}");
     assert!(body.contains("hook completed hidden round"), "{body}");
     assert!(!body.contains("stream_mid_error"), "{body}");
     assert_eq!(provider_calls.load(Ordering::SeqCst), 1);
@@ -555,16 +552,9 @@ async fn platform_only_stream_continues_with_marker_impl() {
         .await
         .expect("Platform-only stream body");
     let body = String::from_utf8_lossy(&body);
-    assert!(
-        body.contains("[Stravia · Ref · "),
-        "{body}"
-    );
+    assert!(body.contains("[Stravia · Ref · "), "{body}");
     assert!(!body.contains(r#""content":"\n\n<!--sh:"#), "{body}");
-    assert_eq!(
-        body.matches("[Stravia · Ref · ").count(),
-        1,
-        "{body}"
-    );
+    assert_eq!(body.matches("[Stravia · Ref · ").count(), 1, "{body}");
     assert!(body.contains("final answer"), "{body}");
     assert!(!body.contains("platform-call"), "{body}");
     assert!(!body.contains(r#"{\"index\":1}"#), "{body}");
@@ -2136,10 +2126,7 @@ async fn buffered_platform_only_executes_hidden_round_impl() {
         .await
         .expect("buffered Platform-only response body");
     let body = String::from_utf8_lossy(&body);
-    assert!(
-        body.contains("[Stravia · Ref · "),
-        "{body}"
-    );
+    assert!(body.contains("[Stravia · Ref · "), "{body}");
     assert!(body.contains("final answer"), "{body}");
     assert_eq!(provider_calls.load(Ordering::SeqCst), 2);
     assert_eq!(*tool_calls.lock(), vec![1]);
@@ -2204,10 +2191,7 @@ async fn hidden_round_request_hook_rejection_is_delivered_impl() {
         .await
         .expect("hidden-round Hook rejection body");
     let body = String::from_utf8_lossy(&body);
-    assert!(
-        body.contains("[Stravia · Ref · "),
-        "{body}"
-    );
+    assert!(body.contains("[Stravia · Ref · "), "{body}");
     assert!(body.contains("hidden round rejected"), "{body}");
     assert!(!body.contains("stream aborted"), "{body}");
     assert_eq!(provider_calls.load(Ordering::SeqCst), 1);
@@ -2317,10 +2301,7 @@ async fn mixed_tool_continuation_replays_impl() {
     let first_body = String::from_utf8_lossy(&first_body);
     assert!(first_body.contains("client-call"), "{first_body}");
     assert!(!first_body.contains("platform-call"), "{first_body}");
-    assert!(
-        first_body.contains("[Stravia · Ref · "),
-        "{first_body}"
-    );
+    assert!(first_body.contains("[Stravia · Ref · "), "{first_body}");
     let reference_start = first_body
         .find("[Stravia · Ref · ")
         .expect("History Marker")

@@ -1108,8 +1108,7 @@ async fn history_clear_fences_inflight_admissions(fx: Fixture) {
     let atomic = &fx.maintenance.atomic_state;
     let principal = "retention-owner".to_owned();
     let stale_epoch = store.history_epoch().await.unwrap();
-    let pending_id =
-        stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
+    let pending_id = stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
     let pending = AtomicLeaseGuard::fork_at_epoch(
         atomic.clone(),
         principal.clone(),
@@ -1149,8 +1148,7 @@ async fn history_clear_fences_inflight_admissions(fx: Fixture) {
 
     let current_epoch = store.history_epoch().await.unwrap();
     assert_ne!(current_epoch, stale_epoch);
-    let fresh_id =
-        stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
+    let fresh_id = stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
     let fresh = AtomicLeaseGuard::fork_at_epoch(
         atomic.clone(),
         principal,

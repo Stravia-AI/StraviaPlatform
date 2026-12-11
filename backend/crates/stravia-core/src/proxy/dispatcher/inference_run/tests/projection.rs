@@ -440,8 +440,12 @@ async fn responses_delivered_protected_thinking_replay_preserves_parent() {
                     && !reasoning[0]["summary"].to_string().contains("<!--sh:")
                     && !reasoning[0]["content"].to_string().contains("<!--sp:")
                     && !reasoning[0]["summary"].to_string().contains("<!--sp:")
-                    && !reasoning[0]["content"].to_string().contains("<!-- Stravia ")
-                    && !reasoning[0]["summary"].to_string().contains("<!-- Stravia ")
+                    && !reasoning[0]["content"]
+                        .to_string()
+                        .contains("<!-- Stravia ")
+                    && !reasoning[0]["summary"]
+                        .to_string()
+                        .contains("<!-- Stravia ")
                     && !reasoning[0]["content"].to_string().contains("[Stravia · ")
                     && !reasoning[0]["summary"].to_string().contains("[Stravia · "),
                 "readable={readable}, stream={stream}: {delivered}"
@@ -940,7 +944,11 @@ async fn non_stream_projection_matches_ordered_content_and_replays_canonical_his
             && thinking_end < c2,
         "{content}"
     );
-    assert_eq!(content.matches("<!-- Stravia Thinking · ").count(), 1, "{content}");
+    assert_eq!(
+        content.matches("<!-- Stravia Thinking · ").count(),
+        1,
+        "{content}"
+    );
     assert_eq!(content.matches("<!-- /Stravia -->").count(), 1, "{content}");
     assert!(!content.contains(":text:"), "{content}");
     assert_eq!(
@@ -1303,9 +1311,7 @@ async fn platform_stream_projects_post_text_thinking_into_ordered_content() {
         .find("<!-- Stravia Thinking · ")
         .expect("Thinking start tag");
     let preview = content.find("> R2").expect("quoted Thinking preview");
-    let thinking_end = content
-        .find("<!-- /Stravia -->")
-        .expect("Thinking end tag");
+    let thinking_end = content.find("<!-- /Stravia -->").expect("Thinking end tag");
     let c2 = content.rfind("C2").expect("second Text");
     assert!(
         c1 < platform_marker
@@ -1360,12 +1366,13 @@ async fn post_text_thinking_without_tool_call_gets_its_own_ordered_marker() {
         .find("<!-- Stravia Thinking · ")
         .expect("Thinking start tag");
     let preview = content.find("> R2").expect("quoted Thinking preview");
-    let thinking_end = content
-        .find("<!-- /Stravia -->")
-        .expect("Thinking end tag");
+    let thinking_end = content.find("<!-- /Stravia -->").expect("Thinking end tag");
     let c2 = content.rfind("C2").expect("second Text");
     assert!(
-        c1 < thinking_start && thinking_start < preview && preview < thinking_end && thinking_end < c2,
+        c1 < thinking_start
+            && thinking_start < preview
+            && preview < thinking_end
+            && thinking_end < c2,
         "{body}"
     );
     assert_eq!(

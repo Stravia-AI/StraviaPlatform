@@ -567,8 +567,9 @@ impl PluginStore {
                             );
                             let found = data.boundary_fact_candidates.contains_key(&index_key);
                             if !found {
-                                let id = stravia_runtime_contract::identifier::GenerationChainId::new()
-                                    .into_string();
+                                let id =
+                                    stravia_runtime_contract::identifier::GenerationChainId::new()
+                                        .into_string();
                                 let fact = MemoryBoundaryFact {
                                     principal: s.principal.clone(),
                                     vendor_id: s.vendor_id.clone(),

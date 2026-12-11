@@ -56,7 +56,7 @@ def echo_provider(
                 values = tool_values(content) if tool_values else [content]
                 calls = []
                 for index, value in enumerate(values):
-                    arguments = json.dumps({"value": value}, ensure_ascii=True)
+                    arguments = json.dumps({"value": value}, ensure_ascii=not escaped_references)
                     if escaped_references:
                         arguments = REFERENCE.sub(
                             lambda match: "".join(f"\\u{ord(ch):04x}" for ch in match.group()),
@@ -259,7 +259,7 @@ def test_redaction_dictionary_isolation_concurrency_and_switches(admin_env: dict
                 assert len(rows) == 1
                 assert rows[0]["hits"]
                 assert secret not in json.dumps(rows)
-                assert REFERENCE.search(json.dumps(rows)) is None
+                assert REFERENCE.search(json.dumps(rows, ensure_ascii=False)) is None
         finally:
             set_enabled(env, False)
 
@@ -348,11 +348,11 @@ def test_redaction_storage_failures_never_bypass_protection(
                 assert len(rows) == 1
                 assert rows[0]["hits"]
                 assert SECRET not in json.dumps(rows)
-                assert REFERENCE.search(json.dumps(rows)) is None
+                assert REFERENCE.search(json.dumps(rows, ensure_ascii=False)) is None
             else:
                 assert rows == []
             if failure.startswith("publish"):
-                wire = json.dumps(received[0]["body"])
+                wire = json.dumps(received[0]["body"], ensure_ascii=False)
                 assert SECRET not in wire
                 reference = REFERENCE.search(wire)
                 assert reference is not None
@@ -423,7 +423,7 @@ def test_expired_reference_stays_literal_and_is_not_revived(admin_env: dict[str,
             status, body = _proxy(env, key, model, [{"role": "user", "content": SECRET}])
             assert status == 200, body
             assert body["choices"][0]["message"]["content"] == SECRET
-            reference = REFERENCE.search(json.dumps(received[-1]["body"]))
+            reference = REFERENCE.search(json.dumps(received[-1]["body"], ensure_ascii=False))
             assert reference is not None
             reference = reference.group()
             age_out_mapping(env, reference)
@@ -438,7 +438,7 @@ def test_expired_reference_stays_literal_and_is_not_revived(admin_env: dict[str,
             status, body = _proxy(env, key, model, [{"role": "user", "content": SECRET}])
             assert status == 200, body
             assert body["choices"][0]["message"]["content"] == SECRET
-            replacement = REFERENCE.search(json.dumps(received[-1]["body"]))
+            replacement = REFERENCE.search(json.dumps(received[-1]["body"], ensure_ascii=False))
             assert replacement is not None and replacement.group() != reference
             rows = _wait_for(
                 "expired mapping recreated discovery",
@@ -553,7 +553,7 @@ def test_target_retries_and_failover_keep_provider_text_protected(admin_env: dic
             assert len(received) == 1
             references = set()
             for request in [*rejected, *received]:
-                wire = json.dumps(request["body"])
+                wire = json.dumps(request["body"], ensure_ascii=False)
                 assert SECRET not in wire
                 references.update(REFERENCE.findall(wire))
             assert len(references) == 1
@@ -642,7 +642,7 @@ def test_interleaved_tool_fields_do_not_join_partial_references(admin_env: dict[
                     for call in choice["delta"].get("tool_calls", []):
                         index = call["index"]
                         arguments[index] = arguments.get(index, "") + call.get("function", {}).get("arguments", "")
-            reference = REFERENCE.search(json.dumps(received[0]["body"]))
+            reference = REFERENCE.search(json.dumps(received[0]["body"], ensure_ascii=False))
             assert reference is not None
             assert {index: json.loads(value)["value"] for index, value in arguments.items()} == {
                 0: reference.group()[:23], 1: reference.group()[23:], 2: SECRET,
@@ -681,7 +681,7 @@ def test_client_tool_execution_and_result_protection_follow_switch(admin_env: di
                 configured = json.loads(call["function"]["arguments"])["value"]
                 assert configured == SECRET
                 if enabled:
-                    match = REFERENCE.search(json.dumps(received[-1]["body"]))
+                    match = REFERENCE.search(json.dumps(received[-1]["body"], ensure_ascii=False))
                     assert match is not None
                     reference = match.group()
                 destination = env["data_dir"] / "client-tool-credential"
@@ -726,7 +726,7 @@ def test_redaction_covers_system_history_and_client_tool_result(admin_env: dict[
             assert status == 200, body
             actual = received[-1]["body"]["messages"]
             assert SECRET not in json.dumps(actual)
-            references = set(REFERENCE.findall(json.dumps(actual)))
+            references = set(REFERENCE.findall(json.dumps(actual, ensure_ascii=False)))
             assert len(references) == 1
             reference = references.pop()
             assert any(
@@ -846,7 +846,7 @@ def test_reversible_redaction_cross_protocol_http(
             )
             assert status == 200, body
             assert SECRET not in json.dumps(received[-1]["body"])
-            assert REFERENCE.search(json.dumps(received[-1]["body"]))
+            assert REFERENCE.search(json.dumps(received[-1]["body"], ensure_ascii=False))
             if protocol == "responses":
                 answer = "".join(
                     part.get("text", "") for item in body["output"]

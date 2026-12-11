@@ -226,7 +226,7 @@ pub(crate) fn split_projected_text(text: &str) -> Option<(String, String, String
             .checked_add(STRAVIA_TEXT_MD_PREFIX.len())?
             .checked_add(comment_end)?
             .checked_add(STRAVIA_HISTORY_REF_MD_SUFFIX.len())?;
-        if &text[start..start_literal_end] != render_md_text_start(&reference, ordinal) {
+        if text[start..start_literal_end] != render_md_text_start(&reference, ordinal) {
             return None;
         }
         let body_start = start_literal_end;
@@ -348,11 +348,23 @@ fn next_private_syntax(text: &str) -> Option<(usize, PrivateSyntaxKind)> {
         (STRAVIA_THINKING_MD_PREFIX, PrivateSyntaxKind::MdThinking),
         (STRAVIA_TEXT_MD_PREFIX, PrivateSyntaxKind::MdText),
         (MD_TAG_END_PREFIX, PrivateSyntaxKind::MdEnd),
-        (STRAVIA_HISTORY_REF_BADGE_PREFIX, PrivateSyntaxKind::BadgeRef),
-        (STRAVIA_THINKING_BADGE_PREFIX, PrivateSyntaxKind::BadgeThinking),
+        (
+            STRAVIA_HISTORY_REF_BADGE_PREFIX,
+            PrivateSyntaxKind::BadgeRef,
+        ),
+        (
+            STRAVIA_THINKING_BADGE_PREFIX,
+            PrivateSyntaxKind::BadgeThinking,
+        ),
         (STRAVIA_TAG_BADGE_END, PrivateSyntaxKind::BadgeEnd),
-        (LEGACY_HISTORY_MARKER_PREFIX, PrivateSyntaxKind::LegacyMarker),
-        (PROJECTION_DELIMITER_PREFIX, PrivateSyntaxKind::LegacyProjection),
+        (
+            LEGACY_HISTORY_MARKER_PREFIX,
+            PrivateSyntaxKind::LegacyMarker,
+        ),
+        (
+            PROJECTION_DELIMITER_PREFIX,
+            PrivateSyntaxKind::LegacyProjection,
+        ),
     ];
     let mut best: Option<(usize, PrivateSyntaxKind)> = None;
     for (prefix, kind) in PATTERNS {
@@ -506,8 +518,7 @@ fn tokenize_private_syntax(text: &str) -> Vec<PrivateToken> {
                     remaining = consume_malformed_private_syntax(payload);
                     continue;
                 };
-                if let Some(delimiter) =
-                    parse_legacy_projection_delimiter(&payload[..comment_end])
+                if let Some(delimiter) = parse_legacy_projection_delimiter(&payload[..comment_end])
                 {
                     tokens.push(PrivateToken::Delimiter(delimiter));
                 }
@@ -1844,7 +1855,10 @@ mod tests {
             activity: "Searching the web".into(),
         };
         let rendered = render_history_marker(&marker);
-        assert_eq!(rendered, "<!-- Stravia Ref · abcdefghijklmnopqrstuvwxyzab -->");
+        assert_eq!(
+            rendered,
+            "<!-- Stravia Ref · abcdefghijklmnopqrstuvwxyzab -->"
+        );
         assert_eq!(
             strip_markers(&rendered),
             (String::new(), vec![REFERENCE.into()])

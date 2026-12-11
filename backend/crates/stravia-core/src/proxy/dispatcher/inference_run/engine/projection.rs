@@ -489,8 +489,7 @@ impl LiveProtectedPreview {
         combined.push_str(text);
         let lookbehind = private_prefix_lookbehind(&combined);
         let emit_end = combined.len() - lookbehind;
-        self.pending_private_prefix
-            .push_str(&combined[emit_end..]);
+        self.pending_private_prefix.push_str(&combined[emit_end..]);
         escape_private_syntax(&combined[..emit_end])
     }
 
@@ -809,7 +808,10 @@ impl ClientProjectionSession {
                 || self.state.post_text_started(),
                 |preview| preview.post_text,
             );
-        let had_pre_text_entry = self.state.pre_text_protected_previews.contains_key(&output_index);
+        let had_pre_text_entry = self
+            .state
+            .pre_text_protected_previews
+            .contains_key(&output_index);
         let reserved = self.state.reserved_thinking_marker(output_index).cloned();
         let preview_started = self.state.thinking_preview_started(output_index);
         let markers = self
@@ -1953,9 +1955,7 @@ impl ClientProjectionSession {
                         } else if self.state.openai_compatible && block_post_text {
                             if let Some(mut preview) = self.state.post_text_preview(&block, &marker)
                             {
-                                if newly_persisted
-                                    && let Some(text) = preview.output_text_ref()
-                                {
+                                if newly_persisted && let Some(text) = preview.output_text_ref() {
                                     staged_deltas.push(AiStreamDelta::TextDelta(text.to_owned()));
                                 }
                                 preview.meta = meta.take();
@@ -1972,9 +1972,11 @@ impl ClientProjectionSession {
                             self.state.badge_protected_block(&block, &marker)
                         {
                             if newly_persisted {
-                                staged_deltas.extend(
-                                    self.state.preview_deltas(output_index, &block, &marker),
-                                );
+                                staged_deltas.extend(self.state.preview_deltas(
+                                    output_index,
+                                    &block,
+                                    &marker,
+                                ));
                             }
                             push_projection_block(&mut projected, visible, &mut meta);
                         } else {
@@ -2494,7 +2496,10 @@ impl ProjectionState {
                 }
                 preview.carrier.map(|carrier| {
                     let flushed = preview.flush_escaped();
-                    carrier.delta(format!("{flushed}\n\n{}", render_badge_thinking_end()), None)
+                    carrier.delta(
+                        format!("{flushed}\n\n{}", render_badge_thinking_end()),
+                        None,
+                    )
                 })
             })
             .into_iter()
@@ -2674,11 +2679,8 @@ fn render_badge_preview_spans(block: &mut ContentBlock, marker: &HistoryMarker) 
         ContentBlock::Thinking { thinking, .. } => {
             if !thinking.is_empty() {
                 let escaped = escape_private_syntax(thinking);
-                *thinking = render_badge_thinking_span(
-                    &marker.reference,
-                    0,
-                    &format!("\n\n{escaped}\n\n"),
-                );
+                *thinking =
+                    render_badge_thinking_span(&marker.reference, 0, &format!("\n\n{escaped}\n\n"));
             }
         }
         ContentBlock::Reasoning {
@@ -3595,8 +3597,9 @@ mod tests {
                     })
                     .collect::<Vec<_>>(),
             );
-            let text_refs =
-                crate::history_marker::history_marker_references(&[AiItem::thinking(&rendered, None)]);
+            let text_refs = crate::history_marker::history_marker_references(&[AiItem::thinking(
+                &rendered, None,
+            )]);
             assert_eq!(
                 text_refs.len() + tokens.len() + signatures.len(),
                 1,
@@ -3778,8 +3781,7 @@ mod tests {
             assert_eq!(
                 crate::history_marker::history_marker_references(&response.items),
                 crate::history_marker::history_marker_references(&[AiItem::thinking(
-                    rendered,
-                    signature
+                    rendered, signature
                 )])
             );
         }
@@ -5225,9 +5227,8 @@ mod tests {
         assert!(matches!(first[0].deltas(), [AiStreamDelta::TextDelta(_)]));
         assert!(rendered.contains("\n> \n> R2"), "{rendered}");
         assert!(rendered.contains(STRAVIA_TAG_MD_END), "{rendered}");
-        let markers = crate::history_marker::history_marker_references(&[AiItem::output_text(
-            &rendered,
-        )]);
+        let markers =
+            crate::history_marker::history_marker_references(&[AiItem::output_text(&rendered)]);
         assert_eq!(markers, vec![reference]);
     }
 
@@ -5256,10 +5257,7 @@ mod tests {
                 expected = Some(rendered.clone());
             }
             let body_start = rendered.find("\n> ").expect("preview body");
-            let body = &rendered[body_start
-                ..rendered
-                    .rfind(STRAVIA_TAG_MD_END)
-                    .expect("real end")];
+            let body = &rendered[body_start..rendered.rfind(STRAVIA_TAG_MD_END).expect("real end")];
             assert!(!body.contains(HISTORY_MARKER_PREFIX), "{rendered}");
             assert!(!body.contains(LEGACY_HISTORY_MARKER_PREFIX), "{rendered}");
             assert!(!body.contains(PROJECTION_DELIMITER_PREFIX), "{rendered}");
@@ -5293,9 +5291,7 @@ mod tests {
         }
 
         let start = expected.find('\n').expect("Preview layout starts");
-        let end = expected
-            .rfind(STRAVIA_TAG_MD_END)
-            .expect("Preview end");
+        let end = expected.rfind(STRAVIA_TAG_MD_END).expect("Preview end");
         let body = &expected[start + 1..end];
         assert!(
             body.replace("\r\n", "\n")

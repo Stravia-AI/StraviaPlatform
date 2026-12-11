@@ -122,7 +122,13 @@ impl AtomicLeaseGuard {
         let lease_id = GenerationChainId::new().into_string();
         let admission = admission_id.into();
         store
-            .fork_atomic_state_at_epoch(&principal, &admission, parent_checkpoint_id, &lease_id, epoch)
+            .fork_atomic_state_at_epoch(
+                &principal,
+                &admission,
+                parent_checkpoint_id,
+                &lease_id,
+                epoch,
+            )
             .await?;
         Ok(Self::start(store, principal, admission, lease_id))
     }

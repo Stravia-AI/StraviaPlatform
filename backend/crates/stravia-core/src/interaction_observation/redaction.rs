@@ -574,13 +574,31 @@ fn structured_value_end(bytes: &[u8], start: usize) -> usize {
 
 fn redact_form_encoded(value: &str) -> (Cow<'_, str>, RedactionReport) {
     let report = RedactionReport::default();
-    if !value.contains('=') || value.contains(char::is_whitespace) {
+    if !value.contains('=') {
         return (Cow::Borrowed(value), report);
     }
     if marker::find_reference(value).is_some() {
+        if has_whitespace_outside_markers(value) {
+            return (Cow::Borrowed(value), report);
+        }
         return redact_form_encoded_with_markers(value);
     }
+    if value.contains(char::is_whitespace) {
+        return (Cow::Borrowed(value), report);
+    }
     redact_form_encoded_without_markers(value)
+}
+
+fn has_whitespace_outside_markers(value: &str) -> bool {
+    let mut cursor = 0usize;
+    while let Some((offset, reference)) = marker::find_reference(&value[cursor..]) {
+        let marker_start = cursor + offset;
+        if value[cursor..marker_start].contains(char::is_whitespace) {
+            return true;
+        }
+        cursor = marker_start + reference.len();
+    }
+    value[cursor..].contains(char::is_whitespace)
 }
 
 fn redact_form_encoded_without_markers(value: &str) -> (Cow<'_, str>, RedactionReport) {
@@ -1531,22 +1549,19 @@ mod tests {
         assert_eq!(arguments["value"], "x *** y");
     }
 
+    const TEST_MARKER_BODY: &str = "ability above access account ace across actions";
+
     fn redaction_marker() -> String {
-        format!(
-            "{}{}{}",
-            marker::PREFIX,
-            "abcdefghijklmnopqrstuvwxyzab",
-            marker::SUFFIX
-        )
+        format!("{}{}{}", marker::PREFIX, TEST_MARKER_BODY, marker::SUFFIX)
     }
 
     #[test]
     fn protected_literals_preserve_only_complete_redaction_markers() {
         let marker = redaction_marker();
-        let id = "abcdefghijklmnopqrstuvwxyzab";
+        let id = TEST_MARKER_BODY;
         let legacy_id = "0123456789abcdef0123456789abcdef";
         let protected = ProtectedSecrets::default();
-        protected.register(["sr", id, "stravia", legacy_id, "REAL_SECRET"]);
+        protected.register(["Stravia", "sr", id, "stravia", legacy_id, "REAL_SECRET"]);
         let mut text = format!("before/{marker}/after sr {id} {marker}REAL_SECRET");
 
         protected.text(&mut text);
@@ -1566,7 +1581,7 @@ mod tests {
             format!(
                 "{}{}{}",
                 marker::PREFIX,
-                "ABCDEFGHIJKLMNOPQRSTUVWXYZAB",
+                id.to_ascii_uppercase(),
                 marker::SUFFIX
             ),
             format!("<!-- stravia-redaction-marker:rm_{legacy_id} -->"),
@@ -1575,7 +1590,7 @@ mod tests {
             let mut invalid = candidate.clone();
             protected.text(&mut invalid);
             assert_ne!(invalid, candidate);
-            assert!(!invalid.contains("stravia"));
+            assert!(!invalid.contains("Stravia") && !invalid.contains("stravia"));
         }
     }
 
@@ -1637,7 +1652,7 @@ mod tests {
 
     #[test]
     fn incomplete_and_legacy_markers_receive_no_credential_exemption() {
-        let id = "abcdefghijklmnopqrstuvwxyzab";
+        let id = TEST_MARKER_BODY;
         let legacy_id = "0123456789abcdef0123456789abcdef";
         for candidate in [
             format!("{}{}", marker::PREFIX, id),

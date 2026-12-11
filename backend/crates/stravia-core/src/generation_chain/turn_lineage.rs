@@ -1188,7 +1188,7 @@ impl SealedTurnLineage {
                     })
                     .filter(|map| {
                         map.valid_for(provider_request.items.len())
-                            && map.current_boundary_id == candidate.id.to_string()
+                            && map.current_boundary_id == candidate.id
                             && map.window_id == candidate.window_id.to_string()
                     })
             } else {

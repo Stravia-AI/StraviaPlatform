@@ -367,6 +367,7 @@ def test_anthropic_and_openai_auto_vs_off_mode(activity_env: dict[str, Any]) -> 
             for chunk in openai_off
             for choice in chunk.get("choices", [])
         )
-        assert "[Stravia · " not in reasoning_off_text
+        assert "[Stravia · StraviaRead]" not in reasoning_off_text
+        assert "[Stravia · Ref · " in reasoning_off_text
     finally:
         _set_display_mode(admin_env, "auto")

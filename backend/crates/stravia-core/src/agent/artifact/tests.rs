@@ -1562,9 +1562,7 @@ async fn stable_artifact_id_is_shared_by_ingest_chunkings_and_store_reconstructi
     assert!(stravia_runtime_contract::identifier::is_valid_llm_id(
         direct.id.as_str()
     ));
-    assert!(stravia_runtime_contract::identifier::is_accepted_artifact_id(
-        direct.id.as_str()
-    ));
+    assert!(stravia_runtime_contract::identifier::is_accepted_artifact_id(direct.id.as_str()));
     assert_eq!(
         direct.reference(),
         format!("stravia://artifacts/{}", direct.id.as_str())
@@ -2076,8 +2074,12 @@ fn derived_artifact_id_collision_counter_produces_distinct_valid_ids() {
     let digest = [0x42_u8; 32];
     let first = stravia_runtime_contract::identifier::derive_artifact_id(&digest, 0);
     let second = stravia_runtime_contract::identifier::derive_artifact_id(&digest, 1);
-    assert!(stravia_runtime_contract::identifier::is_valid_llm_id(&first));
-    assert!(stravia_runtime_contract::identifier::is_valid_llm_id(&second));
+    assert!(stravia_runtime_contract::identifier::is_valid_llm_id(
+        &first
+    ));
+    assert!(stravia_runtime_contract::identifier::is_valid_llm_id(
+        &second
+    ));
     assert_ne!(first, second);
     assert_eq!(
         first,

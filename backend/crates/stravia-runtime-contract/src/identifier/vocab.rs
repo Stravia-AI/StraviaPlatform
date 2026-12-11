@@ -23,7 +23,7 @@ pub const COMPACT_ID_MIN_SPACED_LEN: usize =
 pub const COMPACT_ID_MAX_SPACED_LEN: usize =
     COMPACT_ID_WORDS * COMPACT_ID_MAX_WORD_LEN + (COMPACT_ID_WORDS - 1); // 55
 
-pub const VOCAB_V1: &[&str; VOCAB_SIZE] = &vocab_v1::VOCAB_V1;
+pub static VOCAB_V1: &[&str; VOCAB_SIZE] = &vocab_v1::VOCAB_V1;
 
 /// 二分查找冻结 `v1` 词表中的词条索引（`0..2048`）。
 #[inline]

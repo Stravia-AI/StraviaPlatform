@@ -277,7 +277,7 @@ def test_raw_encoder_carriers_are_protected_without_losing_fidelity(
                 }, sort_keys=True) in result_wire
             else:
                 result = next(message for message in actual["messages"] if message["role"] == "tool")
-                assert result["content"] == json.dumps([{"type": "image", "value": secret_ref}])
+                assert result["content"] == json.dumps([{"type": "image", "value": secret_ref}], ensure_ascii=False)
                 assert "prediction" not in actual
                 tool = actual["response_format"]["json_schema"]
                 assert tool["schema"] == expected_schema

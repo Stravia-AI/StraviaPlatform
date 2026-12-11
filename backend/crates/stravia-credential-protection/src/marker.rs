@@ -107,9 +107,7 @@ fn check_new_body_prefix(rest: &str) -> PrefixState {
         };
     }
     // 尚在 7 词体内：只允许 ASCII 小写字母与单个空格。
-    if !rest
-        .bytes()
-        .all(|b| b.is_ascii_lowercase() || b == b' ')
+    if !rest.bytes().all(|b| b.is_ascii_lowercase() || b == b' ')
         || rest.starts_with(' ')
         || rest.contains("  ")
     {
@@ -161,9 +159,8 @@ pub fn valid_reference(value: &str) -> bool {
 /// 借用输入开头的完整标记（新格式或旧格式）；后续路径、文本和空白均不属于引用。
 pub fn reference_prefix(value: &str) -> Option<&str> {
     if let Some(rest) = value.strip_prefix(PREFIX) {
-        let search_cap = rest.floor_char_boundary(
-            rest.len().min(COMPACT_ID_MAX_SPACED_LEN + SUFFIX.len()),
-        );
+        let search_cap =
+            rest.floor_char_boundary(rest.len().min(COMPACT_ID_MAX_SPACED_LEN + SUFFIX.len()));
         let end_rel = rest[..search_cap].find(SUFFIX)?;
         let candidate = &value[..PREFIX.len() + end_rel + SUFFIX.len()];
         return valid_reference(candidate).then_some(candidate);
@@ -212,7 +209,10 @@ mod tests {
         assert!(fresh.starts_with(PREFIX));
         assert!(fresh.ends_with(SUFFIX));
         assert!(valid_reference(&fresh));
-        assert_eq!(reference_prefix(&format!("{fresh}/tail")), Some(fresh.as_str()));
+        assert_eq!(
+            reference_prefix(&format!("{fresh}/tail")),
+            Some(fresh.as_str())
+        );
         assert_eq!(
             find_reference(&format!("prefix {fresh} suffix")),
             Some((7, fresh.as_str()))
@@ -220,7 +220,10 @@ mod tests {
 
         let legacy = format!("{LEGACY_PREFIX}{}{LEGACY_SUFFIX}", "a".repeat(28));
         assert!(valid_reference(&legacy));
-        assert_eq!(reference_prefix(&format!("{legacy}-x")), Some(legacy.as_str()));
+        assert_eq!(
+            reference_prefix(&format!("{legacy}-x")),
+            Some(legacy.as_str())
+        );
         assert_eq!(
             find_reference(&format!("before {legacy} after")),
             Some((7, legacy.as_str()))
@@ -241,7 +244,10 @@ mod tests {
             }
         }
         assert_eq!(check_prefix("<!-- foo"), PrefixState::Invalid);
-        assert_eq!(check_prefix("<!-- Stravia Secret · notawordzzzz "), PrefixState::Invalid);
+        assert_eq!(
+            check_prefix("<!-- Stravia Secret · notawordzzzz "),
+            PrefixState::Invalid
+        );
 
         // Multi-byte UTF-8 right after PREFIX must never panic on char boundaries.
         let multibyte = format!("{PREFIX}{}", "中文测试文本".repeat(12));

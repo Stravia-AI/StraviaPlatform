@@ -1279,7 +1279,8 @@ impl GenerationChain {
             .map_err(|_| BeginError::CompactionUnavailable)?;
         if write.parent.parent_id.as_deref() == Some(source_id.as_str()) {
             if write.parent.parent_atomic_checkpoint_id.is_some() {
-                parent.parent_atomic_checkpoint_id = write.parent.parent_atomic_checkpoint_id.clone();
+                parent.parent_atomic_checkpoint_id =
+                    write.parent.parent_atomic_checkpoint_id.clone();
             }
             if write.parent.parent_logical_turn.is_some() {
                 parent.parent_logical_turn = write.parent.parent_logical_turn;

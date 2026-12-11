@@ -312,7 +312,7 @@ def test_created_mappings_list_hits_detail_and_reuses(admin_env: dict[str, Any])
                 )
                 assert status == 404, missing
 
-            serialized = json.dumps(rows)
+            serialized = json.dumps(rows, ensure_ascii=False)
             assert all(secret not in serialized for secret in [SECRET, second, third])
             assert REFERENCE.search(serialized) is None
             assert all(secret not in json.dumps(received) for secret in [SECRET, second, third])
@@ -590,7 +590,7 @@ def test_hit_events_carry_placeholder_markers_for_every_run(admin_env: dict[str,
             for interaction in _route_interactions(env, route):
                 for run, event in hit_events(env, interaction["id"]):
                     assert all(REFERENCE.fullmatch(item["marker"]) for item in event["payload"]["discoveries"]), (run, event)
-            listed = json.dumps(discoveries(env))
+            listed = json.dumps(discoveries(env), ensure_ascii=False)
             assert REFERENCE.search(listed) is None and '"marker"' not in listed
         finally:
             set_debug(env, False)

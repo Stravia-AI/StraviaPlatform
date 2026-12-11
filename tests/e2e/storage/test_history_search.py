@@ -356,7 +356,8 @@ def downgrade_to_pre_search_schema(server: HistoryServer) -> None:
     0074 新增 worker_telemetry_buckets 表；
     0075 仅原地升级存量 Antigravity ACP 连接配置，不修改表结构；
     0076 新增 worker_telemetry_gpu_buckets 表；
-    0077 仅清空非 inference 路由下 model_backends.thinking_level_map 的存量非空数组，不修改表结构。
+    0077 仅清空非 inference 路由下 model_backends.thinking_level_map 的存量非空数组，不修改表结构；
+    0078 为 artifacts 新增 content_digest 列与部分唯一索引。
     """
     migrations_dir = Path(__file__).resolve().parents[3] / "backend/crates/stravia-core/migrations"
     if server.dsn is not None:
@@ -382,7 +383,7 @@ def downgrade_to_pre_search_schema(server: HistoryServer) -> None:
         ]
         with psycopg.connect(server.dsn) as connection:
             versions = connection.execute("SELECT version FROM _sqlx_migrations WHERE version >= 51 ORDER BY version").fetchall()
-            assert versions == [(v,) for v in range(51, 78)], versions
+            assert versions == [(v,) for v in range(51, 79)], versions
             assert connection.execute("SELECT COUNT(*) FROM reversible_redaction_mappings").fetchone() == (0,)
             assert connection.execute("SELECT COUNT(*) FROM web_providers").fetchone() == (0,)
             assert connection.execute("SELECT COUNT(*) FROM media_derivatives").fetchone() == (0,)
@@ -539,7 +540,9 @@ def downgrade_to_pre_search_schema(server: HistoryServer) -> None:
                 "ALTER TABLE vendor_plugins ADD CONSTRAINT vendor_plugins_source_check"
                 " CHECK (source IN ('builtin', 'local'))"
             )
-            connection.execute("DELETE FROM _sqlx_migrations WHERE version BETWEEN 51 AND 77")
+            connection.execute("DROP INDEX idx_artifacts_content_digest")
+            connection.execute("ALTER TABLE artifacts DROP COLUMN content_digest")
+            connection.execute("DELETE FROM _sqlx_migrations WHERE version BETWEEN 51 AND 78")
             [(latest,)] = connection.execute("SELECT MAX(version) FROM _sqlx_migrations").fetchall()
     else:
         # 0012 定义的 Target 表正是 0054 之前的形态；复用其建表、复制和约束。
@@ -552,7 +555,7 @@ def downgrade_to_pre_search_schema(server: HistoryServer) -> None:
         )
         with closing(sqlite3.connect(server.data_dir / "db" / "gateway.db")) as connection, connection:
             versions = connection.execute("SELECT version FROM _sqlx_migrations WHERE version >= 51 ORDER BY version").fetchall()
-            assert versions == [(v,) for v in range(51, 78)], versions
+            assert versions == [(v,) for v in range(51, 79)], versions
             assert connection.execute("SELECT COUNT(*) FROM reversible_redaction_mappings").fetchone() == (0,)
             assert connection.execute("SELECT COUNT(*) FROM web_providers").fetchone() == (0,)
             assert connection.execute("SELECT COUNT(*) FROM media_derivatives").fetchone() == (0,)
@@ -762,7 +765,9 @@ def downgrade_to_pre_search_schema(server: HistoryServer) -> None:
                 " INSERT INTO vendor_plugins_old SELECT vendor_id, version, source, descriptor, digest,"
                 " revision, data_epoch, installed_at FROM vendor_plugins;"
                 " DROP TABLE vendor_plugins; ALTER TABLE vendor_plugins_old RENAME TO vendor_plugins;"
-                " DELETE FROM _sqlx_migrations WHERE version BETWEEN 51 AND 77;"
+                " DROP INDEX idx_artifacts_content_digest;"
+                " ALTER TABLE artifacts DROP COLUMN content_digest;"
+                " DELETE FROM _sqlx_migrations WHERE version BETWEEN 51 AND 78;"
             )
             [(latest,)] = connection.execute("SELECT MAX(version) FROM _sqlx_migrations").fetchall()
     assert latest == 50, latest

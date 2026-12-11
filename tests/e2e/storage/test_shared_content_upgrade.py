@@ -296,7 +296,10 @@ def assert_mapping_and_hit_detail(env: dict[str, Any], fixture: dict[str, Any]) 
     redaction = fixture["expectations"]["redaction"]
     content = restored(env, redaction["key"], redaction["model"], f"Again {SECRET} please.")
     assert content == f"Again {SECRET} please."
-    reference = REFERENCE.search(json.dumps(env["received"]["redaction"][-1]["body"]))
+    any_reference = re.compile(rf"(?:{REFERENCE.pattern}|<!--sr:[a-z]{{28}}-->)")
+    reference = any_reference.search(
+        json.dumps(env["received"]["redaction"][-1]["body"], ensure_ascii=False)
+    )
     assert reference is not None and reference.group() == redaction["reference"], (
         "the upgraded mapping must be reused for the same plaintext"
     )

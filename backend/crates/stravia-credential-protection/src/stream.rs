@@ -792,10 +792,10 @@ mod tests {
             },
         ];
         // Plain streaming across every UTF-8 char boundary (including `·`)
-        let input = format!("前缀<<{fresh} 和 {legacy} 以及 {unknown_fresh} <!-- foo --> <!-- Stravia Secret · ");
-        let expected = input
-            .replace(&fresh, secret)
-            .replace(legacy, legacy_secret);
+        let input = format!(
+            "前缀<<{fresh} 和 {legacy} 以及 {unknown_fresh} <!-- foo --> <!-- Stravia Secret · "
+        );
+        let expected = input.replace(&fresh, secret).replace(legacy, legacy_secret);
         for split in input
             .char_indices()
             .map(|(index, _)| index)
@@ -828,9 +828,11 @@ mod tests {
 
         // JSON streaming with `\u00b7` escaped middle dot
         let escaped_fresh = fresh.replace('·', "\\u00b7");
-        let json_input = format!(r#"{{"token":"pre {escaped_fresh} post","keep":"{unknown_fresh}"}}"#);
+        let json_input =
+            format!(r#"{{"token":"pre {escaped_fresh} post","keep":"{unknown_fresh}"}}"#);
         let encoded_secret = serde_json::to_string(secret).unwrap();
-        let expected_json = json_input.replace(&escaped_fresh, &encoded_secret[1..encoded_secret.len() - 1]);
+        let expected_json =
+            json_input.replace(&escaped_fresh, &encoded_secret[1..encoded_secret.len() - 1]);
         for split in json_input
             .char_indices()
             .map(|(index, _)| index)

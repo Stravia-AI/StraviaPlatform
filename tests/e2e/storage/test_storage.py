@@ -520,7 +520,7 @@ def test_redaction_reuses_and_restores_mappings_after_real_restart(
             status, first = _proxy(env, key, model, [{"role": "user", "content": SECRET}])
             assert status == 200, first
             assert first["choices"][0]["message"]["content"] == SECRET
-            reference = REFERENCE.search(json.dumps(received[-1]["body"]))
+            reference = REFERENCE.search(json.dumps(received[-1]["body"], ensure_ascii=False))
             assert reference is not None
             reference = reference.group()
             initial = _wait_for(
@@ -551,8 +551,8 @@ def test_redaction_reuses_and_restores_mappings_after_real_restart(
             assert len(restored) == 1
             assert restored[0]["interaction_id"] == initial[0]["interaction_id"]
             assert restored[0]["hits"] == initial[0]["hits"]
-            assert SECRET not in json.dumps(restored)
-            assert reference not in json.dumps(restored)
+            assert SECRET not in json.dumps(restored, ensure_ascii=False)
+            assert reference not in json.dumps(restored, ensure_ascii=False)
             assert _detail(env, initial[0]["interaction_id"])["input_text"] == "***"
             status, body = _proxy(env, key, model, [
                 {"role": "user", "content": SECRET},
@@ -561,7 +561,7 @@ def test_redaction_reuses_and_restores_mappings_after_real_restart(
             ])
             assert status == 200, body
             assert body["choices"][0]["message"]["content"] == SECRET
-            wire = json.dumps(received[-1]["body"])
+            wire = json.dumps(received[-1]["body"], ensure_ascii=False)
             assert SECRET not in wire
             assert set(REFERENCE.findall(wire)) == {reference}
             assert len(key_discoveries(env, f"{model}-key")) == 1
@@ -571,7 +571,7 @@ def test_redaction_reuses_and_restores_mappings_after_real_restart(
             status, reused = _proxy(env, key, model, [{"role": "user", "content": SECRET}])
             assert status == 200, reused
             assert reused["choices"][0]["message"]["content"] == SECRET
-            assert set(REFERENCE.findall(json.dumps(received[-1]["body"]))) == {reference}
+            assert set(REFERENCE.findall(json.dumps(received[-1]["body"], ensure_ascii=False))) == {reference}
             # 清空历史后旧映射仍被复用，但列表只展示创建事件，因此不再有行。
             new_interactions = _wait_for(
                 "new observation after restart and history clearing",

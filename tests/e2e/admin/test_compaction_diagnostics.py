@@ -284,7 +284,8 @@ def diagnostic_provider(admin_env: dict[str, Any]):
                 if replayed.get("encrypted_content") != _PROJECTED_REASONING_SIGNATURE:
                     self._write_json(422, {"error": {"type": "invalid_context", "message": "protected reasoning state was not restored"}})
                     return
-                if "<!--sh:" in json.dumps(body) or "[Stravia · " in json.dumps(body) or "<!-- Stravia " in json.dumps(body):
+                body_json = json.dumps(body, ensure_ascii=False)
+                if "<!--sh:" in body_json or "[Stravia · " in body_json or "<!-- Stravia " in body_json:
                     self._write_json(422, {"error": {"type": "invalid_context", "message": "public reasoning projection was forwarded"}})
                     return
                 expected_messages = [

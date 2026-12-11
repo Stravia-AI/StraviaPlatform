@@ -1736,7 +1736,9 @@ async fn post_commit_hook_failures_end_the_stream_without_retry_or_response_chai
                     .map(str::to_owned)
             })
             .expect("gateway response ID");
-        assert!(stravia_runtime_contract::identifier::is_valid_llm_id(&response_id));
+        assert!(stravia_runtime_contract::identifier::is_valid_llm_id(
+            &response_id
+        ));
         let mut continuation = AiRequest::new(failure.id(), Vec::new());
         continuation.meta.source_protocol = Some(OPEN_RESPONSES_2026_04_24);
         continuation.parameters.continuation = Some(
