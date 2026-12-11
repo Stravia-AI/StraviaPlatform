@@ -648,7 +648,6 @@ function allowanceErrorMessage(category: ProviderAllowanceErrorCategory): string
 
 {#snippet conditionMark(condition: AllowanceCondition | undefined)}
   {#if condition === 'tight'}
-    <span class="h-0.5 w-2.5 shrink-0 rounded-full bg-warning" aria-hidden="true"></span>
     <span class="sr-only">{conditionLabel(condition)}</span>
   {:else if condition === 'exhausted'}
     <span class="size-1.5 shrink-0 rotate-45 rounded-[1px] bg-destructive" aria-hidden="true"></span>
