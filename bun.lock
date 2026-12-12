@@ -36,6 +36,7 @@
         "@internationalized/date": "^3.12.4",
         "@lucide/svelte": "^1.90.0",
         "@playwright/test": "^1.66.0",
+        "@rsvelte/cli": "0.7.6",
         "@sveltejs/adapter-static": "^4.0.1",
         "@sveltejs/kit": "^3.5.2",
         "@sveltejs/load-config": "^0.2.3",
@@ -406,6 +407,18 @@
     "@rolldown/binding-win32-x64-msvc": ["@rolldown/binding-win32-x64-msvc@1.4.0", "", { "os": "win32", "cpu": "x64" }, "sha512-5o9rlhYacTJjg6lmW/FxDNzVUhXja0OIsEZ0eexT5aauCaFlWu4bv5zCt2ZcXq3Wq2C6RWSEHjBemldmwIOj4A=="],
 
     "@rolldown/pluginutils": ["@rolldown/pluginutils@1.1.2", "", {}, "sha512-9r1cDtD0TxNBF9lVoW3Xj29xy+K+6581w4SN++wpqCDp+PG7i6hL1iU6H3pxy0ULkApALahn4s8uvN/AsKAIWA=="],
+
+    "@rsvelte/cli": ["@rsvelte/cli@0.7.6", "", { "optionalDependencies": { "@rsvelte/cli-darwin-arm64": "0.7.6", "@rsvelte/cli-darwin-x64": "0.7.6", "@rsvelte/cli-linux-arm64-gnu": "0.7.6", "@rsvelte/cli-linux-x64-gnu": "0.7.6", "@rsvelte/cli-win32-x64-msvc": "0.7.6" }, "peerDependencies": { "tsrs": ">=7.1.0-beta.tsrs2 <7.2.0" }, "optionalPeers": ["tsrs"], "bin": { "rsvelte": "bin/rsvelte.js" } }, "sha512-MrkzMAfG5O+kCRxfOuvJbSCL48qKU5Ww9+FW+bzWZeABLyjpWyCK6U1vf+lWVLRvGRRROHBrXukDjjn49gYDtg=="],
+
+    "@rsvelte/cli-darwin-arm64": ["@rsvelte/cli-darwin-arm64@0.7.6", "", { "os": "darwin", "cpu": "arm64" }, "sha512-3zIecijM0EBQRmk2J2Rcxuak2lOuktCr3NytYbwA7Ff+9IQNJneoFQc1N9nYopZHBsnm2malnM8KVojHmKdkTQ=="],
+
+    "@rsvelte/cli-darwin-x64": ["@rsvelte/cli-darwin-x64@0.7.6", "", { "os": "darwin", "cpu": "x64" }, "sha512-S9nhYgiKuPR96c5bOmgXYWW5i1T6bTOBzb1s9J9uq/d215o4jXkcQRm2HAfbBZgSZ8xyDH951CRY4X5T4KuvwQ=="],
+
+    "@rsvelte/cli-linux-arm64-gnu": ["@rsvelte/cli-linux-arm64-gnu@0.7.6", "", { "os": "linux", "cpu": "arm64", "libc": "glibc" }, "sha512-rbZHDqqhGglyD3VYXr863OFKAsKgK2lekLv8nhVyAyAj7KyLAMg4Qv21hMOFg7q+w242i+318O04zxIy8IDL3Q=="],
+
+    "@rsvelte/cli-linux-x64-gnu": ["@rsvelte/cli-linux-x64-gnu@0.7.6", "", { "os": "linux", "cpu": "x64", "libc": "glibc" }, "sha512-l4fZpk9piehnxTrW+ZUjyx8rxttQGjnLDS+PL54D4TRfE0YAFvbgY3fy6ouuGnlG8H0yJBp6C6V/bWlxaCib/A=="],
+
+    "@rsvelte/cli-win32-x64-msvc": ["@rsvelte/cli-win32-x64-msvc@0.7.6", "", { "os": "win32", "cpu": "x64" }, "sha512-vtmHzdk3t63TKxBeTGfkqNxJG5s1FF6KqqhceqaKDIXxw+LxLSpIcDNGl30MzU/AVlXOy2/3UwNihnZ0DuelSg=="],
 
     "@sec-ant/readable-stream": ["@sec-ant/readable-stream@0.4.1", "", {}, "sha512-831qok9r2t8AlxLko40y2ebgSDhenenCatLVeW/uBtnHPyhHOvG0C7TvfgecV+wHzIm5KUICgzmVpWS+IMEAeg=="],
 

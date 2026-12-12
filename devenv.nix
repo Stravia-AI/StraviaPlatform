@@ -243,6 +243,11 @@ in
       LEFTHOOK_BIN = lib.getExe pkgs.lefthook;
       "CARGO_TARGET_${pkgs.stdenv.hostPlatform.rust.cargoEnvVarTarget}_LINKER" =
         "${nativeStdenv.cc}/bin/clang";
+    } // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+      # npm 分发的 rsvelte 使用 FHS 解释器；从 Nix 加载，避免要求 NixOS 开启 nix-ld。
+      STRAVIA_RSVELTE_LOADER = pkgs.writeShellScript "stravia-rsvelte-loader" ''
+        exec ${pkgs.stdenv.cc.bintools.dynamicLinker} --library-path ${lib.makeLibraryPath [ pkgs.stdenv.cc.cc.lib ]} "$@"
+      '';
     } // lib.optionalAttrs (isX86Linux && config.stravia.windowsVm.enable && config.stravia.windowsVm.package != null) {
       WINDOWS_BASE_IMAGE = "${config.stravia.windowsVm.package}/${config.stravia.windowsVm.package.imagePath}";
     };

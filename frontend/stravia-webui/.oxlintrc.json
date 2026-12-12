@@ -1,0 +1,23 @@
+{
+  "plugins": ["typescript"],
+  "categories": { "correctness": "error" },
+  "ignorePatterns": [".svelte-kit/**", "build/**", "dist/**", "dist-desktop-e2e/**", "src/lib/paraglide/**"],
+  "rules": {
+    "svelte/infinite-reactive-loop": "error",
+    "svelte/no-at-html-tags": "error",
+    "svelte/no-dom-manipulating": "error",
+    "svelte/no-immutable-reactive-statements": "error",
+    "svelte/no-inner-declarations": "error",
+    "svelte/no-inspect": "error",
+    "svelte/no-navigation-without-resolve": "error",
+    "svelte/no-reactive-functions": "error",
+    "svelte/no-reactive-literals": "error",
+    "svelte/no-unnecessary-state-wrap": "error",
+    "svelte/no-useless-children-snippet": "error",
+    "svelte/no-useless-mustaches": "error",
+    "svelte/prefer-svelte-reactivity": "error",
+    "svelte/prefer-writable-derived": "error",
+    "svelte/require-each-key": "error"
+  },
+  "overrides": [{ "files": ["**/*.svelte"], "rules": { "no-unused-vars": "off" } }]
+}

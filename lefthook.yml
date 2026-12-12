@@ -13,5 +13,6 @@ pre-push:
   jobs:
     - name: rust-clippy
       run: task check:clippy
+    # rsvelte 快检不做类型分析，且会误报组件内的函数类型参数；.svelte 的未使用变量由 lint:web 和 CI 的 ESLint 检查。
     - name: web-lint
-      run: bun run lint:web
+      run: bun run --filter stravia-webui lint:fast
