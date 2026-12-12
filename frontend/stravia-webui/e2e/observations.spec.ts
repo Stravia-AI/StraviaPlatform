@@ -5072,18 +5072,59 @@ test.describe('Interaction Observation canvas', () => {
     await expect(diagnostics).not.toContainText('GiB')
   })
 
-  test('toggles on-demand performance recording independently of always-on flight recorder', async ({ page }) => {
-    const fixture = await installObservationFixture(page)
-    await page.goto('/settings?view=advanced')
-    const recordingSwitch = page.getByRole('switch', { name: 'Performance recording' })
-    await expect(recordingSwitch).not.toBeChecked()
+  for (const first of ['recording', 'diagnostics']) {
+    test(`toggles on-demand performance recording when ${first} loads first`, async ({ page }) => {
+      const fixture = await installObservationFixture(page)
+      const gate = Promise.withResolvers<void>()
+      const delayed = first === 'recording' ? 'observations/debug' : 'performance/recording'
+      await page.route(
+        `**/api/v1/${delayed}`,
+        async (route) => {
+          await gate.promise
+          await route.fallback()
+        },
+        { times: 1 },
+      )
+      const recordingSwitch = page.getByRole('switch', { name: 'Performance recording' })
+      const clearDebug = page.getByRole('button', { name: 'Clear debug data' })
+      try {
+        await page.goto('/settings?view=advanced')
+        await expect(first === 'recording' ? recordingSwitch : clearDebug).toBeEnabled()
+      } finally {
+        gate.resolve()
+      }
+      await expect(clearDebug).toBeEnabled()
+      await expect(recordingSwitch).toBeEnabled()
+      await expect(recordingSwitch).not.toBeChecked()
 
-    await recordingSwitch.click()
-    await expect(recordingSwitch).toBeChecked()
-    expect(fixture.debugWrites).toEqual([{ enabled: true, confirmed: true }])
-    await recordingSwitch.click()
-    await expect(recordingSwitch).not.toBeChecked()
-    expect(fixture.debugWrites.at(-1)).toEqual({ enabled: false, confirmed: true })
+      await recordingSwitch.click()
+      await expect(recordingSwitch).toBeChecked()
+      await expect(page.getByText('Recording (15m 0s left)')).toBeVisible()
+      expect(fixture.debugWrites).toEqual([{ enabled: true, confirmed: true }])
+      await recordingSwitch.click()
+      await expect(recordingSwitch).not.toBeChecked()
+      await expect(page.getByText('Recording (15m 0s left)')).toBeHidden()
+      expect(fixture.debugWrites.at(-1)).toEqual({ enabled: false, confirmed: true })
+    })
+  }
+
+  test('retries a failed recording query without blocking flight recorder controls', async ({ page }) => {
+    await installObservationFixture(page)
+    let failing = true
+    await page.route('**/api/v1/performance/recording', async (route) => {
+      if (failing) await route.fulfill({ status: 503, json: { error: 'Recording unavailable' } })
+      else await route.fallback()
+    })
+    await page.goto('/settings?view=advanced')
+    const diagnostics = page.getByRole('region', { name: 'Diagnostics' })
+    await expect(diagnostics).toContainText('Recording unavailable')
+    await expect(diagnostics.getByRole('button', { name: 'Clear debug data' })).toBeEnabled()
+    const recordingSwitch = diagnostics.getByRole('switch', { name: 'Performance recording' })
+    await expect(recordingSwitch).toBeHidden()
+    failing = false
+    await diagnostics.getByRole('button', { name: 'Retry' }).click()
+    await expect(recordingSwitch).toBeEnabled()
+    await expect(diagnostics).not.toContainText('Recording unavailable')
   })
 
   test.describe('touch input', () => {

@@ -74,7 +74,7 @@ async function clearDebugData(): Promise<void> {
 }
 
 async function setRecording(enabled: boolean): Promise<void> {
-  if (changingRecording || recordingQuery.error) return
+  if (changingRecording) return
   changingRecording = true
   try {
     const updated = await admin.performance.setRecording(enabled)
@@ -151,19 +151,23 @@ async function downloadPerformance(): Promise<void> {
 }
 </script>
 
-<SettingsSection id="diagnostics" title={m.settings_diagnostics()}>
-  {#if debugQuery.error || recordingQuery.error}
+{#snippet queryFeedback(query: typeof debugQuery | typeof recordingQuery, title: string)}
+  {#if query.error}
     <div class="p-4">
       <RequestFailure
-        title={m.settings_diagnostics_load_failed()}
-        message={localizeBackendErrorMessage(debugQuery.error ?? recordingQuery.error)}
-        retry={() => {
-          void debugQuery.refetch()
-          void recordingQuery.refetch()
-        }}
-        retrying={debugQuery.isFetching || recordingQuery.isFetching} />
+        {title}
+        message={localizeBackendErrorMessage(query.error)}
+        retry={() => query.refetch()}
+        retrying={query.isFetching} />
     </div>
-  {:else if debugQuery.data}
+  {:else}
+    <div class="p-4" aria-busy="true"><Skeleton class="h-9" /></div>
+  {/if}
+{/snippet}
+
+<SettingsSection id="diagnostics" title={m.settings_diagnostics()}>
+  <!-- 两项查询首屏就要各自订阅状态，否则先返回的结果可能因只跟踪了 error 而漏掉更新。 -->
+  {#if debugQuery.isSuccess}
     <SettingRow
       title={m.settings_diagnostics_flight_recorder()}
       hint={m.settings_diagnostics_flight_recorder_description({ days: debugQuery.data.retention_days })}
@@ -188,44 +192,48 @@ async function downloadPerformance(): Promise<void> {
         {m.observation_clear_debug()}
       </Button>
     </SettingRow>
+  {:else}
+    {@render queryFeedback(debugQuery, m.settings_diagnostics_load_failed())}
+  {/if}
+  {#if recordingQuery.isSuccess}
     <SettingRow
       layout="inline"
       title={m.settings_performance_recording()}
       labelFor="diagnostics-performance-recording"
       hint={m.settings_performance_recording_description()}
-      value={recordingQuery.data?.enabled
+      value={recordingQuery.data.enabled
         ? m.settings_performance_recording_active({ remaining: formatRemaining(recordingQuery.data.remaining_ms) })
         : undefined}>
       {#if changingRecording}<Spinner aria-label={m.settings_saving()} />{/if}
       <Switch
         id="diagnostics-performance-recording"
-        checked={recordingQuery.data?.enabled ?? false}
-        disabled={changingRecording || recordingQuery.isPending}
+        checked={recordingQuery.data.enabled}
+        disabled={changingRecording}
         aria-busy={changingRecording}
         onCheckedChange={(checked: boolean) => {
           void setRecording(checked)
         }} />
     </SettingRow>
-    <SettingRow title={m.settings_performance_data()}>
-      <Button
-        variant="outline"
-        size="sm"
-        disabled={downloadingPerformance}
-        aria-busy={downloadingPerformance}
-        onclick={() => {
-          void downloadPerformance()
-        }}>
-        {#if downloadingPerformance}
-          <Spinner class="size-3.5" />
-        {:else}
-          <DownloadIcon class="size-3.5" />
-        {/if}
-        {m.settings_diagnostics_download_performance()}
-      </Button>
-    </SettingRow>
   {:else}
-    <div class="p-4" aria-busy="true"><Skeleton class="h-9" /></div>
+    {@render queryFeedback(recordingQuery, m.settings_performance_recording())}
   {/if}
+  <SettingRow title={m.settings_performance_data()}>
+    <Button
+      variant="outline"
+      size="sm"
+      disabled={downloadingPerformance}
+      aria-busy={downloadingPerformance}
+      onclick={() => {
+        void downloadPerformance()
+      }}>
+      {#if downloadingPerformance}
+        <Spinner class="size-3.5" />
+      {:else}
+        <DownloadIcon class="size-3.5" />
+      {/if}
+      {m.settings_diagnostics_download_performance()}
+    </Button>
+  </SettingRow>
 </SettingsSection>
 
 <AlertDialog.Root bind:open={clearConfirmOpen}>
