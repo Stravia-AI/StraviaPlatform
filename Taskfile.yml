@@ -317,8 +317,14 @@ tasks:
     deps: [install:web]
     cmds:
       - bun run check:web
-      - bun run lint:web
+      - bun run --filter stravia-webui lint
       - bun run format:check:web
+
+  check:clippy:
+    desc: Run the workspace Clippy check with the bundled vendor prepared.
+    deps: [build:vendors]
+    cmds:
+      - &workspace_clippy cargo clippy --locked --workspace --exclude stravia-vendor-capability-contract-fixture --exclude stravia-vendor-lifecycle-contract-fixture --exclude stravia-vendor-management-contract-fixture --exclude stravia-vendor-manual-contract-fixture --exclude stravia-vendor-net-1-0-compat-fixture --exclude stravia-vendor-state-contract-fixture --all-targets -- -D warnings
 
   check:
     desc: Run fast static checks without building embedded WebUI assets.
@@ -326,7 +332,7 @@ tasks:
     cmds:
       - cargo fmt --all -- --check
       - cargo run --locked -p stravia-devtools --no-default-features --bin stravia-wit-compat
-      - cargo clippy --locked --workspace --exclude stravia-vendor-capability-contract-fixture --exclude stravia-vendor-lifecycle-contract-fixture --exclude stravia-vendor-management-contract-fixture --exclude stravia-vendor-manual-contract-fixture --exclude stravia-vendor-net-1-0-compat-fixture --exclude stravia-vendor-state-contract-fixture --all-targets -- -D warnings
+      - *workspace_clippy
 
   test:
     desc: Run WebUI and supported Rust unit tests without building embedded WebUI assets.

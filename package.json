@@ -16,7 +16,7 @@
     "build:web": "bun run --filter stravia-webui build",
     "build:web:desktop-e2e": "bun run --filter stravia-webui build:desktop-e2e",
     "check:web": "bun run --filter stravia-webui check",
-    "lint:web": "bun run --filter stravia-webui lint",
+    "lint:web": "bun run --filter stravia-webui prepare:types && bun run --filter stravia-webui lint",
     "test:e2e:web": "bun run --filter stravia-webui test:e2e",
     "test:e2e:desktop": "bun run --filter stravia-webui test:e2e:desktop",
     "playwright:install:web": "bun run --filter stravia-webui playwright:install",

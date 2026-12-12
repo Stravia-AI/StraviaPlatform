@@ -267,8 +267,7 @@ jobs:
           set -euo pipefail
           task install:web
           bun run --filter stravia-webui i18n:check
-          bun run --filter stravia-webui i18n:compile
-          (cd frontend/stravia-webui && bun --bun run svelte-kit sync)
+          bun run --filter stravia-webui prepare:types
 
           pids=()
           names=()

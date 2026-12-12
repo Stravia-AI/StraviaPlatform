@@ -204,6 +204,7 @@ in
       uv
       python3
       git
+      lefthook
       pkg-config
       cmake
       openssl
@@ -239,6 +240,7 @@ in
 
     env = {
       LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
+      LEFTHOOK_BIN = lib.getExe pkgs.lefthook;
       "CARGO_TARGET_${pkgs.stdenv.hostPlatform.rust.cargoEnvVarTarget}_LINKER" =
         "${nativeStdenv.cc}/bin/clang";
     } // lib.optionalAttrs (isX86Linux && config.stravia.windowsVm.enable && config.stravia.windowsVm.package != null) {
@@ -247,6 +249,40 @@ in
 
     # 放在实际 shell hook 中，避免 CLI 忽略初始化 task 的失败后继续启动。
     enterShell = ''
+      if [ -e "$DEVENV_ROOT/.git" ]; then
+        (
+          cd "$DEVENV_ROOT" || exit $?
+          common_dir=$(git rev-parse --path-format=absolute --git-common-dir) || exit $?
+          hooks_dir="$common_dir/hooks"
+          active_hooks_dir=$(git rev-parse --path-format=absolute --git-path hooks) || exit $?
+          if [ "$active_hooks_dir" != "$hooks_dir" ] || [ -L "$hooks_dir" ]; then
+            printf 'Stravia cannot register hooks outside the default Git hooks directory: %s\n' "$active_hooks_dir" >&2
+            exit 1
+          fi
+
+          for hook in pre-commit pre-push; do
+            hook_path="$hooks_dir/$hook"
+            if [ -L "$hook_path" ] || { [ -e "$hook_path" ] &&
+              { [ ! -x "$hook_path" ] || ! cmp -s ${./nix/git-hook.sh} "$hook_path"; }; }; then
+              printf 'Stravia will not replace an existing Git hook: %s\n' "$hook_path" >&2
+              exit 1
+            fi
+          done
+
+          for hook in pre-commit pre-push; do
+            [ -x "$hooks_dir/$hook" ] && continue
+            # 在同一目录暂存成品；硬链接只发布完整文件，不覆盖并发创建的钩子。
+            mkdir -p "$hooks_dir" || exit $?
+            (
+              staged=$(mktemp "$hooks_dir/.stravia-hook.XXXXXXXX") || exit $?
+              trap 'rm -f -- "$staged"' EXIT
+              install -m 755 ${./nix/git-hook.sh} "$staged" &&
+                ${pkgs.coreutils}/bin/ln -T "$staged" "$hooks_dir/$hook"
+            ) || exit $?
+          done
+        ) || exit $?
+      fi
+
       _stravia_port_file="$DEVENV_STATE/stravia-port"
       _stravia_need_init=0
       if [ ! -s "$_stravia_port_file" ]; then

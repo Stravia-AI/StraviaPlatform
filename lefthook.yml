@@ -1,0 +1,17 @@
+pre-commit:
+  parallel: true
+  jobs:
+    - name: rust-fmt
+      run: cargo fmt --all -- --check
+      fail_text: 运行 `cargo fmt --all` 修复后，重新暂存再提交。
+    - name: web-fmt
+      run: bun run format:check:web
+      fail_text: 运行 `bun run format:web` 修复后，重新暂存再提交。
+
+pre-push:
+  parallel: true
+  jobs:
+    - name: rust-clippy
+      run: task check:clippy
+    - name: web-lint
+      run: bun run lint:web
