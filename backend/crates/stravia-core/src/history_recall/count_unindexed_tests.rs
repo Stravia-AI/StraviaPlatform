@@ -10,7 +10,7 @@ async fn count(pool: &SqlitePool, scope: SearchScope<'_>, current: &[&str]) -> i
 #[tokio::test]
 async fn count_preserves_filters_inconsistencies_and_unlimited_results() {
     let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
-    sqlx::raw_sql("CREATE TABLE interaction_observations (id TEXT PRIMARY KEY, principal TEXT, root_id TEXT, root_run_id TEXT, status TEXT, last_active_at INTEGER, last_event_sequence INTEGER);
+    sqlx::raw_sql("CREATE TABLE interaction_observations (id TEXT PRIMARY KEY, project_id TEXT, root_id TEXT, root_run_id TEXT, status TEXT, last_active_at INTEGER, last_event_sequence INTEGER);
         CREATE TABLE history_search_progress (interaction_id TEXT PRIMARY KEY, last_event_sequence INTEGER, indexed_terminal BOOLEAN);
         CREATE TABLE inference_run_observations (id TEXT PRIMARY KEY, interaction_id TEXT, ingress_protocol TEXT, client_output_committed BOOLEAN, status TEXT, finished_at INTEGER, failure_json TEXT, terminal_reason TEXT);
         INSERT INTO inference_run_observations (id,ingress_protocol) VALUES ('run','http'),('mcp','mcp');
@@ -27,7 +27,8 @@ async fn count_preserves_filters_inconsistencies_and_unlimited_results() {
         ('ineligible','owner','root','mcp','running',11,1);
         INSERT INTO history_search_progress VALUES ('behind',1,0),('terminal',1,0),('equal',1,0),('nullseq',1,0);
         WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<110)
-        INSERT INTO interaction_observations SELECT 'bulk'||x,'owner','root','run','running',11,1 FROM n;")
+        INSERT INTO interaction_observations SELECT 'bulk'||x,'owner','root','run','running',11,1 FROM n;
+        ALTER TABLE interaction_observations ADD COLUMN principal TEXT NOT NULL DEFAULT 'author';")
         .execute(&pool).await.unwrap();
     assert_eq!(
         count(&pool, SearchScope::Chain("root"), &["current"]).await,

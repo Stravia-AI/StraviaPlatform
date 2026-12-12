@@ -348,6 +348,7 @@ async fn principal_rpm_atomic_burst_isolates_keys_and_retains_cancelled_admissio
             name: "isolated-principal".into(),
             rpm_limit: Some(1),
             expires_at: None,
+            history_recall_enabled: false,
             transparent_injection_enabled: false,
             spend_limit: None,
         })

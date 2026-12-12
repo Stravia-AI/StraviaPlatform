@@ -150,6 +150,7 @@ async fn setup_fixture_at(base_url: &str) -> ImageRouteFixture {
             name: "Image Client Key".into(),
             rpm_limit: None,
             expires_at: None,
+            history_recall_enabled: false,
             transparent_injection_enabled: false,
             spend_limit: None,
         })

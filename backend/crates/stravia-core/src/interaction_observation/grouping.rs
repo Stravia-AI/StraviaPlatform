@@ -15,6 +15,7 @@ const MAX_TERMINAL_RUNS: usize = 16_384;
 pub(super) struct AssignInput<'a> {
     pub run_id: &'a str,
     pub principal: &'a str,
+    pub project_id: Option<&'a str>,
     pub canonical_fingerprint: &'a str,
     pub has_new_user: bool,
     pub has_matching_pending_tool_result: bool,
@@ -61,6 +62,7 @@ impl DiagnosticSource {
 
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub(super) struct ObservedParent {
+    pub project_id: Option<String>,
     pub interaction_id: String,
     pub run_id: String,
     pub delivery_completed_at: Option<i64>,
@@ -71,6 +73,7 @@ struct RetryCandidate {
     interaction_id: String,
     run_id: String,
     principal: String,
+    project_id: Option<String>,
     fingerprint: String,
     failed_at: Option<i64>,
     finished_at: Option<i64>,
@@ -160,17 +163,18 @@ impl GroupingIndex {
     /// 快速续接只描述父响应的第一个后继；该 node 已被其他 Run 续接时，
     /// 后到的带 User 请求是并行分支。失败且未向客户端输出的尝试不算续接，
     /// 否则同一请求的重试会被误判成分支。窗口仅 2 秒，内存证据足够，无需持久化查询。
-    fn node_has_continuation(&self, generation_parent_id: Option<&str>) -> bool {
-        let Some(node) = generation_parent_id else {
+    fn node_has_continuation(&self, input: &AssignInput<'_>) -> bool {
+        let Some(node) = input.generation_parent_id else {
             return false;
         };
         let Some(run_ids) = self.by_parent_node.get(node) else {
             return false;
         };
         run_ids.iter().any(|run_id| {
-            self.runs
-                .get(run_id)
-                .is_some_and(|run| !(run.failed_at.is_some() && !run.client_output_committed))
+            self.runs.get(run_id).is_some_and(|run| {
+                run.project_id.as_deref() == input.project_id
+                    && !(run.failed_at.is_some() && !run.client_output_committed)
+            })
         })
     }
 
@@ -181,7 +185,9 @@ impl GroupingIndex {
             let Some(candidate) = self.runs.get(run_id) else {
                 continue;
             };
-            if candidate.principal != input.principal {
+            if candidate.principal != input.principal
+                || candidate.project_id.as_deref() != input.project_id
+            {
                 continue;
             }
             if candidate.active {
@@ -238,7 +244,7 @@ impl GroupingIndex {
                 Some("exact_continuation")
             } else if input.has_matching_pending_tool_result {
                 Some("pending_tool_result")
-            } else if !self.node_has_continuation(input.generation_parent_id)
+            } else if !self.node_has_continuation(&input)
                 && parent.delivery_completed_at.is_some_and(|delivered_at| {
                     input
                         .ingress_received_at
@@ -336,6 +342,7 @@ impl GroupingIndex {
                 interaction_id: interaction_id.clone(),
                 run_id,
                 principal: input.principal.to_owned(),
+                project_id: input.project_id.map(str::to_owned),
                 fingerprint,
                 failed_at: None,
                 finished_at: None,
@@ -408,6 +415,10 @@ impl GroupingIndex {
             };
             self.remove_run(&run_id);
         }
+    }
+
+    pub(super) fn project_for_run(&self, run_id: &str) -> Option<&str> {
+        self.runs.get(run_id)?.project_id.as_deref()
     }
 
     pub fn interaction_for_run(&self, run_id: &str) -> Option<&str> {
@@ -554,6 +565,7 @@ mod tests {
         AssignInput {
             run_id: id,
             principal,
+            project_id: None,
             canonical_fingerprint: fingerprint,
             has_new_user: true,
             has_matching_pending_tool_result: false,
@@ -598,6 +610,27 @@ mod tests {
         assert_ne!(duplicate.interaction_id, failed.interaction_id);
         assert_ne!(duplicate.interaction_id, active.interaction_id);
         assert!(!duplicate.inferred_retry);
+    }
+
+    #[test]
+    fn rebinding_does_not_retry_another_projects_failure() {
+        let mut index = GroupingIndex::default();
+        let mut first = input("first", "owner", "same");
+        first.project_id = Some("a");
+        let original = index.assign(first, 1_000, None, None);
+        index.finish("first", "failed", 1_100);
+        let mut next = input("second", "owner", "same");
+        next.project_id = Some("b");
+        let other = index.assign(next, 1_200, None, None);
+        assert_ne!(other.interaction_id, original.interaction_id);
+        assert_eq!(other.parent_run_id, None);
+        assert!(!other.inferred_retry);
+
+        let mut retry = input("retry", "owner", "same");
+        retry.project_id = Some("a");
+        let resumed = index.assign(retry, 1_300, None, None);
+        assert_eq!(resumed.interaction_id, original.interaction_id);
+        assert!(resumed.inferred_retry);
     }
 
     #[test]
@@ -747,6 +780,7 @@ mod tests {
         input.has_new_user = false;
         input.generation_parent_id = Some("node");
         let parent = ObservedParent {
+            project_id: None,
             interaction_id: "exec-interaction".into(),
             run_id: "exec-run".into(),
             delivery_completed_at: Some(1),
@@ -785,6 +819,7 @@ mod tests {
         let make_input = |run_id| AssignInput {
             run_id,
             principal: "p",
+            project_id: None,
             canonical_fingerprint: "fp",
             has_new_user: true,
             has_matching_pending_tool_result: false,
@@ -821,6 +856,7 @@ mod tests {
         let make_input = |run_id, fp, parent| AssignInput {
             run_id,
             principal: "p",
+            project_id: None,
             canonical_fingerprint: fp,
             has_new_user: true,
             has_matching_pending_tool_result: false,

@@ -16,6 +16,7 @@ from typing import Any
 import pytest
 
 from tests.common.helpers import (
+    create_scoped_project,
     WebSession,
     find_free_port,
     http_bytes,
@@ -225,12 +226,15 @@ def test_public_tool_execution_cleanup_and_restart(
             "image": {"enabled": True},
             "speech": {"enabled": False},
         })
+        project_id = create_scoped_project(
+            origin, session.auth_headers(), [routes["text"]["id"], routes["image"]["id"]],
+        )
         key = admin(session, "POST", "/api/v1/api-keys", {
-            "name": "Tool execution caller", "model_ids": [routes["text"]["id"], routes["image"]["id"]],
-            "mcp_access_enabled": True, "transparent_injection_enabled": False,
+            "name": "Tool execution caller", "project_id": project_id,
+            "transparent_injection_enabled": False,
         })["key"]
         other = admin(session, "POST", "/api/v1/api-keys", {
-            "name": "Other Principal", "model_ids": [], "mcp_access_enabled": True,
+            "name": "Other Principal", "project_id": project_id, "history_recall_enabled": True,
         })["key"]
         first = pool.submit(call, key, "StraviaGenerate", {"type": "image", "model": "fixture-image", "input": {"prompt": "durable square"}})
         release_first = upstream.images.get(timeout=30)

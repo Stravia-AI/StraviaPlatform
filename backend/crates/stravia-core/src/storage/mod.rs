@@ -50,6 +50,7 @@ pub(crate) struct MergedApiKeyUpdate {
     pub(crate) spend_limit_nanos: Option<i64>,
     pub(crate) is_enabled: bool,
     pub(crate) transparent_injection_enabled: bool,
+    pub(crate) history_recall_enabled: bool,
     pub(crate) expires_at: Option<String>,
 }
 
@@ -155,6 +156,15 @@ pub(crate) fn merge_api_key_update(
         Some(value) => crate::storage::money::parse_spend_limit(value.as_deref())?,
         None => current.spend_limit_nanos,
     };
+    // Compare against the locked row: an earlier admin read may predate a rebind.
+    let same_project = input
+        .project_id
+        .as_deref()
+        .is_none_or(|id| id.trim() == current.project_id);
+    let history_recall_enabled = same_project
+        && input
+            .history_recall_enabled
+            .unwrap_or(current.history_recall_enabled);
     Ok(MergedApiKeyUpdate {
         token: input.key.unwrap_or(current.token),
         name: input.name.unwrap_or(current.name),
@@ -165,6 +175,7 @@ pub(crate) fn merge_api_key_update(
         transparent_injection_enabled: input
             .transparent_injection_enabled
             .unwrap_or(current.transparent_injection_enabled),
+        history_recall_enabled,
         expires_at: input.expires_at.unwrap_or(current.expires_at),
     })
 }

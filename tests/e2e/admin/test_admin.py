@@ -19,6 +19,7 @@ from xml.etree import ElementTree
 import pytest
 
 from tests.common.helpers import (
+    create_scoped_project,
     find_free_port,
     http_request,
     http_bytes,
@@ -536,7 +537,7 @@ def _create_api_key(env: dict[str, str], model_id: str, name: str) -> dict[str, 
     status, resp = http_request(
         "POST",
         f"{env['admin']}/api/v1/api-keys",
-        payload={"name": name, "model_ids": [model_id]},
+        payload={"name": name, "project_id": create_scoped_project(env["admin"], env["auth"], [model_id])},
         headers=env["auth"],
     )
     assert status == 200, f"create api-key failed: {status} {resp}"

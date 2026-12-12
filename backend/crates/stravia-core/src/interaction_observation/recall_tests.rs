@@ -112,7 +112,9 @@ async fn listing_contract(fixture: &Fixture) -> anyhow::Result<()> {
         ('cross','cross','responses','route','completed',false,105,150,150,0,true,NULL),
         ('old','old','responses','route','completed',false,90,99,99,0,true,NULL),
         ('mcp','mcp','mcp','route','completed',false,106,300,300,0,true,NULL),
-        ('foreign','foreign','responses','route','completed',false,107,400,400,0,true,NULL);").await?;
+        ('foreign','foreign','responses','route','completed',false,107,400,400,0,true,NULL);
+        UPDATE interaction_observations SET project_id=principal;
+        UPDATE interaction_observations SET principal='other-key' WHERE id='b';").await?;
     // Interaction status is a run rollup and is never `failed`; a zero-output cancellation stays listed.
     fixture
         .execute("UPDATE interaction_observations SET status='interrupted' WHERE id='other'")
@@ -197,6 +199,7 @@ async fn listing_contract(fixture: &Fixture) -> anyhow::Result<()> {
     assert!(owner.interaction("chain-old", "old").await?.is_none());
     assert!(owner.members("chain-old", None, 10).await?.is_none());
     let b = owner.interaction("chain-a", "b").await?.unwrap();
+    assert_eq!(b.principal().api_key_id(), "other-key");
     assert_eq!(b.parent_id(), Some("bad"));
     assert_eq!(b.protocol(), "responses");
     assert!(b.runs().contains_key("b"));
@@ -206,6 +209,22 @@ async fn listing_contract(fixture: &Fixture) -> anyhow::Result<()> {
     let stranger = o.recall("stranger", 0);
     assert!(stranger.members("chain-a", None, 10).await?.is_none());
     assert!(stranger.interaction("chain-a", "a").await?.is_none());
+    fixture
+        .execute("UPDATE interaction_observations SET parent_interaction_id='foreign' WHERE id='a'")
+        .await?;
+    assert!(
+        owner
+            .interaction("chain-a", "a")
+            .await?
+            .unwrap()
+            .parent_id()
+            .is_none()
+    );
+    assert!(
+        owner.members("chain-a", None, 1).await?.unwrap().members[0]
+            .parent_id
+            .is_none()
+    );
     assert!(
         stranger
             .previews(&["a".into(), "b".into()])
@@ -381,7 +400,12 @@ async fn events_contract(fixture: &Fixture) -> anyhow::Result<()> {
     });
 
     o.flush().await?;
-    let event_owner = o.recall("event-owner", 0);
+    fixture
+        .execute(
+            "UPDATE interaction_observations SET project_id='events' WHERE principal='event-owner'",
+        )
+        .await?;
+    let event_owner = o.recall("events", 0);
     let chains = event_owner.chains(None, 10).await?;
     assert_eq!(chains.total, 1);
     let chain = &chains.chains[0];
@@ -405,7 +429,7 @@ async fn events_contract(fixture: &Fixture) -> anyhow::Result<()> {
             .is_empty()
     );
     assert!(
-        o.recall("event-owner", i64::MAX)
+        o.recall("events", i64::MAX)
             .previews(std::slice::from_ref(id))
             .await?
             .is_empty()
@@ -519,7 +543,8 @@ async fn events_contract(fixture: &Fixture) -> anyhow::Result<()> {
         generation_root_id: None,
     });
     o.flush().await?;
-    let fallback_owner = o.recall("fallback-owner", 0);
+    fixture.execute("UPDATE interaction_observations SET project_id='fallback' WHERE principal='fallback-owner'").await?;
+    let fallback_owner = o.recall("fallback", 0);
     let fallback_chains = fallback_owner.chains(None, 10).await?;
     let fallback_id = &fallback_chains.chains[0].head_id;
     let previews = fallback_owner

@@ -3791,11 +3791,13 @@ test.describe('Interaction Observation canvas', () => {
     await sendObservation(page, 'live_content', block)
     await expect(conversation).toContainText(block.text)
     await expect(node(page, 'Cinder', 'running').locator('article')).toContainText(block.text)
-    const append = ' 中文 e\u0301 👩🏽‍💻'.repeat(300)
+    // Each delta must overlap the card's 4096-unit tail. Replacing the entire tail
+    // flushes it immediately, so the next delta would start a new reveal budget.
+    const append = ' 中文 e\u0301 👩🏽‍💻'.repeat(150)
     const revealStartedAt = await page.evaluate(() => performance.now())
     await sendObservation(page, 'live_content', { ...block, revision: 2, text: block.text + append })
     await page.clock.runFor(150)
-    const latest = block.text + append + ' latest received tail'
+    const latest = block.text + append + append + ' latest received tail'
     await conversation.evaluate(
       (log, { latest, startedAt }) => {
         const proof = { startedAt, visibleAt: null as number | null }

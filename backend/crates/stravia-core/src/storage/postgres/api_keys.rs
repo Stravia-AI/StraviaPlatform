@@ -60,7 +60,7 @@ impl ApiKeyStore for PostgresApiKeyStore {
         let spend_limit_nanos = parse_spend_limit(input.spend_limit.as_deref())?;
         let mut tx = self.pool.begin().await?;
         sqlx::query(
-            "INSERT INTO api_keys (id, token, name, project_id, rpm_limit, spend_limit_nanos, transparent_injection_enabled, expires_at) VALUES ($1, $2, $3, $4, $5, $6, $7, NULLIF($8, '')::timestamptz)",
+            "INSERT INTO api_keys (id, token, name, project_id, rpm_limit, spend_limit_nanos, transparent_injection_enabled, history_recall_enabled, expires_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULLIF($9, '')::timestamptz)",
         )
         .bind(&id)
         .bind(&key)
@@ -69,6 +69,7 @@ impl ApiKeyStore for PostgresApiKeyStore {
         .bind(input.rpm_limit)
         .bind(spend_limit_nanos)
         .bind(input.transparent_injection_enabled)
+        .bind(input.history_recall_enabled)
         .bind(input.expires_at.as_deref().map(str::trim).unwrap_or(""))
         .execute(&mut *tx)
         .await?;
@@ -88,7 +89,7 @@ impl ApiKeyStore for PostgresApiKeyStore {
         let merged = crate::storage::merge_api_key_update(current, input)?;
 
         sqlx::query(
-            "UPDATE api_keys SET token=$1, name=$2, project_id=$3, rpm_limit=$4, spend_limit_nanos=$5, is_enabled=$6, transparent_injection_enabled=$7, expires_at=NULLIF($8, '')::timestamptz, updated_at=CURRENT_TIMESTAMP WHERE id=$9",
+            "UPDATE api_keys SET token=$1, name=$2, project_id=$3, rpm_limit=$4, spend_limit_nanos=$5, is_enabled=$6, transparent_injection_enabled=$7, history_recall_enabled=$8, expires_at=NULLIF($9, '')::timestamptz, updated_at=CURRENT_TIMESTAMP WHERE id=$10",
         )
         .bind(&merged.token)
         .bind(merged.name.trim())
@@ -97,6 +98,7 @@ impl ApiKeyStore for PostgresApiKeyStore {
         .bind(merged.spend_limit_nanos)
         .bind(merged.is_enabled)
         .bind(merged.transparent_injection_enabled)
+        .bind(merged.history_recall_enabled)
         .bind(merged.expires_at.as_deref().map(str::trim).unwrap_or(""))
         .bind(id)
         .execute(&mut *tx)
@@ -161,86 +163,21 @@ pub(super) struct PostgresAuthAccessStore {
 #[async_trait]
 impl AuthAccessStore for PostgresAuthAccessStore {
     async fn find_api_key(&self, raw_key: &str) -> anyhow::Result<Option<ApiKeyAccessRecord>> {
-        let row = sqlx::query_as::<
-            _,
-            (
-                String,
-                String,
-                String,
-                bool,
-                Option<String>,
-                Option<i32>,
-                Option<i64>,
-                bool,
-            ),
-        >("SELECT id, name, project_id, is_enabled, to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS expires_at, rpm_limit, spend_limit_nanos, transparent_injection_enabled FROM api_keys WHERE token = $1")
+        Ok(sqlx::query_as::<_, ApiKeyAccessRecord>(
+            "SELECT id, name, project_id, is_enabled, to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS expires_at, rpm_limit, spend_limit_nanos, transparent_injection_enabled, history_recall_enabled FROM api_keys WHERE token = $1",
+        )
         .bind(raw_key)
         .fetch_optional(&self.pool)
-        .await?;
-
-        Ok(row.map(
-            |(
-                id,
-                name,
-                project_id,
-                is_enabled,
-                expires_at,
-                rpm_limit,
-                spend_limit_nanos,
-                transparent_injection_enabled,
-            )| ApiKeyAccessRecord {
-                id,
-                name,
-                project_id,
-                is_enabled,
-                expires_at,
-                rpm_limit,
-                spend_limit_nanos,
-                transparent_injection_enabled,
-            },
-        ))
+        .await?)
     }
 
     async fn find_api_key_by_id(&self, id: &str) -> anyhow::Result<Option<ApiKeyAccessRecord>> {
-        let row = sqlx::query_as::<
-            _,
-            (
-                String,
-                String,
-                String,
-                bool,
-                Option<String>,
-                Option<i32>,
-                Option<i64>,
-                bool,
-            ),
-        >(
-            "SELECT id, name, project_id, is_enabled, to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS expires_at, rpm_limit, spend_limit_nanos, transparent_injection_enabled FROM api_keys WHERE id = $1",
+        Ok(sqlx::query_as::<_, ApiKeyAccessRecord>(
+            "SELECT id, name, project_id, is_enabled, to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS expires_at, rpm_limit, spend_limit_nanos, transparent_injection_enabled, history_recall_enabled FROM api_keys WHERE id = $1",
         )
         .bind(id)
         .fetch_optional(&self.pool)
-        .await?;
-        Ok(row.map(
-            |(
-                id,
-                name,
-                project_id,
-                is_enabled,
-                expires_at,
-                rpm_limit,
-                spend_limit_nanos,
-                transparent_injection_enabled,
-            )| ApiKeyAccessRecord {
-                id,
-                name,
-                project_id,
-                is_enabled,
-                expires_at,
-                rpm_limit,
-                spend_limit_nanos,
-                transparent_injection_enabled,
-            },
-        ))
+        .await?)
     }
 
     async fn find_project_by_id(&self, id: &str) -> anyhow::Result<Option<ProjectAccessRecord>> {

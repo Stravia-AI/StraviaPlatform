@@ -213,23 +213,24 @@ test('settings sections only scroll the main content', async ({ page }) => {
   await expect(page.getByRole('button', { name: 'Expand navigation' })).toBeVisible()
 })
 
+const globalDefaultPages = ['/media-generation', '/media-understanding', '/web-search']
 const standardPages = [
   '/allowances',
   '/api-keys',
   '/connect',
   '/logs',
-  '/media-generation',
-  '/media-understanding',
+  ...globalDefaultPages,
   '/models',
   '/providers',
   '/settings',
   '/stats',
   '/vendor-plugins',
-  '/web-search',
 ]
 
 for (const path of standardPages) {
-  test(`page header on ${path} is one title row without eyebrow or description`, async ({ page }) => {
+  const globalDefault = globalDefaultPages.includes(path)
+  const description = globalDefault ? 'with only the Project inheritance note' : 'without eyebrow or description'
+  test(`page header on ${path} is one title row ${description}`, async ({ page }) => {
     await page.setViewportSize({ width: 1440, height: 900 })
     await page.route('**/api/v1/media-understanding', (route) =>
       route.fulfill({
@@ -251,14 +252,22 @@ for (const path of standardPages) {
     const title = page.getByRole('heading', { level: 1 })
     await expect(title).toHaveCount(1)
     const header = page.locator('header').filter({ has: title })
-    await expect(header.locator('p')).toHaveCount(0)
-    const box = (await header.boundingBox())!
+    const notes = header.locator('p')
+    if (globalDefault) {
+      await expect(notes).toHaveText([
+        'Global default template — each Project inherits these settings by default and can override them independently.',
+      ])
+    } else {
+      await expect(notes).toHaveCount(0)
+    }
+    const row = globalDefault ? title.locator('..') : header
+    const box = (await row.boundingBox())!
     expect(box.height).toBeLessThan(48)
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
   })
 }
 
-test('Credential Protection keeps the enable switch and one-sentence data flow in its header', async ({ page }) => {
+test('Credential Protection keeps the enable switch and Project inheritance note in its header', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 })
   await page.route('**/api/v1/reversible-redaction/rules', (route) =>
     route.fulfill({ json: { data: { rules: [], prefilter: '', filter: '' } } }),
@@ -272,7 +281,9 @@ test('Credential Protection keeps the enable switch and one-sentence data flow i
   const header = page.locator('header').filter({ has: title })
   const note = header.locator('p')
   await expect(note).toHaveCount(1)
-  await expect(note).toHaveText('When enabled, replace detected credentials in requests from every API key.')
+  await expect(note).toHaveText(
+    'Global default template and global custom rules library — each Project inherits these settings by default and can override rules or add project-internal custom rules.',
+  )
   // 总开关与标题同行，不再另占一个设置行。
   const toggle = header.getByRole('switch', { name: 'Enable credential protection' })
   await expect(toggle).toBeVisible()

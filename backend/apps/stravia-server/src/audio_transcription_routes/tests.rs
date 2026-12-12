@@ -285,6 +285,7 @@ async fn setup_stt_env(
             key: None,
             rpm_limit: None,
             spend_limit,
+            history_recall_enabled: false,
             transparent_injection_enabled: false,
             expires_at: None,
         })

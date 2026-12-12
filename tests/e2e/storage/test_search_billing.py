@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from tests.common.helpers import WebSession, http_request
+from tests.common.helpers import WebSession, create_scoped_project, http_request
 from tests.e2e.storage.test_cost_and_billing import admin, money, wait_spent
 from tests.e2e.storage.test_usage_statistics import stats, usage_env  # noqa: F401
 from tests.e2e.storage.test_vendor_plugins import _install_plugin
@@ -98,7 +98,8 @@ def _search_route(env: dict[str, Any], base_url: str) -> tuple[dict[str, Any], d
                      "target_retry_budget": 0, "target_cooldown_ms": 0}],
     })
     key = admin(env, "POST", "api-keys", {
-        "name": "search-billing-key", "model_ids": [], "mcp_access_enabled": True,
+        "name": "search-billing-key",
+        "project_id": create_scoped_project(env["admin"], env["auth"], []),
     })
     return route, key
 

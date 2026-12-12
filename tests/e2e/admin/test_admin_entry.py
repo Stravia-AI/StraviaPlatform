@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 import pytest
 
 from tests.common.helpers import (
+    create_scoped_project,
     CompleteRequestHTTPConnection,
     WebSession,
     initialize_server,
@@ -289,7 +290,7 @@ def test_restarting_with_entry_list_gates_existing_admin_without_gating_model_ap
     with _server(stravia_binary, tmp_path) as (base, token):
         operator = initialize_server(base, token, {"backend": "sqlite"})
         status, key = operator.request("POST", "/api/v1/api-keys", {
-            "name": "protocol-client", "model_ids": [], "mcp_access_enabled": True,
+            "name": "protocol-client", "project_id": create_scoped_project(base, operator.auth_headers(), []),
         })
         assert status == 200
         protocol_headers = [("Authorization", f"Bearer {key['data']['key']}")]

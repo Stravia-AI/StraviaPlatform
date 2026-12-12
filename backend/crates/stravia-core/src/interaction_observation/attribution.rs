@@ -23,11 +23,21 @@ use super::{
     types::{RunEvent, RunStart},
 };
 
+// TailIndex keys are process-local. Length-prefix the principal so even an
+// absent snapshot is distinct from every (principal, project) pair.
+fn tail_key(principal: &str, project_id: Option<&str>) -> String {
+    match project_id {
+        Some(project) => format!("{}:{principal}{project}", principal.len()),
+        None => format!(":{principal}"),
+    }
+}
+
 /// Inputs for the tail-diagnostic pass: the admitted run identity plus the
 /// captured request window (or its overflow marker) and timing facts.
 struct DiscoverInput<'a> {
     run_id: &'a str,
     principal: &'a str,
+    project_id: Option<&'a str>,
     generation_parent_id: Option<&'a str>,
     input: Option<&'a Window>,
     input_overflow: bool,
@@ -147,6 +157,7 @@ pub(super) trait AttributionEvidence {
     async fn client_tool_result_sources(
         &self,
         principal: &str,
+        project_id: Option<&str>,
         tool_ids: &[String],
         now: i64,
     ) -> anyhow::Result<Vec<(String, Option<String>)>>;
@@ -154,6 +165,7 @@ pub(super) trait AttributionEvidence {
     async fn pending_tool_sources(
         &self,
         principal: &str,
+        project_id: Option<&str>,
         tool_ids: &[String],
         now: i64,
     ) -> anyhow::Result<Vec<(String, String, String)>>;
@@ -161,6 +173,7 @@ pub(super) trait AttributionEvidence {
     async fn delivered_marker_sources(
         &self,
         principal: &str,
+        project_id: Option<&str>,
         excluding: &str,
         marker_references: &[String],
         now: i64,
@@ -171,6 +184,7 @@ pub(super) trait AttributionEvidence {
     async fn tail_sources_by_hashes(
         &self,
         principal: &str,
+        project_id: Option<&str>,
         excluding: &str,
         hashes: &[String],
         now: i64,
@@ -222,46 +236,50 @@ impl AttributionEvidence for ObservationEvidence {
     async fn client_tool_result_sources(
         &self,
         principal: &str,
+        project_id: Option<&str>,
         tool_ids: &[String],
         _now: i64,
     ) -> anyhow::Result<Vec<(String, Option<String>)>> {
         self.store
-            .client_tool_result_sources(principal, tool_ids)
+            .client_tool_result_sources(principal, project_id, tool_ids)
             .await
     }
 
     async fn pending_tool_sources(
         &self,
         principal: &str,
+        project_id: Option<&str>,
         tool_ids: &[String],
         now: i64,
     ) -> anyhow::Result<Vec<(String, String, String)>> {
         self.store
-            .pending_tool_sources(principal, tool_ids, now)
+            .pending_tool_sources(principal, project_id, tool_ids, now)
             .await
     }
 
     async fn delivered_marker_sources(
         &self,
         principal: &str,
+        project_id: Option<&str>,
         excluding: &str,
         marker_references: &[String],
         now: i64,
     ) -> anyhow::Result<Vec<(String, String, String)>> {
         self.store
-            .delivered_marker_sources(principal, excluding, marker_references, now)
+            .delivered_marker_sources(principal, project_id, excluding, marker_references, now)
             .await
     }
 
     async fn tail_sources_by_hashes(
         &self,
         principal: &str,
+        project_id: Option<&str>,
         excluding: &str,
         hashes: &[String],
         now: i64,
     ) -> anyhow::Result<Vec<(String, String, Option<String>)>> {
         self.store
-            .tail_sources_by_hashes(principal, excluding, hashes, now)
+            .tail_sources_by_hashes(principal, project_id, excluding, hashes, now)
             .await
     }
 
@@ -414,6 +432,7 @@ impl<E: AttributionEvidence> RunAttribution<E> {
     )]
     pub(super) async fn admit(
         &mut self,
+        project_id: Option<&str>,
         start: &RunStart,
         facts: &mut PreparedAdmission,
         ingress_received_at: i64,
@@ -428,8 +447,14 @@ impl<E: AttributionEvidence> RunAttribution<E> {
         let mut parent_evidence_error = None;
         let tool_result_relation = match input.as_ref() {
             Some(input) => {
-                self.received_tool_result_relation(&start.principal, input, now, &mut history)
-                    .await
+                self.received_tool_result_relation(
+                    &start.principal,
+                    project_id,
+                    input,
+                    now,
+                    &mut history,
+                )
+                .await
             }
             None => ToolResultRelation::Unproven,
         };
@@ -448,6 +473,10 @@ impl<E: AttributionEvidence> RunAttribution<E> {
             },
             None => None,
         };
+        let project_boundary = parent
+            .as_ref()
+            .is_some_and(|parent| parent.project_id.as_deref() != project_id);
+        let parent = parent.filter(|_| !project_boundary);
         // The tail diagnostic also runs with a confirmed Generation parent: the
         // persisted event separates a model-switched continuation (input carries
         // the intermediate turn) from a real fork of the original chain.
@@ -456,6 +485,7 @@ impl<E: AttributionEvidence> RunAttribution<E> {
                 DiscoverInput {
                     run_id: &start.id,
                     principal: &start.principal,
+                    project_id,
                     generation_parent_id: facts.generation_parent_id.as_deref(),
                     input: input.as_ref(),
                     input_overflow,
@@ -488,6 +518,7 @@ impl<E: AttributionEvidence> RunAttribution<E> {
             AssignInput {
                 run_id: &start.id,
                 principal: &start.principal,
+                project_id,
                 canonical_fingerprint,
                 has_new_user: facts.has_new_user,
                 has_matching_pending_tool_result: facts.has_matching_pending_tool_result
@@ -509,7 +540,12 @@ impl<E: AttributionEvidence> RunAttribution<E> {
             parent_run_id: assignment.parent_run_id,
             parent_interaction_id: assignment.parent_interaction_id,
             inferred_retry: assignment.inferred_retry,
-            grouping_reason: assignment.grouping_reason,
+            grouping_reason: if project_boundary && assignment.grouping_reason == "unmatched_parent"
+            {
+                "new_root"
+            } else {
+                assignment.grouping_reason
+            },
             diagnostic_source_run_id: assignment.diagnostic_source_run_id,
             interrupt_parent: assignment.interrupt_parent,
             diagnostic_event,
@@ -530,8 +566,9 @@ impl<E: AttributionEvidence> RunAttribution<E> {
         principal: String,
         interaction_id: String,
     ) {
+        let key = tail_key(&principal, self.grouping.project_for_run(&run_id));
         self.tail
-            .insert(run_id, window, expires_at, principal, interaction_id);
+            .insert(run_id, window, expires_at, key, interaction_id);
     }
 
     pub(super) fn cache_received_input(&mut self, run_id: String, window: Window, expires_at: i64) {
@@ -541,6 +578,7 @@ impl<E: AttributionEvidence> RunAttribution<E> {
     async fn received_tool_result_relation(
         &self,
         principal: &str,
+        project_id: Option<&str>,
         input: &Window,
         now: i64,
         workspace: &mut Option<GenerationDiscoveryWorkspace>,
@@ -550,7 +588,7 @@ impl<E: AttributionEvidence> RunAttribution<E> {
         };
         let sources = match self
             .evidence
-            .client_tool_result_sources(principal, &ids, now)
+            .client_tool_result_sources(principal, project_id, &ids, now)
             .await
         {
             Ok(sources) => sources,
@@ -686,6 +724,8 @@ impl<E: AttributionEvidence> RunAttribution<E> {
     async fn current_tool_source(
         &self,
         principal: &str,
+        project_id: Option<&str>,
+        key: &str,
         input: &Window,
         ingress_received_at: i64,
         now: i64,
@@ -693,12 +733,12 @@ impl<E: AttributionEvidence> RunAttribution<E> {
         let ids = input.current_tail_tool_ids()?;
         let rows = self
             .evidence
-            .pending_tool_sources(principal, &ids, now)
+            .pending_tool_sources(principal, project_id, &ids, now)
             .await
             .ok()?;
         let mut source = None;
         for id in &ids {
-            let mut matches: Vec<(String, String)> = self.tail.pending_runs(id, principal, now);
+            let mut matches: Vec<(String, String)> = self.tail.pending_runs(id, key, now);
             for (tool_id, run, interaction) in &rows {
                 if tool_id == id && !matches.iter().any(|(existing, _)| existing == run) {
                     matches.push((run.clone(), interaction.clone()));
@@ -735,6 +775,7 @@ impl<E: AttributionEvidence> RunAttribution<E> {
         let DiscoverInput {
             run_id,
             principal,
+            project_id,
             generation_parent_id,
             input,
             input_overflow,
@@ -748,10 +789,11 @@ impl<E: AttributionEvidence> RunAttribution<E> {
         let Some(input) = input else {
             return (None, None);
         };
+        let key = tail_key(principal, project_id);
         // 历史编辑可能只保留较早的生成前缀；当前工具结果仍能确认实际续接来源。
         if tool_result_relation != ToolResultRelation::UserOnlyReplay
             && let Some(mut source) = self
-                .current_tool_source(principal, input, ingress_received_at, now)
+                .current_tool_source(principal, project_id, &key, input, ingress_received_at, now)
                 .await
         {
             if tool_result_relation == ToolResultRelation::EditedUserBranch {
@@ -762,7 +804,7 @@ impl<E: AttributionEvidence> RunAttribution<E> {
         let mut loaded = Vec::new();
         let mut unloaded = Vec::new();
         let mut seen = HashSet::new();
-        for run in self.tail.fingerprint_runs(input, principal) {
+        for run in self.tail.fingerprint_runs(input, &key) {
             if !seen.insert(run.clone()) {
                 continue;
             }
@@ -776,7 +818,7 @@ impl<E: AttributionEvidence> RunAttribution<E> {
         }
         match self
             .evidence
-            .tail_sources_by_hashes(principal, run_id, &input.unit_hash_hexes(), now)
+            .tail_sources_by_hashes(principal, project_id, run_id, &input.unit_hash_hexes(), now)
             .await
         {
             Ok(rows) => {
@@ -836,6 +878,8 @@ impl<E: AttributionEvidence> RunAttribution<E> {
                 .delivered_marker_source(
                     run_id,
                     principal,
+                    project_id,
+                    &key,
                     generation_parent_id,
                     input,
                     ingress_received_at,
@@ -886,6 +930,8 @@ impl<E: AttributionEvidence> RunAttribution<E> {
         &self,
         run_id: &str,
         principal: &str,
+        project_id: Option<&str>,
+        key: &str,
         generation_parent_id: Option<&str>,
         input: &Window,
         ingress_received_at: i64,
@@ -895,7 +941,7 @@ impl<E: AttributionEvidence> RunAttribution<E> {
         let markers = input.last_assistant_markers()?;
         let rows = match self
             .evidence
-            .delivered_marker_sources(principal, run_id, &markers.references, now)
+            .delivered_marker_sources(principal, project_id, run_id, &markers.references, now)
             .await
         {
             Ok(rows) => rows,
@@ -910,7 +956,7 @@ impl<E: AttributionEvidence> RunAttribution<E> {
         let mut resolved: Option<(String, String)> = None;
         let mut distinct_candidates = HashSet::new();
         for reference in &markers.references {
-            let mut matches = self.tail.marker_runs(reference, principal, now);
+            let mut matches = self.tail.marker_runs(reference, key, now);
             matches.retain(|(candidate, _)| candidate != run_id);
             for (marker_ref, candidate_run, interaction) in &rows {
                 if marker_ref == reference
@@ -1078,6 +1124,7 @@ mod tests {
         async fn client_tool_result_sources(
             &self,
             principal: &str,
+            _project_id: Option<&str>,
             tool_ids: &[String],
             now: i64,
         ) -> anyhow::Result<Vec<(String, Option<String>)>> {
@@ -1097,6 +1144,7 @@ mod tests {
         async fn pending_tool_sources(
             &self,
             principal: &str,
+            _project_id: Option<&str>,
             tool_ids: &[String],
             _now: i64,
         ) -> anyhow::Result<Vec<(String, String, String)>> {
@@ -1114,6 +1162,7 @@ mod tests {
         async fn delivered_marker_sources(
             &self,
             principal: &str,
+            _project_id: Option<&str>,
             excluding: &str,
             marker_references: &[String],
             _now: i64,
@@ -1135,6 +1184,7 @@ mod tests {
         async fn tail_sources_by_hashes(
             &self,
             principal: &str,
+            _project_id: Option<&str>,
             excluding: &str,
             hashes: &[String],
             _now: i64,
@@ -1294,6 +1344,7 @@ mod tests {
 
     fn observed_parent(interaction: &str, run: &str, delivered_at: Option<i64>) -> ObservedParent {
         ObservedParent {
+            project_id: None,
             interaction_id: interaction.into(),
             run_id: run.into(),
             delivery_completed_at: delivered_at,
@@ -1323,6 +1374,7 @@ mod tests {
         let mut attribution = RunAttribution::new(MemoryEvidence::default());
         let assigned = attribution
             .admit(
+                None,
                 &start("run"),
                 &mut facts(vec![user("hi")]).prepare("run"),
                 1_000,
@@ -1354,6 +1406,7 @@ mod tests {
         facts.generation_parent_id = Some("node".into());
         let assigned = attribution
             .admit(
+                None,
                 &start("run"),
                 &mut facts.clone().prepare("run"),
                 5_000,
@@ -1383,6 +1436,7 @@ mod tests {
         facts.has_matching_pending_tool_result = true;
         let assigned = attribution
             .admit(
+                None,
                 &start("run"),
                 &mut facts.clone().prepare("run"),
                 100_000,
@@ -1412,6 +1466,7 @@ mod tests {
             let received_at = 10_000 + delay;
             let assigned = attribution
                 .admit(
+                    None,
                     &start("run"),
                     &mut facts.clone().prepare("run"),
                     received_at,
@@ -1444,7 +1499,13 @@ mod tests {
             first.generation_parent_id = Some("node".into());
             first.has_new_user = false;
             let first_assigned = attribution
-                .admit(&start("first"), &mut first.prepare("first"), 10_050, 10_050)
+                .admit(
+                    None,
+                    &start("first"),
+                    &mut first.prepare("first"),
+                    10_050,
+                    10_050,
+                )
                 .await;
             assert_eq!(first_assigned.grouping_reason, "exact_continuation");
             if first_failed_without_output {
@@ -1454,7 +1515,13 @@ mod tests {
             side.generation_parent_id = Some("node".into());
             side.has_new_user = true;
             let assigned = attribution
-                .admit(&start("side"), &mut side.prepare("side"), 11_750, 11_750)
+                .admit(
+                    None,
+                    &start("side"),
+                    &mut side.prepare("side"),
+                    11_750,
+                    11_750,
+                )
                 .await;
             assert_eq!(assigned.grouping_reason, expected);
             if expected == "new_user" {
@@ -1487,6 +1554,7 @@ mod tests {
             let received_at = 10_000 + delay;
             let assigned = attribution
                 .admit(
+                    None,
                     &start("run"),
                     &mut facts.clone().prepare("run"),
                     received_at,
@@ -1512,7 +1580,7 @@ mod tests {
         let mut facts = facts(vec![user("hi")]);
         facts.generation_parent_id = Some("unobserved".into());
         let assigned = attribution
-            .admit(&start("run"), &mut facts.clone().prepare("run"), 1, 1)
+            .admit(None, &start("run"), &mut facts.clone().prepare("run"), 1, 1)
             .await;
         assert_eq!(assigned.grouping_reason, "unmatched_parent");
         assert_eq!(assigned.parent_run_id, None);
@@ -1529,7 +1597,7 @@ mod tests {
         let mut facts = facts(vec![user("hi")]);
         facts.generation_parent_id = Some("node".into());
         let assigned = attribution
-            .admit(&start("run"), &mut facts.clone().prepare("run"), 1, 1)
+            .admit(None, &start("run"), &mut facts.clone().prepare("run"), 1, 1)
             .await;
         assert_eq!(assigned.grouping_reason, "unmatched_parent");
         assert!(assigned.parent_evidence_error.is_some());
@@ -1685,6 +1753,7 @@ mod tests {
             request.has_matching_pending_tool_result = true;
             let assigned = attribution
                 .admit(
+                    None,
                     &start("reminder-run"),
                     &mut request.clone().prepare("reminder-run"),
                     5_000,
@@ -1743,6 +1812,7 @@ mod tests {
         incoming.push(next_result);
         let assigned = attribution
             .admit(
+                None,
                 &start("next-result-run"),
                 &mut facts(incoming).prepare("next-result-run"),
                 10,
@@ -1791,6 +1861,7 @@ mod tests {
             );
             let assigned = attribution
                 .admit(
+                    None,
                     &start("branch"),
                     &mut facts(items).prepare("branch"),
                     10,
@@ -1825,6 +1896,7 @@ mod tests {
         replay.push(user("reminder"));
         let assigned = attribution
             .admit(
+                None,
                 &start("branch"),
                 &mut facts(replay).prepare("branch"),
                 10,
@@ -1867,6 +1939,7 @@ mod tests {
             replay.push(user("reminder"));
             let assigned = attribution
                 .admit(
+                    None,
                     &start("branch"),
                     &mut facts(replay).prepare("branch"),
                     10,
@@ -1892,6 +1965,7 @@ mod tests {
         );
         let assigned = attribution
             .admit(
+                None,
                 &start("run"),
                 &mut facts(vec![long_user("task"), tool_result("call-1")]).prepare("run"),
                 5_000,
@@ -1931,6 +2005,7 @@ mod tests {
         request.generation_parent_id = Some("unobserved-node".into());
         let assigned = attribution
             .admit(
+                None,
                 &start("run"),
                 &mut request.clone().prepare("run"),
                 5_000,
@@ -1958,6 +2033,7 @@ mod tests {
         let mut attribution = RunAttribution::new(evidence);
         let assigned = attribution
             .admit(
+                None,
                 &start("run"),
                 &mut facts(vec![long_user("task"), tool_result("call-1")]).prepare("run"),
                 5_000,
@@ -1998,7 +2074,13 @@ mod tests {
         request.generation_parent_id = Some("early-node".into());
         request.has_new_user = true;
         let assigned = attribution
-            .admit(&start("run"), &mut request.prepare("run"), 5_000, 5_000)
+            .admit(
+                None,
+                &start("run"),
+                &mut request.prepare("run"),
+                5_000,
+                5_000,
+            )
             .await;
         assert_eq!(assigned.grouping_reason, "current_tool_continuation");
         assert_eq!(assigned.interaction_id, "source-interaction");
@@ -2042,6 +2124,7 @@ mod tests {
             let mut attribution = RunAttribution::new(evidence);
             let assigned = attribution
                 .admit(
+                    None,
                     &start("run"),
                     &mut facts(vec![
                         long_user("task"),
@@ -2080,6 +2163,7 @@ mod tests {
         let mut attribution = RunAttribution::new(evidence);
         let assigned = attribution
             .admit(
+                None,
                 &start("run"),
                 &mut facts(vec![long_user("task"), tool_result("call-1")]).prepare("run"),
                 5_000,
@@ -2104,6 +2188,7 @@ mod tests {
             .insert("source-run".into(), 1_000);
         let assigned = attribution
             .admit(
+                None,
                 &start("run"),
                 &mut facts(vec![long_user("task"), tool_result("call-1")]).prepare("run"),
                 5_000,
@@ -2130,6 +2215,7 @@ mod tests {
             .insert("source-run".into(), 1_000);
         let assigned = attribution
             .admit(
+                None,
                 &start("run"),
                 &mut facts(vec![long_user("task"), tool_result("call-1")]).prepare("run"),
                 5_000,
@@ -2189,6 +2275,7 @@ mod tests {
             let received_at = delivered_at + 400_000;
             let assigned = attribution
                 .admit(
+                    None,
                     &start(&run_id),
                     &mut request.clone().prepare(&run_id),
                     received_at,
@@ -2239,6 +2326,7 @@ mod tests {
         request.has_new_user = true;
         let assigned = attribution
             .admit(
+                None,
                 &start("new-run"),
                 &mut request.clone().prepare("new-run"),
                 10_000,
@@ -2277,6 +2365,7 @@ mod tests {
         // for `tool-run`'s pending call; Current Tool precedence must win.
         let assigned = attribution
             .admit(
+                None,
                 &start("run"),
                 &mut facts(vec![
                     long_user("kept"),
@@ -2320,6 +2409,7 @@ mod tests {
         request.has_new_user = true;
         let assigned = attribution
             .admit(
+                None,
                 &start("run"),
                 &mut request.clone().prepare("run"),
                 5_000,
@@ -2352,6 +2442,7 @@ mod tests {
         );
         let assigned = attribution
             .admit(
+                None,
                 &start("run"),
                 &mut request.clone().prepare("run"),
                 5_000,
@@ -2383,6 +2474,7 @@ mod tests {
         let mut attribution = RunAttribution::new(evidence);
         let assigned = attribution
             .admit(
+                None,
                 &start("run"),
                 &mut request.clone().prepare("run"),
                 5_000,
@@ -2418,6 +2510,7 @@ mod tests {
             let received_at = 10_000 + elapsed;
             let assigned = attribution
                 .admit(
+                    None,
                     &start("run"),
                     &mut facts(source_items.clone()).prepare("run"),
                     received_at,
@@ -2454,6 +2547,7 @@ mod tests {
         let mut attribution = RunAttribution::new(evidence);
         let assigned = attribution
             .admit(
+                None,
                 &start("run"),
                 &mut facts(source_items).prepare("run"),
                 20_000,
@@ -2496,6 +2590,7 @@ mod tests {
         admitted.generation_parent_id = Some("head-run".into());
         let assigned = attribution
             .admit(
+                None,
                 &start("run"),
                 &mut admitted.clone().prepare("run"),
                 20_000,
@@ -2530,6 +2625,7 @@ mod tests {
         let mut attribution = RunAttribution::new(evidence);
         let assigned = attribution
             .admit(
+                None,
                 &start("run"),
                 &mut facts(source_items).prepare("run"),
                 20_000,
@@ -2569,6 +2665,7 @@ mod tests {
         facts.has_new_user = true;
         let assigned = attribution
             .admit(
+                None,
                 &start("run"),
                 &mut facts.clone().prepare("run"),
                 20_000,
@@ -2612,6 +2709,7 @@ mod tests {
         facts.generation_parent_id = Some("node".into());
         let assigned = attribution
             .admit(
+                None,
                 &start("run"),
                 &mut facts.clone().prepare("run"),
                 20_000,
@@ -2655,7 +2753,7 @@ mod tests {
                 facts.generation_parent_id = Some("node".into());
             }
             let assigned = attribution
-                .admit(&start("run"), &mut facts.clone().prepare("run"), 1, 1)
+                .admit(None, &start("run"), &mut facts.clone().prepare("run"), 1, 1)
                 .await;
             if parented {
                 assert!(assigned.diagnostic_event.is_none());
@@ -2685,6 +2783,7 @@ mod tests {
         let mut attribution = RunAttribution::new(evidence);
         let assigned = attribution
             .admit(
+                None,
                 &start("run"),
                 &mut facts(source_items).prepare("run"),
                 20_000,
@@ -2713,6 +2812,7 @@ mod tests {
         let mut attribution = RunAttribution::new(evidence);
         let assigned = attribution
             .admit(
+                None,
                 &start("run"),
                 &mut facts(source_items).prepare("run"),
                 20_000,
@@ -2744,6 +2844,7 @@ mod tests {
         let mut attribution = RunAttribution::new(evidence);
         let assigned = attribution
             .admit(
+                None,
                 &start("run"),
                 &mut facts(source_items).prepare("run"),
                 20_000,
@@ -2764,6 +2865,7 @@ mod tests {
         let oversized = user(&"a".repeat(600 * 1024));
         let assigned = attribution
             .admit(
+                None,
                 &start("run"),
                 &mut facts(vec![oversized]).prepare("run"),
                 1,
@@ -2799,6 +2901,7 @@ mod tests {
         );
         let assigned = attribution
             .admit(
+                None,
                 &start("run"),
                 &mut facts(source_items).prepare("run"),
                 20_000,
@@ -2820,6 +2923,7 @@ mod tests {
             let mut attribution = RunAttribution::new(MemoryEvidence::default());
             let first = attribution
                 .admit(
+                    None,
                     &start("first"),
                     &mut request.clone().prepare("first"),
                     1_000,
@@ -2829,7 +2933,13 @@ mod tests {
             assert!(first.has_new_user);
             attribution.finish("first", "failed", 2_000);
             let retry = attribution
-                .admit(&start("retry"), &mut request.prepare("retry"), 3_000, 3_000)
+                .admit(
+                    None,
+                    &start("retry"),
+                    &mut request.prepare("retry"),
+                    3_000,
+                    3_000,
+                )
                 .await;
             assert_eq!(retry.interaction_id, first.interaction_id);
             assert_eq!(retry.grouping_reason, "inferred_retry");
@@ -2874,6 +2984,7 @@ mod tests {
             let mut attribution = RunAttribution::new(MemoryEvidence::default());
             let first = attribution
                 .admit(
+                    None,
                     &start("first"),
                     &mut first_facts.prepare("first"),
                     1_000,
@@ -2883,6 +2994,7 @@ mod tests {
             attribution.finish("first", "failed", 2_000);
             let retry = attribution
                 .admit(
+                    None,
                     &start("retry"),
                     &mut retry_facts.prepare("retry"),
                     3_000,
@@ -2917,6 +3029,7 @@ mod tests {
             let mut attribution = RunAttribution::new(MemoryEvidence::default());
             let first = attribution
                 .admit(
+                    None,
                     &start("first"),
                     &mut first_facts.prepare("first"),
                     1_000,
@@ -2935,7 +3048,13 @@ mod tests {
             }
             let now = if guard == "expired" { 122_000 } else { 3_000 };
             let retry = attribution
-                .admit(&retry_start, &mut retry_facts.prepare("retry"), now, now)
+                .admit(
+                    None,
+                    &retry_start,
+                    &mut retry_facts.prepare("retry"),
+                    now,
+                    now,
+                )
                 .await;
             assert_ne!(retry.interaction_id, first.interaction_id, "{guard}");
             assert!(!retry.inferred_retry, "{guard}");
@@ -2987,6 +3106,7 @@ mod tests {
             let mut attribution = RunAttribution::new(MemoryEvidence::default());
             let first = attribution
                 .admit(
+                    None,
                     &start("first"),
                     &mut first_facts.prepare("first"),
                     1_000,
@@ -2996,6 +3116,7 @@ mod tests {
             attribution.finish("first", "failed", 2_000);
             let next = attribution
                 .admit(
+                    None,
                     &start("next"),
                     &mut next_facts.prepare("next"),
                     3_000,
@@ -3015,6 +3136,7 @@ mod tests {
         let mut attribution = RunAttribution::new(MemoryEvidence::default());
         let first = attribution
             .admit(
+                None,
                 &start("first"),
                 &mut facts(items.clone()).prepare("first"),
                 1_000,
@@ -3025,6 +3147,7 @@ mod tests {
         attribution.finish("first", "failed", 2_000);
         let retry = attribution
             .admit(
+                None,
                 &start("retry"),
                 &mut facts(items).prepare("retry"),
                 3_000,
@@ -3058,6 +3181,7 @@ mod tests {
         let mut attribution = RunAttribution::new(evidence);
         let first = attribution
             .admit(
+                None,
                 &start("run-1"),
                 &mut facts(turn1_input.clone()).prepare("run-1"),
                 9_000,
@@ -3076,6 +3200,7 @@ mod tests {
         second_facts.has_new_user = true;
         let second = attribution
             .admit(
+                None,
                 &start("run-2"),
                 &mut second_facts.prepare("run-2"),
                 15_000,
@@ -3124,6 +3249,7 @@ mod tests {
         cold_facts.has_new_user = true;
         let cold = cold_attribution
             .admit(
+                None,
                 &start("run-cold"),
                 &mut cold_facts.prepare("run-cold"),
                 16_000,
@@ -3174,6 +3300,7 @@ mod tests {
         // Tampered visible text with stolen marker must be rejected.
         let tampered = attribution
             .admit(
+                None,
                 &start("tampered"),
                 &mut facts(vec![
                     user("u1"),
@@ -3193,6 +3320,7 @@ mod tests {
         foreign_start.principal = "other-owner".into();
         let foreign = attribution
             .admit(
+                None,
                 &foreign_start,
                 &mut facts(vec![
                     user("u1"),
@@ -3209,6 +3337,7 @@ mod tests {
         // Two markers from distinct runs mixed into last assistant turn -> ambiguous.
         let mixed = attribution
             .admit(
+                None,
                 &start("mixed"),
                 &mut facts(vec![
                     user("u1"),
@@ -3240,6 +3369,7 @@ mod tests {
         responses_facts.has_new_user = true;
         let responses = attribution
             .admit(
+                None,
                 &start("responses"),
                 &mut responses_facts.prepare("responses"),
                 15_000,

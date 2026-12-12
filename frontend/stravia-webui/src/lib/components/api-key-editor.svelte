@@ -40,6 +40,7 @@ interface KeyForm {
   expiresAt: string
   enabled: boolean
   transparentInjectionEnabled: boolean
+  historyRecallEnabled: boolean
 }
 
 interface Props {
@@ -61,6 +62,8 @@ const currencyQuery = createQuery(() => currencyQueryOptions())
 const currency = $derived(currencyQuery.data ?? null)
 const display = $derived(displayCurrency(currency))
 let form = $state(keyForm())
+const changingProject = $derived(apiKey != null && form.projectId !== apiKey.project_id)
+const historyRecallEnabled = $derived(!changingProject && form.historyRecallEnabled)
 const selectedProjectLabel = $derived(
   projects.find((project) => project.id === form.projectId)?.name ?? apiKey?.project_name ?? form.projectId,
 )
@@ -89,6 +92,7 @@ function keyForm(source: ApiKey | undefined = apiKey): KeyForm {
     expiresAt: source?.expires_at ? toDateTimeLocal(source.expires_at) : '',
     enabled: source?.is_enabled ?? true,
     transparentInjectionEnabled: source?.transparent_injection_enabled ?? false,
+    historyRecallEnabled: source?.history_recall_enabled ?? false,
   }
 }
 
@@ -164,6 +168,7 @@ async function saveKey(): Promise<void> {
       rpm_limit: form.rpmLimit === '' || form.rpmLimit == null ? null : Number(form.rpmLimit),
       spend_limit: form.spendLimit.trim() || null,
       transparent_injection_enabled: form.transparentInjectionEnabled,
+      history_recall_enabled: historyRecallEnabled,
       expires_at: form.expiresAt ? new Date(form.expiresAt).toISOString() : undefined,
     }
     if (apiKey) {
@@ -222,6 +227,11 @@ async function saveKey(): Promise<void> {
           {/each}
         </Select.Content>
       </Select.Root>
+      {#if changingProject}
+        <Field.Description role="status" id="api-key-history-reset">
+          {m.api_key_editor_history_recall_reset()}
+        </Field.Description>
+      {/if}
     </Field.Field>
     {#if !apiKey}
       <SettingRow
@@ -334,6 +344,21 @@ async function saveKey(): Promise<void> {
           aria-labelledby={titleId}
           aria-describedby={descriptionId}
           bind:checked={form.transparentInjectionEnabled} />
+      {/snippet}
+    </SettingRow>
+    <SettingRow
+      title={m.api_key_editor_history_recall()}
+      description={m.api_key_editor_history_recall_risk()}
+      hint={m.api_key_editor_history_recall_help()}
+      layout="inline">
+      {#snippet children({ titleId, descriptionId })}
+        <Switch
+          id="api-key-history-recall"
+          aria-labelledby={titleId}
+          aria-describedby={changingProject ? 'api-key-history-reset' : descriptionId}
+          checked={historyRecallEnabled}
+          disabled={changingProject}
+          onCheckedChange={(checked: boolean) => (form.historyRecallEnabled = checked)} />
       {/snippet}
     </SettingRow>
   </div>

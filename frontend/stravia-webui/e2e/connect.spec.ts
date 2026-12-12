@@ -18,26 +18,29 @@ const model: Route = {
   targets: [],
 }
 function key(id: string, overrides: Partial<ApiKey> = {}): ApiKey {
-  const modelIds = overrides.model_ids ?? []
   return {
     id,
     name: id,
     key: `sk-isolated-${id}`,
     rpm_limit: null,
     is_enabled: true,
-    mcp_access_enabled: false,
+    project_id: 'default',
     transparent_injection_enabled: false,
-    transparent_injections: [],
+    history_recall_enabled: false,
     expires_at: null,
     created_at: '2026-01-01T00:00:00Z',
     updated_at: '2026-01-01T00:00:00Z',
-    allow_all_models: overrides.allow_all_models ?? modelIds.length === 0,
-    model_ids: modelIds,
     ...overrides,
   }
 }
 async function setup(page: Page, keys: ApiKey[]): Promise<void> {
   await prepareApp(page)
+  const projects = [
+    { id: 'default', name: 'Default', is_enabled: true, allow_all_models: true, model_ids: [] },
+    { id: 'search', name: 'Search only', is_enabled: true, allow_all_models: false, model_ids: ['search-route'] },
+    { id: 'limited', name: 'Inference only', is_enabled: true, allow_all_models: false, model_ids: [model.id] },
+  ]
+  await page.route('**/api/v1/projects', (route) => route.fulfill({ json: { data: projects } }))
   const searchRoute = { ...model, id: 'search-route', model_id: 'search-only', purpose: 'web_search' } satisfies Route
   await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: [model, searchRoute] } }))
   await page.route('**/api/v1/api-keys', (route) => route.fulfill({ json: { data: keys } }))
@@ -48,11 +51,11 @@ async function setup(page: Page, keys: ApiKey[]): Promise<void> {
   )
 }
 
-test('Connect plans image input only for enabled media understanding selection', async ({ page }) => {
+test('Connect plans image input from each key’s transparent injection switch', async ({ page }) => {
   await setup(page, [
-    key('Media', { transparent_injection_enabled: true, transparent_injections: ['media_understanding'] }),
-    key('Other', { transparent_injection_enabled: true, transparent_injections: ['web_search'] }),
-    key('Disabled', { transparent_injection_enabled: false, transparent_injections: ['media_understanding'] }),
+    key('Media', { transparent_injection_enabled: true }),
+    key('Other', { project_id: 'limited', transparent_injection_enabled: true }),
+    key('Disabled', { transparent_injection_enabled: false }),
   ])
   const planned: { apiKey: string; transparentImageInputEnabled: boolean }[] = []
   await page.route('**/api/v1/connect-clients/preview', (route) => {
@@ -62,7 +65,7 @@ test('Connect plans image input only for enabled media understanding selection',
   await page.goto('/connect')
   for (const [name, expected] of [
     ['Media', true],
-    ['Other', false],
+    ['Other', true],
     ['Disabled', false],
   ] as const) {
     await page.locator('#cli-key').click()
@@ -83,7 +86,7 @@ test('Connect selects the sole eligible key, excluding disabled, expired and ina
   await setup(page, [
     key('Disabled', { is_enabled: false }),
     key('Expired', { expires_at: '2000-01-01T00:00:00Z' }),
-    key('Restricted', { model_ids: ['search-route'] }),
+    key('Restricted', { project_id: 'search' }),
     key('Personal'),
   ])
   await page.goto('/connect')
@@ -357,10 +360,7 @@ test('Codex surfaces web search requirements inline with status-aware actions an
   page,
 }) => {
   let webSearchEnabled = false
-  await setup(page, [
-    key('NoSearch'),
-    key('WithSearch', { transparent_injection_enabled: true, transparent_injections: ['web_search'] }),
-  ])
+  await setup(page, [key('NoSearch'), key('WithSearch', { transparent_injection_enabled: true })])
   await page.route('**/api/v1/web-search/config', (route) =>
     route.fulfill({
       json: {
@@ -417,10 +417,7 @@ test('Antigravity surfaces non-loopback HTTP warning and web search notice in th
     const response = await route.fetch({ url: route.request().url().replace(nonLoopbackOrigin, baseURL!) })
     await route.fulfill({ response })
   })
-  await setup(page, [
-    key('NoSearch'),
-    key('WithSearch', { transparent_injection_enabled: true, transparent_injections: ['web_search'] }),
-  ])
+  await setup(page, [key('NoSearch'), key('WithSearch', { transparent_injection_enabled: true })])
   await page.route('**/api/v1/web-search/config', (route) =>
     route.fulfill({
       json: {
@@ -489,7 +486,7 @@ test('Antigravity surfaces non-loopback HTTP warning and web search notice in th
 })
 
 test('Connect Code tab supports OpenAI and Gemini image generation protocols and parameters', async ({ page }) => {
-  await prepareApp(page)
+  await setup(page, [key('ImgKey')])
   const imageRoute: Route = {
     ...model,
     id: 'img-route-one',
@@ -498,10 +495,6 @@ test('Connect Code tab supports OpenAI and Gemini image generation protocols and
     purpose: 'image_generation',
   }
   await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: [model, imageRoute] } }))
-  await page.route('**/api/v1/api-keys', (route) => route.fulfill({ json: { data: [key('ImgKey')] } }))
-  await page.route('**/api/v1/connect-clients/preview', (route) =>
-    route.fulfill({ json: { data: { paths: [], preview: 'preview' } } }),
-  )
 
   await page.goto('/connect?tab=code')
   await page.locator('#code-protocol').click()

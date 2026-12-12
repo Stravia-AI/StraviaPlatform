@@ -225,6 +225,7 @@ async fn protected_responses_router_with_base_url(
             name: "Responses auth key".into(),
             rpm_limit: None,
             expires_at: None,
+            history_recall_enabled: false,
             transparent_injection_enabled: false,
             spend_limit: None,
         })
@@ -240,6 +241,7 @@ async fn protected_responses_router_with_base_url(
                     name: None,
                     rpm_limit: None,
                     is_enabled: Some(false),
+                    history_recall_enabled: None,
                     transparent_injection_enabled: None,
                     expires_at: None,
                     spend_limit: None,
@@ -838,6 +840,7 @@ async fn artifact_upload_fixture() -> ArtifactUploadFixture {
             name: "Artifact key".into(),
             rpm_limit: None,
             expires_at: None,
+            history_recall_enabled: false,
             transparent_injection_enabled: false,
             spend_limit: None,
         })
@@ -1033,6 +1036,7 @@ async fn artifact_repeated_http_uploads_keep_one_identity_and_download() {
             name: "Artifact identity key".into(),
             rpm_limit: None,
             expires_at: None,
+            history_recall_enabled: false,
             transparent_injection_enabled: false,
             spend_limit: None,
         })

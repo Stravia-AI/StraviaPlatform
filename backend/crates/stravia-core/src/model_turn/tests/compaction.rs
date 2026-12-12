@@ -251,6 +251,7 @@ async fn codex_native_compaction_preserves_errors_and_account_identity() {
             name: "native compact".into(),
             rpm_limit: None,
             expires_at: None,
+            history_recall_enabled: false,
             transparent_injection_enabled: false,
             spend_limit: None,
         })

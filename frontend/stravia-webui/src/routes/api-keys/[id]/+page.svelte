@@ -42,5 +42,7 @@ async function returnToApiKeys(): Promise<void> {
     <Button href="/api-keys" variant="outline">{m.api_keys_back_api_keys()}</Button>
   </div>
 {:else}
-  <ApiKeyEditor presentation="page" {apiKey} onSaved={returnToApiKeys} />
+  {#key apiKey.id}
+    <ApiKeyEditor presentation="page" {apiKey} onSaved={returnToApiKeys} />
+  {/key}
 {/if}

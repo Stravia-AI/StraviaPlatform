@@ -2,6 +2,9 @@
 # All entries are fixed-output derivations (FODs) so `image.nix` builds with `sandbox = true`
 # and zero network access. Callers can override any source (e.g. pointing `win10Iso` at an
 # internal mirror or `pkgs.requireFile`).
+let
+  node = builtins.fromJSON (builtins.readFile ./node.json);
+in
 {
   fetchurl,
   win10Iso ? fetchurl {
@@ -25,9 +28,9 @@
     hash = "sha256-vUj+mF1ABALCeMSF2yDmqCvEx/fY4O9agRKPUjCWUww=";
   },
   nodeZip ? fetchurl {
-    name = "node-v24.22.3-win-x64.zip";
-    url = "https://nodejs.org/dist/v24.22.3/node-v24.22.3-win-x64.zip";
-    hash = "sha256-5hKvmfYmq0FeoiWva85clx/rRIy1yuJQuxw/pQxffZ8=";
+    name = "node-v${node.version}-win-x64.zip";
+    url = "https://nodejs.org/dist/v${node.version}/node-v${node.version}-win-x64.zip";
+    inherit (node) hash;
   },
   bunZip ? fetchurl {
     name = "bun-windows-x64-1.4.5.zip";
@@ -49,7 +52,7 @@
   versions = {
     virtio = "0.1.302-1";
     openssh = "v9.5.0.0p1-Beta";
-    node = "24.22.3";
+    node = node.version;
     bun = "1.4.5";
     uv = "0.13.14";
     python = "3.12.16";

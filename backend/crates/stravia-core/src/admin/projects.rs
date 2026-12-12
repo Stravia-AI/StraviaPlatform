@@ -370,26 +370,6 @@ impl AdminService {
         self.get_project_effective_config(project_id).await
     }
 
-    pub async fn update_project_history_recall_override(
-        &self,
-        project_id: &str,
-        input: crate::project_features::FeatureOverride<
-            crate::project_features::HistoryRecallProjectOverride,
-        >,
-    ) -> anyhow::Result<crate::project_features::EffectiveProjectConfigView> {
-        let _save = crate::rpm::CONFIG_WRITE.lock().await;
-        let project = self.get_project(project_id).await?;
-        let mut overrides = crate::project_features::ProjectFeatureOverrides::from_json(
-            &project.feature_overrides,
-        )?;
-        overrides.history_recall = input;
-        self.projects_store()?
-            .update_feature_overrides(project_id, overrides.to_json()?)
-            .await?;
-        crate::storage::bump_config_epoch(self.gw.storage.settings()).await?;
-        self.get_project_effective_config(project_id).await
-    }
-
     pub async fn update_project_reversible_redaction_override(
         &self,
         project_id: &str,

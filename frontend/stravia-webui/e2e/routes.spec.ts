@@ -1013,6 +1013,11 @@ test('Model Route curl always includes the selected API Key', async ({ page }) =
       },
     })
   })
+  await page.route('**/api/v1/projects', async (route) => {
+    await route.fulfill({
+      json: { data: [{ id: 'project-gpt', is_enabled: true, allow_all_models: false, model_ids: ['model-gpt'] }] },
+    })
+  })
   await page.route('**/api/v1/api-keys', async (route) => {
     await route.fulfill({
       json: {
@@ -1022,10 +1027,8 @@ test('Model Route curl always includes the selected API Key', async ({ page }) =
             key: 'sk-test-secret',
             name: 'GPT key',
             is_enabled: true,
+            project_id: 'project-gpt',
             transparent_injection_enabled: false,
-            transparent_injections: [],
-            allow_all_models: false,
-            model_ids: ['model-gpt'],
           },
         ],
       },

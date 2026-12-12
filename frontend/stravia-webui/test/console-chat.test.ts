@@ -139,6 +139,7 @@ function key(id = 'key-a', overrides: Partial<ConsoleApiKey> = {}): ConsoleApiKe
     expires_at: null,
     rpm_limit: null,
     transparent_injection_enabled: false,
+    history_recall_enabled: false,
     created_at: '',
     updated_at: '',
     ...overrides,

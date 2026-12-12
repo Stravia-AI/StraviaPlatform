@@ -80,6 +80,7 @@ async fn external_search_binding_uses_public_route_name_and_respects_enabled_sta
             name: "Search binding fixture".into(),
             rpm_limit: None,
             expires_at: None,
+            history_recall_enabled: false,
             transparent_injection_enabled: false,
             spend_limit: None,
         })

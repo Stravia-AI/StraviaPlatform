@@ -266,12 +266,25 @@ fn snapshot(execution: PublicExecution) -> Result<Value, PlatformToolError> {
             | PlatformExecutionState::Interrupted
     ) {
         let Some(HiddenHistorySegment::Platform {
+            call,
             result: ContentBlock::ToolResult { content, .. },
-            ..
         }) = execution.segment
         else {
             return Err(failure("Tool execution is missing its terminal result"));
         };
+        // 旧版已交接的历史读取没有项目快照，不能凭 API Key 继续取回。
+        if call.name == crate::mcp::read::TOOL_NAME {
+            #[derive(serde::Deserialize)]
+            struct ReadPath<'a> {
+                #[serde(borrow)]
+                path: std::borrow::Cow<'a, str>,
+            }
+            let input = serde_json::from_str::<ReadPath<'_>>(&call.arguments)
+                .map_err(|_| failure("Tool execution is unavailable"))?;
+            if stravia_web_access_contract::read_path::is_history_path(&input.path) {
+                return Err(failure("Tool execution is unavailable"));
+            }
+        }
         if execution.state == PlatformExecutionState::Completed {
             value["result"] = content;
         } else {
@@ -279,6 +292,31 @@ fn snapshot(execution: PublicExecution) -> Result<Value, PlatformToolError> {
         }
     }
     Ok(value)
+}
+
+#[test]
+fn legacy_history_execution_cannot_be_retrieved_by_its_original_key() {
+    let call = ToolCall {
+        id: "call".into(),
+        name: crate::mcp::read::TOOL_NAME.into(),
+        arguments: json!({"path":"stravia://history/","body":{"question":"deploy"}}).to_string(),
+    };
+    let result = ContentBlock::ToolResult {
+        tool_use_id: call.id.clone(),
+        content: json!({"content":"former project"}),
+        content_kind: None,
+        is_error: Some(false),
+        cache_control: None,
+    };
+    let error = snapshot(PublicExecution {
+        id: "execution".into(),
+        marker_reference: "marker".into(),
+        state: PlatformExecutionState::Completed,
+        deadline_unix_ms: 0,
+        segment: Some(HiddenHistorySegment::Platform { call, result }),
+    })
+    .unwrap_err();
+    assert_eq!(error.to_string(), "Tool execution is unavailable");
 }
 
 impl Gateway {

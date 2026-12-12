@@ -286,6 +286,49 @@ if [[ "${SESSION1_READY}" != "1" ]]; then
   exit 1
 fi
 
+# 旧黄金镜像的 Node 22.14 缺少 WebdriverIO 依赖的 zstd API。
+# 只更新临时差分盘，复用黄金镜像的固定版本与摘要；离线运行不访问网络。
+node_pin="${REPO_ROOT}/nix/win-vm/node.json"
+node_version="$("${PYTHON3_BIN}" -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "${node_pin}")"
+guest_node="$(run_win_ps '& C:\tools\node\node.exe --version; exit $LASTEXITCODE' | tr -d '\r')"
+if [[ "${guest_node}" != "v${node_version}" ]]; then
+  node_zip="${WINDOWS_DEPS_CACHE_DIR}/node-v${node_version}-win-x64.zip"
+  echo "==> Updating guest Node ${guest_node} to v${node_version} in the overlay..."
+  "${PYTHON3_BIN}" - "${node_pin}" "${node_zip}" "${WINDOWS_OFFLINE}" <<'PY'
+import base64, hashlib, json, os, pathlib, shutil, sys, tempfile, urllib.request
+
+pin = json.loads(pathlib.Path(sys.argv[1]).read_text())
+archive = pathlib.Path(sys.argv[2])
+
+def verify(path):
+    with path.open('rb') as source:
+        digest = hashlib.file_digest(source, 'sha256').digest()
+    if 'sha256-' + base64.b64encode(digest).decode() != pin['hash']:
+        sys.exit(f'Windows Node archive digest mismatch: {path}')
+
+if archive.exists():
+    verify(archive)
+elif sys.argv[3] == '1':
+    sys.exit(f'Offline guest needs {archive}; warm the cache online or rebuild the golden image')
+else:
+    archive.parent.mkdir(parents=True, exist_ok=True)
+    url = f"https://nodejs.org/dist/v{pin['version']}/{archive.name}"
+    with tempfile.TemporaryDirectory(dir=archive.parent) as temp:
+        download = pathlib.Path(temp) / archive.name
+        with urllib.request.urlopen(url, timeout=60) as source, download.open('wb') as out:
+            shutil.copyfileobj(source, out)
+        verify(download)
+        os.replace(download, archive)
+PY
+  scp "${SCP_OPTS[@]}" "${node_zip}" "${WINDOWS_SSH_USER}@127.0.0.1:node.zip"
+  run_win_ps "
+\$ErrorActionPreference = 'Stop'
+& tar.exe -xf (Join-Path \$HOME 'node.zip') --strip-components=1 -C 'C:\tools\node'
+if (\$LASTEXITCODE -ne 0) { throw 'Failed to extract Windows Node archive' }
+if ((& C:\tools\node\node.exe --version) -ne 'v${node_version}') { throw 'Unexpected Windows Node version' }
+"
+fi
+
 # Upload host-side lockfile-keyed dependency caches if available.
 BUN_CACHE_UPLOADED=0
 UV_CACHE_UPLOADED=0

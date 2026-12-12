@@ -1095,6 +1095,7 @@ CREATE TABLE public.api_keys (
     rpm_limit integer,
     spend_limit_nanos bigint,
     project_id text DEFAULT 'default'::text NOT NULL,
+    history_recall_enabled boolean DEFAULT false NOT NULL,
     CONSTRAINT api_keys_rpm_limit_check CHECK (((rpm_limit IS NULL) OR (rpm_limit > 0))),
     CONSTRAINT api_keys_spend_limit_nanos_check CHECK (((spend_limit_nanos IS NULL) OR (spend_limit_nanos > 0)))
 );

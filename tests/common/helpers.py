@@ -12,6 +12,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 import zipfile
 from http.client import HTTPConnection
 from http.cookiejar import CookieJar
@@ -129,6 +130,18 @@ def http_request(
     """Make an HTTP request and return (status_code, decoded_body)."""
     status, _, body = http_bytes(method, url, payload, headers, timeout)
     return status, _decode_body(body)
+
+
+def create_scoped_project(admin: str, auth: dict[str, str], model_ids: list[str]) -> str:
+    """Create an isolated project restricted to these routes; fail on admin rejection."""
+    status, body = http_request(
+        "POST",
+        f"{admin}/api/v1/projects",
+        payload={"name": f"e2e-{uuid.uuid4().hex}", "allow_all_models": False, "model_ids": model_ids},
+        headers=auth,
+    )
+    assert status == 200, body
+    return body["data"]["id"]
 
 
 def upload_artifact(

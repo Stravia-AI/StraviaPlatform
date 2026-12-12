@@ -157,6 +157,7 @@ async fn continuation_recovery_discards_failed_operation_metadata() {
             name: "ZDR key".into(),
             rpm_limit: None,
             expires_at: None,
+            history_recall_enabled: false,
             transparent_injection_enabled: false,
             spend_limit: None,
         })

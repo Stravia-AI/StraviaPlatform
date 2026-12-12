@@ -307,6 +307,7 @@ async fn create_api_key(
             rpm_limit: None,
             spend_limit: spend_limit.map(str::to_owned),
             expires_at: None,
+            history_recall_enabled: false,
             transparent_injection_enabled: false,
         })
         .await?;
@@ -1637,6 +1638,7 @@ async fn stravia_generate_speech_e2e_with_mock_worker_artifact_billing_and_schem
             rpm_limit: None,
             spend_limit: None,
             expires_at: None,
+            history_recall_enabled: false,
             transparent_injection_enabled: true,
         })
         .await?;

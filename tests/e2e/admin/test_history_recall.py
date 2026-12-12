@@ -7,16 +7,24 @@ from typing import Any
 
 import pytest
 
-from tests.common.helpers import http_request
+from tests.common.helpers import create_scoped_project, http_request
 from tests.e2e.admin.test_observations import (
     _create_route, _finished_detail, _proxy, _route_interactions, _wait_for,
 )
 
 ROOT = "stravia://history/"
-SCOPE_ERROR = "History Recall is only available through this API key's transparent injection."
+SCOPE_ERROR = "History Recall is disabled for this API key."
 UNAVAILABLE = "History entry unavailable: it does not exist, has expired, or was cleared."
 ANSWER = "The earlier conversation has been answered."
 MODEL = "history-recall-e2e"
+
+
+def _update_key(env: dict[str, Any], key_id: str, **changes: Any) -> dict[str, Any]:
+    status, body = http_request(
+        "PUT", f"{env['admin']}/api/v1/api-keys/{key_id}", payload=changes, headers=env["auth"],
+    )
+    assert status == 200, body
+    return body["data"]
 
 
 @pytest.fixture(scope="module")
@@ -81,15 +89,21 @@ def recall(admin_env: dict[str, Any]):
     try:
         route, _ = _create_route(admin_env, MODEL)
 
-        def key(name: str, history: bool, mcp: bool = False) -> str:
+        project = create_scoped_project(admin_env["admin"], admin_env["auth"], [route])
+        other = create_scoped_project(admin_env["admin"], admin_env["auth"], [route])
+
+        def key(name: str, project_id: str, **options: bool) -> str:
             status, body = http_request("POST", f"{admin_env['admin']}/api/v1/api-keys", payload={
-                "name": name, "model_ids": [route], "transparent_injection_enabled": True,
-                "transparent_injections": ["history_recall"] if history else [], "mcp_access_enabled": mcp,
+                "name": name, "project_id": project_id, "transparent_injection_enabled": True, **options,
             }, headers=admin_env["auth"])
             assert status == 200, body
+            assert body["data"]["history_recall_enabled"] is options.get("history_recall_enabled", False)
             return body["data"]["key"]
 
-        a, b, c = key("recall-a", True, True), key("recall-b", True), key("recall-c", False)
+        a = key("recall-a", project, history_recall_enabled=True)
+        b = key("recall-b", project, history_recall_enabled=True)
+        c = key("recall-c", project)
+        foreign = key("recall-foreign", other, history_recall_enabled=True)
         status, response = _proxy(admin_env, a, MODEL, [{"role": "user", "content": phrase}])
         assert status == 200, response
         assert response["choices"][0]["message"]["content"] == ANSWER
@@ -103,6 +117,7 @@ def recall(admin_env: dict[str, Any]):
 
         interaction = _wait_for("persisted seed conversation", persisted)
         yield {"env": admin_env, "server": server, "route": route, "phrase": phrase, "a": a, "b": b, "c": c,
+               "foreign": foreign, "project": project,
                "transcript": f"{ROOT}{interaction['root_id']}/{interaction['id']}"}
     finally:
         server.RequestHandlerClass = original
@@ -151,8 +166,10 @@ def test_injected_history_browse_and_transcript(recall: dict[str, Any]) -> None:
 def _isolated_history_key(recall: dict[str, Any]) -> dict[str, Any]:
     env = recall["env"]
     status, body = http_request("POST", f"{env['admin']}/api/v1/api-keys", payload={
-        "name": "recall-" + uuid.uuid4().hex, "model_ids": [recall["route"]],
-        "transparent_injection_enabled": True, "transparent_injections": ["history_recall"],
+        "name": "recall-" + uuid.uuid4().hex,
+        "project_id": create_scoped_project(env["admin"], env["auth"], [recall["route"]]),
+        "history_recall_enabled": True,
+        "transparent_injection_enabled": True,
     }, headers=env["auth"])
     assert status == 200, body
     return body["data"]
@@ -221,17 +238,14 @@ def test_injected_history_ranges_tool_file_and_pagination(recall: dict[str, Any]
 
 @pytest.mark.e2e
 @pytest.mark.admin
-def test_removing_history_injection_revokes_same_key(recall: dict[str, Any]) -> None:
+def test_disabling_history_revokes_same_key(recall: dict[str, Any]) -> None:
     key = _isolated_history_key(recall)
     _, requests = _request(recall, key["key"], "recall-read " + ROOT)
     assert ROOT in _description(requests[0])
     assert json.loads(_tool_results(requests)[0])["representation"] == "markdown"
 
-    env = recall["env"]
-    status, body = http_request("PUT", f"{env['admin']}/api/v1/api-keys/{key['id']}", {
-        "transparent_injection_enabled": True, "transparent_injections": [],
-    }, env["auth"])
-    assert status == 200, body
+    updated = _update_key(recall["env"], key["id"], history_recall_enabled=False)
+    assert updated["history_recall_enabled"] is False
     _, requests = _request(recall, key["key"], "recall-read " + ROOT)
     assert ROOT not in _description(requests[0])
     assert SCOPE_ERROR in _tool_results(requests)[0]
@@ -239,11 +253,62 @@ def test_removing_history_injection_revokes_same_key(recall: dict[str, Any]) -> 
 
 @pytest.mark.e2e
 @pytest.mark.admin
-def test_other_key_cannot_list_or_read_history(recall: dict[str, Any]) -> None:
-    _, listing = _request(recall, recall["b"], "recall-read " + ROOT)
+def test_rebinding_resets_permission_and_preserves_history_project(recall: dict[str, Any]) -> None:
+    env, route = recall["env"], recall["route"]
+    key = _isolated_history_key(recall)
+    updated = _update_key(env, key["id"], project_id=key["project_id"], transparent_injection_enabled=False)
+    assert updated["history_recall_enabled"] is True
+    before = {item["id"] for item in _route_interactions(env, route)}
+    phrase = "before rebind " + uuid.uuid4().hex
+    _request(recall, key["key"], phrase)
+
+    def persisted():
+        for item in _route_interactions(env, route):
+            if item["id"] not in before:
+                detail = _finished_detail(env, item["id"])
+                if detail and phrase in json.dumps(detail):
+                    return item
+        return None
+
+    interaction = _wait_for("persisted pre-rebind conversation", persisted)
+    prompt = f"recall-read {ROOT}{interaction['root_id']}/{interaction['id']}"
+    _, own = _request(recall, key["key"], prompt, explicit=True)
+    assert phrase in json.loads(_tool_results(own)[0])["content"]
+    _update_key(env, key["id"], history_recall_enabled=False)
+    _, revoked = _request(recall, key["key"], prompt, explicit=True)
+    assert SCOPE_ERROR in _tool_results(revoked)[0]
+    _update_key(env, key["id"], history_recall_enabled=True)
+    moved = _update_key(env, key["id"], project_id=recall["project"], history_recall_enabled=True)
+    assert moved["project_id"] == recall["project"] and moved["history_recall_enabled"] is False
+    _, disabled = _request(recall, key["key"], prompt, explicit=True)
+    assert SCOPE_ERROR in _tool_results(disabled)[0]
+    _update_key(env, key["id"], history_recall_enabled=True)
+    _, previous = _request(recall, key["key"], prompt, explicit=True)
+    assert UNAVAILABLE in _tool_results(previous)[0]
+    _, current = _request(recall, key["key"], "recall-read " + recall["transcript"], explicit=True)
+    assert recall["phrase"] in json.loads(_tool_results(current)[0])["content"]
+    _, outside = _request(recall, recall["b"], prompt, explicit=True)
+    assert UNAVAILABLE in _tool_results(outside)[0]
+    status, body = http_request("POST", f"{env['admin']}/api/v1/api-keys", payload={
+        "name": "recall-original-project", "project_id": key["project_id"], "history_recall_enabled": True,
+    }, headers=env["auth"])
+    assert status == 200, body
+    _, original = _request(recall, body["data"]["key"], prompt, explicit=True)
+    assert phrase in json.loads(_tool_results(original)[0])["content"]
+
+
+@pytest.mark.e2e
+@pytest.mark.admin
+def test_injected_history_is_shared_only_within_project(recall: dict[str, Any]) -> None:
+    _, shared = _request(recall, recall["b"], "recall-browse")
+    root, chain, transcript = [json.loads(result) for result in _tool_results(shared)]
+    assert recall["phrase"] in root["content"]
+    assert recall["transcript"] in chain["content"]
+    assert recall["phrase"] in transcript["content"]
+    _, listing = _request(recall, recall["foreign"], "recall-read " + ROOT)
     page = json.loads(_tool_results(listing)[0])
     assert recall["phrase"] not in page["content"]
-    _, foreign = _request(recall, recall["b"], "recall-read " + recall["transcript"])
+    _, foreign = _request(recall, recall["foreign"], "recall-read " + recall["transcript"])
     assert UNAVAILABLE in _tool_results(foreign)[0]
 
 
@@ -257,24 +322,46 @@ def test_injection_without_history_has_no_history_scope(recall: dict[str, Any]) 
 
 @pytest.mark.e2e
 @pytest.mark.admin
-def test_explicit_read_declaration_has_no_history_scope(recall: dict[str, Any]) -> None:
-    _, requests = _request(recall, recall["a"], "recall-read " + ROOT, explicit=True)
-    assert ROOT not in _description(requests[0])
-    assert SCOPE_ERROR in _tool_results(requests)[0]
+def test_explicit_read_respects_project_and_key_permission(recall: dict[str, Any]) -> None:
+    prompt = "recall-read " + recall["transcript"]
+    _, own = _request(recall, recall["a"], prompt, explicit=True)
+    assert ROOT in _description(own[0])
+    assert recall["phrase"] in json.loads(_tool_results(own)[0])["content"]
+    _, shared = _request(recall, recall["b"], prompt, explicit=True)
+    assert recall["phrase"] in json.loads(_tool_results(shared)[0])["content"]
+    _, foreign = _request(recall, recall["foreign"], prompt, explicit=True)
+    assert UNAVAILABLE in _tool_results(foreign)[0]
+    _, disabled = _request(recall, recall["c"], prompt, explicit=True)
+    assert ROOT not in _description(disabled[0])
+    assert SCOPE_ERROR in _tool_results(disabled)[0]
 
 
-@pytest.mark.e2e
-@pytest.mark.admin
-def test_mcp_read_has_no_history_scope(recall: dict[str, Any]) -> None:
+def _mcp_read(recall: dict[str, Any], key: str) -> dict[str, Any]:
     status, body = http_request("POST", f"{recall['env']['proxy']}/mcp", {
         "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
-            "name": "StraviaRead", "arguments": {"path": ROOT}, "_meta": {
+            "name": "StraviaRead", "arguments": {"path": recall["transcript"]}, "_meta": {
                 "io.modelcontextprotocol/protocolVersion": "2026-07-28",
                 "io.modelcontextprotocol/clientCapabilities": {},
             },
         },
-    }, {"Authorization": f"Bearer {recall['a']}", "Accept": "application/json, text/event-stream",
+    }, {"Authorization": f"Bearer {key}", "Accept": "application/json, text/event-stream",
         "MCP-Protocol-Version": "2026-07-28", "Mcp-Method": "tools/call", "Mcp-Name": "StraviaRead"}, timeout=60)
     assert status == 200, body
-    assert body["result"]["isError"] is True, body
-    assert SCOPE_ERROR in json.dumps(body["result"])
+    return body["result"]
+
+
+@pytest.mark.e2e
+@pytest.mark.admin
+def test_mcp_read_respects_project_and_key_permission(recall: dict[str, Any]) -> None:
+    own = _mcp_read(recall, recall["a"])
+    assert own["isError"] is False, own
+    assert recall["phrase"] in own["structuredContent"]["content"]
+    shared = _mcp_read(recall, recall["b"])
+    assert shared["isError"] is False, shared
+    assert recall["phrase"] in shared["structuredContent"]["content"]
+    foreign = _mcp_read(recall, recall["foreign"])
+    assert foreign["isError"] is True, foreign
+    assert UNAVAILABLE in json.dumps(foreign)
+    disabled = _mcp_read(recall, recall["c"])
+    assert disabled["isError"] is True, disabled
+    assert SCOPE_ERROR in json.dumps(disabled)

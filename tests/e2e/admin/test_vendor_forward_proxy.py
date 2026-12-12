@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 
 import pytest
 
-from tests.common.helpers import WebSession, http_request
+from tests.common.helpers import WebSession, create_scoped_project, http_request
 from tests.e2e.storage.test_vendor_plugins import _create_connection, _install_plugin
 
 
@@ -232,7 +232,7 @@ def test_vendor_transport_through_forward_proxy(
             })
             assert status == 200, body
             status, body = manual_session.request("POST", "/api/v1/api-keys", {
-                "name": model, "model_ids": [connection["route_id"]],
+                "name": model, "project_id": create_scoped_project(admin_env["admin"], admin_env["auth"], [connection["route_id"]]),
             })
             assert status == 200 and not body.get("error"), body
             key = body["data"]["key"]

@@ -100,6 +100,7 @@ async fn antigravity_discovered_search_route_through_stravia_read() -> anyhow::R
             name: "search acceptance".into(),
             rpm_limit: None,
             expires_at: None,
+            history_recall_enabled: false,
             transparent_injection_enabled: true,
             spend_limit: None,
         })

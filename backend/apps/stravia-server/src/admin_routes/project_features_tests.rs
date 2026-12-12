@@ -190,6 +190,7 @@ async fn create_key_in_project(
             name: name.into(),
             rpm_limit: None,
             expires_at: None,
+            history_recall_enabled: false,
             transparent_injection_enabled: true,
             spend_limit: None,
         })
@@ -297,7 +298,7 @@ async fn effective_config_inherits_global_validates_routes_and_preserves_unknown
 
     let project_id = create_project_via_http(&app, &token, "Alpha").await?;
 
-    // Seed an unknown sibling feature key in feature_overrides_json (e.g. future reversible_redaction/history_recall).
+    // Legacy history overrides survive sibling updates but no longer affect effective config.
     gw.storage
         .projects()
         .expect("project store")
@@ -319,6 +320,7 @@ async fn effective_config_inherits_global_validates_routes_and_preserves_unknown
     )
     .await?;
     assert_eq!(status, StatusCode::OK, "effective-config failed: {body}");
+    assert!(body["data"].get("history_recall").is_none());
     assert_eq!(body["data"]["web_search"]["mode"], "inherit");
     assert_eq!(body["data"]["web_search"]["effective"]["enabled"], false);
     assert_eq!(

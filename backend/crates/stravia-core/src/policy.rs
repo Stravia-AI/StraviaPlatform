@@ -247,6 +247,7 @@ mod tests {
                 key: None,
                 name: "policy-test-key".to_string(),
                 rpm_limit: None,
+                history_recall_enabled: false,
                 transparent_injection_enabled: false,
                 expires_at: None,
                 spend_limit: None,

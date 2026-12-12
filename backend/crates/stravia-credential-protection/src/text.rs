@@ -119,11 +119,12 @@ pub(super) fn active(mapping: &Mapping) -> bool {
     marker::valid_reference(&mapping.reference)
 }
 
-/// 当前主体的有效凭据映射快照，用于在历史文本离开 Core 前替换已知秘密。
+/// 读取主体及可选历史来源的有效凭据映射快照，用于在历史文本离开 Core 前替换已知秘密。
 /// 只保存已有映射，不检测或登记新秘密，也不发布映射或记录追踪。
 /// 读边界可能一次处理数千段文本，候选顺序只在这里准备一次。
 pub struct KnownSecrets {
-    mappings: MappingSnapshot,
+    reader: MappingSnapshot,
+    source: Option<MappingSnapshot>,
     entries: Vec<(usize, bool)>,
     matcher: Option<AhoCorasick>,
 }
@@ -156,9 +157,32 @@ impl KnownSecrets {
         store: &dyn MappingStore,
         principal: &Principal,
     ) -> Result<Self, RedactionError> {
-        let mappings = store.active(principal).await?;
-        let mut entries: Vec<_> = mappings
+        Ok(Self::build(store.active(principal).await?, None))
+    }
+
+    /// 为跨主体回看附加该条历史的来源映射；加载失败时返回存储错误。
+    /// 两份快照共享明文，在同一次最长匹配中处理重叠秘密；不登记或发布来源映射。
+    pub async fn with_source(
+        &self,
+        store: &dyn MappingStore,
+        source: &Principal,
+    ) -> Result<Self, RedactionError> {
+        Ok(Self::build(
+            self.reader.clone(),
+            Some(store.active(source).await?),
+        ))
+    }
+
+    fn mapping(&self, index: usize) -> &Mapping {
+        self.reader.get(index).unwrap_or_else(|| {
+            &self.source.as_ref().expect("source mapping")[index - self.reader.len()]
+        })
+    }
+
+    fn build(reader: MappingSnapshot, source: Option<MappingSnapshot>) -> Self {
+        let mut entries: Vec<_> = reader
             .iter()
+            .chain(source.iter().flat_map(|snapshot| snapshot.iter()))
             .enumerate()
             .filter(|(_, mapping)| active(mapping) && !mapping.secret.is_empty())
             .map(|(index, mapping)| {
@@ -166,51 +190,58 @@ impl KnownSecrets {
                 (index, weak)
             })
             .collect();
+        let mut secrets = Self {
+            reader,
+            source,
+            entries: Vec::new(),
+            matcher: None,
+        };
         entries.sort_by(|(a, _), (b, _)| {
-            let (a, b) = (&mappings[*a], &mappings[*b]);
+            let (a, b) = (secrets.mapping(*a), secrets.mapping(*b));
             candidate_order((&a.secret, a), (&b.secret, b))
         });
-        let matcher = build_replace_matcher(
+        secrets.matcher = build_replace_matcher(
             entries
                 .iter()
-                .map(|(index, _)| mappings[*index].secret.as_str()),
+                .map(|(index, _)| secrets.mapping(*index).secret.as_str()),
             false,
         );
-        Ok(Self {
-            mappings,
-            entries,
-            matcher,
-        })
+        secrets.entries = entries;
+        secrets
     }
 
     /// 输入是任意历史纯文本，输出把已知秘密换成该映射的凭据标记。
-    /// 重合时优先最长秘密，弱秘密只在词边界命中；已有标记是协议原子，不嵌套或改写。
+    /// 重合时优先最长秘密，弱秘密只在词边界命中；已有标记是协议原子。
+    /// 跨主体回看时秘密和已有标记均替换为不可还原的文本。
     /// 被替换的秘密含 k 个 LF 时，标记后追加 k 个 LF，使输出的 LF 数与输入相同。
     /// 无命中时返回 `Cow::Borrowed`，不排序也不分配。
     pub fn replace<'a>(&self, text: &'a str) -> Cow<'a, str> {
-        if self.entries.is_empty() {
+        if self.is_empty() {
             return Cow::Borrowed(text);
         }
         replace_with(
             text,
-            false,
-            true,
+            if self.source.is_some() {
+                Replacement::SharedHistory
+            } else {
+                Replacement::History
+            },
             self.matcher.as_ref(),
             |text, position| {
                 self.entries
                     .iter()
                     .find(|(index, weak)| {
-                        matches_at(text, position, &self.mappings[*index].secret, *weak)
+                        matches_at(text, position, &self.mapping(*index).secret, *weak)
                     })
-                    .map(|(index, _)| &self.mappings[*index])
+                    .map(|(index, _)| self.mapping(*index))
             },
             |_| {},
         )
     }
 
-    /// 快照是否没有可替换的有效秘密；此时 `replace` 直接借用输入。
+    /// 是否无需检查秘密或已有标记；此时 `replace` 直接借用输入。
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.source.is_none() && self.entries.is_empty()
     }
 }
 
@@ -299,8 +330,11 @@ pub(super) fn replace<'a>(
     }
     replace_with(
         text,
-        candidates.restore,
-        false,
+        if candidates.restore {
+            Replacement::Restore
+        } else {
+            Replacement::Outbound
+        },
         candidates.matcher.as_ref(),
         |text, position| {
             candidates
@@ -313,10 +347,17 @@ pub(super) fn replace<'a>(
     )
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Replacement {
+    Outbound,
+    Restore,
+    History,
+    SharedHistory,
+}
+
 fn replace_with<'a, 'm>(
     text: &'a str,
-    restore: bool,
-    preserve_lines: bool,
+    mode: Replacement,
     matcher: Option<&AhoCorasick>,
     find: impl Fn(&str, usize) -> Option<&'m Mapping>,
     mut on_match: impl FnMut(&Mapping),
@@ -336,19 +377,26 @@ fn replace_with<'a, 'm>(
         }
         // References are protocol atoms. Neither a broad detector nor a known
         // secret matching their identifier may nest another reference inside one.
-        if !restore && let Some(reference) = marker::reference_prefix(&text[position..]) {
+        if mode != Replacement::Restore
+            && let Some(reference) = marker::reference_prefix(&text[position..])
+        {
+            if mode == Replacement::SharedHistory {
+                result.push_str(&text[copied..position]);
+                result.push_str("[redacted]");
+                copied = position + reference.len();
+            }
             position += reference.len();
             continue;
         }
         if let Some(mapping) = find(text, position) {
-            let (from, to) = if restore {
-                (&mapping.reference, &mapping.secret)
-            } else {
-                (&mapping.secret, &mapping.reference)
+            let (from, to) = match mode {
+                Replacement::Restore => (&mapping.reference, mapping.secret.as_str()),
+                Replacement::SharedHistory => (&mapping.secret, "[redacted]"),
+                _ => (&mapping.secret, mapping.reference.as_str()),
             };
             result.push_str(&text[copied..position]);
             result.push_str(to);
-            if preserve_lines {
+            if matches!(mode, Replacement::History | Replacement::SharedHistory) {
                 for _ in from.bytes().filter(|&byte| byte == b'\n') {
                     result.push('\n');
                 }
@@ -2155,6 +2203,30 @@ mod tests {
             secrets.replace("inactive-value"),
             Cow::Borrowed(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn shared_history_uses_longest_match_across_keys_without_exposing_references() {
+        let reader = test_store(vec![mapping_of("reader", 'a')]);
+        let mut source = test_store(vec![mapping_of(
+            "reader
+source",
+            'b',
+        )]);
+        source.owner = Principal::new("key-2");
+        let secrets = KnownSecrets::load(&reader, &reader.owner).await.unwrap();
+        let shared = secrets.with_source(&source, &source.owner).await.unwrap();
+        let input = format!(
+            "reader
+source {} reader",
+            source.mappings[0].reference
+        );
+        assert_eq!(
+            shared.replace(&input),
+            "[redacted]
+ [redacted] [redacted]"
+        );
+        assert_eq!(secrets.replace("reader"), reader.mappings[0].reference);
     }
 
     #[tokio::test]

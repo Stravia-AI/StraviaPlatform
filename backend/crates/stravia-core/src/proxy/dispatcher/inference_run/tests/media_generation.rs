@@ -346,6 +346,7 @@ async fn generation_http_fixture_with_usage(
             project_id: None,
             rpm_limit: None,
             expires_at: None,
+            history_recall_enabled: false,
             transparent_injection_enabled: transparent_injection_enabled
                 && media_generation_selected,
             spend_limit: None,
@@ -405,6 +406,7 @@ async fn set_generation_injection(
                 project_id: None,
                 rpm_limit: None,
                 is_enabled: None,
+                history_recall_enabled: None,
                 transparent_injection_enabled: Some(
                     transparent_injection_enabled && media_generation_selected,
                 ),

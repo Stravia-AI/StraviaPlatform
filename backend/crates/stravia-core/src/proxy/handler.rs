@@ -259,14 +259,24 @@ mod tests {
             .create_model(create_model("unnamed-model", None))
             .await
             .expect("unnamed model");
+        let project = gateway
+            .admin()
+            .create_project(crate::db::models::CreateProject {
+                name: "Models list project".into(),
+                model_ids: vec![bound.id.clone().into()],
+                ..Default::default()
+            })
+            .await
+            .expect("restricted project");
         let key = gateway
             .admin()
             .create_api_key(crate::db::models::CreateApiKey {
-                project_id: None,
+                project_id: Some(project.id.clone()),
                 key: None,
                 name: "Models list key".into(),
                 rpm_limit: None,
                 expires_at: None,
+                history_recall_enabled: false,
                 transparent_injection_enabled: false,
                 spend_limit: None,
             })
@@ -313,17 +323,11 @@ mod tests {
         assert_eq!(listed[0]["display_name"], "Shared label");
         gateway
             .admin()
-            .update_api_key(
-                &key.id,
-                crate::db::models::UpdateApiKey {
-                    project_id: None,
-                    key: None,
-                    name: None,
-                    rpm_limit: None,
-                    is_enabled: None,
-                    transparent_injection_enabled: None,
-                    expires_at: None,
-                    spend_limit: None,
+            .update_project(
+                &project.id,
+                crate::db::models::UpdateProject {
+                    model_ids: Some(Vec::new()),
+                    ..Default::default()
                 },
             )
             .await
@@ -342,17 +346,11 @@ mod tests {
         );
         gateway
             .admin()
-            .update_api_key(
-                &key.id,
-                crate::db::models::UpdateApiKey {
-                    project_id: None,
-                    key: None,
-                    name: None,
-                    rpm_limit: None,
-                    is_enabled: None,
-                    transparent_injection_enabled: None,
-                    expires_at: None,
-                    spend_limit: None,
+            .update_project(
+                &project.id,
+                crate::db::models::UpdateProject {
+                    allow_all_models: Some(true),
+                    ..Default::default()
                 },
             )
             .await
@@ -413,6 +411,7 @@ mod tests {
                     name: None,
                     rpm_limit: None,
                     is_enabled: Some(false),
+                    history_recall_enabled: None,
                     transparent_injection_enabled: None,
                     expires_at: None,
                     spend_limit: None,
@@ -433,6 +432,7 @@ mod tests {
                     name: None,
                     rpm_limit: None,
                     is_enabled: Some(true),
+                    history_recall_enabled: None,
                     transparent_injection_enabled: None,
                     expires_at: Some(Some("2000-01-01T00:00:00Z".into())),
                     spend_limit: None,
@@ -614,12 +614,25 @@ mod tests {
                 .expect("Route");
             routes.insert(model_id, route);
         }
+        let project = gateway
+            .admin()
+            .create_project(crate::db::models::CreateProject {
+                name: "Catalog project".into(),
+                model_ids: ["vision-route", "text-route", "image-route"]
+                    .into_iter()
+                    .map(|name| routes[name].id.clone().into())
+                    .collect(),
+                ..Default::default()
+            })
+            .await
+            .expect("catalog project");
         let create_key = |name: &str, media_understanding: bool| crate::db::models::CreateApiKey {
-            project_id: None,
+            project_id: Some(project.id.clone()),
             key: None,
             name: name.into(),
             rpm_limit: None,
             expires_at: None,
+            history_recall_enabled: false,
             transparent_injection_enabled: media_understanding,
             spend_limit: None,
         };
@@ -985,6 +998,7 @@ mod tests {
                 name: "All routes key".into(),
                 rpm_limit: None,
                 expires_at: None,
+                history_recall_enabled: false,
                 transparent_injection_enabled: false,
                 spend_limit: None,
             })

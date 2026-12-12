@@ -29,6 +29,7 @@ from typing import Iterator
 import pytest
 
 from tests.common.helpers import (
+    create_scoped_project,
     find_free_port,
     http_request,
     initialize_server,
@@ -175,7 +176,7 @@ def _configure_proxy_routes(
     status, body = http_request(
         "POST",
         f"{admin_base}/api/v1/api-keys",
-        payload={"name": "proxy-e2e", "model_ids": model_ids},
+        payload={"name": "proxy-e2e", "project_id": create_scoped_project(admin_base, admin_headers, model_ids)},
         headers=admin_headers,
     )
     assert status == 200, f"create proxy API key failed: {status} {body}"

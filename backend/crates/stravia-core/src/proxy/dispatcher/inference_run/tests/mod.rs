@@ -655,16 +655,23 @@ fn bearer_headers(token: &str) -> HeaderMap {
     );
     headers
 }
+async fn bind_test_route(gateway: &Gateway, route_id: String) {
+    gateway
+        .admin()
+        .update_project(
+            crate::db::models::DEFAULT_PROJECT_ID,
+            crate::db::models::UpdateProject {
+                model_ids: Some(vec![route_id]),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("restrict test project to one route");
+}
+
 async fn authorized_headers(gateway: &Gateway) -> HeaderMap {
     const KEY_NAME: &str = "inference-run-test-key";
     let admin = gateway.admin();
-    let model_ids: Vec<String> = admin
-        .list_models()
-        .await
-        .expect("list test models")
-        .into_iter()
-        .map(|model| model.id.into())
-        .collect::<Vec<_>>();
     let key = match admin
         .list_api_keys()
         .await
@@ -672,37 +679,14 @@ async fn authorized_headers(gateway: &Gateway) -> HeaderMap {
         .into_iter()
         .find(|key| key.name == KEY_NAME)
     {
-        Some(key) => admin
-            .update_api_key(
-                &key.id,
-                crate::db::models::UpdateApiKey {
-                    project_id: None,
-                    key: None,
-                    name: None,
-                    rpm_limit: None,
-                    is_enabled: None,
-                    transparent_injection_enabled: None,
-                    expires_at: None,
-                    spend_limit: None,
-                },
-            )
+        Some(key) => key,
+        None => admin
+            .create_api_key(crate::db::models::CreateApiKey {
+                name: KEY_NAME.into(),
+                ..Default::default()
+            })
             .await
-            .expect("bind test API key"),
-        None => {
-            let _ = model_ids;
-            admin
-                .create_api_key(crate::db::models::CreateApiKey {
-                    project_id: None,
-                    key: None,
-                    name: KEY_NAME.into(),
-                    rpm_limit: None,
-                    expires_at: None,
-                    transparent_injection_enabled: false,
-                    spend_limit: None,
-                })
-                .await
-                .expect("create test API key")
-        }
+            .expect("create test API key"),
     };
     bearer_headers(&key.token)
 }
@@ -726,6 +710,7 @@ async fn set_rpm_limit(gateway: &Gateway, limit: i32) {
                 name: None,
                 rpm_limit: Some(Some(limit)),
                 is_enabled: None,
+                history_recall_enabled: None,
                 transparent_injection_enabled: None,
                 expires_at: None,
                 spend_limit: None,
@@ -739,6 +724,7 @@ async fn set_rpm_limit(gateway: &Gateway, limit: i32) {
 struct AccessMutationFixture {
     gateway: parking_lot::Mutex<Option<Gateway>>,
     key_id: parking_lot::Mutex<Option<String>>,
+    replacement_project: parking_lot::Mutex<Option<String>>,
 }
 
 impl AccessMutationFixture {
@@ -1828,25 +1814,23 @@ impl stravia_runtime_contract::hook::PlatformTool for AccessMutationTool {
         let key_id = access.key_id().ok_or_else(|| {
             stravia_runtime_contract::hook::PlatformToolError::new("missing test key")
         })?;
-        let is_enabled = match self.mutation {
-            TestAccessMutation::DisableKey => Some(false),
-            TestAccessMutation::RevokeBinding => None,
+        let admin = gateway.admin();
+        let mutation = match self.mutation {
+            TestAccessMutation::DisableKey => crate::db::models::UpdateApiKey {
+                is_enabled: Some(false),
+                ..Default::default()
+            },
+            TestAccessMutation::RevokeBinding => crate::db::models::UpdateApiKey {
+                project_id: Some(access.replacement_project.lock().clone().ok_or_else(|| {
+                    stravia_runtime_contract::hook::PlatformToolError::new(
+                        "missing replacement project",
+                    )
+                })?),
+                ..Default::default()
+            },
         };
-        gateway
-            .admin()
-            .update_api_key(
-                &key_id,
-                crate::db::models::UpdateApiKey {
-                    project_id: None,
-                    key: None,
-                    name: None,
-                    rpm_limit: None,
-                    is_enabled,
-                    transparent_injection_enabled: None,
-                    expires_at: None,
-                    spend_limit: None,
-                },
-            )
+        admin
+            .update_api_key(&key_id, mutation)
             .await
             .map_err(|error| {
                 stravia_runtime_contract::hook::PlatformToolError::new(error.to_string())
@@ -1999,13 +1983,24 @@ async fn assert_hidden_round_rechecks_access(
         .await
         .expect("gateway init");
     let model = format!("hidden-round-protected-{}", mutation.tool_id());
-    configure_route_with_id(
+    let replacement = configure_route_with_id(
         &gateway,
         &format!("hidden-round-replacement-{}", mutation.tool_id()),
         std::slice::from_ref(&base_url),
     )
     .await;
-    configure_route_with_id(&gateway, &model, &[base_url]).await;
+    let route_id = configure_route_with_id(&gateway, &model, &[base_url]).await;
+    bind_test_route(&gateway, route_id).await;
+    let project = gateway
+        .admin()
+        .create_project(crate::db::models::CreateProject {
+            name: "Replacement project".into(),
+            model_ids: vec![replacement],
+            ..Default::default()
+        })
+        .await
+        .expect("replacement project");
+    *access.replacement_project.lock() = Some(project.id);
     let key = gateway
         .admin()
         .create_api_key(crate::db::models::CreateApiKey {
@@ -2014,6 +2009,7 @@ async fn assert_hidden_round_rechecks_access(
             project_id: None,
             rpm_limit: Some(1),
             expires_at: None,
+            history_recall_enabled: false,
             transparent_injection_enabled: false,
             spend_limit: None,
         })

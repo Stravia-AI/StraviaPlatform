@@ -2847,25 +2847,36 @@ mod snapshot_tests {
         id: &str,
         facts: AdmissionFacts,
     ) -> RunObserver {
-        observation
-            .observe_ingress(IngressStart {
+        test_project_run(observation, id, None, facts)
+    }
+
+    fn test_project_run(
+        observation: &InteractionObservation,
+        id: &str,
+        project: Option<&str>,
+        facts: AdmissionFacts,
+    ) -> RunObserver {
+        let mut ingress = observation.observe_ingress(IngressStart {
+            id: id.into(),
+            method: "POST".into(),
+            path: "/v1/responses".into(),
+            protocol: "responses".into(),
+        });
+        if let Some(project) = project {
+            ingress.set_authenticated_project(project, project);
+        }
+        ingress.admit(
+            RunStart {
                 id: id.into(),
-                method: "POST".into(),
-                path: "/v1/responses".into(),
-                protocol: "responses".into(),
-            })
-            .admit(
-                RunStart {
-                    id: id.into(),
-                    principal: "owner".into(),
-                    api_key_id: None,
-                    api_key_name: None,
-                    route_id: "route".into(),
-                    model_display_name: None,
-                    ingress_protocol: "responses".into(),
-                },
-                facts,
-            )
+                principal: "owner".into(),
+                api_key_id: None,
+                api_key_name: None,
+                route_id: "route".into(),
+                model_display_name: None,
+                ingress_protocol: "responses".into(),
+            },
+            facts,
+        )
     }
 
     #[tokio::test]
@@ -3602,6 +3613,112 @@ mod snapshot_tests {
         .fetch_one(&pool)
         .await?;
         assert_eq!(missing, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rebinding_splits_tool_and_generation_continuations() -> anyhow::Result<()> {
+        use stravia_runtime_contract::protocol::ir::{AiItem, ToolCall};
+
+        let directory = tempfile::tempdir()?;
+        let pool = crate::test_support::migrated_sqlite_pool().await?;
+        let observation = test_observation(&pool, directory.path(), false).await;
+        for (index, (before, after)) in [
+            (Some("a"), Some("b")),
+            (None, Some("b")),
+            (Some("a"), None),
+            (Some("a"), Some("a")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let source_id = format!("source-{index}");
+            let child_id = format!("child-{index}");
+            let node = format!("node-{index}");
+            let tool = format!("call-{index}");
+            let mut initial = facts(Vec::new());
+            initial.generation_root_id = Some(node.clone());
+            let source = test_project_run(&observation, &source_id, before, initial);
+            source.record(RunEvent::ClientToolHandoff {
+                tool_id: tool.clone(),
+                name: "probe".into(),
+                input: None,
+            });
+            let call = AiItem::function_call(ToolCall {
+                id: tool.as_str().into(),
+                name: "probe".into(),
+                arguments: "{}".into(),
+            });
+            let delivered = writer::now();
+            source.observe_client_completion(&[], std::slice::from_ref(&call), delivered, true);
+            source.finish(RunOutcome {
+                client_output_committed: true,
+                delivery: None,
+                delivery_completed_at: Some(delivered),
+                status: "waiting_client".into(),
+                terminal_reason: None,
+                generation_node_id: Some(node.clone()),
+                generation_root_id: Some(node.clone()),
+            });
+            observation.flush().await?;
+            let items = vec![
+                call,
+                AiItem::function_call_output(tool, serde_json::json!("new result")),
+            ];
+            let mut continuation = facts(items.clone());
+            continuation.has_new_user = false;
+            continuation.has_matching_pending_tool_result = true;
+            continuation.generation_parent_id = Some(node.clone());
+            continuation.generation_root_id = Some(node.clone());
+            let child = test_project_run(&observation, &child_id, after, continuation);
+            child.capture_client_tool_results(&items);
+            child.publish_user_input();
+            child.finish(RunOutcome {
+                client_output_committed: true,
+                delivery: None,
+                delivery_completed_at: None,
+                status: "completed".into(),
+                terminal_reason: None,
+                generation_node_id: None,
+                generation_root_id: Some(node.clone()),
+            });
+            observation.flush().await?;
+
+            let row = sqlx::query(
+                "SELECT i.project_id,i.parent_interaction_id,i.root_id,i.generation_root_id,
+                        r.parent_run_id,r.diagnostic_source_run_id,r.generation_parent_id,
+                        r.interaction_id=s.interaction_id AS reused,s.status AS source_status
+                 FROM inference_run_observations r JOIN interaction_observations i ON i.id=r.interaction_id
+                 JOIN inference_run_observations s ON s.id=? WHERE r.id=?
+                 AND EXISTS (SELECT 1 FROM observation_events e WHERE e.run_id=r.id
+                             AND e.interaction_id=i.id AND e.kind='client_tool_result')",
+            )
+            .bind(&source_id)
+            .bind(&child_id)
+            .fetch_one(&pool)
+            .await?;
+            use sqlx::Row;
+            assert_eq!(row.get::<Option<&str>, _>("project_id"), after);
+            assert_eq!(row.get::<&str, _>("generation_parent_id"), node);
+            assert_eq!(row.get::<&str, _>("generation_root_id"), node);
+            assert_eq!(row.get::<bool, _>("reused"), before == after);
+            if before != after {
+                assert_ne!(row.get::<&str, _>("root_id"), node);
+                assert_eq!(row.get::<&str, _>("source_status"), "waiting_client");
+                for link in [
+                    "parent_interaction_id",
+                    "parent_run_id",
+                    "diagnostic_source_run_id",
+                ] {
+                    assert_eq!(row.get::<Option<&str>, _>(link), None);
+                }
+            } else {
+                assert_eq!(row.get::<&str, _>("parent_run_id"), source_id);
+                assert_eq!(row.get::<&str, _>("diagnostic_source_run_id"), source_id);
+            }
+        }
+        observation.shutdown().await;
+        pool.close().await;
         Ok(())
     }
 

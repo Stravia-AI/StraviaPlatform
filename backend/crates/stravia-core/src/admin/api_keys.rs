@@ -35,6 +35,7 @@ impl AdminService {
                 project_id: Some(project_id),
                 rpm_limit,
                 transparent_injection_enabled: input.transparent_injection_enabled,
+                history_recall_enabled: input.history_recall_enabled,
                 expires_at,
                 spend_limit: input.spend_limit,
             })
@@ -99,6 +100,7 @@ impl AdminService {
                     rpm_limit: Some(rpm_limit),
                     is_enabled: Some(is_enabled),
                     transparent_injection_enabled: Some(transparent_injection_enabled),
+                    history_recall_enabled: input.history_recall_enabled,
                     expires_at,
                     spend_limit: input.spend_limit,
                 },
@@ -230,6 +232,7 @@ mod expiry_tests {
                 rpm_limit: None,
                 expires_at: None,
                 transparent_injection_enabled: false,
+                history_recall_enabled: false,
                 spend_limit: None,
             })
             .await
@@ -246,6 +249,7 @@ mod expiry_tests {
                     rpm_limit: Some(Some(3)),
                     is_enabled: None,
                     transparent_injection_enabled: None,
+                    history_recall_enabled: None,
                     expires_at: None,
                     spend_limit: None,
                 },
@@ -264,6 +268,7 @@ mod expiry_tests {
                     rpm_limit: None,
                     is_enabled: None,
                     transparent_injection_enabled: None,
+                    history_recall_enabled: None,
                     expires_at: None,
                     spend_limit: None,
                 },
@@ -282,6 +287,7 @@ mod expiry_tests {
                     rpm_limit: Some(None),
                     is_enabled: None,
                     transparent_injection_enabled: None,
+                    history_recall_enabled: None,
                     expires_at: None,
                     spend_limit: None,
                 },
@@ -303,6 +309,7 @@ mod expiry_tests {
                         rpm_limit,
                         expires_at: None,
                         transparent_injection_enabled: false,
+                        history_recall_enabled: false,
                         spend_limit: None,
                     })
                     .await
@@ -360,6 +367,82 @@ mod expiry_tests {
     }
 
     #[tokio::test]
+    async fn history_recall_grant_never_follows_a_key_to_another_project() -> anyhow::Result<()> {
+        use crate::db::models::{CreateApiKey, CreateProject, UpdateApiKey};
+
+        let data_dir = tempfile::tempdir()?;
+        let gateway = Gateway::new(crate::config::GatewayConfig {
+            data_dir: data_dir.path().to_path_buf(),
+            ..Default::default()
+        })
+        .await?;
+        let admin = gateway.admin();
+        let project = admin
+            .create_project(CreateProject {
+                name: "Other project".into(),
+                ..Default::default()
+            })
+            .await?;
+        let key = admin
+            .create_api_key(CreateApiKey {
+                name: "Recall".into(),
+                history_recall_enabled: true,
+                ..Default::default()
+            })
+            .await?;
+        assert!(key.history_recall_enabled);
+        let auth = admin.gw.storage.auth().expect("auth store");
+        let access = auth.find_api_key(&key.token).await?.expect("key by token");
+        assert!(access.history_recall_enabled);
+
+        for project_id in [None, Some(key.project_id.clone())] {
+            let updated = admin
+                .update_api_key(
+                    &key.id,
+                    UpdateApiKey {
+                        project_id,
+                        rpm_limit: Some(Some(10)),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            assert!(updated.history_recall_enabled);
+        }
+
+        for (target, requested) in [(project.id, Some(true)), (key.project_id, None)] {
+            let moved = admin
+                .update_api_key(
+                    &key.id,
+                    UpdateApiKey {
+                        project_id: Some(target.clone()),
+                        history_recall_enabled: requested,
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            assert_eq!(moved.project_id, target);
+            assert!(!moved.history_recall_enabled);
+            let access = auth.find_api_key_by_id(&key.id).await?.expect("key by id");
+            assert_eq!(access.project_id, target);
+            assert!(!access.history_recall_enabled);
+
+            for enabled in [true, false, true] {
+                let updated = admin
+                    .update_api_key(
+                        &key.id,
+                        UpdateApiKey {
+                            history_recall_enabled: Some(enabled),
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
+                assert_eq!(updated.history_recall_enabled, enabled);
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn api_key_crud_uses_transparent_injection_without_capability_grants() {
         let data_dir = tempfile::tempdir().expect("temporary data dir");
         let gateway = Gateway::new(crate::config::GatewayConfig {
@@ -374,114 +457,72 @@ mod expiry_tests {
             .create_api_key(serde_json::from_value(serde_json::json!({ "name": "Empty" })).unwrap())
             .await
             .expect("create without injections");
-        assert_eq!(
-            serde_json::to_value(&empty).unwrap()["transparent_injections"],
-            serde_json::json!([])
-        );
+        assert!(!empty.transparent_injection_enabled);
+        assert!(!empty.history_recall_enabled);
+        assert_eq!(empty.project_id, crate::db::models::DEFAULT_PROJECT_ID);
 
+        let project = admin
+            .create_project(crate::db::models::CreateProject {
+                name: "Injection project".into(),
+                ..Default::default()
+            })
+            .await
+            .expect("project");
         let create = serde_json::from_value(serde_json::json!({
             "name": "Transparent injection",
-            "transparent_injection_enabled": true,
-            "transparent_injections": ["media_generation", "web_search", "media_understanding"],
-            "model_ids": []
+            "project_id": project.id,
+            "transparent_injection_enabled": true
         }))
         .expect("new API key contract");
         let created = admin.create_api_key(create).await.expect("API key");
         let created_json = serde_json::to_value(&created).expect("API key JSON");
         assert_eq!(created_json["transparent_injection_enabled"], true);
-        assert_eq!(
-            created_json["transparent_injections"],
-            serde_json::json!(["web_search", "media_understanding", "media_generation"])
-        );
+        assert_eq!(created_json["project_id"], project.id);
+
+        for enabled in [false, true] {
+            let updated = admin
+                .update_api_key(
+                    &created.id,
+                    serde_json::from_value(serde_json::json!({
+                        "transparent_injection_enabled": enabled
+                    }))
+                    .unwrap(),
+                )
+                .await
+                .expect("toggle injection without changing project");
+            assert_eq!(updated.project_id, project.id);
+            assert_eq!(updated.transparent_injection_enabled, enabled);
+            let stored = admin.get_api_key(&created.id).await.expect("stored key");
+            assert_eq!(stored.transparent_injection_enabled, enabled);
+        }
+
+        for invalid in [serde_json::json!(["web_search"]), serde_json::json!("true")] {
+            assert!(
+                serde_json::from_value::<crate::db::models::CreateApiKey>(serde_json::json!({
+                    "name": "Invalid", "transparent_injection_enabled": invalid
+                }))
+                .is_err()
+            );
+            assert!(
+                serde_json::from_value::<crate::db::models::UpdateApiKey>(serde_json::json!({
+                    "transparent_injection_enabled": invalid
+                }))
+                .is_err()
+            );
+        }
+
         for legacy_field in [
-            "inject_web_search",
-            "inject_media_understanding",
-            "inject_media_generation",
+            "transparent_injections",
+            "model_ids",
+            "allow_all_models",
             "allow_web_research",
             "allow_media_understanding",
             "web_search_injection_enabled",
+            "inject_web_search",
+            "inject_media_understanding",
+            "inject_media_generation",
         ] {
             assert!(created_json.get(legacy_field).is_none());
-        }
-
-        let preserved = admin
-            .update_api_key(
-                &created.id,
-                serde_json::from_value(serde_json::json!({
-                    "transparent_injection_enabled": false
-                }))
-                .unwrap(),
-            )
-            .await
-            .expect("preserve selections while disabled");
-        let preserved_json = serde_json::to_value(&preserved).unwrap();
-        assert_eq!(preserved_json["transparent_injection_enabled"], false);
-        assert_eq!(
-            preserved_json["transparent_injections"],
-            created_json["transparent_injections"]
-        );
-
-        let updated = admin
-            .update_api_key(
-                &created.id,
-                serde_json::from_value(serde_json::json!({
-                    "transparent_injections": ["media_generation", "web_search"]
-                }))
-                .unwrap(),
-            )
-            .await
-            .expect("replace selections");
-        assert_eq!(
-            serde_json::to_value(&updated).unwrap()["transparent_injections"],
-            serde_json::json!(["web_search", "media_generation"])
-        );
-        let cleared = admin
-            .update_api_key(
-                &created.id,
-                serde_json::from_value(serde_json::json!({
-                    "transparent_injections": []
-                }))
-                .unwrap(),
-            )
-            .await
-            .expect("clear selections");
-        assert_eq!(
-            serde_json::to_value(&cleared).unwrap()["transparent_injections"],
-            serde_json::json!([])
-        );
-
-        for invalid in [
-            serde_json::json!(["unknown"]),
-            serde_json::json!(["web_search", "web_search"]),
-            serde_json::json!(true),
-        ] {
-            let create_error =
-                serde_json::from_value::<crate::db::models::CreateApiKey>(serde_json::json!({
-                    "name": "Invalid", "transparent_injections": invalid
-                }))
-                .unwrap_err()
-                .to_string();
-            let update_error =
-                serde_json::from_value::<crate::db::models::UpdateApiKey>(serde_json::json!({
-                    "transparent_injections": invalid
-                }))
-                .unwrap_err()
-                .to_string();
-            for error in [create_error, update_error] {
-                for allowed in ["web_search", "media_understanding", "media_generation"] {
-                    assert!(error.contains(allowed), "{error} must list {allowed}");
-                }
-            }
-        }
-
-        for legacy_field in [
-            "allow_web_research",
-            "allow_media_understanding",
-            "web_search_injection_enabled",
-            "inject_web_search",
-            "inject_media_understanding",
-            "inject_media_generation",
-        ] {
             assert!(
                 serde_json::from_value::<crate::db::models::CreateApiKey>(
                     serde_json::json!({ "name": "Legacy", legacy_field: true })

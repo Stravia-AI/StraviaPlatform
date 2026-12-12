@@ -466,14 +466,6 @@ fn create_router_inner(
             put(update_project_media_generation_speech_override_handler),
         )
         .route(
-            "/projects/{id}/features/history-recall",
-            put(update_project_history_recall_override_handler),
-        )
-        .route(
-            "/history-recall/config",
-            get(get_history_recall_config_handler).put(update_history_recall_config_handler),
-        )
-        .route(
             "/projects/{id}/features/reversible-redaction",
             put(update_project_reversible_redaction_override_handler),
         )

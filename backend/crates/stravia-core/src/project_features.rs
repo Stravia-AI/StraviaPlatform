@@ -110,16 +110,6 @@ pub struct MediaUnderstandingOverrides {
     pub audio: FeatureOverride<AudioUnderstandingOverride>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HistoryRecallConfig {
-    pub enabled: bool,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HistoryRecallProjectOverride {
-    pub enabled: bool,
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaGenerationOverrides {
     #[serde(default)]
@@ -149,8 +139,6 @@ pub struct ProjectFeatureOverrides {
     pub media_understanding: MediaUnderstandingOverrides,
     #[serde(default)]
     pub media_generation: MediaGenerationOverrides,
-    #[serde(default)]
-    pub history_recall: FeatureOverride<HistoryRecallProjectOverride>,
     #[serde(default)]
     pub reversible_redaction: FeatureOverride<ReversibleRedactionProjectOverride>,
     #[serde(flatten)]
@@ -206,8 +194,6 @@ pub struct EffectiveProjectConfig {
     pub media_generation: MediaGenerationConfig,
     pub global_media_generation_image_enabled: bool,
     pub global_media_generation_speech_enabled: bool,
-    pub history_recall: HistoryRecallConfig,
-    pub global_history_recall_enabled: bool,
     pub reversible_redaction: EffectiveReversibleRedactionConfig,
     pub global_reversible_redaction_enabled: bool,
 }
@@ -271,15 +257,6 @@ pub struct EffectiveMediaGenerationView {
     pub speech: EffectiveMediaGenerationSpeechView,
 }
 
-#[derive(Clone, Debug, Serialize)]
-pub struct EffectiveHistoryRecallView {
-    pub mode: FeatureOverrideMode,
-    #[serde(rename = "override")]
-    pub feature_override: FeatureOverride<HistoryRecallProjectOverride>,
-    pub effective: HistoryRecallConfig,
-    pub global_enabled: bool,
-}
-
 /// Admin API view returned by `GET /api/v1/projects/{id}/effective-config`
 /// and by per-feature override `PUT` handlers.
 #[derive(Clone, Debug, Serialize)]
@@ -288,7 +265,6 @@ pub struct EffectiveProjectConfigView {
     pub web_search: EffectiveWebSearchView,
     pub media_understanding: EffectiveMediaUnderstandingView,
     pub media_generation: EffectiveMediaGenerationView,
-    pub history_recall: EffectiveHistoryRecallView,
     pub reversible_redaction: EffectiveReversibleRedactionView,
 }
 
@@ -459,24 +435,6 @@ impl EffectiveProjectConfigResolver {
         self.resolve_media_generation(&project_id).await
     }
 
-    pub async fn resolve_history_recall(
-        &self,
-        project_id: &str,
-    ) -> anyhow::Result<HistoryRecallConfig> {
-        let global =
-            crate::history_recall::load_global_config(self.gateway.storage.settings()).await?;
-        let overrides = self.load_overrides(project_id).await?;
-        Ok(merge_history_recall(global, &overrides.history_recall))
-    }
-
-    pub async fn resolve_history_recall_for_principal(
-        &self,
-        principal: &Principal,
-    ) -> anyhow::Result<HistoryRecallConfig> {
-        let project_id = self.resolve_project_id_for_principal(principal).await;
-        self.resolve_history_recall(&project_id).await
-    }
-
     pub async fn resolve_reversible_redaction(
         &self,
         project_id: &str,
@@ -573,11 +531,6 @@ impl EffectiveProjectConfigResolver {
         let media_generation =
             merge_media_generation(global_media_gen, &overrides.media_generation);
 
-        let global_history_recall =
-            crate::history_recall::load_global_config(self.gateway.storage.settings()).await?;
-        let global_history_recall_enabled = global_history_recall.enabled;
-        let history_recall = merge_history_recall(global_history_recall, &overrides.history_recall);
-
         let global_redaction = crate::reversible_redaction::read_policy(
             &self.gateway.storage,
             &self.gateway.retention,
@@ -603,8 +556,6 @@ impl EffectiveProjectConfigResolver {
             media_generation,
             global_media_generation_image_enabled,
             global_media_generation_speech_enabled,
-            history_recall,
-            global_history_recall_enabled,
             reversible_redaction,
             global_reversible_redaction_enabled,
         })
@@ -685,12 +636,6 @@ impl EffectiveProjectConfigResolver {
                     global_enabled: resolved.global_media_generation_speech_enabled,
                 },
             },
-            history_recall: EffectiveHistoryRecallView {
-                mode: resolved.overrides.history_recall.mode(),
-                feature_override: resolved.overrides.history_recall,
-                effective: resolved.history_recall,
-                global_enabled: resolved.global_history_recall_enabled,
-            },
             reversible_redaction: EffectiveReversibleRedactionView {
                 mode: resolved.overrides.reversible_redaction.mode(),
                 feature_override: resolved.overrides.reversible_redaction,
@@ -698,18 +643,6 @@ impl EffectiveProjectConfigResolver {
                 global_enabled: resolved.global_reversible_redaction_enabled,
             },
         })
-    }
-}
-
-fn merge_history_recall(
-    global: HistoryRecallConfig,
-    override_cfg: &FeatureOverride<HistoryRecallProjectOverride>,
-) -> HistoryRecallConfig {
-    match override_cfg {
-        FeatureOverride::Inherit => global,
-        FeatureOverride::Override(hr) => HistoryRecallConfig {
-            enabled: hr.enabled,
-        },
     }
 }
 

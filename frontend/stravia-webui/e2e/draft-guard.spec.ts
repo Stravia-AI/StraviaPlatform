@@ -9,40 +9,22 @@ const apiKey = {
   name: 'Draft client',
   rpm_limit: null,
   is_enabled: true,
-  mcp_access_enabled: false,
+  project_id: 'default',
   transparent_injection_enabled: false,
-  transparent_injections: [],
   expires_at: null,
   created_at: '2026-08-17T00:00:00Z',
   updated_at: '2026-08-17T00:00:00Z',
-  allow_all_models: true,
-  model_ids: [],
 }
 
 async function mockApiKeys(page: Page, options: { update?: (route: Route) => Promise<void> }) {
-  await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: [] } }))
+  await page.route('**/api/v1/projects', (route) =>
+    route.fulfill({ json: { data: [{ id: 'default', name: 'Default project', is_default: true }] } }),
+  )
   await page.route('**/api/v1/api-keys', (route) => route.fulfill({ json: { data: [apiKey] } }))
   await page.route('**/api/v1/api-keys/key-draft', async (route) => {
     if (options.update) await options.update(route)
     else await route.fulfill({ json: { data: apiKey } })
   })
-  await page.route('**/api/v1/web-search/config', (route) => route.fulfill({ json: { data: { enabled: false } } }))
-  await page.route('**/api/v1/media-understanding', (route) =>
-    route.fulfill({ json: { data: { image: { enabled: false }, audio: { enabled: false } } } }),
-  )
-  await page.route('**/api/v1/media-generation/config', (route) =>
-    route.fulfill({
-      json: {
-        data: {
-          config: { image: { enabled: false }, speech: { enabled: false } },
-          validation: {
-            image: { valid: false, code: 'media_generation_no_eligible_routes', message: null },
-            speech: { valid: false, code: 'media_generation_no_eligible_routes', message: null },
-          },
-        },
-      },
-    }),
-  )
 }
 
 test.beforeEach(async ({ page }) => {
@@ -52,7 +34,7 @@ test.beforeEach(async ({ page }) => {
 
 async function openEditor(page: Page) {
   await page.goto('/api-keys')
-  await page.getByRole('row').filter({ hasText: 'Draft client' }).getByRole('cell').nth(1).click()
+  await page.getByRole('cell', { name: 'Draft client', exact: true }).click()
   const editor = page.locator('[data-slot="sheet-content"]')
   await expect(editor.getByRole('heading', { name: 'Edit API Key' })).toBeVisible()
   return editor

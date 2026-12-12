@@ -103,7 +103,7 @@
 - **避免混用**：租户（Tenant）、组织（Organization）、RBAC 角色、数据隔离边界（由 Principal 承担）。
 
 ### 主体（Principal）
-由有效 Stravia API Key 建立的认证客户端身份，是生成链、轮次链、文件资产、历史回看与脱敏映射的严格数据隔离边界，也是单 Key 请求频率与消费上限的计量主体。即使多把 API Key 归属同一项目、共享项目配置与路由范围，不同 Principal 之间的对话数据与凭据映射依然严格隔离。Stravia 不存在匿名主体，也不用网络连接或 Session 代替主体身份。
+由有效 Stravia API Key 建立的认证客户端身份，是生成链、轮次链、文件资产与脱敏映射的严格数据隔离边界，也是单 Key 请求频率与消费上限的计量主体。历史回看是单独授予 Key 的项目级只读权限，不允许跨主体续接或还原凭据。Stravia 不存在匿名主体，也不用网络连接或 Session 代替主体身份。
 - **避免混用**：项目（Project）、匿名主体（Anonymous Principal）、Client Session。
 
 ### 根请求与 API Key 入口限流（RootRequest / API Key Root RPM）
@@ -316,9 +316,9 @@
 - **避免混用**：把资产引用当成公开 URL 或下载凭据；把上传授权当成 Stravia API Key。
 
 ### 高级能力、全局默认配置与项目覆写、透明注入
-- **高级能力（Advanced Capability）**：面向用户提供、支持全局默认与项目级覆写的能力，包括联网搜索（含网页读取）、多模态理解（图片/音频）、媒体生成（图片/语音）、历史回看与可逆脱敏。
+- **高级能力（Advanced Capability）**：面向用户提供、支持全局默认与项目级覆写的能力，包括联网搜索（含网页读取）、多模态理解（图片/音频）、媒体生成（图片/语音）与可逆脱敏。
 - **全局默认配置与项目覆写（Global Default & Project Override）**：实例级配置作为默认模板（`inherit`），各 Project 可按能力维度独立声明覆写（`override`）——即使全局默认关闭，也可以在单个 Project 内独立启用并绑定路由；反之亦可在单个 Project 内独立关闭。
-- **透明注入（Transparent Injection）**：API Key 仅保留布尔总开关 `transparent_injection_enabled`。开启时，若客户端未显式声明工具，平台自动注入所属 Project 当前有效启用的内置能力工具；关闭时仍可通过客户端显式工具声明或 MCP 使用项目有效能力。宿主扩展可通过 `DynamicPlatformToolLoader` 扩展外部工具透明注入。
+- **透明注入（Transparent Injection）**：API Key 通过布尔总开关 `transparent_injection_enabled` 控制自动注入。开启时，若客户端未显式声明工具，平台自动注入所属 Project 当前有效启用的内置能力工具；关闭时仍可通过客户端显式工具声明或 MCP 使用项目有效能力。宿主扩展可通过 `DynamicPlatformToolLoader` 扩展外部工具透明注入。
 - **避免混用**：把透明注入总开关当成 API Key 的能力权限开关。
 
 ### 联网搜索、网页读取与外部 Web Provider
@@ -334,7 +334,7 @@
 - **避免混用**：把多模态理解局限称为 OCR；把媒体生成与多模态理解混淆；把媒体生成的模型选择混同于 Route 内的 Target 调度。
 
 ### 历史回看与交互转录（History Recall / Interaction Transcript）
-- **历史回看（History Recall）**：由全局默认配置与 Project 覆写共同决定有效开关，允许所属 Project 启用该能力且开启透明注入（或显式调用）的 API Key 通过 `StraviaRead` 的 `stravia://history/` 路径，只读浏览、读取与检索同一 Principal 在保留期内的交互链路。默认关闭，绝不经 MCP 提供；共用同一 Key 的人可见彼此对话。
+- **历史回看（History Recall）**：按 API Key 单独授权的只读能力，允许通过模型推理或内置 MCP 浏览、读取和检索保留期内归属当前项目的交互链路，包括其他 Key 的对话。默认关闭，改绑项目时自动撤销。
 - **交互转录（Interaction Transcript）**：单次交互在历史回看中按观测事件渲染的只追加只读文本文件，已完成交互的行号稳定，用于检索结果定位；它不是调试抓包，也不用于重建模型上下文。
 - **避免混用**：Session 存储、长期记忆（Memory）、控制台对话的浏览器本地历史、调试包。
 

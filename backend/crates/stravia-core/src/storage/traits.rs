@@ -37,7 +37,7 @@ pub struct ProviderConnectionCheckWrite {
     pub credentials_verified: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct ApiKeyAccessRecord {
     pub id: String,
     pub name: String,
@@ -48,6 +48,8 @@ pub struct ApiKeyAccessRecord {
     /// Display-currency nanos; `None` means unlimited.
     pub spend_limit_nanos: Option<i64>,
     pub transparent_injection_enabled: bool,
+    /// Grants read-only recall of interactions recorded under `project_id`.
+    pub history_recall_enabled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

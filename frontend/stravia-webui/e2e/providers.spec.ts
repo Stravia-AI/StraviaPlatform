@@ -3088,6 +3088,11 @@ test('dependency previews block referenced Provider deletion and explain Route d
   await page.route('**/api/v1/models', async (route) => {
     await route.fulfill({ json: { data: [routeModel] } })
   })
+  await page.route('**/api/v1/projects', async (route) => {
+    await route.fulfill({
+      json: { data: [{ id: 'project-used', is_enabled: true, allow_all_models: false, model_ids: [routeModel.id] }] },
+    })
+  })
   await page.route('**/api/v1/api-keys', async (route) => {
     await route.fulfill({
       json: {
@@ -3097,13 +3102,10 @@ test('dependency previews block referenced Provider deletion and explain Route d
             key: 'sk-test',
             name: 'Production key',
             is_enabled: true,
-            mcp_access_enabled: false,
+            project_id: 'project-used',
             transparent_injection_enabled: false,
-            transparent_injections: [],
             created_at: '2026-08-17T00:00:00Z',
             updated_at: '2026-08-17T00:00:00Z',
-            allow_all_models: false,
-            model_ids: [routeModel.id],
           },
         ],
       },

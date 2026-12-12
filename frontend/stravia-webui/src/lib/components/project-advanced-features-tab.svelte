@@ -15,7 +15,6 @@ import type {
   ThinkingLevel,
 } from '#lib/types.js'
 import ExtensionSlot from '#lib/components/extension-slot.svelte'
-import ProjectHistoryRecallSection from '#lib/components/project-history-recall-section.svelte'
 import MediaGenerationModelList from '#lib/components/media-generation-model-list.svelte'
 import { localizeMediaGenerationValidation } from '#lib/media-generation.js'
 import ProjectRedactionSection from '#lib/components/project-redaction-section.svelte'
@@ -844,8 +843,6 @@ async function saveMediaGenerationSpeech(): Promise<void> {
         </div>
       </Card.Content>
     </Card.Root>
-
-    <ProjectHistoryRecallSection projectId={project.id} historyRecall={effective.history_recall} />
 
     <ProjectRedactionSection projectId={project.id} effective={effective.reversible_redaction} />
   </div>

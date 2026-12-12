@@ -286,15 +286,12 @@ test('real management persists root and destination RPM limits and queue setting
   })
   const key = await api<ApiKey>(page, '/api-keys', 'POST', {
     name: 'RPM browser key',
-    mcp_access_enabled: false,
     transparent_injection_enabled: false,
-    transparent_injections: [],
-    model_ids: [],
   })
   const editor = page.locator('[data-slot="sheet-content"]')
   const openKey = async () => {
     await goto('/api-keys')
-    await page.getByRole('row').filter({ hasText: key.name }).getByRole('cell').nth(1).click()
+    await page.getByRole('cell', { name: key.name, exact: true }).click()
     await expect(page.locator('#api-key-rpm-limit')).toBeVisible()
   }
   await openKey()

@@ -413,6 +413,7 @@ async fn claude_code_anthropic_streaming_native_web_search_and_multiturn_replay(
             name: "Claude Code native search".into(),
             rpm_limit: None,
             expires_at: None,
+            history_recall_enabled: false,
             transparent_injection_enabled: false,
             spend_limit: None,
         })
@@ -755,6 +756,7 @@ async fn anthropic_native_web_search_cross_protocol_openai_upstream_non_stream()
             name: "Cross-protocol Anthropic search".into(),
             rpm_limit: None,
             expires_at: None,
+            history_recall_enabled: false,
             transparent_injection_enabled: false,
             spend_limit: None,
         })

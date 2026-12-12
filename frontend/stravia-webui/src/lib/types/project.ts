@@ -60,21 +60,6 @@ export interface EffectiveMediaGenerationCapabilityView {
   global_enabled?: boolean
 }
 
-export interface HistoryRecallConfig {
-  enabled: boolean
-}
-
-export interface HistoryRecallProjectOverride {
-  enabled: boolean
-}
-
-export interface EffectiveHistoryRecallView {
-  mode: FeatureOverrideMode
-  override: FeatureOverride<HistoryRecallProjectOverride>
-  effective: HistoryRecallConfig
-  global_enabled?: boolean
-}
-
 export interface ReversibleRedactionProjectOverride {
   enabled: boolean
   disabled_builtin_rules: string[]
@@ -99,7 +84,6 @@ export interface EffectiveProjectConfigView {
   web_search: EffectiveWebSearchView
   media_understanding: { image: EffectiveMediaUnderstandingImageView; audio: EffectiveMediaUnderstandingAudioView }
   media_generation: { image: EffectiveMediaGenerationCapabilityView; speech: EffectiveMediaGenerationCapabilityView }
-  history_recall: EffectiveHistoryRecallView
   reversible_redaction: EffectiveReversibleRedactionView
 }
 

@@ -720,14 +720,22 @@ async fn gateway_with_captured_protocol(
             .expect("other Model");
         vec![other_model.id.into()]
     };
-    let _ = model_ids;
+    let project = admin
+        .create_project(crate::db::models::CreateProject {
+            name: "Capture project".into(),
+            model_ids,
+            ..Default::default()
+        })
+        .await
+        .expect("capture project");
     let key = admin
         .create_api_key(crate::db::models::CreateApiKey {
-            project_id: None,
+            project_id: Some(project.id),
             key: None,
             name: "Capture key".into(),
             rpm_limit: None,
             expires_at: None,
+            history_recall_enabled: false,
             transparent_injection_enabled: false,
             spend_limit: None,
         })
@@ -939,6 +947,7 @@ async fn first_token_timeout_fixture(
             name: "Timeout fixture".into(),
             rpm_limit: None,
             expires_at: None,
+            history_recall_enabled: false,
             transparent_injection_enabled: false,
             spend_limit: None,
         })
@@ -1293,6 +1302,7 @@ async fn run_anthropic_reasoning_rejection(
             name: "Rejection fixture".into(),
             rpm_limit: None,
             expires_at: None,
+            history_recall_enabled: false,
             transparent_injection_enabled: false,
             spend_limit: None,
         })
@@ -1429,6 +1439,7 @@ async fn request_scoped_http_errors_count_without_same_target_retries() {
             name: "Request error key".into(),
             rpm_limit: None,
             expires_at: None,
+            history_recall_enabled: false,
             transparent_injection_enabled: false,
             spend_limit: None,
         })
@@ -1869,6 +1880,7 @@ mod rpm_admission {
                 name: "Target RPM behavior".into(),
                 rpm_limit: None,
                 expires_at: None,
+                history_recall_enabled: false,
                 transparent_injection_enabled: false,
                 spend_limit: None,
             })
@@ -2875,6 +2887,7 @@ async fn execute_tools_without_model_capability_declarations() {
             name: "No tools key".into(),
             rpm_limit: None,
             expires_at: None,
+            history_recall_enabled: false,
             transparent_injection_enabled: false,
             spend_limit: None,
         })

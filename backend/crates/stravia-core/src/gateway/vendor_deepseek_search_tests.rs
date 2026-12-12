@@ -154,6 +154,7 @@ async fn deepseek_search_follows_bound_flash_thinking_level_through_stravia_read
             name: "deepseek search acceptance".into(),
             rpm_limit: None,
             expires_at: None,
+            history_recall_enabled: false,
             transparent_injection_enabled: true,
             spend_limit: None,
         })
@@ -350,6 +351,7 @@ async fn deepseek_search_live_upstream_smoke() -> anyhow::Result<()> {
             name: "deepseek live search".into(),
             rpm_limit: None,
             expires_at: None,
+            history_recall_enabled: false,
             transparent_injection_enabled: true,
             spend_limit: None,
         })

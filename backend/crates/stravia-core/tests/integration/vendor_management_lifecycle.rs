@@ -57,6 +57,19 @@ impl PendingUpstream {
             .expect("management operation header")
     }
 
+    fn reject_expired_inference(self) {
+        assert_eq!(self.operation(), "infer");
+        assert_eq!(
+            self.header("authorization"),
+            Some("Bearer expired-access-token")
+        );
+        self.reply(UpstreamReply {
+            status: StatusCode::UNAUTHORIZED,
+            body: br#"{"error":{"type":"authentication_error","message":"expired token"}}"#
+                .to_vec(),
+        });
+    }
+
     fn reply(self, reply: UpstreamReply) {
         let _ = self.response.send(reply);
     }
@@ -431,6 +444,7 @@ async fn api_key(gateway: &Gateway, route_id: &str) -> anyhow::Result<String> {
             project_id: Some(project.id),
             rpm_limit: None,
             expires_at: None,
+            history_recall_enabled: false,
             transparent_injection_enabled: false,
             spend_limit: None,
         })
@@ -1011,22 +1025,18 @@ async fn verified_saved_connection_check_clears_invalid_credentials() -> anyhow:
         )
         .await?;
     assert!(invalid.credential_invalid());
+    // Invalid connections skip proactive refresh. Only verification of the saved
+    // credential itself may clear this marker during the check.
     let mut check = spawn_connection_check(&gateway, &provider.id, Default::default());
-    let request = upstream.next().await;
-    assert_eq!(request.uri.path(), "/oauth/refresh");
-    request.reply(UpstreamReply::token(
-        "freshly-verified-token",
-        "fresh-refresh-token",
-    ));
     let request = tokio::select! {
         request = upstream.next() => request,
-        result = &mut check => panic!("check ended before probing refreshed credentials: {result:?}"),
+        result = &mut check => panic!("check ended before probing saved credentials: {result:?}"),
     };
     assert_eq!(request.uri.path(), "/check");
     assert_eq!(request.operation(), "connection_check");
     assert_eq!(
         request.header("authorization"),
-        Some("Bearer freshly-verified-token")
+        Some("Bearer verified-token")
     );
     request.reply(UpstreamReply::json(serde_json::json!({"accepted": true})));
     let result = check.await??;
@@ -2433,7 +2443,7 @@ async fn compatible_update_keeps_old_management_work_and_routes_new_work_to_v2()
 }
 
 #[tokio::test]
-async fn inference_oauth_refresh_outage_preserves_credentials_and_recovers_on_next_request()
+async fn inference_oauth_refresh_outage_respects_backoff_and_recovers_after_reconnect()
 -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
     let gateway = new_gateway(directory.path().to_owned()).await?;
@@ -2486,15 +2496,7 @@ async fn inference_oauth_refresh_outage_preserves_credentials_and_recovers_on_ne
         request = upstream.next() => request,
         result = &mut first_call => panic!("inference ended before upstream request: {result:?}"),
     };
-    assert_eq!(rejected.operation(), "infer");
-    assert_eq!(
-        rejected.header("authorization"),
-        Some("Bearer expired-access-token")
-    );
-    rejected.reply(UpstreamReply {
-        status: StatusCode::UNAUTHORIZED,
-        body: br#"{"error":{"type":"authentication_error","message":"expired token"}}"#.to_vec(),
-    });
+    rejected.reject_expired_inference();
     let refresh = tokio::select! {
         request = upstream.next() => request,
         result = &mut first_call => panic!("inference ended before OAuth refresh: {result:?}"),
@@ -2533,13 +2535,33 @@ async fn inference_oauth_refresh_outage_preserves_credentials_and_recovers_on_ne
     );
     upstream.assert_no_request();
 
-    let mut next_call = tokio::spawn(invoke(router, token, route.model_id.to_string()));
+    // 退避期内，即使上游再次拒绝凭据，也不能发起第二次刷新。
+    let mut blocked = tokio::spawn(invoke(
+        router.clone(),
+        token.clone(),
+        route.model_id.to_string(),
+    ));
+    let rejected = tokio::select! {
+        request = upstream.next() => request,
+        result = &mut blocked => panic!("inference ended before dispatch: {result:?}"),
+    };
+    rejected.reject_expired_inference();
+    let denied = tokio::select! {
+        result = &mut blocked => result?,
+        request = upstream.next() => panic!("unexpected {} during backoff", request.operation()),
+    };
+    assert_eq!(denied.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(denied.1["error"]["code"], "provider_auth_error");
+
+    // 管理员显式重连会清除退避，随后新的推理请求应使用更新后的凭据。
+    let gw = gateway.clone();
+    let provider_id = provider.id.clone();
+    let mut reconnect =
+        tokio::spawn(async move { gw.admin().reconnect_provider_oauth(&provider_id).await });
     let refresh = tokio::select! {
         request = upstream.next() => request,
-        result = &mut next_call => panic!("next inference ended before retrying refresh: {result:?}"),
+        result = &mut reconnect => panic!("reconnect ended before refresh: {result:?}"),
     };
-    // The failed refresh leaves the binding retryable. Freshness recovery happens
-    // before sending another inference with the rejected access token.
     assert_eq!(refresh.operation(), "oauth_refresh");
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&refresh.body)?["refresh_token"],
@@ -2549,6 +2571,8 @@ async fn inference_oauth_refresh_outage_preserves_credentials_and_recovers_on_ne
         "recovered-access-token",
         "recovered-refresh-token",
     ));
+    reconnect.await??;
+    let mut next_call = tokio::spawn(invoke(router, token, route.model_id.to_string()));
     let inference = tokio::select! {
         request = upstream.next() => request,
         result = &mut next_call => panic!("next inference ended before recovered dispatch: {result:?}"),

@@ -111,7 +111,7 @@ impl AgentTool for PlatformToolAgentAdapter {
                     run_id: context.turn_id.to_string(),
                     interaction_id: None,
                     principal: context.principal,
-                    read_scope: stravia_runtime_contract::hook::ReadExposureScope::FULL,
+                    read_scope: stravia_runtime_contract::hook::ReadExposureScope::new(true, true),
                     cancellation: context.cancellation,
                     progress: None,
                 },

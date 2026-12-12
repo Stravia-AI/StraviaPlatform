@@ -134,6 +134,74 @@ where
 }
 
 #[tokio::test]
+async fn history_reads_never_publish_execution_references_after_the_sync_window() {
+    use crate::hook::tool::PlatformToolRegistry;
+    use crate::tool_execution::{ExecutionSource, scope_execution};
+    use stravia_runtime_contract::{
+        Principal,
+        hook::{DEFAULT_PLATFORM_TOOL_SYNC_WAIT, ReadExposureScope, ToolId},
+    };
+
+    let mut app = test_app().await;
+    app.gateway
+        .admin()
+        .update_api_key(
+            &app.key_id,
+            crate::db::models::UpdateApiKey {
+                history_recall_enabled: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let pool = crate::test_support::migrated_sqlite_pool_unleased()
+        .await
+        .unwrap();
+    app.gateway.history_markers = Arc::new(crate::history_marker::SqlHistoryMarkerStore::sqlite(
+        pool.clone(),
+    ));
+    let reader = ReadTool::new(&app.gateway);
+    let path = "stravia://history/";
+    let accepted = tokio::time::Instant::now() - DEFAULT_PLATFORM_TOOL_SYNC_WAIT;
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let mcp = scope_execution(accepted, deadline, read(&reader, &app.key_id, path)).await;
+    assert_eq!(mcp.structured_content["read_path"], path);
+
+    let registry = PlatformToolRegistry::new(vec![Arc::new(reader)]).unwrap();
+    let inference = scope_execution(
+        accepted,
+        deadline,
+        registry.execute(
+            &app.gateway,
+            &ToolId::new(crate::mcp::read::TOOL_ID),
+            "history-call".into(),
+            json!({"path":path,"body":{"question":"deploy"}}),
+            ToolExecutionContext {
+                request_id: "request".into(),
+                run_id: "run".into(),
+                interaction_id: None,
+                principal: Principal::new(app.key_id.clone()),
+                read_scope: ReadExposureScope::FULL,
+                cancellation: CancellationToken::new(),
+                progress: None,
+            },
+            ExecutionSource::InferenceRun {
+                run_id: "run".into(),
+                published_cancellation: CancellationToken::new(),
+            },
+        ),
+    )
+    .await;
+    assert_eq!(inference.result.content["read_path"], path);
+    // 即使快速完成赢过交接，也不应留下可查询的执行记录。
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM public_tool_executions")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[tokio::test]
 async fn search_queries_wait_independently_and_preserve_the_original_report() {
     let (app, reader, upstream) = fixture(false).await;
     let path = background(&reader, &app.key_id, &upstream).await;
@@ -214,6 +282,7 @@ async fn failed_background_search_is_a_successful_status_read_and_owner_is_not_d
             name: "other reader".into(),
             rpm_limit: None,
             expires_at: None,
+            history_recall_enabled: false,
             transparent_injection_enabled: false,
             spend_limit: None,
         })

@@ -20,6 +20,7 @@ async fn create_key(gateway: &Gateway) -> crate::db::models::ApiKeyWithBindings 
             name: "Upload grant owner".into(),
             rpm_limit: None,
             expires_at: None,
+            history_recall_enabled: false,
             transparent_injection_enabled: false,
             spend_limit: None,
         })

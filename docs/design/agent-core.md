@@ -118,31 +118,18 @@ Responses adapter 可以通过 `stravia:agent_result` 输出 Turn path，其他�
 
 ## 平台能力门禁与透明注入
 
-Platform Capability Gate 决定平台是否提供高级能力；有效 Key 在 Gate 开启且能力已配置时可走支持的显式入口。
-透明注入只决定未显式声明时本次自动暴露哪些能力，不授予显式调用权限；关闭 Gate 不删除已保存的注入项。
-参见 [ADR-0016](../adr/0016-gate-advanced-capabilities-and-separate-transparent-injection.md) 与 [ADR-0097](../adr/0097-store-api-key-transparent-injections-as-a-set.md)。
-
-| 能力 | 平台范围 | Key 注入项 |
-| --- | --- | --- |
-| Web Search / Web Fetch | 共用 Web Search 开关 | `web_search` |
-| Media Understanding | 图片/文档和音频可分别启停 | `media_understanding` |
-| Media Generation | 独立开关 | `media_generation` |
-| Reversible Redaction | 独立保护开关，不是可发现的工具 | 无；见[凭据保护](credential-protection.md) |
-| History Recall | 没有独立平台 Gate | `history_recall`，仅透明注入 |
-
-API Key 的 `transparent_injection_enabled` 是总开关；`transparent_injections` 是已选集合，不含总开关或 MCP 权限。
-创建省略该集合表示空；部分更新省略表示保留，提供时整体替换。未知或重复项拒绝。
-关闭透明注入或平台 Gate 保留已选项；满足条件后重新生效。
+联网搜索、网页读取、多模态理解、媒体生成与可逆脱敏遵循项目有效配置。历史回看单独由 API Key 授权，默认关闭。
+`transparent_injection_enabled` 只控制未显式声明工具时的自动注入，不授予额外权限。
 
 | 调用面 | 权限与暴露 |
 | --- | --- |
-| 客户端显式声明 `StraviaRead`、`StraviaGenerate` 或支持的 hosted/native 声明 | 有效 Key 加适用 Gate；不要求对应透明注入项，不追加 History Recall。 |
-| 模型请求透明注入 | Key 总开关、已选项和适用 Gate 决定本次暴露范围；基础 Read 不要求选中高级工具。 |
-| `POST /mcp` | 另要求 `mcp_access_enabled`，高级工具仍检查平台 Gate；不读取透明注入选择，永不提供 History Recall。 |
-| 内部 Agent | 由可信 registry 和不可变 Definition 装配，不继承父模型的透明注入或 MCP 工具集合。 |
+| 客户端显式声明 `StraviaRead`、`StraviaGenerate` 或支持的 hosted/native 声明 | 有效 Key 加适用能力权限，无需开启透明注入。 |
+| 模型请求透明注入 | Key 总开关与适用能力权限决定本次暴露范围；基础 Read 不要求开启高级能力。 |
+| `POST /mcp` | 有效 Key 加适用能力权限，不依赖透明注入。 |
+| 内部 Agent | 由可信 registry 和不可变 Definition 装配，不继承父模型的透明注入、MCP 工具集合或历史回看权限。 |
 
 工具描述、发现与执行都限定在本次范围；知道路径不等于可执行。基础 Read 允许所属 Artifact 下载和自己执行结果查询，不因此开启高级能力。
-[History Recall](history-recall.md#暴露与凭据)只对选中该项的透明注入范围可用，不出现在显式 Read、MCP 或内部 Agent。
+[历史回看](history-recall.md#暴露与凭据)允许已授权的 Key 读取所属项目的会话历史，不授予跨主体的资产读取或凭据还原权限。
 
 ## StraviaRead 统一读取契约
 

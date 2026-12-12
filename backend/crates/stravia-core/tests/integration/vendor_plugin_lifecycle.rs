@@ -347,6 +347,7 @@ async fn api_key(gateway: &Gateway, routes: &[&str]) -> anyhow::Result<String> {
             project_id: Some(project.id),
             rpm_limit: None,
             expires_at: None,
+            history_recall_enabled: false,
             transparent_injection_enabled: false,
             spend_limit: None,
         })

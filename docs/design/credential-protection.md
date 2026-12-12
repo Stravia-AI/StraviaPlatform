@@ -108,4 +108,4 @@ Generation Chain 保存客户端历史并在节点事务登记依赖，不把替
 
 [Wire Debug Capture](interaction-observation.md#wire-debug-与脱敏边界) 是原始应用协议取证，只保证永久过滤 HTTP `Authorization` 值；其它头、正文、URL、工具数据和媒体可能含明文。Debug Bundle 不使用普通管理正文遮罩，不得视作无秘密导出。
 
-[History Recall](history-recall.md) 是同 Principal 的模型可见历史投影，不读 Wire Debug；其凭据处理仍受自身入口及模型发送保护约束。无论读取、回放还是遮罩，都不延长映射保留期。
+[History Recall](history-recall.md) 是获授权 Key 可见的项目历史投影，不读 Wire Debug；其凭据处理仍受自身入口及模型发送保护约束。无论读取、回放还是遮罩，都不延长映射保留期。

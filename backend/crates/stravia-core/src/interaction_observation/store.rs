@@ -714,6 +714,7 @@ impl ObservationStore {
     pub(super) async fn tail_sources_by_hashes(
         &self,
         principal: &str,
+        project_id: Option<&str>,
         excluding: &str,
         hashes: &[String],
         now: i64,
@@ -726,9 +727,12 @@ impl ObservationStore {
         Ok(match self {
             Self::Sqlite(pool, _) => sqlite_read!(pool, |conn| {
                 let mut builder = sqlx::QueryBuilder::new(
-                    "SELECT run_id,interaction_id,generation_node_id FROM observation_tail_sources WHERE principal=",
+                    "SELECT run_id,interaction_id,generation_node_id FROM observation_tail_sources s JOIN interaction_observations i ON i.id=s.interaction_id WHERE s.principal=",
                 );
                 builder.push_bind(principal);
+                builder
+                    .push(" AND i.project_id IS NOT DISTINCT FROM ")
+                    .push_bind(project_id);
                 builder.push(" AND run_id<>");
                 builder.push_bind(excluding);
                 builder.push(" AND expires_at>");
@@ -744,9 +748,12 @@ impl ObservationStore {
             }),
             Self::Postgres(pool, _) => {
                 let mut builder = sqlx::QueryBuilder::new(
-                    "SELECT run_id,interaction_id,generation_node_id FROM observation_tail_sources WHERE principal=",
+                    "SELECT run_id,interaction_id,generation_node_id FROM observation_tail_sources s JOIN interaction_observations i ON i.id=s.interaction_id WHERE s.principal=",
                 );
                 builder.push_bind(principal);
+                builder
+                    .push(" AND i.project_id IS NOT DISTINCT FROM ")
+                    .push_bind(project_id);
                 builder.push(" AND run_id<>");
                 builder.push_bind(excluding);
                 builder.push(" AND expires_at>");
@@ -766,6 +773,7 @@ impl ObservationStore {
     pub(super) async fn pending_tool_sources(
         &self,
         principal: &str,
+        project_id: Option<&str>,
         tool_ids: &[String],
         now: i64,
     ) -> anyhow::Result<Vec<(String, String, String)>> {
@@ -775,9 +783,12 @@ impl ObservationStore {
         Ok(match self {
             Self::Sqlite(pool, _) => sqlite_read!(pool, |conn| {
                 let mut builder = sqlx::QueryBuilder::new(
-                    "SELECT tool_id,run_id,interaction_id FROM observation_pending_tools WHERE principal=",
+                    "SELECT tool_id,run_id,interaction_id FROM observation_pending_tools s JOIN interaction_observations i ON i.id=s.interaction_id WHERE s.principal=",
                 );
                 builder.push_bind(principal);
+                builder
+                    .push(" AND i.project_id IS NOT DISTINCT FROM ")
+                    .push_bind(project_id);
                 builder.push(" AND expires_at>");
                 builder.push_bind(now);
                 builder.push(" AND tool_id IN (");
@@ -790,9 +801,12 @@ impl ObservationStore {
             }),
             Self::Postgres(pool, _) => {
                 let mut builder = sqlx::QueryBuilder::new(
-                    "SELECT tool_id,run_id,interaction_id FROM observation_pending_tools WHERE principal=",
+                    "SELECT tool_id,run_id,interaction_id FROM observation_pending_tools s JOIN interaction_observations i ON i.id=s.interaction_id WHERE s.principal=",
                 );
                 builder.push_bind(principal);
+                builder
+                    .push(" AND i.project_id IS NOT DISTINCT FROM ")
+                    .push_bind(project_id);
                 builder.push(" AND expires_at>");
                 builder.push_bind(now);
                 builder.push(" AND tool_id IN (");
@@ -809,6 +823,7 @@ impl ObservationStore {
     pub(super) async fn delivered_marker_sources(
         &self,
         principal: &str,
+        project_id: Option<&str>,
         excluding: &str,
         marker_references: &[String],
         now: i64,
@@ -819,9 +834,12 @@ impl ObservationStore {
         Ok(match self {
             Self::Sqlite(pool, _) => sqlite_read!(pool, |conn| {
                 let mut builder = sqlx::QueryBuilder::new(
-                    "SELECT marker_reference,run_id,interaction_id FROM observation_delivered_markers WHERE principal=",
+                    "SELECT marker_reference,run_id,interaction_id FROM observation_delivered_markers s JOIN interaction_observations i ON i.id=s.interaction_id WHERE s.principal=",
                 );
                 builder.push_bind(principal);
+                builder
+                    .push(" AND i.project_id IS NOT DISTINCT FROM ")
+                    .push_bind(project_id);
                 builder.push(" AND run_id<>");
                 builder.push_bind(excluding);
                 builder.push(" AND expires_at>");
@@ -836,9 +854,12 @@ impl ObservationStore {
             }),
             Self::Postgres(pool, _) => {
                 let mut builder = sqlx::QueryBuilder::new(
-                    "SELECT marker_reference,run_id,interaction_id FROM observation_delivered_markers WHERE principal=",
+                    "SELECT marker_reference,run_id,interaction_id FROM observation_delivered_markers s JOIN interaction_observations i ON i.id=s.interaction_id WHERE s.principal=",
                 );
                 builder.push_bind(principal);
+                builder
+                    .push(" AND i.project_id IS NOT DISTINCT FROM ")
+                    .push_bind(project_id);
                 builder.push(" AND run_id<>");
                 builder.push_bind(excluding);
                 builder.push(" AND expires_at>");
@@ -857,6 +878,7 @@ impl ObservationStore {
     pub(super) async fn client_tool_result_sources(
         &self,
         principal: &str,
+        project_id: Option<&str>,
         tool_ids: &[String],
     ) -> anyhow::Result<Vec<(String, Option<String>)>> {
         if tool_ids.is_empty() {
@@ -873,6 +895,9 @@ impl ObservationStore {
             Self::Sqlite(pool, _) => sqlite_read!(pool, |conn| {
                 let mut builder = sqlx::QueryBuilder::new(SELECT);
                 builder.push_bind(principal);
+                builder
+                    .push(" AND i.project_id IS NOT DISTINCT FROM ")
+                    .push_bind(project_id);
                 builder.push(" AND tr.tool_id IN (");
                 let mut separated = builder.separated(", ");
                 for id in tool_ids {
@@ -886,6 +911,9 @@ impl ObservationStore {
             Self::Postgres(pool, _) => {
                 let mut builder = sqlx::QueryBuilder::new(SELECT);
                 builder.push_bind(principal);
+                builder
+                    .push(" AND i.project_id IS NOT DISTINCT FROM ")
+                    .push_bind(project_id);
                 builder.push(" AND tr.tool_id IN (");
                 let mut separated = builder.separated(", ");
                 for id in tool_ids {
@@ -950,6 +978,11 @@ impl ObservationStore {
         skip_all
     )]
     pub(super) async fn admit(&self, admission: Admission<'_>) -> anyhow::Result<Admitted> {
+        // A generation parent may outlive the project binding. Keep its provenance,
+        // but an unlinked continuation must start its own observation tree.
+        let generation_fallback = admission.generation_root_id.filter(|_| {
+            admission.generation_parent_id.is_none() || admission.parent_run_id.is_some()
+        });
         match self {
             Self::Sqlite(pool, _) => sqlite_write!(pool, |tx| {
                 if admission.interrupt_parent
@@ -987,7 +1020,7 @@ impl ObservationStore {
                 };
                 let root_id = parent_root_id
                     .as_deref()
-                    .or(admission.generation_root_id)
+                    .or(generation_fallback)
                     .unwrap_or(admission.interaction_id);
                 sqlx::query("INSERT OR IGNORE INTO interaction_observations (id,principal,api_key_id,api_key_name,project_id,project_name,generation_root_id,parent_interaction_id,root_id,root_run_id,first_route_id,first_model_display_name,status,started_at,last_active_at,last_event_sequence) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'running',?,?,?)")
                     .bind(admission.interaction_id).bind(&admission.start.principal).bind(&admission.start.api_key_id).bind(&admission.start.api_key_name)
@@ -1091,7 +1124,7 @@ impl ObservationStore {
                 };
                 let root_id = parent_root_id
                     .as_deref()
-                    .or(admission.generation_root_id)
+                    .or(generation_fallback)
                     .unwrap_or(admission.interaction_id);
                 sqlx::query("INSERT INTO interaction_observations (id,principal,api_key_id,api_key_name,project_id,project_name,generation_root_id,parent_interaction_id,root_id,root_run_id,first_route_id,first_model_display_name,status,started_at,last_active_at,last_event_sequence) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'running',$13,$14,$15) ON CONFLICT (id) DO NOTHING")
                     .bind(admission.interaction_id).bind(&admission.start.principal).bind(&admission.start.api_key_id).bind(&admission.start.api_key_name)
@@ -2761,10 +2794,10 @@ impl ObservationStore {
         // Old rows without this evidence cannot qualify for time-based grouping.
         match self {
             Self::Sqlite(pool, _) => Ok(sqlite_read!(pool, |conn| {
-                sqlx::query_as("SELECT r.interaction_id,r.id AS run_id,r.delivery_completed_at AS delivery_completed_at FROM inference_run_observations r JOIN interaction_observations i ON i.id=r.interaction_id WHERE r.generation_node_id=? AND i.principal=? LIMIT 1")
+                sqlx::query_as("SELECT i.project_id,r.interaction_id,r.id AS run_id,r.delivery_completed_at AS delivery_completed_at FROM inference_run_observations r JOIN interaction_observations i ON i.id=r.interaction_id WHERE r.generation_node_id=? AND i.principal=? LIMIT 1")
                     .bind(generation_node_id).bind(principal).fetch_optional(conn).await?
             })),
-            Self::Postgres(pool, _) => Ok(sqlx::query_as("SELECT r.interaction_id,r.id AS run_id,r.delivery_completed_at AS delivery_completed_at FROM inference_run_observations r JOIN interaction_observations i ON i.id=r.interaction_id WHERE r.generation_node_id=$1 AND i.principal=$2 LIMIT 1")
+            Self::Postgres(pool, _) => Ok(sqlx::query_as("SELECT i.project_id,r.interaction_id,r.id AS run_id,r.delivery_completed_at AS delivery_completed_at FROM inference_run_observations r JOIN interaction_observations i ON i.id=r.interaction_id WHERE r.generation_node_id=$1 AND i.principal=$2 LIMIT 1")
                 .bind(generation_node_id).bind(principal).fetch_optional(pool).await?),
         }
     }
@@ -5432,7 +5465,7 @@ mod tests {
         )
         .await?;
         let mut actual = store
-            .delivered_marker_sources("alice", "next-run", &markers, 9)
+            .delivered_marker_sources("alice", None, "next-run", &markers, 9)
             .await?;
         actual.sort();
         assert_eq!(
@@ -5445,7 +5478,7 @@ mod tests {
         // Self run must be excluded.
         assert!(
             store
-                .delivered_marker_sources("alice", "marker-root", &markers, 9)
+                .delivered_marker_sources("alice", None, "marker-root", &markers, 9)
                 .await?
                 .is_empty()
         );
@@ -5466,7 +5499,7 @@ mod tests {
                 .is_err()
         );
         let mut remaining = store
-            .delivered_marker_sources("alice", "next-run", &markers, 9)
+            .delivered_marker_sources("alice", None, "next-run", &markers, 9)
             .await?;
         remaining.sort();
         assert_eq!(
@@ -5479,13 +5512,13 @@ mod tests {
         // Expiry boundary & principal isolation.
         assert!(
             store
-                .delivered_marker_sources("alice", "next-run", &markers, 10)
+                .delivered_marker_sources("alice", None, "next-run", &markers, 10)
                 .await?
                 .is_empty()
         );
         assert_eq!(
             store
-                .delivered_marker_sources("bob", "next-run", &markers, 9)
+                .delivered_marker_sources("bob", None, "next-run", &markers, 9)
                 .await?,
             [(
                 markers[0].clone(),
@@ -5502,7 +5535,7 @@ mod tests {
         let tools: Vec<String> = (0..367).map(|index| format!("call-{index:03}")).collect();
         persist_tail(store, "pending-root", "alice", "first", &tools).await?;
         persist_tail(store, "pending-foreign", "bob", "foreign", &tools[..1]).await?;
-        let mut actual = store.pending_tool_sources("alice", &tools, 9).await?;
+        let mut actual = store.pending_tool_sources("alice", None, &tools, 9).await?;
         actual.sort();
         assert_eq!(
             actual,
@@ -5518,7 +5551,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        let mut remaining = store.pending_tool_sources("alice", &tools, 9).await?;
+        let mut remaining = store.pending_tool_sources("alice", None, &tools, 9).await?;
         remaining.sort();
         assert_eq!(
             remaining,
@@ -5529,25 +5562,25 @@ mod tests {
         );
         assert_eq!(
             store
-                .tail_sources_by_hashes("alice", "other-run", &["second".into()], 9)
+                .tail_sources_by_hashes("alice", None, "other-run", &["second".into()], 9)
                 .await?,
             [("pending-root".into(), "pending-root".into(), None)]
         );
         assert!(
             store
-                .pending_tool_sources("alice", &tools, 10)
+                .pending_tool_sources("alice", None, &tools, 10)
                 .await?
                 .is_empty()
         );
         persist_tail(store, "pending-root", "alice", "empty", &[]).await?;
         assert!(
             store
-                .pending_tool_sources("alice", &tools, 9)
+                .pending_tool_sources("alice", None, &tools, 9)
                 .await?
                 .is_empty()
         );
         assert_eq!(
-            store.pending_tool_sources("bob", &tools, 9).await?,
+            store.pending_tool_sources("bob", None, &tools, 9).await?,
             [(
                 tools[0].clone(),
                 "pending-foreign".into(),
@@ -5596,7 +5629,13 @@ mod tests {
         }
 
         let rows = store
-            .tail_sources_by_hashes("alice", "excluding-run", &["shared-tail-hash".into()], 100)
+            .tail_sources_by_hashes(
+                "alice",
+                None,
+                "excluding-run",
+                &["shared-tail-hash".into()],
+                100,
+            )
             .await?;
         assert_eq!(rows.len(), crate::history_tail::MAX_CANDIDATES + 1);
         assert_eq!(rows[0].0, format!("run-{:04}", total - 1));

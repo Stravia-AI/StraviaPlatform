@@ -1,9 +1,12 @@
 use std::{collections::HashMap, fmt};
 
+use stravia_runtime_contract::Principal;
+
 use super::{InteractionObservation, ObservationEvent, hydrate, query, store::ObservationStore};
 
 #[derive(Debug, Clone)]
 pub(crate) struct RecallChain {
+    pub principal: Principal,
     pub root_id: String,
     pub head_id: String,
     /// 代表链路的最近活动成员，也是链路列表的游标键。
@@ -21,6 +24,7 @@ pub(crate) struct RecallChainPage {
 }
 #[derive(Debug, Clone)]
 pub(crate) struct RecallMember {
+    pub principal: Principal,
     pub id: String,
     pub parent_id: Option<String>,
     pub parent_listed: bool,
@@ -46,18 +50,19 @@ pub(crate) struct RecallTool {
     pub results: Vec<ObservationEvent>,
 }
 
-/// 绑定单个 Principal 与保留期截止时间的只读回看作用域。
+/// 绑定单个项目 与保留期截止时间的只读回看作用域。
 #[derive(Clone, Copy)]
 pub(crate) struct RecallScope<'a> {
     store: &'a ObservationStore,
-    principal: &'a str,
+    project_id: &'a str,
     active_since: i64,
 }
 
-/// 已通过 Principal、链路根、保留期与成员资格校验的 Interaction 回看句柄。
+/// 已通过项目、链路根、保留期与成员资格校验的 Interaction 回看句柄。
 /// 所有事件与工具读取均挂在该句柄上，无法对未校验的裸 ID 发起读取。
 #[derive(Clone)]
 pub(crate) struct RecallInteraction<'a> {
+    principal: Principal,
     store: &'a ObservationStore,
     id: String,
     root_id: String,
@@ -81,6 +86,10 @@ impl fmt::Debug for RecallInteraction<'_> {
 }
 
 impl RecallInteraction<'_> {
+    pub(crate) fn principal(&self) -> &Principal {
+        &self.principal
+    }
+
     pub(crate) fn id(&self) -> &str {
         &self.id
     }
@@ -138,12 +147,12 @@ fn display_status(interaction: &str, status: &str) -> String {
 // 一次扫描该 Interaction 的 Run：2 表示有已提交输出，1 表示只有失败请求。
 pub(crate) fn eligible(alias: &str) -> String {
     format!(
-        "EXISTS (SELECT 1 FROM inference_run_observations root_run WHERE root_run.id={alias}.root_run_id AND root_run.ingress_protocol <> 'mcp') AND ({alias}.status IN ('running','waiting_client') OR COALESCE((SELECT MAX(CASE WHEN r.client_output_committed THEN 2 WHEN {} THEN 1 ELSE 0 END) FROM inference_run_observations r WHERE r.interaction_id={alias}.id),0)<>1)",
+        "{alias}.principal NOT IN ('','anonymous') AND EXISTS (SELECT 1 FROM inference_run_observations root_run WHERE root_run.id={alias}.root_run_id AND root_run.ingress_protocol <> 'mcp') AND ({alias}.status IN ('running','waiting_client') OR COALESCE((SELECT MAX(CASE WHEN r.client_output_committed THEN 2 WHEN {} THEN 1 ELSE 0 END) FROM inference_run_observations r WHERE r.interaction_id={alias}.id),0)<>1)",
         failed_run()
     )
 }
 
-// 所有授权列表与查询共享同一成员定义：`$1` 是 Principal，`$2` 是保留期截止时间。
+// 所有授权列表与查询共享同一成员定义：`$1` 是交互发生时的项目，`$2` 是保留期截止时间。
 // 清理删除截止时间及以前的记录，因此回看使用严格大于的边界。
 // 清理保留运行中的记录，回看则仍会过滤已过期的运行中记录。
 fn listed(alias: &str, root: Option<&str>) -> String {
@@ -151,7 +160,7 @@ fn listed(alias: &str, root: Option<&str>) -> String {
         .map(|root| format!(" AND {alias}.root_id={root}"))
         .unwrap_or_default();
     format!(
-        "{alias}.principal=$1 AND {alias}.last_active_at>$2{root} AND {}",
+        "{alias}.project_id=$1 AND {alias}.last_active_at>$2{root} AND {}",
         eligible(alias)
     )
 }
@@ -159,18 +168,16 @@ fn listed(alias: &str, root: Option<&str>) -> String {
 /// 链路总数仍随保留期内的成员数线性增长：逐个链路找到一个可列成员即计入。
 pub(super) fn chain_count_sql() -> String {
     format!(
-        "SELECT COUNT(*) FROM (SELECT DISTINCT root_id FROM interaction_observations WHERE principal=$1 AND last_active_at>$2) d WHERE EXISTS (SELECT 1 FROM interaction_observations m WHERE {})",
+        "SELECT COUNT(*) FROM (SELECT DISTINCT root_id FROM interaction_observations WHERE project_id=$1 AND last_active_at>$2) d WHERE EXISTS (SELECT 1 FROM interaction_observations m WHERE {})",
         listed("m", Some("d.root_id"))
     )
 }
 
-/// 每条链路由它最近活动的可列成员代表（同一时刻取 id 最小者）。代表行沿
-/// (principal, last_active_at DESC, id) 索引顺序扫描并在 LIMIT 处停止，首成员与成员数只为本页链路
-/// 计算，因此翻页耗时取决于页大小，不随保留期内的总量增长。游标是代表成员的 (last_active_at, id)；
-/// `<= COALESCE($3, ..)` 让索引直接定位到游标位置。
+/// 每条链路由项目内最近活动的可列成员代表（同一时刻取 id 最小者）。
+/// 首成员与成员数只为本页链路计算，游标是代表成员的 (last_active_at, id)。
 pub(super) fn chain_page_sql() -> String {
     format!(
-        "WITH page AS MATERIALIZED (SELECT i.id,i.root_id,i.last_active_at,i.status FROM interaction_observations i WHERE {} AND i.last_active_at<=COALESCE($3,9223372036854775807) AND ($3 IS NULL OR i.last_active_at<$3 OR (i.last_active_at=$3 AND i.id>$4)) AND NOT EXISTS (SELECT 1 FROM interaction_observations n WHERE {} AND (n.last_active_at>i.last_active_at OR (n.last_active_at=i.last_active_at AND n.id<i.id))) ORDER BY i.last_active_at DESC,i.id LIMIT $5), chains AS MATERIALIZED (SELECT page.*,(SELECT h.id FROM interaction_observations h WHERE {} ORDER BY h.started_at,h.id LIMIT 1) AS head_id,(SELECT COUNT(*) FROM interaction_observations c WHERE {}) AS interactions FROM page) SELECT chains.root_id,chains.head_id,chains.last_active_at,chains.interactions,{},h.first_model_display_name,chains.id FROM chains JOIN interaction_observations h ON h.id=chains.head_id ORDER BY chains.last_active_at DESC,chains.id",
+        "WITH page AS MATERIALIZED (SELECT i.id,i.root_id,i.last_active_at,i.status FROM interaction_observations i WHERE {} AND i.last_active_at<=COALESCE($3,9223372036854775807) AND ($3 IS NULL OR i.last_active_at<$3 OR (i.last_active_at=$3 AND i.id>$4)) AND NOT EXISTS (SELECT 1 FROM interaction_observations n WHERE {} AND (n.last_active_at>i.last_active_at OR (n.last_active_at=i.last_active_at AND n.id<i.id))) ORDER BY i.last_active_at DESC,i.id LIMIT $5), chains AS MATERIALIZED (SELECT page.*,(SELECT h.id FROM interaction_observations h WHERE {} ORDER BY h.started_at,h.id LIMIT 1) AS head_id,(SELECT COUNT(*) FROM interaction_observations c WHERE {}) AS interactions FROM page) SELECT chains.root_id,chains.head_id,chains.last_active_at,chains.interactions,{},h.first_model_display_name,chains.id,h.principal FROM chains JOIN interaction_observations h ON h.id=chains.head_id ORDER BY chains.last_active_at DESC,chains.id",
         listed("i", None),
         listed("n", Some("i.root_id")),
         listed("h", Some("page.root_id")),
@@ -188,25 +195,43 @@ pub(super) fn member_count_sql() -> String {
 
 pub(super) fn member_page_sql() -> String {
     format!(
-        "WITH page AS MATERIALIZED (SELECT i.id,i.parent_interaction_id,i.started_at,i.status,i.first_model_display_name FROM interaction_observations i WHERE {} AND ($4 IS NULL OR i.started_at>$4 OR (i.started_at=$4 AND i.id>$5)) ORDER BY i.started_at,i.id LIMIT $6) SELECT page.id,page.parent_interaction_id,p.id IS NOT NULL,page.started_at,{},page.first_model_display_name FROM page LEFT JOIN interaction_observations p ON p.id=page.parent_interaction_id AND {} ORDER BY page.started_at,page.id",
+        "WITH page AS MATERIALIZED (SELECT i.id,i.principal,i.parent_interaction_id,i.started_at,i.status,i.first_model_display_name FROM interaction_observations i WHERE {} AND ($4 IS NULL OR i.started_at>$4 OR (i.started_at=$4 AND i.id>$5)) ORDER BY i.started_at,i.id LIMIT $6) SELECT page.id,p.id,COALESCE(({}),false),page.started_at,{},page.first_model_display_name,page.principal FROM page LEFT JOIN interaction_observations p ON p.id=page.parent_interaction_id AND p.project_id=$1 ORDER BY page.started_at,page.id",
         listed("i", Some("$3")),
-        display_status("page.id", "page.status"),
-        listed("p", Some("$3"))
+        listed("p", Some("$3")),
+        display_status("page.id", "page.status")
     )
 }
 
 pub(super) fn interaction_sql() -> String {
     format!(
-        "SELECT i.id,i.root_id,i.parent_interaction_id,i.started_at,r.ingress_protocol FROM interaction_observations i JOIN inference_run_observations r ON r.id=i.root_run_id WHERE i.id=$4 AND {}",
+        "SELECT i.id,i.root_id,p.id,i.started_at,r.ingress_protocol,i.principal FROM interaction_observations i LEFT JOIN interaction_observations p ON p.id=i.parent_interaction_id AND p.project_id=$1 JOIN inference_run_observations r ON r.id=i.root_run_id WHERE i.id=$4 AND {}",
         listed("i", Some("$3"))
     )
 }
 
 /// 链路页的一行：根 id、首个成员、最近活动时间、成员数、展示状态、首个模型、最近活动的成员。
-type ChainRow = (String, String, i64, i64, String, Option<String>, String);
+type ChainRow = (
+    String,
+    String,
+    i64,
+    i64,
+    String,
+    Option<String>,
+    String,
+    String,
+);
 
 /// 成员页的一行：id、父 id、父是否在列、开始时间、展示状态、首个模型。
-type MemberRow = (String, Option<String>, bool, i64, String, Option<String>);
+type MemberRow = (
+    String,
+    Option<String>,
+    bool,
+    i64,
+    String,
+    Option<String>,
+    String,
+);
+type InteractionRow = (String, String, Option<String>, i64, String, String);
 
 macro_rules! fetch_all {
     ($store:expr, $sql:expr, $($bind:expr),* $(,)?) => {{
@@ -226,7 +251,7 @@ macro_rules! fetch_optional {
 }
 
 pub(super) fn build_previews_query<'a, DB>(
-    principal: &'a str,
+    project_id: &'a str,
     active_since: i64,
     chunk: &'a [String],
 ) -> sqlx::QueryBuilder<DB>
@@ -244,9 +269,9 @@ where
             .push_unseparated(" AS TEXT))");
     }
     ids.push_unseparated(
-        "), eligible_ids AS MATERIALIZED (SELECT DISTINCT i.id FROM requested req CROSS JOIN interaction_observations i WHERE i.id=req.id AND i.principal=",
+        "), eligible_ids AS MATERIALIZED (SELECT DISTINCT i.id FROM requested req CROSS JOIN interaction_observations i WHERE i.id=req.id AND i.project_id=",
     );
-    sql.push_bind(principal)
+    sql.push_bind(project_id)
         .push(" AND i.last_active_at>")
         .push_bind(active_since)
         .push(" AND (")
@@ -256,11 +281,11 @@ where
 }
 
 impl InteractionObservation {
-    /// 打开绑定单个 Principal 与保留期截止时间的只读回看作用域。
-    pub(crate) fn recall<'a>(&'a self, principal: &'a str, active_since: i64) -> RecallScope<'a> {
+    /// 打开绑定单个项目 与保留期截止时间的只读回看作用域。
+    pub(crate) fn recall<'a>(&'a self, project_id: &'a str, active_since: i64) -> RecallScope<'a> {
         RecallScope {
             store: &self.inner.store,
-            principal,
+            project_id,
             active_since,
         }
     }
@@ -275,14 +300,14 @@ impl<'a> RecallScope<'a> {
         let store = self.store;
         let count_sql = chain_count_sql();
         let counts: Option<(i64,)> =
-            fetch_optional!(store, count_sql, self.principal, self.active_since);
+            fetch_optional!(store, count_sql, self.project_id, self.active_since);
         let (total,) =
             counts.ok_or_else(|| anyhow::anyhow!("recall chain count returned no row"))?;
         let sql = chain_page_sql();
         let rows: Vec<ChainRow> = fetch_all!(
             store,
             sql,
-            self.principal,
+            self.project_id,
             self.active_since,
             after.map(|a| a.0),
             after.map(|a| a.1.as_str()),
@@ -293,8 +318,18 @@ impl<'a> RecallScope<'a> {
             .into_iter()
             .take(limit)
             .map(
-                |(root_id, head_id, last_active_at, interactions, status, model, latest_id)| {
+                |(
+                    root_id,
+                    head_id,
+                    last_active_at,
+                    interactions,
+                    status,
+                    model,
+                    latest_id,
+                    principal,
+                )| {
                     RecallChain {
+                        principal: Principal::new(principal),
                         root_id,
                         head_id,
                         latest_id,
@@ -322,7 +357,7 @@ impl<'a> RecallScope<'a> {
         let store = self.store;
         let sql = member_count_sql();
         let counts: Option<(i64, Option<i64>)> =
-            fetch_optional!(store, sql, self.principal, self.active_since, root_id);
+            fetch_optional!(store, sql, self.project_id, self.active_since, root_id);
         let (total, started_at) =
             counts.ok_or_else(|| anyhow::anyhow!("recall member count returned no row"))?;
         let Some(started_at) = started_at else {
@@ -332,7 +367,7 @@ impl<'a> RecallScope<'a> {
         let rows: Vec<MemberRow> = fetch_all!(
             store,
             sql,
-            self.principal,
+            self.project_id,
             self.active_since,
             root_id,
             after.map(|a| a.0),
@@ -344,13 +379,16 @@ impl<'a> RecallScope<'a> {
             .into_iter()
             .take(limit)
             .map(
-                |(id, parent_id, parent_listed, started_at, status, model)| RecallMember {
-                    id,
-                    parent_id,
-                    parent_listed,
-                    started_at,
-                    status,
-                    model,
+                |(id, parent_id, parent_listed, started_at, status, model, principal)| {
+                    RecallMember {
+                        principal: Principal::new(principal),
+                        id,
+                        parent_id,
+                        parent_listed,
+                        started_at,
+                        status,
+                        model,
+                    }
                 },
             )
             .collect();
@@ -369,15 +407,15 @@ impl<'a> RecallScope<'a> {
     ) -> anyhow::Result<Option<RecallInteraction<'a>>> {
         let store = self.store;
         let sql = interaction_sql();
-        let row: Option<(String, String, Option<String>, i64, String)> = fetch_optional!(
+        let row: Option<InteractionRow> = fetch_optional!(
             store,
             sql,
-            self.principal,
+            self.project_id,
             self.active_since,
             root_id,
             interaction_id
         );
-        let Some((id, root_id, parent_id, started_at, protocol)) = row else {
+        let Some((id, root_id, parent_id, started_at, protocol, principal)) = row else {
             return Ok(None);
         };
         let sql = "SELECT id,model_display_name,started_at FROM inference_run_observations WHERE interaction_id=$1".to_string();
@@ -387,6 +425,7 @@ impl<'a> RecallScope<'a> {
             .map(|(id, model, started_at)| (id, RecallRun { model, started_at }))
             .collect();
         Ok(Some(RecallInteraction {
+            principal: Principal::new(principal),
             store,
             id,
             root_id,
@@ -407,7 +446,7 @@ impl<'a> RecallScope<'a> {
             let mut events = match store {
                 ObservationStore::Sqlite(pool, _) => {
                     let mut sql = build_previews_query::<sqlx::Sqlite>(
-                        self.principal,
+                        self.project_id,
                         self.active_since,
                         chunk,
                     );
@@ -415,7 +454,7 @@ impl<'a> RecallScope<'a> {
                 }
                 ObservationStore::Postgres(pool, _) => {
                     let mut sql = build_previews_query::<sqlx::Postgres>(
-                        self.principal,
+                        self.project_id,
                         self.active_since,
                         chunk,
                     );

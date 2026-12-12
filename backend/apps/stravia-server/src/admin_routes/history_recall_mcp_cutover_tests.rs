@@ -172,6 +172,7 @@ async fn seed_history_interaction(
     run_id: &str,
     api_key_id: &str,
     api_key_name: &str,
+    project_id: &str,
 ) -> anyhow::Result<()> {
     let ro_pool = gw.sqlite_pool().expect("sqlite pool");
     let (_, _, db_file): (i64, String, String) = sqlx::query_as("PRAGMA database_list")
@@ -184,14 +185,15 @@ async fn seed_history_interaction(
     let now = chrono::Utc::now().timestamp_millis();
     sqlx::query(
         "INSERT INTO interaction_observations \
-         (id, principal, api_key_id, api_key_name, root_id, root_run_id, first_route_id, \
+         (id, principal, api_key_id, api_key_name, project_id, root_id, root_run_id, first_route_id, \
           status, started_at, last_active_at) \
-         VALUES (?, ?, ?, ?, ?, ?, 'demo-route', 'completed', ?, ?)",
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'demo-route', 'completed', ?, ?)",
     )
     .bind(interaction_id)
     .bind(api_key_id)
     .bind(api_key_id)
     .bind(api_key_name)
+    .bind(project_id)
     .bind(interaction_id)
     .bind(run_id)
     .bind(now)
@@ -217,161 +219,42 @@ async fn seed_history_interaction(
 }
 
 #[tokio::test]
-async fn history_recall_global_default_and_project_override_http_api() -> anyhow::Result<()> {
+async fn retired_history_settings_are_unavailable() -> anyhow::Result<()> {
     let (_dir, gw, app, token) = full_http_app_fixture(None).await?;
+    let project = history_project(&gw, "Legacy").await?;
+    let project_path = format!("/api/v1/projects/{project}/features/history-recall");
+    for (method, path, body) in [
+        (Method::GET, "/api/v1/history-recall/config", None),
+        (
+            Method::PUT,
+            "/api/v1/history-recall/config",
+            Some(json!({ "enabled": true })),
+        ),
+        (
+            Method::PUT,
+            project_path.as_str(),
+            Some(json!({ "mode": "override", "config": { "enabled": true } })),
+        ),
+    ] {
+        let (status, body) = send_admin_json(&app, &token, method, path, body).await?;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {body}");
+    }
 
-    // 1. Global History Recall defaults to disabled (false).
-    let (status, body) = send_admin_json(
-        &app,
-        &token,
-        Method::GET,
-        "/api/v1/history-recall/config",
-        None,
-    )
-    .await?;
-    assert_eq!(status, StatusCode::OK, "body={body}");
-    assert_eq!(body["data"]["enabled"], json!(false));
-
-    // 2. Direct settings access to history_recall_enabled is rejected as managed.
-    let (status, _) = send_admin_json(
-        &app,
-        &token,
-        Method::GET,
-        "/api/v1/settings/history_recall_enabled",
-        None,
-    )
-    .await?;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    let (status, _) = send_admin_json(
-        &app,
-        &token,
-        Method::PUT,
-        "/api/v1/settings/history_recall_enabled",
-        Some(json!({ "value": "true" })),
-    )
-    .await?;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-
-    // 3. Create two projects: one inheriting global, one overriding ON.
-    let proj_a = gw
-        .admin()
-        .create_project(CreateProject {
-            name: "Project A".into(),
-            description: String::new(),
-            is_enabled: Some(true),
-            expires_at: None,
-            rpm_limit: None,
-            spend_limit: None,
-            allow_all_models: Some(true),
-            model_ids: Vec::new(),
-        })
+    // The generic settings API must not expose or revive a retired setting.
+    for (method, payload) in [
+        (Method::GET, None),
+        (Method::PUT, Some(json!({ "value": "true" }))),
+    ] {
+        let (status, _) = send_admin_json(
+            &app,
+            &token,
+            method,
+            "/api/v1/settings/history_recall_enabled",
+            payload,
+        )
         .await?;
-    let proj_b = gw
-        .admin()
-        .create_project(CreateProject {
-            name: "Project B".into(),
-            description: String::new(),
-            is_enabled: Some(true),
-            expires_at: None,
-            rpm_limit: None,
-            spend_limit: None,
-            allow_all_models: Some(true),
-            model_ids: Vec::new(),
-        })
-        .await?;
-
-    let (status, body) = send_admin_json(
-        &app,
-        &token,
-        Method::GET,
-        &format!("/api/v1/projects/{}/effective-config", proj_a.id),
-        None,
-    )
-    .await?;
-    assert_eq!(status, StatusCode::OK, "body={body}");
-    assert_eq!(body["data"]["history_recall"]["mode"], json!("inherit"));
-    assert_eq!(
-        body["data"]["history_recall"]["effective"]["enabled"],
-        json!(false)
-    );
-
-    // Override Project A to ON while global is OFF.
-    let (status, body) = send_admin_json(
-        &app,
-        &token,
-        Method::PUT,
-        &format!("/api/v1/projects/{}/features/history-recall", proj_a.id),
-        Some(json!({
-            "mode": "override",
-            "config": { "enabled": true }
-        })),
-    )
-    .await?;
-    assert_eq!(status, StatusCode::OK, "body={body}");
-    assert_eq!(body["data"]["history_recall"]["mode"], json!("override"));
-    assert_eq!(
-        body["data"]["history_recall"]["effective"]["enabled"],
-        json!(true)
-    );
-
-    // Toggle global ON -> Project B (inherit) becomes true; override Project B to OFF -> false.
-    let (status, body) = send_admin_json(
-        &app,
-        &token,
-        Method::PUT,
-        "/api/v1/history-recall/config",
-        Some(json!({ "enabled": true })),
-    )
-    .await?;
-    assert_eq!(status, StatusCode::OK, "body={body}");
-    assert_eq!(body["data"]["enabled"], json!(true));
-
-    let (status, body) = send_admin_json(
-        &app,
-        &token,
-        Method::GET,
-        &format!("/api/v1/projects/{}/effective-config", proj_b.id),
-        None,
-    )
-    .await?;
-    assert_eq!(status, StatusCode::OK, "body={body}");
-    assert_eq!(
-        body["data"]["history_recall"]["effective"]["enabled"],
-        json!(true)
-    );
-
-    let (status, body) = send_admin_json(
-        &app,
-        &token,
-        Method::PUT,
-        &format!("/api/v1/projects/{}/features/history-recall", proj_b.id),
-        Some(json!({
-            "mode": "override",
-            "config": { "enabled": false }
-        })),
-    )
-    .await?;
-    assert_eq!(status, StatusCode::OK, "body={body}");
-    assert_eq!(
-        body["data"]["history_recall"]["effective"]["enabled"],
-        json!(false)
-    );
-
-    // Reset Project A back to inherit -> follows global (true).
-    let (status, body) = send_admin_json(
-        &app,
-        &token,
-        Method::PUT,
-        &format!("/api/v1/projects/{}/features/history-recall", proj_a.id),
-        Some(json!({ "mode": "inherit" })),
-    )
-    .await?;
-    assert_eq!(status, StatusCode::OK, "body={body}");
-    assert_eq!(body["data"]["history_recall"]["mode"], json!("inherit"));
-    assert_eq!(
-        body["data"]["history_recall"]["effective"]["enabled"],
-        json!(true)
-    );
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
     Ok(())
 }
 
@@ -397,6 +280,7 @@ async fn api_key_http_contract_omits_legacy_fields_and_allows_mcp_by_default() -
     assert!(!key_obj.contains_key("mcp_access_enabled"));
     assert!(!key_obj.contains_key("transparent_injections"));
     assert_eq!(key_obj["transparent_injection_enabled"], json!(false));
+    assert_eq!(key_obj["history_recall_enabled"], false);
 
     let key_id = key_obj["id"].as_str().unwrap().to_owned();
     let api_token = key_obj["key"].as_str().unwrap().to_owned();
@@ -496,214 +380,207 @@ async fn api_key_http_contract_omits_legacy_fields_and_allows_mcp_by_default() -
     Ok(())
 }
 
+async fn history_project(gw: &Gateway, name: &str) -> anyhow::Result<String> {
+    let project = gw
+        .admin()
+        .create_project(CreateProject {
+            name: name.into(),
+            description: String::new(),
+            is_enabled: Some(true),
+            expires_at: None,
+            rpm_limit: None,
+            spend_limit: None,
+            allow_all_models: Some(true),
+            model_ids: Vec::new(),
+        })
+        .await?;
+    Ok(project.id)
+}
+
+async fn mcp_read(
+    app: &axum::Router,
+    key: &str,
+    sid: Option<&str>,
+    path: &str,
+) -> anyhow::Result<Value> {
+    let (status, _, mut body) = send_mcp_rpc(
+        app,
+        key,
+        sid,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "StraviaRead", "arguments": { "path": path } }
+        }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{path}: {body}");
+    Ok(body["result"].take())
+}
+
 #[tokio::test]
-async fn history_recall_project_toggle_and_principal_isolation_in_mcp() -> anyhow::Result<()> {
+async fn mcp_history_follows_key_permission_and_interaction_project() -> anyhow::Result<()> {
     let (_dir, gw, app, token) = full_http_app_fixture(None).await?;
-
-    // Global History Recall stays OFF.
-    let proj_on = gw
-        .admin()
-        .create_project(CreateProject {
-            name: "History ON".into(),
-            description: String::new(),
-            is_enabled: Some(true),
-            expires_at: None,
-            rpm_limit: None,
-            spend_limit: None,
-            allow_all_models: Some(true),
-            model_ids: Vec::new(),
-        })
+    let a = history_project(&gw, "Project A").await?;
+    let b = history_project(&gw, "Project B").await?;
+    gw.storage
+        .settings()
+        .set("history_recall_enabled", "true")
         .await?;
-    let proj_off = gw
-        .admin()
-        .create_project(CreateProject {
-            name: "History OFF".into(),
-            description: String::new(),
-            is_enabled: Some(true),
-            expires_at: None,
-            rpm_limit: None,
-            spend_limit: None,
-            allow_all_models: Some(true),
-            model_ids: Vec::new(),
-        })
+    gw.storage
+        .projects()
+        .expect("project store")
+        .update_feature_overrides(
+            &a,
+            json!({ "history_recall": { "mode": "override", "config": { "enabled": true } } }),
+        )
         .await?;
 
-    let (status, _) = send_admin_json(
+    let (status, reader) = send_admin_json(
+        &app,
+        &token,
+        Method::POST,
+        "/api/v1/api-keys",
+        Some(json!({
+            "name": "reader",
+            "project_id": a,
+            "history_recall_enabled": true,
+            "transparent_injection_enabled": false
+        })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{reader}");
+    assert_eq!(reader["data"]["history_recall_enabled"], true);
+    let reader_id = reader["data"]["id"].as_str().unwrap();
+    let reader_key = reader["data"]["key"].as_str().unwrap();
+    let key_path = format!("/api/v1/api-keys/{reader_id}");
+    seed_history_interaction(&gw, "int-a1", "run-a1", reader_id, "reader", &a).await?;
+
+    let seed_key = async |project: &str, name: &str, interaction: &str, run: &str| {
+        let (status, key) = send_admin_json(
+            &app,
+            &token,
+            Method::POST,
+            "/api/v1/api-keys",
+            Some(json!({
+                "name": name,
+                "project_id": project,
+                "transparent_injection_enabled": true
+            })),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{key}");
+        assert_eq!(key["data"]["history_recall_enabled"], false);
+        let id = key["data"]["id"].as_str().unwrap();
+        seed_history_interaction(&gw, interaction, run, id, name, project).await?;
+        Ok::<_, anyhow::Error>(key)
+    };
+    let sibling = seed_key(&a, "sibling", "int-a2", "run-a2").await?;
+    seed_key(&b, "other", "int-b1", "run-b1").await?;
+    let sibling_key = sibling["data"]["key"].as_str().unwrap();
+    let reader_sid = init_mcp_session(&app, reader_key).await?;
+    let sibling_sid = init_mcp_session(&app, sibling_key).await?;
+    let sid = reader_sid.as_deref();
+    for (key, session, enabled) in [
+        (reader_key, sid, true),
+        (sibling_key, sibling_sid.as_deref(), false),
+    ] {
+        let (status, _, list) = send_mcp_rpc(
+            &app,
+            key,
+            session,
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        let read = list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "StraviaRead")
+            .unwrap();
+        let description = read["description"].as_str().unwrap();
+        assert_eq!(description.contains("History Recall:"), enabled);
+    }
+
+    let root = "stravia://history/";
+    for path in [root, "stravia://history/int-a2/"] {
+        let denied = mcp_read(&app, sibling_key, sibling_sid.as_deref(), path).await?;
+        assert_eq!(denied["isError"], true, "{denied}");
+    }
+
+    // Updating within the same project preserves access even without transparent injection.
+    let (status, updated) = send_admin_json(
         &app,
         &token,
         Method::PUT,
-        &format!("/api/v1/projects/{}/features/history-recall", proj_on.id),
-        Some(json!({ "mode": "override", "config": { "enabled": true } })),
+        &key_path,
+        Some(json!({ "project_id": a, "name": "renamed" })),
     )
     .await?;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["data"]["history_recall_enabled"], true);
+    let listing = mcp_read(&app, reader_key, sid, root).await?;
+    assert_eq!(listing["isError"], false, "{listing}");
+    let text = listing["structuredContent"]["content"].as_str().unwrap();
+    assert!(text.contains("int-a1") && text.contains("int-a2"), "{text}");
+    assert!(!text.contains("int-b1"), "{text}");
+    let shared = mcp_read(&app, reader_key, sid, "stravia://history/int-a2/").await?;
+    assert_eq!(shared["isError"], false, "{shared}");
+    let foreign = mcp_read(&app, reader_key, sid, "stravia://history/int-b1/").await?;
+    assert_eq!(foreign["isError"], true, "{foreign}");
 
-    // Two keys in Project ON (to verify strict Principal isolation), one key in Project OFF.
-    let key_a1 = gw
-        .admin()
-        .create_api_key(CreateApiKey {
-            project_id: Some(proj_on.id.clone()),
-            key: None,
-            name: "key-a1".into(),
-            rpm_limit: None,
-            spend_limit: None,
-            expires_at: None,
-            transparent_injection_enabled: false,
-        })
-        .await?;
-    let key_a2 = gw
-        .admin()
-        .create_api_key(CreateApiKey {
-            project_id: Some(proj_on.id.clone()),
-            key: None,
-            name: "key-a2".into(),
-            rpm_limit: None,
-            spend_limit: None,
-            expires_at: None,
-            transparent_injection_enabled: false,
-        })
-        .await?;
-    let key_b1 = gw
-        .admin()
-        .create_api_key(CreateApiKey {
-            project_id: Some(proj_off.id.clone()),
-            key: None,
-            name: "key-b1".into(),
-            rpm_limit: None,
-            spend_limit: None,
-            expires_at: None,
-            transparent_injection_enabled: true,
-        })
-        .await?;
-
-    seed_history_interaction(&gw, "int-a1", "run-a1", &key_a1.id, "key-a1").await?;
-    seed_history_interaction(&gw, "int-a2", "run-a2", &key_a2.id, "key-a2").await?;
-    seed_history_interaction(&gw, "int-b1", "run-b1", &key_b1.id, "key-b1").await?;
-
-    // 1. /mcp tools/list reflects project history_recall state in StraviaRead description.
-    let sid_a1 = init_mcp_session(&app, &key_a1.token).await?;
-    let (_, _, list_a1) = send_mcp_rpc(
+    // A move revokes even an explicit simultaneous grant in an existing MCP session.
+    let (status, moved) = send_admin_json(
         &app,
-        &key_a1.token,
-        sid_a1.as_deref(),
-        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }),
+        &token,
+        Method::PUT,
+        &key_path,
+        Some(json!({ "project_id": b, "history_recall_enabled": true })),
     )
     .await?;
-    let desc_a1 = list_a1["result"]["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|t| t["name"] == "StraviaRead")
-        .unwrap()["description"]
-        .as_str()
-        .unwrap();
+    assert_eq!(status, StatusCode::OK, "{moved}");
+    assert_eq!(moved["data"]["project_id"], b);
+    assert_eq!(moved["data"]["history_recall_enabled"], false);
+    let denied = mcp_read(&app, reader_key, sid, root).await?;
+    assert_eq!(denied["isError"], true, "{denied}");
+
+    let (status, granted) = send_admin_json(
+        &app,
+        &token,
+        Method::PUT,
+        &key_path,
+        Some(json!({ "history_recall_enabled": true })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{granted}");
+    let listing = mcp_read(&app, reader_key, sid, root).await?;
+    assert_eq!(listing["isError"], false, "{listing}");
+    let text = listing["structuredContent"]["content"].as_str().unwrap();
+    assert!(text.contains("int-b1"), "{text}");
     assert!(
-        desc_a1.contains("History Recall:"),
-        "Project ON must advertise History Recall in StraviaRead MCP description"
+        !text.contains("int-a1") && !text.contains("int-a2"),
+        "{text}"
     );
+    let old = mcp_read(&app, reader_key, sid, "stravia://history/int-a1/").await?;
+    assert_eq!(old["isError"], true, "{old}");
 
-    let sid_b1 = init_mcp_session(&app, &key_b1.token).await?;
-    let (_, _, list_b1) = send_mcp_rpc(
+    // The original project still owns the interaction after its author moves away.
+    let sibling_id = sibling["data"]["id"].as_str().unwrap();
+    let (status, granted) = send_admin_json(
         &app,
-        &key_b1.token,
-        sid_b1.as_deref(),
-        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }),
+        &token,
+        Method::PUT,
+        &format!("/api/v1/api-keys/{sibling_id}"),
+        Some(json!({ "history_recall_enabled": true })),
     )
     .await?;
-    let desc_b1 = list_b1["result"]["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|t| t["name"] == "StraviaRead")
-        .unwrap()["description"]
-        .as_str()
-        .unwrap();
-    assert!(
-        !desc_b1.contains("History Recall:"),
-        "Project OFF must NOT advertise History Recall in StraviaRead MCP description"
-    );
-
-    // 2. /mcp tools/call on stravia://history/ succeeds for key_a1 (even with transparent_injection_enabled=false)
-    //    and strictly isolates key_a1 from key_a2 in the SAME project!
-    let (status, _, call_a1) = send_mcp_rpc(
-        &app,
-        &key_a1.token,
-        sid_a1.as_deref(),
-        json!({
-            "jsonrpc": "2.0",
-            "id": 3,
-            "method": "tools/call",
-            "params": {
-                "name": "StraviaRead",
-                "arguments": { "path": "stravia://history/" }
-            }
-        }),
-    )
-    .await?;
-    assert_eq!(status, StatusCode::OK, "call_a1={call_a1}");
-    assert_eq!(
-        call_a1["result"]["isError"],
-        json!(false),
-        "call_a1={call_a1}"
-    );
-    let text_a1 = call_a1["result"]["structuredContent"]["content"]
-        .as_str()
-        .unwrap_or("");
-    assert!(
-        text_a1.contains("int-a1"),
-        "key_a1 should see its own history: {text_a1}"
-    );
-    assert!(
-        !text_a1.contains("int-a2"),
-        "key_a1 must NOT see key_a2's history in same project: {text_a1}"
-    );
-
-    let sid_a2 = init_mcp_session(&app, &key_a2.token).await?;
-    let (status, _, call_a2) = send_mcp_rpc(
-        &app,
-        &key_a2.token,
-        sid_a2.as_deref(),
-        json!({
-            "jsonrpc": "2.0",
-            "id": 3,
-            "method": "tools/call",
-            "params": {
-                "name": "StraviaRead",
-                "arguments": { "path": "stravia://history/" }
-            }
-        }),
-    )
-    .await?;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(call_a2["result"]["isError"], json!(false));
-    let text_a2 = call_a2["result"]["structuredContent"]["content"]
-        .as_str()
-        .unwrap_or("");
-    assert!(text_a2.contains("int-a2"));
-    assert!(!text_a2.contains("int-a1"));
-
-    // 3. /mcp tools/call on stravia://history/ is REJECTED for key_b1 (Project OFF).
-    let (status, _, call_b1) = send_mcp_rpc(
-        &app,
-        &key_b1.token,
-        sid_b1.as_deref(),
-        json!({
-            "jsonrpc": "2.0",
-            "id": 3,
-            "method": "tools/call",
-            "params": {
-                "name": "StraviaRead",
-                "arguments": { "path": "stravia://history/" }
-            }
-        }),
-    )
-    .await?;
-    assert_eq!(status, StatusCode::OK, "call_b1={call_b1}");
-    assert_eq!(
-        call_b1["result"]["isError"],
-        json!(true),
-        "Project OFF must reject stravia://history/ via MCP: {call_b1}"
-    );
+    assert_eq!(status, StatusCode::OK, "{granted}");
+    let retained = mcp_read(&app, sibling_key, sibling_sid.as_deref(), root).await?;
+    assert_eq!(retained["isError"], false, "{retained}");
+    let text = retained["structuredContent"]["content"].as_str().unwrap();
+    assert!(text.contains("int-a1"), "{text}");
     Ok(())
 }
 
@@ -807,6 +684,7 @@ async fn mcp_catalog_provider_receives_project_id_and_reflects_project_capabilit
             spend_limit: None,
             expires_at: None,
             transparent_injection_enabled: false,
+            history_recall_enabled: false,
         })
         .await?;
 

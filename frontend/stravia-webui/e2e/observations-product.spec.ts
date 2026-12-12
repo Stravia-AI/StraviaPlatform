@@ -156,7 +156,12 @@ test('real Chromium selects, switches and closes native HTTP observation scopes'
       display_name: 'Browser synthetic',
       targets: [{ backend_kind: 'provider', provider_id: service.id, model: 'synthetic' }],
     })
-    const clientKey = await api('/api-keys', 'POST', { name: 'isolated inference key', model_ids: [model.id] })
+    const project = await api('/projects', 'POST', {
+      name: 'Browser inference',
+      allow_all_models: false,
+      model_ids: [model.id],
+    })
+    const clientKey = await api('/api-keys', 'POST', { name: 'isolated inference key', project_id: project.id })
     const expected = ['Selected A 中文 e\u0301 👩🏽‍💻', 'Selected B safe **Markdown**']
     const interactions: Array<{ id: string; text: string }> = []
     for (const text of expected) {
@@ -209,7 +214,7 @@ test('real Chromium selects, switches and closes native HTTP observation scopes'
     await page.setViewportSize({ width: 1280, height: 800 })
     // Two genuine rejected client requests create separate persisted diagnostic records.
     // No provider is needed: unknown routes are real zero-output failures, not injected observations.
-    const key = await api('/api-keys', 'POST', { name: 'isolated browser observation key', model_ids: [] })
+    const key = await api('/api-keys', 'POST', { name: 'isolated browser observation key' })
     for (const model of ['browser-rejected-a', 'browser-rejected-b']) {
       const response = await context.request.post(`${ready.origin}/v1/responses`, {
         headers: { Authorization: `Bearer ${key.key}` },

@@ -20,6 +20,8 @@ pub(super) struct CreateApiKeyRequest {
     pub expires_at: Option<String>,
     #[serde(default)]
     pub transparent_injection_enabled: bool,
+    #[serde(default)]
+    pub history_recall_enabled: bool,
 }
 
 impl From<CreateApiKeyRequest> for CreateApiKey {
@@ -32,6 +34,7 @@ impl From<CreateApiKeyRequest> for CreateApiKey {
             spend_limit: req.spend_limit,
             expires_at: req.expires_at,
             transparent_injection_enabled: req.transparent_injection_enabled,
+            history_recall_enabled: req.history_recall_enabled,
         }
     }
 }
@@ -57,6 +60,7 @@ pub(super) struct UpdateApiKeyRequest {
     pub spend_limit: Option<Option<String>>,
     pub is_enabled: Option<bool>,
     pub transparent_injection_enabled: Option<bool>,
+    pub history_recall_enabled: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub expires_at: Option<Option<String>>,
 }
@@ -71,6 +75,7 @@ impl From<UpdateApiKeyRequest> for UpdateApiKey {
             spend_limit: req.spend_limit,
             is_enabled: req.is_enabled,
             transparent_injection_enabled: req.transparent_injection_enabled,
+            history_recall_enabled: req.history_recall_enabled,
             expires_at: req.expires_at,
         }
     }

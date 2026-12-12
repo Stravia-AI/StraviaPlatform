@@ -20,6 +20,8 @@ from urllib.request import Request, urlopen
 import pytest
 
 from tests.common.helpers import (
+    create_scoped_project,
+    WebSession,
     download_observation_bundle,
     encode_storage_json,
     observation_bundle_events,
@@ -38,6 +40,41 @@ from tests.common.helpers import (
 from tests.common.observation_contents import (
     assert_summary_has_only_refs, attempt_finishes, input_text, output_text,
 )
+
+
+def _restart_observation_server(admin_env: dict[str, Any], stravia_binary: Path) -> None:
+    stop_stravia_server(admin_env["process"], admin_env["logs"])
+    port = urlparse(admin_env["admin"]).port
+    proc, logs = start_stravia_server(
+        stravia_binary=stravia_binary,
+        args=[
+            "--host", "127.0.0.1", "--port", str(port),
+            "--data-dir", str(admin_env["data_dir"]),
+            "--proxy-cors-origin", admin_env["proxy_cors_origin"],
+        ],
+    )
+    admin_env.update({"process": proc, "logs": logs})
+    wait_until_ready(f"{admin_env['admin']}/api/v1/auth/state")
+    session = WebSession(admin_env["admin"])
+    status, body = session.request(
+        "POST", "/api/v1/auth/login",
+        {"username": admin_env["username"], "password": admin_env["password"]},
+    )
+    assert status == 200, body
+    admin_env["auth"] = session.auth_headers()
+
+
+def _create_peer_key(env: dict[str, Any], first_key: str, name: str) -> str:
+    # Same Project, different Principal: Project isolation must not mask this boundary.
+    url = f"{env['admin']}/api/v1/api-keys"
+    status, keys = http_request("GET", url, headers=env["auth"])
+    assert status == 200, keys
+    project_id = next(key["project_id"] for key in keys["data"] if key["key"] == first_key)
+    status, body = http_request(
+        "POST", url, payload={"name": name, "project_id": project_id}, headers=env["auth"],
+    )
+    assert status == 200, body
+    return str(body["data"]["key"])
 
 
 def _create_route(
@@ -98,15 +135,7 @@ def _create_route(
     )
     assert status == 200, body
     route_id = body["data"]["id"]
-    # The Project shares the fixture host/database lifetime, not the default Project.
-    status, body = http_request(
-        "POST",
-        f"{env['admin']}/api/v1/projects",
-        payload={"name": f"{name}-project", "allow_all_models": False, "model_ids": [route_id]},
-        headers=env["auth"],
-    )
-    assert status == 200, body
-    project_id = body["data"]["id"]
+    project_id = create_scoped_project(env["admin"], env["auth"], [route_id])
     status, body = http_request(
         "POST",
         f"{env['admin']}/api/v1/api-keys",
@@ -1488,22 +1517,7 @@ def test_parentless_root_retry_respects_exact_principal_and_concurrency_boundari
     route_id, first_key = _create_route(
         admin_env, "observation-root-retry", retry_budget=0
     )
-    status, keys = http_request(
-        "GET",
-        f"{admin_env['admin']}/api/v1/api-keys",
-        headers=admin_env["auth"],
-    )
-    assert status == 200, keys
-    project_id = next(key["project_id"] for key in keys["data"] if key["key"] == first_key)
-    # Same Project, different Principal: Project isolation must not mask this boundary.
-    status, second_principal = http_request(
-        "POST",
-        f"{admin_env['admin']}/api/v1/api-keys",
-        payload={"name": "observation-root-retry-second-key", "project_id": project_id},
-        headers=admin_env["auth"],
-    )
-    assert status == 200, second_principal
-    second_key = str(second_principal["data"]["key"])
+    second_key = _create_peer_key(admin_env, first_key, "observation-root-retry-second-key")
 
     exact_messages = [
         {"role": "user", "content": "observation-root-retry exact-boundary"}

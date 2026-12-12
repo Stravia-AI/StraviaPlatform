@@ -1,6 +1,6 @@
 # 历史回看
 
-History Recall 让平台对话中的模型只读浏览、读取和检索当前 API Key 的既往对话。它使用 Interaction Observation，不读取 Generation Chain，不构造 Session，也不尝试从其他来源补全缺失观测。
+History Recall 让获授权的 API Key 通过模型推理或内置 MCP 只读浏览、读取和检索所在项目的对话，包括其他 Key 的对话。它使用 Interaction Observation，不读取 Generation Chain，不构造 Session，也不尝试从其他来源补全缺失观测。
 取舍见 [ADR-0096](../adr/0096-recall-interaction-chains-through-read-paths.md)。
 
 ## 来源与范围
@@ -17,7 +17,7 @@ History Recall 让平台对话中的模型只读浏览、读取和检索当前 A
 
 | 路径 | 内容 |
 | --- | --- |
-| `stravia://history/` | 当前 Principal 的链路，最近活动在前。 |
+| `stravia://history/` | 当前项目的链路，最近活动在前。 |
 | `stravia://history/<root-id>/` | 链路内可见 Interaction，按开始时间正序。 |
 | `stravia://history/<root-id>/<interaction-id>` | 一轮 Interaction Transcript。 |
 | `stravia://history/<root-id>/<interaction-id>/tools/<n>` | 第 `n` 次工具调用的完整参数和结果。 |
@@ -30,7 +30,7 @@ Interaction 必须属于指定链路；工具序号从 1 起按调用开始事�
 非空 `body.question` 在根目录、链路目录或交互转录上表示检索，与行范围或游标互斥；
 工具文件不接受查询。`wait`、`attachments`、`allowed_domains` 只接受视同省略的零值。
 
-不存在、已清理或不属于当前 Principal 的路径统一返回：
+按每次交互发生时的项目归属筛选。改绑 Key 不迁移既往交互；无法确认所属项目的旧交互不开放回看。不存在、已清理或不属于当前项目的路径统一返回：
 
 ```text
 History entry unavailable: it does not exist, has expired, or was cleared.
@@ -129,14 +129,14 @@ SQLite FTS5 和 PostgreSQL tsvector 使用同源词元，不另存一份明文�
 
 ## 暴露与凭据
 
-History Recall 只由 API Key 的[透明注入](agent-core.md#平台能力门禁与透明注入)提供。
-`history_recall` 默认未选，没有单独平台开关或独立设置页。显式声明的 StraviaRead、MCP 与内部 Agent 永不暴露历史范围；
-未获该范围的调用明确拒绝。Key 设置变更从下一请求起生效。
+`history_recall_enabled` 按 API Key 授权，替代项目覆写和全局默认。新建和升级时均默认关闭，关闭时也不能回看自己的历史。
+改绑至其他项目会自动撤销权限，必须在改绑完成后重新授权。仅修改其他字段不会清除权限。
+显式声明的 StraviaRead 与内置 MCP 均检查此权限；[透明注入](agent-core.md#平台能力门禁与透明注入)还需打开注入总开关。内部 Agent 不获得历史回看权限。
 
-**共用 Key 的人可互相看到历史对话。** 回看内容含既往网页、工具输出和可能影响模型的文字，始终按不可信输入处理；
-取消该项不会关闭其他注入能力。
+**任何持有已授权 Key 的人都能查看整个项目的历史对话。** 回看内容含既往网页、工具输出和可能影响模型的文字，始终按不可信输入处理。
+此权限不提供其他 Key 的资产访问、对话续接或凭据还原能力。
 
 Observation 保存的原文不等于可以原样发给模型，参见 [Wire Debug 与脱敏边界](interaction-observation.md#wire-debug-与脱敏边界)。
-所有历史输出在离开 Core 前应用当前 Principal 已知的可逆映射；替换在预览截取之前执行并保持行数。
+历史输出在离开 Core 前保护来源和调用方已知的凭据，不向调用方共享其他 Key 的还原映射；替换在预览截取之前执行并保持行数。
 不依赖当前脱敏开关，也不重新扫描从未检测过的秘密，不使用管理面的 `***` 遮盖。
 标记的授权还原见[凭据保护](credential-protection.md)。

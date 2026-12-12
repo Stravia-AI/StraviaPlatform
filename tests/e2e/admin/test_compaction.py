@@ -11,8 +11,8 @@ from typing import Any
 
 import pytest
 
-from tests.common.helpers import http_request, responses_compaction
-from tests.e2e.admin.test_observations import _detail, _client_errors, _route_interactions, _wait_for
+from tests.common.helpers import create_scoped_project, http_request, responses_compaction
+from tests.e2e.admin.test_observations import _create_peer_key, _detail, _client_errors, _route_interactions, _wait_for
 
 
 COMPACTION_UPSTREAM_ERROR = {
@@ -193,7 +193,7 @@ def _native_route(env: dict[str, Any], base_url: str, name: str, *, vendor: str 
     status, body = http_request("POST", f"{env['admin']}/api/v1/models", payload={"model_id": name, "purpose": "inference", "targets": [{"backend_kind": "provider", "provider_id": provider_id, "model": "native-model"}]}, headers=env["auth"])
     assert status == 200 and "data" in body, body
     route_id = body["data"]["id"]
-    status, body = http_request("POST", f"{env['admin']}/api/v1/api-keys", payload={"name": name, "model_ids": [route_id]}, headers=env["auth"])
+    status, body = http_request("POST", f"{env['admin']}/api/v1/api-keys", payload={"name": name, "project_id": create_scoped_project(env["admin"], env["auth"], [route_id])}, headers=env["auth"])
     assert status == 200, body
     return route_id, body["data"]["key"]
 
@@ -334,9 +334,7 @@ def test_native_evidence_conflicts_are_rejected_and_external_state_does_not_inve
     external = [{"type": "compaction", "id": "external-state", "encrypted_content": "external-payload"}]
     response = _success(admin_env, key, model, external + [{"role": "user", "content": "external continuation"}])
     assert _run(admin_env, route, response["id"])["generation_parent_id"] is None
-    status, body = http_request("POST", f"{admin_env['admin']}/api/v1/api-keys", payload={"name": "different-principal", "model_ids": [route]}, headers=admin_env["auth"])
-    assert status == 200, body
-    stranger = body["data"]["key"]
+    stranger = _create_peer_key(admin_env, key, "different-principal")
     status, response = _request(admin_env, stranger, model, window + [{"role": "user", "content": "other principal"}])
     if status == 200:
         assert _run(admin_env, route, response["id"])["generation_parent_id"] is None

@@ -274,6 +274,7 @@ async fn configured_adapters_observe_proxy_snapshot_empty_success_and_failover()
             name: "Web key".into(),
             rpm_limit: None,
             expires_at: None,
+            history_recall_enabled: false,
             transparent_injection_enabled: true,
             spend_limit: None,
         })
@@ -615,6 +616,7 @@ async fn unavailable_factory_skips_offline_provider_while_retaining_available_so
             name: "Web key".into(),
             rpm_limit: None,
             expires_at: None,
+            history_recall_enabled: false,
             transparent_injection_enabled: true,
             spend_limit: None,
         })
@@ -701,6 +703,7 @@ async fn legacy_switch_does_not_block_snapshots_and_source_changes_preserve_acti
             name: "Web key".into(),
             rpm_limit: None,
             expires_at: None,
+            history_recall_enabled: false,
             transparent_injection_enabled: true,
             spend_limit: None,
         })
@@ -889,6 +892,7 @@ async fn configured_fetch_retries_only_failed_urls_on_secondary_provider() {
             name: "Web key".into(),
             rpm_limit: None,
             expires_at: None,
+            history_recall_enabled: false,
             transparent_injection_enabled: true,
             spend_limit: None,
         })

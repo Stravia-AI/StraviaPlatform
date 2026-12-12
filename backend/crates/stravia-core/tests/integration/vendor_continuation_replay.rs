@@ -40,6 +40,35 @@ const MODEL: &str = "claude-sonnet-4-5";
 const ROUTE: &str = "claude-replay-route";
 const COOLDOWN_MS: i64 = 400;
 
+async fn replay_project(gateway: &Gateway, route_id: &str) -> anyhow::Result<String> {
+    let project = gateway
+        .admin()
+        .create_project(stravia_core::db::models::CreateProject {
+            name: "Continuation replay project".into(),
+            model_ids: vec![route_id.to_owned()],
+            ..Default::default()
+        })
+        .await?;
+    Ok(project.id)
+}
+
+async fn replay_token(gateway: &Gateway, project_id: &str, name: &str) -> anyhow::Result<String> {
+    let key = gateway
+        .admin()
+        .create_api_key(CreateApiKey {
+            key: None,
+            name: name.into(),
+            project_id: Some(project_id.to_owned()),
+            rpm_limit: None,
+            expires_at: None,
+            history_recall_enabled: false,
+            transparent_injection_enabled: false,
+            spend_limit: None,
+        })
+        .await?;
+    Ok(key.token)
+}
+
 /// 按脚本依次应答的回环上游，并记录每个收到的请求体。
 #[derive(Clone, Default)]
 struct Upstream {
@@ -256,27 +285,8 @@ impl Harness {
                 billing: None,
             })
             .await?;
-        let project = gateway
-            .admin()
-            .create_project(stravia_core::db::models::CreateProject {
-                name: "Claude replay project".into(),
-                model_ids: vec![route.id.to_string()],
-                ..Default::default()
-            })
-            .await?;
-        let token = gateway
-            .admin()
-            .create_api_key(CreateApiKey {
-                key: None,
-                name: "Claude replay key".into(),
-                project_id: Some(project.id),
-                rpm_limit: None,
-                expires_at: None,
-                transparent_injection_enabled: false,
-                spend_limit: None,
-            })
-            .await?
-            .token;
+        let project_id = replay_project(&gateway, &route.id).await?;
+        let token = replay_token(&gateway, &project_id, "Claude replay key").await?;
         Ok(Self {
             gateway,
             upstream,

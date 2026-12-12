@@ -124,6 +124,7 @@ async fn expired_key_is_rejected_before_request_hook_model_rewrite() {
             name: "Expired lifecycle key".into(),
             rpm_limit: None,
             expires_at: Some("2000-01-01T00:00:00Z".into()),
+            history_recall_enabled: false,
             transparent_injection_enabled: false,
             spend_limit: None,
         })
@@ -216,13 +217,14 @@ async fn hook_rewrite_checks_the_final_model_binding() {
     let data_dir = tempfile::tempdir().expect("temporary data directory");
     let gateway = gateway_rewriting_model(&data_dir, final_model).await;
     let dummy_provider = "http://127.0.0.1:9/v1".to_string();
-    configure_route_with_id(
+    let initial_id = configure_route_with_id(
         &gateway,
         initial_model,
         std::slice::from_ref(&dummy_provider),
     )
     .await;
     configure_route_with_id(&gateway, final_model, &[dummy_provider]).await;
+    bind_test_route(&gateway, initial_id).await;
     let key = gateway
         .admin()
         .create_api_key(crate::db::models::CreateApiKey {
@@ -231,6 +233,7 @@ async fn hook_rewrite_checks_the_final_model_binding() {
             name: "Final binding key".into(),
             rpm_limit: None,
             expires_at: None,
+            history_recall_enabled: false,
             transparent_injection_enabled: false,
             spend_limit: None,
         })

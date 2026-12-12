@@ -25,6 +25,7 @@ async fn master_only_injection_can_download_owned_artifacts_without_media_or_net
                 name: "Basic reader".into(),
                 rpm_limit: None,
                 expires_at: None,
+                history_recall_enabled: false,
                 transparent_injection_enabled: enabled,
                 spend_limit: None,
             })
@@ -61,13 +62,7 @@ async fn master_only_injection_can_download_owned_artifacts_without_media_or_net
         };
         let (url, _, requests) = serve_openai_sequence_with_requests(responses).await;
         let route_id = configure_route_with_id(&gateway, "basic-reader", &[url]).await;
-        admin
-            .update_api_key(
-                &key.id,
-                serde_json::from_value(serde_json::json!({"model_ids":[route_id]})).unwrap(),
-            )
-            .await
-            .expect("bind model");
+        bind_test_route(&gateway, route_id).await;
         let mut user =
             stravia_runtime_contract::protocol::ir::AiItem::output_text("Download my file.");
         user.role = stravia_runtime_contract::protocol::ir::Role::User;
@@ -193,6 +188,15 @@ async fn media_only_injection_rejects_guessed_search_before_research_execution()
     })
     .await
     .expect("enable Networking globally");
+    admin
+        .update_project_web_search_override(
+            crate::db::models::DEFAULT_PROJECT_ID,
+            crate::project_features::FeatureOverride::Override(
+                crate::project_features::WebSearchOverride::default(),
+            ),
+        )
+        .await
+        .expect("disable Networking for the media-only project");
     let key = admin
         .create_api_key(crate::db::models::CreateApiKey {
             project_id: None,
@@ -200,6 +204,7 @@ async fn media_only_injection_rejects_guessed_search_before_research_execution()
             name: "Media-only reader".into(),
             rpm_limit: None,
             expires_at: None,
+            history_recall_enabled: false,
             transparent_injection_enabled: true,
             spend_limit: None,
         })
@@ -388,6 +393,7 @@ async fn non_vision_parent_uses_capability_owned_media_model() {
             name: "Media caller".into(),
             rpm_limit: None,
             expires_at: None,
+            history_recall_enabled: false,
             transparent_injection_enabled: true,
             spend_limit: None,
         })
@@ -776,6 +782,7 @@ async fn mixed_media_route_prefers_eligible_native_then_bridges_after_output_dri
             name: "Native Media caller".into(),
             rpm_limit: None,
             expires_at: None,
+            history_recall_enabled: false,
             transparent_injection_enabled: true,
             spend_limit: None,
         })

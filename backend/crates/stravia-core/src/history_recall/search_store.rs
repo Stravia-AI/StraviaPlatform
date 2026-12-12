@@ -121,7 +121,7 @@ enum SearchBackend {
 
 fn common_predicates<DB: Database>(
     builder: &mut QueryBuilder<DB>,
-    principal: &str,
+    project_id: &str,
     active_since: i64,
     scope: SearchScope<'_>,
 ) where
@@ -130,8 +130,8 @@ fn common_predicates<DB: Database>(
     i64: for<'q> Encode<'q, DB> + Type<DB>,
 {
     builder
-        .push(" AND s.principal=")
-        .push_bind(principal.to_owned());
+        .push(" AND i.project_id=")
+        .push_bind(project_id.to_owned());
     builder
         .push(" AND i.last_active_at>")
         .push_bind(active_since);
@@ -159,7 +159,7 @@ fn common_predicates<DB: Database>(
 fn term_query<DB: Database>(
     builder: &mut QueryBuilder<DB>,
     backend: SearchBackend,
-    principal: &str,
+    project_id: &str,
     active_since: i64,
     scope: SearchScope<'_>,
     term: &QueryTerm,
@@ -170,7 +170,7 @@ fn term_query<DB: Database>(
 {
     match backend {
         SearchBackend::Sqlite => {
-            // CROSS JOIN 固定连接顺序：FTS 命中在外层，按 rowid 回表，避免规划器改走 scope 索引扫描整个 Principal。
+            // CROSS JOIN 固定连接顺序：FTS 命中在外层，按 rowid 回表，避免规划器改走 scope 索引扫描整个项目。
             builder.push("WITH hits AS MATERIALIZED (SELECT rowid FROM history_search_segments_fts WHERE history_search_segments_fts MATCH ")
                 .push_bind(sqlite_match(term))
                 .push(") SELECT s.interaction_id,s.root_id,CAST(MAX(s.role_weight) AS BIGINT) AS weight,MAX(s.occurred_at) AS latest_hit_at FROM hits CROSS JOIN history_search_segments s ON s.id=hits.rowid JOIN interaction_observations i ON i.id=s.interaction_id WHERE 1=1");
@@ -181,14 +181,14 @@ fn term_query<DB: Database>(
                 .push("::tsquery");
         }
     }
-    common_predicates(builder, principal, active_since, scope);
+    common_predicates(builder, project_id, active_since, scope);
     builder.push(" GROUP BY s.interaction_id,s.root_id ORDER BY MAX(s.occurred_at) DESC,s.interaction_id LIMIT ")
         .push(TERM_INTERACTION_LIMIT + 1);
 }
 
 async fn sqlite_term_hits(
     pool: &SqlitePool,
-    principal: &str,
+    project_id: &str,
     active_since: i64,
     scope: SearchScope<'_>,
     term: &QueryTerm,
@@ -197,7 +197,7 @@ async fn sqlite_term_hits(
     term_query(
         &mut builder,
         SearchBackend::Sqlite,
-        principal,
+        project_id,
         active_since,
         scope,
         term,
@@ -208,7 +208,7 @@ async fn sqlite_term_hits(
 
 async fn postgres_term_hits(
     pool: &PgPool,
-    principal: &str,
+    project_id: &str,
     active_since: i64,
     scope: SearchScope<'_>,
     term: &QueryTerm,
@@ -217,7 +217,7 @@ async fn postgres_term_hits(
     term_query(
         &mut builder,
         SearchBackend::Postgres,
-        principal,
+        project_id,
         active_since,
         scope,
         term,
@@ -228,7 +228,7 @@ async fn postgres_term_hits(
 
 fn count_unindexed_query<DB: Database>(
     builder: &mut QueryBuilder<DB>,
-    principal: &str,
+    project_id: &str,
     active_since: i64,
     scope: SearchScope<'_>,
     current: &[&str],
@@ -237,7 +237,7 @@ fn count_unindexed_query<DB: Database>(
     String: for<'q> Encode<'q, DB> + Type<DB>,
     i64: for<'q> Encode<'q, DB> + Type<DB>,
 {
-    builder.push("WITH candidates AS MATERIALIZED (SELECT i.id,i.root_run_id,i.status FROM interaction_observations i LEFT JOIN history_search_progress p ON p.interaction_id=i.id WHERE i.principal=").push_bind(principal.to_owned());
+    builder.push("WITH candidates AS MATERIALIZED (SELECT i.id,i.principal,i.root_run_id,i.status FROM interaction_observations i LEFT JOIN history_search_progress p ON p.interaction_id=i.id WHERE i.project_id=").push_bind(project_id.to_owned());
     builder
         .push(" AND i.last_active_at>")
         .push_bind(active_since);
@@ -271,7 +271,7 @@ fn count_unindexed_query<DB: Database>(
 
 async fn count_unindexed(
     observation: &InteractionObservation,
-    principal: &str,
+    project_id: &str,
     active_since: i64,
     scope: SearchScope<'_>,
     current_interaction: &[&str],
@@ -281,7 +281,7 @@ async fn count_unindexed(
             let mut builder = QueryBuilder::<sqlx::Sqlite>::new("");
             count_unindexed_query(
                 &mut builder,
-                principal,
+                project_id,
                 active_since,
                 scope,
                 current_interaction,
@@ -292,7 +292,7 @@ async fn count_unindexed(
             let mut builder = QueryBuilder::<sqlx::Postgres>::new("");
             count_unindexed_query(
                 &mut builder,
-                principal,
+                project_id,
                 active_since,
                 scope,
                 current_interaction,
@@ -304,7 +304,7 @@ async fn count_unindexed(
 
 pub(super) async fn search(
     observation: &InteractionObservation,
-    principal: &str,
+    project_id: &str,
     active_since: i64,
     scope: SearchScope<'_>,
     query: &ParsedQuery,
@@ -313,7 +313,7 @@ pub(super) async fn search(
 ) -> anyhow::Result<SearchPage> {
     let unindexed = count_unindexed(
         observation,
-        principal,
+        project_id,
         active_since,
         scope,
         current_interaction,
@@ -325,10 +325,10 @@ pub(super) async fn search(
     for (index, term) in query.terms.iter().enumerate() {
         let mut rows = match pool {
             SearchPool::Sqlite(pool) => {
-                sqlite_term_hits(pool, principal, active_since, scope, term).await?
+                sqlite_term_hits(pool, project_id, active_since, scope, term).await?
             }
             SearchPool::Postgres(pool) => {
-                postgres_term_hits(pool, principal, active_since, scope, term).await?
+                postgres_term_hits(pool, project_id, active_since, scope, term).await?
             }
         };
         if rows.len() > TERM_INTERACTION_LIMIT as usize {
@@ -439,10 +439,10 @@ pub(super) async fn search(
     };
     let segment_rows = match pool {
         SearchPool::Sqlite(pool) => {
-            sqlite_segments(pool, principal, active_since, scope, query, &ids).await?
+            sqlite_segments(pool, project_id, active_since, scope, query, &ids).await?
         }
         SearchPool::Postgres(pool) => {
-            postgres_segments(pool, principal, active_since, scope, query, &ids).await?
+            postgres_segments(pool, project_id, active_since, scope, query, &ids).await?
         }
     };
     let mut segments_by_id: HashMap<String, Vec<SearchSegment>> = HashMap::new();
@@ -515,7 +515,7 @@ struct SegmentRow {
 
 fn segment_query<DB: Database>(
     builder: &mut QueryBuilder<DB>,
-    principal: &str,
+    project_id: &str,
     active_since: i64,
     scope: SearchScope<'_>,
     ids: &[String],
@@ -524,7 +524,7 @@ fn segment_query<DB: Database>(
     String: for<'q> Encode<'q, DB> + Type<DB>,
     i64: for<'q> Encode<'q, DB> + Type<DB>,
 {
-    common_predicates(builder, principal, active_since, scope);
+    common_predicates(builder, project_id, active_since, scope);
     builder.push(" AND s.interaction_id IN (");
     let mut separated = builder.separated(",");
     for id in ids {
@@ -535,7 +535,7 @@ fn segment_query<DB: Database>(
 
 async fn sqlite_segments(
     pool: &SqlitePool,
-    principal: &str,
+    project_id: &str,
     active_since: i64,
     scope: SearchScope<'_>,
     query: &ParsedQuery,
@@ -547,7 +547,7 @@ async fn sqlite_segments(
             "SELECT s.id,s.role_weight,s.interaction_id,s.event_sequence,s.segment_ordinal,s.occurred_at,s.byte_start,s.byte_end FROM history_search_segments_fts JOIN history_search_segments s ON s.id=history_search_segments_fts.rowid JOIN interaction_observations i ON i.id=s.interaction_id WHERE history_search_segments_fts MATCH ",
         );
         builder.push_bind(sqlite_match(term));
-        segment_query(&mut builder, principal, active_since, scope, ids);
+        segment_query(&mut builder, project_id, active_since, scope, ids);
         let query = builder.build_query_as::<SegmentRow>();
         let rows = query.fetch_all(pool).await?;
         for row in rows {
@@ -559,7 +559,7 @@ async fn sqlite_segments(
 
 async fn postgres_segments(
     pool: &PgPool,
-    principal: &str,
+    project_id: &str,
     active_since: i64,
     scope: SearchScope<'_>,
     query: &ParsedQuery,
@@ -571,7 +571,7 @@ async fn postgres_segments(
             "SELECT s.id,s.role_weight,s.interaction_id,s.event_sequence,s.segment_ordinal,s.occurred_at,s.byte_start,s.byte_end FROM history_search_segments s JOIN interaction_observations i ON i.id=s.interaction_id WHERE s.tokens @@ ",
         );
         builder.push_bind(postgres_tsquery(term)).push("::tsquery");
-        segment_query(&mut builder, principal, active_since, scope, ids);
+        segment_query(&mut builder, project_id, active_since, scope, ids);
         let query = builder.build_query_as::<SegmentRow>();
         let rows = query.fetch_all(pool).await?;
         for row in rows {
@@ -697,7 +697,7 @@ mod tests {
 
     /// 两个 Interaction 有相同命中词；第三个只缺进度，用来验证搜索如实报告索引滞后。
     async fn limitations_contract(fixture: &SearchFixture) -> anyhow::Result<()> {
-        fixture.execute("INSERT INTO interaction_observations(id,principal,root_id,root_run_id,first_route_id,status,started_at,last_active_at,last_event_sequence) VALUES ('current','owner','current','current-run','route','completed',1000,1000,1),('past','owner','past','past-run','route','completed',1000,1000,1),('lag','owner','lag','lag-run','route','completed',1000,1000,1); INSERT INTO inference_run_observations(id,interaction_id,ingress_protocol,route_id,status,debug_enabled,started_at,last_active_at,client_output_committed) VALUES ('current-run','current','responses','route','completed',false,1000,1000,true),('past-run','past','responses','route','completed',false,1000,1000,true),('lag-run','lag','responses','route','completed',false,1000,1000,true)").await?;
+        fixture.execute("INSERT INTO interaction_observations(id,principal,root_id,root_run_id,first_route_id,status,started_at,last_active_at,last_event_sequence) VALUES ('current','owner','current','current-run','route','completed',1000,1000,1),('past','owner','past','past-run','route','completed',1000,1000,1),('lag','owner','lag','lag-run','route','completed',1000,1000,1); INSERT INTO inference_run_observations(id,interaction_id,ingress_protocol,route_id,status,debug_enabled,started_at,last_active_at,client_output_committed) VALUES ('current-run','current','responses','route','completed',false,1000,1000,true),('past-run','past','responses','route','completed',false,1000,1000,true),('lag-run','lag','responses','route','completed',false,1000,1000,true); UPDATE interaction_observations SET project_id='shared-project' WHERE principal='owner'").await?;
         match &fixture.backend {
             Backend::Sqlite(pool) => {
                 let mut tx = pool.begin_write().await?;
@@ -717,7 +717,7 @@ mod tests {
         let query = parse_query("needle").unwrap();
         let page = search(
             &fixture.observation,
-            "owner",
+            "shared-project",
             0,
             SearchScope::Root,
             &query,
@@ -757,11 +757,11 @@ mod tests {
         fixture.close().await
     }
 
-    /// 词项候选上限只计入当前 Principal 在回看时限内、可列出的 Interaction：过期与 MCP 根
+    /// 词项候选上限只计入当前项目 在回看时限内、可列出的 Interaction：过期与 MCP 根
     /// Interaction 命中且得分最高，也不能占用上限或出现在结果中。`broad` 命中 2,001 个可列出的
     /// Interaction，超过上限；`edge` 恰好命中 2,000 个，不算过宽。
     async fn candidate_cap_contract(fixture: &SearchFixture) -> anyhow::Result<()> {
-        fixture.execute("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<2001) INSERT INTO interaction_observations(id,principal,root_id,root_run_id,first_route_id,status,started_at,last_active_at,last_event_sequence) SELECT 'i'||x,'owner','i'||x,'r'||x,'route','completed',1000,1000+x,1 FROM n; WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<2001) INSERT INTO inference_run_observations(id,interaction_id,ingress_protocol,route_id,status,debug_enabled,started_at,last_active_at,client_output_committed) SELECT 'r'||x,'i'||x,'responses','route','completed',false,1000,1000+x,true FROM n; INSERT INTO interaction_observations(id,principal,root_id,root_run_id,first_route_id,status,started_at,last_active_at,last_event_sequence) VALUES ('expired','owner','expired','expired-run','route','completed',800,800,1),('mcp','owner','mcp','mcp-run','route','completed',5000,5000,1); INSERT INTO inference_run_observations(id,interaction_id,ingress_protocol,route_id,status,debug_enabled,started_at,last_active_at,client_output_committed) VALUES ('expired-run','expired','responses','route','completed',false,800,800,true),('mcp-run','mcp','mcp','route','completed',false,5000,5000,true)").await?;
+        fixture.execute("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<2001) INSERT INTO interaction_observations(id,principal,root_id,root_run_id,first_route_id,status,started_at,last_active_at,last_event_sequence) SELECT 'i'||x,'owner','i'||x,'r'||x,'route','completed',1000,1000+x,1 FROM n; WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<2001) INSERT INTO inference_run_observations(id,interaction_id,ingress_protocol,route_id,status,debug_enabled,started_at,last_active_at,client_output_committed) SELECT 'r'||x,'i'||x,'responses','route','completed',false,1000,1000+x,true FROM n; INSERT INTO interaction_observations(id,principal,root_id,root_run_id,first_route_id,status,started_at,last_active_at,last_event_sequence) VALUES ('expired','owner','expired','expired-run','route','completed',800,800,1),('mcp','owner','mcp','mcp-run','route','completed',5000,5000,1); INSERT INTO inference_run_observations(id,interaction_id,ingress_protocol,route_id,status,debug_enabled,started_at,last_active_at,client_output_committed) VALUES ('expired-run','expired','responses','route','completed',false,800,800,true),('mcp-run','mcp','mcp','route','completed',false,5000,5000,true); UPDATE interaction_observations SET project_id='shared-project' WHERE principal='owner'").await?;
         match &fixture.backend {
             Backend::Sqlite(pool) => {
                 let mut tx = pool.begin_write().await?;
@@ -776,7 +776,7 @@ mod tests {
         let query = parse_query("ＢＲＯＡＤ edge").unwrap();
         let page = search(
             &fixture.observation,
-            "owner",
+            "shared-project",
             900,
             SearchScope::Root,
             &query,

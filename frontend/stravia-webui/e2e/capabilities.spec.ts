@@ -7,6 +7,7 @@ const builtInNavigation = [
   '/conversations',
   '/providers',
   '/models',
+  '/projects',
   '/api-keys',
   '/connect',
   '/media-understanding',

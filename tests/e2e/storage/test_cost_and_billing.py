@@ -17,6 +17,7 @@ import pytest
 
 from tests.common.observation_contents import attempt_finishes, attempt_starts
 from tests.common.helpers import (
+    create_scoped_project,
     WebSession, find_free_port, http_bytes, http_request, initialize_server,
     start_stravia_server, stop_stravia_server, upload_artifact, wait_for_setup_token, wait_until_ready,
 )
@@ -90,8 +91,9 @@ def priced_route(env, name, *, billing=None, spend_limit=None, rpm_limit=None, r
                      "target_retry_budget": retry_budget, "target_cooldown_ms": 0}],
     })
     key = admin(env, "POST", "api-keys", {
-        "name": f"{name}-key", "model_ids": [route["id"]], "spend_limit": spend_limit,
-        "rpm_limit": rpm_limit, "mcp_access_enabled": True,
+        "name": f"{name}-key",
+        "project_id": create_scoped_project(env["admin"], env["auth"], [route["id"]]),
+        "spend_limit": spend_limit, "rpm_limit": rpm_limit,
     })
     return provider, route, key
 
@@ -454,7 +456,7 @@ def test_api_key_spend_available_tracks_limit_and_spend(usage_env):
     wait_spent(env, key, "0.02")
     assert admin(env, "GET", f"api-keys/{key['id']}")["spend_available"] == "0.03"
     unlimited = admin(env, "POST", "api-keys", {
-        "name": "unlimited-spend", "model_ids": [route["id"]],
+        "name": "unlimited-spend", "project_id": key["project_id"],
     })
     assert admin(env, "GET", f"api-keys/{unlimited['id']}")["spend_available"] is None
     # 限额降到已用金额以下时可用余额钳到 0，不出现负余额。
@@ -514,7 +516,7 @@ def test_deleted_key_does_not_abort_inflight_money_observation(usage_env):
     money(stats(env)["actual_cost"], "0.00003", 1)
     # A failed foreign-key credit would poison observation purge and later writes.
     clear(env)
-    fresh = admin(env, "POST", "api-keys", {"name": "following-key", "model_ids": [route["id"]]})
+    fresh = admin(env, "POST", "api-keys", {"name": "following-key", "project_id": key["project_id"]})
     call(env, fresh, route)
     wait_spent(env, fresh, "0.02")
     money(stats(env)["actual_cost"], "0.00006", 2)
@@ -564,7 +566,7 @@ def test_mcp_internal_model_uses_called_route_billing_and_root_key(usage_env):
         "enabled": True, "model_id": route["id"], "thinking_level": "medium",
     })
     admin(env, "PUT", f"api-keys/{key['id']}", {
-        "transparent_injection_enabled": True, "transparent_injections": ["media_understanding"],
+        "transparent_injection_enabled": True,
     })
     auth = {"Authorization": f"Bearer {key['key']}"}
     image = base64.b64decode(PNG)

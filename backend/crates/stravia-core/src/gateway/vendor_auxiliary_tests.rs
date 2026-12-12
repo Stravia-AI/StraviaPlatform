@@ -828,6 +828,7 @@ async fn antigravity_independent_image_recovery_case(
             name: "synthetic image owner".into(),
             rpm_limit: None,
             expires_at: None,
+            history_recall_enabled: false,
             transparent_injection_enabled: false,
             spend_limit: None,
         })
@@ -1014,6 +1015,20 @@ async fn antigravity_background_refresh_recovers_after_transient_token_endpoint_
         .await?
         .context("retained credential")?;
     assert_eq!(retained.refresh_token.as_deref(), Some("synthetic-refresh"));
+    assert!(
+        gateway
+            .oauth_refresh
+            .is_in_backoff(&provider.id, &retained.connection_id)
+    );
+    assert_eq!(
+        with_real_time_limit(gateway.admin().refresh_oauth_providers()).await??,
+        0
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // Backoff uses std::time::Instant, not the paused Tokio clock. Simulate expiry.
+    gateway
+        .oauth_refresh
+        .clear_backoff(&provider.id, &retained.connection_id);
     assert_eq!(
         with_real_time_limit(gateway.admin().refresh_oauth_providers()).await??,
         1

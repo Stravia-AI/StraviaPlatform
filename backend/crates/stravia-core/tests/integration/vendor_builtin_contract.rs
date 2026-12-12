@@ -281,6 +281,7 @@ async fn provider_route_and_key(
             project_id: Some(project.id),
             rpm_limit: None,
             expires_at: None,
+            history_recall_enabled: false,
             transparent_injection_enabled: false,
             spend_limit: None,
         })
@@ -927,7 +928,7 @@ fn assert_gemini_standard_request(body: &Value) {
 }
 
 #[tokio::test]
-async fn fresh_inventory_is_exactly_base_and_persists_no_wasm_artifact() -> anyhow::Result<()> {
+async fn fresh_inventory_persists_only_the_bundled_base_artifact() -> anyhow::Result<()> {
     let (directory, gateway) = gateway().await?;
     let packages = gateway.admin().list_vendor_plugins().await?;
     assert_eq!(packages.len(), 1);
@@ -936,18 +937,19 @@ async fn fresh_inventory_is_exactly_base_and_persists_no_wasm_artifact() -> anyh
     let artifact_directory = stravia_core::data_paths::DataPaths::new(directory.path())
         .plugins()
         .join("artifacts");
-    if artifact_directory.is_dir() {
-        for entry in std::fs::read_dir(&artifact_directory)? {
-            assert_ne!(
-                entry?
-                    .path()
-                    .extension()
-                    .and_then(|extension| extension.to_str()),
-                Some("wasm"),
-                "fresh Gateway must load the bundled base component from memory without persisting Wasm"
-            );
+    use stravia_runtime_contract::protocol::ir::canonical::{hash_bytes, hash_hex};
+    let expected = artifact_directory.join(format!("{}.wasm", packages[0].digest));
+    for entry in std::fs::read_dir(&artifact_directory)? {
+        let path = entry?.path();
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "wasm")
+        {
+            assert_eq!(path, expected, "unexpected plugin artifact");
         }
     }
+    let bytes = std::fs::read(expected)?;
+    assert_eq!(hash_hex(&hash_bytes(&bytes)), packages[0].digest);
     let metadata = gateway.admin().list_vendor_metadata().await?;
     let profiles: Vec<_> = metadata.iter().map(|card| &card.descriptor).collect();
     for provider_id in ["command-code", "devin", "openai-codex", "xai-grok"] {
@@ -3448,6 +3450,7 @@ async fn manually_installed_devin_discovers_families_assigns_a_router_and_stream
             project_id: Some(project.id),
             rpm_limit: None,
             expires_at: None,
+            history_recall_enabled: false,
             transparent_injection_enabled: false,
             spend_limit: None,
         })
@@ -3891,6 +3894,7 @@ async fn manually_installed_devin_sends_valid_connect_protobuf_images_uncompress
             project_id: Some(project.id),
             rpm_limit: None,
             expires_at: None,
+            history_recall_enabled: false,
             transparent_injection_enabled: false,
             spend_limit: None,
         })

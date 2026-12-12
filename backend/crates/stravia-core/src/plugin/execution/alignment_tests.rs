@@ -945,6 +945,7 @@ async fn run(input: Input, details: &mut ReportDetails) -> Result<usize, &'stati
                         name: "alignment".into(),
                         rpm_limit: None,
                         expires_at: None,
+                        history_recall_enabled: false,
                         transparent_injection_enabled: false,
                         spend_limit: None,
                     })
@@ -1039,6 +1040,7 @@ async fn run(input: Input, details: &mut ReportDetails) -> Result<usize, &'stati
                         project_id: None,
                         rpm_limit: None,
                         expires_at: None,
+                        history_recall_enabled: false,
                         transparent_injection_enabled: false,
                         spend_limit: None,
                     })

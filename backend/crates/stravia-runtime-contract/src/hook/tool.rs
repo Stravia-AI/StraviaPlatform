@@ -49,7 +49,7 @@ pub struct ReadExposureScope {
 
 impl ReadExposureScope {
     pub const NONE: Self = Self::new(false, false);
-    /// Explicit declarations and MCP; execution still checks live project capability gates.
+    /// Explicit declarations and MCP; execution still checks live key and project permissions.
     pub const FULL: Self = Self {
         networking: true,
         media: true,
@@ -108,10 +108,6 @@ impl TransparentInjectionSnapshot {
     }
 
     pub const fn effective_media_generation(self) -> bool {
-        self.enabled
-    }
-
-    pub const fn effective_history_recall(self) -> bool {
         self.enabled
     }
 }

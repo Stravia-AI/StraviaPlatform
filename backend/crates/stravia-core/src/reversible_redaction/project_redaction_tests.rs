@@ -34,6 +34,7 @@ fn new_api_key(name: &str, project_id: &str) -> CreateApiKey {
         key: None,
         project_id: Some(project_id.to_owned()),
         expires_at: None,
+        history_recall_enabled: false,
         transparent_injection_enabled: false,
         rpm_limit: None,
         spend_limit: None,
@@ -242,7 +243,6 @@ async fn global_off_project_on_and_global_on_project_off_with_placeholder_restor
         .unwrap();
     let redacted_a = req_a.instructions.as_deref().unwrap().to_owned();
     assert!(!redacted_a.contains("SUPER_GLOBAL_TOKEN_123"));
-    assert!(redacted_a.contains("<!--sr:"));
     gateway
         .redaction
         .publish(&principal_a, &req_a.meta.redaction)
@@ -254,6 +254,7 @@ async fn global_off_project_on_and_global_on_project_off_with_placeholder_restor
         .expect("mapping created for Project A")
         .reference
         .clone();
+    assert!(redacted_a.contains(&marker));
 
     let mut req_b = Arc::new({
         let mut r = AiRequest::new("m", Vec::new());
@@ -429,6 +430,7 @@ async fn api_key_rebind_stops_outbound_replacement_for_old_project_private_rule_
                 project_id: Some(proj_b.id.clone()),
                 is_enabled: None,
                 expires_at: None,
+                history_recall_enabled: None,
                 transparent_injection_enabled: None,
                 rpm_limit: None,
                 spend_limit: None,

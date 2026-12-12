@@ -104,13 +104,10 @@ async fn configure_opencode(gateway: &Gateway, url: String) -> anyhow::Result<(S
         "model_id":"opencode-identity-fixture","purpose":"inference",
         "targets":[{"backend_kind":"provider","provider_id":provider.id,"model":"big-pickle","enabled":true,"target_retry_budget":0}]
     }))?).await?;
-    let key = gateway.admin().create_api_key(serde_json::from_value(json!({
-        "name":"OpenCode identity owner","model_ids":[route.id],"transparent_injection_enabled":false
-    }))?).await?;
-    let other = gateway.admin().create_api_key(serde_json::from_value(json!({
-        "name":"OpenCode identity other principal","model_ids":[route.id],"transparent_injection_enabled":false
-    }))?).await?;
-    Ok((key.token, other.token))
+    let project_id = replay_project(gateway, &route.id).await?;
+    let owner = replay_token(gateway, &project_id, "OpenCode identity owner").await?;
+    let other = replay_token(gateway, &project_id, "OpenCode identity other principal").await?;
+    Ok((owner, other))
 }
 
 async fn send_opencode(
@@ -675,9 +672,10 @@ async fn configure_grok(gateway: &Gateway, url: String) -> anyhow::Result<(Strin
     }).await?;
     let route = gateway.admin().create_model(serde_json::from_value(json!({"model_id":"grok-ordinal-fixture","purpose":"inference",
         "targets":[{"backend_kind":"provider","provider_id":provider.id,"model":"grok-4.6","enabled":true,"target_retry_budget":0,"target_cooldown_ms":1}]}))?).await?;
-    let key = gateway.admin().create_api_key(serde_json::from_value(json!({"name":"Grok owner","model_ids":[route.id],"transparent_injection_enabled":false}))?).await?;
-    let other = gateway.admin().create_api_key(serde_json::from_value(json!({"name":"Grok other principal","model_ids":[route.id],"transparent_injection_enabled":false}))?).await?;
-    Ok((key.token, other.token))
+    let project_id = replay_project(gateway, &route.id).await?;
+    let owner = replay_token(gateway, &project_id, "Grok owner").await?;
+    let other = replay_token(gateway, &project_id, "Grok other principal").await?;
+    Ok((owner, other))
 }
 
 async fn send_grok(
@@ -1087,20 +1085,14 @@ async fn grok_discovers_filtered_models_with_parameters_and_forwards_effort() ->
             }]
         }))?)
         .await?;
-    let key = gateway
-        .admin()
-        .create_api_key(serde_json::from_value(json!({
-            "name": "Grok effort key",
-            "model_ids": [route.id],
-            "transparent_injection_enabled": false
-        }))?)
-        .await?;
+    let project_id = replay_project(&gateway, &route.id).await?;
+    let token = replay_token(&gateway, &project_id, "Grok effort key").await?;
 
     let response = create_router(gateway.clone())
         .oneshot(
             Request::post("/v1/responses")
                 .header("content-type", "application/json")
-                .header("authorization", format!("Bearer {}", key.token))
+                .header("authorization", format!("Bearer {token}"))
                 .body(Body::from(
                     json!({
                         "model": "grok-effort-route",
@@ -1359,20 +1351,14 @@ async fn grok_wraps_tool_schema_and_falls_back_on_free_tier_gating() -> anyhow::
             }]
         }))?)
         .await?;
-    let key = gateway
-        .admin()
-        .create_api_key(serde_json::from_value(json!({
-            "name": "Grok free key",
-            "model_ids": [route.id],
-            "transparent_injection_enabled": false
-        }))?)
-        .await?;
+    let project_id = replay_project(&gateway, &route.id).await?;
+    let token = replay_token(&gateway, &project_id, "Grok free key").await?;
 
     let response = create_router(gateway.clone())
         .oneshot(
             Request::post("/v1/responses")
                 .header("content-type", "application/json")
-                .header("authorization", format!("Bearer {}", key.token))
+                .header("authorization", format!("Bearer {token}"))
                 .body(Body::from(
                     json!({
                         "model": "grok-free-route",

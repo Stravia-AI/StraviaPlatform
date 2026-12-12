@@ -25,9 +25,10 @@ async fn invalid_read_arguments_are_actionable_and_redacted() {
             .to_string();
         assert!(error.contains(location), "{error}");
         assert!(!error.contains("hidden"), "{error}");
-        let policy_error = is_execution_query(&arguments).unwrap_err().to_string();
-        assert!(policy_error.contains(location), "{policy_error}");
-        assert!(!policy_error.contains("hidden"), "{policy_error}");
+        assert!(matches!(
+            reader.execution_policy(&arguments),
+            stravia_runtime_contract::hook::PlatformExecutionPolicy::Synchronous
+        ));
     }
 }
 
@@ -98,6 +99,7 @@ async fn document_fixture() -> (
             name: "read key".into(),
             rpm_limit: None,
             expires_at: None,
+            history_recall_enabled: false,
             transparent_injection_enabled: true,
             spend_limit: None,
         })
@@ -558,6 +560,7 @@ async fn search_source_path_resolves_turn_url_follows_final_url_and_applies_sele
             name: "search source key".into(),
             rpm_limit: None,
             expires_at: None,
+            history_recall_enabled: false,
             transparent_injection_enabled: true,
             spend_limit: None,
         })
@@ -640,6 +643,7 @@ async fn search_source_path_enforces_principal_scope_kind_and_bounds() {
             name: "other key".into(),
             rpm_limit: None,
             expires_at: None,
+            history_recall_enabled: false,
             transparent_injection_enabled: true,
             spend_limit: None,
         })
@@ -880,6 +884,7 @@ async fn web_read_context(gateway: &crate::Gateway) -> ToolExecutionContext {
             name: "web read key".into(),
             rpm_limit: None,
             expires_at: None,
+            history_recall_enabled: false,
             transparent_injection_enabled: true,
             spend_limit: None,
         })

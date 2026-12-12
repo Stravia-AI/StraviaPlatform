@@ -695,6 +695,9 @@ pub struct ApiKey {
     pub is_enabled: bool,
     #[serde(default)]
     pub transparent_injection_enabled: bool,
+    /// Grants read-only access to history recorded under this key's current project.
+    #[serde(default)]
+    pub history_recall_enabled: bool,
     pub expires_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
@@ -719,6 +722,9 @@ pub struct ApiKeyWithBindings {
     pub is_enabled: bool,
     #[serde(default)]
     pub transparent_injection_enabled: bool,
+    /// Grants read-only access to history recorded under this key's current project.
+    #[serde(default)]
+    pub history_recall_enabled: bool,
     pub expires_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
@@ -1204,6 +1210,9 @@ pub struct CreateApiKey {
     pub expires_at: Option<String>,
     #[serde(default)]
     pub transparent_injection_enabled: bool,
+    /// Grants read-only access to history recorded under this key's current project.
+    #[serde(default)]
+    pub history_recall_enabled: bool,
 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1220,6 +1229,8 @@ pub struct UpdateApiKey {
     pub spend_limit: Option<Option<String>>,
     pub is_enabled: Option<bool>,
     pub transparent_injection_enabled: Option<bool>,
+    /// Omission preserves the grant. Changing projects always revokes it, even if set to true.
+    pub history_recall_enabled: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub expires_at: Option<Option<String>>,
 }

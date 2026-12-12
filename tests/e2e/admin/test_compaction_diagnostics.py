@@ -9,21 +9,18 @@ import time
 from contextlib import closing
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
 from uuid import uuid4
 
 import pytest
 
 from tests.common.helpers import (
-    WebSession,
     find_free_port,
     http_request,
     minimal_mock_provider,
-    start_stravia_server,
-    stop_stravia_server,
-    wait_until_ready,
 )
 from tests.e2e.admin.test_observations import (
+    _restart_observation_server,
+    _create_peer_key,
     _create_route,
     _detail,
     _forest,
@@ -403,28 +400,6 @@ def _admitted(detail: dict[str, Any]) -> dict[str, Any]:
     return events[-1]["payload"]
 
 
-def _restart_observation_server(admin_env: dict[str, Any], stravia_binary: Path) -> None:
-    stop_stravia_server(admin_env["process"], admin_env["logs"])
-    port = urlparse(admin_env["admin"]).port
-    proc, logs = start_stravia_server(
-        stravia_binary=stravia_binary,
-        args=[
-            "--host", "127.0.0.1", "--port", str(port),
-            "--data-dir", str(admin_env["data_dir"]),
-            "--proxy-cors-origin", admin_env["proxy_cors_origin"],
-        ],
-    )
-    admin_env.update({"process": proc, "logs": logs})
-    wait_until_ready(f"{admin_env['admin']}/api/v1/auth/state")
-    session = WebSession(admin_env["admin"])
-    status, body = session.request(
-        "POST", "/api/v1/auth/login",
-        {"username": admin_env["username"], "password": admin_env["password"]},
-    )
-    assert status == 200, body
-    admin_env["auth"] = session.auth_headers()
-
-
 def _diagnostic(conversation: _LocalConversation, detail: dict[str, Any], status: str) -> dict[str, Any]:
     summary = detail["interaction"]
     run = _newest_run(detail)
@@ -495,9 +470,8 @@ def test_retained_interaction_anywhere_is_only_diagnostic_and_new_user_stays_new
         assert _newest_run(detail)["generation_parent_id"] is None
         # A Principal with no diagnostic candidates executes the identical supplied
         # window and returns the same answer. Neither request can restore old history.
-        status, key = http_request("POST", f"{conversation.env['admin']}/api/v1/api-keys", headers=conversation.env["auth"], payload={"name": f"diagnostics-free-control-{placement}", "model_ids": [conversation.route_id]})
-        assert status == 200, key
-        _, control = conversation.send(supplied, answer=answer, key=key["data"]["key"])
+        key = _create_peer_key(conversation.env, conversation.key, f"diagnostics-free-control-{placement}")
+        _, control = conversation.send(supplied, answer=answer, key=key)
         _diagnostic(conversation, control, "no_match")
 
 

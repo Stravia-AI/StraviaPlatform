@@ -17,6 +17,7 @@ from urllib.parse import urlparse
 import pytest
 
 from tests.common.helpers import (
+    create_scoped_project,
     download_observation_bundle,
     http_bytes,
     http_request,
@@ -236,7 +237,7 @@ def _create_media_route(env: dict[str, Any], name: str) -> tuple[str, str]:
     status, body = http_request(
         "POST",
         f"{env['admin']}/api/v1/api-keys",
-        payload={"name": f"{name}-key", "model_ids": [route_id]},
+        payload={"name": f"{name}-key", "project_id": create_scoped_project(env["admin"], env["auth"], [route_id])},
         headers=env["auth"],
     )
     assert status == 200, body

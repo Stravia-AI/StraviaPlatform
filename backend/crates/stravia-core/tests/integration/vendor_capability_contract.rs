@@ -52,6 +52,7 @@ struct TestHarness {
     _data_dir: tempfile::TempDir,
     gateway: Gateway,
     key_id: String,
+    project_id: String,
     token: String,
     endpoint: String,
     server: tokio::task::JoinHandle<()>,
@@ -84,6 +85,7 @@ impl TestHarness {
                 project_id: None,
                 rpm_limit: None,
                 expires_at: None,
+                history_recall_enabled: false,
                 transparent_injection_enabled: false,
                 spend_limit: None,
             })
@@ -108,6 +110,7 @@ impl TestHarness {
             _data_dir: data_dir,
             gateway,
             key_id: key.id,
+            project_id: key.project_id,
             token: key.token,
             endpoint,
             server,
@@ -124,11 +127,27 @@ impl TestHarness {
                 project_id: None,
                 rpm_limit: None,
                 expires_at: None,
+                history_recall_enabled: false,
                 transparent_injection_enabled: false,
                 spend_limit: None,
             })
             .await?;
         Ok((key.id, key.token))
+    }
+
+    async fn allow_routes(&self, model_ids: Vec<String>) -> anyhow::Result<()> {
+        self.gateway
+            .admin()
+            .update_project(
+                &self.project_id,
+                stravia_core::db::models::UpdateProject {
+                    allow_all_models: Some(false),
+                    model_ids: Some(model_ids),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        Ok(())
     }
 
     async fn connect(&self) -> McpClient {
@@ -2879,14 +2898,7 @@ async fn pure_image_vendor_stores_real_owned_png_and_cannot_chat() -> anyhow::Re
         "foreign Artifact references must be rejected before Vendor execution"
     );
 
-    harness
-        .gateway
-        .admin()
-        .update_api_key(
-            &harness.key_id,
-            serde_json::from_value(json!({"model_ids":[route.id.clone()]}))?,
-        )
-        .await?;
+    harness.allow_routes(vec![route.id.to_string()]).await?;
     let calls_before_chat = upstream.call_count("/image").await;
     let response = reqwest::Client::new()
         .post(harness.endpoint.trim_end_matches("/mcp").to_owned() + "/v1/responses")
@@ -3024,14 +3036,7 @@ async fn model_turn_guest_input_error(
             },
         )
         .await?;
-    harness
-        .gateway
-        .admin()
-        .update_api_key(
-            &harness.key_id,
-            serde_json::from_value(json!({"model_ids":[route.id]}))?,
-        )
-        .await?;
+    harness.allow_routes(vec![route.id.to_string()]).await?;
 
     // 重复独立请求可暴露错误累计的健康失败；每次仍应恰好尝试一次不适配的首选 Target。
     let request_count = if should_fail_over { 7 } else { 1 };
@@ -3231,14 +3236,10 @@ async fn mixed_capability_channel_keeps_image_only_models_out_of_chat() -> anyho
         )
         .await?;
     harness
-        .gateway
-        .admin()
-        .update_api_key(
-            &harness.key_id,
-            serde_json::from_value(json!({
-                "model_ids":[image_route.id.clone(), failover_route.id.clone()]
-            }))?,
-        )
+        .allow_routes(vec![
+            image_route.id.to_string(),
+            failover_route.id.to_string(),
+        ])
         .await?;
 
     configure_image_generation(&harness.gateway, &image_route.model_id).await?;
@@ -3434,12 +3435,7 @@ async fn compatible_update_keeps_search_and_image_retries_on_the_pinned_componen
     configure_external_search(&harness.gateway, &search_route.model_id).await?;
     configure_image_generation(&harness.gateway, &image_route.model_id).await?;
     harness
-        .gateway
-        .admin()
-        .update_api_key(
-            &harness.key_id,
-            serde_json::from_value(json!({"model_ids":[image_route.id.clone()]}))?,
-        )
+        .allow_routes(vec![image_route.id.to_string()])
         .await?;
 
     let (search_entered, search_release, search_responded) = upstream
@@ -3579,12 +3575,7 @@ async fn compatible_update_keeps_search_and_image_failover_on_the_supplier_compo
     configure_external_search(&harness.gateway, &search_route.model_id).await?;
     configure_image_generation(&harness.gateway, &image_route.model_id).await?;
     harness
-        .gateway
-        .admin()
-        .update_api_key(
-            &harness.key_id,
-            serde_json::from_value(json!({"model_ids":[image_route.id.clone()]}))?,
-        )
+        .allow_routes(vec![image_route.id.to_string()])
         .await?;
 
     let (search_entered, search_release, search_responded) = primary_upstream
@@ -3716,12 +3707,7 @@ async fn incompatible_update_cancels_search_and_image_retry_backoff_without_repl
     configure_external_search(&harness.gateway, &search_route.model_id).await?;
     configure_image_generation(&harness.gateway, &image_route.model_id).await?;
     harness
-        .gateway
-        .admin()
-        .update_api_key(
-            &harness.key_id,
-            serde_json::from_value(json!({"model_ids":[image_route.id.clone()]}))?,
-        )
+        .allow_routes(vec![image_route.id.to_string()])
         .await?;
 
     let (search_entered, search_release, search_responded) = upstream
@@ -3987,12 +3973,7 @@ async fn incompatible_update_cancels_late_inference_search_and_image_without_har
     configure_external_search(&harness.gateway, &search_route.model_id).await?;
     configure_image_generation(&harness.gateway, &image_route.model_id).await?;
     harness
-        .gateway
-        .admin()
-        .update_api_key(
-            &harness.key_id,
-            serde_json::from_value(json!({"model_ids":[image_route.id.clone()]}))?,
-        )
+        .allow_routes(vec![image_route.id.to_string()])
         .await?;
 
     let (infer_entered, infer_release, infer_responded) = updating_upstream
@@ -4261,6 +4242,7 @@ async fn newer_builtin_removes_bound_search_and_media_without_confirmation_or_re
             project_id: Some(project.id),
             rpm_limit: None,
             expires_at: None,
+            history_recall_enabled: false,
             transparent_injection_enabled: false,
             spend_limit: None,
         })
@@ -4470,6 +4452,7 @@ async fn dedicated_profile_wholly_replaces_base_and_never_falls_back_when_its_ar
             project_id: Some(project.id),
             rpm_limit: None,
             expires_at: None,
+            history_recall_enabled: false,
             transparent_injection_enabled: false,
             spend_limit: None,
         })
@@ -4662,6 +4645,7 @@ async fn dedicated_profile_wholly_replaces_base_and_never_falls_back_when_its_ar
             project_id: Some(project.id),
             rpm_limit: None,
             expires_at: None,
+            history_recall_enabled: false,
             transparent_injection_enabled: false,
             spend_limit: None,
         })
@@ -4902,12 +4886,7 @@ async fn manually_installed_codex_component_reuses_one_connection_for_search_and
     configure_external_search(&harness.gateway, &search_route.model_id).await?;
     configure_image_generation(&harness.gateway, &image_route.model_id).await?;
     harness
-        .gateway
-        .admin()
-        .update_api_key(
-            &harness.key_id,
-            serde_json::from_value(json!({"model_ids":[route.id.clone()]}))?,
-        )
+        .allow_routes(vec![route.id.to_string(), image_route.id.to_string()])
         .await?;
 
     upstream
@@ -5567,14 +5546,7 @@ async fn manually_installed_codex_component_continues_client_tool_results_on_one
         stravia_core::db::models::RoutePurpose::Inference,
     )
     .await?;
-    harness
-        .gateway
-        .admin()
-        .update_api_key(
-            &harness.key_id,
-            serde_json::from_value(json!({"model_ids":[route.id.clone()]}))?,
-        )
-        .await?;
+    harness.allow_routes(vec![route.id.to_string()]).await?;
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))

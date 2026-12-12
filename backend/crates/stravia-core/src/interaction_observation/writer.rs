@@ -1803,7 +1803,7 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                     // Run Attribution owns the placement decision end to end; the
                     // writer only persists the outcome and publishes it.
                     let mut decision = attribution
-                        .admit(&start, &mut facts, received_at, now)
+                        .admit(metadata.project_id.as_deref(), &start, &mut facts, received_at, now)
                         .await;
                     drop(interaction_id.send_replace(Some(decision.interaction_id.clone())));
                     if decision.fingerprint_gap

@@ -236,6 +236,7 @@ async fn cursor_validation_and_expiry_cannot_bypass_snapshot_ownership() {
             name: "Snapshot other owner".into(),
             rpm_limit: None,
             expires_at: None,
+            history_recall_enabled: false,
             transparent_injection_enabled: false,
             spend_limit: None,
         })

@@ -925,6 +925,7 @@ async fn public_model_input_snapshots_media_without_scanning_text() {
             name: "attachment-owner".into(),
             rpm_limit: None,
             expires_at: None,
+            history_recall_enabled: false,
             transparent_injection_enabled: false,
             spend_limit: None,
         })
@@ -1219,6 +1220,7 @@ async fn public_gemini_generated_media_is_reusable_without_inline_history() {
                 project_id: None,
                 rpm_limit: None,
                 expires_at: None,
+                history_recall_enabled: false,
                 transparent_injection_enabled: false,
                 spend_limit: None,
             })

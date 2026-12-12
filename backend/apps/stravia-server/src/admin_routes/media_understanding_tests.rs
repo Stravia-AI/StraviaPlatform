@@ -695,6 +695,7 @@ async fn audio_understanding_stt_bridge_e2e_cache_miss_hit_route_switch_and_isol
             key: None,
             rpm_limit: Some(1),
             spend_limit: None,
+            history_recall_enabled: false,
             transparent_injection_enabled: true,
             expires_at: None,
         })

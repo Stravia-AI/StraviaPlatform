@@ -73,14 +73,15 @@ pub(super) fn root_header(total: u64, retention_days: u32) -> String {
     )
 }
 
-pub(super) fn chain_line(chain: &RecallChain, preview: &str) -> String {
+/// 使用首个成员的凭据快照渲染链路模型名，预览已经过同一快照脱敏。
+pub(super) fn chain_line(chain: &RecallChain, preview: &str, secrets: &KnownSecrets) -> String {
     format!(
         "- {} {HISTORY_ROOT}{}/ · {} · {} · {} · {preview}",
         timestamp(chain.last_active_at),
         chain.root_id,
         plural(chain.interactions, "interaction", "interactions"),
         single_line(&chain.status),
-        single_line(model_name(chain.model.as_deref())),
+        single_line(&secrets.replace(model_name(chain.model.as_deref()))),
     )
 }
 
@@ -98,13 +99,14 @@ pub(super) fn member_line(
     member: &RecallMember,
     previous: Option<&str>,
     preview: &str,
+    secrets: &KnownSecrets,
 ) -> String {
     let mut line = format!(
         "- {} {HISTORY_ROOT}{root_id}/{} · {} · {} · {preview}",
         timestamp(member.started_at),
         member.id,
         single_line(&member.status),
-        single_line(model_name(member.model.as_deref())),
+        single_line(&secrets.replace(model_name(member.model.as_deref()))),
     );
     if let Some(parent) = member.parent_id.as_deref()
         && previous != Some(parent)
@@ -551,7 +553,7 @@ impl<'a> Transcript<'a> {
                 self.result(
                     &mut body,
                     number,
-                    &single_line(status),
+                    &single_line(&self.secrets.replace(status)),
                     payload.get("content").unwrap_or(&Value::Null),
                 );
             }
@@ -571,7 +573,7 @@ impl<'a> Transcript<'a> {
                 if let (Some(code), Some(_)) =
                     (str_field(error, "code"), str_field(error, "message"))
                 {
-                    summary.push_str(&format!(" ({})", single_line(code)));
+                    summary.push_str(&format!(" ({})", single_line(&self.secrets.replace(code))));
                 }
                 body.push(format!("> run failed: {summary}"));
             }
@@ -584,7 +586,11 @@ impl<'a> Transcript<'a> {
             let run = self.interaction.runs().get(run_id);
             lines.push(format!(
                 "--- run · {} · {}",
-                single_line(model_name(run.and_then(|run| run.model.as_deref()))),
+                single_line(
+                    &self
+                        .secrets
+                        .replace(model_name(run.and_then(|run| run.model.as_deref())))
+                ),
                 timestamp(run.map_or(event.occurred_at, |run| run.started_at)),
             ));
             state.run = Some(run_id.to_owned());
@@ -662,7 +668,7 @@ pub(super) fn tool_file(
                     .and_then(Value::as_i64)
                     .unwrap_or_else(|| event.occurred_at.saturating_sub(call.occurred_at));
                 vec![(
-                    single_line(status),
+                    single_line(&secrets.replace(status)),
                     format!("{duration} ms"),
                     event.payload.get("content").unwrap_or(&Value::Null),
                 )]

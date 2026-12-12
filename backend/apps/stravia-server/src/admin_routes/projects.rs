@@ -175,40 +175,6 @@ pub(super) async fn update_project_media_generation_speech_override_handler(
     }
 }
 
-pub(super) async fn update_project_history_recall_override_handler(
-    State(gw): State<Gateway>,
-    Path(id): Path<String>,
-    Json(input): Json<stravia_core::FeatureOverride<stravia_core::HistoryRecallProjectOverride>>,
-) -> impl IntoResponse {
-    match gw
-        .admin()
-        .update_project_history_recall_override(&id, input)
-        .await
-    {
-        Ok(value) => Json(serde_json::json!({ "data": value })).into_response(),
-        Err(e) => err(e),
-    }
-}
-
-pub(super) async fn get_history_recall_config_handler(
-    State(gw): State<Gateway>,
-) -> impl IntoResponse {
-    match gw.admin().get_history_recall_config().await {
-        Ok(value) => Json(serde_json::json!({ "data": value })).into_response(),
-        Err(e) => err(e),
-    }
-}
-
-pub(super) async fn update_history_recall_config_handler(
-    State(gw): State<Gateway>,
-    Json(input): Json<stravia_core::HistoryRecallConfig>,
-) -> impl IntoResponse {
-    match gw.admin().update_history_recall_config(input).await {
-        Ok(value) => Json(serde_json::json!({ "data": value })).into_response(),
-        Err(e) => err(e),
-    }
-}
-
 pub(super) async fn update_project_reversible_redaction_override_handler(
     State(gw): State<Gateway>,
     Path(id): Path<String>,

@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::ops::Range;
 
+use stravia_credential_protection::KnownSecrets;
 use stravia_runtime_contract::hook::PlatformToolError;
 use stravia_web_access_contract::read_path::HISTORY_ROOT;
 
@@ -166,6 +167,7 @@ impl Recall<'_> {
         interaction: &RecallInteraction<'_>,
         segments: &'s [SearchSegment],
         query: &ParsedQuery,
+        secrets: &KnownSecrets,
     ) -> Result<Vec<(&'s SearchSegment, RenderedHit)>, PlatformToolError> {
         let mut spots = vec![None; segments.len()];
         let mut remaining = segments.len();
@@ -179,7 +181,7 @@ impl Recall<'_> {
         );
         // 转录摘要只能在遍历到对应事件时生成，按位置缓存；工具文件在选定后再读取。
         let mut transcript_hits: HashMap<HitSpot, RenderedHit> = HashMap::new();
-        let transcript = Transcript::new(interaction, &self.secrets);
+        let transcript = Transcript::new(interaction, secrets);
         let mut walker = self
             .walker(transcript, interaction, &ChunkMark::header())
             .await?;
@@ -244,12 +246,7 @@ impl Recall<'_> {
                                 .await
                                 .map_err(storage)?
                                 .ok_or_else(changed_during_search)?;
-                            entry.insert(render::tool_file(
-                                interaction,
-                                number,
-                                &tool,
-                                &self.secrets,
-                            ))
+                            entry.insert(render::tool_file(interaction, number, &tool, secrets))
                         }
                     };
                     let selected = lines

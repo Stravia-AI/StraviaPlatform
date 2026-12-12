@@ -23,6 +23,7 @@ async fn merged_full_read_scope_does_not_count_as_client_declaration() {
             rpm_limit: None,
             expires_at: None,
             transparent_injection_enabled: true,
+            history_recall_enabled: true,
             spend_limit: None,
         })
         .await
@@ -95,6 +96,7 @@ async fn disabled_transparent_injection_does_not_expose_history_reader() {
             rpm_limit: None,
             expires_at: None,
             transparent_injection_enabled: false,
+            history_recall_enabled: true,
             spend_limit: None,
         })
         .await
@@ -102,13 +104,7 @@ async fn disabled_transparent_injection_does_not_expose_history_reader() {
     let (url, _, requests) =
         serve_openai_sequence_with_requests(vec![openai_response("Done.")]).await;
     let route_id = configure_route_with_id(&gateway, "disabled-history", &[url]).await;
-    admin
-        .update_api_key(
-            &key.id,
-            serde_json::from_value(serde_json::json!({"model_ids": [route_id]})).unwrap(),
-        )
-        .await
-        .expect("bind model");
+    bind_test_route(&gateway, route_id).await;
     let mut user = stravia_runtime_contract::protocol::ir::AiItem::output_text("Hello");
     user.role = stravia_runtime_contract::protocol::ir::Role::User;
     let response = execute_non_stream_request_with_headers(
@@ -152,12 +148,16 @@ async fn internal_agent_reader_cannot_access_history_for_history_key() {
             rpm_limit: None,
             expires_at: None,
             transparent_injection_enabled: true,
+            history_recall_enabled: true,
             spend_limit: None,
         })
         .await
         .expect("API key");
-    let read = crate::mcp::read::ReadTool::new(&gateway);
-    let adapter = PlatformToolAgentAdapter::new(std::sync::Arc::new(read), 1);
+    let read = crate::web_access::internal_platform_tools(&gateway)
+        .into_iter()
+        .find(|tool| tool.external_name() == "StraviaRead")
+        .expect("internal reader");
+    let adapter = PlatformToolAgentAdapter::new(read, 1);
     let error = adapter
         .execute(
             AgentToolContext {
@@ -171,19 +171,19 @@ async fn internal_agent_reader_cannot_access_history_for_history_key() {
         .await
         .expect_err("agent history read must be rejected");
     assert!(
-        error.message.contains(
-            "History Recall is only available through this API key's transparent injection."
-        ),
+        error
+            .message
+            .contains("History Recall is disabled for this API key."),
         "{error}"
     );
     drop(adapter);
     close_test_gateway(gateway, data_dir).await;
 }
 
-/// Key 选中「历史回看」时注入的 StraviaRead 才带历史范围；只开基础读取时历史路径被拒绝。
+/// 显式声明不依赖透明注入；两种入口都必须按 Key 授权展示和执行。
 #[tokio::test]
-async fn history_recall_injection_gates_history_paths_in_transparent_read() {
-    for history in [true, false] {
+async fn history_recall_follows_key_for_explicit_and_transparent_read() {
+    for (explicit, history) in [(true, true), (true, false), (false, true), (false, false)] {
         let data_dir = tempfile::tempdir().expect("temporary data directory");
         let gateway = Gateway::new(crate::config::GatewayConfig {
             data_dir: data_dir.path().to_owned(),
@@ -192,7 +192,6 @@ async fn history_recall_injection_gates_history_paths_in_transparent_read() {
         .await
         .expect("Gateway");
         let admin = gateway.admin();
-        let _ = history;
         let key = admin
             .create_api_key(crate::db::models::CreateApiKey {
                 project_id: None,
@@ -200,7 +199,8 @@ async fn history_recall_injection_gates_history_paths_in_transparent_read() {
                 name: "History reader".into(),
                 rpm_limit: None,
                 expires_at: None,
-                transparent_injection_enabled: true,
+                transparent_injection_enabled: !explicit,
+                history_recall_enabled: history,
                 spend_limit: None,
             })
             .await
@@ -218,20 +218,24 @@ async fn history_recall_injection_gates_history_paths_in_transparent_read() {
         let (url, _, requests) =
             serve_openai_sequence_with_requests(vec![first, openai_response("Done.")]).await;
         let route_id = configure_route_with_id(&gateway, "history-reader", &[url]).await;
-        admin
-            .update_api_key(
-                &key.id,
-                serde_json::from_value(serde_json::json!({"model_ids": [route_id]})).unwrap(),
-            )
-            .await
-            .expect("bind model");
+        bind_test_route(&gateway, route_id).await;
         let mut user =
             stravia_runtime_contract::protocol::ir::AiItem::output_text("What did we do before?");
         user.role = stravia_runtime_contract::protocol::ir::Role::User;
+        let mut request = AiRequest::new("history-reader", vec![user]);
+        if explicit {
+            request.tools = Some(vec![stravia_runtime_contract::protocol::ir::ToolSpec {
+                name: "StraviaRead".into(),
+                description: None,
+                parameters: serde_json::json!({"type": "object"}),
+                strict: None,
+                defer_loading: None,
+            }]);
+        }
         let response = execute_non_stream_request_with_headers(
             gateway.clone(),
             bearer_headers(&key.token),
-            AiRequest::new("history-reader", vec![user]),
+            request,
         )
         .await;
         let status = response.status();
@@ -278,9 +282,7 @@ async fn history_recall_injection_gates_history_paths_in_transparent_read() {
                 );
             } else {
                 assert!(
-                    result.contains(
-                        "History Recall is only available through this API key's transparent injection."
-                    ),
+                    result.contains("History Recall is disabled for this API key."),
                     "{result}"
                 );
             }

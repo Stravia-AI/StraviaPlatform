@@ -14,6 +14,8 @@ export interface ApiKey {
   spend_available?: string | null
   is_enabled: boolean
   transparent_injection_enabled: boolean
+  /** Grants read-only recall of retained interactions recorded in this project, across all keys. */
+  history_recall_enabled: boolean
   expires_at?: string | null
   created_at: string
   updated_at: string
@@ -26,6 +28,8 @@ export interface CreateApiKey {
   rpm_limit?: number | null
   spend_limit?: string | null
   transparent_injection_enabled: boolean
+  /** Project-wide history access is off unless explicitly granted. */
+  history_recall_enabled?: boolean
   expires_at?: string
 }
 
@@ -37,5 +41,7 @@ export interface UpdateApiKey {
   spend_limit?: string | null
   is_enabled?: boolean
   transparent_injection_enabled?: boolean
+  /** Omit to preserve the grant. Changing projects always revokes it, even when true is sent. */
+  history_recall_enabled?: boolean
   expires_at?: string
 }

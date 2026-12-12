@@ -2,6 +2,7 @@ import { expect, test, type Locator, type Page, type Route } from '@playwright/t
 
 import { prepareApp } from './prepare-app'
 
+const windowEndpoints = ['api-keys', 'models', 'overview', 'projects', 'providers', 'series']
 const HOUR = 3_600_000
 const NOW = Date.UTC(2026, 9, 11, 12, 7)
 const LIVE_END = Date.UTC(2026, 9, 11, 12, 15)
@@ -86,7 +87,7 @@ async function expectWindow(requests: URL[], window: Window) {
       )
       return [...new Set(matching.map((url) => url.pathname.split('/').at(-1)))].sort()
     })
-    .toEqual(['api-keys', 'models', 'overview', 'providers', 'series'])
+    .toEqual(windowEndpoints)
   for (const url of requests) {
     expect(url.searchParams.has('start_at')).toBe(true)
     expect(url.searchParams.has('end_at')).toBe(true)
@@ -210,17 +211,16 @@ test.describe('statistics absolute time windows', () => {
       const before = requests.length
       // Latency owns the selected interval even when activity uses the same grain.
       // Register selected-window response boundaries before acting; activity is checked separately.
-      const responses = (cachedGeneration ? [] : ['overview', 'series', 'models', 'providers', 'api-keys']).map(
-        (endpoint) =>
-          page.waitForResponse((response) => {
-            const url = new URL(response.url())
-            return (
-              url.pathname === `/api/v1/stats/${endpoint}` &&
-              Number(url.searchParams.get('start_at')) === window.start &&
-              Number(url.searchParams.get('end_at')) === window.end &&
-              (endpoint !== 'series' || url.searchParams.get('bucket') === '3600')
-            )
-          }),
+      const responses = (cachedGeneration ? [] : windowEndpoints).map((endpoint) =>
+        page.waitForResponse((response) => {
+          const url = new URL(response.url())
+          return (
+            url.pathname === `/api/v1/stats/${endpoint}` &&
+            Number(url.searchParams.get('start_at')) === window.start &&
+            Number(url.searchParams.get('end_at')) === window.end &&
+            (endpoint !== 'series' || url.searchParams.get('bucket') === '3600')
+          )
+        }),
       )
       await action()
       for (const response of await Promise.all(responses)) {

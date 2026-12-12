@@ -60,7 +60,7 @@ CREATE TABLE api_keys (
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 , transparent_injection_enabled INTEGER NOT NULL DEFAULT 0, rpm_limit INTEGER CHECK (rpm_limit IS NULL OR rpm_limit > 0), spend_limit_nanos INTEGER
-    CHECK (spend_limit_nanos IS NULL OR spend_limit_nanos > 0), project_id TEXT REFERENCES projects(id) ON DELETE RESTRICT);
+    CHECK (spend_limit_nanos IS NULL OR spend_limit_nanos > 0), project_id TEXT REFERENCES projects(id) ON DELETE RESTRICT, history_recall_enabled INTEGER NOT NULL DEFAULT 0);
 
 CREATE TABLE artifact_download_grants (
     token_hash TEXT PRIMARY KEY,
@@ -3369,11 +3369,13 @@ END;
 CREATE TRIGGER api_keys_boolean_insert BEFORE INSERT ON api_keys
 WHEN (typeof(NEW.is_enabled) <> 'integer' OR NEW.is_enabled NOT IN (0, 1))
   OR (typeof(NEW.transparent_injection_enabled) <> 'integer' OR NEW.transparent_injection_enabled NOT IN (0, 1))
+  OR (typeof(NEW.history_recall_enabled) <> 'integer' OR NEW.history_recall_enabled NOT IN (0, 1))
 BEGIN SELECT RAISE(ABORT, 'invalid boolean value'); END;
 
 CREATE TRIGGER api_keys_boolean_update BEFORE UPDATE ON api_keys
 WHEN (typeof(NEW.is_enabled) <> 'integer' OR NEW.is_enabled NOT IN (0, 1))
   OR (typeof(NEW.transparent_injection_enabled) <> 'integer' OR NEW.transparent_injection_enabled NOT IN (0, 1))
+  OR (typeof(NEW.history_recall_enabled) <> 'integer' OR NEW.history_recall_enabled NOT IN (0, 1))
 BEGIN SELECT RAISE(ABORT, 'invalid boolean value'); END;
 
 CREATE TRIGGER api_keys_project_id_default_insert

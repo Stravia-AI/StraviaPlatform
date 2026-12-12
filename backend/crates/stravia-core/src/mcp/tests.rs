@@ -297,6 +297,7 @@ async fn test_app_with_tools(mcp_tools: Vec<Arc<dyn McpTool>>) -> TestApp {
             rpm_limit: None,
             expires_at: None,
             transparent_injection_enabled: true,
+            history_recall_enabled: false,
             spend_limit: None,
         })
         .await
@@ -362,6 +363,7 @@ async fn set_rpm_limit(app: &TestApp, limit: i32) {
                 rpm_limit: Some(Some(limit)),
                 is_enabled: None,
                 transparent_injection_enabled: None,
+                history_recall_enabled: None,
                 expires_at: None,
                 spend_limit: None,
             },
@@ -453,6 +455,7 @@ async fn media_test_app_with_answer(
             rpm_limit: None,
             expires_at: None,
             transparent_injection_enabled: false,
+            history_recall_enabled: false,
             spend_limit: None,
         })
         .await
@@ -649,48 +652,53 @@ fn registry_rejects_non_object_schemas() {
 }
 
 #[tokio::test]
-async fn mcp_tools_list_does_not_advertise_history_for_history_key() {
+async fn mcp_history_advertisement_and_reads_follow_live_key_permission() {
     let app = test_app().await;
-    let project_id =
-        isolate_mcp_key_project(&app.gateway, &app.key_id, "History MCP project", Vec::new()).await;
-    app.gateway
-        .admin()
-        .update_project_history_recall_override(
-            &project_id,
-            crate::project_features::FeatureOverride::Override(
-                crate::project_features::HistoryRecallProjectOverride { enabled: true },
-            ),
-        )
-        .await
-        .expect("enable project History Recall");
+    let admin = app.gateway.admin();
     let client = connect(&app).await;
-    let listed = client.list_tools(None).await.expect("tools/list");
-    let reader = listed
-        .tools
-        .iter()
-        .find(|tool| tool.name == "StraviaRead")
-        .expect("MCP reader");
-    let advertised = serde_json::to_string(reader).expect("reader description and schema");
-    let denied = client
-        .call_tool(
-            CallToolRequestParams::new("StraviaRead").with_arguments(
-                json!({"path": "stravia://history/"})
-                    .as_object()
-                    .unwrap()
-                    .clone(),
-            ),
-        )
-        .await
-        .expect("MCP history rejection");
-    assert_eq!(
-        (
-            advertised.contains("stravia://history/"),
-            advertised.contains("History Recall"),
-            denied.is_error,
-        ),
-        (false, false, Some(true)),
-        "MCP History boundary: description={advertised}; call={denied:?}",
-    );
+    for enabled in [true, false] {
+        admin
+            .update_api_key(
+                &app.key_id,
+                crate::db::models::UpdateApiKey {
+                    transparent_injection_enabled: Some(false),
+                    history_recall_enabled: Some(enabled),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("configure API key History Recall independently of injection");
+        let listed = client.list_tools(None).await.expect("tools/list");
+        let reader = listed
+            .tools
+            .iter()
+            .find(|tool| tool.name == "StraviaRead")
+            .expect("MCP reader");
+        let advertised = serde_json::to_string(reader).expect("reader description and schema");
+        assert_eq!(advertised.contains("stravia://history/"), enabled);
+        assert_eq!(advertised.contains("History Recall"), enabled);
+        let result = client
+            .call_tool(
+                CallToolRequestParams::new("StraviaRead").with_arguments(
+                    json!({"path": "stravia://history/"})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                ),
+            )
+            .await
+            .expect("MCP history result");
+        assert_eq!(result.is_error, Some(!enabled), "{result:?}");
+        let body = serde_json::to_string(&result).unwrap();
+        if enabled {
+            assert!(body.contains("# stravia://history/ · "), "{body}");
+        } else {
+            assert!(
+                body.contains("History Recall is disabled for this API key."),
+                "{body}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -1341,6 +1349,7 @@ async fn artifact_download_remains_available_without_media_and_rejects_other_pri
             rpm_limit: None,
             expires_at: None,
             transparent_injection_enabled: false,
+            history_recall_enabled: false,
             spend_limit: None,
         })
         .await
@@ -1601,6 +1610,7 @@ async fn mcp_transport_preserves_bearer_only_authentication_mappings() {
                 rpm_limit: None,
                 is_enabled: Some(false),
                 transparent_injection_enabled: None,
+                history_recall_enabled: None,
                 expires_at: None,
                 spend_limit: None,
             },
@@ -1669,6 +1679,7 @@ async fn expired_mcp_credential_uses_canonical_unauthorized_status() {
                 rpm_limit: None,
                 is_enabled: None,
                 transparent_injection_enabled: None,
+                history_recall_enabled: None,
                 expires_at: Some(Some("2000-01-01T00:00:00Z".into())),
                 spend_limit: None,
             },
@@ -1775,6 +1786,7 @@ async fn standalone_mcp_observation_records_authenticated_project_snapshot() {
             rpm_limit: None,
             spend_limit: None,
             transparent_injection_enabled: false,
+            history_recall_enabled: false,
             expires_at: None,
         })
         .await
@@ -1855,6 +1867,7 @@ async fn generate_tool_project_override_on_when_global_default_off() {
             rpm_limit: None,
             spend_limit: None,
             transparent_injection_enabled: false,
+            history_recall_enabled: false,
             expires_at: None,
         })
         .await
@@ -1961,6 +1974,7 @@ async fn agent_call_mcp_tool_project_override_on_when_global_default_off() {
             rpm_limit: None,
             spend_limit: None,
             transparent_injection_enabled: false,
+            history_recall_enabled: false,
             expires_at: None,
         })
         .await

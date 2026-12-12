@@ -4,8 +4,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 
 use stravia_runtime_contract::hook::{
-    PlatformTool, PlatformToolError, PlatformToolOutput, ReadExposureScope, ToolExecutionContext,
-    ToolId,
+    PlatformTool, PlatformToolError, PlatformToolOutput, ToolExecutionContext, ToolId,
 };
 use stravia_web_access_contract::{
     DEFAULT_SEARCH_RESULTS, STRAVIA_READ_TOOL_ID, STRAVIA_READ_TOOL_NAME,
@@ -82,7 +81,7 @@ impl PlatformTool for InternalReadTool {
     async fn execute(
         &self,
         arguments: Value,
-        mut context: ToolExecutionContext,
+        context: ToolExecutionContext,
     ) -> Result<PlatformToolOutput, PlatformToolError> {
         let request = match decode_read_input(arguments) {
             Ok(request) => request,
@@ -93,14 +92,12 @@ impl PlatformTool for InternalReadTool {
             }
         };
         if is_history_path(&request.path) {
-            context.read_scope = ReadExposureScope::FULL;
             return self.reader.read_input(request, context).await;
         }
         let target = parse_read_input(&request)
             .map_err(|error| PlatformToolError::new(error.to_string()))?;
         // 搜索续接由内部路由器统一拒绝（需要 Turn 类型），媒体续接与资源读取一并交给它。
         let ReadTarget::Search(search) = target else {
-            context.read_scope = ReadExposureScope::FULL;
             return self.reader.read_target(target, context).await;
         };
         let response = match self

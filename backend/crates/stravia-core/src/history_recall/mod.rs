@@ -1,8 +1,6 @@
-//! 历史回看：把同一 Principal 的交互链路当作只读文件树提供给注入的 StraviaRead。
-//!
-//! 唯一入口 [`read`] 按 Principal 与已解析的历史路径返回一页输出或一个错误；成员规则在
-//! Observation 存储里，目录、转录、工具文件的渲染与分页、凭据替换都在本模块内部。
-//! 调用方负责执行范围校验（只有透明注入的历史范围能到达这里）。
+//! 历史回看：把同一项目的交互链路作为只读文件树提供给 StraviaRead。
+//! 调用方校验 API Key 权限；Observation 按交互发生时的项目归属筛选成员。
+//! 读取者和来源主体的凭据映射只用于脱敏，不授予跨主体还原权限。
 
 pub(crate) mod index;
 mod page;
@@ -13,9 +11,12 @@ mod search_text;
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use stravia_credential_protection::KnownSecrets;
+use stravia_credential_protection::{KnownSecrets, store::MappingStore};
+use stravia_runtime_contract::redaction::RedactionError;
 use stravia_runtime_contract::{Principal, hook::PlatformToolError};
 use stravia_web_access_contract::read_path::{HISTORY_ROOT, HistoryNode, HistoryPath};
 
@@ -31,48 +32,23 @@ const CHAIN_PAGE: usize = 50;
 const MEMBER_PAGE: usize = 100;
 const EVENT_BATCH: usize = 200;
 
-/// Global default setting key in `settings` table for History Recall (defaults to `false`).
-pub const HISTORY_RECALL_ENABLED_KEY: &str = "history_recall_enabled";
-
-pub(crate) async fn load_global_config(
-    settings: &dyn crate::storage::traits::SettingsStore,
-) -> anyhow::Result<crate::project_features::HistoryRecallConfig> {
-    let raw = settings.get(HISTORY_RECALL_ENABLED_KEY).await?;
-    let enabled = raw
-        .as_deref()
-        .is_some_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "true" | "1"));
-    Ok(crate::project_features::HistoryRecallConfig { enabled })
-}
-
-pub(crate) async fn save_global_config(
-    settings: &dyn crate::storage::traits::SettingsStore,
-    config: crate::project_features::HistoryRecallConfig,
-) -> anyhow::Result<crate::project_features::HistoryRecallConfig> {
-    settings
-        .set(
-            HISTORY_RECALL_ENABLED_KEY,
-            if config.enabled { "true" } else { "false" },
-        )
-        .await?;
-    Ok(config)
-}
-
-/// 读取一个历史路径。凭据映射在每次读取时重新加载，Key 的映射变化从下一次读取起生效。
+/// 读取已授权 Key 当前项目的历史路径，搜索时排除当前交互。
+/// 返回一页内容；路径、存储或凭据映射读取失败时返回工具错误，不输出未脱敏内容。
 pub(crate) async fn read(
     gateway: &crate::Gateway,
     principal: &Principal,
+    project_id: &str,
     path: HistoryPath,
     current_interaction: Option<&str>,
 ) -> Result<Value, PlatformToolError> {
     let secrets = KnownSecrets::load(&*gateway.redaction.mappings, principal)
         .await
-        .map_err(|error| {
-            tracing::warn!(error = %error, "history recall could not load credential mappings");
-            PlatformToolError::new("History Recall could not load credential mappings")
-        })?;
+        .map_err(mapping_error)?;
     let retention = gateway.retention();
     Recall {
         observation: &gateway.observation,
+        reader: principal.api_key_id(),
+        mappings: &*gateway.redaction.mappings,
         secrets,
         retention_days: retention.days(),
         current_interaction,
@@ -80,8 +56,13 @@ pub(crate) async fn read(
             .timestamp_millis()
             .saturating_sub(retention.window_millis()),
     }
-    .read(principal.api_key_id(), &path)
+    .read(project_id, &path)
     .await
+}
+
+fn mapping_error(error: RedactionError) -> PlatformToolError {
+    tracing::warn!(error = %error, "history recall could not load credential mappings");
+    PlatformToolError::new("History Recall could not load credential mappings")
 }
 
 fn unavailable() -> PlatformToolError {
@@ -119,6 +100,8 @@ struct SearchPageCursor {
 
 struct Recall<'a> {
     observation: &'a InteractionObservation,
+    reader: &'a str,
+    mappings: &'a dyn MappingStore,
     secrets: KnownSecrets,
     retention_days: u32,
     /// 发起检索的 Interaction；来自准入时的内存归属，由执行上下文传入。
@@ -128,8 +111,37 @@ struct Recall<'a> {
 }
 
 impl Recall<'_> {
-    async fn read(&self, principal: &str, path: &HistoryPath) -> Result<Value, PlatformToolError> {
-        let scope = self.observation.recall(principal, self.active_since);
+    async fn additional_secrets(
+        &self,
+        source: &Principal,
+    ) -> Result<Option<KnownSecrets>, PlatformToolError> {
+        if source.api_key_id() == self.reader {
+            return Ok(None);
+        }
+        self.secrets
+            .with_source(self.mappings, source)
+            .await
+            .map(Some)
+            .map_err(mapping_error)
+    }
+
+    /// 每次读取只缓存当页实际渲染的来源，不枚举项目中的其他 Key。
+    async fn source_secrets<'s>(
+        &'s self,
+        cache: &'s mut HashMap<Principal, KnownSecrets>,
+        source: &Principal,
+    ) -> Result<&'s KnownSecrets, PlatformToolError> {
+        if !cache.contains_key(source) {
+            let Some(secrets) = self.additional_secrets(source).await? else {
+                return Ok(&self.secrets);
+            };
+            cache.insert(source.clone(), secrets);
+        }
+        Ok(&cache[source])
+    }
+
+    async fn read(&self, project_id: &str, path: &HistoryPath) -> Result<Value, PlatformToolError> {
+        let scope = self.observation.recall(project_id, self.active_since);
         let address = path.node.address();
         let search_cursor = match &path.cursor {
             Some(encoded) => {
@@ -148,7 +160,7 @@ impl Recall<'_> {
         };
         if path.question.is_some() || search_cursor.is_some() {
             return self
-                .search(scope, principal, &address, path, search_cursor)
+                .search(scope, project_id, &address, path, search_cursor)
                 .await;
         }
         match &path.node {
@@ -175,7 +187,7 @@ impl Recall<'_> {
     async fn search(
         &self,
         scope: RecallScope<'_>,
-        principal: &str,
+        project_id: &str,
         address: &str,
         path: &HistoryPath,
         cursor: Option<SearchPageCursor>,
@@ -222,7 +234,7 @@ impl Recall<'_> {
             .unwrap_or_else(|| self.current_interaction.map(str::to_owned));
         let results = search_store::search(
             self.observation,
-            principal,
+            project_id,
             self.active_since,
             search_scope,
             &query,
@@ -281,6 +293,7 @@ impl Recall<'_> {
             .map(|hit| hit.id.clone())
             .collect::<Vec<_>>();
         let previews = scope.previews(&ids).await.map_err(storage)?;
+        let mut sources = HashMap::new();
         let mut oversized_line = false;
         let mut removed = false;
         let mut number = 0;
@@ -296,13 +309,16 @@ impl Recall<'_> {
             };
             number += 1;
             let transcript = format!("{HISTORY_ROOT}{}/{}", hit.root_id, hit.id);
-            let preview = render::preview(previews.get(&hit.id).map(String::as_str), &self.secrets);
+            let secrets = self
+                .source_secrets(&mut sources, interaction.principal())
+                .await?;
+            let preview = render::preview(previews.get(&hit.id).map(String::as_str), secrets);
             content.push_str(&format!(
                 "{number}. {transcript} · {} · {preview}\n",
                 render::timestamp(interaction.started_at())
             ));
             let rendered = self
-                .render_hits(&interaction, &hit.segments, &query)
+                .render_hits(&interaction, &hit.segments, &query, secrets)
                 .await?;
             for (segment, rendered_hit) in rendered {
                 oversized_line |= rendered_hit.after_first_page;
@@ -412,12 +428,12 @@ impl Recall<'_> {
         let previews = scope.previews(&heads).await.map_err(storage)?;
         let mut content = render::root_header(listing.total, self.retention_days);
         content.push('\n');
+        let mut sources = HashMap::new();
         for chain in &listing.chains {
-            let preview = render::preview(
-                previews.get(&chain.head_id).map(String::as_str),
-                &self.secrets,
-            );
-            content.push_str(&render::chain_line(chain, &preview));
+            let secrets = self.source_secrets(&mut sources, &chain.principal).await?;
+            let preview =
+                render::preview(previews.get(&chain.head_id).map(String::as_str), secrets);
+            content.push_str(&render::chain_line(chain, &preview, secrets));
             content.push('\n');
         }
         let next = Self::directory_next(
@@ -454,10 +470,13 @@ impl Recall<'_> {
         content.push('\n');
         // 分叉标记看上一行；新页的上一行就是游标里上一页的最后一行。
         let mut previous = after.as_ref().map(|(_, id)| id.as_str());
+        let mut sources = HashMap::new();
         for member in &listing.members {
-            let preview =
-                render::preview(previews.get(&member.id).map(String::as_str), &self.secrets);
-            content.push_str(&render::member_line(root_id, member, previous, &preview));
+            let secrets = self.source_secrets(&mut sources, &member.principal).await?;
+            let preview = render::preview(previews.get(&member.id).map(String::as_str), secrets);
+            content.push_str(&render::member_line(
+                root_id, member, previous, &preview, secrets,
+            ));
             content.push('\n');
             previous = Some(&member.id);
         }
@@ -484,7 +503,9 @@ impl Recall<'_> {
             .await
             .map_err(storage)?
             .ok_or_else(unavailable)?;
-        let lines = render::tool_file(interaction, index, &tool, &self.secrets);
+        let additional = self.additional_secrets(interaction.principal()).await?;
+        let secrets = additional.as_ref().unwrap_or(&self.secrets);
+        let lines = render::tool_file(interaction, index, &tool, secrets);
         let total = lines.len() as u64;
         let position = match &path.cursor {
             Some(encoded) => {
@@ -539,7 +560,9 @@ impl Recall<'_> {
         path: &HistoryPath,
         interaction: &RecallInteraction<'_>,
     ) -> Result<Value, PlatformToolError> {
-        let transcript = Transcript::new(interaction, &self.secrets);
+        let additional = self.additional_secrets(interaction.principal()).await?;
+        let secrets = additional.as_ref().unwrap_or(&self.secrets);
+        let transcript = Transcript::new(interaction, secrets);
         let (position, mark, check_through) = match &path.cursor {
             Some(encoded) => {
                 let cursor: FileCursor = page::decode(encoded)?;

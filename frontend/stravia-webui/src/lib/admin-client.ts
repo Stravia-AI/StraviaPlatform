@@ -24,8 +24,6 @@ import type {
   CreateProject,
   EffectiveProjectConfigView,
   FeatureOverride,
-  HistoryRecallConfig,
-  HistoryRecallProjectOverride,
   ImageUnderstandingOverride,
   MediaGenerationCapabilityConfig,
   Project,
@@ -841,12 +839,6 @@ export const admin = {
           `/projects/${encodeURIComponent(id)}/features/media-generation/speech`,
           input,
         ),
-      updateHistoryRecall: (id: string, input: FeatureOverride<HistoryRecallProjectOverride>) =>
-        request<EffectiveProjectConfigView>(
-          'PUT',
-          `/projects/${encodeURIComponent(id)}/features/history-recall`,
-          input,
-        ),
       updateReversibleRedaction: (id: string, input: FeatureOverride<ReversibleRedactionProjectOverride>) =>
         request<EffectiveProjectConfigView>(
           'PUT',
@@ -881,10 +873,6 @@ export const admin = {
           text,
         }),
     },
-  },
-  historyRecall: {
-    getConfig: () => request<HistoryRecallConfig>('GET', '/history-recall/config'),
-    updateConfig: (input: HistoryRecallConfig) => request<HistoryRecallConfig>('PUT', '/history-recall/config', input),
   },
   apiKeys: {
     list: () => request<ApiKey[]>('GET', '/api-keys'),

@@ -68,12 +68,11 @@ pub use gateway::{
 };
 pub use project::{NoopProjectLifecycleHook, ProjectLifecycleHook};
 pub use project_features::{
-    AudioUnderstandingOverride, EffectiveHistoryRecallView, EffectiveProjectConfig,
-    EffectiveProjectConfigResolver, EffectiveProjectConfigView, EffectiveReversibleRedactionConfig,
-    EffectiveReversibleRedactionView, FeatureOverride, FeatureOverrideMode, HistoryRecallConfig,
-    HistoryRecallProjectOverride, ImageUnderstandingOverride, MediaGenerationOverrides,
-    MediaUnderstandingOverrides, ProjectFeatureOverrides, ReversibleRedactionProjectOverride,
-    WebSearchOverride,
+    AudioUnderstandingOverride, EffectiveProjectConfig, EffectiveProjectConfigResolver,
+    EffectiveProjectConfigView, EffectiveReversibleRedactionConfig,
+    EffectiveReversibleRedactionView, FeatureOverride, FeatureOverrideMode,
+    ImageUnderstandingOverride, MediaGenerationOverrides, MediaUnderstandingOverrides,
+    ProjectFeatureOverrides, ReversibleRedactionProjectOverride, WebSearchOverride,
 };
 pub use stravia_media::{
     ExecutionLocation, FALLBACK_WORKER_UNAVAILABLE_TO_LOCAL, MediaOffloadError,

@@ -19,6 +19,7 @@ from urllib.request import Request, urlopen
 import pytest
 
 from tests.common.helpers import (
+    create_scoped_project,
     WebSession,
     download_observation_bundle,
     find_free_port,
@@ -33,6 +34,7 @@ from tests.common.helpers import (
     wait_until_ready,
 )
 from tests.e2e.admin.test_observations import (
+    _restart_observation_server,
     _client_errors,
     _create_route,
     _detail,
@@ -1151,7 +1153,7 @@ def _route_with_targets(
     status, body = http_request(
         "POST",
         f"{env['admin']}/api/v1/api-keys",
-        payload={"name": f"{model}-key", "model_ids": [route_id]},
+        payload={"name": f"{model}-key", "project_id": create_scoped_project(env["admin"], env["auth"], [route_id])},
         headers=env["auth"],
     )
     assert status == 200, body
@@ -1275,7 +1277,20 @@ def test_client_errors_classify_rejected_requests(admin_env: dict[str, Any]) -> 
 
 @pytest.mark.e2e
 @pytest.mark.admin
-def test_client_errors_classify_failed_requests(admin_env: dict[str, Any]) -> None:
+def test_client_errors_classify_failed_requests(admin_env: dict[str, Any], stravia_binary: Path) -> None:
+    quota_model = "observation-client-quota-suspended"
+    _, quota_key = _create_route(admin_env, quota_model, retry_budget=0)
+    quota_provider = _provider_id(admin_env, f"{quota_model}-provider")
+    database = Path(admin_env["data_dir"]) / "db" / "gateway.db"
+    with closing(sqlite3.connect(database)) as connection:
+        connection.execute(
+            "INSERT OR REPLACE INTO provider_allowance_suspensions(provider_id,suspended,triggered_keys,evidence_completed_at) VALUES(?,1,'[]',?)",
+            (quota_provider, int(time.time() * 1000)),
+        )
+        connection.commit()
+    # Direct fixture writes bypass the live suspension cache; load them before the measured requests.
+    _restart_observation_server(admin_env, stravia_binary)
+
     started_at = int(time.time() * 1000)
     admin_env["mock_server"].stream_error_release.clear()
 
@@ -1357,16 +1372,6 @@ def test_client_errors_classify_failed_requests(admin_env: dict[str, Any]) -> No
         )
     assert status >= 500
 
-    quota_model = "observation-client-quota-suspended"
-    _, quota_key = _create_route(admin_env, quota_model, retry_budget=0)
-    quota_provider = _provider_id(admin_env, f"{quota_model}-provider")
-    database = Path(admin_env["data_dir"]) / "db" / "gateway.db"
-    with closing(sqlite3.connect(database)) as connection:
-        connection.execute(
-            "INSERT OR REPLACE INTO provider_allowance_suspensions(provider_id,suspended,triggered_keys,evidence_completed_at) VALUES(?,1,'[]',?)",
-            (quota_provider, int(time.time() * 1000)),
-        )
-        connection.commit()
     status, _ = _proxy(
         admin_env,
         quota_key,
@@ -2037,10 +2042,8 @@ def test_upstream_errors_include_capability_attempts(admin_env: dict[str, Any]) 
             f"{admin_env['admin']}/api/v1/api-keys",
             payload={
                 "name": "observation-capability-key",
-                "model_ids": [vision_route],
-                "mcp_access_enabled": True,
+                "project_id": create_scoped_project(admin_env["admin"], admin_env["auth"], [vision_route]),
                 "transparent_injection_enabled": True,
-                "transparent_injections": ["media_understanding"],
             },
             headers=admin_env["auth"],
         )

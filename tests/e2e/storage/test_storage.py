@@ -12,6 +12,7 @@ import pytest
 
 from tests.common.helpers import (
     WebSession,
+    create_scoped_project,
     find_free_port,
     http_request,
     initialize_server,
@@ -348,7 +349,7 @@ def test_postgres_installs_schema_and_reconnects_without_replacing_owner(
                     f"{admin_base}/api/v1/api-keys",
                     payload={
                         "name": "postgres-server-e2e-key",
-                        "model_ids": [model_id],
+                        "project_id": create_scoped_project(admin_base, headers, [model_id]),
                     },
                     headers=headers,
                 )

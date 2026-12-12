@@ -11,7 +11,7 @@ from urllib.request import Request, urlopen
 
 import pytest
 
-from tests.common.helpers import http_request
+from tests.common.helpers import create_scoped_project, http_request
 from tests.e2e.admin.test_observations import _create_route
 
 ROOT = "stravia://history/"
@@ -153,9 +153,9 @@ def activity_env(admin_env: dict[str, Any]):
             f"{admin_env['admin']}/api/v1/api-keys",
             payload={
                 "name": "platform-activity-key",
-                "model_ids": [route],
+                "project_id": create_scoped_project(admin_env["admin"], admin_env["auth"], [route]),
+                "history_recall_enabled": True,
                 "transparent_injection_enabled": True,
-                "transparent_injections": ["history_recall"],
             },
             headers=admin_env["auth"],
         )

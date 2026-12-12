@@ -286,11 +286,14 @@ test('real gateway accepts original images and persisted reasoning replay under 
         targets: [{ backend_kind: 'provider', provider_id: serviceId, model: 'synthetic-reasoner' }],
       }),
     )
+    const projectId = identifier(
+      await api('/projects', 'POST', { name: 'Console ownership', allow_all_models: false, model_ids: [modelId] }),
+    )
     const selectedKeyId = identifier(
-      await api('/api-keys', 'POST', { name: 'Selected console ownership', model_ids: [modelId] }),
+      await api('/api-keys', 'POST', { name: 'Selected console ownership', project_id: projectId }),
     )
     const otherKeyId = identifier(
-      await api('/api-keys', 'POST', { name: 'Unselected ownership', model_ids: [modelId] }),
+      await api('/api-keys', 'POST', { name: 'Unselected ownership', project_id: projectId }),
     )
     await page.reload()
     await page.getByRole('combobox', { name: 'API Key', exact: true }).click()

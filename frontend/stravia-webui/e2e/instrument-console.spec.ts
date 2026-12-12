@@ -7,6 +7,9 @@ const knownMoney = { amount: '0.01', known_count: 1, unknown_count: 0 }
 
 test.beforeEach(async ({ page }) => {
   await prepareApp(page)
+  await page.route('**/api/v1/projects', (route) =>
+    route.fulfill({ json: { data: [{ id: 'default', name: 'Default project', is_default: true }] } }),
+  )
   await page.setViewportSize({ width: 1280, height: 800 })
 })
 
@@ -645,15 +648,41 @@ test('Usage analytics exposes an initial query failure and recovers on retry', a
   await expect(retryAll).toHaveCount(0)
 })
 
+test('API Keys retries a failed key list independently of project options', async ({ page }) => {
+  const { promise: gate, resolve: release } = Promise.withResolvers<void>()
+  let failing = true
+  await page.route('**/api/v1/api-keys', async (route) => {
+    if (failing) {
+      await route.fulfill({ status: 500, json: { error: 'Unavailable' } })
+      return
+    }
+    await gate
+    await route.fallback()
+  })
+  const projects = page.waitForResponse('**/api/v1/projects')
+  await page.goto('/api-keys')
+  await (await projects).finished()
+  const retry = page.getByRole('button', { name: 'Retry', exact: true })
+  const action = page.getByRole('button', { name: 'Create first API Key' })
+  await expect(retry).toBeEnabled()
+  await expect(action).toHaveCount(0)
+  failing = false
+  const retryRequest = page.waitForRequest('**/api/v1/api-keys')
+  await retry.click()
+  await retryRequest
+  await expect(action).toHaveCount(0)
+  release()
+  await expect(action).toBeVisible()
+  await expect(retry).toHaveCount(0)
+  await expect(page.locator('[data-slot="skeleton"]')).toHaveCount(0)
+})
+
 for (const scenario of [
-  { path: '/api-keys', primary: '/api-keys', dependency: '/models', action: 'Create first API Key' },
+  { path: '/api-keys', primary: '/api-keys', dependency: '/projects', action: 'Create first API Key' },
   { path: '/models', primary: '/models', dependency: '/providers', action: 'Go to providers' },
 ]) {
   test(`${scenario.path} finishes its first load when dependencies arrive first`, async ({ page }) => {
-    let releasePrimary!: () => void
-    const primaryGate = new Promise<void>((resolve) => {
-      releasePrimary = resolve
-    })
+    const { promise: primaryGate, resolve: releasePrimary } = Promise.withResolvers<void>()
     await page.route(`**/api/v1${scenario.primary}`, async (route) => {
       await primaryGate
       await route.fallback()
@@ -676,39 +705,34 @@ for (const scenario of [
     await expect(page.getByText(scenario.action, { exact: true })).toBeVisible()
     await expect(page.locator('[data-slot="skeleton"]')).toHaveCount(0)
   })
-
-  test(`${scenario.path} recovers from a dependency failure after an ordered retry`, async ({ page }) => {
-    let failing = true
-    let releaseDependency!: () => void
-    const dependencyGate = new Promise<void>((resolve) => {
-      releaseDependency = resolve
-    })
-    await page.route(`**/api/v1${scenario.dependency}`, async (route) => {
-      if (failing) {
-        await route.fulfill({ status: 500, json: { error: 'Dependency unavailable' } })
-        return
-      }
-      await dependencyGate
-      await route.fallback()
-    })
-    await page.goto(scenario.path)
-    const retry = page.getByRole('button', { name: 'Retry', exact: true })
-    await expect(retry).toBeEnabled()
-    await expect(page.getByText(scenario.action, { exact: true })).toHaveCount(0)
-
-    failing = false
-    const primary = page.waitForResponse(
-      (response) => new URL(response.url()).pathname === `/api/v1${scenario.primary}`,
-    )
-    await retry.click()
-    await (await primary).finished()
-    await expect(page.getByText(scenario.action, { exact: true })).toHaveCount(0)
-    releaseDependency()
-    await expect(page.getByText(scenario.action, { exact: true })).toBeVisible()
-    await expect(retry).toHaveCount(0)
-    await expect(page.locator('[data-slot="skeleton"]')).toHaveCount(0)
-  })
 }
+
+test('/models recovers from a dependency failure after an ordered retry', async ({ page }) => {
+  let failing = true
+  const { promise: dependencyGate, resolve: releaseDependency } = Promise.withResolvers<void>()
+  await page.route('**/api/v1/providers', async (route) => {
+    if (failing) {
+      await route.fulfill({ status: 500, json: { error: 'Dependency unavailable' } })
+      return
+    }
+    await dependencyGate
+    await route.fallback()
+  })
+  await page.goto('/models')
+  const retry = page.getByRole('button', { name: 'Retry', exact: true })
+  await expect(retry).toBeEnabled()
+  await expect(page.getByText('Go to providers', { exact: true })).toHaveCount(0)
+
+  failing = false
+  const primary = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/v1/models')
+  await retry.click()
+  await (await primary).finished()
+  await expect(page.getByText('Go to providers', { exact: true })).toHaveCount(0)
+  releaseDependency()
+  await expect(page.getByText('Go to providers', { exact: true })).toBeVisible()
+  await expect(retry).toHaveCount(0)
+  await expect(page.locator('[data-slot="skeleton"]')).toHaveCount(0)
+})
 
 test('empty Model services, Models, API Keys, and logs speak the missing dependency', async ({ page }) => {
   await page.goto('/providers')
@@ -805,14 +829,11 @@ test('deleting an API Key quotes the name on a solid destructive confirm', async
             name: 'GPT key',
             rpm_limit: null,
             is_enabled: true,
-            mcp_access_enabled: false,
+            project_id: 'default',
             transparent_injection_enabled: false,
-            transparent_injections: [],
             expires_at: null,
             created_at: '2026-08-17T00:00:00Z',
             updated_at: '2026-08-17T00:00:00Z',
-            allow_all_models: true,
-            model_ids: [],
           },
         ],
       },
@@ -1012,14 +1033,11 @@ async function stubConnectableConfiguration(page: Page): Promise<void> {
             name: 'Client key',
             rpm_limit: null,
             is_enabled: true,
-            mcp_access_enabled: false,
+            project_id: 'default',
             transparent_injection_enabled: false,
-            transparent_injections: [],
             expires_at: null,
             created_at: '2026-01-01T00:00:00Z',
             updated_at: '2026-01-01T00:00:00Z',
-            allow_all_models: false,
-            model_ids: ['gpt-5'],
           },
         ],
       },

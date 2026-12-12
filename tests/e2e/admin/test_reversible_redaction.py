@@ -14,7 +14,7 @@ from urllib.request import Request, urlopen
 import pytest
 
 from tests.common.helpers import http_bytes, http_request
-from tests.e2e.admin.test_observations import _create_route, _proxy
+from tests.e2e.admin.test_observations import _create_peer_key, _create_route, _proxy
 
 
 SECRET = "ghp_8Dq7mP2vL9sX4aR6tK3nF5wH1jB0cYzUeIoG"
@@ -187,13 +187,8 @@ def test_redaction_dictionary_isolation_concurrency_and_switches(admin_env: dict
     with echo_provider() as (url, received):
         env = {**admin_env, "mock": url}
         model = "reversible-isolation"
-        route_id, first_key = _create_route(env, model)
-        status, body = http_request(
-            "POST", f"{env['admin']}/api/v1/api-keys",
-            payload={"name": "isolated-second-key", "model_ids": [route_id]}, headers=env["auth"],
-        )
-        assert status == 200, body
-        second_key = body["data"]["key"]
+        _, first_key = _create_route(env, model)
+        second_key = _create_peer_key(env, first_key, "isolated-second-key")
         secret = "Q8n4Vk7sT2p9X5a3Lc6D0h1R"
 
         def send(key: str, text: str) -> str:

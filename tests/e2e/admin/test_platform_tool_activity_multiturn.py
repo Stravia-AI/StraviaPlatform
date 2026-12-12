@@ -30,7 +30,7 @@ from urllib.request import Request, urlopen
 
 import pytest
 
-from tests.common.helpers import WebSession, http_request
+from tests.common.helpers import WebSession, create_scoped_project, http_request
 from tests.e2e.storage.test_vendor_plugins import _install_plugin
 
 PNG_B64 = (
@@ -189,7 +189,6 @@ def _create_key(
     env: dict[str, Any],
     name: str,
     route_ids: list[str],
-    injections: list[str],
 ) -> str:
     key = _admin(
         env,
@@ -197,9 +196,9 @@ def _create_key(
         "api-keys",
         {
             "name": name,
-            "model_ids": route_ids,
+            "project_id": create_scoped_project(env["admin"], env["auth"], route_ids),
+            "history_recall_enabled": True,
             "transparent_injection_enabled": True,
-            "transparent_injections": injections,
         },
     )
     return str(key["key"])
@@ -1449,7 +1448,6 @@ def multiturn_env(admin_env: dict[str, Any], repo_root: Path):
             admin_env,
             "multiturn-all-tools",
             [chat_route, anth_route, resp_route, gem_route, image_route["id"]],
-            ["history_recall", "web_search", "media_generation"],
         )
         _set_display_mode(admin_env, "auto")
 

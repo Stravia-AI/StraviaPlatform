@@ -264,6 +264,22 @@ impl<'a> Security<'a> {
         })
     }
 
+    /// 从同一条有效 Key 记录取得回看权限与项目，避免改绑时套用另一项目的授权。
+    pub(crate) async fn authorize_history_recall(
+        &self,
+        principal: &stravia_runtime_contract::Principal,
+    ) -> Result<String, GatewayError> {
+        let (key, project) = self.principal_key_and_project(principal).await?;
+        validate_project_state(&project)?;
+        validate_key_state(&key)?;
+        if !key.history_recall_enabled {
+            return Err(GatewayError::Forbidden {
+                reason: AccessDenial::Custom("History Recall is disabled for this API key.".into()),
+            });
+        }
+        Ok(key.project_id)
+    }
+
     /// Authorizes the principal’s Key and returns its effective injection selections.
     pub(crate) async fn authorize_transparent_injections(
         &self,
@@ -542,6 +558,7 @@ mod tests {
                     expires_at: None,
                     rpm_limit: None,
                     spend_limit_nanos: None,
+                    history_recall_enabled: false,
                     transparent_injection_enabled: true,
                 }),
                 project: Some(crate::storage::traits::ProjectAccessRecord {

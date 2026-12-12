@@ -144,6 +144,7 @@ async fn antigravity_real_wasm_inference_matches_inference_capture() -> anyhow::
             name: "shape acceptance".into(),
             rpm_limit: None,
             expires_at: None,
+            history_recall_enabled: false,
             transparent_injection_enabled: false,
             spend_limit: None,
         })
@@ -336,6 +337,7 @@ async fn native_tool_feedback_case(stream: bool, caller_tool: &str) -> anyhow::R
             name: "native tool feedback".into(),
             rpm_limit: None,
             expires_at: None,
+            history_recall_enabled: false,
             transparent_injection_enabled: false,
             spend_limit: None,
         })
@@ -671,7 +673,22 @@ async fn antigravity_lifecycle_survives_gateway_restart_and_isolates_branches() 
     }
     let retry_route = gateway.admin().create_model(serde_json::from_value(json!({"model_id":"agy-retry","purpose":"inference","targets":[{"backend_kind":"provider","provider_id":provider.id,"model":model,"enabled":true,"target_retry_budget":1,"target_cooldown_ms":0}]}))?).await?;
     route_ids.push(retry_route.id);
-    let key = gateway.admin().create_api_key(serde_json::from_value(json!({"name":"lifecycle", "model_ids":route_ids, "transparent_injection_enabled":false}))?).await?;
+    let project = gateway
+        .admin()
+        .create_project(crate::db::models::CreateProject {
+            name: "Lifecycle".into(),
+            model_ids: route_ids.into_iter().map(Into::into).collect(),
+            ..Default::default()
+        })
+        .await?;
+    let key = gateway
+        .admin()
+        .create_api_key(CreateApiKey {
+            name: "lifecycle".into(),
+            project_id: Some(project.id),
+            ..Default::default()
+        })
+        .await?;
     let root = lifecycle_response(
         &gateway,
         &key.token,
@@ -1549,6 +1566,7 @@ async fn assert_antigravity_vendor_invalid_request_routing(
             name: key_name.into(),
             rpm_limit: None,
             expires_at: None,
+            history_recall_enabled: false,
             transparent_injection_enabled: false,
             spend_limit: None,
         })
@@ -1921,6 +1939,7 @@ async fn antigravity_foreign_thought_signature_rejection_strips_only_foreign_and
             project_id: Some(project.id),
             rpm_limit: None,
             expires_at: None,
+            history_recall_enabled: false,
             transparent_injection_enabled: false,
             spend_limit: None,
         })
@@ -2360,6 +2379,7 @@ async fn antigravity_google_ai_ultra_real_wasm_inference_matches_opencode_captur
             project_id: Some(project.id),
             rpm_limit: None,
             expires_at: None,
+            history_recall_enabled: false,
             transparent_injection_enabled: false,
             spend_limit: None,
         })

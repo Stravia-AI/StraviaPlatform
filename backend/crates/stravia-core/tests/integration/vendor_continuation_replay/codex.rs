@@ -159,9 +159,7 @@ async fn configure(
         "model_id": CODEX_ROUTE, "purpose": "inference",
         "targets": [{"backend_kind": "provider", "provider_id": provider.id, "model": CODEX_MODEL, "enabled": true, "target_retry_budget": 0, "target_cooldown_ms": COOLDOWN_MS}]
     }))?).await?;
-    let key = gateway.admin().create_api_key(serde_json::from_value(json!({
-        "name": "Codex media replay key", "model_ids": [route.id], "transparent_injection_enabled": false
-    }))?).await?;
+    let project_id = replay_project(gateway, &route.id).await?;
     gateway
         .admin()
         .set_setting(
@@ -169,7 +167,7 @@ async fn configure(
             r#"{"external_signed_downloads":false,"client_base_url":"https://downloads.example"}"#,
         )
         .await?;
-    Ok(key.token)
+    replay_token(gateway, &project_id, "Codex media replay key").await
 }
 
 async fn send(

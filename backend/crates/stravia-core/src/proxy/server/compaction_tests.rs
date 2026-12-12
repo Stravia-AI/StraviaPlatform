@@ -232,7 +232,7 @@ async fn registry_failure_gates_http_native_publication_and_standalone_compactio
                     }],
             billing: None,
         default_thinking_level: None, }).await.unwrap();
-        let key = admin.create_api_key(CreateApiKey { project_id: None, key: None, name: "local publication client".into(), rpm_limit: None, expires_at: None, transparent_injection_enabled: false,
+        let key = admin.create_api_key(CreateApiKey { project_id: None, key: None, name: "local publication client".into(), rpm_limit: None, expires_at: None, history_recall_enabled: false, transparent_injection_enabled: false,
         spend_limit: None,  }).await.unwrap();
         let mut connection = gateway._sqlite_pool.as_ref().unwrap().begin_write().await.unwrap();
         sqlx::query("CREATE TRIGGER deny_native_publication BEFORE INSERT ON native_compactions BEGIN SELECT RAISE(ABORT, 'injected registration failure'); END")
@@ -449,6 +449,7 @@ async fn inbound_responses_websocket_preserves_inline_native_compaction_and_repl
         default_thinking_level: None, }).await.unwrap();
         let key = admin.create_api_key(CreateApiKey { project_id: None, key: None,
         name: "local ingress WebSocket".into(), rpm_limit: None, expires_at: None,
+        history_recall_enabled: false,
         transparent_injection_enabled: false,
             spend_limit: None,  }).await.unwrap();
         let principal = Principal::new(key.id.clone());
@@ -886,6 +887,7 @@ impl Harness {
                 name: "local cross-protocol compaction client".into(),
                 rpm_limit: None,
                 expires_at: None,
+                history_recall_enabled: false,
                 transparent_injection_enabled: false,
                 spend_limit: None,
             })

@@ -20,6 +20,10 @@ use crate::interaction_observation::{
 
 const OWNER: &str = "history-owner";
 const OTHER: &str = "history-other";
+const PROJECT: &str = "project-a";
+const FOREIGN_PROJECT: &str = "project-b";
+const READER: &str = "history-reader";
+const READER_SECRET: &str = "ReaderCredentialValue73";
 const SECRET: &str = "PlainCredentialValue42";
 const ANSWER_LINES: usize = 300;
 /// 新对话的 Generation 根就是首个节点自身，后续子节点沿用同一根，Observation 据此归入同一链路。
@@ -34,7 +38,7 @@ fn reference() -> String {
     )
 }
 
-/// 只为 OWNER 提供一条映射；历史回看只读取映射，不创建或还原。
+/// OWNER 与同项目的 READER 各有一条映射；历史回看只读取映射，不创建或还原。
 struct OwnerMappings;
 
 #[async_trait]
@@ -43,16 +47,21 @@ impl MappingStore for OwnerMappings {
         &self,
         principal: &Principal,
     ) -> Result<stravia_credential_protection::store::MappingSnapshot, RedactionError> {
-        Ok(Arc::new(if principal.api_key_id() == OWNER {
-            vec![Mapping {
-                reference: reference(),
-                secret: SECRET.to_owned(),
-                rule_ids: Default::default(),
-                last_detected_at: 0,
-            }]
-        } else {
-            Vec::new()
-        }))
+        let (reference, secret) = match principal.api_key_id() {
+            OWNER => (reference(), SECRET),
+            READER => (
+                "<!--sr:abcdefghijklmnopqrstuvwxyzab-->".to_owned(),
+                READER_SECRET,
+            ),
+            OTHER => return Ok(Arc::new(Vec::new())),
+            _ => panic!("unexpected mapping lookup"),
+        };
+        Ok(Arc::new(vec![Mapping {
+            reference,
+            secret: secret.to_owned(),
+            rule_ids: Default::default(),
+            last_detected_at: 0,
+        }]))
     }
 
     async fn intern(
@@ -110,12 +119,14 @@ impl Fixture {
         })
     }
 
-    async fn recall(&self, principal: &str) -> Recall<'_> {
+    async fn recall<'a>(&'a self, principal: &'a str) -> Recall<'a> {
         let secrets = KnownSecrets::load(&OwnerMappings, &Principal::new(principal))
             .await
             .expect("mappings");
         Recall {
             observation: &self.observation,
+            reader: principal,
+            mappings: &OwnerMappings,
             secrets,
             retention_days: 7,
             current_interaction: None,
@@ -150,31 +161,36 @@ fn admit(
     items: Vec<AiItem>,
     generation: Option<(&str, Option<&str>)>,
 ) -> RunObserver {
-    let observer = observation
-        .observe_ingress(IngressStart {
+    let mut ingress = observation.observe_ingress(IngressStart {
+        id: run.into(),
+        method: "POST".into(),
+        path: "/v1/responses".into(),
+        protocol: "responses".into(),
+    });
+    let project = if principal == OTHER {
+        FOREIGN_PROJECT
+    } else {
+        PROJECT
+    };
+    ingress.set_authenticated_project(project, project);
+    let observer = ingress.admit(
+        RunStart {
             id: run.into(),
-            method: "POST".into(),
-            path: "/v1/responses".into(),
-            protocol: "responses".into(),
-        })
-        .admit(
-            RunStart {
-                id: run.into(),
-                principal: principal.into(),
-                api_key_id: Some(principal.into()),
-                api_key_name: None,
-                route_id: "route".into(),
-                model_display_name: Some("recall-model".into()),
-                ingress_protocol: "responses".into(),
-            },
-            AdmissionFacts {
-                client_request: Arc::new(AiRequest::new("model", items.clone())),
-                has_new_user: true,
-                has_matching_pending_tool_result: false,
-                generation_root_id: generation.map(|(root, _)| root.into()),
-                generation_parent_id: generation.and_then(|(_, parent)| parent).map(str::to_owned),
-            },
-        );
+            principal: principal.into(),
+            api_key_id: Some(principal.into()),
+            api_key_name: None,
+            route_id: "route".into(),
+            model_display_name: Some("recall-model".into()),
+            ingress_protocol: "responses".into(),
+        },
+        AdmissionFacts {
+            client_request: Arc::new(AiRequest::new("model", items.clone())),
+            has_new_user: true,
+            has_matching_pending_tool_result: false,
+            generation_root_id: generation.map(|(root, _)| root.into()),
+            generation_parent_id: generation.and_then(|(_, parent)| parent).map(str::to_owned),
+        },
+    );
     observer.capture_user_input(&items);
     observer.capture_client_tool_results(&items);
     observer.publish_user_input();
@@ -297,7 +313,7 @@ async fn seed(fixture: &Fixture) -> anyhow::Result<()> {
 
 async fn read(
     recall: &Recall<'_>,
-    principal: &str,
+    project_id: &str,
     path: &str,
 ) -> Result<Value, PlatformToolError> {
     let input = ReadInput {
@@ -307,10 +323,10 @@ async fn read(
     let ReadTarget::History(history) = parse_read_input(&input).expect("history path") else {
         panic!("{path} is not a history path");
     };
-    recall.read(principal, &history).await
+    recall.read(project_id, &history).await
 }
 
-async fn search(recall: &Recall<'_>, principal: &str, path: &str, question: &str) -> Value {
+async fn search(recall: &Recall<'_>, project_id: &str, path: &str, question: &str) -> Value {
     let input = ReadInput {
         path: path.to_owned(),
         body: Some(stravia_web_access_contract::read_path::ReadBody {
@@ -321,7 +337,7 @@ async fn search(recall: &Recall<'_>, principal: &str, path: &str, question: &str
     let ReadTarget::History(history) = parse_read_input(&input).expect("search path") else {
         panic!("not a history path");
     };
-    recall.read(principal, &history).await.expect("search")
+    recall.read(project_id, &history).await.expect("search")
 }
 
 fn search_hits(page: &Value) -> Vec<(&str, Vec<&str>)> {
@@ -349,16 +365,16 @@ fn search_hits(page: &Value) -> Vec<(&str, Vec<&str>)> {
 }
 
 async fn index_all_sqlite(fixture: &Fixture) -> anyhow::Result<()> {
-    for principal in [OWNER, OTHER] {
+    for project_id in [PROJECT, FOREIGN_PROJECT] {
         let chains = fixture
             .observation
-            .recall(principal, 0)
+            .recall(project_id, 0)
             .chains(None, 100)
             .await?;
         for chain in chains.chains {
             let members = fixture
                 .observation
-                .recall(principal, 0)
+                .recall(project_id, 0)
                 .members(&chain.root_id, None, 100)
                 .await?
                 .unwrap();
@@ -371,12 +387,64 @@ async fn index_all_sqlite(fixture: &Fixture) -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn shared_history_masks_both_keys_in_directories_files_and_search() -> anyhow::Result<()> {
+    let fixture = Fixture::new().await?;
+    let text = format!("deploy {SECRET} {READER_SECRET} {}", reference());
+    let observer = admit(
+        &fixture.observation,
+        "shared",
+        OWNER,
+        vec![user(&text)],
+        None,
+    );
+    observer.record(RunEvent::PlatformToolStarted {
+        model_turn_id: "turn".into(),
+        tool_id: "tool".into(),
+        name: "exec".into(),
+        input: Some(json!({"cmd": text})),
+    });
+    observer.record(visible("answer", &text, true));
+    finish(&observer, "completed", now(), None);
+    fixture.observation.flush().await?;
+    index_all_sqlite(&fixture).await?;
+    let recall = fixture.recall(READER).await;
+    let chains = fixture
+        .observation
+        .recall(PROJECT, 0)
+        .chains(None, 1)
+        .await?;
+    let chain = &chains.chains[0];
+    let directory = format!("stravia://history/{}/", chain.root_id);
+    let transcript = format!("{directory}{}", chain.head_id);
+    let tool = format!("{transcript}/tools/1");
+    for path in ["stravia://history/", &directory, &transcript, &tool] {
+        let page = read(&recall, PROJECT, path).await?;
+        assert!(
+            content(&page).contains("deploy [redacted] [redacted] [redacted]"),
+            "{path}"
+        );
+        assert!(!content(&page).contains(SECRET));
+        assert!(!content(&page).contains(READER_SECRET));
+        assert!(!content(&page).contains(&reference()));
+    }
+    let page = search(&recall, PROJECT, "stravia://history/", "deploy").await;
+    assert_eq!(search_hits(&page)[0].0, chain.head_id);
+    assert!(content(&page).contains("«deploy» [redacted] [redacted] [redacted]"));
+    assert!(!content(&page).contains(SECRET));
+    assert!(!content(&page).contains(READER_SECRET));
+    assert!(!content(&page).contains(&reference()));
+    drop(recall);
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn history_search_orders_scopes_and_reads_hits() -> anyhow::Result<()> {
     let fixture = Fixture::new().await?;
     seed(&fixture).await?;
     index_all_sqlite(&fixture).await?;
     let recall = fixture.recall(OWNER).await;
-    let page = search(&recall, OWNER, "stravia://history/", "question answered").await;
+    let page = search(&recall, PROJECT, "stravia://history/", "question answered").await;
     assert_eq!(page["representation"], "markdown");
     let hits = search_hits(&page);
     assert_eq!(hits.len(), 2, "cross-message AND: {}", content(&page));
@@ -386,7 +454,7 @@ async fn history_search_orders_scopes_and_reads_hits() -> anyhow::Result<()> {
         for path in paths {
             let full_path = format!("stravia://history/{path}");
             assert!(full_path.contains(id));
-            let excerpt = read(&recall, OWNER, &full_path)
+            let excerpt = read(&recall, PROJECT, &full_path)
                 .await
                 .expect("returned hit must be readable");
             let text = content(&excerpt).to_lowercase();
@@ -398,20 +466,20 @@ async fn history_search_orders_scopes_and_reads_hits() -> anyhow::Result<()> {
     }
     let chains = fixture
         .observation
-        .recall(OWNER, 0)
+        .recall(PROJECT, 0)
         .chains(None, 10)
         .await?;
     let root = &chains.chains[0].root_id;
     let members = fixture
         .observation
-        .recall(OWNER, 0)
+        .recall(PROJECT, 0)
         .members(root, None, 10)
         .await?
         .unwrap();
     let child = &members.members[1].id;
     let scoped = search(
         &recall,
-        OWNER,
+        PROJECT,
         &format!("stravia://history/{root}/{child}"),
         "question answered",
     )
@@ -445,7 +513,7 @@ async fn history_search_ranks_roles_and_intersects_distinct_messages() -> anyhow
         fixture.observation.flush().await?;
         let chains = fixture
             .observation
-            .recall(OWNER, 0)
+            .recall(PROJECT, 0)
             .chains(None, 20)
             .await?;
         let chain = chains
@@ -460,11 +528,11 @@ async fn history_search_ranks_roles_and_intersects_distinct_messages() -> anyhow
     }
     index_all_sqlite(&fixture).await?;
     let recall = fixture.recall(OWNER).await;
-    let page = search(&recall, OWNER, "stravia://history/", "zircon").await;
+    let page = search(&recall, PROJECT, "stravia://history/", "zircon").await;
     let found: Vec<_> = search_hits(&page).iter().map(|(id, _)| *id).collect();
     assert_eq!(found.len(), 3);
     assert_eq!(found[2], ids[1].0, "user matches precede assistant matches");
-    let cross = search(&recall, OWNER, "stravia://history/", "zircon cobalt").await;
+    let cross = search(&recall, PROJECT, "stravia://history/", "zircon cobalt").await;
     assert_eq!(
         search_hits(&cross)
             .iter()
@@ -474,7 +542,7 @@ async fn history_search_ranks_roles_and_intersects_distinct_messages() -> anyhow
     );
     let scoped = search(
         &recall,
-        OWNER,
+        PROJECT,
         &format!("stravia://history/{}/", ids[0].1),
         "zircon",
     )
@@ -516,7 +584,7 @@ async fn history_search_finds_overlap_tool_arguments_and_redacts_snippets() -> a
     let recall = fixture.recall(OWNER).await;
     let phrase = search(
         &recall,
-        OWNER,
+        PROJECT,
         "stravia://history/",
         "\"overlapalpha overlapbeta\"",
     )
@@ -525,10 +593,10 @@ async fn history_search_finds_overlap_tool_arguments_and_redacts_snippets() -> a
     assert_eq!(hits.len(), 1, "{}", content(&phrase));
     assert!(!hits[0].1.is_empty());
     for path in &hits[0].1 {
-        let page = read(&recall, OWNER, &format!("stravia://history/{path}")).await?;
+        let page = read(&recall, PROJECT, &format!("stravia://history/{path}")).await?;
         assert!(content(&page).contains("overlapalpha overlapbeta"));
     }
-    let tool = search(&recall, OWNER, "stravia://history/", "needletool").await;
+    let tool = search(&recall, PROJECT, "stravia://history/", "needletool").await;
     let hits = search_hits(&tool);
     assert_eq!(hits.len(), 1);
     assert!(!hits[0].1.is_empty());
@@ -537,10 +605,10 @@ async fn history_search_finds_overlap_tool_arguments_and_redacts_snippets() -> a
             path.contains("/tools/"),
             "argument hits point to tool files: {path}"
         );
-        let page = read(&recall, OWNER, &format!("stravia://history/{path}")).await?;
+        let page = read(&recall, PROJECT, &format!("stravia://history/{path}")).await?;
         assert!(content(&page).contains("needletool"));
     }
-    let redacted = search(&recall, OWNER, "stravia://history/", "publicmarker").await;
+    let redacted = search(&recall, PROJECT, "stravia://history/", "publicmarker").await;
     assert_eq!(search_hits(&redacted).len(), 1);
     assert!(content(&redacted).contains("«publicmarker»"));
     assert!(content(&redacted).contains(&reference()));
@@ -564,16 +632,16 @@ async fn history_search_hit_line_ranges_survive_appended_events() -> anyhow::Res
     fixture.observation.flush().await?;
     index_all_sqlite(&fixture).await?;
     let recall = fixture.recall(OWNER).await;
-    let page = search(&recall, OWNER, "stravia://history/", "stableanchor").await;
+    let page = search(&recall, PROJECT, "stravia://history/", "stableanchor").await;
     let hits = search_hits(&page);
     assert_eq!(hits.len(), 1);
     let path = format!("stravia://history/{}", hits[0].1.first().expect("hit path"));
-    let before = read(&recall, OWNER, &path).await?;
+    let before = read(&recall, PROJECT, &path).await?;
     assert!(content(&before).contains("stableanchor"));
     observer.record(visible("second", "later appended text", true));
     fixture.observation.flush().await?;
     index_all_sqlite(&fixture).await?;
-    let after = read(&recall, OWNER, &path).await?;
+    let after = read(&recall, PROJECT, &path).await?;
     assert_eq!(content(&before), content(&after));
     finish(&observer, "completed", now(), None);
     drop(recall);
@@ -606,7 +674,7 @@ async fn shared_search_corpus(
         observer.record(visible(run, output, true));
         finish(&observer, "completed", now(), None);
         observation.flush().await?;
-        let chains = observation.recall(OWNER, 0).chains(None, 10).await?;
+        let chains = observation.recall(PROJECT, 0).chains(None, 10).await?;
         let chain = chains
             .chains
             .iter()
@@ -625,7 +693,11 @@ async fn shared_search_corpus(
     other.record(visible("foreign", "foreign", true));
     finish(&other, "completed", now(), None);
     observation.flush().await?;
-    let foreign = observation.recall(OTHER, 0).chains(None, 10).await?.chains[0]
+    let foreign = observation
+        .recall(FOREIGN_PROJECT, 0)
+        .chains(None, 10)
+        .await?
+        .chains[0]
         .head_id
         .clone();
     for id in ids.iter().chain(std::iter::once(&foreign)) {
@@ -639,6 +711,8 @@ async fn shared_search_corpus(
         .expect("mappings");
     let recall = Recall {
         observation,
+        reader: OWNER,
+        mappings: &OwnerMappings,
         secrets,
         retention_days: 7,
         current_interaction: None,
@@ -662,7 +736,7 @@ async fn shared_search_corpus(
         (&transcript_path, "迁移失败 cobalt", &[0]),
     ];
     for (path, query, expected) in cases {
-        let page = search(&recall, OWNER, path, query).await;
+        let page = search(&recall, PROJECT, path, query).await;
         let hits = search_hits(&page);
         assert_eq!(hits.len(), expected.len(), "{query}: {}", content(&page));
         for ((id, paths), expected_index) in hits.iter().zip(expected) {
@@ -687,7 +761,7 @@ async fn shared_search_corpus(
         for (id, paths) in hits {
             let mut excerpts = Vec::new();
             for path in paths {
-                let result = read(&recall, OWNER, &format!("stravia://history/{path}")).await?;
+                let result = read(&recall, PROJECT, &format!("stravia://history/{path}")).await?;
                 if query == "\"middlealpha middlebeta\"" {
                     assert!(content(&result).contains("middlealpha middlebeta"));
                 }
@@ -706,18 +780,26 @@ async fn shared_search_corpus(
         .expect("mappings");
     let other_recall = Recall {
         observation,
+        reader: OTHER,
+        mappings: &OwnerMappings,
         secrets: other_secrets,
         retention_days: 7,
         current_interaction: None,
         active_since: 0,
     };
-    let other_page = search(&other_recall, OTHER, &root_path, "迁移失败 cobalt").await;
+    let other_page = search(
+        &other_recall,
+        FOREIGN_PROJECT,
+        &root_path,
+        "迁移失败 cobalt",
+    )
+    .await;
     let other_hits = search_hits(&other_page);
     assert_eq!(other_hits.len(), 1);
     assert_eq!(other_hits[0].0, foreign);
     let absent = search(
         &other_recall,
-        OTHER,
+        FOREIGN_PROJECT,
         &root_path,
         "\"overlapalpha overlapbeta\"",
     )
@@ -760,7 +842,7 @@ async fn history_search_paginates_without_duplicate_interactions() -> anyhow::Re
     tx.commit().await?;
     let mut expected: Vec<_> = fixture
         .observation
-        .recall(OWNER, 0)
+        .recall(PROJECT, 0)
         .chains(None, 100)
         .await?
         .chains
@@ -770,11 +852,11 @@ async fn history_search_paginates_without_duplicate_interactions() -> anyhow::Re
     expected.sort();
     assert_eq!(expected.len(), 12);
     let recall = fixture.recall(OWNER).await;
-    let first = search(&recall, OWNER, "stravia://history/", "paginationneedle").await;
+    let first = search(&recall, PROJECT, "stravia://history/", "paginationneedle").await;
     let first_hits = search_hits(&first);
     assert_eq!(first_hits.len(), 10);
     let next = first["next_path"].as_str().expect("search cursor");
-    let second = read(&recall, OWNER, next).await?;
+    let second = read(&recall, PROJECT, next).await?;
     let second_hits = search_hits(&second);
     assert_eq!(second_hits.len(), 2);
     let ids: Vec<_> = first_hits
@@ -806,7 +888,7 @@ async fn history_search_hit_beyond_long_line_page_cut_remains_readable() -> anyh
     index_all_sqlite(&fixture).await?;
 
     let recall = fixture.recall(OWNER).await;
-    let page = search(&recall, OWNER, "stravia://history/", "distantneedle").await;
+    let page = search(&recall, PROJECT, "stravia://history/", "distantneedle").await;
     assert!(
         content(&page).contains("«distantneedle»"),
         "{}",
@@ -822,10 +904,10 @@ async fn history_search_hit_beyond_long_line_page_cut_remains_readable() -> anyh
         }
     ));
     let hit_path = format!("stravia://history/{}", hits[0].1[0]);
-    let first = read(&recall, OWNER, &hit_path).await?;
+    let first = read(&recall, PROJECT, &hit_path).await?;
     assert!(!content(&first).contains("distantneedle"));
     let next = first["next_path"].as_str().expect("long line continuation");
-    let continuation = read(&recall, OWNER, next).await?;
+    let continuation = read(&recall, PROJECT, next).await?;
     assert!(content(&continuation).contains("distantneedle"));
     drop(recall);
     fixture.close().await;
@@ -850,7 +932,7 @@ async fn history_search_lists_each_hit_location_once() -> anyhow::Result<()> {
     index_all_sqlite(&fixture).await?;
 
     let recall = fixture.recall(OWNER).await;
-    let page = search(&recall, OWNER, "stravia://history/", "zebraneedle").await;
+    let page = search(&recall, PROJECT, "stravia://history/", "zebraneedle").await;
     let hits = search_hits(&page);
     assert_eq!(hits.len(), 1, "{}", content(&page));
     let locations = &hits[0].1;
@@ -859,7 +941,7 @@ async fn history_search_lists_each_hit_location_once() -> anyhow::Result<()> {
     // 去重后空出的名额由用户输入那一行补上。
     assert_eq!(locations.len(), 2, "{}", content(&page));
     let user_hit = format!("stravia://history/{}", locations[1]);
-    assert!(content(&read(&recall, OWNER, &user_hit).await?).contains("zebraneedle question"));
+    assert!(content(&read(&recall, PROJECT, &user_hit).await?).contains("zebraneedle question"));
     drop(recall);
     fixture.close().await;
     Ok(())
@@ -880,14 +962,14 @@ async fn history_search_foreign_segments_cannot_starve_owner() -> anyhow::Result
     fixture.observation.flush().await?;
     let owner_id = fixture
         .observation
-        .recall(OWNER, 0)
+        .recall(PROJECT, 0)
         .chains(None, 10)
         .await?
         .chains[0]
         .head_id
         .clone();
 
-    // 先索引超过候选上限的其他 Principal 命中，确保它们无法挤掉当前 Principal。
+    // 先索引超过候选上限的其他项目 命中，确保它们无法挤掉当前项目。
     let foreign_text = "x ".repeat(241 * 2002 + 15);
     let foreign = admit(
         &fixture.observation,
@@ -901,7 +983,7 @@ async fn history_search_foreign_segments_cannot_starve_owner() -> anyhow::Result
     fixture.observation.flush().await?;
     let foreign_id = fixture
         .observation
-        .recall(OTHER, 0)
+        .recall(FOREIGN_PROJECT, 0)
         .chains(None, 10)
         .await?
         .chains[0]
@@ -919,7 +1001,7 @@ async fn history_search_foreign_segments_cannot_starve_owner() -> anyhow::Result
         "fixture must exceed the candidate cap: {count}"
     );
     let recall = fixture.recall(OWNER).await;
-    let page = search(&recall, OWNER, "stravia://history/", "x").await;
+    let page = search(&recall, PROJECT, "stravia://history/", "x").await;
     let hits = search_hits(&page);
     assert_eq!(hits.len(), 1, "{}", content(&page));
     assert_eq!(hits[0].0, owner_id);
@@ -1003,7 +1085,7 @@ async fn history_search_renders_scope_index_retention_metadata_and_limitations()
     while index::index_sqlite(&fixture.pool, &indexed_id).await? {}
     let recall = fixture.recall(OWNER).await;
     // 单个汉字「迁」按词首前缀命中「迁移」。
-    let page = search(&recall, OWNER, "stravia://history/", "迁 0041").await;
+    let page = search(&recall, PROJECT, "stravia://history/", "迁 0041").await;
     let text = content(&page);
     assert!(
         text.starts_with(
@@ -1048,7 +1130,7 @@ async fn history_search_no_hits_advises_retention_lag_and_terms() -> anyhow::Res
     let fixture = Fixture::new().await?;
     let page = search(
         &fixture.recall(OWNER).await,
-        OWNER,
+        PROJECT,
         "stravia://history/",
         "no-such-memory",
     )
@@ -1075,7 +1157,7 @@ async fn read_all(recall: &Recall<'_>, path: &str) -> Vec<(u64, String)> {
     let mut lines = Vec::new();
     let mut next = Some(path.to_owned());
     while let Some(path) = next.take() {
-        let page = read(recall, OWNER, &path).await.expect("page");
+        let page = read(recall, PROJECT, &path).await.expect("page");
         let mut text = content(&page).lines();
         for range in page["returned_ranges"].as_array().expect("ranges") {
             let start = range["start_line"].as_u64().unwrap();
@@ -1097,13 +1179,13 @@ async fn history_parent_expiration_preserves_child_line_count() -> anyhow::Resul
     seed(&fixture).await?;
     let chains = fixture
         .observation
-        .recall(OWNER, 0)
+        .recall(PROJECT, 0)
         .chains(None, 10)
         .await?;
     let root = &chains.chains[0].root_id;
     let members = fixture
         .observation
-        .recall(OWNER, 0)
+        .recall(PROJECT, 0)
         .members(root, None, 10)
         .await?
         .unwrap();
@@ -1157,21 +1239,21 @@ async fn history_retention_sweep_and_clear_remove_readable_entries() -> anyhow::
         fixture.observation.flush().await?;
         let chains = fixture
             .observation
-            .recall(OWNER, 0)
+            .recall(PROJECT, 0)
             .chains(None, 10)
             .await?;
         let root = &chains.chains[0].root_id;
         let members = fixture
             .observation
-            .recall(OWNER, 0)
+            .recall(PROJECT, 0)
             .members(root, None, 10)
             .await?
             .unwrap();
         let chain = format!("stravia://history/{root}/");
         let transcript = format!("{chain}{}", members.members[0].id);
         let recall = fixture.recall(OWNER).await;
-        assert!(content(&read(&recall, OWNER, "stravia://history/").await?).contains(&chain));
-        assert!(read(&recall, OWNER, &transcript).await.is_ok());
+        assert!(content(&read(&recall, PROJECT, "stravia://history/").await?).contains(&chain));
+        assert!(read(&recall, PROJECT, &transcript).await.is_ok());
         if clear {
             assert_eq!(
                 fixture
@@ -1190,11 +1272,11 @@ async fn history_retention_sweep_and_clear_remove_readable_entries() -> anyhow::
                 1
             );
         }
-        let listing = read(&recall, OWNER, "stravia://history/").await?;
+        let listing = read(&recall, PROJECT, "stravia://history/").await?;
         assert!(!content(&listing).contains(&chain));
         for path in [&chain, &transcript] {
             assert_eq!(
-                read(&recall, OWNER, path).await.unwrap_err().message,
+                read(&recall, PROJECT, path).await.unwrap_err().message,
                 UNAVAILABLE
             );
         }
@@ -1244,19 +1326,19 @@ async fn history_renders_unmatched_tool_results_gaps_and_failures() -> anyhow::R
     fixture.observation.flush().await?;
     let chains = fixture
         .observation
-        .recall(OWNER, 0)
+        .recall(PROJECT, 0)
         .chains(None, 10)
         .await?;
     let root = &chains.chains[0].root_id;
     let members = fixture
         .observation
-        .recall(OWNER, 0)
+        .recall(PROJECT, 0)
         .members(root, None, 10)
         .await?
         .unwrap();
     let path = format!("stravia://history/{root}/{}", members.members[0].id);
     let recall = fixture.recall(OWNER).await;
-    let page = read(&recall, OWNER, &path).await?;
+    let page = read(&recall, PROJECT, &path).await?;
     let text = content(&page);
     assert!(
         text.contains("### tool result (unmatched call) · error\norphan result\n"),
@@ -1297,19 +1379,19 @@ async fn history_transcript_prefix_and_line_numbers_survive_appended_events() ->
     fixture.observation.flush().await?;
     let chains = fixture
         .observation
-        .recall(OWNER, 0)
+        .recall(PROJECT, 0)
         .chains(None, 10)
         .await?;
     let root = &chains.chains[0].root_id;
     let members = fixture
         .observation
-        .recall(OWNER, 0)
+        .recall(PROJECT, 0)
         .members(root, None, 10)
         .await?
         .unwrap();
     let path = format!("stravia://history/{root}/{}", members.members[0].id);
     let recall = fixture.recall(OWNER).await;
-    let before = read(&recall, OWNER, &path).await?;
+    let before = read(&recall, PROJECT, &path).await?;
     let before_lines = read_all(&recall, &path).await;
     run.record(RunEvent::PlatformToolFinished {
         model_turn_id: "turn".into(),
@@ -1321,7 +1403,7 @@ async fn history_transcript_prefix_and_line_numbers_survive_appended_events() ->
     });
     run.record(visible("second", "second answer", true));
     fixture.observation.flush().await?;
-    let after = read(&recall, OWNER, &path).await?;
+    let after = read(&recall, PROJECT, &path).await?;
     let after_lines = read_all(&recall, &path).await;
     assert!(content(&after).starts_with(content(&before)));
     assert_eq!(&after_lines[..before_lines.len()], before_lines.as_slice());
@@ -1338,7 +1420,7 @@ async fn history_reads_owner_chains_transcripts_and_tool_files() -> anyhow::Resu
     seed(&fixture).await?;
     let recall = fixture.recall(OWNER).await;
 
-    let root = read(&recall, OWNER, "stravia://history/")
+    let root = read(&recall, PROJECT, "stravia://history/")
         .await
         .expect("root");
     let listing = content(&root);
@@ -1352,7 +1434,7 @@ async fn history_reads_owner_chains_transcripts_and_tool_files() -> anyhow::Resu
     );
     assert!(
         !listing.contains("other question"),
-        "其他 Principal 不可见: {listing}"
+        "其他项目 不可见: {listing}"
     );
     assert!(
         !listing.contains(SECRET) && listing.contains(marker::PREFIX),
@@ -1362,13 +1444,13 @@ async fn history_reads_owner_chains_transcripts_and_tool_files() -> anyhow::Resu
 
     let chains = fixture
         .observation
-        .recall(OWNER, 0)
+        .recall(PROJECT, 0)
         .chains(None, 10)
         .await?;
     let root_id = chains.chains[0].root_id.clone();
     let members = fixture
         .observation
-        .recall(OWNER, 0)
+        .recall(PROJECT, 0)
         .members(&root_id, None, 10)
         .await?
         .expect("chain");
@@ -1380,7 +1462,7 @@ async fn history_reads_owner_chains_transcripts_and_tool_files() -> anyhow::Resu
     assert_eq!(ids.len(), 3, "{ids:?}");
     let (a, b, c) = (ids[0], ids[1], ids[2]);
 
-    let chain = read(&recall, OWNER, &format!("stravia://history/{root_id}/"))
+    let chain = read(&recall, PROJECT, &format!("stravia://history/{root_id}/"))
         .await
         .expect("chain");
     let chain_lines: Vec<&str> = content(&chain).lines().collect();
@@ -1420,7 +1502,7 @@ async fn history_reads_owner_chains_transcripts_and_tool_files() -> anyhow::Resu
 
     // 选择直接取到与分页一致的行；`:-1` 是最后一行。
     let total = lines.len();
-    let last = read(&recall, OWNER, &format!("{transcript}:-1"))
+    let last = read(&recall, PROJECT, &format!("{transcript}:-1"))
         .await
         .expect("last line");
     assert_eq!(content(&last), format!("{}\n", text[total - 1]));
@@ -1428,11 +1510,11 @@ async fn history_reads_owner_chains_transcripts_and_tool_files() -> anyhow::Resu
         last["returned_ranges"],
         json!([{"start_line": total, "end_line": total}])
     );
-    let middle = read(&recall, OWNER, &format!("{transcript}:150+2"))
+    let middle = read(&recall, PROJECT, &format!("{transcript}:150+2"))
         .await
         .expect("range");
     assert_eq!(content(&middle), format!("{}\n{}\n", text[149], text[150]));
-    let error = read(&recall, OWNER, &format!("{transcript}:{}", total + 1))
+    let error = read(&recall, PROJECT, &format!("{transcript}:{}", total + 1))
         .await
         .unwrap_err();
     assert_eq!(error.message, "Line selection is outside the history file");
@@ -1457,7 +1539,9 @@ async fn history_reads_owner_chains_transcripts_and_tool_files() -> anyhow::Resu
         format!("stravia://history/{root_id}/{b}"),
         format!("stravia://history/{root_id}/{c}"),
     ] {
-        let child = read(&recall, OWNER, &path).await.expect("child transcript");
+        let child = read(&recall, PROJECT, &path)
+            .await
+            .expect("child transcript");
         assert!(
             content(&child).contains(&format!("- parent: stravia://history/{root_id}/{a}")),
             "{}",
@@ -1477,13 +1561,13 @@ async fn history_hides_foreign_missing_and_mismatched_entries_uniformly() -> any
     let other = fixture.recall(OTHER).await;
     let chains = fixture
         .observation
-        .recall(OWNER, 0)
+        .recall(PROJECT, 0)
         .chains(None, 10)
         .await?;
     let root_id = chains.chains[0].root_id.clone();
     let members = fixture
         .observation
-        .recall(OWNER, 0)
+        .recall(PROJECT, 0)
         .members(&root_id, None, 10)
         .await?
         .expect("chain");
@@ -1491,31 +1575,41 @@ async fn history_hides_foreign_missing_and_mismatched_entries_uniformly() -> any
     let b = members.members[1].id.clone();
     let transcript = format!("stravia://history/{root_id}/{a}");
 
-    // 其他 Principal、不存在的 id、错配的 root 与不存在的工具编号返回同一个错误。
-    for (recall, principal, path) in [
-        (&other, OTHER, format!("stravia://history/{root_id}/")),
-        (&other, OTHER, transcript.clone()),
-        (&other, OTHER, format!("{transcript}/tools/1")),
-        (&owner, OWNER, "stravia://history/missing-root/".to_owned()),
+    // 其他项目、不存在的 id、错配的 root 与不存在的工具编号返回同一个错误。
+    for (recall, project_id, path) in [
+        (
+            &other,
+            FOREIGN_PROJECT,
+            format!("stravia://history/{root_id}/"),
+        ),
+        (&other, FOREIGN_PROJECT, transcript.clone()),
+        (&other, FOREIGN_PROJECT, format!("{transcript}/tools/1")),
         (
             &owner,
-            OWNER,
+            PROJECT,
+            "stravia://history/missing-root/".to_owned(),
+        ),
+        (
+            &owner,
+            PROJECT,
             format!("stravia://history/{root_id}/missing"),
         ),
-        (&owner, OWNER, format!("stravia://history/{b}/{a}")),
-        (&owner, OWNER, format!("{transcript}/tools/9")),
+        (&owner, PROJECT, format!("stravia://history/{b}/{a}")),
+        (&owner, PROJECT, format!("{transcript}/tools/9")),
     ] {
-        let error = read(recall, principal, &path).await.unwrap_err();
-        assert_eq!(error.message, UNAVAILABLE, "{principal} {path}");
+        let error = read(recall, project_id, &path).await.unwrap_err();
+        assert_eq!(error.message, UNAVAILABLE, "{project_id} {path}");
     }
-    let foreign_root = read(&other, OTHER, "stravia://history/")
+    let foreign_root = read(&other, FOREIGN_PROJECT, "stravia://history/")
         .await
         .expect("root");
     assert!(content(&foreign_root).contains("other question"));
     assert!(!content(&foreign_root).contains("Deploy using"));
 
     // 游标绑定签发它的路径；篡改或换路径都会被拒绝。
-    let first = read(&owner, OWNER, &transcript).await.expect("first page");
+    let first = read(&owner, PROJECT, &transcript)
+        .await
+        .expect("first page");
     let next = first["next_path"].as_str().expect("long transcript pages");
     let cursor = next.rsplit_once(":cursor=").unwrap().1;
     for path in [
@@ -1524,7 +1618,7 @@ async fn history_hides_foreign_missing_and_mismatched_entries_uniformly() -> any
         format!("stravia://history/{root_id}/:cursor={cursor}"),
         format!("{transcript}:cursor=AAAA"),
     ] {
-        let error = read(&owner, OWNER, &path).await.unwrap_err();
+        let error = read(&owner, PROJECT, &path).await.unwrap_err();
         assert_eq!(error.message, "Invalid history cursor", "{path}");
     }
 
