@@ -936,3 +936,90 @@ async fn project_route_allowlist_and_dual_layer_quotas_enforce_distinguishable_e
     upstream_handle.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn project_key_queries_and_mutations_share_the_same_scope() -> anyhow::Result<()> {
+    let (_dir, _gw, app, token) = sqlite_app_fixture(None).await?;
+    let (_, project) = send_json(
+        &app,
+        &token,
+        Method::POST,
+        "/api/v1/projects",
+        Some(json!({"name":"Scoped"})),
+    )
+    .await?;
+    let project_id = project["data"]["id"].as_str().unwrap();
+    let collection = format!("/api/v1/api-keys?project_id={project_id}");
+    for (path, name) in [
+        ("/api/v1/api-keys", "Same"),
+        (&collection, "Other"),
+        (&collection, "Same"),
+    ] {
+        let (status, _) = send_json(
+            &app,
+            &token,
+            Method::POST,
+            path,
+            Some(json!({"name":name, "history_recall_enabled":true})),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let (status, result) = send_json(
+        &app,
+        &token,
+        Method::GET,
+        &format!("{collection}&search=SAM&limit=1"),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(result["data"]["total"], 1);
+    let key = &result["data"]["items"][0];
+    assert_eq!(key["name"], "Same");
+    assert_eq!(key["project_id"], project_id);
+    let path = format!("/api/v1/api-keys/{}", key["id"].as_str().unwrap());
+    let wrong = format!("{path}?project_id={DEFAULT_PROJECT_ID}");
+    for (method, input) in [
+        (Method::GET, None),
+        (Method::PUT, Some(json!({"name":"Changed"}))),
+        (Method::DELETE, None),
+    ] {
+        let (status, _) = send_json(&app, &token, method, &wrong, input).await?;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+    let (status, _) = send_json(
+        &app,
+        &token,
+        Method::POST,
+        &format!("{path}/spend/reset?project_id={DEFAULT_PROJECT_ID}"),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let scoped = format!("{path}?project_id={project_id}");
+    for (method, url) in [(Method::PUT, &scoped), (Method::POST, &collection)] {
+        let (status, _) = send_json(
+            &app,
+            &token,
+            method,
+            url,
+            Some(json!({"name":"Move", "project_id": DEFAULT_PROJECT_ID})),
+        )
+        .await?;
+        assert!(status.is_client_error());
+    }
+    let (_, result) = send_json(&app, &token, Method::GET, &scoped, None).await?;
+    assert_eq!(result["data"]["name"], "Same");
+    let (status, updated) = send_json(
+        &app,
+        &token,
+        Method::PUT,
+        &scoped,
+        Some(json!({"name":"Updated"})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(updated["data"]["history_recall_enabled"], true);
+    Ok(())
+}

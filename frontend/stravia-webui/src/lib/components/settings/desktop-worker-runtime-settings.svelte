@@ -54,7 +54,7 @@ interface Props {
   /**
    * Controls presentation by placement:
    * - `'global-settings'`: compact summary card when a local Sidecar worker exists, or full inline fallback when none exists yet.
-   * - `'worker-detail'`: full storage management embedded directly in `/workers/[id]?view=settings`.
+   * - `'worker-detail'`: full storage management embedded directly in `/admin/workers/[id]?view=settings`.
    */
   context?: 'global-settings' | 'worker-detail'
 }
@@ -82,7 +82,9 @@ $effect(() => {
 const isWorkerDetail = $derived(context === 'worker-detail')
 const workerDetailId = $derived(workerState?.worker_id?.trim() || null)
 const workerDetailPath = $derived(
-  workerDetailId ? `/workers/${encodeURIComponent(workerDetailId)}?view=settings#worker-runtime` : '/workers',
+  workerDetailId
+    ? `/admin/workers/${encodeURIComponent(workerDetailId)}?view=settings#worker-runtime`
+    : '/admin/workers',
 )
 const showCompactSummary = $derived(!isWorkerDetail && workerDetailId !== null)
 

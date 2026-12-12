@@ -1,5 +1,6 @@
 <script lang="ts">
 import * as m from '#lib/paraglide/messages.js'
+import { rememberProject } from '#lib/project-selection.js'
 import CheckIcon from '@lucide/svelte/icons/check'
 
 import { claimSetup, completeSetup, getAuthState, testDatabase, type DatabaseConfig } from '#lib/auth.js'
@@ -122,6 +123,7 @@ async function complete(): Promise<void> {
   error = ''
   try {
     await completeSetup(databaseConfig(), username.trim(), password, clientBaseUrl)
+    rememberProject(null)
     window.location.replace('/login')
   } catch (cause) {
     error = errorMessage(cause)

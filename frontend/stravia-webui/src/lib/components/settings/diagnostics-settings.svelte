@@ -7,6 +7,7 @@ import { listen } from '@tauri-apps/api/event'
 import { toast } from 'svelte-sonner'
 import { onDestroy } from 'svelte'
 
+import { adminPath } from '#lib/admin-workspace.js'
 import { admin, isTauri } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { formatBytes } from '#lib/format.js'
@@ -166,6 +167,19 @@ async function downloadPerformance(): Promise<void> {
 {/snippet}
 
 <SettingsSection id="diagnostics" title={m.settings_diagnostics()}>
+  <SettingRow title={m.app_shell_nav_request_history()} layout="stacked">
+    <div class="flex flex-wrap gap-2">
+      <Button size="sm" variant="outline" href={adminPath('logs?tab=client-errors')}>
+        {m.observation_client_errors()}
+      </Button>
+      <Button size="sm" variant="outline" href={adminPath('logs?tab=upstream-errors')}>
+        {m.observation_upstream_errors()}
+      </Button>
+      <Button size="sm" variant="outline" href={adminPath('logs?tab=platform-errors')}>
+        {m.observation_platform_errors()}
+      </Button>
+    </div>
+  </SettingRow>
   <!-- 两项查询首屏就要各自订阅状态，否则先返回的结果可能因只跟踪了 error 而漏掉更新。 -->
   {#if debugQuery.isSuccess}
     <SettingRow

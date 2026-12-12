@@ -114,7 +114,7 @@ async function toggleEnabled(enabled: boolean): Promise<void> {
       title={labels.routeTitle()}
       hint={labels.routeHint()}
       description={capability.enabled ? undefined : labels.noEligible()}>
-      <Button variant="outline" size="sm" href={resolve('/models/new')}>{m.connect_add_a_model()}</Button>
+      <Button variant="outline" size="sm" href={resolve('admin/models/new')}>{m.connect_add_a_model()}</Button>
     </SettingRow>
   {:else}
     <SettingRow title={labels.routeTitle()} hint={labels.routeHint()} layout="stacked">

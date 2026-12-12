@@ -456,7 +456,7 @@ function sourceKindLabel(sourceKind: WorkerModelSourceKind | undefined): string 
                   <span class="text-muted-foreground">{m.workers_models_bound_routes_label()}</span>
                   {#each boundRoutes as route (route.model_id)}
                     <a
-                      href={resolve('/models/[id]', { id: route.model_id })}
+                      href={resolve(`admin/models/${encodeURIComponent(route.model_id)}`)}
                       class="inline-flex items-center rounded-sm border border-border px-1.5 py-0.5 font-technical text-[11px] text-primary hover:bg-muted/50">
                       {route.model_id}
                     </a>

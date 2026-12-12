@@ -80,6 +80,117 @@ fn admit_with(
         )
 }
 
+async fn project_history(observation: &InteractionObservation) -> anyhow::Result<()> {
+    for (id, project) in [("old", "a"), ("new", "b"), ("second", "a")] {
+        let mut ingress = observation.observe_ingress(IngressStart {
+            id: id.into(),
+            method: "POST".into(),
+            path: "/v1/responses".into(),
+            protocol: "responses".into(),
+        });
+        ingress.set_authenticated_project(project, project);
+        let item = user_item(id);
+        let run = ingress.admit(
+            RunStart {
+                id: id.into(),
+                principal: "same-key".into(),
+                api_key_id: Some("key".into()),
+                api_key_name: None,
+                route_id: "model".into(),
+                model_display_name: None,
+                ingress_protocol: "responses".into(),
+            },
+            AdmissionFacts {
+                client_request: Arc::new(AiRequest::new("model", vec![item.clone()])),
+                has_new_user: true,
+                has_matching_pending_tool_result: false,
+                generation_root_id: None,
+                generation_parent_id: None,
+            },
+        );
+        run.capture_user_input(&[item]);
+        run.publish_user_input();
+        finish(&run, "completed", None);
+    }
+    observation.flush().await?;
+    let query = ForestQuery {
+        project_id: Some("a".into()),
+        api_key: Some("key".into()),
+        limit: Some(1),
+        ..Default::default()
+    };
+    let first = observation.query_forest(query.clone()).await?;
+    assert_eq!(first.root_total, 2);
+    let second = observation
+        .query_forest(ForestQuery {
+            cursor: Some(first.next_cursor.unwrap()),
+            ..query
+        })
+        .await?;
+    assert_eq!(second.root_total, 2);
+    assert_ne!(first.roots[0].id, second.roots[0].id);
+    let other = ForestQuery {
+        project_id: Some("b".into()),
+        ..Default::default()
+    };
+    let b = observation.query_forest(other.clone()).await?;
+    assert_eq!(b.root_total, 1);
+    let mut ids = vec![b.roots[0].interactions[0].input.refs[0].content_id];
+    for root in first.roots.iter().chain(&second.roots) {
+        let member = &root.interactions[0];
+        assert_eq!(member.project_id.as_deref(), Some("a"));
+        assert!(
+            observation
+                .get_interaction(&member.id, other.clone())
+                .await?
+                .is_none()
+        );
+        ids.push(member.input.refs[0].content_id);
+    }
+    let visible = observation.observation_contents(&ids, Some("b")).await?;
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0].content.body, json!("new"));
+    // The same principal sent a request in A before B. Replay must skip its events,
+    // rather than just letting the client drop the corresponding rows.
+    use futures::StreamExt as _;
+    let subscribers = observation.inner.updates.receiver_count();
+    let mut replay = observation.subscribe_scoped(0, Some("b".into()));
+    let first = tokio::time::timeout(std::time::Duration::from_secs(2), replay.next()).await?;
+    let Some(ObservationUpdate::Change(change)) = first else {
+        anyhow::bail!("missing scoped replay");
+    };
+    assert_eq!(
+        change.interaction_id.as_deref(),
+        Some(b.roots[0].interactions[0].id.as_str())
+    );
+    drop(replay);
+    // No subsequent matching event is needed to release the underlying subscription.
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while observation.inner.updates.receiver_count() > subscribers {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn sqlite_observation_project_history() -> anyhow::Result<()> {
+    let fixture = Fixture::sqlite().await?;
+    let result = project_history(&fixture.observation).await;
+    fixture.close().await?;
+    result
+}
+
+#[tokio::test]
+#[ignore = "requires STRAVIA_TEST_POSTGRES_URL pointing to an isolated test PostgreSQL"]
+async fn postgres_observation_project_history() -> anyhow::Result<()> {
+    let fixture = Fixture::postgres().await?;
+    let result = project_history(&fixture.observation).await;
+    fixture.close().await?;
+    result
+}
+
 fn finish(run: &RunObserver, status: &str, generation: Option<&str>) {
     run.finish(RunOutcome {
         client_output_committed: status == "completed" || status == "waiting_client",
@@ -393,7 +504,10 @@ async fn contents_are_visible_only_through_observation_refs(
     let missing = 9_000_000_000_i64;
 
     let contents = observation
-        .observation_contents(&[output_id, orphan, private, input_id, missing, output_id])
+        .observation_contents(
+            &[output_id, orphan, private, input_id, missing, output_id],
+            None,
+        )
         .await?;
     let ids: Vec<i64> = contents
         .iter()
@@ -416,7 +530,9 @@ async fn contents_are_visible_only_through_observation_refs(
     assert_eq!(owners[&output_id], vec![a.id.clone()]);
     assert!(!owners.contains_key(&orphan));
 
-    let none = observation.observation_contents(&[orphan, missing]).await?;
+    let none = observation
+        .observation_contents(&[orphan, missing], None)
+        .await?;
     assert!(none.is_empty());
     Ok(())
 }
@@ -428,7 +544,7 @@ async fn content_ids_are_validated_by_the_query(
     let too_many: Vec<i64> = (1..=MAX_OBSERVATION_CONTENT_IDS as i64 + 1).collect();
     for ids in [&[][..], &[1, 0], &[-3], &too_many] {
         let error = observation
-            .observation_contents(ids)
+            .observation_contents(ids, None)
             .await
             .err()
             .expect("非法 id 必须被拒绝");
@@ -445,7 +561,12 @@ async fn content_ids_are_validated_by_the_query(
     let at_cap: Vec<i64> = (9_000_000_000..)
         .take(MAX_OBSERVATION_CONTENT_IDS)
         .collect();
-    assert!(observation.observation_contents(&at_cap).await?.is_empty());
+    assert!(
+        observation
+            .observation_contents(&at_cap, None)
+            .await?
+            .is_empty()
+    );
     Ok(())
 }
 
@@ -510,7 +631,7 @@ async fn client_tool_results_are_batched(
         assert_eq!(wanted.len(), 2);
         wanted
     };
-    let bodies = observation.observation_contents(&result_ids).await?;
+    let bodies = observation.observation_contents(&result_ids, None).await?;
     assert_eq!(bodies.len(), 2);
     let formats: Vec<ObservationContentFormat> = bodies
         .iter()
@@ -846,7 +967,7 @@ async fn branch_child_detail_carries_its_own_input_text(
         .expect("child detail");
     assert_eq!(detail.input_text, "branch edited question");
     let contents = observation
-        .observation_contents(&[summary.input.refs[0].content_id])
+        .observation_contents(&[summary.input.refs[0].content_id], None)
         .await?;
     assert_eq!(contents[0].content.body, json!(detail.input_text));
     Ok(())
@@ -981,7 +1102,7 @@ async fn output_summary_includes_all_visible_blocks_in_order(
         .iter()
         .map(|reference| reference.content_id)
         .collect();
-    let contents = observation.observation_contents(&ids).await?;
+    let contents = observation.observation_contents(&ids, None).await?;
     let by_id: std::collections::HashMap<i64, Value> = contents
         .into_iter()
         .map(|item| (item.content.content_id, item.content.body))
@@ -1438,7 +1559,10 @@ async fn worker_observation_filter_and_physical_metrics_roundtrip(
     assert_eq!(err.audio_duration_ms, Some(2500));
 
     // 3) Upstream error detail exposes attempt timing with worker fields & physical metrics
-    let detail = observation.upstream_error_detail(&err.id).await?.unwrap();
+    let detail = observation
+        .upstream_error_detail(&err.id, None)
+        .await?
+        .unwrap();
     let attempt = &detail.attempts[0];
     assert_eq!(
         attempt.backend_kind,

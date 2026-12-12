@@ -20,23 +20,23 @@ test('experimental features stay hidden by default across navigation, direct rou
     await route.fulfill({ json: { data: [] } })
   })
 
-  await page.goto('/settings')
+  await page.goto('/admin/settings')
   const navigation = page.getByRole('navigation', { name: 'Primary navigation' })
-  await expect(navigation.locator('a[href="/workers"]')).toHaveCount(0)
+  await expect(navigation.locator('a[href="/admin/workers"]')).toHaveCount(0)
 
-  // Direct visits to /workers and /workers/[id] render the gate without starting worker fetches.
-  for (const path of ['/workers', '/workers/worker-demo']) {
+  // Direct visits to /admin/workers and /admin/workers/[id] render the gate without starting worker fetches.
+  for (const path of ['/admin/workers', '/admin/workers/worker-demo']) {
     await page.goto(path)
     await expect(page.getByRole('heading', { level: 1, name: 'Workers' })).toBeVisible()
-    const settingsLink = page.getByRole('main').locator('a[href="/settings?view=advanced#experimental-features"]')
+    const settingsLink = page.getByRole('main').locator('a[href="/account#experimental-features"]')
     await expect(settingsLink).toBeVisible()
     await expect(page.getByRole('button', { name: /Add remote worker/i })).toHaveCount(0)
   }
 
   // Models empty state does not mention or link to workers.
-  await page.goto('/models')
+  await page.goto('/admin/models')
   await expect(page.getByText('Connect a provider first')).toBeVisible()
-  await expect(page.getByRole('main').locator('a[href="/workers"]')).toHaveCount(0)
+  await expect(page.getByRole('main').locator('a[href="/admin/workers"]')).toHaveCount(0)
 
   // Logs and Stats stay quiet and avoid worker API fetches while disabled.
   await page.goto('/logs')
@@ -47,7 +47,7 @@ test('experimental features stay hidden by default across navigation, direct rou
   expect(workerRequests).toEqual([])
 })
 
-test('toggling experimental features in Settings reveals and hides workers immediately and persists across reloads', async ({
+test('toggling experimental features in Personal settings reveals and hides workers immediately and persists across reloads', async ({
   page,
 }) => {
   await page.setViewportSize({ width: 1280, height: 800 })
@@ -55,13 +55,13 @@ test('toggling experimental features in Settings reveals and hides workers immed
     route.fulfill({ contentType: 'text/event-stream', body: '' }),
   )
 
-  // Start from the gated /workers route and follow its link to Settings -> Advanced.
-  await page.goto('/workers')
+  // Start from the gated /admin/workers route and follow its link to Personal settings.
+  await page.goto('/admin/workers')
   const navigation = page.getByRole('navigation', { name: 'Primary navigation' })
-  await expect(navigation.locator('a[href="/workers"]')).toHaveCount(0)
+  await expect(navigation.locator('a[href="/admin/workers"]')).toHaveCount(0)
 
-  await page.getByRole('main').locator('a[href="/settings?view=advanced#experimental-features"]').click()
-  await expect(page).toHaveURL(/\/settings\?view=advanced#experimental-features$/)
+  await page.getByRole('main').locator('a[href="/account#experimental-features"]').click()
+  await expect(page).toHaveURL(/\/account#experimental-features$/)
 
   const section = page.locator('#experimental-features')
   await expect(section).toBeVisible()
@@ -72,29 +72,89 @@ test('toggling experimental features in Settings reveals and hides workers immed
   await toggle.click()
   await expect(toggle).toHaveAttribute('aria-checked', 'true')
   await expect(page.locator('[data-sonner-toast]')).toHaveCount(0)
-  await expect(navigation.locator('a[href="/workers"]')).toBeVisible()
+  await navigation.locator('a[href="/admin"]').click()
+  await expect(navigation.getByRole('link', { name: 'Workers', exact: true })).toBeVisible()
+  await page.getByRole('link', { name: 'Personal settings' }).click()
   await expect.poll(() => page.evaluate(() => localStorage.getItem('stravia-experimental-features'))).toBe('true')
 
   // Persistence across full reload.
   await page.reload()
-  await expect(navigation.locator('a[href="/workers"]')).toBeVisible()
   await expect(page.locator('#experimental-features-enabled')).toHaveAttribute('aria-checked', 'true')
 
-  // Navigating to /workers now mounts the real Workers page.
-  await navigation.locator('a[href="/workers"]').click()
+  // Navigating to /admin/workers now mounts the real Workers page.
+  await page.goto('/admin')
+  await navigation.locator('a[href="/admin/workers"]').click()
   await expect(page).toHaveURL(/\/workers$/)
-  await expect(page.getByRole('main').locator('a[href="/settings?view=advanced#experimental-features"]')).toHaveCount(0)
+  await expect(page.getByRole('main').locator('a[href="/account#experimental-features"]')).toHaveCount(0)
   await expect(page.getByRole('button', { name: /Add remote worker/i })).toBeVisible()
 
-  // Turn experimental features back off: hides sidebar item and re-gates /workers.
-  await page.goto('/settings?view=advanced')
+  // Turn experimental features back off: hides sidebar item and re-gates /admin/workers.
+  await page.goto('/account')
   await page.locator('#experimental-features-enabled').click()
   await expect(page.locator('#experimental-features-enabled')).toHaveAttribute('aria-checked', 'false')
-  await expect(navigation.locator('a[href="/workers"]')).toHaveCount(0)
+  await navigation.locator('a[href="/admin"]').click()
+  await expect(navigation.getByRole('link', { name: 'Workers', exact: true })).toHaveCount(0)
   await expect.poll(() => page.evaluate(() => localStorage.getItem('stravia-experimental-features'))).toBeNull()
 
-  await page.goto('/workers')
-  await expect(page.getByRole('main').locator('a[href="/settings?view=advanced#experimental-features"]')).toBeVisible()
+  await page.goto('/admin/workers')
+  await expect(page.getByRole('main').locator('a[href="/account#experimental-features"]')).toBeVisible()
+})
+
+test('a managed worker keeps its task history across tabs without exposing desktop controls in a browser', async ({
+  page,
+}) => {
+  await page.addInitScript(() => localStorage.setItem('stravia-experimental-features', 'true'))
+  const worker = {
+    id: 'edge-a',
+    name: 'Edge A',
+    deployment_mode: 'managed_sidecar',
+    admin_state: 'active',
+    connection_state: 'online',
+    installed_model_count: 0,
+    route_count: 0,
+    active_task_ids: [],
+    active_downloads: [],
+    available_capabilities: [],
+    capability_slots: [],
+    tags: [],
+    active_component_job_ids: [],
+    credentials: [],
+  }
+  await page.route('**/api/v1/workers', (route) => route.fulfill({ json: { data: [worker] } }))
+  await page.route('**/api/v1/workers/events**', (route) =>
+    route.fulfill({ contentType: 'text/event-stream', body: '' }),
+  )
+  await page.route('**/api/v1/workers/edge-a', (route) => route.fulfill({ json: { data: worker } }))
+  await page.route('**/api/v1/workers/edge-a/tasks**', (route) =>
+    route.fulfill({
+      json: {
+        data: {
+          items: [
+            {
+              id: 'task-a',
+              model_id: 'edge-a-voice',
+              kind: 'inference_task',
+              status: 'completed',
+              active: false,
+              timestamp_ms: 1788883200000,
+              interaction_id: 'voice-1',
+            },
+          ],
+          has_more: false,
+        },
+      },
+    }),
+  )
+  await page.goto('/admin/workers/edge-a?view=routes')
+  await expect(page.getByText('No model routes reference this worker yet.')).toBeVisible()
+  await page.getByRole('navigation', { name: 'Worker details' }).getByRole('link', { name: 'Tasks' }).click()
+  await expect(page).toHaveURL('/admin/workers/edge-a?view=tasks')
+  await page.reload()
+  await expect(page.getByText('edge-a-voice')).toBeVisible()
+  await expect(page.locator('a[href="/admin/logs?interaction=voice-1"]')).toBeVisible()
+  await page.getByRole('button', { name: 'More actions for Edge A' }).click()
+  await expect(page.getByRole('menu')).toBeVisible()
+  await expect(page.getByRole('menuitem', { name: /Restart local worker|Open logs/ })).toHaveCount(0)
 })
 
 test('model editor hides worker backend source when experimental features are off and shows it when enabled', async ({

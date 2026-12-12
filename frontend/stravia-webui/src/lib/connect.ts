@@ -1,7 +1,7 @@
 import * as m from '#lib/paraglide/messages.js'
 import type { CapabilityStatus } from '#lib/capability-status.js'
 import { effectiveModelDisplayName } from '#lib/logical-model.js'
-import type { ApiKey, Project, Route, RoutePurpose, ThinkingLevel } from '#lib/types.js'
+import type { ApiKey, Project, ProjectModel, Route, RoutePurpose, ThinkingLevel } from '#lib/types.js'
 
 export type CodeLanguage = 'python' | 'typescript' | 'curl'
 export type GatewayProtocol = 'openai-compatible' | 'open-responses' | 'anthropic-messages' | 'google-gemini'
@@ -158,7 +158,13 @@ export const CLI_TOOLS: ReadonlyArray<{
   },
 ]
 
-export function defineClientModel(model: Route): ClientModelDefinition {
+/** Only OpenCode declares image output in its generated model catalog. */
+export function cliToolSupportsModel(tool: CliToolId, purpose: ProjectModel['purpose']): boolean {
+  return purpose === 'inference' || (tool === 'opencode' && purpose === 'image_generation')
+}
+
+/** Project only client-facing capabilities into the preview and desktop write payload. */
+export function defineClientModel(model: Route | ProjectModel): ClientModelDefinition {
   return {
     modelId: model.model_id,
     purpose: model.purpose,
@@ -267,7 +273,7 @@ export function projectReadOnlyReason(
 /** Filter inactive credentials and projects. Omit the model constraint for independently bound tools. */
 export function eligibleConnectKeys(
   keys: readonly ApiKey[],
-  models: readonly Route[] | undefined,
+  models: readonly Pick<Route, 'id' | 'is_enabled'>[] | undefined,
   projects?: readonly ProjectRouteScope[],
 ): ApiKey[] {
   const now = Date.now()

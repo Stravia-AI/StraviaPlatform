@@ -4,26 +4,18 @@ import { resolve } from '$app/paths'
 import DatabaseIcon from '@lucide/svelte/icons/database'
 import GlobeIcon from '@lucide/svelte/icons/globe'
 import SlidersHorizontalIcon from '@lucide/svelte/icons/sliders-horizontal'
-import UserRoundIcon from '@lucide/svelte/icons/user-round'
 import WrenchIcon from '@lucide/svelte/icons/wrench'
 
 import { tabsListVariants, tabsTriggerVariants } from '#lib/components/ui/tabs/index.js'
-import { settingsGroupHref, settingsGroupLabels, type SettingsGroup } from '#lib/settings-groups.js'
+import { settingsGroups, settingsGroupHref, settingsGroupLabels, type SettingsGroup } from '#lib/settings-groups.js'
 
 interface Props {
-  groups: readonly SettingsGroup[]
   current: SettingsGroup
 }
 
-let { groups, current }: Props = $props()
+let { current }: Props = $props()
 
-const icons = {
-  general: SlidersHorizontalIcon,
-  network: GlobeIcon,
-  data: DatabaseIcon,
-  account: UserRoundIcon,
-  advanced: WrenchIcon,
-} as const
+const icons = { general: SlidersHorizontalIcon, network: GlobeIcon, data: DatabaseIcon, advanced: WrenchIcon } as const
 </script>
 
 <!--
@@ -32,7 +24,7 @@ const icons = {
   不小于 64rem 为设置列左侧 `--settings-nav-width` 宽的纵向导航（图标 + 文字，sticky）。
 -->
 <nav class="settings-nav {tabsListVariants()}" data-variant="default" aria-label={m.settings_sections()}>
-  {#each groups as group (group)}
+  {#each settingsGroups as group (group)}
     {@const Icon = icons[group]}
     <a
       class="settings-nav-link {tabsTriggerVariants()}"

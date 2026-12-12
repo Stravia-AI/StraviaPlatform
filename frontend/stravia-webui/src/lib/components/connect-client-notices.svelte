@@ -2,6 +2,7 @@
 import * as m from '#lib/paraglide/messages.js'
 import { resolve } from '$app/paths'
 
+import { getProjectWorkspace, projectPath } from '#lib/project-workspace.js'
 import type { CapabilityStatus } from '#lib/capability-status.js'
 import {
   cliToolSupportsWebSearchNotice,
@@ -15,6 +16,7 @@ import TechnicalValue from '#lib/components/technical-value.svelte'
 import * as Alert from '#lib/components/ui/alert/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
 
+const project = getProjectWorkspace()
 const CODEX_DISABLE_WEB_SEARCH_LINE = 'web_search = "disabled"'
 
 interface Props {
@@ -100,7 +102,7 @@ const webSearchDescription = $derived.by(() => {
                     variant="outline"
                     size="sm"
                     class="no-underline!"
-                    href={resolve('web-search')}
+                    href={resolve(projectPath(project().id, 'features/web-search'))}
                     onclick={onNavigate}>
                     {m.connect_open_web_search()}
                   </Button>
@@ -110,7 +112,7 @@ const webSearchDescription = $derived.by(() => {
                     variant="outline"
                     size="sm"
                     class="no-underline!"
-                    href={resolve(`api-keys/${encodeURIComponent(apiKey.id)}`)}
+                    href={resolve(projectPath(project().id, 'api-keys') + '?edit=' + encodeURIComponent(apiKey.id))}
                     onclick={onNavigate}>
                     {m.connect_edit_key_web_search()}
                   </Button>

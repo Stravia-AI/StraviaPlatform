@@ -98,6 +98,6 @@ Markdown 图片位置采用 `![alt](stravia://artifacts/<id>)`；
 - 必须选择逻辑 Model 的 `supported_thinking_levels` 中的等级：它是已启用 Target 非 Hidden Mapping 的并集，不要求每个 Target 支持相同档位。
   执行及切换 Target 时都用原选档位重新匹配对应映射。映射规则见 [Vendor Plugin](vendor-plugins.md#自定义协议与思考等级映射)。
 - 单个媒体问题最多 64 KiB UTF-8，附件数量由各模态入口校验，不是 Admin 参数。
-- 管理页 `/media-understanding` 分别保存图片/文档与音频的启停、模型和思考等级，显示 `disabled`、`unavailable` 或 `available`。
+- 全局管理页 `/admin/media-understanding` 分别保存图片/文档与音频的启停、模型和思考等级，显示 `disabled`、`unavailable` 或 `available`。
   Admin 不配置格式边界、大小、像素、JPEG profile 或虚构的 OCR/描述子能力。
 - 隐藏 Model 使用 capability-owned 授权执行；不要求列入 Key 的普通 `model_ids`，也不因此自动取得直接调用该 Model 的权限。

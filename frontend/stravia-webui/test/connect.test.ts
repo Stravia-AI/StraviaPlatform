@@ -5,6 +5,7 @@ import {
   apiKeyAllowsModel,
   apiKeyHasWebSearch,
   buildCode,
+  cliToolSupportsModel,
   cliToolSupportsWebSearchNotice,
   connectWebSearchNoticeState,
   defineClientModel,
@@ -21,6 +22,13 @@ describe('Connect clients', () => {
       if (tool.id === 'claude-code' || tool.id === 'antigravity') continue
       expect(tool.protocol).toBe('open-responses')
     }
+  })
+
+  test('excludes image generation from chat mappings while retaining OpenCode image output', () => {
+    expect(cliToolSupportsModel('codex-cli', 'image_generation')).toBe(false)
+    expect(cliToolSupportsModel('claude-code', 'image_generation')).toBe(false)
+    expect(cliToolSupportsModel('opencode', 'image_generation')).toBe(true)
+    expect(cliToolSupportsModel('opencode', 'inference')).toBe(true)
   })
 
   test('derives route access from the API key project', () => {

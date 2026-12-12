@@ -226,7 +226,7 @@ async function submitBind(event: SubmitEvent): Promise<void> {
               <Field.Label for="worker-bind-route" hint={m.workers_routes_bind_route_hint()}>
                 {m.workers_routes_bind_target_route()}
               </Field.Label>
-              <Button variant="link" size="xs" class="h-auto p-0 text-xs" href={resolve('/models/new')}>
+              <Button variant="link" size="xs" class="h-auto p-0 text-xs" href={resolve('admin/models/new')}>
                 <PlusIcon data-icon="inline-start" />{m.workers_routes_new_route()}
               </Button>
             </div>

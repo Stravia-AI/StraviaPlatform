@@ -110,7 +110,7 @@ test('real backend records discovery, manual policy, failure and retained delete
     await page.locator('#admin-username').fill('admin')
     await page.locator('input[autocomplete="current-password"]').fill('isolated model history password')
     await page.locator('button[type="submit"]').click()
-    await expect(page).toHaveURL(`${origin}/`)
+    await expect(page).toHaveURL(`${origin}/projects/default`)
     const provider = await api<Provider>('/providers', 'POST', {
       name: 'Browser history service',
       source: {
@@ -124,6 +124,8 @@ test('real backend records discovery, manual policy, failure and retained delete
     })
     await page.goto(`${origin}/providers/${provider.id}?view=models&sync=created`)
     const manualSync = page.getByRole('button', { name: 'Sync models', exact: true }).first()
+    await expect(page).toHaveURL(`${origin}/admin/providers/${provider.id}?view=models`)
+    await manualSync.click()
     await expect(page.locator('[data-sonner-toast]')).toContainText('Added 1')
     inventory = ['second-synthetic']
     await manualSync.click()

@@ -1,3 +1,4 @@
+import { formatNumber } from '#lib/format.js'
 import * as m from '#lib/paraglide/messages.js'
 import type {
   PeakPricing,
@@ -75,6 +76,48 @@ export function priceFieldCurrencySymbol(
   customSymbol: string | null | undefined,
 ): string {
   return customFields.has(field) && customSymbol ? customSymbol : '$'
+}
+
+/** Group the supplied per-token schedule for display, keeping each tier’s recorded currency. */
+export function tokenPriceGroups(cost: ProviderModelCost | null | undefined, customSymbol?: string) {
+  if (!cost) return []
+  const customFields = new Set<PriceFieldName>(cost.custom_currency_fields ?? [])
+  const currencySymbol = (field: PriceFieldName): string => priceFieldCurrencySymbol(field, customFields, customSymbol)
+  const schedules: Array<{ label: string; prices: ProviderModelPrices; currencyField?: PriceFieldName }> = [
+    { label: m.model_specification_base_prices(), prices: cost },
+    ...(cost.context_over_200k
+      ? [
+          {
+            label: m.model_specification_extended_context_prices(),
+            prices: cost.context_over_200k,
+            currencyField: 'tiers' as const,
+          },
+        ]
+      : []),
+    ...(cost.tiers ?? []).map((tier) => ({
+      label: `${tier.tier.type} · ${formatNumber(tier.tier.size)}`,
+      prices: tier,
+      currencyField: 'tiers' as const,
+    })),
+  ]
+  return schedules
+    .map((schedule) => ({
+      label: schedule.label,
+      prices: basePriceFields.flatMap((key) => {
+        const value = schedule.prices[key]
+        return value == null
+          ? []
+          : [
+              {
+                key,
+                label: priceFieldLabel(key),
+                value: String(value),
+                symbol: currencySymbol(schedule.currencyField ?? key),
+              },
+            ]
+      }),
+    }))
+    .filter((schedule) => schedule.prices.length > 0)
 }
 
 export function priceFieldLabel(field: BasePriceFieldName): string {

@@ -12,6 +12,9 @@ const appCssFile = fileURLToPath(new URL('./src/app.css', import.meta.url))
 
 // 桌面测试包含 native smoke bridge，不能覆盖服务端验收使用的生产资源。
 const outputDirectory = process.env.STRAVIA_WEBUI_DIST ?? 'dist'
+// The client and fallback HTML are built in separate Kit passes. Different timestamps
+// make every failed chunk look like a redeploy and force an endless hard reload.
+const buildId = (process.env.STRAVIA_WEBUI_BUILD_ID ??= Date.now().toString())
 
 const customExtensionsPath = process.env.STRAVIA_WEBUI_EXTENSIONS
 const extensionsEntry = customExtensionsPath
@@ -138,7 +141,7 @@ export default defineConfig(({ mode }) => {
         paths: { relative: false },
         adapter: adapter({ assets: outputDirectory, fallback: 'index.html', pages: outputDirectory }),
         // 产品更新沿用后端更新服务，不额外轮询静态部署版本。
-        version: { pollInterval: 0 },
+        version: { name: buildId, pollInterval: 0 },
       }),
     ],
     build: {

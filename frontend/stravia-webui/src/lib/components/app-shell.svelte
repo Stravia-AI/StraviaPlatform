@@ -1,9 +1,10 @@
 <script lang="ts">
 import * as m from '#lib/paraglide/messages.js'
 import { resolve } from '$app/paths'
-import { goto } from '$app/navigation'
+import { goto, onNavigate } from '$app/navigation'
 import { page } from '$app/state'
-import { createQuery } from '@tanstack/svelte-query'
+import { createQuery, skipToken } from '@tanstack/svelte-query'
+import ArrowLeftIcon from '@lucide/svelte/icons/arrow-left'
 import BlocksIcon from '@lucide/svelte/icons/blocks'
 import ChartNoAxesCombinedIcon from '@lucide/svelte/icons/chart-no-axes-combined'
 import CogIcon from '@lucide/svelte/icons/cog'
@@ -11,29 +12,35 @@ import CpuIcon from '@lucide/svelte/icons/cpu'
 import FolderKanbanIcon from '@lucide/svelte/icons/folder-kanban'
 import GaugeIcon from '@lucide/svelte/icons/gauge'
 import KeyRoundIcon from '@lucide/svelte/icons/key-round'
-import ImagesIcon from '@lucide/svelte/icons/images'
-import ImagePlusIcon from '@lucide/svelte/icons/image-plus'
 import MessageSquareIcon from '@lucide/svelte/icons/message-square'
 import ListTreeIcon from '@lucide/svelte/icons/list-tree'
 import PanelLeftIcon from '@lucide/svelte/icons/panel-left'
 import PackageOpenIcon from '@lucide/svelte/icons/package-open'
 import PlugZapIcon from '@lucide/svelte/icons/plug-zap'
-import RadioTowerIcon from '@lucide/svelte/icons/radio-tower'
 import ScrollTextIcon from '@lucide/svelte/icons/scroll-text'
-import SearchCheckIcon from '@lucide/svelte/icons/search-check'
+import UserRoundIcon from '@lucide/svelte/icons/user-round'
 import SignOutIcon from '@lucide/svelte/icons/log-out'
 import { userPrefersMode } from 'mode-watcher'
-import { onMount } from 'svelte'
+import { onMount, tick, untrack } from 'svelte'
 import type { Snippet } from 'svelte'
 import { toast } from 'svelte-sonner'
 import { admin, capabilitiesQueryOptions, isTauri } from '#lib/admin-client.js'
 import { logout } from '#lib/auth.js'
-import { getConsoleChat } from '#lib/console-chat.svelte.js'
+import { getConsoleChats } from '#lib/console-chat.svelte.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import type { ExperimentalFeatureId } from '#lib/experimental-features.js'
 import { experimentalFeatures } from '#lib/experimental-features.svelte.js'
 import { ensureBuildExtensionsRegistered, type ExtensionNavSection } from '#lib/extensions/index.js'
 import { createWindowChrome } from '#lib/window-chrome.js'
+import { projectPath, projectRoute, workspaceProject } from '#lib/project-workspace.js'
+import { rememberProject } from '#lib/project-selection.js'
+import { featureTemplates } from '#lib/feature-templates.js'
+import { adminPath, projectReturn } from '#lib/admin-workspace.js'
+import { bookmarkDestination } from '#lib/workspace-bookmarks.js'
+import { projectNavigation } from '#lib/project-navigation.js'
+import ProjectSwitcher from '#lib/components/project-switcher.svelte'
+import ProjectLaunch from '#lib/components/project-launch.svelte'
+import ProjectScope from '#lib/components/project-scope.svelte'
 import BrandMark from '#lib/components/brand-mark.svelte'
 import BrandWordmark from '#lib/components/brand-wordmark.svelte'
 import RequestFailure from '#lib/components/request-failure.svelte'
@@ -45,7 +52,7 @@ import * as Sidebar from '#lib/components/ui/sidebar/index.js'
 import * as Breadcrumb from '#lib/components/ui/breadcrumb/index.js'
 
 let { children }: { children: Snippet } = $props()
-const chat = getConsoleChat()
+const chats = getConsoleChats()
 const shellMode = $derived(
   page.url.pathname === '/login' ||
     page.url.pathname === '/setup' ||
@@ -71,7 +78,8 @@ const showWindowFrame = $derived(
   windowChrome.controls === 'custom' && windowMaterial === 'opaque' && !isWindowMaximized,
 )
 const showNativeTrafficLights = $derived(windowChrome.controls === 'native' && !isWindowFullscreen)
-const hasNavigation = $derived(shellMode === 'navigation')
+let signedOut = $state(false)
+const hasNavigation = $derived(!signedOut && shellMode === 'navigation')
 
 const statusQuery = createQuery(() => ({
   queryKey: ['gateway-status'],
@@ -110,20 +118,63 @@ const gatewayTone = $derived(
   gatewayRunning ? ('healthy' as const) : statusQuery.isError ? ('error' as const) : ('neutral' as const),
 )
 
-const currentPath = $derived(page.url.pathname)
-const conversationRouteActive = $derived(currentPath === '/' || currentPath === '/conversations')
+const inAdmin = $derived(page.url.pathname === '/admin' || page.url.pathname.startsWith('/admin/'))
+const currentPath = $derived(inAdmin ? page.url.pathname.slice('/admin'.length) : page.url.pathname)
+
+// Persist only on this history entry: reload/back restore their own origin, a fresh deep link has none.
+const returnTask = $derived(page.state.projectReturn)
+onNavigate(({ type, to }) => {
+  if (!to || type === 'popstate') return
+  const source = projectReturn(page.shallow?.url ?? page.url, returnTask)
+  const { pathname, search, hash } = to.url
+  if (!source || !(pathname === '/admin' || pathname.startsWith('/admin/'))) return
+  return () => {
+    if (page.state.projectReturn === source) return
+    void goto(resolve(pathname + search + hash), {
+      replace: true,
+      reset: false,
+      shallow: true,
+      state: { ...page.state, projectReturn: source },
+      persistState: true,
+    })
+  }
+})
+
+function workspaceHref(href: string): string {
+  return adminPath(href.slice(1))
+}
+const route = $derived(hasNavigation ? projectRoute(page.route.id, page.params.id) : null)
+const managedId = $derived(page.route.id === '/admin/projects/[id]' ? page.params.id : undefined)
+const projectId = $derived(route?.id ?? managedId)
+const projectQuery = createQuery(() => {
+  const id = projectId
+  return { queryKey: ['project', id], queryFn: id ? () => admin.projects.get(id) : skipToken, staleTime: 0 }
+})
+const project = $derived(
+  projectQuery.isError
+    ? undefined
+    : workspaceProject(managedId ? { id: managedId, task: '' } : route, projectQuery.data),
+)
+const conversationRouteActive = $derived(route?.task === 'chat')
+const chat = $derived.by(() => {
+  const id = route && project?.id
+  return id ? untrack(() => chats.forProject(id)) : null
+})
 const recentConversationsId = $props.id()
 const showRecentConversations = $derived(
   !isDesktopNavigation ||
     (!sidebarCollapsed && (conversationRouteActive || conversationGroupHovered || conversationGroupFocused)),
 )
 const RECENT_CONVERSATION_LIMIT = 3
-const recentConversations = $derived(chat.snapshot.conversations.slice(0, RECENT_CONVERSATION_LIMIT))
-const showAllConversations = $derived(chat.snapshot.conversations.length > RECENT_CONVERSATION_LIMIT)
+const recentConversations = $derived(chat?.snapshot.conversations.slice(0, RECENT_CONVERSATION_LIMIT) ?? [])
+$effect(() => {
+  if (chat && showRecentConversations && !conversationRouteActive) void chat.start()
+})
 
 // 对话区只高亮当前可见的最具体一项；子项被折叠隐藏或当前对话不在最近列表时，回退到父项。
 const activeConversationId = $derived.by(() => {
-  if (currentPath !== '/' || !showRecentConversations) return null
+  if (!conversationRouteActive || !showRecentConversations || page.url.searchParams.get('view') === 'history')
+    return null
 
   const id = page.url.searchParams.get('conversation')
 
@@ -131,11 +182,9 @@ const activeConversationId = $derived.by(() => {
 })
 
 const allConversationsActive = $derived(
-  currentPath === '/conversations' && showRecentConversations && showAllConversations,
+  conversationRouteActive && showRecentConversations && page.url.searchParams.get('view') === 'history',
 )
-const chatNavigationActive = $derived(
-  (currentPath === '/' || currentPath === '/conversations') && !activeConversationId && !allConversationsActive,
-)
+const chatNavigationActive = $derived(conversationRouteActive && !activeConversationId && !allConversationsActive)
 const breadcrumbProviderId = $derived(page.route.id === '/providers/[id]' ? (page.params.id ?? '') : '')
 const breadcrumbWorkerId = $derived(page.route.id === '/workers/[id]' ? (page.params.id ?? '') : '')
 
@@ -164,60 +213,53 @@ interface NavigationItem {
 }
 
 interface NavigationGroup {
-  section: ExtensionNavSection
+  section?: ExtensionNavSection
   label: () => string
   items: NavigationItem[]
 }
 
-const builtInNavigationGroups: readonly NavigationGroup[] = [
+const builtInNavigationGroups = $derived<NavigationGroup[]>([
+  {
+    label: m.app_shell_nav_resources,
+    items: [
+      { href: '/projects', label: m.app_shell_nav_projects, icon: FolderKanbanIcon },
+      { href: '/api-keys', label: m.app_shell_nav_api_keys, icon: KeyRoundIcon },
+    ],
+  },
   {
     section: 'setup',
-    label: m.app_shell_nav_setup,
+    label: m.app_shell_nav_infrastructure,
     items: [
       { href: '/providers', label: m.app_shell_nav_model_services, icon: PlugZapIcon },
       { href: '/workers', label: m.app_shell_nav_workers, icon: CpuIcon, experimentalFeature: 'workers' },
       { href: '/models', label: m.app_shell_nav_models, icon: ListTreeIcon },
-      { href: '/projects', label: m.app_shell_nav_projects, icon: FolderKanbanIcon },
-      { href: '/api-keys', label: m.app_shell_nav_api_keys, icon: KeyRoundIcon },
-
-      { href: '/connect', label: m.app_shell_nav_connect_apps, icon: RadioTowerIcon },
     ],
   },
 
   {
     section: 'advanced',
-    label: m.app_shell_nav_advanced_features,
+    label: m.app_shell_nav_platform,
     items: [
-      { href: '/media-understanding', label: m.app_shell_nav_media_understanding, icon: ImagesIcon, beta: true },
-      { href: '/media-generation', label: m.app_shell_nav_media_generation, icon: ImagePlusIcon, beta: true },
-
-      { href: '/web-search', label: m.app_shell_nav_web_search, icon: SearchCheckIcon },
-
-      { href: '/reversible-redaction', label: m.reversible_redaction_title, icon: KeyRoundIcon },
+      { href: '/features', label: m.feature_defaults_title, icon: BlocksIcon },
+      { href: '/vendor-plugins', label: m.app_shell_nav_vendor_plugins, icon: PackageOpenIcon },
     ],
   },
 
   {
     section: 'monitor',
-    label: m.app_shell_nav_monitor,
+    label: m.app_shell_nav_observability,
     items: [
       { href: '/logs', label: m.app_shell_nav_request_history, icon: ScrollTextIcon },
       { href: '/stats', label: m.app_shell_nav_usage, icon: ChartNoAxesCombinedIcon },
-
-      { href: '/allowances', label: m.app_shell_nav_allowances, icon: GaugeIcon },
     ],
   },
 
   {
     section: 'system',
     label: m.app_shell_nav_system,
-    items: [
-      { href: '/vendor-plugins', label: m.app_shell_nav_vendor_plugins, icon: PackageOpenIcon },
-
-      { href: '/settings', label: m.app_shell_nav_settings, icon: CogIcon },
-    ],
+    items: [{ href: '/settings', label: m.app_shell_nav_settings, icon: CogIcon }],
   },
-]
+])
 
 // 能力开启的扩展入口接在所属分组的内置项之后，侧栏与 breadcrumb 共用同一份导航。
 const navigationGroups = $derived(
@@ -227,9 +269,9 @@ const navigationGroups = $derived(
       ...group.items.filter(
         (item) => !item.experimentalFeature || experimentalFeatures.isEnabled(item.experimentalFeature),
       ),
-      ...extensions
-        .activeNavItems(capabilities, group.section)
-        .map(({ href, label, badge }): NavigationItem => ({ href, label, badge, icon: BlocksIcon })),
+      ...(group.section ? extensions.activeNavItems(capabilities, group.section) : []).map(
+        ({ href, label, badge }): NavigationItem => ({ href, label, badge, icon: BlocksIcon }),
+      ),
     ],
   })),
 )
@@ -246,16 +288,49 @@ const breadcrumbWorkersQuery = createQuery(() => ({
   queryFn: admin.workers.list,
   enabled: Boolean(breadcrumbWorkerId) && experimentalFeatures.isEnabled('workers'),
 }))
-const breadcrumbProjectsQuery = createQuery(() => ({
-  queryKey: ['projects'],
-  queryFn: admin.projects.list,
-  enabled: page.route.id === '/projects/[id]',
-}))
-const breadcrumbItems = $derived.by((): BreadcrumbItem[] => {
-  if (currentPath === '/') return [{ label: m.console_chat_chat() }]
+const visitedId = $derived(route && !projectQuery.isFetching ? project?.id : undefined)
+$effect(() => {
+  if (visitedId) rememberProject(visitedId)
+})
 
-  if (currentPath === '/conversations')
-    return [{ label: m.console_chat_chat(), href: '/' }, { label: m.console_chat_all() }]
+$effect(() => {
+  const error = projectQuery.error
+  if (!route || !error || projectQuery.isFetching) return
+  // Desktop exposes the Core error directly; HTTP also carries a response status.
+  if (error.message === 'project not found' || ('status' in error && (error.status === 403 || error.status === 404))) {
+    void goto(resolve('/projects?unavailable'), { replace: true })
+  }
+})
+
+const projectTabs = $derived(extensions.activeProjectDetailTabs(capabilities))
+const projectNav = $derived(
+  route && project
+    ? projectNavigation(route, page.params.feature ? null : page.url.searchParams.get('view'), projectTabs)
+    : null,
+)
+const bookmark = $derived(bookmarkDestination(page.url, route, capabilitiesQuery.data ? projectTabs : undefined))
+$effect(() => {
+  if (bookmark) void goto(resolve(bookmark), { replace: true })
+})
+const activeTemplate = $derived(inAdmin ? featureTemplates.find((item) => item.href === currentPath) : undefined)
+const breadcrumbItems = $derived.by((): BreadcrumbItem[] => {
+  const items = taskBreadcrumbs()
+  if (!inAdmin) return items
+  const label = m.app_shell_nav_admin()
+  return items.length ? [{ label, href: adminPath() }, ...items] : [{ label }]
+})
+
+function taskBreadcrumbs(): BreadcrumbItem[] {
+  if (route) {
+    const active = projectNav?.active
+    const label = project?.name.trim() || route.id
+    return active ? [{ label, href: projectPath(route.id) }, { label: active.label() }] : [{ label }]
+  }
+  if (activeTemplate)
+    return [{ label: m.feature_defaults_title(), href: adminPath('features') }, { label: activeTemplate.label() }]
+  if (!inAdmin && currentPath === '/projects') return [{ label: m.projects_all() }]
+  if (currentPath === '/account') return [{ label: m.account_personal_settings() }]
+  if (currentPath === '/conversations') return [{ label: m.console_chat_legacy() }]
 
   const navigationItem = findNavigationItem(currentPath)
 
@@ -266,7 +341,7 @@ const breadcrumbItems = $derived.by((): BreadcrumbItem[] => {
       const itemPath = navigationHrefPath(navigationItem.href)
       if (currentPath === itemPath) return [parent]
       const leafLabel = matchedExtension?.route.breadcrumbLabel?.()
-      return leafLabel ? [{ ...parent, href: navigationItem.href }, { label: leafLabel }] : [parent]
+      return leafLabel ? [{ ...parent, href: workspaceHref(navigationItem.href) }, { label: leafLabel }] : [parent]
     }
     const leafLabel = matchedExtension?.route.breadcrumbLabel?.()
     return leafLabel ? [{ label: leafLabel }] : []
@@ -278,35 +353,33 @@ const breadcrumbItems = $derived.by((): BreadcrumbItem[] => {
 
   if (currentPath === navigationHrefPath(navigationItem.href)) return [parent]
 
+  if (managedId) return [{ ...parent, href: adminPath('projects') }, { label: project?.name.trim() || managedId }]
+  if (currentPath === '/providers/allowances') {
+    return [{ ...parent, href: adminPath('providers') }, { label: m.allowances_title() }]
+  }
   if (breadcrumbProviderId) {
     const providerName =
       breadcrumbProvidersQuery.data?.find((provider) => provider.id === breadcrumbProviderId)?.name ??
       m.common_model_service_details()
-    return [{ ...parent, href: navigationItem.href }, { label: providerName }]
+    return [{ ...parent, href: workspaceHref(navigationItem.href) }, { label: providerName }]
   }
   if (breadcrumbWorkerId) {
     const matchedWorker = breadcrumbWorkersQuery.data?.find((worker) => worker.id === breadcrumbWorkerId)
     const workerName = matchedWorker?.name.trim() || matchedWorker?.id || m.workers_detail_title()
-    return [{ ...parent, href: navigationItem.href }, { label: workerName }]
+    return [{ ...parent, href: workspaceHref(navigationItem.href) }, { label: workerName }]
   }
   if (page.route.id === '/models/[id]') {
-    return [{ ...parent, href: navigationItem.href }, { label: m.common_edit() }]
-  }
-  if (page.route.id === '/projects/[id]') {
-    const projectId = page.params.id
-    const matchedProject = breadcrumbProjectsQuery.data?.find((project) => project.id === projectId)
-    const projectName = matchedProject?.name.trim() || projectId || m.projects_detail_title()
-    return [{ ...parent, href: navigationItem.href }, { label: projectName }]
+    return [{ ...parent, href: workspaceHref(navigationItem.href) }, { label: m.common_edit() }]
   }
   if (page.route.id === '/api-keys/[id]') {
-    return [{ ...parent, href: navigationItem.href }, { label: m.common_edit() }]
+    return [{ ...parent, href: workspaceHref(navigationItem.href) }, { label: m.common_edit() }]
   }
   if (page.route.id === '/models/new') {
-    return [{ ...parent, href: navigationItem.href }, { label: m.app_shell_create() }]
+    return [{ ...parent, href: workspaceHref(navigationItem.href) }, { label: m.app_shell_create() }]
   }
 
   return [parent]
-})
+}
 
 function navigationHrefPath(href: string): string {
   return href.split(/[?#]/, 1)[0] ?? href
@@ -330,6 +403,7 @@ function gatewayLabel(compact: boolean): string {
 }
 
 function isCurrent(href: string): boolean {
+  if (activeTemplate && href === '/features') return true
   const itemPath = navigationHrefPath(href)
   return itemPath === '/' ? currentPath === '/' : currentPath === itemPath || currentPath.startsWith(`${itemPath}/`)
 }
@@ -337,7 +411,10 @@ function isCurrent(href: string): boolean {
 async function signOut(): Promise<void> {
   try {
     await logout()
-    await goto(resolve('login'))
+    // Unmount the workspace before leaving: even a delayed login page must not show the old session.
+    signedOut = true
+    await tick()
+    window.location.replace(resolve('/login'))
   } catch (error) {
     toast.error(localizeBackendErrorMessage(error))
   }
@@ -380,7 +457,7 @@ function handleGlobalKeydown(event: KeyboardEvent): void {
 
 function focusNavigation(event: Event): void {
   event.preventDefault()
-  queueMicrotask(() => navigationPanel?.querySelector<HTMLAnchorElement>('a')?.focus())
+  queueMicrotask(() => navigationPanel?.querySelector<HTMLElement>('nav button, nav a')?.focus())
 }
 
 function restoreNavigationFocus(event: Event): void {
@@ -448,132 +525,247 @@ onMount(() => {
 
 <svelte:window onkeydown={handleGlobalKeydown} />
 
+<svelte:head>
+  {#if route && !project}<title>{m.common_loading()} · Stravia</title>{/if}
+</svelte:head>
+
+{#snippet projectMenu()}
+  {#if projectId}
+    <Sidebar.Group>
+      <Sidebar.Menu>
+        <Sidebar.MenuItem>
+          <ProjectSwitcher
+            id={projectId}
+            name={project?.name.trim() || projectId}
+            active={projectNav?.active}
+            mobile={!isDesktopNavigation}
+            onselect={() => (navigationOpen = false)} />
+        </Sidebar.MenuItem>
+      </Sidebar.Menu>
+    </Sidebar.Group>
+  {/if}
+  {#if projectNav}
+    {#each projectNav.groups as group (group.label)}
+      <Sidebar.Group>
+        {#if group.label}<Sidebar.GroupLabel>{group.label()}</Sidebar.GroupLabel>{/if}
+        <Sidebar.Menu class="gap-1">
+          {#each group.items as item (item.href)}
+            {@const current = projectNav.active === item}
+            {@const badge = project && item.badge?.(project)}
+            {#if item.task === 'chat'}{@render conversationMenu(item.href)}{:else}
+              <Sidebar.MenuItem>
+                <Sidebar.MenuButton isActive={current} tooltipContent={item.label()}>
+                  {#snippet child({ props })}
+                    <a
+                      {...props}
+                      href={resolve(item.href)}
+                      aria-label={item.label()}
+                      aria-current={current ? 'page' : undefined}
+                      data-sveltekit-reset={!isDesktopNavigation ? false : undefined}
+                      onclick={() => (navigationOpen = false)}>
+                      <item.icon />
+                      <span>{item.label()}</span>
+                    </a>
+                  {/snippet}
+                </Sidebar.MenuButton>
+                {#if badge != null}<Sidebar.MenuBadge>
+                    <Badge variant="secondary">{badge}</Badge>
+                  </Sidebar.MenuBadge>{/if}
+              </Sidebar.MenuItem>{/if}
+          {/each}
+        </Sidebar.Menu>
+      </Sidebar.Group>
+    {/each}
+  {/if}
+{/snippet}
+
 {#snippet navigation()}
   <Sidebar.Content
     class={sidebarCollapsed && isDesktopNavigation ? 'navigation-scrollbar-compact' : 'navigation-scrollbar'}>
-    <nav aria-label={m.app_shell_primary_navigation()}>
-      <Sidebar.Group>
-        <Sidebar.GroupContent
-          role="group"
-          aria-label={m.console_chat_chat()}
-          onmouseenter={() => (conversationGroupHovered = true)}
-          onmouseleave={() => (conversationGroupHovered = false)}
-          onfocusin={() => (conversationGroupFocused = true)}
-          onfocusout={(event: FocusEvent & { currentTarget: HTMLDivElement }) => {
-            conversationGroupFocused =
-              event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget)
-          }}>
+    <nav class="flex min-h-full flex-col" aria-label={m.app_shell_primary_navigation()}>
+      {#if route}
+        {@render projectMenu()}
+      {:else if inAdmin}
+        {@render instanceMenu()}
+      {:else}
+        <Sidebar.Group>
           <Sidebar.Menu>
+            {@render workspaceLink('/projects', m.projects_all(), FolderKanbanIcon, currentPath === '/projects')}
+          </Sidebar.Menu>
+        </Sidebar.Group>
+      {/if}
+      {#if !inAdmin}
+        <Sidebar.Group>
+          <Sidebar.Menu>
+            {@render workspaceLink(
+              '/conversations',
+              m.console_chat_legacy(),
+              MessageSquareIcon,
+              currentPath === '/conversations',
+            )}
+          </Sidebar.Menu>
+        </Sidebar.Group>
+        <Sidebar.Group class="mt-auto">
+          <Sidebar.Menu>
+            {@render workspaceLink(adminPath(), m.app_shell_nav_admin(), GaugeIcon)}
+          </Sidebar.Menu>
+        </Sidebar.Group>
+      {/if}
+    </nav>
+  </Sidebar.Content>
+{/snippet}
+
+{#snippet workspaceLink(href: string, label: string, Icon: typeof GaugeIcon, active = false)}
+  <Sidebar.MenuItem>
+    <Sidebar.MenuButton isActive={active} tooltipContent={label}>
+      {#snippet child({ props })}
+        <a
+          {...props}
+          href={resolve(href)}
+          aria-label={label}
+          aria-current={active ? 'page' : undefined}
+          data-sveltekit-reset={!isDesktopNavigation ? false : undefined}
+          onclick={() => (navigationOpen = false)}>
+          <Icon /><span class="truncate">{label}</span>
+        </a>
+      {/snippet}
+    </Sidebar.MenuButton>
+  </Sidebar.MenuItem>
+{/snippet}
+
+{#snippet instanceMenu()}
+  <Sidebar.Group>
+    <Sidebar.Menu>
+      {@render workspaceLink(
+        returnTask ?? '/projects',
+        returnTask ? m.app_shell_nav_return() : m.projects_all(),
+        ArrowLeftIcon,
+      )}
+      {@render workspaceLink(adminPath(), m.app_shell_nav_admin(), GaugeIcon, currentPath === '')}
+    </Sidebar.Menu>
+  </Sidebar.Group>
+  {@render resourceGroups()}
+{/snippet}
+
+{#snippet conversationMenu(href: string)}
+  <Sidebar.MenuItem>
+    <Sidebar.GroupContent
+      role="group"
+      aria-label={m.console_chat_chat()}
+      onmouseenter={() => (conversationGroupHovered = true)}
+      onmouseleave={() => (conversationGroupHovered = false)}
+      onfocusin={() => (conversationGroupFocused = true)}
+      onfocusout={(event: FocusEvent & { currentTarget: HTMLDivElement }) => {
+        conversationGroupFocused =
+          event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget)
+      }}>
+      <Sidebar.MenuButton isActive={chatNavigationActive} tooltipContent={m.console_chat_chat()}>
+        {#snippet child({ props })}
+          <a
+            {...props}
+            href={resolve(href)}
+            aria-label={m.console_chat_chat()}
+            aria-expanded={isDesktopNavigation && !sidebarCollapsed ? showRecentConversations : undefined}
+            aria-controls={isDesktopNavigation && !sidebarCollapsed ? recentConversationsId : undefined}
+            aria-current={chatNavigationActive ? 'page' : undefined}
+            onclick={() => (navigationOpen = false)}>
+            <MessageSquareIcon />
+            <span>{m.console_chat_chat()}</span>
+          </a>
+        {/snippet}
+      </Sidebar.MenuButton>
+      {#if showRecentConversations}
+        <ul id={recentConversationsId} class="mt-1 flex flex-col gap-1 ps-3">
+          {#each recentConversations as conversation (conversation.id)}
+            <li>
+              <a
+                class={[
+                  'flex min-w-0 items-center gap-2 rounded-md px-3 py-2 text-sm transition-[background-color,color] duration-[140ms]',
+                  activeConversationId === conversation.id
+                    ? 'bg-sidebar-accent font-medium text-sidebar-accent-foreground shadow-[inset_0_0_0_1px_var(--shell-nav-active-border)]'
+                    : 'hover:bg-(--shell-nav-hover) hover:text-sidebar-foreground',
+                ]}
+                href={resolve(`${href}?conversation=${encodeURIComponent(conversation.id)}`)}
+                aria-current={activeConversationId === conversation.id ? 'page' : undefined}
+                onclick={() => (navigationOpen = false)}>
+                <span class="min-w-0 flex-1 truncate">{conversation.title}</span>
+                {#if chat?.snapshot.generations[conversation.id]}<span
+                    role="status"
+                    class="text-xs"
+                    aria-label={m.console_chat_generating()}>
+                    ●
+                  </span>{/if}
+              </a>
+            </li>
+          {/each}
+          <li>
+            <a
+              href={resolve(href + '?view=history')}
+              class={[
+                'flex items-center rounded-md px-3 py-2 text-sm transition-[background-color,color] duration-[140ms]',
+                allConversationsActive
+                  ? 'bg-sidebar-accent font-medium text-sidebar-accent-foreground shadow-[inset_0_0_0_1px_var(--shell-nav-active-border)]'
+                  : 'hover:bg-(--shell-nav-hover) hover:text-sidebar-foreground',
+              ]}
+              aria-current={allConversationsActive ? 'page' : undefined}
+              onclick={() => (navigationOpen = false)}>
+              {m.console_chat_view_more()}
+            </a>
+          </li>
+        </ul>
+      {/if}
+    </Sidebar.GroupContent>
+  </Sidebar.MenuItem>
+{/snippet}
+
+{#snippet resourceGroups()}
+  {#each navigationGroups as group (group.label)}
+    <Sidebar.Group>
+      <Sidebar.GroupLabel class="pointer-events-none">{group.label()}</Sidebar.GroupLabel>
+      <Sidebar.GroupContent>
+        <Sidebar.Menu class="gap-1">
+          {#each group.items as item (item.href)}
+            {@const label = item.label()}
+            {@const current = isCurrent(item.href)}
             <Sidebar.MenuItem>
-              <Sidebar.MenuButton isActive={chatNavigationActive} tooltipContent={m.console_chat_chat()}>
+              <Sidebar.MenuButton isActive={current} tooltipContent={label}>
                 {#snippet child({ props })}
                   <a
                     {...props}
-                    href={resolve('/')}
-                    aria-label={m.console_chat_chat()}
-                    aria-expanded={isDesktopNavigation && !sidebarCollapsed ? showRecentConversations : undefined}
-                    aria-controls={isDesktopNavigation && !sidebarCollapsed ? recentConversationsId : undefined}
-                    aria-current={chatNavigationActive ? 'page' : undefined}
-                    onclick={() => (navigationOpen = false)}>
-                    <MessageSquareIcon />
-                    <span>{m.console_chat_chat()}</span>
+                    href={resolve(workspaceHref(item.href))}
+                    aria-label={item.href === '/vendor-plugins' && marketplaceUpdateCount > 0
+                      ? `${label} — ${m.settings_update_status_available()} (${marketplaceUpdateCount})`
+                      : item.beta
+                        ? `${label} ${m.common_beta()}`
+                        : item.badge
+                          ? `${label} ${item.badge()}`
+                          : label}
+                    data-sveltekit-reset={!isDesktopNavigation ? false : undefined}
+                    data-sveltekit-keepfocus={!isDesktopNavigation}
+                    aria-current={current ? 'page' : undefined}
+                    onclick={() => {
+                      navigationOpen = false
+                    }}>
+                    <item.icon />
+                    <span>{label}</span>
                   </a>
                 {/snippet}
               </Sidebar.MenuButton>
-            </Sidebar.MenuItem>
-          </Sidebar.Menu>
-          {#if showRecentConversations}
-            <ul id={recentConversationsId} class="mt-1 flex flex-col gap-1 ps-3">
-              {#each recentConversations as conversation (conversation.id)}
-                <li>
-                  <a
-                    class={[
-                      'flex min-w-0 items-center gap-2 rounded-md px-3 py-2 text-sm transition-[background-color,color] duration-[140ms]',
-                      activeConversationId === conversation.id
-                        ? 'bg-sidebar-accent font-medium text-sidebar-accent-foreground shadow-[inset_0_0_0_1px_var(--shell-nav-active-border)]'
-                        : 'hover:bg-(--shell-nav-hover) hover:text-sidebar-foreground',
-                    ]}
-                    href={resolve(`?conversation=${encodeURIComponent(conversation.id)}`)}
-                    aria-current={activeConversationId === conversation.id ? 'page' : undefined}
-                    onclick={() => (navigationOpen = false)}>
-                    <span class="min-w-0 flex-1 truncate">{conversation.title}</span>
-                    {#if chat.snapshot.generations[conversation.id]}<span
-                        role="status"
-                        class="text-xs"
-                        aria-label={m.console_chat_generating()}>
-                        ●
-                      </span>{/if}
-                  </a>
-                </li>
-              {/each}
-              {#if showAllConversations}
-                <li>
-                  <a
-                    href={resolve('conversations')}
-                    class={[
-                      'flex items-center rounded-md px-3 py-2 text-sm transition-[background-color,color] duration-[140ms]',
-                      allConversationsActive
-                        ? 'bg-sidebar-accent font-medium text-sidebar-accent-foreground shadow-[inset_0_0_0_1px_var(--shell-nav-active-border)]'
-                        : 'hover:bg-(--shell-nav-hover) hover:text-sidebar-foreground',
-                    ]}
-                    aria-current={allConversationsActive ? 'page' : undefined}
-                    onclick={() => (navigationOpen = false)}>
-                    {m.console_chat_view_more()}
-                  </a>
-                </li>
+              {#if item.beta}
+                <Sidebar.MenuBadge><Badge variant="secondary">{m.common_beta()}</Badge></Sidebar.MenuBadge>
+              {:else if item.badge}
+                <Sidebar.MenuBadge><Badge variant="secondary">{item.badge()}</Badge></Sidebar.MenuBadge>
+              {:else if item.href === '/vendor-plugins' && marketplaceUpdateCount > 0}
+                <Sidebar.MenuBadge aria-hidden="true">
+                  <Badge variant="secondary">{marketplaceUpdateCount}</Badge>
+                </Sidebar.MenuBadge>
               {/if}
-            </ul>
-          {/if}
-        </Sidebar.GroupContent>
-      </Sidebar.Group>
-      {#each navigationGroups as group (group.label)}
-        <Sidebar.Group>
-          <Sidebar.GroupLabel>{group.label()}</Sidebar.GroupLabel>
-          <Sidebar.GroupContent>
-            <Sidebar.Menu class="gap-1">
-              {#each group.items as item (item.href)}
-                {@const label = item.label()}
-                {@const current = isCurrent(item.href)}
-                <Sidebar.MenuItem>
-                  <Sidebar.MenuButton isActive={current} tooltipContent={label}>
-                    {#snippet child({ props })}
-                      <a
-                        {...props}
-                        href={resolve(item.href)}
-                        aria-label={item.href === '/vendor-plugins' && marketplaceUpdateCount > 0
-                          ? `${label} — ${m.settings_update_status_available()} (${marketplaceUpdateCount})`
-                          : item.beta
-                            ? `${label} ${m.common_beta()}`
-                            : item.badge
-                              ? `${label} ${item.badge()}`
-                              : label}
-                        data-sveltekit-reset={!isDesktopNavigation ? false : undefined}
-                        aria-current={current ? 'page' : undefined}
-                        onclick={() => {
-                          navigationOpen = false
-                        }}>
-                        <item.icon />
-                        <span>{label}</span>
-                      </a>
-                    {/snippet}
-                  </Sidebar.MenuButton>
-                  {#if item.beta}
-                    <Sidebar.MenuBadge><Badge variant="secondary">{m.common_beta()}</Badge></Sidebar.MenuBadge>
-                  {:else if item.badge}
-                    <Sidebar.MenuBadge><Badge variant="secondary">{item.badge()}</Badge></Sidebar.MenuBadge>
-                  {:else if item.href === '/vendor-plugins' && marketplaceUpdateCount > 0}
-                    <Sidebar.MenuBadge aria-hidden="true">
-                      <Badge variant="secondary">{marketplaceUpdateCount}</Badge>
-                    </Sidebar.MenuBadge>
-                  {/if}
-                </Sidebar.MenuItem>
-              {/each}
-            </Sidebar.Menu>
-          </Sidebar.GroupContent>
-        </Sidebar.Group>
-      {/each}
-    </nav>
-  </Sidebar.Content>
+            </Sidebar.MenuItem>
+          {/each}
+        </Sidebar.Menu>
+      </Sidebar.GroupContent>
+    </Sidebar.Group>
+  {/each}
 {/snippet}
 
 <Sidebar.Provider
@@ -681,20 +873,29 @@ onMount(() => {
             compact
             label={gatewayLabel(compact)}
             tone={gatewayTone} />
-          {#if !isTauri}
+          <nav aria-label={m.account_menu()}>
             <Sidebar.Menu>
-              <Sidebar.MenuItem>
-                <Sidebar.MenuButton
-                  type="button"
-                  onclick={() => void signOut()}
-                  aria-label={m.app_shell_sign_out()}
-                  tooltipContent={m.app_shell_sign_out()}>
-                  <SignOutIcon />
-                  <span>{m.app_shell_sign_out()}</span>
-                </Sidebar.MenuButton>
-              </Sidebar.MenuItem>
+              {@render workspaceLink(
+                '/account',
+                m.account_personal_settings(),
+                UserRoundIcon,
+                currentPath === '/account',
+              )}
+              {#if !isTauri}
+                <Sidebar.MenuItem>
+                  <Sidebar.MenuButton
+                    type="button"
+                    onclick={() => void signOut()}
+                    aria-label={m.app_shell_sign_out()}
+                    tooltipContent={m.app_shell_sign_out()}>
+                    <SignOutIcon />
+                    <span>{m.app_shell_sign_out()}</span>
+                  </Sidebar.MenuButton>
+                </Sidebar.MenuItem>
+              {/if}
             </Sidebar.Menu>
-          {:else if !compact}
+          </nav>
+          {#if isTauri && !compact}
             <p class="px-3 py-2 text-xs text-muted-foreground">{m.app_shell_local_desktop_session()}</p>
           {/if}
         </Sidebar.Footer>
@@ -752,16 +953,36 @@ onMount(() => {
                 {/if}
               </div>
             {/if}
-            {@render children()}
+            {#if bookmark !== undefined}
+              <p role="status">{m.common_loading()}</p>
+            {:else if page.route.id === '/' && !page.url.searchParams.has('conversation')}
+              <ProjectLaunch />
+            {:else if !route && !managedId}
+              {@render children()}
+            {:else if project}
+              {#key project.id}
+                <ProjectScope {project}>{@render children()}</ProjectScope>
+              {/key}
+            {:else if projectQuery.isPending}
+              <p role="status" class="text-sm text-muted-foreground">{m.common_loading()}</p>
+            {:else}
+              <RequestFailure
+                title={m.projects_load_failed()}
+                message={projectQuery.error ? localizeBackendErrorMessage(projectQuery.error) : (projectId ?? '')}
+                retry={() => projectQuery.refetch()}
+                retrying={projectQuery.isFetching}>
+                <Button href={resolve('/projects')} variant="outline" size="sm">{m.projects_all()}</Button>
+              </RequestFailure>
+            {/if}
           </div>
         </main>
       </div>
     </div>
-  {:else}
+  {:else if !signedOut}
     <div
       class="relative flex min-h-0 flex-1 flex-col overflow-hidden after:pointer-events-none after:absolute after:inset-0 after:z-30 after:shadow-[inset_0_1px_0_0_var(--shell-main-border)]">
       <div class="grid min-h-0 flex-1 overflow-y-auto bg-background">
-        {@render children()}
+        {#if bookmark === undefined}{@render children()}{/if}
       </div>
     </div>
   {/if}

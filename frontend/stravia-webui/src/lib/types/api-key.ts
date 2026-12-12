@@ -43,5 +43,6 @@ export interface UpdateApiKey {
   transparent_injection_enabled?: boolean
   /** Omit to preserve the grant. Changing projects always revokes it, even when true is sent. */
   history_recall_enabled?: boolean
-  expires_at?: string
+  /** Omit to preserve the precise expiry; null clears it. */
+  expires_at?: string | null
 }

@@ -32,7 +32,8 @@ import { experimentalFeatures } from '#lib/experimental-features.svelte.js'
 import { beginPointerDrag } from '#lib/pointer-drag.js'
 import { idNameOption, type SearchComboboxOption } from '#lib/search-combobox-option.js'
 import { formatList } from '#lib/format.js'
-import { currencyForKind } from '#lib/money.js'
+import { currencyForKind, formatMoney, hasMoneyRecords } from '#lib/money.js'
+import { liveStatsWindow } from '#lib/stats-window.js'
 import { effectiveModelDisplayName, routePurposeLabels } from '#lib/logical-model.js'
 import { protocolDisplayName, resolveProtocol } from '#lib/protocol.js'
 import {
@@ -192,6 +193,13 @@ let billing = $state(untrack(() => routeBillingDraftFromModel(initialModel?.bill
 let billingTouched = $state(false)
 let billingErrors = $state<string[]>([])
 const billingCurrencyQuery = createQuery(() => currencyQueryOptions())
+const routeCosts = createQuery(() => ({
+  queryKey: ['stats-models', 'route-cost-30d'],
+  queryFn: () => admin.stats.models(liveStatsWindow(30 * 86_400_000), undefined, 'route'),
+  enabled: Boolean(initialModel),
+}))
+// Stats track the immutable route UUID, not the editable client-facing model ID.
+const usage = $derived(routeCosts.data?.find((item) => item.model_id === initialModel?.id && !item.deleted))
 const customCurrency = $derived(billingCurrencyQuery.data ?? null)
 const billingModes = $derived(orderedBillingModesForPurpose(form.purpose))
 const billingAmountIssue = $derived(isUnitBillingMode(billing.mode) ? validateUnitBillingAmount(billing.amount) : '')
@@ -1760,7 +1768,7 @@ async function saveModel(): Promise<void> {
           toast.error(m.model_editor_model_was_added_but_not_disabled_review_status())
           savedDraft = draftSnapshot()
           await tick()
-          await goto(resolve('/models/[id]', { id: created.model_id }))
+          await goto(resolve(`admin/models/${encodeURIComponent(created.model_id)}`))
           return
         }
       }
@@ -1776,7 +1784,7 @@ async function saveModel(): Promise<void> {
     await tick()
     toast.success(m.model_editor_model_saved())
     onSaved?.()
-    if (!onSaved) await goto(resolve('models'))
+    if (!onSaved) await goto(resolve('admin/models'))
   } catch (error) {
     if (isResourceConflictError(error)) {
       conflictAction = 'save'
@@ -1827,7 +1835,7 @@ async function deleteCurrentModel(): Promise<void> {
     savedDraft = draftSnapshot()
     await tick()
     toast.success(m.models_model_deleted())
-    await goto(resolve('models'))
+    await goto(resolve('admin/models'))
   } catch (error) {
     if (isResourceConflictError(error)) {
       deleteConfirmOpen = false
@@ -2050,6 +2058,13 @@ async function retryConflictAction(): Promise<void> {
           compact
           label={initialModel.is_enabled ? m.common_enabled_status() : m.common_disabled_status()}
           tone={initialModel.is_enabled ? 'healthy' : 'neutral'} />
+        <span class="text-xs text-muted-foreground tabular-nums">
+          {m.providers_cost_column()}: {routeCosts.isError
+            ? m.providers_cost_not_loaded()
+            : usage && hasMoneyRecords(usage.cost)
+              ? formatMoney(usage.cost, usage.currency)
+              : '—'}
+        </span>
       {/if}
     {/snippet}
     {#snippet actions()}
@@ -2168,7 +2183,7 @@ async function retryConflictAction(): Promise<void> {
       {#if bindingBlocker}
         <p class="mt-3 text-sm text-warning" role="status">
           {m.backend_error_route_web_search_bound()}
-          <a class="underline underline-offset-2" href={resolve('web-search')}>{m.route_purpose_open_search()}</a>
+          <a class="underline underline-offset-2" href={resolve('admin/web-search')}>{m.route_purpose_open_search()}</a>
         </p>
       {/if}
       {#if saveError}<p class="mt-3 text-sm text-destructive" role="alert">{saveError}</p>{/if}
@@ -3194,7 +3209,7 @@ async function retryConflictAction(): Promise<void> {
       data-slot="model-editor-footer"
       class="sticky bottom-0 z-20 mt-auto translate-y-2 border-t bg-background py-2 after:absolute after:inset-x-0 after:top-full after:h-2 after:bg-background after:content-['']">
       <div class="flex flex-wrap items-center justify-end gap-2">
-        <Button href="/models" variant="outline">{m.common_cancel()}</Button>
+        <Button href="/admin/models" variant="outline">{m.common_cancel()}</Button>
         <Button type="submit" disabled={saving}>
           {#if saving}<Spinner data-icon="inline-start" />{/if}{m.common_save_model()}
         </Button>

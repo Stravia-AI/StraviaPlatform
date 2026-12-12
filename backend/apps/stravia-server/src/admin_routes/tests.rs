@@ -92,6 +92,51 @@ async fn get_contents(
     Ok((status, etag, body))
 }
 
+#[tokio::test]
+async fn project_observation_requests_exclude_unattributed_history() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let (gateway, app, token) = contents_fixture(directory.path()).await?;
+    let seeded = gateway
+        .admin()
+        .seed_observation_input("unknown", "unassigned")
+        .await?;
+    let id = seeded.interaction_id;
+    for (path, status) in [
+        (
+            format!("interactions/{id}?project_id=a"),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            format!("interactions/{id}/events?project_id=a"),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            format!("interactions/{id}/live?project_id=a"),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            format!("contents?ids={}&project_id=a", seeded.input_content_ids[0]),
+            StatusCode::OK,
+        ),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/api/v1/observations/{path}"))
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), status, "{path}");
+        if status == StatusCode::OK {
+            let body: serde_json::Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
+            assert_eq!(body["data"]["contents"], serde_json::json!([]));
+        }
+    }
+    Ok(())
+}
+
 const CONTENT_SECRET: &str = "sk-live-abcdefghijklmnopqrstuvwxyz";
 const CONTENT_SECRET_ROTATED: &str = "sk-live-0123456789abcdefghijklmnop";
 

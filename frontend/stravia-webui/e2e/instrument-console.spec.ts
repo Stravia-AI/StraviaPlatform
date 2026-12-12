@@ -7,24 +7,27 @@ const knownMoney = { amount: '0.01', known_count: 1, unknown_count: 0 }
 
 test.beforeEach(async ({ page }) => {
   await prepareApp(page)
+  await page.route('**/api/v1/projects/default', (route) =>
+    route.fulfill({ json: { data: { id: 'default', name: 'Default project', is_default: true, is_enabled: true } } }),
+  )
   await page.route('**/api/v1/projects', (route) =>
     route.fulfill({ json: { data: [{ id: 'default', name: 'Default project', is_default: true }] } }),
   )
   await page.setViewportSize({ width: 1280, height: 800 })
 })
 
-test('empty Chat offers service setup instead of a composer', async ({ page }) => {
-  await page.goto('/')
+test('empty Chat offers the project model directory instead of a composer', async ({ page }) => {
+  await page.goto('/projects/default/chat')
 
   const main = page.getByRole('main')
   await expect(main.getByRole('heading', { name: 'New conversation', exact: true })).toBeVisible()
-  await expect(main.getByRole('link', { name: 'Connect a provider' })).toBeVisible()
+  await expect(main.getByRole('link', { name: 'Available models' })).toBeVisible()
   await expect(main.getByRole('textbox', { name: 'Message' })).toHaveCount(0)
 })
 
 test('configured Chat offers a composer before the first request', async ({ page }) => {
   await stubConnectableConfiguration(page)
-  await page.goto('/')
+  await page.goto('/projects/default/chat')
 
   const main = page.getByRole('main')
   await expect(main.getByRole('textbox', { name: 'Message', exact: true })).toBeEditable()
@@ -32,23 +35,23 @@ test('configured Chat offers a composer before the first request', async ({ page
 })
 
 test('Chat does not treat a failed configuration fetch as an empty instance', async ({ page }) => {
-  let providerFetchFails = true
-  await page.route('**/api/v1/providers', async (route) => {
-    if (providerFetchFails) {
+  let modelFetchFails = true
+  await page.route('**/api/v1/projects/default/models', async (route) => {
+    if (modelFetchFails) {
       await route.fulfill({ status: 500, json: { error: 'Configuration fetch failed' } })
       return
     }
     await route.fulfill({ json: { data: [] } })
   })
-  await page.goto('/')
+  await page.goto('/projects/default/chat')
 
   const main = page.getByRole('main')
   await expect(main.getByRole('alert')).toContainText('Configuration fetch failed')
-  await expect(main.getByRole('link', { name: 'Connect a provider' })).toHaveCount(0)
+  await expect(main.getByRole('link', { name: 'Available models' })).toHaveCount(0)
 
-  providerFetchFails = false
+  modelFetchFails = false
   await main.getByRole('button', { name: 'Retry' }).click()
-  await expect(main.getByRole('link', { name: 'Connect a provider' })).toBeVisible()
+  await expect(main.getByRole('link', { name: 'Available models' })).toBeVisible()
 })
 
 test('Usage analytics exposes a failed latency series and recovers without fabricating zero speed', async ({
@@ -757,7 +760,7 @@ test('empty Model services, Models, API Keys, and logs speak the missing depende
 })
 
 test('Connect keeps client selection available while exposing missing resource recovery', async ({ page }) => {
-  await page.goto('/connect')
+  await page.goto('/projects/default/connect')
 
   await expect(page.locator('#cli-tool')).toBeEnabled()
   await expect(page.locator('#cli-key')).toBeDisabled()
@@ -969,61 +972,16 @@ async function axisGeometry(chart: Locator) {
 }
 
 async function stubConnectableConfiguration(page: Page): Promise<void> {
-  await page.route('**/api/v1/providers', async (route) => {
-    await route.fulfill({
+  await page.route('**/api/v1/projects/default/models', (route) =>
+    route.fulfill({
       json: {
         data: [
-          {
-            id: 'provider-openai',
-            name: 'OpenAI',
-            protocol: 'openai-compatible',
-            base_url: 'https://api.openai.example/v1',
-            use_proxy: false,
-            is_enabled: true,
-            created_at: '2026-01-01T00:00:00Z',
-            updated_at: '2026-01-01T00:00:00Z',
-          },
+          { id: 'gpt-5', model_id: 'gpt-5', purpose: 'inference', is_enabled: true, supported_thinking_levels: [] },
         ],
       },
-    })
-  })
-  await page.route('**/api/v1/models', async (route) => {
-    await route.fulfill({
-      json: {
-        data: [
-          {
-            id: 'gpt-5',
-            model_id: 'gpt-5',
-            display_name: 'GPT-5',
-            purpose: 'inference',
-            balance: 'traffic_equalization',
-            target_provider: 'provider-openai',
-            target_model: 'gpt-5',
-            is_enabled: true,
-            created_at: '2026-01-01T00:00:00Z',
-            supported_thinking_levels: [],
-            targets: [
-              {
-                id: 'target-gpt',
-                model_id: 'gpt-5',
-                backend_kind: 'provider',
-                provider_id: 'provider-openai',
-                model: 'gpt-5',
-                enabled: true,
-                priority: 0,
-                first_token_timeout_ms: 5_000,
-                target_retry_budget: 0,
-                target_cooldown_ms: 0,
-                created_at: '2026-01-01T00:00:00Z',
-                thinking_level_map: [],
-              },
-            ],
-          },
-        ],
-      },
-    })
-  })
-  await page.route('**/api/v1/api-keys', async (route) => {
+    }),
+  )
+  await page.route('**/api/v1/api-keys?project_id=default', async (route) => {
     await route.fulfill({
       json: {
         data: [

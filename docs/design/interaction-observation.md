@@ -240,7 +240,7 @@ Bundle 摘要从同一快照重新派生，输入与输出引用按需解析，�
 
 实现入口为 [Core Observation](../../backend/crates/stravia-core/src/interaction_observation/mod.rs) 与 [Server 管理 HTTP](../../backend/apps/stravia-server/src/admin_routes/observations.rs)。以下是客户端依赖的行为，不是 DTO 字段清单。
 
-管理路由统一在 `/api/v1/observations`，遵循[管理身份与入口策略](admin-auth-bootstrap.md)。浏览器页面为 `/logs`，提供交互链路、客户端错误和上游错误三个视图。
+管理路由统一在 `/api/v1/observations`，遵循[管理身份与入口策略](admin-auth-bootstrap.md)。浏览器项目页 `/projects/:id/logs` 提供交互链路、客户端错误和上游错误三个视图；全局页 `/admin/logs` 还提供平台诊断。
 
 - `interactions` 是完整 forest；`interactions/{id}` 打开单个 Interaction，`interactions/{id}/events` 向较早读取或补增量，`interactions/{id}/live` 只订阅其易失正文。
 - `events` 提供全局通知；`client-errors` 与 `upstream-errors` 独立分页和筛选；`rejections` 直接访问未形成 Run 的记录。原始证据须通过诊断包，不能从普通错误详情反查任意 Trace。
@@ -251,7 +251,7 @@ Bundle 摘要从同一快照重新派生，输入与输出引用按需解析，�
 - 详情提供有界最新事件与向上翻页；「对话」按首次接收顺序交错正文、可读思考及工具，结果回填原工具块；「诊断」按发生时刻与 sequence 查 Run、重试、状态和原因。普通详情只展示 Trace 状态，不内嵌原始 Wire，取证用 ZIP。
 - 客户端错误按请求列出 failed／rejected，上游错误按实际尝试列出，可查看该 Run 的尝试时序及其恢复、失败、中断或仍在运行结果。存在所属 Interaction 时可跳转，缺失数据不补造节点。
 - 自动跟随只在有新用户输入或输出时移动到新活动；用户主动浏览、缩放或选旧节点会暂停，显式恢复才追随。时间线向上读历史不被新消息拉走。
-- 深链 `/logs?interaction=<id>` 可定位仍保留的 Interaction，凭据命中可进一步定位 Run 或有证据的块；缺失内容明确提示。无法显示块级命中时定位到 Run，不用相似正文猜位置。无选择不订阅实时正文，错误页不刷新隐藏画布。
+- 全局深链 `/admin/logs?interaction=<id>`（兼容 `/logs?interaction=<id>`） 可定位仍保留的 Interaction，凭据命中可进一步定位 Run 或有证据的块；缺失内容明确提示。无法显示块级命中时定位到 Run，不用相似正文猜位置。无选择不订阅实时正文，错误页不刷新隐藏画布。
 
 ### 浏览与实时一致性
 

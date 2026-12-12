@@ -218,7 +218,7 @@ function canDiscoverModels(provider: Provider): boolean {
 }
 
 function providerViewPath(provider: Provider, view: 'models' | 'routes' | 'cost'): string {
-  return `providers/${encodeURIComponent(provider.id)}?view=${view}`
+  return `admin/providers/${encodeURIComponent(provider.id)}?view=${view}`
 }
 
 function providerRowSearchText(row: ProviderListRow): string {
@@ -260,7 +260,7 @@ function openCreate(): void {
 
 function openProvider(provider: Provider, event: MouseEvent): void {
   if (event.target instanceof Element && event.target.closest('a, button, [role="button"]')) return
-  void goto(resolve(`providers/${encodeURIComponent(provider.id)}?view=connection`))
+  void goto(resolve(`admin/providers/${encodeURIComponent(provider.id)}?view=connection`))
 }
 
 function getProviderRowId(row: ProviderListRow): string {
@@ -280,8 +280,10 @@ function providerReferences(provider: Provider): Array<{ route: Route; target: R
 }
 
 function providerSaved(provider: Provider): void {
-  const view = canDiscoverModels(provider) ? 'models&sync=created' : 'connection'
-  void goto(resolve(`providers/${encodeURIComponent(provider.id)}?view=${view}`))
+  const view = canDiscoverModels(provider) ? 'models' : 'connection'
+  void goto(resolve(`admin/providers/${encodeURIComponent(provider.id)}?view=${view}`), {
+    state: { createdProvider: provider.id },
+  })
 }
 
 function askDelete(provider: Provider): void {
@@ -454,6 +456,7 @@ async function copyProvider(): Promise<void> {
 <svelte:head><title>{m.common_model_services()} · Stravia</title></svelte:head>
 
 {#snippet providerPageActions()}
+  <Button variant="outline" href="/admin/providers/allowances">{m.allowances_matrix_title()}</Button>
   <Button onclick={openCreate}><PlusIcon data-icon="inline-start" />{m.providers_add()}</Button>
 {/snippet}
 
@@ -817,7 +820,10 @@ async function copyProvider(): Promise<void> {
               {/if}
             </div>
             <div class="flex items-start gap-1">
-              <Button variant="ghost" size="sm" href={`/providers/${encodeURIComponent(provider.id)}?view=connection`}>
+              <Button
+                variant="ghost"
+                size="sm"
+                href={`/admin/providers/${encodeURIComponent(provider.id)}?view=connection`}>
                 {m.providers_open()}
               </Button>
               {@render providerActions(provider)}
@@ -914,7 +920,7 @@ async function copyProvider(): Promise<void> {
                 variant="ghost"
                 size="sm"
                 class="px-2"
-                href={resolve('/models/[id]', { id: reference.route.model_id })}
+                href={resolve(`admin/models/${encodeURIComponent(reference.route.model_id)}`)}
                 disabled={!!removingTargetId}
                 aria-label={`${effectiveModelDisplayName(reference.route)} · ${reference.target.model} · ${m.providers_change_service()}`}>
                 {m.providers_change_service()}

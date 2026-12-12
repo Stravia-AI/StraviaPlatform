@@ -4,7 +4,6 @@ import { resolve } from '$app/paths'
 import type { Snippet } from 'svelte'
 import { getExperimentalFeature, type ExperimentalFeatureId } from '#lib/experimental-features.js'
 import { experimentalFeatures } from '#lib/experimental-features.svelte.js'
-import { settingsGroupHref } from '#lib/settings-groups.js'
 import PageHeader from '#lib/components/page-header.svelte'
 import { Button } from '#lib/components/ui/button/index.js'
 import * as Empty from '#lib/components/ui/empty/index.js'
@@ -38,7 +37,7 @@ const featureLabel = $derived(getExperimentalFeature(feature)?.label() ?? featur
         </Empty.Description>
       </Empty.Header>
       <Empty.Content>
-        <Button href={resolve(settingsGroupHref('advanced', 'experimental-features'))}>
+        <Button href={resolve('/account#experimental-features')}>
           {m.experimental_feature_gate_open_settings()}
         </Button>
       </Empty.Content>

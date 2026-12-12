@@ -485,6 +485,14 @@ impl InteractionObservation {
     }
 
     pub(crate) fn subscribe(&self, after: i64) -> ObservationStream {
+        self.subscribe_scoped(after, None)
+    }
+
+    pub(crate) fn subscribe_scoped(
+        &self,
+        after: i64,
+        project: Option<String>,
+    ) -> ObservationStream {
         if self.inner.shutdown.is_cancelled() {
             return Box::pin(futures::stream::empty());
         }
@@ -493,7 +501,7 @@ impl InteractionObservation {
         let shutdown = self.inner.shutdown.clone();
         let (tx, rx) = mpsc::channel(256);
         tokio::spawn(async move {
-            let producer = async move {
+            let producer = async {
                 let max = match store.max_sequence().await {
                     Ok(max) => max,
                     Err(error) => {
@@ -530,6 +538,7 @@ impl InteractionObservation {
                 }
                 let mut last = after;
                 let mut roots = RootIdCache::new(ROOT_ID_CACHE_CAPACITY);
+                roots.project = project;
                 if let Err(error) = replay_to(&store, &tx, &mut last, max, &mut roots).await {
                     if tx.is_closed() {
                         return;
@@ -616,11 +625,36 @@ impl InteractionObservation {
             tokio::select! {
                 biased;
                 _ = shutdown.cancelled() => {}
+                _ = tx.closed() => {}
                 () = producer => {}
             }
         });
         Box::pin(ReceiverStream::new(rx))
     }
+    /// Scope immutable request IDs before opening their events, live stream or debug bundle.
+    pub(crate) async fn in_project(
+        &self,
+        kind: &BundleResourceKind,
+        id: &str,
+        project: Option<&str>,
+    ) -> anyhow::Result<bool> {
+        let Some(project) = project else {
+            return Ok(true);
+        };
+        match kind {
+            BundleResourceKind::Interaction => Ok(self
+                .inner
+                .store
+                .observation_root_id(id, Some(project))
+                .await?
+                .is_some()),
+            BundleResourceKind::RejectedRequest => {
+                self.inner.store.rejection_in_project(id, project).await
+            }
+            BundleResourceKind::PlatformOp => Ok(false),
+        }
+    }
+
     pub(crate) fn subscribe_live(&self, interaction_id: String) -> ObservationStream {
         self.inner.live_content.subscribe(interaction_id)
     }
@@ -737,6 +771,7 @@ async fn subscription_sequence(store: &ObservationStore, fallback: i64) -> i64 {
 const ROOT_ID_CACHE_CAPACITY: usize = 2048;
 
 struct RootIdCache {
+    project: Option<String>,
     capacity: usize,
     entries: HashMap<String, String>,
     order: std::collections::VecDeque<String>,
@@ -746,6 +781,7 @@ impl RootIdCache {
     fn new(capacity: usize) -> Self {
         Self {
             capacity,
+            project: None,
             entries: HashMap::with_capacity(capacity.min(64)),
             order: std::collections::VecDeque::with_capacity(capacity.min(64)),
         }
@@ -809,14 +845,29 @@ async fn send_change(
             if let Some(root) = roots.get(id) {
                 Some(root.to_owned())
             } else {
-                let root = store.observation_root_id(id).await?;
+                let root = store
+                    .observation_root_id(id, roots.project.as_deref())
+                    .await?;
+                if root.is_none() && roots.project.is_some() {
+                    return Ok(());
+                }
                 if let Some(root) = &root {
                     roots.insert(id.to_owned(), root.clone());
                 }
                 root
             }
         }
-        None => None,
+        None => {
+            if let Some(project) = &roots.project {
+                let Some(id) = event.rejection_id.as_deref() else {
+                    return Ok(());
+                };
+                if !store.rejection_in_project(id, project).await? {
+                    return Ok(());
+                }
+            }
+            None
+        }
     };
     sender
         .send(ObservationUpdate::Change(ObservationChange::from_event(

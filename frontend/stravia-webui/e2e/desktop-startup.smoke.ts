@@ -21,7 +21,7 @@ describe('Desktop startup recovery', () => {
     expect(state.error?.code).toBe(
       process.env.STRAVIA_DESKTOP_E2E_STARTUP_FAILURE === 'legacy' ? 'data_directory' : 'gateway',
     )
-    await expect($('a[href="/providers"]')).not.toExist()
+    await expect($('a[href="/admin/providers"]')).not.toExist()
     expect(new URL(await browser.getUrl()).pathname).not.toBe('/login')
     await expect(surface.$('button[data-testid="startup-restart"]')).toBeEnabled()
     await expect(surface.$('button[data-testid="startup-exit"]')).toBeEnabled()

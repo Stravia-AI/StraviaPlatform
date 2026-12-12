@@ -186,7 +186,7 @@ const safeLicenseUrl = $derived(
                 <Button
                   variant="outline"
                   size="xs"
-                  href={`${resolve('/workers/[id]', { id: worker.id })}?view=overview#worker-components`}
+                  href={`${resolve(`admin/workers/${encodeURIComponent(worker.id)}`)}?view=overview#worker-components`}
                   onclick={() => (open = false)}>
                   <WrenchIcon data-icon="inline-start" />{m.workers_discover_install_engine_action()}
                 </Button>
@@ -300,7 +300,7 @@ const safeLicenseUrl = $derived(
                     <Button
                       variant="outline"
                       size="xs"
-                      href={`${resolve('/workers/[id]', { id: worker.id })}?view=overview#worker-components`}
+                      href={`${resolve(`admin/workers/${encodeURIComponent(worker.id)}`)}?view=overview#worker-components`}
                       onclick={() => (open = false)}>
                       {m.workers_discover_install_engine_action()}
                     </Button>
@@ -355,7 +355,7 @@ const safeLicenseUrl = $derived(
                     <Button
                       variant="outline"
                       size="xs"
-                      href={`${resolve('/workers/[id]', { id: worker.id })}?view=overview#worker-components`}
+                      href={`${resolve(`admin/workers/${encodeURIComponent(worker.id)}`)}?view=overview#worker-components`}
                       onclick={() => (open = false)}>
                       {m.workers_discover_install_engine_action()}
                     </Button>

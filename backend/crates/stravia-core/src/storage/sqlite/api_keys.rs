@@ -9,40 +9,41 @@ pub(super) struct SqliteApiKeyStore {
 
 #[async_trait]
 impl ApiKeyStore for SqliteApiKeyStore {
-    async fn list(&self) -> anyhow::Result<Vec<ApiKeyWithBindings>> {
-        let rows = sqlx::query_as::<_, ApiKey>(
-            "SELECT id, token, name, project_id, rpm_limit, spend_limit_nanos, is_enabled, transparent_injection_enabled, history_recall_enabled, expires_at, created_at, updated_at FROM api_keys ORDER BY created_at DESC",
-        )
-        .fetch_all(&self.pool)
-        .await?;
-
-        let mut spends = load_all_api_key_spends(&self.pool).await?;
-        let project_names = load_all_project_names(&self.pool).await?;
-        let mut items = Vec::with_capacity(rows.len());
-        for row in rows {
-            let spend = spends.remove(&row.id).unwrap_or_default();
-            let project_name = project_names
-                .get(&row.project_id)
-                .cloned()
-                .unwrap_or_default();
-            items.push(ApiKeyWithBindings {
-                id: row.id,
-                token: row.token,
-                name: row.name,
-                project_id: row.project_id,
-                project_name,
-                rpm_limit: row.rpm_limit,
-                spend_limit_nanos: row.spend_limit_nanos,
-                spend,
-                is_enabled: row.is_enabled,
-                transparent_injection_enabled: row.transparent_injection_enabled,
-                history_recall_enabled: row.history_recall_enabled,
-                expires_at: row.expires_at,
-                created_at: row.created_at,
-                updated_at: row.updated_at,
-            });
-        }
-        Ok(items)
+    async fn query_keys(
+        &self,
+        project_id: Option<&str>,
+        search: &str,
+        limit: Option<u32>,
+        offset: u32,
+    ) -> anyhow::Result<(Vec<ApiKeyWithBindings>, i64)> {
+        const FILTER: &str =
+            "(?1 IS NULL OR k.project_id = ?1) AND instr(lower(k.name), lower(?2)) > 0";
+        let rows = sqlx::query_as::<_, ApiKeyWithBindings>(sqlx::AssertSqlSafe(format!(
+            "SELECT k.id, k.token, k.name, k.project_id, p.name AS project_name,
+                    k.rpm_limit, k.spend_limit_nanos, k.is_enabled, k.transparent_injection_enabled,
+                    k.history_recall_enabled, k.expires_at,
+                    k.created_at,
+                    k.updated_at,
+                    COALESCE(s.spent_custom_nanos, 0) AS spent_custom_nanos,
+                    COALESCE(s.spent_usd_unconverted_nanos, 0) AS spent_usd_unconverted_nanos, s.reset_at
+             FROM api_keys k JOIN projects p ON p.id = k.project_id
+             LEFT JOIN api_key_spend s ON s.api_key_id = k.id
+             WHERE {FILTER} ORDER BY k.created_at DESC, k.id DESC LIMIT ?3 OFFSET ?4"
+        )))
+        .bind(project_id).bind(search).bind(limit.map(i64::from).unwrap_or(-1)).bind(i64::from(offset))
+        .fetch_all(&self.pool).await?;
+        let total = if limit.is_none() && offset == 0 {
+            rows.len() as i64
+        } else {
+            sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT COUNT(*) FROM api_keys k WHERE {FILTER}"
+            )))
+            .bind(project_id)
+            .bind(search)
+            .fetch_one(&self.pool)
+            .await?
+        };
+        Ok((rows, total))
     }
 
     async fn get(&self, id: &str) -> anyhow::Result<Option<ApiKeyWithBindings>> {
@@ -164,26 +165,15 @@ impl ApiKeyStore for SqliteApiKeyStore {
         Ok(())
     }
 
-    async fn exists_by_name(&self, name: &str, exclude_id: Option<&str>) -> anyhow::Result<bool> {
-        let sql = if exclude_id.is_some() {
-            "SELECT id FROM api_keys WHERE lower(trim(name)) = lower(trim(?)) AND id != ? LIMIT 1"
-        } else {
-            "SELECT id FROM api_keys WHERE lower(trim(name)) = lower(trim(?)) LIMIT 1"
-        };
-
-        let row = if let Some(exclude_id) = exclude_id {
-            sqlx::query_scalar::<_, String>(sql)
-                .bind(name)
-                .bind(exclude_id)
-                .fetch_optional(&self.pool)
-                .await?
-        } else {
-            sqlx::query_scalar::<_, String>(sql)
-                .bind(name)
-                .fetch_optional(&self.pool)
-                .await?
-        };
-        Ok(row.is_some())
+    async fn exists_by_name(
+        &self,
+        project_id: &str,
+        name: &str,
+        exclude_id: Option<&str>,
+    ) -> anyhow::Result<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM api_keys WHERE project_id = ?1 AND lower(trim(name)) = lower(trim(?2)) AND (?3 IS NULL OR id != ?3))",
+        ).bind(project_id).bind(name).bind(exclude_id).fetch_one(&self.pool).await?)
     }
 
     async fn exists_by_key(&self, key: &str, exclude_id: Option<&str>) -> anyhow::Result<bool> {
@@ -332,32 +322,6 @@ async fn load_api_key_spend(
         .unwrap_or_default())
 }
 
-async fn load_all_api_key_spends(
-    pool: &SqlitePool,
-) -> anyhow::Result<std::collections::HashMap<String, crate::storage::traits::ApiKeySpend>> {
-    let rows: Vec<(String, i64, i64, Option<String>)> = sqlx::query_as(
-        "SELECT api_key_id, spent_custom_nanos, spent_usd_unconverted_nanos, reset_at \
-         FROM api_key_spend",
-    )
-    .fetch_all(pool)
-    .await?;
-    Ok(rows
-        .into_iter()
-        .map(
-            |(api_key_id, spent_custom_nanos, spent_usd_unconverted_nanos, reset_at)| {
-                (
-                    api_key_id,
-                    crate::storage::traits::ApiKeySpend {
-                        spent_custom_nanos,
-                        spent_usd_unconverted_nanos,
-                        reset_at,
-                    },
-                )
-            },
-        )
-        .collect())
-}
-
 async fn load_project_name(pool: &SqlitePool, project_id: &str) -> anyhow::Result<String> {
     Ok(
         sqlx::query_scalar::<_, String>("SELECT name FROM projects WHERE id = ?")
@@ -366,13 +330,4 @@ async fn load_project_name(pool: &SqlitePool, project_id: &str) -> anyhow::Resul
             .await?
             .unwrap_or_default(),
     )
-}
-
-async fn load_all_project_names(
-    pool: &SqlitePool,
-) -> anyhow::Result<std::collections::HashMap<String, String>> {
-    let rows: Vec<(String, String)> = sqlx::query_as("SELECT id, name FROM projects")
-        .fetch_all(pool)
-        .await?;
-    Ok(rows.into_iter().collect())
 }

@@ -28,13 +28,13 @@ describe('resource conflict parsing and helpers', () => {
 
   test('maps blocker kinds to exact management jump links', () => {
     const cases: Array<[ResourceBlocker, string | null]> = [
-      [{ kind: 'route', id: 'voice/tts-1', label: 'Voice TTS' }, '/models/voice%2Ftts-1'],
-      [{ kind: 'media_generation', id: 'image', label: 'Media Gen' }, '/media-generation'],
-      [{ kind: 'media_understanding', id: 'audio', label: 'Media Understanding' }, '/media-understanding'],
-      [{ kind: 'web_search', id: 'external', label: 'Web Search' }, '/web-search'],
-      [{ kind: 'worker', id: 'gpu-node-1', label: 'GPU Node 1' }, '/workers/gpu-node-1'],
-      [{ kind: 'provider', id: 'openai-1', label: 'OpenAI' }, '/providers/openai-1'],
-      [{ kind: 'api_key', id: 'key-1', label: 'Prod Key' }, '/api-keys/key-1'],
+      [{ kind: 'route', id: 'voice/tts-1', label: 'Voice TTS' }, '/admin/models/voice%2Ftts-1'],
+      [{ kind: 'media_generation', id: 'image', label: 'Media Gen' }, '/admin/media-generation'],
+      [{ kind: 'media_understanding', id: 'audio', label: 'Media Understanding' }, '/admin/media-understanding'],
+      [{ kind: 'web_search', id: 'external', label: 'Web Search' }, '/admin/web-search'],
+      [{ kind: 'worker', id: 'gpu-node-1', label: 'GPU Node 1' }, '/admin/workers/gpu-node-1'],
+      [{ kind: 'provider', id: 'openai-1', label: 'OpenAI' }, '/admin/providers/openai-1'],
+      [{ kind: 'api_key', id: 'key-1', label: 'Prod Key' }, '/admin/api-keys/key-1'],
       [{ kind: 'extension_profile', id: 'ext-1', label: 'Extension' }, null],
     ]
     for (const [blocker, expected] of cases) {

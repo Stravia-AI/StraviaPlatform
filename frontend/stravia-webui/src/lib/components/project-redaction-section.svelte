@@ -10,6 +10,8 @@ import TrashIcon from '@lucide/svelte/icons/trash-2'
 import TypeIcon from '@lucide/svelte/icons/case-sensitive'
 import RegexIcon from '@lucide/svelte/icons/regex'
 
+import { DraftBaseline, DraftGuard } from '#lib/draft-guard.svelte.js'
+import DraftDiscardDialog from '#lib/components/draft-discard-dialog.svelte'
 import { admin } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { credentialRulesQuery, customCredentialRulesQuery } from '#lib/credential-protection-queries.js'
@@ -73,6 +75,7 @@ let disabledBuiltin = $state<string[]>([])
 let globalCustomOverrides = $state<Record<string, boolean>>({})
 let builtinSearch = $state('')
 let savingOverride = $state(false)
+const baseline = new DraftBaseline(() => [mode, enabled, disabledBuiltin, globalCustomOverrides])
 
 $effect(() => {
   const key = `${projectId}:${JSON.stringify(effective)}`
@@ -82,6 +85,7 @@ $effect(() => {
   disabledBuiltin = [...effective.effective.disabled_builtin_rules]
   globalCustomOverrides = { ...effective.effective.global_custom_rule_overrides }
   syncedKey = key
+  baseline.reset()
 })
 
 const disabledBuiltinSet = $derived(new Set(disabledBuiltin))
@@ -167,9 +171,16 @@ let deleteTarget = $state.raw<CustomCredentialRule | null>(null)
 let ruleDeleting = $state(false)
 let togglingRuleId = $state<string | null>(null)
 
+const ruleBaseline = new DraftBaseline(() => ruleDraft)
+const guard = new DraftGuard({
+  dirty: () => baseline.dirty || (sheetOpen && ruleBaseline.dirty),
+  busy: () => savingOverride || ruleSaving || ruleDeleting || togglingRuleId !== null,
+})
+
 function openRuleSheet(target: CustomCredentialRule | null): void {
   editingRule = target
   ruleDraft = target ? draftFromRule(target) : emptyDraft()
+  ruleBaseline.reset()
   ruleFieldError = null
   ruleFormError = ''
   ruleSession += 1
@@ -278,6 +289,8 @@ function selectMatch(match: CredentialMatch): void {
 }
 </script>
 
+<DraftDiscardDialog {guard} />
+
 <Card.Root>
   <Card.Header>
     <div class="flex flex-wrap items-center justify-between gap-2">
@@ -319,7 +332,10 @@ function selectMatch(match: CredentialMatch): void {
       {#if mode === 'inherit'}
         <p class="text-sm text-muted-foreground">
           {m.projects_features_inherit_summary({
-            status: effective.effective.enabled ? m.common_enabled_status() : m.common_disabled_status(),
+            status:
+              (effective.global_enabled ?? effective.effective.enabled)
+                ? m.common_enabled_status()
+                : m.common_disabled_status(),
           })}
         </p>
       {:else}

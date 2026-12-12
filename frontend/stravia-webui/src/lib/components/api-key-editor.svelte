@@ -13,7 +13,7 @@ import { formatLogTime } from '#lib/format.js'
 
 import { displayCurrency, formatAmount } from '#lib/money.js'
 
-import type { ApiKey } from '#lib/types.js'
+import type { ApiKey, Project, UpdateApiKey } from '#lib/types.js'
 import DraftDiscardDialog from '#lib/components/draft-discard-dialog.svelte'
 import ExtensionSlot from '#lib/components/extension-slot.svelte'
 import PageHeader from '#lib/components/page-header.svelte'
@@ -46,15 +46,25 @@ interface KeyForm {
 interface Props {
   open?: boolean
   apiKey?: ApiKey
-  defaultProjectId?: string
+  project?: Project
+  initialProjectId?: string
+  focusHistoryRecall?: boolean
   presentation?: 'sheet' | 'page'
   onSaved?: () => void | Promise<void>
 }
 
-let { open = $bindable(false), apiKey, defaultProjectId, presentation = 'sheet', onSaved }: Props = $props()
+let {
+  open = $bindable(false),
+  apiKey,
+  project,
+  initialProjectId,
+  focusHistoryRecall,
+  presentation = 'sheet',
+  onSaved,
+}: Props = $props()
 
 const queryClient = useQueryClient()
-const projectsQuery = createQuery(() => ({ queryKey: ['projects'], queryFn: admin.projects.list }))
+const projectsQuery = createQuery(() => ({ queryKey: ['projects'], queryFn: admin.projects.list, enabled: !project }))
 const projects = $derived(projectsQuery.data ?? [])
 const capabilitiesQuery = createQuery(() => capabilitiesQueryOptions())
 const capabilities = $derived(capabilitiesQuery.data?.capabilities ?? [])
@@ -65,11 +75,13 @@ let form = $state(keyForm())
 const changingProject = $derived(apiKey != null && form.projectId !== apiKey.project_id)
 const historyRecallEnabled = $derived(!changingProject && form.historyRecallEnabled)
 const selectedProjectLabel = $derived(
-  projects.find((project) => project.id === form.projectId)?.name ?? apiKey?.project_name ?? form.projectId,
+  projects.find((project) => project.id === form.projectId)?.name ??
+    (changingProject ? form.projectId : (apiKey?.project_name ?? form.projectId)),
 )
 let saving = $state(false)
 let resettingSpend = $state(false)
 let resetConfirmOpen = $state(false)
+let moveConfirmOpen = $state(false)
 let createdSecret = $state<string>()
 const secretResetKey = $derived(`${open}:${apiKey?.id ?? 'new'}`)
 // 草稿离开保护：创建成功后密钥只读展示，不再是草稿。
@@ -86,7 +98,7 @@ function keyForm(source: ApiKey | undefined = apiKey): KeyForm {
     key: source?.key ?? '',
     customKey: source != null,
     name: source?.name ?? '',
-    projectId: source?.project_id ?? defaultProjectId ?? DEFAULT_PROJECT_ID,
+    projectId: project?.id ?? source?.project_id ?? initialProjectId ?? DEFAULT_PROJECT_ID,
     rpmLimit: source?.rpm_limit ? String(source.rpm_limit) : '',
     spendLimit: source?.spend_limit == null ? '' : String(source.spend_limit),
     expiresAt: source?.expires_at ? toDateTimeLocal(source.expires_at) : '',
@@ -129,7 +141,7 @@ async function resetSpent(): Promise<void> {
   if (!apiKey || resettingSpend) return
   resettingSpend = true
   try {
-    await admin.apiKeys.resetSpend(apiKey.id)
+    await admin.apiKeys.resetSpend(apiKey.id, project?.id)
     resetConfirmOpen = false
     await queryClient.invalidateQueries({ queryKey: ['api-keys'] })
     toast.success(m.spend_reset_done())
@@ -143,7 +155,7 @@ async function resetSpent(): Promise<void> {
 const spentLabel = $derived(apiKey?.spend ? formatAmount(apiKey.spend.spent, display.symbol) : m.spend_not_recorded())
 const lastResetLabel = $derived(apiKey?.spend?.reset_at ? formatLogTime(apiKey.spend.reset_at) : m.spend_never_reset())
 
-async function saveKey(): Promise<void> {
+async function saveKey(moveConfirmed = false): Promise<void> {
   if (saving) return
   if (!form.name.trim()) {
     toast.error(m.api_key_editor_api_key_name_required())
@@ -158,13 +170,18 @@ async function saveKey(): Promise<void> {
     return
   }
 
+  if (changingProject && !moveConfirmed) {
+    moveConfirmOpen = true
+    return
+  }
+
   saving = true
   let savedExisting = false
   try {
     const input = {
       key: apiKey || form.customKey ? form.key.trim() : undefined,
       name: form.name.trim(),
-      project_id: form.projectId || DEFAULT_PROJECT_ID,
+      project_id: project?.id ?? form.projectId,
       rpm_limit: form.rpmLimit === '' || form.rpmLimit == null ? null : Number(form.rpmLimit),
       spend_limit: form.spendLimit.trim() || null,
       transparent_injection_enabled: form.transparentInjectionEnabled,
@@ -172,12 +189,25 @@ async function saveKey(): Promise<void> {
       expires_at: form.expiresAt ? new Date(form.expiresAt).toISOString() : undefined,
     }
     if (apiKey) {
-      await admin.apiKeys.update(apiKey.id, { ...input, is_enabled: form.enabled })
+      const changes: UpdateApiKey = { ...input, is_enabled: form.enabled }
+      // Never replay an old binding or grant when editing unrelated fields.
+      if (!changingProject) delete changes.project_id
+      if (input.key === apiKey.key) delete changes.key
+      if (input.name === apiKey.name) delete changes.name
+      if (input.rpm_limit === apiKey.rpm_limit) delete changes.rpm_limit
+      if (input.spend_limit === (apiKey.spend_limit ?? null)) delete changes.spend_limit
+      if (form.enabled === apiKey.is_enabled) delete changes.is_enabled
+      if (input.transparent_injection_enabled === apiKey.transparent_injection_enabled)
+        delete changes.transparent_injection_enabled
+      if (historyRecallEnabled === apiKey.history_recall_enabled) delete changes.history_recall_enabled
+      if (form.expiresAt === (apiKey.expires_at ? toDateTimeLocal(apiKey.expires_at) : '')) delete changes.expires_at
+      else changes.expires_at = input.expires_at ?? null
+      await admin.apiKeys.update(apiKey.id, changes, project?.id)
       baseline.reset()
       if (presentation === 'sheet') open = false
       toast.success(m.api_key_editor_api_key_saved())
     } else {
-      const created = await admin.apiKeys.create(input)
+      const created = await admin.apiKeys.create(input, project?.id)
       createdSecret = created.key
       baseline.reset()
       toast.success(m.api_key_editor_api_key_created_copy_now_not_shown_again())
@@ -185,6 +215,7 @@ async function saveKey(): Promise<void> {
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: ['api-keys'] }),
       queryClient.invalidateQueries({ queryKey: ['projects'] }),
+      queryClient.invalidateQueries({ queryKey: ['project'] }),
     ])
     savedExisting = apiKey != null
   } catch (error) {
@@ -203,36 +234,38 @@ async function saveKey(): Promise<void> {
       <Field.Label for="api-key-name">{m.common_name()}</Field.Label>
       <Input id="api-key-name" bind:value={form.name} required />
     </Field.Field>
-    <Field.Field>
-      <Field.Label for="api-key-project" hint={m.api_key_editor_project_hint()}>
-        {m.api_key_editor_project()}
-      </Field.Label>
-      <Select.Root
-        type="single"
-        value={form.projectId}
-        onValueChange={(value: string) => {
-          if (value) form.projectId = value
-        }}>
-        <Select.Trigger id="api-key-project" class="w-full">
-          <span class="truncate">{selectedProjectLabel}</span>
-        </Select.Trigger>
-        <Select.Content>
-          {#each projects as project (project.id)}
-            <Select.Item value={project.id} label={project.name}>
-              <span>{project.name}</span>
-              {#if project.is_default}
-                <span class="ms-2 text-xs text-muted-foreground">({m.projects_default_badge()})</span>
-              {/if}
-            </Select.Item>
-          {/each}
-        </Select.Content>
-      </Select.Root>
-      {#if changingProject}
-        <Field.Description role="status" id="api-key-history-reset">
-          {m.api_key_editor_history_recall_reset()}
-        </Field.Description>
-      {/if}
-    </Field.Field>
+    {#if !project}
+      <Field.Field>
+        <Field.Label for="api-key-project" hint={m.api_key_editor_project_hint()}>
+          {m.api_key_editor_project()}
+        </Field.Label>
+        <Select.Root
+          type="single"
+          value={form.projectId}
+          onValueChange={(value: string) => {
+            if (value) form.projectId = value
+          }}>
+          <Select.Trigger id="api-key-project" class="w-full">
+            <span class="truncate">{selectedProjectLabel}</span>
+          </Select.Trigger>
+          <Select.Content>
+            {#each projects as project (project.id)}
+              <Select.Item value={project.id} label={project.name}>
+                <span>{project.name}</span>
+                {#if project.is_default}
+                  <span class="ms-2 text-xs text-muted-foreground">({m.projects_default_badge()})</span>
+                {/if}
+              </Select.Item>
+            {/each}
+          </Select.Content>
+        </Select.Root>
+        {#if changingProject}
+          <Field.Description role="status" id="api-key-history-reset">
+            {m.api_key_editor_history_recall_reset()}
+          </Field.Description>
+        {/if}
+      </Field.Field>
+    {/if}
     {#if !apiKey}
       <SettingRow
         title={m.api_key_editor_custom_api_key()}
@@ -400,7 +433,7 @@ async function saveKey(): Promise<void> {
       {@render mcpPolicySlot()}
       <div
         class="sticky bottom-0 z-20 mt-auto flex translate-y-2 justify-end gap-2 border-t bg-background py-2 after:absolute after:inset-x-0 after:top-full after:h-2 after:bg-background after:content-['']">
-        <Button href={resolve('api-keys')} variant="outline" disabled={saving}>{m.common_cancel()}</Button>
+        <Button href={resolve('admin/api-keys')} variant="outline" disabled={saving}>{m.common_cancel()}</Button>
 
         <Button type="submit" disabled={saving}>
           {#if saving}<Spinner data-icon="inline-start" />{/if}{m.api_key_editor_save_api_key()}
@@ -435,9 +468,15 @@ async function saveKey(): Promise<void> {
       side="right"
       class="route-overlay-content w-full! gap-0 overflow-hidden p-0"
       locked={guard.busy}
+      onOpenAutoFocus={(event: Event) => {
+        if (!focusHistoryRecall || !apiKey) return
+        event.preventDefault()
+        document.getElementById('api-key-history-recall')?.focus()
+      }}
       closeLabel={m.api_key_editor_close_api_key_editor()}>
       <Sheet.Header class="border-b">
         <Sheet.Title>{apiKey ? m.api_key_editor_edit_api_key() : m.common_create_api_key()}</Sheet.Title>
+        {#if project}<Sheet.Description class="truncate">{project.name}</Sheet.Description>{/if}
       </Sheet.Header>
 
       {#if createdSecret}
@@ -472,6 +511,30 @@ async function saveKey(): Promise<void> {
     </Sheet.Content>
   </Sheet.Root>
 {/if}
+
+<AlertDialog.Root bind:open={moveConfirmOpen}>
+  <AlertDialog.Content>
+    <AlertDialog.Header>
+      <AlertDialog.Title>{m.api_key_editor_move_title()}</AlertDialog.Title>
+      <AlertDialog.Description class="wrap-anywhere">
+        {#if apiKey}
+          {m.api_key_editor_move_impact({
+            name: apiKey.name || apiKey.id,
+            source:
+              projects.find((item) => item.id === apiKey.project_id)?.name ?? apiKey.project_name ?? apiKey.project_id,
+            target: selectedProjectLabel,
+          })}
+        {/if}
+      </AlertDialog.Description>
+    </AlertDialog.Header>
+    <AlertDialog.Footer>
+      <AlertDialog.Cancel>{m.common_cancel()}</AlertDialog.Cancel>
+      <AlertDialog.Action disabled={saving} onclick={() => void saveKey(true)}>
+        {m.api_key_editor_move()}
+      </AlertDialog.Action>
+    </AlertDialog.Footer>
+  </AlertDialog.Content>
+</AlertDialog.Root>
 
 <AlertDialog.Root bind:open={resetConfirmOpen}>
   <AlertDialog.Content>

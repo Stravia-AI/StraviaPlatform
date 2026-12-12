@@ -1,3 +1,5 @@
+mod project_key_usage;
+
 use std::path::Path;
 
 use crate::startup_progress::report;
@@ -125,7 +127,7 @@ async fn ensure_sqlite_foreign_keys(
 
 /// 已审查外键策略的 SQLite 迁移版本上界；新增迁移必须审查后推进该常量，
 /// 若涉及重建被外键引用的父表，须同时登记到 `SQLITE_FK_REBUILD_VERSIONS`。
-const SQLITE_FK_POLICY_AUDITED_THROUGH: i64 = 87;
+const SQLITE_FK_POLICY_AUDITED_THROUGH: i64 = 88;
 /// 需要关闭外键约束并在迁移前后做全库 `PRAGMA foreign_key_check` 审计的重构/重建迁移。
 const SQLITE_FK_REBUILD_VERSIONS: &[i64] = &[2, 7, 8, 12, 24, 32, 33, 37, 38, 40, 72];
 
@@ -153,6 +155,7 @@ fn sqlite_migration_keeps_foreign_keys(migration: &sqlx::migrate::Migration) -> 
     // 85 仅新增上游模型额度暂停子表（复合外键引用 provider_models），不修改既有父表；
     // 86 仅转换 settings 与 projects 中的媒体生成 JSON，不修改表结构或外键；
     // 87 仅给 api_keys 追加默认关闭的历史回看布尔列并约束取值，不重建父表；
+    // 88 扩展用量源视图并回填项目密钥交叉桶，不重建父表；
     // 其余已审查的非重建迁移不删除或重建父表，始终保持外键约束开启。
     // 新迁移须审查后推进 SQLITE_FK_POLICY_AUDITED_THROUGH；未知 SQL 不凭版本号继承已审核 SQL 的检查策略。
     if migration.version < 1
@@ -566,6 +569,13 @@ pub async fn run_sqlite_migrator(
             .execute(pinned.connection())
             .await?;
     }
+    if runner.version_exists(88) && last_applied < 88 {
+        runner
+            .run_direct(Some(87), pinned.connection(), false)
+            .await?;
+        ensure_sqlite_foreign_keys(pinned.connection()).await?;
+        project_key_usage::sqlite(pinned.connection()).await?;
+    }
     runner.run_direct(None, pinned.connection(), false).await?;
     report("migration_verify", "Verifying database integrity", 0, None);
     if requires_rebuild {
@@ -821,6 +831,10 @@ pub async fn run_postgres_migrator(
         0,
         None,
     );
+    if runner.version_exists(88) && last_applied < 88 {
+        runner.run_direct(Some(87), &mut *connection, false).await?;
+        project_key_usage::postgres(&mut connection).await?;
+    }
     runner.run_direct(None, &mut *connection, false).await?;
     report(
         "migration_verify",
@@ -1302,6 +1316,115 @@ mod tests {
             .await
             .expect("cached prefix SQLite file");
         sqlite_file_pool(directory).await
+    }
+
+    macro_rules! usage_pair_fixture {
+        ($test:ident, $pool:ty, $migrate:ident) => {
+            async fn $test(pool: &$pool) -> anyhow::Result<()> {
+                // Cross the row boundary; the unpaired key must not be assigned to either project.
+                sqlx::query("WITH RECURSIVE ids(n) AS (
+                    SELECT 1 UNION ALL SELECT n + 1 FROM ids WHERE n < 514
+                ) INSERT INTO stats_usage_checkpoints
+                    (source_kind,source_id,scope,identity,bucket_start,label,request_count,last_used_at,billing_custom_nanos)
+                SELECT CASE WHEN n <= 512 THEN 'attempt' ELSE 'turn' END,
+                       CAST(n AS TEXT), scope,
+                       CASE WHEN scope='api_key' THEN 'shared' WHEN n<=512 THEN 'first' ELSE 'second' END,
+                       0, 'label', 1, 1, 25
+                FROM ids CROSS JOIN (SELECT 'api_key' AS scope UNION ALL SELECT 'project') AS scopes
+                WHERE scope='api_key' OR n<514").execute(pool).await?;
+                $migrate(pool,None).await?;
+                let rows: Vec<(String,i64,i64)> = sqlx::query_as("SELECT scope,request_count,billing_custom_nanos
+                    FROM stats_usage_buckets WHERE identity='shared' ORDER BY scope").fetch_all(pool).await?;
+                assert_eq!(rows, [
+                    ("api_key".into(),514,12850),
+                    ("project_api_key:first".into(),512,12800),
+                    ("project_api_key:second".into(),1,25),
+                ]);
+                Ok(())
+            }
+        };
+    }
+    usage_pair_fixture!(sqlite_usage_pairs, sqlx::SqlitePool, migrate_sqlite);
+    usage_pair_fixture!(postgres_usage_pairs, sqlx::PgPool, migrate_postgres);
+
+    #[tokio::test]
+    async fn sqlite_project_usage_pairs_only_retained_facts() -> anyhow::Result<()> {
+        sqlite_usage_pairs(&sqlite_pool_through(87).await).await
+    }
+
+    #[tokio::test]
+    async fn postgres_project_usage_pairs_only_retained_facts_when_configured() -> anyhow::Result<()>
+    {
+        let Some(url) = std::env::var("STRAVIA_TEST_POSTGRES_URL")
+            .ok()
+            .or_else(|| std::env::var("DB_URL").ok())
+            .or_else(|| std::env::var("DATABASE_URL").ok())
+        else {
+            return Ok(());
+        };
+        let isolated = crate::test_support::IsolatedPostgresSchema::connect_through(
+            &url,
+            "project_usage",
+            87,
+            2,
+        )
+        .await?;
+        let result = tokio::spawn({
+            let pool = isolated.pool.clone();
+            async move { postgres_usage_pairs(&pool).await }
+        })
+        .await;
+        isolated.close().await?;
+        result?
+    }
+
+    #[tokio::test]
+    async fn sqlite_project_usage_resumes_after_failed_batch() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let pool = sqlite_file_pool_through(directory.path(), 87).await;
+        sqlx::raw_sql("INSERT INTO stats_usage_checkpoints(source_kind, source_id, scope, identity, bucket_start, label, request_count, last_used_at)
+            SELECT 'turn', id, scope, identity, 0, CASE WHEN id='a' THEN hex(zeroblob(600000)) ELSE 'key' END, 1, 1
+            FROM (SELECT 'a' id UNION ALL SELECT 'b' UNION ALL SELECT 'c') ids
+            CROSS JOIN (SELECT 'api_key' scope,'key' identity UNION ALL SELECT 'project','original') scopes;
+            CREATE TRIGGER reject_tail BEFORE INSERT ON stats_usage_checkpoints WHEN NEW.source_id='c' AND NEW.scope='project_api_key:original'
+            BEGIN SELECT RAISE(ABORT, 'interrupted'); END;").execute(&pool).await?;
+        let run = || async {
+            let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let observed = events.clone();
+            let result = crate::startup_progress::observe_startup(
+                move |event| {
+                    if event.phase == "project_key_usage" && event.total == Some(3) {
+                        observed.lock().unwrap().push(event.completed);
+                    }
+                },
+                migrate_sqlite(&pool, None),
+            )
+            .await;
+            (result, events)
+        };
+        let (failed, events) = run().await;
+        assert!(failed.is_err());
+        assert_eq!(*events.lock().unwrap(), [0, 1]);
+        let count =
+            "SELECT request_count FROM stats_usage_buckets WHERE scope='project_api_key:original'";
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(count).fetch_one(&pool).await?,
+            1
+        );
+        sqlx::query("DROP TRIGGER reject_tail")
+            .execute(&pool)
+            .await?;
+        let (result, events) = run().await;
+        result?;
+        assert_eq!(*events.lock().unwrap(), [1, 3]);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(count).fetch_one(&pool).await?,
+            3
+        );
+        let (result, events) = run().await;
+        result?;
+        assert!(events.lock().unwrap().is_empty());
+        Ok(())
     }
 
     #[tokio::test]

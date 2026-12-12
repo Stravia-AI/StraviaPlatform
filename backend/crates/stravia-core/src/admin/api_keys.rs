@@ -7,6 +7,36 @@ impl AdminService {
         self.api_keys_store()?.list().await
     }
 
+    /// Search key names within a project (or globally) and count before applying the requested window.
+    pub async fn query_api_keys(
+        &self,
+        project_id: Option<&str>,
+        search: Option<&str>,
+        limit: Option<u32>,
+        offset: u32,
+    ) -> anyhow::Result<(Vec<ApiKeyWithBindings>, i64)> {
+        anyhow::ensure!(limit != Some(0), "limit must be positive");
+        let scope = project_id.map(str::trim);
+        anyhow::ensure!(scope != Some(""), "project_id must not be empty");
+        self.api_keys_store()?
+            .query_keys(scope, search.unwrap_or_default().trim(), limit, offset)
+            .await
+    }
+
+    /// Return one key, hiding keys outside the requested project as missing.
+    pub async fn scoped_api_key(
+        &self,
+        id: &str,
+        scope: Option<&str>,
+    ) -> anyhow::Result<ApiKeyWithBindings> {
+        let key = self.get_api_key(id).await?;
+        anyhow::ensure!(
+            scope.is_none_or(|pid| pid.trim() == key.project_id),
+            "api key not found"
+        );
+        Ok(key)
+    }
+
     pub async fn get_api_key(&self, id: &str) -> anyhow::Result<ApiKeyWithBindings> {
         self.api_keys_store()?
             .get(id)
@@ -14,10 +44,23 @@ impl AdminService {
             .context("api key not found")
     }
 
+    /// Create a key in the requested project. Reject conflicting ownership instead of falling back to the default.
+    pub async fn create_scoped_api_key(
+        &self,
+        scope: Option<&str>,
+        mut input: CreateApiKey,
+    ) -> anyhow::Result<ApiKeyWithBindings> {
+        if let Some(project_id) = scope.map(str::trim) {
+            check_project_binding(project_id, input.project_id.as_deref())?;
+            input.project_id = Some(project_id.to_owned());
+        }
+        self.create_api_key(input).await
+    }
+
+    /// Create globally, resolving omitted ownership to the default project.
     pub async fn create_api_key(&self, input: CreateApiKey) -> anyhow::Result<ApiKeyWithBindings> {
         let _save = crate::rpm::CONFIG_WRITE.lock().await;
         let name = normalize_name(&input.name, "api key name")?;
-        self.ensure_api_key_name_unique(None, &name).await?;
         let key = normalize_api_key(input.key)?;
         if let Some(key) = key.as_deref() {
             self.ensure_api_key_unique(None, key).await?;
@@ -26,6 +69,8 @@ impl AdminService {
         let expires_at = normalize_api_key_expiry(input.expires_at)?;
         let project_id = self
             .resolve_project_id_for_api_key(input.project_id.as_deref())
+            .await?;
+        self.ensure_api_key_name_unique(&project_id, None, &name)
             .await?;
         let result = self
             .api_keys_store()?
@@ -45,20 +90,28 @@ impl AdminService {
         Ok(result)
     }
 
+    /// Global edit; name collisions are checked against the destination project.
     pub async fn update_api_key(
         &self,
         id: &str,
         input: UpdateApiKey,
     ) -> anyhow::Result<ApiKeyWithBindings> {
-        let _save = crate::rpm::CONFIG_WRITE.lock().await;
-        let current = self
-            .api_keys_store()?
-            .get(id)
-            .await?
-            .context("api key not found")?;
+        self.update_scoped_api_key(id, None, input).await
+    }
 
+    /// Check ownership under the same write lock as rebinding. Scoped edits cannot move a key.
+    pub async fn update_scoped_api_key(
+        &self,
+        id: &str,
+        scope: Option<&str>,
+        input: UpdateApiKey,
+    ) -> anyhow::Result<ApiKeyWithBindings> {
+        let _save = crate::rpm::CONFIG_WRITE.lock().await;
+        let current = self.scoped_api_key(id, scope).await?;
+        if scope.is_some() {
+            check_project_binding(&current.project_id, input.project_id.as_deref())?;
+        }
         let name = normalize_name(&input.name.unwrap_or(current.name), "api key name")?;
-        self.ensure_api_key_name_unique(Some(id), &name).await?;
         let key = match input.key {
             Some(value) => {
                 let key = normalize_api_key(Some(value))?.context("API key is required")?;
@@ -89,6 +142,12 @@ impl AdminService {
             }
             None => None,
         };
+        self.ensure_api_key_name_unique(
+            project_id.as_deref().unwrap_or(&current.project_id),
+            Some(id),
+            &name,
+        )
+        .await?;
         let result = self
             .api_keys_store()?
             .update(
@@ -111,8 +170,30 @@ impl AdminService {
         Ok(result)
     }
 
-    pub async fn delete_api_key(&self, id: &str) -> anyhow::Result<()> {
+    /// Reset spend only for a key still owned by the requested project.
+    pub async fn reset_scoped_api_key_spend(
+        &self,
+        id: &str,
+        scope: Option<&str>,
+    ) -> anyhow::Result<crate::storage::traits::ApiKeySpend> {
         let _save = crate::rpm::CONFIG_WRITE.lock().await;
+        if scope.is_some() {
+            self.scoped_api_key(id, scope).await?;
+        }
+        self.reset_api_key_spend(id).await
+    }
+
+    /// Delete a key from the global management view.
+    pub async fn delete_api_key(&self, id: &str) -> anyhow::Result<()> {
+        self.delete_scoped_api_key(id, None).await
+    }
+
+    /// Refuse to delete a key that moved out of the requested project.
+    pub async fn delete_scoped_api_key(&self, id: &str, scope: Option<&str>) -> anyhow::Result<()> {
+        let _save = crate::rpm::CONFIG_WRITE.lock().await;
+        if scope.is_some() {
+            self.scoped_api_key(id, scope).await?;
+        }
         self.api_keys_store()?.delete(id).await?;
         self.gw.principal_admission.remove_principal(id);
         crate::storage::bump_config_epoch(self.gw.storage.settings()).await?;
@@ -120,12 +201,13 @@ impl AdminService {
     }
     async fn ensure_api_key_name_unique(
         &self,
+        project_id: &str,
         exclude_id: Option<&str>,
         name: &str,
     ) -> anyhow::Result<()> {
         if self
             .api_keys_store()?
-            .exists_by_name(name, exclude_id)
+            .exists_by_name(project_id, name, exclude_id)
             .await?
         {
             return Err(coded_error(
@@ -159,6 +241,14 @@ impl AdminService {
             .api_keys()
             .context("selected storage backend does not support api key management")
     }
+}
+
+fn check_project_binding(scope: &str, requested: Option<&str>) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !scope.is_empty() && requested.is_none_or(|id| id.trim() == scope),
+        "project_id must match the current project"
+    );
+    Ok(())
 }
 
 fn validate_rpm_limit(value: Option<i32>) -> anyhow::Result<Option<i32>> {

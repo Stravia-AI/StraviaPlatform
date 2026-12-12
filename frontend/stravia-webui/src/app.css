@@ -343,13 +343,13 @@ html[lang='zh-CN'] .font-structural {
   content: '';
 }
 
-/* Mica 壳层上区分未选中项悬停与当前激活态：悬停采用更轻的半透明钢蓝，当前项补 1px 细内描边。 */
-html.window-material[data-window-material='mica'] [data-slot='sidebar-menu-button']:not([data-active='true']):hover {
+/* The tooltip trigger can own data-slot; data-sidebar survives slot composition. */
+[data-sidebar='menu-button']:not([data-active='true']):hover {
   background-color: var(--shell-nav-hover);
   color: var(--sidebar-foreground);
 }
 
-html.window-material[data-window-material='mica'] [data-slot='sidebar-menu-button'][data-active='true'] {
+[data-sidebar='menu-button'][data-active='true'] {
   box-shadow: inset 0 0 0 1px var(--shell-nav-active-border);
 }
 

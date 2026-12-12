@@ -119,7 +119,7 @@ async function handleSubmit(event: SubmitEvent): Promise<void> {
       <Dialog.Footer class="flex-row! flex-wrap justify-end gap-2">
         <Button
           variant="outline"
-          href={resolve('/workers/[id]', { id: created.worker.id })}
+          href={resolve(`admin/workers/${encodeURIComponent(created.worker.id)}`)}
           onclick={() => handleOpenChange(false)}>
           {m.workers_open_details()}
           <ArrowUpRightIcon data-icon="inline-end" />

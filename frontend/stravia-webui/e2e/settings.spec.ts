@@ -326,10 +326,8 @@ test('inline settings commit only on Enter or Save, revert on Escape, and keep t
   const cancel = section.getByRole('button', { name: 'Cancel', exact: true })
   await expect(retention).toHaveValue('7')
   await expect(save).toHaveCount(0)
-  await section.locator('[data-slot="field-hint"]').click()
-  const hint = page.locator('[data-slot="tooltip-content"]')
-  await expect(hint).toContainText('kept for at least this many days after its last use')
-  await expect(hint).toContainText('Saving starts a cleanup right away')
+  await expect(section).toContainText('History for all projects is kept for at least this many days after its last use')
+  await expect(section).toContainText('Saving starts a cleanup right away')
 
   // Blur never commits: the draft stays, the row offers Save and Cancel, nothing is written.
   await retention.fill('30')
@@ -432,7 +430,7 @@ const boxOf = (page: Page, selector: string) =>
 
 test('settings fields align in wide containers and stack in narrow containers', async ({ page }) => {
   await page.setViewportSize({ width: 1500, height: 900 })
-  await page.goto('/settings')
+  await page.goto('/account')
   await expect(page.locator('#theme-preference')).toBeVisible()
   await page.evaluate(() => document.fonts.ready.then(() => undefined))
 
@@ -507,7 +505,7 @@ test('settings fields align in wide containers and stack in narrow containers', 
   expect(Math.abs(systemProbe.x - savedProbe.x)).toBeLessThan(1.5)
 
   await page.setViewportSize({ width: 500, height: 900 })
-  await page.goto('/settings')
+  await page.goto('/account')
   await expect(page.locator('#theme-preference')).toBeVisible()
   const narrowLabel = await boxOf(page, '#appearance [data-slot="setting-row"] span')
   const narrowTheme = await boxOf(page, '#theme-preference')
@@ -542,7 +540,7 @@ test('settings column stays 48rem and centered with its navigation on ultra-wide
   )
   const rem = 16
   const rows = [
-    ['/settings', '#appearance [data-slot="setting-row"] span', '#theme-preference', 'inline'],
+    ['/account', '#appearance [data-slot="setting-row"] span', '#theme-preference', 'inline'],
     ['/settings?view=data', 'label[for="log-retention"]', '#log-retention', 'inline'],
     ['/settings?view=data', 'label[for="artifact-client-base-url"]', '#artifact-client-base-url', 'stacked'],
   ] as const
@@ -553,7 +551,7 @@ test('settings column stays 48rem and centered with its navigation on ultra-wide
     await page.evaluate(() => document.fonts.ready.then(() => undefined))
     const label = await boxOf(page, labelSelector)
     const control = await boxOf(page, controlSelector)
-    const column = await boxOf(page, '.settings-column')
+    const column = await boxOf(page, url === '/account' ? '#appearance' : '.settings-column')
     if (layout === 'inline') expect(control.x - label.right).toBeGreaterThan(0)
     else expect(control.y).toBeGreaterThanOrEqual(label.bottom)
     expect(control.right - label.x).toBeLessThanOrEqual(48 * rem + 1)
@@ -561,7 +559,7 @@ test('settings column stays 48rem and centered with its navigation on ultra-wide
     edges.push(control.right - column.x)
     // The navigation and the column form one group centered in the route container.
     const route = await boxOf(page, '.route-page')
-    const nav = await boxOf(page, 'nav[aria-label="Settings sections"]')
+    const nav = url === '/account' ? column : await boxOf(page, 'nav[aria-label="Settings sections"]')
     expect(Math.abs(nav.x - route.x - (route.right - column.right))).toBeLessThan(1)
     expect(Math.abs(nav.x - (await boxOf(page, '.route-page-header')).x)).toBeLessThan(1)
     expect(
@@ -617,13 +615,13 @@ test('settings navigation switches between vertical and horizontal at a 64rem ro
   for (const width of [1100, 1280, 1310, 1320, 1328, 1336, 1360, 1440, 1920, 2560]) {
     await page.setViewportSize({ width, height: 900 })
     await page.goto('/settings')
-    await expect(page.locator('#theme-preference')).toBeVisible()
+    await expect(page.locator('#currency')).toBeVisible()
     await page.evaluate(() => document.fonts.ready.then(() => undefined))
     const m = await measure()
     const vertical = m.route >= 1024
     seen.add(vertical ? 'vertical' : 'horizontal')
     expect(m.overflow).toBe(true)
-    expect(m.links).toHaveLength(5)
+    expect(m.links).toHaveLength(4)
     if (vertical) {
       // Same links, stacked at the left: 12rem wide, 32px gap to a 48rem column; the pair is centered.
       expect(Math.abs(m.nav.width - 192)).toBeLessThan(1)
@@ -651,25 +649,24 @@ test('settings navigation switches between vertical and horizontal at a 64rem ro
 
 test('settings groups are links with history, current state, and a General fallback', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 })
-  await page.goto('/settings')
+  await page.goto('/admin')
+  await page.getByRole('link', { name: 'System settings', exact: true }).click()
+  await expect(page).toHaveURL(/\/admin\/settings$/)
   const nav = page.getByRole('navigation', { name: 'Settings sections' })
-  await expect(page.getByRole('heading', { level: 1 })).toHaveText('Settings')
-  await expect(nav.getByRole('link')).toHaveText(['General', 'Network', 'Data', 'Account', 'Advanced'])
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('System settings')
+  await expect(nav.getByRole('link')).toHaveText(['General', 'Network', 'Data', 'Advanced'])
   await expect(nav.getByRole('link', { name: 'General' })).toHaveAttribute('aria-current', 'page')
-  await expect(page).toHaveTitle('General · Settings · Stravia')
+  await expect(page).toHaveTitle('General · System settings · Stravia')
 
   await nav.getByRole('link', { name: 'Network' }).click()
-  await expect(page).toHaveURL(/\/settings\?view=network$/)
+  await expect(page).toHaveURL(/\/admin\/settings\?view=network$/)
+  await expect(page.locator('#desktop-fixed-port, #desktop-launch-at-login, #credentials, #appearance')).toHaveCount(0)
   await expect(nav.getByRole('link', { name: 'Network' })).toHaveAttribute('aria-current', 'page')
   await expect(nav.getByRole('link', { name: 'General' })).not.toHaveAttribute('aria-current', 'page')
-  await expect(page).toHaveTitle('Network · Settings · Stravia')
+  await expect(page).toHaveTitle('Network · System settings · Stravia')
   await expect(page.getByRole('heading', { level: 2 })).toHaveText(['Proxy'])
   await nav.getByRole('link', { name: 'Advanced' }).click()
-  await expect(page.getByRole('heading', { level: 2 })).toHaveText([
-    'Rate-limit queueing (RPM)',
-    'Diagnostics',
-    'Experimental features',
-  ])
+  await expect(page.getByRole('heading', { level: 2 })).toHaveText(['Rate-limit queueing (RPM)', 'Diagnostics'])
   await page.goBack()
   await expect(page).toHaveURL(/view=network$/)
   await expect(page.getByRole('heading', { level: 2, name: 'Proxy' })).toBeVisible()
@@ -678,36 +675,48 @@ test('settings groups are links with history, current state, and a General fallb
   for (const view of ['billing', 'Network', '']) {
     await page.goto(`/settings?view=${view}`)
     await expect(nav.getByRole('link', { name: 'General' })).toHaveAttribute('aria-current', 'page')
-    await expect(page.getByRole('heading', { level: 2, name: 'Appearance' })).toBeVisible()
+    await expect(page.getByRole('heading', { level: 2, name: 'Custom currency' })).toBeVisible()
     await expect(page).toHaveURL(new RegExp(`/settings\\?view=${view}$`))
   }
 })
 
-test('the Account group is hidden and falls back to General outside Server hosts', async ({ page }) => {
+test('hosts without administrator credentials still offer personal preferences', async ({ page }) => {
   await page.route('**/api/v1/auth/state', (route) =>
     route.fulfill({ json: { mode: 'desktop', authenticated: true, setup_authorized: false, username: null } }),
   )
-  await page.goto('/settings?view=account')
-  const nav = page.getByRole('navigation', { name: 'Settings sections' })
-  await expect(nav.getByRole('link')).toHaveText(['General', 'Network', 'Data', 'Advanced'])
-  await expect(nav.getByRole('link', { name: 'General' })).toHaveAttribute('aria-current', 'page')
-  await expect(page.getByRole('heading', { level: 2, name: 'Appearance' })).toBeVisible()
+  await page.goto('/account')
+  await expect(page.getByRole('heading', { name: 'Appearance' })).toBeVisible()
   await expect(page.getByRole('heading', { name: 'Administrator credentials' })).toHaveCount(0)
-  await expect(page).toHaveURL(/\/settings\?view=account$/)
 })
 
-test('settings groups hide host-specific groups and rows instead of disabling them', async ({ page }) => {
-  await page.setViewportSize({ width: 1440, height: 900 })
-  await page.goto('/settings?view=account')
-  const nav = page.getByRole('navigation', { name: 'Settings sections' })
-  await expect(nav.getByRole('link', { name: 'Account' })).toHaveAttribute('aria-current', 'page')
-  await expect(page.getByRole('heading', { level: 2 })).toHaveText(['Administrator credentials'])
-  await expect(page.getByRole('heading', { level: 1 })).toHaveText('Settings')
+test('personal settings separate device preferences from credentials and instance controls', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 740 })
+  await page.goto('/settings')
+  const trigger = page.getByRole('button', { name: 'Open navigation' })
+  await trigger.press('Enter')
+  await page.getByRole('link', { name: 'Personal settings' }).press('Enter')
+  await expect(page).toHaveURL(/\/account$/)
+  await expect(trigger).toBeFocused()
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('Personal settings')
+  await expect(page.getByRole('heading', { level: 2 })).toHaveText([
+    'Appearance',
+    'Administrator credentials',
+    'This device only',
+    'Experimental features',
+  ])
+  await expect(
+    page.locator('#desktop-launch-at-login, #desktop-silent-start, #proxy, #desktop-fixed-port'),
+  ).toHaveCount(0)
+  await expect(page.getByRole('region', { name: 'This device only' }).getByRole('switch')).toBeEnabled()
+  expect(await page.getByRole('main').evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true)
+})
 
-  // Server host: no Desktop-only sections anywhere.
-  for (const view of ['general', 'network']) {
-    await page.goto(`/settings?view=${view}`)
-    await expect(page.getByRole('heading', { level: 2 }).first()).toBeVisible()
+test('server settings omit desktop-only controls', async ({ page }) => {
+  await page.goto('/settings')
+  const nav = page.getByRole('navigation', { name: 'Settings sections' })
+  for (const name of ['General', 'Network']) {
+    await nav.getByRole('link', { name }).click()
+    await expect(nav.getByRole('link', { name })).toHaveAttribute('aria-current', 'page')
     await expect(page.getByRole('heading', { name: 'Startup', exact: true })).toHaveCount(0)
     await expect(page.getByRole('heading', { name: 'Client', exact: true })).toHaveCount(0)
     await expect(page.locator('#desktop-fixed-port, #desktop-launch-at-login')).toHaveCount(0)
@@ -720,7 +729,7 @@ test('administrator credentials are edited in a sheet that states every session 
     submitted = route.request().postDataJSON()
     await route.fulfill({ status: 204 })
   })
-  await page.goto('/settings?view=account')
+  await page.goto('/account')
   await expect(page.getByText('playwright-admin', { exact: true })).toBeVisible()
   await page.getByRole('button', { name: /^Edit/ }).click()
   const sheet = page.getByRole('dialog', { name: 'Administrator credentials' })
@@ -895,11 +904,8 @@ test('advanced features keep separate media and web search surfaces', async ({ p
   await page.setViewportSize({ width: 2560, height: 1440 })
   await page.goto('/media-understanding')
   const navigation = page.getByRole('navigation', { name: 'Primary navigation' })
-  await expect(navigation.getByText('Advanced Features', { exact: true })).toBeVisible()
-  await expect(navigation.getByRole('link', { name: 'Media understanding' })).toBeVisible()
-  const webSearchLink = navigation.getByRole('link', { name: 'Web search', exact: true })
-  await expect(webSearchLink).toBeVisible()
-  await expect(webSearchLink.locator('..')).not.toContainText('Beta')
+  const defaults = navigation.getByRole('link', { name: 'Capability defaults', exact: true })
+  await expect(defaults).toHaveAttribute('aria-current', 'page')
   const title = page.getByRole('heading', { level: 1, name: 'Media understanding', exact: true })
   await expect(title).toBeVisible()
   const enable = page.getByRole('switch', { name: 'Enable image understanding' })
@@ -931,7 +937,8 @@ test('advanced features keep separate media and web search surfaces', async ({ p
   await expect(page.locator('#media-understanding-audio').getByRole('status')).toHaveText('Disabled')
   await expect(page.locator('#media-model-audio')).toHaveValue('')
 
-  await navigation.getByRole('link', { name: 'Web search' }).click()
+  await defaults.click()
+  await page.locator('main a[href="/admin/web-search"]').click()
   await expect(page).toHaveURL(/\/web-search$/)
   await expect(page.getByRole('heading', { level: 1, name: 'Web search', exact: true })).toBeVisible()
   await expect(page.locator('#web-search-sources')).toHaveCount(0)
@@ -1293,8 +1300,8 @@ test('audio understanding stt_bridge shows empty-route guidance and preserves dr
   // Both empty-route links point directly to /models/new.
   const addLinks = audioSection.getByRole('link', { name: 'Add a Model' })
   await expect(addLinks).toHaveCount(2)
-  await expect(addLinks.nth(0)).toHaveAttribute('href', '/models/new')
-  await expect(addLinks.nth(1)).toHaveAttribute('href', '/models/new')
+  await expect(addLinks.nth(0)).toHaveAttribute('href', '/admin/models/new')
+  await expect(addLinks.nth(1)).toHaveAttribute('href', '/admin/models/new')
 
   // Disabling works immediately even while currently invalid.
   const audioToggle = audioSection.getByRole('switch', { name: 'Enable audio understanding' })
@@ -1826,7 +1833,10 @@ test('web search keeps one settings column with aligned actions and handles unav
   await expect(page.getByRole('combobox', { name: 'Search route', exact: true })).toHaveValue('retired-search-route')
   const status = page.locator('main [data-slot="alert"][role="status"]')
   await expect(status).toContainText('Unavailable')
-  await expect(status.getByRole('link', { name: 'Manage models', exact: true })).toHaveAttribute('href', '/models')
+  await expect(status.getByRole('link', { name: 'Manage models', exact: true })).toHaveAttribute(
+    'href',
+    '/admin/models',
+  )
   await expect(page.getByRole('switch')).toBeDisabled()
 
   for (const width of [390, 320]) {
@@ -2335,8 +2345,8 @@ for (const locale of ['en-US', 'zh-CN']) {
     })
     await page.goto('/reversible-redaction')
     await expect(page.getByRole('heading', { level: 1, name: zh ? '凭据保护' : 'Credential Protection' })).toBeVisible()
-    await expect(page.locator('a[href="/reversible-redaction"]')).toContainText(
-      zh ? '凭据保护' : 'Credential Protection',
+    await expect(page.locator('a[href="/admin/features"][aria-current="page"]')).toContainText(
+      zh ? '能力默认配置' : 'Capability defaults',
     )
     await expect(page.getByRole('switch')).not.toBeChecked()
     const tabBar = page.getByRole('tablist')
@@ -2881,7 +2891,9 @@ test('in-app bilingual release notes switch locale without refetching and mark E
   // without refetching, while legacy entry keeps English content with a Chinese fallback indicator.
   await enDialog.getByRole('button', { name: 'Close', exact: true }).first().click()
   await expect(enDialog).toBeHidden()
+  await page.getByRole('link', { name: 'Personal settings' }).click()
   await page.getByRole('radio', { name: '简体中文' }).click()
+  await page.goBack()
   await updates.getByRole('button', { name: '查看发行说明' }).click()
   const zhDialog = page.getByRole('dialog', { name: 'Stravia 0.8.0 更新说明' })
   await expect(zhDialog).toBeVisible()
@@ -2962,11 +2974,10 @@ test('signing in via /login loads current version before navigating to Settings'
   await page.getByLabel('Username').fill('playwright-admin')
   await page.getByLabel('Password', { exact: true }).fill('secret-password')
   await page.getByRole('button', { name: 'Sign in', exact: true }).click()
-  await expect(page).toHaveURL(/\/$/)
-
-  // Use client-side navigation to Settings so the root layout does not remount.
-  await page.locator('a[href="/settings"]').first().click()
-  await expect(page).toHaveURL(/\/settings$/)
+  // Keep the authenticated layout mounted through the global workspace switch.
+  await page.locator('nav a[href="/admin"]').click()
+  await page.locator('nav a[href="/admin/settings"]').click()
+  await expect(page).toHaveURL(/\/admin\/settings$/)
 
   const updates = page.locator('#updates')
   await expect(updates.getByText('0.7.9', { exact: true })).toBeVisible()

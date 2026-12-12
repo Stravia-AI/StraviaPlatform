@@ -257,7 +257,7 @@ test('real gateway accepts original images and persisted reasoning replay under 
     await page.locator('#admin-username').fill('admin')
     await page.locator('input[autocomplete="current-password"]').fill('isolated console password')
     await page.locator('button[type="submit"]').click()
-    await expect(page).toHaveURL(`${origin}/`)
+    await expect(page).toHaveURL(`${origin}/projects/default`)
     const address = upstream.address()
     if (!address || typeof address === 'string') throw new Error('Local Responses provider has no TCP address')
     const serviceId = identifier(
@@ -295,7 +295,8 @@ test('real gateway accepts original images and persisted reasoning replay under 
     const otherKeyId = identifier(
       await api('/api-keys', 'POST', { name: 'Unselected ownership', project_id: projectId }),
     )
-    await page.reload()
+    const chatPath = origin + '/projects/' + projectId + '/chat'
+    await page.goto(chatPath)
     await page.getByRole('combobox', { name: 'API Key', exact: true }).click()
     await page.getByRole('option', { name: 'Selected console ownership', exact: true }).click()
     await page
@@ -442,7 +443,18 @@ test('real gateway accepts original images and persisted reasoning replay under 
     await page.getByRole('alertdialog').getByRole('button', { name: 'Delete', exact: true }).click()
     await expect(page.getByRole('article', { name: 'Your message' })).toHaveCount(0)
     expect(await api(`/stats/overview?${statsQuery}`)).toEqual(baseline)
-    await page.goto(`${origin}/conversations`)
+    await api(`/api-keys/${selectedKeyId}`, 'PUT', { project_id: 'default' })
+    await page.goto(origin + '/projects/default/chat?view=history')
+    await expect(page.getByRole('main').getByRole('link', { name: 'Start new conversation' })).toBeVisible()
+    await expect(page.getByText('First real question')).toHaveCount(0)
+    await page.goto(chatPath + '?view=history')
+    await page.getByRole('main').getByRole('link', { name: 'First real question', exact: true }).click()
+    await expect(page.getByRole('article', { name: 'Assistant response' }).last()).toContainText(
+      'Second real gateway answer',
+    )
+    await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toHaveCount(0)
+    await expect(page.getByText('Read-only', { exact: true })).toBeVisible()
+    await page.goto(chatPath + '?view=history')
     await expect(page.getByRole('main').getByRole('link', { name: 'First real question', exact: true })).toBeVisible()
     await page.getByRole('main').getByRole('button', { name: 'More actions', exact: true }).click()
     await page.getByRole('menuitem', { name: 'Clear all conversations', exact: true }).click()
@@ -455,6 +467,99 @@ test('real gateway accepts original images and persisted reasoning replay under 
     ).toBeVisible()
     await expect(page.getByRole('main').getByRole('link', { name: 'First real question', exact: true })).toHaveCount(0)
     expect(await api(`/stats/overview?${statsQuery}`)).toEqual(baseline)
+
+    await test.step('disabling a project blocks new requests from its keys without changing the model scope', async () => {
+      const key = record(await api('/api-keys', 'POST', { name: 'Admission probe', project_id: projectId }))
+      if (typeof key.key !== 'string') throw new Error('Admission probe key not returned')
+      await page.goto(`${origin}/admin/projects`)
+      const actions = page.getByRole('button', { name: 'More actions for Console ownership' })
+      await actions.click()
+      await page.getByRole('menuitem', { name: 'Disable project' }).click()
+      const row = page.getByRole('row').filter({ has: actions })
+      await expect(row).toContainText('Disabled')
+      await page.reload()
+      await expect(row).toContainText('Disabled')
+      const rejected = await context.request.post(`${origin}/v1/responses`, {
+        headers: { authorization: `Bearer ${key.key}` },
+        data: { model: 'browser-reasoner', input: 'Admission probe' },
+      })
+      expect(rejected.status()).toBe(403)
+      expect(await rejected.json()).toMatchObject({ error: { code: 'permission_denied', message: 'project disabled' } })
+      await actions.click()
+      await page.getByRole('menuitem', { name: 'Enable project' }).click()
+      await expect(row).toContainText('Enabled')
+      await page.reload()
+      await expect(row).toContainText('Enabled')
+      expect(await api(`/projects/${projectId}`)).toMatchObject({ allow_all_models: false, model_ids: [modelId] })
+    })
+    await test.step('create, enter and delete an empty project without affecting other workspaces', async () => {
+      await page.getByRole('button', { name: 'Create project', exact: true }).click()
+      const sheet = page.getByRole('dialog')
+      await sheet.getByRole('textbox', { name: 'Name', exact: true }).fill('Disposable')
+      await sheet.getByRole('button', { name: 'Create project', exact: true }).click()
+      await expect(page).toHaveURL(/\/projects\/[^/]+$/)
+      const workspace = page.url()
+      await expect(page.getByRole('button', { name: 'Switch project: Disposable' })).toBeVisible()
+      await page.goto(`${origin}/admin/projects`)
+      const actions = page.getByRole('button', { name: 'More actions for Disposable' })
+      await actions.click()
+      await page.getByRole('menuitem', { name: 'Delete project' }).click()
+      const dialog = page.getByRole('alertdialog')
+      await expect(dialog).toContainText('permanently removes its workspace')
+      const remove = dialog.getByRole('button', { name: 'Delete project' })
+      await dialog.getByRole('textbox').fill('Console ownership')
+      await expect(remove).toBeDisabled()
+      await dialog.getByRole('textbox').fill('Disposable')
+      await remove.click()
+      await expect(page.getByText('Project deleted', { exact: true })).toBeVisible()
+      await expect(actions).toHaveCount(0)
+      await page.goto(workspace)
+      await expect(page.getByText(/This project is no longer accessible/)).toBeVisible()
+      await expect(page.getByRole('link', { name: 'Console ownership', exact: true })).toBeVisible()
+      await expect(page.getByText('Disposable', { exact: true })).toHaveCount(0)
+    })
+    await test.step('allocation distinguishes an empty model list from unrestricted access and enforces expiration', async () => {
+      const key = record(await api('/api-keys', 'POST', { name: 'Allocation probe', project_id: projectId }))
+      if (typeof key.key !== 'string') throw new Error('Allocation probe key not returned')
+      const headers = { authorization: 'Bearer ' + key.key }
+      const probe = () =>
+        context.request.post(origin + '/v1/responses', {
+          headers,
+          data: { model: 'browser-reasoner', input: 'Allocation probe' },
+        })
+      const directory = '/projects/' + projectId + '/models'
+      const otherModels = await api('/projects/default/models')
+      await page.goto(origin + '/admin/projects/' + projectId)
+      const saveAndReload = async () => {
+        await page.getByRole('button', { name: 'Save', exact: true }).click()
+        await expect(page.getByText('Project saved', { exact: true })).toBeVisible()
+        await page.reload()
+      }
+      await page.getByRole('combobox', { name: 'Select allowed models' }).click()
+      await page.getByText('Browser reasoner', { exact: true }).click()
+      await page.keyboard.press('Escape')
+      await saveAndReload()
+      await expect(page.getByText('No models allowed', { exact: true })).toBeVisible()
+      expect(await api(directory)).toEqual([])
+      const denied = await probe()
+      expect(denied.status()).toBe(403)
+      expect(await denied.json()).toMatchObject({
+        error: { code: 'permission_denied', message: 'api key not allowed for this model' },
+      })
+      const allowAll = page.getByRole('switch', { name: 'Allow all models' })
+      await allowAll.click()
+      await saveAndReload()
+      await expect(allowAll).toBeChecked()
+      expect(await api(directory)).toContainEqual(expect.objectContaining({ model_id: 'browser-reasoner' }))
+      await page.locator('#project-expires').fill('2000-01-01T00:00')
+      await saveAndReload()
+      const expired = await probe()
+      expect(expired.status()).toBe(401)
+      expect(await expired.json()).toMatchObject({
+        error: { code: 'authentication_error', message: 'authentication failed: expired_project' },
+      })
+      expect(await api('/projects/default/models')).toEqual(otherModels)
+    })
   } finally {
     try {
       await context.close()

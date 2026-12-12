@@ -278,6 +278,7 @@ export async function installDesktop(page: Page, options: DesktopOptions): Promi
   await page.addInitScript(() => localStorage.setItem('stravia-locale', 'en-US'))
 }
 
+/** Seed a fresh browser and install the API fixtures without overwriting preferences on reload. */
 export async function prepareApp(page: Page): Promise<void> {
   let webAccessSettings = {
     search_provider_ids: [] as string[],
@@ -295,17 +296,50 @@ export async function prepareApp(page: Page): Promise<void> {
     download_supported: false,
   }
   await page.addInitScript(() => {
-    localStorage.setItem('stravia-locale', 'en-US')
+    if (localStorage.getItem('stravia-locale') === null) localStorage.setItem('stravia-locale', 'en-US')
     if (localStorage.getItem('stravia-sidebar-state') === null) {
       localStorage.setItem('stravia-sidebar-state', 'expanded')
     }
-    localStorage.setItem('stravia-theme', 'system')
+    if (localStorage.getItem('stravia-theme') === null) localStorage.setItem('stravia-theme', 'system')
   })
 
   await page.route('**/api/v1/**', async (route) => {
     const request = route.request()
     const path = new URL(request.url()).pathname.replace('/api/v1', '')
 
+    if (path === '/projects/default') {
+      await route.fulfill({
+        json: {
+          data: {
+            id: 'default',
+            name: 'Default',
+            is_default: true,
+            is_enabled: true,
+            allow_all_models: true,
+            model_ids: [],
+          },
+        },
+      })
+      return
+    }
+    if (/^\/projects\/[^/]+\/effective-config$/.test(path)) {
+      const inherited = { mode: 'inherit', override: { mode: 'inherit' }, effective: { enabled: false } }
+      await route.fulfill({
+        json: {
+          data: {
+            project_id: path.split('/')[2],
+            web_search: inherited,
+            media_understanding: { image: inherited, audio: inherited },
+            media_generation: { image: inherited, speech: inherited },
+            reversible_redaction: {
+              ...inherited,
+              effective: { enabled: false, disabled_builtin_rules: [], global_custom_rule_overrides: {} },
+            },
+          },
+        },
+      })
+      return
+    }
     if (path === '/plugin-marketplace') {
       await route.fulfill({ json: { data: { sources: [], entries: [], update_count: 0, auto_updates: [] } } })
       return
@@ -441,6 +475,26 @@ export async function prepareApp(page: Page): Promise<void> {
           },
         },
       })
+      return
+    }
+    if (path === '/stats/overview') {
+      await route.fulfill({
+        json: {
+          data: {
+            total_requests: 0,
+            terminal_request_count: 0,
+            failed_request_count: 0,
+            total_input_tokens: null,
+            total_output_tokens: null,
+            currency: { kind: 'usd', symbol: '$' },
+            billing: { amount: '0', known_count: 0, unknown_count: 0 },
+          },
+        },
+      })
+      return
+    }
+    if (path === '/observations/client-errors') {
+      await route.fulfill({ json: { data: { items: [], total: 0, next_cursor: null, snapshot_sequence: 0 } } })
       return
     }
     if (path === '/observations/interactions') {

@@ -56,8 +56,7 @@ const ROOT_RUN_COUNT_SQL: &str = concat!(
     "SELECT m.root_id,CAST(COUNT(r.id) AS BIGINT) AS run_count ",
     "FROM interaction_observations m ",
     "JOIN inference_run_observations r ON r.interaction_id=m.id ",
-    "WHERE m.root_id IN (SELECT root_id FROM scope_roots) ",
-    "GROUP BY m.root_id"
+    "WHERE m.root_id IN (SELECT root_id FROM scope_roots) "
 );
 // SQLite 的复合 SELECT 默认上限 500；显式 root changes/detail 与批量主体查询
 // 按 400 分批，避免 UNION ALL 候选根触顶，同时远低于绑定变量上限。
@@ -297,10 +296,10 @@ macro_rules! root_changes_reader {
             // forest 的分页根已通过轮次阈值；显式 root changes/detail 仍需
             // 用同一份局部聚合判定 matched，但成员本身必须全部返回。
             for chunk in root_ids.chunks(ROOT_ID_BATCH) {
-                read.rows.extend($members(&mut *tx, chunk).await?);
+                read.rows.extend($members(&mut *tx, chunk, filters.project_id.as_deref()).await?);
             }
             if let Some(min_runs) = filters.min_runs.filter(|value| !forest && *value > 1) {
-                let counts = $run_counts(&mut *tx, &root_ids).await?;
+                let counts = $run_counts(&mut *tx, &root_ids, filters.project_id.as_deref()).await?;
                 root_ids.retain(|root_id| counts.get(root_id).copied().unwrap_or(0) >= min_runs);
             }
             for chunk in root_ids.chunks(ROOT_ID_BATCH) {
@@ -493,6 +492,7 @@ impl super::InteractionObservation {
     pub(crate) async fn observation_contents(
         &self,
         ids: &[i64],
+        project_id: Option<&str>,
     ) -> anyhow::Result<Vec<VisibleContent>> {
         if ids.is_empty()
             || ids.len() > MAX_OBSERVATION_CONTENT_IDS
@@ -500,7 +500,7 @@ impl super::InteractionObservation {
         {
             return Err(ObservationQueryError::InvalidContentIds.into());
         }
-        self.inner.store.observation_contents(ids).await
+        self.inner.store.observation_contents(ids, project_id).await
     }
 
     /// 内容 → 引用它的 Interaction，用于按主体遮蔽正文。
@@ -800,20 +800,34 @@ impl ObservationStore {
     pub(super) async fn observation_root_id(
         &self,
         interaction: &str,
+        project: Option<&str>,
     ) -> anyhow::Result<Option<String>> {
         Ok(match self {
             Self::Sqlite(pool, _) => {
-                sqlx::query_scalar("SELECT root_id FROM interaction_observations WHERE id=?")
+                sqlx::query_scalar("SELECT root_id FROM interaction_observations WHERE id=?1 AND (?2 IS NULL OR project_id=?2)")
                     .bind(interaction)
+                    .bind(project)
                     .fetch_optional(pool)
                     .await?
             }
             Self::Postgres(pool, _) => {
-                sqlx::query_scalar("SELECT root_id FROM interaction_observations WHERE id=$1")
+                sqlx::query_scalar("SELECT root_id FROM interaction_observations WHERE id=$1 AND ($2::text IS NULL OR project_id=$2)")
                     .bind(interaction)
+                    .bind(project)
                     .fetch_optional(pool)
                     .await?
             }
+        })
+    }
+
+    pub(super) async fn rejection_in_project(
+        &self,
+        id: &str,
+        project: &str,
+    ) -> anyhow::Result<bool> {
+        Ok(match self {
+            Self::Sqlite(pool, _) => sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM rejected_request_observations WHERE id=? AND project_id=?)").bind(id).bind(project).fetch_one(pool).await?,
+            Self::Postgres(pool, _) => sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM rejected_request_observations WHERE id=$1 AND project_id=$2)").bind(id).bind(project).fetch_one(pool).await?,
         })
     }
 
@@ -1559,7 +1573,10 @@ impl ObservationStore {
         filters: ForestQuery,
     ) -> anyhow::Result<Option<InteractionSnapshot>> {
         let window = forest_window(&filters)?;
-        let Some(root_id) = self.observation_root_id(id).await? else {
+        let Some(root_id) = self
+            .observation_root_id(id, filters.project_id.as_deref())
+            .await?
+        else {
             return Ok(None);
         };
         let query = RootChangesQuery {
@@ -2168,6 +2185,9 @@ fn add_filters_postgres(b: &mut QueryBuilder<sqlx::Postgres>, q: &ForestQuery) {
     }
 }
 fn add_root_filters_sqlite(b: &mut QueryBuilder<sqlx::Sqlite>, q: &ForestQuery) {
+    if let Some(project) = &q.project_id {
+        b.push(" AND i.project_id=").push_bind(project);
+    }
     b.push(" AND i.root_id IN (SELECT f.root_id FROM interaction_observations f WHERE 1=1");
     if let Some(v) = &q.status {
         b.push(" AND f.status=").push_bind(v);
@@ -2194,6 +2214,9 @@ fn add_root_filters_sqlite(b: &mut QueryBuilder<sqlx::Sqlite>, q: &ForestQuery) 
     b.push(")");
 }
 fn add_root_filters_postgres(b: &mut QueryBuilder<sqlx::Postgres>, q: &ForestQuery) {
+    if let Some(project) = &q.project_id {
+        b.push(" AND i.project_id=").push_bind(project);
+    }
     b.push(" AND i.root_id IN (SELECT f.root_id FROM interaction_observations f WHERE TRUE");
     if let Some(v) = &q.status {
         b.push(" AND f.status=").push_bind(v);
@@ -2241,9 +2264,11 @@ async fn forest_roots_sqlite(
     if bounded_end {
         b.push(" AND MAX(i.last_active_at)<").push_bind(end);
     }
-    b.push("), run_counts AS (")
-        .push(ROOT_RUN_COUNT_SQL)
-        .push("), eligible_roots AS (SELECT c.root_id,c.latest FROM scope_roots c LEFT JOIN run_counts rc ON rc.root_id=c.root_id WHERE COALESCE(rc.run_count,0)>=")
+    b.push("), run_counts AS (").push(ROOT_RUN_COUNT_SQL);
+    if let Some(project) = &q.project_id {
+        b.push(" AND m.project_id=").push_bind(project);
+    }
+    b.push(" GROUP BY m.root_id), eligible_roots AS (SELECT c.root_id,c.latest FROM scope_roots c LEFT JOIN run_counts rc ON rc.root_id=c.root_id WHERE COALESCE(rc.run_count,0)>=")
         .push_bind(min_runs)
         .push(") SELECT p.root_id,p.latest,c.total FROM (SELECT COUNT(*) AS total FROM eligible_roots) c LEFT JOIN (SELECT root_id,latest FROM eligible_roots WHERE TRUE");
     if let Some(cursor) = &q.cursor {
@@ -2325,9 +2350,11 @@ async fn forest_roots_postgres(
     if bounded_end {
         b.push(" AND MAX(i.last_active_at)<").push_bind(end);
     }
-    b.push("), run_counts AS (")
-        .push(ROOT_RUN_COUNT_SQL)
-        .push("), eligible_roots AS (SELECT c.root_id,c.latest FROM scope_roots c LEFT JOIN run_counts rc ON rc.root_id=c.root_id WHERE COALESCE(rc.run_count,0)>=")
+    b.push("), run_counts AS (").push(ROOT_RUN_COUNT_SQL);
+    if let Some(project) = &q.project_id {
+        b.push(" AND m.project_id=").push_bind(project);
+    }
+    b.push(" GROUP BY m.root_id), eligible_roots AS (SELECT c.root_id,c.latest FROM scope_roots c LEFT JOIN run_counts rc ON rc.root_id=c.root_id WHERE COALESCE(rc.run_count,0)>=")
         .push_bind(min_runs)
         .push(") SELECT p.root_id,p.latest,c.total FROM (SELECT COUNT(*) AS total FROM eligible_roots) c LEFT JOIN (SELECT root_id,latest FROM eligible_roots WHERE TRUE");
     if let Some(cursor) = &q.cursor {
@@ -2392,6 +2419,7 @@ async fn forest_roots_unfiltered_postgres(
 async fn root_run_counts_sqlite(
     connection: &mut sqlx::SqliteConnection<'_>,
     ids: &[String],
+    project_id: Option<&str>,
 ) -> anyhow::Result<std::collections::HashMap<String, i64>> {
     let mut counts = std::collections::HashMap::new();
     for chunk in ids.chunks(ROOT_QUERY_CHUNK) {
@@ -2406,6 +2434,10 @@ async fn root_run_counts_sqlite(
                 .push_unseparated(" AS TEXT) AS root_id");
         }
         b.push(") requested) ").push(ROOT_RUN_COUNT_SQL);
+        if let Some(project) = project_id {
+            b.push(" AND m.project_id=").push_bind(project);
+        }
+        b.push(" GROUP BY m.root_id");
         let rows: Vec<(String, i64)> = b.build_query_as().fetch_all(&mut *connection).await?;
         counts.extend(rows);
     }
@@ -2414,6 +2446,7 @@ async fn root_run_counts_sqlite(
 async fn root_run_counts_postgres(
     connection: &mut sqlx::PgConnection<'_>,
     ids: &[String],
+    project_id: Option<&str>,
 ) -> anyhow::Result<std::collections::HashMap<String, i64>> {
     let mut counts = std::collections::HashMap::new();
     for chunk in ids.chunks(ROOT_QUERY_CHUNK) {
@@ -2428,6 +2461,10 @@ async fn root_run_counts_postgres(
                 .push_unseparated(" AS TEXT) AS root_id");
         }
         b.push(") requested) ").push(ROOT_RUN_COUNT_SQL);
+        if let Some(project) = project_id {
+            b.push(" AND m.project_id=").push_bind(project);
+        }
+        b.push(" GROUP BY m.root_id");
         let rows: Vec<(String, i64)> = b.build_query_as().fetch_all(&mut *connection).await?;
         counts.extend(rows);
     }
@@ -2437,6 +2474,7 @@ async fn root_run_counts_postgres(
 async fn interactions_for_roots_sqlite(
     p: &mut sqlx::SqliteConnection<'_>,
     ids: &[String],
+    project_id: Option<&str>,
 ) -> anyhow::Result<Vec<InteractionRow>> {
     if ids.is_empty() {
         return Ok(Vec::new());
@@ -2447,12 +2485,17 @@ async fn interactions_for_roots_sqlite(
     for id in ids {
         s.push_bind(id);
     }
-    s.push_unseparated(") GROUP BY i.id");
+    s.push_unseparated(")");
+    if let Some(project) = project_id {
+        b.push(" AND i.project_id=").push_bind(project);
+    }
+    b.push(" GROUP BY i.id");
     Ok(b.build_query_as().fetch_all(p).await?)
 }
 async fn interactions_for_roots_postgres(
     p: &mut sqlx::PgConnection<'_>,
     ids: &[String],
+    project_id: Option<&str>,
 ) -> anyhow::Result<Vec<InteractionRow>> {
     if ids.is_empty() {
         return Ok(Vec::new());
@@ -2463,7 +2506,11 @@ async fn interactions_for_roots_postgres(
     for id in ids {
         s.push_bind(id);
     }
-    s.push_unseparated(") GROUP BY i.id");
+    s.push_unseparated(")");
+    if let Some(project) = project_id {
+        b.push(" AND i.project_id=").push_bind(project);
+    }
+    b.push(" GROUP BY i.id");
     Ok(b.build_query_as().fetch_all(p).await?)
 }
 async fn interaction_sqlite(
@@ -3121,16 +3168,26 @@ impl ObservationStore {
     pub(super) async fn observation_contents(
         &self,
         ids: &[i64],
+        project_id: Option<&str>,
     ) -> anyhow::Result<Vec<VisibleContent>> {
         let bodies = match self {
             Self::Sqlite(pool, _) => {
                 let mut connection = pool.acquire().await?;
-                crate::content_store::sqlite::read_observation_visible(&mut connection, ids).await?
+                crate::content_store::sqlite::read_observation_visible(
+                    &mut connection,
+                    ids,
+                    project_id,
+                )
+                .await?
             }
             Self::Postgres(pool, _) => {
                 let mut connection = pool.acquire().await?;
-                crate::content_store::postgres::read_observation_visible(&mut connection, ids)
-                    .await?
+                crate::content_store::postgres::read_observation_visible(
+                    &mut connection,
+                    ids,
+                    project_id,
+                )
+                .await?
             }
         };
         let mut by_id = std::collections::HashMap::with_capacity(bodies.len());

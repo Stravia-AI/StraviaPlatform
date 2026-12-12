@@ -29,12 +29,18 @@ impl AdminService {
         Ok(page)
     }
 
+    /// Return a masked detail only when its recorded project matches the optional filter.
     pub async fn client_error_detail(
         &self,
         kind: &str,
         id: &str,
+        project_id: Option<String>,
     ) -> anyhow::Result<Option<ClientErrorDetail>> {
-        let mut detail = self.gw.observation.client_error_detail(kind, id).await?;
+        let mut detail = self
+            .gw
+            .observation
+            .client_error_detail(kind, id, project_id)
+            .await?;
         if let Some(detail) = &mut detail {
             let currency = self.gw.custom_currency_snapshot();
             project_attempt_amounts(&mut detail.events, currency.as_deref());
@@ -65,11 +71,17 @@ impl AdminService {
         Ok(page)
     }
 
+    /// Return a masked detail only when its recorded project matches the optional filter.
     pub async fn upstream_error_detail(
         &self,
         id: &str,
+        project_id: Option<String>,
     ) -> anyhow::Result<Option<UpstreamErrorDetail>> {
-        let mut detail = self.gw.observation.upstream_error_detail(id).await?;
+        let mut detail = self
+            .gw
+            .observation
+            .upstream_error_detail(id, project_id)
+            .await?;
         if let Some(detail) = &mut detail {
             let currency = self.gw.custom_currency_snapshot();
             project_attempt_amounts(&mut detail.events, currency.as_deref());
@@ -150,8 +162,13 @@ impl AdminService {
     pub async fn observation_contents(
         &self,
         ids: &[i64],
+        project_id: Option<&str>,
     ) -> anyhow::Result<ObservationContentBatch> {
-        let visible = self.gw.observation.observation_contents(ids).await?;
+        let visible = self
+            .gw
+            .observation
+            .observation_contents(ids, project_id)
+            .await?;
         let digests: Vec<_> = visible.iter().map(|visible| visible.digest).collect();
         let mut contents: Vec<_> = visible.into_iter().map(|visible| visible.content).collect();
         let owners = self.gw.observation.content_interactions(ids).await?;
@@ -174,11 +191,21 @@ impl AdminService {
         self.gw.observation.flush().await
     }
 
+    /// Project mismatch and missing interaction both return None before event pagination.
     pub async fn observation_interaction_events(
         &self,
         id: &str,
         query: InteractionEventsQuery,
+        project: Option<&str>,
     ) -> anyhow::Result<Option<InteractionEventsPage>> {
+        if !self
+            .gw
+            .observation
+            .in_project(&BundleResourceKind::Interaction, id, project)
+            .await?
+        {
+            return Ok(None);
+        }
         let mut page = self
             .gw
             .observation
@@ -208,7 +235,20 @@ impl AdminService {
         self.gw.observation.query_rejections(query).await
     }
 
-    pub async fn observation_rejection(&self, id: &str) -> anyhow::Result<Option<RejectionDetail>> {
+    /// Rejections without a known project are visible only in global queries.
+    pub async fn observation_rejection(
+        &self,
+        id: &str,
+        project: Option<&str>,
+    ) -> anyhow::Result<Option<RejectionDetail>> {
+        if !self
+            .gw
+            .observation
+            .in_project(&BundleResourceKind::RejectedRequest, id, project)
+            .await?
+        {
+            return Ok(None);
+        }
         self.gw.observation.get_rejection(id).await
     }
 
@@ -216,12 +256,26 @@ impl AdminService {
         self.gw.observation.subscribe(after)
     }
 
+    /// Replay and tail changes for one historical project, retaining the shared sequence cursor.
+    pub fn project_observation_subscribe(&self, after: i64, project: String) -> ObservationStream {
+        self.gw.observation.subscribe_scoped(after, Some(project))
+    }
+
     /// 建立实时订阅；存在有效映射时按主体脱敏，映射刷新失败会以 `live_gap` 结束订阅。
     pub async fn observation_subscribe_live(
         &self,
         interaction_id: String,
-    ) -> anyhow::Result<ObservationStream> {
-        self.masked_live_observation(interaction_id).await
+        project: Option<&str>,
+    ) -> anyhow::Result<Option<ObservationStream>> {
+        if !self
+            .gw
+            .observation
+            .in_project(&BundleResourceKind::Interaction, &interaction_id, project)
+            .await?
+        {
+            return Ok(None);
+        }
+        self.masked_live_observation(interaction_id).await.map(Some)
     }
 
     pub fn observation_debug(&self) -> DebugState {
@@ -299,6 +353,26 @@ impl AdminService {
         self.gw.history_maintenance().clear_history().await
     }
 
+    /// Only snapshot an interaction or rejection that was recorded for this project.
+    /// Returns None for a mismatched resource, including global platform operations.
+    pub async fn issue_project_observation_bundle_ticket(
+        &self,
+        request: BundleRequest,
+        project: &str,
+    ) -> anyhow::Result<Option<DownloadTicket>> {
+        if !self
+            .gw
+            .observation
+            .in_project(&request.kind, &request.resource_id, Some(project))
+            .await?
+        {
+            return Ok(None);
+        }
+        self.issue_observation_bundle_ticket(request)
+            .await
+            .map(Some)
+    }
+
     pub async fn issue_observation_bundle_ticket(
         &self,
         request: BundleRequest,
@@ -341,6 +415,13 @@ impl AdminService {
         let now = Utc::now();
         let (start, end) = amortization_window(window);
         let subscription = sum_subscription_costs(&plans, start, end, now);
+        stats.billing = display_money(
+            Some(stats.money.billing_custom_nanos),
+            Some(stats.money.billing_usd_unconverted_nanos),
+            stats.money.billing_charged_count,
+            stats.money.billing_unknown_count,
+            currency.as_deref(),
+        );
         stats.actual_cost = actual_money(stats.money, subscription, currency.as_deref());
         stats.subscription = plans
             .values()
@@ -902,16 +983,18 @@ impl AdminService {
         Ok(rows)
     }
 
+    /// Return per-key usage for the window, optionally restricted to a single project snapshot.
     pub async fn get_stats_by_api_key(
         &self,
         window: StatsWindow,
+        project_id: Option<&str>,
     ) -> anyhow::Result<Vec<ApiKeyStats>> {
         window.validate()?;
         let mut rows = self
             .gw
             .storage
             .usage_stats()
-            .stats_by_api_key(window)
+            .stats_by_api_key(window, project_id)
             .await?;
         let currency = self.gw.custom_currency_snapshot();
         for row in &mut rows {

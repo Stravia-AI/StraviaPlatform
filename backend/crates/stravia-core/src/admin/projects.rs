@@ -1,5 +1,22 @@
 use super::*;
 
+/// Allowlisted client capabilities and user billing only. Never serialize a RouteConfig here.
+#[derive(Serialize)]
+pub struct ProjectModel {
+    pub(super) id: crate::db::identity::RouteKey,
+    pub(super) model_id: crate::db::identity::RouteId,
+    pub(super) display_name: Option<String>,
+    pub(super) purpose: RoutePurpose,
+    pub(super) is_enabled: bool,
+    pub(super) billing: Option<crate::pricing::BillingConfig>,
+    pub(super) modalities: Option<crate::provider_models::ModelModalities>,
+    pub(super) context_window: Option<u64>,
+    pub(super) supports_image_input: bool,
+    pub(super) supports_remote_compaction: bool,
+    pub(super) default_thinking_level: Option<String>,
+    pub(super) supported_thinking_levels: Vec<stravia_runtime_contract::thinking::ThinkingLevel>,
+}
+
 impl AdminService {
     // ── Projects ──
 

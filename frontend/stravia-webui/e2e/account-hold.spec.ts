@@ -209,7 +209,7 @@ test('verification actions are tucked inside collapsible rows and fetch a fresh 
   )
   await page.context().grantPermissions(['clipboard-read', 'clipboard-write'])
 
-  const allowancesUrl = new URL('/allowances', baseURL).href
+  const allowancesUrl = new URL('/admin/providers/allowances', baseURL).href
   let popupCount = 0
   page.on('popup', () => (popupCount += 1))
   await page.goto(allowancesUrl)
@@ -281,7 +281,7 @@ test('missing or unsafe probe links never reuse a stored or previously refreshed
     ],
   )
 
-  const allowancesUrl = new URL('/allowances', baseURL).href
+  const allowancesUrl = new URL('/admin/providers/allowances', baseURL).href
   await page.goto(allowancesUrl)
   const row = page.getByTestId(`allowance-provider-${providerId}`)
   await row.getByTestId('provider-account-hold-badge').click()
@@ -314,7 +314,7 @@ for (const status of ['resumed', 'not_held'] as const) {
       [{ status }],
     )
 
-    const allowancesUrl = new URL('/allowances', baseURL).href
+    const allowancesUrl = new URL('/admin/providers/allowances', baseURL).href
     await page.goto(allowancesUrl)
     const row = page.getByTestId(`allowance-provider-${providerId}`)
     const badge = row.getByTestId('provider-account-hold-badge')

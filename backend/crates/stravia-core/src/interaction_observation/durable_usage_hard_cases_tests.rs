@@ -231,7 +231,7 @@ async fn cross_quarter_and_weighted_metrics(
         Some(7000.0)
     );
     assert_eq!(
-        stats.stats_by_api_key(all).await?[0].total_output_tokens,
+        stats.stats_by_api_key(all, None).await?[0].total_output_tokens,
         Some(60)
     );
     Ok(())
@@ -294,7 +294,7 @@ async fn retention_and_failed_clear(
         Some(7000.0)
     );
     assert_eq!(
-        stats.stats_by_api_key(selected).await?[0].total_output_tokens,
+        stats.stats_by_api_key(selected, None).await?[0].total_output_tokens,
         Some(60)
     );
     assert_eq!(
@@ -965,6 +965,53 @@ async fn malformed_block_id_fails_the_write(
     Ok(())
 }
 
+async fn project_key_history(
+    db: &Database,
+    stats: &dyn UsageStatsStore,
+    observation: &ObservationStore,
+) -> anyhow::Result<()> {
+    // Same key and route in a single time bucket; neither current ownership nor the
+    // marginal key/model totals can distinguish these interleaved observations.
+    for (id, project, output) in [
+        ("alpha-one", "alpha", 19),
+        ("beta-one", "beta", 17),
+        ("alpha-two", "alpha", 9),
+    ] {
+        db.execute(format!("INSERT INTO interaction_observations (id,principal,api_key_id,api_key_name,root_id,root_run_id,first_route_id,status,started_at,last_active_at,project_id) VALUES ('{id}','owner','key','Test key','{id}','{id}','route','completed',1800000,1800010,'{project}');
+INSERT INTO inference_run_observations (id,interaction_id,ingress_protocol,route_id,status,debug_enabled,started_at,last_active_at,finished_at,last_event_sequence) VALUES ('{id}','{id}','responses','route','completed',false,1800000,1800010,1800010,0);
+INSERT INTO model_turn_observations (id,run_id,interaction_id,route_id,model_display_name,api_key_id,api_key_name,status,started_at,finished_at,last_event_sequence,project_id) VALUES ('{id}','{id}','{id}','route','Test model','key','Test key','completed',1800000,1800010,0,'{project}');
+INSERT INTO target_attempt_observations (id,model_turn_id,run_id,interaction_id,target_id,provider_id,provider_name,upstream_model,protocol,status,started_at,finished_at,duration_ms,input_tokens,output_tokens,cache_read_tokens,usage_recorded,last_event_sequence,project_id,billing_state,billing_usd_nanos) VALUES ('{id}','{id}','{id}','{id}','target','provider','Provider','upstream','responses','completed',1800000,1800010,10,12,{output},5,true,0,'{project}','charged',{output} * 1000);")).await?;
+    }
+    let selected = window(START, START + QUARTER);
+    for clear in [false, true] {
+        if clear {
+            observation.purge_clear_rows().await?;
+        }
+        for (project, requests, output) in [("alpha", 2, 28), ("beta", 1, 17)] {
+            let keys = stats.stats_by_api_key(selected, Some(project)).await?;
+            assert_eq!(keys.len(), 1);
+            assert_eq!(keys[0].request_count, requests);
+            assert_eq!(keys[0].total_output_tokens, Some(output));
+            assert_eq!(keys[0].money.billing_usd_unconverted_nanos, output * 1000);
+            let filter = StatsFilter::Projects(vec![project.to_owned()]);
+            let overview = stats.stats_overview(selected, filter.clone()).await?;
+            assert_eq!(overview.total_requests, requests);
+            assert_eq!(overview.money.billing_usd_unconverted_nanos, output * 1000);
+            let models = stats.stats_by_model(selected, filter).await?;
+            assert_eq!(models.len(), 1);
+            assert_eq!(models[0].request_count, requests);
+            assert_eq!(models[0].total_output_tokens, Some(output));
+        }
+        assert!(
+            stats
+                .stats_by_api_key(selected, Some("empty"))
+                .await?
+                .is_empty()
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn sqlite_durable_usage_hard_cases() -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
@@ -980,7 +1027,8 @@ async fn sqlite_durable_usage_hard_cases() -> anyhow::Result<()> {
             .await?;
         ordered_batch_usage_and_billing(&db, storage.usage_stats(), &observation).await?;
         admission_follow_ups_commit_with_the_admission(&db, &observation).await?;
-        malformed_block_id_fails_the_write(&db, &observation).await
+        malformed_block_id_fails_the_write(&db, &observation).await?;
+        project_key_history(&db, storage.usage_stats(), &observation).await
     }
     .await;
     pool.close().await;
@@ -1034,7 +1082,8 @@ async fn postgres_durable_usage_hard_cases() -> anyhow::Result<()> {
             .await?;
             ordered_batch_usage_and_billing(&db, storage.usage_stats(), &observation).await?;
             admission_follow_ups_commit_with_the_admission(&db, &observation).await?;
-            malformed_block_id_fails_the_write(&db, &observation).await
+            malformed_block_id_fails_the_write(&db, &observation).await?;
+            project_key_history(&db, storage.usage_stats(), &observation).await
         }
         .await;
         pool.close().await;

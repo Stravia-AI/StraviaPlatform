@@ -1,11 +1,10 @@
-import type { ApiKey, Provider, Route, ThinkingLevel } from '#lib/types.js'
+import type { ApiKey, Route, ThinkingLevel } from '#lib/types.js'
 import type { ThinkingActivity } from '#lib/observation-activities.js'
 
 export type ConsoleThinkingSelection = 'default' | ThinkingLevel
 export type ConsoleApiKey = Omit<ApiKey, 'key'>
-export type ConsoleReadOnlyReason = 'deleted' | 'disabled' | 'expired'
-export type ConsoleChatBlocker =
-  'no-services' | 'disabled-services' | 'no-models' | 'disabled-models' | 'no-keys' | 'unavailable-keys'
+export type ConsoleReadOnlyReason = 'deleted' | 'disabled' | 'expired' | 'legacy'
+export type ConsoleChatBlocker = 'no-models' | 'disabled-models' | 'no-keys' | 'unavailable-keys'
 
 export interface ConsoleChatError {
   message: string
@@ -60,6 +59,8 @@ export interface ConsoleAssistantMessage {
 export type ConsoleMessage = ConsoleUserMessage | ConsoleAssistantMessage
 
 export interface ConsoleConversation {
+  /** Immutable at creation. Missing in pre-workspace histories; never infer it from the key. */
+  readonly projectId?: string
   id: string
   title: string
   titleSource?: 'fallback' | 'generated' | 'manual'
@@ -78,15 +79,29 @@ export interface ConsoleChatPreferences {
 }
 
 export interface ConversationStore {
-  load(): Promise<{ conversations: ConsoleConversation[]; preferences: ConsoleChatPreferences }>
+  /** Null reads only unassigned local history. */
+  load(projectId: string | null): Promise<{ conversations: ConsoleConversation[]; preferences: ConsoleChatPreferences }>
   saveConversation(conversation: ConsoleConversation): Promise<void>
-  savePreferences(preferences: ConsoleChatPreferences): Promise<void>
+  savePreferences(preferences: ConsoleChatPreferences, projectId: string): Promise<void>
   deleteConversation(id: string): Promise<void>
-  clearConversations(): Promise<void>
+  clearConversations(ids: readonly string[]): Promise<void>
 }
 
+/** Only fields exposed by the project model directory are used for chat. */
+export type ConsoleModel = Pick<
+  Route,
+  | 'id'
+  | 'purpose'
+  | 'model_id'
+  | 'display_name'
+  | 'is_enabled'
+  | 'supports_image_input'
+  | 'supported_thinking_levels'
+  | 'default_thinking_level'
+>
+
 export interface ConsoleAdminCatalog {
-  read(): Promise<{ apiKeys: ConsoleApiKey[]; models: Route[]; providers: Pick<Provider, 'id' | 'is_enabled'>[] }>
+  read(): Promise<{ apiKeys: ConsoleApiKey[]; models: ConsoleModel[] }>
   revealKey(id: string): Promise<string>
 }
 
@@ -192,7 +207,7 @@ export interface ConsoleChatSnapshot {
   historyHasImages: boolean
   modelSupportsImages: boolean
   keyCandidates: ConsoleApiKey[]
-  modelCandidates: Route[]
+  modelCandidates: ConsoleModel[]
   selectedKeyId: string | null
   selectedModelId: string | null
   thinkingSelection: ConsoleThinkingSelection
@@ -204,6 +219,8 @@ export interface ConsoleChatSnapshot {
 }
 
 export interface ConsoleChatControllerOptions {
+  /** Fixed for the controller's lifetime, including background generations. Null is the read-only archive. */
+  projectId: string | null
   store: ConversationStore
   transport: ResponsesTransport
   catalog: ConsoleAdminCatalog

@@ -666,7 +666,7 @@ async fn main() -> anyhow::Result<()> {
         .await?;
     let zero_model_key = admin
         .create_api_key(CreateApiKey {
-            name: format!("{backend}-zero-model-key"),
+            name: api_key.name.clone(),
             project_id: Some(zero_model_project.id.clone()),
             transparent_injection_enabled: false,
             ..Default::default()
@@ -731,6 +731,28 @@ async fn main() -> anyhow::Result<()> {
         auth.model_access_allowed(&api_key.id, &route.id).await?,
         "restored restricted project still grants its bound route"
     );
+    for (scope, expected) in [
+        (&project.id, &api_key.id),
+        (&zero_model_project.id, &zero_model_key.id),
+    ] {
+        for offset in [0, 1] {
+            let (items, total) = admin
+                .query_api_keys(Some(scope), Some("E2E-key"), Some(1), offset)
+                .await?;
+            ensure!(
+                total == 1,
+                "count matching keys within project before pagination"
+            );
+            if offset == 0 {
+                ensure!(
+                    items.len() == 1 && &items[0].id == expected,
+                    "page belongs to project"
+                );
+            } else {
+                ensure!(items.is_empty(), "page past last project key");
+            }
+        }
+    }
     admin.delete_api_key(&zero_model_key.id).await?;
     admin.delete_project(&zero_model_project.id).await?;
 

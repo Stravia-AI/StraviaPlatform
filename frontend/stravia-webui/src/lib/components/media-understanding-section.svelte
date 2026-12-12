@@ -148,7 +148,7 @@ function selectThinkingLevel(value?: string): void {
       title={labels.modelTitle()}
       hint={m.media_understanding_model_role_help()}
       description={labels.addModel()}>
-      <Button variant="outline" size="sm" href={resolve('models')}>{m.connect_add_a_model()}</Button>
+      <Button variant="outline" size="sm" href={resolve('admin/models')}>{m.connect_add_a_model()}</Button>
     </SettingRow>
   {:else}
     <SettingRow

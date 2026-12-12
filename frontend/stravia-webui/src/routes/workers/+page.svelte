@@ -171,12 +171,12 @@ const visibleWorkers = $derived(
   normalizedQuery ? workers.filter((worker) => rowSearchText(worker).includes(normalizedQuery)) : workers,
 )
 
-// Support deep-linking from macOS mixed-use guidance (`/workers?create=remote`).
+// Support deep-linking from macOS mixed-use guidance (`/admin/workers?create=remote`).
 $effect(() => {
   if (page.url.searchParams.get('create') !== 'remote') return
   createQuotaWarningCleared = false
   createOpen = true
-  void goto(resolve('/workers'), { replace: true, reset: false })
+  void goto(resolve('admin/workers'), { replace: true, reset: false })
 })
 
 // Live SSE subscription for Platform worker state & telemetry.
@@ -296,7 +296,7 @@ function openCreateDialog(): void {
 
 function handleRowClick({ event, original }: DataTableRowPointerEvent<WorkerSummaryView>): void {
   if (event.target instanceof Element && event.target.closest('a, button, [role="button"]')) return
-  void goto(resolve('/workers/[id]', { id: original.id }))
+  void goto(resolve(`admin/workers/${encodeURIComponent(original.id)}`))
 }
 
 function resolveOnlineWorkerMode(workerId: string): WorkerDeploymentMode | undefined {
@@ -625,7 +625,7 @@ async function executeDelete(worker: WorkerSummaryView, fromConflictRetry = fals
     </DropdownMenu.Trigger>
     <DropdownMenu.Content class="w-52" align="end">
       <DropdownMenu.Group>
-        <DropdownMenu.Item onSelect={() => void goto(resolve('/workers/[id]', { id: worker.id }))}>
+        <DropdownMenu.Item onSelect={() => void goto(resolve(`admin/workers/${encodeURIComponent(worker.id)}`))}>
           {m.workers_open_details()}
         </DropdownMenu.Item>
         {#if isDesktopSidecarRow}
@@ -709,7 +709,7 @@ async function executeDelete(worker: WorkerSummaryView, fromConflictRetry = fals
   {:else}
     <a
       class="font-technical tabular-nums hover:underline"
-      href={resolve(`workers/${encodeURIComponent(worker.id)}?view=models`)}>
+      href={resolve(`admin/workers/${encodeURIComponent(worker.id)}?view=models`)}>
       {worker.installed_model_count}
     </a>
   {/if}
@@ -722,7 +722,7 @@ async function executeDelete(worker: WorkerSummaryView, fromConflictRetry = fals
   {:else}
     <a
       class="font-technical tabular-nums hover:underline"
-      href={resolve(`workers/${encodeURIComponent(worker.id)}?view=routes`)}>
+      href={resolve(`admin/workers/${encodeURIComponent(worker.id)}?view=routes`)}>
       {worker.route_count}
     </a>
   {/if}
@@ -839,7 +839,9 @@ async function executeDelete(worker: WorkerSummaryView, fromConflictRetry = fals
           <div class="route-mobile-row">
             <div class="min-w-0">
               <div class="flex flex-wrap items-center gap-2">
-                <a class="truncate font-medium hover:underline" href={resolve('/workers/[id]', { id: worker.id })}>
+                <a
+                  class="truncate font-medium hover:underline"
+                  href={resolve(`admin/workers/${encodeURIComponent(worker.id)}`)}>
                   {workerDisplayName(worker)}
                 </a>
                 <Badge variant="outline" class="text-[11px] font-normal">
@@ -867,7 +869,7 @@ async function executeDelete(worker: WorkerSummaryView, fromConflictRetry = fals
               </dl>
             </div>
             <div class="flex items-start gap-1">
-              <Button variant="ghost" size="sm" href={resolve('/workers/[id]', { id: worker.id })}>
+              <Button variant="ghost" size="sm" href={resolve(`admin/workers/${encodeURIComponent(worker.id)}`)}>
                 {m.workers_open_short()}
               </Button>
               {@render workerActions(worker)}

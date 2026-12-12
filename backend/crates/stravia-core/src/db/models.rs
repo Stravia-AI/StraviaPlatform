@@ -703,7 +703,7 @@ pub struct ApiKey {
     pub updated_at: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct ApiKeyWithBindings {
     pub id: String,
     #[serde(rename = "key")]
@@ -718,6 +718,7 @@ pub struct ApiKeyWithBindings {
     pub spend_limit_nanos: Option<i64>,
     /// Raw cumulative spend; HTTP adapters format it into the display currency.
     #[serde(skip)]
+    #[sqlx(flatten)]
     pub spend: crate::storage::traits::ApiKeySpend,
     pub is_enabled: bool,
     #[serde(default)]
@@ -1615,6 +1616,10 @@ pub struct StatsOverview {
     #[sqlx(flatten)]
     #[serde(skip)]
     pub money: UsageMoneyTotals,
+    /// 所选范围内的内部计费，独立于供应商成本。
+    #[sqlx(skip)]
+    #[serde(default)]
+    pub billing: DisplayMoney,
     /// 实际成本：按量尝试成本 + 订阅摊销（含已删除 Provider）。
     #[sqlx(skip)]
     pub actual_cost: DisplayMoney,

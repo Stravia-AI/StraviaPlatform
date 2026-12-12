@@ -805,7 +805,7 @@ pub trait SettingsStore: Send + Sync {
 }
 
 /// Durable cumulative spend for one API Key. A missing row is zero.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, sqlx::FromRow)]
 pub struct ApiKeySpend {
     pub spent_custom_nanos: i64,
     pub spent_usd_unconverted_nanos: i64,
@@ -961,12 +961,29 @@ pub trait ProjectStore: Send + Sync {
 
 #[async_trait]
 pub trait ApiKeyStore: Send + Sync {
-    async fn list(&self) -> anyhow::Result<Vec<ApiKeyWithBindings>>;
+    /// Return matching keys and their pre-pagination count. An absent limit lists every match.
+    async fn query_keys(
+        &self,
+        project_id: Option<&str>,
+        search: &str,
+        limit: Option<u32>,
+        offset: u32,
+    ) -> anyhow::Result<(Vec<ApiKeyWithBindings>, i64)>;
+    /// List all keys across projects for global consumers.
+    async fn list(&self) -> anyhow::Result<Vec<ApiKeyWithBindings>> {
+        Ok(self.query_keys(None, "", None, 0).await?.0)
+    }
     async fn get(&self, id: &str) -> anyhow::Result<Option<ApiKeyWithBindings>>;
     async fn create(&self, input: CreateApiKey) -> anyhow::Result<ApiKeyWithBindings>;
     async fn update(&self, id: &str, input: UpdateApiKey) -> anyhow::Result<ApiKeyWithBindings>;
     async fn delete(&self, id: &str) -> anyhow::Result<()>;
-    async fn exists_by_name(&self, name: &str, exclude_id: Option<&str>) -> anyhow::Result<bool>;
+    /// Case-insensitive collision in the target project, excluding the edited key.
+    async fn exists_by_name(
+        &self,
+        project_id: &str,
+        name: &str,
+        exclude_id: Option<&str>,
+    ) -> anyhow::Result<bool>;
     async fn exists_by_key(&self, key: &str, exclude_id: Option<&str>) -> anyhow::Result<bool>;
 }
 
@@ -1021,7 +1038,12 @@ pub trait UsageStatsStore: Send + Sync {
     ) -> anyhow::Result<Vec<UpstreamModelBreakdownRow>>;
     async fn stats_by_provider(&self, window: StatsWindow) -> anyhow::Result<Vec<ProviderStats>>;
     async fn stats_by_worker(&self, window: StatsWindow) -> anyhow::Result<Vec<WorkerStats>>;
-    async fn stats_by_api_key(&self, window: StatsWindow) -> anyhow::Result<Vec<ApiKeyStats>>;
+    /// Group key usage by immutable key ID after restricting to the request-time project, if provided.
+    async fn stats_by_api_key(
+        &self,
+        window: StatsWindow,
+        project_id: Option<&str>,
+    ) -> anyhow::Result<Vec<ApiKeyStats>>;
     async fn stats_by_project(&self, window: StatsWindow) -> anyhow::Result<Vec<ProjectStats>>;
 }
 

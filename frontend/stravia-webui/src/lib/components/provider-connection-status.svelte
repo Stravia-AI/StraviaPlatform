@@ -141,7 +141,7 @@ const items = $derived.by<StatusItem[]>(() => {
     {#if provider.oauth_last_error || provider.credential_status === 'invalid' || syncStateQuery.data?.last_check?.error}
       <div class="mt-3">
         <a
-          href={resolve(`/logs?tab=platform-errors&subject_id=${encodeURIComponent(provider.id)}`)}
+          href={resolve(`admin/logs?tab=platform-errors&subject_id=${encodeURIComponent(provider.id)}`)}
           class="text-xs text-primary underline underline-offset-2">
           {m.observation_platform_errors()}
         </a>

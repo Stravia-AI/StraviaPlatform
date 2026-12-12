@@ -209,7 +209,7 @@ export function reusePageBounds(
 
 /** 命中记录进入请求记录的路径；组件再交给 SvelteKit 的 `resolve` 处理部署前缀。 */
 export function requestLogPath(interactionId: string): string {
-  return `/logs?interaction=${encodeURIComponent(interactionId)}&${HIT_HIGHLIGHT_QUERY}=${HIT_HIGHLIGHT_VALUE}`
+  return `/admin/logs?interaction=${encodeURIComponent(interactionId)}&${HIT_HIGHLIGHT_QUERY}=${HIT_HIGHLIGHT_VALUE}`
 }
 
 /** 侧栏请求失败时区分「记录已不存在」「没有查看明文的权限」与「暂时取不到」，分别给出恢复动作。 */

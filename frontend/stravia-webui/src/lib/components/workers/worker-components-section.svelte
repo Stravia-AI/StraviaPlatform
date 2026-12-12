@@ -87,7 +87,7 @@ const components = $derived(componentsView?.components ?? [])
 const showMacOsMixedUseGuidance = $derived(
   isMacOsManagedSidecar(worker) && (hasBrowserCapability ?? hasBrowserCapabilitySignal({ components })),
 )
-const addRemoteWorkerHref = `${resolve('/workers')}?create=remote`
+const addRemoteWorkerHref = `${resolve('admin/workers')}?create=remote`
 
 // Per-component UI state (variant selection, preflight report, pending flags)
 let selectedVariants = $state<Record<string, string>>({})

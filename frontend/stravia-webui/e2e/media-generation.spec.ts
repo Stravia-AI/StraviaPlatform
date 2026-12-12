@@ -167,7 +167,11 @@ test('enabling an eligible model refreshes the cached media validation when retu
   await page.getByRole('button', { name: 'More actions for Restored image model', exact: true }).click()
   await page.getByRole('menuitem', { name: 'Enable model', exact: true }).click()
   await expect(page.getByRole('row').filter({ hasText: 'Restored image model' })).toContainText('Enabled')
-  await page.getByRole('navigation', { name: 'Primary navigation' }).locator('a[href="/media-generation"]').click()
+  await page
+    .getByRole('navigation', { name: 'Primary navigation' })
+    .getByRole('link', { name: 'Capability defaults' })
+    .click()
+  await page.locator("main a[href='/admin/media-generation']").click()
   await expect(image.getByText('restored-image-route', { exact: true })).toBeVisible()
   await expect(imageSwitch).toBeEnabled()
   await expect(imageSwitch).toHaveAccessibleDescription('')
@@ -246,8 +250,8 @@ test('empty media generation configuration stays usable in Chinese dark mode at 
   await expect(speechSwitch).toHaveAccessibleDescription(/启用语音合成前，请先添加符合条件的语音模型/)
   const addModelLinks = page.getByRole('link', { name: '添加模型' })
   await expect(addModelLinks).toHaveCount(2)
-  await expect(addModelLinks.nth(0)).toHaveAttribute('href', '/models/new')
-  await expect(addModelLinks.nth(1)).toHaveAttribute('href', '/models/new')
+  await expect(addModelLinks.nth(0)).toHaveAttribute('href', '/admin/models/new')
+  await expect(addModelLinks.nth(1)).toHaveAttribute('href', '/admin/models/new')
   await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
 })
 

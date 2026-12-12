@@ -123,6 +123,8 @@
 - [ADR-0059](0059-connect-client-apply-upserts-provider-not-model.md)：Connect Client Apply 更新 Provider 而非逻辑 Model。
 - [0073-cutover-to-single-baseline-schema.md](0073-cutover-to-single-baseline-schema.md)：每种数据库仅维护一个建库基线。
 - [ADR-0079](0079-keep-console-chat-history-in-the-admin-client.md)：对话历史留在管理客户端本地。
+- [ADR-0114（项目）](0114-introduce-project-capability-and-quota-container.md)：以项目承载模型范围、能力覆写和总配额。
+- [ADR-0115](0115-project-first-management-workspaces.md)：以项目为管理面的主要工作范围，分离全局管理。
 
 ## 执行节点（StraviaWorker）
 

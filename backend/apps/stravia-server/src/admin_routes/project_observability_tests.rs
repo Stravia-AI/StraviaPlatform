@@ -313,6 +313,29 @@ async fn project_observability_and_stats_preserve_historical_attribution_after_k
     assert_eq!(beta_row["total_input_tokens"], json!(300));
     assert_eq!(beta_row["total_output_tokens"], json!(150));
 
+    for (project, input, billed) in [
+        (&proj_a_id, 100, "0.0000025"),
+        (&proj_b_id, 300, "0.0000075"),
+    ] {
+        let (status, keys) = send_json(
+            &app,
+            &token,
+            Method::GET,
+            &format!(
+                "/api/v1/stats/api-keys?start_at={start_ms}&end_at={end_ms}&project_id={project}"
+            ),
+            None,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        let rows = keys["data"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["api_key_id"], key.id);
+        assert_eq!(rows[0]["request_count"], 1);
+        assert_eq!(rows[0]["total_input_tokens"], input);
+        assert_eq!(rows[0]["billing"]["amount"], billed);
+    }
+
     // 2. GET /api/v1/stats/overview?project_id=... and ?project_ids=...
     let (status, overview_a) = send_json(
         &app,
@@ -327,6 +350,7 @@ async fn project_observability_and_stats_preserve_historical_attribution_after_k
     assert_eq!(status, StatusCode::OK);
     assert_eq!(overview_a["data"]["total_requests"], json!(1));
     assert_eq!(overview_a["data"]["total_input_tokens"], json!(100));
+    assert_eq!(overview_a["data"]["billing"]["amount"], "0.0000025");
 
     let (status, overview_b) = send_json(
         &app,

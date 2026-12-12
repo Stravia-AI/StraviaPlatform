@@ -316,7 +316,7 @@ function formatPhysicalMetrics(item: WorkerTaskItem): string[] {
               <Button
                 variant="ghost"
                 size="xs"
-                href={resolve(`logs?interaction=${encodeURIComponent(item.interaction_id)}`)}>
+                href={resolve(`admin/logs?interaction=${encodeURIComponent(item.interaction_id)}`)}>
                 {m.workers_tasks_open_log()}
                 <ArrowUpRightIcon data-icon="inline-end" />
               </Button>

@@ -354,7 +354,7 @@ function saveProvider(): void {
                   {m.provider_editor_clear_search()}
                 </Button>
               {:else}
-                <Button href="/vendor-plugins" variant="outline" size="sm">
+                <Button href="/admin/vendor-plugins" variant="outline" size="sm">
                   {m.provider_config_manage_plugins()}
                 </Button>
               {/if}

@@ -525,7 +525,7 @@ const activeSelectedCount = $derived(source === 'worker' ? selectedWorkerModelKe
             <Empty.Description>{m.model_editor_no_workers_hint()}</Empty.Description>
           </Empty.Header>
           <Empty.Content>
-            <Button href="/workers" variant="outline" size="sm" onclick={onClose}>
+            <Button href="/admin/workers" variant="outline" size="sm" onclick={onClose}>
               {m.model_editor_manage_workers()}
             </Button>
           </Empty.Content>

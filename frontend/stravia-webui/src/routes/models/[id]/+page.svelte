@@ -34,13 +34,15 @@ const model = $derived(routeQuery.data)
       message={localizeBackendErrorMessage(providersQuery.error ?? routeQuery.error)}
       retry={() => Promise.all([providersQuery.refetch(), routeQuery.refetch()])}
       retrying={providersQuery.isFetching || routeQuery.isFetching} />
-    <Button href="/models" variant="outline">{m.models_back_models()}</Button>
+    <Button href="/admin/models" variant="outline">{m.models_back_models()}</Button>
   </div>
 {:else if !model}
   <div class="route-page">
     <PageHeader title={m.models_model_not_found()} />
-    <Button href="/models" variant="outline">{m.models_back_models()}</Button>
+    <Button href="/admin/models" variant="outline">{m.models_back_models()}</Button>
   </div>
 {:else}
-  <ModelEditor {model} providers={providersQuery.data ?? []} />
+  {#key model.id}
+    <ModelEditor {model} providers={providersQuery.data ?? []} />
+  {/key}
 {/if}

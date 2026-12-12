@@ -304,7 +304,7 @@ macro_rules! backend {
                 scope_id: i64,
                 ids: &[i64],
             ) -> anyhow::Result<Vec<Body>> {
-                read_filtered(connection, Some(scope_id), ids, false).await
+                read_filtered(connection, Some(scope_id), ids, None).await
             }
 
             /// Read only rows with a visible observation reference in the same SQL
@@ -313,8 +313,9 @@ macro_rules! backend {
             pub(crate) async fn read_observation_visible(
                 connection: &mut $conn,
                 ids: &[i64],
+                project_id: Option<&str>,
             ) -> anyhow::Result<Vec<Body>> {
-                read_filtered(connection, None, ids, true).await
+                read_filtered(connection, None, ids, project_id).await
             }
 
             /// 内容的原始字节数（`id → raw_len`）；只读元数据列，不读取也不解码正文。
@@ -343,14 +344,14 @@ macro_rules! backend {
                 connection: &mut $conn,
                 scope_id: Option<i64>,
                 ids: &[i64],
-                observation_visible: bool,
+                project_id: Option<&str>,
             ) -> anyhow::Result<Vec<Body>> {
                 let mut unique: Vec<i64> = ids.to_vec();
                 unique.sort_unstable();
                 unique.dedup();
                 let mut bodies = Vec::with_capacity(unique.len());
                 for chunk in unique.chunks(READ_BATCH) {
-                    for row in read_encoded_filtered(connection, scope_id, chunk, observation_visible).await? {
+                    for row in read_encoded_filtered(connection, scope_id, chunk, project_id).await? {
                         bodies.push(super::super::decode_body(row)?);
                     }
                 }
@@ -368,14 +369,14 @@ macro_rules! backend {
                 if ids.is_empty() {
                     return Ok(Vec::new());
                 }
-                read_encoded_filtered(connection, Some(scope_id), ids, false).await
+                read_encoded_filtered(connection, Some(scope_id), ids, None).await
             }
 
             async fn read_encoded_filtered(
                 connection: &mut $conn,
                 scope_id: Option<i64>,
                 ids: &[i64],
-                observation_visible: bool,
+                project_id: Option<&str>,
             ) -> anyhow::Result<Vec<super::super::EncodedBody>> {
                 let mut query = sqlx::QueryBuilder::<$db>::new(
                     "SELECT id, digest, CAST(format AS BIGINT), raw_len, body FROM contents WHERE id IN (",
@@ -387,8 +388,12 @@ macro_rules! backend {
                 list.push_unseparated(")");
                 if let Some(scope_id) = scope_id {
                     query.push(" AND scope_id = ").push_bind(scope_id);
-                }
-                if observation_visible {
+                } else if let Some(project) = project_id {
+                    query.push(" AND (EXISTS(SELECT 1 FROM observation_event_contents ec JOIN observation_events e ON e.sequence=ec.sequence JOIN interaction_observations i ON i.id=e.interaction_id WHERE ec.content_id=contents.id AND i.project_id=")
+                        .push_bind(project)
+                        .push(") OR EXISTS(SELECT 1 FROM observation_tool_results tr JOIN observation_events e ON e.sequence=tr.sequence JOIN interaction_observations i ON i.id=e.interaction_id WHERE tr.content_id=contents.id AND i.project_id=")
+                        .push_bind(project).push("))");
+                } else {
                     query.push(" AND (EXISTS(SELECT 1 FROM observation_event_contents ec JOIN observation_events e ON e.sequence=ec.sequence WHERE ec.content_id=contents.id AND e.interaction_id IS NOT NULL) OR EXISTS(SELECT 1 FROM observation_tool_results tr JOIN observation_events e ON e.sequence=tr.sequence WHERE tr.content_id=contents.id AND e.interaction_id IS NOT NULL))");
                 }
                 query.push(" ORDER BY id");

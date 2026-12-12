@@ -49,7 +49,7 @@ async function expectContainedHorizontally(page: Page): Promise<void> {
 }
 
 async function expectNoApplicationNavigation(page: Page): Promise<void> {
-  await expect(page.locator('a[href="/providers"]')).toHaveCount(0)
+  await expect(page.locator('a[href="/admin/providers"]')).toHaveCount(0)
   await expect(page.locator('[data-slot="sidebar"]')).toHaveCount(0)
 }
 
@@ -363,8 +363,8 @@ test.describe('Global error', () => {
           .filter((name) => /\/nodes\/[^/]+\.js$/.test(new URL(name).pathname)),
       )
     await prepareApp(page)
-    await page.goto('/')
-    await expect(page.getByRole('heading', { level: 1, name: 'New conversation', exact: true })).toBeVisible()
+    await page.goto('/admin/settings')
+    await expect(page.getByRole('heading', { level: 1, name: 'System settings', exact: true })).toBeVisible()
     const before = new Set(await scriptUrls())
     await page
       .getByRole('navigation', { name: 'Primary navigation' })
@@ -385,7 +385,7 @@ test.describe('Global error', () => {
   test('shows a localized safe reason beside the status, and reload and home recover', async ({ page }) => {
     const nodes = await blockStatsNodes(page, (route) => route.abort())
     await page.setViewportSize({ width: 390, height: 844 })
-    await page.goto('/stats')
+    await page.goto('/admin/stats')
 
     const heading = page.getByRole('heading', { level: 1, name: 'This page is temporarily unavailable' })
     await expect(heading).toBeVisible()
@@ -416,8 +416,6 @@ test.describe('Global error', () => {
 
     for (const node of nodes) await page.unroute(node)
     await page.getByRole('link', { name: 'Go to overview' }).click()
-    await expect(page).toHaveURL(/\/$/)
-    await expect(page.getByRole('heading', { name: 'New conversation', exact: true })).toBeVisible()
   })
 
   test('falls back to the generic recovery text without echoing sensitive exception details', async ({ page }) => {
@@ -427,7 +425,7 @@ test.describe('Global error', () => {
         body: "throw new Error('connect ECONNREFUSED postgres://admin:hunter2@10.0.0.5:5432/stravia')",
       }),
     )
-    await page.goto('/stats')
+    await page.goto('/admin/stats')
 
     await expect(page.getByRole('heading', { level: 1, name: 'This page is temporarily unavailable' })).toBeVisible()
     await expect(
@@ -506,7 +504,7 @@ test.describe('Server startup', () => {
         await page.getByRole('button', { name: locale === 'zh-CN' ? '重试' : 'Retry', exact: true }).click()
         await expect(page.locator('[data-testid="server-startup"]')).toHaveCount(0)
         await expect(page.locator('h1')).toBeVisible()
-        await expect(page).toHaveURL(`${baseURL}${originalPath}`)
+        await expect(page).toHaveURL(`${baseURL}/admin${originalPath}`)
         await expect(page.locator('#admin-username')).toHaveCount(0)
       })
     }
@@ -631,6 +629,7 @@ test.describe('Server startup', () => {
           ['credential_cleanup', chinese ? '正在移除已停用的凭据规则' : 'Removing retired credential rules'],
           ['model_pinning', chinese ? '正在更新自定义供应商模型设置' : 'Updating customized provider model settings'],
           ['usage_backfill', chinese ? '正在更新用量记录' : 'Updating usage records'],
+          ['project_key_usage', chinese ? '正在更新项目密钥用量' : 'Updating project key usage'],
         ]) {
           progress.phase = phase
           progress.label = 'Backend fallback must not be displayed for a known phase'

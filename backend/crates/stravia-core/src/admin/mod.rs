@@ -67,6 +67,7 @@ pub use crate::interaction_observation::{
 };
 pub use crate::performance::PerformanceRecordingState;
 pub use money::{ProviderCostPlanInput, provider_cost_plan_value};
+pub use projects::ProjectModel;
 pub use provider_connection::{
     ProviderConfigurationPreview, ProviderConfigurationPreviewInput, ProviderConnectionCheckInput,
     ProviderNetworkPermission,

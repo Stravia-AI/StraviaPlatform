@@ -43,9 +43,19 @@ async function setup(page: Page, keys: ApiKey[]): Promise<void> {
     { id: 'closed', name: 'Closed', is_enabled: false, allow_all_models: true, model_ids: [] },
   ]
   await page.route('**/api/v1/projects', (route) => route.fulfill({ json: { data: projects } }))
+  for (const project of projects) {
+    await page.route('**/api/v1/projects/' + project.id, (route) => route.fulfill({ json: { data: project } }))
+    await page.route('**/api/v1/api-keys?project_id=' + project.id + '**', (route) => {
+      const items = keys.filter((key) => key.project_id === project.id)
+      return route.fulfill({
+        json: {
+          data: new URL(route.request().url()).searchParams.has('limit') ? { items, total: items.length } : items,
+        },
+      })
+    })
+  }
   const searchRoute = { ...model, id: 'search-route', model_id: 'search-only', purpose: 'web_search' } satisfies Route
-  await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: [model, searchRoute] } }))
-  await page.route('**/api/v1/api-keys', (route) => route.fulfill({ json: { data: keys } }))
+  await page.route('**/api/v1/projects/*/models', (route) => route.fulfill({ json: { data: [model, searchRoute] } }))
   await page.route('**/api/v1/connect-clients/preview', (route) =>
     route.fulfill({
       json: { data: { paths: [], preview: '[model_providers.stravia]\nbase_url = "http://localhost/v1"' } },
@@ -56,7 +66,7 @@ async function setup(page: Page, keys: ApiKey[]): Promise<void> {
 test('Connect plans image input from each key’s transparent injection switch', async ({ page }) => {
   await setup(page, [
     key('Media', { transparent_injection_enabled: true }),
-    key('Other', { project_id: 'limited', transparent_injection_enabled: true }),
+    key('Other', { transparent_injection_enabled: true }),
     key('Disabled', { transparent_injection_enabled: false }),
   ])
   const planned: { apiKey: string; transparentImageInputEnabled: boolean }[] = []
@@ -64,7 +74,7 @@ test('Connect plans image input from each key’s transparent injection switch',
     planned.push(route.request().postDataJSON())
     return route.fulfill({ json: { data: { paths: [], preview: 'configuration' } } })
   })
-  await page.goto('/connect')
+  await page.goto('/projects/default/connect')
   for (const [name, expected] of [
     ['Media', true],
     ['Other', true],
@@ -88,10 +98,10 @@ test('Connect selects the sole eligible key, excluding disabled, expired and ina
   await setup(page, [
     key('Disabled', { is_enabled: false }),
     key('Expired', { expires_at: '2000-01-01T00:00:00Z' }),
-    key('Restricted', { project_id: 'search' }),
+    key('Restricted', { project_id: 'limited' }),
     key('Personal'),
   ])
-  await page.goto('/connect')
+  await page.goto('/projects/default/connect')
   await expect(page.locator('#cli-key')).toContainText('Personal')
   await page.locator('#cli-key').click()
   await expect(page.getByRole('option', { name: /Personal/ })).toBeVisible()
@@ -103,8 +113,12 @@ test('Connect selects the sole eligible key, excluding disabled, expired and ina
   await expect(page.getByRole('button', { name: 'Write configuration', exact: true })).toHaveCount(0)
 })
 
-async function openOmp(page: Page): Promise<void> {
-  await page.goto('/connect')
+async function openOmp(page: Page, projectId = 'default'): Promise<void> {
+  await page.goto('/projects/' + projectId + '/connect')
+  await selectOmp(page)
+}
+
+async function selectOmp(page: Page): Promise<void> {
   await page.locator('#cli-tool').click()
   await page.getByRole('option', { name: 'OMP', exact: true }).click()
 }
@@ -187,8 +201,11 @@ test('OMP offers the selected project’s chat models and separate portable file
 })
 
 test('OMP allows either tool alone with no chat access and refuses an empty setup', async ({ page }) => {
-  await setup(page, [key('Tools', { project_id: 'search' }), key('Expired', { expires_at: '2000-01-01T00:00:00Z' })])
-  await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: [] } }))
+  await setup(page, [
+    key('Tools', { project_id: 'search' }),
+    key('Expired', { project_id: 'search', expires_at: '2000-01-01T00:00:00Z' }),
+  ])
+  await page.route('**/api/v1/projects/search/models', (route) => route.fulfill({ json: { data: [] } }))
   await page.route('**/api/v1/connect-clients/omp-options', (route) =>
     route.fulfill({ json: { data: { models: [], imageModels: ompImages, webSearch: 'available' } } }),
   )
@@ -198,7 +215,7 @@ test('OMP allows either tool alone with no chat access and refuses an empty setu
     plans.push(input)
     return route.fulfill({ json: { data: { paths: [], preview: JSON.stringify(input.omp) } } })
   })
-  await openOmp(page)
+  await openOmp(page, 'search')
   const empty = page.getByText('Connect at least one tool', { exact: true })
   await expect(empty).toBeVisible()
   await expect(page.getByLabel('Preferred compaction model', { exact: true })).toBeDisabled()
@@ -254,7 +271,12 @@ test('OMP clears selections across projects and ignores late discovery even with
   await slow.promise
   await expect(page.getByText('Loading chat models and tools…')).toBeVisible()
   await expect(page.locator('pre')).toHaveCount(0)
-  await choose('Last')
+  await page.getByRole('button', { name: 'Switch project: Default' }).click()
+  await page.getByRole('searchbox', { name: 'Search projects' }).fill('Inference only')
+  await page.getByRole('link', { name: 'Inference only', exact: true }).click()
+  await expect(page).toHaveURL('/projects/limited/connect')
+  await expect(page.locator('#cli-key')).toContainText('Last')
+  await selectOmp(page)
   await expect(page.locator('pre')).toHaveText('Last{"webSearch":false}')
   const response = page.waitForResponse('**/api/v1/connect-clients/omp-options')
   pending.resolve()
@@ -298,6 +320,17 @@ test('OMP distinguishes discovery failure, missing search binding and disabled s
   await page.getByLabel('首选压缩模型', { exact: true }).click()
   await page.getByRole('option', { name: /Twin.*Chat/ }).click()
   await expect(page.getByText(/远程压缩.*其他候选模型/)).toBeVisible()
+  for (const [label, path] of [
+    ['前往模型', 'models'],
+    ['联网搜索', 'features/web-search'],
+  ]) {
+    await page.getByRole('link', { name: label, exact: true }).click()
+    await expect(page).toHaveURL(`/projects/default/${path}`)
+    await page.getByRole('link', { name: '继续接入', exact: true }).click()
+    await expect(page.locator('#cli-tool')).toContainText('OMP')
+    await expect(page.locator('#cli-key')).toContainText('Chat')
+    await expect(page.getByText(/远程压缩.*其他候选模型/)).toBeVisible()
+  }
 })
 
 test('OMP can update only the installed extension after reopening without chat models or tools', async ({ page }) => {
@@ -318,7 +351,7 @@ test('OMP can update only the installed extension after reopening without chat m
   await installDesktop(page, {
     state: { status: 'ready', stage: 'desktop', progress: null, error: null, warnings: [], previousFailure: false },
   })
-  await openOmp(page)
+  await openOmp(page, 'search')
   await expect(page.getByText('No chat models or tools available')).toBeVisible()
   const upgrade = page.getByRole('switch', { name: 'Update extension only' })
   await upgrade.click()
@@ -349,9 +382,35 @@ test('OMP explains how to recover when no project has an active Key', async ({ p
   await expect(page.getByRole('button', { name: 'Manage API Keys', exact: true })).toBeEnabled()
 })
 
+test('project access copies only the current project key and models for the selected protocol', async ({
+  page,
+  context,
+}) => {
+  await setup(page, [key('Personal'), key('Team', { project_id: 'limited' })])
+  await context.grantPermissions(['clipboard-read', 'clipboard-write'])
+  await page.route('**/api/v1/projects/limited/models', (route) =>
+    route.fulfill({
+      json: { data: [model, { ...model, id: 'other', model_id: 'other-route', display_name: 'Other model' }] },
+    }),
+  )
+  await page.goto('/projects/default/connect')
+  await expect(page.locator('#cli-key')).toContainText('Personal')
+  await page.goto('/projects/limited/connect?tab=code')
+  await page.locator('#code-model').click()
+  await expect(page.getByRole('option', { name: /Other model/ })).toHaveCount(0)
+  await page.getByRole('option', { name: /My model/ }).click()
+  await expect(page.locator('#code-key')).toContainText('Team')
+  await page.getByRole('tab', { name: 'cURL', exact: true }).click()
+  await page.getByRole('button', { name: 'Copy', exact: true }).click()
+  const copied = await page.evaluate(() => navigator.clipboard.readText())
+  expect(copied).toContain('sk-isolated-Team')
+  expect(copied).toContain('upstream-exact')
+  expect(copied).not.toContain('sk-isolated-Personal')
+})
+
 test('Connect keeps an explicit key and client selection after managing credentials', async ({ page }) => {
   await setup(page, [key('Personal'), key('Separate')])
-  await page.goto('/connect')
+  await page.goto('/projects/default/connect')
   await expect(page.getByRole('button', { name: 'Copy configuration', exact: true })).toBeDisabled()
   await page.locator('#cli-key').click()
   await page.getByRole('option', { name: /Separate/ }).click()
@@ -369,10 +428,26 @@ test('Connect keeps an explicit key and client selection after managing credenti
   await expect(page.getByRole('link', { name: 'Continue setup', exact: true })).toHaveCount(0)
 })
 
+test('Connect drops a moved key before resuming the original client', async ({ page }) => {
+  const keys = [key('Moved'), key('Local')]
+  await setup(page, keys)
+  await page.goto('/projects/default/connect')
+  await page.locator('#cli-key').click()
+  await page.getByRole('option', { name: /Moved/ }).click()
+  await page.getByRole('button', { name: 'Manage API Keys', exact: true }).click()
+  await expect(page).toHaveURL(/\/projects\/default\/api-keys$/)
+  keys[0].project_id = 'limited'
+  await page.getByRole('link', { name: 'Continue setup', exact: true }).click()
+  await expect(page.locator('#cli-key')).toContainText('Local')
+  await page.locator('#cli-key').click()
+  await expect(page.getByRole('option', { name: /Local/ })).toBeVisible()
+  await expect(page.getByRole('option', { name: /Moved/ })).toHaveCount(0)
+})
+
 test('Connect exposes recovery without eligible keys and retains code choices on return', async ({ page }) => {
   const keys = [key('Disabled', { is_enabled: false })]
   await setup(page, keys)
-  await page.goto('/connect')
+  await page.goto('/projects/default/connect')
   await expect(page.locator('#cli-key')).toBeDisabled()
   await expect(page.getByText('No eligible API Key')).toBeVisible()
   await page.getByRole('tab', { name: 'Code', exact: true }).click()
@@ -397,7 +472,7 @@ test('Copy failure never reports success and leaves the configuration available'
   await page.addInitScript(() => {
     Object.defineProperty(navigator, 'clipboard', { value: { writeText: () => Promise.reject(new Error('denied')) } })
   })
-  await page.goto('/connect')
+  await page.goto('/projects/default/connect')
   await page.getByRole('button', { name: 'Copy configuration', exact: true }).click()
   await expect(page.getByText('Could not copy to clipboard')).toBeVisible()
   await expect(page.getByText('Copied to clipboard', { exact: true })).toHaveCount(0)
@@ -407,7 +482,7 @@ test('Copy failure never reports success and leaves the configuration available'
 test('Connect config preview fills the available page height', async ({ page }) => {
   await page.setViewportSize({ width: 1568, height: 853 })
   await setup(page, [key('Personal')])
-  await page.goto('/connect')
+  await page.goto('/projects/default/connect')
   const cliPreview = page.getByRole('tabpanel').locator('pre.route-code-plane')
   await expect(cliPreview).toBeVisible()
   // 高窗口必须越过旧的 32rem 上限，短配置也应填满剩余空间。
@@ -448,7 +523,7 @@ test('Connect shrinks the config preview on short windows instead of scrolling t
       },
     }),
   )
-  await page.goto('/connect')
+  await page.goto('/projects/default/connect')
   const preview = page.locator('pre.route-code-plane')
   await expect(preview).toBeVisible()
   const main = page.locator('main')
@@ -460,7 +535,7 @@ test('Connect shrinks the config preview on short windows instead of scrolling t
 
 test('Claude requires all four mappings while other clients do not ask for a default model', async ({ page }) => {
   await setup(page, [key('Personal')])
-  await page.goto('/connect')
+  await page.goto('/projects/default/connect')
   await expect(page.locator('#cli-default-model')).toHaveCount(0)
   await page.locator('#cli-tool').click()
   await page.getByRole('option', { name: 'Claude Code', exact: true }).click()
@@ -478,7 +553,7 @@ test('Wide workspace stacks labels over bounded controls sharing one column, inc
 }) => {
   await page.setViewportSize({ width: 2560, height: 1440 })
   await setup(page, [key('Personal')])
-  await page.goto('/connect')
+  await page.goto('/projects/default/connect')
   await page.locator('#cli-tool').click()
   await page.getByRole('option', { name: 'Claude Code', exact: true }).click()
   const ids = ['cli-tool', 'cli-key', 'cli-default-model', 'cli-haiku-model', 'cli-sonnet-model', 'cli-opus-model']
@@ -505,7 +580,7 @@ test('Long selected values truncate inside the bounded select and keep the chevr
   const longName = 'Production-automation-credential-for-the-nightly-release-and-rollback-pipeline'
   await setup(page, [key(longName)])
   await page.setViewportSize({ width: 2560, height: 1440 })
-  await page.goto('/connect')
+  await page.goto('/projects/default/connect')
   await page.getByRole('tab', { name: 'Code', exact: true }).click()
   await page.locator('#code-model').click()
   await page.getByRole('option', { name: /My model/ }).click()
@@ -525,7 +600,7 @@ test('Narrow control column stacks label above a bounded select and splits only 
 }) => {
   await setup(page, [key('Personal')])
   await page.setViewportSize({ width: 1440, height: 900 })
-  await page.goto('/connect')
+  await page.goto('/projects/default/connect')
   const select = page.locator('#cli-key')
   await expect(select).toBeVisible()
   const label = (await page.locator('label[for="cli-key"]').boundingBox())!
@@ -548,7 +623,7 @@ test('Optional explanations live in help tooltips and no descriptive copy repeat
   page,
 }) => {
   await setup(page, [key('Personal')])
-  await page.goto('/connect')
+  await page.goto('/projects/default/connect')
   await expect(page.locator('pre.route-code-plane')).toBeVisible()
   await page.getByRole('button', { name: 'More about this field' }).first().focus()
   await expect(page.locator('[data-slot="tooltip-content"]')).toBeVisible()
@@ -570,7 +645,7 @@ test('Choosing client and key is local view state and never sends a save request
       writes.push(`${request.method()} ${url.pathname}`)
   })
   await setup(page, [key('Personal'), key('Separate')])
-  await page.goto('/connect')
+  await page.goto('/projects/default/connect')
   await page.locator('#cli-key').click()
   await page.getByRole('option', { name: /Separate/ }).click()
   await page.locator('#cli-tool').click()
@@ -583,7 +658,7 @@ test('Choosing client and key is local view state and never sends a save request
 test('On a phone the preview starts earlier than the old layout and keeps its minimum height', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 })
   await setup(page, [key('Personal')])
-  await page.goto('/connect')
+  await page.goto('/projects/default/connect')
   const preview = page.locator('pre.route-code-plane')
   await expect(preview).toBeVisible()
   const box = await preview.evaluate((el) => {
@@ -598,7 +673,7 @@ test('On a phone the preview starts earlier than the old layout and keeps its mi
 
 test('MCP tab links directly to MCP platform errors view', async ({ page }) => {
   await setup(page, [key('MCP Key')])
-  await page.goto('/connect?tab=mcp')
+  await page.goto('/projects/default/connect?tab=mcp')
   const link = page.getByRole('link', { name: 'Platform errors', exact: true })
   await expect(link).toBeVisible()
   await expect(link).toHaveAttribute('href', /\/logs\?tab=platform-errors&domain=mcp$/)
@@ -609,36 +684,38 @@ test('Codex surfaces web search requirements inline with status-aware actions an
 }) => {
   let webSearchEnabled = false
   await setup(page, [key('NoSearch'), key('WithSearch', { transparent_injection_enabled: true })])
-  await page.route('**/api/v1/web-search/config', (route) =>
+  const inherited = { mode: 'inherit', override: { mode: 'inherit' }, effective: { enabled: false } }
+  await page.route('**/api/v1/projects/default/effective-config', (route) =>
     route.fulfill({
       json: {
         data: {
-          revision: 1,
-          enabled: webSearchEnabled,
-          backend: { kind: 'external', route_id: null },
-          updated_at: '2026-08-20T14:01:40Z',
+          project_id: 'default',
+          web_search: { ...inherited, effective: { enabled: webSearchEnabled } },
+          media_understanding: { image: inherited, audio: inherited },
+          media_generation: { image: inherited, speech: inherited },
+          reversible_redaction: inherited,
         },
       },
     }),
   )
-  await page.goto('/connect')
+  await page.goto('/projects/default/connect')
 
   const notices = page.locator('[data-slot="connect-client-notices"]')
-  // 选择缺少权限的密钥且全局未启用：同时给出「前往联网搜索」和「编辑密钥权限」以及 web_search = "disabled"。
+  // 选择缺少权限的密钥且项目未启用：同时给出「前往联网搜索」和「编辑密钥权限」以及 web_search = "disabled"。
   await page.locator('#cli-key').click()
   await page.getByRole('option', { name: /NoSearch/ }).click()
   await expect(notices.getByText('Web search not ready — chats may return 403')).toBeVisible()
   await expect(notices.getByRole('link', { name: 'Open web search', exact: true })).toHaveAttribute(
     'href',
-    /\/web-search$/,
+    '/projects/default/features/web-search',
   )
   await expect(notices.getByRole('link', { name: 'Edit key permissions', exact: true })).toHaveAttribute(
     'href',
-    /\/api-keys\/NoSearch$/,
+    '/projects/default/api-keys?edit=NoSearch',
   )
   await expect(notices.getByText('web_search = "disabled"')).toBeVisible()
 
-  // 切换到已授权的密钥：仅缺全局开关，不再要求编辑密钥。
+  // 切换到已授权的密钥：仅缺项目开关，不再要求编辑密钥。
   await page.locator('#cli-key').click()
   await page.getByRole('option', { name: /WithSearch/ }).click()
   await expect(notices.getByRole('link', { name: 'Open web search', exact: true })).toBeVisible()
@@ -646,7 +723,7 @@ test('Codex surfaces web search requirements inline with status-aware actions an
 
   // 从「前往联网搜索」跳转并返回「继续接入」，状态刷新为已就绪，并保留选择。
   await notices.getByRole('link', { name: 'Open web search', exact: true }).click()
-  await expect(page).toHaveURL(/\/web-search$/)
+  await expect(page).toHaveURL(/\/projects\/default\/features\/web-search$/)
   webSearchEnabled = true
   await page.getByRole('link', { name: 'Continue setup', exact: true }).click()
   await expect(page).toHaveURL(/\/connect/)
@@ -666,21 +743,12 @@ test('Antigravity surfaces non-loopback HTTP warning and web search notice in th
     await route.fulfill({ response })
   })
   await setup(page, [key('NoSearch'), key('WithSearch', { transparent_injection_enabled: true })])
-  await page.route('**/api/v1/web-search/config', (route) =>
-    route.fulfill({
-      json: {
-        data: {
-          revision: 1,
-          enabled: true,
-          backend: { kind: 'external', route_id: null },
-          updated_at: '2026-08-20T14:01:40Z',
-        },
-      },
-    }),
+  await page.route('**/api/v1/projects/default/effective-config', (route) =>
+    route.fulfill({ json: { data: { web_search: { effective: { enabled: true } } } } }),
   )
 
   // 回环地址（127.0.0.1）：不应出现非本机 HTTPS 告警，只呈现联网搜索状态。
-  await page.goto('/connect')
+  await page.goto('/projects/default/connect')
   await page.locator('#cli-tool').click()
   await page.getByRole('option', { name: 'Antigravity / agy CLI', exact: true }).click()
   const notices = page.locator('[data-slot="connect-client-notices"]')
@@ -688,7 +756,7 @@ test('Antigravity surfaces non-loopback HTTP warning and web search notice in th
   await expect(notices.getByText('web_search = "disabled"')).toHaveCount(0)
 
   // 非回环明文 HTTP：同一槽位同时呈现 HTTPS 告警与联网搜索权限状态。
-  await page.goto(`${nonLoopbackOrigin}/connect`)
+  await page.goto(`${nonLoopbackOrigin}/projects/default/connect`)
   await page.locator('#cli-tool').click()
   await page.getByRole('option', { name: 'Antigravity / agy CLI', exact: true }).click()
   await expect(notices.getByText('HTTPS required for non-local address')).toBeVisible()
@@ -701,7 +769,7 @@ test('Antigravity surfaces non-loopback HTTP warning and web search notice in th
   await expect(notices.getByText('Web search is not ready')).toBeVisible()
   await expect(notices.getByRole('link', { name: 'Edit key permissions', exact: true })).toHaveAttribute(
     'href',
-    /\/api-keys\/NoSearch$/,
+    '/projects/default/api-keys?edit=NoSearch',
   )
 
   // 切换到已授权密钥：变为已就绪状态。
@@ -724,7 +792,7 @@ test('Antigravity surfaces non-loopback HTTP warning and web search notice in th
   ).toBeVisible()
   await expect(notices.getByRole('link', { name: 'Edit key permissions', exact: true })).toHaveAttribute(
     'href',
-    /\/api-keys\/NoSearch$/,
+    '/projects/default/api-keys?edit=NoSearch',
   )
 
   // 切换到其他客户端（OpenCode）：该提示槽位完全隐藏。
@@ -742,9 +810,9 @@ test('Connect Code tab supports OpenAI and Gemini image generation protocols and
     display_name: 'Studio Image',
     purpose: 'image_generation',
   }
-  await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: [model, imageRoute] } }))
+  await page.route('**/api/v1/projects/*/models', (route) => route.fulfill({ json: { data: [model, imageRoute] } }))
 
-  await page.goto('/connect?tab=code')
+  await page.goto('/projects/default/connect?tab=code')
   await page.locator('#code-protocol').click()
   await page.getByRole('option', { name: 'OpenAI Images (Text-to-Image)', exact: true }).click()
 

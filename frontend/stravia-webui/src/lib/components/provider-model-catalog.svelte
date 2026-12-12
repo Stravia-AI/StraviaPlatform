@@ -581,7 +581,7 @@ function modelEditorSearch(modelId: string): string {
 
 function openProviderModel(model: ProviderModelSummary, event: MouseEvent): void {
   if (event.target instanceof Element && event.target.closest('a, button, [role="button"]')) return
-  void goto(resolve(`providers/${encodeURIComponent(providerId)}?${modelEditorSearch(model.id)}`))
+  void goto(resolve(`admin/providers/${encodeURIComponent(providerId)}?${modelEditorSearch(model.id)}`))
 }
 
 function handleProviderModelTableRowClick({ event, original }: DataTableRowPointerEvent<ProviderModelSummary>): void {
@@ -699,7 +699,7 @@ async function updateModelQuery(modelId?: string): Promise<void> {
   else search.delete('model')
   internalNavigation = true
   try {
-    await goto(resolve(`providers/${encodeURIComponent(providerId)}?${search}`), { replace: true, reset: false })
+    await goto(resolve(`admin/providers/${encodeURIComponent(providerId)}?${search}`), { replace: true, reset: false })
   } finally {
     internalNavigation = false
   }
@@ -915,7 +915,7 @@ function clearManualTemplate(): void {
     <div class="inline-flex items-center gap-1">
       <a
         class="inline-flex w-fit items-center rounded-md px-2 py-1 text-sm font-medium hover:bg-muted"
-        href={resolve(`providers/${encodeURIComponent(providerId)}?view=routes`)}>
+        href={resolve(`admin/providers/${encodeURIComponent(providerId)}?view=routes`)}>
         {m.provider_model_catalog_used_by_models({ count: references.length })}
       </a>
       {#if routeReferencesReady && model.available && unusedPurposes.length > 0}
@@ -1042,7 +1042,7 @@ function clearManualTemplate(): void {
                 onSelect={() =>
                   void goto(
                     resolve(
-                      `models/new?provider=${encodeURIComponent(providerId)}&model=${encodeURIComponent(modelEditing.detail!.id)}`,
+                      `admin/models/new?provider=${encodeURIComponent(providerId)}&model=${encodeURIComponent(modelEditing.detail!.id)}`,
                     ),
                   )}>
                 {m.provider_model_catalog_use_new_model()}
@@ -1242,7 +1242,7 @@ function clearManualTemplate(): void {
             <div class="flex min-w-0 items-start justify-between gap-3">
               <a
                 class="min-w-0 text-left"
-                href={resolve(`providers/${encodeURIComponent(providerId)}?${modelEditorSearch(model.id)}`)}
+                href={resolve(`admin/providers/${encodeURIComponent(providerId)}?${modelEditorSearch(model.id)}`)}
                 aria-label={`${model.name} ${model.id}`}>
                 <span class="block truncate font-medium">{model.name}</span>
                 <span class="block truncate font-technical text-xs text-muted-foreground">{model.id}</span>
@@ -1251,7 +1251,7 @@ function clearManualTemplate(): void {
                 {#if references.length > 0}
                   <a
                     class="inline-flex items-center rounded-md px-2 py-1 text-sm font-medium hover:bg-muted"
-                    href={resolve(`providers/${encodeURIComponent(providerId)}?view=routes`)}>
+                    href={resolve(`admin/providers/${encodeURIComponent(providerId)}?view=routes`)}>
                     {m.provider_model_catalog_used_by_models({ count: references.length })}
                   </a>
                   {#if routeReferencesReady && model.available && unusedPurposes.length > 0}

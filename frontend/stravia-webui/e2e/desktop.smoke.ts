@@ -93,15 +93,26 @@ async function expectPortSwitch(previousTimeOrigin: number, port: number): Promi
   expect(state.mode).toBe('fixed')
   expect(state.currentPort).toBe(port)
   expect(state.fixedPort).toBe(port)
-  await expect(browser).toHaveUrl(expect.stringContaining('/settings'))
+  await expect(browser).toHaveUrl(expect.stringContaining('/admin/settings'))
   await expect($('#desktop-fixed-port')).toHaveValue(String(port))
   await expect($('header button[aria-expanded]')).toBeDisplayed()
 }
 
+async function openAdminTask(
+  task: 'settings' | 'vendor-plugins' | 'reversible-redaction' | 'logs' | 'stats',
+): Promise<void> {
+  const section = task === 'reversible-redaction' ? 'features' : task
+  const link = `nav a[data-sidebar="menu-button"][href="/admin/${section}"]`
+  if (!(await $(link).isExisting())) await $('nav a[data-sidebar="menu-button"][href="/admin"]').click()
+  await $(link).click()
+  if (section === 'features') await $('main a[href="/admin/reversible-redaction"]').click()
+  await expect(browser).toHaveUrl(expect.stringContaining(`/admin/${task}`))
+}
+
 async function openSettingsGroup(group: 'general' | 'network' | 'data' | 'advanced'): Promise<void> {
-  await $('nav a[data-sidebar="menu-button"][href="/settings"]').click()
-  await $(`nav[aria-label="Settings sections"] a[href="/settings?view=${group}"]`).click()
-  await expect(browser).toHaveUrl(expect.stringContaining(`/settings?view=${group}`))
+  await openAdminTask('settings')
+  await $(`nav[aria-label="Settings sections"] a[href="/admin/settings?view=${group}"]`).click()
+  await expect(browser).toHaveUrl(expect.stringContaining(`/admin/settings?view=${group}`))
 }
 
 function observationDetails() {
@@ -118,7 +129,7 @@ async function refreshDesktop(): Promise<void> {
         (_tauri, previous) =>
           performance.timeOrigin !== previous &&
           document.readyState === 'complete' &&
-          document.querySelector('nav a[data-sidebar="menu-button"][href="/vendor-plugins"]') !== null,
+          document.querySelector('nav a[data-sidebar="menu-button"][href="/admin"]') !== null,
         previousTimeOrigin,
       ),
     { timeoutMsg: 'desktop refresh did not finish loading the new authenticated document' },
@@ -187,7 +198,7 @@ async function unusedPort(): Promise<number> {
 describe('Stravia desktop smoke', () => {
   before(async () => {
     await browser.tauri.switchWindow('main')
-    await $('nav a[data-sidebar="menu-button"][href="/vendor-plugins"]').waitForExist({ timeout: 180_000 })
+    await $('nav a[data-sidebar="menu-button"][href="/admin"]').waitForExist({ timeout: 180_000 })
   })
 
   it('creates an image route through the real editor and enforces Core purpose errors', async () => {
@@ -270,7 +281,7 @@ describe('Stravia desktop smoke', () => {
       }
       const routesAfterRejection = (await adminRequest(port, '/models')) as { model_id: string }[]
       expect(routesAfterRejection.some((route) => route.model_id === modelId)).toBe(false)
-      const editorUrl = new URL('/models/new', await browser.getUrl())
+      const editorUrl = new URL('/admin/models/new', await browser.getUrl())
       editorUrl.searchParams.set('provider', provider.id)
       editorUrl.searchParams.set('model', 'dual')
       await browser.url(editorUrl.href)
@@ -289,16 +300,16 @@ describe('Stravia desktop smoke', () => {
       await browser.keys('Enter')
       await expect($('#route-purpose')).toHaveText('Image Generation')
       await $('button=Save model').click()
-      await browser.waitUntil(async () => new URL(await browser.getUrl()).pathname === '/models', {
+      await browser.waitUntil(async () => new URL(await browser.getUrl()).pathname === '/admin/models', {
         timeoutMsg: 'native route editor did not finish saving the image generation purpose',
       })
       route = createdRoute(await adminRequest(port, `/models/${encodeURIComponent(modelId)}`))
       expect(route.purpose).toBe('image_generation')
-      await $(`a[href="/models/${encodeURIComponent(modelId)}"]`).click()
+      await $(`a[href="/admin/models/${encodeURIComponent(modelId)}"]`).click()
       await $('#route-purpose').waitForDisplayed()
       await expect($('#route-purpose')).toHaveText('Image Generation')
     } finally {
-      const modelsLink = await $('nav a[data-sidebar="menu-button"][href="/models"]')
+      const modelsLink = await $('nav a[data-sidebar="menu-button"][href="/admin/models"]')
       if (await modelsLink.isExisting()) {
         await modelsLink.click()
         const discard = await $('button=Discard changes')
@@ -458,15 +469,14 @@ describe('Stravia desktop smoke', () => {
       await refreshDesktop()
       await browser.tauri.switchWindow('main')
       await browser.maximizeWindow()
-      // 首页现在是控制台对话；真实统计与图表集中在用量分析，不再绑定旧 Overview。
-      await $('nav a[data-sidebar="menu-button"][href="/"]').click()
+      await browser.url(new URL(`/projects/${encodeURIComponent(project.id)}/chat`, await browser.getUrl()).href)
       await expect($('#chat-key')).toHaveText(expect.stringContaining(`Native observation ${suffix}`))
       await expect($('button[aria-label="Model and reasoning effort"]')).toHaveText(
         expect.stringContaining('Native observation'),
       )
       await expect($('#chat-message')).toBeEnabled()
       // 真实原生宿主使用刚完成的本地调用，不以浏览器桩响应代替 IPC 统计与绘图。
-      await $('nav a[data-sidebar="menu-button"][href="/stats"]').click()
+      await openAdminTask('stats')
       const section = await $('[aria-labelledby="latency-trend-title"]')
       await section.waitForExist()
       const chart = await section.$('[aria-label="Latency and speed chart"]')
@@ -499,7 +509,7 @@ describe('Stravia desktop smoke', () => {
       await expect($('[role="tooltip"]')).toBeDisplayed()
       await expect($('[role="tooltip"]')).toHaveText(expect.stringContaining('tok/s'))
       await expect($('[role="tooltip"]')).toHaveText(expect.stringMatching(/\d(?:\.\d+)? s/))
-      await $('nav a[data-sidebar="menu-button"][href="/logs"]').click()
+      await openAdminTask('logs')
       await $('button[aria-label="Load and show all chains"]').waitForEnabled()
       // 默认筛选按总轮次数过滤（min_runs = 2）；清除筛选以展示单轮本地观测节点。
       await $('button*=Filters').click()
@@ -597,7 +607,7 @@ describe('Stravia desktop smoke', () => {
         },
         { timeoutMsg: 'Native rejected requests did not persist both diagnostic records' },
       )
-      await $('nav a[data-sidebar="menu-button"][href="/logs"]').click()
+      await openAdminTask('logs')
       await $('button=Client Errors').click()
       for (const model of models) {
         const row = await $(`//tr[contains(normalize-space(), "${model}")]`)
@@ -800,13 +810,7 @@ describe('Stravia desktop smoke', () => {
         }),
         'Key',
       ).id
-      await $('nav a[data-sidebar="menu-button"][href="/"]').click()
-      // SvelteKit navigation is asynchronous; refreshing before it commits can
-      // reload the previous smoke's /web-search page instead of the chat page.
-      await browser.waitUntil(() => browser.execute(() => location.pathname === '/' && !location.search), {
-        timeoutMsg: 'Native chat navigation did not reach a new conversation',
-      })
-      await refreshDesktop()
+      await browser.url(new URL(`/projects/${encodeURIComponent(project.id)}/chat`, await browser.getUrl()).href)
       await browser.tauri.switchWindow('main')
       await $('#chat-key').waitForExist()
       await $('#chat-key').click()
@@ -879,7 +883,7 @@ describe('Stravia desktop smoke', () => {
     })
     await refreshDesktop()
     await browser.tauri.switchWindow('main')
-    await $('nav a[data-sidebar="menu-button"][href="/vendor-plugins"]').click()
+    await openAdminTask('vendor-plugins')
     const component = fileURLToPath(new URL('../../../target/vendor-test-fixtures/lifecycle-v1.wasm', import.meta.url))
     await $('input[type="file"][accept*="application/wasm"]').waitForExist()
     const contents = await readFile(component)
@@ -1077,7 +1081,7 @@ describe('Stravia desktop smoke', () => {
     const before = await adminRequest(port, '/reversible-redaction/discoveries')
     await refreshDesktop()
     await browser.tauri.switchWindow('main')
-    await $('nav a[data-sidebar="menu-button"][href="/reversible-redaction"]').click()
+    await openAdminTask('reversible-redaction')
     await expect($('//h1[normalize-space()="Credential Protection"]')).toBeDisplayed()
     await expect($('#reversible-redaction-enabled')).toHaveAttribute('aria-checked', 'false')
 
@@ -1136,18 +1140,20 @@ describe('Stravia desktop smoke', () => {
       ),
     ).toBe(false)
 
-    await $('nav a[data-sidebar="menu-button"][href="/"]').click()
+    await $('nav a[data-sidebar="menu-button"][href="/admin"]').click()
 
     const navigationTrigger = await $('header button[aria-expanded]')
     await expect(navigationTrigger).toBeDisplayed()
 
     if (portState.mode === 'fallback') {
       const notice = await $('[role="status"][aria-labelledby="desktop-port-warning-title"]')
+      await expect(notice).toBeDisplayed()
       await expect(notice.$('#desktop-port-warning-title')).toBeDisplayed()
       await expect(notice.$('#desktop-port-warning-title')).toHaveText('Fixed port unavailable')
       await notice.$('a=Resolve in Client Settings').click()
     } else if (portState.mode === 'configError') {
       const notice = await $('[role="alert"][aria-labelledby="desktop-port-error-title"]')
+      await expect(notice).toBeDisplayed()
       await expect(notice.$('#desktop-port-error-title')).toBeDisplayed()
       await expect(notice.$('#desktop-port-error-title')).toHaveText('Port settings unavailable')
       await notice.$('a=Open Client Settings').click()
@@ -1158,7 +1164,14 @@ describe('Stravia desktop smoke', () => {
     await expect($('//h2[normalize-space()="Client"]')).toBeDisplayed()
     await expect($('#desktop-fixed-port')).toHaveValue(String(portState.fixedPort ?? portState.currentPort))
     await expect($('input[type="password"]')).not.toExist()
+    await $('a[href="/account"]').click()
+    await expect($('#device #desktop-launch-at-login')).toBeEnabled()
+    await expect($('#device #experimental-features-enabled')).toBeEnabled()
+    await expect($('#credentials')).not.toExist()
     await expect($('button=Sign out')).not.toExist()
+    await expect($('#desktop-fixed-port')).not.toExist()
+    await openSettingsGroup('network')
+    await expect($('#desktop-fixed-port')).toBeDisplayed()
 
     let activePort = portState.currentPort
     if (portState.mode !== 'fixed') {
@@ -1314,7 +1327,10 @@ describe('Stravia desktop smoke', () => {
       // 管理 API 在页面外准备夹具，重新加载以免复用前一个 smoke 的配置查询缓存。
       await refreshDesktop()
       await browser.tauri.switchWindow('main')
-      await $('nav a[data-sidebar="menu-button"][href="/connect"]').click()
+      const projectPath = '/projects/' + encodeURIComponent(project.id)
+      await browser.url(new URL(projectPath, await browser.getUrl()).href)
+      await $(`nav a[data-sidebar="menu-button"][href="${projectPath}/connect"]`).click()
+      await expect(browser).toHaveUrl(expect.stringContaining(projectPath + '/connect'))
       await expect($('//h1[normalize-space()="Connect clients"]')).toBeDisplayed()
       // WebDriver 桥的合成 click 不产生 Select 所需的 pointer 事件，使用其键盘交互。
       await $('#cli-key').click()
@@ -1488,9 +1504,8 @@ describe('Stravia desktop smoke', () => {
       body: JSON.stringify({ model: modelId, messages: [{ role: 'user', content: 'local smoke' }] }),
     })
     expect(rejected.status).toBe(401)
-    await $('nav a[data-sidebar="menu-button"][href="/logs"]').click()
-    await expect(browser).toHaveUrl(expect.stringContaining('/logs'))
-    await $('button=Client Errors').click()
+    await $('#diagnostics a[href="/admin/logs?tab=client-errors"]').click()
+    await expect(browser).toHaveUrl(expect.stringContaining('/admin/logs?tab=client-errors'))
     const request = await $(`//table[@aria-label="Client Errors"]//tbody/tr[.//span[@title="${modelId}"]]`)
     await expect(request).toHaveText(expect.stringContaining(modelId))
     await expect(request).toHaveText(expect.stringContaining('Unauthenticated'))
@@ -1503,17 +1518,21 @@ describe('Stravia desktop smoke', () => {
     await expect(inspector).toHaveText(expect.stringContaining('HTTP 401'))
     await expect(inspector.$('button=Open interaction')).not.toExist()
 
-    await $('nav a[data-sidebar="menu-button"][href="/logs"]').click()
-    await expect(browser).toHaveUrl(expect.stringContaining('/logs'))
-    await $('button[aria-label="More actions"]').click()
-    await $('[role="menuitem"]=Clear history').click()
-    await (await $('[role="alertdialog"]')).$('button=Clear history').click()
-    await expect($('table[aria-label="Client Errors"]')).not.toExist()
+    await openSettingsGroup('data')
+    await $('#logs').$('button=Clear history').click()
+    const confirm = await $('[role="alertdialog"]')
+    await expect(confirm).toHaveText(expect.stringContaining('Usage statistics are not deleted'))
+    await confirm.$('button=Clear history').click()
+    await expect(confirm).not.toExist()
+    await openSettingsGroup('advanced')
+    await $('#diagnostics a[href="/admin/logs?tab=client-errors"]').click()
+    await expect($('//*[normalize-space()="No client errors"]')).toBeDisplayed()
+    await expect($(`span[title="${modelId}"]`)).not.toExist()
   })
 
   it('persists reversible redaction changes through the native management interface', async () => {
     const serverPort = (await browser.tauri.execute(({ core }) => core.invoke('get_server_port'))) as number
-    await $('nav a[data-sidebar="menu-button"][href="/reversible-redaction"]').click()
+    await openAdminTask('reversible-redaction')
     const toggle = () => $('#reversible-redaction-enabled')
     const expectSaved = async (value: string) => {
       await expect(browser).toHaveUrl(expect.stringContaining('/reversible-redaction'))
@@ -1532,16 +1551,16 @@ describe('Stravia desktop smoke', () => {
     try {
       await toggle().click()
       await expectSaved(changed)
-      await $('nav a[data-sidebar="menu-button"][href="/settings"]').click()
-      await expect(browser).toHaveUrl(expect.stringContaining('/settings'))
+      await openAdminTask('settings')
+      await expect(browser).toHaveUrl(expect.stringContaining('/admin/settings'))
       await expect(toggle()).not.toExist()
-      await $('nav a[data-sidebar="menu-button"][href="/reversible-redaction"]').click()
+      await openAdminTask('reversible-redaction')
       // 客户端路由完成后再刷新，避免刷新仍在离开的设置页。
       await expectSaved(changed)
       await refreshDesktop()
       await expectSaved(changed)
     } finally {
-      await $('nav a[data-sidebar="menu-button"][href="/reversible-redaction"]').click()
+      await openAdminTask('reversible-redaction')
       await toggle().waitForEnabled()
       if ((await toggle().getAttribute('aria-checked')) !== original) {
         await toggle().click()

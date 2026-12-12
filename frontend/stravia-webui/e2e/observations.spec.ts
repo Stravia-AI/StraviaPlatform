@@ -4675,7 +4675,7 @@ test.describe('Interaction Observation canvas', () => {
     const completed = await download
     expect(completed.suggestedFilename()).toBe('observation.zip')
     expect(await completed.failure()).toBeNull()
-    await expect(page).toHaveURL('/logs')
+    await expect(page).toHaveURL('/admin/logs')
   })
 
   test('lays out complete root trees and keeps pointer, keyboard, inspector, and overview controls operable', async ({
@@ -5026,51 +5026,68 @@ test.describe('Interaction Observation canvas', () => {
     await expect(selectedNode).toBeFocused()
   })
 
-  test('refreshes retained flight-recorder bytes after clearing history', async ({ page }) => {
-    await installObservationFixture(page)
-    let retainedBytes = 1_181_116_006
-    await page.route('**/api/v1/observations/**', async (route) => {
-      const request = route.request()
-      const path = new URL(request.url()).pathname.replace('/api/v1', '')
-      if (path === '/observations/debug' && request.method() === 'GET') {
-        await route.fulfill({
-          json: {
-            data: {
-              always_on: true,
-              rolling_window_secs: 3600,
-              rolling_bytes: retainedBytes,
-              pinned_bytes: 0,
-              retained_bytes: retainedBytes,
-              pinned_error_count: 0,
-              partial_trace_count: 0,
-              retention_days: 7,
+  for (const entry of ['system settings', 'global request history']) {
+    test(`refreshes retained flight-recorder bytes after clearing history from ${entry}`, async ({ page }) => {
+      await installObservationFixture(page)
+      let retainedBytes = 1_181_116_006
+      await page.route('**/api/v1/observations/**', async (route) => {
+        const request = route.request()
+        const path = new URL(request.url()).pathname.replace('/api/v1', '')
+        if (path === '/observations/debug' && request.method() === 'GET') {
+          await route.fulfill({
+            json: {
+              data: {
+                always_on: true,
+                rolling_window_secs: 3600,
+                rolling_bytes: retainedBytes,
+                pinned_bytes: 0,
+                retained_bytes: retainedBytes,
+                pinned_error_count: 0,
+                partial_trace_count: 0,
+                retention_days: 7,
+              },
             },
-          },
-        })
-        return
-      }
-      if (path === '/observations/history' && request.method() === 'DELETE') {
-        retainedBytes = 0
-        await route.fulfill({ json: { data: { deleted_interactions: 3, deleted_rejections: 0, skipped_active: 0 } } })
-        return
-      }
-      await route.fallback()
-    })
+          })
+          return
+        }
+        if (path === '/observations/history' && request.method() === 'DELETE') {
+          retainedBytes = 0
+          await route.fulfill({ json: { data: { deleted_interactions: 3, deleted_rejections: 0, skipped_active: 0 } } })
+          return
+        }
+        await route.fallback()
+      })
 
-    await page.goto('/settings?view=advanced')
-    const diagnostics = page.getByRole('region', { name: 'Diagnostics' })
-    await expect(diagnostics).toContainText('1.1 GiB')
-    await page.goto('/logs')
-    await page.getByRole('button', { name: 'More actions', exact: true }).click()
-    await page.getByRole('menuitem', { name: 'Clear history', exact: true }).click()
-    await page
-      .getByRole('alertdialog', { name: 'Clear history' })
-      .getByRole('button', { name: 'Clear history', exact: true })
-      .click()
-    await expect(page.getByRole('alertdialog', { name: 'Clear history' })).toBeHidden()
-    await page.goto('/settings?view=advanced')
-    await expect(diagnostics).not.toContainText('GiB')
-  })
+      await page.goto('/settings?view=advanced')
+      const diagnostics = page.getByRole('region', { name: 'Diagnostics' })
+      await expect(diagnostics).toContainText('1.1 GiB')
+      const sections = page.getByRole('navigation', { name: 'Settings sections' })
+      await sections.getByRole('link', { name: 'Data' }).click()
+      await page.getByRole('button', { name: 'Clear history', exact: true }).click()
+      const confirm = page.getByRole('alertdialog', { name: 'Clear history' })
+      await expect(confirm).toContainText('Usage statistics are not deleted')
+      await confirm.getByRole('button', { name: 'Cancel' }).click()
+      await sections.getByRole('link', { name: 'Advanced' }).click()
+      await expect(diagnostics).toContainText('1.1 GiB')
+      if (entry === 'system settings') {
+        await sections.getByRole('link', { name: 'Data' }).click()
+        await page.getByRole('button', { name: 'Clear history', exact: true }).click()
+      } else {
+        await page.goto('/admin/logs')
+        await page.getByRole('button', { name: 'More actions', exact: true }).click()
+        await page.getByRole('menuitem', { name: 'Clear history', exact: true }).click()
+      }
+      await page
+        .getByRole('alertdialog', { name: 'Clear history' })
+        .getByRole('button', { name: 'Clear history', exact: true })
+        .click()
+      await expect(page.getByRole('alertdialog', { name: 'Clear history' })).toBeHidden()
+      if (entry === 'system settings') await sections.getByRole('link', { name: 'Advanced' }).click()
+      else await page.goto('/admin/settings?view=advanced')
+      await expect(diagnostics).toContainText('Rolling 0 B')
+      await expect(diagnostics).not.toContainText('GiB')
+    })
+  }
 
   for (const first of ['recording', 'diagnostics']) {
     test(`toggles on-demand performance recording when ${first} loads first`, async ({ page }) => {
@@ -5513,7 +5530,11 @@ test.describe('Interaction Observation canvas', () => {
       await route.fulfill({ json: { data: { items: filtered, total: filtered.length, next_cursor: null } } })
     })
 
-    await page.goto('/logs?tab=platform-errors')
+    await page.goto('/admin/settings?view=advanced')
+    await page.getByRole('region', { name: 'Diagnostics' }).getByRole('link', { name: 'Platform errors' }).click()
+    // SvelteKit waits for the next animation frame before following an internal link.
+    await page.clock.runFor(100)
+    await expect(page).toHaveURL(/\/admin\/logs\?tab=platform-errors$/)
     const table = page.getByRole('table', { name: 'Platform errors', exact: true })
     const loadingSkeleton = page.getByLabel('Loading platform errors…', { exact: true })
     await expect(table).toBeVisible()

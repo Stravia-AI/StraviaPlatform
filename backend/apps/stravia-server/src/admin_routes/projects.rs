@@ -23,6 +23,17 @@ pub(super) async fn list_projects_handler(State(gw): State<Gateway>) -> impl Int
     }
 }
 
+/// Read the client-facing directory in the addressed project's model scope.
+pub(super) async fn project_models_handler(
+    State(gw): State<Gateway>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match gw.admin().project_models(&id).await {
+        Ok(models) => Json(serde_json::json!({ "data": models })).into_response(),
+        Err(error) => err(error),
+    }
+}
+
 pub(super) async fn get_project_handler(
     State(gw): State<Gateway>,
     Path(id): Path<String>,

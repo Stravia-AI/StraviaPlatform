@@ -304,11 +304,17 @@ impl ProjectStore for RuntimeConfig {
 
 #[async_trait]
 impl ApiKeyStore for RuntimeConfig {
-    async fn list(&self) -> anyhow::Result<Vec<ApiKeyWithBindings>> {
+    async fn query_keys(
+        &self,
+        project_id: Option<&str>,
+        search: &str,
+        limit: Option<u32>,
+        offset: u32,
+    ) -> anyhow::Result<(Vec<ApiKeyWithBindings>, i64)> {
         let Some(store) = self.source.api_keys() else {
             anyhow::bail!("API key store is unavailable");
         };
-        store.list().await
+        store.query_keys(project_id, search, limit, offset).await
     }
 
     async fn get(&self, id: &str) -> anyhow::Result<Option<ApiKeyWithBindings>> {
@@ -348,11 +354,16 @@ impl ApiKeyStore for RuntimeConfig {
         result
     }
 
-    async fn exists_by_name(&self, name: &str, exclude_id: Option<&str>) -> anyhow::Result<bool> {
+    async fn exists_by_name(
+        &self,
+        project_id: &str,
+        name: &str,
+        exclude_id: Option<&str>,
+    ) -> anyhow::Result<bool> {
         let Some(store) = self.source.api_keys() else {
             anyhow::bail!("API key store is unavailable");
         };
-        store.exists_by_name(name, exclude_id).await
+        store.exists_by_name(project_id, name, exclude_id).await
     }
 
     async fn exists_by_key(&self, key: &str, exclude_id: Option<&str>) -> anyhow::Result<bool> {

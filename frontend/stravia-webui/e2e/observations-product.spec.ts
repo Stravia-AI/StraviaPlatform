@@ -7,7 +7,7 @@ import { stripVTControlCharacters } from 'node:util'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
 
-// Uses the existing production-server setup/session APIs; no observation route is intercepted.
+// Uses the production setup/session APIs; even a delayed detail comes from the real server.
 test('real Chromium selects, switches and closes native HTTP observation scopes', async ({ browser }) => {
   test.setTimeout(120_000)
   const directory = await mkdtemp(join(tmpdir(), 'stravia-observation-browser-'))
@@ -131,7 +131,7 @@ test('real Chromium selects, switches and closes native HTTP observation scopes'
     await page.locator('#admin-username').fill('admin')
     await page.locator('input[autocomplete="current-password"]').fill('isolated observation password')
     await page.locator('button[type="submit"]').click()
-    await expect(page).toHaveURL(`${ready.origin}/`)
+    await expect(page).not.toHaveURL(`${ready.origin}/login`)
     const address = provider.address()
     if (!address || typeof address === 'string') throw new Error('Local provider has no TCP address')
     const service = await api('/providers', 'POST', {
@@ -197,6 +197,7 @@ test('real Chromium selects, switches and closes native HTTP observation scopes'
       await page.emulateMedia({ reducedMotion: index === 0 ? 'no-preference' : 'reduce' })
       await page.setViewportSize(index === 0 ? { width: 1280, height: 800 } : { width: 320, height: 740 })
       await page.goto(`${ready.origin}/logs?interaction=${selected.id}`)
+      await expect(page).toHaveURL(`${ready.origin}/admin/logs?interaction=${selected.id}`)
       const details = page
         .locator('[aria-label="Observation details"]:visible, [role="dialog"]:visible')
         .filter({ has: page.getByRole('log') })
@@ -212,6 +213,103 @@ test('real Chromium selects, switches and closes native HTTP observation scopes'
     ).toBe(true)
     await page.evaluate(() => localStorage.setItem('stravia-locale', 'en-US'))
     await page.setViewportSize({ width: 1280, height: 800 })
+    const beta = await api('/projects', 'POST', { name: 'Beta archive', allow_all_models: true })
+    const selected = interactions[0]
+    const start = Date.now() - 300_000
+    const end = Date.now() + 300_000
+    const windowQuery = `start_at=${start}&end_at=${end}`
+    const projectLogs = `${ready.origin}/projects/${project.id}/logs?${windowQuery}&interaction=${selected.id}`
+    await page.goto(projectLogs)
+    await expect(page.getByRole('log')).toContainText(selected.text)
+    await expect
+      .poll(() => scopeRequests.some((url) => new URL(url).searchParams.get('project_id') === project.id))
+      .toBe(true)
+    await api(`/api-keys/${clientKey.id}`, 'PUT', { project_id: beta.id })
+    const list = `/observations/interactions?${windowQuery}&api_key=${clientKey.id}&limit=1`
+    const first = await api(`${list}&project_id=${project.id}`)
+    expect(first.root_total).toBe(2)
+    expect(first.next_cursor).toBeTruthy()
+    const next = await api(`${list}&project_id=${project.id}&cursor=${first.next_cursor}`)
+    expect(next.roots[0].id).not.toBe(first.roots[0].id)
+    expect((await api(`${list}&project_id=${beta.id}`)).root_total).toBe(0)
+    const resource = `/observations/interactions/${selected.id}`
+    const changes = await api('/observations/interactions/changes', 'POST', {
+      filters: { project_id: beta.id },
+      roots: [{ root_id: first.roots[0].id, after_sequence: 0, known_interactions: [] }],
+    })
+    expect(changes.root_total).toBe(0)
+    expect(changes.changes[0].interactions).toEqual([])
+    expect(changes.changes[0].last_active_at).toBe(0)
+    await expect(api(`/observations/history?project_id=${beta.id}`, 'DELETE')).rejects.toThrow(': 400')
+    for (const suffix of ['', '/events', '/debug-bundle-tickets']) {
+      const denied = api(
+        `${resource}${suffix}?project_id=${beta.id}`,
+        suffix.endsWith('tickets') ? 'POST' : 'GET',
+        suffix.endsWith('tickets') ? {} : undefined,
+      )
+      await expect(denied).rejects.toThrow(': 404')
+    }
+    const switchToBeta = async () => {
+      await page.getByRole('button', { name: 'Switch project: Browser inference' }).click()
+      await page.getByRole('searchbox', { name: 'Search projects' }).fill('Beta archive')
+      await page.getByRole('link', { name: 'Beta archive', exact: true }).click()
+      await expect(page).toHaveURL(
+        (url) =>
+          url.pathname === `/projects/${beta.id}/logs` &&
+          !url.searchParams.has('interaction') &&
+          url.searchParams.get('start_at') === String(start) &&
+          url.searchParams.get('end_at') === String(end),
+      )
+    }
+    await switchToBeta()
+    await expect(page.getByRole('log')).toHaveCount(0)
+    await expect(page.getByRole('tab', { name: 'Platform errors' })).toHaveCount(0)
+    await page.getByRole('combobox', { name: 'Time range' }).click()
+    await page.getByRole('option', { name: '30 minutes' }).click()
+    await expect(page).toHaveURL((url) => url.searchParams.get('duration_ms') === '1800000')
+    await page.getByRole('tab', { name: 'Client Errors', exact: true }).click()
+    await expect(page.getByText('Live', { exact: true })).toBeVisible()
+    const fail = async (key: string, model: string) => {
+      const response = await context.request.post(`${ready.origin}/v1/responses`, {
+        headers: { Authorization: `Bearer ${key}` },
+        data: { model, input: 'scope test' },
+      })
+      expect(response.ok()).toBe(false)
+    }
+    const other = await api('/api-keys', 'POST', { name: 'old scope', project_id: project.id })
+    await fail(other.key, 'excluded-alpha-error')
+    await fail(clientKey.key, 'included-beta-error')
+    await expect(page.getByRole('table')).toContainText('included-beta-error')
+    await expect(page.getByRole('table')).not.toContainText('excluded-alpha-error')
+    const errors = await api(`/observations/client-errors?${windowQuery}&project_id=${beta.id}`)
+    expect(errors.total).toBe(1)
+    const failedRequest = errors.items[0]
+    expect(failedRequest.model).toBe('included-beta-error')
+    const errorPath = `/observations/client-errors/${failedRequest.kind}/${failedRequest.id}`
+    await expect(api(`${errorPath}?project_id=${project.id}`)).rejects.toThrow(': 404')
+    await page.goto(projectLogs)
+    await expect(page.getByRole('log')).toContainText(selected.text)
+    // Delay the real HTTP response until after switching. Never synthesize observation data.
+    const { promise: gate, resolve: release } = Promise.withResolvers<void>()
+    const { promise: pending, resolve: arrived } = Promise.withResolvers<void>()
+    await page.route(
+      (url) => url.pathname === `/api/v1${resource}`,
+      async (route) => {
+        const response = await route.fetch()
+        arrived()
+        await gate
+        await route.fulfill({ response })
+      },
+      { times: 1 },
+    )
+    await page.reload()
+    await pending
+    await switchToBeta()
+    const returned = page.waitForResponse((response) => new URL(response.url()).pathname === `/api/v1${resource}`)
+    release()
+    await returned
+    await expect(page.getByRole('log')).toHaveCount(0)
+    await expect(page.getByText('Live', { exact: true })).toBeVisible()
     // Two genuine rejected client requests create separate persisted diagnostic records.
     // No provider is needed: unknown routes are real zero-output failures, not injected observations.
     const key = await api('/api-keys', 'POST', { name: 'isolated browser observation key' })
@@ -234,7 +332,7 @@ test('real Chromium selects, switches and closes native HTTP observation scopes'
     page.on('request', (request) => {
       if (request.url().includes('/observations/')) observationRequests.push(request.url())
     })
-    await page.goto(`${ready.origin}/logs`)
+    await page.goto(`${ready.origin}/admin/logs`)
     await page.getByRole('tab', { name: 'Client Errors', exact: true }).click()
     const table = page.getByRole('table')
     await expect(table).toContainText('browser-rejected-a')

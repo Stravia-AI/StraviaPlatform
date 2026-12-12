@@ -1218,6 +1218,23 @@ describe('bounded refresh orchestration', () => {
     h.controller.dispose()
   })
 
+  test('direct client error links follow new failures without loading the forest first', async () => {
+    let first = true
+    const h = harness({
+      clientErrors: () => {
+        const items = first ? [] : [clientErrorSummary('late-failure')]
+        first = false
+        return Promise.resolve({ items, total: items.length, next_cursor: null, snapshot_sequence: 10 + items.length })
+      },
+    })
+    h.controller.restoreState({ activeTab: 'client-errors' })
+    await h.controller.start()
+    await h.emit(streamEvent(11, 'i1', 999_500))
+    await h.advance(100)
+    expect(h.snap().clientErrors.map((item) => item.id)).toEqual(['late-failure'])
+    h.controller.dispose()
+  })
+
   test('live failure refresh keeps visible rows without entering the loading state', async () => {
     const refresh = deferred<ClientErrorPage>()
     let failures = 0

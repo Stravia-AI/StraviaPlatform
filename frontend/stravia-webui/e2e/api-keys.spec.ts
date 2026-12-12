@@ -119,7 +119,7 @@ test('Creating and reassigning a key changes the project without copying its mod
     key = { ...key, ...input, project_name: 'Team' }
     await route.fulfill({ json: { data: key } })
   })
-  await page.goto('/api-keys')
+  await page.goto('/admin/api-keys')
   await page.getByRole('button', { name: 'Create first API Key' }).click()
   const editor = page.locator('[data-slot="sheet-content"]')
   const project = editor.locator('#api-key-project')
@@ -143,11 +143,20 @@ test('Creating and reassigning a key changes the project without copying its mod
   await expect(recall).not.toBeChecked()
   await expect(editor.getByRole('switch', { name: 'Allow all models' })).toHaveCount(0)
   await save.click()
+  const confirm = page.getByRole('alertdialog', { name: 'Move API Key?' })
+  await expect(confirm).toContainText('from Default project to Team')
+  await expect(confirm).toContainText('Past requests, usage and charges stay')
+  await expect(confirm).toContainText('History recall will be revoked')
+  await confirm.getByRole('button', { name: 'Cancel' }).click()
+  await expect(project).toHaveText('Team')
+  expect(writes).toHaveLength(1)
+  await save.click()
+  await confirm.getByRole('button', { name: 'Move API Key' }).click()
   await expect(editor).toBeHidden()
   const common = { name: 'New client', rpm_limit: null, spend_limit: null, transparent_injection_enabled: false }
   expect(writes).toEqual([
     { ...common, project_id: 'default', history_recall_enabled: true },
-    { ...common, project_id: 'team', key: key.key, is_enabled: true, history_recall_enabled: false },
+    { project_id: 'team', history_recall_enabled: false },
   ])
   await page.reload()
   await expect(page.getByRole('cell').getByRole('link', { name: 'Team' })).toHaveAttribute('href', '/projects/team')
@@ -158,7 +167,28 @@ test('Creating and reassigning a key changes the project without copying its mod
   await recall.click()
   await save.click()
   await expect(editor).toBeHidden()
-  expect(writes[2]).toMatchObject({ project_id: 'team', history_recall_enabled: true })
+  expect(writes[2]).toEqual({ history_recall_enabled: true })
+})
+
+test('global project filters survive reload and preselect the owner even with no matching keys', async ({ page }) => {
+  await page.route('**/api/v1/api-keys', (route) => route.fulfill({ json: { data: [advancedKey] } }))
+  await page.route('**/api/v1/api-keys?project_id=team', (route) => route.fulfill({ json: { data: [] } }))
+  await page.goto('/admin/api-keys')
+  const filter = page.getByRole('combobox', { name: 'Project' })
+  await expect(page.getByRole('cell', { name: 'Layout client', exact: true })).toBeVisible()
+  await filter.click()
+  await page.getByRole('option', { name: 'Team' }).click()
+  await expect(page.getByText('No matching API keys')).toBeVisible()
+  await page.reload()
+  await expect(filter).toHaveText('Team')
+  await expect(page.getByRole('cell', { name: 'Layout client', exact: true })).toHaveCount(0)
+  await page.getByRole('button', { name: 'Create API Key' }).click()
+  await expect(page.getByRole('dialog').locator('#api-key-project')).toHaveText('Team')
+  await page.getByRole('button', { name: 'Cancel' }).click()
+  await expect(page.getByRole('dialog')).toBeHidden()
+  await filter.click()
+  await page.getByRole('option', { name: 'All projects' }).click()
+  await expect(page.getByRole('cell', { name: 'Layout client', exact: true })).toBeVisible()
 })
 
 test('API Key editor keeps optional help in tooltips and required scope visible at every width', async ({ page }) => {
@@ -253,7 +283,7 @@ test('API Key direct page titles itself with the key name, falls back to its ID,
 
   await page.goto('/api-keys/key-missing')
   await expect(title).toHaveText('API Key not found')
-  await expect(page.getByRole('link', { name: 'Back to API Keys' })).toHaveAttribute('href', '/api-keys')
+  await expect(page.getByRole('link', { name: 'Back to API Keys' })).toHaveAttribute('href', '/admin/api-keys')
 })
 
 const advancedKey = {
@@ -425,7 +455,7 @@ test('API Key direct page locks editing and leaving while saving and keeps the d
   await expect(page.locator('#api-key-history-recall')).toBeDisabled()
   await expect(page.getByRole('button', { name: 'Save API Key' })).toBeDisabled()
   await expect(page.getByRole('link', { name: 'Cancel' })).toHaveAttribute('aria-disabled', 'true')
-  await page.locator('a[href="/providers"]').first().click()
+  await page.locator('a[href="/admin/providers"]').first().click()
   await expect(page).toHaveURL(/\/api-keys\/key-layout$/)
   await expect(page.getByRole('alertdialog', { name: 'Discard unsaved changes?' })).toHaveCount(0)
 
@@ -434,6 +464,6 @@ test('API Key direct page locks editing and leaving while saving and keeps the d
   await expect(name).toHaveValue('Renamed on page')
   await expect(page.locator('[data-sonner-toast]')).toBeVisible()
   // The draft survived, so leaving now asks first.
-  await page.locator('a[href="/providers"]').first().click()
+  await page.locator('a[href="/admin/providers"]').first().click()
   await expect(page.getByRole('alertdialog', { name: 'Discard unsaved changes?' })).toBeVisible()
 })

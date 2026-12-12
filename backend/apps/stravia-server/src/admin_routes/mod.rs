@@ -444,6 +444,7 @@ fn create_router_inner(
             "/projects/{id}/spend/reset",
             post(reset_project_spend_handler),
         )
+        .route("/projects/{id}/models", get(project_models_handler))
         .route("/projects/{id}", projects_item)
         .route(
             "/projects/{id}/effective-config",

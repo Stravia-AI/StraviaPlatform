@@ -492,6 +492,37 @@ for (const locale of ['en-US', 'zh-CN']) {
       .click()
     await expect.poll(() => submissions.at(-1)).toEqual(['weekly'])
     await expect(page.getByRole('button', { name: /old-window/ })).toHaveCount(0)
+
+    // Return through the affected connection with unrelated matrix filters still saved.
+    const provider = {
+      id: snapshot.provider_id,
+      name: snapshot.provider_name,
+      vendor: snapshot.catalog_provider_id,
+      channel: snapshot.channel,
+      protocol: 'open-responses',
+      base_url: 'https://fixture.invalid',
+      is_enabled: true,
+      configured_credential_fields: [],
+      proxy_mode: 'none',
+      created_at: '',
+      updated_at: '',
+    }
+    await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: [provider] } }))
+    await page.reload()
+    await page
+      .getByTestId('allowance-provider-provider-alpha')
+      .getByRole('link', { name: locale === 'en-US' ? 'Connection settings' : '连接设置' })
+      .click()
+    await expect(page).toHaveURL('/admin/providers/provider-alpha?view=connection')
+    await page.evaluate(() =>
+      localStorage.setItem('stravia:allowances:filters-v1', JSON.stringify({ searchQuery: 'Gamma' })),
+    )
+    await page.getByRole('link', { name: locale === 'en-US' ? 'Allowance matrix' : '额度矩阵' }).click()
+    await expect(page).toHaveURL('/admin/providers/allowances?provider=provider-alpha')
+    await expect(weekly).toBeChecked()
+    await page.reload()
+    await expect(weekly).toBeChecked()
+    await expect(page.getByTestId('allowance-provider-provider-gamma')).toHaveCount(0)
   })
 }
 
@@ -543,7 +574,7 @@ test('pauses invalid credentials without blocking healthy providers and resumes 
   await expect(invalid.getByTestId(`allowance-credential-invalid-${freshSnapshot.provider_id}`)).toBeVisible()
   await expect(invalid.getByRole('link')).toHaveAttribute(
     'href',
-    `/providers/${freshSnapshot.provider_id}?view=connection`,
+    `/admin/providers/${freshSnapshot.provider_id}?view=connection`,
   )
   await expect(page.getByTestId(`allowance-loading-${freshSnapshot.provider_id}`)).toHaveCount(0)
   await healthy.getByRole('button', { name: 'Refresh Beta account' }).click()
@@ -1003,7 +1034,7 @@ test('renders the empty and request-error states with recovery guidance', async 
   await page.goto('/allowances')
   await expect(page.getByRole('heading', { name: 'No allowance data available' })).toBeVisible()
   await expect(page.getByText(/Enable and connect a supported provider/)).toBeVisible()
-  await expect(page.getByRole('link', { name: 'Manage providers' })).toHaveAttribute('href', '/providers')
+  await expect(page.getByRole('link', { name: 'Manage providers' })).toHaveAttribute('href', '/admin/providers')
   // 没有支持对象时不显示无关的刷新入口与更新时间
   await expect(page.getByRole('button', { name: 'Refresh all' })).toHaveCount(0)
   await expect(page.getByText('Not updated yet')).toHaveCount(0)

@@ -269,14 +269,14 @@ for (const [purpose, next, settings, linkLabel, blockerKind] of [
     await page.getByRole('option', { name: next, exact: true }).click()
     await page.locator('#route-display-name').fill('Unsaved switch')
     const recovery = page.getByRole('link', { name: linkLabel, exact: true })
-    await expect(recovery).toHaveAttribute('href', `/${settings}`)
+    await expect(recovery).toHaveAttribute('href', `/admin/${settings}`)
     await expect(recovery).toBeVisible()
     await page.getByRole('button', { name: 'Save model', exact: true }).click()
     const conflictDialog = page.locator('[data-slot="resource-conflict-dialog"]')
     await expect(conflictDialog).toBeVisible()
     await expect(conflictDialog.getByRole('link', { name: 'Open', exact: true })).toHaveAttribute(
       'href',
-      `/${settings}`,
+      `/admin/${settings}`,
     )
     await conflictDialog.getByRole('button', { name: 'Close', exact: true }).click()
     await expect(page.locator('#route-display-name')).toHaveValue('Unsaved switch')
@@ -978,7 +978,7 @@ test('Mobile model links preserve new-tab navigation and keep row actions indepe
     }),
   )
   const href = await modelLink.getAttribute('href')
-  expect(href).toBe('/models/mobile-model')
+  expect(href).toBe('/admin/models/mobile-model')
   const opened = await context.newPage()
   await prepareApp(opened)
   await opened.goto(href!)
@@ -992,7 +992,7 @@ test('Mobile model links preserve new-tab navigation and keep row actions indepe
 })
 
 test('Model Route curl always includes the selected API Key', async ({ page }) => {
-  await page.route('**/api/v1/models', async (route) => {
+  await page.route('**/api/v1/projects/project-gpt/models', async (route) => {
     await route.fulfill({
       json: {
         data: [
@@ -1013,12 +1013,14 @@ test('Model Route curl always includes the selected API Key', async ({ page }) =
       },
     })
   })
-  await page.route('**/api/v1/projects', async (route) => {
+  await page.route('**/api/v1/projects/project-gpt', async (route) => {
     await route.fulfill({
-      json: { data: [{ id: 'project-gpt', is_enabled: true, allow_all_models: false, model_ids: ['model-gpt'] }] },
+      json: {
+        data: { id: 'project-gpt', name: 'GPT', is_enabled: true, allow_all_models: false, model_ids: ['model-gpt'] },
+      },
     })
   })
-  await page.route('**/api/v1/api-keys', async (route) => {
+  await page.route('**/api/v1/api-keys?project_id=project-gpt', async (route) => {
     await route.fulfill({
       json: {
         data: [
@@ -1035,7 +1037,7 @@ test('Model Route curl always includes the selected API Key', async ({ page }) =
     })
   })
 
-  await page.goto('/connect')
+  await page.goto('/projects/project-gpt/connect')
   await page.getByRole('tab', { name: 'Code' }).click()
   await page.getByRole('combobox', { name: 'Model' }).click()
   await page.getByRole('option', { name: 'gpt-5.4' }).click()
@@ -1108,15 +1110,59 @@ test('Model Route editor omits API Key and payload toggles', async ({ page }) =>
     await route.fulfill({ json: { data: model } })
   })
 
-  await page.goto('/models')
+  await page.route('**/api/v1/stats/models**', (route) =>
+    route.fulfill({
+      json: {
+        data: [
+          {
+            model_id: model.id,
+            deleted: false,
+            model: model.model_id,
+            currency: { kind: 'usd', symbol: '$' },
+            cost: { amount: '7.25', known_count: 1, unknown_count: 0 },
+            billing: { amount: '14.50', known_count: 1, unknown_count: 0 },
+          },
+        ],
+      },
+    }),
+  )
+  await page.route('**/api/v1/projects/team', (route) =>
+    route.fulfill({
+      json: {
+        data: {
+          id: 'team',
+          name: 'Team',
+          description: '',
+          is_default: false,
+          is_enabled: true,
+          allow_all_models: true,
+          model_ids: [],
+          feature_overrides: {},
+          api_key_count: 0,
+          created_at: '',
+          updated_at: '',
+        },
+      },
+    }),
+  )
+  await page.goto('/projects/team')
+  const navigation = page.getByRole('navigation', { name: 'Primary navigation' })
+  await navigation.getByRole('link', { name: 'Global administration' }).click()
+  await navigation.getByRole('link', { name: 'Models', exact: true }).click()
   await expect(page.getByRole('link', { name: 'Edit' })).toHaveCount(0)
   const modelLink = page.getByRole('main').getByRole('link', { name: 'Team GPT', exact: true })
-  await expect(modelLink).toHaveAttribute('href', '/models/gpt-5.4')
+  await expect(modelLink).toHaveAttribute('href', '/admin/models/gpt-5.4')
   await modelLink.click()
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('Team GPT')
   await expect(page.getByRole('heading', { name: 'Edit model' })).toHaveCount(0)
   const editModelId = page.getByRole('combobox', { name: 'Model ID', exact: true })
   const editDisplayName = page.getByLabel('Display name', { exact: true })
+  await expect(editModelId).toHaveValue('gpt-5.4')
+  await expect(page.getByRole('main')).toContainText('Cost · 30 days: $7.25')
+  await page.reload()
+  await navigation.getByRole('link', { name: 'Return to project' }).click()
+  await expect(page).toHaveURL('/projects/team')
+  await page.goBack()
   await expect(editModelId).toHaveValue('gpt-5.4')
   await expect(editDisplayName).toHaveValue('Team GPT')
   await editModelId.fill('custom/edit-model')
@@ -1124,7 +1170,7 @@ test('Model Route editor omits API Key and payload toggles', async ({ page }) =>
   await expect(editModelId).toHaveValue('custom/edit-model')
   await expect(editDisplayName).toHaveValue('Team GPT')
   const editRouteBreadcrumb = page.getByRole('navigation', { name: 'Breadcrumb' })
-  await expect(editRouteBreadcrumb.getByRole('link', { name: 'Models' })).toHaveAttribute('href', '/models')
+  await expect(editRouteBreadcrumb.getByRole('link', { name: 'Models' })).toHaveAttribute('href', '/admin/models')
   await expect(editRouteBreadcrumb.getByText('Edit', { exact: true })).toHaveAttribute('aria-current', 'page')
   await expect(page.getByText('Require API key', { exact: true })).toHaveCount(0)
   await expect(page.getByText('Save request and response content', { exact: true })).toHaveCount(0)
@@ -1582,7 +1628,7 @@ test('Route Builder loads Provider Models and edits priority-lane destinations i
   await expect(page.getByRole('heading', { name: 'Add model' })).toBeVisible()
   await expect(page.getByRole('combobox', { name: 'Purpose', exact: true })).toHaveText('Inference')
   const createRouteBreadcrumb = page.getByRole('navigation', { name: 'Breadcrumb' })
-  await expect(createRouteBreadcrumb.getByRole('link', { name: 'Models' })).toHaveAttribute('href', '/models')
+  await expect(createRouteBreadcrumb.getByRole('link', { name: 'Models' })).toHaveAttribute('href', '/admin/models')
   await expect(createRouteBreadcrumb.getByText('Create', { exact: true })).toHaveAttribute('aria-current', 'page')
   await expect(modelSearch).toHaveAttribute('placeholder', 'Search or enter Model ID')
   await expect(displayName).toHaveAttribute('placeholder', 'e.g. GPT-5.4')
@@ -1981,11 +2027,11 @@ test('Models empty state is global, never names an arbitrary provider, and point
   await expect(main).not.toContainText('Beta service')
   await expect(main.getByRole('link', { name: 'Browse provider models', exact: true })).toHaveAttribute(
     'href',
-    '/providers',
+    '/admin/providers',
   )
   await expect(main.getByRole('link', { name: 'Add a model manually', exact: true })).toHaveAttribute(
     'href',
-    '/models/new',
+    '/admin/models/new',
   )
 
   // 只有一个供应商时直接进入它的模型清单。
@@ -1993,7 +2039,7 @@ test('Models empty state is global, never names an arbitrary provider, and point
   await page.reload()
   await expect(main.getByRole('link', { name: 'Browse provider models', exact: true })).toHaveAttribute(
     'href',
-    '/providers/alpha?view=models',
+    '/admin/providers/alpha?view=models',
   )
 
   // 没有供应商时仍先引导连接供应商。

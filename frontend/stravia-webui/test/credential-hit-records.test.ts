@@ -292,7 +292,9 @@ describe('reusePageBounds', () => {
 
 describe('requestLogPath', () => {
   test('links to the request observation and keeps the credential highlight entry', () => {
-    expect(requestLogPath('interaction/a b')).toBe('/logs?interaction=interaction%2Fa%20b&highlight=credential-hits')
+    expect(requestLogPath('interaction/a b')).toBe(
+      '/admin/logs?interaction=interaction%2Fa%20b&highlight=credential-hits',
+    )
   })
 })
 

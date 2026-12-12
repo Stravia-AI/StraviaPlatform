@@ -84,7 +84,7 @@ const visibleModels = $derived(
 )
 // 只有一个供应商时直接进入它的模型清单；否则先到供应商列表选择。
 const providerModelsHref = $derived(
-  providers.length === 1 ? `/providers/${encodeURIComponent(providers[0].id)}?view=models` : '/providers',
+  providers.length === 1 ? `/admin/providers/${encodeURIComponent(providers[0].id)}?view=models` : '/admin/providers',
 )
 
 // 先读取全部查询状态，避免短路跳过订阅后错过先完成的依赖。
@@ -241,7 +241,7 @@ function destinationSummary(model: Route): RouteDestinationSummary {
 
 function openModel(model: Route, event: MouseEvent): void {
   if (event.target instanceof Element && event.target.closest('a, button, [role="button"]')) return
-  void goto(resolve(`models/${encodeURIComponent(model.model_id)}`))
+  void goto(resolve(`admin/models/${encodeURIComponent(model.model_id)}`))
 }
 
 function handleModelTableRowClick({ event, original }: DataTableRowPointerEvent<Route>): void {
@@ -321,7 +321,7 @@ async function retryConflictDelete(): Promise<void> {
   </Button>
   {#if models.length > 0}
     <Button
-      href="/models/new"
+      href="/admin/models/new"
       disabled={!hasBackends || (providersQuery.isPending && (!workersEnabled || workersQuery.isPending))}>
       <PlusIcon data-icon="inline-start" />{m.common_add_model()}
     </Button>
@@ -459,17 +459,17 @@ async function retryConflictDelete(): Promise<void> {
         </Empty.Header>
         <Empty.Content>
           {#if !hasBackends}
-            <Button href="/providers">{m.models_go_model_services()}</Button>
+            <Button href="/admin/providers">{m.models_go_model_services()}</Button>
             {#if workersEnabled}
-              <Button href="/workers" variant="outline">{m.model_editor_manage_workers()}</Button>
+              <Button href="/admin/workers" variant="outline">{m.model_editor_manage_workers()}</Button>
             {/if}
           {:else if providers.length > 0}
             <Button href={providerModelsHref}>{m.models_browse_provider_models()}</Button>
-            <Button href="/models/new" variant="outline">{m.models_add_manually()}</Button>
+            <Button href="/admin/models/new" variant="outline">{m.models_add_manually()}</Button>
           {:else}
-            <Button href="/models/new">{m.common_add_model()}</Button>
+            <Button href="/admin/models/new">{m.common_add_model()}</Button>
             {#if workersEnabled}
-              <Button href="/workers" variant="outline">{m.model_editor_manage_workers()}</Button>
+              <Button href="/admin/workers" variant="outline">{m.model_editor_manage_workers()}</Button>
             {/if}
           {/if}
         </Empty.Content>
@@ -506,7 +506,9 @@ async function retryConflictDelete(): Promise<void> {
         {#each visibleModels as model (model.id)}
           <div class="route-mobile-row">
             <div class="min-w-0">
-              <a class="block truncate font-medium" href={resolve(`models/${encodeURIComponent(model.model_id)}`)}>
+              <a
+                class="block truncate font-medium"
+                href={resolve(`admin/models/${encodeURIComponent(model.model_id)}`)}>
                 {effectiveModelDisplayName(model)}
               </a>
 

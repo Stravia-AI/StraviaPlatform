@@ -129,13 +129,13 @@ test('leaving the route with a draft asks first, for links and browser history',
   await expect(name).toHaveValue('Draft client')
 
   // 无草稿：直接离开。
-  await page.locator('a[href="/providers"]').first().click()
+  await page.locator('a[href="/admin/providers"]').first().click()
   await expect(page).toHaveURL(/\/providers$/)
   await page.goBack()
   await expect(page).toHaveURL(/\/api-keys\/key-draft$/)
 
   await name.fill('Renamed client')
-  await page.locator('a[href="/providers"]').first().click()
+  await page.locator('a[href="/admin/providers"]').first().click()
   await expect(discardDialog(page)).toBeVisible()
   await expect(page).toHaveURL(/\/api-keys\/key-draft$/)
   await discardDialog(page).getByRole('button', { name: 'Keep editing' }).click()

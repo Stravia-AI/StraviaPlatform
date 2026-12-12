@@ -1500,6 +1500,7 @@ impl UsageStatsStore for MemoryStorage {
     async fn stats_by_api_key(
         &self,
         window: crate::db::models::StatsWindow,
+        _project_id: Option<&str>,
     ) -> anyhow::Result<Vec<ApiKeyStats>> {
         window.validate()?;
         Ok(vec![])

@@ -10,14 +10,15 @@ async function prepareLocalePage(page: Page, languages: string[], savedLocale?: 
       Object.defineProperty(navigator, 'languages', { configurable: true, value: clientLanguages })
       Object.defineProperty(navigator, 'language', { configurable: true, value: clientLanguages[0] ?? '' })
 
-      if (locale === undefined) localStorage.removeItem('stravia-locale')
-      else localStorage.setItem('stravia-locale', locale)
+      if (locale !== undefined) localStorage.setItem('stravia-locale', locale)
     },
     { clientLanguages: languages, locale: savedLocale },
   )
 
   await page.route('**/api/v1/**', async (route) => {
     const path = new URL(route.request().url()).pathname
+    if (path.endsWith('/projects/default'))
+      return route.fulfill({ json: { data: { id: 'default', name: 'Default', is_enabled: true } } })
     if (path.endsWith('/startup')) {
       await route.fulfill({ json: { status: 'ready', progress: null } })
       return
@@ -45,7 +46,7 @@ test('document declares the saved UI language before application modules load an
 for (const clientLocale of ['zh-CN', 'zh-SG', 'zh-Hans']) {
   test(`first visit selects and persists Simplified Chinese for ${clientLocale}`, async ({ page }) => {
     await prepareLocalePage(page, [clientLocale, 'en-US'])
-    await page.goto('/')
+    await page.goto('/projects/default/chat')
 
     await expect(page.getByRole('heading', { name: '新对话', exact: true })).toBeVisible()
     await expect(page.locator('html')).toHaveAttribute('lang', 'zh-CN')
@@ -56,7 +57,7 @@ for (const clientLocale of ['zh-CN', 'zh-SG', 'zh-Hans']) {
 for (const clientLocale of ['zh-TW', 'zh-HK', 'zh-Hant']) {
   test(`first visit keeps English for unsupported Traditional Chinese ${clientLocale}`, async ({ page }) => {
     await prepareLocalePage(page, [clientLocale])
-    await page.goto('/')
+    await page.goto('/projects/default/chat')
 
     await expect(page.getByRole('heading', { name: 'New conversation', exact: true })).toBeVisible()
     await expect(page.locator('html')).toHaveAttribute('lang', 'en-US')
@@ -66,7 +67,7 @@ for (const clientLocale of ['zh-TW', 'zh-HK', 'zh-Hant']) {
 
 test('saved language takes precedence over the client locale', async ({ page }) => {
   await prepareLocalePage(page, ['zh-CN'], 'en-US')
-  await page.goto('/')
+  await page.goto('/projects/default/chat')
 
   await expect(page.getByRole('heading', { name: 'New conversation', exact: true })).toBeVisible()
   await expect(page.locator('html')).toHaveAttribute('lang', 'en-US')
@@ -105,17 +106,64 @@ test('Login switches language without navigation or losing form state', async ({
   expect(navigationCount).toBe(0)
 })
 
-test('Settings uses the shared language selector and updates immediately', async ({ page }) => {
-  await prepareLocalePage(page, ['en-US'], 'en-US')
+test('keyboard access to personal preferences persists across reloads and projects', async ({ page }) => {
   await prepareApp(page)
-  await page.goto('/settings')
-
-  await expect(page.getByRole('heading', { name: 'Settings', exact: true })).toBeVisible()
-  await page.locator('#interface-language').getByRole('radio', { name: '简体中文', exact: true }).click()
-
-  await expect(page.getByRole('heading', { name: '设置', exact: true })).toBeVisible()
+  await page.route('**/api/v1/projects/{alpha,beta}', async (route) => {
+    const id = new URL(route.request().url()).pathname.split('/').at(-1)
+    await route.fulfill({
+      json: {
+        data: {
+          id,
+          name: id,
+          description: '',
+          is_default: false,
+          is_enabled: true,
+          rpm_limit: null,
+          allow_all_models: true,
+          model_ids: [],
+          feature_overrides: {},
+          api_key_count: 0,
+          created_at: '2026-08-17T00:00:00Z',
+          updated_at: '2026-08-17T00:00:00Z',
+        },
+      },
+    })
+  })
+  await page.route('**/api/v1/currency', (route) => route.fulfill({ json: { data: { custom: null } } }))
+  await page.route('**/api/v1/projects/*/effective-config', (route) => {
+    const project_id = new URL(route.request().url()).pathname.split('/').at(-2)
+    const inherited = { mode: 'inherit', override: { mode: 'inherit' }, effective: { enabled: false } }
+    const generation = { ...inherited, validation: { valid: false, code: 'media_generation_no_eligible_routes' } }
+    return route.fulfill({
+      json: {
+        data: {
+          project_id,
+          web_search: inherited,
+          media_understanding: { image: inherited, audio: inherited },
+          media_generation: { image: generation, speech: generation },
+          reversible_redaction: {
+            ...inherited,
+            effective: { enabled: false, disabled_builtin_rules: [], global_custom_rule_overrides: {} },
+          },
+        },
+      },
+    })
+  })
+  await page.goto('/projects/alpha')
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('alpha')
+  await page.getByRole('button', { name: 'Collapse navigation' }).press('Enter')
+  await page.getByRole('link', { name: 'Personal settings' }).press('Enter')
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('Personal settings')
+  await page.getByRole('radio', { name: 'Dark', exact: true }).click()
+  await page.getByRole('radio', { name: '简体中文', exact: true }).click()
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('个人设置')
+  await page.reload()
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('个人设置')
+  await page.goto('/projects/beta')
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('beta')
+  await expect(page.getByRole('link', { name: '个人设置' })).toBeVisible()
   await expect(page.locator('html')).toHaveAttribute('lang', 'zh-CN')
-  await expect.poll(() => page.evaluate(() => localStorage.getItem('stravia-locale'))).toBe('zh-CN')
+  await expect(page.locator('html')).toHaveClass(/\bdark\b/)
 })
 
 test('localized Request Records keep one local timestamp across canvas and detail', async ({ page }) => {
@@ -198,10 +246,10 @@ test('localized Request Records keep one local timestamp across canvas and detai
 test('known backend errors localize while unknown diagnostics remain visible', async ({ page }) => {
   await prepareLocalePage(page, ['zh-CN'], 'zh-CN')
   let error = JSON.stringify({ code: 'AUTH_SESSION_REPLACED', message: 'internal replacement diagnostic' })
-  await page.route('**/api/v1/providers', async (route) => {
+  await page.route('**/api/v1/projects/default/models', async (route) => {
     await route.fulfill({ status: 400, json: { error } })
   })
-  await page.goto('/')
+  await page.goto('/projects/default/chat')
 
   await expect(page.getByText('此次 OAuth 登录已被新的登录取代，请继续完成最新的登录。')).toBeVisible()
   await expect(page.getByText('internal replacement diagnostic')).toHaveCount(0)

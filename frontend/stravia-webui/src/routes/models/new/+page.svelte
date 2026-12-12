@@ -28,7 +28,7 @@ const initialModelId = $derived(page.url.searchParams.get('model') ?? '')
       message={localizeBackendErrorMessage(providersQuery.error)}
       retry={() => providersQuery.refetch()}
       retrying={providersQuery.isFetching} />
-    <Button href="/models" variant="outline">{m.models_back_models()}</Button>
+    <Button href="/admin/models" variant="outline">{m.models_back_models()}</Button>
   </div>
 {:else}
   <ModelEditor providers={providersQuery.data ?? []} {initialProviderId} {initialModelId} />

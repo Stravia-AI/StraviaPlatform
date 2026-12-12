@@ -197,8 +197,13 @@ class MemoryStore implements ConversationStore {
   preferences: ConsoleChatPreferences = {}
   failure: Error | null = null
   gate?: Promise<void>
-  load() {
-    return Promise.resolve(structuredClone({ conversations: this.conversations, preferences: this.preferences }))
+  load(projectId: string | null) {
+    return Promise.resolve(
+      structuredClone({
+        conversations: this.conversations.filter((c) => (c.projectId ?? null) === projectId),
+        preferences: this.preferences,
+      }),
+    )
   }
   async saveConversation(conversation: ConsoleConversation) {
     if (this.gate) await this.gate
@@ -226,7 +231,7 @@ function harness(
     keys?: ConsoleApiKey[]
     models?: Route[]
     store?: MemoryStore
-    providers?: { id: string; is_enabled: boolean }[]
+    projectId?: string
     generateTitle?: ConsoleChatControllerOptions['generateTitle']
     onSnapshot?: (snapshot: ConsoleChatSnapshot) => void
     script?: (
@@ -236,11 +241,7 @@ function harness(
   } = {},
 ) {
   const store = options.store ?? new MemoryStore()
-  const state = {
-    apiKeys: options.keys ?? [key()],
-    models: options.models ?? [model()],
-    providers: options.providers ?? [{ id: 'provider', is_enabled: true }],
-  }
+  const state = { apiKeys: options.keys ?? [key()], models: options.models ?? [model()] }
   const requests: { apiKey: string; request: ConsoleResponsesRequest; signal: AbortSignal }[] = []
   let clock = Date.parse('2026-01-01T00:00:00Z')
   let id = 0
@@ -262,6 +263,7 @@ function harness(
     },
   }
   const controller = new ConsoleChatController({
+    projectId: options.projectId ?? 'default',
     store,
     catalog,
     transport,
@@ -308,6 +310,22 @@ describe('selection and onboarding', () => {
     expect(await h.controller.send('Text response')).toBe(true)
     expect(h.requests[0].request.model).toBe('model-a')
   })
+  test('a moved identity cannot take a conversation, even when the same key becomes eligible elsewhere', async () => {
+    const original = harness()
+    await original.controller.start()
+    await original.controller.send('Only for the original project')
+    const id = original.controller.snapshot.currentConversationId!
+    original.state.apiKeys = []
+    await original.controller.refreshCatalog()
+    expect(await original.controller.send('Do not continue')).toBe(false)
+    expect(original.controller.findConversations('original project').map((item) => item.id)).toEqual([id])
+    const moved = harness({ projectId: 'other', store: original.store, keys: [key('key-a', { project_id: 'other' })] })
+    await moved.controller.start()
+    moved.controller.openConversation(id)
+    expect(moved.controller.snapshot.missingConversation).toBe(true)
+    expect(moved.controller.findConversations('original project')).toEqual([])
+    expect(await moved.controller.send('Do not continue')).toBe(false)
+  })
   test('a catalog without inference requires an inference model before requesting a Key', async () => {
     const h = harness({
       keys: [],
@@ -344,13 +362,6 @@ describe('selection and onboarding', () => {
     expect(restored.requests[0].request.model).toBe('model-b')
     expect(restored.requests[0].request.input).toEqual([{ role: 'user', content: 'Original question' }])
   })
-  test('enabled models without an enabled target on an enabled service require configuration recovery', async () => {
-    const h = harness({ models: [model('route-a', { targets: [] })] })
-    await h.controller.start()
-    expect(h.controller.snapshot.blocker).toBe('disabled-models')
-    await h.controller.send('Cannot reach an upstream')
-    expect(h.requests).toEqual([])
-  })
   test('disabled and expired identities are excluded and block sending when no valid keys remain', async () => {
     const h = harness({
       keys: [key('disabled', { is_enabled: false }), key('expired', { expires_at: '2025-12-31 23:59:59' })],
@@ -379,8 +390,6 @@ describe('selection and onboarding', () => {
     expect(reloaded.controller.snapshot.selectedModelId).toBe('route-b')
   })
   const blockers: [Parameters<typeof harness>[0], ConsoleChatBlocker][] = [
-    [{ providers: [] }, 'no-services'],
-    [{ providers: [{ id: 'p', is_enabled: false }], models: [] }, 'disabled-services'],
     [{ models: [], keys: [] }, 'no-models'],
     [{ models: [model('route-a', { is_enabled: false })], keys: [] }, 'disabled-models'],
     [{ keys: [] }, 'no-keys'],
@@ -1200,7 +1209,7 @@ describe('stream lifecycle and races', () => {
       available = false
       override load() {
         if (!this.available) return Promise.reject(new Error('History is temporarily unavailable'))
-        return super.load()
+        return super.load('default')
       }
     }
     const store = new RecoverableStore()
@@ -1309,11 +1318,11 @@ describe('failures, authorization and local history', () => {
     await rejects(remove, /Deletion unavailable/)
     expect(h.controller.snapshot.currentConversationId).toBe(id)
     expect(h.controller.snapshot.conversations[0].title).toBe('Keep me until deletion succeeds')
-    expect((await store.load()).conversations[0].id).toBe(id)
+    expect((await store.load('default')).conversations[0].id).toBe(id)
     store.unavailable = false
     await remove()
     expect(h.controller.snapshot.conversations).toEqual([])
-    expect((await store.load()).conversations).toEqual([])
+    expect((await store.load('default')).conversations).toEqual([])
   })
   test('a failed rename retains the saved title and reports failure', async () => {
     const h = harness()
@@ -1325,7 +1334,7 @@ describe('failures, authorization and local history', () => {
       /Storage unavailable/,
     )
     expect(h.controller.snapshot.currentConversation!.title).toBe('Original title')
-    expect((await h.store.load()).conversations[0].title).toBe('Original title')
+    expect((await h.store.load('default')).conversations[0].title).toBe('Original title')
   })
   test.each(['delete', 'clearAll'] as const)('edits cannot resurrect history while %s is pending', async (command) => {
     const entered = deferred<void>()
@@ -1355,7 +1364,7 @@ describe('failures, authorization and local history', () => {
     const renaming = h.controller.rename(id, 'Do not resurrect')
     release.resolve()
     await Promise.all([deleting, renaming])
-    expect((await store.load()).conversations).toEqual([])
+    expect((await store.load('default')).conversations).toEqual([])
   })
   test.each([true, false])('stream checkpoints keep committed titles when rename fails=%s', async (fails) => {
     const renameEntered = deferred<void>()
@@ -1417,7 +1426,7 @@ describe('failures, authorization and local history', () => {
     else await renaming
     await checkpointSaved.promise
     try {
-      expect((await store.load()).conversations[0].title).toBe(fails ? 'Original title' : 'Proposed title')
+      expect((await store.load('default')).conversations[0].title).toBe(fails ? 'Original title' : 'Proposed title')
     } finally {
       finish.resolve()
       await sending

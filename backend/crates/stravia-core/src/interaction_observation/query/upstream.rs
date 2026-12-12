@@ -134,6 +134,9 @@ macro_rules! upstream_error_rows {
                 .push(" FROM (")
                 .push(&select)
                 .push(") f WHERE 1=1");
+            if let Some(project_id) = &q.project_id {
+                sql.push(" AND f.project_id=").push_bind(project_id);
+            }
             if let Some(id) = identity {
                 sql.push(" AND f.id=").push_bind(id);
             } else {
@@ -158,9 +161,7 @@ macro_rules! upstream_error_rows {
                         .push_bind(key)
                         .push(")");
                 }
-                if let Some(project_id) = &q.project_id {
-                    sql.push(" AND f.project_id=").push_bind(project_id);
-                }
+
                 if let Some(outcome) = &q.outcome {
                     sql.push(" AND f.outcome=").push_bind(outcome);
                 }
@@ -205,8 +206,9 @@ impl super::super::InteractionObservation {
     pub(crate) async fn upstream_error_detail(
         &self,
         id: &str,
+        project_id: Option<String>,
     ) -> anyhow::Result<Option<UpstreamErrorDetail>> {
-        self.inner.store.upstream_error_detail(id).await
+        self.inner.store.upstream_error_detail(id, project_id).await
     }
 }
 
@@ -280,8 +282,12 @@ impl ObservationStore {
     pub async fn upstream_error_detail(
         &self,
         id: &str,
+        project_id: Option<String>,
     ) -> anyhow::Result<Option<UpstreamErrorDetail>> {
-        let q = UpstreamErrorQuery::default();
+        let q = UpstreamErrorQuery {
+            project_id,
+            ..Default::default()
+        };
         let window = query_window(None, None, None, None)?;
         let cursor: Option<&UpstreamErrorCursor> = None;
         let (_, rows) = match self {

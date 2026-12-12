@@ -990,6 +990,7 @@ export class ObservationWorkspaceController {
             ),
           ]
       state.sequence = page.snapshot_sequence
+      this.#ensureStream(page.snapshot_sequence)
       state.total = page.total
       state.cursor = page.next_cursor
       state.error = undefined
@@ -1191,9 +1192,14 @@ export class ObservationWorkspaceController {
       this.#resetRecoveryPending = false
       this.#stream?.setCursor(page.snapshot_sequence)
     }
-    if (!this.#stream) {
+    this.#ensureStream(page.snapshot_sequence)
+  }
+
+  // A deep-linked error tab has no forest snapshot; subscribe from its own page instead.
+  #ensureStream(sequence: number): void {
+    if (!this.#disposed && !this.#stream) {
       this.#stream = this.#subscribe(
-        page.snapshot_sequence,
+        sequence,
         (update) => {
           if (update.type === 'reset_required') return this.#onStreamUpdate(update)
           void this.#onStreamUpdate(update).catch((error) => {

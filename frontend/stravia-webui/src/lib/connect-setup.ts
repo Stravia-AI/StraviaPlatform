@@ -1,7 +1,16 @@
 import { createContext } from 'svelte'
-import type { ClaudeModelMappings, CliToolId, CodeImageOptions, CodeLanguage, CodeProtocol } from '#lib/connect.js'
+import type {
+  ClaudeModelMappings,
+  CliToolId,
+  CodeImageOptions,
+  CodeLanguage,
+  CodeProtocol,
+  OmpSettings,
+} from '#lib/connect.js'
 
+/** Non-secret choices held while visiting setup resources in the originating project. */
 export interface ConnectDraft {
+  projectId: string
   tab: 'cli' | 'code' | 'mcp'
   codeLanguage: CodeLanguage
   codeProtocol: CodeProtocol
@@ -10,6 +19,7 @@ export interface ConnectDraft {
   codeImageOptions?: CodeImageOptions
   cliToolId: CliToolId
   cliKeyId: string
+  ompSettings?: OmpSettings
   claudeModelIds: Record<keyof ClaudeModelMappings, string>
   mcpKeyId?: string
   mcpSnippetFormat?: 'json' | 'curl'

@@ -1,293 +1,303 @@
 <script lang="ts">
-import * as m from '#lib/paraglide/messages.js'
-import { goto } from '$app/navigation'
+import { untrack } from 'svelte'
 import { resolve } from '$app/paths'
-import { page } from '$app/state'
-import { createQuery, useQueryClient } from '@tanstack/svelte-query'
-import PlusIcon from '@lucide/svelte/icons/plus'
-import Trash2Icon from '@lucide/svelte/icons/trash-2'
-import { toast } from 'svelte-sonner'
-
-import { admin, capabilitiesQueryOptions, isResourceConflictError } from '#lib/admin-client.js'
-import type { ResourceConflictError } from '#lib/auth.js'
+import { createQuery } from '@tanstack/svelte-query'
+import * as m from '#lib/paraglide/messages.js'
+import { buildActivityGrid, buildAvailabilitySummary } from '#lib/stats-chart.js'
+import { formatAmount, formatLowerBoundMoney, hasMoneyRecords, displayCurrency } from '#lib/money.js'
+import { formatPercent, formatCompactCount, formatLogTime } from '#lib/format.js'
+import { clientErrorTypeLabel, observationStatusLabel } from '#lib/observation-labels.js'
+import MetricStrip from '#lib/components/metric-strip.svelte'
+import TokenActivityBars from '#lib/components/token-activity-bars.svelte'
+import { Skeleton } from '#lib/components/ui/skeleton/index.js'
+import { admin, currencyQueryOptions } from '#lib/admin-client.js'
+import { adminPath } from '#lib/admin-workspace.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
-import { ensureBuildExtensionsRegistered } from '#lib/extensions/index.js'
-import type { ApiKey, Project } from '#lib/types.js'
-import ApiKeyEditor from '#lib/components/api-key-editor.svelte'
-import ExtensionSlot from '#lib/components/extension-slot.svelte'
+import { eligibleConnectKeys, projectReadOnlyReason } from '#lib/connect.js'
+import { getProjectWorkspace, projectPath } from '#lib/project-workspace.js'
+import { overviewWindow } from '#lib/overview-window.svelte.js'
 import PageHeader from '#lib/components/page-header.svelte'
-import ProjectOverviewTab from '#lib/components/project-overview-tab.svelte'
-import ProjectAdvancedFeaturesTab from '#lib/components/project-advanced-features-tab.svelte'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import StatusIndicator from '#lib/components/status-indicator.svelte'
-import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js'
 import { Badge } from '#lib/components/ui/badge/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
-import { Skeleton } from '#lib/components/ui/skeleton/index.js'
-import * as Tabs from '#lib/components/ui/tabs/index.js'
 
-const extensions = ensureBuildExtensionsRegistered()
-const queryClient = useQueryClient()
-const projectId = $derived(page.params.id ?? '')
+const currentProject = getProjectWorkspace()
+const project = $derived(currentProject())
+// ProjectScope is keyed by project. Keep late responses bound to their original scope.
+const projectId = untrack(() => currentProject().id)
+const path = (task: string) => projectPath(projectId, task)
 
-const capabilitiesQuery = createQuery(() => capabilitiesQueryOptions())
-const capabilities = $derived(capabilitiesQuery.data?.capabilities ?? [])
-const extensionTabs = $derived(extensions.activeProjectDetailTabs(capabilities))
-
-const projectQuery = createQuery(() => ({
-  queryKey: ['project', projectId],
-  queryFn: () => admin.projects.get(projectId),
-  enabled: Boolean(projectId),
+const currentWindow = overviewWindow()
+const range = $derived(currentWindow())
+const filter = { project_ids: [projectId] }
+const overview = createQuery(() => {
+  const view = range
+  return {
+    queryKey: ['project-overview', projectId, view],
+    queryFn: () => admin.stats.overview(view, filter),
+    gcTime: 0,
+  }
+})
+const models = createQuery(() => ({
+  queryKey: ['project-models', projectId],
+  queryFn: () => admin.projects.models(projectId),
+  staleTime: 0,
+  gcTime: 0,
 }))
-const apiKeysQuery = createQuery(() => ({
+const clients = $derived(
+  models.data?.filter(
+    (model) => model.is_enabled && (model.purpose === 'inference' || model.purpose === 'image_generation'),
+  ),
+)
+const needsModel = $derived(clients?.length === 0 && !projectReadOnlyReason(project))
+const providers = createQuery(() => ({
+  queryKey: ['providers'],
+  queryFn: admin.providers.list,
+  enabled: needsModel && project.allow_all_models,
+  staleTime: 0,
+}))
+const keys = createQuery(() => ({
   queryKey: ['api-keys', { projectId }],
   queryFn: () => admin.apiKeys.listByProject(projectId),
-  enabled: Boolean(projectId),
+  enabled: !!clients?.length && !projectReadOnlyReason(project),
+  staleTime: 0,
+  gcTime: 0,
 }))
-const modelsQuery = createQuery(() => ({ queryKey: ['models'], queryFn: admin.models.list }))
-
-const project = $derived(projectQuery.data)
-const projectApiKeys = $derived(apiKeysQuery.data ?? [])
-const models = $derived(modelsQuery.data ?? [])
-
-const validViews = $derived(['overview', 'features', 'api-keys', ...extensionTabs.map((tab) => tab.view)])
-const requestedView = $derived(page.url.searchParams.get('view') ?? 'overview')
-const activeView = $derived(validViews.includes(requestedView) ? requestedView : 'overview')
-
-let deleteOpen = $state(false)
-let deleting = $state(false)
-let conflictOpen = $state(false)
-let conflictTitle = $state('')
-let conflictMessage = $state('')
-let conflictBlockers = $state<ResourceConflictError['blockers']>([])
-
-let keyEditorOpen = $state(false)
-let editingKey = $state<ApiKey>()
-let keyEditorSession = $state(0)
-
-function selectView(nextView: string): void {
-  const url = new URL(page.url.href)
-  if (nextView === 'overview') {
-    url.searchParams.delete('view')
-  } else {
-    url.searchParams.set('view', nextView)
+const allocation = adminPath('projects/' + encodeURIComponent(projectId))
+const nextStep = $derived.by(() => {
+  if (projectReadOnlyReason(project)) return { href: allocation, label: m.projects_overview_review_access() }
+  if (!clients) return
+  if (!clients.length) {
+    if (!project.allow_all_models) return { href: allocation, label: m.projects_overview_review_models() }
+    if (!providers.data || providers.isFetching) return
+    return providers.data.some((provider) => provider.is_enabled)
+      ? { href: adminPath('models'), label: m.common_add_model() }
+      : { href: adminPath('providers'), label: m.common_connect_model_service() }
   }
-  void goto(resolve(`projects/${encodeURIComponent(projectId)}${url.search}`), { replaceState: true })
-}
+  if (!keys.data) return
+  if (!eligibleConnectKeys(keys.data, clients, [project]).length)
+    return { href: path('api-keys'), label: keys.data.length ? m.projects_tab_api_keys() : m.common_create_api_key() }
+  if (overview.data?.total_requests === 0 && !Number(project.spend?.spent))
+    return { href: path('connect'), label: m.app_shell_nav_connect_apps(), hint: m.projects_overview_client_hint() }
+})
+const setupFailure = $derived(
+  models.error
+    ? models
+    : needsModel && project.allow_all_models && providers.error
+      ? providers
+      : clients?.length && keys.error
+        ? keys
+        : undefined,
+)
 
-async function confirmDelete(): Promise<void> {
-  if (!project || deleting) return
-  deleting = true
-  try {
-    await admin.projects.delete(project.id)
-    deleteOpen = false
-    await queryClient.invalidateQueries({ queryKey: ['projects'] })
-    toast.success(m.projects_deleted())
-    await goto(resolve('/projects'))
-  } catch (error) {
-    if (isResourceConflictError(error)) {
-      deleteOpen = false
-      conflictTitle = m.projects_delete()
-      conflictMessage = localizeBackendErrorMessage(error)
-      conflictBlockers = error.blockers
-      conflictOpen = true
-    } else {
-      toast.error(localizeBackendErrorMessage(error))
-    }
-  } finally {
-    deleting = false
+const currency = createQuery(() => ({ ...currencyQueryOptions(), enabled: !overview.data && overview.isError }))
+const symbol = $derived(
+  overview.data?.currency?.symbol ?? (currency.data === undefined ? undefined : displayCurrency(currency.data).symbol),
+)
+function budgetValue(amount: string | null | undefined) {
+  if (amount === null) return m.api_key_editor_unlimited()
+  return amount === undefined || !symbol ? '—' : formatAmount(amount, symbol)
+}
+const metrics = $derived.by(() => {
+  const data = overview.data
+  if (!data) return []
+  return [
+    {
+      label: m.stats_billed_usage(),
+      value: hasMoneyRecords(data.billing) ? formatLowerBoundMoney(data.billing, data.currency) : '—',
+    },
+    { label: m.common_total_requests(), value: formatCompactCount(data.total_requests) },
+    { label: m.stats_input_tokens(), value: formatCompactCount(data.total_input_tokens) },
+    { label: m.stats_output_tokens(), value: formatCompactCount(data.total_output_tokens) },
+    { label: m.stats_final_success_rate(), value: formatPercent(buildAvailabilitySummary(data).final) },
+  ]
+})
+const budget = $derived([
+  { label: m.projects_spend_limit(), value: budgetValue(project.spend_limit) },
+  { label: m.spend_spent(), value: budgetValue(project.spend?.spent) },
+  { label: m.api_keys_available_balance(), value: budgetValue(project.spend_available) },
+])
+const series = createQuery(() => {
+  const view = range
+  return {
+    queryKey: ['project-activity', projectId, view],
+    queryFn: () => admin.stats.series(view, 3600, filter),
+    gcTime: 0,
   }
-}
-
-function openKeyEditor(apiKey?: ApiKey): void {
-  editingKey = apiKey
-  keyEditorSession += 1
-  keyEditorOpen = true
-}
-
-function canDeleteProject(target: Project): boolean {
-  return !target.is_default && target.api_key_count === 0
-}
+})
+let width = $state(0)
+const grid = $derived(
+  buildActivityGrid(series.data ?? [], {
+    startMs: range.start_at,
+    endMs: range.end_at,
+    bucketMs: series.data?.[0]?.bucket_ms ?? 3600000,
+    rowCount: 1,
+  }),
+)
+const distribution = createQuery(() => {
+  const view = range
+  return {
+    queryKey: ['project-distribution', projectId, view],
+    queryFn: () => admin.stats.models(view, filter, 'route'),
+    gcTime: 0,
+  }
+})
+const observation = $derived({ ...range, project_id: projectId, limit: 5 })
+const recent = createQuery(() => {
+  const view = observation
+  return { queryKey: ['project-recent', view], queryFn: () => admin.observations.forest(view), gcTime: 0 }
+})
+const errors = createQuery(() => {
+  const view = observation
+  return { queryKey: ['project-errors', view], queryFn: () => admin.observations.clientErrors(view), gcTime: 0 }
+})
+const interactions = $derived(
+  recent.data?.roots
+    .flatMap((root) => root.interactions)
+    .sort((a, b) => b.started_at - a.started_at)
+    .slice(0, 5),
+)
+const windowQuery = $derived('?start_at=' + range.start_at + '&end_at=' + range.end_at)
+const usage = $derived(path('stats') + windowQuery)
+const logs = $derived(path('logs') + windowQuery)
+const errorLog = $derived(logs + '&tab=client-errors')
+const detail = (id: string) => logs + '&interaction=' + encodeURIComponent(id)
 </script>
 
-<svelte:head><title>{project?.name ?? m.projects_detail_title()} · Stravia</title></svelte:head>
+<svelte:head><title>{project.name} · Stravia</title></svelte:head>
 
 {#snippet headerActions()}
-  {#if project}
-    <div class="flex items-center gap-2">
-      {#if project.is_default}
-        <Badge variant="secondary">{m.projects_default_badge()}</Badge>
-      {/if}
-      <StatusIndicator
-        compact
-        label={project.is_enabled ? m.common_enabled_status() : m.common_disabled_status()}
-        tone={project.is_enabled ? 'healthy' : 'neutral'} />
-      {#if !project.is_default}
-        <Button
-          variant="outline"
-          size="sm"
-          disabled={!canDeleteProject(project)}
-          title={project.api_key_count > 0
-            ? m.projects_delete_has_keys({ count: project.api_key_count })
-            : m.projects_delete()}
-          onclick={() => (deleteOpen = true)}>
-          <Trash2Icon data-icon="inline-start" />{m.projects_delete()}
-        </Button>
-      {/if}
-    </div>
-  {/if}
+  <div class="flex flex-wrap items-center gap-2">
+    {#if project.is_default}<Badge variant="secondary">{m.projects_default_badge()}</Badge>{/if}
+    <StatusIndicator
+      compact
+      label={project.is_enabled ? m.common_enabled_status() : m.common_disabled_status()}
+      tone={project.is_enabled ? 'healthy' : 'neutral'} />
+    <Button href={resolve(path('settings'))} variant="outline" size="sm">{m.projects_settings()}</Button>
+  </div>
+{/snippet}
+
+{#snippet failure(query: { error: unknown; refetch: () => unknown; isFetching: boolean })}
+  <RequestFailure
+    message={localizeBackendErrorMessage(query.error)}
+    retry={() => query.refetch()}
+    retrying={query.isFetching} />
 {/snippet}
 
 <div class="route-page">
-  {#if projectQuery.error}
-    <PageHeader title={m.projects_detail_title()} />
-    <RequestFailure
-      title={m.projects_not_found()}
-      message={localizeBackendErrorMessage(projectQuery.error)}
-      retry={() => projectQuery.refetch()}
-      retrying={projectQuery.isFetching} />
-  {:else if projectQuery.isPending || !project}
-    <PageHeader title={m.projects_detail_title()} />
-    <div class="space-y-4 py-4">
-      <Skeleton class="h-10 w-72" />
-      <Skeleton class="h-48 w-full" />
-    </div>
-  {:else}
-    <PageHeader title={project.name} description={project.description || undefined} actions={headerActions} />
-
-    <Tabs.Root value={activeView} onValueChange={selectView} class="flex flex-1 flex-col gap-5">
-      <Tabs.List>
-        <Tabs.Trigger value="overview">{m.projects_tab_overview()}</Tabs.Trigger>
-        <Tabs.Trigger value="features">{m.projects_tab_features()}</Tabs.Trigger>
-        <Tabs.Trigger value="api-keys">
-          {m.projects_tab_api_keys()}
-          <Badge variant="secondary" class="ms-1.5 text-[11px]">{project.api_key_count}</Badge>
-        </Tabs.Trigger>
-        {#each extensionTabs as tab (tab.id)}
-          {@const badge = tab.badge?.(project)}
-          <Tabs.Trigger value={tab.view}>
-            {tab.label()}
-            {#if badge !== null && badge !== undefined && badge !== ''}
-              <Badge variant="secondary" class="ms-1.5 text-[11px]">{badge}</Badge>
-            {/if}
-          </Tabs.Trigger>
-        {/each}
-      </Tabs.List>
-
-      <Tabs.Content value="overview" class="max-w-2xl space-y-6">
-        <ProjectOverviewTab {project} {models} />
-      </Tabs.Content>
-
-      <Tabs.Content value="features" class="max-w-3xl space-y-6">
-        <ProjectAdvancedFeaturesTab {project} {capabilities} />
-      </Tabs.Content>
-
-      <Tabs.Content value="api-keys" class="space-y-4">
-        <div class="flex items-start justify-between gap-4">
-          <div>
-            <h2 class="text-base font-medium">{m.projects_api_keys_heading()}</h2>
-            <p class="mt-1 text-sm text-muted-foreground">{m.projects_api_keys_description()}</p>
-          </div>
-          <Button size="sm" onclick={() => openKeyEditor()}>
-            <PlusIcon data-icon="inline-start" />{m.common_create_api_key()}
-          </Button>
-        </div>
-
-        {#if apiKeysQuery.isPending}
-          <Skeleton class="h-24 w-full" />
-        {:else if projectApiKeys.length === 0}
-          <p class="rounded-md border border-dashed p-6 text-center text-sm text-muted-foreground">
-            {m.projects_api_keys_empty()}
-          </p>
-        {:else}
-          <div class="divide-y rounded-md border">
-            {#each projectApiKeys as apiKey (apiKey.id)}
-              <div class="flex items-center justify-between gap-4 px-4 py-3">
-                <div class="min-w-0">
-                  <button
-                    type="button"
-                    class="truncate text-sm font-medium hover:underline"
-                    onclick={() => openKeyEditor(apiKey)}>
-                    {apiKey.name}
-                  </button>
-                  <p class="font-technical mt-0.5 text-xs text-muted-foreground">{apiKey.id}</p>
-                </div>
-                <StatusIndicator
-                  compact
-                  label={apiKey.is_enabled ? m.common_enabled_status() : m.common_disabled_status()}
-                  tone={apiKey.is_enabled ? 'healthy' : 'neutral'} />
-              </div>
-            {/each}
-          </div>
-        {/if}
-      </Tabs.Content>
-
-      {#each extensionTabs as tab (tab.id)}
-        <Tabs.Content value={tab.view}>
-          {#await tab.component() then mod}
-            {@const ExtensionTabComponent = mod.default}
-            <ExtensionTabComponent {project} {capabilities} />
-          {/await}
-        </Tabs.Content>
-      {/each}
-
+  <PageHeader title={project.name} description={project.description || undefined} actions={headerActions} />
+  <div class="flex flex-wrap gap-2">
+    <Button href={resolve(path('models'))} variant="outline" size="sm">{m.project_models_title()}</Button>
+    <Button href={resolve(path('api-keys'))} variant="outline" size="sm">{m.projects_tab_api_keys()}</Button>
+    <Button href={resolve(path('connect'))} variant="outline" size="sm">{m.app_shell_nav_connect_apps()}</Button>
+  </div>
+  {#if setupFailure}
+    {@render failure(setupFailure)}
+  {:else if nextStep}
+    <section
+      aria-label={m.projects_overview_setup()}
+      class="route-section flex flex-wrap items-center justify-between gap-3 rounded-lg border p-4">
       <div>
-        <ExtensionSlot slot="project-detail:tabs" {capabilities} props={{ project, capabilities }} />
+        <h2 class="text-sm font-medium">{m.projects_overview_setup()}</h2>
+        {#if nextStep.hint}<p class="text-sm text-muted-foreground">{nextStep.hint}</p>{/if}
       </div>
-    </Tabs.Root>
+      <Button size="sm" href={resolve(nextStep.href)}>{nextStep.label}</Button>
+    </section>
   {/if}
+
+  <section class="route-section" aria-label={m.projects_overview_budget()}>
+    <h2 class="route-section-title">{m.projects_overview_budget()}</h2>
+    <MetricStrip metrics={budget} label={m.projects_overview_budget()} />
+    {#if currency.error}{@render failure(currency)}{/if}
+  </section>
+  <section class="route-section" aria-label={m.common_usage_summary()}>
+    <div class="route-section-header">
+      <h2 class="route-section-title">{m.stats_last_24h()}</h2>
+      <Button variant="link" size="sm" href={resolve(usage)}>{m.app_shell_nav_usage()}</Button>
+    </div>
+    {#if overview.error}{@render failure(overview)}
+    {:else}
+      <MetricStrip
+        {metrics}
+        loading={overview.isPending}
+        loadingLabel={m.stats_loading_analytics_metrics()}
+        placeholderCount={5} />
+      {#if overview.data?.total_requests === 0}<p class="text-sm text-muted-foreground">
+          {m.stats_send_first_request()}
+        </p>{/if}
+    {/if}
+  </section>
+  <div class="grid gap-6 @min-[52rem]/route-page:grid-cols-2">
+    <section class="route-section" aria-label={m.stats_token_activity()}>
+      <h2 class="route-section-title">{m.stats_token_activity()}</h2>
+      {#if series.error}{@render failure(series)}
+      {:else if series.isPending}<Skeleton class="h-40" />
+      {:else if !series.data?.length}<p class="text-sm text-muted-foreground">{m.stats_no_project_traffic()}</p>
+      {:else}<div class="flex h-40 min-w-0 flex-col" bind:clientWidth={width}>
+          <TokenActivityBars model={grid} widthPx={width} />
+        </div>{/if}
+    </section>
+    <section class="route-section" aria-label={m.projects_overview_model_distribution()}>
+      <h2 class="route-section-title">{m.projects_overview_model_distribution()}</h2>
+      {#if distribution.error}{@render failure(distribution)}
+      {:else if distribution.isPending}<Skeleton class="h-40" />
+      {:else}
+        {#each distribution.data?.slice(0, 5) ?? [] as model (model.canonical_id || model.model_id || model.model)}
+          {@render row(
+            model.model_id ? logs + '&model=' + encodeURIComponent(model.model_id) : usage,
+            model.model + (model.deleted ? ' · ' + m.stats_deleted_resource() : ''),
+            formatCompactCount(model.request_count),
+          )}
+        {:else}<p class="text-sm text-muted-foreground">{m.stats_no_model_traffic()}</p>{/each}
+      {/if}
+    </section>
+    <section class="route-section" aria-label={m.logs_recent_requests()}>
+      <div class="route-section-header">
+        <h2 class="route-section-title">{m.logs_recent_requests()}</h2>
+        <Button variant="link" size="sm" href={resolve(logs)}>{m.app_shell_nav_request_history()}</Button>
+      </div>
+      {#if recent.error}{@render failure(recent)}
+      {:else if recent.isPending}<Skeleton class="h-40" />
+      {:else}
+        {#each interactions ?? [] as request (request.id)}
+          {@render row(
+            detail(request.id),
+            request.first_model_display_name || request.first_route_id,
+            observationStatusLabel(request.status),
+            request.started_at,
+          )}
+        {:else}<p class="text-sm text-muted-foreground">{m.logs_no_requests_recorded()}</p>{/each}
+      {/if}
+    </section>
+    <section class="route-section" aria-label={m.observation_client_errors()}>
+      <h2 class="route-section-title">
+        <a href={resolve(errorLog)} class="hover:underline">{m.observation_client_errors()}</a>
+      </h2>
+      {#if errors.error}{@render failure(errors)}
+      {:else if errors.isPending}<Skeleton class="h-40" />
+      {:else}
+        {#each errors.data?.items ?? [] as error (error.kind + error.id)}
+          {@render row(
+            error.interaction_id ? detail(error.interaction_id) : errorLog,
+            error.model_display_name || error.model || error.request_id,
+            clientErrorTypeLabel(error.type),
+            error.started_at,
+          )}
+        {:else}<p class="text-sm text-muted-foreground">{m.observation_no_client_errors()}</p>{/each}
+      {/if}
+    </section>
+  </div>
 </div>
 
-{#if project}
-  {#key keyEditorSession}
-    <ApiKeyEditor
-      bind:open={keyEditorOpen}
-      apiKey={editingKey}
-      defaultProjectId={project.id}
-      onSaved={async () => {
-        await Promise.all([
-          queryClient.invalidateQueries({ queryKey: ['project', project.id] }),
-          queryClient.invalidateQueries({ queryKey: ['api-keys', { projectId: project.id }] }),
-        ])
-      }} />
-  {/key}
-{/if}
-
-<AlertDialog.Root bind:open={deleteOpen}>
-  <AlertDialog.Content>
-    <AlertDialog.Header>
-      <AlertDialog.Title>{m.projects_delete_confirm_title()}</AlertDialog.Title>
-      <AlertDialog.Description>
-        {m.projects_delete_confirm_description({ name: project?.name ?? '' })}
-      </AlertDialog.Description>
-    </AlertDialog.Header>
-    <AlertDialog.Footer>
-      <AlertDialog.Cancel disabled={deleting}>{m.common_cancel()}</AlertDialog.Cancel>
-      <AlertDialog.Action variant="destructive" disabled={deleting} onclick={() => void confirmDelete()}>
-        {m.projects_delete()}
-      </AlertDialog.Action>
-    </AlertDialog.Footer>
-  </AlertDialog.Content>
-</AlertDialog.Root>
-
-<AlertDialog.Root bind:open={conflictOpen}>
-  <AlertDialog.Content>
-    <AlertDialog.Header>
-      <AlertDialog.Title>{conflictTitle}</AlertDialog.Title>
-      <AlertDialog.Description>{conflictMessage}</AlertDialog.Description>
-    </AlertDialog.Header>
-    {#if conflictBlockers.length > 0}
-      <ul class="space-y-1 text-sm">
-        {#each conflictBlockers as blocker (blocker.id)}
-          <li class="flex items-center justify-between rounded border px-3 py-1.5">
-            <span class="truncate font-medium">{blocker.label}</span>
-            <span class="font-technical text-xs text-muted-foreground">{blocker.kind}</span>
-          </li>
-        {/each}
-      </ul>
-    {/if}
-    <AlertDialog.Footer>
-      <AlertDialog.Action onclick={() => (conflictOpen = false)}>{m.common_close()}</AlertDialog.Action>
-    </AlertDialog.Footer>
-  </AlertDialog.Content>
-</AlertDialog.Root>
+{#snippet row(href: string, label: string, value: string, timestamp?: number)}
+  <a class="flex min-w-0 items-center justify-between gap-3 border-b py-2 text-sm hover:underline" href={resolve(href)}>
+    <span class="min-w-0">
+      <span class="block truncate">{label}</span>
+      {#if timestamp != null}<span class="text-xs text-muted-foreground tabular-nums">
+          {formatLogTime(timestamp)}
+        </span>{/if}
+    </span>
+    <span class="shrink-0 tabular-nums">{value}</span>
+  </a>
+{/snippet}

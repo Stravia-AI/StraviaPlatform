@@ -466,7 +466,7 @@ function handleToggleEnabled(
               <p class="text-sm font-medium text-foreground">{m.model_editor_no_workers_registered()}</p>
               <p class="text-xs text-muted-foreground">{m.model_editor_no_workers_hint()}</p>
               {#if allowWorkers}
-                <Button href="/workers" variant="outline" size="sm">
+                <Button href="/admin/workers" variant="outline" size="sm">
                   {m.model_editor_manage_workers()}
                 </Button>
               {/if}

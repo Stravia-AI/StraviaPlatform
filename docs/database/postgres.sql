@@ -3173,7 +3173,10 @@ UNION ALL
 UNION ALL
  SELECT 'attempt'::text AS source_kind,
     a.id AS source_id,
-    'api_key'::text AS scope,
+        CASE
+            WHEN (dimensions.scoped = 1) THEN ('project_api_key:'::text || COALESCE(NULLIF(a.project_id, ''::text), t.project_id))
+            ELSE 'api_key'::text
+        END AS scope,
     COALESCE(t.api_key_id, ''::text) AS identity,
     ((t.started_at / 900000) * 900000) AS bucket_start,
     t.api_key_id AS entity_id,
@@ -3383,8 +3386,12 @@ UNION ALL
             END) <> 'inference'::text)) THEN 1
             ELSE 0
         END AS tps_excluded_attempt_count
-   FROM (public.target_attempt_observations a
+   FROM ((public.target_attempt_observations a
      JOIN public.model_turn_observations t ON ((t.id = a.model_turn_id)))
+     CROSS JOIN ( SELECT 0 AS scoped
+        UNION ALL
+         SELECT 1) dimensions)
+  WHERE ((dimensions.scoped = 0) OR (COALESCE(NULLIF(a.project_id, ''::text), t.project_id) <> ''::text))
 UNION ALL
  SELECT 'attempt'::text AS source_kind,
     a.id AS source_id,
@@ -4673,7 +4680,10 @@ UNION ALL
 UNION ALL
  SELECT 'turn'::text AS source_kind,
     t.id AS source_id,
-    'api_key'::text AS scope,
+        CASE
+            WHEN (dimensions.scoped = 1) THEN ('project_api_key:'::text || t.project_id)
+            ELSE 'api_key'::text
+        END AS scope,
     COALESCE(t.api_key_id, ''::text) AS identity,
     ((t.started_at / 900000) * 900000) AS bucket_start,
     t.api_key_id AS entity_id,
@@ -4725,7 +4735,11 @@ UNION ALL
     0 AS audio_duration_ms_sum,
     0 AS audio_duration_known_count,
     0 AS tps_excluded_attempt_count
-   FROM public.model_turn_observations t
+   FROM (public.model_turn_observations t
+     CROSS JOIN ( SELECT 0 AS scoped
+        UNION ALL
+         SELECT 1) dimensions)
+  WHERE ((dimensions.scoped = 0) OR (t.project_id <> ''::text))
 UNION ALL
  SELECT 'turn'::text AS source_kind,
     t.id AS source_id,

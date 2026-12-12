@@ -7,7 +7,14 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { stripVTControlCharacters } from 'node:util'
 
-import type { ApiKey, Provider, ProviderModelDetail, Route } from '../src/lib/types'
+import type {
+  ApiKey,
+  EffectiveProjectConfigView,
+  Project,
+  Provider,
+  ProviderModelDetail,
+  Route,
+} from '../src/lib/types'
 import type { RpmConfig } from '../src/lib/rpm'
 
 const root = resolve(import.meta.dirname, '../../..')
@@ -199,11 +206,7 @@ const test = base.extend<{ management: { origin: string; setupToken: string } }>
   ],
 })
 
-test('real management persists root and destination RPM limits and queue settings in both locales', async ({
-  page,
-  context,
-  management,
-}) => {
+test.beforeEach(async ({ page, context, management }) => {
   test.setTimeout(120_000)
   await context.addInitScript(() => {
     if (!localStorage.getItem('stravia-locale')) localStorage.setItem('stravia-locale', 'en-US')
@@ -239,7 +242,58 @@ test('real management persists root and destination RPM limits and queue setting
   await page.locator('#admin-username').fill('admin')
   await page.locator('input[autocomplete="current-password"]').fill(password)
   await page.locator('button[type="submit"]').click()
-  await expect(page).toHaveURL(`${management.origin}/`)
+  await expect(page.getByRole('navigation', { name: 'Primary navigation' })).toBeVisible()
+})
+
+test('a global template change updates inheriting projects without touching project overrides or other capabilities', async ({
+  page,
+  management,
+}) => {
+  const { id } = await api<Project>(page, '/projects', 'POST', { name: 'Independent' })
+  const effective = (project: string) => api<EffectiveProjectConfigView>(page, `/projects/${project}/effective-config`)
+  await api(page, `/projects/${id}/features/reversible-redaction`, 'PUT', {
+    mode: 'override',
+    config: { enabled: true },
+  })
+  const independent = await effective(id)
+  expect(independent.reversible_redaction.effective.enabled).toBe(true)
+  const initial = await effective('default')
+  expect(initial.reversible_redaction.effective.enabled).toBe(false)
+
+  await page.goto(management.origin + '/admin')
+  await page
+    .getByRole('navigation', { name: 'Primary navigation' })
+    .getByRole('link', { name: 'Capability defaults' })
+    .click()
+  const protection = page.getByRole('region', { name: 'Credential Protection' })
+  await expect(protection).toContainText('Project overrides: 1')
+  await expect(protection.getByRole('status')).toHaveText('Disabled')
+  await protection.getByRole('link', { name: 'Edit' }).click()
+  const toggle = page.getByRole('switch', { name: 'Enable credential protection' })
+  await toggle.click()
+  await expect(toggle).toBeChecked()
+  await page.getByRole('navigation', { name: 'Breadcrumb' }).getByRole('link', { name: 'Capability defaults' }).click()
+  await expect(protection.getByRole('status')).toHaveText('Enabled')
+  await page.reload()
+  await expect(protection).toContainText('Project overrides: 1')
+  await expect(protection.getByRole('status')).toHaveText('Enabled')
+  const inherited = await effective('default')
+  expect(inherited.reversible_redaction).toMatchObject({ mode: 'inherit', effective: { enabled: true } })
+  expect(inherited.web_search).toEqual(initial.web_search)
+  expect(inherited.media_generation).toEqual(initial.media_generation)
+  expect(inherited.media_understanding).toEqual(initial.media_understanding)
+  expect((await effective(id)).reversible_redaction).toMatchObject({
+    mode: 'override',
+    override: independent.reversible_redaction.override,
+    effective: independent.reversible_redaction.effective,
+  })
+})
+
+test('real management persists root and destination RPM limits and queue settings in both locales', async ({
+  page,
+  management,
+}) => {
+  const goto = (path: string) => page.goto(management.origin + path)
 
   const provider = await api<Provider>(page, '/providers', 'POST', {
     name: 'Local RPM service',
@@ -352,7 +406,7 @@ test('real management persists root and destination RPM limits and queue setting
   await expect(queue).toContainText('16')
   await page.screenshot({ path: test.info().outputPath('rpm-queue-en.png'), fullPage: true })
 
-  const catalogUrl = `/providers/${encodeURIComponent(provider.id)}?view=models`
+  const catalogUrl = `/admin/providers/${encodeURIComponent(provider.id)}?view=models`
   const rpmTrigger = page.locator('.route-desktop-table').getByRole('button', { name: /^RPM limit for rpm-upstream:/ })
   const rpmDialog = page.getByRole('dialog')
   const readDestination = async () =>

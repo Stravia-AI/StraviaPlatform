@@ -1,6 +1,6 @@
 <script lang="ts">
 import * as m from '#lib/paraglide/messages.js'
-import { goto } from '$app/navigation'
+import { afterNavigate } from '$app/navigation'
 import { resolve } from '$app/paths'
 import { page } from '$app/state'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
@@ -90,8 +90,14 @@ const detailTabs: Array<{ id: ProviderDetailView; label: () => string; count?: n
   { id: 'cost', label: m.provider_detail_tab_cost },
 ])
 
+// Only a completed creation action starts discovery. Bookmarks, reloads and history never replay it.
+let createdProvider = $state<string>()
+afterNavigate(({ type, from, shallow }) => {
+  if (!shallow)
+    createdProvider = type === 'goto' && from?.route.id === '/providers' ? page.state.createdProvider : undefined
+})
 $effect(() => {
-  if (page.url.searchParams.get('sync') === 'created' && provider && canDiscoverModels && !autoSyncStarted) {
+  if (createdProvider === providerId && provider && canDiscoverModels && !autoSyncStarted) {
     autoSyncStarted = true
     void syncModels()
   }
@@ -115,12 +121,6 @@ async function syncModels(id = providerId): Promise<ProviderModelSyncSummary | u
     if (id === providerId) syncStatus = 'success'
     await queryClient.invalidateQueries({ queryKey: ['provider-models', id] })
     await queryClient.invalidateQueries({ queryKey: ['provider-model-sync-state', id] })
-    if (page.params.id === id && page.url.searchParams.get('sync') === 'created') {
-      const url = new URL(page.url.href)
-
-      url.searchParams.delete('sync')
-      await goto(resolve(`providers/${encodeURIComponent(id)}${url.search}`), { replace: true, reset: false })
-    }
     syncToast(summary, changesSheet.reveal, () => void syncModels(id))
     return summary
   } catch (error) {
@@ -149,14 +149,14 @@ async function syncModels(id = providerId): Promise<ProviderModelSyncSummary | u
       message={localizeBackendErrorMessage(providersQuery.error)}
       retry={() => providersQuery.refetch()}
       retrying={providersQuery.isFetching} />
-    <Button href="/providers" variant="outline">
+    <Button href="/admin/providers" variant="outline">
       <ArrowLeftIcon data-icon="inline-start" />{m.providers_back_model_services()}
     </Button>
   </div>
 {:else if !provider}
   <div class="route-page">
     <PageHeader title={m.providers_model_service_not_found()} />
-    <Button href="/providers" variant="outline">
+    <Button href="/admin/providers" variant="outline">
       <ArrowLeftIcon data-icon="inline-start" />{m.providers_back_model_services()}
     </Button>
   </div>
@@ -203,8 +203,15 @@ async function syncModels(id = providerId): Promise<ProviderModelSyncSummary | u
         </div>
       {/snippet}
       {#snippet actions()}
+        {#if supportsAllowance || provider.allowance_suspension}
+          <Button
+            variant="outline"
+            href={resolve(`admin/providers/allowances?provider=${encodeURIComponent(providerId)}`)}>
+            {m.allowances_matrix_title()}
+          </Button>
+        {/if}
         {#if usesProviderModels}
-          <Button variant="outline" href={`/models/new?provider=${encodeURIComponent(provider.id)}`}>
+          <Button variant="outline" href={`/admin/models/new?provider=${encodeURIComponent(provider.id)}`}>
             <PlusIcon data-icon="inline-start" />{m.providers_use_model()}
           </Button>
         {/if}
@@ -223,7 +230,7 @@ async function syncModels(id = providerId): Promise<ProviderModelSyncSummary | u
           class={tabsTriggerVariants()}
           data-state={effectiveView === item.id ? 'active' : 'inactive'}
           aria-current={effectiveView === item.id ? 'page' : undefined}
-          href={resolve(`providers/${encodeURIComponent(providerId)}?view=${encodeURIComponent(item.id)}`)}>
+          href={resolve(`admin/providers/${encodeURIComponent(providerId)}?view=${encodeURIComponent(item.id)}`)}>
           {item.label()}
           {#if item.count}<Badge variant="secondary">{item.count}</Badge>{/if}
         </a>
@@ -261,7 +268,7 @@ async function syncModels(id = providerId): Promise<ProviderModelSyncSummary | u
               <div class="flex flex-wrap items-center justify-between gap-3">
                 <div>
                   <p class="font-medium text-destructive">
-                    {page.url.searchParams.get('sync') === 'created'
+                    {autoSyncStarted
                       ? m.providers_connection_saved_but_models_couldn_t_synced()
                       : m.model_changes_failed()}
                   </p>
@@ -297,7 +304,9 @@ async function syncModels(id = providerId): Promise<ProviderModelSyncSummary | u
             <div class="flex flex-col items-center gap-3 rounded-xl border border-dashed px-4 py-10 text-center">
               <p class="text-sm text-muted-foreground">{m.providers_no_models_use_model_service_yet()}</p>
               {#if usesProviderModels}
-                <Button variant="outline" href={resolve(`providers/${encodeURIComponent(providerId)}?view=models`)}>
+                <Button
+                  variant="outline"
+                  href={resolve(`admin/providers/${encodeURIComponent(providerId)}?view=models`)}>
                   {m.providers_browse_service_models()}
                 </Button>
               {/if}
@@ -330,7 +339,7 @@ async function syncModels(id = providerId): Promise<ProviderModelSyncSummary | u
                     </span>
                     <a
                       class="block font-medium hover:underline"
-                      href={resolve('/models/[id]', { id: reference.route.model_id })}>
+                      href={resolve(`admin/models/${encodeURIComponent(reference.route.model_id)}`)}>
                       <span class="block break-words">{effectiveModelDisplayName(reference.route)}</span>
                       {#if logicalModelSecondaryId(reference.route)}
                         <span class="block break-all font-technical text-xs font-normal text-muted-foreground">

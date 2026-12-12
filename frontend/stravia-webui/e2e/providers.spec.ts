@@ -121,7 +121,7 @@ test('Provider detail header names the provider, keeps status on the title row, 
   await page.goto('/providers/missing-provider')
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('Provider not found')
   await expect(page.getByRole('main').getByText('This saved provider is no longer available.')).toHaveCount(0)
-  await expect(page.getByRole('link', { name: 'Back to providers' })).toHaveAttribute('href', '/providers')
+  await expect(page.getByRole('link', { name: 'Back to providers' })).toHaveAttribute('href', '/admin/providers')
 })
 
 interface CheckRequestBody {
@@ -613,7 +613,7 @@ test('configured Providers table shows inventory, linked models and cost, and pe
   await expect(zeta).toContainText('7 / 10')
   await expect(zeta.getByRole('link', { name: '2', exact: true })).toHaveAttribute(
     'href',
-    '/providers/zeta-provider?view=routes',
+    '/admin/providers/zeta-provider?view=routes',
   )
   await expect(zeta).toContainText('$12.50')
   const alpha = table.getByRole('row', { name: /Alpha Service/ })
@@ -1223,7 +1223,7 @@ test('Provider draft keeps partial save failure visible and blocks navigation du
     await expect(baseUrl).toBeDisabled()
     await expect(page.getByRole('button', { name: 'Use another account' })).toBeDisabled()
     await page.getByRole('link', { name: 'Upstream models', exact: true }).click()
-    await expect(page).toHaveURL('/providers/partial-provider?view=connection')
+    await expect(page).toHaveURL('/admin/providers/partial-provider?view=connection')
     await expect(page.getByRole('button', { name: 'Save connection' })).toBeDisabled()
     expect(writes).toBe(1)
     expect(authorizations).toBe(1)
@@ -1239,7 +1239,7 @@ test('Provider draft keeps partial save failure visible and blocks navigation du
     expect(writes).toBe(1)
     expect(binds).toBe(1)
     await page.getByRole('link', { name: 'Upstream models', exact: true }).click()
-    await expect(page).toHaveURL('/providers/partial-provider?view=models')
+    await expect(page).toHaveURL('/admin/providers/partial-provider?view=models')
   } finally {
     bindGate.resolve()
   }
@@ -1375,7 +1375,7 @@ for (const mode of ['create', 'reconnect'] as const) {
     if (mode === 'create') {
       await page.getByRole('button', { name: 'Connect', exact: true }).click()
       await expect.poll(() => createInput).toMatchObject({ session_id: sessionId, input: { vendor_options: options } })
-      await expect(page).toHaveURL(`/providers/${provider.id}?view=connection`)
+      await expect(page).toHaveURL(`/admin/providers/${provider.id}?view=connection`)
     } else {
       await page.getByRole('button', { name: 'Save connection', exact: true }).click()
       await expect.poll(() => updateInput).toMatchObject({ vendor_options: options })
@@ -2646,7 +2646,7 @@ test('Provider detail separates connection, inventory, references, and guarded m
   await page.goto(`/providers/${provider.id}?view=models`)
   await expect(page.getByRole('heading', { name: provider.name })).toBeVisible()
   const providerBreadcrumb = page.getByRole('navigation', { name: 'Breadcrumb' })
-  await expect(providerBreadcrumb.getByRole('link', { name: 'Providers' })).toHaveAttribute('href', '/providers')
+  await expect(providerBreadcrumb.getByRole('link', { name: 'Providers' })).toHaveAttribute('href', '/admin/providers')
   await expect(providerBreadcrumb.getByText(provider.name, { exact: true })).toHaveAttribute('aria-current', 'page')
   const providerViews = page.getByRole('navigation', { name: 'Provider details' })
   await expect(providerViews).toHaveCSS('border-bottom-width', '0px')
@@ -3240,7 +3240,7 @@ test('creating a Provider opens its saved detail and recovers automatic model sy
   await expect(page.getByText('Syncing models…')).toBeVisible()
   await expect(page.getByRole('link', { name: 'New model from this provider' })).toHaveAttribute(
     'href',
-    `/models/new?provider=${createdProvider.id}`,
+    `/admin/models/new?provider=${createdProvider.id}`,
   )
 
   initialSync.resolve()
@@ -3256,6 +3256,10 @@ test('creating a Provider opens its saved detail and recovers automatic model sy
   await expect(freshness).toContainText('No longer offered 1')
   await expect(freshness).toContainText('Offered again 2')
   await expect.poll(() => syncCalls).toBe(2)
+  await page.goto(`/providers/${createdProvider.id}?view=models&sync=created`)
+  await expect(page).toHaveURL(`/admin/providers/${createdProvider.id}?view=models`)
+  await expect(page.getByRole('heading', { name: createdProvider.name })).toBeVisible()
+  expect(syncCalls).toBe(2)
 })
 
 test('visible provider model actions bind exact IDs and keep inventory open', async ({ page }) => {
@@ -3430,7 +3434,7 @@ test('visible provider model actions bind exact IDs and keep inventory open', as
   const createdToast = page.locator('[data-sonner-toast]').filter({ hasText: 'Created model gpt-new.' })
   await expect(createdToast).toBeVisible()
   await expect(page.locator('.route-page').getByText('Created model gpt-new.')).toHaveCount(0)
-  await expect(page).toHaveURL(`/providers/${provider.id}?view=models`)
+  await expect(page).toHaveURL(`/admin/providers/${provider.id}?view=models`)
   expect(bindBodies[1]).toEqual({ backend_kind: 'provider', provider_id: provider.id, model: 'gpt-new' })
 
   await page.goto('/models')

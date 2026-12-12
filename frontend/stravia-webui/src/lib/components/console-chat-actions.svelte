@@ -40,11 +40,14 @@ async function remove() {
   busy = true
   error = ''
   try {
-    const current = chat.snapshot.currentConversationId
+    const current = page.url.searchParams.get('conversation')
     if (clearAll) await chat.clearAll()
     else if (conversation) await chat.delete(conversation.id)
     deleteOpen = false
-    if (page.url.pathname === '/' && (clearAll || current === conversation?.id)) await goto(resolve('/'))
+    if (clearAll) chat.drafts.clear()
+    else if (conversation) chat.drafts.delete(conversation.id)
+    if (current && current === conversation?.id && page.url.searchParams.get('conversation') === current)
+      await goto(resolve(chat.path))
     toast.success(m.console_chat_deleted())
   } catch (cause) {
     error = localizeBackendErrorMessage(cause)

@@ -1,6 +1,7 @@
 <script lang="ts">
 import * as m from '#lib/paraglide/messages.js'
 import { snapshot } from '$app/navigation'
+import { page } from '$app/state'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import { onMount } from 'svelte'
 import { useQueryClient } from '@tanstack/svelte-query'
@@ -123,6 +124,9 @@ let conditionFilter = $state<'all' | AllowanceCondition>(storedFilters?.conditio
 let freshnessFilter = $state<'all' | ProviderAllowanceStatus>(storedFilters?.freshnessFilter ?? 'all')
 let valueMode = $state<AllowanceValueMode>('remaining')
 const expandedProviderIds = new SvelteSet<string>()
+// A connection deep link takes precedence without replacing the saved matrix filters.
+const focusedProvider = $derived(page.url.searchParams.get('provider'))
+let focusedExpanded = $derived(Boolean(focusedProvider))
 let timelineExpanded = $state(false)
 let exhaustedOpen = $state(false)
 let willExhaustOpen = $state(false)
@@ -171,7 +175,8 @@ function changeValueMode(next: string): void {
 }
 
 function setProviderExpanded(providerId: string, open: boolean): void {
-  if (open) expandedProviderIds.add(providerId)
+  if (focusedProvider) focusedExpanded = open
+  else if (open) expandedProviderIds.add(providerId)
   else expandedProviderIds.delete(providerId)
 }
 
@@ -212,6 +217,10 @@ const freshnessFilterLabel = $derived(
     : m.allowances_filter_freshness_value({ value: statusPresentation(freshnessFilter).label }),
 )
 const visibleProviders = $derived.by((): VisibleProvider[] => {
+  if (focusedProvider) {
+    const entry = entries.find(({ target }) => target.provider_id === focusedProvider)
+    return entry ? [{ ...entry, allowances: entry.snapshot?.allowances ?? [] }] : []
+  }
   const query = searchQuery.trim().toLocaleLowerCase(localeState.current)
   return entries.flatMap((entry) => {
     if (query) {
@@ -755,7 +764,7 @@ function allowanceErrorMessage(category: ProviderAllowanceErrorCategory): string
         <Button
           variant="link"
           size="sm"
-          href={`/providers/${encodeURIComponent(provider.target.provider_id)}?view=connection`}>
+          href={`/admin/providers/${encodeURIComponent(provider.target.provider_id)}?view=connection`}>
           {m.allowances_manage_providers()}
         </Button>
       </Alert.Description>
@@ -917,7 +926,7 @@ function allowanceErrorMessage(category: ProviderAllowanceErrorCategory): string
   {@const presentation = snapshot ? rowStatusPresentation(snapshot, accountHold) : undefined}
   {@const providerCondition = worstAllowanceCondition(provider.allowances.map(effectiveAllowanceCondition))}
   {@const refreshingProvider = provider.refreshing}
-  {@const expanded = expandedProviderIds.has(providerId)}
+  {@const expanded = focusedProvider ? focusedExpanded : expandedProviderIds.has(providerId)}
   {@const hasVerificationPanel =
     Boolean(accountHold) || (!provider.credentialInvalid && snapshot?.error?.category === 'verification_required')}
   {@const hasInlineAlerts = provider.credentialInvalid || (!hasVerificationPanel && Boolean(snapshot?.error))}
@@ -950,6 +959,15 @@ function allowanceErrorMessage(category: ProviderAllowanceErrorCategory): string
                 {provider.target.provider_name}
               </Collapsible.Trigger>
             </h3>
+            {#if !provider.credentialInvalid}
+              <Button
+                variant="link"
+                size="xs"
+                class="relative z-10 h-auto p-0"
+                href={`/admin/providers/${encodeURIComponent(providerId)}?view=connection`}>
+                {m.provider_detail_tab_connection()}
+              </Button>
+            {/if}
             {#if providerCondition}
               <StatusIndicator
                 compact
@@ -1222,7 +1240,9 @@ function allowanceErrorMessage(category: ProviderAllowanceErrorCategory): string
             : m.allowances_never_updated()}
         </span>
       {/if}
-      {#if hasEntries}
+      {#if focusedProvider}
+        <Button variant="outline" href="/admin/providers/allowances">{m.allowances_title()}</Button>
+      {:else if hasEntries}
         <Button onclick={refreshAll} disabled={readState.refreshAllDisabled}>
           {#if readState.refreshingAll}<Spinner
               data-icon="inline-start"
@@ -1255,7 +1275,7 @@ function allowanceErrorMessage(category: ProviderAllowanceErrorCategory): string
             {m.allowances_empty_title()}
           </Empty.Title><Empty.Description>{m.allowances_empty_description()}</Empty.Description>
         </Empty.Header><Empty.Content>
-          <Button variant="outline" href="/providers">{m.allowances_manage_providers()}</Button>
+          <Button variant="outline" href="/admin/providers">{m.allowances_manage_providers()}</Button>
         </Empty.Content>
       </Empty.Root>
     </section>
@@ -1269,55 +1289,57 @@ function allowanceErrorMessage(category: ProviderAllowanceErrorCategory): string
     <div class="allowances-split grid min-w-0 gap-6">
       <div class="allowances-main grid min-w-0 content-start gap-6">
         <div class="grid min-w-0 gap-4">
-          <section class="allowances-filters route-section">
-            <InputGroup.Root class="allowances-search min-w-0">
-              <InputGroup.Input
-                type="search"
-                aria-label={m.allowances_search_label()}
-                placeholder={m.allowances_search_placeholder()}
-                bind:value={searchQuery} />
-              <InputGroup.Addon><SearchIcon /></InputGroup.Addon>
-            </InputGroup.Root>
-            <Select.Root type="single" bind:value={catalogFilter}>
-              <Select.Trigger class="allowances-select w-full justify-between" aria-label={catalogFilterLabel}>
-                {catalogFilterLabel}
-              </Select.Trigger>
-              <Select.Content>
-                <Select.Group>
-                  <Select.Item value="all">{m.allowances_filter_catalog_all()}</Select.Item>
-                  {#each catalogOptions as option (option.value)}
-                    <Select.Item value={option.value}>{option.label}</Select.Item>
-                  {/each}
-                </Select.Group>
-              </Select.Content>
-            </Select.Root>
-            <Select.Root type="single" bind:value={conditionFilter}>
-              <Select.Trigger class="allowances-select w-full justify-between" aria-label={conditionFilterLabel}>
-                {conditionFilterLabel}
-              </Select.Trigger>
-              <Select.Content>
-                <Select.Group>
-                  <Select.Item value="all">{m.allowances_filter_condition_all()}</Select.Item>
-                  <Select.Item value="normal">{m.allowances_condition_normal()}</Select.Item>
-                  <Select.Item value="tight">{m.allowances_condition_tight()}</Select.Item>
-                  <Select.Item value="exhausted">{m.allowances_condition_exhausted()}</Select.Item>
-                </Select.Group>
-              </Select.Content>
-            </Select.Root>
-            <Select.Root type="single" bind:value={freshnessFilter}>
-              <Select.Trigger class="allowances-select w-full justify-between" aria-label={freshnessFilterLabel}>
-                {freshnessFilterLabel}
-              </Select.Trigger>
-              <Select.Content>
-                <Select.Group>
-                  <Select.Item value="all">{m.allowances_filter_freshness_all()}</Select.Item>
-                  <Select.Item value="fresh">{m.allowances_status_fresh()}</Select.Item>
-                  <Select.Item value="stale">{m.allowances_status_stale()}</Select.Item>
-                  <Select.Item value="error">{m.allowances_status_error()}</Select.Item>
-                </Select.Group>
-              </Select.Content>
-            </Select.Root>
-          </section>
+          {#if !focusedProvider}
+            <section class="allowances-filters route-section">
+              <InputGroup.Root class="allowances-search min-w-0">
+                <InputGroup.Input
+                  type="search"
+                  aria-label={m.allowances_search_label()}
+                  placeholder={m.allowances_search_placeholder()}
+                  bind:value={searchQuery} />
+                <InputGroup.Addon><SearchIcon /></InputGroup.Addon>
+              </InputGroup.Root>
+              <Select.Root type="single" bind:value={catalogFilter}>
+                <Select.Trigger class="allowances-select w-full justify-between" aria-label={catalogFilterLabel}>
+                  {catalogFilterLabel}
+                </Select.Trigger>
+                <Select.Content>
+                  <Select.Group>
+                    <Select.Item value="all">{m.allowances_filter_catalog_all()}</Select.Item>
+                    {#each catalogOptions as option (option.value)}
+                      <Select.Item value={option.value}>{option.label}</Select.Item>
+                    {/each}
+                  </Select.Group>
+                </Select.Content>
+              </Select.Root>
+              <Select.Root type="single" bind:value={conditionFilter}>
+                <Select.Trigger class="allowances-select w-full justify-between" aria-label={conditionFilterLabel}>
+                  {conditionFilterLabel}
+                </Select.Trigger>
+                <Select.Content>
+                  <Select.Group>
+                    <Select.Item value="all">{m.allowances_filter_condition_all()}</Select.Item>
+                    <Select.Item value="normal">{m.allowances_condition_normal()}</Select.Item>
+                    <Select.Item value="tight">{m.allowances_condition_tight()}</Select.Item>
+                    <Select.Item value="exhausted">{m.allowances_condition_exhausted()}</Select.Item>
+                  </Select.Group>
+                </Select.Content>
+              </Select.Root>
+              <Select.Root type="single" bind:value={freshnessFilter}>
+                <Select.Trigger class="allowances-select w-full justify-between" aria-label={freshnessFilterLabel}>
+                  {freshnessFilterLabel}
+                </Select.Trigger>
+                <Select.Content>
+                  <Select.Group>
+                    <Select.Item value="all">{m.allowances_filter_freshness_all()}</Select.Item>
+                    <Select.Item value="fresh">{m.allowances_status_fresh()}</Select.Item>
+                    <Select.Item value="stale">{m.allowances_status_stale()}</Select.Item>
+                    <Select.Item value="error">{m.allowances_status_error()}</Select.Item>
+                  </Select.Group>
+                </Select.Content>
+              </Select.Root>
+            </section>
+          {/if}
 
           <div class="flex flex-wrap items-center justify-between gap-x-6 gap-y-3">
             <section class="route-section min-w-0" aria-labelledby="allowance-summary-title">

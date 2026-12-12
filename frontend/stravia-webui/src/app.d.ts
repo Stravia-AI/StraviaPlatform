@@ -8,6 +8,11 @@ declare global {
   }
 
   namespace App {
+    interface PageState {
+      projectReturn?: string
+      createdProvider?: string
+    }
+
     interface Error {
       message: string
       /** 经分类的安全失败原因；缺省时错误页只显示通用恢复说明。 */

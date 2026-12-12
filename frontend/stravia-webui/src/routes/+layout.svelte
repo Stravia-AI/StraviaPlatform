@@ -21,9 +21,9 @@ import { setModelChanges, type ModelChanges } from '#lib/model-changes.js'
 import { Button } from '#lib/components/ui/button/index.js'
 import { Toaster } from '#lib/components/ui/sonner/index.js'
 import * as Tooltip from '#lib/components/ui/tooltip/index.js'
+import { projectPath, projectRoute } from '#lib/project-workspace.js'
 import { setConnectSetup } from '#lib/connect-setup.js'
-import { createConsoleChat, setConsoleChat } from '#lib/console-chat.svelte.js'
-import { apiKeyExpiryTime } from '#lib/connect.js'
+import { ConsoleChats, setConsoleChats } from '#lib/console-chat.svelte.js'
 import type { ConnectSetup } from '#lib/connect-setup.js'
 
 import { connectDesktopStartup, desktopFrontendFailure, initialDesktopStartupState } from '#lib/desktop-startup.js'
@@ -44,31 +44,26 @@ import {
 let { children }: { children: Snippet } = $props()
 const connectSetup = $state<ConnectSetup>({ draft: undefined, createKey: false })
 setConnectSetup(connectSetup)
-const chat = createConsoleChat()
-setConsoleChat(chat)
+const chats = new ConsoleChats()
+setConsoleChats(chats)
 let modelChanges = $state<ModelChanges>()
 setModelChanges({
   show: (providerId) => modelChanges?.show(providerId),
   reveal: (recordId) => modelChanges?.reveal(recordId),
 })
-const isSetupResource = $derived(/^\/(providers|models|api-keys|web-search)(\/|$)/.test(page.url.pathname))
+const setupRoute = $derived(projectRoute(page.route.id, page.params.id))
+const isSetupResource = $derived(
+  setupRoute
+    ? setupRoute.id === connectSetup.draft?.projectId && ['api-keys', 'features', 'models'].includes(setupRoute.task)
+    : /^\/admin\/(providers|models)(\/|$)/.test(page.url.pathname),
+)
 
-afterNavigate(({ from, shallow, type }) => {
+afterNavigate(({ shallow, type }) => {
   if (shallow && type === 'goto') return
 
-  if (!isSetupResource && page.url.pathname !== resolve('connect')) {
+  if (!isSetupResource && setupRoute?.task !== 'connect') {
     connectSetup.draft = undefined
     connectSetup.createKey = false
-  }
-
-  if (
-    authReady &&
-    page.url.pathname !== '/login' &&
-    page.url.pathname !== '/setup' &&
-    from &&
-    /^\/(login|providers|models|api-keys)(\/|$)/.test(from.url.pathname)
-  ) {
-    void chat.start().then(() => chat.refreshCatalog())
   }
 })
 
@@ -111,20 +106,6 @@ $effect(() => {
   }
 })
 
-$effect(() => {
-  if (authReady && !isPublicAuthRoute && !isPublicExtensionRoute) void chat.start()
-})
-$effect(() => {
-  if (!browser || !authReady) return
-  const expiry = Math.min(...chat.snapshot.keyCandidates.map((key) => apiKeyExpiryTime(key.expires_at)))
-  if (!Number.isFinite(expiry)) return
-  // 在已知有效期边界重新派生，不轮询目录；远期 Key 遵守浏览器定时器上限。
-  const timer = window.setTimeout(
-    () => chat.refreshEligibility(),
-    Math.min(Math.max(0, expiry - Date.now()), 2_147_483_647),
-  )
-  return () => window.clearTimeout(timer)
-})
 let desktopStartup = $state.raw<DesktopStartupState>(initialDesktopStartupState)
 let serverStartup = $state.raw<ServerStartupState>(initialServerStartupState)
 let serverConnectionError = $state(false)
@@ -320,7 +301,7 @@ onMount(() => {
 })
 </script>
 
-<svelte:window onpagehide={() => void chat.stopAll()} onbeforeunload={() => void chat.stopAll()} />
+<svelte:window onpagehide={() => void chats.stopAll()} onbeforeunload={() => void chats.stopAll()} />
 
 <ModeWatcher defaultMode="system" modeStorageKey="stravia-theme" />
 
@@ -370,12 +351,12 @@ onMount(() => {
             <div class="mb-6 flex flex-wrap items-center justify-between gap-3 border-b pb-4">
               <p class="text-sm text-muted-foreground">{m.connect_continue_setup_description()}</p>
               <Button
-                href={resolve('connect')}
+                href={resolve(projectPath(connectSetup.draft.projectId, 'connect'))}
                 variant="outline"
                 onclick={() => {
-                  void queryClient.invalidateQueries({ queryKey: ['models'] })
-                  void queryClient.invalidateQueries({ queryKey: ['api-keys'] })
-                  void queryClient.invalidateQueries({ queryKey: ['web-search-config'] })
+                  void queryClient.invalidateQueries({
+                    queryKey: ['project-effective-config', connectSetup.draft?.projectId],
+                  })
                 }}>
                 {m.connect_continue_setup()}
               </Button>

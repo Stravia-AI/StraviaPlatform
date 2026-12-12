@@ -52,6 +52,8 @@ export interface StatsOverview extends PhysicalMetricsTotals {
   /** 成功 Target attempts 的总输出 / 总完整耗时（tok/s）；任一样本缺输出或耗时为 null。 */
   avg_output_tps: number | null
   currency: DisplayCurrency
+  /** Internal charges, independent of provider cost. */
+  billing: MoneyAmount
   actual_cost: MoneyAmount
   /** 窗口内存在订阅生效段时的整体订阅对比；否则为 null。 */
   subscription: SubscriptionValue | null

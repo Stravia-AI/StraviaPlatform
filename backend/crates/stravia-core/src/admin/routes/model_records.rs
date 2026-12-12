@@ -1,4 +1,6 @@
 use super::*;
+use crate::provider_models::ModelModalities;
+use crate::proxy::security::{VisibleModels, is_key_expired};
 use crate::router::TargetRuntimeState;
 use std::collections::BTreeMap;
 
@@ -6,7 +8,7 @@ use std::collections::BTreeMap;
 struct TargetModelProjection {
     name: Option<String>,
     context_window: Option<u64>,
-    supports_image_input: bool,
+    modalities: Option<ModelModalities>,
     route_purposes: [Option<RoutePurpose>; RoutePurpose::ALL.len()],
     supports_remote_compaction: bool,
 }
@@ -51,6 +53,72 @@ impl RouteTargetStatus {
 }
 
 impl AdminService {
+    /// Project-scoped callable models, sorted by client name. Unknown projects and storage
+    /// failures are errors; disabled, expired or unallocated projects have no callable models.
+    pub async fn project_models(&self, id: &str) -> anyhow::Result<Vec<ProjectModel>> {
+        let project = self.get_project(id).await?;
+        if !project.is_enabled
+            || project
+                .expires_at
+                .as_deref()
+                .is_some_and(|expiry| is_key_expired(expiry).unwrap_or(true))
+        {
+            return Ok(Vec::new());
+        }
+        let scope = if project.allow_all_models {
+            VisibleModels::All
+        } else {
+            VisibleModels::Restricted(project.model_ids.into_iter().collect())
+        };
+        let mut routes = self
+            .gw
+            .model_cache
+            .read()
+            .await
+            .models
+            .iter()
+            .filter(|route| {
+                scope.allows(route.id.as_str())
+                    && route.is_enabled
+                    && !matches!(route.purpose, None | Some(RoutePurpose::WebSearch))
+                    && !route.model_id.trim().is_empty()
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        if routes.is_empty() {
+            return Ok(Vec::new());
+        }
+        routes.sort_by(|a, b| {
+            a.effective_display_name()
+                .cmp(b.effective_display_name())
+                .then_with(|| a.model_id.cmp(&b.model_id))
+        });
+        let projections = RouteModule::new(&self.gw)
+            .project_route_targets(&mut routes, true)
+            .await?;
+        Ok(routes
+            .into_iter()
+            .filter_map(|route| {
+                let purpose = route.purpose?;
+                let modalities = common_modalities(&route, &projections);
+                Some(ProjectModel {
+                    id: route.id,
+                    model_id: route.model_id,
+                    display_name: route.display_name,
+                    purpose,
+                    is_enabled: route.is_enabled,
+                    billing: route.billing,
+                    modalities,
+                    context_window: route.context_window,
+                    supports_image_input: route.supports_image_input,
+                    supports_remote_compaction: route.supports_remote_compaction,
+                    default_thinking_level: route.default_thinking_level,
+                    supported_thinking_levels: route.supported_thinking_levels,
+                })
+            })
+            .collect())
+    }
+
     pub async fn list_models(&self) -> anyhow::Result<Vec<RouteConfig>> {
         RouteModule::new(&self.gw).list().await
     }
@@ -358,7 +426,7 @@ impl RouteModule<'_> {
         &self,
         routes: &mut [RouteConfig],
     ) -> anyhow::Result<()> {
-        self.project_route_targets(routes, true).await
+        self.project_route_targets(routes, true).await.map(drop)
     }
 
     /// 图片与上下文能力始终投影；仅支持原生压缩的客户端需要额外准备 Vendor 协议探针。
@@ -369,13 +437,14 @@ impl RouteModule<'_> {
     ) -> anyhow::Result<()> {
         self.project_route_targets(routes, probe_remote_compaction)
             .await
+            .map(drop)
     }
 
     async fn project_route_targets(
         &self,
         routes: &mut [RouteConfig],
         probe_remote_compaction: bool,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<BTreeMap<String, TargetModelProjection>> {
         let mut projections = BTreeMap::<String, TargetModelProjection>::new();
         let search_route_id = if probe_remote_compaction {
             self.gw
@@ -425,7 +494,6 @@ impl RouteModule<'_> {
                                 continue;
                             };
                             let context_window = record.metadata.registered_context();
-                            let modalities = record.metadata.effective_modalities();
                             let search_channel = if probe_remote_compaction
                                 && record
                                     .metadata
@@ -459,20 +527,20 @@ impl RouteModule<'_> {
                                         &context,
                                     )
                                     .await;
-                            let mut purposes = crate::provider_models::eligible_route_purposes(
-                                &record.metadata,
-                                search_channel,
-                            );
+                            let route_purposes = {
+                                let mut purposes = crate::provider_models::eligible_route_purposes(
+                                    &record.metadata,
+                                    search_channel,
+                                );
+                                std::array::from_fn(|_| purposes.next())
+                            };
                             projections.insert(
                                 key.clone(),
                                 TargetModelProjection {
                                     name: normalize_display_name(record.metadata.name.as_deref()),
                                     context_window,
-                                    supports_image_input: modalities
-                                        .input
-                                        .iter()
-                                        .any(|modality| modality == "image"),
-                                    route_purposes: std::array::from_fn(|_| purposes.next()),
+                                    route_purposes,
+                                    modalities: record.metadata.modalities,
                                     supports_remote_compaction,
                                 },
                             );
@@ -538,7 +606,7 @@ impl RouteModule<'_> {
                                 TargetModelProjection {
                                     name: normalize_display_name(record.display_name.as_deref()),
                                     context_window: None,
-                                    supports_image_input: false,
+                                    modalities: None,
                                     route_purposes,
                                     supports_remote_compaction: false,
                                 },
@@ -571,7 +639,7 @@ impl RouteModule<'_> {
                         .is_some_and(|projection| projection.supports_remote_compaction)
                 });
         }
-        Ok(())
+        Ok(projections)
     }
 
     async fn target_supports_remote_compaction(
@@ -726,6 +794,33 @@ fn target_capabilities<'a>(
     }
 }
 
+// A client cannot choose the target: advertise only modalities shared by enabled targets.
+fn common_modalities(
+    route: &RouteConfig,
+    projections: &BTreeMap<String, TargetModelProjection>,
+) -> Option<ModelModalities> {
+    let mut enabled = route
+        .targets
+        .iter()
+        .filter(|target| target.enabled)
+        .map(|target| {
+            target_capabilities(target, projections)?
+                .modalities
+                .as_ref()
+        });
+    let mut shared = enabled.next()??.clone();
+    for modalities in enabled {
+        let modalities = modalities?;
+        shared
+            .input
+            .retain(|value| modalities.input.contains(value));
+        shared
+            .output
+            .retain(|value| modalities.output.contains(value));
+    }
+    Some(shared)
+}
+
 fn common_target_limit(
     targets: &[TargetConfig],
     projections: &BTreeMap<String, TargetModelProjection>,
@@ -753,6 +848,7 @@ fn all_targets_support_image_input(
             .filter(|target| target.enabled)
             .all(|target| {
                 target_capabilities(target, projections)
-                    .is_some_and(|capabilities| capabilities.supports_image_input)
+                    .and_then(|capabilities| capabilities.modalities.as_ref())
+                    .is_some_and(|modalities| modalities.input.iter().any(|value| value == "image"))
             })
 }

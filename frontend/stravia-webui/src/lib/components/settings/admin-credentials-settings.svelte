@@ -1,8 +1,7 @@
 <script lang="ts">
 import * as m from '#lib/paraglide/messages.js'
-import { createQuery } from '@tanstack/svelte-query'
 
-import { changeCredentials, getAuthState } from '#lib/auth.js'
+import { changeCredentials } from '#lib/auth.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import SettingRow from '#lib/components/setting-row.svelte'
 import SettingsSection from '#lib/components/settings/settings-section.svelte'
@@ -10,7 +9,7 @@ import SettingsSheet from '#lib/components/settings/settings-sheet.svelte'
 import * as Field from '#lib/components/ui/field/index.js'
 import { Input } from '#lib/components/ui/input/index.js'
 
-const authStateQuery = createQuery(() => ({ queryKey: ['auth-state'], queryFn: getAuthState }))
+let { username }: { username: string } = $props()
 
 let open = $state(false)
 let currentPassword = $state('')
@@ -20,7 +19,6 @@ let confirmPassword = $state('')
 let saving = $state(false)
 let error = $state('')
 
-const username = $derived(authStateQuery.data?.username?.trim() ?? '')
 const mismatch = $derived(confirmPassword.length > 0 && newPassword !== confirmPassword)
 const incomplete = $derived(!currentPassword || !newPassword || newPassword !== confirmPassword)
 
@@ -44,7 +42,7 @@ async function save(): Promise<void> {
   error = ''
   try {
     await changeCredentials(currentPassword, nextUsername, newPassword)
-    window.location.assign('/login')
+    window.location.replace('/login')
   } catch (cause) {
     error = localizeBackendErrorMessage(cause)
   } finally {

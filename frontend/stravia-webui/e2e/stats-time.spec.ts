@@ -106,6 +106,82 @@ async function chooseRange(page: Page, start: string, end: string) {
   return dialog
 }
 
+test('project usage pins every query, preserves time and separates billing from global cost', async ({ page }) => {
+  await page.clock.setFixedTime(NOW)
+  const slow = Promise.withResolvers<void>()
+  const held = Promise.withResolvers<void>()
+  const requests = await fixture(page, async (route, url) => {
+    const project = url.searchParams.get('project_ids')
+    if (!url.pathname.endsWith('/overview')) return false
+    if (
+      project === 'alpha' &&
+      Number(url.searchParams.get('end_at')) - Number(url.searchParams.get('start_at')) === 6 * HOUR
+    ) {
+      held.resolve()
+      await slow.promise
+    }
+    const amount = project === 'alpha' ? '42' : '17'
+    await route.fulfill({
+      json: {
+        data: {
+          ...overview(project === 'alpha' ? 9 : 3),
+          billing: { ...knownMoney, amount },
+          actual_cost: { ...knownMoney, amount: '65' },
+        },
+      },
+    })
+    return true
+  })
+  const projects = ['alpha', 'beta'].map((id) => ({ id, name: id, is_enabled: true }))
+  await page.route('**/api/v1/projects', (route) => route.fulfill({ json: { data: projects } }))
+  for (const { id } of projects) {
+    await page.route('**/api/v1/projects/' + id, (route) =>
+      route.fulfill({ json: { data: { id, name: id, is_enabled: true } } }),
+    )
+  }
+  await page.goto('/projects/alpha/stats?provider_ids=old')
+  const metrics = page.locator('.route-metric-strip')
+  await expect(metrics).toContainText('$42')
+  await expect(metrics).not.toContainText('$65')
+  await expect(page.getByRole('heading', { name: 'Project usage' })).toHaveCount(0)
+  await expect(page.getByText('Key breakdown incomplete for this period.')).toBeVisible()
+  await page.locator('[data-slot="select-trigger"]').click()
+  await page.getByRole('option', { name: 'Last 6h', exact: true }).click()
+  await held.promise
+  await expect(page).toHaveURL('/projects/alpha/stats?duration_ms=21600000')
+  await page.getByRole('button', { name: 'Switch project: alpha' }).click()
+  await page.getByRole('searchbox', { name: 'Search projects' }).fill('beta')
+  await page.getByRole('dialog').getByRole('link', { name: 'beta', exact: true }).click()
+  await expect(page).toHaveURL('/projects/beta/stats?duration_ms=21600000')
+  await expect(metrics).toContainText('$17')
+  const late = page.waitForResponse(
+    (r) => r.url().includes('/stats/overview') && new URL(r.url()).searchParams.get('project_ids') === 'alpha',
+  )
+  slow.resolve()
+  await late
+  await expect(metrics).toContainText('$17')
+  await expect(metrics).not.toContainText('$42')
+  await expect(page.locator('[data-slot="select-trigger"]')).toContainText('Last 6h')
+  for (const url of requests) {
+    const param = url.pathname.endsWith('/api-keys') ? 'project_id' : 'project_ids'
+    expect(['alpha', 'beta']).toContain(url.searchParams.get(param))
+    expect(url.searchParams.has('provider_ids')).toBe(false)
+  }
+  const betaRequests = requests.filter((url) => [...url.searchParams.values()].includes('beta'))
+  expect([...new Set(betaRequests.map((url) => url.pathname.split('/').at(-1)))].sort()).toEqual([
+    'api-keys',
+    'models',
+    'overview',
+    'series',
+  ])
+  for (const url of betaRequests) {
+    expect(Number(url.searchParams.get('end_at')) - Number(url.searchParams.get('start_at'))).toBe(6 * HOUR)
+  }
+  await page.goto('/admin/stats')
+  await expect(metrics).toContainText('$65')
+  await expect(metrics).toContainText('$17')
+})
+
 test.describe('statistics absolute time windows', () => {
   test.use({ timezoneId: 'UTC' })
 
@@ -468,6 +544,10 @@ test.describe('statistics absolute time windows', () => {
       const liveRow = rows.filter({ hasNotText: /Deleted/i })
       await expect(deletedRow).toHaveCount(1)
       await expect(liveRow).toHaveCount(1)
+      if (tableName === 'API Key usage') {
+        await expect(liveRow).toContainText('key-new')
+        await expect(deletedRow).toContainText('key-old')
+      }
       await expect(deletedRow.getByRole('cell', { name: '11', exact: true }).first()).toBeVisible()
       await expect(liveRow.getByRole('cell', { name: '22', exact: true }).first()).toBeVisible()
       await expect(deletedRow.getByRole('link')).toHaveCount(0)

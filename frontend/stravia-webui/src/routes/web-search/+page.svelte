@@ -316,7 +316,7 @@ async function selectFetchProxyMode(nextMode: string): Promise<void> {
                 <Spinner class="shrink-0" aria-label={m.web_search_saving_route()} />
               {/if}
               {#if routesReady && availableRoutes.length === 0 && !boundRouteId}
-                <Button type="button" variant="outline" size="sm" class="shrink-0" href={resolve('/models')}>
+                <Button type="button" variant="outline" size="sm" class="shrink-0" href={resolve('admin/models')}>
                   {m.connect_add_a_model()}
                 </Button>
               {/if}
@@ -348,7 +348,7 @@ async function selectFetchProxyMode(nextMode: string): Promise<void> {
             <Alert.Description class="flex flex-wrap items-baseline gap-x-2 gap-y-1">
               <span>{m.web_search_external_route_unavailable()}</span>
               <a
-                href={resolve('/models')}
+                href={resolve('admin/models')}
                 class="shrink-0 font-medium text-primary underline underline-offset-3 hover:text-primary/80">
                 {m.web_search_manage_models()}
               </a>

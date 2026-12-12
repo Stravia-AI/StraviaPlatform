@@ -18,7 +18,7 @@ const apiKeysQuery = createQuery(() => ({ queryKey: ['api-keys'], queryFn: admin
 const apiKey = $derived(apiKeysQuery.data?.find((item) => item.id === apiKeyId))
 
 async function returnToApiKeys(): Promise<void> {
-  await goto(resolve('api-keys'))
+  await goto(resolve('admin/api-keys'))
 }
 </script>
 
@@ -34,12 +34,12 @@ async function returnToApiKeys(): Promise<void> {
       message={localizeBackendErrorMessage(apiKeysQuery.error)}
       retry={() => apiKeysQuery.refetch()}
       retrying={apiKeysQuery.isFetching} />
-    <Button href="/api-keys" variant="outline">{m.api_keys_back_api_keys()}</Button>
+    <Button href="/admin/api-keys" variant="outline">{m.api_keys_back_api_keys()}</Button>
   </div>
 {:else if !apiKey}
   <div class="route-page">
     <PageHeader title={m.api_keys_api_key_not_found()} />
-    <Button href="/api-keys" variant="outline">{m.api_keys_back_api_keys()}</Button>
+    <Button href="/admin/api-keys" variant="outline">{m.api_keys_back_api_keys()}</Button>
   </div>
 {:else}
   {#key apiKey.id}

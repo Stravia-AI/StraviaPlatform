@@ -174,11 +174,27 @@ pub(super) async fn stats_by_worker(
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ApiKeyStatsParams {
+    start_at: Option<i64>,
+    end_at: Option<i64>,
+    project_id: Option<String>,
+}
+
 pub(super) async fn stats_by_api_key(
     State(gw): State<Gateway>,
-    Query(window): Query<StatsWindow>,
+    Query(params): Query<ApiKeyStatsParams>,
 ) -> impl IntoResponse {
-    match gw.admin().get_stats_by_api_key(window).await {
+    let window = StatsWindow {
+        start_at: params.start_at,
+        end_at: params.end_at,
+    };
+    let id = params.project_id.as_deref();
+    if id.is_some_and(|id| id.is_empty() || id.contains(',')) {
+        return stats_error(StatsQueryError("expected one project_id").into());
+    }
+    match gw.admin().get_stats_by_api_key(window, id).await {
         Ok(v) => Json(serde_json::json!({ "data": v })).into_response(),
         Err(e) => stats_error(e),
     }

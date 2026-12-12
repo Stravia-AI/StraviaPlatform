@@ -178,6 +178,103 @@ async fn create_project_via_http(
     Ok(body["data"]["id"].as_str().expect("project id").to_owned())
 }
 
+#[tokio::test]
+async fn project_models_expose_only_callable_models_and_client_fields() -> anyhow::Result<()> {
+    let (_dir, gw, app, token) = sqlite_app_fixture(None).await?;
+    let provider = seed_openai_provider(&gw, "private-provider").await?;
+    register_manual_model(
+        &gw,
+        &provider,
+        "private-engine",
+        vec!["text".into(), "image".into()],
+        vec!["text".into()],
+        None,
+    )
+    .await?;
+    let first = create_route(
+        &gw,
+        &provider,
+        "first",
+        "private-engine",
+        RoutePurpose::Inference,
+    )
+    .await?;
+    let second = create_route(
+        &gw,
+        &provider,
+        "second",
+        "private-engine",
+        RoutePurpose::Inference,
+    )
+    .await?;
+    for (name, ids, all, expected) in [
+        ("alpha", vec![first.id.as_str()], false, vec!["first"]),
+        ("beta", vec![second.id.as_str()], false, vec!["second"]),
+        ("none", vec![], false, vec![]),
+        ("both", vec![], true, vec!["first", "second"]),
+    ] {
+        let (status, created) = send_json(
+            &app,
+            &token,
+            Method::POST,
+            "/api/v1/projects",
+            Some(json!({"name": name, "allow_all_models": all, "model_ids": ids})),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        let id = created["data"]["id"].as_str().expect("project id");
+        let (status, body) = send_json(
+            &app,
+            &token,
+            Method::GET,
+            &format!("/api/v1/projects/{id}/models"),
+            None,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        // Exercise the real gateway visibility check with a key issued to this project.
+        let key = create_key_in_project(&gw, name, Some(id)).await?;
+        let gateway = stravia_core::proxy::server::create_router(gw.clone());
+        let (status, catalog) =
+            send_json(&gateway, &key.token, Method::GET, "/v1/models", None).await?;
+        assert_eq!(status, StatusCode::OK, "{catalog}");
+        let visible = catalog["data"]
+            .as_array()
+            .expect("gateway catalog")
+            .iter()
+            .map(|model| model["id"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(visible, expected);
+        let models = body["data"].as_array().expect("models");
+        assert_eq!(
+            models
+                .iter()
+                .map(|m| m["model_id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        for model in models {
+            assert_eq!(model["context_window"], 128000);
+            assert_eq!(
+                model["modalities"],
+                json!({"input":["text", "image"], "output":["text"]})
+            );
+            assert!(!model.to_string().contains("private-"));
+            for field in [
+                "targets",
+                "target_model",
+                "target_provider",
+                "balance",
+                "cost",
+                "api_key",
+            ] {
+                assert!(model.get(field).is_none(), "{model}");
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn create_key_in_project(
     gw: &Gateway,
     name: &str,

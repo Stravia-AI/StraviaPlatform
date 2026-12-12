@@ -1,6 +1,7 @@
 <script lang="ts">
 import { resolve } from '$app/paths'
 import * as m from '#lib/paraglide/messages.js'
+import { projectPath } from '#lib/project-workspace.js'
 import type { OmpOptions, OmpSettings } from '#lib/connect.js'
 import { idNameOption } from '#lib/search-combobox-option.js'
 import ConnectControlRow from '#lib/components/connect-control-row.svelte'
@@ -90,13 +91,23 @@ const imageModels = $derived(options.imageModels.map(modelOption))
 {#if options.webSearch === 'available' || imageModels.length}
   <p class="text-pretty text-sm">{m.connect_omp_tool_risk()}</p>
 {/if}
-{#if options.webSearch !== 'available' || !chatModels.length || !imageModels.length}
+{#if options.webSearch !== 'available'}
   <Button
     variant="outline"
     size="sm"
     class="self-start"
-    href={resolve(`projects/${encodeURIComponent(projectId)}`)}
+    href={resolve(projectPath(projectId, 'features/web-search'))}
     onclick={onNavigate}>
-    {m.projects_detail_title()}
+    {m.web_search_title()}
+  </Button>
+{/if}
+{#if !chatModels.length || !imageModels.length}
+  <Button
+    variant="outline"
+    size="sm"
+    class="self-start"
+    href={resolve(projectPath(projectId, 'models'))}
+    onclick={onNavigate}>
+    {m.connect_go_models()}
   </Button>
 {/if}

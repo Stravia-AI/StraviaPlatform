@@ -235,7 +235,7 @@ async function save(): Promise<void> {
         title={m.media_understanding_audio_model_title()}
         hint={m.media_understanding_model_role_help()}
         description={m.media_understanding_audio_add_logical_model()}>
-        <Button variant="outline" size="sm" href={resolve('/models/new')}>{m.connect_add_a_model()}</Button>
+        <Button variant="outline" size="sm" href={resolve('admin/models/new')}>{m.connect_add_a_model()}</Button>
       </SettingRow>
     {:else}
       <SettingRow
@@ -257,7 +257,7 @@ async function save(): Promise<void> {
               disabled={saving}
               onValueChange={selectNativeModel} />
             {#if saved.eligibleModels.length === 0}
-              <Button variant="outline" size="sm" class="shrink-0" href={resolve('/models/new')}>
+              <Button variant="outline" size="sm" class="shrink-0" href={resolve('admin/models/new')}>
                 {m.connect_add_a_model()}
               </Button>
             {/if}
@@ -303,7 +303,7 @@ async function save(): Promise<void> {
         title={m.media_understanding_audio_stt_route_title()}
         hint={m.media_understanding_audio_stt_route_help()}
         description={m.media_understanding_audio_add_stt_route()}>
-        <Button variant="outline" size="sm" href={resolve('/models/new')}>{m.connect_add_a_model()}</Button>
+        <Button variant="outline" size="sm" href={resolve('admin/models/new')}>{m.connect_add_a_model()}</Button>
       </SettingRow>
     {:else}
       <SettingRow
@@ -325,7 +325,7 @@ async function save(): Promise<void> {
               disabled={saving}
               onValueChange={selectSttRoute} />
             {#if saved.eligibleSttRoutes.length === 0}
-              <Button variant="outline" size="sm" class="shrink-0" href={resolve('/models/new')}>
+              <Button variant="outline" size="sm" class="shrink-0" href={resolve('admin/models/new')}>
                 {m.connect_add_a_model()}
               </Button>
             {/if}
@@ -342,7 +342,7 @@ async function save(): Promise<void> {
         title={m.media_understanding_audio_analysis_model_title()}
         hint={m.media_understanding_audio_analysis_model_help()}
         description={m.media_understanding_audio_add_text_model()}>
-        <Button variant="outline" size="sm" href={resolve('/models/new')}>{m.connect_add_a_model()}</Button>
+        <Button variant="outline" size="sm" href={resolve('admin/models/new')}>{m.connect_add_a_model()}</Button>
       </SettingRow>
     {:else}
       <SettingRow
@@ -364,7 +364,7 @@ async function save(): Promise<void> {
               disabled={saving}
               onValueChange={selectAnalysisModel} />
             {#if saved.eligibleTextModels.length === 0}
-              <Button variant="outline" size="sm" class="shrink-0" href={resolve('/models/new')}>
+              <Button variant="outline" size="sm" class="shrink-0" href={resolve('admin/models/new')}>
                 {m.connect_add_a_model()}
               </Button>
             {/if}

@@ -17,6 +17,8 @@ import TerminalSquareIcon from '@lucide/svelte/icons/terminal-square'
 import { toast } from 'svelte-sonner'
 
 import { admin, capabilitiesQueryOptions, isTauri, proxyBase } from '#lib/admin-client.js'
+import { adminPath } from '#lib/admin-workspace.js'
+import { getProjectWorkspace, projectPath } from '#lib/project-workspace.js'
 import { capabilityStatus } from '#lib/capability-status.js'
 import { getConnectSetup } from '#lib/connect-setup.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
@@ -27,17 +29,20 @@ import { logicalModelOption, sortLogicalModels } from '#lib/logical-model.js'
 import { syncQueryParams } from '#lib/url-query-nav.js'
 import { parseEnumParam } from '#lib/url-query-state.js'
 import {
-  apiKeyAllowsModel,
+  apiKeyExpiryTime,
   apiKeyReadOnlyReason,
   buildCode,
   clampImageCount,
   CLI_TOOLS,
+  cliToolSupportsModel,
   cliToolSupportsWebSearchNotice,
   DEFAULT_CODE_IMAGE_OPTIONS,
   defineClientModel,
   eligibleConnectKeys,
   isImageCodeProtocol,
   maskApiKey,
+  projectAllowsModel,
+  projectReadOnlyReason,
   type ClaudeModelMappings,
   type CliToolId,
   type CodeImageOptions,
@@ -87,11 +92,24 @@ interface ConnectSnapshot {
 
 const emptyKey = 'sk-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'
 const setup = getConnectSetup()
-const initial = untrack(() => setup.draft)
+const currentProject = getProjectWorkspace()
+// The workspace remounts the page on project changes; keep each request tied to that instance.
+const projectId = untrack(() => currentProject().id)
+const initial = untrack(() => (setup.draft?.projectId === projectId ? setup.draft : undefined))
 setup.draft = undefined
-const modelsQuery = createQuery(() => ({ queryKey: ['models'], queryFn: admin.models.list }))
-const keysQuery = createQuery(() => ({ queryKey: ['api-keys'], queryFn: admin.apiKeys.list }))
-const projectsQuery = createQuery(() => ({ queryKey: ['projects'], queryFn: admin.projects.list }))
+setup.createKey = false
+const modelsQuery = createQuery(() => ({
+  queryKey: ['project-models', projectId],
+  queryFn: () => admin.projects.models(projectId),
+  staleTime: 0,
+  gcTime: 0,
+}))
+const keysQuery = createQuery(() => ({
+  queryKey: ['api-keys', { projectId }],
+  queryFn: () => admin.apiKeys.listByProject(projectId),
+  staleTime: 0,
+  gcTime: 0,
+}))
 const proxyQuery = createQuery(() => ({
   queryKey: ['proxy-base'],
   queryFn: proxyBase,
@@ -152,7 +170,7 @@ function selectTab(next: string): void {
 }
 
 snapshot<ConnectSnapshot>({
-  id: 'connect',
+  id: 'connect:' + projectId,
   capture: () => ({
     codeLanguage,
     codeProtocol,
@@ -183,7 +201,10 @@ snapshot<ConnectSnapshot>({
 const models = $derived(
   sortLogicalModels(
     (modelsQuery.data ?? []).filter(
-      (model) => model.is_enabled && (model.purpose === 'inference' || model.purpose === 'image_generation'),
+      (model) =>
+        model.is_enabled &&
+        projectAllowsModel(currentProject(), model.id) &&
+        (model.purpose === 'inference' || model.purpose === 'image_generation'),
     ),
   ),
 )
@@ -192,43 +213,59 @@ const codeModels = $derived(
   models.filter((model) => (codeIsImage ? model.purpose === 'image_generation' : model.purpose === 'inference')),
 )
 const apiKeys = $derived(keysQuery.data ?? [])
-const projects = $derived(projectsQuery.data ?? [])
-const projectsById = $derived(new Map(projects.map((project) => [project.id, project])))
 const isOmp = $derived(cliToolId === 'omp')
-const cliKeys = $derived(eligibleConnectKeys(apiKeys, isOmp ? undefined : models, projects))
+let now = $state(Date.now())
+const activeKeys = $derived(
+  projectReadOnlyReason(currentProject(), now)
+    ? []
+    : apiKeys.filter((key) => key.project_id === projectId && !apiKeyReadOnlyReason(key, now)),
+)
+// Expiring credentials must disappear even if the user leaves a preview open.
+$effect(() => {
+  if (!activeKeys.length) return
+  let expiry = apiKeyExpiryTime(currentProject().expires_at)
+  for (const key of activeKeys) expiry = Math.min(expiry, apiKeyExpiryTime(key.expires_at))
+  if (!Number.isFinite(expiry)) return
+  const timer = window.setTimeout(
+    () => {
+      now = Date.now()
+    },
+    Math.min(Math.max(0, expiry - Date.now()), 2_147_483_647),
+  )
+  return () => window.clearTimeout(timer)
+})
+const cliModels = $derived(models.filter((model) => cliToolSupportsModel(cliToolId, model.purpose)))
+const cliKeys = $derived(eligibleConnectKeys(activeKeys, isOmp ? undefined : cliModels, [currentProject()]))
 const host = $derived(proxyQuery.data ?? window.location.origin)
-const resourcesPending = $derived(
-  modelsQuery.isPending || keysQuery.isPending || projectsQuery.isPending || proxyQuery.isPending,
-)
-const resourceError = $derived(modelsQuery.error ?? keysQuery.error ?? projectsQuery.error ?? proxyQuery.error)
-const blockingResourceError = $derived(
-  (modelsQuery.data === undefined ? modelsQuery.error : null) ??
-    (keysQuery.data === undefined ? keysQuery.error : null) ??
-    (projectsQuery.data === undefined ? projectsQuery.error : null) ??
-    (proxyQuery.data === undefined ? proxyQuery.error : null),
-)
+// A cached key or model may have moved out of this project since the last visit.
+const resourcesPending = $derived.by(() => {
+  // 逐项订阅状态。概览已缓存相同数据时，先返回的查询可能只有加载状态发生变化。
+  const modelsReady = modelsQuery.isFetchedAfterMount
+  const keysReady = keysQuery.isFetchedAfterMount
+  const proxyPending = proxyQuery.isPending
+  return !modelsReady || !keysReady || proxyPending
+})
+const blockingResourceError = $derived(modelsQuery.error ?? keysQuery.error ?? proxyQuery.error)
 const codeModel = $derived(codeModels.find((model) => model.id === codeModelId))
-const codeKeys = $derived(codeModel ? eligibleConnectKeys(apiKeys, [codeModel], projects) : [])
+const codeKeys = $derived(codeModel ? eligibleConnectKeys(activeKeys, [codeModel], [currentProject()]) : [])
 const selectedCodeKey = $derived(
   codeKeys.find((key) => key.id === codeKeyId) ?? (codeKeys.length === 1 ? codeKeys[0] : undefined),
 )
 const selectedCliKey = $derived(
   cliKeys.find((key) => key.id === cliKeyId) ?? (cliKeys.length === 1 ? cliKeys[0] : undefined),
 )
-const cliModels = $derived(
-  !isOmp && selectedCliKey ? models.filter((model) => apiKeyAllowsModel(selectedCliKey, model.id, projectsById)) : [],
-)
 const selectedTool = $derived(CLI_TOOLS.find((tool) => tool.id === cliToolId) ?? CLI_TOOLS[0])
 const needsWebSearchConfig = $derived(cliToolSupportsWebSearchNotice(cliToolId))
 const webSearchQuery = createQuery(() => ({
-  queryKey: ['web-search-config'],
-  queryFn: admin.webSearch.config.get,
+  queryKey: ['project-effective-config', projectId],
+  queryFn: () => admin.projects.effectiveConfig(projectId),
+  staleTime: 0,
   enabled: needsWebSearchConfig,
 }))
-const webSearchStatus = $derived(capabilityStatus(webSearchQuery, (config) => config.enabled))
+const webSearchStatus = $derived(capabilityStatus(webSearchQuery, (config) => config.web_search.effective.enabled))
 const codeApiKey = $derived(selectedCodeKey?.key ?? emptyKey)
 // Cache keys identify the credential revision, never the secret. A late response belongs only to its own selection.
-const ompKey = $derived(isOmp ? selectedCliKey : undefined)
+const ompKey = $derived(isOmp && !resourcesPending && !blockingResourceError ? selectedCliKey : undefined)
 const ompUpgrade = $derived(isTauri && isOmp && updateExtensionOnly)
 const ompQuery = createQuery(() => {
   const key = ompKey
@@ -241,7 +278,16 @@ const ompQuery = createQuery(() => {
   }
 })
 const ompOptions = $derived(ompKey && ompQuery.isSuccess ? ompQuery.data : undefined)
-let ompSettings = $derived<OmpSettings | undefined>(ompKey && ompOptions ? { webSearch: false } : undefined)
+let ompSettings = $derived.by((): OmpSettings | undefined => {
+  if (!ompKey || !ompOptions) return undefined
+  const saved = ompSelection === 0 && initial?.cliKeyId === ompKey.id ? initial.ompSettings : undefined
+  if (!saved) return { webSearch: false }
+  return {
+    webSearch: saved.webSearch && ompOptions.webSearch === 'available',
+    imageModel: ompOptions.imageModels.find((model) => model.modelId === saved.imageModel)?.modelId,
+    compactionModel: ompOptions.models.find((model) => model.modelId === saved.compactionModel)?.modelId,
+  }
+})
 const clientConfigModels = $derived(cliModels.map(defineClientModel))
 const claudeMappings = $derived.by((): ClaudeModelMappings | undefined => {
   const mappings = {
@@ -254,7 +300,7 @@ const claudeMappings = $derived.by((): ClaudeModelMappings | undefined => {
   return mappings as ClaudeModelMappings
 })
 const connectClientInput = $derived.by((): ConnectClientApplyRequest | undefined => {
-  if (!selectedCliKey) return undefined
+  if (resourcesPending || blockingResourceError || !selectedCliKey) return undefined
   if (cliToolId === 'omp') {
     if (ompUpgrade) return { tool: cliToolId, host, apiKey: selectedCliKey.key, models: [] }
     if (!ompOptions || !ompSettings) return undefined
@@ -281,7 +327,7 @@ const connectPlanQuery = createQuery(() => {
       'connect-client-plan',
       cliToolId,
       selectedCliKey?.id,
-      selectedCliKey?.project_id,
+      projectId,
       selectedCliKey?.updated_at,
       isOmp ? ompSelection : undefined,
       host,
@@ -307,9 +353,8 @@ const generatedCode = $derived(
 )
 const generatedCliConfig = $derived(connectPlan?.preview ?? '')
 
-const mcpActiveKeys = $derived(apiKeys.filter((key) => apiKeyReadOnlyReason(key) === null))
 const selectedMcpKey = $derived(
-  mcpActiveKeys.find((key) => key.id === mcpKeyId) ?? (mcpActiveKeys.length === 1 ? mcpActiveKeys[0] : undefined),
+  activeKeys.find((key) => key.id === mcpKeyId) ?? (activeKeys.length === 1 ? activeKeys[0] : undefined),
 )
 const builtinMcpUrl = $derived(`${host.replace(/\/+$/, '')}/mcp`)
 const generatedMcpSnippet = $derived.by(() => {
@@ -421,18 +466,17 @@ async function copyOutput(value: string, trigger: HTMLElement): Promise<void> {
 }
 
 async function applySelectedClient(): Promise<void> {
-  if (!connectClientInput || !connectPlan || applyingClient) return
+  if (!isTauri || !connectClientInput || !connectPlan || applyingClient) return
   const input = connectClientInput
+  const client = selectedTool.name
   applyingClient = true
   applyFailure = undefined
   try {
     await applyConnectClient(input)
     toast.success(
-      input.tool === 'omp' && !input.omp
-        ? m.connect_omp_upgrade_done()
-        : m.connect_apply_success_restart({ client: selectedTool.name }),
+      input.tool === 'omp' && !input.omp ? m.connect_omp_upgrade_done() : m.connect_apply_success_restart({ client }),
     )
-    await connectPlanQuery.refetch()
+    if (input === connectClientInput) await connectPlanQuery.refetch()
   } catch (error) {
     const applyError = asConnectClientApplyError(error)
     if (input.tool === 'omp') applyFailure = { input, ...applyError }
@@ -443,11 +487,12 @@ async function applySelectedClient(): Promise<void> {
 }
 
 function retryResources(): void {
-  void Promise.all([modelsQuery.refetch(), keysQuery.refetch(), projectsQuery.refetch(), proxyQuery.refetch()])
+  void Promise.all([modelsQuery.refetch(), keysQuery.refetch(), proxyQuery.refetch()])
 }
 
 function saveConnectDraft(createKey = false): void {
   setup.draft = {
+    projectId,
     tab,
     codeLanguage,
     codeProtocol,
@@ -456,6 +501,7 @@ function saveConnectDraft(createKey = false): void {
     codeImageOptions: { ...codeImageOptions },
     cliToolId,
     cliKeyId: selectedCliKey?.id ?? '',
+    ompSettings: ompSettings && { ...ompSettings },
     claudeModelIds: { ...claudeModelIds },
     mcpKeyId: selectedMcpKey?.id ?? '',
     mcpSnippetFormat,
@@ -465,7 +511,7 @@ function saveConnectDraft(createKey = false): void {
 
 function manageResource(path: '/models' | '/api-keys', createKey = false): void {
   saveConnectDraft(createKey)
-  void goto(resolve(path))
+  void goto(resolve(path === '/models' ? adminPath('models') : projectPath(projectId, 'api-keys')))
 }
 </script>
 
@@ -510,21 +556,8 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
         title={m.connect_connection_setup_unavailable()}
         message={localizeBackendErrorMessage(blockingResourceError)}
         retry={retryResources}
-        retrying={modelsQuery.isFetching ||
-          keysQuery.isFetching ||
-          projectsQuery.isFetching ||
-          proxyQuery.isFetching} />
+        retrying={modelsQuery.isFetching || keysQuery.isFetching || proxyQuery.isFetching} />
     {:else}
-      {#if resourceError}
-        <RequestFailure
-          message={m.connect_stale_data_warning()}
-          retry={retryResources}
-          retrying={modelsQuery.isFetching ||
-            keysQuery.isFetching ||
-            projectsQuery.isFetching ||
-            proxyQuery.isFetching} />
-      {/if}
-
       <Tabs.Root bind:value={() => tab, selectTab} class="min-h-0 flex-1">
         <Tabs.List class="shrink-0" aria-label={m.connect_setup_format()}>
           <Tabs.Trigger value="cli">
@@ -593,7 +626,7 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
                   {#snippet below()}
                     {#if ompKey}
                       <p class="text-sm text-muted-foreground">
-                        {m.common_project()}: {projectsById.get(ompKey.project_id)?.name}
+                        {m.common_project()}: {currentProject().name}
                       </p>
                     {/if}
                     {@render keyActions(selectedCliKey !== undefined)}
@@ -708,7 +741,7 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
               {:else}
                 <Empty.Root class="min-h-72 border-y">
                   <Empty.Header>
-                    {#if !isOmp && models.length === 0}
+                    {#if !isOmp && cliModels.length === 0}
                       <Empty.Title>{m.connect_add_model_first()}</Empty.Title>
                       <Empty.Description>
                         {m.connect_connect_model_service_add_model_generating_code()}
@@ -735,16 +768,13 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
                         <Empty.Title>{m.connect_omp_empty()}</Empty.Title>
                         <Empty.Description>{m.connect_omp_empty_hint()}</Empty.Description>
                       {/if}
-                    {:else if !isOmp && cliModels.length === 0}
-                      <Empty.Title>{m.connect_api_key_has_no_models()}</Empty.Title>
-                      <Empty.Description>{m.connect_api_key_has_no_models_description()}</Empty.Description>
                     {:else if cliToolId === 'claude-code' && !claudeMappings}
                       <Empty.Title>{m.connect_complete_model_mappings()}</Empty.Title>
                       <Empty.Description>{m.connect_complete_model_mappings_description()}</Empty.Description>
                     {:else}
                       <Empty.Title>{m.connect_loading_global_config()}</Empty.Title>
                     {/if}
-                  </Empty.Header>{#if !isOmp && models.length === 0}<Empty.Content>
+                  </Empty.Header>{#if !isOmp && cliModels.length === 0}<Empty.Content>
                       <Button onclick={() => manageResource('/models')}>{m.connect_go_models()}</Button>
                     </Empty.Content>{/if}
                 </Empty.Root>
@@ -1125,7 +1155,7 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
                           mcpKeyId = value
                         }
                       }
-                      disabled={mcpActiveKeys.length === 0}>
+                      disabled={activeKeys.length === 0}>
                       <Select.Trigger id="mcp-key" class="w-full min-w-0">
                         <span class="truncate">
                           {selectedMcpKey
@@ -1135,7 +1165,7 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
                       </Select.Trigger>
                       <Select.Content>
                         <Select.Group>
-                          {#each mcpActiveKeys as key (key.id)}
+                          {#each activeKeys as key (key.id)}
                             <Select.Item value={key.id} label={key.name}>
                               {key.name} · {maskApiKey(key.key)}
                             </Select.Item>
@@ -1144,7 +1174,7 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
                       </Select.Content>
                     </Select.Root>
                     {#snippet below()}
-                      {#if mcpActiveKeys.length === 0}
+                      {#if activeKeys.length === 0}
                         <p class="text-sm text-muted-foreground">{m.connect_mcp_no_active_keys()}</p>
                       {:else if !selectedMcpKey}
                         <p class="text-sm text-muted-foreground">{m.connect_mcp_select_key_hint()}</p>
@@ -1181,7 +1211,7 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
                         {m.connect_mcp_endpoint_url_label()}
                       </span>
                       <a
-                        href={resolve('/logs?tab=platform-errors&domain=mcp')}
+                        href={resolve(adminPath('logs') + '?tab=platform-errors&domain=mcp')}
                         class="text-xs text-primary underline underline-offset-2">
                         {m.observation_platform_errors()}
                       </a>
@@ -1193,7 +1223,7 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
                     <h2 id="mcp-output-title" class="route-section-title font-structural">
                       {m.connect_mcp_config_heading()}
                     </h2>
-                    <Button onclick={copyGeneratedMcpSnippet}>
+                    <Button onclick={copyGeneratedMcpSnippet} disabled={!selectedMcpKey}>
                       <ClipboardCopyIcon data-icon="inline-start" />{mcpSnippetFormat === 'json'
                         ? m.connect_mcp_copy_json()
                         : m.connect_mcp_copy_curl()}

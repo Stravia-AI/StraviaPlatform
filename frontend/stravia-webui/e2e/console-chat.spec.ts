@@ -32,10 +32,11 @@ const model = {
 }
 const key = {
   id: 'key-console',
+  project_id: 'default',
   name: 'Console key',
   key: 'sk-console-test-only',
   is_enabled: true,
-  expires_at: null,
+  expires_at: null as string | null,
   allow_all_models: false,
   model_ids: ['console-model'],
   rpm_limit: null,
@@ -52,14 +53,25 @@ test.beforeEach(async ({ page }) => {
 
 async function prepareChat(page: Page) {
   await prepareApp(page)
-  const catalog = { providers: [{ id: 'provider-console', is_enabled: true }], models: [model], keys: [key] }
-  for (const [path, read] of [
-    ['providers', () => catalog.providers],
-    ['models', () => catalog.models],
-    ['api-keys', () => catalog.keys],
-  ] as const) {
-    await page.route(`**/api/v1/${path}`, (route) => route.fulfill({ json: { data: read() } }))
+  const catalog = { models: [model], keys: [key] }
+  const projects = [
+    { id: 'default', name: 'Alpha', allow_all_models: true, model_ids: [], is_enabled: true, is_default: true },
+    { id: 'second', name: 'Beta', allow_all_models: true, model_ids: [], is_enabled: true, is_default: false },
+  ]
+  await page.route('**/api/v1/projects', (route) => route.fulfill({ json: { data: projects } }))
+  for (const project of projects) {
+    await page.route('**/api/v1/projects/' + project.id, (route) => route.fulfill({ json: { data: project } }))
+    await page.route('**/api/v1/projects/' + project.id + '/models', (route) =>
+      route.fulfill({ json: { data: catalog.models } }),
+    )
   }
+  await page.route('**/api/v1/api-keys**', (route) => {
+    const url = new URL(route.request().url())
+    const keys = catalog.keys.filter((item) => item.project_id === url.searchParams.get('project_id'))
+    const id = url.pathname.split('/')[4]
+    const data = id ? keys.find((item) => item.id === id) : keys
+    return data ? route.fulfill({ json: { data } }) : route.fulfill({ status: 404, json: { error: 'Not found' } })
+  })
   // Intercept at the page fetch seam: the preview server deliberately returns
   // 502 for /v1, and Playwright route.fulfill cannot expose a controllable stream.
   await page.addInitScript(() => {
@@ -82,7 +94,7 @@ async function prepareChat(page: Page) {
       },
     }
     window.consoleStreams = harness
-    window.fetch = async (input, init) => {
+    window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = input instanceof Request ? input.url : String(input)
       if (new URL(url, location.origin).pathname !== '/v1/responses') return originalFetch(input, init)
       if (typeof init?.body !== 'string') throw new Error('Console request body must be JSON text')
@@ -184,7 +196,7 @@ for (const locale of ['zh-CN', 'en-US'] as const) {
     const searchTitle = `${search}${zh ? '：' : ': '}${query}`
     await prepareChat(page)
     await page.addInitScript((language) => localStorage.setItem('stravia-locale', language), locale)
-    await page.goto('/')
+    await page.goto('/projects/default/chat')
     await page.getByRole('textbox', { name: zh ? '消息' : 'Message', exact: true }).fill(prompt)
     await page.getByRole('button', { name: zh ? '发送' : 'Send', exact: true }).click()
     await expect.poll(async () => (await requests(page)).length).toBe(1)
@@ -249,7 +261,7 @@ test('title row, messages and composer stay at the 56rem reading width while the
 }) => {
   await prepareChat(page)
   await page.setViewportSize({ width: 1440, height: 900 })
-  await page.goto('/')
+  await page.goto('/projects/default/chat')
   await send(page, 'Measure the reading column', 1)
   await complete(page, 0, 'Reading column answer')
   const title = page.getByRole('heading', { level: 1 }).locator('xpath=..')
@@ -299,7 +311,7 @@ test.describe('mobile viewport', () => {
   test('mobile composer remains visible and usable as viewport height changes', async ({ page }) => {
     await prepareChat(page)
     await page.setViewportSize({ width: 390, height: 650 })
-    await page.goto('/')
+    await page.goto('/projects/default/chat')
     const composer = page.getByRole('textbox', { name: 'Message', exact: true })
     await expect(composer).toBeVisible()
     const expectControlsInViewport = async () => {
@@ -337,7 +349,7 @@ test('chat, image attachments and diagrams work without crypto.randomUUID', asyn
   await page.addInitScript(() => {
     Object.defineProperty(crypto, 'randomUUID', { configurable: true, value: undefined })
   })
-  await page.goto('/')
+  await page.goto('/projects/default/chat')
   await send(page, 'Start without the secure-context UUID API', 1)
   await complete(page, 0, 'First answer')
   await page.getByRole('button', { name: 'Add images', exact: true }).click()
@@ -360,7 +372,7 @@ test('chat, image attachments and diagrams work without crypto.randomUUID', asyn
 
 test('images require text and survive refresh, replay, failure, retry, regeneration and deletion', async ({ page }) => {
   await prepareChat(page)
-  await page.goto('/')
+  await page.goto('/projects/default/chat')
   await page.getByRole('button', { name: 'Add images', exact: true }).click()
   await page.locator('input[type=file]').setInputFiles([
     { name: 'first.png', mimeType: 'image/png', buffer: imageBytes },
@@ -418,7 +430,7 @@ test('paste and drop preserve original images, reject other files and block imag
     supports_image_input: false,
   })
   catalog.keys[0].model_ids.push('text-model')
-  await page.goto('/')
+  await page.goto('/projects/default/chat')
   await page.getByRole('button', { name: 'Model and reasoning effort', exact: true }).click()
   await page.getByRole('option', { name: /^Console model/ }).click()
   await expect(page.getByRole('slider', { name: 'Reasoning effort', exact: true })).toBeVisible()
@@ -490,7 +502,7 @@ test('auto-opened thinking stays open until a later text or tool block starts an
   page,
 }) => {
   await prepareChat(page)
-  await page.goto('/')
+  await page.goto('/projects/default/chat')
   await send(page, 'Reason in public stages', 1)
   const answer = page.getByRole('article', { name: 'Assistant response' })
   const trigger = (id: string) => answer.locator(`[data-activity-id="${id}"]`).getByRole('button')
@@ -556,7 +568,7 @@ test('user messages show their time, copy their text and resend an edit in place
 }) => {
   await context.grantPermissions(['clipboard-read', 'clipboard-write'])
   await prepareChat(page)
-  await page.goto('/')
+  await page.goto('/projects/default/chat')
   await send(page, 'Original question', 1)
   await complete(page, 0, 'Original answer')
   await send(page, 'Follow-up question', 2)
@@ -593,7 +605,7 @@ test('shared math and Mermaid preserve incomplete and invalid source without ext
     external.push(route.request().url())
     return route.abort()
   })
-  await page.goto('/')
+  await page.goto('/projects/default/chat')
   await send(page, 'Render formulas and a flow', 1)
   const answer = page.getByRole('article', { name: 'Assistant response' })
   await emit(page, 0, { type: 'response.output_text.delta', delta: 'Inline $x^2' })
@@ -626,7 +638,7 @@ test('shared math and Mermaid preserve incomplete and invalid source without ext
 
 test('a failed turn keeps the usage the gateway reported for it', async ({ page }) => {
   await prepareChat(page)
-  await page.goto('/')
+  await page.goto('/projects/default/chat')
   await send(page, 'Fail after spending tokens', 1)
   await emit(
     page,
@@ -656,7 +668,7 @@ test('a failed turn keeps the usage the gateway reported for it', async ({ page 
 
 test('answer headings keep a visible size hierarchy while thinking stays compact', async ({ page }) => {
   await prepareChat(page)
-  await page.goto('/')
+  await page.goto('/projects/default/chat')
   await send(page, 'Show heading levels', 1)
   const terminal = response('# Level one\n\n## Level two\n\n### Level three\n\n#### Level four\n\nBody text')
   terminal.output.unshift({
@@ -695,7 +707,7 @@ test('streams safely, copies only visible output and persists authoritative resp
 }) => {
   await context.grantPermissions(['clipboard-read', 'clipboard-write'])
   await prepareChat(page)
-  await page.goto('/')
+  await page.goto('/projects/default/chat')
   await send(page, 'First persistent question', 1)
   await expect(page.getByRole('article', { name: 'Your message' })).toContainText('First persistent question')
   await emit(page, 0, { type: 'response.output_text.delta', delta: 'Live answer<!-- private unfinished' })
@@ -766,7 +778,7 @@ test('streams safely, copies only visible output and persists authoritative resp
 test('legacy history preserves reasoning and replay without presenting unconvertible total input', async ({ page }) => {
   await prepareChat(page)
   await page.goto('/api/v1/auth/state')
-  const legacyOutput = await page.evaluate(async () => {
+  const legacyOutput = await page.evaluate(async (archiveImage) => {
     const firstOutput = [
       {
         type: 'reasoning',
@@ -791,6 +803,7 @@ test('legacy history preserves reasoning and replay without presenting unconvert
         const transaction = database.transaction(['conversations', 'preferences'], 'readwrite')
         transaction.objectStore('conversations').put({
           id: 'legacy',
+          projectId: 'default',
           title: 'Legacy conversation',
           apiKeyId: 'key-console',
           apiKeyName: 'Console key',
@@ -823,6 +836,35 @@ test('legacy history preserves reasoning and replay without presenting unconvert
             },
           ],
         })
+        transaction.objectStore('conversations').put({
+          id: 'unassigned',
+          title: 'Unassigned history',
+          apiKeyId: 'key-console',
+          apiKeyName: 'Console key',
+          selectedModelId: 'console-model',
+          thinkingSelection: 'default',
+          createdAt: '2026-01-01T00:00:00Z',
+          updatedAt: '2026-01-01T00:00:00Z',
+          messages: [
+            {
+              id: 'old-user',
+              role: 'user',
+              text: 'Unassigned question',
+              createdAt: '2026-01-01T00:00:00Z',
+              images: [{ id: 'archived-image', name: 'archive.png', mediaType: 'image/png', dataUrl: archiveImage }],
+            },
+            {
+              id: 'old-turn',
+              role: 'assistant',
+              status: 'stopped',
+              routeId: 'console-model',
+              thinkingLevel: 'default',
+              outputItems: [],
+              partialText: 'Local checkpoint',
+              createdAt: '2026-01-01T00:00:00Z',
+            },
+          ],
+        })
         transaction.objectStore('preferences').put({ apiKeyId: 'key-console', modelId: 'console-model' }, 'selection')
         transaction.oncomplete = () => {
           database.close()
@@ -835,8 +877,18 @@ test('legacy history preserves reasoning and replay without presenting unconvert
       }
     })
     return { firstOutput, secondOutput }
-  })
+  }, imageData)
+  await page.goto('/?conversation=unassigned')
+  await expect(page.getByRole('article', { name: 'Assistant response' })).toContainText('Local checkpoint')
+  await expect(page.getByRole('img', { name: 'archive.png' })).toHaveAttribute('src', imageData)
+  await expect(page.getByRole('textbox', { name: 'Message' })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Conversation actions' })).toHaveCount(0)
+  await page.getByRole('main').getByRole('link', { name: 'Legacy conversations' }).click()
+  await expect(page.getByRole('main').getByRole('link', { name: 'Unassigned history' })).toBeVisible()
+  await expect(page.getByRole('main').getByRole('link', { name: 'Legacy conversation' })).toHaveCount(0)
   await page.goto('/?conversation=legacy')
+  await expect(page).toHaveURL(/\/projects\/default\/chat\?conversation=legacy$/)
+  await expect(page.getByText('Unassigned history')).toHaveCount(0)
   const answers = page.getByRole('article', { name: 'Assistant response' })
   await expect(answers).toHaveCount(2)
   await expect(answers.first()).toContainText('Legacy first answer')
@@ -911,6 +963,7 @@ test('a long history mounts only nearby messages, opens at the latest and follow
           .objectStore('conversations')
           .put({
             id: 'long',
+            projectId: 'default',
             title: 'Long conversation',
             apiKeyId: 'key-console',
             apiKeyName: 'Console key',
@@ -980,7 +1033,7 @@ test('a long history mounts only nearby messages, opens at the latest and follow
 
 test('stops live output and refresh interrupts another turn without losing received content', async ({ page }) => {
   await prepareChat(page)
-  await page.goto('/')
+  await page.goto('/projects/default/chat')
   await send(page, 'Stop this turn', 1)
   await emit(page, 0, { type: 'response.output_text.delta', delta: 'Partial retained answer' })
   await expect(page.getByRole('article', { name: 'Assistant response' })).toContainText('Partial retained answer')
@@ -996,7 +1049,7 @@ test('stops live output and refresh interrupts another turn without losing recei
 
 test('failure requires manual retry and incomplete output remains available for continuation', async ({ page }) => {
   await prepareChat(page)
-  await page.goto('/')
+  await page.goto('/projects/default/chat')
   await send(page, 'Retry the same request', 1)
   await page.evaluate(() => window.consoleStreams.fail(0, 429, 'Synthetic request limit reached'))
   await expect(page.getByRole('article', { name: 'Assistant response' })).toContainText(
@@ -1015,12 +1068,49 @@ test('failure requires manual retry and incomplete output remains available for 
   await complete(page, 2, 'Continuation')
 })
 
+test('switching projects keeps the stream and draft with their original conversation', async ({ page }) => {
+  const catalog = await prepareChat(page)
+  catalog.keys.push({ ...key, id: 'beta', project_id: 'second', name: 'Beta key', key: 'sk-beta' })
+  await page.goto('/projects/default/chat')
+  await send(page, 'Alpha private prompt', 1)
+  const input = page.getByRole('textbox', { name: 'Message', exact: true })
+  await input.fill('Alpha follow-up')
+  const switchTo = async (name: string) => {
+    await page.getByRole('button', { name: /Switch project:/ }).click()
+    await page.getByRole('searchbox', { name: 'Search projects' }).fill(name)
+    await page.getByRole('link', { name, exact: true }).click()
+  }
+  await switchTo('Beta')
+  await expect(page).toHaveURL(/\/projects\/second\/chat$/)
+  await expect(input).toHaveValue('')
+  await expect(
+    page.getByRole('navigation', { name: 'Primary navigation' }).locator('[aria-current="page"]'),
+  ).toHaveCount(1)
+  await expect(page.getByText('Alpha private prompt')).toHaveCount(0)
+  expect((await requests(page))[0].aborted).toBe(false)
+  await complete(page, 0, 'Only for Alpha')
+  await send(page, 'Beta private prompt', 2)
+  expect((await requests(page))[1].authorization).toBe('Bearer sk-beta')
+  await complete(page, 1, 'Only for Beta')
+  await page.getByRole('link', { name: 'View more' }).click()
+  await page.getByRole('searchbox', { name: 'Search conversations' }).fill('Alpha')
+  await expect(page.getByText('Alpha private prompt')).toHaveCount(0)
+  await switchTo('Alpha')
+  await expect(page).toHaveURL('/projects/default/chat?view=history')
+  await page.getByRole('main').getByRole('link', { name: 'Alpha private prompt' }).click()
+  await expect(input).toHaveValue('Alpha follow-up')
+  await expect(page.getByRole('article', { name: 'Assistant response' })).toContainText('Only for Alpha')
+  await expect(page.getByText('Beta private prompt')).toHaveCount(0)
+  await page.reload()
+  await expect(page.getByRole('article', { name: 'Assistant response' })).toContainText('Only for Alpha')
+})
+
 test('generation survives route changes and concurrent conversations appear in recent navigation', async ({ page }) => {
   await prepareChat(page)
-  await page.goto('/')
+  await page.goto('/projects/default/chat')
   await send(page, 'Background first conversation', 1)
   const first = page.url()
-  await page.getByRole('link', { name: 'Models', exact: true }).first().click()
+  await page.getByRole('link', { name: 'Available models', exact: true }).first().click()
   await expect(page).toHaveURL(/\/models/)
   await page.getByRole('link', { name: 'Chat', exact: true }).first().hover()
   const recent = page.getByRole('link').filter({ hasText: 'Background first conversation' })
@@ -1067,22 +1157,23 @@ test('management session expiry does not interrupt Key-authenticated generation 
       },
     })
   })
-  await page.route('**/api/v1/models', async (route) => {
+  await page.route('**/api/v1/projects/default/models', async (route) => {
     if (expired) await route.fulfill({ status: 401, json: { error: 'Session expired' } })
     else await route.fallback()
   })
-  await page.goto('/')
+  await page.goto('/projects/default/chat')
   await send(page, 'Survives management login', 1)
   const conversationAddress = page.url()
   expired = true
-  await page.getByRole('link', { name: 'Models', exact: true }).first().click()
+  await page.getByRole('link', { name: 'Available models', exact: true }).first().click()
   await expect(page).toHaveURL(/\/login/)
   expect((await requests(page))[0].aborted).toBe(false)
   await emit(page, 0, { type: 'response.completed', response: response('Completed while signed out') }, true)
   await page.locator('#admin-username').fill('playwright-admin')
   await page.locator('input[autocomplete="current-password"]').fill('test-only-password')
   await page.locator('button[type="submit"]').click()
-  await expect(page).toHaveURL(/\/$/)
+  await expect(page).toHaveURL('/projects/default')
+  await expect(page.getByRole('heading', { name: 'Alpha', exact: true })).toBeVisible()
   await page.goto(conversationAddress)
   await expect(page.getByRole('article', { name: 'Assistant response' })).toContainText('Completed while signed out')
   await page.reload()
@@ -1091,7 +1182,7 @@ test('management session expiry does not interrupt Key-authenticated generation 
 
 test('history searches message content, renames, deletes and confirms exact clear count', async ({ page }) => {
   await prepareChat(page)
-  await page.goto('/')
+  await page.goto('/projects/default/chat')
   for (let index = 0; index < 6; index++) {
     if (index) await page.getByRole('button', { name: 'New conversation', exact: true }).click()
     await send(page, `History title ${index}`, index + 1)
@@ -1112,7 +1203,7 @@ test('history searches message content, renames, deletes and confirms exact clea
   await expect(chatLink).toHaveAttribute('aria-current', 'page')
   await page.getByRole('button', { name: 'Expand navigation' }).click()
 
-  const modelsLink = navigation.getByRole('link', { name: 'Models', exact: true })
+  const modelsLink = navigation.getByRole('link', { name: 'Available models', exact: true })
   const recentLinks = navigation.getByRole('link', { name: /^History title/ })
   const latestLink = navigation.getByRole('link', { name: 'History title 5', exact: true })
   const main = page.getByRole('main')
@@ -1141,7 +1232,7 @@ test('history searches message content, renames, deletes and confirms exact clea
   await expect(allLink).toBeHidden()
   await expect(chatLink).toHaveAttribute('aria-expanded', 'false')
 
-  await navigation.getByRole('link', { name: 'Providers', exact: true }).focus()
+  await modelsLink.focus()
   await page.keyboard.press('Shift+Tab')
   await expect(chatLink).toBeFocused()
   await expect(chatLink).toHaveAttribute('aria-expanded', 'true')
@@ -1159,7 +1250,7 @@ test('history searches message content, renames, deletes and confirms exact clea
 
   await chatLink.hover()
   await latestLink.click()
-  await expect(page).toHaveURL(/\/\?conversation=/)
+  await expect(page).toHaveURL(/\/chat\?conversation=/)
   await expect(main.getByRole('article', { name: 'Your message' })).toContainText('History title 5')
   await main.hover()
   await modelsLink.focus()
@@ -1171,7 +1262,7 @@ test('history searches message content, renames, deletes and confirms exact clea
   await expect(navigation.locator('[aria-current="page"]')).toHaveCount(1)
 
   await allLink.click()
-  await expect(page).toHaveURL(/\/conversations$/)
+  await expect(page).toHaveURL(/\/chat\?view=history$/)
   await main.hover()
   await modelsLink.focus()
   await expect(recentLinks).toHaveCount(3)
@@ -1192,7 +1283,7 @@ test('history searches message content, renames, deletes and confirms exact clea
   await expect(navigation.locator('[aria-current="page"]')).toHaveCount(1)
   await chatLink.hover()
   await allLink.click()
-  await expect(page).toHaveURL(/\/conversations$/)
+  await expect(page).toHaveURL(/\/chat\?view=history$/)
   const search = page.getByRole('searchbox', { name: 'Search conversations' })
   await search.fill('needle 3')
   await expect(page.getByRole('main').getByRole('link', { name: 'History title 3', exact: true })).toBeVisible()
@@ -1223,14 +1314,31 @@ test('history searches message content, renames, deletes and confirms exact clea
   await page.getByRole('alertdialog').getByRole('button', { name: 'Clear all conversations', exact: true }).click()
   await expect(page.getByRole('alertdialog')).toHaveCount(0)
   await expect(page.getByRole('main').getByRole('link', { name: 'Start new conversation' })).toBeVisible()
-  await page.goto('/conversations')
+  await page.goto('/projects/default/chat?view=history')
   await page.reload()
   await expect(page.getByRole('main').getByRole('link', { name: 'Start new conversation' })).toBeVisible()
 })
 
+test('reassignment during an edit preserves the saved history in its creation project', async ({ page }) => {
+  const catalog = await prepareChat(page)
+  await page.goto('/projects/default/chat')
+  await send(page, 'Original question', 1)
+  await complete(page, 0, 'Answer to keep')
+  const first = page.getByRole('article', { name: 'Your message' }).first()
+  await first.getByRole('button', { name: 'Edit message', exact: true }).click()
+  await first.getByRole('textbox', { name: 'Edit message', exact: true }).fill('Unsent replacement')
+  catalog.keys = [{ ...key, project_id: 'second' }]
+  await first.getByRole('button', { name: 'Resend', exact: true }).click()
+  await expect(page.getByRole('button', { name: 'New conversation with another Key' })).toBeVisible()
+  expect(await requests(page)).toHaveLength(1)
+  await page.reload()
+  await expect(first).toContainText('Original question')
+  await expect(page.getByRole('article', { name: 'Assistant response' })).toContainText('Answer to keep')
+})
+
 test('invalidated key makes persisted conversation read-only and offers a fresh identity', async ({ page }) => {
   const catalog = await prepareChat(page)
-  await page.goto('/')
+  await page.goto('/projects/default/chat')
   await send(page, 'Locked key conversation', 1)
   await complete(page, 0, 'Answer remains readable')
   catalog.keys = [
@@ -1241,10 +1349,13 @@ test('invalidated key makes persisted conversation read-only and offers a fresh 
   await expect(page.getByRole('article', { name: 'Assistant response' })).toContainText('Answer remains readable')
   await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toHaveCount(0)
   const address = page.url()
-  await page.goto('/conversations')
+  await page.goto('/projects/default/chat?view=history')
   await expect(page.getByRole('table').getByRole('row').filter({ hasText: 'Locked key conversation' })).toContainText(
     'Read-only',
   )
+  await page.getByRole('main').getByRole('button', { name: 'Conversation actions', exact: true }).click()
+  await expect(page.getByRole('menuitem', { name: 'Rename', exact: true })).toBeVisible()
+  await expect(page.getByRole('menuitem', { name: /Delete/ })).toBeVisible()
   await page.goto(address)
   await page.getByRole('button', { name: 'New conversation with another Key' }).click()
   await expect(page.getByRole('combobox', { name: 'API Key', exact: true })).toContainText('Replacement key')
@@ -1252,38 +1363,11 @@ test('invalidated key makes persisted conversation read-only and offers a fresh 
 })
 
 for (const configuration of [
-  { name: 'missing services', providers: [], models: [model], keys: [key], destination: '/providers' },
-  {
-    name: 'disabled services',
-    providers: [{ id: 'p', is_enabled: false }],
-    models: [model],
-    keys: [key],
-    destination: '/providers',
-  },
-  {
-    name: 'missing models',
-    providers: [{ id: 'provider-console', is_enabled: true }],
-    models: [],
-    keys: [key],
-    destination: '/models',
-  },
-  {
-    name: 'disabled models',
-    providers: [{ id: 'provider-console', is_enabled: true }],
-    models: [{ ...model, is_enabled: false }],
-    keys: [key],
-    destination: '/models',
-  },
-  {
-    name: 'missing keys',
-    providers: [{ id: 'provider-console', is_enabled: true }],
-    models: [model],
-    keys: [],
-    destination: '/api-keys',
-  },
+  { name: 'missing models', models: [], keys: [key], destination: '/models' },
+  { name: 'disabled models', models: [{ ...model, is_enabled: false }], keys: [key], destination: '/models' },
+  { name: 'missing keys', models: [model], keys: [], destination: '/api-keys' },
   {
     name: 'unavailable keys',
-    providers: [{ id: 'provider-console', is_enabled: true }],
     models: [model],
     keys: [{ ...key, expires_at: '2000-01-01T00:00:00Z' }],
     destination: '/api-keys',
@@ -1292,7 +1376,7 @@ for (const configuration of [
   test(`guides ${configuration.name} to configuration instead of accepting input`, async ({ page }) => {
     const catalog = await prepareChat(page)
     Object.assign(catalog, configuration)
-    await page.goto('/')
+    await page.goto('/projects/default/chat')
     await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toHaveCount(0)
     await page.getByRole('main').getByRole('link').filter({ hasNotText: 'All conversations' }).first().click()
     await expect(page).toHaveURL(new RegExp(`${configuration.destination}(?:[?#].*)?$`))
@@ -1301,12 +1385,12 @@ for (const configuration of [
 
 test('missing addresses recover and Chinese mobile users can send and stop from the keyboard', async ({ page }) => {
   await prepareChat(page)
-  await page.goto('/?conversation=not-in-this-browser')
+  await page.goto('/projects/default/chat?conversation=not-in-this-browser')
   await expect(page.getByRole('heading', { name: 'Conversation not found' })).toBeVisible()
   await page.getByRole('button', { name: 'Start new conversation' }).click()
-  await page.getByRole('link', { name: 'Settings', exact: true }).first().click()
+  await page.getByRole('link', { name: 'Personal settings', exact: true }).click()
   await page.locator('#interface-language').getByRole('radio', { name: '简体中文', exact: true }).click()
-  await page.getByRole('link', { name: '对话', exact: true }).first().click()
+  await page.goto('/projects/default/chat')
   await page.setViewportSize({ width: 390, height: 844 })
   await expect(page.locator('html')).toHaveAttribute('lang', 'zh-CN')
   const composer = page.getByRole('textbox', { name: '消息', exact: true })
@@ -1339,7 +1423,7 @@ test('keyboard selection determines the identity, model and reasoning used for a
     { ...model, id: 'image-model', model_id: 'image-model', display_name: 'Image model', purpose: 'image_generation' },
     { ...model, id: 'search-model', model_id: 'search-model', display_name: 'Search model', purpose: 'web_search' },
   ]
-  await page.goto('/')
+  await page.goto('/projects/default/chat')
   const keySelector = page.getByRole('combobox', { name: 'API Key', exact: true })
   await expect(keySelector).toContainText('Choose an API Key')
   await keySelector.focus()
@@ -1374,7 +1458,7 @@ test('keyboard selection determines the identity, model and reasoning used for a
   await expect.poll(async () => (await requests(page))[0].aborted).toBe(true)
   await page.getByRole('button', { name: 'New conversation', exact: true }).focus()
   await page.keyboard.press('Enter')
-  await expect(page).toHaveURL(/\/$/)
+  await expect(page).toHaveURL(/\/chat$/)
   const recent = page.getByRole('link', { name: 'Selected with keyboard', exact: true })
   await recent.focus()
   await page.keyboard.press('Enter')
@@ -1388,7 +1472,7 @@ test('request timer runs before output and freezes per turn; Enter sends and Con
   await page.clock.install({ time: new Date('2025-12-31T23:59:59Z') })
   await page.clock.pauseAt(new Date('2026-01-01T00:00:00Z'))
   await prepareChat(page)
-  await page.goto('/')
+  await page.goto('/projects/default/chat')
   const input = page.getByRole('textbox', { name: 'Message', exact: true })
   await input.fill('First line')
   await input.press('Control+Enter')
@@ -1443,7 +1527,7 @@ test.describe('UTC expiry boundaries', () => {
     await page.clock.install({ time: new Date('2026-01-01T00:00:00Z') })
     const catalog = await prepareChat(page)
     catalog.keys = [{ ...key, expires_at: '2026-01-01 00:00:10' }]
-    await page.goto('/')
+    await page.goto('/projects/default/chat')
     await send(page, 'Before expiry', 1)
     await complete(page, 0, 'Preserved answer')
     await page.clock.fastForward(11_000)
@@ -1455,7 +1539,7 @@ test.describe('UTC expiry boundaries', () => {
 
 test('removed failed model offers regeneration with its available replacement', async ({ page }) => {
   const catalog = await prepareChat(page)
-  await page.goto('/')
+  await page.goto('/projects/default/chat')
   await send(page, 'Original model question', 1)
   catalog.models = [
     { ...model, id: 'replacement-model', model_id: 'replacement-model', display_name: 'Replacement model' },
@@ -1472,15 +1556,15 @@ test('removed failed model offers regeneration with its available replacement', 
 
 test('history directory errors remain distinct from a deleted Key', async ({ page }) => {
   await prepareChat(page)
-  await page.goto('/')
+  await page.goto('/projects/default/chat')
   await send(page, 'Readable despite directory error', 1)
   await complete(page, 0, 'Persisted readable answer')
   let unavailable = true
-  await page.route('**/api/v1/api-keys', async (route) => {
+  await page.route('**/api/v1/api-keys?project_id=default', async (route) => {
     if (unavailable) await route.fulfill({ status: 500, json: { error: 'Key directory unavailable' } })
     else await route.fallback()
   })
-  await page.goto('/conversations')
+  await page.goto('/projects/default/chat?view=history')
   await page.reload()
   await expect(page.getByRole('alert')).toContainText('Key directory unavailable')
   await expect(page.getByRole('main')).not.toContainText('Read-only')
@@ -1494,18 +1578,19 @@ test('history directory errors remain distinct from a deleted Key', async ({ pag
 
 test('failed IndexedDB clear keeps history and the confirmation retryable', async ({ page }) => {
   await prepareChat(page)
-  await page.goto('/')
+  await page.goto('/projects/default/chat')
   await send(page, 'Keep until clear succeeds', 1)
   await complete(page, 0, 'Saved answer')
-  await page.goto('/conversations')
+  await page.goto('/projects/default/chat?view=history')
   await page.evaluate(() => {
-    const clear = Reflect.get(IDBObjectStore.prototype, 'clear')
-    IDBObjectStore.prototype.clear = function () {
+    const remove = Object.getOwnPropertyDescriptor(IDBObjectStore.prototype, 'delete')!
+      .value as IDBObjectStore['delete']
+    IDBObjectStore.prototype.delete = function (id) {
       if (this.name === 'conversations') {
-        IDBObjectStore.prototype.clear = clear
+        IDBObjectStore.prototype.delete = remove
         throw new DOMException('Local deletion unavailable', 'UnknownError')
       }
-      return clear.call(this)
+      return remove.call(this, id)
     }
   })
   await openClearAll(page)
@@ -1539,6 +1624,7 @@ async function seedHistory(page: Page, count: number) {
           const stamp = new Date(Date.UTC(2026, 0, 1, 0, index)).toISOString()
           transaction.objectStore('conversations').put({
             id: `seed-${label}`,
+            projectId: 'default',
             title: `Seeded conversation ${label}`,
             apiKeyId: 'key-console',
             apiKeyName: 'Console key',
@@ -1582,7 +1668,7 @@ test('long history scrolls inside the table, keeps the last row and its actions 
   await prepareChat(page)
   await seedHistory(page, 40)
   await page.setViewportSize({ width: 1440, height: 700 })
-  await page.goto('/conversations')
+  await page.goto('/projects/default/chat?view=history')
   const viewport = page.locator('[data-slot="data-table-viewport"] [data-scroll-area-viewport]')
   await expect(viewport).toBeVisible()
   await expect(page.getByRole('row')).toHaveCount(41)
@@ -1615,7 +1701,7 @@ test('a short history keeps natural row height and column widths stay semantic',
   await prepareChat(page)
   await seedHistory(page, 3)
   await page.setViewportSize({ width: 2560, height: 1440 })
-  await page.goto('/conversations')
+  await page.goto('/projects/default/chat?view=history')
   const viewport = page.locator('[data-slot="data-table-viewport"] [data-scroll-area-viewport]')
   await expect(viewport).toBeVisible()
   expect((await viewport.boundingBox())!.height).toBeLessThan(300)
@@ -1634,7 +1720,7 @@ for (const width of [390, 320]) {
     await prepareChat(page)
     await seedHistory(page, 12)
     await page.setViewportSize({ width, height: 800 })
-    await page.goto('/conversations')
+    await page.goto('/projects/default/chat?view=history')
     const main = page.getByRole('main')
     const search = page.getByRole('searchbox', { name: 'Search conversations' })
     await search.fill('Question 07')
@@ -1656,7 +1742,7 @@ for (const width of [390, 320]) {
     await expect(page.getByRole('menuitem', { name: 'Delete', exact: true })).toBeInViewport()
     await page.keyboard.press('Escape')
     await link.click()
-    await expect(page).toHaveURL(/\/\?conversation=seed-07$/)
+    await expect(page).toHaveURL(/\/chat\?conversation=seed-07$/)
     await expect(page.getByRole('article', { name: 'Assistant response' })).toContainText('Answer 07')
   })
 }
@@ -1666,7 +1752,7 @@ test('clear all lives in the More menu and confirms the exact count even while a
 }) => {
   await prepareChat(page)
   await seedHistory(page, 12)
-  await page.goto('/conversations')
+  await page.goto('/projects/default/chat?view=history')
   const main = page.getByRole('main')
   await expect(main.getByRole('button', { name: 'Clear all conversations', exact: true })).toHaveCount(0)
   await page.getByRole('searchbox', { name: 'Search conversations' }).fill('Question 03')

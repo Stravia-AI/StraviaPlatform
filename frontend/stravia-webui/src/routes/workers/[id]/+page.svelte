@@ -411,7 +411,7 @@ function resolveOnlineWorkerMode(id: string): WorkerDeploymentMode | undefined {
 async function triggerIssueToken(): Promise<void> {
   if (!isRemote || isRevoked) return
   if (activeView !== 'settings') {
-    await goto(resolve(`workers/${encodeURIComponent(workerId)}?view=settings`), { replaceState: false })
+    await goto(resolve(`admin/workers/${encodeURIComponent(workerId)}?view=settings`), { replaceState: false })
     await tick()
     if (activeView !== 'settings') return
   }
@@ -421,7 +421,7 @@ async function triggerIssueToken(): Promise<void> {
 async function triggerRotateCredentials(): Promise<void> {
   if (!isRemote || !isOnline || isRevoked) return
   if (activeView !== 'settings') {
-    await goto(resolve(`workers/${encodeURIComponent(workerId)}?view=settings`), { replaceState: false })
+    await goto(resolve(`admin/workers/${encodeURIComponent(workerId)}?view=settings`), { replaceState: false })
     await tick()
     if (activeView !== 'settings') return
   }
@@ -431,7 +431,7 @@ async function triggerRotateCredentials(): Promise<void> {
 async function triggerDesktopCoreUpdate(): Promise<void> {
   if (!isDesktopManagedSidecar) return
   if (activeView !== 'settings') {
-    await goto(resolve(`workers/${encodeURIComponent(workerId)}?view=settings`), { replaceState: false })
+    await goto(resolve(`admin/workers/${encodeURIComponent(workerId)}?view=settings`), { replaceState: false })
     await tick()
     if (activeView !== 'settings') return
   }
@@ -612,7 +612,7 @@ async function executeDelete(fromConflictRetry = false): Promise<void> {
     toast.success(m.workers_action_deleted({ name: workerDisplayName(worker) }))
     deleteConfirmOpen = false
     conflictOpen = false
-    await goto(resolve('/workers'))
+    await goto(resolve('admin/workers'))
   } catch (error) {
     if (isResourceConflictError(error)) {
       deleteConfirmOpen = false
@@ -655,14 +655,14 @@ async function executeDelete(fromConflictRetry = false): Promise<void> {
       message={localizeBackendErrorMessage(workerQuery.error)}
       retry={() => workerQuery.refetch()}
       retrying={workerQuery.isFetching} />
-    <Button href={resolve('/workers')} variant="outline" class="self-start">
+    <Button href={resolve('admin/workers')} variant="outline" class="self-start">
       <ArrowLeftIcon data-icon="inline-start" />{m.workers_back_to_list()}
     </Button>
   </div>
 {:else if !worker}
   <div class="route-page">
     <PageHeader title={m.workers_not_found()} />
-    <Button href={resolve('/workers')} variant="outline" class="self-start">
+    <Button href={resolve('admin/workers')} variant="outline" class="self-start">
       <ArrowLeftIcon data-icon="inline-start" />{m.workers_back_to_list()}
     </Button>
   </div>
@@ -838,7 +838,7 @@ async function executeDelete(fromConflictRetry = false): Promise<void> {
             class={tabsTriggerVariants()}
             data-state={activeView === item.id ? 'active' : 'inactive'}
             aria-current={activeView === item.id ? 'page' : undefined}
-            href={resolve(`workers/${encodeURIComponent(workerId)}?view=${encodeURIComponent(item.id)}`)}>
+            href={resolve(`admin/workers/${encodeURIComponent(workerId)}?view=${encodeURIComponent(item.id)}`)}>
             {item.label()}
             {#if item.count}<Badge variant="secondary" class="font-technical tabular-nums">{item.count}</Badge>{/if}
           </a>
@@ -849,7 +849,7 @@ async function executeDelete(fromConflictRetry = false): Promise<void> {
             class={tabsTriggerVariants()}
             data-state={activeView === extTab.view ? 'active' : 'inactive'}
             aria-current={activeView === extTab.view ? 'page' : undefined}
-            href={resolve(`workers/${encodeURIComponent(workerId)}?view=${encodeURIComponent(extTab.view)}`)}>
+            href={resolve(`admin/workers/${encodeURIComponent(workerId)}?view=${encodeURIComponent(extTab.view)}`)}>
             {extTab.label()}
             {#if extBadge != null && extBadge !== ''}
               <Badge variant="secondary" class="font-technical tabular-nums">{extBadge}</Badge>
@@ -860,7 +860,7 @@ async function executeDelete(fromConflictRetry = false): Promise<void> {
           class={tabsTriggerVariants()}
           data-state={activeView === 'settings' ? 'active' : 'inactive'}
           aria-current={activeView === 'settings' ? 'page' : undefined}
-          href={resolve(`workers/${encodeURIComponent(workerId)}?view=settings`)}>
+          href={resolve(`admin/workers/${encodeURIComponent(workerId)}?view=settings`)}>
           {m.workers_tab_settings()}
         </a>
       </nav>

@@ -27,6 +27,7 @@ import type {
   ImageUnderstandingOverride,
   MediaGenerationCapabilityConfig,
   Project,
+  ProjectModel,
   ReversibleRedactionProjectOverride,
   UpdateProject,
   WebSearchOverride,
@@ -331,6 +332,15 @@ export async function adminRequest<T>(
 }
 
 const request = adminRequest
+
+// An explicitly empty scope must never degrade to a global key query.
+function apiKeyPath(projectId?: string, id?: string, suffix = '', query: Record<string, string | number> = {}) {
+  const path = id === undefined ? '/api-keys' : '/api-keys/' + encodeURIComponent(id) + suffix
+  const params = new URLSearchParams()
+  if (projectId !== undefined) params.set('project_id', projectId)
+  for (const [key, value] of Object.entries(query)) params.set(key, String(value))
+  return params.size ? path + '?' + params.toString() : path
+}
 
 async function uploadWasm<T>(path: string, file: File): Promise<T> {
   const response = await authenticatedFetch(path, {
@@ -806,6 +816,8 @@ export const admin = {
     },
   },
   projects: {
+    /** Active client models for this project. Rejects unavailable projects instead of querying global settings. */
+    models: (id: string) => request<ProjectModel[]>('GET', `/projects/${encodeURIComponent(id)}/models`),
     list: () => request<Project[]>('GET', '/projects'),
     get: (id: string) => request<Project>('GET', `/projects/${encodeURIComponent(id)}`),
     create: (input: CreateProject) => request<Project>('POST', '/projects', input),
@@ -878,25 +890,39 @@ export const admin = {
   },
   apiKeys: {
     list: () => request<ApiKey[]>('GET', '/api-keys'),
-    listByProject: (projectId: string) =>
-      request<ApiKey[]>('GET', `/api-keys${queryString({ project_id: projectId })}`),
-    create: (input: CreateApiKey) => request<ApiKey>('POST', '/api-keys', input),
-    update: (id: string, input: UpdateApiKey) => request<ApiKey>('PUT', `/api-keys/${id}`, input),
-    delete: (id: string) => request<void>('DELETE', `/api-keys/${id}`),
-    resetSpend: (id: string) => request<ApiKeySpend>('POST', `/api-keys/${id}/spend/reset`),
+    /** All keys owned by one project, for project-scoped client and chat selectors. */
+    listByProject: (projectId: string) => request<ApiKey[]>('GET', apiKeyPath(projectId)),
+    /** Search and count by project before applying the page window. */
+    page: (projectId: string, search: string, limit: number, offset: number) =>
+      request<{ items: ApiKey[]; total: number }>(
+        'GET',
+        apiKeyPath(projectId, undefined, '', { search, limit, offset }),
+      ),
+    /** The server rejects a missing or moved key rather than returning another project's details. */
+    get: (projectId: string, id: string) => request<ApiKey>('GET', apiKeyPath(projectId, id)),
+    /** Pass the workspace ID to enforce ownership on creation and every mutation. */
+    create: (input: CreateApiKey, projectId?: string) => request<ApiKey>('POST', apiKeyPath(projectId), input),
+    update: (id: string, input: UpdateApiKey, projectId?: string) =>
+      request<ApiKey>('PUT', apiKeyPath(projectId, id), input),
+    delete: (id: string, projectId?: string) => request<void>('DELETE', apiKeyPath(projectId, id)),
+    resetSpend: (id: string, projectId?: string) =>
+      request<ApiKeySpend>('POST', apiKeyPath(projectId, id, '/spend/reset')),
   },
   observations: {
     clientErrors: (query: ClientErrorQuery) =>
       request<ClientErrorPage>('GET', `/observations/client-errors${queryString(query)}`),
-    clientError: (kind: ClientErrorSummary['kind'], id: string) =>
+    clientError: (kind: ClientErrorSummary['kind'], id: string, project_id?: string) =>
       request<ClientErrorDetail>(
         'GET',
-        `/observations/client-errors/${encodeURIComponent(kind)}/${encodeURIComponent(id)}`,
+        `/observations/client-errors/${encodeURIComponent(kind)}/${encodeURIComponent(id)}${queryString({ project_id })}`,
       ),
     upstreamErrors: (query: UpstreamErrorQuery) =>
       request<UpstreamErrorPage>('GET', `/observations/upstream-errors${queryString(query)}`),
-    upstreamError: (attemptId: string) =>
-      request<UpstreamErrorDetail>('GET', `/observations/upstream-errors/${encodeURIComponent(attemptId)}`),
+    upstreamError: (attemptId: string, project_id?: string) =>
+      request<UpstreamErrorDetail>(
+        'GET',
+        `/observations/upstream-errors/${encodeURIComponent(attemptId)}${queryString({ project_id })}`,
+      ),
     forest: (query: ForestQuery) => request<ForestPage>('GET', `/observations/interactions${queryString(query)}`),
     changes: (query: RootChangesQuery) => request<RootChangesPage>('POST', '/observations/interactions/changes', query),
     interaction: (id: string, query: ForestQuery = {}) =>
@@ -907,28 +933,28 @@ export const admin = {
           worker: query.worker,
           model: query.model,
           api_key: query.api_key,
+          project_id: query.project_id,
           status: query.status,
           min_runs: query.min_runs,
         })}`,
       ),
-    interactionEvents: (id: string, query: InteractionEventsQuery) =>
+    interactionEvents: (id: string, query: InteractionEventsQuery, project_id?: string) =>
       request<InteractionEventsPage>(
         'GET',
-        `/observations/interactions/${encodeURIComponent(id)}/events${queryString(query) || '?'}`,
+        `/observations/interactions/${encodeURIComponent(id)}/events${queryString({ ...query, project_id }) || '?'}`,
       ),
     /**
      * 批量读取 Observation 引用的正文；调用方保证 ids 不超过 256 个。
      * 显式带 `If-None-Match` 并绕过浏览器 HTTP 缓存：验证与 304 复用由 `ObservationContents` 自己负责，
      * 行为不依赖浏览器的缓存启发式。
      */
-    contents: async (ids: number[], etag: string | null): Promise<ObservationContentsResponse> => {
+    contents: async (ids: number[], etag: string | null, project_id?: string): Promise<ObservationContentsResponse> => {
       const headers = new Headers()
       if (etag !== null) headers.set('If-None-Match', etag)
-      const response = await authenticatedFetch(`/observations/contents${queryString({ ids: ids.join(',') })}`, {
-        method: 'GET',
-        headers,
-        cache: 'no-store',
-      })
+      const response = await authenticatedFetch(
+        `/observations/contents${queryString({ ids: ids.join(','), project_id })}`,
+        { method: 'GET', headers, cache: 'no-store' },
+      )
       if (response.status === 304) return { status: 'not-modified' }
       const page = await decodeAdmin<ObservationContentsPage>(response)
       return { status: 'modified', etag: response.headers.get('ETag'), contents: page.contents }
@@ -950,12 +976,12 @@ export const admin = {
     platformError: (opId: string) =>
       request<PlatformErrorDetail>('GET', `/observations/platform-errors/${encodeURIComponent(opId)}`),
     clearHistory: () => request<ClearHistoryResult>('DELETE', '/observations/history'),
-    issueBundleTicket: (kind: BundleResourceKind, id: string, throughSequence?: number) => {
+    issueBundleTicket: (kind: BundleResourceKind, id: string, throughSequence?: number, project_id?: string) => {
       const segment =
         kind === 'rejected_request' ? 'rejections' : kind === 'platform_op' ? 'platform-errors' : 'interactions'
       return request<DownloadTicket>(
         'POST',
-        `/observations/${segment}/${encodeURIComponent(id)}/debug-bundle-tickets`,
+        `/observations/${segment}/${encodeURIComponent(id)}/debug-bundle-tickets${queryString({ project_id })}`,
         throughSequence == null ? {} : { through_sequence: throughSequence },
       )
     },
@@ -985,7 +1011,12 @@ export const admin = {
       ),
     providers: (window?: StatsWindow) => request<ProviderStats[]>('GET', statsPath('/stats/providers', window)),
     workers: (window?: StatsWindow) => request<WorkerStats[]>('GET', statsPath('/stats/workers', window)),
-    apiKeys: (window?: StatsWindow) => request<ApiKeyStats[]>('GET', statsPath('/stats/api-keys', window)),
+    /** Key breakdown for the original project snapshot, or all projects when omitted. */
+    apiKeys: (window?: StatsWindow, projectId?: string) =>
+      request<ApiKeyStats[]>(
+        'GET',
+        statsPath('/stats/api-keys', window, undefined, undefined, { project_id: projectId }),
+      ),
     projects: (window?: StatsWindow) => request<ProjectStats[]>('GET', statsPath('/stats/projects', window)),
   },
   allowances: {

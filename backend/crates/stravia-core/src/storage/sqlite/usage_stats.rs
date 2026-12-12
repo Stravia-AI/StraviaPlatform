@@ -443,11 +443,16 @@ ORDER BY request_count DESC, provider_id, model_key",
         .await?)
     }
 
-    async fn stats_by_api_key(&self, window: StatsWindow) -> anyhow::Result<Vec<ApiKeyStats>> {
+    async fn stats_by_api_key(
+        &self,
+        window: StatsWindow,
+        project_id: Option<&str>,
+    ) -> anyhow::Result<Vec<ApiKeyStats>> {
         window.validate()?;
         let start_at = window.start_at.unwrap_or(i64::MIN);
         let end_at = window.end_at.unwrap_or(i64::MAX);
-        Ok(sqlx::query_as::<_, ApiKeyStats>(sqlx::AssertSqlSafe(format!(
+        let scope = project_id.map(|id| format!("project_api_key:{id}"));
+        let query = sqlx::query_as::<_, ApiKeyStats>(sqlx::AssertSqlSafe(format!(
             "SELECT COALESCE(entity_id, '') AS api_key_id, MAX(label) AS api_key_name, NOT EXISTS (SELECT 1 FROM api_keys live WHERE live.id = b.entity_id) AS deleted, COALESCE(SUM(request_count), 0) AS request_count,
        CASE WHEN SUM(input_tokens_known) > 0 THEN SUM(input_tokens_sum) END AS total_input_tokens,
        CASE WHEN SUM(output_tokens_known) > 0 THEN SUM(output_tokens_sum) END AS total_output_tokens,
@@ -455,12 +460,12 @@ ORDER BY request_count DESC, provider_id, model_key",
        CASE WHEN SUM(cache_write_tokens_known) > 0 THEN SUM(cache_write_tokens_sum) END AS cache_write_tokens,
        CASE WHEN SUM(reasoning_tokens_known) > 0 THEN SUM(reasoning_tokens_sum) END AS reasoning_tokens,
        MAX(last_used_at) AS last_used_at,
-       {MONEY_TOTALS_COLUMNS} FROM stats_usage_buckets b WHERE scope = 'api_key' AND bucket_start >= ?1 AND bucket_start < ?2 GROUP BY identity, entity_id ORDER BY request_count DESC, identity")),
+       {MONEY_TOTALS_COLUMNS} FROM stats_usage_buckets b WHERE scope = ?3 AND bucket_start >= ?1 AND bucket_start < ?2 GROUP BY identity, entity_id ORDER BY request_count DESC, identity")),
         )
         .bind(start_at)
         .bind(end_at)
-        .fetch_all(&self.pool)
-        .await?)
+        .bind(scope.as_deref().unwrap_or("api_key"));
+        Ok(query.fetch_all(&self.pool).await?)
     }
 
     async fn stats_by_project(&self, window: StatsWindow) -> anyhow::Result<Vec<ProjectStats>> {
@@ -1784,7 +1789,7 @@ mod tests {
         assert_eq!(models[0].total_output_tokens, Some(50));
         assert_eq!(models[0].total_reasoning_tokens, Some(2));
 
-        let api_keys = store.stats_by_api_key(window(3)).await?;
+        let api_keys = store.stats_by_api_key(window(3), None).await?;
         assert_eq!(api_keys.len(), 1);
         assert_eq!(api_keys[0].total_input_tokens, Some(7));
         assert_eq!(api_keys[0].total_output_tokens, Some(50));
@@ -1947,7 +1952,7 @@ mod tests {
                 expected
             );
             assert_eq!(
-                store.stats_by_api_key(window(3)).await?[0].total_input_tokens,
+                store.stats_by_api_key(window(3), None).await?[0].total_input_tokens,
                 expected
             );
         }
@@ -2005,7 +2010,7 @@ mod tests {
         assert_eq!(models[0].model_id.as_deref(), Some("revision-model-b"));
         assert_eq!(models[0].model, "Revised model");
         assert_eq!(models[0].avg_duration_ms, None);
-        let keys = store.stats_by_api_key(selected).await?;
+        let keys = store.stats_by_api_key(selected, None).await?;
         assert_eq!(keys[0].api_key_name, "Unknown API Key");
         assert!(
             store
@@ -2262,7 +2267,7 @@ mod tests {
                 .len(),
             2
         );
-        assert_eq!(store.stats_by_api_key(selected).await?.len(), 2);
+        assert_eq!(store.stats_by_api_key(selected, None).await?.len(), 2);
         // Legacy/internal turns can legitimately have no API key attribution.
         insert_turn(
             pool,
@@ -2288,7 +2293,7 @@ mod tests {
         )
         .execute(pool)
         .await?;
-        let keys = store.stats_by_api_key(selected).await?;
+        let keys = store.stats_by_api_key(selected, None).await?;
         assert_eq!(keys.len(), 3);
         let unknown = keys.iter().find(|key| key.api_key_id.is_empty()).unwrap();
         assert!(unknown.deleted);
@@ -2300,7 +2305,7 @@ mod tests {
         sqlx::query("DELETE FROM interaction_observations WHERE id='durable-unknown-key'")
             .execute(pool)
             .await?;
-        let retained_keys = store.stats_by_api_key(selected).await?;
+        let retained_keys = store.stats_by_api_key(selected, None).await?;
         assert_eq!(retained_keys.len(), 3);
         let retained_unknown = retained_keys
             .iter()

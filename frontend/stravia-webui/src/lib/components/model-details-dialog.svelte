@@ -3,9 +3,8 @@ import * as m from '#lib/paraglide/messages.js'
 import { createQuery } from '@tanstack/svelte-query'
 import { admin } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
-import { formatNumber } from '#lib/format.js'
-import { priceFieldCurrencySymbol } from '#lib/components/price-form.js'
-import type { PriceFieldName, ProviderModelDetail, ProviderModelMetadata, ProviderModelPrices } from '#lib/types.js'
+import { tokenPriceGroups } from '#lib/components/price-form.js'
+import type { ProviderModelDetail, ProviderModelMetadata } from '#lib/types.js'
 import ModelSpecification from '#lib/components/model-specification.svelte'
 import { Button } from '#lib/components/ui/button/index.js'
 import * as Dialog from '#lib/components/ui/dialog/index.js'
@@ -17,14 +16,6 @@ interface Props {
   triggerLabel: string
 }
 
-type PriceKey = keyof ProviderModelPrices
-
-const priceFields: Array<{ key: PriceKey; label: () => string }> = [
-  { key: 'input', label: m.provider_model_field_input },
-  { key: 'output', label: m.provider_model_field_output },
-  { key: 'cache_read', label: m.provider_model_field_cache_read },
-  { key: 'cache_write', label: m.provider_model_field_cache_write },
-]
 let { providerId, modelId, triggerLabel }: Props = $props()
 let open = $state(false)
 let detail = $state<ProviderModelDetail>()
@@ -37,41 +28,7 @@ const currencyQuery = createQuery(() => ({
 }))
 
 const metadata = $derived<ProviderModelMetadata>(detail?.metadata ?? {})
-const priceGroups = $derived.by(() => {
-  const cost = metadata.cost
-  if (!cost) return []
-  const customFields = new Set<PriceFieldName>(cost.custom_currency_fields ?? [])
-  const customSymbol = currencyQuery.data?.symbol
-  const currencySymbol = (field: PriceFieldName): string => priceFieldCurrencySymbol(field, customFields, customSymbol)
-  const schedules: Array<{ label: string; prices: ProviderModelPrices; currencyField?: PriceFieldName }> = [
-    { label: m.model_specification_base_prices(), prices: cost },
-    ...(cost.context_over_200k
-      ? [
-          {
-            label: m.model_specification_extended_context_prices(),
-            prices: cost.context_over_200k,
-            currencyField: 'tiers' as const,
-          },
-        ]
-      : []),
-    ...(cost.tiers ?? []).map((tier) => ({
-      label: `${tier.tier.type} · ${formatNumber(tier.tier.size)}`,
-      prices: tier,
-      currencyField: 'tiers' as const,
-    })),
-  ]
-  return schedules
-    .map((schedule) => ({
-      label: schedule.label,
-      prices: priceFields.flatMap(({ key, label }) => {
-        const value = schedule.prices[key]
-        return value == null
-          ? []
-          : [{ key, label: label(), value: String(value), symbol: currencySymbol(schedule.currencyField ?? key) }]
-      }),
-    }))
-    .filter((schedule) => schedule.prices.length > 0)
-})
+const priceGroups = $derived(tokenPriceGroups(metadata.cost, currencyQuery.data?.symbol))
 async function loadDetails(): Promise<void> {
   loading = true
   error = ''

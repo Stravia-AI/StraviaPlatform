@@ -27,4 +27,5 @@
 | [interaction-observation.md](interaction-observation.md) | 交互归属与交互链路、请求终态与成功率指标、Confirmed Usage 与长期 Stats、事件流/SSE、Debug 开关与四方向 Wire 抓包、诊断包导出、请求记录交互契约 | 凭据脱敏规则、存储底层引用回收、表结构逐列抄录 |
 | [cost-and-billing.md](cost-and-billing.md) | 双币种冻结金额、价格分档与峰谷定价、Provider 成本方式与按字段固定、API Key 计费与消费上限准入 | 用量采集与观测落盘 |
 | [admin-auth-bootstrap.md](admin-auth-bootstrap.md) | 管理用户与推理 Principal 分离、会话撤销、Setup Token 首次初始化、启动迁移进度、显式管理入口与受信代理 | 业务数据模型与日常配置 |
+| [project-workspaces.md](project-workspaces.md) | 项目工作台与全局管理、项目切换、旧入口迁移和二期多用户上线条件 | 管理用户认证与客户端调用授权 |
 | [console-chat.md](console-chat.md) | 管理面内置控制台对话的身份语义、浏览器/Desktop 本地存储隔离、流式恢复与限制 | Responses 线协议与通用工具注入规则 |

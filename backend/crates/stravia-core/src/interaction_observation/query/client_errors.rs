@@ -113,6 +113,9 @@ macro_rules! client_error_rows {
         let filtered = |columns: &str| {
             let mut sql = QueryBuilder::<$db>::new("SELECT ");
             sql.push(columns).push(" FROM (").push(&select).push(") f WHERE 1=1");
+            if let Some(project_id) = &q.project_id {
+                    sql.push(" AND f.project_id=").push_bind(project_id);
+                }
             if let Some((kind, id)) = identity {
                 sql.push(" AND f.kind=").push_bind(kind).push(" AND f.id=").push_bind(id);
             } else {
@@ -127,9 +130,7 @@ macro_rules! client_error_rows {
                     sql.push(" AND (f.api_key_id=").push_bind(key)
                         .push(" OR f.api_key_name=").push_bind(key).push(")");
                 }
-                if let Some(project_id) = &q.project_id {
-                    sql.push(" AND f.project_id=").push_bind(project_id);
-                }
+
                 if let Some(provider) = &q.provider {
                     sql.push(" AND EXISTS(SELECT 1 FROM target_attempt_observations a WHERE a.run_id=f.run_id AND a.provider_id=")
                         .push_bind(provider).push(")");
@@ -175,8 +176,12 @@ impl super::super::InteractionObservation {
         &self,
         kind: &str,
         id: &str,
+        project_id: Option<String>,
     ) -> anyhow::Result<Option<ClientErrorDetail>> {
-        self.inner.store.client_error_detail(kind, id).await
+        self.inner
+            .store
+            .client_error_detail(kind, id, project_id)
+            .await
     }
 }
 
@@ -302,11 +307,15 @@ impl ObservationStore {
         &self,
         kind: &str,
         id: &str,
+        project_id: Option<String>,
     ) -> anyhow::Result<Option<ClientErrorDetail>> {
         if !matches!(kind, "rejection" | "run") {
             return Ok(None);
         }
-        let q = ClientErrorQuery::default();
+        let q = ClientErrorQuery {
+            project_id,
+            ..Default::default()
+        };
         let window = query_window(None, None, None, None)?;
         let cursor: Option<&ClientErrorCursor> = None;
         let (_, rows) = match self {
