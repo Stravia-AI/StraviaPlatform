@@ -35,7 +35,9 @@ pub(crate) use attribution::AdmissionFacts;
 pub(crate) use bundle::hex;
 pub(crate) use hydrate::{index_events_postgres, index_events_sqlite};
 pub(crate) use recall::*;
-pub(crate) use redaction::{ProtectedSecrets, redact_text, redact_url, redact_value};
+pub(crate) use redaction::{
+    ProtectedSecrets, is_credential_key, redact_text, redact_url, redact_value,
+};
 pub(crate) use search_index_task::index_progress_inconsistent;
 pub use types::*;
 

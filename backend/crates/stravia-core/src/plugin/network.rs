@@ -305,6 +305,19 @@ struct WireDiagnostic<'a> {
     headers: Option<&'a [Field]>,
 }
 
+pub(crate) fn is_sensitive_header_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "authorization" | "proxy-authorization" | "cookie" | "set-cookie"
+    ) || lower.contains("token")
+        || lower.contains("secret")
+        || lower.contains("api-key")
+        || lower.contains("api_key")
+        || (lower.ends_with("-key") && lower != "idempotency-key")
+        || lower.starts_with("x-auth-")
+}
+
 impl VendorNetwork {
     /// Each redirect is authorized independently before dispatch.
     pub(crate) fn new(
@@ -640,17 +653,7 @@ impl VendorNetwork {
         let secrets: Vec<&str> = headers
             .iter()
             .filter_map(|field| {
-                let name = field.name.to_ascii_lowercase();
-                let sensitive = matches!(
-                    name.as_str(),
-                    "authorization" | "proxy-authorization" | "cookie" | "set-cookie"
-                ) || name.contains("token")
-                    || name.contains("secret")
-                    || name.contains("api-key")
-                    || name.contains("api_key")
-                    || name.ends_with("-key")
-                    || name.starts_with("x-auth-");
-                sensitive
+                is_sensitive_header_name(&field.name)
                     .then(|| std::str::from_utf8(&field.bytes).ok())
                     .flatten()
                     .filter(|value| !value.is_empty())

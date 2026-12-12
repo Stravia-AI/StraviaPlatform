@@ -858,7 +858,7 @@ const CREDENTIAL_KEY_NAMES: &[&str] = &[
     "setcookie",
 ];
 
-fn is_credential_key(key: &str) -> bool {
+pub(crate) fn is_credential_key(key: &str) -> bool {
     let normalized = normalize(key);
     CREDENTIAL_KEY_NAMES.contains(&normalized.as_str())
         || normalized.ends_with("apikey")

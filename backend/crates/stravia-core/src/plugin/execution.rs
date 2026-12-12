@@ -433,7 +433,16 @@ impl Gateway {
     ) -> anyhow::Result<()> {
         prepared.operation.ensure_current()?;
         if let Some(observer) = &context.observer {
-            register_snapshot_secrets(&observer.protected_secrets(), &prepared.provider);
+            let descriptor = prepared
+                .plugin
+                .component
+                .descriptor()
+                .provider(&prepared.provider.provider_id);
+            register_snapshot_secrets(
+                &observer.protected_secrets(),
+                &prepared.provider,
+                descriptor,
+            );
         }
         let protocol = {
             let selection = self.vendor_plugins.runtime.select_protocol(
@@ -1359,7 +1368,7 @@ impl Gateway {
             .map_or_else(ProtectedSecrets::default, |observer| {
                 observer.protected_secrets()
             });
-        register_snapshot_secrets(&secrets, &provider);
+        register_snapshot_secrets(&secrets, &provider, Some(descriptor));
         let state = match (provider_id, session_state) {
             (Some(provider_id), None) => StateScope::Provider {
                 store: self.vendor_plugins.store.clone(),
@@ -1729,6 +1738,21 @@ fn websocket_scope_key(
     }
 }
 
+fn is_public_client_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "accept"
+            | "accept-language"
+            | "idempotency-key"
+            | "openai-beta"
+            | "session-id"
+            | "session_id"
+            | "conversation_id"
+            | "thread-id"
+            | "x-client-request-id"
+    )
+}
+
 fn filtered_client_headers(
     headers: &[(String, String)],
     channel: &stravia_vendor_sdk::ChannelDescriptor,
@@ -1737,18 +1761,7 @@ fn filtered_client_headers(
         .iter()
         .filter_map(|(name, value)| {
             let name = name.to_ascii_lowercase();
-            let allowed = matches!(
-                name.as_str(),
-                "accept"
-                    | "accept-language"
-                    | "idempotency-key"
-                    | "openai-beta"
-                    | "session-id"
-                    | "session_id"
-                    | "conversation_id"
-                    | "thread-id"
-                    | "x-client-request-id"
-            ) || channel.allows_client_header(&name);
+            let allowed = is_public_client_header(&name) || channel.allows_client_header(&name);
             (allowed
                 && !value
                     .bytes()
@@ -1907,12 +1920,31 @@ impl ScopedHostServices {
     }
 }
 
-fn register_state_secrets(secrets: &ProtectedSecrets, bytes: &[u8]) {
-    if let Ok(text) = std::str::from_utf8(bytes) {
-        secrets.register([text]);
-    }
+/// 从 `private_state` 提取需要保护的秘密。
+///
+/// JSON 载荷只按秘密字段规则提取，避免把 `redirect_uri`、`region`、`kty: "EC"`、`crv: "P-256"`
+/// 等普通元数据注册进全局字面替换表；非 JSON 原始载荷仅在满足强秘密判定时注册。
+fn register_private_state_secrets(secrets: &ProtectedSecrets, bytes: &[u8]) {
     if let Ok(value) = serde_json::from_slice::<Value>(bytes) {
-        register_value_secrets(secrets, &value);
+        match &value {
+            Value::Object(_) | Value::Array(_) => register_json_secrets(secrets, &value, false, 0),
+            Value::String(text) => register_strong_secret_string(secrets, text),
+            Value::Null | Value::Bool(_) | Value::Number(_) => {}
+        }
+        return;
+    }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        register_strong_secret_string(secrets, text);
+    }
+}
+
+/// 从 Provider 级 atomic/volatile state 提取需要保护的秘密（如 Devin 的 `jwt`）。
+///
+/// 仅检查结构化 JSON 中的凭据字段，跳过普通路由/握手元数据（如 `prod`、`daily`、`turn_metadata`）。
+pub(super) fn register_provider_state_secrets(secrets: &ProtectedSecrets, bytes: &[u8]) {
+    if let Ok(value @ (Value::Object(_) | Value::Array(_))) = serde_json::from_slice::<Value>(bytes)
+    {
+        register_json_secrets(secrets, &value, false, 0);
     }
 }
 
@@ -1994,7 +2026,7 @@ impl HostServices for ScopedHostServices {
         };
         self.ensure_current()?;
         if let Some(bytes) = &result {
-            register_state_secrets(&self.secrets, bytes);
+            register_private_state_secrets(&self.secrets, bytes);
         }
         Ok(result)
     }
@@ -2007,7 +2039,7 @@ impl HostServices for ScopedHostServices {
             .await
             .map_err(|_| cancelled_failure())?;
         self.ensure_current()?;
-        register_state_secrets(&self.secrets, &bytes);
+        register_private_state_secrets(&self.secrets, &bytes);
         match &self.state {
             StateScope::Provider {
                 store,
@@ -2122,32 +2154,210 @@ impl HostServices for ScopedHostServices {
     }
 }
 
-fn register_snapshot_secrets(secrets: &ProtectedSecrets, provider: &ProviderSnapshot) {
-    for value in provider.credentials.values() {
-        register_value_secrets(secrets, value);
-    }
-    secrets.register(
-        provider
-            .client_headers
-            .iter()
-            .map(|(_, value)| value.as_str()),
-    );
+const MAX_EMBEDDED_SECRET_JSON_DEPTH: usize = 4;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SecretKeyKind {
+    /// 明确的凭据/认证秘密字段，值本身（或其嵌套秘密字段）直接注册。
+    Direct,
+    /// 过于泛化的键名（如 `key`/`sig`），仅在值满足强秘密判定时注册，避免误伤 `"default"` 等普通词。
+    StrongOnly,
+    /// HTTP 头集合（对象或 `[name, value]` 数组），只提取敏感头的值。
+    Headers,
+    /// 非秘密字段；若外层已在秘密容器内，仅递归或提取强秘密叶子，否则只继续向下查找嵌套秘密键。
+    None,
 }
 
-fn register_value_secrets(secrets: &ProtectedSecrets, value: &Value) {
+/// 复用 `interaction_observation::is_credential_key` 并补充插件状态/OAuth 专有秘密字段，
+/// 同时排除明确非秘密的 `*_key` 元数据键（例如 `extend_oauth_credentials` 写入的 `driver_key`）。
+fn classify_plugin_secret_key(key: &str) -> SecretKeyKind {
+    let lower = key.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "driver_key" | "prompt_cache_key" | "key_id" | "public_key" | "publickey"
+    ) {
+        return SecretKeyKind::None;
+    }
+    if lower == "headers" || lower.ends_with("_headers") || lower.ends_with("-headers") {
+        return SecretKeyKind::Headers;
+    }
+    if matches!(lower.as_str(), "key" | "sig") {
+        return SecretKeyKind::StrongOnly;
+    }
+    if crate::interaction_observation::is_credential_key(key)
+        || matches!(
+            lower.as_str(),
+            "jwt"
+                | "dpopkey"
+                | "tokens"
+                | "code_verifier"
+                | "codeverifier"
+                | "verifier"
+                | "device_code"
+                | "devicecode"
+                | "authorization_code"
+                | "auth_code"
+        )
+    {
+        SecretKeyKind::Direct
+    } else {
+        SecretKeyKind::None
+    }
+}
+
+fn strip_auth_scheme(value: &str) -> Option<&str> {
+    for scheme in ["bearer ", "basic "] {
+        if let Some((prefix, rest)) = value.split_at_checked(scheme.len())
+            && prefix.eq_ignore_ascii_case(scheme)
+        {
+            let token = rest.trim();
+            return (!token.is_empty()).then_some(token);
+        }
+    }
+    None
+}
+
+fn register_secret_string(secrets: &ProtectedSecrets, text: &str, depth: usize) {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if depth < MAX_EMBEDDED_SECRET_JSON_DEPTH
+        && trimmed.starts_with('{')
+        && let Ok(parsed @ Value::Object(_)) = serde_json::from_str::<Value>(trimmed)
+    {
+        secrets.register([trimmed]);
+        register_json_secrets(secrets, &parsed, false, depth + 1);
+        return;
+    }
+    secrets.register([trimmed]);
+    if let Some(token) = strip_auth_scheme(trimmed) {
+        secrets.register([token]);
+    }
+}
+
+fn register_strong_secret_string(secrets: &ProtectedSecrets, text: &str) {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if !stravia_credential_protection::strength::is_weak(trimmed) {
+        secrets.register([trimmed]);
+    }
+    if let Some(token) = strip_auth_scheme(trimmed)
+        && !stravia_credential_protection::strength::is_weak(token)
+    {
+        secrets.register([token]);
+    }
+}
+
+fn register_headers_value(secrets: &ProtectedSecrets, value: &Value, depth: usize) {
     match value {
-        Value::String(value) => secrets.register([value.as_str()]),
+        Value::Object(entries) => {
+            for (name, val) in entries {
+                if super::network::is_sensitive_header_name(name)
+                    && let Value::String(text) = val
+                {
+                    register_secret_string(secrets, text, depth);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                if let Value::Array(pair) = item
+                    && let [Value::String(name), Value::String(val)] = pair.as_slice()
+                    && super::network::is_sensitive_header_name(name)
+                {
+                    register_secret_string(secrets, val, depth);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn register_secret_value(secrets: &ProtectedSecrets, value: &Value, depth: usize) {
+    match value {
+        Value::String(text) => register_secret_string(secrets, text, depth),
+        // 秘密键指向结构化容器时（如 `dpop_key` JWK 或 `tokens` 缓存表），
+        // 嵌套的秘密键直接注册，其余叶子仅在满足强秘密判定时注册，避免把 `"EC"`、`"P-256"` 当作秘密。
+        Value::Array(_) | Value::Object(_) => register_json_secrets(secrets, value, true, depth),
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+fn register_json_field_secrets(
+    secrets: &ProtectedSecrets,
+    key: &str,
+    value: &Value,
+    in_secret_container: bool,
+    depth: usize,
+) {
+    match classify_plugin_secret_key(key) {
+        SecretKeyKind::Direct => register_secret_value(secrets, value, depth),
+        SecretKeyKind::StrongOnly => match value {
+            Value::String(text) => register_strong_secret_string(secrets, text),
+            Value::Array(_) | Value::Object(_) => {
+                register_json_secrets(secrets, value, true, depth);
+            }
+            Value::Null | Value::Bool(_) | Value::Number(_) => {}
+        },
+        SecretKeyKind::Headers => register_headers_value(secrets, value, depth),
+        SecretKeyKind::None => register_json_secrets(secrets, value, in_secret_container, depth),
+    }
+}
+
+fn register_json_secrets(
+    secrets: &ProtectedSecrets,
+    value: &Value,
+    in_secret_container: bool,
+    depth: usize,
+) {
+    match value {
+        Value::String(text) if in_secret_container => register_strong_secret_string(secrets, text),
         Value::Array(values) => {
-            for value in values {
-                register_value_secrets(secrets, value);
+            for item in values {
+                register_json_secrets(secrets, item, in_secret_container, depth);
             }
         }
         Value::Object(values) => {
-            for value in values.values() {
-                register_value_secrets(secrets, value);
+            // 令牌缓存条目的 `value` 是凭据，即使较短也必须注册。
+            let cached_credential =
+                in_secret_container && values.get("expires_at_unix").is_some_and(Value::is_u64);
+            for (key, item) in values {
+                if cached_credential && key == "value" {
+                    register_secret_value(secrets, item, depth);
+                } else {
+                    register_json_field_secrets(secrets, key, item, in_secret_container, depth);
+                }
             }
         }
-        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+        Value::String(_) | Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+fn register_snapshot_secrets(
+    secrets: &ProtectedSecrets,
+    provider: &ProviderSnapshot,
+    descriptor: Option<&stravia_vendor_sdk::ProviderDescriptor>,
+) {
+    let declared_secrets: BTreeSet<&str> = descriptor
+        .into_iter()
+        .flat_map(|descriptor| descriptor.config_fields.iter())
+        .filter(|field| field.secret)
+        .map(|field| field.key.as_str())
+        .collect();
+    for (key, value) in &provider.credentials {
+        if declared_secrets.contains(key.as_str()) {
+            register_secret_value(secrets, value, 0);
+        } else {
+            register_json_field_secrets(secrets, key, value, false, 0);
+        }
+    }
+    for (name, value) in &provider.client_headers {
+        if !is_public_client_header(name) && super::network::is_sensitive_header_name(name) {
+            register_secret_string(secrets, value, 0);
+        }
     }
 }
 
@@ -2476,5 +2686,389 @@ mod tests {
         assert!(!is_credential_rejection(&runtime(ErrorKind::Trapped, None)));
         // 非 RuntimeError（如本地 anyhow）不算
         assert!(!is_credential_rejection(&anyhow::anyhow!("local")));
+    }
+
+    #[test]
+    fn snapshot_secrets_protect_credentials_without_redacting_metadata_or_public_headers() {
+        use serde_json::json;
+
+        let mut credentials = BTreeMap::new();
+        credentials.insert("access_token".into(), json!("tok_live_access_1234567890"));
+        credentials.insert("refresh_token".into(), json!("tok_live_refresh_1234567890"));
+        credentials.insert("driver_key".into(), json!("codex"));
+        credentials.insert("scheme".into(), json!("Bearer"));
+        credentials.insert(
+            "scopes".into(),
+            json!(["openid", "profile", "email", "offline_access"]),
+        );
+        credentials.insert(
+            "resource_url".into(),
+            json!("https://chatgpt.com/backend-api/codex"),
+        );
+        credentials.insert(
+            "raw".into(),
+            json!({
+                "token_type": "Bearer",
+                "scope": "openid profile email",
+                "id_token": "tok_live_id_1234567890",
+            }),
+        );
+        credentials.insert(
+            "dpopKey".into(),
+            json!({
+                "kty": "EC",
+                "crv": "P-256",
+                "x": "XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX",
+                "y": "YYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYY",
+                "d": "ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ",
+            }),
+        );
+        credentials.insert("customPassphrase".into(), json!("测试用口令"));
+        credentials.insert(
+            "credentials".into(),
+            json!(
+                r#"{"type":"service_account","project_id":"demo-proj","private_key":"-----BEGIN PRIVATE KEY-----\nSECRET_KEY_MATERIAL\n-----END PRIVATE KEY-----\n"}"#
+            ),
+        );
+        let provider = ProviderSnapshot {
+            provider_id: "codex".into(),
+            channel: "oauth".into(),
+            base_url: "https://chatgpt.com/backend-api/codex".into(),
+            protocol: "open-responses".into(),
+            options: BTreeMap::new(),
+            credentials,
+            model: Some("gpt-6.2-sol".into()),
+            model_metadata: None,
+            client_headers: vec![
+                ("accept".into(), "*/*".into()),
+                ("accept-language".into(), "en".into()),
+                ("idempotency-key".into(), "req-idemp-1".into()),
+                ("x-custom-token".into(), "hdr-secret-999".into()),
+            ],
+            operation_metadata: BTreeMap::new(),
+        };
+        let descriptor = stravia_vendor_sdk::ProviderDescriptor {
+            provider_id: "codex".into(),
+            icon_svg: None,
+            catalog_id: None,
+            display_name: "Codex".into(),
+            description: None,
+            channels: Vec::new(),
+            capabilities: BTreeSet::new(),
+            image_reference_limits: BTreeMap::new(),
+            config_groups: Vec::new(),
+            config_fields: vec![
+                stravia_vendor_sdk::ConfigField {
+                    key: "customPassphrase".into(),
+                    label: stravia_vendor_sdk::LocalizedText::english("Passphrase"),
+                    description: None,
+                    kind: stravia_vendor_sdk::ConfigFieldKind::String { multiline: false },
+                    required: false,
+                    default_json: None,
+                    group: None,
+                    secret: true,
+                    min: None,
+                    max: None,
+                    max_length: None,
+                    pattern: None,
+                    visible_when: None,
+                },
+                stravia_vendor_sdk::ConfigField {
+                    key: "credentials".into(),
+                    label: stravia_vendor_sdk::LocalizedText::english("Service Account"),
+                    description: None,
+                    kind: stravia_vendor_sdk::ConfigFieldKind::String { multiline: true },
+                    required: false,
+                    default_json: None,
+                    group: None,
+                    secret: true,
+                    min: None,
+                    max: None,
+                    max_length: None,
+                    pattern: None,
+                    visible_when: None,
+                },
+            ],
+            network: stravia_vendor_sdk::NetworkDeclaration {
+                base_url_field: None,
+                extra_origins: Vec::new(),
+                field_origins: Vec::new(),
+            },
+            data_compat: stravia_vendor_sdk::DataCompatibility::default(),
+            website: None,
+            implementation: None,
+        };
+
+        let secrets = ProtectedSecrets::default();
+        register_snapshot_secrets(&secrets, &provider, Some(&descriptor));
+
+        let mut safe_error = "codex Bearer openid profile email EC P-256 service_account demo-proj en */* req-idemp-1".to_owned();
+        secrets.text(&mut safe_error);
+        assert_eq!(
+            safe_error,
+            "codex Bearer openid profile email EC P-256 service_account demo-proj en */* req-idemp-1"
+        );
+
+        let mut leaked = "access=tok_live_access_1234567890 refresh=tok_live_refresh_1234567890 id=tok_live_id_1234567890 dpop=ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ pass=测试用口令 hdr=hdr-secret-999 pem=-----BEGIN PRIVATE KEY-----\nSECRET_KEY_MATERIAL\n-----END PRIVATE KEY-----\n".to_owned();
+        secrets.text(&mut leaked);
+        assert_eq!(
+            leaked,
+            "access=*** refresh=*** id=*** dpop=*** pass=*** hdr=*** pem=***\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn emit_event_preserves_usage_limit_after_codex_lite_journal_and_redacts_real_secrets()
+    -> anyhow::Result<()> {
+        use serde_json::json;
+        use stravia_runtime_contract::identifier::GenerationChainId;
+        use stravia_runtime_contract::protocol::ir::{AiError, AiErrorKind, AiStreamDelta};
+        use stravia_vendor_runtime::host::{HostServices, RuntimeEvent, StateScope as AtomicScope};
+
+        let storage: crate::storage::DynStorage =
+            Arc::new(crate::storage::MemoryStorage::new(vec![], vec![], vec![]));
+        let store = storage.vendor_plugins().clone();
+        store
+            .install(
+                &crate::plugin::store::InstalledPlugin {
+                    vendor_id: "openai-codex".into(),
+                    version: "test".into(),
+                    source: "local".into(),
+                    descriptor: "{}".into(),
+                    component: bytes::Bytes::new(),
+                    digest: "test".into(),
+                    revision: 1,
+                    data_epoch: 1,
+                    installed_at: 1,
+                    origin: None,
+                },
+                None,
+                &[],
+            )
+            .await?;
+        let provider = storage
+            .providers()
+            .create(crate::db::models::CreateProviderRecord {
+                name: "Codex".into(),
+                vendor: Some("openai-codex".into()),
+                protocol: "openai-compatible".into(),
+                base_url: "http://127.0.0.1:9".into(),
+                preset_key: None,
+                channel: Some("default".into()),
+                models_source: None,
+                static_models: None,
+                api_key: String::new(),
+                adapter_credentials: "{}".into(),
+                vendor_options: "{}".into(),
+                auth_mode: "apikey".into(),
+                proxy_mode: "none".into(),
+            })
+            .await?;
+        let atomic_state = AtomicConversationContext {
+            principal: "omp".into(),
+            admission_id: GenerationChainId::new().into_string(),
+            atomic_lease_id: GenerationChainId::new().into_string(),
+        };
+        store
+            .fork_atomic_state(
+                &atomic_state.principal,
+                &atomic_state.admission_id,
+                None,
+                &atomic_state.atomic_lease_id,
+            )
+            .await?;
+
+        let tracker = crate::plugin::lifecycle::VendorOperationTracker::default();
+        let operation = tracker.begin("openai-codex").unwrap();
+        let cancellation = CancellationToken::new();
+        let deadline = Deadline::from_now(std::time::Duration::from_secs(30));
+        let publication = operation.publication_fence(cancellation.clone(), deadline.clone());
+        let (tx, mut rx) = mpsc::channel(4);
+        let secrets = ProtectedSecrets::default();
+
+        let mut credentials = BTreeMap::new();
+        credentials.insert("access_token".into(), json!("tok_live_codex_secret_12345"));
+        credentials.insert("driver_key".into(), json!("codex"));
+        credentials.insert("scheme".into(), json!("Bearer"));
+        credentials.insert("scopes".into(), json!(["openid", "profile", "email"]));
+        let snapshot = ProviderSnapshot {
+            provider_id: "openai-codex".into(),
+            channel: "oauth".into(),
+            base_url: "https://chatgpt.com/backend-api/codex".into(),
+            protocol: "open-responses".into(),
+            options: BTreeMap::new(),
+            credentials,
+            model: Some("gpt-6.2-sol".into()),
+            model_metadata: None,
+            client_headers: vec![("accept-language".into(), "en".into())],
+            operation_metadata: BTreeMap::new(),
+        };
+        register_snapshot_secrets(&secrets, &snapshot, None);
+
+        let services = ScopedHostServices {
+            network: VendorNetwork::new(
+                Arc::new(crate::plugin::network::transport::VendorTransport::new()),
+                crate::plugin::network::VendorNetworkConfig {
+                    shapes: Arc::new(crate::plugin::network::shape::ShapeRegistry::builtin()?),
+                    resolver: Arc::new(crate::plugin::network::transport::SystemResolver),
+                },
+                crate::outbound_proxy::ResolvedOutboundProxy::Direct,
+                NetworkPolicy::compile([])?,
+                operation.clone(),
+                cancellation.clone(),
+                "open-responses".into(),
+            ),
+            operation,
+            cancellation,
+            events: Some(tx),
+            publication,
+            state: StateScope::Provider {
+                store,
+                vendor_id: "openai-codex".into(),
+                provider_id: provider.id.clone(),
+                data_epoch: 1,
+                format_version: "1".into(),
+            },
+            atomic_state: Some(atomic_state),
+            history_boundary_candidate: None,
+            secrets,
+            event_delivery_failed: AtomicBool::new(false),
+        };
+
+        let cell = services
+            .open_state(AtomicScope::Conversation, "codex-lite-history".into())
+            .await
+            .map_err(|err| anyhow::anyhow!("{}: {}", err.code, err.message))?;
+        let update = json!({
+            "boundary_id": "b1",
+            "signature": "s1",
+            "items": [{
+                "type": "additional_tools",
+                "tools": [{"type": "function", "name": "glob", "parameters": {"required": ["path", "limit"]}}]
+            }, {
+                "type": "message",
+                "role": "developer",
+                "content": [{"type": "input_text", "text": "prompt"}]
+            }]
+        })
+        .to_string();
+        let entry = cell
+            .journal_append(update, None)
+            .await
+            .map_err(|err| anyhow::anyhow!("{}: {}", err.code, err.message))?;
+        let _ = entry
+            .read()
+            .await
+            .map_err(|err| anyhow::anyhow!("{}: {}", err.code, err.message))?;
+
+        services
+            .emit_event(RuntimeEvent::Delta(AiStreamDelta::StreamError {
+                error: AiError::new(
+                    AiErrorKind::RateLimitError,
+                    "The usage limit has been reached",
+                ),
+            }))
+            .await
+            .map_err(|err| anyhow::anyhow!("{}", err.message))?;
+        services
+            .emit_event(RuntimeEvent::Delta(AiStreamDelta::StreamError {
+                error: AiError::new(
+                    AiErrorKind::AuthenticationError,
+                    "rejected tok_live_codex_secret_12345 for codex Bearer",
+                ),
+            }))
+            .await
+            .map_err(|err| anyhow::anyhow!("{}", err.message))?;
+
+        let first = rx.recv().await.expect("first event");
+        match first.event {
+            RuntimeEvent::Delta(AiStreamDelta::StreamError { error }) => {
+                assert_eq!(error.message, "The usage limit has been reached");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        let second = rx.recv().await.expect("second event");
+        match second.event {
+            RuntimeEvent::Delta(AiStreamDelta::StreamError { error }) => {
+                assert_eq!(error.message, "rejected *** for codex Bearer");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn private_and_provider_state_secrets_protect_tokens_without_polluting_common_words() {
+        use serde_json::json;
+
+        let secrets = ProtectedSecrets::default();
+        let private_json = serde_json::to_vec(&json!({
+            "version": 1,
+            "code_verifier": "pkce_verifier_secret_value_12345",
+            "redirect_uri": "http://127.0.0.1/callback",
+            "region": "us-east-1",
+            "dpop_key": {
+                "kty": "EC",
+                "crv": "P-256",
+                "x": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                "y": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+                "d": "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"
+            },
+            "tokens": {
+                "vertex:default": {
+                    "value": "ya29.a0AfH6SM_cached_cloud_bearer_token_98765",
+                    "expires_at_unix": 999999
+                },
+                "sap:default": {
+                    "value": "tk-7Q3",
+                    "expires_at_unix": 999999
+                }
+            },
+            "gitlab": {
+                "config_fingerprint": "fp-non-secret",
+                "token": "glpat-direct-token-12345",
+                "headers": [
+                    ["Authorization", "Bearer glpat-header-token-67890"],
+                    ["X-Instance", "prod"]
+                ]
+            }
+        }))
+        .unwrap();
+        register_private_state_secrets(&secrets, &private_json);
+
+        // 非 JSON 强秘密受保护，弱短词不污染
+        register_private_state_secrets(&secrets, b"ok");
+        register_private_state_secrets(&secrets, b"raw-opaque-private-secret-98765");
+
+        // Provider 作用域状态：Devin jwt 受保护，Antigravity 路由状态不污染
+        let devin_provider_state = serde_json::to_vec(&json!({
+            "assignments": {
+                "conv-1": {
+                    "jwt": "eyJhbGciOiJIUzI1NiJ9.devin.secret",
+                    "model_uid": "gpt-6"
+                }
+            }
+        }))
+        .unwrap();
+        let antigravity_route_state = serde_json::to_vec(&json!({
+            "ccpa_endpoint": "prod",
+            "user_tier": "limit",
+            "key": "default",
+            "metadata": {"value": "prod", "expires_at_unix": 999999}
+        }))
+        .unwrap();
+        register_provider_state_secrets(&secrets, &devin_provider_state);
+        register_provider_state_secrets(&secrets, &antigravity_route_state);
+
+        let mut prose = "EC P-256 prod limit default ok fp-non-secret gpt-6 us-east-1".to_owned();
+        secrets.text(&mut prose);
+        assert_eq!(
+            prose,
+            "EC P-256 prod limit default ok fp-non-secret gpt-6 us-east-1"
+        );
+
+        let mut leaked = "v=pkce_verifier_secret_value_12345 d=CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC c=ya29.a0AfH6SM_cached_cloud_bearer_token_98765 s=tk-7Q3 g=glpat-direct-token-12345 h=glpat-header-token-67890 r=raw-opaque-private-secret-98765 j=eyJhbGciOiJIUzI1NiJ9.devin.secret".to_owned();
+        secrets.text(&mut leaked);
+        assert_eq!(leaked, "v=*** d=*** c=*** s=*** g=*** h=*** r=*** j=***");
     }
 }

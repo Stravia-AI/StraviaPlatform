@@ -14,7 +14,7 @@ use crate::plugin::store::atomic_journal::JournalScope;
 use crate::plugin::store::{AtomicStateKey, PluginStorageError, PluginStore};
 use crate::plugin::volatile_state::{VolatileCell, VolatileStore};
 
-use super::{ScopedHostServices, StateScope, register_state_secrets};
+use super::{ScopedHostServices, StateScope, register_provider_state_secrets};
 
 #[derive(Clone)]
 struct AtomicHostCell {
@@ -135,6 +135,14 @@ impl AtomicHostCell {
         }
         Ok(())
     }
+
+    /// 只有 Provider 作用域 cell 可能保存上游凭据（如 Devin 的 `jwt`）；
+    /// Conversation 作用域保存会话协议状态（如工具列表、历史 checkpoint），绝不注册进 `ProtectedSecrets`。
+    fn register_provider_secrets(&self, bytes: &[u8]) {
+        if self.principal.is_none() {
+            register_provider_state_secrets(&self.secrets, bytes);
+        }
+    }
 }
 
 fn atomic_state_error(error: PluginStorageError) -> StateError {
@@ -164,7 +172,8 @@ impl HostJournalEntry for AtomicJournalEntry {
             .storage(self.bound.store.journal_read(&self.scope, &self.node_id))
             .await?;
         self.bound.ensure_current()?;
-        register_state_secrets(&self.bound.secrets, text.as_bytes());
+        // Conversation journal 存放会话历史、工具 schema 与系统指令（如 codex-lite-history），
+        // 不是插件凭据存储；把其中的 JSON 字符串注册为秘密会导致工具参数名/常见词误脱敏错误正文。
         Ok(JournalEntryData {
             text,
             previous: previous.map(|id| self.bound.journal_entry(&self.scope, id)),
@@ -185,7 +194,7 @@ impl HostStateCell for AtomicHostCell {
             .await?;
         self.ensure_current()?;
         if let Some(bytes) = &snapshot.payload {
-            register_state_secrets(&self.secrets, bytes);
+            self.register_provider_secrets(bytes);
         }
         Ok(StateSnapshot {
             revision: snapshot.revision,
@@ -206,7 +215,7 @@ impl HostStateCell for AtomicHostCell {
             .map_err(|_| cancelled_state())?;
         self.ensure_current()?;
         if let Some(bytes) = &payload {
-            register_state_secrets(&self.secrets, bytes);
+            self.register_provider_secrets(bytes);
         }
         let key = self.state_key();
         let exchanged = self
@@ -227,9 +236,6 @@ impl HostStateCell for AtomicHostCell {
         let scope = self.journal_scope()?;
         let snapshot = self.storage(self.store.journal_load(&scope)).await?;
         self.ensure_current()?;
-        if let Some(bytes) = &snapshot.payload {
-            register_state_secrets(&self.secrets, bytes);
-        }
         Ok(JournalSnapshot {
             revision: snapshot.revision,
             payload: snapshot.payload,
@@ -256,7 +262,6 @@ impl HostStateCell for AtomicHostCell {
             .await
             .map_err(|_| cancelled_state())?;
         self.ensure_current()?;
-        register_state_secrets(&self.secrets, text.as_bytes());
         let node_id = self
             .storage(self.store.journal_append(&scope, text, previous_id))
             .await?;
@@ -283,9 +288,6 @@ impl HostStateCell for AtomicHostCell {
             .await
             .map_err(|_| cancelled_state())?;
         self.ensure_current()?;
-        if let Some(bytes) = &payload {
-            register_state_secrets(&self.secrets, bytes);
-        }
         let exchanged = self
             .storage(self.store.journal_compare_exchange(
                 &scope,
@@ -328,7 +330,7 @@ impl HostStateCell for VolatileHostCell {
         let snapshot = self.cell.load().await?;
         self.bound.ensure_current()?;
         if let Some(bytes) = &snapshot.payload {
-            register_state_secrets(&self.bound.secrets, bytes);
+            register_provider_state_secrets(&self.bound.secrets, bytes);
         }
         Ok(snapshot)
     }
@@ -354,7 +356,7 @@ impl HostStateCell for VolatileHostCell {
         self.bound.ensure_current()?;
         self.validate().await?;
         if let Some(bytes) = &payload {
-            register_state_secrets(&self.bound.secrets, bytes);
+            register_provider_state_secrets(&self.bound.secrets, bytes);
         }
         let exchanged = self
             .cell
@@ -547,5 +549,225 @@ mod tests {
         provider_cell.lease_id = None;
         let error = provider_cell.journal_load().await.err().unwrap();
         assert_eq!(error.code, "unsupported");
+    }
+
+    #[tokio::test]
+    async fn conversation_journal_and_cells_do_not_pollute_protected_secrets() -> anyhow::Result<()>
+    {
+        use crate::db::models::CreateProviderRecord;
+        use crate::plugin::lifecycle::VendorOperationTracker;
+        use crate::plugin::store::InstalledPlugin;
+        use crate::storage::{DynStorage, MemoryStorage};
+
+        let storage: DynStorage = Arc::new(MemoryStorage::new(vec![], vec![], vec![]));
+        let volatile = VolatileStore::for_installation(&format!("test-{}", uuid::Uuid::new_v4()));
+        let store = storage.vendor_plugins().clone();
+        store.attach_volatile_store(volatile.clone());
+        store
+            .install(
+                &InstalledPlugin {
+                    vendor_id: "openai-codex".into(),
+                    version: "test".into(),
+                    source: "local".into(),
+                    descriptor: "{}".into(),
+                    component: bytes::Bytes::new(),
+                    digest: "test".into(),
+                    revision: 1,
+                    data_epoch: 1,
+                    installed_at: 1,
+                    origin: None,
+                },
+                None,
+                &[],
+            )
+            .await?;
+        let provider = storage
+            .providers()
+            .create(CreateProviderRecord {
+                name: "Codex".into(),
+                vendor: Some("openai-codex".into()),
+                protocol: "openai-compatible".into(),
+                base_url: "http://127.0.0.1:9".into(),
+                preset_key: None,
+                channel: Some("default".into()),
+                models_source: None,
+                static_models: None,
+                api_key: String::new(),
+                adapter_credentials: "{}".into(),
+                vendor_options: "{}".into(),
+                auth_mode: "apikey".into(),
+                proxy_mode: "none".into(),
+            })
+            .await?;
+        let principal = "principal-omp";
+        let admission = uuid::Uuid::new_v4().to_string();
+        let lease = uuid::Uuid::new_v4().to_string();
+        store
+            .fork_atomic_state(principal, &admission, None, &lease)
+            .await?;
+        let provider_fence = store
+            .open_atomic_provider_fence("openai-codex", &provider.id, 1)
+            .await?;
+        let tracker = VendorOperationTracker::default();
+        let secrets = ProtectedSecrets::default();
+        let map_state_err = |err: StateError| anyhow::anyhow!("{}: {}", err.code, err.message);
+
+        // 1. Conversation journal（复现 codex-lite-history 工具 schema 含 "limit" 与 "message"）
+        let journal_cell = AtomicHostCell {
+            store: store.clone(),
+            vendor_id: "openai-codex".into(),
+            provider_id: provider.id.clone(),
+            data_epoch: 1,
+            provider_fence,
+            history_boundary_candidate: None,
+            principal: Some(principal.into()),
+            admission_id: Some(admission.clone()),
+            lease_id: Some(lease.clone()),
+            key: "codex-lite-history".into(),
+            operation: tracker.begin("openai-codex").unwrap(),
+            cancellation: CancellationToken::new(),
+            secrets: secrets.clone(),
+        };
+        let update_json = serde_json::json!({
+            "boundary_id": "b1",
+            "signature": "sig1",
+            "items": [
+                {
+                    "type": "additional_tools",
+                    "tools": [{
+                        "type": "namespace",
+                        "name": "functions",
+                        "tools": [{
+                            "type": "function",
+                            "name": "glob",
+                            "parameters": {
+                                "type": "object",
+                                "required": ["path", "limit"]
+                            }
+                        }]
+                    }]
+                },
+                {
+                    "type": "message",
+                    "role": "developer",
+                    "content": [{"type": "input_text", "text": "prompt"}]
+                }
+            ]
+        })
+        .to_string();
+        let checkpoint_bytes = serde_json::to_vec(&serde_json::json!({
+            "window": "w1",
+            "model": "gpt-6.2-sol",
+            "instructions": "hash",
+            "tools": {"functions.glob": "hash"},
+            "boundary_id": "b1"
+        }))?;
+        let entry = journal_cell
+            .journal_append(update_json, None)
+            .await
+            .map_err(map_state_err)?;
+        assert!(
+            journal_cell
+                .journal_compare_exchange(0, Some(checkpoint_bytes), Some(entry))
+                .await
+                .map_err(map_state_err)?
+        );
+        let loaded = journal_cell.journal_load().await.map_err(map_state_err)?;
+        let _ = loaded
+            .head
+            .expect("journal head")
+            .read()
+            .await
+            .map_err(map_state_err)?;
+
+        // 2. Conversation cell（复现 claude-tools-v1 工具名）
+        let conv_cell = AtomicHostCell {
+            key: "claude-tools-v1".into(),
+            ..journal_cell.clone()
+        };
+        let tool_ledger = serde_json::to_vec(&serde_json::json!({
+            "early": ["usage", "reached", "Read", "Bash"],
+            "late": ["limit"]
+        }))?;
+        assert!(
+            conv_cell
+                .compare_exchange(0, Some(tool_ledger))
+                .await
+                .map_err(map_state_err)?
+        );
+        let _ = conv_cell.load().await.map_err(map_state_err)?;
+
+        // 3. Provider cell：只注册凭据字段（jwt），不注册普通字段（prod / limit）
+        let provider_cell = AtomicHostCell {
+            principal: None,
+            admission_id: None,
+            lease_id: None,
+            key: "devin-business-v1".into(),
+            ..journal_cell
+        };
+        let provider_payload = serde_json::to_vec(&serde_json::json!({
+            "ccpa_endpoint": "prod",
+            "assignments": {
+                "t1": {
+                    "jwt": "eyJhbGciOiJIUzI1NiJ9.provider.secret",
+                    "model_uid": "limit"
+                }
+            }
+        }))?;
+        assert!(
+            provider_cell
+                .compare_exchange(0, Some(provider_payload))
+                .await
+                .map_err(map_state_err)?
+        );
+        let _ = provider_cell.load().await.map_err(map_state_err)?;
+
+        // 4. Volatile cell：不注册握手元数据，但仍注册显式凭据字段
+        let guard = volatile.read().await;
+        let vcell = guard
+            .open(
+                "openai-codex",
+                &provider.id,
+                1,
+                provider_fence,
+                "codex-ws-handshakes".into(),
+            )
+            .map_err(map_state_err)?;
+        drop(guard);
+        let volatile_host = VolatileHostCell {
+            bound: AtomicHostCell {
+                key: "codex-ws-handshakes".into(),
+                ..provider_cell
+            },
+            store: volatile,
+            cell: vcell,
+        };
+        let volatile_payload = serde_json::to_vec(&serde_json::json!({
+            "h1": {
+                "turn_metadata": "usage",
+                "access_token": "tok_volatile_secret_98765"
+            }
+        }))?;
+        assert!(
+            volatile_host
+                .compare_exchange(0, Some(volatile_payload))
+                .await
+                .map_err(map_state_err)?
+        );
+        let _ = volatile_host.load().await.map_err(map_state_err)?;
+
+        let mut error_msg = "The usage limit has been reached".to_owned();
+        secrets.text(&mut error_msg);
+        assert_eq!(error_msg, "The usage limit has been reached");
+
+        let mut flagged_msg = "This message was flagged in prod".to_owned();
+        secrets.text(&mut flagged_msg);
+        assert_eq!(flagged_msg, "This message was flagged in prod");
+
+        let mut leaked =
+            "jwt=eyJhbGciOiJIUzI1NiJ9.provider.secret vol=tok_volatile_secret_98765".to_owned();
+        secrets.text(&mut leaked);
+        assert_eq!(leaked, "jwt=*** vol=***");
+        Ok(())
     }
 }
