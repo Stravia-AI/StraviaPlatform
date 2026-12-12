@@ -623,6 +623,65 @@ fn stream_consumes_sequence_number_of_rolling_response_metadata() {
 }
 
 #[test]
+fn stream_consumes_compaction_progress_and_keepalive_without_emitting_deltas() {
+    let frame = |sequence: usize, body: &str| {
+        let mut payload: Value = serde_json::from_str(body).expect("SSE fixture JSON");
+        payload["sequence_number"] = serde_json::json!(sequence);
+        sse_event(
+            payload["type"].as_str().expect("event type"),
+            &payload.to_string(),
+        )
+    };
+    let created = r#"{"type":"response.created","response":{"id":"resp_1","model":"gpt-6.2-sol","status":"in_progress"}}"#;
+    let added = r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"compaction","id":"cmp_1"}}"#;
+    let done = r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"compaction","id":"cmp_1","encrypted_content":"opaque"}}"#;
+    let completed = r#"{"type":"response.completed","response":{"id":"resp_1","model":"gpt-6.2-sol","status":"completed","output":[]}}"#;
+    // 线上顺序：心跳可早于输出项创建，进度与心跳各占一个 sequence_number。
+    let with_notifications = [
+        r#"{"type":"keepalive"}"#,
+        created,
+        r#"{"type":"keepalive"}"#,
+        added,
+        r#"{"type":"response.compaction.compacting","item_id":"cmp_1","output_index":0}"#,
+        r#"{"type":"keepalive"}"#,
+        done,
+        completed,
+    ];
+    let state_only = [created, added, done, completed];
+    let baseline = ResponsesStreamParser::new()
+        .parse_chunk(
+            &state_only
+                .iter()
+                .enumerate()
+                .map(|(sequence, body)| frame(sequence, body))
+                .collect::<String>(),
+        )
+        .expect("state-only native compaction stream");
+    let deltas = ResponsesStreamParser::new()
+        .parse_chunk(
+            &with_notifications
+                .iter()
+                .enumerate()
+                .map(|(sequence, body)| frame(sequence, body))
+                .collect::<String>(),
+        )
+        .expect("progress and keepalive own a sequence number and emit no delta");
+    assert_eq!(deltas.len(), baseline.len());
+    let item = deltas
+        .iter()
+        .find_map(|delta| match delta {
+            AiStreamDelta::ItemDone { item, .. } => Some(item),
+            _ => None,
+        })
+        .expect("the compaction state is still delivered as a completed item");
+    assert!(item.is_compaction());
+    assert!(deltas.iter().any(|delta| matches!(
+        delta,
+        AiStreamDelta::Done { stop_reason } if stop_reason == "stop"
+    )));
+}
+
+#[test]
 fn stream_accepts_rolling_reasoning_text_events() {
     let sse = [
             sse_event(

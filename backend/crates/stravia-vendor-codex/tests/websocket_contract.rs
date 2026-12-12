@@ -361,6 +361,7 @@ async fn http_non_success_json_keeps_status() {
 #[ignore = "requires task build:vendors:all"]
 async fn http_compaction_uses_the_trigger_stream_and_preserves_error() {
     http_case("compact").await;
+    http_case("compact-progress").await;
     http_case("compact-explicit").await;
     http_case("compact-error").await;
     http_case("compact-duplicate").await;
@@ -684,13 +685,14 @@ async fn http_case(case: &'static str) {
                 | "malformed"
                 | "truncated"
                 | "compact"
+                | "compact-progress"
                 | "compact-explicit"
                 | "compact-error"
                 | "compact-duplicate"
                 | "compact-truncated"
         ) {
             let payload = match case {
-                "compact" | "compact-explicit" | "compact-duplicate" | "compact-truncated" => {
+                "compact" | "compact-progress" | "compact-explicit" | "compact-duplicate" | "compact-truncated" => {
                     let state = serde_json::json!({"type":"compaction","id":"cmp_1","encrypted_content":"synthetic-state"});
                     let mut events = vec![
                         serde_json::json!({"type":"response.created","sequence_number":0,"response":response_resource("in_progress",serde_json::json!([]),"resp_cmp")}),
@@ -700,6 +702,17 @@ async fn http_case(case: &'static str) {
                     if case == "compact-duplicate" {
                         events.push(serde_json::json!({"type":"response.output_item.added","sequence_number":3,"output_index":1,"item":{"type":"compaction","id":"cmp_2"}}));
                         events.push(serde_json::json!({"type":"response.output_item.done","sequence_number":4,"output_index":1,"item":serde_json::json!({"type":"compaction","id":"cmp_2","encrypted_content":"second-state"})}));
+                    }
+                    if case == "compact-progress" {
+                        // 线上压缩流里的心跳与进度事件各占一个 sequence_number，但不携带状态。
+                        let keepalive = serde_json::json!({"type":"keepalive"});
+                        events.insert(1, keepalive.clone());
+                        events.insert(2, keepalive.clone());
+                        events.insert(4, serde_json::json!({"type":"response.compaction.compacting","item_id":"cmp_1","output_index":0}));
+                        events.insert(5, keepalive);
+                        for (sequence, event) in events.iter_mut().enumerate() {
+                            event["sequence_number"] = serde_json::json!(sequence);
+                        }
                     }
                     let terminal_sequence = events.len();
                     if case != "compact-truncated" {
@@ -856,7 +869,7 @@ async fn http_case(case: &'static str) {
         }
         return;
     }
-    if matches!(case, "compact" | "compact-explicit") {
+    if matches!(case, "compact" | "compact-progress" | "compact-explicit") {
         let OperationOutput::Compact(response) = result.expect("trigger compaction succeeds")
         else {
             panic!("expected compaction")

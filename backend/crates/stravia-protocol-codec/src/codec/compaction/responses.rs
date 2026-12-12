@@ -295,4 +295,107 @@ mod tests {
             .is_err()
         );
     }
+
+    /// 线上 Codex 压缩流里的进度与心跳：只占 sequence_number，不携带状态，心跳可早于输出项创建。
+    #[test]
+    fn progress_and_keepalive_only_consume_sequence_numbers() {
+        let created = || {
+            (
+                "response.created",
+                json!({"response": resource("in_progress", json!([]), "resp_cmp")}),
+            )
+        };
+        let in_progress = || {
+            (
+                "response.in_progress",
+                json!({"response": resource("in_progress", json!([]), "resp_cmp")}),
+            )
+        };
+        let added = || {
+            (
+                "response.output_item.added",
+                json!({"output_index": 0, "item": {"type": "compaction", "id": "cmp_1"}}),
+            )
+        };
+        let compacting = || {
+            (
+                "response.compaction.compacting",
+                json!({"item_id": "cmp_1", "output_index": 0}),
+            )
+        };
+        let keepalive = || ("keepalive", json!({}));
+        let metadata = || ("response.metadata", json!({}));
+        let done = || {
+            (
+                "response.output_item.done",
+                json!({"output_index": 0, "item": state()}),
+            )
+        };
+        let completed = || {
+            (
+                "response.completed",
+                json!({"response": resource("completed", json!([state()]), "resp_cmp")}),
+            )
+        };
+        for trace in [
+            vec![
+                created(),
+                in_progress(),
+                added(),
+                compacting(),
+                keepalive(),
+                compacting(),
+                metadata(),
+                done(),
+                completed(),
+            ],
+            vec![
+                created(),
+                in_progress(),
+                keepalive(),
+                keepalive(),
+                keepalive(),
+                added(),
+                compacting(),
+                metadata(),
+                done(),
+                completed(),
+            ],
+            vec![
+                keepalive(),
+                created(),
+                in_progress(),
+                added(),
+                compacting(),
+                done(),
+                completed(),
+            ],
+        ] {
+            for sequence_numbers in [true, false] {
+                let stream = trace
+                    .iter()
+                    .enumerate()
+                    .map(|(sequence, (name, data))| {
+                        let mut data = data.clone();
+                        data["type"] = json!(name);
+                        if sequence_numbers {
+                            data["sequence_number"] = json!(sequence);
+                        }
+                        event(name, data)
+                    })
+                    .collect::<String>();
+                let result = parse_responses_compaction_stream(stream.as_bytes())
+                    .expect("progress and keepalive own a sequence number and no state");
+                assert_eq!(result.items.len(), 1);
+                assert_eq!(
+                    stravia_runtime_contract::protocol::ir::canonical::native_compaction_item(
+                        &result.items[0]
+                    ),
+                    Some(state())
+                );
+                assert_eq!(result.wire["id"], "resp_cmp");
+                assert_eq!(result.usage.unwrap().total_tokens, 11);
+            }
+        }
+    }
 }
