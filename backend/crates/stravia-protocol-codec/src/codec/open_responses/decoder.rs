@@ -1164,6 +1164,23 @@ fn decode_message_item(item: &Value, allow_video: bool) -> Result<Option<AiItem>
                         });
                         has_media = true;
                     }
+                    "input_audio" if role == Role::User || role == Role::Tool => {
+                        let source = match super::input_audio(block) {
+                            Some(super::InputAudio::Inline(mime, data)) => MediaSource::Base64 {
+                                media_type: mime.to_owned(),
+                                data: data.to_owned(),
+                            },
+                            Some(super::InputAudio::File(id)) => MediaSource::FileId {
+                                file_id: id.to_owned(),
+                                detail: None,
+                            },
+                            None => anyhow::bail!(
+                                "Responses input_audio requires exactly one supported base64 audio_url or non-empty file_id"
+                            ),
+                        };
+                        content_blocks.push(ContentBlock::Audio { source });
+                        has_media = true;
+                    }
                     "input_video" if allow_video => {
                         let video_url = block
                             .get("video_url")

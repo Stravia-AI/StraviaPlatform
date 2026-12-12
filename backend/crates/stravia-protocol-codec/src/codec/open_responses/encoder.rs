@@ -893,10 +893,26 @@ fn request_tool_output_part(value: &Value) -> bool {
     };
     match object.get("type").and_then(Value::as_str) {
         Some("text" | "input_text") => object.get("text").is_some_and(Value::is_string),
+        Some("input_audio") => super::input_audio(value).is_some(),
         Some("input_image") => object.get("image_url").is_some_and(Value::is_string),
         Some("input_file") => ["file_data", "file_url"]
             .iter()
             .any(|field| object.get(*field).is_some_and(Value::is_string)),
+        Some("audio") => object
+            .get("source")
+            .is_some_and(|source| match source["type"].as_str() {
+                Some("base64") => {
+                    source["media_type"]
+                        .as_str()
+                        .and_then(crate::attachment::responses_audio_mime)
+                        .is_some()
+                        && source["data"].as_str().is_some_and(|s| !s.is_empty())
+                }
+                Some("file_id") => source["file_id"]
+                    .as_str()
+                    .is_some_and(|s| !s.trim().is_empty()),
+                _ => false,
+            }),
         Some("image" | "file") => object.get("source").is_some_and(|source| {
             match source.get("type").and_then(Value::as_str) {
                 Some("base64") => {
@@ -913,7 +929,7 @@ fn request_tool_output_part(value: &Value) -> bool {
 
 fn normalize_tool_output_part(mut part: Value, response: bool) -> Option<Value> {
     let kind = part.get("type").and_then(Value::as_str)?;
-    if matches!(kind, "text" | "image" | "file") {
+    if matches!(kind, "text" | "image" | "file") || (!response && kind == "audio") {
         let block: ContentBlock = serde_json::from_value(part).ok()?;
         part = encode_responses_content_block(block, "input_text")?;
     }
@@ -921,6 +937,7 @@ fn normalize_tool_output_part(mut part: Value, response: bool) -> Option<Value> 
     let fields: &[&str] = match object.get("type").and_then(Value::as_str)? {
         "input_text" => &["type", "text"],
         "input_image" => &["type", "image_url", "detail"],
+        "input_audio" if !response => &["type", "audio_url", "file_id"],
         "input_file" if response => &["type", "filename", "file_url"],
         "input_file" => &["type", "filename", "file_data", "file_url"],
         _ => return None,
@@ -999,6 +1016,13 @@ pub(crate) fn tool_output_representable(content: &MessageContent) -> bool {
                         .as_deref()
                         .is_none_or(|detail| matches!(detail, "low" | "high" | "auto" | "original"))
             }
+            ContentBlock::Audio { source } => match source {
+                MediaSource::Base64 { media_type, data } => {
+                    crate::attachment::responses_audio_mime(media_type).is_some() && !data.is_empty()
+                }
+                MediaSource::FileId { file_id, .. } => !file_id.trim().is_empty(),
+                MediaSource::Url(_) => false,
+            },
             ContentBlock::File { source, .. } => {
                 matches!(source, MediaSource::Base64 { .. } | MediaSource::Url(_))
             }
@@ -1285,6 +1309,20 @@ fn encode_responses_content_block(block: ContentBlock, text_type: &str) -> Optio
                 MediaSource::FileId { file_id, .. } => {
                     encoded["file_id"] = Value::String(file_id);
                 }
+            }
+            Some(encoded)
+        }
+        ContentBlock::Audio { source } => {
+            let mut encoded = serde_json::json!({"type": "input_audio"});
+            match source {
+                MediaSource::Base64 { media_type, data } if !data.is_empty() => {
+                    let mime = crate::attachment::responses_audio_mime(&media_type)?;
+                    encoded["audio_url"] = Value::String(crate::codec::media_data_url(mime, data));
+                }
+                MediaSource::FileId { file_id, .. } if !file_id.trim().is_empty() => {
+                    encoded["file_id"] = Value::String(file_id);
+                }
+                _ => return None,
             }
             Some(encoded)
         }

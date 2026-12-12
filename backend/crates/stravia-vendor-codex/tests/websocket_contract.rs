@@ -1776,6 +1776,57 @@ async fn execute_mock_operation(
 
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires task build:vendors:all"]
+async fn websocket_preserves_flat_input_audio_sources() {
+    use serde_json::json;
+    use stravia_protocol_codec::codec::open_responses::decoder::ResponsesDecoder;
+
+    let content = json!([
+        {"type":"input_text", "text":"audio sample"},
+        {"type":"input_audio", "audio_url":"data:audio/wav;base64,UklGRiYAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQIAAACAgA=="},
+        {"type":"input_audio", "file_id":"file-synthetic"}
+    ]);
+    let request = ResponsesDecoder
+        .decode_request(json!({
+            "model":ASTRA,
+            "input":[{"type":"message", "role":"user", "content":content}]
+        }))
+        .expect("decode Responses audio input");
+    let (runtime, plugin) = load_codex().await;
+    let recorded = Arc::new(Recording::default());
+    let mut provider = codex_provider();
+    provider.model = Some(ASTRA.into());
+    provider.model_metadata = Some(stravia_vendor_sdk::ModelMetadata {
+        extensions: BTreeMap::from([
+            ("use_responses_lite".into(), json!(true)),
+            ("input_modalities".into(), json!(["text", "image", "audio"])),
+        ]),
+        ..Default::default()
+    });
+    set_history_boundaries(&mut provider, "audio-first", &[("audio-first", 0)]);
+    execute_once(
+        &runtime,
+        &plugin,
+        provider,
+        request,
+        astra_frames("resp_audio"),
+        &recorded,
+    )
+    .await
+    .expect("Codex WebSocket inference");
+
+    let sent = recorded.sent.lock();
+    assert_eq!(sent[0]["model"], ASTRA);
+    let user = sent[0]["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["role"] == "user")
+        .expect("upstream user message");
+    assert_eq!(user["content"], content);
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires task build:vendors:all"]
 async fn websocket_ignores_chat_logprobs_without_disabling_reasoning() {
     use stravia_protocol_codec::transform::ProtocolAdapter;
     let (runtime, plugin) = load_codex().await;

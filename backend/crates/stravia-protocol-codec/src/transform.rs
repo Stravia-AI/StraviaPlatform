@@ -1341,6 +1341,19 @@ fn request_block_representable(
     ) {
         return true;
     }
+    // 供应商音频 ID 不是可跨协议使用的 Gemini 文件 URI，也不能当作 MP3 字节。
+    if let ContentBlock::Audio { source } = block {
+        return match source {
+            MediaSource::FileId { .. } => target == Protocol::OpenResponses,
+            MediaSource::Base64 { media_type, .. } => {
+                crate::attachment::attachment_delivery(target, AttachmentKind::Audio).inline
+                    && inline_media_type_supported(target, AttachmentKind::Audio, media_type)
+            }
+            MediaSource::Url(_) => {
+                crate::attachment::attachment_delivery(target, AttachmentKind::Audio).url
+            }
+        };
+    }
     match target {
         Protocol::AnthropicMessages => match block {
             ContentBlock::Text { .. }

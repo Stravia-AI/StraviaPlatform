@@ -181,6 +181,8 @@ Gemini 工具结果要求对象时，标量或数组业务值由 `{"result": …
 
 媒体按合法原生载体逐项编码。支持的 PDF 或纯文本可使用文件或 inline data；标准 Messages 不制造音频 block。无法表达的附件不会被 stringify 后冒充等价输入，也不因此删除同消息的正文。
 
+Responses 用户消息及工具调用结果可包含 `input_audio`。每段录音二选一：`audio_url` 使用 Base64 Data URL（WAV、MP3、M4A、WebM 或 Ogg，不接受外部链接），或用 `file_id` 引用目标账户有权访问的文件。供应商文件 ID 不会自动上传或跨账户迁移。OpenAI 与 Codex 目标均需要选择支持音频的模型；Chat Completions 目标只能接收内联 WAV、MP3。
+
 ### Gemini 3+ 工具历史导入
 
 只有官方 Gemini HTTPS `generativelanguage.googleapis.com` 的 `/v1beta/models/…:generateContent` / `:streamGenerateContent` 和 Antigravity 默认原生端点可在 Gemini 3+（`gemini-<major>-…` / `gemini-<major>.<minor>-…`，`major >= 3`，含 Gemini 3 / 3.x / 4 及后续数字主版本）公开模型上使用 `skip_thought_signature_validator`。

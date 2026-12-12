@@ -401,6 +401,85 @@ async fn builtin_api_credentials_preserve_existing_connection_field_names() -> a
 }
 
 #[tokio::test]
+async fn openai_responses_preserves_inline_and_file_audio_in_real_wasm() -> anyhow::Result<()> {
+    let (base_url, server) = local_upstream(2, |_| {
+        MockResponse::json(
+            stravia_protocol_codec::codec::open_responses::formatter::response_resource_snapshot(
+                "resp-audio",
+                "audio-model",
+                "completed",
+                vec![json!({
+                    "id":"msg-audio","type":"message","role":"assistant","status":"completed",
+                    "content":[{"type":"output_text","text":"ok","annotations":[]}]
+                })],
+                Value::Null,
+                Value::Null,
+                Value::Null,
+            ),
+        )
+    })
+    .await?;
+    let (_directory, gateway) = gateway().await?;
+    let (route, token) = provider_route_and_key(
+        &gateway,
+        "openai",
+        ProviderSourceInput::Custom {
+            vendor: "openai".into(),
+            channel: "default".into(),
+            protocol: Some("openai-compatible".into()),
+            base_url,
+            models_source: None,
+            static_models: None,
+        },
+        "audio-model",
+        ProviderCredentialInput::ApiKey {
+            value: "local-contract-token".into(),
+        },
+        Default::default(),
+        json!({
+            "id": "audio-model", "name": "audio-model",
+            "modalities": {"input": ["text", "audio"], "output": ["text"]}
+        }),
+    )
+    .await?;
+    let content = json!([
+        {"type":"input_audio","audio_url":"data:audio/wav;base64,UklGRiYAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQIAAACAgA=="},
+        {"type":"input_text","text":"Compare these recordings."},
+        {"type":"input_audio","file_id":"file-Audio42"}
+    ]);
+    let inputs = [
+        content,
+        json!([{"type":"input_audio","audio_url":"data:audio/ogg;base64,T2dnUwAC"}]),
+    ];
+    let router = stravia_core::proxy::server::create_router(gateway);
+    for content in &inputs {
+        let body = json!({
+            "model": route, "stream": false,
+            "input": [{"role": "user", "content": content}]
+        });
+        let response = router
+            .clone()
+            .oneshot(
+                Request::post("/v1/responses")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&body)?))?,
+            )
+            .await?;
+        let status = response.status();
+        let body = to_bytes(response.into_body(), 16 * 1024 * 1024).await?;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    }
+    for (request, content) in server.await??.into_iter().zip(inputs) {
+        assert_eq!(request.path, "/v1/responses");
+        let upstream: Value = serde_json::from_slice(&request.body)?;
+        assert_eq!(upstream["input"][0]["role"], "user");
+        assert_eq!(upstream["input"][0]["content"], content);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn openrouter_session_identity_is_host_owned_and_not_sent_to_other_profiles()
 -> anyhow::Result<()> {
     for vendor in ["openrouter", "custom"] {

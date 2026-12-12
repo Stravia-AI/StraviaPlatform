@@ -236,6 +236,7 @@ State 资源的 key、payload 和 journal 正文有明确配额；超限失败�
 - 官方模型 metadata 决定 Responses Lite 或普通形态；Lite 的前缀及原生偏移由会话 journal 和可信 gap 投影，WS 增量不重复前缀。托管 `web_search` 保留在顶层 `tools`，不进入 `input` 的 `additional_tools`。
 - 模型目录声明的本地 CLI 推理别名（`ultra`、`persistent`）不作为公开 wire 档位暴露，若请求显式传入则按模型元数据（`multi_agent_reasoning_effort` 与支持列表）在出站前解析为真实 wire 档位。
 - thread、逻辑轮、window 和 installation 由宿主证明提供。HTTP 不发 WS-only 续接 ID；若拿到仅有增量的输入，先向宿主报告不可用，不删 ID 后照发增量。
+- 支持音频的模型可接收 [Responses 音频输入](open-responses.md#工具媒体与输出控制)，与 Base 的 OpenAI Responses 共用格式。官方 Codex CLI 0.177.3 在隔离的本地服务上通过 HTTP 和 WebSocket 各两次发送了 `input_audio.audio_url` 与 `input_audio.file_id`；这是客户端协议验证，不代表特定订阅账户可以访问指定文件。
 - Fast 按连接配置，仅覆盖普通 HTTP/WS 推理的服务档位，不改变发现、额度、搜索、生图或独立压缩；官方 hosted 搜索和生图使用各自操作，见[媒体生成](media-generation.md)。
 - 额度 credits 保留原单位和小数，不换算成 USD；重置按上文权益规则。
 

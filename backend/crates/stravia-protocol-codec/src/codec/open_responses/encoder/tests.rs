@@ -959,7 +959,7 @@ fn continuation_without_new_input_omits_input() {
 }
 
 #[test]
-fn omits_responses_unsupported_media() {
+fn preserves_responses_audio_and_omits_unsupported_remote_audio() {
     let request = AiRequest::new(
         "gpt",
         vec![AiItem {
@@ -975,6 +975,9 @@ fn omits_responses_unsupported_media() {
                         data: "aGk=".into(),
                     },
                 },
+                ContentBlock::Audio {
+                    source: MediaSource::Url("https://example.test/audio.wav".into()),
+                },
             ]),
             tool_calls: None,
             tool_call_id: None,
@@ -986,7 +989,8 @@ fn omits_responses_unsupported_media() {
     assert_eq!(
         body["input"][0]["content"],
         serde_json::json!([
-            {"type": "input_text", "text": "keep"}
+            {"type": "input_text", "text": "keep"},
+            {"type": "input_audio", "audio_url": "data:audio/wav;base64,aGk="}
         ])
     );
 }
@@ -1608,6 +1612,18 @@ fn nested_tool_outputs_filter_mixed_parts_and_omit_unsupported_only_payloads() {
             cache_control: None,
         }])
     };
+    let audio = result(serde_json::json!([
+        {"type":"audio", "source":{"type":"base64","media_type":"audio/mp3","data":"SUQz"}},
+        {"type":"audio", "source":{"type":"file_id","file_id":"file-clip"}}
+    ]));
+    assert!(tool_output_representable(&audio));
+    assert_eq!(
+        encode_tool_output(audio),
+        Some(serde_json::json!([
+            {"type":"input_audio","audio_url":"data:audio/mpeg;base64,SUQz"},
+            {"type":"input_audio","file_id":"file-clip"}
+        ]))
+    );
     let content = result(Value::Array(mixed));
     assert!(tool_output_representable(&content));
     assert_eq!(encode_tool_output(content.clone()), Some(supported.clone()));

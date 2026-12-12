@@ -7,6 +7,25 @@ pub mod stream;
 
 use stravia_runtime_contract::protocol::ir::{AiError, AiErrorKind};
 
+// 只检查载体；附件准入统一校验 Base64，出站时 payload 也可能是延迟内联标记。
+enum InputAudio<'a> {
+    Inline(&'static str, &'a str),
+    File(&'a str),
+}
+
+fn input_audio(part: &serde_json::Value) -> Option<InputAudio<'_>> {
+    use serde_json::Value;
+    match (part.get("audio_url"), part.get("file_id")) {
+        (Some(Value::String(url)), None) => {
+            let (mime, data) = super::base64_data_url(url)?;
+            let mime = crate::attachment::responses_audio_mime(mime)?;
+            (!data.is_empty()).then_some(InputAudio::Inline(mime, data))
+        }
+        (None, Some(Value::String(id))) if !id.trim().is_empty() => Some(InputAudio::File(id)),
+        _ => None,
+    }
+}
+
 pub(super) fn stream_error_kind(error: &AiError) -> AiErrorKind {
     if !matches!(error.kind, AiErrorKind::StreamMidError) {
         return error.kind.clone();

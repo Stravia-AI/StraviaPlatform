@@ -411,6 +411,24 @@ fn decodes_dated_named_and_allowed_tool_choices() {
 }
 
 #[test]
+fn rejects_ambiguous_or_unsupported_input_audio() {
+    use serde_json::json;
+    for part in [
+        json!({"type":"input_audio"}),
+        json!({"type":"input_audio","file_id":" "}),
+        json!({"type":"input_audio","file_id":123}),
+        json!({"type":"input_audio","audio_url":"https://example.test/audio.wav"}),
+        json!({"type":"input_audio","audio_url":"data:audio/wav;base64,"}),
+        json!({"type":"input_audio","audio_url":"data:image/png;base64,YQ=="}),
+        json!({"type":"input_audio","audio_url":"data:audio/wav;base64,YQ==","file_id":"file-a"}),
+        json!({"type":"input_audio","input_audio":{"format":"wav","data":"YQ=="}}),
+    ] {
+        let error = decode_input_item(&json!({"role":"user","content":[part]})).unwrap_err();
+        assert!(error.to_string().contains("input_audio"), "{error}");
+    }
+}
+
+#[test]
 fn rejects_input_video_in_message_content() {
     let error = ResponsesDecoder
         .decode_request(serde_json::json!({

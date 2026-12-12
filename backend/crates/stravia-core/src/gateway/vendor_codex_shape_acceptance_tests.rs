@@ -8,7 +8,7 @@ use tungstenite_deflate::{
     protocol::{Message, Role},
 };
 
-const MODEL: &str = "gpt-6-astra";
+const MODEL: &str = "gpt-6.3-astra";
 const ROUTE: &str = "codex-shape-acceptance";
 const UA: &str = "codex-tui/0.177.3 (Linux Unknown; x86_64) unknown (codex-tui; 0.177.3)";
 
@@ -192,6 +192,25 @@ fn assert_interactive_fixture(fixture: &str, operation: &str) {
     );
 }
 
+fn audio_input() -> Value {
+    json!([
+        {"type":"input_text","text":"Say READY"},
+        {"type":"input_audio","audio_url":"data:audio/wav;base64,UklGRiYAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQIAAACAgA=="},
+        {"type":"input_audio","file_id":"file-synthetic"}
+    ])
+}
+
+fn assert_audio_request(body: &Value) {
+    assert_eq!(body["model"], MODEL);
+    let user = body["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["role"] == "user")
+        .expect("upstream user message");
+    assert_eq!(user["content"], audio_input());
+}
+
 async fn serve(listener: TcpListener, acceptor: TlsAcceptor, http: bool) -> anyhow::Result<()> {
     assert_interactive_fixture(
         include_str!("../plugin/network/shape/fixtures/codex-ws.json"),
@@ -227,7 +246,7 @@ async fn serve(listener: TcpListener, acceptor: TlsAcceptor, http: bool) -> anyh
         };
         let body: Value = serde_json::from_str(&text)?;
         assert_eq!(body["type"], "response.create");
-        assert_eq!(body["model"], MODEL);
+        assert_audio_request(&body);
         for event in events() {
             ws.send(Message::Text(event.to_string().into())).await?;
         }
@@ -286,7 +305,7 @@ async fn serve(listener: TcpListener, acceptor: TlsAcceptor, http: bool) -> anyh
     let mut decoded = Vec::new();
     decoder.read_to_end(&mut decoded).await?;
     let request: Value = serde_json::from_slice(&decoded)?;
-    assert_eq!(request["model"], MODEL);
+    assert_audio_request(&request);
     assert_eq!(request["stream"], true);
     let body = events()
         .into_iter()
@@ -327,7 +346,7 @@ async fn acceptance(http: bool) -> anyhow::Result<()> {
     let (_directory, gateway) = gateway_for_storage(&dummy, &["openai-codex"], storage).await?;
     let provider = synthetic_oauth_provider(&gateway, "openai-codex", false).await?;
     gateway.admin().create_manual_provider_model(&provider.id, MODEL, crate::provider_models::CreateManualProviderModel {
-        metadata: json!({"id":MODEL,"name":MODEL,"modalities":{"input":["text"],"output":["text"]}}), template_id: None,
+        metadata: json!({"id":MODEL,"name":MODEL,"modalities":{"input":["text","audio"],"output":["text"]}}), template_id: None,
     }).await?;
     gateway.admin().create_model(serde_json::from_value(json!({"model_id":ROUTE,"purpose":"inference",
         "targets":[{"backend_kind":"provider","provider_id":provider.id,"model":MODEL,"enabled":true,"target_retry_budget":1}]}))?).await?;
@@ -346,7 +365,7 @@ async fn acceptance(http: bool) -> anyhow::Result<()> {
                 .header("authorization", format!("Bearer {}", key.token))
                 .body(Body::from(
                     json!({"model":ROUTE,"store":false,"stream":false,
-                "prompt_cache_key":"acceptance-session","input":"Say READY"})
+                "prompt_cache_key":"acceptance-session","input":[{"role":"user","content":audio_input()}]})
                     .to_string(),
                 ))?,
         ),
