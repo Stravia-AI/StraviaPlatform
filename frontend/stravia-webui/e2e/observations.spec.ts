@@ -941,6 +941,32 @@ test.describe('Interaction Observation canvas', () => {
     await expect(node(page, 'Cinder', 'running')).toBeInViewport()
   })
 
+  test('fitting a sparse forest keeps the running card in view', async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 800 })
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    const fixture = await installObservationFixture(page)
+    // 一条宽链占据顶部，另一条深链在侧边向下延伸；整图中心没有卡片。
+    for (let i = 0; i < 22; i++) {
+      fixture.addInteraction(
+        interaction(`wide-${i}`, 'root-a', 'interaction-atlas', `Wide ${i}`, routeIds.atlas, 'completed', 200_000 + i),
+      )
+    }
+    for (let i = 0; i < 16; i++) {
+      const parent = i ? `deep-${i - 1}` : 'interaction-delta'
+      fixture.addInteraction(
+        interaction(`deep-${i}`, 'root-b', parent, `Deep ${i}`, routeIds.delta, 'completed', 185_000 + i),
+      )
+    }
+    await page.goto('/logs')
+    await page.getByRole('combobox', { name: 'Time range', exact: true }).click()
+    await page.getByRole('option', { name: '24 hours', exact: true }).click()
+    await expect(page.getByText('1 running', { exact: true })).toBeVisible()
+    await expect(node(page, 'Cinder', 'running')).toBeInViewport()
+    await page.getByRole('button', { name: 'Load and show all chains', exact: true }).click()
+    await expect.poll(async () => (await viewportTransform(page)).zoom).toBeLessThan(0.5)
+    await expect(node(page, 'Cinder', 'running')).toBeInViewport({ ratio: 0.99999 })
+  })
+
   test('a large chain mounts only its viewport instead of measuring every card at the origin', async ({ page }) => {
     const fixture = await installObservationFixture(page)
     for (let index = 0; index < 300; index++) {

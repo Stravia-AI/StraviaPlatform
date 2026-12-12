@@ -77,6 +77,7 @@ let {
 
 const { setViewport, setCenter, zoomIn, zoomOut, getViewport, getNode } = useSvelteFlow<FlowInteractionNode, Edge>()
 const nodeTypes = { interaction: InteractionNode }
+const minZoom = 0.18
 const interactionNodeHandles: NodeHandle[] = [
   { type: 'target', position: Position.Top, x: interactionNodeWidth / 2 - 0.5, y: -0.5, width: 1, height: 1 },
   {
@@ -335,14 +336,19 @@ async function fitLoaded(): Promise<void> {
   else await waitForRenderedLayout()
   if (!canvasElement || nodes.length === 0) return
   hasFramedViewport = true
-  const viewport = getViewportForBounds(
-    getNodesBounds(nodes),
-    canvasElement.clientWidth,
-    canvasElement.clientHeight,
-    0.18,
-    1,
-    0.16,
-  )
+  const { clientWidth: width, clientHeight: height } = canvasElement
+  const bounds = getNodesBounds(nodes)
+  const viewport = getViewportForBounds(bounds, width, height, minZoom, 1, 0.16)
+  const { zoom } = viewport
+  // 缩到下限仍放不下时，整图中心可能是空白。只在溢出的轴上对准实际卡片，保留另一轴的总览。
+  if (bounds.width * zoom > width || bounds.height * zoom > height) {
+    const anchor =
+      (selectedId ? positions.get(selectedId) : undefined) ??
+      (latestId ? positions.get(latestId) : undefined) ??
+      nodes[0].position
+    if (bounds.width * zoom > width) viewport.x = width / 2 - (anchor.x + interactionNodeWidth / 2) * zoom
+    if (bounds.height * zoom > height) viewport.y = height / 2 - (anchor.y + interactionNodeHeight / 2) * zoom
+  }
   // fitView 会等待全图完成 DOM 测量；虚拟画布直接用已知几何定位，不等待屏外节点。
   await setViewport(viewport, { duration: instant ? 0 : cameraDuration(240) })
 }
@@ -370,7 +376,7 @@ export async function focusNode(id: string): Promise<void> {
   const centerY = target.y + interactionNodeHeight / 2
   // 定位用于阅读目标节点；整条链的总览由“适配全部”负责。
   const zoom = Math.max(
-    0.18,
+    minZoom,
     Math.min(
       1,
       (canvasElement.clientWidth - 32) / interactionNodeWidth,
@@ -446,7 +452,7 @@ export async function focusLatest(): Promise<void> {
     zoomOnDoubleClick={false}
     preventScrolling
     onlyRenderVisibleElements
-    minZoom={0.18}
+    {minZoom}
     maxZoom={1.6}
     ariaLabelConfig={{
       'node.a11yDescription.default': m.observation_node_keyboard_help(),
