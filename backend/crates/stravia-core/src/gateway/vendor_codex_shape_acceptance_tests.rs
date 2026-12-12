@@ -10,7 +10,7 @@ use tungstenite_deflate::{
 
 const MODEL: &str = "gpt-6-astra";
 const ROUTE: &str = "codex-shape-acceptance";
-const UA: &str = "codex-tui/0.172.0 (Linux Unknown; x86_64) unknown (codex-tui; 0.172.0)";
+const UA: &str = "codex-tui/0.177.3 (Linux Unknown; x86_64) unknown (codex-tui; 0.177.3)";
 
 fn events() -> Vec<Value> {
     let item = json!({"type":"message","id":"msg_1","status":"completed","role":"assistant",
@@ -96,7 +96,13 @@ fn field<'a>(fields: &'a [(String, String)], name: &str) -> &'a str {
 
 fn common_fields(fields: &[(String, String)]) {
     assert_eq!(field(fields, "host"), "chatgpt.com");
-    assert_eq!(field(fields, "version"), "0.172.0");
+    assert_eq!(field(fields, "version"), "0.177.3");
+    assert_eq!(field(fields, "x-codex-exclude"), "usage.attribution");
+    assert_eq!(
+        field(fields, "x-codex-exclude-stream-fields"),
+        "delta.sequence_number,reasoning.added.encrypted_content"
+    );
+    assert!(uuid::Uuid::parse_str(field(fields, "x-codex-installation-id")).is_ok());
     assert_eq!(
         field(fields, "authorization"),
         "Bearer synthetic-old-access"
@@ -132,8 +138,10 @@ fn socket_fields(fields: &[(String, String)]) {
             "authorization",
             "user-agent",
             "originator",
-            "openai-beta",
+            "x-codex-installation-id",
             "version",
+            "x-codex-exclude-stream-fields",
+            "x-codex-exclude",
             "x-codex-beta-features",
             "x-client-request-id",
             "session-id",
@@ -141,6 +149,7 @@ fn socket_fields(fields: &[(String, String)]) {
             "x-codex-window-id",
             "x-codex-turn-metadata",
             "x-codex-routing-hint",
+            "openai-beta",
             "sec-websocket-extensions"
         ]
     );
@@ -245,10 +254,13 @@ async fn serve(listener: TcpListener, acceptor: TlsAcceptor, http: bool) -> anyh
         names,
         [
             "version",
+            "x-codex-exclude-stream-fields",
+            "x-codex-exclude",
             "x-codex-beta-features",
             "x-codex-window-id",
             "x-codex-turn-metadata",
             "x-codex-routing-hint",
+            "x-codex-installation-id",
             "x-client-request-id",
             "session-id",
             "thread-id",
@@ -317,9 +329,14 @@ async fn acceptance(http: bool) -> anyhow::Result<()> {
     gateway.admin().create_manual_provider_model(&provider.id, MODEL, crate::provider_models::CreateManualProviderModel {
         metadata: json!({"id":MODEL,"name":MODEL,"modalities":{"input":["text"],"output":["text"]}}), template_id: None,
     }).await?;
-    let route = gateway.admin().create_model(serde_json::from_value(json!({"model_id":ROUTE,"purpose":"inference",
+    gateway.admin().create_model(serde_json::from_value(json!({"model_id":ROUTE,"purpose":"inference",
         "targets":[{"backend_kind":"provider","provider_id":provider.id,"model":MODEL,"enabled":true,"target_retry_budget":1}]}))?).await?;
-    let key = gateway.admin().create_api_key(serde_json::from_value(json!({"name":"Codex acceptance", "model_ids":[route.id],"transparent_injection_enabled":false}))?).await?;
+    let key = gateway
+        .admin()
+        .create_api_key(serde_json::from_value(
+            json!({"name":"Codex acceptance","transparent_injection_enabled":false}),
+        )?)
+        .await?;
     let server = tokio::spawn(serve(listener, acceptor, http));
     let response = tokio::time::timeout(
         Duration::from_secs(30),
@@ -484,9 +501,14 @@ async fn legacy_boundary_continuation(
     gateway.admin().create_manual_provider_model(&provider.id, MODEL, crate::provider_models::CreateManualProviderModel {
         metadata: json!({"id":MODEL,"name":MODEL,"use_responses_lite":true,"reasoning_efforts":["xhigh"],"modalities":{"input":["text"],"output":["text"]}}), template_id: None,
     }).await?;
-    let route = gateway.admin().create_model(serde_json::from_value(json!({"model_id":ROUTE,"purpose":"inference",
+    gateway.admin().create_model(serde_json::from_value(json!({"model_id":ROUTE,"purpose":"inference",
         "targets":[{"backend_kind":"provider","provider_id":provider.id,"model":MODEL,"enabled":true,"target_retry_budget":0}]}))?).await?;
-    let key = gateway.admin().create_api_key(serde_json::from_value(json!({"name":"Codex continuation", "model_ids":[route.id],"transparent_injection_enabled":false}))?).await?;
+    let key = gateway
+        .admin()
+        .create_api_key(serde_json::from_value(
+            json!({"name":"Codex continuation","transparent_injection_enabled":false}),
+        )?)
+        .await?;
     let (captured, mut requests) = mpsc::unbounded_channel::<Value>();
     let server = tokio::spawn(async move {
         loop {
