@@ -4,6 +4,7 @@
 
 pub mod account;
 pub mod account_hold;
+pub mod allowance;
 pub mod common;
 pub mod connection_check;
 pub mod gemini;

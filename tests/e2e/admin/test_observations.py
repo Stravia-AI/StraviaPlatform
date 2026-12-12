@@ -28,10 +28,12 @@ from tests.common.helpers import (
     http_request,
     initialize_server,
     minimal_mock_provider,
+    responses_websocket_completed,
     start_stravia_server,
     stop_stravia_server,
     wait_for_setup_token,
     wait_until_ready,
+    websocket_read_exact,
 )
 from tests.common.observation_contents import (
     assert_summary_has_only_refs, attempt_finishes, input_text, output_text,
@@ -132,17 +134,9 @@ def test_websocket_waiting_client_disconnects_without_losing_generation(
             f"Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\n\r\n"
         ).encode())
 
-        def read_exact(size: int) -> bytes:
-            result = bytearray()
-            while len(result) < size:
-                chunk = connection.recv(size - len(result))
-                assert chunk, "WebSocket closed before response completed"
-                result.extend(chunk)
-            return bytes(result)
-
         handshake = bytearray()
         while not handshake.endswith(b"\r\n\r\n"):
-            handshake.extend(read_exact(1))
+            handshake.extend(websocket_read_exact(connection, 1))
         assert b" 101 " in handshake, handshake
         send_frame(connection, 1, json.dumps({
             "type": "response.create",
@@ -150,20 +144,8 @@ def test_websocket_waiting_client_disconnects_without_losing_generation(
             "input": [{"role": "user", "content": "observation-branch observation-websocket disconnect"}],
             "tools": [{"type": "function", "name": "local_probe", "parameters": {"type": "object"}}],
         }).encode())
-        while True:
-            opcode, size = read_exact(2)
-            assert not size & 0x80
-            size &= 0x7F
-            if size == 126:
-                size = struct.unpack("!H", read_exact(2))[0]
-            elif size == 127:
-                size = struct.unpack("!Q", read_exact(8))[0]
-            payload = read_exact(size)
-            assert opcode & 0xF == 1, payload
-            event = json.loads(payload)
-            assert event["type"] not in ("error", "response.failed"), event
-            if event["type"] == "response.completed":
-                break
+        event = responses_websocket_completed(connection)
+
         def delivered_waiting() -> dict[str, Any] | None:
             for item in _route_interactions(admin_env, route_id):
                 detail = _detail(admin_env, item["id"])

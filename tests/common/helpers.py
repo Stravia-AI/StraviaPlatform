@@ -7,6 +7,7 @@ import json
 import os
 import re
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -148,6 +149,34 @@ def upload_artifact(
             return int(response.status), _decode_body(response.read())
     except HTTPError as error:
         return int(error.code), _decode_body(error.read())
+
+
+def websocket_read_exact(connection: socket.socket, size: int) -> bytes:
+    """Read exactly size bytes from a WebSocket or fail on premature closure."""
+    result = bytearray()
+    while len(result) < size:
+        chunk = connection.recv(size - len(result))
+        assert chunk, "WebSocket closed before response completed"
+        result.extend(chunk)
+    return bytes(result)
+
+
+def responses_websocket_completed(connection: socket.socket) -> dict[str, Any]:
+    """Return the completed Responses event, asserting no error event."""
+    while True:
+        opcode, size = websocket_read_exact(connection, 2)
+        assert not size & 0x80
+        size &= 0x7F
+        if size == 126:
+            size = struct.unpack("!H", websocket_read_exact(connection, 2))[0]
+        elif size == 127:
+            size = struct.unpack("!Q", websocket_read_exact(connection, 8))[0]
+        payload = websocket_read_exact(connection, size)
+        assert opcode & 0xF == 1, payload
+        event = json.loads(payload)
+        assert event["type"] not in ("error", "response.failed"), event
+        if event["type"] == "response.completed":
+            return event
 
 
 def responses_stream_result(body: bytes | str) -> dict[str, Any]:

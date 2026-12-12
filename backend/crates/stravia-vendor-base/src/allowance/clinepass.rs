@@ -16,6 +16,7 @@
 //! error detail that the generic `Err(())` parser contract cannot represent.
 
 use serde_json::Value;
+use stravia_vendor_common::allowance::condition;
 use stravia_vendor_common::common;
 use stravia_vendor_common::plan::display_name;
 use stravia_vendor_sdk::net::Request;
@@ -159,7 +160,7 @@ fn parse_limits(value: &Value) -> Result<AllowanceResponse, PluginError> {
             .map(parsers::decimal);
         item.window_seconds = window_seconds(kind);
         item.resets_at_unix_ms = limit.get("resetsAt").and_then(parsers::timestamp_millis);
-        item.condition = parsers::condition(&item);
+        item.condition = condition(&item);
         allowances.push(item);
     }
     Ok(parsers::response(allowances, None))

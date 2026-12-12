@@ -30,7 +30,7 @@ use tokio::sync::mpsc;
 
 use crate::Gateway;
 use crate::db::models::{RouteConfig, RoutePurpose};
-use crate::error::{AccessDenial, AuthFailure, GatewayError};
+use crate::error::{GatewayError, project_media_gateway_error};
 use crate::interaction_observation::{
     AdmissionFacts, ConfirmedUsage, FailureDiagnostic, IngressStart, RejectedOutcome, RunEvent,
     RunObserver, RunOutcome, RunStart,
@@ -258,39 +258,13 @@ impl AudioSpeechError {
     }
 
     pub fn from_gateway_error(error: GatewayError) -> Self {
-        match error {
-            GatewayError::Unauthorized { reason } => match reason {
-                AuthFailure::Missing => Self::unauthorized("missing_api_key", "Missing API key"),
-                AuthFailure::Invalid => Self::unauthorized("invalid_api_key", "Invalid API key"),
-                AuthFailure::Expired => Self::unauthorized("expired_api_key", "API key expired"),
-                AuthFailure::ProjectExpired => {
-                    Self::unauthorized("expired_project", "Project expired")
-                }
-            },
-            GatewayError::Forbidden { reason } => match reason {
-                AccessDenial::ModelNotAllowed => Self::forbidden(
-                    "model_not_allowed",
-                    "API key is not authorized for the requested model",
-                ),
-                AccessDenial::ProjectDisabled => {
-                    Self::forbidden("project_disabled", "Project disabled")
-                }
-                AccessDenial::IpDenied => Self::forbidden("ip_denied", "Client IP is not allowed"),
-                AccessDenial::Custom(msg) => Self::forbidden("access_denied", msg),
-            },
-            GatewayError::ApiKeySpendLimitReached => {
-                Self::rate_limited("api_key_spend_limit_reached", "API key spend limit reached")
-            }
-            GatewayError::ProjectSpendLimitReached => {
-                Self::rate_limited("project_spend_limit_reached", "Project spend limit reached")
-            }
-            GatewayError::PrincipalRpmExceeded { .. } => {
-                Self::rate_limited("rate_limit_exceeded", "API key RPM limit exceeded")
-            }
-            GatewayError::ProjectRpmExceeded { .. } => {
-                Self::rate_limited("project_rate_limit_exceeded", "Project RPM limit exceeded")
-            }
-            other => Self::internal(other.to_string()),
+        let projection = project_media_gateway_error(error);
+        Self {
+            status_code: projection.status_code,
+            error_type: projection.error_type,
+            code: projection.code,
+            param: None,
+            message: projection.message,
         }
     }
 

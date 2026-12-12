@@ -465,11 +465,235 @@ impl From<anyhow::Error> for GatewayError {
     }
 }
 
+pub(crate) struct MediaErrorProjection {
+    pub(crate) status_code: u16,
+    pub(crate) error_type: &'static str,
+    pub(crate) code: &'static str,
+    pub(crate) message: String,
+}
+
+// Image generation and speech keep their existing OpenAI-style error fields;
+// the general GatewayError renderer has different codes and fallback statuses.
+pub(crate) fn project_media_gateway_error(error: GatewayError) -> MediaErrorProjection {
+    let (status_code, error_type, code, message) = match error {
+        GatewayError::Unauthorized { reason } => {
+            let (code, message) = match reason {
+                AuthFailure::Missing => ("missing_api_key", "Missing API key"),
+                AuthFailure::Invalid => ("invalid_api_key", "Invalid API key"),
+                AuthFailure::Expired => ("expired_api_key", "API key expired"),
+                AuthFailure::ProjectExpired => ("expired_project", "Project expired"),
+            };
+            (401, "authentication_error", code, message.to_owned())
+        }
+        GatewayError::Forbidden { reason } => {
+            let (code, message) = match reason {
+                AccessDenial::ModelNotAllowed => (
+                    "model_not_allowed",
+                    "API key is not authorized for the requested model".to_owned(),
+                ),
+                AccessDenial::ProjectDisabled => ("project_disabled", "Project disabled".to_owned()),
+                AccessDenial::IpDenied => ("ip_denied", "Client IP is not allowed".to_owned()),
+                AccessDenial::Custom(message) => ("access_denied", message),
+            };
+            (403, "permission_error", code, message)
+        }
+        GatewayError::ApiKeySpendLimitReached => (
+            429,
+            "rate_limit_error",
+            "api_key_spend_limit_reached",
+            "API key spend limit reached".to_owned(),
+        ),
+        GatewayError::ProjectSpendLimitReached => (
+            429,
+            "rate_limit_error",
+            "project_spend_limit_reached",
+            "Project spend limit reached".to_owned(),
+        ),
+        GatewayError::PrincipalRpmExceeded { .. } => (
+            429,
+            "rate_limit_error",
+            "rate_limit_exceeded",
+            "API key RPM limit exceeded".to_owned(),
+        ),
+        GatewayError::ProjectRpmExceeded { .. } => (
+            429,
+            "rate_limit_error",
+            "project_rate_limit_exceeded",
+            "Project RPM limit exceeded".to_owned(),
+        ),
+        other => (500, "server_error", "internal_error", other.to_string()),
+    };
+    MediaErrorProjection {
+        status_code,
+        error_type,
+        code,
+        message,
+    }
+}
+
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn media_gateway_error_projections_preserve_public_fields() {
+        type Case = (
+            fn() -> GatewayError,
+            u16,
+            &'static str,
+            &'static str,
+            &'static str,
+        );
+        let cases: &[Case] = &[
+            (
+                || GatewayError::Unauthorized {
+                    reason: AuthFailure::Missing,
+                },
+                401,
+                "authentication_error",
+                "missing_api_key",
+                "Missing API key",
+            ),
+            (
+                || GatewayError::Unauthorized {
+                    reason: AuthFailure::Invalid,
+                },
+                401,
+                "authentication_error",
+                "invalid_api_key",
+                "Invalid API key",
+            ),
+            (
+                || GatewayError::Unauthorized {
+                    reason: AuthFailure::Expired,
+                },
+                401,
+                "authentication_error",
+                "expired_api_key",
+                "API key expired",
+            ),
+            (
+                || GatewayError::Unauthorized {
+                    reason: AuthFailure::ProjectExpired,
+                },
+                401,
+                "authentication_error",
+                "expired_project",
+                "Project expired",
+            ),
+            (
+                || GatewayError::Forbidden {
+                    reason: AccessDenial::ModelNotAllowed,
+                },
+                403,
+                "permission_error",
+                "model_not_allowed",
+                "API key is not authorized for the requested model",
+            ),
+            (
+                || GatewayError::Forbidden {
+                    reason: AccessDenial::ProjectDisabled,
+                },
+                403,
+                "permission_error",
+                "project_disabled",
+                "Project disabled",
+            ),
+            (
+                || GatewayError::Forbidden {
+                    reason: AccessDenial::IpDenied,
+                },
+                403,
+                "permission_error",
+                "ip_denied",
+                "Client IP is not allowed",
+            ),
+            (
+                || GatewayError::Forbidden {
+                    reason: AccessDenial::Custom("custom 媒体\n拒绝".to_owned()),
+                },
+                403,
+                "permission_error",
+                "access_denied",
+                "custom 媒体\n拒绝",
+            ),
+            (
+                || GatewayError::ApiKeySpendLimitReached,
+                429,
+                "rate_limit_error",
+                "api_key_spend_limit_reached",
+                "API key spend limit reached",
+            ),
+            (
+                || GatewayError::ProjectSpendLimitReached,
+                429,
+                "rate_limit_error",
+                "project_spend_limit_reached",
+                "Project spend limit reached",
+            ),
+            (
+                || GatewayError::PrincipalRpmExceeded {
+                    retry_after_secs: 7,
+                },
+                429,
+                "rate_limit_error",
+                "rate_limit_exceeded",
+                "API key RPM limit exceeded",
+            ),
+            (
+                || GatewayError::ProjectRpmExceeded {
+                    retry_after_secs: 11,
+                },
+                429,
+                "rate_limit_error",
+                "project_rate_limit_exceeded",
+                "Project RPM limit exceeded",
+            ),
+            (
+                || GatewayError::bad_request("media_invalid", "invalid media"),
+                500,
+                "server_error",
+                "internal_error",
+                "[STRAVIA_BAD_REQUEST] invalid media",
+            ),
+            (
+                || GatewayError::internal(anyhow::anyhow!("media fallback")),
+                500,
+                "server_error",
+                "internal_error",
+                "[STRAVIA_INTERNAL_ERROR] internal error: media fallback",
+            ),
+        ];
+        for &(make_error, status_code, error_type, code, message) in cases {
+            let expected = (status_code, error_type, code, None, message);
+            let image = crate::media_generation::client::ImageGatewayError::from_gateway_error(
+                make_error(),
+            );
+            assert_eq!(
+                (
+                    image.status_code,
+                    image.error_type,
+                    image.code,
+                    image.param.as_deref(),
+                    image.message.as_str()
+                ),
+                expected
+            );
+            let speech = crate::audio_speech::AudioSpeechError::from_gateway_error(make_error());
+            assert_eq!(
+                (
+                    speech.status_code,
+                    speech.error_type,
+                    speech.code,
+                    speech.param.as_deref(),
+                    speech.message.as_str()
+                ),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn bad_request_renders_400() {

@@ -4,10 +4,12 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use stravia_protocol_contract::protocol::ir::{AiErrorKind, Usage};
 use stravia_vendor_common::common;
+#[cfg(test)]
+use stravia_vendor_sdk::DiscoveredModel;
 use stravia_vendor_sdk::{
-    Capability, DiscoverResponse, DiscoveredModel, ErrorKind, GuestHost, MediaArtifact,
-    MediaImageAspectRatio, MediaImageRequest, MediaImageResolution, MediaImageResponse,
-    OriginDeclaration, PluginError, ProviderDescriptor, ProviderSnapshot, read_http_body,
+    Capability, DiscoverResponse, ErrorKind, GuestHost, MediaArtifact, MediaImageAspectRatio,
+    MediaImageRequest, MediaImageResolution, MediaImageResponse, OriginDeclaration, PluginError,
+    ProviderDescriptor, ProviderSnapshot, read_http_body,
 };
 
 const MODELS_LIMIT: usize = 8 * 1024 * 1024;
@@ -307,63 +309,13 @@ fn ensure_existing_image_capabilities(response: &mut DiscoverResponse) {
 
 fn merge_models(response: &mut DiscoverResponse, models: &[ImageModelEntry], restricted: bool) {
     for entry in models {
-        let edit = entry.supports_image_input;
-        if let Some(model) = response.models.iter_mut().find(|m| m.id == entry.id) {
-            crate::add_media_image_capability(model);
-            let modalities = model
-                .metadata
-                .entry("modalities".into())
-                .or_insert_with(|| json!({}));
-            if !modalities.is_object() {
-                *modalities = json!({});
-            }
-            for (key, additions) in [
-                (
-                    "input",
-                    if edit {
-                        vec!["text", "image"]
-                    } else {
-                        vec!["text"]
-                    },
-                ),
-                ("output", vec!["image"]),
-            ] {
-                let field = modalities
-                    .as_object_mut()
-                    .unwrap()
-                    .entry(key)
-                    .or_insert_with(|| json!([]));
-                if !field.is_array() {
-                    *field = json!([]);
-                }
-                let array = field.as_array_mut().unwrap();
-                if key == "input" && !edit {
-                    array.retain(|value| value.as_str() != Some("image"));
-                }
-                for addition in additions {
-                    if !array.iter().any(|v| v.as_str() == Some(addition)) {
-                        array.push(json!(addition));
-                    }
-                }
-            }
-        } else if !restricted && response.next_cursor.is_none() {
-            response.models.push(DiscoveredModel {
-                id: entry.id.clone(),
-                display_name: entry.id.clone(),
-                family: None,
-                selector: Some(entry.id.clone()),
-                capabilities: vec!["media_image".into()],
-                metadata: [(
-                    "modalities".into(),
-                    json!({
-                        "input": if edit { vec!["text", "image"] } else { vec!["text"] },
-                        "output": ["image"]
-                    }),
-                )]
-                .into_iter()
-                .collect(),
-            });
-        }
+        crate::image_models::merge_entry(
+            response,
+            &entry.id,
+            &entry.id,
+            entry.supports_image_input,
+            restricted,
+        );
     }
 }
 

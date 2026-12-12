@@ -7,6 +7,7 @@ mod codec;
 mod connection_check;
 mod deepseek;
 mod generic;
+mod image_models;
 mod metadata;
 mod minimax;
 mod parameters;

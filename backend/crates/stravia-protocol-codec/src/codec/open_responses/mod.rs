@@ -5,7 +5,6 @@ pub mod formatter;
 pub mod parser;
 pub mod stream;
 
-use serde_json::Value;
 use stravia_runtime_contract::protocol::ir::{AiError, AiErrorKind};
 
 pub(super) fn stream_error_kind(error: &AiError) -> AiErrorKind {
@@ -171,35 +170,6 @@ pub(super) fn validate_extension_item(
         anyhow::bail!("{item_type} field 'path' must be an exact Turn Reference");
     }
     Ok(())
-}
-
-fn native_compaction_item(item: &stravia_runtime_contract::protocol::ir::AiItem) -> Option<Value> {
-    use stravia_runtime_contract::protocol::ir::{ContentBlock, MessageContent};
-    let MessageContent::Blocks(blocks) = &item.content else {
-        return None;
-    };
-    let (kind, encrypted_content) = match blocks.as_slice() {
-        [ContentBlock::Compaction { encrypted_content }] => {
-            ("compaction", Some(encrypted_content.clone()))
-        }
-        [ContentBlock::CompactionTrigger {}] => ("compaction_trigger", None),
-        _ => return None,
-    };
-    let mut wire = item
-        .meta
-        .as_ref()
-        .and_then(|meta| meta.get("__open_responses_item"))
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    wire.insert("type".into(), kind.into());
-    if let Some(encrypted_content) = encrypted_content {
-        wire.insert("encrypted_content".into(), encrypted_content.into());
-    }
-    if let Some(id) = item.id_ref() {
-        wire.insert("id".into(), id.into());
-    }
-    Some(Value::Object(wire))
 }
 
 /// OpenAI server-side compaction permits dropping input/output before the latest

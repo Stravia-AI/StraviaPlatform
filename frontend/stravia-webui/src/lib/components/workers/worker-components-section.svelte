@@ -33,7 +33,7 @@ import type {
   WorkerDetailView,
 } from '#lib/types/worker.js'
 import {
-  componentProgressPercent,
+  downloadProgressPercent,
   componentStageLabel,
   formatComponentJobMessage,
   type LiveComponentJobState,
@@ -544,7 +544,7 @@ async function executeUninstall(
 
             <!-- Live SSE `component_job` progress / completion strip -->
             {#if liveJob}
-              {@const pct = componentProgressPercent(liveJob.downloaded_bytes, liveJob.total_bytes)}
+              {@const pct = downloadProgressPercent(liveJob.downloaded_bytes, liveJob.total_bytes)}
               {@const localizedJobMessage = formatComponentJobMessage(liveJob.message, liveJob.status, locale)}
               <div
                 data-slot="component-job-progress"

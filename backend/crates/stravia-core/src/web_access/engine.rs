@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
 
+use stravia_web_access_contract::failed_fetch_result;
+
 use super::policy::{apply_domain_filters, validate_fetch_request, validate_search_request};
 use super::*;
 #[cfg(test)]
@@ -326,23 +328,6 @@ impl WebAccessEngine {
             },
             diagnostics,
         })
-    }
-}
-
-pub(super) fn failed_fetch_result(
-    url: String,
-    code: WebAccessErrorCode,
-    message: Option<String>,
-) -> FetchResult {
-    FetchResult {
-        url,
-        status: FetchStatus::Error,
-        content: None,
-        format: None,
-        title: None,
-        truncated: false,
-        limitations: Vec::new(),
-        error: Some(WebAccessPublicError { code, message }),
     }
 }
 
