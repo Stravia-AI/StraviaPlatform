@@ -105,6 +105,7 @@ impl VisibleModels {
 
 /// 一个 Key 的客户端模型目录视图：可见 Route 范围与透明注入授权。
 pub(crate) struct ModelCatalogAccess {
+    pub(crate) project_id: String,
     visible_models: VisibleModels,
     injections: EffectiveInjections,
 }
@@ -199,6 +200,7 @@ impl<'a> Security<'a> {
         let (auth, key, project) = self.authenticated_key(credential).await?;
         let visible_models = Self::visible_models_for_key(auth, &key, &project).await?;
         Ok(ModelCatalogAccess {
+            project_id: key.project_id,
             visible_models,
             injections: EffectiveInjections {
                 enabled: key.transparent_injection_enabled,

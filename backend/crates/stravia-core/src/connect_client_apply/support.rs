@@ -246,6 +246,7 @@ pub(super) fn yaml_plan(
         String::from_utf8(serialize_yaml(&path, &preview)?).expect("YAML serializer emits UTF-8");
     let path_string = path.display().to_string();
     Ok(ConnectClientApplyPlan {
+        downloads: Vec::new(),
         paths: vec![path_string.clone()],
         preview: format!("# {path_string}\n{preview}"),
         files: vec![PlannedConnectClientFile {
@@ -330,6 +331,7 @@ pub(super) fn json_plan(
         .map_err(|cause| error("serialize_error", cause.to_string(), Some(&path)))?;
     let path_string = path.display().to_string();
     Ok(ConnectClientApplyPlan {
+        downloads: Vec::new(),
         paths: vec![path_string.clone()],
         preview: format!("# {path_string}\n{preview}"),
         files: vec![PlannedConnectClientFile {

@@ -25,6 +25,7 @@
 | Codex 的 HTTP、WebSocket、Responses Lite 和推理档位如何变化？ | [Codex 0.172.0](codex-cli-0-172-alignment.md)对比 0.167.0 源码及隔离采样。 |
 | Devin 的 HTTP/2、Connect 和模型元数据如何解码？ | [3000.15.14 历史记录](devin-cli-alignment.md#历史记录30001514)包含传输样本和字段对照。 |
 | Kiro 的额度与传输证据来自哪种入口？ | 3.4.0 的 [GetUsageLimits](kiro-cli-credits.md)与 [TLS/ALPN](kiro-cli-tls.md)分别记录授权实连和合成样本的边界。 |
+| omp 如何发现模型、选择压缩候选和接管工具？ | [omp 19.5.1 客户端扩展](omp-client.md)记录模型发现、压缩回退、独立搜索与图片交付限制。 |
 | OpenCode 免费目录是否等于模型可用？ | [Zen 模型与限制](opencode-free-models.md)对照公开目录、实际请求、条款及历史第三方观察。 |
 
 ## 跨协议研究与性能

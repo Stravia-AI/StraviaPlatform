@@ -125,6 +125,7 @@ pub(super) fn plan(
         .display()
         .to_string();
     Ok(ConnectClientApplyPlan {
+        downloads: Vec::new(),
         preview: format!("# {path}\n{preview_toml}"),
         files: vec![PlannedConnectClientFile {
             path: path.clone(),
@@ -273,6 +274,7 @@ name = "Other"
                 model("route-two", "Friendly Two"),
             ],
             transparent_image_input_enabled: false,
+            omp: None,
             mappings: None,
         };
 
@@ -416,6 +418,7 @@ name = "Other"
                 api_key: "sk-client".to_owned(),
                 models,
                 transparent_image_input_enabled: false,
+                omp: None,
                 mappings: None,
             };
             let plan = plan_connect_client_apply(&input, &environment, &BTreeMap::new())

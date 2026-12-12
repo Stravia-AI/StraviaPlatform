@@ -111,6 +111,7 @@ pub(super) fn plan(
         .display()
         .to_string();
     Ok(ConnectClientApplyPlan {
+        downloads: Vec::new(),
         preview: format!(
             "# {}\n{}\n# {}\n{}",
             paths[0],

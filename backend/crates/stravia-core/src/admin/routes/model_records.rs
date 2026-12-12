@@ -361,15 +361,14 @@ impl RouteModule<'_> {
         self.project_route_targets(routes, true).await
     }
 
-    /// 只投影客户端模型目录需要的 `context_window` 与 `supports_image_input`。
-    ///
-    /// 原生压缩探测要准备 Vendor 执行，客户端目录轮询不应承担这个开销；
-    /// 因此 `supports_remote_compaction` 在此路径上不是有效投影，调用方不得读取。
+    /// 图片与上下文能力始终投影；仅支持原生压缩的客户端需要额外准备 Vendor 协议探针。
     pub(crate) async fn project_client_capabilities(
         &self,
         routes: &mut [RouteConfig],
+        probe_remote_compaction: bool,
     ) -> anyhow::Result<()> {
-        self.project_route_targets(routes, false).await
+        self.project_route_targets(routes, probe_remote_compaction)
+            .await
     }
 
     async fn project_route_targets(

@@ -13,7 +13,7 @@ import {
   WorkerQuotaExceededError,
 } from '#lib/auth.js'
 import type { ConnectClientApplyPlan } from '#lib/connect-client-apply.js'
-import type { ConnectClientApplyRequest } from '#lib/connect.js'
+import type { ConnectClientApplyRequest, OmpOptions } from '#lib/connect.js'
 import type { Locale } from '#lib/paraglide/runtime.js'
 import type { UpdateChannel, UpdateReleaseNotes, UpdateStatus } from '#lib/product-update.js'
 import type {
@@ -483,6 +483,8 @@ export const admin = {
     },
   },
   connectClients: {
+    /** Discover eligible routes and search availability without invoking paid tools. */
+    ompOptions: (apiKey: string) => request<OmpOptions>('POST', '/connect-clients/omp-options', { apiKey }),
     preview: (input: ConnectClientApplyRequest) =>
       request<ConnectClientApplyPlan>('POST', '/connect-clients/preview', input),
   },

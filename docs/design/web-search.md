@@ -8,6 +8,34 @@ Web Search 执行一次完整搜索并返回带来源的报告；Web Fetch 读�
 Core 通过宿主接口提供外部搜索执行与权限校验，并装配 MCP 和管理入口。
 基础来源及网络执行归 [Web Access Provider](web-access-providers.md)，不用完整搜索接口替代基础抓取。
 
+## 接入客户端直连 API
+
+`POST /v1/web/search` 同步执行一次完整搜索。用 `Authorization: Bearer <Stravia API Key>` 鉴权，发送 `Content-Type: application/json`。不需要 MCP、透明注入或对话模型。使用该 Key 所属项目当前生效的联网搜索开关和后端绑定，不允许客户端自选路由。示例：
+
+```json
+{
+  "query": "这个项目支持哪些操作系统？",
+  "allowed_domains": ["example.org"]
+}
+```
+
+解压后的 JSON 请求体最多 1 MiB。`query` 必填，须为非空白字符串，原文按 UTF-8 计最多 64 KiB。可选 `allowed_domains` 是字符串数组，规范化和去重前最多 20 项，每项须为非空域名；空数组与省略等价。它仅约束搜索来源，不授予额外网络访问权限。不接受其他字段，包括 `question`、`model`、`blocked_domains`、`recency` 和 `max_results`。
+
+成功时 HTTP 200 一次返回完整报告，例如：
+
+```json
+{
+  "answer": "支持 Linux 和 macOS [1]。",
+  "sources": [{"id": 1, "url": "https://example.org/platforms", "title": "支持的平台"}],
+  "limitations": ["未找到 Windows 支持情况的说明。"]
+}
+```
+
+- `sources` 按后端报告顺序列出，整数 `id` 从 1 开始，`title` 可省略。答案中能对应到本次报告来源的引用转为 `[1]` 等编号，普通数字不变。编号不代表相关度排名，平台不核实来源或补造引用。
+- `limitations` 是搜索后端指出的证据或覆盖范围局限，不是额度或执行错误。没有来源或局限说明时，相应字段为 `[]`，不表示证据完整。
+- 输入无效返回 400，认证失败返回 401，权限不足或项目未启用搜索返回 403，Key 或项目限额触发返回 429。上游失败、路由不可用、超时等返回非成功状态及网关 `error` 对象，不返回部分报告。
+- 请求按所选 Key 和项目准入、观测与计费，并提交搜索轮次；直连响应不包含内部资源路径、分页、流式事件或后台任务引用。长搜索可能超过反向代理等待时间，断开不能保证上游停止计费，也不能凭任务引用取回结果。请勿自动重发；同一路由内仍按已有策略重试或切换目标。
+
 ## 搜索输入与报告
 
 `path: "stravia://search"` 开始新搜索；`body.question` 是非空白搜索文本，最多 64 KiB。

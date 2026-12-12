@@ -146,15 +146,16 @@ async fn validate_image_targets(
             "The selected Route has no enabled image-output Target; repair the registered model output",
         ));
     }
-    gateway
-        .validate_vendor_route_capability(route, stravia_vendor_sdk::Capability::MediaImage)
-        .await
-        .map_err(|_| {
-            GenerationError::new(
-                "media_generation_target_incompatible",
-                "Every enabled Target must select an image-capable Provider Model",
-            )
-        })
+    if !gateway
+        .vendor_route_eligible(route, stravia_vendor_sdk::Capability::MediaImage)
+        .await?
+    {
+        return Err(GenerationError::new(
+            "media_generation_target_incompatible",
+            "Every enabled Target must select an image-capable Provider Model",
+        ));
+    }
+    Ok(())
 }
 
 async fn validate_speech_targets(
@@ -313,8 +314,20 @@ pub(crate) async fn eligible_routes(
     gateway: &Gateway,
     kind: MediaGenerationKind,
 ) -> Result<Vec<EligibleGenerationRoute>, GenerationError> {
+    eligible_routes_in_scope(gateway, kind, |_| true).await
+}
+
+/// 图片直连不依赖生成工具的启用状态，先按项目范围过滤，再执行相同的 Target 资格检查。
+pub(crate) async fn eligible_routes_in_scope(
+    gateway: &Gateway,
+    kind: MediaGenerationKind,
+    allows: impl Fn(&str) -> bool,
+) -> Result<Vec<EligibleGenerationRoute>, GenerationError> {
     let mut result = Vec::new();
     for route in gateway.storage.routes().list().await? {
+        if !allows(route.id.as_str()) {
+            continue;
+        }
         match validate_route_targets(gateway, kind, &route).await {
             Ok(()) => result.push(EligibleGenerationRoute {
                 id: route.model_id.into(),

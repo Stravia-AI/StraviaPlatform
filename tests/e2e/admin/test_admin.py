@@ -645,6 +645,13 @@ def test_admin_anon_returns_401(admin_env: dict[str, str]) -> None:
 
 @pytest.mark.e2e
 @pytest.mark.admin
+def test_omp_catalog_requires_a_gateway_key(admin_env: dict[str, str]) -> None:
+    status, _ = http_request("GET", f"{admin_env['admin']}/omp/models", headers=admin_env["auth"])
+    assert status == 401
+
+
+@pytest.mark.e2e
+@pytest.mark.admin
 def test_embedded_webui_is_served(admin_env: dict[str, str]) -> None:
     status, body = http_request("GET", admin_env["admin"])
     assert status == 200
@@ -679,7 +686,7 @@ def test_embedded_static_assets_take_priority_over_webui_fallback(
 @pytest.mark.admin
 @pytest.mark.parametrize(
     "path",
-    ["/api", "/api/unknown", "/api/v1/unknown", "/v1/unknown", "/v1beta/unknown"],
+    ["/api", "/api/unknown", "/api/v1/unknown", "/v1/unknown", "/v1beta/unknown", "/omp", "/omp/unknown"],
 )
 def test_reserved_api_namespaces_never_fall_back_to_webui(
     admin_env: dict[str, str], path: str

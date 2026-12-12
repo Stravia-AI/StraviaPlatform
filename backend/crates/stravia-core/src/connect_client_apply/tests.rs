@@ -37,6 +37,7 @@ pub(super) fn standard_input(tool: ConnectClientId) -> ConnectClientApplyInput {
             model("route-two", "Friendly Two"),
         ],
         transparent_image_input_enabled: false,
+        omp: None,
         mappings: None,
     }
 }
@@ -144,11 +145,7 @@ fn every_non_claude_client_upserts_owned_configuration_without_selecting_a_model
             "models.json",
             br#"{"providers":{"other":{"name":"Other"}},"defaultModel":"other/current"}"#.as_slice(),
         ),
-        (
-            ConnectClientId::Omp,
-            "models.yml",
-            b"providers:\n  other:\n    name: Other\nmodelRoles:\n  default: other/current\n".as_slice(),
-        ),
+
     ];
 
     for (tool, suffix, bytes) in cases {
@@ -302,7 +299,6 @@ fn all_non_claude_clients_target_responses_and_avoid_compatible_protocols() {
         ConnectClientId::Zcode,
         ConnectClientId::DeepseekHarness,
         ConnectClientId::Pi,
-        ConnectClientId::Omp,
     ];
     for tool in non_claude_clients {
         let plan = preview_connect_client_apply(&standard_input(tool))

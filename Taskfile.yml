@@ -224,6 +224,7 @@ tasks:
       - patches/*+*.patch
       - .cargo/config.toml
       - backend/**/*.rs
+      - backend/crates/stravia-core/src/connect_client_apply/*.js
       - backend/**/*.toml
       - backend/**/*.json
       - backend/**/assets/*.pub

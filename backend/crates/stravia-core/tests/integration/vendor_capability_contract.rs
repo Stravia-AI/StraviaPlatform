@@ -807,6 +807,92 @@ async fn call_generate(
 }
 
 #[tokio::test]
+async fn direct_search_disconnect_timeout_and_upstream_failure_are_terminal() -> anyhow::Result<()>
+{
+    let harness = TestHarness::new().await?;
+    install_fixture(&harness.gateway, "capability-pure-search.wasm", false).await?;
+    let upstream = LocalUpstream::start().await?;
+    let provider = create_provider(
+        &harness.gateway,
+        "Direct search",
+        "fixture.capability-search",
+        &upstream.url,
+        "fixture-search",
+    )
+    .await?;
+    let route = create_route(
+        &harness.gateway,
+        "direct-search",
+        vec![(&provider, "research-model", 10)],
+        0,
+        stravia_core::db::models::RoutePurpose::WebSearch,
+    )
+    .await?;
+    configure_external_search(&harness.gateway, &route.model_id).await?;
+    let router = stravia_core::proxy::server::create_router(harness.gateway.clone());
+    let request = || {
+        Request::post("/v1/web/search")
+            .header("authorization", format!("Bearer {}", harness.token))
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"query":"direct search"}"#))
+            .unwrap()
+    };
+    // Drop the gateway HTTP future while the provider is still processing.
+    // A late response cannot turn a disconnected request into a success.
+    let (entered, release, _) = upstream
+        .push_barrier("/search", StatusCode::OK, search_response("Too late"))
+        .await;
+    let call = tokio::spawn(router.clone().oneshot(request()));
+    tokio::time::timeout(Duration::from_secs(10), entered).await??;
+    call.abort();
+    assert!(call.await.unwrap_err().is_cancelled());
+    let _ = release.send(());
+    harness.gateway.admin().observation_flush().await?;
+    let forest = harness
+        .gateway
+        .admin()
+        .observation_forest(Default::default())
+        .await?;
+    let cancelled = forest
+        .roots
+        .iter()
+        .flat_map(|root| &root.interactions)
+        .find(|interaction| interaction.first_route_id == route.id.as_str())
+        .expect("observation for disconnected search");
+    assert!(!cancelled.client_output_delivered);
+    assert_eq!(cancelled.status, "interrupted");
+
+    let (entered, release, _) = upstream
+        .push_barrier("/search", StatusCode::OK, search_response("Expired"))
+        .await;
+    let call = tokio::spawn(router.clone().oneshot(request()));
+    tokio::time::timeout(Duration::from_secs(10), entered).await??;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(301)).await;
+    tokio::time::resume();
+    let response = tokio::time::timeout(Duration::from_secs(5), call).await???;
+    let _ = release.send(());
+    assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+    let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), 4096).await?)?;
+    assert_eq!(body["error"]["type"], "STRAVIA_UPSTREAM_TIMEOUT");
+
+    upstream
+        .push_json(
+            "/search",
+            StatusCode::BAD_GATEWAY,
+            json!({"error":"private"}),
+        )
+        .await;
+    let response = router.oneshot(request()).await?;
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), 4096).await?)?;
+    assert_eq!(body["error"]["type"], "STRAVIA_UPSTREAM_ERROR");
+    assert!(!body.to_string().contains("private"));
+    assert_eq!(upstream.call_count("/search").await, 3);
+    Ok(())
+}
+
+#[tokio::test]
 async fn model_search_targets_enforce_complete_report_contracts() -> anyhow::Result<()> {
     let harness = TestHarness::new().await?;
     install_fixture(&harness.gateway, "capability-pure-search.wasm", false).await?;

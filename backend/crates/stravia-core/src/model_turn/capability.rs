@@ -90,7 +90,27 @@ impl Drop for CapabilityObservation {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("Failed to load the route's provider or model")]
+struct RouteLookupFailed;
+
 impl Gateway {
+    /// 配置不匹配表示不可选；读取存储失败时，不能向接入页返回空候选。
+    pub(crate) async fn vendor_route_eligible(
+        &self,
+        route: &RouteConfig,
+        capability: Capability,
+    ) -> anyhow::Result<bool> {
+        match self
+            .validate_vendor_route_capability(route, capability)
+            .await
+        {
+            Ok(()) => Ok(true),
+            Err(error) if error.is::<RouteLookupFailed>() => Err(error),
+            Err(_) => Ok(false),
+        }
+    }
+
     /// Re-read both the Route and raw model declaration at the send boundary.
     /// Prepared executions and cached selection hints never grant eligibility.
     pub(crate) async fn route_target_output_matches(
@@ -159,7 +179,8 @@ impl Gateway {
                 .storage
                 .provider_models()
                 .find(provider_id.as_str(), model_id.as_str())
-                .await?;
+                .await
+                .map_err(|error| error.context(RouteLookupFailed))?;
             if !model
                 .as_ref()
                 .is_some_and(|model| model.metadata.supports_route_purpose(purpose))
@@ -171,7 +192,8 @@ impl Gateway {
                 .storage
                 .providers()
                 .get(provider_id.as_str())
-                .await?
+                .await
+                .map_err(|error| error.context(RouteLookupFailed))?
                 .ok_or_else(|| anyhow::anyhow!("Target Provider is unavailable"))?;
             anyhow::ensure!(provider.is_enabled, "Target Provider is disabled");
             let vendor_id = provider

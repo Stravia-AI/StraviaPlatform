@@ -64,6 +64,10 @@
 用户本机上可配置为以 Stravia 为模型服务的第三方编程工具（如 Claude Code、Codex CLI、Gemini CLI、OpenCode）。它既不是认证主体（Principal），也不是内置 Agent 定义。
 - **避免混用**：Agent（指第三方工具时）、把桌面端和第三方工具混称为「客户端」。
 
+### 客户端扩展（Connect Client Extension）
+运行在接入客户端内，为它接入 Stravia 模型或工具的程序。客户端扩展提供的工具由客户端发起调用，所用的 Stravia API Key 可以独立于当前对话模型的凭据。
+- **避免混用**：供应商插件（负责从 Stravia 接入上游）、平台工具（由 Stravia 在推理运行中执行）。
+
 ### 客户端全局配置与一键接入（Connect Client Global Config / Connect Client Apply）
 - **客户端全局配置**：接入客户端的用户级配置文件（按各工具官方环境变量与默认目录解析），不含仓库级项目配置。
 - **一键接入（Connect Client Apply）**：Stravia 桌面端向客户端全局配置增量写入（upsert）Stravia provider 配置的操作；默认不覆盖用户的当前/默认模型（Claude Code 环境变量映射除外）。它不是服务端 HTTP 管理接口。
@@ -279,6 +283,10 @@
 - **思考回放（Thinking Replay）**：面向当前目标构造的历史推理回放视图——优先乐观回放受保护载荷，遇上游拒绝后仅剥离非本上游来源并按内存拒绝记忆收敛，不改写原始权威历史。
 - **避免混用**：把客户端投影当成协议转换；把历史标记当成占位文案或会话 Token；宣称跨模型无损思维链。
 
+### 首选压缩模型（Preferred Compaction Model）
+接入客户端压缩较早的对话历史时，在符合当前压缩方式要求的候选中优先使用的模型。它可以参与原生压缩或文本摘要，不改变当前对话模型，也不决定压缩方式和回退策略。
+- **避免混用**：原生压缩边界、默认对话模型、保证每次压缩都使用的固定路由。
+
 ### 生成链、响应链、目标续接与原生压缩（Generation Chain / Target Continuation）
 - **生成链（Generation Chain）**：归属同一 Principal、由已完整交付（`completed` 或 `incomplete`）的生成请求与响应组成的不可变有向无环历史图（失败、取消或断线不入链），支持分支。
 - **自动父节点发现（Automatic Parent Discovery）**：请求未显式指定父节点时，在同 Principal 内按严格规范化历史前缀匹配最长父节点的规则；不凭连接或时间接近猜测。
@@ -322,7 +330,8 @@
 - **避免混用**：把透明注入总开关当成 API Key 的能力权限开关。
 
 ### 联网搜索、网页读取与外部 Web Provider
-- **联网搜索（Web Search）**：将查询转为带来源校验的 **搜索报告（Search Report）** 的能力，提交不可变的 **搜索轮次（Search Turn）**，每个经核验的引用条目为 **搜索来源（Search Source）**（`stravia://turns/<id>/sources/<ordinal>`）。
+- **联网搜索（Web Search）**：针对问题生成**搜索报告（Search Report）**，并提交不可变的**搜索轮次（Search Turn）**。搜索报告包含答案、搜索后端提供的**搜索来源（Search Source）**和**局限说明（Limitations）**。来源可以为空，不代表平台已核实链接或引用。
+- **局限说明（Limitations）**：搜索后端对本次答案的证据或覆盖范围所作的说明。没有说明不代表结果完整；局限不是调用额度、参数限制或请求失败。
 - **搜索后端（Search Backend）**：由具备完整搜索能力的供应商插件路由（**External Route**，用途为 `web_search`）单次执行，不支持续接。
 - **网页读取（Web Fetch）**：外层模型经 `StraviaRead` 读取指定公网 URL 并提取正文（**Fetched Page**）的能力，与联网搜索共用项目有效配置与透明注入开关。平台内置轻量 HTTP 抓取与 Markdown 正文提取（遵守联网搜索独立抓取代理配置）；宿主可通过扩展缝（`WebProviderFactory`）叠加动态渲染与域名级抓取规则。
 - **Web Access 与 Web Provider**：管理员配置的内部联网来源层，由宿主通过扩展缝（`WebProviderFactory`）注入实现；核心默认不内置本地搜索/浏览器适配器，外部搜索路由通过供应商插件使用。

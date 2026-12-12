@@ -79,7 +79,25 @@ export interface ClientModelDefinition {
   contextWindow?: number
 }
 
+/** Public, case-sensitive route identities, scoped by Core to one Key and purpose. */
+export interface OmpOptions {
+  models: Pick<ClientModelDefinition, 'modelId' | 'displayName'>[]
+  imageModels: Pick<ClientModelDefinition, 'modelId' | 'displayName'>[]
+  webSearch: 'available' | 'disabled' | 'unbound'
+}
+
+/** Only explicit choices override omp defaults. Model IDs are never display names. */
+export interface OmpSettings {
+  webSearch: boolean
+  imageModel?: string
+  compactionModel?: string
+}
+
+/** Input shared by the portable preview and native planner; only omp supports a tools-only setup. */
 export type ConnectClientApplyRequest =
+  | { tool: 'omp'; host: string; apiKey: string; models: OmpOptions['models']; omp: OmpSettings }
+  // Desktop extension-only update: preserve the installed configuration for the same host and Key.
+  | { tool: 'omp'; host: string; apiKey: string; models: []; omp?: never }
   | {
       tool: 'claude-code'
       host: string
@@ -88,7 +106,7 @@ export type ConnectClientApplyRequest =
       mappings: ClaudeModelMappings
     }
   | {
-      tool: Exclude<CliToolId, 'claude-code'>
+      tool: Exclude<CliToolId, 'claude-code' | 'omp'>
       host: string
       apiKey: string
       models: readonly ClientModelDefinition[]
@@ -246,9 +264,10 @@ export function projectReadOnlyReason(
   return null
 }
 
+/** Filter inactive credentials and projects. Omit the model constraint for independently bound tools. */
 export function eligibleConnectKeys(
   keys: readonly ApiKey[],
-  models: readonly Route[],
+  models: readonly Route[] | undefined,
   projects?: readonly ProjectRouteScope[],
 ): ApiKey[] {
   const now = Date.now()
@@ -258,9 +277,9 @@ export function eligibleConnectKeys(
     if (projectsById) {
       const project = projectsById.get(key.project_id)
       if (projectReadOnlyReason(project, now)) return false
-      return models.some((model) => model.is_enabled && projectAllowsModel(project, model.id))
+      return !models || models.some((model) => model.is_enabled && projectAllowsModel(project, model.id))
     }
-    return models.some((model) => model.is_enabled && apiKeyAllowsModel(key, model.id))
+    return !models || models.some((model) => model.is_enabled && apiKeyAllowsModel(key, model.id))
   })
 }
 

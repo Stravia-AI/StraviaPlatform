@@ -285,16 +285,19 @@ async fn api_not_found() -> StatusCode {
     StatusCode::NOT_FOUND
 }
 
+// 启动、管理入口和 WebUI 回退必须对网关协议路径作出相同判断。
+fn is_gateway_namespace(path: &str) -> bool {
+    matches!(
+        path.strip_prefix('/').and_then(|p| p.split('/').next()),
+        Some("v1" | "v1beta" | "mcp" | "codex" | "omp")
+    )
+}
+
 #[cfg(all(feature = "embed-webui", not(debug_assertions)))]
 fn is_reserved_api_namespace(path: &str) -> bool {
-    matches!(
-        path,
-        "/api" | "/v1" | "/v1beta" | "/mcp" | "/codex" | "/worker"
-    ) || path.starts_with("/mcp/")
+    is_gateway_namespace(path)
+        || matches!(path, "/api" | "/worker")
         || path.starts_with("/api/")
-        || path.starts_with("/v1/")
-        || path.starts_with("/v1beta/")
-        || path.starts_with("/codex/")
         || path.starts_with("/worker/")
 }
 

@@ -122,13 +122,8 @@ async fn require_entry(
 ) -> Response {
     let path = request.uri().path();
     // These namespaces belong to independent protocol authentication, not management.
-    if matches!(
-        path,
-        "/healthz" | "/readyz" | "/v1" | "/v1beta" | "/mcp" | "/codex" | "/worker"
-    ) || path.starts_with("/v1/")
-        || path.starts_with("/v1beta/")
-        || path.starts_with("/mcp/")
-        || path.starts_with("/codex/")
+    if crate::is_gateway_namespace(path)
+        || matches!(path, "/healthz" | "/readyz" | "/worker")
         || path.starts_with("/worker/")
     {
         return next.run(request).await;

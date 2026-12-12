@@ -214,6 +214,70 @@ const settingValues: Record<string, string> = {
   update_proxy_mode: 'none',
 }
 
+interface DesktopOptions {
+  state: Record<string, unknown>
+  failing?: string[]
+  clipboard?: 'ok' | 'denied'
+}
+
+/** Install the browser-side native boundary before navigating to a Desktop surface. */
+export async function installDesktop(page: Page, options: DesktopOptions): Promise<void> {
+  await page.addInitScript(
+    (init) => {
+      const callbacks = new Map<number, (event: unknown) => void>()
+      const listeners: ((event: unknown) => void)[] = []
+      const calls: string[] = []
+      let nextId = 1
+      const host = window as unknown as Record<string, unknown>
+      host.__desktopCalls = calls
+      host.__desktopState = init.state
+      host.__emitDesktopState = (payload: unknown) => {
+        host.__desktopState = payload
+        for (const listener of listeners) listener({ event: 'desktop-startup-changed', id: 1, payload })
+      }
+      host.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} }
+      host.__TAURI_INTERNALS__ = {
+        metadata: { currentWindow: { label: 'main' }, currentWebview: { windowLabel: 'main', label: 'main' } },
+        transformCallback(callback: (event: unknown) => void) {
+          const id = nextId++
+          callbacks.set(id, callback)
+          return id
+        },
+        unregisterCallback(id: number) {
+          callbacks.delete(id)
+        },
+        async invoke(command: string, args?: { event?: string; handler?: number; input?: unknown }) {
+          await Promise.resolve()
+          calls.push(command)
+          if (command === 'plugin:event|listen') {
+            const handler = callbacks.get(args?.handler ?? -1)
+            if (handler && args?.event === 'desktop-startup-changed') listeners.push(handler)
+            return args?.handler
+          }
+          if (command === 'plugin:event|unlisten') return undefined
+          if (command === 'get_desktop_startup_state') return host.__desktopState
+          if (command === 'get_server_port') return Number(location.port)
+          if (command === 'get_admin_session') return { access_token: 'desktop-session' }
+          if (command === 'plan_connect_client' || command === 'apply_connect_client') {
+            const connect = host.__connectClient as (command: string, input: unknown) => Promise<unknown>
+            return connect(command, args?.input)
+          }
+          if (init.failing.includes(command)) throw new Error('native command failed')
+          return undefined
+        },
+      }
+      if (init.clipboard === 'denied') {
+        Object.defineProperty(navigator, 'clipboard', {
+          configurable: true,
+          value: { writeText: () => Promise.reject(new DOMException('denied', 'NotAllowedError')) },
+        })
+      }
+    },
+    { state: options.state, failing: options.failing ?? [], clipboard: options.clipboard ?? 'ok' },
+  )
+  await page.addInitScript(() => localStorage.setItem('stravia-locale', 'en-US'))
+}
+
 export async function prepareApp(page: Page): Promise<void> {
   let webAccessSettings = {
     search_provider_ids: [] as string[],

@@ -2,6 +2,7 @@ import { createServer } from 'node:net'
 import { createServer as createProvider } from 'node:http'
 import { execFile, execFileSync } from 'node:child_process'
 import type { AddressInfo } from 'node:net'
+import { existsSync } from 'node:fs'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { basename, isAbsolute, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -1406,6 +1407,55 @@ describe('Stravia desktop smoke', () => {
           typeof candidate === 'object' && candidate !== null && 'slug' in candidate && candidate.slug === modelId,
       )
       expect(writtenModel).toBeDefined()
+
+      // Compare the installed bytes with the portable plan, not with an extension source snapshot.
+      const ompHome = join(runRoot, '.omp', 'agent')
+      const extensionPath = join(ompHome, 'extensions', 'stravia.js')
+      const settingsPath = join(ompHome, 'stravia.json')
+      await $('#cli-tool').click()
+      await browser.keys('ArrowDown')
+      await browser.keys('OMP')
+      await browser.keys('Enter')
+      await expect($('#cli-tool')).toHaveText(expect.stringContaining('OMP'))
+      const output = await $('[aria-labelledby="cli-output-title"]')
+      // Verify both resolved destinations inside the native preview before permitting the write.
+      await expect(output).toHaveText(expect.stringContaining(extensionPath))
+      await expect(output).toHaveText(expect.stringContaining(settingsPath))
+      await expect($('pre.route-code-plane')).not.toHaveText(expect.stringContaining(apiKeyValue))
+      await $('button=Write configuration').click()
+      await expect($('[role="alertdialog"]')).toHaveText(expect.stringContaining('executable'))
+      expect(existsSync(extensionPath)).toBe(false)
+      expect(existsSync(settingsPath)).toBe(false)
+      await $('button=Install extension and configuration').click()
+      await browser.waitUntil(() => existsSync(extensionPath) && existsSync(settingsPath), {
+        timeoutMsg: 'omp extension and settings were not installed together',
+      })
+      const host = `http://127.0.0.1:${serverPort}`
+      const options = (await adminRequest(serverPort, '/connect-clients/omp-options', {
+        method: 'POST',
+        body: JSON.stringify({ apiKey: apiKeyValue }),
+      })) as { models: { modelId: string; displayName: string }[] }
+      expect(options.models.map((model) => model.modelId)).toEqual([route.model_id])
+      const portable = (await adminRequest(serverPort, '/connect-clients/preview', {
+        method: 'POST',
+        body: JSON.stringify({
+          tool: 'omp',
+          host,
+          apiKey: apiKeyValue,
+          models: options.models,
+          omp: { webSearch: false },
+        }),
+      })) as { downloads: { path: string; content: string }[] }
+      const installed = await readFile(settingsPath, 'utf8')
+      const extension = await readFile(extensionPath, 'utf8')
+      expect(JSON.parse(installed)).toMatchObject({ host, apiKey: apiKeyValue, webSearch: false })
+      expect(extension).not.toContain(apiKeyValue)
+      expect(portable.downloads).toEqual(
+        expect.arrayContaining([
+          { path: '~/.omp/agent/extensions/stravia.js', content: extension },
+          { path: '~/.omp/agent/stravia.json', content: installed },
+        ]),
+      )
     } catch (error) {
       failures.push(error)
     }

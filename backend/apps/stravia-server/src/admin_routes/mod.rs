@@ -96,6 +96,10 @@ fn create_router_inner(
             "/connect-clients/preview",
             post(preview_connect_client_handler),
         )
+        .route(
+            "/connect-clients/omp-options",
+            post(connect_clients::omp_options_handler),
+        )
         .route("/vendors", get(list_vendor_metadata))
         .route(
             "/media-generation/config",

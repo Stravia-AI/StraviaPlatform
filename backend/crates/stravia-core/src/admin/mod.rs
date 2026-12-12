@@ -15,6 +15,7 @@ use crate::db::models::*;
 
 mod api_keys;
 mod auth_data;
+mod connect_clients;
 mod credential_masking;
 mod credential_protection;
 mod extensions;

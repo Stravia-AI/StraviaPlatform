@@ -132,6 +132,7 @@ mod tests {
                 model("route-opus", "Opus"),
             ],
             transparent_image_input_enabled: false,
+            omp: None,
             mappings: Some(ClaudeModelMappings {
                 default_model: "route-default".to_owned(),
                 haiku_model: "route-haiku".to_owned(),

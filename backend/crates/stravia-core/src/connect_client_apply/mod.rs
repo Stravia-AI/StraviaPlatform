@@ -6,6 +6,7 @@ mod codex;
 mod deepseek_harness;
 mod hermes;
 mod omp;
+mod omp_catalog;
 mod openclaw;
 mod opencode;
 mod pi;
@@ -23,6 +24,7 @@ use serde::{Deserialize, Serialize};
 
 pub use antigravity::antigravity_catalog;
 pub use codex::codex_catalog;
+pub use omp_catalog::omp_catalog;
 use support::{ConfigPaths, error};
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -87,6 +89,16 @@ pub struct ClaudeModelMappings {
     pub opus_model: String,
 }
 
+/// Independent tool and compaction selections. Missing route IDs leave omp's defaults intact.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OmpOptions {
+    pub web_search: bool,
+    pub image_model: Option<String>,
+    pub compaction_model: Option<String>,
+}
+
+/// User selections for a local plan or portable preview. Only omp supports tools without chat.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectClientApplyInput {
@@ -97,6 +109,7 @@ pub struct ConnectClientApplyInput {
     #[serde(default)]
     pub transparent_image_input_enabled: bool,
     pub mappings: Option<ClaudeModelMappings>,
+    pub omp: Option<OmpOptions>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -109,9 +122,20 @@ pub struct PlannedConnectClientFile {
     pub root: String,
 }
 
+/// A complete UTF-8 file with a portable user-relative destination for manual installation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectClientDownload {
+    pub path: String,
+    pub content: String,
+}
+
+/// Preview and portable downloads (which may contain credentials), plus local writes for Desktop.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectClientApplyPlan {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub downloads: Vec<ConnectClientDownload>,
     pub paths: Vec<String>,
     pub preview: String,
     #[serde(skip)]
@@ -126,7 +150,32 @@ pub struct ConnectClientApplyError {
     pub path: Option<String>,
 }
 
-/// Plans incremental writes using the Desktop user's directory environment and existing files.
+/// Resolves all (global directory, file) pairs Desktop must inspect before planning.
+/// Includes migration-only files even when a fresh install would not write them.
+/// Returns a planning error for invalid inputs or unavailable user directories.
+pub fn connect_client_targets(
+    input: &ConnectClientApplyInput,
+    environment: &BTreeMap<String, String>,
+) -> Result<Vec<(PathBuf, PathBuf)>, ConnectClientApplyError> {
+    if matches!(input.tool, ConnectClientId::Omp) {
+        let [root, extension, config, legacy] = omp::targets(&ConfigPaths::Local(environment))?;
+        return Ok(vec![
+            (root.clone(), extension),
+            (root.clone(), config),
+            (root, legacy),
+        ]);
+    }
+    Ok(
+        plan_connect_client_apply(input, environment, &BTreeMap::new())?
+            .files
+            .into_iter()
+            .map(|file| (file.root.into(), file.path.into()))
+            .collect(),
+    )
+}
+
+/// Plans incremental writes from Desktop's environment and a snapshot of all existing targets.
+/// Invalid input, unrecognized managed files or merge conflicts return errors without writes.
 pub fn plan_connect_client_apply(
     input: &ConnectClientApplyInput,
     environment: &BTreeMap<String, String>,
@@ -163,7 +212,7 @@ fn plan_client_config(
     } else {
         input
     };
-    if input.models.is_empty() {
+    if input.models.is_empty() && !matches!(input.tool, ConnectClientId::Omp) {
         return Err(error(
             "invalid_input",
             "At least one authorized model is required",

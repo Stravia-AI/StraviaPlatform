@@ -63,6 +63,14 @@ try {
 process.env.STRAVIA_DESKTOP_E2E_RUN_ROOT = runRoot
 process.env.STRAVIA_DESKTOP_E2E_OWNS_RUN_ROOT = ownsRunRoot ? '1' : '0'
 process.env.CODEX_HOME = codexHome
+// omp resolves the user directory directly; never let Connect Apply reach the operator’s profile.
+if (process.platform === 'win32') process.env.USERPROFILE = runRoot
+else {
+  if (process.platform === 'linux' && process.env.DISPLAY && process.env.HOME && !process.env.XAUTHORITY) {
+    process.env.XAUTHORITY = join(process.env.HOME, '.Xauthority')
+  }
+  process.env.HOME = runRoot
+}
 // 原生夹具的 manifest 属于此来源；不继承生产源，否则 Core 会按来源校验禁用下载。
 process.env.STRAVIA_UPDATER_URL = 'https://updates.example.com'
 // The Desktop process starts before the smoke test's local signed-release server.

@@ -75,6 +75,7 @@ pub(super) fn plan(
         .display()
         .to_string();
     Ok(ConnectClientApplyPlan {
+        downloads: Vec::new(),
         preview: format!(
             "# {}\nSTRAVIA_API_KEY={}\n\n# {}\n{}",
             paths[0],

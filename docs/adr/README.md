@@ -86,6 +86,7 @@
 - [ADR-0099](0099-centralized-mcp-management-and-http-bridge.md)：集中管理 MCP 服务、多作用域入口与 HTTP 转 MCP 桥接。
 - [ADR-0105](0105-audio-gateway-stt-bridge-and-managed-engine-runners.md)：接入音频网关、`StraviaGenerate(speech)`、`audio-understanding` STT 桥接与受管引擎子进程隔离。
 - [ADR-0107](0107-commercial-stravia-browser-tool-and-ssrf-bridge.md)：商业版经中性扩展缝暴露单一复合工具 `StraviaBrowser`，确立四视角反检测观测、单 `SharedWorker` 多会话命名 Profile 与强制安全出站桥 SSRF 隔离。
+- [ADR-0115](0115-direct-web-search-reports.md)：独立 HTTP 搜索入口按项目绑定同步交付带来源的报告，不依赖 MCP。
 
 ## 凭据保护
 

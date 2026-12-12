@@ -1,9 +1,11 @@
 import { admin, isTauri } from '#lib/admin-client.js'
 import type { ConnectClientApplyRequest } from '#lib/connect.js'
 
+/** Planned user-level changes. Downloads are complete files and may contain credentials. */
 export interface ConnectClientApplyPlan {
   paths: string[]
   preview: string
+  downloads?: { path: string; content: string }[]
 }
 
 export interface ConnectClientApplyError {
