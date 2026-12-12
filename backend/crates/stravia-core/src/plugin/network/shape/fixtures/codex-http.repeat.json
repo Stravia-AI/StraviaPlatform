@@ -1,7 +1,6 @@
 {
   "clienthello": {
-    "alpn": [],
-    "certificate_compression": [],
+    "legacy_version": 771,
     "cipher_suites": [
       4866,
       4867,
@@ -34,48 +33,69 @@
       53,
       47
     ],
-    "ec_point_formats": [
-      0
+    "extensions": [
+      65281,
+      0,
+      11,
+      10,
+      35,
+      22,
+      23,
+      13,
+      43,
+      45,
+      51
     ],
     "extension_details": [
       {
+        "type": 65281,
+        "length": 1,
+        "decoded": {
+          "renegotiation_info": true
+        },
         "body": [
           0
         ],
-        "decoded": null,
-        "length": 1,
-        "payload_omitted": null,
-        "type": 65281
+        "payload_omitted": null
       },
       {
-        "body": null,
+        "type": 0,
+        "length": 16,
         "decoded": {
-          "names": [
-            {
-              "type": 0,
-              "length": 9
-            }
+          "server_name_present": true
+        },
+        "body": null,
+        "payload_omitted": "extension payload may contain sensitive or unrecognized data"
+      },
+      {
+        "type": 11,
+        "length": 2,
+        "decoded": {
+          "point_formats": [
+            0
           ]
         },
-        "length": 14,
-        "payload_omitted": "extension payload may contain sensitive or unrecognized data",
-        "type": 0
-      },
-      {
         "body": [
           1,
           0
         ],
-        "decoded": {
-          "formats": [
-            0
-          ]
-        },
-        "length": 2,
-        "payload_omitted": null,
-        "type": 11
+        "payload_omitted": null
       },
       {
+        "type": 10,
+        "length": 18,
+        "decoded": {
+          "groups": [
+            4588,
+            29,
+            23,
+            30,
+            24,
+            25,
+            256,
+            257
+          ]
+        },
         "body": [
           0,
           16,
@@ -96,44 +116,66 @@
           1,
           1
         ],
+        "payload_omitted": null
+      },
+      {
+        "type": 35,
+        "length": 0,
+        "decoded": null,
+        "body": null,
+        "payload_omitted": "extension payload may contain sensitive or unrecognized data"
+      },
+      {
+        "type": 22,
+        "length": 0,
         "decoded": {
-          "groups": [
-            4588,
-            29,
-            23,
-            30,
-            24,
-            25,
-            256,
-            257
+          "encrypt_then_mac": true
+        },
+        "body": [],
+        "payload_omitted": null
+      },
+      {
+        "type": 23,
+        "length": 0,
+        "decoded": {
+          "extended_master_secret": true
+        },
+        "body": [],
+        "payload_omitted": null
+      },
+      {
+        "type": 13,
+        "length": 54,
+        "decoded": {
+          "algorithms": [
+            2309,
+            2310,
+            2308,
+            1027,
+            1283,
+            1539,
+            2055,
+            2056,
+            2074,
+            2075,
+            2076,
+            2057,
+            2058,
+            2059,
+            2052,
+            2053,
+            2054,
+            1025,
+            1281,
+            1537,
+            771,
+            769,
+            770,
+            1026,
+            1282,
+            1538
           ]
         },
-        "length": 18,
-        "payload_omitted": null,
-        "type": 10
-      },
-      {
-        "body": null,
-        "decoded": null,
-        "length": 0,
-        "payload_omitted": "extension payload may contain sensitive or unrecognized data",
-        "type": 35
-      },
-      {
-        "body": [],
-        "decoded": null,
-        "length": 0,
-        "payload_omitted": null,
-        "type": 22
-      },
-      {
-        "body": [],
-        "decoded": null,
-        "length": 0,
-        "payload_omitted": null,
-        "type": 23
-      },
-      {
         "body": [
           0,
           52,
@@ -190,41 +232,17 @@
           6,
           2
         ],
-        "decoded": {
-          "algorithms": [
-            2309,
-            2310,
-            2308,
-            1027,
-            1283,
-            1539,
-            2055,
-            2056,
-            2074,
-            2075,
-            2076,
-            2057,
-            2058,
-            2059,
-            2052,
-            2053,
-            2054,
-            1025,
-            1281,
-            1537,
-            771,
-            769,
-            770,
-            1026,
-            1282,
-            1538
-          ]
-        },
-        "length": 54,
-        "payload_omitted": null,
-        "type": 13
+        "payload_omitted": null
       },
       {
+        "type": 43,
+        "length": 5,
+        "decoded": {
+          "versions": [
+            772,
+            771
+          ]
+        },
         "body": [
           4,
           3,
@@ -232,32 +250,25 @@
           3,
           3
         ],
-        "decoded": {
-          "versions": [
-            772,
-            771
-          ]
-        },
-        "length": 5,
-        "payload_omitted": null,
-        "type": 43
+        "payload_omitted": null
       },
       {
+        "type": 45,
+        "length": 2,
+        "decoded": {
+          "psk_key_exchange_modes": [
+            1
+          ]
+        },
         "body": [
           1,
           1
         ],
-        "decoded": {
-          "modes": [
-            1
-          ]
-        },
-        "length": 2,
-        "payload_omitted": null,
-        "type": 45
+        "payload_omitted": null
       },
       {
-        "body": null,
+        "type": 51,
+        "length": 1258,
         "decoded": {
           "groups": [
             4588,
@@ -274,45 +285,22 @@
             }
           ]
         },
-        "length": 1258,
-        "payload_omitted": "extension payload may contain sensitive or unrecognized data",
-        "type": 51
+        "body": null,
+        "payload_omitted": "extension payload may contain sensitive or unrecognized data"
       }
     ],
-    "extensions": [
-      65281,
-      0,
-      11,
-      10,
-      35,
-      22,
-      23,
-      13,
-      43,
-      45,
-      51
-    ],
-    "ja3": "771,4866-4867-4865-49196-49200-159-52393-52392-52394-49195-49199-158-49188-49192-107-49187-49191-103-49162-49172-57-49161-49171-51-157-156-61-60-53-47,65281-0-11-10-35-22-23-13-43-45-51,4588-29-23-30-24-25-256-257,0",
-    "ja3_hash": "0b85eb0d4981e69064e40753e4f0ac5f",
-    "ja4": "t13d301100_1d37bd780c83_8e6e362c5eac",
-    "key_share_groups": [
+    "supported_groups": [
       4588,
-      29
+      29,
+      23,
+      30,
+      24,
+      25,
+      256,
+      257
     ],
-    "key_shares": [
-      {
-        "group": 4588,
-        "length": 1216
-      },
-      {
-        "group": 29,
-        "length": 32
-      }
-    ],
-    "legacy_version": 771,
-    "padding_length": null,
-    "psk_modes": [
-      1
+    "ec_point_formats": [
+      0
     ],
     "signature_algorithms": [
       2309,
@@ -342,28 +330,52 @@
       1282,
       1538
     ],
-    "signature_algorithms_cert": [],
-    "sni_present": true,
-    "supported_groups": [
-      4588,
-      29,
-      23,
-      30,
-      24,
-      25,
-      256,
-      257
-    ],
     "supported_versions": [
       772,
       771
-    ]
+    ],
+    "key_share_groups": [
+      4588,
+      29
+    ],
+    "key_shares": [
+      {
+        "group": 4588,
+        "length": 1216
+      },
+      {
+        "group": 29,
+        "length": 32
+      }
+    ],
+    "signature_algorithms_cert": [],
+    "certificate_compression": [],
+    "psk_modes": [
+      1
+    ],
+    "padding_length": null,
+    "sni_present": true,
+    "alpn": [],
+    "ja3": "771,4866-4867-4865-49196-49200-159-52393-52392-52394-49195-49199-158-49188-49192-107-49187-49191-103-49162-49172-57-49161-49171-51-157-156-61-60-53-47,65281-0-11-10-35-22-23-13-43-45-51,4588-29-23-30-24-25-256-257,0",
+    "ja3_hash": "0b85eb0d4981e69064e40753e4f0ac5f",
+    "ja4": "t13d301100_1d37bd780c83_8e6e362c5eac"
   },
   "h1": {
+    "method": "POST",
+    "target": "<redacted>",
+    "version": "HTTP/1.1",
     "headers": [
       {
         "name": "version",
-        "value": "0.172.0"
+        "value": "0.177.3"
+      },
+      {
+        "name": "x-codex-exclude-stream-fields",
+        "value": "delta.sequence_number,reasoning.added.encrypted_content"
+      },
+      {
+        "name": "x-codex-exclude",
+        "value": "tools,usage.attribution"
       },
       {
         "name": "x-codex-beta-features",
@@ -383,7 +395,11 @@
       },
       {
         "name": "x-codex-routing-hint",
-        "value": "model=gpt-6-astra"
+        "value": "model=gpt-6.3-astra"
+      },
+      {
+        "name": "x-codex-installation-id",
+        "value": "<redacted>"
       },
       {
         "name": "x-client-request-id",
@@ -423,7 +439,7 @@
       },
       {
         "name": "user-agent",
-        "value": "codex-tui/0.172.0 (NixOS 26.5.0; x86_64) xterm-256color (codex-tui; 0.172.0)"
+        "value": "codex-tui/0.177.3 (NixOS 26.5.0; x86_64) xterm-256color (codex-tui; 0.177.3)"
       },
       {
         "name": "accept-encoding",
@@ -438,25 +454,14 @@
         "value": "<redacted>"
       }
     ],
-    "method": "POST",
-    "target": "<redacted>",
-    "version": "HTTP/1.1",
-    "raw_head": "POST <redacted> HTTP/1.1\r\nversion: 0.172.0\r\nx-codex-beta-features: remote_compaction_v2\r\nx-codex-window-id: <redacted>\r\nx-codex-turn-metadata: <redacted>\r\nx-openai-internal-codex-responses-lite: true\r\nx-codex-routing-hint: model=gpt-6-astra\r\nx-client-request-id: <redacted>\r\nsession-id: <redacted>\r\nthread-id: <redacted>\r\naccept: text/event-stream\r\ncontent-encoding: zstd\r\ncontent-type: application/json\r\nauthorization: <redacted>\r\nchatgpt-account-id: <redacted>\r\noriginator: codex-tui\r\nuser-agent: codex-tui/0.172.0 (NixOS 26.5.0; x86_64) xterm-256color (codex-tui; 0.172.0)\r\naccept-encoding: zstd,gzip\r\nhost: <redacted>\r\ncontent-length: <redacted>\r\n\r\n",
+    "raw_head": "POST <redacted> HTTP/1.1\r\nversion: 0.177.3\r\nx-codex-exclude-stream-fields: delta.sequence_number,reasoning.added.encrypted_content\r\nx-codex-exclude: tools,usage.attribution\r\nx-codex-beta-features: remote_compaction_v2\r\nx-codex-window-id: <redacted>\r\nx-codex-turn-metadata: <redacted>\r\nx-openai-internal-codex-responses-lite: true\r\nx-codex-routing-hint: model=gpt-6.3-astra\r\nx-codex-installation-id: <redacted>\r\nx-client-request-id: <redacted>\r\nsession-id: <redacted>\r\nthread-id: <redacted>\r\naccept: text/event-stream\r\ncontent-encoding: zstd\r\ncontent-type: application/json\r\nauthorization: <redacted>\r\nchatgpt-account-id: <redacted>\r\noriginator: codex-tui\r\nuser-agent: codex-tui/0.177.3 (NixOS 26.5.0; x86_64) xterm-256color (codex-tui; 0.177.3)\r\naccept-encoding: zstd,gzip\r\nhost: <redacted>\r\ncontent-length: <redacted>\r\n\r\n",
     "normalizations": [
       {
-        "header_index": 2,
+        "header_index": 4,
         "reason": "credential, ephemeral endpoint, or per-session value"
       },
       {
-        "header_index": 3,
-        "reason": "credential, ephemeral endpoint, or per-session value"
-      },
-      {
-        "header_index": 6,
-        "reason": "credential, ephemeral endpoint, or per-session value"
-      },
-      {
-        "header_index": 7,
+        "header_index": 5,
         "reason": "credential, ephemeral endpoint, or per-session value"
       },
       {
@@ -464,39 +469,51 @@
         "reason": "credential, ephemeral endpoint, or per-session value"
       },
       {
-        "header_index": 12,
+        "header_index": 9,
         "reason": "credential, ephemeral endpoint, or per-session value"
       },
       {
-        "header_index": 13,
+        "header_index": 10,
         "reason": "credential, ephemeral endpoint, or per-session value"
       },
       {
-        "header_index": 17,
+        "header_index": 11,
         "reason": "credential, ephemeral endpoint, or per-session value"
       },
       {
-        "header_index": 18,
+        "header_index": 15,
+        "reason": "credential, ephemeral endpoint, or per-session value"
+      },
+      {
+        "header_index": 16,
+        "reason": "credential, ephemeral endpoint, or per-session value"
+      },
+      {
+        "header_index": 20,
+        "reason": "credential, ephemeral endpoint, or per-session value"
+      },
+      {
+        "header_index": 21,
         "reason": "credential, ephemeral endpoint, or per-session value"
       }
     ]
   },
   "provenance": {
     "client": "codex",
-    "version": "0.172.0",
+    "version": "0.177.3",
     "mode": "interactive",
     "capture_round": 2,
     "os": "linux",
     "arch": "x86_64",
-    "network_isolation": "Linux user, mount and network namespaces; loopback only; host nscd socket hidden; fresh HOME, CODEX_HOME and XDG; empty working directory",
-    "authentication": "Built-in openai provider with local-only placeholder ChatGPT auth.json, JWT claims and Bearer token; no OPENAI_API_KEY or login; account ID header present",
-    "invocation": "codex -c model=\"gpt-6-astra\" -c cli_auth_credentials_store=\"file\" -c chatgpt_base_url=\"https://localhost:<ephemeral-port>/backend-api\" -c openai_base_url=\"https://localhost:<ephemeral-port>/backend-api/codex\"",
-    "pty": "Normal TUI; type Reply OK, pause, press Enter",
+    "network_isolation": "Linux user, mount and network namespaces; loopback only; chatgpt.com mapped to 127.0.0.1:443 by namespace-local hosts; host HOME hidden by namespace-local /home tmpfs; host nscd socket hidden; fresh HOME, CODEX_HOME and XDG; empty working directory",
+    "authentication": "Built-in openai provider using synthetic auth.json produced by official 0.177.3 browser OAuth login against namespace-local mock authorize/callback/token endpoints with PKCE verification; no real credentials or online account queried; account header redacted",
+    "invocation": "codex --no-alt-screen --model gpt-6.3-astra --sandbox read-only --ask-for-approval never -c log_dir=\"<isolated-directory>/logs\" -c chatgpt_base_url=\"https://chatgpt.com:443/backend-api\" -c openai_base_url=\"https://chatgpt.com:443/backend-api/codex\" \"Reply OK\"",
+    "pty": "Normal TUI with initial Reply OK prompt; terminal capability queries answered by local PTY driver",
     "trust": "Local capture CA bind-mounted over system CA bundle inside mount namespace; SSL_CERT_FILE and CODEX_CA_CERTIFICATE unset; TLS verification enabled",
-    "capture_tool": "same-socket loopback TLS server with MemoryBIO ClientHello parser matching capture_client/hello.rs",
-    "connection_id": 24,
+    "capture_tool": "same-socket loopback TLS server with ClientHello parser matching capture_client/hello.rs",
+    "connection_id": 29,
     "operation": "responses",
-    "model": "gpt-6-astra",
+    "model": "gpt-6.3-astra",
     "prompt_present": true,
     "body_keys": [
       "client_metadata",
@@ -508,13 +525,240 @@
       "reasoning",
       "store",
       "stream",
+      "stream_options",
       "text",
       "tool_choice"
     ],
     "transport": "HTTP",
     "warmup": "WebSocket upgrade rejected locally with HTTP 426; actual Codex fallback HTTP inference captured on subsequent socket",
-    "response": "capture server replies locally and closes after receiving inference; no production API called",
+    "response": "Local mock SSE or WebSocket completed assistant response after each independent user input; no production API called",
     "authorization_scheme": "Bearer",
-    "account_header_present": true
+    "account_header_present": true,
+    "release_asset": "codex-x86_64-unknown-linux-musl.tar.gz",
+    "release_asset_sha256": "bd983f2a0525cef736287e86eccc741b51867252eea891ecc2967ad6c83e191a",
+    "captured": "2026-12-12",
+    "mock_inference_turns": [
+      {
+        "turn": 1,
+        "model": "gpt-6.3-astra",
+        "contains_first_user_prompt": true,
+        "contains_second_user_prompt": false,
+        "body_keys": [
+          "client_metadata",
+          "include",
+          "input",
+          "model",
+          "parallel_tool_calls",
+          "prompt_cache_key",
+          "reasoning",
+          "store",
+          "stream",
+          "stream_options",
+          "text",
+          "tool_choice"
+        ],
+        "stream_options": {
+          "reasoning_summary_delivery": "sequential_cutoff"
+        },
+        "include": [
+          "reasoning.encrypted_content"
+        ],
+        "previous_response_id_present": false,
+        "previous_response_id_matches_mock_warmup": false,
+        "previous_response_id_matches_prior_completion": false,
+        "prompt_cache_key_matches_first": true,
+        "mcp_attribution_present": false,
+        "instructions_present": false,
+        "instruction_prefixes": [
+          {
+            "role": "developer",
+            "prefix": "You are Codex, an agent based on GPT-6. You and the user share a workspace, and your job is to collaborate with them unt"
+          },
+          {
+            "role": "developer",
+            "prefix": "<skills_instructions>\n## Skills\nA skill is a set of local instructions to follow that is stored in a `SKILL.md` file. Be"
+          },
+          {
+            "role": "developer",
+            "prefix": "<multi_agent_role>You are `/root`, the primary agent in a team of agents collaborating to fulfill the user's goals.\n\nAt "
+          },
+          {
+            "role": "developer",
+            "prefix": "<multi_agent_mode>Any earlier instruction enabling proactive multi-agent delegation no longer applies. Do not spawn sub-"
+          }
+        ],
+        "reasoning": {
+          "effort": "low",
+          "summary": "auto",
+          "context": "all_turns"
+        },
+        "input_types": [
+          "additional_tools",
+          "message",
+          "message",
+          "message",
+          "message",
+          "message",
+          "message"
+        ],
+        "client_metadata_keys": [
+          "guardian_credits_requested",
+          "root_turn_id",
+          "session_id",
+          "thread_id",
+          "turn_id",
+          "x-codex-installation-id",
+          "x-codex-turn-metadata",
+          "x-codex-window-id"
+        ],
+        "header_names": [
+          "version",
+          "x-codex-exclude-stream-fields",
+          "x-codex-exclude",
+          "x-codex-beta-features",
+          "x-codex-window-id",
+          "x-codex-turn-metadata",
+          "x-openai-internal-codex-responses-lite",
+          "x-codex-routing-hint",
+          "x-codex-installation-id",
+          "x-client-request-id",
+          "session-id",
+          "thread-id",
+          "accept",
+          "content-encoding",
+          "content-type",
+          "authorization",
+          "chatgpt-account-id",
+          "originator",
+          "user-agent",
+          "accept-encoding",
+          "host",
+          "content-length"
+        ],
+        "connection_id": 29
+      },
+      {
+        "turn": 2,
+        "model": "gpt-6.3-astra",
+        "contains_first_user_prompt": true,
+        "contains_second_user_prompt": true,
+        "body_keys": [
+          "client_metadata",
+          "include",
+          "input",
+          "model",
+          "parallel_tool_calls",
+          "prompt_cache_key",
+          "reasoning",
+          "store",
+          "stream",
+          "stream_options",
+          "text",
+          "tool_choice"
+        ],
+        "stream_options": {
+          "reasoning_summary_delivery": "sequential_cutoff"
+        },
+        "include": [
+          "reasoning.encrypted_content"
+        ],
+        "previous_response_id_present": false,
+        "previous_response_id_matches_mock_warmup": false,
+        "previous_response_id_matches_prior_completion": false,
+        "prompt_cache_key_matches_first": true,
+        "mcp_attribution_present": false,
+        "instructions_present": false,
+        "instruction_prefixes": [
+          {
+            "role": "developer",
+            "prefix": "You are Codex, an agent based on GPT-6. You and the user share a workspace, and your job is to collaborate with them unt"
+          },
+          {
+            "role": "developer",
+            "prefix": "<skills_instructions>\n## Skills\nA skill is a set of local instructions to follow that is stored in a `SKILL.md` file. Be"
+          },
+          {
+            "role": "developer",
+            "prefix": "<multi_agent_role>You are `/root`, the primary agent in a team of agents collaborating to fulfill the user's goals.\n\nAt "
+          },
+          {
+            "role": "developer",
+            "prefix": "<multi_agent_mode>Any earlier instruction enabling proactive multi-agent delegation no longer applies. Do not spawn sub-"
+          }
+        ],
+        "reasoning": {
+          "effort": "low",
+          "summary": "auto",
+          "context": "all_turns"
+        },
+        "input_types": [
+          "additional_tools",
+          "message",
+          "message",
+          "message",
+          "message",
+          "message",
+          "message",
+          "message",
+          "message"
+        ],
+        "client_metadata_keys": [
+          "guardian_credits_requested",
+          "root_turn_id",
+          "session_id",
+          "thread_id",
+          "turn_id",
+          "x-codex-installation-id",
+          "x-codex-turn-metadata",
+          "x-codex-window-id"
+        ],
+        "header_names": [
+          "version",
+          "x-codex-exclude-stream-fields",
+          "x-codex-exclude",
+          "x-codex-beta-features",
+          "x-codex-window-id",
+          "x-codex-turn-metadata",
+          "x-openai-internal-codex-responses-lite",
+          "x-codex-routing-hint",
+          "x-codex-installation-id",
+          "x-client-request-id",
+          "session-id",
+          "thread-id",
+          "accept",
+          "content-encoding",
+          "content-type",
+          "authorization",
+          "chatgpt-account-id",
+          "originator",
+          "user-agent",
+          "accept-encoding",
+          "host",
+          "content-length"
+        ],
+        "connection_id": 35
+      }
+    ],
+    "mock_warmups": [],
+    "mock_auxiliary_requests": [
+      {
+        "model": "gpt-5.6-luna",
+        "body_keys": [
+          "client_metadata",
+          "include",
+          "input",
+          "model",
+          "parallel_tool_calls",
+          "prompt_cache_key",
+          "reasoning",
+          "store",
+          "stream",
+          "text",
+          "tool_choice"
+        ],
+        "connection_id": 32
+      }
+    ],
+    "second_user_input_after_first_completion": true
   }
 }

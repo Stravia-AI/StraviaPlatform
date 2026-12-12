@@ -29,11 +29,8 @@ const VENDOR_ID: &str = "openai-codex";
 const CATALOG_ID: &str = "openai";
 const CHANNEL: &str = "codex";
 const FAST_MODE_OPTION: &str = "fast_mode";
-/// Spoofed Codex CLI version sent on every request. The backend version-gates
-/// model availability for `/models` and `/responses` by exact client version
-/// rather than the catalog's `minimal_client_version`; an older pin silently
-/// hides newer SKUs such as gpt-6.2-sol and gpt-6.2-astra from discovery.
-const CLIENT_VERSION: &str = "0.172.0";
+/// 对齐官方客户端发布版本；目录发现和推理沿用同一个请求身份。
+const CLIENT_VERSION: &str = "0.177.3";
 const MAX_ERROR_BODY: usize = 256 * 1024;
 const MAX_MODELS_BODY: usize = 4 * 1024 * 1024;
 
@@ -469,7 +466,7 @@ fn discover(
     url.push(if url.contains('?') { '&' } else { '?' });
     url.push_str("client_version=");
     url.push_str(CLIENT_VERSION);
-    // Official 0.172.0 `/models` capture: version, auth identity, reqwest
+    // Official `/models` capture: version, auth identity, reqwest
     // default Accept, and Accept-Encoding from http_fields.
     let mut headers = vec![("version".into(), CLIENT_VERSION.into())];
     codex::append_identity_headers(&provider, &mut headers)?;
