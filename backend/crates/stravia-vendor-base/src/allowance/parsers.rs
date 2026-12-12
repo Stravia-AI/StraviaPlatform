@@ -31,7 +31,7 @@ pub(super) fn parse(monitor: Monitor, body: &[u8]) -> Result<AllowanceResponse, 
         Monitor::ZaiCodingPlan => parse_zai(&payload),
         Monitor::ZhipuAiCodingPlan => parse_zhipu(&payload),
         Monitor::MiniMaxCodingPlan | Monitor::MiniMaxCnCodingPlan => {
-            parse_minimax(&payload, true, monitor)
+            parse_minimax(&payload, monitor)
         }
         Monitor::Wafer => parse_wafer(&payload),
         Monitor::OpenCodeGo => parse_opencode_go(&payload),
@@ -40,14 +40,6 @@ pub(super) fn parse(monitor: Monitor, body: &[u8]) -> Result<AllowanceResponse, 
         Monitor::NeuralWatt => parse_neuralwatt(&payload),
     }?;
     require(parsed)
-}
-
-pub(super) fn parse_minimax_fallback(
-    monitor: Monitor,
-    body: &[u8],
-) -> Result<AllowanceResponse, ()> {
-    let payload: Value = serde_json::from_slice(body).map_err(|_| ())?;
-    require(parse_minimax(&payload, false, monitor)?)
 }
 
 fn require(mut response: AllowanceResponse) -> Result<AllowanceResponse, ()> {
@@ -476,11 +468,7 @@ fn parse_zhipu(payload: &Value) -> Result<AllowanceResponse, ()> {
     Ok(parsed)
 }
 
-fn parse_minimax(
-    payload: &Value,
-    token_plan: bool,
-    monitor: Monitor,
-) -> Result<AllowanceResponse, ()> {
+fn parse_minimax(payload: &Value, monitor: Monitor) -> Result<AllowanceResponse, ()> {
     let object = payload.as_object().ok_or(())?;
     if let Some(base) = object.get("base_resp").and_then(Value::as_object)
         && field_number(base, "status_code") != Some(0.0)
@@ -491,59 +479,17 @@ fn parse_minimax(
         .get("model_remains")
         .and_then(Value::as_array)
         .ok_or(())?;
-    let model = pick_minimax_model(models).ok_or(())?;
+    // 官方 M Plan / Token Plan 的账户共享额度池固定为 general。
+    let model = models
+        .iter()
+        .filter_map(Value::as_object)
+        .find(|model| model.get("model_name").and_then(non_empty) == Some("general"))
+        .ok_or(())?;
+    let now = chrono::Utc::now().timestamp_millis();
     let mut allowances = Vec::new();
-    let remaining_percent = field_number(model, "current_interval_remaining_percent");
-    let (used, remaining, total) = minimax_counts(
-        field_number(model, "current_interval_total_count"),
-        field_number(model, "current_interval_usage_count"),
-        remaining_percent,
-        token_plan,
-    );
-    let reset = field_timestamp(model, "end_time");
-    let mut interval = item("5h", window_label("5h"), "quota_window");
-    amount_fields(&mut interval, used, remaining, total, "units", None);
-    set_percent(
-        &mut interval,
-        remaining_percent
-            .map(|r| 100.0 - r)
-            .or_else(|| percent_from(used, remaining, total)),
-    );
-    interval.window_seconds = minimax_window_seconds(
-        field_timestamp(model, "start_time"),
-        reset,
-        field_number(model, "remains_time"),
-    );
-    interval.resets_at_unix_ms = reset;
-    if interval.used_percent.is_some()
-        || interval.used.is_some()
-        || interval.resets_at_unix_ms.is_some()
-    {
-        allowances.push(interval);
-    }
-    if field_number(model, "current_weekly_status") != Some(3.0) {
-        let remaining_percent = field_number(model, "current_weekly_remaining_percent");
-        let (used, remaining, total) = minimax_counts(
-            field_number(model, "current_weekly_total_count"),
-            field_number(model, "current_weekly_usage_count"),
-            remaining_percent,
-            token_plan,
-        );
-        let percent = remaining_percent
-            .map(|r| 100.0 - r)
-            .or_else(|| percent_from(used, remaining, total));
-        if percent.is_some() || total.is_some() {
-            let reset = field_timestamp(model, "weekly_end_time");
-            let mut weekly = item("weekly", window_label("weekly"), "quota_window");
-            amount_fields(&mut weekly, used, remaining, total, "units", None);
-            set_percent(&mut weekly, percent);
-            weekly.window_seconds = minimax_window_seconds(
-                field_timestamp(model, "weekly_start_time"),
-                reset,
-                field_number(model, "weekly_remains_time"),
-            );
-            weekly.resets_at_unix_ms = reset;
-            allowances.push(weekly);
+    for weekly in [false, true] {
+        if let Some(window) = minimax_window(model, weekly, now)? {
+            allowances.push(window);
         }
     }
     let plan = minimax_plan(object);
@@ -557,26 +503,150 @@ fn parse_minimax(
     Ok(parsed)
 }
 
+fn minimax_window(
+    model: &Map<String, Value>,
+    weekly: bool,
+    now: i64,
+) -> Result<Option<AllowanceItem>, ()> {
+    let (key, fields, seconds) = if weekly {
+        (
+            "weekly",
+            [
+                "current_weekly_status",
+                "current_weekly_used_percent",
+                "current_weekly_total_percent",
+                "current_weekly_remaining_percent",
+                "current_weekly_total_count",
+                "current_weekly_usage_count",
+                "weekly_end_time",
+                "weekly_remains_time",
+            ],
+            604800,
+        )
+    } else {
+        (
+            "5h",
+            [
+                "current_interval_status",
+                "current_interval_used_percent",
+                "current_interval_total_percent",
+                "current_interval_remaining_percent",
+                "current_interval_total_count",
+                "current_interval_usage_count",
+                "end_time",
+                "remains_time",
+            ],
+            18000,
+        )
+    };
+    let [
+        status_key,
+        used_key,
+        total_key,
+        remaining_key,
+        total_count_key,
+        usage_count_key,
+        end_key,
+        remains_key,
+    ] = fields;
+    let status = field_number(model, status_key);
+    if status == Some(3.0) {
+        return Ok(None);
+    }
+    let percent = if status == Some(2.0) {
+        Some(100.0)
+    } else if let Some(used) = minimax_percent(model, used_key)? {
+        let total = minimax_percent(model, total_key)?.unwrap_or(100.0);
+        if total <= 0.0 {
+            return Err(());
+        }
+        let percent = used / total * 100.0;
+        if !percent.is_finite() {
+            return Err(());
+        }
+        Some(percent)
+    } else {
+        let remaining = minimax_percent(model, remaining_key)?;
+        if remaining.is_some_and(|value| value > 100.0) {
+            return Err(());
+        }
+        remaining.map(|value| 100.0 - value)
+    };
+    let (used, remaining, total) = minimax_counts(
+        field_number(model, total_count_key),
+        field_number(model, usage_count_key),
+        percent,
+    );
+    let Some(percent) = percent.or_else(|| percent_from(used, remaining, total)) else {
+        return Ok(None);
+    };
+    let mut window = item(key, window_label(key), "quota_window");
+    amount_fields(&mut window, used, remaining, total, "units", None);
+    set_percent(&mut window, Some(percent));
+    window.window_seconds = Some(seconds);
+    window.resets_at_unix_ms = field_timestamp(model, end_key)
+        .filter(|reset| *reset > 0)
+        .or_else(|| {
+            // remains_time 是重置倒计时，不是窗口长度。
+            let remains = field_number(model, remains_key)?;
+            (remains >= 0.0 && remains < i64::MAX as f64)
+                .then(|| remains.round() as i64)
+                .and_then(|remains| now.checked_add(remains))
+        });
+    Ok(Some(window))
+}
+
+fn minimax_percent(model: &Map<String, Value>, key: &str) -> Result<Option<f64>, ()> {
+    let Some(value) = model.get(key).filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    number(value)
+        .or_else(|| {
+            value
+                .as_str()?
+                .trim()
+                .strip_suffix('%')?
+                .trim()
+                .parse::<f64>()
+                .ok()
+        })
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .map(Some)
+        .ok_or(())
+}
+
 fn minimax_counts(
     total: Option<f64>,
     raw: Option<f64>,
-    remaining_percent: Option<f64>,
-    token_plan: bool,
+    used_percent: Option<f64>,
 ) -> (Option<f64>, Option<f64>, Option<f64>) {
-    // MiniMax 可只上报有效百分比，并把计数字段填为 0；此时不能把占位零值当成耗尽。
-    if total == Some(0.0) && remaining_percent.is_some() {
+    let Some((total, raw)) = total
+        .zip(raw)
+        .filter(|(total, raw)| *total > 0.0 && *raw >= 0.0 && *raw <= *total)
+    else {
         return (None, None, None);
-    }
-    let remaining = if token_plan {
-        raw
-    } else {
-        total.zip(raw).map(|(t, u)| t - u)
     };
-    let used = total.zip(remaining).map(|(t, r)| t - r);
-    (used, remaining, total)
+    // usage_count 的历史响应表示剩余，新响应也可能表示已用；以显式百分比消歧。
+    // 与两种解释都不符时丢弃计数，不能让不可信的零值覆盖百分比并误触额度守护。
+    let mut remaining = raw;
+    if let Some(percent) = used_percent {
+        let as_remaining = (100.0 - raw / total * 100.0 - percent).abs();
+        let as_used = (raw / total * 100.0 - percent).abs();
+        if as_remaining.min(as_used) > 1.0 {
+            return (None, None, None);
+        }
+        if as_used < as_remaining {
+            remaining = total - raw;
+        }
+        // 百分比允许四舍五入误差，但计数不能据此翻转“是否耗尽”的结论。
+        if (percent >= 100.0) != (remaining <= 0.0) {
+            return (None, None, None);
+        }
+    }
+    (Some(total - remaining), Some(remaining), Some(total))
 }
 
-// coding_plan/remains 的响应顶层带订阅名称；按上游字段存在性取第一个非空值。
+// 按上游订阅名称字段存在性取第一个非空值。
 fn minimax_plan(object: &Map<String, Value>) -> Option<String> {
     [
         "current_subscribe_title",
@@ -594,55 +664,6 @@ fn minimax_plan(object: &Map<String, Value>) -> Option<String> {
             .and_then(non_empty)
     })
     .and_then(display_name)
-}
-
-fn pick_minimax_model(models: &[Value]) -> Option<&Map<String, Value>> {
-    let objects = models
-        .iter()
-        .filter_map(Value::as_object)
-        .collect::<Vec<_>>();
-    objects
-        .iter()
-        .copied()
-        .find(|model| {
-            model
-                .get("model_name")
-                .and_then(non_empty)
-                .is_some_and(|n| n.to_ascii_lowercase().starts_with("minimax-m"))
-                && field_number(model, "current_interval_total_count").is_some_and(|v| v > 0.0)
-        })
-        .or_else(|| {
-            objects.iter().copied().find(|model| {
-                model
-                    .get("model_name")
-                    .and_then(non_empty)
-                    .is_some_and(|n| {
-                        matches!(n.to_ascii_lowercase().as_str(), "general" | "chat" | "text")
-                    })
-            })
-        })
-        .or_else(|| {
-            objects
-                .iter()
-                .copied()
-                .find(|model| field_number(model, "current_interval_remaining_percent").is_some())
-        })
-        .or_else(|| objects.first().copied())
-}
-
-fn minimax_window_seconds(
-    start: Option<i64>,
-    reset: Option<i64>,
-    remains: Option<f64>,
-) -> Option<u64> {
-    if let Some((start, reset)) = start.zip(reset)
-        && reset > start
-    {
-        return u64::try_from((reset - start) / 1000).ok();
-    }
-    remains
-        .filter(|v| *v > 0.0 && *v <= u64::MAX as f64 * 1000.0)
-        .map(|v| (v / 1000.0).floor() as u64)
 }
 
 fn parse_wafer(payload: &Value) -> Result<AllowanceResponse, ()> {
@@ -917,7 +938,7 @@ mod tests {
     use serde_json::json;
     use stravia_vendor_sdk::{AllowanceBillingKind, AllowanceBillingPeriod};
 
-    use super::{Monitor, parse, parse_minimax_fallback};
+    use super::{Monitor, parse};
 
     #[test]
     fn copilot_reports_the_github_login_as_the_account() {
@@ -1024,95 +1045,86 @@ mod tests {
     #[test]
     fn minimax_zero_count_placeholders_preserve_percentage_conditions() {
         for monitor in [Monitor::MiniMaxCodingPlan, Monitor::MiniMaxCnCodingPlan] {
-            for token_plan in [true, false] {
-                for (five_hour, weekly, conditions) in [
-                    (99, 90, ["normal", "normal"]),
-                    (19, 10, ["tight", "tight"]),
-                    (0, 90, ["exhausted", "normal"]),
-                    (99, 0, ["normal", "exhausted"]),
-                    (0, 0, ["exhausted", "exhausted"]),
+            for (five_hour, weekly, conditions) in [
+                (99, 90, ["normal", "normal"]),
+                (19, 10, ["tight", "tight"]),
+                (0, 90, ["exhausted", "normal"]),
+                (99, 0, ["normal", "exhausted"]),
+                (0, 0, ["exhausted", "exhausted"]),
+            ] {
+                let body = serde_json::to_vec(&json!({
+                    "base_resp": {"status_code": 0},
+                    "model_remains": [{
+                        "model_name": "general",
+                        "current_interval_total_count": 0,
+                        "current_interval_usage_count": 0,
+                        "current_interval_remaining_percent": five_hour,
+                        "end_time": 1780297200000_i64,
+                        "current_weekly_total_count": 0,
+                        "current_weekly_usage_count": 0,
+                        "current_weekly_remaining_percent": weekly,
+                        "weekly_end_time": 1780884000000_i64
+                    }]
+                }))
+                .unwrap();
+                let response = parse(monitor, &body).unwrap();
+                for (key, remaining, condition, reset) in [
+                    ("5h", five_hour, conditions[0], 1780297200000),
+                    ("weekly", weekly, conditions[1], 1780884000000),
                 ] {
-                    let body = serde_json::to_vec(&json!({
-                        "base_resp": {"status_code": 0},
-                        "model_remains": [{
-                            "model_name": "general",
-                            "current_interval_total_count": 0,
-                            "current_interval_usage_count": 0,
-                            "current_interval_remaining_percent": five_hour,
-                            "end_time": 1780297200000_i64,
-                            "current_weekly_total_count": 0,
-                            "current_weekly_usage_count": 0,
-                            "current_weekly_remaining_percent": weekly,
-                            "weekly_end_time": 1780884000000_i64
-                        }]
-                    }))
-                    .unwrap();
-                    let response = if token_plan {
-                        parse(monitor, &body)
-                    } else {
-                        parse_minimax_fallback(monitor, &body)
-                    }
-                    .unwrap();
-                    for (key, remaining, condition, reset) in [
-                        ("5h", five_hour, conditions[0], 1780297200000),
-                        ("weekly", weekly, conditions[1], 1780884000000),
-                    ] {
-                        let item = response
-                            .allowances
-                            .iter()
-                            .find(|item| item.key == key)
-                            .unwrap();
-                        assert_eq!(item.condition.as_deref(), Some(condition));
-                        assert_eq!(item.used_percent, Some((100 - remaining).to_string()));
-                        assert_eq!(item.resets_at_unix_ms, Some(reset));
-                        assert!(item.used.is_none());
-                        assert!(item.remaining.is_none());
-                        assert!(item.limit.is_none());
-                    }
+                    let item = response
+                        .allowances
+                        .iter()
+                        .find(|item| item.key == key)
+                        .unwrap();
+                    assert_eq!(item.condition.as_deref(), Some(condition));
+                    assert_eq!(item.used_percent, Some((100 - remaining).to_string()));
+                    assert_eq!(item.resets_at_unix_ms, Some(reset));
+                    assert!(item.used.is_none());
+                    assert!(item.remaining.is_none());
+                    assert!(item.limit.is_none());
                 }
             }
         }
     }
 
     #[test]
-    fn minimax_real_counts_preserve_usage_and_exhaustion() {
+    fn minimax_counts_follow_explicit_percent_in_both_usage_count_conventions() {
         for monitor in [Monitor::MiniMaxCodingPlan, Monitor::MiniMaxCnCodingPlan] {
-            for token_plan in [true, false] {
-                for (remaining, reported_percent) in [(99, None), (0, None), (0, Some(99))] {
-                    let used = 100 - remaining;
-                    let raw = if token_plan { remaining } else { used };
+            for remaining in [100, 99, 50, 0] {
+                for raw in [remaining, 100 - remaining] {
                     let body = serde_json::to_vec(&json!({
-                        "base_resp": {"status_code": 0},
                         "model_remains": [{
                             "model_name": "general",
                             "current_interval_total_count": 100,
                             "current_interval_usage_count": raw,
-                            "current_interval_remaining_percent": reported_percent,
+                            "current_interval_remaining_percent": remaining,
                             "current_weekly_total_count": 100,
                             "current_weekly_usage_count": raw,
-                            "current_weekly_remaining_percent": reported_percent
+                            "current_weekly_remaining_percent": remaining
                         }]
                     }))
                     .unwrap();
-                    let response = if token_plan {
-                        parse(monitor, &body)
-                    } else {
-                        parse_minimax_fallback(monitor, &body)
-                    }
-                    .unwrap();
+                    let response = parse(monitor, &body).unwrap();
                     for key in ["5h", "weekly"] {
                         let item = response
                             .allowances
                             .iter()
                             .find(|item| item.key == key)
                             .unwrap();
-                        let condition = if remaining == 0 {
-                            "exhausted"
-                        } else {
-                            "normal"
-                        };
-                        assert_eq!(item.condition.as_deref(), Some(condition));
-                        assert_eq!(item.used.as_ref().unwrap().value, used.to_string());
+                        assert_eq!(
+                            item.condition.as_deref(),
+                            Some(if remaining == 0 {
+                                "exhausted"
+                            } else {
+                                "normal"
+                            })
+                        );
+                        assert_eq!(item.used_percent, Some((100 - remaining).to_string()));
+                        assert_eq!(
+                            item.used.as_ref().unwrap().value,
+                            (100 - remaining).to_string()
+                        );
                         assert_eq!(
                             item.remaining.as_ref().unwrap().value,
                             remaining.to_string()
@@ -1125,30 +1137,151 @@ mod tests {
     }
 
     #[test]
-    fn minimax_zero_counts_without_percent_remain_exhausted() {
-        let body = br#"{
-            "base_resp": {"status_code": 0},
-            "model_remains": [{
-                "model_name": "general",
-                "current_interval_total_count": 0,
-                "current_interval_usage_count": 0,
-                "current_weekly_total_count": 0,
-                "current_weekly_usage_count": 0
-            }]
-        }"#;
-        for monitor in [Monitor::MiniMaxCodingPlan, Monitor::MiniMaxCnCodingPlan] {
-            for response in [parse(monitor, body), parse_minimax_fallback(monitor, body)] {
+    fn minimax_counts_without_percent_are_remaining_and_zero_totals_are_unknown() {
+        for (total, raw, expected) in [
+            (100, 100, Some("normal")),
+            (100, 0, Some("exhausted")),
+            (0, 0, None),
+        ] {
+            let body = serde_json::to_vec(&json!({"model_remains": [{
+                "model_name": "general", "current_interval_total_count": total,
+                "current_interval_usage_count": raw
+            }]}))
+            .unwrap();
+            let response = parse(Monitor::MiniMaxCodingPlan, &body);
+            if let Some(condition) = expected {
                 let response = response.unwrap();
-                for key in ["5h", "weekly"] {
-                    let item = response
-                        .allowances
-                        .iter()
-                        .find(|item| item.key == key)
-                        .unwrap();
-                    assert_eq!(item.condition.as_deref(), Some("exhausted"));
-                    assert_eq!(item.used_percent, None);
-                    assert_eq!(item.remaining.as_ref().unwrap().value, "0");
-                }
+                let item = &response.allowances[0];
+                assert_eq!(item.condition.as_deref(), Some(condition));
+                assert_eq!(item.remaining.as_ref().unwrap().value, raw.to_string());
+            } else {
+                assert!(response.is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn minimax_percent_schema_selects_shared_pool_and_preserves_window_lengths() {
+        for monitor in [Monitor::MiniMaxCodingPlan, Monitor::MiniMaxCnCodingPlan] {
+            let body = br#"{"base_resp":{"status_code":0},"model_remains":[
+                {"model_name":"MiniMax-M4","current_interval_total_count":100,"current_interval_usage_count":0},
+                {"model_name":"general","current_interval_used_percent":"8%",
+                 "current_interval_total_percent":"100%","current_interval_status":1,
+                 "end_time":1796731215319,"remains_time":1553506,
+                 "current_weekly_used_percent":"19%","current_weekly_total_percent":"100%",
+                 "current_weekly_status":1,"weekly_end_time":1797274352477,"weekly_remains_time":544690664}
+            ]}"#;
+            let response = parse(monitor, body).unwrap();
+            for (key, percent, seconds, reset) in [
+                ("5h", "8", 18000, 1796731215319),
+                ("weekly", "19", 604800, 1797274352477),
+            ] {
+                let item = response
+                    .allowances
+                    .iter()
+                    .find(|item| item.key == key)
+                    .unwrap();
+                assert_eq!(item.used_percent.as_deref(), Some(percent));
+                assert_eq!(item.condition.as_deref(), Some("normal"));
+                assert_eq!(item.window_seconds, Some(seconds));
+                assert_eq!(item.resets_at_unix_ms, Some(reset));
+                assert!(item.used.is_none() && item.remaining.is_none() && item.limit.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn minimax_no_limit_windows_are_absent_and_status_two_is_exhausted() {
+        for (interval_status, weekly_status, expected_key) in [(3, 2, "weekly"), (2, 3, "5h")] {
+            let body = serde_json::to_vec(&json!({"model_remains": [{
+                "model_name":"general", "current_interval_status":interval_status,
+                "current_interval_total_count":0,"current_interval_usage_count":0,
+                "current_weekly_status":weekly_status,"current_weekly_total_count":0,"current_weekly_usage_count":0
+            }]})).unwrap();
+            let response = parse(Monitor::MiniMaxCodingPlan, &body).unwrap();
+            assert_eq!(
+                response
+                    .allowances
+                    .iter()
+                    .map(|item| item.key.as_str())
+                    .collect::<Vec<_>>(),
+                [expected_key]
+            );
+            assert_eq!(response.allowances[0].used_percent.as_deref(), Some("100"));
+            assert_eq!(
+                response.allowances[0].condition.as_deref(),
+                Some("exhausted")
+            );
+        }
+    }
+
+    #[test]
+    fn minimax_conflicting_or_invalid_counts_cannot_override_explicit_percent() {
+        for (total, raw, percent, condition) in [
+            (100, 0, 8, "normal"),
+            (100, 100, 8, "normal"),
+            (100, -1, 8, "normal"),
+            (100, 101, 8, "normal"),
+            (0, 0, 8, "normal"),
+            (100, 100, 99, "tight"),
+            (100, 0, 99, "tight"),
+            (100, 1, 100, "exhausted"),
+            (100, 99, 100, "exhausted"),
+        ] {
+            let body = serde_json::to_vec(&json!({"model_remains": [{
+                "model_name":"general", "current_interval_total_count":total,
+                "current_interval_usage_count":raw,"current_interval_used_percent":percent
+            }]}))
+            .unwrap();
+            let response = parse(Monitor::MiniMaxCodingPlan, &body).unwrap();
+            let item = &response.allowances[0];
+            assert_eq!(item.condition.as_deref(), Some(condition));
+            assert_eq!(item.used_percent, Some(percent.to_string()));
+            assert!(item.used.is_none() && item.remaining.is_none() && item.limit.is_none());
+        }
+    }
+
+    #[test]
+    fn minimax_percent_values_normalize_boost_and_reject_invalid_values() {
+        for (used, total, expected) in [
+            (json!("40%"), json!("200%"), Some("20")),
+            (json!(8), json!(100), Some("8")),
+            (json!("8"), json!("100"), Some("8")),
+            (json!("0%"), json!("100%"), Some("0")),
+            (json!("100%"), json!("100%"), Some("100")),
+            (json!("8%"), json!("0%"), None),
+            (json!("-1%"), json!("100%"), None),
+            (json!("NaN%"), json!("100%"), None),
+            (json!("inf%"), json!("100%"), None),
+            (json!("bad"), json!("100%"), None),
+        ] {
+            let body = serde_json::to_vec(&json!({"model_remains": [{
+                "model_name":"general", "current_interval_used_percent":used,"current_interval_total_percent":total
+            }]})).unwrap();
+            let response = parse(Monitor::MiniMaxCodingPlan, &body);
+            if let Some(percent) = expected {
+                assert_eq!(
+                    response.unwrap().allowances[0].used_percent.as_deref(),
+                    Some(percent)
+                );
+            } else {
+                assert!(response.is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn minimax_remaining_millis_are_reset_countdowns_not_window_lengths() {
+        for end in [json!(null), json!(0), json!(-1)] {
+            let model = json!({"current_interval_used_percent":"8%", "end_time":end, "remains_time":1500,
+                "current_weekly_used_percent":"19%", "weekly_end_time":end, "weekly_remains_time":2500});
+            let model = model.as_object().unwrap();
+            for (weekly, seconds, reset) in [(false, 18000, 11500), (true, 604800, 12500)] {
+                let window = super::minimax_window(model, weekly, 10000)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(window.window_seconds, Some(seconds));
+                assert_eq!(window.resets_at_unix_ms, Some(reset));
             }
         }
     }
@@ -1282,7 +1415,7 @@ mod tests {
         let global = parse(Monitor::MiniMaxCodingPlan, body).unwrap().billing;
         assert_eq!(global.expect("M Plan Go price").price.unwrap().amount, "22");
         // 国内站只有人民币价，同一份响应不写美元价格。
-        let cn = parse_minimax_fallback(Monitor::MiniMaxCnCodingPlan, body)
+        let cn = parse(Monitor::MiniMaxCnCodingPlan, body)
             .unwrap()
             .billing
             .expect("paid subscription");

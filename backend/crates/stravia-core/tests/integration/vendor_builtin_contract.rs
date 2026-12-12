@@ -1207,6 +1207,396 @@ async fn base_cline_pass_allowance_reads_usage_limits_and_reports_window_quotas(
     Ok(())
 }
 
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::Mutex as MiniMaxMutex;
+use std::time::Duration;
+
+use stravia_runtime_contract::{CancellationToken, Deadline};
+use stravia_vendor_runtime::{
+    HostFailure, HostHttpResponse, HostServices, HostWebSocket, LoadedPlugin, LogLevel,
+    OperationScope, RuntimeError, RuntimeEvent, VendorRuntime,
+};
+use stravia_vendor_sdk::net::{self, ConnectRequest, Field, Options, Request as HttpRequest};
+use stravia_vendor_sdk::{
+    AllowanceItem, AllowanceResponse, ErrorKind, OperationInput, OperationOutput, ProviderSnapshot,
+};
+
+const MINIMAX_INTERVAL_RESET: i64 = 4_102_444_800_000;
+const MINIMAX_WEEKLY_RESET: i64 = 4_102_963_200_000;
+const MINIMAX_PROFILES: [(&str, &str); 2] = [
+    (
+        "minimax-coding-plan",
+        "https://api.minimax.io/backend/account/token_plan/remains_percent",
+    ),
+    (
+        "minimax-cn-coding-plan",
+        "https://api.minimax.cn/backend/account/token_plan/remains_percent",
+    ),
+];
+
+fn minimax_artifact() -> PathBuf {
+    if let Some(path) = std::env::var_os("STRAVIA_BASE_COMPONENT_PATH") {
+        return path.into();
+    }
+    let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../..")
+        .join("target/vendor-plugins");
+    let manifest: Value = serde_json::from_slice(
+        &std::fs::read(directory.join("manifest.json"))
+            .expect("build the bundled base component with stravia-build-vendors first"),
+    )
+    .expect("vendor plugin manifest JSON");
+    let record = manifest
+        .as_array()
+        .expect("vendor plugin manifest records")
+        .iter()
+        .find(|record| record["vendor_id"] == "base")
+        .expect("base component in vendor plugin manifest");
+    directory.join(record["file"].as_str().expect("base component filename"))
+}
+
+async fn load_minimax_plugin() -> (VendorRuntime, LoadedPlugin) {
+    let cache = std::env::var_os("STRAVIA_TEST_CACHE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/test-runtime-cache")
+        })
+        .join("wasmtime-images");
+    let runtime = VendorRuntime::with_cache(cache).expect("component runtime cache");
+    let plugin = runtime
+        .load(&std::fs::read(minimax_artifact()).expect("base component minimax_artifact"))
+        .await
+        .expect("base component loads");
+    (runtime, plugin)
+}
+
+struct MiniMaxMockResponse {
+    status: u16,
+    body: MiniMaxMutex<Option<Vec<u8>>>,
+}
+
+#[async_trait::async_trait]
+impl HostHttpResponse for MiniMaxMockResponse {
+    async fn status(&self) -> Result<u16, HostFailure> {
+        Ok(self.status)
+    }
+
+    async fn headers(&self) -> Result<Vec<Field>, HostFailure> {
+        Ok(vec![Field {
+            name: "content-type".into(),
+            bytes: b"application/json".to_vec(),
+        }])
+    }
+
+    async fn read_body(&self) -> Result<Option<Vec<u8>>, HostFailure> {
+        Ok(self.body.lock().unwrap().take())
+    }
+}
+
+struct MiniMaxMockUpstream {
+    url: &'static str,
+    responses: MiniMaxMutex<VecDeque<(u16, Value)>>,
+    requests: MiniMaxMutex<Vec<HttpRequest>>,
+}
+
+impl MiniMaxMockUpstream {
+    fn new(url: &'static str, responses: impl IntoIterator<Item = (u16, Value)>) -> Self {
+        Self {
+            url,
+            responses: MiniMaxMutex::new(responses.into_iter().collect()),
+            requests: MiniMaxMutex::new(Vec::new()),
+        }
+    }
+
+    fn assert_requests(&self, count: usize) {
+        let requests = self.requests.lock().unwrap();
+        assert_eq!(
+            requests.len(),
+            count,
+            "one official request per refresh_minimax_allowance"
+        );
+        for request in requests.iter() {
+            assert_eq!(request.method, "GET");
+            assert_eq!(request.url, self.url);
+            assert_eq!(
+                request.headers.get("authorization"),
+                Some(b"Bearer minimax-contract-key".as_slice())
+            );
+            assert!(request.body.is_empty());
+        }
+        assert!(self.responses.lock().unwrap().is_empty());
+    }
+}
+
+#[async_trait::async_trait]
+impl HostServices for MiniMaxMockUpstream {
+    fn http_start(
+        &self,
+        request: HttpRequest,
+        _options: Options,
+    ) -> Result<Arc<dyn HostHttpResponse>, HostFailure> {
+        let expected = request.url == self.url;
+        self.requests.lock().unwrap().push(request);
+        if !expected {
+            return Err(HostFailure::new(
+                ErrorKind::Trapped,
+                "unexpected HTTP endpoint",
+            ));
+        }
+        let (status, body) =
+            self.responses.lock().unwrap().pop_front().ok_or_else(|| {
+                HostFailure::new(ErrorKind::Trapped, "unexpected extra HTTP request")
+            })?;
+        Ok(Arc::new(MiniMaxMockResponse {
+            status,
+            body: MiniMaxMutex::new(Some(serde_json::to_vec(&body).unwrap())),
+        }))
+    }
+
+    fn validate_net_option(&self, key: &str, value: &str) -> Result<(), net::OptionError> {
+        net::validate_host_option(key, value)
+    }
+
+    async fn ws_connect(
+        &self,
+        _request: ConnectRequest,
+        _options: Options,
+    ) -> Result<Arc<dyn HostWebSocket>, HostFailure> {
+        Err(HostFailure::new(ErrorKind::Trapped, "unexpected websocket"))
+    }
+
+    async fn read_private_state(&self) -> Result<Option<Vec<u8>>, HostFailure> {
+        Err(HostFailure::new(
+            ErrorKind::Trapped,
+            "unexpected state read",
+        ))
+    }
+
+    async fn write_private_state(&self, _bytes: Vec<u8>) -> Result<(), HostFailure> {
+        Err(HostFailure::new(
+            ErrorKind::Trapped,
+            "unexpected state write",
+        ))
+    }
+
+    async fn emit_event(&self, _event: RuntimeEvent) -> Result<(), HostFailure> {
+        Err(HostFailure::new(
+            ErrorKind::Trapped,
+            "allowance must not generate",
+        ))
+    }
+
+    fn log(&self, _level: LogLevel, _message: &str) {}
+
+    fn generation_is_current(&self, _generation: u64) -> bool {
+        true
+    }
+}
+
+fn minimax_provider(vendor: &str) -> ProviderSnapshot {
+    ProviderSnapshot {
+        provider_id: vendor.into(),
+        channel: "default".into(),
+        base_url: if vendor == "minimax-cn-coding-plan" {
+            "https://api.minimaxi.com/anthropic".into()
+        } else {
+            "https://api.minimax.io/anthropic".into()
+        },
+        protocol: "anthropic-messages".into(),
+        options: BTreeMap::new(),
+        credentials: BTreeMap::from([("apiKey".into(), json!("minimax-contract-key"))]),
+        model: Some("MiniMax-M4".into()),
+        model_metadata: None,
+        client_headers: Vec::new(),
+        operation_metadata: BTreeMap::new(),
+    }
+}
+
+async fn refresh_minimax_allowance(
+    runtime: &VendorRuntime,
+    plugin: &LoadedPlugin,
+    vendor: &str,
+    services: &Arc<MiniMaxMockUpstream>,
+) -> Result<AllowanceResponse, RuntimeError> {
+    let (operation, input) = OperationInput::Allowance {
+        provider: minimax_provider(vendor),
+        request: Default::default(),
+    }
+    .encode_for_host()
+    .unwrap();
+    let scope = OperationScope::new(
+        services.clone(),
+        CancellationToken::new(),
+        Deadline::from_now(Duration::from_secs(60)),
+        0,
+    );
+    match runtime
+        .execute(plugin, "default", operation, input, scope)
+        .await?
+    {
+        OperationOutput::Allowance(response) => Ok(response),
+        other => panic!("expected allowance output, got {other:?}"),
+    }
+}
+
+fn minimax_general_pool() -> Value {
+    json!({
+        "base_resp": {"status_code": 0, "status_msg": "success"},
+        "model_remains": [{
+            "model_name": "general",
+            "current_interval_used_percent": "8%",
+            "current_interval_total_percent": "100%",
+            "current_interval_status": 1,
+            "end_time": MINIMAX_INTERVAL_RESET,
+            "remains_time": 18_000_000,
+            "current_weekly_used_percent": "19%",
+            "current_weekly_total_percent": "100%",
+            "current_weekly_status": 1,
+            "weekly_end_time": MINIMAX_WEEKLY_RESET,
+            "weekly_remains_time": 604_800_000
+        }]
+    })
+}
+
+fn assert_minimax_window(item: &AllowanceItem, key: &str, percent: &str, condition: &str) {
+    assert_eq!(item.key, key);
+    assert_eq!(item.kind, "quota_window");
+    assert_eq!(item.used_percent.as_deref(), Some(percent));
+    assert_eq!(item.condition.as_deref(), Some(condition));
+    assert_eq!(
+        item.window_seconds,
+        Some(if key == "5h" { 18_000 } else { 604_800 })
+    );
+    assert_eq!(
+        item.resets_at_unix_ms,
+        Some(if key == "5h" {
+            MINIMAX_INTERVAL_RESET
+        } else {
+            MINIMAX_WEEKLY_RESET
+        })
+    );
+    assert!(
+        item.used.is_none(),
+        "percentages do not establish used counts"
+    );
+    assert!(
+        item.remaining.is_none(),
+        "percentages do not establish remaining counts"
+    );
+    assert!(
+        item.limit.is_none(),
+        "percentages do not establish count limits"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn minimax_profiles_read_official_token_plan_percentages_and_resets() {
+    let (runtime, plugin) = load_minimax_plugin().await;
+    for (vendor, url) in MINIMAX_PROFILES {
+        let services = Arc::new(MiniMaxMockUpstream::new(
+            url,
+            [(200, minimax_general_pool())],
+        ));
+        let result = refresh_minimax_allowance(&runtime, &plugin, vendor, &services)
+            .await
+            .unwrap();
+        let [five_hour, weekly] = result.allowances.as_slice() else {
+            panic!("general pool must expose exactly its two account windows")
+        };
+        assert_minimax_window(five_hour, "5h", "8", "normal");
+        assert_minimax_window(weekly, "weekly", "19", "normal");
+        assert!(
+            result.models.is_empty(),
+            "general is an account pool, not a model"
+        );
+        services.assert_requests(1);
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn minimax_unlimited_five_hour_window_reports_only_weekly_allowance() {
+    let (runtime, plugin) = load_minimax_plugin().await;
+    for (vendor, url) in MINIMAX_PROFILES {
+        let mut body = minimax_general_pool();
+        let general = &mut body["model_remains"][0];
+        general["current_interval_status"] = json!(3);
+        // A disabled limit can retain exhausted-looking values; none is quota evidence.
+        general["current_interval_used_percent"] = json!("100%");
+        general["current_interval_total_count"] = json!(100);
+        general["current_interval_usage_count"] = json!(0);
+        let services = Arc::new(MiniMaxMockUpstream::new(url, [(200, body)]));
+        let result = refresh_minimax_allowance(&runtime, &plugin, vendor, &services)
+            .await
+            .unwrap();
+        let [weekly] = result.allowances.as_slice() else {
+            panic!("status 3 must omit the five-hour limit, not fabricate exhaustion")
+        };
+        assert_minimax_window(weekly, "weekly", "19", "normal");
+        services.assert_requests(1);
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn minimax_exhaustion_tightness_and_recovery_are_visible_on_refresh() {
+    let (runtime, plugin) = load_minimax_plugin().await;
+    for (vendor, url) in MINIMAX_PROFILES {
+        let mut exhausted = minimax_general_pool();
+        exhausted["model_remains"][0]["current_interval_status"] = json!(2);
+        exhausted["model_remains"][0]["current_weekly_status"] = json!(2);
+        let mut tight = minimax_general_pool();
+        tight["model_remains"][0]["current_interval_used_percent"] = json!("99%");
+        tight["model_remains"][0]["current_weekly_used_percent"] = json!("99%");
+        // A one-point count mismatch must not turn a tight quota into exhaustion.
+        tight["model_remains"][0]["current_interval_total_count"] = json!(100);
+        tight["model_remains"][0]["current_interval_usage_count"] = json!(100);
+        tight["model_remains"][0]["current_weekly_total_count"] = json!(100);
+        tight["model_remains"][0]["current_weekly_usage_count"] = json!(100);
+        let mut recovered = minimax_general_pool();
+        // Inconsistent counts must not override fresh explicit percentages.
+        recovered["model_remains"][0]["current_interval_total_count"] = json!(100);
+        recovered["model_remains"][0]["current_interval_usage_count"] = json!(0);
+        recovered["model_remains"][0]["current_weekly_total_count"] = json!(100);
+        recovered["model_remains"][0]["current_weekly_usage_count"] = json!(0);
+        let services = Arc::new(MiniMaxMockUpstream::new(
+            url,
+            [(200, exhausted), (200, tight), (200, recovered)],
+        ));
+        for (five_hour_percent, weekly_percent, condition) in [
+            ("100", "100", "exhausted"),
+            ("99", "99", "tight"),
+            ("8", "19", "normal"),
+        ] {
+            let result = refresh_minimax_allowance(&runtime, &plugin, vendor, &services)
+                .await
+                .unwrap();
+            let [five_hour, weekly] = result.allowances.as_slice() else {
+                panic!("both quota windows must remain observable across refreshes")
+            };
+            assert_minimax_window(five_hour, "5h", five_hour_percent, condition);
+            assert_minimax_window(weekly, "weekly", weekly_percent, condition);
+        }
+        services.assert_requests(3);
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn minimax_rejected_official_endpoint_does_not_request_legacy_fallback() {
+    let (runtime, plugin) = load_minimax_plugin().await;
+    for (vendor, url) in MINIMAX_PROFILES {
+        let services = Arc::new(MiniMaxMockUpstream::new(
+            url,
+            [(404, json!({"error": "not found"}))],
+        ));
+        assert!(
+            refresh_minimax_allowance(&runtime, &plugin, vendor, &services)
+                .await
+                .is_err()
+        );
+        services.assert_requests(1);
+    }
+}
+
 #[tokio::test]
 async fn custom_profile_standard_protocols_preserve_tools_thinking_usage_and_terminal_state()
 -> anyhow::Result<()> {

@@ -34,30 +34,13 @@ pub(crate) fn execute(
         )
     })?;
     let credential = credential_for(&provider)?;
-    let requests = requests_for(monitor, credential);
-    let count = requests.len();
-    for (index, request) in requests.into_iter().enumerate() {
-        let response = host.http_start(request, &crate::net_options())?;
-        let status = response.status()?;
-        if !(200..300).contains(&status) {
-            if count > 1 && index == 0 && status == 404 {
-                continue;
-            }
-            return Err(status_error(status));
-        }
-        let body = read_http_body(&response, MAX_RESPONSE_BYTES)?;
-        let parsed = if count > 1 && index > 0 {
-            parsers::parse_minimax_fallback(monitor, &body)
-        } else {
-            parsers::parse(monitor, &body)
-        };
-        match parsed {
-            Ok(parsed) => return Ok(parsed),
-            Err(()) if count > 1 && index == 0 => continue,
-            Err(()) => return Err(invalid_response()),
-        }
+    let response = host.http_start(request_for(monitor, credential), &crate::net_options())?;
+    let status = response.status()?;
+    if !(200..300).contains(&status) {
+        return Err(status_error(status));
     }
-    Err(invalid_response())
+    let body = read_http_body(&response, MAX_RESPONSE_BYTES)?;
+    parsers::parse(monitor, &body).map_err(|()| invalid_response())
 }
 
 fn monitor_for(vendor_id: &str, channel: &str) -> Option<Monitor> {
@@ -92,77 +75,42 @@ fn string_value(value: &Value) -> Option<&str> {
         .filter(|value| !value.is_empty())
 }
 
-fn requests_for(monitor: Monitor, credential: &str) -> Vec<Request> {
-    let (method, urls, body): (&str, &[&str], Vec<u8>) = match monitor {
-        Monitor::GitHubCopilot => (
-            "GET",
-            &["https://api.github.com/copilot_internal/user"],
-            vec![],
-        ),
-        Monitor::KimiCoding => ("GET", &["https://api.kimi.com/coding/v1/usages"], vec![]),
-        Monitor::NanoGpt => (
-            "GET",
-            &["https://nano-gpt.com/api/subscription/v1/usage"],
-            vec![],
-        ),
-        Monitor::ZaiCodingPlan => (
-            "GET",
-            &["https://api.z.ai/api/monitor/usage/quota/limit"],
-            vec![],
-        ),
-        Monitor::ZhipuAiCodingPlan => (
-            "GET",
-            &["https://open.bigmodel.cn/api/monitor/usage/quota/limit"],
-            vec![],
-        ),
-        Monitor::MiniMaxCodingPlan => (
-            "GET",
-            &[
-                "https://api.minimax.io/v1/token_plan/remains",
-                "https://api.minimax.io/v1/api/openplatform/coding_plan/remains",
-            ],
-            vec![],
-        ),
-        Monitor::MiniMaxCnCodingPlan => (
-            "GET",
-            &[
-                "https://api.minimax.cn/v1/token_plan/remains",
-                "https://www.minimaxi.com/v1/api/openplatform/coding_plan/remains",
-            ],
-            vec![],
-        ),
-        Monitor::Wafer => ("GET", &["https://pass.wafer.ai/v1/inference/quota"], vec![]),
-        Monitor::OpenCodeGo => (
-            "GET",
-            &["https://opencode.ai/inference/go/v1/usage"],
-            vec![],
-        ),
-        Monitor::Crof => ("GET", &["https://crof.ai/usage_api/"], vec![]),
-        Monitor::DeepSeek => ("GET", &["https://api.deepseek.com/user/balance"], vec![]),
-        Monitor::NeuralWatt => ("GET", &["https://api.neuralwatt.com/v1/quota"], vec![]),
+fn request_for(monitor: Monitor, credential: &str) -> Request {
+    let url = match monitor {
+        Monitor::GitHubCopilot => "https://api.github.com/copilot_internal/user",
+        Monitor::KimiCoding => "https://api.kimi.com/coding/v1/usages",
+        Monitor::NanoGpt => "https://nano-gpt.com/api/subscription/v1/usage",
+        Monitor::ZaiCodingPlan => "https://api.z.ai/api/monitor/usage/quota/limit",
+        Monitor::ZhipuAiCodingPlan => "https://open.bigmodel.cn/api/monitor/usage/quota/limit",
+        Monitor::MiniMaxCodingPlan => {
+            "https://api.minimax.io/backend/account/token_plan/remains_percent"
+        }
+        Monitor::MiniMaxCnCodingPlan => {
+            "https://api.minimax.cn/backend/account/token_plan/remains_percent"
+        }
+        Monitor::Wafer => "https://pass.wafer.ai/v1/inference/quota",
+        Monitor::OpenCodeGo => "https://opencode.ai/inference/go/v1/usage",
+        Monitor::Crof => "https://crof.ai/usage_api/",
+        Monitor::DeepSeek => "https://api.deepseek.com/user/balance",
+        Monitor::NeuralWatt => "https://api.neuralwatt.com/v1/quota",
     };
-
-    urls.iter()
-        .map(|url| {
-            let mut headers = base_headers(monitor, credential);
-            match monitor {
-                Monitor::GitHubCopilot => {
-                    headers.push(("editor-version".into(), "vscode/1.141.1".into()));
-                    headers.push(("x-github-api-version".into(), "2025-04-01".into()));
-                }
-                Monitor::OpenCodeGo => {
-                    headers.push(("user-agent".into(), crate::OPENCODE_USER_AGENT.into()))
-                }
-                _ => {}
-            }
-            Request {
-                method: method.into(),
-                url: (*url).into(),
-                headers: crate::fields(headers),
-                body: body.clone(),
-            }
-        })
-        .collect()
+    let mut headers = base_headers(monitor, credential);
+    match monitor {
+        Monitor::GitHubCopilot => {
+            headers.push(("editor-version".into(), "vscode/1.141.1".into()));
+            headers.push(("x-github-api-version".into(), "2025-04-01".into()));
+        }
+        Monitor::OpenCodeGo => {
+            headers.push(("user-agent".into(), crate::OPENCODE_USER_AGENT.into()))
+        }
+        _ => {}
+    }
+    Request {
+        method: "GET".into(),
+        url: url.into(),
+        headers: crate::fields(headers),
+        body: Vec::new(),
+    }
 }
 
 fn base_headers(monitor: Monitor, credential: &str) -> Vec<(String, String)> {
@@ -207,27 +155,31 @@ mod tests {
 
     #[test]
     fn opencode_go_allowance_uses_inference_endpoint_and_versioned_user_agent() {
-        let requests = requests_for(Monitor::OpenCodeGo, "oc_sk_test");
-        assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].method, "GET");
-        assert_eq!(requests[0].url, "https://opencode.ai/inference/go/v1/usage");
-        assert!(requests[0].headers.iter().any(|field| {
+        let request = request_for(Monitor::OpenCodeGo, "oc_sk_test");
+        assert_eq!(request.method, "GET");
+        assert_eq!(request.url, "https://opencode.ai/inference/go/v1/usage");
+        assert!(request.headers.iter().any(|field| {
             field.name.eq_ignore_ascii_case("user-agent")
                 && field.bytes == crate::OPENCODE_USER_AGENT.as_bytes()
         }));
     }
 
     #[test]
-    fn minimax_cn_allowance_uses_migrated_minimax_cn_endpoint_with_legacy_fallback() {
-        let requests = requests_for(Monitor::MiniMaxCnCodingPlan, "sk-cp-test");
-        assert_eq!(requests.len(), 2);
-        assert_eq!(
-            requests[0].url,
-            "https://api.minimax.cn/v1/token_plan/remains"
-        );
-        assert_eq!(
-            requests[1].url,
-            "https://www.minimaxi.com/v1/api/openplatform/coding_plan/remains"
-        );
+    fn minimax_allowance_uses_official_percent_endpoints() {
+        for (monitor, host) in [
+            (Monitor::MiniMaxCodingPlan, "api.minimax.io"),
+            (Monitor::MiniMaxCnCodingPlan, "api.minimax.cn"),
+        ] {
+            let request = request_for(monitor, "sk-cp-test");
+            assert_eq!(request.method, "GET");
+            assert_eq!(
+                request.url,
+                format!("https://{host}/backend/account/token_plan/remains_percent")
+            );
+            assert!(request.headers.iter().any(|field| {
+                field.name.eq_ignore_ascii_case("authorization")
+                    && field.bytes == b"Bearer sk-cp-test"
+            }));
+        }
     }
 }

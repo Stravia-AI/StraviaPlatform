@@ -297,7 +297,7 @@ pub(crate) fn descriptor(vendor_id: &str) -> Option<ProviderDescriptor> {
             "MiniMax CN Coding Plan",
             "anthropic-messages",
             "https://api.minimax.cn/anthropic/v1",
-            &["api.minimax.cn", "api.minimaxi.com", "www.minimaxi.com"],
+            &["api.minimax.cn", "api.minimaxi.com"],
         ),
         "wafer.ai" => monitored_vendor(
             "Wafer AI",
