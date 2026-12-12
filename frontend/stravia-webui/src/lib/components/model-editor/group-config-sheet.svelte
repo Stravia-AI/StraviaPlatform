@@ -2,6 +2,7 @@
 import * as m from '#lib/paraglide/messages.js'
 import RotateCcwIcon from '@lucide/svelte/icons/rotate-ccw'
 import TriangleAlertIcon from '@lucide/svelte/icons/triangle-alert'
+import { idNameOption } from '#lib/search-combobox-option.js'
 import { formatList } from '#lib/format.js'
 import { inputValue } from '#lib/utils.js'
 import {
@@ -11,6 +12,7 @@ import {
 } from '#lib/thinking-control.js'
 import type {
   ModelSpecification as ModelSpecificationData,
+  ProviderModelSummary,
   RoutePurpose,
   TargetThinkingControl,
   ThinkingLevel,
@@ -26,6 +28,7 @@ import {
   type TargetGroupConfig,
 } from '../route-targets-form.js'
 import ModelSpecification from '#lib/components/model-specification.svelte'
+import SearchCombobox from '#lib/components/search-combobox.svelte'
 import * as Alert from '#lib/components/ui/alert/index.js'
 import { Badge } from '#lib/components/ui/badge/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
@@ -36,6 +39,12 @@ import * as InputGroup from '#lib/components/ui/input-group/index.js'
 import * as Select from '#lib/components/ui/select/index.js'
 import * as Sheet from '#lib/components/ui/sheet/index.js'
 import { Spinner } from '#lib/components/ui/spinner/index.js'
+
+interface GroupModelChange {
+  model: string
+  inherited: boolean
+  config: TargetGroupConfig
+}
 
 interface Props {
   open: boolean
@@ -51,9 +60,12 @@ interface Props {
   specification?: ModelSpecificationData
   savedRouteId: string
   providerLabel: (target: RouteTargetForm) => string
-  thinkingContextFor: (target: RouteTargetForm) => ThinkingControlContext
+  modelAlternatives: (members: RouteTargetForm[]) => ProviderModelSummary[]
+  onPrepareModel: (member: RouteTargetForm, modelId: string) => Promise<GroupModelChange>
+  onRetryInventory: (member: RouteTargetForm) => void
+  thinkingContextFor: (target: RouteTargetForm, modelId: string) => ThinkingControlContext
   onClose: () => void
-  onApply: (nextConfig: TargetGroupConfig, overwriteCustom: boolean) => void
+  onApply: (nextConfig: TargetGroupConfig, overwriteCustom: boolean, nextModel: string) => void
   onInspectMember: (target: RouteTargetForm) => void
   onRegenerateGroup: (overwriteCustom: boolean) => Promise<ThinkingLevelMapping[] | null>
   onResetGroupRow: (level: ThinkingLevel, overwriteCustom: boolean) => Promise<ThinkingLevelMapping[] | null>
@@ -75,6 +87,9 @@ let {
   specification,
   savedRouteId,
   providerLabel,
+  modelAlternatives,
+  onPrepareModel,
+  onRetryInventory,
   thinkingContextFor,
   onClose,
   onApply,
@@ -86,7 +101,12 @@ let {
 let firstTokenTimeoutSeconds = $state(120)
 let targetRetryBudget = $state(5)
 let targetCooldownSeconds = $state(120)
-let thinkingLevelMap = $state<ThinkingLevelMapping[]>([])
+let originalMap = $state<ThinkingLevelMapping[]>([])
+let replacement = $state<GroupModelChange>()
+let loadingModel = $state(false)
+let modelError = $state('')
+const selectedModel = $derived(replacement?.model ?? model)
+const thinkingLevelMap = $derived(replacement?.config.thinkingLevelMap ?? originalMap)
 let overwriteCustom = $state(false)
 let busyThinkingAction = $state(false)
 let actionError = $state('')
@@ -98,7 +118,10 @@ $effect(() => {
     firstTokenTimeoutSeconds = initialConfig.firstTokenTimeoutSeconds
     targetRetryBudget = initialConfig.targetRetryBudget
     targetCooldownSeconds = initialConfig.targetCooldownSeconds
-    thinkingLevelMap = initialConfig.thinkingLevelMap.map((row) => ({ ...row, control: { ...row.control } }))
+    replacement = undefined
+    loadingModel = false
+    modelError = ''
+    originalMap = initialConfig.thinkingLevelMap.map((row) => ({ ...row, control: { ...row.control } }))
     overwriteCustom = false
     actionError = ''
   }
@@ -110,8 +133,16 @@ const affectedMembers = $derived(overwriteCustom ? members : sharedMembers)
 const compatBasis = $derived(affectedMembers.length > 0 ? affectedMembers : members)
 const membersLoading = $derived(members.some((member) => member.loading))
 
+const inventoryFailure = $derived(
+  affectedMembers.find((member) => !member.loading && !member.inventory.length && member.validationError),
+)
+const alternatives = $derived(membersLoading ? [] : modelAlternatives(affectedMembers))
+const selectedAlternative = $derived(alternatives.find((item) => item.id === selectedModel))
+const invalidSelection = $derived(Boolean(replacement && !selectedAlternative))
+const selectedSpecification = $derived(replacement ? selectedAlternative?.specification : specification)
+const modelOptions = $derived([idNameOption({ id: model, name: modelDisplayName }), ...alternatives.map(idNameOption)])
 const memberContexts = $derived(
-  compatBasis.map((member) => ({ label: providerLabel(member), context: thinkingContextFor(member) })),
+  compatBasis.map((member) => ({ label: providerLabel(member), context: thinkingContextFor(member, selectedModel) })),
 )
 
 const effortSupport = $derived(commonGroupEffortSupport(memberContexts))
@@ -132,7 +163,7 @@ const hasEmptyEffort = $derived(
 )
 
 const canCallServerGroupThinking = $derived.by(() => {
-  if (!savedRouteId) return false
+  if (!savedRouteId || replacement || loadingModel) return false
   const persistedAffected = affectedMembers.filter((member) => member.persisted && Boolean(member.id))
   if (persistedAffected.length === 0) return false
   if (scope.enabled) return true
@@ -143,10 +174,10 @@ const canCallServerGroupThinking = $derived.by(() => {
 const canApply = $derived(
   !busyThinkingAction &&
     !membersLoading &&
+    !loadingModel &&
+    !invalidSelection &&
     affectedMembers.length > 0 &&
-    !firstTokenInvalid &&
-    !retryBudgetInvalid &&
-    !cooldownInvalid &&
+    (replacement?.inherited || (!firstTokenInvalid && !retryBudgetInvalid && !cooldownInvalid)) &&
     (!showThinkingMap || (compatIssues.length === 0 && !hasEmptyEffort)),
 )
 
@@ -182,6 +213,27 @@ function changeThinkingEffort(row: ThinkingLevelMapping, value: string): void {
   actionError = ''
 }
 
+async function selectGroupModel(modelId: string): Promise<void> {
+  actionError = ''
+  modelError = ''
+  if (modelId === selectedModel) return
+  if (modelId === model) {
+    replacement = undefined
+    return
+  }
+  const session = sessionId
+  loadingModel = true
+  try {
+    // 优先使用不会随“覆盖独立配置”开关退出的账号作为映射基线。
+    const change = await onPrepareModel(sharedMembers[0] ?? affectedMembers[0], modelId)
+    if (sessionId === session) replacement = change
+  } catch (error) {
+    if (sessionId === session) modelError = error instanceof Error ? error.message : String(error)
+  } finally {
+    if (sessionId === session) loadingModel = false
+  }
+}
+
 async function handleRegenerateGroup(): Promise<void> {
   if (!canCallServerGroupThinking || busyThinkingAction) return
   busyThinkingAction = true
@@ -189,7 +241,7 @@ async function handleRegenerateGroup(): Promise<void> {
   try {
     const nextMap = await onRegenerateGroup(overwriteCustom)
     if (nextMap) {
-      thinkingLevelMap = nextMap.map((row) => ({ ...row, control: { ...row.control } }))
+      originalMap = nextMap.map((row) => ({ ...row, control: { ...row.control } }))
     }
   } catch (error) {
     actionError = error instanceof Error ? error.message : String(error)
@@ -205,7 +257,7 @@ async function handleResetGroupRow(level: ThinkingLevel): Promise<void> {
   try {
     const nextMap = await onResetGroupRow(level, overwriteCustom)
     if (nextMap) {
-      thinkingLevelMap = nextMap.map((row) => ({ ...row, control: { ...row.control } }))
+      originalMap = nextMap.map((row) => ({ ...row, control: { ...row.control } }))
     }
   } catch (error) {
     actionError = error instanceof Error ? error.message : String(error)
@@ -217,13 +269,16 @@ async function handleResetGroupRow(level: ThinkingLevel): Promise<void> {
 function handleApply(): void {
   if (!canApply) return
   onApply(
-    {
-      firstTokenTimeoutSeconds: Number(firstTokenTimeoutSeconds),
-      targetRetryBudget: Number(targetRetryBudget),
-      targetCooldownSeconds: Number(targetCooldownSeconds),
-      thinkingLevelMap: thinkingLevelMap.map((row) => ({ ...row, control: { ...row.control } })),
-    },
+    replacement?.inherited
+      ? replacement.config
+      : {
+          firstTokenTimeoutSeconds: Number(firstTokenTimeoutSeconds),
+          targetRetryBudget: Number(targetRetryBudget),
+          targetCooldownSeconds: Number(targetCooldownSeconds),
+          thinkingLevelMap: thinkingLevelMap.map((row) => ({ ...row, control: { ...row.control } })),
+        },
     overwriteCustom,
+    selectedModel,
   )
 }
 </script>
@@ -298,16 +353,14 @@ function handleApply(): void {
         </div>
       </div>
 
-      {#if specification}
-        <div class="border-t pt-4">
-          <ModelSpecification {specification} />
-        </div>
-      {/if}
-
       {#if customMembers.length > 0}
         <div class="flex flex-col gap-2 rounded-lg border border-warning/40 bg-warning/[0.05] p-3">
           <label for="group-overwrite-custom" class="flex cursor-pointer items-start gap-2.5 text-sm">
-            <Checkbox id="group-overwrite-custom" class="mt-0.5" bind:checked={overwriteCustom} />
+            <Checkbox
+              id="group-overwrite-custom"
+              class="mt-0.5"
+              disabled={loadingModel || busyThinkingAction}
+              bind:checked={overwriteCustom} />
             <span class="leading-snug text-foreground">
               {m.model_editor_group_overwrite_custom({ count: customMembers.length })}
             </span>
@@ -318,7 +371,48 @@ function handleApply(): void {
         </div>
       {/if}
 
-      <Field.Group class="grid gap-4 border-t pt-4 sm:grid-cols-3">
+      <Field.Field class="border-t pt-4">
+        <Field.Label for="group-model" hint={m.model_editor_group_model_hint()}>
+          {m.providers_route_upstream_model()}
+        </Field.Label>
+        <SearchCombobox
+          id="group-model"
+          value={selectedModel}
+          options={modelOptions}
+          placeholder={m.model_editor_choose_model()}
+          emptyText={m.common_no_matching_models()}
+          ariaLabel={m.providers_route_upstream_model()}
+          disabled={busyThinkingAction || loadingModel || membersLoading || (!replacement && !alternatives.length)}
+          onValueChange={(value: string) => void selectGroupModel(value)} />
+        {#if inventoryFailure}
+          {@const failed = inventoryFailure}
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <Field.Error>{providerLabel(failed)}: {failed.validationError}</Field.Error>
+            <Button type="button" variant="outline" size="xs" onclick={() => onRetryInventory(failed)}>
+              {m.common_retry()}
+            </Button>
+          </div>
+        {:else if modelError}
+          <Field.Error>{modelError}</Field.Error>
+        {:else if invalidSelection}
+          <Field.Error>{m.model_editor_group_model_invalid()}</Field.Error>
+        {:else if !purpose}
+          <Field.Description>{m.route_purpose_select_first()}</Field.Description>
+        {:else if !membersLoading && affectedMembers.length && !alternatives.length}
+          <Field.Description>{m.model_editor_group_model_empty()}</Field.Description>
+        {:else if replacement?.inherited}
+          {#if showThinkingMap && (compatIssues.length || hasEmptyEffort)}
+            <Field.Error>{m.model_editor_group_model_merge_conflict()}</Field.Error>
+          {:else}
+            <Field.Description>{m.model_editor_group_model_merge()}</Field.Description>
+          {/if}
+        {/if}
+        {#if selectedSpecification}
+          <ModelSpecification specification={selectedSpecification} />
+        {/if}
+      </Field.Field>
+
+      <Field.Group class={replacement?.inherited ? 'hidden' : 'grid gap-4 border-t pt-4 sm:grid-cols-3'}>
         <Field.Field orientation="vertical" data-invalid={firstTokenInvalid ? 'true' : undefined}>
           <Field.Label for="group-first-token-timeout" hint={m.model_editor_first_token_timeout_help()}>
             {m.model_editor_first_token_timeout()}
@@ -386,11 +480,11 @@ function handleApply(): void {
         </Field.Field>
       </Field.Group>
 
-      {#if membersLoading}
+      {#if membersLoading || loadingModel}
         <div class="flex items-center gap-2 border-t pt-4 text-sm text-muted-foreground">
           <Spinner />{m.model_editor_loading_models_supported_features()}
         </div>
-      {:else if showThinkingMap}
+      {:else if showThinkingMap && !replacement?.inherited && !invalidSelection}
         <div class="flex flex-col gap-3 border-t pt-4">
           <div class="flex flex-wrap items-start justify-between gap-3">
             <div class="min-w-0">

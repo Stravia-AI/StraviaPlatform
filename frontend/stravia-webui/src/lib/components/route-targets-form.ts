@@ -193,6 +193,30 @@ export function hasOtherSameTypeProvidersForModel(
   )
 }
 
+/** 返回受影响账号共同可用且支持当前用途的替换模型，排除同路由任一层已绑定的账号与模型组合。 */
+export function groupModelAlternatives(
+  targets: readonly RouteTargetForm[],
+  members: readonly RouteTargetForm[],
+  purpose: RoutePurpose | null,
+): ProviderModelSummary[] {
+  if (!purpose || !members.length || members.some((member) => member.backendKind !== 'provider')) return []
+  const providerIds = new Set(members.map((member) => member.providerId))
+  const occupied = new Set<string>()
+  for (const target of targets) {
+    if (target.backendKind === 'provider' && providerIds.has(target.providerId)) occupied.add(target.model.trim())
+  }
+  const eligible = (item: ProviderModelSummary) => item.available && item.route_purposes?.includes(purpose)
+  let common = members[0].inventory.filter((item) => eligible(item) && !occupied.has(item.id))
+  for (let i = 1; i < members.length && common.length; i++) {
+    const supported = new Set<string>()
+    for (const item of members[i].inventory) {
+      if (eligible(item)) supported.add(item.id)
+    }
+    common = common.filter((item) => supported.has(item.id))
+  }
+  return common
+}
+
 /**
  * 筛选批量添加账号候选列表：
  * - 仅保留同一供应商类型；
@@ -875,13 +899,19 @@ export function reorderRouteTargetBefore(targets: RouteTargetForm[], key: string
  * 更新某模型组的共享配置：默认仅同步所有 `configMode === 'shared'` 成员，保护已独立配置账号；
  * 当 `overwriteCustom: true` 时同时覆写所有 `custom` 成员并重置为 `shared`。
  * 传入 `providerType` 与 `providers` 时严格限定到同一供应商类型，避免波及同名模型的其他供应商组。
+ * nextModel 必须是 groupModelAlternatives 中的候选；切换时清除旧目的地身份，并用新模型的映射替换旧映射。
  */
 export function updateModelGroupConfig(
   targets: RouteTargetForm[],
   scope: RouteTargetGroupScope,
   model: string,
   nextConfig: TargetGroupConfig,
-  options: { overwriteCustom?: boolean; providerType?: string; providers?: readonly ProviderTypeDescriptor[] } = {},
+  options: {
+    overwriteCustom?: boolean
+    providerType?: string
+    providers?: readonly ProviderTypeDescriptor[]
+    nextModel?: string
+  } = {},
 ): { updatedCount: number; overwrittenCustomCount: number } {
   const normalized = model.trim()
   const overwriteCustom = options.overwriteCustom ?? false
@@ -897,6 +927,15 @@ export function updateModelGroupConfig(
       if (!overwriteCustom) continue
       candidate.configMode = 'shared'
       overwrittenCustomCount += 1
+    }
+    if (options.nextModel && options.nextModel !== normalized) {
+      candidate.model = options.nextModel
+      candidate.modelName = candidate.inventory.find((item) => item.id === options.nextModel)?.name.trim() || null
+      candidate.custom = false
+      candidate.validationError = ''
+      candidate.id = undefined
+      candidate.persisted = false
+      candidate.thinkingLevelMap = []
     }
     applyTargetGroupConfig(candidate, nextConfig)
     updatedCount += 1

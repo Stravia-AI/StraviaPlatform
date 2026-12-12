@@ -9,6 +9,7 @@ import {
   createRouteTargetForms,
   filterBatchAddCandidates,
   groupLaneTargetsByModel,
+  groupModelAlternatives,
   hasOtherSameTypeProvidersForModel,
   inheritGroupConfigForNewTarget,
   mergeLaneIntoUpper,
@@ -657,6 +658,56 @@ describe('route targets form', () => {
     expect(lowerCustomAnth.firstTokenTimeoutSeconds).toBe(90)
   })
 
+  const makeModel = (
+    id: string,
+    opts: { name?: string; available?: boolean; route_purposes?: ProviderModelSummary['route_purposes'] } = {},
+  ): ProviderModelSummary => ({
+    id,
+    name: opts.name ?? id,
+    available: opts.available ?? true,
+    source_kind: 'discovered',
+    snapshot_state: { type: 'unregistered' },
+    selection_policy: 'auto',
+    specification: {},
+    revision: 1,
+    route_purposes: opts.route_purposes ?? ['inference'],
+  })
+
+  test('group upgrades require a common available model, excluding bindings even in the disabled area', () => {
+    const members = createRouteTargetForms(routeWithTargets(), '', '')
+    const [a, b] = members
+    b.enabled = true
+    b.priority = a.priority
+    b.model = a.model
+    b.configMode = 'custom'
+    a.inventory = ['old', 'busy', 'other-purpose', 'missing', 'upgrade'].map((id) => makeModel(id))
+    b.inventory = [
+      makeModel('old', { available: false }),
+      makeModel('busy'),
+      makeModel('other-purpose', { route_purposes: ['image_generation'] }),
+      makeModel('upgrade', { name: 'New B' }),
+    ]
+    const targets = [...members, createRouteTarget(members, { providerId: b.providerId, model: 'busy' })]
+    expect(groupModelAlternatives(targets, members, 'inference').map((item) => item.id)).toEqual(['upgrade'])
+    expect(groupModelAlternatives(targets, members, null)).toEqual([])
+
+    const result = updateModelGroupConfig(
+      targets,
+      { enabled: true, priority: a.priority },
+      a.model,
+      { firstTokenTimeoutSeconds: 30, targetRetryBudget: 3, targetCooldownSeconds: 60, thinkingLevelMap: [] },
+      { nextModel: 'upgrade', overwriteCustom: true },
+    )
+    expect(result).toEqual({ updatedCount: 2, overwrittenCustomCount: 1 })
+    expect(b.modelName).toBe('New B')
+    expect(b.id).toBeUndefined()
+    expect(buildRouteTargets(targets).targets.map((target) => [target.model, target.enabled])).toEqual([
+      ['upgrade', true],
+      ['upgrade', true],
+      ['busy', false],
+    ])
+  })
+
   test('filters batch-add candidates to same provider type with synced available matching-purpose model', () => {
     const makeProvider = (overrides: Partial<Provider> & { id: string; name: string }): Provider => ({
       protocol: 'openai-responses',
@@ -668,20 +719,6 @@ describe('route targets form', () => {
       created_at: '2026-08-17T00:00:00Z',
       updated_at: '2026-08-17T00:00:00Z',
       ...overrides,
-    })
-    const makeModel = (
-      id: string,
-      opts: { available?: boolean; route_purposes?: ProviderModelSummary['route_purposes'] } = {},
-    ): ProviderModelSummary => ({
-      id,
-      name: id,
-      available: opts.available ?? true,
-      source_kind: 'discovered',
-      snapshot_state: { type: 'unregistered' },
-      selection_policy: 'auto',
-      specification: {},
-      revision: 1,
-      route_purposes: opts.route_purposes ?? ['inference'],
     })
 
     const providers: Provider[] = [

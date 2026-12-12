@@ -78,6 +78,7 @@ import {
   createRouteTargetForms,
   extractTargetGroupConfig,
   groupLaneTargetsByModel,
+  groupModelAlternatives,
   hasOtherSameTypeProvidersForModel,
   inheritGroupConfigForNewTarget,
   isTargetConfigured,
@@ -519,8 +520,8 @@ const bindingBlocker = $derived.by(() => {
   if (model?.web_search_bound && form.purpose !== 'web_search') return 'web_search'
 })
 
-function selectedSummary(target: RouteTargetForm): ProviderModelSummary | undefined {
-  return target.inventory.find((item) => item.id === target.model)
+function selectedSummary(target: RouteTargetForm, modelId = target.model): ProviderModelSummary | undefined {
+  return target.inventory.find((item) => item.id === modelId)
 }
 
 async function loadInventory(
@@ -1144,8 +1145,18 @@ function openWorkerBatchAddForLane(scope: RouteTargetGroupScope): void {
   openBatchAdd(scope, '', '', 'worker')
 }
 
-function handleApplyGroupConfig(nextConfig: TargetGroupConfig, overwriteCustom: boolean): void {
+async function prepareGroupModel(member: RouteTargetForm, modelId: string) {
+  // 先在临时目标上继承目标组配置或加载新模型的默认映射；取消抽屉不改动路由草稿。
+  const draft = createRouteTarget([], { key: member.key, providerId: member.providerId, model: modelId })
+  const inherited = inheritGroupConfigForNewTarget(targets, draft, groupSheet.scope, providers)
+  if (!inherited) await loadThinkingMap(draft)
+  if (draft.validationError) throw new Error(draft.validationError)
+  return { model: modelId, inherited, config: extractTargetGroupConfig(draft) }
+}
+
+function handleApplyGroupConfig(nextConfig: TargetGroupConfig, overwriteCustom: boolean, nextModel: string): void {
   const result = updateModelGroupConfig(targets, groupSheet.scope, groupSheet.model, nextConfig, {
+    nextModel,
     overwriteCustom,
     providerType: groupSheet.providerType,
     providers,
@@ -3064,8 +3075,11 @@ async function retryConflictAction(): Promise<void> {
         specification={activeGroupSummary?.specification}
         {savedRouteId}
         providerLabel={targetProviderLabel}
-        thinkingContextFor={(candidate: RouteTargetForm) =>
-          targetThinkingContext(candidate, selectedSummary(candidate))}
+        modelAlternatives={(members: RouteTargetForm[]) => groupModelAlternatives(targets, members, form.purpose)}
+        onPrepareModel={prepareGroupModel}
+        onRetryInventory={(member: RouteTargetForm) => void loadInventory(member, false, true)}
+        thinkingContextFor={(candidate: RouteTargetForm, modelId: string) =>
+          targetThinkingContext(candidate, selectedSummary(candidate, modelId))}
         onClose={() => (groupSheet.open = false)}
         onApply={handleApplyGroupConfig}
         onInspectMember={(member: RouteTargetForm) => editTarget(member)}

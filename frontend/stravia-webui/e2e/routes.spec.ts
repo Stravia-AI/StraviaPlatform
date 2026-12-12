@@ -2632,13 +2632,17 @@ test('Model editor pools same-model accounts, deduplicates strategy labels, and 
       }
     | undefined
   let regenPayload: Record<string, unknown> | undefined
+  const upgrade = { ...summary, id: 'gemini-4.1-neon', name: 'Gemini 4.1 Neon' }
   await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: providers } }))
-  await page.route('**/api/v1/providers/*/models', (route) => route.fulfill({ json: { data: { models: [summary] } } }))
+  await page.route('**/api/v1/providers/*/models', (route) => {
+    const models = [summary, { ...upgrade, available: !route.request().url().includes('/pool-c/') }]
+    return route.fulfill({ json: { data: { models } } })
+  })
   await page.route('**/api/v1/providers/*/model?*', (route) =>
     route.fulfill({
       json: {
         data: {
-          id: 'gemini-4-neon',
+          id: upgrade.id,
           metadata: { reasoning_efforts: ['low', 'medium', 'high'] },
           thinking_level_map: thinkingMap('medium'),
         },
@@ -2694,11 +2698,20 @@ test('Model editor pools same-model accounts, deduplicates strategy labels, and 
       include_custom: false,
     })
 
+  const upstream = groupSheet.getByRole('combobox', { name: 'Upstream model' })
+  await upstream.fill('4.1')
+  await page.getByRole('option', { name: /Gemini 4.1 Neon/ }).click()
+  await expect(upstream).toHaveValue(upgrade.name)
+  await expect(groupSheet.getByRole('button', { name: 'Regenerate group map' })).toHaveCount(0)
+  await groupSheet.getByRole('checkbox').check()
+  await expect(groupSheet.getByRole('button', { name: 'Apply to group' })).toBeDisabled()
+  await groupSheet.getByRole('checkbox').uncheck()
   await groupSheet.getByLabel('First token timeout').fill('180')
   await groupSheet.getByRole('button', { name: 'Apply to group', exact: true }).click()
   await expect(groupSheet).toHaveCount(0)
 
-  // 保存时：pool-a/pool-b 的 gemini-4-neon 更新为 180s + shared，pool-c 保持 60s + custom。
+  // 只有跟随组配置的账号切换模型，独立账号仍绑定原模型。
+  await expect(neonGroup.locator('[data-slot="target-card"]')).toHaveCount(1)
   await page.getByRole('button', { name: 'Save model', exact: true }).click()
   await expect.poll(() => savedPayload?.targets).toBeDefined()
   const byTarget = Object.fromEntries(
@@ -2707,8 +2720,8 @@ test('Model editor pools same-model accounts, deduplicates strategy labels, and 
       item.first_token_timeout_ms,
     ]),
   )
-  expect(byTarget['pool-a:gemini-4-neon:shared']).toBe(180_000)
-  expect(byTarget['pool-b:gemini-4-neon:shared']).toBe(180_000)
+  expect(byTarget['pool-a:gemini-4.1-neon:shared']).toBe(180_000)
+  expect(byTarget['pool-b:gemini-4.1-neon:shared']).toBe(180_000)
   expect(byTarget['pool-c:gemini-4-neon:custom']).toBe(60_000)
   expect(byTarget['pool-a:claude-fallback:shared']).toBe(120_000)
 
@@ -2859,17 +2872,35 @@ test('Model editor separates same model across different provider types into ind
   }
 
   let regenPayload: Record<string, unknown> | undefined
-  let savedPayload: { targets?: { provider_id: string; first_token_timeout_ms: number }[] } | undefined
+  const upgrade = { ...summary, id: 'gemini-3-pro', name: 'Gemini 3 Pro' }
+  let savedPayload:
+    | {
+        targets?: {
+          provider_id: string
+          model: string
+          first_token_timeout_ms: number
+          thinking_level_map: ReturnType<typeof thinkingMap>
+        }[]
+      }
+    | undefined
   await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: providers } }))
   await page.route('**/api/v1/vendors', (route) => route.fulfill({ json: { data: descriptors } }))
-  await page.route('**/api/v1/providers/*/models', (route) => route.fulfill({ json: { data: { models: [summary] } } }))
+  await page.route('**/api/v1/providers/*/models', (route) => {
+    const models = route.request().url().includes('/or-a/') ? [summary] : [summary, upgrade]
+    return route.fulfill({ json: { data: { models } } })
+  })
+  await page.route(
+    '**/api/v1/providers/ag-b/models',
+    (route) => route.fulfill({ status: 503, json: { error: 'Inventory unavailable' } }),
+    { times: 1 },
+  )
   await page.route('**/api/v1/providers/*/model?*', (route) =>
     route.fulfill({
       json: {
         data: {
-          id: 'gemini-2.5-pro',
+          id: upgrade.id,
           metadata: { reasoning_efforts: ['low', 'medium', 'high'] },
-          thinking_level_map: thinkingMap('medium'),
+          thinking_level_map: thinkingMap('high'),
         },
       },
     }),
@@ -2911,6 +2942,10 @@ test('Model editor separates same model across different provider types into ind
   const groupSheet = page.locator('[data-slot="group-config-sheet"]')
   await expect(groupSheet).toBeVisible()
   await expect(groupSheet.locator('[data-slot="group-provider-type"]')).toHaveText('Antigravity')
+  await expect(groupSheet.getByRole('alert')).toContainText('Antigravity B')
+  await expect(groupSheet.getByRole('combobox', { name: 'Upstream model' })).toBeDisabled()
+  await groupSheet.getByRole('button', { name: 'Retry' }).click()
+  await expect(groupSheet.getByRole('combobox', { name: 'Upstream model' })).toBeEnabled()
   await groupSheet.getByRole('button', { name: 'Regenerate group map', exact: true }).click()
   await expect
     .poll(() => regenPayload)
@@ -2922,6 +2957,16 @@ test('Model editor separates same model across different provider types into ind
       include_custom: false,
     })
 
+  const upstream = groupSheet.getByRole('combobox', { name: 'Upstream model' })
+  await upstream.click()
+  await page.getByRole('option', { name: /Gemini 3 Pro/ }).click()
+  await expect(upstream).toHaveValue(upgrade.name)
+  await groupSheet.getByRole('button', { name: 'Cancel' }).click()
+  await expect(modelGroups).toHaveCount(2)
+  await agGroup.getByRole('button', { name: 'Group config', exact: true }).click()
+  await expect(upstream).toHaveValue(summary.name)
+  await upstream.click()
+  await page.getByRole('option', { name: /Gemini 3 Pro/ }).click()
   await groupSheet.getByLabel('First token timeout').fill('210')
   await groupSheet.getByRole('button', { name: 'Apply to group', exact: true }).click()
   await expect(groupSheet).toHaveCount(0)
@@ -2935,6 +2980,12 @@ test('Model editor separates same model across different provider types into ind
   expect(timeouts['ag-a']).toBe(210_000)
   expect(timeouts['ag-b']).toBe(210_000)
   expect(timeouts['or-a']).toBe(120_000)
+  expect(savedPayload?.targets?.map((item) => item.model)).toEqual([upgrade.id, upgrade.id, summary.id])
+  expect(savedPayload?.targets?.map((item) => item.thinking_level_map[3].control.value)).toEqual([
+    'high',
+    'high',
+    'medium',
+  ])
 })
 
 test('Batch add sheet filters strictly to same provider type accounts that have the target model', async ({ page }) => {
