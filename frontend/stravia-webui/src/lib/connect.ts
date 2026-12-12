@@ -172,9 +172,7 @@ export function apiKeyAllowsModel(
   return projectAllowsModel(projectsById.get(key.project_id), modelId)
 }
 
-export function apiKeyHasWebSearch(
-  key: Pick<ApiKey, 'transparent_injection_enabled'>,
-): boolean {
+export function apiKeyHasWebSearch(key: Pick<ApiKey, 'transparent_injection_enabled'>): boolean {
   return key.transparent_injection_enabled
 }
 

@@ -53,7 +53,7 @@ async fn execute_fails_over_before_canonical_output_and_returns_the_locked_targe
     for provider in &providers {
         add_test_provider_model(&gateway, &provider.id).await;
     }
-    let model = admin
+    admin
         .create_model(CreateRoute {
             purpose: crate::db::models::RoutePurpose::Inference,
             model_id: "failover-model".into(),
@@ -152,7 +152,7 @@ async fn http_continuation_not_retained_by_zdr_replays_full_request_once() {
         .await
         .expect("Provider");
     add_test_provider_model(&gateway, &provider.id).await;
-    let model = admin
+    admin
         .create_model(CreateRoute {
             purpose: crate::db::models::RoutePurpose::Inference,
             model_id: "zdr-model".into(),
@@ -276,7 +276,7 @@ async fn execute_does_not_fail_over_after_the_first_canonical_delta() {
     for provider in &providers {
         add_test_provider_model(&gateway, &provider.id).await;
     }
-    let model = admin
+    admin
         .create_model(CreateRoute {
             purpose: crate::db::models::RoutePurpose::Inference,
             model_id: "stream-lock-model".into(),
@@ -460,7 +460,7 @@ async fn clean_empty_stream_eof_caps_same_target_retries_and_fails_over() {
     for provider in [&primary, &fallback] {
         add_test_provider_model(&gateway, &provider.id).await;
     }
-    let model = admin
+    admin
         .create_model(CreateRoute {
             purpose: crate::db::models::RoutePurpose::Inference,
             model_id: "empty-eof-failover-model".into(),

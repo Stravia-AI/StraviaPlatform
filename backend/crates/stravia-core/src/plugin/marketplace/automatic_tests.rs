@@ -243,12 +243,12 @@ async fn source_switch_defaults_off_and_only_governs_its_own_source() {
     let view = market.view(&h.gateway).await.unwrap();
     assert!(view.auto_updates.is_empty());
     assert!(
-        view.sources
+        !view
+            .sources
             .iter()
             .find(|source| source.id == h.source_id)
             .unwrap()
             .auto_update
-            == false
     );
 }
 

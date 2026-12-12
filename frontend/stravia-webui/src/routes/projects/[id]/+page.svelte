@@ -8,16 +8,10 @@ import PlusIcon from '@lucide/svelte/icons/plus'
 import Trash2Icon from '@lucide/svelte/icons/trash-2'
 import { toast } from 'svelte-sonner'
 
-import {
-  admin,
-  capabilitiesQueryOptions,
-  isResourceConflictError,
-} from '#lib/admin-client.js'
+import { admin, capabilitiesQueryOptions, isResourceConflictError } from '#lib/admin-client.js'
 import type { ResourceConflictError } from '#lib/auth.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
-import { capabilityStatus } from '#lib/capability-status.js'
 import { ensureBuildExtensionsRegistered } from '#lib/extensions/index.js'
-import { isAnyMediaGenerationEnabled } from '#lib/media-generation.js'
 import type { ApiKey, Project } from '#lib/types.js'
 import ApiKeyEditor from '#lib/components/api-key-editor.svelte'
 import ExtensionSlot from '#lib/components/extension-slot.svelte'
@@ -29,7 +23,6 @@ import StatusIndicator from '#lib/components/status-indicator.svelte'
 import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js'
 import { Badge } from '#lib/components/ui/badge/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
-import * as Card from '#lib/components/ui/card/index.js'
 import { Skeleton } from '#lib/components/ui/skeleton/index.js'
 import * as Tabs from '#lib/components/ui/tabs/index.js'
 
@@ -52,21 +45,6 @@ const apiKeysQuery = createQuery(() => ({
   enabled: Boolean(projectId),
 }))
 const modelsQuery = createQuery(() => ({ queryKey: ['models'], queryFn: admin.models.list }))
-const webSearchQuery = createQuery(() => ({ queryKey: ['web-search-config'], queryFn: admin.webSearch.config.get }))
-const mediaUnderstandingQuery = createQuery(() => ({
-  queryKey: ['media-understanding-config'],
-  queryFn: admin.mediaUnderstanding.get,
-}))
-const mediaGenerationQuery = createQuery(() => ({
-  queryKey: ['media-generation-config'],
-  queryFn: admin.mediaGeneration.config.get,
-}))
-
-const webSearchStatus = $derived(capabilityStatus(webSearchQuery, (config) => config.enabled))
-const mediaUnderstandingStatus = $derived(
-  capabilityStatus(mediaUnderstandingQuery, (config) => config.image.enabled || config.audio.enabled),
-)
-const mediaGenerationStatus = $derived(capabilityStatus(mediaGenerationQuery, isAnyMediaGenerationEnabled))
 
 const project = $derived(projectQuery.data)
 const projectApiKeys = $derived(apiKeysQuery.data ?? [])
@@ -94,7 +72,7 @@ function selectView(nextView: string): void {
   } else {
     url.searchParams.set('view', nextView)
   }
-  void goto(`${url.pathname}${url.search}`, { replaceState: true })
+  void goto(resolve(`projects/${encodeURIComponent(projectId)}${url.search}`), { replaceState: true })
 }
 
 async function confirmDelete(): Promise<void> {
@@ -266,10 +244,6 @@ function canDeleteProject(target: Project): boolean {
       bind:open={keyEditorOpen}
       apiKey={editingKey}
       defaultProjectId={project.id}
-      {models}
-      {webSearchStatus}
-      {mediaUnderstandingStatus}
-      {mediaGenerationStatus}
       onSaved={async () => {
         await Promise.all([
           queryClient.invalidateQueries({ queryKey: ['project', project.id] }),

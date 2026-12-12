@@ -193,7 +193,7 @@ async fn protected_responses_router_with_base_url(
         )
         .await
         .expect("Provider Model");
-    let model = admin
+    admin
         .create_model(CreateRoute {
             purpose: crate::db::models::RoutePurpose::Inference,
             model_id: "auth-model".into(),

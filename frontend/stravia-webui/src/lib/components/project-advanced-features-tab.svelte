@@ -235,7 +235,7 @@ async function saveMediaUnderstandingImage(): Promise<void> {
             config: {
               enabled: muImgEnabled,
               model_id: muImgModelId.trim() || null,
-              thinking_level: (muImgThinking || null) as ThinkingLevel | null,
+              thinking_level: muImgThinking || null,
             },
           } as const)
     const updated = await admin.projects.features.updateMediaUnderstandingImage(project.id, payload)
@@ -266,7 +266,7 @@ async function saveMediaUnderstandingAudio(): Promise<void> {
             config: {
               enabled: muAudEnabled,
               model_id: muAudModelId.trim() || null,
-              thinking_level: (muAudThinking || null) as ThinkingLevel | null,
+              thinking_level: muAudThinking || null,
               mode: muAudExecMode,
               stt_route_id: muAudExecMode === 'stt_bridge' ? muAudSttRouteId.trim() || null : null,
               default_language: muAudDefaultLanguage.trim() || null,

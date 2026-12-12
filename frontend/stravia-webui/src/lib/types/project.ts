@@ -1,12 +1,7 @@
 import type { ApiKeySpend } from './money'
 import type { MediaGenerationCapabilityConfig, MediaGenerationValidation } from './media-generation'
 import type { ThinkingLevel } from './route'
-import type {
-  AudioUnderstandingMode,
-  MediaUnderstandingKindConfig,
-  WebSearchBackend,
-  WebSearchConfig,
-} from './web'
+import type { AudioUnderstandingMode, MediaUnderstandingKindConfig, WebSearchBackend, WebSearchConfig } from './web'
 
 export const DEFAULT_PROJECT_ID = 'default'
 
@@ -102,14 +97,8 @@ export interface EffectiveReversibleRedactionView {
 export interface EffectiveProjectConfigView {
   project_id: string
   web_search: EffectiveWebSearchView
-  media_understanding: {
-    image: EffectiveMediaUnderstandingImageView
-    audio: EffectiveMediaUnderstandingAudioView
-  }
-  media_generation: {
-    image: EffectiveMediaGenerationCapabilityView
-    speech: EffectiveMediaGenerationCapabilityView
-  }
+  media_understanding: { image: EffectiveMediaUnderstandingImageView; audio: EffectiveMediaUnderstandingAudioView }
+  media_generation: { image: EffectiveMediaGenerationCapabilityView; speech: EffectiveMediaGenerationCapabilityView }
   history_recall: EffectiveHistoryRecallView
   reversible_redaction: EffectiveReversibleRedactionView
 }

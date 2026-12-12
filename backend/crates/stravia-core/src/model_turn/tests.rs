@@ -907,7 +907,7 @@ async fn first_token_timeout_fixture(
         .await
         .unwrap();
     add_test_provider_model(&gateway, &provider.id).await;
-    let model = admin
+    admin
         .create_model(CreateRoute {
             purpose: crate::db::models::RoutePurpose::Inference,
             model_id: "timeout-model".into(),
@@ -1261,7 +1261,7 @@ async fn run_anthropic_reasoning_rejection(
         .await
         .unwrap();
     add_test_provider_model(&gateway, &provider.id).await;
-    let model = admin
+    admin
         .create_model(CreateRoute {
             purpose: crate::db::models::RoutePurpose::Inference,
             model_id: "rejection-model".into(),
@@ -1397,7 +1397,7 @@ async fn request_scoped_http_errors_count_without_same_target_retries() {
         .await
         .expect("Provider");
     add_test_provider_model(&gateway, &provider.id).await;
-    let model = admin
+    admin
         .create_model(CreateRoute {
             purpose: crate::db::models::RoutePurpose::Inference,
             model_id: "request-error-model".into(),
@@ -2843,7 +2843,7 @@ async fn execute_tools_without_model_capability_declarations() {
         .await
         .expect("Provider");
     add_test_provider_model(&gateway, &provider.id).await;
-    let model = admin
+    admin
         .create_model(CreateRoute {
             purpose: crate::db::models::RoutePurpose::Inference,
             model_id: "no-tools-model".into(),

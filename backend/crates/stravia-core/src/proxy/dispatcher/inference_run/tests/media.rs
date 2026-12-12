@@ -285,7 +285,7 @@ async fn non_vision_parent_uses_capability_owned_media_model() {
         )
         .await
         .expect("parent Provider Model");
-    let parent_model = admin
+    admin
         .create_model(CreateRoute {
             purpose: crate::db::models::RoutePurpose::Inference,
             model_id: "text-parent".into(),
@@ -645,7 +645,7 @@ async fn mixed_media_route_prefers_eligible_native_then_bridges_after_output_dri
         }),
     )
     .await;
-    let mixed_model = gateway
+    gateway
         .admin()
         .create_model(CreateRoute {
             purpose: crate::db::models::RoutePurpose::Inference,
@@ -687,7 +687,7 @@ async fn mixed_media_route_prefers_eligible_native_then_bridges_after_output_dri
         })
         .await
         .expect("mixed Media Model");
-    let unsupported_model = gateway
+    gateway
         .admin()
         .create_model(CreateRoute {
             purpose: crate::db::models::RoutePurpose::Inference,

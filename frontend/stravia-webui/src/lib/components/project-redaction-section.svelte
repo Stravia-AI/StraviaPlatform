@@ -1,6 +1,7 @@
 <script lang="ts">
 import * as m from '#lib/paraglide/messages.js'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
+import { SvelteMap, SvelteSet } from 'svelte/reactivity'
 import { toast } from 'svelte-sonner'
 import PencilIcon from '@lucide/svelte/icons/pencil'
 import PlusIcon from '@lucide/svelte/icons/plus'
@@ -11,10 +12,7 @@ import RegexIcon from '@lucide/svelte/icons/regex'
 
 import { admin } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
-import {
-  credentialRulesQuery,
-  customCredentialRulesQuery,
-} from '#lib/credential-protection-queries.js'
+import { credentialRulesQuery, customCredentialRulesQuery } from '#lib/credential-protection-queries.js'
 import {
   customRuleFieldError,
   draftFromRule,
@@ -99,7 +97,7 @@ const filteredBuiltinRules = $derived.by(() => {
 })
 
 function toggleBuiltinRule(ruleId: string, nextEnabled: boolean): void {
-  const next = new Set(disabledBuiltin)
+  const next = new SvelteSet(disabledBuiltin)
   if (nextEnabled) {
     next.delete(ruleId)
   } else {
@@ -251,7 +249,7 @@ let testError = $state('')
 let testTextareaEl = $state<HTMLTextAreaElement | null>(null)
 
 const ruleNames = $derived.by(() => {
-  const map = new Map<string, string>()
+  const map = new SvelteMap<string, string>()
   for (const r of builtinRules) map.set(r.id, r.name)
   for (const r of globalCustomRules) map.set(r.id, r.name)
   for (const r of projectCustomRules) map.set(r.id, r.name)
@@ -342,10 +340,7 @@ function selectMatch(match: CredentialMatch): void {
                 {m.projects_redaction_disabled_count({ count: String(disabledBuiltin.length) })}
               </Badge>
             </div>
-            <Input
-              bind:value={builtinSearch}
-              placeholder={m.projects_redaction_builtin_search()}
-              class="max-w-sm" />
+            <Input bind:value={builtinSearch} placeholder={m.projects_redaction_builtin_search()} class="max-w-sm" />
             <div class="max-h-56 divide-y overflow-y-auto rounded-md border">
               {#each filteredBuiltinRules as rule (rule.id)}
                 {@const isEnabled = !disabledBuiltinSet.has(rule.id)}
@@ -356,7 +351,7 @@ function selectMatch(match: CredentialMatch): void {
                   </div>
                   <Switch
                     checked={isEnabled}
-                    onCheckedChange={(checked) => toggleBuiltinRule(rule.id, checked)} />
+                    onCheckedChange={(checked: boolean) => toggleBuiltinRule(rule.id, checked)} />
                 </div>
               {/each}
             </div>
@@ -459,7 +454,7 @@ function selectMatch(match: CredentialMatch): void {
                 <Switch
                   checked={rule.enabled}
                   disabled={togglingRuleId === rule.id}
-                  onCheckedChange={(checked) => void toggleProjectRule(rule, checked)} />
+                  onCheckedChange={(checked: boolean) => void toggleProjectRule(rule, checked)} />
                 <Button
                   type="button"
                   size="icon"

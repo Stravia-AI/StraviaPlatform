@@ -13,7 +13,6 @@ import { getConnectSetup } from '#lib/connect-setup.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { getDataTableLabels } from '#lib/data-table-labels.js'
 import { formatLogTime } from '#lib/format.js'
-import { isAnyMediaGenerationEnabled } from '#lib/media-generation.js'
 import { displayCurrency, formatCostAmount } from '#lib/money.js'
 import type { ApiKey } from '#lib/types.js'
 import ApiKeyEditor from '#lib/components/api-key-editor.svelte'
@@ -32,7 +31,6 @@ import * as DropdownMenu from '#lib/components/ui/dropdown-menu/index.js'
 import * as Empty from '#lib/components/ui/empty/index.js'
 import * as Select from '#lib/components/ui/select/index.js'
 import { Skeleton } from '#lib/components/ui/skeleton/index.js'
-import { capabilityStatus } from '#lib/capability-status.js'
 
 const queryClient = useQueryClient()
 const connectSetup = getConnectSetup()
@@ -46,23 +44,8 @@ let selectedProjectFilter = $state<string>('__all__')
 const projectsQuery = createQuery(() => ({ queryKey: ['projects'], queryFn: admin.projects.list }))
 const projects = $derived(projectsQuery.data ?? [])
 const apiKeysQuery = createQuery(() => ({ queryKey: ['api-keys'], queryFn: () => admin.apiKeys.list() }))
-const modelsQuery = createQuery(() => ({ queryKey: ['models'], queryFn: admin.models.list }))
 const currencyQuery = createQuery(() => currencyQueryOptions())
 const display = $derived(displayCurrency(currencyQuery.data ?? null))
-const webSearchQuery = createQuery(() => ({ queryKey: ['web-search-config'], queryFn: admin.webSearch.config.get }))
-const mediaUnderstandingQuery = createQuery(() => ({
-  queryKey: ['media-understanding-config'],
-  queryFn: admin.mediaUnderstanding.get,
-}))
-const mediaGenerationQuery = createQuery(() => ({
-  queryKey: ['media-generation-config'],
-  queryFn: admin.mediaGeneration.config.get,
-}))
-const webSearchStatus = $derived(capabilityStatus(webSearchQuery, (config) => config.enabled))
-const mediaUnderstandingStatus = $derived(
-  capabilityStatus(mediaUnderstandingQuery, (config) => config.image.enabled || config.audio.enabled),
-)
-const mediaGenerationStatus = $derived(capabilityStatus(mediaGenerationQuery, isAnyMediaGenerationEnabled))
 let editorOpen = $state(false)
 let editorApiKey = $state<ApiKey>()
 let editorSession = $state(0)
@@ -81,26 +64,7 @@ const selectedProjectFilterLabel = $derived(
     ? m.api_keys_filter_all_projects()
     : (projects.find((project) => project.id === selectedProjectFilter)?.name ?? selectedProjectFilter),
 )
-const models = $derived(modelsQuery.data ?? [])
-// 先读取全部查询状态，避免短路跳过订阅后错过先完成的依赖。
-const resourcesPending = $derived.by(() => {
-  const apiKeys = apiKeysQuery.isPending
-  const models = modelsQuery.isPending
-  return apiKeys || models
-})
-const resourcesFetching = $derived.by(() => {
-  const apiKeys = apiKeysQuery.isFetching
-  const models = modelsQuery.isFetching
-  return apiKeys || models
-})
-const resourceError = $derived.by(() => {
-  const apiKeys = apiKeysQuery.error
-  const models = modelsQuery.error
-  return apiKeys ?? models
-})
-const resourcesEmpty = $derived(
-  !resourcesPending && apiKeysQuery.data !== undefined && modelsQuery.data !== undefined && apiKeys.length === 0,
-)
+const resourcesEmpty = $derived(!apiKeysQuery.isPending && apiKeysQuery.data !== undefined && apiKeys.length === 0)
 const tableLabels = $derived(getDataTableLabels())
 const apiKeyColumnHelper = createDataTableColumnHelper<ApiKey>()
 const apiKeyColumns = apiKeyColumnHelper.columns([
@@ -258,7 +222,7 @@ async function deleteKey(): Promise<void> {
       <Select.Root
         type="single"
         value={selectedProjectFilter}
-        onValueChange={(value) => {
+        onValueChange={(value: string) => {
           selectedProjectFilter = value || '__all__'
         }}>
         <Select.Trigger class="h-8 w-44 text-xs" aria-label={m.api_keys_project()}>
@@ -340,15 +304,15 @@ async function deleteKey(): Promise<void> {
   <section class="route-section api-keys-workspace" aria-labelledby="api-key-table-title">
     <h2 id="api-key-table-title" class="sr-only">{m.api_keys_client_credentials()}</h2>
 
-    {#if resourceError}
+    {#if apiKeysQuery.error}
       <RequestFailure
         title={m.api_keys_api_keys_not_loaded()}
-        message={localizeBackendErrorMessage(resourceError)}
-        retry={() => Promise.all([apiKeysQuery.refetch(), modelsQuery.refetch()])}
-        retrying={resourcesFetching} />
+        message={localizeBackendErrorMessage(apiKeysQuery.error)}
+        retry={() => apiKeysQuery.refetch()}
+        retrying={apiKeysQuery.isFetching} />
     {/if}
 
-    {#if resourcesPending}
+    {#if apiKeysQuery.isPending}
       <div class="flex flex-col border-y" aria-label={m.api_keys_loading_api_keys()}>
         {#each Array(5) as _, index (index)}<div
             class="grid grid-cols-[2fr_2fr_3fr_1fr] gap-4 border-b p-3 last:border-b-0">
@@ -361,7 +325,7 @@ async function deleteKey(): Promise<void> {
           <Button onclick={openCreate}>{m.api_keys_create_first_api_key()}</Button>
         </Empty.Content>
       </Empty.Root>
-    {:else if apiKeysQuery.data !== undefined && modelsQuery.data !== undefined}
+    {:else if apiKeysQuery.data !== undefined}
       <div class="route-desktop-table min-h-0 flex-1">
         <DataTable
           workbench
@@ -408,13 +372,7 @@ async function deleteKey(): Promise<void> {
 </div>
 
 {#key editorSession}
-  <ApiKeyEditor
-    bind:open={editorOpen}
-    apiKey={editorApiKey}
-    {models}
-    {webSearchStatus}
-    {mediaUnderstandingStatus}
-    {mediaGenerationStatus} />
+  <ApiKeyEditor bind:open={editorOpen} apiKey={editorApiKey} />
 {/key}
 
 <AlertDialog.Root bind:open={deleteOpen}>

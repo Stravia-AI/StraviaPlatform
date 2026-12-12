@@ -60,9 +60,7 @@ const allowedModels = $derived(sortedModels.filter((model) => formModelIds.inclu
 const unallowedModels = $derived(sortedModels.filter((model) => !formModelIds.includes(model.id)))
 
 const spentLabel = $derived(project.spend ? formatAmount(project.spend.spent, display.symbol) : m.spend_not_recorded())
-const lastResetLabel = $derived(
-  project.spend?.reset_at ? formatLogTime(project.spend.reset_at) : m.spend_never_reset(),
-)
+const lastResetLabel = $derived(project.spend?.reset_at ? formatLogTime(project.spend.reset_at) : m.spend_never_reset())
 
 function toDateTimeLocal(value: string): string {
   const date = new Date(value)
@@ -229,10 +227,7 @@ async function resetSpent(): Promise<void> {
         <Switch id="project-enabled" aria-labelledby={titleId} bind:checked={formEnabled} />
       {/snippet}
     </SettingRow>
-    <SettingRow
-      title={m.projects_allow_all_models()}
-      description={m.projects_allow_all_models_help()}
-      layout="inline">
+    <SettingRow title={m.projects_allow_all_models()} description={m.projects_allow_all_models_help()} layout="inline">
       {#snippet children({ titleId, descriptionId })}
         <Switch
           id="project-allow-all-models"

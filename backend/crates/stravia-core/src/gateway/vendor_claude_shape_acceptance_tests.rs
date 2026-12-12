@@ -195,7 +195,7 @@ async fn claude_inference_uses_genuine_tls_shape_and_ordered_http1() -> anyhow::
             template_id: None,
         },
     ).await?;
-    let route = gateway
+    gateway
         .admin()
         .create_model(crate::db::models::CreateRoute {
             model_id: "local-claude".into(),

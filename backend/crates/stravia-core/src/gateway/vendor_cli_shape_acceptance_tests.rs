@@ -551,7 +551,7 @@ async fn route_key(
         metadata: json!({"id":model, "name":model, "modalities":{"input":["text"],"output":["text"]}}),
         template_id: None,
     }).await?;
-    let route = gateway
+    gateway
         .admin()
         .create_model(CreateRoute {
             model_id: route_name.into(),

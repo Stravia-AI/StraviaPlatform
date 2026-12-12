@@ -778,6 +778,7 @@ mod tests {
             ingress,
             transport: stravia_runtime_contract::hook::TransportKind::Http,
             principal: Principal::new("test-key"),
+            project_id: "project-1".into(),
             transparent_injections: None,
             cancellation: stravia_runtime_contract::CancellationToken::new(),
             inherited_media_turns: Vec::new(),

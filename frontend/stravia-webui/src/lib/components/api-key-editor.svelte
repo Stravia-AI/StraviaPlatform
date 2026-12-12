@@ -11,10 +11,9 @@ import { copyText } from '#lib/clipboard.js'
 import { DraftBaseline, DraftGuard } from '#lib/draft-guard.svelte.js'
 import { formatLogTime } from '#lib/format.js'
 
-import type { CapabilityStatus } from '#lib/capability-status.js'
 import { displayCurrency, formatAmount } from '#lib/money.js'
 
-import type { ApiKey, Route } from '#lib/types.js'
+import type { ApiKey } from '#lib/types.js'
 import DraftDiscardDialog from '#lib/components/draft-discard-dialog.svelte'
 import ExtensionSlot from '#lib/components/extension-slot.svelte'
 import PageHeader from '#lib/components/page-header.svelte'
@@ -47,25 +46,11 @@ interface Props {
   open?: boolean
   apiKey?: ApiKey
   defaultProjectId?: string
-  models: Route[]
-  webSearchStatus: CapabilityStatus
-  mediaUnderstandingStatus: CapabilityStatus
-  mediaGenerationStatus: CapabilityStatus
   presentation?: 'sheet' | 'page'
   onSaved?: () => void | Promise<void>
 }
 
-let {
-  open = $bindable(false),
-  apiKey,
-  defaultProjectId,
-  models,
-  webSearchStatus,
-  mediaUnderstandingStatus,
-  mediaGenerationStatus,
-  presentation = 'sheet',
-  onSaved,
-}: Props = $props()
+let { open = $bindable(false), apiKey, defaultProjectId, presentation = 'sheet', onSaved }: Props = $props()
 
 const queryClient = useQueryClient()
 const projectsQuery = createQuery(() => ({ queryKey: ['projects'], queryFn: admin.projects.list }))
@@ -77,9 +62,7 @@ const currency = $derived(currencyQuery.data ?? null)
 const display = $derived(displayCurrency(currency))
 let form = $state(keyForm())
 const selectedProjectLabel = $derived(
-  projects.find((project) => project.id === form.projectId)?.name ??
-    apiKey?.project_name ??
-    form.projectId,
+  projects.find((project) => project.id === form.projectId)?.name ?? apiKey?.project_name ?? form.projectId,
 )
 let saving = $state(false)
 let resettingSpend = $state(false)
@@ -209,22 +192,6 @@ async function saveKey(): Promise<void> {
 }
 </script>
 
-{#snippet unavailableLink(href: string)}
-  <a href={resolve(href)} class="text-sm text-muted-foreground underline underline-offset-2 hover:text-foreground">
-    {m.api_key_editor_platform_capability_disabled()}
-  </a>
-{/snippet}
-
-{#snippet capabilityNote(status: CapabilityStatus, href: string)}
-  {#if status === 'disabled'}
-    {@render unavailableLink(href)}
-  {:else if status === 'loading'}
-    <span class="text-sm text-muted-foreground" role="status">{m.common_settings_loading()}</span>
-  {:else if status === 'unavailable'}
-    <span class="text-sm text-destructive" role="status">{m.api_key_editor_platform_capability_unavailable()}</span>
-  {/if}
-{/snippet}
-
 {#snippet keyFields()}
   <Field.Group>
     <Field.Field>
@@ -238,7 +205,7 @@ async function saveKey(): Promise<void> {
       <Select.Root
         type="single"
         value={form.projectId}
-        onValueChange={(value) => {
+        onValueChange={(value: string) => {
           if (value) form.projectId = value
         }}>
         <Select.Trigger id="api-key-project" class="w-full">

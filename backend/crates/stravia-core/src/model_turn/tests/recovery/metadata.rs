@@ -125,7 +125,7 @@ async fn continuation_recovery_discards_failed_operation_metadata() {
         )
         .await
         .unwrap();
-    let model = admin
+    admin
         .create_model(CreateRoute {
             purpose: crate::db::models::RoutePurpose::Inference,
             model_id: "zdr-model".into(),

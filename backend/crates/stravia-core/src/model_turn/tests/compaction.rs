@@ -217,7 +217,7 @@ async fn codex_native_compaction_preserves_errors_and_account_identity() {
         .await
         .unwrap();
     add_test_provider_model(&gateway, &provider.id).await;
-    let route = gateway
+    gateway
         .admin()
         .create_model(CreateRoute {
             purpose: crate::db::models::RoutePurpose::Inference,

@@ -380,7 +380,7 @@ async fn claude_code_anthropic_streaming_native_web_search_and_multiturn_replay(
         )
         .await
         .expect("create provider model");
-    let route = admin
+    admin
         .create_model(CreateRoute {
             purpose: crate::db::models::RoutePurpose::Inference,
             model_id: "claude-search-route".into(),
@@ -746,7 +746,7 @@ async fn anthropic_native_web_search_cross_protocol_openai_upstream_non_stream()
         openai_response("Answer grounded on allowed host."),
     ])
     .await;
-    let route_id = configure_route_with_id(&gateway, "openai-backed-claude", &[openai_url]).await;
+    configure_route_with_id(&gateway, "openai-backed-claude", &[openai_url]).await;
     let key = gateway
         .admin()
         .create_api_key(crate::db::models::CreateApiKey {

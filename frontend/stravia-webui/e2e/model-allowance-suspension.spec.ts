@@ -1,7 +1,9 @@
 import { expect, test } from '@playwright/test'
 import { prepareApp } from './prepare-app'
 
-test('model allowance pauses preserve partial availability and support per-model and bulk recovery', async ({ page }) => {
+test('model allowance pauses preserve partial availability and support per-model and bulk recovery', async ({
+  page,
+}) => {
   await prepareApp(page)
   const startedAt = Date.parse('2030-01-01T12:00:00Z')
   await page.clock.install({ time: new Date(startedAt) })
@@ -12,8 +14,8 @@ test('model allowance pauses preserve partial availability and support per-model
     partial: { [encodedModel]: startedAt + 3_600_000, second: startedAt + 3_600_000, expiring: startedAt + 30_000 },
     guarded: { guarded: startedAt + 3_600_000 },
   }
-  const upstreamModels = (id: string) => (id === 'partial' ? [encodedModel, 'second', 'expiring', 'ready'] : ['guarded'])
-    .map((modelId) => ({
+  const upstreamModels = (id: string) =>
+    (id === 'partial' ? [encodedModel, 'second', 'expiring', 'ready'] : ['guarded']).map((modelId) => ({
       id: modelId,
       name: modelId,
       available: true,
@@ -24,7 +26,8 @@ test('model allowance pauses preserve partial availability and support per-model
       specification: {},
       revision: 1,
     }))
-  const activePauses = (id: string) => Object.fromEntries(Object.entries(pauses[id]).filter(([, until]) => until > fixtureNow))
+  const activePauses = (id: string) =>
+    Object.fromEntries(Object.entries(pauses[id]).filter(([, until]) => until > fixtureNow))
   const provider = (id: string) => ({
     id,
     name: id === 'partial' ? 'Partial provider' : 'Guarded provider',
@@ -37,10 +40,12 @@ test('model allowance pauses preserve partial availability and support per-model
     is_enabled: true,
     created_at: '2030-01-01T00:00:00Z',
     updated_at: '2030-01-01T00:00:00Z',
-    model_allowance_suspension: Object.keys(activePauses(id)).length > 0 ? (id === 'partial' ? 'partial' : 'all') : null,
-    allowance_suspension: id === 'guarded'
-      ? { suspended_at: '2030-01-01T00:00:00Z', triggered_keys: ['weekly'], earliest_reset_at: null }
-      : null,
+    model_allowance_suspension:
+      Object.keys(activePauses(id)).length > 0 ? (id === 'partial' ? 'partial' : 'all') : null,
+    allowance_suspension:
+      id === 'guarded'
+        ? { suspended_at: '2030-01-01T00:00:00Z', triggered_keys: ['weekly'], earliest_reset_at: null }
+        : null,
   })
   const writes: Array<{ provider: string; model: string | null; query: string }> = []
   let failNextWrite = true
@@ -58,9 +63,17 @@ test('model allowance pauses preserve partial availability and support per-model
       const id = path.split('/')[2]
       await route.fulfill({ json: { data: { models: upstreamModels(id), allowance_suspensions: activePauses(id) } } })
     } else if (path.endsWith('/models/sync-state')) {
-      await route.fulfill({ json: { data: {
-        automatic_sync: false, in_progress: false, last_check: null, has_successful_sync: true, pause_reason: null,
-      } } })
+      await route.fulfill({
+        json: {
+          data: {
+            automatic_sync: false,
+            in_progress: false,
+            last_check: null,
+            has_successful_sync: true,
+            pause_reason: null,
+          },
+        },
+      })
     } else if (path.endsWith('/model-allowance-suspension') && request.method() === 'DELETE') {
       const id = path.split('/')[2]
       const modelId = url.searchParams.get('model_id')
@@ -91,12 +104,16 @@ test('model allowance pauses preserve partial availability and support per-model
   await page.setViewportSize({ width: 1440, height: 1000 })
 
   await page.goto('/providers/partial?view=models')
-  await expect(page.locator('header').filter({ has: page.getByRole('heading', { level: 1 }) })).toContainText('Some model allowances paused')
+  await expect(page.locator('header').filter({ has: page.getByRole('heading', { level: 1 }) })).toContainText(
+    'Some model allowances paused',
+  )
   const table = page.getByRole('table', { name: 'Models from this provider' })
   const pausedRow = table.getByRole('row').filter({ hasText: encodedModel })
   const secondRow = table.getByRole('row').filter({ hasText: 'second' })
   const expiringRow = table.getByRole('row').filter({ hasText: 'expiring' })
-  await expect(table.getByRole('row').filter({ hasText: 'ready' }).getByText('Available', { exact: true })).toBeVisible()
+  await expect(
+    table.getByRole('row').filter({ hasText: 'ready' }).getByText('Available', { exact: true }),
+  ).toBeVisible()
   await expect(pausedRow).toContainText('Paused until')
   await pausedRow.getByRole('button', { name: 'Resume model', exact: true }).click()
   await expect(page.getByText('Request failed: Fixture resume failure', { exact: true })).toBeVisible()
@@ -130,7 +147,10 @@ test('model allowance pauses preserve partial availability and support per-model
   await page.getByRole('menuitem', { name: 'Resume all paused models', exact: true }).click()
   await expect(allPaused).toHaveCount(0)
   await expect(page.getByRole('button', { name: 'Allowance paused', exact: true })).toBeVisible()
-  expect(writes.slice(3).map(({ provider: id, model }) => [id, model])).toEqual([['partial', null], ['guarded', null]])
+  expect(writes.slice(3).map(({ provider: id, model }) => [id, model])).toEqual([
+    ['partial', null],
+    ['guarded', null],
+  ])
   await page.goto('/providers/guarded?view=models')
   await expect(page.getByRole('button', { name: 'Allowance paused', exact: true })).toBeVisible()
   await expect(allPaused).toHaveCount(0)

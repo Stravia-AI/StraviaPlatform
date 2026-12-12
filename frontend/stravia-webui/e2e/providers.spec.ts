@@ -1291,7 +1291,12 @@ for (const mode of ['create', 'reconnect'] as const) {
         },
       ],
       network: { base_url_field: null, extra_origins: [], field_origins: [] },
-      data_compat: { config_fields_format: 1, private_state_format: 1, credentials_format: 1, model_metadata_format: 1 },
+      data_compat: {
+        config_fields_format: 1,
+        private_state_format: 1,
+        credentials_format: 1,
+        model_metadata_format: 1,
+      },
     } satisfies ProviderMetadata
     const provider = {
       id: 'antigravity-provider',

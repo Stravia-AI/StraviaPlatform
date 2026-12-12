@@ -40,7 +40,9 @@ type ProviderDetailView = (typeof PROVIDER_DETAIL_VIEWS)[number]
 const view = $derived(parseEnumParam(page.url.searchParams, 'view', PROVIDER_DETAIL_VIEWS, 'connection'))
 const queryClient = useQueryClient()
 const providersQuery = createQuery(() => ({
-  queryKey: ['providers'], queryFn: admin.providers.list, refetchInterval: 15_000,
+  queryKey: ['providers'],
+  queryFn: admin.providers.list,
+  refetchInterval: 15_000,
 }))
 
 const providerDescriptorsQuery = createQuery(() => ({
@@ -97,7 +99,8 @@ $effect(() => {
 
 function handleProviderSaved(saved: Provider): void {
   queryClient.setQueryData<Provider[]>(['providers'], (items) =>
-    items?.map((item) => item.id === saved.id ? saved : item))
+    items?.map((item) => (item.id === saved.id ? saved : item)),
+  )
 }
 
 async function syncModels(id = providerId): Promise<ProviderModelSyncSummary | undefined> {
@@ -187,8 +190,12 @@ async function syncModels(id = providerId): Promise<ProviderModelSyncSummary | u
           {/if}
           {#if provider.allowance_suspension}<AllowanceSuspension suspension={provider.allowance_suspension} />{/if}
           {#if provider.model_allowance_suspension}
-            <StatusIndicator compact tone="warning" label={provider.model_allowance_suspension === 'partial'
-              ? m.model_allowance_partial() : m.model_allowance_all()} />
+            <StatusIndicator
+              compact
+              tone="warning"
+              label={provider.model_allowance_suspension === 'partial'
+                ? m.model_allowance_partial()
+                : m.model_allowance_all()} />
           {/if}
           {#if credentialInvalid && !provider.is_enabled}
             <Badge variant="destructive">{m.providers_credential_invalid()}</Badge>
@@ -204,9 +211,11 @@ async function syncModels(id = providerId): Promise<ProviderModelSyncSummary | u
       {/snippet}
     </PageHeader>
     {#if providersQuery.isError}
-      <RequestFailure title={m.providers_model_services_not_loaded()}
+      <RequestFailure
+        title={m.providers_model_services_not_loaded()}
         message={localizeBackendErrorMessage(providersQuery.error)}
-        retry={() => providersQuery.refetch()} retrying={providersQuery.isFetching} />
+        retry={() => providersQuery.refetch()}
+        retrying={providersQuery.isFetching} />
     {/if}
     <nav class={tabsListVariants()} data-variant="default" aria-label={m.common_model_service_details()}>
       {#each detailTabs as item (item.id)}

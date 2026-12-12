@@ -5,11 +5,7 @@ import { toast } from 'svelte-sonner'
 
 import { admin } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
-import type {
-  EffectiveHistoryRecallView,
-  EffectiveProjectConfigView,
-  FeatureOverrideMode,
-} from '#lib/types.js'
+import type { EffectiveHistoryRecallView, EffectiveProjectConfigView, FeatureOverrideMode } from '#lib/types.js'
 import StatusIndicator from '#lib/components/status-indicator.svelte'
 import { Badge } from '#lib/components/ui/badge/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
@@ -67,9 +63,7 @@ async function save(): Promise<void> {
       </div>
       <div class="flex items-center gap-2">
         <Badge variant="outline">
-          {historyRecall.mode === 'inherit'
-            ? m.projects_features_mode_inherit()
-            : m.projects_features_mode_override()}
+          {historyRecall.mode === 'inherit' ? m.projects_features_mode_inherit() : m.projects_features_mode_override()}
         </Badge>
         <StatusIndicator
           tone={historyRecall.effective.enabled ? 'healthy' : 'neutral'}
@@ -98,9 +92,10 @@ async function save(): Promise<void> {
     {#if mode === 'inherit'}
       <p class="text-sm text-muted-foreground">
         {m.projects_features_inherit_summary({
-          status: (historyRecall.global_enabled ?? historyRecall.effective.enabled)
-            ? m.common_enabled_status()
-            : m.common_disabled_status(),
+          status:
+            (historyRecall.global_enabled ?? historyRecall.effective.enabled)
+              ? m.common_enabled_status()
+              : m.common_disabled_status(),
         })}
       </p>
     {:else}

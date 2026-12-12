@@ -91,7 +91,9 @@ let {
           {@render filter.content(draft.constraints[0]?.value, (value) => onUpdateConstraint(0, { value }))}
         {:else if filter.variant === 'text'}
           {#if draft.constraints.length > 1}
-            <Select.Root type="single" bind:value={() => draft.operator, (value) => onUpdateOperator(value)}>
+            <Select.Root
+              type="single"
+              bind:value={() => draft.operator, (value: DataTableFilterOperator) => onUpdateOperator(value)}>
               <Select.Trigger class="w-full" aria-label={labels.matchMode}>
                 {draft.operator === 'and' ? labels.matchAll : labels.matchAny}
               </Select.Trigger>
@@ -109,7 +111,8 @@ let {
                 <Select.Root
                   type="single"
                   bind:value={
-                    () => constraint.matchMode, (value) => onUpdateConstraint(constraintIndex, { matchMode: value })
+                    () => constraint.matchMode,
+                    (value: DataTableFilterMatchMode) => onUpdateConstraint(constraintIndex, { matchMode: value })
                   }>
                   <Select.Trigger class="min-w-0 flex-1" aria-label={labels.matchMode}>
                     {labels.filterMatchMode(constraint.matchMode)}

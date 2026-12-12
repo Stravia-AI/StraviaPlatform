@@ -112,13 +112,10 @@ async fn expired_key_is_rejected_before_request_hook_model_rewrite() {
     .await;
     configure_route(&gateway, final_model, &[dummy_provider]).await;
 
-    let final_route = {
+    {
         let cache = gateway.model_cache.read().await;
-        cache
-            .match_model(final_model)
-            .cloned()
-            .expect("final route")
-    };
+        cache.match_model(final_model).expect("final route");
+    }
     let key = gateway
         .admin()
         .create_api_key(crate::db::models::CreateApiKey {
@@ -219,7 +216,7 @@ async fn hook_rewrite_checks_the_final_model_binding() {
     let data_dir = tempfile::tempdir().expect("temporary data directory");
     let gateway = gateway_rewriting_model(&data_dir, final_model).await;
     let dummy_provider = "http://127.0.0.1:9/v1".to_string();
-    let initial_model_id = configure_route_with_id(
+    configure_route_with_id(
         &gateway,
         initial_model,
         std::slice::from_ref(&dummy_provider),

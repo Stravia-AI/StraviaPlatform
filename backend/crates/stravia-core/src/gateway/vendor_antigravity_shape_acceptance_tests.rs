@@ -111,7 +111,7 @@ async fn antigravity_real_wasm_inference_matches_inference_capture() -> anyhow::
     gateway.admin().create_manual_provider_model(&provider.id, model, CreateManualProviderModel {
         metadata: json!({"id": model, "name": model, "modalities": {"input": ["text"], "output": ["text"]}}), template_id: None,
     }).await?;
-    let route = gateway
+    gateway
         .admin()
         .create_model(CreateRoute {
             model_id: "antigravity-shape-test".into(),
@@ -324,7 +324,7 @@ async fn native_tool_feedback_case(stream: bool, caller_tool: &str) -> anyhow::R
             },
         )
         .await?;
-    let route = gateway.admin().create_model(serde_json::from_value(json!({
+    gateway.admin().create_model(serde_json::from_value(json!({
         "model_id": "agy-native-feedback", "purpose": "inference",
         "targets": [{"backend_kind": "provider", "provider_id": provider.id, "model": model, "enabled": true, "target_retry_budget": 0}]
     }))?).await?;
@@ -1500,7 +1500,7 @@ async fn assert_antigravity_vendor_invalid_request_routing(
         config_mode: None,
         thinking_level_map: Vec::new(),
     };
-    let mixed_route = gateway
+    gateway
         .admin()
         .create_model(CreateRoute {
             model_id: "ag-mixed-route".into(),
@@ -1529,7 +1529,7 @@ async fn assert_antigravity_vendor_invalid_request_routing(
             billing: None,
         })
         .await?;
-    let ag_only_route = gateway
+    gateway
         .admin()
         .create_model(CreateRoute {
             model_id: "ag-only-route".into(),

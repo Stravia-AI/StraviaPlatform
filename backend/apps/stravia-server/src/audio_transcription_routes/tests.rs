@@ -250,7 +250,7 @@ async fn setup_stt_env(
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     // Create AudioTranscription route pointing to the worker
-    let created_route = gateway
+    gateway
         .admin()
         .create_model(CreateRoute {
             purpose: RoutePurpose::AudioTranscription,
