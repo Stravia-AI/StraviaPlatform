@@ -30,23 +30,70 @@ pub(super) fn decode(response: HttpResponse) -> Result<NativeCompactionResponse,
     })
 }
 
-/// 只在失败路径查找上游原始事件并套用 Codex 既有错误分类；成功流不重复扫描。
+/// 只在失败路径复用事件扫描，避免宿主裁剪后的 raw 丢失状态与 Retry-After。
 fn classify_upstream_error(raw: &serde_json::Value, bytes: &[u8]) -> Option<PluginError> {
-    let saw_response_event = std::str::from_utf8(bytes).is_ok_and(|text| {
-        text.replace("\r\n", "\n").split("\n\n").any(|block| {
-            block.lines().any(|line| {
-                line.strip_prefix("event:")
-                    .is_some_and(|name| name.trim() == "response.created")
-            })
-        })
-    });
-    for candidate in [Some(raw), raw.get("error"), raw.get("response")] {
-        let Some(payload) = candidate else { continue };
-        if let Some(classified) =
-            crate::classify_responses_stream_error(payload, saw_response_event)
-        {
-            return Some(classified);
+    match super::codex::scan_responses_body(bytes) {
+        Err(error) => Some(error),
+        Ok(_) => [Some(raw), raw.get("error"), raw.get("response")]
+            .into_iter()
+            .flatten()
+            .find_map(|payload| crate::classify_responses_stream_error(payload, false)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::time::Duration;
+
+    #[test]
+    fn usage_limit_compaction_sse_preserves_status_and_retry_after() {
+        let body = json!({"type": "usage_limit_reached", "message": "limited"});
+        let raw = json!({"error": body});
+        for event in ["error", "response.failed"] {
+            let mut frame = json!({"type": event, "status_code": 503,
+                "headers": {"Retry-After": "900"}});
+            if event == "error" {
+                frame["error"] = body.clone();
+            } else {
+                frame["response"] = json!({"error": body});
+            }
+            for delimiter in ["\n", "\r\n"] {
+                // 单帧且 EOF 前没有空行，也必须保留信封中的控制事实。
+                let bytes = format!("event: {event}{delimiter}data: {frame}");
+                let classified = classify_upstream_error(&raw, bytes.as_bytes()).unwrap();
+                assert_eq!(classified.upstream_status, Some(503));
+                assert_eq!(
+                    classified.kind.model_error_kind(),
+                    Some(AiErrorKind::QuotaExceeded)
+                );
+                assert_eq!(
+                    classified.kind.retry_after(),
+                    Some(Duration::from_secs(900))
+                );
+            }
         }
     }
-    None
+
+    #[test]
+    fn compaction_protected_reasoning_rejection_after_created_is_not_replayed() {
+        let raw = json!({"error": {"code": "invalid_encrypted_content"}});
+        let frame = json!({"type": "error", "error": raw["error"]});
+        let bytes = format!(
+            "event: response.created\ndata: {{\"type\":\"response.created\"}}\n\nevent: error\ndata: {frame}\n\n"
+        );
+        let classified = classify_upstream_error(&raw, bytes.as_bytes()).unwrap();
+        assert!(!matches!(
+            classified.kind,
+            stravia_vendor_sdk::ErrorKind::ProtectedReasoningRejected
+        ));
+
+        let first_frame = format!("event: error\ndata: {frame}\n\n");
+        let classified = classify_upstream_error(&raw, first_frame.as_bytes()).unwrap();
+        assert!(matches!(
+            classified.kind,
+            stravia_vendor_sdk::ErrorKind::ProtectedReasoningRejected
+        ));
+    }
 }

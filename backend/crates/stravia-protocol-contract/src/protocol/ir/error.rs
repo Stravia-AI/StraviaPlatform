@@ -101,6 +101,9 @@ pub struct AiError {
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status_code: Option<u16>,
+    /// Upstream raw Retry-After control fact, separate from the `raw` error body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after: Option<String>,
     /// Original vendor error body, preserved verbatim.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub raw: Option<Value>,
@@ -112,6 +115,7 @@ impl AiError {
             kind,
             message: message.into(),
             status_code: None,
+            retry_after: None,
             raw: None,
         }
     }
@@ -180,7 +184,47 @@ impl AiError {
         Self::new(Self::kind_from_status(status, None), message).with_status(status)
     }
 
+    /// 从 HTTP 错误体或流内信封定位嵌套的上游错误对象。
+    pub fn upstream_error_object(payload: &Value) -> Option<&Value> {
+        payload
+            .get("response")
+            .and_then(|response| response.get("error"))
+            .or_else(|| payload.get("error"))
+    }
+
+    /// 上游结构化分类字段；文案不能当作精确错误码。
+    pub fn upstream_error_discriminators(error: &Value) -> impl Iterator<Item = &str> {
+        ["type", "code"]
+            .into_iter()
+            .filter_map(|key| error.get(key)?.as_str())
+    }
+
+    /// 流内的 HTTP 状态优先取信封，其次取错误对象；跳过非 HTTP 错误状态。
+    pub fn upstream_error_status(payload: &Value, error: &Value) -> Option<u16> {
+        [
+            payload.get("status"),
+            payload.get("status_code"),
+            error.get("status"),
+            error.get("status_code"),
+        ]
+        .into_iter()
+        .find_map(|candidate| {
+            let status = u16::try_from(candidate?.as_u64()?).ok()?;
+            (400..600).contains(&status).then_some(status)
+        })
+    }
+
+    /// 按 HTTP 状态分类；错误状态下明确的结构化额度耗尽标记优先。
     pub fn kind_from_status(status: u16, raw: Option<&Value>) -> AiErrorKind {
+        if (400..600).contains(&status)
+            && raw.is_some_and(|payload| {
+                let error = Self::upstream_error_object(payload).unwrap_or(payload);
+                Self::upstream_error_discriminators(error)
+                    .any(|value| value == "usage_limit_reached")
+            })
+        {
+            return AiErrorKind::QuotaExceeded;
+        }
         if matches!(status, 400 | 429) {
             let body = raw
                 .map(Value::to_string)
@@ -226,6 +270,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn retry_after_roundtrip_preserves_control_fact_separately_from_raw() {
+        let body = serde_json::json!({"error": {"code": "usage_limit_reached"}});
+        let mut error = AiError::new(AiErrorKind::QuotaExceeded, "quota exhausted")
+            .with_status(503)
+            .with_raw(body.clone());
+        error.retry_after = Some("Wed, 21 Oct 2015 07:28:00 GMT".to_owned());
+
+        let encoded = serde_json::to_value(&error).unwrap();
+        assert_eq!(encoded["retry_after"], "Wed, 21 Oct 2015 07:28:00 GMT");
+        assert_eq!(encoded["raw"], body);
+        let decoded: AiError = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.retry_after, error.retry_after);
+        assert_eq!(decoded.status_code, Some(503));
+        assert_eq!(decoded.raw, Some(body));
+    }
+
+    #[test]
+    fn legacy_error_without_retry_after_remains_compatible() {
+        let payload = serde_json::json!({
+            "kind": "rate_limit_error",
+            "message": "rate limited",
+            "status_code": 429
+        });
+        let error: AiError = serde_json::from_value(payload.clone()).unwrap();
+        assert_eq!(error.retry_after, None);
+        assert_eq!(serde_json::to_value(&error).unwrap(), payload);
+    }
+
+    #[test]
     fn http_529_is_provider_overload() {
         assert_eq!(
             AiError::from_status(529, "overloaded").kind,
@@ -245,6 +318,67 @@ mod tests {
         assert_eq!(
             AiError::kind_from_status(429, None),
             AiErrorKind::RateLimitError
+        );
+    }
+
+    #[test]
+    fn http_errors_usage_limit_reached_is_quota_exhaustion() {
+        for status in [400, 429, 503] {
+            for field in ["type", "code"] {
+                let error = serde_json::json!({(field): "usage_limit_reached"});
+                for body in [
+                    serde_json::json!({"response": {"error": error}}),
+                    serde_json::json!({"error": error}),
+                    error,
+                ] {
+                    assert_eq!(
+                        AiError::kind_from_status(status, Some(&body)),
+                        AiErrorKind::QuotaExceeded
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn http_503_without_quota_evidence_is_service_unavailable() {
+        let body = serde_json::json!({"error": {"type": "server_error"}});
+        for raw in [None, Some(&body)] {
+            assert_eq!(
+                AiError::kind_from_status(503, raw),
+                AiErrorKind::ServiceUnavailable
+            );
+        }
+    }
+
+    #[test]
+    fn usage_limit_reached_requires_http_error_status() {
+        let body = serde_json::json!({"error": {"code": "usage_limit_reached"}});
+        for status in [200, 302, 600] {
+            assert_eq!(
+                AiError::kind_from_status(status, Some(&body)),
+                AiErrorKind::Unknown
+            );
+        }
+    }
+
+    #[test]
+    fn usage_limit_mentioned_in_message_is_not_quota_exhaustion() {
+        let body = serde_json::json!({"error": {
+            "type": "invalid_request_error",
+            "message": "unsupported parameter: usage_limit_reached"
+        }});
+        assert_eq!(
+            AiError::kind_from_status(400, Some(&body)),
+            AiErrorKind::InvalidRequest
+        );
+        assert_eq!(
+            AiError::kind_from_status(429, Some(&body)),
+            AiErrorKind::RateLimitError
+        );
+        assert_eq!(
+            AiError::kind_from_status(503, Some(&body)),
+            AiErrorKind::ServiceUnavailable
         );
     }
 }

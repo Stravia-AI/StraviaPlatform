@@ -20,7 +20,7 @@ use crate::plugin::{
 use crate::router::{RouteAttemptReservation, SelectedTarget, selected_target_key};
 use stravia_runtime_contract::Deadline;
 use stravia_runtime_contract::protocol::ir::{AiStreamDelta, request::MediaRoutingMode};
-use stravia_vendor_runtime::RuntimeEvent;
+use stravia_vendor_runtime::{RuntimeError, RuntimeEvent};
 use stravia_vendor_sdk::OperationOutput;
 
 mod precommit;
@@ -479,7 +479,20 @@ impl Operation<'_, '_> {
             failure.error = Box::new(error);
             return Err(failure);
         }
-        if let Some(failure) = self.pending_failure.take() {
+        let operation_result = operation_result.expect("operation result");
+        if let Some(mut failure) = self.pending_failure.take() {
+            // 保留预提交的上游错误体；重试与配额暂停需要插件终态携带的延迟。
+            if prepared.preserve_upstream_error
+                && failure.error.upstream_error_kind.is_some()
+                && let Err(error) = &operation_result
+                && let Some(terminal) = error.downcast_ref::<RuntimeError>()
+                && terminal.is_upstream_failure()
+            {
+                if failure.diagnostic.status_code.is_none() {
+                    failure = failure.with_status(terminal.upstream_status());
+                }
+                failure.retry_after = terminal.retry_after().or(failure.retry_after);
+            }
             return Err(failure);
         }
         let VendorExecution {
@@ -487,11 +500,9 @@ impl Operation<'_, '_> {
             publication,
             protocol,
             ..
-        } = operation_result
-            .expect("operation result")
-            .map_err(|error| {
-                classify_vendor_operation_error(error, &prepared.upstream_state, &deadline)
-            })?;
+        } = operation_result.map_err(|error| {
+            classify_vendor_operation_error(error, &prepared.upstream_state, &deadline)
+        })?;
         if protocol.trim() != prepared.protocol_hint {
             return Err(if self.lifecycle.committed {
                 AttemptFailure::terminal(

@@ -1574,10 +1574,42 @@ pub fn dispatch<G: VendorGuest>(
     output.encode_for(operation)
 }
 
+/// 为最终 guest 保留导入 world 元数据；低级 WIT 绑定导出也必须调用此宏。
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __link_vendor_imports {
+    () => {
+        // 必须把真实字节嵌入最终 guest：仅在 SDK 的 rlib 中保留元数据或指针，
+        // 无法保证链接器会提取其独立对象。编译期复制不需要任何运行时触摸。
+        // 元数据始终来自生成 world；component encoding 会按实际 core imports
+        // 裁剪未使用的导入，因此无需手写或维护另一份 WIT 契约。
+        #[cfg(target_arch = "wasm32")]
+        #[used]
+        #[unsafe(link_section = "component-type:stravia-vendor-sdk:state-imports")]
+        static __STRAVIA_STATE_IMPORT_COMPONENT_TYPE: [u8; $crate::__STATE_IMPORT_COMPONENT_TYPE
+            .len()] = $crate::__STATE_IMPORT_COMPONENT_TYPE;
+
+        #[cfg(target_arch = "wasm32")]
+        #[used]
+        #[unsafe(link_section = "component-type:stravia-vendor-sdk:codec-imports")]
+        static __STRAVIA_CODEC_IMPORT_COMPONENT_TYPE: [u8; $crate::__CODEC_IMPORT_COMPONENT_TYPE
+            .len()] = $crate::__CODEC_IMPORT_COMPONENT_TYPE;
+
+        #[cfg(target_arch = "wasm32")]
+        #[used]
+        #[unsafe(link_section = "component-type:stravia-vendor-sdk:platform-imports")]
+        static __STRAVIA_PLATFORM_IMPORT_COMPONENT_TYPE: [u8;
+            $crate::__PLATFORM_IMPORT_COMPONENT_TYPE.len()] =
+            $crate::__PLATFORM_IMPORT_COMPONENT_TYPE;
+    };
+}
+
 /// Register one [`VendorGuest`] implementation as the component export.
 #[macro_export]
 macro_rules! export_vendor {
     ($guest:ty) => {
+        $crate::__link_vendor_imports!();
+
         struct __StraviaVendorExport;
 
         impl $crate::wit::Guest for __StraviaVendorExport {

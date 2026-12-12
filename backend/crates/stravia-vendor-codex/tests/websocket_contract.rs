@@ -10,7 +10,7 @@ use parking_lot::Mutex;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use stravia_runtime_contract::protocol::ir::{
-    AiItem, AiRequest, AiStreamDelta, CacheRetention, Continuation, MessageContent,
+    AiErrorKind, AiItem, AiRequest, AiStreamDelta, CacheRetention, Continuation, MessageContent,
     ReasoningSummary, Role, ServiceTier,
 };
 use stravia_runtime_contract::{CancellationToken, Deadline};
@@ -28,12 +28,16 @@ use stravia_vendor_sdk::{
     OperationOutput, ProviderSnapshot,
 };
 
-/// 只从全量供应商 manifest 定位组件，避免误用遗留的单独构建产物。
+/// 从显式开发 manifest 或默认全量产物索引定位组件，避免误用遗留构建。
 fn codex_artifact() -> std::path::PathBuf {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../..")
-        .join("target/vendor-plugins-all");
-    let manifest_path = dir.join("manifest.json");
+    let manifest_path = std::env::var_os("STRAVIA_DEV_VENDOR_MANIFEST")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../..")
+                .join("target/vendor-plugins-all/manifest.json")
+        });
+    let dir = manifest_path.parent().expect("vendor manifest directory");
     let bytes = std::fs::read(&manifest_path).unwrap_or_else(|error| {
         panic!(
             "cannot read {} ({error}); run task build:vendors:all",
@@ -68,6 +72,7 @@ struct LoopbackResponse {
     client: reqwest::Client,
     request: Mutex<Option<reqwest::Request>>,
     response: tokio::sync::OnceCell<tokio::sync::Mutex<reqwest::Response>>,
+    coalesce_body: bool,
 }
 
 impl LoopbackResponse {
@@ -103,15 +108,19 @@ impl HostHttpResponse for LoopbackResponse {
             .collect())
     }
     async fn read_body(&self) -> Result<Option<Vec<u8>>, HostFailure> {
-        Ok(self
-            .response()
-            .await?
-            .lock()
-            .await
-            .chunk()
-            .await
-            .map_err(http_failure)?
-            .map(|chunk| chunk.to_vec()))
+        let mut response = self.response().await?.lock().await;
+        let Some(chunk) = response.chunk().await.map_err(http_failure)? else {
+            return Ok(None);
+        };
+        let mut body = chunk.to_vec();
+        if self.coalesce_body {
+            // Keep the regression's text and failed frame in one codec push,
+            // independent of how the loopback TCP connection splits the body.
+            while let Some(chunk) = response.chunk().await.map_err(http_failure)? {
+                body.extend_from_slice(&chunk);
+            }
+        }
+        Ok(Some(body))
     }
 }
 
@@ -230,6 +239,7 @@ struct LoopbackServices {
     state: TestState,
     deltas: Mutex<Vec<AiStreamDelta>>,
     incremental: tokio::sync::Notify,
+    coalesce_body: bool,
 }
 
 #[async_trait]
@@ -270,6 +280,7 @@ impl HostServices for LoopbackServices {
             client: self.client.clone(),
             request: Mutex::new(Some(builder.build().map_err(http_failure)?)),
             response: tokio::sync::OnceCell::new(),
+            coalesce_body: self.coalesce_body,
         }))
     }
     async fn ws_connect(
@@ -360,6 +371,51 @@ async fn http_malformed_and_truncated_sse_fail() {
 #[ignore = "requires task build:vendors:all"]
 async fn http_non_success_json_keeps_status() {
     http_case("error").await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires task build:vendors:all"]
+async fn http_usage_limit_reports_suspension_facts() {
+    for case in [
+        "usage-limit",
+        "inline-usage-limit",
+        "inline-sse-usage-limit",
+        "inline-finish-usage-limit",
+        "compact-usage-limit",
+        "compact-sse-usage-limit",
+    ] {
+        http_case(case).await;
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires task build:vendors:all"]
+async fn http_sse_usage_limit_preserves_text_and_usage_before_error() {
+    http_case("ordinary-sse-usage-limit").await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires task build:vendors:all"]
+async fn http_sse_usage_limit_retains_retry_after_without_reset() {
+    for case in [
+        "ordinary-sse-retry-after-usage-limit",
+        "inline-sse-retry-after-usage-limit",
+        "compact-sse-retry-after-usage-limit",
+    ] {
+        http_case(case).await;
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires task build:vendors:all"]
+async fn http_503_usage_limit_reports_suspension_facts() {
+    for case in [
+        "http-503-usage-limit",
+        "inline-http-503-usage-limit",
+        "compact-http-503-usage-limit",
+    ] {
+        http_case(case).await;
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -525,6 +581,33 @@ async fn reset_credit_remains_usable_with_ordinary_usage_available() {
 
 async fn http_case(case: &'static str) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let usage_limit = case.ends_with("usage-limit");
+    let retry_after_only = case.contains("retry-after");
+    let unavailable = retry_after_only || case.contains("503");
+    let rejection = usage_limit.then(|| {
+        let mut rejection = usage_limit_rejection();
+        if unavailable {
+            rejection["status_code"] = 503.into();
+            rejection["error"]
+                .as_object_mut()
+                .unwrap()
+                .remove("resets_at");
+            if retry_after_only {
+                rejection["error"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("resets_in_seconds");
+                rejection["headers"] = serde_json::json!({"Retry-After": "900"});
+            } else {
+                rejection["error"]["code"] = "usage_limit_reached".into();
+                rejection["error"]["resets_in_seconds"] = 3600.into();
+            }
+        }
+        rejection
+    });
+    let expected_error_body = rejection
+        .as_ref()
+        .map(|rejection| serde_json::json!({"error": rejection["error"]}));
     let (runtime, plugin) = load_codex().await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
@@ -534,6 +617,7 @@ async fn http_case(case: &'static str) {
         state: TestState::default(),
         deltas: Mutex::new(Vec::new()),
         incremental: tokio::sync::Notify::new(),
+        coalesce_body: case == "ordinary-sse-usage-limit",
     });
     let observed = Arc::clone(&services);
     let server = tokio::spawn(async move {
@@ -684,6 +768,83 @@ async fn http_case(case: &'static str) {
             assert_eq!(body["reasoning"]["effort"], "high");
             assert!(body.get("top_logprobs").is_none());
         }
+        if usage_limit {
+            let rejection = rejection.expect("usage-limit fixture");
+            let (status, headers, payload) = match case {
+                "ordinary-sse-usage-limit" => {
+                    // This request must exercise ordinary inference, not the inline collector.
+                    assert!(body.get("context_management").is_none());
+                    assert!(
+                        !body["input"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|item| { item["type"] == "compaction_trigger" })
+                    );
+                    let mut created =
+                        response_resource("in_progress", serde_json::json!([]), "resp_quota");
+                    created["usage"] = Value::Null;
+                    let mut failed =
+                        response_resource("failed", serde_json::json!([]), "resp_quota");
+                    failed["error"] = rejection["error"].clone();
+                    let events = [
+                        serde_json::json!({"type":"response.created","sequence_number":0,"response":created}),
+                        serde_json::json!({"type":"response.output_item.added","sequence_number":1,"output_index":0,"item":{"type":"message","id":"msg_quota","status":"in_progress","role":"assistant","content":[]}}),
+                        serde_json::json!({"type":"response.content_part.added","sequence_number":2,"output_index":0,"content_index":0,"item_id":"msg_quota","part":{"type":"output_text","text":"","annotations":[],"logprobs":[]}}),
+                        serde_json::json!({"type":"response.output_text.delta","sequence_number":3,"output_index":0,"content_index":0,"item_id":"msg_quota","delta":"hello"}),
+                        serde_json::json!({"type":"response.failed","sequence_number":4,"status_code":429,"response":failed}),
+                    ];
+                    // The failed frame yields Usage then StreamError in one decode batch;
+                    // the same HTTP body also carries the earlier text delta.
+                    let payload = events
+                        .iter()
+                        .map(|event| {
+                            format!(
+                                "event: {}\ndata: {event}\n\n",
+                                event["type"].as_str().unwrap()
+                            )
+                        })
+                        .collect::<String>();
+                    ("200 OK", "Content-Type: text/event-stream\r\n", payload)
+                }
+                "inline-sse-usage-limit"
+                | "compact-sse-usage-limit"
+                | "ordinary-sse-retry-after-usage-limit"
+                | "inline-sse-retry-after-usage-limit"
+                | "compact-sse-retry-after-usage-limit" => (
+                    "200 OK",
+                    "Content-Type: text/event-stream\r\n",
+                    format!("event: error\ndata: {rejection}\n\n"),
+                ),
+                "inline-finish-usage-limit" => {
+                    let created = serde_json::json!({"type": "response.created",
+                        "response": response_resource("in_progress", serde_json::json!([]), "resp_quota")});
+                    let mut failed =
+                        response_resource("failed", serde_json::json!([]), "resp_quota");
+                    failed["error"] = rejection["error"].clone();
+                    let failed = serde_json::json!({"type": "response.failed", "status_code": 429, "response": failed});
+                    (
+                        "200 OK",
+                        "Content-Type: text/event-stream\r\n",
+                        // 最后一帧没有分隔符，交给解码器的 finish 处理。
+                        format!(
+                            "event: response.created\ndata: {created}\n\nevent: response.failed\ndata: {failed}"
+                        ),
+                    )
+                }
+                _ => (
+                    if unavailable {
+                        "503 Service Unavailable"
+                    } else {
+                        "429 Too Many Requests"
+                    },
+                    "Content-Type: application/json\r\nRetry-After: 60\r\n",
+                    serde_json::json!({"error": rejection["error"]}).to_string(),
+                ),
+            };
+            socket.write_all(format!("HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{payload}", payload.len()).as_bytes()).await.unwrap();
+            return;
+        }
         if matches!(
             case,
             "error"
@@ -730,10 +891,9 @@ async fn http_case(case: &'static str) {
                 "truncated" => format!("event: response.created\ndata: {}\n\n", serde_json::json!({"type":"response.created","sequence_number":0,"response":response_resource("in_progress",serde_json::json!([]),"resp_http")})),
                 _ => unreachable!(),
             };
-            let status = if matches!(case, "error" | "compact-error") {
-                "400 Bad Request"
-            } else {
-                "200 OK"
+            let status = match case {
+                "error" | "compact-error" => "400 Bad Request",
+                _ => "200 OK",
             };
             socket.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}", payload.len()).as_bytes()).await.unwrap();
             return;
@@ -823,6 +983,8 @@ async fn http_case(case: &'static str) {
     }
     if case == "compact-explicit" {
         inference.instructions = Some("explicit summary rules".into());
+    }
+    if case == "compact-explicit" || case.starts_with("inline-") {
         inference.parameters.compaction =
             Some(stravia_runtime_contract::protocol::ir::CompactionControl {
                 threshold_tokens: Some(4096),
@@ -858,6 +1020,66 @@ async fn http_case(case: &'static str) {
         .execute(&plugin, "codex", operation, encoded, scope)
         .await;
     server.await.expect("loopback upstream");
+    if usage_limit {
+        // 订阅额度在窗口重置前不会恢复：宿主据此暂停该模型，而不是按普通 429 冷却后重试。
+        let Err(error) = &result else {
+            panic!("{result:?}")
+        };
+        assert_eq!(
+            error.model_error_kind(),
+            Some(AiErrorKind::QuotaExceeded),
+            "{case}: {error:?}"
+        );
+        assert_eq!(
+            error.upstream_status(),
+            Some(if unavailable { 503 } else { 429 }),
+            "{case}"
+        );
+        let retry_after = if retry_after_only {
+            900
+        } else if unavailable {
+            3600
+        } else {
+            446985
+        };
+        assert_eq!(
+            error.retry_after(),
+            Some(Duration::from_secs(retry_after)),
+            "{case}"
+        );
+        let projected = services.deltas.lock();
+        let raw = projected.iter().find_map(|delta| match delta {
+            AiStreamDelta::StreamError { error } => error.raw.as_ref(),
+            _ => None,
+        });
+        let preserves_error = case.starts_with("inline-")
+            || (case.starts_with("compact-") && !case.starts_with("compact-sse-"));
+        let expected = preserves_error.then_some(expected_error_body.as_ref().unwrap());
+        assert_eq!(raw, expected, "{case}");
+        if case == "ordinary-sse-usage-limit" {
+            let text_index = projected.iter().position(|delta| {
+                matches!(delta, AiStreamDelta::TextDelta(text) | AiStreamDelta::TextDeltaWithMetadata { text, .. } if text == "hello")
+            }).expect("ordinary inference emits text before the failed frame");
+            let (usage_index, usage) = projected
+                .iter()
+                .enumerate()
+                .find_map(|(index, delta)| match delta {
+                    AiStreamDelta::Usage(usage) => Some((index, usage)),
+                    _ => None,
+                })
+                .expect("ordinary inference emits usage from the failed frame");
+            assert_eq!(usage.prompt_tokens, 10);
+            assert_eq!(usage.completion_tokens, 20);
+            assert_eq!(usage.total_tokens, 30);
+            assert!(text_index < usage_index, "{projected:?}");
+            assert!(
+                !projected
+                    .iter()
+                    .any(|delta| matches!(delta, AiStreamDelta::Done { .. }))
+            );
+        }
+        return;
+    }
     if matches!(case, "error" | "compact-error") {
         assert!(
             matches!(
@@ -980,6 +1202,8 @@ struct Recording {
     handshake_headers: Mutex<Vec<Field>>,
     /// Ordered "started" / "failed" / "completed" lifecycle events.
     events: Mutex<Vec<&'static str>>,
+    /// Canonical deltas the plugin emitted to the host.
+    deltas: Mutex<Vec<AiStreamDelta>>,
 }
 
 struct ConnectionRecord {
@@ -1237,6 +1461,10 @@ impl HostServices for MockServices {
     async fn emit_event(&self, event: RuntimeEvent) -> Result<(), HostFailure> {
         let label = match event {
             RuntimeEvent::UpstreamStarted => Some("started"),
+            RuntimeEvent::Delta(delta) => {
+                self.recorded.deltas.lock().push(delta);
+                None
+            }
             RuntimeEvent::Failed { .. } => Some("failed"),
             RuntimeEvent::Completed => Some("completed"),
             _ => None,
@@ -2515,6 +2743,149 @@ fn continuation_rejection() -> String {
         "error": {"type": "invalid_request_error", "message": "Invalid `previous_response_id`."}
     })
     .to_string()
+}
+
+/// 线上真实帧：HTTP 状态码与包装响应头在顶层，重置时间在错误体内。
+fn usage_limit_rejection() -> Value {
+    serde_json::json!({
+        "type": "error",
+        "status_code": 429,
+        "error": {
+            "type": "usage_limit_reached",
+            "message": "The usage limit has been reached",
+            "plan_type": "prolite",
+            "resets_at": 1797493573,
+            "limit_window_minutes": 10080,
+            "resets_in_seconds": 446985
+        },
+        "headers": {"X-Codex-Primary-Reset-After-Seconds": "446986"}
+    })
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires task build:vendors:all"]
+async fn websocket_usage_limit_preserves_usage_before_error() {
+    let (runtime, plugin) = load_codex().await;
+    let recorded = Arc::new(Recording::default());
+    let rejection = usage_limit_rejection();
+    let mut created = response_resource("in_progress", serde_json::json!([]), "resp_quota");
+    created["usage"] = Value::Null;
+    let mut failed = response_resource("failed", serde_json::json!([]), "resp_quota");
+    failed["error"] = rejection["error"].clone();
+    let result = execute_once(
+        &runtime,
+        &plugin,
+        codex_provider(),
+        request(),
+        vec![
+            serde_json::json!({
+                "type": "response.created", "sequence_number": 0, "response": created
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "response.failed", "sequence_number": 1,
+                "status_code": 429, "response": failed
+            })
+            .to_string(),
+        ],
+        &recorded,
+    )
+    .await;
+    let Err(error) = &result else {
+        panic!("{result:?}")
+    };
+    assert_eq!(
+        error.model_error_kind(),
+        Some(AiErrorKind::QuotaExceeded),
+        "{error:?}"
+    );
+    assert_eq!(error.upstream_status(), Some(429), "{error:?}");
+    assert_eq!(
+        error.retry_after(),
+        Some(Duration::from_secs(446985)),
+        "{error:?}"
+    );
+    assert_eq!(recorded.connections.lock().len(), 1);
+    assert_eq!(recorded.sent.lock().len(), 1);
+    let deltas = recorded.deltas.lock();
+    let usage = deltas
+        .iter()
+        .find_map(|delta| match delta {
+            AiStreamDelta::Usage(usage) => Some(usage),
+            _ => None,
+        })
+        .expect("ordinary WebSocket inference emits usage from the failed frame");
+    assert_eq!(usage.prompt_tokens, 10);
+    assert_eq!(usage.completion_tokens, 20);
+    assert_eq!(usage.total_tokens, 30);
+    // Ordinary inference returns the classified terminal error without exposing its raw body.
+    assert!(!deltas.iter().any(|delta| matches!(
+        delta,
+        AiStreamDelta::StreamError { .. } | AiStreamDelta::Done { .. }
+    )));
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires task build:vendors:all"]
+async fn websocket_usage_limit_reports_suspension_facts() {
+    let (runtime, plugin) = load_codex().await;
+    // inline 触发器让插件保留上游错误体。
+    let mut compacting = AiRequest::new("gpt-6-astra", vec![user_item("history")]);
+    compacting.items.push(AiItem {
+        role: Role::User,
+        content: MessageContent::Blocks(vec![
+            stravia_runtime_contract::protocol::ir::ContentBlock::CompactionTrigger {},
+        ]),
+        tool_calls: None,
+        tool_call_id: None,
+        meta: None,
+    });
+    let rejection = usage_limit_rejection();
+    let expected_body = serde_json::json!({"error": rejection["error"]});
+    for (request, preserves_upstream_error) in [(request(), false), (compacting, true)] {
+        let recorded = Arc::new(Recording::default());
+        let result = execute_once(
+            &runtime,
+            &plugin,
+            codex_provider(),
+            request,
+            vec![rejection.to_string()],
+            &recorded,
+        )
+        .await;
+        // 订阅额度在窗口重置前不会恢复：宿主据此暂停该模型，而不是按普通 429 冷却后重试。
+        let Err(error) = &result else {
+            panic!("{result:?}")
+        };
+        assert_eq!(
+            error.model_error_kind(),
+            Some(AiErrorKind::QuotaExceeded),
+            "preserves_upstream_error={preserves_upstream_error}: {error:?}"
+        );
+        assert_eq!(error.upstream_status(), Some(429), "{error:?}");
+        assert_eq!(
+            error.retry_after(),
+            Some(Duration::from_secs(446985)),
+            "preserves_upstream_error={preserves_upstream_error}: {error:?}"
+        );
+        // 插件只发送一次并把精确事实交给宿主，不自行重连或重发。
+        assert_eq!(recorded.connections.lock().len(), 1);
+        assert_eq!(recorded.sent.lock().len(), 1);
+        // 保留模式下错误体不变，包装响应头不进入客户端错误体。
+        let deltas = recorded.deltas.lock();
+        let stream_error = deltas.iter().find_map(|delta| match delta {
+            AiStreamDelta::StreamError { error } => Some(error),
+            _ => None,
+        });
+        if preserves_upstream_error {
+            assert_eq!(
+                stream_error.expect("preserved stream error").raw.as_ref(),
+                Some(&expected_body)
+            );
+        } else {
+            assert!(stream_error.is_none(), "{deltas:?}");
+        }
+    }
 }
 
 fn input_texts(frame: &serde_json::Value) -> Vec<String> {

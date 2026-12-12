@@ -11,24 +11,22 @@ pub(super) fn stream_error_kind(error: &AiError) -> AiErrorKind {
     if !matches!(error.kind, AiErrorKind::StreamMidError) {
         return error.kind.clone();
     }
+    let upstream = error.raw.as_ref().and_then(AiError::upstream_error_object);
+    if upstream.is_some_and(|error| {
+        AiError::upstream_error_discriminators(error).any(|value| value == "usage_limit_reached")
+    }) {
+        return AiErrorKind::QuotaExceeded;
+    }
     if let Some(status) = error.status_code.filter(|status| *status >= 400) {
         return AiError::kind_from_status(status, error.raw.as_ref());
     }
-    let Some(upstream) = error
-        .raw
-        .as_ref()
-        .and_then(|raw| raw.pointer("/response/error").or_else(|| raw.get("error")))
-    else {
+    let Some(upstream) = upstream else {
         return error.kind.clone();
     };
     if AiError::kind_from_status(429, upstream.get("code")) == AiErrorKind::QuotaExceeded {
         return AiErrorKind::QuotaExceeded;
     }
-    for discriminator in [upstream.get("type"), upstream.get("code")]
-        .into_iter()
-        .flatten()
-        .filter_map(serde_json::Value::as_str)
-    {
+    for discriminator in AiError::upstream_error_discriminators(upstream) {
         let classified = match discriminator {
             "authentication_error" => Some(AiErrorKind::AuthenticationError),
             "authorization_error" | "permission_error" | "permission_denied" => {

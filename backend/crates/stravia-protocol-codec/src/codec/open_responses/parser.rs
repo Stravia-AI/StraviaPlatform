@@ -15,6 +15,7 @@ use stravia_runtime_contract::protocol::ir::Role;
 use stravia_runtime_contract::protocol::ir::request::ToolCall;
 use stravia_runtime_contract::protocol::ir::usage::Usage;
 use stravia_runtime_contract::protocol::ir::vendor_ext::OPEN_RESPONSES_PROVIDER_STORE_META;
+use stravia_runtime_contract::protocol::ir::{AiError, AiErrorKind};
 
 pub(super) const DATED_EVENT_TYPES: &[&str] = &[
     "error",
@@ -1429,30 +1430,33 @@ impl ResponsesStreamParser {
                         deltas.push(AiStreamDelta::Usage(usage));
                     }
                 }
-                let error = payload
-                    .pointer("/response/error")
-                    .or_else(|| payload.get("error"))
-                    .unwrap_or(payload);
+                let error = AiError::upstream_error_object(payload).unwrap_or(payload);
                 let message = error
                     .get("message")
                     .and_then(Value::as_str)
                     .unwrap_or("upstream Open Responses stream failed");
-                let status = payload
-                    .get("status")
-                    .or_else(|| error.get("status"))
-                    .or_else(|| error.get("status_code"))
-                    .and_then(Value::as_u64)
-                    .and_then(|value| u16::try_from(value).ok());
+                let status = AiError::upstream_error_status(payload, error);
                 if !self.saw_error {
                     self.saw_error = true;
-                    let mut error = stravia_runtime_contract::protocol::ir::AiError::new(
-                        stravia_runtime_contract::protocol::ir::AiErrorKind::StreamMidError,
-                        message,
-                    )
-                    .with_raw(serde_json::json!({ "error": error }));
+                    // 保留错误体，流信封（含包装响应头）不属于客户端的错误体。
+                    let mut error = AiError::new(AiErrorKind::StreamMidError, message)
+                        .with_raw(serde_json::json!({ "error": error }));
                     if let Some(status) = status {
                         error = error.with_status(status);
                     }
+                    error.retry_after = payload
+                        .get("headers")
+                        .and_then(Value::as_object)
+                        .and_then(|headers| {
+                            headers.iter().find_map(|(name, value)| {
+                                if name.eq_ignore_ascii_case("retry-after") {
+                                    value.as_str()
+                                } else {
+                                    None
+                                }
+                            })
+                        })
+                        .map(str::to_owned);
                     error.kind = super::stream_error_kind(&error);
                     deltas.push(AiStreamDelta::StreamError { error });
                 }

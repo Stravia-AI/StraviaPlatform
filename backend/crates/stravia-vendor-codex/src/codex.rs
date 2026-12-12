@@ -1667,14 +1667,8 @@ pub(super) fn infer_websocket(
 
     let mut observe_metadata = |event: &Value| {
         if event.get("type").and_then(Value::as_str) == Some("response.metadata")
-            && let Some(headers) = event.get("headers").and_then(Value::as_object)
+            && let Some(fields) = super::wrapped_response_headers(event)
         {
-            let mut fields = stravia_vendor_sdk::net::Fields::new();
-            for (name, value) in headers {
-                if let Some(value) = value.as_str() {
-                    fields.append(name, value.as_bytes());
-                }
-            }
             record_sticky_turn_state(provider, &fields)?;
         }
         Ok(())
@@ -1800,13 +1794,17 @@ pub(super) fn scan_responses_body(
 ) -> Result<(Vec<Value>, Value), stravia_vendor_sdk::PluginError> {
     let text = std::str::from_utf8(bytes)
         .map_err(|_| retryable("Codex returned non-UTF-8 response data"))?;
-    if !text.trim_start().starts_with("data:") && !text.contains("\nevent:") {
+    if !text.trim_start().starts_with("data:")
+        && !text.trim_start().starts_with("event:")
+        && !text.contains("\nevent:")
+    {
         let response =
             serde_json::from_str(text).map_err(|_| retryable("Codex returned malformed JSON"))?;
         return Ok((Vec::new(), response));
     }
     let normalized = text.replace("\r\n", "\n");
     let mut output_items = Vec::new();
+    let mut saw_response_event = false;
     for block in normalized.split("\n\n") {
         let mut event = None;
         let mut data = String::new();
@@ -1828,6 +1826,7 @@ pub(super) fn scan_responses_body(
         let event = event
             .or_else(|| payload.get("type").and_then(Value::as_str))
             .unwrap_or_default();
+        saw_response_event |= event == "response.created";
         match event {
             "response.output_item.done" => {
                 if let Some(item) = payload.get("item") {
@@ -1839,6 +1838,11 @@ pub(super) fn scan_responses_body(
                 return Ok((output_items, response));
             }
             "error" | "response.failed" | "response.incomplete" => {
+                if let Some(classified) =
+                    super::classify_responses_stream_error(&payload, saw_response_event)
+                {
+                    return Err(classified);
+                }
                 return Err(stravia_vendor_common::common::model_error(
                     response_failure_kind(&payload),
                     "Codex response stream failed",

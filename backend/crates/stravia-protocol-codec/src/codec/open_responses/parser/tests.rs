@@ -494,6 +494,172 @@ fn stream_error_classification_prevents_permanent_replays() {
 }
 
 #[test]
+fn usage_limit_reached_is_quota_exhaustion_with_top_level_status() {
+    use stravia_runtime_contract::protocol::ir::AiErrorKind;
+
+    // Codex 把 HTTP 拒绝放进流内错误帧：状态码在顶层，与 error 平级。
+    let frames = [
+        (
+            serde_json::json!({
+                "type": "error",
+                "status_code": 429,
+                "error": {
+                    "type": "usage_limit_reached",
+                    "message": "The usage limit has been reached",
+                    "resets_at": 1797493573,
+                    "resets_in_seconds": 446985
+                }
+            }),
+            Some(429),
+        ),
+        (
+            serde_json::json!({
+                "type": "error", "status": null, "status_code": 65536,
+                "error": {"status": "failed", "status_code": 429,
+                    "type": "rate_limit_error", "code": "usage_limit_reached"}
+            }),
+            Some(429),
+        ),
+        (
+            serde_json::json!({
+                "type": "error",
+                "error": {"code": "usage_limit_reached", "message": "The usage limit has been reached"}
+            }),
+            None,
+        ),
+    ];
+    for (frame, expected_status) in frames {
+        let deltas = ResponsesStreamParser::new()
+            .parse_chunk(&format!("event: error\ndata: {frame}\n\n"))
+            .expect("upstream usage limit event");
+        let error = deltas
+            .iter()
+            .find_map(|delta| match delta {
+                AiStreamDelta::StreamError { error } => Some(error),
+                _ => None,
+            })
+            .expect("canonical stream failure");
+        assert_eq!(error.kind, AiErrorKind::QuotaExceeded);
+        assert_eq!(error.status_code, expected_status);
+        assert_eq!(error.retry_after, None);
+        assert_eq!(
+            error.raw,
+            Some(serde_json::json!({ "error": frame["error"] }))
+        );
+        assert!(!error.is_retryable());
+    }
+}
+
+#[test]
+fn stream_errors_preserve_case_insensitive_retry_after_without_leaking_headers() {
+    for event in ["error", "response.failed"] {
+        for header_name in ["Retry-After", "retry-after"] {
+            let upstream_error = serde_json::json!({
+                "type": "usage_limit_reached",
+                "message": "The usage limit has been reached",
+            });
+            let mut payload = serde_json::json!({
+                "type": event,
+                "status_code": 503,
+                "headers": {
+                    header_name: "900",
+                    "X-Private-Upstream-Header": "must not reach the client",
+                },
+            });
+            let mut parser = ResponsesStreamParser::new();
+            if event == "response.failed" {
+                parser
+                    .parse_chunk(&sse_event(
+                        "response.created",
+                        &serde_json::json!({
+                            "type": "response.created",
+                            "response": { "id": "resp_quota", "model": "model" },
+                        })
+                        .to_string(),
+                    ))
+                    .expect("created event");
+                payload["response"] = serde_json::json!({
+                    "id": "resp_quota",
+                    "model": "model",
+                    "status": "failed",
+                    "error": upstream_error,
+                    "usage": { "input_tokens": 12, "output_tokens": 3, "total_tokens": 15 },
+                });
+            } else {
+                payload["error"] = upstream_error.clone();
+            }
+            let deltas = parser
+                .parse_chunk(&sse_event(event, &payload.to_string()))
+                .expect("upstream quota failure");
+            let error = if event == "response.failed" {
+                let [
+                    AiStreamDelta::Usage(usage),
+                    AiStreamDelta::StreamError { error },
+                ] = deltas.as_slice()
+                else {
+                    panic!("failed response must emit usage before its error: {deltas:?}");
+                };
+                assert_eq!(usage.prompt_tokens, 12);
+                assert_eq!(usage.completion_tokens, 3);
+                assert_eq!(usage.total_tokens, 15);
+                error
+            } else {
+                let [AiStreamDelta::StreamError { error }] = deltas.as_slice() else {
+                    panic!("expected one stream error: {deltas:?}");
+                };
+                error
+            };
+            assert_eq!(error.kind, AiErrorKind::QuotaExceeded);
+            assert_eq!(error.status_code, Some(503));
+            assert_eq!(error.retry_after.as_deref(), Some("900"));
+            assert_eq!(
+                error.raw,
+                Some(serde_json::json!({ "error": upstream_error }))
+            );
+            assert!(!error.is_retryable());
+        }
+    }
+}
+
+#[test]
+fn stream_errors_ignore_non_string_retry_after_headers() {
+    for header_value in [
+        Value::Null,
+        serde_json::json!(900),
+        serde_json::json!(true),
+        serde_json::json!(["900"]),
+        serde_json::json!({ "value": "900" }),
+    ] {
+        let upstream_error = serde_json::json!({
+            "type": "usage_limit_reached",
+            "message": "The usage limit has been reached",
+        });
+        let payload = serde_json::json!({
+            "type": "error",
+            "status_code": 503,
+            "headers": {
+                "Retry-After": header_value,
+                "X-Private-Upstream-Header": "must not reach the client",
+            },
+            "error": upstream_error,
+        });
+        let deltas = ResponsesStreamParser::new()
+            .parse_chunk(&sse_event("error", &payload.to_string()))
+            .expect("upstream error with non-string retry header");
+        let [AiStreamDelta::StreamError { error }] = deltas.as_slice() else {
+            panic!("expected one stream error: {deltas:?}");
+        };
+        assert_eq!(error.kind, AiErrorKind::QuotaExceeded);
+        assert_eq!(error.status_code, Some(503));
+        assert_eq!(error.retry_after, None);
+        assert_eq!(
+            error.raw,
+            Some(serde_json::json!({ "error": upstream_error }))
+        );
+    }
+}
+
+#[test]
 fn stream_accepts_known_codex_response_resource_extensions() {
     let response = dated_response(serde_json::json!({
         "id": "resp_codex",

@@ -1403,10 +1403,12 @@ fn response_metadata_heap_bytes(response: &AiResponse) -> usize {
         message,
         status_code: _,
         raw,
+        retry_after,
     }) = error
     {
         bytes = bytes
             .saturating_add(message.capacity())
+            .saturating_add(option_string_bytes(retry_after))
             .saturating_add(raw.as_ref().map_or(0, json_heap_bytes));
     }
     bytes

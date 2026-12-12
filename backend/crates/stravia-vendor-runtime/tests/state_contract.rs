@@ -302,6 +302,28 @@ fn input(mode: &str) -> OperationInput {
     }
 }
 
+#[test]
+fn unused_sdk_helpers_do_not_require_host_interfaces() {
+    let engine = wasmtime::Engine::new(wasmtime::Config::new().wasm_component_model(true)).unwrap();
+    let component = wasmtime::component::Component::from_file(
+        &engine,
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../target/vendor-test-fixtures/lifecycle-v1.wasm"),
+    )
+    .expect("build lifecycle-v1 fixture first");
+    let imports = component
+        .component_type()
+        .imports(&engine)
+        .map(|(name, _)| name.to_owned())
+        .collect::<Vec<_>>();
+    for namespace in ["stravia:state/", "stravia:codec/", "stravia:platform/"] {
+        assert!(
+            !imports.iter().any(|name| name.starts_with(namespace)),
+            "unused SDK helper requires {namespace}: {imports:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn sdk_state_roundtrip_failures_and_resource_cleanup() {
     let bytes = std::fs::read(

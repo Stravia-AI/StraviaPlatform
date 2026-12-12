@@ -9,13 +9,16 @@ mod messages {
 }
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use serde_json::Value;
 use stravia_protocol_contract::protocol::ids::OPEN_RESPONSES_2026_04_24;
-use stravia_protocol_contract::protocol::ir::{AiRequest, ServiceTier};
+use stravia_protocol_contract::protocol::ir::{AiError, AiErrorKind, AiRequest, ServiceTier};
 use stravia_vendor_common::{common, thinking};
 #[cfg(target_arch = "wasm32")]
 use stravia_vendor_sdk::VendorGuest;
+use stravia_vendor_sdk::net::Fields;
 use stravia_vendor_sdk::{
     AuthCallback, AuthCallbackPort, AuthDescriptor, AuthFlow, AuthManualInput, AuthManualInputType,
     CANONICAL_FORMAT_VERSION, Capability, ChannelDescriptor, ConfigField, ConfigFieldKind,
@@ -380,10 +383,13 @@ fn infer(
                 )
             }
         }
-        Operation::Compact => {
-            common::preserve_compaction_upstream_errors(host, response, compaction::decode)
-                .map(OperationOutput::Compact)
-        }
+        Operation::Compact => common::preserve_compaction_upstream_errors(
+            host,
+            response,
+            classify_responses_stream_error,
+            compaction::decode,
+        )
+        .map(OperationOutput::Compact),
         _ => Err(invalid(
             "Codex codec returned an unexpected operation result",
         )),
@@ -845,7 +851,17 @@ pub(crate) fn ensure_success(
     {
         return Err(account_hold);
     }
-    let mut error = common::upstream_error(status, &headers, &body);
+    let mut error = if let Ok(value) = serde_json::from_slice::<Value>(&body)
+        && let Some(error) = usage_limit_error(&value)
+    {
+        usage_limit_failure(status, error, || {
+            common::upstream_error(status, &headers, &[])
+                .kind
+                .retry_after()
+        })
+    } else {
+        common::upstream_error(status, &headers, &body)
+    };
     error.message = format!("{label} failed: {}", error.message);
     Err(error)
 }
@@ -866,10 +882,83 @@ fn protected_reasoning_rejection_event(value: &Value) -> bool {
         == Some("invalid_encrypted_content")
 }
 
+/// 流内事件包装的 HTTP 响应头（`response.metadata` 的限额度量、错误帧的 `Retry-After`）。
+pub(crate) fn wrapped_response_headers(event: &Value) -> Option<Fields> {
+    let headers = event.get("headers")?.as_object()?;
+    let mut fields = Fields::new();
+    for (name, value) in headers {
+        if let Some(value) = value.as_str() {
+            fields.append(name, value.as_bytes());
+        }
+    }
+    Some(fields)
+}
+
+/// Codex 订阅额度耗尽（`type` 或 `code` 为 `usage_limit_reached`）时承载错误的对象。
+fn usage_limit_error(value: &Value) -> Option<&Value> {
+    let error = AiError::upstream_error_object(value).unwrap_or(value);
+    AiError::upstream_error_discriminators(error)
+        .any(|value| value == "usage_limit_reached")
+        .then_some(error)
+}
+
+/// 额度窗口重置前的等待时间：优先取 `resets_in_seconds`，否则取 `resets_at`（Unix 秒）
+/// 相对 `now` 的剩余时间；缺失或已过期时不给出延迟。
+fn usage_limit_reset(error: &Value, now: impl FnOnce() -> DateTime<Utc>) -> Option<Duration> {
+    // WIT 以 u64 毫秒传输 Retry-After；不能把超出表示范围的上游值写成极长暂停。
+    let delay = |seconds: u64| {
+        seconds
+            .checked_mul(1000)
+            .filter(|&millis| millis != 0)
+            .map(Duration::from_millis)
+    };
+    error
+        .get("resets_in_seconds")
+        .and_then(Value::as_u64)
+        .and_then(delay)
+        .or_else(|| {
+            let deadline = error.get("resets_at")?.as_i64()?;
+            delay(u64::try_from(deadline.checked_sub(now().timestamp())?).ok()?)
+        })
+}
+
+/// 订阅额度耗尽：窗口重置前重试必然失败，按 `QuotaExceeded` 上报并携带重置延迟。
+/// 重置延迟优先于通用分类从 `Retry-After` 得到的冷却时间。
+fn usage_limit_failure(
+    status: u16,
+    error: &Value,
+    fallback_retry_after: impl FnOnce() -> Option<Duration>,
+) -> PluginError {
+    let retry_after = usage_limit_reset(error, Utc::now).or_else(fallback_retry_after);
+    PluginError {
+        kind: ErrorKind::upstream(Some(AiErrorKind::QuotaExceeded), retry_after),
+        message: error
+            .get("message")
+            .and_then(Value::as_str)
+            .map_or_else(|| format!("upstream HTTP {status}"), str::to_owned),
+        upstream_status: Some(status),
+    }
+}
+
+/// 流内错误帧是 HTTP 拒绝的带内等价物；没有有效错误状态时按 429 处理。
+fn stream_usage_limit_failure(value: &Value) -> Option<PluginError> {
+    let error = usage_limit_error(value)?;
+    let status = AiError::upstream_error_status(value, error).unwrap_or(429);
+    Some(usage_limit_failure(status, error, || {
+        let headers = wrapped_response_headers(value)?;
+        common::upstream_error(status, &headers, &[])
+            .kind
+            .retry_after()
+    }))
+}
+
 pub(crate) fn classify_responses_stream_error(
     value: &Value,
     saw_response_event: bool,
 ) -> Option<PluginError> {
+    if let Some(error) = stream_usage_limit_failure(value) {
+        return Some(error);
+    }
     (!saw_response_event && protected_reasoning_rejection_event(value)).then(|| PluginError {
         kind: ErrorKind::ProtectedReasoningRejected,
         message: "Codex rejected protected reasoning replay".into(),
@@ -1422,5 +1511,164 @@ mod tests {
         extended_message["error"]["message"] =
             json!("Invalid `previous_response_id`: unsupported syntax");
         assert!(classify_codex_websocket_error(&extended_message, false, true).is_none());
+    }
+
+    /// 线上真实帧：HTTP 状态码与包装响应头在顶层，重置时间在错误体内。
+    fn usage_limit_frame() -> Value {
+        json!({
+            "type": "error",
+            "status_code": 429,
+            "error": {
+                "type": "usage_limit_reached",
+                "message": "The usage limit has been reached",
+                "plan_type": "prolite",
+                "resets_at": 1797493573,
+                "limit_window_minutes": 10080,
+                "resets_in_seconds": 446985
+            },
+            "headers": {"X-Codex-Primary-Reset-After-Seconds": "446986"}
+        })
+    }
+
+    #[test]
+    fn usage_limit_reports_quota_with_reset_delay() {
+        let frame = usage_limit_frame();
+        for saw_response_event in [false, true] {
+            for continuation_requested in [false, true] {
+                let error = classify_codex_websocket_error(
+                    &frame,
+                    saw_response_event,
+                    continuation_requested,
+                )
+                .expect("usage limit is classified");
+                assert_eq!(
+                    error.kind.model_error_kind(),
+                    Some(AiErrorKind::QuotaExceeded)
+                );
+                assert_eq!(error.kind.retry_after(), Some(Duration::from_secs(446985)));
+                assert_eq!(error.upstream_status, Some(429));
+                assert_eq!(error.message, "The usage limit has been reached");
+            }
+        }
+        // SSE 与 HTTP 形态只带 error 对象，是同一拒绝的 HTTP 429 等价事实。
+        let stream_error = json!({"error": frame["error"].clone()});
+        let error = classify_responses_stream_error(&stream_error, false)
+            .expect("usage limit is classified");
+        assert_eq!(
+            error.kind.model_error_kind(),
+            Some(AiErrorKind::QuotaExceeded)
+        );
+        assert_eq!(error.kind.retry_after(), Some(Duration::from_secs(446985)));
+        assert_eq!(error.upstream_status, Some(429));
+    }
+
+    #[test]
+    fn ordinary_rejections_are_not_treated_as_usage_limit() {
+        for frame in [
+            json!({
+                "type": "error", "status_code": 429,
+                "error": {"type": "rate_limit_exceeded", "message": "The rate limit has been reached", "resets_in_seconds": 60}
+            }),
+            json!({
+                "type": "error", "status_code": 400,
+                "error": {"type": "invalid_request_error", "message": "unsupported parameter: usage_limit_reached"}
+            }),
+        ] {
+            assert!(
+                classify_codex_websocket_error(&frame, false, true).is_none(),
+                "{frame}"
+            );
+            assert!(
+                classify_responses_stream_error(&frame, false).is_none(),
+                "{frame}"
+            );
+        }
+    }
+
+    #[test]
+    fn usage_limit_reset_prefers_relative_delay_then_reset_deadline() {
+        let now = DateTime::parse_from_rfc2822("Sat, 12 Dec 2026 03:37:32 GMT")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(
+            usage_limit_reset(&json!({"resets_in_seconds": 3600, "resets_at": 1}), || now),
+            Some(Duration::from_secs(3600))
+        );
+        let deadline = now.timestamp() + 7200;
+        for error in [
+            json!({"resets_at": deadline}),
+            json!({"resets_in_seconds": 0, "resets_at": deadline}),
+            json!({"resets_in_seconds": u64::MAX, "resets_at": deadline}),
+        ] {
+            assert_eq!(
+                usage_limit_reset(&error, || now),
+                Some(Duration::from_secs(7200))
+            );
+        }
+        for missing in [
+            json!({}),
+            json!({"resets_in_seconds": 0}),
+            json!({"resets_at": now.timestamp() - 1}),
+            json!({"resets_in_seconds": -5, "resets_at": "soon"}),
+            json!({"resets_in_seconds": u64::MAX}),
+            json!({"resets_at": i64::MIN}),
+        ] {
+            assert_eq!(usage_limit_reset(&missing, || now), None, "{missing}");
+        }
+    }
+
+    #[test]
+    fn usage_limit_without_reset_falls_back_to_wrapped_retry_after() {
+        let mut frame = json!({
+            "type": "error", "status_code": 429,
+            "error": {"type": "usage_limit_reached", "message": "The usage limit has been reached"},
+            "headers": {"Retry-After": "900"}
+        });
+        let error = classify_codex_websocket_error(&frame, false, false)
+            .expect("usage limit is classified");
+        assert_eq!(error.kind.retry_after(), Some(Duration::from_secs(900)));
+
+        // 既无重置时间也无 Retry-After：仍按额度耗尽上报，只是没有可据以暂停的截止时间。
+        frame["headers"] = json!({});
+        let error = classify_codex_websocket_error(&frame, false, false)
+            .expect("usage limit is classified");
+        assert_eq!(
+            error.kind.model_error_kind(),
+            Some(AiErrorKind::QuotaExceeded)
+        );
+        assert_eq!(error.kind.retry_after(), None);
+    }
+
+    #[test]
+    fn usage_limit_uses_first_valid_status_or_http_429() {
+        for (frame, status) in [
+            (
+                json!({"type": "error", "status": 429, "error": {"type": "usage_limit_reached", "message": "limited"}}),
+                429,
+            ),
+            (
+                json!({"type": "error", "status_code": 65536, "error": {"status": 503, "type": "usage_limit_reached", "message": "limited"}}),
+                503,
+            ),
+            (
+                json!({"type": "error", "error": {"type": "usage_limit_reached", "message": "limited"}}),
+                429,
+            ),
+        ] {
+            let error = classify_codex_websocket_error(&frame, false, true)
+                .expect("usage limit is classified");
+            assert_eq!(error.upstream_status, Some(status));
+            assert_eq!(
+                error.kind.model_error_kind(),
+                Some(AiErrorKind::QuotaExceeded)
+            );
+        }
+        // `response.failed` 把错误放在 response.error，由 code 携带。
+        let failed = json!({"type": "response.failed", "response": {"status": "failed",
+            "error": {"code": "usage_limit_reached", "message": "limited", "resets_in_seconds": 60}}});
+        let error = classify_codex_websocket_error(&failed, true, false)
+            .expect("usage limit is classified");
+        assert_eq!(error.kind.retry_after(), Some(Duration::from_secs(60)));
+        assert_eq!(error.message, "limited");
     }
 }

@@ -12,6 +12,7 @@ async fn codex_native_compaction_preserves_errors_and_account_identity() {
         routing::get,
     };
     use serde_json::{Value, json};
+    use stravia_runtime_contract::protocol::ir::AiErrorKind;
     fn compaction_error(code: &str) -> Value {
         json!({
             "code": code,
@@ -20,15 +21,21 @@ async fn codex_native_compaction_preserves_errors_and_account_identity() {
             "details": {"retained": true},
         })
     }
-    fn rejects_request(request: &Value) -> bool {
+    fn usage_limit_error() -> Value {
+        json!({
+            "type": "usage_limit_reached",
+            "message": "The usage limit has been reached",
+            "resets_in_seconds": 3600,
+        })
+    }
+    fn has_instruction(request: &Value, instruction: &str) -> bool {
         request["input"].as_array().is_some_and(|items| {
             items.iter().any(|item| {
                 item["role"] == "developer"
                     && item["content"].as_array().is_some_and(|content| {
-                        content.iter().any(|part| {
-                            part["type"] == "input_text"
-                                && part["text"] == "reject-native-compaction"
-                        })
+                        content
+                            .iter()
+                            .any(|part| part["type"] == "input_text" && part["text"] == instruction)
                     })
             })
         })
@@ -38,7 +45,7 @@ async fn codex_native_compaction_preserves_errors_and_account_identity() {
         Json(body): Json<Value>,
     ) -> axum::response::Response {
         calls.fetch_add(1, Ordering::SeqCst);
-        if rejects_request(&body) {
+        if has_instruction(&body, "reject-native-compaction") {
             return (
                 axum::http::StatusCode::SERVICE_UNAVAILABLE,
                 Json(json!({"error": compaction_error("invalid_encrypted_content")})),
@@ -105,7 +112,16 @@ async fn codex_native_compaction_preserves_errors_and_account_identity() {
             while let Some(Ok(Message::Text(text))) = socket.recv().await {
                 calls.fetch_add(1, Ordering::SeqCst);
                 let request: Value = serde_json::from_str(&text).expect("native request");
-                if rejects_request(&request) {
+                if has_instruction(&request, "exhaust-native-compaction-quota") {
+                    socket.send(Message::Text(json!({
+                        "type": "error",
+                        "status_code": 429,
+                        "error": usage_limit_error(),
+                        "headers": {"Retry-After": "60"},
+                    }).to_string().into())).await.unwrap();
+                    continue;
+                }
+                if has_instruction(&request, "reject-native-compaction") {
                     socket.send(Message::Text(json!({
                         "type": "error",
                         "status": 503,
@@ -407,7 +423,7 @@ async fn codex_native_compaction_preserves_errors_and_account_identity() {
     let stale_replay = pair.decode_request(json!({"model":"compact-codex","input":[native,{"role":"user","content":"must not cross accounts"}]})).unwrap();
     let rejected = gateway
         .model_turn
-        .execute(TurnInput::new(principal, stale_replay))
+        .execute(TurnInput::new(principal.clone(), stale_replay))
         .await
         .err()
         .expect("old account state must be rejected");
@@ -416,6 +432,51 @@ async fn codex_native_compaction_preserves_errors_and_account_identity() {
         upstream_calls.load(Ordering::SeqCst),
         calls_before_rejected_replay,
         "old native state must be rejected before reaching the reconnected account"
+    );
+
+    let quota_input = || {
+        let request = pair.decode_request(json!({
+            "model": "compact-codex",
+            "instructions": "exhaust-native-compaction-quota",
+            "input": [{"role": "user", "content": "compact this"}, {"type": "compaction_trigger"}]
+        })).unwrap();
+        TurnInput::new(principal.clone(), request)
+    };
+    let started_at = chrono::Utc::now().timestamp_millis();
+    let exhausted = gateway
+        .model_turn
+        .execute(quota_input())
+        .await
+        .err()
+        .expect("quota exhaustion must fail before publishing output");
+    assert_eq!(exhausted.upstream_status, Some(429));
+    assert_eq!(
+        exhausted.upstream_error_kind,
+        Some(AiErrorKind::QuotaExceeded)
+    );
+    assert_eq!(
+        exhausted.upstream_body.as_deref(),
+        Some(&json!({"error": usage_limit_error()}))
+    );
+
+    let finished_at = chrono::Utc::now().timestamp_millis();
+    let suspensions = gateway
+        .storage
+        .providers()
+        .model_allowance_suspensions()
+        .await
+        .unwrap();
+    let until = suspensions[&provider.id]["upstream-model"];
+    assert!((started_at + 3_600_000..=finished_at + 3_600_001).contains(&until));
+    assert_eq!(
+        upstream_calls.load(Ordering::SeqCst),
+        calls_before_rejected_replay + 1
+    );
+    let blocked = gateway.model_turn.execute(quota_input()).await;
+    assert!(matches!(blocked, Err(error) if error.code == "allowance_suspended"));
+    assert_eq!(
+        upstream_calls.load(Ordering::SeqCst),
+        calls_before_rejected_replay + 1
     );
     server.abort();
 }
