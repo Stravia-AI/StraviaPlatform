@@ -7,7 +7,7 @@
 #       * Windows 10 Enterprise LTSC 2021 Eval (24G trimmed + CompactOS + zstd)
 #       * AutoLogon into interactive desktop Session 1 (1920x1080)
 #       * WebView2 Standalone Runtime, OpenSSH Server (dynamic STRAVIA_SEED key sync),
-#         Node.js 22, Bun 1.4.2, uv, standalone Python 3.12
+#         Node.js 24, Bun 1.4.5, uv, standalone Python 3.12
 #   - Cross-compiled `stravia-desktop.exe` (debug + desktop-e2e feature) and
 #     `target/vendor-test-fixtures/` already built on the Linux host.
 #

@@ -17,9 +17,7 @@ fn reject_removed_proxy_setting(key: &str) -> anyhow::Result<()> {
 
 fn reject_managed_or_reserved_setting(key: &str) -> anyhow::Result<()> {
     if key == "vendor_plugin_auto_update" {
-        anyhow::bail!(
-            "removed setting; set auto_update on the plugin source instead"
-        );
+        anyhow::bail!("removed setting; set auto_update on the plugin source instead");
     }
     if key == "vendor_plugin_auto_update_revision"
         || key.starts_with("vendor_plugin_auto_update_status:")

@@ -240,22 +240,26 @@ impl SqlCustomRuleStore {
 
     async fn project_rows(&self, project_id: &str) -> Result<Vec<Row>, CustomRuleError> {
         match &self.backend {
-            Backend::Sqlite(pool) => sqlx::query_as(concat!(
-                "SELECT ",
-                columns!(),
-                " FROM credential_custom_rules WHERE project_id = ? ORDER BY created_at, id"
-            ))
-            .bind(project_id)
-            .fetch_all(pool)
-            .await,
-            Backend::Postgres(pool) => sqlx::query_as(concat!(
-                "SELECT ",
-                columns!(),
-                " FROM credential_custom_rules WHERE project_id = $1 ORDER BY created_at, id"
-            ))
-            .bind(project_id)
-            .fetch_all(pool)
-            .await,
+            Backend::Sqlite(pool) => {
+                sqlx::query_as(concat!(
+                    "SELECT ",
+                    columns!(),
+                    " FROM credential_custom_rules WHERE project_id = ? ORDER BY created_at, id"
+                ))
+                .bind(project_id)
+                .fetch_all(pool)
+                .await
+            }
+            Backend::Postgres(pool) => {
+                sqlx::query_as(concat!(
+                    "SELECT ",
+                    columns!(),
+                    " FROM credential_custom_rules WHERE project_id = $1 ORDER BY created_at, id"
+                ))
+                .bind(project_id)
+                .fetch_all(pool)
+                .await
+            }
         }
         .map_err(storage)
     }
@@ -418,10 +422,11 @@ impl SqlCustomRuleStore {
     ) -> Result<CustomRule, CustomRuleError> {
         let input = input.validated()?;
         let spec = serde_json::to_string(&input.spec).map_err(|_| CustomRuleError::Storage)?;
-        let row: Option<Row> = match &self.backend {
-            Backend::Sqlite(pool) => {
-                let mut connection = pool.begin_write().await.map_err(storage)?;
-                let row = sqlx::query_as(concat!(
+        let row: Option<Row> =
+            match &self.backend {
+                Backend::Sqlite(pool) => {
+                    let mut connection = pool.begin_write().await.map_err(storage)?;
+                    let row = sqlx::query_as(concat!(
                     "UPDATE credential_custom_rules SET name = ?, description = ?, enabled = ?, \
                      spec = ?, updated_at = ? WHERE id = ? AND project_id = ? RETURNING ",
                     columns!()
@@ -436,25 +441,25 @@ impl SqlCustomRuleStore {
                 .fetch_optional(&mut *connection)
                 .await
                 .map_err(storage)?;
-                connection.commit().await.map_err(storage)?;
-                Ok(row)
-            }
-            Backend::Postgres(pool) => sqlx::query_as(concat!(
-                "UPDATE credential_custom_rules SET name = $1, description = $2, enabled = $3, \
+                    connection.commit().await.map_err(storage)?;
+                    Ok(row)
+                }
+                Backend::Postgres(pool) => sqlx::query_as(concat!(
+                    "UPDATE credential_custom_rules SET name = $1, description = $2, enabled = $3, \
                  spec = $4, updated_at = $5 WHERE id = $6 AND project_id = $7 RETURNING ",
-                columns!()
-            ))
-            .bind(&input.name)
-            .bind(&input.description)
-            .bind(input.enabled)
-            .bind(&spec)
-            .bind(now())
-            .bind(id)
-            .bind(project_id)
-            .fetch_optional(pool)
-            .await,
-        }
-        .map_err(storage)?;
+                    columns!()
+                ))
+                .bind(&input.name)
+                .bind(&input.description)
+                .bind(input.enabled)
+                .bind(&spec)
+                .bind(now())
+                .bind(id)
+                .bind(project_id)
+                .fetch_optional(pool)
+                .await,
+            }
+            .map_err(storage)?;
         row.ok_or(CustomRuleError::NotFound)?.into_rule()
     }
 
@@ -506,14 +511,14 @@ impl SqlCustomRuleStore {
                 connection.commit().await.map_err(storage)?;
                 Ok(result.rows_affected())
             }
-            Backend::Postgres(pool) => sqlx::query(
-                "DELETE FROM credential_custom_rules WHERE id = $1 AND project_id = $2",
-            )
-            .bind(id)
-            .bind(project_id)
-            .execute(pool)
-            .await
-            .map(|result| result.rows_affected()),
+            Backend::Postgres(pool) => {
+                sqlx::query("DELETE FROM credential_custom_rules WHERE id = $1 AND project_id = $2")
+                    .bind(id)
+                    .bind(project_id)
+                    .execute(pool)
+                    .await
+                    .map(|result| result.rows_affected())
+            }
         }
         .map_err(storage)?;
         if affected == 0 {
@@ -528,7 +533,10 @@ impl SqlCustomRuleStore {
         &self,
         policy: &RedactionPolicy,
     ) -> Result<Arc<CompiledCustomRules>, RedactionError> {
-        let global = self.global_rows().await.map_err(|_| RedactionError::Storage)?;
+        let global = self
+            .global_rows()
+            .await
+            .map_err(|_| RedactionError::Storage)?;
         let mut effective_rows: Vec<Row> = global
             .into_iter()
             .filter(|row| {
@@ -576,7 +584,9 @@ impl SqlCustomRuleStore {
     }
 
     /// 所有已启用规则（全局 + 项目内部）的编译结果，用于历史命中定位与管理端高亮。
-    pub(super) async fn compiled_all_enabled(&self) -> Result<Arc<CompiledCustomRules>, RedactionError> {
+    pub(super) async fn compiled_all_enabled(
+        &self,
+    ) -> Result<Arc<CompiledCustomRules>, RedactionError> {
         let mut rows = self.all_rows().await.map_err(|_| RedactionError::Storage)?;
         rows.retain(|row| row.enabled);
         let fingerprint: Vec<_> = rows

@@ -416,12 +416,15 @@ async fn marker_reference_delivery_is_fixed_after_background_completion_and_hook
     );
     let key = gateway
         .admin()
-        .create_api_key(crate::db::models::CreateApiKey { project_id: None,
-        key: None,
-        name: "marker query owner".into(),
-        rpm_limit: None,
-        expires_at: None,
-        transparent_injection_enabled: false, spend_limit: None, })
+        .create_api_key(crate::db::models::CreateApiKey {
+            project_id: None,
+            key: None,
+            name: "marker query owner".into(),
+            rpm_limit: None,
+            expires_at: None,
+            transparent_injection_enabled: false,
+            spend_limit: None,
+        })
         .await
         .unwrap();
     let mut context = session_context();
@@ -1868,7 +1871,11 @@ async fn dynamic_platform_tool_loader_receives_project_id_and_respects_transpare
 
     #[async_trait]
     impl DynamicPlatformToolLoader for RecordingLoader {
-        async fn load(&self, principal: &Principal, project_id: &str) -> Vec<Arc<dyn PlatformTool>> {
+        async fn load(
+            &self,
+            principal: &Principal,
+            project_id: &str,
+        ) -> Vec<Arc<dyn PlatformTool>> {
             self.calls
                 .lock()
                 .unwrap()
@@ -1878,11 +1885,10 @@ async fn dynamic_platform_tool_loader_receives_project_id_and_respects_transpare
     }
 
     let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let runtime = HookRuntime::new(vec![]).with_dynamic_tool_loaders(vec![Arc::new(
-        RecordingLoader {
+    let runtime =
+        HookRuntime::new(vec![]).with_dynamic_tool_loaders(vec![Arc::new(RecordingLoader {
             calls: Arc::clone(&calls),
-        },
-    )]);
+        })]);
 
     let mut request = AiRequest::new("gpt-5", vec![]);
 

@@ -385,7 +385,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=Path,
         default=Path("backend/apps/stravia-desktop/icons/icon.icns"),
     )
-    parser.add_argument("--tauri-cli-version", default="2.12.6")
+    parser.add_argument("--tauri-cli-version", default="2.13.0")
     parser.add_argument(
         "--skip-updater-sign",
         action="store_true",

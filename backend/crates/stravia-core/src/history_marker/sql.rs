@@ -341,7 +341,11 @@ impl SqlHistoryMarkerStore {
                 .bind(now)
                 .bind(principal)
                 .bind(reference)
-                .bind(row.execution_state.as_deref().expect("stale execution state"))
+                .bind(
+                    row.execution_state
+                        .as_deref()
+                        .expect("stale execution state"),
+                )
                 .bind(deadline_expired)
                 .bind(now)
                 .bind(deadline_expired)

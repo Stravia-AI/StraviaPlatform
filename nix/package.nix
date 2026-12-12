@@ -41,9 +41,9 @@ let
 
       [[package]]
       name = "rustls"
-      version = "0.23.46"
+      version = "0.23.48"
       source = "registry+https://github.com/rust-lang/crates.io-index"
-      checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
+      checksum = "86c8de8f13bac4bb046743409c751e2343621c0293a805c143ede57c5c95c3f8"
 
       [[package]]
       name = "rama-http-core"
@@ -59,9 +59,9 @@ let
 
       [[package]]
       name = "TinyUFO"
-      version = "0.9.0"
+      version = "0.9.1"
       source = "registry+https://github.com/rust-lang/crates.io-index"
-      checksum = "ec216270884504fd1df6bd4fb1cbf5086813883f1de411c4ed0b1df9a791b27b"
+      checksum = "72518a72324e6fefaa2d456e4ac4ff950c02f12e885e1ff5aab32c8549fc518d"
     '';
   };
 

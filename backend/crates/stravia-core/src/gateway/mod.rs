@@ -285,10 +285,7 @@ impl Gateway {
         Arc::clone(&self.project_lifecycle_hook.read())
     }
 
-    pub fn set_project_lifecycle_hook(
-        &self,
-        hook: Arc<dyn crate::project::ProjectLifecycleHook>,
-    ) {
+    pub fn set_project_lifecycle_hook(&self, hook: Arc<dyn crate::project::ProjectLifecycleHook>) {
         *self.project_lifecycle_hook.write() = hook;
     }
 

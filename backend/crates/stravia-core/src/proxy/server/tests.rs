@@ -219,25 +219,31 @@ async fn protected_responses_router_with_base_url(
         .await
         .expect("Model Route");
     let api_key = admin
-        .create_api_key(crate::db::models::CreateApiKey { project_id: None,
-        key: None,
-        name: "Responses auth key".into(),
-        rpm_limit: None,
-        expires_at: None,
-        transparent_injection_enabled: false, spend_limit: None, })
+        .create_api_key(crate::db::models::CreateApiKey {
+            project_id: None,
+            key: None,
+            name: "Responses auth key".into(),
+            rpm_limit: None,
+            expires_at: None,
+            transparent_injection_enabled: false,
+            spend_limit: None,
+        })
         .await
         .expect("API key");
     if !enabled {
         admin
             .update_api_key(
                 &api_key.id,
-                crate::db::models::UpdateApiKey { project_id: None,
-                key: None,
-                name: None,
-                rpm_limit: None,
-                is_enabled: Some(false),
-                transparent_injection_enabled: None,
-                expires_at: None, spend_limit: None, },
+                crate::db::models::UpdateApiKey {
+                    project_id: None,
+                    key: None,
+                    name: None,
+                    rpm_limit: None,
+                    is_enabled: Some(false),
+                    transparent_injection_enabled: None,
+                    expires_at: None,
+                    spend_limit: None,
+                },
             )
             .await
             .expect("disable API key");
@@ -826,12 +832,15 @@ async fn artifact_upload_fixture() -> ArtifactUploadFixture {
     .expect("Gateway");
     let api_key = gateway
         .admin()
-        .create_api_key(crate::db::models::CreateApiKey { project_id: None,
-        key: None,
-        name: "Artifact key".into(),
-        rpm_limit: None,
-        expires_at: None,
-        transparent_injection_enabled: false, spend_limit: None, })
+        .create_api_key(crate::db::models::CreateApiKey {
+            project_id: None,
+            key: None,
+            name: "Artifact key".into(),
+            rpm_limit: None,
+            expires_at: None,
+            transparent_injection_enabled: false,
+            spend_limit: None,
+        })
         .await
         .expect("API key");
     ArtifactUploadFixture {
@@ -1018,12 +1027,15 @@ async fn artifact_repeated_http_uploads_keep_one_identity_and_download() {
     .expect("Gateway");
     let api_key = gateway
         .admin()
-        .create_api_key(crate::db::models::CreateApiKey { project_id: None,
-        key: None,
-        name: "Artifact identity key".into(),
-        rpm_limit: None,
-        expires_at: None,
-        transparent_injection_enabled: false, spend_limit: None, })
+        .create_api_key(crate::db::models::CreateApiKey {
+            project_id: None,
+            key: None,
+            name: "Artifact identity key".into(),
+            rpm_limit: None,
+            expires_at: None,
+            transparent_injection_enabled: false,
+            spend_limit: None,
+        })
         .await
         .expect("API key");
     let auth = format!("Bearer {}", api_key.token);

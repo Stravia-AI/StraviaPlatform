@@ -14,12 +14,15 @@ use crate::config::GatewayConfig;
 async fn create_key(gateway: &Gateway) -> crate::db::models::ApiKeyWithBindings {
     gateway
         .admin()
-        .create_api_key(crate::db::models::CreateApiKey { project_id: None,
-        key: None,
-        name: "Upload grant owner".into(),
-        rpm_limit: None,
-        expires_at: None,
-        transparent_injection_enabled: false, spend_limit: None, })
+        .create_api_key(crate::db::models::CreateApiKey {
+            project_id: None,
+            key: None,
+            name: "Upload grant owner".into(),
+            rpm_limit: None,
+            expires_at: None,
+            transparent_injection_enabled: false,
+            spend_limit: None,
+        })
         .await
         .expect("API key")
 }

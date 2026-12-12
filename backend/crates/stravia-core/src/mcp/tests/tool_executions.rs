@@ -208,12 +208,15 @@ async fn failed_background_search_is_a_successful_status_read_and_owner_is_not_d
     let other = app
         .gateway
         .admin()
-        .create_api_key(crate::db::models::CreateApiKey { project_id: None,
-        key: None,
-        name: "other reader".into(),
-        rpm_limit: None,
-        expires_at: None,
-        transparent_injection_enabled: false, spend_limit: None, })
+        .create_api_key(crate::db::models::CreateApiKey {
+            project_id: None,
+            key: None,
+            name: "other reader".into(),
+            rpm_limit: None,
+            expires_at: None,
+            transparent_injection_enabled: false,
+            spend_limit: None,
+        })
         .await
         .unwrap();
     let denied = read(&reader, &other.id, &path).await;

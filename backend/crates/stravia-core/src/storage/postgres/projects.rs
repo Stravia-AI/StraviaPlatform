@@ -325,12 +325,12 @@ async fn load_all_project_spends(
 }
 
 async fn count_project_api_keys(pool: &Pool<Postgres>, project_id: &str) -> anyhow::Result<i64> {
-    Ok(sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM api_keys WHERE project_id = $1",
+    Ok(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM api_keys WHERE project_id = $1")
+            .bind(project_id)
+            .fetch_one(pool)
+            .await?,
     )
-    .bind(project_id)
-    .fetch_one(pool)
-    .await?)
 }
 
 async fn load_all_project_api_key_counts(

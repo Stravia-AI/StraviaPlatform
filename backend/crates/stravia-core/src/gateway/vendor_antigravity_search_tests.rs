@@ -94,12 +94,15 @@ async fn antigravity_discovered_search_route_through_stravia_read() -> anyhow::R
         .await?;
     let key = gateway
         .admin()
-        .create_api_key(CreateApiKey { project_id: None,
-        key: None,
-        name: "search acceptance".into(),
-        rpm_limit: None,
-        expires_at: None,
-        transparent_injection_enabled: true, spend_limit: None, })
+        .create_api_key(CreateApiKey {
+            project_id: None,
+            key: None,
+            name: "search acceptance".into(),
+            rpm_limit: None,
+            expires_at: None,
+            transparent_injection_enabled: true,
+            spend_limit: None,
+        })
         .await?;
     let reader = crate::mcp::read::ReadTool::new(&gateway);
     let output = reader.execute(

@@ -53,6 +53,8 @@ impl MemoryAdmissions {
     }
 }
 
+type ModelAllowanceSuspensions = HashMap<String, HashMap<String, (i64, i64)>>;
+
 #[derive(Clone)]
 pub struct MemoryStorage {
     memory_history_lock: Arc<RwLock<()>>,
@@ -69,7 +71,7 @@ pub struct MemoryStorage {
         Arc<RwLock<std::collections::HashMap<String, std::collections::BTreeMap<String, String>>>>,
     allowance_suspensions:
         Arc<RwLock<std::collections::HashMap<String, crate::db::models::AllowanceSuspensionState>>>,
-    model_allowance_suspensions: Arc<RwLock<HashMap<String, HashMap<String, (i64, i64)>>>>,
+    model_allowance_suspensions: Arc<RwLock<ModelAllowanceSuspensions>>,
     account_holds:
         Arc<RwLock<std::collections::HashMap<String, crate::db::models::ProviderAccountHoldState>>>,
     provider_cost_plans: Arc<RwLock<Vec<ProviderCostPlan>>>,

@@ -230,12 +230,15 @@ async fn cursor_validation_and_expiry_cannot_bypass_snapshot_ownership() {
     let other = app
         .gateway
         .admin()
-        .create_api_key(crate::db::models::CreateApiKey { project_id: None,
-        key: None,
-        name: "Snapshot other owner".into(),
-        rpm_limit: None,
-        expires_at: None,
-        transparent_injection_enabled: false, spend_limit: None, })
+        .create_api_key(crate::db::models::CreateApiKey {
+            project_id: None,
+            key: None,
+            name: "Snapshot other owner".into(),
+            rpm_limit: None,
+            expires_at: None,
+            transparent_injection_enabled: false,
+            spend_limit: None,
+        })
         .await
         .unwrap();
     let transport = StreamableHttpClientTransport::with_client(

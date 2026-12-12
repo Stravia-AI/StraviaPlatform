@@ -16,12 +16,15 @@ async fn merged_full_read_scope_does_not_count_as_client_declaration() {
     .expect("Gateway");
     let key = gateway
         .admin()
-        .create_api_key(crate::db::models::CreateApiKey { project_id: None,
-        key: None,
-        name: "Merged scope reader".into(),
-        rpm_limit: None,
-        expires_at: None,
-        transparent_injection_enabled: true, spend_limit: None, })
+        .create_api_key(crate::db::models::CreateApiKey {
+            project_id: None,
+            key: None,
+            name: "Merged scope reader".into(),
+            rpm_limit: None,
+            expires_at: None,
+            transparent_injection_enabled: true,
+            spend_limit: None,
+        })
         .await
         .expect("API key");
     let hook = crate::mcp::read::ReadPlanningHook {
@@ -85,12 +88,15 @@ async fn disabled_transparent_injection_does_not_expose_history_reader() {
     .expect("Gateway");
     let admin = gateway.admin();
     let key = admin
-        .create_api_key(crate::db::models::CreateApiKey { project_id: None,
-        key: None,
-        name: "Disabled history reader".into(),
-        rpm_limit: None,
-        expires_at: None,
-        transparent_injection_enabled: false, spend_limit: None, })
+        .create_api_key(crate::db::models::CreateApiKey {
+            project_id: None,
+            key: None,
+            name: "Disabled history reader".into(),
+            rpm_limit: None,
+            expires_at: None,
+            transparent_injection_enabled: false,
+            spend_limit: None,
+        })
         .await
         .expect("API key");
     let (url, _, requests) =
@@ -139,12 +145,15 @@ async fn internal_agent_reader_cannot_access_history_for_history_key() {
     .expect("Gateway");
     let key = gateway
         .admin()
-        .create_api_key(crate::db::models::CreateApiKey { project_id: None,
-        key: None,
-        name: "Agent history key".into(),
-        rpm_limit: None,
-        expires_at: None,
-        transparent_injection_enabled: true, spend_limit: None, })
+        .create_api_key(crate::db::models::CreateApiKey {
+            project_id: None,
+            key: None,
+            name: "Agent history key".into(),
+            rpm_limit: None,
+            expires_at: None,
+            transparent_injection_enabled: true,
+            spend_limit: None,
+        })
         .await
         .expect("API key");
     let read = crate::mcp::read::ReadTool::new(&gateway);

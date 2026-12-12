@@ -231,7 +231,7 @@ Both editions share the exact same Rust core and embedded Svelte 5 WebUI on a si
 
 ## Development
 
-**Toolchain:** Rust ([`rust-toolchain.toml`](rust-toolchain.toml)) · Bun `1.4.2` ([`package.json`](package.json)) · [Task](Taskfile.yml) · `uv` (Python E2E).
+**Toolchain:** Rust ([`rust-toolchain.toml`](rust-toolchain.toml)) · Bun `1.4.5` ([`package.json`](package.json)) · [Task](Taskfile.yml) · `uv` (Python E2E).
 
 Before invoking `cargo` directly or opening the workspace in an IDE, run `task prepare:crates` (requires Cargo & Git; re-run after `cargo clean`). Task's Rust commands run it automatically. See [dev environment & `patch-crate`](docs/design/architecture.md#开发环境与-patch-crate).
 

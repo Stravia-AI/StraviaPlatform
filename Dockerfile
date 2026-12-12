@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.7
 
-ARG BUN_VERSION=1.4.2
-ARG RUST_VERSION=1.99.1
+ARG BUN_VERSION=1.4.5
+ARG RUST_VERSION=1.100.1
 FROM --platform=$BUILDPLATFORM oven/bun:${BUN_VERSION}-debian AS web-builder
 WORKDIR /src
 

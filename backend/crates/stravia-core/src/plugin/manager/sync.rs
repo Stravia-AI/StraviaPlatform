@@ -131,10 +131,10 @@ impl VendorPlugins {
             {
                 continue;
             }
-            if let Err(error) = self.synchronize_record(gw, record).await {
-                if first_error.is_none() {
-                    first_error = Some(error);
-                }
+            if let Err(error) = self.synchronize_record(gw, record).await
+                && first_error.is_none()
+            {
+                first_error = Some(error);
             }
         }
         match first_error {

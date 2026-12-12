@@ -144,12 +144,15 @@ async fn setup_fixture_at(base_url: &str) -> ImageRouteFixture {
 
     let api_key = gateway
         .admin()
-        .create_api_key(CreateApiKey { project_id: None,
-        key: None,
-        name: "Image Client Key".into(),
-        rpm_limit: None,
-        expires_at: None,
-        transparent_injection_enabled: false, spend_limit: None, })
+        .create_api_key(CreateApiKey {
+            project_id: None,
+            key: None,
+            name: "Image Client Key".into(),
+            rpm_limit: None,
+            expires_at: None,
+            transparent_injection_enabled: false,
+            spend_limit: None,
+        })
         .await
         .expect("api key");
 

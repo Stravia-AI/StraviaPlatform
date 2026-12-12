@@ -51,7 +51,7 @@ class PrepareCargoDepsTests(unittest.TestCase):
         ]
 
     def test_cache_hit_skips_cargo_fetch_without_mutating_patch_mtimes(self) -> None:
-        patch_toml = self.tmp / "target" / "patch" / "rustls-0.23.46" / "Cargo.toml"
+        patch_toml = self.tmp / "target" / "patch" / "rustls-0.23.48" / "Cargo.toml"
         patch_toml.parent.mkdir(parents=True)
         patch_toml.write_text("[package]\nname = 'rustls'\n", encoding="utf-8")
         old_time = 1_600_000_000

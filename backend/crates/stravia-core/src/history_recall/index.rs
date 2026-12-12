@@ -282,10 +282,7 @@ async fn sqlite_needs_index(pool: &SqlitePool, interaction: &str) -> anyhow::Res
         last_event_sequence,
         latest,
     );
-    if terminal && !rebuild {
-        return Ok(false);
-    }
-    Ok(true)
+    Ok(!terminal || rebuild)
 }
 
 pub(crate) async fn index_postgres(pool: &PgPool, interaction: &str) -> anyhow::Result<bool> {

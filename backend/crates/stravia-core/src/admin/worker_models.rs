@@ -1399,10 +1399,7 @@ impl AdminService {
                 {
                     return false;
                 }
-                if query.downloadable_only == Some(true) && !item.downloadable {
-                    return false;
-                }
-                true
+                query.downloadable_only != Some(true) || item.downloadable
             })
             .collect();
 

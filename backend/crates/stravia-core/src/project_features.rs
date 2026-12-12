@@ -323,7 +323,10 @@ impl EffectiveProjectConfigResolver {
         }
     }
 
-    pub async fn load_overrides(&self, project_id: &str) -> anyhow::Result<ProjectFeatureOverrides> {
+    pub async fn load_overrides(
+        &self,
+        project_id: &str,
+    ) -> anyhow::Result<ProjectFeatureOverrides> {
         if let Some(auth) = self.gateway.storage.auth()
             && let Some(project) = auth.find_project_by_id(project_id).await?
         {
@@ -460,8 +463,8 @@ impl EffectiveProjectConfigResolver {
         &self,
         project_id: &str,
     ) -> anyhow::Result<HistoryRecallConfig> {
-        let global = crate::history_recall::load_global_config(self.gateway.storage.settings())
-            .await?;
+        let global =
+            crate::history_recall::load_global_config(self.gateway.storage.settings()).await?;
         let overrides = self.load_overrides(project_id).await?;
         Ok(merge_history_recall(global, &overrides.history_recall))
     }
@@ -477,8 +480,10 @@ impl EffectiveProjectConfigResolver {
     pub async fn resolve_reversible_redaction(
         &self,
         project_id: &str,
-    ) -> Result<EffectiveReversibleRedactionConfig, stravia_runtime_contract::redaction::RedactionError>
-    {
+    ) -> Result<
+        EffectiveReversibleRedactionConfig,
+        stravia_runtime_contract::redaction::RedactionError,
+    > {
         let global = crate::reversible_redaction::read_policy(
             &self.gateway.storage,
             &self.gateway.retention,
@@ -502,8 +507,10 @@ impl EffectiveProjectConfigResolver {
     pub async fn resolve_reversible_redaction_for_principal(
         &self,
         principal: &Principal,
-    ) -> Result<EffectiveReversibleRedactionConfig, stravia_runtime_contract::redaction::RedactionError>
-    {
+    ) -> Result<
+        EffectiveReversibleRedactionConfig,
+        stravia_runtime_contract::redaction::RedactionError,
+    > {
         let project_id = self.resolve_project_id_for_principal(principal).await;
         self.resolve_reversible_redaction(&project_id).await
     }

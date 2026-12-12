@@ -919,12 +919,15 @@ async fn public_model_input_snapshots_media_without_scanning_text() {
         .await
         .unwrap();
     let key = admin
-        .create_api_key(crate::db::models::CreateApiKey { project_id: None,
-        key: None,
-        name: "attachment-owner".into(),
-        rpm_limit: None,
-        expires_at: None,
-        transparent_injection_enabled: false, spend_limit: None, })
+        .create_api_key(crate::db::models::CreateApiKey {
+            project_id: None,
+            key: None,
+            name: "attachment-owner".into(),
+            rpm_limit: None,
+            expires_at: None,
+            transparent_injection_enabled: false,
+            spend_limit: None,
+        })
         .await
         .unwrap();
     let router = crate::proxy::server::create_router(gateway.clone());
@@ -1210,12 +1213,15 @@ async fn public_gemini_generated_media_is_reusable_without_inline_history() {
     let router = crate::proxy::server::create_router(gateway.clone());
     for method in ["generateContent", "streamGenerateContent"] {
         let key = admin
-            .create_api_key(crate::db::models::CreateApiKey { key: None,
-            name: format!("painter-owner-{method}"),
-            project_id: None,
-            rpm_limit: None,
-            expires_at: None,
-            transparent_injection_enabled: false, spend_limit: None, })
+            .create_api_key(crate::db::models::CreateApiKey {
+                key: None,
+                name: format!("painter-owner-{method}"),
+                project_id: None,
+                rpm_limit: None,
+                expires_at: None,
+                transparent_injection_enabled: false,
+                spend_limit: None,
+            })
             .await
             .unwrap();
         let response = router.clone().oneshot(Request::post(format!("/v1beta/models/painter:{method}")).header("content-type","application/json").header("x-goog-api-key", &key.token).body(Body::from(serde_json::json!({"contents":[{"role":"user","parts":[{"text":"Paint"}]}]}).to_string())).unwrap()).await.unwrap();

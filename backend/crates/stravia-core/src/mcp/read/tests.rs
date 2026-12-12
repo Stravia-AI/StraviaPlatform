@@ -92,12 +92,15 @@ async fn document_fixture() -> (
     let reader = ReadTool::new(&gateway);
     let key = gateway
         .admin()
-        .create_api_key(crate::db::models::CreateApiKey { project_id: None,
-        key: None,
-        name: "read key".into(),
-        rpm_limit: None,
-        expires_at: None,
-        transparent_injection_enabled: true, spend_limit: None, })
+        .create_api_key(crate::db::models::CreateApiKey {
+            project_id: None,
+            key: None,
+            name: "read key".into(),
+            rpm_limit: None,
+            expires_at: None,
+            transparent_injection_enabled: true,
+            spend_limit: None,
+        })
         .await
         .expect("API key");
     let context = ToolExecutionContext {
@@ -549,12 +552,15 @@ async fn search_source_path_resolves_turn_url_follows_final_url_and_applies_sele
 
     let key = gateway
         .admin()
-        .create_api_key(crate::db::models::CreateApiKey { project_id: None,
-        key: None,
-        name: "search source key".into(),
-        rpm_limit: None,
-        expires_at: None,
-        transparent_injection_enabled: true, spend_limit: None, })
+        .create_api_key(crate::db::models::CreateApiKey {
+            project_id: None,
+            key: None,
+            name: "search source key".into(),
+            rpm_limit: None,
+            expires_at: None,
+            transparent_injection_enabled: true,
+            spend_limit: None,
+        })
         .await
         .unwrap();
     let context = ToolExecutionContext {
@@ -628,12 +634,15 @@ async fn search_source_path_enforces_principal_scope_kind_and_bounds() {
     let other_key = reader
         .gateway
         .admin()
-        .create_api_key(crate::db::models::CreateApiKey { project_id: None,
-        key: None,
-        name: "other key".into(),
-        rpm_limit: None,
-        expires_at: None,
-        transparent_injection_enabled: true, spend_limit: None, })
+        .create_api_key(crate::db::models::CreateApiKey {
+            project_id: None,
+            key: None,
+            name: "other key".into(),
+            rpm_limit: None,
+            expires_at: None,
+            transparent_injection_enabled: true,
+            spend_limit: None,
+        })
         .await
         .unwrap();
     let other_context = ToolExecutionContext {
@@ -865,12 +874,15 @@ async fn web_read_context(gateway: &crate::Gateway) -> ToolExecutionContext {
     enable_web_search_gate(gateway, true).await;
     let key = gateway
         .admin()
-        .create_api_key(crate::db::models::CreateApiKey { project_id: None,
-        key: None,
-        name: "web read key".into(),
-        rpm_limit: None,
-        expires_at: None,
-        transparent_injection_enabled: true, spend_limit: None, })
+        .create_api_key(crate::db::models::CreateApiKey {
+            project_id: None,
+            key: None,
+            name: "web read key".into(),
+            rpm_limit: None,
+            expires_at: None,
+            transparent_injection_enabled: true,
+            spend_limit: None,
+        })
         .await
         .unwrap();
     ToolExecutionContext {

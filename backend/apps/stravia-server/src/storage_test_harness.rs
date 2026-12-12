@@ -8,8 +8,8 @@ use stravia_core::Gateway;
 use stravia_core::admin::identity::AdminAuth;
 use stravia_core::config::{GatewayConfig, SqlStorageConfig, StorageBackendKind};
 use stravia_core::db::models::{
-    CreateApiKey, CreateProvider, CreateRoute, CreateTarget, ProviderCredentialInput,
-    ProviderSourceInput, PutRoute, UpdateRoute,
+    CreateApiKey, CreateProject, CreateProvider, CreateRoute, CreateTarget,
+    ProviderCredentialInput, ProviderSourceInput, PutRoute, UpdateRoute,
 };
 use stravia_core::provider_models::CreateManualProviderModel;
 use stravia_server::{
@@ -625,62 +625,114 @@ async fn main() -> anyhow::Result<()> {
         })
         .await?;
 
+    let project = admin
+        .create_project(CreateProject {
+            name: format!("{backend}-e2e-project"),
+            allow_all_models: Some(false),
+            model_ids: vec![route.id.to_string()],
+            ..Default::default()
+        })
+        .await?;
     let api_key = admin
-        .create_api_key(CreateApiKey { key: None,
-        name: format!("{backend}-e2e-key"),
-        project_id: None,
-        rpm_limit: Some(10),
-        transparent_injection_enabled: false,
-        expires_at: None, spend_limit: None, })
+        .create_api_key(CreateApiKey {
+            name: format!("{backend}-e2e-key"),
+            project_id: Some(project.id.clone()),
+            rpm_limit: Some(10),
+            transparent_injection_enabled: false,
+            ..Default::default()
+        })
         .await?;
 
     ensure!(
-        !api_key.allow_all_models && api_key.model_ids == [&*route.id],
-        "explicit model bindings start restricted"
+        api_key.project_id == project.id,
+        "key belongs to the isolated restricted project"
     );
-    let zero_model_key = admin
-        .create_api_key(CreateApiKey { key: None,
-        name: format!("{backend}-zero-model-key"),
-        project_id: None,
-        rpm_limit: None,
-        transparent_injection_enabled: false,
-        expires_at: None, spend_limit: None, })
-        .await?;
     ensure!(
-        !zero_model_key.allow_all_models && zero_model_key.model_ids.is_empty(),
-        "restricted empty model_ids must persist as allow_all_models=false"
+        !project.allow_all_models && project.model_ids == [&*route.id],
+        "explicit project model bindings start restricted"
     );
     let auth = gw.storage.auth().context("auth store")?;
+    ensure!(
+        auth.model_access_allowed(&api_key.id, &route.id).await?,
+        "restricted project grants its explicitly bound route"
+    );
+    let zero_model_project = admin
+        .create_project(CreateProject {
+            name: format!("{backend}-zero-model-project"),
+            allow_all_models: Some(false),
+            model_ids: Vec::new(),
+            ..Default::default()
+        })
+        .await?;
+    let zero_model_key = admin
+        .create_api_key(CreateApiKey {
+            name: format!("{backend}-zero-model-key"),
+            project_id: Some(zero_model_project.id.clone()),
+            transparent_injection_enabled: false,
+            ..Default::default()
+        })
+        .await?;
+    ensure!(
+        zero_model_key.project_id == zero_model_project.id,
+        "zero-model key belongs to its isolated restricted project"
+    );
+    ensure!(
+        !zero_model_project.allow_all_models && zero_model_project.model_ids.is_empty(),
+        "restricted empty project model_ids must persist as allow_all_models=false"
+    );
     ensure!(
         !auth
             .model_access_allowed(&zero_model_key.id, &route.id)
             .await?,
-        "restricted key with zero models must deny route access"
+        "restricted project with zero models must deny route access"
     );
-    admin.delete_api_key(&zero_model_key.id).await?;
-    let widened_key = admin
-        .update_api_key(
-            &api_key.id,
+    let widened_project = admin
+        .update_project(
+            &project.id,
             serde_json::from_value(serde_json::json!({ "allow_all_models": true }))?,
         )
         .await?;
     ensure!(
-        widened_key.allow_all_models && widened_key.model_ids.is_empty(),
-        "enabling allow_all_models clears explicit bindings"
+        widened_project.allow_all_models && widened_project.model_ids.is_empty(),
+        "enabling project allow_all_models clears explicit bindings"
+    );
+    ensure!(
+        auth.list_bound_model_ids(&api_key.id).await?.is_empty(),
+        "key no longer resolves explicit bindings after widening its project"
     );
     ensure!(
         auth.model_access_allowed(&api_key.id, &route.id).await?,
-        "allow_all_models grants route access"
+        "project allow_all_models grants route access"
     );
-    admin
-        .update_api_key(
-            &api_key.id,
+    ensure!(
+        !auth
+            .model_access_allowed(&zero_model_key.id, &route.id)
+            .await?,
+        "widening one project does not grant access to another project's key"
+    );
+    let restored_project = admin
+        .update_project(
+            &project.id,
             serde_json::from_value(serde_json::json!({
                 "allow_all_models": false,
                 "model_ids": [route.id]
             }))?,
         )
         .await?;
+    ensure!(
+        !restored_project.allow_all_models && restored_project.model_ids == [&*route.id],
+        "project restores its explicit restricted scope"
+    );
+    ensure!(
+        auth.list_bound_model_ids(&api_key.id).await? == [&*route.id],
+        "key resolves the restored project bindings"
+    );
+    ensure!(
+        auth.model_access_allowed(&api_key.id, &route.id).await?,
+        "restored restricted project still grants its bound route"
+    );
+    admin.delete_api_key(&zero_model_key.id).await?;
+    admin.delete_project(&zero_model_project.id).await?;
 
     ensure!(
         !api_key.transparent_injection_enabled,

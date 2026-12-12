@@ -15,13 +15,13 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  RUST_VERSION: "1.99.1"
-  BUN_VERSION: "1.4.2"
-  TASK_VERSION: "3.52.0"
+  RUST_VERSION: "1.100.1"
+  BUN_VERSION: "1.4.5"
+  TASK_VERSION: "3.55.0"
   PI_CODING_AGENT_VERSION: "1.7.0"
   PATCH_CRATE_VERSION: "0.1.13"
   SCCACHE_VERSION: "0.10.0"
-  CARGO_XWIN_VERSION: "0.22.0"
+  CARGO_XWIN_VERSION: "0.23.1"
   APPLE_CODESIGN_VERSION: "0.29.0"
   XWIN_VERSION: "16"
   # Fallback cap for local disk sccache archives when no remote sccache backend is configured.
@@ -610,7 +610,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/tauri
-          key: tauri-tools-v1-linux-x86_64-cli2.12.6
+          key: tauri-tools-v1-linux-x86_64-cli2.13.0
           restore-keys: |
             tauri-tools-v1-linux-x86_64-
 
@@ -685,7 +685,7 @@ jobs:
           export LDAI_RUNTIME_FILE="${runtime_file}"
           (
             cd backend/apps/stravia-desktop
-            bunx --bun @tauri-apps/cli@2.12.6 build \
+            bunx --bun @tauri-apps/cli@2.13.0 build \
               --target x86_64-unknown-linux-gnu \
               --config tauri.release.conf.json \
               --config '{"build":{"beforeBuildCommand":""}}' \
@@ -961,7 +961,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/tauri
-          key: tauri-tools-v1-${{ matrix.suffix }}-cli2.12.6
+          key: tauri-tools-v1-${{ matrix.suffix }}-cli2.13.0
           restore-keys: |
             tauri-tools-v1-${{ matrix.suffix }}-
 
@@ -1038,7 +1038,7 @@ jobs:
 
           (
             cd backend/apps/stravia-desktop
-            bunx --bun @tauri-apps/cli@2.12.6 build \
+            bunx --bun @tauri-apps/cli@2.13.0 build \
               --runner cargo-xwin \
               --target "${TARGET_TRIPLE}" \
               --config tauri.release.conf.json \
@@ -1169,7 +1169,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/tauri
-          key: tauri-tools-v1-linux-aarch64-cli2.12.6
+          key: tauri-tools-v1-linux-aarch64-cli2.13.0
           restore-keys: |
             tauri-tools-v1-linux-aarch64-
 
@@ -1297,7 +1297,7 @@ jobs:
           export LDAI_RUNTIME_FILE="${runtime_file}"
           (
             cd backend/apps/stravia-desktop
-            bunx --bun @tauri-apps/cli@2.12.6 build \
+            bunx --bun @tauri-apps/cli@2.13.0 build \
               --target aarch64-unknown-linux-gnu \
               --config tauri.release.conf.json \
               --config '{"build":{"beforeBuildCommand":""}}' \

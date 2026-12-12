@@ -26,14 +26,14 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  RUST_VERSION: "1.99.1"
-  BUN_VERSION: "1.4.2"
-  TASK_VERSION: "3.52.0"
-  UV_VERSION: "0.11.28"
+  RUST_VERSION: "1.100.1"
+  BUN_VERSION: "1.4.5"
+  TASK_VERSION: "3.55.0"
+  UV_VERSION: "0.13.14"
   PATCH_CRATE_VERSION: "0.1.13"
   SCCACHE_VERSION: "0.10.0"
   CARGO_NEXTEST_VERSION: "0.9.152"
-  CARGO_XWIN_VERSION: "0.22.0"
+  CARGO_XWIN_VERSION: "0.23.1"
   APPLE_CODESIGN_VERSION: "0.29.0"
   XWIN_VERSION: "16"
   # Fallback cap for local disk sccache archives when no remote sccache backend is configured.
@@ -1496,7 +1496,7 @@ jobs:
       - name: Cross-compile Windows desktop E2E binary
         run: |
           cd backend/apps/stravia-desktop
-          bunx --bun @tauri-apps/cli@2.12.6 build \
+          bunx --bun @tauri-apps/cli@2.13.0 build \
             --ci --debug --no-bundle \
             --runner cargo-xwin \
             --target x86_64-pc-windows-msvc \

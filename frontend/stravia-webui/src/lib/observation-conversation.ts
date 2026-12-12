@@ -151,12 +151,13 @@ export function observationOutputPreview(
       block.kind === 'client_visible_content_delta' &&
       !committed.has(block.block_id),
   )
-  // 先裁剪各片段，再连接有界尾部，避免复制长正文后才裁剪。
+  const limit = 4096
   let tail = ''
   let length = 0
   const append = (text: string) => {
     length += text.length
-    tail = boundedTail(tail + boundedTail(text, 4096), 4096)
+    // 新片段本身已超限，裁掉的部分不能用上一片段补齐。
+    tail = boundedTail(text.length > limit ? text : tail + text, limit)
   }
   for (const run of runs) {
     const text = runText(run)

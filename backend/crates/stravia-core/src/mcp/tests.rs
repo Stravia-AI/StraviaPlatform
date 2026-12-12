@@ -320,6 +320,36 @@ async fn test_app_with_tools(mcp_tools: Vec<Arc<dyn McpTool>>) -> TestApp {
     }
 }
 
+async fn isolate_mcp_key_project(
+    gateway: &Gateway,
+    key_id: &str,
+    name: &str,
+    model_ids: Vec<String>,
+) -> String {
+    let project = gateway
+        .admin()
+        .create_project(crate::db::models::CreateProject {
+            name: name.into(),
+            allow_all_models: Some(false),
+            model_ids,
+            ..Default::default()
+        })
+        .await
+        .expect("isolated MCP project");
+    gateway
+        .admin()
+        .update_api_key(
+            key_id,
+            crate::db::models::UpdateApiKey {
+                project_id: Some(project.id.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("bind MCP key to project");
+    project.id
+}
+
 async fn set_rpm_limit(app: &TestApp, limit: i32) {
     app.gateway
         .admin()
@@ -508,6 +538,13 @@ async fn media_test_app_with_answer(
         })
         .await
         .expect("Media Model");
+    isolate_mcp_key_project(
+        &gateway,
+        &key.id,
+        "Media MCP project",
+        vec![model.id.to_string()],
+    )
+    .await;
     gateway
         .admin()
         .update_media_understanding_config(
@@ -614,19 +651,18 @@ fn registry_rejects_non_object_schemas() {
 #[tokio::test]
 async fn mcp_tools_list_does_not_advertise_history_for_history_key() {
     let app = test_app().await;
+    let project_id =
+        isolate_mcp_key_project(&app.gateway, &app.key_id, "History MCP project", Vec::new()).await;
     app.gateway
         .admin()
-        .update_api_key(
-            &app.key_id,
-            serde_json::from_value(json!({
-                "mcp_access_enabled": true,
-                "transparent_injection_enabled": true,
-                "transparent_injections": ["history_recall"]
-            }))
-            .expect("key update"),
+        .update_project_history_recall_override(
+            &project_id,
+            crate::project_features::FeatureOverride::Override(
+                crate::project_features::HistoryRecallProjectOverride { enabled: true },
+            ),
         )
         .await
-        .expect("enable MCP and History Recall");
+        .expect("enable project History Recall");
     let client = connect(&app).await;
     let listed = client.list_tools(None).await.expect("tools/list");
     let reader = listed
@@ -635,8 +671,26 @@ async fn mcp_tools_list_does_not_advertise_history_for_history_key() {
         .find(|tool| tool.name == "StraviaRead")
         .expect("MCP reader");
     let advertised = serde_json::to_string(reader).expect("reader description and schema");
-    assert!(!advertised.contains("stravia://history/"), "{advertised}");
-    assert!(!advertised.contains("History Recall"), "{advertised}");
+    let denied = client
+        .call_tool(
+            CallToolRequestParams::new("StraviaRead").with_arguments(
+                json!({"path": "stravia://history/"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+        )
+        .await
+        .expect("MCP history rejection");
+    assert_eq!(
+        (
+            advertised.contains("stravia://history/"),
+            advertised.contains("History Recall"),
+            denied.is_error,
+        ),
+        (false, false, Some(true)),
+        "MCP History boundary: description={advertised}; call={denied:?}",
+    );
 }
 
 #[tokio::test]
@@ -857,14 +911,14 @@ async fn codex_protocol_client_initializes_and_lists_tools() {
 
     let peer = client.peer_info().expect("negotiated server information");
     assert_eq!(peer.protocol_version, ProtocolVersion::V_2025_06_18);
-    assert_eq!(
-        client
-            .list_tools(None)
-            .await
-            .expect("tools/list")
+    let listed = client.list_tools(None).await.expect("tools/list");
+    assert!(listed.tools.iter().any(|tool| tool.name == "echo"));
+    assert!(listed.tools.iter().any(|tool| tool.name == "StraviaRead"));
+    assert!(
+        listed
             .tools
-            .len(),
-        1
+            .iter()
+            .all(|tool| tool.name != "StraviaGenerate")
     );
 }
 
@@ -1274,7 +1328,14 @@ async fn artifact_download_remains_available_without_media_and_rejects_other_pri
         .gateway
         .admin()
         .create_api_key(crate::db::models::CreateApiKey {
-            project_id: None,
+            project_id: Some(
+                app.gateway
+                    .admin()
+                    .get_api_key(&app.key_id)
+                    .await
+                    .expect("owner key")
+                    .project_id,
+            ),
             key: None,
             name: "Other MCP owner".into(),
             rpm_limit: None,
@@ -1307,52 +1368,99 @@ async fn artifact_download_remains_available_without_media_and_rejects_other_pri
 }
 
 #[tokio::test]
-async fn media_tool_requires_mcp_access_independently_from_transparent_injection() {
-    let (app, _, media_calls) = media_test_app().await;
+async fn media_tool_requires_project_capability_independently_from_transparent_injection() {
+    let (app, source_id, media_calls) = media_test_app().await;
+    let admin = app.gateway.admin();
+    let project_id = admin.get_api_key(&app.key_id).await.unwrap().project_id;
     let client = connect(&app).await;
-    app.gateway
-        .admin()
-        .update_api_key(
-            &app.key_id,
-            crate::db::models::UpdateApiKey {
-                project_id: None,
-                key: None,
-                name: None,
-                rpm_limit: None,
-                is_enabled: None,
-                transparent_injection_enabled: None,
-                expires_at: None,
-                spend_limit: None,
-            },
+    // Changing only the Key's injection flag never removes an enabled MCP capability.
+    for enabled in [false, true] {
+        admin
+            .update_api_key(
+                &app.key_id,
+                crate::db::models::UpdateApiKey {
+                    transparent_injection_enabled: Some(enabled),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let listed = client.list_tools(None).await.expect("tools/list");
+        assert!(listed.tools.iter().any(|tool| tool.name == "StraviaRead"));
+        let advertised = serde_json::to_string(
+            listed
+                .tools
+                .iter()
+                .find(|tool| tool.name == "StraviaRead")
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(advertised.contains("Media:"), "{advertised}");
+    }
+    admin
+        .update_project_media_understanding_image_override(
+            &project_id,
+            crate::project_features::FeatureOverride::Override(
+                crate::project_features::ImageUnderstandingOverride::default(),
+            ),
         )
         .await
-        .expect("disable MCP access");
+        .expect("disable project image understanding");
 
     let listed = client.list_tools(None).await.expect("tools/list");
-    assert!(listed.tools.iter().all(|tool| tool.name != "StraviaRead"));
+    let reader = listed
+        .tools
+        .iter()
+        .find(|tool| tool.name == "StraviaRead")
+        .expect("owned artifact reads remain discoverable");
+    let advertised = serde_json::to_string(reader).unwrap();
+    assert!(!advertised.contains("Media:"), "{advertised}");
+    let denied = client
+        .call_tool(
+            CallToolRequestParams::new("StraviaRead").with_arguments(
+                json!({"path": format!("stravia://artifacts/{}", source_id.as_str()),
+                    "body": {"question": "Describe"}})
+                .as_object()
+                .unwrap()
+                .clone(),
+            ),
+        )
+        .await
+        .expect("disabled project understanding result");
+    assert_eq!(denied.is_error, Some(true), "{denied:?}");
+    assert!(
+        serde_json::to_string(&denied)
+            .unwrap()
+            .contains("unavailable"),
+        "{denied:?}"
+    );
     assert_eq!(media_calls.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
-async fn web_search_requires_mcp_access_independently_from_transparent_injection() {
+async fn web_search_requires_project_capability_independently_from_transparent_injection() {
+    struct CountingSearchHandler(Arc<AtomicUsize>);
+
+    #[async_trait]
+    impl read::SearchReadHandler for CountingSearchHandler {
+        async fn search(
+            &self,
+            _request: stravia_web_search::PublicSearchRequest,
+            _context: stravia_runtime_contract::hook::ToolExecutionContext,
+        ) -> Result<
+            stravia_runtime_contract::hook::PlatformToolOutput,
+            stravia_runtime_contract::hook::PlatformToolError,
+        > {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(stravia_runtime_contract::hook::PlatformToolError::new(
+                "search handler reached",
+            ))
+        }
+    }
+
     let app = test_app().await;
-    app.gateway
-        .admin()
-        .update_api_key(
-            &app.key_id,
-            crate::db::models::UpdateApiKey {
-                project_id: None,
-                key: None,
-                name: None,
-                rpm_limit: None,
-                is_enabled: None,
-                transparent_injection_enabled: Some(false),
-                expires_at: None,
-                spend_limit: None,
-            },
-        )
-        .await
-        .expect("enable MCP access");
+    let project_id =
+        isolate_mcp_key_project(&app.gateway, &app.key_id, "Search MCP project", Vec::new()).await;
     stravia_web_search::SettingsWebSearchConfigStore::new(Arc::new(
         crate::web_search::host::SearchSettings(app.gateway.storage.clone()),
     ))
@@ -1364,46 +1472,91 @@ async fn web_search_requires_mcp_access_independently_from_transparent_injection
     })
     .await
     .expect("enable Web Search gate");
-
+    let calls = Arc::new(AtomicUsize::new(0));
+    let reader = read::ReadTool::with_search_handler(
+        &app.gateway,
+        Arc::new(CountingSearchHandler(calls.clone())),
+    );
+    let context = McpContext::new(app.key_id.clone()).with_project_id(project_id.clone());
+    let arguments = json!({"path": "stravia://search", "body": {"question": "Search the claim"}});
     let client = connect(&app).await;
-    let listed = client.list_tools(None).await.expect("tools/list");
-    assert!(listed.tools.iter().any(|tool| tool.name == "StraviaRead"));
-
+    for enabled in [false, true] {
+        app.gateway
+            .admin()
+            .update_api_key(
+                &app.key_id,
+                crate::db::models::UpdateApiKey {
+                    transparent_injection_enabled: Some(enabled),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let listed = client.list_tools(None).await.expect("tools/list");
+        let advertised = serde_json::to_string(
+            listed
+                .tools
+                .iter()
+                .find(|tool| tool.name == "StraviaRead")
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(advertised.contains("stravia://search"), "{advertised}");
+        // Exercise the MCP consumer with a counting handler, not an unbound real backend.
+        let reached = McpTool::call(&reader, arguments.clone(), &context)
+            .await
+            .unwrap();
+        assert!(
+            serde_json::to_string(&reached.structured_content)
+                .unwrap()
+                .contains("search handler reached")
+        );
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
     app.gateway
         .admin()
-        .update_api_key(
-            &app.key_id,
-            crate::db::models::UpdateApiKey {
-                project_id: None,
-                key: None,
-                name: None,
-                rpm_limit: None,
-                is_enabled: None,
-                transparent_injection_enabled: None,
-                expires_at: None,
-                spend_limit: None,
-            },
+        .update_project_web_search_override(
+            &project_id,
+            crate::project_features::FeatureOverride::Override(
+                crate::project_features::WebSearchOverride::default(),
+            ),
         )
         .await
-        .expect("disable MCP access");
+        .expect("disable project Web Search");
 
     let listed = client.list_tools(None).await.expect("tools/list");
-    assert!(listed.tools.iter().all(|tool| tool.name != "StraviaRead"));
-    let mut arguments = serde_json::Map::new();
-    arguments.insert("path".into(), json!("stravia://search"));
-    arguments.insert("question".into(), json!("Search the claim"));
+    let advertised = serde_json::to_string(
+        listed
+            .tools
+            .iter()
+            .find(|tool| tool.name == "StraviaRead")
+            .expect("owned artifact reads remain discoverable"),
+    )
+    .unwrap();
+    assert!(!advertised.contains("stravia://search"), "{advertised}");
     let unavailable = client
-        .call_tool(CallToolRequestParams::new("StraviaRead").with_arguments(arguments))
+        .call_tool(
+            CallToolRequestParams::new("StraviaRead")
+                .with_arguments(arguments.as_object().unwrap().clone()),
+        )
         .await
         .expect("structured unavailable result");
-    assert_eq!(unavailable.is_error, Some(true));
+    assert_eq!(unavailable.is_error, Some(true), "{unavailable:?}");
+    assert!(
+        serde_json::to_string(&unavailable)
+            .unwrap()
+            .contains("Networking is unavailable")
+    );
+    let denied = McpTool::call(&reader, arguments, &context).await.unwrap();
+    assert!(
+        serde_json::to_string(&denied.structured_content)
+            .unwrap()
+            .contains("Networking is unavailable")
+    );
     assert_eq!(
-        unavailable
-            .meta
-            .as_ref()
-            .and_then(|meta| meta.get("stravia/errorCode"))
-            .and_then(Value::as_str),
-        Some("tool_unavailable")
+        calls.load(Ordering::SeqCst),
+        2,
+        "disabled searches must not reach the handler"
     );
 }
 

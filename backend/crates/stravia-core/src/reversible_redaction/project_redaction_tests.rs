@@ -107,7 +107,13 @@ async fn project_custom_rule_store_enforces_strict_project_and_global_isolation(
 
     // Global list excludes project rules; project lists strictly scoped.
     assert_eq!(
-        store.list().await.unwrap().into_iter().map(|r| r.id).collect::<Vec<_>>(),
+        store
+            .list()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.id)
+            .collect::<Vec<_>>(),
         vec![global_rule.id.clone()]
     );
     assert_eq!(
@@ -181,8 +187,14 @@ async fn global_off_project_on_and_global_on_project_off_with_placeholder_restor
     .unwrap();
     let admin = gateway.admin();
 
-    let proj_a = admin.create_project(new_project("Project A")).await.unwrap();
-    let proj_b = admin.create_project(new_project("Project B")).await.unwrap();
+    let proj_a = admin
+        .create_project(new_project("Project A"))
+        .await
+        .unwrap();
+    let proj_b = admin
+        .create_project(new_project("Project B"))
+        .await
+        .unwrap();
 
     let key_a = admin
         .create_api_key(new_api_key("Key A", &proj_a.id))
@@ -318,7 +330,8 @@ async fn global_off_project_on_and_global_on_project_off_with_placeholder_restor
 }
 
 #[tokio::test]
-async fn api_key_rebind_stops_outbound_replacement_for_old_project_private_rule_but_restores_placeholder() {
+async fn api_key_rebind_stops_outbound_replacement_for_old_project_private_rule_but_restores_placeholder()
+ {
     crate::test_support::enable_shared_test_cache();
     let dir = tempfile::tempdir().unwrap();
     let gateway = Gateway::builder(GatewayConfig {
@@ -334,8 +347,14 @@ async fn api_key_rebind_stops_outbound_replacement_for_old_project_private_rule_
         .await
         .unwrap();
 
-    let proj_a = admin.create_project(new_project("Project A")).await.unwrap();
-    let proj_b = admin.create_project(new_project("Project B")).await.unwrap();
+    let proj_a = admin
+        .create_project(new_project("Project A"))
+        .await
+        .unwrap();
+    let proj_b = admin
+        .create_project(new_project("Project B"))
+        .await
+        .unwrap();
 
     let proj_a_rule = admin
         .create_project_credential_custom_rule(
@@ -363,7 +382,13 @@ async fn api_key_rebind_stops_outbound_replacement_for_old_project_private_rule_
         .protect(&principal, &mut req1, None)
         .await
         .unwrap();
-    assert!(!req1.instructions.as_deref().unwrap().contains("PROJA_PRIVATE_SECRET_999"));
+    assert!(
+        !req1
+            .instructions
+            .as_deref()
+            .unwrap()
+            .contains("PROJA_PRIVATE_SECRET_999")
+    );
     gateway
         .redaction
         .publish(&principal, &req1.meta.redaction)
@@ -471,7 +496,10 @@ async fn corrupt_project_feature_overrides_fails_closed() {
         .await
         .unwrap();
 
-    let proj = admin.create_project(new_project("Corrupt Proj")).await.unwrap();
+    let proj = admin
+        .create_project(new_project("Corrupt Proj"))
+        .await
+        .unwrap();
     let key = admin
         .create_api_key(new_api_key("Key", &proj.id))
         .await

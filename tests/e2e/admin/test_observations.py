@@ -98,10 +98,19 @@ def _create_route(
     )
     assert status == 200, body
     route_id = body["data"]["id"]
+    # The Project shares the fixture host/database lifetime, not the default Project.
+    status, body = http_request(
+        "POST",
+        f"{env['admin']}/api/v1/projects",
+        payload={"name": f"{name}-project", "allow_all_models": False, "model_ids": [route_id]},
+        headers=env["auth"],
+    )
+    assert status == 200, body
+    project_id = body["data"]["id"]
     status, body = http_request(
         "POST",
         f"{env['admin']}/api/v1/api-keys",
-        payload={"name": f"{name}-key", "model_ids": [route_id]},
+        payload={"name": f"{name}-key", "project_id": project_id},
         headers=env["auth"],
     )
     assert status == 200, body
@@ -1479,10 +1488,18 @@ def test_parentless_root_retry_respects_exact_principal_and_concurrency_boundari
     route_id, first_key = _create_route(
         admin_env, "observation-root-retry", retry_budget=0
     )
+    status, keys = http_request(
+        "GET",
+        f"{admin_env['admin']}/api/v1/api-keys",
+        headers=admin_env["auth"],
+    )
+    assert status == 200, keys
+    project_id = next(key["project_id"] for key in keys["data"] if key["key"] == first_key)
+    # Same Project, different Principal: Project isolation must not mask this boundary.
     status, second_principal = http_request(
         "POST",
         f"{admin_env['admin']}/api/v1/api-keys",
-        payload={"name": "observation-root-retry-second-key", "model_ids": [route_id]},
+        payload={"name": "observation-root-retry-second-key", "project_id": project_id},
         headers=admin_env["auth"],
     )
     assert status == 200, second_principal
@@ -1645,9 +1662,14 @@ def test_debug_switch_is_snapshotted_per_run_within_one_interaction(
     interaction = _wait_for(
         "always-on flight recorder Interaction", lambda: _route_interactions(admin_env, route_id)
     )[0]
+    # Run rows can commit before deferred trace finalization; a running trace
+    # still contributes "partial" to the Interaction's aggregate debug status.
     detail = _wait_for(
-        "three flight recorder Runs",
-        lambda: (lambda value: value if len(value["runs"]) == 3 else None)(
+        "three finalized flight recorder Runs",
+        lambda: (lambda value: value if len(value["runs"]) == 3
+                 and value["interaction"]["debug_status"] == "complete"
+                 and all(run["trace"] is not None and run["trace"]["status"] == "complete"
+                         for run in value["runs"]) else None)(
             _detail(admin_env, interaction["id"])
         ),
     )
@@ -2070,12 +2092,23 @@ def test_root_batches_filters_and_fixed_anchor_reload_preserve_complete_context(
 ) -> None:
     parent_route, _ = _create_route(admin_env, "observation-branch-context")
     child_route, _ = _create_route(admin_env, "observation-child-context")
+    status, project_body = http_request(
+        "POST",
+        f"{admin_env['admin']}/api/v1/projects",
+        payload={
+            "name": "observation-context-project",
+            "allow_all_models": False,
+            "model_ids": [parent_route, child_route],
+        },
+        headers=admin_env["auth"],
+    )
+    assert status == 200, project_body
     status, key_body = http_request(
         "POST",
         f"{admin_env['admin']}/api/v1/api-keys",
         payload={
             "name": "observation-context-key",
-            "model_ids": [parent_route, child_route],
+            "project_id": project_body["data"]["id"],
         },
         headers=admin_env["auth"],
     )

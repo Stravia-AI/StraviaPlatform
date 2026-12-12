@@ -94,11 +94,7 @@ impl PluginMarketplace {
         self.authorization_revision(gw).await
     }
 
-    async fn evaluation_current(
-        &self,
-        gw: &Gateway,
-        revision: &str,
-    ) -> Result<bool, MarketError> {
+    async fn evaluation_current(&self, gw: &Gateway, revision: &str) -> Result<bool, MarketError> {
         let current = self
             .authorization_snapshot(gw)
             .await

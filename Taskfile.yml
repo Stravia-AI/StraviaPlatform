@@ -2,7 +2,7 @@ version: "3"
 
 vars:
   DESKTOP_DIR: backend/apps/stravia-desktop
-  TAURI_CLI_VERSION: 2.12.6
+  TAURI_CLI_VERSION: 2.13.0
 
 tasks:
   install:patch-crate:
@@ -25,10 +25,10 @@ tasks:
       - Taskfile.yml
       - patches/*+*.patch
     generates:
-      - target/patch/rustls-0.23.46/Cargo.toml
+      - target/patch/rustls-0.23.48/Cargo.toml
       - target/patch/rama-http-core-0.4.0/Cargo.toml
       - target/patch/rama-http-types-0.4.0/Cargo.toml
-      - target/patch/TinyUFO-0.9.0/Cargo.toml
+      - target/patch/TinyUFO-0.9.1/Cargo.toml
     cmds:
       - cargo patch-crate --force
   brand:generate:

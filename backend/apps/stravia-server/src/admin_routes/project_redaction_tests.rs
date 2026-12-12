@@ -3,15 +3,16 @@ use std::sync::Arc;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode};
 use serde_json::{Value, json};
+use stravia_core::Gateway;
 use stravia_core::admin::identity::AdminAuth;
 use stravia_core::config::GatewayConfig;
-use stravia_core::Gateway;
 use tower::ServiceExt;
 
 use super::*;
 use crate::AdminMode;
 
-async fn sqlite_app_fixture() -> anyhow::Result<(tempfile::TempDir, Gateway, axum::Router, String)> {
+async fn sqlite_app_fixture() -> anyhow::Result<(tempfile::TempDir, Gateway, axum::Router, String)>
+{
     stravia_core::test_support::enable_shared_test_cache();
     let dir = tempfile::tempdir()?;
     let gateway = Gateway::builder(GatewayConfig {
@@ -139,7 +140,10 @@ async fn project_reversible_redaction_overrides_custom_rules_and_dry_run_test_ht
     .unwrap();
     assert_eq!(status, StatusCode::OK);
     let p_a_rule_id = p_a_rule_resp["data"]["id"].as_str().unwrap().to_owned();
-    assert_eq!(p_a_rule_resp["data"]["project_id"].as_str(), Some(proj_a_id.as_str()));
+    assert_eq!(
+        p_a_rule_resp["data"]["project_id"].as_str(),
+        Some(proj_a_id.as_str())
+    );
 
     // Global list excludes Project A's rule; Project B list excludes Project A's rule.
     let (status, global_list) = send_json(

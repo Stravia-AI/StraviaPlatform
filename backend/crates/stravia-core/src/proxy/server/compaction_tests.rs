@@ -880,13 +880,15 @@ impl Harness {
             .await
             .unwrap();
         let key = admin
-            .create_api_key(CreateApiKey { project_id: None,
-            key: None,
-            name: "local cross-protocol compaction client".into(),
-            rpm_limit: None,
-            expires_at: None,
-            transparent_injection_enabled: false,
-            spend_limit: None,  })
+            .create_api_key(CreateApiKey {
+                project_id: None,
+                key: None,
+                name: "local cross-protocol compaction client".into(),
+                rpm_limit: None,
+                expires_at: None,
+                transparent_injection_enabled: false,
+                spend_limit: None,
+            })
             .await
             .unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

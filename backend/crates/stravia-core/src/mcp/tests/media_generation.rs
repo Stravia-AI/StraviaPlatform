@@ -185,14 +185,21 @@ async fn generation_app() -> GenerationApp {
         })
         .await
         .unwrap();
+    isolate_mcp_key_project(
+        &app.gateway,
+        &app.key_id,
+        "Image generation MCP project",
+        vec![route.id.to_string()],
+    )
+    .await;
     app.gateway
         .admin()
         .update_api_key(
             &app.key_id,
-            serde_json::from_value(json!({
-                "transparent_injection_enabled":false
-            }))
-            .unwrap(),
+            crate::db::models::UpdateApiKey {
+                transparent_injection_enabled: Some(false),
+                ..Default::default()
+            },
         )
         .await
         .unwrap();
@@ -259,6 +266,23 @@ async fn generation_models_are_exact_authorized_and_revalidated_without_cross_ro
             default_thinking_level: None,
             billing: None,
         })
+        .await
+        .unwrap();
+    // The fixture Key owns an isolated Project; authorize both Routes before narrowing it.
+    let project_id = admin
+        .get_api_key(&fixture.app.key_id)
+        .await
+        .unwrap()
+        .project_id;
+    admin
+        .update_project(
+            &project_id,
+            crate::db::models::UpdateProject {
+                allow_all_models: Some(false),
+                model_ids: Some(vec![first.id.to_string(), second.id.to_string()]),
+                ..Default::default()
+            },
+        )
         .await
         .unwrap();
     admin
@@ -365,7 +389,7 @@ async fn generation_models_are_exact_authorized_and_revalidated_without_cross_ro
 
     admin
         .update_project(
-            crate::db::models::DEFAULT_PROJECT_ID,
+            &project_id,
             serde_json::from_value(json!({
                 "allow_all_models": false, "model_ids": [first.id]
             }))
@@ -1269,9 +1293,30 @@ async fn foreign_expired_missing_and_corrupt_artifacts_fail_before_generation() 
     let fixture = generation_app().await;
     let client = connect(&fixture.app).await;
     let store = fixture.app.gateway.artifact_store().unwrap();
+    let owner = fixture
+        .app
+        .gateway
+        .admin()
+        .get_api_key(&fixture.app.key_id)
+        .await
+        .unwrap();
+    let other = fixture
+        .app
+        .gateway
+        .admin()
+        .create_api_key(crate::db::models::CreateApiKey {
+            name: "Other image owner".into(),
+            project_id: Some(owner.project_id.clone()),
+            transparent_injection_enabled: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(other.project_id, owner.project_id);
+    assert_ne!(other.id, owner.id);
     let foreign = store
         .ingest(
-            &stravia_runtime_contract::Principal::new("another-principal"),
+            &stravia_runtime_contract::Principal::new(other.id),
             "image/png",
             None,
             Box::pin(futures::stream::once(async {
@@ -1637,7 +1682,47 @@ async fn generated_image_downloads_real_bytes_and_can_be_edited() {
 #[tokio::test]
 async fn generation_gate_controls_discovery_without_injection_permission() {
     let fixture = generation_app().await;
-    let client = connect(&fixture.app).await;
+    let app = &fixture.app;
+    let admin = app.gateway.admin();
+    let project_id = admin.get_api_key(&app.key_id).await.unwrap().project_id;
+    let client = connect(app).await;
+    let input =
+        json!({"type":"image","model":"image-generation","input":{"prompt":"A blue square"}});
+    // Keep the Project and capability fixed; only the Key injection flag changes.
+    for enabled in [false, true] {
+        admin
+            .update_api_key(
+                &app.key_id,
+                crate::db::models::UpdateApiKey {
+                    transparent_injection_enabled: Some(enabled),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            client
+                .list_tools(None)
+                .await
+                .unwrap()
+                .tools
+                .iter()
+                .any(|tool| tool.name == "StraviaGenerate")
+        );
+        let generated = call_generate(&client, input.clone()).await;
+        assert_ne!(generated.is_error, Some(true), "{generated:?}");
+    }
+    assert_eq!(fixture.requests.lock().len(), 2);
+
+    admin
+        .update_project_media_generation_image_override(
+            &project_id,
+            crate::project_features::FeatureOverride::Override(ImageGenerationConfig {
+                enabled: false,
+            }),
+        )
+        .await
+        .unwrap();
     assert!(
         client
             .list_tools(None)
@@ -1645,12 +1730,112 @@ async fn generation_gate_controls_discovery_without_injection_permission() {
             .unwrap()
             .tools
             .iter()
-            .any(|tool| tool.name == "StraviaGenerate")
+            .all(|tool| tool.name != "StraviaGenerate")
     );
-    fixture
-        .app
-        .gateway
-        .admin()
+    let denied = call_generate(&client, input.clone()).await;
+    assert_eq!(denied.is_error, Some(true), "{denied:?}");
+    assert_eq!(
+        fixture.requests.lock().len(),
+        2,
+        "project-disabled generation must not start upstream"
+    );
+    admin
+        .update_project_media_generation_image_override(
+            &project_id,
+            crate::project_features::FeatureOverride::Inherit,
+        )
+        .await
+        .unwrap();
+
+    // Independently invalidate each admission layer while the other remains valid.
+    let http = reqwest::Client::new();
+    for (key_update, project_update, status) in [
+        (
+            crate::db::models::UpdateApiKey {
+                is_enabled: Some(false),
+                ..Default::default()
+            },
+            crate::db::models::UpdateProject::default(),
+            reqwest::StatusCode::FORBIDDEN,
+        ),
+        (
+            crate::db::models::UpdateApiKey {
+                expires_at: Some(Some("2000-01-01T00:00:00Z".into())),
+                ..Default::default()
+            },
+            crate::db::models::UpdateProject::default(),
+            reqwest::StatusCode::UNAUTHORIZED,
+        ),
+        (
+            crate::db::models::UpdateApiKey::default(),
+            crate::db::models::UpdateProject {
+                is_enabled: Some(false),
+                ..Default::default()
+            },
+            reqwest::StatusCode::FORBIDDEN,
+        ),
+        (
+            crate::db::models::UpdateApiKey::default(),
+            crate::db::models::UpdateProject {
+                expires_at: Some(Some("2000-01-01T00:00:00Z".into())),
+                ..Default::default()
+            },
+            reqwest::StatusCode::UNAUTHORIZED,
+        ),
+    ] {
+        admin.update_api_key(&app.key_id, key_update).await.unwrap();
+        admin
+            .update_project(&project_id, project_update)
+            .await
+            .unwrap();
+        let response = http
+            .post(&app.endpoint)
+            .bearer_auth(&app.token)
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":"StraviaGenerate","arguments":input.clone()}}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status);
+        assert_eq!(
+            fixture.requests.lock().len(),
+            2,
+            "invalid Key or Project must not start upstream"
+        );
+        admin
+            .update_api_key(
+                &app.key_id,
+                crate::db::models::UpdateApiKey {
+                    is_enabled: Some(true),
+                    expires_at: Some(None),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        admin
+            .update_project(
+                &project_id,
+                crate::db::models::UpdateProject {
+                    is_enabled: Some(true),
+                    expires_at: Some(None),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            client
+                .list_tools(None)
+                .await
+                .unwrap()
+                .tools
+                .iter()
+                .any(|tool| tool.name == "StraviaGenerate")
+        );
+    }
+
+    admin
         .update_media_generation_config(MediaGenerationConfig::default())
         .await
         .unwrap();
@@ -1663,20 +1848,14 @@ async fn generation_gate_controls_discovery_without_injection_permission() {
             .iter()
             .all(|tool| tool.name != "StraviaGenerate")
     );
-    fixture
-        .app
-        .gateway
-        .admin()
+    admin
         .update_media_generation_config(MediaGenerationConfig {
             image: ImageGenerationConfig { enabled: true },
             speech: Default::default(),
         })
         .await
         .unwrap();
-    fixture
-        .app
-        .gateway
-        .admin()
+    admin
         .update_model(
             &fixture.route_id,
             serde_json::from_value(json!({"is_enabled":false})).unwrap(),
@@ -1691,6 +1870,13 @@ async fn generation_gate_controls_discovery_without_injection_permission() {
             .tools
             .iter()
             .all(|tool| tool.name != "StraviaGenerate")
+    );
+    let denied = call_generate(&client, input).await;
+    assert_eq!(denied.is_error, Some(true), "{denied:?}");
+    assert_eq!(
+        fixture.requests.lock().len(),
+        2,
+        "disabled Route must not start upstream"
     );
 }
 

@@ -99,9 +99,7 @@ pub(super) async fn get_project_effective_config_handler(
 pub(super) async fn update_project_web_search_override_handler(
     State(gw): State<Gateway>,
     Path(id): Path<String>,
-    Json(input): Json<
-        stravia_core::FeatureOverride<stravia_core::WebSearchOverride>,
-    >,
+    Json(input): Json<stravia_core::FeatureOverride<stravia_core::WebSearchOverride>>,
 ) -> impl IntoResponse {
     match gw
         .admin()
@@ -116,9 +114,7 @@ pub(super) async fn update_project_web_search_override_handler(
 pub(super) async fn update_project_media_understanding_image_override_handler(
     State(gw): State<Gateway>,
     Path(id): Path<String>,
-    Json(input): Json<
-        stravia_core::FeatureOverride<stravia_core::ImageUnderstandingOverride>,
-    >,
+    Json(input): Json<stravia_core::FeatureOverride<stravia_core::ImageUnderstandingOverride>>,
 ) -> impl IntoResponse {
     match gw
         .admin()
@@ -133,9 +129,7 @@ pub(super) async fn update_project_media_understanding_image_override_handler(
 pub(super) async fn update_project_media_understanding_audio_override_handler(
     State(gw): State<Gateway>,
     Path(id): Path<String>,
-    Json(input): Json<
-        stravia_core::FeatureOverride<stravia_core::AudioUnderstandingOverride>,
-    >,
+    Json(input): Json<stravia_core::FeatureOverride<stravia_core::AudioUnderstandingOverride>>,
 ) -> impl IntoResponse {
     match gw
         .admin()

@@ -827,9 +827,13 @@ fn setup_tray(
     #[cfg(target_os = "windows")]
     remove_menu_check_gutter(&menu);
 
-    let tray = TrayIconBuilder::new()
-        .icon(desktop_icons::tray_image())
-        .icon_as_template(cfg!(target_os = "macos"))
+    let tray_builder = TrayIconBuilder::new();
+    let tray_builder = if cfg!(target_os = "macos") {
+        tray_builder.icon_templated(desktop_icons::tray_image())
+    } else {
+        tray_builder.icon(desktop_icons::tray_image())
+    };
+    let tray = tray_builder
         .tooltip(locale.tooltip())
         .menu(&menu)
         // 左键只唤出主窗口；默认行为会连菜单一起弹出。

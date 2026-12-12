@@ -13,7 +13,7 @@ interface StartupState {
 describe('Desktop startup recovery', () => {
   it('retains a usable recovery window without opening or replacing failed storage', async () => {
     await browser.tauri.switchWindow('main')
-    const surface = $('[data-testid="desktop-startup"]')
+    const surface = $('div[data-testid="desktop-startup"]')
     await expect(surface).toHaveAttribute('data-status', 'failed')
     await expect(surface).toBeDisplayed()
     const state = (await browser.tauri.execute(({ core }) => core.invoke('get_desktop_startup_state'))) as StartupState
@@ -23,11 +23,11 @@ describe('Desktop startup recovery', () => {
     )
     await expect($('a[href="/providers"]')).not.toExist()
     expect(new URL(await browser.getUrl()).pathname).not.toBe('/login')
-    await expect($('[data-testid="startup-restart"]')).toBeEnabled()
-    await expect($('[data-testid="startup-exit"]')).toBeEnabled()
-    await surface.$('summary').click()
-    await expect($('[data-testid="startup-copy"]')).toBeEnabled()
-    await $('[data-testid="startup-copy"]').click()
+    await expect(surface.$('button[data-testid="startup-restart"]')).toBeEnabled()
+    await expect(surface.$('button[data-testid="startup-exit"]')).toBeEnabled()
+    await surface.$('main section[aria-labelledby="desktop-startup-title"] details > summary').click()
+    await expect(surface.$('button[data-testid="startup-copy"]')).toBeEnabled()
+    await surface.$('button[data-testid="startup-copy"]').click()
 
     const runRoot = process.env.STRAVIA_DESKTOP_E2E_RUN_ROOT
     if (!runRoot) throw new Error('Missing isolated desktop test root')
@@ -42,7 +42,8 @@ describe('Desktop startup recovery', () => {
     const diagnostic = await readFile(state.logPath!, 'utf8')
     expect(diagnostic).toContain(state.error!.code)
     await browser.refresh()
-    await expect($('[data-testid="desktop-startup"]')).toHaveAttribute('data-status', 'failed')
-    await expect($('[data-testid="startup-restart"]')).toBeEnabled()
+    const restoredSurface = $('div[data-testid="desktop-startup"]')
+    await expect(restoredSurface).toHaveAttribute('data-status', 'failed')
+    await expect(restoredSurface.$('button[data-testid="startup-restart"]')).toBeEnabled()
   })
 })

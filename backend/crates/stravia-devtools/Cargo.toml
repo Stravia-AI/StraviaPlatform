@@ -84,4 +84,4 @@ base64 = { workspace = true, optional = true }
 walkdir = { workspace = true }
 url = { workspace = true, optional = true }
 urlencoding = { workspace = true, optional = true }
-wit-parser = "=0.258.3"
+wit-parser = "=0.264.0"

@@ -1,5 +1,5 @@
 [toolchain]
-channel = "1.99.1"
+channel = "1.100.1"
 components = ["rustfmt", "rust-analyzer", "clippy"]
 targets = ["wasm32-wasip2"]
 profile = "default"

@@ -1,5 +1,9 @@
 import { describe, expect, test } from 'bun:test'
-import { observationConversationBlocks, observationConversationMessages } from '../src/lib/observation-conversation'
+import {
+  observationConversationBlocks,
+  observationConversationMessages,
+  observationOutputPreview,
+} from '../src/lib/observation-conversation'
 import { mergeObservationRuns, retainLiveBlocks, withoutCommittedBlocks } from '../src/lib/observation-state'
 import type { InteractionDetail, LiveContentBlock, ObservationEvent, RunDetail } from '../src/lib/types/observation'
 
@@ -77,6 +81,24 @@ function detail(runs: RunDetail[], tail = ''): InteractionDetail {
 }
 
 describe('observation conversation', () => {
+  test('a clipped live block replaces the preceding preview without shifting the suffix offset', () => {
+    const current = detail([run('first', 1, [event('first', 1, 'client_visible_content', { text: 'X' })])])
+    const suffix = 'a'.repeat(4095)
+    const block: LiveContentBlock = {
+      block_id: 'live',
+      interaction_id: 'interaction',
+      run_id: 'first',
+      kind: 'client_visible_content_delta',
+      model_turn_id: 'turn',
+      attempt_id: 'attempt',
+      occurred_at: 2,
+      receive_order: 2,
+      revision: 1,
+      text: `😀${suffix}`,
+    }
+    expect(observationOutputPreview(current, [block])).toEqual({ text: suffix, start: 3 })
+  })
+
   test('rendered blocks retain first reception order when canonical text closes after tools', () => {
     const tool = event('first', 2, 'platform_tool_started', {
       tool_id: 'search',

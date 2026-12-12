@@ -10,7 +10,9 @@ use stravia_worker_contract::{
 
 use super::*;
 use crate::error::{ResourceBlocker, ResourceInUseError};
-use crate::storage::sql::worker_telemetry::{WorkerTelemetryBucketRow, WorkerTelemetryGpuBucketRow};
+use crate::storage::sql::worker_telemetry::{
+    WorkerTelemetryBucketRow, WorkerTelemetryGpuBucketRow,
+};
 use crate::storage::traits::{AudioTranscriptDerivativeStore, WorkerStore};
 use crate::worker::crypto::{
     generate_enrollment_token, generate_transfer_token, generate_worker_credential, new_uuid_v7,

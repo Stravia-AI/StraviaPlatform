@@ -1,5 +1,5 @@
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use axum::body::{Body, to_bytes};
@@ -82,7 +82,10 @@ impl ProjectLifecycleHook for RecordingProjectLifecycleHook {
         &self,
         project_id: &str,
     ) -> anyhow::Result<Vec<ResourceBlocker>> {
-        self.before_calls.lock().unwrap().push(project_id.to_owned());
+        self.before_calls
+            .lock()
+            .unwrap()
+            .push(project_id.to_owned());
         if self.block_delete.load(Ordering::SeqCst) {
             return Ok(vec![ResourceBlocker {
                 kind: "extension_resource".to_owned(),
@@ -95,7 +98,10 @@ impl ProjectLifecycleHook for RecordingProjectLifecycleHook {
     }
 
     async fn on_project_deleted(&self, project_id: &str) -> anyhow::Result<()> {
-        self.deleted_calls.lock().unwrap().push(project_id.to_owned());
+        self.deleted_calls
+            .lock()
+            .unwrap()
+            .push(project_id.to_owned());
         Ok(())
     }
 }
@@ -127,7 +133,10 @@ async fn default_project_exists_can_be_renamed_and_cannot_be_deleted() -> anyhow
     .await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(updated["data"]["name"], "Primary Workspace");
-    assert_eq!(updated["data"]["description"], "Default container for new keys");
+    assert_eq!(
+        updated["data"]["description"],
+        "Default container for new keys"
+    );
     assert_eq!(updated["data"]["is_default"], true);
 
     // Deleting the default project is rejected with 409 Conflict.
@@ -538,13 +547,15 @@ async fn send_proxy_json(
     let json = if bytes.is_empty() {
         Value::Null
     } else {
-        serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&bytes) }))
+        serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&bytes) }))
     };
     Ok((status, headers, json))
 }
 
 #[tokio::test]
-async fn admin_api_removes_per_key_model_whitelist_from_create_update_and_read() -> anyhow::Result<()> {
+async fn admin_api_removes_per_key_model_whitelist_from_create_update_and_read()
+-> anyhow::Result<()> {
     let (_dir, _gw, app, token) = full_app_fixture().await?;
 
     // Creating an API key with allow_all_models or model_ids is rejected.
@@ -591,7 +602,8 @@ async fn admin_api_removes_per_key_model_whitelist_from_create_update_and_read()
 }
 
 #[tokio::test]
-async fn project_route_allowlist_and_dual_layer_quotas_enforce_distinguishable_errors() -> anyhow::Result<()> {
+async fn project_route_allowlist_and_dual_layer_quotas_enforce_distinguishable_errors()
+-> anyhow::Result<()> {
     let (_dir, gw, app, token) = full_app_fixture().await?;
     let (upstream_url, upstream_handle) = start_mock_openai_upstream().await?;
 
@@ -633,7 +645,11 @@ async fn project_route_allowlist_and_dual_layer_quotas_enforce_distinguishable_e
             })),
         )
         .await?;
-        assert_eq!(status, StatusCode::CREATED, "create provider model {upstream_model}: {pm}");
+        assert_eq!(
+            status,
+            StatusCode::CREATED,
+            "create provider model {upstream_model}: {pm}"
+        );
     }
 
     let (status, route_a) = send_json(
@@ -706,7 +722,8 @@ async fn project_route_allowlist_and_dual_layer_quotas_enforce_distinguishable_e
     let key2_secret = k2["data"]["key"].as_str().unwrap().to_owned();
 
     // 1. /v1/models only exposes route-a.
-    let (status, _, models_body) = send_proxy_json(&app, &key1_secret, Method::GET, "/v1/models", None).await?;
+    let (status, _, models_body) =
+        send_proxy_json(&app, &key1_secret, Method::GET, "/v1/models", None).await?;
     assert_eq!(status, StatusCode::OK);
     let model_ids: Vec<&str> = models_body["data"]
         .as_array()
@@ -744,12 +761,49 @@ async fn project_route_allowlist_and_dual_layer_quotas_enforce_distinguishable_e
     )
     .await?;
     assert_eq!(status, StatusCode::OK);
-    let (s1, _, b1) = send_proxy_json(&app, &key1_secret, Method::POST, "/v1/chat/completions", Some(chat_req("route-a"))).await?;
-    assert!(!matches!(s1, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS), "req 1 should pass admission: {s1} {b1}");
-    let (s2, _, b2) = send_proxy_json(&app, &key2_secret, Method::POST, "/v1/chat/completions", Some(chat_req("route-a"))).await?;
-    assert!(!matches!(s2, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS), "req 2 should pass admission: {s2} {b2}");
-    let (s3, h3, b3) = send_proxy_json(&app, &key2_secret, Method::POST, "/v1/chat/completions", Some(chat_req("route-a"))).await?;
-    assert_eq!(s3, StatusCode::TOO_MANY_REQUESTS, "req 3 should hit project RPM: {b3}");
+    let (s1, _, b1) = send_proxy_json(
+        &app,
+        &key1_secret,
+        Method::POST,
+        "/v1/chat/completions",
+        Some(chat_req("route-a")),
+    )
+    .await?;
+    assert!(
+        !matches!(
+            s1,
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS
+        ),
+        "req 1 should pass admission: {s1} {b1}"
+    );
+    let (s2, _, b2) = send_proxy_json(
+        &app,
+        &key2_secret,
+        Method::POST,
+        "/v1/chat/completions",
+        Some(chat_req("route-a")),
+    )
+    .await?;
+    assert!(
+        !matches!(
+            s2,
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS
+        ),
+        "req 2 should pass admission: {s2} {b2}"
+    );
+    let (s3, h3, b3) = send_proxy_json(
+        &app,
+        &key2_secret,
+        Method::POST,
+        "/v1/chat/completions",
+        Some(chat_req("route-a")),
+    )
+    .await?;
+    assert_eq!(
+        s3,
+        StatusCode::TOO_MANY_REQUESTS,
+        "req 3 should hit project RPM: {b3}"
+    );
     assert!(h3.contains_key("retry-after"));
     assert_eq!(b3["error"]["type"], "STRAVIA_PROJECT_RPM_LIMIT");
 
@@ -763,9 +817,23 @@ async fn project_route_allowlist_and_dual_layer_quotas_enforce_distinguishable_e
     )
     .await?;
     assert_eq!(status, StatusCode::OK);
-    let (status, _, body) = send_proxy_json(&app, &key1_secret, Method::POST, "/v1/chat/completions", Some(chat_req("route-a"))).await?;
+    let (status, _, body) = send_proxy_json(
+        &app,
+        &key1_secret,
+        Method::POST,
+        "/v1/chat/completions",
+        Some(chat_req("route-a")),
+    )
+    .await?;
     assert_eq!(status, StatusCode::FORBIDDEN, "disabled project: {body}");
-    assert!(body["error"]["message"].as_str().unwrap_or("").to_lowercase().contains("project"), "expected project message: {body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .to_lowercase()
+            .contains("project"),
+        "expected project message: {body}"
+    );
 
     // 5. Expire project -> 401 with project-specific message.
     let (status, _) = send_json(
@@ -777,9 +845,23 @@ async fn project_route_allowlist_and_dual_layer_quotas_enforce_distinguishable_e
     )
     .await?;
     assert_eq!(status, StatusCode::OK);
-    let (status, _, body) = send_proxy_json(&app, &key1_secret, Method::POST, "/v1/chat/completions", Some(chat_req("route-a"))).await?;
+    let (status, _, body) = send_proxy_json(
+        &app,
+        &key1_secret,
+        Method::POST,
+        "/v1/chat/completions",
+        Some(chat_req("route-a")),
+    )
+    .await?;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "expired project: {body}");
-    assert!(body["error"]["message"].as_str().unwrap_or("").to_lowercase().contains("project"), "expected project message: {body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .to_lowercase()
+            .contains("project"),
+        "expected project message: {body}"
+    );
 
     // Restore project & verify project spend reset endpoint works independently of key spend.
     let (status, _) = send_json(
@@ -815,13 +897,40 @@ async fn project_route_allowlist_and_dual_layer_quotas_enforce_distinguishable_e
     )
     .await?;
     assert_eq!(status, StatusCode::OK);
-    let (status, _, body) = send_proxy_json(&app, &key1_secret, Method::POST, "/v1/chat/completions", Some(chat_req("route-a"))).await?;
+    let (status, _, body) = send_proxy_json(
+        &app,
+        &key1_secret,
+        Method::POST,
+        "/v1/chat/completions",
+        Some(chat_req("route-a")),
+    )
+    .await?;
     assert_eq!(status, StatusCode::FORBIDDEN, "disabled key: {body}");
-    assert!(!body["error"]["message"].as_str().unwrap_or("").to_lowercase().contains("project"), "expected key message, not project: {body}");
+    assert!(
+        !body["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .to_lowercase()
+            .contains("project"),
+        "expected key message, not project: {body}"
+    );
 
     // Key 2 in the same project still passes auth/policy/quota admission!
-    let (status, _, body) = send_proxy_json(&app, &key2_secret, Method::POST, "/v1/chat/completions", Some(chat_req("route-a"))).await?;
-    assert!(!matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS), "key 2 still passes admission: {status} {body}");
+    let (status, _, body) = send_proxy_json(
+        &app,
+        &key2_secret,
+        Method::POST,
+        "/v1/chat/completions",
+        Some(chat_req("route-a")),
+    )
+    .await?;
+    assert!(
+        !matches!(
+            status,
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS
+        ),
+        "key 2 still passes admission: {status} {body}"
+    );
 
     let _ = gw;
     upstream_handle.abort();

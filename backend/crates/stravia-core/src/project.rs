@@ -9,7 +9,8 @@ use crate::error::ResourceBlocker;
 /// project-scoped extension records after the Project row is removed.
 #[async_trait]
 pub trait ProjectLifecycleHook: Send + Sync {
-    async fn before_delete_project(&self, project_id: &str) -> anyhow::Result<Vec<ResourceBlocker>>;
+    async fn before_delete_project(&self, project_id: &str)
+    -> anyhow::Result<Vec<ResourceBlocker>>;
 
     async fn on_project_deleted(&self, project_id: &str) -> anyhow::Result<()>;
 }

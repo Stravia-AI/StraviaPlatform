@@ -38,9 +38,9 @@ pub(crate) async fn load_global_config(
     settings: &dyn crate::storage::traits::SettingsStore,
 ) -> anyhow::Result<crate::project_features::HistoryRecallConfig> {
     let raw = settings.get(HISTORY_RECALL_ENABLED_KEY).await?;
-    let enabled = raw.as_deref().is_some_and(|value| {
-        matches!(value.trim().to_ascii_lowercase().as_str(), "true" | "1")
-    });
+    let enabled = raw
+        .as_deref()
+        .is_some_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "true" | "1"));
     Ok(crate::project_features::HistoryRecallConfig { enabled })
 }
 

@@ -675,26 +675,31 @@ async fn authorized_headers(gateway: &Gateway) -> HeaderMap {
         Some(key) => admin
             .update_api_key(
                 &key.id,
-                crate::db::models::UpdateApiKey { project_id: None,
-                key: None,
-                name: None,
-                rpm_limit: None,
-                is_enabled: None,
-                transparent_injection_enabled: None,
-                expires_at: None, spend_limit: None, },
+                crate::db::models::UpdateApiKey {
+                    project_id: None,
+                    key: None,
+                    name: None,
+                    rpm_limit: None,
+                    is_enabled: None,
+                    transparent_injection_enabled: None,
+                    expires_at: None,
+                    spend_limit: None,
+                },
             )
             .await
             .expect("bind test API key"),
         None => {
             let _ = model_ids;
             admin
-                .create_api_key(crate::db::models::CreateApiKey { project_id: None,
-                key: None,
-                name: KEY_NAME.into(),
-                rpm_limit: None,
-                expires_at: None,
-                transparent_injection_enabled: false,
-                spend_limit: None, })
+                .create_api_key(crate::db::models::CreateApiKey {
+                    project_id: None,
+                    key: None,
+                    name: KEY_NAME.into(),
+                    rpm_limit: None,
+                    expires_at: None,
+                    transparent_injection_enabled: false,
+                    spend_limit: None,
+                })
                 .await
                 .expect("create test API key")
         }
@@ -715,13 +720,16 @@ async fn set_rpm_limit(gateway: &Gateway, limit: i32) {
         .admin()
         .update_api_key(
             &key.id,
-            crate::db::models::UpdateApiKey { project_id: None,
-            key: None,
-            name: None,
-            rpm_limit: Some(Some(limit)),
-            is_enabled: None,
-            transparent_injection_enabled: None,
-            expires_at: None, spend_limit: None, },
+            crate::db::models::UpdateApiKey {
+                project_id: None,
+                key: None,
+                name: None,
+                rpm_limit: Some(Some(limit)),
+                is_enabled: None,
+                transparent_injection_enabled: None,
+                expires_at: None,
+                spend_limit: None,
+            },
         )
         .await
         .expect("set Principal RPM limit");
@@ -1841,14 +1849,16 @@ impl stravia_runtime_contract::hook::PlatformTool for AccessMutationTool {
             .admin()
             .update_api_key(
                 &key_id,
-                crate::db::models::UpdateApiKey { project_id: None,
-                key: None,
-                name: None,
-                rpm_limit: None,
-                is_enabled,
-                transparent_injection_enabled: None,
-                expires_at: None,
-                spend_limit: None, },
+                crate::db::models::UpdateApiKey {
+                    project_id: None,
+                    key: None,
+                    name: None,
+                    rpm_limit: None,
+                    is_enabled,
+                    transparent_injection_enabled: None,
+                    expires_at: None,
+                    spend_limit: None,
+                },
             )
             .await
             .map_err(|error| {
@@ -2011,12 +2021,15 @@ async fn assert_hidden_round_rechecks_access(
     let model_id = configure_route_with_id(&gateway, &model, &[base_url]).await;
     let key = gateway
         .admin()
-        .create_api_key(crate::db::models::CreateApiKey { key: None,
-        name: format!("Hidden-round {} key", mutation.tool_id()),
-        project_id: None,
-        rpm_limit: Some(1),
-        expires_at: None,
-        transparent_injection_enabled: false, spend_limit: None, })
+        .create_api_key(crate::db::models::CreateApiKey {
+            key: None,
+            name: format!("Hidden-round {} key", mutation.tool_id()),
+            project_id: None,
+            rpm_limit: Some(1),
+            expires_at: None,
+            transparent_injection_enabled: false,
+            spend_limit: None,
+        })
         .await
         .expect("API key");
     access.set(gateway.clone(), key.id, replacement_model_id);

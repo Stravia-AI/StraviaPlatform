@@ -134,7 +134,13 @@ async fn patch_source(
 ) -> Response {
     let result = gw
         .marketplace
-        .patch_source(&gw, &id, input.enabled, input.include_prerelease, input.auto_update)
+        .patch_source(
+            &gw,
+            &id,
+            input.enabled,
+            input.include_prerelease,
+            input.auto_update,
+        )
         .await;
     if let Ok(source) = &result
         && source.enabled

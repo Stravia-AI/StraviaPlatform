@@ -2575,9 +2575,7 @@ mod tests {
             StatsFilter::from_query_params(Some("provider-a"), None, Some("w1"), None).is_err()
         );
         assert!(StatsFilter::from_query_params(None, Some("key-a"), Some("w1"), None).is_err());
-        assert!(
-            StatsFilter::from_query_params(None, None, Some("w1"), Some("proj-a")).is_err()
-        );
+        assert!(StatsFilter::from_query_params(None, None, Some("w1"), Some("proj-a")).is_err());
         assert_eq!(
             StatsFilter::from_query_params(None, None, Some("w1,w2"), None).unwrap(),
             StatsFilter::Workers(vec!["w1".to_owned(), "w2".to_owned()])

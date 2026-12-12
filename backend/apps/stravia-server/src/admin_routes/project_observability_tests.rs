@@ -317,7 +317,9 @@ async fn project_observability_and_stats_preserve_historical_attribution_after_k
         &app,
         &token,
         Method::GET,
-        &format!("/api/v1/stats/overview?start_at={start_ms}&end_at={end_ms}&project_id={proj_a_id}"),
+        &format!(
+            "/api/v1/stats/overview?start_at={start_ms}&end_at={end_ms}&project_id={proj_a_id}"
+        ),
         None,
     )
     .await?;
@@ -381,7 +383,10 @@ async fn project_observability_and_stats_preserve_historical_attribution_after_k
     let roots_a = interactions_a["data"]["roots"].as_array().unwrap();
     assert_eq!(roots_a.len(), 1);
     assert_eq!(roots_a[0]["id"], json!("int-alpha"));
-    assert_eq!(roots_a[0]["interactions"][0]["project_id"], json!(proj_a_id));
+    assert_eq!(
+        roots_a[0]["interactions"][0]["project_id"],
+        json!(proj_a_id)
+    );
 
     let (status, interactions_b) = send_json(
         &app,
@@ -397,7 +402,10 @@ async fn project_observability_and_stats_preserve_historical_attribution_after_k
     let roots_b = interactions_b["data"]["roots"].as_array().unwrap();
     assert_eq!(roots_b.len(), 1);
     assert_eq!(roots_b[0]["id"], json!("int-beta"));
-    assert_eq!(roots_b[0]["interactions"][0]["project_id"], json!(proj_b_id));
+    assert_eq!(
+        roots_b[0]["interactions"][0]["project_id"],
+        json!(proj_b_id)
+    );
 
     // 5. GET /api/v1/observations/client-errors?project_id=... and /rejections?project_id=...
     let (status, ce_a) = send_json(

@@ -262,7 +262,7 @@ impl InferenceRun {
             let allow_dynamic = self
                 .context
                 .transparent_injections
-                .map_or(true, |snapshot| snapshot.enabled);
+                .is_none_or(|snapshot| snapshot.enabled);
             if allow_dynamic {
                 for loader in self.dynamic_tool_loaders.iter() {
                     let extra_tools = loader

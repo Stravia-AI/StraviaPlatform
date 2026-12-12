@@ -698,6 +698,13 @@ fn render_authentication_error(error: GatewayError) -> Response {
             "api_key_expired",
             "API key is expired",
         ),
+        GatewayError::Unauthorized {
+            reason: AuthFailure::ProjectExpired,
+        } => auth_error(
+            StatusCode::UNAUTHORIZED,
+            "project_expired",
+            "Project is expired",
+        ),
         GatewayError::Forbidden { .. } => auth_error(
             StatusCode::FORBIDDEN,
             "api_key_disabled",

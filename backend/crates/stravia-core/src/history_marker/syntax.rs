@@ -1526,8 +1526,9 @@ pub async fn resolve_request_markers(
         if let ParsedItem::Parsed { atoms, .. } = item {
             for atom in atoms {
                 let reference = match atom {
-                    CarrierAtom::Marker(reference)
-                    | CarrierAtom::Projection { reference, .. } => reference,
+                    CarrierAtom::Marker(reference) | CarrierAtom::Projection { reference, .. } => {
+                        reference
+                    }
                     _ => continue,
                 };
                 if batch_seen.insert(reference.as_str()) {

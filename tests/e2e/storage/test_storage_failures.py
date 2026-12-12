@@ -561,10 +561,22 @@ def configure_background_media(env, parent_route):
     status, body = http_request('GET', env['admin'] + '/api/v1/media-understanding', headers=env['auth'])
     assert status == 200 and body['data']['image']['enabled'] is True, body
     assert body['data']['audio']['eligible_models'] == [], body
+    status, body = http_request('POST', env['admin'] + '/api/v1/projects', {
+        'name': 'background-media-project', 'allow_all_models': False,
+        'model_ids': [parent_route]}, env['auth'])
+    assert status == 200, body
+    project_id = body['data']['id']
+    status, body = http_request(
+        'PUT', env['admin'] + f'/api/v1/projects/{project_id}/features/media-understanding/image', {
+            'mode': 'override', 'config': {
+                'enabled': True, 'model_id': vision, 'thinking_level': 'medium'}}, env['auth'])
+    assert status == 200, body
+    image = body['data']['media_understanding']['image']
+    assert image['mode'] == 'override' and image['effective']['enabled'] is True, body
+    assert image['effective']['model_id'] == vision, body
     status, body = http_request('POST', env['admin'] + '/api/v1/api-keys', {
-        'name': 'background-media-key', 'model_ids': [parent_route],
-        'transparent_injection_enabled': True, 'transparent_injections': ['media_understanding'],
-        'mcp_access_enabled': True}, env['auth'])
+        'name': 'background-media-key', 'project_id': project_id,
+        'transparent_injection_enabled': True}, env['auth'])
     assert status == 200, body
     return body['data']['key']
 

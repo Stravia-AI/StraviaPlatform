@@ -279,12 +279,15 @@ async fn setup_stt_env(
     // Create API Key
     let key = gateway
         .admin()
-        .create_api_key(CreateApiKey { project_id: None,
-        name: "stt-test-key".into(),
-        key: None, rpm_limit: None,
-        spend_limit,
-        transparent_injection_enabled: false,
-        expires_at: None, })
+        .create_api_key(CreateApiKey {
+            project_id: None,
+            name: "stt-test-key".into(),
+            key: None,
+            rpm_limit: None,
+            spend_limit,
+            transparent_injection_enabled: false,
+            expires_at: None,
+        })
         .await?;
 
     Ok(TestEnv {

@@ -8,8 +8,8 @@ mod install;
 mod tests;
 mod view;
 
-pub(crate) use automatic::AutomaticAuthorization;
 pub use automatic::AutoUpdateStatus;
+pub(crate) use automatic::AutomaticAuthorization;
 pub(crate) use install::VerifiedInstall;
 pub use install::{PreviewInstallRequest, Progress};
 pub use view::{MarketplaceEntry, MarketplaceRelease, MarketplaceView};

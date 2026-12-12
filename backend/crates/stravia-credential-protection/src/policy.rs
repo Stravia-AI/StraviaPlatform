@@ -71,10 +71,7 @@ pub trait RuleScopeSource: Send + Sync {
         self.rule_scope().await
     }
 
-    async fn rule_scope_for_project(
-        &self,
-        _project_id: &str,
-    ) -> Result<RuleScope, RedactionError> {
+    async fn rule_scope_for_project(&self, _project_id: &str) -> Result<RuleScope, RedactionError> {
         self.rule_scope().await
     }
 }

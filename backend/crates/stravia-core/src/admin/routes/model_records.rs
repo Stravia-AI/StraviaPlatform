@@ -604,7 +604,7 @@ impl RouteModule<'_> {
                     biased;
                     _ = context.cancellation.cancelled() => return false,
                     () = context.deadline.wait() => return false,
-                    result = self.gw.vendor_plugins.synchronize_vendor(&self.gw, vendor_id) => result,
+                    result = self.gw.vendor_plugins.synchronize_vendor(self.gw, vendor_id) => result,
                 };
                 if let Err(error) = synchronized {
                     tracing::warn!(%error, "vendor plugin synchronization failed during capability projection");

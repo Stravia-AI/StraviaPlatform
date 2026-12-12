@@ -3,9 +3,9 @@
   "private": true,
   "version": "0.7.19",
   "license": "AGPL-3.0-only",
-  "packageManager": "bun@1.4.2",
+  "packageManager": "bun@1.4.5",
   "engines": {
-    "bun": "1.4.2"
+    "bun": "1.4.5"
   },
   "workspaces": [
     "frontend/stravia-webui"
@@ -25,10 +25,10 @@
     "preview:web": "bun run --filter stravia-webui preview"
   },
   "overrides": {
-    "@tauri-apps/api": "~2.12.5"
+    "@tauri-apps/api": "~2.13.0"
   },
   "patchedDependencies": {
-    "@wdio/tauri-service@1.5.0": "patches/@wdio%2Ftauri-service@1.5.0.patch",
-    "@dagrejs/dagre@3.1.1": "patches/@dagrejs%2Fdagre@3.1.1.patch"
+    "@wdio/tauri-service@2.0.0-next.2": "patches/@wdio%2Ftauri-service@2.0.0-next.2.patch",
+    "@dagrejs/dagre@3.1.5": "patches/@dagrejs%2Fdagre@3.1.5.patch"
   }
 }

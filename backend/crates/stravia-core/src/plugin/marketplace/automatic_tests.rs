@@ -179,7 +179,13 @@ impl Harness {
     async fn set_auto_update(&self, auto_update: bool) {
         self.gateway
             .marketplace
-            .patch_source(&self.gateway, &self.source_id, None, None, Some(auto_update))
+            .patch_source(
+                &self.gateway,
+                &self.source_id,
+                None,
+                None,
+                Some(auto_update),
+            )
             .await
             .unwrap();
     }
@@ -208,7 +214,13 @@ async fn source_switch_defaults_off_and_only_governs_its_own_source() {
     let downloads = h.downloads().await;
     // 另一个来源开启开关，不会替本来源的安装授权。
     market
-        .patch_source(&h.gateway, super::OFFICIAL_SOURCE_ID, None, None, Some(true))
+        .patch_source(
+            &h.gateway,
+            super::OFFICIAL_SOURCE_ID,
+            None,
+            None,
+            Some(true),
+        )
         .await
         .unwrap();
     let view = h.update("v2", false).await;

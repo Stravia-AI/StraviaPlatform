@@ -6,12 +6,10 @@ use async_trait::async_trait;
 
 use crate::db::models::{
     ApiKeyStats, ApiKeyWithBindings, CreateApiKey, CreateProject, CreateProviderRecord,
-    ProjectStats,
-    CreateWebProvider, ModelStats, OAuthCredential, ProjectWithBindings, Provider,
+    CreateWebProvider, ModelStats, OAuthCredential, ProjectStats, ProjectWithBindings, Provider,
     ProviderCredentialVersion, ProviderStats, PutRoute, RouteConfig, StatsFilter, StatsOverview,
-    StatsSeries, StatsWindow, UpdateApiKey, UpdateProject, UpdateProvider,
-    UpdateWebProvider, UpsertOAuthCredential, UpstreamModelBreakdownRow, WebAccessSettings,
-    WebProvider, WorkerStats,
+    StatsSeries, StatsWindow, UpdateApiKey, UpdateProject, UpdateProvider, UpdateWebProvider,
+    UpsertOAuthCredential, UpstreamModelBreakdownRow, WebAccessSettings, WebProvider, WorkerStats,
 };
 
 use crate::pricing::{Amount, CostBasis, CurrencyKind, CustomCurrency, SubscriptionPeriod};

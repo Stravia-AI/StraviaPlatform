@@ -242,12 +242,15 @@ mod tests {
         let gateway = builder.build().await.expect("build gateway");
         let created = gateway
             .admin()
-            .create_api_key(crate::db::models::CreateApiKey { project_id: None,
-            key: None,
-            name: "policy-test-key".to_string(),
-            rpm_limit: None,
-            transparent_injection_enabled: false,
-            expires_at: None, spend_limit: None, })
+            .create_api_key(crate::db::models::CreateApiKey {
+                project_id: None,
+                key: None,
+                name: "policy-test-key".to_string(),
+                rpm_limit: None,
+                transparent_injection_enabled: false,
+                expires_at: None,
+                spend_limit: None,
+            })
             .await
             .expect("create api key");
         (gateway, created.id, created.token, dir)

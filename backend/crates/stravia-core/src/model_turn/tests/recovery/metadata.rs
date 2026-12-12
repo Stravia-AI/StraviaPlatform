@@ -151,12 +151,15 @@ async fn continuation_recovery_discards_failed_operation_metadata() {
         .await
         .expect("Model");
     let key = admin
-        .create_api_key(crate::db::models::CreateApiKey { project_id: None,
-        key: None,
-        name: "ZDR key".into(),
-        rpm_limit: None,
-        expires_at: None,
-        transparent_injection_enabled: false, spend_limit: None, })
+        .create_api_key(crate::db::models::CreateApiKey {
+            project_id: None,
+            key: None,
+            name: "ZDR key".into(),
+            rpm_limit: None,
+            expires_at: None,
+            transparent_injection_enabled: false,
+            spend_limit: None,
+        })
         .await
         .expect("API key");
     let executor = LiveModelTurnExecutor::new(

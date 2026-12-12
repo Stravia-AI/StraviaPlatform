@@ -62,6 +62,10 @@ pub(crate) mod web_search;
 pub mod worker;
 
 pub use error::{ResourceBlocker, ResourceInUseError};
+pub use gateway::{
+    Gateway, GatewayBuilder, GatewayExtensionFactory, GatewayExtensions, PreparedGateway,
+    RuntimeStorageKind,
+};
 pub use project::{NoopProjectLifecycleHook, ProjectLifecycleHook};
 pub use project_features::{
     AudioUnderstandingOverride, EffectiveHistoryRecallView, EffectiveProjectConfig,
@@ -70,10 +74,6 @@ pub use project_features::{
     HistoryRecallProjectOverride, ImageUnderstandingOverride, MediaGenerationOverrides,
     MediaUnderstandingOverrides, ProjectFeatureOverrides, ReversibleRedactionProjectOverride,
     WebSearchOverride,
-};
-pub use gateway::{
-    Gateway, GatewayBuilder, GatewayExtensionFactory, GatewayExtensions, PreparedGateway,
-    RuntimeStorageKind,
 };
 pub use stravia_media::{
     ExecutionLocation, FALLBACK_WORKER_UNAVAILABLE_TO_LOCAL, MediaOffloadError,

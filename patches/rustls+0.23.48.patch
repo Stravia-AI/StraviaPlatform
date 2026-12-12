@@ -1,4 +1,4 @@
-# Opt-in rustls 0.23.46 ClientHello shaping for vendor egress.
+# Opt-in rustls 0.23.48 ClientHello shaping for vendor egress.
 # The default config and ordering stay upstream-compatible. The hook validates
 # wire-only additions; retains dynamic HRR/resumption extensions; encodes padding
 # before PSK binders; tracks sent extensions; and rejects unsupported EtM replies.
@@ -876,7 +876,7 @@ diff --git a/src/error.rs b/src/error.rs
 index dbd043f..5c3218e 100644
 --- a/src/error.rs
 +++ b/src/error.rs
-@@ -53,6 +53,10 @@ pub enum Error {
+@@ -53,4 +53,8 @@ pub enum Error {
      /// We couldn't decrypt a message.  This is invariably fatal.
      DecryptError,
  
@@ -884,9 +884,7 @@ index dbd043f..5c3218e 100644
 +    /// Providers must not use this for malformed peer input.
 +    MlKemDecapsulationFailed,
 +
-     /// We couldn't encrypt a message because it was larger than the allowed message size.
-     /// This should never happen if the application is using valid record sizes.
-     EncryptError,
+     /// We couldn't encrypt a message.
 @@ -1001,6 +1005,7 @@ impl fmt::Display for Error {
              Self::NoApplicationProtocol => write!(f, "peer doesn't support any known protocol"),
              Self::FailedToGetCurrentTime => write!(f, "failed to get current time"),

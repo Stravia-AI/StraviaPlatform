@@ -20,7 +20,7 @@ base64 = { workspace = true }
 flate2 = { workspace = true }
 futures = { workspace = true }
 hex = { workspace = true }
-minisign-verify = "=0.3.0"
+minisign-verify = "=0.3.2"
 parking_lot = { workspace = true }
 reqwest = { workspace = true }
 semver = { workspace = true }

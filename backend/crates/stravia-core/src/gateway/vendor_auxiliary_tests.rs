@@ -822,12 +822,15 @@ async fn antigravity_independent_image_recovery_case(
         .await?;
     let key = gateway
         .admin()
-        .create_api_key(crate::db::models::CreateApiKey { project_id: None,
-        key: None,
-        name: "synthetic image owner".into(),
-        rpm_limit: None,
-        expires_at: None,
-        transparent_injection_enabled: false, spend_limit: None, })
+        .create_api_key(crate::db::models::CreateApiKey {
+            project_id: None,
+            key: None,
+            name: "synthetic image owner".into(),
+            rpm_limit: None,
+            expires_at: None,
+            transparent_injection_enabled: false,
+            spend_limit: None,
+        })
         .await?;
     // Exercise the real independent-capability consumer and installed Wasm
     // component, including HTTP Auth refresh, rather than a refresh-function mock.

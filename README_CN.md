@@ -231,7 +231,7 @@ curl http://127.0.0.1:23471/v1/chat/completions \
 
 ## 本地开发
 
-**工具链：** Rust（见 [`rust-toolchain.toml`](rust-toolchain.toml)）· Bun `1.4.2`（见 [`package.json`](package.json)）· [Task](Taskfile.yml) · `uv`（Python E2E）。
+**工具链：** Rust（见 [`rust-toolchain.toml`](rust-toolchain.toml)）· Bun `1.4.5`（见 [`package.json`](package.json)）· [Task](Taskfile.yml) · `uv`（Python E2E）。
 
 直接调用 `cargo` 或在 IDE 中打开工作区前，请先执行 `task prepare:crates`（需 Cargo 与 Git，`cargo clean` 后需重新执行；Task 的 Rust 命令会自动运行）。详见[开发环境与 `patch-crate`](docs/design/architecture.md#开发环境与-patch-crate)。
 

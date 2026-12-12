@@ -138,7 +138,10 @@ impl RedactionHost for SettingsHost {
         read_policy(&self.storage, &self.retention).await
     }
 
-    async fn policy_for_project(&self, project_id: &str) -> Result<RedactionPolicy, RedactionError> {
+    async fn policy_for_project(
+        &self,
+        project_id: &str,
+    ) -> Result<RedactionPolicy, RedactionError> {
         read_policy_for_project(&self.storage, &self.retention, project_id).await
     }
 
@@ -262,7 +265,9 @@ impl ReversibleRedaction {
         project_id: &str,
         text: String,
     ) -> Result<Vec<stravia_credential_protection::CredentialMatch>, RedactionError> {
-        self.capability.test_text_for_project(project_id, text).await
+        self.capability
+            .test_text_for_project(project_id, text)
+            .await
     }
 
     pub(crate) async fn locate_text(

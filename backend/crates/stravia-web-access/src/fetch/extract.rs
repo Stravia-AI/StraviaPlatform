@@ -205,7 +205,7 @@ pub(super) fn extract_html(html: &str, base_url: Option<&Url>) -> Result<HtmlExt
     {
         Ok(article) => {
             let markdown = MARKDOWN_CONVERTER
-                .convert(article.content.as_ref())
+                .convert::<&str>(article.content.as_ref())
                 .map_err(|error| {
                     FetchError::unavailable(format!("HTML to Markdown conversion failed: {error}"))
                 })?;

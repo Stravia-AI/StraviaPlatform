@@ -78,7 +78,9 @@ impl PluginStore {
         source: &PluginSourceSummary,
         expected: Option<&PluginSourceSummary>,
     ) -> Result<()> {
-        self.put_source_inner(source, expected, false).await.map(|_| ())
+        self.put_source_inner(source, expected, false)
+            .await
+            .map(|_| ())
     }
 
     /// 写入来源变更并推进自动更新授权代际，值未变化同样推进，使准备中的自动任务失效。

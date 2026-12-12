@@ -109,9 +109,9 @@ impl PrincipalAdmission {
                 starts: VecDeque::new(),
             });
         let now = Instant::now();
-        window.check(rpm_limit, now).map_err(|retry_after_secs| {
-            GatewayError::PrincipalRpmExceeded { retry_after_secs }
-        })?;
+        window
+            .check(rpm_limit, now)
+            .map_err(|retry_after_secs| GatewayError::PrincipalRpmExceeded { retry_after_secs })?;
         window.starts.push_back(now);
         Ok(())
     }
@@ -178,13 +178,10 @@ impl PrincipalWindow {
         let Some(limit) = effective_limit else {
             return Ok(());
         };
-        let Ok(limit) = usize::try_from(limit).map_err(|_| ()).and_then(|v| {
-            if v > 0 {
-                Ok(v)
-            } else {
-                Err(())
-            }
-        }) else {
+        let Ok(limit) = usize::try_from(limit)
+            .map_err(|_| ())
+            .and_then(|v| if v > 0 { Ok(v) } else { Err(()) })
+        else {
             return Err(1);
         };
         while self

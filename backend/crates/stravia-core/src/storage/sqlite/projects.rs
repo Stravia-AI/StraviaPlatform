@@ -61,11 +61,10 @@ impl ProjectStore for SqliteProjectStore {
     }
 
     async fn get_default(&self) -> anyhow::Result<Option<ProjectWithBindings>> {
-        let id = sqlx::query_scalar::<_, String>(
-            "SELECT id FROM projects WHERE is_default = 1 LIMIT 1",
-        )
-        .fetch_optional(&self.pool)
-        .await?;
+        let id =
+            sqlx::query_scalar::<_, String>("SELECT id FROM projects WHERE is_default = 1 LIMIT 1")
+                .fetch_optional(&self.pool)
+                .await?;
         match id {
             Some(id) => self.get(&id).await,
             None => Ok(None),
@@ -235,7 +234,10 @@ fn project_with_bindings(
     }
 }
 
-async fn list_project_model_ids(pool: &SqlitePool, project_id: &str) -> anyhow::Result<Vec<String>> {
+async fn list_project_model_ids(
+    pool: &SqlitePool,
+    project_id: &str,
+) -> anyhow::Result<Vec<String>> {
     Ok(sqlx::query_scalar::<_, String>(
         "SELECT model_id FROM project_models WHERE project_id = ? ORDER BY model_id ASC",
     )
@@ -272,13 +274,11 @@ async fn replace_project_models_tx(
         .execute(&mut *connection)
         .await?;
     for model_id in crate::storage::normalized_api_key_model_ids(model_ids) {
-        sqlx::query(
-            "INSERT OR IGNORE INTO project_models (project_id, model_id) VALUES (?, ?)",
-        )
-        .bind(project_id)
-        .bind(model_id)
-        .execute(&mut *connection)
-        .await?;
+        sqlx::query("INSERT OR IGNORE INTO project_models (project_id, model_id) VALUES (?, ?)")
+            .bind(project_id)
+            .bind(model_id)
+            .execute(&mut *connection)
+            .await?;
     }
     Ok(())
 }
@@ -327,12 +327,12 @@ async fn load_all_project_spends(
 }
 
 async fn count_project_api_keys(pool: &SqlitePool, project_id: &str) -> anyhow::Result<i64> {
-    Ok(sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM api_keys WHERE project_id = ?",
+    Ok(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM api_keys WHERE project_id = ?")
+            .bind(project_id)
+            .fetch_one(pool)
+            .await?,
     )
-    .bind(project_id)
-    .fetch_one(pool)
-    .await?)
 }
 
 async fn load_all_project_api_key_counts(

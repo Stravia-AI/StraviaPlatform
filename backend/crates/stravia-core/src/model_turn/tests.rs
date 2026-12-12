@@ -722,13 +722,15 @@ async fn gateway_with_captured_protocol(
     };
     let _ = model_ids;
     let key = admin
-        .create_api_key(crate::db::models::CreateApiKey { project_id: None,
-        key: None,
-        name: "Capture key".into(),
-        rpm_limit: None,
-        expires_at: None,
-        transparent_injection_enabled: false,
-        spend_limit: None, })
+        .create_api_key(crate::db::models::CreateApiKey {
+            project_id: None,
+            key: None,
+            name: "Capture key".into(),
+            rpm_limit: None,
+            expires_at: None,
+            transparent_injection_enabled: false,
+            spend_limit: None,
+        })
         .await
         .expect("API key");
     (data_dir, gateway, captured, key)
@@ -931,12 +933,15 @@ async fn first_token_timeout_fixture(
         .await
         .unwrap();
     let key = admin
-        .create_api_key(crate::db::models::CreateApiKey { project_id: None,
-        key: None,
-        name: "Timeout fixture".into(),
-        rpm_limit: None,
-        expires_at: None,
-        transparent_injection_enabled: false, spend_limit: None, })
+        .create_api_key(crate::db::models::CreateApiKey {
+            project_id: None,
+            key: None,
+            name: "Timeout fixture".into(),
+            rpm_limit: None,
+            expires_at: None,
+            transparent_injection_enabled: false,
+            spend_limit: None,
+        })
         .await
         .unwrap();
     let principal = Principal::new(key.id);
@@ -1282,12 +1287,15 @@ async fn run_anthropic_reasoning_rejection(
         .await
         .unwrap();
     let key = admin
-        .create_api_key(crate::db::models::CreateApiKey { project_id: None,
-        key: None,
-        name: "Rejection fixture".into(),
-        rpm_limit: None,
-        expires_at: None,
-        transparent_injection_enabled: false, spend_limit: None, })
+        .create_api_key(crate::db::models::CreateApiKey {
+            project_id: None,
+            key: None,
+            name: "Rejection fixture".into(),
+            rpm_limit: None,
+            expires_at: None,
+            transparent_injection_enabled: false,
+            spend_limit: None,
+        })
         .await
         .unwrap();
     let user = |text: &str| AiItem {
@@ -1415,12 +1423,15 @@ async fn request_scoped_http_errors_count_without_same_target_retries() {
         .await
         .expect("Model");
     let key = admin
-        .create_api_key(crate::db::models::CreateApiKey { project_id: None,
-        key: None,
-        name: "Request error key".into(),
-        rpm_limit: None,
-        expires_at: None,
-        transparent_injection_enabled: false, spend_limit: None, })
+        .create_api_key(crate::db::models::CreateApiKey {
+            project_id: None,
+            key: None,
+            name: "Request error key".into(),
+            rpm_limit: None,
+            expires_at: None,
+            transparent_injection_enabled: false,
+            spend_limit: None,
+        })
         .await
         .expect("API key");
 
@@ -1852,12 +1863,15 @@ mod rpm_admission {
         }
         let key = gateway
             .admin()
-            .create_api_key(crate::db::models::CreateApiKey { project_id: None,
-            key: None,
-            name: "Target RPM behavior".into(),
-            rpm_limit: None,
-            expires_at: None,
-            transparent_injection_enabled: false, spend_limit: None, })
+            .create_api_key(crate::db::models::CreateApiKey {
+                project_id: None,
+                key: None,
+                name: "Target RPM behavior".into(),
+                rpm_limit: None,
+                expires_at: None,
+                transparent_injection_enabled: false,
+                spend_limit: None,
+            })
             .await
             .unwrap()
             .id;
@@ -2855,12 +2869,15 @@ async fn execute_tools_without_model_capability_declarations() {
         .await
         .expect("Model");
     let key = admin
-        .create_api_key(crate::db::models::CreateApiKey { project_id: None,
-        key: None,
-        name: "No tools key".into(),
-        rpm_limit: None,
-        expires_at: None,
-        transparent_injection_enabled: false, spend_limit: None, })
+        .create_api_key(crate::db::models::CreateApiKey {
+            project_id: None,
+            key: None,
+            name: "No tools key".into(),
+            rpm_limit: None,
+            expires_at: None,
+            transparent_injection_enabled: false,
+            spend_limit: None,
+        })
         .await
         .expect("API key");
     let mut request = AiRequest::new("no-tools-model", Vec::new());

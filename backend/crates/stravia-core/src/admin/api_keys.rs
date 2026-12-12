@@ -223,12 +223,15 @@ mod expiry_tests {
         .expect("gateway");
         let admin = gateway.admin();
         let created = admin
-            .create_api_key(crate::db::models::CreateApiKey { project_id: None,
-            key: None,
-            name: "RPM test".into(),
-            rpm_limit: None,
-            expires_at: None,
-            transparent_injection_enabled: false, spend_limit: None, })
+            .create_api_key(crate::db::models::CreateApiKey {
+                project_id: None,
+                key: None,
+                name: "RPM test".into(),
+                rpm_limit: None,
+                expires_at: None,
+                transparent_injection_enabled: false,
+                spend_limit: None,
+            })
             .await
             .expect("API key");
         assert_eq!(created.rpm_limit, None);
@@ -236,13 +239,16 @@ mod expiry_tests {
         let set = admin
             .update_api_key(
                 &created.id,
-                crate::db::models::UpdateApiKey { project_id: None,
-                key: None,
-                name: None,
-                rpm_limit: Some(Some(3)),
-                is_enabled: None,
-                transparent_injection_enabled: None,
-                expires_at: None, spend_limit: None, },
+                crate::db::models::UpdateApiKey {
+                    project_id: None,
+                    key: None,
+                    name: None,
+                    rpm_limit: Some(Some(3)),
+                    is_enabled: None,
+                    transparent_injection_enabled: None,
+                    expires_at: None,
+                    spend_limit: None,
+                },
             )
             .await
             .expect("set RPM limit");
@@ -251,13 +257,16 @@ mod expiry_tests {
         let preserved = admin
             .update_api_key(
                 &created.id,
-                crate::db::models::UpdateApiKey { project_id: None,
-                key: None,
-                name: None,
-                rpm_limit: None,
-                is_enabled: None,
-                transparent_injection_enabled: None,
-                expires_at: None, spend_limit: None, },
+                crate::db::models::UpdateApiKey {
+                    project_id: None,
+                    key: None,
+                    name: None,
+                    rpm_limit: None,
+                    is_enabled: None,
+                    transparent_injection_enabled: None,
+                    expires_at: None,
+                    spend_limit: None,
+                },
             )
             .await
             .expect("preserve RPM limit");
@@ -266,13 +275,16 @@ mod expiry_tests {
         let cleared = admin
             .update_api_key(
                 &created.id,
-                crate::db::models::UpdateApiKey { project_id: None,
-                key: None,
-                name: None,
-                rpm_limit: Some(None),
-                is_enabled: None,
-                transparent_injection_enabled: None,
-                expires_at: None, spend_limit: None, },
+                crate::db::models::UpdateApiKey {
+                    project_id: None,
+                    key: None,
+                    name: None,
+                    rpm_limit: Some(None),
+                    is_enabled: None,
+                    transparent_injection_enabled: None,
+                    expires_at: None,
+                    spend_limit: None,
+                },
             )
             .await
             .expect("clear RPM limit");

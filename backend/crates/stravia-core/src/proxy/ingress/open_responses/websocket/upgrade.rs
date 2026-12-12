@@ -135,10 +135,6 @@ impl Write for RequestHead {
 
 /// 把已由 hyper 解析的升级请求头重新编码，交给 tungstenite 做校验与协商，
 /// 返回应当原样发给客户端的 101 响应头。
-#[expect(
-    clippy::result_large_err,
-    reason = "tungstenite 的 Callback 固定返回 ErrorResponse"
-)]
 fn accept(request: &HeaderMap) -> Result<HeaderMap, String> {
     let mut head = b"GET / HTTP/1.1\r\n".to_vec();
     // tungstenite 只检查首个 Connection 字段；合并多行以保持与 axum 一致的宽容度。

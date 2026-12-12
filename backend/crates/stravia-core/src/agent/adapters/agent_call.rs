@@ -241,10 +241,7 @@ impl McpTool for AgentCallMcpTool {
 
         let principal = Principal::new(context.api_key_id.clone());
         let project_id = self.resolve_mcp_project_id(context).await;
-        let Some(model_id) = self
-            .effective_model_id(&project_id, Some(&principal))
-            .await
-        else {
+        let Some(model_id) = self.effective_model_id(&project_id, Some(&principal)).await else {
             return Ok(false);
         };
         let model = self

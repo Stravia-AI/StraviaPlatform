@@ -491,7 +491,9 @@ pub(crate) fn project_media_gateway_error(error: GatewayError) -> MediaErrorProj
                     "model_not_allowed",
                     "API key is not authorized for the requested model".to_owned(),
                 ),
-                AccessDenial::ProjectDisabled => ("project_disabled", "Project disabled".to_owned()),
+                AccessDenial::ProjectDisabled => {
+                    ("project_disabled", "Project disabled".to_owned())
+                }
                 AccessDenial::IpDenied => ("ip_denied", "Client IP is not allowed".to_owned()),
                 AccessDenial::Custom(message) => ("access_denied", message),
             };

@@ -288,8 +288,9 @@ impl AgentRunner {
                 .await
                 .map_err(|error| AgentRunError::new("definition_unavailable", error.to_string()))?;
             if let Some(resolver) = &self.definition_config_resolver
-                && let Some(resolved_config) =
-                    resolver.resolve(&input.principal, &input.definition_id).await?
+                && let Some(resolved_config) = resolver
+                    .resolve(&input.principal, &input.definition_id)
+                    .await?
             {
                 record.config = resolved_config;
             }
