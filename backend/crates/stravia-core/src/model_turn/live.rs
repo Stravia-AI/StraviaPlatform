@@ -2701,6 +2701,14 @@ async fn drive_vendor_attempt(
                 first_token_window.notify_one();
             }
             Err(failure) => {
+                if failure.error.upstream_error_kind == Some(AiErrorKind::ContentFiltered)
+                    && !prepared.compact
+                {
+                    policy
+                        .state
+                        .record_content_filter(&principal, &route_id, &canonical_request)
+                        .await;
+                }
                 finish_vendor_failure(
                     &mut lifecycle,
                     &policy,
@@ -2932,13 +2940,25 @@ fn classify_upstream_failure(
 ) -> AttemptFailure {
     use stravia_runtime_contract::protocol::ir::{AiError, AiErrorKind};
 
-    let kind = model_error_kind.unwrap_or_else(|| {
-        upstream_status
-            .map(|status| AiError::kind_from_status(status, None))
-            .unwrap_or(AiErrorKind::Unknown)
-    });
-    let authentication_failed = upstream_status == Some(401)
-        || (upstream_status != Some(403) && matches!(&kind, AiErrorKind::AuthenticationError));
+    let kind = match (upstream_status, model_error_kind) {
+        (Some(401), _) => AiErrorKind::AuthenticationError,
+        (_, Some(kind)) => kind,
+        (Some(status), None) => AiError::kind_from_status(status, None),
+        (None, None) => AiErrorKind::Unknown,
+    };
+    if kind == AiErrorKind::ContentFiltered {
+        return AttemptFailure::upstream(
+            kind,
+            upstream_status,
+            "content_filtered",
+            "The upstream content policy blocked this request.",
+            None,
+        )
+        .with_client_status(Some(400))
+        .with_diagnostic_message(diagnostic_message);
+    }
+    let authentication_failed =
+        upstream_status != Some(403) && kind == AiErrorKind::AuthenticationError;
     let (code, message) = if authentication_failed {
         ("provider_auth_error", "Vendor authentication failed")
     } else {
@@ -3061,6 +3081,9 @@ fn stream_delta_failure(delta: &AiStreamDelta, preserve_upstream_error: bool) ->
                 failure.error.message = "Vendor upstream stream error".into();
             }
             if preserve_upstream_error {
+                if let Some(status) = error.status_code.filter(|status| *status >= 400) {
+                    failure.error.upstream_status = Some(status);
+                }
                 failure.error.upstream_body = error.raw.clone().map(|mut body| {
                     crate::interaction_observation::redact_value(&mut body);
                     Box::new(body)

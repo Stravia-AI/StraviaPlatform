@@ -134,6 +134,14 @@ impl AiError {
         self.kind.is_retryable()
     }
 
+    /// 只根据上游结构化错误码判定内容策略拒绝，不匹配用户文本或诊断消息。
+    pub fn is_content_filter_code(code: &str) -> bool {
+        matches!(
+            code,
+            "cyber_policy" | "content_policy_violation" | "content_filter" | "content_filtered"
+        )
+    }
+
     /// 只有明确的参数、上下文或内容证据才能隔离共享健康计数。
     pub fn is_request_error(&self) -> bool {
         Self::is_request_error_evidence(&self.kind, self.raw.as_ref())
@@ -167,10 +175,9 @@ impl AiError {
                 | "invalid_value"
                 | "invalid_argument"
                 | "context_length_exceeded"
-                | "content_filter"
-                | "content_policy_violation"
                 | "invalid_encrypted_content"
-        ) || message.contains("unsupported parameter")
+        ) || Self::is_content_filter_code(code)
+            || message.contains("unsupported parameter")
             || message.contains("invalid parameter")
             || message.contains("context length")
             || message.contains("context window")
@@ -217,13 +224,22 @@ impl AiError {
     /// 按 HTTP 状态分类；错误状态下明确的结构化额度耗尽标记优先。
     pub fn kind_from_status(status: u16, raw: Option<&Value>) -> AiErrorKind {
         if (400..600).contains(&status)
-            && raw.is_some_and(|payload| {
-                let error = Self::upstream_error_object(payload).unwrap_or(payload);
-                Self::upstream_error_discriminators(error)
-                    .any(|value| value == "usage_limit_reached")
-            })
+            && let Some(payload) = raw
         {
-            return AiErrorKind::QuotaExceeded;
+            let error = Self::upstream_error_object(payload).unwrap_or(payload);
+            if Self::upstream_error_discriminators(error)
+                .any(|value| value == "usage_limit_reached")
+            {
+                return AiErrorKind::QuotaExceeded;
+            }
+            if status != 401
+                && error
+                    .get("code")
+                    .and_then(Value::as_str)
+                    .is_some_and(Self::is_content_filter_code)
+            {
+                return AiErrorKind::ContentFiltered;
+            }
         }
         if matches!(status, 400 | 429) {
             let body = raw
@@ -296,6 +312,24 @@ mod tests {
         let error: AiError = serde_json::from_value(payload.clone()).unwrap();
         assert_eq!(error.retry_after, None);
         assert_eq!(serde_json::to_value(&error).unwrap(), payload);
+    }
+
+    #[test]
+    fn content_policy_codes_are_request_errors_but_do_not_override_authentication() {
+        let raw = serde_json::json!({"error": {"code": "cyber_policy", "type": "invalid_request"}});
+        assert_eq!(
+            AiError::kind_from_status(400, Some(&raw)),
+            AiErrorKind::ContentFiltered
+        );
+        assert_eq!(
+            AiError::kind_from_status(401, Some(&raw)),
+            AiErrorKind::AuthenticationError
+        );
+        let other = serde_json::json!({"error": {"message": "cyber_policy"}});
+        assert_eq!(
+            AiError::kind_from_status(503, Some(&other)),
+            AiErrorKind::ServiceUnavailable
+        );
     }
 
     #[test]

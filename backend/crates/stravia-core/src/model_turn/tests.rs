@@ -1656,14 +1656,21 @@ mod cooldown_isolation {
         target.target_cooldown_ms = Some(60_000);
         set_thinking_targets(&gateway, "isolated-errors", vec![target]).await;
         for expected in 1..=5 {
+            let mut request = AiRequest::new("isolated-errors", Vec::new());
+            request.instructions = Some(format!("request {expected}"));
             let result = gateway
                 .model_turn
-                .execute(TurnInput::new(
-                    Principal::new(key.id.clone()),
-                    AiRequest::new("isolated-errors", Vec::new()),
-                ))
+                .execute(TurnInput::new(Principal::new(key.id.clone()), request))
                 .await;
-            assert!(matches!(result, Err(ModelTurnError { code, .. }) if code == "upstream_error"));
+            if expected == 4 {
+                assert!(
+                    matches!(result, Err(ModelTurnError { code, upstream_status: Some(400), .. }) if code == "content_filtered")
+                );
+            } else {
+                assert!(
+                    matches!(result, Err(ModelTurnError { code, .. }) if code == "upstream_error")
+                );
+            }
             assert_eq!(calls.load(Ordering::SeqCst), expected);
         }
         let result = gateway

@@ -447,15 +447,33 @@ impl RoutePolicyState {
         self.worker_release_notify.notify_waiters();
     }
 
-    pub(crate) async fn rejected_vendors(
+    /// 查询精确请求的拒绝范围，未命中时不影响选路。
+    pub(crate) async fn request_rejection(
         &self,
         principal: &stravia_runtime_contract::Principal,
         route_id: &str,
         request: &AiRequest,
-    ) -> HashSet<String> {
+    ) -> Option<super::vendor_rejection::RejectionScope> {
         self.vendor_rejections
-            .rejected_vendors(principal, route_id, request)
+            .lookup(principal, route_id, request)
             .await
+    }
+
+    /// 对同一调用方和路由下的精确请求记忆终态策略拒绝，不影响其他请求的目标健康。
+    pub(crate) async fn record_content_filter(
+        &self,
+        principal: &stravia_runtime_contract::Principal,
+        route_id: &str,
+        request: &AiRequest,
+    ) {
+        self.vendor_rejections
+            .record(
+                principal,
+                route_id,
+                request,
+                super::vendor_rejection::RejectionScope::ContentFiltered,
+            )
+            .await;
     }
 
     pub(crate) async fn record_vendor_rejection(

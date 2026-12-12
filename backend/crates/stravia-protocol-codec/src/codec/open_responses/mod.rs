@@ -42,6 +42,14 @@ pub(super) fn stream_error_kind(error: &AiError) -> AiErrorKind {
     let Some(upstream) = upstream else {
         return error.kind.clone();
     };
+    // error.type 常为通用的 invalid_request，具体的策略码优先。
+    if upstream
+        .get("code")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(AiError::is_content_filter_code)
+    {
+        return AiErrorKind::ContentFiltered;
+    }
     if AiError::kind_from_status(429, upstream.get("code")) == AiErrorKind::QuotaExceeded {
         return AiErrorKind::QuotaExceeded;
     }

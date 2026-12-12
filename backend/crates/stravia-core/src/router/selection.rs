@@ -63,6 +63,8 @@ pub(crate) enum SelectionError {
     /// Every eligible Target belongs to a provider vendor that already rejected
     /// this exact request as invalid.
     VendorRequestRejected,
+    /// The exact request was previously blocked by an upstream content policy.
+    ContentFiltered,
 }
 
 impl SelectionError {
@@ -94,6 +96,10 @@ impl SelectionError {
             Self::MediaPlanExhausted => ModelTurnError::new(
                 "input_modality_unsupported",
                 "No eligible Target remains for the fixed Media routing plan",
+            ),
+            Self::ContentFiltered => ModelTurnError::new(
+                "invalid_request",
+                "This request was previously blocked by the upstream content policy.",
             ),
             Self::VendorRequestRejected => ModelTurnError::new(
                 "invalid_request",
@@ -268,10 +274,17 @@ impl RouteSelector {
         if let Some(plan) = media_plan {
             policy.retain(|target| plan.target_keys.contains(&selected_target_key(target)));
         }
-        let rejected_vendors = self
+        let rejected_vendors = match self
             .policy_state
-            .rejected_vendors(principal, &route.id, request)
-            .await;
+            .request_rejection(principal, &route.id, request)
+            .await
+        {
+            Some(super::vendor_rejection::RejectionScope::ContentFiltered) => {
+                return Err(SelectionError::ContentFiltered);
+            }
+            Some(super::vendor_rejection::RejectionScope::Vendors(vendors)) => vendors,
+            None => HashSet::new(),
+        };
         let vendor_by_provider = if rejected_vendors.is_empty() {
             std::collections::HashMap::new()
         } else {

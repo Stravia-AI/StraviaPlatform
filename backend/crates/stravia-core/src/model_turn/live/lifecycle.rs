@@ -678,14 +678,21 @@ impl Operation<'_, '_> {
             // 尚未提交输出的失败也保留上游已报告用量，不提前确认累计中的快照。
             self.attempt.observe_delta(&delta);
         }
-        if !self.lifecycle.committed {
-            if matches!(
-                delta,
-                AiStreamDelta::StreamError { .. } | AiStreamDelta::UnexpectedEof
-            ) {
-                self.pending_failure = Some(stream_delta_failure(&delta, preserve_upstream_error));
-                return Ok(());
+        // 策略拒绝即使在首个增量之后也走失败结算，先发布拒绝缓存，再通知客户端。
+        let settle_failure = match &delta {
+            AiStreamDelta::StreamError { error } => {
+                !self.lifecycle.committed
+                    || (!preserve_upstream_error
+                        && error.kind == super::AiErrorKind::ContentFiltered)
             }
+            AiStreamDelta::UnexpectedEof => !self.lifecycle.committed,
+            _ => false,
+        };
+        if settle_failure {
+            self.pending_failure = Some(stream_delta_failure(&delta, preserve_upstream_error));
+            return Ok(());
+        }
+        if !self.lifecycle.committed {
             let commits = self.precommit.push(delta, publication)?;
             if commits {
                 self.commit(Vec::new(), true).await?;

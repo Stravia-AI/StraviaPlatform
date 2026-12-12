@@ -438,6 +438,21 @@ fn stream_error_preserves_upstream_status() {
 }
 
 #[test]
+fn websocket_policy_code_overrides_generic_request_error() {
+    for status in [None, Some(400)] {
+        let deltas = ResponsesStreamParser::new().parse_websocket_event(&serde_json::json!({
+            "type": "error",
+            "status": status,
+            "error": {"type": "invalid_request", "code": "cyber_policy", "message": "Policy rejection"}
+        })).unwrap();
+        assert!(
+            matches!(deltas.as_slice(), [AiStreamDelta::StreamError { error }]
+            if error.is_request_error() && !error.is_retryable() && error.status_code == status)
+        );
+    }
+}
+
+#[test]
 fn stream_error_classification_prevents_permanent_replays() {
     use stravia_runtime_contract::protocol::ir::AiErrorKind;
 
@@ -465,6 +480,24 @@ fn stream_error_classification_prevents_permanent_replays() {
             "server_error",
             AiErrorKind::ServerError,
             true,
+        ),
+        (
+            "invalid_request",
+            "cyber_policy",
+            AiErrorKind::ContentFiltered,
+            false,
+        ),
+        (
+            "invalid_request_error",
+            "content_policy_violation",
+            AiErrorKind::ContentFiltered,
+            false,
+        ),
+        (
+            "server_error",
+            "content_filter",
+            AiErrorKind::ContentFiltered,
+            false,
         ),
         ("unclassified", "unclassified", AiErrorKind::Unknown, false),
     ] {

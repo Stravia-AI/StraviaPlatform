@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -15,7 +15,7 @@ pub(crate) const VENDOR_REJECTION_TTL: Duration = Duration::from_secs(15 * 60);
 const PUBLICATION_TIMEOUT: Duration = Duration::from_millis(100);
 const CACHE_DOMAIN: &str = "vendor_rejection";
 
-/// 按精确请求指纹记忆已被某类 Provider (`provider.vendor`) 拒收为非法请求的缓存。
+/// 按精确请求指纹记忆供应商非法请求和内容策略拒绝。
 ///
 /// 按 `(principal, route_id)` 分桶存储：从未触发过 vendor 非法请求的路由在读取时
 /// 直接缓存 miss，避免在热路径上计算完整请求哈希。
@@ -31,8 +31,15 @@ pub(crate) struct VendorRejectionCache {
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct VendorRejectionEntry {
     fingerprint: [u8; 32],
-    vendors: BTreeSet<String>,
+    scope: RejectionScope,
     expires_at_ms: u64,
+}
+
+/// 供应商参数限制只排除同类目标；内容策略拒绝对整个请求生效。
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum RejectionScope {
+    Vendors(HashSet<String>),
+    ContentFiltered,
 }
 
 #[derive(serde::Serialize)]
@@ -62,31 +69,24 @@ impl VendorRejectionCache {
         }
     }
 
-    /// 返回当前请求在该 `(principal, route_id)` 下已被拒收的 `provider.vendor` 集合。
-    pub(crate) async fn rejected_vendors(
+    /// 返回精确请求仍有效的拒绝范围；未命中分桶时不计算请求哈希。
+    pub(crate) async fn lookup(
         &self,
         principal: &Principal,
         route_id: &str,
         request: &AiRequest,
-    ) -> HashSet<String> {
+    ) -> Option<RejectionScope> {
         let key = self.bucket_key(principal, route_id);
-        let Some(entries) = self
+        let entries = self
             .runtime_cache
             .get::<VecDeque<VendorRejectionEntry>>(CACHE_DOMAIN, &key)
-            .await
-        else {
-            return HashSet::new();
-        };
-        if entries.is_empty() {
-            return HashSet::new();
-        }
+            .await?;
         let now_ms = unix_now_ms();
         let fingerprint = request_fingerprint(request);
         entries
             .iter()
             .find(|entry| entry.fingerprint == fingerprint && entry.expires_at_ms > now_ms)
-            .map(|entry| entry.vendors.iter().cloned().collect())
-            .unwrap_or_default()
+            .map(|entry| entry.scope.clone())
     }
 
     /// 记录指定 `provider.vendor` 拒收了当前精确请求；同指纹多个 vendor 自动合并。
@@ -100,6 +100,23 @@ impl VendorRejectionCache {
         let Some(vendor) = normalize_vendor(Some(vendor)) else {
             return;
         };
+        self.record(
+            principal,
+            route_id,
+            request,
+            RejectionScope::Vendors(HashSet::from([vendor])),
+        )
+        .await;
+    }
+
+    /// 合并同一精确请求的拒绝范围，内容策略拒绝不被并发的供应商拒绝降级。
+    pub(crate) async fn record(
+        &self,
+        principal: &Principal,
+        route_id: &str,
+        request: &AiRequest,
+        mut scope: RejectionScope,
+    ) {
         if self.max_entries == 0 || self.ttl.is_zero() {
             return;
         }
@@ -121,32 +138,32 @@ impl VendorRejectionCache {
                 .iter()
                 .position(|entry| entry.fingerprint == fingerprint)
             {
-                let mut entry = entries.remove(pos).expect("position came from entries");
-                entry.vendors.insert(vendor);
-                entry.expires_at_ms = expires_at_ms;
-                entries.push_back(entry);
-            } else {
-                while entries.len() >= self.max_entries {
-                    entries.pop_front();
+                let entry = entries.remove(pos).expect("position came from entries");
+                match (entry.scope, &mut scope) {
+                    (RejectionScope::Vendors(existing), RejectionScope::Vendors(vendors)) => {
+                        vendors.extend(existing);
+                    }
+                    _ => scope = RejectionScope::ContentFiltered,
                 }
-                let mut vendors = BTreeSet::new();
-                vendors.insert(vendor);
-                entries.push_back(VendorRejectionEntry {
-                    fingerprint,
-                    vendors,
-                    expires_at_ms,
-                });
             }
+            while entries.len() >= self.max_entries {
+                entries.pop_front();
+            }
+            entries.push_back(VendorRejectionEntry {
+                fingerprint,
+                scope,
+                expires_at_ms,
+            });
             let estimated_bytes = std::mem::size_of::<VecDeque<VendorRejectionEntry>>()
                 + entries.capacity() * std::mem::size_of::<VendorRejectionEntry>()
                 + entries
                     .iter()
-                    .map(|entry| {
-                        entry
-                            .vendors
-                            .iter()
-                            .map(|item| std::mem::size_of::<String>() + item.capacity())
-                            .sum::<usize>()
+                    .map(|entry| match &entry.scope {
+                        RejectionScope::ContentFiltered => 0,
+                        RejectionScope::Vendors(vendors) => {
+                            vendors.capacity() * std::mem::size_of::<String>()
+                                + vendors.iter().map(String::capacity).sum::<usize>()
+                        }
                     })
                     .sum::<usize>();
             self.runtime_cache
@@ -237,56 +254,68 @@ mod tests {
             .await;
 
         assert_eq!(
-            cache.rejected_vendors(&owner, "route-1", &req).await,
-            HashSet::from(["antigravity".to_owned()])
+            cache.lookup(&owner, "route-1", &req).await,
+            Some(RejectionScope::Vendors(HashSet::from([
+                "antigravity".to_owned()
+            ])))
         );
         // 不同消息、追加前缀、不同 principal、不同 route、不同 continuation 均不命中。
         assert!(
             cache
-                .rejected_vendors(
+                .lookup(
                     &owner,
                     "route-1",
                     &text_request(&["hello", "bad payload", "more"])
                 )
                 .await
-                .is_empty()
+                .is_none()
         );
         assert!(
             cache
-                .rejected_vendors(&owner, "route-1", &text_request(&["hello"]))
+                .lookup(&owner, "route-1", &text_request(&["hello"]))
                 .await
-                .is_empty()
+                .is_none()
         );
-        assert!(
-            cache
-                .rejected_vendors(&other_owner, "route-1", &req)
-                .await
-                .is_empty()
-        );
-        assert!(
-            cache
-                .rejected_vendors(&owner, "route-2", &req)
-                .await
-                .is_empty()
-        );
+        assert!(cache.lookup(&other_owner, "route-1", &req).await.is_none());
+        assert!(cache.lookup(&owner, "route-2", &req).await.is_none());
 
         let mut with_continuation = req.clone();
         with_continuation.parameters.continuation =
             Some(Continuation::PreviousResponse("resp_1".into()));
         assert!(
             cache
-                .rejected_vendors(&owner, "route-1", &with_continuation)
+                .lookup(&owner, "route-1", &with_continuation)
                 .await
-                .is_empty()
+                .is_none()
         );
 
         let mut different_temp = req.clone();
         different_temp.generation.temperature = Some(0.3);
         assert!(
             cache
-                .rejected_vendors(&owner, "route-1", &different_temp)
+                .lookup(&owner, "route-1", &different_temp)
                 .await
-                .is_empty()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn content_filter_takes_precedence_over_vendor_exclusions_in_either_order() {
+        let cache = VendorRejectionCache::new(RuntimeCache::tinyufo(1024 * 1024));
+        let owner = Principal::new("owner");
+        let request = text_request(&["blocked"]);
+        cache
+            .record_rejection(&owner, "route", &request, "first")
+            .await;
+        cache
+            .record(&owner, "route", &request, RejectionScope::ContentFiltered)
+            .await;
+        cache
+            .record_rejection(&owner, "route", &request, "second")
+            .await;
+        assert_eq!(
+            cache.lookup(&owner, "route", &request).await,
+            Some(RejectionScope::ContentFiltered)
         );
     }
 
@@ -306,16 +335,14 @@ mod tests {
             .record_rejection(&owner, "route-1", &req, "codex")
             .await;
         assert_eq!(
-            cache.rejected_vendors(&owner, "route-1", &req).await,
-            HashSet::from(["antigravity".to_owned(), "codex".to_owned()])
+            cache.lookup(&owner, "route-1", &req).await,
+            Some(RejectionScope::Vendors(HashSet::from([
+                "antigravity".to_owned(),
+                "codex".to_owned()
+            ])))
         );
 
         tokio::time::sleep(Duration::from_millis(60)).await;
-        assert!(
-            cache
-                .rejected_vendors(&owner, "route-1", &req)
-                .await
-                .is_empty()
-        );
+        assert!(cache.lookup(&owner, "route-1", &req).await.is_none());
     }
 }
