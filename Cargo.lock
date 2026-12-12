@@ -8095,16 +8095,22 @@ dependencies = [
 name = "stravia-vendor-grok"
 version = "0.7.20"
 dependencies = [
+ "anyhow",
+ "async-trait",
  "base64 0.23.1",
  "chrono",
  "flate2",
+ "parking_lot 0.13.0",
  "semver",
  "serde",
  "serde_json",
  "sha2 0.11.3",
  "stravia-protocol-contract",
+ "stravia-runtime-contract",
  "stravia-vendor-common",
+ "stravia-vendor-runtime",
  "stravia-vendor-sdk",
+ "tokio",
  "url",
  "urlencoding",
  "uuid",

@@ -105,6 +105,7 @@ struct FakeServices {
     events: Mutex<Vec<RuntimeEvent>>,
     private_state: Mutex<Option<Vec<u8>>>,
     enterprise_opt_out: bool,
+    reasoning_stream: bool,
 }
 
 #[async_trait]
@@ -160,7 +161,8 @@ impl HostServices for FakeServices {
                     br#"{"usageBreakdownList":[{"resourceType":"CREDIT","unit":"INVOCATIONS","usageLimit":10,"currentUsageWithPrecision":9.99}],"userInfo":{"userId":"synthetic-user"}}"#.as_slice()
                 })
             }
-            _ => None,
+            _ if request.headers.get("x-amz-target") == Some(b"KiroRuntimeService.GenerateAssistantResponse".as_slice()) => None,
+            _ => return Err(HostFailure::new(ErrorKind::Trapped, "unexpected Kiro request")),
         };
         requests.push(request);
         drop(requests);
@@ -170,9 +172,19 @@ impl HostServices for FakeServices {
                 body: Mutex::new(vec![body.to_vec()].into_iter()),
             }));
         }
-        let mut bytes = frame("assistantResponseEvent", r#"{"content":"hello "}"#);
+        let mut bytes = Vec::new();
+        if self.reasoning_stream {
+            bytes.extend(frame(
+                "reasoningContentEvent",
+                r#"{"text":"test thought","signature":"synthetic-signature"}"#,
+            ));
+        }
+        bytes.extend(frame("assistantResponseEvent", r#"{"content":"hello "}"#));
         bytes.extend(frame("assistantResponseEvent", r#"{"content":"world"}"#));
-        bytes.extend(frame("metadataEvent", r#"{"stopReason":"END_TURN"}"#));
+        bytes.extend(frame(
+            "metadataEvent",
+            r#"{"stopReason":"END_TURN","tokenUsage":{"uncachedInputTokens":9,"outputTokens":2,"totalTokens":11}}"#,
+        ));
         // Exercise fragmented preludes, headers, payloads, and checksums.
         let chunks = bytes.chunks(7).map(<[u8]>::to_vec).collect::<Vec<_>>();
         Ok(Arc::new(FakeResponse {
@@ -408,7 +420,7 @@ async fn device_sign_in_omits_the_hint_and_authenticates_the_profile() {
     for auth in [start, pending, approved, refresh] {
         assert_eq!(auth.headers.get("User-Agent"), Some(b"Kiro-CLI".as_slice()));
     }
-    let tui: Value = serde_json::from_str(include_str!("../kiro-cli-3.4.0-tui-http.json")).unwrap();
+    let tui: Value = serde_json::from_str(include_str!("../kiro-cli-http-contract.json")).unwrap();
     for (request, url) in [
         (infer, "https://runtime.eu-central-1.kiro.dev/"),
         (discover, "https://management.eu-central-1.kiro.dev/"),
@@ -652,6 +664,177 @@ async fn offline_component_inference_contract() {
             .count(),
         2
     );
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires a built Kiro component; run task build:vendors:all"]
+async fn reasoning_history_is_isolated_after_checkpoint_fork() {
+    use stravia_protocol_contract::thinking::ThinkingLevel;
+
+    let runtime = cached_runtime();
+    let plugin = runtime
+        .load(&std::fs::read(artifact()).unwrap())
+        .await
+        .unwrap();
+    let services = Arc::new(FakeServices {
+        reasoning_stream: true,
+        ..Default::default()
+    });
+    // Forking a checkpoint inherits the conversation UUID, not the thread affinity.
+    let mut parent = Vec::new();
+    let mut child = Vec::new();
+    let mut branch_id = None;
+    let mut other_root = Vec::new();
+    for (index, (fork, prompt, prior, root)) in [
+        (false, "base-alpha", &[][..], 1),
+        (false, "parent-beta", &["base-alpha"][..], 1),
+        (true, "child-delta", &["base-alpha"][..], 1),
+        (true, "child-final", &["base-alpha", "child-delta"][..], 1),
+        (false, "parent-final", &["base-alpha", "parent-beta"][..], 1),
+        (true, "other-fork", &["base-alpha"][..], 2),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let history = if root == 2 {
+            &mut other_root
+        } else if fork {
+            &mut child
+        } else {
+            &mut parent
+        };
+        history.push(json!({"role":"user", "content":prompt}));
+        let mut request: AiRequest = serde_json::from_value(json!({
+            "model":"qwen3-coder-next", "items":history
+        }))
+        .unwrap();
+        request.reasoning.level = Some(if fork {
+            ThinkingLevel::Medium
+        } else {
+            ThinkingLevel::High
+        });
+        let mut profile = provider("qwen3-coder-next", "synthetic-access", "us-east-1");
+        let meta = profile.model_metadata.get_or_insert_default();
+        meta.extensions
+            .insert("kiro_effort_group".into(), json!("output_config"));
+        meta.extensions
+            .insert("kiro_thinking_toggleable".into(), json!(true));
+        meta.extensions.insert(
+            "reasoning_efforts".into(),
+            json!(["none", "medium", "high"]),
+        );
+        let session = uuid::Uuid::from_u128(root);
+        let affinity = if fork {
+            "child-thread"
+        } else {
+            "parent-thread"
+        };
+        profile
+            .operation_metadata
+            .insert("transport_affinity".into(), json!(affinity));
+        if fork {
+            profile.operation_metadata.insert(
+                "forked_from_thread_transport_affinity".into(),
+                json!("parent-thread"),
+            );
+        }
+        let turn = uuid::Uuid::from_u128(10 + index as u128);
+        profile
+            .operation_metadata
+            .insert("client_conversation_id".into(), json!(session));
+        profile
+            .operation_metadata
+            .insert("user_prompt_id".into(), json!(turn));
+        let (operation, input) = OperationInput::Infer {
+            provider: profile,
+            request,
+        }
+        .encode_for_host()
+        .unwrap();
+        let scope = OperationScope::new(
+            services.clone(),
+            CancellationToken::new(),
+            Deadline::from_now(Duration::from_secs(10)),
+            0,
+        );
+        let OperationOutput::Infer(response) = runtime
+            .execute(&plugin, "oauth", operation, input, scope)
+            .await
+            .unwrap()
+        else {
+            panic!("expected inference");
+        };
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let body: Value = serde_json::from_slice(&services.requests.lock()[index].body).unwrap();
+        let state = &body["conversationState"];
+        assert_eq!(state["rootConversationId"], format!("sess_{session}"));
+        let current = state["conversationId"].as_str().unwrap();
+        if fork {
+            assert_ne!(current, state["rootConversationId"]);
+            let id = uuid::Uuid::parse_str(current.strip_prefix("sess_").unwrap()).unwrap();
+            if root == 2 {
+                assert_ne!(branch_id, Some(id), "transport reuse must not merge roots");
+            } else {
+                assert_eq!(*branch_id.get_or_insert(id), id);
+            }
+        } else {
+            assert_eq!(current, state["rootConversationId"]);
+        }
+        assert_eq!(state["agentContinuationId"], turn.to_string());
+        assert_eq!(
+            state["currentMessage"]["userInputMessage"]["content"],
+            prompt
+        );
+        let effort = if fork { "medium" } else { "high" };
+        assert_eq!(
+            body["additionalModelRequestFields"],
+            json!({"output_config":{"effort":effort},"thinking":{"type":"adaptive"}})
+        );
+        let sent = state["history"].as_array().unwrap();
+        assert_eq!(sent.len(), prior.len() * 2);
+        for (pair, expected) in sent.as_chunks::<2>().0.iter().zip(prior) {
+            assert_eq!(pair[0]["userInputMessage"]["content"], *expected);
+            assert_eq!(
+                pair[1]["assistantResponseMessage"]["reasoningContent"],
+                json!({"reasoningText":{"text":"test thought","signature":"synthetic-signature"}})
+            );
+        }
+        let mut events = services.events.lock();
+        let mut deltas = events.drain(..).filter_map(|event| match event {
+            RuntimeEvent::Delta(delta) => Some(delta),
+            _ => None,
+        });
+        let Some(AiStreamDelta::ThinkingDelta(thinking)) = deltas.next() else {
+            panic!("missing reasoning");
+        };
+        let Some(AiStreamDelta::ThinkingSignature(signature)) = deltas.next() else {
+            panic!("missing signature");
+        };
+        let mut text = String::new();
+        for delta in deltas.by_ref() {
+            match delta {
+                AiStreamDelta::TextDelta(part) => text.push_str(&part),
+                AiStreamDelta::Usage(usage) => {
+                    assert_eq!(usage.total_tokens, 11);
+                    break;
+                }
+                other => panic!("unexpected delta: {other:?}"),
+            }
+        }
+        assert_eq!(text, "hello world");
+        assert!(matches!(
+            deltas.next(),
+            Some(AiStreamDelta::Done { stop_reason }) if stop_reason == "stop"
+        ));
+        history.push(json!({"role":"assistant","content":[
+            {"type":"thinking","thinking":thinking,"signature":signature},
+            {"type":"text","text":text}
+        ]}));
+        if index == 0 {
+            child.clone_from(&parent);
+            other_root.clone_from(&parent);
+        }
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]

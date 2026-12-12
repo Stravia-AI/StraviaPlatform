@@ -84,6 +84,14 @@ impl<'a> ModelProfile<'a> {
 
     fn adaptive_by_default(&self) -> bool {
         self.profile.adaptive_by_default
+            || (self.profile.supports_adaptive
+                && matches!(
+                    (
+                        self.profile.known_family.as_deref(),
+                        self.profile.known_revision
+                    ),
+                    (Some("opus"), Some([4, 7..=8, 0])) | (Some("sonnet"), Some([4, 6, 0]))
+                ))
     }
 
     pub(crate) fn per_turn_effort(&self) -> bool {
@@ -93,9 +101,19 @@ impl<'a> ModelProfile<'a> {
                 self.profile.known_revision
             ),
             (Some("opus" | "sonnet" | "haiku"), Some([5, 5, 0]))
-                | (Some("fable" | "mythos"), Some([5, 1, 0]))
-                | (Some("fable"), Some([5, 2, 0]))
+                | (Some("fable"), Some([5, 1, 0]))
+                | (Some("fable" | "mythos"), Some([5, 2, 0]))
         ))
+    }
+
+    // 2.1.346 的 Sonnet 5 发送 system-clear-at，但不发送 tool-changes。
+    // 两项能力允许目录独立覆盖；明确禁用 mid_conv_system 时两者都不发送。
+    pub(crate) fn mid_conversation_system(&self) -> bool {
+        self.caps.mid_conversation_system.unwrap_or_else(|| {
+            self.mid_conversation_tools()
+                || (self.profile.known_family.as_deref() == Some("sonnet")
+                    && self.profile.known_revision == Some([5, 0, 0]))
+        })
     }
 
     pub(crate) fn mid_conversation_tools(&self) -> bool {
@@ -106,10 +124,32 @@ impl<'a> ModelProfile<'a> {
                     self.profile.known_revision
                 ),
                 (Some("opus"), Some([4, 8, 0] | [5, 0, 0] | [5, 5, 0]))
-                    | (Some("sonnet" | "haiku"), Some([5, 5, 0]))
-                    | (Some("fable" | "mythos"), Some([5, 0, 0] | [5, 1, 0]))
-                    | (Some("fable"), Some([5, 2, 0]))
+                    | (Some("sonnet"), Some([5, 1, 0] | [5, 5, 0]))
+                    | (Some("haiku"), Some([5, 0, 0] | [5, 5, 0]))
+                    | (Some("fable" | "mythos"), Some([5, 0..=2, 0]))
+                    | (Some("fable"), Some([5, 3..=4, 0]))
             ))
+    }
+
+    // 只补充实测与共享默认值不同的 CLI 档位，不改变显式预算、关闭或目录限制。
+    fn cli_effort(&self) -> Option<&'static str> {
+        let value = match (
+            self.profile.known_family.as_deref(),
+            self.profile.known_revision,
+        ) {
+            (Some("opus"), Some([4, 7, 0])) => "xhigh",
+            (Some("opus"), Some([4, 5, 0] | [4, 8, 0] | [5, 0, 0]))
+            | (Some("sonnet"), Some([4, 6, 0] | [5, 0..=1, 0]))
+            | (Some("haiku"), Some([5, 0, 0]))
+            | (Some("fable" | "mythos"), Some([5, 0..=1, 0]))
+            | (Some("fable"), Some([5, 3..=4, 0])) => "high",
+            _ => return None,
+        };
+        self.caps
+            .efforts
+            .as_ref()
+            .is_none_or(|efforts| efforts.iter().any(|e| e == value))
+            .then_some(value)
     }
 }
 
@@ -191,6 +231,32 @@ pub(crate) fn normalize(
         enabled: caps.enabled,
         efforts: caps.efforts.clone(),
     };
+    if options.allow_default_effort
+        && !options.explicit_off
+        && caps.thinking != Some(false)
+        && object.get("thinking").is_none_or(|t| {
+            t.get("type").and_then(Value::as_str) == Some("adaptive")
+                && t.get("budget_tokens").is_none()
+        })
+        && object
+            .get("output_config")
+            .is_none_or(|config| config.get("effort").is_none())
+        && let Some(profile) = ModelProfile::of_request(object, caps)
+    {
+        if profile.adaptive_by_default() && !profile.profile.adaptive_by_default {
+            object
+                .entry("thinking")
+                .or_insert_with(|| json!({"type":"adaptive"}));
+        }
+        if let Some(effort) = profile.cli_effort()
+            && let Some(config) = object
+                .entry("output_config")
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+        {
+            config.insert("effort".into(), effort.into());
+        }
+    }
     let body = Value::Object(std::mem::take(object));
     let normalized = normalize_anthropic_thinking(&NormalizeAnthropicThinkingInput {
         body,

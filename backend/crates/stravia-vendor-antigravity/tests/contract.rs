@@ -557,6 +557,150 @@ const IMAGE_POLICY_MESSAGE: &str = "Unable to show the generated image. The imag
 
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires task build:vendors:all"]
+async fn acp_reasoning_fork_inherits_only_the_checkpoint_and_isolates_parent_and_child() {
+    use stravia_runtime_contract::protocol::ir::request::{
+        AiItem, AiRequest, MessageContent, Role,
+    };
+    use stravia_runtime_contract::thinking::ThinkingLevel;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let root = format!("http://{}", listener.local_addr().unwrap());
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let app = Router::new().route(
+        "/v1internal:streamGenerateContent",
+        axum::routing::post(move |axum::Json(body): axum::Json<Value>| async move {
+            tx.send(body).unwrap();
+            (
+                [("content-type", "text/event-stream")],
+                concat!(
+                    "data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"thought\":true,\"text\":\"mock reasoning\"}]}}]}}\n\n",
+                    "data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"offline\"}]}}]}}\n\n",
+                    "data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\" success\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":10,\"candidatesTokenCount\":2,\"totalTokenCount\":12}}}\n\n"
+                ),
+            )
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let services = |snapshot| {
+        Arc::new(Services {
+            root: root.clone(),
+            client: reqwest::Client::builder().no_proxy().build().unwrap(),
+            state: Mutex::new(None),
+            conversation: Arc::new(FixtureCell(Mutex::new(snapshot))),
+            fail_conversation: AtomicBool::new(false),
+            deltas: Mutex::new(Vec::new()),
+        })
+    };
+    let parent = services(StateSnapshot {
+        revision: 0,
+        payload: None,
+    });
+    let (runtime, plugin) = load_plugin().await;
+    let mut provider = provider();
+    provider.credentials = BTreeMap::from([
+        ("access_token".into(), json!("test-token")),
+        ("project_id".into(), json!("test-project")),
+    ]);
+    let model = "gemini-3.8-flash-low";
+    provider.model = Some(model.into());
+    provider.model_metadata = Some(stravia_vendor_sdk::ModelMetadata {
+        extensions: BTreeMap::from([(
+            "antigravity".into(),
+            json!({"default":model,"variants":[{"id":model,"effort":"low","metadata":{
+                "modelProvider":4,"apiProvider":1,"supportsThinking":true,"thinkingLevel":1
+            }}]}),
+        )]),
+        ..Default::default()
+    });
+    provider
+        .options
+        .insert("system_prompt_prefix".into(), json!(false));
+    let mut turn = async |services: &Arc<Services>,
+                          history: &mut Vec<AiItem>,
+                          text: &str,
+                          index: u64,
+                          fork: bool| {
+        let mut provider = provider.clone();
+        provider.operation_metadata = BTreeMap::from([
+            ("client_conversation_id".into(), json!("conversation")),
+            ("context_window_id".into(), json!("window")),
+            ("logical_turn_id".into(), json!(text)),
+            ("model_turn_id".into(), json!(text)),
+            ("model_turn_index".into(), json!(index)),
+            ("model_turn_mixed_providers".into(), json!(false)),
+            ("atomic_admission_id".into(), json!(text)),
+            ("atomic_lineage_branched".into(), json!(fork)),
+        ]);
+        history.push(AiItem {
+            role: Role::User,
+            content: MessageContent::Text(text.to_owned().into()),
+            tool_calls: None,
+            tool_call_id: None,
+            meta: None,
+        });
+        let mut request = AiRequest::new(model, history.clone());
+        request.reasoning.level = Some(ThinkingLevel::Low);
+        let OperationOutput::Infer(output) = run(
+            runtime,
+            plugin,
+            services,
+            OperationInput::Infer { provider, request },
+        )
+        .await
+        .unwrap() else {
+            panic!("expected inference")
+        };
+        assert_eq!(output.output_text(), "offline success");
+        assert_eq!(output.reasoning_items().next().unwrap().0, "mock reasoning");
+        assert_eq!(output.usage.completion_tokens, 2);
+        history.extend(output.items);
+        let body = rx.try_recv().unwrap();
+        assert_eq!(
+            body["request"]["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            "LOW"
+        );
+        body
+    };
+    let mut main = Vec::new();
+    let root = turn(&parent, &mut main, "first", 0, false).await;
+    let child = services(parent.conversation.load().await.unwrap());
+    let mut branch = main.clone();
+    let second = turn(&parent, &mut main, "parent-only", 1, false).await;
+    let fork = turn(&child, &mut branch, "child-only", 1, true).await;
+    let next = turn(&child, &mut branch, "child-next", 2, false).await;
+    let last = turn(&parent, &mut main, "parent-next", 2, false).await;
+    let source = &root["request"]["labels"]["cascade_id"];
+    for body in [&second, &last] {
+        let request = &body["request"];
+        assert_eq!(request["labels"]["cascade_id"], *source);
+        assert_eq!(request["sessionId"], root["request"]["sessionId"]);
+        assert!(request["labels"].get("fork_source_cascade_id").is_none());
+        assert!(!request["contents"].to_string().contains("child-only"));
+    }
+    for body in [&fork, &next] {
+        let request = &body["request"];
+        let labels = &request["labels"];
+        assert_ne!(labels["cascade_id"], *source);
+        assert_eq!(labels["fork_source_cascade_id"], *source);
+        assert_eq!(labels["fork_boundary_step_index"], "1");
+        assert_eq!(
+            labels["trajectory_id"],
+            fork["request"]["labels"]["trajectory_id"]
+        );
+        assert_eq!(request["sessionId"], fork["request"]["sessionId"]);
+        assert_ne!(request["sessionId"], root["request"]["sessionId"]);
+        let contents = request["contents"].to_string();
+        assert!(contents.contains("offline success"));
+        assert!(!contents.contains("parent-only"));
+    }
+    assert_eq!(fork["request"]["labels"]["last_step_index"], "2");
+    assert_eq!(next["request"]["labels"]["last_step_index"], "4");
+    assert_eq!(last["request"]["labels"]["last_step_index"], "4");
+    server.abort();
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires task build:vendors:all"]
 async fn trusted_model_turn_gap_preserves_five_segment_dispatch_and_conservative_flags() {
     let fixture = Arc::new(Fixture::default());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -850,7 +994,7 @@ async fn search_discovery_grounding_and_errors_at_real_http_boundary() {
         assert_eq!(headers["authorization"], "Bearer test-token");
         assert_eq!(
             headers["user-agent"],
-            "antigravity/cli/1.5.24 (aidev_client; os_type=linux; arch=amd64; cl=1035940972; auth_method=consumer; datacollection_opt_in=false)"
+            "antigravity/cli/1.5.30 (aidev_client; os_type=linux; arch=amd64; cl=1042669935; auth_method=consumer; datacollection_opt_in=false; host_path=unknown/unknown)"
         );
         assert_eq!(headers["accept-encoding"], "gzip");
         assert!(!headers.contains_key("transfer-encoding"));
@@ -1068,7 +1212,7 @@ async fn native_images_preserve_selected_model_and_references_at_real_http_bound
         assert_eq!(headers["authorization"], "Bearer test-token");
         assert_eq!(
             headers["user-agent"],
-            "antigravity/cli/1.5.24 (aidev_client; os_type=linux; arch=amd64; cl=1035940972; auth_method=consumer; datacollection_opt_in=false)"
+            "antigravity/cli/1.5.30 (aidev_client; os_type=linux; arch=amd64; cl=1042669935; auth_method=consumer; datacollection_opt_in=false; host_path=unknown/unknown)"
         );
         assert_eq!(headers["accept-encoding"], "gzip");
         assert!(!headers.contains_key("transfer-encoding"));
@@ -2269,7 +2413,7 @@ async fn oauth_and_inference_enforce_native_wire_at_real_http_boundary() {
         assert_eq!(headers["accept-encoding"], "gzip");
         assert_eq!(
             headers["user-agent"],
-            "antigravity/cli/1.5.24 (aidev_client; os_type=linux; arch=amd64; cl=1035940972; auth_method=consumer; datacollection_opt_in=false)"
+            "antigravity/cli/1.5.30 (aidev_client; os_type=linux; arch=amd64; cl=1042669935; auth_method=consumer; datacollection_opt_in=false; host_path=unknown/unknown)"
         );
         let body: Value = serde_json::from_slice(body).unwrap();
         assert_eq!(body["project"], "test-project");

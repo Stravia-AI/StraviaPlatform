@@ -129,6 +129,8 @@ Egress Shape 是宿主校验执行的连接层数据：TLS ClientHello、ALPN、
 形态声明不是另一个客户端头列表或自动默认 header 集。
 组件可以同时声明不同的 HTTP 和 WS shape，但只有宿主真正支持并执行的传输原语有效。
 
+厂商的抓包样本归各插件 `tests/fixtures/`，独立 Wasm 契约由插件自身测试。需要 Gateway 的验收用例放在同插件 `tests/gateway/`，由[共享测试入口](../../backend/tests/vendor-acceptance/)接入宿主测试，复用回环网络与私有状态断言，不向生产 API 暴露测试能力。
+
 ### 调度、写回与发布
 
 所有推理、搜索、媒体、认证、发现、额度和刷新由宿主建立操作。插件只能在操作内编排网络、流与受控子任务，不运行独立后台任务。
@@ -242,7 +244,7 @@ State 资源的 key、payload 和 journal 正文有明确配额；超限失败�
 
 ### Claude Code · `claude-code`
 
-[Claude Code 插件](../../backend/crates/stravia-vendor-claudecode)使用订阅 OAuth 与交互式 Messages 流；保留调用者 system 与工具，不复制 CLI 工作区、权限上下文或全部公共 API 参数。只有所属版本的真实 wire 能证明相应能力，参见 [Fable 5.2 捕获](../research/claude-code-fable-5-2.md)。
+[Claude Code 插件](../../backend/crates/stravia-vendor-claudecode)使用订阅 OAuth 与交互式 Messages 流；保留调用者 system 与工具，不复制 CLI 工作区、权限上下文或全部公共 API 参数。只有所属版本的真实 wire 能证明相应能力，参见 [CLI 多轮与分叉验证](../research/claude-code-cli-alignment.md) 和 [Fable 5.2 捕获](../research/claude-code-fable-5-2.md)。
 
 - 支持的模型在有账号身份和可信会话时使用 Message Threads；符合严格追加及固定参数等价、上次成功未过期才 continue，否则发送全量 create。
 - 线程锚点只存联系 ID、摘要、计数与时间。明确的执行前线程拒绝由宿主在安全边界内恢复一次；普通限流、传输失败或未知执行状态不属于此路径。
@@ -258,7 +260,7 @@ State 资源的 key、payload 和 journal 正文有明确配额；超限失败�
 - 内置规则只处理未被技术保护区覆盖的文本，忽略英文大小写并容忍词间空白变化；Codex 身份声明改为中性编程角色，安全授权句仅改措辞、不删除授权要求，RFC 固定声明保留全部规范词。代码示例、引用路径和普通用户消息中的触发短语仍可能被上游拒绝；这些保护优先于扩大过滤范围，不承诺消除所有 429。规则无自定义配置，更新插件后需重新导入 Wasm 才生效；关闭 `system_prompt_prefix` 时不净化。
 - 新建连接或存量旧版迁移走零延迟的本地英文模板随机组合（独立随机英文路径、4096+ 组合的 `mcp_client_*` 白名单与 `<user_information>` 占位路径覆盖指令、极简英文确认回复）；迁移保留既有有效路径与已升级的自定义配置（含 `mcp_client_` 且不含 `{{builtin_tools}}` 或旧中文特征）。手动点击「快速生成独一无二的配置」时调用平台任务模型并注入随机 `style_hint`，返回后执行纯英文、无 `{{builtin_tools}}` / 越狱词、核心锚点与确认词长度强校验；失败自动重试 1 次，仍失败时降级为本地随机模板并提示。持久化存储均为展开后的稳定文本，出站请求按保存值原样发送（运行期若残留 `{{builtin_tools}}` 则回退至新版英文默认指令）。ACP 模式仍按原顺序声明内置工具，但不向调用方转发模型对它们的调用；调用方工具即使同名也不受影响（出站前缀为 `mcp_client_`）。关闭 ACP 前缀则跳过这套工具映射和消息桥接。
 - 开启 ACP 前缀后，模型若仍请求内置工具，支持反馈的宿主不会执行它，而是用原工具名和调用 ID 把错误作为 `functionResponse` 送回模型。只有本次确实声明同名调用方工具且工具选择配置允许时，才提示其实际出站名称；否则提示改用已声明的工具或直接作答。混合调用仍按正常流程交接客户端工具，不代为执行。代理每个推理运行最多因这类反馈自动续跑三轮，内置 Agent 计入原有工具和轮次预算。续轮按正常模型调用计量；无反馈能力时仍拒绝原生调用。
-- 会话累计计数基于宿主持久 Model Turn 事实与 CAS，分支独立；checkpoint 再次分叉时在分叉首轮轮换 `trajectory_id`（保留 `cascade_id` 与回滚计数，同轮重试不重复轮换）。每条 Antigravity trajectory 始终使用 5 段式派发 `requestId` 与单调递增的 `labels.request_id` / `last_step_index`（不再退回 2 段 `agent/<uuid>`），冷启动多轮历史按可见步数校准初始步号与保守标志，出站前拦截末条 `model` 轮并净化非法或被篡改的 `thoughtSignature`，遇到历史缺口或跨 Provider 时清除未决工具基线并标记保守模型使用标志。任何归属信息都不能当作上游已执行的证明。
+- 会话累计计数基于宿主持久 Model Turn 事实与 CAS，分支独立；从 checkpoint 分叉时，子分支首轮更换会话、`cascade_id` 与 `trajectory_id`，继承分叉点的计数并记录来源 cascade 和步骤边界。同轮重试不重复轮换，父分支的后续请求仍沿用原身份。每条 Antigravity trajectory 始终使用 5 段式派发 `requestId` 与单调递增的 `labels.request_id` / `last_step_index`（不再退回 2 段 `agent/<uuid>`），冷启动多轮历史按可见步数校准初始步号与保守标志，出站前拦截末条 `model` 轮并净化非法或被篡改的 `thoughtSignature`，遇到历史缺口或跨 Provider 时清除未决工具基线并标记保守模型使用标志。任何归属信息都不能当作上游已执行的证明。
 - 完整搜索与生图按 CLI 1.5.19/1.5.20 实测对齐非流式 `generateContent` 外层形态（均携带 `userAgent: "antigravity"`；`web_search` 无 `requestId` 且保持逐字 `SEARCH_INSTRUCTION`，`image_gen` 使用 4 段 `image_gen/<ms>/<uuid>/1` 且仅发 `aspectRatio`）；搜索用已登记身份，不猜其他工具或降级文本答案，不提供外部续接。协议证据见[搜索捕获](../research/antigravity-cli-web-search.md)；生图映射见[媒体生成](media-generation.md)。
 - 静态声明 `extra_origins` 包含 `oauth2.googleapis.com`、`cloudcode-pa.googleapis.com` 与 `aicode.googleapis.com`；`loadCodeAssist` 报告 `paidTier.usesGcpTos == true` 时在 Provider 状态内切往 `cloudcode-pa.googleapis.com`（自定义 `base_url` 覆盖不受影响，连接检查保持只读）。AICode `/v1alpha` 双栈路由（`src/aicode.rs`）已就绪并在 `auto` 下遇到 `403 ACCESS_TOKEN_SCOPE_INSUFFICIENT` 时自动记录冷却并回退 CCPA；因当前上游默认未放量，`api_backend` 选项暂不暴露于 `config_fields`（默认走 CCPA）。OAuth token 请求使用 Go HTTP/2 内置 shape `antigravity-oauth`。
 
@@ -271,7 +273,7 @@ State 资源的 key、payload 和 journal 正文有明确配额；超限失败�
 
 ### Grok · `xai-grok`
 
-[Grok 插件](../../backend/crates/stravia-vendor-grok)使用 Grok 专属 OAuth Responses，普通 xAI API 属于 Base。会话标识来自宿主作用域，每次请求另有独立请求 ID；不接受客户端自报身份。参见 [Grok OAuth](../research/grok-oauth.md)。
+[Grok 插件](../../backend/crates/stravia-vendor-grok)使用 Grok Build unified 的登录流程与 Connect-RPC 推理，普通 xAI API 属于 Base。会话标识来自宿主作用域，每次请求另有独立请求 ID；不接受客户端自报身份。参见 [Grok OAuth](../research/grok-oauth.md)。
 
 ### Command Code · `command-code`
 

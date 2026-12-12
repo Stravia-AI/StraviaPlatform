@@ -34,6 +34,7 @@ use super::store::{PluginStorageError, PluginStore};
 mod state;
 
 #[cfg(test)]
+#[path = "../../../../tests/vendor-acceptance/alignment.rs"]
 mod alignment_tests;
 
 #[derive(Debug, Clone)]

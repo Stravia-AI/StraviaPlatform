@@ -1,8 +1,5 @@
-//! 测试辅助：把 `task build:vendors:all` 产出的专属 Vendor 组件经真实
-//! preview + confirm 路径装入测试 Gateway。base 只为 Catalog profile 提供
-//! 兜底实现，openai-codex、xai-grok、command-code、devin 等专属 Vendor 必须
-//! 显式安装；安装须先于绑定该 Vendor 的 Provider，否则预览会把既有连接数据
-//! 判定为不兼容并要求确认丢弃。
+//! 将分发组件或合成夹具通过真实的预览、确认流程安装到测试 Gateway。
+//! 先安装，再绑定 Provider，避免安装预览把既有连接判为不兼容。
 
 use std::path::PathBuf;
 

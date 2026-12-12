@@ -1,6 +1,8 @@
 # Antigravity 模型同步与映射调研
 
-调研日期：2026-10-05。范围：官方 CLI 1.2.16 静态证据、Stravia 实施前的模型发现与同步路径、截图中同名不同 ID 的解释边界，以及经用户授权的官方 CLI 账号模型清单验证。第 1–7 节记录调研阶段，没有修改产品实现或向 Google 发送推理请求；用户随后批准的实现与隔离验证见第 8 节。
+最初调研于 2026-10-05，分析 CLI 1.2.16 的目录和同名模型。第 1–7 节区分静态分析、合成目录与授权账号清单，没有发送推理请求。第 8 节起另有隔离验证和授权推理样本。
+
+按问题查阅：[Agent 清单筛选](#6-官方-agent-清单的实际筛选依据) · [模型缺项](#9-官方有-3738-而-stravia-缺项的根因) · [隐式缓存](#14-neon-隐式缓存原生-tui工具续接与-stravia-现场对照) · [1.5.19 思考签名](#15-cli-1519-多轮-contents-与-thoughtsignature-对齐2026-11-28) · [1.5.30 登录与分叉](antigravity-oauth.md#2026-12-12agy-1530-模拟登录流式思考与指定轮次分叉)。
 
 ## 结论
 
@@ -123,10 +125,9 @@ POST /providers/{id}/models/sync
 
 ## 4. 实际验证
 
-1. `task build:vendors:all`：成功生成八个自包含 Wasm 组件。
-2. `cargo test --locked -p stravia-vendor-antigravity --test contract oauth_and_inference_enforce_native_wire_at_real_http_boundary -- --exact --ignored --nocapture`：1 passed；实际加载 Wasm，经过 loopback HTTP 发现账号 ID、过滤 internal，并验证 OAuth、项目 operation、推理协议边界等。没有连接 Google。
-3. 临时 `cargo run --locked -p stravia-vendor-antigravity --example model-mapping-smoke`：包含原始 catalog/client/auth 模块，给解析器传入合成双 ID 同名目录；输出保留 `gemini-3.1-pro-high` 与 `gemini-pro-agent` 两条，context 均为 1048576，模态均为 text/image/video 输入、text 输出，selector 均为 None。临时入口首次缺失 client 模块而编译失败；补齐原模块后运行成功，之后已删除入口，没有增加永久测试。
-4. 官方 Linux 归档哈希校验、内嵌 protobuf 字段解码与上述函数的静态反汇编完成。Linux CLI 未执行，临时二进制分析文件已清理，不随仓库保存。
+- [Wasm 契约](../../backend/crates/stravia-vendor-antigravity/tests/contract.rs)通过回环 HTTP 验证了账号 ID 发现、internal 过滤、OAuth、项目操作和推理请求边界，没有连接 Google。
+- 在实施前解析器中输入合成双 ID 同名目录，输出保留 `gemini-3.1-pro-high` 与 `gemini-pro-agent` 两条，context 均为 1048576，均支持 text/image/video 输入、text 输出，selector 均为 None。
+- Linux 归档仅用于哈希校验、protobuf 字段解码和静态反汇编，未运行 Linux CLI。
 
 ## 5. 官方 Windows CLI 的账号清单验证
 
@@ -248,7 +249,7 @@ gpt-oss-120b-medium
 
 推荐先按官方 Agent 引用筛选，再按官方 base/effort 与真实重定向分组。完整上游目录与各用途仍需区分；不要用版本黑名单隐藏模型，或以同名去重替代上游契约。本次仅明确整合展示规则，没有修改 Stravia 界面、同步或推理行为。
 
-## 8. 用户批准后的实现与隔离验证
+## 8. 家族合并与档位验证
 
 实现位于 [catalog.rs](../../backend/crates/stravia-vendor-antigravity/src/catalog.rs)、[selector.rs](../../backend/crates/stravia-vendor-antigravity/src/selector.rs)、[wire.rs](../../backend/crates/stravia-vendor-antigravity/src/wire.rs)，沿用 Devin 的家族、默认 selector 和插件专有选择表模式，但不复用 Devin 的模型解析规则或请求协议。发现按 Agent 引用筛选、解析真实重定向，并将官方 slug 中明确登记的 effort 收敛为家族记录；不按显示名或 enum 合并。
 
@@ -260,7 +261,7 @@ CLI 1.3.2 曾记录 Gemini 3.8 Flash Medium/High 的目录预算 `4000`/`-1`，�
 
 ### 2026-11-13：CLI 1.5.8 Hydrogen 目录与推理
 
-经授权的 consumer 账号使用 Linux/amd64 官方 [agy 1.5.8](https://github.com/google-antigravity/antigravity-cli/releases/tag/1.5.8)，经本机捕获桥访问真实 daily 端点。发布包按官方 manifest 的 SHA-512 核验后执行。私有采集覆盖真实目录与 Low/Medium/High/XHigh 请求，脱敏同连接证据保存在 [inference fixture](../../backend/crates/stravia-core/src/plugin/network/shape/fixtures/antigravity-inference.json)及 [XHigh fixture](../../backend/crates/stravia-core/src/plugin/network/shape/fixtures/antigravity-inference.repeat.json)（两份夹具已于 2026-11-28 刷新为官方 CLI `1.5.18` 同型号 HTTP 200 捕获，见 [OAuth 捕获记录](antigravity-oauth.md#2026-11-28cli-1518-官方发行与隔离推理抓包)）；不提交凭据、账号响应或私有原文。该次目录四档均声明 `maxTokens=1048576`、`maxOutputTokens=262144`，Low/Medium/High/XHigh 的 `thinkingLevel` 分别是 1/2/3/100。实际推理请求分别写 `LOW`、`MEDIUM`、`HIGH`、数字 `100`，均请求 `includeThoughts=true`。XHigh 的 100 不是 master enum 的 7，不能按 effort 名猜测转换。账号目录和调用仅证明该时点该账号行为，不保证其他账号或未来版本一致。
+经授权的 consumer 账号使用 Linux/amd64 官方 [agy 1.5.8](https://github.com/google-antigravity/antigravity-cli/releases/tag/1.5.8)，经本机捕获桥访问真实 daily 端点。发布包按官方 manifest 的 SHA-512 核验后执行。私有采集覆盖真实目录与 Low/Medium/High/XHigh 请求，脱敏同连接证据保存在 [inference fixture](../../backend/crates/stravia-vendor-antigravity/tests/fixtures/antigravity-inference.json)及 [XHigh fixture](../../backend/crates/stravia-vendor-antigravity/tests/fixtures/antigravity-inference.repeat.json)（两份夹具已于 2026-11-28 刷新为官方 CLI `1.5.18` 同型号 HTTP 200 捕获，见 [OAuth 捕获记录](antigravity-oauth.md#2026-11-28cli-1518-官方发行与隔离推理抓包)）；不提交凭据、账号响应或私有原文。该次目录四档均声明 `maxTokens=1048576`、`maxOutputTokens=262144`，Low/Medium/High/XHigh 的 `thinkingLevel` 分别是 1/2/3/100。实际推理请求分别写 `LOW`、`MEDIUM`、`HIGH`、数字 `100`，均请求 `includeThoughts=true`。XHigh 的 100 不是 master enum 的 7，不能按 effort 名猜测转换。账号目录和调用仅证明该时点该账号行为，不保证其他账号或未来版本一致。
 
 目录所选 variant 的输出上限作为无显式下游上限时的默认值；客户端显式值（包括 0）优先，目录缺失时保留旧默认 65536。上线需部署更新后的 vendor Wasm 并重新同步模型，使保存的 selector 元数据包含每档输出上限和新 enum 值；仅更换插件不会自动更新已有目录快照。
 
@@ -268,19 +269,14 @@ CLI 1.3.2 曾记录 Gemini 3.8 Flash Medium/High 的目录预算 `4000`/`-1`，�
 
 本轮隔离 Gateway 实测从全新 SQLite 和实际 Wasm 开始，经 `/v1/responses`、宿主 TLS 与捕获桥访问真实 Google；Target retry budget 为 0，不修改生产数据或复制刷新令牌。修复前的 Wasm 在前三档返回 200，但输出上限为 65536；XHigh 在发出推理前返回 400。重建后四档均返回 HTTP 200 和 `OK`，模型 ID、完整 generationConfig、请求头名称顺序与非动态值均匹配原生捕获。ClientHello 的 JA3/JA4、算法和扩展顺序匹配；扩展细节唯一差异是 SNI 长度：原生覆盖端点为 localhost，Gateway 保留 Google hostname。未复制 CLI 的 system prompt、内置工具或操作树 labels，也不声称完整正文逐字一致。
 
-本轮首轮执行两个插件的库测试，119 项通过；补充默认选择和新型号模态回归后分别重跑，Antigravity 29 项、Claude 92 项通过。Antigravity 实际 Wasm/HTTP contract 5 项、Claude contract 19 项、Core shape 11 项及两个 Gateway TLS/header 验收用例通过，共 158 项非 live 用例。`cargo run --locked -p stravia-vendor-base --bin stravia-build-vendors -- --all` 重建八个组件，两个插件的 all-target Clippy（`-D warnings`）、`cargo check --locked -p stravia-core` 及格式检查通过。真实调用由一次性 Gateway smoke 入口完成，不将本地合成 contract 等同于上游证明。临时入口、捕获服务、凭据副本与原始私有流量在验证后删除；仓库仅保留脱敏原生 fixture。未运行完整仓库、UI 或 Tauri 测试矩阵。
+真实调用使用一次性 Gateway，仓库仅保留脱敏原生样本。下面是早期家族合并实现的离线对照，不代表后续 CLI 版本的实连结果：
 
-以下为本节早期家族合并实现的历史验证，不代表 1.5.8 新断言已执行：
-
-- `cargo test --locked -p stravia-vendor-antigravity --lib`：15 passed。覆盖 Agent 引用筛选、其他用途排除、默认档位、重复引用、同名身份分离、真实重定向与循环拒绝、规格交集及未登记 Effort 拒绝。
-- `task build:vendors:all`：增量重建 Antigravity，生成八个自包含组件。
-- `cargo test --locked -p stravia-vendor-antigravity --test contract oauth_and_inference_enforce_native_wire_at_real_http_boundary -- --exact --ignored --nocapture`：历史验证 1 passed。当时实际 Wasm 与 loopback HTTP 验证默认/Low/Medium/High 的 envelope ID，以及未登记 Effort 不发送 HTTP；原有 OAuth、签名、SSE 和错误边界通过。后续 CLI 1.3.2 对齐已将回归断言改为同时保护 ID、variant 预算、独立摘要和显式控制优先级；此处不把历史结果视为新断言的执行结果。
-- `cargo clippy --locked -p stravia-vendor-antigravity --all-targets -- -D warnings`：通过。
+- 合成目录覆盖 Agent 引用筛选、用途排除、同名身份、重定向循环、规格交集及未登记档位拒绝。真实 Wasm 与回环 HTTP 验证默认、Low、Medium、High 的请求模型 ID，以及未登记档位不会发送 HTTP。
 - 在全新临时 SQLite 实例导入实际构建的插件，重放第 6 节响应中已去除账号信息的模型字段。OAuth 测试状态直接在隔离存储中预置假 token 与假 project；没有重新登录或读取真实账号凭据。真实同步返回 `added=7`，模型 API 输出七个家族。浏览器实际点击添加 Pro 家族，保存的 Route 仅支持 `low`、`high`；Flash 家族支持 `low`、`medium`、`high`。
 - 经真实 Server 的 `/v1/chat/completions` 向 loopback 上游发送请求：Pro 缺省与 High 为 `gemini-pro-agent`，Low 为 `gemini-3.1-pro-low`，Flash Medium 为 `gemini-3.8-flash-medium`；校验上游捕获的 envelope 与客户端响应一致。
 - Chromium 实际页面核对英文深色桌面表格、中文浅色 390px 移动列表，Pro 只有一行并显示 `low, high`，Flash 同行显示三档；未显示 Gemini 2.5 Pro 等非 Agent 项，浏览器无错误。复用现有 Svelte 页面，没有修改前端源码。
 
-临时服务、存储、模型响应夹具与截图在验证后清理。上述请求只访问本地假上游，不证明真实 Google 推理可用性；未运行完整仓库测试矩阵或 Tauri 原生宿主。本轮首次编译的错误枚举名称已修正为项目既有 `ErrorKind::Invalid`，后续列出的检查均为修正后结果。
+上述目录重放和浏览器验证只访问本地上游，不证明 Google 账号实际可用。
 
 ### 2026-11-18：Sonnet 5.5 Medium 与 Target 禁用的区别
 

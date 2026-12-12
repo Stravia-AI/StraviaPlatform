@@ -1,0 +1,2 @@
+mod vendor_builtin_contract;
+mod vendor_continuation_replay;

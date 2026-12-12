@@ -133,4 +133,4 @@ loop {
    - 模型发现与元数据字段；
    - 推理端到端线缆（请求头序、请求体投影、流事件解码、`AiStreamDelta` 顺序与终态）；
    - `ConfigValidation` 三模式与状态 CAS 跨调用持久化。
-4. 涉及真实 TLS/HTTP 线缆与宿主 Egress Shape 联合校验时，在 `backend/crates/stravia-core/src/gateway/` 下按现有 `vendor_*_shape_acceptance_tests.rs` 挂载端到端本地 loopback 验收测试。
+4. 涉及真实 TLS/HTTP 线缆与宿主 Egress Shape 联合校验时，在插件的 `tests/gateway/shape.rs` 编写本地 loopback 验收，抓包放同插件的 `tests/fixtures/`，通过 `backend/tests/vendor-acceptance/` 共享宿主测试入口挂载。

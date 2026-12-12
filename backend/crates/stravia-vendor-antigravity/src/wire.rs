@@ -58,6 +58,8 @@ struct RequestLabels<'a> {
     model_enum: Option<&'a str>,
     cascade_id: String,
     root_cascade_id: String,
+    #[serde(flatten)]
+    fork: Option<crate::lifecycle::Fork>,
     trajectory_id: uuid::Uuid,
     trajectory_source: &'static str,
     last_step_index: String,
@@ -74,6 +76,7 @@ impl<'a> RequestLabels<'a> {
             request_id: labels.request_id,
             model_enum,
             root_cascade_id: labels.cascade_id.clone(),
+            fork: labels.fork,
             cascade_id: labels.cascade_id,
             trajectory_id: labels.trajectory_id,
             trajectory_source: "CORTEX_TRAJECTORY_SOURCE_CLI",
@@ -372,7 +375,7 @@ pub(crate) fn infer(
         crate::acp::apply_tool_alignment(&mut body, is_claude, feedback_alias, &feedback_history)
     });
     // 对齐 CLI 1.5.24：sessionId 始终由按账号隔离的 cascade_id 经 FNV-1a64 派生，
-    // 同账号切模型与分支保持恒定，跨账号 failover 因独立 lifecycle cell 而天然隔离。
+    // 同账号切模型保持恒定；ACP 分叉与跨账号 failover 使用独立会话。
     body.as_object_mut().expect("request was validated").insert(
         "sessionId".into(),
         json!(native_session_id(&lifecycle_labels.cascade_id)),
@@ -2475,6 +2478,7 @@ mod tests {
             crate::lifecycle::Labels {
                 request_id: format!("{id}-0"),
                 cascade_id: "conversation".into(),
+                fork: None,
                 trajectory_id: id,
                 last_step_index: 0,
                 last_execution_id: None,

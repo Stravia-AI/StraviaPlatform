@@ -306,40 +306,33 @@ fn additional_model_request_fields(
         fields.insert("thinking".into(), json!({"type": "disabled"}));
         return Ok(Some(Value::Object(fields)));
     }
-    if toggleable && group.is_none() {
-        // Pure-toggle Kiro model: non-off effort maps to thinking: adaptive.
-        let supported = extensions
-            .get("reasoning_efforts")
-            .and_then(Value::as_array)
-            .ok_or_else(|| invalid("Kiro reasoning requires declared model effort levels"))?;
-        if !supported.iter().any(|value| {
-            value
-                .as_str()
-                .is_some_and(|v| v.eq_ignore_ascii_case(requested_effort))
-        }) {
-            return Err(invalid(
-                "Kiro model does not declare the requested reasoning effort",
-            ));
-        }
-        fields.insert("thinking".into(), json!({"type": "adaptive"}));
-        return Ok(Some(Value::Object(fields)));
+    if group.is_none() && !toggleable {
+        return Err(invalid(
+            "Kiro reasoning requires a known model effort field",
+        ));
     }
-
-    let group =
-        group.ok_or_else(|| invalid("Kiro reasoning requires a known model effort field"))?;
     let supported = extensions
         .get("reasoning_efforts")
         .and_then(Value::as_array)
         .ok_or_else(|| invalid("Kiro reasoning requires declared model effort levels"))?;
-    if !supported
-        .iter()
-        .any(|value| value.as_str() == Some(requested_effort))
-    {
+    if !supported.iter().filter_map(Value::as_str).any(|effort| {
+        if group.is_some() {
+            effort == requested_effort
+        } else {
+            effort.eq_ignore_ascii_case(requested_effort)
+        }
+    }) {
         return Err(invalid(
             "Kiro model does not declare the requested reasoning effort",
         ));
     }
-    fields.insert(group.into(), json!({"effort": requested_effort}));
+    // Kiro CLI 3.10.2 sends both controls when the catalog declares both capabilities.
+    if let Some(group) = group {
+        fields.insert(group.into(), json!({"effort": requested_effort}));
+    }
+    if toggleable {
+        fields.insert("thinking".into(), json!({"type": "adaptive"}));
+    }
     Ok(Some(Value::Object(fields)))
 }
 
@@ -1001,11 +994,22 @@ mod tests {
             json!({"thinking": {"type": "disabled"}})
         );
 
+        req.reasoning.target_control = None;
+        req.reasoning.level = Some(ThinkingLevel::High);
+        for group in ["output_config", "reasoning"] {
+            meta.extensions
+                .insert("kiro_effort_group".into(), json!(group));
+            let body = super::encode(&req, "model", "id", Some(&meta), true).unwrap();
+            assert_eq!(
+                body["additionalModelRequestFields"],
+                json!({(group): {"effort": "high"}, "thinking": {"type": "adaptive"}})
+            );
+        }
+
         // Pure toggle Kiro model without kiro_effort_group: off -> disabled, high -> adaptive.
         meta.extensions.remove("kiro_effort_group");
         meta.extensions
             .insert("reasoning_efforts".into(), json!(["none", "high"]));
-        req.reasoning.target_control = None;
         req.reasoning.level = Some(ThinkingLevel::Off);
         let body = super::encode(&req, "model", "id", Some(&meta), true).unwrap();
         assert_eq!(

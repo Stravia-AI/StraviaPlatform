@@ -1,6 +1,6 @@
 # Antigravity CLI 网页搜索实现调研
 
-调研日期：2026-11-17。范围：官方 CLI 1.5.8 Linux x64 的静态实现、官方文档及 Stravia 当前接入边界。没有执行 CLI、读取登录凭据或发起模型请求。
+2026-11-17 的初次调研只分析了官方 CLI 1.5.8 Linux x64 二进制和官方文档，没有执行 CLI 或访问账号。后续的隔离验证和授权实连见[第 7 节](#7-搜索验证)。
 
 ## 结论
 
@@ -8,7 +8,7 @@
 - CodeAssistClient 从账号模型目录的 `webSearchModelIds` 取首项作为搜索模型，不是固定使用当前聊天模型，也不是硬编码 `gemini-3.1-flash-lite`。此次没有读取账号目录，不能给出实际搜索模型 ID。
 - CCPA 路径使用非流式 `generateContent`，`requestType = "web_search"`；内部 API 路径为 `/v1internal:generateContent`。其他认证与后端路径不能一概套用该 endpoint。
 - `domain` 在该请求构造器中是追加到查询的 ` site:` 条件，不是 Stravia 的严格允许域名校验，不能据此承诺来源一定在指定域内。
-- 调研时 Stravia Antigravity 插件没有完整 Web Search capability；本轮已按现有 External Route 契约实现，模型发现、操作身份和安全来源解析见第 7 节。
+- `search_web` 返回的结果与 Stravia 要求的带来源 `SearchReport` 不同。一次真实账号验证使用 `gemini-3.5-flash-lite`，不能由此推断其他账号的搜索模型。
 
 ## 1. 一手证据与方法
 
@@ -64,7 +64,7 @@
 |7|`requestType`|
 |8|`enabledCreditTypes`|
 
-描述符只证明字段存在，不证明每次请求都填充所有字段。此路径与仓库 [1.5.8 普通推理捕获](../../backend/crates/stravia-core/src/plugin/network/shape/fixtures/antigravity-inference.json)中的 `streamGenerateContent?alt=sse` 不是同一个请求场景。
+描述符只证明字段存在，不证明每次请求都填充所有字段。此路径与仓库 [1.5.8 普通推理捕获](../../backend/crates/stravia-vendor-antigravity/tests/fixtures/antigravity-inference.json)中的 `streamGenerateContent?alt=sse` 不是同一个请求场景。
 
 ### 搜索工具分支：当前确证范围
 
@@ -86,13 +86,9 @@
 
 ## 5. Stravia 接入边界
 
-调研时 [Antigravity 插件能力与分派](../../backend/crates/stravia-vendor-antigravity/src/lib.rs)包含 Infer、MediaImage、AuthOauth、ModelDiscovery、Allowance，没有完整 Web Search operation。本轮新增的 Search Adapter 与部署要求见第 7 节。
+[推理请求中的工具投影](../../backend/crates/stravia-vendor-antigravity/src/wire.rs)与[独立搜索请求](../../backend/crates/stravia-vendor-antigravity/src/search.rs)是两条路径。前者能声明 `googleSearch`，不代表它能返回可核验的完整搜索报告。后者使用目录中的搜索身份，需同时核对工具分支、grounding、引用偏移和最终来源。
 
-[请求工具投影](../../backend/crates/stravia-vendor-antigravity/src/wire.rs)允许 `googleSearch`、`googleSearchRetrieval` 等；`googleSearch` 仅投影 `excludeDomains`、`blockingConfidence`、`includedDomains`、`timeRangeFilter`。它没有允许 `enterpriseWebSearch`，也不保留旧版报告中的 `enhancedContent`。这只是推理请求投影，不是上述 CLI 搜索调用链。
-
-[Stravia Web Search](../design/web-search.md)的 External Route 要求 Vendor Plugin 返回完整、有引用的 `SearchReport`；宿主继续验证报告、来源公网 URL、DNS 与允许域名。Local 则由 Stravia 运行搜索／读取循环，校验实际 evidence。两者不能与 CLI 的内部 `search_web` 返回值直接画等号。
-
-接入必须确认搜索模型目录、工具分支、grounding、引用偏移、域名限制、计费与条款，并将真实来源归一到完整 capability。仅有生成文本、HTTP 200 或 `site:` 条件不足以满足 Stravia 的搜索证据契约。本轮已完成上述静态协议确认并实现 Adapter；真实账号、地域和当前服务端行为仍需经授权调用验证，不能由本地响应回放推断。
+[Stravia Web Search](../design/web-search.md) 的外部 Route 要求完整、有引用的 `SearchReport`。宿主仍须验证来源公网 URL、DNS 和允许域名。生成文本、HTTP 200 或查询中的 `site:` 条件都不能单独证明来源有效。
 
 ## 6. 静态复核入口
 
@@ -107,35 +103,21 @@ objdump -d --start-address=0x94ee5a0 --stop-address=0x94ef740 antigravity
 
 上述 message 偏移处可按 protobuf wire 格式读取长度界定的 `DescriptorProto`；其字段 #2 是 `FieldDescriptorProto`，后者的 name #1、number #3、label #4、type #5、type-name #6 可用于复核字段身份。静态分析不证明实时服务端支持、账号权限、地域可用性或实际返回内容。
 
-## 7. Stravia 完整搜索接入
-
-- [catalog.rs](../../backend/crates/stravia-vendor-antigravity/src/catalog.rs) 独立发现 `webSearchModelIds`，为真实搜索身份声明 `search`，不把搜索专用项加入推理清单。`antigravity_search` 扩展保存 `model_id` 与可选的原始 `api_provider`；同公开 ID 碰撞时保留唯一记录及原有推理 selector／档位表，搜索使用已保存的操作身份，不在执行时切换到目录首项。
-- [search.rs](../../backend/crates/stravia-vendor-antigravity/src/search.rs) 独立构造非流式搜索请求，不经过 Infer 白名单。复用 OAuth、project 和出站形态，外层 envelope 按 CLI 1.5.19/1.5.20 隔离抓包对齐为 `project`、`request`、`model`、`userAgent: "antigravity"`、`requestType: "web_search"`（不携带 `requestId`），按目录的 provider enum 选择 `googleSearch` 或 `enterpriseWebSearch`。自 CLI 1.5.20 起 `systemInstruction` 保持官方逐字 `SEARCH_INSTRUCTION`（不再追加 `Cite at most` 或语言指令），来源数量限制在解码阶段强制执行，可选输出语言与 `site:` 域名提示附于用户 query；最终域名约束仍由宿主执行。
-- Adapter 只接受单个 `STOP` candidate，连接非 thought 文本，按原始 Part 的 UTF-8 字节半开区间插入 `[sc:<id>]`，对重复 URL／引用去重。缺 grounding、无来源、坏索引、非法字符边界、引用文本不匹配、空白摘要或非完整终态明确失败，不复制 CLI 的模糊文本查找 fallback，也不发布未验证摘要。用量复用 Gemini codec，缺失保持未知。
-- [宿主搜索适配](../../backend/crates/stravia-core/src/web_search/host.rs)仅解析精确 Google grounding 跳转 URL，复用执行成功时的 Vendor 代理快照、来源限额和同次去重，保留来源 ID 与引用。公网最终 URL 解析复用 [Fetch](../../backend/crates/stravia-web-access/src/fetch.rs) 的无正文重定向路径；直连校验全部 DNS 答案并固定连接，代理保留既有源站 DNS 信任语义。最终结果仍由完整报告 validator 执行公网 DNS 与允许域名校验。失败不忽略来源或发布原跳转 URL。
-- 更新宿主、重建并导入独立插件后重新同步模型，再将搜索模型绑定到 Route 并在 Web Search 选择外部 Route。已有绑定与开关不自动变化。不新增公开工具、WIT、配置字段或数据库 schema；实际账号资格、地域、额度和第三方 OAuth 条款风险保持不变。
+## 7. 搜索验证
 
 ### 隔离验证
 
-- `cargo test --locked -p stravia-vendor-antigravity --lib`：39 项通过。
-- `cargo test --locked -p stravia-web-access --lib fetch::tests`：33 项通过。
-- `cargo run --locked -p stravia-vendor-base --bin stravia-build-vendors -- --only=antigravity`：生成 1 个自包含 Wasm。
-- `cargo test --locked -p stravia-vendor-antigravity --test contract search_discovery_grounding_and_errors_at_real_http_boundary -- --exact --ignored`：1 项通过，真实 Wasm 与 loopback HTTP 覆盖目录身份、两种上游工具、中文引用和去重、域名检索提示、未知用量及错误响应。
-- `cargo test --locked -p stravia-core --lib web_search::host::grounding_tests`：5 项通过，覆盖精确跳转匹配、普通来源零请求、来源限额、最终域名检查和可见失败。
-- `cargo test --locked -p stravia-core --lib gateway::vendor_auxiliary_tests::antigravity_search_tests::antigravity_discovered_search_route_through_stravia_read -- --exact`：1 项通过，从真实模型发现与 Route 绑定，经公开 `StraviaRead` 搜索返回 Turn-scoped 来源与引用；选择的模型不会被目录首项或普通推理模型替换。
+CLI 1.5.19 / 1.5.20 的搜索样本使用非流式 `generateContent`，外层包含 `project`、`request`、`model`、`userAgent: "antigravity"` 和 `requestType: "web_search"`，没有 `requestId`。这些样本与 1.5.8 的静态分析分开，采集范围见[协议调研](antigravity-oauth.md#6-本地及真实账号验证与限制)。
 
-上述 79 项检查未调用 Google；未运行完整仓库或桌面测试矩阵。
+[真实 Wasm 与回环 HTTP](../../backend/crates/stravia-vendor-antigravity/tests/contract.rs)验证了目录身份、两种搜索工具、中文引用边界、去重、域名提示、未知用量及错误响应。[Gateway 验收](../../backend/crates/stravia-vendor-antigravity/tests/gateway/search.rs)从模型发现和 Route 绑定走到 `StraviaRead`，核对所选模型未被目录首项或推理模型替换，且返回本次调用可用的来源和引用。上述检查均未调用 Google。
 
 ### 真实账号验证
 
-按用户授权，只读复用当前运行实例的有效 access token、过期时间与已保存项目；不复制 refresh token、不重新授权、不修改原实例。一次性隔离 SQLite Gateway 通过 SSH 转发复用实例代理，加载本次构建的 Antigravity Wasm，执行真实模型发现、Route／External 配置及公开 `StraviaRead(stravia://search)` 查询。此前两次验收脚本在模型同步前因 Gateway 已关闭而失败，未发出搜索请求；修正脚本生命周期后通过。
+经授权，在一次性隔离 SQLite Gateway 加载 Antigravity Wasm，只读复用已有登录态与项目，不复制刷新令牌或修改原实例。经真实模型发现和外部搜索 Route，使用 `StraviaRead(stravia://search)` 发起一次查询。
 
 - 问题：`Who maintains the Rust programming language? Search the official rust-lang.org website and cite the source.`
 - 实际搜索模型：`gemini-3.5-flash-lite`。
 - 结果：`completion=complete`，答案 787 UTF-8 字节，1 个已通过宿主公网来源校验的来源，答案包含有效 Turn-scoped 引用。
-- 真实验收测试：1 项通过；临时凭据文件、验收脚本与 SSH 转发均已删除或关闭。
+- 该次验证未保留凭据副本。
 
 此结果仅证明该账号、本次模型目录与请求路径可用，不保证其他账号的资格、地区或额度；不能据此推断第三方 OAuth 获得官方支持。
-
-
-

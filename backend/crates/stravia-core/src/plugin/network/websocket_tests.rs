@@ -258,12 +258,13 @@ async fn handshake_preserves_guest_fields_and_immediately_buffered_websocket_fra
     );
 }
 
-// Captures: codex 0.167.0 and Bun 1.3.14 loopback captures in
-// /tmp/net1-capture-results/{codex-ws-default-final1,bun-ws-1.3.14-final1}.json.
+#[path = "../../../../../tests/vendor-acceptance/websocket.rs"]
+mod vendor_acceptance;
+
+// Bun 1.3.14 loopback capture bun-ws-1.3.14-final1.json.
 // Redacted values are replaced with deterministic non-secret examples below.
 // The other entries are representative header sets derived from client source,
 // not claimed captures: tungstenite 0.28 client.rs::generate_request;
-// OpenAI tungstenite fork 4fffad3 client.rs::request_with_compression;
 // Python websockets client.py::ClientProtocol.connect; gorilla/websocket 1.5.3
 // client.go::DialContext; undici 6.21.3 lib/web/websocket/connection.js
 // (https://github.com/nodejs/undici/blob/v6.21.3/lib/web/websocket/connection.js).
@@ -277,17 +278,6 @@ async fn representative_client_handshakes_replay_ordered_fields_on_wire() {
         ("Sec-WebSocket-Version", "13"),
         ("Sec-WebSocket-Key", ""),
     ];
-    const OPENAI: &[(&str, &str)] = &[
-        ("Host", "$host"),
-        ("Connection", "Upgrade"),
-        ("Upgrade", "websocket"),
-        ("Sec-WebSocket-Version", "13"),
-        ("Sec-WebSocket-Key", ""),
-        (
-            "sec-websocket-extensions",
-            "permessage-deflate; client_max_window_bits",
-        ),
-    ];
     const BUN: &[(&str, &str)] = &[
         ("Host", "$host"),
         ("Connection", "Upgrade"),
@@ -298,30 +288,6 @@ async fn representative_client_handshakes_replay_ordered_fields_on_wire() {
             "permessage-deflate; client_max_window_bits",
         ),
         ("Sec-WebSocket-Key", ""),
-    ];
-    const CODEX: &[(&str, &str)] = &[
-        ("Host", "$host"),
-        ("Connection", "Upgrade"),
-        ("Upgrade", "websocket"),
-        ("Sec-WebSocket-Version", "13"),
-        ("Sec-WebSocket-Key", ""),
-        ("authorization", "Bearer fixture"),
-        (
-            "user-agent",
-            "codex_exec/0.167.0 (NixOS 26.5.0; x86_64) dumb (codex_exec; 0.167.0)",
-        ),
-        ("originator", "codex_exec"),
-        ("openai-beta", "responses_websockets=2026-02-06"),
-        ("x-codex-turn-metadata", "fixture"),
-        ("x-codex-beta-features", "remote_compaction_v2"),
-        ("x-client-request-id", "fixture"),
-        ("session-id", "fixture"),
-        ("thread-id", "fixture"),
-        ("x-codex-window-id", "fixture"),
-        (
-            "sec-websocket-extensions",
-            "permessage-deflate; client_max_window_bits",
-        ),
     ];
     const PYTHON: &[(&str, &str)] = &[
         ("Host", "$host"),
@@ -353,88 +319,90 @@ async fn representative_client_handshakes_replay_ordered_fields_on_wire() {
     ];
     for (name, fixture) in [
         ("tokio-tungstenite-0.28", BASIC),
-        ("openai-fork", OPENAI),
-        ("codex", CODEX),
         ("bun", BUN),
         ("undici", UNDICI),
         ("python-websockets", PYTHON),
         ("gorilla", GORILLA),
     ] {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let url = Url::parse(&format!("ws://{address}/socket")).unwrap();
-        let authority = address.to_string();
-        let fields: Vec<_> = fixture
-            .iter()
-            .map(|(name, value)| {
-                field(
-                    name,
-                    if *value == "$host" {
-                        authority.as_bytes()
-                    } else {
-                        value.as_bytes()
-                    },
-                )
-            })
-            .collect();
-        let compression = if fields
-            .iter()
-            .any(|f| f.name.eq_ignore_ascii_case("sec-websocket-extensions"))
-        {
-            WsCompression::Preferred
-        } else {
-            WsCompression::Disabled
-        };
-        let handshake = Handshake::new(&url, fields, compression).unwrap();
-        let key = handshake
-            .headers()
-            .iter()
-            .find(|f| f.name.eq_ignore_ascii_case("sec-websocket-key"))
-            .unwrap()
-            .bytes
-            .clone();
-        let expected: Vec<_> = fixture
-            .iter()
-            .map(|(name, value)| {
-                let bytes = if name.eq_ignore_ascii_case("sec-websocket-key") {
-                    key.clone()
-                } else if *value == "$host" {
-                    authority.as_bytes().to_vec()
-                } else {
-                    value.as_bytes().to_vec()
-                };
-                ((*name).to_owned(), bytes)
-            })
-            .collect();
-        let peer = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut bytes = Vec::new();
-            while !bytes.ends_with(b"\r\n\r\n") {
-                bytes.push(socket.read_u8().await.unwrap());
-                assert!(bytes.len() < 16 * 1024);
-            }
-            let request = String::from_utf8(bytes).unwrap();
-            assert!(request.starts_with("GET /socket HTTP/1.1\r\n"));
-            let fields: Vec<_> = request
-                .lines()
-                .skip(1)
-                .filter(|line| !line.is_empty())
-                .map(|line| {
-                    let (name, value) = line.split_once(": ").unwrap();
-                    (name.to_owned(), value.as_bytes().to_vec())
-                })
-                .collect();
-            assert_eq!(fields, expected, "{name}");
-            let key = fields
-                .iter()
-                .find(|(n, _)| n.eq_ignore_ascii_case("sec-websocket-key"))
-                .unwrap();
-            let accept = derive_accept_key(&key.1);
-            socket.write_all(format!("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n\r\n").as_bytes()).await.unwrap();
-        });
-        let _client = finish(handshake).await.unwrap();
-        peer.await.unwrap();
+        replay_ordered_fields(name, fixture).await;
     }
+}
+
+async fn replay_ordered_fields(name: &'static str, fixture: &[(&str, &str)]) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let url = Url::parse(&format!("ws://{address}/socket")).unwrap();
+    let authority = address.to_string();
+    let fields: Vec<_> = fixture
+        .iter()
+        .map(|(name, value)| {
+            field(
+                name,
+                if *value == "$host" {
+                    authority.as_bytes()
+                } else {
+                    value.as_bytes()
+                },
+            )
+        })
+        .collect();
+    let compression = if fields
+        .iter()
+        .any(|f| f.name.eq_ignore_ascii_case("sec-websocket-extensions"))
+    {
+        WsCompression::Preferred
+    } else {
+        WsCompression::Disabled
+    };
+    let handshake = Handshake::new(&url, fields, compression).unwrap();
+    let key = handshake
+        .headers()
+        .iter()
+        .find(|f| f.name.eq_ignore_ascii_case("sec-websocket-key"))
+        .unwrap()
+        .bytes
+        .clone();
+    let expected: Vec<_> = fixture
+        .iter()
+        .map(|(name, value)| {
+            let bytes = if name.eq_ignore_ascii_case("sec-websocket-key") {
+                key.clone()
+            } else if *value == "$host" {
+                authority.as_bytes().to_vec()
+            } else {
+                value.as_bytes().to_vec()
+            };
+            ((*name).to_owned(), bytes)
+        })
+        .collect();
+    let peer = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut bytes = Vec::new();
+        while !bytes.ends_with(b"\r\n\r\n") {
+            bytes.push(socket.read_u8().await.unwrap());
+            assert!(bytes.len() < 16 * 1024);
+        }
+        let request = String::from_utf8(bytes).unwrap();
+        assert!(request.starts_with("GET /socket HTTP/1.1\r\n"));
+        let fields: Vec<_> = request
+            .lines()
+            .skip(1)
+            .filter(|line| !line.is_empty())
+            .map(|line| {
+                let (name, value) = line.split_once(": ").unwrap();
+                (name.to_owned(), value.as_bytes().to_vec())
+            })
+            .collect();
+        assert_eq!(fields, expected, "{name}");
+        let key = fields
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case("sec-websocket-key"))
+            .unwrap();
+        let accept = derive_accept_key(&key.1);
+        socket.write_all(format!("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n\r\n").as_bytes()).await.unwrap();
+    });
+    let _client = finish(handshake).await.unwrap();
+    peer.await.unwrap();
 }
 
 #[tokio::test]

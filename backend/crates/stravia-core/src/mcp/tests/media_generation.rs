@@ -1,5 +1,5 @@
 use super::*;
-use crate::db::models::{CreateProviderRecord, CreateRoute, CreateTarget, UpsertOAuthCredential};
+use crate::db::models::{CreateRoute, CreateTarget};
 use crate::media_generation::{ImageGenerationConfig, MediaGenerationConfig};
 use axum::response::IntoResponse;
 use std::collections::VecDeque;
@@ -61,9 +61,6 @@ impl Drop for GenerationApp {
 
 async fn generation_app() -> GenerationApp {
     let app = test_app().await;
-    crate::plugin::test_support::install_distributed_vendor(&app.gateway, "openai-codex")
-        .await
-        .expect("Codex vendor plugin");
     let requests = Arc::new(parking_lot::Mutex::new(Vec::new()));
     let observed = requests.clone();
     let paths = Arc::new(parking_lot::Mutex::new(Vec::new()));
@@ -118,46 +115,7 @@ async fn generation_app() -> GenerationApp {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base_url = format!("http://{}", listener.local_addr().unwrap());
     let upstream = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
-    let provider = app
-        .gateway
-        .storage
-        .providers()
-        .create(CreateProviderRecord {
-            name: "Local Codex fixture".into(),
-            vendor: Some("openai-codex".into()),
-            protocol: "open-responses".into(),
-            base_url: base_url.clone(),
-            preset_key: Some("openai".into()),
-            channel: Some("codex".into()),
-            models_source: None,
-            static_models: None,
-            api_key: String::new(),
-            adapter_credentials: "{}".into(),
-            vendor_options: "{}".into(),
-            auth_mode: "oauth".into(),
-            proxy_mode: "none".into(),
-        })
-        .await
-        .unwrap();
-    app.gateway
-        .storage
-        .oauth_credentials()
-        .upsert(
-            &provider.id,
-            UpsertOAuthCredential {
-                driver_key: "openai-codex".into(),
-                scheme: "oauth_auth_code_pkce".into(),
-                access_token: "local-test-not-a-production-credential".into(),
-                resource_url: Some(base_url),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    app.gateway.admin().create_manual_provider_model(&provider.id, "gpt-5.4", crate::provider_models::CreateManualProviderModel {
-        metadata: json!({"id":"gpt-5.4","name":"Local GPT","attachment":true,"tool_call":true,"capabilities":["media_image"],"modalities":{"input":["text","image"],"output":["text","image"]}}),
-        template_id: None,
-    }).await.unwrap();
+    let provider_id = crate::gateway::create_image_provider(&app.gateway, base_url).await;
     let route = app
         .gateway
         .admin()
@@ -167,7 +125,7 @@ async fn generation_app() -> GenerationApp {
             display_name: Some("Image generation".into()),
             balance: None,
             targets: vec![CreateTarget {
-                provider_id: provider.id,
+                provider_id,
                 worker_id: None,
                 worker_engine_id: None,
                 model: "gpt-5.4".into(),

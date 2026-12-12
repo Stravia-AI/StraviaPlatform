@@ -1,13 +1,17 @@
 # 四协议真实 HTTP 端到端基准
 
-入口：`uv run --locked --group test python -m tests.common.measure_protocol_http`。需要 Python 3.11+、锁定的 test 依赖，以及以 `test-harness` feature 构建的真实 `stravia-server`：
+[测量入口](../../tests/common/measure_protocol_http.py)：`uv run --locked --group test python -m tests.common.measure_protocol_http`。需要 Python 3.11+、锁定的 test 依赖，以及以 `test-harness` feature 构建的真实 `stravia-server`。
+
+[运行命令](#命令) · [数据库隔离](#postgresql--redis-的隔离要求) · [测量限制](#对比与已知限制) · [64 项矩阵](#同参数-64-case-矩阵没有证明全面提速) · [ADR-0089 写入与迁移](#2026-11-04-adr-0089observation-写入写租约升级与扫描实测)
+
+以下是仓库根目录下的构建入口。后面的历史实验保留当时的二进制、参数和测量口径，不能直接与其他配置横比。
 
 ```sh
-cargo run --locked -p stravia-vendor-base --bin stravia-build-vendors
+task build:vendors
 cargo build --locked --release -p stravia-server --no-default-features --features test-harness --bin stravia-server
 ```
 
-修改协议 codec 后必须重建 Vendor Wasm，再构建 Server；只重建宿主不能证明插件内解析器已更新。
+插件源码或打包输入变化后，先重建 Vendor Wasm，再构建 Server。仅修改宿主原生 codec 时，须重建使用该 codec 的 Server。
 
 只有模型和 catalog 使用本地 loopback fixture；鉴权、凭据识别/替换/还原、媒体 Artifact 归一化、路由、Provider/Wasm、HTTP/SSE 交付、普通 Observation、Generation Chain 与数据库均走真实产品实现。不关闭历史或普通观测。**当前完整链路口径启用 Debug 和可逆凭据保护**，并核验四方向 Wire 正文与请求性能因果链，因此不能与旧 Debug=false 或未注入凭据的成绩直接比较。初始化、管理查询、Wire 导出和只读历史/凭据核验在流量测量区间之外，仍保留独立资源采样。
 

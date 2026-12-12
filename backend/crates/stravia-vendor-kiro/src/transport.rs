@@ -10,8 +10,8 @@ use crate::{BUILDER_ID_CHANNEL, DEFAULT_BASE_URL, IDENTITY_CENTER_CHANNEL};
 
 pub(crate) const CLI_EGRESS_SHAPE: &str = "plugin:kiro-cli-3-4-0";
 pub(crate) const SDK_X_AMZ_USER_AGENT: &str =
-    "aws-sdk-js/1.0.0 KiroCLI/3.4.0 KAS/0.66.111 os/linux app/AmazonQ-For-CLI acp-client/kiro-cli";
-pub(crate) const SDK_USER_AGENT: &str = "aws-sdk-js/1.0.0 lang/js m/N KiroCLI/3.4.0 KAS/0.66.111 os/linux app/AmazonQ-For-CLI acp-client/kiro-cli";
+    "aws-sdk-js/1.0.0 KiroCLI/3.10.2 KAS/0.66.159 os/linux app/AmazonQ-For-CLI acp-client/kiro-cli";
+pub(crate) const SDK_USER_AGENT: &str = "aws-sdk-js/1.0.0 lang/js m/N KiroCLI/3.10.2 KAS/0.66.159 os/linux app/AmazonQ-For-CLI acp-client/kiro-cli";
 
 #[derive(Clone, Copy)]
 pub(super) enum Action {

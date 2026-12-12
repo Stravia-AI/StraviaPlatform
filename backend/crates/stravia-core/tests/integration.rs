@@ -17,16 +17,14 @@ mod provider_protocols;
 mod route_output_modality;
 #[path = "integration/target_required_model_migration.rs"]
 mod target_required_model_migration;
-#[path = "integration/vendor_builtin_contract.rs"]
-mod vendor_builtin_contract;
+#[path = "../../../tests/vendor-acceptance/integration.rs"]
+mod vendor_acceptance;
 #[path = "integration/vendor_builtin_update_contract.rs"]
 mod vendor_builtin_update_contract;
 #[path = "integration/vendor_capability_contract.rs"]
 mod vendor_capability_contract;
 #[path = "integration/vendor_catalog_parity.rs"]
 mod vendor_catalog_parity;
-#[path = "integration/vendor_continuation_replay.rs"]
-mod vendor_continuation_replay;
 #[path = "integration/vendor_management_lifecycle.rs"]
 mod vendor_management_lifecycle;
 #[path = "integration/vendor_plugin_lifecycle.rs"]

@@ -11,7 +11,10 @@ mod lifecycle;
 mod provider_model_sync;
 mod runtime;
 #[cfg(test)]
+#[path = "../../../../tests/vendor-acceptance/gateway.rs"]
 mod vendor_auxiliary_tests;
+#[cfg(test)]
+pub(crate) use vendor_auxiliary_tests::create_image_provider;
 
 pub use builder::GatewayBuilder;
 use extensions::configure_gateway_extensions;

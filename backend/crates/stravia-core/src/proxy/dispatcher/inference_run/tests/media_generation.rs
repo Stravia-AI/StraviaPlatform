@@ -1,8 +1,5 @@
 use super::*;
-use crate::db::models::{
-    CreateApiKey, CreateProviderRecord, CreateRoute, CreateTarget, UpdateApiKey,
-    UpsertOAuthCredential,
-};
+use crate::db::models::{CreateApiKey, CreateRoute, CreateTarget, UpdateApiKey};
 use crate::media_generation::{ImageGenerationConfig, MediaGenerationConfig};
 use axum::response::IntoResponse;
 use serde_json::{Value, json};
@@ -235,9 +232,6 @@ async fn generation_http_fixture_with_usage(
         )
         .await
         .expect("generated image download settings");
-    crate::plugin::test_support::install_distributed_vendor(&gateway, "openai-codex")
-        .await
-        .expect("Codex vendor plugin");
     let _parent_route_id = configure_route_with_protocol(
         &gateway,
         PARENT_MODEL,
@@ -247,60 +241,7 @@ async fn generation_http_fixture_with_usage(
     )
     .await;
 
-    let generation_provider = gateway
-        .storage
-        .providers()
-        .create(CreateProviderRecord {
-            name: "Local Codex image fixture".into(),
-            vendor: Some("openai-codex".into()),
-            protocol: "open-responses".into(),
-            base_url: base_url.clone(),
-            preset_key: Some("openai".into()),
-            channel: Some("codex".into()),
-            models_source: None,
-            static_models: None,
-            api_key: String::new(),
-            adapter_credentials: "{}".into(),
-            vendor_options: "{}".into(),
-            auth_mode: "oauth".into(),
-            proxy_mode: "none".into(),
-        })
-        .await
-        .expect("local Codex Provider");
-    gateway
-        .storage
-        .oauth_credentials()
-        .upsert(
-            &generation_provider.id,
-            UpsertOAuthCredential {
-                driver_key: "openai-codex".into(),
-                scheme: "oauth_auth_code_pkce".into(),
-                access_token: "local-test-not-a-production-credential".into(),
-                resource_url: Some(base_url),
-                ..Default::default()
-            },
-        )
-        .await
-        .expect("local Codex credential");
-    gateway
-        .admin()
-        .create_manual_provider_model(
-            &generation_provider.id,
-            "gpt-5.4",
-            crate::provider_models::CreateManualProviderModel {
-                metadata: json!({
-                    "id": "gpt-5.4",
-                    "name": "Local GPT",
-                    "attachment": true,
-                    "tool_call": true,
-                    "capabilities": ["media_image"],
-                    "modalities": {"input": ["text", "image"], "output": ["text", "image"]}
-                }),
-                template_id: None,
-            },
-        )
-        .await
-        .expect("local Codex model");
+    let provider_id = crate::gateway::create_image_provider(&gateway, base_url).await;
     let _generation_route = gateway
         .admin()
         .create_model(CreateRoute {
@@ -309,7 +250,7 @@ async fn generation_http_fixture_with_usage(
             display_name: Some("Local image generation".into()),
             balance: None,
             targets: vec![CreateTarget {
-                provider_id: generation_provider.id,
+                provider_id,
                 worker_id: None,
                 worker_engine_id: None,
                 model: "gpt-5.4".into(),

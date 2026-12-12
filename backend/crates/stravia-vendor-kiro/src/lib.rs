@@ -134,15 +134,29 @@ fn scoped_uuid(provider: &ProviderSnapshot, field: &str) -> Result<Option<Uuid>,
         .transpose()
 }
 
+// Checkpoint forks inherit the root conversation UUID. Only a distinct, host-scoped
+// thread on an explicit fork can name a branch; transport pools alone can be reused.
+fn fork_session(provider: &ProviderSnapshot, root: Uuid) -> Option<Uuid> {
+    let label = |key: &str| {
+        provider
+            .operation_metadata
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+    };
+    let source = label("forked_from_thread_transport_affinity")?;
+    let current = label("transport_affinity")?;
+    (source != current).then(|| Uuid::new_v5(&root, current.as_bytes()))
+}
+
 fn infer(
     host: &GuestHost,
     provider: &ProviderSnapshot,
     request: &AiRequest,
 ) -> Result<OperationOutput, PluginError> {
     let model = provider.model.as_deref().unwrap_or(&request.model);
-    // TUI 的主请求令 conversationId 与 rootConversationId 指向同一会话。
-    let session = scoped_uuid(provider, "client_conversation_id")?.unwrap_or_else(Uuid::new_v4);
-    let conversation = format!("sess_{session}");
+    let root = scoped_uuid(provider, "client_conversation_id")?.unwrap_or_else(Uuid::new_v4);
+    let conversation = format!("sess_{root}");
     // 工具续接复用宿主的 prompt ID；无宿主上下文的独立调用也携带自己的 ID。
     let turn = scoped_uuid(provider, "user_prompt_id")?.unwrap_or_else(Uuid::new_v4);
     let inject_system_prompt_as_user = matches!(
@@ -156,6 +170,9 @@ fn infer(
         provider.model_metadata.as_ref(),
         inject_system_prompt_as_user,
     )?;
+    if let Some(branch) = fork_session(provider, root) {
+        body["conversationState"]["conversationId"] = Value::String(format!("sess_{branch}"));
+    }
     body["conversationState"]["agentContinuationId"] = Value::String(turn.to_string());
     let request = transport::rpc(provider, transport::Action::Generate, &body)?;
     host.emit_started()?;

@@ -1,4 +1,4 @@
-//! Cursor ConnectRPC `InferenceService` inference for Grok Build 2.0.9 unified.
+//! Cursor ConnectRPC `InferenceService` inference for Grok Build unified.
 //!
 //! Uses Cursor's official HTTP/2 `BidiSSETransport` (`BidiService/BidiAppend` +
 //! `InferenceService/RunInferenceSSE`) so the full bidirectional handshake
@@ -29,8 +29,8 @@ use crate::proto::{
     ProtoWriter, RoutingMessage, RunInferenceServerMessage,
 };
 use crate::{
-    CURSOR_AGENT_HOST_CLIENT_VERSION, GROK_CLIENT_VERSION, MAX_JSON_BODY, access_token,
-    api_base_url, cursor_client_key, grok_net_options, net_fields,
+    GROK_CLIENT_VERSION, MAX_JSON_BODY, access_token, api_base_url, cursor_client_key,
+    grok_net_options, net_fields,
 };
 
 const CONNECT_USER_AGENT: &str = "connect-es/1.6.1";
@@ -348,7 +348,7 @@ pub(crate) fn execute(
 
     let token = access_token(provider)?;
     let client_key = cursor_client_key(provider);
-    let conversation_id = conversation_id_for(provider);
+    let conversation = run_conversation(provider);
     let base = api_base_url(provider);
 
     let resolved_model = resolve_requested_model(&request, provider.model_metadata.as_ref())?;
@@ -361,7 +361,7 @@ pub(crate) fn execute(
         &base,
         token,
         &client_key,
-        &conversation_id,
+        &conversation,
         &model,
         &resolved_model,
         &request,
@@ -382,7 +382,7 @@ pub(crate) fn execute(
                     &base,
                     token,
                     &client_key,
-                    &conversation_id,
+                    &conversation,
                     &model,
                     &fallback,
                     &request,
@@ -407,7 +407,7 @@ fn execute_attempt(
     base: &str,
     token: &str,
     client_key: &str,
-    conversation_id: &str,
+    conversation: &proto::RunConversation,
     model: &str,
     resolved_model: &ResolvedRequestedModel,
     request: &AiRequest,
@@ -415,7 +415,7 @@ fn execute_attempt(
 ) -> Result<OperationOutput, RunOnceError> {
     let request_id = uuid::Uuid::new_v4().to_string();
     let invocation_id = uuid::Uuid::new_v4().to_string();
-    let run_request_msg = encode_run_request_for(conversation_id, model, resolved_model, request);
+    let run_request_msg = encode_run_request_for(conversation, model, resolved_model, request);
 
     // 1) Queue seqno=0 (RunInferenceRunRequest) before opening RunInferenceSSE so the
     //    server never blocks waiting for the initial client frame before flushing headers.
@@ -610,7 +610,7 @@ pub(crate) fn streaming_headers(
         ("x-cursor-client-type".into(), "cli".into()),
         (
             "x-cursor-client-version".into(),
-            CURSOR_AGENT_HOST_CLIENT_VERSION.into(),
+            agent_host_client_version(),
         ),
         (
             "x-cursor-host-app-name".into(),
@@ -642,7 +642,7 @@ fn unary_headers(token: &str, client_key: &str, request_id: &str) -> Vec<(String
         ("x-cursor-client-type".into(), "cli".into()),
         (
             "x-cursor-client-version".into(),
-            CURSOR_AGENT_HOST_CLIENT_VERSION.into(),
+            agent_host_client_version(),
         ),
         (
             "x-cursor-host-app-name".into(),
@@ -658,29 +658,52 @@ fn unary_headers(token: &str, client_key: &str, request_id: &str) -> Vec<(String
     ]
 }
 
+// The unified agent-host builds this label from the current UTC day, not the release date.
+fn agent_host_client_version() -> String {
+    format!("cli-{}-agent-host", chrono::Utc::now().format("%Y.%m.%d"))
+}
+
 fn traceparent() -> String {
     let trace = uuid::Uuid::new_v4().simple().to_string();
     let span = uuid::Uuid::new_v4().simple().to_string();
     format!("00-{trace}-{}-01", &span[..16])
 }
 
-fn conversation_id_for(provider: &ProviderSnapshot) -> String {
-    if let Some(raw) = provider
-        .operation_metadata
-        .get("client_conversation_id")
-        .and_then(Value::as_str)
+fn run_conversation(provider: &ProviderSnapshot) -> proto::RunConversation {
+    let label = |key: &str| {
+        provider
+            .operation_metadata
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+    };
+    // transport_affinity 可被独立会话复用，只在宿主确认的会话内区分分支。
+    // 父标签只产生同一命名空间下的缓存提示，不用于恢复历史。
+    let root = label("client_conversation_id")
         .or_else(|| common::session_affinity(provider))
-    {
-        if let Ok(parsed) = uuid::Uuid::parse_str(raw.trim()) {
-            return parsed.to_string();
+        .map(|raw| {
+            uuid::Uuid::parse_str(raw.trim())
+                .unwrap_or_else(|_| uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, raw.as_bytes()))
+        });
+    let (id, fork_source) = match (root, label("transport_affinity")) {
+        (Some(root), Some(current)) => {
+            let branch = |key: &str| uuid::Uuid::new_v5(&root, key.as_bytes());
+            let source = label("forked_from_thread_transport_affinity")
+                .filter(|&parent| parent != current)
+                .map(|parent| branch(parent).to_string());
+            (branch(current), source)
         }
-        return uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, raw.as_bytes()).to_string();
+        (Some(root), None) => (root, None),
+        (None, _) => (uuid::Uuid::new_v4(), None),
+    };
+    proto::RunConversation {
+        id: id.to_string(),
+        fork_source,
     }
-    uuid::Uuid::new_v4().to_string()
 }
 
 pub(crate) fn encode_run_request_for(
-    conversation_id: &str,
+    conversation: &proto::RunConversation,
     model: &str,
     resolved: &ResolvedRequestedModel,
     request: &AiRequest,
@@ -705,7 +728,7 @@ pub(crate) fn encode_run_request_for(
         })
         .collect();
     let run_req = proto::encode_run_request(
-        conversation_id,
+        conversation,
         model,
         resolved.max_mode,
         &resolved.parameters,
