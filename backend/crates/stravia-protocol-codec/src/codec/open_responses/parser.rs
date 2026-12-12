@@ -56,6 +56,9 @@ const ROLLING_RESPONSES_EVENT_TYPES: &[&str] = &[
     "response.image_generation_call.generating",
     "response.image_generation_call.completed",
     "response.image_generation_call.partial_image",
+    // 压缩进度与连接心跳：不携带内容，也不改变 response/item 状态，但同样占用 sequence_number。
+    "keepalive",
+    "response.compaction.compacting",
 ];
 
 #[derive(serde::Deserialize)]
@@ -988,10 +991,15 @@ impl ResponsesStreamParser {
             );
         }
         self.next_sequence_number = self.next_sequence_number.saturating_add(1);
+        // 心跳不依赖 response 身份，可早于 response.created。
         if !self.started
             && !matches!(
                 event,
-                "response.queued" | "response.created" | "response.metadata" | "error"
+                "response.queued"
+                    | "response.created"
+                    | "response.metadata"
+                    | "keepalive"
+                    | "error"
             )
         {
             anyhow::bail!("Open Responses SSE emitted '{event}' before response.created");
@@ -1060,7 +1068,10 @@ impl ResponsesStreamParser {
                 self.started = true;
                 deltas.push(AiStreamDelta::MessageStart { id, model });
             }
-            "response.in_progress" | "response.metadata" => {}
+            "response.in_progress"
+            | "response.metadata"
+            | "keepalive"
+            | "response.compaction.compacting" => {}
             "response.output_text.delta" => {
                 let (output_index, content_index) =
                     self.require_open_content_part_type(payload, "output_text", event)?;
