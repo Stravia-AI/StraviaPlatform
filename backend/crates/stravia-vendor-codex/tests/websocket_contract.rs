@@ -5,11 +5,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use base64::Engine;
 use parking_lot::Mutex;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use stravia_runtime_contract::protocol::ir::{
-    AiItem, AiRequest, AiStreamDelta, CacheRetention, Continuation, MessageContent, Role,
-    ServiceTier,
+    AiItem, AiRequest, AiStreamDelta, CacheRetention, Continuation, MessageContent,
+    ReasoningSummary, Role, ServiceTier,
 };
 use stravia_runtime_contract::{CancellationToken, Deadline};
 use stravia_vendor_runtime::host::{
@@ -21,7 +23,10 @@ use stravia_vendor_runtime::{
     OperationScope, RuntimeError, RuntimeEvent, VendorRuntime, WebSocketMessage,
 };
 use stravia_vendor_sdk::net::{self, ConnectRequest, Field, Options, Request};
-use stravia_vendor_sdk::{ErrorKind, OperationInput, OperationOutput, ProviderSnapshot};
+use stravia_vendor_sdk::{
+    AuthRequest, AuthResponse, AuthStep, DiscoverRequest, ErrorKind, OperationInput,
+    OperationOutput, ProviderSnapshot,
+};
 
 /// 只从全量供应商 manifest 定位组件，避免误用遗留的单独构建产物。
 fn codex_artifact() -> std::path::PathBuf {
@@ -368,10 +373,10 @@ async fn http_compaction_uses_the_trigger_stream_and_preserves_error() {
     http_case("compact-truncated").await;
 }
 
-struct ResetResponse(Mutex<Option<Vec<u8>>>);
+struct MockHttpResponse(Mutex<Option<Vec<u8>>>);
 
 #[async_trait]
-impl HostHttpResponse for ResetResponse {
+impl HostHttpResponse for MockHttpResponse {
     async fn status(&self) -> Result<u16, HostFailure> {
         Ok(200)
     }
@@ -416,7 +421,7 @@ impl HostServices for ResetServices {
         self.requests
             .lock()
             .push((request.method, request.url, request.body));
-        Ok(Arc::new(ResetResponse(Mutex::new(Some(
+        Ok(Arc::new(MockHttpResponse(Mutex::new(Some(
             serde_json::to_vec(&body).unwrap(),
         )))))
     }
@@ -646,7 +651,7 @@ async fn http_case(case: &'static str) {
             header("x-codex-turn-metadata"),
             body["client_metadata"]["x-codex-turn-metadata"].as_str()
         );
-        assert_eq!(header("version"), Some("0.172.0"));
+        assert_eq!(header("version"), Some("0.177.3"));
         assert_eq!(header("originator"), Some("codex-tui"));
         assert_eq!(
             header("x-codex-beta-features"),
@@ -968,6 +973,9 @@ struct Recording {
     sent: Mutex<Vec<serde_json::Value>>,
     closed: Mutex<Vec<Option<String>>>,
     private_state: Mutex<Option<Vec<u8>>>,
+    oauth_challenge: Mutex<Option<String>>,
+    http_replay: Mutex<Option<Value>>,
+    handshake_expectation: Option<(&'static str, bool)>,
     state: TestState,
     handshake_headers: Mutex<Vec<Field>>,
     /// Ordered "started" / "failed" / "completed" lifecycle events.
@@ -991,6 +999,18 @@ enum Connect {
 struct MockServices {
     connects: Mutex<std::collections::VecDeque<Connect>>,
     recorded: Arc<Recording>,
+}
+
+const ASTRA: &str = "gpt-6.3-astra";
+const MOCK_ACCOUNT: &str = "contract-test-account";
+const MOCK_REDIRECT: &str = "http://localhost:1455/auth/callback";
+
+fn mock_access_token() -> String {
+    let claims = serde_json::json!({
+        "https://api.openai.com/auth": {"chatgpt_account_id": MOCK_ACCOUNT}
+    });
+    let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string());
+    format!("e30.{claims}.synthetic")
 }
 
 struct MockSocket {
@@ -1042,10 +1062,74 @@ impl HostServices for MockServices {
     }
     fn http_start(
         &self,
-        _request: Request,
+        request: Request,
         _options: Options,
     ) -> Result<Arc<dyn HostHttpResponse>, HostFailure> {
-        Err(HostFailure::new(ErrorKind::Trapped, "unexpected HTTP path"))
+        let body = match (request.method.as_str(), request.url.as_str()) {
+            ("POST", "https://auth.openai.com/oauth/token") => {
+                let challenge = self
+                    .recorded
+                    .oauth_challenge
+                    .lock()
+                    .take()
+                    .expect("mock login");
+                let form: BTreeMap<_, _> = url::form_urlencoded::parse(&request.body).collect();
+                assert_eq!(form["grant_type"], "authorization_code");
+                assert_eq!(form["redirect_uri"], MOCK_REDIRECT);
+                assert_eq!(form["code"], "contract-test-code");
+                let supplied = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .encode(Sha256::digest(form["code_verifier"].as_bytes()));
+                assert_eq!(supplied, challenge);
+                serde_json::json!({"access_token":mock_access_token(), "expires_in":3600})
+            }
+            ("GET", "https://chatgpt.com/backend-api/codex/models?client_version=0.177.3") => {
+                assert_eq!(request.headers.get("version"), Some(&b"0.177.3"[..]));
+                assert_eq!(
+                    request.headers.get("chatgpt-account-id"),
+                    Some(MOCK_ACCOUNT.as_bytes())
+                );
+                assert_eq!(
+                    request.headers.get("authorization"),
+                    Some(format!("Bearer {}", mock_access_token()).as_bytes())
+                );
+                serde_json::json!({"models":[{
+                    "slug":ASTRA, "visibility":"list", "context_window":272000,
+                    "minimal_client_version":"0.177.0", "use_responses_lite":true,
+                    "prefer_websockets":true, "default_reasoning_level":"low",
+                    "supports_reasoning_summary_parameter":true,
+                    "support_verbosity":true, "default_verbosity":"low"
+                }]})
+            }
+            ("POST", "https://chatgpt.com/backend-api/codex/responses") => {
+                let body: Value = serde_json::from_slice(&request.body).unwrap();
+                assert_eq!(body["model"], ASTRA);
+                assert_eq!(
+                    request
+                        .headers
+                        .get("x-openai-internal-codex-responses-lite"),
+                    Some(&b"true"[..])
+                );
+                let frames = astra_frames("resp_lite_replay");
+                let sse = frames
+                    .iter()
+                    .map(|frame| {
+                        let event: Value = serde_json::from_str(frame).unwrap();
+                        format!(
+                            "event: {}\ndata: {frame}\n\n",
+                            event["type"].as_str().unwrap()
+                        )
+                    })
+                    .collect::<String>();
+                assert!(self.recorded.http_replay.lock().replace(body).is_none());
+                return Ok(Arc::new(MockHttpResponse(Mutex::new(Some(
+                    sse.into_bytes(),
+                )))));
+            }
+            _ => return Err(HostFailure::new(ErrorKind::Trapped, "unexpected HTTP path")),
+        };
+        Ok(Arc::new(MockHttpResponse(Mutex::new(Some(
+            body.to_string().into_bytes(),
+        )))))
     }
 
     async fn ws_connect(
@@ -1053,6 +1137,26 @@ impl HostServices for MockServices {
         request: ConnectRequest,
         options: Options,
     ) -> Result<Arc<dyn HostWebSocket>, HostFailure> {
+        if let Some((url, official)) = self.recorded.handshake_expectation {
+            assert_eq!(request.url, url);
+            let position = |name| {
+                request
+                    .headers
+                    .iter()
+                    .position(|header| header.name == name)
+            };
+            let installation = position("x-codex-installation-id");
+            let beta = position("openai-beta").unwrap();
+            let originator = position("originator").unwrap();
+            let routing = position("x-codex-routing-hint").unwrap();
+            if official {
+                assert_eq!(installation, Some(originator + 1));
+                assert_eq!(beta, routing + 1);
+            } else {
+                assert!(installation.is_none());
+                assert_eq!(beta, originator + 1);
+            }
+        }
         let get = |key: &str| {
             options
                 .iter()
@@ -1328,6 +1432,27 @@ fn request() -> AiRequest {
     )
 }
 
+fn astra_frames(response_id: &str) -> Vec<String> {
+    codex_frames(0, response_id)
+        .into_iter()
+        .map(|frame| {
+            let mut event: Value = serde_json::from_str(&frame).unwrap();
+            let kind = event["type"].as_str().unwrap();
+            if kind.ends_with(".delta") {
+                event.as_object_mut().unwrap().remove("sequence_number");
+            } else if kind == "response.output_item.added" && event["item"]["type"] == "reasoning" {
+                event["item"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("encrypted_content");
+            } else if let Some(response) = event.get_mut("response") {
+                response["model"] = ASTRA.into();
+            }
+            event.to_string()
+        })
+        .collect()
+}
+
 async fn load_codex() -> (VendorRuntime, LoadedPlugin) {
     let path = codex_artifact();
     let bytes = std::fs::read(&path).unwrap_or_else(|error| {
@@ -1386,6 +1511,23 @@ async fn execute_scripted(
     connects: impl IntoIterator<Item = Connect>,
     recorded: &Arc<Recording>,
 ) -> Result<OperationOutput, RuntimeError> {
+    execute_mock_operation(
+        runtime,
+        plugin,
+        OperationInput::Infer { provider, request },
+        connects,
+        recorded,
+    )
+    .await
+}
+
+async fn execute_mock_operation(
+    runtime: &VendorRuntime,
+    plugin: &LoadedPlugin,
+    input: OperationInput,
+    connects: impl IntoIterator<Item = Connect>,
+    recorded: &Arc<Recording>,
+) -> Result<OperationOutput, RuntimeError> {
     let services = Arc::new(MockServices {
         connects: Mutex::new(connects.into_iter().collect()),
         recorded: Arc::clone(recorded),
@@ -1396,7 +1538,7 @@ async fn execute_scripted(
         Deadline::from_now(Duration::from_secs(300)),
         0,
     );
-    let (operation, input) = OperationInput::Infer { provider, request }
+    let (operation, input) = input
         .encode_for_host()
         .map_err(|_| RuntimeError::InvalidOutput)?;
     runtime
@@ -1842,72 +1984,150 @@ async fn websocket_metadata_observer_failure_does_not_complete_or_reuse() {
     assert!(recorded.closed.lock().is_empty());
 }
 
-/// Official 0.172.0 WS capture: Lite frames carry the HTTP-only Lite header
+/// Lite frames carry the HTTP-only Lite header
 /// and the dispatch time as reserved client_metadata keys; a continuation
 /// frame sends only the appended items, never the prompt prefix again.
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires task build:vendors:all"]
-async fn lite_websocket_frames_follow_the_official_capture() {
+async fn mock_oauth_discovery_and_multi_turn_lite_requests_follow_the_official_capture() {
     let (runtime, plugin) = load_codex().await;
     let recorded = Arc::new(Recording::default());
     let mut provider = codex_provider();
+    provider.credentials.clear();
+    let auth = async |provider: &ProviderSnapshot, step| {
+        execute_mock_operation(
+            &runtime,
+            &plugin,
+            OperationInput::Auth {
+                provider: provider.clone(),
+                request: AuthRequest { step },
+            },
+            [],
+            &recorded,
+        )
+        .await
+    };
+    let OperationOutput::Auth(AuthResponse::Authorization { url, .. }) = auth(
+        &provider,
+        AuthStep::Start {
+            redirect_uri: MOCK_REDIRECT.into(),
+            state: "contract-test-state".into(),
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!("expected authorization redirect")
+    };
+    let url = url::Url::parse(&url).unwrap();
+    assert_eq!(url.host_str(), Some("auth.openai.com"));
+    let query: BTreeMap<_, _> = url.query_pairs().collect();
+    assert_eq!(query["code_challenge_method"], "S256");
+    let mut callback = url::Url::parse(&query["redirect_uri"]).unwrap();
+    callback
+        .query_pairs_mut()
+        .append_pair("state", &query["state"])
+        .append_pair("code", "contract-test-code");
+    *recorded.oauth_challenge.lock() = Some(query["code_challenge"].to_string());
+    let OperationOutput::Auth(AuthResponse::Credentials { values, .. }) = auth(
+        &provider,
+        AuthStep::Exchange {
+            callback_url: callback.into(),
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!("expected exchanged OAuth credentials")
+    };
+    provider.base_url = values["resource_url"].as_str().unwrap().into();
+    provider.credentials = values;
+
+    let OperationOutput::Discover(catalog) = execute_mock_operation(
+        &runtime,
+        &plugin,
+        OperationInput::Discover {
+            provider: provider.clone(),
+            request: DiscoverRequest::default(),
+        },
+        [],
+        &recorded,
+    )
+    .await
+    .unwrap() else {
+        panic!("expected model directory")
+    };
+    let model = catalog
+        .models
+        .into_iter()
+        .find(|model| model.id == ASTRA)
+        .expect("Astra is listed");
+    assert_eq!(model.metadata["context_window"], 272000);
+    provider.model = Some(model.id);
     provider
         .operation_metadata
         .insert("transport_affinity".into(), "lite-window".into());
     provider.model_metadata = Some(stravia_vendor_sdk::ModelMetadata {
-        extensions: BTreeMap::from([
-            ("use_responses_lite".into(), serde_json::json!(true)),
-            ("support_verbosity".into(), serde_json::json!(true)),
-            ("default_verbosity".into(), serde_json::json!("low")),
-        ]),
+        extensions: model.metadata,
         ..Default::default()
     });
-    for previous_id in [None, Some("resp_lite_first")] {
+    let mut history = Vec::new();
+    let mut previous_id = None;
+    let mut full_history_gaps = Vec::new();
+    for (boundary, new_input, response_id) in [
+        ("lite-first", "first question", "resp_lite_first"),
+        ("lite-next", "follow-up question", "resp_lite_next"),
+    ] {
+        full_history_gaps.push((boundary, history.len()));
         let mut turn_provider = provider.clone();
-        set_history_boundaries(
-            &mut turn_provider,
-            if previous_id.is_none() {
-                "lite-first"
-            } else {
-                "lite-next"
-            },
-            &[(
-                if previous_id.is_none() {
-                    "lite-first"
-                } else {
-                    "lite-next"
-                },
-                0,
-            )],
-        );
+        set_history_boundaries(&mut turn_provider, boundary, &[(boundary, 0)]);
         turn_provider.operation_metadata.insert(
             "logical_turn_id".into(),
             uuid::Uuid::now_v7().to_string().into(),
         );
-        let mut turn_request = request();
+        let user = user_item(new_input);
+        let mut turn_request = AiRequest::new(ASTRA, vec![user.clone()]);
+        history.push(user);
         turn_request.instructions = Some("base instructions".into());
-        turn_request.parameters.continuation =
-            previous_id.map(|id| Continuation::PreviousResponse(id.into()));
-        execute_once(
+        turn_request.reasoning.summary = Some(ReasoningSummary::Auto);
+        turn_request.parameters.continuation = previous_id.map(Continuation::PreviousResponse);
+        let OperationOutput::Infer(reply) = execute_once(
             &runtime,
             &plugin,
             turn_provider,
             turn_request,
-            codex_frames(
-                0,
-                if previous_id.is_none() {
-                    "resp_lite_first"
-                } else {
-                    "resp_lite"
-                },
-            ),
+            astra_frames(response_id),
             &recorded,
         )
         .await
-        .expect("Codex Lite WebSocket inference");
+        .expect("Codex Lite WebSocket inference") else {
+            panic!("expected canonical inference output")
+        };
+        assert_eq!(reply.id, response_id);
+        previous_id = Some(reply.id);
+        history.extend(reply.items);
     }
+
+    // The host can replay the full canonical history over HTTP after a WS miss.
+    // Prior native instructions must be restored once at their recorded gap.
+    provider
+        .operation_metadata
+        .insert("transport_preference".into(), "http-only".into());
+    provider.operation_metadata.insert(
+        "logical_turn_id".into(),
+        uuid::Uuid::now_v7().to_string().into(),
+    );
+    full_history_gaps.push(("lite-http", history.len()));
+    set_history_boundaries(&mut provider, "lite-http", &full_history_gaps);
+    history.push(user_item("http follow-up"));
+    let mut replay = AiRequest::new(ASTRA, history);
+    replay.instructions = Some("base instructions".into());
+    replay.reasoning.summary = Some(ReasoningSummary::Auto);
+    execute_scripted(&runtime, &plugin, provider, replay, [], &recorded)
+        .await
+        .expect("Codex Lite HTTP history replay");
+
     let connections = recorded.connections.lock();
     let sent = recorded.sent.lock();
+    let sequential = serde_json::json!({"reasoning_summary_delivery":"sequential_cutoff"});
     assert_eq!(
         connections[0].headers["x-codex-turn-metadata"],
         connections[1].headers["x-codex-turn-metadata"]
@@ -1917,18 +2137,28 @@ async fn lite_websocket_frames_follow_the_official_capture() {
         sent[1]["client_metadata"]["x-codex-turn-metadata"]
     );
     for (connection, frame) in connections.iter().zip(sent.iter()) {
-        for absent in [
-            "x-openai-internal-codex-responses-lite",
-            "x-codex-installation-id",
-        ] {
-            assert!(!connection.headers.contains_key(absent), "{absent}");
-        }
+        assert!(
+            !connection
+                .headers
+                .contains_key("x-openai-internal-codex-responses-lite")
+        );
         assert_eq!(
             connection.headers["x-codex-beta-features"],
             "remote_compaction_v2"
         );
         assert_eq!(connection.headers["originator"], "codex-tui");
+        assert_eq!(connection.headers["chatgpt-account-id"], MOCK_ACCOUNT);
+        assert_eq!(
+            connection.headers["authorization"],
+            format!("Bearer {}", mock_access_token())
+        );
+        assert_eq!(frame["model"], ASTRA);
         let metadata = &frame["client_metadata"];
+        assert_eq!(
+            connection.headers["x-codex-installation-id"],
+            metadata["x-codex-installation-id"].as_str().unwrap()
+        );
+        assert!(metadata.get("mcp_attribution").is_none());
         assert_eq!(
             metadata["ws_request_header_x_openai_internal_codex_responses_lite"],
             "true"
@@ -1944,6 +2174,8 @@ async fn lite_websocket_frames_follow_the_official_capture() {
         assert!(frame.get("tools").is_none());
         assert_eq!(frame["parallel_tool_calls"], false);
         assert_eq!(frame["reasoning"]["context"], "all_turns");
+        assert_eq!(frame["reasoning"]["summary"], "auto");
+        assert_eq!(frame["stream_options"], sequential);
         assert_eq!(frame["text"]["verbosity"], "low");
         assert!(frame.get("access_programs").is_none());
     }
@@ -1952,7 +2184,13 @@ async fn lite_websocket_frames_follow_the_official_capture() {
             .as_array()
             .unwrap()
             .iter()
-            .map(|item| item["role"].as_str().unwrap().to_owned())
+            .map(|item| {
+                item["role"]
+                    .as_str()
+                    .or_else(|| item["type"].as_str())
+                    .unwrap()
+                    .to_owned()
+            })
             .collect::<Vec<_>>()
     };
     assert_eq!(roles(&sent[0]), ["developer", "user"]);
@@ -1962,6 +2200,82 @@ async fn lite_websocket_frames_follow_the_official_capture() {
     );
     assert_eq!(sent[1]["previous_response_id"], "resp_lite_first");
     assert_eq!(roles(&sent[1]), ["user"]);
+    assert_eq!(sent[0]["input"][1]["content"][0]["text"], "first question");
+    assert_eq!(
+        sent[1]["input"][0]["content"][0]["text"],
+        "follow-up question"
+    );
+    let replay = recorded
+        .http_replay
+        .lock()
+        .take()
+        .expect("mock received HTTP fallback");
+    assert!(replay.get("previous_response_id").is_none());
+    assert_eq!(replay["stream_options"], sequential);
+    assert_eq!(
+        roles(&replay),
+        [
+            "developer",
+            "user",
+            "reasoning",
+            "assistant",
+            "user",
+            "reasoning",
+            "assistant",
+            "user"
+        ]
+    );
+    for (reasoning, message) in [(2, 3), (5, 6)] {
+        assert_eq!(replay["input"][reasoning]["encrypted_content"], "gAAAAA");
+        assert_eq!(
+            replay["input"][message]["content"][0]["text"],
+            "你好，我是 ChatGPT。"
+        );
+    }
+    assert_eq!(
+        replay["input"][0]["content"][0]["text"],
+        "base instructions"
+    );
+    assert_eq!(replay["input"][7]["content"][0]["text"], "http follow-up");
+    assert_eq!(replay["prompt_cache_key"], sent[0]["prompt_cache_key"]);
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires task build:vendors:all"]
+async fn websocket_installation_header_follows_actual_destination() {
+    let (runtime, plugin) = load_codex().await;
+    for (base_url, websocket_url, official) in [
+        (
+            "https://chatgpt.com/backend-api/codex",
+            "wss://example.invalid/responses",
+            false,
+        ),
+        (
+            "https://example.invalid",
+            "wss://chatgpt.com/backend-api/codex/responses",
+            true,
+        ),
+    ] {
+        let mut provider = codex_provider();
+        provider.base_url = base_url.into();
+        provider
+            .options
+            .insert("websocket_url".into(), websocket_url.into());
+        let recorded = Arc::new(Recording {
+            handshake_expectation: Some((websocket_url, official)),
+            ..Default::default()
+        });
+        execute_once(
+            &runtime,
+            &plugin,
+            provider,
+            request(),
+            codex_frames(0, "resp_1"),
+            &recorded,
+        )
+        .await
+        .expect("mock completed the handshake and inference");
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]

@@ -20,8 +20,7 @@ use super::{
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 // Retire reusable sessions before the upstream's one-hour connection limit.
 const WEBSOCKET_REUSE_MAX_AGE_MILLIS: u64 = 55 * 60 * 1000;
-/// Interactive official client identity (rust-v0.172.0
-/// login/src/auth/default_client.rs `get_codex_user_agent`). A Wasm guest
+/// Interactive official client identity (`get_codex_user_agent`). A Wasm guest
 /// cannot observe the host OS or terminal, so the platform segment uses the
 /// official fallbacks for an unidentified Linux release (`os_info` Unknown
 /// version) and an undetected terminal ("unknown").
@@ -30,6 +29,8 @@ const USER_AGENT_PLATFORM: &str = "(Linux Unknown; x86_64) unknown";
 /// core/src/session/mod.rs `build_model_client_beta_features_header` always
 /// advertises remote compaction; the guest enables no experimental features.
 const BETA_FEATURES: &str = "remote_compaction_v2";
+const INSTALLATION_ID_HEADER: &str = "x-codex-installation-id";
+const STREAM_EXCLUSIONS: &str = "delta.sequence_number,reasoning.added.encrypted_content";
 const TURN_METADATA_KEY: &str = "x-codex-turn-metadata";
 /// core/src/client.rs: Responses Lite is a header on HTTP and a reserved
 /// client_metadata key on WebSocket frames.
@@ -57,6 +58,7 @@ pub(super) struct NativeSession {
     forked_from_thread_id: Option<String>,
     turn_started_at_unix_ms: i64,
     model: ModelProfile,
+    official_destination: bool,
     pub(super) history_boundaries: Option<super::lite_history::BoundaryOffsets>,
     /// 调用方显式请求了 `reasoning.summary: "auto"`。共享 Responses 编码器在调用方未指定时
     /// 也会补上 `auto`，两者在 body 里无法区分，因此由请求层声明；官方客户端同样只在
@@ -68,6 +70,7 @@ pub(super) struct NativeSession {
 /// discovery stores as model metadata extensions.
 struct ModelProfile {
     responses_lite: bool,
+    supports_reasoning_summary: Option<bool>,
     support_verbosity: Option<bool>,
     default_verbosity: Option<String>,
     default_reasoning_level: Option<String>,
@@ -99,6 +102,11 @@ impl ModelProfile {
             responses_lite: operation.is_inference()
                 && model_metadata(provider, "use_responses_lite").and_then(Value::as_bool)
                     == Some(true),
+            supports_reasoning_summary: model_metadata(
+                provider,
+                "supports_reasoning_summary_parameter",
+            )
+            .and_then(Value::as_bool),
             support_verbosity: model_metadata(provider, "support_verbosity")
                 .and_then(Value::as_bool),
             default_verbosity: model_text(provider, "default_verbosity"),
@@ -212,12 +220,13 @@ impl NativeSession {
             turn_started_at_unix_ms: chrono::Utc::now().timestamp_millis(),
             model: ModelProfile::new(provider, operation),
             history_boundaries: None,
+            official_destination: official_responses_destination(provider, operation),
             summary_auto_requested: false,
             thread_id,
         }
     }
 
-    /// Projects a Responses body onto the official rust-v0.172.0
+    /// Projects a Responses body onto the official
     /// `ResponsesApiRequest` / `ResponseCreateWsRequest` (core/src/client.rs
     /// `build_responses_request`) and attaches this session's identity.
     pub(super) fn project_body(
@@ -234,9 +243,7 @@ impl NativeSession {
             .expect("projected Codex body is an object");
         // 官方客户端的摘要默认值随模型目录为 none，只有用户配置才会发出；未显式请求的
         // `auto` 是共享编码器或固定请求体补的默认值，不能带到上游。
-        if !self.summary_auto_requested {
-            drop_default_summary(object);
-        }
+        self.project_reasoning_summary(object);
         // The official request input is always an item list.
         if let Some(Value::String(text)) = object.get_mut("input") {
             let text = std::mem::take(text);
@@ -344,6 +351,30 @@ impl NativeSession {
         }
     }
 
+    fn project_reasoning_summary(&self, object: &mut serde_json::Map<String, Value>) {
+        let Some(reasoning) = object.get_mut("reasoning").and_then(Value::as_object_mut) else {
+            return;
+        };
+        if self.model.supports_reasoning_summary == Some(false)
+            || (!self.summary_auto_requested
+                && reasoning.get("summary").and_then(Value::as_str) == Some("auto"))
+        {
+            reasoning.remove("summary");
+        }
+        if reasoning.is_empty() {
+            object.remove("reasoning");
+        } else if self.operation.is_inference()
+            && self.official_destination
+            && reasoning.contains_key("summary")
+        {
+            // 与官方 concurrent_reasoning_summaries 的稳定默认值一致；不透传调用方 stream_options。
+            object.insert(
+                "stream_options".into(),
+                json!({"reasoning_summary_delivery":"sequential_cutoff"}),
+            );
+        }
+    }
+
     /// Responses Lite records incremental tool and base-instruction items in
     /// history; `stabilize_lite_history` retains their first-record identities.
     /// Other models use request-time UUIDv5 items without turn or time stamps.
@@ -415,7 +446,7 @@ impl NativeSession {
         let mut metadata = serde_json::Map::new();
         if let Some(installation_id) = &self.installation_id {
             metadata.insert(
-                "x-codex-installation-id".into(),
+                INSTALLATION_ID_HEADER.into(),
                 installation_id.clone().into(),
             );
         }
@@ -433,8 +464,6 @@ impl NativeSession {
             metadata.insert("root_turn_id".into(), root_turn_id.into());
         }
         metadata.insert(TURN_METADATA_KEY.into(), turn_metadata.into());
-        // No MCP tool runs inside the guest, so attribution is always empty.
-        metadata.insert("mcp_attribution".into(), r#"{"status":"none"}"#.into());
         metadata.insert("guardian_credits_requested".into(), "true".into());
         body["client_metadata"] = Value::Object(metadata);
         Ok(())
@@ -681,7 +710,7 @@ fn responses_lite_tools(tools: Vec<Value>) -> Vec<Value> {
     declarations
 }
 
-/// rust-v0.172.0 login/src/auth/default_client.rs `get_codex_user_agent`.
+/// login/src/auth/default_client.rs `get_codex_user_agent`.
 pub(super) fn user_agent() -> String {
     format!("{ORIGINATOR}/{CLIENT_VERSION} {USER_AGENT_PLATFORM} ({ORIGINATOR}; {CLIENT_VERSION})")
 }
@@ -802,7 +831,7 @@ pub(super) fn encode_tools(
     tools
 }
 
-// Closed wire contract in declaration order: rust-v0.172.0
+// Closed wire contract in declaration order:
 // codex-api/src/common.rs `ResponseCreateWsRequest` after its `type` tag;
 // `ResponsesApiRequest` is the same sequence without the WS-only fields. The
 // official client keeps routing fields ahead of the potentially multi-megabyte
@@ -869,17 +898,6 @@ impl Serialize for WireBody<'_> {
             }
         }
         map.end()
-    }
-}
-
-fn drop_default_summary(object: &mut serde_json::Map<String, Value>) {
-    if let Some(reasoning) = object.get_mut("reasoning").and_then(Value::as_object_mut)
-        && reasoning.get("summary").and_then(Value::as_str) == Some("auto")
-    {
-        reasoning.remove("summary");
-        if reasoning.is_empty() {
-            object.remove("reasoning");
-        }
     }
 }
 
@@ -996,7 +1014,7 @@ fn retain_control_fields(value: Option<&mut Value>, fields: &[&str]) {
     }
 }
 
-/// Header order follows the official 0.172.0 HTTP capture: core/src/client.rs
+/// Header order follows the official 0.177.3 HTTP capture: core/src/client.rs
 /// request headers, transport headers, then codex-api auth and identity.
 pub(super) fn append_runtime_headers(
     provider: &ProviderSnapshot,
@@ -1011,6 +1029,12 @@ pub(super) fn append_runtime_headers(
         name.eq_ignore_ascii_case("accept") || name.eq_ignore_ascii_case("content-type")
     });
     headers.push(("version".into(), CLIENT_VERSION.into()));
+    headers.push((
+        "x-codex-exclude-stream-fields".into(),
+        STREAM_EXCLUSIONS.into(),
+    ));
+    // 保留响应 tools：共享 Open Responses 解码器需要这个字段来验证并保留工具声明。
+    headers.push(("x-codex-exclude".into(), "usage.attribution".into()));
     headers.push(("x-codex-beta-features".into(), BETA_FEATURES.into()));
     headers.push(("x-codex-window-id".into(), session.window_id.clone()));
     let turn_metadata = body
@@ -1022,6 +1046,11 @@ pub(super) fn append_runtime_headers(
         headers.push((RESPONSES_LITE_HEADER.into(), "true".into()));
     }
     headers.push(("x-codex-routing-hint".into(), routing_hint(body)?));
+    if let Some(installation_id) = &session.installation_id
+        && session.official_destination
+    {
+        headers.push((INSTALLATION_ID_HEADER.into(), installation_id.clone()));
+    }
     // The official client binds the request ID to the thread on both HTTP
     // (codex-api/endpoint/responses.rs) and WS (core/client.rs).
     headers.push(("x-client-request-id".into(), session.thread_id.clone()));
@@ -1225,7 +1254,7 @@ pub(super) fn start_responses_http(
     mut request: stravia_vendor_sdk::net::Request,
 ) -> Result<stravia_vendor_sdk::HttpResponse, stravia_vendor_sdk::PluginError> {
     let mut options = http_options()?;
-    let compressed = official_endpoint(&provider.base_url);
+    let compressed = official_endpoint(&provider.base_url, "https");
     let sticky = load_sticky_turn_state(provider)?;
     let mut headers = stravia_vendor_sdk::net::Fields::new();
     for field in std::mem::take(&mut request.headers).into_vec() {
@@ -1254,12 +1283,22 @@ pub(super) fn start_responses_http(
     Ok(response)
 }
 
-fn official_endpoint(base_url: &str) -> bool {
+fn official_endpoint(base_url: &str, scheme: &str) -> bool {
     url::Url::parse(base_url).is_ok_and(|url| {
-        url.scheme() == "https"
+        url.scheme() == scheme
             && url.host_str() == Some("chatgpt.com")
             && url.port_or_known_default() == Some(443)
+            && url.fragment().is_none()
     })
+}
+
+fn official_responses_destination(provider: &ProviderSnapshot, operation: BodyOperation) -> bool {
+    if operation == BodyOperation::WebSocket
+        && let Some(url) = configured_websocket_url(provider)
+    {
+        return official_endpoint(url, "wss");
+    }
+    official_endpoint(&provider.base_url, "https")
 }
 
 fn routing_hint(body: &Value) -> Result<String, stravia_vendor_sdk::PluginError> {
@@ -1284,7 +1323,7 @@ fn routing_hint(body: &Value) -> Result<String, stravia_vendor_sdk::PluginError>
 }
 
 pub(super) fn websocket_available(provider: &ProviderSnapshot) -> bool {
-    configured_websocket_url(provider).is_some() || official_endpoint(&provider.base_url)
+    configured_websocket_url(provider).is_some() || official_endpoint(&provider.base_url, "https")
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -1508,6 +1547,15 @@ pub(super) fn infer_websocket(
         "sec-websocket-extensions".into(),
         "permessage-deflate; client_max_window_bits".into(),
     ));
+    // 官方 origin 附带安装身份时，openai-beta 排在路由头之后。
+    let (identity_end, routing_end) = if headers
+        .iter()
+        .any(|(name, _)| name == INSTALLATION_ID_HEADER)
+    {
+        (INSTALLATION_ID_HEADER, "openai-beta")
+    } else {
+        ("openai-beta", INSTALLATION_ID_HEADER)
+    };
     let order = [
         "host",
         "connection",
@@ -1518,8 +1566,10 @@ pub(super) fn infer_websocket(
         "authorization",
         "user-agent",
         "originator",
-        "openai-beta",
+        identity_end,
         "version",
+        "x-codex-exclude-stream-fields",
+        "x-codex-exclude",
         "x-codex-beta-features",
         "x-client-request-id",
         "session-id",
@@ -1528,6 +1578,7 @@ pub(super) fn infer_websocket(
         "x-codex-turn-metadata",
         "x-codex-routing-hint",
         "x-codex-parent-thread-id",
+        routing_end,
         "sec-websocket-extensions",
     ];
     headers.sort_unstable_by_key(|(name, _)| {
@@ -1540,7 +1591,7 @@ pub(super) fn infer_websocket(
     let url = if let Some(url) = configured_websocket_url(provider) {
         url.to_owned()
     } else {
-        if !official_endpoint(&provider.base_url) {
+        if !official_endpoint(&provider.base_url, "https") {
             return Err(invalid(
                 "custom Codex base URLs require an authorized websocket_url option",
             ));
@@ -2079,7 +2130,7 @@ mod tests {
         ] {
             let mut body = original.clone();
             prepare_operation_body(&mut body, operation).unwrap();
-            // 0.172.0 has no top-level instructions or caller-owned stream
+            // Codex has no top-level instructions or caller-owned stream
             // options; prompt_cache_options, access_programs, and request_country
             // are session-owned.
             for absent in [
@@ -2568,7 +2619,7 @@ mod tests {
         };
 
         let provider = provider();
-        let summary_sent = |summary: Option<ReasoningSummary>| {
+        let project_summary = |provider: &ProviderSnapshot, summary: Option<ReasoningSummary>| {
             let mut request = AiRequest::new(
                 "gpt-6-astra",
                 vec![AiItem {
@@ -2580,26 +2631,51 @@ mod tests {
                 }],
             );
             request.reasoning.summary = summary;
-            let mut session = NativeSession::new(&provider, BodyOperation::Http);
+            let mut session = NativeSession::new(provider, BodyOperation::Http);
             let attempt = crate::prepare_attempt(
                 &OPEN_RESPONSES_2026_04_24.to_string(),
                 request,
                 &mut session,
-                &provider,
+                provider,
             )
             .unwrap();
-            attempt.body["reasoning"].get("summary").cloned()
+            (
+                attempt.body["reasoning"].get("summary").cloned(),
+                attempt.body.get("stream_options").cloned(),
+            )
         };
         // 共享编码器在未指定时补 auto，官方默认不发摘要。
-        assert_eq!(summary_sent(None), None);
-        assert_eq!(summary_sent(Some(ReasoningSummary::None)), None);
+        assert_eq!(project_summary(&provider, None), (None, None));
         assert_eq!(
-            summary_sent(Some(ReasoningSummary::Auto)),
-            Some(json!("auto"))
+            project_summary(&provider, Some(ReasoningSummary::None)),
+            (None, None)
+        );
+        let sequential = json!({"reasoning_summary_delivery":"sequential_cutoff"});
+        assert_eq!(
+            project_summary(&provider, Some(ReasoningSummary::Auto)),
+            (Some(json!("auto")), Some(sequential.clone()))
         );
         assert_eq!(
-            summary_sent(Some(ReasoningSummary::Detailed)),
-            Some(json!("detailed"))
+            project_summary(&provider, Some(ReasoningSummary::Detailed)),
+            (Some(json!("detailed")), Some(sequential))
+        );
+        let mut no_summary = provider.clone();
+        no_summary.model_metadata = Some(stravia_vendor_sdk::ModelMetadata {
+            extensions: BTreeMap::from([(
+                "supports_reasoning_summary_parameter".into(),
+                json!(false),
+            )]),
+            ..Default::default()
+        });
+        assert_eq!(
+            project_summary(&no_summary, Some(ReasoningSummary::Detailed)),
+            (None, None)
+        );
+        let mut custom = provider;
+        custom.base_url = "https://example.invalid/backend-api/codex".into();
+        assert_eq!(
+            project_summary(&custom, Some(ReasoningSummary::Auto)),
+            (Some(json!("auto")), None)
         );
     }
 
@@ -2730,7 +2806,7 @@ mod tests {
         assert_eq!(turn["model"], "gpt-6-astra");
         assert_eq!(turn["reasoning_effort"], "low");
         assert_eq!(metadata["root_turn_id"], turn["turn_id"]);
-        assert_eq!(metadata["mcp_attribution"], r#"{"status":"none"}"#);
+        assert!(metadata.get("mcp_attribution").is_none());
         assert_eq!(metadata["guardian_credits_requested"], "true");
     }
 
@@ -2792,7 +2868,7 @@ mod tests {
             ("content-type".into(), "application/json".into()),
         ];
         append_runtime_headers(&provider, &body, &session, &mut headers).unwrap();
-        // Official 0.172.0 HTTP capture order (before http_fields appends accept-encoding/cookie).
+        // Official 0.177.3 HTTP capture order (before http_fields appends accept-encoding/cookie).
         assert_eq!(
             headers
                 .iter()
@@ -2800,6 +2876,8 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 "version",
+                "x-codex-exclude-stream-fields",
+                "x-codex-exclude",
                 "x-codex-beta-features",
                 "x-codex-window-id",
                 "x-codex-turn-metadata",
@@ -2848,11 +2926,11 @@ mod tests {
             format!("{}:0", headers["thread-id"])
         );
         assert_eq!(headers["x-codex-beta-features"], "remote_compaction_v2");
-        assert_eq!(headers["version"], "0.172.0");
+        assert_eq!(headers["version"], "0.177.3");
         assert_eq!(headers["originator"], "codex-tui");
         assert_eq!(
             headers["user-agent"],
-            "codex-tui/0.172.0 (Linux Unknown; x86_64) unknown (codex-tui; 0.172.0)"
+            "codex-tui/0.177.3 (Linux Unknown; x86_64) unknown (codex-tui; 0.177.3)"
         );
         assert_eq!(headers["x-codex-routing-hint"], "model=gpt-6-astra");
         let turn = turn_metadata(&body["client_metadata"]);
