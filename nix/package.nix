@@ -165,6 +165,9 @@ let
 
   coreCrateDirs = [
     "backend/crates/stravia-core"
+    "backend/crates/stravia-admin"
+    "backend/crates/stravia-worker"
+    "backend/crates/stravia-observation"
     "backend/crates/stravia-protocol-contract"
     "backend/crates/stravia-runtime-contract"
     "backend/crates/stravia-worker-contract"
