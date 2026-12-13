@@ -6,14 +6,13 @@ use stravia_core::connect_client_apply::{
 };
 use stravia_core::db::models::{RouteConfig, RoutePurpose};
 use stravia_core::error::GatewayError;
-use stravia_core::media_generation::{
-    EligibleGenerationRoute, MediaGenerationKind, config::eligible_routes_in_scope,
-};
+use stravia_core::media_generation::config::eligible_image_routes_for_access;
 use stravia_core::proxy::security::{ClientCredential, ModelCatalogAccess, Security};
 
 struct OmpChoices {
     routes: Vec<RouteConfig>,
-    images: Vec<EligibleGenerationRoute>,
+    image_generation: &'static str,
+    image_model_count: usize,
     search: &'static str,
     media_understanding: bool,
 }
@@ -60,23 +59,19 @@ impl AdminService {
         Ok(routes)
     }
 
-    /// 以接入 Key 查询 omp 的对话、生图候选和项目搜索状态。只读，不执行推理或工具。
+    /// 以接入 Key 查询 omp 的对话、生图可用状态和项目搜索状态。只读，不执行推理或工具。
     /// 鉴权、存储或配置读取失败时返回错误，不能降级成空的候选列表。
     pub async fn omp_options(&self, api_key: String) -> Result<Value, GatewayError> {
         let choices = self.omp_choices(api_key, false).await?;
         let models = choices.routes.iter()
             .map(|route| json!({"modelId":route.model_id, "displayName":route.effective_display_name()}))
             .collect::<Vec<_>>();
-        let image_models = choices
-            .images
-            .iter()
-            .map(|route| {
-                json!({
-                    "modelId": route.id, "displayName": route.name.as_ref().unwrap_or(&route.id)
-                })
-            })
-            .collect::<Vec<_>>();
-        Ok(json!({"models":models, "imageModels":image_models, "webSearch":choices.search}))
+        Ok(json!({
+            "models": models,
+            "imageGeneration": choices.image_generation,
+            "imageModelCount": choices.image_model_count,
+            "webSearch": choices.search
+        }))
     }
 
     /// 预览与确认时重新校验 omp 选择，使用服务端真实投影判断静态配置归属。
@@ -111,10 +106,7 @@ impl AdminService {
             })?;
         if let Some(options) = &input.omp
             && ((options.web_search && choices.search != "available")
-                || options
-                    .image_model
-                    .as_ref()
-                    .is_some_and(|id| !choices.images.iter().any(|image| &image.id == id)))
+                || (options.image_generation && choices.image_generation != "available"))
         {
             return Err(invalid());
         }
@@ -157,23 +149,20 @@ impl AdminService {
         } else {
             "unbound"
         };
+        let (image_generation, image_model_count) =
+            match eligible_image_routes_for_access(&self.gw, access).await? {
+                None => ("disabled", 0),
+                Some(images) if images.is_empty() => ("no_models", 0),
+                Some(images) => ("available", images.len()),
+            };
         // 旧版把生图和对话路由写在一起；仅桌面迁移验证需复原该投影。
         let routes = self
             .project_routes(access, for_desktop, for_desktop)
             .await?;
-        let mut images =
-            eligible_routes_in_scope(&self.gw, MediaGenerationKind::Image, |id| access.allows(id))
-                .await?;
-        images.sort_by(|a, b| {
-            a.name
-                .as_ref()
-                .unwrap_or(&a.id)
-                .cmp(b.name.as_ref().unwrap_or(&b.id))
-                .then(a.id.cmp(&b.id))
-        });
         Ok(OmpChoices {
             routes,
-            images,
+            image_generation,
+            image_model_count,
             search: status,
             media_understanding: access.media_understanding(),
         })
@@ -335,10 +324,27 @@ mod tests {
             .expect("revoke");
         let empty = gateway
             .admin()
-            .omp_options(key.token)
+            .omp_options(key.token.clone())
             .await
             .expect("empty options");
         assert_eq!(empty["models"], serde_json::json!([]));
-        assert_eq!(empty["imageModels"], serde_json::json!([]));
+        assert_eq!(empty["imageGeneration"], serde_json::json!("disabled"));
+        assert_eq!(empty["imageModelCount"], serde_json::json!(0));
+
+        gateway
+            .admin()
+            .update_media_generation_config(stravia_core::media_generation::MediaGenerationConfig {
+                image: stravia_core::media_generation::ImageGenerationConfig { enabled: true },
+                speech: stravia_core::media_generation::SpeechGenerationConfig { enabled: false },
+            })
+            .await
+            .expect("enable image generation");
+        let no_models = gateway
+            .admin()
+            .omp_options(key.token)
+            .await
+            .expect("no_models options");
+        assert_eq!(no_models["imageGeneration"], serde_json::json!("no_models"));
+        assert_eq!(no_models["imageModelCount"], serde_json::json!(0));
     }
 }

@@ -6,108 +6,159 @@ import type { OmpOptions, OmpSettings } from '#lib/connect.js'
 import { idNameOption } from '#lib/search-combobox-option.js'
 import ConnectControlRow from '#lib/components/connect-control-row.svelte'
 import SearchCombobox from '#lib/components/search-combobox.svelte'
+import SettingRow from '#lib/components/setting-row.svelte'
+import SettingsSection from '#lib/components/settings/settings-section.svelte'
 import TechnicalValue from '#lib/components/technical-value.svelte'
-import { Button } from '#lib/components/ui/button/index.js'
-import * as Field from '#lib/components/ui/field/index.js'
 import { Switch } from '#lib/components/ui/switch/index.js'
 
 interface Props {
-  options: OmpOptions
-  settings: OmpSettings
+  options?: OmpOptions
+  settings?: OmpSettings
   projectId: string
   disabled: boolean
+  showUpgradeToggle?: boolean
+  upgradeOnly?: boolean
+  onUpgradeChange?: (upgradeOnly: boolean) => void
   onChange: (settings: OmpSettings) => void
   onNavigate: () => void
 }
 
-let { options, settings, projectId, disabled, onChange, onNavigate }: Props = $props()
+let {
+  options,
+  settings,
+  projectId,
+  disabled,
+  showUpgradeToggle = false,
+  upgradeOnly = false,
+  onUpgradeChange,
+  onChange,
+  onNavigate,
+}: Props = $props()
 
 function modelOption({ modelId, displayName }: OmpOptions['models'][number]) {
   return idNameOption({ id: modelId, name: displayName })
 }
 
-const chatModels = $derived(options.models.map(modelOption))
-const imageModels = $derived(options.imageModels.map(modelOption))
+const chatModels = $derived((options?.models ?? []).map(modelOption))
 </script>
 
-<ConnectControlRow label={m.connect_omp_compaction()} labelFor="omp-compaction" hint={m.connect_omp_compaction_hint()}>
-  <SearchCombobox
-    id="omp-compaction"
-    value={settings.compactionModel ?? ''}
-    options={chatModels}
-    placeholder={m.connect_omp_default()}
-    emptyText={m.common_no_matching_models()}
-    clearLabel={m.connect_omp_default()}
-    disabled={disabled || !chatModels.length}
-    onValueChange={(value: string) => onChange({ ...settings, compactionModel: value || undefined })} />
-  {#snippet below()}
-    {#if settings.compactionModel}
-      <TechnicalValue value={settings.compactionModel} />
-      <p class="text-pretty text-sm">{m.connect_omp_compaction_risk()}</p>
-    {:else if !chatModels.length}
-      <p class="text-sm text-muted-foreground">{m.connect_omp_no_chat()}</p>
-    {:else}
-      <p class="text-sm text-muted-foreground">{m.connect_omp_catalog({ count: chatModels.length })}</p>
-    {/if}
-  {/snippet}
-</ConnectControlRow>
-
-<div class="flex flex-col gap-2">
-  <div class="flex items-center justify-between gap-4">
-    <Field.FieldLabel for="omp-search" hint={m.connect_omp_search_hint()}>{m.connect_omp_search()}</Field.FieldLabel>
-    <Switch
-      id="omp-search"
-      disabled={disabled || options.webSearch !== 'available'}
-      checked={settings.webSearch}
-      onCheckedChange={(webSearch: boolean) => onChange({ ...settings, webSearch })} />
-  </div>
-  {#if options.webSearch !== 'available'}
-    <p class="text-sm text-muted-foreground">
-      {options.webSearch === 'disabled' ? m.connect_omp_search_disabled() : m.connect_omp_search_unbound()}
-    </p>
+<SettingsSection id="connect-omp-options" title={m.connect_section_client_options({ client: 'OMP' })}>
+  {#if showUpgradeToggle}
+    <SettingRow
+      layout="inline"
+      title={m.connect_omp_upgrade()}
+      labelFor="omp-upgrade"
+      description={upgradeOnly ? m.connect_omp_upgrade_hint() : undefined}>
+      <Switch
+        id="omp-upgrade"
+        checked={upgradeOnly}
+        {disabled}
+        onCheckedChange={(checked: boolean) => onUpgradeChange?.(checked)} />
+    </SettingRow>
   {/if}
-</div>
 
-<ConnectControlRow label={m.connect_omp_image()} labelFor="omp-image">
-  <SearchCombobox
-    id="omp-image"
-    value={settings.imageModel ?? ''}
-    options={imageModels}
-    placeholder={m.connect_omp_disconnected()}
-    emptyText={m.common_no_matching_models()}
-    clearLabel={m.connect_omp_disconnected()}
-    disabled={disabled || !imageModels.length}
-    onValueChange={(value: string) => onChange({ ...settings, imageModel: value || undefined })} />
-  {#snippet below()}
-    {#if settings.imageModel}
-      <TechnicalValue value={settings.imageModel} />
-      <p class="text-sm">{m.connect_omp_image_enabled()}</p>
-    {:else if !imageModels.length}
-      <p class="text-sm text-muted-foreground">{m.connect_omp_no_image()}</p>
-    {/if}
-  {/snippet}
-</ConnectControlRow>
+  {#if !upgradeOnly && options && settings}
+    <SettingRow
+      layout="inline"
+      title={m.connect_omp_chat_models()}
+      hint={m.connect_omp_chat_models_hint()}
+      value={m.connect_omp_chat_models_count({ count: chatModels.length })}>
+      {#snippet note()}
+        {#if !chatModels.length}
+          <div class="mt-1 flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+            <span>{m.connect_omp_no_chat()}</span>
+            <a
+              href={resolve(projectPath(projectId, 'models'))}
+              onclick={onNavigate}
+              class="shrink-0 font-medium text-primary underline-offset-2 hover:underline">
+              {m.connect_action_configure_access()} →
+            </a>
+          </div>
+        {/if}
+      {/snippet}
+    </SettingRow>
 
-{#if options.webSearch === 'available' || imageModels.length}
-  <p class="text-pretty text-sm">{m.connect_omp_tool_risk()}</p>
-{/if}
-{#if options.webSearch !== 'available'}
-  <Button
-    variant="outline"
-    size="sm"
-    class="self-start"
-    href={resolve(projectPath(projectId, 'features/web-search'))}
-    onclick={onNavigate}>
-    {m.web_search_title()}
-  </Button>
-{/if}
-{#if !chatModels.length || !imageModels.length}
-  <Button
-    variant="outline"
-    size="sm"
-    class="self-start"
-    href={resolve(projectPath(projectId, 'models'))}
-    onclick={onNavigate}>
-    {m.connect_go_models()}
-  </Button>
-{/if}
+    <ConnectControlRow
+      label={m.connect_omp_compaction()}
+      labelFor="omp-compaction"
+      hint={m.connect_omp_compaction_hint()}>
+      <SearchCombobox
+        id="omp-compaction"
+        value={settings.compactionModel ?? ''}
+        options={chatModels}
+        placeholder={m.connect_omp_default()}
+        emptyText={m.common_no_matching_models()}
+        clearLabel={m.connect_omp_default()}
+        disabled={disabled || !chatModels.length}
+        onValueChange={(value: string) => onChange({ ...settings, compactionModel: value || undefined })} />
+      {#snippet below()}
+        {#if settings.compactionModel}
+          <TechnicalValue value={settings.compactionModel} />
+          <p class="text-xs leading-relaxed text-pretty text-muted-foreground">
+            {m.connect_omp_compaction_risk()}
+          </p>
+        {/if}
+      {/snippet}
+    </ConnectControlRow>
+
+    <SettingRow
+      layout="inline"
+      class="border-t border-border/60"
+      title={m.connect_omp_search()}
+      labelFor="omp-search"
+      hint={m.connect_omp_search_hint()}>
+      {#snippet note()}
+        {#if options.webSearch !== 'available'}
+          <div class="mt-1 flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+            <span>
+              {options.webSearch === 'disabled' ? m.connect_omp_search_disabled() : m.connect_omp_search_unbound()}
+            </span>
+            <a
+              href={resolve(projectPath(projectId, 'features/web-search'))}
+              onclick={onNavigate}
+              class="shrink-0 font-medium text-primary underline-offset-2 hover:underline">
+              {options.webSearch === 'disabled' ? m.connect_action_enable() : m.connect_action_bind()} →
+            </a>
+          </div>
+        {/if}
+      {/snippet}
+      <Switch
+        id="omp-search"
+        disabled={disabled || options.webSearch !== 'available'}
+        checked={settings.webSearch}
+        onCheckedChange={(webSearch: boolean) => onChange({ ...settings, webSearch })} />
+    </SettingRow>
+
+    <SettingRow layout="inline" title={m.connect_omp_image()} labelFor="omp-image" hint={m.connect_omp_image_hint()}>
+      {#snippet note()}
+        {#if options.imageGeneration !== 'available'}
+          <div class="mt-1 flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+            <span>
+              {options.imageGeneration === 'disabled'
+                ? m.connect_omp_image_disabled()
+                : m.connect_omp_image_no_models()}
+            </span>
+            <a
+              href={resolve(
+                projectPath(projectId, options.imageGeneration === 'disabled' ? 'features/media-generation' : 'models'),
+              )}
+              onclick={onNavigate}
+              class="shrink-0 font-medium text-primary underline-offset-2 hover:underline">
+              {options.imageGeneration === 'disabled' ? m.connect_action_enable() : m.connect_action_configure_access()} →
+            </a>
+          </div>
+        {/if}
+      {/snippet}
+      {#if options.imageGeneration === 'available'}
+        <span class="font-technical text-xs text-muted-foreground">
+          {m.connect_omp_image_available({ count: options.imageModelCount })}
+        </span>
+      {/if}
+      <Switch
+        id="omp-image"
+        disabled={disabled || options.imageGeneration !== 'available'}
+        checked={settings.imageGeneration}
+        onCheckedChange={(imageGeneration: boolean) => onChange({ ...settings, imageGeneration })} />
+    </SettingRow>
+  {/if}
+</SettingsSection>

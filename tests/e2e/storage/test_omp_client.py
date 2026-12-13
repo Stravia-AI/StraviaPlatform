@@ -234,13 +234,14 @@ class _Client:
         eligible = admin(env, "POST", "connect-clients/omp-options", body)
         if options.get("webSearch"):
             assert eligible["webSearch"] == "available"
-        if "imageModel" in options:
-            assert options["imageModel"] in [row["modelId"] for row in eligible["imageModels"]]
+        if options.get("imageGeneration"):
+            assert eligible["imageGeneration"] == "available"
+            assert eligible["imageModelCount"] > 0
         if "compactionModel" in options:
             assert options["compactionModel"] in [row["modelId"] for row in eligible["models"]]
         plan = admin(env, "POST", "connect-clients/preview", {
             **body, "host": env["proxy"], "tool": "omp", "models": eligible["models"],
-            "omp": {"webSearch": False, **options},
+            "omp": {"webSearch": False, "imageGeneration": False, **options},
         })
         files = {row["path"]: row["content"] for row in plan["downloads"]}
         assert files.keys() == {"~/.omp/agent/extensions/stravia.js", "~/.omp/agent/stravia.json"}
@@ -467,6 +468,9 @@ def tools(gateway, client, repo_root):
     admin(gateway, "PUT", "web-search/config", {
         "revision": 0, "enabled": True, "backend": {"kind": "external", "route_id": "lookup"}, "updated_at": "",
     })
+    admin(gateway, "PUT", "media-generation/config", {
+        "image": {"enabled": True}, "speech": {"enabled": False},
+    })
     return routes
 
 
@@ -530,8 +534,9 @@ def _check_preview(client, content):
 
 def test_tools_only_on_external_chat_bill_selected_project_and_preserve_references(client, gateway, tools):
     key = _principal(gateway, "tools-only", *tools.values())
-    eligible = client.install(gateway, key, webSearch=True, imageModel="Studio")
+    eligible = client.install(gateway, key, webSearch=True, imageGeneration=True)
     assert eligible["models"] == []
+    assert eligible["imageGeneration"] == "available" and eligible["imageModelCount"] == 2
     up = client.upstream
     assert not (up.chat or up.searches or up.images)
     refs = ["second.png", "first.png"]
@@ -545,9 +550,9 @@ def test_tools_only_on_external_chat_bill_selected_project_and_preserve_referenc
         assert [(r["query"], r["allowed_domains"]) for r in up.searches] == [("offline evidence", ["example.org"])]
         assert "https://93.184.216.34/report" in json.dumps(up.chat[-1]["input"])
         image_schema = _tools(up.chat[0])["generate_image"]["parameters"]
-        assert "model" not in image_schema["properties"]
+        assert set(image_schema["properties"]["model"]["enum"]) == {"Studio", "Draw"}
         for prompt, paths in [("create", []), ("revise", refs)]:
-            result = client.invoke(rpc, "generate_image", prompt=prompt, reference_images=paths)
+            result = client.invoke(rpc, "generate_image", model="Studio", prompt=prompt, reference_images=paths)
             _check_preview(client, result)
             assert _encoded(255) in json.dumps(up.chat[-1]["input"])
         assert [body["prompt"] for body in up.images] == ["create", "revise"]
@@ -563,18 +568,18 @@ def test_tools_only_on_external_chat_bill_selected_project_and_preserve_referenc
         money(usage[tools["Studio"]]["billing"], "0.04", 2)
         assert tools["Draw"] not in usage
 
-        client.invoke(rpc, "generate_image", prompt="over limit", reference_images=refs * 3, error=True)
+        client.invoke(rpc, "generate_image", model="Studio", prompt="over limit", reference_images=refs * 3, error=True)
         assert len(up.images) == 2
-        client.invoke(rpc, "generate_image", prompt="empty", reference_images=[], error=True)
+        client.invoke(rpc, "generate_image", model="Studio", prompt="empty", reference_images=[], error=True)
         assert [body["prompt"] for body in up.images] == ["create", "revise", "empty"]
         _scope(gateway, key, tools["Draw"], tools["lookup"])
-        client.invoke(rpc, "generate_image", prompt="revoked", reference_images=[], error=True)
+        client.invoke(rpc, "generate_image", model="Studio", prompt="revoked", reference_images=[], error=True)
         assert len(up.images) == 3
 
     # Draw remains authorized but cannot edit; it cannot silently drop either reference.
-    client.install(gateway, key, imageModel="Draw")
+    client.install(gateway, key, imageGeneration=True)
     with client.session() as rpc:
-        client.invoke(rpc, "generate_image", prompt="unsupported edit", reference_images=refs, error=True)
+        client.invoke(rpc, "generate_image", model="Draw", prompt="unsupported edit", reference_images=refs, error=True)
         assert len(up.images) == 3
     assert len(up.searches) == 1
 
@@ -584,13 +589,13 @@ def test_builtin_search_unchanged_and_disabled_extensions_cannot_supply_tools(cl
         rpc.prompt("baseline tools")
         baseline = _tools(client.upstream.chat[-1])
     key = _principal(gateway, "image-only", *tools.values())
-    client.install(gateway, key, imageModel="Studio")
+    client.install(gateway, key, imageGeneration=True)
     with client.session() as rpc:
         rpc.prompt("only image enabled")
         active = _tools(client.upstream.chat[-1])
         assert active["web_search"] == baseline["web_search"]
         assert "generate_image" in active and "generate_image" not in baseline
-    client.install(gateway, key, webSearch=True, imageModel="Studio")
+    client.install(gateway, key, webSearch=True, imageGeneration=True)
     for restriction in ("--no-extensions", "--no-tools"):
         with client.session(restriction) as rpc:
             rpc.prompt("restricted tools")

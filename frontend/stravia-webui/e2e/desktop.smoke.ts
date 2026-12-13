@@ -1459,12 +1459,17 @@ describe('Stravia desktop smoke', () => {
           host,
           apiKey: apiKeyValue,
           models: options.models,
-          omp: { webSearch: false },
+          omp: { webSearch: false, imageGeneration: false },
         }),
       })) as { downloads: { path: string; content: string }[] }
       const installed = await readFile(settingsPath, 'utf8')
       const extension = await readFile(extensionPath, 'utf8')
-      expect(JSON.parse(installed)).toMatchObject({ host, apiKey: apiKeyValue, webSearch: false })
+      expect(JSON.parse(installed)).toMatchObject({
+        host,
+        apiKey: apiKeyValue,
+        webSearch: false,
+        imageGeneration: false,
+      })
       expect(extension).not.toContain(apiKeyValue)
       expect(portable.downloads).toEqual(
         expect.arrayContaining([

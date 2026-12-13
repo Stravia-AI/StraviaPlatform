@@ -204,9 +204,9 @@ Responses 用户消息及工具调用结果可包含 `input_audio`。每段录�
 
 在「接入客户端 → omp」选择 API Key。桌面端确认后会安装可执行扩展 `~/.omp/agent/extensions/stravia.js` 和凭据文件 `~/.omp/agent/stravia.json`。Web 端下载相同的两个文件，在运行 omp 的机器上备份后安装。凭据文件和备份仅限本人读取，不要分享。升级旧静态接入时，仅移除 `~/.omp/agent/models.yml` 中确认由 Stravia 生成、未经修改的 `providers.stravia`。不能确认时先手动核对，不要覆盖同名配置。只升级扩展时保留凭据文件。
 
-omp 19.5.1 通过 `GET /omp/models`（Bearer API Key）刷新对话路由，不改当前或默认模型。若目录暂未更新，可运行 `omp models refresh`。首选压缩模型只对 Stravia 对话生效。omp 先选择压缩方法；合格的同提供方模型可参与原生压缩，`soft` 可用首选模型生成文本摘要。首选不可用时，其他候选可能接收历史并产生费用。
+omp 19.5.1 通过 `GET /omp/models`（Bearer API Key）刷新对话路由与已授权生图路由清单（生图清单同时受项目媒体生成「图片」开关门控），不改当前或默认模型。若目录暂未更新，可运行 `omp models refresh`。首选压缩模型只对 Stravia 对话生效。omp 先选择压缩方法；合格的同提供方模型可参与原生压缩，`soft` 可用首选模型生成文本摘要。首选不可用时，其他候选可能接收历史并产生费用。
 
-联网搜索与生图分别接管 `web_search`、`generate_image`，也能在其他对话服务下使用。查询、提示词和工作区参考图会发送给 Stravia，调用计入所选 Key，结果可能被当前对话服务接收。搜索跟随[项目的搜索绑定](web-search.md)，[生图](media-generation.md#客户端直连-api)固定使用选择的图片路由，结果保存在本机临时目录。两者不改变透明注入或其他工具的选路。
+联网搜索与生图分别接管 `web_search`、`generate_image`，也能在其他对话服务下使用。查询、提示词和工作区参考图会发送给 Stravia，调用计入所选 Key，结果可能被当前对话服务接收。搜索跟随[项目的搜索绑定](web-search.md)，[生图](media-generation.md#客户端直连-api)受项目媒体生成「图片」开关门控，由对话模型在调用时从 `/omp/models` 返回的已授权生图路由中选择 `model`，结果保存在本机临时目录。两者不改变透明注入或其他工具的选路。
 
 ### Inline 控制
 

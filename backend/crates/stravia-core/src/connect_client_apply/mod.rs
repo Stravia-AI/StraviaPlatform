@@ -94,7 +94,8 @@ pub struct ClaudeModelMappings {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OmpOptions {
     pub web_search: bool,
-    pub image_model: Option<String>,
+    #[serde(default)]
+    pub image_generation: bool,
     pub compaction_model: Option<String>,
 }
 

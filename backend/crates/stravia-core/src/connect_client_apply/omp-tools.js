@@ -157,13 +157,16 @@ async function saveStraviaImage(bytes, format) {
   return path;
 }
 
-async function generateStraviaImage(config, params, signal, ctx) {
-  const { prompt, reference_images: paths = [] } = params;
+async function generateStraviaImage(config, allowedModels, params, signal, ctx) {
+  const { model, prompt, reference_images: paths = [] } = params;
+  if (typeof model !== 'string' || !model.trim() || !allowedModels.has(model)) {
+    throw new Error('Choose an available Stravia image model ID');
+  }
   if (typeof prompt !== 'string' || !prompt.trim()) throw new Error('Provide a non-blank image prompt');
   if (!Array.isArray(paths) || paths.length > imageReferenceLimit) {
     throw new Error(`Provide at most ${imageReferenceLimit} reference images`);
   }
-  const fields = { model: config.imageModel, prompt, n: 1, response_format: 'b64_json' };
+  const fields = { model, prompt, n: 1, response_format: 'b64_json' };
   const body = paths.length ? await straviaEditBody(fields, paths, ctx.cwd, signal) : fields;
   const endpoint = paths.length ? 'images/edits' : 'images/generations';
   const result = await postStraviaTool(config, endpoint, body, signal, 10, 46 * toolMiB);
@@ -188,41 +191,51 @@ async function generateStraviaImage(config, params, signal, ctx) {
   // transport omits image blocks when the active model cannot accept them.
   return {
     content: [{ type: 'text', text: `Generated image: ${path}` }, { type: 'image', data, mimeType: 'image/' + format }],
-    details: { provider: 'stravia', model: config.imageModel, imageCount: 1, imagePaths: [path], usage: result.usage },
+    details: { provider: 'stravia', model, imageCount: 1, imagePaths: [path], usage: result.usage },
   };
 }
 
 // Leave activation, restricted sessions, and approval decisions to omp.
-export function registerStraviaTools(pi, config) {
-  if (config.webSearch) {
-    pi.registerTool({
-      name: 'web_search', label: 'Web Search', approval: 'read',
-      description: 'Search the web via Stravia. Returns an answer, numbered sources and any limitations.',
-      parameters: {
-        type: 'object', additionalProperties: false, required: ['query'],
-        properties: {
-          query: { type: 'string', minLength: 1 },
-          allowed_domains: { type: 'array', maxItems: 20, items: { type: 'string', minLength: 1 } },
+export function registerStraviaWebSearch(pi, config) {
+  if (!config.webSearch) return;
+  pi.registerTool({
+    name: 'web_search', label: 'Web Search', approval: 'read',
+    description: 'Search the web via Stravia. Returns an answer, numbered sources and any limitations.',
+    parameters: {
+      type: 'object', additionalProperties: false, required: ['query'],
+      properties: {
+        query: { type: 'string', minLength: 1 },
+        allowed_domains: { type: 'array', maxItems: 20, items: { type: 'string', minLength: 1 } },
+      },
+    },
+    execute: (_id, params, signal) => searchStravia(config, params, signal),
+  });
+}
+
+export function registerStraviaImageGeneration(pi, config, imageModels) {
+  if (!config.imageGeneration || !imageModels.length) return;
+  const ids = imageModels.map(model => model.id);
+  const allowed = new Set(ids);
+  const listed = imageModels
+    .map(model => (model.name && model.name !== model.id ? `"${model.id}" (${model.name})` : `"${model.id}"`))
+    .join(', ');
+  pi.registerTool({
+    name: 'generate_image', label: 'Generate Image', approval: 'write', loadMode: 'essential',
+    description: `Generate one image via Stravia or edit ordered reference images. Returns a preview and temporary file path. Available image models: ${listed}.`,
+    parameters: {
+      type: 'object', additionalProperties: false, required: ['model', 'prompt'],
+      properties: {
+        model: {
+          type: 'string', enum: ids,
+          description: 'Exact Stravia image model ID to use.',
+        },
+        prompt: { type: 'string', minLength: 1 },
+        reference_images: {
+          type: 'array', maxItems: imageReferenceLimit, items: { type: 'string', minLength: 1 },
+          description: 'Ordered workspace files to upload: PNG, JPEG or WebP, no links, 32 MiB each, 160 MiB total. The selected route may impose lower limits.',
         },
       },
-      execute: (_id, params, signal) => searchStravia(config, params, signal),
-    });
-  }
-  if (config.imageModel) {
-    pi.registerTool({
-      name: 'generate_image', label: 'Generate Image', approval: 'write', loadMode: 'essential',
-      description: 'Generate one image via Stravia or edit ordered reference images. Returns a preview and temporary file path.',
-      parameters: {
-        type: 'object', additionalProperties: false, required: ['prompt'],
-        properties: {
-          prompt: { type: 'string', minLength: 1 },
-          reference_images: {
-            type: 'array', maxItems: imageReferenceLimit, items: { type: 'string', minLength: 1 },
-            description: 'Ordered workspace files to upload: PNG, JPEG or WebP, no links, 32 MiB each, 160 MiB total. The selected route may impose lower limits.',
-          },
-        },
-      },
-      execute: (_id, params, signal, _update, ctx) => generateStraviaImage(config, params, signal, ctx),
-    });
-  }
+    },
+    execute: (_id, params, signal, _update, ctx) => generateStraviaImage(config, allowed, params, signal, ctx),
+  });
 }

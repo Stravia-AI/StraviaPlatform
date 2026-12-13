@@ -340,6 +340,33 @@ pub async fn eligible_routes_in_scope(
     Ok(result)
 }
 
+/// 按项目媒体生成图片开关及当前 Key 授权范围返回可用于 omp 的生图 Route 清单。
+/// 项目关闭图片生成时返回 `Ok(None)`；启用时返回按显示名与 ID 排序的可用路由列表。
+pub async fn eligible_image_routes_for_access(
+    gateway: &Gateway,
+    access: &crate::proxy::security::ModelCatalogAccess,
+) -> anyhow::Result<Option<Vec<EligibleGenerationRoute>>> {
+    let media = gateway
+        .effective_project_config()
+        .resolve_media_generation(&access.project_id)
+        .await
+        .map_err(|error| anyhow::anyhow!("{}: {}", error.code, error.message))?;
+    if !media.image.enabled {
+        return Ok(None);
+    }
+    let mut images =
+        eligible_routes_in_scope(gateway, MediaGenerationKind::Image, |id| access.allows(id))
+            .await?;
+    images.sort_by(|a, b| {
+        a.name
+            .as_ref()
+            .unwrap_or(&a.id)
+            .cmp(b.name.as_ref().unwrap_or(&b.id))
+            .then(a.id.cmp(&b.id))
+    });
+    Ok(Some(images))
+}
+
 /// A single principal-scoped snapshot drives the tool's description and schema.
 #[derive(Default)]
 pub(crate) struct AvailableGenerationModels {

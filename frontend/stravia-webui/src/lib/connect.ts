@@ -79,17 +79,21 @@ export interface ClientModelDefinition {
   contextWindow?: number
 }
 
+export type OmpWebSearchStatus = 'available' | 'disabled' | 'unbound'
+export type OmpImageGenerationStatus = 'available' | 'disabled' | 'no_models'
+
 /** Public, case-sensitive route identities, scoped by Core to one Key and purpose. */
 export interface OmpOptions {
   models: Pick<ClientModelDefinition, 'modelId' | 'displayName'>[]
-  imageModels: Pick<ClientModelDefinition, 'modelId' | 'displayName'>[]
-  webSearch: 'available' | 'disabled' | 'unbound'
+  imageGeneration: OmpImageGenerationStatus
+  imageModelCount: number
+  webSearch: OmpWebSearchStatus
 }
 
 /** Only explicit choices override omp defaults. Model IDs are never display names. */
 export interface OmpSettings {
   webSearch: boolean
-  imageModel?: string
+  imageGeneration: boolean
   compactionModel?: string
 }
 

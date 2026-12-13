@@ -81,7 +81,13 @@ async fn load_catalog_models(
     gw: &Gateway,
     headers: &HeaderMap,
     with_compaction: bool,
-) -> Result<(Vec<ConnectClientModel>, bool), Box<Response>> {
+) -> Result<
+    (
+        crate::proxy::security::ModelCatalogAccess,
+        Vec<ConnectClientModel>,
+    ),
+    Box<Response>,
+> {
     let credential = ClientCredential::from_inference_headers(headers);
     let access = Security::new(gw.storage.auth())
         .model_catalog_access(&credential)
@@ -98,7 +104,7 @@ async fn load_catalog_models(
         .iter()
         .map(ConnectClientModel::from)
         .collect::<Vec<_>>();
-    Ok((models, access.media_understanding()))
+    Ok((access, models))
 }
 
 // ── GET /codex/models ─────────────────────────────────────────────────────────
@@ -108,25 +114,41 @@ async fn load_catalog_models(
 /// 认证与可见范围同 `/v1/models`。Codex 只能用文本输出的 Route 做对话，其余 Route 不进入目录。
 /// 401/403 会让 Codex 清空目录，所以认证失败按原状态码返回，不降级为空目录。
 pub async fn codex_models_list(State(gw): State<Gateway>, headers: HeaderMap) -> Response {
-    let (models, media_understanding) = match load_catalog_models(&gw, &headers, false).await {
+    let (access, models) = match load_catalog_models(&gw, &headers, false).await {
         Ok(loaded) => loaded,
         Err(response) => return *response,
     };
-    Json(codex_catalog(&models, media_understanding)).into_response()
+    Json(codex_catalog(&models, access.media_understanding())).into_response()
 }
 
-/// GET /omp/models：按当前 Key 的项目范围返回 Responses 模型；鉴权与投影失败不返回空目录。
+/// GET /omp/models：按当前 Key 的项目范围返回 Responses 模型及受项目生图开关门控的图片模型；鉴权与投影失败不返回空目录。
 pub async fn omp_models_list(State(gw): State<Gateway>, headers: HeaderMap) -> Response {
-    let (models, media_understanding) = match load_catalog_models(&gw, &headers, true).await {
+    let (access, models) = match load_catalog_models(&gw, &headers, true).await {
         Ok(loaded) => loaded,
         Err(response) => return *response,
     };
+    let image_models =
+        match crate::media_generation::config::eligible_image_routes_for_access(&gw, &access).await
+        {
+            Ok(routes) => routes.unwrap_or_default(),
+            Err(error) => return GatewayError::internal(error).render(None),
+        };
+    let mut catalog =
+        crate::connect_client_apply::omp_catalog(&models, access.media_understanding());
+    catalog["imageModels"] = serde_json::json!(
+        image_models
+            .into_iter()
+            .map(|route| {
+                serde_json::json!({
+                    "id": route.id,
+                    "name": route.name.as_deref().unwrap_or(route.id.as_str()),
+                })
+            })
+            .collect::<Vec<_>>()
+    );
     (
         [(axum::http::header::CACHE_CONTROL, "private, no-store")],
-        Json(crate::connect_client_apply::omp_catalog(
-            &models,
-            media_understanding,
-        )),
+        Json(catalog),
     )
         .into_response()
 }
@@ -137,11 +159,11 @@ pub async fn omp_models_list(State(gw): State<Gateway>, headers: HeaderMap) -> R
 ///
 /// 认证与可见范围同 `/codex/models`；Antigravity 客户端与 `agy` CLI 共用此实时目录。
 pub async fn antigravity_models_list(State(gw): State<Gateway>, headers: HeaderMap) -> Response {
-    let (models, media_understanding) = match load_catalog_models(&gw, &headers, false).await {
+    let (access, models) = match load_catalog_models(&gw, &headers, false).await {
         Ok(loaded) => loaded,
         Err(response) => return *response,
     };
-    Json(antigravity_catalog(&models, media_understanding)).into_response()
+    Json(antigravity_catalog(&models, access.media_understanding())).into_response()
 }
 
 #[cfg(test)]
@@ -788,6 +810,25 @@ mod tests {
                 .await
                 .is_empty()
         );
+        // 未启用媒体生成图片开关，以及启用但无授权生图 Route 时，/omp/models 均返回空 imageModels。
+        let body = to_bytes(catalog(&plain_key.token).await.into_body(), usize::MAX)
+            .await
+            .expect("omp catalog body");
+        let parsed: serde_json::Value = serde_json::from_slice(&body).expect("omp catalog json");
+        assert_eq!(parsed["imageModels"], serde_json::json!([]));
+        gateway
+            .admin()
+            .update_media_generation_config(crate::media_generation::MediaGenerationConfig {
+                image: crate::media_generation::ImageGenerationConfig { enabled: true },
+                speech: crate::media_generation::SpeechGenerationConfig { enabled: false },
+            })
+            .await
+            .expect("enable image generation");
+        let body = to_bytes(catalog(&plain_key.token).await.into_body(), usize::MAX)
+            .await
+            .expect("omp catalog body");
+        let parsed: serde_json::Value = serde_json::from_slice(&body).expect("omp catalog json");
+        assert_eq!(parsed["imageModels"], serde_json::json!([]));
     }
 
     #[tokio::test]

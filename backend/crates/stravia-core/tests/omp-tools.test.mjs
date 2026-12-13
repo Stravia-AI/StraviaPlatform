@@ -5,7 +5,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer } from 'node:http';
 import test from 'node:test';
-import { registerStraviaTools } from '../src/connect_client_apply/omp-tools.js';
+import {
+  registerStraviaImageGeneration,
+  registerStraviaWebSearch,
+} from '../src/connect_client_apply/omp-tools.js';
 
 // Exercise the same extension tool boundary as omp, including the call's signal and cwd.
 async function gateway(t, options, handle) {
@@ -23,9 +26,13 @@ async function gateway(t, options, handle) {
   await once(server, 'listening');
   t.after(() => server.close());
   const tools = new Map();
-  registerStraviaTools({ registerTool: tool => tools.set(tool.name, tool) }, {
-    host: `http://127.0.0.1:${server.address().port}/prefix`, apiKey: 'test-only', ...options,
-  });
+  const { imageModels = [], ...rest } = options;
+  const pi = { registerTool: tool => tools.set(tool.name, tool) };
+  const config = {
+    host: `http://127.0.0.1:${server.address().port}/prefix`, apiKey: 'test-only', ...rest,
+  };
+  registerStraviaWebSearch(pi, config);
+  registerStraviaImageGeneration(pi, config, imageModels);
   return { calls, tools };
 }
 
@@ -68,9 +75,32 @@ async function workspace(t) {
   return { cwd, root };
 }
 
+test('generate_image requires available catalog models and rejects missing or unlisted model IDs', async t => {
+  const { tools: emptyTools } = await gateway(t, { imageGeneration: true, imageModels: [] }, () => ({ status: 500 }));
+  assert.equal(emptyTools.has('generate_image'), false);
+
+  const { tools, calls } = await gateway(
+    t,
+    { imageGeneration: true, imageModels: [{ id: 'img', name: 'Studio' }] },
+    () => ({ status: 500 }),
+  );
+  const generate = tools.get('generate_image');
+  assert.deepEqual(generate.parameters.properties.model.enum, ['img']);
+  await assert.rejects(generate.execute('missing', { prompt: 'blue' }), /Choose an available Stravia image model ID/);
+  await assert.rejects(
+    generate.execute('unlisted', { model: 'other', prompt: 'blue' }),
+    /Choose an available Stravia image model ID/,
+  );
+  assert.equal(calls.length, 0);
+});
+
 test('a bad reference aborts the whole edit before any upload, including path and symlink escapes', async t => {
   const { cwd, root } = await workspace(t);
-  const { tools, calls } = await gateway(t, { imageModel: 'img' }, () => ({ status: 500 }));
+  const { tools, calls } = await gateway(
+    t,
+    { imageGeneration: true, imageModels: [{ id: 'img', name: 'Studio' }] },
+    () => ({ status: 500 }),
+  );
   assert.equal(tools.has('web_search'), false);
   await copyFile(png, join(cwd, 'a.png'));
   await copyFile(png, join(root, 'private.png'));
@@ -80,7 +110,7 @@ test('a bad reference aborts the whole edit before any upload, including path an
   await truncate(join(cwd, 'large.png'), 32 * 1024 * 1024 + 1);
   for (const bad of ['../private.png', join(root, 'private.png'), 'link/private.png', 'secret.png', 'large.png']) {
     await assert.rejects(tools.get('generate_image').execute('edit', {
-      prompt: 'edit', reference_images: ['a.png', bad],
+      model: 'img', prompt: 'edit', reference_images: ['a.png', bad],
     }, undefined, undefined, { cwd }), /reference/i);
   }
   assert.equal(calls.length, 0);
@@ -89,7 +119,11 @@ test('a bad reference aborts the whole edit before any upload, including path an
 test('a failed local save is not a generation success or a reason to bill twice', async t => {
   const { root } = await workspace(t);
   const image = await readFile(png, 'base64');
-  const { tools, calls } = await gateway(t, { imageModel: 'img' }, () => ({ body: { data: [{ b64_json: image }] } }));
+  const { tools, calls } = await gateway(
+    t,
+    { imageGeneration: true, imageModels: [{ id: 'img', name: 'Studio' }] },
+    () => ({ body: { data: [{ b64_json: image }] } }),
+  );
   // node --test runs this file in its own process. Point only this call at a non-directory.
   const key = process.platform === 'win32' ? 'TEMP' : 'TMPDIR';
   const previous = process.env[key];
@@ -97,7 +131,7 @@ test('a failed local save is not a generation success or a reason to bill twice'
   await writeFile(blocked, 'keep');
   process.env[key] = blocked;
   try {
-    await assert.rejects(tools.get('generate_image').execute('save', { prompt: 'blue' }), /save/i);
+    await assert.rejects(tools.get('generate_image').execute('save', { model: 'img', prompt: 'blue' }), /save/i);
   } finally {
     if (previous === undefined) delete process.env[key];
     else process.env[key] = previous;
@@ -107,14 +141,18 @@ test('a failed local save is not a generation success or a reason to bill twice'
 });
 
 test('redirects cannot forward the prompt, and error bodies cannot echo credentials', async t => {
-  const { tools, calls } = await gateway(t, { imageModel: 'img' }, request => {
-    if (calls.length === 1) return { status: 307, headers: { location: '/other' } };
-    return { status: 403, body: { error: { code: 'forbidden', message: request.headers.get('authorization') } } };
-  });
+  const { tools, calls } = await gateway(
+    t,
+    { imageGeneration: true, imageModels: [{ id: 'img', name: 'Studio' }] },
+    request => {
+      if (calls.length === 1) return { status: 307, headers: { location: '/other' } };
+      return { status: 403, body: { error: { code: 'forbidden', message: request.headers.get('authorization') } } };
+    },
+  );
   const generate = tools.get('generate_image');
-  await assert.rejects(generate.execute('1', { prompt: 'blue' }));
+  await assert.rejects(generate.execute('1', { model: 'img', prompt: 'blue' }));
   assert.equal(calls.length, 1);
-  await assert.rejects(generate.execute('2', { prompt: 'blue' }), error => {
+  await assert.rejects(generate.execute('2', { model: 'img', prompt: 'blue' }), error => {
     assert.match(error.message, /403.*forbidden/);
     assert.doesNotMatch(error.message, /test-only/);
     return true;

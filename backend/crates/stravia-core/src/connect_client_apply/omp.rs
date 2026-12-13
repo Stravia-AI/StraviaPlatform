@@ -45,8 +45,7 @@ struct Config {
     host: String,
     api_key: String,
     web_search: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    image_model: Option<String>,
+    image_generation: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     compaction_model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -83,7 +82,7 @@ fn selected_config(input: &ConnectClientApplyInput) -> Result<Config, ConnectCli
     let host = input.host.trim_end_matches('/');
     let options = input.omp.as_ref();
     let web_search = options.is_some_and(|options| options.web_search);
-    let image = options.and_then(|options| options.image_model.as_deref());
+    let image_generation = options.is_some_and(|options| options.image_generation);
     let compaction = options.and_then(|options| options.compaction_model.as_deref());
     let mut chats = input.models.iter().filter(|model| {
         matches!(model.purpose, None | Some(RoutePurpose::Inference))
@@ -99,9 +98,8 @@ fn selected_config(input: &ConnectClientApplyInput) -> Result<Config, ConnectCli
     }) || input.api_key.trim().is_empty()
         || input.api_key.starts_with('!')
         || input.api_key.contains(char::is_whitespace)
-        || image.is_some_and(|id| id.trim().is_empty())
         || compaction.is_some_and(|id| !chats.clone().any(|model| model.model_id == id))
-        || (options.is_some() && !web_search && image.is_none() && chats.next().is_none())
+        || (options.is_some() && !web_search && !image_generation && chats.next().is_none())
     {
         return Err(error(
             "invalid_input",
@@ -115,7 +113,7 @@ fn selected_config(input: &ConnectClientApplyInput) -> Result<Config, ConnectCli
         host: host.to_owned(),
         api_key: input.api_key.clone(),
         web_search,
-        image_model: image.map(str::to_owned),
+        image_generation,
         compaction_model: compaction.map(str::to_owned),
         generated_sha256: None,
     })
@@ -149,7 +147,7 @@ pub(super) fn plan(
                 return Err(conflict(&config));
             }
             selected.web_search = previous.web_search;
-            selected.image_model.clone_from(&previous.image_model);
+            selected.image_generation = previous.image_generation;
             selected
                 .compaction_model
                 .clone_from(&previous.compaction_model);
@@ -289,7 +287,7 @@ mod tests {
         let mut input = standard_input(ConnectClientId::Omp);
         input.omp = Some(OmpOptions {
             web_search: true,
-            image_model: Some("Image".to_owned()),
+            image_generation: true,
             compaction_model: Some("route-one".to_owned()),
         });
         let plan = preview_connect_client_apply(&input).unwrap();
@@ -312,7 +310,7 @@ mod tests {
         assert!(!planned_text(&desktop, "stravia.js").contains(&input.api_key));
         let config: Value = serde_json::from_str(&planned_text(&desktop, "stravia.json")).unwrap();
         assert_eq!(config["apiKey"], input.api_key);
-        assert_eq!(config["imageModel"], "Image");
+        assert_eq!(config["imageGeneration"], true);
         assert_eq!(config["webSearch"], true);
         assert_eq!(config["compactionModel"], "route-one");
         assert!(config.get("models").is_none());
@@ -326,7 +324,7 @@ mod tests {
         let mut input = standard_input(ConnectClientId::Omp);
         input.omp = Some(OmpOptions {
             web_search: true,
-            image_model: None,
+            image_generation: false,
             compaction_model: Some("Route-One".to_owned()),
         });
         assert_eq!(
@@ -338,17 +336,17 @@ mod tests {
         let plan = preview_connect_client_apply(&input).unwrap();
         let config: Value = serde_json::from_str(&plan.downloads[1].content).unwrap();
         assert_eq!(config["webSearch"], true);
-        assert!(config.get("imageModel").is_none());
+        assert_eq!(config["imageGeneration"], false);
         assert!(config.get("compactionModel").is_none());
         input.omp.as_mut().unwrap().web_search = false;
         assert_eq!(
             preview_connect_client_apply(&input).unwrap_err().code,
             "invalid_input"
         );
-        input.omp.as_mut().unwrap().image_model = Some("paint".to_owned());
+        input.omp.as_mut().unwrap().image_generation = true;
         let plan = preview_connect_client_apply(&input).unwrap();
         let config: Value = serde_json::from_str(&plan.downloads[1].content).unwrap();
-        assert_eq!(config["imageModel"], "paint");
+        assert_eq!(config["imageGeneration"], true);
         assert_eq!(config["webSearch"], false);
     }
 
@@ -359,7 +357,7 @@ mod tests {
         let mut input = standard_input(ConnectClientId::Omp);
         input.omp = Some(OmpOptions {
             web_search: false,
-            image_model: None,
+            image_generation: false,
             compaction_model: None,
         });
         let plan = plan_connect_client_apply(&input, &env, &BTreeMap::new()).unwrap();
@@ -395,7 +393,7 @@ mod tests {
         let mut input = standard_input(ConnectClientId::Omp);
         input.omp = Some(OmpOptions {
             web_search: true,
-            image_model: Some("paint".to_owned()),
+            image_generation: true,
             compaction_model: Some("route-one".to_owned()),
         });
         let original = plan_connect_client_apply(&input, &env, &BTreeMap::new()).unwrap();
@@ -414,13 +412,13 @@ mod tests {
         input.models.push(model("new", "New"));
         input.omp = Some(OmpOptions {
             web_search: false,
-            image_model: None,
+            image_generation: false,
             compaction_model: None,
         });
         let switched = plan_connect_client_apply(&input, &env, &existing).unwrap();
         let config: Value = serde_json::from_str(&planned_text(&switched, "stravia.json")).unwrap();
         assert_eq!(config["webSearch"], false);
-        assert!(config.get("imageModel").is_none());
+        assert_eq!(config["imageGeneration"], false);
         assert!(config.get("compactionModel").is_none());
     }
 
@@ -440,7 +438,7 @@ mod tests {
         let mut input = standard_input(ConnectClientId::Omp);
         input.omp = Some(OmpOptions {
             web_search: false,
-            image_model: None,
+            image_generation: false,
             compaction_model: None,
         });
         let path = temporary.path().join(".omp/agent/models.yml");
@@ -488,7 +486,7 @@ mod tests {
         let mut input = standard_input(ConnectClientId::Omp);
         input.omp = Some(OmpOptions {
             web_search: false,
-            image_model: None,
+            image_generation: false,
             compaction_model: None,
         });
         let path = temporary.path().join(".omp/agent/models.yml");

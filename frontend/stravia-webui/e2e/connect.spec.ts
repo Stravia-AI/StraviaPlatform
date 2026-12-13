@@ -127,7 +127,6 @@ const ompModels = [
   { modelId: 'Chat', displayName: 'Twin' },
   { modelId: 'chat', displayName: 'Twin' },
 ]
-const ompImages = [{ modelId: 'Draw', displayName: 'Studio' }]
 
 async function downloadOmpFile(page: Page, filename: string): Promise<string> {
   const pending = page.waitForEvent('download')
@@ -156,7 +155,9 @@ test('OMP offers the selected project’s chat models and separate portable file
     }
   })
   await page.route('**/api/v1/connect-clients/omp-options', (route) =>
-    route.fulfill({ json: { data: { models: ompModels, imageModels: ompImages, webSearch: 'available' } } }),
+    route.fulfill({
+      json: { data: { models: ompModels, imageGeneration: 'available', imageModelCount: 2, webSearch: 'available' } },
+    }),
   )
   const extension = 'portable extension'
   const config = '{"apiKey":"sk-isolated-Personal"}'
@@ -168,20 +169,30 @@ test('OMP offers the selected project’s chat models and separate portable file
       { path: '~/.omp/agent/stravia.json', content: config },
     ]
     return route.fulfill({
-      json: { data: { paths: downloads.map((file) => file.path), preview: JSON.stringify(omp), downloads } },
+      json: {
+        data: {
+          paths: downloads.map((file) => file.path),
+          preview: `# ~/.omp/agent/stravia.json\n${JSON.stringify(omp)}\n\n# ~/.omp/agent/extensions/stravia.js\n${extension}`,
+          downloads,
+        },
+      },
     })
   })
   await openOmp(page)
   await expect(page.locator('#cli-key')).toContainText('Personal')
-  const preview = page.locator('pre.route-code-plane')
-  await expect(preview).toHaveText('{"webSearch":false}')
+  const preview = page.locator('pre.route-code-plane').first()
+  await expect(preview).toHaveText('{"webSearch":false,"imageGeneration":false}')
   await expect(page.getByRole('switch', { name: 'Update extension only' })).toHaveCount(0)
   await expect(page.getByPlaceholder('Use omp settings')).toBeVisible()
-  await expect(page.getByPlaceholder('Not connected')).toBeVisible()
-  const search = page.getByRole('switch', { name: 'Use Stravia web search' })
+  const search = page.getByRole('switch', { name: 'Stravia web search' })
+  const image = page.getByRole('switch', { name: 'Stravia image generation' })
   await expect(search).not.toBeChecked()
-  await expect(page.getByText(/stravia.json contains your API Key/)).toBeVisible()
+  await expect(image).not.toBeChecked()
+  await expect(page.getByText('2 available')).toBeVisible()
+  await page.getByText('Legacy models.yml migration & extension-only upgrade').click()
   await expect(page.getByText(/providers.stravia/)).toBeVisible()
+  await page.getByText('View extension source stravia.js').click()
+  await expect(page.locator('pre.route-code-plane').nth(1)).toHaveText(extension)
   expect(await downloadOmpFile(page, 'stravia.js')).toBe(extension)
   expect(await downloadOmpFile(page, 'stravia.json')).toBe(config)
   await page.getByLabel('Preferred compaction model', { exact: true }).click()
@@ -192,11 +203,9 @@ test('OMP offers the selected project’s chat models and separate portable file
   await expect(page.getByText(/remote compaction/)).toBeVisible()
   await expect(page.getByText(/other candidates/)).toBeVisible()
   await search.click()
-  await page.getByLabel('Image model', { exact: true }).click()
-  await page.getByRole('option', { name: /Studio.*Draw/ }).click()
+  await image.click()
   await expect(preview).toContainText('"webSearch":true')
-  await expect(preview).toContainText('"imageModel":"Draw"')
-  await expect(page.getByText(/other providers/)).toBeVisible()
+  await expect(preview).toContainText('"imageGeneration":true')
   expect(unexpected).toEqual([])
 })
 
@@ -207,7 +216,9 @@ test('OMP allows either tool alone with no chat access and refuses an empty setu
   ])
   await page.route('**/api/v1/projects/search/models', (route) => route.fulfill({ json: { data: [] } }))
   await page.route('**/api/v1/connect-clients/omp-options', (route) =>
-    route.fulfill({ json: { data: { models: [], imageModels: ompImages, webSearch: 'available' } } }),
+    route.fulfill({
+      json: { data: { models: [], imageGeneration: 'available', imageModelCount: 1, webSearch: 'available' } },
+    }),
   )
   const plans: unknown[] = []
   await page.route('**/api/v1/connect-clients/preview', (route) => {
@@ -220,17 +231,21 @@ test('OMP allows either tool alone with no chat access and refuses an empty setu
   await expect(empty).toBeVisible()
   await expect(page.getByLabel('Preferred compaction model', { exact: true })).toBeDisabled()
   expect(plans).toEqual([])
-  const search = page.getByRole('switch', { name: 'Use Stravia web search' })
+  const search = page.getByRole('switch', { name: 'Stravia web search' })
+  const image = page.getByRole('switch', { name: 'Stravia image generation' })
   await search.click()
-  await expect(page.locator('pre')).toHaveText('{"webSearch":true}')
-  expect(plans.at(-1)).toMatchObject({ apiKey: 'sk-isolated-Tools', models: [], omp: { webSearch: true } })
+  await expect(page.locator('pre')).toHaveText('{"webSearch":true,"imageGeneration":false}')
+  expect(plans.at(-1)).toMatchObject({
+    apiKey: 'sk-isolated-Tools',
+    models: [],
+    omp: { webSearch: true, imageGeneration: false },
+  })
   await search.click()
   await expect(empty).toBeVisible()
-  await page.getByLabel('Image model', { exact: true }).click()
-  await page.getByRole('option', { name: /Draw/ }).click()
-  await expect(page.locator('pre')).toContainText('"imageModel":"Draw"')
+  await image.click()
+  await expect(page.locator('pre')).toContainText('"imageGeneration":true')
   await expect(search).not.toBeChecked()
-  await page.getByRole('button', { name: 'Not connected' }).click()
+  await image.click()
   await expect(empty).toBeVisible()
   await expect(page.locator('pre')).toHaveCount(0)
 })
@@ -248,7 +263,9 @@ test('OMP clears selections across projects and ignores late discovery even with
       await pending.promise
     }
     const webSearch = apiKey === 'sk-isolated-Slow' ? 'disabled' : 'available'
-    await route.fulfill({ json: { data: { models: ompModels, imageModels: ompImages, webSearch } } })
+    await route.fulfill({
+      json: { data: { models: ompModels, imageGeneration: 'available', imageModelCount: 1, webSearch } },
+    })
   })
   await page.route('**/api/v1/connect-clients/preview', (route) => {
     const { apiKey, omp } = route.request().postDataJSON()
@@ -260,10 +277,10 @@ test('OMP clears selections across projects and ignores late discovery even with
     await page.getByRole('option', { name: new RegExp(name) }).click()
   }
   await choose('First')
-  const search = page.getByRole('switch', { name: 'Use Stravia web search' })
+  const search = page.getByRole('switch', { name: 'Stravia web search' })
+  const image = page.getByRole('switch', { name: 'Stravia image generation' })
   await search.click()
-  await page.locator('#omp-image').click()
-  await page.getByRole('option', { name: /Draw/ }).click()
+  await image.click()
   await page.locator('#omp-compaction').click()
   await page.getByRole('option', { name: /Twin.*Chat/ }).click()
   await expect(page.locator('pre')).toContainText('"compactionModel":"Chat"')
@@ -277,25 +294,30 @@ test('OMP clears selections across projects and ignores late discovery even with
   await expect(page).toHaveURL('/projects/limited/connect')
   await expect(page.locator('#cli-key')).toContainText('Last')
   await selectOmp(page)
-  await expect(page.locator('pre')).toHaveText('Last{"webSearch":false}')
+  await expect(page.locator('pre')).toHaveText('Last{"webSearch":false,"imageGeneration":false}')
   const response = page.waitForResponse('**/api/v1/connect-clients/omp-options')
   pending.resolve()
   await (await response).finished()
   await expect(page.locator('#omp-compaction')).toHaveValue('')
-  await expect(page.locator('#omp-image')).toHaveValue('')
+  await expect(image).not.toBeChecked()
   await expect(search).not.toBeChecked()
   await search.click()
-  await expect(page.locator('pre')).toHaveText('Last{"webSearch":true}')
+  await expect(page.locator('pre')).toHaveText('Last{"webSearch":true,"imageGeneration":false}')
 })
 
-test('OMP distinguishes discovery failure, missing search binding and disabled search in Chinese', async ({ page }) => {
+test('OMP distinguishes discovery failure, missing search binding and disabled tools in Chinese', async ({ page }) => {
   await setup(page, [key('Empty'), key('Chat')])
   await page.addInitScript(() => localStorage.setItem('stravia-locale', 'zh-CN'))
   let failed = true
   await page.route('**/api/v1/connect-clients/omp-options', (route) => {
     if (failed) return route.fulfill({ status: 503, json: { message: 'offline' } })
     const empty = route.request().postDataJSON().apiKey === 'sk-isolated-Empty'
-    const data = { models: empty ? [] : ompModels, imageModels: [], webSearch: empty ? 'unbound' : 'disabled' }
+    const data = {
+      models: empty ? [] : ompModels,
+      imageGeneration: empty ? 'no_models' : 'disabled',
+      imageModelCount: 0,
+      webSearch: empty ? 'unbound' : 'disabled',
+    }
     return route.fulfill({ json: { data } })
   })
   await openOmp(page)
@@ -306,25 +328,27 @@ test('OMP distinguishes discovery failure, missing search binding and disabled s
   failed = false
   await page.getByRole('button', { name: '重试' }).click()
   await expect(page.getByText('没有可用的对话模型或工具')).toBeVisible()
-  await expect(page.getByText(/此项目没有有效的搜索绑定/)).toBeVisible()
-  await expect(page.getByText(/此密钥没有可用的生图模型/)).toBeVisible()
-  const search = page.getByRole('switch', { name: '使用 Stravia 联网搜索' })
+  await expect(page.getByText('项目未绑定搜索服务')).toBeVisible()
+  await expect(page.getByText('此密钥无可用生图模型')).toBeVisible()
+  const search = page.getByRole('switch', { name: 'Stravia 联网搜索' })
+  const image = page.getByRole('switch', { name: 'Stravia 生图' })
   await expect(search).toBeDisabled()
-  await expect(page.locator('#omp-image')).toBeDisabled()
+  await expect(image).toBeDisabled()
   await expect(page.locator('pre')).toHaveCount(0)
   await page.locator('#cli-key').click()
   await page.getByRole('option', { name: /Chat/ }).click()
-  await expect(page.getByText(/此项目未启用联网搜索/)).toBeVisible()
+  await expect(page.getByText('项目未启用联网搜索')).toBeVisible()
+  await expect(page.getByText('项目未启用图片生成')).toBeVisible()
   await expect(search).toBeDisabled()
-  await expect(page.getByText(/stravia.json 含 API 密钥/)).toBeVisible()
+  await expect(image).toBeDisabled()
   await page.getByLabel('首选压缩模型', { exact: true }).click()
   await page.getByRole('option', { name: /Twin.*Chat/ }).click()
   await expect(page.getByText(/远程压缩.*其他候选模型/)).toBeVisible()
-  for (const [label, path] of [
-    ['前往模型', 'models'],
-    ['联网搜索', 'features/web-search'],
+  for (const [href, path] of [
+    ['/projects/default/features/web-search', 'features/web-search'],
+    ['/projects/default/features/media-generation', 'features/media-generation'],
   ]) {
-    await page.getByRole('link', { name: label, exact: true }).click()
+    await page.locator(`a[href="${href}"]`).click()
     await expect(page).toHaveURL(`/projects/default/${path}`)
     await page.getByRole('link', { name: '继续接入', exact: true }).click()
     await expect(page.locator('#cli-tool')).toContainText('OMP')
@@ -339,7 +363,9 @@ test('OMP can update only the installed extension after reopening without chat m
     route.fulfill({ json: { mode: 'desktop', authenticated: true, setup_authorized: false, username: null } }),
   )
   await page.route('**/api/v1/connect-clients/omp-options', (route) =>
-    route.fulfill({ json: { data: { models: [], imageModels: [], webSearch: 'disabled' } } }),
+    route.fulfill({
+      json: { data: { models: [], imageGeneration: 'disabled', imageModelCount: 0, webSearch: 'disabled' } },
+    }),
   )
   const writes: unknown[] = []
   await page.exposeFunction('__connectClient', (command: string, input: { omp?: unknown }) => {

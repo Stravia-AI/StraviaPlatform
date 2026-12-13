@@ -13,8 +13,8 @@ async function readStraviaConfig() {
   }
   if (typeof config?.host !== 'string' || !URL.canParse(config.host) ||
       typeof config.apiKey !== 'string' || !config.apiKey || /\s/.test(config.apiKey) ||
-      typeof config.webSearch !== 'boolean' ||
-      [config.imageModel, config.compactionModel].some(id => id != null && (typeof id !== 'string' || !id.trim()))) {
+      typeof config.webSearch !== 'boolean' || typeof config.imageGeneration !== 'boolean' ||
+      (config.compactionModel != null && (typeof config.compactionModel !== 'string' || !config.compactionModel.trim()))) {
     throw new Error(`Invalid Stravia configuration in ${path}`);
   }
   const url = new URL(config.host);
@@ -29,7 +29,7 @@ async function readStraviaConfig() {
   return config;
 }
 
-async function fetchStraviaModels(config) {
+async function fetchStraviaCatalog(config) {
   const response = await fetch(`${config.host}/omp/models`, {
     headers: { Authorization: `Bearer ${config.apiKey}` },
     redirect: 'error', signal: AbortSignal.timeout(15_000),
@@ -42,7 +42,7 @@ async function fetchStraviaModels(config) {
     throw new Error('Invalid Stravia model catalog response');
   }
   if (!Array.isArray(catalog?.models)) throw new Error('Missing Stravia model catalog');
-  return catalog.models.map(model => {
+  const models = catalog.models.map(model => {
     if (typeof model?.id !== 'string' || !model.id || typeof model.name !== 'string' ||
         !Array.isArray(model.input) || !model.input.includes('text')) {
       throw new Error('Invalid Stravia model');
@@ -60,26 +60,37 @@ async function fetchStraviaModels(config) {
       ...(config.compactionModel ? { compactionModel: `stravia/${config.compactionModel}` } : {}),
     };
   });
+  const rawImages = catalog.imageModels ?? [];
+  if (!Array.isArray(rawImages)) throw new Error('Invalid Stravia image model catalog');
+  const imageModels = rawImages.map(model => {
+    if (typeof model?.id !== 'string' || !model.id.trim() || typeof model?.name !== 'string') {
+      throw new Error('Invalid Stravia image model');
+    }
+    return { id: model.id, name: model.name };
+  });
+  return { models, imageModels };
 }
 
 /** User extension for omp 19.5.1. Model selection, compaction order and tool activation stay with omp. */
 export default async function stravia(pi) {
   const config = await readStraviaConfig();
-  registerStraviaTools(pi, config);
+  registerStraviaWebSearch(pi, config);
   // omp 19.5.1 restores a session before session_start and caches even an empty
   // roster under the provider name. Resolve that first snapshot with this Key,
   // not the previous account's cache, including for `omp models` and --model.
-  let startup = fetchStraviaModels(config);
+  let startup = fetchStraviaCatalog(config);
   const provider = {
     api: 'openai-responses', baseUrl: `${config.host}/v1`, apiKey: config.apiKey, authHeader: true,
     compat: { supportsStrictMode: true, statefulResponses: true },
-    fetchDynamicModels: () => startup ?? fetchStraviaModels(config),
+    fetchDynamicModels: () => (startup ?? fetchStraviaCatalog(config)).then(catalog => catalog.models),
   };
   let models;
   try {
-    models = await startup;
+    const catalog = await startup;
+    models = catalog.models;
+    registerStraviaImageGeneration(pi, config, catalog.imageModels);
   } catch (error) {
-    // Keep independent tools available during a discovery outage. Report the
+    // Keep independent web search available during a discovery outage. Report the
     // failure to omp's discovery manager rather than publishing an empty list.
     pi.registerProvider('stravia', provider);
     pi.on('session_start', (_event, ctx) => {
