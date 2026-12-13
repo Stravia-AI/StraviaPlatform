@@ -25,6 +25,9 @@ pub enum RouteTargetStatus {
         provider_id: String,
         model: String,
         state: TargetRuntimeState,
+        /// Owning Provider is administratively disabled (`is_enabled = false`) and
+        /// cannot receive routed traffic regardless of circuit state.
+        provider_disabled: bool,
         /// ADR-0073：Provider 凭据失效时置位。失效压过冷却态呈现——凭据死了
         /// 冷却无意义；与 `state` 熔断状态机正交，不新增枚举值。
         credential_invalid: bool,
@@ -204,6 +207,7 @@ impl RouteModule<'_> {
             .model_allowance_suspensions()
             .await?;
         let now_ms = chrono::Utc::now().timestamp_millis();
+        let mut provider_disabled_cache: BTreeMap<String, bool> = BTreeMap::new();
         let mut worker_runtime_cache: BTreeMap<
             String,
             Option<stravia_worker::WorkerRuntimeSnapshot>,
@@ -220,6 +224,22 @@ impl RouteModule<'_> {
                     provider_id,
                     model_id,
                 } => {
+                    let is_provider_disabled =
+                        match provider_disabled_cache.get(provider_id.as_str()) {
+                            Some(&disabled) => disabled,
+                            None => {
+                                let disabled = self
+                                    .gw
+                                    .storage
+                                    .providers()
+                                    .get(provider_id.as_str())
+                                    .await?
+                                    .is_some_and(|provider| !provider.is_enabled);
+                                provider_disabled_cache
+                                    .insert(provider_id.as_str().to_owned(), disabled);
+                                disabled
+                            }
+                        };
                     let is_cred_invalid = credential_invalid.contains(provider_id.as_str());
                     let is_allowance_suspended =
                         if allowance_suspended.contains(provider_id.as_str()) {
@@ -246,6 +266,7 @@ impl RouteModule<'_> {
                         provider_id: provider_id.into(),
                         model: model_id.into(),
                         state: status.state,
+                        provider_disabled: is_provider_disabled,
                         credential_invalid: is_cred_invalid,
                         allowance_suspended: is_allowance_suspended,
                         cooldown_remaining_ms: status.cooldown_remaining_ms,

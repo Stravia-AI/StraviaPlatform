@@ -29,6 +29,7 @@ import {
 } from '../route-targets-form.js'
 import ModelSpecification from '#lib/components/model-specification.svelte'
 import SearchCombobox from '#lib/components/search-combobox.svelte'
+import StatusIndicator from '#lib/components/status-indicator.svelte'
 import * as Alert from '#lib/components/ui/alert/index.js'
 import { Badge } from '#lib/components/ui/badge/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
@@ -60,6 +61,7 @@ interface Props {
   specification?: ModelSpecificationData
   savedRouteId: string
   providerLabel: (target: RouteTargetForm) => string
+  isProviderDisabled?: (target: RouteTargetForm) => boolean
   modelAlternatives: (members: RouteTargetForm[]) => ProviderModelSummary[]
   onPrepareModel: (member: RouteTargetForm, modelId: string) => Promise<GroupModelChange>
   onRetryInventory: (member: RouteTargetForm) => void
@@ -87,6 +89,7 @@ let {
   specification,
   savedRouteId,
   providerLabel,
+  isProviderDisabled,
   modelAlternatives,
   onPrepareModel,
   onRetryInventory,
@@ -333,15 +336,24 @@ function handleApply(): void {
         <div class="flex flex-wrap gap-1.5">
           {#each members as member (member.key)}
             {@const memberIsCustom = member.configMode === 'custom'}
+            {@const memberProviderDisabled = isProviderDisabled?.(member) ?? false}
             <button
               type="button"
+              data-provider-disabled={memberProviderDisabled ? 'true' : undefined}
               class={[
                 'inline-flex max-w-full items-center gap-1.5 rounded-md border px-2 py-1 text-xs transition-colors hover:border-primary/50 focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50',
-                memberIsCustom
-                  ? 'border-warning/50 bg-warning/[0.06] text-foreground'
-                  : 'border-border bg-card text-foreground',
+                memberProviderDisabled
+                  ? memberIsCustom
+                    ? 'border-dashed border-warning/50 bg-muted/25 text-muted-foreground'
+                    : 'border-dashed border-border bg-muted/25 text-muted-foreground'
+                  : memberIsCustom
+                    ? 'border-warning/50 bg-warning/[0.06] text-foreground'
+                    : 'border-border bg-card text-foreground',
               ]}
               onclick={() => onInspectMember(member)}>
+              {#if memberProviderDisabled}
+                <StatusIndicator compact tone="neutral" label={m.model_editor_target_status_provider_disabled()} />
+              {/if}
               <span class="max-w-[14rem] truncate font-medium">{providerLabel(member)}</span>
               {#if memberIsCustom}
                 <span class="rounded bg-warning/15 px-1 py-0.5 text-[11px] font-medium leading-none text-warning">

@@ -204,6 +204,8 @@ export interface ProviderTargetRuntimeStatus {
   provider_id: string
   model: string
   state: TargetRuntimeState
+  /** Owning Provider is administratively disabled (`is_enabled = false`). */
+  provider_disabled?: boolean
   /** ADR-0073: the owning Provider's credentials were rejected upstream. */
   credential_invalid?: boolean
   allowance_suspended?: boolean

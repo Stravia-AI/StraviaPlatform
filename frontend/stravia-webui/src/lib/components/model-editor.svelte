@@ -314,6 +314,7 @@ const workersQuery = createQuery(() => ({
 const workers = $derived(workersQueryEnabled ? (workersQuery.data ?? []) : [])
 
 const availableProviders = $derived(providersForRoutePurpose(providers, form.purpose))
+const providerById = $derived(new Map(providers.map((provider) => [provider.id, provider] as const)))
 const targetLanes = $derived(priorityLanes(targets))
 const enabledTargetCount = $derived(targets.filter((target) => target.enabled).length)
 const disabledTargets = $derived(targets.filter((target) => !target.enabled))
@@ -430,10 +431,19 @@ function targetStateLabel(state: TargetRuntimeStatus['state'], cooldownMs: numbe
     : label
 }
 
-function targetHasRuntimeError(status: TargetRuntimeStatus | undefined): boolean {
+function isTargetProviderDisabled(target: RouteTargetForm, status = targetRuntimeStatus(target)): boolean {
+  if (target.backendKind !== 'provider') return false
+  if (status?.backend_kind === 'provider' && status.provider_disabled !== undefined) {
+    return status.provider_disabled
+  }
+  const provider = providerById.get(target.providerId)
+  return Boolean(provider && !provider.is_enabled)
+}
+
+function targetHasRuntimeError(status: TargetRuntimeStatus | undefined, providerDisabled = false): boolean {
   if (!status) return false
   if (status.backend_kind === 'worker') return !status.worker_online
-  return Boolean(status.credential_invalid)
+  return !providerDisabled && Boolean(status.credential_invalid)
 }
 
 const balanceOptions = $derived<readonly SegmentedControlOption<RouteSelectionStrategy>[]>([
@@ -1904,8 +1914,11 @@ async function retryConflictAction(): Promise<void> {
 {#snippet targetStatus(target: RouteTargetForm)}
   {@const status = targetRuntimeStatus(target)}
   {@const mismatch = targetPurposeMismatch(target)}
+  {@const providerDisabled = isTargetProviderDisabled(target, status)}
   {#if mismatch}
     <StatusIndicator compact tone="error" label={m.route_purpose_mismatch()} />
+  {:else if providerDisabled}
+    <StatusIndicator compact tone="neutral" label={m.model_editor_target_status_provider_disabled()} />
   {:else if status}
     {#if status.backend_kind === 'worker'}
       {@const statusTone = !status.worker_online
@@ -1966,6 +1979,7 @@ async function retryConflictAction(): Promise<void> {
   {@const issueLabels = targetIssueLabels(target, summary)}
   {@const modelIdentity = targetModelIdentity(target, summary)}
   {@const mismatch = targetPurposeMismatch(target)}
+  {@const providerDisabled = isTargetProviderDisabled(target)}
   {@const isCustom = target.configMode === 'custom'}
   {@const hasError = mismatch || issueLabels.length > 0}
   <div class="relative min-w-0">
@@ -1976,15 +1990,18 @@ async function retryConflictAction(): Promise<void> {
       data-slot="target-card"
       data-enabled="false"
       data-backend-kind={target.backendKind}
+      data-provider-disabled={providerDisabled ? 'true' : undefined}
       data-key={target.key}
       data-config-mode={target.configMode}
       class={[
         'group flex w-full min-w-0 cursor-grab select-none flex-col items-start rounded-md border bg-background px-2.5 py-2 pr-10 text-left transition-[border-color,background-color,opacity] hover:border-primary/40 focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 active:cursor-grabbing motion-reduce:transition-none',
         hasError
           ? 'border-destructive/50 bg-destructive/[0.04]'
-          : isCustom
-            ? 'border-warning/50 bg-warning/[0.04]'
-            : 'border-border',
+          : providerDisabled
+            ? 'border-dashed border-border bg-muted/25'
+            : isCustom
+              ? 'border-warning/50 bg-warning/[0.04]'
+              : 'border-border',
         draggedKeys.has(target.key) && 'opacity-50',
       ]}
       onpointerdown={(event) => startTargetPointerDrag(event, target, false)}
@@ -2006,13 +2023,21 @@ async function retryConflictAction(): Promise<void> {
             {m.model_editor_worker_badge()}
           </span>
         {/if}
-        <span class={['min-w-0 font-medium wrap-anywhere', modelIdentity.technical && 'font-technical text-sm']}>
+        <span
+          class={[
+            'min-w-0 font-medium wrap-anywhere',
+            modelIdentity.technical && 'font-technical text-sm',
+            providerDisabled && 'text-muted-foreground',
+          ]}>
           {modelIdentity.label}
         </span>
         <span class="text-muted-foreground" aria-hidden="true">·</span>
         <span class="min-w-0 truncate text-sm text-muted-foreground">
           {targetProviderLabel(target)}
         </span>
+        {#if providerDisabled}
+          <StatusIndicator compact tone="neutral" label={m.model_editor_target_status_provider_disabled()} />
+        {/if}
         {#if disambiguatingTypeLabel}
           <span
             data-slot="target-provider-type"
@@ -2477,10 +2502,12 @@ async function retryConflictAction(): Promise<void> {
                           {@const summary = isWorker ? undefined : selectedSummary(target)}
                           {@const status = targetRuntimeStatus(target)}
                           {@const mismatch = targetPurposeMismatch(target)}
+                          {@const providerDisabled = isTargetProviderDisabled(target, status)}
                           {@const issueLabels = targetIssueLabels(target, summary)}
                           {@const modelIdentity = targetModelIdentity(target, summary)}
                           {@const isCustom = target.configMode === 'custom'}
-                          {@const hasError = mismatch || targetHasRuntimeError(status) || issueLabels.length > 0}
+                          {@const hasError =
+                            mismatch || targetHasRuntimeError(status, providerDisabled) || issueLabels.length > 0}
                           {@const isSoloTopTarget = laneIndex === 0 && lane.targets.length === 1}
                           {@const isSoloBottomTarget =
                             laneIndex === targetLanes.length - 1 && lane.targets.length === 1}
@@ -2499,15 +2526,20 @@ async function retryConflictAction(): Promise<void> {
                               data-slot="target-card"
                               data-enabled="true"
                               data-backend-kind={target.backendKind}
+                              data-provider-disabled={providerDisabled ? 'true' : undefined}
                               data-key={target.key}
                               data-config-mode={target.configMode}
                               class={[
                                 'group flex min-w-0 flex-1 basis-44 cursor-grab select-none items-start gap-1.5 rounded-md border px-1.5 py-1 text-left transition-[border-color,background-color,opacity] focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 active:cursor-grabbing data-[drag-over=true]:border-primary data-[drag-over=true]:bg-primary/10 motion-reduce:transition-none',
                                 hasError
                                   ? 'border-destructive/45 bg-destructive/[0.04]'
-                                  : isCustom
-                                    ? 'border-warning/45 bg-warning/[0.04]'
-                                    : 'border-transparent hover:bg-muted/50',
+                                  : providerDisabled
+                                    ? isCustom
+                                      ? 'border-dashed border-warning/45 bg-muted/25 hover:bg-muted/40'
+                                      : 'border-dashed border-border bg-muted/25 hover:bg-muted/40'
+                                    : isCustom
+                                      ? 'border-warning/45 bg-warning/[0.04]'
+                                      : 'border-transparent hover:bg-muted/50',
                                 draggedKeys.has(target.key) && 'opacity-50',
                               ]}
                               onpointerdown={(event) => startTargetPointerDrag(event, target, false)}
@@ -2535,7 +2567,8 @@ async function retryConflictAction(): Promise<void> {
                                   <span
                                     title={modelIdentity.label}
                                     class={[
-                                      'max-w-full truncate text-sm font-medium text-foreground',
+                                      'max-w-full truncate text-sm font-medium',
+                                      providerDisabled ? 'text-muted-foreground' : 'text-foreground',
                                       modelIdentity.technical && 'font-technical',
                                     ]}>
                                     {modelIdentity.label}
@@ -2546,7 +2579,12 @@ async function retryConflictAction(): Promise<void> {
                                     </span>
                                   {/if}
                                   <span
-                                    class="inline-flex max-w-[16rem] items-center truncate rounded border border-border/75 bg-muted/35 px-1.5 py-0.5 text-xs font-medium leading-tight text-foreground/90">
+                                    class={[
+                                      'inline-flex max-w-[16rem] items-center truncate rounded border px-1.5 py-0.5 text-xs font-medium leading-tight',
+                                      providerDisabled
+                                        ? 'border-dashed border-border/75 bg-muted/20 text-muted-foreground'
+                                        : 'border-border/75 bg-muted/35 text-foreground/90',
+                                    ]}>
                                     {targetProviderLabel(target)}
                                   </span>
                                   {#if showDisambiguatingType && groupTypeLabel}
@@ -2835,10 +2873,12 @@ async function retryConflictAction(): Promise<void> {
                                 {@const summary = selectedSummary(target)}
                                 {@const status = targetRuntimeStatus(target)}
                                 {@const mismatch = targetPurposeMismatch(target)}
+                                {@const providerDisabled = isTargetProviderDisabled(target, status)}
                                 {@const issueLabels = targetIssueLabels(target, summary)}
                                 {@const modelIdentity = targetModelIdentity(target, summary)}
                                 {@const isCustom = target.configMode === 'custom'}
-                                {@const hasError = mismatch || targetHasRuntimeError(status) || issueLabels.length > 0}
+                                {@const hasError =
+                                  mismatch || targetHasRuntimeError(status, providerDisabled) || issueLabels.length > 0}
                                 {@const timeoutDiffHint =
                                   isCustom &&
                                   target.firstTokenTimeoutSeconds !== group.sharedConfig.firstTokenTimeoutSeconds
@@ -2850,15 +2890,20 @@ async function retryConflictAction(): Promise<void> {
                                   aria-label={m.model_editor_edit_destination_value({ index: targetIndex(target) + 1 })}
                                   data-slot="target-card"
                                   data-enabled="true"
+                                  data-provider-disabled={providerDisabled ? 'true' : undefined}
                                   data-key={target.key}
                                   data-config-mode={target.configMode}
                                   class={[
                                     'group relative inline-flex max-w-full min-w-0 cursor-grab select-none flex-wrap items-center gap-1.5 rounded-md border px-2 py-1 text-sm transition-[border-color,background-color,opacity] hover:border-primary/50 focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 active:cursor-grabbing data-[drag-over=true]:border-primary data-[drag-over=true]:bg-primary/10 motion-reduce:transition-none',
                                     hasError
                                       ? 'border-destructive/50 bg-destructive/[0.04]'
-                                      : isCustom
-                                        ? 'border-warning/50 bg-warning/[0.04]'
-                                        : 'border-border bg-card',
+                                      : providerDisabled
+                                        ? isCustom
+                                          ? 'border-dashed border-warning/50 bg-muted/25'
+                                          : 'border-dashed border-border bg-muted/25'
+                                        : isCustom
+                                          ? 'border-warning/50 bg-warning/[0.04]'
+                                          : 'border-border bg-card',
                                     activeDrag?.kind === 'target' && activeDrag.key === target.key && 'opacity-50',
                                   ]}
                                   onpointerdown={(event) => startTargetPointerDrag(event, target, false)}
@@ -2874,7 +2919,11 @@ async function retryConflictAction(): Promise<void> {
 
                                   {@render targetStatus(target)}
 
-                                  <span class="min-w-0 max-w-[14rem] truncate font-medium text-foreground">
+                                  <span
+                                    class={[
+                                      'min-w-0 max-w-[14rem] truncate font-medium',
+                                      providerDisabled ? 'text-muted-foreground' : 'text-foreground',
+                                    ]}>
                                     {targetProviderLabel(target)}
                                   </span>
 
@@ -3090,6 +3139,7 @@ async function retryConflictAction(): Promise<void> {
         specification={activeGroupSummary?.specification}
         {savedRouteId}
         providerLabel={targetProviderLabel}
+        isProviderDisabled={(member: RouteTargetForm) => isTargetProviderDisabled(member)}
         modelAlternatives={(members: RouteTargetForm[]) => groupModelAlternatives(targets, members, form.purpose)}
         onPrepareModel={prepareGroupModel}
         onRetryInventory={(member: RouteTargetForm) => void loadInventory(member, false, true)}

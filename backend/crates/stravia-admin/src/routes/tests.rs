@@ -1869,6 +1869,60 @@ async fn target_statuses_combine_provider_and_exact_model_allowance_suspensions(
 }
 
 #[tokio::test]
+async fn target_statuses_report_provider_disabled_state() -> anyhow::Result<()> {
+    let (_data_dir, gateway, provider) = route_fixture().await?;
+    let admin = gateway.admin();
+    admin
+        .create_model(modality_route_input(
+            "DisabledProviderRoute",
+            &provider.id,
+            stravia_core::db::models::RoutePurpose::Inference,
+            &[("upstream-model", true)],
+        ))
+        .await?;
+
+    let enabled_statuses = serde_json::to_value(
+        admin
+            .get_model_target_statuses("DisabledProviderRoute")
+            .await?,
+    )?;
+    assert_eq!(enabled_statuses[0]["provider_disabled"], false);
+
+    admin
+        .update_provider(
+            &provider.id,
+            stravia_core::db::models::UpdateProvider {
+                is_enabled: Some(false),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let disabled_statuses = serde_json::to_value(
+        admin
+            .get_model_target_statuses("DisabledProviderRoute")
+            .await?,
+    )?;
+    assert_eq!(disabled_statuses[0]["provider_disabled"], true);
+
+    admin
+        .update_provider(
+            &provider.id,
+            stravia_core::db::models::UpdateProvider {
+                is_enabled: Some(true),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let reenabled_statuses = serde_json::to_value(
+        admin
+            .get_model_target_statuses("DisabledProviderRoute")
+            .await?,
+    )?;
+    assert_eq!(reenabled_statuses[0]["provider_disabled"], false);
+    Ok(())
+}
+
+#[tokio::test]
 async fn target_statuses_use_exact_route_id_and_never_storage_id() -> anyhow::Result<()> {
     let (_data_dir, gateway, provider) = route_fixture().await?;
     let admin = gateway.admin();

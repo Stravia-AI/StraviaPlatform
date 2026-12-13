@@ -2442,7 +2442,7 @@ test('Destination provider options filter by route purpose and keep readable nam
 
   for (const [purposeLabel, expectedOptions] of [
     ['Inference', ['Devin', 'Antigravity3']],
-    ['Web Search', ['Antigravity3', 'Staged Search']],
+    ['Web Search', ['Antigravity3', /Staged Search.*Disabled/]],
     ['Image Generation', ['Image Studio']],
   ] as const) {
     if (purposeLabel !== 'Inference') {
@@ -2481,7 +2481,7 @@ test('Destination provider options filter by route purpose and keep readable nam
     'No models from this provider support the selected purpose. Choose another provider or change the purpose.',
   )
   await providerBox.click()
-  await expect(dialog.getByRole('option')).toHaveText(['Antigravity3', 'Staged Search'])
+  await expect(dialog.getByRole('option')).toHaveText(['Antigravity3', /Staged Search.*Disabled/])
   await dialog.getByRole('option', { name: 'Antigravity3', exact: true }).click()
   await expect(providerBox).toHaveValue('Antigravity3')
 
@@ -3238,3 +3238,268 @@ test('Single-account target renders as flat row and upgrades to pooled group whe
   await expect(group).toContainText('2 accounts')
   await expect(group).toContainText('300s')
 })
+
+for (const locale of ['en-US', 'zh-CN'] as const) {
+  test(`Disabled providers are clearly marked across model routing layers, dock, and sheets (${locale})`, async ({
+    page,
+  }) => {
+    const zh = locale === 'zh-CN'
+    const disabledProviderLabel = zh ? '供应商已禁用' : 'Provider disabled'
+    const disabledStatusLabel = zh ? '已禁用' : 'Disabled'
+    const availableLabel = zh ? '正常' : 'Available'
+    const disabledNotice = zh
+      ? '该供应商已禁用，重新启用前不会接收请求。'
+      : 'This provider is disabled and will not receive requests until enabled.'
+
+    await page.addInitScript((language) => localStorage.setItem('stravia-locale', language), locale)
+    await page.setViewportSize({ width: 1280, height: 900 })
+
+    const providers = [
+      geometryProvider('codex-disabled', 'OpenAI Codex kkyy', ['inference'], {
+        vendor: 'codex',
+        protocol: 'open-responses',
+        is_enabled: false,
+      }),
+      geometryProvider('ag-active', 'Antigravity 1', ['inference'], {
+        vendor: 'antigravity',
+        protocol: 'gemini',
+        is_enabled: true,
+      }),
+      geometryProvider('ag-disabled', 'Antigravity 2', ['inference'], {
+        vendor: 'antigravity',
+        protocol: 'gemini',
+        is_enabled: false,
+      }),
+      geometryProvider('ag-batch-disabled', 'Antigravity 3', ['inference'], {
+        vendor: 'antigravity',
+        protocol: 'gemini',
+        is_enabled: false,
+      }),
+    ]
+    const descriptors = [
+      { provider_id: 'codex', display_name: 'Codex' },
+      { provider_id: 'antigravity', display_name: 'Antigravity' },
+    ]
+    const codexSummary = {
+      id: 'gpt-6.3-astra',
+      name: 'GPT-6.3-Astra',
+      available: true,
+      route_purposes: ['inference'],
+      specification: { context_window: 272_000, modalities: { input: ['text'], output: ['text'] } },
+    }
+    const agSummary = {
+      id: 'gemini-4-neon',
+      name: 'Gemini 4 Neon',
+      available: true,
+      route_purposes: ['inference'],
+      specification: { context_window: 512_000, modalities: { input: ['text'], output: ['text'] } },
+    }
+    const saved = {
+      id: 'disabled-provider-route',
+      model_id: 'disabled-provider-route',
+      display_name: 'Disabled Provider Route',
+      balance: 'traffic_equalization',
+      purpose: 'inference',
+      web_search_bound: false,
+      is_enabled: true,
+      supported_thinking_levels: [],
+      created_at: '2026-08-17T00:00:00Z',
+      targets: [
+        {
+          id: 'target-flat-disabled',
+          backend_kind: 'provider',
+          purpose_mismatch: false,
+          route_purposes: ['inference'],
+          model_id: 'disabled-provider-route',
+          provider_id: 'codex-disabled',
+          model: 'gpt-6.3-astra',
+          model_name: 'GPT-6.3-Astra',
+          enabled: true,
+          priority: 20,
+          first_token_timeout_ms: 120_000,
+          target_retry_budget: 5,
+          target_cooldown_ms: 120_000,
+          config_mode: 'shared',
+          created_at: '2026-08-17T00:00:00Z',
+          thinking_level_map: [],
+        },
+        {
+          id: 'target-pool-active',
+          backend_kind: 'provider',
+          purpose_mismatch: false,
+          route_purposes: ['inference'],
+          model_id: 'disabled-provider-route',
+          provider_id: 'ag-active',
+          model: 'gemini-4-neon',
+          model_name: 'Gemini 4 Neon',
+          enabled: true,
+          priority: 10,
+          first_token_timeout_ms: 120_000,
+          target_retry_budget: 5,
+          target_cooldown_ms: 120_000,
+          config_mode: 'shared',
+          created_at: '2026-08-17T00:00:00Z',
+          thinking_level_map: [],
+        },
+        {
+          id: 'target-pool-disabled',
+          backend_kind: 'provider',
+          purpose_mismatch: false,
+          route_purposes: ['inference'],
+          model_id: 'disabled-provider-route',
+          provider_id: 'ag-disabled',
+          model: 'gemini-4-neon',
+          model_name: 'Gemini 4 Neon',
+          enabled: true,
+          priority: 10,
+          first_token_timeout_ms: 120_000,
+          target_retry_budget: 5,
+          target_cooldown_ms: 120_000,
+          config_mode: 'shared',
+          created_at: '2026-08-17T00:00:00Z',
+          thinking_level_map: [],
+        },
+        {
+          id: 'target-dock-disabled',
+          backend_kind: 'provider',
+          purpose_mismatch: false,
+          route_purposes: ['inference'],
+          model_id: 'disabled-provider-route',
+          provider_id: 'codex-disabled',
+          model: 'gpt-6.3-astra',
+          model_name: 'GPT-6.3-Astra',
+          enabled: false,
+          priority: 0,
+          first_token_timeout_ms: 120_000,
+          target_retry_budget: 5,
+          target_cooldown_ms: 120_000,
+          config_mode: 'shared',
+          created_at: '2026-08-17T00:00:00Z',
+          thinking_level_map: [],
+        },
+      ],
+    }
+
+    let flatProviderDisabled = true
+    await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: providers } }))
+    await page.route('**/api/v1/vendors', (route) => route.fulfill({ json: { data: descriptors } }))
+    await page.route('**/api/v1/providers/codex-disabled/models', (route) =>
+      route.fulfill({ json: { data: { models: [codexSummary] } } }),
+    )
+    await page.route('**/api/v1/providers/ag-*/models', (route) =>
+      route.fulfill({ json: { data: { models: [agSummary] } } }),
+    )
+    await page.route('**/api/v1/providers/*/model?*', (route) =>
+      route.fulfill({ json: { data: { id: 'gpt-6.3-astra', metadata: {}, thinking_level_map: [] } } }),
+    )
+    await page.route('**/api/v1/models/disabled-provider-route', (route) => route.fulfill({ json: { data: saved } }))
+    await page.route('**/api/v1/models/disabled-provider-route/target-statuses', (route) =>
+      route.fulfill({
+        json: {
+          data: [
+            {
+              target_id: 'target-flat-disabled',
+              backend_kind: 'provider',
+              provider_id: 'codex-disabled',
+              model: 'gpt-6.3-astra',
+              state: 'available',
+              provider_disabled: flatProviderDisabled,
+              credential_invalid: false,
+              allowance_suspended: false,
+              cooldown_remaining_ms: null,
+            },
+            {
+              target_id: 'target-pool-active',
+              backend_kind: 'provider',
+              provider_id: 'ag-active',
+              model: 'gemini-4-neon',
+              state: 'available',
+              provider_disabled: false,
+              credential_invalid: false,
+              allowance_suspended: false,
+              cooldown_remaining_ms: null,
+            },
+            {
+              target_id: 'target-pool-disabled',
+              backend_kind: 'provider',
+              provider_id: 'ag-disabled',
+              model: 'gemini-4-neon',
+              state: 'available',
+              provider_disabled: true,
+              credential_invalid: false,
+              allowance_suspended: false,
+              cooldown_remaining_ms: null,
+            },
+          ],
+        },
+      }),
+    )
+
+    await page.goto('/models/disabled-provider-route')
+
+    // 1. Flat single target with disabled provider shows neutral "Provider disabled" instead of green "Available".
+    const flatCard = page.locator('[data-slot="target-card"][data-key="target-1"]')
+    await expect(flatCard).toHaveAttribute('data-provider-disabled', 'true')
+    await expect(flatCard.getByRole('status')).toHaveText(disabledProviderLabel)
+    await expect(flatCard.getByRole('status')).toHaveAttribute('data-tone', 'neutral')
+
+    // 2. Pooled group marks only the disabled account pill while enabled sibling remains healthy.
+    const activePill = page.locator('[data-slot="target-card"][data-key="target-2"]')
+    await expect(activePill).not.toHaveAttribute('data-provider-disabled', 'true')
+    await expect(activePill.getByRole('status')).toHaveText(availableLabel)
+    await expect(activePill.getByRole('status')).toHaveAttribute('data-tone', 'healthy')
+
+    const disabledPill = page.locator('[data-slot="target-card"][data-key="target-3"]')
+    await expect(disabledPill).toHaveAttribute('data-provider-disabled', 'true')
+    await expect(disabledPill.getByRole('status')).toHaveText(disabledProviderLabel)
+    await expect(disabledPill.getByRole('status')).toHaveAttribute('data-tone', 'neutral')
+
+    // 3. Disabled dock target also surfaces provider-disabled status.
+    const dockCard = page.locator('[data-slot="target-card"][data-key="target-4"]')
+    await expect(dockCard).toHaveAttribute('data-provider-disabled', 'true')
+    await expect(dockCard.getByRole('status')).toHaveText(disabledProviderLabel)
+
+    // 4. TargetDetailSheet displays disabled notice and marks disabled providers in combobox.
+    await flatCard.click()
+    const detailSheet = page.locator('[data-slot="target-detail-sheet"]')
+    await expect(detailSheet).toBeVisible()
+    await expect(detailSheet.locator('[data-slot="target-provider-disabled-notice"]')).toContainText(disabledNotice)
+    const providerCombobox = detailSheet.getByRole('combobox', {
+      name: zh ? '请求目标 1 的供应商' : 'Destination 1 provider',
+      exact: true,
+    })
+    await providerCombobox.click()
+    await expect(
+      detailSheet.getByRole('option', { name: new RegExp(`OpenAI Codex kkyy.*${disabledStatusLabel}`) }),
+    ).toBeVisible()
+    await page.keyboard.press('Escape')
+    await detailSheet.getByRole('button', { name: zh ? '取消' : 'Cancel', exact: true }).click()
+    await expect(detailSheet).toHaveCount(0)
+
+    // 5. GroupConfigSheet marks disabled member chip.
+    const pooledGroup = page.locator('[data-slot="target-model-group"][data-model="gemini-4-neon"]')
+    await pooledGroup.getByRole('button', { name: zh ? '组配置' : 'Group config', exact: true }).click()
+    const groupSheet = page.locator('[data-slot="group-config-sheet"]')
+    await expect(groupSheet).toBeVisible()
+    const disabledMemberBtn = groupSheet.locator('button[data-provider-disabled="true"]')
+    await expect(disabledMemberBtn).toContainText('Antigravity 2')
+    await expect(disabledMemberBtn).toContainText(disabledProviderLabel)
+    await groupSheet.getByRole('button', { name: zh ? '取消' : 'Cancel', exact: true }).click()
+    await expect(groupSheet).toHaveCount(0)
+
+    // 6. BatchAddSheet marks disabled candidate providers.
+    await pooledGroup.getByRole('button', { name: zh ? '加账号' : 'Add accounts', exact: true }).click()
+    const batchSheet = page.locator('[data-slot="batch-add-sheet"]')
+    await expect(batchSheet).toBeVisible()
+    const candidateRow = batchSheet.locator('label').filter({ hasText: 'Antigravity 3' })
+    await expect(candidateRow).toContainText(disabledStatusLabel)
+    await batchSheet.getByRole('button', { name: zh ? '取消' : 'Cancel', exact: true }).click()
+    await expect(batchSheet).toHaveCount(0)
+
+    // 7. Live status refresh flips flat card back to healthy once provider is re-enabled upstream.
+    flatProviderDisabled = false
+    await expect(flatCard).not.toHaveAttribute('data-provider-disabled', 'true')
+    await expect(flatCard.getByRole('status')).toHaveText(availableLabel)
+    await expect(flatCard.getByRole('status')).toHaveAttribute('data-tone', 'healthy')
+  })
+}
