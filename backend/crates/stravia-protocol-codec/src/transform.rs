@@ -232,7 +232,11 @@ fn item_unconditionally_encodes_for_open_responses(
     item: &stravia_runtime_contract::protocol::ir::AiItem,
 ) -> bool {
     use stravia_runtime_contract::protocol::ir::{ContentBlock, MessageContent, Role};
-    if item.is_compaction() || item.is_compaction_trigger() || item.item_reference().is_some() {
+    if item.is_compaction()
+        || item.is_compaction_trigger()
+        || item.is_configuration_update()
+        || item.item_reference().is_some()
+    {
         return true;
     }
     if !matches!(
@@ -827,6 +831,44 @@ fn prune_request(
     use stravia_runtime_contract::protocol::ir::{ResponseFormat, ToolChoice};
     // Normalize before dropping foreign protocol fidelity state.
     request.normalize_parameters();
+    if pair.egress.protocol != Protocol::OpenResponses {
+        request.fold_configuration_updates_with_removals(|index| {
+            if let Some(removed) = removed.as_deref_mut() {
+                removed.push(index);
+            }
+        });
+    } else if request.has_configuration_updates() {
+        let mut index = 0;
+        request.items.retain_mut(|item| {
+            let original_index = index;
+            index += 1;
+            let Some(update) = item.configuration_update_mut() else {
+                return true;
+            };
+            if let Some(reasoning) = update.reasoning.as_mut() {
+                if !capabilities.reasoning {
+                    update.reasoning = None;
+                } else if reasoning.target_control.as_ref().is_some_and(|control| {
+                    !thinking_control_representable(pair.egress.protocol, control)
+                }) {
+                    reasoning.target_control = None;
+                }
+            }
+            if !capabilities.structured_output
+                || matches!(update.response_format, Some(ResponseFormat::JsonObject))
+            {
+                update.response_format = None;
+            }
+            if update.is_empty() {
+                if let Some(removed) = removed.as_deref_mut() {
+                    removed.push(original_index);
+                }
+                false
+            } else {
+                true
+            }
+        });
+    }
     if request
         .reasoning
         .target_control
@@ -1015,6 +1057,7 @@ fn prune_item(
             || target == Protocol::OpenResponses
                 && (item.is_compaction()
                     || item.is_compaction_trigger()
+                    || item.is_configuration_update()
                     || item.unknown_ref().is_some()
                     || item.function_call_output_ref().is_some())
         {
@@ -1101,6 +1144,7 @@ fn retain_pruned_item(
     if target == Protocol::OpenResponses
         && (item.is_compaction()
             || item.is_compaction_trigger()
+            || item.is_configuration_update()
             || item.unknown_ref().is_some()
             || item.function_call_output_ref().is_some())
     {
@@ -1270,6 +1314,7 @@ fn item_block_representable(
                 | ContentBlock::PlatformToolActivity(_)
                 | ContentBlock::Compaction { .. }
                 | ContentBlock::CompactionTrigger { .. }
+                | ContentBlock::ConfigurationUpdate(_)
         ))
 }
 
@@ -1284,6 +1329,7 @@ fn item_needs_pruning(
     let passthrough = target == Protocol::OpenResponses
         && (item.is_compaction()
             || item.is_compaction_trigger()
+            || item.is_configuration_update()
             || item.unknown_ref().is_some()
             || item.function_call_output_ref().is_some());
     if item.tool_call_id.is_some() && !tools_supported {
@@ -1453,7 +1499,7 @@ fn request_block_representable(
 fn open_responses_output_item_representable(
     item: &stravia_runtime_contract::protocol::ir::AiItem,
 ) -> bool {
-    if item.is_compaction() || item.is_compaction_trigger() {
+    if item.is_compaction() || item.is_compaction_trigger() || item.is_configuration_update() {
         return true;
     }
     if let Some(raw) = item.unknown_ref() {

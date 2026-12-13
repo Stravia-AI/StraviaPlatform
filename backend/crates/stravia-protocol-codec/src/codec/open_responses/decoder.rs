@@ -485,37 +485,47 @@ fn validate_field_types(obj: &serde_json::Map<String, Value>) -> Result<()> {
         anyhow::bail!("'tool_choice' must be a string, object, or null");
     }
     if let Some(reasoning) = obj.get("reasoning").and_then(Value::as_object) {
-        if let Some(value) = reasoning.get("effort")
-            && !value.is_null()
-            && !value.as_str().is_some_and(|value| {
-                matches!(
-                    value,
-                    "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
-                )
-            })
-        {
-            anyhow::bail!("unsupported 'reasoning.effort' value");
-        }
-        if let Some(value) = reasoning.get("summary")
-            && !value.is_null()
-            && !value.is_string()
-        {
-            anyhow::bail!("'reasoning.summary' must be a string or null");
-        }
+        validate_reasoning_object(reasoning)?;
     }
 
     if let Some(text) = obj.get("text").and_then(Value::as_object) {
-        if let Some(verbosity) = text.get("verbosity")
-            && !verbosity.is_null()
-            && !verbosity
-                .as_str()
-                .is_some_and(|value| matches!(value, "low" | "medium" | "high"))
-        {
-            anyhow::bail!("unsupported 'text.verbosity' value");
-        }
-        if let Some(format) = text.get("format") {
-            validate_text_format(format)?;
-        }
+        validate_text_object(text)?;
+    }
+    Ok(())
+}
+
+fn validate_reasoning_object(reasoning: &serde_json::Map<String, Value>) -> Result<()> {
+    if let Some(value) = reasoning.get("effort")
+        && !value.is_null()
+        && !value.as_str().is_some_and(|value| {
+            matches!(
+                value,
+                "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+            )
+        })
+    {
+        anyhow::bail!("unsupported 'reasoning.effort' value");
+    }
+    if let Some(value) = reasoning.get("summary")
+        && !value.is_null()
+        && !value.is_string()
+    {
+        anyhow::bail!("'reasoning.summary' must be a string or null");
+    }
+    Ok(())
+}
+
+fn validate_text_object(text: &serde_json::Map<String, Value>) -> Result<()> {
+    if let Some(verbosity) = text.get("verbosity")
+        && !verbosity.is_null()
+        && !verbosity
+            .as_str()
+            .is_some_and(|value| matches!(value, "low" | "medium" | "high"))
+    {
+        anyhow::bail!("unsupported 'text.verbosity' value");
+    }
+    if let Some(format) = text.get("format") {
+        validate_text_format(format)?;
     }
     Ok(())
 }
@@ -610,7 +620,11 @@ fn is_item_reference(item: &Value) -> bool {
 pub(super) fn set_input_graph_metadata(item: &mut AiItem, wire: &Value) {
     // Raw items already preserve every wire field. Copying their payload into
     // graph metadata duplicates media outside the content externalization path.
-    if !item.is_compaction() && !item.is_compaction_trigger() && item.unknown_ref().is_none() {
+    if !item.is_compaction()
+        && !item.is_compaction_trigger()
+        && !item.is_configuration_update()
+        && item.unknown_ref().is_none()
+    {
         let extras: serde_json::Map<String, Value> = wire
             .as_object()
             .into_iter()
@@ -879,6 +893,8 @@ pub fn decode_input_item(item: &Value) -> Result<Option<AiItem>> {
             Ok(None)
         }
 
+        "configuration_update" => decode_configuration_update_item(item),
+
         "message" => decode_message_item(item, false),
         other if super::is_registered_extension_item(other) => {
             super::validate_extension_item(item, true)?;
@@ -1042,6 +1058,79 @@ fn decode_standalone_tool_output(item: &Value, item_type: &str) -> Result<AiItem
         AiItemAudience::Provider,
     );
     Ok(message)
+}
+
+fn decode_configuration_update_item(item: &Value) -> Result<Option<AiItem>> {
+    let obj = item
+        .as_object()
+        .ok_or_else(|| anyhow::anyhow!("configuration_update item must be an object"))?;
+    if obj
+        .get("id")
+        .is_some_and(|id| !id.is_null() && id.as_str().is_none_or(str::is_empty))
+    {
+        anyhow::bail!("configuration_update item id must be a non-empty string or null");
+    }
+
+    let reasoning = match obj.get("reasoning") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let reasoning_obj = value.as_object().ok_or_else(|| {
+                anyhow::anyhow!("configuration_update 'reasoning' must be an object or null")
+            })?;
+            validate_reasoning_object(reasoning_obj)?;
+            let summary = reasoning_obj
+                .get("summary")
+                .and_then(|value| serde_json::from_value(value.clone()).ok());
+            let level = reasoning_obj
+                .get("effort")
+                .and_then(Value::as_str)
+                .map(stravia_runtime_contract::thinking::ThinkingLevel::from_wire)
+                .transpose()?;
+            if level.is_some() || summary.is_some() {
+                Some(ReasoningConfig {
+                    summary,
+                    level,
+                    target_control: None,
+                })
+            } else {
+                None
+            }
+        }
+    };
+
+    let (response_format, verbosity) = match obj.get("text") {
+        None | Some(Value::Null) => (None, None),
+        Some(value) => {
+            let text_obj = value.as_object().ok_or_else(|| {
+                anyhow::anyhow!("configuration_update 'text' must be an object or null")
+            })?;
+            validate_text_object(text_obj)?;
+            let format = parse_response_format(Some(value))?;
+            let verbosity = text_obj
+                .get("verbosity")
+                .and_then(Value::as_str)
+                .map(|value| match value {
+                    "low" => stravia_runtime_contract::protocol::ir::Verbosity::Low,
+                    "medium" => stravia_runtime_contract::protocol::ir::Verbosity::Medium,
+                    "high" => stravia_runtime_contract::protocol::ir::Verbosity::High,
+                    _ => unreachable!("validated text.verbosity"),
+                });
+            (format, verbosity)
+        }
+    };
+
+    let update = stravia_runtime_contract::protocol::ir::ConfigurationUpdate {
+        reasoning,
+        response_format,
+        verbosity,
+    };
+    anyhow::ensure!(
+        !update.is_empty(),
+        "configuration_update item requires at least one reasoning or text setting"
+    );
+    let mut canonical = AiItem::configuration_update(update);
+    set_input_graph_metadata(&mut canonical, item);
+    Ok(Some(canonical))
 }
 
 fn decode_message_item(item: &Value, allow_video: bool) -> Result<Option<AiItem>> {

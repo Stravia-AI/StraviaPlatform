@@ -30,6 +30,7 @@ impl ResponsesEncoder {
         req.normalize_parameters();
         validate_target_thinking_control(&req)?;
         let mut input: Vec<Value> = Vec::new();
+        let mut config_update_enables_reasoning = false;
 
         for mut item in std::mem::take(&mut req.items) {
             observe_gap(input.len());
@@ -45,6 +46,19 @@ impl ResponsesEncoder {
                     "type": "item_reference",
                     "id": reference_id,
                 }));
+                continue;
+            }
+            if let Some(update) = item.configuration_update_ref() {
+                if let Some(reasoning) = update.reasoning.as_ref() {
+                    let enabled = match reasoning.target_control.as_ref() {
+                        Some(control) => !control.is_hidden() && !control.is_off(),
+                        None => reasoning.is_enabled(),
+                    };
+                    if enabled {
+                        config_update_enables_reasoning = true;
+                    }
+                }
+                input.push(encode_configuration_update_item(&item, update));
                 continue;
             }
             // Chat `reasoning_content` 与 tool calls 共享同一条 assistant 条目，
@@ -209,6 +223,7 @@ impl ResponsesEncoder {
         insert_owned_request_control_fields(
             body.as_object_mut().expect("request body is an object"),
             req,
+            config_update_enables_reasoning,
         );
 
         crate::codec::control_projection::project_request(
@@ -266,6 +281,7 @@ pub fn effective_response_profile_from_request(req: &AiRequest) -> Value {
 fn insert_owned_request_control_fields(
     obj: &mut serde_json::Map<String, Value>,
     mut req: AiRequest,
+    config_update_enables_reasoning: bool,
 ) {
     let foreign_ingress = req.meta.source_protocol.is_some_and(|protocol| {
         protocol != stravia_runtime_contract::protocol::ids::OPEN_RESPONSES_2026_04_24
@@ -274,7 +290,7 @@ fn insert_owned_request_control_fields(
     let format = req.response_format.take();
     let tool_choice = req.tool_choice.take();
     let native_tools = std::mem::take(&mut req.parameters.native_tools);
-    insert_request_control_fields(obj, &req);
+    insert_request_control_fields_with_extra_reasoning(obj, &req, config_update_enables_reasoning);
     if let Some(tools) = tools {
         let encoded = tools
             .into_iter()
@@ -344,6 +360,22 @@ fn insert_owned_request_control_fields(
 }
 
 fn insert_request_control_fields(obj: &mut serde_json::Map<String, Value>, req: &AiRequest) {
+    let config_update_enables_reasoning = req.items.iter().any(|item| {
+        item.configuration_update_ref()
+            .and_then(|update| update.reasoning.as_ref())
+            .is_some_and(|reasoning| match reasoning.target_control.as_ref() {
+                Some(control) => !control.is_hidden() && !control.is_off(),
+                None => reasoning.is_enabled(),
+            })
+    });
+    insert_request_control_fields_with_extra_reasoning(obj, req, config_update_enables_reasoning);
+}
+
+fn insert_request_control_fields_with_extra_reasoning(
+    obj: &mut serde_json::Map<String, Value>,
+    req: &AiRequest,
+    config_update_enables_reasoning: bool,
+) {
     obj.insert("store".into(), req.parameters.store.unwrap_or(false).into());
     if let Some(instructions) = &req.instructions {
         obj.insert("instructions".into(), Value::String(instructions.clone()));
@@ -495,10 +527,11 @@ fn insert_request_control_fields(obj: &mut serde_json::Map<String, Value>, req: 
         };
         obj.insert(key.into(), Value::String(id.clone()));
     }
-    let reasoning_enabled = match req.reasoning.target_control.as_ref() {
-        Some(control) => !control.is_hidden() && !control.is_off(),
-        None => req.reasoning.is_enabled(),
-    };
+    let reasoning_enabled = config_update_enables_reasoning
+        || match req.reasoning.target_control.as_ref() {
+            Some(control) => !control.is_hidden() && !control.is_off(),
+            None => req.reasoning.is_enabled(),
+        };
     let mut include = Vec::new();
     if parameters.store != Some(true) && reasoning_enabled {
         include.push(Value::String("reasoning.encrypted_content".into()));
@@ -577,8 +610,10 @@ fn insert_request_control_fields(obj: &mut serde_json::Map<String, Value>, req: 
     }
 }
 
-fn validate_target_thinking_control(req: &AiRequest) -> anyhow::Result<()> {
-    let Some(control) = req.reasoning.target_control.as_ref() else {
+fn validate_one_target_thinking_control(
+    control: Option<&stravia_runtime_contract::thinking::TargetThinkingControl>,
+) -> anyhow::Result<()> {
+    let Some(control) = control else {
         return Ok(());
     };
     match control {
@@ -587,6 +622,101 @@ fn validate_target_thinking_control(req: &AiRequest) -> anyhow::Result<()> {
             anyhow::bail!("Open Responses cannot represent Target Thinking Control {control:?}")
         }
     }
+}
+
+fn validate_target_thinking_control(req: &AiRequest) -> anyhow::Result<()> {
+    validate_one_target_thinking_control(req.reasoning.target_control.as_ref())?;
+    for item in &req.items {
+        if let Some(update) = item.configuration_update_ref()
+            && let Some(reasoning) = update.reasoning.as_ref()
+        {
+            validate_one_target_thinking_control(reasoning.target_control.as_ref())?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn encode_configuration_update_item(
+    item: &stravia_runtime_contract::protocol::ir::AiItem,
+    update: &stravia_runtime_contract::protocol::ir::ConfigurationUpdate,
+) -> Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("type".into(), Value::String("configuration_update".into()));
+    if let Some(id) = item.id_ref() {
+        obj.insert("id".into(), Value::String(id.to_owned()));
+    }
+    if let Some(reasoning_cfg) = update.reasoning.as_ref() {
+        let mut reasoning = serde_json::Map::new();
+        if let Some(control) = reasoning_cfg.target_control.as_ref() {
+            if let Some(effort) = control.effort_value()
+                && !effort.is_empty()
+            {
+                reasoning.insert("effort".into(), Value::String(effort.into()));
+            }
+        } else if let Some(level) = reasoning_cfg.level {
+            reasoning.insert(
+                "effort".into(),
+                Value::String(
+                    if level == stravia_runtime_contract::thinking::ThinkingLevel::Off {
+                        "none"
+                    } else {
+                        level.as_str()
+                    }
+                    .into(),
+                ),
+            );
+        }
+        if let Some(summary) = reasoning_cfg.summary
+            && summary != stravia_runtime_contract::protocol::ir::ReasoningSummary::None
+        {
+            reasoning.insert(
+                "summary".into(),
+                serde_json::to_value(summary).expect("summary serializes"),
+            );
+        }
+        if !reasoning.is_empty() {
+            obj.insert("reasoning".into(), Value::Object(reasoning));
+        }
+    }
+    let mut text = serde_json::Map::new();
+    if let Some(format) = update.response_format.as_ref() {
+        let encoded = match format {
+            ResponseFormat::Text => serde_json::json!({"type": "text"}),
+            ResponseFormat::JsonSchema {
+                name,
+                description,
+                schema,
+                strict,
+            } => {
+                let mut encoded = serde_json::json!({
+                    "type": "json_schema",
+                    "name": name,
+                    "schema": schema,
+                });
+                if let Some(description) = description {
+                    encoded["description"] = Value::String(description.clone());
+                }
+                if let Some(strict) = strict {
+                    encoded["strict"] = Value::Bool(*strict);
+                }
+                encoded
+            }
+            ResponseFormat::JsonObject => Value::Null,
+        };
+        if !encoded.is_null() {
+            text.insert("format".into(), encoded);
+        }
+    }
+    if let Some(verbosity) = update.verbosity {
+        text.insert(
+            "verbosity".into(),
+            serde_json::to_value(verbosity).expect("verbosity serializes"),
+        );
+    }
+    if !text.is_empty() {
+        obj.insert("text".into(), Value::Object(text));
+    }
+    Value::Object(obj)
 }
 
 fn take_native_compaction_item(

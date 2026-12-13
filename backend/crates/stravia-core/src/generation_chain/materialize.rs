@@ -1199,6 +1199,15 @@ fn block_retained_bytes(block: &ContentBlock) -> usize {
             bytes.saturating_add(encrypted_content.len())
         }
         ContentBlock::CompactionTrigger {} => bytes,
+        ContentBlock::ConfigurationUpdate(update) => {
+            let mut total = bytes;
+            if let Some(format) = &update.response_format
+                && let Ok(value) = serde_json::to_value(format)
+            {
+                total = total.saturating_add(json_retained_bytes(&value));
+            }
+            total
+        }
         ContentBlock::RedactedThinking { data } => bytes.saturating_add(data.len()),
         ContentBlock::PlatformToolActivity(activity) => bytes
             .saturating_add(activity.activity_id.len())

@@ -151,6 +151,8 @@ pub enum ContentBlock {
     },
     /// Codex remote-v2 request control at its position in the input window.
     CompactionTrigger {},
+    /// Mid-conversation Open Responses `configuration_update` control item.
+    ConfigurationUpdate(Box<ConfigurationUpdate>),
     /// Redacted thinking block (Anthropic `RedactedThinkingBlockParam`).
     RedactedThinking {
         data: String,
@@ -788,6 +790,43 @@ impl AiItem {
     pub fn is_compaction_trigger(&self) -> bool {
         matches!(&self.content, MessageContent::Blocks(blocks)
             if matches!(blocks.as_slice(), [ContentBlock::CompactionTrigger {}]))
+    }
+
+    pub fn is_configuration_update(&self) -> bool {
+        matches!(&self.content, MessageContent::Blocks(blocks)
+            if matches!(blocks.as_slice(), [ContentBlock::ConfigurationUpdate(_)]))
+    }
+
+    pub fn configuration_update_ref(&self) -> Option<&ConfigurationUpdate> {
+        let MessageContent::Blocks(blocks) = &self.content else {
+            return None;
+        };
+        match blocks.as_slice() {
+            [ContentBlock::ConfigurationUpdate(update)] => Some(update),
+            _ => None,
+        }
+    }
+
+    pub fn configuration_update_mut(&mut self) -> Option<&mut ConfigurationUpdate> {
+        let MessageContent::Blocks(blocks) = &mut self.content else {
+            return None;
+        };
+        match blocks.as_mut_slice() {
+            [ContentBlock::ConfigurationUpdate(update)] => Some(update),
+            _ => None,
+        }
+    }
+
+    pub fn configuration_update(update: ConfigurationUpdate) -> Self {
+        Self {
+            role: Role::System,
+            content: MessageContent::Blocks(vec![ContentBlock::ConfigurationUpdate(Box::new(
+                update,
+            ))]),
+            tool_calls: None,
+            tool_call_id: None,
+            meta: None,
+        }
     }
 
     pub fn canonical_id(&self) -> Option<&CanonicalItemId> {
@@ -1500,6 +1539,55 @@ impl From<ReasoningConfigWire> for ReasoningConfig {
     }
 }
 
+/// Mid-conversation Open Responses `configuration_update` control payload.
+///
+/// Updates effective reasoning and/or text settings at its position in `input[]`
+/// without mutating top-level request controls so prompt cache prefixes remain intact
+/// on supporting upstreams.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ConfigurationUpdate {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<ReasoningConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_format: Option<ResponseFormat>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verbosity: Option<super::parameters::Verbosity>,
+}
+
+impl ConfigurationUpdate {
+    /// Returns `true` when no configuration field is populated.
+    pub fn is_empty(&self) -> bool {
+        let has_reasoning = self.reasoning.as_ref().is_some_and(|reasoning| {
+            reasoning.level.is_some()
+                || reasoning.summary.is_some()
+                || reasoning.target_control.is_some()
+        });
+        !has_reasoning && self.response_format.is_none() && self.verbosity.is_none()
+    }
+
+    /// Merges a later `ConfigurationUpdate` into `self` in conversation order.
+    pub fn merge_from(&mut self, newer: &Self) {
+        if let Some(reasoning) = &newer.reasoning {
+            let target = self.reasoning.get_or_insert_with(ReasoningConfig::default);
+            if reasoning.level.is_some() {
+                target.level = reasoning.level;
+                target.target_control = reasoning.target_control.clone();
+            } else if reasoning.target_control.is_some() {
+                target.target_control = reasoning.target_control.clone();
+            }
+            if reasoning.summary.is_some() {
+                target.summary = reasoning.summary;
+            }
+        }
+        if let Some(format) = &newer.response_format {
+            self.response_format = Some(format.clone());
+        }
+        if let Some(verbosity) = newer.verbosity {
+            self.verbosity = Some(verbosity);
+        }
+    }
+}
+
 // ── Response format ───────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize)]
@@ -1856,6 +1944,78 @@ impl AiRequest {
     /// 返回唯一平台输出模态；不从源协议的副本恢复。
     pub fn modalities(&self) -> Option<&Vec<super::parameters::Modality>> {
         self.parameters.modalities.as_ref()
+    }
+
+    /// Returns `true` when `items` contains any inline `configuration_update` control item.
+    pub fn has_configuration_updates(&self) -> bool {
+        self.items.iter().any(AiItem::is_configuration_update)
+    }
+
+    /// Applies one `ConfigurationUpdate` onto top-level request controls.
+    pub fn apply_configuration_update(&mut self, update: &ConfigurationUpdate) {
+        if let Some(reasoning) = &update.reasoning {
+            if reasoning.level.is_some() {
+                self.reasoning.level = reasoning.level;
+                self.reasoning.target_control = reasoning.target_control.clone();
+            } else if reasoning.target_control.is_some() {
+                self.reasoning.target_control = reasoning.target_control.clone();
+            }
+            if reasoning.summary.is_some() {
+                self.reasoning.summary = reasoning.summary;
+            }
+        }
+        if let Some(format) = &update.response_format {
+            self.response_format = Some(format.clone());
+        }
+        if let Some(verbosity) = update.verbosity {
+            self.parameters.verbosity = Some(verbosity);
+        }
+    }
+
+    /// Computes the merged effect of all inline `configuration_update` items without mutating `self`.
+    pub fn effective_configuration_update(&self) -> Option<ConfigurationUpdate> {
+        let mut merged: Option<ConfigurationUpdate> = None;
+        for item in &self.items {
+            if let Some(update) = item.configuration_update_ref() {
+                merged
+                    .get_or_insert_with(ConfigurationUpdate::default)
+                    .merge_from(update);
+            }
+        }
+        merged
+    }
+
+    /// Folds inline `configuration_update` items onto top-level controls in order and removes them.
+    ///
+    /// Calls `on_removed` with each removed item's original index in `self.items`.
+    /// Returns `true` if at least one `configuration_update` item was folded and removed.
+    pub fn fold_configuration_updates_with_removals(
+        &mut self,
+        mut on_removed: impl FnMut(usize),
+    ) -> bool {
+        if !self.has_configuration_updates() {
+            return false;
+        }
+        let mut merged = ConfigurationUpdate::default();
+        let mut index = 0;
+        self.items.retain(|item| {
+            let original_index = index;
+            index += 1;
+            if let Some(update) = item.configuration_update_ref() {
+                merged.merge_from(update);
+                on_removed(original_index);
+                false
+            } else {
+                true
+            }
+        });
+        self.apply_configuration_update(&merged);
+        true
+    }
+
+    /// Folds inline `configuration_update` items onto top-level controls and removes them.
+    pub fn fold_configuration_updates(&mut self) -> bool {
+        self.fold_configuration_updates_with_removals(|_| {})
     }
 }
 

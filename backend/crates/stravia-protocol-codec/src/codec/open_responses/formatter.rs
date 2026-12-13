@@ -27,6 +27,12 @@ impl ResponsesResponseFormatter {
                     output.push(native);
                     continue;
                 }
+                if let Some(update) = item.configuration_update_ref() {
+                    output.push(super::encoder::encode_configuration_update_item(
+                        item, update,
+                    ));
+                    continue;
+                }
                 if item.role == Role::Assistant
                     && item
                         .tool_calls

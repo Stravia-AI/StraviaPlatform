@@ -1590,9 +1590,19 @@ async fn prepare_attempt(
     }
     // 保留本 Target 钳制之前的档位；选定实际协议后仍从原档位择邻。
     let requested_thinking_level = provider_request.reasoning.level;
+    let has_configuration_updates = provider_request.has_configuration_updates();
+    let any_config_update_thinking_level = has_configuration_updates
+        && provider_request.items.iter().any(|item| {
+            item.configuration_update_ref()
+                .and_then(|update| update.reasoning.as_ref())
+                .and_then(|reasoning| reasoning.level)
+                .is_some()
+        });
     // 无客户端档位或 Route 默认档位时，不克隆、反序列化整份模型 metadata。
-    let canonical_model_metadata = requested_thinking_level
-        .and(provider_model)
+    let canonical_model_metadata = (requested_thinking_level.is_some()
+        || any_config_update_thinking_level)
+        .then_some(provider_model)
+        .flatten()
         .and_then(|metadata| {
             serde_json::from_value::<crate::provider_models::ProviderModelMetadata>(
                 serde_json::Value::Object(metadata.extensions.clone().into_iter().collect()),
@@ -1671,19 +1681,63 @@ async fn prepare_attempt(
         }))
     });
     // 持久化证明必须绑定 stage 将采用的最终 Target controls。
-    let resolved_thinking = requested_thinking_level.and_then(|requested| {
-        crate::thinking::resolve_runtime_thinking_level(
-            &target.thinking_level_map,
-            requested,
-            &canonical_model_metadata,
-            Some(&protocol_hint),
-        )
+    let preserve_configuration_updates = egress.is_some_and(|endpoint| {
+        endpoint.protocol == stravia_runtime_contract::protocol::ids::Protocol::OpenResponses
     });
-    let resolved_level = resolved_thinking.map(|(level, _)| level);
-    if resolved_level != provider_request.reasoning.level || resolved_thinking.is_some() {
-        let reasoning = &mut Arc::make_mut(&mut provider_request).reasoning;
-        reasoning.level = resolved_level;
-        reasoning.target_control = resolved_thinking.map(|(_, control)| control.clone());
+    if has_configuration_updates && !preserve_configuration_updates {
+        if let Some(effective) = provider_request.effective_configuration_update() {
+            let effective_requested_level = effective
+                .reasoning
+                .as_ref()
+                .and_then(|reasoning| reasoning.level)
+                .or(requested_thinking_level);
+            let request_mut = Arc::make_mut(&mut provider_request);
+            request_mut.apply_configuration_update(&effective);
+            let resolved_thinking = effective_requested_level.and_then(|requested| {
+                crate::thinking::resolve_runtime_thinking_level(
+                    &target.thinking_level_map,
+                    requested,
+                    &canonical_model_metadata,
+                    Some(&protocol_hint),
+                )
+            });
+            let resolved_level = resolved_thinking.map(|(level, _)| level);
+            request_mut.reasoning.level = resolved_level;
+            request_mut.reasoning.target_control =
+                resolved_thinking.map(|(_, control)| control.clone());
+        }
+    } else {
+        let resolved_thinking = requested_thinking_level.and_then(|requested| {
+            crate::thinking::resolve_runtime_thinking_level(
+                &target.thinking_level_map,
+                requested,
+                &canonical_model_metadata,
+                Some(&protocol_hint),
+            )
+        });
+        let resolved_level = resolved_thinking.map(|(level, _)| level);
+        if resolved_level != provider_request.reasoning.level || resolved_thinking.is_some() {
+            let reasoning = &mut Arc::make_mut(&mut provider_request).reasoning;
+            reasoning.level = resolved_level;
+            reasoning.target_control = resolved_thinking.map(|(_, control)| control.clone());
+        }
+        if has_configuration_updates && preserve_configuration_updates {
+            for item in &mut Arc::make_mut(&mut provider_request).items {
+                if let Some(update) = item.configuration_update_mut()
+                    && let Some(reasoning) = update.reasoning.as_mut()
+                    && let Some(requested) = reasoning.level
+                {
+                    let resolved = crate::thinking::resolve_runtime_thinking_level(
+                        &target.thinking_level_map,
+                        requested,
+                        &canonical_model_metadata,
+                        Some(&protocol_hint),
+                    );
+                    reasoning.level = resolved.map(|(level, _)| level);
+                    reasoning.target_control = resolved.map(|(_, control)| control.clone());
+                }
+            }
+        }
     }
     let mut boundaries = lineage
         .prepare_attempt_boundaries(
@@ -1697,6 +1751,23 @@ async fn prepare_attempt(
         )
         .await
         .map_err(|error| AttemptFailure::terminal(error.code(), error.to_string()))?;
+    if has_configuration_updates && !preserve_configuration_updates {
+        let mut config_removed_items = Vec::new();
+        let mut index = 0;
+        Arc::make_mut(&mut provider_request).items.retain(|item| {
+            let original_index = index;
+            index += 1;
+            if item.is_configuration_update() {
+                if boundaries.has_map() {
+                    config_removed_items.push(original_index);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        boundaries.record_removed_items(&config_removed_items);
+    }
     let mut removed_items = Vec::new();
     let thinking_replayed = has_thinking
         && stravia_protocol_codec::transform::prepare_thinking_replay_with_removals(

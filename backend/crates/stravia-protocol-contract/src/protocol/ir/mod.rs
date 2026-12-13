@@ -68,9 +68,10 @@ pub use platform_tool_activity::{
 pub use request::TOOL_RESULT_CONTENT_KIND_META;
 pub use request::{
     AiItem, AiItemAudience, AiItemMetadata, AiItemProvenance, AiItemStatus, AiRequest,
-    CanonicalItemId, ContentBlock, DocumentSource, GenerationConfig, ItemReference, MediaSource,
-    MessageContent, ReasoningConfig, ReasoningSummary, RequestMetadata, ResponseFormat, Role,
-    StreamConfig, ToolCall, ToolCallId, ToolChoice, ToolResultContentKind, ToolSpec,
+    CanonicalItemId, ConfigurationUpdate, ContentBlock, DocumentSource, GenerationConfig,
+    ItemReference, MediaSource, MessageContent, ReasoningConfig, ReasoningSummary, RequestMetadata,
+    ResponseFormat, Role, StreamConfig, ToolCall, ToolCallId, ToolChoice, ToolResultContentKind,
+    ToolSpec,
 };
 
 // ── Response ──────────────────────────────────────────────────────────────────

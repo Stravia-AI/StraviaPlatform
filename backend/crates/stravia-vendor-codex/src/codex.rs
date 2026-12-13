@@ -269,6 +269,40 @@ impl NativeSession {
         {
             reasoning.insert("effort".into(), effort.into());
         }
+        if let Some(input) = object.get_mut("input").and_then(Value::as_array_mut) {
+            for item in input {
+                if item.get("type").and_then(Value::as_str) != Some("configuration_update") {
+                    continue;
+                }
+                if let Some(item_obj) = item.as_object_mut() {
+                    if let Some(reasoning) =
+                        item_obj.get_mut("reasoning").and_then(Value::as_object_mut)
+                    {
+                        if let Some(effort) = reasoning
+                            .get("effort")
+                            .and_then(Value::as_str)
+                            .map(|value| self.model.resolve_reasoning_effort(value))
+                        {
+                            reasoning.insert("effort".into(), effort.into());
+                        }
+                        if self.model.supports_reasoning_summary == Some(false) {
+                            reasoning.remove("summary");
+                        }
+                        if reasoning.is_empty() {
+                            item_obj.remove("reasoning");
+                        }
+                    }
+                    if self.model.support_verbosity == Some(false)
+                        && let Some(text) = item_obj.get_mut("text").and_then(Value::as_object_mut)
+                    {
+                        text.remove("verbosity");
+                        if text.is_empty() {
+                            item_obj.remove("text");
+                        }
+                    }
+                }
+            }
+        }
         let tools = if self.model.responses_lite {
             object.insert("parallel_tool_calls".into(), Value::Bool(false));
             if let Some(reasoning) = object
@@ -544,11 +578,24 @@ impl NativeSession {
                 .then(|| body.get("model").and_then(Value::as_str))
                 .flatten(),
             reasoning_effort: turn
-                .then(|| body.pointer("/reasoning/effort").and_then(Value::as_str))
+                .then(|| Self::effective_reasoning_effort(body))
                 .flatten(),
         };
         serde_json::to_string(&payload)
             .map_err(|_| invalid("Codex native turn metadata could not be encoded"))
+    }
+
+    fn effective_reasoning_effort(body: &Value) -> Option<&str> {
+        body.get("input")
+            .and_then(Value::as_array)
+            .and_then(|input| {
+                input.iter().rev().find_map(|item| {
+                    (item.get("type").and_then(Value::as_str) == Some("configuration_update"))
+                        .then(|| item.pointer("/reasoning/effort").and_then(Value::as_str))
+                        .flatten()
+                })
+            })
+            .or_else(|| body.pointer("/reasoning/effort").and_then(Value::as_str))
     }
 
     pub(super) fn resolve_identity(
@@ -3101,5 +3148,59 @@ mod tests {
         let isolated = client_metadata(&NativeSession::new(&provider, BodyOperation::Http));
         let another = client_metadata(&NativeSession::new(&provider, BodyOperation::Http));
         assert_ne!(isolated["session_id"], another["session_id"]);
+    }
+
+    #[test]
+    fn project_body_and_turn_metadata_handle_configuration_update() {
+        let mut provider = provider();
+        provider.model_metadata = Some(stravia_vendor_sdk::ModelMetadata {
+            extensions: BTreeMap::from([
+                (
+                    "supported_reasoning_levels".into(),
+                    json!([
+                        {"effort": "low"},
+                        {"effort": "high"},
+                        {"effort": "xhigh"}
+                    ]),
+                ),
+                ("supports_reasoning_summary_parameter".into(), json!(false)),
+                ("support_verbosity".into(), json!(false)),
+            ]),
+            ..Default::default()
+        });
+        let session = NativeSession::new(&provider, BodyOperation::Http);
+        let mut body = json!({
+            "model": "gpt-6.3-astra",
+            "previous_response_id": "resp_prev",
+            "reasoning": {"effort": "low", "summary": "auto"},
+            "input": [
+                {
+                    "type": "configuration_update",
+                    "reasoning": {"effort": "ultra", "summary": "detailed"},
+                    "text": {"verbosity": "high"}
+                },
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "hello"}]
+                }
+            ]
+        });
+        session.project_body(&mut body).expect("project body");
+        let input = body["input"].as_array().expect("input array");
+        let cfg = input
+            .iter()
+            .find(|item| item.get("type").and_then(Value::as_str) == Some("configuration_update"))
+            .expect("configuration_update preserved");
+        // "max" resolves to nearest supported level "xhigh"; unsupported summary/verbosity stripped.
+        assert_eq!(cfg["reasoning"], json!({"effort": "xhigh"}));
+        assert!(cfg.get("text").is_none());
+        assert_eq!(body["reasoning"]["effort"], "low");
+
+        // turn_metadata picks the latest configuration_update effort over top-level effort.
+        let metadata: Value =
+            serde_json::from_str(&session.turn_metadata(&body).expect("turn metadata"))
+                .expect("valid json");
+        assert_eq!(metadata["reasoning_effort"], "xhigh");
     }
 }

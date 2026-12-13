@@ -1813,3 +1813,111 @@ fn persisted_mutations_share_one_wire_shape_for_borrowed_and_frozen_items() {
     assert!(matches!(&items, HistoryItems::Frozen(_)));
     assert_eq!(items.as_shared()[0].content.to_text(), "history body");
 }
+
+#[tokio::test]
+async fn responses_continuation_preserves_configuration_update_across_turns() {
+    let pair = ProtocolTransform::global()
+        .bind(OPEN_RESPONSES_2026_04_24, OPEN_RESPONSES_2026_04_24)
+        .unwrap();
+    let chain = test_chain().await;
+    let principal = principal("a");
+
+    // Turn 1: base effort = low
+    let turn1_req = pair
+        .decode_request(serde_json::json!({
+            "model": "gpt-6.3-astra",
+            "reasoning": { "effort": "low", "summary": "auto" },
+            "input": [
+                { "role": "user", "content": [{ "type": "input_text", "text": "turn 1" }] }
+            ]
+        }))
+        .expect("decode turn 1");
+    let mut turn1 = chain
+        .begin(principal.clone(), turn1_req)
+        .await
+        .expect("begin turn 1");
+    turn1.admit_user_prompt().await.expect("admit turn 1");
+    let mut turn1_resp = AiResponse::new("resp_t1", "gpt-6.3-astra");
+    turn1_resp.push_output_text("reply 1");
+    assert!(turn1.stage(
+        &mut turn1_resp,
+        &GenerationSource::Hook {
+            protocol: OPEN_RESPONSES_2026_04_24,
+        },
+        None,
+    ));
+    let turn1_id = turn1.id().to_owned();
+    turn1.persist().await.expect("persist turn 1");
+
+    // Turn 2: previous_response_id + inline configuration_update(xhigh), top-level stays low
+    let turn2_req = pair
+        .decode_request(serde_json::json!({
+            "model": "gpt-6.3-astra",
+            "previous_response_id": turn1_id,
+            "reasoning": { "effort": "low", "summary": "auto" },
+            "input": [
+                { "type": "configuration_update", "reasoning": { "effort": "xhigh" } },
+                { "role": "user", "content": [{ "type": "input_text", "text": "turn 2" }] }
+            ]
+        }))
+        .expect("decode turn 2");
+    let mut turn2 = chain
+        .begin(principal.clone(), turn2_req)
+        .await
+        .expect("begin turn 2");
+    turn2.admit_user_prompt().await.expect("admit turn 2");
+    assert_eq!(
+        turn2.request().reasoning.level,
+        Some(stravia_runtime_contract::thinking::ThinkingLevel::Low)
+    );
+    assert_eq!(turn2.request().items.len(), 4);
+    assert!(turn2.request().items[2].is_configuration_update());
+    assert_eq!(
+        turn2.request().items[2]
+            .configuration_update_ref()
+            .and_then(|u| u.reasoning.as_ref())
+            .and_then(|r| r.level),
+        Some(stravia_runtime_contract::thinking::ThinkingLevel::Xhigh)
+    );
+    let mut turn2_resp = AiResponse::new("resp_t2", "gpt-6.3-astra");
+    turn2_resp.push_output_text("reply 2");
+    assert!(turn2.stage(
+        &mut turn2_resp,
+        &GenerationSource::Hook {
+            protocol: OPEN_RESPONSES_2026_04_24,
+        },
+        None,
+    ));
+    let turn2_id = turn2.id().to_owned();
+    turn2.persist().await.expect("persist turn 2");
+
+    // Turn 3: continuation without another configuration_update inherits turn 2's inline update
+    let turn3_req = pair
+        .decode_request(serde_json::json!({
+            "model": "gpt-6.3-astra",
+            "previous_response_id": turn2_id,
+            "reasoning": { "effort": "low", "summary": "auto" },
+            "input": [
+                { "role": "user", "content": [{ "type": "input_text", "text": "turn 3" }] }
+            ]
+        }))
+        .expect("decode turn 3");
+    let turn3 = chain
+        .begin(principal, turn3_req)
+        .await
+        .expect("begin turn 3");
+    assert_eq!(
+        turn3.request().reasoning.level,
+        Some(stravia_runtime_contract::thinking::ThinkingLevel::Low)
+    );
+    assert_eq!(turn3.request().items.len(), 6);
+    assert!(turn3.request().items[2].is_configuration_update());
+    assert_eq!(
+        turn3
+            .request()
+            .effective_configuration_update()
+            .and_then(|u| u.reasoning)
+            .and_then(|r| r.level),
+        Some(stravia_runtime_contract::thinking::ThinkingLevel::Xhigh)
+    );
+}

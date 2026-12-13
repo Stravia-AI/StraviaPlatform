@@ -567,12 +567,13 @@ impl ResponsesResponseParser {
                     }
                     "compaction"
                     | "compaction_trigger"
+                    | "configuration_update"
                     | "function_call_output"
                     | "custom_tool_call_output" => {
                         let canonical =
                             crate::codec::open_responses::decoder::decode_input_item(item)?
                                 .ok_or_else(|| {
-                                    anyhow::anyhow!("function_call_output item is empty")
+                                    anyhow::anyhow!("output item has no canonical representation")
                                 })?;
                         items.push(with_wire_metadata(canonical, item));
                     }
@@ -1219,6 +1220,7 @@ impl ResponsesStreamParser {
                         | "reasoning"
                         | "compaction"
                         | "compaction_trigger"
+                        | "configuration_update"
                 ) && !super::is_registered_extension_item(item_type)
                     && !super::is_hosted_image_generation_item(item_type)
                 {
@@ -1230,7 +1232,11 @@ impl ResponsesStreamParser {
                     .and_then(Value::as_str)
                     .filter(|value| !value.is_empty())
                     .or_else(|| {
-                        matches!(item_type, "compaction" | "compaction_trigger").then_some("")
+                        matches!(
+                            item_type,
+                            "compaction" | "compaction_trigger" | "configuration_update"
+                        )
+                        .then_some("")
                     })
                     .ok_or_else(|| anyhow::anyhow!("output item id is missing"))?
                     .to_owned();
@@ -1283,7 +1289,10 @@ impl ResponsesStreamParser {
                         anyhow::anyhow!("completed output item has no canonical representation")
                     })?;
                     self.append_missing_completed_semantics(index, &canonical, deltas)?;
-                    if canonical.is_compaction() || canonical.is_compaction_trigger() {
+                    if canonical.is_compaction()
+                        || canonical.is_compaction_trigger()
+                        || canonical.is_configuration_update()
+                    {
                         self.completed_native_items.insert(index, item.clone());
                     }
                     deltas.push(AiStreamDelta::ItemDone {
@@ -1381,7 +1390,7 @@ impl ResponsesStreamParser {
                 for (index, wire) in output.iter().enumerate() {
                     if matches!(
                         wire.get("type").and_then(Value::as_str),
-                        Some("compaction" | "compaction_trigger")
+                        Some("compaction" | "compaction_trigger" | "configuration_update")
                     ) && !self.completed_native_items.contains_key(&index)
                     {
                         let mut item = super::decoder::decode_input_item(wire)?
