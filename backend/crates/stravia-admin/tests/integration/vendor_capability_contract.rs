@@ -4090,3 +4090,227 @@ async fn client_image_apis_execute_openai_and_gemini_with_url_n_edits_and_sse() 
 
     Ok(())
 }
+
+#[tokio::test]
+async fn disabled_provider_falls_through_to_next_target_for_search_and_image() -> anyhow::Result<()>
+{
+    let harness = TestHarness::new().await?;
+    install_fixture(&harness.gateway, "capability-pure-search.wasm", false).await?;
+    install_fixture(&harness.gateway, "capability-pure-image.wasm", false).await?;
+
+    // 1. Web Search route: higher-priority Provider disabled -> falls through to lower-priority Provider.
+    let disabled_search_upstream = LocalUpstream::start().await?;
+    let active_search_upstream = LocalUpstream::start().await?;
+    let disabled_search_provider = create_provider(
+        &harness.gateway,
+        "Disabled Search Primary",
+        "fixture.capability-search",
+        &disabled_search_upstream.url,
+        "fixture-search",
+    )
+    .await?;
+    let active_search_provider = create_provider(
+        &harness.gateway,
+        "Active Search Fallback",
+        "fixture.capability-search",
+        &active_search_upstream.url,
+        "fixture-search",
+    )
+    .await?;
+    let search_route = create_route(
+        &harness.gateway,
+        "search-with-disabled-primary",
+        vec![
+            (&disabled_search_provider, "primary-search", 20),
+            (&active_search_provider, "fallback-search", 10),
+        ],
+        0,
+        stravia_core::db::models::RoutePurpose::WebSearch,
+    )
+    .await?;
+    configure_external_search(&harness.gateway, &search_route.model_id).await?;
+    harness
+        .gateway
+        .storage
+        .providers()
+        .update(
+            &disabled_search_provider.id,
+            stravia_core::db::models::UpdateProvider {
+                is_enabled: Some(false),
+                ..Default::default()
+            },
+        )
+        .await?;
+
+    let routes = harness
+        .gateway
+        .admin()
+        .list_external_search_routes()
+        .await?;
+    assert!(
+        routes
+            .iter()
+            .any(|route| route.model_id == search_route.model_id.as_str() && route.available),
+        "search route with an enabled fallback provider must stay available"
+    );
+
+    active_search_upstream
+        .push_json(
+            "/search",
+            StatusCode::OK,
+            search_response("Fallback search answer [sc:fixture-source]"),
+        )
+        .await;
+    let proxy_router = stravia_core::proxy::server::create_router(harness.gateway.clone());
+    let search_resp = proxy_router
+        .clone()
+        .oneshot(
+            Request::post("/v1/web/search")
+                .header("authorization", format!("Bearer {}", harness.token))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"query":"fallback search"}"#))?,
+        )
+        .await?;
+    assert_eq!(search_resp.status(), StatusCode::OK);
+    let search_body: Value =
+        serde_json::from_slice(&to_bytes(search_resp.into_body(), 16_384).await?)?;
+    assert!(
+        search_body["answer"]
+            .as_str()
+            .is_some_and(|answer| answer.contains("Fallback search answer")),
+        "unexpected search body: {search_body}"
+    );
+    assert_eq!(disabled_search_upstream.call_count("/search").await, 0);
+    assert_eq!(active_search_upstream.call_count("/search").await, 1);
+
+    // Disabling the last remaining search Provider makes the route unavailable (503).
+    harness
+        .gateway
+        .storage
+        .providers()
+        .update(
+            &active_search_provider.id,
+            stravia_core::db::models::UpdateProvider {
+                is_enabled: Some(false),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let unavailable_resp = proxy_router
+        .clone()
+        .oneshot(
+            Request::post("/v1/web/search")
+                .header("authorization", format!("Bearer {}", harness.token))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"query":"all disabled"}"#))?,
+        )
+        .await?;
+    assert_eq!(unavailable_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let unavailable_body: Value =
+        serde_json::from_slice(&to_bytes(unavailable_resp.into_body(), 4096).await?)?;
+    assert_eq!(
+        unavailable_body["error"]["type"],
+        "STRAVIA_SERVICE_UNAVAILABLE"
+    );
+
+    // 2. Image Generation route: higher-priority Provider disabled -> falls through to lower-priority Provider.
+    let disabled_image_upstream = LocalUpstream::start().await?;
+    let active_image_upstream = LocalUpstream::start().await?;
+    let disabled_image_provider = create_provider(
+        &harness.gateway,
+        "Disabled Image Primary",
+        "fixture.capability-image",
+        &disabled_image_upstream.url,
+        "fixture-image",
+    )
+    .await?;
+    let active_image_provider = create_provider(
+        &harness.gateway,
+        "Active Image Fallback",
+        "fixture.capability-image",
+        &active_image_upstream.url,
+        "fixture-image",
+    )
+    .await?;
+    let image_route = create_route(
+        &harness.gateway,
+        "image-with-disabled-primary",
+        vec![
+            (&disabled_image_provider, "primary-image", 20),
+            (&active_image_provider, "fallback-image", 10),
+        ],
+        0,
+        stravia_core::db::models::RoutePurpose::ImageGeneration,
+    )
+    .await?;
+    configure_image_generation(&harness.gateway, &image_route.model_id).await?;
+    harness
+        .gateway
+        .storage
+        .providers()
+        .update(
+            &disabled_image_provider.id,
+            stravia_core::db::models::UpdateProvider {
+                is_enabled: Some(false),
+                ..Default::default()
+            },
+        )
+        .await?;
+
+    active_image_upstream
+        .push_json("/image", StatusCode::OK, image_response())
+        .await;
+    let client = harness.connect().await;
+    let generated = call_generate(
+        &client,
+        &image_route.model_id,
+        json!({"type":"image","input":{"prompt":"fallback image","reference_images":[]}}),
+    )
+    .await;
+    assert_ne!(generated.is_error, Some(true), "{generated:?}");
+    assert_eq!(disabled_image_upstream.call_count("/image").await, 0);
+    assert_eq!(active_image_upstream.call_count("/image").await, 1);
+
+    // Disabling the last remaining image Provider rejects generation with 503.
+    harness
+        .gateway
+        .storage
+        .providers()
+        .update(
+            &active_image_provider.id,
+            stravia_core::db::models::UpdateProvider {
+                is_enabled: Some(false),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let image_err = harness
+        .gateway
+        .image_generation()
+        .execute_openai_generate(
+            Some(&harness.token),
+            stravia_core::media_generation::client::OpenAiImageGenerateRequest {
+                model: image_route.model_id.to_string(),
+                prompt: "all disabled".into(),
+                n: None,
+                size: None,
+                response_format: None,
+                output_format: None,
+                aspect_ratio: None,
+                resolution: None,
+                quality: None,
+                style: None,
+                user: None,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("all-disabled image route must fail");
+    assert_eq!(image_err.status_code, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        image_err.message.contains("Target Provider is disabled"),
+        "unexpected error: {image_err:?}"
+    );
+
+    Ok(())
+}

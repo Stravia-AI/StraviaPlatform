@@ -928,7 +928,7 @@ impl RouteSelector {
     ) -> Result<TargetEligibility, SelectionError> {
         let purpose = route.purpose.ok_or(SelectionError::UnconfiguredRoute)?;
         let mut eligibility = TargetEligibility::default();
-        let mut vendor_by_provider = HashMap::new();
+        let mut provider_state_by_id: HashMap<&str, (bool, Option<String>)> = HashMap::new();
         let mut max_supported = 0;
         let mut worker_models_cache: HashMap<String, Vec<WorkerModelRecord>> = HashMap::new();
         let mut worker_records_cache: HashMap<String, Option<stravia_worker::WorkerRecord>> =
@@ -961,20 +961,29 @@ impl RouteSelector {
                                     }))
                     }) {
                         if let Some((plugins, count)) = &self.image_references {
-                            let vendor = match vendor_by_provider.entry(provider_id.as_str()) {
-                                std::collections::hash_map::Entry::Occupied(entry) => {
-                                    entry.into_mut()
-                                }
-                                std::collections::hash_map::Entry::Vacant(entry) => {
-                                    let provider = self
-                                        .storage
-                                        .providers()
-                                        .get(provider_id.as_str())
-                                        .await
-                                        .map_err(SelectionError::SchedulingEvidence)?;
-                                    entry.insert(provider.and_then(|p| p.vendor))
-                                }
-                            };
+                            let (is_enabled, vendor) =
+                                match provider_state_by_id.entry(provider_id.as_str()) {
+                                    std::collections::hash_map::Entry::Occupied(entry) => {
+                                        entry.into_mut()
+                                    }
+                                    std::collections::hash_map::Entry::Vacant(entry) => {
+                                        let provider = self
+                                            .storage
+                                            .providers()
+                                            .get(provider_id.as_str())
+                                            .await
+                                            .map_err(SelectionError::SchedulingEvidence)?;
+                                        entry.insert((
+                                            provider
+                                                .as_ref()
+                                                .is_none_or(|provider| provider.is_enabled),
+                                            provider.and_then(|p| p.vendor),
+                                        ))
+                                    }
+                                };
+                            if !*is_enabled {
+                                continue;
+                            }
                             let vendor = vendor
                                 .as_deref()
                                 .map(str::trim)
@@ -1299,6 +1308,7 @@ impl RouteSelector {
         )?;
         let mut snapshot = RouteSchedulingSnapshot {
             targets: usage.targets,
+            disabled_providers: HashSet::new(),
             credential_invalid_providers,
             allowance_suspended_providers,
             account_held_providers,
@@ -1306,6 +1316,7 @@ impl RouteSelector {
             worker_targets: HashMap::new(),
             provider_model_aliases: HashMap::new(),
         };
+        let mut checked_providers = HashSet::new();
         for target in targets {
             let key = persisted_target_key(target);
             let index = snapshot
@@ -1324,6 +1335,17 @@ impl RouteSelector {
             };
             let model = model.as_str();
             let provider_id = provider_id.as_str();
+            if target.enabled
+                && checked_providers.insert(provider_id)
+                && self
+                    .storage
+                    .providers()
+                    .get(provider_id)
+                    .await?
+                    .is_some_and(|provider| !provider.is_enabled)
+            {
+                snapshot.disabled_providers.insert(provider_id.to_owned());
+            }
             let pricing = match self.policy_state.pricing(provider_id, model).await {
                 PricingProbe::Hit(pricing) => pricing,
                 PricingProbe::Miss(generation) => {
@@ -4459,5 +4481,199 @@ mod tests {
         assert!(other_policy.next_healthy().is_some());
 
         gateway.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn disabled_provider_targets_fall_through_to_next_priority_tier() {
+        let storage = memory();
+        let high = storage
+            .providers()
+            .create(crate::db::models::CreateProviderRecord {
+                name: "Disabled High".into(),
+                vendor: Some("openai".into()),
+                protocol: "openai-compatible".into(),
+                base_url: "http://127.0.0.1:9".into(),
+                preset_key: None,
+                channel: Some("default".into()),
+                models_source: None,
+                static_models: None,
+                api_key: String::new(),
+                adapter_credentials: "{}".into(),
+                vendor_options: "{}".into(),
+                auth_mode: "apikey".into(),
+                proxy_mode: "none".into(),
+            })
+            .await
+            .expect("create high provider");
+        let low = storage
+            .providers()
+            .create(crate::db::models::CreateProviderRecord {
+                name: "Enabled Low".into(),
+                vendor: Some("custom".into()),
+                protocol: "openai-compatible".into(),
+                base_url: "http://127.0.0.1:9".into(),
+                preset_key: None,
+                channel: Some("default".into()),
+                models_source: None,
+                static_models: None,
+                api_key: String::new(),
+                adapter_credentials: "{}".into(),
+                vendor_options: "{}".into(),
+                auth_mode: "apikey".into(),
+                proxy_mode: "none".into(),
+            })
+            .await
+            .expect("create low provider");
+        storage
+            .providers()
+            .update(
+                &high.id,
+                crate::db::models::UpdateProvider {
+                    is_enabled: Some(false),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("disable high provider");
+
+        let fixture = fixture(storage.clone(), no_continuation());
+        let mut search_route = route(vec![target(&high.id, 20), target(&low.id, 10)]);
+        register_targets(&storage, &search_route).await;
+
+        let mut inference_policy = fixture
+            .selector
+            .select(
+                &principal(),
+                &search_route,
+                &request(),
+                None,
+                None,
+                100,
+                &CooldownAttempts::default(),
+                &crate::router::GenerationParentTarget::Unresolved,
+            )
+            .await
+            .expect("inference route should fall through to enabled lower-priority target");
+        assert_eq!(
+            next_provider(&mut inference_policy).as_deref(),
+            Some(low.id.as_str())
+        );
+        assert_eq!(next_provider(&mut inference_policy), None);
+
+        search_route.purpose = Some(RoutePurpose::WebSearch);
+        let mut independent_policy = fixture
+            .selector
+            .select_independent(
+                &principal(),
+                &search_route,
+                100,
+                false,
+                None,
+                &CooldownAttempts::default(),
+            )
+            .await
+            .expect("independent route should fall through to enabled lower-priority target");
+        assert_eq!(
+            next_provider(&mut independent_policy).as_deref(),
+            Some(low.id.as_str())
+        );
+        assert_eq!(next_provider(&mut independent_policy), None);
+
+        // One allowance-suspended provider + one disabled provider remains mixed exclusion.
+        storage
+            .providers()
+            .replace_guarded_allowance_keys(&low.id, &["bucket:weekly".into()])
+            .await
+            .expect("guard key");
+        let low_loaded = storage
+            .providers()
+            .get(&low.id)
+            .await
+            .expect("get low")
+            .expect("low exists");
+        let low_version = crate::db::models::ProviderCredentialVersion {
+            provider_revision: low_loaded.revision,
+            oauth_status_version: None,
+        };
+        assert!(
+            storage
+                .providers()
+                .write_allowance_suspension(
+                    &low.id,
+                    low_version,
+                    &crate::db::models::AllowanceSuspensionState {
+                        suspended: true,
+                        suspended_at: Some("2026-12-13T00:00:00Z".into()),
+                        triggered_keys: vec!["bucket:weekly".into()],
+                        earliest_reset_at: None,
+                        evidence_completed_at: 1,
+                    },
+                    &["bucket:weekly".into()],
+                )
+                .await
+                .expect("suspend low")
+        );
+        let mixed_err = fixture
+            .selector
+            .select_independent(
+                &principal(),
+                &search_route,
+                100,
+                false,
+                None,
+                &CooldownAttempts::default(),
+            )
+            .await
+            .err()
+            .expect("suspended + disabled must return error");
+        assert!(matches!(
+            mixed_err,
+            SelectionError::MixedAllowanceExclusions
+        ));
+
+        // Clear suspension, then disable low provider: all targets disabled -> NoEligibleTarget.
+        assert!(
+            storage
+                .providers()
+                .write_allowance_suspension(
+                    &low.id,
+                    low_version,
+                    &crate::db::models::AllowanceSuspensionState {
+                        suspended: false,
+                        suspended_at: None,
+                        triggered_keys: Vec::new(),
+                        earliest_reset_at: None,
+                        evidence_completed_at: 2,
+                    },
+                    &["bucket:weekly".into()],
+                )
+                .await
+                .expect("unsuspend low")
+        );
+        storage
+            .providers()
+            .update(
+                &low.id,
+                crate::db::models::UpdateProvider {
+                    is_enabled: Some(false),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("disable low provider");
+        let all_disabled_err = fixture
+            .selector
+            .select_independent(
+                &principal(),
+                &search_route,
+                100,
+                false,
+                None,
+                &CooldownAttempts::default(),
+            )
+            .await
+            .err()
+            .expect("all disabled must return error");
+        assert!(matches!(all_disabled_err, SelectionError::NoEligibleTarget));
     }
 }

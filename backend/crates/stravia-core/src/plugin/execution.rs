@@ -37,6 +37,11 @@ mod state;
 #[path = "../../../../tests/vendor-acceptance/alignment.rs"]
 mod alignment_tests;
 
+/// Returned when a Provider is disabled during vendor execution preparation.
+#[derive(Debug, thiserror::Error)]
+#[error("provider is disabled")]
+pub(crate) struct ProviderDisabledError;
+
 #[derive(Debug, Clone)]
 pub enum VendorRequest {
     Infer(Arc<AiRequest>),
@@ -609,14 +614,14 @@ impl Gateway {
             let connection = self
                 .read_connection_after_admission(provider_id, vendor_id, model, allow_oauth_refresh)
                 .await?;
-            anyhow::ensure!(
-                connection.provider.is_enabled
-                    || matches!(
-                        kind,
-                        Operation::ConfigValidation | Operation::ConnectionCheck | Operation::Auth
-                    ),
-                "provider is disabled"
-            );
+            if !connection.provider.is_enabled
+                && !matches!(
+                    kind,
+                    Operation::ConfigValidation | Operation::ConnectionCheck | Operation::Auth
+                )
+            {
+                return Err(ProviderDisabledError.into());
+            }
             ensure_recovery_complete(
                 &self.vendor_plugins.store,
                 provider_id,

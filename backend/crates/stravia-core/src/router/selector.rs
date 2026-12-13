@@ -124,6 +124,9 @@ pub(crate) struct WorkerTargetSchedulingState {
 #[derive(Debug, Clone, Default)]
 pub struct RouteSchedulingSnapshot {
     pub(super) targets: Vec<TargetSchedulingSnapshot>,
+    /// 已禁用的 Provider id 集合；与 `target.enabled` 同层在资格装配时排除，
+    /// 直接落到下一优先级/可用 Target，不消耗尝试预算也不进入冷却。
+    pub(super) disabled_providers: HashSet<String>,
     /// ADR-0073：凭据失效的 Provider id 集合。失效 Provider 的全部 Target
     /// 在资格装配时被排除，与 `is_enabled` 同一层，不进入熔断状态机。
     pub(super) credential_invalid_providers: HashSet<String>,
@@ -857,11 +860,12 @@ impl RouteAttemptPolicy {
                     provider_id,
                     model_id,
                 } => {
-                    // ADR-0073 / ADR-0078 / ADR-0111：凭据失效、额度守护暂停或账号挂起
-                    // 的 Provider 不参与调度——均为持久化资格状态，不进入瞬态冷却探活。
-                    if snapshot
-                        .credential_invalid_providers
-                        .contains(provider_id.as_str())
+                    // 已禁用、凭据失效、额度守护暂停或账号挂起的 Provider 不参与调度——
+                    // 均为持久化资格状态，不进入瞬态冷却探活。
+                    if snapshot.disabled_providers.contains(provider_id.as_str())
+                        || snapshot
+                            .credential_invalid_providers
+                            .contains(provider_id.as_str())
                         || snapshot
                             .allowance_suspended_providers
                             .contains(provider_id.as_str())

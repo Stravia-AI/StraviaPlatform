@@ -149,8 +149,11 @@ impl Gateway {
             .is_some_and(|model| model.metadata.supports_route_purpose(purpose)))
     }
 
-    /// Output mismatches leave scheduling eligibility first. Every remaining
-    /// enabled destination must still pass the existing adapter checks.
+    /// Output mismatches and disabled Providers leave scheduling eligibility
+    /// first. Every remaining enabled destination with an enabled Provider must
+    /// still pass the existing adapter checks, and at least one such
+    /// destination must remain so multi-target routes fail over cleanly when a
+    /// higher-priority Provider is disabled.
     pub(crate) async fn validate_vendor_route_capability(
         &self,
         route: &RouteConfig,
@@ -171,6 +174,7 @@ impl Gateway {
         );
 
         let mut matching_targets = 0;
+        let mut active_matching_targets = 0;
         for target in route.targets.iter().filter(|target| target.enabled) {
             let Some((provider_id, model_id)) = target.destination.as_provider() else {
                 continue;
@@ -195,7 +199,9 @@ impl Gateway {
                 .await
                 .map_err(|error| error.context(RouteLookupFailed))?
                 .ok_or_else(|| anyhow::anyhow!("Target Provider is unavailable"))?;
-            anyhow::ensure!(provider.is_enabled, "Target Provider is disabled");
+            if !provider.is_enabled {
+                continue;
+            }
             let vendor_id = provider
                 .vendor
                 .as_deref()
@@ -215,8 +221,10 @@ impl Gateway {
                 model.as_ref(),
                 capability,
             )?;
+            active_matching_targets += 1;
         }
         anyhow::ensure!(matching_targets > 0, "Route has no purpose-matching Target");
+        anyhow::ensure!(active_matching_targets > 0, "Target Provider is disabled");
         Ok(())
     }
 
@@ -367,6 +375,11 @@ impl Gateway {
                     result = self.storage.providers().get(target_provider_id.as_str()) => result?,
                 }
                 .ok_or_else(|| anyhow::anyhow!("Target Provider is unavailable"))?;
+                if !provider.is_enabled {
+                    policy.skip_current();
+                    excluded.insert(selected_target_key(&target));
+                    continue 'targets;
+                }
                 let attempt = {
                     AttemptObservation::new(
                         context.observer.clone(),
@@ -433,7 +446,20 @@ impl Gateway {
                             prepared = Some(execution);
                             None
                         }
-                        Err(error) => Some(RouteFailure::new(error, false)),
+                        Err(error) => {
+                            if error.is::<crate::plugin::execution::ProviderDisabledError>() {
+                                Some(RouteFailure::new(
+                                    super::ModelTurnError::new(
+                                        "target_ineligible",
+                                        "Target Provider is disabled",
+                                    )
+                                    .into(),
+                                    false,
+                                ))
+                            } else {
+                                Some(RouteFailure::new(error, false))
+                            }
+                        }
                     }
                 } else {
                     None
