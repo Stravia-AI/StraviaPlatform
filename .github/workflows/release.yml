@@ -404,9 +404,9 @@ jobs:
             target/debug/deps
             target/debug/build
             target/debug/.fingerprint
-            target/wasm32-wasip2/release/deps
-            target/wasm32-wasip2/release/build
-            target/wasm32-wasip2/release/.fingerprint
+            target/wasm32-wasip2/wasm-release/deps
+            target/wasm32-wasip2/wasm-release/build
+            target/wasm32-wasip2/wasm-release/.fingerprint
           key: cargo-target-v1-release-vendor-plugins-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'backend/**/Cargo.toml', '.cargo/config.toml', 'rust-toolchain.toml', 'patches/*+*.patch') }}
           restore-keys: |
             cargo-target-v1-release-vendor-plugins-
@@ -520,7 +520,7 @@ jobs:
         run: |
           python3 .github/scripts/cargo_target_cache.py prune \
             --profile-dir target/debug \
-            --profile-dir target/wasm32-wasip2/release
+            --profile-dir target/wasm32-wasip2/wasm-release
 
       - name: Save vendor plugins Cargo target cache
         if: always() && steps.select.outputs.has_plugins == 'true' && steps.target-cache-prune.outputs.should_save == 'true'
@@ -531,9 +531,9 @@ jobs:
             target/debug/deps
             target/debug/build
             target/debug/.fingerprint
-            target/wasm32-wasip2/release/deps
-            target/wasm32-wasip2/release/build
-            target/wasm32-wasip2/release/.fingerprint
+            target/wasm32-wasip2/wasm-release/deps
+            target/wasm32-wasip2/wasm-release/build
+            target/wasm32-wasip2/wasm-release/.fingerprint
           key: cargo-target-v1-release-vendor-plugins-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'backend/**/Cargo.toml', '.cargo/config.toml', 'rust-toolchain.toml', 'patches/*+*.patch') }}
 
       - name: Show sccache stats
@@ -661,7 +661,11 @@ jobs:
           mkdir -p "package/${asset}" dist-server-x64
           install -m 0755 target/x86_64-unknown-linux-gnu/release/stravia-server "package/${asset}/stravia-server"
           install -m 0644 LICENSE "package/${asset}/LICENSE"
-          tar -C package -czf "dist-server-x64/${asset}.tar.gz" "${asset}"
+          if command -v pigz >/dev/null 2>&1; then
+            tar -C package -I 'pigz -6' -cf "dist-server-x64/${asset}.tar.gz" "${asset}"
+          else
+            tar -C package -czf "dist-server-x64/${asset}.tar.gz" "${asset}"
+          fi
 
       - name: Build & package Linux x86_64 desktop AppImage (reuses target/ & WebUI dist)
         env:
@@ -846,7 +850,11 @@ jobs:
           mkdir -p "package/${asset}" dist-server-arm64
           install -m 0755 target/aarch64-unknown-linux-gnu/release/stravia-server "package/${asset}/stravia-server"
           install -m 0644 LICENSE "package/${asset}/LICENSE"
-          tar -C package -czf "dist-server-arm64/${asset}.tar.gz" "${asset}"
+          if command -v pigz >/dev/null 2>&1; then
+            tar -C package -I 'pigz -6' -cf "dist-server-arm64/${asset}.tar.gz" "${asset}"
+          else
+            tar -C package -czf "dist-server-arm64/${asset}.tar.gz" "${asset}"
+          fi
 
       - name: Upload Linux aarch64 server asset
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
@@ -1017,6 +1025,8 @@ jobs:
           VERSION: ${{ needs.prepare.outputs.version }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C link-arg=/OPT:REF -C link-arg=/OPT:ICF"
+          CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C link-arg=/OPT:REF -C link-arg=/OPT:ICF"
         run: |
           set -euo pipefail
           shopt -s nullglob

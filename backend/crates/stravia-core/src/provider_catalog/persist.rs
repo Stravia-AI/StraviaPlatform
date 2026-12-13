@@ -27,14 +27,14 @@ pub(super) fn load_active_generation(data_dir: &Path) -> anyhow::Result<Option<C
     // The two documents advance independently; either side can still be the
     // embedded bootstrap, which has no generation directory on disk.
     let providers = if manifest.providers.revision == BOOTSTRAP_REVISION {
-        BUILTIN_PROVIDERS.as_bytes().to_vec()
+        builtin_providers_bytes()
     } else {
         std::fs::read(
             generation_directory(data_dir, &manifest.providers.revision).join("providers.json"),
         )?
     };
     let canonical_models = if manifest.canonical_models.revision == BOOTSTRAP_REVISION {
-        BUILTIN_CANONICAL_MODELS.as_bytes().to_vec()
+        builtin_canonical_models_bytes()
     } else {
         std::fs::read(
             generation_directory(data_dir, &manifest.canonical_models.revision).join("models.json"),

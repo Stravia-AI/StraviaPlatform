@@ -62,16 +62,16 @@ wat = "=1.264.0"
 serde-saphyr = "3"
 json5 = "1"
 async-trait = "0.1"
-tracing = "0.1"
+tracing = { version = "0.1", features = ["release_max_level_debug"] }
 tracing-appender = "0.2"
 tracing-subscriber = "0.3"
 metrics = "0.25.1"
 metrics-exporter-prometheus = { version = "0.19.0", default-features = false }
 sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
-log = "0.4"
+log = { version = "0.4", features = ["release_max_level_debug"] }
 uuid = { version = "1", features = ["v4", "v5", "v7", "serde"] }
 chrono = { version = "0.4", default-features = false }
-chrono-tz = { version = "0.10.4", features = ["case-insensitive"] }
+jiff = { version = "0.2.46", default-features = false, features = ["std", "tzdb-bundle-always"] }
 rust_decimal = { version = "1.43", features = ["serde-with-arbitrary-precision"] }
 anyhow = "1"
 thiserror = "2"
@@ -204,8 +204,71 @@ let_underscore_future = "deny"
 unused_dependencies = "allow"
 
 [profile.release]
+opt-level = "s"
 lto = "thin"
+codegen-units = 8
 strip = "symbols"
+
+# 外部冷依赖收紧至 CGU=1（靠 sccache / target 缓存复用，不影响日常增量迭代）。
+[profile.release.package."*"]
+codegen-units = 1
+
+# 避免冷构建与 Wasm bindgen 单核长尾阻塞。
+[profile.release.package.cranelift-codegen]
+codegen-units = 8
+[profile.release.package.cranelift-assembler-x64]
+codegen-units = 4
+[profile.release.package.stravia-vendor-runtime]
+codegen-units = 16
+
+# 性能敏感热点 crate 保持 opt-level = 3（协议编解码、密钥加密、压缩、SQLite、正则与 JSON）。
+[profile.release.package.stravia-protocol-codec]
+opt-level = 3
+[profile.release.package.stravia-credential-protection]
+opt-level = 3
+[profile.release.package.aws-lc-sys]
+opt-level = 3
+[profile.release.package.aws-lc-rs]
+opt-level = 3
+[profile.release.package.zstd-sys]
+opt-level = 3
+[profile.release.package.libsqlite3-sys]
+opt-level = 3
+[profile.release.package.libmimalloc-sys]
+opt-level = 3
+[profile.release.package.serde_json]
+opt-level = 3
+[profile.release.package.regex-automata]
+opt-level = 3
+[profile.release.package.aho-corasick]
+opt-level = 3
+[profile.release.package.flate2]
+opt-level = 3
+[profile.release.package.zlib-rs]
+opt-level = 3
+
+# Wasm vendor 插件专用极限体积 profile（不影响主二进制构建速度）。
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+# 覆盖从 release 继承的 opt-level = 3 热点包，避免 Wasm 体积回弹。
+[profile.wasm-release.package.stravia-protocol-codec]
+opt-level = "z"
+[profile.wasm-release.package.serde_json]
+opt-level = "z"
+[profile.wasm-release.package.regex-automata]
+opt-level = "z"
+[profile.wasm-release.package.aho-corasick]
+opt-level = "z"
+[profile.wasm-release.package.flate2]
+opt-level = "z"
+[profile.wasm-release.package.zlib-rs]
+opt-level = "z"
 
 # E2E 测试服务专用 profile：继承 release（保留 debug_assertions = false 与嵌入式 WebUI 行为），
 # 关闭 LTO 与符号剥离以大幅缩短本地与 CI 的增量构建链接耗时。
@@ -215,6 +278,10 @@ opt-level = 2
 lto = false
 codegen-units = 16
 strip = false
+
+# 覆盖从 release 继承的外部依赖 CGU=1，保持 E2E 依赖并行构建速度。
+[profile.e2e.package."*"]
+codegen-units = 16
 
 [profile.dev]
 opt-level = 0

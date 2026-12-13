@@ -3,10 +3,8 @@
 //! 输入价格、已确认用量、尝试开始时间与币种快照，输出可能未知的双币种金额。
 //! WebUI 不复制这里的任何规则。
 
-use std::str::FromStr;
-
-use chrono::{DateTime, Datelike, Timelike, Utc};
-use chrono_tz::Tz;
+use chrono::{DateTime, Utc};
+use jiff::{Timestamp, tz::TimeZone};
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::{Decimal, RoundingStrategy};
 use serde::{Deserialize, Serialize};
@@ -75,7 +73,7 @@ pub struct PeakWindow {
 
 impl PeakPricing {
     pub fn validate(&self) -> anyhow::Result<()> {
-        if self.timezone.trim().is_empty() || Tz::from_str(&self.timezone).is_err() {
+        if self.timezone.trim().is_empty() || TimeZone::get(&self.timezone).is_err() {
             anyhow::bail!("peak pricing timezone is not a valid IANA timezone");
         }
         if self.weekdays.is_empty() {
@@ -120,15 +118,21 @@ impl PeakPricing {
 
     /// 尝试开始时刻（UTC）换算到规则时区后是否命中峰谷时段。
     pub fn matches(&self, started_at: DateTime<Utc>) -> bool {
-        let Ok(timezone) = Tz::from_str(&self.timezone) else {
+        let Ok(timezone) = TimeZone::get(&self.timezone) else {
             return false;
         };
-        let local = started_at.with_timezone(&timezone);
-        let weekday = local.weekday().number_from_monday() as u8;
+        let Ok(timestamp) = Timestamp::new(
+            started_at.timestamp(),
+            started_at.timestamp_subsec_nanos() as i32,
+        ) else {
+            return false;
+        };
+        let local = timestamp.to_zoned(timezone);
+        let weekday = local.weekday().to_monday_one_offset() as u8;
         if !self.weekdays.contains(&weekday) {
             return false;
         }
-        let minutes = local.hour() * 60 + local.minute();
+        let minutes = u32::from(local.hour() as u8) * 60 + u32::from(local.minute() as u8);
         self.ranges.iter().any(|range| {
             let (Some(start), Some(end)) = (
                 parse_hhmm(&range.start, false),

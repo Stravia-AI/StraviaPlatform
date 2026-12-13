@@ -58,7 +58,7 @@ RUN set -eux; \
       > /etc/apt/sources.list.d/ubuntu.sources; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
-      ca-certificates curl git jq unzip zip tar xz-utils zstd bzip2 patch file \
+      ca-certificates curl git jq unzip zip tar pigz xz-utils zstd bzip2 patch file \
       build-essential pkg-config cmake ninja-build clang llvm lld libclang-dev nasm \
       python3 python3-pip \
       libssl-dev \

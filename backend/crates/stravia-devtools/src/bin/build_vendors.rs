@@ -141,7 +141,8 @@ fn main() -> anyhow::Result<()> {
             .args([
                 "build",
                 "--locked",
-                "--release",
+                "--profile",
+                "wasm-release",
                 "--lib",
                 "--target",
                 "wasm32-wasip2",
@@ -162,7 +163,7 @@ fn main() -> anyhow::Result<()> {
     let mut records = Vec::with_capacity(selected.len());
     for entry in &selected {
         let source = guest_target
-            .join("wasm32-wasip2/release")
+            .join("wasm32-wasip2/wasm-release")
             .join(format!("{}.wasm", entry.package.replace('-', "_")));
         let artifact_digest = digest(&source)?;
         let filename = format!("{}-{artifact_digest}.wasm", entry.vendor_id);

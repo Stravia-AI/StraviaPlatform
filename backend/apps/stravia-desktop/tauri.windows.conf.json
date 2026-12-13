@@ -22,6 +22,7 @@
   "bundle": {
     "windows": {
       "nsis": {
+        "compression": "lzma",
         "languages": ["English", "SimpChinese"],
         "displayLanguageSelector": true
       }

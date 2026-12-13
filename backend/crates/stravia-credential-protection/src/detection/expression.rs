@@ -373,30 +373,52 @@ impl Parser {
 }
 
 pub(super) struct WordList {
-    words: Vec<&'static str>,
+    backing: String,
+    spans: Vec<(u32, u32)>,
     lengths: Vec<usize>,
 }
 
 impl WordList {
     pub(super) fn load() -> Self {
-        let mut words: Vec<&'static str> = include_str!("words.txt")
+        let raw = zstd::stream::decode_all(
+            &include_bytes!(concat!(env!("OUT_DIR"), "/words.txt.zst"))[..],
+        )
+        .expect("embedded words.txt must decompress cleanly");
+        let backing = String::from_utf8(raw).expect("embedded words.txt must contain valid UTF-8");
+        let base = backing.as_ptr() as usize;
+        let mut spans: Vec<(u32, u32)> = backing
             .lines()
             .filter(|word| !word.is_empty())
+            .map(|word| {
+                let start = (word.as_ptr() as usize - base) as u32;
+                let end = start + word.len() as u32;
+                (start, end)
+            })
             .collect();
-        words.sort_unstable();
-        words.dedup();
-        let lengths = words
+        spans.sort_unstable_by(|&(a0, a1), &(b0, b1)| {
+            backing[a0 as usize..a1 as usize].cmp(&backing[b0 as usize..b1 as usize])
+        });
+        spans.dedup_by(|&mut (a0, a1), &mut (b0, b1)| {
+            backing[a0 as usize..a1 as usize] == backing[b0 as usize..b1 as usize]
+        });
+        let lengths = spans
             .iter()
-            .map(|word| word.len())
+            .map(|&(start, end)| (end - start) as usize)
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect();
-        Self { words, lengths }
+        Self {
+            backing,
+            spans,
+            lengths,
+        }
     }
 
     #[inline]
     pub(super) fn contains(&self, word: &str) -> bool {
-        self.words.binary_search(&word).is_ok()
+        self.spans
+            .binary_search_by(|&(start, end)| self.backing[start as usize..end as usize].cmp(word))
+            .is_ok()
     }
 
     #[inline]
@@ -414,7 +436,7 @@ pub(super) struct Context<'a> {
     pub end: usize,
     pub line_start: usize,
     pub line_end: usize,
-    pub tokenizer: &'a OnceLock<Result<tiktoken_rs::CoreBPE>>,
+    pub tokenizer: &'a OnceLock<Result<super::cl100k::Cl100kTokenizer>>,
     pub words: &'a OnceLock<WordList>,
 }
 #[derive(Clone)]
@@ -760,12 +782,10 @@ impl Expr {
                         };
                         let tokenizer = context
                             .tokenizer
-                            .get_or_init(|| {
-                                tiktoken_rs::cl100k_base().map_err(|_| RedactionError::Detection)
-                            })
+                            .get_or_init(super::cl100k::Cl100kTokenizer::load)
                             .as_ref()
                             .map_err(|error| *error)?;
-                        let count = tokenizer.encode_ordinary(&analyzed).len();
+                        let count = tokenizer.count_ordinary(&analyzed);
                         let ratio = if count == 0 {
                             0.0
                         } else {

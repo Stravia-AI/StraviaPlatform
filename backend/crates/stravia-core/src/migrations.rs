@@ -1,17 +1,75 @@
 mod project_key_usage;
 
+use std::borrow::Cow;
 use std::path::Path;
+use std::sync::LazyLock;
 
 use crate::startup_progress::report;
 use anyhow::ensure;
 use sha2::{Digest, Sha384};
 use sqlx::{
-    PgPool, Sqlite, SqlitePool, WriteConnection,
-    migrate::{Migrate, Migrator},
+    AssertSqlSafe, PgPool, SqlSafeStr, Sqlite, SqlitePool, WriteConnection,
+    migrate::{Migrate, Migration, MigrationType, Migrator},
 };
 
-static SQLITE_MIGRATOR: Migrator = sqlx::migrate!("./migrations/sqlite");
-static POSTGRES_MIGRATOR: Migrator = sqlx::migrate!("./migrations/postgres");
+static SQLITE_MIGRATOR: LazyLock<Migrator> = LazyLock::new(|| {
+    load_packed_migrator(include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/sqlite_migrations.zst"
+    )))
+});
+static POSTGRES_MIGRATOR: LazyLock<Migrator> = LazyLock::new(|| {
+    load_packed_migrator(include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/postgres_migrations.zst"
+    )))
+});
+
+fn load_packed_migrator(compressed: &[u8]) -> Migrator {
+    let raw = zstd::stream::decode_all(compressed)
+        .expect("embedded migration archive must decompress cleanly");
+    let mut cursor = raw.as_slice();
+    let take_u32 = |buf: &mut &[u8]| -> usize {
+        let (head, tail) = buf.split_at(4);
+        *buf = tail;
+        u32::from_le_bytes(head.try_into().expect("u32")) as usize
+    };
+    let count = take_u32(&mut cursor);
+    let mut migrations = Vec::with_capacity(count);
+    for _ in 0..count {
+        let (ver_bytes, tail) = cursor.split_at(8);
+        let version = i64::from_le_bytes(ver_bytes.try_into().expect("i64"));
+        let no_tx = tail[0] != 0;
+        cursor = &tail[1..];
+        let desc_len = take_u32(&mut cursor);
+        let (desc_bytes, tail) = cursor.split_at(desc_len);
+        let description = std::str::from_utf8(desc_bytes)
+            .expect("embedded migration description must be valid UTF-8")
+            .to_owned();
+        cursor = tail;
+        let sql_len = take_u32(&mut cursor);
+        let (sql_bytes, tail) = cursor.split_at(sql_len);
+        let sql = std::str::from_utf8(sql_bytes)
+            .expect("embedded migration SQL must be valid UTF-8")
+            .to_owned();
+        cursor = tail;
+        migrations.push(Migration::new(
+            version,
+            Cow::Owned(description),
+            MigrationType::Simple,
+            AssertSqlSafe(sql).into_sql_str(),
+            no_tx,
+        ));
+    }
+    assert!(
+        cursor.is_empty(),
+        "embedded migration archive had trailing bytes"
+    );
+    Migrator {
+        migrations: Cow::Owned(migrations),
+        ..Migrator::DEFAULT
+    }
+}
 
 const INCOMPATIBLE_HISTORY: &str =
     "database has unknown, missing, or failed Stravia migration history; refusing to migrate";
@@ -7321,5 +7379,58 @@ mod tests {
         .await;
         isolated.close().await.unwrap();
         result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn packed_migrators_match_sqlx_directory_source() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        for (label, packed, dir) in [
+            (
+                "sqlite",
+                &*super::SQLITE_MIGRATOR,
+                root.join("migrations/sqlite"),
+            ),
+            (
+                "postgres",
+                &*super::POSTGRES_MIGRATOR,
+                root.join("migrations/postgres"),
+            ),
+        ] {
+            let expected = sqlx::migrate::Migrator::new(dir).await.unwrap();
+            assert_eq!(
+                packed.migrations.len(),
+                expected.migrations.len(),
+                "{label} migration count mismatch"
+            );
+            for (actual, want) in packed.migrations.iter().zip(expected.migrations.iter()) {
+                assert_eq!(actual.version, want.version, "{label} version mismatch");
+                assert_eq!(
+                    actual.description, want.description,
+                    "{label} description mismatch for v{}",
+                    want.version
+                );
+                assert_eq!(
+                    actual.migration_type, want.migration_type,
+                    "{label} type mismatch for v{}",
+                    want.version
+                );
+                assert_eq!(
+                    actual.sql.as_str(),
+                    want.sql.as_str(),
+                    "{label} SQL mismatch for v{}",
+                    want.version
+                );
+                assert_eq!(
+                    actual.checksum, want.checksum,
+                    "{label} checksum mismatch for v{}",
+                    want.version
+                );
+                assert_eq!(
+                    actual.no_tx, want.no_tx,
+                    "{label} no_tx mismatch for v{}",
+                    want.version
+                );
+            }
+        }
     }
 }

@@ -245,12 +245,12 @@ CC_aarch64_apple_darwin=oa64-clang
 CXX_aarch64_apple_darwin=oa64-clang++
 AR_aarch64_apple_darwin=aarch64-apple-darwin-ar
 CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER=oa64-clang
-CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS=-C link-arg=-Wl,-headerpad_max_install_names
+CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS=-C link-arg=-Wl,-headerpad_max_install_names -C link-arg=-Wl,-dead_strip
 CC_x86_64_apple_darwin=o64-clang
 CXX_x86_64_apple_darwin=o64-clang++
 AR_x86_64_apple_darwin=x86_64-apple-darwin-ar
 CARGO_TARGET_X86_64_APPLE_DARWIN_LINKER=o64-clang
-CARGO_TARGET_X86_64_APPLE_DARWIN_RUSTFLAGS=-C link-arg=-Wl,-headerpad_max_install_names
+CARGO_TARGET_X86_64_APPLE_DARWIN_RUSTFLAGS=-C link-arg=-Wl,-headerpad_max_install_names -C link-arg=-Wl,-dead_strip
 EOF
   fi
 fi
@@ -332,6 +332,6 @@ EOF
   fi
   if [[ "${HOST_ARCH}" == "x86_64" ]] && command -v lld >/dev/null 2>&1 && command -v clang >/dev/null 2>&1; then
     echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang" >> "$GITHUB_ENV"
-    echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
+    echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=lld -C link-arg=-Wl,--icf=safe" >> "$GITHUB_ENV"
   fi
 fi

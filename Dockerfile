@@ -20,7 +20,7 @@ ARG TARGETARCH
 WORKDIR /src
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        cmake libclang-dev python3 pkg-config \
+        cmake libclang-dev lld python3 pkg-config \
         $([ "${TARGETARCH}" = "arm64" ] && echo "gcc-aarch64-linux-gnu g++-aarch64-linux-gnu libc6-dev-arm64-cross") \
     && rm -rf /var/lib/apt/lists/*
 
@@ -49,11 +49,13 @@ RUN --mount=type=cache,id=stravia-cargo-registry,target=/usr/local/cargo/registr
       export CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc; \
       export CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++; \
       export AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar; \
-      cargo build --locked --release -p stravia-server --target aarch64-unknown-linux-gnu; \
+      cargo rustc --locked --release -p stravia-server --bin stravia-server --target aarch64-unknown-linux-gnu -- \
+        -C link-arg=-fuse-ld=lld -C link-arg=-Wl,--icf=safe -C link-arg=-Wl,--pack-dyn-relocs=relr; \
       install -Dm755 target/aarch64-unknown-linux-gnu/release/stravia-server /out/stravia-server; \
       aarch64-linux-gnu-strip /out/stravia-server; \
     else \
-      cargo build --locked --release -p stravia-server; \
+      cargo rustc --locked --release -p stravia-server --bin stravia-server -- \
+        -C link-arg=-fuse-ld=lld -C link-arg=-Wl,--icf=safe -C link-arg=-Wl,--pack-dyn-relocs=relr; \
       install -Dm755 target/release/stravia-server /out/stravia-server; \
       strip /out/stravia-server; \
     fi; \

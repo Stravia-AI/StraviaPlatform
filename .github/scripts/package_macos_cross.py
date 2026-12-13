@@ -11,6 +11,9 @@ Produces the same release artifacts as native macOS Tauri bundling:
 from __future__ import annotations
 
 import argparse
+from collections import deque
+from collections.abc import Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -160,10 +163,32 @@ def sign_and_verify_app(app_dir: Path, entitlements: Path) -> None:
         )
 
 
-def create_updater_archive(app_dir: Path, output_tar_gz: Path) -> None:
+def create_updater_archive(
+    app_dir: Path,
+    output_tar_gz: Path,
+    *,
+    compresslevel: int = 6,
+) -> None:
     output_tar_gz.parent.mkdir(parents=True, exist_ok=True)
-    with tarfile.open(output_tar_gz, "w:gz") as archive:
-        archive.add(app_dir, arcname=app_dir.name)
+    tar_bin = shutil.which("tar")
+    pigz_bin = shutil.which("pigz")
+    if tar_bin and pigz_bin:
+        subprocess.run(
+            [
+                tar_bin,
+                "-C",
+                str(app_dir.parent),
+                "-I",
+                f"{pigz_bin} -{compresslevel}",
+                "-cf",
+                str(output_tar_gz),
+                app_dir.name,
+            ],
+            check=True,
+        )
+    else:
+        with tarfile.open(output_tar_gz, "w:gz", compresslevel=compresslevel) as archive:
+            archive.add(app_dir, arcname=app_dir.name)
     # Verify archive integrity immediately.
     with tarfile.open(output_tar_gz, "r:gz") as archive:
         names = archive.getnames()
@@ -202,17 +227,28 @@ def _pack_udif_checksum(crc32_value: int) -> bytes:
     )
 
 
+def _compress_udzo_chunk(chunk: bytes, compression_level: int) -> tuple[int, bytes]:
+    compressed = zlib.compress(chunk, level=compression_level)
+    if len(compressed) < len(chunk):
+        return UDIF_CHUNK_ZLIB, compressed
+    return UDIF_CHUNK_RAW, chunk
+
+
 def convert_raw_image_to_udzo_dmg(
     raw_image: Path,
     output_dmg: Path,
     *,
-    compression_level: int = 9,
+    compression_level: int = 6,
+    max_workers: int | None = None,
 ) -> None:
     """Wrap a raw whole-disk image (e.g., genisoimage output) in a standard
     zlib-compressed Apple UDIF (UDZO) .dmg container."""
     raw_size = raw_image.stat().st_size
     if raw_size == 0:
         raise ValueError(f"Cannot build UDZO DMG from empty image: {raw_image}")
+
+    workers = max_workers if max_workers is not None else min(8, os.cpu_count() or 1)
+    workers = max(1, workers)
 
     output_dmg.parent.mkdir(parents=True, exist_ok=True)
     runs: list[tuple[int, int, int, int, int, int]] = []
@@ -221,7 +257,7 @@ def convert_raw_image_to_udzo_dmg(
     raw_crc = 0
     data_fork_crc = 0
 
-    with raw_image.open("rb") as src, output_dmg.open("wb") as dst:
+    def _read_padded_chunks(src) -> Iterator[tuple[int, bytes]]:
         while True:
             chunk = src.read(UDIF_CHUNK_BYTES)
             if not chunk:
@@ -229,23 +265,43 @@ def convert_raw_image_to_udzo_dmg(
             remainder = len(chunk) % UDIF_SECTOR_SIZE
             if remainder:
                 chunk += b"\x00" * (UDIF_SECTOR_SIZE - remainder)
+            yield len(chunk) // UDIF_SECTOR_SIZE, chunk
 
-            sector_count = len(chunk) // UDIF_SECTOR_SIZE
-            raw_crc = zlib.crc32(chunk, raw_crc)
+    with raw_image.open("rb") as src, output_dmg.open("wb") as dst:
+        if workers == 1:
+            for sector_count, chunk in _read_padded_chunks(src):
+                raw_crc = zlib.crc32(chunk, raw_crc)
+                chunk_type, payload = _compress_udzo_chunk(chunk, compression_level)
+                dst.write(payload)
+                data_fork_crc = zlib.crc32(payload, data_fork_crc)
+                runs.append((chunk_type, 0, sector_cursor, sector_count, data_offset, len(payload)))
+                sector_cursor += sector_count
+                data_offset += len(payload)
+        else:
+            # Bound in-flight chunks to avoid buffering the entire ISO in RAM while saturating CPU cores.
+            max_inflight = workers * 2
+            inflight: deque[tuple[int, Future[tuple[int, bytes]]]] = deque()
 
-            compressed = zlib.compress(chunk, level=compression_level)
-            if len(compressed) < len(chunk):
-                payload = compressed
-                chunk_type = UDIF_CHUNK_ZLIB
-            else:
-                payload = chunk
-                chunk_type = UDIF_CHUNK_RAW
+            def _drain_one() -> None:
+                nonlocal sector_cursor, data_offset, data_fork_crc
+                sector_count, future = inflight.popleft()
+                chunk_type, payload = future.result()
+                dst.write(payload)
+                data_fork_crc = zlib.crc32(payload, data_fork_crc)
+                runs.append((chunk_type, 0, sector_cursor, sector_count, data_offset, len(payload)))
+                sector_cursor += sector_count
+                data_offset += len(payload)
 
-            dst.write(payload)
-            data_fork_crc = zlib.crc32(payload, data_fork_crc)
-            runs.append((chunk_type, 0, sector_cursor, sector_count, data_offset, len(payload)))
-            sector_cursor += sector_count
-            data_offset += len(payload)
+            with ThreadPoolExecutor(max_workers=workers) as executor:
+                for sector_count, chunk in _read_padded_chunks(src):
+                    raw_crc = zlib.crc32(chunk, raw_crc)
+                    inflight.append(
+                        (sector_count, executor.submit(_compress_udzo_chunk, chunk, compression_level))
+                    )
+                    if len(inflight) >= max_inflight:
+                        _drain_one()
+                while inflight:
+                    _drain_one()
 
         runs.append((UDIF_CHUNK_TERM, 0, sector_cursor, 0, data_offset, 0))
 

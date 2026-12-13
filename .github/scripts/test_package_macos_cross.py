@@ -217,6 +217,59 @@ class PackageMacosCrossTests(unittest.TestCase):
             self.assertEqual(dmg_bytes[-512:-508], b"koly")
             self.assertLess(len(dmg_bytes), len(fake_iso))
 
+    def test_convert_raw_image_to_udzo_dmg_parallel_matches_single_worker(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw_path = root / "raw.iso"
+            dmg_single = root / "out/single.dmg"
+            dmg_parallel = root / "out/parallel.dmg"
+
+            # 6 chunks > max_workers * 2 (4) so bounded in-flight draining is exercised.
+            raw_bytes = b"".join(
+                [
+                    (b"alpha-" * 200_000)[: packager.UDIF_CHUNK_BYTES],
+                    os.urandom(packager.UDIF_CHUNK_BYTES),
+                    (b"gamma-" * 200_000)[: packager.UDIF_CHUNK_BYTES],
+                    (b"delta-" * 200_000)[: packager.UDIF_CHUNK_BYTES],
+                    os.urandom(packager.UDIF_CHUNK_BYTES),
+                    b"tail-chunk-data" * 30,
+                ]
+            )
+            raw_path.write_bytes(raw_bytes)
+
+            packager.convert_raw_image_to_udzo_dmg(raw_path, dmg_single, max_workers=1)
+            packager.convert_raw_image_to_udzo_dmg(raw_path, dmg_parallel, max_workers=2)
+            self.assertEqual(dmg_single.read_bytes(), dmg_parallel.read_bytes())
+
+    def test_create_updater_archive_uses_pigz_when_available(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app_dir = root / "stage/Stravia.app"
+            (app_dir / "Contents/MacOS").mkdir(parents=True)
+            (app_dir / "Contents/MacOS/stravia-desktop").write_bytes(b"macho")
+            archive = root / "out/stravia.app.tar.gz"
+            recorded: list[list[str]] = []
+
+            def fake_which(cmd: str) -> str | None:
+                return {"tar": "/usr/bin/tar", "pigz": "/usr/bin/pigz"}.get(cmd)
+
+            def fake_run(cmd: list[str], *, check: bool) -> None:
+                self.assertTrue(check)
+                recorded.append(cmd)
+                with tarfile.open(archive, "w:gz", compresslevel=6) as tar:
+                    tar.add(app_dir, arcname=app_dir.name)
+
+            with (
+                patch.object(packager.shutil, "which", side_effect=fake_which),
+                patch.object(packager.subprocess, "run", side_effect=fake_run),
+            ):
+                packager.create_updater_archive(app_dir, archive)
+
+            self.assertEqual(len(recorded), 1)
+            self.assertIn("-I", recorded[0])
+            self.assertIn("/usr/bin/pigz -6", recorded[0])
+            self.assertTrue(archive.is_file())
+
 
 if __name__ == "__main__":
     unittest.main()
