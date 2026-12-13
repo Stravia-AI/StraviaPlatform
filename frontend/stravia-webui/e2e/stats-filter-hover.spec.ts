@@ -554,3 +554,89 @@ test('Models panel toggles Route vs Upstream, shows merged variants on hover, an
   await expect(breakdownRegion.getByText('Gemini 4.0 Flash', { exact: true })).toHaveCount(0)
   await expect(breakdownRegion.getByText('910', { exact: true })).toBeVisible()
 })
+
+test('horizontally scrolling a side-by-side stats table keeps the scrollbar thumb inside its track', async ({
+  page,
+}) => {
+  await prepareApp(page)
+  await stubStats(page)
+  await page.route('**/api/v1/stats/providers**', async (route) => {
+    await route.fulfill({
+      json: {
+        data: [
+          {
+            provider_id: 'provider-long',
+            provider: 'Antigravity Google AI Ultra Enterprise Dedicated Cluster (OpenCode)',
+            deleted: true,
+            upstream_request_count: 35_200,
+            upstream_error_count: 1_501,
+            avg_duration_ms: 120,
+            avg_output_tps: 28.5,
+            currency: CURRENCY,
+            allocated_cost: { amount: '1312.09', known_count: 1, unknown_count: 0 },
+            subscription: null,
+          },
+        ],
+      },
+    })
+  })
+
+  // 宽工作区（>= 112rem）下供应商表与 API 密钥表并排展示，触发供应商表横向溢出。
+  await page.setViewportSize({ width: 2200, height: 1000 })
+  await page.goto('/stats')
+
+  const providersRegion = region(page, 'Providers')
+  const apiKeysRegion = region(page, 'API Key usage')
+  await expect(providersRegion.getByRole('cell', { name: /Antigravity Google AI Ultra/ })).toBeVisible()
+  await expect(apiKeysRegion.getByRole('cell', { name: 'Desktop client' })).toBeVisible()
+
+  // 确认两张表确实处于并排布局。
+  const providersBox = (await providersRegion.boundingBox())!
+  const apiKeysBox = (await apiKeysRegion.boundingBox())!
+  expect(apiKeysBox.x).toBeGreaterThan(providersBox.x + providersBox.width - 1)
+
+  const scrollArea = providersRegion.locator('[data-slot="data-table-viewport"]')
+  const viewport = scrollArea.locator('[data-scroll-area-viewport]')
+  const bar = scrollArea.locator('[data-scroll-area-scrollbar][data-orientation="horizontal"]')
+  const thumb = bar.locator('[data-scroll-area-thumb]')
+
+  await expect(thumb).toBeVisible()
+  await expect.poll(() => viewport.evaluate((el) => el.scrollWidth > el.clientWidth)).toBe(true)
+
+  const barBox = (await bar.boundingBox())!
+  const initialThumbBox = (await thumb.boundingBox())!
+  // 滑块宽度按可视比例计算，不应被横向 flex-1 拉满整条轨道。
+  expect(initialThumbBox.width).toBeLessThan(barBox.width - 10)
+  expect(initialThumbBox.height).toBeGreaterThanOrEqual(4)
+  expect(initialThumbBox.x).toBeGreaterThanOrEqual(barBox.x - 0.5)
+  expect(initialThumbBox.x + initialThumbBox.width).toBeLessThanOrEqual(barBox.x + barBox.width + 0.5)
+
+  // 拖动横向滑块应能滚动表格，且滑块保持在轨道边界内。
+  await page.mouse.move(initialThumbBox.x + initialThumbBox.width / 2, initialThumbBox.y + initialThumbBox.height / 2)
+  await page.mouse.down()
+  await page.mouse.move(
+    initialThumbBox.x + initialThumbBox.width / 2 + 80,
+    initialThumbBox.y + initialThumbBox.height / 2,
+    { steps: 6 },
+  )
+  await page.mouse.up()
+  await expect.poll(() => viewport.evaluate((el) => el.scrollLeft)).toBeGreaterThan(0)
+
+  // 向右滚到尽头后，滑块仍留在轨道与表格边界内，不得越界侵入右侧相邻表格。
+  await viewport.evaluate((el) => {
+    el.scrollLeft = el.scrollWidth - el.clientWidth
+  })
+  await expect
+    .poll(async () => {
+      const movedThumb = (await thumb.boundingBox())!
+      return movedThumb.x - initialThumbBox.x
+    })
+    .toBeGreaterThan(0)
+
+  const scrolledThumbBox = (await thumb.boundingBox())!
+  const scrollAreaBox = (await scrollArea.boundingBox())!
+  expect(scrolledThumbBox.x).toBeGreaterThanOrEqual(barBox.x - 0.5)
+  expect(scrolledThumbBox.x + scrolledThumbBox.width).toBeLessThanOrEqual(barBox.x + barBox.width + 0.5)
+  expect(scrolledThumbBox.x + scrolledThumbBox.width).toBeLessThanOrEqual(scrollAreaBox.x + scrollAreaBox.width + 0.5)
+  expect(scrolledThumbBox.x + scrolledThumbBox.width).toBeLessThan(apiKeysBox.x)
+})

@@ -1330,7 +1330,7 @@ $effect(() => {
     </ScrollArea.Scrollbar>
     <ScrollArea.Scrollbar
       orientation="horizontal"
-      class="z-30 flex h-2.5 translate-y-full touch-none select-none p-0.5">
+      class="z-30 flex h-2.5 flex-col translate-y-full touch-none select-none p-0.5">
       <ScrollArea.Thumb class="relative flex-1 rounded-full bg-muted-foreground/40 hover:bg-muted-foreground/70" />
     </ScrollArea.Scrollbar>
     <ScrollArea.Corner class="translate-x-full translate-y-full" />
