@@ -13,6 +13,7 @@ pub mod traits;
 mod worker_tests;
 
 pub use money::CUSTOM_CURRENCY_SETTING_KEY;
+pub use traits::WorkerStorage;
 
 fn validate_admission(admission: &PromptAdmission) -> anyhow::Result<Option<i64>> {
     anyhow::ensure!(
@@ -90,7 +91,7 @@ pub(crate) fn merge_project_update(
     })
 }
 
-pub(crate) fn resolve_create_model_scope(
+pub fn resolve_create_model_scope(
     allow_all_models: Option<bool>,
     model_ids: &[String],
 ) -> anyhow::Result<(bool, Vec<String>)> {
@@ -116,7 +117,7 @@ pub(crate) fn resolve_create_model_scope(
     }
 }
 
-pub(crate) fn resolve_update_model_scope(
+pub fn resolve_update_model_scope(
     current_allow_all: bool,
     allow_all_models: Option<bool>,
     model_ids: Option<&[String]>,

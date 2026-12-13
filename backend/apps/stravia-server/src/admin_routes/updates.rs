@@ -1,5 +1,6 @@
 use axum::http::StatusCode;
-use stravia_core::admin::updates::{UpdateChannel, UpdateCheckMode};
+use stravia_admin::GatewayAdminExt;
+use stravia_admin::updates::{UpdateChannel, UpdateCheckMode};
 
 use super::*;
 

@@ -10,8 +10,9 @@ use axum::routing::{delete, get, post};
 use axum::{Extension, Json};
 use futures::stream;
 use std::{convert::Infallible, sync::Arc};
+use stravia_admin::GatewayAdminExt;
+use stravia_admin::identity::AdminSession;
 use stravia_core::Gateway;
-use stravia_core::admin::identity::AdminSession;
 use stravia_core::plugin::ConfirmPluginUpdate;
 use stravia_core::plugin::marketplace::{MarketError, PreviewInstallRequest};
 

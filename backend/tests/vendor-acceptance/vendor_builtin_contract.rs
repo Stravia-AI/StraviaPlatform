@@ -3,6 +3,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
+use stravia_admin::GatewayAdminExt;
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};

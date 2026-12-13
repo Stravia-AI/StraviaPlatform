@@ -14,7 +14,7 @@ workspace = true
 default = ["embed-webui"]
 embed-webui = ["dep:rust-embed"]
 bundled-vendors = ["stravia-core/bundled-vendors"]
-test-harness = ["dep:reqwest", "stravia-core/test-support"]
+test-harness = ["dep:reqwest", "stravia-core/test-support", "stravia-admin/test-support"]
 
 [[bin]]
 name = "stravia-storage-test-harness"
@@ -24,6 +24,8 @@ required-features = ["test-harness"]
 [dependencies]
 mimalloc = { workspace = true }
 stravia-core = { workspace = true }
+stravia-admin = { workspace = true }
+stravia-worker = { workspace = true }
 stravia-worker-contract = { workspace = true }
 stravia-runtime-contract = { workspace = true }
 stravia-media = { workspace = true }
@@ -70,7 +72,7 @@ windows-core = { workspace = true }
 # 工作线程创建独立 64 MiB arena 导致常驻内存膨胀；macOS/Windows 保持原生系统分配器。
 mimalloc = { workspace = true, features = ["override"] }
 # GTK 桌面依赖扩大这些已有共享库的目标特性；仅复用底层库，不引入 GTK。
-rustix = { workspace = true, features = ["pipe"] }
+rustix = { workspace = true, features = ["pipe", "process"] }
 toml_datetime = { workspace = true }
 toml_parser = { workspace = true }
 winnow = { workspace = true }

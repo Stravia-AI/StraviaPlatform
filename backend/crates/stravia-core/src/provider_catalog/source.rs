@@ -149,7 +149,7 @@ impl CatalogSource for HttpCatalogSource {
 /// Sniff the image format of a cached or freshly fetched icon body. Both the
 /// fetch validation and the response `Content-Type` derive from this so cached
 /// bytes need no sidecar metadata.
-pub(crate) fn icon_content_type(body: &[u8]) -> Option<&'static str> {
+pub fn icon_content_type(body: &[u8]) -> Option<&'static str> {
     if body.starts_with(&[0x00, 0x00, 0x01, 0x00]) {
         return Some("image/x-icon");
     }

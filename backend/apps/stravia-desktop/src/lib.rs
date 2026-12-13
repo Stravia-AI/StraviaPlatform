@@ -1,3 +1,4 @@
+use stravia_admin::GatewayAdminExt;
 mod commands;
 mod desktop_gateway_runtime;
 mod desktop_icons;
@@ -17,9 +18,8 @@ use desktop_gateway_runtime::{
     desktop_preference_store, desktop_root_override, desktop_runtime_dir, launched_in_background,
 };
 use startup::{StartupController, StartupDiagnostics, StartupStage, safe_error_details};
-use stravia_core::{
-    Gateway, admin::identity::AdminAuth, config::GatewayConfig, data_paths::DataPaths,
-};
+use stravia_admin::identity::AdminAuth;
+use stravia_core::{Gateway, config::GatewayConfig, data_paths::DataPaths};
 use stravia_server::{AdminMode, HttpAppConfig, build_http_app, desktop_origins};
 use tauri::{
     Emitter, Manager,
@@ -528,10 +528,11 @@ async fn initialize_desktop(
         startup.stage(&app, stage);
         let progress_startup = Arc::clone(&startup);
         let progress_app = app.clone();
-        gateway = Some(
+        gateway = Some({
+            use stravia_admin::GatewayBuilderAdminExt;
             stravia_core::startup_progress::observe_startup(
                 move |progress| progress_startup.progress(&progress_app, progress),
-                Gateway::new(GatewayConfig {
+                stravia_core::GatewayBuilder::new(GatewayConfig {
                     data_dir: data_dir.clone(),
                     product_update_download_supported: true,
                     system_proxy_source: stravia_core::config::SystemProxySource::OperatingSystem,
@@ -550,10 +551,12 @@ async fn initialize_desktop(
                     )
                     .ok(),
                     ..Default::default()
-                }),
+                })
+                .with_admin()
+                .build(),
             )
-            .await?,
-        );
+            .await?
+        });
         if startup.is_shutting_down() {
             return Ok(());
         }
@@ -1311,7 +1314,7 @@ mod tests {
             async fn disconnect_managed_sidecar(&self, _: &str, _: &str) {}
             fn subscribe_worker_events(
                 &self,
-            ) -> tokio::sync::broadcast::Receiver<stravia_core::worker::WorkerEvent> {
+            ) -> tokio::sync::broadcast::Receiver<stravia_worker::WorkerEvent> {
                 let (tx, rx) = tokio::sync::broadcast::channel(8);
                 drop(tx);
                 rx
@@ -1319,8 +1322,8 @@ mod tests {
             async fn active_task_count(&self, _: &str) -> usize {
                 0
             }
-            async fn current_update_channel(&self) -> stravia_core::admin::updates::UpdateChannel {
-                stravia_core::admin::updates::UpdateChannel::Release
+            async fn current_update_channel(&self) -> stravia_admin::updates::UpdateChannel {
+                stravia_admin::updates::UpdateChannel::Release
             }
             async fn resolve_outbound_proxy(
                 &self,

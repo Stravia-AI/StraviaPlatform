@@ -1,6 +1,6 @@
 use anyhow::Context;
 
-use crate::worker::WorkerTelemetryBucketRecord;
+use stravia_worker::WorkerTelemetryBucketRecord;
 
 #[derive(sqlx::FromRow)]
 pub(in crate::storage) struct WorkerTelemetryBucketRow {
@@ -139,8 +139,8 @@ pub(in crate::storage) struct WorkerTelemetryGpuBucketRow {
 impl WorkerTelemetryGpuBucketRow {
     pub(in crate::storage) fn try_into_record(
         self,
-    ) -> anyhow::Result<crate::worker::WorkerTelemetryGpuBucketRecord> {
-        Ok(crate::worker::WorkerTelemetryGpuBucketRecord {
+    ) -> anyhow::Result<stravia_worker::WorkerTelemetryGpuBucketRecord> {
+        Ok(stravia_worker::WorkerTelemetryGpuBucketRecord {
             device_id: self.device_id,
             vram_total_bytes: self
                 .vram_total_bytes

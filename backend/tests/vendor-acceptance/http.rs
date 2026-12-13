@@ -1,10 +1,11 @@
 use super::*;
-use crate::db::models::{CreateApiKey, CreateRoute, CreateTarget, RoutePurpose};
-use crate::provider_models::CreateManualProviderModel;
+use crate::GatewayAdminExt;
 use axum::{
     body::{Body, to_bytes},
     http::Request,
 };
+use stravia_core::db::models::{CreateApiKey, CreateRoute, CreateTarget, RoutePurpose};
+use stravia_core::provider_models::CreateManualProviderModel;
 use tower::ServiceExt;
 
 #[path = "../../crates/stravia-vendor-command-code/tests/gateway/shape.rs"]
@@ -160,17 +161,20 @@ async fn inference_gateway(
     vendor: &str,
 ) -> anyhow::Result<(tempfile::TempDir, Gateway)> {
     let directory = tempfile::tempdir()?;
-    let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
-    let gateway = Gateway::from_storage_with_vendor_network(
+    let pool = stravia_core::test_support::migrated_sqlite_file_pool(directory.path()).await?;
+    let gateway = stravia_core::plugin::test_support::gateway_from_storage_with_loopback_tls(
         GatewayConfig {
             data_dir: directory.path().to_path_buf(),
             ..Default::default()
         },
-        Arc::new(crate::storage::SqliteStorage::from_pool(pool)),
-        local_vendor_network(server.address, &server.certificate_der)?,
+        Arc::new(stravia_core::storage::SqliteStorage::from_pool(pool)),
+        server.address,
+        &server.certificate_der,
+        ALLOWED_TEST_HOSTS,
+        Some(Arc::new(crate::AdminRuntime::new())),
     )
     .await?;
-    crate::plugin::test_support::install_distributed_vendor(&gateway, vendor).await?;
+    stravia_core::plugin::test_support::install_distributed_vendor(&gateway, vendor).await?;
     Ok((directory, gateway))
 }
 

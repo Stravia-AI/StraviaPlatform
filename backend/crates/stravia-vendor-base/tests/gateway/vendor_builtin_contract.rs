@@ -1,7 +1,8 @@
 use super::*;
+use stravia_admin::GatewayAdminExt;
 
 use parking_lot::Mutex;
-use stravia_core::admin::provider_allowance::{
+use stravia_admin::provider_allowance::{
     AllowanceCondition, AllowanceKind, ProviderAllowanceErrorCategory, ProviderAllowanceStatus,
 };
 use stravia_vendor_sdk::{Capability, DefaultModelsSource};
@@ -2231,7 +2232,7 @@ async fn anthropic_adapter_deduplicates_versioned_base_urls_and_scopes_display_d
             .admin()
             .test_provider(
                 &provider_id,
-                stravia_core::admin::ProviderConnectionCheckInput::default(),
+                stravia_admin::ProviderConnectionCheckInput::default(),
             )
             .await?;
         assert!(

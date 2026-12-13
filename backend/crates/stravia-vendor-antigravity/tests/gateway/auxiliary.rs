@@ -1,4 +1,5 @@
 use super::*;
+use crate::GatewayAdminExt;
 
 async fn antigravity_independent_image_recovery_case(
     retry_budget: i32,
@@ -59,8 +60,9 @@ async fn antigravity_independent_image_recovery_case(
     // Unlike the auxiliary-only fixtures, this consumer needs a SQL-backed
     // API-key store; keep its database isolated from every other fixture.
     let storage_directory = tempfile::tempdir()?;
-    let pool = crate::test_support::migrated_sqlite_file_pool(storage_directory.path()).await?;
-    let storage = Arc::new(crate::storage::SqliteStorage::from_pool(pool));
+    let pool =
+        stravia_core::test_support::migrated_sqlite_file_pool(storage_directory.path()).await?;
+    let storage = Arc::new(stravia_core::storage::SqliteStorage::from_pool(pool));
     let (_directory, gateway) = gateway_for_storage(&server, &["antigravity"], storage).await?;
     // Leave time running while SQLx performs real filesystem I/O; the
     // consumer uses a fresh credential and finishes before background refresh.
@@ -79,7 +81,7 @@ async fn antigravity_independent_image_recovery_case(
         .create_manual_provider_model(
             &provider.id,
             model,
-            crate::provider_models::CreateManualProviderModel {
+            stravia_core::provider_models::CreateManualProviderModel {
                 metadata: json!({
                     "id": model, "name": model, "capabilities": ["media_image"],
                     "modalities": {"input": ["text"], "output": ["image"]}
@@ -90,12 +92,12 @@ async fn antigravity_independent_image_recovery_case(
         .await?;
     let route = gateway
         .admin()
-        .create_model(crate::db::models::CreateRoute {
+        .create_model(stravia_core::db::models::CreateRoute {
             model_id: "synthetic-oauth-image".into(),
             display_name: None,
-            purpose: crate::db::models::RoutePurpose::ImageGeneration,
+            purpose: stravia_core::db::models::RoutePurpose::ImageGeneration,
             balance: Some("latency_preference".into()),
-            targets: vec![crate::db::models::CreateTarget {
+            targets: vec![stravia_core::db::models::CreateTarget {
                 provider_id: provider.id.clone(),
                 worker_id: None,
                 worker_engine_id: None,
@@ -115,7 +117,7 @@ async fn antigravity_independent_image_recovery_case(
         .await?;
     let key = gateway
         .admin()
-        .create_api_key(crate::db::models::CreateApiKey {
+        .create_api_key(stravia_core::db::models::CreateApiKey {
             project_id: None,
             key: None,
             name: "synthetic image owner".into(),
@@ -131,13 +133,13 @@ async fn antigravity_independent_image_recovery_case(
     let result = with_real_time_limit(gateway.execute_vendor_route(
         &stravia_runtime_contract::Principal::new(key.id),
         &route,
-        crate::plugin::VendorRequest::MediaImage(stravia_vendor_sdk::MediaImageRequest {
+        stravia_core::plugin::VendorRequest::MediaImage(stravia_vendor_sdk::MediaImageRequest {
             prompt: "synthetic loopback image".into(),
             references: Vec::new(),
             aspect_ratio: None,
             resolution: None,
         }),
-        crate::plugin::VendorCallContext::new(
+        stravia_core::plugin::VendorCallContext::new(
             stravia_runtime_contract::CancellationToken::new(),
             stravia_runtime_contract::Deadline::fixed(
                 std::time::Instant::now() + Duration::from_secs(30),
@@ -158,9 +160,13 @@ async fn antigravity_independent_image_recovery_case(
     } else {
         let error = result.err().context("image request must fail")?;
         if retry_budget == 0 {
-            assert!(crate::plugin::execution::is_credential_rejection(&error));
+            assert!(stravia_core::plugin::execution::is_credential_rejection(
+                &error
+            ));
         } else {
-            assert!(!crate::plugin::execution::is_credential_rejection(&error));
+            assert!(!stravia_core::plugin::execution::is_credential_rejection(
+                &error
+            ));
             assert_eq!(
                 error
                     .downcast_ref::<stravia_vendor_runtime::RuntimeError>()
@@ -310,7 +316,8 @@ async fn antigravity_background_refresh_recovers_after_transient_token_endpoint_
     assert_eq!(retained.refresh_token.as_deref(), Some("synthetic-refresh"));
     assert!(
         gateway
-            .oauth_refresh
+            .admin()
+            .oauth_refresh()
             .is_in_backoff(&provider.id, &retained.connection_id)
     );
     assert_eq!(
@@ -320,7 +327,8 @@ async fn antigravity_background_refresh_recovers_after_transient_token_endpoint_
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     // Backoff uses std::time::Instant, not the paused Tokio clock. Simulate expiry.
     gateway
-        .oauth_refresh
+        .admin()
+        .oauth_refresh()
         .clear_backoff(&provider.id, &retained.connection_id);
     assert_eq!(
         with_real_time_limit(gateway.admin().refresh_oauth_providers()).await??,
@@ -368,7 +376,7 @@ async fn antigravity_background_refresh_recovers_after_transient_token_endpoint_
 async fn resume_account_hold_returns_only_current_allowance_links() -> anyhow::Result<()> {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use crate::admin::provider_account_hold::ProviderAccountHoldResumeStatus;
+    use crate::provider_account_hold::ProviderAccountHoldResumeStatus;
 
     let requests = AtomicUsize::new(0);
     let server = local_tls_server(3, move |request| {
@@ -463,7 +471,7 @@ async fn resume_account_hold_returns_only_current_allowance_links() -> anyhow::R
         .providers()
         .update(
             &provider.id,
-            crate::db::models::UpdateProvider {
+            stravia_core::db::models::UpdateProvider {
                 is_enabled: Some(false),
                 ..Default::default()
             },
@@ -562,7 +570,7 @@ async fn google_ai_ultra_sync_enriches_modalities_efforts_limits_and_cost_from_g
         ..Default::default()
     })
     .await?;
-    crate::plugin::test_support::install_distributed_vendor(&gateway, "antigravity").await?;
+    stravia_core::plugin::test_support::install_distributed_vendor(&gateway, "antigravity").await?;
 
     let google_scope = serde_json::to_vec(&json!({
         "gemini-4-hydrogen": {
@@ -653,7 +661,7 @@ async fn google_ai_ultra_sync_enriches_modalities_efforts_limits_and_cost_from_g
             },
         )
         .await?;
-    let bundle = crate::auth::CredentialBundle {
+    let bundle = stravia_core::auth::CredentialBundle {
         access_token: Some("ultra-tok".into()),
         refresh_token: Some("ultra-refresh".into()),
         expires_at: Some("2099-01-01T00:00:00Z".into()),
@@ -666,7 +674,7 @@ async fn google_ai_ultra_sync_enriches_modalities_efforts_limits_and_cost_from_g
         let record = sessions
             .get_mut(&session.session_id)
             .context("synthetic ultra session")?;
-        record.status = crate::auth::AuthSessionStatus::Ready.as_str().into();
+        record.status = stravia_core::auth::AuthSessionStatus::Ready.as_str().into();
         record.result_json = Some(serde_json::to_string(&bundle)?);
         record.expires_at = bundle.expires_at.clone();
         record
@@ -713,8 +721,8 @@ async fn google_ai_ultra_sync_enriches_modalities_efforts_limits_and_cost_from_g
         .await?;
     assert_eq!(
         neon.snapshot_state,
-        crate::provider_models::SnapshotState::Imported {
-            source: crate::provider_models::SourceStamp::ProviderCatalog {
+        stravia_core::provider_models::SnapshotState::Imported {
+            source: stravia_core::provider_models::SourceStamp::ProviderCatalog {
                 provider_id: "google".to_owned(),
             },
             pinned: std::collections::BTreeSet::new(),

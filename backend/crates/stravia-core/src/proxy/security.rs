@@ -16,12 +16,12 @@ use crate::storage::traits::{ApiKeyAccessRecord, AuthAccessStore, ProjectAccessR
 
 /// A normalized client credential. Its secret is intentionally opaque and is
 /// never exposed through formatting traits or typed outcomes.
-pub(crate) struct ClientCredential {
+pub struct ClientCredential {
     secret: Option<String>,
 }
 
 impl ClientCredential {
-    pub(crate) fn from_secret(secret: Option<String>) -> Self {
+    pub fn from_secret(secret: Option<String>) -> Self {
         Self {
             secret: secret.and_then(|s| {
                 let trimmed = s.trim();
@@ -89,13 +89,13 @@ impl From<EffectiveInjections> for stravia_runtime_contract::hook::TransparentIn
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum VisibleModels {
+pub enum VisibleModels {
     All,
     Restricted(HashSet<String>),
 }
 
 impl VisibleModels {
-    pub(crate) fn allows(&self, route_id: &str) -> bool {
+    pub fn allows(&self, route_id: &str) -> bool {
         match self {
             Self::All => true,
             Self::Restricted(bound_route_ids) => bound_route_ids.contains(route_id),
@@ -104,28 +104,28 @@ impl VisibleModels {
 }
 
 /// 一个 Key 的客户端模型目录视图：可见 Route 范围与透明注入授权。
-pub(crate) struct ModelCatalogAccess {
-    pub(crate) project_id: String,
+pub struct ModelCatalogAccess {
+    pub project_id: String,
     visible_models: VisibleModels,
     injections: EffectiveInjections,
 }
 
 impl ModelCatalogAccess {
-    pub(crate) fn allows(&self, route_id: &str) -> bool {
+    pub fn allows(&self, route_id: &str) -> bool {
         self.visible_models.allows(route_id)
     }
 
-    pub(crate) fn media_understanding(&self) -> bool {
+    pub fn media_understanding(&self) -> bool {
         self.injections.enabled
     }
 }
 
-pub(crate) struct Security<'a> {
+pub struct Security<'a> {
     auth: Option<&'a dyn AuthAccessStore>,
 }
 
 impl<'a> Security<'a> {
-    pub(crate) fn new(auth: Option<&'a dyn AuthAccessStore>) -> Self {
+    pub fn new(auth: Option<&'a dyn AuthAccessStore>) -> Self {
         Self { auth }
     }
 
@@ -193,7 +193,7 @@ impl<'a> Security<'a> {
     }
 
     /// 一次 Key 查询同时给出模型可见范围与透明注入授权，供客户端模型目录使用。
-    pub(crate) async fn model_catalog_access(
+    pub async fn model_catalog_access(
         &self,
         credential: &ClientCredential,
     ) -> Result<ModelCatalogAccess, GatewayError> {
@@ -365,7 +365,7 @@ fn validate_project_state(project: &ProjectAccessRecord) -> Result<(), GatewayEr
                 });
             }
             Ok(false) => {}
-            Err(()) => {
+            Err(_) => {
                 return Err(GatewayError::Unauthorized {
                     reason: AuthFailure::Invalid,
                 });
@@ -389,7 +389,7 @@ fn validate_key_state(key: &ApiKeyAccessRecord) -> Result<(), GatewayError> {
                 });
             }
             Ok(false) => {}
-            Err(()) => {
+            Err(_) => {
                 return Err(GatewayError::Unauthorized {
                     reason: AuthFailure::Invalid,
                 });
@@ -431,13 +431,12 @@ fn extract_api_key(headers: &HeaderMap) -> Option<String> {
     None
 }
 
-pub(crate) fn is_key_expired(expires_at: &str) -> Result<bool, ()> {
+pub fn is_key_expired(expires_at: &str) -> Result<bool, chrono::ParseError> {
     if let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(expires_at) {
         return Ok(parsed.with_timezone(&Utc) <= Utc::now());
     }
     NaiveDateTime::parse_from_str(expires_at, "%Y-%m-%d %H:%M:%S")
         .map(|parsed| parsed.and_utc() <= Utc::now())
-        .map_err(|_| ())
 }
 
 #[cfg(test)]

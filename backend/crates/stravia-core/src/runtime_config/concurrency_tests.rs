@@ -112,6 +112,15 @@ impl AuthAccessStore for ControlledStorage {
     }
 }
 
+impl stravia_worker::WorkerStorage for ControlledStorage {
+    fn settings(&self) -> &dyn SettingsStore {
+        self
+    }
+    fn workers(&self) -> &dyn crate::storage::WorkerStore {
+        self.source.workers()
+    }
+}
+
 impl Storage for ControlledStorage {
     fn prompt_admissions(&self) -> Arc<dyn crate::storage::PromptAdmissionStore> {
         self.source.prompt_admissions()
@@ -127,12 +136,6 @@ impl Storage for ControlledStorage {
     }
     fn provider_models(&self) -> &dyn ProviderModelStore {
         self.source.provider_models()
-    }
-    fn settings(&self) -> &dyn SettingsStore {
-        self
-    }
-    fn workers(&self) -> &dyn crate::storage::WorkerStore {
-        self.source.workers()
     }
     fn audio_transcript_derivatives(&self) -> &dyn crate::storage::AudioTranscriptDerivativeStore {
         self.source.audio_transcript_derivatives()

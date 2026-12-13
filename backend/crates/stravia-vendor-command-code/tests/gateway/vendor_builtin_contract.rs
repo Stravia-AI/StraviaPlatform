@@ -1,4 +1,5 @@
 use super::*;
+use stravia_admin::GatewayAdminExt;
 
 use crate::vendor_observation::{
     finished_observation, observation_bundle_records, wire_payload_bytes,

@@ -1,6 +1,7 @@
 use axum::response::Response;
-use stravia_core::admin::identity::AdminSession;
-use stravia_core::admin::{
+use stravia_admin::GatewayAdminExt;
+use stravia_admin::identity::AdminSession;
+use stravia_admin::{
     CredentialDiscoveryError, CredentialDiscoveryQuery, CredentialDiscoveryReuseQuery,
     CredentialVisibility,
 };
@@ -240,7 +241,7 @@ mod tests {
     use super::*;
     use axum::body::{Body, to_bytes};
     use axum::http::Request;
-    use stravia_core::admin::identity::AdminSession;
+    use stravia_admin::identity::AdminSession;
     use stravia_core::config::GatewayConfig;
     use tower::ServiceExt;
 

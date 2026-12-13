@@ -1,4 +1,5 @@
 use super::*;
+use stravia_admin::GatewayAdminExt;
 
 #[tokio::test]
 async fn minimax_profiles_generate_and_edit_owned_images_through_base() -> anyhow::Result<()> {

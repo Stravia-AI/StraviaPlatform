@@ -1,6 +1,7 @@
 use super::*;
 use axum::extract::ws::{Message, WebSocketUpgrade};
 use base64::Engine;
+use stravia_admin::GatewayAdminExt;
 
 const CODEX_MODEL: &str = "gpt-6-astra";
 const CODEX_ROUTE: &str = "codex-media-replay";

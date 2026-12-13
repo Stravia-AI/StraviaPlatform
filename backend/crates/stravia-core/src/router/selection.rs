@@ -26,7 +26,7 @@ use crate::interaction_observation::{RunEvent, RunObserver};
 use crate::plugin::manager::VendorPlugins;
 use crate::rpm::{AdmissionError, RootRequest, TargetAdmission};
 use crate::storage::DynStorage;
-use crate::worker::{
+use stravia_worker::{
     WorkerConnectionRegistry, WorkerEvent, WorkerModelRecord, WorkerModelSelectionPolicy,
     WorkerRuntimeConnectionState, WorkerRuntimeSnapshot,
 };
@@ -842,7 +842,9 @@ impl RouteSelector {
         rpm_version: u64,
         policy_version: u64,
         queue_guard: &mut Option<crate::rpm::WorkerWaitSlotGuard>,
-        cap_rx: &mut Option<tokio::sync::broadcast::Receiver<crate::worker::WorkerCapacityChanged>>,
+        cap_rx: &mut Option<
+            tokio::sync::broadcast::Receiver<stravia_worker::WorkerCapacityChanged>,
+        >,
         ev_rx: &mut Option<tokio::sync::broadcast::Receiver<WorkerEvent>>,
         until: Instant,
         cancellation: &CancellationToken,
@@ -929,7 +931,7 @@ impl RouteSelector {
         let mut vendor_by_provider = HashMap::new();
         let mut max_supported = 0;
         let mut worker_models_cache: HashMap<String, Vec<WorkerModelRecord>> = HashMap::new();
-        let mut worker_records_cache: HashMap<String, Option<crate::worker::WorkerRecord>> =
+        let mut worker_records_cache: HashMap<String, Option<stravia_worker::WorkerRecord>> =
             HashMap::new();
         let mut worker_runtime_cache: HashMap<String, Option<WorkerRuntimeSnapshot>> =
             HashMap::new();
@@ -1051,7 +1053,7 @@ impl RouteSelector {
         worker_id: &str,
         engine_id: &str,
         model_id: &str,
-        worker_records_cache: &mut HashMap<String, Option<crate::worker::WorkerRecord>>,
+        worker_records_cache: &mut HashMap<String, Option<stravia_worker::WorkerRecord>>,
         worker_models_cache: &mut HashMap<String, Vec<WorkerModelRecord>>,
         worker_runtime_cache: &mut HashMap<String, Option<WorkerRuntimeSnapshot>>,
     ) -> anyhow::Result<WorkerTargetSchedulingState> {
@@ -1894,6 +1896,16 @@ mod tests {
         }
     }
 
+    impl stravia_worker::WorkerStorage for FixtureStorage {
+        fn settings(&self) -> &dyn SettingsStore {
+            self.delegate.settings()
+        }
+
+        fn workers(&self) -> &dyn crate::storage::WorkerStore {
+            self.delegate.workers()
+        }
+    }
+
     impl Storage for FixtureStorage {
         fn prompt_admissions(&self) -> std::sync::Arc<dyn crate::storage::PromptAdmissionStore> {
             self.delegate.prompt_admissions()
@@ -1916,14 +1928,6 @@ mod tests {
 
         fn provider_models(&self) -> &dyn ProviderModelStore {
             &self.models
-        }
-
-        fn settings(&self) -> &dyn SettingsStore {
-            self.delegate.settings()
-        }
-
-        fn workers(&self) -> &dyn crate::storage::WorkerStore {
-            self.delegate.workers()
         }
 
         fn audio_transcript_derivatives(
@@ -3102,10 +3106,10 @@ mod tests {
 
     struct MockWorkerRegistry {
         process_id: stravia_worker_contract::PlatformProcessId,
-        config: crate::worker::WorkerControlPlaneConfig,
+        config: stravia_worker::WorkerControlPlaneConfig,
         snapshots: parking_lot::RwLock<HashMap<String, WorkerRuntimeSnapshot>>,
         events_tx: tokio::sync::broadcast::Sender<WorkerEvent>,
-        capacity_tx: tokio::sync::broadcast::Sender<crate::worker::WorkerCapacityChanged>,
+        capacity_tx: tokio::sync::broadcast::Sender<stravia_worker::WorkerCapacityChanged>,
     }
 
     impl MockWorkerRegistry {
@@ -3114,7 +3118,7 @@ mod tests {
             let (capacity_tx, _) = tokio::sync::broadcast::channel(64);
             Self {
                 process_id: stravia_worker_contract::PlatformProcessId::new("test-proc"),
-                config: crate::worker::WorkerControlPlaneConfig::default(),
+                config: stravia_worker::WorkerControlPlaneConfig::default(),
                 snapshots: parking_lot::RwLock::new(HashMap::new()),
                 events_tx,
                 capacity_tx,
@@ -3152,13 +3156,15 @@ mod tests {
                     snap.available_capabilities.clone(),
                 )
             };
-            let _ = self.capacity_tx.send(crate::worker::WorkerCapacityChanged {
-                worker_id: worker_id.to_owned(),
-                connection_state: WorkerRuntimeConnectionState::Online,
-                capability_slots: slots,
-                available_capabilities: avail,
-                timestamp_ms: 1_000,
-            });
+            let _ = self
+                .capacity_tx
+                .send(stravia_worker::WorkerCapacityChanged {
+                    worker_id: worker_id.to_owned(),
+                    connection_state: WorkerRuntimeConnectionState::Online,
+                    capability_slots: slots,
+                    available_capabilities: avail,
+                    timestamp_ms: 1_000,
+                });
         }
     }
 
@@ -3172,14 +3178,14 @@ mod tests {
             "test-instance"
         }
 
-        fn config(&self) -> &crate::worker::WorkerControlPlaneConfig {
+        fn config(&self) -> &stravia_worker::WorkerControlPlaneConfig {
             &self.config
         }
 
         async fn serve_connection(
             &self,
-            _auth: crate::worker::AuthenticatedWorker,
-            _stream: crate::worker::WorkerControlStream,
+            _auth: stravia_worker::AuthenticatedWorker,
+            _stream: stravia_worker::WorkerControlStream,
         ) -> anyhow::Result<()> {
             unreachable!()
         }
@@ -3211,17 +3217,17 @@ mod tests {
 
         fn subscribe_capacity_changes(
             &self,
-        ) -> tokio::sync::broadcast::Receiver<crate::worker::WorkerCapacityChanged> {
+        ) -> tokio::sync::broadcast::Receiver<stravia_worker::WorkerCapacityChanged> {
             self.capacity_tx.subscribe()
         }
 
-        fn notify_worker_state_updated(&self, _worker: &crate::worker::WorkerRecord) {}
+        fn notify_worker_state_updated(&self, _worker: &stravia_worker::WorkerRecord) {}
 
         async fn submit_task(
             &self,
             _worker_id: &str,
             _submit: stravia_worker_contract::TaskSubmit,
-        ) -> Result<crate::worker::WorkerTaskHandle, crate::worker::WorkerDispatchError> {
+        ) -> Result<stravia_worker::WorkerTaskHandle, stravia_worker::WorkerDispatchError> {
             unreachable!()
         }
 
@@ -3230,7 +3236,7 @@ mod tests {
             _worker_id: &str,
             _task_id: &stravia_worker_contract::TaskId,
             _reason: stravia_worker_contract::TaskCancelReason,
-        ) -> Result<(), crate::worker::WorkerDispatchError> {
+        ) -> Result<(), stravia_worker::WorkerDispatchError> {
             unreachable!()
         }
 
@@ -3239,7 +3245,7 @@ mod tests {
             _worker_id: &str,
             _open: stravia_worker_contract::OpenStream,
             _timeout: Duration,
-        ) -> Result<(), crate::worker::WorkerDispatchError> {
+        ) -> Result<(), stravia_worker::WorkerDispatchError> {
             unreachable!()
         }
 
@@ -3250,7 +3256,7 @@ mod tests {
             _timeout: Duration,
         ) -> Result<
             stravia_worker_contract::ComponentPreflightResult,
-            crate::worker::WorkerDispatchError,
+            stravia_worker::WorkerDispatchError,
         > {
             unreachable!()
         }
@@ -3259,7 +3265,7 @@ mod tests {
             &self,
             _worker_id: &str,
             _install: stravia_worker_contract::ComponentInstall,
-        ) -> Result<crate::worker::WorkerComponentJobHandle, crate::worker::WorkerDispatchError>
+        ) -> Result<stravia_worker::WorkerComponentJobHandle, stravia_worker::WorkerDispatchError>
         {
             unreachable!()
         }
@@ -3268,7 +3274,7 @@ mod tests {
             &self,
             _worker_id: &str,
             _uninstall: stravia_worker_contract::ComponentUninstall,
-        ) -> Result<crate::worker::WorkerComponentJobHandle, crate::worker::WorkerDispatchError>
+        ) -> Result<stravia_worker::WorkerComponentJobHandle, stravia_worker::WorkerDispatchError>
         {
             unreachable!()
         }
@@ -3277,7 +3283,7 @@ mod tests {
             &self,
             _worker_id: &str,
             _req: stravia_worker_contract::HubResolveRequest,
-        ) -> Result<stravia_worker_contract::HubResolveResponse, crate::worker::WorkerDispatchError>
+        ) -> Result<stravia_worker_contract::HubResolveResponse, stravia_worker::WorkerDispatchError>
         {
             unreachable!()
         }
@@ -3286,7 +3292,7 @@ mod tests {
             &self,
             _worker_id: &str,
             _start: stravia_worker_contract::ModelDownloadStart,
-        ) -> Result<(), crate::worker::WorkerDispatchError> {
+        ) -> Result<(), stravia_worker::WorkerDispatchError> {
             unreachable!()
         }
 
@@ -3294,7 +3300,7 @@ mod tests {
             &self,
             _worker_id: &str,
             _job_id: &stravia_worker_contract::JobId,
-        ) -> Result<(), crate::worker::WorkerDispatchError> {
+        ) -> Result<(), stravia_worker::WorkerDispatchError> {
             unreachable!()
         }
 
@@ -3302,7 +3308,7 @@ mod tests {
             &self,
             _worker_id: &str,
             _job_id: &stravia_worker_contract::JobId,
-        ) -> Result<(), crate::worker::WorkerDispatchError> {
+        ) -> Result<(), stravia_worker::WorkerDispatchError> {
             unreachable!()
         }
 
@@ -3311,7 +3317,7 @@ mod tests {
             _worker_id: &str,
             _job_id: &stravia_worker_contract::JobId,
             _cleanup_staging: bool,
-        ) -> Result<(), crate::worker::WorkerDispatchError> {
+        ) -> Result<(), stravia_worker::WorkerDispatchError> {
             unreachable!()
         }
 
@@ -3320,7 +3326,7 @@ mod tests {
             _worker_id: &str,
             _req: stravia_worker_contract::ModelDeleteRequest,
             _timeout: Duration,
-        ) -> Result<stravia_worker_contract::ModelDeleteResponse, crate::worker::WorkerDispatchError>
+        ) -> Result<stravia_worker_contract::ModelDeleteResponse, stravia_worker::WorkerDispatchError>
         {
             unreachable!()
         }
@@ -3332,7 +3338,7 @@ mod tests {
             _timeout: Duration,
         ) -> Result<
             stravia_worker_contract::ModelProbeLocalResponse,
-            crate::worker::WorkerDispatchError,
+            stravia_worker::WorkerDispatchError,
         > {
             unreachable!()
         }
@@ -3344,7 +3350,7 @@ mod tests {
             _timeout: Duration,
         ) -> Result<
             stravia_worker_contract::ModelImportLocalResponse,
-            crate::worker::WorkerDispatchError,
+            stravia_worker::WorkerDispatchError,
         > {
             unreachable!()
         }
@@ -3354,7 +3360,7 @@ mod tests {
             _worker_id: &str,
             _req: stravia_worker_contract::StorageGcRequest,
             _timeout: Duration,
-        ) -> Result<stravia_worker_contract::StorageGcResponse, crate::worker::WorkerDispatchError>
+        ) -> Result<stravia_worker_contract::StorageGcResponse, stravia_worker::WorkerDispatchError>
         {
             unreachable!()
         }
@@ -3363,7 +3369,7 @@ mod tests {
             &self,
             _worker_id: &str,
             _req: stravia_worker_contract::ExtRequest,
-        ) -> Result<stravia_worker_contract::ExtResponse, crate::worker::WorkerDispatchError>
+        ) -> Result<stravia_worker_contract::ExtResponse, stravia_worker::WorkerDispatchError>
         {
             unreachable!()
         }
@@ -3372,7 +3378,7 @@ mod tests {
             &self,
             _worker_id: &str,
             _cancel: stravia_worker_contract::ExtCancel,
-        ) -> Result<(), crate::worker::WorkerDispatchError> {
+        ) -> Result<(), stravia_worker::WorkerDispatchError> {
             unreachable!()
         }
 
@@ -3381,7 +3387,7 @@ mod tests {
             _worker_id: &str,
         ) -> Result<
             stravia_worker_contract::EffectiveEntitlementBundle,
-            crate::worker::WorkerDispatchError,
+            stravia_worker::WorkerDispatchError,
         > {
             unreachable!()
         }
@@ -3391,7 +3397,7 @@ mod tests {
             _worker_id: &str,
             _draining: bool,
             _reason: Option<String>,
-        ) -> Result<(), crate::worker::WorkerDispatchError> {
+        ) -> Result<(), stravia_worker::WorkerDispatchError> {
             unreachable!()
         }
 
@@ -3399,7 +3405,7 @@ mod tests {
             &self,
             _worker_id: &str,
             _reason: Option<String>,
-        ) -> Result<(), crate::worker::WorkerDispatchError> {
+        ) -> Result<(), stravia_worker::WorkerDispatchError> {
             unreachable!()
         }
 
@@ -3407,7 +3413,7 @@ mod tests {
             &self,
             _worker_id: &str,
             _grace_period: Option<Duration>,
-        ) -> Result<crate::worker::IssuedWorkerCredential, crate::worker::WorkerDispatchError>
+        ) -> Result<stravia_worker::IssuedWorkerCredential, stravia_worker::WorkerDispatchError>
         {
             unreachable!()
         }
@@ -3525,7 +3531,7 @@ mod tests {
     ) -> String {
         let record = storage
             .workers()
-            .create_worker(crate::worker::CreateWorker {
+            .create_worker(stravia_worker::CreateWorker {
                 deployment_mode: stravia_worker_contract::DeploymentMode::Remote,
                 name: name.to_owned(),
                 notes: String::new(),
@@ -3540,7 +3546,7 @@ mod tests {
             .workers()
             .sync_worker_models(
                 &record.id,
-                &[crate::worker::ReportedWorkerModel {
+                &[stravia_worker::ReportedWorkerModel {
                     engine_id: engine_id.to_owned(),
                     model_id: model_id.to_owned(),
                     install_state: ModelInstallState::Ready,
@@ -3721,7 +3727,7 @@ mod tests {
                 &w_forced_off,
                 "kokoro",
                 "v1",
-                crate::worker::UpdateWorkerModelOperations {
+                stravia_worker::UpdateWorkerModelOperations {
                     selection_policy: Some(WorkerModelSelectionPolicy::ForceDisabled),
                     ..Default::default()
                 },

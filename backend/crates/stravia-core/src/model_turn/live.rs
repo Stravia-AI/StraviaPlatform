@@ -2627,8 +2627,9 @@ async fn drive_vendor_attempt(
                     None,
                     Some(&failure.diagnostic),
                 );
-                let admin = gateway.admin();
-                let refresh = admin.recover_provider_auth_with_lease(
+                let admin_runtime = gateway.admin_runtime();
+                let refresh = admin_runtime.recover_provider_auth_with_lease(
+                    &gateway,
                     &prepared.route.provider_id,
                     &prepared.pinned_execution,
                     operation_cancellation.clone(),

@@ -478,7 +478,7 @@ fn expand_field_placeholders(
     Ok(current)
 }
 
-pub(crate) fn validate_generated_group_values(
+pub fn validate_generated_group_values(
     fields: &[&ConfigField],
     placeholders: &[ConfigGroupGeneratorPlaceholder],
     raw: &str,
@@ -491,7 +491,7 @@ pub(crate) fn validate_generated_group_values(
     )
 }
 
-pub(crate) fn validate_generated_group_values_with_entropy(
+pub fn validate_generated_group_values_with_entropy(
     fields: &[&ConfigField],
     placeholders: &[ConfigGroupGeneratorPlaceholder],
     raw: &str,
@@ -794,7 +794,6 @@ pub async fn generate_provider_config_group(
                 operation_metadata: BTreeMap::new(),
             };
             match gateway
-                .admin()
                 .validate_provider_configuration_snapshot(
                     provider,
                     stravia_vendor_sdk::ConfigValidationMode::GeneratedGroup {
@@ -875,7 +874,6 @@ pub async fn generate_provider_config_group(
             operation_metadata: BTreeMap::new(),
         };
         if let Ok(validation) = gateway
-            .admin()
             .validate_provider_configuration_snapshot(
                 provider,
                 stravia_vendor_sdk::ConfigValidationMode::FallbackGroup {

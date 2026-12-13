@@ -3,10 +3,11 @@ use std::sync::Arc;
 #[cfg(any(test, not(feature = "desktop-e2e")))]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+use stravia_admin::GatewayAdminExt;
 
 use serde::Serialize;
+use stravia_admin::updates::UpdateChannel;
 use stravia_core::Gateway;
-use stravia_core::admin::updates::UpdateChannel;
 #[cfg(any(test, not(feature = "desktop-e2e")))]
 use stravia_core::config::SystemProxySource;
 #[cfg(any(test, not(feature = "desktop-e2e")))]
@@ -493,7 +494,7 @@ mod tests {
         OutboundProxyEntry, OutboundProxySettings, PROXY_MODE_NONE, ResolvedOutboundProxy,
         SETTINGS_KEY, UPDATE_PROXY_MODE_KEY,
     };
-    use stravia_core::storage::{MemoryStorage, Storage};
+    use stravia_core::storage::{MemoryStorage, WorkerStorage};
 
     #[tokio::test]
     async fn direct_updates_ignore_invalid_shared_proxy_configuration() {

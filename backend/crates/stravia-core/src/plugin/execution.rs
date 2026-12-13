@@ -38,7 +38,7 @@ mod state;
 mod alignment_tests;
 
 #[derive(Debug, Clone)]
-pub(crate) enum VendorRequest {
+pub enum VendorRequest {
     Infer(Arc<AiRequest>),
     Compact(Arc<AiRequest>),
     Search(SearchRequest),
@@ -99,26 +99,26 @@ impl VendorRequest {
     }
 }
 
-pub(crate) struct VendorEvent {
+pub struct VendorEvent {
     pub(crate) event: RuntimeEvent,
     pub(crate) publication: VendorPublicationFence,
 }
 
-pub(crate) struct VendorExecution {
-    pub(crate) output: OperationOutput,
-    pub(crate) publication: VendorPublicationFence,
+pub struct VendorExecution {
+    pub output: OperationOutput,
+    pub publication: VendorPublicationFence,
     /// Persisted credential generation actually used by the successful attempt.
     /// Unpersisted sessions have neither a version nor an OAuth connection.
-    pub(crate) credential_version: Option<ProviderCredentialVersion>,
-    pub(crate) oauth_connection_id: Option<String>,
+    pub credential_version: Option<ProviderCredentialVersion>,
+    pub oauth_connection_id: Option<String>,
     /// Exact protocol hint pinned from the acquired component snapshot.
-    pub(crate) protocol: String,
+    pub protocol: String,
 }
 
 /// OAuth 恢复和失效标记会推进版本，失败写回不能继续使用准备阶段的旧版本。
 #[derive(Debug, thiserror::Error)]
 #[error("vendor operation failed for its captured credential generation")]
-pub(crate) struct VendorFailureCredentialVersion(pub(crate) ProviderCredentialVersion);
+pub struct VendorFailureCredentialVersion(pub ProviderCredentialVersion);
 
 #[derive(Clone, Debug)]
 pub(crate) struct AtomicConversationContext {
@@ -177,29 +177,29 @@ impl ModelTurnRegistration {
     }
 }
 
-pub(crate) struct VendorCallContext {
+pub struct VendorCallContext {
     pub(crate) model_turn_registration: Option<Arc<ModelTurnRegistration>>,
     pub(crate) history_boundary_candidate:
         Option<crate::generation_chain::HistoryBoundaryCandidate>,
     pub(crate) atomic_state: Option<AtomicConversationContext>,
-    pub(crate) cancellation: CancellationToken,
-    pub(crate) deadline: Deadline,
-    pub(crate) events: Option<mpsc::Sender<VendorEvent>>,
-    pub(crate) observer: Option<crate::interaction_observation::RunObserver>,
-    pub(crate) operation_sink: Option<Arc<dyn crate::flight_recorder::OperationSink>>,
-    pub(crate) model_turn_id: Option<String>,
-    pub(crate) attempt_id: Option<String>,
-    pub(crate) websocket_affinity: Option<String>,
-    pub(crate) response_continuation_available: Arc<AtomicBool>,
-    pub(crate) client_headers: Vec<(String, String)>,
-    pub(crate) metadata: BTreeMap<String, Value>,
+    pub cancellation: CancellationToken,
+    pub deadline: Deadline,
+    pub events: Option<mpsc::Sender<VendorEvent>>,
+    pub observer: Option<crate::interaction_observation::RunObserver>,
+    pub operation_sink: Option<Arc<dyn crate::flight_recorder::OperationSink>>,
+    pub model_turn_id: Option<String>,
+    pub attempt_id: Option<String>,
+    pub websocket_affinity: Option<String>,
+    pub response_continuation_available: Arc<AtomicBool>,
+    pub client_headers: Vec<(String, String)>,
+    pub metadata: BTreeMap<String, Value>,
     pub(crate) send_admission: Option<crate::rpm::SendAdmission>,
     pub(crate) root_request: crate::rpm::RootRequest,
     pub(crate) inline_media: Option<Arc<crate::media::inline_registry::InlineMediaRegistry>>,
 }
 
 impl VendorCallContext {
-    pub(crate) fn new(cancellation: CancellationToken, deadline: Deadline) -> Self {
+    pub fn new(cancellation: CancellationToken, deadline: Deadline) -> Self {
         Self {
             history_boundary_candidate: None,
             atomic_state: None,
@@ -223,17 +223,17 @@ impl VendorCallContext {
 }
 
 #[derive(Clone)]
-pub(crate) struct VendorSessionScope {
-    pub(crate) vendor_id: String,
+pub struct VendorSessionScope {
+    pub vendor_id: String,
     pub(crate) plugin: AdmittedPlugin,
-    pub(crate) data_epoch: i64,
-    pub(crate) provider: ProviderSnapshot,
-    pub(crate) private_state: Arc<Mutex<Option<Vec<u8>>>>,
+    pub data_epoch: i64,
+    pub provider: ProviderSnapshot,
+    pub private_state: Arc<Mutex<Option<Vec<u8>>>>,
     origins: NetworkPolicy,
 }
 
 #[derive(Clone)]
-pub(crate) struct PreparedVendorExecution {
+pub struct PreparedVendorExecution {
     plugin: AdmittedPlugin,
     operation: Arc<VendorOperation>,
     data_epoch: i64,
@@ -251,27 +251,27 @@ pub(crate) struct PreparedVendorExecution {
 }
 
 impl PreparedVendorExecution {
-    pub(crate) fn protocol(&self) -> &str {
+    pub fn protocol(&self) -> &str {
         &self.provider.protocol
     }
 
-    pub(crate) fn provider_id(&self) -> &str {
+    pub fn provider_id(&self) -> &str {
         &self.provider_id
     }
 
-    pub(crate) fn vendor_id(&self) -> &str {
+    pub fn vendor_id(&self) -> &str {
         &self.vendor_id
     }
 
-    pub(crate) fn supports_tool_feedback(&self) -> bool {
+    pub fn supports_tool_feedback(&self) -> bool {
         self.plugin.component.descriptor().supports_tool_feedback
     }
 
-    pub(crate) fn pinned_component(&self) -> LoadedPlugin {
+    pub fn pinned_component(&self) -> LoadedPlugin {
         self.plugin.component.clone()
     }
 
-    pub(crate) fn descriptor(&self) -> &stravia_vendor_sdk::ProviderDescriptor {
+    pub fn descriptor(&self) -> &stravia_vendor_sdk::ProviderDescriptor {
         self.plugin
             .component
             .descriptor()
@@ -279,21 +279,21 @@ impl PreparedVendorExecution {
             .expect("prepared execution retains its admitted provider profile")
     }
 
-    pub(crate) fn provider(&self) -> &ProviderSnapshot {
+    pub fn provider(&self) -> &ProviderSnapshot {
         &self.provider
     }
 
     /// ADR-0073：本执行锁定的凭据代际。上游拒绝证据只能按此代际条件写
     /// `credential_status`——代际已变说明拒绝的是旧凭据，放弃标记。
-    pub(crate) fn credential_version(&self) -> ProviderCredentialVersion {
+    pub fn credential_version(&self) -> ProviderCredentialVersion {
         self.credential_version
     }
 
-    pub(crate) fn started_at_micros(&self) -> i64 {
+    pub fn started_at_micros(&self) -> i64 {
         self.started_at_micros
     }
 
-    pub(crate) fn operation_name(&self) -> &'static str {
+    pub fn operation_name(&self) -> &'static str {
         match self.kind {
             Operation::Infer => "infer",
             Operation::Compact => "compact",
@@ -338,21 +338,19 @@ impl PreparedVendorExecution {
         }
     }
 
-    pub(crate) fn oauth_connection_id(&self) -> Option<&str> {
+    pub fn oauth_connection_id(&self) -> Option<&str> {
         self.oauth_connection_id.as_deref()
     }
 
-    pub(crate) fn proxy_mode(&self) -> &str {
+    pub fn proxy_mode(&self) -> &str {
         &self.proxy_mode
     }
 
-    pub(crate) async fn cancelled(&self) {
+    pub async fn cancelled(&self) {
         self.operation.cancellation().cancelled().await;
     }
 
-    pub(crate) async fn write_fence(
-        &self,
-    ) -> anyhow::Result<tokio::sync::OwnedRwLockReadGuard<()>> {
+    pub async fn write_fence(&self) -> anyhow::Result<tokio::sync::OwnedRwLockReadGuard<()>> {
         self.operation.write_fence().await
     }
 }
@@ -368,7 +366,7 @@ impl Gateway {
     /// unpersisted connection candidate without retaining an operation lease.
     /// The caller must synchronize installations before capturing the scope.
     /// Execution reacquires admission and validates this epoch before use.
-    pub(crate) fn create_vendor_session_scope(
+    pub fn create_vendor_session_scope(
         &self,
         vendor_id: &str,
         saved_provider_id: Option<&str>,
@@ -426,7 +424,7 @@ impl Gateway {
     }
 
     /// 在任何回放转换前固定实际协议；选择与执行持有同一个组件及操作租约。
-    pub(crate) async fn select_vendor_protocol(
+    pub async fn select_vendor_protocol(
         &self,
         prepared: &mut PreparedVendorExecution,
         request: &AiRequest,
@@ -474,7 +472,7 @@ impl Gateway {
         Ok(())
     }
 
-    pub(crate) async fn prepare_vendor_execution(
+    pub async fn prepare_vendor_execution(
         &self,
         provider_id: &str,
         model: Option<&str>,
@@ -523,7 +521,7 @@ impl Gateway {
 
     /// 仅用于纯本地协议选择/能力探测的准备路径：沿用组件准入与快照校验，
     /// 但绝不触发上游 OAuth 预刷新，也不做执行态二次快照重读。
-    pub(crate) async fn prepare_vendor_protocol_probe(
+    pub async fn prepare_vendor_protocol_probe(
         &self,
         provider_id: &str,
         model: Option<&str>,
@@ -570,7 +568,7 @@ impl Gateway {
 
     /// Freezes another Provider connection and operation kind under the same
     /// admitted Vendor component, data epoch, and cancellation boundary.
-    pub(crate) async fn prepare_vendor_execution_with_lease(
+    pub async fn prepare_vendor_execution_with_lease(
         &self,
         lease: &PreparedVendorExecution,
         provider_id: &str,
@@ -757,15 +755,14 @@ impl Gateway {
                 && connection.provider.auth_mode.trim() == "oauth"
                 && !connection.provider.credential_invalid()
                 && connection.oauth.as_ref().is_some_and(|oauth| {
-                    crate::admin::provider_oauth_needs_refresh(oauth)
-                        && !self
-                            .oauth_refresh
-                            .is_in_backoff(provider_id, &oauth.connection_id)
+                    self.admin_runtime()
+                        .should_refresh_provider_oauth(provider_id, oauth)
                 })
             {
                 // Auth 本身不触发预刷新；共享协调器只为刷新慢路径装箱。
-                self.admin()
+                self.admin_runtime()
                     .refresh_provider_oauth_with_lease(
+                        self,
                         provider_id,
                         &prepared,
                         context.cancellation.clone(),
@@ -828,7 +825,7 @@ impl Gateway {
         }
     }
 
-    pub(crate) async fn execute_prepared_vendor(
+    pub async fn execute_prepared_vendor(
         &self,
         prepared: PreparedVendorExecution,
         request: VendorRequest,
@@ -892,7 +889,8 @@ impl Gateway {
 
         // 管理查询与推理遵守同一规则：先恢复 OAuth，再确认新凭据是否仍被拒绝。
         // 刷新服务的暂时故障直接返回，不把旧 access token 的 401 升级为授权撤销。
-        Box::pin(self.admin().recover_provider_auth_with_lease(
+        Box::pin(self.admin_runtime().recover_provider_auth_with_lease(
+            self,
             &prepared.provider_id,
             &prepared,
             context.cancellation.clone(),
@@ -940,7 +938,7 @@ impl Gateway {
         })
     }
 
-    pub(crate) async fn execute_prepared_vendor_once(
+    pub async fn execute_prepared_vendor_once(
         &self,
         mut prepared: PreparedVendorExecution,
         request: VendorRequest,
@@ -1078,7 +1076,7 @@ impl Gateway {
     /// Executes the operations that may legitimately target an
     /// unpersisted connection snapshot. It deliberately does not create a
     /// general bypass around Provider-scoped execution.
-    pub(crate) async fn execute_vendor_session(
+    pub async fn execute_vendor_session(
         &self,
         session: &VendorSessionScope,
         request: VendorRequest,
@@ -1810,7 +1808,7 @@ async fn ensure_recovery_complete(
 /// 与推理路径归一化为 upstream `provider_auth_error` 的规则一致：
 /// 上游 401、非 403 的 AuthenticationError，或 Vendor 声明的 Auth 拒绝。
 /// 本地校验、Hook 拒绝与 403 授权失败不算。
-pub(crate) fn is_credential_rejection(error: &anyhow::Error) -> bool {
+pub fn is_credential_rejection(error: &anyhow::Error) -> bool {
     let Some(error) = error.downcast_ref::<RuntimeError>() else {
         return false;
     };

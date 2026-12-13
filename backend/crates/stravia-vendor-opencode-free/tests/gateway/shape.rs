@@ -49,7 +49,7 @@ async fn opencode_real_wasm_inference_matches_interactive_tls_and_http() -> anyh
     )
     .await?;
     let key = route_key(&gateway, &provider.id, "big-pickle", "opencode-interactive").await?;
-    let response = with_real_time_limit(crate::proxy::server::create_router(gateway).oneshot(
+    let response = with_real_time_limit(stravia_core::proxy::server::create_router(gateway).oneshot(
         Request::post("/v1/responses").header("authorization", format!("Bearer {key}"))
             .header("content-type", "application/json").body(Body::from(json!({
                 "model":"opencode-interactive", "input":"Reply with local CLI answer", "max_output_tokens":32000, "stream":true
@@ -65,8 +65,11 @@ async fn opencode_real_wasm_inference_matches_interactive_tls_and_http() -> anyh
     assert!(String::from_utf8_lossy(&body).contains("local CLI answer"));
     let captured = with_real_time_limit(capture).await??;
     let fixture = include_str!("../fixtures/opencode-interactive.json");
-    crate::plugin::network::shape::tests::assert_wire_server_name(&captured.hello, "opencode.ai");
-    crate::plugin::network::shape::tests::assert_wire_matches_fixture(
+    stravia_core::plugin::network::shape::tests::assert_wire_server_name(
+        &captured.hello,
+        "opencode.ai",
+    );
+    stravia_core::plugin::network::shape::tests::assert_wire_matches_fixture(
         "bun-1-4-4",
         &captured.hello,
         fixture,

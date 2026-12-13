@@ -591,16 +591,14 @@ async fn large_retention_sweep_preserves_live_history_and_native_login() {
     .expect("shared history references");
     writer.commit().await.expect("release SQLite writer");
 
-    let auth = Arc::new(crate::admin::identity::AdminAuth::new(Arc::new(
-        crate::storage::SqliteStorage::from_pool(pool.clone()),
-    )));
-    auth.ensure_native_admin().await.expect("native identity");
+    use stravia_worker::WorkerStorage as _;
+    let storage = Arc::new(crate::storage::SqliteStorage::from_pool(pool.clone()));
     let (deleting, deletion_started) = tokio::sync::oneshot::channel();
     let (resume, resume_collection) = std::sync::mpsc::channel();
     {
         let mut connection = pool.acquire().await.expect("maintenance connection");
         let mut deleting = Some(deleting);
-        // 在真实物理删除事务内排入登录请求；不用耗时或总 VM 指令数推断写锁公平性。
+        // 在真实物理删除事务内排入独立写事务；不用耗时或总 VM 指令数推断写锁公平性。
         connection
             .lock_handle()
             .await
@@ -622,18 +620,21 @@ async fn large_retention_sweep_preserves_live_history_and_native_login() {
         started = deletion_started => started.expect("physical deletion started"),
         result = &mut sweep => panic!("collection ended before its first deletion: {result:?}"),
     }
-    let login_auth = Arc::clone(&auth);
-    let (starting_login, login_started) = tokio::sync::oneshot::channel();
-    let login = tokio::spawn(async move {
-        starting_login.send(()).expect("login waiter");
-        login_auth.login_native().await
+    let writer_storage = Arc::clone(&storage);
+    let (starting_write, write_started) = tokio::sync::oneshot::channel();
+    let concurrent_write = tokio::spawn(async move {
+        starting_write.send(()).expect("writer waiter");
+        writer_storage
+            .settings()
+            .set("concurrent_write_during_sweep", "ok")
+            .await
     });
-    login_started.await.expect("login queued during collection");
+    write_started.await.expect("write queued during collection");
     resume.send(()).expect("resume physical collection");
-    let session = login
+    concurrent_write
         .await
-        .expect("login task")
-        .expect("native login during sweep");
+        .expect("write task")
+        .expect("concurrent write during sweep");
     let remaining: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM turn_nodes WHERE id LIKE 'expired-%'")
             .fetch_one(&pool)
@@ -641,7 +642,7 @@ async fn large_retention_sweep_preserves_live_history_and_native_login() {
             .expect("remaining collection work");
     assert!(
         remaining > 0 && remaining < 8000,
-        "login must complete between deletion batches, remaining={remaining}"
+        "concurrent write must complete between deletion batches, remaining={remaining}"
     );
     let swept = sweep.await.expect("collection task");
     {
@@ -656,19 +657,20 @@ async fn large_retention_sweep_preserves_live_history_and_native_login() {
         swept.expect("retention must not monopolize the writer"),
         8000
     );
+    assert_eq!(
+        storage
+            .settings()
+            .get("concurrent_write_during_sweep")
+            .await
+            .expect("read concurrent write")
+            .as_deref(),
+        Some("ok")
+    );
     let history = store
         .materialize(&owner, TurnNodeKind::Response, &live)
         .await
         .expect("live history remains available");
     assert_eq!(history[0].payload, payload);
-
-    assert_eq!(
-        auth.authenticate(&session.access_token)
-            .await
-            .expect("native session remains authenticated")
-            .role,
-        "admin"
-    );
 }
 
 #[tokio::test]

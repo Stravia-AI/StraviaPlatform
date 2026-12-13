@@ -1,4 +1,5 @@
 use super::*;
+use crate::GatewayAdminExt;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
 use tower::ServiceExt;
@@ -16,7 +17,7 @@ const SSE: &str = concat!(
 
 // The session is published through the same path as synthetic_oauth_provider;
 // Claude is not one of that helper's declared vendors.
-async fn claude_provider(gateway: &Gateway) -> anyhow::Result<crate::db::models::Provider> {
+async fn claude_provider(gateway: &Gateway) -> anyhow::Result<stravia_core::db::models::Provider> {
     let session = gateway
         .admin()
         .init_oauth_session(
@@ -38,7 +39,7 @@ async fn claude_provider(gateway: &Gateway) -> anyhow::Result<crate::db::models:
             },
         )
         .await?;
-    let bundle = crate::auth::CredentialBundle {
+    let bundle = stravia_core::auth::CredentialBundle {
         access_token: Some(TOKEN.into()),
         refresh_token: Some("synthetic-refresh".into()),
         expires_at: Some("2099-01-01T00:00:00Z".into()),
@@ -51,7 +52,7 @@ async fn claude_provider(gateway: &Gateway) -> anyhow::Result<crate::db::models:
         let record = sessions
             .get_mut(&session.session_id)
             .context("synthetic Claude session")?;
-        record.status = crate::auth::AuthSessionStatus::Ready.as_str().into();
+        record.status = stravia_core::auth::AuthSessionStatus::Ready.as_str().into();
         record.result_json = Some(serde_json::to_string(&bundle)?);
         record.expires_at = bundle.expires_at.clone();
         record
@@ -185,24 +186,25 @@ async fn capture_server() -> anyhow::Result<(
 async fn claude_inference_uses_genuine_tls_shape_and_ordered_http1() -> anyhow::Result<()> {
     let (server, capture) = capture_server().await?;
     let storage_directory = tempfile::tempdir()?;
-    let pool = crate::test_support::migrated_sqlite_file_pool(storage_directory.path()).await?;
-    let storage = Arc::new(crate::storage::SqliteStorage::from_pool(pool));
+    let pool =
+        stravia_core::test_support::migrated_sqlite_file_pool(storage_directory.path()).await?;
+    let storage = Arc::new(stravia_core::storage::SqliteStorage::from_pool(pool));
     let (_directory, gateway) = gateway_for_storage(&server, &["claude-code"], storage).await?;
     let provider = claude_provider(&gateway).await?;
     gateway.admin().create_manual_provider_model(
-        &provider.id, MODEL, crate::provider_models::CreateManualProviderModel {
+        &provider.id, MODEL, stravia_core::provider_models::CreateManualProviderModel {
             metadata: json!({"id": MODEL, "name": MODEL, "modalities": {"input": ["text"], "output": ["text"]}}),
             template_id: None,
         },
     ).await?;
     gateway
         .admin()
-        .create_model(crate::db::models::CreateRoute {
+        .create_model(stravia_core::db::models::CreateRoute {
             model_id: "local-claude".into(),
             display_name: None,
-            purpose: crate::db::models::RoutePurpose::Inference,
+            purpose: stravia_core::db::models::RoutePurpose::Inference,
             balance: None,
-            targets: vec![crate::db::models::CreateTarget {
+            targets: vec![stravia_core::db::models::CreateTarget {
                 provider_id: provider.id,
                 worker_id: None,
                 worker_engine_id: None,
@@ -222,7 +224,7 @@ async fn claude_inference_uses_genuine_tls_shape_and_ordered_http1() -> anyhow::
         .await?;
     let key = gateway
         .admin()
-        .create_api_key(crate::db::models::CreateApiKey {
+        .create_api_key(stravia_core::db::models::CreateApiKey {
             project_id: None,
             key: None,
             name: "Claude acceptance".into(),
@@ -235,7 +237,7 @@ async fn claude_inference_uses_genuine_tls_shape_and_ordered_http1() -> anyhow::
         .await?;
     let response = tokio::time::timeout(
         Duration::from_secs(30),
-        crate::proxy::server::create_router(gateway.clone()).oneshot(
+        stravia_core::proxy::server::create_router(gateway.clone()).oneshot(
             Request::post("/v1/messages")
                 .header("content-type", "application/json")
                 .header("anthropic-version", "2023-06-01")
@@ -260,7 +262,7 @@ async fn claude_inference_uses_genuine_tls_shape_and_ordered_http1() -> anyhow::
     assert_eq!(result["stop_reason"], "end_turn");
     let (wire, head, upstream_body) =
         tokio::time::timeout(Duration::from_secs(10), capture).await??;
-    crate::plugin::network::shape::tests::assert_wire_matches_fixture(
+    stravia_core::plugin::network::shape::tests::assert_wire_matches_fixture(
         "claude-code",
         &wire,
         // The inference connection used a cold handshake.

@@ -1,5 +1,8 @@
 use super::*;
-use crate::db::models::{CreateApiKey, CreateRoute, CreateTarget, RoutePurpose, UpdateRoute};
+use crate::GatewayAdminExt;
+use stravia_core::db::models::{
+    CreateApiKey, CreateRoute, CreateTarget, RoutePurpose, UpdateRoute,
+};
 use stravia_runtime_contract::{
     CancellationToken, Principal,
     hook::{PlatformTool, ReadExposureScope, ToolExecutionContext},
@@ -40,11 +43,11 @@ async fn deepseek_search_follows_bound_flash_thinking_level_through_stravia_read
     .await?;
 
     let directory = tempfile::tempdir()?;
-    let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
+    let pool = stravia_core::test_support::migrated_sqlite_file_pool(directory.path()).await?;
     let (_gateway_directory, gateway) = gateway_for_storage(
         &server,
         &[],
-        Arc::new(crate::storage::SqliteStorage::from_pool(pool)),
+        Arc::new(stravia_core::storage::SqliteStorage::from_pool(pool)),
     )
     .await?;
 
@@ -71,7 +74,7 @@ async fn deepseek_search_follows_bound_flash_thinking_level_through_stravia_read
     let sync = gateway.admin().sync_provider_models(&provider.id).await?;
     assert_eq!(
         sync.outcome,
-        crate::provider_models::ModelChangeOutcome::Success
+        stravia_core::provider_models::ModelChangeOutcome::Success
     );
 
     // 非 flash 模型不能绑定为 WebSearch 路由目标。
@@ -160,7 +163,7 @@ async fn deepseek_search_follows_bound_flash_thinking_level_through_stravia_read
         })
         .await?;
 
-    let reader = crate::mcp::read::ReadTool::new(&gateway);
+    let reader = stravia_core::mcp::read::ReadTool::new(&gateway);
 
     let run_search = |request_id: &str| {
         reader.execute(
@@ -301,7 +304,7 @@ async fn deepseek_search_live_upstream_smoke() -> anyhow::Result<()> {
     let sync = gateway.admin().sync_provider_models(&provider.id).await?;
     assert_eq!(
         sync.outcome,
-        crate::provider_models::ModelChangeOutcome::Success
+        stravia_core::provider_models::ModelChangeOutcome::Success
     );
 
     let route = gateway
@@ -357,7 +360,7 @@ async fn deepseek_search_live_upstream_smoke() -> anyhow::Result<()> {
         })
         .await?;
 
-    let reader = crate::mcp::read::ReadTool::new(&gateway);
+    let reader = stravia_core::mcp::read::ReadTool::new(&gateway);
 
     let run = |id: &str, question: &str| {
         reader.execute(

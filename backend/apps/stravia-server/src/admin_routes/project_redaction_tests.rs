@@ -3,8 +3,8 @@ use std::sync::Arc;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode};
 use serde_json::{Value, json};
+use stravia_admin::identity::AdminAuth;
 use stravia_core::Gateway;
-use stravia_core::admin::identity::AdminAuth;
 use stravia_core::config::GatewayConfig;
 use tower::ServiceExt;
 

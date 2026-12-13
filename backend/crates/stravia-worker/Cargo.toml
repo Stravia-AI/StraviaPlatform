@@ -1,0 +1,44 @@
+[package]
+name = "stravia-worker"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Worker control plane, authentication, transfers, telemetry, and download scheduling for Stravia"
+
+[lints]
+workspace = true
+
+[dependencies]
+stravia-media = { workspace = true }
+stravia-runtime-contract = { workspace = true }
+stravia-worker-contract = { workspace = true }
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+aws-lc-rs = { workspace = true }
+axum = { workspace = true, features = ["http1", "json", "original-uri", "query", "tokio"] }
+base64 = { workspace = true }
+bytes = { workspace = true }
+chrono = { workspace = true, features = ["clock", "serde", "std"] }
+flate2 = { workspace = true }
+futures = { workspace = true }
+http = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+parking_lot = { workspace = true }
+rand = { workspace = true }
+reqwest = { workspace = true, features = ["charset", "form", "http2", "json", "rustls", "stream"] }
+serde = { workspace = true }
+serde_json = { workspace = true, features = ["arbitrary_precision"] }
+sha2 = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["fs", "io-util", "net", "rt", "sync", "time"] }
+tokio-tungstenite-deflate = { workspace = true }
+tracing = { workspace = true }
+tungstenite-deflate = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }

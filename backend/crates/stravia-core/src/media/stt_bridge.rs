@@ -24,7 +24,7 @@ use crate::audio_transcription::{
 use crate::db::models::RoutePurpose;
 use crate::interaction_observation::PlatformToolDiagnostics;
 use crate::storage::DynStorage;
-use crate::worker::UpsertAudioTranscriptDerivative;
+use stravia_worker::UpsertAudioTranscriptDerivative;
 
 pub const AUDIO_UNDERSTANDING_CONFIG_SETTINGS_KEY: &str = "media_understanding_audio_config";
 
@@ -33,9 +33,7 @@ const MAX_TRANSCRIPT_DERIVATIVE_BYTES: usize = 2 * 1024 * 1024;
 /// Bounded head prefix read for container sniffing & header duration estimation.
 const SNIFF_HEAD_BYTES: usize = 64 * 1024;
 
-pub(crate) async fn load_audio_config(
-    storage: &DynStorage,
-) -> anyhow::Result<AudioUnderstandingConfig> {
+pub async fn load_audio_config(storage: &DynStorage) -> anyhow::Result<AudioUnderstandingConfig> {
     let raw = storage
         .settings()
         .get(AUDIO_UNDERSTANDING_CONFIG_SETTINGS_KEY)

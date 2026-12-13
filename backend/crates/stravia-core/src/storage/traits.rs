@@ -785,24 +785,7 @@ pub trait ProviderModelStore: Send + Sync {
     async fn delete_manual(&self, provider_id: &str, model_id: &str) -> anyhow::Result<bool>;
 }
 
-#[async_trait]
-pub trait SettingsStore: Send + Sync {
-    async fn get(&self, key: &str) -> anyhow::Result<Option<String>>;
-    async fn set(&self, key: &str, value: &str) -> anyhow::Result<()>;
-    /// Atomically preserve an existing setting or insert and return the supplied value.
-    async fn get_or_insert(&self, key: &str, value: &str) -> anyhow::Result<String>;
-    /// Atomically increment an unsigned integer setting and return the new value.
-    async fn increment_u64(&self, key: &str) -> anyhow::Result<u64> {
-        let current = self
-            .get(key)
-            .await?
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(0);
-        let next = current + 1;
-        self.set(key, &next.to_string()).await?;
-        Ok(next)
-    }
-}
+pub use stravia_worker::store::{SettingsStore, WorkerStorage, WorkerStore};
 
 /// Durable cumulative spend for one API Key. A missing row is zero.
 #[derive(Debug, Clone, Default, PartialEq, Eq, sqlx::FromRow)]
@@ -1218,259 +1201,6 @@ pub trait PromptAdmissionStore: Send + Sync {
 }
 
 #[async_trait]
-pub trait WorkerStore: Send + Sync {
-    async fn create_worker(
-        &self,
-        input: crate::worker::CreateWorker,
-    ) -> anyhow::Result<crate::worker::WorkerRecord>;
-    async fn get_or_create_managed_sidecar(
-        &self,
-        input: crate::worker::CreateManagedSidecarWorker,
-    ) -> anyhow::Result<crate::worker::WorkerRecord>;
-    async fn get_worker(
-        &self,
-        worker_id: &str,
-    ) -> anyhow::Result<Option<crate::worker::WorkerRecord>>;
-    async fn list_workers(
-        &self,
-        filter: crate::worker::WorkerListFilter,
-    ) -> anyhow::Result<Vec<crate::worker::WorkerRecord>>;
-    async fn update_worker(
-        &self,
-        worker_id: &str,
-        input: crate::worker::UpdateWorker,
-    ) -> anyhow::Result<Option<crate::worker::WorkerRecord>>;
-    async fn update_worker_snapshots(
-        &self,
-        worker_id: &str,
-        hardware_snapshot: Option<&stravia_worker_contract::HardwareSnapshot>,
-        runtime_snapshot: Option<&stravia_worker_contract::RuntimeSnapshot>,
-        last_seen_at: Option<i64>,
-    ) -> anyhow::Result<bool>;
-    async fn find_worker_delete_blockers(
-        &self,
-        worker_id: &str,
-    ) -> anyhow::Result<Vec<crate::error::ResourceBlocker>>;
-    async fn delete_worker(
-        &self,
-        worker_id: &str,
-        guard: &dyn crate::worker::WorkerDeleteGuard,
-    ) -> anyhow::Result<bool>;
-
-    async fn issue_enrollment_token(
-        &self,
-        worker_id: &str,
-        ttl_ms: i64,
-        now_ms: i64,
-    ) -> anyhow::Result<crate::worker::IssuedEnrollmentToken>;
-    async fn list_enrollment_tokens(
-        &self,
-        worker_id: &str,
-    ) -> anyhow::Result<Vec<crate::worker::WorkerEnrollmentTokenRecord>>;
-    async fn revoke_enrollment_token(&self, token_hash: &str, now_ms: i64) -> anyhow::Result<bool>;
-    async fn revoke_all_enrollment_tokens(
-        &self,
-        worker_id: &str,
-        now_ms: i64,
-    ) -> anyhow::Result<u64>;
-    async fn consume_enrollment_token(
-        &self,
-        raw_token: &str,
-        now_ms: i64,
-    ) -> anyhow::Result<Option<crate::worker::ConsumeEnrollmentResult>>;
-
-    async fn list_worker_credentials(
-        &self,
-        worker_id: &str,
-    ) -> anyhow::Result<Vec<crate::worker::WorkerCredentialRecord>>;
-    async fn verify_worker_credential(
-        &self,
-        raw_credential: &str,
-        now_ms: i64,
-        touch_last_used: bool,
-    ) -> anyhow::Result<Option<crate::worker::VerifiedWorkerCredential>>;
-    async fn rotate_worker_credential(
-        &self,
-        worker_id: &str,
-        grace_ms: i64,
-        now_ms: i64,
-    ) -> anyhow::Result<crate::worker::IssuedWorkerCredential>;
-    async fn confirm_worker_credential_rotation(
-        &self,
-        worker_id: &str,
-        active_key_id: &str,
-    ) -> anyhow::Result<bool>;
-    async fn revoke_all_worker_credentials(&self, worker_id: &str) -> anyhow::Result<u64>;
-
-    async fn sync_worker_models(
-        &self,
-        worker_id: &str,
-        reported: &[crate::worker::ReportedWorkerModel],
-        now_ms: i64,
-    ) -> anyhow::Result<Vec<crate::worker::WorkerModelRecord>>;
-    async fn list_worker_models(
-        &self,
-        worker_id: Option<&str>,
-        engine_id: Option<&str>,
-    ) -> anyhow::Result<Vec<crate::worker::WorkerModelRecord>>;
-    async fn get_worker_model(
-        &self,
-        worker_id: &str,
-        engine_id: &str,
-        model_id: &str,
-    ) -> anyhow::Result<Option<crate::worker::WorkerModelRecord>>;
-    async fn update_worker_model_operations(
-        &self,
-        worker_id: &str,
-        engine_id: &str,
-        model_id: &str,
-        patch: crate::worker::UpdateWorkerModelOperations,
-        now_ms: i64,
-    ) -> anyhow::Result<Option<crate::worker::WorkerModelRecord>>;
-    async fn find_worker_model_delete_blockers(
-        &self,
-        worker_id: &str,
-        engine_id: &str,
-        model_id: &str,
-    ) -> anyhow::Result<Vec<crate::error::ResourceBlocker>>;
-
-    async fn issue_transfer_grant(
-        &self,
-        input: crate::worker::IssueTransferGrant,
-        now_ms: i64,
-    ) -> anyhow::Result<crate::worker::IssuedTransferGrant>;
-    async fn get_transfer_grant_by_token(
-        &self,
-        raw_token: &str,
-    ) -> anyhow::Result<Option<crate::worker::WorkerTransferGrantRecord>>;
-    async fn get_transfer_grant_by_hash(
-        &self,
-        token_hash: &str,
-    ) -> anyhow::Result<Option<crate::worker::WorkerTransferGrantRecord>>;
-    async fn get_transfer_grant_by_upload_receipt(
-        &self,
-        upload_receipt: &str,
-    ) -> anyhow::Result<Option<crate::worker::WorkerTransferGrantRecord>>;
-    async fn mark_download_transfer_grant_consumed(
-        &self,
-        token_hash: &str,
-        worker_id: &str,
-        now_ms: i64,
-    ) -> anyhow::Result<Option<crate::worker::WorkerTransferGrantRecord>>;
-    async fn consume_upload_transfer_grant(
-        &self,
-        token_hash: &str,
-        worker_id: &str,
-        upload_receipt: &str,
-        result_artifact_id: Option<&str>,
-        now_ms: i64,
-    ) -> anyhow::Result<Option<crate::worker::WorkerTransferGrantRecord>>;
-    async fn revoke_transfer_grants_for_task(
-        &self,
-        worker_id: &str,
-        task_id: &str,
-    ) -> anyhow::Result<crate::worker::TransferGrantSweepResult>;
-
-    async fn upsert_engine_spec_cache(
-        &self,
-        input: crate::worker::UpsertWorkerEngineSpecCache,
-    ) -> anyhow::Result<crate::worker::WorkerEngineSpecCacheRecord>;
-    async fn get_engine_spec_cache(
-        &self,
-        engine_id: &str,
-        engine_tag: &str,
-    ) -> anyhow::Result<Option<crate::worker::WorkerEngineSpecCacheRecord>>;
-    async fn get_latest_engine_spec_cache(
-        &self,
-        engine_id: &str,
-    ) -> anyhow::Result<Option<crate::worker::WorkerEngineSpecCacheRecord>>;
-
-    async fn record_model_license_acceptance(
-        &self,
-        model_source_key: &str,
-        license_id: &str,
-        accepted_by: &str,
-        now_ms: i64,
-    ) -> anyhow::Result<crate::worker::WorkerModelLicenseAcceptanceRecord>;
-    async fn get_model_license_acceptance(
-        &self,
-        model_source_key: &str,
-        license_id: &str,
-    ) -> anyhow::Result<Option<crate::worker::WorkerModelLicenseAcceptanceRecord>>;
-    async fn list_model_license_acceptances(
-        &self,
-        model_source_key: Option<&str>,
-    ) -> anyhow::Result<Vec<crate::worker::WorkerModelLicenseAcceptanceRecord>>;
-
-    async fn create_download_job(
-        &self,
-        input: crate::worker::CreateWorkerModelDownloadJob,
-        now_ms: i64,
-    ) -> anyhow::Result<crate::worker::WorkerModelDownloadJobRecord>;
-    async fn get_download_job(
-        &self,
-        job_id: &str,
-    ) -> anyhow::Result<Option<crate::worker::WorkerModelDownloadJobRecord>>;
-    async fn list_download_jobs(
-        &self,
-        worker_id: Option<&str>,
-        statuses: Option<&[crate::worker::WorkerDownloadJobStatus]>,
-    ) -> anyhow::Result<Vec<crate::worker::WorkerModelDownloadJobRecord>>;
-    async fn update_download_job_progress(
-        &self,
-        job_id: &str,
-        progress: crate::worker::UpdateDownloadJobProgress,
-        now_ms: i64,
-    ) -> anyhow::Result<Option<crate::worker::WorkerModelDownloadJobRecord>>;
-    async fn transition_download_job(
-        &self,
-        job_id: &str,
-        transition: crate::worker::TransitionDownloadJob,
-        now_ms: i64,
-    ) -> anyhow::Result<Option<crate::worker::WorkerModelDownloadJobRecord>>;
-
-    async fn sweep_expired_enrollment_tokens(
-        &self,
-        now_ms: i64,
-        inactive_cutoff_ms: i64,
-        limit: u64,
-    ) -> anyhow::Result<u64>;
-    async fn sweep_expired_transfer_grants(
-        &self,
-        now_ms: i64,
-        inactive_cutoff_ms: i64,
-        limit: u64,
-    ) -> anyhow::Result<crate::worker::TransferGrantSweepResult>;
-    async fn sweep_expired_worker_credentials(
-        &self,
-        now_ms: i64,
-        revoked_cutoff_ms: i64,
-        limit: u64,
-    ) -> anyhow::Result<u64>;
-    async fn sweep_terminal_download_jobs(
-        &self,
-        finished_before_ms: i64,
-        limit: u64,
-    ) -> anyhow::Result<u64>;
-
-    async fn upsert_worker_telemetry_bucket(
-        &self,
-        bucket: &crate::worker::WorkerTelemetryBucketRecord,
-    ) -> anyhow::Result<()>;
-    async fn list_worker_telemetry_buckets(
-        &self,
-        worker_id: &str,
-        start_ms: i64,
-        end_ms: i64,
-    ) -> anyhow::Result<Vec<crate::worker::WorkerTelemetryBucketRecord>>;
-    async fn sweep_worker_telemetry_buckets(
-        &self,
-        before_ms: i64,
-        limit: u64,
-    ) -> anyhow::Result<u64>;
-}
-
-#[async_trait]
 pub trait AudioTranscriptDerivativeStore: Send + Sync {
     async fn find_derivative(
         &self,
@@ -1478,15 +1208,15 @@ pub trait AudioTranscriptDerivativeStore: Send + Sync {
         source_artifact_id: &str,
         stt_route_id: &str,
         params_hash: &str,
-    ) -> anyhow::Result<Option<crate::worker::AudioTranscriptDerivativeRecord>>;
+    ) -> anyhow::Result<Option<stravia_worker::AudioTranscriptDerivativeRecord>>;
     async fn find_latest_for_source(
         &self,
         principal: &str,
         source_artifact_id: &str,
-    ) -> anyhow::Result<Option<crate::worker::AudioTranscriptDerivativeRecord>>;
+    ) -> anyhow::Result<Option<stravia_worker::AudioTranscriptDerivativeRecord>>;
     async fn insert_ignore(
         &self,
-        input: crate::worker::UpsertAudioTranscriptDerivative,
+        input: stravia_worker::UpsertAudioTranscriptDerivative,
     ) -> anyhow::Result<bool>;
     async fn delete_by_artifact(&self, artifact_id: &str) -> anyhow::Result<u64>;
     async fn purge_principal(&self, principal: &str) -> anyhow::Result<u64>;
@@ -1498,7 +1228,7 @@ pub(crate) async fn verify_worker_storage_contract(
     artifact_id_for_download: Option<&str>,
 ) -> anyhow::Result<()> {
     use crate::error::{ResourceBlocker, ResourceInUseError};
-    use crate::worker::{
+    use stravia_worker::{
         CreateManagedSidecarWorker, CreateWorker, CreateWorkerModelDownloadJob,
         DownloadTransferSource, EngineSpecSourceKind, IssueTransferGrant, ReportedWorkerModel,
         TransitionDownloadJob, UpdateDownloadJobProgress, UpdateWorker,
@@ -2023,7 +1753,7 @@ pub(crate) async fn verify_worker_storage_contract(
             .await?
             .unwrap()
             .status,
-        crate::worker::TransferGrantStatus::Revoked
+        stravia_worker::TransferGrantStatus::Revoked
     );
 
     // 7. Engine spec caches & license acceptances.
@@ -2288,7 +2018,7 @@ pub(crate) async fn verify_worker_storage_contract(
     let t_m1 = t_m0 + 60_000;
     let t_m2 = t_m0 + 120_000;
     let gib = 1024 * 1024 * 1024_u64;
-    let b_m0_a = crate::worker::WorkerTelemetryBucketRecord {
+    let b_m0_a = stravia_worker::WorkerTelemetryBucketRecord {
         worker_id: remote.id.clone(),
         bucket_start_ms: t_m0,
         sample_count: 2,
@@ -2321,7 +2051,7 @@ pub(crate) async fn verify_worker_storage_contract(
         active_downloads_max: 0,
         updated_at: t_m0 + 30_000,
         gpu_devices: vec![
-            crate::worker::WorkerTelemetryGpuBucketRecord {
+            stravia_worker::WorkerTelemetryGpuBucketRecord {
                 device_id: "gpu-0".to_owned(),
                 vram_total_bytes: Some(12 * gib),
                 vram_used_bytes_sum: Some(8 * gib),
@@ -2334,7 +2064,7 @@ pub(crate) async fn verify_worker_storage_contract(
                 gpu_temperature_celsius_max: Some(58.0),
                 gpu_temperature_sample_count: 2,
             },
-            crate::worker::WorkerTelemetryGpuBucketRecord {
+            stravia_worker::WorkerTelemetryGpuBucketRecord {
                 device_id: "gpu-1".to_owned(),
                 vram_total_bytes: Some(12 * gib),
                 vram_used_bytes_sum: Some(4 * gib),
@@ -2349,7 +2079,7 @@ pub(crate) async fn verify_worker_storage_contract(
             },
         ],
     };
-    let b_m0_b = crate::worker::WorkerTelemetryBucketRecord {
+    let b_m0_b = stravia_worker::WorkerTelemetryBucketRecord {
         worker_id: remote.id.clone(),
         bucket_start_ms: t_m0,
         sample_count: 1,
@@ -2382,7 +2112,7 @@ pub(crate) async fn verify_worker_storage_contract(
         active_downloads_max: 1,
         updated_at: t_m0 + 45_000,
         gpu_devices: vec![
-            crate::worker::WorkerTelemetryGpuBucketRecord {
+            stravia_worker::WorkerTelemetryGpuBucketRecord {
                 device_id: "gpu-0".to_owned(),
                 vram_total_bytes: Some(12 * gib),
                 vram_used_bytes_sum: Some(6 * gib),
@@ -2395,7 +2125,7 @@ pub(crate) async fn verify_worker_storage_contract(
                 gpu_temperature_celsius_max: Some(72.0),
                 gpu_temperature_sample_count: 1,
             },
-            crate::worker::WorkerTelemetryGpuBucketRecord {
+            stravia_worker::WorkerTelemetryGpuBucketRecord {
                 device_id: "gpu-1".to_owned(),
                 vram_total_bytes: Some(12 * gib),
                 vram_used_bytes_sum: Some(4 * gib),
@@ -2410,12 +2140,12 @@ pub(crate) async fn verify_worker_storage_contract(
             },
         ],
     };
-    let b_m1 = crate::worker::WorkerTelemetryBucketRecord {
+    let b_m1 = stravia_worker::WorkerTelemetryBucketRecord {
         bucket_start_ms: t_m1,
         updated_at: t_m1 + 15_000,
         ..b_m0_a.clone()
     };
-    let b_m2 = crate::worker::WorkerTelemetryBucketRecord {
+    let b_m2 = stravia_worker::WorkerTelemetryBucketRecord {
         bucket_start_ms: t_m2,
         updated_at: t_m2 + 15_000,
         ..b_m0_b.clone()
@@ -2509,12 +2239,12 @@ pub(crate) async fn verify_worker_storage_contract(
 
     assert!(
         workers
-            .delete_worker(&remote.id, &crate::worker::NoopWorkerDeleteGuard)
+            .delete_worker(&remote.id, &stravia_worker::NoopWorkerDeleteGuard)
             .await?
     );
     assert!(
         !workers
-            .delete_worker(&remote.id, &crate::worker::NoopWorkerDeleteGuard)
+            .delete_worker(&remote.id, &stravia_worker::NoopWorkerDeleteGuard)
             .await?
     );
     assert!(workers.get_worker(&remote.id).await?.is_none());
@@ -2536,7 +2266,7 @@ pub(crate) async fn verify_audio_transcript_derivative_storage_contract(
     derivative_artifact_id: &str,
     second_derivative_artifact_id: &str,
 ) -> anyhow::Result<()> {
-    use crate::worker::UpsertAudioTranscriptDerivative;
+    use stravia_worker::UpsertAudioTranscriptDerivative;
 
     assert!(
         store
@@ -2608,7 +2338,7 @@ pub(crate) async fn verify_audio_transcript_derivative_storage_contract(
     Ok(())
 }
 
-pub trait Storage: Send + Sync {
+pub trait Storage: WorkerStorage + Send + Sync {
     fn prompt_admissions(&self) -> Arc<dyn PromptAdmissionStore>;
     fn vendor_plugins(&self) -> &crate::plugin::PluginStore;
     fn providers(&self) -> &dyn ProviderStore;
@@ -2617,8 +2347,6 @@ pub trait Storage: Send + Sync {
     }
     fn routes(&self) -> &dyn RouteStore;
     fn provider_models(&self) -> &dyn ProviderModelStore;
-    fn settings(&self) -> &dyn SettingsStore;
-    fn workers(&self) -> &dyn WorkerStore;
     fn audio_transcript_derivatives(&self) -> &dyn AudioTranscriptDerivativeStore;
     fn money(&self) -> &dyn MoneyStore {
         &UNSUPPORTED_MONEY

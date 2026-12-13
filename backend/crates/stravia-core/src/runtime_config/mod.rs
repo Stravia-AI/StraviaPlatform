@@ -301,6 +301,15 @@ impl RuntimeConfig {
     }
 }
 
+impl stravia_worker::WorkerStorage for RuntimeConfig {
+    fn settings(&self) -> &dyn SettingsStore {
+        self
+    }
+    fn workers(&self) -> &dyn crate::storage::WorkerStore {
+        self.source.workers()
+    }
+}
+
 impl Storage for RuntimeConfig {
     fn prompt_admissions(&self) -> Arc<dyn crate::storage::PromptAdmissionStore> {
         self.source.prompt_admissions()
@@ -319,12 +328,6 @@ impl Storage for RuntimeConfig {
     }
     fn provider_models(&self) -> &dyn ProviderModelStore {
         self
-    }
-    fn settings(&self) -> &dyn SettingsStore {
-        self
-    }
-    fn workers(&self) -> &dyn crate::storage::WorkerStore {
-        self.source.workers()
     }
     fn audio_transcript_derivatives(&self) -> &dyn crate::storage::AudioTranscriptDerivativeStore {
         self.source.audio_transcript_derivatives()

@@ -46,6 +46,36 @@ pub(crate) use turn_lineage::{
     SealedTurnLineage, TurnLineage, TurnLineageError,
 };
 pub(crate) use window::{SourceHistoryProof, VirtualWindow};
+
+impl stravia_observation::seam::GenerationCommitFenceHandle for GenerationCommitFence {
+    fn resolve(self: Box<Self>) {
+        (*self).resolve();
+    }
+}
+
+#[async_trait]
+impl stravia_observation::seam::AncestorHistorySource for GenerationChain {
+    async fn visit_ancestor_client_items(
+        &self,
+        principal: &Principal,
+        node: &str,
+        workspace: &mut Option<stravia_observation::seam::AncestorVisitWorkspace>,
+        visit: &mut (dyn for<'a> FnMut(&'a str, &'a [Cow<'a, AiItem>], usize) + Send),
+    ) -> anyhow::Result<bool> {
+        let mut typed = workspace
+            .take()
+            .and_then(|boxed| boxed.downcast::<GenerationDiscoveryWorkspace>().ok())
+            .map(|boxed| *boxed);
+        let result = self
+            .visit_ancestor_client_items(principal, node, &mut typed, |n, items, end| {
+                visit(n, items, end);
+            })
+            .await;
+        *workspace =
+            typed.map(|ws| Box::new(ws) as stravia_observation::seam::AncestorVisitWorkspace);
+        result
+    }
+}
 #[cfg(not(test))]
 use window::{history_boundary_candidate, project_history_boundaries};
 #[cfg(test)]
@@ -207,8 +237,8 @@ pub(super) fn shared_inline_compaction_boundary(
 /// Test-only chain on a fresh migrated SQLite store; used by tests outside this
 /// module that need to construct a `GenerationChain` (e.g. Interaction
 /// Observation).
-#[cfg(test)]
-pub(crate) async fn test_chain() -> GenerationChain {
+#[cfg(any(test, feature = "test-support"))]
+pub async fn test_chain() -> GenerationChain {
     GenerationChain::from_turn_chain(
         std::sync::Arc::new(crate::turn_chain::test_store().await),
         None,
@@ -218,7 +248,7 @@ pub(crate) async fn test_chain() -> GenerationChain {
 }
 
 #[derive(Clone)]
-pub(crate) struct GenerationChain {
+pub struct GenerationChain {
     store: GenerationChainStore,
     pending_commits: PendingGenerationCommits,
     artifacts: Option<Arc<dyn stravia_runtime_contract::artifact::ArtifactStore>>,

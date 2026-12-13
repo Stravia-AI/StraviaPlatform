@@ -1,12 +1,13 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use stravia_admin::GatewayAdminExt;
 
 use async_trait::async_trait;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
 use bytes::Bytes;
 use serde_json::{Value, json};
-use stravia_core::admin::identity::AdminAuth;
+use stravia_admin::identity::AdminAuth;
 use stravia_core::config::GatewayConfig;
 use stravia_core::db::models::{
     CreateApiKey, CreateProject, CreateProviderRecord, CreateRoute, CreateTarget, RoutePurpose,

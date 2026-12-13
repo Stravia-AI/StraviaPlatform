@@ -10,7 +10,7 @@ use stravia_runtime_contract::Principal;
 const WINDOW: Duration = Duration::from_secs(60);
 
 /// 单实例 Principal RPM：检查与记录在同一锁内完成，结束或取消不返还额度。
-pub(crate) struct PrincipalAdmission {
+pub struct PrincipalAdmission {
     state: Mutex<HashMap<String, PrincipalWindow>>,
 }
 
@@ -20,7 +20,7 @@ struct PrincipalWindow {
 }
 
 /// 单实例 Project RPM：与 PrincipalAdmission 对称，按 `project_id` 限制聚合入口流量。
-pub(crate) struct ProjectAdmission {
+pub struct ProjectAdmission {
     state: Mutex<HashMap<String, PrincipalWindow>>,
 }
 
@@ -31,7 +31,7 @@ impl ProjectAdmission {
         }
     }
 
-    pub(crate) fn set_limit(&self, project_id: &str, rpm_limit: Option<i32>) {
+    pub fn set_limit(&self, project_id: &str, rpm_limit: Option<i32>) {
         let mut state = self.state.lock();
         if let Some(window) = state.get_mut(project_id) {
             if window.limit.is_none() || rpm_limit.is_none() {
@@ -49,11 +49,11 @@ impl ProjectAdmission {
         }
     }
 
-    pub(crate) fn remove_project(&self, project_id: &str) {
+    pub fn remove_project(&self, project_id: &str) {
         self.state.lock().remove(project_id);
     }
 
-    pub(crate) fn retain_projects(&self, active_ids: &std::collections::HashSet<String>) {
+    pub fn retain_projects(&self, active_ids: &std::collections::HashSet<String>) {
         self.state.lock().retain(|id, _| active_ids.contains(id));
     }
 }
@@ -65,7 +65,7 @@ impl PrincipalAdmission {
         }
     }
 
-    pub(crate) fn set_limit(&self, principal_id: &str, rpm_limit: Option<i32>) {
+    pub fn set_limit(&self, principal_id: &str, rpm_limit: Option<i32>) {
         let mut state = self.state.lock();
         if let Some(window) = state.get_mut(principal_id) {
             // 不限期间没有可重建的历史；受限数值调整保留已准入窗口。
@@ -84,11 +84,11 @@ impl PrincipalAdmission {
         }
     }
 
-    pub(crate) fn remove_principal(&self, principal_id: &str) {
+    pub fn remove_principal(&self, principal_id: &str) {
         self.state.lock().remove(principal_id);
     }
 
-    pub(crate) fn retain_principals(&self, active_ids: &std::collections::HashSet<String>) {
+    pub fn retain_principals(&self, active_ids: &std::collections::HashSet<String>) {
         self.state.lock().retain(|id, _| active_ids.contains(id));
     }
 

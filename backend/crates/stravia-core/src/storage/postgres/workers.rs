@@ -14,17 +14,17 @@ use crate::storage::sql::worker_telemetry::{
     WorkerTelemetryBucketRow, WorkerTelemetryGpuBucketRow,
 };
 use crate::storage::traits::{AudioTranscriptDerivativeStore, WorkerStore};
-use crate::worker::crypto::{
+use stravia_worker::crypto::{
     generate_enrollment_token, generate_transfer_token, generate_worker_credential, new_uuid_v7,
     parse_worker_credential, sha256_hex, verify_secret_hash,
 };
-use crate::worker::types::{
+use stravia_worker::types::{
     admin_state_as_str, decode_model_source_metadata, deployment_mode_as_str,
     encode_model_source_metadata, install_state_as_str, normalize_non_empty, parse_admin_state,
     parse_deployment_mode, parse_install_state, validate_download_request_spec,
     validate_issue_transfer_grant, validate_json_object, validate_json_object_or_array,
 };
-use crate::worker::{
+use stravia_worker::{
     AudioTranscriptDerivativeRecord, ConsumeEnrollmentResult, CreateManagedSidecarWorker,
     CreateWorker, CreateWorkerModelDownloadJob, DownloadTransferSource, EngineSpecSourceKind,
     IssueTransferGrant, IssuedEnrollmentToken, IssuedTransferGrant, IssuedWorkerCredential,

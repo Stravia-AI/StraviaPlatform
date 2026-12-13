@@ -5,12 +5,13 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
+use stravia_admin::GatewayAdminExt;
 
-use stravia_core::Gateway;
-use stravia_core::admin::identity::{AdminAuth, AuthError, SessionTokens};
-use stravia_core::admin::provider_allowance::{
+use stravia_admin::identity::{AdminAuth, AuthError, SessionTokens};
+use stravia_admin::provider_allowance::{
     ProviderAllowanceResetError, ProviderAllowanceResetRequest, ProviderAllowanceResetResult,
 };
+use stravia_core::Gateway;
 use stravia_core::connect_client_apply::{
     ConnectClientApplyError, ConnectClientApplyInput, ConnectClientApplyPlan, ConnectClientId,
     PlannedConnectClientFile, connect_client_targets, plan_connect_client_apply,
@@ -706,7 +707,8 @@ modelRoles:
 mod tests {
     use std::sync::Arc;
 
-    use stravia_core::{Gateway, admin::identity::AdminAuth, config::GatewayConfig};
+    use stravia_admin::identity::AdminAuth;
+    use stravia_core::{Gateway, config::GatewayConfig};
     use stravia_server::{AdminMode, HttpAppConfig, build_http_app, desktop_origins};
 
     use super::NativeAdminSession;
@@ -831,11 +833,11 @@ mod tests {
         session.revoke().await.expect("native session revocation");
         assert!(matches!(
             auth.authenticate(&rebuilt.access_token).await,
-            Err(stravia_core::admin::identity::AuthError::Unauthorized)
+            Err(stravia_admin::identity::AuthError::Unauthorized)
         ));
         assert!(matches!(
             session.get().await,
-            Err(stravia_core::admin::identity::AuthError::Unauthorized)
+            Err(stravia_admin::identity::AuthError::Unauthorized)
         ));
     }
 

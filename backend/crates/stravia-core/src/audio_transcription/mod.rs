@@ -38,9 +38,9 @@ use crate::proxy::security::{ClientCredential, Security};
 use crate::router::selection::RouteSelector;
 use crate::router::selector::{AttemptFailureDisposition, selected_target_key};
 use crate::rpm::RootRequest;
-use crate::worker::crypto::new_uuid_v7;
-use crate::worker::transfers::{IssueDownloadGrantRequest, IssueUploadGrantRequest};
-use crate::worker::types::DownloadTransferSource;
+use stravia_worker::crypto::new_uuid_v7;
+use stravia_worker::transfers::{IssueDownloadGrantRequest, IssueUploadGrantRequest};
+use stravia_worker::types::DownloadTransferSource;
 
 pub use container::{
     AudioSniffError, MAX_AUDIO_TRANSCRIPTION_BYTES, SniffedAudio, SttAudioContainer,
@@ -64,8 +64,8 @@ const TEMP_UPLOAD_ARTIFACT_RETENTION: Duration = Duration::from_secs(300);
 /// and revocation of every issued Worker transfer grant on ALL terminal paths
 /// (success, error, failover exhaustion, cancel, or drop).
 struct TranscriptionCleanupGuard {
-    transfer_service: crate::worker::WorkerTransferService,
-    ephemeral_store: crate::worker::EphemeralTransferStore,
+    transfer_service: stravia_worker::WorkerTransferService,
+    ephemeral_store: stravia_worker::EphemeralTransferStore,
     ephemeral_key: Option<String>,
     dispatched_tasks: Vec<(String, String)>,
     cleaned: bool,

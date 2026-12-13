@@ -1,4 +1,5 @@
 use super::*;
+use stravia_admin::GatewayAdminExt;
 use uuid::Uuid;
 
 use crate::vendor_plugin_artifacts::install_distributed_vendor_plugin;

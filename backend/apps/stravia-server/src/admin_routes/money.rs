@@ -1,5 +1,6 @@
 use super::*;
-use stravia_core::admin::{ProviderCostPlanInput, provider_cost_plan_value};
+use stravia_admin::GatewayAdminExt;
+use stravia_admin::{ProviderCostPlanInput, provider_cost_plan_value};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

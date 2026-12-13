@@ -1,8 +1,9 @@
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
 use serde_json::{Value, json};
+use stravia_admin::GatewayAdminExt;
+use stravia_admin::identity::AdminAuth;
 use stravia_core::Gateway;
-use stravia_core::admin::identity::AdminAuth;
 use stravia_core::config::GatewayConfig;
 use stravia_core::db::models::{
     CreateApiKey, CreateProvider, CreateRoute, CreateTarget, ProviderCredentialInput,

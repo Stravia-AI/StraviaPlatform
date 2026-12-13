@@ -1,4 +1,5 @@
 use super::*;
+use stravia_admin::GatewayAdminExt;
 
 #[derive(Debug, Default, Deserialize)]
 pub(super) struct ListApiKeysQuery {

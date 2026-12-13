@@ -31,8 +31,8 @@ const PREVIEW_LIFETIME: Duration = Duration::from_secs(15 * 60);
 
 /// 组件与出站形态作为一个准入快照发布，更新不能混用两个代际。
 #[derive(Clone)]
-pub(crate) struct AdmittedPlugin {
-    pub(crate) component: LoadedPlugin,
+pub struct AdmittedPlugin {
+    pub component: LoadedPlugin,
     pub(crate) shapes: Arc<ShapeRegistry>,
     vendor_profile_json: Arc<parking_lot::Mutex<HashMap<String, serde_json::Value>>>,
 }
@@ -124,9 +124,9 @@ struct ProviderState {
     atomic_state: bool,
 }
 
-pub(crate) struct VendorPlugins {
+pub struct VendorPlugins {
     pub(crate) runtime: VendorRuntime,
-    pub(crate) store: PluginStore,
+    pub store: PluginStore,
     operations: VendorOperationTracker,
     entries: RwLock<HashMap<String, Entry>>,
     bundled: Arc<BundledPlugins>,
@@ -277,19 +277,16 @@ impl VendorPlugins {
     }
 
     /// Vendor 配置与状态写回的复合许可；持有期间该 Vendor 的插件更新无法完成排空。
-    pub(crate) async fn write_permit(&self, vendor_id: &str) -> anyhow::Result<WritePermit> {
+    pub async fn write_permit(&self, vendor_id: &str) -> anyhow::Result<WritePermit> {
         self.operations.write_permit(vendor_id).await
     }
 
     /// 只串行化连接配置与包切换的管理写路径。
-    pub(crate) async fn configuration_guard(
-        &self,
-        vendor_id: &str,
-    ) -> tokio::sync::OwnedMutexGuard<()> {
+    pub async fn configuration_guard(&self, vendor_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
         self.operations.configuration_guard(vendor_id).await
     }
 
-    pub(crate) fn acquire(
+    pub fn acquire(
         &self,
         vendor_id: &str,
     ) -> anyhow::Result<(AdmittedPlugin, Arc<VendorOperation>, i64)> {
@@ -330,7 +327,7 @@ impl VendorPlugins {
         Ok((loaded, operation, entry.record.data_epoch))
     }
 
-    pub(crate) fn descriptor(&self, vendor_id: &str) -> anyhow::Result<ProviderDescriptor> {
+    pub fn descriptor(&self, vendor_id: &str) -> anyhow::Result<ProviderDescriptor> {
         resolved_entry(&self.entries.read(), vendor_id)
             .and_then(|entry| entry.loaded.as_ref())
             .and_then(|plugin| plugin.component.descriptor().provider(vendor_id))
@@ -449,7 +446,7 @@ impl VendorPlugins {
     /// admitted for existing connections but unavailable for new ones. A
     /// dedicated package installed for the same id takes over entirely and is
     /// never shadowed by the fallback retired set.
-    pub(crate) fn is_retired_profile(&self, vendor_id: &str) -> bool {
+    pub fn is_retired_profile(&self, vendor_id: &str) -> bool {
         let entries = self.entries.read();
         if entries.contains_key(vendor_id) {
             return false;
@@ -460,7 +457,7 @@ impl VendorPlugins {
             .is_some_and(|entry| entry.retired_profiles.contains(vendor_id))
     }
 
-    pub(crate) fn descriptors(&self) -> Vec<ProviderDescriptor> {
+    pub fn descriptors(&self) -> Vec<ProviderDescriptor> {
         let entries = self.entries.read();
         let mut descriptors = Vec::new();
         for entry in entries.values() {
@@ -487,7 +484,7 @@ impl VendorPlugins {
     }
 
     /// 元数据来源与选择器规则来自同一安装快照；完整视图保留旧连接的配置入口。
-    pub(crate) fn provider_metadata(&self, selectable_only: bool) -> Vec<ProviderMetadata> {
+    pub fn provider_metadata(&self, selectable_only: bool) -> Vec<ProviderMetadata> {
         let entries = self.entries.read();
         let installed: BTreeSet<&str> = entries.keys().map(String::as_str).collect();
         let mut fallback = None;
@@ -581,7 +578,7 @@ impl VendorPlugins {
             .collect()
     }
 
-    pub(crate) async fn preview(
+    pub async fn preview(
         &self,
         gw: &Gateway,
         bytes: Bytes,
@@ -596,7 +593,7 @@ impl VendorPlugins {
             .await
     }
 
-    pub(crate) async fn preview_marketplace(
+    pub async fn preview_marketplace(
         &self,
         gw: &Gateway,
         bytes: Bytes,
@@ -1002,7 +999,10 @@ impl VendorPlugins {
             affected_auth_sessions: {
                 let mut sessions = 0;
                 for id in &scope_ids {
-                    sessions += gw.admin().affected_vendor_auth_sessions(id).await;
+                    sessions += gw
+                        .admin_runtime()
+                        .affected_vendor_auth_sessions(gw, id)
+                        .await;
                 }
                 sessions
             },
@@ -1044,7 +1044,7 @@ impl VendorPlugins {
         })
     }
 
-    pub(crate) async fn confirm(
+    pub async fn confirm(
         &self,
         gw: &Gateway,
         input: ConfirmPluginUpdate,
@@ -1170,7 +1170,7 @@ impl VendorPlugins {
             )
             .await?;
             for id in &pending.scope_ids {
-                gw.admin().cancel_vendor_sessions(id).await;
+                gw.admin_runtime().cancel_vendor_sessions(gw, id).await;
             }
             quiescent
         } else {
@@ -1241,7 +1241,7 @@ impl VendorPlugins {
         self.summary(gw, &pending.preview.vendor_id).await
     }
 
-    pub(crate) async fn uninstall(&self, gw: &Gateway, vendor_id: &str) -> anyhow::Result<()> {
+    pub async fn uninstall(&self, gw: &Gateway, vendor_id: &str) -> anyhow::Result<()> {
         let vendor_id = vendor_id.trim();
         anyhow::ensure!(!vendor_id.is_empty(), "vendor plugin id is required");
         anyhow::ensure!(
@@ -1258,7 +1258,9 @@ impl VendorPlugins {
             .ok_or_else(|| anyhow::anyhow!("vendor plugin is not installed"))?;
         // 非 base 包只拥有与 Vendor ID 同名的操作域；卸载异常插件不应依赖描述符解析或加载。
         let quiescent = self.operations.cancel_and_drain(vendor_id).await?;
-        gw.admin().cancel_vendor_sessions(vendor_id).await;
+        gw.admin_runtime()
+            .cancel_vendor_sessions(gw, vendor_id)
+            .await;
         let configuration = self.operations.configuration_guard(vendor_id).await;
         self.store.uninstall(vendor_id, revision).await?;
         self.entries.write().remove(vendor_id);
@@ -1271,11 +1273,7 @@ impl VendorPlugins {
         Ok(())
     }
 
-    pub(crate) async fn restore(
-        &self,
-        gw: &Gateway,
-        vendor_id: &str,
-    ) -> anyhow::Result<PluginPreview> {
+    pub async fn restore(&self, gw: &Gateway, vendor_id: &str) -> anyhow::Result<PluginPreview> {
         let bundle = self
             .bundled
             .plugins
@@ -1372,7 +1370,7 @@ impl VendorPlugins {
         Ok(())
     }
 
-    pub(crate) async fn list(&self, gw: &Gateway) -> anyhow::Result<Vec<PluginSummary>> {
+    pub async fn list(&self, gw: &Gateway) -> anyhow::Result<Vec<PluginSummary>> {
         let mut ids: Vec<_> = self.entries.read().keys().cloned().collect();
         ids.sort();
         let mut summaries = Vec::with_capacity(ids.len());

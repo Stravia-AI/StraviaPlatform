@@ -219,7 +219,7 @@ pub(crate) struct ProviderReset {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum PluginStorageError {
+pub enum PluginStorageError {
     #[error("plugin or provider changed; review the update again")]
     Changed,
     #[error("plugin source signing key has changed")]
@@ -2905,11 +2905,7 @@ impl PluginStore {
         }
     }
 
-    pub(crate) async fn recovered(
-        &self,
-        provider_id: &str,
-        kind: &str,
-    ) -> Result<(), PluginStorageError> {
+    pub async fn recovered(&self, provider_id: &str, kind: &str) -> Result<(), PluginStorageError> {
         const SQL: &str = "DELETE FROM vendor_data_recovery WHERE provider_id=$1 AND data_kind=$2";
         match &self.backend {
             PluginStoreBackend::Memory(store) => {

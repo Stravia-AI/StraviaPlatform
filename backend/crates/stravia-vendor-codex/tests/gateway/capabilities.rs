@@ -1,5 +1,6 @@
 use super::*;
 use crate::vendor_plugin_artifacts::install_distributed_vendor_plugin;
+use stravia_admin::GatewayAdminExt;
 use stravia_core::db::models::UpsertOAuthCredential;
 
 #[tokio::test]

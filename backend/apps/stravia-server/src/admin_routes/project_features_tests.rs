@@ -1,11 +1,12 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+use stravia_admin::GatewayAdminExt;
 
 use async_trait::async_trait;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode};
 use serde_json::{Value, json};
-use stravia_core::admin::identity::AdminAuth;
+use stravia_admin::identity::AdminAuth;
 use stravia_core::config::GatewayConfig;
 use stravia_core::db::models::{
     CreateApiKey, CreateProviderRecord, CreateRoute, CreateTarget, DEFAULT_PROJECT_ID, RoutePurpose,

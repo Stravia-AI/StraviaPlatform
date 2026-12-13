@@ -1,4 +1,5 @@
 use super::*;
+use stravia_admin::GatewayAdminExt;
 use stravia_core::platform_llm::{
     ConversationTitleInput, GenerateProviderConfigGroupInput, PlatformLlmError,
     UpdatePlatformLlmConfig,

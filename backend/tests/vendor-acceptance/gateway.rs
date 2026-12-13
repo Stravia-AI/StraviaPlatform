@@ -1,3 +1,4 @@
+use crate::GatewayAdminExt;
 use std::collections::BTreeMap;
 use std::io;
 use std::net::SocketAddr;
@@ -16,17 +17,17 @@ use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls;
 use tokio_rustls::rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 
-use super::Gateway;
-use crate::admin::provider_allowance::{
+use crate::provider_allowance::{
     AllowanceCondition, AllowanceKind, ExhaustionForecastStatus, ProviderAllowanceStatus,
 };
-use crate::auth::types::AuthBindingStatus;
-use crate::auth::{
+use stravia_core::Gateway;
+use stravia_core::auth::types::AuthBindingStatus;
+use stravia_core::auth::{
     AuthCompletionInput, AuthCompletionValue, AuthSessionCandidate, AuthSessionStatusData,
     OAuthCallbackMode, OAuthSessionStartOptions,
 };
-use crate::config::GatewayConfig;
-use crate::db::models::{CreateProvider, ProviderCredentialInput, ProviderSourceInput};
+use stravia_core::config::GatewayConfig;
+use stravia_core::db::models::{CreateProvider, ProviderCredentialInput, ProviderSourceInput};
 
 #[path = "../../crates/stravia-vendor-antigravity/tests/gateway/auxiliary.rs"]
 mod antigravity_auxiliary_tests;
@@ -42,17 +43,12 @@ mod claude_shape_acceptance_tests;
 mod cli_shape_acceptance_tests;
 #[path = "../../crates/stravia-vendor-codex/tests/gateway/auxiliary.rs"]
 mod codex_auxiliary_tests;
-#[path = "../../crates/stravia-vendor-codex/tests/gateway/shape.rs"]
-mod codex_shape_acceptance_tests;
 #[path = "../../crates/stravia-vendor-base/tests/gateway/search.rs"]
 mod deepseek_search_tests;
 #[path = "../../crates/stravia-vendor-devin/tests/gateway/auxiliary.rs"]
 mod devin_auxiliary_tests;
 #[path = "../../crates/stravia-vendor-grok/tests/gateway/auxiliary.rs"]
 mod grok_auxiliary_tests;
-#[path = "../../crates/stravia-vendor-codex/tests/gateway/image_provider.rs"]
-mod image_provider;
-pub(crate) use image_provider::create_image_provider;
 
 use devin_auxiliary_tests::{
     DEVIN_CONTRACT_TOKEN, devin_oauth_provider, devin_token_response, sign_in_devin_manually,
@@ -82,7 +78,7 @@ async fn default_shape_matches_existing_reqwest_client_hello() {
         .await
         .unwrap()
         .expect_err("capture closes the peer before completing TLS");
-    crate::plugin::network::shape::tests::assert_default_matches_client_hello(&record);
+    stravia_core::plugin::network::shape::tests::assert_default_matches_client_hello(&record);
 }
 
 const DEEPSEEK_HOST: &str = "api.deepseek.com";
@@ -161,53 +157,31 @@ async fn with_real_time_limit<F: Future>(future: F) -> anyhow::Result<F::Output>
     }
 }
 
-struct LoopbackOnlyResolver {
-    address: SocketAddr,
-}
-
-impl crate::plugin::network::transport::Resolver for LoopbackOnlyResolver {
-    fn resolve<'a>(
-        &'a self,
-        host: &'a str,
-        _port: u16,
-    ) -> std::pin::Pin<Box<dyn Future<Output = io::Result<Vec<SocketAddr>>> + Send + 'a>> {
-        Box::pin(async move {
-            if matches!(
-                host,
-                DEEPSEEK_HOST
-                    | DEVIN_HOST
-                    | "oauth2.googleapis.com"
-                    | "daily-cloudcode-pa.googleapis.com"
-                    | "cloudcode-pa.googleapis.com"
-                    | "aicode.googleapis.com"
-                    | "generativelanguage.googleapis.com"
-                    | "www.googleapis.com"
-                    | "auth.openai.com"
-                    | "chatgpt.com"
-                    | "api.anthropic.com"
-                    | "claude.ai"
-                    | "claude.com"
-                    | "platform.claude.com"
-                    | "opencode.ai"
-                    | "api.commandcode.ai"
-                    | "api2.cursor.sh"
-                    | "cursor.com"
-                    | "auth.x.ai"
-                    | "api.x.ai"
-                    | "runtime.us-east-1.kiro.dev"
-                    | "management.us-east-1.kiro.dev"
-                    | "localhost"
-            ) {
-                Ok(vec![self.address])
-            } else {
-                Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!("test DNS blocked undeclared host {host}"),
-                ))
-            }
-        })
-    }
-}
+const ALLOWED_TEST_HOSTS: &[&str] = &[
+    DEEPSEEK_HOST,
+    DEVIN_HOST,
+    "oauth2.googleapis.com",
+    "daily-cloudcode-pa.googleapis.com",
+    "cloudcode-pa.googleapis.com",
+    "aicode.googleapis.com",
+    "generativelanguage.googleapis.com",
+    "www.googleapis.com",
+    "auth.openai.com",
+    "chatgpt.com",
+    "api.anthropic.com",
+    "claude.ai",
+    "claude.com",
+    "platform.claude.com",
+    "opencode.ai",
+    "api.commandcode.ai",
+    "api2.cursor.sh",
+    "cursor.com",
+    "auth.x.ai",
+    "api.x.ai",
+    "runtime.us-east-1.kiro.dev",
+    "management.us-east-1.kiro.dev",
+    "localhost",
+];
 
 struct LocalTlsServer {
     address: SocketAddr,
@@ -345,7 +319,7 @@ async fn gateway_for(
     gateway_for_storage(
         server,
         vendors,
-        Arc::new(crate::storage::MemoryStorage::new(
+        Arc::new(stravia_core::storage::MemoryStorage::new(
             Vec::new(),
             Vec::new(),
             Vec::new(),
@@ -357,41 +331,25 @@ async fn gateway_for(
 async fn gateway_for_storage(
     server: &LocalTlsServer,
     vendors: &[&str],
-    storage: crate::storage::traits::DynStorage,
+    storage: stravia_core::storage::traits::DynStorage,
 ) -> anyhow::Result<(tempfile::TempDir, Gateway)> {
     let directory = tempfile::tempdir()?;
-    let gateway = Gateway::from_storage_with_vendor_network(
+    let gateway = stravia_core::plugin::test_support::gateway_from_storage_with_loopback_tls(
         GatewayConfig {
             data_dir: directory.path().to_path_buf(),
             ..Default::default()
         },
         storage,
-        local_vendor_network(server.address, &server.certificate_der)?,
+        server.address,
+        &server.certificate_der,
+        ALLOWED_TEST_HOSTS,
+        Some(Arc::new(crate::AdminRuntime::new())),
     )
     .await?;
     for vendor in vendors {
-        crate::plugin::test_support::install_distributed_vendor(&gateway, vendor).await?;
+        stravia_core::plugin::test_support::install_distributed_vendor(&gateway, vendor).await?;
     }
     Ok((directory, gateway))
-}
-
-fn local_vendor_network(
-    address: SocketAddr,
-    certificate_der: &[u8],
-) -> anyhow::Result<crate::plugin::network::VendorNetworkConfig> {
-    let mut roots = rustls::RootCertStore::empty();
-    roots.add(rustls::pki_types::CertificateDer::from(certificate_der))?;
-    let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
-        Arc::new(roots),
-        Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
-    )
-    .build()?;
-    Ok(crate::plugin::network::VendorNetworkConfig {
-        shapes: Arc::new(
-            crate::plugin::network::shape::ShapeRegistry::builtin_with_verifier(verifier)?,
-        ),
-        resolver: Arc::new(LoopbackOnlyResolver { address }),
-    })
 }
 
 async fn create_vendor_provider(
@@ -402,7 +360,7 @@ async fn create_vendor_provider(
     protocol: &str,
     base_url: &str,
     credential: ProviderCredentialInput,
-) -> anyhow::Result<crate::db::models::Provider> {
+) -> anyhow::Result<stravia_core::db::models::Provider> {
     gateway
         .admin()
         .create_provider(CreateProvider {
@@ -465,7 +423,7 @@ async fn synthetic_oauth_provider(
     gateway: &Gateway,
     vendor: &str,
     expired: bool,
-) -> anyhow::Result<crate::db::models::Provider> {
+) -> anyhow::Result<stravia_core::db::models::Provider> {
     synthetic_oauth_provider_named(gateway, vendor, &format!("synthetic {vendor}"), expired).await
 }
 
@@ -474,7 +432,7 @@ async fn synthetic_oauth_provider_named(
     vendor: &str,
     name: &str,
     expired: bool,
-) -> anyhow::Result<crate::db::models::Provider> {
+) -> anyhow::Result<stravia_core::db::models::Provider> {
     let (channel, protocol, base_url) = match vendor {
         "antigravity" => (
             "oauth",
@@ -510,7 +468,7 @@ async fn synthetic_oauth_provider_named(
             },
         )
         .await?;
-    let bundle = crate::auth::CredentialBundle {
+    let bundle = stravia_core::auth::CredentialBundle {
         access_token: Some("synthetic-old-access".into()),
         refresh_token: Some("synthetic-refresh".into()),
         expires_at: Some("2099-01-01T00:00:00Z".into()),
@@ -523,7 +481,7 @@ async fn synthetic_oauth_provider_named(
         let record = sessions
             .get_mut(&session.session_id)
             .context("synthetic session")?;
-        record.status = crate::auth::AuthSessionStatus::Ready.as_str().into();
+        record.status = stravia_core::auth::AuthSessionStatus::Ready.as_str().into();
         record.result_json = Some(serde_json::to_string(&bundle)?);
         record.expires_at = bundle.expires_at.clone();
         record
@@ -572,7 +530,7 @@ async fn synthetic_oauth_provider_named(
             .oauth_credentials()
             .upsert(
                 &provider.id,
-                crate::db::models::UpsertOAuthCredential {
+                stravia_core::db::models::UpsertOAuthCredential {
                     driver_key: vendor.into(),
                     scheme: credential.scheme,
                     access_token: credential.access_token,
@@ -642,17 +600,18 @@ async fn gateway_background_discovery_and_allowance_keep_distinct_phases_and_sto
         }
     });
     let directory = tempfile::tempdir()?;
-    let gateway = Gateway::from_storage(
+    let gateway = Gateway::from_storage_with_admin(
         GatewayConfig {
             data_dir: directory.path().to_path_buf(),
             allowance_background_refresh: true,
             ..Default::default()
         },
-        Arc::new(crate::storage::MemoryStorage::new(
+        Arc::new(stravia_core::storage::MemoryStorage::new(
             Vec::new(),
             Vec::new(),
             Vec::new(),
         )),
+        Some(crate::AdminRuntime::shared()),
     )
     .await?;
     let artifact = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -664,7 +623,7 @@ async fn gateway_background_discovery_and_allowance_keep_distinct_phases_and_sto
         .await?;
     gateway
         .admin()
-        .confirm_vendor_plugin(crate::plugin::ConfirmPluginUpdate {
+        .confirm_vendor_plugin(stravia_core::plugin::ConfirmPluginUpdate {
             preview_id: preview.id,
             allow_data_discard: false,
         })

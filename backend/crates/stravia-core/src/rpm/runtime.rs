@@ -92,7 +92,7 @@ struct RootWait {
 type ValidationGate = (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
 
 #[derive(Clone, Default)]
-pub(crate) struct TargetAdmission {
+pub struct TargetAdmission {
     inner: Arc<Mutex<State>>,
     changed: Arc<tokio::sync::Notify>,
     #[cfg(test)]
@@ -216,7 +216,7 @@ impl TargetAdmission {
         )
     }
 
-    pub(crate) fn configure(&self, config: RpmConfig) {
+    pub fn configure(&self, config: RpmConfig) {
         let mut state = self.inner.lock();
         let mut limits = HashMap::new();
         for destination in &config.destinations {
@@ -233,7 +233,7 @@ impl TargetAdmission {
         self.changed.notify_waiters();
     }
 
-    pub(crate) fn targets_changed(&self) {
+    pub fn targets_changed(&self) {
         self.inner.lock().version += 1;
         self.changed.notify_waiters();
     }

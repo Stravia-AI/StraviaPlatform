@@ -144,6 +144,16 @@ impl PostgresStorage {
     }
 }
 
+impl stravia_worker::WorkerStorage for PostgresStorage {
+    fn settings(&self) -> &dyn SettingsStore {
+        self.settings_store.as_ref()
+    }
+
+    fn workers(&self) -> &dyn crate::storage::traits::WorkerStore {
+        self
+    }
+}
+
 impl Storage for PostgresStorage {
     fn prompt_admissions(&self) -> Arc<dyn crate::storage::traits::PromptAdmissionStore> {
         Arc::new(self.clone())
@@ -162,14 +172,6 @@ impl Storage for PostgresStorage {
 
     fn routes(&self) -> &dyn RouteStore {
         self.model_store.as_ref()
-    }
-
-    fn settings(&self) -> &dyn SettingsStore {
-        self.settings_store.as_ref()
-    }
-
-    fn workers(&self) -> &dyn crate::storage::traits::WorkerStore {
-        self
     }
 
     fn audio_transcript_derivatives(

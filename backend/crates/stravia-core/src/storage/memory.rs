@@ -349,6 +349,15 @@ impl super::traits::PromptAdmissionStore for MemoryStorage {
     }
 }
 
+impl stravia_worker::WorkerStorage for MemoryStorage {
+    fn settings(&self) -> &dyn SettingsStore {
+        self
+    }
+    fn workers(&self) -> &dyn super::traits::WorkerStore {
+        self
+    }
+}
+
 impl Storage for MemoryStorage {
     fn prompt_admissions(&self) -> Arc<dyn super::traits::PromptAdmissionStore> {
         Arc::new(self.clone())
@@ -364,12 +373,6 @@ impl Storage for MemoryStorage {
         self
     }
     fn provider_models(&self) -> &dyn ProviderModelStore {
-        self
-    }
-    fn settings(&self) -> &dyn SettingsStore {
-        self
-    }
-    fn workers(&self) -> &dyn super::traits::WorkerStore {
         self
     }
     fn audio_transcript_derivatives(&self) -> &dyn super::traits::AudioTranscriptDerivativeStore {
@@ -2468,6 +2471,7 @@ mod tests {
     use crate::provider_models::ProviderModelPresence;
     use crate::provider_models::SourceStamp;
     use stravia_runtime_contract::thinking::{TargetThinkingControl, ThinkingLevel};
+    use stravia_worker::WorkerStorage;
 
     fn provider(id: &str) -> Provider {
         Provider {

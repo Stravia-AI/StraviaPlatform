@@ -1,0 +1,136 @@
+use super::{AllowanceCondition, ProviderAllowanceSnapshot, ProviderAllowanceStatus};
+use crate::AdminService;
+use stravia_core::db::models::{AllowanceSuspensionState, ProviderCredentialVersion};
+
+pub(super) async fn submit(
+    admin: &AdminService,
+    snapshot: &ProviderAllowanceSnapshot,
+    expected: ProviderCredentialVersion,
+    completed_at: i64,
+    op: Option<&stravia_core::flight_recorder::PlatformOpHandle>,
+) {
+    if let Err(error) = submit_inner(admin, snapshot, expected, completed_at, op).await {
+        tracing::warn!(provider_id = %snapshot.provider_id, error = ?error, "provider allowance suspension write failed");
+        if let Some(op) = op {
+            let mut details = std::collections::BTreeMap::new();
+            details.insert("provider_id".into(), snapshot.provider_id.clone());
+            details.insert("error".into(), error.to_string());
+            op.record_step("allowance_suspension", "write_failed", details);
+        }
+    }
+}
+
+async fn submit_inner(
+    admin: &AdminService,
+    snapshot: &ProviderAllowanceSnapshot,
+    expected: ProviderCredentialVersion,
+    completed_at: i64,
+    op: Option<&stravia_core::flight_recorder::PlatformOpHandle>,
+) -> anyhow::Result<()> {
+    let store = admin.gw.storage.providers();
+    let guards = store.guarded_allowance_keys(&snapshot.provider_id).await?;
+    if guards
+        .iter()
+        .any(|key| !snapshot.allowances.iter().any(|item| &item.key == key))
+    {
+        if let Some(op) = op {
+            let mut details = std::collections::BTreeMap::new();
+            details.insert("guarded_keys".into(), guards.join(","));
+            op.record_step(
+                "allowance_suspension",
+                "skipped_missing_guarded_key",
+                details,
+            );
+        }
+        return Ok(());
+    }
+    let previous = store.allowance_suspension(&snapshot.provider_id).await?;
+    let exhausted = snapshot
+        .allowances
+        .iter()
+        .filter(|item| {
+            guards.contains(&item.key) && item.condition == Some(AllowanceCondition::Exhausted)
+        })
+        .collect::<Vec<_>>();
+    let suspended = !exhausted.is_empty();
+    let state = AllowanceSuspensionState {
+        suspended,
+        suspended_at: if suspended {
+            previous
+                .as_ref()
+                .filter(|state| state.suspended)
+                .and_then(|state| state.suspended_at.clone())
+                .or_else(|| Some(chrono::Utc::now().to_rfc3339()))
+        } else {
+            None
+        },
+        triggered_keys: exhausted.iter().map(|item| item.key.clone()).collect(),
+        earliest_reset_at: exhausted.iter().filter_map(|item| item.reset_at).min(),
+        evidence_completed_at: completed_at,
+    };
+    let written = store
+        .write_allowance_suspension(&snapshot.provider_id, expected, &state, &guards)
+        .await?;
+    let changed = written && previous.as_ref().is_some_and(|state| state.suspended) != suspended;
+    if changed {
+        tracing::info!(provider_id = %snapshot.provider_id, suspended, "provider allowance suspension changed");
+    }
+    if let Some(op) = op
+        && (!guards.is_empty() || changed)
+    {
+        let mut details = std::collections::BTreeMap::new();
+        details.insert("suspended".into(), suspended.to_string());
+        details.insert("changed".into(), changed.to_string());
+        details.insert("guarded_keys".into(), guards.join(","));
+        if !state.triggered_keys.is_empty() {
+            details.insert("triggered_keys".into(), state.triggered_keys.join(","));
+        }
+        let outcome = if suspended {
+            if changed {
+                "suspended"
+            } else {
+                "still_suspended"
+            }
+        } else if changed {
+            "resumed"
+        } else {
+            "active"
+        };
+        op.record_step("allowance_suspension", outcome, details);
+    }
+    Ok(())
+}
+
+pub(super) async fn decorate(
+    admin: &AdminService,
+    snapshot: &mut ProviderAllowanceSnapshot,
+) -> anyhow::Result<()> {
+    let store = admin.gw.storage.providers();
+    let guards = store.guarded_allowance_keys(&snapshot.provider_id).await?;
+    snapshot.missing_guarded_keys = if snapshot.status == ProviderAllowanceStatus::Error {
+        Vec::new()
+    } else {
+        guards
+            .iter()
+            .filter(|key| !snapshot.allowances.iter().any(|item| &item.key == *key))
+            .cloned()
+            .collect()
+    };
+    for item in &mut snapshot.allowances {
+        item.guarded = guards.contains(&item.key);
+    }
+    for model in &mut snapshot.models {
+        for item in &mut model.allowances {
+            item.guarded = false;
+        }
+    }
+    snapshot.suspension = store
+        .allowance_suspension(&snapshot.provider_id)
+        .await?
+        .and_then(|state| state.suspension());
+    snapshot.account_hold = store
+        .account_hold(&snapshot.provider_id)
+        .await?
+        .and_then(|state| state.hold());
+    Ok(())
+}

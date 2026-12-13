@@ -381,7 +381,7 @@ pub(super) fn string_array(value: Option<&Value>) -> anyhow::Result<Vec<String>>
         .collect()
 }
 
-pub(crate) fn source_reasoning_efforts(
+pub fn source_reasoning_efforts(
     object: &Map<String, Value>,
 ) -> anyhow::Result<Option<Vec<String>>> {
     let explicit = object

@@ -1,0 +1,446 @@
+//! Seam between `stravia-core` and the downstream `stravia-admin` crate.
+//!
+//! `Gateway` holds a single `Arc<dyn AdminRuntimeSeam>`. Production binaries (`stravia-server`,
+//! `stravia-desktop`) and admin integration tests attach `stravia_admin::AdminRuntime` via
+//! `GatewayBuilder::admin_runtime(...)` (or `GatewayBuilderAdminExt::with_admin()`). Pure
+//! `stravia-core` unit tests use [`NoopAdminRuntimeSeam`], which still serves read-only route
+//! listings and media admin views directly over `Gateway`'s storage and cache.
+
+use std::any::Any;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use stravia_media::MediaKind;
+use stravia_media::admin::{EligibleMediaModel, MediaAdmin, MediaAdminHost, MediaAdminModel};
+use stravia_runtime_contract::agent::{AgentDefinitionConfig, AgentDefinitionId};
+use stravia_runtime_contract::{CancellationToken, Deadline};
+
+use crate::Gateway;
+use crate::config::GatewayConfig;
+use crate::db::models::{OAuthCredential, RouteConfig, RoutePurpose};
+use crate::gateway::RuntimeStorageKind;
+use crate::interaction_observation::RunObserver;
+use crate::plugin::execution::PreparedVendorExecution;
+use crate::provider_models::{ModelChangeSource, ProviderModelSyncSummary};
+use crate::proxy::security::ModelCatalogAccess;
+use crate::runtime_cache::RuntimeCache;
+use crate::storage::DynStorage;
+
+pub struct AdminInitContext<'a> {
+    pub storage: &'a DynStorage,
+    pub storage_kind: RuntimeStorageKind,
+    pub sqlite_pool: Option<&'a sqlx::SqlitePool>,
+    pub postgres_pool: Option<&'a sqlx::Pool<sqlx::Postgres>>,
+    pub runtime_cache: &'a RuntimeCache,
+    pub config: &'a GatewayConfig,
+}
+
+#[async_trait]
+pub trait AdminRuntimeSeam: Send + Sync + Any {
+    fn as_any(&self) -> &(dyn Any + Send + Sync);
+
+    /// Initializes admin runtime stores (`AllowanceSampleStore`, `UpdateService`,
+    /// `ProviderAllowanceState`) before marketplace setup and returns whether the official
+    /// plugin marketplace should include prereleases.
+    async fn init_before_marketplace(&self, ctx: AdminInitContext<'_>) -> anyhow::Result<bool>;
+
+    /// Upgrades installed provider configurations after bundled vendor plugins are reconciled.
+    async fn upgrade_installed_provider_configurations(&self, gw: &Gateway) -> anyhow::Result<()>;
+
+    /// Freezes startup recovery sets and spawns background admin maintenance loops.
+    async fn start_background_tasks(
+        &self,
+        gw: &Gateway,
+        maintenance_started_at: tokio::time::Instant,
+    ) -> anyhow::Result<()>;
+
+    /// Synchronizes a single provider's model inventory.
+    async fn sync_provider_models(
+        &self,
+        gw: &Gateway,
+        provider_id: &str,
+        source: ModelChangeSource,
+    ) -> anyhow::Result<ProviderModelSyncSummary>;
+
+    /// Extracts a concise failure cause label for background provider model sync logging.
+    fn sync_failure_cause(&self, error: &anyhow::Error) -> String;
+
+    /// Returns whether the provider's OAuth credential needs pre-execution refresh and is not in
+    /// refresh error backoff.
+    fn should_refresh_provider_oauth(&self, provider_id: &str, oauth: &OAuthCredential) -> bool;
+
+    /// Performs pre-execution OAuth refresh under the pinned lease.
+    #[allow(clippy::too_many_arguments)]
+    async fn refresh_provider_oauth_with_lease(
+        &self,
+        gw: &Gateway,
+        provider_id: &str,
+        pinned: &PreparedVendorExecution,
+        cancellation: CancellationToken,
+        deadline: Deadline,
+        rejected: bool,
+        linked_observer: Option<&RunObserver>,
+    ) -> anyhow::Result<OAuthCredential>;
+
+    /// Performs post-401 auth recovery under the pinned lease.
+    async fn recover_provider_auth_with_lease(
+        &self,
+        gw: &Gateway,
+        provider_id: &str,
+        pinned: &PreparedVendorExecution,
+        cancellation: CancellationToken,
+        deadline: Deadline,
+        linked_observer: Option<&RunObserver>,
+    ) -> anyhow::Result<()>;
+
+    /// Counts active vendor auth sessions affected by a vendor plugin operation.
+    async fn affected_vendor_auth_sessions(&self, gw: &Gateway, vendor_id: &str) -> usize;
+
+    /// Cancels active vendor auth sessions for a vendor plugin.
+    async fn cancel_vendor_sessions(&self, gw: &Gateway, vendor_id: &str);
+
+    /// Lists client-visible inference routes for `/v1/models`.
+    async fn client_routes(
+        &self,
+        gw: &Gateway,
+        access: &ModelCatalogAccess,
+        with_compaction: bool,
+    ) -> anyhow::Result<Vec<RouteConfig>>;
+
+    /// Lists all configured routes with target projections.
+    async fn list_models(&self, gw: &Gateway) -> anyhow::Result<Vec<RouteConfig>>;
+
+    /// Notifies background allowance watchers that provider suspension/account-hold state changed.
+    fn notify_allowance_changed(&self);
+}
+
+const MAX_ACCOUNT_HOLD_URL_LEN: usize = 4096;
+
+/// Validate an upstream-supplied verification/appeal/help URL before storing
+/// or returning it to clients: absolute `http(s)` only, no embedded userinfo,
+/// no ASCII control characters, and bounded length.
+pub fn validate_account_hold_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_ACCOUNT_HOLD_URL_LEN
+        || trimmed.bytes().any(|byte| byte <= 0x1f || byte == 0x7f)
+    {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return None;
+    }
+    Some(parsed.into())
+}
+
+/// Default seam used when `stravia-admin` is not attached (e.g. pure `stravia-core` unit tests).
+#[derive(Debug, Default)]
+pub struct NoopAdminRuntimeSeam;
+
+#[async_trait]
+impl AdminRuntimeSeam for NoopAdminRuntimeSeam {
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
+        self
+    }
+
+    async fn init_before_marketplace(&self, _ctx: AdminInitContext<'_>) -> anyhow::Result<bool> {
+        Ok(semver::Version::parse(env!("CARGO_PKG_VERSION"))
+            .map(|v| !v.pre.is_empty())
+            .unwrap_or(false))
+    }
+
+    async fn upgrade_installed_provider_configurations(&self, _gw: &Gateway) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    async fn start_background_tasks(
+        &self,
+        _gw: &Gateway,
+        _maintenance_started_at: tokio::time::Instant,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    async fn sync_provider_models(
+        &self,
+        _gw: &Gateway,
+        _provider_id: &str,
+        _source: ModelChangeSource,
+    ) -> anyhow::Result<ProviderModelSyncSummary> {
+        anyhow::bail!("admin runtime is not attached; provider model sync unavailable")
+    }
+
+    fn sync_failure_cause(&self, error: &anyhow::Error) -> String {
+        error.to_string()
+    }
+
+    fn should_refresh_provider_oauth(&self, _provider_id: &str, _oauth: &OAuthCredential) -> bool {
+        false
+    }
+
+    async fn refresh_provider_oauth_with_lease(
+        &self,
+        _gw: &Gateway,
+        _provider_id: &str,
+        _pinned: &PreparedVendorExecution,
+        _cancellation: CancellationToken,
+        _deadline: Deadline,
+        _rejected: bool,
+        _linked_observer: Option<&RunObserver>,
+    ) -> anyhow::Result<OAuthCredential> {
+        anyhow::bail!("admin runtime is not attached; OAuth refresh unavailable")
+    }
+
+    async fn recover_provider_auth_with_lease(
+        &self,
+        _gw: &Gateway,
+        _provider_id: &str,
+        _pinned: &PreparedVendorExecution,
+        _cancellation: CancellationToken,
+        _deadline: Deadline,
+        _linked_observer: Option<&RunObserver>,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("admin runtime is not attached; auth recovery unavailable")
+    }
+
+    async fn affected_vendor_auth_sessions(&self, _gw: &Gateway, _vendor_id: &str) -> usize {
+        0
+    }
+
+    async fn cancel_vendor_sessions(&self, _gw: &Gateway, _vendor_id: &str) {}
+
+    async fn client_routes(
+        &self,
+        gw: &Gateway,
+        access: &ModelCatalogAccess,
+        _with_compaction: bool,
+    ) -> anyhow::Result<Vec<RouteConfig>> {
+        let mut routes = gw
+            .model_cache
+            .read()
+            .await
+            .models
+            .iter()
+            .filter(|route| {
+                route.purpose == Some(RoutePurpose::Inference)
+                    && !route.model_id.trim().is_empty()
+                    && access.allows(&route.id)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        project_basic_route_targets(gw, &mut routes).await?;
+        routes.sort_by(|left, right| {
+            left.effective_display_name()
+                .cmp(right.effective_display_name())
+                .then_with(|| left.model_id.cmp(&right.model_id))
+        });
+        Ok(routes)
+    }
+
+    async fn list_models(&self, gw: &Gateway) -> anyhow::Result<Vec<RouteConfig>> {
+        let mut routes = gw.storage.routes().list().await?;
+        project_basic_route_targets(gw, &mut routes).await?;
+        Ok(routes)
+    }
+
+    fn notify_allowance_changed(&self) {}
+}
+
+pub(crate) async fn project_basic_route_targets(
+    gw: &Gateway,
+    routes: &mut [RouteConfig],
+) -> anyhow::Result<()> {
+    use crate::db::identity::TargetDestination;
+    use std::collections::BTreeMap;
+
+    struct BasicProjection {
+        name: Option<String>,
+        context_window: Option<u64>,
+        supports_image_input: bool,
+        route_purposes: Vec<RoutePurpose>,
+    }
+
+    let mut projections = BTreeMap::<String, BasicProjection>::new();
+    for route in &mut *routes {
+        for target in &mut route.targets {
+            target.purpose_mismatch = true;
+            target.route_purposes.clear();
+            if let TargetDestination::Model {
+                provider_id,
+                model_id,
+            } = &target.destination
+            {
+                let key = format!("{provider_id}\u{0}{model_id}");
+                if !projections.contains_key(&key)
+                    && let Some(record) = gw
+                        .storage
+                        .provider_models()
+                        .find(provider_id.as_str(), model_id.as_str())
+                        .await?
+                {
+                    let name = record
+                        .metadata
+                        .name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    let context_window = record.metadata.registered_context();
+                    let supports_image_input = record
+                        .metadata
+                        .modalities
+                        .as_ref()
+                        .is_some_and(|m| m.input.iter().any(|v| v == "image"));
+                    let route_purposes =
+                        crate::provider_models::eligible_route_purposes(&record.metadata, false)
+                            .collect();
+                    projections.insert(
+                        key.clone(),
+                        BasicProjection {
+                            name,
+                            context_window,
+                            supports_image_input,
+                            route_purposes,
+                        },
+                    );
+                }
+                if let Some(proj) = projections.get(&key) {
+                    target.model_name.clone_from(&proj.name);
+                    target
+                        .route_purposes
+                        .extend(proj.route_purposes.iter().copied());
+                }
+                target.purpose_mismatch = route
+                    .purpose
+                    .is_none_or(|purpose| !target.route_purposes.contains(&purpose));
+            }
+        }
+        let mut enabled_targets = route.targets.iter().filter(|t| t.enabled).peekable();
+        let has_enabled = enabled_targets.peek().is_some();
+        let mut min_ctx: Option<u64> = None;
+        let mut all_ctx = has_enabled;
+        let mut all_img = has_enabled;
+        for target in enabled_targets {
+            let proj = match &target.destination {
+                TargetDestination::Model {
+                    provider_id,
+                    model_id,
+                } => projections.get(&format!("{provider_id}\u{0}{model_id}")),
+                _ => None,
+            };
+            match proj.and_then(|p| p.context_window).filter(|&v| v > 0) {
+                Some(v) => min_ctx = Some(min_ctx.map_or(v, |cur| cur.min(v))),
+                None => all_ctx = false,
+            }
+            if !proj.is_some_and(|p| p.supports_image_input) {
+                all_img = false;
+            }
+        }
+        route.context_window = if all_ctx { min_ctx } else { None };
+        route.supports_image_input = all_img;
+        route.refresh_supported_thinking_levels();
+    }
+    Ok(())
+}
+
+struct GatewayMediaAdminHost(Gateway);
+
+#[async_trait]
+impl MediaAdminHost for GatewayMediaAdminHost {
+    fn storage_available(&self) -> bool {
+        self.0.media_derivatives.is_some()
+    }
+
+    async fn config(&self, kind: MediaKind) -> Result<AgentDefinitionConfig, ()> {
+        self.0
+            .agent_definitions
+            .get_current(&AgentDefinitionId::new(kind.definition_id()))
+            .await
+            .map(|record| record.config)
+            .map_err(|_| ())
+    }
+
+    async fn patch_config(&self, kind: MediaKind, config: AgentDefinitionConfig) -> Result<(), ()> {
+        self.0
+            .agent_definitions
+            .patch_config(&AgentDefinitionId::new(kind.definition_id()), config)
+            .await
+            .map(|_| ())
+            .map_err(|_| ())
+    }
+
+    async fn audio_config(&self) -> Result<stravia_media::admin::AudioUnderstandingConfig, ()> {
+        crate::media::stt_bridge::load_audio_config(&self.0.storage)
+            .await
+            .map_err(|_| ())
+    }
+
+    async fn patch_audio_config(
+        &self,
+        config: stravia_media::admin::AudioUnderstandingConfig,
+    ) -> Result<(), ()> {
+        crate::media::stt_bridge::save_audio_config(&self.0.storage, &config)
+            .await
+            .map_err(|_| ())
+    }
+
+    async fn models(&self) -> Result<Vec<MediaAdminModel>, ()> {
+        let mut result = Vec::new();
+        for model in self.0.list_models().await.map_err(|_| ())? {
+            let route = crate::media::route_metadata(&self.0, &model).await;
+            let display_name = model.effective_display_name().to_string();
+            result.push(MediaAdminModel {
+                route,
+                view: EligibleMediaModel {
+                    id: model.id.into(),
+                    model_id: model.model_id.into(),
+                    display_name,
+                    supported_thinking_levels: model.supported_thinking_levels,
+                },
+            });
+        }
+        Ok(result)
+    }
+}
+
+impl Gateway {
+    pub fn media_admin(&self) -> MediaAdmin {
+        MediaAdmin::new(Arc::new(GatewayMediaAdminHost(self.clone())))
+    }
+
+    pub async fn list_models(&self) -> anyhow::Result<Vec<RouteConfig>> {
+        self.admin_runtime().list_models(self).await
+    }
+
+    pub async fn validate_provider_configuration_snapshot(
+        &self,
+        provider: stravia_vendor_sdk::ProviderSnapshot,
+        mode: stravia_vendor_sdk::ConfigValidationMode,
+        context: crate::plugin::VendorCallContext,
+    ) -> anyhow::Result<stravia_vendor_sdk::ConfigValidationResponse> {
+        let request = stravia_vendor_sdk::ConfigValidationRequest {
+            options: provider.options.clone(),
+            mode,
+        };
+        let vendor_id = provider.provider_id.clone();
+        let scope = self.create_vendor_session_scope(&vendor_id, None, provider)?;
+        let execution = self
+            .execute_vendor_session(
+                &scope,
+                crate::plugin::VendorRequest::ConfigValidation(request),
+                context,
+            )
+            .await?;
+        let _publication = execution.publication.write_fence().await?;
+        let stravia_vendor_sdk::OperationOutput::ConfigValidation(validation) = execution.output
+        else {
+            anyhow::bail!("vendor returned the wrong configuration validation result")
+        };
+        Ok(validation)
+    }
+}

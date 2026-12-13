@@ -208,55 +208,7 @@ pub struct UpsertOAuthCredential {
     pub meta: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, sqlx::Type)]
-#[serde(rename_all = "snake_case")]
-#[sqlx(type_name = "text", rename_all = "snake_case")]
-pub enum RoutePurpose {
-    Inference,
-    ImageGeneration,
-    WebSearch,
-    AudioSpeech,
-    AudioTranscription,
-}
-
-impl RoutePurpose {
-    pub const ALL: [Self; 5] = [
-        Self::Inference,
-        Self::ImageGeneration,
-        Self::WebSearch,
-        Self::AudioSpeech,
-        Self::AudioTranscription,
-    ];
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Inference => "inference",
-            Self::ImageGeneration => "image_generation",
-            Self::WebSearch => "web_search",
-            Self::AudioSpeech => "audio_speech",
-            Self::AudioTranscription => "audio_transcription",
-        }
-    }
-
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "inference" => Some(Self::Inference),
-            "image_generation" => Some(Self::ImageGeneration),
-            "web_search" => Some(Self::WebSearch),
-            "audio_speech" => Some(Self::AudioSpeech),
-            "audio_transcription" => Some(Self::AudioTranscription),
-            _ => None,
-        }
-    }
-
-    pub const fn is_audio(self) -> bool {
-        matches!(self, Self::AudioSpeech | Self::AudioTranscription)
-    }
-
-    pub const fn supports_worker_engine_phase1(self) -> bool {
-        self.is_audio()
-    }
-}
+pub use stravia_observation::types::RoutePurpose;
 
 #[derive(Debug, Clone)]
 pub struct RouteConfig {

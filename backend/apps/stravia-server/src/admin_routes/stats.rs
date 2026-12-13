@@ -1,4 +1,5 @@
 use super::*;
+use stravia_admin::GatewayAdminExt;
 
 fn resolve_project_filter_param<'a>(
     project_id: Option<&'a str>,

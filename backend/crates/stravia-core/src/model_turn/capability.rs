@@ -16,8 +16,8 @@ use crate::router::{AttemptFailureDisposition, RouteSelector, selected_target_ke
 
 use super::provider::{AttemptCostContext, AttemptObservation};
 
-pub(crate) struct VendorRouteExecution {
-    pub(crate) output: OperationOutput,
+pub struct VendorRouteExecution {
+    pub output: OperationOutput,
     pub(crate) publication: VendorPublicationFence,
     pub(crate) provider_id: String,
     pub(crate) upstream_model: String,
@@ -249,7 +249,7 @@ impl Gateway {
     /// Executes one independent full-search or image operation through the
     /// same Route policy as model turns. Only a typed upstream failure after a
     /// real `UpstreamStarted` event is eligible for retry or failover.
-    pub(crate) async fn execute_vendor_route(
+    pub async fn execute_vendor_route(
         &self,
         principal: &Principal,
         route: &RouteConfig,
@@ -766,8 +766,9 @@ impl Gateway {
             }
             Err(failure) => return Err(failure),
         }
-        self.admin()
+        self.admin_runtime()
             .recover_provider_auth_with_lease(
+                self,
                 prepared.provider_id(),
                 prepared,
                 context.cancellation.clone(),

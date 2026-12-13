@@ -1,12 +1,11 @@
 use super::*;
+use crate::GatewayAdminExt;
 
 #[tokio::test]
 async fn grok_allowance_maps_plan_usage_and_spend_limit_to_supported_kinds() -> anyhow::Result<()> {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use crate::admin::provider_allowance::{
-        ProviderAllowanceBillingKind, ProviderAllowanceBillingPeriod,
-    };
+    use crate::provider_allowance::{ProviderAllowanceBillingKind, ProviderAllowanceBillingPeriod};
 
     fn encode_varint(out: &mut Vec<u8>, mut value: u64) {
         loop {

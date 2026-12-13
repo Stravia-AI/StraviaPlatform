@@ -127,7 +127,7 @@ impl PublicReadFetcher for DefaultPublicReadFetcher {
 }
 
 #[derive(Clone)]
-pub(crate) struct ReadTool {
+pub struct ReadTool {
     gateway: crate::Gateway,
     search: Arc<dyn SearchReadHandler>,
     public_fetcher: Arc<dyn PublicReadFetcher>,
@@ -135,7 +135,7 @@ pub(crate) struct ReadTool {
 }
 
 impl ReadTool {
-    pub(crate) fn new(gateway: &crate::Gateway) -> Self {
+    pub fn new(gateway: &crate::Gateway) -> Self {
         Self {
             gateway: gateway.clone(),
             search: Arc::new(DefaultSearchReadHandler {
@@ -558,8 +558,11 @@ impl ReadTool {
                     } else {
                         None
                     };
+                    let retention = self.gateway.retention();
                     crate::history_recall::read(
-                        &self.gateway,
+                        &self.gateway.observation,
+                        &*self.gateway.redaction.mappings,
+                        retention,
                         &context.principal,
                         &project_id,
                         history,

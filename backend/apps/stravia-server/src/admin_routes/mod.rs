@@ -12,11 +12,11 @@ use crate::extensions::CeCapabilityProvider;
 use crate::extensions::{CapabilitiesResponse, CapabilityProvider};
 use crate::http_auth::{AdminHttpState, auth_router, require_admin};
 use serde::Deserialize;
-use stravia_core::Gateway;
-use stravia_core::admin::{
+use stravia_admin::{
     BindRouteInput, CopyProviderOptions, ProviderConnectionCheckInput,
     TargetGroupThinkingRegenerateInput, TargetGroupThinkingResetInput, UnbindRouteInput,
 };
+use stravia_core::Gateway;
 use stravia_core::auth::{
     AuthCompletionInput, AuthSessionCandidate, AuthSessionStatusData, OAuthCallbackMode,
 };

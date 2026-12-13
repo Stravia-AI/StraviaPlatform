@@ -207,6 +207,18 @@ impl std::fmt::Debug for ArtifactS3Settings {
 }
 
 impl ArtifactSettings {
+    /// Parse and validate persisted `artifact_settings` JSON; returns defaults when absent.
+    pub fn parse_json(raw: Option<&str>) -> Result<Self, ArtifactError> {
+        let settings = match raw {
+            Some(value) => serde_json::from_str::<Self>(value).map_err(|error| {
+                ArtifactError::Invalid(format!("Invalid artifact settings: {error}"))
+            })?,
+            None => Self::default(),
+        };
+        settings.validate()?;
+        Ok(settings)
+    }
+
     pub fn validate_for_save(&self) -> Result<(), ArtifactError> {
         if self.client_base_url.is_empty() {
             return Err(ArtifactError::Invalid("client base URL is required".into()));

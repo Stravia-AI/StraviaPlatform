@@ -1,4 +1,5 @@
 use super::*;
+use crate::GatewayAdminExt;
 
 #[tokio::test]
 async fn deepseek_allowance_uses_real_tls_get_and_preserves_multi_currency_unknowns()
@@ -254,7 +255,7 @@ async fn paginated_discovery_exhausts_one_minute_without_replacing_inventory() -
     let confirmed = gateway.admin().sync_provider_models(&provider.id).await?;
     assert_eq!(
         confirmed.outcome,
-        crate::provider_models::ModelChangeOutcome::Success
+        stravia_core::provider_models::ModelChangeOutcome::Success
     );
     let before = gateway.admin().list_provider_models(&provider.id).await?;
     assert_eq!(before.models.len(), 1);
@@ -301,11 +302,11 @@ async fn paginated_discovery_exhausts_one_minute_without_replacing_inventory() -
         completed.context("paginated discovery must fail within its single 60-second budget")??;
     let error = result.expect_err("an unfinished final page must be an explicit discovery failure");
     let failure = error
-        .downcast_ref::<crate::provider_models::ProviderModelSyncFailure>()
+        .downcast_ref::<stravia_core::provider_models::ProviderModelSyncFailure>()
         .context("admin API must expose a persisted sync failure summary")?;
     assert_eq!(
         failure.summary.outcome,
-        crate::provider_models::ModelChangeOutcome::Failure
+        stravia_core::provider_models::ModelChangeOutcome::Failure
     );
     assert!(
         elapsed >= Duration::from_secs(60),
@@ -329,9 +330,9 @@ async fn paginated_discovery_exhausts_one_minute_without_replacing_inventory() -
 #[tokio::test]
 async fn model_sync_recovers_missing_model_when_route_keeps_stale_overridden_effort_and_unknown_status()
 -> anyhow::Result<()> {
-    use crate::db::models::{CreateRoute, CreateTarget, RoutePurpose};
-    use crate::provider_models::ProviderModelPresence;
-    use crate::thinking::{
+    use stravia_core::db::models::{CreateRoute, CreateTarget, RoutePurpose};
+    use stravia_core::provider_models::ProviderModelPresence;
+    use stravia_core::thinking::{
         ThinkingLevelMapping, ThinkingMappingSource, mapping_control,
         resolve_runtime_thinking_level,
     };

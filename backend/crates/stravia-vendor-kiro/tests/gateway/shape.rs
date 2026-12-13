@@ -41,7 +41,7 @@ async fn kiro_real_wasm_inference_matches_http_wire() -> anyhow::Result<()> {
     let provider = gateway
         .storage
         .providers()
-        .create(crate::db::models::CreateProviderRecord {
+        .create(stravia_core::db::models::CreateProviderRecord {
             name: "local Kiro".into(),
             vendor: Some("kiro".into()),
             protocol: "kiro-generate-assistant-response-oauth".into(),
@@ -63,7 +63,7 @@ async fn kiro_real_wasm_inference_matches_http_wire() -> anyhow::Result<()> {
         .oauth_credentials()
         .upsert(
             &provider.id,
-            crate::db::models::UpsertOAuthCredential {
+            stravia_core::db::models::UpsertOAuthCredential {
                 driver_key: "kiro".into(),
                 scheme: "Bearer".into(),
                 access_token: "synthetic-kiro-access".into(),
@@ -75,7 +75,7 @@ async fn kiro_real_wasm_inference_matches_http_wire() -> anyhow::Result<()> {
         .await?;
     let key = route_key(&gateway, &provider.id, "qwen3-coder-next", "kiro-wire").await?;
     let response = with_real_time_limit(
-        crate::proxy::server::create_router(gateway).oneshot(
+        stravia_core::proxy::server::create_router(gateway).oneshot(
             Request::post("/v1/responses")
                 .header("authorization", format!("Bearer {key}"))
                 .header("content-type", "application/json")
@@ -117,7 +117,7 @@ async fn kiro_real_wasm_inference_matches_http_wire() -> anyhow::Result<()> {
     );
 
     let captured = with_real_time_limit(capture).await??;
-    crate::plugin::network::shape::tests::assert_wire_server_name(
+    stravia_core::plugin::network::shape::tests::assert_wire_server_name(
         &captured.hello,
         "runtime.us-east-1.kiro.dev",
     );

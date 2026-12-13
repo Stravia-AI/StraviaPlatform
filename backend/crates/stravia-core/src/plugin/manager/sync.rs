@@ -48,18 +48,14 @@ impl VendorPlugins {
     /// and are retried after 30 seconds or an explicit source refresh. Storage or
     /// concurrent identity changes are returned without publishing stale code.
     /// Existing execution leases are never replaced, cancelled or replayed.
-    pub(crate) async fn synchronize(&self, gw: &Gateway) -> anyhow::Result<()> {
+    pub async fn synchronize(&self, gw: &Gateway) -> anyhow::Result<()> {
         self.synchronize_inner(Some(gw), None, false).boxed().await
     }
 
     /// Synchronizes only the package resolving this provider/profile before a new
     /// admission. Other vendors' recovery I/O cannot delay this call. Must run
     /// before taking an execution/publication lease and without `updates` held.
-    pub(crate) async fn synchronize_vendor(
-        &self,
-        gw: &Gateway,
-        vendor_id: &str,
-    ) -> anyhow::Result<()> {
+    pub async fn synchronize_vendor(&self, gw: &Gateway, vendor_id: &str) -> anyhow::Result<()> {
         self.synchronize_inner(Some(gw), Some(vendor_id), false)
             .boxed()
             .await

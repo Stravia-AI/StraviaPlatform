@@ -49,7 +49,7 @@ impl DestinationRpmLimit {
 }
 
 impl RpmConfig {
-    pub(crate) fn from_setting(value: Option<&str>) -> anyhow::Result<Self> {
+    pub fn from_setting(value: Option<&str>) -> anyhow::Result<Self> {
         let config: Self = value
             .map(serde_json::from_str)
             .transpose()?

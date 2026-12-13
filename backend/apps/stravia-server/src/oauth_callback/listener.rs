@@ -1,4 +1,5 @@
 use super::*;
+use stravia_admin::GatewayAdminExt;
 
 pub(super) enum CallbackBinding {
     Listening { listener: TcpListener, port: u16 },

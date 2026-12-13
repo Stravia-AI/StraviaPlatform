@@ -3,7 +3,7 @@ use super::*;
 #[cfg(test)]
 mod tests;
 
-pub(super) async fn configure_gateway_extensions(
+pub async fn configure_gateway_extensions(
     gateway: &mut Gateway,
     mut hooks: Vec<Arc<dyn Hook>>,
     mut tools: Vec<Arc<dyn PlatformTool>>,

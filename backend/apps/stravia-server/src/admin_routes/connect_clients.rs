@@ -1,4 +1,5 @@
 use axum::{Json, extract::State, http::StatusCode, response::IntoResponse};
+use stravia_admin::GatewayAdminExt;
 use stravia_core::Gateway;
 use stravia_core::connect_client_apply::{ConnectClientApplyInput, preview_connect_client_apply};
 

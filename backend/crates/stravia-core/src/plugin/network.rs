@@ -29,6 +29,9 @@ use super::lifecycle::VendorOperation;
 use super::permissions::NetworkPolicy;
 use crate::outbound_proxy::ResolvedOutboundProxy;
 
+#[cfg(any(test, feature = "test-support"))]
+pub mod shape;
+#[cfg(not(any(test, feature = "test-support")))]
 pub(crate) mod shape;
 use shape::ShapeRegistry;
 pub(crate) mod cookies;

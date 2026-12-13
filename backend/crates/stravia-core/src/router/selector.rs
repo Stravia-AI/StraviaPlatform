@@ -727,7 +727,7 @@ impl RoutePolicyState {
     /// Drop every cached price: a local admin write committed or a config
     /// epoch change was observed. Bumping the generation keeps loads that started
     /// before this call from reinserting stale entries.
-    pub(crate) fn clear_pricing(&self) {
+    pub fn clear_pricing(&self) {
         let mut inner = self.inner.lock();
         inner.pricing_generation = inner.pricing_generation.wrapping_add(1);
     }
@@ -1617,7 +1617,7 @@ pub(crate) fn retry_after_exceeds_first_token(target: &SelectedTarget, delay: Du
 }
 
 /// 缓存可保留已到期的证据；资格在到期毫秒即恢复，不等待缓存失效或半开探测。
-pub(crate) fn model_allowance_is_suspended(
+pub fn model_allowance_is_suspended(
     suspensions: &HashMap<String, HashMap<String, i64>>,
     provider_id: &str,
     model_id: &str,
@@ -1666,7 +1666,7 @@ pub fn conversation_identity(request: &AiRequest) -> Option<ConversationIdentity
         })
 }
 
-pub(crate) fn target_key(provider_id: &str, model: &str) -> String {
+pub fn target_key(provider_id: &str, model: &str) -> String {
     format!("{provider_id}:{model}")
 }
 

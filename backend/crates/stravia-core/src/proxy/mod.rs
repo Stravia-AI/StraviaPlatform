@@ -4,7 +4,7 @@ pub(crate) mod dispatcher;
 pub mod handler;
 pub mod ingress;
 pub mod planner;
-pub(crate) mod security;
+pub mod security;
 pub mod server;
 pub mod stream;
 

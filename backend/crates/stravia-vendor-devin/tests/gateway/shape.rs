@@ -1,4 +1,5 @@
 use super::*;
+use crate::GatewayAdminExt;
 
 const ASSIGN_PATH: &str = "/exa.api_server_pb.ApiServerService/AssignModel";
 const CHAT_PATH: &str = "/exa.api_server_pb.ApiServerService/GetChatMessage";
@@ -400,7 +401,7 @@ async fn devin_real_wasm_inference_matches_interactive_tls_and_http() -> anyhow:
     // and `connect-content-encoding: gzip` header order.
     let prompt = format!("reply wire accepted\n{}", "padding ".repeat(1100));
     let response = with_real_time_limit(
-        crate::proxy::server::create_router(gateway).oneshot(
+        stravia_core::proxy::server::create_router(gateway).oneshot(
             Request::post("/v1/responses")
                 .header("authorization", format!("Bearer {key}"))
                 .header("content-type", "application/json")
@@ -435,7 +436,7 @@ async fn devin_real_wasm_inference_matches_interactive_tls_and_http() -> anyhow:
     let fixture = include_str!("../fixtures/devin-interactive.json");
     let repeat = include_str!("../fixtures/devin-interactive.repeat.json");
     for sample in [fixture, repeat] {
-        crate::plugin::network::shape::tests::assert_wire_matches_fixture(
+        stravia_core::plugin::network::shape::tests::assert_wire_matches_fixture(
             "devin",
             &captured.hello,
             sample,

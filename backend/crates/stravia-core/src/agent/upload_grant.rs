@@ -1,5 +1,4 @@
-use std::borrow::Cow;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, encode};
@@ -7,7 +6,6 @@ use serde::{Deserialize, Serialize};
 use stravia_runtime_contract::Principal;
 use stravia_runtime_contract::artifact::ArtifactError;
 
-pub(crate) const UPLOAD_PLACEHOLDER: &str = "<stravia-upload-key>";
 const UPLOAD_KEY_PREFIX: &str = "stravia_upload_";
 const SIGNING_KEY_SETTING: &str = "artifact_upload_signing_key";
 const GRANT_LIFETIME_MILLIS: i64 = 15 * 60 * 1000;
@@ -129,52 +127,9 @@ impl UploadGrantIssuer {
     }
 }
 
-pub(crate) fn scrub_upload_grants(input: &str) -> Cow<'_, str> {
-    static PATTERN: OnceLock<regex::Regex> = OnceLock::new();
-    if !input.contains(UPLOAD_KEY_PREFIX) {
-        return Cow::Borrowed(input);
-    }
-    // 保留的凭据语法在过期、重启和关闭注入后仍受保护，不依赖有效 token 集合。
-    PATTERN
-        .get_or_init(|| {
-            regex::Regex::new(r"stravia_upload_[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
-                .expect("upload credential syntax")
-        })
-        .replace_all(input, UPLOAD_PLACEHOLDER)
-}
-
-pub(crate) fn scrub_upload_grant_value(value: &mut serde_json::Value) {
-    match value {
-        serde_json::Value::String(text) => {
-            if let Cow::Owned(clean) = scrub_upload_grants(text) {
-                *text = clean;
-            }
-        }
-        serde_json::Value::Array(values) => {
-            for value in values {
-                scrub_upload_grant_value(value);
-            }
-        }
-        serde_json::Value::Object(values) => {
-            for value in values.values_mut() {
-                scrub_upload_grant_value(value);
-            }
-            let renamed: Vec<_> = values
-                .keys()
-                .filter_map(|key| match scrub_upload_grants(key) {
-                    Cow::Owned(clean) => Some((key.clone(), clean)),
-                    Cow::Borrowed(_) => None,
-                })
-                .collect();
-            for (key, clean) in renamed {
-                if let Some(value) = values.remove(&key) {
-                    values.insert(clean, value);
-                }
-            }
-        }
-        _ => {}
-    }
-}
+#[cfg(test)]
+pub(crate) use stravia_observation::seam::UPLOAD_PLACEHOLDER;
+pub(crate) use stravia_observation::seam::{scrub_upload_grant_value, scrub_upload_grants};
 
 pub(crate) async fn upload_prompt_enabled(gateway: &crate::Gateway) -> Result<bool, ArtifactError> {
     Ok(gateway

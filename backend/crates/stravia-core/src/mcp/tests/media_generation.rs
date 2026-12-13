@@ -1870,8 +1870,8 @@ async fn generation_reports_usage_and_preserves_raw_media_in_debug_exports() {
     let forest = admin.observation_forest(Default::default()).await.unwrap();
     let id = &forest.roots[0].interactions[0].id;
     let ticket = admin
-        .issue_observation_bundle_ticket(crate::admin::BundleRequest {
-            kind: crate::admin::BundleResourceKind::Interaction,
+        .issue_observation_bundle_ticket(crate::interaction_observation::BundleRequest {
+            kind: crate::interaction_observation::BundleResourceKind::Interaction,
             resource_id: id.clone(),
             through_sequence: None,
         })

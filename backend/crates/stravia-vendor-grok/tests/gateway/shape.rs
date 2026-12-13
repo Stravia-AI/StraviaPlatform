@@ -220,7 +220,7 @@ async fn grok_real_wasm_inference_matches_interactive_tls_and_http2() -> anyhow:
     let provider = gateway
         .storage
         .providers()
-        .create(crate::db::models::CreateProviderRecord {
+        .create(stravia_core::db::models::CreateProviderRecord {
             name: "Grok wire fixture".into(),
             vendor: Some("xai-grok".into()),
             protocol: "cursor-run-inference-v1".into(),
@@ -241,7 +241,7 @@ async fn grok_real_wasm_inference_matches_interactive_tls_and_http2() -> anyhow:
         .oauth_credentials()
         .upsert(
             &provider.id,
-            crate::db::models::UpsertOAuthCredential {
+            stravia_core::db::models::UpsertOAuthCredential {
                 driver_key: "xai-grok".into(),
                 scheme: "Bearer".into(),
                 access_token: "local-fixture".into(),
@@ -254,7 +254,7 @@ async fn grok_real_wasm_inference_matches_interactive_tls_and_http2() -> anyhow:
     let key = route_key(&gateway, &provider.id, "grok-4.6", "grok-wire").await?;
     let before = chrono::Utc::now().date_naive();
     let response = with_real_time_limit(
-        crate::proxy::server::create_router(gateway).oneshot(
+        stravia_core::proxy::server::create_router(gateway).oneshot(
             Request::post("/v1/responses")
                 .header("authorization", format!("Bearer {key}"))
                 .header("content-type", "application/json")
@@ -286,7 +286,7 @@ async fn grok_real_wasm_inference_matches_interactive_tls_and_http2() -> anyhow:
     assert!(String::from_utf8_lossy(&response_body).contains("wire accepted"));
     let captured = with_real_time_limit(capture).await??;
     let fixture = include_str!("../fixtures/grok-interactive.json");
-    crate::plugin::network::shape::tests::assert_wire_matches_fixture(
+    stravia_core::plugin::network::shape::tests::assert_wire_matches_fixture(
         "grok",
         &captured.hello,
         fixture,

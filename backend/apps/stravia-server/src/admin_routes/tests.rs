@@ -1,11 +1,12 @@
 use std::path::Path;
 use std::sync::Arc;
+use stravia_admin::GatewayAdminExt;
 
 use super::*;
 use crate::AdminMode;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
-use stravia_core::admin::identity::AdminAuth;
+use stravia_admin::identity::AdminAuth;
 use stravia_core::config::GatewayConfig;
 use stravia_core::storage::MemoryStorage;
 use tower::ServiceExt;
@@ -3988,7 +3989,7 @@ async fn worker_stats_and_observation_worker_filter_http_endpoints() -> anyhow::
 #[tokio::test]
 async fn polymorphic_models_http_api_bind_unbind_target_statuses_and_409_blockers()
 -> anyhow::Result<()> {
-    use stravia_core::worker::{ControlFrame, WorkerControlStream};
+    use stravia_worker::{ControlFrame, WorkerControlStream};
     use stravia_worker_contract::{
         HardwareSnapshot, Hello, ModelCapabilityMetadata, ModelInstallState, ModelPurposeKind,
         NodeSnapshot, PlatformToWorkerMessage, ProtocolVersion, RuntimeId, RuntimeSnapshot,
@@ -4050,7 +4051,7 @@ async fn polymorphic_models_http_api_bind_unbind_target_statuses_and_409_blocker
     // Create worker + model + connect live mock worker reporting queued_tasks = 3
     let created_worker = gateway
         .admin()
-        .create_worker(stravia_core::admin::workers::CreateWorkerRequest {
+        .create_worker(stravia_admin::workers::CreateWorkerRequest {
             name: "http-audio-worker".into(),
             notes: None,
             tags: None,
@@ -4071,7 +4072,7 @@ async fn polymorphic_models_http_api_bind_unbind_target_statuses_and_409_blocker
         .workers()
         .sync_worker_models(
             &worker_id,
-            &[stravia_core::worker::ReportedWorkerModel {
+            &[stravia_worker::ReportedWorkerModel {
                 engine_id: "audiocpp".into(),
                 model_id: "kokoro".into(),
                 install_state: ModelInstallState::Ready,

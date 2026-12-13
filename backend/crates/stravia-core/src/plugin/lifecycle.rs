@@ -40,7 +40,7 @@ impl Default for ActivityState {
     }
 }
 
-pub(crate) struct VendorOperation {
+pub struct VendorOperation {
     activity: Arc<VendorActivity>,
     id: u64,
     epoch: u64,
@@ -50,7 +50,7 @@ pub(crate) struct VendorOperation {
 
 /// 已完成操作的结果仍受代际约束，但不再占用等待取消的活跃任务。
 #[derive(Clone)]
-pub(crate) struct VendorPublicationFence {
+pub struct VendorPublicationFence {
     activity: Arc<VendorActivity>,
     epoch: u64,
     publications: CancellationToken,
@@ -172,7 +172,7 @@ impl VendorOperationTracker {
 }
 
 impl VendorOperation {
-    pub(crate) fn publication_fence(
+    pub fn publication_fence(
         &self,
         caller: CancellationToken,
         deadline: Deadline,
@@ -190,7 +190,7 @@ impl VendorOperation {
         &self.cancellation
     }
 
-    pub(crate) fn ensure_current(&self) -> anyhow::Result<()> {
+    pub fn ensure_current(&self) -> anyhow::Result<()> {
         if self.cancellation.is_cancelled() || self.activity.state.lock().epoch != self.epoch {
             return Err(RuntimeError::Cancelled.into());
         }
@@ -211,7 +211,7 @@ impl VendorOperation {
     }
 
     /// 写回许可：准入与围栏一次取得，调用方不再组合 begin/write_fence/drop。
-    pub(crate) async fn write_permit(self: &Arc<Self>) -> anyhow::Result<WritePermit> {
+    pub async fn write_permit(self: &Arc<Self>) -> anyhow::Result<WritePermit> {
         Ok(WritePermit {
             _guard: self.write_fence().await?,
             operation: Arc::clone(self),
@@ -221,7 +221,7 @@ impl VendorOperation {
 
 /// Vendor 配置与状态写回持有的复合许可：operation 准入与 writes 围栏一次取得。
 /// 字段顺序即释放顺序：先放围栏，再放 operation。
-pub(crate) struct WritePermit {
+pub struct WritePermit {
     _guard: OwnedRwLockReadGuard<()>,
     operation: Arc<VendorOperation>,
 }
@@ -229,7 +229,7 @@ pub(crate) struct WritePermit {
 impl WritePermit {
     /// 围栏持有期间插件更新可能已起步（epoch 递增先于 drain 等待）；
     /// 多步写回在提交前复检。
-    pub(crate) fn ensure_current(&self) -> anyhow::Result<()> {
+    pub fn ensure_current(&self) -> anyhow::Result<()> {
         self.operation.ensure_current()
     }
 }
@@ -243,7 +243,7 @@ impl VendorPublicationFence {
         Arc::as_ptr(&self.activity) as usize
     }
 
-    pub(crate) fn ensure_current(&self) -> anyhow::Result<()> {
+    pub fn ensure_current(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             !self.publications.is_cancelled()
                 && !self.caller.is_cancelled()
@@ -254,7 +254,7 @@ impl VendorPublicationFence {
         Ok(())
     }
 
-    pub(crate) fn ensure_generation_current(&self) -> anyhow::Result<()> {
+    pub fn ensure_generation_current(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             !self.publications.is_cancelled() && self.activity.state.lock().epoch == self.epoch,
             "vendor generation can no longer publish"
@@ -262,7 +262,7 @@ impl VendorPublicationFence {
         Ok(())
     }
 
-    pub(crate) async fn cancelled(&self) {
+    pub async fn cancelled(&self) {
         tokio::select! {
             () = self.publications.cancelled() => {}
             () = self.caller.cancelled() => {}
@@ -270,7 +270,7 @@ impl VendorPublicationFence {
         }
     }
 
-    pub(crate) async fn write_fence(&self) -> anyhow::Result<OwnedRwLockReadGuard<()>> {
+    pub async fn write_fence(&self) -> anyhow::Result<OwnedRwLockReadGuard<()>> {
         let guard = tokio::select! {
             biased;
             () = self.cancelled() => {
@@ -284,7 +284,7 @@ impl VendorPublicationFence {
 
     /// 失败通知不能被导致失败的取消或 deadline 吞掉，但旧代际仍不得继续发布。
     /// 此许可只用于终态错误，不得用于模型内容或持久化写回。
-    pub(crate) async fn terminal_write_fence(&self) -> anyhow::Result<OwnedRwLockReadGuard<()>> {
+    pub async fn terminal_write_fence(&self) -> anyhow::Result<OwnedRwLockReadGuard<()>> {
         let guard = tokio::select! {
             biased;
             () = self.publications.cancelled() => {

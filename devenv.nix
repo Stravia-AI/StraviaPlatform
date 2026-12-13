@@ -201,6 +201,7 @@ in
 
     packages = with pkgs; [
       go-task
+      cargo-nextest
       uv
       python3
       git

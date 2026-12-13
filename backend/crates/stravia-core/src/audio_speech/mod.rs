@@ -44,7 +44,7 @@ use crate::router::selector::{
     AttemptFailureDisposition, RouteAttemptPolicy, SelectedTarget, selected_target_key,
 };
 use crate::rpm::RootRequest;
-use crate::worker::{
+use stravia_worker::{
     IssueUploadGrantRequest, OpenStreamRequest, OpenedCoreStream, WorkerConnectionRegistry,
     WorkerStreamFrame, WorkerStreamOpenError,
 };
@@ -2255,7 +2255,7 @@ struct StartedStreamingAttempt {
     eof_audio_duration_ms: Option<u64>,
     stream_already_eof: bool,
     opened_stream: OpenedCoreStream,
-    task_handle: crate::worker::WorkerTaskHandle,
+    task_handle: stravia_worker::WorkerTaskHandle,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2270,7 +2270,7 @@ async fn drive_committed_tts_stream(
     mut eof_audio_duration_ms: Option<u64>,
     stream_already_eof: bool,
     mut opened_stream: OpenedCoreStream,
-    mut task_handle: crate::worker::WorkerTaskHandle,
+    mut task_handle: stravia_worker::WorkerTaskHandle,
     cancellation: CancellationToken,
     mut policy: RouteAttemptPolicy,
     selected: SelectedTarget,

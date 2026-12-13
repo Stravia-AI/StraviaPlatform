@@ -1012,6 +1012,7 @@ async fn legacy_boundary_continuation(
         },
         storage,
         local_vendor_network(dummy.address, &dummy.certificate_der)?,
+        None,
     )
     .await?;
     if expose_tool {

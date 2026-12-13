@@ -86,6 +86,16 @@ impl SqliteStorage {
     }
 }
 
+impl stravia_worker::WorkerStorage for SqliteStorage {
+    fn settings(&self) -> &dyn SettingsStore {
+        self.settings_store.as_ref()
+    }
+
+    fn workers(&self) -> &dyn crate::storage::traits::WorkerStore {
+        self
+    }
+}
+
 impl Storage for SqliteStorage {
     fn prompt_admissions(&self) -> Arc<dyn crate::storage::traits::PromptAdmissionStore> {
         Arc::new(self.clone())
@@ -104,14 +114,6 @@ impl Storage for SqliteStorage {
 
     fn routes(&self) -> &dyn RouteStore {
         self.model_store.as_ref()
-    }
-
-    fn settings(&self) -> &dyn SettingsStore {
-        self.settings_store.as_ref()
-    }
-
-    fn workers(&self) -> &dyn crate::storage::traits::WorkerStore {
-        self
     }
 
     fn audio_transcript_derivatives(

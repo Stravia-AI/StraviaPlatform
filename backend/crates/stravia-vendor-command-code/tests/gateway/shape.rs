@@ -126,7 +126,7 @@ async fn command_code_real_wasm_inference_matches_interactive_tls_and_http() -> 
     let model = "deepseek/deepseek-v4-flash";
     let key = route_key(&gateway, &provider.id, model, "command-wire").await?;
     let response = with_real_time_limit(
-        crate::proxy::server::create_router(gateway).oneshot(
+        stravia_core::proxy::server::create_router(gateway).oneshot(
             Request::post("/v1/responses")
                 .header("authorization", format!("Bearer {key}"))
                 .header("content-type", "application/json")
@@ -180,7 +180,7 @@ async fn command_code_real_wasm_inference_matches_interactive_tls_and_http() -> 
     let fixture = include_str!("../fixtures/command-code-interactive.json");
     let repeat = include_str!("../fixtures/command-code-interactive.repeat.json");
     for fixture in [fixture, repeat] {
-        crate::plugin::network::shape::tests::assert_wire_matches_fixture(
+        stravia_core::plugin::network::shape::tests::assert_wire_matches_fixture(
             "command-code",
             &captured.hello,
             fixture,

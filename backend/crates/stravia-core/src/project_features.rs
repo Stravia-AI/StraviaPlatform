@@ -566,7 +566,7 @@ impl EffectiveProjectConfigResolver {
         project_id: &str,
     ) -> anyhow::Result<EffectiveProjectConfigView> {
         let resolved = self.resolve_all(project_id).await?;
-        let media_admin = self.gateway.admin().media_admin();
+        let media_admin = self.gateway.media_admin();
 
         let image_effective_view = media_admin
             .kind_view_for(

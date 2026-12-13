@@ -12,7 +12,7 @@ workspace = true
 [features]
 bundled-vendors = []
 no-bundled-vendors = []
-test-support = ["sqlx/sqlite-deserialize"]
+test-support = ["sqlx/sqlite-deserialize", "stravia-observation/test-support"]
 
 [dependencies]
 stravia-runtime-contract = { workspace = true }
@@ -25,8 +25,10 @@ stravia-credential-protection = { workspace = true }
 stravia-web-access = { workspace = true }
 stravia-web-access-contract = { workspace = true }
 stravia-worker-contract = { workspace = true }
+stravia-worker = { workspace = true }
+stravia-observation = { workspace = true }
 tokio = { workspace = true, features = ["fs", "io-util", "net", "rt", "sync", "time"] }
-axum = { workspace = true, features = ["json", "query"] }
+axum = { workspace = true, features = ["json", "original-uri", "query"] }
 rmcp = { workspace = true, features = ["client", "server", "transport-streamable-http-client-reqwest", "transport-streamable-http-server"] }
 reqwest = { workspace = true, features = ["charset", "form", "http2", "json", "rustls", "stream"] }
 rama-core = { workspace = true }
@@ -98,6 +100,20 @@ parking_lot = { workspace = true }
 tinyufo = { workspace = true }
 redis = { workspace = true }
 image = { workspace = true }
+# 对齐 server/desktop/test 共享第三方特性，避免在 build、test -p stravia-core、nextest、clippy 间切换时重编外部依赖。
+bitflags = { workspace = true, features = ["serde"] }
+hashbrown = { workspace = true }
+ahash = { workspace = true }
+tokio-util = { workspace = true }
+blake2 = { workspace = true }
+md-5 = { workspace = true }
+num-bigint = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { workspace = true, features = ["pipe", "process"] }
+toml_datetime = { workspace = true }
+toml_parser = { workspace = true }
+winnow = { workspace = true }
 
 [build-dependencies]
 anyhow = { workspace = true }
@@ -123,6 +139,7 @@ stable_deref_trait = { workspace = true }
 
 [dev-dependencies]
 stravia-core = { path = ".", features = ["test-support"] }
+stravia-observation = { workspace = true, features = ["test-support"] }
 crc32fast = { workspace = true }
 reqwest-websocket = { workspace = true }
 tokio-tungstenite-deflate = { workspace = true, features = ["handshake"] }

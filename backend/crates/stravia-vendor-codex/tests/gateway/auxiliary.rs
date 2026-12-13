@@ -1,4 +1,5 @@
 use super::*;
+use crate::GatewayAdminExt;
 
 #[tokio::test]
 async fn codex_unsaved_connection_authorizes_and_checks_credentials() -> anyhow::Result<()> {
@@ -55,8 +56,8 @@ async fn codex_unsaved_connection_authorizes_and_checks_credentials() -> anyhow:
 
     let check = with_real_time_limit(gateway.admin().test_provider(
         "draft",
-        crate::admin::ProviderConnectionCheckInput {
-            configuration: Some(crate::admin::ProviderConfigurationPreviewInput {
+        crate::ProviderConnectionCheckInput {
+            configuration: Some(crate::ProviderConfigurationPreviewInput {
                 provider_id: None,
                 vendor_id: "openai-codex".into(),
                 channel: "codex".into(),
@@ -73,7 +74,7 @@ async fn codex_unsaved_connection_authorizes_and_checks_credentials() -> anyhow:
     assert!(
         matches!(
             check,
-            crate::db::models::ProviderConnectionCheckResult::Passed {
+            stravia_core::db::models::ProviderConnectionCheckResult::Passed {
                 verified: stravia_vendor_sdk::ConnectionCheckVerification::Credentials,
                 ..
             }
@@ -129,7 +130,7 @@ async fn provider_device_identity_is_stable_and_isolated() -> anyhow::Result<()>
     let vendor = "openai-codex";
     let (_directory, gateway) = gateway_for(&server, &[vendor]).await?;
     let first_provider = synthetic_oauth_provider(&gateway, vendor, false).await?;
-    let context = crate::plugin::VendorCallContext::new(
+    let context = stravia_core::plugin::VendorCallContext::new(
         CancellationToken::new(),
         Deadline::from_now(Duration::from_secs(30)),
     );
@@ -140,7 +141,7 @@ async fn provider_device_identity_is_stable_and_isolated() -> anyhow::Result<()>
         .admin()
         .update_provider(
             &first_provider.id,
-            crate::db::models::UpdateProvider {
+            stravia_core::db::models::UpdateProvider {
                 name: Some("Renamed Codex Provider".into()),
                 ..Default::default()
             },
@@ -178,8 +179,8 @@ async fn codex_edited_draft_checks_saved_credentials_without_updating_provider()
     let provider = synthetic_oauth_provider(&gateway, "openai-codex", false).await?;
     let check = with_real_time_limit(gateway.admin().test_provider(
         &provider.id,
-        crate::admin::ProviderConnectionCheckInput {
-            configuration: Some(crate::admin::ProviderConfigurationPreviewInput {
+        crate::ProviderConnectionCheckInput {
+            configuration: Some(crate::ProviderConfigurationPreviewInput {
                 provider_id: Some(provider.id.clone()),
                 vendor_id: "openai-codex".into(),
                 channel: "codex".into(),
@@ -196,7 +197,7 @@ async fn codex_edited_draft_checks_saved_credentials_without_updating_provider()
     assert!(
         matches!(
             check,
-            crate::db::models::ProviderConnectionCheckResult::Passed {
+            stravia_core::db::models::ProviderConnectionCheckResult::Passed {
                 verified: stravia_vendor_sdk::ConnectionCheckVerification::Credentials,
                 ..
             }
@@ -409,7 +410,7 @@ async fn codex_expired_allowance_refreshes_then_non_401_failure_returns_error_sn
     assert_eq!(snapshot.status, ProviderAllowanceStatus::Error);
     assert_eq!(
         snapshot.error.as_ref().map(|error| error.category),
-        Some(crate::admin::provider_allowance::ProviderAllowanceErrorCategory::Authentication)
+        Some(crate::provider_allowance::ProviderAllowanceErrorCategory::Authentication)
     );
     assert!(
         !gateway
@@ -427,7 +428,7 @@ async fn codex_expired_allowance_refreshes_then_non_401_failure_returns_error_sn
     assert_eq!(cached.status, ProviderAllowanceStatus::Error);
     assert_eq!(
         cached.error.as_ref().map(|error| error.category),
-        Some(crate::admin::provider_allowance::ProviderAllowanceErrorCategory::Authentication)
+        Some(crate::provider_allowance::ProviderAllowanceErrorCategory::Authentication)
     );
     let observed = with_real_time_limit(server.task).await???;
     assert_eq!(observed.len(), 2);
@@ -502,9 +503,7 @@ async fn codex_oauth_refresh_preserves_cached_allowance_and_reconnect_clears_inv
             .admin()
             .lookup_provider_allowance(&provider.id)
             .await?,
-        crate::admin::provider_allowance::ProviderAllowanceLookup::Snapshot(Box::new(
-            initial.clone()
-        ))
+        crate::provider_allowance::ProviderAllowanceLookup::Snapshot(Box::new(initial.clone()))
     );
 
     // 当凭据曾被标为失效并缓存了 invalid_credential_snapshot 后，
@@ -520,7 +519,7 @@ async fn codex_oauth_refresh_preserves_cached_allowance_and_reconnect_clears_inv
         .providers()
         .mark_credential_invalid(
             &provider.id,
-            crate::db::models::ProviderCredentialVersion {
+            stravia_core::db::models::ProviderCredentialVersion {
                 provider_revision: provider.revision,
                 oauth_status_version: Some(refreshed_oauth.status_version),
             },
@@ -538,7 +537,7 @@ async fn codex_oauth_refresh_preserves_cached_allowance_and_reconnect_clears_inv
             .as_ref()
             .and_then(|snapshot| snapshot.error.as_ref())
             .map(|error| error.category),
-        Some(crate::admin::provider_allowance::ProviderAllowanceErrorCategory::Authentication)
+        Some(crate::provider_allowance::ProviderAllowanceErrorCategory::Authentication)
     );
 
     with_real_time_limit(gateway.admin().reconnect_provider_oauth(&provider.id)).await??;
@@ -580,7 +579,7 @@ async fn list_provider_allowance_targets_synthesizes_snapshot_for_uncached_accou
     let recorded = gateway
         .record_provider_account_hold(
             &provider.id,
-            crate::db::models::ProviderAccountHoldEvidence {
+            stravia_core::db::models::ProviderAccountHoldEvidence {
                 provider_revision: provider.revision,
                 oauth_connection_id: Some(oauth.connection_id),
                 started_at_micros: chrono::Utc::now().timestamp_micros(),
@@ -622,9 +621,7 @@ async fn list_provider_allowance_targets_synthesizes_snapshot_for_uncached_accou
             .admin()
             .lookup_provider_allowance(&provider.id)
             .await?,
-        crate::admin::provider_allowance::ProviderAllowanceLookup::Snapshot(Box::new(
-            snapshot.clone()
-        ))
+        crate::provider_allowance::ProviderAllowanceLookup::Snapshot(Box::new(snapshot.clone()))
     );
 
     let observed = with_real_time_limit(server.task).await???;
@@ -711,78 +708,88 @@ async fn codex_reconnect_recovers_after_transient_refresh_failure() -> anyhow::R
 // Only the follower uses this transparent adapter. The notification proves that
 // its refresh task observed the peer's active storage lease before release.
 struct PeerRefreshObservedStorage {
-    inner: crate::storage::traits::DynStorage,
+    inner: stravia_core::storage::traits::DynStorage,
+    saw_refreshing: std::sync::atomic::AtomicBool,
     observed: Arc<Notify>,
 }
 
-impl crate::storage::Storage for PeerRefreshObservedStorage {
-    fn prompt_admissions(&self) -> Arc<dyn crate::storage::PromptAdmissionStore> {
-        self.inner.prompt_admissions()
-    }
-    fn vendor_plugins(&self) -> &crate::plugin::PluginStore {
-        self.inner.vendor_plugins()
-    }
-    fn providers(&self) -> &dyn crate::storage::ProviderStore {
-        self.inner.providers()
-    }
-    fn web_providers(&self) -> Option<&dyn crate::storage::traits::WebProviderStore> {
-        self.inner.web_providers()
-    }
-    fn routes(&self) -> &dyn crate::storage::RouteStore {
-        self.inner.routes()
-    }
-    fn provider_models(&self) -> &dyn crate::storage::ProviderModelStore {
-        self.inner.provider_models()
-    }
-    fn settings(&self) -> &dyn crate::storage::SettingsStore {
+impl stravia_worker::WorkerStorage for PeerRefreshObservedStorage {
+    fn settings(&self) -> &dyn stravia_core::storage::SettingsStore {
         self.inner.settings()
     }
-    fn workers(&self) -> &dyn crate::storage::WorkerStore {
+    fn workers(&self) -> &dyn stravia_core::storage::WorkerStore {
         self.inner.workers()
     }
-    fn audio_transcript_derivatives(&self) -> &dyn crate::storage::AudioTranscriptDerivativeStore {
+}
+
+impl stravia_core::storage::Storage for PeerRefreshObservedStorage {
+    fn prompt_admissions(&self) -> Arc<dyn stravia_core::storage::PromptAdmissionStore> {
+        self.inner.prompt_admissions()
+    }
+    fn vendor_plugins(&self) -> &stravia_core::plugin::PluginStore {
+        self.inner.vendor_plugins()
+    }
+    fn providers(&self) -> &dyn stravia_core::storage::ProviderStore {
+        self.inner.providers()
+    }
+    fn web_providers(&self) -> Option<&dyn stravia_core::storage::traits::WebProviderStore> {
+        self.inner.web_providers()
+    }
+    fn routes(&self) -> &dyn stravia_core::storage::RouteStore {
+        self.inner.routes()
+    }
+    fn provider_models(&self) -> &dyn stravia_core::storage::ProviderModelStore {
+        self.inner.provider_models()
+    }
+    fn audio_transcript_derivatives(
+        &self,
+    ) -> &dyn stravia_core::storage::AudioTranscriptDerivativeStore {
         self.inner.audio_transcript_derivatives()
     }
-    fn money(&self) -> &dyn crate::storage::traits::MoneyStore {
+    fn money(&self) -> &dyn stravia_core::storage::traits::MoneyStore {
         self.inner.money()
     }
-    fn api_keys(&self) -> Option<&dyn crate::storage::ApiKeyStore> {
+    fn api_keys(&self) -> Option<&dyn stravia_core::storage::ApiKeyStore> {
         self.inner.api_keys()
     }
-    fn auth(&self) -> Option<&dyn crate::storage::AuthAccessStore> {
+    fn auth(&self) -> Option<&dyn stravia_core::storage::AuthAccessStore> {
         self.inner.auth()
     }
-    fn admin_identity(&self) -> Option<&dyn crate::storage::AdminIdentityStore> {
+    fn admin_identity(&self) -> Option<&dyn stravia_core::storage::AdminIdentityStore> {
         self.inner.admin_identity()
     }
-    fn usage_stats(&self) -> &dyn crate::storage::UsageStatsStore {
+    fn usage_stats(&self) -> &dyn stravia_core::storage::UsageStatsStore {
         self.inner.usage_stats()
     }
-    fn oauth_credentials(&self) -> &dyn crate::storage::traits::OAuthCredentialStore {
+    fn oauth_credentials(&self) -> &dyn stravia_core::storage::traits::OAuthCredentialStore {
         self
     }
-    fn bootstrap(&self) -> &dyn crate::storage::StorageBootstrap {
+    fn bootstrap(&self) -> &dyn stravia_core::storage::StorageBootstrap {
         self.inner.bootstrap()
     }
 }
 
 #[async_trait::async_trait]
-impl crate::storage::traits::OAuthCredentialStore for PeerRefreshObservedStorage {
-    async fn get(&self, id: &str) -> anyhow::Result<Option<crate::db::models::OAuthCredential>> {
+impl stravia_core::storage::traits::OAuthCredentialStore for PeerRefreshObservedStorage {
+    async fn get(
+        &self,
+        id: &str,
+    ) -> anyhow::Result<Option<stravia_core::db::models::OAuthCredential>> {
         let credential = self.inner.oauth_credentials().get(id).await?;
         if credential
             .as_ref()
             .is_some_and(|credential| credential.status == "refreshing")
         {
-            self.observed.notify_one();
+            self.saw_refreshing
+                .store(true, std::sync::atomic::Ordering::SeqCst);
         }
         Ok(credential)
     }
     async fn upsert(
         &self,
         id: &str,
-        input: crate::db::models::UpsertOAuthCredential,
-    ) -> anyhow::Result<crate::db::models::OAuthCredential> {
+        input: stravia_core::db::models::UpsertOAuthCredential,
+    ) -> anyhow::Result<stravia_core::db::models::OAuthCredential> {
         self.inner.oauth_credentials().upsert(id, input).await
     }
     async fn delete(&self, id: &str) -> anyhow::Result<()> {
@@ -792,7 +799,7 @@ impl crate::storage::traits::OAuthCredentialStore for PeerRefreshObservedStorage
         &self,
         id: &str,
         version: i32,
-    ) -> anyhow::Result<Option<crate::db::models::OAuthCredential>> {
+    ) -> anyhow::Result<Option<stravia_core::db::models::OAuthCredential>> {
         self.inner
             .oauth_credentials()
             .try_begin_refresh(id, version)
@@ -808,8 +815,8 @@ impl crate::storage::traits::OAuthCredentialStore for PeerRefreshObservedStorage
         &self,
         id: &str,
         version: i32,
-        input: crate::db::models::UpsertOAuthCredential,
-    ) -> anyhow::Result<crate::db::models::OAuthCredential> {
+        input: stravia_core::db::models::UpsertOAuthCredential,
+    ) -> anyhow::Result<stravia_core::db::models::OAuthCredential> {
         self.inner
             .oauth_credentials()
             .complete_refresh(id, version, input)
@@ -824,14 +831,22 @@ impl crate::storage::traits::OAuthCredentialStore for PeerRefreshObservedStorage
     async fn list_expiring(
         &self,
         before: Duration,
-    ) -> anyhow::Result<Vec<crate::db::models::OAuthCredential>> {
+    ) -> anyhow::Result<Vec<stravia_core::db::models::OAuthCredential>> {
         self.inner.oauth_credentials().list_expiring(before).await
     }
     async fn recover_stale_refreshing(&self, timeout: Duration) -> anyhow::Result<u64> {
-        self.inner
+        let recovered = self
+            .inner
             .oauth_credentials()
             .recover_stale_refreshing(timeout)
-            .await
+            .await?;
+        if self
+            .saw_refreshing
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            self.observed.notify_one();
+        }
+        Ok(recovered)
     }
 }
 
@@ -858,31 +873,36 @@ async fn codex_cross_gateway_refresh_failure_preserves_retryable_peer_error_and_
     })
     .await?;
     // 共享持久库承载跨 Gateway 刷新租约；MemoryStorage 的历史池只允许绑定一次。
-    let pool = crate::test_support::migrated_sqlite_pool().await?;
-    let storage: crate::storage::traits::DynStorage =
-        Arc::new(crate::storage::SqliteStorage::from_pool(pool));
+    let pool = stravia_core::test_support::migrated_sqlite_pool().await?;
+    let storage: stravia_core::storage::traits::DynStorage =
+        Arc::new(stravia_core::storage::SqliteStorage::from_pool(pool));
     let (leader_directory, leader_gateway) =
         gateway_for_storage(&server, &["openai-codex"], storage.clone())
             .await
             .context("initialize leader gateway")?;
     let observed = Arc::new(Notify::new());
     // 重新导入会先使 leader 的插件代际失效，掩盖这里要验证的跨实例刷新租约。
-    let follower_gateway = Gateway::from_storage_with_vendor_network(
-        GatewayConfig {
-            data_dir: leader_directory.path().to_path_buf(),
-            ..Default::default()
-        },
-        Arc::new(PeerRefreshObservedStorage {
-            inner: storage.clone(),
-            observed: observed.clone(),
-        }),
-        local_vendor_network(server.address, &server.certificate_der)?,
-    )
-    .await
-    .context("initialize follower on the same installation")?;
+    let follower_gateway =
+        stravia_core::plugin::test_support::gateway_from_storage_with_loopback_tls(
+            GatewayConfig {
+                data_dir: leader_directory.path().to_path_buf(),
+                ..Default::default()
+            },
+            Arc::new(PeerRefreshObservedStorage {
+                inner: storage.clone(),
+                saw_refreshing: std::sync::atomic::AtomicBool::new(false),
+                observed: observed.clone(),
+            }),
+            server.address,
+            &server.certificate_der,
+            ALLOWED_TEST_HOSTS,
+            Some(Arc::new(crate::AdminRuntime::new())),
+        )
+        .await
+        .context("initialize follower on the same installation")?;
     assert!(!Arc::ptr_eq(
-        &leader_gateway.oauth_refresh,
-        &follower_gateway.oauth_refresh
+        &leader_gateway.admin().oauth_refresh(),
+        &follower_gateway.admin().oauth_refresh()
     ));
     let provider = synthetic_oauth_provider(&leader_gateway, "openai-codex", false)
         .await
@@ -1171,7 +1191,7 @@ async fn codex_refresh_token_login_creates_and_binds_provider() -> anyhow::Resul
             " rt-codex-1 ".into(),
         )
         .await?;
-    assert_eq!(ready.status, crate::auth::AuthSessionStatus::Ready);
+    assert_eq!(ready.status, stravia_core::auth::AuthSessionStatus::Ready);
 
     let provider = gateway
         .admin()

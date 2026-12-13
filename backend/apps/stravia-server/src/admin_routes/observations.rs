@@ -1,4 +1,5 @@
 use std::convert::Infallible;
+use stravia_admin::GatewayAdminExt;
 
 use axum::Json;
 use axum::body::Body;
@@ -8,12 +9,12 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
 use serde::Deserialize;
-use stravia_core::Gateway;
-use stravia_core::admin::{
+use stravia_admin::{
     BundleRequest, BundleResourceKind, ClientErrorQuery, ForestQuery, InteractionEventsQuery,
     ObservationQueryError, ObservationUpdate, PlatformErrorQuery, RejectionQuery, RootChangesQuery,
     UpstreamErrorQuery,
 };
+use stravia_core::Gateway;
 
 #[derive(Debug, Deserialize)]
 pub(super) struct ProjectQuery {

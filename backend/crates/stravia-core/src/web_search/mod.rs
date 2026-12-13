@@ -1,11 +1,11 @@
 use stravia_web_search::{ResolvedWebSearchBackend, WebSearchConfig, resolve_enabled_config};
 
 pub(crate) mod direct;
-pub(crate) mod host;
+pub mod host;
 
 /// Check an effective project binding without starting a search. Disabled, missing
 /// or incompatible routes are unavailable; route-store errors propagate.
-pub(crate) async fn has_valid_binding(
+pub async fn has_valid_binding(
     gateway: &crate::Gateway,
     config: &WebSearchConfig,
 ) -> anyhow::Result<bool> {

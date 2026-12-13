@@ -13,13 +13,6 @@ use axum::routing::{get, post};
 use futures::stream::{SplitSink, SplitStream};
 use futures::{SinkExt, StreamExt};
 use serde::Serialize;
-use stravia_core::worker::crypto::Sha256Hasher;
-use stravia_core::worker::transfers::{
-    HttpByteRange, Utf8StreamValidator, mime_matches_allowed_prefixes, parse_http_byte_range,
-    parse_upload_content_type, principal_from_grant_field, validate_upload_magic_and_mime,
-};
-use stravia_core::worker::types::DownloadTransferSource;
-use stravia_core::worker::{EphemeralStoreError, StreamTokenError, TransferServiceError};
 use stravia_core::{
     ConsumedStreamDelivery, ControlCloseFrame, ControlFrame, ControlFrameSink, ControlFrameSource,
     ControlTransportError, Gateway, WorkerAuthError, WorkerControlStream,
@@ -29,6 +22,13 @@ use stravia_core::{
 use stravia_runtime_contract::artifact::{
     ArtifactByteStream, ArtifactError, ArtifactId, ArtifactReadGuard, ArtifactSource,
 };
+use stravia_worker::crypto::Sha256Hasher;
+use stravia_worker::transfers::{
+    HttpByteRange, Utf8StreamValidator, mime_matches_allowed_prefixes, parse_http_byte_range,
+    parse_upload_content_type, principal_from_grant_field, validate_upload_magic_and_mime,
+};
+use stravia_worker::types::DownloadTransferSource;
+use stravia_worker::{EphemeralStoreError, StreamTokenError, TransferServiceError};
 use stravia_worker_contract::{
     BINARY_STREAM_HEADER_LEN, EnrollRequest, MAX_BINARY_FRAME_PAYLOAD_BYTES,
     MAX_CONTROL_FRAME_BYTES, RuntimeId, WORKER_ENROLL_PATH, WORKER_STREAMS_PATH_PREFIX,
@@ -96,7 +96,7 @@ fn auth_error_response(err: WorkerAuthError) -> Response {
 }
 
 fn reject_if_query_credential(uri: &Uri) -> Option<Response> {
-    if stravia_core::worker::query_contains_forbidden_credential(uri.query()) {
+    if stravia_worker::query_contains_forbidden_credential(uri.query()) {
         Some(error_json_response(
             StatusCode::BAD_REQUEST,
             "query_credential_forbidden",
@@ -116,7 +116,7 @@ fn extract_bearer_from_headers(headers: &HeaderMap) -> Result<&str, WorkerAuthEr
         })?;
         raw_values.push(s);
     }
-    stravia_core::worker::parse_bearer_header(raw_values)
+    stravia_worker::parse_bearer_header(raw_values)
 }
 
 async fn enroll_worker_handler(

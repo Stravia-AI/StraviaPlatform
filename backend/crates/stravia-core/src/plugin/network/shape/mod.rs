@@ -2,8 +2,9 @@
 
 mod h2;
 mod kx;
-#[cfg(test)]
-pub(crate) mod tests;
+#[cfg(any(test, feature = "test-support"))]
+#[cfg_attr(not(test), allow(dead_code))]
+pub mod tests;
 mod tls;
 
 use std::collections::HashMap;
@@ -83,7 +84,7 @@ impl ShapeRegistry {
         Self::from_json_sources_with_verifier(sources, Arc::new(verifier))
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn builtin_with_verifier(
         verifier: Arc<dyn rustls::client::danger::ServerCertVerifier>,
     ) -> Result<Self, ShapeError> {

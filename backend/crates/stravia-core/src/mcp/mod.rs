@@ -10,6 +10,9 @@ use serde_json::Value;
 use serde_json::json;
 
 pub(crate) mod bridge;
+#[cfg(any(test, feature = "test-support"))]
+pub mod read;
+#[cfg(not(any(test, feature = "test-support")))]
 pub(crate) mod read;
 mod server;
 

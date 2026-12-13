@@ -16,8 +16,8 @@ use axum::response::{IntoResponse, Response};
 #[cfg(all(feature = "embed-webui", not(debug_assertions)))]
 use rust_embed::RustEmbed;
 
+use stravia_admin::identity::{AdminAuth, SingleAdminAuthProvider, SingleAdminAuthorizer};
 use stravia_core::Gateway;
-use stravia_core::admin::identity::{AdminAuth, SingleAdminAuthProvider, SingleAdminAuthorizer};
 
 mod admin_entry;
 mod admin_routes;
@@ -470,23 +470,21 @@ mod tests {
     }
 
     #[async_trait::async_trait]
-    impl stravia_core::admin::identity::AdminAuthorizer for DenyingAuthorizer {
+    impl stravia_admin::identity::AdminAuthorizer for DenyingAuthorizer {
         async fn authorize(
             &self,
-            _principal: &stravia_core::admin::identity::AdminPrincipal,
-            _action: stravia_core::admin::identity::AdminAction,
-            resource: &stravia_core::admin::identity::AdminResourceRef<'_>,
-        ) -> Result<(), stravia_core::admin::identity::AuthorizationDenied> {
+            _principal: &stravia_admin::identity::AdminPrincipal,
+            _action: stravia_admin::identity::AdminAction,
+            resource: &stravia_admin::identity::AdminResourceRef<'_>,
+        ) -> Result<(), stravia_admin::identity::AuthorizationDenied> {
             if resource
                 .id
                 .is_some_and(|path| path.starts_with(self.denied_prefix))
             {
-                return Err(
-                    stravia_core::admin::identity::AuthorizationDenied::forbidden(
-                        "ee_role_denied",
-                        "Not permitted by commercial authorizer",
-                    ),
-                );
+                return Err(stravia_admin::identity::AuthorizationDenied::forbidden(
+                    "ee_role_denied",
+                    "Not permitted by commercial authorizer",
+                ));
             }
             Ok(())
         }
@@ -505,7 +503,7 @@ mod tests {
         .build()
         .await
         .expect("build gateway");
-        let admin_auth = stravia_core::admin::identity::AdminAuth::new(gateway.storage.clone());
+        let admin_auth = stravia_admin::identity::AdminAuth::new(gateway.storage.clone());
         admin_auth
             .ensure_native_admin()
             .await

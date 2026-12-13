@@ -97,7 +97,7 @@ fn effort_map(values: &[String]) -> Vec<ThinkingLevelMapping> {
 /// When the Provider Model declares `reasoning_efforts`, it acts as a strict
 /// allowlist for `Effort` values; otherwise any non-empty `Effort` is writable
 /// if the target protocol natively represents `Effort`. `Hidden` is always writable.
-pub(crate) fn control_is_writable(
+pub fn control_is_writable(
     protocol: &str,
     metadata: &ProviderModelMetadata,
     control: &TargetThinkingControl,
@@ -126,7 +126,7 @@ pub(crate) fn control_is_writable(
 
 /// 派发时模型声明是 Effort 白名单；缺少声明才回退到协议基线。
 /// protocol 为 None 时仅执行选协议之前的模型能力过滤。
-pub(crate) fn resolve_runtime_thinking_level<'a>(
+pub fn resolve_runtime_thinking_level<'a>(
     mappings: &'a [ThinkingLevelMapping],
     requested: ThinkingLevel,
     metadata: &ProviderModelMetadata,

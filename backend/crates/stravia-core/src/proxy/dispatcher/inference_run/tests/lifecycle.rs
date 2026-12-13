@@ -1461,7 +1461,8 @@ async fn catalog_provider_without_dedicated_vendor_adapter_reaches_upstream() {
         ..Default::default()
     };
     let gateway = Gateway::new(config).await.expect("gateway init");
-    let catalog = gateway.admin().catalog_choices().await;
+    let descriptors = gateway.vendor_plugins.descriptors();
+    let catalog = gateway.provider_catalog.providers(&descriptors).await;
     let catalog_provider = catalog
         .providers
         .iter()

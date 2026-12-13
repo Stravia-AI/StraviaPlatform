@@ -1,4 +1,5 @@
 use super::*;
+use crate::GatewayAdminExt;
 
 const DEVIN_ALLOWANCE_PATH: &str = "/exa.seat_management_pb.SeatManagementService/GetUserStatus";
 const DEVIN_MODELS_PATH: &str = "/exa.api_server_pb.ApiServerService/GetCliModelConfigs";
@@ -30,7 +31,7 @@ fn devin_allowance_fixture() -> Vec<u8> {
 
 async fn start_devin_session(
     gateway: &Gateway,
-) -> anyhow::Result<crate::auth::AuthSessionInitData> {
+) -> anyhow::Result<stravia_core::auth::AuthSessionInitData> {
     gateway
         .admin()
         .init_oauth_session(
@@ -68,7 +69,7 @@ pub(super) fn devin_token_response(request: &ObservedRequest) -> Option<LocalRes
 pub(super) async fn sign_in_devin_manually(
     gateway: &Gateway,
     server: &mut LocalTlsServer,
-) -> anyhow::Result<crate::auth::AuthSessionInitData> {
+) -> anyhow::Result<stravia_core::auth::AuthSessionInitData> {
     let authorization = gateway
         .admin()
         .init_oauth_session(
@@ -171,19 +172,20 @@ async fn guard_save_after_suspension_submission_gets_successor_evidence() -> any
     // Exercise the production SQLite provider repository while retaining an
     // independently gateable memory sample store for the publication boundary.
     let directory = tempfile::tempdir()?;
-    let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
-    let mut gateway = Gateway::from_storage_with_vendor_network(
+    let pool = stravia_core::test_support::migrated_sqlite_file_pool(directory.path()).await?;
+    let gateway = stravia_core::plugin::test_support::gateway_from_storage_with_loopback_tls(
         GatewayConfig {
             data_dir: directory.path().to_path_buf(),
             ..Default::default()
         },
-        Arc::new(crate::storage::SqliteStorage::from_pool(pool)),
-        local_vendor_network(server.address, &server.certificate_der)?,
+        Arc::new(stravia_core::storage::SqliteStorage::from_pool(pool)),
+        server.address,
+        &server.certificate_der,
+        ALLOWED_TEST_HOSTS,
+        Some(Arc::new(crate::AdminRuntime::with_memory_samples())),
     )
     .await?;
-    // Keep the sample tail independently gateable without locking provider DB writes.
-    gateway.allowance_samples = crate::admin::provider_allowance::AllowanceSampleStore::memory();
-    crate::plugin::test_support::install_distributed_vendor(&gateway, "devin").await?;
+    stravia_core::plugin::test_support::install_distributed_vendor(&gateway, "devin").await?;
     let authorization = sign_in_devin_manually(&gateway, &mut server).await?;
     let provider = gateway
         .admin()
@@ -192,9 +194,8 @@ async fn guard_save_after_suspension_submission_gets_successor_evidence() -> any
             devin_oauth_provider("Guard publication barrier"),
         )
         .await?;
-    let crate::admin::provider_allowance::AllowanceSampleStore::Memory(rows) =
-        &gateway.allowance_samples
-    else {
+    let samples = gateway.admin().allowance_samples();
+    let crate::provider_allowance::AllowanceSampleStore::Memory(rows) = &samples else {
         panic!("memory gateway must use the real memory sample store")
     };
     // This is the real sample-store write lock: hold A after its suspension
@@ -380,11 +381,11 @@ async fn devin_slow_model_discovery_publishes_the_confirmed_inventory() -> anyho
     tokio::time::resume();
     assert_eq!(
         summary.outcome,
-        crate::provider_models::ModelChangeOutcome::Success
+        stravia_core::provider_models::ModelChangeOutcome::Success
     );
     assert_eq!(
         summary.source,
-        crate::provider_models::ModelChangeSource::AutomaticSync,
+        stravia_core::provider_models::ModelChangeSource::AutomaticSync,
         "manual checks must join the scheduled discovery instead of issuing another request"
     );
     let state = gateway

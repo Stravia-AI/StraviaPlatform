@@ -9,7 +9,7 @@ use crate::{
     },
 };
 
-pub(crate) const SETTINGS_KEY: &str = "media_generation_config";
+pub const SETTINGS_KEY: &str = "media_generation_config";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -72,7 +72,7 @@ pub struct EligibleGenerationRoute {
     pub name: Option<String>,
 }
 
-pub(crate) async fn load(gateway: &Gateway) -> Result<MediaGenerationConfig, GenerationError> {
+pub async fn load(gateway: &Gateway) -> Result<MediaGenerationConfig, GenerationError> {
     let Some(raw) = gateway.storage.settings().get(SETTINGS_KEY).await? else {
         return Ok(MediaGenerationConfig::default());
     };
@@ -278,7 +278,7 @@ pub(crate) async fn validation_for_speech(
     ))
 }
 
-pub(crate) async fn view(
+pub async fn view(
     gateway: &Gateway,
     config: MediaGenerationConfig,
 ) -> Result<MediaGenerationConfigView, GenerationError> {
@@ -290,7 +290,7 @@ pub(crate) async fn view(
     })
 }
 
-pub(crate) async fn save(
+pub async fn save(
     gateway: &Gateway,
     config: MediaGenerationConfig,
 ) -> Result<MediaGenerationConfigView, GenerationError> {
@@ -310,7 +310,7 @@ async fn validate_route_targets(
     }
 }
 
-pub(crate) async fn eligible_routes(
+pub async fn eligible_routes(
     gateway: &Gateway,
     kind: MediaGenerationKind,
 ) -> Result<Vec<EligibleGenerationRoute>, GenerationError> {
@@ -318,7 +318,7 @@ pub(crate) async fn eligible_routes(
 }
 
 /// 图片直连不依赖生成工具的启用状态，先按项目范围过滤，再执行相同的 Target 资格检查。
-pub(crate) async fn eligible_routes_in_scope(
+pub async fn eligible_routes_in_scope(
     gateway: &Gateway,
     kind: MediaGenerationKind,
     allows: impl Fn(&str) -> bool,

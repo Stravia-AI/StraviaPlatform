@@ -1,4 +1,5 @@
 use super::*;
+use stravia_admin::GatewayAdminExt;
 
 use stravia_core::db::models::{CreateRoute, CreateTarget, RoutePurpose};
 

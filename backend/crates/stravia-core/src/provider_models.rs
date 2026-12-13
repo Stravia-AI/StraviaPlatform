@@ -835,7 +835,7 @@ fn supports_route_purpose_fields(
     output_modalities.is_some_and(|modalities| modalities.iter().any(|value| value == output))
 }
 
-pub(crate) fn eligible_route_purposes(
+pub fn eligible_route_purposes(
     metadata: &ProviderModelMetadata,
     search_channel: bool,
 ) -> impl Iterator<Item = RoutePurpose> + '_ {
@@ -846,7 +846,7 @@ pub(crate) fn eligible_route_purposes(
 }
 
 impl ProviderModelRecord {
-    pub(crate) fn route_purposes(&self, search_channel: bool) -> Vec<RoutePurpose> {
+    pub fn route_purposes(&self, search_channel: bool) -> Vec<RoutePurpose> {
         if !self.effective_available() {
             return Vec::new();
         }
@@ -1806,7 +1806,7 @@ impl std::fmt::Display for ProviderModelSyncFailure {
 }
 impl std::error::Error for ProviderModelSyncFailure {}
 
-pub(crate) fn same_discovery_provider(
+pub fn same_discovery_provider(
     left: &crate::db::models::Provider,
     right: &crate::db::models::Provider,
 ) -> bool {
@@ -1848,7 +1848,7 @@ pub struct ModelSpecification {
 }
 
 impl ProviderModelSummary {
-    pub(crate) fn from_record(record: &ProviderModelRecord, search_channel: bool) -> Self {
+    pub fn from_record(record: &ProviderModelRecord, search_channel: bool) -> Self {
         Self {
             id: record.model_id.clone(),
             name: record
@@ -1890,7 +1890,7 @@ pub struct ProviderModelDetail {
 }
 
 impl ProviderModelDetail {
-    pub(crate) fn from_record(mut record: ProviderModelRecord, search_channel: bool) -> Self {
+    pub fn from_record(mut record: ProviderModelRecord, search_channel: bool) -> Self {
         let extensions = record.metadata.extension_value();
         let available = record.effective_available();
         let route_purposes = record.route_purposes(search_channel);

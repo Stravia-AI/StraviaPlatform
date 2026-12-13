@@ -13,8 +13,8 @@ use axum::{Extension, Json, Router};
 use serde::{Deserialize, Serialize};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use stravia_admin::identity::{AdminAuth, AuthError};
 use stravia_core::Gateway;
-use stravia_core::admin::identity::{AdminAuth, AuthError};
 use stravia_core::config::{
     GatewayCacheConfig, GatewayConfig, GatewayStorageConfig, SqlStorageConfig, StorageBackendKind,
 };
@@ -161,7 +161,9 @@ pub async fn prepare_server_app(
         }
         let auth = AdminAuth::new(Arc::clone(prepared.storage()));
         if auth.has_admin().await.map_err(auth_to_anyhow)? {
+            use stravia_admin::PreparedGatewayAdminExt;
             let gateway = prepared
+                .with_admin()
                 .start_with_extensions(startup.extensions.gateway_extensions.clone())
                 .await
                 .map_err(|error| {
@@ -521,17 +523,21 @@ async fn complete_setup(
     *runtime.setup_token.lock().await = None;
     *runtime.current.write().await = unavailable_router(&runtime);
 
-    let gateway = match prepared
-        .start_with_extensions(runtime.startup.extensions.gateway_extensions.clone())
-        .await
-    {
-        Ok(value) => value,
-        Err(error) => {
-            tracing::warn!(error = %redacted_database_error(&error), "gateway initialization failed");
-            return clear_setup_cookie(
-                &origin,
-                auth_error(StatusCode::SERVICE_UNAVAILABLE, "gateway_unavailable"),
-            );
+    let gateway = {
+        use stravia_admin::PreparedGatewayAdminExt;
+        match prepared
+            .with_admin()
+            .start_with_extensions(runtime.startup.extensions.gateway_extensions.clone())
+            .await
+        {
+            Ok(value) => value,
+            Err(error) => {
+                tracing::warn!(error = %redacted_database_error(&error), "gateway initialization failed");
+                return clear_setup_cookie(
+                    &origin,
+                    auth_error(StatusCode::SERVICE_UNAVAILABLE, "gateway_unavailable"),
+                );
+            }
         }
     };
     let auth = AdminAuth::new(gateway.storage.clone());
@@ -731,6 +737,7 @@ mod tests {
     use super::*;
     use axum::body::{Body, to_bytes};
     use serde_json::{Value, json};
+    use stravia_admin::GatewayAdminExt;
 
     fn startup(directory: &Path) -> ServerStartupConfig {
         stravia_core::test_support::enable_shared_test_cache();

@@ -8,7 +8,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Extension, Json, Router};
 use serde::{Deserialize, Serialize};
-use stravia_core::admin::identity::{
+use stravia_admin::identity::{
     AdminAction, AdminAuthProvider, AdminAuthorizer, AdminResourceRef, AuthError, SessionTokens,
 };
 
@@ -27,15 +27,10 @@ pub(crate) struct AdminHttpState {
 
 impl AdminHttpState {
     #[cfg(test)]
-    pub(crate) fn single_admin(
-        auth: stravia_core::admin::identity::AdminAuth,
-        mode: AdminMode,
-    ) -> Self {
+    pub(crate) fn single_admin(auth: stravia_admin::identity::AdminAuth, mode: AdminMode) -> Self {
         Self {
-            auth_provider: Arc::new(stravia_core::admin::identity::SingleAdminAuthProvider::new(
-                auth,
-            )),
-            authorizer: Arc::new(stravia_core::admin::identity::SingleAdminAuthorizer),
+            auth_provider: Arc::new(stravia_admin::identity::SingleAdminAuthProvider::new(auth)),
+            authorizer: Arc::new(stravia_admin::identity::SingleAdminAuthorizer),
             mode,
         }
     }

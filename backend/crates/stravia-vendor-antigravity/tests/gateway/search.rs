@@ -1,5 +1,6 @@
 use super::*;
-use crate::db::models::{CreateApiKey, CreateRoute, CreateTarget, RoutePurpose};
+use crate::GatewayAdminExt;
+use stravia_core::db::models::{CreateApiKey, CreateRoute, CreateTarget, RoutePurpose};
 use stravia_runtime_contract::{
     CancellationToken, Principal,
     hook::{PlatformTool, ReadExposureScope, ToolExecutionContext},
@@ -35,18 +36,18 @@ async fn antigravity_discovered_search_route_through_stravia_read() -> anyhow::R
         }
     }).await?;
     let directory = tempfile::tempdir()?;
-    let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
+    let pool = stravia_core::test_support::migrated_sqlite_file_pool(directory.path()).await?;
     let (_gateway_directory, gateway) = gateway_for_storage(
         &server,
         &["antigravity"],
-        Arc::new(crate::storage::SqliteStorage::from_pool(pool)),
+        Arc::new(stravia_core::storage::SqliteStorage::from_pool(pool)),
     )
     .await?;
     let provider = synthetic_oauth_provider(&gateway, "antigravity", false).await?;
     let sync = gateway.admin().sync_provider_models(&provider.id).await?;
     assert_eq!(
         sync.outcome,
-        crate::provider_models::ModelChangeOutcome::Success
+        stravia_core::provider_models::ModelChangeOutcome::Success
     );
     let inventory = gateway.admin().list_provider_models(&provider.id).await?;
     for id in ["ordinary-infer", "search-first", "selected-search"] {
@@ -105,7 +106,7 @@ async fn antigravity_discovered_search_route_through_stravia_read() -> anyhow::R
             spend_limit: None,
         })
         .await?;
-    let reader = crate::mcp::read::ReadTool::new(&gateway);
+    let reader = stravia_core::mcp::read::ReadTool::new(&gateway);
     let output = reader.execute(
         json!({"path": "stravia://search", "body": {"question": "What is the grounded answer?"}}),
         ToolExecutionContext {

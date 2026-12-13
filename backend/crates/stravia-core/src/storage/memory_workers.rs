@@ -9,15 +9,15 @@ use stravia_worker_contract::{
 use crate::error::{ResourceBlocker, ResourceInUseError};
 use crate::storage::MemoryStorage;
 use crate::storage::traits::{AudioTranscriptDerivativeStore, WorkerStore};
-use crate::worker::crypto::{
+use stravia_worker::crypto::{
     generate_enrollment_token, generate_transfer_token, generate_worker_credential, new_uuid_v7,
     parse_worker_credential, sha256_hex, verify_secret_hash,
 };
-use crate::worker::types::{
+use stravia_worker::types::{
     normalize_non_empty, validate_download_request_spec, validate_issue_transfer_grant,
     validate_json_object, validate_json_object_or_array,
 };
-use crate::worker::{
+use stravia_worker::{
     AudioTranscriptDerivativeRecord, ConsumeEnrollmentResult, CreateManagedSidecarWorker,
     CreateWorker, CreateWorkerModelDownloadJob, DownloadTransferSource, IssueTransferGrant,
     IssuedEnrollmentToken, IssuedTransferGrant, IssuedWorkerCredential, ReportedWorkerModel,
@@ -1147,7 +1147,7 @@ impl WorkerStore for MemoryStorage {
             engine_id,
             worker_model_id,
             status: WorkerDownloadJobStatus::Queued,
-            stage: Some(crate::worker::WorkerDownloadJobStage::Preflight),
+            stage: Some(stravia_worker::WorkerDownloadJobStage::Preflight),
             request_spec_json: input.request_spec_json,
             total_bytes: input.total_bytes,
             downloaded_bytes: 0,

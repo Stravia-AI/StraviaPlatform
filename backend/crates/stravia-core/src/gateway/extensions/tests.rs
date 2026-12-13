@@ -87,7 +87,9 @@ async fn external_search_binding_uses_public_route_name_and_respects_enabled_sta
         .await
         .expect("API key without inference model bindings");
     let principal = Principal::new(key.id);
-    let authorizer = GatewayWebSearchAuthorizer { gateway };
+    let authorizer = GatewayWebSearchAuthorizer {
+        gateway: gateway.clone(),
+    };
 
     authorizer
         .authorize(

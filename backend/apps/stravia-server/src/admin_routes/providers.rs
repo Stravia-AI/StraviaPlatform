@@ -1,4 +1,5 @@
 use super::*;
+use stravia_admin::GatewayAdminExt;
 
 // ── Providers ──
 
@@ -10,7 +11,7 @@ pub(super) async fn provider_value(
         .admin()
         .current_provider_cost_plan(&provider.id)
         .await?
-        .map(|plan| stravia_core::admin::provider_cost_plan_value(&plan))
+        .map(|plan| stravia_admin::provider_cost_plan_value(&plan))
         .transpose()?;
     provider_value_with_plan(gw, provider, cost_plan).await
 }
@@ -116,7 +117,7 @@ pub(super) async fn list_providers(State(gw): State<Gateway>) -> impl IntoRespon
             for provider in providers {
                 let provider_id = provider.id.clone();
                 let cost_plan = match current_plans.remove(&provider_id) {
-                    Some(plan) => match stravia_core::admin::provider_cost_plan_value(&plan) {
+                    Some(plan) => match stravia_admin::provider_cost_plan_value(&plan) {
                         Ok(value) => Some(value),
                         Err(error) => return err(error),
                     },
@@ -330,7 +331,7 @@ pub(super) async fn create_provider_handler(
 
 pub(super) async fn preview_provider_configuration_handler(
     State(gw): State<Gateway>,
-    Json(input): Json<stravia_core::admin::ProviderConfigurationPreviewInput>,
+    Json(input): Json<stravia_admin::ProviderConfigurationPreviewInput>,
 ) -> impl IntoResponse {
     match gw.admin().preview_provider_configuration(input).await {
         Ok(preview) => Json(serde_json::json!({ "data": preview })).into_response(),
@@ -392,7 +393,7 @@ pub(super) async fn test_provider_handler(
 pub(super) async fn resume_provider_account_hold_handler(
     State(gw): State<Gateway>,
     Path(id): Path<String>,
-    body: Option<Json<stravia_core::admin::provider_account_hold::ProviderAccountHoldResumeInput>>,
+    body: Option<Json<stravia_admin::provider_account_hold::ProviderAccountHoldResumeInput>>,
 ) -> impl IntoResponse {
     let input = body.map(|Json(input)| input).unwrap_or_default();
     match gw

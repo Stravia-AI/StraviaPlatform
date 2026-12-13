@@ -1,10 +1,11 @@
 use std::net::SocketAddr;
 use std::time::Duration;
+use stravia_admin::GatewayAdminExt;
 
 use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
 use serde_json::json;
-use stravia_core::admin::identity::AdminAuth;
+use stravia_admin::identity::AdminAuth;
 use stravia_core::audio_transcription::{
     AudioTranscriptionFormFields, HiddenTranscriptionRequest, MAX_AUDIO_TRANSCRIPTION_BYTES,
     transcribe_artifact_hidden,
@@ -12,10 +13,10 @@ use stravia_core::audio_transcription::{
 use stravia_core::config::GatewayConfig;
 use stravia_core::db::models::{CreateApiKey, CreateRoute, CreateTarget, RoutePurpose};
 use stravia_core::pricing::{BillingConfig, CurrencyKind};
-use stravia_core::worker::CreateWorker;
 use stravia_core::{Gateway, GatewayBuilder, WorkerControlPlaneConfig};
 use stravia_runtime_contract::artifact::ArtifactByteStream;
 use stravia_runtime_contract::{CancellationToken, Deadline, Principal};
+use stravia_worker::CreateWorker;
 use stravia_worker_contract::{
     CapabilitySlot, DeploymentMode, HardwareSnapshot, Hello, ModelCapabilityMetadata,
     ModelInstallState, ModelPurposeKind, NodePolicy, NodeSnapshot, PlatformToWorkerMessage,
@@ -545,7 +546,7 @@ async fn wire_observation_records_metadata_and_zero_raw_audio_bytes() -> anyhow:
     let forest = env
         .gateway
         .admin()
-        .observation_forest(stravia_core::admin::ForestQuery::default())
+        .observation_forest(stravia_admin::ForestQuery::default())
         .await?;
     let interaction_id = forest
         .roots
@@ -556,8 +557,8 @@ async fn wire_observation_records_metadata_and_zero_raw_audio_bytes() -> anyhow:
     let ticket = env
         .gateway
         .admin()
-        .issue_observation_bundle_ticket(stravia_core::admin::BundleRequest {
-            kind: stravia_core::admin::BundleResourceKind::Interaction,
+        .issue_observation_bundle_ticket(stravia_admin::BundleRequest {
+            kind: stravia_admin::BundleResourceKind::Interaction,
             resource_id: interaction_id,
             through_sequence: None,
         })

@@ -226,10 +226,10 @@ fn observation_host(observer: Option<&RunObserver>) -> Option<Arc<dyn RedactionO
 }
 
 #[derive(Clone)]
-pub(crate) struct ReversibleRedaction {
+pub struct ReversibleRedaction {
     capability: stravia_credential_protection::ReversibleRedaction,
-    pub(crate) mappings: Arc<dyn MappingStore>,
-    pub(crate) custom_rules: Arc<SqlCustomRuleStore>,
+    pub mappings: Arc<dyn MappingStore>,
+    pub custom_rules: Arc<SqlCustomRuleStore>,
 }
 
 impl ReversibleRedaction {
@@ -253,14 +253,14 @@ impl ReversibleRedaction {
         }
     }
 
-    pub(crate) async fn test_text(
+    pub async fn test_text(
         &self,
         text: String,
     ) -> Result<Vec<stravia_credential_protection::CredentialMatch>, RedactionError> {
         self.capability.test_text(text).await
     }
 
-    pub(crate) async fn test_text_for_project(
+    pub async fn test_text_for_project(
         &self,
         project_id: &str,
         text: String,
@@ -270,7 +270,7 @@ impl ReversibleRedaction {
             .await
     }
 
-    pub(crate) async fn locate_text(
+    pub async fn locate_text(
         &self,
         text: String,
         secret: Option<&str>,
@@ -280,7 +280,7 @@ impl ReversibleRedaction {
             .await
     }
 
-    pub(crate) async fn protect(
+    pub async fn protect(
         &self,
         principal: &Principal,
         request: &mut Arc<AiRequest>,
@@ -291,7 +291,7 @@ impl ReversibleRedaction {
             .await
     }
 
-    pub(crate) async fn publish(
+    pub async fn publish(
         &self,
         principal: &Principal,
         trace: &RedactionTrace,
@@ -299,7 +299,7 @@ impl ReversibleRedaction {
         self.capability.publish(principal, trace).await
     }
 
-    pub(crate) fn restore_stream(
+    pub fn restore_stream(
         &self,
         input: CanonicalEventStream,
         mappings: MappingSnapshot,
@@ -332,12 +332,6 @@ impl RuleScopeSource for ReversibleRedaction {
 #[cfg(test)]
 mod cache_tests;
 #[cfg(test)]
-mod custom_rule_tests;
-#[cfg(test)]
-mod disabled_rule_tests;
-#[cfg(test)]
 mod expiry_tests;
 #[cfg(test)]
 mod mapping_tests;
-#[cfg(test)]
-mod project_redaction_tests;

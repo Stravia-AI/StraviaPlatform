@@ -138,7 +138,7 @@ mod route_purpose_tests {
 }
 
 /// Static capability eligibility shared by route validation and the final send gate.
-pub(crate) fn validate_target_capability(
+pub fn validate_target_capability(
     channel: &stravia_vendor_sdk::ChannelDescriptor,
     model_id: &str,
     model: Option<&crate::provider_models::ProviderModelRecord>,
@@ -203,7 +203,7 @@ use stravia_runtime_contract::Deadline;
 use stravia_runtime_contract::Principal;
 use stravia_runtime_contract::hook::RouteContext;
 use stravia_runtime_contract::protocol::ir::AiRequest;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 use stravia_runtime_contract::protocol::ir::{AiResponse, AiStreamDelta};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -501,7 +501,7 @@ pub struct ModelTurn {
 }
 
 impl ModelTurn {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn in_memory(
         route: RouteContext,
         request: AiRequest,
@@ -552,17 +552,17 @@ pub(crate) fn unreachable_executor() -> Arc<dyn ModelTurnExecutor> {
     Arc::new(UnreachableModelTurnExecutor)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Clone)]
-pub(crate) struct InMemoryModelTurnExecutor {
+pub struct InMemoryModelTurnExecutor {
     responses:
         Arc<parking_lot::Mutex<std::collections::VecDeque<Result<AiResponse, ModelTurnError>>>>,
     requests: Arc<parking_lot::Mutex<Vec<AiRequest>>>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl InMemoryModelTurnExecutor {
-    pub(crate) fn scripted(responses: impl IntoIterator<Item = AiResponse>) -> Self {
+    pub fn scripted(responses: impl IntoIterator<Item = AiResponse>) -> Self {
         Self {
             responses: Arc::new(parking_lot::Mutex::new(
                 responses.into_iter().map(Ok).collect(),
@@ -571,12 +571,12 @@ impl InMemoryModelTurnExecutor {
         }
     }
 
-    pub(crate) fn requests(&self) -> Vec<AiRequest> {
+    pub fn requests(&self) -> Vec<AiRequest> {
         self.requests.lock().clone()
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[async_trait]
 impl ModelTurnExecutor for InMemoryModelTurnExecutor {
     async fn execute(&self, input: TurnInput) -> Result<ModelTurn, ModelTurnError> {

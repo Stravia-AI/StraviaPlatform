@@ -6,7 +6,7 @@ use stravia_web_search::{
     WebSearchRunner, host::*,
 };
 
-pub(crate) struct SearchHost(pub(crate) crate::Gateway);
+pub struct SearchHost(pub crate::Gateway);
 pub(crate) struct SearchSettings(pub(crate) crate::storage::DynStorage);
 #[async_trait]
 impl SearchSettingsHost for SearchSettings {
@@ -196,7 +196,6 @@ impl SearchAdminHost for SearchHost {
     }
     async fn models(&self) -> Result<Vec<SearchRoute>, ()> {
         self.0
-            .admin()
             .list_models()
             .await
             .map(|models| {

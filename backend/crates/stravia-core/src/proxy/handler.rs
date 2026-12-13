@@ -89,8 +89,8 @@ async fn load_catalog_models(
         .map_err(|error| Box::new(error.render(None)))?;
 
     let routes = gw
-        .admin()
-        .client_routes(&access, with_compaction)
+        .admin_runtime()
+        .client_routes(gw, &access, with_compaction)
         .await
         .map_err(|error| Box::new(GatewayError::internal(error).render(None)))?;
 
@@ -374,19 +374,6 @@ mod tests {
             "duplicate display names must not collapse distinct Model IDs"
         );
 
-        let options = gateway
-            .admin()
-            .omp_options(key.token.clone())
-            .await
-            .expect("omp options");
-        assert_eq!(
-            options["models"][0],
-            serde_json::json!({"modelId":"bound-model","displayName":"Shared label"})
-        );
-        assert_eq!(
-            options["models"][1],
-            serde_json::json!({"modelId":"unbound-model","displayName":"Shared label"})
-        );
         let targets = bound
             .targets
             .iter()
@@ -785,18 +772,6 @@ mod tests {
             catalog_models(catalog(&media_key.token).await).await[1]["imageCountBudget"],
             20
         );
-        let options = gateway
-            .admin()
-            .omp_options(plain_key.token.clone())
-            .await
-            .expect("omp options");
-        assert_eq!(
-            options["models"],
-            serde_json::json!([
-                {"modelId":"vision-route","displayName":"Vision"},
-                {"modelId":"text-route","displayName":"text-route"}
-            ])
-        );
         gateway
             .admin()
             .update_project(
@@ -813,13 +788,6 @@ mod tests {
                 .await
                 .is_empty()
         );
-        let options = gateway
-            .admin()
-            .omp_options(plain_key.token)
-            .await
-            .expect("empty options");
-        assert_eq!(options["models"], serde_json::json!([]));
-        assert_eq!(options["imageModels"], serde_json::json!([]));
     }
 
     #[tokio::test]
@@ -886,7 +854,7 @@ mod tests {
         let worker = gateway
             .storage
             .workers()
-            .create_worker(crate::worker::CreateWorker {
+            .create_worker(stravia_worker::CreateWorker {
                 deployment_mode: stravia_worker_contract::DeploymentMode::Remote,
                 name: "Audio Worker".into(),
                 notes: String::new(),
@@ -903,7 +871,7 @@ mod tests {
             .sync_worker_models(
                 &worker.id,
                 &[
-                    crate::worker::ReportedWorkerModel {
+                    stravia_worker::ReportedWorkerModel {
                         engine_id: "kokoro".into(),
                         model_id: "kokoro-82m".into(),
                         install_state: stravia_worker_contract::ModelInstallState::Ready,
@@ -917,7 +885,7 @@ mod tests {
                         disk_bytes: 1024,
                         last_reported_at: 1_000,
                     },
-                    crate::worker::ReportedWorkerModel {
+                    stravia_worker::ReportedWorkerModel {
                         engine_id: "whisper".into(),
                         model_id: "large-v3".into(),
                         install_state: stravia_worker_contract::ModelInstallState::Ready,

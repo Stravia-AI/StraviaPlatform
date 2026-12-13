@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
 exclude = ["target/patch"]
-members = ["backend/crates/stravia-core", "backend/crates/stravia-devtools", "backend/apps/stravia-desktop", "backend/apps/stravia-server", "backend/crates/stravia-web-access", "backend/crates/stravia-web-access-contract", "backend/crates/stravia-protocol-contract", "backend/crates/stravia-runtime-contract", "backend/crates/stravia-worker-contract", "backend/crates/stravia-protocol-codec", "backend/crates/stravia-vendor-sdk", "backend/crates/stravia-vendor-platform", "backend/crates/stravia-vendor-runtime", "backend/crates/stravia-vendor-common", "backend/crates/stravia-vendor-base", "backend/crates/stravia-vendor-codex", "backend/crates/stravia-vendor-grok", "backend/crates/stravia-vendor-command-code", "backend/crates/stravia-vendor-devin", "backend/crates/stravia-vendor-opencode-free", "backend/crates/stravia-vendor-claudecode", "backend/crates/stravia-vendor-antigravity", "backend/crates/stravia-vendor-kiro", "backend/crates/stravia-media", "backend/crates/stravia-web-search", "backend/crates/stravia-credential-protection", "backend/crates/stravia-vendor-sdk/fixtures/capability-contract", "backend/crates/stravia-vendor-sdk/fixtures/lifecycle-contract", "backend/crates/stravia-vendor-sdk/fixtures/management-contract", "backend/crates/stravia-vendor-sdk/fixtures/manual-contract", "backend/crates/stravia-vendor-sdk/fixtures/net-1.0-compat", "backend/crates/stravia-vendor-sdk/fixtures/state-contract"]
+members = ["backend/crates/stravia-core", "backend/crates/stravia-admin", "backend/crates/stravia-worker", "backend/crates/stravia-observation", "backend/crates/stravia-devtools", "backend/apps/stravia-desktop", "backend/apps/stravia-server", "backend/crates/stravia-web-access", "backend/crates/stravia-web-access-contract", "backend/crates/stravia-protocol-contract", "backend/crates/stravia-runtime-contract", "backend/crates/stravia-worker-contract", "backend/crates/stravia-protocol-codec", "backend/crates/stravia-vendor-sdk", "backend/crates/stravia-vendor-platform", "backend/crates/stravia-vendor-runtime", "backend/crates/stravia-vendor-common", "backend/crates/stravia-vendor-base", "backend/crates/stravia-vendor-codex", "backend/crates/stravia-vendor-grok", "backend/crates/stravia-vendor-command-code", "backend/crates/stravia-vendor-devin", "backend/crates/stravia-vendor-opencode-free", "backend/crates/stravia-vendor-claudecode", "backend/crates/stravia-vendor-antigravity", "backend/crates/stravia-vendor-kiro", "backend/crates/stravia-media", "backend/crates/stravia-web-search", "backend/crates/stravia-credential-protection", "backend/crates/stravia-vendor-sdk/fixtures/capability-contract", "backend/crates/stravia-vendor-sdk/fixtures/lifecycle-contract", "backend/crates/stravia-vendor-sdk/fixtures/management-contract", "backend/crates/stravia-vendor-sdk/fixtures/manual-contract", "backend/crates/stravia-vendor-sdk/fixtures/net-1.0-compat", "backend/crates/stravia-vendor-sdk/fixtures/state-contract"]
 # 与 dev:server 保持相同的依赖特性图，避免裸 build 先构建桌面特性并集。
 default-members = ["backend/apps/stravia-server"]
 
@@ -16,6 +16,9 @@ license = "AGPL-3.0-only"
 
 [workspace.dependencies]
 stravia-core = { path = "backend/crates/stravia-core" }
+stravia-admin = { path = "backend/crates/stravia-admin" }
+stravia-worker = { path = "backend/crates/stravia-worker" }
+stravia-observation = { path = "backend/crates/stravia-observation" }
 stravia-protocol-contract = { path = "backend/crates/stravia-protocol-contract" }
 stravia-runtime-contract = { path = "backend/crates/stravia-runtime-contract" }
 stravia-worker-contract = { path = "backend/crates/stravia-worker-contract" }
@@ -34,20 +37,21 @@ tokio = { version = "1", default-features = false }
 axum = { version = "0.8", default-features = false }
 rmcp = { version = "=3.13.0", default-features = false }
 sse-stream = "=0.3.0"
-# 与桌面更新器统一 TLS/代理编译特性；运行时代理由客户端显式选择。
-reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "system-proxy", "socks"] }
+# 与桌面更新器统一 TLS/代理及压缩编译特性，避免 build/test/nextest 缓存撕裂；运行时代理由客户端显式选择。
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "system-proxy", "socks", "brotli", "deflate", "gzip", "zstd"] }
 reqwest-websocket = "0.6"
 cookie_store = { version = "=0.22.1", default-features = false }
 # 固定 Codex 使用的 RFC 7692 实现；不全局替换其他客户端的 WebSocket 依赖。
 tungstenite-deflate = { package = "tungstenite", git = "https://github.com/openai-oss-forks/tungstenite-rs", rev = "4fffad30fe373adbdcffab9545e9e9bf4f2fc19f", default-features = false, features = ["deflate", "handshake"] }
-tokio-tungstenite-deflate = { package = "tokio-tungstenite", git = "https://github.com/openai-oss-forks/tokio-tungstenite", rev = "0e5b2d73aa18dd9f0a50ee9ff199d5aef7594186", default-features = false }
+tokio-tungstenite-deflate = { package = "tokio-tungstenite", git = "https://github.com/openai-oss-forks/tokio-tungstenite", rev = "0e5b2d73aa18dd9f0a50ee9ff199d5aef7594186", default-features = false, features = ["handshake"] }
 async-compression = { version = "=0.4.54", default-features = false, features = ["tokio", "gzip", "zlib", "brotli", "zstd"] }
 tower-http = { version = "0.7.1", features = ["cors", "trace"] }
 sqlx = { package = "stravia-sql", path = "backend/crates/stravia-sql" }
 sqlx-native = { package = "sqlx", version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite-bundled", "postgres", "tls-rustls-aws-lc-rs", "migrate", "macros", "rust_decimal", "json"] }
 sqlx-core = { version = "=0.9.1", default-features = false }
 serde = { version = "1", features = ["derive", "rc"] }
-serde_json = "1"
+# 对齐 dev-dependencies（jsonschema）引入的 float_roundtrip，消除 build/test 外部依赖缓存撕裂。
+serde_json = { version = "1", features = ["float_roundtrip"] }
 semver = { version = "1", features = ["serde"] }
 wasmtime = { version = "=51.0.1", default-features = false, features = ["std", "runtime", "cranelift", "component-model", "component-model-async", "async", "parallel-compilation", "pooling-allocator"] }
 # 复用 wasmtime parallel-compilation 已引入的 rayon，在临时线程池编译并在结束后退出线程归还内存。
@@ -65,7 +69,7 @@ metrics = "0.25.1"
 metrics-exporter-prometheus = { version = "0.19.0", default-features = false }
 sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
 log = "0.4"
-uuid = { version = "1", features = ["v4", "v7", "serde"] }
+uuid = { version = "1", features = ["v4", "v5", "v7", "serde"] }
 chrono = { version = "0.4", default-features = false }
 chrono-tz = { version = "0.10.4", features = ["case-insensitive"] }
 rust_decimal = { version = "1.43", features = ["serde-with-arbitrary-precision"] }
@@ -90,7 +94,7 @@ md-5 = "0.11"
 hex = "0.4"
 hpack = "0.3"
 argon2 = { version = "0.6", features = ["getrandom"] }
-jsonwebtoken = { version = "12", default-features = false }
+jsonwebtoken = { version = "12", default-features = false, features = ["use_pem"] }
 rpassword = "7.5"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 office_oxide = "0.1.17"
@@ -177,6 +181,12 @@ jsonschema = { version = "0.65.0", default-features = false }
 rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "pem", "aws_lc_rs"] }
 wit-bindgen = "0.64.0"
 stable_deref_trait = "1.2.1"
+# 对齐 dev-dependencies 与 workspace 成员启用的底层特性，防止 build/test/nextest/clippy 互撕外部依赖缓存。
+hashbrown = { version = "0.17.2", features = ["default"] }
+ahash = { version = "0.8.17", features = ["serde"] }
+tokio-util = { version = "0.7.20", features = ["compat"] }
+blake2 = { version = "0.11.0", features = ["default"] }
+num-bigint = { version = "0.4.8", features = ["default"] }
 
 [workspace.lints.rust]
 # rustc 默认警告由 task check 的 -D warnings 统一升级为错误；
@@ -218,11 +228,47 @@ incremental = true
 opt-level = 0
 
 [profile.dev.package."*"]
-opt-level = 3
+opt-level = 1
 # 工作区保留文件与行号调试信息；外部依赖关闭调试信息，降低增量构建体积与链接/PDB 耗时。
+# 外部依赖默认采用 opt-level = 1 以压缩冷编耗时；下方对运行时计算热点单独保留高优化级别。
 # 不在此处关闭 debug-assertions：sqlx-core::rt::timeout 依赖 #[cfg(debug_assertions)]
 # 对内部 Future 做 Box::pin，关闭会导致 opt-level = 0 工作区测试在默认 2MB 线程栈上溢出。
 debug = 0
+
+# 运行时计算热点（密码学哈希、压缩解压、图像解码、SQLite C 引擎）保持较高优化，
+# 保证本地开发与测试运行速度；其余外部依赖维持 opt-level = 1 缩短冷编关键路径。
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.aws-lc-rs]
+opt-level = 3
+[profile.dev.package.aws-lc-sys]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
+[profile.dev.package."sha2@0.11"]
+opt-level = 3
+[profile.dev.package.zstd-sys]
+opt-level = 2
+[profile.dev.package.zstd-safe]
+opt-level = 2
+[profile.dev.package.zstd]
+opt-level = 2
+[profile.dev.package.flate2]
+opt-level = 2
+[profile.dev.package.brotli]
+opt-level = 2
+[profile.dev.package.brotli-decompressor]
+opt-level = 2
+[profile.dev.package.image]
+opt-level = 2
+[profile.dev.package.png]
+opt-level = 2
+[profile.dev.package.zune-jpeg]
+opt-level = 2
+[profile.dev.package.image-webp]
+opt-level = 2
+[profile.dev.package.libsqlite3-sys]
+opt-level = 2
 
 # sccache 无法缓存 proc-macro（调用系统链接器）；将主要跨平台 proc-macro 保持 opt-level = 0，
 # 同时保留 syn / quote / sqlx-macros-core 等可缓存 rlib 的 -O3 以维持宏展开速度。

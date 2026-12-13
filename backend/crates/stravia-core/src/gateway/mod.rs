@@ -1,20 +1,25 @@
 use crate::{
-    admin, admission, agent, config, db, generation_chain, history_marker, interaction_observation,
-    media, migrations, model_turn, provider_catalog, router, storage, turn_chain, web_access,
-    web_search,
+    admission, agent, config, db, generation_chain, history_marker, interaction_observation, media,
+    migrations, model_turn, provider_catalog, router, storage, turn_chain, web_access, web_search,
 };
 
 mod builder;
+#[cfg(test)]
+#[path = "../../../../crates/stravia-vendor-codex/tests/gateway/image_provider.rs"]
+mod codex_image_provider;
+#[cfg(test)]
+#[path = "../../../../tests/vendor-acceptance/codex_shape.rs"]
+mod codex_shape_tests;
+#[cfg(any(test, feature = "test-support"))]
+pub mod extensions;
+#[cfg(not(any(test, feature = "test-support")))]
 mod extensions;
 mod icon;
 mod lifecycle;
 mod provider_model_sync;
 mod runtime;
 #[cfg(test)]
-#[path = "../../../../tests/vendor-acceptance/gateway.rs"]
-mod vendor_auxiliary_tests;
-#[cfg(test)]
-pub(crate) use vendor_auxiliary_tests::create_image_provider;
+pub(crate) use codex_image_provider::create_image_provider;
 
 pub use builder::GatewayBuilder;
 use extensions::configure_gateway_extensions;
@@ -31,12 +36,12 @@ pub struct GatewayExtensions {
     pub mcp_catalog_provider: Option<Arc<dyn crate::mcp::McpCatalogProvider>>,
     pub policy_resolver: Option<Arc<dyn crate::policy::PolicyResolver>>,
     pub project_lifecycle_hook: Option<Arc<dyn crate::project::ProjectLifecycleHook>>,
-    pub worker_delete_guard: Option<Arc<dyn crate::worker::WorkerDeleteGuard>>,
-    pub maintenance_sweep_hook: Option<Arc<dyn crate::worker::MaintenanceSweepHook>>,
-    pub worker_entitlement_provider: Option<Arc<dyn crate::worker::WorkerEntitlementProvider>>,
-    pub worker_admission_policy: Option<Arc<dyn crate::worker::WorkerAdmissionPolicy>>,
-    pub worker_extension_handlers: Vec<Arc<dyn crate::worker::WorkerExtensionHandler>>,
-    pub worker_engine_upstream_source: Option<Arc<dyn crate::worker::WorkerEngineUpstreamSource>>,
+    pub worker_delete_guard: Option<Arc<dyn stravia_worker::WorkerDeleteGuard>>,
+    pub maintenance_sweep_hook: Option<Arc<dyn stravia_worker::MaintenanceSweepHook>>,
+    pub worker_entitlement_provider: Option<Arc<dyn stravia_worker::WorkerEntitlementProvider>>,
+    pub worker_admission_policy: Option<Arc<dyn stravia_worker::WorkerAdmissionPolicy>>,
+    pub worker_extension_handlers: Vec<Arc<dyn stravia_worker::WorkerExtensionHandler>>,
+    pub worker_engine_upstream_source: Option<Arc<dyn stravia_worker::WorkerEngineUpstreamSource>>,
     pub media_preprocessor_backend: Option<Arc<dyn stravia_media::MediaPreprocessorBackend>>,
     pub web_provider_factories: Vec<Arc<dyn stravia_web_access::WebProviderFactory>>,
     pub public_read_fetch_policy_hook:
@@ -93,44 +98,43 @@ pub enum RuntimeStorageKind {
 pub struct PreparedGateway {
     config: GatewayConfig,
     runtime: StorageRuntime,
+    admin_runtime: Option<Arc<dyn crate::admin_seam::AdminRuntimeSeam>>,
 }
 
 pub struct Gateway {
     pub config: GatewayConfig,
     pub storage: DynStorage,
     pub storage_kind: RuntimeStorageKind,
-    pub(crate) client_installation_id: Arc<str>,
-    pub(crate) instance_id: Arc<str>,
-    pub(crate) runtime_cache: crate::runtime_cache::RuntimeCache,
-    pub(crate) http_client: reqwest::Client,
+    pub client_installation_id: Arc<str>,
+    pub instance_id: Arc<str>,
+    pub runtime_cache: crate::runtime_cache::RuntimeCache,
+    pub http_client: reqwest::Client,
     pub(crate) vendor_transport: Arc<crate::plugin::network::transport::VendorTransport>,
     pub(crate) vendor_shapes: Arc<crate::plugin::network::shape::ShapeRegistry>,
     pub(crate) vendor_resolver: Arc<dyn crate::plugin::network::transport::Resolver>,
     pub marketplace: Arc<crate::plugin::marketplace::PluginMarketplace>,
-    pub(crate) vendor_plugins: Arc<crate::plugin::manager::VendorPlugins>,
+    pub vendor_plugins: Arc<crate::plugin::manager::VendorPlugins>,
     pub(crate) vendor_websocket_pool: Arc<crate::plugin::network::VendorWebSocketPool>,
     pub provider_catalog: provider_catalog::ProviderCatalog,
     pub catalog_sync: crate::plugin::catalog_sync::VendorCatalogSync,
-    pub(crate) provider_allowance_state: admin::provider_allowance::ProviderAllowanceState,
-    pub(crate) allowance_samples: admin::provider_allowance::AllowanceSampleStore,
-    pub(crate) principal_admission: Arc<admission::PrincipalAdmission>,
-    pub(crate) project_admission: Arc<admission::ProjectAdmission>,
-    pub(crate) rpm_admission: crate::rpm::TargetAdmission,
+    pub admin_runtime: Arc<parking_lot::RwLock<Arc<dyn crate::admin_seam::AdminRuntimeSeam>>>,
+    pub principal_admission: Arc<admission::PrincipalAdmission>,
+    pub project_admission: Arc<admission::ProjectAdmission>,
+    pub rpm_admission: crate::rpm::TargetAdmission,
     pub model_cache: Arc<tokio::sync::RwLock<router::RouteCache>>,
     pub(crate) cache_affinity: router::cache_affinity::CacheAffinity,
-    pub(crate) route_policy_state: router::RoutePolicyState,
+    pub route_policy_state: router::RoutePolicyState,
     /// Current custom-currency snapshot; replaced after a committed admin write.
-    pub(crate) custom_currency:
-        Arc<parking_lot::RwLock<Option<Arc<crate::pricing::CustomCurrency>>>>,
-    pub(crate) observation: interaction_observation::InteractionObservation,
+    pub custom_currency: Arc<parking_lot::RwLock<Option<Arc<crate::pricing::CustomCurrency>>>>,
+    pub observation: interaction_observation::InteractionObservation,
     /// 全域共享的内存保留期；修改后下一轮扫描生效，无需逐表改写。
-    pub(crate) retention: crate::history_retention::HistoryRetention,
-    pub(crate) history_content: crate::history_retention::ContentGc,
-    pub(crate) auth_sessions: Arc<tokio::sync::RwLock<HashMap<String, AuthSession>>>,
-    pub(crate) agent_definitions: agent::AgentDefinitionRegistry,
-    pub(crate) artifact_store: Option<Arc<dyn stravia_runtime_contract::artifact::ArtifactStore>>,
+    pub retention: crate::history_retention::HistoryRetention,
+    pub history_content: crate::history_retention::ContentGc,
+    pub auth_sessions: Arc<tokio::sync::RwLock<HashMap<String, AuthSession>>>,
+    pub agent_definitions: agent::AgentDefinitionRegistry,
+    pub artifact_store: Option<Arc<dyn stravia_runtime_contract::artifact::ArtifactStore>>,
     pub(crate) upload_grants: Arc<agent::upload_grant::UploadGrantIssuer>,
-    pub(crate) media_derivatives: Option<Arc<stravia_media::MediaDerivativeStore>>,
+    pub media_derivatives: Option<Arc<stravia_media::MediaDerivativeStore>>,
     pub(crate) media_understanding:
         Arc<tokio::sync::RwLock<Option<stravia_media::MediaUnderstandingService>>>,
     pub(crate) media_run_snapshots: stravia_media::MediaRunSnapshotStore,
@@ -139,51 +143,51 @@ pub struct Gateway {
     pub(crate) mcp_catalog_provider: Arc<dyn crate::mcp::McpCatalogProvider>,
     pub(crate) history_markers: Arc<dyn history_marker::HistoryMarkerStore>,
     pub(crate) reasoning_rejections: history_marker::ReasoningRejections,
-    pub(crate) redaction: crate::reversible_redaction::ReversibleRedaction,
+    pub redaction: crate::reversible_redaction::ReversibleRedaction,
     pub(crate) turn_chains: Arc<dyn stravia_runtime_contract::turn_chain::TurnChainStore>,
     pub(crate) generation_chains: generation_chain::GenerationChain,
     pub(crate) compaction: crate::compaction::Compaction,
+    #[cfg(any(test, feature = "test-support"))]
+    pub model_turn: Arc<dyn model_turn::ModelTurnExecutor>,
+    #[cfg(not(any(test, feature = "test-support")))]
     pub(crate) model_turn: Arc<dyn model_turn::ModelTurnExecutor>,
     pub(crate) web_access_run_snapshots: web_access::WebAccessRunSnapshotStore,
-    pub(crate) web_provider_registry: Arc<stravia_web_access::WebProviderRegistry>,
+    pub web_provider_registry: Arc<stravia_web_access::WebProviderRegistry>,
     pub(crate) public_read_fetch_policy_hook:
         Arc<parking_lot::RwLock<Option<Arc<dyn crate::web_access::PublicReadFetchPolicyHook>>>>,
     pub(crate) policy_resolver: Arc<dyn crate::policy::PolicyResolver>,
     pub(crate) web_search_runner_state:
         Arc<tokio::sync::RwLock<Option<stravia_web_search::WebSearchRunner>>>,
-    pub(crate) route_media_mutation: Arc<tokio::sync::Mutex<()>>,
-    pub(crate) update_service: Arc<admin::updates::UpdateService>,
-    pub(crate) _sqlite_pool: Option<SqlitePool>,
-    pub(crate) _postgres_pool: Option<Pool<Postgres>>,
+    pub route_media_mutation: Arc<tokio::sync::Mutex<()>>,
+    pub _sqlite_pool: Option<SqlitePool>,
+    pub _postgres_pool: Option<Pool<Postgres>>,
     pub(crate) history_marker_execution_gate: Arc<tokio::sync::RwLock<()>>,
-    pub(crate) lifecycle: Arc<GatewayLifecycle>,
-    pub(crate) provider_model_sync: Arc<provider_model_sync::ProviderModelSyncRuntime>,
-    pub(crate) oauth_refresh: Arc<crate::admin::OAuthRefreshRuntime>,
-    pub(crate) project_lifecycle_hook:
+    pub lifecycle: Arc<GatewayLifecycle>,
+    pub provider_model_sync: Arc<provider_model_sync::ProviderModelSyncRuntime>,
+    pub project_lifecycle_hook:
         Arc<parking_lot::RwLock<Arc<dyn crate::project::ProjectLifecycleHook>>>,
-    pub(crate) worker_delete_guard:
-        Arc<parking_lot::RwLock<Arc<dyn crate::worker::WorkerDeleteGuard>>>,
-    pub(crate) maintenance_sweep_hook:
-        Arc<parking_lot::RwLock<Arc<dyn crate::worker::MaintenanceSweepHook>>>,
-    pub(crate) worker_entitlement_provider:
-        Arc<parking_lot::RwLock<Arc<dyn crate::worker::WorkerEntitlementProvider>>>,
-    pub(crate) worker_admission_policy:
-        Arc<parking_lot::RwLock<Arc<dyn crate::worker::WorkerAdmissionPolicy>>>,
-    pub(crate) worker_extension_registry:
-        Arc<parking_lot::RwLock<crate::worker::WorkerExtensionRegistry>>,
-    pub(crate) worker_engine_upstream_source:
-        Arc<parking_lot::RwLock<Arc<dyn crate::worker::WorkerEngineUpstreamSource>>>,
-    pub(crate) orphan_ephemeral_cleaner:
-        Arc<parking_lot::RwLock<Arc<dyn crate::worker::OrphanEphemeralFileCleaner>>>,
-    pub(crate) media_preprocessor_backend:
+    pub worker_delete_guard: Arc<parking_lot::RwLock<Arc<dyn stravia_worker::WorkerDeleteGuard>>>,
+    pub maintenance_sweep_hook:
+        Arc<parking_lot::RwLock<Arc<dyn stravia_worker::MaintenanceSweepHook>>>,
+    pub worker_entitlement_provider:
+        Arc<parking_lot::RwLock<Arc<dyn stravia_worker::WorkerEntitlementProvider>>>,
+    pub worker_admission_policy:
+        Arc<parking_lot::RwLock<Arc<dyn stravia_worker::WorkerAdmissionPolicy>>>,
+    pub worker_extension_registry:
+        Arc<parking_lot::RwLock<stravia_worker::WorkerExtensionRegistry>>,
+    pub worker_engine_upstream_source:
+        Arc<parking_lot::RwLock<Arc<dyn stravia_worker::WorkerEngineUpstreamSource>>>,
+    pub orphan_ephemeral_cleaner:
+        Arc<parking_lot::RwLock<Arc<dyn stravia_worker::OrphanEphemeralFileCleaner>>>,
+    pub media_preprocessor_backend:
         Arc<parking_lot::RwLock<Arc<dyn stravia_media::MediaPreprocessorBackend>>>,
-    pub(crate) sidecar_bootstrap: crate::worker::SidecarBootstrapManager,
-    pub(crate) worker_auth: crate::worker::WorkerAuthService,
-    pub(crate) worker_connection_registry: Arc<dyn crate::worker::WorkerConnectionRegistry>,
-    pub(crate) worker_download_scheduler: Arc<crate::worker::WorkerDownloadScheduler>,
-    pub(crate) worker_stream_broker: crate::worker::WorkerStreamBroker,
-    pub(crate) ephemeral_transfer_store: crate::worker::EphemeralTransferStore,
-    pub(crate) worker_transfer_service: crate::worker::WorkerTransferService,
+    pub sidecar_bootstrap: stravia_worker::SidecarBootstrapManager,
+    pub worker_auth: stravia_worker::WorkerAuthService,
+    pub worker_connection_registry: Arc<dyn stravia_worker::WorkerConnectionRegistry>,
+    pub worker_download_scheduler: Arc<stravia_worker::WorkerDownloadScheduler>,
+    pub worker_stream_broker: stravia_worker::WorkerStreamBroker,
+    pub ephemeral_transfer_store: stravia_worker::EphemeralTransferStore,
+    pub worker_transfer_service: stravia_worker::WorkerTransferService,
     lifecycle_owner: bool,
 }
 
@@ -208,8 +212,7 @@ impl Gateway {
             vendor_websocket_pool: Arc::clone(&self.vendor_websocket_pool),
             provider_catalog: self.provider_catalog.clone(),
             catalog_sync: self.catalog_sync.clone(),
-            provider_allowance_state: self.provider_allowance_state.clone(),
-            allowance_samples: self.allowance_samples.clone(),
+            admin_runtime: Arc::clone(&self.admin_runtime),
             principal_admission: Arc::clone(&self.principal_admission),
             project_admission: Arc::clone(&self.project_admission),
             rpm_admission: self.rpm_admission.clone(),
@@ -243,13 +246,11 @@ impl Gateway {
             policy_resolver: Arc::clone(&self.policy_resolver),
             web_search_runner_state: Arc::clone(&self.web_search_runner_state),
             route_media_mutation: Arc::clone(&self.route_media_mutation),
-            update_service: Arc::clone(&self.update_service),
             _sqlite_pool: self._sqlite_pool.clone(),
             _postgres_pool: self._postgres_pool.clone(),
             history_marker_execution_gate: Arc::clone(&self.history_marker_execution_gate),
             lifecycle: Arc::clone(&self.lifecycle),
             provider_model_sync: Arc::clone(&self.provider_model_sync),
-            oauth_refresh: Arc::clone(&self.oauth_refresh),
             project_lifecycle_hook: Arc::clone(&self.project_lifecycle_hook),
             worker_delete_guard: Arc::clone(&self.worker_delete_guard),
             maintenance_sweep_hook: Arc::clone(&self.maintenance_sweep_hook),
@@ -268,6 +269,10 @@ impl Gateway {
             worker_transfer_service: self.worker_transfer_service.clone(),
             lifecycle_owner,
         }
+    }
+
+    pub fn admin_runtime(&self) -> Arc<dyn crate::admin_seam::AdminRuntimeSeam> {
+        Arc::clone(&self.admin_runtime.read())
     }
 
     pub fn background_clone(&self) -> Self {
@@ -298,7 +303,7 @@ impl Gateway {
         crate::project_features::EffectiveProjectConfigResolver::new(self.clone())
     }
 
-    pub fn worker_delete_guard(&self) -> Arc<dyn crate::worker::WorkerDeleteGuard> {
+    pub fn worker_delete_guard(&self) -> Arc<dyn stravia_worker::WorkerDeleteGuard> {
         Arc::clone(&self.worker_delete_guard.read())
     }
 
@@ -312,57 +317,59 @@ impl Gateway {
         self.media_understanding.read().await.clone()
     }
 
-    pub fn maintenance_sweep_hook(&self) -> Arc<dyn crate::worker::MaintenanceSweepHook> {
+    pub fn maintenance_sweep_hook(&self) -> Arc<dyn stravia_worker::MaintenanceSweepHook> {
         Arc::clone(&self.maintenance_sweep_hook.read())
     }
 
-    pub fn worker_entitlement_provider(&self) -> Arc<dyn crate::worker::WorkerEntitlementProvider> {
+    pub fn worker_entitlement_provider(
+        &self,
+    ) -> Arc<dyn stravia_worker::WorkerEntitlementProvider> {
         Arc::clone(&self.worker_entitlement_provider.read())
     }
 
-    pub fn worker_admission_policy(&self) -> Arc<dyn crate::worker::WorkerAdmissionPolicy> {
+    pub fn worker_admission_policy(&self) -> Arc<dyn stravia_worker::WorkerAdmissionPolicy> {
         Arc::clone(&self.worker_admission_policy.read())
     }
 
-    pub fn worker_extension_registry(&self) -> crate::worker::WorkerExtensionRegistry {
+    pub fn worker_extension_registry(&self) -> stravia_worker::WorkerExtensionRegistry {
         self.worker_extension_registry.read().clone()
     }
 
     pub fn worker_engine_upstream_source(
         &self,
-    ) -> Arc<dyn crate::worker::WorkerEngineUpstreamSource> {
+    ) -> Arc<dyn stravia_worker::WorkerEngineUpstreamSource> {
         Arc::clone(&self.worker_engine_upstream_source.read())
     }
 
-    pub fn worker_download_scheduler(&self) -> &Arc<crate::worker::WorkerDownloadScheduler> {
+    pub fn worker_download_scheduler(&self) -> &Arc<stravia_worker::WorkerDownloadScheduler> {
         &self.worker_download_scheduler
     }
 
-    pub fn orphan_ephemeral_cleaner(&self) -> Arc<dyn crate::worker::OrphanEphemeralFileCleaner> {
+    pub fn orphan_ephemeral_cleaner(&self) -> Arc<dyn stravia_worker::OrphanEphemeralFileCleaner> {
         Arc::clone(&self.orphan_ephemeral_cleaner.read())
     }
 
-    pub fn sidecar_bootstrap(&self) -> &crate::worker::SidecarBootstrapManager {
+    pub fn sidecar_bootstrap(&self) -> &stravia_worker::SidecarBootstrapManager {
         &self.sidecar_bootstrap
     }
 
-    pub fn worker_auth(&self) -> &crate::worker::WorkerAuthService {
+    pub fn worker_auth(&self) -> &stravia_worker::WorkerAuthService {
         &self.worker_auth
     }
 
-    pub fn worker_connection_registry(&self) -> &Arc<dyn crate::worker::WorkerConnectionRegistry> {
+    pub fn worker_connection_registry(&self) -> &Arc<dyn stravia_worker::WorkerConnectionRegistry> {
         &self.worker_connection_registry
     }
 
-    pub fn worker_stream_broker(&self) -> &crate::worker::WorkerStreamBroker {
+    pub fn worker_stream_broker(&self) -> &stravia_worker::WorkerStreamBroker {
         &self.worker_stream_broker
     }
 
-    pub fn ephemeral_transfer_store(&self) -> &crate::worker::EphemeralTransferStore {
+    pub fn ephemeral_transfer_store(&self) -> &stravia_worker::EphemeralTransferStore {
         &self.ephemeral_transfer_store
     }
 
-    pub fn worker_transfer_service(&self) -> &crate::worker::WorkerTransferService {
+    pub fn worker_transfer_service(&self) -> &stravia_worker::WorkerTransferService {
         &self.worker_transfer_service
     }
 
@@ -455,8 +462,8 @@ impl Gateway {
         }
 
         let telemetry_cutoff_ms = now_ms.saturating_sub(
-            crate::worker::TELEMETRY_RETENTION_MS
-                .saturating_add(crate::worker::TELEMETRY_RETENTION_SWEEP_GRACE_MS),
+            stravia_worker::TELEMETRY_RETENTION_MS
+                .saturating_add(stravia_worker::TELEMETRY_RETENTION_SWEEP_GRACE_MS),
         );
         if let Err(error) = self
             .storage
@@ -501,7 +508,7 @@ impl Gateway {
         &self.mcp_registry
     }
 
-    pub(crate) fn start_platform_op(
+    pub fn start_platform_op(
         &self,
         domain: impl Into<String>,
         subject_id: Option<String>,
@@ -550,25 +557,13 @@ impl Gateway {
     }
 
     /// 统一解析并校验 `artifact_settings` JSON；缺失时返回默认配置。
-    pub(crate) fn parse_artifact_settings(
+    pub fn parse_artifact_settings(
         raw: Option<&str>,
     ) -> Result<
         stravia_runtime_contract::artifact::ArtifactSettings,
         stravia_runtime_contract::artifact::ArtifactError,
     > {
-        let settings = match raw {
-            Some(value) => {
-                serde_json::from_str::<stravia_runtime_contract::artifact::ArtifactSettings>(value)
-                    .map_err(|error| {
-                        stravia_runtime_contract::artifact::ArtifactError::Invalid(format!(
-                            "Invalid artifact settings: {error}"
-                        ))
-                    })?
-            }
-            None => stravia_runtime_contract::artifact::ArtifactSettings::default(),
-        };
-        settings.validate()?;
-        Ok(settings)
+        stravia_runtime_contract::artifact::ArtifactSettings::parse_json(raw)
     }
 
     /// 统一从存储加载并校验 `artifact_settings`。

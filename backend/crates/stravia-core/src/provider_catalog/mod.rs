@@ -25,11 +25,11 @@ mod source;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use parse::source_reasoning_efforts;
+pub use parse::source_reasoning_efforts;
 use parse::*;
 use persist::*;
-pub(crate) use pricing::{CanonicalModelIndex, OfficialPriceIdentity, has_model_prices};
-pub(crate) use source::icon_content_type;
+pub use pricing::{CanonicalModelIndex, OfficialPriceIdentity, has_model_prices};
+pub use source::icon_content_type;
 pub use source::{CatalogSource, HttpCatalogSource};
 
 pub const CATALOG_BASE_URL: &str = "https://models.stravia.cn";
@@ -174,7 +174,7 @@ impl ProviderCatalog {
     }
 
     /// 创建与运行时共用来源规则；缺省值由 Profile 决定，不取决于管理请求的创建分支。
-    pub(crate) async fn resolve_models_source<'a>(
+    pub async fn resolve_models_source<'a>(
         &self,
         descriptor: &'a stravia_vendor_sdk::ProviderDescriptor,
         channel_id: &str,
@@ -328,7 +328,7 @@ impl ProviderCatalog {
     /// revision. The body was fetched by `sync-catalog` in the revision the
     /// snapshot already confirms; a provider absent from the index cannot
     /// acquire a scope.
-    pub(crate) async fn install_provider_scope(
+    pub async fn install_provider_scope(
         &self,
         provider_id: &str,
         body: &[u8],
