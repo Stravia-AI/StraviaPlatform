@@ -349,6 +349,18 @@ impl VendorPlugins {
             .ok_or_else(|| anyhow::anyhow!("vendor plugin is unavailable"))
     }
 
+    /// Read whether the installed profile supports transparent image backgrounds.
+    pub(crate) fn supports_transparent_image_background(
+        &self,
+        vendor_id: &str,
+    ) -> anyhow::Result<bool> {
+        resolved_entry(&self.entries.read(), vendor_id)
+            .and_then(|entry| entry.loaded.as_ref())
+            .and_then(|plugin| plugin.component.descriptor().provider(vendor_id))
+            .map(|profile| profile.supports_transparent_image_background)
+            .ok_or_else(|| anyhow::anyhow!("vendor plugin is unavailable"))
+    }
+
     /// Replace the base vendor's reported provider set with the profiles the
     /// guest derived from the latest catalog snapshot. The swap only changes
     /// the effective descriptor view — the compiled component, install record

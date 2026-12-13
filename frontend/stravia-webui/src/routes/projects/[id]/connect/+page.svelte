@@ -53,6 +53,7 @@ import {
   type GeminiImageMode,
   type GeminiImageSize,
   type OmpSettings,
+  type OpenAiImageBackground,
   type OpenAiImageResponseFormat,
   type OpenAiImageSize,
 } from '#lib/connect.js'
@@ -420,12 +421,18 @@ const selectedCodeProtocolInfo = $derived(
 const openAiImageSizes: readonly { value: OpenAiImageSize; label: () => string }[] = [
   { value: 'auto', label: () => m.connect_image_size_auto() },
   { value: '1024x1024', label: () => '1024x1024 (1:1 · 1K)' },
-  { value: '1024x1536', label: () => '1024x1536 (3:4 · 1K)' },
-  { value: '1536x1024', label: () => '1536x1024 (4:3 · 1K)' },
+  { value: '1024x1536', label: () => '1024x1536 (2:3 · 1K)' },
+  { value: '1536x1024', label: () => '1536x1024 (3:2 · 1K)' },
   { value: '1792x1024', label: () => '1792x1024 (16:9 · 1K)' },
   { value: '1024x1792', label: () => '1024x1792 (9:16 · 1K)' },
   { value: '2048x2048', label: () => '2048x2048 (1:1 · 2K)' },
   { value: '4096x4096', label: () => '4096x4096 (1:1 · 4K)' },
+]
+
+const openAiImageBackgrounds: readonly { value: OpenAiImageBackground; label: () => string }[] = [
+  { value: 'auto', label: () => m.connect_image_background_auto() },
+  { value: 'opaque', label: () => m.connect_image_background_opaque() },
+  { value: 'transparent', label: () => m.connect_image_background_transparent() },
 ]
 
 const openAiResponseFormats: readonly { value: OpenAiImageResponseFormat; label: () => string }[] = [
@@ -438,7 +445,7 @@ const geminiImageModes: readonly { value: GeminiImageMode; label: () => string }
   { value: 'image-to-image', label: () => m.connect_gemini_image_mode_i2i() },
 ]
 
-const geminiAspectRatios: readonly GeminiImageAspectRatio[] = ['1:1', '3:4', '4:3', '9:16', '16:9']
+const geminiAspectRatios: readonly GeminiImageAspectRatio[] = ['1:1', '2:3', '3:2', '3:4', '4:3', '9:16', '16:9']
 const geminiImageSizes: readonly GeminiImageSize[] = ['1K', '2K', '4K']
 
 const claudeMappingRows = [
@@ -925,6 +932,38 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
                       <Select.Content>
                         <Select.Group>
                           {#each openAiImageSizes as opt (opt.value)}<Select.Item value={opt.value} label={opt.label()}>
+                              {opt.label()}
+                            </Select.Item>{/each}
+                        </Select.Group>
+                      </Select.Content>
+                    </Select.Root>
+                  </ConnectControlRow>
+
+                  <ConnectControlRow
+                    label={m.connect_image_background()}
+                    labelFor="code-image-background"
+                    hint={codeImageOptions.background === 'transparent'
+                      ? m.connect_image_background_transparent_hint()
+                      : undefined}>
+                    <Select.Root
+                      type="single"
+                      bind:value={
+                        () => codeImageOptions.background,
+                        (value: string) => {
+                          codeImageOptions.background = value as OpenAiImageBackground
+                        }
+                      }>
+                      <Select.Trigger id="code-image-background" class="w-full min-w-0">
+                        <span class="truncate">
+                          {openAiImageBackgrounds.find((opt) => opt.value === codeImageOptions.background)?.label() ??
+                            codeImageOptions.background}
+                        </span>
+                      </Select.Trigger>
+                      <Select.Content>
+                        <Select.Group>
+                          {#each openAiImageBackgrounds as opt (opt.value)}<Select.Item
+                              value={opt.value}
+                              label={opt.label()}>
                               {opt.label()}
                             </Select.Item>{/each}
                         </Select.Group>

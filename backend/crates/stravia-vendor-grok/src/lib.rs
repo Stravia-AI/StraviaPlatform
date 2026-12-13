@@ -160,6 +160,8 @@ pub fn descriptor() -> VendorDescriptor {
             website: None,
             implementation: None,
             image_reference_limits: Default::default(),
+            default_image_reference_limit: None,
+            supports_transparent_image_background: false,
             config_groups: Vec::new(),
             config_fields: Vec::new(),
             network: NetworkDeclaration {

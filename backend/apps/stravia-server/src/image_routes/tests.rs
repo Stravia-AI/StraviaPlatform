@@ -358,6 +358,58 @@ async fn openai_images_edits_parses_multipart_and_rejects_mask_and_overflow() {
             .unwrap()
             .contains("maximum: 5")
     );
+
+    // 3. transparent + output_format=jpeg -> 400 invalid_request_error on output_format
+    let response = fixture
+        .app
+        .clone()
+        .oneshot(
+            Request::post("/v1/images/generations")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {}", fixture.api_key))
+                .body(Body::from(
+                    json!({
+                        "model": "img-route",
+                        "prompt": "transparent icon",
+                        "background": "transparent",
+                        "output_format": "jpeg"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (status, body) = read_json(response).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+    assert_eq!(body["error"]["param"], "output_format");
+
+    // 4. transparent background against minimax-only route -> 400 unsupported_parameter on background
+    let response = fixture
+        .app
+        .clone()
+        .oneshot(
+            Request::post("/v1/images/generations")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {}", fixture.api_key))
+                .body(Body::from(
+                    json!({
+                        "model": "img-route",
+                        "prompt": "transparent icon",
+                        "background": "transparent",
+                        "output_format": "png"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (status, body) = read_json(response).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"]["code"], "unsupported_parameter");
+    assert_eq!(body["error"]["param"], "background");
 }
 
 #[tokio::test]

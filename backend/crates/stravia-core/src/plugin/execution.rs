@@ -2760,6 +2760,8 @@ mod tests {
             channels: Vec::new(),
             capabilities: BTreeSet::new(),
             image_reference_limits: BTreeMap::new(),
+            default_image_reference_limit: None,
+            supports_transparent_image_background: false,
             config_groups: Vec::new(),
             config_fields: vec![
                 stravia_vendor_sdk::ConfigField {

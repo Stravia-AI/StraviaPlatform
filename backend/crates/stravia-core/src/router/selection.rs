@@ -53,6 +53,8 @@ pub(crate) enum SelectionError {
         requested: usize,
         supported: usize,
     },
+    /// No enabled image-output Target supports transparent image backgrounds.
+    TransparentBackgroundUnsupported,
     /// Allowance suspension mixed with other eligibility exclusions.
     MixedAllowanceExclusions,
     AllowanceSuspended,
@@ -90,6 +92,10 @@ impl SelectionError {
                     "No Target on this Route supports {requested} reference images (maximum: {supported})"
                 ),
             ),
+            Self::TransparentBackgroundUnsupported => ModelTurnError::new(
+                "transparent_background_unsupported",
+                "No Target on this Route supports transparent image background",
+            ),
             Self::MixedAllowanceExclusions => crate::model_turn::mixed_allowance_exclusions_error(),
             Self::AllowanceSuspended => crate::model_turn::allowance_suspended_error(),
             Self::AccountHeld => crate::model_turn::account_held_error(),
@@ -110,6 +116,13 @@ impl SelectionError {
 }
 
 #[derive(Clone)]
+struct ImageRouteRequirements {
+    plugins: Arc<VendorPlugins>,
+    reference_count: usize,
+    requires_transparent_background: bool,
+}
+
+#[derive(Clone)]
 pub(crate) struct RouteSelector {
     storage: DynStorage,
     cache_affinity: CacheAffinity,
@@ -119,7 +132,7 @@ pub(crate) struct RouteSelector {
     /// fields are converted into USD at this rate before deriving weights.
     custom_currency: Arc<parking_lot::RwLock<Option<Arc<crate::pricing::CustomCurrency>>>>,
     worker_registry: Option<Arc<dyn WorkerConnectionRegistry>>,
-    image_references: Option<(Arc<VendorPlugins>, usize)>,
+    image_requirements: Option<ImageRouteRequirements>,
 }
 
 #[derive(Default)]
@@ -144,7 +157,7 @@ impl RouteSelector {
             policy_state,
             custom_currency,
             worker_registry: None,
-            image_references: None,
+            image_requirements: None,
         }
     }
 
@@ -156,23 +169,32 @@ impl RouteSelector {
         self
     }
 
-    /// Apply the live vendor model limits before priority, cooldown, and RPM selection.
-    pub(crate) fn with_image_references(
+    /// Apply live vendor image requirements (reference limit and transparent
+    /// background capability) before priority, cooldown, and RPM selection.
+    pub(crate) fn with_image_requirements(
         mut self,
         plugins: &Arc<VendorPlugins>,
-        count: usize,
+        reference_count: usize,
+        requires_transparent_background: bool,
     ) -> Self {
-        self.image_references = (count > 0).then(|| (Arc::clone(plugins), count));
+        self.image_requirements =
+            (reference_count > 0 || requires_transparent_background).then(|| {
+                ImageRouteRequirements {
+                    plugins: Arc::clone(plugins),
+                    reference_count,
+                    requires_transparent_background,
+                }
+            });
         self
     }
 
-    /// Check the same eligibility used at dispatch before fetching or decoding images.
-    pub(crate) async fn check_image_references(
+    /// Check the same image eligibility used at dispatch before fetching or decoding images.
+    pub(crate) async fn check_image_requirements(
         &self,
         route: &RouteConfig,
     ) -> Result<(), ModelTurnError> {
-        if self.image_references.is_some() {
-            self.modality_eligible_targets(route, true)
+        if let Some(requirements) = &self.image_requirements {
+            self.modality_eligible_targets(route, requirements.reference_count > 0)
                 .await
                 .map_err(SelectionError::into_model_error)?;
         }
@@ -930,6 +952,7 @@ impl RouteSelector {
         let mut eligibility = TargetEligibility::default();
         let mut provider_state_by_id: HashMap<&str, (bool, Option<String>)> = HashMap::new();
         let mut max_supported = 0;
+        let mut any_transparent_supported = false;
         let mut worker_models_cache: HashMap<String, Vec<WorkerModelRecord>> = HashMap::new();
         let mut worker_records_cache: HashMap<String, Option<stravia_worker::WorkerRecord>> =
             HashMap::new();
@@ -960,7 +983,7 @@ impl RouteSelector {
                                         stravia_media::platform::supports_image(&modalities.input)
                                     }))
                     }) {
-                        if let Some((plugins, count)) = &self.image_references {
+                        if let Some(requirements) = &self.image_requirements {
                             let (is_enabled, vendor) =
                                 match provider_state_by_id.entry(provider_id.as_str()) {
                                     std::collections::hash_map::Entry::Occupied(entry) => {
@@ -993,17 +1016,30 @@ impl RouteSelector {
                                         "Target Provider has no Vendor plugin"
                                     ))
                                 })?;
-                            let selector = model
-                                .metadata
-                                .extensions
-                                .get("selector")
-                                .and_then(serde_json::Value::as_str);
-                            let max = plugins
-                                .max_image_references(vendor, model_id.as_str(), selector)
-                                .map_err(SelectionError::SchedulingEvidence)?;
-                            max_supported = max_supported.max(max);
-                            if *count > max {
-                                continue;
+                            if requirements.requires_transparent_background {
+                                let supports_transparent = requirements
+                                    .plugins
+                                    .supports_transparent_image_background(vendor)
+                                    .map_err(SelectionError::SchedulingEvidence)?;
+                                if !supports_transparent {
+                                    continue;
+                                }
+                                any_transparent_supported = true;
+                            }
+                            if requirements.reference_count > 0 {
+                                let selector = model
+                                    .metadata
+                                    .extensions
+                                    .get("selector")
+                                    .and_then(serde_json::Value::as_str);
+                                let max = requirements
+                                    .plugins
+                                    .max_image_references(vendor, model_id.as_str(), selector)
+                                    .map_err(SelectionError::SchedulingEvidence)?;
+                                max_supported = max_supported.max(max);
+                                if requirements.reference_count > max {
+                                    continue;
+                                }
                             }
                         }
                         if model.model_id != model_id.as_str() {
@@ -1019,7 +1055,12 @@ impl RouteSelector {
                     engine_id,
                     model_id,
                 } => {
-                    if requires_image {
+                    if requires_image
+                        || self
+                            .image_requirements
+                            .as_ref()
+                            .is_some_and(|req| req.requires_transparent_background)
+                    {
                         eligibility
                             .worker_targets
                             .insert(key, WorkerTargetSchedulingState::default());
@@ -1044,13 +1085,16 @@ impl RouteSelector {
                 }
             }
         }
-        if let Some((_, count)) = &self.image_references
-            && *count > max_supported
-        {
-            return Err(SelectionError::ImageReferenceLimitExceeded {
-                requested: *count,
-                supported: max_supported,
-            });
+        if let Some(requirements) = &self.image_requirements {
+            if requirements.requires_transparent_background && !any_transparent_supported {
+                return Err(SelectionError::TransparentBackgroundUnsupported);
+            }
+            if requirements.reference_count > 0 && requirements.reference_count > max_supported {
+                return Err(SelectionError::ImageReferenceLimitExceeded {
+                    requested: requirements.reference_count,
+                    supported: max_supported,
+                });
+            }
         }
         Ok(eligibility)
     }

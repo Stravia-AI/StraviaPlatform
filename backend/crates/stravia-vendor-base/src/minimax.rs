@@ -265,6 +265,12 @@ fn build_request(
     if request.prompt.trim().is_empty() {
         return Err(invalid("MiniMax image prompt is empty"));
     }
+    if request.background == Some(stravia_vendor_sdk::MediaImageBackground::Transparent) {
+        return Err(common::plugin_error(
+            ErrorKind::Unsupported,
+            "MiniMax image generation does not support transparent background",
+        ));
+    }
     let limit = stravia_vendor_sdk::resolve_image_reference_limit(model, selector, |model_id| {
         IMAGE_REFERENCE_LIMITS
             .iter()
@@ -639,6 +645,7 @@ mod tests {
             ],
             aspect_ratio: Some(MediaImageAspectRatio::Wide),
             resolution: Some(MediaImageResolution::FourK),
+            background: None,
         };
         let body: Value =
             serde_json::from_slice(&build_request("manual-model", None, &request).unwrap())
@@ -647,6 +654,20 @@ mod tests {
             body,
             json!({"model":"manual-model","prompt":" prompt ","n":1,"stream":false,"response_format":"b64_json","output_format":"jpeg","aspect_ratio":"16:9","area":"4K","images":[{"image_url":"data:image/png;base64,AQ=="},{"image_url":"data:image/webp;base64,Ag=="}]})
         );
+
+        let transparent = MediaImageRequest {
+            prompt: "logo".into(),
+            references: vec![],
+            aspect_ratio: Some(MediaImageAspectRatio::Portrait2x3),
+            resolution: None,
+            background: Some(stravia_vendor_sdk::MediaImageBackground::Transparent),
+        };
+        assert!(matches!(
+            build_request("manual-model", None, &transparent)
+                .unwrap_err()
+                .kind,
+            ErrorKind::Unsupported
+        ));
     }
 
     #[test]

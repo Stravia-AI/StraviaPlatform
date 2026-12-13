@@ -11,13 +11,15 @@ export type CodeProtocol = GatewayProtocol | ImageCodeProtocol
 export type OpenAiImageSize =
   'auto' | '1024x1024' | '1024x1536' | '1536x1024' | '1792x1024' | '1024x1792' | '2048x2048' | '4096x4096'
 export type OpenAiImageResponseFormat = 'b64_json' | 'url'
+export type OpenAiImageBackground = 'auto' | 'opaque' | 'transparent'
 export type GeminiImageMode = 'text-to-image' | 'image-to-image'
-export type GeminiImageAspectRatio = '1:1' | '3:4' | '4:3' | '9:16' | '16:9'
+export type GeminiImageAspectRatio = '1:1' | '2:3' | '3:2' | '3:4' | '4:3' | '9:16' | '16:9'
 export type GeminiImageSize = '1K' | '2K' | '4K'
 
 export interface CodeImageOptions {
   size: OpenAiImageSize
   responseFormat: OpenAiImageResponseFormat
+  background: OpenAiImageBackground
   n: number
   geminiMode: GeminiImageMode
   geminiAspectRatio: GeminiImageAspectRatio
@@ -29,6 +31,7 @@ export interface CodeImageOptions {
 export const DEFAULT_CODE_IMAGE_OPTIONS: Readonly<CodeImageOptions> = {
   size: '1024x1024',
   responseFormat: 'b64_json',
+  background: 'auto',
   n: 1,
   geminiMode: 'text-to-image',
   geminiAspectRatio: '1:1',
@@ -330,6 +333,7 @@ export function buildCode(params: {
   if (protocol === 'openai-images-generations') {
     const prompt = 'A wooden cabin beside a snow-capped mountain at sunrise'
     const sizeArg = img.size === 'auto' ? '' : img.size
+    const bgArg = img.background === 'auto' ? '' : img.background
     if (language === 'curl') {
       const authHeader = apiKey ? `  -H "Authorization: Bearer ${apiKey}" \\\n` : ''
       const payload: Record<string, unknown> = {
@@ -337,6 +341,7 @@ export function buildCode(params: {
         prompt,
         n: img.n,
         ...(sizeArg ? { size: sizeArg } : {}),
+        ...(bgArg ? { background: bgArg } : {}),
         response_format: img.responseFormat,
       }
       return `curl ${host}/v1/images/generations \\
@@ -345,6 +350,7 @@ ${authHeader}  -H "Content-Type: application/json" \\
     }
     if (language === 'python') {
       const sizeLine = sizeArg ? `    size="${sizeArg}",\n` : ''
+      const bgLine = bgArg ? `    background="${bgArg}",\n` : ''
       const readLine =
         img.responseFormat === 'url'
           ? 'print([item.url for item in response.data])'
@@ -357,11 +363,12 @@ response = client.images.generate(
     model="${model}",
     prompt="${prompt}",
     n=${img.n},
-${sizeLine}    response_format="${img.responseFormat}",
+${sizeLine}${bgLine}    response_format="${img.responseFormat}",
 )
 ${readLine}`
     }
     const sizeLine = sizeArg ? `  size: "${sizeArg}",\n` : ''
+    const bgLine = bgArg ? `  background: "${bgArg}",\n` : ''
     const returnLine =
       img.responseFormat === 'url'
         ? 'return response.data?.map((item) => item.url);'
@@ -374,7 +381,7 @@ const response = await client.images.generate({
   model: "${model}",
   prompt: "${prompt}",
   n: ${img.n},
-${sizeLine}  response_format: "${img.responseFormat}",
+${sizeLine}${bgLine}  response_format: "${img.responseFormat}",
 });
 ${returnLine}`
   }
@@ -382,18 +389,21 @@ ${returnLine}`
   if (protocol === 'openai-images-edits') {
     const prompt = 'Keep the cabin in the reference image and change the background to snow mountains'
     const sizeArg = img.size === 'auto' ? '' : img.size
+    const bgArg = img.background === 'auto' ? '' : img.background
     if (language === 'curl') {
       const authHeader = apiKey ? `  -H "Authorization: Bearer ${apiKey}" \\\n` : ''
       const sizeLine = sizeArg ? `  -F "size=${sizeArg}" \\\n` : ''
+      const bgLine = bgArg ? `  -F "background=${bgArg}" \\\n` : ''
       return `curl ${host}/v1/images/edits \\
 ${authHeader}  -F "model=${model}" \\
   -F "prompt=${prompt}" \\
   -F "image[]=@./reference.png" \\
   -F "n=${img.n}" \\
-${sizeLine}  -F "response_format=${img.responseFormat}"`
+${sizeLine}${bgLine}  -F "response_format=${img.responseFormat}"`
     }
     if (language === 'python') {
       const sizeLine = sizeArg ? `    size="${sizeArg}",\n` : ''
+      const bgLine = bgArg ? `        background="${bgArg}",\n` : ''
       const readLine =
         img.responseFormat === 'url'
           ? 'print([item.url for item in response.data])'
@@ -408,11 +418,12 @@ with open("reference.png", "rb") as ref_image:
         image=[ref_image],
         prompt="${prompt}",
         n=${img.n},
-${sizeLine}        response_format="${img.responseFormat}",
+${sizeLine}${bgLine}        response_format="${img.responseFormat}",
     )
 ${readLine}`
     }
     const sizeLine = sizeArg ? `  size: "${sizeArg}",\n` : ''
+    const bgLine = bgArg ? `  background: "${bgArg}",\n` : ''
     const returnLine =
       img.responseFormat === 'url'
         ? 'return response.data?.map((item) => item.url);'
@@ -428,7 +439,7 @@ const response = await client.images.edit({
   image: [refImage],
   prompt: "${prompt}",
   n: ${img.n},
-${sizeLine}  response_format: "${img.responseFormat}",
+${sizeLine}${bgLine}  response_format: "${img.responseFormat}",
 });
 ${returnLine}`
   }

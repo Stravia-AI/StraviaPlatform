@@ -105,10 +105,9 @@ pub fn descriptor() -> VendorDescriptor {
         kind: VendorKind::Dedicated,
         providers: vec![ProviderDescriptor {
             provider_id: VENDOR_ID.into(),
-            image_reference_limits: media_generation::IMAGE_REFERENCE_LIMITS
-                .iter()
-                .map(|&(model, limit)| (model.to_owned(), limit))
-                .collect(),
+            image_reference_limits: Default::default(),
+            default_image_reference_limit: Some(media_generation::IMAGE_REFERENCE_LIMIT),
+            supports_transparent_image_background: false,
             catalog_id: None,
             icon_svg: Some(include_str!("assets/antigravity.svg").into()),
             display_name: "Antigravity".into(),

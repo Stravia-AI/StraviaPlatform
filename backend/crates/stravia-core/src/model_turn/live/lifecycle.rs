@@ -262,6 +262,7 @@ impl Operation<'_, '_> {
                     .as_ref()
                     .is_some_and(|plan| plan.mode == MediaRoutingMode::Native),
                 image_reference_count: 0,
+                requires_transparent_image_background: false,
             }),
         };
         if std::mem::take(&mut prepared.continuation_send_reset) {

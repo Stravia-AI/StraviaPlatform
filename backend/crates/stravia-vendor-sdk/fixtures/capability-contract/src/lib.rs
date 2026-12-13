@@ -159,6 +159,8 @@ impl VendorGuest for CapabilityContractVendor {
                 website: None,
                 implementation: None,
                 image_reference_limits: Default::default(),
+                default_image_reference_limit: None,
+                supports_transparent_image_background: false,
                 config_groups: if profile == Profile::BaseOlder {
                     vec![ConfigGroup {
                         id: "authentication".into(),

@@ -76,9 +76,9 @@ pub use guest::{
     CatalogSyncRequest, ConfigValidationMode, ConfigValidationRequest, ConfigValidationResponse,
     ConnectionCheckRequest, ConnectionCheckResponse, ConnectionCheckVerification, DiscoverRequest,
     DiscoverResponse, DiscoveredModel, ErrorKind, MediaArtifact, MediaImageAspectRatio,
-    MediaImageRequest, MediaImageResolution, MediaImageResponse, MediaReference, ModelAllowance,
-    ModelErrorKind, ModelMetadata, Operation, OperationInput, OperationOutput, PluginError,
-    ProviderSnapshot, SearchRequest, SearchResponse, SearchSource,
+    MediaImageBackground, MediaImageRequest, MediaImageResolution, MediaImageResponse,
+    MediaReference, ModelAllowance, ModelErrorKind, ModelMetadata, Operation, OperationInput,
+    OperationOutput, PluginError, ProviderSnapshot, SearchRequest, SearchResponse, SearchSource,
     TRANSPORT_PREFERENCE_METADATA_KEY, TransportFailure, TransportPreference, UpstreamFailure,
     ValidationIssue, VendorGuest,
 };

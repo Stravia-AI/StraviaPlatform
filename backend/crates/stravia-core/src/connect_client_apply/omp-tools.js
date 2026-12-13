@@ -7,6 +7,9 @@ import { isAbsolute, relative, resolve, sep } from 'node:path';
 const toolMiB = 1024 * 1024;
 const imageByteLimit = 32 * toolMiB;
 const imageReferenceLimit = 16; // Largest supported direct image route; the gateway checks the chosen route.
+const imageAspectRatios = ['1:1', '2:3', '3:2', '3:4', '4:3', '9:16', '16:9'];
+const imageResolutions = ['1K', '2K', '4K'];
+const imageBackgrounds = ['auto', 'opaque', 'transparent'];
 
 // A redirect or retry could send the user's inputs elsewhere or bill a second call.
 async function postStraviaTool(config, path, body, signal, minutes, byteLimit) {
@@ -158,15 +161,27 @@ async function saveStraviaImage(bytes, format) {
 }
 
 async function generateStraviaImage(config, allowedModels, params, signal, ctx) {
-  const { model, prompt, reference_images: paths = [] } = params;
+  const { model, prompt, aspect_ratio, resolution, background, reference_images: paths = [] } = params;
   if (typeof model !== 'string' || !model.trim() || !allowedModels.has(model)) {
     throw new Error('Choose an available Stravia image model ID');
   }
   if (typeof prompt !== 'string' || !prompt.trim()) throw new Error('Provide a non-blank image prompt');
+  if (aspect_ratio !== undefined && !imageAspectRatios.includes(aspect_ratio)) {
+    throw new Error(`aspect_ratio must be one of ${imageAspectRatios.join(', ')}`);
+  }
+  if (resolution !== undefined && !imageResolutions.includes(resolution)) {
+    throw new Error(`resolution must be one of ${imageResolutions.join(', ')}`);
+  }
+  if (background !== undefined && !imageBackgrounds.includes(background)) {
+    throw new Error(`background must be one of ${imageBackgrounds.join(', ')}`);
+  }
   if (!Array.isArray(paths) || paths.length > imageReferenceLimit) {
     throw new Error(`Provide at most ${imageReferenceLimit} reference images`);
   }
   const fields = { model, prompt, n: 1, response_format: 'b64_json' };
+  if (aspect_ratio !== undefined) fields.aspect_ratio = aspect_ratio;
+  if (resolution !== undefined) fields.resolution = resolution;
+  if (background !== undefined) fields.background = background;
   const body = paths.length ? await straviaEditBody(fields, paths, ctx.cwd, signal) : fields;
   const endpoint = paths.length ? 'images/edits' : 'images/generations';
   const result = await postStraviaTool(config, endpoint, body, signal, 10, 46 * toolMiB);
@@ -230,6 +245,18 @@ export function registerStraviaImageGeneration(pi, config, imageModels) {
           description: 'Exact Stravia image model ID to use.',
         },
         prompt: { type: 'string', minLength: 1 },
+        aspect_ratio: {
+          type: 'string', enum: imageAspectRatios,
+          description: 'Preferred output aspect ratio (provider preference, not a strict guarantee).',
+        },
+        resolution: {
+          type: 'string', enum: imageResolutions,
+          description: 'Preferred output resolution tier (provider preference, not a strict guarantee).',
+        },
+        background: {
+          type: 'string', enum: imageBackgrounds,
+          description: 'Background transparency preference; "transparent" only routes to targets supporting transparent backgrounds.',
+        },
         reference_images: {
           type: 'array', maxItems: imageReferenceLimit, items: { type: 'string', minLength: 1 },
           description: 'Ordered workspace files to upload: PNG, JPEG or WebP, no links, 32 MiB each, 160 MiB total. The selected route may impose lower limits.',

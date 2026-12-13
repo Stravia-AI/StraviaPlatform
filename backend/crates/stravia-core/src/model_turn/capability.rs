@@ -228,7 +228,11 @@ impl Gateway {
         Ok(())
     }
 
-    fn independent_vendor_selector(&self, image_reference_count: usize) -> RouteSelector {
+    fn independent_vendor_selector(
+        &self,
+        image_reference_count: usize,
+        requires_transparent_background: bool,
+    ) -> RouteSelector {
         RouteSelector::new(
             self.storage.clone(),
             self.cache_affinity.clone(),
@@ -237,20 +241,26 @@ impl Gateway {
             self.custom_currency.clone(),
         )
         .with_worker_registry(self.worker_connection_registry.clone())
-        .with_image_references(&self.vendor_plugins, image_reference_count)
+        .with_image_requirements(
+            &self.vendor_plugins,
+            image_reference_count,
+            requires_transparent_background,
+        )
     }
 
-    /// Reject unsupported image counts before acquiring the reference bytes.
-    pub(crate) async fn validate_vendor_image_references(
+    /// Reject unsupported image reference counts or transparent background requests
+    /// before acquiring the reference bytes.
+    pub(crate) async fn validate_vendor_image_request(
         &self,
         route: &RouteConfig,
         count: usize,
+        requires_transparent_background: bool,
     ) -> Result<(), super::ModelTurnError> {
-        if count == 0 {
+        if count == 0 && !requires_transparent_background {
             return Ok(());
         }
-        self.independent_vendor_selector(count)
-            .check_image_references(route)
+        self.independent_vendor_selector(count, requires_transparent_background)
+            .check_image_requirements(route)
             .await
     }
 
@@ -283,16 +293,22 @@ impl Gateway {
         .await?;
         self.validate_vendor_route_capability(route, capability).await?;
 
-        let image_reference_count = match &request {
-            VendorRequest::MediaImage(request) => request.references.len(),
-            _ => 0,
+        let (image_reference_count, requires_transparent_image_background) = match &request {
+            VendorRequest::MediaImage(request) => (
+                request.references.len(),
+                request.background == Some(stravia_vendor_sdk::MediaImageBackground::Transparent),
+            ),
+            _ => (0, false),
         };
         let requires_image = image_reference_count > 0;
         let estimated_input_tokens = estimated_input_tokens(&request);
         let mut capability_observation =
             CapabilityObservation::new(context.observer.clone(), route, estimated_input_tokens);
 
-        let selector = self.independent_vendor_selector(image_reference_count);
+        let selector = self.independent_vendor_selector(
+            image_reference_count,
+            requires_transparent_image_background,
+        );
         let mut last_error: Option<RouteFailure> = None;
         let mut vendor_leases: BTreeMap<String, PreparedVendorExecution> = BTreeMap::new();
         let mut excluded = std::collections::HashSet::new();
@@ -475,7 +491,9 @@ impl Gateway {
                     target_provider_id.as_str(),
                     target_model_id.as_str(),
                     capability,
-                ).await? || (image_reference_count > 0 && prepared.as_ref().is_some_and(|execution| {
+                ).await? || (requires_transparent_image_background && prepared.as_ref().is_some_and(|execution| {
+                    !execution.descriptor().supports_transparent_image_background
+                })) || (image_reference_count > 0 && prepared.as_ref().is_some_and(|execution| {
                     let selector = execution.provider().model_metadata.as_ref()
                         .and_then(|metadata| metadata.selector.as_deref());
                     image_reference_count > execution.descriptor().max_image_references_for(target_model_id.as_str(), selector)
@@ -531,6 +549,7 @@ impl Gateway {
                             requires_video: false,
                             requires_image,
                             image_reference_count,
+                            requires_transparent_image_background,
                         }),
                     });
                     attempt_context.model_turn_id = Some(capability_observation.id.clone());

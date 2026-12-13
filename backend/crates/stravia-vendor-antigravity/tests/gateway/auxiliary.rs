@@ -138,6 +138,7 @@ async fn antigravity_independent_image_recovery_case(
             references: Vec::new(),
             aspect_ratio: None,
             resolution: None,
+            background: None,
         }),
         stravia_core::plugin::VendorCallContext::new(
             stravia_runtime_contract::CancellationToken::new(),

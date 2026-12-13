@@ -10,8 +10,8 @@ use stravia_runtime_contract::{
     protocol::ir::{AiItem, AiRequest, ContentBlock, MediaSource, MessageContent, Role},
 };
 use stravia_vendor_sdk::{
-    MediaArtifact, MediaImageAspectRatio, MediaImageRequest, MediaImageResolution, MediaReference,
-    OperationOutput,
+    MediaArtifact, MediaImageAspectRatio, MediaImageBackground, MediaImageRequest,
+    MediaImageResolution, MediaReference, OperationOutput,
 };
 
 use super::{GenerationError, config};
@@ -47,6 +47,8 @@ pub(crate) struct ImageInput {
     aspect_ratio: Option<MediaImageAspectRatio>,
     #[serde(default, deserialize_with = "optional_non_null")]
     resolution: Option<MediaImageResolution>,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    background: Option<MediaImageBackground>,
     #[serde(default, deserialize_with = "optional_non_null")]
     reference_images: Option<Vec<String>>,
 }
@@ -329,7 +331,11 @@ async fn generate_image_parsed(
     .await?;
     check_execution(&cancellation, deadline)?;
     gateway
-        .validate_vendor_image_references(&route, references.len())
+        .validate_vendor_image_request(
+            &route,
+            references.len(),
+            input.background == Some(MediaImageBackground::Transparent),
+        )
         .await
         .map_err(|error| vendor_route_error(error.into(), &cancellation, deadline, None))?;
     let download_settings = crate::media::ingest::settings(gateway)
@@ -385,6 +391,7 @@ async fn generate_image_parsed(
                     references,
                     aspect_ratio: input.aspect_ratio,
                     resolution: input.resolution,
+                    background: input.background,
                 };
                 let mut context = VendorCallContext::new(
                     cancellation,
@@ -806,12 +813,15 @@ pub(super) fn vendor_route_error(
         _ => {
             if let Some(error) =
                 error.downcast_ref::<stravia_runtime_contract::model_turn::ModelTurnError>()
-                && error.code == "reference_image_limit_exceeded"
+                && let Some(code) = match error.code.as_str() {
+                    "reference_image_limit_exceeded" => Some("reference_image_limit_exceeded"),
+                    "transparent_background_unsupported" => {
+                        Some("transparent_background_unsupported")
+                    }
+                    _ => None,
+                }
             {
-                return GenerationError::new(
-                    "reference_image_limit_exceeded",
-                    error.message.clone(),
-                );
+                return GenerationError::new(code, error.message.clone());
             }
             GenerationError::new(
                 "upstream_generation_failed",

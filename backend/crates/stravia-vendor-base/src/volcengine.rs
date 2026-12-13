@@ -8,8 +8,8 @@ use stravia_vendor_common::common;
 use stravia_vendor_sdk::DiscoveredModel;
 use stravia_vendor_sdk::{
     Capability, DiscoverResponse, ErrorKind, GuestHost, MediaArtifact, MediaImageAspectRatio,
-    MediaImageRequest, MediaImageResolution, MediaImageResponse, OriginDeclaration, PluginError,
-    ProviderDescriptor, ProviderSnapshot, read_http_body,
+    MediaImageBackground, MediaImageRequest, MediaImageResolution, MediaImageResponse,
+    OriginDeclaration, PluginError, ProviderDescriptor, ProviderSnapshot, read_http_body,
 };
 
 const MODELS_LIMIT: usize = 8 * 1024 * 1024;
@@ -419,16 +419,22 @@ fn map_size(
             let tier = clamp_resolution(model, res.unwrap_or(MediaImageResolution::TwoK));
             Some(match (tier, ratio) {
                 (MediaImageResolution::OneK, MediaImageAspectRatio::Square) => "1024x1024",
+                (MediaImageResolution::OneK, MediaImageAspectRatio::Portrait2x3) => "832x1248",
+                (MediaImageResolution::OneK, MediaImageAspectRatio::Landscape3x2) => "1248x832",
                 (MediaImageResolution::OneK, MediaImageAspectRatio::Portrait) => "864x1152",
                 (MediaImageResolution::OneK, MediaImageAspectRatio::Landscape) => "1152x864",
                 (MediaImageResolution::OneK, MediaImageAspectRatio::Tall) => "800x1424",
                 (MediaImageResolution::OneK, MediaImageAspectRatio::Wide) => "1424x800",
                 (MediaImageResolution::TwoK, MediaImageAspectRatio::Square) => "2048x2048",
+                (MediaImageResolution::TwoK, MediaImageAspectRatio::Portrait2x3) => "1664x2496",
+                (MediaImageResolution::TwoK, MediaImageAspectRatio::Landscape3x2) => "2496x1664",
                 (MediaImageResolution::TwoK, MediaImageAspectRatio::Portrait) => "1728x2304",
                 (MediaImageResolution::TwoK, MediaImageAspectRatio::Landscape) => "2304x1728",
                 (MediaImageResolution::TwoK, MediaImageAspectRatio::Tall) => "1584x2816",
                 (MediaImageResolution::TwoK, MediaImageAspectRatio::Wide) => "2816x1584",
                 (MediaImageResolution::FourK, MediaImageAspectRatio::Square) => "4096x4096",
+                (MediaImageResolution::FourK, MediaImageAspectRatio::Portrait2x3) => "3328x4992",
+                (MediaImageResolution::FourK, MediaImageAspectRatio::Landscape3x2) => "4992x3328",
                 (MediaImageResolution::FourK, MediaImageAspectRatio::Portrait) => "3520x4704",
                 (MediaImageResolution::FourK, MediaImageAspectRatio::Landscape) => "4704x3520",
                 (MediaImageResolution::FourK, MediaImageAspectRatio::Tall) => "3040x5504",
@@ -446,6 +452,12 @@ fn build_request(
 ) -> Result<Vec<u8>, PluginError> {
     if request.prompt.trim().is_empty() {
         return Err(invalid("Volcengine image prompt is empty"));
+    }
+    if request.background == Some(MediaImageBackground::Transparent) {
+        return Err(common::plugin_error(
+            ErrorKind::Unsupported,
+            "Volcengine image generation does not support transparent background",
+        ));
     }
     let limit = stravia_vendor_sdk::resolve_image_reference_limit(model, selector, |model_id| {
         image_reference_limits(provider_id)
@@ -954,6 +966,35 @@ mod tests {
             ),
             Some("2K")
         );
+        assert_eq!(
+            map_size(
+                "doubao-seedream-5.5",
+                Some(MediaImageAspectRatio::Portrait2x3),
+                Some(MediaImageResolution::TwoK)
+            ),
+            Some("1664x2496")
+        );
+        assert_eq!(
+            map_size(
+                "doubao-seedream-4-5-251128",
+                Some(MediaImageAspectRatio::Landscape3x2),
+                Some(MediaImageResolution::FourK)
+            ),
+            Some("4992x3328")
+        );
+        let transparent = MediaImageRequest {
+            prompt: "transparent icon".into(),
+            references: vec![],
+            aspect_ratio: None,
+            resolution: None,
+            background: Some(MediaImageBackground::Transparent),
+        };
+        assert!(matches!(
+            build_request("volcengine", "doubao-seedream-5.5", None, &transparent)
+                .unwrap_err()
+                .kind,
+            ErrorKind::Unsupported
+        ));
 
         let single_ref = MediaImageRequest {
             prompt: "edit single".into(),
@@ -963,6 +1004,7 @@ mod tests {
             }],
             aspect_ratio: Some(MediaImageAspectRatio::Square),
             resolution: None,
+            background: None,
         };
         let single_body: Value = serde_json::from_slice(
             &build_request("volcengine", "doubao-seedream-5.5", None, &single_ref).unwrap(),
@@ -993,6 +1035,7 @@ mod tests {
             ],
             aspect_ratio: None,
             resolution: Some(MediaImageResolution::TwoK),
+            background: None,
         };
         let multi_body: Value = serde_json::from_slice(
             &build_request(

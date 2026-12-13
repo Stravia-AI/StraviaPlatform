@@ -445,6 +445,7 @@ pub(crate) struct SendEligibility {
     pub(crate) requires_video: bool,
     pub(crate) requires_image: bool,
     pub(crate) image_reference_count: usize,
+    pub(crate) requires_transparent_image_background: bool,
 }
 
 impl SendEligibility {
@@ -565,6 +566,11 @@ impl SendEligibility {
             })?;
         if let Some(model) = &model {
             if !model.effective_available() {
+                return Err(rejected());
+            }
+            if self.requires_transparent_image_background
+                && !descriptor.supports_transparent_image_background
+            {
                 return Err(rejected());
             }
             if self.image_reference_count > 0 {

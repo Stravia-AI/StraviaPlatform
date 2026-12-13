@@ -353,6 +353,8 @@ pub(crate) fn descriptor(vendor_id: &str) -> Option<ProviderDescriptor> {
         provider_id: vendor_id.to_owned(),
         icon_svg: None,
         image_reference_limits: Default::default(),
+        default_image_reference_limit: None,
+        supports_transparent_image_background: false,
         catalog_id: CATALOG_VENDOR_IDS
             .contains(&vendor_id)
             .then(|| vendor_id.to_owned()),
@@ -481,6 +483,8 @@ pub(crate) fn compatible_catalog_descriptor(
         provider_id: id.to_owned(),
         icon_svg: None,
         image_reference_limits: Default::default(),
+        default_image_reference_limit: None,
+        supports_transparent_image_background: false,
         catalog_id: Some(id.to_owned()),
         display_name: name.to_owned(),
         description: Some(format!("Built-in {name} vendor component")),

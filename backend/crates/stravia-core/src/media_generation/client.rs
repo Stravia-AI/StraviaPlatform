@@ -25,8 +25,8 @@ use stravia_runtime_contract::artifact::{ArtifactSettings, bytes_stream};
 use stravia_runtime_contract::protocol::ir::{AiRequest, Usage};
 use stravia_runtime_contract::{CancellationToken, Deadline, Principal};
 use stravia_vendor_sdk::{
-    Capability, MediaArtifact, MediaImageAspectRatio, MediaImageRequest, MediaImageResolution,
-    MediaReference, OperationOutput,
+    Capability, MediaArtifact, MediaImageAspectRatio, MediaImageBackground, MediaImageRequest,
+    MediaImageResolution, MediaReference, OperationOutput,
 };
 
 use super::GenerationError;
@@ -114,6 +114,8 @@ pub struct OpenAiImageGenerateRequest {
     #[serde(default)]
     pub resolution: Option<String>,
     #[serde(default)]
+    pub background: Option<String>,
+    #[serde(default)]
     pub quality: Option<String>,
     #[serde(default)]
     pub style: Option<String>,
@@ -134,6 +136,7 @@ pub struct OpenAiImageEditRequest {
     pub output_format: Option<String>,
     pub aspect_ratio: Option<String>,
     pub resolution: Option<String>,
+    pub background: Option<String>,
     pub quality: Option<String>,
     pub user: Option<String>,
 }
@@ -285,6 +288,13 @@ impl ImageGatewayError {
                 param: Some("image".to_owned()),
                 message: error.message,
             },
+            "transparent_background_unsupported" => Self {
+                status_code: 400,
+                error_type: "invalid_request_error",
+                code: "unsupported_parameter",
+                param: Some("background".to_owned()),
+                message: error.message,
+            },
             "artifact_download_unavailable"
             | "artifact_storage_failed"
             | "artifact_download_failed" => Self {
@@ -418,6 +428,7 @@ struct ValidatedClientImageRequest {
     references: Vec<RawReferenceImage>,
     aspect_ratio: Option<MediaImageAspectRatio>,
     resolution: Option<MediaImageResolution>,
+    background: Option<MediaImageBackground>,
     count: usize,
     response_format: ImageResponseFormat,
     output_format: Option<ImageOutputFormat>,
@@ -459,13 +470,19 @@ pub fn parse_openai_size(
     let aspect_ratio = if width == height {
         MediaImageAspectRatio::Square
     } else if width > height {
-        if u64::from(width) * 10 <= u64::from(height) * 15 {
+        // Midpoints between 4:3 (1.333), 3:2 (1.500), and 16:9 (1.778):
+        // 17/12 (~1.417) and 59/36 (~1.639).
+        if u64::from(width) * 12 <= u64::from(height) * 17 {
             MediaImageAspectRatio::Landscape
+        } else if u64::from(width) * 36 <= u64::from(height) * 59 {
+            MediaImageAspectRatio::Landscape3x2
         } else {
             MediaImageAspectRatio::Wide
         }
-    } else if u64::from(height) * 10 <= u64::from(width) * 15 {
+    } else if u64::from(height) * 12 <= u64::from(width) * 17 {
         MediaImageAspectRatio::Portrait
+    } else if u64::from(height) * 36 <= u64::from(width) * 59 {
+        MediaImageAspectRatio::Portrait2x3
     } else {
         MediaImageAspectRatio::Tall
     };
@@ -486,6 +503,8 @@ pub fn parse_aspect_ratio(
 ) -> Result<MediaImageAspectRatio, ImageGatewayError> {
     match raw.trim() {
         "1:1" => Ok(MediaImageAspectRatio::Square),
+        "2:3" => Ok(MediaImageAspectRatio::Portrait2x3),
+        "3:2" => Ok(MediaImageAspectRatio::Landscape3x2),
         "3:4" => Ok(MediaImageAspectRatio::Portrait),
         "4:3" => Ok(MediaImageAspectRatio::Landscape),
         "9:16" => Ok(MediaImageAspectRatio::Tall),
@@ -493,7 +512,29 @@ pub fn parse_aspect_ratio(
         other => Err(ImageGatewayError::unsupported_parameter(
             param,
             format!(
-                "Unsupported aspect ratio '{other}'; supported values are 1:1, 3:4, 4:3, 9:16, 16:9"
+                "Unsupported aspect ratio '{other}'; supported values are 1:1, 2:3, 3:2, 3:4, 4:3, 9:16, 16:9"
+            ),
+        )),
+    }
+}
+
+/// Parses OpenAI `background` (`"auto"`, `"opaque"`, `"transparent"`).
+pub fn parse_background(
+    raw: Option<&str>,
+) -> Result<Option<MediaImageBackground>, ImageGatewayError> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some(value) if value.eq_ignore_ascii_case("auto") => Ok(Some(MediaImageBackground::Auto)),
+        Some(value) if value.eq_ignore_ascii_case("opaque") => {
+            Ok(Some(MediaImageBackground::Opaque))
+        }
+        Some(value) if value.eq_ignore_ascii_case("transparent") => {
+            Ok(Some(MediaImageBackground::Transparent))
+        }
+        Some(other) => Err(ImageGatewayError::unsupported_parameter(
+            "background",
+            format!(
+                "Unsupported background '{other}'; supported values are auto, opaque, transparent"
             ),
         )),
     }
@@ -654,6 +695,7 @@ fn validate_openai_fields(
     output_format: Option<String>,
     aspect_ratio: Option<String>,
     resolution: Option<String>,
+    background: Option<String>,
 ) -> Result<ValidatedClientImageRequest, ImageGatewayError> {
     if has_mask {
         return Err(ImageGatewayError::unsupported_parameter(
@@ -697,6 +739,15 @@ fn validate_openai_fields(
     };
     let response_format = parse_response_format(response_format.as_deref())?;
     let output_format = parse_output_format(output_format.as_deref())?;
+    let background = parse_background(background.as_deref())?;
+    if background == Some(MediaImageBackground::Transparent)
+        && output_format == Some(ImageOutputFormat::Jpeg)
+    {
+        return Err(ImageGatewayError::invalid_request(
+            Some("output_format"),
+            "Transparent background is not supported with output_format 'jpeg'; use 'png' or 'webp'",
+        ));
+    }
 
     Ok(ValidatedClientImageRequest {
         model,
@@ -704,6 +755,7 @@ fn validate_openai_fields(
         references,
         aspect_ratio: explicit_ratio.or(size_ratio),
         resolution: explicit_res.or(size_res),
+        background,
         count,
         response_format,
         output_format,
@@ -891,6 +943,7 @@ fn parse_gemini_image_request(
         references,
         aspect_ratio,
         resolution,
+        background: None,
         count,
         response_format: ImageResponseFormat::B64Json,
         output_format: None,
@@ -1131,6 +1184,7 @@ impl ImageGenerationService {
             request.output_format,
             request.aspect_ratio,
             request.resolution,
+            request.background,
         ) {
             Ok(v) => v,
             Err(err) => {
@@ -1188,6 +1242,7 @@ impl ImageGenerationService {
             request.output_format,
             request.aspect_ratio,
             request.resolution,
+            request.background,
         ) {
             Ok(v) => v,
             Err(err) => {
@@ -1431,7 +1486,11 @@ impl ImageGenerationService {
         let deadline = Instant::now() + DEFAULT_IMAGE_TIMEOUT;
         if let Err(error) = self
             .gateway
-            .validate_vendor_image_references(&route, validated.references.len())
+            .validate_vendor_image_request(
+                &route,
+                validated.references.len(),
+                validated.background == Some(MediaImageBackground::Transparent),
+            )
             .await
         {
             let err = ImageGatewayError::from_generation_error(vendor_route_error(
@@ -1544,6 +1603,7 @@ impl ImageGenerationService {
             references: materialized_references,
             aspect_ratio: validated.aspect_ratio,
             resolution: validated.resolution,
+            background: validated.background,
         };
 
         let execution_result = self
@@ -1862,12 +1922,26 @@ mod tests {
         assert_eq!(
             parse_openai_size("1024x1536").unwrap(),
             (
-                Some(MediaImageAspectRatio::Portrait),
+                Some(MediaImageAspectRatio::Portrait2x3),
                 Some(MediaImageResolution::OneK)
             )
         );
         assert_eq!(
             parse_openai_size("1536x1024").unwrap(),
+            (
+                Some(MediaImageAspectRatio::Landscape3x2),
+                Some(MediaImageResolution::OneK)
+            )
+        );
+        assert_eq!(
+            parse_openai_size("864x1152").unwrap(),
+            (
+                Some(MediaImageAspectRatio::Portrait),
+                Some(MediaImageResolution::OneK)
+            )
+        );
+        assert_eq!(
+            parse_openai_size("1152x864").unwrap(),
             (
                 Some(MediaImageAspectRatio::Landscape),
                 Some(MediaImageResolution::OneK)
@@ -1965,6 +2039,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .expect_err("mask should fail");
         assert_eq!(err.status_code, 400);
@@ -1985,9 +2060,73 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .expect_err("n=11 should fail");
         assert_eq!(err.status_code, 400);
+    }
+
+    #[test]
+    fn openai_background_and_aspect_ratio_validation_enforces_contracts() {
+        assert_eq!(
+            parse_aspect_ratio("2:3", "aspect_ratio").unwrap(),
+            MediaImageAspectRatio::Portrait2x3
+        );
+        assert_eq!(
+            parse_aspect_ratio("3:2", "aspect_ratio").unwrap(),
+            MediaImageAspectRatio::Landscape3x2
+        );
+        assert_eq!(parse_background(None).unwrap(), None);
+        assert_eq!(
+            parse_background(Some("transparent")).unwrap(),
+            Some(MediaImageBackground::Transparent)
+        );
+        assert_eq!(
+            parse_background(Some("OPAQUE")).unwrap(),
+            Some(MediaImageBackground::Opaque)
+        );
+        assert_eq!(
+            parse_background(Some("auto")).unwrap(),
+            Some(MediaImageBackground::Auto)
+        );
+        let invalid_bg = parse_background(Some("checkerboard")).unwrap_err();
+        assert_eq!(invalid_bg.status_code, 400);
+        assert_eq!(invalid_bg.param.as_deref(), Some("background"));
+
+        let conflict = validate_openai_fields(
+            "img".into(),
+            "logo".into(),
+            Vec::new(),
+            false,
+            None,
+            None,
+            None,
+            Some("jpeg".into()),
+            None,
+            None,
+            Some("transparent".into()),
+        )
+        .expect_err("transparent + jpeg must fail");
+        assert_eq!(conflict.status_code, 400);
+        assert_eq!(conflict.code, "invalid_request_error");
+        assert_eq!(conflict.param.as_deref(), Some("output_format"));
+
+        let ok = validate_openai_fields(
+            "img".into(),
+            "logo".into(),
+            Vec::new(),
+            false,
+            None,
+            None,
+            None,
+            Some("png".into()),
+            Some("2:3".into()),
+            None,
+            Some("transparent".into()),
+        )
+        .expect("transparent + png should succeed");
+        assert_eq!(ok.aspect_ratio, Some(MediaImageAspectRatio::Portrait2x3));
+        assert_eq!(ok.background, Some(MediaImageBackground::Transparent));
     }
 
     #[test]

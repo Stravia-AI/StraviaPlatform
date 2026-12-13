@@ -684,6 +684,7 @@ mod tests {
                 .collect(),
             aspect_ratio: None,
             resolution: None,
+            background: None,
         };
         let normalized_selector = selector.map(str::trim).filter(|s| !s.is_empty());
         let body: serde_json::Value = serde_json::from_slice(

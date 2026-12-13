@@ -69,10 +69,11 @@ describe('Connect clients', () => {
       apiKey: 'sk-img-key',
       host: 'http://localhost:5174',
       language: 'curl',
-      imageOptions: { size: '1792x1024', responseFormat: 'url', n: 3 },
+      imageOptions: { size: '1792x1024', responseFormat: 'url', background: 'transparent', n: 3 },
     })
     expect(t2iCurl).toContain('http://localhost:5174/v1/images/generations')
     expect(t2iCurl).toContain('"size":"1792x1024"')
+    expect(t2iCurl).toContain('"background":"transparent"')
     expect(t2iCurl).toContain('"response_format":"url"')
     expect(t2iCurl).toContain('"n":3')
 
@@ -82,11 +83,21 @@ describe('Connect clients', () => {
       apiKey: 'sk-img-key',
       host: 'http://localhost:5174',
       language: 'curl',
-      imageOptions: { size: '2048x2048', responseFormat: 'b64_json', n: 2 },
+      imageOptions: { size: '2048x2048', responseFormat: 'b64_json', background: 'transparent', n: 2 },
     })
     expect(editCurl).toContain('http://localhost:5174/v1/images/edits')
     expect(editCurl).toContain('-F "image[]=@./reference.png"')
+    expect(editCurl).toContain('-F "background=transparent"')
     expect(editCurl).toContain('-F "n=2"')
+
+    const defaultGenCurl = buildCode({
+      protocol: 'openai-images-generations',
+      model: 'nano-img',
+      apiKey: 'sk-img-key',
+      host: 'http://localhost:5174',
+      language: 'curl',
+    })
+    expect(defaultGenCurl).not.toContain('"background"')
 
     const geminiStreamCurl = buildCode({
       protocol: 'google-gemini-image',
@@ -96,7 +107,7 @@ describe('Connect clients', () => {
       language: 'curl',
       imageOptions: {
         geminiMode: 'image-to-image',
-        geminiAspectRatio: '16:9',
+        geminiAspectRatio: '2:3',
         geminiImageSize: '2K',
         geminiCandidateCount: 2,
         geminiStream: true,
@@ -104,7 +115,7 @@ describe('Connect clients', () => {
     })
     expect(geminiStreamCurl).toContain('http://localhost:5174/v1beta/models/gemini-img:streamGenerateContent?alt=sse')
     expect(geminiStreamCurl).toContain('"inlineData"')
-    expect(geminiStreamCurl).toContain('"aspectRatio":"16:9"')
+    expect(geminiStreamCurl).toContain('"aspectRatio":"2:3"')
     expect(geminiStreamCurl).toContain('"imageSize":"2K"')
     expect(geminiStreamCurl).toContain('"candidateCount":2')
 

@@ -147,6 +147,8 @@ struct JsonImageEditBody {
     #[serde(default)]
     resolution: Option<String>,
     #[serde(default)]
+    background: Option<String>,
+    #[serde(default)]
     quality: Option<String>,
     #[serde(default)]
     user: Option<String>,
@@ -255,6 +257,7 @@ async fn parse_edit_json(body: Body) -> Result<OpenAiImageEditRequest, ImageGate
         output_format: raw.output_format,
         aspect_ratio: raw.aspect_ratio,
         resolution: raw.resolution,
+        background: raw.background,
         quality: raw.quality,
         user: raw.user,
     })
@@ -385,6 +388,7 @@ async fn parse_edit_multipart(
     let mut output_format: Option<String> = None;
     let mut aspect_ratio: Option<String> = None;
     let mut resolution: Option<String> = None;
+    let mut background: Option<String> = None;
     let mut quality: Option<String> = None;
     let mut user: Option<String> = None;
 
@@ -546,6 +550,7 @@ async fn parse_edit_multipart(
                         "output_format" => output_format = Some(value),
                         "aspect_ratio" => aspect_ratio = Some(value),
                         "resolution" => resolution = Some(value),
+                        "background" => background = Some(value),
                         "quality" => quality = Some(value),
                         "user" => user = Some(value),
                         _ => {}
@@ -604,6 +609,7 @@ async fn parse_edit_multipart(
         output_format,
         aspect_ratio,
         resolution,
+        background,
         quality,
         user,
     })

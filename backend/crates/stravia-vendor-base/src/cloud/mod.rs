@@ -1912,6 +1912,8 @@ fn descriptor_base(
         provider_id: vendor_id.into(),
         icon_svg: None,
         image_reference_limits: Default::default(),
+        default_image_reference_limit: None,
+        supports_transparent_image_background: false,
         catalog_id: Some(vendor_id.into()),
         display_name: display_name.into(),
         description: Some(format!("Built-in {display_name} vendor integration")),

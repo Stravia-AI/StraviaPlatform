@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { copyFile, mkdir, mkdtemp, readFile, rm, symlink, truncate, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readFile, rm, symlink, truncate, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer } from 'node:http';
@@ -158,4 +158,60 @@ test('redirects cannot forward the prompt, and error bodies cannot echo credenti
     return true;
   });
   assert.equal(calls.length, 2);
+});
+
+test('generate_image forwards optional aspect_ratio, resolution, and background to generate and edit endpoints', async t => {
+  const { cwd } = await workspace(t);
+  await copyFile(png, join(cwd, 'ref.png'));
+  const image = await readFile(png, 'base64');
+  const seen = [];
+  const { tools, calls } = await gateway(
+    t,
+    { imageGeneration: true, imageModels: [{ id: 'img', name: 'Studio' }] },
+    async request => {
+      const path = new URL(request.url).pathname;
+      const contentType = request.headers.get('content-type') ?? '';
+      if (contentType.includes('application/json')) {
+        seen.push([path, await request.json()]);
+      } else {
+        const form = await request.formData();
+        seen.push([
+          path,
+          Object.fromEntries(
+            [...form.entries()].map(([k, v]) => [k, typeof v === 'string' ? v : `file:${v.name}:${v.type}`]),
+          ),
+        ]);
+      }
+      return { body: { data: [{ b64_json: image }] } };
+    },
+  );
+  const generate = tools.get('generate_image');
+  assert.deepEqual(generate.parameters.properties.aspect_ratio.enum, ['1:1', '2:3', '3:2', '3:4', '4:3', '9:16', '16:9']);
+  assert.deepEqual(generate.parameters.properties.resolution.enum, ['1K', '2K', '4K']);
+  assert.deepEqual(generate.parameters.properties.background.enum, ['auto', 'opaque', 'transparent']);
+
+  await assert.rejects(generate.execute('bad-ratio', { model: 'img', prompt: 'x', aspect_ratio: '21:9' }), /aspect_ratio/);
+  await assert.rejects(generate.execute('bad-res', { model: 'img', prompt: 'x', resolution: '8K' }), /resolution/);
+  await assert.rejects(generate.execute('bad-bg', { model: 'img', prompt: 'x', background: 'clear' }), /background/);
+  assert.equal(calls.length, 0);
+
+  const genResult = await generate.execute('gen', {
+    model: 'img', prompt: 'sticker', aspect_ratio: '2:3', resolution: '2K', background: 'transparent',
+  });
+  await unlink(genResult.details.imagePaths[0]);
+  const editResult = await generate.execute('edit', {
+    model: 'img', prompt: 'remove bg', aspect_ratio: '3:2', background: 'transparent', reference_images: ['ref.png'],
+  }, undefined, undefined, { cwd });
+  await unlink(editResult.details.imagePaths[0]);
+
+  assert.deepEqual(seen, [
+    ['/prefix/v1/images/generations', {
+      model: 'img', prompt: 'sticker', n: 1, response_format: 'b64_json',
+      aspect_ratio: '2:3', resolution: '2K', background: 'transparent',
+    }],
+    ['/prefix/v1/images/edits', {
+      model: 'img', prompt: 'remove bg', n: '1', response_format: 'b64_json',
+      aspect_ratio: '3:2', background: 'transparent', 'image[]': 'file:reference-1.png:image/png',
+    }],
+  ]);
 });

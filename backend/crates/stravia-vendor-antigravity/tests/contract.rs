@@ -1186,6 +1186,7 @@ async fn native_images_preserve_selected_model_and_references_at_real_http_bound
             references: references.clone(),
             aspect_ratio: Some(MediaImageAspectRatio::Wide),
             resolution: Some(MediaImageResolution::TwoK),
+            background: None,
         };
         let OperationOutput::MediaImage(output) = run(
             runtime,
@@ -1260,6 +1261,7 @@ async fn native_images_preserve_selected_model_and_references_at_real_http_bound
         references: Vec::new(),
         aspect_ratio: None,
         resolution: None,
+        background: None,
     };
     for refusal in [
         json!({"response":{"candidates":[{"content":{},"finishMessage":IMAGE_POLICY_MESSAGE}],"usageMetadata":{"promptTokenCount":398,"totalTokenCount":398},"modelVersion":"gemini-3.1-flash-image"}}),

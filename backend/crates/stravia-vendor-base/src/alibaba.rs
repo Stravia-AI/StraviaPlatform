@@ -6,8 +6,9 @@ use stravia_protocol_contract::protocol::ir::{AiErrorKind, Usage};
 use stravia_vendor_common::common;
 use stravia_vendor_sdk::{
     Capability, DiscoverResponse, ErrorKind, GuestHost, MediaArtifact, MediaImageAspectRatio,
-    MediaImageRequest, MediaImageResolution, MediaImageResponse, OriginDeclaration, OriginHost,
-    PluginError, ProviderDescriptor, ProviderSnapshot, read_http_body,
+    MediaImageBackground, MediaImageRequest, MediaImageResolution, MediaImageResponse,
+    OriginDeclaration, OriginHost, PluginError, ProviderDescriptor, ProviderSnapshot,
+    read_http_body,
 };
 
 const MODELS_LIMIT: usize = 8 * 1024 * 1024;
@@ -525,11 +526,15 @@ fn map_size(
             if is_wan26 {
                 return Some(match (tier, ratio) {
                     (MediaImageResolution::OneK, MediaImageAspectRatio::Square) => "1024*1024",
+                    (MediaImageResolution::OneK, MediaImageAspectRatio::Portrait2x3) => "832*1248",
+                    (MediaImageResolution::OneK, MediaImageAspectRatio::Landscape3x2) => "1248*832",
                     (MediaImageResolution::OneK, MediaImageAspectRatio::Portrait) => "864*1152",
                     (MediaImageResolution::OneK, MediaImageAspectRatio::Landscape) => "1152*864",
                     (MediaImageResolution::OneK, MediaImageAspectRatio::Tall) => "720*1280",
                     (MediaImageResolution::OneK, MediaImageAspectRatio::Wide) => "1280*720",
                     (_, MediaImageAspectRatio::Square) => "1280*1280",
+                    (_, MediaImageAspectRatio::Portrait2x3) => "1024*1536",
+                    (_, MediaImageAspectRatio::Landscape3x2) => "1536*1024",
                     (_, MediaImageAspectRatio::Portrait) => "1104*1472",
                     (_, MediaImageAspectRatio::Landscape) => "1472*1104",
                     (_, MediaImageAspectRatio::Tall) => "960*1696",
@@ -538,6 +543,8 @@ fn map_size(
             }
             Some(match (tier, ratio) {
                 (MediaImageResolution::OneK, MediaImageAspectRatio::Square) => "1024*1024",
+                (MediaImageResolution::OneK, MediaImageAspectRatio::Portrait2x3) => "832*1248",
+                (MediaImageResolution::OneK, MediaImageAspectRatio::Landscape3x2) => "1248*832",
                 (MediaImageResolution::OneK, MediaImageAspectRatio::Portrait) => "864*1152",
                 (MediaImageResolution::OneK, MediaImageAspectRatio::Landscape) => "1152*864",
                 (MediaImageResolution::OneK, MediaImageAspectRatio::Tall) if is_wan27 => "768*1344",
@@ -545,11 +552,15 @@ fn map_size(
                 (MediaImageResolution::OneK, MediaImageAspectRatio::Tall) => "720*1280",
                 (MediaImageResolution::OneK, MediaImageAspectRatio::Wide) => "1280*720",
                 (MediaImageResolution::TwoK, MediaImageAspectRatio::Square) => "2048*2048",
+                (MediaImageResolution::TwoK, MediaImageAspectRatio::Portrait2x3) => "1664*2496",
+                (MediaImageResolution::TwoK, MediaImageAspectRatio::Landscape3x2) => "2496*1664",
                 (MediaImageResolution::TwoK, MediaImageAspectRatio::Portrait) => "1728*2304",
                 (MediaImageResolution::TwoK, MediaImageAspectRatio::Landscape) => "2304*1728",
                 (MediaImageResolution::TwoK, MediaImageAspectRatio::Tall) => "1440*2560",
                 (MediaImageResolution::TwoK, MediaImageAspectRatio::Wide) => "2560*1440",
                 (MediaImageResolution::FourK, MediaImageAspectRatio::Square) => "4096*4096",
+                (MediaImageResolution::FourK, MediaImageAspectRatio::Portrait2x3) => "3328*4992",
+                (MediaImageResolution::FourK, MediaImageAspectRatio::Landscape3x2) => "4992*3328",
                 (MediaImageResolution::FourK, MediaImageAspectRatio::Portrait) => "3456*4608",
                 (MediaImageResolution::FourK, MediaImageAspectRatio::Landscape) => "4608*3456",
                 (MediaImageResolution::FourK, MediaImageAspectRatio::Tall) => "2880*5120",
@@ -566,6 +577,12 @@ fn build_request(
 ) -> Result<Vec<u8>, PluginError> {
     if request.prompt.trim().is_empty() {
         return Err(invalid("Alibaba image prompt is empty"));
+    }
+    if request.background == Some(MediaImageBackground::Transparent) {
+        return Err(common::plugin_error(
+            ErrorKind::Unsupported,
+            "Alibaba image generation does not support transparent background",
+        ));
     }
     let limit = stravia_vendor_sdk::resolve_image_reference_limit(model, selector, |model_id| {
         IMAGE_REFERENCE_LIMITS
@@ -1183,6 +1200,37 @@ mod tests {
             ),
             Some("1696*960")
         );
+        assert_eq!(
+            map_size(
+                "wan2.6-image",
+                Some(MediaImageAspectRatio::Portrait2x3),
+                Some(MediaImageResolution::TwoK),
+                false,
+            ),
+            Some("1024*1536")
+        );
+        assert_eq!(
+            map_size(
+                "qwen-image-3.0-pro",
+                Some(MediaImageAspectRatio::Landscape3x2),
+                Some(MediaImageResolution::TwoK),
+                false,
+            ),
+            Some("2496*1664")
+        );
+        let transparent = MediaImageRequest {
+            prompt: "transparent sticker".into(),
+            references: vec![],
+            aspect_ratio: None,
+            resolution: None,
+            background: Some(MediaImageBackground::Transparent),
+        };
+        assert!(matches!(
+            build_request("qwen-image-3.0-pro", None, &transparent)
+                .unwrap_err()
+                .kind,
+            ErrorKind::Unsupported
+        ));
     }
 
     #[test]
@@ -1192,6 +1240,7 @@ mod tests {
             references: vec![],
             aspect_ratio: None,
             resolution: None,
+            background: None,
         };
         let body: Value =
             serde_json::from_slice(&build_request("qwen-image-3.0-pro", None, &plain).unwrap())
@@ -1223,6 +1272,7 @@ mod tests {
             ],
             aspect_ratio: Some(MediaImageAspectRatio::Landscape),
             resolution: Some(MediaImageResolution::TwoK),
+            background: None,
         };
         let body: Value =
             serde_json::from_slice(&build_request("wan2.7-image-pro", None, &edit).unwrap())

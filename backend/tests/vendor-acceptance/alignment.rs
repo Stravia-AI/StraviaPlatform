@@ -775,6 +775,7 @@ async fn run(input: Input, details: &mut ReportDetails) -> Result<usize, &'stati
             references: Vec::new(),
             aspect_ratio: None,
             resolution: None,
+            background: None,
         }),
         "media-image" => VendorRequest::MediaImage(
             serde_json::from_value(input.input.clone()).map_err(|_| "invalid_input")?,

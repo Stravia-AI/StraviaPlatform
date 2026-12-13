@@ -27,7 +27,7 @@ pub(crate) const TOOL_ID: &str = "media-generation";
 pub(crate) const TOOL_NAME: &str = "StraviaGenerate";
 const LIMIT: Duration = PUBLIC_BOUNDED_TOOL_EXECUTION_LIMIT;
 
-const IMAGE_DESCRIPTION: &str = "Generate one image (`type: \"image\"`) from `input.prompt`, optionally with ordered JPEG/PNG/WebP `reference_images` (owned `stravia://artifacts/<artifact-id>` paths without selectors, or public HTTP(S) image URLs; max 32 MiB and 25 MP each). The selected Route only uses models that support the supplied number of references. `aspect_ratio` and `resolution` are provider preferences, not guarantees.\nReturns `path` (reusable Artifact reference), actual dimensions (`media.width`, `media.height`), and a 15-minute `download_url`. Display the image directly with `![description](download_url)`—no extra `StraviaRead` is needed for a fresh result.";
+const IMAGE_DESCRIPTION: &str = "Generate one image (`type: \"image\"`) from `input.prompt`, optionally with ordered JPEG/PNG/WebP `reference_images` (owned `stravia://artifacts/<artifact-id>` paths without selectors, or public HTTP(S) image URLs; max 32 MiB and 25 MP each). The selected Route only uses models that support the supplied number of references and, when `background` is `\"transparent\"`, only targets supporting transparent backgrounds. `aspect_ratio` and `resolution` are provider preferences, not guarantees.\nReturns `path` (reusable Artifact reference), actual dimensions (`media.width`, `media.height`), and a 15-minute `download_url`. Display the image directly with `![description](download_url)`—no extra `StraviaRead` is needed for a fresh result.";
 
 const SPEECH_DESCRIPTION: &str = "Generate one speech audio file (`type: \"speech\"`) from `input.text` (non-empty, max 4096 characters), with optional `voice` (omitted uses the configured default voice), optional `instructions` (max 4096 characters), optional `speed` (0.25 to 4.0, default 1.0), and optional `format` (`mp3`, `wav`, `opus`, or `flac`, default `mp3`; headless `pcm` is not allowed).\nReturns `path` (reusable Artifact reference), `mime_type`, `size`, `media.duration_ms`, `voice_used`, and a 15-minute `download_url`.";
 
@@ -53,8 +53,9 @@ fn image_input_schema() -> Value {
         "type": "object",
         "properties": {
             "prompt": { "type": "string", "minLength": 1 },
-            "aspect_ratio": { "type": "string", "enum": ["1:1", "3:4", "4:3", "9:16", "16:9"] },
+            "aspect_ratio": { "type": "string", "enum": ["1:1", "2:3", "3:2", "3:4", "4:3", "9:16", "16:9"] },
             "resolution": { "type": "string", "enum": ["1K", "2K", "4K"] },
+            "background": { "type": "string", "enum": ["auto", "opaque", "transparent"] },
             "reference_images": {
                 "type": "array",
                 "items": { "type": "string", "minLength": 1 }
