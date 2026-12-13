@@ -31,13 +31,18 @@ const ownsRunRoot = !inheritedRootIsSafe
 const runRoot =
   inheritedRootIsSafe && inheritedRunRoot ? resolve(inheritedRunRoot) : mkdtempSync(join(tmpdir(), runRootPrefix))
 const codexHome = join(runRoot, 'codex')
+const windowsLocalAppData = join(runRoot, 'AppData', 'Local')
+const windowsRoamingAppData = join(runRoot, 'AppData', 'Roaming')
 const xdgDataHome = join(runRoot, 'xdg-data')
 const xdgConfigHome = join(runRoot, 'xdg-config')
 const xdgCacheHome = join(runRoot, 'xdg-cache')
 
 try {
   mkdirSync(codexHome, { recursive: true })
-  if (process.platform === 'linux') {
+  if (process.platform === 'win32') {
+    mkdirSync(windowsLocalAppData, { recursive: true })
+    mkdirSync(windowsRoamingAppData, { recursive: true })
+  } else if (process.platform === 'linux') {
     mkdirSync(xdgDataHome, { recursive: true })
     mkdirSync(xdgConfigHome, { recursive: true })
     mkdirSync(xdgCacheHome, { recursive: true })
@@ -64,8 +69,13 @@ process.env.STRAVIA_DESKTOP_E2E_RUN_ROOT = runRoot
 process.env.STRAVIA_DESKTOP_E2E_OWNS_RUN_ROOT = ownsRunRoot ? '1' : '0'
 process.env.CODEX_HOME = codexHome
 // omp resolves the user directory directly; never let Connect Apply reach the operator’s profile.
-if (process.platform === 'win32') process.env.USERPROFILE = runRoot
-else {
+// Windows SHGetKnownFolderPath (used by Tauri's app_data_dir/app_log_dir) expands
+// %USERPROFILE%\AppData\{Local,Roaming} and fails if those directories do not exist.
+if (process.platform === 'win32') {
+  process.env.USERPROFILE = runRoot
+  process.env.LOCALAPPDATA = windowsLocalAppData
+  process.env.APPDATA = windowsRoamingAppData
+} else {
   if (process.platform === 'linux' && process.env.DISPLAY && process.env.HOME && !process.env.XAUTHORITY) {
     process.env.XAUTHORITY = join(process.env.HOME, '.Xauthority')
   }

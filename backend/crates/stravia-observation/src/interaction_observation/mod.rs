@@ -8689,7 +8689,12 @@ mod snapshot_tests {
             tool_call_id: None,
             meta: None,
         }];
-        let run = test_run(&observation, "diag-run", facts(input.clone()));
+        let run = test_project_run(
+            &observation,
+            "diag-run",
+            Some("project-diag"),
+            facts(input.clone()),
+        );
         run.capture_user_input(&input);
         run.publish_user_input();
         run.record(RunEvent::PlatformToolStarted {
@@ -8762,7 +8767,7 @@ mod snapshot_tests {
         );
 
         let recall_tool = observation
-            .recall("owner", 0)
+            .recall("project-diag", 0)
             .interaction(&interaction_id, &interaction_id)
             .await?
             .expect("recall interaction")

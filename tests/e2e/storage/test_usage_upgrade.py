@@ -49,6 +49,8 @@ def historical_money(view):
     if view == "providers":
         # 没有受追踪尝试也没有订阅段：成本不展示。
         return {"cost": None, "allocated_cost": None, "subscription": None, "currency": currency}
+    if view == "overview":
+        return {"actual_cost": amount, "billing": amount, "subscription": None, "currency": currency}
     return {"actual_cost": amount, "subscription": None, "currency": currency}
 
 
@@ -77,8 +79,9 @@ def overview(requests=0, terminal=0, failed=0, upstream=0, upstream_errors=0,
 def series_bucket(start, **values):
     result = overview(**values)
     result["request_count"] = result.pop("total_requests")
-    # series 没有订阅价值字段；它只保留 actual_cost。
+    # series 没有订阅价值和账单计费字段；它只保留 actual_cost。
     result.pop("subscription", None)
+    result.pop("billing", None)
     return {"bucket_start": start, "bucket_ms": 900000, **result}
 
 

@@ -1437,7 +1437,11 @@ describe('Stravia desktop smoke', () => {
       // Verify both resolved destinations inside the native preview before permitting the write.
       await expect(output).toHaveText(expect.stringContaining(extensionPath))
       await expect(output).toHaveText(expect.stringContaining(settingsPath))
-      await expect($('pre.route-code-plane')).not.toHaveText(expect.stringContaining(apiKeyValue))
+      const previews = await output.$$('pre.route-code-plane')
+      expect(previews.length).toBeGreaterThan(0)
+      for (const preview of previews) {
+        await expect(preview).not.toHaveText(expect.stringContaining(apiKeyValue))
+      }
       await $('button=Write configuration').click()
       await expect($('[role="alertdialog"]')).toHaveText(expect.stringContaining('executable'))
       expect(existsSync(extensionPath)).toBe(false)

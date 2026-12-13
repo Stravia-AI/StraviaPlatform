@@ -2,8 +2,7 @@
 import * as m from '#lib/paraglide/messages.js'
 import { onMount, tick, untrack } from 'svelte'
 import { SvelteSet } from 'svelte/reactivity'
-import { afterNavigate, beforeNavigate, goto, snapshot } from '$app/navigation'
-import { resolve } from '$app/paths'
+import { afterNavigate, beforeNavigate, snapshot } from '$app/navigation'
 import { page } from '$app/state'
 import { keyLabeler } from '#lib/key-label.js'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
@@ -599,7 +598,7 @@ const hitRuleNames = $derived(
 
 function clearHighlight(): void {
   if (!highlightId) return
-  void goto(resolve(`logs?interaction=${encodeURIComponent(highlightId)}`), { replace: true, reset: false })
+  void syncQueryParams({ [HIT_HIGHLIGHT_QUERY]: null })
 }
 const credentialHits = $derived(
   highlightId !== null && ws.selectedInteraction?.id === highlightId

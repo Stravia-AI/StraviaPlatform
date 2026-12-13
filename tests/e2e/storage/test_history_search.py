@@ -342,7 +342,7 @@ def test_history_search_reads_hits_excludes_issuer_isolates_projects_and_clears(
 def downgrade_to_pre_search_schema(server: HistoryServer) -> None:
     """删除 0051 创建的对象与迁移记录，得到升级前（≤0050）的真实库形态与已有历史。
 
-    迁移历史必须是连续前缀，因此也回退 0052–0087。0055 只清理凭据数据，
+    迁移历史必须是连续前缀，因此也回退 0052–0088。0055 只清理凭据数据，
     该场景不生成凭据映射；0053 会丢弃旧使用时间，所以只允许在映射表为空时重建旧结构；
     0058 会泛化 web_providers 并清理内置本地种子，只允许在 web_providers 为空时重建旧结构；
     0059 仅原地归一化 model_backends.thinking_level_map 中的旧思考控制，不修改表结构；
@@ -367,7 +367,8 @@ def downgrade_to_pre_search_schema(server: HistoryServer) -> None:
     0078 为 artifacts 新增 content_digest 列与部分唯一索引；
     0079–0085 新增供应商索引、项目与额度暂停表，回退时将项目路由还原到 Key；
     0086 仅转换媒体生成配置，本场景没有该配置；
-    0087 新增 Key 级历史回看开关，回退时映射成旧版透明注入项。
+    0087 新增 Key 级历史回看开关，回退时映射成旧版透明注入项；
+    0088 刷新统计源视图并按项目切分 API Key 统计范围，回退时随项目统计一并清理。
     """
     migrations_dir = Path(__file__).resolve().parents[3] / "backend/crates/stravia-core/migrations"
     # 两种数据库均在删除统计视图和触发器后回退，保留已有 Key、模型绑定和历史记录。
@@ -375,8 +376,8 @@ def downgrade_to_pre_search_schema(server: HistoryServer) -> None:
         ALTER TABLE api_keys DROP COLUMN history_recall_enabled;
         DROP TABLE provider_model_allowance_suspensions;
         DROP INDEX vendor_atomic_cells_provider_idx;
-        DELETE FROM stats_usage_checkpoints WHERE scope = 'project';
-        DELETE FROM stats_usage_buckets WHERE scope = 'project';
+        DELETE FROM stats_usage_checkpoints WHERE scope = 'project' OR scope LIKE 'project_api_key:%';
+        DELETE FROM stats_usage_buckets WHERE scope = 'project' OR scope LIKE 'project_api_key:%';
         DROP INDEX idx_interaction_observations_project_id;
         DROP INDEX idx_model_turn_observations_project_id;
         DROP INDEX idx_rejected_request_observations_project_id;
@@ -426,7 +427,7 @@ def downgrade_to_pre_search_schema(server: HistoryServer) -> None:
         ]
         with psycopg.connect(server.dsn) as connection:
             versions = connection.execute("SELECT version FROM _sqlx_migrations WHERE version >= 51 ORDER BY version").fetchall()
-            assert versions == [(v,) for v in range(51, 88)], versions
+            assert versions == [(v,) for v in range(51, 89)], versions
             assert connection.execute("SELECT COUNT(*) FROM reversible_redaction_mappings").fetchone() == (0,)
             assert connection.execute("SELECT COUNT(*) FROM web_providers").fetchone() == (0,)
             assert connection.execute("SELECT COUNT(*) FROM media_derivatives").fetchone() == (0,)
@@ -592,7 +593,7 @@ def downgrade_to_pre_search_schema(server: HistoryServer) -> None:
             )
             connection.execute("DROP INDEX idx_artifacts_content_digest")
             connection.execute("ALTER TABLE artifacts DROP COLUMN content_digest")
-            connection.execute("DELETE FROM _sqlx_migrations WHERE version BETWEEN 51 AND 87")
+            connection.execute("DELETE FROM _sqlx_migrations WHERE version BETWEEN 51 AND 88")
             [(latest,)] = connection.execute("SELECT MAX(version) FROM _sqlx_migrations").fetchall()
     else:
         # 0012 定义的 Target 表正是 0054 之前的形态；复用其建表、复制和约束。
@@ -605,7 +606,7 @@ def downgrade_to_pre_search_schema(server: HistoryServer) -> None:
         )
         with closing(sqlite3.connect(server.data_dir / "db" / "gateway.db")) as connection, connection:
             versions = connection.execute("SELECT version FROM _sqlx_migrations WHERE version >= 51 ORDER BY version").fetchall()
-            assert versions == [(v,) for v in range(51, 88)], versions
+            assert versions == [(v,) for v in range(51, 89)], versions
             assert connection.execute("SELECT COUNT(*) FROM reversible_redaction_mappings").fetchone() == (0,)
             assert connection.execute("SELECT COUNT(*) FROM web_providers").fetchone() == (0,)
             assert connection.execute("SELECT COUNT(*) FROM media_derivatives").fetchone() == (0,)
@@ -825,7 +826,7 @@ def downgrade_to_pre_search_schema(server: HistoryServer) -> None:
                 " DROP TABLE vendor_plugins; ALTER TABLE vendor_plugins_old RENAME TO vendor_plugins;"
                 " DROP INDEX idx_artifacts_content_digest;"
                 " ALTER TABLE artifacts DROP COLUMN content_digest;"
-                " DELETE FROM _sqlx_migrations WHERE version BETWEEN 51 AND 87;"
+                " DELETE FROM _sqlx_migrations WHERE version BETWEEN 51 AND 88;"
             )
             [(latest,)] = connection.execute("SELECT MAX(version) FROM _sqlx_migrations").fetchall()
     assert latest == 50, latest

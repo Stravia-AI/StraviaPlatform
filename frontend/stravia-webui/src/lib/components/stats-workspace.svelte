@@ -1709,10 +1709,10 @@ const selectedPresetLabel = $derived(
     </div>
 
     <!-- DataTable 根节点是 inline-size 容器，内容宽度无法向外传递，并排阈值只能按工作区宽度写死。
-         两张表的数值列合计最宽约 530px / 860px（英文）；112rem 起仍给名称列各留出约 180px / 200px，
-         API 密钥表列更多，因此分得更宽。 -->
+         两张表的数值列合计最宽约 530px / 960px（英文，含账单计费列）；112rem 起按 3:5 分配，
+         为名称列各留出足够空间并优先保证列更多的 API 密钥表不出现横向滚动。 -->
     <div
-      class="grid gap-8 @min-[112rem]/route-page:grid-cols-[minmax(0,2fr)_minmax(0,3fr)] @min-[112rem]/route-page:items-start @min-[112rem]/route-page:gap-x-6">
+      class="grid gap-8 @min-[112rem]/route-page:grid-cols-[minmax(0,3fr)_minmax(0,5fr)] @min-[112rem]/route-page:items-start @min-[112rem]/route-page:gap-x-6">
       {#if !projectScoped}
         <section class="route-section" aria-labelledby="analytics-provider-title">
           <div class="route-section-header">

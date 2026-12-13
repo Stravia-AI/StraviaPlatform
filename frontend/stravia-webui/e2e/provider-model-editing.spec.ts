@@ -305,7 +305,7 @@ test('late Alpha detail cannot replace Beta after an in-app model switch', async
   await openModel(page, 'Alpha Model')
   await expect.poll(() => fixture.reads).toEqual(['model-a'])
   await page.evaluate(() => history.back())
-  await expect(page).toHaveURL(`${basePath}?view=models`)
+  await expect(page).toHaveURL(`/admin${basePath}?view=models`)
   await openModel(page, 'Beta Model')
   await expect(nameField(page)).toHaveValue('Beta Model')
   const lateResponse = page.waitForResponse(
@@ -330,7 +330,7 @@ test('dirty Back, Forward and internal navigation preserve or discard the draft 
   await page.evaluate(() => history.back())
   await expect(discardDialog(page)).toBeVisible()
   await page.getByRole('button', { name: 'Discard changes' }).click()
-  await expect(page).toHaveURL(`${basePath}?view=models`)
+  await expect(page).toHaveURL(`/admin${basePath}?view=models`)
   await page.evaluate(() => history.forward())
   await expect(nameField(page)).toHaveValue('Alpha Model')
   await nameField(page).fill('Unsaved Alpha')
