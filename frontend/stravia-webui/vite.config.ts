@@ -75,14 +75,14 @@ function extensionTailwindSourcePlugin(extDir: string, appCssPath: string): Plug
 }
 
 /**
- * Strips legacy `.woff` and `.ttf` (`truetype`) fallbacks from KaTeX and IBM Plex
+ * Strips legacy `.woff` and `.ttf` (`truetype`) fallbacks from KaTeX and Fontsource
  * `@font-face` declarations when a `woff2` source is already present. All target
  * browsers and desktop WebViews support WOFF2 natively, so keeping legacy formats
- * duplicates ~1 MiB of incompressible font assets inside the embedded WebUI bundle.
+ * duplicates incompressible font assets inside the embedded WebUI bundle.
  */
 export function stripLegacyFontFallbacks(css: string): string {
   return css.replace(/@font-face\s*\{[^}]*\}/g, (block) => {
-    if (!/font-family\s*:\s*['"]?(?:KaTeX_|IBM Plex\b)/.test(block)) return block
+    if (!/font-family\s*:\s*['"]?(?:KaTeX_|Sora\b|Instrument Sans\b|Spline Sans Mono\b)/.test(block)) return block
     if (!/format\(\s*['"]?woff2['"]?\s*\)/i.test(block)) return block
     return block.replace(/src\s*:([^;}]+)/gi, (srcMatch, rawValue: string) => {
       const kept = rawValue
@@ -103,8 +103,7 @@ function stripLegacyFontFallbacksPlugin(appCssPath: string): Plugin {
     transform(code, id) {
       const cleanId = id.split('?', 1)[0]?.replaceAll('\\', '/')
       if (!cleanId || !cleanId.endsWith('.css')) return null
-      const isTarget =
-        cleanId === normalizedAppCss || cleanId.includes('/katex/') || cleanId.includes('/@fontsource/ibm-plex-')
+      const isTarget = cleanId === normalizedAppCss || cleanId.includes('/katex/') || cleanId.includes('/@fontsource/')
       if (!isTarget) return null
       const transformed = stripLegacyFontFallbacks(code)
       return transformed === code ? null : { code: transformed, map: null }

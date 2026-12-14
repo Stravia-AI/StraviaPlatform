@@ -57,39 +57,39 @@ colors:
   sidebar-border-dark: "oklch(0.37 0.018 240.38)"
 typography:
   body:
-    fontFamily: "IBM Plex Sans, Noto Sans SC Variable, Noto Sans SC, system-ui, sans-serif"
+    fontFamily: "Instrument Sans, Stravia Sans SC, PingFang SC, Hiragino Sans GB, Microsoft YaHei UI, Microsoft YaHei, system-ui, sans-serif"
     fontSize: 13px
     fontWeight: 400
     lineHeight: 1.5
   body-chinese:
-    fontFamily: "Noto Sans SC Variable, Noto Sans SC, IBM Plex Sans, sans-serif"
+    fontFamily: "Instrument Sans, Stravia Sans SC, PingFang SC, Hiragino Sans GB, Microsoft YaHei UI, Microsoft YaHei, system-ui, sans-serif"
     fontSize: 13px
     fontWeight: 400
     lineHeight: 1.58
   page-title:
-    fontFamily: "IBM Plex Sans Condensed, IBM Plex Sans, sans-serif"
+    fontFamily: "Sora, Stravia Sans SC, PingFang SC, Hiragino Sans GB, Microsoft YaHei UI, Microsoft YaHei, sans-serif"
     fontSize: 28px
     fontWeight: 600
     lineHeight: 1.15
     letterSpacing: -0.025em
   page-title-compact:
-    fontFamily: "IBM Plex Sans Condensed, IBM Plex Sans, sans-serif"
+    fontFamily: "Sora, Stravia Sans SC, PingFang SC, Hiragino Sans GB, Microsoft YaHei UI, Microsoft YaHei, sans-serif"
     fontSize: 24px
     fontWeight: 600
     lineHeight: 1.15
     letterSpacing: -0.025em
   section-title:
-    fontFamily: "IBM Plex Sans Condensed, IBM Plex Sans, sans-serif"
+    fontFamily: "Sora, Stravia Sans SC, PingFang SC, Hiragino Sans GB, Microsoft YaHei UI, Microsoft YaHei, sans-serif"
     fontSize: 16px
     fontWeight: 600
     lineHeight: 1.35
   navigation:
-    fontFamily: "IBM Plex Sans, Noto Sans SC Variable, Noto Sans SC, sans-serif"
+    fontFamily: "Instrument Sans, Stravia Sans SC, PingFang SC, Hiragino Sans GB, Microsoft YaHei UI, Microsoft YaHei, sans-serif"
     fontSize: 14px
     fontWeight: 500
     lineHeight: 1.4
   technical:
-    fontFamily: "IBM Plex Mono, ui-monospace, monospace"
+    fontFamily: "Spline Sans Mono, Stravia Sans SC, PingFang SC, Microsoft YaHei UI, ui-monospace, monospace"
     fontSize: 12px
     fontWeight: 400
     lineHeight: 1.5
@@ -304,11 +304,11 @@ Stravia 是本地运行、可自托管的 Agent infra（智能体基础设施）
 
 字体系统分为三种职责，数量越少越能维持仪表感。
 
-1. **正文：IBM Plex Sans。** 英文正文、导航、标签和按钮使用 IBM Plex Sans，正文基准为 13px / 1.5。只使用 400、500、600 三个字重：400 阅读，500 操作、设置行标题与局部强调，600 标题。
-2. **结构：IBM Plex Sans Condensed。** 英文页标题、区段标题与导航分组使用 Condensed 600，建立控制面板式的纵向节奏，不用于长段正文。页标题在窄屏为 24px，`sm` 起为 28px；区段标题为 16px；表单小节与 Sheet 内标题为 14px / 600。
-3. **技术：IBM Plex Mono。** Model ID、Route ID、URL、协议值、掩码密钥、代码、时间、计数和延迟使用等宽字。数字开启 tabular numerals，便于按列扫描；普通产品名称和解释文案不要等宽化。
+1. **正文：Instrument Sans。** 英文正文、导航、标签和按钮使用 Instrument Sans，正文基准为 13px / 1.5。只使用 400、500、600 三个字重：400 阅读，500 操作、设置行标题与局部强调，600 标题。
+2. **结构：Sora。** 英文页标题、区段标题与导航分组使用 Sora 600，与品牌字标（Sora 500）保持几何血缘，不用于长段正文。页标题在窄屏为 24px，`sm` 起为 28px；区段标题为 16px；表单小节与 Sheet 内标题为 14px / 600。
+3. **技术：Spline Sans Mono。** Model ID、Route ID、URL、协议值、掩码密钥、代码、时间、计数和延迟使用等宽字（提供 400、500、600 三字重）。数字开启 tabular numerals，便于按列扫描；普通产品名称和解释文案不要等宽化。
 
-中文界面使用 Noto Sans SC Variable；正文行高提高到 1.58。`.font-structural` 在 `zh-CN` 下也切换为 Noto Sans SC 并取消字距，避免拉丁窄体与中文强行混排。
+中文界面使用内嵌的狮尾黑体 CJK SC 精简子集（`Stravia Sans SC`，基于 Swei Gothic CJK SC 去喇叭口，覆盖 GB2312 一级常用字与全量 UI 文案，提供 400/500/600 三字重，仅含 CJK 与中文标点以保证中英混排时拉丁仍由上述英文字体渲染，生僻字回退系统黑体）；正文行高提高到 1.58。`.font-structural` 在 `zh-CN` 下取消负字距。
 
 文字层级只有四级，每级承担一种职责：
 
@@ -400,7 +400,7 @@ Lucide 图标使用 16px 为常规尺寸，跟随文字颜色；图标只辅助�
 
 - 标志采用三个独立轮廓：上方舒展、中间转承、下方斜向圆角收尾。保留原稿的长短与转折差异，不复制一个形状构造三个单元。
 - `frontend/stravia-webui/src/assets/logos/stravia-logo.svg` 是唯一图形源，`BrandMark` 内联此 SVG 并继承 `foreground`；界面内品牌图形不得使用 PNG，其他尺寸与宿主图标由该源生成，不手工编辑导出文件。通用操作图标继续使用 Lucide SVG，第三方服务标志沿用各自来源。
-- 仅 Logo 英文字标使用 Sora 500、`Stravia` 大小写及 -0.02em 字距，以固定轮廓通过 `BrandWordmark` 渲染；界面正文、标题、导航和中文继续使用原有字体，不全局加载 Sora。品牌图形常规尺寸至少 24px。
+- Logo 英文字标使用 Sora 500、`Stravia` 大小写及 -0.02em 字距，以固定轮廓通过 `BrandWordmark` 渲染；界面英文结构标题使用 Sora 600 与字标呼应，正文、导航、技术值与中文分别使用 Instrument Sans、Spline Sans Mono 与 Stravia Sans SC（狮尾黑体子集）。品牌图形常规尺寸至少 24px。
 - 默认静态。壳层首次呈现可播放一次错峰就位，登录或初始化操作进行中可用轻微位移循环；动效仅表达真实操作，不作为持久在线状态或后台流量指示。隐藏页面停止动画，`prefers-reduced-motion` 下完全静止。
 - 系统任务栏、原生窗口与托盘使用透明底黑色节律图形，不跟随明暗主题切换；macOS 托盘使用系统 template image。
 

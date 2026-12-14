@@ -1,12 +1,40 @@
-@import '@fontsource/ibm-plex-sans/latin-400.css';
-@import '@fontsource/ibm-plex-sans/latin-500.css';
-@import '@fontsource/ibm-plex-sans/latin-600.css';
-@import '@fontsource/ibm-plex-sans-condensed/latin-600.css';
-@import '@fontsource/ibm-plex-mono/latin-400.css';
-@import '@fontsource/ibm-plex-mono/latin-500.css';
-@import '@fontsource-variable/noto-sans-sc';
+@import '@fontsource/sora/latin-600.css';
+@import '@fontsource/instrument-sans/latin-400.css';
+@import '@fontsource/instrument-sans/latin-500.css';
+@import '@fontsource/instrument-sans/latin-600.css';
+@import '@fontsource/spline-sans-mono/latin-400.css';
+@import '@fontsource/spline-sans-mono/latin-500.css';
+@import '@fontsource/spline-sans-mono/latin-600.css';
 @import 'tailwindcss';
 @import 'tw-animate-css';
+
+/* 狮尾黑体 CJK SC 子集（SIL OFL 1.1；仅含 CJK 与中文标点，按 OFL 要求以 Stravia Sans SC 命名）。 */
+@font-face {
+  font-family: 'Stravia Sans SC';
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url('./assets/fonts/swei-gothic-sc-400.woff2') format('woff2');
+  unicode-range: U+2000-206F, U+2100-214F, U+2190-21FF, U+3000-303F, U+4E00-9FFF, U+FF00-FFEF;
+}
+
+@font-face {
+  font-family: 'Stravia Sans SC';
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+  src: url('./assets/fonts/swei-gothic-sc-500.woff2') format('woff2');
+  unicode-range: U+2000-206F, U+2100-214F, U+2190-21FF, U+3000-303F, U+4E00-9FFF, U+FF00-FFEF;
+}
+
+@font-face {
+  font-family: 'Stravia Sans SC';
+  font-style: normal;
+  font-weight: 600;
+  font-display: swap;
+  src: url('./assets/fonts/swei-gothic-sc-600.woff2') format('woff2');
+  unicode-range: U+2000-206F, U+2100-214F, U+2190-21FF, U+3000-303F, U+4E00-9FFF, U+FF00-FFEF;
+}
 
 @custom-variant dark (&:is(.dark *));
 @custom-variant data-active (&[data-state='active']);
@@ -58,9 +86,12 @@
   --shell-control-hover: oklch(0.2159 0.0075 248.17 / 0.075);
   --shell-control-active: oklch(0.2159 0.0075 248.17 / 0.12);
   --shell-window-frame: oklch(0.2159 0.0075 248.17 / 0.15);
-  --font-sans: 'IBM Plex Sans', 'Noto Sans SC Variable', 'Noto Sans SC', system-ui, sans-serif;
-  --font-structural: 'IBM Plex Sans Condensed', 'IBM Plex Sans', 'Noto Sans SC Variable', 'Noto Sans SC', sans-serif;
-  --font-mono: 'IBM Plex Mono', 'Noto Sans SC Variable', 'Noto Sans SC', ui-monospace, monospace;
+  --font-sans:
+    'Instrument Sans', 'Stravia Sans SC', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei',
+    system-ui, sans-serif;
+  --font-structural:
+    'Sora', 'Stravia Sans SC', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif;
+  --font-mono: 'Spline Sans Mono', 'Stravia Sans SC', 'PingFang SC', 'Microsoft YaHei UI', ui-monospace, monospace;
   --font-technical: var(--font-mono);
   --radius: 0.5rem;
   --signal: oklch(0.58 0.132 48);
@@ -324,12 +355,10 @@ html.dark.window-material[data-window-material='sidebar'] {
 }
 
 html[lang='zh-CN'] body {
-  font-family: 'Noto Sans SC Variable', 'Noto Sans SC', 'IBM Plex Sans', sans-serif;
   line-height: 1.58;
 }
 
 html[lang='zh-CN'] .font-structural {
-  font-family: 'Noto Sans SC Variable', 'Noto Sans SC', 'IBM Plex Sans', sans-serif;
   letter-spacing: 0;
 }
 

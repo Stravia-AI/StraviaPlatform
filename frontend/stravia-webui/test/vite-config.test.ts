@@ -137,15 +137,19 @@ describe('Vite development proxy', () => {
 })
 
 describe('stripLegacyFontFallbacks', () => {
-  test('drops woff and truetype fallbacks from KaTeX and IBM Plex when woff2 is present', () => {
+  test('drops woff and truetype fallbacks from KaTeX and bundled UI fonts when woff2 is present', () => {
     const css = [
       `@font-face{font-family:KaTeX_AMS;src:url(fonts/KaTeX_AMS-Regular.woff2) format("woff2"),url(fonts/KaTeX_AMS-Regular.woff) format("woff"),url(fonts/KaTeX_AMS-Regular.ttf) format("truetype")}`,
-      `@font-face { font-family: 'IBM Plex Sans'; font-weight: 400; src: url(./files/ibm-plex-sans-latin-400-normal.woff2) format('woff2'), url(./files/ibm-plex-sans-latin-400-normal.woff) format('woff'); }`,
+      `@font-face { font-family: 'Instrument Sans'; font-weight: 400; src: url(./files/instrument-sans-latin-400-normal.woff2) format('woff2'), url(./files/instrument-sans-latin-400-normal.woff) format('woff'); }`,
+      `@font-face { font-family: 'Sora'; font-weight: 600; src: url(./files/sora-latin-600-normal.woff2) format('woff2'), url(./files/sora-latin-600-normal.woff) format('woff'); }`,
+      `@font-face { font-family: 'Spline Sans Mono'; font-weight: 400; src: url(./files/spline-sans-mono-latin-400-normal.woff2) format('woff2'), url(./files/spline-sans-mono-latin-400-normal.woff) format('woff'); }`,
     ].join('\n')
 
     const result = stripLegacyFontFallbacks(css)
     expect(result).toContain('url(fonts/KaTeX_AMS-Regular.woff2) format("woff2")')
-    expect(result).toContain("url(./files/ibm-plex-sans-latin-400-normal.woff2) format('woff2')")
+    expect(result).toContain("url(./files/instrument-sans-latin-400-normal.woff2) format('woff2')")
+    expect(result).toContain("url(./files/sora-latin-600-normal.woff2) format('woff2')")
+    expect(result).toContain("url(./files/spline-sans-mono-latin-400-normal.woff2) format('woff2')")
     expect(result).not.toContain('.woff)')
     expect(result).not.toContain('.ttf)')
     expect(result).not.toContain('truetype')
@@ -153,7 +157,7 @@ describe('stripLegacyFontFallbacks', () => {
 
   test('preserves unrelated fonts and rules without a woff2 source', () => {
     const unrelated = `@font-face { font-family: 'OtherFont'; src: url(a.woff2) format('woff2'), url(a.woff) format('woff'); }`
-    const noWoff2 = `@font-face { font-family: 'IBM Plex Mono'; src: url(a.woff) format('woff'), url(a.ttf) format('truetype'); }`
+    const noWoff2 = `@font-face { font-family: 'Spline Sans Mono'; src: url(a.woff) format('woff'), url(a.ttf) format('truetype'); }`
 
     expect(stripLegacyFontFallbacks(unrelated)).toBe(unrelated)
     expect(stripLegacyFontFallbacks(noWoff2)).toBe(noWoff2)

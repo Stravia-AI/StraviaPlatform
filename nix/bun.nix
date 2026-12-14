@@ -297,21 +297,17 @@
     url = "https://registry.npmjs.org/@floating-ui/utils/-/utils-0.2.12.tgz";
     hash = "sha512-HpCo8tmWzLVad5s2d19EhAz5zqrrQ6s69qd6moPMQvkOuSwDT1YgRfWSVuc4ennqrgv3OHppiOGMQ7oC13yIww==";
   };
-  "@fontsource-variable/noto-sans-sc@5.3.2" = fetchurl {
-    url = "https://registry.npmjs.org/@fontsource-variable/noto-sans-sc/-/noto-sans-sc-5.3.2.tgz";
-    hash = "sha512-mb8U97YKhpQdxfVJMRQr0jVWtP5yXObNSHzKTQ4NzwOd/A20pi0cOl1UFX1ZffqQ+HkBu/WplAZtMN/yjh4P8A==";
+  "@fontsource/instrument-sans@5.3.1" = fetchurl {
+    url = "https://registry.npmjs.org/@fontsource/instrument-sans/-/instrument-sans-5.3.1.tgz";
+    hash = "sha512-7hsh0pFGn3jEAUkN5cxGUurdRQiUr/6RTdDbLMVpSk7Xj5gNnp2U81cwghtlzsb7cUJhZB5/ahVDzJhthaZcvg==";
   };
-  "@fontsource/ibm-plex-mono@5.3.2" = fetchurl {
-    url = "https://registry.npmjs.org/@fontsource/ibm-plex-mono/-/ibm-plex-mono-5.3.2.tgz";
-    hash = "sha512-FTiS2Eikv25AeMo5qslJhEAV4VWzREQE37VzgXCd3ekccNCGaegEhJdj+rPTvAIxNbshImF1GzOcLFQR9d6T/w==";
+  "@fontsource/sora@5.3.1" = fetchurl {
+    url = "https://registry.npmjs.org/@fontsource/sora/-/sora-5.3.1.tgz";
+    hash = "sha512-F9ovih919a5AlkXtR/rLsXNkPXY7kCjhMX/B3XpiH2pzvZwxnvLI2ef+yfY4T1OVDbls3DP/HVm/p9+spzWtKA==";
   };
-  "@fontsource/ibm-plex-sans-condensed@5.3.1" = fetchurl {
-    url = "https://registry.npmjs.org/@fontsource/ibm-plex-sans-condensed/-/ibm-plex-sans-condensed-5.3.1.tgz";
-    hash = "sha512-l/vFET9CuIZoKRcFivJPWr1iqnWlj+aKrArsdPFkNgNBSOnjlaPvBRAv5A+z639ePA32Fnhf6/tScqO4rfo6tA==";
-  };
-  "@fontsource/ibm-plex-sans@5.3.1" = fetchurl {
-    url = "https://registry.npmjs.org/@fontsource/ibm-plex-sans/-/ibm-plex-sans-5.3.1.tgz";
-    hash = "sha512-hoPG0UApEs3Ih291ylTaf0nRsX8XJOC6xixDJrjyycEUtsNaEG7u4d2YSljBtxfeMtyBJYITGZXq2ssa1J4nQA==";
+  "@fontsource/spline-sans-mono@5.3.1" = fetchurl {
+    url = "https://registry.npmjs.org/@fontsource/spline-sans-mono/-/spline-sans-mono-5.3.1.tgz";
+    hash = "sha512-kGJcjGXhQKNucQFak0HWIxjFynoc6dRHb9TOzzSdRYdOXsH3/dWxGnLQHk+iobY1VL1g4gezux6tpyIOBn8g3w==";
   };
   "@humanfs/core@0.19.2" = fetchurl {
     url = "https://registry.npmjs.org/@humanfs/core/-/core-0.19.2.tgz";
