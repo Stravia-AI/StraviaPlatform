@@ -65,7 +65,6 @@ let previousAddress: string | null | undefined
 let preservedNavigation: string | null | undefined
 
 const guide = $derived.by(() => {
-  if (!chat.projectId) return null
   switch (snapshot.blocker) {
     case 'no-models':
     case 'disabled-models':
@@ -94,17 +93,14 @@ const guide = $derived.by(() => {
   }
 })
 const readOnlyText = $derived(
-  snapshot.readOnlyReason === 'legacy'
-    ? m.console_chat_unassigned()
-    : snapshot.readOnlyReason === 'deleted'
-      ? m.console_chat_key_deleted()
-      : snapshot.readOnlyReason === 'disabled'
-        ? m.console_chat_key_disabled()
-        : m.console_chat_key_expired(),
+  snapshot.readOnlyReason === 'deleted'
+    ? m.console_chat_key_deleted()
+    : snapshot.readOnlyReason === 'disabled'
+      ? m.console_chat_key_disabled()
+      : m.console_chat_key_expired(),
 )
 function saveDraft() {
   if (
-    !chat.projectId ||
     previousAddress === undefined ||
     (previousAddress && !chat.snapshot.conversations.some((item) => item.id === previousAddress))
   )
@@ -469,9 +465,8 @@ async function submitEdit(id: string) {
   <header class="flex min-w-0 items-center gap-2">
     <h1 class="min-w-0 flex-1 truncate text-base font-medium" title={heading}>{heading}</h1>
     <div class="flex shrink-0 items-center gap-1">
-      {#if chat.projectId}{@render iconAction(m.console_chat_new(), SquarePenIcon, () => void newConversation())}
-        <ConsoleChatActions {conversation} />
-      {:else}<Button variant="outline" href={resolve(chat.path)}>{m.console_chat_legacy()}</Button>{/if}
+      {@render iconAction(m.console_chat_new(), SquarePenIcon, () => void newConversation())}
+      <ConsoleChatActions {conversation} />
     </div>
   </header>
   {#if snapshot.storageError}<p role="alert" class="text-destructive">
@@ -496,7 +491,7 @@ async function submitEdit(id: string) {
       <Empty.Header>
         <Empty.Description>{m.console_chat_missing_description()}</Empty.Description>
       </Empty.Header><Empty.Content>
-        {#if chat.projectId}<Button onclick={() => void newConversation()}>{m.console_chat_start_new()}</Button>{/if}
+        <Button onclick={() => void newConversation()}>{m.console_chat_start_new()}</Button>
       </Empty.Content>
     </Empty.Root>
   {:else}
@@ -523,9 +518,9 @@ async function submitEdit(id: string) {
       <Alert.Root role="status" class="mt-auto">
         <Alert.Title>{m.console_chat_read_only()}</Alert.Title><Alert.Description>
           <p>{readOnlyText}</p>
-          {#if chat.projectId}<Button variant="outline" onclick={() => void newConversation()}>
-              {m.console_chat_other_key()}
-            </Button>{/if}
+          <Button variant="outline" onclick={() => void newConversation()}>
+            {m.console_chat_other_key()}
+          </Button>
         </Alert.Description>
       </Alert.Root>
     {:else if guide}

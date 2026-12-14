@@ -692,9 +692,9 @@ test('hosts without administrator credentials still offer personal preferences',
 test('personal settings separate device preferences from credentials and instance controls', async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 740 })
   await page.goto('/settings')
-  const trigger = page.getByRole('button', { name: 'Open navigation' })
+  const trigger = page.getByRole('button', { name: 'Personal menu' })
   await trigger.press('Enter')
-  await page.getByRole('link', { name: 'Personal settings' }).press('Enter')
+  await page.getByRole('menuitem', { name: 'Personal settings' }).press('Enter')
   await expect(page).toHaveURL(/\/account$/)
   await expect(trigger).toBeFocused()
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('Personal settings')
@@ -730,7 +730,7 @@ test('administrator credentials are edited in a sheet that states every session 
     await route.fulfill({ status: 204 })
   })
   await page.goto('/account')
-  await expect(page.getByText('playwright-admin', { exact: true })).toBeVisible()
+  await expect(page.getByRole('main').getByText('playwright-admin', { exact: true })).toBeVisible()
   await page.getByRole('button', { name: /^Edit/ }).click()
   const sheet = page.getByRole('dialog', { name: 'Administrator credentials' })
   await expect(sheet.getByText('Saving signs out every session.')).toBeVisible()
@@ -2891,7 +2891,8 @@ test('in-app bilingual release notes switch locale without refetching and mark E
   // without refetching, while legacy entry keeps English content with a Chinese fallback indicator.
   await enDialog.getByRole('button', { name: 'Close', exact: true }).first().click()
   await expect(enDialog).toBeHidden()
-  await page.getByRole('link', { name: 'Personal settings' }).click()
+  await page.getByRole('button', { name: 'Personal menu' }).click()
+  await page.getByRole('menuitem', { name: 'Personal settings' }).click()
   await page.getByRole('radio', { name: '简体中文' }).click()
   await page.goBack()
   await updates.getByRole('button', { name: '查看发行说明' }).click()
@@ -2975,6 +2976,7 @@ test('signing in via /login loads current version before navigating to Settings'
   await page.getByLabel('Password', { exact: true }).fill('secret-password')
   await page.getByRole('button', { name: 'Sign in', exact: true }).click()
   // Keep the authenticated layout mounted through the global workspace switch.
+  await expect(page.getByRole('button', { name: 'Personal menu' })).toBeVisible()
   await page.locator('nav a[href="/admin"]').click()
   await page.locator('nav a[href="/admin/settings"]').click()
   await expect(page).toHaveURL(/\/admin\/settings$/)

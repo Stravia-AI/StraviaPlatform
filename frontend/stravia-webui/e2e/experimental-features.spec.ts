@@ -74,7 +74,8 @@ test('toggling experimental features in Personal settings reveals and hides work
   await expect(page.locator('[data-sonner-toast]')).toHaveCount(0)
   await navigation.locator('a[href="/admin"]').click()
   await expect(navigation.getByRole('link', { name: 'Workers', exact: true })).toBeVisible()
-  await page.getByRole('link', { name: 'Personal settings' }).click()
+  await page.getByRole('button', { name: 'Personal menu' }).click()
+  await page.getByRole('menuitem', { name: 'Personal settings' }).click()
   await expect.poll(() => page.evaluate(() => localStorage.getItem('stravia-experimental-features'))).toBe('true')
 
   // Persistence across full reload.

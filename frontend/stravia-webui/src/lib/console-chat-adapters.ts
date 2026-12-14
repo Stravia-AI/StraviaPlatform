@@ -78,17 +78,17 @@ export class IndexedDbConversationStore implements ConversationStore {
   /** Resolve an old local link from the stored creation scope, never from the key directory. */
   async projectFor(id: string): Promise<string | undefined> {
     const database = await this.#open()
-    return new Promise((resolve, reject) => {
-      const lookup = database.transaction(CONVERSATIONS).objectStore(CONVERSATIONS).get(id) as IDBRequest<
-        ConsoleConversation | undefined
-      >
-      lookup.onsuccess = () => resolve(lookup.result?.projectId)
-      lookup.onerror = () => reject(lookup.error ?? new Error('Console conversation lookup failed'))
-    })
+    const { promise, resolve, reject } = Promise.withResolvers<string | undefined>()
+    const lookup = database.transaction(CONVERSATIONS).objectStore(CONVERSATIONS).get(id) as IDBRequest<
+      { projectId?: string } | undefined
+    >
+    lookup.onsuccess = () => resolve(lookup.result?.projectId)
+    lookup.onerror = () => reject(lookup.error ?? new Error('Console conversation lookup failed'))
+    return promise
   }
 
   async load(
-    projectId: string | null,
+    projectId: string,
   ): Promise<{ conversations: ConsoleConversation[]; preferences: ConsoleChatPreferences }> {
     const database = await this.#open()
     const { promise, resolve, reject } = Promise.withResolvers<{
@@ -97,15 +97,11 @@ export class IndexedDbConversationStore implements ConversationStore {
     }>()
     const transaction = database.transaction([CONVERSATIONS, PREFERENCES], 'readonly')
     const store = transaction.objectStore(CONVERSATIONS)
-    const conversations = (projectId ? store.index('projectId').getAll(projectId) : store.getAll()) as IDBRequest<
-      ConsoleConversation[]
-    >
-    const preferences = transaction.objectStore(PREFERENCES).get(projectId ? 'selection:' + projectId : 'selection')
+    const conversations = store.index('projectId').getAll(projectId) as IDBRequest<ConsoleConversation[]>
+    const preferences = transaction.objectStore(PREFERENCES).get('selection:' + projectId)
     transaction.oncomplete = () =>
       resolve({
-        conversations: projectId
-          ? conversations.result
-          : conversations.result.filter((item: ConsoleConversation) => !item.projectId),
+        conversations: conversations.result,
         preferences: (preferences.result as ConsoleChatPreferences | undefined) ?? {},
       })
     transaction.onabort = () => reject(transaction.error ?? new Error('Console chat storage read aborted'))
@@ -152,10 +148,9 @@ export class IndexedDbConversationStore implements ConversationStore {
 }
 
 /** Bound once, so a background turn never resolves a key against the newly visible project. */
-export function consoleAdminCatalog(projectId: string | null): ConsoleAdminCatalog {
+export function consoleAdminCatalog(projectId: string): ConsoleAdminCatalog {
   return {
     async read() {
-      if (!projectId) return { apiKeys: [], models: [] }
       const [apiKeys, models] = await Promise.all([
         admin.apiKeys.listByProject(projectId),
         admin.projects.models(projectId),
@@ -170,7 +165,6 @@ export function consoleAdminCatalog(projectId: string | null): ConsoleAdminCatal
       }
     },
     async revealKey(id) {
-      if (!projectId) throw new Error('Unassigned conversation')
       const key = await admin.apiKeys.get(projectId, id)
       return key.key
     },

@@ -95,7 +95,7 @@ async function expectPortSwitch(previousTimeOrigin: number, port: number): Promi
   expect(state.fixedPort).toBe(port)
   await expect(browser).toHaveUrl(expect.stringContaining('/admin/settings'))
   await expect($('#desktop-fixed-port')).toHaveValue(String(port))
-  await expect($('header button[aria-expanded]')).toBeDisplayed()
+  await expect($('header button[aria-label="Collapse navigation"]')).toBeDisplayed()
 }
 
 async function openAdminTask(
@@ -1142,7 +1142,7 @@ describe('Stravia desktop smoke', () => {
 
     await $('nav a[data-sidebar="menu-button"][href="/admin"]').click()
 
-    const navigationTrigger = await $('header button[aria-expanded]')
+    const navigationTrigger = await $('header button[aria-label="Collapse navigation"]')
     await expect(navigationTrigger).toBeDisplayed()
 
     if (portState.mode === 'fallback') {
@@ -1164,11 +1164,12 @@ describe('Stravia desktop smoke', () => {
     await expect($('//h2[normalize-space()="Client"]')).toBeDisplayed()
     await expect($('#desktop-fixed-port')).toHaveValue(String(portState.fixedPort ?? portState.currentPort))
     await expect($('input[type="password"]')).not.toExist()
+    await $('button[aria-label="Personal menu"]').click()
+    await expect($('//*[@role="menuitem" and normalize-space()="Sign out"]')).not.toExist()
     await $('a[href="/account"]').click()
     await expect($('#device #desktop-launch-at-login')).toBeEnabled()
     await expect($('#device #experimental-features-enabled')).toBeEnabled()
     await expect($('#credentials')).not.toExist()
-    await expect($('button=Sign out')).not.toExist()
     await expect($('#desktop-fixed-port')).not.toExist()
     await openSettingsGroup('network')
     await expect($('#desktop-fixed-port')).toBeDisplayed()

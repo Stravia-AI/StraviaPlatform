@@ -1,6 +1,8 @@
 <script lang="ts">
 import { goto } from '$app/navigation'
 import { resolve } from '$app/paths'
+import { useQueryClient } from '@tanstack/svelte-query'
+import { adminIdentityQuery } from '#lib/admin-client.js'
 import * as m from '#lib/paraglide/messages.js'
 import SecretInput from '#lib/components/secret-input.svelte'
 
@@ -13,6 +15,7 @@ import * as Field from '#lib/components/ui/field/index.js'
 import { Input } from '#lib/components/ui/input/index.js'
 import { Spinner } from '#lib/components/ui/spinner/index.js'
 
+const queryClient = useQueryClient()
 let username = $state('')
 let password = $state('')
 let submitting = $state(false)
@@ -34,7 +37,8 @@ async function submit(): Promise<void> {
   submitting = true
   errorKind = undefined
   try {
-    await login(submittedUsername, password)
+    const session = await login(submittedUsername, password)
+    queryClient.setQueryData(adminIdentityQuery.queryKey, { username: session.username })
     await goto(resolve('/'), { replace: true })
   } catch (cause) {
     const status = (cause as { status?: number }).status

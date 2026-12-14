@@ -1,7 +1,7 @@
 <script lang="ts">
 import { createQuery } from '@tanstack/svelte-query'
 import * as m from '#lib/paraglide/messages.js'
-import { getAuthState, isTauri } from '#lib/auth.js'
+import { adminIdentityQuery, isTauri } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { hasExperimentalFeatures } from '#lib/experimental-features.js'
 import PageHeader from '#lib/components/page-header.svelte'
@@ -13,7 +13,7 @@ import ExperimentalFeaturesSettings from '#lib/components/settings/experimental-
 import SettingsSection from '#lib/components/settings/settings-section.svelte'
 import { Skeleton } from '#lib/components/ui/skeleton/index.js'
 
-const auth = createQuery(() => ({ queryKey: ['auth-state'], queryFn: getAuthState, enabled: !isTauri }))
+const auth = createQuery(() => ({ ...adminIdentityQuery, enabled: !isTauri }))
 </script>
 
 <svelte:head><title>{m.account_personal_settings()} · Stravia</title></svelte:head>
@@ -30,7 +30,7 @@ const auth = createQuery(() => ({ queryKey: ['auth-state'], queryFn: getAuthStat
         message={localizeBackendErrorMessage(auth.error)}
         retry={() => auth.refetch()}
         retrying={auth.isFetching} />
-    {:else if auth.data.mode === 'server' && auth.data.authenticated}
+    {:else if auth.data}
       <AdminCredentialsSettings username={auth.data.username?.trim() ?? ''} />
     {/if}
   {/if}

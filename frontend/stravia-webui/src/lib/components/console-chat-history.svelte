@@ -93,10 +93,10 @@ function lastModel(item: ConsoleConversation) {
 }
 </script>
 
-<svelte:head><title>{chat.projectId ? m.console_chat_all() : m.console_chat_legacy()} · Stravia</title></svelte:head>
-{#snippet pageActions()}{#if chat.projectId}<Button href={resolve(chat.path)}>
-      {m.console_chat_new()}
-    </Button><ConsoleChatActions clearAll />{/if}{/snippet}
+<svelte:head><title>{m.console_chat_all()} · Stravia</title></svelte:head>
+{#snippet pageActions()}<Button href={resolve(chat.path)}>
+    {m.console_chat_new()}
+  </Button><ConsoleChatActions clearAll />{/snippet}
 {#snippet titleCell(context: DataTableCellContext<ConsoleConversation>)}
   {@const item = context.row.original}
 
@@ -106,14 +106,11 @@ function lastModel(item: ConsoleConversation) {
   {#if chat.readOnlyReasonFor(item.id)}<p class="text-xs text-muted-foreground">{m.console_chat_read_only()}</p>{/if}
   {#if snapshot.generations[item.id]}<span role="status" class="text-xs">{m.console_chat_generating()}</span>{/if}
 {/snippet}
-{#snippet actionsCell(context: DataTableCellContext<ConsoleConversation>)}{#if chat.projectId}<ConsoleChatActions
-      conversation={context.row.original} />{/if}{/snippet}
+{#snippet actionsCell(context: DataTableCellContext<ConsoleConversation>)}<ConsoleChatActions
+    conversation={context.row.original} />{/snippet}
 <div class="conversations-shell">
   <div class={['route-page conversations-page', { 'route-page-empty': empty }]}>
-    <PageHeader
-      title={chat.projectId ? m.console_chat_all() : m.console_chat_legacy()}
-      description={m.console_chat_local_history()}
-      actions={pageActions} />
+    <PageHeader title={m.console_chat_all()} description={m.console_chat_local_history()} actions={pageActions} />
     {#if snapshot.loadError}<div role="alert" class="flex flex-col items-start gap-2">
         <p class="text-destructive">{localizeBackendErrorMessage(snapshot.loadError)}</p>
         <Button variant="outline" onclick={() => void chat.start()}>{m.console_chat_retry()}</Button>
@@ -134,20 +131,17 @@ function lastModel(item: ConsoleConversation) {
             <Empty.Title>
               <h2 id="conversations-empty-title">{m.console_chat_empty()}</h2>
             </Empty.Title><Empty.Description>
-              {chat.projectId ? m.console_chat_empty_description() : m.console_chat_unassigned()}
+              {m.console_chat_empty_description()}
             </Empty.Description>
           </Empty.Header><Empty.Content>
-            {#if chat.projectId}<Button href={resolve(chat.path)}>{m.console_chat_start_new()}</Button>{:else}<Button
-                href={resolve('/projects?task=chat')}>
-                {m.console_chat_start_new()}
-              </Button>{/if}
+            <Button href={resolve(chat.path)}>{m.console_chat_start_new()}</Button>
           </Empty.Content>
         </Empty.Root>
       </section>
     {:else if snapshot.conversations.length}
       <section class="conversations-workspace" aria-labelledby="conversations-list-title">
         <h2 id="conversations-list-title" class="sr-only">
-          {chat.projectId ? m.console_chat_all() : m.console_chat_legacy()}
+          {m.console_chat_all()}
         </h2>
         <InputGroup.Root class="conversations-search">
           <InputGroup.Input
@@ -169,7 +163,7 @@ function lastModel(item: ConsoleConversation) {
               workbench
               stickyHeader
               class="flex-1"
-              ariaLabel={chat.projectId ? m.console_chat_all() : m.console_chat_legacy()}
+              ariaLabel={m.console_chat_all()}
               stateKey="stravia:conversations:table-v1"
               getRowId={(item: ConsoleConversation) => item.id}
               onRowClick={({ original, event }: { original: ConsoleConversation; event: MouseEvent }) => {
@@ -203,7 +197,7 @@ function lastModel(item: ConsoleConversation) {
                     <dd class="font-technical">{formatLogTime(item.updatedAt)}</dd>
                   </dl>
                 </div>
-                {#if chat.projectId}<ConsoleChatActions conversation={item} />{/if}
+                <ConsoleChatActions conversation={item} />
               </article>
             {/each}
           </div>

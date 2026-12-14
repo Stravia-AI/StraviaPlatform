@@ -196,7 +196,7 @@ test('each tab restores its own project, task, and navigation across reload and 
   const trigger = page.getByRole('button', { name: 'Open navigation' })
   await trigger.click()
   await expect(active).toHaveAccessibleName('API Keys')
-  await expect(navigation).toContainText('Team')
+  await expect(navigation.getByRole('button', { name: /Switch project/ })).toHaveCount(0)
   await navigation.locator('a[href="/projects/team"]').click()
   await expect(trigger).toBeFocused()
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('Team')
@@ -257,9 +257,13 @@ test('a late project response cannot replace the next project', async ({ page })
     await route.fulfill({ json: { data: slow } })
   })
   const pending = page.waitForRequest('**/api/v1/projects/slow')
-  await page.goto('/projects/slow')
+  await page.goto('/projects/slow/api-keys')
   await pending
   await page.getByRole('button', { name: 'Switch project: slow' }).click()
+  await expect(page.getByRole('dialog').getByRole('link', { name: 'Team', exact: true })).toHaveAttribute(
+    'href',
+    '/projects/team/api-keys',
+  )
   await page.getByRole('link', { name: 'All projects', exact: true }).click()
   await page.getByRole('link', { name: 'Team', exact: true }).click()
   const heading = page.getByRole('heading', { level: 1 })
@@ -385,7 +389,9 @@ test('collapsed and narrow project switcher restores focus and carries only the 
   await page.route('**/api/v1/projects/beta', (route) => route.fulfill({ json: { data: beta } }))
   await page.goto('/projects/team/api-keys?key=private&filter=old')
   await page.getByRole('button', { name: 'Collapse navigation' }).click()
-  const switcher = page.getByRole('button', { name: 'Switch project: Team' })
+  const navigation = page.getByRole('navigation', { name: 'Primary navigation' })
+  const breadcrumb = page.getByRole('navigation', { name: 'Breadcrumb' })
+  const switcher = breadcrumb.getByRole('button', { name: 'Switch project: Team' })
   await switcher.press('Enter')
   const search = page.getByRole('searchbox', { name: 'Search projects' })
   await expect(search).toBeFocused()
@@ -393,11 +399,19 @@ test('collapsed and narrow project switcher restores focus and carries only the 
     'aria-current',
     'true',
   )
+  await expect(page.getByRole('dialog').getByRole('link', { name: 'Beta', exact: true })).toHaveAttribute(
+    'href',
+    '/projects/beta/api-keys',
+  )
   await page.keyboard.press('Escape')
   await expect(switcher).toBeFocused()
   await page.setViewportSize({ width: 320, height: 680 })
   const open = page.getByRole('button', { name: 'Open navigation' })
   await open.click()
+  await expect(navigation.getByRole('link', { name: 'API Keys' })).toBeVisible()
+  await expect(navigation.getByRole('button', { name: /Switch project/ })).toHaveCount(0)
+  await page.keyboard.press('Escape')
+  await expect(open).toBeFocused()
   await switcher.click()
   await search.press('Escape')
   await expect(switcher).toBeFocused()
@@ -405,10 +419,13 @@ test('collapsed and narrow project switcher restores focus and carries only the 
   await search.fill('beta')
   await page.getByRole('link', { name: 'Beta', exact: true }).click()
   await expect(page).toHaveURL('/projects/beta/api-keys')
-  await expect(open).toBeFocused()
-  await open.click()
-  await page.getByRole('button', { name: 'Switch project: Beta' }).click()
+  const titleSwitcher = breadcrumb.getByRole('button', { name: 'Switch project: Beta' })
+  await expect(titleSwitcher).toBeFocused()
+  await expect(breadcrumb.getByText('API Keys', { exact: true })).toHaveAttribute('aria-current', 'page')
+  await titleSwitcher.click()
   await expect(page.getByRole('link', { name: 'Team', exact: true })).toHaveAttribute('href', '/projects/team/api-keys')
+  await search.press('Escape')
+  await expect(titleSwitcher).toBeFocused()
 })
 
 test('failed save and cancelling a switch both preserve the project draft', async ({ page }) => {

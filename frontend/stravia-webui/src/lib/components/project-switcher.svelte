@@ -3,6 +3,8 @@ import { page } from '$app/state'
 import { resolve } from '$app/paths'
 import { createQuery } from '@tanstack/svelte-query'
 import CheckIcon from '@lucide/svelte/icons/check'
+import OrbitIcon from '@lucide/svelte/icons/orbit'
+import type { Snippet } from 'svelte'
 import FolderKanbanIcon from '@lucide/svelte/icons/folder-kanban'
 import ChevronsUpDownIcon from '@lucide/svelte/icons/chevrons-up-down'
 import PlusIcon from '@lucide/svelte/icons/plus'
@@ -15,20 +17,21 @@ import RequestFailure from './request-failure.svelte'
 import { Input } from './ui/input/index.js'
 import { Button } from './ui/button/index.js'
 import * as Popover from './ui/popover/index.js'
-import * as Sidebar from './ui/sidebar/index.js'
 
 let {
   id,
   name,
   active,
   mobile,
-  onselect,
+  tenant,
+  identity,
 }: {
   id: string
   name: string
-  active: ReturnType<typeof projectNavigation>['active'] | undefined
+  active: ReturnType<typeof projectNavigation>['active']
   mobile: boolean
-  onselect: () => void
+  tenant?: string
+  identity?: Snippet
 } = $props()
 let open = $state(false)
 let searchInput = $state<HTMLInputElement | null>(null)
@@ -44,8 +47,14 @@ const projects = createQuery(() => ({
 const term = $derived(search.trim().toLowerCase())
 const matches = $derived.by(() => {
   const items = projects.data ?? []
-  if (term) return items.filter((project) => projectSearchText(project).toLowerCase().includes(term))
-  return recent.map((key) => items.find((item) => item.id === key)).filter((item) => item !== undefined)
+  if (term)
+    return [{ label: null, items: items.filter((project) => projectSearchText(project).toLowerCase().includes(term)) }]
+  const visits = recent.map((key) => items.find((item) => item.id === key)).filter((item) => item !== undefined)
+  const others = items.filter((item) => !recent.includes(item.id))
+  return [
+    { label: m.projects_recent(), items: visits },
+    { label: m.projects_other(), items: others },
+  ].filter((group) => group.items.length)
 })
 
 function toggle(next: boolean) {
@@ -55,22 +64,28 @@ function toggle(next: boolean) {
   }
   open = next
 }
-function select() {
-  open = false
-  onselect()
-}
 </script>
 
 <Popover.Root bind:open={() => open, toggle}>
   <Popover.Trigger>
     {#snippet child({ props })}
-      <Sidebar.MenuButton {...props} aria-label={label} tooltipContent={label}>
-        <FolderKanbanIcon />
-        <span class="flex min-w-0 flex-1 items-center gap-2 font-medium">
-          <span class="flex-1 truncate">{name}</span><ChevronsUpDownIcon
-            class="size-4 shrink-0 text-muted-foreground" />
+      <Button
+        {...props}
+        variant="ghost"
+        aria-label={tenant ? `${label} — ${tenant}` : label}
+        title={label}
+        class="h-11 min-w-0 max-w-full gap-1 border-sidebar-primary/45 bg-background/35 px-1.5 text-xs text-sidebar-foreground hover:border-sidebar-primary focus-visible:border-sidebar-primary aria-expanded:border-sidebar-primary md:h-8 md:gap-2 md:px-2 md:text-sm">
+        <span
+          class="grid size-5 shrink-0 place-items-center rounded-md bg-sidebar-accent text-sidebar-accent-foreground md:size-6">
+          <OrbitIcon class="size-3.5 md:size-4" />
         </span>
-      </Sidebar.MenuButton>
+        {#if tenant}
+          <span class="shrink-0 font-semibold">{tenant}</span>
+          <span aria-hidden="true" class="text-muted-foreground">/</span>
+        {/if}
+        <span class="min-w-0 truncate font-semibold">{name}</span>
+        <ChevronsUpDownIcon class="size-3.5 text-muted-foreground md:size-4" />
+      </Button>
     {/snippet}
   </Popover.Trigger>
   <Popover.Content
@@ -80,9 +95,16 @@ function select() {
     }}
     align="start"
     aria-label={m.projects_switch()}
-    class="max-h-[min(70dvh,var(--bits-popover-content-available-height))] max-w-[calc(100vw-1rem)]">
+    class="max-h-[min(70dvh,var(--bits-popover-content-available-height))] max-w-[calc(100vw-1rem)] overflow-y-auto overscroll-contain">
+    {#if identity || tenant}
+      <div class="flex shrink-0 items-center justify-between gap-2 border-b px-1 pb-2">
+        {@render identity?.()}
+        {#if tenant}<span class="shrink-0 text-xs text-muted-foreground">{tenant}</span>{/if}
+      </div>
+    {/if}
     <Input
       bind:ref={searchInput}
+      class="shrink-0"
       type="search"
       aria-label={m.projects_search()}
       placeholder={m.projects_search()}
@@ -98,34 +120,37 @@ function select() {
     {:else if !projects.data?.length}
       <p>{m.projects_none_available()}</p>
     {:else}
-      {#if !term}<p class="px-2 text-xs text-muted-foreground">{m.projects_recent()}</p>{/if}
-      <div class="min-h-0 overflow-y-auto">
-        {#each matches as item (item.id)}
-          <a
-            class="flex min-h-9 items-center gap-2 rounded-md px-2 hover:bg-accent focus-visible:bg-accent aria-current:font-medium aria-current:text-primary"
-            aria-current={item.id === id ? 'true' : undefined}
-            href={resolve(
-              item.id === id
-                ? page.url.pathname + page.url.search + page.url.hash
-                : projectSwitchPath(item.id, active, page.url.searchParams),
-            )}
-            data-sveltekit-reset={mobile ? false : undefined}
-            onclick={select}>
-            <span class="flex-1 truncate">{item.name}</span>
-            {#if item.id === id}<CheckIcon class="size-4" />{/if}
-          </a>
-        {:else}
-          <p class="px-2 text-muted-foreground">{m.projects_no_matches()}</p>
+      <div class="overflow-y-auto has-[a]:min-h-20 [@media(max-height:24rem)]:shrink-0">
+        {#each matches as group (group.label)}
+          {#if group.label}<p class="px-2 py-1 text-xs text-muted-foreground">{group.label}</p>{/if}
+          {#each group.items as item (item.id)}
+            <a
+              class="flex min-h-11 items-center gap-2 rounded-md px-2 py-1.5 hover:bg-accent focus-visible:bg-accent aria-current:bg-accent aria-current:font-medium aria-current:text-accent-foreground md:min-h-9"
+              aria-current={item.id === id ? 'true' : undefined}
+              href={resolve(
+                item.id === id
+                  ? page.url.pathname + page.url.search + page.url.hash
+                  : projectSwitchPath(item.id, active, page.url.searchParams),
+              )}
+              data-sveltekit-reset={mobile ? false : undefined}
+              onclick={() => (open = false)}>
+              <FolderKanbanIcon class="size-4 shrink-0" />
+              <span class="min-w-0 flex-1 wrap-anywhere">{item.name}</span>
+              {#if item.id === id}<CheckIcon class="size-4" />{/if}
+            </a>
+          {:else}
+            <p class="px-2 text-muted-foreground">{m.projects_no_matches()}</p>
+          {/each}
         {/each}
       </div>
     {/if}
-    <div class="grid border-t pt-1">
+    <div class="grid shrink-0 border-t pt-1">
       <Button
         variant="ghost"
         class="justify-start"
         href="/projects"
         data-sveltekit-reset={mobile ? false : undefined}
-        onclick={select}>
+        onclick={() => (open = false)}>
         <FolderKanbanIcon />{m.projects_all()}
       </Button>
       <Button
@@ -133,7 +158,7 @@ function select() {
         class="justify-start"
         href="/projects?create=1"
         data-sveltekit-reset={mobile ? false : undefined}
-        onclick={select}>
+        onclick={() => (open = false)}>
         <PlusIcon />{m.projects_create()}
       </Button>
     </div>

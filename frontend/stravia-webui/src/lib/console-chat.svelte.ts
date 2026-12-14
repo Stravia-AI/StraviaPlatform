@@ -13,7 +13,7 @@ import type {
 } from '#lib/console-chat-types.js'
 
 export class ConsoleChat {
-  readonly projectId: string | null
+  readonly projectId: string
   readonly path: string
   readonly drafts = new SvelteMap<string | null, { text: string; images: ConsoleImageAttachment[] }>()
   snapshot: ConsoleChatSnapshot
@@ -21,7 +21,7 @@ export class ConsoleChat {
 
   constructor(options: Omit<ConsoleChatControllerOptions, 'onSnapshot'>) {
     this.projectId = options.projectId
-    this.path = options.projectId ? projectPath(options.projectId, 'chat') : '/conversations'
+    this.path = projectPath(options.projectId, 'chat')
     this.#controller = new ConsoleChatController({
       ...options,
       onSnapshot: (snapshot) => {
@@ -57,10 +57,9 @@ export const [getConsoleChat, setConsoleChat] = createContext<ConsoleChat>()
 /** A single layout owns all in-flight requests. Changing the route only changes which controller is displayed. */
 export class ConsoleChats {
   readonly store = new IndexedDbConversationStore()
-  readonly #projects = new SvelteMap<string | null, ConsoleChat>()
+  readonly #projects = new SvelteMap<string, ConsoleChat>()
 
-  /** Null selects the unassigned, read-only legacy archive. */
-  forProject(id: string | null): ConsoleChat {
+  forProject(id: string): ConsoleChat {
     let chat = this.#projects.get(id)
     if (!chat) {
       chat = createConsoleChat(id, this.store)
@@ -75,7 +74,7 @@ export class ConsoleChats {
 }
 export const [getConsoleChats, setConsoleChats] = createContext<ConsoleChats>()
 
-function createConsoleChat(projectId: string | null, store: IndexedDbConversationStore): ConsoleChat {
+function createConsoleChat(projectId: string, store: IndexedDbConversationStore): ConsoleChat {
   return new ConsoleChat({
     projectId,
     store,
@@ -83,7 +82,6 @@ function createConsoleChat(projectId: string | null, store: IndexedDbConversatio
     catalog: consoleAdminCatalog(projectId),
     generateTitle: async ({ apiKeyId, userMessage, assistantMessage }) => {
       try {
-        if (!projectId) return null
         await admin.apiKeys.get(projectId, apiKeyId)
         const result = await admin.platformLlm.generateConversationTitle({
           api_key_id: apiKeyId,

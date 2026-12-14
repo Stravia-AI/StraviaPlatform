@@ -3,7 +3,7 @@ import type { ThinkingActivity } from '#lib/observation-activities.js'
 
 export type ConsoleThinkingSelection = 'default' | ThinkingLevel
 export type ConsoleApiKey = Omit<ApiKey, 'key'>
-export type ConsoleReadOnlyReason = 'deleted' | 'disabled' | 'expired' | 'legacy'
+export type ConsoleReadOnlyReason = 'deleted' | 'disabled' | 'expired'
 export type ConsoleChatBlocker = 'no-models' | 'disabled-models' | 'no-keys' | 'unavailable-keys'
 
 export interface ConsoleChatError {
@@ -59,8 +59,8 @@ export interface ConsoleAssistantMessage {
 export type ConsoleMessage = ConsoleUserMessage | ConsoleAssistantMessage
 
 export interface ConsoleConversation {
-  /** Immutable at creation. Missing in pre-workspace histories; never infer it from the key. */
-  readonly projectId?: string
+  /** Immutable at creation. */
+  readonly projectId: string
   id: string
   title: string
   titleSource?: 'fallback' | 'generated' | 'manual'
@@ -79,8 +79,7 @@ export interface ConsoleChatPreferences {
 }
 
 export interface ConversationStore {
-  /** Null reads only unassigned local history. */
-  load(projectId: string | null): Promise<{ conversations: ConsoleConversation[]; preferences: ConsoleChatPreferences }>
+  load(projectId: string): Promise<{ conversations: ConsoleConversation[]; preferences: ConsoleChatPreferences }>
   saveConversation(conversation: ConsoleConversation): Promise<void>
   savePreferences(preferences: ConsoleChatPreferences, projectId: string): Promise<void>
   deleteConversation(id: string): Promise<void>
@@ -219,8 +218,8 @@ export interface ConsoleChatSnapshot {
 }
 
 export interface ConsoleChatControllerOptions {
-  /** Fixed for the controller's lifetime, including background generations. Null is the read-only archive. */
-  projectId: string | null
+  /** Fixed for the controller's lifetime, including background generations. */
+  projectId: string
   store: ConversationStore
   transport: ResponsesTransport
   catalog: ConsoleAdminCatalog

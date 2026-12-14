@@ -428,7 +428,6 @@ export class ConsoleChatController {
     return key ? this.models.filter((model) => model.is_enabled) : []
   }
   readOnlyReasonFor(id: string): ConsoleReadOnlyReason | null {
-    if (!this.options.projectId) return 'legacy'
     if (!this.catalogLoaded) return null
     const conversation = this.conversations.find((candidate) => candidate.id === id)
     return conversation
@@ -527,7 +526,6 @@ export class ConsoleChatController {
   }
   private remember(): void {
     const { projectId } = this.options
-    if (!projectId) return
     const state = this.snapshot
     this.preferences = {
       ...(state.selectedKeyId ? { apiKeyId: state.selectedKeyId } : {}),
@@ -709,7 +707,7 @@ export class ConsoleChatController {
   }
   async send(text: string, images: ConsoleImageAttachment[] = []): Promise<boolean> {
     this.inputError = null
-    if (!this.options.projectId || !text.trim() || this.snapshot.missingConversation) return false
+    if (!text.trim() || this.snapshot.missingConversation) return false
     if (
       images.some(
         (image) =>
@@ -1107,7 +1105,7 @@ export class ConsoleChatController {
   }
   async rename(id: string, title: string): Promise<void> {
     const conversation = this.conversations.find((candidate) => candidate.id === id)
-    if (!this.options.projectId || !conversation || !title.trim() || this.clearing || this.deleting.has(id)) return
+    if (!conversation || !title.trim() || this.clearing || this.deleting.has(id)) return
     const nextTitle = title.trim()
     if (
       !(await this.write(async () => {
@@ -1123,7 +1121,7 @@ export class ConsoleChatController {
     this.publish()
   }
   async delete(id: string): Promise<void> {
-    if (!this.options.projectId || !this.conversations.some((item) => item.id === id)) return
+    if (!this.conversations.some((item) => item.id === id)) return
     this.deleting.add(id)
     try {
       await this.stop(id)
@@ -1136,7 +1134,6 @@ export class ConsoleChatController {
     }
   }
   async clearAll(): Promise<void> {
-    if (!this.options.projectId) return
     this.clearing = true
     try {
       await this.stopAll()

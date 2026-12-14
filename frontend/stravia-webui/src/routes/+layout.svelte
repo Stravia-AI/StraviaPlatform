@@ -32,7 +32,7 @@ import type { DesktopStartupState } from '#lib/desktop-startup.js'
 import { experimentalFeatures } from '#lib/experimental-features.svelte.js'
 import { localeState } from '#lib/localization.svelte.js'
 import * as m from '#lib/paraglide/messages.js'
-import { admin, isTauri } from '#lib/admin-client.js'
+import { admin, adminIdentityQuery, isTauri } from '#lib/admin-client.js'
 import { getAuthState, restoreAuthentication } from '#lib/auth.js'
 
 import {
@@ -197,6 +197,9 @@ onMount(() => {
     }
     try {
       const state = await restoreAuthentication(await getAuthState())
+      if (state.authenticated && state.mode === 'server') {
+        queryClient.setQueryData(adminIdentityQuery.queryKey, { username: state.username })
+      }
       const path = window.location.pathname
       const authenticationPage = path === '/login'
       const setupPage = path === '/setup'

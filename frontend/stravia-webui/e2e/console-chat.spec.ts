@@ -778,7 +778,7 @@ test('streams safely, copies only visible output and persists authoritative resp
 test('legacy history preserves reasoning and replay without presenting unconvertible total input', async ({ page }) => {
   await prepareChat(page)
   await page.goto('/api/v1/auth/state')
-  const legacyOutput = await page.evaluate(async (archiveImage) => {
+  const legacyOutput = await page.evaluate(async () => {
     const firstOutput = [
       {
         type: 'reasoning',
@@ -846,13 +846,7 @@ test('legacy history preserves reasoning and replay without presenting unconvert
           createdAt: '2026-01-01T00:00:00Z',
           updatedAt: '2026-01-01T00:00:00Z',
           messages: [
-            {
-              id: 'old-user',
-              role: 'user',
-              text: 'Unassigned question',
-              createdAt: '2026-01-01T00:00:00Z',
-              images: [{ id: 'archived-image', name: 'archive.png', mediaType: 'image/png', dataUrl: archiveImage }],
-            },
+            { id: 'old-user', role: 'user', text: 'Unassigned question', createdAt: '2026-01-01T00:00:00Z' },
             {
               id: 'old-turn',
               role: 'assistant',
@@ -877,15 +871,13 @@ test('legacy history preserves reasoning and replay without presenting unconvert
       }
     })
     return { firstOutput, secondOutput }
-  }, imageData)
+  })
   await page.goto('/?conversation=unassigned')
-  await expect(page.getByRole('article', { name: 'Assistant response' })).toContainText('Local checkpoint')
-  await expect(page.getByRole('img', { name: 'archive.png' })).toHaveAttribute('src', imageData)
+  await expect(page.getByRole('heading', { level: 1, name: 'Conversation not found' })).toBeVisible()
   await expect(page.getByRole('textbox', { name: 'Message' })).toHaveCount(0)
-  await expect(page.getByRole('button', { name: 'Conversation actions' })).toHaveCount(0)
-  await page.getByRole('main').getByRole('link', { name: 'Legacy conversations' }).click()
-  await expect(page.getByRole('main').getByRole('link', { name: 'Unassigned history' })).toBeVisible()
-  await expect(page.getByRole('main').getByRole('link', { name: 'Legacy conversation' })).toHaveCount(0)
+  await expect(
+    page.getByRole('navigation', { name: 'Primary navigation' }).getByRole('link', { name: 'Legacy conversations' }),
+  ).toHaveCount(0)
   await page.goto('/?conversation=legacy')
   await expect(page).toHaveURL(/\/projects\/default\/chat\?conversation=legacy$/)
   await expect(page.getByText('Unassigned history')).toHaveCount(0)
@@ -1388,7 +1380,8 @@ test('missing addresses recover and Chinese mobile users can send and stop from 
   await page.goto('/projects/default/chat?conversation=not-in-this-browser')
   await expect(page.getByRole('heading', { name: 'Conversation not found' })).toBeVisible()
   await page.getByRole('button', { name: 'Start new conversation' }).click()
-  await page.getByRole('link', { name: 'Personal settings', exact: true }).click()
+  await page.getByRole('button', { name: 'Personal menu' }).click()
+  await page.getByRole('menuitem', { name: 'Personal settings', exact: true }).click()
   await page.locator('#interface-language').getByRole('radio', { name: '简体中文', exact: true }).click()
   await page.goto('/projects/default/chat')
   await page.setViewportSize({ width: 390, height: 844 })

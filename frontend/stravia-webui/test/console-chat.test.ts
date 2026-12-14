@@ -197,10 +197,10 @@ class MemoryStore implements ConversationStore {
   preferences: ConsoleChatPreferences = {}
   failure: Error | null = null
   gate?: Promise<void>
-  load(projectId: string | null) {
+  load(projectId: string) {
     return Promise.resolve(
       structuredClone({
-        conversations: this.conversations.filter((c) => (c.projectId ?? null) === projectId),
+        conversations: this.conversations.filter((c) => c.projectId === projectId),
         preferences: this.preferences,
       }),
     )

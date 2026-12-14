@@ -1,9 +1,45 @@
 import { expect, test } from '@playwright/test'
 
-import { prepareApp } from './prepare-app'
+import { communityCapabilities, prepareApp } from './prepare-app'
 
 test.beforeEach(async ({ page }) => {
   await prepareApp(page)
+})
+
+test('the shell omits absent tenants and only shows account details outside single-admin mode', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.goto('/projects/default/connect')
+  const scope = page
+    .getByRole('navigation', { name: 'Breadcrumb' })
+    .getByRole('button', { name: 'Switch project: Default', exact: true })
+  await expect(scope).toHaveText('Default')
+  const personal = page.getByRole('button', { name: 'Personal menu' })
+  await expect(personal).toHaveText('')
+  await expect(page.getByText('Global admin', { exact: true })).toHaveCount(0)
+  await personal.press('Enter')
+  const menu = page.getByRole('menu')
+  await expect(menu.getByRole('menuitem')).toHaveText(['Personal settings', 'Sign out'])
+  await expect(menu).not.toContainText(/playwright-admin|Global admin/)
+  await page.keyboard.press('Escape')
+  await expect(personal).toBeFocused()
+  await scope.press('Enter')
+  const detail = page.getByRole('dialog', { name: 'Switch project' })
+  await expect(detail.getByRole('searchbox')).toBeFocused()
+  await expect(detail).not.toContainText(/playwright-admin|Global admin|Standalone/)
+  await page.keyboard.press('Escape')
+  await expect(scope).toBeFocused()
+  await page.route('**/api/v1/capabilities', (route) =>
+    route.fulfill({ json: { ...communityCapabilities, auth_mode: 'external' } }),
+  )
+  await page.reload()
+  await expect(personal).toContainText('playwright-admin')
+  await personal.click()
+  await expect(menu).toContainText('playwright-admin')
+  await expect(page.getByText('Global admin', { exact: true })).toHaveCount(0)
+  await page.keyboard.press('Escape')
+  await expect(scope).toHaveText('Default')
+  await scope.click()
+  await expect(detail).toContainText('playwright-admin')
 })
 
 test('navigation shows the marketplace update count from the API', async ({ page }) => {
@@ -101,6 +137,8 @@ test('sidebar preferences survive reloads and ignore shortcuts while editing', a
 
   const input = page.getByRole('main').locator('input:not([type="hidden"]):enabled').first()
   await input.focus()
+  await page.keyboard.press('Control+k')
+  await expect(page.getByRole('dialog', { name: 'Jump to page' })).toHaveCount(0)
   await page.keyboard.press('Control+b')
   await page.keyboard.press('Meta+b')
   await expect(input).toBeFocused()
@@ -124,6 +162,36 @@ test('sidebar preferences survive reloads and ignore shortcuts while editing', a
   await expect(link).toBeFocused()
   await page.keyboard.press('Meta+b')
   await expect(link).toBeFocused()
+})
+
+test('page jump follows the current workspace and excludes hidden pages', async ({ page }) => {
+  await page.goto('/projects/default/connect')
+  const jump = page.getByRole('button', { name: 'Jump to page' })
+  await jump.focus()
+  await page.keyboard.press('Control+k')
+  const dialog = page.getByRole('dialog', { name: 'Jump to page' })
+  const search = dialog.getByRole('combobox')
+  await expect(search).toBeFocused()
+  await search.fill('Providers')
+  await expect(dialog.getByText('No matching pages.')).toBeVisible()
+  await search.fill('available MODELS')
+  await search.press('Enter')
+  await expect(page).toHaveURL('/projects/default/models')
+  await expect(dialog).toHaveCount(0)
+  await page
+    .getByRole('navigation', { name: 'Primary navigation' })
+    .getByRole('link', { name: 'Global administration' })
+    .click()
+  await jump.click()
+  await expect(search).toHaveValue('')
+  await expect(dialog.getByRole('option', { name: 'Workers' })).toHaveCount(0)
+  await dialog.getByRole('option', { name: 'Providers' }).click()
+  await expect(page).toHaveURL('/admin/providers')
+  await jump.press('Meta+k')
+  await search.press('Escape')
+  await expect(jump).toBeFocused()
+  await page.setViewportSize({ width: 390, height: 844 })
+  await expect(jump).toHaveCount(0)
 })
 
 test('mobile navigation closes on Escape and selection and restores its trigger', async ({ page }) => {
@@ -201,9 +269,11 @@ test('sign out leaves no workspace visible, including on history navigation', as
   })
   await page.route('**/api/v1/auth/refresh', (route) => route.fulfill({ status: 401 }))
   await page.goto('/admin/settings')
-  await page.getByRole('link', { name: 'Personal settings' }).press('Enter')
-  await expect(page.getByText('test-admin', { exact: true })).toBeVisible()
-  await page.getByRole('button', { name: 'Sign out' }).press('Enter')
+  await page.getByRole('button', { name: 'Personal menu' }).press('Enter')
+  await page.getByRole('menuitem', { name: 'Personal settings' }).press('Enter')
+  await expect(page.getByRole('main').getByText('test-admin', { exact: true })).toBeVisible()
+  await page.getByRole('button', { name: 'Personal menu' }).press('Enter')
+  await page.getByRole('menuitem', { name: 'Sign out' }).press('Enter')
   await page.waitForURL('**/login')
   await expect(page.getByRole('button', { name: 'Sign in', exact: true })).toBeVisible()
   await page.goBack()
@@ -334,14 +404,16 @@ test('Credential Protection keeps the enable switch and Project inheritance note
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
 })
 
-test('Legacy conversations keeps only the one-sentence local history risk under its title', async ({ page }) => {
+test('Conversation history keeps only the one-sentence local history risk under its title', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 })
-  await page.goto('/conversations')
-  const title = page.getByRole('heading', { level: 1, name: 'Legacy conversations' })
+  await page.goto('/projects/default/chat?view=history')
+  const title = page.getByRole('heading', { level: 1, name: 'All conversations' })
   await expect(title).toBeVisible()
   const note = page.locator('header').filter({ has: title }).locator('p')
   await expect(note).toHaveCount(1)
   await expect(note).toHaveText('History stays in this browser; clearing site data deletes it.')
+  const navigation = page.getByRole('navigation', { name: 'Primary navigation' })
+  await expect(navigation.getByRole('link', { name: 'Legacy conversations' })).toHaveCount(0)
 })
 
 test('page header status sits on the title row and stays after the title on narrow screens', async ({ page }) => {

@@ -7,11 +7,15 @@ import { createQuery, skipToken } from '@tanstack/svelte-query'
 import ArrowLeftIcon from '@lucide/svelte/icons/arrow-left'
 import BlocksIcon from '@lucide/svelte/icons/blocks'
 import ChartNoAxesCombinedIcon from '@lucide/svelte/icons/chart-no-axes-combined'
+import ChevronDownIcon from '@lucide/svelte/icons/chevron-down'
+import ChevronRightIcon from '@lucide/svelte/icons/chevron-right'
 import CogIcon from '@lucide/svelte/icons/cog'
 import CpuIcon from '@lucide/svelte/icons/cpu'
 import FolderKanbanIcon from '@lucide/svelte/icons/folder-kanban'
 import GaugeIcon from '@lucide/svelte/icons/gauge'
+import GlobeIcon from '@lucide/svelte/icons/globe'
 import KeyRoundIcon from '@lucide/svelte/icons/key-round'
+import MenuIcon from '@lucide/svelte/icons/menu'
 import MessageSquareIcon from '@lucide/svelte/icons/message-square'
 import ListTreeIcon from '@lucide/svelte/icons/list-tree'
 import PanelLeftIcon from '@lucide/svelte/icons/panel-left'
@@ -24,7 +28,7 @@ import { userPrefersMode } from 'mode-watcher'
 import { onMount, tick, untrack } from 'svelte'
 import type { Snippet } from 'svelte'
 import { toast } from 'svelte-sonner'
-import { admin, capabilitiesQueryOptions, isTauri } from '#lib/admin-client.js'
+import { admin, adminIdentityQuery, capabilitiesQueryOptions, isTauri } from '#lib/admin-client.js'
 import { logout } from '#lib/auth.js'
 import { getConsoleChats } from '#lib/console-chat.svelte.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
@@ -32,7 +36,7 @@ import type { ExperimentalFeatureId } from '#lib/experimental-features.js'
 import { experimentalFeatures } from '#lib/experimental-features.svelte.js'
 import { ensureBuildExtensionsRegistered, type ExtensionNavSection } from '#lib/extensions/index.js'
 import { createWindowChrome } from '#lib/window-chrome.js'
-import { projectPath, projectRoute, workspaceProject } from '#lib/project-workspace.js'
+import { projectRoute, workspaceProject } from '#lib/project-workspace.js'
 import { rememberProject } from '#lib/project-selection.js'
 import { featureTemplates } from '#lib/feature-templates.js'
 import { adminPath, projectReturn } from '#lib/admin-workspace.js'
@@ -44,12 +48,13 @@ import ProjectScope from '#lib/components/project-scope.svelte'
 import BrandMark from '#lib/components/brand-mark.svelte'
 import BrandWordmark from '#lib/components/brand-wordmark.svelte'
 import RequestFailure from '#lib/components/request-failure.svelte'
-import StatusIndicator from '#lib/components/status-indicator.svelte'
+import ShellPageJump from '#lib/components/shell-page-jump.svelte'
 import WindowControls from '#lib/components/window-controls.svelte'
 import { Badge } from '#lib/components/ui/badge/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
 import * as Sidebar from '#lib/components/ui/sidebar/index.js'
 import * as Breadcrumb from '#lib/components/ui/breadcrumb/index.js'
+import * as DropdownMenu from '#lib/components/ui/dropdown-menu/index.js'
 
 let { children }: { children: Snippet } = $props()
 const chats = getConsoleChats()
@@ -66,6 +71,7 @@ const windowChrome = createWindowChrome()
 const windowMaterial = windowChrome.material
 const translucentChrome = windowMaterial !== 'opaque'
 let navigationOpen = $state(false)
+let jumpOpen = $state(false)
 let navigationPanel = $state<HTMLElement | null>(null)
 let navigationTrigger = $state<HTMLButtonElement | null>(null)
 let isDesktopNavigation = $state(false)
@@ -81,13 +87,6 @@ const showNativeTrafficLights = $derived(windowChrome.controls === 'native' && !
 let signedOut = $state(false)
 const hasNavigation = $derived(!signedOut && shellMode === 'navigation')
 
-const statusQuery = createQuery(() => ({
-  queryKey: ['gateway-status'],
-  queryFn: admin.settings.status,
-  enabled: hasNavigation,
-  refetchInterval: 10_000,
-}))
-
 const marketplaceQuery = createQuery(() => ({
   queryKey: ['plugin-marketplace'],
   queryFn: admin.pluginMarketplace.get,
@@ -100,6 +99,12 @@ const marketplaceUpdateCount = $derived(marketplaceQuery.data?.update_count ?? 0
 const extensions = ensureBuildExtensionsRegistered()
 const capabilitiesQuery = createQuery(() => ({ ...capabilitiesQueryOptions(), enabled: hasNavigation }))
 const capabilities = $derived(capabilitiesQuery.data?.capabilities ?? [])
+const showAccount = $derived(
+  hasNavigation && !isTauri && capabilitiesQuery.isSuccess && capabilitiesQuery.data.auth_mode !== 'single_admin',
+)
+const auth = createQuery(() => ({ ...adminIdentityQuery, enabled: showAccount }))
+const username = $derived(showAccount && auth.isSuccess ? auth.data?.username?.trim() : undefined)
+const initial = $derived(username && new Intl.Segmenter().segment(username).containing(0)?.segment.toUpperCase())
 const shellTopSlots = $derived.by(() =>
   extensions
     .activeSlots(capabilities, 'shell:top')
@@ -110,12 +115,6 @@ const shellTopSlots = $derived.by(() =>
       href: contribution.href,
     }))
     .filter((contribution) => contribution.title !== null || contribution.description !== null),
-)
-
-const gatewayRunning = $derived(statusQuery.data?.status === 'running')
-
-const gatewayTone = $derived(
-  gatewayRunning ? ('healthy' as const) : statusQuery.isError ? ('error' as const) : ('neutral' as const),
 )
 
 const inAdmin = $derived(page.url.pathname === '/admin' || page.url.pathname.startsWith('/admin/'))
@@ -304,10 +303,35 @@ $effect(() => {
 
 const projectTabs = $derived(extensions.activeProjectDetailTabs(capabilities))
 const projectNav = $derived(
-  route && project
-    ? projectNavigation(route, page.params.feature ? null : page.url.searchParams.get('view'), projectTabs)
-    : null,
+  route ? projectNavigation(route, page.params.feature ? null : page.url.searchParams.get('view'), projectTabs) : null,
 )
+// 跳转只列当前工作空间已有的页面，沿用侧栏的能力、实验功能和扩展筛选。
+const jumpItems = $derived.by(() => {
+  if (!jumpOpen) return []
+  if (route) {
+    if (!project || !projectNav) return []
+    const { groups, active } = projectNav
+    return groups.flatMap((group) => group.items.map((item) => ({ ...item, current: item === active })))
+  }
+  const overview = {
+    href: adminPath(),
+    label: m.app_shell_nav_admin,
+    icon: GlobeIcon,
+    current: inAdmin && !currentPath,
+  }
+  if (!inAdmin) {
+    return [
+      { href: '/projects', label: m.projects_all, icon: FolderKanbanIcon, current: currentPath === '/projects' },
+      overview,
+    ]
+  }
+  return [
+    overview,
+    ...navigationGroups.flatMap((group) =>
+      group.items.map((item) => ({ ...item, href: workspaceHref(item.href), current: isCurrent(item.href) })),
+    ),
+  ]
+})
 const bookmark = $derived(bookmarkDestination(page.url, route, capabilitiesQuery.data ? projectTabs : undefined))
 $effect(() => {
   if (bookmark) void goto(resolve(bookmark), { replace: true })
@@ -321,16 +345,11 @@ const breadcrumbItems = $derived.by((): BreadcrumbItem[] => {
 })
 
 function taskBreadcrumbs(): BreadcrumbItem[] {
-  if (route) {
-    const active = projectNav?.active
-    const label = project?.name.trim() || route.id
-    return active ? [{ label, href: projectPath(route.id) }, { label: active.label() }] : [{ label }]
-  }
+  if (projectNav) return [{ label: projectNav.active.label() }]
   if (activeTemplate)
     return [{ label: m.feature_defaults_title(), href: adminPath('features') }, { label: activeTemplate.label() }]
   if (!inAdmin && currentPath === '/projects') return [{ label: m.projects_all() }]
   if (currentPath === '/account') return [{ label: m.account_personal_settings() }]
-  if (currentPath === '/conversations') return [{ label: m.console_chat_legacy() }]
 
   const navigationItem = findNavigationItem(currentPath)
 
@@ -397,11 +416,6 @@ function findNavigationItem(pathname: string): NavigationItem | undefined {
   return undefined
 }
 
-function gatewayLabel(compact: boolean): string {
-  if (gatewayRunning) return compact ? m.app_shell_running() : m.common_stravia_running()
-  return compact ? m.common_unavailable() : m.app_shell_stravia_unavailable()
-}
-
 function isCurrent(href: string): boolean {
   if (activeTemplate && href === '/features') return true
   const itemPath = navigationHrefPath(href)
@@ -431,6 +445,7 @@ function handleNavigationTrigger(): void {
 }
 
 function handleGlobalKeydown(event: KeyboardEvent): void {
+  const key = event.key.toLowerCase()
   if (
     !hasNavigation ||
     !isDesktopNavigation ||
@@ -438,7 +453,7 @@ function handleGlobalKeydown(event: KeyboardEvent): void {
     event.altKey ||
     event.shiftKey ||
     (!event.ctrlKey && !event.metaKey) ||
-    event.key.toLowerCase() !== 'b'
+    (key !== 'b' && key !== 'k')
   ) {
     return
   }
@@ -446,13 +461,16 @@ function handleGlobalKeydown(event: KeyboardEvent): void {
   const target = event.target
   if (
     target instanceof Element &&
-    target.closest("input,textarea,select,[contenteditable]:not([contenteditable='false']),[data-no-shortcut]")
+    target.closest(
+      "input,textarea,select,[contenteditable]:not([contenteditable='false']),[data-no-shortcut],[role='dialog'],[role='alertdialog'],[role='menu']",
+    )
   ) {
     return
   }
 
   event.preventDefault()
-  setSidebarCollapsed(!sidebarCollapsed)
+  if (key === 'k') jumpOpen = true
+  else setSidebarCollapsed(!sidebarCollapsed)
 }
 
 function focusNavigation(event: Event): void {
@@ -471,6 +489,7 @@ onMount(() => {
     isDesktopNavigation = media.matches
 
     if (media.matches) navigationOpen = false
+    else jumpOpen = false
   }
 
   syncNavigationMode()
@@ -529,22 +548,23 @@ onMount(() => {
   {#if route && !project}<title>{m.common_loading()} · Stravia</title>{/if}
 </svelte:head>
 
+{#snippet avatar()}
+  <span
+    aria-hidden="true"
+    class="grid size-6 shrink-0 place-items-center rounded-full bg-sidebar-accent-foreground text-xs font-semibold text-sidebar-accent">
+    {initial}
+  </span>
+{/snippet}
+
+{#snippet identity()}
+  <div class="flex min-w-0 items-center gap-2">
+    {@render avatar()}
+    <span class="min-w-0 text-sm font-medium break-all text-foreground">{username}</span>
+  </div>
+{/snippet}
+
 {#snippet projectMenu()}
-  {#if projectId}
-    <Sidebar.Group>
-      <Sidebar.Menu>
-        <Sidebar.MenuItem>
-          <ProjectSwitcher
-            id={projectId}
-            name={project?.name.trim() || projectId}
-            active={projectNav?.active}
-            mobile={!isDesktopNavigation}
-            onselect={() => (navigationOpen = false)} />
-        </Sidebar.MenuItem>
-      </Sidebar.Menu>
-    </Sidebar.Group>
-  {/if}
-  {#if projectNav}
+  {#if project && projectNav}
     {#each projectNav.groups as group (group.label)}
       <Sidebar.Group>
         {#if group.label}<Sidebar.GroupLabel>{group.label()}</Sidebar.GroupLabel>{/if}
@@ -595,19 +615,9 @@ onMount(() => {
         </Sidebar.Group>
       {/if}
       {#if !inAdmin}
-        <Sidebar.Group>
-          <Sidebar.Menu>
-            {@render workspaceLink(
-              '/conversations',
-              m.console_chat_legacy(),
-              MessageSquareIcon,
-              currentPath === '/conversations',
-            )}
-          </Sidebar.Menu>
-        </Sidebar.Group>
         <Sidebar.Group class="mt-auto">
           <Sidebar.Menu>
-            {@render workspaceLink(adminPath(), m.app_shell_nav_admin(), GaugeIcon)}
+            {@render workspaceLink(adminPath(), m.app_shell_nav_admin(), GlobeIcon)}
           </Sidebar.Menu>
         </Sidebar.Group>
       {/if}
@@ -626,7 +636,11 @@ onMount(() => {
           aria-current={active ? 'page' : undefined}
           data-sveltekit-reset={!isDesktopNavigation ? false : undefined}
           onclick={() => (navigationOpen = false)}>
-          <Icon /><span class="truncate">{label}</span>
+          <Icon />
+          <span class="flex min-w-0 flex-1 items-center gap-2">
+            <span class="truncate">{label}</span>
+            {#if !inAdmin && href === adminPath()}<ChevronRightIcon class="ms-auto size-4 shrink-0" />{/if}
+          </span>
         </a>
       {/snippet}
     </Sidebar.MenuButton>
@@ -768,6 +782,53 @@ onMount(() => {
   {/each}
 {/snippet}
 
+{#snippet personalMenu()}
+  <DropdownMenu.Root>
+    <DropdownMenu.Trigger>
+      {#snippet child({ props })}
+        <Button
+          {...props}
+          aria-label={m.account_menu()}
+          title={username || m.account_menu()}
+          variant="ghost"
+          class={['size-11 gap-1.5 px-0 md:size-8', username && 'lg:w-auto lg:px-2']}>
+          {#if username}
+            {@render avatar()}
+            <span class="hidden max-w-28 truncate lg:block">{username}</span>
+            <ChevronDownIcon class="hidden lg:block" />
+          {:else}
+            <UserRoundIcon class="size-5 md:size-4.5" />
+          {/if}
+        </Button>
+      {/snippet}
+    </DropdownMenu.Trigger>
+    <DropdownMenu.Content align="end" class={['max-w-[calc(100vw-1rem)]', username ? 'w-56' : 'w-44']}>
+      <DropdownMenu.Group>
+        {#if username}
+          <DropdownMenu.Label class="py-2">{@render identity()}</DropdownMenu.Label>
+          <DropdownMenu.Separator />
+        {/if}
+        <DropdownMenu.Item>
+          {#snippet child({ props })}
+            <a
+              {...props}
+              href={resolve('/account')}
+              data-sveltekit-reset={!isDesktopNavigation ? false : undefined}
+              aria-current={currentPath === '/account' ? 'page' : undefined}>
+              <UserRoundIcon />{m.account_personal_settings()}
+            </a>
+          {/snippet}
+        </DropdownMenu.Item>
+        {#if !isTauri}
+          <DropdownMenu.Item onSelect={() => void signOut()}>
+            <SignOutIcon />{m.app_shell_sign_out()}
+          </DropdownMenu.Item>
+        {/if}
+      </DropdownMenu.Group>
+    </DropdownMenu.Content>
+  </DropdownMenu.Root>
+{/snippet}
+
 <Sidebar.Provider
   bind:open={() => !sidebarCollapsed, (open) => setSidebarCollapsed(!open)}
   bind:openMobile={navigationOpen}
@@ -780,7 +841,10 @@ onMount(() => {
   ]}>
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <header
-    class="relative z-40 flex h-10 shrink-0 select-none items-stretch bg-(--shell-chrome-bg)"
+    class={[
+      'relative z-40 flex shrink-0 select-none items-stretch bg-(--shell-chrome-bg)',
+      hasNavigation ? 'h-14 md:h-10' : 'h-10',
+    ]}
     onmousedown={(event) => windowChrome.startDrag(event)}
     ondblclick={(event) => windowChrome.toggleMaximize(event)}>
     <div
@@ -789,10 +853,10 @@ onMount(() => {
         hasNavigation ? (sidebarCollapsed ? (showNativeTrafficLights ? 'md:w-32' : 'md:w-12') : 'md:w-64') : 'w-auto',
         showNativeTrafficLights ? 'ps-20' : '',
       ]}>
-      {#if !hasNavigation || !isDesktopNavigation || !sidebarCollapsed}
+      {#if !hasNavigation || (isDesktopNavigation && !sidebarCollapsed)}
         <div class="flex min-w-0 items-center gap-2 pe-2" aria-label="Stravia 观策行">
           <BrandMark class="size-6" state="launch" />
-          <BrandWordmark class="text-sm" />
+          <BrandWordmark class="text-lg" />
         </div>
       {/if}
       {#if hasNavigation}
@@ -800,21 +864,32 @@ onMount(() => {
           bind:ref={navigationTrigger}
           type="button"
           variant="ghost"
-          class="relative me-2 ms-auto shrink-0 rounded-md p-1 text-sidebar-foreground hover:bg-(--shell-control-hover) hover:text-sidebar-foreground aria-expanded:bg-transparent aria-expanded:text-sidebar-foreground aria-expanded:hover:bg-(--shell-control-hover) aria-expanded:hover:text-sidebar-foreground"
+          class="relative ms-auto size-11 shrink-0 rounded-md p-1 text-sidebar-foreground hover:bg-(--shell-control-hover) hover:text-sidebar-foreground aria-expanded:bg-transparent aria-expanded:text-sidebar-foreground aria-expanded:hover:bg-(--shell-control-hover) md:me-2 md:size-7"
           size="icon-sm"
           onclick={handleNavigationTrigger}
           aria-expanded={isDesktopNavigation ? !sidebarCollapsed : navigationOpen}
           aria-label={navigationTriggerLabel}
           title={navigationTriggerLabel}>
-          <PanelLeftIcon />
+          {#if isDesktopNavigation}<PanelLeftIcon />{:else}<MenuIcon class="size-5" />{/if}
         </Button>
       {/if}
     </div>
 
-    <div class="flex min-w-0 flex-1 items-center px-4">
+    <div class="flex min-w-0 flex-1 items-center md:px-4">
       {#if hasNavigation && breadcrumbItems.length > 0}
-        <Breadcrumb.Root class="min-w-0" aria-label={m.app_shell_breadcrumb()}>
-          <Breadcrumb.List class="flex-nowrap gap-2">
+        <Breadcrumb.Root class="min-w-0 flex-1" aria-label={m.app_shell_breadcrumb()}>
+          <Breadcrumb.List class="flex-nowrap gap-1.5 md:gap-2">
+            {#if route && projectNav}
+              <Breadcrumb.Item class="min-w-0 max-w-[min(72%,24rem)] shrink-0">
+                <ProjectSwitcher
+                  id={route.id}
+                  name={project?.name.trim() || route.id}
+                  active={projectNav.active}
+                  identity={username ? identity : undefined}
+                  mobile={!isDesktopNavigation} />
+              </Breadcrumb.Item>
+              <Breadcrumb.Separator>/</Breadcrumb.Separator>
+            {/if}
             {#each breadcrumbItems as item, index (`${item.href ?? 'current'}-${item.label}`)}
               {#if index > 0}<Breadcrumb.Separator>/</Breadcrumb.Separator>{/if}
               <Breadcrumb.Item class="min-w-0">
@@ -831,6 +906,14 @@ onMount(() => {
         </Breadcrumb.Root>
       {/if}
     </div>
+    {#if hasNavigation}
+      <div class="flex shrink-0 items-center gap-2 pe-1 md:pe-2">
+        {#if isDesktopNavigation}
+          <ShellPageJump bind:open={jumpOpen} items={jumpItems} />
+        {/if}
+        {@render personalMenu()}
+      </div>
+    {/if}
     {#if windowChrome.controls === 'custom'}
       <WindowControls
         isMaximized={isWindowMaximized}
@@ -859,46 +942,13 @@ onMount(() => {
             <div class="flex items-center gap-2">
               <BrandMark class="size-8" />
               <div>
-                <p><BrandWordmark /></p>
+                <p><BrandWordmark class="text-lg" /></p>
                 <p class="text-sm text-muted-foreground">{m.app_shell_local_ai_gateway()}</p>
               </div>
             </div>
           </Sidebar.Header>
         {/if}
         {@render navigation()}
-        <Sidebar.Footer class="border-t border-sidebar-border">
-          {@const compact = isDesktopNavigation && sidebarCollapsed}
-          <StatusIndicator
-            class={compact ? 'justify-center [&>span:last-child]:sr-only' : ''}
-            compact
-            label={gatewayLabel(compact)}
-            tone={gatewayTone} />
-          <nav aria-label={m.account_menu()}>
-            <Sidebar.Menu>
-              {@render workspaceLink(
-                '/account',
-                m.account_personal_settings(),
-                UserRoundIcon,
-                currentPath === '/account',
-              )}
-              {#if !isTauri}
-                <Sidebar.MenuItem>
-                  <Sidebar.MenuButton
-                    type="button"
-                    onclick={() => void signOut()}
-                    aria-label={m.app_shell_sign_out()}
-                    tooltipContent={m.app_shell_sign_out()}>
-                    <SignOutIcon />
-                    <span>{m.app_shell_sign_out()}</span>
-                  </Sidebar.MenuButton>
-                </Sidebar.MenuItem>
-              {/if}
-            </Sidebar.Menu>
-          </nav>
-          {#if isTauri && !compact}
-            <p class="px-3 py-2 text-xs text-muted-foreground">{m.app_shell_local_desktop_session()}</p>
-          {/if}
-        </Sidebar.Footer>
       </Sidebar.Root>
 
       <div

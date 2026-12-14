@@ -4,12 +4,14 @@ import {
   apiBase,
   authenticatedFetch,
   decodeAdmin,
+  getAuthState,
   isLicenseAcceptanceRequiredError,
   isResourceConflictError,
   isTauri,
   isWorkerQuotaExceededError,
   LicenseAcceptanceRequiredError,
   ResourceConflictError,
+  restoreAuthentication,
   WorkerQuotaExceededError,
 } from '#lib/auth.js'
 import type { ConnectClientApplyPlan } from '#lib/connect-client-apply.js'
@@ -1097,6 +1099,15 @@ export const admin = {
       request<GenerateProviderConfigGroupResult>('POST', '/platform-llm/provider-config-group', data),
   },
   capabilities: { get: () => request<CapabilitiesResponse>('GET', '/capabilities') },
+}
+
+// 仅缓存已登录账号的显示信息，不把会话或权限判断放入查询缓存。
+export const adminIdentityQuery = {
+  queryKey: ['admin-identity'] as const,
+  queryFn: async () => {
+    const state = await restoreAuthentication(await getAuthState())
+    return state.mode === 'server' && state.authenticated ? { username: state.username } : null
+  },
 }
 
 export const capabilitiesQueryKey = ['capabilities'] as const

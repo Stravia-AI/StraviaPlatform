@@ -702,7 +702,6 @@ async function refreshPluginRuntimeQueries(): Promise<void> {
   await Promise.all([
     queryClient.invalidateQueries({ queryKey: ['vendor-plugins'] }),
     queryClient.invalidateQueries({ queryKey: ['plugin-marketplace'] }),
-    queryClient.invalidateQueries({ queryKey: ['gateway-status'] }),
     queryClient.invalidateQueries({ queryKey: ['provider-descriptors'] }),
     queryClient.invalidateQueries({ queryKey: ['providers'] }),
     queryClient.invalidateQueries({ queryKey: ['provider-models'] }),
