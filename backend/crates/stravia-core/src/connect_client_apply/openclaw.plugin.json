@@ -1,0 +1,39 @@
+{
+  "id": "stravia",
+  "name": "Stravia",
+  "description": "Stravia dynamic models, web search, and image generation",
+  "providers": ["stravia"],
+  "providerNames": {
+    "stravia": "Stravia"
+  },
+  "syntheticAuthRefs": ["stravia"],
+  "modelCatalog": {
+    "discovery": {
+      "stravia": "runtime"
+    },
+    "providers": {
+      "stravia": {
+        "authScope": "plugin",
+        "api": "openai-responses"
+      }
+    }
+  },
+  "contracts": {
+    "tools": ["stravia_web_search", "generate_image"],
+    "webSearchProviders": ["stravia"],
+    "imageGenerationProviders": ["stravia"]
+  },
+  "toolMetadata": {
+    "stravia_web_search": {
+      "profiles": ["coding", "messaging", "full"]
+    },
+    "generate_image": {
+      "profiles": ["coding", "messaging", "full"]
+    }
+  },
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {}
+  }
+}

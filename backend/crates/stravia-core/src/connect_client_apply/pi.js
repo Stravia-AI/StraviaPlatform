@@ -1,0 +1,90 @@
+import { homedir as piHomedir } from 'node:os';
+import { compact as piCompact } from '@earendil-works/pi-coding-agent';
+
+// Only the user-level pi agent directory owns credentials. Never search cwd or a project .pi directory.
+function piConfigPath() {
+  const configured = process.env.PI_CODING_AGENT_DIR?.trim();
+  if (!configured) return resolve(piHomedir(), '.pi', 'agent', 'stravia.json');
+  if (!isAbsolute(configured)) throw new Error('PI_CODING_AGENT_DIR must be absolute');
+  return resolve(configured, 'stravia.json');
+}
+
+// Pi interprets $VAR, ${VAR}, and leading !command in provider apiKey values.
+function piLiteralConfigValue(value) {
+  return value.replace(/\$/g, () => '$$').replace(/^!/, () => '$!');
+}
+
+function toPiModel(model) {
+  const contextWindow = typeof model.contextWindow === 'number' && model.contextWindow > 0
+    ? model.contextWindow
+    : 128000;
+  return {
+    type: 'chat',
+    id: model.id,
+    name: model.name,
+    reasoning: Boolean(model.reasoning),
+    input: model.input,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow,
+    maxTokens: Math.min(16384, contextWindow),
+    compat: { supportsStrictMode: true },
+  };
+}
+
+function registerStraviaCompaction(pi, config) {
+  if (!config.compactionModel) return;
+  pi.on('session_before_compact', async (event, ctx) => {
+    if (ctx.model?.provider !== 'stravia' || ctx.model.id === config.compactionModel) return;
+    const target = ctx.modelRegistry.find('stravia', config.compactionModel);
+    if (!target) return;
+    const auth = await ctx.modelRegistry.getApiKeyAndHeaders(target);
+    if (!auth.ok) return;
+    try {
+      const compaction = await piCompact(
+        event.preparation,
+        target,
+        auth.apiKey,
+        auth.headers,
+        event.customInstructions,
+        event.signal,
+      );
+      return { compaction };
+    } catch (error) {
+      if (event.signal?.aborted) throw error;
+      ctx.ui.notify('Stravia compaction failed. Using the current model instead.', 'warning');
+      return;
+    }
+  });
+}
+
+/** User extension for pi (@earendil-works/pi-coding-agent 1.10.0). Model selection and tool activation stay with pi. */
+export default async function stravia(pi) {
+  const config = await readStraviaConfig(piConfigPath());
+  registerStraviaWebSearch(pi, config);
+  registerStraviaCompaction(pi, config);
+  const baseProvider = {
+    name: 'Stravia',
+    api: 'openai-responses',
+    baseUrl: `${config.host}/v1`,
+    apiKey: piLiteralConfigValue(config.apiKey),
+    authHeader: true,
+    headers: { 'X-Stravia-Client': 'pi' },
+    refreshModels: async () => (await fetchStraviaCatalog(config)).models.map(toPiModel),
+  };
+  let catalog;
+  try {
+    catalog = await fetchStraviaCatalog(config);
+  } catch (error) {
+    // Keep independent web search available during a discovery outage.
+    pi.registerProvider('stravia', { ...baseProvider, models: [] });
+    pi.on('session_start', (_event, ctx) => {
+      ctx.ui.notify(`Stravia: ${error.message}`, 'error');
+    });
+    return;
+  }
+  registerStraviaImageGeneration(pi, config, catalog.imageModels);
+  pi.registerProvider('stravia', {
+    ...baseProvider,
+    models: catalog.models.map(toPiModel),
+  });
+}

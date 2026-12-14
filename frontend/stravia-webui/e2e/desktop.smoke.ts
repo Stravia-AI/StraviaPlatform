@@ -1424,63 +1424,78 @@ describe('Stravia desktop smoke', () => {
       )
       expect(writtenModel).toBeDefined()
 
-      // Compare the installed bytes with the portable plan, not with an extension source snapshot.
-      const ompHome = join(runRoot, '.omp', 'agent')
-      const extensionPath = join(ompHome, 'extensions', 'stravia.js')
-      const settingsPath = join(ompHome, 'stravia.json')
-      await $('#cli-tool').click()
-      await browser.keys('ArrowDown')
-      await browser.keys('OMP')
-      await browser.keys('Enter')
-      await expect($('#cli-tool')).toHaveText(expect.stringContaining('OMP'))
-      const output = await $('[aria-labelledby="cli-output-title"]')
-      // Verify both resolved destinations inside the native preview before permitting the write.
-      await expect(output).toHaveText(expect.stringContaining(extensionPath))
-      await expect(output).toHaveText(expect.stringContaining(settingsPath))
-      const previews = await output.$$('pre.route-code-plane')
-      expect(previews.length).toBeGreaterThan(0)
-      for (const preview of previews) {
-        await expect(preview).not.toHaveText(expect.stringContaining(apiKeyValue))
-      }
-      await $('button=Write configuration').click()
-      await expect($('[role="alertdialog"]')).toHaveText(expect.stringContaining('executable'))
-      expect(existsSync(extensionPath)).toBe(false)
-      expect(existsSync(settingsPath)).toBe(false)
-      await $('button=Install extension and configuration').click()
-      await browser.waitUntil(() => existsSync(extensionPath) && existsSync(settingsPath), {
-        timeoutMsg: 'omp extension and settings were not installed together',
-      })
+      // 每个客户端都要在独立的全局目录内安装，安装后的扩展和配置与服务端下载一致。
       const host = `http://127.0.0.1:${serverPort}`
       const options = (await adminRequest(serverPort, '/connect-clients/omp-options', {
         method: 'POST',
         body: JSON.stringify({ apiKey: apiKeyValue }),
       })) as { models: { modelId: string; displayName: string }[] }
       expect(options.models.map((model) => model.modelId)).toEqual([route.model_id])
-      const portable = (await adminRequest(serverPort, '/connect-clients/preview', {
-        method: 'POST',
-        body: JSON.stringify({
-          tool: 'omp',
+      for (const [tool, label, home] of [
+        ['omp', 'OMP', join(runRoot, '.omp', 'agent')],
+        ['pi', 'Pi', join(runRoot, '.pi', 'agent')],
+        ['deepseek-harness', 'DeepSeek Harness', join(runRoot, '.dsh')],
+        ['opencode', 'OpenCode', join(runRoot, 'xdg-config', 'opencode')],
+        ['openclaw', 'OpenClaw', join(runRoot, '.openclaw')],
+        ['hermes-agent', 'Hermes Agent', join(runRoot, '.hermes')],
+      ]) {
+        const settingsPath = join(home, 'stravia.json')
+        await $('#cli-tool').click()
+        await browser.keys('ArrowDown')
+        await browser.keys(label.split(' ')[0])
+        await browser.keys('Enter')
+        await expect($('#cli-tool')).toHaveText(expect.stringContaining(label))
+        const output = await $('[aria-labelledby="cli-output-title"]')
+        await expect(output).toHaveText(expect.stringContaining(settingsPath))
+        const previews = await output.$$('pre.route-code-plane')
+        expect(previews.length).toBeGreaterThan(0)
+        for (const preview of previews) {
+          await expect(preview).not.toHaveText(expect.stringContaining(apiKeyValue))
+        }
+        expect(await output.getProperty('textContent')).not.toContain(apiKeyValue)
+        expect(await $('#omp-compaction').isExisting()).toBe(['omp', 'pi', 'deepseek-harness'].includes(tool))
+        const portable = (await adminRequest(serverPort, '/connect-clients/preview', {
+          method: 'POST',
+          body: JSON.stringify({
+            tool,
+            host,
+            apiKey: apiKeyValue,
+            models: options.models,
+            omp: { webSearch: false, imageGeneration: false },
+          }),
+        })) as { downloads: { path: string; content: string }[] }
+        const settings = portable.downloads.find((file) => file.path.endsWith('/stravia.json'))
+        if (!settings) throw new Error('Missing extension settings')
+        const prefix = settings.path.slice(0, -'stravia.json'.length)
+        const files = portable.downloads.filter((file) => file !== settings)
+        expect(files.length).toBeGreaterThan(0)
+        const targets = files.map((file) => {
+          expect(file.path.startsWith(prefix)).toBe(true)
+          return join(home, file.path.slice(prefix.length))
+        })
+        for (const target of targets) {
+          await expect(output).toHaveText(expect.stringContaining(target))
+          expect(existsSync(target)).toBe(false)
+        }
+        await $('button=Write configuration').click()
+        await expect($('[role="alertdialog"]')).toHaveText(expect.stringContaining('executable'))
+        expect(existsSync(settingsPath)).toBe(false)
+        await $('button=Install extension and configuration').click()
+        await browser.waitUntil(() => existsSync(settingsPath) && targets.every((target) => existsSync(target)), {
+          timeoutMsg: label + ' extension and settings were not installed together',
+        })
+        expect(await readFile(settingsPath, 'utf8')).toBe(settings.content)
+        expect(JSON.parse(settings.content)).toMatchObject({
           host,
           apiKey: apiKeyValue,
-          models: options.models,
-          omp: { webSearch: false, imageGeneration: false },
-        }),
-      })) as { downloads: { path: string; content: string }[] }
-      const installed = await readFile(settingsPath, 'utf8')
-      const extension = await readFile(extensionPath, 'utf8')
-      expect(JSON.parse(installed)).toMatchObject({
-        host,
-        apiKey: apiKeyValue,
-        webSearch: false,
-        imageGeneration: false,
-      })
-      expect(extension).not.toContain(apiKeyValue)
-      expect(portable.downloads).toEqual(
-        expect.arrayContaining([
-          { path: '~/.omp/agent/extensions/stravia.js', content: extension },
-          { path: '~/.omp/agent/stravia.json', content: installed },
-        ]),
-      )
+          webSearch: false,
+          imageGeneration: false,
+        })
+        for (const [index, file] of files.entries()) {
+          expect(file.content).not.toContain(apiKeyValue)
+          expect(await readFile(targets[index], 'utf8')).toBe(file.content)
+        }
+      }
     } catch (error) {
       failures.push(error)
     }

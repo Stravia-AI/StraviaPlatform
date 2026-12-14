@@ -52,6 +52,154 @@ pub(super) fn planned_text(plan: &ConnectClientApplyPlan, suffix: &str) -> Strin
 }
 
 #[test]
+fn extension_installations_preserve_settings_and_reject_edited_files() {
+    use super::{OmpOptions, connect_client_targets};
+    use std::path::PathBuf;
+
+    let home = tempfile::tempdir().unwrap();
+    let env = environment(home.path());
+    for tool in [
+        ConnectClientId::DeepseekHarness,
+        ConnectClientId::Pi,
+        ConnectClientId::Opencode,
+        ConnectClientId::Openclaw,
+        ConnectClientId::HermesAgent,
+    ] {
+        let mut input = standard_input(tool);
+        input.models.clear();
+        input.omp = Some(OmpOptions {
+            web_search: true,
+            image_generation: false,
+            compaction_model: None,
+        });
+        let portable = preview_connect_client_apply(&input).unwrap();
+        assert!(!portable.preview.contains(&input.api_key));
+        let installed = plan_connect_client_apply(&input, &env, &BTreeMap::new()).unwrap();
+        let snapshot: BTreeMap<_, _> = installed
+            .files
+            .into_iter()
+            .map(|file| (PathBuf::from(file.path), file.bytes))
+            .collect();
+        for file in &portable.downloads {
+            let path = home.path().join(file.path.strip_prefix("~/").unwrap());
+            if path.ends_with("stravia.json") {
+                assert_eq!(snapshot[&path], file.content.as_bytes());
+            } else {
+                assert!(!file.content.contains(&input.api_key));
+            }
+        }
+        input.omp = None;
+        let targets = connect_client_targets(&input, &env).unwrap();
+        assert!(
+            snapshot
+                .keys()
+                .all(|path| targets.iter().any(|(_, target)| path == target))
+        );
+        let refreshed = plan_connect_client_apply(&input, &env, &snapshot).unwrap();
+        let config: serde_json::Value =
+            serde_json::from_str(&planned_text(&refreshed, "stravia.json")).unwrap();
+        assert_eq!(config["webSearch"], true);
+        assert_eq!(config["imageGeneration"], false);
+        for file in &refreshed.files {
+            let path = PathBuf::from(&file.path);
+            let mut edited = snapshot.clone();
+            edited.get_mut(&path).unwrap().extend_from_slice(b" ");
+            let error = plan_connect_client_apply(&input, &env, &edited).unwrap_err();
+            assert_eq!(error.path.as_deref(), Some(file.path.as_str()));
+        }
+        input.api_key = "different-test-key".to_owned();
+        assert_eq!(
+            plan_connect_client_apply(&input, &env, &snapshot)
+                .unwrap_err()
+                .code,
+            "merge_error"
+        );
+    }
+}
+
+#[test]
+fn pi_and_hermes_migrate_only_recognizable_static_model_entries() {
+    use super::OmpOptions;
+    use std::path::PathBuf;
+    let home = tempfile::tempdir().unwrap();
+    let env = environment(home.path());
+    for (tool, name) in [
+        (ConnectClientId::Pi, "models.json"),
+        (ConnectClientId::HermesAgent, "config.yaml"),
+    ] {
+        let mut input = standard_input(tool);
+        let legacy = plan_connect_client_apply(&input, &env, &BTreeMap::new()).unwrap();
+        let path = PathBuf::from(
+            legacy
+                .files
+                .iter()
+                .find(|file| file.path.ends_with(name))
+                .unwrap()
+                .path
+                .clone(),
+        );
+        let mut current: serde_json::Value =
+            serde_saphyr::from_str(&planned_text(&legacy, name)).unwrap();
+        current["providers"]["unrelated"] = serde_json::json!({"key":"private-other"});
+        input.models.push(model("new-model", "New model"));
+        input.omp = Some(OmpOptions {
+            web_search: false,
+            image_generation: false,
+            compaction_model: None,
+        });
+        let migrate = |doc: &serde_json::Value| {
+            plan_connect_client_apply(
+                &input,
+                &env,
+                &BTreeMap::from([(path.clone(), serde_json::to_vec(doc).unwrap())]),
+            )
+        };
+        let plan = migrate(&current).unwrap();
+        assert!(!plan.preview.contains("private-other"));
+        let migrated: serde_json::Value =
+            serde_saphyr::from_str(&planned_text(&plan, name)).unwrap();
+        assert!(migrated["providers"].get("stravia").is_none());
+        assert_eq!(
+            migrated["providers"]["unrelated"],
+            current["providers"]["unrelated"]
+        );
+        current["providers"]["stravia"]["custom"] = serde_json::json!(true);
+        assert_eq!(migrate(&current).unwrap_err().code, "merge_error");
+    }
+}
+
+#[test]
+fn hermes_install_keeps_custom_auxiliary_tasks_and_respects_disabled_plugins() {
+    use super::OmpOptions;
+    let home = tempfile::tempdir().unwrap();
+    let env = environment(home.path());
+    let path = home.path().join(".hermes/config.yaml");
+    let mut input = standard_input(ConnectClientId::HermesAgent);
+    input.omp = Some(OmpOptions {
+        web_search: true,
+        image_generation: false,
+        compaction_model: None,
+    });
+    let auxiliary = serde_json::json!({"vision": {"model":"other"}, "compression": {"provider":"stravia", "model":"route-one"}});
+    let mut files = BTreeMap::from([(
+        path.clone(),
+        serde_json::to_vec(&serde_json::json!({"auxiliary": auxiliary})).unwrap(),
+    )]);
+    let plan = plan_connect_client_apply(&input, &env, &files).unwrap();
+    let doc: serde_json::Value =
+        serde_saphyr::from_str(&planned_text(&plan, "config.yaml")).unwrap();
+    assert_eq!(doc["auxiliary"], auxiliary);
+    assert_eq!(doc["plugins"]["enabled"], serde_json::json!(["stravia"]));
+    files.insert(path, b"plugins:\n  disabled: [stravia]".to_vec());
+    assert_eq!(
+        plan_connect_client_apply(&input, &env, &files)
+            .unwrap_err()
+            .code,
+        "merge_error"
+    );
+}
+
+#[test]
 fn web_search_routes_are_excluded_from_client_bindings() {
     let mut input = standard_input(ConnectClientId::Opencode);
     input.models.push(ConnectClientModel {

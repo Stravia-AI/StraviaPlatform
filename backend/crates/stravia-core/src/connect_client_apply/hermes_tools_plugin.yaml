@@ -1,0 +1,4 @@
+name: stravia
+version: 1.0.0
+description: "Stravia web search and image generation tools backed by ~/.hermes/stravia.json."
+author: Stravia

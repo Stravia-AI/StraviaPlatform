@@ -12,6 +12,8 @@ import TechnicalValue from '#lib/components/technical-value.svelte'
 import { Switch } from '#lib/components/ui/switch/index.js'
 
 interface Props {
+  client: string
+  supportsCompaction: boolean
   options?: OmpOptions
   settings?: OmpSettings
   projectId: string
@@ -24,6 +26,8 @@ interface Props {
 }
 
 let {
+  client,
+  supportsCompaction,
   options,
   settings,
   projectId,
@@ -39,10 +43,12 @@ function modelOption({ modelId, displayName }: OmpOptions['models'][number]) {
   return idNameOption({ id: modelId, name: displayName })
 }
 
-const chatModels = $derived((options?.models ?? []).map(modelOption))
+const chatModels = $derived(options?.models ?? [])
 </script>
 
-<SettingsSection id="connect-omp-options" title={m.connect_section_client_options({ client: 'OMP' })}>
+<SettingsSection
+  id="connect-omp-options"
+  title={m.connect_section_client_options({ client: client === 'omp' ? 'OMP' : client })}>
   {#if showUpgradeToggle}
     <SettingRow
       layout="inline"
@@ -61,7 +67,7 @@ const chatModels = $derived((options?.models ?? []).map(modelOption))
     <SettingRow
       layout="inline"
       title={m.connect_omp_chat_models()}
-      hint={m.connect_omp_chat_models_hint()}
+      hint={m.connect_omp_chat_models_hint({ client })}
       value={m.connect_omp_chat_models_count({ count: chatModels.length })}>
       {#snippet note()}
         {#if !chatModels.length}
@@ -78,28 +84,30 @@ const chatModels = $derived((options?.models ?? []).map(modelOption))
       {/snippet}
     </SettingRow>
 
-    <ConnectControlRow
-      label={m.connect_omp_compaction()}
-      labelFor="omp-compaction"
-      hint={m.connect_omp_compaction_hint()}>
-      <SearchCombobox
-        id="omp-compaction"
-        value={settings.compactionModel ?? ''}
-        options={chatModels}
-        placeholder={m.connect_omp_default()}
-        emptyText={m.common_no_matching_models()}
-        clearLabel={m.connect_omp_default()}
-        disabled={disabled || !chatModels.length}
-        onValueChange={(value: string) => onChange({ ...settings, compactionModel: value || undefined })} />
-      {#snippet below()}
-        {#if settings.compactionModel}
-          <TechnicalValue value={settings.compactionModel} />
-          <p class="text-xs leading-relaxed text-pretty text-muted-foreground">
-            {m.connect_omp_compaction_risk()}
-          </p>
-        {/if}
-      {/snippet}
-    </ConnectControlRow>
+    {#if supportsCompaction}
+      <ConnectControlRow
+        label={m.connect_omp_compaction()}
+        labelFor="omp-compaction"
+        hint={client === 'omp' ? m.connect_omp_compaction_hint() : m.connect_harness_compaction_hint()}>
+        <SearchCombobox
+          id="omp-compaction"
+          value={settings.compactionModel ?? ''}
+          options={chatModels.map(modelOption)}
+          placeholder={m.connect_omp_default({ client })}
+          emptyText={m.common_no_matching_models()}
+          clearLabel={m.connect_omp_default({ client })}
+          disabled={disabled || !chatModels.length}
+          onValueChange={(value: string) => onChange({ ...settings, compactionModel: value || undefined })} />
+        {#snippet below()}
+          {#if settings.compactionModel}
+            <TechnicalValue value={settings.compactionModel} />
+            <p class="text-xs leading-relaxed text-pretty text-muted-foreground">
+              {client === 'omp' ? m.connect_omp_compaction_risk() : m.connect_harness_compaction_risk()}
+            </p>
+          {/if}
+        {/snippet}
+      </ConnectControlRow>
+    {/if}
 
     <SettingRow
       layout="inline"

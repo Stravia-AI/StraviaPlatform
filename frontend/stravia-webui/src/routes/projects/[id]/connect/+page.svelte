@@ -39,6 +39,7 @@ import {
   DEFAULT_CODE_IMAGE_OPTIONS,
   defineClientModel,
   eligibleConnectKeys,
+  isExtensionClient,
   isImageCodeProtocol,
   maskApiKey,
   projectAllowsModel,
@@ -213,7 +214,8 @@ const codeModels = $derived(
   models.filter((model) => (codeIsImage ? model.purpose === 'image_generation' : model.purpose === 'inference')),
 )
 const apiKeys = $derived(keysQuery.data ?? [])
-const isOmp = $derived(cliToolId === 'omp')
+const usesExtension = $derived(isExtensionClient(cliToolId))
+const supportsCompaction = $derived(cliToolId === 'omp' || cliToolId === 'pi' || cliToolId === 'deepseek-harness')
 let now = $state(Date.now())
 const activeKeys = $derived(
   projectReadOnlyReason(currentProject(), now)
@@ -235,7 +237,7 @@ $effect(() => {
   return () => window.clearTimeout(timer)
 })
 const cliModels = $derived(models.filter((model) => cliToolSupportsModel(cliToolId, model.purpose)))
-const cliKeys = $derived(eligibleConnectKeys(activeKeys, isOmp ? undefined : cliModels, [currentProject()]))
+const cliKeys = $derived(eligibleConnectKeys(activeKeys, usesExtension ? undefined : cliModels, [currentProject()]))
 const host = $derived(proxyQuery.data ?? window.location.origin)
 // A cached key or model may have moved out of this project since the last visit.
 const resourcesPending = $derived.by(() => {
@@ -255,6 +257,7 @@ const selectedCliKey = $derived(
   cliKeys.find((key) => key.id === cliKeyId) ?? (cliKeys.length === 1 ? cliKeys[0] : undefined),
 )
 const selectedTool = $derived(CLI_TOOLS.find((tool) => tool.id === cliToolId) ?? CLI_TOOLS[0])
+const extensionName = $derived(cliToolId === 'omp' ? 'omp' : selectedTool.name)
 const needsWebSearchConfig = $derived(cliToolSupportsWebSearchNotice(cliToolId))
 const webSearchQuery = createQuery(() => ({
   queryKey: ['project-effective-config', projectId],
@@ -265,12 +268,12 @@ const webSearchQuery = createQuery(() => ({
 const webSearchStatus = $derived(capabilityStatus(webSearchQuery, (config) => config.web_search.effective.enabled))
 const codeApiKey = $derived(selectedCodeKey?.key ?? emptyKey)
 // Cache keys identify the credential revision, never the secret. A late response belongs only to its own selection.
-const ompKey = $derived(isOmp && !resourcesPending && !blockingResourceError ? selectedCliKey : undefined)
-const ompUpgrade = $derived(isTauri && isOmp && updateExtensionOnly)
+const ompKey = $derived(usesExtension && !resourcesPending && !blockingResourceError ? selectedCliKey : undefined)
+const ompUpgrade = $derived(isTauri && usesExtension && updateExtensionOnly)
 const ompQuery = createQuery(() => {
   const key = ompKey
   return {
-    queryKey: ['connect-omp-options', host, key?.id, key?.project_id, key?.updated_at, ompSelection],
+    queryKey: ['connect-omp-options', cliToolId, host, key?.id, key?.project_id, key?.updated_at, ompSelection],
     queryFn: key ? admin.connectClients.ompOptions.bind(null, key.key) : skipToken,
     enabled: !!key && !ompUpgrade,
     retry: false,
@@ -280,12 +283,17 @@ const ompQuery = createQuery(() => {
 const ompOptions = $derived(ompKey && ompQuery.isSuccess ? ompQuery.data : undefined)
 let ompSettings = $derived.by((): OmpSettings | undefined => {
   if (!ompKey || !ompOptions) return undefined
-  const saved = ompSelection === 0 && initial?.cliKeyId === ompKey.id ? initial.ompSettings : undefined
+  const saved =
+    ompSelection === 0 && initial?.cliToolId === cliToolId && initial.cliKeyId === ompKey.id
+      ? initial.ompSettings
+      : undefined
   if (!saved) return { webSearch: false, imageGeneration: false }
   return {
     webSearch: saved.webSearch && ompOptions.webSearch === 'available',
     imageGeneration: saved.imageGeneration && ompOptions.imageGeneration === 'available',
-    compactionModel: ompOptions.models.find((model) => model.modelId === saved.compactionModel)?.modelId,
+    compactionModel: supportsCompaction
+      ? ompOptions.models.find((model) => model.modelId === saved.compactionModel)?.modelId
+      : undefined,
   }
 })
 const clientConfigModels = $derived(cliModels.map(defineClientModel))
@@ -301,7 +309,7 @@ const claudeMappings = $derived.by((): ClaudeModelMappings | undefined => {
 })
 const connectClientInput = $derived.by((): ConnectClientApplyRequest | undefined => {
   if (resourcesPending || blockingResourceError || !selectedCliKey) return undefined
-  if (cliToolId === 'omp') {
+  if (isExtensionClient(cliToolId)) {
     if (ompUpgrade) return { tool: cliToolId, host, apiKey: selectedCliKey.key, models: [] }
     if (!ompOptions || !ompSettings) return undefined
     if (!ompOptions.models.length && !ompSettings.webSearch && !ompSettings.imageGeneration) return undefined
@@ -329,10 +337,10 @@ const connectPlanQuery = createQuery(() => {
       selectedCliKey?.id,
       projectId,
       selectedCliKey?.updated_at,
-      isOmp ? ompSelection : undefined,
+      usesExtension ? ompSelection : undefined,
       host,
       input?.models,
-      input?.tool === 'omp' ? input.omp : claudeMappings,
+      input && 'omp' in input ? input.omp : claudeMappings,
       selectedCliKey?.transparent_injection_enabled,
     ],
     queryFn: input ? planConnectClient.bind(null, input) : skipToken,
@@ -480,12 +488,14 @@ async function applySelectedClient(): Promise<void> {
   try {
     await applyConnectClient(input)
     toast.success(
-      input.tool === 'omp' && !input.omp ? m.connect_omp_upgrade_done() : m.connect_apply_success_restart({ client }),
+      isExtensionClient(input.tool) && !('omp' in input)
+        ? m.connect_omp_upgrade_done({ client: extensionName })
+        : m.connect_apply_success_restart({ client }),
     )
     if (input === connectClientInput) await connectPlanQuery.refetch()
   } catch (error) {
     const applyError = asConnectClientApplyError(error)
-    if (input.tool === 'omp') applyFailure = { input, ...applyError }
+    if (isExtensionClient(input.tool)) applyFailure = { input, ...applyError }
     else toast.error(m.connect_apply_failed({ message: applyError.message }), { description: applyError.path })
   } finally {
     applyingClient = false
@@ -593,7 +603,19 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
               <h2 id="cli-controls-title" class="sr-only">{m.connect_client_setup()}</h2>
               <SettingsSection id="connect-cli-base" title={m.connect_section_base()}>
                 <ConnectControlRow label={m.connect_client()} labelFor="cli-tool" hint={selectedTool.description()}>
-                  <Select.Root type="single" bind:value={cliToolId} disabled={applyingClient}>
+                  <Select.Root
+                    type="single"
+                    bind:value={
+                      () => cliToolId,
+                      (tool: CliToolId) => {
+                        if (tool !== cliToolId) {
+                          ompSelection++
+                          updateExtensionOnly = false
+                          cliToolId = tool
+                        }
+                      }
+                    }
+                    disabled={applyingClient}>
                     <Select.Trigger id="cli-tool" class="w-full min-w-0">
                       <span class="truncate">{selectedTool.name}</span>
                     </Select.Trigger>
@@ -609,7 +631,7 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
                 <ConnectControlRow
                   label={m.common_api_key()}
                   labelFor="cli-key"
-                  hint={isOmp
+                  hint={usesExtension
                     ? undefined
                     : cliToolId === 'claude-code'
                       ? m.connect_model_mapping_scope()
@@ -656,6 +678,8 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
               {#if ompKey && (isTauri || (!ompUpgrade && ompOptions && ompSettings))}
                 {#key ompKey.id}
                   <ConnectOmpOptions
+                    client={extensionName}
+                    {supportsCompaction}
                     options={ompOptions}
                     settings={ompSettings}
                     projectId={ompKey.project_id}
@@ -694,9 +718,9 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
             </section>
 
             <section
-              class={['flex min-h-0 min-w-0 flex-col', isOmp && 'overflow-y-auto']}
+              class={['flex min-h-0 min-w-0 flex-col', usesExtension && 'overflow-y-auto']}
               aria-labelledby="cli-output-title">
-              {#if isOmp && connectPlan}
+              {#if usesExtension && connectPlan}
                 <h2 id="cli-output-title" class="sr-only">
                   {m.providers_connection_check_stage_configuration()}
                 </h2>
@@ -705,23 +729,35 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
                   <RequestFailure
                     class="mb-4"
                     message={ompUpgrade
-                      ? m.connect_omp_upgrade_failed({ message: failure.message })
+                      ? m.connect_omp_upgrade_failed({ client: extensionName, message: failure.message })
                       : m.connect_apply_failed({ message: failure.message })}>
                     {#if failure.path}<p class="font-technical break-all">{failure.path}</p>{/if}
                   </RequestFailure>
                 {/if}
                 {#key connectPlan}
                   <ConnectHarnessInstall
-                    clientName="omp"
-                    clientVersion="omp v19.5.1"
+                    clientName={extensionName}
+                    clientVersion={cliToolId === 'omp' ? 'omp v19.5.1' : undefined}
                     plan={connectPlan}
                     upgradeOnly={ompUpgrade}
                     applying={applyingClient}
-                    installSummary={m.connect_omp_install_summary()}
-                    migrationTitle={m.connect_omp_migration_title()}
-                    migrationItems={[m.connect_omp_migration_models(), m.connect_omp_migration_upgrade()]}
-                    desktopDescription={ompUpgrade ? m.connect_omp_upgrade_description() : m.connect_omp_desktop()}
-                    confirmTitle={ompUpgrade ? m.connect_omp_upgrade_confirm() : m.connect_omp_confirm()}
+                    installSummary={cliToolId === 'omp'
+                      ? m.connect_omp_install_summary()
+                      : cliToolId === 'openclaw'
+                        ? m.connect_openclaw_install_summary()
+                        : m.connect_harness_install_summary({ client: extensionName })}
+                    migrationTitle={cliToolId === 'omp' ? m.connect_omp_migration_title() : undefined}
+                    migrationItems={cliToolId === 'omp'
+                      ? [m.connect_omp_migration_models(), m.connect_omp_migration_upgrade()]
+                      : undefined}
+                    desktopDescription={ompUpgrade
+                      ? cliToolId === 'opencode' || cliToolId === 'hermes-agent'
+                        ? m.connect_harness_upgrade_description({ client: extensionName })
+                        : m.connect_omp_upgrade_description({ client: extensionName })
+                      : m.connect_omp_desktop({ client: extensionName })}
+                    confirmTitle={ompUpgrade
+                      ? m.connect_omp_upgrade_confirm({ client: extensionName })
+                      : m.connect_omp_confirm({ client: extensionName })}
                     applyLabel={ompUpgrade ? m.connect_omp_upgrade() : m.connect_apply()}
                     confirmApplyLabel={ompUpgrade ? m.connect_omp_upgrade() : m.connect_omp_apply()}
                     onApply={applySelectedClient}
@@ -733,13 +769,13 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
                     {m.providers_connection_check_stage_configuration()}
                   </h2>
                   <div class="flex flex-wrap gap-2">
-                    {#if isTauri && !isOmp}
+                    {#if isTauri && !usesExtension}
                       <Button onclick={() => void applySelectedClient()} disabled={!connectPlan || applyingClient}>
                         {#if applyingClient}<Spinner data-icon="inline-start" />{:else}<CheckIcon
                             data-icon="inline-start" />{/if}{applyingClient ? m.connect_applying() : m.connect_apply()}
                       </Button>
                     {/if}
-                    {#if !isOmp}
+                    {#if !usesExtension}
                       <Button
                         variant={isTauri ? 'outline' : 'default'}
                         onclick={copyGeneratedCliConfig}
@@ -770,7 +806,7 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
                 {:else}
                   <Empty.Root class="min-h-72 border-y">
                     <Empty.Header>
-                      {#if !isOmp && cliModels.length === 0}
+                      {#if !usesExtension && cliModels.length === 0}
                         <Empty.Title>{m.connect_add_model_first()}</Empty.Title>
                         <Empty.Description>
                           {m.connect_connect_model_service_add_model_generating_code()}
@@ -778,7 +814,7 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
                       {:else if cliKeys.length === 0}
                         <Empty.Title>{m.connect_no_eligible_key()}</Empty.Title>
                         <Empty.Description>
-                          {isOmp
+                          {usesExtension
                             ? m.connect_omp_no_key()
                             : apiKeys.length
                               ? m.connect_no_eligible_key_description()
@@ -787,7 +823,7 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
                       {:else if !selectedCliKey}
                         <Empty.Title>{m.connect_select_api_key()}</Empty.Title>
                         <Empty.Description>{m.connect_select_api_key_client_description()}</Empty.Description>
-                      {:else if isOmp && !ompUpgrade && !ompOptions}
+                      {:else if usesExtension && !ompUpgrade && !ompOptions}
                         <Empty.Title>{m.connect_omp_loading()}</Empty.Title>
                       {:else if ompOptions && !connectClientInput}
                         {#if ompOptions.webSearch === 'available' || ompOptions.imageGeneration === 'available'}
@@ -803,7 +839,7 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
                       {:else}
                         <Empty.Title>{m.connect_loading_global_config()}</Empty.Title>
                       {/if}
-                    </Empty.Header>{#if !isOmp && cliModels.length === 0}<Empty.Content>
+                    </Empty.Header>{#if !usesExtension && cliModels.length === 0}<Empty.Content>
                         <Button onclick={() => manageResource('/models')}>{m.connect_go_models()}</Button>
                       </Empty.Content>{/if}
                   </Empty.Root>

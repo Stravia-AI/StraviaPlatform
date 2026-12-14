@@ -3,6 +3,13 @@ import { describe, expect, test } from 'bun:test'
 import { fileBasename, isExecutableHarnessFile, parseHarnessPreview } from '../src/lib/connect-harness'
 
 describe('connect-harness', () => {
+  test('keeps Python comments in the extension and native settings in the masked preview', () => {
+    const parsed = parseHarnessPreview(
+      '# ~/.hermes/stravia.json\n{}\n\n# ~/.hermes/plugins/stravia/__init__.py\n# Plugin entry\ndef register(ctx): pass\n\n# ~/.hermes/config.yaml\nplugins: {}',
+    )
+    expect(parsed.primary).toBe('# ~/.hermes/stravia.json\n{}\n\n# ~/.hermes/config.yaml\nplugins: {}')
+    expect(parsed.executables[0].content).toBe('# Plugin entry\ndef register(ctx): pass')
+  })
   test('splits multi-file harness preview into primary config and collapsible executables', () => {
     const preview = [
       '# ~/.omp/agent/stravia.json',

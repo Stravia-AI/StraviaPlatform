@@ -56,6 +56,11 @@ async function setup(page: Page, keys: ApiKey[]): Promise<void> {
   }
   const searchRoute = { ...model, id: 'search-route', model_id: 'search-only', purpose: 'web_search' } satisfies Route
   await page.route('**/api/v1/projects/*/models', (route) => route.fulfill({ json: { data: [model, searchRoute] } }))
+  await page.route('**/api/v1/connect-clients/omp-options', (route) =>
+    route.fulfill({
+      json: { data: { models: ompModels, imageGeneration: 'disabled', imageModelCount: 0, webSearch: 'disabled' } },
+    }),
+  )
   await page.route('**/api/v1/connect-clients/preview', (route) =>
     route.fulfill({
       json: { data: { paths: [], preview: '[model_providers.stravia]\nbase_url = "http://localhost/v1"' } },
@@ -666,6 +671,7 @@ test('Choosing client and key is local view state and never sends a save request
       request.method() !== 'GET' &&
       url.pathname.startsWith('/api/') &&
       !url.pathname.endsWith('/connect-clients/preview') &&
+      !url.pathname.endsWith('/connect-clients/omp-options') &&
       !url.pathname.endsWith('/updates/check')
     )
       writes.push(`${request.method()} ${url.pathname}`)
@@ -676,7 +682,7 @@ test('Choosing client and key is local view state and never sends a save request
   await page.getByRole('option', { name: /Separate/ }).click()
   await page.locator('#cli-tool').click()
   await page.getByRole('option', { name: 'OpenCode', exact: true }).click()
-  await expect(page.getByRole('button', { name: 'Copy configuration', exact: true })).toBeEnabled()
+  await expect(page.getByRole('button', { name: 'Copy', exact: true })).toBeEnabled()
   await expect(page.getByRole('button', { name: /^(Save|Cancel)/ })).toHaveCount(0)
   expect(writes).toEqual([])
 })

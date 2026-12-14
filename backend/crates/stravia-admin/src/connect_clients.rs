@@ -59,7 +59,7 @@ impl AdminService {
         Ok(routes)
     }
 
-    /// 以接入 Key 查询 omp 的对话、生图可用状态和项目搜索状态。只读，不执行推理或工具。
+    /// 以接入 Key 查询客户端扩展的对话、生图可用状态和项目搜索状态。只读，不执行推理或工具。
     /// 鉴权、存储或配置读取失败时返回错误，不能降级成空的候选列表。
     pub async fn omp_options(&self, api_key: String) -> Result<Value, GatewayError> {
         let choices = self.omp_choices(api_key, false).await?;
@@ -74,19 +74,19 @@ impl AdminService {
         }))
     }
 
-    /// 预览与确认时重新校验 omp 选择，使用服务端真实投影判断静态配置归属。
+    /// 预览与确认时重新校验扩展选择，使用服务端真实投影判断静态配置归属。
     /// 失效的 Key 或路由必须重新选择，不能按旧目录写入；其他客户端保持原有规划方式。
     pub async fn prepare_connect_client(
         &self,
         input: &mut ConnectClientApplyInput,
         for_desktop: bool,
     ) -> Result<(), ConnectClientApplyError> {
-        if !matches!(input.tool, ConnectClientId::Omp) {
+        if !input.uses_extension() {
             return Ok(());
         }
         let invalid = || ConnectClientApplyError {
             code: "invalid_input",
-            message: "Refresh the API key and available omp models and tools".into(),
+            message: "Refresh the API key and available models and tools".into(),
             path: None,
         };
         let choices = self
@@ -96,10 +96,13 @@ impl AdminService {
                 if error.http_status().is_client_error() {
                     invalid()
                 } else {
-                    tracing::warn!(code = error.stable_code(), "omp options unavailable");
+                    tracing::warn!(
+                        code = error.stable_code(),
+                        "client extension options unavailable"
+                    );
                     ConnectClientApplyError {
                         code: "options_unavailable",
-                        message: "Could not load available omp models and tools".into(),
+                        message: "Could not load available models and tools".into(),
                         path: None,
                     }
                 }
@@ -109,6 +112,10 @@ impl AdminService {
                 || (options.image_generation && choices.image_generation != "available"))
         {
             return Err(invalid());
+        }
+        if input.omp.is_none() && !matches!(input.tool, ConnectClientId::Omp) {
+            // 无模型的扩展升级保留现有选择，不能转换成静态模型安装。
+            return Ok(());
         }
         input.models = choices
             .routes
@@ -330,6 +337,43 @@ mod tests {
         assert_eq!(empty["models"], serde_json::json!([]));
         assert_eq!(empty["imageGeneration"], serde_json::json!("disabled"));
         assert_eq!(empty["imageModelCount"], serde_json::json!(0));
+
+        for tool in [
+            "pi",
+            "deepseek-harness",
+            "opencode",
+            "openclaw",
+            "hermes-agent",
+        ] {
+            let mut input = serde_json::from_value(serde_json::json!({
+                "tool": tool, "apiKey": key.token, "host": "http://localhost:7331",
+                "models": [{"modelId": "first-model", "displayName": "Shared label"}],
+                "omp": {"webSearch": false, "imageGeneration": false},
+            }))
+            .unwrap();
+            gateway
+                .admin()
+                .prepare_connect_client(&mut input, false)
+                .await
+                .unwrap();
+            assert!(input.models.is_empty());
+            assert_eq!(
+                stravia_core::connect_client_apply::preview_connect_client_apply(&input)
+                    .unwrap_err()
+                    .code,
+                "invalid_input"
+            );
+            input.omp.as_mut().unwrap().image_generation = true;
+            assert_eq!(
+                gateway
+                    .admin()
+                    .prepare_connect_client(&mut input, false)
+                    .await
+                    .unwrap_err()
+                    .code,
+                "invalid_input"
+            );
+        }
 
         gateway
             .admin()

@@ -1,203 +1,45 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
 #[cfg(test)]
-use serde_json::Value;
-use serde_json::json;
-use sha2::{Digest, Sha256};
+use serde_json::{Value, json};
 
+use super::extension::{self, conflict};
 use super::support::{ConfigPaths, error, parse_yaml, serialize_yaml, user_home};
 use super::{
     ConnectClientApplyError, ConnectClientApplyInput, ConnectClientApplyPlan,
-    ConnectClientDownload, PlannedConnectClientFile, omp_catalog,
+    PlannedConnectClientFile, omp_catalog,
 };
+#[cfg(test)]
 use crate::db::models::RoutePurpose;
 
-const EXTENSION: &str = concat!(include_str!("omp-tools.js"), "\n", include_str!("omp.js"));
-static EXTENSION_SHA256: std::sync::LazyLock<String> =
-    std::sync::LazyLock::new(|| sha256(EXTENSION.as_bytes()));
-const EXTENSION_PATH: &str = "~/.omp/agent/extensions/stravia.js";
-const CONFIG_PATH: &str = "~/.omp/agent/stravia.json";
-
-pub(super) fn targets(paths: &ConfigPaths<'_>) -> Result<[PathBuf; 4], ConnectClientApplyError> {
-    paths.resolve(
-        ["~", EXTENSION_PATH, CONFIG_PATH, "~/.omp/agent/models.yml"],
-        |environment| {
-            let home = user_home(environment)?;
-            let agent = home.join(".omp").join("agent");
-            Ok([
-                home,
-                agent.join("extensions").join("stravia.js"),
-                agent.join("stravia.json"),
-                agent.join("models.yml"),
-            ])
-        },
-    )
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Config {
-    version: u8,
-    extension_sha256: String,
-    host: String,
-    api_key: String,
-    web_search: bool,
-    image_generation: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    compaction_model: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    generated_sha256: Option<String>,
-}
-
-fn sha256(bytes: &[u8]) -> String {
-    let mut hash = String::with_capacity(64);
-    for byte in Sha256::digest(bytes) {
-        write!(hash, "{byte:02x}").expect("write to string");
-    }
-    hash
-}
-
-impl Config {
-    // Detect manual edits independently of the newly selected key and routes.
-    fn generated(mut self) -> String {
-        self.generated_sha256 = None;
-        let bytes = serde_json::to_vec(&self).expect("serializable omp config");
-        self.generated_sha256 = Some(sha256(&bytes));
-        serde_json::to_string_pretty(&self).expect("serializable omp config")
-    }
-}
-
-fn conflict(path: &Path) -> ConnectClientApplyError {
-    error(
-        "merge_error",
-        "Unrecognized or modified omp configuration or extension",
-        Some(path),
-    )
-}
-
-fn selected_config(input: &ConnectClientApplyInput) -> Result<Config, ConnectClientApplyError> {
-    let host = input.host.trim_end_matches('/');
-    let options = input.omp.as_ref();
-    let web_search = options.is_some_and(|options| options.web_search);
-    let image_generation = options.is_some_and(|options| options.image_generation);
-    let compaction = options.and_then(|options| options.compaction_model.as_deref());
-    let mut chats = input.models.iter().filter(|model| {
-        matches!(model.purpose, None | Some(RoutePurpose::Inference))
-            && !model.model_id.trim().is_empty()
-    });
-    if !url::Url::parse(host).is_ok_and(|url| {
-        matches!(url.scheme(), "http" | "https")
-            && url.has_host()
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.query().is_none()
-            && url.fragment().is_none()
-    }) || input.api_key.trim().is_empty()
-        || input.api_key.starts_with('!')
-        || input.api_key.contains(char::is_whitespace)
-        || compaction.is_some_and(|id| !chats.clone().any(|model| model.model_id == id))
-        || (options.is_some() && !web_search && !image_generation && chats.next().is_none())
-    {
-        return Err(error(
-            "invalid_input",
-            "A valid host, API key and eligible omp models or tools are required",
-            None,
-        ));
-    }
-    Ok(Config {
-        version: 1,
-        extension_sha256: EXTENSION_SHA256.clone(),
-        host: host.to_owned(),
-        api_key: input.api_key.clone(),
-        web_search,
-        image_generation,
-        compaction_model: compaction.map(str::to_owned),
-        generated_sha256: None,
-    })
-}
+const EXTENSION: &str = concat!(
+    include_str!("omp-tools.js"),
+    "\n",
+    include_str!("catalog.js"),
+    "\n",
+    include_str!("omp.js")
+);
 
 pub(super) fn plan(
     input: &ConnectClientApplyInput,
     paths: &ConfigPaths<'_>,
     existing: &BTreeMap<PathBuf, Vec<u8>>,
 ) -> Result<ConnectClientApplyPlan, ConnectClientApplyError> {
-    let [root, extension, config, legacy] = targets(paths)?;
-    let mut selected = selected_config(input)?;
-    let refresh = input.omp.is_none();
-    if refresh && !existing.contains_key(&config) {
-        return Err(error(
-            "invalid_input",
-            "Install an omp configuration before upgrading the extension",
-            Some(&config),
-        ));
-    }
-    let mut installed_digest = None;
-    if let Some(bytes) = existing.get(&config) {
-        let previous: Config = serde_json::from_slice(bytes).map_err(|_| conflict(&config))?;
-        if previous.version != selected.version || previous.api_key.starts_with('!') {
-            return Err(conflict(&config));
-        }
-        installed_digest = Some(previous.extension_sha256.clone());
-        // No explicit selections means an extension-only refresh, never a preference reset.
-        if refresh {
-            if previous.api_key != selected.api_key || previous.host != selected.host {
-                return Err(conflict(&config));
-            }
-            selected.web_search = previous.web_search;
-            selected.image_generation = previous.image_generation;
-            selected
-                .compaction_model
-                .clone_from(&previous.compaction_model);
-        }
-        if previous.generated().as_bytes() != bytes {
-            return Err(conflict(&config));
-        }
-    }
-    if let Some(bytes) = existing.get(&extension)
-        && bytes != EXTENSION.as_bytes()
-        && !installed_digest.is_some_and(|digest| digest == sha256(bytes))
-    {
-        return Err(conflict(&extension));
-    }
-    let migration = migrate(&legacy, existing.get(&legacy), input)?;
-    let mut masked = serde_json::to_value(&selected).expect("serializable omp config");
-    masked["apiKey"] = json!("********");
-    let downloads = vec![
-        ConnectClientDownload {
-            path: EXTENSION_PATH.to_owned(),
-            content: EXTENSION.to_owned(),
-        },
-        ConnectClientDownload {
-            path: CONFIG_PATH.to_owned(),
-            content: selected.generated(),
-        },
-    ];
-    let mut plan = ConnectClientApplyPlan {
-        paths: vec![
-            extension.display().to_string(),
-            config.display().to_string(),
-        ],
-        files: Vec::new(),
-        downloads,
-        preview: format!(
-            "# {}\n{masked:#}\n\n# {}\n{EXTENSION}",
-            config.display(),
-            extension.display()
-        ),
-    };
-    if matches!(paths, ConfigPaths::Local(_)) {
-        for (path, download) in plan.paths.iter().zip(&plan.downloads) {
-            plan.files.push(PlannedConnectClientFile {
-                path: path.clone(),
-                root: root.display().to_string(),
-                bytes: download.content.as_bytes().to_vec(),
-            });
-        }
-    }
-    if let Some(bytes) = migration {
+    let [root] = paths.resolve(["~/.omp/agent"], |environment| {
+        Ok([user_home(environment)?.join(".omp").join("agent")])
+    })?;
+    let legacy = root.join("models.yml");
+    let mut plan = extension::plan(
+        input,
+        paths,
+        existing,
+        root,
+        &[("extensions/stravia.js", EXTENSION)],
+        None,
+    )?;
+    if let Some(bytes) = migrate(&legacy, existing.get(&legacy), input)? {
         write!(
             plan.preview,
             "\n\n# {}\n- providers.stravia",
@@ -209,7 +51,7 @@ pub(super) fn plan(
         plan.files.push(PlannedConnectClientFile {
             path,
             bytes,
-            root: root.display().to_string(),
+            root: plan.files[0].root.clone(),
         });
     }
     Ok(plan)
@@ -226,46 +68,11 @@ fn migrate(
     // YAML diagnostics can contain source lines, including other providers' secrets.
     let mut document = parse_yaml(path, Some(bytes))
         .map_err(|_| error("parse_error", "Cannot parse omp models", Some(path)))?;
-    let Some(providers) = document.get_mut("providers") else {
+    if !extension::take_static_provider(&mut document, path, input, || {
+        let mut catalog = omp_catalog(&input.models, input.transparent_image_input_enabled);
+        std::mem::take(catalog["models"].as_array_mut().expect("omp models"))
+    })? {
         return Ok(None);
-    };
-    let providers = providers.as_object_mut().ok_or_else(|| conflict(path))?;
-    let Some(mut provider) = providers.remove("stravia") else {
-        return Ok(None);
-    };
-    // The old writer had no ownership marker. Match every field against the selected
-    // instance, key and authorized catalog; never infer capabilities from editable YAML.
-    let models = provider
-        .as_object_mut()
-        .and_then(|fields| fields.remove("models"))
-        .ok_or_else(|| conflict(path))?;
-    if provider
-        != json!({
-            "baseUrl": format!("{}/v1", input.host.trim_end_matches('/')),
-            "apiKey": input.api_key,
-            "api": "openai-responses",
-            "authHeader": true,
-            "compat": { "supportsStrictMode": true, "statefulResponses": true },
-        })
-    {
-        return Err(conflict(path));
-    }
-    let models = models
-        .as_array()
-        .filter(|models| !models.is_empty())
-        .ok_or_else(|| conflict(path))?;
-    let catalog = omp_catalog(&input.models, input.transparent_image_input_enabled);
-    let mut authorized: HashMap<_, _> = catalog["models"]
-        .as_array()
-        .expect("omp models")
-        .iter()
-        .map(|model| (model["id"].as_str().expect("route ID"), model))
-        .collect();
-    for model in models {
-        let id = model["id"].as_str().ok_or_else(|| conflict(path))?;
-        if authorized.remove(id) != Some(model) {
-            return Err(conflict(path));
-        }
     }
     serialize_yaml(path, &document)
         .map(Some)

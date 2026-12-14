@@ -54,7 +54,7 @@ class _Upstream(ThreadingHTTPServer):
         self.chat = []
         self.images = []
         self.searches = []
-        self.next_tool = None
+        self.pending_tools = []
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -103,8 +103,8 @@ class _Handler(BaseHTTPRequestHandler):
 
         if any(item.get("type") == "compaction_trigger" for item in body["input"]):
             item = {"type": "compaction", "id": f"cmp_{index}", "encrypted_content": f"opaque-{index}"}
-        elif server.next_tool:
-            (name, args), server.next_tool = server.next_tool, None
+        elif server.pending_tools and (server.pending_tools[0][0] in _tools(body) or "tool_call" in _tools(body)):
+            name, args = server.pending_tools.pop(0)
             item = {"id": f"fc_{index}", "type": "function_call", "call_id": f"call_{index}",
                     "name": name, "arguments": json.dumps(args), "status": "completed"}
         else:
@@ -280,7 +280,7 @@ class _Client:
             assert process.returncode == 0, stderr.read_text()[-2000:]
 
     def invoke(self, rpc, name, *, error=False, **args):
-        self.upstream.next_tool = name, args
+        self.upstream.pending_tools.append((name, args))
         rpc.prompt(f"Run {name} now")
         event, = rpc.tools
         assert event["toolName"] == name and bool(event.get("isError")) == error, event
@@ -288,15 +288,20 @@ class _Client:
 
 
 @pytest.fixture
-def client(tmp_path):
+def upstream():
     with _Upstream() as upstream:
         thread = threading.Thread(target=upstream.serve_forever, daemon=True)
         thread.start()
         try:
-            yield _Client(tmp_path / "home", upstream)
+            yield upstream
         finally:
             upstream.shutdown()
             thread.join(timeout=5)
+
+
+@pytest.fixture
+def client(tmp_path, upstream):
+    return _Client(tmp_path / "home", upstream)
 
 
 @pytest.fixture
@@ -305,10 +310,10 @@ def gateway(stravia_binary, storage_runtime, tmp_path):
         yield env
 
 
-def _route(env, client, name, *, native=True):
+def _route(env, upstream, name, *, native=True):
     provider = admin(env, "POST", "providers", {
         "name": name, "source": {"type": "custom", "vendor": "custom", "channel": "default",
-            "protocol": "open-responses" if native else "openai-compatible", "base_url": client.upstream.url},
+            "protocol": "open-responses" if native else "openai-compatible", "base_url": upstream.url},
         "credential": {"type": "api_key", "value": "local-upstream"}, "vendor_options": {},
     })
     model = f"upstream-{name}"
@@ -334,8 +339,8 @@ def _scope(env, key, *routes):
 
 
 def test_warm_catalog_tracks_project_key_instance_and_preference(client, gateway, stravia_binary, storage_runtime, tmp_path):
-    first = _route(gateway, client, "Chat-A")
-    second = _route(gateway, client, "Chat-B")
+    first = _route(gateway, client.upstream, "Chat-A")
+    second = _route(gateway, client.upstream, "Chat-B")
     a = _principal(gateway, "first", first, second)
     b = _principal(gateway, "second", second)
     client.install(gateway, a, compactionModel="Chat-B")
@@ -373,7 +378,7 @@ def test_warm_catalog_tracks_project_key_instance_and_preference(client, gateway
         assert rpc.command("get_state")["model"]["id"] == "Chat-A"
         assert rpc.models().keys() == {"Chat-A", "Chat-B"}
     with _usage_server("sqlite", stravia_binary, storage_runtime, tmp_path / "second") as other:
-        third = _route(other, client, "Chat-C")
+        third = _route(other, client.upstream, "Chat-C")
         same_token = _principal(other, "same-token", third, token=b["key"])
         client.install(other, same_token)
         with client.session() as rpc:
@@ -384,7 +389,7 @@ def test_warm_catalog_tracks_project_key_instance_and_preference(client, gateway
 
 
 def test_multi_turn_image_budget_retains_twenty_and_drops_oldest(client, gateway):
-    route = _route(gateway, client, "vision")
+    route = _route(gateway, client.upstream, "vision")
     client.install(gateway, _principal(gateway, "vision", route))
     with client.session() as rpc:
         rpc.select("vision")
@@ -403,9 +408,9 @@ def test_multi_turn_image_budget_retains_twenty_and_drops_oldest(client, gateway
 
 
 def test_compaction_uses_host_method_then_eligible_model_and_preserves_chat(client, gateway):
-    current = _route(gateway, client, "current")
-    preferred = _route(gateway, client, "preferred")
-    text = _route(gateway, client, "text", native=False)
+    current = _route(gateway, client.upstream, "current")
+    preferred = _route(gateway, client.upstream, "preferred")
+    text = _route(gateway, client.upstream, "text", native=False)
     key = _principal(gateway, "long-chat", current, preferred, text)
     chat = client.upstream.chat
 
@@ -444,11 +449,11 @@ def test_compaction_uses_host_method_then_eligible_model_and_preserves_chat(clie
 
 
 @pytest.fixture
-def tools(gateway, client, repo_root):
+def tools(gateway, upstream, repo_root):
     _install_plugin(_admin_session(gateway), repo_root / "target/vendor-test-fixtures", "capability-multi.wasm")
     provider = admin(gateway, "POST", "providers", {
         "name": "tools", "source": {"type": "custom", "vendor": "fixture.capability-contract",
-                                  "channel": "default", "base_url": client.upstream.url},
+                                  "channel": "default", "base_url": upstream.url},
         "credential": {"type": "fields", "values": {}}, "vendor_options": {},
     })
     routes = {}
@@ -500,7 +505,7 @@ def _tools(body):
 
 
 def test_stravia_strict_search_and_incremental_responses(client, gateway, tools):
-    chat = _route(gateway, client, "interactive")
+    chat = _route(gateway, client.upstream, "interactive")
     key = _principal(gateway, "interactive", chat, *tools.values())
     client.install(gateway, key, webSearch=True)
     with client.session() as rpc:

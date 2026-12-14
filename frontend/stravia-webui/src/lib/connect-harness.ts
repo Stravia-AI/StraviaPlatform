@@ -15,7 +15,8 @@ export interface ParsedHarnessPreview {
 }
 
 const EXECUTABLE_EXT = /\.(?:[cm]?js|ts|py|sh|ps1)$/i
-const SECTION_HEADER = /^# ([^\n]+)\n/gm
+// Python 扩展的顶层注释也以 “# ” 开头，只有文件路径才能切分预览。
+const SECTION_HEADER = /^# ((?:~?[\\/]|[A-Za-z]:[\\/]|\$)[^\n]+)\n/gm
 
 export function fileBasename(path: string): string {
   const normalized = path.replaceAll('\\', '/')

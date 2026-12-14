@@ -93,18 +93,26 @@ export interface OmpOptions {
   webSearch: OmpWebSearchStatus
 }
 
-/** Only explicit choices override omp defaults. Model IDs are never display names. */
+const extensionClients = ['omp', 'pi', 'opencode', 'openclaw', 'deepseek-harness', 'hermes-agent'] as const
+type ExtensionClient = (typeof extensionClients)[number]
+
+/** These clients discover models at runtime and can use Stravia tools without a Stravia chat model. */
+export function isExtensionClient(tool: CliToolId): tool is ExtensionClient {
+  return extensionClients.some((client) => client === tool)
+}
+
+/** Only explicit choices override the client's preferences. Model IDs are never display names. */
 export interface OmpSettings {
   webSearch: boolean
   imageGeneration: boolean
   compactionModel?: string
 }
 
-/** Input shared by the portable preview and native planner; only omp supports a tools-only setup. */
+/** Input shared by the portable preview and native planner; extensions share the existing omp wire format. */
 export type ConnectClientApplyRequest =
-  | { tool: 'omp'; host: string; apiKey: string; models: OmpOptions['models']; omp: OmpSettings }
+  | { tool: ExtensionClient; host: string; apiKey: string; models: OmpOptions['models']; omp: OmpSettings }
   // Desktop extension-only update: preserve the installed configuration for the same host and Key.
-  | { tool: 'omp'; host: string; apiKey: string; models: []; omp?: never }
+  | { tool: ExtensionClient; host: string; apiKey: string; models: []; omp?: never }
   | {
       tool: 'claude-code'
       host: string
@@ -113,7 +121,7 @@ export type ConnectClientApplyRequest =
       mappings: ClaudeModelMappings
     }
   | {
-      tool: Exclude<CliToolId, 'claude-code' | 'omp'>
+      tool: Exclude<CliToolId, 'claude-code' | ExtensionClient>
       host: string
       apiKey: string
       models: readonly ClientModelDefinition[]

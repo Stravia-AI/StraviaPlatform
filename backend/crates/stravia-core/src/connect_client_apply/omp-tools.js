@@ -50,7 +50,7 @@ async function postStraviaTool(config, path, body, signal, minutes, byteLimit) {
   return result;
 }
 
-async function searchStravia(config, params, signal) {
+async function straviaSearchResult(config, params, signal) {
   const { query, allowed_domains } = params;
   if (typeof query !== 'string' || !query.trim() || Buffer.byteLength(query) > 64 * 1024) {
     throw new Error('Provide a non-blank query of at most 64 KiB');
@@ -75,7 +75,12 @@ async function searchStravia(config, params, signal) {
     lines.push(`[${source.id}] ${title ? `${title} — ` : ''}<${source.url}>`);
   }
   if (report.limitations.length) lines.push('', 'Limitations:', report.limitations.join('\n'));
-  return { content: [{ type: 'text', text: lines.join('\n') }], details: { provider: 'stravia' } };
+  return { text: lines.join('\n'), sources: report.sources };
+}
+
+async function searchStravia(config, params, signal) {
+  const { text } = await straviaSearchResult(config, params, signal);
+  return { content: [{ type: 'text', text }], details: { provider: 'stravia' } };
 }
 
 function straviaImageFormat(bytes) {
@@ -126,14 +131,14 @@ async function readStraviaReference(cwd, path, remaining, signal) {
   }
 }
 
-async function straviaEditBody(fields, paths, cwd, signal) {
+async function straviaEditBody(fields, references, readReference, signal) {
   const form = new FormData();
   for (const [key, value] of Object.entries(fields)) form.append(key, String(value));
   let remaining = 160 * toolMiB;
-  for (const [index, path] of paths.entries()) {
+  for (const [index, reference] of references.entries()) {
     signal?.throwIfAborted();
     try {
-      const image = await readStraviaReference(cwd, path, remaining, signal);
+      const image = await readReference(reference, remaining, signal);
       remaining -= image.size;
       form.append('image[]', image, `reference-${index + 1}.${image.type.slice(6)}`);
     } catch (error) {
@@ -160,7 +165,7 @@ async function saveStraviaImage(bytes, format) {
   return path;
 }
 
-async function generateStraviaImage(config, allowedModels, params, signal, ctx) {
+async function requestStraviaImage(config, allowedModels, params, signal, readReference) {
   const { model, prompt, aspect_ratio, resolution, background, reference_images: paths = [] } = params;
   if (typeof model !== 'string' || !model.trim() || !allowedModels.has(model)) {
     throw new Error('Choose an available Stravia image model ID');
@@ -182,7 +187,7 @@ async function generateStraviaImage(config, allowedModels, params, signal, ctx) 
   if (aspect_ratio !== undefined) fields.aspect_ratio = aspect_ratio;
   if (resolution !== undefined) fields.resolution = resolution;
   if (background !== undefined) fields.background = background;
-  const body = paths.length ? await straviaEditBody(fields, paths, ctx.cwd, signal) : fields;
+  const body = paths.length ? await straviaEditBody(fields, paths, readReference, signal) : fields;
   const endpoint = paths.length ? 'images/edits' : 'images/generations';
   const result = await postStraviaTool(config, endpoint, body, signal, 10, 46 * toolMiB);
   const data = result?.data?.[0]?.b64_json;
@@ -195,7 +200,12 @@ async function generateStraviaImage(config, allowedModels, params, signal, ctx) 
   }
   const bytes = Buffer.from(data, 'base64');
   if (bytes.length > imageByteLimit) throw new Error('Stravia image exceeds 32 MiB');
-  const format = straviaImageFormat(bytes);
+  return { bytes, format: straviaImageFormat(bytes), data, usage: result.usage };
+}
+
+async function generateStraviaImage(config, allowedModels, params, signal, ctx) {
+  const { bytes, format, data, usage } = await requestStraviaImage(config, allowedModels, params, signal,
+    (path, remaining, signal) => readStraviaReference(ctx.cwd, path, remaining, signal));
   let path;
   try {
     path = await saveStraviaImage(bytes, format);
@@ -206,14 +216,13 @@ async function generateStraviaImage(config, allowedModels, params, signal, ctx) 
   // transport omits image blocks when the active model cannot accept them.
   return {
     content: [{ type: 'text', text: `Generated image: ${path}` }, { type: 'image', data, mimeType: 'image/' + format }],
-    details: { provider: 'stravia', model, imageCount: 1, imagePaths: [path], usage: result.usage },
+    details: { provider: 'stravia', model: params.model, imageCount: 1, imagePaths: [path], usage },
   };
 }
 
-// Leave activation, restricted sessions, and approval decisions to omp.
-export function registerStraviaWebSearch(pi, config) {
-  if (!config.webSearch) return;
-  pi.registerTool({
+// Activation, restricted sessions and approval decisions belong to the host.
+function straviaWebSearchTool(config) {
+  return {
     name: 'web_search', label: 'Web Search', approval: 'read',
     description: 'Search the web via Stravia. Returns an answer, numbered sources and any limitations.',
     parameters: {
@@ -224,10 +233,37 @@ export function registerStraviaWebSearch(pi, config) {
       },
     },
     execute: (_id, params, signal) => searchStravia(config, params, signal),
-  });
+  };
 }
 
-export function registerStraviaImageGeneration(pi, config, imageModels) {
+function registerStraviaWebSearch(pi, config) {
+  if (config.webSearch) pi.registerTool(straviaWebSearchTool(config));
+}
+
+function straviaImageProperties(ids) {
+  return {
+    model: { type: 'string', ...(ids && { enum: ids }), description: 'Exact Stravia image model ID to use.' },
+    prompt: { type: 'string', minLength: 1 },
+    aspect_ratio: {
+      type: 'string', enum: imageAspectRatios,
+      description: 'Preferred output aspect ratio (provider preference, not a strict guarantee).',
+    },
+    resolution: {
+      type: 'string', enum: imageResolutions,
+      description: 'Preferred output resolution tier (provider preference, not a strict guarantee).',
+    },
+    background: {
+      type: 'string', enum: imageBackgrounds,
+      description: 'Background transparency preference; "transparent" only routes to targets supporting transparent backgrounds.',
+    },
+    reference_images: {
+      type: 'array', maxItems: imageReferenceLimit, items: { type: 'string', minLength: 1 },
+      description: 'Ordered workspace files to upload: PNG, JPEG or WebP, no links, 32 MiB each, 160 MiB total. The selected route may impose lower limits.',
+    },
+  };
+}
+
+function registerStraviaImageGeneration(pi, config, imageModels) {
   if (!config.imageGeneration || !imageModels.length) return;
   const ids = imageModels.map(model => model.id);
   const allowed = new Set(ids);
@@ -239,29 +275,7 @@ export function registerStraviaImageGeneration(pi, config, imageModels) {
     description: `Generate one image via Stravia or edit ordered reference images. Returns a preview and temporary file path. Available image models: ${listed}.`,
     parameters: {
       type: 'object', additionalProperties: false, required: ['model', 'prompt'],
-      properties: {
-        model: {
-          type: 'string', enum: ids,
-          description: 'Exact Stravia image model ID to use.',
-        },
-        prompt: { type: 'string', minLength: 1 },
-        aspect_ratio: {
-          type: 'string', enum: imageAspectRatios,
-          description: 'Preferred output aspect ratio (provider preference, not a strict guarantee).',
-        },
-        resolution: {
-          type: 'string', enum: imageResolutions,
-          description: 'Preferred output resolution tier (provider preference, not a strict guarantee).',
-        },
-        background: {
-          type: 'string', enum: imageBackgrounds,
-          description: 'Background transparency preference; "transparent" only routes to targets supporting transparent backgrounds.',
-        },
-        reference_images: {
-          type: 'array', maxItems: imageReferenceLimit, items: { type: 'string', minLength: 1 },
-          description: 'Ordered workspace files to upload: PNG, JPEG or WebP, no links, 32 MiB each, 160 MiB total. The selected route may impose lower limits.',
-        },
-      },
+      properties: straviaImageProperties(ids),
     },
     execute: (_id, params, signal, _update, ctx) => generateStraviaImage(config, allowed, params, signal, ctx),
   });

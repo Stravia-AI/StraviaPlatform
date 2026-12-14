@@ -137,9 +137,13 @@ const copyPrimary: MouseEventHandler<HTMLElement> = ({ currentTarget }) => {
                 class="flex cursor-pointer list-none items-center justify-between gap-3 px-3 py-2 font-medium text-muted-foreground select-none hover:text-foreground [&::-webkit-details-marker]:hidden">
                 <span class="flex min-w-0 items-center gap-1.5">
                   <ChevronRightIcon class="size-3.5 shrink-0 transition-transform duration-150 group-open:rotate-90" />
-                  <span class="truncate">{m.connect_harness_view_source({ name: executable.filename })}</span>
+                  <span class="truncate">
+                    {m.connect_harness_view_source({
+                      name: parsed.executables.length === 1 ? executable.filename : executable.path,
+                    })}
+                  </span>
                 </span>
-                {#if parsed.extensionDigest}
+                {#if parsed.executables.length === 1 && parsed.extensionDigest}
                   <span class="font-technical shrink-0 text-[11px] text-muted-foreground">
                     sha256: {parsed.extensionDigest}
                   </span>
@@ -173,6 +177,9 @@ const copyPrimary: MouseEventHandler<HTMLElement> = ({ currentTarget }) => {
               {#each orderedDownloads as file (file.path)}
                 {@const name = fileBasename(file.path)}
                 {@const executable = isExecutableHarnessFile(file.path)}
+                {@const duplicate = orderedDownloads.some(
+                  (other) => other !== file && fileBasename(other.path) === name,
+                )}
                 <div class="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5">
                   <div class="flex min-w-0 flex-col gap-0.5">
                     <div class="flex flex-wrap items-center gap-2">
@@ -181,7 +188,7 @@ const copyPrimary: MouseEventHandler<HTMLElement> = ({ currentTarget }) => {
                         <Badge variant="secondary" class="px-1.5 py-0 text-[11px] font-normal">
                           {m.connect_harness_badge_extension()}
                         </Badge>
-                      {:else}
+                      {:else if name === 'stravia.json'}
                         <Badge
                           variant="outline"
                           class="border-warning/35 bg-warning/10 px-1.5 py-0 text-[11px] font-normal text-warning">
@@ -192,7 +199,8 @@ const copyPrimary: MouseEventHandler<HTMLElement> = ({ currentTarget }) => {
                     <code class="font-technical text-[11.5px] break-all text-muted-foreground">{file.path}</code>
                   </div>
                   <Button
-                    variant={executable ? 'outline' : 'default'}
+                    aria-label={duplicate ? m.connect_harness_download({ name: file.path }) : undefined}
+                    variant={name === 'stravia.json' ? 'default' : 'outline'}
                     size="sm"
                     onclick={() => download(name, file.content)}>
                     <DownloadIcon data-icon="inline-start" />{m.connect_harness_download({ name })}
@@ -252,9 +260,13 @@ const copyPrimary: MouseEventHandler<HTMLElement> = ({ currentTarget }) => {
                 class="flex cursor-pointer list-none items-center justify-between gap-3 px-3 py-2 font-medium text-muted-foreground select-none hover:text-foreground [&::-webkit-details-marker]:hidden">
                 <span class="flex min-w-0 items-center gap-1.5">
                   <ChevronRightIcon class="size-3.5 shrink-0 transition-transform duration-150 group-open:rotate-90" />
-                  <span class="truncate">{m.connect_harness_view_source({ name: executable.filename })}</span>
+                  <span class="truncate">
+                    {m.connect_harness_view_source({
+                      name: parsed.executables.length === 1 ? executable.filename : executable.path,
+                    })}
+                  </span>
                 </span>
-                {#if parsed.extensionDigest}
+                {#if parsed.executables.length === 1 && parsed.extensionDigest}
                   <span class="font-technical shrink-0 text-[11px] text-muted-foreground">
                     sha256: {parsed.extensionDigest}
                   </span>

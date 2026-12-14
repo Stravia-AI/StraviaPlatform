@@ -16,6 +16,16 @@ const DSH_PI_AI_ENTRY_ID: &str = "llm-pi-ai";
 const DSH_PI_AI_PLUGIN_NAME: &str = "@deepseek-ai/dsh-llm-pi-ai";
 const DSH_STRAVIA_PROVIDER_ENTRY_ID: &str = "llm-pi-ai-stravia";
 const DSH_PI_AI_PROVIDER_PLUGIN_NAME: &str = "@deepseek-ai/dsh-llm-pi-ai/provider";
+const DSH_STRAVIA_PLUGIN_ENTRY_ID: &str = "stravia";
+const DSH_STRAVIA_PLUGIN_ASSET_PATH: &str = "extensions/stravia.js";
+const DSH_STRAVIA_PLUGIN_MODULE_SPECIFIER: &str = "./extensions/stravia.js";
+const DSH_STRAVIA_PLUGIN_SOURCE: &str = concat!(
+    include_str!("omp-tools.js"),
+    "\n",
+    include_str!("catalog.js"),
+    "\n",
+    include_str!("deepseek_harness.js"),
+);
 
 fn deepseek_harness_reasoning_efforts(
     model: &ConnectClientModel,
@@ -41,24 +51,8 @@ fn deepseek_harness_reasoning_efforts(
     has_non_off.then_some(efforts)
 }
 
-pub(super) fn plan(
-    input: &ConnectClientApplyInput,
-    paths: &ConfigPaths<'_>,
-    existing_files: &BTreeMap<PathBuf, Vec<u8>>,
-) -> Result<ConnectClientApplyPlan, ConnectClientApplyError> {
-    let [path, credentials_path] = paths.resolve(
-        ["$DSH_HOME/cordis.patch.yml", "$DSH_HOME/.credentials.yaml"],
-        |environment| {
-            let root = configured_root(environment, "DSH_HOME", ".dsh")?;
-            Ok([
-                root.join("cordis.patch.yml"),
-                root.join(".credentials.yaml"),
-            ])
-        },
-    )?;
-    let mut patches = parse_yaml_sequence(&path, existing_files.get(&path))?;
-    let mut credentials = parse_yaml(&credentials_path, existing_files.get(&credentials_path))?;
-    let provider = json!({
+fn static_provider(input: &ConnectClientApplyInput) -> JsonValue {
+    json!({
         "provider": "stravia",
         "displayName": "Stravia Gateway",
         "apiKeyEnv": "STRAVIA_API_KEY",
@@ -79,7 +73,27 @@ pub(super) fn plan(
             }
             JsonValue::Object(value)
         }).collect::<Vec<_>>(),
-    });
+    })
+}
+
+pub(super) fn plan(
+    input: &ConnectClientApplyInput,
+    paths: &ConfigPaths<'_>,
+    existing_files: &BTreeMap<PathBuf, Vec<u8>>,
+) -> Result<ConnectClientApplyPlan, ConnectClientApplyError> {
+    let [path, credentials_path] = paths.resolve(
+        ["$DSH_HOME/cordis.patch.yml", "$DSH_HOME/.credentials.yaml"],
+        |environment| {
+            let root = configured_root(environment, "DSH_HOME", ".dsh")?;
+            Ok([
+                root.join("cordis.patch.yml"),
+                root.join(".credentials.yaml"),
+            ])
+        },
+    )?;
+    let mut patches = parse_yaml_sequence(&path, existing_files.get(&path))?;
+    let mut credentials = parse_yaml(&credentials_path, existing_files.get(&credentials_path))?;
+    let provider = static_provider(input);
     let provider_row = json!({
         "id": DSH_STRAVIA_PROVIDER_ENTRY_ID,
         "name": DSH_PI_AI_PROVIDER_PLUGIN_NAME,
@@ -135,6 +149,148 @@ pub(super) fn plan(
     })
 }
 
+pub(super) fn plugin(
+    input: &ConnectClientApplyInput,
+    paths: &ConfigPaths<'_>,
+    existing: &BTreeMap<PathBuf, Vec<u8>>,
+) -> Result<ConnectClientApplyPlan, ConnectClientApplyError> {
+    let [root] = paths.resolve(["~/.dsh"], |environment| {
+        Ok([configured_root(environment, "DSH_HOME", ".dsh")?])
+    })?;
+    let native = if input.omp.is_none() && !matches!(paths, ConfigPaths::Inspect(_)) {
+        None
+    } else {
+        Some(plugin_cordis_patch_plan(input, paths, &root, existing)?)
+    };
+    super::extension::plan(
+        input,
+        paths,
+        existing,
+        root,
+        &[(DSH_STRAVIA_PLUGIN_ASSET_PATH, DSH_STRAVIA_PLUGIN_SOURCE)],
+        native,
+    )
+}
+
+fn plugin_cordis_patch_plan(
+    input: &ConnectClientApplyInput,
+    paths: &ConfigPaths<'_>,
+    root: &std::path::Path,
+    existing: &BTreeMap<PathBuf, Vec<u8>>,
+) -> Result<ConnectClientApplyPlan, ConnectClientApplyError> {
+    let patch_path = paths.join(root, "cordis.patch.yml");
+    let mut patches =
+        parse_yaml_sequence(&patch_path, existing.get(&patch_path)).map_err(|_| {
+            super::support::error(
+                "parse_error",
+                "Cannot parse DeepSeek Harness configuration",
+                Some(&patch_path),
+            )
+        })?;
+    let plugin_row = json!({
+        "id": DSH_STRAVIA_PLUGIN_ENTRY_ID,
+        "name": DSH_STRAVIA_PLUGIN_MODULE_SPECIFIER,
+    });
+    let mut installed = false;
+    let conflict = || super::extension::conflict(&patch_path);
+    for entry in &patches {
+        if entry["id"] == DSH_STRAVIA_PLUGIN_ENTRY_ID {
+            return Err(conflict());
+        }
+        if entry["id"] == DSH_PI_AI_ENTRY_ID
+            && let Some(legacy) = entry["config"]["providers"].get("stravia")
+        {
+            if !is_legacy_pi_ai(entry.as_object().expect("validated patch")) {
+                return Err(conflict());
+            }
+            validate_legacy_provider(legacy, input, &patch_path, false)?;
+        }
+        for item in entry["insert"].as_array().into_iter().flatten() {
+            if item["id"] == DSH_STRAVIA_PLUGIN_ENTRY_ID {
+                if installed || *item != plugin_row {
+                    return Err(conflict());
+                }
+                installed = true;
+            } else if is_dsh_stravia_provider_row(item) {
+                if item["id"] != DSH_STRAVIA_PROVIDER_ENTRY_ID
+                    || item["name"] != DSH_PI_AI_PROVIDER_PLUGIN_NAME
+                    || !item.as_object().is_some_and(|map| map.len() == 3)
+                {
+                    return Err(conflict());
+                }
+                validate_legacy_provider(&item["config"], input, &patch_path, true)?;
+            }
+        }
+    }
+    remove_legacy_dsh_stravia_provider(&mut patches);
+    remove_legacy_dsh_stravia_insert_rows(&mut patches);
+    if !installed {
+        patches.push(json!({"insert": [plugin_row]}));
+    }
+    let patch_bytes = serialize_yaml(&patch_path, &JsonValue::Array(patches))?;
+    let patch_preview = serialize_yaml(&patch_path, &json!([{ "insert": [plugin_row] }]))?;
+    let patch_path_string = patch_path.display().to_string();
+    Ok(ConnectClientApplyPlan {
+        downloads: Vec::new(),
+        preview: format!(
+            "# {patch_path_string}\n{}",
+            String::from_utf8(patch_preview).expect("YAML serializer emits UTF-8"),
+        ),
+        files: vec![PlannedConnectClientFile {
+            path: patch_path_string.clone(),
+            bytes: patch_bytes,
+            root: root.display().to_string(),
+        }],
+        paths: vec![patch_path_string],
+    })
+}
+
+fn validate_legacy_provider(
+    provider: &JsonValue,
+    input: &ConnectClientApplyInput,
+    path: &std::path::Path,
+    inserted: bool,
+) -> Result<(), ConnectClientApplyError> {
+    let conflict = || super::extension::conflict(path);
+    let fields = provider.as_object().ok_or_else(conflict)?;
+    let mut expected = static_provider(input);
+    let expected = expected.as_object_mut().expect("static provider");
+    let models = expected.remove("models").expect("static models");
+    if !inserted {
+        expected.remove("provider");
+    }
+    if fields.len() != expected.len() + 1 || expected.iter().any(|(k, v)| fields.get(k) != Some(v))
+    {
+        return Err(conflict());
+    }
+    super::extension::validate_static_models(
+        &provider["models"],
+        models.as_array().expect("static models"),
+        path,
+    )
+}
+
+fn is_legacy_pi_ai(object: &JsonMap<String, JsonValue>) -> bool {
+    object.get("id").and_then(JsonValue::as_str) == Some(DSH_PI_AI_ENTRY_ID)
+        && !object.contains_key("insert")
+        && object
+            .get("name")
+            .is_none_or(|name| name.is_null() || name.as_str() == Some(DSH_PI_AI_PLUGIN_NAME))
+}
+
+fn remove_legacy_dsh_stravia_insert_rows(patches: &mut Vec<JsonValue>) {
+    patches.retain_mut(|entry| {
+        let Some(object) = entry.as_object_mut() else {
+            return true;
+        };
+        let Some(items) = object.get_mut("insert").and_then(JsonValue::as_array_mut) else {
+            return true;
+        };
+        items.retain(|item| !is_dsh_stravia_provider_row(item));
+        !(items.is_empty() && object.len() == 1)
+    });
+}
+
 /// 清理旧版 Stravia 写入 `$DSH_HOME/cordis.patch.yml` 的 `id: llm-pi-ai` 覆盖项中的 `stravia`
 /// provider：Cordis 对 `llm-pi-ai` 的 `config` 是整段替换，留下空壳覆盖项会继续覆盖用户在
 /// `$DSH_HOME/profiles/<profile>/cordis.patch.yml` 里配置的其它自定义模型。
@@ -143,13 +299,7 @@ fn remove_legacy_dsh_stravia_provider(patches: &mut Vec<JsonValue>) {
         let Some(object) = entry.as_object_mut() else {
             return true;
         };
-        let is_legacy_pi_ai = object.get("id").and_then(JsonValue::as_str)
-            == Some(DSH_PI_AI_ENTRY_ID)
-            && !object.contains_key("insert")
-            && object
-                .get("name")
-                .is_none_or(|name| name.is_null() || name.as_str() == Some(DSH_PI_AI_PLUGIN_NAME));
-        if !is_legacy_pi_ai {
+        if !is_legacy_pi_ai(object) {
             return true;
         }
         let mut removed_stravia = false;
@@ -434,5 +584,142 @@ mod tests {
         let err = plan_connect_client_apply(&input, &environment, &scalar_item_existing)
             .expect_err("non-mapping patch item must be rejected");
         assert_eq!(err.code, "parse_error");
+    }
+
+    #[test]
+    fn deepseek_harness_plugin_portable_preview_and_local_merge_migration() {
+        use super::plugin;
+        use crate::connect_client_apply::OmpOptions;
+        use crate::connect_client_apply::support::ConfigPaths;
+
+        let mut input = standard_input(ConnectClientId::DeepseekHarness);
+        input.omp = Some(OmpOptions {
+            web_search: true,
+            image_generation: true,
+            compaction_model: Some("route-one".to_owned()),
+        });
+
+        let portable = plugin(&input, &ConfigPaths::Portable, &BTreeMap::new())
+            .expect("portable plugin preview");
+        assert_eq!(
+            portable.paths,
+            [
+                "~/.dsh/extensions/stravia.js",
+                "~/.dsh/stravia.json",
+                "~/.dsh/cordis.patch.yml",
+            ]
+        );
+        assert!(portable.files.is_empty());
+        assert_eq!(portable.downloads.len(), 3);
+        let patch_download = portable
+            .downloads
+            .iter()
+            .find(|download| download.path == "~/.dsh/cordis.patch.yml")
+            .expect("cordis.patch.yml download");
+        let patch_doc: serde_json::Value =
+            serde_saphyr::from_str(&patch_download.content).expect("portable patch YAML");
+        assert_eq!(
+            patch_doc,
+            serde_json::json!([{
+                "insert": [{
+                    "id": "stravia",
+                    "name": "./extensions/stravia.js",
+                }]
+            }])
+        );
+        let plugin_download = portable
+            .downloads
+            .iter()
+            .find(|download| download.path == "~/.dsh/extensions/stravia.js")
+            .expect("stravia.js download");
+        assert!(
+            !plugin_download.content.contains(&input.api_key),
+            "plugin asset must never embed API keys"
+        );
+
+        let temporary = tempfile::tempdir().expect("temporary directory");
+        let mut env = environment(temporary.path());
+        let dsh_home = temporary.path().join("custom-dsh");
+        env.insert("DSH_HOME".to_owned(), dsh_home.display().to_string());
+        let patch_path = dsh_home.join("cordis.patch.yml");
+        let mut generated = super::static_provider(&input);
+        generated.as_object_mut().unwrap().remove("provider");
+        let previous = serde_json::json!([
+            {"id": "agent-default-model", "config": {"model": "other/current"}},
+            {"id": "llm-pi-ai", "config": {"providers": {
+                "stravia": generated, "other": {"displayName": "Other"},
+            }}},
+            {"insert": [{"id": "llm-pi-ai-stravia", "name": "@deepseek-ai/dsh-llm-pi-ai/provider",
+                         "config": super::static_provider(&input)}]},
+        ]);
+        let existing =
+            BTreeMap::from([(patch_path.clone(), serde_json::to_vec(&previous).unwrap())]);
+        input.models.reverse();
+        input
+            .models
+            .push(crate::connect_client_apply::tests::model("added", "Added"));
+
+        let local =
+            plugin(&input, &ConfigPaths::Local(&env), &existing).expect("local plugin plan");
+        let merged_patch: serde_json::Value =
+            serde_saphyr::from_str(&planned_text(&local, "cordis.patch.yml"))
+                .expect("merged patch YAML");
+        let entries = merged_patch.as_array().expect("patch sequence");
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0]["id"], "agent-default-model");
+        assert_eq!(entries[1]["id"], "llm-pi-ai");
+        assert!(entries[1]["config"]["providers"].get("stravia").is_none());
+        assert_eq!(
+            entries[1]["config"]["providers"]["other"]["displayName"],
+            "Other"
+        );
+        assert_eq!(entries[2]["insert"][0]["id"], "stravia");
+        assert_eq!(entries[2]["insert"][0]["name"], "./extensions/stravia.js");
+
+        // Reapply is idempotent and does not duplicate the stravia plugin row.
+        let installed: BTreeMap<_, _> = local
+            .files
+            .iter()
+            .map(|file| (std::path::PathBuf::from(&file.path), file.bytes.clone()))
+            .collect();
+        let reapplied =
+            plugin(&input, &ConfigPaths::Local(&env), &installed).expect("reapplied plugin plan");
+        let reapplied_patch: serde_json::Value =
+            serde_saphyr::from_str(&planned_text(&reapplied, "cordis.patch.yml"))
+                .expect("reapplied patch YAML");
+        assert_eq!(reapplied_patch.as_array().expect("sequence").len(), 3);
+
+        // Refresh mode (omp = None, models = empty) updates only managed extension assets + config.
+        let mut refresh_input = input.clone();
+        refresh_input.omp = None;
+        refresh_input.models.clear();
+        let refreshed = plugin(&refresh_input, &ConfigPaths::Local(&env), &installed)
+            .expect("refresh plugin plan");
+        assert_eq!(refreshed.paths.len(), 2);
+        assert!(
+            refreshed
+                .paths
+                .iter()
+                .all(|path| !path.ends_with("cordis.patch.yml"))
+        );
+
+        // Inspect includes cordis.patch.yml even when omp is None.
+        let inspected = plugin(
+            &refresh_input,
+            &ConfigPaths::Inspect(&env),
+            &BTreeMap::new(),
+        )
+        .expect("inspect plugin targets");
+        assert_eq!(inspected.files.len(), 3);
+
+        // Conflicting foreign stravia plugin row is rejected.
+        let conflict_existing = BTreeMap::from([(
+            patch_path.clone(),
+            b"- insert:\n    - id: stravia\n      name: '@someone/other-stravia'\n".to_vec(),
+        )]);
+        let err = plugin(&input, &ConfigPaths::Local(&env), &conflict_existing)
+            .expect_err("foreign stravia plugin row must conflict");
+        assert_eq!(err.code, "merge_error");
+        assert_eq!(err.path, Some(patch_path.display().to_string()));
     }
 }

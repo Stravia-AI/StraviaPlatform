@@ -5,10 +5,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer } from 'node:http';
 import test from 'node:test';
-import {
-  registerStraviaImageGeneration,
-  registerStraviaWebSearch,
-} from '../src/connect_client_apply/omp-tools.js';
+
+// 客户端加载器把每个导出都当成插件入口；只在测试模块中导出工具注册函数。
+const source = await readFile(new URL('../src/connect_client_apply/omp-tools.js', import.meta.url), 'utf8');
+const { registerStraviaImageGeneration, registerStraviaWebSearch } = await import(
+  'data:text/javascript;charset=utf-8,' + encodeURIComponent(source + '\nexport { registerStraviaImageGeneration, registerStraviaWebSearch };')
+);
 
 // Exercise the same extension tool boundary as omp, including the call's signal and cwd.
 async function gateway(t, options, handle) {

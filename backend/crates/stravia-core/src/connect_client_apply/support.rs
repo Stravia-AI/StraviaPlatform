@@ -11,18 +11,27 @@ use super::{
 };
 
 pub(super) enum ConfigPaths<'a> {
+    /// 枚举首次安装、升级和迁移前需要读取的所有文件。
+    Inspect(&'a BTreeMap<String, String>),
     Local(&'a BTreeMap<String, String>),
     Portable,
 }
 
 impl ConfigPaths<'_> {
+    pub(super) fn join(&self, root: &Path, name: &str) -> PathBuf {
+        match self {
+            Self::Portable => PathBuf::from(format!("{}/{name}", root.display())),
+            _ => root.join(name),
+        }
+    }
+
     pub(super) fn resolve<const N: usize>(
         &self,
         portable: [&str; N],
         local: impl FnOnce(&BTreeMap<String, String>) -> Result<[PathBuf; N], ConnectClientApplyError>,
     ) -> Result<[PathBuf; N], ConnectClientApplyError> {
         match self {
-            Self::Local(environment) => local(environment),
+            Self::Inspect(environment) | Self::Local(environment) => local(environment),
             Self::Portable => Ok(portable.map(PathBuf::from)),
         }
     }

@@ -13,7 +13,7 @@ use stravia_admin::provider_allowance::{
 };
 use stravia_core::Gateway;
 use stravia_core::connect_client_apply::{
-    ConnectClientApplyError, ConnectClientApplyInput, ConnectClientApplyPlan, ConnectClientId,
+    ConnectClientApplyError, ConnectClientApplyInput, ConnectClientApplyPlan,
     PlannedConnectClientFile, connect_client_targets, plan_connect_client_apply,
 };
 use tauri::{Manager, State};
@@ -309,7 +309,7 @@ fn run_connect_client(
     let plan = plan_connect_client_apply(input, environment, &existing)?;
     if apply {
         let staged = stage_files(&plan.files, &existing)?;
-        commit_files(staged, matches!(input.tool, ConnectClientId::Omp))?;
+        commit_files(staged, input.uses_extension())?;
     }
     Ok(plan)
 }

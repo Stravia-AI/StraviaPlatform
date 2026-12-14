@@ -2,7 +2,7 @@ import { test as base, expect } from '@playwright/test'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
 import { spawn } from 'node:child_process'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { stripVTControlCharacters } from 'node:util'
@@ -87,6 +87,69 @@ const test = base.extend<{
       await rm(directory, { recursive: true, force: true })
     }
   },
+})
+
+test('Connect downloads the selected client extension and a private configuration from the real server', async ({
+  page,
+  instance: { origin, api },
+}) => {
+  const service = await api<{ id: string }>('/providers', 'POST', {
+    name: 'Local provider',
+    source: {
+      type: 'custom',
+      vendor: 'custom',
+      channel: 'default',
+      protocol: 'open-responses',
+      base_url: 'http://127.0.0.1:9',
+    },
+    credential: { type: 'none' },
+    vendor_options: {},
+  })
+  await api('/providers/' + service.id + '/models', 'POST', {
+    model_id: 'chat',
+    metadata: { name: 'Chat', modalities: { input: ['text'], output: ['text'] } },
+  })
+  await api('/models/bind', 'POST', { backend_kind: 'provider', provider_id: service.id, model: 'chat' })
+  const key = await api<ApiKey>('/api-keys', 'POST', { name: 'Local client', project_id: 'default' })
+  await page.goto(origin + '/projects/default/connect')
+  for (const [label, path] of [
+    ['Pi', '~/.pi/agent/'],
+    ['DeepSeek Harness', '~/.dsh/'],
+    ['OpenCode', '~/.config/opencode/'],
+    ['OpenClaw', '~/.openclaw/'],
+    ['Hermes Agent', '~/.hermes/'],
+  ]) {
+    await page.locator('#cli-tool').click()
+    await page.getByRole('option', { name: label, exact: true }).click()
+    await expect(page.getByText(path + 'stravia.json', { exact: true })).toBeVisible()
+    await expect(page.getByRole('switch', { name: 'Stravia image generation' })).toBeDisabled()
+    await expect(page.getByRole('switch', { name: 'Stravia web search' })).toBeDisabled()
+    const preview = page.locator('pre.route-code-plane').first()
+    await expect(preview).not.toContainText(key.key)
+    await expect(preview).not.toContainText('compactionModel')
+    const supportsCompaction = label === 'Pi' || label === 'DeepSeek Harness'
+    const compaction = page.getByLabel('Preferred compaction model', { exact: true })
+    if (supportsCompaction) {
+      await compaction.click()
+      await page.getByRole('option', { name: /Chat/i }).click()
+      await expect(preview).toContainText('compactionModel')
+    } else {
+      await expect(compaction).toHaveCount(0)
+    }
+    await page
+      .getByText(/View extension source/)
+      .first()
+      .click()
+    await expect(page.locator('pre.route-code-plane').nth(1)).toBeVisible()
+    const pending = page.waitForEvent('download')
+    await page.getByRole('button', { name: 'Download stravia.json', exact: true }).click()
+    const download = await pending
+    expect(download.suggestedFilename()).toBe('stravia.json')
+    const settings = JSON.parse(await readFile(await download.path(), 'utf8'))
+    expect(settings).toMatchObject({ host: origin, apiKey: key.key, webSearch: false, imageGeneration: false })
+    if (supportsCompaction) expect(settings.compactionModel).toBe('chat')
+    else expect(settings).not.toHaveProperty('compactionModel')
+  }
 })
 
 test('project keys stay in their workspace; editing and failed saves preserve permissions and drafts', async ({

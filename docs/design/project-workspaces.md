@@ -32,6 +32,17 @@
 
 全局默认值不等于授权上限。第一阶段允许项目按现有契约独立启停或覆写能力，即使默认关闭也不推断禁止。项目配置只可选择符合当前契约的资源。保留[内置 MCP 与扩展边界](../adr/0099-centralized-mcp-management-and-http-bridge.md)、[节点与桌面操作边界](../adr/0110-worker-dual-ledger-migrations-console-ia-and-desktop-ipc.md)，不会因重组菜单开放新宿主操作。
 
+## 客户端扩展
+
+在项目的「接入客户端」选择 OMP、Pi、DeepSeek Harness（dsh）、OpenCode、OpenClaw 或 Hermes Agent 和本项目密钥。扩展从 Stravia 获取该密钥可用的对话模型，不替换当前对话模型。项目调整了模型范围后，无需重新下载扩展。OpenClaw 按下方命令刷新目录，其他客户端重启即可。支持指定压缩模型的客户端会显示相应选项。
+
+- 联网搜索与生图可分别启用。没有 Stravia 对话模型时，也可以只接入工具，继续使用客户端已有的对话模型。dsh、OpenClaw 和 Hermes Agent 使用 `stravia_web_search`，不替换内置搜索；其余客户端使用 `web_search`。`generate_image` 支持生成和按顺序传入工作区参考图进行编辑。搜索使用项目当前绑定，生图或编辑使用调用时指定的授权图片模型。搜索词、提示词和所选参考图会发往 Stravia，工具调用按扩展所用密钥计费，与当前对话模型的凭据无关。接入预览不调用这些工具。
+- OpenClaw 默认把插件放在 `~/.openclaw/extensions/stravia/`，密钥配置放在 `~/.openclaw/stravia.json`。手动安装时把下载的 `openclaw.json` 合并到已有配置，保留其他插件路径。若配置了插件白名单，须确认它允许 `stravia`。首次安装或项目授权变更后运行 `openclaw models list --refresh --provider stravia`，按需选择 `stravia/<模型 ID>`，不会改动默认模型或压缩设置。启用工具后也可在 OpenClaw 中显式选择 Stravia 作为内置搜索或生图提供商。独立的 `generate_image` 不带参数时只列出可用图片模型，在沙箱中不读取宿主文件。
+- 仅 OMP、Pi 和 dsh 支持为 Stravia 对话指定压缩模型。OpenCode 和 Hermes Agent 沿用客户端自己的压缩设置。桌面端升级时会清理旧版 Stravia 写入的压缩偏好，保留自定义路由。手动升级 Hermes 时，请检查 `config.yaml`，仅移除旧版 Stravia 添加的 `auxiliary.compression`。
+- Hermes 的工具和模型提供方各有一个 `__init__.py` 和 `plugin.yaml`，下载后按预览目录分别放置，注意恢复浏览器自动改名的同名文件。
+- 网页端按预览路径下载文件。`stravia.json` 含明文密钥，只放在当前用户的客户端目录，勿放入仓库。已有同名客户端设置时先备份，合并扩展注册项，不要整份覆盖。检查并移除旧的静态 Stravia 供应商配置，避免与扩展冲突。
+- 桌面端确认后写入本机；遇到无法确认归属的旧配置或手改的扩展文件时停止。仅升级扩展时，选择与原安装相同的实例和密钥，保留仍受支持的工具与模型偏好。写入后重启客户端。工具是否激活、是否需要批准仍由客户端决定。
+
 ## 范围与跳转
 
 1. 初始化、登录和独立扩展入口不套工作台。明确的有效深链优先于最近项目。普通进入时，只有一个项目则直达；多个则恢复仍可访问的最近项目，否则进入列表。无可访问项目时说明如何获取访问权，不自动加入默认项目。加载失败可重试，不等同于零项目。

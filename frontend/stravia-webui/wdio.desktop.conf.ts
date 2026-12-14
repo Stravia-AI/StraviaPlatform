@@ -68,6 +68,11 @@ try {
 process.env.STRAVIA_DESKTOP_E2E_RUN_ROOT = runRoot
 process.env.STRAVIA_DESKTOP_E2E_OWNS_RUN_ROOT = ownsRunRoot ? '1' : '0'
 process.env.CODEX_HOME = codexHome
+process.env.PI_CODING_AGENT_DIR = join(runRoot, '.pi', 'agent')
+process.env.DSH_HOME = join(runRoot, '.dsh')
+process.env.OPENCLAW_STATE_DIR = join(runRoot, '.openclaw')
+process.env.HERMES_HOME = join(runRoot, '.hermes')
+process.env.XDG_CONFIG_HOME = xdgConfigHome
 // omp resolves the user directory directly; never let Connect Apply reach the operator’s profile.
 // Windows SHGetKnownFolderPath (used by Tauri's app_data_dir/app_log_dir) expands
 // %USERPROFILE%\AppData\{Local,Roaming} and fails if those directories do not exist.
@@ -105,7 +110,6 @@ if (process.platform === 'win32') {
   process.env.WEBVIEW2_USER_DATA_FOLDER = join(runRoot, 'webview')
 } else if (process.platform === 'linux') {
   process.env.XDG_DATA_HOME = xdgDataHome
-  process.env.XDG_CONFIG_HOME = xdgConfigHome
   process.env.XDG_CACHE_HOME = xdgCacheHome
 }
 
