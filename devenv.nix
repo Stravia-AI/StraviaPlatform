@@ -242,6 +242,7 @@ in
     env = {
       LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
       LEFTHOOK_BIN = lib.getExe pkgs.lefthook;
+      LEFTHOOK_NO_AUTO_INSTALL = "1";
       "CARGO_TARGET_${pkgs.stdenv.hostPlatform.rust.cargoEnvVarTarget}_LINKER" =
         "${nativeStdenv.cc}/bin/clang";
     } // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {

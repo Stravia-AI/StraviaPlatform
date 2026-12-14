@@ -324,6 +324,9 @@ tasks:
   check:clippy:
     desc: Run the workspace Clippy check with the bundled vendor prepared.
     deps: [build:vendors]
+    # 避免与并行的 dev/test 争用构建锁；显式指定的缓存目录优先。
+    env:
+      CARGO_TARGET_DIR: '{{.CARGO_TARGET_DIR | default (joinPath .ROOT_DIR "target" "clippy")}}'
     cmds:
       - &workspace_clippy cargo clippy --locked --workspace --exclude stravia-vendor-capability-contract-fixture --exclude stravia-vendor-lifecycle-contract-fixture --exclude stravia-vendor-management-contract-fixture --exclude stravia-vendor-manual-contract-fixture --exclude stravia-vendor-net-1-0-compat-fixture --exclude stravia-vendor-state-contract-fixture --all-targets -- -D warnings
 
