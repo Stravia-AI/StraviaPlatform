@@ -869,7 +869,7 @@ pub(super) fn append_history_context_fingerprint(previous: &str, message: &AiIte
     )
 }
 
-fn context_hash_from_hex(value: &str) -> Option<[u8; 32]> {
+pub(super) fn context_hash_from_hex(value: &str) -> Option<[u8; 32]> {
     if value.len() != 64 {
         return None;
     }

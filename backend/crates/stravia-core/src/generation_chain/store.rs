@@ -1787,7 +1787,9 @@ impl GenerationChainStore {
         }
         if let Some(sql) = self.sql_turn_chain.as_deref() {
             crate::performance::record_generation_cache_access(false);
-            let materialized = self.load_pruned_generation(sql, principal, id).await?;
+            let materialized = self
+                .load_pruned_generation(sql, principal, &principal_key, id)
+                .await?;
             self.materialization_cache_insert(principal_key, id.clone(), Arc::clone(&materialized))
                 .await;
             return Ok(materialized);
@@ -1816,7 +1818,8 @@ impl GenerationChainStore {
         }
         crate::performance::record_generation_cache_access(false);
         let materialized = if let Some(sql) = self.sql_turn_chain.as_deref() {
-            self.load_pruned_generation(sql, principal, id).await?
+            self.load_pruned_generation(sql, principal, &principal_key, id)
+                .await?
         } else {
             let chain = self.load_generation_chain(principal, id).await?;
             Arc::new(materialize_generation_nodes(
@@ -1834,6 +1837,7 @@ impl GenerationChainStore {
         &self,
         sql: &crate::turn_chain::SqlTurnChainStore,
         principal: &Principal,
+        principal_key: &str,
         id: &TurnNodeId,
     ) -> Result<Arc<MaterializedGeneration>, String> {
         use tracing::Instrument as _;
@@ -1848,12 +1852,24 @@ impl GenerationChainStore {
                 TurnNodeKind::Response,
                 id,
                 generation_replay_slot_plan,
+                |parent_id| {
+                    let key = generation_cache_key(principal_key, parent_id, None);
+                    self.runtime_cache
+                        .get_local::<MaterializedGeneration>("generation.materialized", &key)
+                        .filter(|parent| self.materialization_is_current(parent))
+                },
             )
             .instrument(span.clone())
             .await;
         span.record("status", if chain.is_ok() { "completed" } else { "error" });
-        let chain = chain.map_err(|error| error.to_string())?;
-        materialize_replay_nodes(chain.nodes, chain.expires_at, self.retention.days()).map(Arc::new)
+        let (chain, parent) = chain.map_err(|error| error.to_string())?;
+        materialize_replay_nodes(
+            chain.nodes,
+            parent.as_deref(),
+            chain.expires_at,
+            self.retention.days(),
+        )
+        .map(Arc::new)
     }
 
     /// 物化时按当时 N 记下有效期；命中时按当前 N 平移。N 调小会缩短缓存寿命，
@@ -1872,6 +1888,11 @@ impl GenerationChainStore {
         }
     }
 
+    fn materialization_is_current(&self, value: &MaterializedGeneration) -> bool {
+        value.payload_version == RESPONSE_PAYLOAD_VERSION
+            && self.generation_deadline(value) > std::time::Instant::now()
+    }
+
     async fn materialization_cache_get(
         &self,
         principal: &str,
@@ -1882,9 +1903,7 @@ impl GenerationChainStore {
             .runtime_cache
             .get::<MaterializedGeneration>("generation.materialized", &key)
             .await?;
-        if self.generation_deadline(&materialized) <= std::time::Instant::now()
-            || materialized.payload_version != RESPONSE_PAYLOAD_VERSION
-        {
+        if !self.materialization_is_current(&materialized) {
             self.runtime_cache
                 .remove("generation.materialized", &key)
                 .await;

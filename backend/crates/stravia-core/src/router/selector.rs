@@ -1024,15 +1024,20 @@ impl RouteAttemptPolicy {
         excluded: &HashSet<String>,
         default_worker_wait_ms: u64,
     ) -> WorkerDispatchSnapshot {
-        let inner = self.state.inner.lock();
-        let now_ms = self.context.now_ms.max(self.state.now_ms());
         let preferred = self.preferred.as_deref();
         let mut idle_count = 0usize;
         let mut max_idle_priority: Option<i32> = None;
-        let mut busy_workers: Vec<&RouteCandidate> = Vec::new();
+        let mut note_idle = |candidate: &RouteCandidate| {
+            idle_count += 1;
+            let priority = candidate.target.priority;
+            max_idle_priority = Some(max_idle_priority.map_or(priority, |p| p.max(priority)));
+        };
+        let mut workers = Vec::new();
         let mut preferred_rpm_wait_at: Option<Instant> = None;
         let mut earliest_rpm_at: Option<Instant> = None;
 
+        // 发送提交会持有 RPM 锁检查路由健康。两处选路都必须先完成 RPM 查询，
+        // 再锁定路由状态读取同一时刻的 Worker 预留量，不能反向嵌套这两把锁。
         for candidate in &self.ordered {
             if let Some(rpm_at) = is_rpm_blocked(&candidate.target) {
                 if preferred_rpm_remaining && preferred == Some(candidate.key.as_str()) {
@@ -1042,20 +1047,23 @@ impl RouteAttemptPolicy {
                 earliest_rpm_at = Some(earliest_rpm_at.map_or(rpm_at, |prev| prev.min(rpm_at)));
                 continue;
             }
-            match effective_worker_available_slots(candidate, &inner) {
-                Some(0) => {
-                    busy_workers.push(candidate);
-                }
-                _ => {
-                    idle_count += 1;
-                    max_idle_priority =
-                        Some(max_idle_priority.map_or(candidate.target.priority, |p| {
-                            p.max(candidate.target.priority)
-                        }));
-                }
+            if candidate.worker_state.is_some() {
+                workers.push(candidate);
+            } else {
+                note_idle(candidate);
             }
         }
 
+        let inner = self.state.inner.lock();
+        let now_ms = self.context.now_ms.max(self.state.now_ms());
+        workers.retain(|candidate| {
+            if effective_worker_available_slots(candidate, &inner) == Some(0) {
+                return true;
+            }
+            note_idle(candidate);
+            false
+        });
+        let busy_workers = workers;
         let preferred_busy_wait_ms = if idle_count > 0 {
             busy_workers
                 .iter()
@@ -1118,11 +1126,19 @@ impl RouteAttemptPolicy {
         &mut self,
         is_rpm_blocked: impl Fn(&SelectedTarget) -> bool,
     ) {
-        let inner = self.state.inner.lock();
+        let mut has_workers = false;
         self.ordered.retain(|candidate| {
-            !is_rpm_blocked(&candidate.target)
-                && effective_worker_available_slots(candidate, &inner).is_none_or(|s| s > 0)
+            if is_rpm_blocked(&candidate.target) {
+                return false;
+            }
+            has_workers |= candidate.worker_state.is_some();
+            true
         });
+        if has_workers {
+            let inner = self.state.inner.lock();
+            self.ordered
+                .retain(|candidate| effective_worker_available_slots(candidate, &inner) != Some(0));
+        }
     }
 
     pub fn next_healthy(&mut self) -> Option<SelectedTarget> {
@@ -3333,6 +3349,43 @@ mod tests {
         let mut ctx = context(now_ms);
         ctx.purpose = purpose;
         ctx
+    }
+
+    #[test]
+    fn rpm_checks_leave_route_health_available_for_concurrent_send() {
+        let worker = worker_target("busy", "engine", "model", 20);
+        let snapshot = RouteSchedulingSnapshot {
+            worker_targets: HashMap::from([(
+                persisted_target_key(&worker),
+                worker_sched_state(true, 0, false, 1),
+            )]),
+            ..Default::default()
+        };
+        let targets = [worker, target("limited", 10), target("available", 0)];
+        let state = RoutePolicyState::default();
+        let mut policy = RouteAttemptPolicy::new(
+            "traffic_equalization",
+            &targets,
+            context_for_purpose(RoutePurpose::AudioSpeech, 0),
+            &snapshot,
+            state.clone(),
+        );
+        let until = Instant::now();
+        let rpm = |target: &SelectedTarget| {
+            // 模拟另一个持有 RPM 锁的发送在此刻检查健康；反向加锁时直接失败而不挂死。
+            let _health = state
+                .inner
+                .try_lock()
+                .expect("route health must be available");
+            (selected_target_key(target) == "limited:model").then_some(until)
+        };
+        let dispatch = policy.inspect_worker_dispatch(rpm, false, &targets, &HashSet::new(), 100);
+        assert_eq!(dispatch.idle_count, 1);
+        assert!(dispatch.any_busy_workers);
+        assert_eq!(dispatch.earliest_rpm_at, Some(until));
+        policy.retain_dispatchable_targets(|target| rpm(target).is_some());
+        assert_eq!(next_provider(&mut policy).as_deref(), Some("available"));
+        assert!(policy.is_empty());
     }
 
     #[test]

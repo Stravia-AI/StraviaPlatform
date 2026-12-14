@@ -897,6 +897,44 @@ async fn committed_root_materializes_through_the_public_store_interface() {
 }
 
 #[tokio::test]
+async fn mixed_history_bodies_survive_batch_boundaries_and_opaque_items() {
+    let store = test_store().await;
+    let owner = principal("mixed-bodies");
+    let id = TurnNodeId::agent();
+    let mut items: Vec<_> = (0..265)
+        .map(|i| serde_json::json!({"role":"user", "content":format!("{i} 引号\"\n\\")}))
+        .collect();
+    items.push(serde_json::json!({"role":"unknown", "content":[{"opaque":true}]}));
+    items.push(serde_json::json!({"role":"tool", "content":[
+        {"type":"tool_result", "tool_use_id":"a", "content":{"mixed":[1,null,{}]}},
+        {"type":"tool_result", "tool_use_id":"b", "content":"正文".repeat(4096)}
+    ]}));
+    items.push(items[0].clone());
+    let payload = serde_json::json!({"messages":items});
+    store
+        .commit(TurnCommit {
+            atomic_checkpoint_id: None,
+            id: id.clone(),
+            kind: TurnNodeKind::Agent,
+            parent_id: None,
+            principal: owner.clone(),
+            payload_version: 1,
+            payload: payload.clone(),
+            marker_references: Vec::new(),
+            redaction_references: Vec::new(),
+            compaction_record_ids: Vec::new(),
+            reusable_prefix: None,
+        })
+        .await
+        .unwrap();
+    let chain = store
+        .materialize(&owner, TurnNodeKind::Agent, &id)
+        .await
+        .unwrap();
+    assert_eq!(chain[0].payload, payload);
+}
+
+#[tokio::test]
 async fn sqlite_turn_chain_survives_store_reconstruction() {
     let data_dir = tempfile::tempdir().expect("temporary data directory");
     let pool = crate::test_support::migrated_sqlite_file_pool(data_dir.path())
@@ -2207,13 +2245,15 @@ async fn sqlite_prefix_lookup_does_not_scan_unrelated_namespace_nodes() {
         "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 4000) \
          INSERT INTO turn_nodes \
          (id, scope_id, kind, payload_version, created_at, \
-          prefix_namespace, prefix_fingerprint, prefix_item_count, prefix_completed_at) \
+          prefix_namespace, prefix_fingerprint, prefix_item_count, prefix_completed_at, \
+          prefix_projection_version, prefix_controls_fingerprint, prefix_context_fingerprint) \
          SELECT 'prefix-budget-' || i, ?, ?, 1, ?, \
-          'budget', 'fingerprint-' || i, i, i FROM n",
+          'budget', 'fingerprint-' || i, i, i, ?, 'controls', 'context-' || i FROM n",
     )
     .bind(scope)
     .bind(TurnNodeKind::Response.as_str())
     .bind(now)
+    .bind(i64::from(REUSABLE_PREFIX_PROJECTION_VERSION))
     .execute(&mut *writer)
     .await
     .expect("insert matching and unrelated prefix nodes");
@@ -2256,23 +2296,24 @@ async fn sqlite_prefix_lookup_does_not_scan_unrelated_namespace_nodes() {
         .connect_with((*pool.connect_options()).clone())
         .await
         .expect("budgeted SQLite pool");
-    let candidates = SqlTurnChainStore::sqlite(
+    let store = SqlTurnChainStore::sqlite(
         budgeted,
         crate::history_retention::HistoryRetention::for_tests(),
-    )
-    .find_reusable_prefixes(
-        &owner,
-        TurnNodeKind::Response,
-        &ReusablePrefixQuery {
-            projection: None,
-            namespace: "budget".into(),
-            fingerprints: (1..=PAIRS)
-                .map(|i| (format!("fingerprint-{i}"), i))
-                .collect(),
-        },
-    )
-    .await
-    .expect("prefix lookup within VM-step budget");
+    );
+    let candidates = store
+        .find_reusable_prefixes(
+            &owner,
+            TurnNodeKind::Response,
+            &ReusablePrefixQuery {
+                projection: None,
+                namespace: "budget".into(),
+                fingerprints: (1..=PAIRS)
+                    .map(|i| (format!("fingerprint-{i}"), i))
+                    .collect(),
+            },
+        )
+        .await
+        .expect("prefix lookup within VM-step budget");
     assert_eq!(
         candidates
             .into_iter()
@@ -2290,6 +2331,23 @@ async fn sqlite_prefix_lookup_does_not_scan_unrelated_namespace_nodes() {
             .collect::<Vec<_>>()
     );
     assert!(ticks.load(std::sync::atomic::Ordering::Relaxed) <= TICK_BUDGET);
+
+    ticks.store(0, std::sync::atomic::Ordering::Relaxed);
+    let projected = store
+        .find_reusable_prefixes_by_projection(
+            &owner,
+            TurnNodeKind::Response,
+            "budget",
+            &ReusablePrefixProjectionQuery {
+                version: REUSABLE_PREFIX_PROJECTION_VERSION,
+                controls_fingerprint: "controls".into(),
+                context_fingerprints: (1..=PAIRS).map(|i| (format!("missing-{i}"), i)).collect(),
+            },
+        )
+        .await
+        .expect("projection lookup within VM-step budget");
+    assert!(projected.is_empty());
+    assert!(ticks.load(std::sync::atomic::Ordering::Relaxed) < 20);
 }
 
 #[tokio::test]
@@ -2541,6 +2599,25 @@ async fn assert_cached_prefix_keeps_the_head_expiry(store: &SqlTurnChainStore) {
         chain.expires_at > root_chain.expires_at,
         "the chain expires with its head, not with the cached ancestor"
     );
+    let read_suffix = || {
+        store.materialize_with_expiry_chain_filtered(
+            &owner,
+            TurnNodeKind::Response,
+            &child,
+            |_| Box::new(|_, _| true),
+            |parent| (parent == &root).then_some(parent.clone()),
+        )
+    };
+    let (suffix, prefix) = read_suffix().await.unwrap();
+    assert_eq!(prefix.as_ref(), Some(&root));
+    assert_eq!(suffix.nodes.len(), 1);
+    assert_eq!(suffix.nodes[0].id, child);
+    assert!(suffix.expires_at > root_chain.expires_at);
+    mark_deleting(store, &root).await;
+    assert!(matches!(
+        read_suffix().await,
+        Err(TurnUnavailable::Unavailable)
+    ));
 }
 
 async fn assert_expired_query_cutoff_proof_falls_back_to_current_facts(store: &SqlTurnChainStore) {

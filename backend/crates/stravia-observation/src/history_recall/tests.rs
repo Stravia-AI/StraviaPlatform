@@ -872,6 +872,46 @@ async fn history_search_paginates_without_duplicate_interactions() -> anyhow::Re
 }
 
 #[tokio::test]
+async fn history_search_binds_full_text_hits_to_their_original_segments() -> anyhow::Result<()> {
+    let fixture = Fixture::new().await?;
+    let text = (0..5000)
+        .map(|i| format!("word{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let observer = admit(
+        &fixture.observation,
+        "long-segments",
+        OWNER,
+        vec![user(&text)],
+        None,
+    );
+    finish(&observer, "completed", now(), None);
+    fixture.observation.flush().await?;
+    index_all_sqlite(&fixture).await?;
+    // 首段、两个重叠段和末批中的词项都必须指回包含该词的原文字节区间。
+    for (word, count) in [
+        ("word0", 1),
+        ("word250", 2),
+        ("word3900", 1),
+        ("word4999", 1),
+    ] {
+        let hits: Vec<(i64, i64)> = sqlx::query_as(
+            "SELECT s.byte_start,s.byte_end FROM history_search_segments_fts f JOIN history_search_segments s ON s.id=f.rowid WHERE f.tokens MATCH $1",
+        ).bind(word).fetch_all(&fixture.pool).await?;
+        assert_eq!(hits.len(), count, "{word}");
+        for (start, end) in hits {
+            assert!(
+                text[start as usize..end as usize]
+                    .split_whitespace()
+                    .any(|w| w == word)
+            );
+        }
+    }
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn history_search_hit_beyond_long_line_page_cut_remains_readable() -> anyhow::Result<()> {
     let fixture = Fixture::new().await?;
     let text = format!("{}distantneedle end", "padding ".repeat(5000));

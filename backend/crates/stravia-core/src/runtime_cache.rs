@@ -50,6 +50,18 @@ impl RuntimeCache {
         }
     }
 
+    /// 只复用进程内已有的共享对象，不为可选的前缀优化增加远端读取和解码。
+    pub(crate) fn get_local<T: Send + Sync + 'static>(
+        &self,
+        domain: &'static str,
+        key: &str,
+    ) -> Option<Arc<T>> {
+        match &self.backend {
+            Backend::Local(cache) => cache.get(domain, key),
+            Backend::Redis(_) => None,
+        }
+    }
+
     pub fn can_admit<T>(&self, domain: &'static str, key: &str, estimated_bytes: usize) -> bool {
         self.admission_weight::<T>(domain, key, estimated_bytes)
             .is_some()

@@ -174,7 +174,10 @@ pub struct Body {
 /// 普通读取仍在原路径调用同一校验，不改变缓存与读取契约。
 pub type EncodedBody = (i64, Vec<u8>, i64, i64, Vec<u8>);
 
-pub fn decode_body((id, digest, format, raw_len, encoded): EncodedBody) -> anyhow::Result<Body> {
+/// 校验编码帧、原始长度和内容摘要，返回持有正文的行；损坏或未知格式返回错误。
+pub fn decode_body(
+    (id, digest, format, raw_len, mut encoded): EncodedBody,
+) -> anyhow::Result<Body> {
     let format = format_from_code(format).context("invalid stored content format")?;
     let raw = crate::storage_codec::decode(&encoded)?;
     ensure!(
@@ -183,11 +186,19 @@ pub fn decode_body((id, digest, format, raw_len, encoded): EncodedBody) -> anyho
     );
     let computed = content_digest(format, &raw);
     ensure!(computed == digest.as_slice(), "damaged content");
+    let bytes = match raw {
+        std::borrow::Cow::Owned(bytes) => bytes,
+        // RAW 帧的正文就在原缓冲区开头，只需去掉已校验的尾部。
+        std::borrow::Cow::Borrowed(bytes) => {
+            encoded.truncate(bytes.len());
+            encoded
+        }
+    };
     Ok(Body {
         id,
         format,
         digest: computed,
-        bytes: raw.into_owned(),
+        bytes,
     })
 }
 

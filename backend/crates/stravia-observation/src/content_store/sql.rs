@@ -318,6 +318,21 @@ macro_rules! backend {
                 read_filtered(connection, None, ids, project_id).await
             }
 
+            // 历史逐轮增长时避免为每一种长度缓存一份预编译语句。
+            // 小批原样绑定；正向 IN 补 NULL 不会产生额外命中，最多多绑 7 项。
+            fn bind_read_ids(query: &mut sqlx::QueryBuilder<$db>, ids: &[i64]) {
+                let mut list = query.separated(",");
+                for id in ids {
+                    list.push_bind(*id);
+                }
+                if ids.len() > 8 {
+                    for _ in ids.len()..ids.len().next_multiple_of(8) {
+                        list.push_bind(None::<i64>);
+                    }
+                }
+                list.push_unseparated(")");
+            }
+
             /// 内容的原始字节数（`id → raw_len`）；只读元数据列，不读取也不解码正文。
             /// 列表摘要只需要长度，缺失的 id 不出现在结果里，由调用方判定为悬空引用。
             pub async fn lengths(
@@ -328,11 +343,7 @@ macro_rules! backend {
                 for chunk in ids.chunks(READ_BATCH) {
                     let mut query =
                         sqlx::QueryBuilder::<$db>::new("SELECT id, raw_len FROM contents WHERE id IN (");
-                    let mut list = query.separated(",");
-                    for id in chunk {
-                        list.push_bind(*id);
-                    }
-                    list.push_unseparated(")");
+                    bind_read_ids(&mut query, chunk);
                     let rows: Vec<(i64, i64)> =
                         query.build_query_as().fetch_all(&mut *connection).await?;
                     lengths.extend(rows);
@@ -346,9 +357,15 @@ macro_rules! backend {
                 ids: &[i64],
                 project_id: Option<&str>,
             ) -> anyhow::Result<Vec<Body>> {
-                let mut unique: Vec<i64> = ids.to_vec();
-                unique.sort_unstable();
-                unique.dedup();
+                let mut sorted;
+                let unique = if ids.windows(2).all(|pair| pair[0] < pair[1]) {
+                    ids
+                } else {
+                    sorted = ids.to_vec();
+                    sorted.sort_unstable();
+                    sorted.dedup();
+                    &sorted
+                };
                 let mut bodies = Vec::with_capacity(unique.len());
                 for chunk in unique.chunks(READ_BATCH) {
                     for row in read_encoded_filtered(connection, scope_id, chunk, project_id).await? {
@@ -381,11 +398,7 @@ macro_rules! backend {
                 let mut query = sqlx::QueryBuilder::<$db>::new(
                     "SELECT id, digest, CAST(format AS BIGINT), raw_len, body FROM contents WHERE id IN (",
                 );
-                let mut list = query.separated(",");
-                for id in ids {
-                    list.push_bind(*id);
-                }
-                list.push_unseparated(")");
+                bind_read_ids(&mut query, ids);
                 if let Some(scope_id) = scope_id {
                     query.push(" AND scope_id = ").push_bind(scope_id);
                 } else if let Some(project) = project_id {

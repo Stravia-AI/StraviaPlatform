@@ -6,7 +6,7 @@ use serde_json::json;
 use sqlx::{PgPool, SqlitePool};
 
 use super::{InteractionObservation, content_refs, store};
-use crate::history_recall::index::{index_postgres, index_sqlite};
+use crate::history_recall::index::{index_postgres, index_sqlite, index_sqlite_batch};
 
 #[derive(Clone)]
 enum Db {
@@ -260,6 +260,68 @@ async fn lifecycle(f: &Fixture) -> anyhow::Result<()> {
     f.observation.clear_history().await?;
     assert_eq!(f.counts().await?, (0, 0));
     Ok(())
+}
+
+#[tokio::test]
+async fn sqlite_batch_keeps_segments_and_progress_atomic() -> anyhow::Result<()> {
+    let f = Fixture::sqlite().await?;
+    let Db::Sqlite(pool) = &f.db else {
+        unreachable!()
+    };
+    f.execute("INSERT INTO interaction_observations(id,principal,root_id,root_run_id,first_route_id,status,started_at,last_active_at,last_event_sequence) VALUES ('i','owner','i','run','route','running',0,0,1); INSERT INTO inference_run_observations(id,interaction_id,ingress_protocol,route_id,status,debug_enabled,started_at,last_active_at) VALUES ('run','i','responses','route','running',false,0,0)").await?;
+    f.user_event(1, "before").await?;
+    let batch = [String::from("missing"), String::from("i")];
+    index_sqlite_batch(pool, &batch).await?;
+    assert_eq!(f.counts().await?, (1, 1));
+
+    f.user_event(2, "after").await?;
+    f.execute("UPDATE interaction_observations SET last_event_sequence=2; CREATE TRIGGER fail_progress BEFORE UPDATE ON history_search_progress BEGIN SELECT RAISE(ABORT, 'progress blocked'); END").await?;
+    let error = index_sqlite_batch(pool, &batch).await.unwrap_err();
+    assert!(error.to_string().contains("progress blocked"));
+    assert_eq!(f.counts().await?, (1, 1));
+    f.execute("DROP TRIGGER fail_progress").await?;
+    index_sqlite_batch(pool, &batch).await?;
+    assert_eq!(f.counts().await?, (2, 1));
+
+    // 进度行不存在时，失去检索资格的 Interaction 仍须清除残留的 FTS 段。
+    f.execute("DELETE FROM history_search_progress; UPDATE interaction_observations SET principal='anonymous'").await?;
+    index_sqlite_batch(pool, &batch).await?;
+    assert_eq!(f.counts().await?, (0, 0));
+    f.close().await
+}
+
+#[tokio::test]
+async fn sqlite_terminal_batch_matches_tokens_to_events_and_rechecks_eligibility()
+-> anyhow::Result<()> {
+    let f = Fixture::sqlite().await?;
+    let Db::Sqlite(pool) = &f.db else {
+        unreachable!()
+    };
+    f.execute("INSERT INTO interaction_observations(id,principal,root_id,root_run_id,first_route_id,status,started_at,last_active_at,last_event_sequence) VALUES ('i','owner','i','run','route','completed',0,0,2), ('other','owner','other','other-run','route','completed',0,0,3);
+        INSERT INTO inference_run_observations(id,interaction_id,ingress_protocol,route_id,status,debug_enabled,started_at,last_active_at,client_output_committed) VALUES ('run','i','responses','route','completed',false,0,0,true),('other-run','other','responses','route','completed',false,0,0,true)").await?;
+    f.user_event(1, &"alpha ".repeat(4200)).await?;
+    f.user_event(2, "bravo").await?;
+    let ids = [String::from("other"), String::from("i")];
+    index_sqlite_batch(pool, &ids).await?;
+    let hits: Vec<(i64, i64)> = sqlx::query_as("SELECT s.event_sequence, s.segment_ordinal FROM history_search_segments_fts f JOIN history_search_segments s ON s.id=f.rowid WHERE f.tokens MATCH 'bravo'").fetch_all(pool).await?;
+    assert_eq!(hits, [(2, 0)]);
+    // 单个交互超过预处理预算后，重建不能截断跨批次的末尾命中。
+    f.user_event(3, &format!("{}charlie", "alpha ".repeat(45000)))
+        .await?;
+    f.execute("UPDATE interaction_observations SET last_event_sequence=3 WHERE id='i'")
+        .await?;
+    index_sqlite_batch(pool, &ids).await?;
+    let hit: (i64,i64) = sqlx::query_as("SELECT s.event_sequence, s.byte_end FROM history_search_segments_fts f JOIN history_search_segments s ON s.id=f.rowid WHERE f.tokens MATCH 'charlie'").fetch_one(pool).await?;
+    assert_eq!(hit, (3, 270007));
+    f.execute("DELETE FROM observation_events WHERE sequence=3")
+        .await?;
+    // 首项写入时模拟次项在读快照后失去资格，不能重新发布预处理的词元。
+    f.execute("UPDATE interaction_observations SET last_event_sequence=4;
+        CREATE TRIGGER revoke_member AFTER UPDATE ON history_search_progress WHEN NEW.interaction_id='other'
+        BEGIN UPDATE interaction_observations SET principal='anonymous' WHERE id='i'; END").await?;
+    index_sqlite_batch(pool, &ids).await?;
+    assert_eq!(f.counts().await?, (0, 1));
+    f.close().await
 }
 
 #[tokio::test]

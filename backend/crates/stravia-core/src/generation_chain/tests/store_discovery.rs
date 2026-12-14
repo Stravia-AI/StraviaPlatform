@@ -5190,6 +5190,36 @@ fn observation_payload(
     .expect("observation payload")
 }
 
+#[test]
+fn replay_shares_identical_inputs_without_losing_client_metadata() {
+    for changed in [false, true] {
+        let mut payload = observation_payload(vec![user_message("same")], None, Some(vec![]), "ok");
+        let mut input = payload["client_delta"]["messages"].clone();
+        if changed {
+            input[0]["meta"] = serde_json::json!({"provider_extension": "private"});
+        }
+        payload["effective_history_mutation"] = serde_json::json!({"type":"append", "items":input});
+        let node = stravia_runtime_contract::turn_chain::TurnNode {
+            id: TurnNodeId::new("replay-input"),
+            kind: TurnNodeKind::Response,
+            parent_id: None,
+            payload_version: RESPONSE_PAYLOAD_VERSION,
+            payload,
+        };
+        let expires_at = std::time::Instant::now() + Duration::from_secs(60);
+        let full = materialize_generation_nodes(vec![node.clone()], expires_at, 7).unwrap();
+        let replay = materialize_replay_nodes(vec![node], None, expires_at, 7).unwrap();
+        assert_eq!(
+            serde_json::to_value(&replay).unwrap(),
+            serde_json::to_value(full).unwrap()
+        );
+        assert_eq!(
+            replay.client_items[0].shares_allocation(&replay.effective_items[0]),
+            !changed
+        );
+    }
+}
+
 /// 比默认保留窗口晚一天的 `now`：真实时钟无法拨快，回收只能经由 `sweep_history` 的
 /// `now` 参数推进到窗口之外。
 fn past_retention_window() -> i64 {
@@ -5221,6 +5251,109 @@ async fn commit_observation_node(
         })
         .await
         .expect("commit observation node");
+}
+
+#[tokio::test]
+async fn sql_parent_replay_matches_cold_branches_and_rejects_expired_prefixes() {
+    let backend = Arc::new(crate::turn_chain::test_store().await);
+    let cache = RuntimeCache::tinyufo(16 * 1024 * 1024);
+    let store = |cache| {
+        GenerationChainStore::from_sql_turn_chain(
+            Arc::clone(&backend),
+            cache,
+            crate::history_retention::HistoryRetention::for_tests(),
+        )
+    };
+    let warm = store(cache.clone());
+    let cold = store(RuntimeCache::tinyufo(1));
+    let owner = principal("incremental");
+    let root_id = TurnNodeId::new("prefix-root");
+    let payload = |text: &str| {
+        let mut payload = observation_payload(vec![user_message(text)], None, None, "answer");
+        // 上游摘要故意与实际存储的消息不匹配。
+        payload["client_history"] = serde_json::json!({
+            "controls_fingerprint":"controls", "context_fingerprint":"external", "context_messages":0
+        });
+        payload
+    };
+    let mut root = payload("root");
+    root["trusted_media_turn_ids"] = serde_json::json!(["media-root"]);
+    root["compaction_record_ids"] = serde_json::json!(["record-root"]);
+    commit_observation_node(backend.as_ref(), &owner, root_id.as_str(), None, root).await;
+    let parent = warm.materialize_generation(&owner, &root_id).await.unwrap();
+    for name in [
+        "append",
+        "replace-client",
+        "replace-effective",
+        "warmup",
+        "equal",
+        "expired",
+    ] {
+        let id = TurnNodeId::new(name);
+        let mut child = payload(name);
+        child["compaction_record_ids"] = serde_json::json!(["record-child", "record-root"]);
+        match name {
+            "replace-client" | "replace-effective" => {
+                let field = if name == "replace-client" {
+                    "client_history_mutation"
+                } else {
+                    "effective_history_mutation"
+                };
+                child[field] =
+                    serde_json::json!({"type":"replace", "items":[user_message("new view")]});
+            }
+            "warmup" => {
+                child["effective_state"]["target_namespace"] = RESPONSES_WARMUP_NAMESPACE.into()
+            }
+            "equal" => {
+                child["client_delta"]["messages"] = serde_json::json!([]);
+                child["client_output"] = serde_json::json!([]);
+            }
+            "expired" => {
+                let mut expired: MaterializedGeneration =
+                    serde_json::from_value(serde_json::to_value(&*parent).unwrap()).unwrap();
+                expired.root_id = "stale".into();
+                expired.expires_at = std::time::Instant::now();
+                let key = generation_cache_key(&owner.continuation_key(), &root_id, None);
+                let bytes = stravia_runtime_contract::json::serialized_len(&expired).unwrap();
+                cache
+                    .put(
+                        "generation.materialized",
+                        &key,
+                        Arc::new(expired),
+                        bytes,
+                        Duration::from_secs(60),
+                    )
+                    .await;
+            }
+            _ => {}
+        }
+        commit_observation_node(
+            backend.as_ref(),
+            &owner,
+            name,
+            Some(root_id.as_str()),
+            child,
+        )
+        .await;
+        let actual = warm.materialize_generation(&owner, &id).await.unwrap();
+        let expected = cold.materialize_generation(&owner, &id).await.unwrap();
+        let snapshot = |value: &MaterializedGeneration| {
+            let mut json = serde_json::to_value(value).unwrap();
+            json.as_object_mut().unwrap().remove("expires_at");
+            json
+        };
+        assert_eq!(snapshot(&actual), snapshot(&expected), "{name}");
+        if name == "append" {
+            assert!(actual.client_items[0].shares_allocation(&parent.client_items[0]));
+            assert!(actual.effective_items[0].shares_allocation(&parent.effective_items[0]));
+            assert!(
+                warm.materialize_generation(&principal("other"), &id)
+                    .await
+                    .is_err()
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -5710,12 +5843,13 @@ async fn pruned_sql_materialization_matches_full_replay_and_skips_obsolete_repla
 
     let head = TurnNodeId::new(&ids[4]);
     // 直接核验链级过滤确实跳过了最后一次 Replace (turn 4) 之前祖先的 effective_history_mutation 槽位。
-    let pruned_raw = sql_store
+    let (pruned_raw, _) = sql_store
         .materialize_with_expiry_chain_filtered(
             &owner,
             TurnNodeKind::Response,
             &head,
             generation_replay_slot_plan,
+            |_| None::<()>,
         )
         .await
         .expect("pruned raw chain");

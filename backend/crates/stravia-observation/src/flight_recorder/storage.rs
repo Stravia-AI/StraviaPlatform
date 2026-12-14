@@ -13,7 +13,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -30,9 +30,10 @@ use super::fastcdc::{
     chunk_boundaries, compress_chunk, decompress_chunk, is_high_entropy_base64,
 };
 use super::frame::{
-    CasChunkRef, ContentRefBody, ContentRefMeta, PendingStreamBlock, RawTraceEvent, StoredFrame,
-    StoredHeaders, StoredPayload, StreamCoalescer, decode_binary_frame, encode_binary_frame,
-    restore_content_refs, restore_content_refs_and_cas, substitute_json_refs_and_media,
+    CasChunkRef, ContentLookup, ContentRefBody, ContentRefMeta, PendingStreamBlock, RawTraceEvent,
+    StoredFrame, StoredHeaders, StoredPayload, StreamCoalescer, decode_binary_frame,
+    encode_binary_frame, restore_content_refs, restore_content_refs_and_cas,
+    substitute_with_lookup,
 };
 use super::redaction::RedactionMode;
 use super::ring_tracing::{RingLogEntry, snapshot_for_error};
@@ -362,6 +363,7 @@ enum WorkerMsg {
     Record {
         trace_id: Arc<str>,
         state: Arc<FlightTraceState>,
+        max_json_bytes: Arc<AtomicUsize>,
         event: Box<RawTraceEvent>,
         recorded_at: i64,
     },
@@ -650,6 +652,8 @@ struct EngineInner {
 pub struct FlightTraceHandle {
     trace_id: Arc<str>,
     state: Arc<FlightTraceState>,
+    // 与 known_content_digests 共用读写锁；事件入队后仍可能登记新的正文。
+    max_json_bytes: Arc<AtomicUsize>,
     engine: FlightRecorderEngine,
 }
 
@@ -804,6 +808,7 @@ impl FlightRecorderEngine {
         let handle = FlightTraceHandle {
             trace_id: Arc::from(trace_id.clone()),
             state: Arc::clone(&state),
+            max_json_bytes: Arc::new(AtomicUsize::new(0)),
             engine: self.clone(),
         };
         if !self.inner.available {
@@ -1288,8 +1293,20 @@ impl FlightTraceHandle {
     }
 
     /// 向当前 Trace 登记已写入/已知的数据库 `Content Store` 正文摘要集合（零 DB 查询）。
+    /// 未携带格式和长度的摘要必须尝试匹配任意大小的 JSON 子树。
     pub fn register_known_content_digests(&self, digests: impl IntoIterator<Item = ContentDigest>) {
+        self.register_content_digests(digests, usize::MAX);
+    }
+
+    /// `max_json_bytes` 为本批紧凑 JSON 正文的最大字节数，纯文本批次传 0。
+    pub(crate) fn register_content_digests(
+        &self,
+        digests: impl IntoIterator<Item = ContentDigest>,
+        max_json_bytes: usize,
+    ) {
         let mut guard = self.state.known_content_digests.write();
+        self.max_json_bytes
+            .fetch_max(max_json_bytes, Ordering::Relaxed);
         guard.extend(digests);
     }
 
@@ -1377,6 +1394,7 @@ impl FlightTraceHandle {
             .try_send(WorkerMsg::Record {
                 trace_id: Arc::clone(&self.trace_id),
                 state: Arc::clone(&self.state),
+                max_json_bytes: Arc::clone(&self.max_json_bytes),
                 event: Box::new(event),
                 recorded_at,
             })
@@ -1612,15 +1630,20 @@ impl RecorderWorker {
                 WorkerMsg::Record {
                     trace_id,
                     state,
+                    max_json_bytes,
                     event,
                     recorded_at,
                 } => {
                     if state.stopped.load(Ordering::Acquire) {
                         continue;
                     }
-                    if let Err(error) =
-                        self.handle_record(trace_id.as_ref(), &state, *event, recorded_at)
-                    {
+                    if let Err(error) = self.handle_record(
+                        trace_id.as_ref(),
+                        &state,
+                        &max_json_bytes,
+                        *event,
+                        recorded_at,
+                    ) {
                         tracing::debug!(%error, "flight recorder write failed");
                         state.stopped.store(true, Ordering::Release);
                         state.reasons.insert(REASON_STORAGE_ERROR.to_owned());
@@ -1761,6 +1784,7 @@ impl RecorderWorker {
         &mut self,
         trace_id: &str,
         state: &Arc<FlightTraceState>,
+        max_json_bytes: &AtomicUsize,
         event: RawTraceEvent,
         recorded_at: i64,
     ) -> io::Result<()> {
@@ -1775,16 +1799,7 @@ impl RecorderWorker {
         for block in pending {
             self.write_coalesced_block(block)?;
         }
-        let principal = state.principal.clone();
-        let known_digests = state.known_content_digests.read().clone();
-        let known_artifacts = state.known_artifacts.read().clone();
-        let frame = self.encode_event_to_frame(
-            &principal,
-            &known_digests,
-            &known_artifacts,
-            event,
-            recorded_at,
-        )?;
+        let frame = self.encode_event_to_frame(state, max_json_bytes, event, recorded_at)?;
         self.write_frame_to_rolling(trace_id, state, &frame, recorded_at)
     }
 
@@ -1798,8 +1813,11 @@ impl RecorderWorker {
         let timestamp_ms = block.last_byte_at;
         let payload = self.encode_bytes_to_stored_payload(
             &principal,
-            &HashSet::new(),
-            &HashMap::new(),
+            ContentLookup {
+                digests: &HashSet::new(),
+                artifacts: &HashMap::new(),
+                max_json_bytes: 0,
+            },
             &block.buffer,
             "utf8",
             false,
@@ -1831,9 +1849,8 @@ impl RecorderWorker {
 
     fn encode_event_to_frame(
         &mut self,
-        principal: &str,
-        known_digests: &HashSet<ContentDigest>,
-        known_artifacts: &HashMap<[u8; 32], String>,
+        state: &FlightTraceState,
+        max_json_bytes: &AtomicUsize,
         event: RawTraceEvent,
         timestamp_ms: i64,
     ) -> io::Result<StoredFrame> {
@@ -1856,6 +1873,15 @@ impl RecorderWorker {
                 payload,
                 redactions,
             } => {
+                let principal = &state.principal;
+                let known_digests = state.known_content_digests.read().clone();
+                let known_artifacts = state.known_artifacts.read().clone();
+                // 上限只增不减，先获取摘要快照，再读取的上限必然覆盖该快照。
+                let lookup = ContentLookup {
+                    digests: &known_digests,
+                    artifacts: &known_artifacts,
+                    max_json_bytes: max_json_bytes.load(Ordering::Relaxed),
+                };
                 let stored_payload = match payload {
                     WirePayload::Json(value) => {
                         let raw = serde_json::to_vec(&value)
@@ -1866,8 +1892,7 @@ impl RecorderWorker {
                         } else {
                             self.encode_bytes_to_stored_payload(
                                 principal,
-                                known_digests,
-                                known_artifacts,
+                                lookup,
                                 &raw,
                                 "json_bytes",
                                 false,
@@ -1880,8 +1905,7 @@ impl RecorderWorker {
                         let encoding = if is_utf8 { "utf8" } else { "base64" };
                         self.encode_bytes_to_stored_payload(
                             principal,
-                            known_digests,
-                            known_artifacts,
+                            lookup,
                             &bytes,
                             encoding,
                             !is_utf8,
@@ -1890,8 +1914,7 @@ impl RecorderWorker {
                     }
                     WirePayload::Base64(bytes) => self.encode_bytes_to_stored_payload(
                         principal,
-                        &HashSet::new(),
-                        &HashMap::new(),
+                        lookup,
                         &bytes,
                         "base64",
                         true,
@@ -2020,12 +2043,10 @@ impl RecorderWorker {
         Ok(chunks)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn encode_bytes_to_stored_payload(
         &mut self,
         principal: &str,
-        known_digests: &HashSet<ContentDigest>,
-        known_artifacts: &HashMap<[u8; 32], String>,
+        lookup: ContentLookup<'_>,
         raw: &[u8],
         encoding: &str,
         force_skip_compression: bool,
@@ -2035,14 +2056,9 @@ impl RecorderWorker {
         // 内嵌高熵 Base64 媒体字段跳过 Zstd 直存本地 CAS；若替换后的骨架仍 >= 4 KiB，继续走 FastCDC/CAS。
         if !force_skip_compression
             && matches!(encoding, "utf8" | "json_bytes")
-            && let Some(sub) = substitute_json_refs_and_media(
-                raw,
-                known_digests,
-                known_artifacts,
-                &mut |media_slice| {
-                    self.write_single_cas_chunk_rolling(principal, media_slice, true, timestamp_ms)
-                },
-            )?
+            && let Some(sub) = substitute_with_lookup(raw, lookup, &mut |media_slice| {
+                self.write_single_cas_chunk_rolling(principal, media_slice, true, timestamp_ms)
+            })?
             && sub.changed
         {
             let body = if sub.skeleton_bytes.len() < FASTCDC_MIN_INPUT {

@@ -1,5 +1,6 @@
 use std::ops::Range;
 use unicode_normalization::char::{canonical_combining_class, compose, decompose_compatible};
+use unicode_normalization::{IsNormalized, is_nfkc_quick};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Token {
@@ -7,7 +8,6 @@ pub(super) struct Token {
     pub(super) range: Range<usize>,
 }
 
-#[derive(Clone)]
 struct MappedChar {
     ch: char,
     range: Range<usize>,
@@ -15,7 +15,7 @@ struct MappedChar {
 
 // 规范分解、排序及重组时保留来源；一次兼容分解产生的多个字符共享原字符范围。
 fn normalized(input: &str) -> Vec<MappedChar> {
-    let mut decomposed: Vec<MappedChar> = Vec::new();
+    let mut decomposed: Vec<MappedChar> = Vec::with_capacity(input.chars().count());
     let mut pending = 0;
     for (start, ch) in input.char_indices() {
         decompose_compatible(ch, |part| {
@@ -31,7 +31,7 @@ fn normalized(input: &str) -> Vec<MappedChar> {
         });
     }
     decomposed[pending..].sort_by_key(|c| canonical_combining_class(c.ch));
-    let mut result: Vec<MappedChar> = Vec::new();
+    let mut result: Vec<MappedChar> = Vec::with_capacity(decomposed.len());
     let mut starter: Option<usize> = None;
     let mut last_class = 0;
     for item in decomposed {
@@ -52,14 +52,6 @@ fn normalized(input: &str) -> Vec<MappedChar> {
         result.push(item);
     }
     result
-        .into_iter()
-        .flat_map(|item| {
-            item.ch.to_lowercase().map(move |ch| MappedChar {
-                ch,
-                range: item.range.clone(),
-            })
-        })
-        .collect()
 }
 
 fn is_cjk(ch: char) -> bool {
@@ -72,48 +64,86 @@ fn is_cjk(ch: char) -> bool {
 }
 
 pub(super) fn tokenize(input: &str) -> Vec<Token> {
-    let chars = normalized(input);
+    // 只有确定已是 NFKC 时才直接沿用原始偏移；Maybe 也要执行带来源的重组。
+    if is_nfkc_quick(input.chars()) == IsNormalized::Yes {
+        tokenize_chars(input.char_indices().map(|(start, ch)| MappedChar {
+            ch,
+            range: start..start + ch.len_utf8(),
+        }))
+    } else {
+        tokenize_chars(normalized(input).into_iter())
+    }
+}
+
+const MAX_TOKEN_BYTES: usize = 64;
+
+enum Run {
+    Gap,
+    Word(Token),
+    Cjk { last: MappedChar, paired: bool },
+}
+
+impl Run {
+    fn finish(self, tokens: &mut Vec<Token>) {
+        match self {
+            Self::Word(word) if word.text.len() <= MAX_TOKEN_BYTES => tokens.push(word),
+            Self::Cjk {
+                last,
+                paired: false,
+            } => tokens.push(Token {
+                text: last.ch.to_string(),
+                range: last.range,
+            }),
+            _ => {}
+        }
+    }
+}
+
+fn tokenize_chars(chars: impl Iterator<Item = MappedChar>) -> Vec<Token> {
     let mut tokens = Vec::new();
-    let mut i = 0;
-    while i < chars.len() {
-        let cjk = is_cjk(chars[i].ch);
-        if !cjk && !chars[i].ch.is_alphanumeric() {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        i += 1;
-        while i < chars.len()
-            && if cjk {
-                is_cjk(chars[i].ch)
+    let mut run = Run::Gap;
+    for item in chars {
+        for ch in item.ch.to_lowercase() {
+            let range = item.range.clone();
+            if is_cjk(ch) {
+                if let Run::Cjk { last, paired } = &mut run {
+                    let mut text = String::with_capacity(last.ch.len_utf8() + ch.len_utf8());
+                    text.push(last.ch);
+                    text.push(ch);
+                    tokens.push(Token {
+                        text,
+                        range: last.range.start.min(range.start)..last.range.end.max(range.end),
+                    });
+                    *last = MappedChar { ch, range };
+                    *paired = true;
+                } else {
+                    run.finish(&mut tokens);
+                    run = Run::Cjk {
+                        last: MappedChar { ch, range },
+                        paired: false,
+                    };
+                }
+            } else if ch.is_alphanumeric() {
+                if let Run::Word(word) = &mut run {
+                    // 超长词继续消费到边界，但不再增长，也不索引其前缀。
+                    if word.text.len() <= MAX_TOKEN_BYTES {
+                        word.text.push(ch);
+                        word.range.start = word.range.start.min(range.start);
+                        word.range.end = word.range.end.max(range.end);
+                    }
+                } else {
+                    run.finish(&mut tokens);
+                    let mut text = String::new();
+                    text.push(ch);
+                    run = Run::Word(Token { text, range });
+                }
             } else {
-                !is_cjk(chars[i].ch) && chars[i].ch.is_alphanumeric()
-            }
-        {
-            i += 1;
-        }
-        let end = i;
-        let width = if cjk && end - start > 1 {
-            2
-        } else {
-            end - start
-        };
-        for first in start..=end - width {
-            let part = &chars[first..first + width];
-            let text: String = part.iter().map(|c| c.ch).collect();
-            if text.len() <= 64 {
-                let range_start = part.iter().map(|c| c.range.start).min().unwrap();
-                let range_end = part.iter().map(|c| c.range.end).max().unwrap();
-                tokens.push(Token {
-                    text,
-                    range: range_start..range_end,
-                });
-            }
-            if !cjk {
-                break;
+                run.finish(&mut tokens);
+                run = Run::Gap;
             }
         }
     }
+    run.finish(&mut tokens);
     tokens
 }
 
@@ -193,6 +223,23 @@ pub(super) fn parse_query(input: &str) -> Result<ParsedQuery, &'static str> {
         return Err("Search query must contain at most 8 terms.");
     }
     Ok(ParsedQuery { terms })
+}
+
+#[test]
+fn lowercase_expansion_and_oversized_words_preserve_neighbor_offsets() {
+    let input = format!("İX{}中文名{}끝", "é".repeat(32), "é".repeat(32));
+    let tokens = tokenize(&input);
+    assert_eq!(
+        tokens.iter().map(|t| t.text.as_str()).collect::<Vec<_>>(),
+        ["i", "中文", "文名", &"é".repeat(32), "끝"]
+    );
+    assert_eq!(
+        tokens
+            .iter()
+            .map(|t| &input[t.range.clone()])
+            .collect::<Vec<_>>(),
+        ["İ", "中文", "文名", &"é".repeat(32), "끝"]
+    );
 }
 
 #[test]

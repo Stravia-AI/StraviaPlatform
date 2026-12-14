@@ -611,14 +611,6 @@ pub(super) fn generation_replay_slot_plan(
     })
 }
 
-fn take_delta_messages(delta: Option<serde_json::Value>) -> Result<Vec<FrozenItem>, String> {
-    let messages = delta
-        .and_then(|mut value| value.get_mut("messages").map(serde_json::Value::take))
-        .ok_or_else(|| "invalid generation payload".to_string())?;
-    serde_json::from_value::<Vec<FrozenItem>>(messages)
-        .map_err(|_| "invalid generation payload".to_string())
-}
-
 fn take_non_null(
     obj: &mut serde_json::Map<String, serde_json::Value>,
     key: &str,
@@ -631,6 +623,7 @@ fn take_non_null(
 /// 避免反序列化或重建已被覆盖的祖先大载荷。
 pub(super) fn materialize_replay_nodes(
     nodes: Vec<stravia_runtime_contract::turn_chain::TurnNode>,
+    parent: Option<&MaterializedGeneration>,
     expires_at: std::time::Instant,
     retention_days: u32,
 ) -> Result<MaterializedGeneration, String> {
@@ -649,13 +642,21 @@ pub(super) fn materialize_replay_nodes(
         effective_state: GenerationChainState,
     }
 
-    let mut root_id: Option<String> = None;
-    let mut compaction_record_ids = Vec::new();
+    // 命中时 SQL 只交付头节点；两个视图独立 Replace，不能沿用被替换视图的指纹或窗口。
+    debug_assert!(parent.is_none() || nodes.len() == 1);
+    let root_id = parent.map_or_else(|| nodes[0].id.to_string(), |p| p.root_id.clone());
+    let mut compaction_record_ids = parent
+        .map(|p| p.compaction_record_ids.clone())
+        .unwrap_or_default();
     let mut effective_items = Vec::new();
-    let mut processed_input_items = 0;
+    let mut processed_input_items = parent.map_or(0, |p| p.processed_input_items);
     let mut client_items = Vec::new();
     let mut last_client_output_len = 0;
-    let mut media_turn_messages = Vec::new();
+    let mut media_turn_messages = parent
+        .map(|p| p.media_turn_messages.clone())
+        .unwrap_or_default();
+    let mut client_prefix = None;
+    let mut shorter_ancestor_ids = Vec::new();
     let mut node_client_lens: Vec<(String, usize)> = Vec::new();
     let mut last_head: Option<ReplayedHeadMetadata> = None;
 
@@ -664,9 +665,6 @@ pub(super) fn materialize_replay_nodes(
             return Err("unsupported generation payload version".into());
         }
         let id = node.id;
-        if root_id.is_none() {
-            root_id = Some(id.to_string());
-        }
         let serde_json::Value::Object(mut obj) = node.payload else {
             return Err("invalid generation payload".to_string());
         };
@@ -696,14 +694,22 @@ pub(super) fn materialize_replay_nodes(
             None
         };
 
-        let mut delta_messages_cache: Option<Vec<FrozenItem>> = None;
         let need_eff_delta = keep_eff && eff_mutation_raw.is_none();
         let need_client_delta = keep_client && client_mutation_raw.is_none();
+        let mut delta_messages_cache = None;
+        let mut share_input = false;
         if need_eff_delta || need_client_delta {
-            delta_messages_cache = Some(take_delta_messages(take_non_null(
-                &mut obj,
-                "client_delta",
-            ))?);
+            let messages = take_non_null(&mut obj, "client_delta")
+                .and_then(|mut value| value.get_mut("messages").map(serde_json::Value::take))
+                .ok_or_else(|| "invalid generation payload".to_string())?;
+            // 只共享完整 JSON 相同的输入。规范历史相等不足以证明元数据也相同。
+            share_input = eff_mutation_raw.as_ref().and_then(|m| m.get("items")) == Some(&messages);
+            if !share_input {
+                delta_messages_cache = Some(
+                    serde_json::from_value::<Vec<FrozenItem>>(messages)
+                        .map_err(|_| "invalid generation payload".to_string())?,
+                );
+            }
         }
 
         let mut effective_output_cache: Option<FrozenResponse> = None;
@@ -734,7 +740,11 @@ pub(super) fn materialize_replay_nodes(
                 Some(raw) => {
                     let mutation = serde_json::from_value::<EffectiveHistoryMutation<'static>>(raw)
                         .map_err(|_| "invalid generation payload".to_string())?;
-                    owned_mutation(Some(mutation)).expect("some mutation")
+                    let (replace, input) = owned_mutation(Some(mutation)).expect("some mutation");
+                    if share_input {
+                        delta_messages_cache = Some(input.to_vec());
+                    }
+                    (replace, input)
                 }
                 None => {
                     let messages = if need_client_delta {
@@ -745,6 +755,18 @@ pub(super) fn materialize_replay_nodes(
                     (false, messages)
                 }
             };
+            if let Some(parent) = parent.filter(|_| !replace) {
+                effective_items.reserve(
+                    parent.effective_items.len()
+                        + input.len()
+                        + effective_output_cache
+                            .as_ref()
+                            .expect("effective output")
+                            .items()
+                            .len(),
+                );
+                effective_items.extend_from_slice(&parent.effective_items);
+            }
             apply_history_input(&mut effective_items, replace, input);
             if let Some(raw_media) = take_non_null(&mut obj, "trusted_media_turn_ids") {
                 let media_ids = serde_json::from_value::<Vec<String>>(raw_media)
@@ -816,10 +838,30 @@ pub(super) fn materialize_replay_nodes(
                     client_output_fallback(effective)
                 }
             };
+            if let Some(parent) = parent.filter(|_| !replace) {
+                client_items.reserve(parent.client_items.len() + input.len() + output.len());
+                client_items.extend_from_slice(&parent.client_items);
+                // 只沿用本地物化时从实际消息重算的摘要，不信任节点中上游写入的摘要。
+                client_prefix = parent.client_history.as_ref().and_then(|history| {
+                    Some((
+                        parent.client_items.len(),
+                        context_hash_from_hex(&history.context_fingerprint)?,
+                        parent.client_item_units,
+                    ))
+                });
+                // 等长祖先不能排除冲突；未被父节点证明严格更短的仍由压缩匹配器检查。
+                shorter_ancestor_ids.reserve(parent.shorter_ancestor_ids.len() + 1);
+                shorter_ancestor_ids.extend_from_slice(&parent.shorter_ancestor_ids);
+                if !input.is_empty() || !output.is_empty() {
+                    shorter_ancestor_ids.push(node.parent_id.expect("cached parent").to_string());
+                }
+            }
             apply_history_input(&mut client_items, replace, input);
             last_client_output_len = output.len();
             apply_history_input(&mut client_items, false, Cow::Owned(output));
-            node_client_lens.push((id.to_string(), client_items.len()));
+            if index != last_idx {
+                node_client_lens.push((id.to_string(), client_items.len()));
+            }
         }
 
         if index == last_idx {
@@ -861,7 +903,6 @@ pub(super) fn materialize_replay_nodes(
         }
     }
 
-    let root_id = root_id.ok_or_else(|| "generation chain was empty".to_string())?;
     let ReplayedHeadMetadata {
         mut client_history,
         effective_request,
@@ -870,17 +911,16 @@ pub(super) fn materialize_replay_nodes(
         effective_state,
     } = last_head.expect("a nonempty chain has a final node");
     let head_client_len = client_items.len();
-    let ancestor_count = node_client_lens.len().saturating_sub(1);
-    let shorter_ancestor_ids = node_client_lens
-        .into_iter()
-        .take(ancestor_count)
-        .filter_map(|(id, len)| (len < head_client_len).then_some(id))
-        .collect();
+    shorter_ancestor_ids.extend(
+        node_client_lens
+            .into_iter()
+            .filter_map(|(id, len)| (len < head_client_len).then_some(id)),
+    );
     compaction_record_ids.sort();
     compaction_record_ids.dedup();
     let mut client_item_units = 0usize;
     if let Some(history) = client_history.as_mut() {
-        let (context, units) = history_context_hash_with_count(&client_items);
+        let (context, units) = history_context_hash_from_prefix(&client_items, client_prefix);
         client_item_units = units;
         history.context_fingerprint =
             stravia_runtime_contract::protocol::ir::canonical::hash_hex(&context);

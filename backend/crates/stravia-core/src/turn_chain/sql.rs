@@ -373,20 +373,28 @@ impl SqlTurnChainStore {
         .await
     }
 
-    pub(crate) async fn materialize_with_expiry_chain_filtered(
+    /// 先按完整父边校验归属、可见性和根节点，再决定是否只恢复头节点正文。
+    /// 返回的前缀覆盖头节点的直接父节点（含）及其全部祖先，期限仍取自头节点。
+    pub(crate) async fn materialize_with_expiry_chain_filtered<T>(
         &self,
         principal: &Principal,
         kind: TurnNodeKind,
         id: &TurnNodeId,
         plan: content::ChainSlotPlan,
-    ) -> Result<MaterializedTurnChain, TurnUnavailable> {
-        self.materialize_with_expiry_restore_filter(
-            principal,
-            kind,
-            id,
-            Some(content::RestoreFilter::Chain(plan)),
-        )
-        .await
+        cached_parent: impl FnOnce(&TurnNodeId) -> Option<T>,
+    ) -> Result<(MaterializedTurnChain, Option<T>), TurnUnavailable> {
+        let (mut nodes, expires_at) = self.load_stored_chain(principal, kind, id).await?;
+        let parent = nodes
+            .last()
+            .and_then(|node| node.parent_id.as_ref())
+            .and_then(cached_parent);
+        if parent.is_some() {
+            nodes.drain(..nodes.len() - 1);
+        }
+        let chain = self
+            .restore_stored_chain(nodes, expires_at, Some(content::RestoreFilter::Chain(plan)))
+            .await?;
+        Ok((chain, parent))
     }
 
     async fn materialize_with_expiry_restore_filter(
@@ -396,6 +404,16 @@ impl SqlTurnChainStore {
         id: &TurnNodeId,
         filter: Option<content::RestoreFilter>,
     ) -> Result<MaterializedTurnChain, TurnUnavailable> {
+        let (nodes, expires_at) = self.load_stored_chain(principal, kind, id).await?;
+        self.restore_stored_chain(nodes, expires_at, filter).await
+    }
+
+    async fn load_stored_chain(
+        &self,
+        principal: &Principal,
+        kind: TurnNodeKind,
+        id: &TurnNodeId,
+    ) -> Result<(Vec<content::StoredNode>, std::time::Instant), TurnUnavailable> {
         let rows = self.select_ancestors(principal, kind, id, None).await?;
         if rows.first().is_none_or(|row| row.parent_pk.is_some()) {
             return Err(TurnUnavailable::Unavailable);
@@ -410,6 +428,15 @@ impl SqlTurnChainStore {
             .into_iter()
             .map(|row| row.into_stored(kind))
             .collect::<Result<Vec<_>, _>>()?;
+        Ok((nodes, expires_at))
+    }
+
+    async fn restore_stored_chain(
+        &self,
+        nodes: Vec<content::StoredNode>,
+        expires_at: std::time::Instant,
+        filter: Option<content::RestoreFilter>,
+    ) -> Result<MaterializedTurnChain, TurnUnavailable> {
         let nodes = match &self.backend {
             Backend::Sqlite(pool) => {
                 content::restore_sqlite_context_filtered(
@@ -1421,6 +1448,8 @@ impl TurnChainStore for SqlTurnChainStore {
                     .push_bind(i64::from(projection.version))
                     .push(" AND n.prefix_controls_fingerprint=")
                     .push_bind(&projection.controls_fingerprint)
+                    // SQLite 无法从行值 IN 推导非空条件，需显式满足投影部分索引的谓词。
+                    .push(" AND n.prefix_context_fingerprint IS NOT NULL")
                     .push(" AND (n.prefix_context_fingerprint,n.prefix_item_count) IN (")
                     .push($values);
                 for (index, (fingerprint, count)) in

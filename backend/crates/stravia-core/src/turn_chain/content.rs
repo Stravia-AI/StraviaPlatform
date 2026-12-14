@@ -14,6 +14,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use anyhow::{Context, ensure};
+use serde::Deserialize;
 use serde_json::Value;
 use stravia_runtime_contract::protocol::ir::AiItem;
 use stravia_runtime_contract::protocol::ir::content::{
@@ -96,8 +97,6 @@ struct Extraction {
     slots: Vec<Slot>,
     contents: Vec<Content>,
     index: HashMap<ContentDigest, usize>,
-    /// 被移动进 `contents` 后重新分配；重复正文不会保留第二份。
-    scratch: Vec<u8>,
 }
 
 impl Extraction {
@@ -112,12 +111,9 @@ impl Extraction {
         ordinal
     }
 
-    fn intern_text(&mut self, text: &str) -> usize {
+    fn intern_text(&mut self, text: String) -> usize {
         let digest = content_store::content_digest(ContentFormat::Text, text.as_bytes());
-        if let Some(ordinal) = self.index.get(&digest) {
-            return *ordinal;
-        }
-        self.intern(digest, ContentFormat::Text, text.as_bytes().to_vec())
+        self.intern(digest, ContentFormat::Text, text.into_bytes())
     }
 
     /// 把 `target` 序列化为紧凑 JSON 单元并置空；null 是「无内容」，保持内联。
@@ -125,9 +121,7 @@ impl Extraction {
         if target.is_null() {
             return Ok(false);
         }
-        self.scratch.clear();
-        serde_json::to_writer(&mut self.scratch, &*target)?;
-        let raw = std::mem::take(&mut self.scratch);
+        let raw = serde_json::to_vec(&*target)?;
         let digest = content_store::content_digest(ContentFormat::Json, &raw);
         let ordinal = self.intern(digest, ContentFormat::Json, raw);
         self.slots.push(Slot::json(path.to_owned(), ordinal));
@@ -154,9 +148,8 @@ enum Pending {
 /// 规则逐个外置。类型化解析失败时整条保持不透明 JSON 单元，原字节原样保留。
 fn externalize_item(target: &mut Value, path: &str, state: &mut Extraction) -> anyhow::Result<()> {
     let mut pending = Vec::new();
-    state.scratch.clear();
-    serde_json::to_writer(&mut state.scratch, &*target)?;
-    if let Ok(item) = serde_json::from_slice::<AiItem>(&state.scratch) {
+    // 只借用已有 JSON 做类型判定；序列化发生在移出正文之后，避免信封保留原正文容量。
+    if let Ok(item) = AiItem::deserialize(&*target) {
         for unit in item_content_units(&item) {
             let Some(body) = target.pointer_mut(&unit.pointer) else {
                 continue;
@@ -166,10 +159,15 @@ fn externalize_item(target: &mut Value, path: &str, state: &mut Extraction) -> a
             }
             let pointer = format!("{path}{}", unit.pointer);
             match unit.body {
-                ContentUnitBody::Text(text) => {
+                ContentUnitBody::Text(_) => {
+                    let Value::String(text) = body else {
+                        continue;
+                    };
+                    let text = std::mem::take(text);
+                    *body = Value::Null;
                     // 跨协议投影文本拆成字面量加共享正文；拼接校验失败则整串存储。
                     pending.push(
-                        match crate::history_marker::syntax::split_projected_text(text) {
+                        match crate::history_marker::syntax::split_projected_text(&text) {
                             Some((prefix, text, suffix)) => Pending::Text {
                                 pointer,
                                 prefix: Some(prefix),
@@ -179,7 +177,7 @@ fn externalize_item(target: &mut Value, path: &str, state: &mut Extraction) -> a
                             None => Pending::Text {
                                 pointer,
                                 prefix: None,
-                                text: text.to_owned(),
+                                text,
                                 suffix: String::new(),
                             },
                         },
@@ -188,16 +186,13 @@ fn externalize_item(target: &mut Value, path: &str, state: &mut Extraction) -> a
                 ContentUnitBody::Json(_) => {
                     pending.push(Pending::Json {
                         pointer,
-                        raw: serde_json::to_vec(&*body)?,
+                        raw: serde_json::to_vec(&body.take())?,
                     });
                 }
             }
-            *body = Value::Null;
         }
     }
-    state.scratch.clear();
-    serde_json::to_writer(&mut state.scratch, &*target)?;
-    let raw = std::mem::take(&mut state.scratch);
+    let raw = serde_json::to_vec(&*target)?;
     let envelope = state.intern(
         content_store::content_digest(ContentFormat::Json, &raw),
         ContentFormat::Json,
@@ -212,7 +207,7 @@ fn externalize_item(target: &mut Value, path: &str, state: &mut Extraction) -> a
                 text,
                 suffix,
             } => {
-                let ordinal = state.intern_text(&text);
+                let ordinal = state.intern_text(text);
                 state
                     .slots
                     .push(Slot::concat(pointer, ordinal, prefix, suffix));
@@ -223,7 +218,7 @@ fn externalize_item(target: &mut Value, path: &str, state: &mut Extraction) -> a
                 text,
                 ..
             } => {
-                let ordinal = state.intern_text(&text);
+                let ordinal = state.intern_text(text);
                 state.slots.push(Slot::text(pointer, ordinal));
             }
             Pending::Json { pointer, raw } => {
@@ -544,6 +539,15 @@ impl RestoredContent {
     }
 }
 
+fn into_body_value(body: content_store::Body) -> anyhow::Result<Value> {
+    match body.format {
+        ContentFormat::Text => Ok(Value::String(
+            String::from_utf8(body.bytes).context("invalid stored text content")?,
+        )),
+        ContentFormat::Json => body.json(),
+    }
+}
+
 /// 把读取到的正文并入缓存。文本正文在缓存中表示为 `Value::String`，
 /// 值本身仍是原始 UTF-8，不做 JSON 转义。
 fn load_bodies(
@@ -552,7 +556,8 @@ fn load_bodies(
     context: &mut Option<&mut TurnReadContext>,
 ) -> anyhow::Result<()> {
     for body in bodies {
-        let value = body.value()?;
+        let id = body.id;
+        let value = into_body_value(body)?;
         let admit = context
             .as_deref()
             .is_some_and(|context| context.admission_open());
@@ -564,12 +569,12 @@ fn load_bodies(
             context
                 .as_deref_mut()
                 .expect("open content admission")
-                .stage_content(body.id, value.clone(), bytes);
+                .stage_content(id, value.clone(), bytes);
             RestoredContent::Shared(value)
         } else {
             RestoredContent::Owned(value)
         };
-        loaded.insert(body.id, restored);
+        loaded.insert(id, restored);
     }
     Ok(())
 }
@@ -774,13 +779,9 @@ fn plan_upgrade_node(
 
 fn decode_upgrade_body(row: content_store::EncodedBody) -> anyhow::Result<(i64, RestoredContent)> {
     let body = content_store::decode_body(row)?;
-    let value = match body.format {
-        ContentFormat::Text => {
-            Value::String(String::from_utf8(body.bytes).context("invalid stored text content")?)
-        }
-        ContentFormat::Json => body.json()?,
-    };
-    Ok((body.id, RestoredContent::Shared(std::sync::Arc::new(value))))
+    let id = body.id;
+    let value = into_body_value(body)?;
+    Ok((id, RestoredContent::Shared(std::sync::Arc::new(value))))
 }
 
 fn apply_upgrade_node(

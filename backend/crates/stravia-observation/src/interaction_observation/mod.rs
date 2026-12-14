@@ -1308,6 +1308,7 @@ impl RunObserver {
         };
         let min_bytes = crate::flight_recorder::frame::CONTENT_REF_MIN_BYTES;
         let mut digests = Vec::new();
+        let mut max_json_bytes = 0;
         let mut artifacts = Vec::new();
         for item in items {
             match &item.content {
@@ -1339,6 +1340,7 @@ impl RunObserver {
                                 } else if let Ok(compact) = serde_json::to_vec(content)
                                     && compact.len() >= min_bytes
                                 {
+                                    max_json_bytes = max_json_bytes.max(compact.len());
                                     digests.push(crate::content_store::content_digest(
                                         ContentFormat::Json,
                                         &compact,
@@ -1349,6 +1351,7 @@ impl RunObserver {
                                 if let Ok(compact) = serde_json::to_vec(input)
                                     && compact.len() >= min_bytes
                                 {
+                                    max_json_bytes = max_json_bytes.max(compact.len());
                                     digests.push(crate::content_store::content_digest(
                                         ContentFormat::Json,
                                         &compact,
@@ -1385,7 +1388,7 @@ impl RunObserver {
             }
         }
         if !digests.is_empty() {
-            trace.register_known_content_digests(digests);
+            trace.register_content_digests(digests, max_json_bytes);
         }
         if !artifacts.is_empty() {
             trace.register_known_artifacts(artifacts);
@@ -1463,18 +1466,20 @@ impl RunObserver {
         let Some(units) = self.inner.pending_user_input.lock().take() else {
             return;
         };
-        let digests: Vec<[u8; 32]> = units
-            .iter()
-            .filter(|unit| unit.len() >= crate::flight_recorder::frame::CONTENT_REF_MIN_BYTES)
-            .map(|unit| {
-                crate::content_store::content_digest(
-                    stravia_runtime_contract::protocol::ir::content::ContentFormat::Text,
-                    unit.as_bytes(),
-                )
-            })
-            .collect();
-        if !digests.is_empty() {
-            self.register_known_content_digests(digests);
+        if let Some(trace) = &self.inner.trace {
+            let digests: Vec<_> = units
+                .iter()
+                .filter(|unit| unit.len() >= crate::flight_recorder::frame::CONTENT_REF_MIN_BYTES)
+                .map(|unit| {
+                    crate::content_store::content_digest(
+                        stravia_runtime_contract::protocol::ir::content::ContentFormat::Text,
+                        unit.as_bytes(),
+                    )
+                })
+                .collect();
+            if !digests.is_empty() {
+                trace.register_content_digests(digests, 0);
+            }
         }
         self.inner.queued_text.lock().take();
         if self
@@ -5069,6 +5074,75 @@ mod snapshot_tests {
             "unexpected wire record before frontier: {before_frontier:?}"
         );
         drop(observer);
+        observation.shutdown().await;
+        pool.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn trace_keeps_nested_tool_json_after_publishing_text() -> anyhow::Result<()> {
+        use stravia_runtime_contract::protocol::ir::{AiItem, content::ContentFormat};
+
+        let directory = tempfile::tempdir()?;
+        let pool = crate::test_db::migrated_sqlite_pool().await?;
+        let observation = test_observation(&pool, directory.path(), false).await;
+        let text = "用户输入".repeat(128);
+        let tool = serde_json::json!({"output": "结果\n\"".repeat(128)});
+        let items: Vec<AiItem> = serde_json::from_value(serde_json::json!([
+            {"role":"tool", "content":[{"type":"tool_result", "tool_use_id":"t", "content":tool}]},
+            {"role":"user", "content":text}
+        ]))?;
+        let run = test_run(&observation, "nested-tool-json", facts(items.clone()));
+        run.capture_user_input(&items);
+        run.publish_user_input();
+        let trace = run.inner.trace.as_ref().expect("always-on trace");
+        let body = serde_json::json!({"history": ["x".repeat(8192), tool, text]});
+        record_trace(
+            trace,
+            Some(run.run_id()),
+            None,
+            RunEvent::Wire {
+                direction: "platform_to_upstream".into(),
+                transport: "http".into(),
+                protocol: "responses".into(),
+                message_type: "body".into(),
+                model_turn_id: None,
+                attempt_id: None,
+                status_code: None,
+                url: None,
+                headers: WireHeaders::Empty,
+                payload: body.clone().into(),
+            },
+        );
+        let snapshot = trace.snapshot(i64::MAX).await?;
+        let mut restored = Vec::new();
+        let mut formats = Vec::new();
+        let json = serde_json::to_vec(&tool)?;
+        crate::flight_recorder::materialize_snapshot_records(
+            &snapshot,
+            |digest, format| {
+                let bytes = match format {
+                    ContentFormat::Json => json.as_slice(),
+                    ContentFormat::Text => text.as_bytes(),
+                };
+                assert_eq!(
+                    digest,
+                    hex(&crate::content_store::content_digest(format, bytes))
+                );
+                formats.push(format);
+                Ok(Some(bytes.to_vec()))
+            },
+            |record| {
+                if record["layer"] == "wire" {
+                    restored.push(record);
+                }
+                Ok(())
+            },
+        )?;
+        assert_eq!(formats, [ContentFormat::Json, ContentFormat::Text]);
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0]["payload"], body);
+        drop(run);
         observation.shutdown().await;
         pool.close().await;
         Ok(())

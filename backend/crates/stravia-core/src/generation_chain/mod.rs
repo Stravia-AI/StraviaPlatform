@@ -200,9 +200,23 @@ pub(super) fn owned_items(items: &[FrozenItem]) -> Vec<AiItem> {
 /// Context digest over owned or shared items. Folding the canonical per-item
 /// units keeps the exact persisted fingerprint contract.
 pub(super) fn history_context_hash_with_count<I: HistoryItem>(items: &[I]) -> ([u8; 32], usize) {
-    let mut digest = stravia_runtime_contract::protocol::ir::canonical::history_context_hash(&[]);
-    let mut count = 0;
-    for item in items {
+    history_context_hash_from_prefix(items, None)
+}
+
+fn history_context_hash_from_prefix<I: HistoryItem>(
+    items: &[I],
+    prefix: Option<(usize, [u8; 32], usize)>,
+) -> ([u8; 32], usize) {
+    let (start, mut digest, mut count) = prefix
+        .filter(|(len, _, _)| *len <= items.len())
+        .unwrap_or_else(|| {
+            (
+                0,
+                stravia_runtime_contract::protocol::ir::canonical::history_context_hash(&[]),
+                0,
+            )
+        });
+    for item in &items[start..] {
         let (next, units) =
             stravia_runtime_contract::protocol::ir::canonical::append_history_context_hash_with_count(
                 &digest,
@@ -1721,20 +1735,7 @@ impl ClientHistoryState {
         cached_controls: Option<[u8; 32]>,
         cached_prefix: Option<(usize, [u8; 32], usize)>,
     ) -> (Self, usize) {
-        let (context, units) = match cached_prefix {
-            Some((prefix_len, mut digest, mut count)) if prefix_len <= items.len() => {
-                for item in &items[prefix_len..] {
-                    let (next, added) = stravia_runtime_contract::protocol::ir::canonical::append_history_context_hash_with_count(
-                        &digest,
-                        item.history_item(),
-                    );
-                    digest = next;
-                    count += added;
-                }
-                (digest, count)
-            }
-            _ => history_context_hash_with_count(items),
-        };
+        let (context, units) = history_context_hash_from_prefix(items, cached_prefix);
         let controls_hash = cached_controls.unwrap_or_else(|| {
             stravia_runtime_contract::protocol::ir::canonical::history_request_controls_hash(
                 request,

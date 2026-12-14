@@ -54,8 +54,9 @@ pub fn register_native_sha256(f: NativeSha256Fn) {
     let _ = NATIVE_SHA256.set(f);
 }
 
+/// 按切片顺序计算拼接字节的 SHA-256；未注册宿主加速实现时使用可移植实现。
 #[inline]
-pub(super) fn sha256_slices(chunks: &[&[u8]]) -> [u8; 32] {
+pub(crate) fn sha256_slices(chunks: &[&[u8]]) -> [u8; 32] {
     if let Some(f) = NATIVE_SHA256.get() {
         return f(chunks);
     }

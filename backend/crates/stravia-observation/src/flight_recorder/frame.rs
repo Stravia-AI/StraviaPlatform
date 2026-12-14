@@ -1281,6 +1281,33 @@ pub struct JsonSubstitutionResult {
     pub changed: bool,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct ContentLookup<'a> {
+    pub digests: &'a HashSet<ContentDigest>,
+    pub artifacts: &'a HashMap<[u8; 32], String>,
+    /// 仅文本为 0，格式未知为 usize::MAX；长度只用于排除不可能命中的子树。
+    pub max_json_bytes: usize,
+}
+
+struct JsonCandidate {
+    bytes: Vec<u8>,
+    limit: usize,
+}
+
+impl io::Write for JsonCandidate {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.len() > self.limit - self.bytes.len() {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// 尝试在合法 JSON 中执行三类结构化去重：
 /// 1. 长度 `>= 512B` 且命中 `known_digests`（数据库 Content Store 摘要集合）的文本或 JSON 子树 → `$stravia_content_ref`；
 /// 2. 命中已登记 `known_artifacts`（`sha256 -> stravia-artifact://...`）的大内联字段 → `$stravia_artifact_ref`；
@@ -1298,6 +1325,25 @@ pub fn substitute_json_refs_and_media<F>(
 where
     F: FnMut(&[u8]) -> io::Result<CasChunkRef>,
 {
+    substitute_with_lookup(
+        raw,
+        ContentLookup {
+            digests: known_digests,
+            artifacts: known_artifacts,
+            max_json_bytes: usize::MAX,
+        },
+        store_raw_cas,
+    )
+}
+
+pub(super) fn substitute_with_lookup<F>(
+    raw: &[u8],
+    lookup: ContentLookup<'_>,
+    store_raw_cas: &mut F,
+) -> io::Result<Option<JsonSubstitutionResult>>
+where
+    F: FnMut(&[u8]) -> io::Result<CasChunkRef>,
+{
     if raw.len() < CONTENT_REF_MIN_BYTES {
         return Ok(None);
     }
@@ -1309,8 +1355,11 @@ where
     let mut artifact_hits = 0usize;
     substitute_value_inner(
         &mut value,
-        known_digests,
-        known_artifacts,
+        lookup,
+        &mut JsonCandidate {
+            bytes: Vec::new(),
+            limit: lookup.max_json_bytes,
+        },
         &mut content_refs,
         &mut embedded_cas_chunks,
         &mut artifact_hits,
@@ -1367,8 +1416,8 @@ fn is_embedded_base64_media_string(text: &str) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn substitute_value_inner<F>(
     value: &mut Value,
-    known_digests: &HashSet<ContentDigest>,
-    known_artifacts: &HashMap<[u8; 32], String>,
+    lookup: ContentLookup<'_>,
+    candidate: &mut JsonCandidate,
     refs: &mut Vec<ContentRefMeta>,
     embedded_cas: &mut Vec<CasChunkRef>,
     artifact_hits: &mut usize,
@@ -1381,13 +1430,56 @@ where
     if depth > 48 {
         return Ok(());
     }
+    // 父节点优先；本层超出已登记正文上限时仍递归查找子节点、文本和媒体。
+    if candidate.limit >= CONTENT_REF_MIN_BYTES
+        && !lookup.digests.is_empty()
+        && match value {
+            Value::Object(map) => {
+                !map.contains_key(CONTENT_REF_KEY)
+                    && !map.contains_key(CAS_REF_KEY)
+                    && !map.contains_key(ARTIFACT_REF_KEY)
+            }
+            Value::Array(_) => true,
+            _ => false,
+        }
+    {
+        candidate.bytes.clear();
+        if serde_json::to_writer(&mut *candidate, &*value).is_ok()
+            && candidate.bytes.len() >= CONTENT_REF_MIN_BYTES
+        {
+            let compact = &candidate.bytes;
+            let digest = content_digest(ContentFormat::Json, compact);
+            if lookup.digests.contains(&digest) {
+                let digest_hex = crate::interaction_observation::hex(&digest);
+                let preview: String = String::from_utf8_lossy(compact)
+                    .chars()
+                    .take(CONTENT_REF_PREVIEW_CHARS)
+                    .collect();
+                let raw_len = compact.len();
+                refs.push(ContentRefMeta {
+                    digest_hex: digest_hex.clone(),
+                    format: "json".to_owned(),
+                    raw_len,
+                });
+                *value = serde_json::json!({
+                    CONTENT_REF_KEY: {
+                        "digest": digest_hex,
+                        "format": "json",
+                        "raw_len": raw_len,
+                        "preview": preview,
+                    }
+                });
+                return Ok(());
+            }
+        }
+    }
     match value {
         Value::String(text) => {
             if text.len() >= CONTENT_REF_MIN_BYTES {
                 // 1. 优先命中数据库 Content Store 摘要回指
-                if !known_digests.is_empty() {
+                if !lookup.digests.is_empty() || !lookup.artifacts.is_empty() {
                     let digest = content_digest(ContentFormat::Text, text.as_bytes());
-                    if known_digests.contains(&digest) {
+                    if lookup.digests.contains(&digest) {
                         let digest_hex = crate::interaction_observation::hex(&digest);
                         let preview: String =
                             text.chars().take(CONTENT_REF_PREVIEW_CHARS).collect();
@@ -1407,11 +1499,8 @@ where
                         });
                         return Ok(());
                     }
-                }
-                // 2. 命中已登记 Artifact 摘要复用
-                if !known_artifacts.is_empty() {
-                    let raw_digest = content_digest(ContentFormat::Text, text.as_bytes());
-                    if let Some(artifact_ref) = known_artifacts.get(&raw_digest) {
+                    // 2. Artifact 与正文使用同一文本摘要。
+                    if let Some(artifact_ref) = lookup.artifacts.get(&digest) {
                         *artifact_hits += 1;
                         let raw_len = text.len();
                         *value = serde_json::json!({
@@ -1441,42 +1530,11 @@ where
             }
         }
         Value::Object(map) => {
-            if !known_digests.is_empty()
-                && !map.contains_key(CONTENT_REF_KEY)
-                && !map.contains_key(CAS_REF_KEY)
-                && !map.contains_key(ARTIFACT_REF_KEY)
-                && let Ok(compact) = serde_json::to_vec(&*map)
-                && compact.len() >= CONTENT_REF_MIN_BYTES
-            {
-                let digest = content_digest(ContentFormat::Json, &compact);
-                if known_digests.contains(&digest) {
-                    let digest_hex = crate::interaction_observation::hex(&digest);
-                    let preview: String = String::from_utf8_lossy(&compact)
-                        .chars()
-                        .take(CONTENT_REF_PREVIEW_CHARS)
-                        .collect();
-                    let raw_len = compact.len();
-                    refs.push(ContentRefMeta {
-                        digest_hex: digest_hex.clone(),
-                        format: "json".to_owned(),
-                        raw_len,
-                    });
-                    *value = serde_json::json!({
-                        CONTENT_REF_KEY: {
-                            "digest": digest_hex,
-                            "format": "json",
-                            "raw_len": raw_len,
-                            "preview": preview,
-                        }
-                    });
-                    return Ok(());
-                }
-            }
             for child in map.values_mut() {
                 substitute_value_inner(
                     child,
-                    known_digests,
-                    known_artifacts,
+                    lookup,
+                    candidate,
                     refs,
                     embedded_cas,
                     artifact_hits,
@@ -1486,39 +1544,11 @@ where
             }
         }
         Value::Array(items) => {
-            if !known_digests.is_empty()
-                && let Ok(compact) = serde_json::to_vec(&*items)
-                && compact.len() >= CONTENT_REF_MIN_BYTES
-            {
-                let digest = content_digest(ContentFormat::Json, &compact);
-                if known_digests.contains(&digest) {
-                    let digest_hex = crate::interaction_observation::hex(&digest);
-                    let preview: String = String::from_utf8_lossy(&compact)
-                        .chars()
-                        .take(CONTENT_REF_PREVIEW_CHARS)
-                        .collect();
-                    let raw_len = compact.len();
-                    refs.push(ContentRefMeta {
-                        digest_hex: digest_hex.clone(),
-                        format: "json".to_owned(),
-                        raw_len,
-                    });
-                    *value = serde_json::json!({
-                        CONTENT_REF_KEY: {
-                            "digest": digest_hex,
-                            "format": "json",
-                            "raw_len": raw_len,
-                            "preview": preview,
-                        }
-                    });
-                    return Ok(());
-                }
-            }
             for item in items {
                 substitute_value_inner(
                     item,
-                    known_digests,
-                    known_artifacts,
+                    lookup,
+                    candidate,
                     refs,
                     embedded_cas,
                     artifact_hits,
@@ -1790,6 +1820,35 @@ mod tests {
         })
         .unwrap();
         assert_eq!(restored, body);
+    }
+
+    #[test]
+    fn mixed_refs_prefer_json_parents_and_text_over_artifacts() {
+        let text = "引号\"换行\n".repeat(128);
+        let artifact = "attachment".repeat(60);
+        let nested = serde_json::json!([{"content": text}]);
+        let json = serde_json::to_vec(&nested).unwrap();
+        let json_digest = content_digest(ContentFormat::Json, &json);
+        let text_digest = content_digest(ContentFormat::Text, text.as_bytes());
+        let artifact_digest = content_digest(ContentFormat::Text, artifact.as_bytes());
+        let raw = serde_json::to_vec(&serde_json::json!([nested, text, artifact])).unwrap();
+        let digests = HashSet::from([json_digest, text_digest]);
+        let artifacts = HashMap::from([
+            (text_digest, "stravia-artifact://other".to_owned()),
+            (artifact_digest, "stravia-artifact://file".to_owned()),
+        ]);
+        let sub = substitute_json_refs_and_media(&raw, &digests, &artifacts, &mut |_| {
+            Err(io::Error::other("unexpected media"))
+        })
+        .unwrap()
+        .unwrap();
+        let skeleton: Value = serde_json::from_slice(&sub.skeleton_bytes).unwrap();
+        assert_eq!(skeleton[0][CONTENT_REF_KEY]["format"], "json");
+        assert_eq!(skeleton[1][CONTENT_REF_KEY]["format"], "text");
+        assert_eq!(
+            skeleton[2][ARTIFACT_REF_KEY]["reference"],
+            "stravia-artifact://file"
+        );
     }
 
     #[test]

@@ -1619,7 +1619,21 @@ impl ObservationStore {
         let seq = match self {
             Self::Sqlite(pool, _) => sqlite_write!(pool, |tx| {
                 let seq = next_sqlite(&mut tx).await?;
-                apply_sqlite(&mut tx, interaction_id, run_id, turn, seq, at, None).await?;
+                // 非分离轮次的 background_active 扣减并入下方同 Run 的活动时间更新，减少一次 SQL 往返。
+                let decrement_background = match turn {
+                    RunEvent::ModelTurnFinished {
+                        retention_detached,
+                        model_turn_id,
+                        status,
+                    } => {
+                        finish_model_turn_sqlite(&mut tx, model_turn_id, status, at, seq).await?;
+                        !retention_detached
+                    }
+                    _ => {
+                        apply_sqlite(&mut tx, interaction_id, run_id, turn, seq, at, None).await?;
+                        false
+                    }
+                };
                 if let Some((attempt, attempt_at)) = attempt {
                     apply_sqlite(
                         &mut tx,
@@ -1645,7 +1659,17 @@ impl ObservationStore {
                     },
                 )
                 .await?;
-                sqlx::query("UPDATE inference_run_observations SET last_active_at=MAX(last_active_at,?),last_event_sequence=? WHERE id=?").bind(at).bind(seq).bind(run_id).execute(&mut *tx).await?;
+                let update_run_sql = if decrement_background {
+                    "UPDATE inference_run_observations SET background_active=MAX(background_active-1,0),last_active_at=MAX(last_active_at,?),last_event_sequence=? WHERE id=?"
+                } else {
+                    "UPDATE inference_run_observations SET last_active_at=MAX(last_active_at,?),last_event_sequence=? WHERE id=?"
+                };
+                sqlx::query(update_run_sql)
+                    .bind(at)
+                    .bind(seq)
+                    .bind(run_id)
+                    .execute(&mut *tx)
+                    .await?;
                 recompute_status_sqlite(&mut tx, interaction_id, seq).await?;
                 Ok(seq)
             })?,
@@ -2560,23 +2584,52 @@ impl ObservationStore {
         match self {
             Self::Sqlite(pool, _) => sqlite_write!(pool, |tx| {
                 let seq = next_sqlite(&mut tx).await?;
-                if let Some(completion) = &completion {
-                    apply_client_completion_sqlite(
-                        &mut tx,
-                        run_id,
-                        interaction_id,
-                        completion,
-                        seq,
-                    )
-                    .await?;
-                }
+                let completion_delivered_at = completion.as_ref().map(|c| c.delivered_at);
+                let effective_delivered_at =
+                    completion_delivered_at.or(outcome.delivery_completed_at);
                 // 耗时采用实际结束时刻；终态事件不能排到延迟记录的前序事件之前。
-                let (interrupted, recorded_at): (bool, i64) = sqlx::query_as("UPDATE inference_run_observations SET status=CASE WHEN user_interrupted=1 AND ?1!='failed' THEN 'user_interrupted' WHEN ?1='waiting_client' AND EXISTS(SELECT 1 FROM inference_run_observations c WHERE c.parent_run_id=inference_run_observations.id AND c.interaction_id=inference_run_observations.interaction_id) THEN 'superseded' ELSE ?1 END,terminal_reason=CASE WHEN user_interrupted=1 AND ?1!='failed' THEN 'user_interrupted' ELSE ?2 END,generation_node_id=COALESCE(?3,generation_node_id),finished_at=?4,last_active_at=MAX(last_active_at,?5),last_event_sequence=?6,rejected_before_target=MAX(rejected_before_target,?8) WHERE id=?7 RETURNING user_interrupted,last_active_at").bind(&outcome.status).bind(&outcome.terminal_reason).bind(&outcome.generation_node_id).bind(now).bind(now).bind(seq).bind(run_id).bind(rejected_before_target).fetch_one(&mut *tx).await?;
-                let (committed, parent, status, reason, delivered_at): (bool, Option<String>, String, Option<String>, Option<i64>) = sqlx::query_as("UPDATE inference_run_observations SET delivery_completed_at=COALESCE(delivery_completed_at,?),client_output_committed=MAX(client_output_committed,?),terminal_reason=CASE WHEN status='superseded' THEN 'superseded' ELSE terminal_reason END WHERE id=? RETURNING client_output_committed,generation_parent_id,status,terminal_reason,delivery_completed_at")
-                        .bind(outcome.delivery_completed_at)
-                        .bind(outcome.client_output_committed)
-                        .bind(run_id)
-                        .fetch_one(&mut *tx).await?;
+                // 将客户端交付结算与 Run 收尾合并为单次 UPDATE，避免同事务内重复触发 stats_usage_run_update。
+                let (interrupted, recorded_at, committed, parent, status, reason, delivered_at): (
+                    bool,
+                    i64,
+                    bool,
+                    Option<String>,
+                    String,
+                    Option<String>,
+                    Option<i64>,
+                ) = sqlx::query_as(
+                    "UPDATE inference_run_observations SET \
+                        status=CASE \
+                            WHEN user_interrupted=1 AND ?1!='failed' THEN 'user_interrupted' \
+                            WHEN ?1='waiting_client' AND EXISTS(SELECT 1 FROM inference_run_observations c WHERE c.parent_run_id=inference_run_observations.id AND c.interaction_id=inference_run_observations.interaction_id) THEN 'superseded' \
+                            ELSE ?1 END,\
+                        terminal_reason=CASE \
+                            WHEN user_interrupted=1 AND ?1!='failed' THEN 'user_interrupted' \
+                            WHEN ?1='superseded' OR (?1='waiting_client' AND EXISTS(SELECT 1 FROM inference_run_observations c WHERE c.parent_run_id=inference_run_observations.id AND c.interaction_id=inference_run_observations.interaction_id)) THEN 'superseded' \
+                            ELSE ?2 END,\
+                        generation_node_id=COALESCE(?3,generation_node_id),\
+                        finished_at=?4,\
+                        last_active_at=MAX(last_active_at,CASE WHEN delivery_completed_at IS NULL AND ?9 IS NOT NULL THEN MAX(?5,?9) ELSE ?5 END),\
+                        last_event_sequence=?6,\
+                        rejected_before_target=MAX(rejected_before_target,?8),\
+                        delivery_completed_at=COALESCE(delivery_completed_at,?10),\
+                        client_output_committed=MAX(client_output_committed,?11) \
+                     WHERE id=?7 \
+                     RETURNING user_interrupted,last_active_at,client_output_committed,generation_parent_id,status,terminal_reason,delivery_completed_at",
+                )
+                .bind(&outcome.status)
+                .bind(&outcome.terminal_reason)
+                .bind(&outcome.generation_node_id)
+                .bind(now)
+                .bind(now)
+                .bind(seq)
+                .bind(run_id)
+                .bind(rejected_before_target)
+                .bind(completion_delivered_at)
+                .bind(effective_delivered_at)
+                .bind(outcome.client_output_committed)
+                .fetch_one(&mut *tx)
+                .await?;
                 let mut payload = finish_payload(outcome, interrupted)?;
                 payload["finished_at"] = Value::from(now);
                 payload["status"] = Value::String(status);
@@ -2585,7 +2638,16 @@ impl ObservationStore {
                 payload["client_output_committed"] = Value::Bool(committed);
                 payload["generation_parent_id"] = serde_json::to_value(parent)?;
                 recompute_status_sqlite(&mut tx, interaction_id, seq).await?;
-                if let Some(node) = outcome.generation_node_id.as_deref() {
+                if let Some(tail) = completion.as_ref().and_then(|c| c.tail.as_ref()) {
+                    write_tail_source_sqlite(
+                        &mut tx,
+                        run_id,
+                        interaction_id,
+                        tail,
+                        outcome.generation_node_id.as_deref(),
+                    )
+                    .await?;
+                } else if let Some(node) = outcome.generation_node_id.as_deref() {
                     sqlx::query(
                         "UPDATE observation_tail_sources SET generation_node_id=? WHERE run_id=?",
                     )
@@ -3203,13 +3265,15 @@ pub(super) fn event_operation_id(attrs: Option<&Value>) -> Option<&str> {
 
 /// 只保留 kind 独有属性；`kind` 由列单独保存，读取时再拼回事件视图。
 pub(super) fn encode_attrs(payload: &Value) -> anyhow::Result<Option<Vec<u8>>> {
-    let Value::Object(mut object) = payload.clone() else {
+    let Value::Object(object) = payload else {
         return Ok(None);
     };
-    object.remove("kind");
-    Ok(Some(crate::storage_codec::encode(
-        serde_json::to_vec(&Value::Object(object))?.into(),
-    )?))
+    let mut bytes = Vec::with_capacity(128);
+    serde::Serializer::collect_map(
+        &mut serde_json::Serializer::new(&mut bytes),
+        object.iter().filter(|(key, _)| *key != "kind"),
+    )?;
+    Ok(Some(crate::storage_codec::encode(bytes.into())?))
 }
 
 pub(super) fn attrs_value(payload: &Value) -> Option<&Value> {
@@ -3548,6 +3612,18 @@ fn merge_confirmed_usage<'a>(
     }
 }
 
+async fn finish_model_turn_sqlite(
+    tx: &mut sqlx::SqliteConnection<'_>,
+    model_turn_id: &str,
+    status: &str,
+    now: i64,
+    seq: i64,
+) -> anyhow::Result<()> {
+    sqlx::query("UPDATE model_turn_observations SET status=?,finished_at=?,last_event_sequence=? WHERE id=?")
+        .bind(status).bind(now).bind(seq).bind(model_turn_id).execute(&mut *tx).await?;
+    Ok(())
+}
+
 async fn apply_sqlite(
     tx: &mut sqlx::SqliteConnection<'_>,
     iid: &str,
@@ -3590,7 +3666,7 @@ async fn apply_sqlite(
             model_turn_id,
             status,
         } => {
-            sqlx::query("UPDATE model_turn_observations SET status=?,finished_at=?,last_event_sequence=? WHERE id=?").bind(status).bind(now).bind(seq).bind(model_turn_id).execute(&mut *tx).await?;
+            finish_model_turn_sqlite(tx, model_turn_id, status, now, seq).await?;
             if !retention_detached {
                 sqlx::query("UPDATE inference_run_observations SET background_active=MAX(background_active-1,0) WHERE id=?").bind(rid).execute(&mut *tx).await?;
             }
@@ -4057,6 +4133,13 @@ async fn apply_client_completion_sqlite(
                 WHEN status NOT IN ('running','waiting_client') THEN status
                 WHEN ?1='waiting_client' AND EXISTS(SELECT 1 FROM inference_run_observations c WHERE c.parent_run_id=inference_run_observations.id AND c.interaction_id=inference_run_observations.interaction_id) THEN 'superseded'
                 ELSE ?1 END,
+            terminal_reason=CASE
+                WHEN status='failed' THEN terminal_reason
+                WHEN user_interrupted=1 THEN 'user_interrupted'
+                WHEN status IN ('user_interrupted','superseded') THEN status
+                WHEN status NOT IN ('running','waiting_client') THEN terminal_reason
+                WHEN ?1='waiting_client' AND EXISTS(SELECT 1 FROM inference_run_observations c WHERE c.parent_run_id=inference_run_observations.id AND c.interaction_id=inference_run_observations.interaction_id) THEN 'superseded'
+                ELSE terminal_reason END,
             delivery_completed_at=?2,finished_at=COALESCE(finished_at,MAX(started_at,?2)),
             last_active_at=MAX(last_active_at,?2),last_event_sequence=?3
         WHERE id=?4 AND delivery_completed_at IS NULL
@@ -4069,19 +4152,9 @@ async fn apply_client_completion_sqlite(
     .fetch_optional(&mut *tx)
     .await?;
     if let Some(tail) = &completion.tail {
-        write_tail_source_sqlite(tx, run_id, interaction_id, tail).await?;
+        write_tail_source_sqlite(tx, run_id, interaction_id, tail, None).await?;
     }
-    let Some((status, recorded_at)) = row else {
-        return Ok(None);
-    };
-    if matches!(status.as_str(), "user_interrupted" | "superseded") {
-        sqlx::query("UPDATE inference_run_observations SET terminal_reason=? WHERE id=?")
-            .bind(&status)
-            .bind(run_id)
-            .execute(&mut *tx)
-            .await?;
-    }
-    Ok(Some((status, recorded_at)))
+    Ok(row)
 }
 
 async fn apply_client_completion_postgres(
@@ -4151,12 +4224,14 @@ async fn write_tail_source_sqlite(
     run_id: &str,
     interaction_id: &str,
     tail: &TailSource<'_>,
+    generation_node_id: Option<&str>,
 ) -> anyhow::Result<()> {
-    sqlx::query("INSERT INTO observation_tail_sources (run_id,interaction_id,principal,last_unit_hash,expires_at) VALUES (?,?,?,?,?) ON CONFLICT(run_id) DO UPDATE SET interaction_id=excluded.interaction_id,principal=excluded.principal,last_unit_hash=excluded.last_unit_hash,expires_at=excluded.expires_at")
+    sqlx::query("INSERT INTO observation_tail_sources (run_id,interaction_id,principal,last_unit_hash,generation_node_id,expires_at) VALUES (?,?,?,?,?,?) ON CONFLICT(run_id) DO UPDATE SET interaction_id=excluded.interaction_id,principal=excluded.principal,last_unit_hash=excluded.last_unit_hash,generation_node_id=COALESCE(excluded.generation_node_id,observation_tail_sources.generation_node_id),expires_at=excluded.expires_at")
         .bind(run_id)
         .bind(interaction_id)
         .bind(tail.principal)
         .bind(tail.last_unit_hash)
+        .bind(generation_node_id)
         .bind(tail.expires_at)
         .execute(&mut *tx)
         .await?;
@@ -7781,6 +7856,200 @@ mod tests {
             ["closed", "gap"],
             "interrupted roots stay on their last real activity page"
         );
+        pool.close().await;
+        Ok(())
+    }
+
+    #[test]
+    fn attrs_exclude_only_top_level_kind() -> anyhow::Result<()> {
+        let nested = serde_json::json!({"kind": "tool_input", "args": [{"kind": 1}]});
+        let payload = serde_json::json!({"kind": "platform_tool_started", "input": nested});
+        let attrs = encode_attrs(&payload)?.unwrap();
+        let decoded: Value = serde_json::from_slice(&crate::storage_codec::decode(&attrs)?)?;
+        assert_eq!(decoded, serde_json::json!({"input": nested}));
+        assert!(encode_attrs(&Value::Null)?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sqlite_finish_preserves_first_delivery_tail_and_terminal_stats() -> anyhow::Result<()>
+    {
+        let directory = tempfile::tempdir()?;
+        let pool = crate::test_db::migrated_sqlite_file_pool(directory.path()).await?;
+        let store = ObservationStore::Sqlite(pool.clone(), FlightRecorderEngine::degraded());
+
+        // 交付晚于收尾时，活动时间取交付时间，完成时间仍取实际结束时刻。
+        admit_waiting_scenario_run(&store, "merged-ok", "merged-ok", None).await?;
+        let pending_tools = vec!["tool-1".to_owned()];
+        let delivered_markers = vec!["marker-1".to_owned()];
+        let finished = store
+            .finish_run_with_completion(
+                "merged-ok",
+                "merged-ok",
+                &RunOutcome {
+                    client_output_committed: true,
+                    delivery: None,
+                    delivery_completed_at: Some(12),
+                    status: "completed".into(),
+                    terminal_reason: None,
+                    generation_node_id: Some("gen-ok".into()),
+                    generation_root_id: Some("merged-ok".into()),
+                },
+                10,
+                false,
+                Some(ClientCompletionWrite {
+                    delivered_at: 15,
+                    waiting_client: false,
+                    tail: Some(TailSource {
+                        principal: "alice",
+                        last_unit_hash: "hash-ok",
+                        pending_tool_ids: &pending_tools,
+                        delivered_markers: &delivered_markers,
+                        expires_at: 99_999,
+                    }),
+                }),
+            )
+            .await?;
+        assert_eq!(finished.occurred_at, 15);
+        assert_eq!(finished.payload["status"], "completed");
+        assert_eq!(finished.payload["finished_at"], 10);
+        assert_eq!(finished.payload["delivery_completed_at"], 15);
+        assert_eq!(finished.payload["client_output_committed"], true);
+        let tail_node: Option<String> = sqlx::query_scalar(
+            "SELECT generation_node_id FROM observation_tail_sources WHERE run_id='merged-ok'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(tail_node.as_deref(), Some("gen-ok"));
+        let (req_count, term_count, fail_count): (i64, i64, i64) = sqlx::query_as(
+            "SELECT request_count, terminal_request_count, failed_request_count \
+             FROM stats_usage_checkpoints WHERE source_kind='run' AND source_id='merged-ok' AND scope='global'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!((req_count, term_count, fail_count), (1, 1, 0));
+
+        // 重复交付（先 persist_client_completion 再 finish_run_with_completion 带更大 delivered_at）：
+        // delivery_completed_at 保持首次值，last_active_at 不吸收重复的 completion.delivered_at。
+        admit_waiting_scenario_run(&store, "dup-deliv", "dup-deliv", None).await?;
+        assert!(
+            store
+                .persist_client_completion("dup-deliv", "dup-deliv", 5, false, None)
+                .await?
+                .is_some()
+        );
+        let dup_event = store
+            .finish_run_with_completion(
+                "dup-deliv",
+                "dup-deliv",
+                &RunOutcome {
+                    client_output_committed: true,
+                    delivery: None,
+                    delivery_completed_at: Some(9),
+                    status: "completed".into(),
+                    terminal_reason: None,
+                    generation_node_id: None,
+                    generation_root_id: None,
+                },
+                8,
+                false,
+                Some(ClientCompletionWrite {
+                    delivered_at: 50,
+                    waiting_client: false,
+                    tail: None,
+                }),
+            )
+            .await?;
+        assert_eq!(dup_event.occurred_at, 8);
+        assert_eq!(dup_event.payload["delivery_completed_at"], 5);
+
+        // 已有子 Run 的 waiting_client 必须同时更新状态和原因。
+        admit_waiting_scenario_run(&store, "sup-case", "sup-parent", None).await?;
+        admit_waiting_scenario_run(&store, "sup-case", "sup-child", Some("sup-parent")).await?;
+        let sup_event = store
+            .finish_run_with_completion(
+                "sup-case",
+                "sup-parent",
+                &RunOutcome {
+                    client_output_committed: true,
+                    delivery: None,
+                    delivery_completed_at: Some(12),
+                    status: "waiting_client".into(),
+                    terminal_reason: None,
+                    generation_node_id: Some("gen-sup".into()),
+                    generation_root_id: Some("sup-case".into()),
+                },
+                14,
+                false,
+                Some(ClientCompletionWrite {
+                    delivered_at: 12,
+                    waiting_client: true,
+                    tail: None,
+                }),
+            )
+            .await?;
+        assert_eq!(sup_event.payload["status"], "superseded");
+        assert_eq!(sup_event.payload["terminal_reason"], "superseded");
+
+        // 中断后的独立交付不能覆盖原有的中断原因。
+        admit_waiting_scenario_run(&store, "ui-comp", "ui-comp", None).await?;
+        admit_new_user_after_receipt(&store, "ui-comp", 4).await?;
+        let comp_event = store
+            .persist_client_completion("ui-comp", "ui-comp", 6, false, None)
+            .await?
+            .expect("first completion records state");
+        assert_eq!(comp_event.payload["status"], "user_interrupted");
+        let ui_reason: Option<String> = sqlx::query_scalar(
+            "SELECT terminal_reason FROM inference_run_observations WHERE id='ui-comp'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(ui_reason.as_deref(), Some("user_interrupted"));
+
+        // 轮次结束既扣减后台任务，也推进活动时间。
+        admit_waiting_scenario_run(&store, "turn-merge", "turn-merge", None).await?;
+        store
+            .persist_run_event(
+                "turn-merge",
+                "turn-merge",
+                &RunEvent::ModelTurnStarted {
+                    retention_detached: false,
+                    model_turn_id: "turn-merge-1".into(),
+                    route_id: "route".into(),
+                    route_purpose: None,
+                    model_display_name: None,
+                    estimated_input_tokens: None,
+                },
+                5,
+            )
+            .await?;
+        let bg_before: i64 = sqlx::query_scalar(
+            "SELECT background_active FROM inference_run_observations WHERE id='turn-merge'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(bg_before, 1);
+        store
+            .persist_turn_finish(
+                "turn-merge",
+                "turn-merge",
+                &RunEvent::ModelTurnFinished {
+                    retention_detached: false,
+                    model_turn_id: "turn-merge-1".into(),
+                    status: "completed".into(),
+                },
+                20,
+                None,
+                None,
+            )
+            .await?;
+        let (bg_after, last_active): (i64, i64) = sqlx::query_as(
+            "SELECT background_active, last_active_at FROM inference_run_observations WHERE id='turn-merge'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!((bg_after, last_active), (0, 20));
+
         pool.close().await;
         Ok(())
     }
