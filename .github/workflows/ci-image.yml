@@ -6,6 +6,7 @@ on:
     paths:
       - ".github/docker/ci.Dockerfile"
       - ".github/workflows/ci-image.yml"
+      - ".github/scripts/sync_gcp_oci_cache.sh"
   workflow_dispatch:
     inputs:
       sync_gcp_only:
@@ -166,7 +167,7 @@ jobs:
     needs: [build-ci-image]
     if: ${{ !cancelled() && github.server_url != 'https://github.com' && (github.event_name != 'workflow_dispatch' || inputs.sync_gcp_cache == true || inputs.sync_gcp_only == true) && (needs.build-ci-image.result == 'success' || needs.build-ci-image.result == 'skipped') }}
     runs-on: gcp-s
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - name: Checkout sync script
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
