@@ -1703,6 +1703,7 @@ mod profile_admission_tests {
                 canonical_format_version: CANONICAL_FORMAT_VERSION,
                 kind: VendorKind::Fallback,
                 supports_tool_feedback: false,
+                forwards_responses_image_generation: None,
                 egress_shapes: Vec::new(),
                 providers: vec![
                     profile("alpha", Capability::Infer),

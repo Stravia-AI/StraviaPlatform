@@ -326,6 +326,7 @@ pub(crate) struct GenerationChainWrite {
 #[derive(Clone)]
 struct ProviderHistoryContext {
     hash: [u8; 32],
+    controls: [u8; 32],
     items: usize,
     reasoning: stravia_runtime_contract::protocol::ir::ReasoningConfig,
 }
@@ -1907,8 +1908,19 @@ impl EffectiveRequestConfig {
             frequency_penalty => FrequencyPenalty);
         inherit_option(&mut request.generation.seed, &self.generation.seed);
         inherit_option(&mut request.generation.stop, &self.generation.stop);
-        inherit_option(&mut request.tools, &self.tools);
-        inherit_option(&mut request.tool_choice, &self.tool_choice);
+        // 协议的 tools 是一份声明，解码后才分为普通工具和原生工具。替换其中
+        // 任一类时，另一类和父轮强制选择都不能从旧列表复活。
+        if request.tools.is_none()
+            && request.parameters.native_tools.is_empty()
+            && !request.parameters.resets(ParameterReset::NativeTools)
+        {
+            request.tools.clone_from(&self.tools);
+            request
+                .parameters
+                .native_tools
+                .clone_from(&self.parameters.native_tools);
+            inherit_option(&mut request.tool_choice, &self.tool_choice);
+        }
         if !request.parameters.resets(ParameterReset::ParallelToolCalls) {
             inherit_option(&mut request.parallel_tool_calls, &self.parallel_tool_calls);
         }
@@ -1991,9 +2003,6 @@ fn inherit_parameters(
         inherit_option(&mut current.cache.retention, &parent.cache.retention);
     }
     // 留存、预热与续接身份只属于本轮请求，不能作为父请求的生成默认值继承。
-    if !current.resets(ParameterReset::NativeTools) && current.native_tools.is_empty() {
-        current.native_tools.clone_from(&parent.native_tools);
-    }
     // 重置只阻止本轮继承，不能成为后续请求的默认值。
 }
 

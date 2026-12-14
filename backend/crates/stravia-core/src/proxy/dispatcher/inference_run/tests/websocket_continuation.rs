@@ -12,6 +12,7 @@ struct ObservedFrame {
 #[derive(Clone, Debug)]
 struct ObservedHandshake {
     authorization: Option<String>,
+    forwarded_skip: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -90,6 +91,7 @@ async fn responses_websocket(
     let socket = state.next_socket.fetch_add(1, Ordering::SeqCst);
     state.handshakes.lock().push(ObservedHandshake {
         authorization: header_text(&headers, "authorization"),
+        forwarded_skip: headers.contains_key(skip_injection::HEADER),
     });
     upgrade.on_upgrade(move |mut websocket| async move {
         while let Some(Ok(AxumWebSocketMessage::Text(text))) = websocket.recv().await {
@@ -288,6 +290,183 @@ async fn post_responses_in_session(
         )
     });
     (status, body)
+}
+
+#[tokio::test]
+async fn skip_injection_invalid_handshake_refuses_upgrade_before_upstream() {
+    let fixture = responses_websocket_fixture().await;
+    let (url, server) = serve_gateway(&fixture.gateway).await;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .unwrap();
+    for fields in skip_injection::INVALID {
+        let mut request = client
+            .get(&url)
+            .header(header::AUTHORIZATION, fixture.authorization.clone())
+            .header(header::CONNECTION, "Upgrade")
+            .header(header::UPGRADE, "websocket")
+            .header(header::SEC_WEBSOCKET_VERSION, "13")
+            .header(header::SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==");
+        for field in *fields {
+            request = request.header(
+                skip_injection::HEADER,
+                HeaderValue::from_bytes(field.as_bytes()).unwrap(),
+            );
+        }
+        let response = request.send().await.expect("handshake");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{fields:?}");
+        assert!(
+            !response
+                .headers()
+                .contains_key(header::SEC_WEBSOCKET_ACCEPT)
+        );
+        skip_injection::assert_invalid(&response.json().await.unwrap());
+    }
+    assert!(fixture.state.handshakes.lock().is_empty());
+    assert!(fixture.state.frames.lock().is_empty());
+    server.abort();
+}
+
+async fn completed_id(socket: &mut reqwest_websocket::WebSocket) -> String {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let reqwest_websocket::Message::Text(text) = socket.next().await.unwrap().unwrap() {
+                let event: Value = serde_json::from_str(&text).unwrap();
+                match event["type"].as_str() {
+                    Some("response.completed") => {
+                        return event["response"]["id"].as_str().unwrap().to_owned();
+                    }
+                    Some("response.failed" | "response.incomplete" | "error") => panic!("{event}"),
+                    _ => {}
+                }
+            }
+        }
+    })
+    .await
+    .expect("client received response.completed")
+}
+
+#[tokio::test]
+async fn skip_injection_is_connection_local_not_key_or_generation_chain_state() {
+    use futures::SinkExt;
+    use reqwest_websocket::{Message, Upgrade as _};
+
+    let fixture = responses_websocket_fixture().await;
+    let authorization = skip_injection::injection_authorization(&fixture.gateway).await;
+    let (url, server) = serve_gateway(&fixture.gateway).await;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let handshake = || {
+        client
+            .get(&url)
+            .header(header::AUTHORIZATION, authorization.clone())
+    };
+    let mut socket = handshake()
+        .header(skip_injection::HEADER, "*")
+        .upgrade()
+        .send()
+        .await
+        .unwrap()
+        .into_websocket()
+        .await
+        .unwrap();
+    let gate = Arc::new(FrameGate::new("blocked-first"));
+    *fixture.state.gate.lock() = Some(gate.clone());
+    let first = json!({
+        "type": "response.create", "model": MODEL, "store": false,
+        "prompt_cache_key": "skip-chain", "input": [user_input("blocked-first")]
+    });
+    socket.send(Message::Text(first.to_string())).await.unwrap();
+    gate.wait_for_frame().await;
+
+    let sibling = client
+        .post(&url)
+        .header(header::AUTHORIZATION, authorization.clone())
+        .header(skip_injection::HEADER, "history_recall")
+        .json(&json!({"model": MODEL, "store": false, "input": [user_input("sibling")]}))
+        .send()
+        .await
+        .unwrap();
+    gate.release();
+    let status = sibling.status();
+    let body = sibling.text().await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("answer-"), "{body}");
+    *fixture.state.gate.lock() = None;
+    let mut next = json!({
+        "type": "response.create", "model": MODEL, "store": false,
+        "prompt_cache_key": "skip-chain", "input": [user_input("second")],
+        "previous_response_id": completed_id(&mut socket).await
+    });
+    socket.send(Message::Text(next.to_string())).await.unwrap();
+    next["previous_response_id"] = json!(completed_id(&mut socket).await);
+    drop(socket);
+    let mut reconnected = handshake()
+        .upgrade()
+        .send()
+        .await
+        .unwrap()
+        .into_websocket()
+        .await
+        .unwrap();
+    next["input"] = json!([user_input("reconnected")]);
+    reconnected
+        .send(Message::Text(next.to_string()))
+        .await
+        .unwrap();
+    completed_id(&mut reconnected).await;
+    drop(reconnected);
+    server.abort();
+
+    let frames = fixture.state.frames.lock();
+    assert_eq!(frames.len(), 4, "{frames:?}");
+    let reader = |index: usize| {
+        frames[index].frame["tools"]
+            .as_array()?
+            .iter()
+            .find(|tool| tool["name"] == "StraviaRead")
+    };
+    assert!(reader(0).is_none());
+    assert!(
+        !reader(1).expect("sibling retains basic read")["description"]
+            .as_str()
+            .unwrap()
+            .contains("stravia://history/")
+    );
+    assert!(reader(2).is_none());
+    assert!(
+        reader(3).expect("reconnect restores reader")["description"]
+            .as_str()
+            .unwrap()
+            .contains("stravia://history/")
+    );
+    let replay = &frames[3].frame;
+    assert!(replay.get("previous_response_id").is_none(), "{replay}");
+    assert!(
+        replay["input"].to_string().contains("blocked-first"),
+        "{replay}"
+    );
+    assert!(
+        fixture
+            .state
+            .handshakes
+            .lock()
+            .iter()
+            .all(|h| !h.forwarded_skip)
+    );
+}
+
+async fn serve_gateway(gateway: &Gateway) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = crate::proxy::server::create_router(gateway.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (format!("http://{address}/v1/responses"), server)
 }
 
 fn user_input(prompt: &str) -> Value {

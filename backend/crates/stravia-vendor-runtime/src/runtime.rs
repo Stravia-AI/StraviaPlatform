@@ -2440,6 +2440,7 @@ mod profile_admission_tests {
     fn descriptor() -> VendorDescriptor {
         VendorDescriptor {
             supports_tool_feedback: false,
+            forwards_responses_image_generation: None,
             egress_shapes: Vec::new(),
             vendor_id: "base".into(),
             version: "1.0.0".parse().expect("valid test version"),

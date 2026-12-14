@@ -63,6 +63,7 @@ pub(crate) struct ModelAccessGrant {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AuthenticatedPrincipal {
+    pub(crate) injections: EffectiveInjections,
     pub(crate) principal: stravia_runtime_contract::Principal,
     pub(crate) api_key_name: String,
     pub(crate) project_id: String,
@@ -78,12 +79,24 @@ pub(crate) struct AuthenticatedPrincipal {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct EffectiveInjections {
     pub(crate) enabled: bool,
+    history_recall: bool,
+}
+
+impl From<&ApiKeyAccessRecord> for EffectiveInjections {
+    fn from(key: &ApiKeyAccessRecord) -> Self {
+        Self {
+            enabled: key.transparent_injection_enabled,
+            history_recall: key.history_recall_enabled,
+        }
+    }
 }
 
 impl From<EffectiveInjections> for stravia_runtime_contract::hook::TransparentInjectionSnapshot {
     fn from(value: EffectiveInjections) -> Self {
-        Self {
-            enabled: value.enabled,
+        if value.enabled {
+            Self::enabled(value.history_recall)
+        } else {
+            Self::default()
         }
     }
 }
@@ -142,6 +155,7 @@ impl<'a> Security<'a> {
     ) -> Result<AuthenticatedPrincipal, GatewayError> {
         let (_, key, project) = self.authenticated_key(credential).await?;
         Ok(AuthenticatedPrincipal {
+            injections: (&key).into(),
             principal: stravia_runtime_contract::Principal::new(key.id),
             api_key_name: key.name,
             project_id: key.project_id,
@@ -200,11 +214,9 @@ impl<'a> Security<'a> {
         let (auth, key, project) = self.authenticated_key(credential).await?;
         let visible_models = Self::visible_models_for_key(auth, &key, &project).await?;
         Ok(ModelCatalogAccess {
+            injections: (&key).into(),
             project_id: key.project_id,
             visible_models,
-            injections: EffectiveInjections {
-                enabled: key.transparent_injection_enabled,
-            },
         })
     }
 
@@ -290,9 +302,7 @@ impl<'a> Security<'a> {
         let (key, project) = self.principal_key_and_project(principal).await?;
         validate_project_state(&project)?;
         validate_key_state(&key)?;
-        Ok(EffectiveInjections {
-            enabled: key.transparent_injection_enabled,
-        })
+        Ok((&key).into())
     }
 
     async fn principal_key_and_project(

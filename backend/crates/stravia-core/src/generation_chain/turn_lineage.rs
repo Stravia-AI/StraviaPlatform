@@ -1251,9 +1251,10 @@ impl SealedTurnLineage {
                     controls.response_format.clone_from(&full.response_format);
                     controls.parameters.clone_from(&full.parameters);
                     if tools_change {
-                        crate::hook::InferenceRun::remove_named_exposed_tools(
+                        crate::hook::InferenceRun::restore_tool_controls(
                             &mut controls,
-                            &boundary.exposed_tools,
+                            &boundary.writer_source,
+                            |name| boundary.exposed_tools.iter().any(|exposed| exposed == name),
                         );
                     }
                     let mut controls = Arc::new(controls);

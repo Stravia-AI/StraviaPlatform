@@ -489,13 +489,16 @@ async fn marker_reference_delivery_is_fixed_after_background_completion_and_hook
     let mut query_context = session_context();
     query_context.principal = principal.clone();
     let query_cancellation = query_context.cancellation.clone();
+    let mut query_request = AiRequest::new("model", Vec::new());
+    query_request.tools = Some(vec![stravia_runtime_contract::protocol::ir::ToolSpec {
+        name: "StraviaRead".into(),
+        description: None,
+        parameters: stravia_web_access_contract::read_path::model_input_schema(),
+        strict: Some(false),
+        defer_loading: None,
+    }]);
     let query_run = runtime
-        .begin(
-            query_context,
-            &AiRequest::new("model", Vec::new()),
-            ContextCompleteness::Full,
-            0,
-        )
+        .begin(query_context, &query_request, ContextCompleteness::Full, 0)
         .unwrap();
     let query = query_run.detached_platform_execution(
         PlatformToolCall {
@@ -1897,7 +1900,7 @@ async fn dynamic_platform_tool_loader_receives_project_id_and_respects_transpare
     let mut ctx_off = session_context();
     ctx_off.principal = Principal::new("key-off");
     ctx_off.project_id = "proj-alpha".into();
-    ctx_off.transparent_injections = Some(TransparentInjectionSnapshot { enabled: false });
+    ctx_off.transparent_injections = Some(TransparentInjectionSnapshot::default());
     let mut run_off = runtime
         .begin(ctx_off, &request, ContextCompleteness::Full, 0)
         .unwrap();
@@ -1911,7 +1914,7 @@ async fn dynamic_platform_tool_loader_receives_project_id_and_respects_transpare
     let mut ctx_on = session_context();
     ctx_on.principal = Principal::new("key-on");
     ctx_on.project_id = "proj-alpha".into();
-    ctx_on.transparent_injections = Some(TransparentInjectionSnapshot { enabled: true });
+    ctx_on.transparent_injections = Some(TransparentInjectionSnapshot::enabled(false));
     let mut run_on = runtime
         .begin(ctx_on, &request, ContextCompleteness::Full, 0)
         .unwrap();

@@ -1256,6 +1256,10 @@ describe('Stravia desktop smoke', () => {
         'name = "Existing provider"',
         'base_url = "https://existing.invalid/v1"',
         '',
+        '[model_providers.stravia.http_headers]',
+        'X-Stravia-Skip-Injection = "web_search.query"',
+        'X-Workspace = "custom"',
+        '',
         '[profiles.personal]',
         'model = "profile-current-model"',
         '',
@@ -1352,6 +1356,7 @@ describe('Stravia desktop smoke', () => {
       await expect(incrementalPreview).toHaveText(expect.stringContaining('model_provider = "stravia"'))
       await expect(incrementalPreview).not.toHaveText(expect.stringContaining('user-current-model'))
       await expect(incrementalPreview).not.toHaveText(expect.stringContaining('approval_policy'))
+      await expect(incrementalPreview).not.toHaveText(expect.stringContaining('X-Stravia-Skip-Injection'))
 
       // 最大化和 WebDriver 切窗不保证 Windows 前台焦点；只请求现有文档焦点，并在复制前核验真实前提。
       await browser.maximizeWindow()
@@ -1388,7 +1393,14 @@ describe('Stravia desktop smoke', () => {
             return false
           }
           const providers = writtenConfig.model_providers
-          return typeof providers === 'object' && providers !== null && 'stravia' in providers
+          return (
+            typeof providers === 'object' &&
+            providers !== null &&
+            'stravia' in providers &&
+            typeof providers.stravia === 'object' &&
+            providers.stravia !== null &&
+            'model_catalog_url' in providers.stravia
+          )
         },
         { timeout: 10_000, timeoutMsg: 'Codex configuration did not receive the Stravia provider' },
       )
@@ -1402,7 +1414,12 @@ describe('Stravia desktop smoke', () => {
         features: { api_key_model_discovery: true },
         model_providers: {
           existing: { name: 'Existing provider', base_url: 'https://existing.invalid/v1' },
-          stravia: { model_catalog_url: catalogUrl, supports_websockets: true, experimental_bearer_token: apiKeyValue },
+          stravia: {
+            model_catalog_url: catalogUrl,
+            supports_websockets: true,
+            experimental_bearer_token: apiKeyValue,
+            http_headers: { 'X-Stravia-Skip-Injection': 'web_search.query', 'X-Workspace': 'custom' },
+          },
         },
         profiles: { personal: { model: 'profile-current-model' } },
       })
@@ -1424,6 +1441,14 @@ describe('Stravia desktop smoke', () => {
           typeof candidate === 'object' && candidate !== null && 'slug' in candidate && candidate.slug === modelId,
       )
       expect(writtenModel).toBeDefined()
+
+      // A file can change between preview and apply. Never overwrite a broken edit.
+      await expect(writeConfiguration).toBeEnabled()
+      const invalid = '[model_providers.stravia.http_headers'
+      await writeFile(configPath, invalid, 'utf8')
+      await writeConfiguration.click()
+      await expect($('//*[starts-with(text(), "Could not write configuration:")]')).toBeDisplayed()
+      expect(await readFile(configPath, 'utf8')).toBe(invalid)
 
       // 每个客户端都要在独立的全局目录内安装，安装后的扩展和配置与服务端下载一致。
       const host = `http://127.0.0.1:${serverPort}`

@@ -54,6 +54,7 @@ class _Upstream(ThreadingHTTPServer):
         self.chat = []
         self.images = []
         self.searches = []
+        self.skip_injection = []
         self.pending_tools = []
 
 
@@ -74,6 +75,7 @@ class _Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["content-length"])))
         server = self.server
+        server.skip_injection.extend(self.headers.get_all("X-Stravia-Skip-Injection", []))
         if self.path == "/search":
             server.searches.append(body)
             self._send({"answer": "Evidence [sc:item].", "limitations": ["Single source"],
@@ -328,10 +330,10 @@ def _route(env, upstream, name, *, native=True):
     })["id"]
 
 
-def _principal(env, name, *routes, token=None):
+def _principal(env, name, *routes, token=None, transparent=False):
     project = admin(env, "POST", "projects", {"name": name, "allow_all_models": False, "model_ids": routes})
     return admin(env, "POST", "api-keys", {"name": name, "project_id": project["id"], "key": token,
-                                         "transparent_injection_enabled": False})
+                                         "transparent_injection_enabled": transparent})
 
 
 def _scope(env, key, *routes):
@@ -506,7 +508,7 @@ def _tools(body):
 
 def test_stravia_strict_search_and_incremental_responses(client, gateway, tools):
     chat = _route(gateway, client.upstream, "interactive")
-    key = _principal(gateway, "interactive", chat, *tools.values())
+    key = _principal(gateway, "interactive", chat, *tools.values(), transparent=True)
     client.install(gateway, key, webSearch=True)
     with client.session() as rpc:
         assert rpc.models().keys() == {"interactive"}
@@ -526,6 +528,42 @@ def test_stravia_strict_search_and_incremental_responses(client, gateway, tools)
     assert not any(item.get("type") == "function_call" for item in continuation["input"])
     assert "Single source" in json.dumps(client.upstream.chat[-1]["input"])
     assert len(client.upstream.searches) == 1
+    for body in client.upstream.chat:
+        exposed = _tools(body)
+        assert "stravia://search" not in exposed["StraviaRead"]["description"]
+        assert "Studio" in exposed["StraviaGenerate"]["description"]
+    assert not client.upstream.skip_injection
+
+
+def test_omp_only_suppresses_active_extension_tools(client, gateway, tools):
+    remote = client.upstream
+    chat = _route(gateway, remote, "interactive")
+    key = _principal(gateway, "interactive", chat, *tools.values(), transparent=True)
+    for search, restricted in [(True, False), (False, False), (True, True)]:
+        client.install(gateway, key, webSearch=search, imageGeneration=True)
+        if restricted:
+            # --no-tools also unloads the provider; --tools always includes extension tools.
+            (client.agent / "extensions/restrict.js").write_text(
+                "export default pi => { pi.on('session_start', () => pi.setActiveTools(['read'])); };\n"
+            )
+        remote.chat.clear()
+        with client.session() as rpc:
+            rpc.select("interactive")
+            if restricted:
+                rpc.prompt("Respond without search or image generation.")
+            else:
+                result = client.invoke(rpc, "generate_image", model="Studio", prompt="create", reference_images=[])
+                _check_preview(client, result)
+        assert remote.chat and not remote.skip_injection
+        for body in remote.chat:
+            exposed = _tools(body)
+            reader = exposed["StraviaRead"]["description"]
+            if restricted:
+                assert "generate_image" not in exposed and "web_search" not in exposed
+            assert ("stravia://search" in reader) == (not search or restricted)
+            assert "/sources/" in reader
+            assert ("StraviaGenerate" in exposed) == restricted
+    assert [image["prompt"] for image in remote.images] == ["create", "create"]
 
 
 def _check_preview(client, content):

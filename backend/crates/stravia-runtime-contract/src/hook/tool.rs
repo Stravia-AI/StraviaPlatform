@@ -42,24 +42,39 @@ impl fmt::Display for ToolId {
 /// This is deliberately not deserializable from tool arguments.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ReadExposureScope {
-    networking: bool,
-    media: bool,
+    basic: bool,
+    query: bool,
+    fetch: bool,
+    image: bool,
+    audio: bool,
     history: bool,
 }
 
 impl ReadExposureScope {
-    pub const NONE: Self = Self::new(false, false);
-    /// Explicit declarations and MCP; execution still checks live key and project permissions.
-    pub const FULL: Self = Self {
-        networking: true,
-        media: true,
-        history: true,
+    pub const NONE: Self = Self {
+        basic: false,
+        ..Self::new(false, false)
     };
+    /// 原生查询本身不授权基础读取或其余高级分支。
+    pub const QUERY_ONLY: Self = Self {
+        query: true,
+        ..Self::NONE
+    };
+    /// 显式声明和 MCP 的候选范围；实际执行仍需验证 Key 与项目权限。
+    pub const FULL: Self = Self::new(true, true).with_history();
 
     pub const fn new(networking: bool, media: bool) -> Self {
+        Self::branches(networking, networking, media, media)
+    }
+
+    /// 分别授权查询、网页读取、图片与 Office 理解、音频理解。不隐含历史回看。
+    pub const fn branches(query: bool, fetch: bool, image: bool, audio: bool) -> Self {
         Self {
-            networking,
-            media,
+            basic: true,
+            query,
+            fetch,
+            image,
+            audio,
             history: false,
         }
     }
@@ -71,12 +86,29 @@ impl ReadExposureScope {
         }
     }
 
-    pub const fn networking(self) -> bool {
-        self.networking
+    /// 所属文件读取与后台执行查询。
+    pub const fn basic(self) -> bool {
+        self.basic
     }
 
-    pub const fn media(self) -> bool {
-        self.media
+    /// 允许搜索及其研究续接。
+    pub const fn query(self) -> bool {
+        self.query
+    }
+
+    /// 允许直接读取网页。
+    pub const fn fetch(self) -> bool {
+        self.fetch
+    }
+
+    /// 允许图片与 Office 文档理解。
+    pub const fn image(self) -> bool {
+        self.image
+    }
+
+    /// 允许音频理解。
+    pub const fn audio(self) -> bool {
+        self.audio
     }
 
     pub const fn history(self) -> bool {
@@ -85,9 +117,47 @@ impl ReadExposureScope {
 
     pub const fn union(self, other: Self) -> Self {
         Self {
-            networking: self.networking || other.networking,
-            media: self.media || other.media,
+            basic: self.basic || other.basic,
+            query: self.query || other.query,
+            fetch: self.fetch || other.fetch,
+            image: self.image || other.image,
+            audio: self.audio || other.audio,
             history: self.history || other.history,
+        }
+    }
+
+    /// 仅保留两个范围都允许的分支。
+    pub const fn intersection(self, other: Self) -> Self {
+        Self {
+            basic: self.basic && other.basic,
+            query: self.query && other.query,
+            fetch: self.fetch && other.fetch,
+            image: self.image && other.image,
+            audio: self.audio && other.audio,
+            history: self.history && other.history,
+        }
+    }
+}
+
+/// 平台选定的 StraviaGenerate 执行范围，不从模型参数反序列化。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GenerateExposureScope {
+    pub image: bool,
+    pub speech: bool,
+}
+
+impl GenerateExposureScope {
+    /// 显式声明和 MCP 仍须通过平台实时门禁。
+    pub const FULL: Self = Self {
+        image: true,
+        speech: true,
+    };
+
+    /// 两个范围均可用的生成类型。
+    pub const fn intersection(self, other: Self) -> Self {
+        Self {
+            image: self.image && other.image,
+            speech: self.speech && other.speech,
         }
     }
 }
@@ -95,20 +165,33 @@ impl ReadExposureScope {
 /// 请求规划阶段预加载的透明注入偏好快照；不可由工具参数构造。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TransparentInjectionSnapshot {
+    /// 总开关同时决定是否提供基础读取。关闭时两个子范围均为空。
     pub enabled: bool,
+    pub read: ReadExposureScope,
+    pub generate: GenerateExposureScope,
 }
 
 impl TransparentInjectionSnapshot {
-    pub const fn effective_web_search(self) -> bool {
-        self.enabled
+    /// Key 总开关开启时的候选范围，项目能力门禁由各工具校验。
+    pub const fn enabled(history_recall: bool) -> Self {
+        Self {
+            enabled: true,
+            read: if history_recall {
+                ReadExposureScope::FULL
+            } else {
+                ReadExposureScope::new(true, true)
+            },
+            generate: GenerateExposureScope::FULL,
+        }
     }
 
-    pub const fn effective_media_understanding(self) -> bool {
-        self.enabled
-    }
-
-    pub const fn effective_media_generation(self) -> bool {
-        self.enabled
+    /// 用本次请求的允许范围裁剪已选项，不能开启新能力。
+    pub const fn intersection(self, other: Self) -> Self {
+        Self {
+            enabled: self.enabled && other.enabled,
+            read: self.read.intersection(other.read),
+            generate: self.generate.intersection(other.generate),
+        }
     }
 }
 
@@ -120,6 +203,8 @@ pub struct ToolExecutionContext {
     pub interaction_id: Option<tokio::sync::watch::Receiver<Option<String>>>,
     pub principal: Principal,
     pub read_scope: ReadExposureScope,
+    /// 由最终选中的模型轮次提供，后台交接后仍不可扩大。
+    pub generate_scope: GenerateExposureScope,
     pub cancellation: CancellationToken,
     pub progress: Option<Arc<dyn ToolProgressSink>>,
 }

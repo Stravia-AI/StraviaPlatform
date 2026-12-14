@@ -112,24 +112,35 @@ export const StraviaPlugin = async () => {
     console.error(`Stravia: ${error.message}`);
   }
   const tools = buildOpencodeTools(config, imageModels);
+  const hasTools = Object.keys(tools).length > 0;
+  const baseURL = `${config.host}/v1`;
   return {
     async config(cfg) {
       if (models.length) {
+        const previous = cfg.provider?.stravia;
+        const options = previous?.options;
+        const sameEndpoint = options?.baseURL === baseURL || options?.url === `${baseURL}/responses`;
         cfg.provider = {
           ...cfg.provider,
           stravia: {
             npm: '@ai-sdk/openai',
             name: 'Stravia',
             options: {
-              baseURL: `${config.host}/v1`,
+              baseURL,
+              ...(hasTools ? { fetch: straviaModelFetch(baseURL, tools) } : {}),
               apiKey: config.apiKey,
-              headers: { 'X-Stravia-Client': 'opencode' },
+              headers: { ...(sameEndpoint && options.headers), 'X-Stravia-Client': 'opencode' },
             },
-            models: Object.fromEntries(models.map(model => [model.id, toOpencodeModel(model)])),
+            models: Object.fromEntries(models.map(model => {
+              const entry = toOpencodeModel(model);
+              const headers = sameEndpoint && previous.models?.[model.id]?.headers;
+              if (headers) entry.headers = headers;
+              return [model.id, entry];
+            })),
           },
         };
       }
     },
-    ...(Object.keys(tools).length ? { tool: tools } : {}),
+    ...(hasTools ? { tool: tools } : {}),
   };
 };

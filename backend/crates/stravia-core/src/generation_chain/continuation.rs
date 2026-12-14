@@ -199,19 +199,8 @@ pub(super) fn prepare_upstream(
     let (Some(upstream_id), Some(parent_state)) = (upstream_response_id, parent_state) else {
         return false;
     };
-    let verified_history_replay = request
-        .meta
-        .vendor
-        .ingress
-        .get(VERIFIED_HISTORY_REPLAY_META)
-        .and_then(serde_json::Value::as_bool)
-        == Some(true);
-    let compatible = if verified_history_replay {
-        parent_state.same_target(candidate_state)
-    } else {
-        parent_state.compatible_continuation(candidate_state)
-    };
-    if !compatible
+    // 客户端前缀命中不证明出口工具相同，例如同一对话的插件声明可能已改变。
+    if !parent_state.compatible_continuation(candidate_state)
         || request.items.len() < parent_state.context_messages
         || history_context_fingerprint(&request.items[..parent_state.context_messages])
             != parent_state.context_fingerprint

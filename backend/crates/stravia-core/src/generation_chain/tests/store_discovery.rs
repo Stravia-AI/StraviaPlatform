@@ -43,11 +43,13 @@ fn native_generation_controls_inherit_without_inheriting_resets() {
         context_size: None,
     })];
     parent.reset(ParameterReset::Temperature);
-    let mut current = RequestParameters::default();
-    inherit_parameters(&mut current, &parent);
+    let mut root = responses_request(Vec::new());
+    root.parameters = parent.clone();
+    let mut current = responses_request(Vec::new());
+    EffectiveRequestConfig::from_request(&root).apply_missing_to(&mut current);
     parent.resets.clear();
     assert_eq!(
-        serde_json::to_value(current).unwrap(),
+        serde_json::to_value(current.parameters).unwrap(),
         serde_json::to_value(parent).unwrap()
     );
 }

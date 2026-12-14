@@ -608,6 +608,7 @@ impl Gateway {
             interaction_id: None,
             principal: stravia_runtime_contract::Principal::new(context.api_key_id.clone()),
             read_scope: stravia_runtime_contract::hook::ReadExposureScope::FULL,
+            generate_scope: stravia_runtime_contract::hook::GenerateExposureScope::FULL,
             cancellation,
             progress: None,
         };

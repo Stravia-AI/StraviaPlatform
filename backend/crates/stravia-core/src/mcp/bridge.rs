@@ -55,6 +55,7 @@ pub(crate) async fn call_platform_tool<T: PlatformTool + Clone>(
         interaction_id: None,
         principal: Principal::new(context.api_key_id.clone()),
         read_scope: ReadExposureScope::FULL,
+        generate_scope: stravia_runtime_contract::hook::GenerateExposureScope::FULL,
         cancellation,
         progress: None,
     };

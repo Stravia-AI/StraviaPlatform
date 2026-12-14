@@ -271,7 +271,7 @@ async function* parseSseEvents(body, signal) {
   }
 }
 
-function createStraviaAdapter(ctx, config, getCatalog) {
+function createStraviaAdapter(ctx, config, getCatalog, tools) {
   async function findModel(modelId) {
     const catalog = await getCatalog(false);
     const matched = catalog.models.find(model => model.id === modelId);
@@ -307,15 +307,17 @@ function createStraviaAdapter(ctx, config, getCatalog) {
       const timeout = AbortSignal.timeout(DSH_RESPONSES_TIMEOUT_MS);
       const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
       const body = await buildResponsesPayload(ctx, options);
+      const active = tool => tool && body.tools?.some(entry => entry.name === tool.name) &&
+        ctx.tools.get(tool.name) === tool;
       const response = await fetch(`${config.host}/v1/responses`, {
         method: 'POST',
-        headers: {
+        headers: straviaSkipHeaders({
           Authorization: `Bearer ${config.apiKey}`,
           'Content-Type': 'application/json',
           Accept: 'text/event-stream',
           'X-Stravia-Client': DSH_CLIENT_HEADER,
           'User-Agent': `dsh-stravia/1 ${process.env.DSH_USER_AGENT_SUFFIX ?? ''}`.trim(),
-        },
+        }, active(tools.search), active(tools.image)),
         body: JSON.stringify(body),
         signal,
         redirect: 'error',
@@ -451,9 +453,10 @@ function createStraviaAdapter(ctx, config, getCatalog) {
 }
 
 function registerDshTools(ctx, config, imageModels) {
+  const tools = {};
   if (config.webSearch) {
     // DSH's built-in tool-web already occupies the global "web_search" name with a different schema ({ queries }).
-    ctx.tools.register({
+    tools.search = {
       name: 'stravia_web_search',
       description: 'Search the web via Stravia. Returns an answer, numbered sources and any limitations.',
       parameters: {
@@ -487,7 +490,8 @@ function registerDshTools(ctx, config, imageModels) {
           .join('\n');
         return { text };
       },
-    });
+    };
+    ctx.tools.register(tools.search);
   }
 
   if (config.imageGeneration && imageModels.length) {
@@ -496,7 +500,7 @@ function registerDshTools(ctx, config, imageModels) {
     const listed = imageModels
       .map(model => (model.name && model.name !== model.id ? `"${model.id}" (${model.name})` : `"${model.id}"`))
       .join(', ');
-    ctx.tools.register({
+    tools.image = {
       name: 'generate_image',
       description: `Generate one image via Stravia or edit ordered reference images. Returns a temporary file path. Available image models: ${listed}.`,
       parameters: {
@@ -541,8 +545,10 @@ function registerDshTools(ctx, config, imageModels) {
           model: result.details.model,
         };
       },
-    });
+    };
+    ctx.tools.register(tools.image);
   }
+  return tools;
 }
 
 export const name = 'stravia';
@@ -562,8 +568,8 @@ export async function apply(ctx) {
   } catch (error) {
     ctx.logger.warn(`stravia: model discovery failed at startup: ${error.message}`);
   }
-  ctx.llm.registerAdapter([DSH_PROVIDER_ID], createStraviaAdapter(ctx, config, getCatalog));
-  registerDshTools(ctx, config, catalog?.imageModels ?? []);
+  const tools = registerDshTools(ctx, config, catalog?.imageModels ?? []);
+  ctx.llm.registerAdapter([DSH_PROVIDER_ID], createStraviaAdapter(ctx, config, getCatalog, tools));
 
   if (config.compactionModel) {
     ctx.on('llm/stream', function (options, next) {

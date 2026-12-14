@@ -28,12 +28,13 @@ pub trait MediaAgentHost: Send + Sync {
         parent: &AgentTurnId,
         definition: &AgentDefinitionId,
     ) -> Result<Vec<ArtifactId>, AgentRunError>;
-    /// 续接 Turn 所属的 Definition，用于在没有新 Artifact 时判定模态。
-    async fn parent_definition_id(
+    /// 批量查询当前 Principal 可见的已提交父 Turn 及其 Definition，供续接时判定模态。
+    /// 不可见的 Turn 不返回；读取失败时返回错误，不代替执行时的父链校验。
+    async fn parent_definitions(
         &self,
         principal: &Principal,
-        parent: &AgentTurnId,
-    ) -> Result<AgentDefinitionId, AgentRunError>;
+        parents: &[AgentTurnId],
+    ) -> Result<Vec<(AgentTurnId, AgentDefinitionId)>, AgentRunError>;
     fn run(&self, input: AgentInput) -> AgentEventStream;
 }
 

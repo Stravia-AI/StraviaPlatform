@@ -715,7 +715,7 @@ test('Codex surfaces web search requirements inline with status-aware actions an
   page,
 }) => {
   let webSearchEnabled = false
-  await setup(page, [key('NoSearch'), key('WithSearch', { transparent_injection_enabled: true })])
+  await setup(page, [key('InjectionOff'), key('InjectionOn', { transparent_injection_enabled: true })])
   const inherited = { mode: 'inherit', override: { mode: 'inherit' }, effective: { enabled: false } }
   await page.route('**/api/v1/projects/default/effective-config', (route) =>
     route.fulfill({
@@ -733,23 +733,19 @@ test('Codex surfaces web search requirements inline with status-aware actions an
   await page.goto('/projects/default/connect')
 
   const notices = page.locator('[data-slot="connect-client-notices"]')
-  // 选择缺少权限的密钥且项目未启用：同时给出「前往联网搜索」和「编辑密钥权限」以及 web_search = "disabled"。
+  // Native search depends on the project, not the Key’s automatic injection switch.
   await page.locator('#cli-key').click()
-  await page.getByRole('option', { name: /NoSearch/ }).click()
+  await page.getByRole('option', { name: /InjectionOff/ }).click()
+  await expect(notices.getByRole('link', { name: 'Edit key permissions', exact: true })).toHaveCount(0)
   await expect(notices.getByText('Web search not ready — chats may return 403')).toBeVisible()
   await expect(notices.getByRole('link', { name: 'Open web search', exact: true })).toHaveAttribute(
     'href',
     '/projects/default/features/web-search',
   )
-  await expect(notices.getByRole('link', { name: 'Edit key permissions', exact: true })).toHaveAttribute(
-    'href',
-    '/projects/default/api-keys?edit=NoSearch',
-  )
   await expect(notices.getByText('web_search = "disabled"')).toBeVisible()
 
-  // 切换到已授权的密钥：仅缺项目开关，不再要求编辑密钥。
   await page.locator('#cli-key').click()
-  await page.getByRole('option', { name: /WithSearch/ }).click()
+  await page.getByRole('option', { name: /InjectionOn/ }).click()
   await expect(notices.getByRole('link', { name: 'Open web search', exact: true })).toBeVisible()
   await expect(notices.getByRole('link', { name: 'Edit key permissions', exact: true })).toHaveCount(0)
 
@@ -759,8 +755,8 @@ test('Codex surfaces web search requirements inline with status-aware actions an
   webSearchEnabled = true
   await page.getByRole('link', { name: 'Continue setup', exact: true }).click()
   await expect(page).toHaveURL(/\/connect/)
-  await expect(page.locator('#cli-key')).toContainText('WithSearch')
-  await expect(notices.getByText('Web search is ready for this API Key.')).toBeVisible()
+  await expect(page.locator('#cli-key')).toContainText('InjectionOn')
+  await expect(notices.getByText('Web search is enabled for this project.')).toBeVisible()
   await expect(notices.getByText('Web search not ready — chats may return 403')).toHaveCount(0)
   await expect(notices.getByText('web_search = "disabled"')).toBeVisible()
 })
@@ -774,7 +770,7 @@ test('Antigravity surfaces non-loopback HTTP warning and web search notice in th
     const response = await route.fetch({ url: route.request().url().replace(nonLoopbackOrigin, baseURL!) })
     await route.fulfill({ response })
   })
-  await setup(page, [key('NoSearch'), key('WithSearch', { transparent_injection_enabled: true })])
+  await setup(page, [key('InjectionOff'), key('InjectionOn', { transparent_injection_enabled: true })])
   await page.route('**/api/v1/projects/default/effective-config', (route) =>
     route.fulfill({ json: { data: { web_search: { effective: { enabled: true } } } } }),
   )
@@ -795,19 +791,15 @@ test('Antigravity surfaces non-loopback HTTP warning and web search notice in th
   await expect(notices.getByText(nonLoopbackOrigin)).toBeVisible()
   await expect(notices.getByText('web_search = "disabled"')).toHaveCount(0)
 
-  // 选择无搜索权限的密钥：提示开启密钥权限。
+  // The project’s search status is independent of the selected Key.
   await page.locator('#cli-key').click()
-  await page.getByRole('option', { name: /NoSearch/ }).click()
-  await expect(notices.getByText('Web search is not ready')).toBeVisible()
-  await expect(notices.getByRole('link', { name: 'Edit key permissions', exact: true })).toHaveAttribute(
-    'href',
-    '/projects/default/api-keys?edit=NoSearch',
-  )
+  await page.getByRole('option', { name: /InjectionOff/ }).click()
+  await expect(notices.getByRole('link', { name: 'Edit key permissions', exact: true })).toHaveCount(0)
+  await expect(notices.getByText('Web search is enabled for this project.')).toBeVisible()
 
-  // 切换到已授权密钥：变为已就绪状态。
   await page.locator('#cli-key').click()
-  await page.getByRole('option', { name: /WithSearch/ }).click()
-  await expect(notices.getByText('Web search is ready for this API Key.')).toBeVisible()
+  await page.getByRole('option', { name: /InjectionOn/ }).click()
+  await expect(notices.getByText('Web search is enabled for this project.')).toBeVisible()
   await expect(notices.getByText('Web search is not ready')).toHaveCount(0)
 
   // 切换到 Claude Code：同样展示联网搜索状态，但不出现非回环 HTTP 告警或 Codex 禁用项。
@@ -815,17 +807,12 @@ test('Antigravity surfaces non-loopback HTTP warning and web search notice in th
   await page.getByRole('option', { name: 'Claude Code', exact: true }).click()
   await expect(notices.getByText('HTTPS required for non-local address')).toHaveCount(0)
   await expect(notices.getByText('web_search = "disabled"')).toHaveCount(0)
-  await expect(notices.getByText('Web search is ready for this API Key.')).toBeVisible()
+  await expect(notices.getByText('Web search is enabled for this project.')).toBeVisible()
 
   await page.locator('#cli-key').click()
-  await page.getByRole('option', { name: /NoSearch/ }).click()
-  await expect(
-    notices.getByText('To use web search in Claude Code, grant web search permission to this API Key.'),
-  ).toBeVisible()
-  await expect(notices.getByRole('link', { name: 'Edit key permissions', exact: true })).toHaveAttribute(
-    'href',
-    '/projects/default/api-keys?edit=NoSearch',
-  )
+  await page.getByRole('option', { name: /InjectionOff/ }).click()
+  await expect(notices.getByRole('link', { name: 'Edit key permissions', exact: true })).toHaveCount(0)
+  await expect(notices.getByText('Web search is enabled for this project.')).toBeVisible()
 
   // 切换到其他客户端（OpenCode）：该提示槽位完全隐藏。
   await page.locator('#cli-tool').click()
@@ -883,4 +870,61 @@ test('Connect Code tab supports OpenAI and Gemini image generation protocols and
   await page.getByRole('option', { name: 'SSE stream (:streamGenerateContent?alt=sse)', exact: true }).click()
   await expect(codeBlock).toContainText('/v1beta/models/nano-banana:streamGenerateContent?alt=sse')
   await expect(codeBlock).toContainText('"inlineData"')
+})
+
+test('Connect keeps plugin headers outside the copied configuration and explains each client’s scope', async ({
+  page,
+}) => {
+  await setup(page, [key('Personal')])
+  await page.goto('/projects/default/connect')
+  const help = page.locator('details').filter({ hasText: 'Avoid duplicate plugin tools' })
+  await help.locator('summary').click()
+  await expect(help).toContainText('model_providers.stravia.http_headers')
+  await expect(help).toContainText('WebSocket')
+  await expect(help).toContainText('MCP')
+  await expect(help).toContainText('X-Stravia-Skip-Injection = "web_search.query"')
+  await expect(page.locator('pre.route-code-plane')).not.toContainText('X-Stravia-Skip-Injection')
+  await page.locator('#cli-tool').click()
+  await page.getByRole('option', { name: 'Claude Code', exact: true }).click()
+  await expect(help).toContainText('ANTHROPIC_CUSTOM_HEADERS')
+  await expect(help).toContainText('X-Stravia-Skip-Injection: web_search.query')
+  await expect(help).not.toContainText('model_providers.stravia.http_headers')
+  await page.locator('#cli-tool').click()
+  await page.getByRole('option', { name: 'OpenCode', exact: true }).click()
+  await expect(help).toContainText('only when available in the current conversation')
+  await expect(help).toContainText('media_generation.image')
+  await expect(help).not.toContainText('ANTHROPIC_CUSTOM_HEADERS')
+  await page.getByRole('tab', { name: 'MCP' }).click()
+  await expect(help).not.toBeVisible()
+})
+
+test('OpenCode can enable and retire search and image tools independently in the installation preview', async ({
+  page,
+}) => {
+  await setup(page, [key('Personal')])
+  await page.route('**/api/v1/connect-clients/omp-options', (route) =>
+    route.fulfill({
+      json: { data: { models: ompModels, imageGeneration: 'available', imageModelCount: 1, webSearch: 'available' } },
+    }),
+  )
+  const planned: unknown[] = []
+  await page.route('**/api/v1/connect-clients/preview', (route) => {
+    const { tool, omp } = route.request().postDataJSON()
+    if (tool === 'opencode') planned.push(omp)
+    return route.fallback()
+  })
+  await page.goto('/projects/default/connect')
+  await page.locator('#cli-tool').click()
+  await page.getByRole('option', { name: 'OpenCode', exact: true }).click()
+  const search = page.getByRole('switch', { name: 'Stravia web search' })
+  const image = page.getByRole('switch', { name: 'Stravia image generation' })
+  const selection = () => planned.at(-1)
+  await search.click()
+  await expect.poll(selection).toEqual({ webSearch: true, imageGeneration: false })
+  await image.click()
+  await expect.poll(selection).toEqual({ webSearch: true, imageGeneration: true })
+  await search.click()
+  await expect.poll(selection).toEqual({ webSearch: false, imageGeneration: true })
+  await image.click()
+  await expect.poll(selection).toEqual({ webSearch: false, imageGeneration: false })
 })

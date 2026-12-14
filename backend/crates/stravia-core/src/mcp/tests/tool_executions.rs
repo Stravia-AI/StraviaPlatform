@@ -134,6 +134,56 @@ where
 }
 
 #[tokio::test]
+async fn native_query_without_basic_read_delivers_results_after_the_sync_window() {
+    use crate::hook::tool::PlatformToolRegistry;
+    use crate::tool_execution::{ExecutionSource, scope_execution};
+    use stravia_runtime_contract::{
+        Principal,
+        hook::{DEFAULT_PLATFORM_TOOL_SYNC_WAIT, ReadExposureScope, ToolId},
+    };
+
+    let (app, reader, upstream) = fixture(false).await;
+    let registry = PlatformToolRegistry::new(vec![Arc::new(reader)]).unwrap();
+    let tool_id = ToolId::new(crate::mcp::read::TOOL_ID);
+    let search = scope_execution(
+        tokio::time::Instant::now() - DEFAULT_PLATFORM_TOOL_SYNC_WAIT,
+        std::time::Instant::now() + Duration::from_secs(60),
+        registry.execute(
+            &app.gateway,
+            &tool_id,
+            "native-query".into(),
+            json!({"path":"stravia://search","body":{"question":"controlled evidence"}}),
+            ToolExecutionContext {
+                request_id: "request".into(),
+                run_id: "run".into(),
+                interaction_id: None,
+                principal: Principal::new(app.key_id.clone()),
+                read_scope: ReadExposureScope::QUERY_ONLY,
+                generate_scope: Default::default(),
+                cancellation: CancellationToken::new(),
+                progress: None,
+            },
+            ExecutionSource::InferenceRun {
+                run_id: "run".into(),
+                published_cancellation: CancellationToken::new(),
+            },
+        ),
+    );
+    let (output, ()) = tokio::join!(search, async {
+        upstream.entered.notified().await;
+        upstream.release.notify_one();
+    });
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 1);
+    assert!(
+        output
+            .result
+            .content
+            .to_string()
+            .contains("controlled evidence confirms")
+    );
+}
+
+#[tokio::test]
 async fn history_reads_never_publish_execution_references_after_the_sync_window() {
     use crate::hook::tool::PlatformToolRegistry;
     use crate::tool_execution::{ExecutionSource, scope_execution};
@@ -182,6 +232,7 @@ async fn history_reads_never_publish_execution_references_after_the_sync_window(
                 interaction_id: None,
                 principal: Principal::new(app.key_id.clone()),
                 read_scope: ReadExposureScope::FULL,
+                generate_scope: stravia_runtime_contract::hook::GenerateExposureScope::FULL,
                 cancellation: CancellationToken::new(),
                 progress: None,
             },

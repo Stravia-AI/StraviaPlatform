@@ -1268,6 +1268,59 @@ impl TurnChainStore for SqlTurnChainStore {
         Ok(MaterializedTurnChain { nodes, expires_at })
     }
 
+    /// 媒体历史只需要已提交的模态身份，不读取祖先和外置的 transcript 正文。
+    async fn agent_definitions(
+        &self,
+        principal: &Principal,
+        ids: &[TurnNodeId],
+    ) -> Result<
+        Vec<(
+            TurnNodeId,
+            stravia_runtime_contract::agent::AgentDefinitionId,
+        )>,
+        TurnUnavailable,
+    > {
+        let principal = principal.continuation_key();
+        let cutoff = chrono::Utc::now()
+            .timestamp_millis()
+            .saturating_sub(self.retention.window_millis());
+        let ids = serde_json::to_string(ids).map_err(storage)?;
+        macro_rules! query {
+            ($pool:expr, $ids:literal) => {
+                sqlx::query_as::<_, (String, Option<Vec<u8>>)>(concat!(
+                    "SELECT n.id,p.payload FROM turn_nodes n ",
+                    "JOIN content_scopes s ON s.id=n.scope_id ",
+                    "LEFT JOIN turn_node_payloads p ON p.node_pk=n.node_pk ",
+                    "WHERE n.kind='agent' AND s.principal=$1 AND n.created_at>$2 ",
+                    "AND n.id IN (", $ids, ") ",
+                    "AND NOT EXISTS(SELECT 1 FROM turn_node_retention r WHERE r.node_pk=n.node_pk AND r.deleting)"
+                )).bind(&principal).bind(cutoff).bind(&ids).fetch_all($pool).await
+            };
+        }
+        let rows = match &self.backend {
+            Backend::Sqlite(pool) => query!(pool, "SELECT value FROM json_each($3)"),
+            Backend::Postgres(pool) => query!(pool, "SELECT jsonb_array_elements_text($3::jsonb)"),
+        }
+        .map_err(storage)?;
+        rows.into_iter()
+            .map(|(id, payload)| {
+                let descriptor = crate::content_store::decode_descriptor(
+                    &payload.ok_or_else(|| storage("Missing Agent Turn payload"))?,
+                )
+                .map_err(storage)?;
+                let definition = descriptor
+                    .data
+                    .get("definition_id")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| TurnUnavailable::Decode("Missing Agent Definition ID".into()))?;
+                Ok((
+                    TurnNodeId::new(id),
+                    stravia_runtime_contract::agent::AgentDefinitionId::new(definition),
+                ))
+            })
+            .collect()
+    }
+
     /// 与 `materialize` 使用同一可见性规则：Principal 范围、统一保留期和未开始删除。
     /// 只查询一次 `turn_nodes`，不读取正文或祖先链。
     async fn node_kind(

@@ -383,6 +383,9 @@ impl Gateway {
             .saturating_add(remaining.as_millis().min(i64::MAX as u128) as i64);
         let observer = crate::interaction_observation::scope::current();
         let wait_until = accepted + tool.synchronous_wait().unwrap_or(DEFAULT_WAIT);
+        // 仅有原生搜索时没有查询执行引用的入口。保留执行期限和取消，直接交付结果。
+        let can_handoff =
+            context.read_scope.basic() || tool.external_name() != crate::mcp::read::TOOL_NAME;
         let principal = context.principal.clone();
         let caller_cancellation = context.cancellation.clone();
         let cancellation = CancellationToken::new();
@@ -585,7 +588,7 @@ impl Gateway {
                 initial.armed = false;
                 rx.await.map_err(|_| failure("Tool execution cancelled"))?
             }
-            _ = tokio::time::sleep_until(wait_until) => {
+            _ = tokio::time::sleep_until(wait_until), if can_handoff => {
                 let store = self.history_markers.clone();
                 let task_live = live.clone();
                 let task_id = id.clone();

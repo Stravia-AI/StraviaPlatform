@@ -26,6 +26,18 @@ pub(crate) mod ingest;
 pub(crate) mod inline_registry;
 pub mod stt_bridge;
 
+/// Match an image MIME type for both attachment hints and StraviaRead routing.
+pub(crate) fn image_mime(mime: &str) -> bool {
+    mime.trim_start()
+        .get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("image/"))
+}
+
+/// Match the audio branch used by Media Understanding when resolving artifacts.
+pub(crate) fn audio_mime(mime: &str) -> bool {
+    stravia_media::MediaKind::of_mime(mime) == stravia_media::MediaKind::Audio
+}
+
 pub(crate) struct AgentHost(pub AgentRunner);
 #[async_trait]
 impl MediaAgentHost for AgentHost {
@@ -54,12 +66,12 @@ impl MediaAgentHost for AgentHost {
             .parent_artifact_ids(principal, parent, definition)
             .await
     }
-    async fn parent_definition_id(
+    async fn parent_definitions(
         &self,
         principal: &Principal,
-        parent: &AgentTurnId,
-    ) -> Result<AgentDefinitionId, AgentRunError> {
-        self.0.parent_definition_id(principal, parent).await
+        parents: &[AgentTurnId],
+    ) -> Result<Vec<(AgentTurnId, AgentDefinitionId)>, AgentRunError> {
+        self.0.parent_definitions(principal, parents).await
     }
     fn run(&self, input: AgentInput) -> AgentEventStream {
         self.0.run(input)

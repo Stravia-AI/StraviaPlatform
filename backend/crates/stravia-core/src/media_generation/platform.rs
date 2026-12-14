@@ -8,12 +8,12 @@ use serde_json::{Value, json};
 use stravia_runtime_contract::{
     CancellationToken, Principal,
     hook::{
-        ActionBatch, EventKind, Hook, HookAction, HookDescriptor, HookEvent, HookId, HookRejection,
-        HookSession, PUBLIC_BOUNDED_TOOL_EXECUTION_LIMIT, PlatformExecutionPolicy, PlatformTool,
-        PlatformToolError, PlatformToolOutput, RequestPatch, SessionContext, ToolExecutionContext,
-        ToolId,
+        ActionBatch, EventKind, GenerateExposureScope, Hook, HookAction, HookDescriptor, HookEvent,
+        HookId, HookRejection, HookSession, PUBLIC_BOUNDED_TOOL_EXECUTION_LIMIT,
+        PlatformExecutionPolicy, PlatformTool, PlatformToolError, PlatformToolOutput, RequestPatch,
+        SessionContext, ToolExecutionContext, ToolId,
     },
-    protocol::ir::ToolChoice,
+    protocol::ir::{ToolChoice, ToolSpec},
 };
 
 use super::{GenerationError, config, execution};
@@ -31,7 +31,7 @@ const IMAGE_DESCRIPTION: &str = "Generate one image (`type: \"image\"`) from `in
 
 const SPEECH_DESCRIPTION: &str = "Generate one speech audio file (`type: \"speech\"`) from `input.text` (non-empty, max 4096 characters), with optional `voice` (omitted uses the configured default voice), optional `instructions` (max 4096 characters), optional `speed` (0.25 to 4.0, default 1.0), and optional `format` (`mp3`, `wav`, `opus`, or `flac`, default `mp3`; headless `pcm` is not allowed).\nReturns `path` (reusable Artifact reference), `mime_type`, `size`, `media.duration_ms`, `voice_used`, and a 15-minute `download_url`.";
 
-const SHARED_FOOTER: &str = "Never output any `stravia://` URI in user-facing text, Markdown links, titles, or alt text; keep `path` internal for `reference_images` or `StraviaRead` (`<path>:download`) when a new link is needed. If link issuance fails after storage, the error returns the retained `artifact`; refresh its link instead of regenerating.\nWaits up to 60s before returning a `stravia://tool-executions/<id>` path; poll it via `StraviaRead` with optional `body.wait` (seconds). Cancelling stops only the local wait and may not stop upstream generation or quota use; retries can repeat generation.";
+const SHARED_FOOTER: &str = "Never output any `stravia://` URI in user-facing text, Markdown links, titles, or alt text; keep `path` internal for `StraviaRead` (`<path>:download`) when a new link is needed. If link issuance fails after storage, the error returns the retained `artifact`; refresh its link instead of regenerating.\nWaits up to 60s before returning a `stravia://tool-executions/<id>` path; poll it via `StraviaRead` with optional `body.wait` (seconds). Cancelling stops only the local wait and may not stop upstream generation or quota use; retries can repeat generation.";
 
 pub(crate) fn render_description(image: &[String], speech: &[String]) -> String {
     let mut sections = Vec::new();
@@ -135,6 +135,22 @@ pub(crate) fn input_schema() -> Value {
     input_schema_for(&[], &[])
 }
 
+/// 首次曝光与 Target 裁剪共用同一份描述和约束。
+pub(crate) fn apply_scope(
+    spec: &mut ToolSpec,
+    image: &[String],
+    speech: &[String],
+    activity_title: bool,
+) {
+    spec.description = Some(render_description(image, speech));
+    let schema = input_schema_for(image, speech);
+    spec.parameters = if activity_title {
+        crate::hook::activity::inject_activity_title_parameter(schema, spec.strict.unwrap_or(false))
+    } else {
+        schema
+    };
+}
+
 #[derive(Clone)]
 pub(crate) struct GenerateTool {
     gateway: Gateway,
@@ -150,6 +166,7 @@ impl GenerateTool {
     async fn available_models(
         &self,
         principal: &Principal,
+        requested: GenerateExposureScope,
     ) -> Result<config::AvailableGenerationModels, GenerationError> {
         self.gateway
             .authorize_capability(principal, crate::policy::PolicyCapability::MediaGeneration)
@@ -157,11 +174,13 @@ impl GenerateTool {
             .map_err(|_| {
                 GenerationError::new("authorization_failed", "Principal authorization failed")
             })?;
-        let cfg = self
+        let mut cfg = self
             .gateway
             .effective_project_config()
             .resolve_media_generation_for_principal(principal)
             .await?;
+        cfg.image.enabled &= requested.image;
+        cfg.speech.enabled &= requested.speech;
         config::available_models(&self.gateway, principal, &cfg).await
     }
 
@@ -368,6 +387,16 @@ impl PlatformTool for GenerateTool {
             Ok(request) => request,
             Err(error) => return Ok(error_output(error)),
         };
+        let allowed = match &request {
+            execution::GenerateRequest::Image(..) => context.generate_scope.image,
+            execution::GenerateRequest::Speech(..) => context.generate_scope.speech,
+        };
+        if !allowed {
+            return Ok(error_output(GenerationError::new(
+                "media_generation_unavailable",
+                "The requested generation type is unavailable in this run",
+            )));
+        }
         let deadline =
             crate::tool_execution::current_deadline().unwrap_or_else(|| Instant::now() + LIMIT);
         self.run_result(request, context, deadline).await
@@ -512,22 +541,25 @@ impl HookSession for GenerateSession {
             .any(|tool| tool.name == TOOL_NAME);
         self.forced_generate = explicit
             && matches!(&current.tool_choice, Some(ToolChoice::Named { name }) if name == TOOL_NAME);
-        let inject = match session.transparent_injections {
-            Some(snapshot) => snapshot.enabled,
-            None => {
-                Security::new(self.tool.gateway.storage.auth())
+        let requested = if explicit {
+            GenerateExposureScope::FULL
+        } else {
+            match session.transparent_injections {
+                Some(snapshot) => snapshot,
+                None => Security::new(self.tool.gateway.storage.auth())
                     .authorize_transparent_injections(&self.principal)
                     .await
                     .map_err(|error| error.to_string())?
-                    .enabled
+                    .into(),
             }
+            .generate
         };
-        if !explicit && !inject {
+        if !requested.image && !requested.speech {
             return Ok(ActionBatch::default());
         }
         let models = self
             .tool
-            .available_models(&self.principal)
+            .available_models(&self.principal, requested)
             .await
             .map_err(|error| error.message)?;
         if models.is_empty() {

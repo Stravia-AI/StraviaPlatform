@@ -419,7 +419,7 @@ async fn assert_node_kind_contract(store: &SqlTurnChainStore) {
                 parent_id: None,
                 principal: owner.clone(),
                 payload_version: 1,
-                payload: serde_json::json!({"system": "node kind"}),
+                payload: serde_json::json!({"system": "node kind", "definition_id": "media-reader"}),
                 marker_references: Vec::new(),
                 redaction_references: Vec::new(),
                 compaction_record_ids: Vec::new(),
@@ -462,6 +462,35 @@ async fn assert_node_kind_contract(store: &SqlTurnChainStore) {
     assert_eq!(
         store.node_kind(&owner, &expired).await,
         Err(TurnUnavailable::Unavailable)
+    );
+
+    let ids = [
+        cases[0].0.clone(),
+        cases[1].0.clone(),
+        cases[2].0.clone(),
+        expired,
+    ];
+    assert_eq!(
+        store.agent_definitions(&owner, &ids).await.unwrap(),
+        vec![(
+            cases[1].0.clone(),
+            stravia_runtime_contract::agent::AgentDefinitionId::new("media-reader")
+        )]
+    );
+    assert!(
+        store
+            .agent_definitions(&foreign, &ids)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    mark_deleting(store, &cases[1].0).await;
+    assert!(
+        store
+            .agent_definitions(&owner, &ids)
+            .await
+            .unwrap()
+            .is_empty()
     );
 
     mark_deleting(store, &cases[0].0).await;

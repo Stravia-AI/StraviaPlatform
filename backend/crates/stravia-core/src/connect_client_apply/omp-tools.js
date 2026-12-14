@@ -237,7 +237,10 @@ function straviaWebSearchTool(config) {
 }
 
 function registerStraviaWebSearch(pi, config) {
-  if (config.webSearch) pi.registerTool(straviaWebSearchTool(config));
+  if (!config.webSearch) return;
+  const tool = straviaWebSearchTool(config);
+  pi.registerTool(tool);
+  return tool;
 }
 
 function straviaImageProperties(ids) {
@@ -270,7 +273,7 @@ function registerStraviaImageGeneration(pi, config, imageModels) {
   const listed = imageModels
     .map(model => (model.name && model.name !== model.id ? `"${model.id}" (${model.name})` : `"${model.id}"`))
     .join(', ');
-  pi.registerTool({
+  const tool = {
     name: 'generate_image', label: 'Generate Image', approval: 'write', loadMode: 'essential',
     description: `Generate one image via Stravia or edit ordered reference images. Returns a preview and temporary file path. Available image models: ${listed}.`,
     parameters: {
@@ -278,5 +281,7 @@ function registerStraviaImageGeneration(pi, config, imageModels) {
       properties: straviaImageProperties(ids),
     },
     execute: (_id, params, signal, _update, ctx) => generateStraviaImage(config, allowed, params, signal, ctx),
-  });
+  };
+  pi.registerTool(tool);
+  return tool;
 }

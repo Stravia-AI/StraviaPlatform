@@ -916,7 +916,6 @@ pub(super) async fn complete_canonical_response(
 
     let mut generation_chain = context.generation_chain.clone();
     if let Some(chain) = generation_chain.as_mut() {
-        run.remove_exposed_tools(chain.write.request_mut());
         chain
             .write
             .observe_provider_response(&chain.provider_request, &canonical_response);

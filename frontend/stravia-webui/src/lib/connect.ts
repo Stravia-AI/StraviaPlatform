@@ -1,5 +1,4 @@
 import * as m from '#lib/paraglide/messages.js'
-import type { CapabilityStatus } from '#lib/capability-status.js'
 import { effectiveModelDisplayName } from '#lib/logical-model.js'
 import type { ApiKey, Project, ProjectModel, Route, RoutePurpose, ThinkingLevel } from '#lib/types.js'
 
@@ -211,34 +210,8 @@ export function apiKeyAllowsModel(
   return projectAllowsModel(projectsById.get(key.project_id), modelId)
 }
 
-export function apiKeyHasWebSearch(key: Pick<ApiKey, 'transparent_injection_enabled'>): boolean {
-  return key.transparent_injection_enabled
-}
-
 export function cliToolSupportsWebSearchNotice(toolId: CliToolId): boolean {
   return toolId === 'codex-cli' || toolId === 'claude-code' || toolId === 'antigravity'
-}
-
-export type ConnectWebSearchNoticeState =
-  'ready' | 'missing_both' | 'missing_platform' | 'missing_key' | 'loading' | 'unknown'
-
-export function connectWebSearchNoticeState(
-  webSearchStatus: CapabilityStatus,
-  apiKey: Pick<ApiKey, 'transparent_injection_enabled'> | undefined,
-): ConnectWebSearchNoticeState {
-  const keyHasWebSearch = apiKey ? apiKeyHasWebSearch(apiKey) : undefined
-  if (webSearchStatus === 'enabled') {
-    if (keyHasWebSearch === true) return 'ready'
-    if (keyHasWebSearch === false) return 'missing_key'
-    return 'unknown'
-  }
-  if (webSearchStatus === 'disabled') {
-    if (keyHasWebSearch === false) return 'missing_both'
-    return 'missing_platform'
-  }
-  if (keyHasWebSearch === false) return 'missing_key'
-  if (webSearchStatus === 'loading') return 'loading'
-  return 'unknown'
 }
 
 export function isNonLoopbackHttpUrl(rawUrl: string): boolean {

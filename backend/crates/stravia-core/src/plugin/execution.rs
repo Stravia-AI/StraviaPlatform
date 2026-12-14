@@ -272,6 +272,14 @@ impl PreparedVendorExecution {
         self.plugin.component.descriptor().supports_tool_feedback
     }
 
+    /// 不以独立 MediaImage 操作或图片输入能力推断推理工具的编码能力。
+    pub(crate) fn forwards_responses_image_generation(&self) -> Option<bool> {
+        self.plugin
+            .component
+            .descriptor()
+            .forwards_responses_image_generation
+    }
+
     pub fn pinned_component(&self) -> LoadedPlugin {
         self.plugin.component.clone()
     }

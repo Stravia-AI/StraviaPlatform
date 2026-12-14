@@ -3,11 +3,9 @@ import { describe, expect, test } from 'bun:test'
 import {
   CLI_TOOLS,
   apiKeyAllowsModel,
-  apiKeyHasWebSearch,
   buildCode,
   cliToolSupportsModel,
   cliToolSupportsWebSearchNotice,
-  connectWebSearchNoticeState,
   defineClientModel,
   isNonLoopbackHttpUrl,
   maskApiKey,
@@ -169,29 +167,7 @@ describe('Connect clients', () => {
     expect(isNonLoopbackHttpUrl('http://0.0.0.0:8080')).toBe(true)
   })
 
-  test('derives web search notice states from platform status and API key grant', () => {
-    const withGrant = { transparent_injection_enabled: true }
-    const withoutGrant = { transparent_injection_enabled: false }
-
-    expect(apiKeyHasWebSearch(withGrant)).toBe(true)
-    expect(apiKeyHasWebSearch(withoutGrant)).toBe(false)
-
-    expect(connectWebSearchNoticeState('enabled', withGrant)).toBe('ready')
-    expect(connectWebSearchNoticeState('enabled', withoutGrant)).toBe('missing_key')
-    expect(connectWebSearchNoticeState('enabled', undefined)).toBe('unknown')
-
-    expect(connectWebSearchNoticeState('disabled', withGrant)).toBe('missing_platform')
-    expect(connectWebSearchNoticeState('disabled', withoutGrant)).toBe('missing_both')
-    expect(connectWebSearchNoticeState('disabled', undefined)).toBe('missing_platform')
-
-    expect(connectWebSearchNoticeState('loading', withoutGrant)).toBe('missing_key')
-    expect(connectWebSearchNoticeState('loading', withGrant)).toBe('loading')
-    expect(connectWebSearchNoticeState('loading', undefined)).toBe('loading')
-
-    expect(connectWebSearchNoticeState('unavailable', withoutGrant)).toBe('missing_key')
-    expect(connectWebSearchNoticeState('unavailable', withGrant)).toBe('unknown')
-    expect(connectWebSearchNoticeState('unavailable', undefined)).toBe('unknown')
-
+  test('identifies clients with a native web search notice', () => {
     expect(cliToolSupportsWebSearchNotice('codex-cli')).toBe(true)
     expect(cliToolSupportsWebSearchNotice('claude-code')).toBe(true)
     expect(cliToolSupportsWebSearchNotice('antigravity')).toBe(true)

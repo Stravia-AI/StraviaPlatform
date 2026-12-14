@@ -115,18 +115,46 @@ impl MediaUnderstandingService {
                 "A root Media Turn requires at least one Artifact",
             )
         })?;
-        let definition = self
+        self.parent_kind(principal, parent).await
+    }
+
+    /// 由同一 Principal 已提交的父 Turn 判定续接模态。无法读取或不属于
+    /// 媒体理解的 Turn 返回错误；不依据本次请求的附件或提示推断。
+    pub async fn parent_kind(
+        &self,
+        principal: &Principal,
+        parent: &stravia_runtime_contract::agent::AgentTurnId,
+    ) -> Result<MediaKind, MediaUnderstandingError> {
+        self.parent_kinds(principal, std::slice::from_ref(parent))
+            .await?
+            .next()
+            .map(|(_, kind)| kind)
+            .ok_or_else(|| {
+                MediaUnderstandingError::new(
+                    "media_turn_unavailable",
+                    "Media Understanding Turn is unavailable",
+                )
+            })
+    }
+
+    pub(crate) async fn parent_kinds(
+        &self,
+        principal: &Principal,
+        parents: &[stravia_runtime_contract::agent::AgentTurnId],
+    ) -> Result<
+        impl Iterator<Item = (stravia_runtime_contract::agent::AgentTurnId, MediaKind)>,
+        MediaUnderstandingError,
+    > {
+        let definitions = self
             .runner
-            .parent_definition_id(principal, parent)
+            .parent_definitions(principal, parents)
             .await
             .map_err(safe_agent_error)?;
-        MediaKind::from_definition_id(definition.as_str()).ok_or_else(|| {
-            MediaUnderstandingError::new(
-                "media_turn_unavailable",
-                "Media Understanding Turn is unavailable",
-            )
-        })
+        Ok(definitions.into_iter().filter_map(|(id, definition)| {
+            MediaKind::from_definition_id(definition.as_str()).map(|kind| (id, kind))
+        }))
     }
+
     pub async fn prepare_sources(
         &self,
         principal: &Principal,

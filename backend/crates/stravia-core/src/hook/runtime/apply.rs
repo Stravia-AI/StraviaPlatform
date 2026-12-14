@@ -272,6 +272,8 @@ pub(super) struct ToolExposure<'a> {
     pub tools: &'a mut HashMap<String, ToolId>,
     pub specs: &'a mut HashMap<String, ToolSpec>,
     pub read_scope: &'a mut ReadExposureScope,
+    pub generation_models:
+        &'a mut Option<Arc<crate::media_generation::config::AvailableGenerationModels>>,
     pub advertised_read_scope: &'a mut ReadExposureScope,
     pub inject_activity_title: bool,
 }
@@ -352,6 +354,7 @@ fn apply_request_actions_staged(
     let mut staged_tools = exposure.tools.clone();
     let mut staged_tool_specs = exposure.specs.clone();
     let mut staged_read_scope = *exposure.read_scope;
+    let mut staged_generation_models = None;
     let mut staged_advertised_read_scope = *exposure.advertised_read_scope;
     let mut protected_specs: HashMap<String, ToolSpec> = staged_request
         .tools
@@ -438,19 +441,17 @@ fn apply_request_actions_staged(
                     .map_err(|error| {
                         invalid_action(hook_id, EventKind::Request, error.to_string())
                     })?;
-                exposed.spec.description = Some(
-                    crate::media_generation::platform::render_description(&image, &speech),
+                crate::media_generation::platform::apply_scope(
+                    &mut exposed.spec,
+                    &image,
+                    &speech,
+                    exposure.inject_activity_title,
                 );
-                let raw_gen_schema =
-                    crate::media_generation::platform::input_schema_for(&image, &speech);
-                exposed.spec.parameters = if exposure.inject_activity_title {
-                    crate::hook::activity::inject_activity_title_parameter(
-                        raw_gen_schema,
-                        exposed.spec.strict.unwrap_or(false),
-                    )
-                } else {
-                    raw_gen_schema
-                };
+                staged_generation_models =
+                    Some(crate::media_generation::config::AvailableGenerationModels {
+                        image,
+                        speech,
+                    });
                 if let Some(stravia_runtime_contract::protocol::ir::ToolChoice::Named { name }) =
                     staged_request.to_mut().tool_choice.as_mut()
                     && registry.external_name(&tool_id) == Some(name.as_str())
@@ -540,6 +541,9 @@ fn apply_request_actions_staged(
     *exposure.tools = staged_tools;
     *exposure.specs = staged_tool_specs;
     *exposure.read_scope = staged_read_scope;
+    if let Some(models) = staged_generation_models {
+        *exposure.generation_models = Some(Arc::new(models));
+    }
     *exposure.advertised_read_scope = staged_advertised_read_scope;
     Ok(RequestHookOutcome {
         control: control.unwrap_or(HookControl::Continue),

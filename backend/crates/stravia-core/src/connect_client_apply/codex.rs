@@ -73,8 +73,6 @@ pub(super) fn plan(
             )])),
         );
     }
-    let provider = TomlValue::Table(provider);
-
     let table = document
         .as_table_mut()
         .expect("parse_toml always returns a TOML table");
@@ -92,7 +90,11 @@ pub(super) fn plan(
         TomlValue::Boolean(true),
     );
     let providers = ensure_toml_table(table, "model_providers")?;
-    providers.insert("stravia".to_owned(), provider.clone());
+    // Header maps belong to the user. Keep them out of the copyable patch and
+    // refresh managed fields (including removal of stale capabilities) as before.
+    let stravia = ensure_toml_table(providers, "stravia")?;
+    stravia.retain(|key, _| key == "http_headers" || key == "env_http_headers");
+    stravia.extend(provider.clone());
 
     let config_bytes = toml::to_string_pretty(&document)
         .map_err(|cause| error("serialize_error", cause.to_string(), Some(&config_path)))?
@@ -112,7 +114,10 @@ pub(super) fn plan(
         ),
         (
             "model_providers".to_owned(),
-            TomlValue::Table(TomlTable::from_iter([("stravia".to_owned(), provider)])),
+            TomlValue::Table(TomlTable::from_iter([(
+                "stravia".to_owned(),
+                TomlValue::Table(provider),
+            )])),
         ),
     ]);
     let preview_document = TomlValue::Table(preview_table);

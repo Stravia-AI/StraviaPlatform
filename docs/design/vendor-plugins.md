@@ -51,6 +51,8 @@
 
 ### 能力与模型发现
 
+推理出口通过描述符的 `forwards_responses_image_generation` 声明标准 Responses 编码事实：`true` 表示对所有合格推理模型保留原生生图工具和选择，`false` 表示明确过滤，缺省表示无法判定。实际协议仍由本次 Target 选择；独立 `MediaImage` 操作和图片输入都不是原生工具透传证明。仅当所有出口（含 WebSocket 回退）行为一致时才声明。
+
 同一连接可声明普通推理、完整搜索、媒体生成及独立的额度读取，也可仅有其中一项。按实际 Profile、channel 和 Provider Model 校验，不能从同包其他 Profile 推定。
 推理、完整搜索与生图都通过 Provider Model → Target → Route，专用模型不冒充聊天模型。完整搜索不是 Local Web Provider；独立执行与报告见[联网搜索](web-search.md)，图片能力与适配器见[媒体生成](media-generation.md#route-与-provider-接入)。
 

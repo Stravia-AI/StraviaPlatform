@@ -149,8 +149,15 @@ async fn send_worker_msg(
 async fn recv_platform_msg(
     peer: &mut WorkerControlStream,
 ) -> anyhow::Result<PlatformToWorkerMessage> {
+    recv_platform_msg_with_timeout(peer, Duration::from_secs(3)).await
+}
+
+async fn recv_platform_msg_with_timeout(
+    peer: &mut WorkerControlStream,
+    timeout: Duration,
+) -> anyhow::Result<PlatformToWorkerMessage> {
     loop {
-        match tokio::time::timeout(Duration::from_secs(3), peer.source.recv()).await? {
+        match tokio::time::timeout(timeout, peer.source.recv()).await? {
             Ok(Some(ControlFrame::Text(text))) => return Ok(decode_platform_message(&text)?),
             Ok(Some(ControlFrame::Ping(p))) => {
                 peer.sink.send(ControlFrame::Pong(p)).await?;
@@ -159,6 +166,139 @@ async fn recv_platform_msg(
             Ok(Some(other)) => anyhow::bail!("expected platform text frame, got {other:?}"),
             Ok(None) => anyhow::bail!("stream closed before platform message"),
             Err(err) => anyhow::bail!("transport error: {err}"),
+        }
+    }
+}
+
+/// Connected TTS peer for gateway tests. Dropping the peer stops its control connection.
+pub(crate) struct SpeechWorker {
+    pub worker_id: String,
+    pub engine_id: String,
+    pub requests: Vec<TtsTaskPayload>,
+    peer: WorkerControlStream,
+    connection: tokio::task::JoinHandle<anyhow::Result<()>>,
+}
+
+impl Drop for SpeechWorker {
+    fn drop(&mut self) {
+        self.connection.abort();
+    }
+}
+
+impl SpeechWorker {
+    /// Enroll one isolated worker and wait for its ready model to be advertised.
+    pub async fn connect(gateway: &crate::Gateway, model: &str) -> anyhow::Result<Self> {
+        let workers = gateway.storage.workers();
+        let worker = workers
+            .create_worker(new_remote_worker("speech-fixture"))
+            .await?;
+        workers
+            .update_worker(
+                &worker.id,
+                UpdateWorker {
+                    admin_state: Some(WorkerAdminState::Active),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let token = workers
+            .issue_enrollment_token(&worker.id, 60_000, chrono::Utc::now().timestamp_millis())
+            .await?;
+        let enrolled = gateway
+            .worker_auth()
+            .enroll_worker(token.token.expose_secret(), None)
+            .await?;
+        let auth = gateway
+            .worker_auth()
+            .authenticate_worker_bearer(enrolled.worker_credential.expose_secret())
+            .await?;
+        let registry = Arc::clone(gateway.worker_connection_registry());
+        let (server, mut peer) = WorkerControlStream::duplex(16);
+        let connection = tokio::spawn(async move { registry.serve_connection(auth, server).await });
+        let model = sample_model(model);
+        let engine_id = model.engine_id.as_str().to_owned();
+        send_worker_msg(
+            &mut peer,
+            &hello_msg(
+                "speech-fixture",
+                ProtocolVersion::CURRENT.major,
+                vec![model],
+            ),
+        )
+        .await?;
+        let ack = recv_platform_msg(&mut peer).await?;
+        anyhow::ensure!(
+            matches!(&ack, PlatformToWorkerMessage::HelloAck(ack) if matches!(**ack, HelloAck::Accepted { .. })),
+            "worker admission: {ack:?}"
+        );
+        Ok(Self {
+            worker_id: worker.id,
+            engine_id,
+            requests: Vec::new(),
+            peer,
+            connection,
+        })
+    }
+
+    /// Run alongside the inference request. Record every submission and deliver MP3
+    /// bytes through its actual task-scoped transfer grant and artifact store.
+    pub async fn serve(&mut self, gateway: &crate::Gateway) -> anyhow::Result<()> {
+        use sha2::{Digest, Sha256};
+        use stravia_worker_contract::{AudioFormat, WORKER_TRANSFERS_PATH_PREFIX};
+        const MP3: &[u8] =
+            b"ID3\x03\x00\x00\x00\x00\x00\x0a\xff\xfb\x90\x00\x01\x02\x03\x04\x05\x06";
+        loop {
+            let submit =
+                match recv_platform_msg_with_timeout(&mut self.peer, Duration::from_secs(30))
+                    .await?
+                {
+                    PlatformToWorkerMessage::TaskAck(_) => continue,
+                    PlatformToWorkerMessage::TaskSubmit(submit) => submit,
+                    other => anyhow::bail!("unexpected worker message: {other:?}"),
+                };
+            let TaskPayload::Tts(tts) = submit.payload else {
+                anyhow::bail!("expected TTS")
+            };
+            anyhow::ensure!(!tts.stream && tts.response_format == AudioFormat::Mp3);
+            self.requests.push(tts);
+            let token = submit.transfer_grants["output"]
+                .url
+                .strip_prefix(WORKER_TRANSFERS_PATH_PREFIX)
+                .expect("local upload grant");
+            let transfers = gateway.worker_transfer_service();
+            let upload = transfers.authorize_upload(token, &self.worker_id).await?;
+            let receipt = transfers
+                .commit_upload(
+                    &upload,
+                    "audio/mpeg",
+                    MP3.len() as u64,
+                    stravia_runtime_contract::protocol::ir::canonical::hash_hex(
+                        &Sha256::digest(MP3).into(),
+                    ),
+                    Box::pin(futures::stream::once(async {
+                        Ok(bytes::Bytes::from_static(MP3))
+                    })),
+                    gateway.load_retention_window().await?,
+                )
+                .await?;
+            send_worker_msg(
+                &mut self.peer,
+                &WorkerToPlatformMessage::TaskFinished(Box::new(TaskFinished {
+                    task_id: submit.task_id,
+                    outcome: TaskOutcome::Succeeded {
+                        output: TaskResultOutput::UploadReceipt {
+                            upload_receipt: receipt.upload_receipt,
+                            content_type: Some("audio/mpeg".into()),
+                            size_bytes: Some(MP3.len() as u64),
+                        },
+                        usage: TaskUsageMetrics {
+                            audio_duration_ms: Some(1234),
+                            ..Default::default()
+                        },
+                    },
+                })),
+            )
+            .await?;
         }
     }
 }

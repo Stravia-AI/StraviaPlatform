@@ -604,6 +604,14 @@ impl StreamEncodeStage {
         ]));
     }
 
+    /// 在同一客户端流中开始一个独立编号的上游响应。须在前一段结束后、
+    /// 新段首个增量前调用；保留已交付项和序号，不发送新的响应头。
+    pub fn begin_output_segment(&mut self) {
+        if let WireStreamEncoder::Responses(formatter) = &mut self.encoder {
+            formatter.begin_output_segment();
+        }
+    }
+
     pub fn set_response_profile(
         &mut self,
         request: &AiRequest,

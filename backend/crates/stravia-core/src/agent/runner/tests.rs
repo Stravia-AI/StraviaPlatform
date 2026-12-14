@@ -93,6 +93,7 @@ async fn platform_output_roundtrip(blocks: Vec<ContentBlock>) -> (AiRequest, Pla
                 interaction_id: None,
                 principal: Principal::new("owner"),
                 read_scope: stravia_runtime_contract::hook::ReadExposureScope::NONE,
+                generate_scope: stravia_runtime_contract::hook::GenerateExposureScope::FULL,
                 cancellation: CancellationToken::new(),
                 progress: None,
             },

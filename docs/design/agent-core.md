@@ -131,6 +131,26 @@ Responses adapter 可以通过 `stravia:agent_result` 输出 Turn path，其他�
 工具描述、发现与执行都限定在本次范围；知道路径不等于可执行。基础 Read 允许所属 Artifact 下载和自己执行结果查询，不因此开启高级能力。
 [历史回看](history-recall.md#暴露与凭据)允许已授权的 Key 读取所属项目的会话历史，不授予跨主体的资产读取或凭据还原权限。
 
+### 避免与客户端插件重复提供工具
+
+模型请求可用 `X-Stravia-Skip-Injection` 临时减少透明注入。它不能授权、修改项目或 Key 配置，也不能禁用显式调用。只声明本轮确由插件接管的功能；网关不会根据普通函数名、工具描述或客户端身份推断避让项。
+
+| 值 | 本次不自动提供 |
+| --- | --- |
+| `web_search` | 联网搜索和网页读取；仅去除一项用 `web_search.query` 或 `web_search.fetch` |
+| `media_understanding` | 全部媒体理解；仅去除图片与 Office 用 `media_understanding.image`，音频用 `media_understanding.audio` |
+| `media_generation` | 全部生成；仅去除图片或语音用 `media_generation.image` 或 `media_generation.speech` |
+| `history_recall` | 历史回看 |
+| `*` | 所有自动注入，包括基础读取。逐项排除全部高级能力仍保留基础读取。 |
+
+多个同名头按逗号连接，各项只忽略首尾空格与制表符，重复项取并集。空项、未知值、非小写拼写、混用 `*` 与具体项均在访问上游前返回 HTTP 400 `invalid_skip_injection`。此头不会发给上游，也不随 `previous_response_id` 继承。WebSocket 在升级前验证，连接内沿用握手值，变更须重连。
+
+通过接入页安装的 OpenCode、omp、Pi、DeepSeek Harness、OpenClaw 和 Hermes Agent 扩展只对 Stravia 模型请求自动合并该头。扩展根据本次实际提供的搜索和生图工具分别声明 `web_search.query`、`media_generation.image`，保留网页读取和语音生成。停用工具后，该项不再自动声明。其他 Provider 及独立工具调用不接收自动声明。已安装旧版扩展的用户需在接入页重新安装或更新扩展。
+
+Claude Code 可在 `ANTHROPIC_CUSTOM_HEADERS` 中增加一行，Codex 在 `model_providers.stravia.http_headers` 中设置，如 `X-Stravia-Skip-Injection: web_search.query, media_generation.image` 的对应键值。静态配置在插件停用后仍有效，须同步更新或删除。只在 MCP 连接上设置不会影响模型请求。先升级网关再更新客户端扩展；回退前先停发声明，以免旧网关向上游转发。
+
+协议原生搜索只接管查询。目标能传递原生生图时只避让自动图片生成；出口明确过滤可选声明时，仍按本轮其余条件注入。无法判定的目标、不能承载强制原生生图的目标会被跳过；没有合格目标时返回 `native_image_generation_unsupported`，平台不会代执行强制原生调用。
+
 ## StraviaRead 统一读取契约
 
 公开工具的 wire name 为 `StraviaRead`、source Tool ID 为 `stravia-read`。顶层只接受必填字符串 `path` 和可省略或为 `null` 的对象 `body`。

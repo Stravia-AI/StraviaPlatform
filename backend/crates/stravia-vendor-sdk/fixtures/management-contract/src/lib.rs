@@ -133,6 +133,7 @@ impl VendorGuest for ManagementContractVendor {
             canonical_format_version: CANONICAL_FORMAT_VERSION,
             kind: VendorKind::Dedicated,
             supports_tool_feedback: false,
+            forwards_responses_image_generation: None,
             egress_shapes: Vec::new(),
             providers: vec![ProviderDescriptor {
                 provider_id: profile.vendor_id().into(),
@@ -709,6 +710,7 @@ fn core_test_descriptor() -> VendorDescriptor {
         canonical_format_version: CANONICAL_FORMAT_VERSION,
         kind: VendorKind::Dedicated,
         supports_tool_feedback: false,
+        forwards_responses_image_generation: None,
         egress_shapes: Vec::new(),
         providers: vec![ProviderDescriptor {
             provider_id: "fixture.core-test".into(),

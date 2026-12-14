@@ -437,7 +437,8 @@ async fn hidden_round_request_hook_response_is_delivered_impl() {
         }],
         "usage": { "prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2 }
     });
-    let (base_url, provider_calls) = serve_openai_sequence(vec![platform_round]).await;
+    let (base_url, provider_calls) =
+        serve_openai_sequence(vec![platform_round.clone(), platform_round]).await;
     let data_dir = tempfile::tempdir().expect("temporary data directory");
     let tool_calls = Arc::new(parking_lot::Mutex::new(Vec::new()));
     let gateway = crate::Gateway::builder(crate::config::GatewayConfig {
@@ -521,6 +522,36 @@ async fn hidden_round_request_hook_response_is_delivered_impl() {
             .await,
         None,
     );
+    let response = execute_protocol_request(
+        gateway.clone(),
+        "hook-followup",
+        OPEN_RESPONSES_2026_04_24,
+        "/v1/responses",
+        true,
+    )
+    .await;
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let events = std::str::from_utf8(&body)
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter(|data| *data != "[DONE]")
+        .map(|data| serde_json::from_str::<serde_json::Value>(data).unwrap())
+        .collect::<Vec<_>>();
+    let done = events
+        .iter()
+        .filter(|event| event["type"] == "response.output_item.done")
+        .map(|event| &event["item"])
+        .collect::<Vec<_>>();
+    assert_eq!(
+        done.last().unwrap()["content"][0]["text"],
+        "hook completed hidden round"
+    );
+    assert_eq!(
+        events.last().unwrap()["response"]["output"],
+        serde_json::json!(done)
+    );
+    assert_eq!(*tool_calls.lock(), vec![1, 1]);
     close_test_gateway(gateway, data_dir).await;
 }
 
@@ -4225,7 +4256,11 @@ mod persist;
 #[cfg(test)]
 mod projection;
 #[cfg(test)]
+mod read_branches;
+#[cfg(test)]
 mod reversible_redaction;
+#[cfg(test)]
+mod skip_injection;
 #[cfg(test)]
 mod stream_commit;
 #[cfg(test)]

@@ -2,6 +2,8 @@ import base64
 import re
 import stat
 import tempfile
+from collections.abc import Callable, Iterator
+from functools import partial
 from pathlib import Path
 
 _IMAGE_BYTE_LIMIT = 32 * _MIB
@@ -206,8 +208,7 @@ def _generate_stravia_image(
     return f"Generated image: {saved_path}"
 
 
-def register(ctx: Any) -> None:
-    """Register only selected tools; never replace Hermes built-ins or alter approvals."""
+def _selected_tools(ctx: Any) -> Iterator[tuple[dict[str, Any], Callable, str]]:
     if _CONFIG["webSearch"]:
         web_schema = {
             "name": "stravia_web_search",
@@ -226,13 +227,7 @@ def register(ctx: Any) -> None:
                 },
             },
         }
-        ctx.register_tool(
-            name="stravia_web_search",
-            toolset="stravia",
-            schema=web_schema,
-            handler=lambda args, **_kw: _search_stravia(args),
-            description=web_schema["description"],
-        )
+        yield web_schema, lambda args, **_kw: _search_stravia(args), "web_search.query"
 
     if _CONFIG["imageGeneration"]:
         try:
@@ -277,12 +272,82 @@ def register(ctx: Any) -> None:
                 },
             },
         }
-        ctx.register_tool(
-            name="generate_image",
-            toolset="stravia",
-            schema=image_schema,
-            handler=lambda args, **_kw: _generate_stravia_image(
-                allowed, args, ctx.session_cwd()
-            ),
-            description=image_schema["description"],
-        )
+        def generate(args, **_kw):
+            return _generate_stravia_image(allowed, args, ctx.session_cwd())
+
+        yield image_schema, generate, "media_generation.image"
+
+
+_SKIP_HEADER = "X-Stravia-Skip-Injection"
+
+
+def _skip_headers(defaults: dict[str, str], extra: dict[str, str], skips: list[str]) -> dict[str, str]:
+    # The SDK overlays extra_headers by exact key before HTTP case folding.
+    key = _SKIP_HEADER
+    values = []
+    merged = {}
+    for name, value in defaults.items():
+        if name.lower() == _SKIP_HEADER.lower():
+            key = name
+            values.extend(part.strip(" \t") for part in value.split(","))
+    for name, value in extra.items():
+        if name.lower() == _SKIP_HEADER.lower():
+            values.extend(part.strip(" \t") for part in value.split(","))
+        else:
+            merged[name] = value
+    # Leave malformed combinations intact for the gateway's invalid_skip_injection response.
+    if "*" not in values:
+        values.extend(skips)
+    merged[key] = ", ".join(dict.fromkeys(values))
+    return merged
+
+
+def _model_request(
+    owned: tuple[tuple[str, Callable, str], ...], *, request: dict[str, Any],
+    provider: str, base_url: str, api_mode: str, **_kw: Any,
+) -> dict[str, Any] | None:
+    if (
+        provider != "stravia" or api_mode != "codex_responses"
+        or base_url.rstrip("/") != f"{_CONFIG['host']}/v1"
+        or not request.get("tools") or request.get("tool_choice") == "none"
+    ):
+        return None
+
+    from agent.subagent_lifecycle import get_active_subagent_parent
+    from tools import deferral, schemas
+    from tools.registry import registry
+
+    # Hermes binds the running agent (including a delegated child) to this turn.
+    agent = get_active_subagent_parent()
+    if agent is None:
+        return None
+    names = {tool["name"] for tool in request["tools"] if tool.get("type") == "function"}
+    if deferral.TOOL_CALL_NAME in names and any(name not in names for name, _, _ in owned):
+        # Use the same session-scoped catalog as the tool_call bridge, not the global registry.
+        names.update(deferral.scoped_deferrable_names(schemas.get_tool_definitions(
+            enabled_toolsets=agent.enabled_toolsets, disabled_toolsets=agent.disabled_toolsets,
+            quiet_mode=True, skip_tool_search_assembly=True,
+        )))
+    skips = [
+        capability for name, handler, capability in owned
+        if name in names and getattr(registry.get_entry(name), "handler", None) is handler
+    ]
+    if not skips:
+        return None
+
+    extra = _skip_headers(agent.client.default_headers, request.get("extra_headers") or {}, skips)
+    return {"request": {**request, "extra_headers": extra}}
+
+
+def register(ctx: Any) -> None:
+    """Declare only the tools Hermes accepted and this plugin still owns on each request."""
+    owned = []
+    for schema, handler, capability in _selected_tools(ctx):
+        name = schema["name"]
+        if ctx.register_tool(
+            name=name, toolset="stravia", schema=schema, handler=handler,
+            description=schema["description"],
+        ) is not None:
+            owned.append((name, handler, capability))
+    if owned:
+        ctx.register_middleware("llm_request", partial(_model_request, tuple(owned)))

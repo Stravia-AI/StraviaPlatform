@@ -1,4 +1,5 @@
 import { homedir as piHomedir } from 'node:os';
+import { getApiProvider } from '@earendil-works/pi-ai/compat';
 import { compact as piCompact } from '@earendil-works/pi-coding-agent';
 
 // Only the user-level pi agent directory owns credentials. Never search cwd or a project .pi directory.
@@ -57,34 +58,52 @@ function registerStraviaCompaction(pi, config) {
   });
 }
 
+// Pi replays tool deltas from the transcript, including deserialized sessions.
+// Check ownership against the live registry, not the transcript's schema identity.
+function piStraviaStream(pi, baseUrl, search, image) {
+  return (model, context, options) => {
+    const api = getApiProvider(model.api);
+    // Pi routes both API entry points through the provider's streamSimple hook.
+    // Do not drop Responses-specific controls by simplifying an explicit request.
+    const stream = options && ('reasoningEffort' in options || 'reasoningSummary' in options || 'serviceTier' in options)
+      ? api.stream : api.streamSimple;
+    if (model.provider !== 'stravia' || model.baseUrl !== baseUrl) return stream(model, context, options);
+    const tools = pi.getAllTools();
+    const active = pi.getActiveTools();
+    const enabled = tool => Boolean(tool && active.includes(tool.name) &&
+      tools.some(entry => entry.name === tool.name && entry.parameters === tool.parameters));
+    const owned = { web_search: enabled(search), generate_image: enabled(image) };
+    if (!owned.web_search && !owned.generate_image) return stream(model, context, options);
+    return stream(model, context, { ...options, fetch: straviaModelFetch(baseUrl, owned, options?.fetch) });
+  };
+}
+
 /** User extension for pi (@earendil-works/pi-coding-agent 1.10.0). Model selection and tool activation stay with pi. */
 export default async function stravia(pi) {
   const config = await readStraviaConfig(piConfigPath());
-  registerStraviaWebSearch(pi, config);
+  const search = registerStraviaWebSearch(pi, config);
   registerStraviaCompaction(pi, config);
-  const baseProvider = {
-    name: 'Stravia',
-    api: 'openai-responses',
-    baseUrl: `${config.host}/v1`,
-    apiKey: piLiteralConfigValue(config.apiKey),
-    authHeader: true,
-    headers: { 'X-Stravia-Client': 'pi' },
-    refreshModels: async () => (await fetchStraviaCatalog(config)).models.map(toPiModel),
-  };
   let catalog;
   try {
     catalog = await fetchStraviaCatalog(config);
   } catch (error) {
     // Keep independent web search available during a discovery outage.
-    pi.registerProvider('stravia', { ...baseProvider, models: [] });
+    catalog = { models: [], imageModels: [] };
     pi.on('session_start', (_event, ctx) => {
       ctx.ui.notify(`Stravia: ${error.message}`, 'error');
     });
-    return;
   }
-  registerStraviaImageGeneration(pi, config, catalog.imageModels);
+  const image = registerStraviaImageGeneration(pi, config, catalog.imageModels);
+  const baseUrl = `${config.host}/v1`;
   pi.registerProvider('stravia', {
-    ...baseProvider,
+    name: 'Stravia',
+    api: 'openai-responses',
+    baseUrl,
+    apiKey: piLiteralConfigValue(config.apiKey),
+    authHeader: true,
+    headers: { 'X-Stravia-Client': 'pi' },
+    refreshModels: async () => (await fetchStraviaCatalog(config)).models.map(toPiModel),
+    streamSimple: search || image ? piStraviaStream(pi, baseUrl, search, image) : undefined,
     models: catalog.models.map(toPiModel),
   });
 }

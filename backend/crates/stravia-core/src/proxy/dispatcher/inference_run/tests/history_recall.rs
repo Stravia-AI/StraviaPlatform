@@ -183,7 +183,15 @@ async fn internal_agent_reader_cannot_access_history_for_history_key() {
 /// 显式声明不依赖透明注入；两种入口都必须按 Key 授权展示和执行。
 #[tokio::test]
 async fn history_recall_follows_key_for_explicit_and_transparent_read() {
-    for (explicit, history) in [(true, true), (true, false), (false, true), (false, false)] {
+    for (explicit, granted, skip) in [
+        (true, true, false),
+        (true, false, false),
+        (false, true, false),
+        (false, false, false),
+        (false, true, true),
+        (true, true, true),
+    ] {
+        let history = granted && (explicit || !skip);
         let data_dir = tempfile::tempdir().expect("temporary data directory");
         let gateway = Gateway::new(crate::config::GatewayConfig {
             data_dir: data_dir.path().to_owned(),
@@ -200,7 +208,7 @@ async fn history_recall_follows_key_for_explicit_and_transparent_read() {
                 rpm_limit: None,
                 expires_at: None,
                 transparent_injection_enabled: !explicit,
-                history_recall_enabled: history,
+                history_recall_enabled: granted,
                 spend_limit: None,
             })
             .await
@@ -232,12 +240,15 @@ async fn history_recall_follows_key_for_explicit_and_transparent_read() {
                 defer_loading: None,
             }]);
         }
-        let response = execute_non_stream_request_with_headers(
-            gateway.clone(),
-            bearer_headers(&key.token),
-            request,
-        )
-        .await;
+        let mut headers = bearer_headers(&key.token);
+        if skip {
+            headers.insert(
+                "x-stravia-skip-injection",
+                HeaderValue::from_static("history_recall"),
+            );
+        }
+        let response =
+            execute_non_stream_request_with_headers(gateway.clone(), headers, request).await;
         let status = response.status();
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));

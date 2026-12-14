@@ -678,6 +678,10 @@ pub struct VendorDescriptor {
     /// Older guests omit this field; older hosts never offer the alias.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub supports_tool_feedback: bool,
+    /// 在推理操作中，是否为所有可推理模型保留标准 Responses 生图工具和选择。
+    /// false 表示编码器明确丢弃；旧插件未声明时不可推断其出口行为。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forwards_responses_image_generation: Option<bool>,
     /// Transport shapes owned by this component, selected as `plugin:<name>`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub egress_shapes: Vec<crate::net::EgressShape>,
@@ -810,6 +814,7 @@ mod tests {
             kind,
             providers,
             supports_tool_feedback: false,
+            forwards_responses_image_generation: None,
             egress_shapes: Vec::new(),
         }
     }

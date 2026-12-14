@@ -40,9 +40,42 @@ export default {
     const config = readOpenClawStraviaConfig();
     const baseUrl = `${config.host}/v1`;
     registerOpenClawTools(api, config);
+
+    function wrapStream({ streamFn, config: hostConfig }) {
+      if (!streamFn || (!config.webSearch && !config.imageGeneration)) return;
+      const web = hostConfig?.tools?.web?.search;
+      const media = hostConfig?.agents?.defaults?.mediaModels?.image;
+      const nativeSearch = web?.enabled !== false && web?.provider?.trim().toLowerCase() === 'stravia';
+      const imageModel = typeof media === 'string' ? media.trim()
+        : media?.primary?.trim() || media?.fallbacks?.find(model => model.trim())?.trim();
+      const nativeImage = /^stravia\/.+/i.test(imageModel ?? '');
+
+      // 工具策略、沙箱和压缩都能改变本轮工具；不把声明缓存到模型或会话。
+      function stream(model, context, options) {
+        const tools = context.tools;
+        if (model.provider !== 'stravia' || model.baseUrl !== baseUrl || !tools?.length) {
+          return streamFn(model, context, options);
+        }
+        const search = config.webSearch && tools.some(tool =>
+          (tool.name === openClawSearch.name && tool.label === openClawSearch.label) ||
+          (nativeSearch && tool.name === 'web_search'));
+        const image = config.imageGeneration && tools.some(tool =>
+          (tool.name === openClawImage.name && tool.label === openClawImage.label) ||
+          (nativeImage && tool.name === 'image_generate'));
+        if (!search && !image) return streamFn(model, context, options);
+
+        const headers = straviaSkipHeaders(options?.headers, search, image, model.headers);
+        return streamFn(model, context, { ...options, headers });
+      }
+      stream.preservesGenericCompatibility = true;
+      return stream;
+    }
+
     api.registerProvider({
       id: 'stravia',
       label: 'Stravia',
+      wrapStreamFn: wrapStream,
+      wrapSimpleCompletionStreamFn: wrapStream,
       authScope: 'plugin',
       auth: [],
       resolveSyntheticAuth({ config: hostConfig, providerConfig }) {

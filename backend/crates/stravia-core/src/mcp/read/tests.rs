@@ -32,7 +32,7 @@ async fn invalid_read_arguments_are_actionable_and_redacted() {
     }
 }
 
-fn office_docx_bytes(text: &str) -> bytes::Bytes {
+pub(crate) fn office_docx_bytes(text: &str) -> bytes::Bytes {
     use office_oxide::ir::{DocumentIR, Element, InlineContent, Paragraph, Section, TextSpan};
     let ir = DocumentIR {
         metadata: office_oxide::ir::Metadata {
@@ -111,6 +111,7 @@ async fn document_fixture() -> (
         interaction_id: None,
         principal: Principal::new(key.id),
         read_scope: ReadExposureScope::FULL,
+        generate_scope: stravia_runtime_contract::hook::GenerateExposureScope::FULL,
         cancellation: CancellationToken::new(),
         progress: None,
     };
@@ -151,6 +152,47 @@ async fn office_document_reads_as_extracted_markdown() {
         "extracted Markdown carries the document text: {value}"
     );
     assert_eq!(value["has_more"], false);
+}
+
+#[tokio::test]
+async fn public_office_extraction_needs_fetch_and_document_scope_but_no_image_model() {
+    let (_dir, reader, mut context, _) = document_fixture().await;
+    enable_web_search_gate(&reader.gateway, true).await;
+    let url = "https://8.8.8.8/report.docx";
+    let bytes = office_docx_bytes("Read without a model");
+    let read = ReadTool::with_public_fetcher(
+        &reader.gateway,
+        Arc::new(StubStage1Fetcher::from_items((0..2).map(|_| {
+            (
+                url,
+                Ok(stravia_web_access::fetch::resource::Stage1HttpResponse {
+                    status: 200,
+                    content_type:
+                        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                            .into(),
+                    final_url: url.into(),
+                    headers_waf_challenge: false,
+                    body: bytes.to_vec(),
+                    attempts: 1,
+                    transferred_bytes: bytes.len() as u64,
+                }),
+            )
+        }))),
+    );
+    let result = read
+        .read(json!({"path":url}), context.clone())
+        .await
+        .unwrap();
+    let (value, _) = crate::hook::tool::blocks_to_value(result.content).unwrap();
+    assert!(
+        value["content"]
+            .as_str()
+            .unwrap()
+            .contains("Read without a model")
+    );
+    context.read_scope = ReadExposureScope::new(true, false);
+    let denied = read.read(json!({"path":url}), context).await.unwrap_err();
+    assert!(denied.to_string().contains("not exposed"), "{denied}");
 }
 
 #[tokio::test]
@@ -282,6 +324,7 @@ async fn search_report_delivery_keeps_sources_and_continues_only_the_answer() {
         interaction_id: None,
         principal: Principal::new("owner"),
         read_scope: ReadExposureScope::FULL,
+        generate_scope: stravia_runtime_contract::hook::GenerateExposureScope::FULL,
         cancellation: CancellationToken::new(),
         progress: None,
     };
@@ -298,7 +341,7 @@ async fn search_report_delivery_keeps_sources_and_continues_only_the_answer() {
         }
     });
     let projected = reader
-        .paginate_report(output(complete.clone()), &context)
+        .paginate_report(output(complete.clone()), text::Origin::Query, &context)
         .await
         .unwrap();
     let (first, _) = crate::hook::tool::blocks_to_value(projected.content).unwrap();
@@ -331,7 +374,10 @@ async fn search_report_delivery_keeps_sources_and_continues_only_the_answer() {
         .open(&context.principal, &id)
         .await
         .unwrap();
-    let last = text::read(opened, &next.options).await.unwrap();
+    let snapshot = text::Snapshot::open(opened, ReadExposureScope::FULL)
+        .await
+        .unwrap();
+    let last = text::read(snapshot, &next.options).await.unwrap();
     assert_eq!(
         format!(
             "{}{}",
@@ -374,10 +420,10 @@ impl PublicReadFetcher for RecordingPublicFetcher {
     }
 }
 
-struct RecordingFetchAdapter {
-    id: String,
-    fetched: Arc<parking_lot::Mutex<Vec<String>>>,
-    markdown: String,
+pub(crate) struct RecordingFetchAdapter {
+    pub(crate) id: String,
+    pub(crate) fetched: Arc<parking_lot::Mutex<Vec<String>>>,
+    pub(crate) markdown: String,
 }
 
 #[async_trait]
@@ -435,7 +481,7 @@ impl stravia_web_access::WebProviderAdapter for RecordingFetchAdapter {
     }
 }
 
-async fn enable_web_search_gate(gateway: &crate::Gateway, enabled: bool) {
+pub(crate) async fn enable_web_search_gate(gateway: &crate::Gateway, enabled: bool) {
     stravia_web_search::SettingsWebSearchConfigStore::new(Arc::new(
         crate::web_search::host::SearchSettings(gateway.storage.clone()),
     ))
@@ -572,6 +618,7 @@ async fn search_source_path_resolves_turn_url_follows_final_url_and_applies_sele
         interaction_id: None,
         principal: Principal::new(key.id),
         read_scope: ReadExposureScope::new(true, false),
+        generate_scope: stravia_runtime_contract::hook::GenerateExposureScope::FULL,
         cancellation: CancellationToken::new(),
         progress: None,
     };
@@ -896,6 +943,7 @@ async fn web_read_context(gateway: &crate::Gateway) -> ToolExecutionContext {
         interaction_id: None,
         principal: Principal::new(key.id),
         read_scope: ReadExposureScope::new(true, false),
+        generate_scope: stravia_runtime_contract::hook::GenerateExposureScope::FULL,
         cancellation: CancellationToken::new(),
         progress: None,
     }

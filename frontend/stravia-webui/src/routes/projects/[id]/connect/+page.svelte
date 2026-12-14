@@ -596,9 +596,9 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
 
         <Tabs.Content value="cli" class="mt-5 min-h-0 data-active:flex data-active:flex-col">
           <div
-            class="grid gap-6 @min-[68rem]/connect:min-h-0 @min-[68rem]/connect:flex-1 @min-[68rem]/connect:grid-cols-[minmax(20rem,24rem)_minmax(0,1fr)] @min-[68rem]/connect:grid-rows-[minmax(0,1fr)]">
+            class="grid grid-cols-1 gap-6 @min-[68rem]/connect:min-h-0 @min-[68rem]/connect:flex-1 @min-[68rem]/connect:grid-cols-[minmax(20rem,24rem)_minmax(0,1fr)] @min-[68rem]/connect:grid-rows-[minmax(0,1fr)]">
             <section
-              class="min-w-0 space-y-5 @min-[68rem]/connect:min-h-0 @min-[68rem]/connect:overflow-y-auto"
+              class="contents min-w-0 @min-[68rem]/connect:block @min-[68rem]/connect:min-h-0 @min-[68rem]/connect:space-y-5 @min-[68rem]/connect:overflow-y-auto"
               aria-labelledby="cli-controls-title">
               <h2 id="cli-controls-title" class="sr-only">{m.connect_client_setup()}</h2>
               <SettingsSection id="connect-cli-base" title={m.connect_section_base()}>
@@ -712,7 +712,6 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
                 toolId={cliToolId}
                 toolName={selectedTool.name}
                 {host}
-                apiKey={selectedCliKey}
                 {webSearchStatus}
                 onNavigate={() => saveConnectDraft(false)} />
             </section>

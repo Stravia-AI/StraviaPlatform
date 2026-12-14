@@ -589,6 +589,7 @@ mod tests {
             kind,
             providers,
             supports_tool_feedback: false,
+            forwards_responses_image_generation: None,
             egress_shapes: Vec::new(),
         }
     }

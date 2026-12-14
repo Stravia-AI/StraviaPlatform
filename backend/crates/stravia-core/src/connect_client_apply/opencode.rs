@@ -6,8 +6,8 @@ use serde_json::{Map as JsonMap, Value as JsonValue, json};
 
 use super::extension::{self, conflict};
 use super::support::{
-    ConfigPaths, error, input_modalities, json_plan, output_modalities, parse_json,
-    upsert_json_path, xdg_config_root,
+    ConfigPaths, ensure_json_object_field, error, input_modalities, json_plan, output_modalities,
+    parse_json, xdg_config_root,
 };
 use super::{
     ConnectClientApplyError, ConnectClientApplyInput, ConnectClientApplyPlan,
@@ -137,17 +137,36 @@ pub(super) fn plan(
             "apiKey": input.api_key,
         },
     });
-    upsert_json_path(
-        &mut document,
-        &["provider", "stravia"],
-        provider.clone(),
-        &path,
-    )?;
+    let providers = ensure_json_object_field(&mut document, "provider", &path)?;
+    let stravia = ensure_json_object_field(providers, "stravia", &path)?;
+    let mut previous = std::mem::replace(stravia, provider.clone());
+    // Only carry headers forward on matching models. Replacing the rest of the
+    // catalog removes stale models and reasoning defaults when access changes.
+    preserve_headers(&mut previous, stravia);
+    if let Some(models) = previous
+        .get_mut("models")
+        .and_then(JsonValue::as_object_mut)
+    {
+        for (id, old) in models {
+            if let Some(current) = stravia["models"].get_mut(id) {
+                preserve_headers(old, current);
+            }
+        }
+    }
     json_plan(
         path,
         document,
         json!({ "provider": { "stravia": provider } }),
     )
+}
+
+fn preserve_headers(previous: &mut JsonValue, current: &mut JsonValue) {
+    if let Some(headers) = previous.get_mut("headers") {
+        current["headers"] = headers.take();
+    }
+    if let Some(headers) = previous.pointer_mut("/options/headers") {
+        current["options"]["headers"] = headers.take();
+    }
 }
 
 fn open_responses_models(input: &ConnectClientApplyInput) -> JsonValue {
@@ -351,6 +370,24 @@ mod tests {
             image_generation: false,
             compaction_model: None,
         });
+        // Even an otherwise exact match isn't safe to remove if the user added headers.
+        let mut customized: Value = serde_json::from_slice(&legacy_bytes).unwrap();
+        customized["provider"]["stravia"]["options"]["headers"] = json!({
+            "X-Stravia-Skip-Injection": "web_search.query",
+            "X-Workspace": "private-workspace"
+        });
+        let error = plugin(
+            &input,
+            &ConfigPaths::Local(&env),
+            &BTreeMap::from([(
+                legacy_path.clone(),
+                serde_json::to_vec(&customized).unwrap(),
+            )]),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "merge_error");
+        assert!(!error.message.contains("private-workspace"));
+
         let migrated = plugin(
             &input,
             &ConfigPaths::Local(&env),

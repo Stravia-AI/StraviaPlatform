@@ -187,6 +187,10 @@ impl GenerationChainWrite {
         }
         self.provider_context = Some(ProviderHistoryContext {
             hash,
+            controls:
+                stravia_runtime_contract::protocol::ir::canonical::history_request_controls_hash(
+                    request,
+                ),
             items: request.items.len() + response.items.len(),
             reasoning: request.reasoning.clone(),
         });
@@ -246,7 +250,7 @@ impl GenerationChainWrite {
             }
             (hash, self.request.items.len() + response.items.len())
         });
-        let (effective_state, upstream_response_id) = match source {
+        let (mut effective_state, upstream_response_id) = match source {
             GenerationSource::Target(source) => (
                 GenerationChainState::from_request_with_context(
                     &self.request,
@@ -278,6 +282,11 @@ impl GenerationChainWrite {
                 None,
             ),
         };
+        // 上游续接证明使用实际发送的工具；可继承的请求仍只保留客户端声明。
+        if let Some(provider) = &self.provider_context {
+            effective_state.canonical_controls_fingerprint =
+                stravia_runtime_contract::protocol::ir::canonical::hash_hex(&provider.controls);
+        }
         let projected = match project_client_commit_cached(
             &self.parent,
             &self.request_delta,

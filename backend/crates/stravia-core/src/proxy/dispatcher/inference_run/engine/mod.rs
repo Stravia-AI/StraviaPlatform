@@ -633,6 +633,21 @@ fn prepare_orchestration<'a>(
             .take::<IngressObserver>()
             .expect("Inference Run ingress observer");
         ingress_observer.set_model(&request.model);
+        let mut allowed = match crate::proxy::skip_injection::parse(&headers) {
+            Ok(allowed) => allowed,
+            Err(message) => {
+                return OrchestrationPreparation::Finished(reject_before_admission(
+                    &mut Some(ingress_observer),
+                    "request",
+                    "invalid_skip_injection",
+                    coded_error_response(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_skip_injection",
+                        message,
+                    ),
+                ));
+            }
+        };
         let mut request = request;
         request.meta.source_protocol.get_or_insert(ingress);
         request.normalize_parameters();
@@ -1196,15 +1211,18 @@ fn prepare_orchestration<'a>(
             phase.finish();
             return OrchestrationPreparation::Finished(response);
         }
-        let transparent_injections = crate::proxy::security::Security::new(gw.storage.auth())
-            .authorize_transparent_injections(&principal)
-            .await
-            .ok()
-            .map(Into::into);
-        let project_id = gw
-            .effective_project_config()
-            .resolve_project_id_for_principal(&principal)
-            .await;
+        // 生成链已恢复继承与重置。原生查询单独交由 WebSearchHook，不包含网页读取。
+        if stravia_web_search::native_web_search_requested(&request) {
+            allowed.read = allowed.read.intersection(
+                stravia_runtime_contract::hook::ReadExposureScope::branches(
+                    false, true, true, true,
+                )
+                .with_history(),
+            );
+        }
+        // 同一次准入取得 Key 偏好和项目，避免请求中途改绑时混用两份配置。
+        let transparent_injections =
+            Some(allowed.intersection(authenticated_principal.injections.into()));
         let session_context = stravia_runtime_contract::hook::SessionContext {
             tools_fixed: false,
             request_id: ctx.request_id.clone(),
@@ -1643,6 +1661,7 @@ async fn acquire_turn(input: AcquireTurnInput<'_>) -> Result<ModelTurn, RoundOut
         )
         .with_extra_headers(forwarded_client_headers(headers))
         .with_lineage(lineage);
+    turn_input.client_tools = Some(run.client_tool_plan());
     if let Some(alias) = run.offer_tool_feedback(request) {
         turn_input = turn_input.with_tool_feedback_alias(alias);
     }
@@ -1667,8 +1686,9 @@ async fn acquire_turn(input: AcquireTurnInput<'_>) -> Result<ModelTurn, RoundOut
     drop(span);
     let turn = first_attempt.map_err(model_turn_execute_failure)?;
     if let Some(write) = generation.write.as_mut() {
-        let client_view =
+        let mut client_view =
             crate::history_marker::client_shaped_request(effective_request, write.request());
+        run.restore_client_tools(&mut client_view, write.request());
         write.observe_effective(client_view);
     }
     Ok(turn)

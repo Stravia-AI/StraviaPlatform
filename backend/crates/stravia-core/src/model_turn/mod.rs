@@ -201,7 +201,7 @@ use crate::interaction_observation::RunObserver;
 use stravia_runtime_contract::CancellationToken;
 use stravia_runtime_contract::Deadline;
 use stravia_runtime_contract::Principal;
-use stravia_runtime_contract::hook::RouteContext;
+use stravia_runtime_contract::hook::{GenerateExposureScope, ReadExposureScope, RouteContext};
 use stravia_runtime_contract::protocol::ir::AiRequest;
 #[cfg(any(test, feature = "test-support"))]
 use stravia_runtime_contract::protocol::ir::{AiResponse, AiStreamDelta};
@@ -250,7 +250,57 @@ pub(crate) fn new_tool_feedback_alias() -> String {
     )
 }
 
+/// 从恢复继承后的客户端请求提取，不从改写后的隐藏轮次反推。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NativeImageIntent {
+    Absent,
+    Optional,
+    Forced,
+}
+
+impl NativeImageIntent {
+    pub(crate) fn from_request(request: &AiRequest) -> Self {
+        use stravia_runtime_contract::protocol::ir::{NativeToolKind, ToolChoice};
+        if matches!(
+            request.tool_choice,
+            Some(ToolChoice::Native(NativeToolKind::ImageGeneration))
+        ) {
+            Self::Forced
+        } else if stravia_protocol_codec::codec::open_responses::hosted_image_generation_requested(
+            request,
+        ) {
+            if matches!(request.tool_choice, Some(ToolChoice::Required))
+                && request.tools.as_ref().is_none_or(Vec::is_empty)
+                && request.parameters.native_tools.iter().all(|tool| {
+                    matches!(
+                        tool,
+                        stravia_runtime_contract::protocol::ir::NativeTool::ImageGeneration(_)
+                    )
+                })
+            {
+                Self::Forced
+            } else {
+                Self::Optional
+            }
+        } else {
+            Self::Absent
+        }
+    }
+}
+
+/// 仅客户端推理携带；不写入可继承参数或 Vendor metadata。
+pub(crate) struct ClientToolPlan {
+    pub read: ReadExposureScope,
+    /// Hook 授权的完整候选列表；每次尝试按实际出口独立投影。
+    pub generation_models: Option<Arc<crate::media_generation::config::AvailableGenerationModels>>,
+    pub generate_declared: bool,
+    pub native_image: NativeImageIntent,
+    pub activity_title: bool,
+}
+
+/// 模型轮次输入。客户端工具计划在同一轮所有目标尝试间共享。
 pub struct TurnInput {
+    pub(crate) client_tools: Option<ClientToolPlan>,
     /// Offered only by an enclosing loop that can handle an error-only tool result.
     pub(crate) tool_feedback_alias: Option<String>,
     pub purpose: ModelTurnPurpose,
@@ -277,6 +327,7 @@ impl TurnInput {
         let mut request = request.into();
         Arc::make_mut(&mut request).normalize_parameters();
         Self {
+            client_tools: None,
             tool_feedback_alias: None,
             purpose: ModelTurnPurpose::Generation,
             principal,
@@ -490,7 +541,9 @@ impl TargetIdentity {
     }
 }
 
+/// 已选定 Target 的模型轮次；执行范围对应最终提供给该 Target 的工具。
 pub struct ModelTurn {
+    pub(crate) generate_scope: GenerateExposureScope,
     pub(crate) tool_feedback_enabled: bool,
     pub(crate) model_turn_id: String,
     pub(crate) provider_request: Arc<AiRequest>,
@@ -509,6 +562,7 @@ impl ModelTurn {
     ) -> Self {
         let events = events.into_iter().collect::<Vec<_>>();
         Self {
+            generate_scope: GenerateExposureScope::default(),
             tool_feedback_enabled: false,
             model_turn_id: stravia_runtime_contract::identifier::new_type_id(
                 stravia_runtime_contract::identifier::prefix::TRN,

@@ -87,6 +87,7 @@ pub fn descriptor() -> VendorDescriptor {
         .collect();
     VendorDescriptor {
         supports_tool_feedback: true,
+        forwards_responses_image_generation: Some(false),
         egress_shapes: vec![
             serde_json::from_str(include_str!("../egress-shape.json"))
                 .expect("valid Antigravity egress shape"),

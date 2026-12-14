@@ -1,5 +1,40 @@
 import { readFile as readConfigFile } from 'node:fs/promises';
 
+// Only augment the model request. Never store session-specific choices in the catalog.
+function straviaSkipHeaders(headers, search, image, defaults) {
+  if (!search && !image) return headers;
+  const name = 'X-Stravia-Skip-Injection';
+  const match = key => key.toLowerCase() === 'x-stravia-skip-injection';
+  const key = Object.keys(headers ?? {}).find(match) ?? Object.keys(defaults ?? {}).find(match) ?? name;
+  const existing = headers?.[key] ?? defaults?.[key];
+  if (existing?.split(',').some(value => value.trim() === '*')) return headers;
+  const values = existing == null ? [] : [existing];
+  if (search) values.push('web_search.query');
+  if (image) values.push('media_generation.image');
+  return { ...headers, [key]: values.join(', ') };
+}
+
+// Pi's before_provider_request and OpenCode's agent permissions can change the
+// tools after registration. Inspect only this provider's final SDK request.
+function straviaModelFetch(baseURL, tools, send = fetch) {
+  const responses = `${baseURL}/responses`;
+  const chat = `${baseURL}/chat/completions`;
+  return (input, init) => {
+    const url = String(input);
+    if ((url !== responses && url !== chat) || typeof init?.body !== 'string') return send(input, init);
+    const { tools: offered, tool_choice: choice } = JSON.parse(init.body);
+    if (choice === 'none') return send(input, init);
+    const forced = choice?.name ?? choice?.function?.name;
+    const active = name => tools[name] && (!forced || name === forced) && offered?.some(t =>
+      t.type === 'function' && (url === responses ? t.name : t.function?.name) === name);
+    const search = active('web_search');
+    const image = active('generate_image');
+    if (!search && !image) return send(input, init);
+    const headers = straviaSkipHeaders(Object.fromEntries(new Headers(init.headers)), search, image);
+    return send(input, { ...init, headers, redirect: 'error' });
+  };
+}
+
 // Callers resolve this path from the user's client directory, never the workspace.
 async function readStraviaConfig(path) {
   return parseStraviaConfig(await readConfigFile(path, 'utf8'), path);

@@ -168,9 +168,6 @@ impl HookSession for WebSearchHookSession {
                     Ok(filters) => filters,
                     Err(message) => return Ok(reject(400, "invalid_input", &message)),
                 };
-                if let Some(batch) = client_web_search_precedence(current) {
-                    return Ok(batch);
-                }
                 if native.is_none() {
                     return Ok(ActionBatch::default());
                 }
@@ -207,7 +204,7 @@ impl HookSession for WebSearchHookSession {
                         )),
                     )));
                 }
-                actions.push(HookAction::expose_read(ReadExposureScope::new(true, false)));
+                actions.push(HookAction::expose_read(ReadExposureScope::QUERY_ONLY));
                 Ok(ActionBatch { actions })
             }
             HookEvent::Request { current, .. } if self.native_filters.is_some() => {
@@ -303,42 +300,6 @@ fn native_web_search_tool(
             NativeTool::WebSearch(tool) => Some(tool),
             _ => None,
         })
-}
-
-fn client_web_search_precedence(
-    request: &stravia_runtime_contract::protocol::ir::AiRequest,
-) -> Option<ActionBatch> {
-    let client_owns_web_search = request
-        .tools
-        .iter()
-        .flatten()
-        .any(|tool| tool.name == PUBLIC_WEB_SEARCH_TOOL_NAME);
-    if !client_owns_web_search {
-        return None;
-    }
-
-    if !native_web_search_requested(request) {
-        return Some(ActionBatch::default());
-    }
-
-    let mut parameters = request.parameters.clone();
-    parameters
-        .native_tools
-        .retain(|tool| !matches!(tool, NativeTool::WebSearch(_)));
-    let mut actions = vec![HookAction::PatchRequest(Box::new(
-        stravia_runtime_contract::hook::RequestPatch::SetParameters(Box::new(parameters)),
-    ))];
-    if matches!(
-        &request.tool_choice,
-        Some(ToolChoice::Native(NativeToolKind::WebSearch))
-    ) {
-        actions.push(HookAction::PatchRequest(Box::new(
-            stravia_runtime_contract::hook::RequestPatch::SetToolChoice(Some(ToolChoice::Named {
-                name: PUBLIC_WEB_SEARCH_TOOL_NAME.into(),
-            })),
-        )));
-    }
-    Some(ActionBatch { actions })
 }
 
 #[derive(Default)]
@@ -485,7 +446,7 @@ pub fn output_schema() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use stravia_runtime_contract::protocol::ir::{AiItem, AiRequest, ToolSpec};
+    use stravia_runtime_contract::protocol::ir::{AiItem, AiRequest};
 
     #[test]
     fn native_blocked_domain_filters_are_rejected_as_unsupported() {
@@ -670,75 +631,6 @@ mod tests {
                 .await
                 .is_none()
         );
-    }
-
-    fn client_web_search_request() -> AiRequest {
-        let mut request = AiRequest::new("model", Vec::<AiItem>::new());
-        request.tools = Some(vec![ToolSpec {
-            name: PUBLIC_WEB_SEARCH_TOOL_NAME.into(),
-            description: None,
-            parameters: serde_json::json!({"type": "object"}),
-            strict: None,
-            defer_loading: None,
-        }]);
-        request
-    }
-
-    #[test]
-    fn client_function_wins_over_native_web_search_declaration() {
-        let mut request = client_web_search_request();
-        request
-            .parameters
-            .native_tools
-            .push(NativeTool::WebSearch(WebSearchTool::default()));
-        request
-            .parameters
-            .native_tools
-            .push(NativeTool::CodeExecution(
-                stravia_runtime_contract::protocol::ir::CodeExecutionTool::default(),
-            ));
-        request.tool_choice = Some(ToolChoice::Native(NativeToolKind::WebSearch));
-
-        let batch = client_web_search_precedence(&request).expect("client-owned collision");
-
-        assert_eq!(batch.actions.len(), 2);
-        assert!(
-            batch
-                .actions
-                .iter()
-                .all(|action| !matches!(action, HookAction::Reject(_)))
-        );
-        assert!(batch.actions.iter().any(|action| matches!(
-            action,
-            HookAction::PatchRequest(patch)
-                if matches!(
-                    patch.as_ref(),
-                    stravia_runtime_contract::hook::RequestPatch::SetParameters(parameters)
-                        if matches!(
-                            parameters.native_tools.as_slice(),
-                            [NativeTool::CodeExecution(_)]
-                        )
-                )
-        )));
-        assert!(batch.actions.iter().any(|action| matches!(
-            action,
-            HookAction::PatchRequest(patch)
-                if matches!(
-                    patch.as_ref(),
-                    stravia_runtime_contract::hook::RequestPatch::SetToolChoice(
-                        Some(ToolChoice::Named { name })
-                    ) if name == PUBLIC_WEB_SEARCH_TOOL_NAME
-                )
-        )));
-    }
-
-    #[test]
-    fn client_function_suppresses_transparent_web_search_injection() {
-        let request = client_web_search_request();
-
-        let batch = client_web_search_precedence(&request).expect("client-owned collision");
-
-        assert!(batch.actions.is_empty());
     }
 
     struct ReadySearchHost;

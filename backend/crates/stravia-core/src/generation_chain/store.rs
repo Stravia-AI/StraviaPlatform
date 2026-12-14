@@ -2059,7 +2059,6 @@ impl GenerationChainStore {
             effective_state.context_messages = effective_request.items.len();
             effective_state.append_output(&response);
         }
-        effective_state.refresh_request_semantics(&effective_request);
         if !effective_inline
             && let Some(proof) =
                 effective_request

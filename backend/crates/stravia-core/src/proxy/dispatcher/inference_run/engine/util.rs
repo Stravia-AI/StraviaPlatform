@@ -55,6 +55,7 @@ fn should_forward_client_header(name: &str) -> bool {
             | "openai-project"
             | "x-organization-id"
             | "x-claude-code-routing"
+            | crate::proxy::skip_injection::HEADER
             // Hop-by-hop / transport-managed headers.
             | "connection"
             | "keep-alive"

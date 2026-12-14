@@ -361,6 +361,7 @@ impl Operation<'_, '_> {
             prepared.route.egress,
             execution_handle.protocol(),
             operation_cancellation,
+            prepared.read_scope,
         )
         .await
         .map_err(|error| {

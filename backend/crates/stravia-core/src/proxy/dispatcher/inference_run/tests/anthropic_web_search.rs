@@ -4,11 +4,16 @@ use axum::response::IntoResponse;
 use serde_json::{Value, json};
 
 /// External Web Search upstream stub speaking the DeepSeek Responses SSE search contract.
-async fn serve_external_search_upstream(url: String, title: String) -> String {
+async fn serve_external_search_upstream(
+    url: String,
+    title: String,
+    calls: Arc<AtomicUsize>,
+) -> String {
     #[derive(Clone)]
     struct SearchUpstreamState {
         url: String,
         title: String,
+        calls: Arc<AtomicUsize>,
     }
 
     async fn handle_models() -> impl IntoResponse {
@@ -18,6 +23,7 @@ async fn serve_external_search_upstream(url: String, title: String) -> String {
     }
 
     async fn handle_responses(State(state): State<SearchUpstreamState>) -> impl IntoResponse {
+        state.calls.fetch_add(1, Ordering::Relaxed);
         let source = json!({
             "type": "url",
             "url": state.url,
@@ -82,7 +88,7 @@ async fn serve_external_search_upstream(url: String, title: String) -> String {
     let app = Router::new()
         .route("/models", axum::routing::get(handle_models))
         .route("/responses", axum::routing::post(handle_responses))
-        .with_state(SearchUpstreamState { url, title });
+        .with_state(SearchUpstreamState { url, title, calls });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind external search upstream");
@@ -176,10 +182,10 @@ fn parse_sse_events(raw: &str) -> Vec<(String, Value)> {
     events
 }
 
-async fn setup_web_search_gateway(
+pub(super) async fn setup_web_search_gateway(
     stub_url: &str,
     stub_title: &str,
-) -> (Gateway, tempfile::TempDir) {
+) -> (Gateway, tempfile::TempDir, Arc<AtomicUsize>) {
     let data_dir = tempfile::tempdir().expect("temp data dir");
     let gateway = crate::GatewayBuilder::new(crate::config::GatewayConfig {
         data_dir: data_dir.path().to_path_buf(),
@@ -189,8 +195,10 @@ async fn setup_web_search_gateway(
     .await
     .expect("Gateway");
     let admin = gateway.admin();
+    let calls = Arc::new(AtomicUsize::new(0));
     let search_base_url =
-        serve_external_search_upstream(stub_url.to_owned(), stub_title.to_owned()).await;
+        serve_external_search_upstream(stub_url.to_owned(), stub_title.to_owned(), calls.clone())
+            .await;
     let search_provider = admin
         .create_provider(CreateProvider {
             name: Some("DeepSeek External Search".into()),
@@ -257,7 +265,7 @@ async fn setup_web_search_gateway(
         })
         .await
         .expect("enable web search");
-    (gateway, data_dir)
+    (gateway, data_dir, calls)
 }
 
 #[tokio::test]
@@ -344,7 +352,7 @@ async fn claude_code_anthropic_streaming_native_web_search_and_multiturn_replay(
 
     let stub_url = "https://8.8.8.8/stravia-release";
     let stub_title = "Stravia Release Notes";
-    let (gateway, data_dir) = setup_web_search_gateway(stub_url, stub_title).await;
+    let (gateway, data_dir, calls) = setup_web_search_gateway(stub_url, stub_title).await;
     let admin = gateway.admin();
     let provider = admin
         .create_provider(CreateProvider {
@@ -719,14 +727,99 @@ async fn claude_code_anthropic_streaming_native_web_search_and_multiturn_replay(
         );
     }
 
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
     close_test_gateway(gateway, data_dir).await;
+}
+
+#[tokio::test]
+async fn decoded_search_tools_share_one_query_and_keep_independent_web_fetch() {
+    let (gateway, dir, calls) = setup_web_search_gateway("https://8.8.8.8/doc", "Doc").await;
+    let cases = [
+        (
+            "/v1/responses",
+            json!({"input":"lookup", "tools":[{"type":"web_search"}]}),
+        ),
+        (
+            "/v1/responses",
+            json!({"input":"lookup", "tools":[{"type":"web_search_preview"}]}),
+        ),
+        (
+            "/v1/chat/completions",
+            json!({"messages":[{"role":"user","content":"lookup"}],"web_search_options":{}}),
+        ),
+        (
+            "/v1beta/models/search-parent:generateContent",
+            json!({"contents":[{"role":"user","parts":[{"text":"lookup"}]}],"tools":[{"googleSearch":{}}]}),
+        ),
+    ];
+    let mut call = openai_response("");
+    call["choices"][0]["message"]["tool_calls"] = json!([{
+        "id":"call_query", "type":"function", "function":{"name":"StraviaRead",
+        "arguments":json!({"path":"stravia://search","body":{"question":"lookup"}}).to_string()}
+    }]);
+    call["choices"][0]["finish_reason"] = json!("tool_calls");
+    let replies = cases
+        .iter()
+        .flat_map(|_| [call.clone(), openai_response("grounded answer")])
+        .collect();
+    let (url, _, requests) = serve_openai_sequence_with_requests(replies).await;
+    configure_route_with_id(&gateway, "search-parent", &[url]).await;
+    let key = gateway
+        .admin()
+        .create_api_key(crate::db::models::CreateApiKey {
+            key: None,
+            name: "Native search".into(),
+            rpm_limit: None,
+            expires_at: None,
+            project_id: None,
+            history_recall_enabled: false,
+            transparent_injection_enabled: true,
+            spend_limit: None,
+        })
+        .await
+        .unwrap();
+    for (i, (path, mut body)) in cases.into_iter().enumerate() {
+        if !path.starts_with("/v1beta") {
+            body["model"] = "search-parent".into();
+        }
+        let response = crate::proxy::server::create_router(gateway.clone())
+            .oneshot(
+                Request::post(path)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, format!("Bearer {}", key.token))
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert_eq!(status, StatusCode::OK, "{path}: {text}");
+        assert!(text.contains("grounded answer"), "{text}");
+        assert_eq!(calls.load(Ordering::Relaxed), i + 1, "{path}");
+        let observed = requests.lock();
+        assert_eq!(observed.len(), 2 * (i + 1));
+        for wire in &observed[i * 2..] {
+            let sent: Value = serde_json::from_str(wire.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert!(sent.get("web_search_options").is_none());
+            let tools = sent["tools"].as_array().unwrap();
+            assert_eq!(tools.len(), 1, "{sent}");
+            let read = &tools[0]["function"];
+            assert_eq!(read["name"], "StraviaRead");
+            let description = read["description"].as_str().unwrap();
+            assert_eq!(description.matches("stravia://search").count(), 1);
+            assert!(description.contains("/sources/"));
+        }
+    }
+    close_test_gateway(gateway, dir).await;
 }
 
 #[tokio::test]
 async fn anthropic_native_web_search_cross_protocol_openai_upstream_non_stream() {
     let stub_url = "https://8.8.8.8/allowed-doc";
     let stub_title = "Allowed Host Doc";
-    let (gateway, data_dir) = setup_web_search_gateway(stub_url, stub_title).await;
+    let (gateway, data_dir, calls) = setup_web_search_gateway(stub_url, stub_title).await;
 
     let mut search_call = openai_response("");
     search_call["choices"][0]["message"]["tool_calls"] = json!([{
@@ -757,7 +850,7 @@ async fn anthropic_native_web_search_cross_protocol_openai_upstream_non_stream()
             rpm_limit: None,
             expires_at: None,
             history_recall_enabled: false,
-            transparent_injection_enabled: false,
+            transparent_injection_enabled: true,
             spend_limit: None,
         })
         .await
@@ -770,6 +863,7 @@ async fn anthropic_native_web_search_cross_protocol_openai_upstream_non_stream()
                 .header("content-type", "application/json")
                 .header("anthropic-version", "2023-06-01")
                 .header("x-api-key", &key.token)
+                .header("X-Stravia-Skip-Injection", "web_search.query")
                 .body(Body::from(
                     json!({
                         "model": "openai-backed-claude",
@@ -837,11 +931,13 @@ async fn anthropic_native_web_search_cross_protocol_openai_upstream_non_stream()
             round0.get("web_search_options").is_none(),
             "OpenAI upstream must not receive web_search_options: {round0}"
         );
-        assert!(
-            round0["tools"]
-                .as_array()
-                .is_some_and(|tools| tools.iter().any(|t| t["function"]["name"] == "StraviaRead"))
-        );
+        let tools = round0["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["function"]["name"], "StraviaRead");
+        assert!(!recorded.iter().any(|wire| {
+            wire.to_ascii_lowercase()
+                .contains("x-stravia-skip-injection")
+        }));
         let round1: Value =
             serde_json::from_str(recorded[1].split_once("\r\n\r\n").unwrap().1).unwrap();
         assert!(
@@ -852,5 +948,6 @@ async fn anthropic_native_web_search_cross_protocol_openai_upstream_non_stream()
         );
     }
 
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
     close_test_gateway(gateway, data_dir).await;
 }

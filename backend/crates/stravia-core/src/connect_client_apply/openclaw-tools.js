@@ -1,9 +1,13 @@
 import { createWebSearchProviderContractFields } from 'openclaw/plugin-sdk/provider-web-search-contract';
 
+// OpenClaw 把插件工具投影为模型工具时保留 label，但不再携带 pluginId。
+const openClawSearch = { name: 'stravia_web_search', label: 'Stravia Web Search' };
+const openClawImage = { name: 'generate_image', label: 'Stravia Generate Image' };
+
 // 原生搜索只接受用户显式选择，不参与凭据自动探测。独立工具不占用内置 web_search。
 function registerOpenClawSearch(api, config) {
-  const { label, description, parameters, execute } = straviaWebSearchTool(config);
-  api.registerTool({ name: 'stravia_web_search', label, description, parameters, execute }, { workspaceAccess: false });
+  const { description, parameters, execute } = straviaWebSearchTool(config);
+  api.registerTool({ ...openClawSearch, description, parameters, execute }, { workspaceAccess: false });
   api.registerWebSearchProvider({
     id: 'stravia', label: 'Stravia', hint: 'Use the project and API key in stravia.json.',
     requiresCredential: false, envVars: [], placeholder: 'stravia.json', signupUrl: config.host,
@@ -59,7 +63,7 @@ function registerOpenClawImages(api, config) {
   api.registerTool(ctx => {
     if (ctx.sandboxed || ctx.sandbox) return null;
     return {
-      name: 'generate_image', label: 'Generate Image',
+      ...openClawImage,
       description: 'Call with no arguments to list Stravia image model IDs. Supply model and prompt to generate one image or edit ordered reference_images. Returns a preview and temporary file path.',
       parameters: { type: 'object', additionalProperties: false, properties: straviaImageProperties() },
       async execute(_id, args, signal) {
@@ -76,7 +80,7 @@ function registerOpenClawImages(api, config) {
         return generateStraviaImage(config, allowed, args, signal, { cwd });
       },
     };
-  }, { name: 'generate_image', workspaceAccess: 'execute' });
+  }, { name: openClawImage.name, workspaceAccess: 'execute' });
 }
 
 function registerOpenClawTools(api, config) {

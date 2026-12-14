@@ -112,6 +112,7 @@ async fn antigravity_discovered_search_route_through_stravia_read() -> anyhow::R
         ToolExecutionContext {
             request_id: "search-acceptance".into(), run_id: "search-acceptance".into(),
             interaction_id: None, principal: Principal::new(key.id), read_scope: ReadExposureScope::FULL,
+            generate_scope: stravia_runtime_contract::hook::GenerateExposureScope::FULL,
             cancellation: CancellationToken::new(), progress: None,
         },
     ).await?;
