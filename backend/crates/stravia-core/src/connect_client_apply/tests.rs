@@ -81,7 +81,8 @@ fn extension_installations_preserve_settings_and_reject_edited_files() {
             .map(|file| (PathBuf::from(file.path), file.bytes))
             .collect();
         for file in &portable.downloads {
-            let path = home.path().join(file.path.strip_prefix("~/").unwrap());
+            let path =
+                super::support::join_relative(home.path(), file.path.strip_prefix("~/").unwrap());
             if path.ends_with("stravia.json") {
                 assert_eq!(snapshot[&path], file.content.as_bytes());
             } else {
@@ -173,7 +174,7 @@ fn hermes_install_keeps_custom_auxiliary_tasks_and_respects_disabled_plugins() {
     use super::OmpOptions;
     let home = tempfile::tempdir().unwrap();
     let env = environment(home.path());
-    let path = home.path().join(".hermes/config.yaml");
+    let path = home.path().join(".hermes").join("config.yaml");
     let mut input = standard_input(ConnectClientId::HermesAgent);
     input.omp = Some(OmpOptions {
         web_search: true,

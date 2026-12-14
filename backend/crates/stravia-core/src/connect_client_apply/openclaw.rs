@@ -64,7 +64,10 @@ pub(super) fn plugin(
             ConfigPaths::Local(env) | ConfigPaths::Inspect(env)
                 if !user_home(env).is_ok_and(|home| root == home.join(".openclaw")) =>
             {
-                root.join("extensions/stravia").display().to_string()
+                paths
+                    .join(&root, "extensions/stravia")
+                    .display()
+                    .to_string()
             }
             _ => "~/.openclaw/extensions/stravia".to_owned(),
         };
@@ -271,7 +274,7 @@ mod tests {
         let provider = &native["models"]["providers"]["stravia"];
         assert_eq!(provider["baseUrl"], "http://127.0.0.1:7666/v1");
         assert!(!planned_text(&plan, "openclaw.json").contains(&input.api_key));
-        let path = home.path().join(".openclaw/openclaw.json");
+        let path = home.path().join(".openclaw").join("openclaw.json");
         let mut other = native;
         other["models"]["providers"]["stravia"]["baseUrl"] = json!("https://other.invalid/v1");
         files.insert(path, serde_json::to_vec(&other).unwrap());
@@ -331,7 +334,7 @@ mod tests {
         assert_eq!(merged["plugins"]["allow"], original["plugins"]["allow"]);
         assert_eq!(
             merged["plugins"]["load"]["paths"],
-            json!([root.join("extensions/stravia"), "~/other"])
+            json!([root.join("extensions").join("stravia"), "~/other"])
         );
         assert_eq!(
             planned_text(&migrate(&merged).unwrap(), "openclaw.json"),

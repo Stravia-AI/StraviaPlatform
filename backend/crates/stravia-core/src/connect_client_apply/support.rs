@@ -17,11 +17,18 @@ pub(super) enum ConfigPaths<'a> {
     Portable,
 }
 
+pub(super) fn join_relative(root: &Path, relative: &str) -> PathBuf {
+    relative
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .fold(root.to_path_buf(), |path, segment| path.join(segment))
+}
+
 impl ConfigPaths<'_> {
     pub(super) fn join(&self, root: &Path, name: &str) -> PathBuf {
         match self {
             Self::Portable => PathBuf::from(format!("{}/{name}", root.display())),
-            _ => root.join(name),
+            _ => join_relative(root, name),
         }
     }
 
@@ -396,7 +403,7 @@ pub(super) fn configured_root(
     {
         PathBuf::from(configured)
     } else {
-        user_home(environment)?.join(default_directory)
+        join_relative(&user_home(environment)?, default_directory)
     };
     require_absolute_root(root, variable)
 }

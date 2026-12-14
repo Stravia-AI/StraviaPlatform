@@ -234,7 +234,7 @@ pub(super) fn plan(
         None
     };
     for (index, &(name, source)) in assets.iter().enumerate() {
-        let path = root.join(name);
+        let path = paths.join(&root, name);
         if let Some(bytes) = existing.get(&path)
             && bytes != source.as_bytes()
         {
@@ -351,7 +351,7 @@ mod tests {
             let mut config: Config = serde_json::from_slice(bytes).unwrap();
             config.compaction_model = Some("route-one".into());
             *bytes = config.generated().into_bytes();
-            let yaml = home.path().join(".hermes/config.yaml");
+            let yaml = home.path().join(".hermes").join("config.yaml");
             if matches!(tool, ConnectClientId::HermesAgent) {
                 files.insert(yaml.clone(), b"auxiliary:\n  vision: {model: other}\n  compression: {provider: stravia, model: route-one}\n".to_vec());
             }

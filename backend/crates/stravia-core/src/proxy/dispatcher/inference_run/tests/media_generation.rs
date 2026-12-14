@@ -626,9 +626,12 @@ async fn explicit_generate_executes_without_injection_permission_and_stays_platf
     let generation_requests = fixture.generation_requests.lock();
     assert_eq!(generation_requests.len(), 1);
     assert_eq!(generation_requests[0]["model"], "gpt-5.4");
-    assert_eq!(generation_requests[0]["prompt"], "A blue square");
-    assert_eq!(generation_requests[0]["size"], "1536x1024");
-    assert_eq!(generation_requests[0]["quality"], "high");
+    assert_eq!(
+        generation_requests[0]["prompt"],
+        "A blue square\n\nAspect ratio: 16:9."
+    );
+    assert_eq!(generation_requests[0]["size"], "auto");
+    assert_eq!(generation_requests[0]["quality"], "auto");
     assert_eq!(generation_requests[0]["background"], "opaque");
 }
 

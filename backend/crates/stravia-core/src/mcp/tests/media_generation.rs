@@ -1625,8 +1625,12 @@ async fn generated_image_downloads_real_bytes_and_can_be_edited() {
     assert_eq!(requests.len(), 2);
     assert_eq!(paths.as_slice(), ["/images/generations", "/images/edits"]);
     assert_eq!(requests[0]["model"], "gpt-5.4");
-    assert_eq!(requests[0]["size"], "1536x1024");
-    assert_eq!(requests[0]["quality"], "high");
+    assert_eq!(
+        requests[0]["prompt"],
+        "A blue square\n\nAspect ratio: 16:9."
+    );
+    assert_eq!(requests[0]["size"], "auto");
+    assert_eq!(requests[0]["quality"], "auto");
     assert_eq!(requests[0]["background"], "opaque");
     assert!(requests[0].get("images").is_none());
     assert_eq!(
