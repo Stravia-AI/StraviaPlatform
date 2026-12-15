@@ -1515,9 +1515,12 @@ describe('Stravia desktop smoke', () => {
       const incrementalPreview = await $('pre.route-code-plane')
       await expect(incrementalPreview).toBeDisplayed()
       await expect(incrementalPreview).toHaveText(expect.stringContaining('model_provider = "stravia"'))
+      await expect(incrementalPreview).toHaveText(
+        expect.stringContaining('X-Stravia-Skip-Injection = "web_search.query"'),
+      )
       await expect(incrementalPreview).not.toHaveText(expect.stringContaining('user-current-model'))
       await expect(incrementalPreview).not.toHaveText(expect.stringContaining('approval_policy'))
-      await expect(incrementalPreview).not.toHaveText(expect.stringContaining('X-Stravia-Skip-Injection'))
+      await expect(incrementalPreview).not.toHaveText(expect.stringContaining('X-Workspace'))
 
       // 最大化和 WebDriver 切窗不保证 Windows 前台焦点；只请求现有文档焦点，并在复制前核验真实前提。
       await browser.maximizeWindow()

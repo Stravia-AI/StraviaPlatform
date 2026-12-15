@@ -380,13 +380,24 @@ fn reapply(input: &ConnectClientApplyInput, seed: &[u8]) -> Vec<u8> {
                 toml::from_str(std::str::from_utf8(written).unwrap()).unwrap();
             assert_eq!(config, preview);
             let provider = &config["model_providers"]["stravia"];
-            assert!(provider.get("http_headers").is_none());
+            assert_eq!(
+                provider["http_headers"]["X-Stravia-Skip-Injection"].as_str(),
+                Some("web_search.query")
+            );
+        }
+        ConnectClientId::ClaudeCode => {
+            let preview: serde_json::Value = serde_json::from_str(patch).unwrap();
+            let config: serde_json::Value = serde_json::from_slice(written).unwrap();
+            assert_eq!(config, preview);
+            assert_eq!(
+                config["env"]["ANTHROPIC_CUSTOM_HEADERS"],
+                "X-Stravia-Skip-Injection: web_search.query"
+            );
         }
         _ => {
             let preview: serde_json::Value = serde_json::from_str(patch).unwrap();
             let config: serde_json::Value = serde_json::from_slice(written).unwrap();
             assert_eq!(config, preview);
-            assert!(config["env"].get("ANTHROPIC_CUSTOM_HEADERS").is_none());
             let options = &config["provider"]["stravia"]["options"];
             assert!(options.get("headers").is_none());
         }

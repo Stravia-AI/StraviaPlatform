@@ -12,6 +12,9 @@ use super::{
     PlannedConnectClientFile,
 };
 
+const SKIP_INJECTION_HEADER: &str = "X-Stravia-Skip-Injection";
+const DEFAULT_SKIP_INJECTION: &str = "web_search.query";
+
 pub(super) fn plan(
     input: &ConnectClientApplyInput,
     paths: &ConfigPaths<'_>,
@@ -90,16 +93,40 @@ pub(super) fn plan(
         TomlValue::Boolean(true),
     );
     let providers = ensure_toml_table(table, "model_providers")?;
-    // Header maps belong to the user. Keep them out of the copyable patch and
-    // refresh managed fields (including removal of stale capabilities) as before.
+    // 刷新受管字段（含移除过期 capabilities）并保留用户自定义请求头；仅在用户尚未
+    // 配置 `X-Stravia-Skip-Injection` 时补入默认值。
     let stravia = ensure_toml_table(providers, "stravia")?;
     stravia.retain(|key, _| key == "http_headers" || key == "env_http_headers");
     stravia.extend(provider.clone());
+    let env_has_skip = optional_toml_table(stravia, "env_http_headers")?.is_some_and(|headers| {
+        headers
+            .keys()
+            .any(|key| key.eq_ignore_ascii_case(SKIP_INJECTION_HEADER))
+    });
+    let http_has_skip = optional_toml_table(stravia, "http_headers")?.is_some_and(|headers| {
+        headers
+            .keys()
+            .any(|key| key.eq_ignore_ascii_case(SKIP_INJECTION_HEADER))
+    });
+    if !env_has_skip && !http_has_skip {
+        let http_headers = ensure_toml_table(stravia, "http_headers")?;
+        http_headers.insert(
+            SKIP_INJECTION_HEADER.to_owned(),
+            TomlValue::String(DEFAULT_SKIP_INJECTION.to_owned()),
+        );
+    }
 
     let config_bytes = toml::to_string_pretty(&document)
         .map_err(|cause| error("serialize_error", cause.to_string(), Some(&config_path)))?
         .into_bytes();
 
+    provider.insert(
+        "http_headers".to_owned(),
+        TomlValue::Table(TomlTable::from_iter([(
+            SKIP_INJECTION_HEADER.to_owned(),
+            TomlValue::String(DEFAULT_SKIP_INJECTION.to_owned()),
+        )])),
+    );
     let preview_table = TomlTable::from_iter([
         (
             "model_provider".to_owned(),
@@ -220,6 +247,20 @@ pub fn codex_catalog(
     json!({ "models": models })
 }
 
+fn optional_toml_table<'a>(
+    parent: &'a TomlTable,
+    key: &str,
+) -> Result<Option<&'a TomlTable>, ConnectClientApplyError> {
+    parent
+        .get(key)
+        .map(|value| {
+            value
+                .as_table()
+                .ok_or_else(|| error("merge_error", format!("`{key}` must be a table"), None))
+        })
+        .transpose()
+}
+
 fn thinking_level_description(level: &str) -> &str {
     match level {
         "off" => "No reasoning",
@@ -330,6 +371,10 @@ name = "Other"
             Some("http://127.0.0.1:5174/codex/models")
         );
         assert_eq!(provider["supports_websockets"].as_bool(), Some(true));
+        assert_eq!(
+            provider["http_headers"]["X-Stravia-Skip-Injection"].as_str(),
+            Some("web_search.query")
+        );
         // 目录里的模型没有全部支持远程压缩，provider 不声明该能力。
         assert!(provider.get("capabilities").is_none());
         let preview: TomlValue = toml::from_str(&plan.preview).expect("preview is copyable TOML");
@@ -338,6 +383,11 @@ name = "Other"
             preview["model_providers"]["stravia"]
                 .get("web_search")
                 .is_none()
+        );
+        assert_eq!(
+            preview["model_providers"]["stravia"]["http_headers"]["X-Stravia-Skip-Injection"]
+                .as_str(),
+            Some("web_search.query")
         );
         assert_eq!(
             preview["features"]["api_key_model_discovery"].as_bool(),
@@ -587,5 +637,91 @@ name = "Other"
             provider["experimental_bearer_token"].as_str(),
             Some(input.api_key.as_str())
         );
+        assert_eq!(
+            provider["http_headers"]["X-Stravia-Skip-Injection"].as_str(),
+            Some("web_search.query")
+        );
+    }
+
+    #[test]
+    fn codex_plan_seeds_default_skip_injection_and_respects_existing_headers() {
+        let temporary = tempfile::tempdir().expect("temporary directory");
+        let environment = environment(temporary.path());
+        let config_path = temporary.path().join(".codex").join("config.toml");
+        let input = standard_input(ConnectClientId::CodexCli);
+
+        // 保留其他自定义请求头并补入默认避让头，且不把用户私有请求头泄露到预览中。
+        let custom_only = BTreeMap::from([(
+            config_path.clone(),
+            br#"[model_providers.stravia.http_headers]
+X-Trace = "custom"
+"#
+            .to_vec(),
+        )]);
+        let plan = plan_connect_client_apply(&input, &environment, &custom_only)
+            .expect("custom header merge");
+        let document: TomlValue =
+            toml::from_str(&planned_text(&plan, "config.toml")).expect("valid TOML");
+        let headers = document["model_providers"]["stravia"]["http_headers"]
+            .as_table()
+            .expect("http_headers table");
+        assert_eq!(headers["X-Trace"].as_str(), Some("custom"));
+        assert_eq!(
+            headers["X-Stravia-Skip-Injection"].as_str(),
+            Some("web_search.query")
+        );
+        assert!(!plan.preview.contains("X-Trace"));
+
+        // 已有不同大小写拼写的同名头时直接保留，不写入重复键。
+        let lowercase_existing = BTreeMap::from([(
+            config_path.clone(),
+            br#"[model_providers.stravia.http_headers]
+x-stravia-skip-injection = "history_recall"
+"#
+            .to_vec(),
+        )]);
+        let plan = plan_connect_client_apply(&input, &environment, &lowercase_existing)
+            .expect("case-insensitive header preservation");
+        let document: TomlValue =
+            toml::from_str(&planned_text(&plan, "config.toml")).expect("valid TOML");
+        let headers = document["model_providers"]["stravia"]["http_headers"]
+            .as_table()
+            .expect("http_headers table");
+        assert_eq!(headers.len(), 1);
+        assert_eq!(
+            headers["x-stravia-skip-injection"].as_str(),
+            Some("history_recall")
+        );
+
+        // 已在 env_http_headers 中声明该头时，不再向 http_headers 补写重复默认项。
+        let env_existing = BTreeMap::from([(
+            config_path.clone(),
+            br#"[model_providers.stravia.env_http_headers]
+X-Stravia-Skip-Injection = "CUSTOM_SKIP"
+"#
+            .to_vec(),
+        )]);
+        let plan = plan_connect_client_apply(&input, &environment, &env_existing)
+            .expect("env_http_headers preservation");
+        let document: TomlValue =
+            toml::from_str(&planned_text(&plan, "config.toml")).expect("valid TOML");
+        let stravia = &document["model_providers"]["stravia"];
+        assert!(stravia.get("http_headers").is_none());
+        assert_eq!(
+            stravia["env_http_headers"]["X-Stravia-Skip-Injection"].as_str(),
+            Some("CUSTOM_SKIP")
+        );
+
+        // 非表结构的 http_headers / env_http_headers（含混用场景）都必须返回结构化 merge_error。
+        for invalid in [
+            "[model_providers.stravia]\nhttp_headers = \"invalid\"\n",
+            "[model_providers.stravia]\nenv_http_headers = \"invalid\"\n",
+            "[model_providers.stravia]\nhttp_headers = \"invalid\"\n[model_providers.stravia.env_http_headers]\nX-Stravia-Skip-Injection = \"CUSTOM_SKIP\"\n",
+        ] {
+            let existing = BTreeMap::from([(config_path.clone(), invalid.as_bytes().to_vec())]);
+            let error = plan_connect_client_apply(&input, &environment, &existing)
+                .expect_err("non-table header map must fail with merge_error");
+            assert_eq!(error.code, "merge_error");
+        }
     }
 }

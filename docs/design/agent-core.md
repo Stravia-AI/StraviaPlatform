@@ -147,7 +147,7 @@ Responses adapter 可以通过 `stravia:agent_result` 输出 Turn path，其他�
 
 通过接入页安装的 OpenCode、omp、Pi、DeepSeek Harness、OpenClaw 和 Hermes Agent 扩展只对 Stravia 模型请求自动合并该头。扩展根据本次实际提供的搜索和生图工具分别声明 `web_search.query`、`media_generation.image`，保留网页读取和语音生成。停用工具后，该项不再自动声明。其他 Provider 及独立工具调用不接收自动声明。已安装旧版扩展的用户需在接入页重新安装或更新扩展。
 
-Claude Code 可在 `ANTHROPIC_CUSTOM_HEADERS` 中增加一行，Codex 在 `model_providers.stravia.http_headers` 中设置，如 `X-Stravia-Skip-Injection: web_search.query, media_generation.image` 的对应键值。静态配置在插件停用后仍有效，须同步更新或删除。只在 MCP 连接上设置不会影响模型请求。先升级网关再更新客户端扩展；回退前先停发声明，以免旧网关向上游转发。
+Claude Code 接入配置默认在 `env.ANTHROPIC_CUSTOM_HEADERS` 中写入 `X-Stravia-Skip-Injection: web_search.query`（已有同名请求头行时保留用户配置，另有其他自定义头时追加一行），Codex 接入配置默认在 `model_providers.stravia.http_headers` 中写入 `X-Stravia-Skip-Injection = "web_search.query"`（已有同名键或已在 `env_http_headers` 中声明时保留用户配置），均可按需修改为如 `web_search.query, media_generation.image` 或移除。静态配置在插件停用后仍有效，须同步更新或删除；Claude Code 切换离 Stravia 前须移除该行。只在 MCP 连接上设置不会影响模型请求。先升级网关再更新客户端扩展；回退前先停发声明，以免旧网关向上游转发。
 
 协议原生搜索只接管查询。目标能传递原生生图时只避让自动图片生成；出口明确过滤可选声明时，仍按本轮其余条件注入。无法判定的目标、不能承载强制原生生图的目标会被跳过；没有合格目标时返回 `native_image_generation_unsupported`，平台不会代执行强制原生调用。
 

@@ -102,26 +102,3 @@ const webSearchDescription = $derived.by(() => {
     {/if}
   </div>
 {/if}
-
-{#if toolId === 'opencode' || toolId === 'claude-code' || toolId === 'codex-cli'}
-  <details class="order-last min-w-0 text-xs leading-relaxed text-muted-foreground">
-    <summary class="cursor-pointer py-2 font-medium hover:text-foreground">{m.connect_plugin_tools()}</summary>
-    <div class="flex flex-col gap-2 text-pretty [overflow-wrap:anywhere]">
-      {#if toolId === 'opencode'}
-        <p>{m.connect_plugin_opencode()}</p>
-      {/if}
-      <p>{m.connect_plugin_scope()}</p>
-      {#if toolId === 'codex-cli'}
-        <p>{m.connect_plugin_codex()}</p>
-        <code class="font-technical text-foreground">X-Stravia-Skip-Injection = "web_search.query"</code>
-      {:else}
-        {#if toolId === 'claude-code'}
-          <p>{m.connect_plugin_claude()}</p>
-        {/if}
-        <code class="font-technical text-foreground">X-Stravia-Skip-Injection: web_search.query</code>
-      {/if}
-      <p>{m.connect_plugin_static()}</p>
-      <p>{m.connect_plugin_reconnect()}</p>
-    </div>
-  </details>
-{/if}

@@ -904,32 +904,6 @@ test('Connect Code tab supports OpenAI and Gemini image generation protocols and
   await expect(codeBlock).toContainText('"inlineData"')
 })
 
-test('Connect keeps plugin headers outside the copied configuration and explains each client’s scope', async ({
-  page,
-}) => {
-  await setup(page, [key('Personal')])
-  await page.goto('/projects/default/connect')
-  const help = page.locator('details').filter({ hasText: 'Avoid duplicate plugin tools' })
-  await help.locator('summary').click()
-  await expect(help).toContainText('model_providers.stravia.http_headers')
-  await expect(help).toContainText('WebSocket')
-  await expect(help).toContainText('MCP')
-  await expect(help).toContainText('X-Stravia-Skip-Injection = "web_search.query"')
-  await expect(page.locator('pre.route-code-plane')).not.toContainText('X-Stravia-Skip-Injection')
-  await page.locator('#cli-tool').click()
-  await page.getByRole('option', { name: 'Claude Code', exact: true }).click()
-  await expect(help).toContainText('ANTHROPIC_CUSTOM_HEADERS')
-  await expect(help).toContainText('X-Stravia-Skip-Injection: web_search.query')
-  await expect(help).not.toContainText('model_providers.stravia.http_headers')
-  await page.locator('#cli-tool').click()
-  await page.getByRole('option', { name: 'OpenCode', exact: true }).click()
-  await expect(help).toContainText('only when available in the current conversation')
-  await expect(help).toContainText('media_generation.image')
-  await expect(help).not.toContainText('ANTHROPIC_CUSTOM_HEADERS')
-  await page.getByRole('tab', { name: 'MCP' }).click()
-  await expect(help).not.toBeVisible()
-})
-
 test('OpenCode can enable and retire search and image tools independently in the installation preview', async ({
   page,
 }) => {
