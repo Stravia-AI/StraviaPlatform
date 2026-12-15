@@ -466,11 +466,13 @@ ORDER BY request_count DESC, provider_id, model_key",
 
     async fn stats_by_project(&self, window: StatsWindow) -> anyhow::Result<Vec<ProjectStats>> {
         window.validate()?;
+        let hourly = crate::storage::sql::project_hourly_requests(window, StorageBackend::Postgres);
         Ok(sqlx::query_as::<_, ProjectStats>(sqlx::AssertSqlSafe(format!(
             "SELECT COALESCE(entity_id, '') AS project_id,
        COALESCE((SELECT live.name FROM projects live WHERE live.id = b.entity_id), MAX(label)) AS project_name,
        NOT EXISTS (SELECT 1 FROM projects live WHERE live.id = b.entity_id) AS deleted,
        (COALESCE(SUM(request_count), 0))::BIGINT AS request_count,
+       {hourly} AS hourly_requests,
        (COALESCE(SUM(terminal_request_count), 0))::BIGINT AS terminal_request_count,
        (COALESCE(SUM(failed_request_count), 0))::BIGINT AS failed_request_count,
        (COALESCE(SUM(recovered_request_count), 0))::BIGINT AS recovered_request_count,
@@ -1069,6 +1071,59 @@ mod tests {
             assert_eq!(target.try_get::<i64, _>(column)?, expected, "{column}");
         }
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn project_hourly_requests_follow_the_selected_window() -> anyhow::Result<()> {
+        let Ok(url) = std::env::var("DB_URL") else {
+            eprintln!("skip PostgreSQL project activity verification: DB_URL is not set");
+            return Ok(());
+        };
+        let isolated = crate::test_support::IsolatedPostgresSchema::connect_latest(
+            &url,
+            "stravia_project_activity",
+            1,
+        )
+        .await?;
+        let result = async {
+            let store = PostgresUsageStatsStore {
+                pool: isolated.pool.clone(),
+                route_snapshot: crate::storage::RouteSnapshotCache::default(),
+            };
+            // 从整点后 15 分开始，覆盖首小时内合并、跨小时、缺口及右端点排除。
+            sqlx::query(
+                "INSERT INTO stats_usage_buckets
+                 (scope, identity, entity_id, label, bucket_start, request_count, last_used_at)
+                 VALUES ('project','a','a','A',900000,2,900000),
+                        ('project','a','a','A',3600000,3,3600000),
+                        ('project','a','a','A',4500000,7,4500000),
+                        ('project','b','b','B',86400000,4,86400000),
+                        ('project','a','a','A',87300000,50,87300000)",
+            )
+            .execute(&store.pool)
+            .await?;
+            let rows = store
+                .stats_by_project(StatsWindow {
+                    start_at: Some(900_000),
+                    end_at: Some(87_300_000),
+                })
+                .await?;
+            let mut a = [0; 24];
+            a[0] = 5;
+            a[1] = 7;
+            let mut b = [0; 24];
+            b[23] = 4;
+            assert_eq!(rows[0].request_count, 12);
+            assert_eq!(rows[0].hourly_requests, Some(a));
+            assert_eq!(rows[1].hourly_requests, Some(b));
+            let all = store.stats_by_project(StatsWindow::default()).await?;
+            assert_eq!(all[0].request_count, 62);
+            assert_eq!(all[0].hourly_requests, None);
+            Ok(())
+        }
+        .await;
+        isolated.close().await?;
+        result
     }
 
     #[tokio::test]

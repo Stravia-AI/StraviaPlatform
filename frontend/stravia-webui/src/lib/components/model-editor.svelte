@@ -117,6 +117,7 @@ import GroupConfigSheet from './model-editor/group-config-sheet.svelte'
 import TargetDetailSheet from './model-editor/target-detail-sheet.svelte'
 import ModelSpecification from '#lib/components/model-specification.svelte'
 import PageHeader from '#lib/components/page-header.svelte'
+import RoutePage from '#lib/components/route-page.svelte'
 import SearchCombobox from '#lib/components/search-combobox.svelte'
 import SettingRow from '#lib/components/setting-row.svelte'
 import StatusIndicator from '#lib/components/status-indicator.svelte'
@@ -2075,7 +2076,7 @@ async function retryConflictAction(): Promise<void> {
   </div>
 {/snippet}
 
-<div class="route-page route-page-column min-h-[calc(100svh-5rem)]">
+<RoutePage variant="settings">
   <PageHeader title={initialModel ? initialModel.display_name?.trim() || initialModel.model_id : m.common_add_model()}>
     {#snippet meta()}
       {#if initialModel}
@@ -3266,7 +3267,7 @@ async function retryConflictAction(): Promise<void> {
       </div>
     </div>
   </form>
-</div>
+</RoutePage>
 
 {#if initialModel}
   <AlertDialog.Root bind:open={deleteConfirmOpen}>

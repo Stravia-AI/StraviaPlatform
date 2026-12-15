@@ -336,12 +336,9 @@ export async function adminRequest<T>(
 const request = adminRequest
 
 // An explicitly empty scope must never degrade to a global key query.
-function apiKeyPath(projectId?: string, id?: string, suffix = '', query: Record<string, string | number> = {}) {
+function apiKeyPath(projectId?: string, id?: string, suffix = '') {
   const path = id === undefined ? '/api-keys' : '/api-keys/' + encodeURIComponent(id) + suffix
-  const params = new URLSearchParams()
-  if (projectId !== undefined) params.set('project_id', projectId)
-  for (const [key, value] of Object.entries(query)) params.set(key, String(value))
-  return params.size ? path + '?' + params.toString() : path
+  return projectId === undefined ? path : path + '?' + new URLSearchParams({ project_id: projectId }).toString()
 }
 
 async function uploadWasm<T>(path: string, file: File): Promise<T> {
@@ -892,14 +889,8 @@ export const admin = {
   },
   apiKeys: {
     list: () => request<ApiKey[]>('GET', '/api-keys'),
-    /** All keys owned by one project, for project-scoped client and chat selectors. */
+    /** Complete authorized set for the project list and project-scoped selectors. */
     listByProject: (projectId: string) => request<ApiKey[]>('GET', apiKeyPath(projectId)),
-    /** Search and count by project before applying the page window. */
-    page: (projectId: string, search: string, limit: number, offset: number) =>
-      request<{ items: ApiKey[]; total: number }>(
-        'GET',
-        apiKeyPath(projectId, undefined, '', { search, limit, offset }),
-      ),
     /** The server rejects a missing or moved key rather than returning another project's details. */
     get: (projectId: string, id: string) => request<ApiKey>('GET', apiKeyPath(projectId, id)),
     /** Pass the workspace ID to enforce ownership on creation and every mutation. */

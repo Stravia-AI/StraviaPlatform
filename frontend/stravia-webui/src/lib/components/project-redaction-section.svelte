@@ -32,12 +32,13 @@ import type {
 } from '#lib/types.js'
 import CredentialMatchItem from '#lib/components/credential-match-item.svelte'
 import SecretTextarea from '#lib/components/secret-textarea.svelte'
-import StatusIndicator from '#lib/components/status-indicator.svelte'
+import ProjectFeatureSection from '#lib/components/project-feature-section.svelte'
+import RequestFailure from '#lib/components/request-failure.svelte'
 import * as Alert from '#lib/components/ui/alert/index.js'
 import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js'
 import { Badge } from '#lib/components/ui/badge/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
-import * as Card from '#lib/components/ui/card/index.js'
+import { SegmentedControl } from '#lib/components/ui/segmented-control/index.js'
 import * as Field from '#lib/components/ui/field/index.js'
 import { Input } from '#lib/components/ui/input/index.js'
 import * as Sheet from '#lib/components/ui/sheet/index.js'
@@ -77,15 +78,28 @@ let builtinSearch = $state('')
 let savingOverride = $state(false)
 const baseline = new DraftBaseline(() => [mode, enabled, disabledBuiltin, globalCustomOverrides])
 
-$effect(() => {
-  const key = `${projectId}:${JSON.stringify(effective)}`
-  if (key === syncedKey) return
+let tab = $state('settings')
+function changeTab(next: string): void {
+  if (next === tab) return
+  guard.request(() => {
+    resetOverride()
+    tab = next
+  })
+}
+
+function resetOverride(): void {
   mode = effective.mode
   enabled = effective.effective.enabled
   disabledBuiltin = [...effective.effective.disabled_builtin_rules]
   globalCustomOverrides = { ...effective.effective.global_custom_rule_overrides }
-  syncedKey = key
   baseline.reset()
+}
+
+$effect(() => {
+  const key = `${projectId}:${JSON.stringify(effective)}`
+  if (key === syncedKey) return
+  syncedKey = key
+  resetOverride()
 })
 
 const disabledBuiltinSet = $derived(new Set(disabledBuiltin))
@@ -291,249 +305,211 @@ function selectMatch(match: CredentialMatch): void {
 
 <DraftDiscardDialog {guard} />
 
-<Card.Root>
-  <Card.Header>
-    <div class="flex flex-wrap items-center justify-between gap-2">
-      <div>
-        <Card.Title>{m.reversible_redaction_title()}</Card.Title>
-        <Card.Description>{m.projects_redaction_description()}</Card.Description>
-      </div>
-      <div class="flex items-center gap-2">
-        <Badge variant={effective.mode === 'override' ? 'default' : 'secondary'}>
-          {effective.mode === 'override' ? m.projects_features_mode_override() : m.projects_features_mode_inherit()}
-        </Badge>
-        <StatusIndicator
-          label={effective.effective.enabled ? m.common_enabled_status() : m.common_disabled_status()}
-          tone={effective.effective.enabled ? 'healthy' : 'neutral'} />
-      </div>
-    </div>
-  </Card.Header>
-
-  <Card.Content class="space-y-6">
-    <!-- Mode & Policy Override -->
-    <div class="space-y-4">
-      <div class="flex flex-wrap items-center gap-2">
-        <Button
-          type="button"
-          size="sm"
-          variant={mode === 'inherit' ? 'default' : 'outline'}
-          onclick={() => (mode = 'inherit')}>
-          {m.projects_features_mode_inherit()}
-        </Button>
-        <Button
-          type="button"
-          size="sm"
-          variant={mode === 'override' ? 'default' : 'outline'}
-          onclick={() => (mode = 'override')}>
-          {m.projects_features_mode_override()}
-        </Button>
-      </div>
-
-      {#if mode === 'inherit'}
-        <p class="text-sm text-muted-foreground">
-          {m.projects_features_inherit_summary({
-            status:
-              (effective.global_enabled ?? effective.effective.enabled)
-                ? m.common_enabled_status()
-                : m.common_disabled_status(),
-          })}
-        </p>
-      {:else}
-        <div class="space-y-5 rounded-md border p-4">
-          <div class="flex items-center justify-between gap-4">
-            <div class="text-sm font-medium">{m.common_enabled_status()}</div>
-            <Switch bind:checked={enabled} />
-          </div>
-
-          <!-- Built-in rules -->
-          <div class="space-y-2 border-t pt-4">
-            <div class="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <div class="text-sm font-medium">{m.projects_redaction_builtin_rules()}</div>
-                <p class="text-xs text-muted-foreground">{m.projects_redaction_builtin_rules_hint()}</p>
-              </div>
-              <Badge variant="secondary">
+<!-- 关闭草稿确认框时焦点会回到目标页签，不应再次触发切换。 -->
+<Tabs.Root activationMode="manual" bind:value={() => tab, changeTab} class="min-w-0 gap-0">
+  <Tabs.List variant="line" aria-label={m.reversible_redaction_title()}>
+    <Tabs.Trigger value="settings">{m.projects_redaction_settings()}</Tabs.Trigger>
+    <Tabs.Trigger value="rules">{m.projects_redaction_project_rules_title()}</Tabs.Trigger>
+    <Tabs.Trigger value="test">{m.credential_protection_test_tab()}</Tabs.Trigger>
+  </Tabs.List>
+  <Tabs.Content value="settings" class="min-w-0">
+    <ProjectFeatureSection
+      title={m.reversible_redaction_title()}
+      view={effective}
+      bind:mode
+      bind:enabled
+      dirty={baseline.dirty}
+      saving={savingOverride}
+      save={saveOverride}
+      cancel={resetOverride}>
+      {#if mode === 'override'}
+        <div class="mt-5 flex flex-wrap items-center justify-between gap-3">
+          <div class="flex items-center gap-2">
+            <h3 class="route-section-title">{m.projects_redaction_builtin_rules()}</h3>
+            <Field.Help hint={m.credential_protection_rule_disable_effect()} />
+            {#if disabledBuiltin.length}
+              <span class="text-xs text-muted-foreground">
                 {m.projects_redaction_disabled_count({ count: String(disabledBuiltin.length) })}
-              </Badge>
-            </div>
-            <Input bind:value={builtinSearch} placeholder={m.projects_redaction_builtin_search()} class="max-w-sm" />
-            <div class="max-h-56 divide-y overflow-y-auto rounded-md border">
-              {#each filteredBuiltinRules as rule (rule.id)}
-                {@const isEnabled = !disabledBuiltinSet.has(rule.id)}
-                <div class="flex items-center justify-between gap-3 px-3 py-2 text-sm">
-                  <div class="min-w-0">
-                    <div class="truncate font-medium">{rule.name}</div>
-                    <div class="truncate font-mono text-xs text-muted-foreground">{rule.id}</div>
-                  </div>
-                  <Switch
-                    checked={isEnabled}
-                    onCheckedChange={(checked: boolean) => toggleBuiltinRule(rule.id, checked)} />
+              </span>
+            {/if}
+          </div>
+          <Input
+            type="search"
+            bind:value={builtinSearch}
+            aria-label={m.credential_protection_catalog_search()}
+            placeholder={m.projects_redaction_builtin_search()}
+            class="w-full @lg/feature:w-64" />
+        </div>
+        {#if builtinCatalogQuery.isError}
+          <RequestFailure
+            message={m.credential_protection_catalog_failed()}
+            retry={() => builtinCatalogQuery.refetch()}
+            retrying={builtinCatalogQuery.isFetching} />
+        {:else if builtinCatalogQuery.isPending}
+          <Spinner class="my-4" />
+        {:else if !filteredBuiltinRules.length}
+          <p class="py-4 text-sm text-muted-foreground">
+            {builtinRules.length
+              ? m.credential_protection_catalog_no_results()
+              : m.credential_protection_catalog_empty()}
+          </p>
+        {:else}
+          <div class="mt-3 max-h-60 @lg/feature:max-h-80 divide-y overflow-y-auto overscroll-contain border-y pe-2">
+            {#each filteredBuiltinRules as rule (rule.id)}
+              <div class="flex items-center justify-between gap-3 py-2.5 text-sm">
+                <div
+                  class="grid min-w-0 flex-1 items-baseline gap-x-3 gap-y-0.5 [overflow-wrap:anywhere] @lg/feature:grid-cols-2">
+                  <span>{rule.name}</span>
+                  {#if rule.name !== rule.id}
+                    <span
+                      class="font-technical text-xs text-muted-foreground @lg/feature:block"
+                      class:hidden={!builtinSearch.trim()}>
+                      {rule.id}
+                    </span>
+                  {/if}
+                </div>
+                <Switch
+                  aria-label={m.credential_protection_rule_toggle({ name: rule.name })}
+                  checked={!disabledBuiltinSet.has(rule.id)}
+                  onCheckedChange={(checked: boolean) => toggleBuiltinRule(rule.id, checked)} />
+              </div>
+            {/each}
+          </div>
+        {/if}
+        <div class="my-5 space-y-3">
+          <h3 class="route-section-title">{m.projects_redaction_global_custom_rules()}</h3>
+          {#if globalCustomRulesQuery.isError}
+            <RequestFailure
+              message={localizeBackendErrorMessage(globalCustomRulesQuery.error)}
+              retry={() => globalCustomRulesQuery.refetch()}
+              retrying={globalCustomRulesQuery.isFetching} />
+          {:else if globalCustomRulesQuery.isPending}
+            <Spinner />
+          {:else if !globalCustomRules.length}
+            <p class="text-sm text-muted-foreground">{m.projects_redaction_global_custom_rules_empty()}</p>
+          {:else}
+            <div class="divide-y border-t">
+              {#each globalCustomRules as rule (rule.id)}
+                <div class="flex flex-wrap items-center justify-between gap-2 py-3 text-sm">
+                  <span class="min-w-0 [overflow-wrap:anywhere]">{rule.name}</span>
+                  <SegmentedControl
+                    ariaLabel={rule.name}
+                    value={globalRuleChoice(rule.id)}
+                    options={[
+                      {
+                        value: 'inherit',
+                        label: m.projects_redaction_state_inherit({
+                          status: rule.enabled ? m.common_enabled_status() : m.common_disabled_status(),
+                        }),
+                      },
+                      { value: 'on', label: m.projects_redaction_state_force_on() },
+                      { value: 'off', label: m.projects_redaction_state_force_off() },
+                    ]}
+                    onValueChange={(choice: GlobalCustomOverrideChoice) => setGlobalRuleChoice(rule.id, choice)} />
                 </div>
               {/each}
             </div>
-          </div>
-
-          <!-- Global custom rules overrides -->
-          <div class="space-y-2 border-t pt-4">
-            <div>
-              <div class="text-sm font-medium">{m.projects_redaction_global_custom_rules()}</div>
-              <p class="text-xs text-muted-foreground">{m.projects_redaction_global_custom_rules_hint()}</p>
-            </div>
-            {#if globalCustomRules.length === 0}
-              <p class="text-xs text-muted-foreground">{m.projects_redaction_global_custom_rules_empty()}</p>
-            {:else}
-              <div class="divide-y rounded-md border">
-                {#each globalCustomRules as rule (rule.id)}
-                  {@const choice = globalRuleChoice(rule.id)}
-                  <div class="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-sm">
-                    <div class="min-w-0">
-                      <div class="truncate font-medium">{rule.name}</div>
-                      <div class="truncate font-mono text-xs text-muted-foreground">{rule.id}</div>
-                    </div>
-                    <div class="flex items-center gap-1">
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant={choice === 'inherit' ? 'default' : 'outline'}
-                        onclick={() => setGlobalRuleChoice(rule.id, 'inherit')}>
-                        {m.projects_redaction_state_inherit({
-                          status: rule.enabled ? m.common_enabled_status() : m.common_disabled_status(),
-                        })}
-                      </Button>
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant={choice === 'on' ? 'default' : 'outline'}
-                        onclick={() => setGlobalRuleChoice(rule.id, 'on')}>
-                        {m.projects_redaction_state_force_on()}
-                      </Button>
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant={choice === 'off' ? 'default' : 'outline'}
-                        onclick={() => setGlobalRuleChoice(rule.id, 'off')}>
-                        {m.projects_redaction_state_force_off()}
-                      </Button>
-                    </div>
-                  </div>
-                {/each}
-              </div>
-            {/if}
-          </div>
-        </div>
-      {/if}
-
-      <div class="flex justify-end">
-        <Button type="button" size="sm" disabled={savingOverride} onclick={saveOverride}>
-          {#if savingOverride}<Spinner class="mr-1" />{/if}
-          {m.common_save()}
-        </Button>
-      </div>
-    </div>
-
-    <!-- Project-internal custom rules -->
-    <div class="space-y-3 border-t pt-5">
-      <div class="flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <h4 class="text-sm font-medium">{m.projects_redaction_project_rules_title()}</h4>
-          <p class="text-xs text-muted-foreground">{m.projects_redaction_project_rules_description()}</p>
-        </div>
-        <Button type="button" size="sm" variant="outline" onclick={() => openRuleSheet(null)}>
-          <PlusIcon class="mr-1 size-4" />
-          {m.projects_redaction_project_rules_add()}
-        </Button>
-      </div>
-
-      {#if projectCustomRulesQuery.isPending}
-        <Spinner />
-      {:else if projectCustomRules.length === 0}
-        <p class="text-sm text-muted-foreground">{m.projects_redaction_project_rules_empty()}</p>
-      {:else}
-        <div class="divide-y rounded-md border">
-          {#each projectCustomRules as rule (rule.id)}
-            <div class="flex flex-wrap items-center justify-between gap-3 px-3 py-2.5 text-sm">
-              <div class="min-w-0 flex-1">
-                <div class="flex items-center gap-2">
-                  <span class="truncate font-medium">{rule.name}</span>
-                  <Badge variant="outline">
-                    {rule.spec.mode === 'simple'
-                      ? m.credential_custom_mode_simple()
-                      : m.credential_custom_mode_pattern()}
-                  </Badge>
-                </div>
-                {#if rule.description}
-                  <p class="truncate text-xs text-muted-foreground">{rule.description}</p>
-                {/if}
-                <div class="truncate font-mono text-xs text-muted-foreground">{rule.id}</div>
-              </div>
-              <div class="flex items-center gap-2">
-                <Switch
-                  checked={rule.enabled}
-                  disabled={togglingRuleId === rule.id}
-                  onCheckedChange={(checked: boolean) => void toggleProjectRule(rule, checked)} />
-                <Button
-                  type="button"
-                  size="icon"
-                  variant="ghost"
-                  aria-label={m.credential_custom_edit()}
-                  onclick={() => openRuleSheet(rule)}>
-                  <PencilIcon class="size-4" />
-                </Button>
-                <Button
-                  type="button"
-                  size="icon"
-                  variant="ghost"
-                  aria-label={m.credential_custom_delete()}
-                  onclick={() => (deleteTarget = rule)}>
-                  <TrashIcon class="size-4" />
-                </Button>
-              </div>
-            </div>
-          {/each}
-        </div>
-      {/if}
-    </div>
-
-    <!-- Dry-run match tester -->
-    <div class="space-y-3 border-t pt-5">
-      <div>
-        <h4 class="text-sm font-medium">{m.projects_redaction_test_title()}</h4>
-        <p class="text-xs text-muted-foreground">{m.projects_redaction_test_description()}</p>
-      </div>
-      <Textarea
-        bind:ref={testTextareaEl}
-        bind:value={testInput}
-        rows={4}
-        placeholder={m.projects_redaction_test_placeholder()}
-        spellcheck={false} />
-      <div class="flex items-center justify-between gap-2">
-        <div class="text-xs text-muted-foreground">
-          {#if testRan}
-            {testMatches.length > 0
-              ? m.projects_redaction_test_matches_count({ count: String(testMatches.length) })
-              : m.projects_redaction_test_no_matches()}
           {/if}
         </div>
-        <Button type="button" size="sm" variant="secondary" disabled={testing} onclick={runProjectTest}>
-          {#if testing}<Spinner class="mr-1" />{:else}<ScanTextIcon class="mr-1 size-4" />{/if}
-          {m.projects_redaction_test_run()}
-        </Button>
-      </div>
-      {#if testError}
-        <Alert.Root variant="destructive">
-          <Alert.Description>{testError}</Alert.Description>
-        </Alert.Root>
       {/if}
-      {#if testMatches.length > 0}
-        <ul class="space-y-2">
-          {#each testMatches as match, idx (`${match.rule_id}-${match.start}-${idx}`)}
-            <CredentialMatchItem {match} {ruleNames} onselect={selectMatch} />
-          {/each}
-        </ul>
-      {/if}
+    </ProjectFeatureSection>
+  </Tabs.Content>
+  <Tabs.Content value="rules" class="min-w-0 space-y-3 pt-5">
+    <div class="flex justify-end">
+      <Button type="button" size="sm" onclick={() => openRuleSheet(null)}>
+        <PlusIcon data-icon="inline-start" />
+        {m.projects_redaction_project_rules_add()}
+      </Button>
     </div>
-  </Card.Content>
-</Card.Root>
+
+    {#if projectCustomRulesQuery.isError}
+      <RequestFailure
+        message={localizeBackendErrorMessage(projectCustomRulesQuery.error)}
+        retry={() => projectCustomRulesQuery.refetch()}
+        retrying={projectCustomRulesQuery.isFetching} />
+    {:else if projectCustomRulesQuery.isPending}
+      <Spinner />
+    {:else if projectCustomRules.length === 0}
+      <p class="text-sm text-muted-foreground">{m.projects_redaction_project_rules_empty()}</p>
+    {:else}
+      <div class="divide-y border-y">
+        {#each projectCustomRules as rule (rule.id)}
+          <div class="flex flex-wrap items-center justify-between gap-3 py-2.5 text-sm">
+            <div class="min-w-0 flex-1">
+              <div class="flex items-center gap-2">
+                <span class="truncate font-medium">{rule.name}</span>
+                <Badge variant="outline">
+                  {rule.spec.mode === 'simple' ? m.credential_custom_mode_simple() : m.credential_custom_mode_pattern()}
+                </Badge>
+              </div>
+              {#if rule.description}
+                <p class="truncate text-xs text-muted-foreground">{rule.description}</p>
+              {/if}
+              <div class="truncate font-mono text-xs text-muted-foreground">{rule.id}</div>
+            </div>
+            <div class="flex items-center gap-2">
+              <Switch
+                aria-label={m.credential_protection_rule_toggle({ name: rule.name })}
+                checked={rule.enabled}
+                disabled={togglingRuleId === rule.id}
+                onCheckedChange={(checked: boolean) => void toggleProjectRule(rule, checked)} />
+              <Button
+                type="button"
+                size="icon"
+                variant="ghost"
+                aria-label={m.credential_custom_edit()}
+                onclick={() => openRuleSheet(rule)}>
+                <PencilIcon class="size-4" />
+              </Button>
+              <Button
+                type="button"
+                size="icon"
+                variant="ghost"
+                aria-label={m.credential_custom_delete()}
+                onclick={() => (deleteTarget = rule)}>
+                <TrashIcon class="size-4" />
+              </Button>
+            </div>
+          </div>
+        {/each}
+      </div>
+    {/if}
+  </Tabs.Content>
+  <Tabs.Content value="test" class="min-w-0 space-y-3 pt-5">
+    <Textarea
+      aria-label={m.credential_protection_tester_input()}
+      bind:ref={testTextareaEl}
+      bind:value={testInput}
+      rows={4}
+      placeholder={m.projects_redaction_test_placeholder()}
+      spellcheck={false} />
+    <div class="flex items-center justify-between gap-2">
+      <div class="text-xs text-muted-foreground">
+        {#if testRan}
+          {testMatches.length > 0
+            ? m.projects_redaction_test_matches_count({ count: String(testMatches.length) })
+            : m.projects_redaction_test_no_matches()}
+        {/if}
+      </div>
+      <Button type="button" size="sm" disabled={testing || !testInput.trim()} onclick={runProjectTest}>
+        {#if testing}<Spinner class="mr-1" />{:else}<ScanTextIcon class="mr-1 size-4" />{/if}
+        {m.projects_redaction_test_run()}
+      </Button>
+    </div>
+    {#if testError}
+      <Alert.Root variant="destructive">
+        <Alert.Description>{testError}</Alert.Description>
+      </Alert.Root>
+    {/if}
+    {#if testMatches.length > 0}
+      <ul class="space-y-2">
+        {#each testMatches as match, idx (`${match.rule_id}-${match.start}-${idx}`)}
+          <CredentialMatchItem {match} {ruleNames} onselect={selectMatch} />
+        {/each}
+      </ul>
+    {/if}
+  </Tabs.Content>
+</Tabs.Root>
 
 <!-- Project custom rule editor sheet -->
 <Sheet.Root bind:open={sheetOpen}>

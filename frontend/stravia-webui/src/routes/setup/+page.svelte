@@ -1,4 +1,5 @@
 <script lang="ts">
+import RoutePage from '#lib/components/route-page.svelte'
 import * as m from '#lib/paraglide/messages.js'
 import { rememberProject } from '#lib/project-selection.js'
 import CheckIcon from '@lucide/svelte/icons/check'
@@ -135,7 +136,7 @@ async function complete(): Promise<void> {
 
 <svelte:head><title>{m.setup_title()} · Stravia</title></svelte:head>
 
-<main class="bg-background p-4 sm:p-8">
+<RoutePage variant="standalone">
   <div class="mx-auto flex w-full max-w-3xl flex-col gap-8">
     <header class="flex flex-col gap-5 border-b pb-6">
       <div class="flex items-center justify-between gap-4">
@@ -339,4 +340,4 @@ async function complete(): Promise<void> {
       </form>
     {/if}
   </div>
-</main>
+</RoutePage>

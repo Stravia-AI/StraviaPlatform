@@ -196,7 +196,7 @@ test.describe('statistics absolute time windows', () => {
     expect(await trigger.locator('span').evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(0)
 
     await trigger.click()
-    await expect(page.getByRole('option')).toHaveText([
+    await expect(page.getByRole('listbox').getByRole('option')).toHaveText([
       '最近 6 小时',
       '最近 24 小时',
       '最近 3 天',
@@ -235,7 +235,9 @@ test.describe('statistics absolute time windows', () => {
     for (const [index, [label, hours, seriesBucket]] of presets.entries()) {
       await page.locator('[data-slot="select-trigger"]').click()
       if (index === 0) {
-        await expect(page.getByRole('option')).toHaveText(presets.map(([optionLabel]) => optionLabel))
+        await expect(page.getByRole('listbox').getByRole('option')).toHaveText(
+          presets.map(([optionLabel]) => optionLabel),
+        )
       }
       await page.getByRole('option', { name: label, exact: true }).click()
       const window = { start: LIVE_END - hours * HOUR, end: LIVE_END }

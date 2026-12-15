@@ -38,6 +38,16 @@ export type {
   ObservationWorkspaceSnapshot,
 } from '#lib/observation-workspace.js'
 
+/** Shared inspector geometry. Width callbacks use rem; the workspace is measured
+ * in CSS pixels. Commit writes the user's preference only after resizing ends. */
+export interface ObservationInspectorLayout {
+  width: number
+  containerWidth: number
+  onwidthchange: (width: number) => void
+  onwidthcommit: (width: number) => void
+  portalTarget?: HTMLElement
+}
+
 /**
  * ObservationWorkspaceController 的 Svelte 壳：把推送快照镜像为 $state 字段，
  * 方法逐字透传。编排语义全部在控制器里；这里不新增逻辑。

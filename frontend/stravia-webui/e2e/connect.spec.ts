@@ -589,7 +589,7 @@ test('Wide workspace stacks labels over bounded controls sharing one column, inc
   await page.getByRole('option', { name: 'Claude Code', exact: true }).click()
   const ids = ['cli-tool', 'cli-key', 'cli-default-model', 'cli-haiku-model', 'cli-sonnet-model', 'cli-opus-model']
   await expect(page.locator('#cli-opus-model')).toBeVisible()
-  const workspace = (await page.locator('.connect-page').boundingBox())!
+  const workspace = (await page.locator('.route-page').boundingBox())!
   expect(Math.abs(workspace.width - 1920)).toBeLessThanOrEqual(1)
   const boxes = []
   // 模型搜索框的可见边框在外层容器上，统一量控件列里的直接子元素。

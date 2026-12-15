@@ -1,4 +1,4 @@
-import type { Allowance, AllowanceCondition } from '#lib/types.js'
+import type { Allowance, AllowanceCondition, ProviderAllowanceSnapshot } from '#lib/types.js'
 
 export type ForecastBucket = 'exhausted' | 'will_exhaust' | 'no_risk' | 'unknown'
 
@@ -113,4 +113,55 @@ export function summarizeForecast(allowances: readonly Allowance[]): {
     unknown,
     lowestProjected: projected.length ? Math.min(...projected) : undefined,
   }
+}
+
+/** Sorted readings retain their upstream model identity. Only account readings can carry a routing guard. */
+export interface AllowanceWindow {
+  item: Allowance
+  model?: string
+  risk: number
+}
+
+/** One risk decision per connection. Stale readings are history, never current alerts or resets. */
+export interface AllowanceSummary {
+  windows: AllowanceWindow[]
+  state: 'alert' | 'normal' | 'stale' | 'failed' | 'unknown' | 'unchecked'
+  earliestReset?: number
+}
+
+function windowRisk(item: Allowance): number {
+  const bucket = forecastBucket(item)
+  if (bucket === 'exhausted') return 3
+  if (bucket === 'will_exhaust') return 2
+  return effectiveAllowanceCondition(item) === 'tight' ? 1 : 0
+}
+
+/** Rank by effective condition, then comparable ratios and reset instants, never by amounts. */
+export function summarizeAllowance(
+  snapshot?: Pick<ProviderAllowanceSnapshot, 'status' | 'allowances' | 'models' | 'error'>,
+): AllowanceSummary {
+  if (!snapshot) return { windows: [], state: 'unchecked' }
+  const windows: AllowanceWindow[] = snapshot.allowances.map((item) => ({ item, risk: windowRisk(item) }))
+  for (const { model, allowances } of snapshot.models) {
+    for (const item of allowances) windows.push({ item, model, risk: windowRisk(item) })
+  }
+  windows.sort(
+    (a, b) =>
+      b.risk - a.risk ||
+      (remainingPercent(a.item) ?? Infinity) - (remainingPercent(b.item) ?? Infinity) ||
+      (a.item.reset_at ?? Infinity) - (b.item.reset_at ?? Infinity),
+  )
+  if (snapshot.status !== 'fresh' || snapshot.error) {
+    return { windows, state: windows.length ? 'stale' : 'failed' }
+  }
+  const state = windows[0]?.risk
+    ? 'alert'
+    : windows.length && windows.every(({ item }) => item.condition === 'normal')
+      ? 'normal'
+      : 'unknown'
+  let earliestReset: number | undefined
+  for (const { item } of windows) {
+    if (item.reset_at != null && (earliestReset == null || item.reset_at < earliestReset)) earliestReset = item.reset_at
+  }
+  return { windows, state, earliestReset }
 }

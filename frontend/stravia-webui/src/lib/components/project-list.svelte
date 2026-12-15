@@ -1,14 +1,15 @@
 <script lang="ts">
+import ProjectEntryList from '#lib/components/project-entry-list.svelte'
+import RoutePage from '#lib/components/route-page.svelte'
 import * as m from '#lib/paraglide/messages.js'
 import { DraftBaseline, DraftGuard } from '#lib/draft-guard.svelte.js'
 import DraftDiscardDialog from '#lib/components/draft-discard-dialog.svelte'
-import { recentProjectIds, projectSearchText } from '#lib/project-selection.js'
+import { recentProjectIds } from '#lib/project-selection.js'
 import { canDeleteProject, projectPath } from '#lib/project-workspace.js'
 import { page } from '$app/state'
 import { goto } from '$app/navigation'
 import { resolve } from '$app/paths'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
-import { renderSnippet } from '@tanstack/svelte-table'
 import MoreHorizontalIcon from '@lucide/svelte/icons/more-horizontal'
 import PlusIcon from '@lucide/svelte/icons/plus'
 import { toast } from 'svelte-sonner'
@@ -17,24 +18,16 @@ import { adminPath } from '#lib/admin-workspace.js'
 import { selectedProjectPath } from '#lib/workspace-bookmarks.js'
 import { projectNavigation } from '#lib/project-navigation.js'
 import { ensureBuildExtensionsRegistered } from '#lib/extensions/index.js'
-import { admin, capabilitiesQueryOptions, currencyQueryOptions, isResourceConflictError } from '#lib/admin-client.js'
+import { admin, capabilitiesQueryOptions, isResourceConflictError } from '#lib/admin-client.js'
 import type { ResourceConflictError } from '#lib/auth.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
-import { getDataTableLabels } from '#lib/data-table-labels.js'
-import { displayCurrency, formatAmount } from '#lib/money.js'
+import ProjectManagementList from '#lib/components/project-management-list.svelte'
 import type { Project } from '#lib/types.js'
 import PageHeader from '#lib/components/page-header.svelte'
 import RequestFailure from '#lib/components/request-failure.svelte'
-import StatusIndicator from '#lib/components/status-indicator.svelte'
 import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js'
-import { Badge } from '#lib/components/ui/badge/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
-import {
-  DataTable,
-  createDataTableColumnHelper,
-  type DataTableCellContext,
-  type DataTableRowPointerEvent,
-} from '#lib/components/ui/data-table/index.js'
+import type { DataTableRowPointerEvent } from '#lib/components/ui/data-table/index.js'
 import * as DropdownMenu from '#lib/components/ui/dropdown-menu/index.js'
 import * as Field from '#lib/components/ui/field/index.js'
 import { Input } from '#lib/components/ui/input/index.js'
@@ -48,8 +41,6 @@ const title = $derived(governance ? m.projects_title() : m.projects_all())
 const recent = recentProjectIds()
 const queryClient = useQueryClient()
 const projectsQuery = createQuery(() => ({ queryKey: ['projects'], queryFn: admin.projects.list, staleTime: 0 }))
-const currencyQuery = createQuery(() => ({ ...currencyQueryOptions(), enabled: governance }))
-const display = $derived(displayCurrency(currencyQuery.data ?? null))
 const projects = $derived.by(() => {
   const items = projectsQuery.data ?? []
   if (governance || !recent.length) return items
@@ -63,7 +54,6 @@ const projects = $derived.by(() => {
 function detailPath(id: string) {
   return governance ? adminPath(`projects/${encodeURIComponent(id)}`) : selectedProjectPath(id, page.url.searchParams)
 }
-const tableLabels = $derived(getDataTableLabels())
 
 let createOpen = $state(page.url.searchParams.get('create') === '1')
 let createName = $state('')
@@ -90,72 +80,6 @@ const extensionLinks = $derived.by(() => {
   const { items } = projectNavigation({ id: deleteTarget.id, task: '' }, null, tabs)
   return items.filter((item) => item.featureView)
 })
-
-const projectColumnHelper = createDataTableColumnHelper<Project>()
-const projectColumns = projectColumnHelper.columns([
-  projectColumnHelper.accessor('name', {
-    header: () => m.projects_name(),
-    cell: (context) => renderSnippet(projectNameCell, context),
-    meta: { label: () => m.projects_name(), width: 'fill' },
-    size: 240,
-  }),
-])
-const managementColumns = projectColumnHelper.columns([
-  ...projectColumns,
-  projectColumnHelper.accessor('api_key_count', {
-    header: () => m.projects_api_keys_count(),
-    meta: {
-      label: () => m.projects_api_keys_count(),
-      cellClass: 'font-technical tabular-nums text-sm',
-      width: 'compact',
-    },
-    size: 110,
-  }),
-  projectColumnHelper.accessor((project) => limitsLabel(project), {
-    id: 'quotas',
-    header: () => m.projects_quotas(),
-    cell: (context) => renderSnippet(projectQuotaCell, context),
-    meta: {
-      label: () => m.projects_quotas(),
-      cellClass: 'font-technical whitespace-nowrap text-xs text-muted-foreground tabular-nums',
-      width: 'compact',
-    },
-    size: 180,
-  }),
-  projectColumnHelper.accessor((project) => (project.spend ? Number(project.spend.spent) : undefined), {
-    id: 'spent',
-    header: () => m.spend_spent(),
-    cell: (context) => renderSnippet(projectSpendCell, context),
-    meta: { label: () => m.spend_spent(), cellClass: 'font-technical tabular-nums text-sm', width: 'compact' },
-    size: 120,
-  }),
-  projectColumnHelper.accessor('is_enabled', {
-    header: () => m.common_status(),
-    cell: (context) => renderSnippet(projectStatusCell, context),
-    meta: { label: () => m.common_status(), width: 'compact' },
-    size: 120,
-  }),
-  projectColumnHelper.display({
-    id: 'actions',
-    header: () => m.common_actions(),
-    cell: (context) => renderSnippet(projectActionsCell, context),
-    enableHiding: false,
-    enableSorting: false,
-    meta: { label: () => m.common_actions(), align: 'end', exportable: false, width: 'compact' },
-    size: 64,
-  }),
-])
-
-function getProjectRowId(project: Project): string {
-  return project.id
-}
-
-function limitsLabel(project: Project): string {
-  const rpm = m.api_keys_rpm_value({ limit: project.rpm_limit ?? m.api_key_editor_unlimited() })
-  const spend =
-    project.spend_limit == null ? m.api_key_editor_unlimited() : formatAmount(project.spend_limit, display.symbol)
-  return `${rpm} · ${spend}`
-}
 
 function openCreate(): void {
   createName = ''
@@ -247,47 +171,7 @@ async function confirmDelete(): Promise<void> {
   <Button onclick={openCreate}><PlusIcon data-icon="inline-start" />{m.projects_create()}</Button>
 {/snippet}
 
-{#snippet projectNameCell(context: DataTableCellContext<Project>)}
-  {@const project = context.row.original}
-  <div class="min-w-0">
-    <div class="flex items-center gap-2">
-      <a
-        href={resolve(detailPath(project.id))}
-        class="truncate font-medium text-foreground underline-offset-2 hover:underline">
-        {project.name}
-      </a>
-      {#if !governance && recent.includes(project.id)}
-        <Badge variant="secondary" class="shrink-0">{m.projects_recent()}</Badge>
-      {/if}
-      {#if project.is_default}
-        <Badge variant="secondary" class="shrink-0 text-[11px]">{m.projects_default_badge()}</Badge>
-      {/if}
-    </div>
-    {#if project.description}
-      <p class="mt-0.5 truncate text-xs text-muted-foreground">{project.description}</p>
-    {/if}
-  </div>
-{/snippet}
-
-{#snippet projectSpendCell(context: DataTableCellContext<Project>)}
-  {@const spend = context.row.original.spend}
-  {spend ? formatAmount(spend.spent, display.symbol) : m.spend_not_recorded()}
-{/snippet}
-
-{#snippet projectQuotaCell(context: DataTableCellContext<Project>)}
-  {limitsLabel(context.row.original)}
-{/snippet}
-
-{#snippet projectStatusCell(context: DataTableCellContext<Project>)}
-  {@const project = context.row.original}
-  <StatusIndicator
-    compact
-    label={project.is_enabled ? m.common_enabled_status() : m.common_disabled_status()}
-    tone={project.is_enabled ? 'healthy' : 'neutral'} />
-{/snippet}
-
-{#snippet projectActionsCell(context: DataTableCellContext<Project>)}
-  {@const project = context.row.original}
+{#snippet projectActions(project: Project)}
   <div class="flex justify-end">
     <DropdownMenu.Root>
       <DropdownMenu.Trigger>
@@ -330,47 +214,35 @@ async function confirmDelete(): Promise<void> {
   </div>
 {/snippet}
 
-<div class="route-page">
-  <PageHeader {title} description={governance ? m.projects_description() : undefined} actions={createAction} />
+<RoutePage variant={governance ? 'table' : 'workspace'} resource={governance ? 'list' : 'entry'}>
+  <PageHeader {title} actions={createAction} />
 
   {#if page.url.searchParams.has('unavailable')}<p role="alert">{m.projects_unavailable()}</p>{/if}
-  <section class="route-section">
+  <section class={['route-section', governance && 'route-table-workspace gap-3']}>
     {#if projectsQuery.error}
       <RequestFailure
         title={m.projects_list_failed()}
         message={localizeBackendErrorMessage(projectsQuery.error)}
         retry={() => projectsQuery.refetch()}
         retrying={projectsQuery.isFetching} />
-    {:else if projectsQuery.isPending}
-      <div class="flex flex-col border-y">
+    {/if}
+    {#if projectsQuery.isPending}
+      <div class="flex flex-col border-y" role="status" aria-label={m.common_loading()}>
         {#each Array(3) as _, index (index)}
           <div class="grid grid-cols-[2fr_1fr_1fr_1fr] gap-4 border-b p-3 last:border-b-0">
             <Skeleton class="h-6" /><Skeleton class="h-6" /><Skeleton class="h-6" /><Skeleton class="h-6" />
           </div>
         {/each}
       </div>
-    {:else if !projects.length}
+    {:else if !projects.length && !projectsQuery.error}
       <p class="text-sm text-muted-foreground">{m.projects_none_available()}</p>
-    {:else}
-      <div class="min-h-0 flex-1">
-        <DataTable
-          workbench
-          data={projects}
-          columns={governance ? managementColumns : projectColumns}
-          globalFilterEnabled
-          globalFilterPlaceholder={m.projects_search()}
-          globalFilterText={projectSearchText}
-          labels={tableLabels}
-          getRowId={getProjectRowId}
-          ariaLabel={title}
-          stripedRows
-          stickyHeader
-          stateKey={governance ? 'stravia:projects:table-v1' : undefined}
-          onRowClick={handleRowClick} />
-      </div>
+    {:else if projects.length && !governance}
+      <ProjectEntryList {projects} {recent} {detailPath} onRowClick={handleRowClick} />
+    {:else if projects.length && governance}
+      <ProjectManagementList {projects} {detailPath} actions={projectActions} />
     {/if}
   </section>
-</div>
+</RoutePage>
 
 <Sheet.Root bind:open={() => createOpen, guard.openChange((next) => (createOpen = next))}>
   <Sheet.Content locked={guard.busy} class="sm:max-w-lg">

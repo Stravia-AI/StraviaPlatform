@@ -1,22 +1,21 @@
 #!/usr/bin/env python3
 """
-从狮尾黑体（Swei Gothic CJK SC, SIL OFL 1.1）生成 Stravia WebUI 内嵌中文子集 WOFF2。
+从 IBM Plex Sans SC（Hinted, SIL OFL 1.1）生成 Stravia WebUI 内嵌中文子集 WOFF2。
 
-字符集范围（仅 CJK 与中文标点，不含 ASCII，确保拉丁与数字始终由 Sora / Instrument Sans / Spline Sans Mono 渲染）：
+字符集范围（仅 CJK 与中文标点，不含 ASCII，确保拉丁与数字始终由 IBM Plex Sans / IBM Plex Mono 渲染）：
 - GB2312 一级常用汉字（0xB0A1-0xD7F9，3,755 字）
 - frontend/stravia-webui/messages/zh-CN.json 中出现的全部非 ASCII 汉字与中文标点
 - 常用中文排版标点符号
 
 运行方式（零仓库污染）：
   uv run --no-project --with fonttools --with brotli python3 frontend/stravia-webui/scripts/subset-cjk-fonts.py \
-    --source-dir /path/to/swei-gothic-sc-ttf
+    --source-dir /path/to/ibm-plex-sans-sc-hinted
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-import os
 import subprocess
 import sys
 import tempfile
@@ -31,13 +30,13 @@ MESSAGES_ZH = WEBUI_DIR / "messages" / "zh-CN.json"
 OUT_DIR = WEBUI_DIR / "src" / "assets" / "fonts"
 
 UPSTREAM_BASE_URL = (
-    "https://raw.githubusercontent.com/max32002/swei-gothic/2.143/CJK%20SC"
+    "https://cdn.jsdelivr.net/npm/@ibm/plex-sans-sc@1.1.0/fonts/complete/woff2/hinted"
 )
 
 WEIGHT_MAP = [
-    ("400", "SweiGothicCJKsc-Regular.ttf", "Regular"),
-    ("500", "SweiGothicCJKsc-Medium.ttf", "Medium"),
-    ("600", "SweiGothicCJKsc-Bold.ttf", "Bold"),
+    ("400", "IBMPlexSansSC-Regular.woff2", "Regular"),
+    ("500", "IBMPlexSansSC-Medium.woff2", "Medium"),
+    ("600", "IBMPlexSansSC-SemiBold.woff2", "SemiBold"),
 ]
 
 COMMON_CJK_PUNCTUATION = (
@@ -130,12 +129,12 @@ def format_unicode_ranges(charset: str) -> str:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Subset Swei Gothic CJK SC for Stravia WebUI.")
+    parser = argparse.ArgumentParser(description="Subset IBM Plex Sans SC (Hinted) for Stravia WebUI.")
     parser.add_argument(
         "--source-dir",
         type=Path,
-        default=Path(tempfile.gettempdir()) / "swei-gothic-sc-sources",
-        help="Directory containing SweiGothicCJKsc-{Regular,Medium,Bold}.ttf (auto-downloads if absent).",
+        default=Path(tempfile.gettempdir()) / "ibm-plex-sans-sc-sources",
+        help="Directory containing IBMPlexSansSC-{Regular,Medium,SemiBold}.woff2 (auto-downloads if absent).",
     )
     args = parser.parse_args()
 
@@ -149,7 +148,7 @@ def main() -> int:
     try:
         for weight, filename, subfamily in WEIGHT_MAP:
             src = ensure_source_file(args.source_dir, filename)
-            out_path = OUT_DIR / f"swei-gothic-sc-{weight}.woff2"
+            out_path = OUT_DIR / f"ibm-plex-sans-sc-{weight}.woff2"
             subprocess.run(
                 [
                     sys.executable,
@@ -159,7 +158,6 @@ def main() -> int:
                     f"--text-file={charset_file}",
                     "--flavor=woff2",
                     "--layout-features=*",
-                    "--no-hinting",
                     "--desubroutinize",
                     f"--output-file={out_path}",
                 ],
@@ -172,7 +170,7 @@ def main() -> int:
         charset_file.unlink(missing_ok=True)
 
     print(f"Total unique non-ASCII chars: {len(charset)}")
-    print("Suggested coarse unicode-range: U+2000-206F, U+2190-21FF, U+3000-303F, U+4E00-9FFF, U+FF00-FFEF")
+    print("Suggested coarse unicode-range: U+2000-206F, U+2100-214F, U+2190-21FF, U+3000-303F, U+4E00-9FFF, U+FF00-FFEF")
     return 0
 
 

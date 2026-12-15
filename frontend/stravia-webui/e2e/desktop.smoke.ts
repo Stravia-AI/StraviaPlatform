@@ -99,7 +99,7 @@ async function expectPortSwitch(previousTimeOrigin: number, port: number): Promi
 }
 
 async function openAdminTask(
-  task: 'settings' | 'vendor-plugins' | 'reversible-redaction' | 'logs' | 'stats',
+  task: 'models' | 'providers' | 'settings' | 'vendor-plugins' | 'reversible-redaction' | 'logs' | 'stats',
 ): Promise<void> {
   const section = task === 'reversible-redaction' ? 'features' : task
   const link = `nav a[data-sidebar="menu-button"][href="/admin/${section}"]`
@@ -182,6 +182,30 @@ async function nativeClipboardMatches(expected: string): Promise<boolean> {
   return false
 }
 
+// WebKit exposes both responsive layouts to WebDriver, including the hidden controls.
+async function visibleResourceControl(selector: string) {
+  for (const control of await browser.$$(selector)) {
+    if (await control.isDisplayed()) return control
+  }
+  throw new Error('No visible resource action: ' + selector)
+}
+
+async function captureResource(name: string): Promise<void> {
+  const output = process.env.RESOURCE_SCREENSHOTS
+  if (!output) return
+  await mkdir(output, { recursive: true })
+  await browser.execute(async () => {
+    await document.fonts.ready
+    await Promise.allSettled(
+      document
+        .getAnimations()
+        .filter((item) => item.effect?.getTiming().iterations === 1)
+        .map((item) => item.finished),
+    )
+  })
+  await browser.saveScreenshot(join(output, 'native-' + name + '.png'))
+}
+
 async function unusedPort(): Promise<number> {
   const server = createServer()
   await new Promise<void>((resolve, reject) => {
@@ -199,6 +223,142 @@ describe('Stravia desktop smoke', () => {
   before(async () => {
     await browser.tauri.switchWindow('main')
     await $('nav a[data-sidebar="menu-button"][href="/admin"]').waitForExist({ timeout: 180_000 })
+  })
+
+  it('keeps resource searches, project visibility and personal controls scoped in the native WebView', async () => {
+    const port = (await browser.tauri.execute(({ core }) => core.invoke('get_server_port'))) as number
+    const origin = await browser.getUrl()
+    const original = await browser.execute(() => {
+      const preferences = { 'stravia-locale': 'zh-CN', 'stravia-theme': 'dark', 'stravia-sidebar-state': 'expanded' }
+      return Object.entries(preferences).map(([key, value]) => {
+        const prior = localStorage.getItem(key)
+        localStorage.setItem(key, value)
+        return { key, prior }
+      })
+    })
+    const resources: string[] = []
+    const create = async (path: string, body: object) => {
+      const result = await adminRequest(port, path, { method: 'POST', body: JSON.stringify(body) })
+      const resource = path === '/models' ? createdRoute(result) : createdResource(result, path)
+      const key = 'model_id' in resource ? String(resource.model_id) : resource.id
+      resources.push(path + '/' + encodeURIComponent(key))
+      return resource.id
+    }
+    const search = () => $('main input[aria-keyshortcuts="/"]')
+    try {
+      const provider = await create('/providers', {
+        name: 'Local Ollama',
+        source: {
+          type: 'custom',
+          vendor: 'custom',
+          channel: 'default',
+          protocol: 'open-responses',
+          base_url: 'https://native-resources.invalid',
+        },
+        credential: { type: 'none' },
+        proxy_mode: 'none',
+      })
+      let assignedModel: string | undefined
+      for (const [id, upstream] of [
+        ['atlas', 'legacy'],
+        ['boreal', 'internal'],
+        ['cinder', 'internal-2'],
+        ['delta', 'internal-3'],
+        ['echo', 'internal-4'],
+        ['fjord', 'internal-5'],
+      ] as const) {
+        await adminRequest(port, '/providers/' + provider + '/models', {
+          method: 'POST',
+          body: JSON.stringify({
+            model_id: upstream,
+            metadata: { id: upstream, modalities: { input: ['text', 'image'], output: ['text'] } },
+          }),
+        })
+        const model = await create('/models', {
+          model_id: id,
+          display_name: 'Native ' + id,
+          purpose: 'inference',
+          targets: [{ backend_kind: 'provider', provider_id: provider, model: upstream }],
+        })
+        if (id === 'atlas') assignedModel = model
+      }
+      const project = await create('/projects', { name: 'Studio', allow_all_models: false, model_ids: [assignedModel] })
+      await browser.url(new URL('/projects', origin).href)
+      await search().setValue('studio')
+      const directory = await $('main a[href="/projects/' + project + '/models"]')
+      await expect(directory).toBeDisplayedInViewport()
+      await captureResource('projects')
+      await directory.click()
+      await expect($('main article[aria-label="Native atlas"]')).toBeDisplayed()
+      await expect($('main')).not.toHaveText(expect.stringContaining('boreal'))
+      await expect($('main a[href^="/admin/models/"]')).not.toExist()
+      await captureResource('project-models')
+      await browser.back()
+      await expect(search()).toHaveValue('studio')
+
+      await openAdminTask('providers')
+      await search().setValue('ollama')
+      await expect($('main')).toHaveText(expect.stringContaining('Local Ollama'))
+      const local = await visibleResourceControl('a=Local Ollama')
+      await expect(local).toBeDisplayedInViewport()
+      await expect($('main')).not.toHaveText(expect.stringContaining('额度'))
+      await captureResource('providers')
+      await local.click()
+      await $('a=成本').click()
+      await expect($('main')).toHaveText(expect.stringContaining('成本方式'))
+      await expect($('a=额度')).not.toExist()
+      await captureResource('providers-no-quota')
+
+      await openAdminTask('models')
+      await expect($('main')).toHaveText(expect.stringContaining('Native boreal'))
+      await expect($('main')).not.toHaveText(expect.stringContaining('legacy'))
+      await expect($('button[aria-label="支持图片 6"]')).toBeDisplayed()
+      await captureResource('models')
+      await search().setValue('Ollama legacy')
+      await expect($('main')).not.toHaveText(expect.stringContaining('Native boreal'))
+      await $('button[aria-label="支持图片 1"]').click()
+      const route = '//main//a[@href="/admin/models/atlas" and contains(.,"Native atlas")]'
+      const edit = await visibleResourceControl(route)
+      await expect(edit).toBeDisplayedInViewport()
+      await captureResource('models-filter')
+      await (await visibleResourceControl('main button[aria-label="复制完整值"]')).click()
+      await browser.waitUntil(() => nativeClipboardMatches('atlas'), {
+        timeoutMsg: 'client ID did not reach the native clipboard',
+      })
+      await edit.click()
+      await expect($('#route-model-id')).toHaveValue('atlas')
+      await expect($('main')).toHaveText(expect.stringContaining('legacy'))
+      await browser.back()
+      await expect(search()).toHaveValue('Ollama legacy')
+      await expect($('button[aria-label="支持图片 1"]')).toHaveAttribute('aria-pressed', 'true')
+      await expect(await visibleResourceControl(route)).toBeDisplayedInViewport()
+
+      await $('button[aria-label="个人菜单"]').click()
+      await $('a[href="/account"]').click()
+      await expect($('#desktop-launch-at-login')).toBeEnabled()
+      await expect($('#credentials')).not.toExist()
+      await expect($('#desktop-fixed-port')).not.toExist()
+      await $('//*[text()="已复制到剪贴板。"]').waitForDisplayed({ reverse: true })
+      await captureResource('account')
+      await openAdminTask('settings')
+      await $('main a[href="/admin/settings?view=network"]').click()
+      await expect($('#desktop-fixed-port')).toBeEnabled()
+      await $('button=跳转至分组').click()
+      await $('//*[@role="menuitem" and normalize-space()="客户端"]').click()
+      await expect($('#client h2')).toBeFocused()
+      await expect($('#client h2')).toBeDisplayedInViewport()
+      await captureResource('settings')
+    } finally {
+      await browser.execute((preferences) => {
+        for (const { key, prior } of preferences) {
+          if (prior === null) localStorage.removeItem(key)
+          else localStorage.setItem(key, prior)
+        }
+      }, original)
+      for (const path of resources.reverse()) await adminRequest(port, path, { method: 'DELETE' })
+      await browser.url(origin)
+      await $('nav a[data-sidebar="menu-button"][href="/admin"]').waitForExist()
+    }
   })
 
   it('creates an image route through the real editor and enforces Core purpose errors', async () => {
@@ -914,7 +1074,7 @@ describe('Stravia desktop smoke', () => {
     await preview.$('button=Apply plugin change').click()
     await preview.waitForExist({ reverse: true })
 
-    const card = await $('//tr[.//*[normalize-space()="Lifecycle Contract Fixture"]]')
+    const card = await $('//li[.//*[normalize-space()="Lifecycle Contract Fixture"]]')
     await expect(card).toHaveText(expect.stringContaining('1.0.0'))
     await expect(card).toHaveText(expect.stringContaining('Local'))
     const port = (await browser.tauri.execute(({ core }) => core.invoke('get_server_port'))) as number
@@ -1005,9 +1165,10 @@ describe('Stravia desktop smoke', () => {
       await sources.$('button=Close').click()
       await sources.waitForExist({ reverse: true })
       await $('button=Check updates').click()
-      const row = await $('//tr[.//*[normalize-space()="fixture/desktop-market"]]')
+      const row = await $('//li[.//*[normalize-space()="fixture/desktop-market"]]')
       await row.waitForExist()
-      await row.$('button=Reinstall from source').click()
+      await expect(row).toHaveText(expect.stringContaining('Will replace Local'))
+      await row.$('button=Replace source').click()
       const preview = await $('[role="dialog"]')
       await preview.waitForExist({ timeout: 60_000 })
       await expect(preview).toHaveText(expect.stringContaining('fixture/desktop-market'))
@@ -1172,6 +1333,10 @@ describe('Stravia desktop smoke', () => {
     await expect($('#credentials')).not.toExist()
     await expect($('#desktop-fixed-port')).not.toExist()
     await openSettingsGroup('network')
+    await $('button=Jump to section').click()
+    await $('//*[@role="menuitem" and normalize-space()="Client"]').click()
+    await expect($('#client h2')).toBeFocused()
+    await expect($('#client h2')).toBeDisplayedInViewport()
     await expect($('#desktop-fixed-port')).toBeDisplayed()
 
     let activePort = portState.currentPort

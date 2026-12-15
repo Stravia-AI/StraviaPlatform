@@ -56,6 +56,7 @@ pub(crate) struct MergedApiKeyUpdate {
 }
 
 pub(crate) struct MergedProjectUpdate {
+    pub(crate) icon: crate::db::models::ProjectIcon,
     pub(crate) name: String,
     pub(crate) description: String,
     pub(crate) is_enabled: bool,
@@ -80,6 +81,7 @@ pub(crate) fn merge_project_update(
         input.model_ids.as_deref(),
     )?;
     Ok(MergedProjectUpdate {
+        icon: input.icon.unwrap_or(current.icon),
         name: input.name.unwrap_or(current.name),
         description: input.description.unwrap_or(current.description),
         is_enabled: input.is_enabled.unwrap_or(current.is_enabled),

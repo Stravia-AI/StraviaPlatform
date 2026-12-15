@@ -17,9 +17,15 @@ import {
 
 let {
   items,
+  selected,
   loading,
   onselect,
-}: { items: UpstreamErrorSummary[]; loading: boolean; onselect: (error: UpstreamErrorSummary) => void } = $props()
+}: {
+  items: UpstreamErrorSummary[]
+  selected?: UpstreamErrorSummary
+  loading: boolean
+  onselect: (error: UpstreamErrorSummary) => void
+} = $props()
 const labels = $derived(getDataTableLabels())
 const helper = createDataTableColumnHelper<UpstreamErrorSummary>()
 
@@ -123,6 +129,8 @@ const columns = helper.columns([
 
 {#snippet requestTime(error: UpstreamErrorSummary)}
   <button
+    aria-current={selected?.id === error.id ? 'true' : undefined}
+    data-observation-key={`upstream:${error.id}`}
     class="text-start underline-offset-4 hover:underline"
     onclick={(event) => {
       event.stopPropagation()
@@ -210,6 +218,7 @@ const columns = helper.columns([
 
 <style>
 .upstream-error-table {
+  container: failure-results / inline-size;
   display: flex;
   flex: 1;
   flex-direction: column;
@@ -241,10 +250,10 @@ const columns = helper.columns([
   cursor: pointer;
 }
 .failure-row:hover,
-.failure-row:focus-visible {
+.failure-row:focus-within {
   background: color-mix(in oklab, var(--muted) 45%, var(--background));
 }
-.failure-row:focus-visible {
+.failure-row:focus-within {
   outline: 2px solid var(--ring);
   outline-offset: -2px;
 }
@@ -296,7 +305,7 @@ const columns = helper.columns([
   min-width: 0;
   overflow-wrap: anywhere;
 }
-@container route-page (max-width: 52rem) {
+@container failure-results (max-width: 52rem) {
   .desktop-table {
     display: none;
   }

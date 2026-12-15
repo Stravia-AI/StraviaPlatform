@@ -1,4 +1,5 @@
 <script lang="ts">
+import RoutePage from '#lib/components/route-page.svelte'
 import ChevronRightIcon from '@lucide/svelte/icons/chevron-right'
 import XIcon from '@lucide/svelte/icons/x'
 import { onMount, untrack, type Snippet } from 'svelte'
@@ -76,7 +77,6 @@ import type {
   ProviderStats,
   StatsModelGroupBy,
   StatsOverview,
-  StatsSeries,
   WorkerStats,
 } from '#lib/types.js'
 import type { WorkerSummaryView } from '#lib/types/worker.js'
@@ -337,7 +337,12 @@ const bookmarkedProjects: RowSelectionState = untrack(() => {
 let projectSelection = $state.raw<RowSelectionState>(bookmarkedProjects)
 let workerSelection = $state.raw<RowSelectionState>({})
 
-// 明细表是选择来源，永远显示全部对象，不随筛选缩小。
+// 明细可用于切换筛选维度。仅密钥明细支持按单个项目归属查询，不能合并不同项目的同名密钥。
+const keyProjectId = $derived.by(() => {
+  if (projectScoped) return projectId
+  const selected = Object.keys(projectSelection).filter((id) => projectSelection[id])
+  return selected.length === 1 ? selected[0] : undefined
+})
 const providersQuery = createQuery(() => ({
   enabled: !projectScoped,
   queryKey: ['stats-providers', window.start_at, window.end_at, projectId],
@@ -346,7 +351,7 @@ const providersQuery = createQuery(() => ({
 }))
 const apiKeysQuery = createQuery(() => {
   const view = window
-  const id = projectId
+  const id = keyProjectId
   return {
     queryKey: ['stats-api-keys', view, id],
     queryFn: () => admin.stats.apiKeys(view, id),
@@ -381,7 +386,8 @@ const registeredWorkersById = $derived(
 )
 const workerStats = $derived(workersEnabled ? (workersStatsQuery.data ?? []) : [])
 const showWorkersSection = $derived(
-  workersEnabled && shouldShowWorkersStatsSection(registeredWorkers.length, workerStats.length),
+  workersEnabled &&
+    (workersStatsQuery.isError || shouldShowWorkersStatsSection(registeredWorkers.length, workerStats.length)),
 )
 
 const statsFilter = $derived<StatsFilter | undefined>(
@@ -400,11 +406,7 @@ const statsFilter = $derived<StatsFilter | undefined>(
           workerIds: workersEnabled
             ? workersStatsQuery.data?.flatMap((worker) => (worker.worker_id ? [worker.worker_id] : []))
             : [],
-          // An explicit bookmark may name projects with no traffic in this window. Never widen it to all projects.
-          projectIds:
-            projectSelection === bookmarkedProjects
-              ? undefined
-              : projectsStatsQuery.data?.flatMap((project) => (project.project_id ? [project.project_id] : [])),
+          // A selected project may have no traffic in the new window. Never widen it to all projects.
         },
       ),
 )
@@ -412,8 +414,6 @@ const filteredByProviders = $derived(statsFilter != null && 'provider_ids' in st
 const filteredByWorkers = $derived(statsFilter != null && 'worker_ids' in statsFilter)
 const filteredByProjects = $derived(statsFilter != null && 'project_ids' in statsFilter)
 const filtered = $derived(statsFilter != null)
-// 占位数据正在被新结果替换时淡化面板；延迟 150ms 再淡化，本地快速返回的查询不会闪烁。
-const BUSY = 'transition-opacity duration-[140ms] data-[busy=true]:opacity-60 data-[busy=true]:delay-150'
 const selectedCount = $derived(
   statsFilter == null
     ? 0
@@ -426,27 +426,13 @@ const selectedCount = $derived(
           : statsFilter.api_key_ids.length,
 )
 
-// 查询键末尾固定附带所选窗口：筛选变化时，同一所选窗口内的旧数据可作占位继续显示并淡化；
-// 所选窗口本身变化时不占位，避免把别的窗口的数据当成新窗口的结果。
-function statsKey(name: string, view: StatsWindow, filter: StatsFilter | undefined, ...extra: unknown[]): unknown[] {
-  return [name, view, ...extra, filter ?? null, window.start_at, window.end_at]
-}
-function keepWithinWindow<T>(
-  previous: T | undefined,
-  previousQuery: { queryKey: readonly unknown[] } | undefined,
-): T | undefined {
-  const key = previousQuery?.queryKey
-  return key?.at(-2) === window.start_at && key.at(-1) === window.end_at ? previous : undefined
-}
-
 const activityQuery = createQuery(() => {
   const plan = activityPlan
   const filter = statsFilter
   const range = { start_at: plan.startMs, end_at: plan.endMs }
   return {
-    queryKey: statsKey('stats-series', range, filter, plan.bucketMs / 1_000),
+    queryKey: ['stats-series', range, plan.bucketMs / 1_000, filter],
     queryFn: () => admin.stats.series(range, plan.bucketMs / 1_000, filter),
-    placeholderData: keepWithinWindow<StatsSeries[]>,
     enabled: activityWidth > 0 && activityHeight > 0,
     refetchInterval: 30_000,
   }
@@ -457,9 +443,8 @@ const overviewQuery = createQuery(() => {
   const view = window
   const filter = statsFilter
   return {
-    queryKey: statsKey('stats-overview', view, filter),
+    queryKey: ['stats-overview', view, filter],
     queryFn: () => admin.stats.overview(view, filter),
-    placeholderData: keepWithinWindow<StatsOverview>,
     refetchInterval: 30_000,
   }
 })
@@ -467,9 +452,8 @@ const seriesQuery = createQuery(() => {
   const view = window
   const filter = statsFilter
   return {
-    queryKey: statsKey('stats-series', view, filter, trendBucketSeconds),
+    queryKey: ['stats-series', view, trendBucketSeconds, filter],
     queryFn: () => admin.stats.series(view, trendBucketSeconds, filter),
-    placeholderData: keepWithinWindow<StatsSeries[]>,
     refetchInterval: 30_000,
   }
 })
@@ -478,9 +462,8 @@ const modelsQuery = createQuery(() => {
   const filter = statsFilter
   const groupBy = modelGroupBy
   return {
-    queryKey: statsKey('stats-models', view, filter, groupBy),
+    queryKey: ['stats-models', view, filter, groupBy],
     queryFn: () => admin.stats.models(view, filter, groupBy),
-    placeholderData: keepWithinWindow<ModelStats[]>,
     refetchInterval: 30_000,
   }
 })
@@ -575,7 +558,7 @@ const workerSelectable = (worker: WorkerStats): boolean => worker.worker_id != n
 // `data-[state=selected]` 变体只命中被选中的行，所以对所有行返回同一个类即可。
 const selectedRowClass = (): string => 'data-[state=selected]:bg-accent'
 // 手机行向两侧外扩，让选中底色铺满内容区而不是贴着文字。
-const MOBILE_SELECTABLE = '-mx-3 cursor-pointer px-3'
+const MOBILE_SELECTABLE = 'cursor-pointer'
 function activateOnKey(event: KeyboardEvent, action: () => void): void {
   if (event.target !== event.currentTarget || (event.key !== 'Enter' && event.key !== ' ')) return
   event.preventDefault()
@@ -1144,21 +1127,9 @@ const anyError = $derived(
     providersQuery.error ??
     apiKeysQuery.error ??
     projectsStatsQuery.error ??
-    (workersEnabled ? workersStatsQuery.error : null) ??
+    (workersEnabled ? (workersStatsQuery.error ?? workersListQuery.error) : null) ??
     modelsQuery.error,
 )
-// 先读取每个查询状态，避免短路跳过 TanStack 属性订阅后错过先完成的查询。
-// 筛选变化时，旧数据作占位保留，只有首次加载或所选窗口变化才整页占位。
-const analyticsPending = $derived.by(() => {
-  const overview = overviewQuery.isPending
-  const series = seriesQuery.isPending
-  const providers = !projectScoped && providersQuery.isPending
-  const apiKeys = apiKeysQuery.isPending
-  const projects = !projectScoped && projectsStatsQuery.isPending
-  const workers = workersEnabled && workersStatsQuery.isPending
-  const models = modelsQuery.isPending
-  return overview || series || providers || apiKeys || projects || workers || models
-})
 const analyticsFetching = $derived.by(() => {
   const overview = overviewQuery.isFetching
   const series = seriesQuery.isFetching
@@ -1177,7 +1148,7 @@ const failedAnalyticsLabels = $derived.by(() => {
   if (activityQuery.error && activityQuery.error !== seriesQuery.error) labels.push(m.stats_token_activity())
   if (modelsQuery.error) labels.push(m.common_models())
   if (providersQuery.error) labels.push(m.common_model_services())
-  if (workersEnabled && workersStatsQuery.error) labels.push(m.stats_workers())
+  if (workersEnabled && (workersStatsQuery.error || workersListQuery.error)) labels.push(m.stats_workers())
   if (apiKeysQuery.error) labels.push(m.app_shell_nav_api_keys())
   if (projectsStatsQuery.error) labels.push(m.app_shell_nav_projects())
   return labels
@@ -1221,6 +1192,26 @@ function retryAll(): void {
   }
   void Promise.all(tasks)
 }
+const metricDestinations = $derived([
+  ['token-activity-title', m.stats_token_activity()],
+  ['latency-trend-title', m.stats_latency_speed()],
+  ['availability-title', availabilityMode === 'upstream' ? m.stats_upstream_availability() : m.stats_availability()],
+  ['token-breakdown-title', m.stats_token_breakdown()],
+  ['analytics-model-title', m.common_models()],
+  ...(!projectScoped ? [['analytics-provider-title', m.common_model_services()]] : []),
+  ['analytics-key-title', m.stats_api_key_usage()],
+  ...(!projectScoped ? [['analytics-project-title', m.stats_project_usage()]] : []),
+  ...(showWorkersSection ? [['analytics-worker-title', m.stats_workers()]] : []),
+  ...(physicalModelStats.length ? [['analytics-model-media-title', m.stats_model_media_usage()]] : []),
+])
+
+function jumpToMetric(select: HTMLSelectElement): void {
+  const heading = document.getElementById(select.value)
+  select.selectedIndex = 0
+  heading?.focus({ preventScroll: true })
+  heading?.scrollIntoView({ block: 'start' })
+}
+
 const windowPresets = $derived([
   { value: '6', label: m.stats_last_6h() },
   { value: '24', label: m.stats_last_24h() },
@@ -1267,6 +1258,15 @@ const selectedPresetLabel = $derived(
     compact
     label={analyticsFetching ? m.stats_updating_30s() : live ? m.stats_live_30s() : m.stats_fixed_window()}
     tone={anyError ? 'error' : 'healthy'} />
+  <select
+    aria-label={m.stats_jump_to_metric()}
+    class="metric-jump"
+    onchange={(event) => jumpToMetric(event.currentTarget)}>
+    <option value="">{m.stats_jump_to_metric()}</option>
+    {#each metricDestinations as [id, label] (id)}
+      <option value={id}>{label}</option>
+    {/each}
+  </select>
   {@render filterBanner()}
 {/snippet}
 
@@ -1296,12 +1296,20 @@ const selectedPresetLabel = $derived(
   {/if}
 {/snippet}
 
+{#snippet comparisonScope(projectKeys = false)}
+  {#if filtered && !projectScoped}
+    <span class="text-xs text-muted-foreground">
+      {projectKeys ? m.stats_project_keys() : m.stats_window_comparison()}
+    </span>
+  {/if}
+{/snippet}
+
 {#snippet workerIdentityCell(worker: WorkerStats)}
   {@const subtext = workerStatsSubtext(worker, worker.worker_id ? registeredWorkersById.get(worker.worker_id) : null)}
   <div class="min-w-0 max-w-44">
-    <p class="truncate font-medium" title={workerLabel(worker)}>{workerLabel(worker)}</p>
+    <p class="font-medium wrap-anywhere" title={workerLabel(worker)}>{workerLabel(worker)}</p>
     {#if subtext}
-      <p class="truncate font-technical text-xs text-muted-foreground" title={subtext}>{subtext}</p>
+      <p class="font-technical text-xs text-muted-foreground wrap-anywhere" title={subtext}>{subtext}</p>
     {/if}
   </div>
 {/snippet}
@@ -1310,7 +1318,7 @@ const selectedPresetLabel = $derived(
 {#snippet sectionTitle(id: string, title: string, hint?: string, note?: string | null)}
   <div class="flex min-w-0 items-center gap-x-2">
     <div class="flex shrink-0 items-center gap-1.5">
-      <h2 {id} class="route-section-title">{title}</h2>
+      <h2 tabindex="-1" {id} class="route-section-title">{title}</h2>
       {#if hint}<Field.Help {hint} />{/if}
     </div>
     {#if note}
@@ -1336,15 +1344,9 @@ const selectedPresetLabel = $derived(
   {/if}
 {/snippet}
 
-<div class="route-page">
+<RoutePage class="usage-workspace">
   <PageHeader title={m.stats_usage_statistics()} meta={liveMeta} actions={rangeAction} />
-  {#if analyticsPending}
-    <MetricStrip loading loadingLabel={m.stats_loading_analytics_metrics()} placeholderCount={projectScoped ? 7 : 8} />
-    <div class="grid gap-6 @min-[80rem]/route-page:grid-cols-12">
-      <Skeleton class="h-52 @min-[80rem]/route-page:col-span-6" />
-      <Skeleton class="h-52 @min-[80rem]/route-page:col-span-6" />
-    </div>
-  {:else}
+  <div class="usage-report">
     {#if anyError}
       <RequestFailure title={m.stats_some_usage_data_not_refreshed()} message={localizeBackendErrorMessage(anyError)}>
         <p>{m.stats_refresh_failed({ labels: formatList(failedAnalyticsLabels) })}</p>
@@ -1355,28 +1357,27 @@ const selectedPresetLabel = $derived(
       </RequestFailure>
     {/if}
 
-    {#if overviewQuery.error && overviewQuery.data === undefined}
+    {#if overviewQuery.isPending}
+      <MetricStrip
+        loading
+        loadingLabel={m.stats_loading_analytics_metrics()}
+        placeholderCount={projectScoped ? 7 : 8} />
+    {:else if overviewQuery.error && overviewQuery.data === undefined}
       <section class="route-section" aria-labelledby="analytics-summary-error">
-        <h2 id="analytics-summary-error" class="route-section-title">
+        <h2 tabindex="-1" id="analytics-summary-error" class="route-section-title">
           {m.stats_usage_summary_unavailable()}
         </h2>
         {@render queryFailure(overviewQuery.error, overviewQuery.refetch, overviewQuery.isFetching)}
       </section>
     {:else}
-      <div data-busy={overviewQuery.isPlaceholderData} aria-busy={overviewQuery.isPlaceholderData} class={BUSY}>
-        <MetricStrip {metrics} label={m.common_usage_summary()} />
-      </div>
+      <MetricStrip {metrics} label={m.common_usage_summary()} />
       {#if overview && !hasTraffic}
         <p class="text-sm text-muted-foreground">{m.stats_send_first_request()}</p>
       {/if}
     {/if}
 
-    <!-- 12 列组合按工作区（route-page 容器）宽度切换，不看 viewport；活动与延迟平分 6:6 并共享标题行与 10rem 图面。 -->
-    <div
-      class="grid gap-8 @min-[80rem]/route-page:grid-cols-12 @min-[80rem]/route-page:gap-x-6 @min-[80rem]/route-page:gap-y-0">
-      <section
-        class="route-section flex flex-col @min-[80rem]/route-page:col-span-6 @min-[80rem]/route-page:row-span-2 @min-[80rem]/route-page:grid @min-[80rem]/route-page:grid-rows-subgrid"
-        aria-labelledby="token-activity-title">
+    <div class="report-band trends">
+      <section class="route-section flex flex-col" aria-labelledby="token-activity-title">
         <div class="route-section-header gap-x-3 gap-y-1.5">
           {@render sectionTitle('token-activity-title', m.stats_token_activity(), m.stats_token_activity_help())}
           {#if activityPlan.mode === 'grid'}
@@ -1384,11 +1385,10 @@ const selectedPresetLabel = $derived(
           {/if}
         </div>
         <div
-          class={['h-40 min-w-0 flex flex-col', activityPlan.mode === 'grid' && 'justify-center py-2', BUSY]}
+          class={['h-40 min-w-0 flex flex-col', activityPlan.mode === 'grid' && 'justify-center py-2']}
           bind:clientWidth={activityWidth}
           bind:clientHeight={activityHeight}
-          data-busy={activityQuery.isPlaceholderData}
-          aria-busy={activityQuery.isPlaceholderData}
+          aria-busy={activityQuery.isPending}
           data-activity-start={activityPlan.startMs}
           data-activity-end={activityPlan.endMs}
           data-activity-bucket={activityPlan.bucketMs}
@@ -1405,17 +1405,12 @@ const selectedPresetLabel = $derived(
         </div>
       </section>
 
-      <section
-        class="route-section @min-[80rem]/route-page:col-span-6 @min-[80rem]/route-page:row-span-2 @min-[80rem]/route-page:grid @min-[80rem]/route-page:grid-rows-subgrid"
-        aria-labelledby="latency-trend-title">
+      <section class="route-section flex flex-col" aria-labelledby="latency-trend-title">
         <div class="route-section-header">
           {@render sectionTitle('latency-trend-title', m.stats_latency_speed())}
           <LatencySpeedSummary {overview} />
         </div>
-        <div
-          class={['min-w-0', BUSY]}
-          data-busy={seriesQuery.isPlaceholderData || overviewQuery.isPlaceholderData}
-          aria-busy={seriesQuery.isPlaceholderData || overviewQuery.isPlaceholderData}>
+        <div class="min-w-0" aria-busy={seriesQuery.isPending || overviewQuery.isPending}>
           {#if seriesQuery.error && seriesQuery.data === undefined}
             {@render queryFailure(seriesQuery.error, seriesQuery.refetch, seriesQuery.isFetching)}
           {:else if seriesQuery.isPending}<Skeleton class="h-40" />
@@ -1428,9 +1423,9 @@ const selectedPresetLabel = $derived(
 
     <!-- 占比分区：Token 构成保持紧凑，Models 留出完整模型名与变体徽章空间，其余宽度交给请求成功率趋势。 -->
     <div
-      class="grid gap-8 @min-[36rem]/route-page:grid-cols-2 @min-[80rem]/route-page:grid-cols-[minmax(0,1fr)_minmax(15rem,20rem)_minmax(20rem,28rem)] @min-[80rem]/route-page:gap-x-6">
+      class="report-band @min-[39rem]/route-page:grid-cols-2 @min-[80rem]/route-page:grid-cols-[minmax(0,1fr)_minmax(15rem,20rem)_minmax(20rem,28rem)]">
       <section
-        class="route-section @min-[36rem]/route-page:col-span-2 @min-[80rem]/route-page:col-span-1"
+        class="route-section @min-[39rem]/route-page:col-span-2 @min-[80rem]/route-page:col-span-1"
         aria-labelledby="availability-title">
         <div class="route-section-header">
           {@render sectionTitle(
@@ -1439,10 +1434,7 @@ const selectedPresetLabel = $derived(
           )}
           <AvailabilitySummary summary={availabilitySummary} mode={availabilityMode} />
         </div>
-        <div
-          class={['min-w-0', BUSY]}
-          data-busy={seriesQuery.isPlaceholderData || overviewQuery.isPlaceholderData}
-          aria-busy={seriesQuery.isPlaceholderData || overviewQuery.isPlaceholderData}>
+        <div class="min-w-0" aria-busy={seriesQuery.isPending || overviewQuery.isPending}>
           {#if seriesQuery.error && seriesQuery.data === undefined}
             {@render queryFailure(seriesQuery.error, seriesQuery.refetch, seriesQuery.isFetching)}
           {:else if seriesQuery.isPending}<Skeleton class="h-40" />
@@ -1477,12 +1469,10 @@ const selectedPresetLabel = $derived(
             </button>
           {/if}
         </div>
-        <div
-          class={['min-h-40', BUSY]}
-          data-busy={activeModelInfo ? modelsQuery.isPlaceholderData : overviewQuery.isPlaceholderData}
-          aria-busy={activeModelInfo ? modelsQuery.isPlaceholderData : overviewQuery.isPlaceholderData}>
+        <div class="min-h-40" aria-busy={activeModelInfo ? modelsQuery.isPending : overviewQuery.isPending}>
           {#if overviewQuery.error && overview === undefined && !activeModelInfo}
             {@render queryFailure(overviewQuery.error, overviewQuery.refetch, overviewQuery.isFetching)}
+          {:else if overviewQuery.isPending && !activeModelInfo}<Skeleton class="h-40" />
           {:else if tokenPie && tokenPie.total > 0}
             <StatsDonut slices={tokenPie.slices} palette={TOKEN_PALETTE} ariaLabel={m.stats_token_breakdown()}>
               {#snippet center(active: DonutSlice | null)}
@@ -1523,12 +1513,10 @@ const selectedPresetLabel = $derived(
               ariaLabel={m.stats_model_group_by_label()}
               class="min-h-7 shrink-0 **:data-[slot=segmented-control-item]:min-h-5.5 **:data-[slot=segmented-control-item]:px-2 **:data-[slot=segmented-control-item]:text-xs" />{/if}
         </div>
-        <div
-          class={['min-h-40', BUSY]}
-          data-busy={modelsQuery.isPlaceholderData}
-          aria-busy={modelsQuery.isPlaceholderData}>
+        <div class="min-h-40" aria-busy={modelsQuery.isPending}>
           {#if modelsQuery.error && modelsQuery.data === undefined}
             {@render queryFailure(modelsQuery.error, modelsQuery.refetch, modelsQuery.isFetching)}
+          {:else if modelsQuery.isPending}<Skeleton class="h-40" />
           {:else if modelSlices.length > 0}
             <StatsDonut
               slices={modelSlices}
@@ -1708,19 +1696,17 @@ const selectedPresetLabel = $derived(
       </section>
     </div>
 
-    <!-- DataTable 根节点是 inline-size 容器，内容宽度无法向外传递，并排阈值只能按工作区宽度写死。
-         两张表的数值列合计最宽约 530px / 960px（英文，含账单计费列）；112rem 起按 3:5 分配，
-         为名称列各留出足够空间并优先保证列更多的 API 密钥表不出现横向滚动。 -->
-    <div
-      class="grid gap-8 @min-[112rem]/route-page:grid-cols-[minmax(0,3fr)_minmax(0,5fr)] @min-[112rem]/route-page:items-start @min-[112rem]/route-page:gap-x-6">
+    <div class="report-band items-start @min-[96rem]/route-page:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]">
       {#if !projectScoped}
         <section class="route-section" aria-labelledby="analytics-provider-title">
           <div class="route-section-header">
             {@render sectionTitle('analytics-provider-title', m.common_model_services(), m.cost_provider_help())}
+            {@render comparisonScope()}
             {@render topRange(providerStats.length, showAllProviders, () => (showAllProviders = !showAllProviders))}
           </div>
           {#if providersQuery.error && providersQuery.data === undefined}
             {@render queryFailure(providersQuery.error, providersQuery.refetch, providersQuery.isFetching)}
+          {:else if providersQuery.isPending}<Skeleton class="h-40" />
           {:else if providerStats.length === 0}
             {@render stateLine(m.stats_no_model_service_traffic())}
           {:else}
@@ -1746,8 +1732,7 @@ const selectedPresetLabel = $derived(
                     workerSelection = {}
                     projectSelection = {}
                   }
-                }}
-                stripedRows />
+                }} />
             </div>
             <div class="route-mobile-list">
               {#each visibleProviders as provider (provider.provider_id ?? provider.provider)}{@const providerId =
@@ -1763,7 +1748,7 @@ const selectedPresetLabel = $derived(
                   onkeydown={(event) =>
                     selectable && activateOnKey(event, () => applySelectionToggle('providers', providerId, !selected))}>
                   <div class="min-w-0">
-                    <p class="truncate font-medium">{providerLabel(provider)}</p>
+                    <p class="font-medium wrap-anywhere">{providerLabel(provider)}</p>
                     <p class="font-technical mt-1 text-xs text-muted-foreground">
                       {formatTps(provider.avg_output_tps)} ·
                       <span class={provider.upstream_error_count > 0 ? 'text-destructive' : undefined}>
@@ -1784,17 +1769,21 @@ const selectedPresetLabel = $derived(
       {/if}
       <section class="route-section" class:col-span-full={projectScoped} aria-labelledby="analytics-key-title">
         <div class="route-section-header">
-          <h2 id="analytics-key-title" class="route-section-title">{m.stats_api_key_usage()}</h2>
+          <h2 tabindex="-1" id="analytics-key-title" class="route-section-title">{m.stats_api_key_usage()}</h2>
+          {@render comparisonScope(keyProjectId !== undefined)}
           {@render topRange(apiKeyStats.length, showAllApiKeys, () => (showAllApiKeys = !showAllApiKeys))}
         </div>
         {#if apiKeysQuery.error && apiKeysQuery.data === undefined}
           {@render queryFailure(apiKeysQuery.error, apiKeysQuery.refetch, apiKeysQuery.isFetching)}
+        {:else if apiKeysQuery.isPending}<Skeleton class="h-40" />
         {:else if apiKeyStats.length === 0}
           {@render stateLine(
-            projectScoped && overview?.total_requests ? m.stats_incomplete_key_usage() : m.stats_no_api_key_traffic(),
+            keyProjectId !== undefined && overview?.total_requests
+              ? m.stats_incomplete_key_usage()
+              : m.stats_no_api_key_traffic(),
           )}
         {:else}
-          {#if projectScoped && overview && apiKeyStats.reduce((total, key) => total + key.request_count, 0) < overview.total_requests}
+          {#if keyProjectId !== undefined && overview && apiKeyStats.reduce((total, key) => total + key.request_count, 0) < overview.total_requests}
             {@render stateLine(m.stats_incomplete_key_usage())}
           {/if}
           <div class="route-desktop-table">
@@ -1818,8 +1807,7 @@ const selectedPresetLabel = $derived(
                   workerSelection = {}
                   projectSelection = {}
                 }
-              }}
-              stripedRows />
+              }} />
           </div>
           <div class="route-mobile-list">
             {#each visibleApiKeys as apiKey (apiKey.api_key_id)}{@const selectable =
@@ -1835,7 +1823,7 @@ const selectedPresetLabel = $derived(
                   selectable &&
                   activateOnKey(event, () => applySelectionToggle('apiKeys', apiKey.api_key_id, !selected))}>
                 <div class="min-w-0">
-                  <p class="truncate font-medium">{apiKeyLabel(apiKey)}</p>
+                  <p class="font-medium wrap-anywhere">{apiKeyLabel(apiKey)}</p>
                   <p class="font-technical mt-1 text-xs text-muted-foreground">
                     {m.observation_usage_input()}
                     {formatCompactCount(apiKey.total_input_tokens)} · {m.observation_usage_output()}
@@ -1858,11 +1846,13 @@ const selectedPresetLabel = $derived(
     {#if !projectScoped}
       <section class="route-section" aria-labelledby="analytics-project-title">
         <div class="route-section-header">
-          <h2 id="analytics-project-title" class="route-section-title">{m.stats_project_usage()}</h2>
+          <h2 tabindex="-1" id="analytics-project-title" class="route-section-title">{m.stats_project_usage()}</h2>
+          {@render comparisonScope()}
           {@render topRange(projectStats.length, showAllProjects, () => (showAllProjects = !showAllProjects))}
         </div>
         {#if projectsStatsQuery.error && projectsStatsQuery.data === undefined}
           {@render queryFailure(projectsStatsQuery.error, projectsStatsQuery.refetch, projectsStatsQuery.isFetching)}
+        {:else if projectsStatsQuery.isPending}<Skeleton class="h-40" />
         {:else if projectStats.length === 0}
           {@render stateLine(m.stats_no_project_traffic())}
         {:else}
@@ -1887,8 +1877,7 @@ const selectedPresetLabel = $derived(
                   apiKeySelection = {}
                   workerSelection = {}
                 }
-              }}
-              stripedRows />
+              }} />
           </div>
           <div class="route-mobile-list">
             {#each visibleProjects as project (project.project_id)}{@const selectable =
@@ -1905,7 +1894,7 @@ const selectedPresetLabel = $derived(
                   selectable &&
                   activateOnKey(event, () => applySelectionToggle('projects', project.project_id, !selected))}>
                 <div class="min-w-0">
-                  <p class="truncate font-medium">{projectLabel(project)}</p>
+                  <p class="font-medium wrap-anywhere">{projectLabel(project)}</p>
                   <p class="font-technical mt-1 text-xs text-muted-foreground">
                     {m.observation_usage_input()}
                     {formatCompactCount(project.total_input_tokens)} · {m.observation_usage_output()}
@@ -1928,10 +1917,12 @@ const selectedPresetLabel = $derived(
       <section class="route-section" aria-labelledby="analytics-worker-title" data-stats-workers-section="">
         <div class="route-section-header">
           {@render sectionTitle('analytics-worker-title', m.stats_workers(), m.stats_workers_help())}
+          {@render comparisonScope()}
           {@render topRange(workerStats.length, showAllWorkers, () => (showAllWorkers = !showAllWorkers))}
         </div>
         {#if workersStatsQuery.error && workersStatsQuery.data === undefined}
           {@render queryFailure(workersStatsQuery.error, workersStatsQuery.refetch, workersStatsQuery.isFetching)}
+        {:else if workersStatsQuery.isPending}<Skeleton class="h-40" />
         {:else if workerStats.length === 0}
           {@render stateLine(m.stats_no_worker_traffic())}
         {:else}
@@ -1957,8 +1948,7 @@ const selectedPresetLabel = $derived(
                   apiKeySelection = {}
                   projectSelection = {}
                 }
-              }}
-              stripedRows />
+              }} />
           </div>
           <div class="route-mobile-list">
             {#each visibleWorkers as worker (worker.worker_id ?? worker.worker_name)}{@const workerId =
@@ -1977,9 +1967,9 @@ const selectedPresetLabel = $derived(
                 onkeydown={(event) =>
                   selectable && activateOnKey(event, () => applySelectionToggle('workers', workerId, !selected))}>
                 <div class="min-w-0">
-                  <p class="truncate font-medium">{workerLabel(worker)}</p>
+                  <p class="font-medium wrap-anywhere">{workerLabel(worker)}</p>
                   {#if subtext}
-                    <p class="truncate font-technical text-xs text-muted-foreground">{subtext}</p>
+                    <p class="font-technical text-xs text-muted-foreground wrap-anywhere">{subtext}</p>
                   {/if}
                   <p class="font-technical mt-1 text-xs text-muted-foreground tabular-nums">
                     {formatDuration(worker.avg_duration_ms)} ·
@@ -2021,15 +2011,14 @@ const selectedPresetLabel = $derived(
             getRowId={getModelMediaRowId}
             ariaLabel={m.stats_model_media_usage()}
             manualSorting
-            bind:sorting={modelMediaSorting}
-            stripedRows />
+            bind:sorting={modelMediaSorting} />
         </div>
         <div class="route-mobile-list">
           {#each visiblePhysicalModels as item (item.model_id ?? item.model)}{@const physicalSummary =
               formatPhysicalMetricsSummary(item)}
             <div class="route-mobile-row">
               <div class="min-w-0">
-                <p class="truncate font-technical font-medium">{modelLabel(item)}</p>
+                <p class="font-technical font-medium wrap-anywhere">{modelLabel(item)}</p>
                 {#if physicalSummary}
                   <p class="font-technical mt-1 text-xs text-muted-foreground tabular-nums">{physicalSummary}</p>
                 {/if}
@@ -2043,8 +2032,8 @@ const selectedPresetLabel = $derived(
         </div>
       </section>
     {/if}
-  {/if}
-</div>
+  </div>
+</RoutePage>
 
 <Dialog.Root bind:open={rangeOpen}>
   <Dialog.Content>
@@ -2091,3 +2080,126 @@ const selectedPresetLabel = $derived(
     </form>
   </Dialog.Content>
 </Dialog.Root>
+
+<style>
+:global(.usage-workspace.route-page) {
+  gap: 1.625rem;
+}
+:global(.usage-workspace .route-page-header) {
+  flex-wrap: wrap;
+  row-gap: 1rem;
+}
+:global(.usage-workspace .route-page-header > *) {
+  max-width: 100%;
+}
+:global(.usage-workspace .range-label) {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+@container route-page (width >= 48rem) {
+  :global(.usage-workspace .route-page-header) {
+    padding-top: 0.5rem;
+    align-items: center;
+  }
+  :global(.usage-workspace h1) {
+    font-size: 1.375rem;
+  }
+}
+.metric-jump:hover {
+  color: var(--foreground);
+  border-color: var(--primary);
+}
+.metric-jump {
+  cursor: pointer;
+  field-sizing: content;
+  max-width: 100%;
+  min-height: var(--resource-control-height, 2rem);
+  padding-inline: 0.5rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--secondary);
+  color: var(--muted-foreground);
+  font-size: 0.75rem;
+}
+.usage-report {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1.5rem;
+}
+.usage-report :global(.route-metric-strip) {
+  border: 0;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1.25rem 0.75rem;
+}
+.usage-report :global(.route-metric-strip__item) {
+  border: 0;
+  padding: 0;
+  overflow-wrap: anywhere;
+}
+.usage-report :global(.route-metric-strip__item .font-technical) {
+  font-size: clamp(1.125rem, 1rem + 0.5cqi, 1.5rem);
+  line-height: 1.2;
+}
+@container route-page (width >= 39rem) {
+  .usage-report :global(.route-metric-strip) {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+@container route-page (width >= 84rem) {
+  .usage-report :global(.route-metric-strip) {
+    grid-template-columns: repeat(8, minmax(0, 1fr));
+  }
+}
+.report-band,
+.usage-report > section {
+  border-block-start: 1px solid var(--border);
+  padding-block-start: 1.375rem;
+}
+.report-band {
+  display: grid;
+  gap: 1.75rem clamp(1.5rem, 3.5cqi, 3.5rem);
+}
+.trends {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 31rem), 1fr));
+}
+.trends > section {
+  gap: 0.75rem;
+}
+h2 {
+  scroll-margin-block-start: 1rem;
+  font-size: 0.9375rem;
+  font-weight: 500;
+}
+.usage-report :global([data-slot='data-table-viewport']) {
+  border: 0;
+  border-radius: 0;
+}
+@container data-table (width <= 65rem) {
+  .usage-report :global(th) {
+    white-space: normal;
+  }
+  .usage-report :global(:is(th, td)) {
+    padding-inline: 0.3125rem;
+  }
+  .usage-report :global(th button) {
+    min-width: min-content;
+    height: auto;
+    flex-shrink: 1;
+    padding-inline: 0.125rem;
+    gap: 0.25rem;
+    font-size: 0.75rem;
+    line-height: 1.4;
+    text-align: inherit;
+    white-space: normal;
+    word-break: keep-all;
+  }
+}
+.route-mobile-row {
+  overflow-wrap: anywhere;
+}
+@media (pointer: coarse) {
+  .metric-jump {
+    min-height: 2.75rem;
+  }
+}
+</style>

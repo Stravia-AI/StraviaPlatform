@@ -1,14 +1,20 @@
 <script lang="ts">
+import RoutePage from '#lib/components/route-page.svelte'
 import { untrack } from 'svelte'
 import { resolve } from '$app/paths'
 import { createQuery } from '@tanstack/svelte-query'
 import * as m from '#lib/paraglide/messages.js'
-import { buildActivityGrid, buildAvailabilitySummary } from '#lib/stats-chart.js'
-import { formatAmount, formatLowerBoundMoney, hasMoneyRecords, displayCurrency } from '#lib/money.js'
-import { formatPercent, formatCompactCount, formatLogTime } from '#lib/format.js'
+import OverviewList from '#lib/components/overview-list.svelte'
+import OverviewTraffic from '#lib/components/overview-traffic.svelte'
+import OverviewRequestShare from '#lib/components/overview-request-share.svelte'
+import BoxesIcon from '@lucide/svelte/icons/boxes'
+import KeyRoundIcon from '@lucide/svelte/icons/key-round'
+import ArrowUpRightIcon from '@lucide/svelte/icons/arrow-up-right'
+import { observationStatusTone } from '#lib/observation-event-summary.js'
+import type { ModelStats } from '#lib/types.js'
+import { formatAmount, displayCurrency } from '#lib/money.js'
+import { formatLogTime, formatNumber } from '#lib/format.js'
 import { clientErrorTypeLabel, observationStatusLabel } from '#lib/observation-labels.js'
-import MetricStrip from '#lib/components/metric-strip.svelte'
-import TokenActivityBars from '#lib/components/token-activity-bars.svelte'
 import { Skeleton } from '#lib/components/ui/skeleton/index.js'
 import { admin, currencyQueryOptions } from '#lib/admin-client.js'
 import { adminPath } from '#lib/admin-workspace.js'
@@ -99,25 +105,9 @@ function budgetValue(amount: string | null | undefined) {
   if (amount === null) return m.api_key_editor_unlimited()
   return amount === undefined || !symbol ? '—' : formatAmount(amount, symbol)
 }
-const metrics = $derived.by(() => {
-  const data = overview.data
-  if (!data) return []
-  return [
-    {
-      label: m.stats_billed_usage(),
-      value: hasMoneyRecords(data.billing) ? formatLowerBoundMoney(data.billing, data.currency) : '—',
-    },
-    { label: m.common_total_requests(), value: formatCompactCount(data.total_requests) },
-    { label: m.stats_input_tokens(), value: formatCompactCount(data.total_input_tokens) },
-    { label: m.stats_output_tokens(), value: formatCompactCount(data.total_output_tokens) },
-    { label: m.stats_final_success_rate(), value: formatPercent(buildAvailabilitySummary(data).final) },
-  ]
-})
-const budget = $derived([
-  { label: m.projects_spend_limit(), value: budgetValue(project.spend_limit) },
-  { label: m.spend_spent(), value: budgetValue(project.spend?.spent) },
-  { label: m.api_keys_available_balance(), value: budgetValue(project.spend_available) },
-])
+const spent = $derived(project.spend?.spent)
+const limit = $derived(project.spend_limit)
+const exhausted = $derived(project.spend_available != null && Number(project.spend_available) === 0)
 const series = createQuery(() => {
   const view = range
   return {
@@ -126,15 +116,6 @@ const series = createQuery(() => {
     gcTime: 0,
   }
 })
-let width = $state(0)
-const grid = $derived(
-  buildActivityGrid(series.data ?? [], {
-    startMs: range.start_at,
-    endMs: range.end_at,
-    bucketMs: series.data?.[0]?.bucket_ms ?? 3600000,
-    rowCount: 1,
-  }),
-)
 const distribution = createQuery(() => {
   const view = range
   return {
@@ -143,6 +124,7 @@ const distribution = createQuery(() => {
     gcTime: 0,
   }
 })
+const ranking = $derived(distribution.data?.toSorted((a, b) => b.request_count - a.request_count) ?? [])
 const observation = $derived({ ...range, project_id: projectId, limit: 5 })
 const recent = createQuery(() => {
   const view = observation
@@ -156,7 +138,7 @@ const interactions = $derived(
   recent.data?.roots
     .flatMap((root) => root.interactions)
     .sort((a, b) => b.started_at - a.started_at)
-    .slice(0, 5),
+    .slice(0, observation.limit),
 )
 const windowQuery = $derived('?start_at=' + range.start_at + '&end_at=' + range.end_at)
 const usage = $derived(path('stats') + windowQuery)
@@ -167,15 +149,19 @@ const detail = (id: string) => logs + '&interaction=' + encodeURIComponent(id)
 
 <svelte:head><title>{project.name} · Stravia</title></svelte:head>
 
+{#snippet headerMeta()}
+  {#if project.is_default}<Badge variant="secondary">{m.projects_default_badge()}</Badge>{/if}
+  <StatusIndicator
+    compact
+    label={project.is_enabled ? m.common_enabled_status() : m.common_disabled_status()}
+    tone={project.is_enabled ? 'healthy' : 'neutral'} />
+{/snippet}
+
 {#snippet headerActions()}
-  <div class="flex flex-wrap items-center gap-2">
-    {#if project.is_default}<Badge variant="secondary">{m.projects_default_badge()}</Badge>{/if}
-    <StatusIndicator
-      compact
-      label={project.is_enabled ? m.common_enabled_status() : m.common_disabled_status()}
-      tone={project.is_enabled ? 'healthy' : 'neutral'} />
-    <Button href={resolve(path('settings'))} variant="outline" size="sm">{m.projects_settings()}</Button>
-  </div>
+  <Button href={resolve(path('settings'))} variant="ghost" size="sm">{m.projects_settings()}</Button>
+  {#if nextStep?.href !== path('connect')}
+    <Button href={resolve(path('connect'))} variant="default" size="sm">{m.app_shell_nav_connect_apps()}</Button>
+  {/if}
 {/snippet}
 
 {#snippet failure(query: { error: unknown; refetch: () => unknown; isFetching: boolean })}
@@ -185,13 +171,12 @@ const detail = (id: string) => logs + '&interaction=' + encodeURIComponent(id)
     retrying={query.isFetching} />
 {/snippet}
 
-<div class="route-page">
-  <PageHeader title={project.name} description={project.description || undefined} actions={headerActions} />
-  <div class="flex flex-wrap gap-2">
-    <Button href={resolve(path('models'))} variant="outline" size="sm">{m.project_models_title()}</Button>
-    <Button href={resolve(path('api-keys'))} variant="outline" size="sm">{m.projects_tab_api_keys()}</Button>
-    <Button href={resolve(path('connect'))} variant="outline" size="sm">{m.app_shell_nav_connect_apps()}</Button>
-  </div>
+<RoutePage>
+  <PageHeader
+    title={project.name}
+    description={project.description || undefined}
+    meta={headerMeta}
+    actions={headerActions} />
   {#if setupFailure}
     {@render failure(setupFailure)}
   {:else if nextStep}
@@ -206,98 +191,153 @@ const detail = (id: string) => logs + '&interaction=' + encodeURIComponent(id)
     </section>
   {/if}
 
-  <section class="route-section" aria-label={m.projects_overview_budget()}>
-    <h2 class="route-section-title">{m.projects_overview_budget()}</h2>
-    <MetricStrip metrics={budget} label={m.projects_overview_budget()} />
-    {#if currency.error}{@render failure(currency)}{/if}
-  </section>
-  <section class="route-section" aria-label={m.common_usage_summary()}>
-    <div class="route-section-header">
-      <h2 class="route-section-title">{m.stats_last_24h()}</h2>
-      <Button variant="link" size="sm" href={resolve(usage)}>{m.app_shell_nav_usage()}</Button>
+  <div class="overview-layout">
+    <div class="overview-column">
+      <section class="route-section" aria-label={m.overview_project_access()}>
+        <h2 class="route-section-title">{m.overview_project_access()}</h2>
+        <div class="grid border-y @min-[26rem]/route-page:grid-cols-2">
+          {#each [{ task: 'models', label: m.project_models_title(), icon: BoxesIcon, count: models.error ? undefined : models.data?.length }, { task: 'api-keys', label: m.projects_tab_api_keys(), icon: KeyRoundIcon, count: keys.error ? undefined : (keys.data?.length ?? project.api_key_count) }] as entry (entry.task)}
+            <a
+              class="group flex min-w-0 items-center gap-2.5 py-3 text-sm hover:text-primary not-first:border-t @min-[26rem]/route-page:first:pe-4 @min-[26rem]/route-page:not-first:border-s @min-[26rem]/route-page:not-first:border-t-0 @min-[26rem]/route-page:not-first:ps-4"
+              href={resolve(path(entry.task))}>
+              <entry.icon class="size-4 shrink-0 text-muted-foreground" />
+              <span class="group-hover:underline">{entry.label}</span>
+              <span class="ms-auto font-technical text-base font-medium tabular-nums">{formatNumber(entry.count)}</span>
+              <ArrowUpRightIcon class="size-3.5 shrink-0 text-muted-foreground" />
+            </a>
+          {/each}
+        </div>
+        {#if project.rpm_limit != null || project.expires_at}
+          <div class="mt-2 flex flex-wrap gap-x-5 gap-y-1 text-xs text-muted-foreground tabular-nums">
+            {#if project.rpm_limit != null}<span>{m.projects_rpm_limit()} {formatNumber(project.rpm_limit)}</span>{/if}
+            {#if project.expires_at}<span>{m.projects_expires_at()} {formatLogTime(project.expires_at)}</span>{/if}
+          </div>
+        {/if}
+      </section>
+      <section class="route-section" aria-label={m.logs_recent_requests()}>
+        <div class="mb-2 flex flex-wrap items-center justify-between gap-2">
+          <h2 class="route-section-title">{m.logs_recent_requests()}</h2>
+          {@render shortcut(logs, m.app_shell_nav_request_history())}
+        </div>
+        {#if recent.error}{@render failure(recent)}
+        {:else if recent.isPending}<Skeleton class="h-24" />
+        {:else if interactions?.length}
+          <div class="divide-y border-t">
+            {#each interactions as request (request.id)}
+              {@const tone = observationStatusTone(request.status)}
+              {@render eventRow(
+                detail(request.id),
+                request.first_model_display_name || request.first_route_id,
+                observationStatusLabel(request.status),
+                request.started_at,
+                tone === 'success' ? 'healthy' : tone,
+              )}
+            {/each}
+          </div>
+        {:else}<p class="text-sm text-muted-foreground">{m.logs_no_requests_recorded()}</p>{/if}
+      </section>
+      <section class="route-section" aria-label={m.observation_client_errors()}>
+        <div class="mb-2 flex flex-wrap items-center justify-between gap-2">
+          <h2 class="route-section-title">{m.observation_client_errors()}</h2>
+          {@render shortcut(errorLog, m.overview_view_errors())}
+        </div>
+        {#if errors.error}{@render failure(errors)}
+        {:else if errors.isPending}<Skeleton class="h-16" />
+        {:else if errors.data?.items.length}
+          <div class="divide-y border-t">
+            {#each errors.data.items as error (error.kind + error.id)}
+              {@render eventRow(
+                error.interaction_id ? detail(error.interaction_id) : errorLog,
+                error.model_display_name || error.model || error.request_id,
+                clientErrorTypeLabel(error.type),
+                error.started_at,
+                'error',
+              )}
+            {/each}
+          </div>
+        {:else}<p class="text-sm text-muted-foreground">{m.observation_no_client_errors()}</p>{/if}
+      </section>
     </div>
-    {#if overview.error}{@render failure(overview)}
-    {:else}
-      <MetricStrip
-        {metrics}
-        loading={overview.isPending}
-        loadingLabel={m.stats_loading_analytics_metrics()}
-        placeholderCount={5} />
-      {#if overview.data?.total_requests === 0}<p class="text-sm text-muted-foreground">
-          {m.stats_send_first_request()}
-        </p>{/if}
-    {/if}
-  </section>
-  <div class="grid gap-6 @min-[52rem]/route-page:grid-cols-2">
-    <section class="route-section" aria-label={m.stats_token_activity()}>
-      <h2 class="route-section-title">{m.stats_token_activity()}</h2>
-      {#if series.error}{@render failure(series)}
-      {:else if series.isPending}<Skeleton class="h-40" />
-      {:else if !series.data?.length}<p class="text-sm text-muted-foreground">{m.stats_no_project_traffic()}</p>
-      {:else}<div class="flex h-40 min-w-0 flex-col" bind:clientWidth={width}>
-          <TokenActivityBars model={grid} widthPx={width} />
-        </div>{/if}
-    </section>
-    <section class="route-section" aria-label={m.projects_overview_model_distribution()}>
-      <h2 class="route-section-title">{m.projects_overview_model_distribution()}</h2>
-      {#if distribution.error}{@render failure(distribution)}
-      {:else if distribution.isPending}<Skeleton class="h-40" />
-      {:else}
-        {#each distribution.data?.slice(0, 5) ?? [] as model (model.canonical_id || model.model_id || model.model)}
-          {@render row(
-            model.model_id ? logs + '&model=' + encodeURIComponent(model.model_id) : usage,
-            model.model + (model.deleted ? ' · ' + m.stats_deleted_resource() : ''),
-            formatCompactCount(model.request_count),
-          )}
-        {:else}<p class="text-sm text-muted-foreground">{m.stats_no_model_traffic()}</p>{/each}
-      {/if}
-    </section>
-    <section class="route-section" aria-label={m.logs_recent_requests()}>
-      <div class="route-section-header">
-        <h2 class="route-section-title">{m.logs_recent_requests()}</h2>
-        <Button variant="link" size="sm" href={resolve(logs)}>{m.app_shell_nav_request_history()}</Button>
-      </div>
-      {#if recent.error}{@render failure(recent)}
-      {:else if recent.isPending}<Skeleton class="h-40" />
-      {:else}
-        {#each interactions ?? [] as request (request.id)}
-          {@render row(
-            detail(request.id),
-            request.first_model_display_name || request.first_route_id,
-            observationStatusLabel(request.status),
-            request.started_at,
-          )}
-        {:else}<p class="text-sm text-muted-foreground">{m.logs_no_requests_recorded()}</p>{/each}
-      {/if}
-    </section>
-    <section class="route-section" aria-label={m.observation_client_errors()}>
-      <h2 class="route-section-title">
-        <a href={resolve(errorLog)} class="hover:underline">{m.observation_client_errors()}</a>
-      </h2>
-      {#if errors.error}{@render failure(errors)}
-      {:else if errors.isPending}<Skeleton class="h-40" />
-      {:else}
-        {#each errors.data?.items ?? [] as error (error.kind + error.id)}
-          {@render row(
-            error.interaction_id ? detail(error.interaction_id) : errorLog,
-            error.model_display_name || error.model || error.request_id,
-            clientErrorTypeLabel(error.type),
-            error.started_at,
-          )}
-        {:else}<p class="text-sm text-muted-foreground">{m.observation_no_client_errors()}</p>{/each}
-      {/if}
-    </section>
+    <div class="overview-column">
+      <section class="route-section" aria-label={m.projects_overview_budget()}>
+        <div class="mb-2 flex flex-wrap items-center justify-between gap-2">
+          <h2 class="route-section-title">{m.projects_overview_budget()}</h2>
+        </div>
+        <div class="flex flex-wrap justify-between gap-3 border-t pt-3 text-xs text-muted-foreground">
+          <div>
+            {m.spend_spent()}
+            <p class="mt-1 font-technical text-lg font-medium text-foreground wrap-anywhere">{budgetValue(spent)}</p>
+          </div>
+          <div class="text-end">
+            {m.projects_spend_limit()}
+            <p class="mt-1 font-technical text-lg font-medium text-foreground wrap-anywhere">{budgetValue(limit)}</p>
+          </div>
+        </div>
+        {#if limit != null}
+          {#if spent != null && Number(limit) > 0}
+            <div class="mt-2 h-1.5 overflow-hidden rounded-sm bg-muted" aria-hidden="true">
+              <div
+                class={['h-full rounded-sm', exhausted ? 'bg-warning' : 'bg-primary']}
+                style:width={`${Math.min(100, (Number(spent) * 100) / Number(limit))}%`}>
+              </div>
+            </div>
+          {/if}
+          <div class="mt-2 flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+            {m.api_keys_available_balance()}
+            <span class="font-technical text-foreground" class:text-warning={exhausted}>
+              {budgetValue(project.spend_available)}
+            </span>
+          </div>
+        {/if}
+        {#if currency.error}{@render failure(currency)}{/if}
+      </section>
+      <OverviewTraffic scope="project" {overview} {series} {range} href={usage} />
+      <OverviewList
+        title={m.projects_overview_model_distribution()}
+        query={distribution}
+        rows={ranking}
+        rowKey={(model: ModelStats) => model.model_id || model.canonical_id || model.model}
+        empty={m.stats_no_model_traffic()}>
+        {#snippet children(model: ModelStats, i: number)}
+          <OverviewRequestShare
+            name={model.model + (model.deleted ? ' · ' + m.stats_deleted_resource() : '')}
+            modelId={model.model_id}
+            href={model.model_id ? logs + '&model=' + encodeURIComponent(model.model_id) : usage}
+            count={model.request_count}
+            total={overview.error ? undefined : overview.data?.total_requests}
+            rank={i + 1} />
+        {/snippet}
+      </OverviewList>
+    </div>
   </div>
-</div>
+</RoutePage>
 
-{#snippet row(href: string, label: string, value: string, timestamp?: number)}
-  <a class="flex min-w-0 items-center justify-between gap-3 border-b py-2 text-sm hover:underline" href={resolve(href)}>
-    <span class="min-w-0">
-      <span class="block truncate">{label}</span>
-      {#if timestamp != null}<span class="text-xs text-muted-foreground tabular-nums">
-          {formatLogTime(timestamp)}
-        </span>{/if}
-    </span>
-    <span class="shrink-0 tabular-nums">{value}</span>
+{#snippet shortcut(href: string, label: string)}
+  <a class="inline-flex items-center gap-1 text-sm text-primary hover:underline" href={resolve(href)}>
+    {label}<ArrowUpRightIcon class="size-4" />
+  </a>
+{/snippet}
+
+{#snippet eventRow(
+  href: string,
+  name: string,
+  label: string,
+  timestamp: number,
+  tone: 'healthy' | 'warning' | 'error' | 'neutral',
+)}
+  <a class="@container/event block py-2 hover:text-primary" href={resolve(href)}>
+    <div
+      class="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 text-sm @min-[26rem]/event:grid-cols-[minmax(0,1fr)_auto_auto]">
+      <span class="truncate" title={name}>{name}</span>
+      <span
+        class="col-start-1 row-start-2 text-xs text-muted-foreground tabular-nums @min-[26rem]/event:col-start-auto @min-[26rem]/event:row-start-auto">
+        {formatLogTime(timestamp)}
+      </span>
+      <StatusIndicator
+        compact
+        {tone}
+        {label}
+        class="col-start-2 row-start-1 @min-[26rem]/event:col-start-auto @min-[26rem]/event:row-start-auto" />
+    </div>
   </a>
 {/snippet}

@@ -5,6 +5,7 @@ import { adminIdentityQuery, isTauri } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { hasExperimentalFeatures } from '#lib/experimental-features.js'
 import PageHeader from '#lib/components/page-header.svelte'
+import RoutePage from '#lib/components/route-page.svelte'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import AdminCredentialsSettings from '#lib/components/settings/admin-credentials-settings.svelte'
 import AppearanceSettings from '#lib/components/settings/appearance-settings.svelte'
@@ -18,7 +19,7 @@ const auth = createQuery(() => ({ ...adminIdentityQuery, enabled: !isTauri }))
 
 <svelte:head><title>{m.account_personal_settings()} · Stravia</title></svelte:head>
 
-<div class="route-page route-page-column">
+<RoutePage variant="settings">
   <PageHeader title={m.account_personal_settings()} />
   <AppearanceSettings />
   {#if !isTauri}
@@ -40,4 +41,4 @@ const auth = createQuery(() => ({ ...adminIdentityQuery, enabled: !isTauri }))
       {#if hasExperimentalFeatures()}<ExperimentalFeaturesSettings />{/if}
     </SettingsSection>
   {/if}
-</div>
+</RoutePage>

@@ -66,6 +66,30 @@ test('global cost, activity and project ranking cover every project independentl
   await expect(ranking.getByRole('link', { name: 'Team 1' })).toHaveAttribute('href', '/projects/p1')
 })
 
+test('a repeated connection issue keeps each affected provider reachable without duplicating the reason', async ({
+  page,
+}) => {
+  const data = ['East', 'West', 'North'].map((name) => ({
+    id: name.toLowerCase(),
+    name,
+    is_enabled: true,
+    credential_status: name === 'North' ? 'valid' : 'invalid',
+  }))
+  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data } }))
+  await page.setViewportSize({ width: 320, height: 700 })
+  await page.goto('/admin')
+  const issues = page.getByRole('region', { name: 'Provider connection issues' })
+  await expect(issues).toContainText('Affected connections: 2')
+  await expect(issues.getByText('Credential invalid', { exact: true })).toHaveCount(1)
+  await expect(issues).not.toContainText('North')
+  for (const name of ['East', 'West']) {
+    await expect(issues.getByRole('link', { name: new RegExp(name) })).toHaveAttribute(
+      'href',
+      `/admin/providers/${name.toLowerCase()}?view=connection`,
+    )
+  }
+})
+
 test('resource errors stay independent, recover on retry, and open the affected provider, worker or requests', async ({
   page,
 }) => {

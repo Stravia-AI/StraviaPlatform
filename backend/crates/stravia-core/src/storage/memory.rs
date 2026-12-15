@@ -134,6 +134,7 @@ impl MemoryStorage {
                 id: crate::db::models::DEFAULT_PROJECT_ID.to_owned(),
                 name: "Default".to_owned(),
                 description: String::new(),
+                icon: Default::default(),
                 is_default: true,
                 is_enabled: true,
                 expires_at: None,
@@ -470,6 +471,7 @@ impl super::traits::ProjectStore for MemoryStorage {
             id: stravia_runtime_contract::identifier::new_id(),
             name: input.name.trim().to_owned(),
             description: input.description.trim().to_owned(),
+            icon: input.icon,
             is_default: false,
             is_enabled: input.is_enabled.unwrap_or(true),
             expires_at: input
@@ -504,6 +506,7 @@ impl super::traits::ProjectStore for MemoryStorage {
             id: project.id.clone(),
             name: project.name.clone(),
             description: project.description.clone(),
+            icon: project.icon.clone(),
             is_default: project.is_default,
             is_enabled: project.is_enabled,
             expires_at: project.expires_at.clone(),
@@ -517,6 +520,7 @@ impl super::traits::ProjectStore for MemoryStorage {
         let merged = crate::storage::merge_project_update(current, input)?;
         project.name = merged.name.trim().to_owned();
         project.description = merged.description.trim().to_owned();
+        project.icon = merged.icon;
         project.is_enabled = merged.is_enabled;
         project.expires_at = merged
             .expires_at

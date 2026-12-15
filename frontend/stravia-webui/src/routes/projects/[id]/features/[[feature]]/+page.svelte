@@ -4,10 +4,12 @@ import { resolve } from '$app/paths'
 import { createQuery } from '@tanstack/svelte-query'
 import ArrowLeftIcon from '@lucide/svelte/icons/arrow-left'
 import * as m from '#lib/paraglide/messages.js'
+import { featureTemplates } from '#lib/feature-templates.js'
 import { capabilitiesQueryOptions } from '#lib/admin-client.js'
 import { ensureBuildExtensionsRegistered } from '#lib/extensions/index.js'
 import { getProjectWorkspace, projectPath } from '#lib/project-workspace.js'
 import PageHeader from '#lib/components/page-header.svelte'
+import RoutePage from '#lib/components/route-page.svelte'
 import ProjectAdvancedFeaturesTab from '#lib/components/project-advanced-features-tab.svelte'
 import ExtensionSlot from '#lib/components/extension-slot.svelte'
 import { Button } from '#lib/components/ui/button/index.js'
@@ -22,23 +24,34 @@ const extension = $derived(
   !feature &&
     extensions.activeProjectDetailTabs(capabilities).find((tab) => tab.view === page.url.searchParams.get('view')),
 )
+const title = $derived(
+  extension
+    ? extension.label()
+    : (featureTemplates.find((template) => template.href === `/${feature}`)?.label() ?? m.projects_tab_features()),
+)
 </script>
 
-<svelte:head><title>{m.projects_tab_features()} · {project.name} · Stravia</title></svelte:head>
-<div class="route-page">
-  <PageHeader title={extension ? extension.label() : m.projects_tab_features()} description={project.name} />
-  {#if feature || extension}
-    <Button class="self-start" variant="outline" size="sm" href={resolve(projectPath(project.id, 'features'))}>
-      <ArrowLeftIcon data-icon="inline-start" />{m.projects_tab_features()}
-    </Button>
-  {/if}
+<svelte:head><title>{title} · {project.name} · Stravia</title></svelte:head>
+{#snippet back()}
+  <Button
+    variant="ghost"
+    size="icon"
+    class="-order-1 -ms-1"
+    aria-label={m.projects_tab_features()}
+    title={m.projects_tab_features()}
+    href={resolve(projectPath(project.id, 'features'))}>
+    <ArrowLeftIcon />
+  </Button>
+{/snippet}
+<RoutePage variant={extension ? 'workspace' : 'settings'}>
+  <PageHeader {title} meta={feature || extension ? back : undefined} />
   {#if extension}
     {#await extension.component() then mod}
       {@const ExtensionComponent = mod.default}
       <ExtensionComponent {project} {capabilities} />
     {/await}
   {:else}
-    <div class="max-w-3xl space-y-6">
+    <div class="flex flex-col gap-6">
       {#key feature}
         <ProjectAdvancedFeaturesTab {project} {capabilities} {feature} />
       {/key}
@@ -47,4 +60,4 @@ const extension = $derived(
       {/if}
     </div>
   {/if}
-</div>
+</RoutePage>

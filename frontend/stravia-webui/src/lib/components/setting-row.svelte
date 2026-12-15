@@ -10,7 +10,7 @@ export interface SettingRowIds {
 }
 
 export interface SettingRowProps {
-  /** 设置名（14px/500）。始终可见。 */
+  /** 设置名（13px/500）。始终可见。 */
   title: string
   /** 控件的 id。提供后标题渲染为 `<label for>`；开关等不需要时省略并改用 `aria-labelledby`。 */
   labelFor?: string
@@ -81,10 +81,10 @@ const hasControl = $derived(Boolean(children || value !== undefined || onedit))
   data-layout={layout}
   data-nested={nested ? 'true' : undefined}
   class={cn(
-    // 统一单行设置最小高度（52px）并垂直居中；位于分组面板内时统一提供左右内边距与柔和悬停反馈。
+    // 设置列按可用宽度选择行内距；高控件、长说明和校验反馈可自然撑开。
     '@container/setting-row flex min-h-13 w-full min-w-0 flex-col justify-center py-3 transition-colors duration-[140ms] ease-[cubic-bezier(0.2,0,0,1)]',
     '[[data-slot=setting-row]+&]:border-t [[data-slot=setting-row]+&]:border-border/60',
-    'in-data-[slot=settings-section-panel]:px-4 in-data-[slot=settings-section-panel]:hover:bg-muted/35 dark:in-data-[slot=settings-section-panel]:hover:bg-muted/20',
+    'in-data-[slot=settings-section-panel]:px-(--settings-row-inset,1rem) in-data-[slot=settings-section-panel]:min-h-12.5 in-data-[slot=settings-section-panel]:py-2.75 in-data-[slot=settings-section-panel]:hover:bg-muted/35 dark:in-data-[slot=settings-section-panel]:hover:bg-muted/20',
     className,
   )}>
   <div

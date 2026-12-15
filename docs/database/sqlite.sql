@@ -472,7 +472,9 @@ CREATE TABLE projects (
         CHECK (json_valid(feature_overrides_json) AND json_type(feature_overrides_json) = 'object'),
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-);
+, icon TEXT NOT NULL DEFAULT 'orbit'
+    CHECK (icon IN ('orbit', 'folder', 'box', 'code', 'rocket', 'globe', 'layers', 'flask-conical')
+        OR (substr(icon, 1, 22) = 'data:image/png;base64,' AND length(icon) BETWEEN 23 AND 32768)));
 
 CREATE TABLE prompt_admission_epoch (id INTEGER PRIMARY KEY CHECK (id = 1), epoch BIGINT NOT NULL);
 

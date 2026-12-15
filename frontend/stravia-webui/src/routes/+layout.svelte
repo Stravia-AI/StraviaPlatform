@@ -1,4 +1,5 @@
 <script lang="ts">
+import RoutePage from '#lib/components/route-page.svelte'
 import { browser } from '$app/env'
 import { afterNavigate } from '$app/navigation'
 import { resolve } from '$app/paths'
@@ -317,11 +318,11 @@ onMount(() => {
           classes: { actionButton: 'pointer-events-auto', cancelButton: 'pointer-events-auto' },
         }} />
       {#if publicRouteError}
-        <div class="grid min-h-[100svh] place-items-center p-6">
+        <RoutePage variant="standalone" class="h-svh overflow-y-auto">
           <p class="text-sm text-destructive">
             {publicRouteError instanceof Error ? publicRouteError.message : m.workers_detail_load_failed()}
           </p>
-        </div>
+        </RoutePage>
       {:else if loadedPublicRoute && loadedPublicRoute.id === matchedPublicRoute.route.id}
         {@const PublicRouteComponent = loadedPublicRoute.component}
         <PublicRouteComponent params={matchedPublicRoute.params} />

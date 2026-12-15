@@ -8,7 +8,7 @@ import { DraftBaseline, DraftGuard } from '#lib/draft-guard.svelte.js'
 import DraftDiscardDialog from '#lib/components/draft-discard-dialog.svelte'
 import { admin } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
-import { effectiveModelDisplayName, sortLogicalModels } from '#lib/logical-model.js'
+import { logicalModelOption, sortLogicalModels } from '#lib/logical-model.js'
 import type {
   AudioUnderstandingMode,
   EffectiveProjectConfigView,
@@ -22,15 +22,13 @@ import { localizeMediaGenerationValidation } from '#lib/media-generation.js'
 import ProjectFeatureCenter from '#lib/components/project-feature-center.svelte'
 import ProjectRedactionSection from '#lib/components/project-redaction-section.svelte'
 import RequestFailure from '#lib/components/request-failure.svelte'
-import StatusIndicator from '#lib/components/status-indicator.svelte'
+import ProjectFeatureSection from '#lib/components/project-feature-section.svelte'
+import SearchCombobox from '#lib/components/search-combobox.svelte'
 import * as Alert from '#lib/components/ui/alert/index.js'
-import { Badge } from '#lib/components/ui/badge/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
-import * as Card from '#lib/components/ui/card/index.js'
 import * as Field from '#lib/components/ui/field/index.js'
 import { Input } from '#lib/components/ui/input/index.js'
 import { Skeleton } from '#lib/components/ui/skeleton/index.js'
-import { Switch } from '#lib/components/ui/switch/index.js'
 import { Textarea } from '#lib/components/ui/textarea/index.js'
 
 interface Props {
@@ -71,8 +69,7 @@ const externalSearchRoutes = $derived(sortLogicalModels(externalSearchRoutesQuer
 const eligibleImageGenRoutes = $derived(eligibleImageGenRoutesQuery.data ?? [])
 const eligibleSpeechGenRoutes = $derived(eligibleSpeechGenRoutesQuery.data ?? [])
 
-// Draft states synced per card from server snapshot so saving one card
-// never wipes unsaved drafts in sibling cards.
+// 按能力同步服务端快照，保存一项时保留其他能力的未保存草稿。
 let syncedProjectId = $state('')
 let syncedWsKey = $state('')
 let syncedMuImgKey = $state('')
@@ -369,524 +366,277 @@ async function saveMediaGenerationSpeech(): Promise<void> {
     retrying={effectiveQuery.isFetching} />
 {:else if effectiveQuery.isPending || !effective}
   <div class="space-y-4">
-    <Skeleton class="h-44 w-full" />
-    <Skeleton class="h-56 w-full" />
-    <Skeleton class="h-44 w-full" />
+    <Skeleton class="h-14 w-full" />
+    <Skeleton class="h-14 w-full" />
   </div>
 {:else}
-  <div class="space-y-6">
+  <div class="@container/feature grid min-w-0 gap-8">
     {#if feature === 'web-search'}
-      <Card.Root>
-        <Card.Header>
-          <div class="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <Card.Title>{m.web_search_title()}</Card.Title>
-              <Card.Description>{m.projects_features_web_search_description()}</Card.Description>
-            </div>
-            <div class="flex items-center gap-2">
-              <Badge variant={effective.web_search.mode === 'override' ? 'default' : 'secondary'}>
-                {effective.web_search.mode === 'override'
-                  ? m.projects_features_mode_override()
-                  : m.projects_features_mode_inherit()}
-              </Badge>
-              <StatusIndicator
-                compact
-                label={effective.web_search.effective.enabled ? m.common_enabled_status() : m.common_disabled_status()}
-                tone={effective.web_search.effective.enabled ? 'healthy' : 'neutral'} />
-            </div>
+      <ProjectFeatureSection
+        title={m.web_search_title()}
+        view={effective.web_search}
+        bind:mode={wsMode}
+        bind:enabled={wsEnabled}
+        dirty={wsBaseline.dirty}
+        saving={wsSaving}
+        save={saveWebSearch}
+        cancel={() => syncWebSearch(effective)}>
+        {#if wsMode === 'override'}
+          <div class="mt-4 grid gap-3">
+            <Field.Field class="min-w-0">
+              <Field.Label for="proj-ws-route">{m.web_search_external_route()}</Field.Label>
+              <SearchCombobox
+                id="proj-ws-route"
+                value={wsRouteId}
+                options={externalSearchRoutes.map((route) => ({
+                  ...logicalModelOption({
+                    id: route.model_id,
+                    model_id: route.model_id,
+                    display_name: route.display_name,
+                  }),
+                  disabled: !route.available,
+                }))}
+                ariaLabel={m.web_search_external_route()}
+                placeholder={m.projects_features_select_route()}
+                emptyText={m.common_no_matching_models()}
+                clearLabel={m.common_clear()}
+                disabled={wsSaving || !externalSearchRoutesQuery.isSuccess}
+                onValueChange={(next: string) => (wsRouteId = next)} />
+            </Field.Field>
+            {#if externalSearchRoutesQuery.isError}
+              <RequestFailure
+                title={m.web_search_external_routes_not_loaded()}
+                message={localizeBackendErrorMessage(externalSearchRoutesQuery.error)}
+                retry={() => externalSearchRoutesQuery.refetch()}
+                retrying={externalSearchRoutesQuery.isFetching} />
+            {:else if externalSearchRoutesQuery.isSuccess && !externalSearchRoutes.length}
+              <p class="text-sm text-muted-foreground">{m.web_search_no_eligible_routes()}</p>
+            {/if}
           </div>
-        </Card.Header>
-        <Card.Content class="space-y-4">
-          <div class="flex flex-wrap items-center gap-2">
-            <Button
-              type="button"
-              size="sm"
-              variant={wsMode === 'inherit' ? 'default' : 'outline'}
-              onclick={() => (wsMode = 'inherit')}>
-              {m.projects_features_mode_inherit()}
-            </Button>
-            <Button
-              type="button"
-              size="sm"
-              variant={wsMode === 'override' ? 'default' : 'outline'}
-              onclick={() => (wsMode = 'override')}>
-              {m.projects_features_mode_override()}
-            </Button>
+        {/if}
+      </ProjectFeatureSection>
+      <ExtensionSlot slot="project-web-search:fetch-extensions" {capabilities} props={{ project, capabilities }} />
+    {:else if feature === 'media-understanding'}
+      <ProjectFeatureSection
+        title={m.projects_features_media_image_title()}
+        showTitle
+        view={effective.media_understanding.image}
+        available={effective.media_understanding.image.effective.state === 'available'}
+        bind:mode={muImgMode}
+        bind:enabled={muImgEnabled}
+        dirty={muImgBaseline.dirty}
+        saving={muImgSaving}
+        save={saveMediaUnderstandingImage}
+        cancel={() => syncMediaUnderstandingImage(effective)}>
+        {#if muImgMode === 'override'}
+          <div class="mt-4 grid gap-4 @lg/feature:grid-cols-2">
+            <Field.Field class="min-w-0">
+              <Field.Label for="proj-mu-img-model">{m.projects_features_model_route()}</Field.Label>
+              <SearchCombobox
+                id="proj-mu-img-model"
+                value={muImgModelId}
+                options={imageUnderstandingModels.map(logicalModelOption)}
+                ariaLabel={m.projects_features_model_route()}
+                placeholder={m.projects_features_select_route()}
+                emptyText={m.common_no_matching_models()}
+                clearLabel={m.common_clear()}
+                disabled={muImgSaving}
+                onValueChange={(next: string) => (muImgModelId = next)} />
+            </Field.Field>
+            <Field.Field>
+              <Field.Label for="proj-mu-img-thinking">{m.projects_features_thinking_level()}</Field.Label>
+              <select
+                id="proj-mu-img-thinking"
+                bind:value={muImgThinking}
+                class="h-8 w-full min-w-0 rounded-lg border border-input bg-background px-2 text-sm">
+                <option value="">{m.projects_features_select_thinking()}</option>
+                {#each imageThinkingLevels as level (level)}
+                  <option value={level}>{level}</option>
+                {/each}
+              </select>
+            </Field.Field>
           </div>
+        {/if}
+      </ProjectFeatureSection>
+      <ProjectFeatureSection
+        title={m.projects_features_media_audio_title()}
+        showTitle
+        view={effective.media_understanding.audio}
+        available={effective.media_understanding.audio.effective.state === 'available'}
+        bind:mode={muAudMode}
+        bind:enabled={muAudEnabled}
+        dirty={muAudBaseline.dirty}
+        saving={muAudSaving}
+        save={saveMediaUnderstandingAudio}
+        cancel={() => syncMediaUnderstandingAudio(effective)}>
+        {#if muAudMode === 'override'}
+          <div class="mt-4 grid gap-4">
+            <Field.Field>
+              <Field.Label for="proj-mu-aud-exec-mode">{m.projects_features_audio_mode()}</Field.Label>
+              <select
+                id="proj-mu-aud-exec-mode"
+                bind:value={muAudExecMode}
+                class="h-8 w-full min-w-0 rounded-lg border border-input bg-background px-2 text-sm">
+                <option value="native_inference">{m.projects_features_audio_mode_native()}</option>
+                <option value="stt_bridge">{m.projects_features_audio_mode_stt_bridge()}</option>
+              </select>
+            </Field.Field>
 
-          {#if wsMode === 'inherit'}
-            <p class="text-sm text-muted-foreground">
-              {m.projects_features_inherit_summary({
-                status:
-                  (effective.web_search.global_enabled ?? effective.web_search.effective.enabled)
-                    ? m.common_enabled_status()
-                    : m.common_disabled_status(),
-              })}
-            </p>
-          {:else}
-            <div class="space-y-4 rounded-md border p-4">
-              <div class="flex items-center justify-between gap-4">
-                <div class="text-sm font-medium">{m.web_search_enable()}</div>
-                <Switch bind:checked={wsEnabled} />
-              </div>
+            <div class="grid gap-4 @lg/feature:grid-cols-2">
+              <Field.Field class="min-w-0">
+                <Field.Label for="proj-mu-aud-model">{m.projects_features_model_route()}</Field.Label>
+                <SearchCombobox
+                  id="proj-mu-aud-model"
+                  value={muAudModelId}
+                  options={audioUnderstandingModels.map(logicalModelOption)}
+                  ariaLabel={m.projects_features_model_route()}
+                  placeholder={m.projects_features_select_route()}
+                  emptyText={m.common_no_matching_models()}
+                  clearLabel={m.common_clear()}
+                  disabled={muAudSaving}
+                  onValueChange={(next: string) => (muAudModelId = next)} />
+              </Field.Field>
               <Field.Field>
-                <Field.Label for="proj-ws-route">{m.web_search_external_route()}</Field.Label>
+                <Field.Label for="proj-mu-aud-thinking">{m.projects_features_thinking_level()}</Field.Label>
                 <select
-                  id="proj-ws-route"
-                  bind:value={wsRouteId}
-                  class="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm shadow-xs">
-                  <option value="">{m.projects_features_select_route()}</option>
-                  {#each externalSearchRoutes as route (route.model_id)}
-                    <option value={route.model_id} disabled={!route.available}>
-                      {effectiveModelDisplayName(route)}
-                    </option>
+                  id="proj-mu-aud-thinking"
+                  bind:value={muAudThinking}
+                  class="h-8 w-full min-w-0 rounded-lg border border-input bg-background px-2 text-sm">
+                  <option value="">{m.projects_features_select_thinking()}</option>
+                  {#each audioThinkingLevels as level (level)}
+                    <option value={level}>{level}</option>
                   {/each}
                 </select>
               </Field.Field>
             </div>
-          {/if}
 
-          <div class="flex justify-end">
-            <Button type="button" size="sm" disabled={wsSaving} onclick={saveWebSearch}>
-              {m.common_save()}
-            </Button>
-          </div>
-
-          <div>
-            <ExtensionSlot
-              slot="project-web-search:fetch-extensions"
-              {capabilities}
-              props={{ project, capabilities }} />
-          </div>
-        </Card.Content>
-      </Card.Root>
-    {:else if feature === 'media-understanding'}
-      <Card.Root>
-        <Card.Header>
-          <Card.Title>{m.media_understanding_title()}</Card.Title>
-          <Card.Description>{m.projects_features_media_understanding_description()}</Card.Description>
-        </Card.Header>
-        <Card.Content class="space-y-6">
-          <!-- Image / Document Understanding -->
-          <div class="space-y-4 rounded-md border p-4">
-            <div class="flex flex-wrap items-center justify-between gap-2">
-              <h3 class="text-sm font-medium">{m.projects_features_media_image_title()}</h3>
-              <div class="flex items-center gap-2">
-                <Badge variant={effective.media_understanding.image.mode === 'override' ? 'default' : 'secondary'}>
-                  {effective.media_understanding.image.mode === 'override'
-                    ? m.projects_features_mode_override()
-                    : m.projects_features_mode_inherit()}
-                </Badge>
-                <StatusIndicator
-                  compact
-                  label={effective.media_understanding.image.effective.enabled
-                    ? m.common_enabled_status()
-                    : m.common_disabled_status()}
-                  tone={effective.media_understanding.image.effective.state === 'available' ? 'healthy' : 'neutral'} />
-              </div>
-            </div>
-
-            <div class="flex flex-wrap items-center gap-2">
-              <Button
-                type="button"
-                size="sm"
-                variant={muImgMode === 'inherit' ? 'default' : 'outline'}
-                onclick={() => (muImgMode = 'inherit')}>
-                {m.projects_features_mode_inherit()}
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                variant={muImgMode === 'override' ? 'default' : 'outline'}
-                onclick={() => (muImgMode = 'override')}>
-                {m.projects_features_mode_override()}
-              </Button>
-            </div>
-
-            {#if muImgMode === 'inherit'}
-              <p class="text-sm text-muted-foreground">
-                {m.projects_features_inherit_summary({
-                  status:
-                    (effective.media_understanding.image.global_enabled ??
-                    effective.media_understanding.image.effective.enabled)
-                      ? m.common_enabled_status()
-                      : m.common_disabled_status(),
-                })}
-              </p>
-            {:else}
-              <div class="space-y-4">
-                <div class="flex items-center justify-between gap-4">
-                  <div class="text-sm font-medium">{m.common_enabled_status()}</div>
-                  <Switch bind:checked={muImgEnabled} />
-                </div>
-                <div class="grid gap-4 sm:grid-cols-2">
-                  <Field.Field>
-                    <Field.Label for="proj-mu-img-model">{m.projects_features_model_route()}</Field.Label>
-                    <select
-                      id="proj-mu-img-model"
-                      bind:value={muImgModelId}
-                      class="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm shadow-xs">
-                      <option value="">{m.projects_features_select_route()}</option>
-                      {#each imageUnderstandingModels as model (model.id)}
-                        <option value={model.id}>{model.display_name || model.model_id}</option>
-                      {/each}
-                    </select>
-                  </Field.Field>
-                  <Field.Field>
-                    <Field.Label for="proj-mu-img-thinking">{m.projects_features_thinking_level()}</Field.Label>
-                    <select
-                      id="proj-mu-img-thinking"
-                      bind:value={muImgThinking}
-                      class="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm shadow-xs">
-                      <option value="">{m.projects_features_select_thinking()}</option>
-                      {#each imageThinkingLevels as level (level)}
-                        <option value={level}>{level}</option>
-                      {/each}
-                    </select>
-                  </Field.Field>
-                </div>
-              </div>
-            {/if}
-
-            <div class="flex justify-end">
-              <Button type="button" size="sm" disabled={muImgSaving} onclick={saveMediaUnderstandingImage}>
-                {m.common_save()}
-              </Button>
-            </div>
-          </div>
-
-          <!-- Audio Understanding -->
-          <div class="space-y-4 rounded-md border p-4">
-            <div class="flex flex-wrap items-center justify-between gap-2">
-              <h3 class="text-sm font-medium">{m.projects_features_media_audio_title()}</h3>
-              <div class="flex items-center gap-2">
-                <Badge variant={effective.media_understanding.audio.mode === 'override' ? 'default' : 'secondary'}>
-                  {effective.media_understanding.audio.mode === 'override'
-                    ? m.projects_features_mode_override()
-                    : m.projects_features_mode_inherit()}
-                </Badge>
-                <StatusIndicator
-                  compact
-                  label={effective.media_understanding.audio.effective.enabled
-                    ? m.common_enabled_status()
-                    : m.common_disabled_status()}
-                  tone={effective.media_understanding.audio.effective.state === 'available' ? 'healthy' : 'neutral'} />
-              </div>
-            </div>
-
-            <div class="flex flex-wrap items-center gap-2">
-              <Button
-                type="button"
-                size="sm"
-                variant={muAudMode === 'inherit' ? 'default' : 'outline'}
-                onclick={() => (muAudMode = 'inherit')}>
-                {m.projects_features_mode_inherit()}
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                variant={muAudMode === 'override' ? 'default' : 'outline'}
-                onclick={() => (muAudMode = 'override')}>
-                {m.projects_features_mode_override()}
-              </Button>
-            </div>
-
-            {#if muAudMode === 'inherit'}
-              <p class="text-sm text-muted-foreground">
-                {m.projects_features_inherit_summary({
-                  status:
-                    (effective.media_understanding.audio.global_enabled ??
-                    effective.media_understanding.audio.effective.enabled)
-                      ? m.common_enabled_status()
-                      : m.common_disabled_status(),
-                })}
-              </p>
-            {:else}
-              <div class="space-y-4">
-                <div class="flex items-center justify-between gap-4">
-                  <div class="text-sm font-medium">{m.common_enabled_status()}</div>
-                  <Switch bind:checked={muAudEnabled} />
-                </div>
-
-                <Field.Field>
-                  <Field.Label for="proj-mu-aud-exec-mode">{m.projects_features_audio_mode()}</Field.Label>
-                  <select
-                    id="proj-mu-aud-exec-mode"
-                    bind:value={muAudExecMode}
-                    class="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm shadow-xs">
-                    <option value="native_inference">{m.projects_features_audio_mode_native()}</option>
-                    <option value="stt_bridge">{m.projects_features_audio_mode_stt_bridge()}</option>
-                  </select>
+            {#if muAudExecMode === 'stt_bridge'}
+              <div class="grid gap-4 @lg/feature:grid-cols-2">
+                <Field.Field class="min-w-0">
+                  <Field.Label for="proj-mu-aud-stt-route">{m.projects_features_stt_route()}</Field.Label>
+                  <SearchCombobox
+                    id="proj-mu-aud-stt-route"
+                    value={muAudSttRouteId}
+                    options={eligibleSttRoutes.map(logicalModelOption)}
+                    ariaLabel={m.projects_features_stt_route()}
+                    placeholder={m.projects_features_select_route()}
+                    emptyText={m.common_no_matching_models()}
+                    clearLabel={m.common_clear()}
+                    disabled={muAudSaving}
+                    onValueChange={(next: string) => (muAudSttRouteId = next)} />
                 </Field.Field>
-
-                <div class="grid gap-4 sm:grid-cols-2">
-                  <Field.Field>
-                    <Field.Label for="proj-mu-aud-model">{m.projects_features_model_route()}</Field.Label>
-                    <select
-                      id="proj-mu-aud-model"
-                      bind:value={muAudModelId}
-                      class="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm shadow-xs">
-                      <option value="">{m.projects_features_select_route()}</option>
-                      {#each audioUnderstandingModels as model (model.id)}
-                        <option value={model.id}>{model.display_name || model.model_id}</option>
-                      {/each}
-                    </select>
-                  </Field.Field>
-                  <Field.Field>
-                    <Field.Label for="proj-mu-aud-thinking">{m.projects_features_thinking_level()}</Field.Label>
-                    <select
-                      id="proj-mu-aud-thinking"
-                      bind:value={muAudThinking}
-                      class="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm shadow-xs">
-                      <option value="">{m.projects_features_select_thinking()}</option>
-                      {#each audioThinkingLevels as level (level)}
-                        <option value={level}>{level}</option>
-                      {/each}
-                    </select>
-                  </Field.Field>
-                </div>
-
-                {#if muAudExecMode === 'stt_bridge'}
-                  <div class="grid gap-4 sm:grid-cols-2">
-                    <Field.Field>
-                      <Field.Label for="proj-mu-aud-stt-route">{m.projects_features_stt_route()}</Field.Label>
-                      <select
-                        id="proj-mu-aud-stt-route"
-                        bind:value={muAudSttRouteId}
-                        class="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm shadow-xs">
-                        <option value="">{m.projects_features_select_route()}</option>
-                        {#each eligibleSttRoutes as route (route.id)}
-                          <option value={route.id}>{route.display_name || route.model_id}</option>
-                        {/each}
-                      </select>
-                    </Field.Field>
-                    <Field.Field>
-                      <Field.Label for="proj-mu-aud-max-duration">
-                        {m.projects_features_max_audio_duration()}
-                      </Field.Label>
-                      <Input id="proj-mu-aud-max-duration" type="number" min="1" bind:value={muAudMaxDuration} />
-                    </Field.Field>
-                  </div>
-                  <div class="grid gap-4 sm:grid-cols-2">
-                    <Field.Field>
-                      <Field.Label for="proj-mu-aud-lang">{m.projects_features_default_language()}</Field.Label>
-                      <Input id="proj-mu-aud-lang" bind:value={muAudDefaultLanguage} placeholder="zh / en" />
-                    </Field.Field>
-                    <Field.Field>
-                      <Field.Label for="proj-mu-aud-prompt">{m.projects_features_default_prompt()}</Field.Label>
-                      <Textarea id="proj-mu-aud-prompt" rows={2} bind:value={muAudDefaultPrompt} />
-                    </Field.Field>
-                  </div>
-                {/if}
+                <Field.Field>
+                  <Field.Label for="proj-mu-aud-max-duration">
+                    {m.projects_features_max_audio_duration()}
+                  </Field.Label>
+                  <Input id="proj-mu-aud-max-duration" type="number" min="1" bind:value={muAudMaxDuration} />
+                </Field.Field>
+              </div>
+              <div class="grid gap-4 @lg/feature:grid-cols-2">
+                <Field.Field>
+                  <Field.Label for="proj-mu-aud-lang">{m.projects_features_default_language()}</Field.Label>
+                  <Input id="proj-mu-aud-lang" bind:value={muAudDefaultLanguage} placeholder="zh / en" />
+                </Field.Field>
+                <Field.Field>
+                  <Field.Label for="proj-mu-aud-prompt">{m.projects_features_default_prompt()}</Field.Label>
+                  <Textarea id="proj-mu-aud-prompt" rows={2} bind:value={muAudDefaultPrompt} />
+                </Field.Field>
               </div>
             {/if}
-
-            <div class="flex justify-end">
-              <Button type="button" size="sm" disabled={muAudSaving} onclick={saveMediaUnderstandingAudio}>
-                {m.common_save()}
-              </Button>
-            </div>
           </div>
-        </Card.Content>
-      </Card.Root>
+        {/if}
+      </ProjectFeatureSection>
     {:else if feature === 'media-generation'}
-      <Card.Root>
-        <Card.Header>
-          <Card.Title>{m.media_generation_title()}</Card.Title>
-          <Card.Description>{m.projects_features_media_generation_description()}</Card.Description>
-        </Card.Header>
-        <Card.Content class="space-y-6">
-          <!-- Image Generation -->
-          <div class="space-y-4 rounded-md border p-4">
-            <div class="flex flex-wrap items-center justify-between gap-2">
-              <h3 class="text-sm font-medium">{m.projects_features_gen_image_title()}</h3>
-              <div class="flex items-center gap-2">
-                <Badge variant={effective.media_generation.image.mode === 'override' ? 'default' : 'secondary'}>
-                  {effective.media_generation.image.mode === 'override'
-                    ? m.projects_features_mode_override()
-                    : m.projects_features_mode_inherit()}
-                </Badge>
-                <StatusIndicator
-                  compact
-                  label={effective.media_generation.image.effective.enabled
-                    ? m.common_enabled_status()
-                    : m.common_disabled_status()}
-                  tone={eligibleImageGenRoutesQuery.isSuccess &&
-                  eligibleImageGenRoutes.length > 0 &&
-                  effective.media_generation.image.effective.enabled &&
-                  effective.media_generation.image.validation.valid
-                    ? 'healthy'
-                    : 'neutral'} />
+      <ProjectFeatureSection
+        title={m.projects_features_gen_image_title()}
+        showTitle
+        view={effective.media_generation.image}
+        available={eligibleImageGenRoutesQuery.isSuccess &&
+          eligibleImageGenRoutes.length > 0 &&
+          effective.media_generation.image.validation.valid}
+        bind:mode={mgImgMode}
+        bind:enabled={mgImgEnabled}
+        dirty={mgImgBaseline.dirty}
+        saving={mgImgSaving}
+        save={saveMediaGenerationImage}
+        cancel={() => syncMediaGenerationImage(effective)}>
+        <div class="mt-4 grid gap-3">
+          <Field.Field>
+            <Field.Label>{m.media_generation_image_route_title()}</Field.Label>
+            {#if eligibleImageGenRoutesQuery.isSuccess && eligibleImageGenRoutes.length === 0}
+              <div class="flex flex-col items-start gap-3">
+                <p class="text-sm text-muted-foreground" role="status">
+                  {m.media_generation_image_no_eligible_routes()}
+                </p>
+                <Button type="button" variant="outline" size="sm" href={resolve('admin/models/new')}>
+                  {m.connect_add_a_model()}
+                </Button>
               </div>
-            </div>
-
-            <div class="flex flex-wrap items-center gap-2">
-              <Button
-                type="button"
-                size="sm"
-                variant={mgImgMode === 'inherit' ? 'default' : 'outline'}
-                onclick={() => (mgImgMode = 'inherit')}>
-                {m.projects_features_mode_inherit()}
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                variant={mgImgMode === 'override' ? 'default' : 'outline'}
-                onclick={() => (mgImgMode = 'override')}>
-                {m.projects_features_mode_override()}
-              </Button>
-            </div>
-
-            {#if mgImgMode === 'inherit'}
-              <p class="text-sm text-muted-foreground">
-                {m.projects_features_inherit_summary({
-                  status:
-                    (effective.media_generation.image.global_enabled ??
-                    effective.media_generation.image.effective.enabled)
-                      ? m.common_enabled_status()
-                      : m.common_disabled_status(),
-                })}
-              </p>
             {:else}
-              <div class="flex items-center justify-between gap-4">
-                <div class="text-sm font-medium">{m.common_enabled_status()}</div>
-                <Switch bind:checked={mgImgEnabled} />
-              </div>
+              <MediaGenerationModelList
+                kind="image"
+                routes={eligibleImageGenRoutes}
+                loading={eligibleImageGenRoutesQuery.isPending}
+                error={eligibleImageGenRoutesQuery.error}
+                retry={() => eligibleImageGenRoutesQuery.refetch()}
+                retrying={eligibleImageGenRoutesQuery.isFetching} />
             {/if}
+          </Field.Field>
 
-            <Field.Field>
-              <Field.Label>{m.media_generation_image_route_title()}</Field.Label>
-              {#if eligibleImageGenRoutesQuery.isSuccess && eligibleImageGenRoutes.length === 0}
-                <div class="flex flex-col items-start gap-3">
-                  <p class="text-sm text-muted-foreground" role="status">
-                    {m.media_generation_image_no_eligible_routes()}
-                  </p>
-                  <Button type="button" variant="outline" size="sm" href={resolve('admin/models/new')}>
-                    {m.connect_add_a_model()}
-                  </Button>
-                </div>
-              {:else}
-                <MediaGenerationModelList
-                  kind="image"
-                  routes={eligibleImageGenRoutes}
-                  loading={eligibleImageGenRoutesQuery.isPending}
-                  error={eligibleImageGenRoutesQuery.error}
-                  retry={() => eligibleImageGenRoutesQuery.refetch()}
-                  retrying={eligibleImageGenRoutesQuery.isFetching} />
-              {/if}
-            </Field.Field>
-
-            {#if effective.media_generation.image.effective.enabled && !effective.media_generation.image.validation.valid}
-              <Alert.Root variant="destructive">
-                <Alert.Description>
-                  {localizeMediaGenerationValidation('image', effective.media_generation.image.validation)}
-                </Alert.Description>
-              </Alert.Root>
-            {/if}
-
-            <div class="flex justify-end">
-              <Button type="button" size="sm" disabled={mgImgSaving} onclick={saveMediaGenerationImage}>
-                {m.common_save()}
-              </Button>
-            </div>
-          </div>
-
-          <!-- Speech Generation -->
-          <div class="space-y-4 rounded-md border p-4">
-            <div class="flex flex-wrap items-center justify-between gap-2">
-              <h3 class="text-sm font-medium">{m.projects_features_gen_speech_title()}</h3>
-              <div class="flex items-center gap-2">
-                <Badge variant={effective.media_generation.speech.mode === 'override' ? 'default' : 'secondary'}>
-                  {effective.media_generation.speech.mode === 'override'
-                    ? m.projects_features_mode_override()
-                    : m.projects_features_mode_inherit()}
-                </Badge>
-                <StatusIndicator
-                  compact
-                  label={effective.media_generation.speech.effective.enabled
-                    ? m.common_enabled_status()
-                    : m.common_disabled_status()}
-                  tone={eligibleSpeechGenRoutesQuery.isSuccess &&
-                  eligibleSpeechGenRoutes.length > 0 &&
-                  effective.media_generation.speech.effective.enabled &&
-                  effective.media_generation.speech.validation.valid
-                    ? 'healthy'
-                    : 'neutral'} />
+          {#if effective.media_generation.image.effective.enabled && !effective.media_generation.image.validation.valid}
+            <Alert.Root variant="destructive">
+              <Alert.Description>
+                {localizeMediaGenerationValidation('image', effective.media_generation.image.validation)}
+              </Alert.Description>
+            </Alert.Root>
+          {/if}
+        </div>
+      </ProjectFeatureSection>
+      <ProjectFeatureSection
+        title={m.projects_features_gen_speech_title()}
+        showTitle
+        view={effective.media_generation.speech}
+        available={eligibleSpeechGenRoutesQuery.isSuccess &&
+          eligibleSpeechGenRoutes.length > 0 &&
+          effective.media_generation.speech.validation.valid}
+        bind:mode={mgSpeechMode}
+        bind:enabled={mgSpeechEnabled}
+        dirty={mgSpeechBaseline.dirty}
+        saving={mgSpeechSaving}
+        save={saveMediaGenerationSpeech}
+        cancel={() => syncMediaGenerationSpeech(effective)}>
+        <div class="mt-4 grid gap-3">
+          <Field.Field>
+            <Field.Label>{m.media_generation_speech_route_title()}</Field.Label>
+            {#if eligibleSpeechGenRoutesQuery.isSuccess && eligibleSpeechGenRoutes.length === 0}
+              <div class="flex flex-col items-start gap-3">
+                <p class="text-sm text-muted-foreground" role="status">
+                  {m.media_generation_speech_no_eligible_routes()}
+                </p>
+                <Button type="button" variant="outline" size="sm" href={resolve('admin/models/new')}>
+                  {m.connect_add_a_model()}
+                </Button>
               </div>
-            </div>
-
-            <div class="flex flex-wrap items-center gap-2">
-              <Button
-                type="button"
-                size="sm"
-                variant={mgSpeechMode === 'inherit' ? 'default' : 'outline'}
-                onclick={() => (mgSpeechMode = 'inherit')}>
-                {m.projects_features_mode_inherit()}
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                variant={mgSpeechMode === 'override' ? 'default' : 'outline'}
-                onclick={() => (mgSpeechMode = 'override')}>
-                {m.projects_features_mode_override()}
-              </Button>
-            </div>
-
-            {#if mgSpeechMode === 'inherit'}
-              <p class="text-sm text-muted-foreground">
-                {m.projects_features_inherit_summary({
-                  status:
-                    (effective.media_generation.speech.global_enabled ??
-                    effective.media_generation.speech.effective.enabled)
-                      ? m.common_enabled_status()
-                      : m.common_disabled_status(),
-                })}
-              </p>
             {:else}
-              <div class="flex items-center justify-between gap-4">
-                <div class="text-sm font-medium">{m.common_enabled_status()}</div>
-                <Switch bind:checked={mgSpeechEnabled} />
-              </div>
+              <MediaGenerationModelList
+                kind="speech"
+                routes={eligibleSpeechGenRoutes}
+                loading={eligibleSpeechGenRoutesQuery.isPending}
+                error={eligibleSpeechGenRoutesQuery.error}
+                retry={() => eligibleSpeechGenRoutesQuery.refetch()}
+                retrying={eligibleSpeechGenRoutesQuery.isFetching} />
             {/if}
+          </Field.Field>
 
-            <Field.Field>
-              <Field.Label>{m.media_generation_speech_route_title()}</Field.Label>
-              {#if eligibleSpeechGenRoutesQuery.isSuccess && eligibleSpeechGenRoutes.length === 0}
-                <div class="flex flex-col items-start gap-3">
-                  <p class="text-sm text-muted-foreground" role="status">
-                    {m.media_generation_speech_no_eligible_routes()}
-                  </p>
-                  <Button type="button" variant="outline" size="sm" href={resolve('admin/models/new')}>
-                    {m.connect_add_a_model()}
-                  </Button>
-                </div>
-              {:else}
-                <MediaGenerationModelList
-                  kind="speech"
-                  routes={eligibleSpeechGenRoutes}
-                  loading={eligibleSpeechGenRoutesQuery.isPending}
-                  error={eligibleSpeechGenRoutesQuery.error}
-                  retry={() => eligibleSpeechGenRoutesQuery.refetch()}
-                  retrying={eligibleSpeechGenRoutesQuery.isFetching} />
-              {/if}
-            </Field.Field>
-
-            {#if effective.media_generation.speech.effective.enabled && !effective.media_generation.speech.validation.valid}
-              <Alert.Root variant="destructive">
-                <Alert.Description>
-                  {localizeMediaGenerationValidation('speech', effective.media_generation.speech.validation)}
-                </Alert.Description>
-              </Alert.Root>
-            {/if}
-
-            <div class="flex justify-end">
-              <Button type="button" size="sm" disabled={mgSpeechSaving} onclick={saveMediaGenerationSpeech}>
-                {m.common_save()}
-              </Button>
-            </div>
-          </div>
-        </Card.Content>
-      </Card.Root>
+          {#if effective.media_generation.speech.effective.enabled && !effective.media_generation.speech.validation.valid}
+            <Alert.Root variant="destructive">
+              <Alert.Description>
+                {localizeMediaGenerationValidation('speech', effective.media_generation.speech.validation)}
+              </Alert.Description>
+            </Alert.Root>
+          {/if}
+        </div>
+      </ProjectFeatureSection>
     {:else if feature === 'reversible-redaction'}
       <ProjectRedactionSection projectId={project.id} effective={effective.reversible_redaction} />
     {:else}

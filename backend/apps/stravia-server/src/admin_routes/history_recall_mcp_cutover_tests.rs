@@ -387,6 +387,7 @@ async fn history_project(gw: &Gateway, name: &str) -> anyhow::Result<String> {
         .create_project(CreateProject {
             name: name.into(),
             description: String::new(),
+            icon: Default::default(),
             is_enabled: Some(true),
             expires_at: None,
             rpm_limit: None,
@@ -666,6 +667,7 @@ async fn mcp_catalog_provider_receives_project_id_and_reflects_project_capabilit
         .create_project(CreateProject {
             name: "Extension Seam Project".into(),
             description: String::new(),
+            icon: Default::default(),
             is_enabled: Some(true),
             expires_at: None,
             rpm_limit: None,

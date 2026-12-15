@@ -1,20 +1,19 @@
-@import '@fontsource/sora/latin-600.css';
-@import '@fontsource/instrument-sans/latin-400.css';
-@import '@fontsource/instrument-sans/latin-500.css';
-@import '@fontsource/instrument-sans/latin-600.css';
-@import '@fontsource/spline-sans-mono/latin-400.css';
-@import '@fontsource/spline-sans-mono/latin-500.css';
-@import '@fontsource/spline-sans-mono/latin-600.css';
+@import '@fontsource/ibm-plex-sans/latin-400.css';
+@import '@fontsource/ibm-plex-sans/latin-500.css';
+@import '@fontsource/ibm-plex-sans/latin-600.css';
+@import '@fontsource/ibm-plex-mono/latin-400.css';
+@import '@fontsource/ibm-plex-mono/latin-500.css';
+@import '@fontsource/ibm-plex-mono/latin-600.css';
 @import 'tailwindcss';
 @import 'tw-animate-css';
 
-/* 狮尾黑体 CJK SC 子集（SIL OFL 1.1；仅含 CJK 与中文标点，按 OFL 要求以 Stravia Sans SC 命名）。 */
+/* IBM Plex Sans SC Hinted 子集（SIL OFL 1.1；仅含 CJK 与中文标点，按 OFL 要求以 Stravia Sans SC 命名）。 */
 @font-face {
   font-family: 'Stravia Sans SC';
   font-style: normal;
   font-weight: 400;
   font-display: swap;
-  src: url('./assets/fonts/swei-gothic-sc-400.woff2') format('woff2');
+  src: url('./assets/fonts/ibm-plex-sans-sc-400.woff2') format('woff2');
   unicode-range: U+2000-206F, U+2100-214F, U+2190-21FF, U+3000-303F, U+4E00-9FFF, U+FF00-FFEF;
 }
 
@@ -23,7 +22,7 @@
   font-style: normal;
   font-weight: 500;
   font-display: swap;
-  src: url('./assets/fonts/swei-gothic-sc-500.woff2') format('woff2');
+  src: url('./assets/fonts/ibm-plex-sans-sc-500.woff2') format('woff2');
   unicode-range: U+2000-206F, U+2100-214F, U+2190-21FF, U+3000-303F, U+4E00-9FFF, U+FF00-FFEF;
 }
 
@@ -32,7 +31,7 @@
   font-style: normal;
   font-weight: 600;
   font-display: swap;
-  src: url('./assets/fonts/swei-gothic-sc-600.woff2') format('woff2');
+  src: url('./assets/fonts/ibm-plex-sans-sc-600.woff2') format('woff2');
   unicode-range: U+2000-206F, U+2100-214F, U+2190-21FF, U+3000-303F, U+4E00-9FFF, U+FF00-FFEF;
 }
 
@@ -87,11 +86,12 @@
   --shell-control-active: oklch(0.2159 0.0075 248.17 / 0.12);
   --shell-window-frame: oklch(0.2159 0.0075 248.17 / 0.15);
   --font-sans:
-    'Instrument Sans', 'Stravia Sans SC', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei',
+    'IBM Plex Sans', 'Stravia Sans SC', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei',
     system-ui, sans-serif;
   --font-structural:
-    'Sora', 'Stravia Sans SC', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif;
-  --font-mono: 'Spline Sans Mono', 'Stravia Sans SC', 'PingFang SC', 'Microsoft YaHei UI', ui-monospace, monospace;
+    'IBM Plex Sans', 'Stravia Sans SC', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei',
+    sans-serif;
+  --font-mono: 'IBM Plex Mono', 'Stravia Sans SC', 'PingFang SC', 'Microsoft YaHei UI', ui-monospace, monospace;
   --font-technical: var(--font-mono);
   --radius: 0.5rem;
   --signal: oklch(0.58 0.132 48);
@@ -106,10 +106,16 @@
   --shadow-2xl: 0 36px 96px rgb(17 20 23 / 0.24), 0 8px 24px rgb(17 20 23 / 0.14);
   --tracking-normal: 0em;
   --spacing: 0.25rem;
+  --shell-gutter: 0.5rem;
+  --shell-titlebar-height: 2.5rem;
+  --page-inset: 1rem;
   /* 内容宽度契约（DESIGN.md spacing）：容器、设置列、阅读列。组件通过这些变量取值，不写死 rem。 */
   --content-max-width: 120rem;
   --content-column-max-width: 48rem;
   --reading-max-width: 56rem;
+  --entry-max-width: 58rem;
+  --resource-max-width: 62rem;
+  --comparison-max-width: 66rem;
 }
 
 .dark {
@@ -392,9 +398,146 @@ html[lang='zh-CN'] .font-structural {
 .route-page {
   container: route-page / inline-size;
   display: flex;
+  flex: 1 0 auto;
   min-width: 0;
   flex-direction: column;
   gap: 2rem;
+}
+
+/* 剩余高度由壳层 flex 分配，通知条也参与布局。窄列表与单栏预览随页面自然增长。 */
+.route-page[data-variant='canvas'] {
+  flex-basis: 0;
+  min-height: 24rem;
+}
+
+@container shell-content (min-width: 68rem) {
+  .route-page[data-variant='split'] {
+    flex-basis: 0;
+    min-height: 32rem;
+  }
+}
+
+.route-table-workspace {
+  display: flex;
+  flex: 1 0 0;
+  min-width: 0;
+  min-height: 24rem;
+  flex-direction: column;
+}
+
+/* 表格行数不决定页面高度，但工具栏、最小工作区和页尾必须撑开短窗口的滚动范围。 */
+@container route-page (width > 52rem) {
+  .route-page[data-variant='table']:not(.route-page-empty) > .route-table-workspace {
+    contain: size;
+  }
+}
+
+/* 资源阅读列不改变壳层或表格的滚动策略。页头、工具栏、结果按同一容器断点重排。 */
+.route-page[data-resource] {
+  --resource-row-height: 4.5rem;
+  --resource-control-height: 2rem;
+  --resource-condition-height: 1.625rem;
+  width: 100%;
+  max-width: var(--resource-max-width);
+  margin-inline: auto;
+  overflow-wrap: anywhere;
+}
+
+.route-page[data-resource='comparison'] {
+  max-width: var(--comparison-max-width);
+}
+
+.route-page[data-resource='entry'] {
+  --resource-row-height: 5.625rem;
+  max-width: var(--entry-max-width);
+}
+
+.route-page:is([data-resource], [data-variant='canvas']) .route-page-header {
+  flex-wrap: wrap;
+  padding-top: 0.5rem;
+}
+
+@container route-page (width >= 48rem) {
+  .route-page:is([data-resource], [data-variant='canvas']) .route-page-header h1 {
+    font-size: 1.375rem;
+  }
+}
+
+.route-page[data-resource] .route-page-header > * {
+  max-width: 100%;
+}
+
+.route-page[data-resource] .route-status {
+  white-space: normal;
+}
+
+.route-page[data-resource] [data-slot='data-table-toolbar'] > div:has([data-slot='input-group']) {
+  justify-content: flex-start;
+}
+
+.route-page[data-resource] [data-slot='data-table-viewport'] {
+  border: 0;
+  border-radius: 0;
+}
+
+/* 原生细滚动条与表内滚动条共享 16px 沟槽；不能让后者撑出页面横滚。 */
+.route-page[data-resource] [data-slot='data-table-viewport'] > [data-orientation='vertical'] {
+  width: 6px;
+  padding-inline: 0;
+}
+
+.route-page[data-resource] [data-slot='data-table-toolbar'] button {
+  min-height: var(--resource-control-height);
+}
+
+/* 表格高度是下限，翻译、技术值和异常状态可撑高行。 */
+.route-page[data-resource] :is([data-slot='table-head'], [data-slot='table-cell']) {
+  padding-inline: clamp(0.3125rem, 1cqi, 0.625rem);
+  white-space: normal;
+}
+
+.route-page[data-resource] :is([data-slot='table-head'], [data-slot='table-cell']):first-child {
+  padding-inline-start: 0.875rem;
+}
+
+.route-page[data-resource] :is([data-slot='table-head'], [data-slot='table-cell']):last-child {
+  padding-inline-end: 0.875rem;
+}
+
+.route-page[data-resource] th {
+  height: 2rem;
+  padding-block: 0;
+}
+
+.route-page[data-resource] th [data-slot='button'] {
+  height: auto;
+  min-height: 1.75rem;
+  padding-inline: 0;
+  font-size: inherit;
+  white-space: normal;
+}
+
+.route-page[data-resource] td {
+  height: var(--resource-row-height);
+  padding-block: 0.75rem;
+}
+
+.route-page[data-resource] :is(td, .route-mobile-row) :focus-visible {
+  scroll-margin-block: 3rem;
+}
+
+@container route-page (width < 36rem) {
+  .route-page[data-resource] .route-page-header {
+    padding-top: 0.25rem;
+    gap: 0.75rem;
+  }
+}
+
+.route-page[data-variant='reading'] {
+  width: 100%;
+  max-width: var(--reading-max-width);
+  margin-inline: auto;
+  gap: 1.5rem;
 }
 
 /* 区段之间 32px；页头到首个内容 24px，由页头收回 8px。 */
@@ -404,10 +547,10 @@ html[lang='zh-CN'] .font-structural {
 
 /* 设置列：配置页与详情编辑页的表单、设置行和固定操作栏共用的居中列；多出的宽度平均留在两侧。 */
 .content-column,
-.route-page-column > * {
+.route-page[data-variant='settings'] > * {
   width: 100%;
   min-width: 0;
-  max-width: var(--content-column-max-width);
+  max-width: var(--route-column-width, var(--content-column-max-width));
   margin-inline: auto;
 }
 
@@ -420,10 +563,6 @@ html[lang='zh-CN'] .font-structural {
 
 .route-section {
   min-width: 0;
-}
-
-.route-page-empty {
-  min-height: calc(100svh - 5rem);
 }
 
 .route-page-empty > .route-section {
@@ -515,6 +654,31 @@ html[lang='zh-CN'] .font-structural {
 
 .route-status--compact {
   min-height: 1.25rem;
+}
+
+.overview-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 2rem;
+}
+
+.overview-column {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 1.75rem;
+}
+
+@container route-page (width >= 45rem) {
+  .overview-layout {
+    grid-template-columns: minmax(0, 1.7fr) minmax(19rem, 1fr);
+    gap: clamp(2rem, 3cqi, 3rem);
+  }
+
+  .overview-column + .overview-column {
+    border-inline-start: 1px solid var(--border);
+    padding-inline-start: clamp(1.5rem, 2.5cqi, 2.5rem);
+  }
 }
 
 .route-metric-strip {
@@ -687,6 +851,11 @@ html[lang='zh-CN'] .font-structural {
 }
 
 @container route-page (max-width: 52rem) {
+  .route-table-workspace {
+    flex: none;
+    min-height: 0;
+  }
+
   .route-desktop-table {
     display: none;
   }
@@ -768,11 +937,7 @@ html[lang='zh-CN'] .font-structural {
   box-shadow: var(--shadow-lg);
 }
 
-@media (max-width: 767px) {
-  .route-page-empty {
-    min-height: calc(100svh - 4.5rem);
-  }
-
+@container route-page (width < 48rem) {
   .route-page-header {
     align-items: flex-start;
     flex-direction: column;
@@ -787,6 +952,12 @@ html[lang='zh-CN'] .font-structural {
     flex: 1;
   }
 
+  .route-page[data-resource='comparison'] .route-page-header a[data-slot='button'] {
+    flex: none;
+  }
+}
+
+@media (max-width: 767px) {
   .route-metric-strip {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }

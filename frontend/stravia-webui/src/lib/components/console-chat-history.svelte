@@ -11,6 +11,7 @@ import { isPlainObject, parseString, readViewState, writeViewState } from '#lib/
 import * as m from '#lib/paraglide/messages.js'
 import ConsoleChatActions from '#lib/components/console-chat-actions.svelte'
 import PageHeader from '#lib/components/page-header.svelte'
+import RoutePage from '#lib/components/route-page.svelte'
 import { Button } from '#lib/components/ui/button/index.js'
 import SearchIcon from '@lucide/svelte/icons/search'
 import * as InputGroup from '#lib/components/ui/input-group/index.js'
@@ -108,120 +109,104 @@ function lastModel(item: ConsoleConversation) {
 {/snippet}
 {#snippet actionsCell(context: DataTableCellContext<ConsoleConversation>)}<ConsoleChatActions
     conversation={context.row.original} />{/snippet}
-<div class="conversations-shell">
-  <div class={['route-page conversations-page', { 'route-page-empty': empty }]}>
-    <PageHeader title={m.console_chat_all()} description={m.console_chat_local_history()} actions={pageActions} />
-    {#if snapshot.loadError}<div role="alert" class="flex flex-col items-start gap-2">
-        <p class="text-destructive">{localizeBackendErrorMessage(snapshot.loadError)}</p>
-        <Button variant="outline" onclick={() => void chat.start()}>{m.console_chat_retry()}</Button>
-      </div>
-    {:else if snapshot.storageError}<p role="alert" class="text-destructive">
-        {m.console_chat_storage_error()}
-        {localizeBackendErrorMessage(snapshot.storageError)}
-      </p>{/if}
-    {#if snapshot.catalogError}<div role="alert" class="flex flex-col items-start gap-2">
-        <p class="text-destructive">{localizeBackendErrorMessage(snapshot.catalogError)}</p>
-        <Button variant="outline" onclick={() => void chat.refreshCatalog()}>{m.console_chat_refresh()}</Button>
-      </div>{/if}
-    {#if snapshot.loading}<p role="status">{m.console_chat_loading()}</p>
-    {:else if empty}
-      <section class="route-section" aria-labelledby="conversations-empty-title">
-        <Empty.Root class="flex-1">
-          <Empty.Header>
-            <Empty.Title>
-              <h2 id="conversations-empty-title">{m.console_chat_empty()}</h2>
-            </Empty.Title><Empty.Description>
-              {m.console_chat_empty_description()}
-            </Empty.Description>
-          </Empty.Header><Empty.Content>
-            <Button href={resolve(chat.path)}>{m.console_chat_start_new()}</Button>
-          </Empty.Content>
-        </Empty.Root>
-      </section>
-    {:else if snapshot.conversations.length}
-      <section class="conversations-workspace" aria-labelledby="conversations-list-title">
-        <h2 id="conversations-list-title" class="sr-only">
-          {m.console_chat_all()}
-        </h2>
-        <InputGroup.Root class="conversations-search">
-          <InputGroup.Input
-            id="conversation-search"
-            type="search"
-            bind:value={query}
-            aria-label={m.console_chat_search()}
-            placeholder={m.console_chat_search()} />
-          <InputGroup.Addon><SearchIcon /></InputGroup.Addon>
-        </InputGroup.Root>
-        {#if !conversations.length}
-          <p role="status" class="text-sm text-muted-foreground">{m.console_chat_no_results()}</p>
-        {:else}
-          <div class="route-desktop-table">
-            <DataTable
-              data={conversations}
-              {columns}
-              {labels}
-              workbench
-              stickyHeader
-              class="flex-1"
-              ariaLabel={m.console_chat_all()}
-              stateKey="stravia:conversations:table-v1"
-              getRowId={(item: ConsoleConversation) => item.id}
-              onRowClick={({ original, event }: { original: ConsoleConversation; event: MouseEvent }) => {
-                if (!(event.target instanceof Element && event.target.closest('a,button,[role="button"]')))
-                  void goto(resolve(`${chat.path}?conversation=${encodeURIComponent(original.id)}`))
-              }} />
-          </div>
-          <div class="route-mobile-list">
-            {#each conversations as item (item.id)}
-              <article class="route-mobile-row conversations-row">
-                <div class="conversations-row-body">
-                  <a
-                    class="block font-medium break-words hover:underline"
-                    href={resolve(`${chat.path}?conversation=${encodeURIComponent(item.id)}`)}>
-                    {item.title}
-                  </a>
-                  {#if chat.readOnlyReasonFor(item.id)}
-                    <p class="text-xs text-muted-foreground">{m.console_chat_read_only()}</p>
-                  {/if}
-                  {#if snapshot.generations[item.id]}
-                    <p role="status" class="text-xs">{m.console_chat_generating()}</p>
-                  {/if}
-                  <dl class="conversations-meta">
-                    <dt>{m.console_chat_key()}</dt>
-                    <dd class="break-words">{item.apiKeyName}</dd>
-                    <dt>{m.console_chat_model()}</dt>
-                    <dd class="font-technical break-all">{lastModel(item)}</dd>
-                    <dt>{m.console_chat_messages()}</dt>
-                    <dd class="font-technical">{formatNumber(item.messages.length)}</dd>
-                    <dt>{m.console_chat_last_activity()}</dt>
-                    <dd class="font-technical">{formatLogTime(item.updatedAt)}</dd>
-                  </dl>
-                </div>
-                <ConsoleChatActions conversation={item} />
-              </article>
-            {/each}
-          </div>
-        {/if}
-      </section>
-    {/if}
-  </div>
-</div>
+<RoutePage variant="table" {empty}>
+  <PageHeader title={m.console_chat_all()} description={m.console_chat_local_history()} actions={pageActions} />
+  {#if snapshot.loadError}<div role="alert" class="flex flex-col items-start gap-2">
+      <p class="text-destructive">{localizeBackendErrorMessage(snapshot.loadError)}</p>
+      <Button variant="outline" onclick={() => void chat.start()}>{m.console_chat_retry()}</Button>
+    </div>
+  {:else if snapshot.storageError}<p role="alert" class="text-destructive">
+      {m.console_chat_storage_error()}
+      {localizeBackendErrorMessage(snapshot.storageError)}
+    </p>{/if}
+  {#if snapshot.catalogError}<div role="alert" class="flex flex-col items-start gap-2">
+      <p class="text-destructive">{localizeBackendErrorMessage(snapshot.catalogError)}</p>
+      <Button variant="outline" onclick={() => void chat.refreshCatalog()}>{m.console_chat_refresh()}</Button>
+    </div>{/if}
+  {#if snapshot.loading}<p role="status">{m.console_chat_loading()}</p>
+  {:else if empty}
+    <section class="route-section" aria-labelledby="conversations-empty-title">
+      <Empty.Root class="flex-1">
+        <Empty.Header>
+          <Empty.Title>
+            <h2 id="conversations-empty-title">{m.console_chat_empty()}</h2>
+          </Empty.Title><Empty.Description>
+            {m.console_chat_empty_description()}
+          </Empty.Description>
+        </Empty.Header><Empty.Content>
+          <Button href={resolve(chat.path)}>{m.console_chat_start_new()}</Button>
+        </Empty.Content>
+      </Empty.Root>
+    </section>
+  {:else if snapshot.conversations.length}
+    <section class="route-table-workspace gap-3" aria-labelledby="conversations-list-title">
+      <h2 id="conversations-list-title" class="sr-only">
+        {m.console_chat_all()}
+      </h2>
+      <InputGroup.Root class="conversations-search">
+        <InputGroup.Input
+          id="conversation-search"
+          type="search"
+          bind:value={query}
+          aria-label={m.console_chat_search()}
+          placeholder={m.console_chat_search()} />
+        <InputGroup.Addon><SearchIcon /></InputGroup.Addon>
+      </InputGroup.Root>
+      {#if !conversations.length}
+        <p role="status" class="text-sm text-muted-foreground">{m.console_chat_no_results()}</p>
+      {:else}
+        <div class="route-desktop-table">
+          <DataTable
+            data={conversations}
+            {columns}
+            {labels}
+            workbench
+            stickyHeader
+            class="flex-1"
+            ariaLabel={m.console_chat_all()}
+            stateKey="stravia:conversations:table-v1"
+            getRowId={(item: ConsoleConversation) => item.id}
+            onRowClick={({ original, event }: { original: ConsoleConversation; event: MouseEvent }) => {
+              if (!(event.target instanceof Element && event.target.closest('a,button,[role="button"]')))
+                void goto(resolve(`${chat.path}?conversation=${encodeURIComponent(original.id)}`))
+            }} />
+        </div>
+        <div class="route-mobile-list">
+          {#each conversations as item (item.id)}
+            <article class="route-mobile-row conversations-row">
+              <div class="conversations-row-body">
+                <a
+                  class="block font-medium break-words hover:underline"
+                  href={resolve(`${chat.path}?conversation=${encodeURIComponent(item.id)}`)}>
+                  {item.title}
+                </a>
+                {#if chat.readOnlyReasonFor(item.id)}
+                  <p class="text-xs text-muted-foreground">{m.console_chat_read_only()}</p>
+                {/if}
+                {#if snapshot.generations[item.id]}
+                  <p role="status" class="text-xs">{m.console_chat_generating()}</p>
+                {/if}
+                <dl class="conversations-meta">
+                  <dt>{m.console_chat_key()}</dt>
+                  <dd class="break-words">{item.apiKeyName}</dd>
+                  <dt>{m.console_chat_model()}</dt>
+                  <dd class="font-technical break-all">{lastModel(item)}</dd>
+                  <dt>{m.console_chat_messages()}</dt>
+                  <dd class="font-technical">{formatNumber(item.messages.length)}</dd>
+                  <dt>{m.console_chat_last_activity()}</dt>
+                  <dd class="font-technical">{formatLogTime(item.updatedAt)}</dd>
+                </dl>
+              </div>
+              <ConsoleChatActions conversation={item} />
+            </article>
+          {/each}
+        </div>
+      {/if}
+    </section>
+  {/if}
+</RoutePage>
 
 <style>
-.conversations-shell {
-  container: conversations / inline-size;
-  min-width: 0;
-}
-
-.conversations-workspace {
-  display: flex;
-  min-width: 0;
-  min-height: 0;
-  flex: 1;
-  flex-direction: column;
-  gap: 0.75rem;
-}
-
 :global(.conversations-search) {
   width: 100%;
   max-width: 24rem;
@@ -251,12 +236,8 @@ function lastModel(item: ConsoleConversation) {
 }
 
 /* 工作台：桌面表格用满窗口剩余高度，长历史在共享表格视口内滚动，末行与操作可达；短历史保持自然高度。 */
-@container conversations (min-width: 52.01rem) {
-  .conversations-page:not(.route-page-empty) {
-    height: max(calc(100svh - 5rem), 32rem);
-  }
-
-  .conversations-page .route-desktop-table {
+@container route-page (width > 52rem) {
+  .route-desktop-table {
     display: flex;
     min-height: 0;
     flex: 1;

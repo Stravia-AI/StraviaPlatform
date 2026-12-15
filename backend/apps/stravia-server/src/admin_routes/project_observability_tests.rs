@@ -312,6 +312,31 @@ async fn project_observability_and_stats_preserve_historical_attribution_after_k
     assert_eq!(beta_row["request_count"], json!(1));
     assert_eq!(beta_row["total_input_tokens"], json!(300));
     assert_eq!(beta_row["total_output_tokens"], json!(150));
+    assert!(alpha_row.get("hourly_requests").is_none());
+
+    // 已改绑的密钥不能将旧项目的小时请求转移到新项目。
+    let day_start = end_ms - 86_400_000;
+    let (status, day) = send_json(
+        &app,
+        &token,
+        Method::GET,
+        &format!("/api/v1/stats/projects?start_at={day_start}&end_at={end_ms}"),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let mut hourly = [0; 24];
+    hourly[23] = 1;
+    for id in [&proj_a_id, &proj_b_id] {
+        let row = day["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["project_id"] == json!(id))
+            .unwrap();
+        assert_eq!(row["hourly_requests"], json!(hourly));
+        assert_eq!(row["request_count"], json!(1));
+    }
 
     for (project, input, billed) in [
         (&proj_a_id, 100, "0.0000025"),

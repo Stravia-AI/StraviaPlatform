@@ -4,6 +4,7 @@ import { resolve } from '$app/paths'
 import { page } from '$app/state'
 import { projectPath } from '#lib/project-workspace.js'
 import { getConsoleChats } from '#lib/console-chat.svelte.js'
+import RoutePage from '#lib/components/route-page.svelte'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import * as m from '#lib/paraglide/messages.js'
 import { Button } from '#lib/components/ui/button/index.js'
@@ -37,16 +38,18 @@ $effect(() => {
 <svelte:head>
   {#if missing}<title>{m.console_chat_missing()} · Stravia</title>{/if}
 </svelte:head>
-{#if missing}
-  <Empty.Root>
-    <Empty.Header>
-      <Empty.Title><h1>{m.console_chat_missing()}</h1></Empty.Title>
-      <Empty.Description>{m.console_chat_missing_description()}</Empty.Description>
-    </Empty.Header>
-    <Empty.Content>
-      <Button href={resolve('/projects?task=chat')}>{m.console_chat_start_new()}</Button>
-    </Empty.Content>
-  </Empty.Root>
-{:else if error}<p role="alert">{error}</p>
-  <Button onclick={() => void locate(id!)}>{m.console_chat_retry()}</Button>
-{:else}<p role="status">{m.console_chat_loading()}</p>{/if}
+<RoutePage variant="reading">
+  {#if missing}
+    <Empty.Root>
+      <Empty.Header>
+        <Empty.Title><h1>{m.console_chat_missing()}</h1></Empty.Title>
+        <Empty.Description>{m.console_chat_missing_description()}</Empty.Description>
+      </Empty.Header>
+      <Empty.Content>
+        <Button href={resolve('/projects?task=chat')}>{m.console_chat_start_new()}</Button>
+      </Empty.Content>
+    </Empty.Root>
+  {:else if error}<p role="alert">{error}</p>
+    <Button onclick={() => void locate(id!)}>{m.console_chat_retry()}</Button>
+  {:else}<p role="status">{m.console_chat_loading()}</p>{/if}
+</RoutePage>

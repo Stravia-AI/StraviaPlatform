@@ -127,6 +127,35 @@ test('sidebar stays usable in expanded and compact modes', async ({ page }) => {
   await expect(page.getByRole('button', { name: 'Collapse navigation' })).toHaveAttribute('aria-expanded', 'true')
 })
 
+test('the compact rail centers the titlebar toggle, navigation and footer actions on the same axis', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1200, height: 540 })
+  await page.goto('/projects/default/chat')
+  await page.getByRole('button', { name: 'Collapse navigation' }).click()
+  const navigation = page.getByRole('navigation', { name: 'Primary navigation' })
+  const toggle = page.getByRole('button', { name: 'Expand navigation' })
+  for (const name of ['Global administration', 'Return to project']) {
+    const destination = navigation.getByRole('link', { name, exact: true })
+    await expect(destination).toBeVisible()
+    await expect
+      .poll(async () => {
+        const rail = (await navigation.boundingBox())!
+        const icons = navigation.locator('a > svg, button > svg').or(toggle.locator('svg'))
+        return icons.evaluateAll(
+          (elements, axis) =>
+            elements.every((icon) => {
+              const box = icon.getBoundingClientRect()
+              return Math.abs(box.left + box.width / 2 - axis) <= 0.5
+            }),
+          rail.x + rail.width / 2,
+        )
+      })
+      .toBe(true)
+    await destination.click()
+  }
+})
+
 test('sidebar preferences survive reloads and ignore shortcuts while editing', async ({ page }) => {
   await page.setViewportSize({ width: 1200, height: 800 })
   await page.goto('/admin/settings?view=data')
@@ -322,13 +351,14 @@ test('settings sections only scroll the main content', async ({ page }) => {
   await expect(page.getByRole('button', { name: 'Expand navigation' })).toBeVisible()
 })
 
-const globalDefaultPages = ['/media-generation', '/media-understanding', '/web-search']
 const standardPages = [
   '/allowances',
   '/api-keys',
   '/projects/default/connect',
   '/logs',
-  ...globalDefaultPages,
+  '/media-generation',
+  '/media-understanding',
+  '/web-search',
   '/models',
   '/providers',
   '/settings',
@@ -337,9 +367,7 @@ const standardPages = [
 ]
 
 for (const path of standardPages) {
-  const globalDefault = globalDefaultPages.includes(path)
-  const description = globalDefault ? 'with only the Project inheritance note' : 'without eyebrow or description'
-  test(`page header on ${path} is one title row ${description}`, async ({ page }) => {
+  test(`page header on ${path} is one title row without eyebrow or description`, async ({ page }) => {
     await page.setViewportSize({ width: 1440, height: 900 })
     await page.route('**/api/v1/media-understanding', (route) =>
       route.fulfill({
@@ -361,22 +389,14 @@ for (const path of standardPages) {
     const title = page.getByRole('heading', { level: 1 })
     await expect(title).toHaveCount(1)
     const header = page.locator('header').filter({ has: title })
-    const notes = header.locator('p')
-    if (globalDefault) {
-      await expect(notes).toHaveText([
-        'Global default template — each Project inherits these settings by default and can override them independently.',
-      ])
-    } else {
-      await expect(notes).toHaveCount(0)
-    }
-    const row = globalDefault ? title.locator('..') : header
-    const box = (await row.boundingBox())!
+    await expect(header.locator('p')).toHaveCount(0)
+    const box = (await header.boundingBox())!
     expect(box.height).toBeLessThan(48)
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
   })
 }
 
-test('Credential Protection keeps the enable switch and Project inheritance note in its header', async ({ page }) => {
+test('Credential Protection keeps the enable switch beside the heading', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 })
   await page.route('**/api/v1/reversible-redaction/rules', (route) =>
     route.fulfill({ json: { data: { rules: [], prefilter: '', filter: '' } } }),
@@ -388,11 +408,7 @@ test('Credential Protection keeps the enable switch and Project inheritance note
   const title = page.getByRole('heading', { level: 1, name: 'Credential Protection' })
   await expect(title).toBeVisible()
   const header = page.locator('header').filter({ has: title })
-  const note = header.locator('p')
-  await expect(note).toHaveCount(1)
-  await expect(note).toHaveText(
-    'Global default template and global custom rules library — each Project inherits these settings by default and can override rules or add project-internal custom rules.',
-  )
+  await expect(header.locator('p')).toHaveCount(0)
   // 总开关与标题同行，不再另占一个设置行。
   const toggle = header.getByRole('switch', { name: 'Enable credential protection' })
   await expect(toggle).toBeVisible()
@@ -439,7 +455,53 @@ test('page header status sits on the title row and stays after the title on narr
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
 })
 
-test('content container caps at 120rem, centers, and keeps one left edge across workbench pages', async ({ page }) => {
+test('shell insets stay symmetric when the mobile top bar replaces the desktop rail', async ({ page }) => {
+  await page.goto('/projects/default/connect')
+  const main = page.getByRole('main')
+  await expect(main.getByRole('heading', { level: 1 })).toBeVisible()
+  for (const width of [320, 767, 768, 1440]) {
+    await page.setViewportSize({ width, height: 720 })
+    await expect
+      .poll(() =>
+        main.evaluate((node) => {
+          const outer = node.getBoundingClientRect()
+          const inner = node.firstElementChild!.getBoundingClientRect()
+          const top = inner.top - outer.top + node.scrollTop
+          return {
+            top: outer.top,
+            frame: [innerWidth - outer.right, innerHeight - outer.bottom],
+            insets: [
+              inner.left - outer.left,
+              outer.right - inner.right,
+              top,
+              Math.round(node.scrollHeight - top - inner.height),
+            ],
+          }
+        }),
+      )
+      .toEqual({ top: width < 768 ? 56 : 40, frame: width < 768 ? [0, 0] : [8, 8], insets: [16, 16, 16, 16] })
+  }
+})
+
+test('a long settings column keeps its bottom inset after scrolling to the end', async ({ page }) => {
+  await page.setViewportSize({ width: 1250, height: 540 })
+  await page.goto('/admin/settings')
+  await expect(page.locator('#currency')).toBeVisible()
+  const main = page.getByRole('main')
+  await expect
+    .poll(() =>
+      main.evaluate((node) => {
+        node.scrollTop = node.scrollHeight
+        const content = node.querySelector('.settings-column')!
+        return node.scrollTop > 0
+          ? Math.round(node.getBoundingClientRect().bottom - content.getBoundingClientRect().bottom)
+          : null
+      }),
+    )
+    .toBe(16)
+})
+
+test('content container centers full workspaces, resource lists and forms within the shell', async ({ page }) => {
   const container = page.getByRole('main').locator('> div')
   const containerBox = async () => {
     const box = await container.boundingBox()
@@ -449,7 +511,7 @@ test('content container caps at 120rem, centers, and keeps one left edge across 
   await page.setViewportSize({ width: 1440, height: 900 })
   await page.goto('/admin/providers')
   await expect(container.getByRole('heading', { level: 1 })).toBeVisible()
-  await expect.poll(containerBox).toEqual({ x: 282, width: 1124 })
+  await expect.poll(containerBox).toEqual({ x: 256 + 16, width: 1440 - 256 - 8 - 2 * 16 })
 
   await page.setViewportSize({ width: 2560, height: 1440 })
   // 展开侧栏时主区 2296px，内容达到 120rem 上限，两侧各留 188px。
@@ -459,7 +521,8 @@ test('content container caps at 120rem, centers, and keeps one left edge across 
   await expect.poll(containerBox).toEqual({ x: 48 + 292, width: 1920 })
 
   await page.getByRole('button', { name: 'Expand navigation' }).click()
-  const titleLeft: Record<string, number> = {}
+  const workspace = { x: 256 + 188, width: 1920 }
+  await expect.poll(containerBox).toEqual(workspace)
   const titleOf = async (path: string) => {
     await page.goto(path)
     // 刷新后先出现启动页（自带 main 与 h1），页头必须限定在应用壳层容器内，否则会量到随后被卸载的启动标题。
@@ -469,14 +532,12 @@ test('content container caps at 120rem, centers, and keeps one left edge across 
     await expect.poll(async () => (await title.boundingBox()) !== null).toBe(true)
     return Math.round((await title.boundingBox())!.x)
   }
-  for (const path of ['/providers', '/providers/missing-provider', '/models']) {
-    titleLeft[path] = await titleOf(path)
-  }
-  expect(new Set(Object.values(titleLeft)).size, JSON.stringify(titleLeft)).toBe(1)
+  expect(await titleOf('/providers/missing-provider')).toBe(workspace.x)
+  expect(await titleOf('/providers')).toBeGreaterThan(workspace.x)
 
   // 表单页的页头随设置列在容器内居中：左缘 = 容器左缘 + (容器宽 - 设置列宽) / 2。
   const rem = await page.evaluate(() => parseFloat(getComputedStyle(document.documentElement).fontSize))
   const formTitleLeft = await titleOf('/models/new')
-  expect(Math.abs(formTitleLeft - (titleLeft['/providers'] + (1920 - 48 * rem) / 2))).toBeLessThanOrEqual(1)
-  await expect.poll(containerBox).toMatchObject({ x: titleLeft['/providers'], width: 1920 })
+  expect(Math.abs(formTitleLeft - (workspace.x + (1920 - 48 * rem) / 2))).toBeLessThanOrEqual(1)
+  await expect.poll(containerBox).toMatchObject({ x: workspace.x, width: 1920 })
 })

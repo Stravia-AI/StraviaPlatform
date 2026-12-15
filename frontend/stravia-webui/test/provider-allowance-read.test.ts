@@ -825,6 +825,49 @@ describe('provider allowance reads', () => {
     }
   })
 
+  test('a late retry cannot overwrite manual refresh or invalidate credentials', async () => {
+    let reads = 0
+    const delayed = Promise.withResolvers<ProviderAllowanceSnapshot>()
+    const h = harness(['a'], { get: () => (++reads === 1 ? Promise.resolve(allowance('a')) : delayed.promise) })
+    try {
+      await h.ready()
+      const retry = h.controller.retryProvider('a')
+      await h.waitFor(() => h.entry('a').refreshing)
+      expect((await h.controller.refreshProvider('a')).status).toBe('refreshed')
+      delayed.resolve(invalidAllowance('a'))
+      await retry
+      expect(h.entry('a').snapshot?.plan_label).toBe('refreshed')
+      expect(h.entry('a').credentialInvalid).toBe(false)
+    } finally {
+      delayed.resolve(allowance('a'))
+      await h.cleanup()
+    }
+  })
+
+  test('a failed manual check survives unchanged cache but yields to a newer successful sample', async () => {
+    let snapshot = { ...allowance('a', 'initial'), fetched_at: '2026-09-02T11:30:00Z' }
+    const failure = new Error('offline')
+    const h = harness(['a'], {
+      list: () => Promise.resolve([{ ...target('a', false), snapshot }]),
+      refresh: () => Promise.reject(failure),
+      get: () => Promise.resolve(snapshot),
+    })
+    try {
+      h.controller.start()
+      await h.waitFor((state) => state.entries[0]?.canRefresh === true)
+      await h.controller.refreshProvider('a')
+      await h.controller.retryTargets()
+      expect(h.entry('a').checkError).toBe(failure)
+      await h.controller.setGuard('a', 'quota', false)
+      expect(h.entry('a').checkError).toBe(failure)
+      snapshot = { ...snapshot, fetched_at: '2026-09-02T12:00:00Z' }
+      await h.controller.retryTargets()
+      expect(h.entry('a').checkError).toBeUndefined()
+    } finally {
+      await h.cleanup()
+    }
+  })
+
   test('manual refresh survives stale list metadata refetch and yields to strictly newer background sample', async () => {
     const initial: ProviderAllowanceSnapshot = {
       ...allowance('a', 'initial'),

@@ -17,6 +17,7 @@ import type { ApiKey, Project, UpdateApiKey } from '#lib/types.js'
 import DraftDiscardDialog from '#lib/components/draft-discard-dialog.svelte'
 import ExtensionSlot from '#lib/components/extension-slot.svelte'
 import PageHeader from '#lib/components/page-header.svelte'
+import RoutePage from '#lib/components/route-page.svelte'
 import SettingRow from '#lib/components/setting-row.svelte'
 import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js'
 import * as Field from '#lib/components/ui/field/index.js'
@@ -293,7 +294,7 @@ async function saveKey(moveConfirmed = false): Promise<void> {
             autocomplete="off"
             required>
             {#snippet actions()}
-              <InputGroup.Button type="button" onclick={copyFormKey}>
+              <InputGroup.Button type="button" onclick={copyFormKey} disabled={!form.key}>
                 <CopyIcon data-icon="inline-start" />{m.common_copy()}
               </InputGroup.Button>
             {/snippet}
@@ -458,10 +459,10 @@ async function saveKey(moveConfirmed = false): Promise<void> {
 {/snippet}
 
 {#if presentation === 'page'}
-  <div class="route-page route-page-column min-h-[calc(100svh-5rem)]">
+  <RoutePage variant="settings">
     <PageHeader title={apiKey?.name.trim() || apiKey?.id || m.api_key_editor_edit_api_key()} />
     {@render editorForm(true)}
-  </div>
+  </RoutePage>
 {:else}
   <Sheet.Root bind:open={() => open, guard.openChange(setOpen)}>
     <Sheet.Content

@@ -11,6 +11,7 @@ import { effectiveModelDisplayName, logicalModelOption, sortLogicalModels } from
 import type { ExternalSearchRoute, WebAccessSettings, WebSearchBackend, WebSearchConfig } from '#lib/types.js'
 import ExtensionSlot from '#lib/components/extension-slot.svelte'
 import PageHeader from '#lib/components/page-header.svelte'
+import RoutePage from '#lib/components/route-page.svelte'
 import ProxySelect from '#lib/components/proxy-select.svelte'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import SearchCombobox from '#lib/components/search-combobox.svelte'
@@ -247,8 +248,8 @@ async function selectFetchProxyMode(nextMode: string): Promise<void> {
 
 <svelte:head><title>{m.web_search_title()} · Stravia</title></svelte:head>
 
-<div class="route-page route-page-column">
-  <PageHeader title={m.web_search_title()} description={m.global_default_template_banner()} />
+<RoutePage variant="settings">
+  <PageHeader title={m.web_search_title()} />
 
   <section id="web-search" class="route-section" aria-labelledby="web-search-section-title">
     <h2 id="web-search-section-title" class="sr-only">{m.web_search_title()}</h2>
@@ -410,7 +411,7 @@ async function selectFetchProxyMode(nextMode: string): Promise<void> {
       {capabilities}
       props={{ settings: webAccessSettings, saving: fetchProxySaving }} />
   </section>
-</div>
+</RoutePage>
 
 <SettingsSheet
   bind:open={clearOpen}

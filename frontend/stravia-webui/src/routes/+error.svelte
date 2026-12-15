@@ -1,4 +1,5 @@
 <script lang="ts">
+import RoutePage from '#lib/components/route-page.svelte'
 import * as m from '#lib/paraglide/messages.js'
 import { page } from '$app/state'
 
@@ -20,7 +21,7 @@ function retry(): void {
 
 <svelte:head><title>{m.error_page_unavailable()} · Stravia</title></svelte:head>
 
-<main class="grid place-items-center p-4 sm:p-8">
+<RoutePage variant="standalone">
   <section class="flex w-full max-w-2xl min-w-0 flex-col gap-4" aria-labelledby="error-title">
     <div class="flex items-baseline gap-3">
       <span
@@ -42,4 +43,4 @@ function retry(): void {
       <Button variant="outline" href="/">{m.common_go_overview()}</Button>
     </div>
   </section>
-</main>
+</RoutePage>

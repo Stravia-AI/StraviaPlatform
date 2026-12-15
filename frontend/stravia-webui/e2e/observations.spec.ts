@@ -170,7 +170,7 @@ function failedRequest(
   id: string,
   kind: ClientErrorSummary['kind'],
   occurredAt: number,
-  overrides: Partial<ClientErrorSummary> = {},
+  overrides: Partial<Omit<ClientErrorSummary, 'error'>> & { error?: Partial<ClientErrorSummary['error']> } = {},
 ): ClientErrorSummary {
   return {
     id,
@@ -185,13 +185,13 @@ function failedRequest(
     model: null,
     model_display_name: null,
     services: [],
-    error: { source: null, code: null, message: null, status_code: null },
     interaction_id: null,
     root_id: null,
     run_id: null,
     debug_status: 'none',
     observation_gap: false,
     ...overrides,
+    error: { source: null, code: null, upstream_code: null, message: null, status_code: null, ...overrides.error },
   }
 }
 
@@ -349,8 +349,9 @@ async function installObservationFixture(
   captureDebug = false,
   emptyRunningOutput = false,
   transformDetail?: (detail: InteractionDetail) => void,
+  clockStart = startedAt,
 ): Promise<ObservationFixture> {
-  await page.clock.setFixedTime(startedAt + 300_000)
+  await page.clock.setFixedTime(clockStart + 300_000)
   let releaseRemainingRoots!: () => void
   const remainingRootsReady = new Promise<void>((resolve) => {
     releaseRemainingRoots = resolve
@@ -387,6 +388,15 @@ async function installObservationFixture(
     { id: 'root-b', last_active_at: delta.last_active_at, interactions: [delta] },
     { id: 'root-c', last_active_at: ember.last_active_at, interactions: [ember] },
   ]
+  if (clockStart !== startedAt) {
+    for (const root of roots) {
+      root.last_active_at += clockStart - startedAt
+      for (const item of root.interactions) {
+        item.started_at += clockStart - startedAt
+        item.last_active_at += clockStart - startedAt
+      }
+    }
+  }
   const recordedRuns = new Map(roots.flatMap((root) => root.interactions).map((item) => [item.id, runFor(item)]))
   const forestRequests: URL[] = []
   const summaryRequests: URL[] = []
@@ -818,10 +828,11 @@ async function installObservationFixture(
 
 async function installPersistentObservationStream(page: Page): Promise<void> {
   await page.addInitScript(() => {
-    const original = window.fetch.bind(window)
+    const browser: Window = window
+    const original = browser.fetch.bind(browser)
     const liveScopes: string[] = []
     Object.assign(window, { observationLiveScopes: liveScopes })
-    window.fetch = async (input, init) => {
+    browser.fetch = async (input, init) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
       const globalScope = url.includes('/observations/events?')
       const liveScope = /\/observations\/interactions\/[^/]+\/live(?:\?|$)/.test(url)
@@ -914,6 +925,89 @@ async function viewportTransform(page: Page): Promise<{ x: number; y: number; zo
 test.describe('Interaction Observation canvas', () => {
   test.beforeEach(async ({ page }) => {
     await prepareApp(page)
+  })
+
+  for (const mobile of [false, true]) {
+    test.describe(mobile ? 'Touch' : 'Desktop', () => {
+      test.use({
+        viewport: mobile ? { width: 390, height: 844 } : { width: 1440, height: 900 },
+        hasTouch: mobile,
+        isMobile: mobile,
+        deviceScaleFactor: 1,
+        locale: 'zh-CN',
+        timezoneId: 'Asia/Shanghai',
+        colorScheme: 'dark',
+        reducedMotion: 'reduce',
+      })
+      test('Cinder keeps the time range and canvas position on return', async ({ page }) => {
+        await page.addInitScript((collapsed) => {
+          localStorage.setItem('stravia-locale', 'zh-CN')
+          localStorage.setItem('stravia-sidebar-state', collapsed ? 'collapsed' : 'expanded')
+          localStorage.setItem('stravia-experimental-features', 'true')
+        }, mobile)
+        await installPersistentObservationStream(page)
+        await page.route('**/api/v1/workers', (route) => route.fulfill({ json: { data: [] } }))
+        await installObservationFixture(page, false, false, false, undefined, Date.parse('2026-12-14T23:58:00+08:00'))
+        await page.goto('/logs')
+        const cinder = node(page, 'Cinder', '运行中')
+        await expect(cinder).toContainText('Cinder client-visible answer')
+        const range = page.getByRole('button', { name: '选择日期和时间范围' })
+        await expect(range).toContainText('2026/12/14 23:53:00 — 实时')
+        await page.evaluate(() => document.fonts.ready)
+        const before = await cinder.boundingBox()
+        const dir = process.env.LOGS_SCREENSHOTS
+        if (dir) await page.screenshot({ path: dir + (mobile ? '/mobile-logs.png' : '/desktop-logs.png') })
+        const title = cinder.getByRole('heading', { name: 'Cinder' })
+        if (mobile) await title.tap()
+        else await title.click()
+        const panel = page.getByRole(mobile ? 'dialog' : 'complementary', { name: '观测详情' })
+        await expect(panel.getByRole('heading', { name: 'Cinder' })).toBeVisible()
+        await expect(panel.getByText('Cinder client-visible answer')).toBeInViewport()
+        if (!mobile) {
+          await expect(node(page, 'Context One', '已完成')).toBeInViewport()
+          const selected = await cinder.boundingBox()
+          expect(selected!.x + selected!.width).toBeLessThanOrEqual((await panel.boundingBox())!.x)
+          if (dir) await page.screenshot({ path: dir + '/state-logs-inspector.png' })
+        }
+        await panel.getByRole('button', { name: '关闭', exact: true }).click()
+        await expect(panel).toBeHidden()
+        await expect(cinder).toBeFocused()
+        await expect(range).toContainText('2026/12/14 23:53:00 — 实时')
+        // XYFlow can paint the restored viewport after focus has already returned.
+        await expect.poll(() => cinder.boundingBox()).toEqual(before)
+        expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(mobile ? 390 : 1440)
+      })
+    })
+  }
+
+  test('locating a chain opens its inspector and leaves adjacent nodes available', async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 900 })
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    await installObservationFixture(page)
+    await page.goto('/logs')
+    const jump = page.getByRole('combobox', { name: 'Locate interaction' })
+    await jump.click()
+    await page.getByRole('option', { name: /Cinder.*Running/ }).click()
+    const inspector = page.getByRole('complementary', { name: 'Observation details' })
+    await expect(inspector.getByRole('log', { name: 'Conversation' })).toContainText('Cinder client-visible answer')
+    const selected = await page.getByRole('button', { name: /^Cinder,/ }).boundingBox()
+    const panel = await inspector.boundingBox()
+    expect(selected!.x + selected!.width).toBeLessThanOrEqual(panel!.x)
+    const sibling = node(page, 'Context One', 'completed')
+    await expect(sibling).toBeInViewport()
+    const box = (await sibling.boundingBox())!
+    await sibling.click({ position: { x: box.width - 16, y: box.height / 2 } })
+    await expect(sibling.getByRole('heading', { name: 'Context One' })).toBeInViewport()
+    await expect(inspector.getByRole('log', { name: 'Conversation' })).toContainText(
+      'Context One client-visible answer',
+    )
+    await inspector.getByRole('button', { name: 'Close', exact: true }).click()
+    await expect(sibling).toBeFocused()
+    await page.getByRole('button', { name: 'Older', exact: true }).click()
+    await expect(page.getByText('Fixed range', { exact: true })).toBeVisible()
+    await page.getByRole('tab', { name: 'Client Errors', exact: true }).click()
+    await expect(jump).toBeHidden()
+    await expect(page.getByText('Fixed range', { exact: true })).toBeVisible()
   })
 
   test('returning to a running interaction restores readable cards after fitting a wide forest', async ({ page }) => {
@@ -1939,6 +2033,57 @@ test.describe('Interaction Observation canvas', () => {
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320)
     await dialog.getByRole('button', { name: 'Close', exact: true }).click()
     await expect(dialog).toHaveCount(0)
+  })
+
+  test('keeps a scrolled failure and its time range on a narrow return', async ({ page }) => {
+    await page.setViewportSize({ width: 320, height: 700 })
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    const fixture = await installObservationFixture(page)
+    for (let n = 1; n <= 12; n++) {
+      fixture.addFailure(
+        failedRequest('scroll-' + n, 'run', startedAt + n * 1000, {
+          error: { source: 'upstream', code: 'upstream_error', message: 'Failure ' + n, status_code: 502 },
+        }),
+      )
+    }
+    await page.goto('/logs?tab=client-errors')
+    const range = page.getByRole('button', { name: 'Choose date and time range' })
+    const before = await range.innerText()
+    const target = page.getByRole('button', { name: logTime(startedAt + 3000), exact: true })
+    await target.scrollIntoViewIfNeeded()
+    const position = await target.boundingBox()
+    await page.getByText('Failure 3', { exact: true }).filter({ visible: true }).click()
+    const panel = page.getByRole('dialog', { name: 'Observation details' })
+    await expect(panel).toContainText('Failure 3')
+    await panel.getByRole('button', { name: 'Close', exact: true }).click()
+    await expect(target).toBeFocused()
+    expect(await target.boundingBox()).toEqual(position)
+    expect(await range.innerText()).toBe(before)
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320)
+  })
+
+  test('compares neighboring failures beside the inspector and returns to the last row', async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 900 })
+    const fixture = await installObservationFixture(page)
+    for (const offset of [1000, 2000]) {
+      fixture.addFailure(
+        failedRequest('compare-' + offset, 'run', startedAt + offset, {
+          error: { source: 'upstream', code: 'upstream_error', message: 'Service failure ' + offset, status_code: 502 },
+        }),
+      )
+    }
+    await page.goto('/logs?tab=client-errors')
+    const time = (offset: number) => page.getByRole('button', { name: logTime(startedAt + offset), exact: true })
+    await time(2000).click()
+    const panel = page.getByRole('complementary', { name: 'Observation details' })
+    await expect(panel).toContainText('Service failure 2000')
+    const list = page.getByRole('list', { name: 'Client Errors', exact: true })
+    await expect(list.getByText('Service failure 1000', { exact: true })).toBeInViewport()
+    await time(1000).press('Enter')
+    await expect(panel).toContainText('Service failure 1000')
+    await expect(panel).not.toContainText('Service failure 2000')
+    await page.keyboard.press('Escape')
+    await expect(time(1000)).toBeFocused()
   })
 
   test('opens an unassociated failure detail with the complete error and no fabricated jump', async ({ page }) => {
@@ -5166,8 +5311,8 @@ test.describe('Interaction Observation canvas', () => {
         expect(box.x + box.width).toBeLessThanOrEqual(391)
         expect(box.y).toBeGreaterThanOrEqual(0)
         expect(box.y + box.height).toBeLessThanOrEqual(741)
-        // 标题会被向上展开的 Tooltip 盖住一部分，改点视口左上角的空白处关闭。
-        await page.touchscreen.tap(4, 4)
+        // Tap the gutter beside the tooltip: the title may be covered and the top-left corner opens navigation.
+        await page.touchscreen.tap(box.x / 2, box.y + box.height / 2)
         await expect(tooltip).toBeHidden()
       }
       await card.getByRole('button', { name: 'User input', exact: true }).tap()
@@ -5420,9 +5565,7 @@ test.describe('Interaction Observation canvas', () => {
     await expect.poll(() => scroller.evaluate((node) => (node as HTMLElement).scrollTop)).toBeGreaterThan(0)
   })
 
-  test('renders platform errors in standard DataTable, opens detail sheet, and adapts to mobile list', async ({
-    page,
-  }) => {
+  test('inspects platform errors alongside the results and adapts to a mobile list', async ({ page }) => {
     await installObservationFixture(page)
     const pinnedAt = startedAt + 5_000
     const summary = {
@@ -5474,8 +5617,10 @@ test.describe('Interaction Observation canvas', () => {
     await expect(table).toContainText('upstream MCP search failed')
 
     await table.getByRole('button', { name: logTime(pinnedAt), exact: true }).click()
-    await expect(page.getByText('op-mcp-001', { exact: true })).toBeVisible()
-    await expect(page.getByText('mcp_tool_returned_error').first()).toBeVisible()
+    const details = page.getByRole('complementary', { name: 'Observation details' })
+    await expect(details.getByText('op-mcp-001', { exact: true })).toBeVisible()
+    await expect(page.getByRole('list', { name: 'Platform errors', exact: true })).toContainText('web_search')
+    await expect(details.getByText('mcp_tool_returned_error').first()).toBeVisible()
 
     // 窄屏切换到移动端列表
     await page.keyboard.press('Escape')
@@ -5506,7 +5651,7 @@ test.describe('Interaction Observation canvas', () => {
     }
     let items = [initialSummary]
     const requests: URL[] = []
-    let releaseNext: (() => void) | null = null
+    let releaseNext: (() => void) | undefined
     let holdNext = false
 
     await page.route('**/api/v1/observations/platform-errors**', async (route) => {

@@ -8,6 +8,7 @@ import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { effectiveModelDisplayName } from '#lib/logical-model.js'
 import ModelEditor from '#lib/components/model-editor.svelte'
 import PageHeader from '#lib/components/page-header.svelte'
+import RoutePage from '#lib/components/route-page.svelte'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import { Button } from '#lib/components/ui/button/index.js'
 import { Spinner } from '#lib/components/ui/spinner/index.js'
@@ -25,9 +26,11 @@ const model = $derived(routeQuery.data)
 <svelte:head><title>{model ? effectiveModelDisplayName(model) : m.common_model()} · Stravia</title></svelte:head>
 
 {#if providersQuery.isPending || routeQuery.isPending}
-  <div class="grid min-h-72 place-items-center"><Spinner /></div>
+  <RoutePage variant="settings">
+    <div class="grid min-h-72 place-items-center"><Spinner /></div>
+  </RoutePage>
 {:else if providersQuery.isError || routeQuery.isError}
-  <div class="route-page">
+  <RoutePage variant="settings">
     <PageHeader title={m.common_model()} />
     <RequestFailure
       title={m.models_models_not_loaded()}
@@ -35,12 +38,12 @@ const model = $derived(routeQuery.data)
       retry={() => Promise.all([providersQuery.refetch(), routeQuery.refetch()])}
       retrying={providersQuery.isFetching || routeQuery.isFetching} />
     <Button href="/admin/models" variant="outline">{m.models_back_models()}</Button>
-  </div>
+  </RoutePage>
 {:else if !model}
-  <div class="route-page">
+  <RoutePage variant="settings">
     <PageHeader title={m.models_model_not_found()} />
     <Button href="/admin/models" variant="outline">{m.models_back_models()}</Button>
-  </div>
+  </RoutePage>
 {:else}
   {#key model.id}
     <ModelEditor {model} providers={providersQuery.data ?? []} />

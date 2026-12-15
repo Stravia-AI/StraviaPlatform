@@ -485,7 +485,7 @@ for (const width of [1440, 320]) {
   })
 }
 
-test('configured Providers table shows inventory, linked models and cost, and persists column customization', async ({
+test('configured Providers table shows available inventory, upstream activity and cost, and persists column customization', async ({
   page,
 }) => {
   const timestamp = '2026-01-01T00:00:00Z'
@@ -501,8 +501,8 @@ test('configured Providers table shows inventory, linked models and cost, and pe
       configured_credential_fields: ['api_key'],
       is_enabled: true,
       model_inventory: {
-        total: 10,
-        available: 7,
+        total: 3,
+        available: 1,
         route_purposes: ['inference'],
         in_progress: false,
         last_check: { checked_at: timestamp, outcome: 'success' },
@@ -580,7 +580,7 @@ test('configured Providers table shows inventory, linked models and cost, and pe
             deleted: false,
             provider: 'Alpha Service',
             upstream_request_count: 3,
-            upstream_error_count: 0,
+            upstream_error_count: 2,
             avg_duration_ms: 100,
             avg_output_tps: 10,
             currency: usd,
@@ -602,30 +602,37 @@ test('configured Providers table shows inventory, linked models and cost, and pe
 
   const table = page.getByRole('table', { name: 'Connected AI providers' })
   await expect(table.getByRole('row')).toHaveCount(3)
-  for (const name of ['Provider', 'Protocol', 'Status', 'Upstream models', 'Linked models', 'Cost · 30 days']) {
+  for (const name of ['Provider', 'Status', 'Available models', 'Cost · 30 days']) {
     await expect(table.getByRole('columnheader', { name: new RegExp(name) })).toHaveCount(1)
   }
   // Base URL 与认证方式不再占列，但 Base URL 仍可搜索，详情页保留完整信息。
-  await expect(table.getByRole('columnheader', { name: /Base URL|Authentication/ })).toHaveCount(0)
+  await expect(table.getByRole('columnheader', { name: /Base URL|Authentication|Protocol|Linked models/ })).toHaveCount(
+    0,
+  )
   await expect(table).not.toContainText('https://zeta.example/v1')
 
   const zeta = table.getByRole('row', { name: /Zeta Service/ })
-  await expect(zeta).toContainText('7 / 10')
-  await expect(zeta.getByRole('link', { name: '2', exact: true })).toHaveAttribute(
+  await expect(table).not.toContainText('openai-compatible')
+  await expect(zeta).toContainText('24h · Upstream requests: 4')
+  await expect(zeta).not.toContainText('errors')
+  await expect(zeta.getByRole('link', { name: '1', exact: true })).toHaveAttribute(
     'href',
-    '/admin/providers/zeta-provider?view=routes',
+    '/admin/providers/zeta-provider?view=models',
   )
   await expect(zeta).toContainText('$12.50')
   const alpha = table.getByRole('row', { name: /Alpha Service/ })
-  await expect(alpha).toContainText('0 / 3')
+  await expect(alpha.getByRole('link', { name: '0', exact: true })).toHaveAttribute(
+    'href',
+    '/admin/providers/alpha-provider?view=models',
+  )
   await expect(alpha).toContainText('Sync failed')
-  await expect(alpha).toContainText('Not linked')
+  await expect(alpha).toContainText('Upstream errors: 2')
   await expect(alpha).toContainText('$20.00 / mo')
   await expect(alpha).toContainText('2.50× value')
 
   // 窄屏列表有自己的搜索框（桌面宽度下隐藏），按可访问树取可见的那一个。
   const search = page.getByRole('textbox', { name: 'Search providers…' })
-  await search.fill('Alpha')
+  await search.fill('open-responses')
   await expect(table.getByRole('row')).toHaveCount(2)
   await expect(table).toContainText('Alpha Service')
   await expect(table).not.toContainText('Zeta Service')
@@ -633,19 +640,28 @@ test('configured Providers table shows inventory, linked models and cost, and pe
   await expect(table.getByRole('row')).toHaveCount(2)
   await expect(table).toContainText('Zeta Service')
   await search.fill('__missing__')
-  await expect(table).toContainText('No providers match your search.')
+  await expect(page.getByRole('button', { name: 'Clear search and filters' })).toBeVisible()
   await search.fill('')
 
   await page.getByRole('button', { name: 'Columns' }).click()
-  await page.getByRole('menuitemcheckbox', { name: 'Linked models' }).click()
-  await expect(table.getByRole('columnheader', { name: /Linked models/ })).toHaveCount(0)
+  await page.getByRole('menuitemcheckbox', { name: 'Cost · 30 days' }).click()
+  await expect(table.getByRole('columnheader', { name: /Cost · 30 days/ })).toHaveCount(0)
 
   await page.reload()
-  await expect(table.getByRole('columnheader', { name: /Linked models/ })).toHaveCount(0)
-  await table.getByRole('button', { name: 'Sort Upstream models descending' }).click()
+  await expect(table.getByRole('columnheader', { name: /Cost · 30 days/ })).toHaveCount(0)
+  await table.getByRole('button', { name: 'Sort Available models descending' }).click()
   await expect(table.getByRole('row').nth(1)).toContainText('Zeta Service')
-  await table.getByRole('button', { name: 'Sort Upstream models ascending' }).click()
+  await table.getByRole('button', { name: 'Sort Available models ascending' }).click()
   await expect(table.getByRole('row').nth(1)).toContainText('Alpha Service')
+  await page.route('**/api/v1/providers/zeta-provider/models', (route) =>
+    route.fulfill({ json: { data: { models: [] } } }),
+  )
+  await zeta.getByRole('link', { name: '1', exact: true }).click()
+  await expect(page.getByRole('link', { name: 'Upstream models', exact: true })).toHaveAttribute('aria-current', 'page')
+  await expect(page.getByRole('link', { name: /Linked models.*2/ })).toHaveAttribute(
+    'href',
+    '/admin/providers/zeta-provider?view=routes',
+  )
 })
 
 test('provider editor selects a service before validating its configuration', async ({ page }) => {
@@ -3600,6 +3616,60 @@ const listProviders = [
   },
 ]
 
+test('duplicate names retain independent activity, cost and actions after filtering and sorting', async ({ page }) => {
+  const data = [3, 2, 1].map((available, index) => ({
+    ...listProviders[0],
+    id: 'duplicate-' + index,
+    name: 'Same provider',
+    protocol: index === 1 ? 'anthropic-messages' : 'openai-compatible',
+    model_inventory: { total: 3, available, last_check: null, in_progress: false, route_purposes: ['inference'] },
+  }))
+  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data } }))
+  const spans: number[] = []
+  await page.route('**/api/v1/stats/providers**', (route) => {
+    const params = new URL(route.request().url()).searchParams
+    const days = (Number(params.get('end_at')) - Number(params.get('start_at'))) / 86400000
+    spans.push(days)
+    return route.fulfill({
+      json: {
+        data: [
+          {
+            provider_id: days === 1 ? 'duplicate-1' : 'duplicate-0',
+            provider: 'Same provider',
+            upstream_request_count: days === 1 ? 0 : 100,
+            upstream_error_count: 0,
+            allocated_cost: { amount: '0', known_count: 1, unknown_count: 0 },
+            currency: { kind: 'usd', symbol: '$' },
+          },
+        ],
+      },
+    })
+  })
+  await page.goto('/admin/providers')
+  await page.getByRole('button', { name: 'Multiple available models 2' }).click()
+  await page.getByRole('button', { name: 'Sort', exact: true }).click()
+  await page.getByRole('menuitem', { name: 'Sort Protocol ascending' }).click()
+  const table = page.getByRole('table', { name: 'Connected AI providers' })
+  await expect(table.getByRole('row')).toHaveCount(3)
+  const first = table.getByRole('row').nth(1)
+  const second = table.getByRole('row').nth(2)
+  await expect(first).toContainText('Upstream requests: 0')
+  await expect(first).not.toContainText('$0.00')
+  await expect(second).toContainText('Upstream requests: —')
+  await expect(second).toContainText('$0.00')
+  expect(spans.sort((a, b) => a - b)).toEqual([1, 30])
+  await page.getByRole('button', { name: 'Columns' }).click()
+  await page.getByRole('menuitemcheckbox', { name: 'Cost · 30 days' }).click()
+  await page.keyboard.press('Escape')
+  await expect(first.getByRole('link', { name: '2', exact: true })).toHaveAttribute(
+    'href',
+    '/admin/providers/duplicate-1?view=models',
+  )
+  await first.getByRole('link', { name: 'Same provider' }).click()
+  await expect(page).toHaveURL(/duplicate-1\?view=connection$/)
+  await expect(page.locator('header').getByText('anthropic-messages', { exact: true })).toBeVisible()
+})
+
 for (const width of [390, 320]) {
   test(`narrow Provider list is searchable by name and vendor at ${width}px`, async ({ page }) => {
     await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: listProviders } }))
@@ -3615,6 +3685,12 @@ for (const width of [390, 320]) {
     await expect(list.getByText('Zeta Service')).toBeVisible()
     await expect(list.getByText('Alpha Service')).toBeVisible()
 
+    await search.fill('openai-compatible')
+    await expect(list).not.toContainText('openai-compatible')
+    await list.getByRole('button', { name: 'More actions for Zeta Service' }).click()
+    await expect(page.getByRole('menu')).toBeVisible()
+    await expect(page).toHaveURL(/providers$/)
+    await page.keyboard.press('Escape')
     await search.fill('zeta')
     await expect(list.getByText('Zeta Service')).toBeVisible()
     await expect(list.getByText('Alpha Service')).toHaveCount(0)
@@ -3626,14 +3702,14 @@ for (const width of [390, 320]) {
     await expect(list.getByText('openai-codex', { exact: true })).toHaveCount(0)
 
     await search.fill('__missing__')
-    await expect(list.getByText('No providers match your search.')).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Clear search and filters' })).toBeVisible()
     await search.fill('')
     await expect(list.getByText('Zeta Service')).toBeVisible()
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
   })
 }
 
-test('Provider list at 2560px is 1920px wide, keeps filling the remaining height, and hides vendor names', async ({
+test('Provider list keeps actions near names on wide screens, fills remaining height and hides vendor names', async ({
   page,
 }) => {
   const many = Array.from({ length: 40 }, (_, index) => ({
@@ -3649,7 +3725,29 @@ test('Provider list at 2560px is 1920px wide, keeps filling the remaining height
   const viewport = page.locator('[data-slot="data-table-viewport"]')
   const container = page.getByRole('main').locator('> div')
   await expect.poll(async () => Math.round((await container.boundingBox())!.width)).toBe(1920)
-  expect(Math.round((await viewport.boundingBox())!.width)).toBeGreaterThan(1800)
+  const first = table.getByRole('row').nth(1)
+  const name = first.getByRole('link', { name: 'Provider 0', exact: true })
+  const menu = first.getByRole('button', { name: 'More actions for Provider 0' })
+  await expect(name).toBeVisible()
+  const start = (await name.boundingBox())!.x
+  const end = (await menu.boundingBox())!.x
+  expect(end - start).toBeLessThan(1056)
+  expect((await page.getByRole('heading', { level: 1 }).boundingBox())!.x).toBeCloseTo(
+    (await table.boundingBox())!.x,
+    0,
+  )
+  await name.focus()
+  // Inventory and cost links may precede the menu, but focus must not leave the resource.
+  for (let step = 0; step < 5; step++) {
+    await page.keyboard.press('Tab')
+    if (await menu.evaluate((element) => element.matches(':focus'))) break
+    await expect(first.getByRole('link').and(page.locator(':focus'))).toBeVisible()
+  }
+  await expect(menu).toBeFocused()
+  await page.keyboard.press('Enter')
+  await expect(page.getByRole('menu')).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(menu).toBeFocused()
   const bottom = await viewport.evaluate((element) => element.getBoundingClientRect().bottom)
   expect(bottom).toBeGreaterThan(1440 - 120)
   expect(await page.evaluate(() => document.documentElement.scrollHeight <= innerHeight + 1)).toBe(true)

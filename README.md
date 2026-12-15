@@ -255,7 +255,7 @@ Before invoking `cargo` directly or opening the workspace in an IDE, run `task p
 
 Third-party bundled assets retain their respective licenses:
 - Credential detection rules (Betterleaks): [MIT License](backend/crates/stravia-credential-protection/src/detection/LICENSE.betterleaks)
-- Bundled fonts: [Sora](frontend/stravia-webui/static/fonts/LICENSE-SORA.txt) · [Instrument Sans](frontend/stravia-webui/static/fonts/LICENSE-INSTRUMENT-SANS.txt) · [Spline Sans Mono](frontend/stravia-webui/static/fonts/LICENSE-SPLINE-SANS-MONO.txt) · [Swei Gothic CJK SC](frontend/stravia-webui/static/fonts/LICENSE-SWEI-GOTHIC.txt)
+- Bundled fonts: [IBM Plex Sans / Mono / Sans SC (SIL OFL 1.1)](frontend/stravia-webui/static/fonts/LICENSE-IBM-PLEX.txt)
 
 ## Star History
 

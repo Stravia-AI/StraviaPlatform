@@ -5,6 +5,7 @@ import { admin } from '#lib/admin-client.js'
 import { adminPath } from '#lib/admin-workspace.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import PageHeader from '#lib/components/page-header.svelte'
+import RoutePage from '#lib/components/route-page.svelte'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import SettingRow from '#lib/components/setting-row.svelte'
 import SettingsSection from '#lib/components/settings/settings-section.svelte'
@@ -77,8 +78,8 @@ const defaults = $derived({
 </script>
 
 <svelte:head><title>{m.feature_defaults_title()} · Stravia</title></svelte:head>
-<div class="route-page route-page-column">
-  <PageHeader title={m.feature_defaults_title()} description={m.feature_defaults_description()} />
+<RoutePage variant="settings">
+  <PageHeader title={m.feature_defaults_title()} />
   {#if projects.isError}
     <RequestFailure
       title={m.feature_defaults_failed()}
@@ -88,35 +89,33 @@ const defaults = $derived({
   {:else if projects.isFetching}
     <Skeleton class="h-4 w-36" />
   {/if}
-  <div class="flex flex-col gap-8">
-    {#each featureTemplates as template (template.href)}
-      {@const { query, rows } = defaults[template.href]}
-      <SettingsSection id={template.href.slice(1)} title={template.label()}>
-        {#snippet action()}
-          <Button variant="outline" size="sm" href={resolve(adminPath(template.href.slice(1)))}>
-            {m.common_edit()}
-          </Button>
-        {/snippet}
-        {#if query.isError}
-          <RequestFailure
-            message={localizeBackendErrorMessage(query.error)}
-            retry={() => query.refetch()}
-            retrying={query.isFetching} />
-        {:else if query.isPending}
-          <Skeleton class="h-14 w-full" />
-        {:else}
-          {#each rows as [title, enabled, count] (title)}
-            <SettingRow
-              {title}
-              layout="inline"
-              description={count === undefined ? undefined : m.feature_defaults_count({ count })}>
-              <StatusIndicator
-                tone={enabled ? 'healthy' : 'neutral'}
-                label={enabled ? m.common_enabled_status() : m.common_disabled_status()} />
-            </SettingRow>
-          {/each}
-        {/if}
-      </SettingsSection>
-    {/each}
-  </div>
-</div>
+  {#each featureTemplates as template (template.href)}
+    {@const { query, rows } = defaults[template.href]}
+    <SettingsSection id={template.href.slice(1)} title={template.label()}>
+      {#snippet action()}
+        <Button variant="outline" size="sm" href={resolve(adminPath(template.href.slice(1)))}>
+          {m.common_edit()}
+        </Button>
+      {/snippet}
+      {#if query.isError}
+        <RequestFailure
+          message={localizeBackendErrorMessage(query.error)}
+          retry={() => query.refetch()}
+          retrying={query.isFetching} />
+      {:else if query.isPending}
+        <Skeleton class="h-14 w-full" />
+      {:else}
+        {#each rows as [title, enabled, count] (title)}
+          <SettingRow
+            {title}
+            layout="inline"
+            description={count === undefined ? undefined : m.feature_defaults_count({ count })}>
+            <StatusIndicator
+              tone={enabled ? 'healthy' : 'neutral'}
+              label={enabled ? m.common_enabled_status() : m.common_disabled_status()} />
+          </SettingRow>
+        {/each}
+      {/if}
+    </SettingsSection>
+  {/each}
+</RoutePage>

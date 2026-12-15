@@ -28,7 +28,7 @@ function scopeOf(url: URL): Scope {
 /** 概览输入 Token 随筛选口径变化，用来确认页面真的换成了筛选后的结果。 */
 const OVERVIEW_INPUT: Record<Scope, number> = { all: 600, provider: 111, 'api-key': 222 }
 
-async function stubStats(page: Page) {
+async function stubStats(page: Page, imageCount = 0) {
   await page.clock.setFixedTime(END - 8 * 60_000)
   const requests: URL[] = []
   await page.route('**/api/v1/stats/**', async (route) => {
@@ -99,6 +99,7 @@ async function stubStats(page: Page) {
               model: period ? 'Hovered model' : 'Everyday model',
               deleted: false,
               request_count: period ? 3 : 90,
+              image_count: imageCount,
               total_input_tokens: 1,
               total_output_tokens: 1,
               cache_read_tokens: null,
@@ -177,6 +178,101 @@ async function openUsage(page: Page) {
 
 const lastRequest = (requests: URL[], endpoint: string, match: (url: URL) => boolean) =>
   requests.findLast((url) => url.pathname.endsWith(`/${endpoint}`) && match(url))
+
+test('a slow model report does not block the summary or keyboard navigation to details', async ({ page }) => {
+  await prepareApp(page)
+  await stubStats(page)
+  const models = Promise.withResolvers<void>()
+  await page.route('**/api/v1/stats/models**', async (route) => {
+    await models.promise
+    await route.fallback()
+  })
+  await page.setViewportSize({ width: 320, height: 780 })
+  await page.goto('/stats')
+  try {
+    await expect(page.getByText('600', { exact: true })).toBeVisible()
+    const jump = page.getByRole('combobox', { name: 'Jump to metric' })
+    await jump.selectOption({ label: 'API Key usage' })
+    const heading = page.getByRole('heading', { name: 'API Key usage' })
+    await expect(heading).toBeFocused()
+    await expect(heading).toBeInViewport()
+    await expect(region(page, 'Models')).not.toContainText('No model traffic')
+  } finally {
+    models.resolve()
+  }
+  await expect(region(page, 'Models')).toContainText('Everyday model')
+})
+
+test('the metric picker follows the visible model media breakdown across scope and layout changes', async ({
+  page,
+}) => {
+  await prepareApp(page)
+  await stubStats(page, 7)
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.goto('/stats')
+  const name = 'Model media usage'
+  const jump = page.getByRole('combobox', { name: 'Jump to metric' })
+  const option = jump.getByRole('option', { name })
+  await jump.selectOption({ label: name })
+  const heading = page.getByRole('heading', { name })
+  await expect(heading).toBeFocused()
+  await expect(heading).toBeInViewport()
+  await expect(region(page, name)).toContainText('7 images')
+
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await tableRow(page, 'Providers', 'Alpha').click()
+  await expect(region(page, 'Upstream success')).toBeVisible()
+  await expect(heading).toHaveCount(0)
+  await expect(option).toHaveCount(0)
+  await page.getByRole('button', { name: 'Clear selection' }).click()
+  await jump.selectOption({ label: name })
+  await expect(heading).toBeFocused()
+  await expect(heading).toBeInViewport()
+  await expect(tableRow(page, name, 'Everyday model')).toContainText('7')
+})
+
+test('a late provider result never replaces the selected key or mixes old totals with its charts', async ({ page }) => {
+  await openUsage(page)
+  const provider = Promise.withResolvers<void>()
+  const key = Promise.withResolvers<void>()
+  await page.route('**/api/v1/stats/overview**', async (route) => {
+    const scope = scopeOf(new URL(route.request().url()))
+    if (scope === 'provider') await provider.promise
+    if (scope === 'api-key') await key.promise
+    await route.fallback()
+  })
+  const late = page.waitForResponse((r) => r.url().includes('stats/overview') && r.url().includes('provider_ids'))
+  await tableRow(page, 'Providers', 'Alpha').click()
+  await expect(region(page, 'Upstream success')).toBeVisible()
+  await tableRow(page, 'API Key usage', 'Desktop client').click()
+  await expect(region(page, 'Request success')).toBeVisible()
+  await expect(page.getByText('600', { exact: true })).toHaveCount(0)
+  key.resolve()
+  await expect(metric(page, 'Input Tokens')).toContainText('222')
+  provider.resolve()
+  await late
+  await expect(metric(page, 'Input Tokens')).toContainText('222')
+  await expect(tableRow(page, 'API Key usage', 'Desktop client')).toHaveAttribute('aria-selected', 'true')
+})
+
+test('a bookmarked project scopes key details even without a project ranking row', async ({ page }) => {
+  await prepareApp(page)
+  const requests = await stubStats(page)
+  await page.route('**/api/v1/stats/api-keys**', async (route) => {
+    const project = new URL(route.request().url()).searchParams.get('project_id')
+    if (project !== 'team') return route.fallback()
+    await route.fulfill({ json: { data: [] } })
+  })
+  await page.goto('/stats?project_ids=team')
+  await expect(page.getByText('Selected Projects: 1')).toBeVisible()
+  await expect(region(page, 'API Key usage')).toContainText('Key breakdown incomplete for this period.')
+  await expect(page.getByText('Desktop client')).toHaveCount(0)
+  for (const endpoint of ['overview', 'series', 'models']) {
+    await expect.poll(() => lastRequest(requests, endpoint, () => true)?.searchParams.get('project_ids')).toBe('team')
+  }
+  await page.getByRole('button', { name: 'Clear selection' }).click()
+  await expect(tableRow(page, 'API Key usage', 'Desktop client')).toBeVisible()
+})
 
 test('selecting Providers filters the charts and clears API Key selection, and vice versa', async ({ page }) => {
   const requests = await openUsage(page)
@@ -581,7 +677,7 @@ test('horizontally scrolling a side-by-side stats table keeps the scrollbar thum
     })
   })
 
-  // 宽工作区（>= 112rem）下供应商表与 API 密钥表并排展示，触发供应商表横向溢出。
+  // 宽工作区（>= 96rem）下供应商表与 API 密钥表并排展示，触发供应商表横向溢出。
   await page.setViewportSize({ width: 2200, height: 1000 })
   await page.goto('/stats')
 

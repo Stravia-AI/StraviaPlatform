@@ -23,13 +23,13 @@ interface ProjectTask {
 const tasks: readonly ProjectTask[] = [
   { task: '', label: m.projects_overview, icon: GaugeIcon },
   { task: 'connect', label: m.app_shell_nav_connect_apps, icon: RadioTowerIcon },
-  { task: 'chat', label: m.console_chat_chat, icon: MessageSquareIcon },
   { task: 'models', label: m.project_models_title, icon: BoxesIcon },
   { task: 'api-keys', label: m.projects_tab_api_keys, icon: KeyRoundIcon },
   { task: 'features', label: m.projects_tab_features, icon: BlocksIcon },
   { task: 'logs', label: m.app_shell_nav_request_history, icon: ScrollTextIcon },
   { task: 'stats', label: m.app_shell_nav_usage, icon: ChartNoAxesCombinedIcon },
   { task: 'settings', label: m.projects_settings, icon: SettingsIcon },
+  { task: 'chat', label: m.console_chat_chat, icon: MessageSquareIcon },
 ]
 
 function taskPath(id: string, item: ProjectTask): string {
@@ -72,7 +72,7 @@ export function projectSwitchPath(
   return next.size ? path + '?' + next.toString() : path
 }
 
-/** Resolve the sidebar and breadcrumb together, including capability-gated views of the existing editor. */
+/** `items` 包含全部跳转目标；`groups` 只包含滚动区，固定在底部的对话仍参与面包屑和项目切换。 */
 export function projectNavigation(
   route: ProjectRoute,
   view: string | null,
@@ -91,7 +91,7 @@ export function projectNavigation(
   const extension = route.task === 'features' && view ? items.find((item) => item.featureView === view) : undefined
   const active = extension ?? items.find((item) => item.task === route.task) ?? items[0]
   const groups = [
-    { label: null, items: items.filter(({ task }) => !task || task === 'connect' || task === 'chat') },
+    { label: null, items: items.filter(({ task }) => !task || task === 'connect') },
     {
       label: m.app_shell_nav_setup,
       items: items.filter(({ task }) => ['models', 'api-keys', 'features', 'settings'].includes(task)),

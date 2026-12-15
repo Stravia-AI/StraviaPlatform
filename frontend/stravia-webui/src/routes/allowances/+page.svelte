@@ -2,13 +2,18 @@
 import * as m from '#lib/paraglide/messages.js'
 import { snapshot } from '$app/navigation'
 import { page } from '$app/state'
+import { createResourceSearch } from '#lib/resource-search.svelte.js'
+import ResourceToolbar from '#lib/components/resource-toolbar.svelte'
+import ProviderMark from '#lib/components/provider-mark.svelte'
+import { Checkbox } from '#lib/components/ui/checkbox/index.js'
 import RequestFailure from '#lib/components/request-failure.svelte'
-import { onMount } from 'svelte'
+import { onMount, tick } from 'svelte'
 import { useQueryClient } from '@tanstack/svelte-query'
 import ChevronDownIcon from '@lucide/svelte/icons/chevron-down'
 import ChevronRightIcon from '@lucide/svelte/icons/chevron-right'
 import CircleHelpIcon from '@lucide/svelte/icons/circle-help'
 import ShieldCheckIcon from '@lucide/svelte/icons/shield-check'
+import SlidersHorizontalIcon from '@lucide/svelte/icons/sliders-horizontal'
 import GaugeIcon from '@lucide/svelte/icons/gauge'
 import { Spinner } from '#lib/components/ui/spinner/index.js'
 import { Progress } from '#lib/components/ui/progress/index.js'
@@ -18,7 +23,6 @@ import * as Empty from '#lib/components/ui/empty/index.js'
 import * as Alert from '#lib/components/ui/alert/index.js'
 import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js'
 import RefreshCwIcon from '@lucide/svelte/icons/refresh-cw'
-import SearchIcon from '@lucide/svelte/icons/search'
 import { SvelteMap, SvelteSet } from 'svelte/reactivity'
 import { toast } from 'svelte-sonner'
 
@@ -27,14 +31,26 @@ import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { formatDate, formatLogTime, formatMonthDay, formatTime } from '#lib/format.js'
 import { localeState } from '#lib/localization.svelte.js'
 import { verificationLinks } from '#lib/provider-account-hold.js'
-import { formatAllowanceAmount, formatAllowancePercent } from '#lib/provider-allowance-format.js'
-import { ProviderAllowanceRead } from '#lib/provider-allowance-read.svelte.js'
+import {
+  allowanceLabel,
+  allowanceStateOptions,
+  allowanceStatus,
+  allowanceTime,
+  allowanceWindowAlert,
+  allowanceErrorMessage,
+  allowanceRefreshFailure,
+  usedPercent,
+  formatAllowanceAmount,
+  formatAllowancePercent,
+} from '#lib/provider-allowance-format.js'
+import { ProviderAllowanceRead, type AllowanceRow } from '#lib/provider-allowance-read.svelte.js'
 import type { ProviderAllowanceReadEntry } from '#lib/provider-allowance-read.js'
 import {
   effectiveAllowanceCondition,
   forecastBucket,
   nextRelevantResetAt,
   remainingPercent,
+  summarizeAllowance,
   summarizeForecast,
   usableRemainingPercent,
   worstAllowanceCondition,
@@ -44,17 +60,16 @@ import type {
   AllowanceCondition,
   ModelAllowance,
   ProviderAccountHold,
-  ProviderAllowanceErrorCategory,
   ProviderAllowanceSnapshot,
   ProviderAllowanceStatus,
   ProviderAllowanceTarget,
 } from '#lib/types.js'
 import PageHeader from '#lib/components/page-header.svelte'
+import RoutePage from '#lib/components/route-page.svelte'
 import StatusIndicator from '#lib/components/status-indicator.svelte'
 import { Badge, type BadgeVariant } from '#lib/components/ui/badge/index.js'
 import { Button, buttonVariants } from '#lib/components/ui/button/index.js'
 import * as Field from '#lib/components/ui/field/index.js'
-import * as InputGroup from '#lib/components/ui/input-group/index.js'
 import * as Select from '#lib/components/ui/select/index.js'
 import { Skeleton } from '#lib/components/ui/skeleton/index.js'
 import { Switch } from '#lib/components/ui/switch/index.js'
@@ -68,6 +83,7 @@ import { cn } from '#lib/utils.js'
 import { isPlainObject, parseEnum, parseString, readViewState, writeViewState } from '#lib/view-state-storage.js'
 
 interface VisibleProvider extends ProviderAllowanceReadEntry {
+  summary: AllowanceRow['summary']
   allowances: Allowance[]
 }
 
@@ -79,15 +95,15 @@ interface VisibleAllowance {
 type AllowanceValueMode = 'remaining' | 'used'
 
 interface AllowancesSnapshot {
-  searchQuery: string
   catalogFilter: string
   conditionFilter: 'all' | AllowanceCondition
   freshnessFilter: 'all' | ProviderAllowanceStatus
   expandedProviderIds: string[]
+  order: string
+  expanded: boolean
 }
 
 interface AllowancesPersistedFilters {
-  searchQuery: string
   catalogFilter: string
   conditionFilter: 'all' | AllowanceCondition
   freshnessFilter: 'all' | ProviderAllowanceStatus
@@ -104,8 +120,7 @@ const TIMELINE_PREVIEW_WINDOW_MS = 7 * 24 * 60 * 60 * 1000
 function parseAllowancesFilters(value: unknown): Partial<AllowancesPersistedFilters> | undefined {
   if (!isPlainObject(value)) return undefined
   const parsed: Partial<AllowancesPersistedFilters> = {}
-  const searchQuery = parseString(value.searchQuery)
-  if (searchQuery !== undefined) parsed.searchQuery = searchQuery
+
   const catalogFilter = parseString(value.catalogFilter)
   if (catalogFilter) parsed.catalogFilter = catalogFilter
   const conditionFilter = parseEnum(value.conditionFilter, CONDITION_FILTERS)
@@ -118,7 +133,6 @@ function parseAllowancesFilters(value: unknown): Partial<AllowancesPersistedFilt
 const storedFilters = readViewState(FILTERS_STORAGE_KEY, parseAllowancesFilters)
 const reading = new ProviderAllowanceRead(useQueryClient(), { providers: admin.providers.list, ...admin.allowances })
 const readState = $derived(reading.snapshot)
-let searchQuery = $state(storedFilters?.searchQuery ?? '')
 let catalogFilter = $state(storedFilters?.catalogFilter ?? 'all')
 let conditionFilter = $state<'all' | AllowanceCondition>(storedFilters?.conditionFilter ?? 'all')
 let freshnessFilter = $state<'all' | ProviderAllowanceStatus>(storedFilters?.freshnessFilter ?? 'all')
@@ -126,6 +140,10 @@ let valueMode = $state<AllowanceValueMode>('remaining')
 const expandedProviderIds = new SvelteSet<string>()
 // A connection deep link takes precedence without replacing the saved matrix filters.
 const focusedProvider = $derived(page.url.searchParams.get('provider'))
+let order = $state('risk')
+let filtersOpen = $state(false)
+// 旧矩阵书签直接展开所有窗口，不再维护另一套工作区。
+let showAllWindows = $state(page.url.searchParams.get('view') === 'matrix')
 let focusedExpanded = $derived(Boolean(focusedProvider))
 let timelineExpanded = $state(false)
 let exhaustedOpen = $state(false)
@@ -136,14 +154,17 @@ let focusedAllowanceId = $state<string | null>(null)
 snapshot<AllowancesSnapshot>({
   id: 'allowances',
   capture: () => ({
-    searchQuery,
     catalogFilter,
     conditionFilter,
     freshnessFilter,
     expandedProviderIds: [...expandedProviderIds],
+    order,
+    expanded: showAllWindows,
   }),
   restore: (value) => {
-    searchQuery = value.searchQuery
+    order = value.order
+    showAllWindows = value.expanded
+
     catalogFilter = value.catalogFilter
     conditionFilter = value.conditionFilter
     freshnessFilter = value.freshnessFilter
@@ -155,12 +176,7 @@ snapshot<AllowancesSnapshot>({
 })
 
 $effect(() => {
-  writeViewState<AllowancesPersistedFilters>(FILTERS_STORAGE_KEY, {
-    searchQuery,
-    catalogFilter,
-    conditionFilter,
-    freshnessFilter,
-  })
+  writeViewState<AllowancesPersistedFilters>(FILTERS_STORAGE_KEY, { catalogFilter, conditionFilter, freshnessFilter })
 })
 
 onMount(() => {
@@ -182,13 +198,73 @@ function setProviderExpanded(providerId: string, open: boolean): void {
 
 const collator = $derived(new Intl.Collator(localeState.current, { sensitivity: 'base', numeric: true }))
 const hasEntries = $derived(readState.entries.length > 0)
-const entries = $derived.by(() =>
-  [...readState.entries].sort(
-    (left, right) =>
-      collator.compare(left.target.provider_name, right.target.provider_name) ||
-      left.target.provider_id.localeCompare(right.target.provider_id),
-  ),
-)
+const entries = $derived(readState.entries)
+function visibleEntry({ entry, summary }: AllowanceRow, condition: 'all' | AllowanceCondition): VisibleProvider {
+  const allowances = entry.snapshot?.allowances ?? []
+  if (condition === 'all' || !entry.snapshot) return { ...entry, summary, allowances }
+  // 条件筛选只比较账户窗口；模型不参与账户汇总、守护或重置定位。
+  const matched = allowances.filter((item) => effectiveAllowanceCondition(item) === condition)
+  return {
+    ...entry,
+    allowances: matched,
+    summary: summarizeAllowance({
+      ...entry.snapshot,
+      status: summary.state === 'stale' ? 'stale' : entry.snapshot.status,
+      allowances: matched,
+      models: [],
+    }),
+  }
+}
+const search = createResourceSearch({
+  scope: () => 'admin/providers/allowances',
+  rows: () => {
+    const result: VisibleProvider[] = []
+    for (const row of reading.rows.values()) {
+      const { target, snapshot } = row.entry
+      if (catalogFilter !== 'all' && catalogValue(target) !== catalogFilter) continue
+      if (freshnessFilter !== 'all' && snapshot && snapshot.status !== freshnessFilter) continue
+      const provider = visibleEntry(row, conditionFilter)
+      if (conditionFilter !== 'all' && snapshot && !provider.allowances.length) continue
+      result.push(provider)
+    }
+    return result
+  },
+  text: ({ target, summary }) =>
+    [
+      target.provider_name,
+      target.provider_id,
+      target.catalog_provider_id,
+      target.channel,
+      allowanceStatus(summary).label,
+      ...summary.windows.map(({ item, model }) => (model ?? '') + ' ' + allowanceLabel(item)),
+    ].join(' '),
+  filters: () => [
+    { id: 'state', label: m.common_status(), options: allowanceStateOptions(), values: (row) => row.summary.state },
+  ],
+})
+function resetFilters() {
+  search.reset()
+  catalogFilter = conditionFilter = freshnessFilter = 'all'
+}
+const sorts = $derived([
+  { id: 'risk', label: m.allowances_sort_risk() },
+  { id: 'reset', label: m.allowances_sort_reset() },
+  { id: 'name', label: m.common_name() },
+])
+const states = $derived.by(() => {
+  const options = search.groups[0].options
+  return [
+    {
+      id: 'all',
+      group: 'state',
+      selected: !search.view.selected.length,
+      label: m.allowances_all(),
+      count: options.reduce((total, option) => total + option.count, 0),
+    },
+    ...options.filter((option) => option.selected || option.count),
+  ]
+})
+const hasFilters = $derived(catalogFilter !== 'all' || conditionFilter !== 'all' || freshnessFilter !== 'all')
 const catalogOptions = $derived.by(() => {
   const options = new SvelteMap<string, string>()
   for (const entry of entries) {
@@ -216,36 +292,35 @@ const freshnessFilterLabel = $derived(
     ? m.allowances_filter_freshness_all()
     : m.allowances_filter_freshness_value({ value: statusPresentation(freshnessFilter).label }),
 )
+function rank({ summary }: VisibleProvider) {
+  if (summary.state === 'alert') return summary.windows[0].risk
+  return summary.state === 'normal' ? 0 : -1
+}
 const visibleProviders = $derived.by((): VisibleProvider[] => {
   if (focusedProvider) {
-    const entry = entries.find(({ target }) => target.provider_id === focusedProvider)
-    return entry ? [{ ...entry, allowances: entry.snapshot?.allowances ?? [] }] : []
+    const row = reading.rows.get(focusedProvider)
+    return row ? [visibleEntry(row, 'all')] : []
   }
-  const query = searchQuery.trim().toLocaleLowerCase(localeState.current)
-  return entries.flatMap((entry) => {
-    if (query) {
-      const { provider_name, catalog_provider_id, channel } = entry.target
-      const haystack = [provider_name, catalog_provider_id, channel].join('\n').toLocaleLowerCase(localeState.current)
-      if (!haystack.includes(query)) return []
-    }
-    if (catalogFilter !== 'all' && catalogValue(entry.target) !== catalogFilter) return []
-    // Providers without a cached snapshot yet (pending, unchecked, or failed) have no status;
-    // keep them visible under freshness/condition filters until data is available.
-    if (freshnessFilter !== 'all' && entry.snapshot != null && entry.snapshot.status !== freshnessFilter) return []
-    const allowances =
-      entry.snapshot == null
-        ? []
-        : conditionFilter === 'all'
-          ? entry.snapshot.allowances
-          : entry.snapshot.allowances.filter((allowance) => effectiveAllowanceCondition(allowance) === conditionFilter)
-    if (conditionFilter !== 'all' && entry.snapshot != null && allowances.length === 0) return []
-    return [{ ...entry, allowances }]
+  return search.rows.toSorted((a, b) => {
+    if (order === 'risk' && rank(a) !== rank(b)) return rank(b) - rank(a)
+    if (order === 'reset' && a.summary.earliestReset !== b.summary.earliestReset)
+      return (a.summary.earliestReset ?? Infinity) - (b.summary.earliestReset ?? Infinity)
+    return (
+      collator.compare(a.target.provider_name, b.target.provider_name) ||
+      a.target.provider_id.localeCompare(b.target.provider_id)
+    )
   })
 })
 const allResolved = $derived(visibleProviders.every((entry) => !entry.pending))
+const modelOnly = $derived(
+  visibleProviders.length > 0 &&
+    visibleProviders.every((provider) => !provider.allowances.length && provider.summary.windows.length > 0),
+)
 const visibleAllowances = $derived(
-  visibleProviders.flatMap(({ snapshot, allowances }) =>
-    snapshot == null ? [] : allowances.map((allowance) => ({ snapshot, allowance })),
+  visibleProviders.flatMap(({ snapshot, allowances, checkError, refreshError }) =>
+    snapshot?.status !== 'fresh' || snapshot.error || checkError || refreshError || readState.loadError
+      ? []
+      : allowances.map((allowance) => ({ snapshot, allowance })),
   ),
 )
 const valueModeLabel = $derived(valueMode === 'used' ? m.allowances_used() : m.allowances_remaining())
@@ -322,7 +397,11 @@ function allowanceElementId(providerId: string, key: string): string {
   return `allowance-${encodeURIComponent(providerId)}:${encodeURIComponent(key)}`
 }
 
-function locateAllowance(id: string): void {
+async function locateAllowance(id: string): Promise<void> {
+  if (!document.getElementById(id) && !showAllWindows) {
+    showAllWindows = true
+    await tick()
+  }
   const target = document.getElementById(id)
   if (!target) return
   hoveredAllowanceId = null
@@ -337,6 +416,7 @@ function catalogValue(target: Pick<ProviderAllowanceTarget, 'catalog_provider_id
 async function refreshAll(): Promise<void> {
   const outcome = await reading.refreshAll()
   if (outcome.status === 'failed') toast.error(localizeBackendErrorMessage(outcome.error))
+  else if (outcome.status === 'incomplete') toast.error(allowanceRefreshFailure(outcome.snapshot)!)
   else if (outcome.status === 'refreshed') toast.success(m.allowances_refreshed_all())
 }
 
@@ -344,7 +424,9 @@ async function refreshProvider(provider: VisibleProvider): Promise<void> {
   const outcome = await reading.refreshProvider(provider.target.provider_id)
   if (outcome.status === 'failed') toast.error(localizeBackendErrorMessage(outcome.error))
   else if (outcome.status === 'refreshed') {
-    toast.success(m.allowances_refreshed_provider({ provider: provider.target.provider_name }))
+    const failure = allowanceRefreshFailure(outcome.snapshot)
+    if (failure) toast.error(failure)
+    else toast.success(m.allowances_refreshed_provider({ provider: provider.target.provider_name }))
   }
 }
 
@@ -505,12 +587,6 @@ function forecastItemCopy(item: VisibleAllowance): string {
       })
 }
 
-function usedPercent(allowance: Allowance): number | undefined {
-  if (allowance.used_percent != null && Number.isFinite(allowance.used_percent)) return allowance.used_percent
-  const remaining = remainingPercent(allowance)
-  return remaining == null ? undefined : 100 - remaining
-}
-
 // 账户余额本身就是剩余金额，没有可对照的上限，不随剩余/已用切换
 function modePercent(allowance: Allowance): number | undefined {
   if (allowance.kind === 'balance') return undefined
@@ -568,88 +644,6 @@ function resetDisplay(allowance: Allowance): string {
 
 function triggeredSuspension(provider: VisibleProvider, allowance: Allowance): boolean {
   return Boolean(provider.snapshot?.suspension?.triggered_keys.includes(allowance.key))
-}
-
-function knownAllowanceLabel(key: string): string | undefined {
-  switch (key) {
-    case '5h':
-    case 'five_hour':
-      return m.allowances_label_five_hour()
-    case '7d':
-    case 'weekly':
-      return m.allowances_label_weekly()
-    case 'daily':
-      return m.allowances_label_daily()
-    case 'monthly':
-      return m.allowances_label_monthly()
-    case 'billing_cycle':
-      return m.allowances_label_billing_cycle()
-    case 'credits_unlimited':
-      return m.allowances_label_unlimited_credits()
-    case 'premium_interactions':
-      return m.allowances_label_premium_interactions()
-    case 'mcp_tools':
-      return m.allowances_label_mcp_tools()
-    case 'extra_usage':
-      return m.allowances_label_extra_usage()
-    case 'trial':
-      return m.allowances_label_trial()
-    case 'bonus':
-      return m.allowances_label_bonus()
-    case 'tokens':
-      return m.allowances_label_tokens()
-  }
-}
-
-function allowanceLabel(allowance: Allowance): string {
-  // 各供应商余额 key 不一致（credits、credits_balance_cny、balance_usd 等），统一显示为账户余额
-  if (
-    allowance.key === 'credits' ||
-    allowance.key.startsWith('credits_balance') ||
-    allowance.key.startsWith('balance_')
-  ) {
-    return m.allowances_label_balance()
-  }
-  const known = knownAllowanceLabel(allowance.key) ?? knownAllowanceLabel(allowance.label)
-  if (known) return known
-  // 只识别已知上游标签组合；未知模型组或窗口保持原文，不从持久化 key 推断。
-  const disabled = allowance.label.endsWith(' (disabled)')
-  const label = disabled ? allowance.label.slice(0, -' (disabled)'.length) : allowance.label
-  let localized: string
-  switch (label) {
-    case 'Claude and GPT models / Five Hour Limit Remaining (5h)':
-      localized = m.allowances_label_models_five_hour_remaining({ models: m.allowances_label_claude_gpt_models() })
-      break
-    case 'Claude and GPT models / Weekly Limit Remaining (weekly)':
-      localized = m.allowances_label_models_weekly_remaining({ models: m.allowances_label_claude_gpt_models() })
-      break
-    case 'Gemini Models / Five Hour Limit Remaining (5h)':
-      localized = m.allowances_label_models_five_hour_remaining({ models: m.allowances_label_gemini_models() })
-      break
-    case 'Gemini Models / Weekly Limit Remaining (weekly)':
-      localized = m.allowances_label_models_weekly_remaining({ models: m.allowances_label_gemini_models() })
-      break
-    default:
-      return allowance.label
-  }
-  return disabled ? m.allowances_label_disabled({ label: localized }) : localized
-}
-
-function allowanceErrorMessage(category: ProviderAllowanceErrorCategory): string {
-  switch (category) {
-    case 'authentication':
-      return m.allowances_error_authentication()
-    case 'verification_required':
-      return m.allowances_error_verification_required()
-    case 'rate_limited':
-      return m.allowances_error_rate_limited()
-    case 'timeout':
-      return m.allowances_error_timeout()
-    case 'upstream_unavailable':
-      return m.allowances_error_upstream_unavailable()
-    case 'invalid_response':
-      return m.allowances_error_invalid_response()
-  }
 }
 </script>
 
@@ -710,40 +704,68 @@ function allowanceErrorMessage(category: ProviderAllowanceErrorCategory): string
     <div class="flex min-h-10 items-center" data-testid={`allowance-unchecked-${providerId}`}>
       <span class="text-sm text-muted-foreground">{m.allowances_not_checked_yet()}</span>
     </div>
-  {:else if provider.allowances.length > 0}
-    <!-- 每个额度一格：标签与数值同行，细进度条在下。轨道宽度固定且有界（auto-fill 按轨道最大值计列，不用 minmax 区间）：新增宽度容纳更多额度项，不拉长单个进度条 -->
-    <ul class="grid grid-cols-1 gap-x-6 gap-y-3 @md:grid-cols-[repeat(auto-fill,11.5rem)]">
-      {#each provider.allowances as allowance (allowance.key)}
-        {@const id = allowanceElementId(providerId, allowance.key)}
+  {:else if provider.summary.windows.length}
+    {@const windows = provider.summary.windows}
+    {@const displayAll = showAllWindows || focusedProvider}
+    {@const historical = provider.summary.state === 'stale'}
+    <ul
+      class={cn('grid min-w-0 grid-cols-1 gap-x-5 gap-y-3', displayAll && '@md:grid-cols-[repeat(auto-fill,11.5rem)]')}>
+      {#each displayAll ? windows : windows.slice(0, 1) as window (JSON.stringify([window.model, window.item.key]))}
+        {@const { item: allowance, model } = window}
+        {@const alert = !historical && allowanceWindowAlert(window)}
+        {@const id = model ? undefined : allowanceElementId(providerId, allowance.key)}
         <li
           {id}
           tabindex="-1"
-          onfocus={() => (focusedAllowanceId = id)}
+          onfocus={() => (focusedAllowanceId = id ?? null)}
           onblur={() => (focusedAllowanceId = null)}
           data-highlighted={highlightedAllowanceId === id ? 'true' : undefined}
           class={cn(
-            'flex min-w-0 scroll-m-4 flex-col justify-between gap-1.5 rounded-sm',
+            'flex min-w-0 scroll-m-4 flex-col gap-1.5 rounded-sm',
             highlightedAllowanceId === id && 'bg-accent ring-2 ring-primary ring-offset-2 ring-offset-background',
           )}>
-          <span
-            class={creditQuotaLimit(allowance)
-              ? 'grid min-w-0 gap-1'
-              : 'flex min-w-0 items-start justify-between gap-3'}>
-            <span class="flex min-w-0 items-center gap-1 text-xs leading-4 text-muted-foreground">
-              <span class="line-clamp-2 break-words" title={allowanceLabel(allowance)}>
-                {allowanceLabel(allowance)}
+          <div
+            class={cn(
+              'flex min-w-0 flex-wrap items-baseline justify-between gap-x-2 gap-y-1',
+              historical && 'text-muted-foreground',
+            )}>
+            <span class="flex min-w-0 items-center gap-1 text-xs wrap-anywhere">
+              <span>
+                {#if model}{model} ·
+                {/if}{allowanceLabel(allowance)}
               </span>
-              {#if provider.snapshot?.guard_supported && allowance.guarded}
+              {#if !model && provider.snapshot?.guard_supported && allowance.guarded}
                 <ShieldCheckIcon class="size-3 shrink-0 text-primary" aria-hidden="true" />
                 <span class="sr-only">{m.allowances_guard_enabled()}</span>
               {/if}
             </span>
-            {@render allowanceValue(allowance, 'shrink-0 text-sm leading-4 font-medium')}
-          </span>
-          {@render allowanceMeter(allowance, 'w-full h-1', true)}
+            <span
+              class={cn(
+                'font-technical text-sm font-semibold leading-4 wrap-anywhere tabular-nums',
+                alert && (alert.tone === 'error' ? 'text-destructive' : 'text-warning'),
+              )}>
+              {valueDisplay(allowance)}
+            </span>
+          </div>
+          {#if !historical}
+            {@render allowanceMeter(allowance, 'w-full h-1', true)}
+            {#if alert || allowance.reset_at != null}
+              <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-xs text-muted-foreground">
+                {#if alert}<StatusIndicator compact {...alert} />{/if}
+                {#if allowance.reset_at != null}<span>
+                    {m.allowances_reset_at({ time: allowanceTime(allowance.reset_at) })}
+                  </span>{/if}
+              </div>
+            {/if}
+          {/if}
         </li>
       {/each}
     </ul>
+    {#if !displayAll && windows.length > 1}
+      <span class="mt-1 block text-xs text-muted-foreground">{m.allowances_more({ count: windows.length - 1 })}</span>
+    {/if}
+  {:else if provider.summary.state === 'unknown'}
+    <span class="text-sm text-muted-foreground">{m.allowances_condition_unknown()}</span>
   {/if}
 {/snippet}
 
@@ -819,6 +841,11 @@ function allowanceErrorMessage(category: ProviderAllowanceErrorCategory): string
           </div>
         {/each}
       </Alert.Description>
+    </Alert.Root>
+  {/if}
+  {#if provider.checkError != null}
+    <Alert.Root variant="warning" role="status">
+      <Alert.Description>{localizeBackendErrorMessage(provider.checkError)}</Alert.Description>
     </Alert.Root>
   {/if}
   {#if provider.refreshError != null}
@@ -924,7 +951,6 @@ function allowanceErrorMessage(category: ProviderAllowanceErrorCategory): string
   {@const suspension = snapshot ? snapshot.suspension : provider.target.suspension}
   {@const accountHold = snapshot?.account_hold ?? provider.target.account_hold ?? null}
   {@const presentation = snapshot ? rowStatusPresentation(snapshot, accountHold) : undefined}
-  {@const providerCondition = worstAllowanceCondition(provider.allowances.map(effectiveAllowanceCondition))}
   {@const refreshingProvider = provider.refreshing}
   {@const expanded = focusedProvider ? focusedExpanded : expandedProviderIds.has(providerId)}
   {@const hasVerificationPanel =
@@ -932,6 +958,7 @@ function allowanceErrorMessage(category: ProviderAllowanceErrorCategory): string
   {@const hasInlineAlerts = provider.credentialInvalid || (!hasVerificationPanel && Boolean(snapshot?.error))}
   {@const hasExpandedAlerts =
     hasVerificationPanel ||
+    provider.checkError != null ||
     Boolean(snapshot?.missing_guarded_keys?.length) ||
     provider.guardError != null ||
     provider.refreshError != null}
@@ -939,24 +966,28 @@ function allowanceErrorMessage(category: ProviderAllowanceErrorCategory): string
     <Collapsible.Root open={expanded} onOpenChange={(open: boolean) => setProviderExpanded(providerId, open)}>
       <div
         class={cn(
-          'relative grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-6 gap-y-2.5 px-3 py-3 transition-colors duration-[140ms] hover:bg-muted/30 @2xl:grid-cols-[minmax(12rem,16rem)_minmax(0,1fr)_auto]',
+          'relative grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 gap-y-2.5 px-1 py-3.5 @md:px-3 transition-colors duration-[140ms] hover:bg-muted/30 @2xl:grid-cols-[minmax(14rem,38%)_minmax(0,1fr)_auto]',
           expanded && 'bg-muted/20',
           highlightedAllowanceId?.startsWith(allowanceElementId(providerId, '')) && 'bg-accent/40',
         )}>
         <div class="flex min-w-0 items-start gap-2.5">
-          <ChevronRightIcon
-            class={cn(
-              'mt-0.5 size-4 shrink-0 text-muted-foreground transition-transform duration-[140ms] ease-[cubic-bezier(0.2,0,0,1)]',
-              expanded && 'rotate-90',
-            )}
-            aria-hidden="true" />
+          <ProviderMark
+            icon={provider.target.catalog_provider_id}
+            logo={providerId}
+            name={provider.target.provider_name || providerId} />
           <div class="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1">
-            <h3 class="min-w-0 font-semibold break-words">
+            <h3 class="min-w-0 w-full font-semibold wrap-anywhere">
               <!-- 伸展命中区让整行可点击展开；行内其他控件以 z-10 浮于其上 -->
               <Collapsible.Trigger
-                class="cursor-pointer rounded-sm text-start after:absolute after:inset-0 after:content-['']"
-                aria-label={m.allowances_provider_details({ provider: provider.target.provider_name })}>
-                {provider.target.provider_name}
+                class="flex min-w-0 cursor-pointer items-center gap-1 rounded-sm text-start after:absolute after:inset-0 after:content-['']"
+                aria-label={m.allowances_provider_details({ provider: provider.target.provider_name || providerId })}>
+                {provider.target.provider_name || providerId}
+                <ChevronRightIcon
+                  class={cn(
+                    'size-3.5 shrink-0 text-muted-foreground transition-transform duration-[140ms]',
+                    expanded && 'rotate-90',
+                  )}
+                  aria-hidden="true" />
               </Collapsible.Trigger>
             </h3>
             {#if !provider.credentialInvalid}
@@ -968,12 +999,15 @@ function allowanceErrorMessage(category: ProviderAllowanceErrorCategory): string
                 {m.provider_detail_tab_connection()}
               </Button>
             {/if}
-            {#if providerCondition}
-              <StatusIndicator
-                compact
-                class="text-xs"
-                label={conditionLabel(providerCondition)}
-                tone={conditionStatusTone(providerCondition)} />
+            <Button
+              variant="link"
+              size="xs"
+              class="relative z-10 h-auto p-0"
+              href={`/admin/providers/${encodeURIComponent(providerId)}?view=allowance`}>
+              {m.allowances_tab()}
+            </Button>
+            {#if provider.summary.state === 'normal'}
+              <StatusIndicator compact class="text-xs" {...allowanceStatus(provider.summary)} />
             {/if}
             {#if accountHold}
               <span class="relative z-10 inline-flex">
@@ -999,7 +1033,7 @@ function allowanceErrorMessage(category: ProviderAllowanceErrorCategory): string
             {/if}
           </div>
         </div>
-        <div class="col-span-2 ps-[1.625rem] @2xl:col-span-1 @2xl:col-start-2 @2xl:row-start-1 @2xl:ps-0">
+        <div class="col-span-2 min-w-0 ps-10 @2xl:col-span-1 @2xl:col-start-2 @2xl:row-start-1 @2xl:ps-0">
           {@render allowanceChips(provider)}
         </div>
         <Button
@@ -1014,6 +1048,14 @@ function allowanceErrorMessage(category: ProviderAllowanceErrorCategory): string
               aria-label={m.allowances_loading()} />{:else}<RefreshCwIcon />{/if}
         </Button>
       </div>
+      {#if provider.checkError || provider.refreshError}<span class="px-3 text-xs text-warning">
+          {m.allowances_failed()}
+        </span>{/if}
+      {#if (snapshot?.status === 'stale' || provider.checkError || provider.refreshError || readState.loadError) && snapshot?.fetched_at}
+        <p class="px-3 pb-2 text-xs text-muted-foreground">
+          {m.allowances_previous({ value: formatLogTime(snapshot.fetched_at, localeState.current) })}
+        </p>
+      {/if}
       {#if hasInlineAlerts}
         <div class="grid gap-2 px-2 pb-3 @md:ps-8">{@render providerInlineAlerts(provider)}</div>
       {/if}
@@ -1226,13 +1268,9 @@ function allowanceErrorMessage(category: ProviderAllowanceErrorCategory): string
   </Accordion.Root>
 {/snippet}
 
-<div
-  class={[
-    'allowances-page route-page',
-    { 'route-page-empty': !readState.loading && !readState.loadError && !hasEntries },
-  ]}>
+<RoutePage empty={!readState.loading && !readState.loadError && !hasEntries}>
   <PageHeader title={m.allowances_title()}>
-    {#snippet actions()}
+    {#snippet meta()}
       {#if !readState.loading && hasEntries}
         <span class="font-technical text-xs text-muted-foreground tabular-nums">
           {latestFetchedAt
@@ -1240,9 +1278,12 @@ function allowanceErrorMessage(category: ProviderAllowanceErrorCategory): string
             : m.allowances_never_updated()}
         </span>
       {/if}
+    {/snippet}
+    {#snippet actions()}
       {#if focusedProvider}
         <Button variant="outline" href="/admin/providers/allowances">{m.allowances_title()}</Button>
       {:else if hasEntries}
+        <Button variant="outline" href="/admin/providers">{m.providers_back_model_services()}</Button>
         <Button onclick={refreshAll} disabled={readState.refreshAllDisabled}>
           {#if readState.refreshingAll}<Spinner
               data-icon="inline-start"
@@ -1261,7 +1302,7 @@ function allowanceErrorMessage(category: ProviderAllowanceErrorCategory): string
       </div>
       <div class="grid content-start gap-8"><Skeleton class="h-40 w-full" /><Skeleton class="h-24 w-full" /></div>
     </div>
-  {:else if readState.loadError && !readState.hasTargets}
+  {:else if readState.loadError && !hasEntries}
     <RequestFailure
       title={m.allowances_load_failed()}
       message={localizeBackendErrorMessage(readState.loadError)}
@@ -1286,22 +1327,38 @@ function allowanceErrorMessage(category: ProviderAllowanceErrorCategory): string
         retry={() => reading.retryTargets()}
         retrying={readState.fetching} />{/if}
 
-    <div class="allowances-split grid min-w-0 gap-6">
-      <div class="allowances-main grid min-w-0 content-start gap-6">
-        <div class="grid min-w-0 gap-4">
-          {#if !focusedProvider}
-            <section class="allowances-filters route-section">
-              <InputGroup.Root class="allowances-search min-w-0">
-                <InputGroup.Input
-                  type="search"
-                  aria-label={m.allowances_search_label()}
-                  placeholder={m.allowances_search_placeholder()}
-                  bind:value={searchQuery} />
-                <InputGroup.Addon><SearchIcon /></InputGroup.Addon>
-              </InputGroup.Root>
+    <section
+      class="route-section @container grid min-w-0 gap-2.5 [--resource-control-height:2rem]"
+      aria-label={m.allowances_title()}>
+      {#if !focusedProvider}
+        <ResourceToolbar
+          {search}
+          searchOnly
+          label={m.allowances_search_label()}
+          placeholder={m.allowances_search_placeholder()}>
+          {#snippet actions()}
+            <Button
+              variant="outline"
+              size="icon"
+              class="size-9 @2xl:hidden"
+              aria-label={m.resource_filter() + ' · ' + m.resource_sort()}
+              aria-expanded={filtersOpen}
+              aria-controls="allowance-filters"
+              data-selected={hasFilters || filtersOpen}
+              onclick={() => (filtersOpen = !filtersOpen)}>
+              <SlidersHorizontalIcon />
+            </Button>
+            <div
+              id="allowance-filters"
+              class={cn(
+                'order-last min-w-0 w-full grid-cols-2 gap-2 @2xl:grid @2xl:grid-cols-4 @4xl:order-none @4xl:w-auto @4xl:flex',
+                filtersOpen ? 'grid' : 'hidden',
+              )}>
               <Select.Root type="single" bind:value={catalogFilter}>
-                <Select.Trigger class="allowances-select w-full justify-between" aria-label={catalogFilterLabel}>
-                  {catalogFilterLabel}
+                <Select.Trigger
+                  class="min-w-0 w-full justify-between @4xl:w-auto @4xl:max-w-48"
+                  aria-label={catalogFilterLabel}>
+                  <span class="truncate">{catalogFilterLabel}</span>
                 </Select.Trigger>
                 <Select.Content>
                   <Select.Group>
@@ -1313,8 +1370,10 @@ function allowanceErrorMessage(category: ProviderAllowanceErrorCategory): string
                 </Select.Content>
               </Select.Root>
               <Select.Root type="single" bind:value={conditionFilter}>
-                <Select.Trigger class="allowances-select w-full justify-between" aria-label={conditionFilterLabel}>
-                  {conditionFilterLabel}
+                <Select.Trigger
+                  class="min-w-0 w-full justify-between @4xl:w-auto @4xl:max-w-48"
+                  aria-label={conditionFilterLabel}>
+                  <span class="truncate">{conditionFilterLabel}</span>
                 </Select.Trigger>
                 <Select.Content>
                   <Select.Group>
@@ -1326,8 +1385,10 @@ function allowanceErrorMessage(category: ProviderAllowanceErrorCategory): string
                 </Select.Content>
               </Select.Root>
               <Select.Root type="single" bind:value={freshnessFilter}>
-                <Select.Trigger class="allowances-select w-full justify-between" aria-label={freshnessFilterLabel}>
-                  {freshnessFilterLabel}
+                <Select.Trigger
+                  class="min-w-0 w-full justify-between @4xl:w-auto @4xl:max-w-48"
+                  aria-label={freshnessFilterLabel}>
+                  <span class="truncate">{freshnessFilterLabel}</span>
                 </Select.Trigger>
                 <Select.Content>
                   <Select.Group>
@@ -1338,82 +1399,74 @@ function allowanceErrorMessage(category: ProviderAllowanceErrorCategory): string
                   </Select.Group>
                 </Select.Content>
               </Select.Root>
-            </section>
-          {/if}
-
-          <div class="flex flex-wrap items-center justify-between gap-x-6 gap-y-3">
-            <section class="route-section min-w-0" aria-labelledby="allowance-summary-title">
-              <h2 id="allowance-summary-title" class="sr-only">{m.allowances_summary_title()}</h2>
-              {#if !allResolved}
-                <div class="flex items-center gap-2 text-sm text-muted-foreground">
-                  <Spinner aria-label={m.allowances_loading()} />
-                </div>
-              {:else}
-                <div class="flex flex-wrap items-center gap-x-8 gap-y-2 text-sm">
-                  <StatusIndicator
-                    compact
-                    label={conditionLabel(overallCondition)}
-                    tone={conditionStatusTone(overallCondition)} />
-                  <p class="font-technical tabular-nums">
-                    {lowestRemaining == null
-                      ? m.allowances_lowest_remaining({ value: '–' })
-                      : m.allowances_lowest_remaining({
-                          value: formatAllowancePercent(lowestRemaining, localeState.current),
-                        })}
-                  </p>
-                  <p class="font-technical tabular-nums">
-                    {nextResetAt == null
-                      ? m.allowances_no_upcoming_reset()
-                      : m.allowances_next_reset({ time: formatLogTime(nextResetAt, localeState.current) })}
-                  </p>
-                  {#if emptyWindows.length > 0}
-                    <Collapsible.Root open={exhaustedOpen} onOpenChange={(open: boolean) => (exhaustedOpen = open)}>
-                      <Collapsible.Trigger
-                        class="inline-flex cursor-pointer items-center gap-1 rounded-md text-sm text-destructive transition-colors duration-[140ms] hover:underline"
-                        aria-expanded={exhaustedOpen}>
-                        <ChevronDownIcon
-                          class={cn('size-3.5 transition-transform duration-[140ms]', exhaustedOpen && 'rotate-180')}
-                          aria-hidden="true" />
-                        {m.allowances_exhausted_windows({ count: emptyWindows.length })}
-                      </Collapsible.Trigger>
-                      {#if exhaustedOpen}
-                        <Collapsible.Content>
-                          <!-- 汇总只定位例外：明细按需展开，不复制矩阵内容 -->
-                          <ul class="mt-1 grid gap-1 text-sm" data-testid="allowance-empty-windows">
-                            {#each emptyWindows as item (`${item.snapshot.provider_id}:${item.allowance.key}`)}
-                              <li>
-                                {item.snapshot.provider_name} · {allowanceLabel(item.allowance)}
-                                {#if item.allowance.reset_at != null}
-                                  <span class="font-technical text-muted-foreground tabular-nums">
-                                    · {m.allowances_reset_at({
-                                      time: formatLogTime(item.allowance.reset_at, localeState.current),
-                                    })}
-                                  </span>
-                                {/if}
-                              </li>
-                            {/each}
-                          </ul>
-                        </Collapsible.Content>
-                      {/if}
-                    </Collapsible.Root>
-                  {/if}
-                </div>
-              {/if}
-            </section>
-            <Tabs.Root class="ms-auto" bind:value={() => valueMode, changeValueMode}>
-              <Tabs.List aria-label={m.allowances_value_mode()}>
-                <Tabs.Trigger value="remaining">{m.allowances_remaining()}</Tabs.Trigger>
-                <Tabs.Trigger value="used">{m.allowances_used()}</Tabs.Trigger>
-              </Tabs.List>
-            </Tabs.Root>
+              <Select.Root type="single" bind:value={order}>
+                <Select.Trigger
+                  aria-label={sorts.find((s) => s.id === order)?.label}
+                  class="min-w-0 w-full @4xl:w-auto">
+                  {sorts.find((s) => s.id === order)?.label}
+                </Select.Trigger>
+                <Select.Content>
+                  <Select.Group>
+                    {#each sorts as sort (sort.id)}<Select.Item value={sort.id}>{sort.label}</Select.Item>{/each}
+                  </Select.Group>
+                </Select.Content>
+              </Select.Root>
+            </div>
+          {/snippet}
+        </ResourceToolbar>
+      {/if}
+      <div class="flex min-w-0 flex-wrap items-center justify-between gap-x-4 gap-y-2">
+        {#if !focusedProvider}
+          <div class="flex flex-wrap items-center gap-1.5">
+            {#each states as option (option.id)}
+              <Button
+                size="xs"
+                variant="outline"
+                aria-pressed={option.selected}
+                class="h-8 gap-1.5 px-1.5 text-xs tabular-nums aria-pressed:border-primary/60 aria-pressed:bg-accent @2xl:h-[1.625rem] @lg:px-2"
+                onclick={() => {
+                  search.reset()
+                  if (option.id !== 'all') search.toggle(option)
+                }}>
+                {option.label}
+                {option.count}
+              </Button>
+            {/each}
+            {#if hasFilters}<Button variant="link" size="xs" onclick={resetFilters}>{m.resource_reset()}</Button>{/if}
           </div>
+        {/if}
+        <div class="flex min-w-0 flex-auto flex-wrap items-center justify-between gap-3 @3xl:justify-end">
+          {#if !focusedProvider}
+            <label class="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
+              <Checkbox bind:checked={showAllWindows} />{m.allowances_expand()}
+            </label>
+          {/if}
+          <Tabs.Root class={focusedProvider ? 'ms-auto' : undefined} bind:value={() => valueMode, changeValueMode}>
+            <Tabs.List aria-label={m.allowances_value_mode()}>
+              <Tabs.Trigger value="remaining">{m.allowances_remaining()}</Tabs.Trigger>
+              <Tabs.Trigger value="used">{m.allowances_used()}</Tabs.Trigger>
+            </Tabs.List>
+          </Tabs.Root>
         </div>
-
+      </div>
+    </section>
+    <div class="allowances-split -mt-4 grid min-w-0 gap-6">
+      <div class="min-w-0">
         <section class="allowance-matrix-section route-section min-w-0" aria-labelledby="allowance-matrix-title">
           <h2 id="allowance-matrix-title" class="sr-only">{m.allowances_matrix_title()}</h2>
           {#if visibleProviders.length === 0}
             <Empty.Root class="p-8">
               <Empty.Header><Empty.Description>{m.allowances_filter_empty()}</Empty.Description></Empty.Header>
+              {#if !focusedProvider}<Empty.Content>
+                  <Button
+                    variant="outline"
+                    onclick={() => {
+                      resetFilters()
+                      search.view.query = ''
+                    }}>
+                    {m.resource_clear()}
+                  </Button>
+                </Empty.Content>{/if}
             </Empty.Root>
           {:else}
             <ul class="border-t border-border/60" aria-label={m.allowances_matrix_title()}>
@@ -1425,169 +1478,233 @@ function allowanceErrorMessage(category: ProviderAllowanceErrorCategory): string
         </section>
       </div>
 
-      <div class="allowances-rail grid min-w-0 content-start gap-8">
-        <section class="route-section" aria-labelledby="allowance-timeline-title">
-          <h2 id="allowance-timeline-title" class="route-section-title">{m.allowances_timeline_title()}</h2>
-          <div id="allowance-reset-timeline">
+      {#if !modelOnly && visibleProviders.length}
+        <aside
+          class="allowances-rail grid min-w-0 content-start gap-6 border-t border-border/60 pt-4"
+          aria-label={m.allowances_account()}>
+          <section class="route-section min-w-0" aria-labelledby="allowance-summary-title">
+            <h2 id="allowance-summary-title" class="route-section-title">
+              {m.allowances_account()}<span class="sr-only"> · {m.allowances_summary_title()}</span>
+            </h2>
+            {#if !allResolved}
+              <div class="flex items-center gap-2 text-sm text-muted-foreground">
+                <Spinner aria-label={m.allowances_loading()} />
+              </div>
+            {:else}
+              <div class="grid gap-1.5 text-sm">
+                <StatusIndicator
+                  compact
+                  label={conditionLabel(overallCondition)}
+                  tone={conditionStatusTone(overallCondition)} />
+                <p class="font-technical tabular-nums">
+                  {lowestRemaining == null
+                    ? m.allowances_lowest_remaining({ value: '–' })
+                    : m.allowances_lowest_remaining({
+                        value: formatAllowancePercent(lowestRemaining, localeState.current),
+                      })}
+                </p>
+                <p class="font-technical tabular-nums">
+                  {nextResetAt == null
+                    ? m.allowances_no_upcoming_reset()
+                    : m.allowances_next_reset({ time: allowanceTime(nextResetAt) })}
+                </p>
+                {#if emptyWindows.length > 0}
+                  <Collapsible.Root open={exhaustedOpen} onOpenChange={(open: boolean) => (exhaustedOpen = open)}>
+                    <Collapsible.Trigger
+                      class="inline-flex cursor-pointer items-center gap-1 rounded-md text-sm text-destructive transition-colors duration-[140ms] hover:underline"
+                      aria-expanded={exhaustedOpen}>
+                      <ChevronDownIcon
+                        class={cn('size-3.5 transition-transform duration-[140ms]', exhaustedOpen && 'rotate-180')}
+                        aria-hidden="true" />
+                      {m.allowances_exhausted_windows({ count: emptyWindows.length })}
+                    </Collapsible.Trigger>
+                    {#if exhaustedOpen}
+                      <Collapsible.Content>
+                        <!-- 汇总只定位例外：明细按需展开，不复制矩阵内容 -->
+                        <ul class="mt-1 grid gap-1 text-sm" data-testid="allowance-empty-windows">
+                          {#each emptyWindows as item (`${item.snapshot.provider_id}:${item.allowance.key}`)}
+                            <li>
+                              {item.snapshot.provider_name} · {allowanceLabel(item.allowance)}
+                              {#if item.allowance.reset_at != null}
+                                <span class="font-technical text-muted-foreground tabular-nums">
+                                  · {m.allowances_reset_at({
+                                    time: formatLogTime(item.allowance.reset_at, localeState.current),
+                                  })}
+                                </span>
+                              {/if}
+                            </li>
+                          {/each}
+                        </ul>
+                      </Collapsible.Content>
+                    {/if}
+                  </Collapsible.Root>
+                {/if}
+              </div>
+            {/if}
+          </section>
+          <section class="route-section" aria-labelledby="allowance-timeline-title">
+            <h2 id="allowance-timeline-title" class="route-section-title">{m.allowances_timeline_title()}</h2>
+            <div id="allowance-reset-timeline">
+              {#if !allResolved}
+                <div class="flex items-center gap-2">
+                  <Spinner aria-label={m.allowances_loading()} />
+                </div>
+              {:else if futureTimeline.length === 0}
+                <p class="text-sm text-muted-foreground">{m.allowances_timeline_empty()}</p>
+              {:else if displayedTimeline.length === 0}
+                <p class="text-sm text-muted-foreground">{m.allowances_timeline_preview_empty()}</p>
+              {:else}
+                <ol aria-label={m.allowances_timeline_title()}>
+                  {#each displayedTimeline as item, index (`${item.snapshot.provider_id}:${item.allowance.key}`)}
+                    {@const id = allowanceElementId(item.snapshot.provider_id, item.allowance.key)}
+                    {@const startsDay =
+                      index === 0 ||
+                      formatDate(item.allowance.reset_at, localeState.current) !==
+                        formatDate(displayedTimeline[index - 1].allowance.reset_at, localeState.current)}
+                    <li class={cn(startsDay && index > 0 && 'mt-4')}>
+                      <!-- 同一天只标一次日期，条目只留时刻；完整时间进入定位按钮的可访问名称 -->
+                      {#if startsDay}
+                        <p class="px-2 pb-1 text-xs font-medium text-muted-foreground">
+                          {formatMonthDay(item.allowance.reset_at, localeState.current)}
+                        </p>
+                      {/if}
+                      <Button
+                        variant="ghost"
+                        class="h-auto w-full justify-start px-2 py-1.5 text-start font-normal whitespace-normal"
+                        aria-controls={id}
+                        aria-label={m.allowances_timeline_locate({
+                          provider: item.snapshot.provider_name,
+                          item: allowanceLabel(item.allowance),
+                          time: formatLogTime(item.allowance.reset_at, localeState.current),
+                        })}
+                        onpointerenter={(event: PointerEvent) => {
+                          if (event.pointerType !== 'touch') hoveredAllowanceId = id
+                        }}
+                        onpointerleave={() => (hoveredAllowanceId = null)}
+                        onfocus={() => (focusedAllowanceId = id)}
+                        onblur={() => (focusedAllowanceId = null)}
+                        onclick={() => locateAllowance(id)}>
+                        <span class="grid w-full min-w-0 grid-cols-[auto_minmax(0,1fr)] items-baseline gap-x-3">
+                          <span class="font-technical text-xs text-muted-foreground tabular-nums">
+                            {formatTime(item.allowance.reset_at, localeState.current)}
+                          </span>
+                          <span class="line-clamp-2 text-sm break-words">
+                            {item.snapshot.provider_name} · {allowanceLabel(item.allowance)}
+                          </span>
+                        </span>
+                      </Button>
+                    </li>
+                  {/each}
+                </ol>
+              {/if}
+              {#if allResolved && futureTimeline.length > timelinePreview.length}
+                <Button
+                  variant="ghost"
+                  class="mt-2 w-full"
+                  aria-expanded={timelineExpanded}
+                  aria-controls="allowance-reset-timeline"
+                  onclick={() => (timelineExpanded = !timelineExpanded)}>
+                  {#if timelineExpanded}
+                    <ChevronRightIcon data-icon="inline-start" class="-rotate-90" />
+                    {m.allowances_timeline_collapse()}
+                  {:else}
+                    <ChevronDownIcon data-icon="inline-start" />
+                    {m.allowances_timeline_expand()}
+                  {/if}
+                </Button>
+              {/if}
+            </div>
+          </section>
+
+          <section class="route-section" aria-labelledby="allowance-forecast-title">
+            <div class="flex items-center gap-1.5">
+              <h2 id="allowance-forecast-title" class="route-section-title">{m.allowances_forecast_title()}</h2>
+              <Field.Help hint={m.allowances_forecast_basis()} />
+            </div>
             {#if !allResolved}
               <div class="flex items-center gap-2">
                 <Spinner aria-label={m.allowances_loading()} />
               </div>
-            {:else if futureTimeline.length === 0}
-              <p class="text-sm text-muted-foreground">{m.allowances_timeline_empty()}</p>
-            {:else if displayedTimeline.length === 0}
-              <p class="text-sm text-muted-foreground">{m.allowances_timeline_preview_empty()}</p>
             {:else}
-              <ol aria-label={m.allowances_timeline_title()}>
-                {#each displayedTimeline as item, index (`${item.snapshot.provider_id}:${item.allowance.key}`)}
-                  {@const id = allowanceElementId(item.snapshot.provider_id, item.allowance.key)}
-                  {@const startsDay =
-                    index === 0 ||
-                    formatDate(item.allowance.reset_at, localeState.current) !==
-                      formatDate(displayedTimeline[index - 1].allowance.reset_at, localeState.current)}
-                  <li class={cn(startsDay && index > 0 && 'mt-4')}>
-                    <!-- 同一天只标一次日期，条目只留时刻；完整时间进入定位按钮的可访问名称 -->
-                    {#if startsDay}
-                      <p class="px-2 pb-1 text-xs font-medium text-muted-foreground">
-                        {formatMonthDay(item.allowance.reset_at, localeState.current)}
-                      </p>
-                    {/if}
-                    <Button
-                      variant="ghost"
-                      class="h-auto w-full justify-start px-2 py-1.5 text-start font-normal whitespace-normal"
-                      aria-controls={id}
-                      aria-label={m.allowances_timeline_locate({
-                        provider: item.snapshot.provider_name,
-                        item: allowanceLabel(item.allowance),
-                        time: formatLogTime(item.allowance.reset_at, localeState.current),
-                      })}
-                      onpointerenter={(event: PointerEvent) => {
-                        if (event.pointerType !== 'touch') hoveredAllowanceId = id
-                      }}
-                      onpointerleave={() => (hoveredAllowanceId = null)}
-                      onfocus={() => (focusedAllowanceId = id)}
-                      onblur={() => (focusedAllowanceId = null)}
-                      onclick={() => locateAllowance(id)}>
-                      <span class="grid w-full min-w-0 grid-cols-[auto_minmax(0,1fr)] items-baseline gap-x-3">
-                        <span class="font-technical text-xs text-muted-foreground tabular-nums">
-                          {formatTime(item.allowance.reset_at, localeState.current)}
-                        </span>
-                        <span class="line-clamp-2 text-sm break-words">
-                          {item.snapshot.provider_name} · {allowanceLabel(item.allowance)}
-                        </span>
-                      </span>
-                    </Button>
-                  </li>
-                {/each}
-              </ol>
-            {/if}
-            {#if allResolved && futureTimeline.length > timelinePreview.length}
-              <Button
-                variant="ghost"
-                class="mt-2 w-full"
-                aria-expanded={timelineExpanded}
-                aria-controls="allowance-reset-timeline"
-                onclick={() => (timelineExpanded = !timelineExpanded)}>
-                {#if timelineExpanded}
-                  <ChevronRightIcon data-icon="inline-start" class="-rotate-90" />
-                  {m.allowances_timeline_collapse()}
-                {:else}
-                  <ChevronDownIcon data-icon="inline-start" />
-                  {m.allowances_timeline_expand()}
-                {/if}
-              </Button>
-            {/if}
-          </div>
-        </section>
-
-        <section class="route-section" aria-labelledby="allowance-forecast-title">
-          <div class="flex items-center gap-1.5">
-            <h2 id="allowance-forecast-title" class="route-section-title">{m.allowances_forecast_title()}</h2>
-            <Field.Help hint={m.allowances_forecast_basis()} />
-          </div>
-          {#if !allResolved}
-            <div class="flex items-center gap-2">
-              <Spinner aria-label={m.allowances_loading()} />
-            </div>
-          {:else}
-            <!-- 预报三张小卡改为紧凑计数行；截断只属于时间轴，这里统计全部可见额度 -->
-            <ul class="grid grid-cols-3 gap-x-4 gap-y-2">
-              <li
-                class="grid gap-0.5"
-                data-testid="allowance-forecast-exhausted"
-                aria-label={m.allowances_forecast_exhausted_count({ count: forecastSummary.exhausted })}>
-                <span
-                  class={cn(
-                    'font-technical text-lg font-semibold tabular-nums',
-                    forecastSummary.exhausted > 0 ? 'text-destructive' : 'text-muted-foreground',
-                  )}>
-                  {forecastSummary.exhausted}
-                </span>
-                <span class="text-xs text-muted-foreground">{m.allowances_forecast_exhausted()}</span>
-              </li>
-              <li
-                class="grid gap-0.5"
-                data-testid="allowance-forecast-will-exhaust"
-                aria-label={m.allowances_forecast_will_exhaust_count({ count: forecastSummary.willExhaust })}>
-                <span
-                  class={cn(
-                    'font-technical text-lg font-semibold tabular-nums',
-                    forecastSummary.willExhaust > 0 ? 'text-warning' : 'text-muted-foreground',
-                  )}>
-                  {forecastSummary.willExhaust}
-                </span>
-                <span class="text-xs text-muted-foreground">{m.allowances_forecast_will_exhaust()}</span>
-              </li>
-              <li
-                class="grid gap-0.5"
-                data-testid="allowance-forecast-no-risk"
-                aria-label={m.allowances_forecast_no_risk_count({ count: forecastSummary.noRisk })}>
-                <span class="font-technical text-lg font-semibold tabular-nums">{forecastSummary.noRisk}</span>
-                <span class="text-xs text-muted-foreground">{m.allowances_forecast_no_risk()}</span>
-              </li>
-              {#if forecastSummary.unknown > 0}
-                <li class="col-span-3 text-xs text-muted-foreground" data-testid="allowance-forecast-unknown">
-                  {m.allowances_forecast_unknown_count({ count: forecastSummary.unknown })}
+              <!-- 预报三张小卡改为紧凑计数行；截断只属于时间轴，这里统计全部可见额度 -->
+              <ul class="grid grid-cols-3 gap-x-4 gap-y-2">
+                <li
+                  class="grid gap-0.5"
+                  data-testid="allowance-forecast-exhausted"
+                  aria-label={m.allowances_forecast_exhausted_count({ count: forecastSummary.exhausted })}>
+                  <span
+                    class={cn(
+                      'font-technical text-lg font-semibold tabular-nums',
+                      forecastSummary.exhausted > 0 ? 'text-destructive' : 'text-muted-foreground',
+                    )}>
+                    {forecastSummary.exhausted}
+                  </span>
+                  <span class="text-xs text-muted-foreground">{m.allowances_forecast_exhausted()}</span>
                 </li>
-              {/if}
-            </ul>
-            <p class="font-technical mt-3 text-sm tabular-nums">
-              {forecastSummary.lowestProjected != null
-                ? m.allowances_forecast_lowest({
-                    value: formatAllowancePercent(forecastSummary.lowestProjected, localeState.current),
-                  })
-                : forecastSummary.exhausted > 0
-                  ? m.allowances_forecast_windows_exhausted()
-                  : m.allowances_forecast_no_projection()}
-            </p>
-            {#if forecastSummary.exhaustedItems.length > 0 || forecastSummary.willExhaustItems.length > 0}
-              {#if willExhaustOpen}
-                <ul class="mt-2 grid gap-1 text-sm" data-testid="allowance-forecast-items">
-                  {#each [...forecastSummary.exhaustedItems, ...forecastSummary.willExhaustItems] as item (`${item.snapshot.provider_id}:${item.allowance.key}`)}
-                    <li>{forecastItemCopy(item)}</li>
-                  {/each}
-                </ul>
-              {/if}
-              <button
-                type="button"
-                class="mt-1 inline-flex cursor-pointer items-center gap-1 rounded-md text-sm text-muted-foreground transition-colors duration-[140ms] hover:text-foreground hover:underline"
-                aria-expanded={willExhaustOpen}
-                onclick={() => (willExhaustOpen = !willExhaustOpen)}>
-                {#if willExhaustOpen}
-                  {m.allowances_forecast_collapse()}
-                {:else}
-                  {m.allowances_forecast_show_items({
-                    count: forecastSummary.exhaustedItems.length + forecastSummary.willExhaustItems.length,
-                  })}
+                <li
+                  class="grid gap-0.5"
+                  data-testid="allowance-forecast-will-exhaust"
+                  aria-label={m.allowances_forecast_will_exhaust_count({ count: forecastSummary.willExhaust })}>
+                  <span
+                    class={cn(
+                      'font-technical text-lg font-semibold tabular-nums',
+                      forecastSummary.willExhaust > 0 ? 'text-warning' : 'text-muted-foreground',
+                    )}>
+                    {forecastSummary.willExhaust}
+                  </span>
+                  <span class="text-xs text-muted-foreground">{m.allowances_forecast_will_exhaust()}</span>
+                </li>
+                <li
+                  class="grid gap-0.5"
+                  data-testid="allowance-forecast-no-risk"
+                  aria-label={m.allowances_forecast_no_risk_count({ count: forecastSummary.noRisk })}>
+                  <span class="font-technical text-lg font-semibold tabular-nums">{forecastSummary.noRisk}</span>
+                  <span class="text-xs text-muted-foreground">{m.allowances_forecast_no_risk()}</span>
+                </li>
+                {#if forecastSummary.unknown > 0}
+                  <li class="col-span-3 text-xs text-muted-foreground" data-testid="allowance-forecast-unknown">
+                    {m.allowances_forecast_unknown_count({ count: forecastSummary.unknown })}
+                  </li>
                 {/if}
-              </button>
+              </ul>
+              <p class="font-technical mt-3 text-sm tabular-nums">
+                {forecastSummary.lowestProjected != null
+                  ? m.allowances_forecast_lowest({
+                      value: formatAllowancePercent(forecastSummary.lowestProjected, localeState.current),
+                    })
+                  : forecastSummary.exhausted > 0
+                    ? m.allowances_forecast_windows_exhausted()
+                    : m.allowances_forecast_no_projection()}
+              </p>
+              {#if forecastSummary.exhaustedItems.length > 0 || forecastSummary.willExhaustItems.length > 0}
+                {#if willExhaustOpen}
+                  <ul class="mt-2 grid gap-1 text-sm" data-testid="allowance-forecast-items">
+                    {#each [...forecastSummary.exhaustedItems, ...forecastSummary.willExhaustItems] as item (`${item.snapshot.provider_id}:${item.allowance.key}`)}
+                      <li>{forecastItemCopy(item)}</li>
+                    {/each}
+                  </ul>
+                {/if}
+                <button
+                  type="button"
+                  class="mt-1 inline-flex cursor-pointer items-center gap-1 rounded-md text-sm text-muted-foreground transition-colors duration-[140ms] hover:text-foreground hover:underline"
+                  aria-expanded={willExhaustOpen}
+                  onclick={() => (willExhaustOpen = !willExhaustOpen)}>
+                  {#if willExhaustOpen}
+                    {m.allowances_forecast_collapse()}
+                  {:else}
+                    {m.allowances_forecast_show_items({
+                      count: forecastSummary.exhaustedItems.length + forecastSummary.willExhaustItems.length,
+                    })}
+                  {/if}
+                </button>
+              {/if}
             {/if}
-          {/if}
-        </section>
-      </div>
+          </section>
+        </aside>
+      {/if}
     </div>
   {/if}
-</div>
+</RoutePage>
 
 <style>
 /* 并排结构按工作区宽度切换，不按 viewport：主列取剩余宽度，侧栏有界 20–24rem。 */
@@ -1596,39 +1713,6 @@ function allowanceErrorMessage(category: ProviderAllowanceErrorCategory): string
     grid-template-columns: minmax(0, 1fr) clamp(20rem, 24%, 24rem);
     align-items: start;
     column-gap: 2.5rem;
-  }
-}
-
-/* 工具栏随主列宽度重排：窄时两列网格，搜索占满一行；宽时单行。 */
-.allowances-main {
-  container: allowances-main / inline-size;
-}
-
-.allowances-filters {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  align-items: center;
-  gap: 0.5rem;
-}
-
-.allowances-filters > :global(.allowances-search) {
-  grid-column: 1 / -1;
-}
-
-@container allowances-main (min-width: 40rem) {
-  .allowances-filters {
-    display: flex;
-    flex-wrap: wrap;
-  }
-
-  .allowances-filters > :global(.allowances-search) {
-    flex: 1 1 12rem;
-    max-width: 16rem;
-  }
-
-  .allowances-filters > :global(.allowances-select) {
-    flex: 0 1 10.5rem;
-    min-width: 9rem;
   }
 }
 </style>

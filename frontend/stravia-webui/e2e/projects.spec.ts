@@ -164,6 +164,29 @@ test('overview separates billed usage from cost, keeps partial data and switches
   await expect(main).not.toContainText(/Team|75%|\$7.00/)
 })
 
+test('overview ranks models against all requests and keeps hidden models reachable on mobile', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 720 })
+  const data = Array.from({ length: 6 }, (_, index) => ({
+    model_id: 'model-' + index,
+    model: 'Route ' + index,
+    request_count: index === 5 ? 15 : 1,
+  }))
+  await page.route('**/api/v1/stats/models**', (route) => route.fulfill({ json: { data } }))
+  await page.route('**/api/v1/stats/overview**', (route) =>
+    route.fulfill({ json: { data: { total_requests: 20, avg_first_token_ms: 450 } } }),
+  )
+  await page.goto('/projects/team')
+  const main = page.getByRole('main')
+  await expect(main).toContainText('450 ms')
+  const ranking = main.getByRole('region', { name: 'Requests by model' })
+  await expect(ranking.getByRole('listitem').first()).toContainText('75%')
+  await expect(ranking.getByRole('link').first()).toHaveText('Route 5')
+  await expect(ranking.getByRole('link', { name: 'Route 4' })).toHaveCount(0)
+  await ranking.getByRole('button', { name: 'View all 6' }).click()
+  await expect(ranking.getByRole('link', { name: 'Route 4' })).toHaveAttribute('href', /model=model-4/)
+  expect(await main.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true)
+})
+
 test('each tab restores its own project, task, and navigation across reload and history', async ({ page, context }) => {
   const other = await context.newPage()
   await prepareApp(other)
@@ -359,6 +382,46 @@ test('launch failure can be retried and an empty list explains how to get access
   await expect(page.getByText(/No accessible projects/)).toBeVisible()
 })
 
+test('a long project name wraps at narrow widths and remains a usable project link', async ({ page }) => {
+  const name = 'release-branch'.repeat(6)
+  await page.route('**/api/v1/projects', (route) => route.fulfill({ json: { data: [{ ...project, name }] } }))
+  await page.setViewportSize({ width: 320, height: 780 })
+  await page.goto('/projects')
+  const link = page.getByRole('main').getByRole('link', { name, exact: true })
+  await expect(link).toBeInViewport()
+  const box = (await link.boundingBox())!
+  expect(box.x + box.width).toBeLessThanOrEqual(320)
+  expect(await link.evaluate((node) => node.scrollWidth <= node.clientWidth)).toBe(true)
+  await link.press('Enter')
+  await expect(page).toHaveURL('/projects/team')
+})
+
+test('a failed project refresh keeps cached links available until retry succeeds', async ({ page }) => {
+  const pending = Promise.withResolvers<void>()
+  let fail = false
+  await page.route('**/api/v1/projects', async (route) => {
+    await pending.promise
+    if (fail) return route.fulfill({ status: 503, json: { error: 'offline' } })
+    return route.fulfill({ json: { data: [project] } })
+  })
+  await page.goto('/projects')
+  const main = page.getByRole('main')
+  const link = main.getByRole('link', { name: 'Team', exact: true })
+  await expect(main.getByRole('status', { name: /Loading/ })).toBeVisible()
+  pending.resolve()
+  await link.click()
+  await expect(page).toHaveURL('/projects/team')
+  fail = true
+  await page.goBack()
+  const retry = main.getByRole('button', { name: 'Retry' })
+  await expect(retry).toBeVisible()
+  await expect(link).toBeVisible()
+  fail = false
+  await retry.click()
+  await expect(retry).toBeHidden()
+  await expect(link).toBeVisible()
+})
+
 test('multiple projects require selection and the list searches beyond recent visits', async ({ page }) => {
   await page.route('**/api/v1/projects', (route) => route.fulfill({ json: { data: [project, beta] } }))
   await page.goto('/')
@@ -428,24 +491,26 @@ test('collapsed and narrow project switcher restores focus and carries only the 
   await expect(titleSwitcher).toBeFocused()
 })
 
-test('failed save and cancelling a switch both preserve the project draft', async ({ page }) => {
-  await page.route('**/api/v1/projects', (route) => route.fulfill({ json: { data: [project, beta] } }))
+test('failed save and cancelled navigation preserve the global project draft', async ({ page }) => {
   await page.route('**/api/v1/projects/team', (route) =>
     route.request().method() === 'PUT'
       ? route.fulfill({ status: 400, json: { error: 'Name unavailable' } })
       : route.fallback(),
   )
-  await page.goto('/projects/team/settings')
+  await page.goto('/admin/projects/team')
   const name = page.getByRole('textbox', { name: 'Name', exact: true })
   await name.fill('Unsaved team')
-  await page.getByRole('button', { name: 'Save', exact: true }).first().click()
+  await page.getByRole('radio', { name: 'Box', exact: true }).check()
+  await page.getByRole('button', { name: 'Save', exact: true }).click()
   await expect(page.getByText('Name unavailable')).toBeVisible()
-  await page.getByRole('button', { name: 'Switch project: Team' }).click()
-  await page.getByRole('searchbox', { name: 'Search projects' }).fill('beta')
-  await page.getByRole('link', { name: 'Beta', exact: true }).click()
+  await page
+    .getByRole('navigation', { name: 'Primary navigation' })
+    .getByRole('link', { name: 'Projects', exact: true })
+    .click()
   await page.getByRole('button', { name: 'Keep editing' }).click()
-  await expect(page).toHaveURL('/projects/team/settings')
+  await expect(page).toHaveURL('/admin/projects/team')
   await expect(name).toHaveValue('Unsaved team')
+  await expect(page.getByRole('radio', { name: 'Box', exact: true })).toBeChecked()
 })
 
 test('default project settings preserve allocations and return from the same global editor', async ({ page }) => {
@@ -465,21 +530,27 @@ test('default project settings preserve allocations and return from the same glo
   await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: [] } }))
   await page.goto('/projects/default/settings')
   const main = page.getByRole('main')
-  const name = main.getByLabel('Name', { exact: true })
-  await name.fill('Primary')
-  await main.getByLabel('Description').fill('Production')
-  await main.getByRole('button', { name: 'Save', exact: true }).click()
-  await expect(page.getByText('Project saved', { exact: true })).toBeVisible()
-  await page.reload()
-  await expect(name).toHaveValue('Primary')
-  await expect(main.getByLabel('Description')).toHaveValue('Production')
+  await expect(main.getByRole('textbox')).toHaveCount(0)
+  await expect(main.getByRole('radio')).toHaveCount(0)
   await expect(main).toContainText('No models allowed')
   await expect(main).toContainText('$14.50')
   await expect(main).toContainText('2030')
   await expect(main.getByRole('spinbutton')).toHaveCount(0)
-  await main.getByRole('link', { name: 'Allocate resources' }).click()
+  await main.getByRole('link', { name: 'Edit project' }).click()
   await expect(page).toHaveURL('/admin/projects/default')
   await expect(page.locator('#project-rpm')).toHaveValue('23')
+  await expect(main.getByRole('radio', { name: 'Orbit' })).toBeChecked()
+  await main.getByRole('radio', { name: 'Rocket' }).check()
+  await main.getByLabel('Name', { exact: true }).fill('Primary')
+  await main.getByLabel('Description').fill('Production')
+  const request = page.waitForRequest((req) => req.method() === 'PUT' && req.url().endsWith('/projects/default'))
+  await main.getByRole('button', { name: 'Save', exact: true }).click()
+  expect((await request).postDataJSON()).toEqual({ icon: 'rocket', name: 'Primary', description: 'Production' })
+  await expect(page.getByText('Project saved', { exact: true })).toBeVisible()
+  await page.reload()
+  await expect(main.getByRole('radio', { name: 'Rocket' })).toBeChecked()
+  await expect(main.getByLabel('Name', { exact: true })).toHaveValue('Primary')
+  await expect(main.getByLabel('Description')).toHaveValue('Production')
   await page.locator('#project-rpm').fill('31')
   await main.getByRole('button', { name: 'Save', exact: true }).click()
   await expect(page.getByText('Project saved', { exact: true })).toBeVisible()
@@ -487,7 +558,51 @@ test('default project settings preserve allocations and return from the same glo
   await page.getByRole('link', { name: 'Return to project' }).click()
   await expect(page).toHaveURL('/projects/default/settings')
   await expect(main).toContainText('31')
-  await expect(name).toHaveValue('Primary')
+  await expect(main).toContainText('Primary')
+  await expect(main).toContainText('Production')
+  await expect(main).toContainText('$14.50')
+  await expect(main).toContainText('No models allowed')
+})
+
+test('project icon uploads preview locally, reject invalid replacements and revert to a built-in icon', async ({
+  page,
+}) => {
+  const updates = await openModelAccess(page)
+  const main = page.getByRole('main')
+  const picker = main.locator('input[type=file]')
+  const save = main.getByRole('button', { name: 'Save', exact: true })
+  const input = {
+    name: 'logo.png',
+    mimeType: 'image/png',
+    buffer: Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+      'base64',
+    ),
+  }
+  const choose = page.waitForEvent('filechooser')
+  await main.getByRole('button', { name: 'Upload image' }).click()
+  await (await choose).setFiles(input)
+  const preview = main.getByRole('button', { name: 'Replace image' }).locator('img')
+  await expect(preview).toBeVisible()
+  await expect
+    .poll(() => preview.evaluate((img: HTMLImageElement) => [img.naturalWidth, img.naturalHeight]))
+    .toEqual([64, 64])
+  const thumbnail = await preview.getAttribute('src')
+  expect(updates).toEqual([])
+  await picker.setInputFiles({ ...input, buffer: Buffer.from('not a png') })
+  await expect(main.getByText(/Could not read this image/)).toBeVisible()
+  await picker.setInputFiles({ ...input, buffer: Buffer.alloc(5 * 1024 * 1024 + 1) })
+  await expect(main.getByText(/up to 5 MiB/)).toBeVisible()
+  await expect(preview).toHaveAttribute('src', thumbnail!)
+  await save.click()
+  await expect(save).toBeDisabled()
+  expect(updates).toEqual([{ icon: thumbnail }])
+  await page.reload()
+  await expect(preview).toHaveAttribute('src', thumbnail!)
+  await main.getByRole('radio', { name: 'Orbit' }).check()
+  await save.click()
+  await expect.poll(() => updates[1]).toEqual({ icon: 'orbit' })
+  await expect(preview).toHaveCount(0)
 })
 
 test('a project that disappears while switching leads back to the accessible list', async ({ page }) => {
@@ -571,8 +686,8 @@ async function openModelAccess(
   const models = page.waitForResponse('**/api/v1/models')
   await page.goto('/admin/projects/team')
   await (await models).finished()
-  await expect(page.getByRole('heading', { level: 1 })).toContainText('Team')
-  await expect(page.locator('#project-name')).toHaveCount(0)
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('Edit project')
+  await expect(page.locator('#project-name')).toHaveValue('Team')
   return updates
 }
 
@@ -580,7 +695,6 @@ test('Project groups and filters model permissions and clears the list when all 
   page,
 }) => {
   const updates = await openModelAccess(page)
-  await expect(page.getByText('Allow all API keys in this project to access every enabled model route.')).toBeVisible()
   await page.setViewportSize({ width: 544, height: 832 })
   const allowAllModels = page.getByRole('switch', { name: 'Allow all models' })
   await expect(allowAllModels).toBeChecked()
@@ -659,7 +773,7 @@ test('an allocation failure keeps the draft and retry clears only this projectâ€
   await expect(rpm).toHaveValue('')
   await save.click()
   await expect(page.getByText('Project saved', { exact: true })).toBeVisible()
-  expect(updates).toEqual([expect.objectContaining({ rpm_limit: null, allow_all_models: true })])
+  expect(updates).toEqual([{ rpm_limit: null }])
   await page.reload()
   await expect(rpm).toHaveValue('')
 })
@@ -728,9 +842,10 @@ test('Project can enable search despite a disabled default, then restore inherit
   await expect(link).toContainText('Disabled')
   await link.click()
   await expect(page).toHaveURL(/team\/features\/web-search$/)
-  await page.getByRole('button', { name: 'Project override' }).click()
+  await page.getByRole('radio', { name: 'Project override' }).click()
   await page.getByRole('switch').click()
-  await page.getByRole('combobox').selectOption(modelName)
+  await page.getByRole('combobox').click()
+  await page.getByRole('option', { name: 'Search service' }).click()
   const save = async () => {
     const response = page.waitForResponse(endpoint)
     await page.getByRole('button', { name: 'Save', exact: true }).click()
@@ -749,7 +864,7 @@ test('Project can enable search despite a disabled default, then restore inherit
   await expect(link).toContainText('Enabled')
   await expect(page.getByRole('link', { name: /Credential Protection/ })).toContainText('Inherit global')
   await link.click()
-  await page.getByRole('button', { name: 'Inherit global' }).click()
+  await page.getByRole('radio', { name: 'Inherit global' }).click()
   expect(await save()).toEqual({ mode: 'inherit' })
   await page.goto('/projects/team/features')
   await expect(link).toContainText('Inherit global')
@@ -771,23 +886,22 @@ test('Project search, understanding and generation overrides save independently 
     media_generation: { ...effective.media_generation, image: { ...generation, ...enabled } },
   }
   await page.route('**/api/v1/projects/team/effective-config', (route) => route.fulfill({ json: { data: config } }))
-  const search = page.locator('[data-slot="card"]').filter({ has: page.getByText('Web search', { exact: true }) })
-  const imageSection = (name: string) => page.getByRole('heading', { name, exact: true }).locator('../..')
+  const featureSection = (name: string) => page.getByRole('region', { name, exact: true })
   const features = [
-    { section: imageSection('Image Generation'), path: 'media-generation/image', fields: {} },
+    { section: featureSection('Image Generation'), path: 'media-generation/image', fields: {} },
     {
-      section: imageSection('Image & Document Understanding'),
+      section: featureSection('Image & Document Understanding'),
       path: 'media-understanding/image',
       fields: { model_id: null, thinking_level: null },
     },
-    { section: search, path: 'web-search', fields: { backend: null } },
+    { section: featureSection('Web search'), path: 'web-search', fields: { backend: null } },
   ]
   await page.goto('/projects/team/features')
   const back = page.getByRole('link', { name: 'Advanced Features', exact: true }).last()
   const open = (path: string) => page.locator('a[href="/projects/team/features/' + path.split('/')[0] + '"]').click()
   for (const { section, path, fields } of features) {
     await open(path)
-    await section.getByRole('button', { name: 'Project override' }).click()
+    await section.getByRole('radio', { name: 'Project override' }).click()
     await expect(section.getByRole('switch')).toBeChecked()
     await section.getByRole('switch').click()
     const endpoint = `**/api/v1/projects/team/features/${path}`
@@ -805,7 +919,7 @@ test('Project search, understanding and generation overrides save independently 
     expect(request.method()).toBe('PUT')
     expect(request.postDataJSON()).toEqual({ mode: 'override', config: { enabled: false, ...fields } })
     await expect(section.getByRole('status').getByText('Disabled', { exact: true })).toBeVisible()
-    await expect(section.getByRole('button', { name: 'Save', exact: true })).toBeEnabled()
+    await expect(section.getByRole('button', { name: 'Save', exact: true })).toHaveCount(0)
     await back.click()
   }
   await expect(page).toHaveURL(/team\/features$/)
@@ -821,6 +935,11 @@ test('Project search, understanding and generation overrides save independently 
 test('Project credential protection protects unsaved changes, persists a project override and returns to the global default', async ({
   page,
 }) => {
+  await page.route('**/api/v1/reversible-redaction/rules', (route) =>
+    route.fulfill({ json: { data: { rules: [{ name: 'Example key', id: 'example-key', description: 'Example' }] } } }),
+  )
+  await page.route('**/api/v1/reversible-redaction/custom-rules', (route) => route.fulfill({ json: { data: [] } }))
+  await page.route('**/api/v1/projects/team/redaction/custom-rules', (route) => route.fulfill({ json: { data: [] } }))
   let protection = effective.reversible_redaction
   await page.route('**/api/v1/projects/team/effective-config', (route) =>
     route.fulfill({ json: { data: { ...effective, reversible_redaction: protection } } }),
@@ -837,20 +956,33 @@ test('Project credential protection protects unsaved changes, persists a project
   await page.goto('/projects/team/features')
   const link = page.getByRole('link', { name: /Credential Protection/ })
   await link.click()
-  await page.getByRole('button', { name: 'Project override' }).click()
-  const toggle = page.getByRole('switch').first()
+  await page.getByRole('radio', { name: 'Project override' }).click()
+  const toggle = page.getByRole('switch', { name: 'Credential Protection', exact: true })
+  await expect(toggle).not.toBeChecked()
+  await expect(page.getByRole('tabpanel')).toContainText('Disabled')
+  const rule = page.getByRole('switch', { name: /Example key/ })
+  await rule.click()
+  await page.getByRole('button', { name: 'Cancel', exact: true }).click()
+  await expect(page.getByRole('radio', { name: 'Inherit global' })).toBeChecked()
+  await page.getByRole('radio', { name: 'Project override' }).click()
+  await expect(rule).toBeChecked()
   await toggle.click()
+  await page.getByRole('tab', { name: 'Project rules' }).click()
+  await page.getByRole('button', { name: 'Keep editing' }).click()
+  await expect(toggle).toBeChecked()
   const back = page.getByRole('link', { name: 'Advanced Features', exact: true }).last()
   await back.click()
   await page.getByRole('button', { name: 'Keep editing' }).click()
   await expect(toggle).toBeChecked()
   const save = page.getByRole('button', { name: 'Save', exact: true })
   await save.click()
+  await expect(save).toHaveCount(0)
   await expect(page.getByRole('status').filter({ hasText: 'Enabled' }).first()).toBeVisible()
   await page.reload()
   await expect(toggle).toBeChecked()
-  await page.getByRole('button', { name: 'Inherit global' }).click()
+  await page.getByRole('radio', { name: 'Inherit global' }).click()
   await save.click()
+  await expect(save).toHaveCount(0)
   await expect(page.getByRole('status').filter({ hasText: 'Disabled' }).first()).toBeVisible()
   await back.click()
   await expect(link).toContainText('Inherit global')

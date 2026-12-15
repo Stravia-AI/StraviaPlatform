@@ -13,7 +13,7 @@ pub(super) struct PostgresProjectStore {
 
 fn project_select(suffix: Option<&str>) -> String {
     let mut sql = String::from(
-        "SELECT id, name, description, is_default, is_enabled, to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS expires_at, rpm_limit, spend_limit_nanos, allow_all_models, feature_overrides_json, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS created_at, to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS updated_at FROM projects",
+        "SELECT id, name, description, icon, is_default, is_enabled, to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS expires_at, rpm_limit, spend_limit_nanos, allow_all_models, feature_overrides_json, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS created_at, to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS updated_at FROM projects",
     );
     if let Some(suffix) = suffix {
         sql.push(' ');
@@ -89,7 +89,7 @@ impl ProjectStore for PostgresProjectStore {
         let is_enabled = input.is_enabled.unwrap_or(true);
         let mut tx = self.pool.begin().await?;
         sqlx::query(
-            "INSERT INTO projects (id, name, description, is_default, is_enabled, expires_at, rpm_limit, spend_limit_nanos, allow_all_models, feature_overrides_json) VALUES ($1, $2, $3, FALSE, $4, NULLIF($5, '')::timestamptz, $6, $7, $8, '{}'::jsonb)",
+            "INSERT INTO projects (id, name, description, is_default, is_enabled, expires_at, rpm_limit, spend_limit_nanos, allow_all_models, icon, feature_overrides_json) VALUES ($1, $2, $3, FALSE, $4, NULLIF($5, '')::timestamptz, $6, $7, $8, $9, '{}'::jsonb)",
         )
         .bind(&id)
         .bind(input.name.trim())
@@ -99,6 +99,7 @@ impl ProjectStore for PostgresProjectStore {
         .bind(input.rpm_limit)
         .bind(spend_limit_nanos)
         .bind(allow_all_models)
+        .bind(input.icon)
         .execute(&mut *tx)
         .await?;
         replace_project_models_tx(&mut tx, &id, &model_ids).await?;
@@ -118,7 +119,7 @@ impl ProjectStore for PostgresProjectStore {
         let merged = crate::storage::merge_project_update(current, input)?;
 
         sqlx::query(
-            "UPDATE projects SET name=$1, description=$2, is_enabled=$3, expires_at=NULLIF($4, '')::timestamptz, rpm_limit=$5, spend_limit_nanos=$6, allow_all_models=$7, updated_at=CURRENT_TIMESTAMP WHERE id=$8",
+            "UPDATE projects SET name=$1, description=$2, is_enabled=$3, expires_at=NULLIF($4, '')::timestamptz, rpm_limit=$5, spend_limit_nanos=$6, allow_all_models=$7, icon=$8, updated_at=CURRENT_TIMESTAMP WHERE id=$9",
         )
         .bind(merged.name.trim())
         .bind(merged.description.trim())
@@ -127,6 +128,7 @@ impl ProjectStore for PostgresProjectStore {
         .bind(merged.rpm_limit)
         .bind(merged.spend_limit_nanos)
         .bind(merged.allow_all_models)
+        .bind(merged.icon)
         .bind(id)
         .execute(&mut *tx)
         .await?;
@@ -212,6 +214,7 @@ fn project_with_bindings(
         id: row.id,
         name: row.name,
         description: row.description,
+        icon: row.icon,
         is_default: row.is_default,
         is_enabled: row.is_enabled,
         expires_at: row.expires_at,

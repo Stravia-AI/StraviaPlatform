@@ -103,15 +103,18 @@ let {
 }
 .range-label {
   font-family: var(--font-technical);
-  font-size: 0.7rem;
+  font-size: 0.75rem;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
-@media (max-width: 767px) {
+@container route-page (width < 48rem) {
   .window-controls {
     justify-content: space-between;
   }
   .window-controls :global(.range-picker) {
     order: 1;
     width: 100%;
+    height: auto;
   }
 }
 </style>

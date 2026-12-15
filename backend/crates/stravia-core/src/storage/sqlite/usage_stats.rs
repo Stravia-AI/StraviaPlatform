@@ -470,11 +470,13 @@ ORDER BY request_count DESC, provider_id, model_key",
 
     async fn stats_by_project(&self, window: StatsWindow) -> anyhow::Result<Vec<ProjectStats>> {
         window.validate()?;
+        let hourly = crate::storage::sql::project_hourly_requests(window, StorageBackend::Sqlite);
         Ok(sqlx::query_as::<_, ProjectStats>(sqlx::AssertSqlSafe(format!(
             "SELECT COALESCE(entity_id, '') AS project_id,
        COALESCE((SELECT live.name FROM projects live WHERE live.id = b.entity_id), MAX(label)) AS project_name,
        NOT EXISTS (SELECT 1 FROM projects live WHERE live.id = b.entity_id) AS deleted,
        COALESCE(SUM(request_count), 0) AS request_count,
+       {hourly} AS hourly_requests,
        COALESCE(SUM(terminal_request_count), 0) AS terminal_request_count,
        COALESCE(SUM(failed_request_count), 0) AS failed_request_count,
        COALESCE(SUM(recovered_request_count), 0) AS recovered_request_count,

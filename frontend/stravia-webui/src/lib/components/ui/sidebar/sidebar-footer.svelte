@@ -14,7 +14,7 @@ let {
   bind:this={ref}
   data-slot="sidebar-footer"
   data-sidebar="footer"
-  class={cn('gap-2 p-2 group-data-[collapsible=icon]:px-1 flex flex-col', className)}
+  class={cn('flex flex-col gap-2 p-(--shell-gutter)', className)}
   {...restProps}>
   {@render children?.()}
 </div>

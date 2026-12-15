@@ -34,7 +34,7 @@ test.beforeEach(async ({ page }) => {
 
 async function openEditor(page: Page) {
   await page.goto('/api-keys')
-  await page.getByRole('cell', { name: 'Draft client', exact: true }).click()
+  await page.getByRole('button', { name: 'Draft client', exact: true }).click()
   const editor = page.locator('[data-slot="sheet-content"]')
   await expect(editor.getByRole('heading', { name: 'Edit API Key' })).toBeVisible()
   return editor
@@ -91,7 +91,7 @@ test('with a draft Escape, overlay, close button and Cancel confirm before disca
   await expect(editor).toBeHidden()
 
   // 放弃后重新打开是已保存的值。
-  await page.getByRole('row').filter({ hasText: 'Draft client' }).getByRole('cell').nth(1).click()
+  await page.getByRole('button', { name: 'Draft client', exact: true }).click()
   await expect(editor.getByLabel('Name', { exact: true })).toHaveValue('Draft client')
 })
 

@@ -435,7 +435,7 @@ test('settings fields align in wide containers and stack in narrow containers', 
   await page.evaluate(() => document.fonts.ready.then(() => undefined))
 
   const panel = '[data-slot="settings-section-panel"]'
-  const panelInset = 17 // 1px border + 16px px-4
+  const panelInset = 16
   const widePanel = await boxOf(page, panel)
   const wideLabel = await boxOf(page, '#appearance [data-slot="setting-row"] span')
   const wideTheme = await boxOf(page, '#theme-preference')
@@ -454,12 +454,12 @@ test('settings fields align in wide containers and stack in narrow containers', 
   const retention = await boxOf(page, '#log-retention')
   const clientAddress = await boxOf(page, '#artifact-client-base-url')
   expect(Math.abs(retention.width - 112)).toBeLessThan(1)
-  expect(Math.abs(dataPanel.right - panelInset - retention.right)).toBeLessThan(1.5)
+  expect(Math.abs(dataPanel.right - retention.right)).toBeLessThan(1.5)
   // Free-text rows stack: the title sits above a control that fills the panel's inner width.
   const clientAddressLabel = await boxOf(page, 'label[for="artifact-client-base-url"]')
   expect(clientAddressLabel.bottom).toBeLessThanOrEqual(clientAddress.y)
-  expect(Math.abs(clientAddress.x - (dataPanel.x + panelInset))).toBeLessThan(1.5)
-  expect(Math.abs(dataPanel.right - panelInset - clientAddress.right)).toBeLessThan(1.5)
+  expect(Math.abs(clientAddress.x - dataPanel.x)).toBeLessThan(1.5)
+  expect(Math.abs(dataPanel.right - clientAddress.right)).toBeLessThan(1.5)
 
   await page.route('**/api/v1/settings/outbound-proxy/system', (route) =>
     route.fulfill({ json: { data: { source: 'os', detected_url: null } } }),
@@ -500,8 +500,8 @@ test('settings fields align in wide containers and stack in narrow containers', 
     .boundingBox()
     .then((box) => box!)
   expect(Math.abs(addProxy.x + addProxy.width - networkPanel.right)).toBeLessThan(1.5)
-  expect(Math.abs(systemTitle.x - (networkPanel.x + panelInset))).toBeLessThan(1.5)
-  expect(Math.abs(networkPanel.right - panelInset - (savedMore.x + savedMore.width))).toBeLessThan(1.5)
+  expect(Math.abs(systemTitle.x - networkPanel.x)).toBeLessThan(1.5)
+  expect(Math.abs(networkPanel.right - (savedMore.x + savedMore.width))).toBeLessThan(1.5)
   expect(Math.abs(systemProbe.x - savedProbe.x)).toBeLessThan(1.5)
 
   await page.setViewportSize({ width: 500, height: 900 })
@@ -556,7 +556,7 @@ test('settings column stays 48rem and centered with its navigation on ultra-wide
     else expect(control.y).toBeGreaterThanOrEqual(label.bottom)
     expect(control.right - label.x).toBeLessThanOrEqual(48 * rem + 1)
     expect(column.width).toBeLessThanOrEqual(48 * rem + 1)
-    edges.push(control.right - column.x)
+    if (url !== '/account') edges.push(control.right - column.x)
     // The navigation and the column form one group centered in the route container.
     const route = await boxOf(page, '.route-page')
     const nav = url === '/account' ? column : await boxOf(page, 'nav[aria-label="Settings sections"]')
@@ -566,7 +566,7 @@ test('settings column stays 48rem and centered with its navigation on ultra-wide
       await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth),
     ).toBe(true)
   }
-  // Every control ends on the settings column's right edge, whatever its layout.
+  // Both system settings controls end on the same edge.
   expect(Math.max(...edges) - Math.min(...edges)).toBeLessThan(1)
 
   await page.goto('/settings?view=network')
@@ -623,10 +623,10 @@ test('settings navigation switches between vertical and horizontal at a 64rem ro
     expect(m.overflow).toBe(true)
     expect(m.links).toHaveLength(4)
     if (vertical) {
-      // Same links, stacked at the left: 12rem wide, 32px gap to a 48rem column; the pair is centered.
+      // Same links, stacked at the left: 12rem wide, 28px gap to a 48rem column; the pair is centered.
       expect(Math.abs(m.nav.width - 192)).toBeLessThan(1)
       expect(Math.abs(m.nav.x - m.headerX)).toBeLessThan(1)
-      expect(Math.abs(m.column.x - (m.nav.x + m.nav.width + 32))).toBeLessThan(1)
+      expect(Math.abs(m.column.x - (m.nav.x + m.nav.width + 28))).toBeLessThan(1)
       expect(Math.abs(m.column.width - 48 * 16)).toBeLessThan(1)
       expect(Math.abs(m.nav.x - m.routeX - (m.routeX + m.route - (m.column.x + m.column.width)))).toBeLessThan(1)
       expect(m.links.every((link) => link.iconVisible)).toBe(true)
@@ -678,6 +678,75 @@ test('settings groups are links with history, current state, and a General fallb
     await expect(page.getByRole('heading', { level: 2, name: 'Custom currency' })).toBeVisible()
     await expect(page).toHaveURL(new RegExp(`/settings\\?view=${view}$`))
   }
+})
+
+test.describe('touch settings', () => {
+  test.use({ hasTouch: true })
+  for (const width of [390, 320]) {
+    test(`section links and the final action stay reachable at ${width}px`, async ({ page }) => {
+      await page.setViewportSize({ width, height: 480 })
+      await page.goto('/admin/settings?view=general#updates')
+      const updates = page.getByRole('heading', { name: 'Updates', exact: true })
+      await expect(updates).toBeFocused()
+      const nav = page.getByRole('navigation', { name: 'Settings sections' })
+      await expect(nav).toBeInViewport({ ratio: 1 })
+      const advanced = nav.getByRole('link', { name: 'Advanced' })
+      expect((await advanced.boundingBox())!.height).toBeGreaterThanOrEqual(44)
+      const heading = (await updates.boundingBox())!
+      const tabs = (await nav.boundingBox())!
+      expect(heading.y).toBeGreaterThan(tabs.y + tabs.height)
+      await advanced.tap()
+      const queue = page.getByRole('heading', { name: 'Rate-limit queueing (RPM)' })
+      await expect(queue).toBeInViewport({ ratio: 1 })
+      expect((await queue.boundingBox())!.y).toBeGreaterThan(tabs.y + tabs.height)
+      await page.getByRole('button', { name: 'Jump to section' }).tap()
+      await page.getByRole('menuitem', { name: 'Diagnostics' }).tap()
+      const diagnostics = page.getByRole('heading', { name: 'Diagnostics', exact: true })
+      await expect(diagnostics).toBeFocused()
+      await expect(diagnostics).toBeInViewport({ ratio: 1 })
+      const download = page.getByRole('button', { name: 'Download performance data' })
+      await download.scrollIntoViewIfNeeded()
+      await expect(download).toBeInViewport({ ratio: 1 })
+      await download.tap({ trial: true })
+    })
+  }
+})
+
+test('large text keeps diagnostics actions readable in the narrowest settings column', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 540 })
+  await page.goto('/admin/settings?view=advanced')
+  await page.addStyleTag({ content: ':root { font-size: 200% }' })
+  const download = page.getByRole('button', { name: 'Download performance data' })
+  await download.scrollIntoViewIfNeeded()
+  await expect(download).toBeInViewport({ ratio: 1 })
+  const main = page.getByRole('main')
+  expect(await main.evaluate((node) => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(1)
+})
+
+test('keyboard jumps reach visible sections without discarding inline drafts or exposing desktop groups', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 320, height: 480 })
+  await page.goto('/admin/settings?view=data')
+  const retention = page.getByRole('spinbutton', { name: 'Retention period (days)' })
+  await retention.fill('30')
+  const jump = page.getByRole('button', { name: 'Jump to section' })
+  await jump.press('Enter')
+  await expect(page.getByRole('menu')).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(jump).toBeFocused()
+  await jump.press('Enter')
+  await expect(page.getByRole('menuitem')).toHaveText(['History retention', 'Files and uploads'])
+  await page.keyboard.press('End')
+  await page.keyboard.press('Enter')
+  const files = page.getByRole('heading', { name: 'Files and uploads', exact: true })
+  await expect(files).toBeFocused()
+  await expect(files).toBeInViewport({ ratio: 1 })
+  await expect(retention).toHaveValue('30')
+  await retention.press('Escape')
+  await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Network' }).click()
+  await expect(page.getByRole('heading', { name: 'Proxy', exact: true })).toBeInViewport({ ratio: 1 })
+  await expect(jump).toHaveCount(0)
 })
 
 test('hosts without administrator credentials still offer personal preferences', async ({ page }) => {

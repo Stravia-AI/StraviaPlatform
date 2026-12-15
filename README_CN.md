@@ -255,7 +255,7 @@ curl http://127.0.0.1:23471/v1/chat/completions \
 
 随仓库分发的第三方组件保留各自许可证：
 - 凭据检测规则（Betterleaks）：[MIT License](backend/crates/stravia-credential-protection/src/detection/LICENSE.betterleaks)
-- 内置字体：[Sora](frontend/stravia-webui/static/fonts/LICENSE-SORA.txt) · [Instrument Sans](frontend/stravia-webui/static/fonts/LICENSE-INSTRUMENT-SANS.txt) · [Spline Sans Mono](frontend/stravia-webui/static/fonts/LICENSE-SPLINE-SANS-MONO.txt) · [狮尾黑体（Swei Gothic CJK SC）](frontend/stravia-webui/static/fonts/LICENSE-SWEI-GOTHIC.txt)
+- 内置字体：[IBM Plex Sans / Mono / Sans SC（SIL OFL 1.1）](frontend/stravia-webui/static/fonts/LICENSE-IBM-PLEX.txt)
 
 ## Star History
 

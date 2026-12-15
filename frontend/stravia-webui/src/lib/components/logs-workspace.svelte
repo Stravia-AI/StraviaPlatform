@@ -4,6 +4,8 @@ import { onMount, tick, untrack } from 'svelte'
 import { SvelteSet } from 'svelte/reactivity'
 import { afterNavigate, beforeNavigate, snapshot } from '$app/navigation'
 import { page } from '$app/state'
+import { formatLogTime } from '#lib/format.js'
+import { interactionDisplayStatus } from '#lib/observation-chain-visibility.js'
 import { keyLabeler } from '#lib/key-label.js'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
 import { SvelteFlowProvider } from '@xyflow/svelte'
@@ -61,6 +63,7 @@ import ClientErrorTable from '#lib/components/client-error-table.svelte'
 import UpstreamErrorTable from '#lib/components/upstream-error-table.svelte'
 import PlatformErrorsPanel from '#lib/components/platform-errors-panel.svelte'
 import PageHeader from '#lib/components/page-header.svelte'
+import RoutePage from '#lib/components/route-page.svelte'
 import StatusIndicator from '#lib/components/status-indicator.svelte'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import SearchCombobox from '#lib/components/search-combobox.svelte'
@@ -418,6 +421,30 @@ const selectedOutputPreview = $derived(
 )
 // 画布常驻挂载：roots 短暂清空（如筛选重评）时只覆盖状态层，保留视口与布局 worker。
 const canvasEmpty = $derived(ws.canvasRoots.length === 0)
+let locatorOpen = $state(false)
+let locatorId = $state('')
+const inspectorLayout = $derived({
+  width: inspectorWidth,
+  containerWidth: workspaceWidth,
+  onwidthchange: (value: number) => (inspectorWidth = value),
+  onwidthcommit: (value: number) => (persistedInspectorWidth = value),
+  portalTarget: fullscreen ? workspaceEl : undefined,
+})
+
+function inspectInteraction(item: InteractionSummary): void {
+  if (item.id !== highlightId) clearHighlight()
+  void ws.selectInteraction(item)
+}
+
+function locateInteraction(id: string): void {
+  for (const root of ws.canvasRoots) {
+    const item = root.interactions.find((entry) => entry.id === id)
+    if (!item) continue
+    inspectInteraction(item)
+    void canvas?.focusNode(id)
+    return
+  }
+}
 const draftStartMs = $derived(new Date(draftStart).getTime())
 const draftEndMs = $derived(new Date(draftEnd).getTime())
 const validDraftRange = $derived(isValidObservationRange(draftStartMs, draftEndMs))
@@ -690,8 +717,45 @@ async function downloadBundle(): Promise<void> {
 {#snippet liveMeta()}
   <StatusIndicator
     compact
-    label={ws.streamConnected ? m.observation_live() : m.observation_reconnecting()}
-    tone={ws.streamConnected ? 'healthy' : 'neutral'} />
+    label={!ws.liveWindow
+      ? m.observation_fixed_range()
+      : ws.streamConnected
+        ? m.observation_live()
+        : m.observation_reconnecting()}
+    tone={ws.liveWindow && ws.streamConnected ? 'healthy' : 'neutral'} />
+  {#if ws.activeTab === 'interactions' && (ws.canvasRoots.length > 1 || ws.canvasRoots[0]?.interactions.length > 1)}
+    <Select.Root
+      type="single"
+      bind:open={locatorOpen}
+      bind:value={locatorId}
+      onOpenChangeComplete={(open) => {
+        if (!open && locatorId) {
+          locateInteraction(locatorId)
+          locatorId = ''
+        }
+      }}>
+      <Select.Trigger aria-label={m.observation_locate_interaction()}>
+        {m.observation_locate_interaction()}
+      </Select.Trigger>
+      <Select.Content>
+        {#if locatorOpen}
+          <Select.Group>
+            {#each ws.canvasRoots as root (root.id)}
+              {#each root.interactions as item (item.id)}
+                {@const name = item.first_model_display_name?.trim() || item.first_route_id}
+                <Select.Item value={item.id} label={name}>
+                  <span class="[overflow-wrap:anywhere]">
+                    {name} · {observationStatusLabel(interactionDisplayStatus(item))}
+                  </span>
+                  <span class="font-technical text-xs text-muted-foreground">{formatLogTime(item.started_at)}</span>
+                </Select.Item>
+              {/each}
+            {/each}
+          </Select.Group>
+        {/if}
+      </Select.Content>
+    </Select.Root>
+  {/if}
 {/snippet}
 
 {#snippet windowTrailing()}
@@ -737,7 +801,7 @@ async function downloadBundle(): Promise<void> {
   </div>
 {/snippet}
 
-<div class="route-page observation-page">
+<RoutePage variant="canvas">
   <PageHeader title={m.common_request_history()} meta={liveMeta} actions={headerActions} />
 
   {#if clearResult?.skipped_active}
@@ -821,10 +885,7 @@ async function downloadBundle(): Promise<void> {
               followPaused={ws.followPaused}
               newActivityAvailable={ws.hasNewActivity}
               fitProgress={ws.fitProgress}
-              onselect={(item: InteractionSummary) => {
-                if (item.id !== highlightId) clearHighlight()
-                void ws.selectInteraction(item)
-              }}
+              onselect={inspectInteraction}
               onloadmore={() => void ws.loadNextRootBatch()}
               onfitall={() => void ws.fitAll()}
               onmanualmove={() => ws.pauseFollow()}
@@ -862,7 +923,9 @@ async function downloadBundle(): Promise<void> {
         {/if}
         {#if ws.selectedInteraction}
           <ObservationInspector
-            portalTarget={fullscreen ? workspaceEl : undefined}
+            {...inspectorLayout}
+            canvas
+            selection={`interaction:${ws.selectedInteraction.id}`}
             interaction={ws.interactionDetail}
             liveBlocks={ws.selectedLiveBlocks}
             liveActive={ws.selectedLiveActive}
@@ -875,10 +938,6 @@ async function downloadBundle(): Promise<void> {
             onolder={ws.loadOlderEvents}
             {credentialHits}
             loading={ws.detailLoading}
-            width={inspectorWidth}
-            containerWidth={workspaceWidth}
-            onwidthchange={(value: number) => (inspectorWidth = value)}
-            onwidthcommit={(value: number) => (persistedInspectorWidth = value)}
             onclose={() => {
               clearHighlight()
               ws.closeInspector()
@@ -894,35 +953,42 @@ async function downloadBundle(): Promise<void> {
     {#if mountedTabs.has('client-errors') || ws.activeTab === 'client-errors'}
       {@const hidden = ws.activeTab !== 'client-errors'}
       <div class="error-list-view" {hidden} aria-hidden={hidden || undefined} inert={hidden || undefined}>
-        <h2 class="sr-only">{m.observation_client_errors()}</h2>
-        {#if ws.clientErrorError}
-          <RequestFailure
-            message={localizeBackendErrorMessage(ws.clientErrorError)}
-            retry={() => ws.loadClientErrors()}
-            retrying={ws.clientErrorLoading} />
-        {/if}
-        {#if ws.clientErrorLoading && ws.clientErrors.length === 0}
-          <div class="stage-state" role="status">{m.observation_loading_client_errors()}</div>
-        {:else if ws.clientErrors.length === 0 && !ws.clientErrorError}<Empty.Root class="flex-1">
-            <Empty.Header>
-              <Empty.Title>{m.observation_no_client_errors()}</Empty.Title><Empty.Description>
-                {m.observation_no_client_errors_description()}
-              </Empty.Description>
-            </Empty.Header>
-          </Empty.Root>
-        {:else if ws.clientErrors.length > 0}
-          <ClientErrorTable
-            items={ws.clientErrors}
-            loading={ws.clientErrorLoading}
-            onselect={(clientError: ClientErrorSummary) => void ws.selectClientError(clientError)} />
-        {/if}
-        {#if ws.clientErrorCursor}<div class="border-t p-3 text-center">
-            <Button variant="outline" disabled={ws.clientErrorLoading} onclick={() => void ws.loadClientErrors(false)}>
-              {ws.clientErrorLoading ? m.observation_loading_more() : m.observation_load_more()}
-            </Button>
-          </div>{/if}
+        <div class="error-results">
+          <h2 class="sr-only">{m.observation_client_errors()}</h2>
+          {#if ws.clientErrorError}
+            <RequestFailure
+              message={localizeBackendErrorMessage(ws.clientErrorError)}
+              retry={() => ws.loadClientErrors()}
+              retrying={ws.clientErrorLoading} />
+          {/if}
+          {#if ws.clientErrorLoading && ws.clientErrors.length === 0}
+            <div class="stage-state" role="status">{m.observation_loading_client_errors()}</div>
+          {:else if ws.clientErrors.length === 0 && !ws.clientErrorError}<Empty.Root class="flex-1">
+              <Empty.Header>
+                <Empty.Title>{m.observation_no_client_errors()}</Empty.Title><Empty.Description>
+                  {m.observation_no_client_errors_description()}
+                </Empty.Description>
+              </Empty.Header>
+            </Empty.Root>
+          {:else if ws.clientErrors.length > 0}
+            <ClientErrorTable
+              items={ws.clientErrors}
+              selected={ws.selectedClientError}
+              loading={ws.clientErrorLoading}
+              onselect={(clientError: ClientErrorSummary) => void ws.selectClientError(clientError)} />
+          {/if}
+          {#if ws.clientErrorCursor}<div class="border-t p-3 text-center">
+              <Button
+                variant="outline"
+                disabled={ws.clientErrorLoading}
+                onclick={() => void ws.loadClientErrors(false)}>
+                {ws.clientErrorLoading ? m.observation_loading_more() : m.observation_load_more()}
+              </Button>
+            </div>{/if}
+        </div>
         {#if ws.selectedClientError}<ObservationInspector
-            portalTarget={fullscreen ? workspaceEl : undefined}
+            {...inspectorLayout}
+            selection={`client:${ws.selectedClientError.kind}:${ws.selectedClientError.id}`}
             clientError={ws.clientErrorDetail}
             error={ws.clientErrorDetailError ? localizeBackendErrorMessage(ws.clientErrorDetailError) : undefined}
             onretry={() => void ws.refreshSelectedDetail()}
@@ -930,10 +996,6 @@ async function downloadBundle(): Promise<void> {
               ? () => void openErrorInteraction('client')
               : undefined}
             loading={ws.clientErrorDetailLoading}
-            width={inspectorWidth}
-            containerWidth={workspaceWidth}
-            onwidthchange={(value: number) => (inspectorWidth = value)}
-            onwidthcommit={(value: number) => (persistedInspectorWidth = value)}
             onclose={ws.closeInspector}
             onbundle={() => void downloadBundle()}
             {workerNames} />{/if}
@@ -942,38 +1004,42 @@ async function downloadBundle(): Promise<void> {
     {#if mountedTabs.has('upstream-errors') || ws.activeTab === 'upstream-errors'}
       {@const hidden = ws.activeTab !== 'upstream-errors'}
       <div class="error-list-view" {hidden} aria-hidden={hidden || undefined} inert={hidden || undefined}>
-        <h2 class="sr-only">{m.observation_upstream_errors()}</h2>
-        {#if ws.upstreamErrorError}
-          <RequestFailure
-            message={localizeBackendErrorMessage(ws.upstreamErrorError)}
-            retry={() => ws.loadUpstreamErrors()}
-            retrying={ws.upstreamErrorLoading} />
-        {/if}
-        {#if ws.upstreamErrorLoading && ws.upstreamErrors.length === 0}
-          <div class="stage-state" role="status">{m.observation_loading_upstream_errors()}</div>
-        {:else if ws.upstreamErrors.length === 0 && !ws.upstreamErrorError}<Empty.Root class="flex-1">
-            <Empty.Header>
-              <Empty.Title>{m.observation_no_upstream_errors()}</Empty.Title><Empty.Description>
-                {m.observation_no_upstream_errors_description()}
-              </Empty.Description>
-            </Empty.Header>
-          </Empty.Root>
-        {:else if ws.upstreamErrors.length > 0}
-          <UpstreamErrorTable
-            items={ws.upstreamErrors}
-            loading={ws.upstreamErrorLoading}
-            onselect={(upstreamError: UpstreamErrorSummary) => void ws.selectUpstreamError(upstreamError)} />
-        {/if}
-        {#if ws.upstreamErrorCursor}<div class="border-t p-3 text-center">
-            <Button
-              variant="outline"
-              disabled={ws.upstreamErrorLoading}
-              onclick={() => void ws.loadUpstreamErrors(false)}>
-              {ws.upstreamErrorLoading ? m.observation_loading_more() : m.observation_load_more()}
-            </Button>
-          </div>{/if}
+        <div class="error-results">
+          <h2 class="sr-only">{m.observation_upstream_errors()}</h2>
+          {#if ws.upstreamErrorError}
+            <RequestFailure
+              message={localizeBackendErrorMessage(ws.upstreamErrorError)}
+              retry={() => ws.loadUpstreamErrors()}
+              retrying={ws.upstreamErrorLoading} />
+          {/if}
+          {#if ws.upstreamErrorLoading && ws.upstreamErrors.length === 0}
+            <div class="stage-state" role="status">{m.observation_loading_upstream_errors()}</div>
+          {:else if ws.upstreamErrors.length === 0 && !ws.upstreamErrorError}<Empty.Root class="flex-1">
+              <Empty.Header>
+                <Empty.Title>{m.observation_no_upstream_errors()}</Empty.Title><Empty.Description>
+                  {m.observation_no_upstream_errors_description()}
+                </Empty.Description>
+              </Empty.Header>
+            </Empty.Root>
+          {:else if ws.upstreamErrors.length > 0}
+            <UpstreamErrorTable
+              items={ws.upstreamErrors}
+              selected={ws.selectedUpstreamError}
+              loading={ws.upstreamErrorLoading}
+              onselect={(upstreamError: UpstreamErrorSummary) => void ws.selectUpstreamError(upstreamError)} />
+          {/if}
+          {#if ws.upstreamErrorCursor}<div class="border-t p-3 text-center">
+              <Button
+                variant="outline"
+                disabled={ws.upstreamErrorLoading}
+                onclick={() => void ws.loadUpstreamErrors(false)}>
+                {ws.upstreamErrorLoading ? m.observation_loading_more() : m.observation_load_more()}
+              </Button>
+            </div>{/if}
+        </div>
         {#if ws.selectedUpstreamError}<ObservationInspector
-            portalTarget={fullscreen ? workspaceEl : undefined}
+            {...inspectorLayout}
+            selection={`upstream:${ws.selectedUpstreamError.id}`}
             upstreamError={ws.upstreamErrorDetail}
             error={ws.upstreamErrorDetailError ? localizeBackendErrorMessage(ws.upstreamErrorDetailError) : undefined}
             onretry={() => void ws.refreshSelectedDetail()}
@@ -981,10 +1047,6 @@ async function downloadBundle(): Promise<void> {
               ? () => void openErrorInteraction('upstream')
               : undefined}
             loading={ws.upstreamErrorDetailLoading}
-            width={inspectorWidth}
-            containerWidth={workspaceWidth}
-            onwidthchange={(value: number) => (inspectorWidth = value)}
-            onwidthcommit={(value: number) => (persistedInspectorWidth = value)}
             onclose={ws.closeInspector}
             onbundle={() => void downloadBundle()}
             {workerNames} />{/if}
@@ -996,6 +1058,7 @@ async function downloadBundle(): Promise<void> {
       <div class="error-list-view" {hidden} aria-hidden={hidden || undefined} inert={hidden || undefined}>
         <h2 class="sr-only">{m.observation_platform_errors()}</h2>
         <PlatformErrorsPanel
+          {inspectorLayout}
           initialOpId={page.url.searchParams.get('op')}
           initialDomain={page.url.searchParams.get('domain')}
           initialSubjectId={page.url.searchParams.get('subject_id')}
@@ -1007,7 +1070,7 @@ async function downloadBundle(): Promise<void> {
       </div>
     {/if}
   </section>
-</div>
+</RoutePage>
 
 <Dialog.Root bind:open={rangeOpen}>
   <Dialog.Content portalProps={{ to: fullscreen ? workspaceEl : undefined }}>
@@ -1249,11 +1312,6 @@ async function downloadBundle(): Promise<void> {
     }} />{/if}
 
 <style>
-.observation-page {
-  min-height: 0;
-  /* 与壳层保持一致：扣除标题栏、内容内边距和桌面底部沟槽。 */
-  height: calc(100svh - 5rem);
-}
 .observation-workspace {
   position: relative;
   display: flex;
@@ -1261,20 +1319,19 @@ async function downloadBundle(): Promise<void> {
   flex-direction: column;
   min-height: 0;
   overflow: hidden;
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
   background: var(--background);
 }
 .workspace-toolbar {
   display: flex;
+  min-width: 0;
   flex-shrink: 0;
-  min-height: 3.5rem;
+  min-height: 3rem;
   align-items: center;
   justify-content: space-between;
-  gap: 1rem;
+  gap: 0.75rem;
   flex-wrap: wrap;
   border-bottom: 1px solid var(--border);
-  padding: 0.55rem 0.75rem;
+  padding-block: 0.5rem;
 }
 .toolbar-tabs {
   display: flex;
@@ -1297,13 +1354,15 @@ async function downloadBundle(): Promise<void> {
 }
 .canvas-stage {
   position: relative;
+  display: flex;
   flex: 1;
   min-height: 0;
   overflow: hidden;
 }
 .canvas-host {
-  position: absolute;
-  inset: 0;
+  position: relative;
+  flex: 1;
+  min-width: 0;
   z-index: 0;
 }
 .canvas-refresh-error {
@@ -1332,7 +1391,12 @@ async function downloadBundle(): Promise<void> {
   background: var(--background);
 }
 .error-list-view {
-  position: relative;
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+.error-results {
+  min-width: 0;
   display: flex;
   flex: 1;
   flex-direction: column;
@@ -1343,18 +1407,18 @@ async function downloadBundle(): Promise<void> {
 .error-list-view[hidden] {
   display: none;
 }
-.error-list-view > .border-t {
+.error-list-view :global(:is(li, tr):has(button[aria-current='true'][data-observation-key])) {
+  background: var(--accent);
+}
+.error-results > .border-t {
   flex-shrink: 0;
 }
-.error-list-view > .stage-state {
+.error-results > .stage-state {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
 }
-@media (max-width: 767px) {
-  .observation-page {
-    height: calc(100svh - 4.5rem);
-  }
+@container route-page (width < 48rem) {
   .workspace-toolbar {
     align-items: stretch;
     flex-direction: column;

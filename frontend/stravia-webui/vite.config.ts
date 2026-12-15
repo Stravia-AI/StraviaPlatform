@@ -82,7 +82,7 @@ function extensionTailwindSourcePlugin(extDir: string, appCssPath: string): Plug
  */
 export function stripLegacyFontFallbacks(css: string): string {
   return css.replace(/@font-face\s*\{[^}]*\}/g, (block) => {
-    if (!/font-family\s*:\s*['"]?(?:KaTeX_|Sora\b|Instrument Sans\b|Spline Sans Mono\b)/.test(block)) return block
+    if (!/font-family\s*:\s*['"]?(?:KaTeX_|IBM Plex Sans\b|IBM Plex Mono\b)/.test(block)) return block
     if (!/format\(\s*['"]?woff2['"]?\s*\)/i.test(block)) return block
     return block.replace(/src\s*:([^;}]+)/gi, (srcMatch, rawValue: string) => {
       const kept = rawValue

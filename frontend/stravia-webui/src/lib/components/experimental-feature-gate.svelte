@@ -1,4 +1,5 @@
 <script lang="ts">
+import RoutePage from '#lib/components/route-page.svelte'
 import * as m from '#lib/paraglide/messages.js'
 import { resolve } from '$app/paths'
 import type { Snippet } from 'svelte'
@@ -26,7 +27,7 @@ const featureLabel = $derived(getExperimentalFeature(feature)?.label() ?? featur
 {#if enabled}
   {@render children()}
 {:else}
-  <div class="route-page route-page-empty" data-slot="experimental-feature-gate" data-feature={feature}>
+  <RoutePage empty data-slot="experimental-feature-gate" data-feature={feature}>
     <PageHeader title={featureLabel} />
 
     <Empty.Root class="mx-auto my-auto w-full max-w-xl py-10">
@@ -42,5 +43,5 @@ const featureLabel = $derived(getExperimentalFeature(feature)?.label() ?? featur
         </Button>
       </Empty.Content>
     </Empty.Root>
-  </div>
+  </RoutePage>
 {/if}

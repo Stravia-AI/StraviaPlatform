@@ -9,6 +9,7 @@ import type {
   WorkerSummaryView,
 } from '#lib/types.js'
 
+/** First known reason an enabled target cannot accept new requests. */
 export type TargetUnavailableReason =
   | 'provider_disabled'
   | 'credential_invalid'
@@ -16,6 +17,7 @@ export type TargetUnavailableReason =
   | 'allowance_suspended'
   | 'worker_disabled'
   | 'worker_offline'
+  | 'worker_not_accepting'
   | 'purpose_mismatch'
 
 export type PreferredDestination =
@@ -53,6 +55,7 @@ function unavailableReason(
     if (!worker) return 'backend_missing'
     if (worker.admin_state === 'disabled' || worker.admin_state === 'revoked') return 'worker_disabled'
     if (worker.connection_state === 'offline') return 'worker_offline'
+    if (worker.admin_state !== 'active' || worker.connection_state !== 'online') return 'worker_not_accepting'
     return null
   }
   const provider = providers.get(target.provider_id)
@@ -82,6 +85,7 @@ export function summarizeRouteDestinations(
     allowance_suspended: 0,
     worker_disabled: 0,
     worker_offline: 0,
+    worker_not_accepting: 0,
     purpose_mismatch: 0,
   }
   const preferredIndex = lanes.findIndex((lane) => lane.some(({ reason }) => reason === null))
@@ -147,74 +151,20 @@ export function routeDestinationSeverity(summary: RouteDestinationSummary): numb
   return 0
 }
 
-export interface RouteDestinationText {
-  primary: string
-  details: { text: string; tone: 'warning' | 'muted' }[]
-}
-
-function strategyLabel(strategy: RouteSelectionStrategy): string {
-  return strategy === 'latency_preference' ? m.model_editor_latency_preference() : m.model_editor_traffic_equalization()
-}
-
-export function formatRouteDestinations(summary: RouteDestinationSummary): RouteDestinationText {
-  const { preferred } = summary
-  if (!preferred) {
-    const {
-      credential_invalid,
-      account_held,
-      provider_disabled,
-      allowance_suspended,
-      worker_disabled,
-      worker_offline,
-      purpose_mismatch,
-    } = summary.unavailableReasons
-    const details: RouteDestinationText['details'] = []
-    if (credential_invalid > 0) {
-      details.push({ text: m.models_destinations_credential_invalid({ count: credential_invalid }), tone: 'muted' })
-    }
-    if (account_held > 0) {
-      details.push({ text: m.models_destinations_account_held({ count: account_held }), tone: 'muted' })
-    }
-    if (provider_disabled > 0) {
-      details.push({ text: m.models_destinations_provider_disabled({ count: provider_disabled }), tone: 'muted' })
-    }
-    if (allowance_suspended > 0) {
-      details.push({ text: m.models_destinations_allowance_suspended({ count: allowance_suspended }), tone: 'muted' })
-    }
-    if (worker_disabled > 0) {
-      details.push({ text: m.models_destinations_worker_disabled({ count: worker_disabled }), tone: 'muted' })
-    }
-    if (worker_offline > 0) {
-      details.push({ text: m.models_destinations_worker_offline({ count: worker_offline }), tone: 'muted' })
-    }
-    if (purpose_mismatch > 0) {
-      details.push({ text: m.route_purpose_mismatch(), tone: 'warning' })
-    }
-    return { primary: m.models_destinations_none_available(), details }
-  }
-
-  const details: RouteDestinationText['details'] = []
-  if (summary.skippedLayers === 1) {
-    details.push({ text: m.models_destinations_first_layer_unavailable(), tone: 'warning' })
-  } else if (summary.skippedLayers > 1) {
-    details.push({ text: m.models_destinations_layers_unavailable({ last: summary.skippedLayers }), tone: 'warning' })
-  }
-  if (summary.fallbackLayers > 0) {
-    details.push({
-      text: m.models_destinations_fallback({ layers: summary.fallbackLayers, targets: summary.fallbackTargets }),
-      tone: 'muted',
-    })
-  }
-  if (summary.unavailableTargets > 0) {
-    details.push({ text: m.models_destinations_unavailable({ count: summary.unavailableTargets }), tone: 'muted' })
-  }
-  return {
-    primary:
-      preferred.kind === 'single'
-        ? preferred.backendKind === 'worker' && preferred.engineId
-          ? `${preferred.modelName} · ${preferred.providerName} (${preferred.engineId})`
-          : `${preferred.modelName} · ${preferred.providerName}`
-        : m.models_destinations_multiple({ count: preferred.count, strategy: strategyLabel(preferred.strategy) }),
-    details,
-  }
+/** 已确认全不可用时的归因，只返回计数，不暴露目标身份。 */
+export function destinationFailureLabels(reasons: RouteDestinationSummary['unavailableReasons']): string[] {
+  const labels: string[] = []
+  if (reasons.credential_invalid)
+    labels.push(m.models_destinations_credential_invalid({ count: reasons.credential_invalid }))
+  if (reasons.account_held) labels.push(m.models_destinations_account_held({ count: reasons.account_held }))
+  if (reasons.provider_disabled)
+    labels.push(m.models_destinations_provider_disabled({ count: reasons.provider_disabled }))
+  if (reasons.allowance_suspended)
+    labels.push(m.models_destinations_allowance_suspended({ count: reasons.allowance_suspended }))
+  if (reasons.worker_disabled) labels.push(m.models_destinations_worker_disabled({ count: reasons.worker_disabled }))
+  if (reasons.worker_offline) labels.push(m.models_destinations_worker_offline({ count: reasons.worker_offline }))
+  if (reasons.worker_not_accepting)
+    labels.push(m.models_destinations_worker_not_accepting({ count: reasons.worker_not_accepting }))
+  if (reasons.purpose_mismatch) labels.push(m.route_purpose_mismatch())
+  return labels
 }

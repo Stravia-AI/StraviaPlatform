@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 
 import { setLocale } from '../src/lib/paraglide/runtime'
 import {
-  formatRouteDestinations,
+  destinationFailureLabels,
   routeDestinationSeverity,
   summarizeRouteDestinations,
 } from '../src/lib/route-destinations'
@@ -220,6 +220,7 @@ describe('summarizeRouteDestinations', () => {
       purpose_mismatch: 0,
       worker_disabled: 0,
       worker_offline: 0,
+      worker_not_accepting: 0,
     })
     expect(routeDestinationSeverity(summary)).toBe(3)
   })
@@ -289,16 +290,9 @@ describe('summarizeRouteDestinations', () => {
 
     try {
       await setLocale('en-US', { reload: false })
-      expect(formatRouteDestinations(allHeld)).toEqual({
-        primary: 'No available destination',
-        details: [{ text: 'Account on hold: 2', tone: 'muted' }],
-      })
-
+      expect(destinationFailureLabels(allHeld.unavailableReasons)).toEqual(['Account on hold: 2'])
       await setLocale('zh-CN', { reload: false })
-      expect(formatRouteDestinations(allHeld)).toEqual({
-        primary: '没有可用的请求目标',
-        details: [{ text: '账号挂起 2', tone: 'muted' }],
-      })
+      expect(destinationFailureLabels(allHeld.unavailableReasons)).toEqual(['账号挂起 2'])
     } finally {
       await setLocale('en-US', { reload: false })
     }

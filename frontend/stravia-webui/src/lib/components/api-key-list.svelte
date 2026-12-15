@@ -14,11 +14,12 @@ import { admin, currencyQueryOptions } from '#lib/admin-client.js'
 import { getConnectSetup } from '#lib/connect-setup.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { getDataTableLabels } from '#lib/data-table-labels.js'
-import { formatLogTime } from '#lib/format.js'
+import { formatLogTime, formatMinuteTime, formatMonthDay, formatNumber } from '#lib/format.js'
 import { displayCurrency, formatCostAmount } from '#lib/money.js'
 import type { ApiKey, Project } from '#lib/types.js'
 import ApiKeyEditor from '#lib/components/api-key-editor.svelte'
 import PageHeader from '#lib/components/page-header.svelte'
+import RoutePage from '#lib/components/route-page.svelte'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import StatusIndicator from '#lib/components/status-indicator.svelte'
 import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js'
@@ -27,11 +28,18 @@ import {
   DataTable,
   createDataTableColumnHelper,
   type DataTableCellContext,
+  type DataTableController,
   type DataTableRowPointerEvent,
 } from '#lib/components/ui/data-table/index.js'
 import * as DropdownMenu from '#lib/components/ui/dropdown-menu/index.js'
 import * as Empty from '#lib/components/ui/empty/index.js'
-import { Input } from '#lib/components/ui/input/index.js'
+import CopyIcon from '@lucide/svelte/icons/copy'
+import KeyRoundIcon from '@lucide/svelte/icons/key-round'
+import { copyText } from '#lib/clipboard.js'
+import { liveStatsWindow } from '#lib/stats-window.js'
+import ResourceToolbar from '#lib/components/resource-toolbar.svelte'
+import ResourceNoResults from '#lib/components/resource-no-results.svelte'
+import { createResourceSearch, enabledFilter } from '#lib/resource-search.svelte.js'
 import * as Select from '#lib/components/ui/select/index.js'
 import { Skeleton } from '#lib/components/ui/skeleton/index.js'
 
@@ -60,44 +68,36 @@ function filterByProject(value: string) {
 }
 const projectsQuery = createQuery(() => ({ queryKey: ['projects'], queryFn: admin.projects.list, enabled: !project }))
 const projects = $derived(projectsQuery.data ?? [])
-const pageSize = 25
-let offset = $state(0)
-let search = $state('')
-let searchTimer: ReturnType<typeof setTimeout> | undefined
+const scopeId = $derived(projectId ?? filterProjectId)
 let editorRequest = 0
 let disposed = false
+let now = $state(Date.now())
+onMount(() => {
+  const timer = setInterval(() => (now = Date.now()), 30_000)
+  return () => clearInterval(timer)
+})
 onDestroy(() => {
   disposed = true
-  clearTimeout(searchTimer)
 })
-function searchKeys(value: string) {
-  clearTimeout(searchTimer)
-  searchTimer = setTimeout(() => {
-    offset = 0
-    search = value.trim()
-  }, 200)
-}
+// Match the complete authorized set locally. Never send typed text to the API or its query cache.
 const apiKeysQuery = createQuery(() => {
-  const id = projectId
-  const filter = filterProjectId
-  const term = search
-  const start = offset
+  const id = scopeId
   return {
-    queryKey:
-      id !== undefined
-        ? ['api-keys', { projectId: id, search: term, offset: start, limit: pageSize }]
-        : filter
-          ? ['api-keys', { projectId: filter }]
-          : ['api-keys'],
-    queryFn: async () =>
-      id !== undefined
-        ? admin.apiKeys.page(id, term, pageSize, start)
-        : filter
-          ? admin.apiKeys.listByProject(filter)
-          : admin.apiKeys.list(),
+    queryKey: id !== undefined ? ['api-keys', { projectId: id }] : ['api-keys'],
+    queryFn: () => (id !== undefined ? admin.apiKeys.listByProject(id) : admin.apiKeys.list()),
     staleTime: 0,
   }
 })
+const activityQuery = createQuery(() => {
+  const id = scopeId
+  return {
+    queryKey: ['stats-api-keys', '24h', id],
+    queryFn: () => admin.stats.apiKeys(liveStatsWindow(86_400_000), id),
+    enabled: !!apiKeysQuery.data?.length,
+    refetchInterval: 30_000,
+  }
+})
+const activityById = $derived(new Map(activityQuery.data?.map((item) => [item.api_key_id, item])))
 const currencyQuery = createQuery(() => currencyQueryOptions())
 const display = $derived(displayCurrency(currencyQuery.data ?? null))
 let editorOpen = $state(false)
@@ -107,44 +107,61 @@ let deleteTarget = $state<ApiKey>()
 let deleteOpen = $state(false)
 let actingKeyId = $state<string>()
 
-const result = $derived(apiKeysQuery.data)
-const apiKeys = $derived(Array.isArray(result) ? result : (result?.items ?? []))
-const total = $derived(Array.isArray(result) ? result.length : (result?.total ?? 0))
+const apiKeys = $derived(apiKeysQuery.data ?? [])
+let table = $state<DataTableController<ApiKey>>()
+let pagination = $state({ pageIndex: 0, pageSize: 25 })
+const projectNames = $derived(new Map(projects.map((item) => [item.id, item.name])))
+function owner(key: ApiKey) {
+  return project?.name || key.project_name || projectNames.get(key.project_id) || key.project_id
+}
+const search = createResourceSearch({
+  scope: () => (project ? 'projects/' + project.id + '/api-keys' : 'admin/api-keys/' + (filterProjectId ?? '')),
+  rows: () => apiKeys,
+  text: (key) => key.name + ' ' + owner(key) + ' ' + key.project_id,
+  filters: () => [
+    {
+      id: 'rpm',
+      label: m.api_keys_limits(),
+      options: [
+        { id: 'limited', label: m.api_keys_limited(), quick: true },
+        { id: 'unlimited', label: m.api_keys_unlimited(), quick: true },
+      ],
+      values: (key) => (key.rpm_limit == null ? 'unlimited' : 'limited'),
+    },
+    enabledFilter(apiKeys, (key) => key.is_enabled),
+  ],
+})
+const visibleKeys = $derived(
+  table
+    ?.getTable()
+    .getCenterRows()
+    .map((row) => row.original) ?? search.rows,
+)
 const selectedProjectFilterLabel = $derived(
   filterProjectId
     ? (projects.find((item) => item.id === filterProjectId)?.name ?? filterProjectId)
     : m.api_keys_filter_all_projects(),
 )
-const resourcesEmpty = $derived(
-  !filterProjectId &&
-    !search &&
-    !offset &&
-    !apiKeysQuery.isPending &&
-    apiKeysQuery.data !== undefined &&
-    apiKeys.length === 0,
-)
+const resourcesEmpty = $derived(!filterProjectId && apiKeysQuery.data?.length === 0)
 const tableLabels = $derived(getDataTableLabels())
 const apiKeyColumnHelper = createDataTableColumnHelper<ApiKey>()
 const columns = apiKeyColumnHelper.columns([
   apiKeyColumnHelper.accessor('name', {
     header: () => m.common_name(),
-    meta: { label: () => m.common_name(), cellClass: 'font-medium', width: 'fill' },
+    cell: (context) => renderSnippet(nameCell, context),
+    enableHiding: false,
+    meta: { label: () => m.common_name(), cellClass: 'whitespace-normal', width: 'fill' },
     size: 160,
   }),
-  apiKeyColumnHelper.accessor((apiKey) => apiKey.project_name || apiKey.project_id, {
+  apiKeyColumnHelper.accessor(owner, {
     id: 'project',
     header: () => m.api_keys_project(),
     cell: (context) => renderSnippet(projectCell, context),
     meta: { label: () => m.api_keys_project(), width: 'compact' },
-    size: 160,
+    size: 132,
   }),
-  apiKeyColumnHelper.accessor('key', {
-    header: () => m.api_keys_masked_secret(),
-    cell: (context) => renderSnippet(maskedKeyCell, context),
-    meta: { label: () => m.api_keys_masked_secret(), width: 'compact' },
-    size: 170,
-  }),
-  apiKeyColumnHelper.accessor((apiKey) => limitsLabel(apiKey), {
+  apiKeyColumnHelper.accessor('rpm_limit', {
+    cell: (context) => limitsLabel(context.row.original),
     id: 'limits',
     header: () => m.api_keys_limits(),
     meta: {
@@ -152,7 +169,7 @@ const columns = apiKeyColumnHelper.columns([
       cellClass: 'font-technical whitespace-normal text-xs leading-5 text-muted-foreground tabular-nums',
       width: 'compact',
     },
-    size: 190,
+    size: 102,
   }),
   apiKeyColumnHelper.accessor(
     (apiKey) => (apiKey.spend_available == null ? Infinity : Number(apiKey.spend_available)),
@@ -162,27 +179,27 @@ const columns = apiKeyColumnHelper.columns([
       cell: (context) => balanceLabel(context.row.original),
       meta: {
         label: () => m.api_keys_available_balance(),
-        cellClass: 'font-technical whitespace-nowrap tabular-nums',
+        cellClass: 'font-technical whitespace-normal wrap-anywhere tabular-nums',
         width: 'compact',
       },
-      size: 140,
+      size: 124,
     },
   ),
   apiKeyColumnHelper.accessor('expires_at', {
     header: () => m.api_keys_expires(),
-    cell: (context) => expirationLabel(context.getValue()),
+    cell: (context) => renderSnippet(expiryCell, context),
     meta: {
       label: () => m.api_keys_expires(),
-      cellClass: 'font-technical whitespace-nowrap text-xs tabular-nums',
+      cellClass: 'font-technical whitespace-normal wrap-anywhere text-xs tabular-nums',
       width: 'compact',
     },
-    size: 160,
+    size: 112,
   }),
   apiKeyColumnHelper.accessor('is_enabled', {
     header: () => m.common_status(),
     cell: (context) => renderSnippet(apiKeyStatusCell, context),
     meta: { label: () => m.common_status(), width: 'compact' },
-    size: 120,
+    size: 110,
   }),
   apiKeyColumnHelper.display({
     id: 'actions',
@@ -191,22 +208,18 @@ const columns = apiKeyColumnHelper.columns([
     enableHiding: false,
     enableSorting: false,
     meta: { label: () => m.common_actions(), align: 'end', exportable: false, width: 'compact' },
-    size: 64,
+    size: 88,
   }),
 ])
 
-const apiKeyColumns = $derived(
-  project
-    ? columns.filter((column) => column.id !== 'project').map((column) => ({ ...column, enableSorting: false }))
-    : columns,
-)
+const apiKeyColumns = $derived(project ? columns.filter((column) => column.id !== 'project') : columns)
 
 function getApiKeyRowId(apiKey: ApiKey): string {
   return apiKey.id
 }
 
 function maskedKey(key: string): string {
-  return key.length <= 14 ? '••••••••••••' : `${key.slice(0, 6)}••••••••${key.slice(-4)}`
+  return !key || key.length <= 14 ? '' : `${key.slice(0, 6)}••••••••${key.slice(-4)}`
 }
 
 function expirationLabel(expiresAt: string | null | undefined): string {
@@ -238,6 +251,12 @@ function openCreate(): void {
   void openEditor()
 }
 
+async function recoverKeyDetail(error: unknown) {
+  if (disposed) return
+  toast.error(localizeBackendErrorMessage(error))
+  await apiKeysQuery.refetch()
+}
+
 async function openEditor(apiKey?: ApiKey, id = apiKey?.id): Promise<void> {
   const request = ++editorRequest
   try {
@@ -248,8 +267,7 @@ async function openEditor(apiKey?: ApiKey, id = apiKey?.id): Promise<void> {
     editorOpen = true
   } catch (error) {
     if (disposed || request !== editorRequest) return
-    if (!disposed) toast.error(localizeBackendErrorMessage(error))
-    await apiKeysQuery.refetch()
+    await recoverKeyDetail(error)
   }
 }
 
@@ -276,7 +294,6 @@ async function deleteKey(): Promise<void> {
   try {
     await admin.apiKeys.delete(deleteTarget.id, projectId)
     await queryClient.invalidateQueries({ queryKey: ['api-keys'] })
-    if (offset && apiKeys.length === 0) offset -= pageSize
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: ['projects'] }),
       queryClient.invalidateQueries({ queryKey: ['project'] }),
@@ -295,11 +312,13 @@ async function deleteKey(): Promise<void> {
 <svelte:head><title>{m.api_keys_api_keys()} · Stravia</title></svelte:head>
 
 {#snippet createKeyAction()}
-  <div class="flex items-center gap-2">
+  <div class="flex min-w-0 flex-wrap items-center gap-2">
     {#if !project && projects.length > 0}
       <Select.Root type="single" value={filterProjectId ?? '__all__'} onValueChange={filterByProject}>
-        <Select.Trigger class="h-8 w-44 text-xs" aria-label={m.api_keys_project()}>
-          <span class="truncate">{selectedProjectFilterLabel}</span>
+        <Select.Trigger
+          class="h-auto min-h-(--resource-control-height) w-44 max-w-full text-xs"
+          aria-label={m.api_keys_project()}>
+          <span class="whitespace-normal wrap-anywhere">{selectedProjectFilterLabel}</span>
         </Select.Trigger>
         <Select.Content>
           <Select.Item value="__all__" label={m.api_keys_filter_all_projects()}>
@@ -316,6 +335,31 @@ async function deleteKey(): Promise<void> {
 {/snippet}
 
 {#snippet keyActions(apiKey: ApiKey)}
+  {#if apiKey.key}
+    <Button
+      size="icon-sm"
+      variant="ghost"
+      aria-label={m.api_keys_copy({ name: apiKey.name })}
+      onclick={async (event: MouseEvent & { currentTarget: HTMLElement }) => {
+        const trigger = event.currentTarget
+        let detail = apiKey
+        try {
+          if (projectId) detail = await admin.apiKeys.get(projectId, apiKey.id)
+        } catch (error) {
+          return recoverKeyDetail(error)
+        }
+        if (disposed) return
+        if (!detail.key) return toast.error(m.api_key_editor_not_copy_api_key())
+        try {
+          await copyText(detail.key, trigger)
+          toast.success(m.api_key_editor_api_key_copied())
+        } catch {
+          toast.error(m.api_key_editor_not_copy_api_key())
+        }
+      }}>
+      <CopyIcon />
+    </Button>
+  {/if}
   <DropdownMenu.Root>
     <DropdownMenu.Trigger>
       {#snippet child({ props })}
@@ -351,19 +395,69 @@ async function deleteKey(): Promise<void> {
   {@const apiKey = context.row.original}
   <a
     href={resolve('/projects/[id]', { id: apiKey.project_id })}
-    class="inline-flex items-center truncate text-sm text-foreground underline-offset-2 hover:underline">
-    {apiKey.project_name || apiKey.project_id}
+    class="inline-flex items-center text-sm whitespace-normal wrap-anywhere underline-offset-2 hover:underline">
+    {owner(apiKey)}
   </a>
 {/snippet}
 
-{#snippet maskedKeyCell(context: DataTableCellContext<ApiKey>)}
-  <span class="font-technical text-xs" aria-label={m.api_keys_masked_api_key()}>
-    {maskedKey(context.row.original.key)}
+{#snippet activity(apiKey: ApiKey)}
+  {@const stats = activityById.get(apiKey.id)}
+  <span class="text-xs leading-4 text-muted-foreground tabular-nums">
+    {#if activityQuery.isPending}
+      {m.common_loading()}
+    {:else if activityQuery.error}
+      {m.api_keys_activity_unavailable()}
+    {:else if !stats || stats.request_count === 0}
+      {m.api_keys_not_used()}
+    {:else}
+      {m.api_keys_requests({ count: formatNumber(stats.request_count) })}
+      {#if stats.last_used_at}
+        · {m.api_keys_last_used({
+          time: formatMonthDay(stats.last_used_at) + ' ' + formatMinuteTime(stats.last_used_at),
+        })}{/if}
+    {/if}
   </span>
 {/snippet}
 
+{#snippet identity(apiKey: ApiKey)}
+  {@const mask = maskedKey(apiKey.key)}
+  <button
+    type="button"
+    class="cursor-pointer text-start text-sm font-medium whitespace-normal wrap-anywhere hover:underline"
+    onclick={() => void openEditor(apiKey)}>
+    {apiKey.name || apiKey.id}
+  </button>
+  {#if mask}<span class="font-technical text-xs text-muted-foreground" aria-label={m.api_keys_masked_api_key()}>
+      {mask}
+    </span>{/if}
+{/snippet}
+
+{#snippet nameCell(context: DataTableCellContext<ApiKey>)}
+  <div class="flex items-start gap-2">
+    <span class="grid size-7 shrink-0 place-items-center rounded-md bg-accent text-primary">
+      <KeyRoundIcon class="size-4" />
+    </span>
+    <div class="flex min-w-0 flex-col items-start gap-1">
+      <div class="flex flex-wrap items-center gap-x-2">{@render identity(context.row.original)}</div>
+      {@render activity(context.row.original)}
+    </div>
+  </div>
+{/snippet}
+
+{#snippet expiryCell(context: DataTableCellContext<ApiKey>)}
+  {@render expiry(context.row.original)}
+{/snippet}
+{#snippet expiry(apiKey: ApiKey)}
+  {#if apiKey.expires_at && Date.parse(apiKey.expires_at) <= now}
+    <StatusIndicator compact tone="warning" label={m.api_keys_expired()} />
+  {/if}
+  <span>{expirationLabel(apiKey.expires_at)}</span>
+{/snippet}
+
 {#snippet apiKeyStatusCell(context: DataTableCellContext<ApiKey>)}
-  {@const apiKey = context.row.original}
+  {@render status(context.row.original)}
+{/snippet}
+{#snippet status(apiKey: ApiKey)}
   <StatusIndicator
     compact
     label={apiKey.is_enabled ? m.common_enabled_status() : m.common_disabled_status()}
@@ -374,27 +468,20 @@ async function deleteKey(): Promise<void> {
   <div class="flex justify-end gap-1">{@render keyActions(context.row.original)}</div>
 {/snippet}
 
-<div class={['route-page api-keys-page', { 'route-page-empty': resourcesEmpty }]}>
+<RoutePage resource="list" variant="table" empty={resourcesEmpty}>
   <PageHeader
     title={m.api_keys_api_keys()}
-    description={project ? m.projects_api_keys_description() : undefined}
     actions={!resourcesEmpty && (project || filterProjectId || apiKeys.length) ? createKeyAction : undefined} />
 
-  <section class="route-section api-keys-workspace" aria-labelledby="api-key-table-title">
+  <section class={['route-section', !resourcesEmpty && 'route-table-workspace']} aria-labelledby="api-key-table-title">
     <h2 id="api-key-table-title" class="sr-only">{m.api_keys_client_credentials()}</h2>
 
-    {#if project && !resourcesEmpty}
-      <div class="mb-3 flex min-w-0 items-center gap-3">
-        <Input
-          type="search"
-          class="max-w-sm"
-          aria-label={m.api_keys_search()}
-          placeholder={m.api_keys_search()}
-          oninput={(event: Event & { currentTarget: HTMLInputElement }) => searchKeys(event.currentTarget.value)} />
-        {#if result}<span class="shrink-0 text-sm text-muted-foreground tabular-nums">
-            {m.api_keys_total({ count: total })}
-          </span>{/if}
-      </div>
+    {#if activityQuery.error && apiKeys.length}
+      <RequestFailure
+        title={m.api_keys_activity_unavailable()}
+        message={localizeBackendErrorMessage(activityQuery.error)}
+        retry={() => activityQuery.refetch()}
+        retrying={activityQuery.isFetching} />
     {/if}
     {#if apiKeysQuery.error}
       <RequestFailure
@@ -417,72 +504,66 @@ async function deleteKey(): Promise<void> {
           <Button onclick={openCreate}>{m.api_keys_create_first_api_key()}</Button>
         </Empty.Content>
       </Empty.Root>
-    {:else if result && !apiKeys.length}
+    {:else if apiKeysQuery.data && !apiKeys.length}
       <Empty.Root><Empty.Header><Empty.Title>{m.api_keys_no_matches()}</Empty.Title></Empty.Header></Empty.Root>
     {:else if apiKeysQuery.data !== undefined}
+      <div class="mb-3">
+        <ResourceToolbar {search} {table} columns="table" label={m.api_keys_search()} />
+      </div>
+      {#snippet empty()}<ResourceNoResults {search} />{/snippet}
       <div class="route-desktop-table min-h-0 flex-1">
         <DataTable
           workbench
-          data={apiKeys}
+          bind:this={table}
+          data={search.rows}
+          {empty}
+          size="small"
+          paginator={!!project && (search.rows.length > 25 || pagination.pageSize !== 25)}
+          bind:pagination
           columns={apiKeyColumns}
           labels={tableLabels}
           getRowId={getApiKeyRowId}
           ariaLabel={m.api_keys_client_credentials()}
-          stripedRows
           stickyHeader
           sortMode="multiple"
           resizableColumns
-          stateKey={project ? undefined : 'stravia:api-keys:table-v1'}
+          stateKey={project ? 'stravia:project-api-keys:' + project.id : 'stravia:api-keys:table-v2'}
           onRowClick={handleApiKeyTableRowClick} />
       </div>
       <div class="route-mobile-list">
-        {#each apiKeys as apiKey (apiKey.id)}
+        {#each visibleKeys as apiKey (apiKey.id)}
           <div class="route-mobile-row">
-            <button type="button" class="min-w-0 cursor-pointer text-start" onclick={() => void openEditor(apiKey)}>
-              <span class="block truncate font-medium">{apiKey.name}</span>
-              {#if !project}<span class="block truncate text-xs text-muted-foreground">
-                  {apiKey.project_name || apiKey.project_id}
-                </span>{/if}
-              <span class="block font-technical mt-1 text-xs text-muted-foreground">{maskedKey(apiKey.key)}</span>
-              <span class="block font-technical mt-2 text-xs text-muted-foreground tabular-nums">
-                {limitsLabel(apiKey)}
-              </span>
-              <span class="block font-technical mt-1 text-xs text-muted-foreground tabular-nums">
-                {m.api_keys_available_balance()}: {balanceLabel(apiKey)}
-              </span>
-              <span class="mt-1 flex flex-wrap items-center gap-x-3">
-                <StatusIndicator
-                  compact
-                  label={apiKey.is_enabled ? m.common_enabled_status() : m.common_disabled_status()}
-                  tone={apiKey.is_enabled ? 'healthy' : 'neutral'} /><span
-                  class="font-technical text-xs text-muted-foreground">
-                  {expirationLabel(apiKey.expires_at)}
-                </span>
-              </span>
-            </button>
+            <div class="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5 text-xs text-muted-foreground">
+              <div class="flex min-w-0 flex-wrap items-center gap-x-2 text-foreground">{@render identity(apiKey)}</div>
+              {#if !project}<span class="rounded-sm bg-muted px-1.5 py-0.5">{owner(apiKey)}</span>{/if}
+              <span class="font-technical">{limitsLabel(apiKey)}</span>
+              <span>{m.api_keys_available_balance()}: {balanceLabel(apiKey)}</span>
+              {@render status(apiKey)}
+              {@render expiry(apiKey)}
+              <div class="mt-1 w-full">{@render activity(apiKey)}</div>
+            </div>
             <div class="flex items-start gap-1">{@render keyActions(apiKey)}</div>
           </div>
+        {:else}
+          {@render empty()}
         {/each}
-      </div>
-    {/if}
-    {#if project && (offset || total > pageSize)}
-      <div class="mt-3 flex flex-wrap items-center justify-end gap-2">
-        <Button
-          variant="outline"
-          disabled={apiKeysQuery.isFetching || offset === 0}
-          onclick={() => (offset -= pageSize)}>
-          {m.common_previous()}
-        </Button>
-        <Button
-          variant="outline"
-          disabled={apiKeysQuery.isFetching || offset + pageSize >= total}
-          onclick={() => (offset += pageSize)}>
-          {m.common_next()}
-        </Button>
+        {#if project && search.rows.length > pagination.pageSize}
+          <div class="mt-3 flex flex-wrap justify-end gap-2">
+            <Button variant="outline" disabled={!pagination.pageIndex} onclick={() => table?.getTable().previousPage()}>
+              {m.common_previous()}
+            </Button>
+            <Button
+              variant="outline"
+              disabled={(pagination.pageIndex + 1) * pagination.pageSize >= search.rows.length}
+              onclick={() => table?.getTable().nextPage()}>
+              {m.common_next()}
+            </Button>
+          </div>
+        {/if}
       </div>
     {/if}
   </section>
-</div>
+</RoutePage>
 
 {#key editorSession}
   <ApiKeyEditor
@@ -511,27 +592,3 @@ async function deleteKey(): Promise<void> {
     </AlertDialog.Footer>
   </AlertDialog.Content>
 </AlertDialog.Root>
-
-<style>
-.api-keys-page {
-  /* 与壳层一致，标题按内容占位，其余高度留给密钥列表。 */
-  height: calc(100svh - 5rem);
-}
-.api-keys-workspace {
-  display: flex;
-  flex: 1;
-  min-height: 24rem;
-  flex-direction: column;
-}
-@container route-page (max-width: 52rem) {
-  .api-keys-workspace {
-    flex: none;
-    min-height: 0;
-  }
-}
-@media (max-width: 767px) {
-  .api-keys-page {
-    height: calc(100svh - 4.5rem);
-  }
-}
-</style>

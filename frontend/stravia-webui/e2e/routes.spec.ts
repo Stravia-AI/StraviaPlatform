@@ -713,18 +713,18 @@ test('Models table fits the desktop content width without horizontal scrolling',
   await expect(tableContainer).toBeVisible()
   await expect(tableContainer.getByRole('columnheader', { name: 'Display name' })).toBeVisible()
   await expect(tableContainer.getByRole('columnheader', { name: /^Purpose\b/ })).toBeVisible()
-  await expect(tableContainer.getByRole('columnheader', { name: 'Client Model ID' })).toBeVisible()
-  await expect(tableContainer.getByRole('columnheader', { name: 'Destinations' })).toBeVisible()
+  await expect(tableContainer.getByRole('columnheader', { name: 'Target status and capabilities' })).toBeVisible()
   await expect(tableContainer.getByText('GPT 5.6 Sol', { exact: true })).toBeVisible()
   await expect(tableContainer.getByText('gpt-5.6-sol', { exact: true })).toBeVisible()
   await expect(tableContainer.getByText('grok-4.6', { exact: true })).toHaveCount(2)
   await expect(tableContainer.getByText('disabled-shadow-model', { exact: true })).toHaveCount(0)
   const rows = tableContainer.getByRole('row')
   const cells = rows.nth(1).getByRole('cell')
-  await expect(cells.nth(0)).toHaveText('GPT 5.6 Sol')
-  await expect(cells.nth(1)).toHaveText('Inference')
-  await expect(rows.nth(1)).toContainText('gpt-5.6-sol')
-  await expect(rows.nth(1)).toContainText('Codex')
+  await expect(cells.nth(0)).toContainText('GPT 5.6 Sol')
+  await expect(cells.nth(0)).toContainText('gpt-5.6-sol')
+  await expect(rows.nth(1)).toContainText('Inference')
+  await expect(rows.nth(1)).toContainText('Targets available')
+  await expect(rows.nth(1)).not.toContainText('Codex')
   await expect(rows.nth(1)).toContainText('Enabled')
   await expect(rows.nth(1)).not.toContainText('disabled-shadow-model')
   await expect(rows.nth(2)).toContainText('gpt-5.6-luna')
@@ -808,6 +808,7 @@ for (const { width, locale } of [
     await expect(results).not.toContainText('Reserve service')
     for (const query of [
       '  WRITING ASSISTANT  ',
+      '  Ｗｒｉｔｉｎｇ　RESERVE-upstream  ',
       'writing-client',
       'internal-writing-route',
       'reserve-upstream',
@@ -825,7 +826,7 @@ for (const { width, locale } of [
     await expect(results.getByText('Art studio', { exact: true })).toBeVisible()
     await expect(results.getByText('Writing assistant', { exact: true })).toHaveCount(0)
     await search.fill('__no_model_matches__')
-    await expect(results).toContainText(zh ? '没有符合搜索条件的模型。' : 'No models match your search.')
+    await expect(page.getByRole('button', { name: zh ? '清除搜索和筛选' : 'Clear search and filters' })).toBeVisible()
     await expect(page.getByRole('link', { name: zh ? '添加模型' : 'Add model', exact: true })).toBeVisible()
     await search.fill('reserve-upstream')
 
@@ -912,16 +913,12 @@ test('Model destinations summarize the preferred layer across any number of laye
 
   await page.goto('/models')
   const rows = page.locator('[data-slot="table-container"]').getByRole('row')
-  await expect(rows.nth(1)).toContainText('GPT-6-Luna · OpenAI Codex')
-  await expect(rows.nth(1)).toContainText('1 fallback layer (1 available)')
-  await expect(rows.nth(1)).toContainText('1 destination unavailable')
-  await expect(rows.nth(1)).not.toContainText('gpt-6-luna')
-  await expect(rows.nth(2)).toContainText('GPT-6-Luna · OpenAI Codex')
-  await expect(rows.nth(2)).toContainText('Layers 1–2 unavailable')
-  await expect(rows.nth(2)).toContainText('1 fallback layer (1 available)')
-  await expect(rows.nth(3)).toContainText('2 destinations · Traffic equalization')
-  await expect(rows.nth(4)).toContainText('No available destination')
-  await expect(rows.nth(4)).toContainText('Credential invalid: 1')
+  await expect(rows.nth(1)).toContainText('Partially available 2/3')
+  await expect(rows.nth(2)).toContainText('Fallback available 2/4')
+  await expect(rows.nth(3)).toContainText('Targets available 2/2')
+  await expect(rows.nth(4)).toContainText('Targets unavailable')
+  await expect(rows.nth(4)).toContainText('Enabled')
+  await expect(page.getByRole('table')).not.toContainText(/GPT-6-Luna|OpenAI Codex|Zhipu|claude-x/i)
 })
 
 test('Mobile model links preserve new-tab navigation and keep row actions independent', async ({ page, context }) => {

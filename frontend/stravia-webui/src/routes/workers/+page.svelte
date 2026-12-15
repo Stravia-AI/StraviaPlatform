@@ -4,11 +4,12 @@ import { goto } from '$app/navigation'
 import { resolve } from '$app/paths'
 import { page } from '$app/state'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
-import { renderSnippet } from '@tanstack/svelte-table'
+import { createResourceSearch, type ResourceFilter } from '#lib/resource-search.svelte.js'
+import ResourceToolbar from '#lib/components/resource-toolbar.svelte'
+import ResourceNoResults from '#lib/components/resource-no-results.svelte'
 import CpuIcon from '@lucide/svelte/icons/cpu'
 import MoreHorizontalIcon from '@lucide/svelte/icons/more-horizontal'
 import PlusIcon from '@lucide/svelte/icons/plus'
-import SearchIcon from '@lucide/svelte/icons/search'
 import SlidersHorizontalIcon from '@lucide/svelte/icons/sliders-horizontal'
 import { toast } from 'svelte-sonner'
 
@@ -36,6 +37,7 @@ import {
 import {
   desktopOperationStageLabel,
   localizeDesktopWorkerError,
+  matchesDesktopManagedSidecar,
   resolveWorkerStatusWithHost,
   workerStatusSortOrderWithHost,
   type QuotaOnlineWorkerRef,
@@ -44,6 +46,8 @@ import { formatBytes } from '#lib/format.js'
 import type {
   OnlineWorkerRef,
   ResourceBlocker,
+  WorkerAdminState,
+  WorkerRuntimeConnectionState,
   WorkerDeploymentMode,
   WorkerDetailView,
   WorkerQuotaWarning,
@@ -61,6 +65,7 @@ import {
   workerStatusSortOrder,
 } from '#lib/workers.js'
 import PageHeader from '#lib/components/page-header.svelte'
+import RoutePage from '#lib/components/route-page.svelte'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import ResourceConflictDialog from '#lib/components/ResourceConflictDialog.svelte'
 import StatusIndicator from '#lib/components/status-indicator.svelte'
@@ -73,12 +78,11 @@ import { Button } from '#lib/components/ui/button/index.js'
 import {
   DataTable,
   createDataTableColumnHelper,
-  type DataTableCellContext,
-  type DataTableRowPointerEvent,
+  type DataTableController,
+  type DataTableInstance,
 } from '#lib/components/ui/data-table/index.js'
 import * as DropdownMenu from '#lib/components/ui/dropdown-menu/index.js'
 import * as Empty from '#lib/components/ui/empty/index.js'
-import * as InputGroup from '#lib/components/ui/input-group/index.js'
 import { Progress } from '#lib/components/ui/progress/index.js'
 import { Skeleton } from '#lib/components/ui/skeleton/index.js'
 import { Spinner } from '#lib/components/ui/spinner/index.js'
@@ -93,7 +97,7 @@ const desktopWorkerQuery = createQuery(() => desktopWorkerStateQueryOptions())
 let createOpen = $state(false)
 let createQuotaWarningCleared = $state(false)
 let downloadSettingsOpen = $state(false)
-let query = $state('')
+let table = $state<DataTableController<WorkerSummaryView>>()
 let actingWorkerId = $state<string>()
 let desktopHostAction = $state<'enable' | 'disable' | 'restart' | null>(null)
 let sseEverConnected = $state(false)
@@ -120,7 +124,7 @@ const workers = $derived(workersQuery.data ?? [])
 const desktopState = $derived<DesktopWorkerState | null>(desktopAvailable ? (desktopWorkerQuery.data ?? null) : null)
 const isCeEdition = $derived((capabilitiesQuery.data?.edition ?? 'ce') === 'ce')
 const workersEmpty = $derived(!workersQuery.isPending && !workersQuery.isError && workers.length === 0)
-const normalizedQuery = $derived(query.trim().toLocaleLowerCase())
+const showActiveStatus = $derived(workers.some((worker) => worker.admin_state !== 'active'))
 
 const onlineRemoteWorker = $derived(
   workers.find(
@@ -157,19 +161,79 @@ const createQuotaSwitchLabel = $derived(
     : m.workers_quota_warning_switch_action(),
 )
 
-function resolveRowStatus(worker: WorkerSummaryView) {
-  return desktopAvailable ? resolveWorkerStatusWithHost(worker, desktopState) : resolveWorkerStatus(worker)
+const search = createResourceSearch({
+  scope: () => 'admin/workers',
+  rows: () => workers,
+  text: (worker) =>
+    [
+      workerSearchText(worker),
+      worker.deployment_mode,
+      worker.connection_state,
+      worker.admin_state,
+      connectionStatus(worker.connection_state).label,
+      adminStatus(worker.admin_state).label,
+      hostStatus(worker)?.label,
+    ].join(' '),
+  filters: workerFilters,
+})
+
+function connectionStatus(connection_state: WorkerRuntimeConnectionState) {
+  return resolveWorkerStatus({ connection_state, admin_state: 'active' })
 }
 
-function rowSearchText(worker: WorkerSummaryView): string {
-  const base = workerSearchText(worker)
-  if (!desktopAvailable || worker.deployment_mode !== 'managed_sidecar') return base
-  return `${base} ${resolveRowStatus(worker).label.toLocaleLowerCase()}`
+function adminStatus(admin_state: WorkerAdminState) {
+  if (admin_state === 'active') return { key: 'active', tone: 'neutral' as const, label: m.common_enabled_status() }
+  return resolveWorkerStatus({ admin_state, connection_state: 'online' })
 }
 
-const visibleWorkers = $derived(
-  normalizedQuery ? workers.filter((worker) => rowSearchText(worker).includes(normalizedQuery)) : workers,
-)
+function hostStatus(worker: WorkerSummaryView) {
+  if (!matchesDesktopManagedSidecar(worker, desktopState)) return
+  const host = resolveWorkerStatusWithHost(worker, desktopState)
+  if (
+    host.key !== resolveWorkerStatus(worker).key &&
+    host.key !== worker.admin_state &&
+    host.key !== connectionStatus(worker.connection_state).key
+  )
+    return host
+}
+
+function workerFilters(): ResourceFilter<WorkerSummaryView>[] {
+  const modes = new Set(workers.map((worker) => worker.deployment_mode))
+  const states = new Set(workers.map((worker) => worker.admin_state))
+  const tags = new Set(workers.flatMap((worker) => worker.tags))
+  return [
+    {
+      id: 'connection',
+      label: m.workers_connection_label(),
+      values: (worker) => worker.connection_state,
+      options: [
+        { id: 'online', label: m.workers_status_online(), quick: true },
+        { id: 'offline', label: m.workers_status_offline(), quick: true },
+        ...(workers.some((worker) => worker.connection_state === 'reconnecting_grace')
+          ? [{ id: 'reconnecting_grace', label: m.workers_status_reconnecting() }]
+          : []),
+      ],
+    },
+    {
+      id: 'deployment',
+      label: m.workers_deployment_label(),
+      values: (worker) => worker.deployment_mode,
+      options: Array.from(modes, (id) => ({ id, label: workerDeploymentModeLabel(id) })),
+    },
+    {
+      id: 'admin',
+      label: m.workers_admin_state_label(),
+      values: (worker) => worker.admin_state,
+      options: Array.from(states, (id) => ({ id, label: adminStatus(id).label })),
+    },
+    {
+      id: 'tags',
+      label: m.workers_tags_label(),
+      values: (worker) => worker.tags,
+      options: Array.from(tags, (id) => ({ id, label: id })),
+    },
+  ]
+}
 
 // Support deep-linking from macOS mixed-use guidance (`/admin/workers?create=remote`).
 $effect(() => {
@@ -230,60 +294,18 @@ $effect(() => {
 
 const columnHelper = createDataTableColumnHelper<WorkerSummaryView>()
 const workerColumns = columnHelper.columns([
-  columnHelper.accessor((row) => workerDisplayName(row), {
-    id: 'name',
-    header: () => m.workers_column_node(),
-    cell: (context) => renderSnippet(workerIdentityCell, context),
-    meta: { label: () => m.workers_column_node(), width: 'fill' },
-    size: 260,
-  }),
+  columnHelper.accessor(workerDisplayName, { id: 'name', enableHiding: false, meta: { label: m.workers_column_node } }),
   columnHelper.accessor(
     (row) => (desktopAvailable ? workerStatusSortOrderWithHost(row, desktopState) : workerStatusSortOrder(row)),
-    {
-      id: 'status',
-      header: () => m.common_status(),
-      cell: (context) => renderSnippet(workerStatusCell, context),
-      meta: { label: () => m.common_status(), width: 'compact' },
-      size: 160,
-    },
+    { id: 'status', enableHiding: false, meta: { label: m.common_status } },
   ),
   columnHelper.accessor((row) => row.gpu_summary?.total_vram_bytes ?? -1, {
     id: 'compute',
-    header: () => m.workers_column_compute(),
-    cell: (context) => renderSnippet(workerComputeCell, context),
-    meta: { label: () => m.workers_column_compute(), width: 'fill' },
-    size: 240,
+    meta: { label: m.workers_column_compute },
   }),
-  columnHelper.accessor((row) => row.installed_model_count, {
-    id: 'models',
-    header: () => m.workers_column_models(),
-    cell: (context) => renderSnippet(workerModelsCell, context),
-    meta: { label: () => m.workers_column_models(), align: 'end', width: 'compact' },
-    size: 96,
-  }),
-  columnHelper.accessor((row) => row.route_count, {
-    id: 'routes',
-    header: () => m.workers_column_routes(),
-    cell: (context) => renderSnippet(workerRoutesCell, context),
-    meta: { label: () => m.workers_column_routes(), align: 'end', width: 'compact' },
-    size: 96,
-  }),
-  columnHelper.display({
-    id: 'actions',
-    header: () => m.common_actions(),
-    cell: (context) => renderSnippet(workerActionsCell, context),
-    enableHiding: false,
-    enableSorting: false,
-    meta: { label: () => m.common_actions(), align: 'end', exportable: false, width: 'compact' },
-    size: 80,
-  }),
+  columnHelper.accessor((row) => row.installed_model_count, { id: 'models', meta: { label: m.workers_column_models } }),
+  columnHelper.accessor((row) => row.route_count, { id: 'routes', meta: { label: m.workers_column_routes } }),
 ])
-
-const workerTableLabels = $derived({
-  ...getDataTableLabels(),
-  search: m.workers_table_search(),
-  noResults: m.workers_table_no_results(),
-})
 
 function getWorkerRowId(row: WorkerSummaryView): string {
   return row.id
@@ -292,11 +314,6 @@ function getWorkerRowId(row: WorkerSummaryView): string {
 function openCreateDialog(): void {
   createQuotaWarningCleared = false
   createOpen = true
-}
-
-function handleRowClick({ event, original }: DataTableRowPointerEvent<WorkerSummaryView>): void {
-  if (event.target instanceof Element && event.target.closest('a, button, [role="button"]')) return
-  void goto(resolve(`admin/workers/${encodeURIComponent(original.id)}`))
 }
 
 function resolveOnlineWorkerMode(workerId: string): WorkerDeploymentMode | undefined {
@@ -491,7 +508,10 @@ async function executeDelete(worker: WorkerSummaryView, fromConflictRetry = fals
 {/snippet}
 
 {#snippet pageActions()}
-  <Button variant="outline" onclick={() => (downloadSettingsOpen = true)}>
+  <Button
+    class="h-auto min-h-(--resource-control-height) whitespace-normal @max-[22rem]/route-page:min-w-full"
+    variant="outline"
+    onclick={() => (downloadSettingsOpen = true)}>
     <SlidersHorizontalIcon data-icon="inline-start" />{m.workers_download_settings_action()}
   </Button>
   {#if showDesktopEnableCta}
@@ -539,73 +559,12 @@ async function executeDelete(worker: WorkerSummaryView, fromConflictRetry = fals
   </div>
 {/snippet}
 
-{#snippet workerComputeReadout(worker: WorkerSummaryView)}
-  {@const gpu = worker.gpu_summary}
-  {@const telemetry = worker.telemetry_summary}
-  {@const storage = worker.storage_summary}
-  <div class="flex min-w-0 flex-col gap-0.5">
-    {#if gpu}
-      <div class="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
-        <span class="truncate text-sm font-medium" title={gpu.primary_name}>
-          {gpu.primary_name}{#if gpu.gpu_count > 1}
-            ×{gpu.gpu_count}{/if}
-        </span>
-        <span class="font-technical text-[11px] text-muted-foreground">
-          {formatAcceleratorBackend(gpu.backend)}
-        </span>
-      </div>
-      <div
-        class="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 font-technical text-xs text-muted-foreground tabular-nums">
-        <span>{formatBytes(gpu.used_vram_bytes)} / {formatBytes(gpu.total_vram_bytes)}</span>
-        {#if telemetry && telemetry.total_slots > 0}
-          <span>{m.workers_slots_compact({ used: telemetry.used_slots, total: telemetry.total_slots })}</span>
-        {/if}
-        {#if worker.active_task_count > 0}
-          <span class="text-foreground">{m.workers_active_tasks_compact({ count: worker.active_task_count })}</span>
-        {/if}
-        {#if worker.active_download_count > 0}
-          <span class="text-primary">
-            {m.workers_active_downloads_compact({ count: worker.active_download_count })}
-          </span>
-        {/if}
-      </div>
-    {:else if worker.os || worker.arch || storage || telemetry}
-      <div class="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
-        <span class="text-sm font-medium">{m.workers_cpu_only()}</span>
-        {#if storage}
-          <span class="font-technical text-xs text-muted-foreground tabular-nums">
-            {m.workers_disk_free_compact({
-              free: formatBytes(storage.runtime_root_available_bytes),
-              total: formatBytes(storage.runtime_root_total_bytes),
-            })}
-          </span>
-        {/if}
-      </div>
-      {#if (telemetry && telemetry.total_slots > 0) || worker.active_task_count > 0 || worker.active_download_count > 0}
-        <div
-          class="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 font-technical text-xs text-muted-foreground tabular-nums">
-          {#if telemetry && telemetry.total_slots > 0}
-            <span>{m.workers_slots_compact({ used: telemetry.used_slots, total: telemetry.total_slots })}</span>
-          {/if}
-          {#if worker.active_task_count > 0}
-            <span class="text-foreground">{m.workers_active_tasks_compact({ count: worker.active_task_count })}</span>
-          {/if}
-          {#if worker.active_download_count > 0}
-            <span class="text-primary">
-              {m.workers_active_downloads_compact({ count: worker.active_download_count })}
-            </span>
-          {/if}
-        </div>
-      {/if}
-    {:else}
-      <span class="text-muted-foreground">—</span>
-    {/if}
-  </div>
-{/snippet}
-
 {#snippet workerActions(worker: WorkerSummaryView)}
   {@const isBusy = actingWorkerId === worker.id}
-  {@const isDesktopSidecarRow = desktopAvailable && worker.deployment_mode === 'managed_sidecar'}
+  {@const isDesktopSidecarRow =
+    desktopAvailable &&
+    worker.deployment_mode === 'managed_sidecar' &&
+    (!desktopState?.worker_id || worker.id === desktopState.worker_id)}
   {@const desktopSidecarRunning = Boolean(desktopState?.enabled && desktopState.process_state !== 'stopped')}
   {@const desktopSidecarBusy = desktopHostAction !== null || Boolean(desktopOperationProgress)}
   {@const canDrain = worker.admin_state === 'active' && worker.connection_state === 'online'}
@@ -674,77 +633,127 @@ async function executeDelete(worker: WorkerSummaryView, fromConflictRetry = fals
   </DropdownMenu.Root>
 {/snippet}
 
-{#snippet workerIdentityCell(context: DataTableCellContext<WorkerSummaryView>)}
-  {@const worker = context.row.original}
+{#snippet workerSection(worker: WorkerSummaryView, compute: boolean, models: boolean, routes: boolean)}
+  {@const name = workerDisplayName(worker)}
+  {@const path = `admin/workers/${encodeURIComponent(worker.id)}` as const}
+  {@const connection = connectionStatus(worker.connection_state)}
+  {@const management = adminStatus(worker.admin_state)}
+  {@const host = hostStatus(worker)}
   {@const osArch = formatWorkerOsArch(worker.os, worker.arch)}
-  <div class="flex min-w-0 flex-col gap-0.5">
-    <div class="flex min-w-0 items-center gap-2">
-      <span class="truncate font-medium" title={workerDisplayName(worker)}>{workerDisplayName(worker)}</span>
-      <Badge variant="outline" class="shrink-0 text-[11px] font-normal">
-        {workerDeploymentModeLabel(worker.deployment_mode)}
-      </Badge>
+  {@const online = worker.connection_state === 'online'}
+  {@const telemetry = online ? worker.telemetry_summary : null}
+  {@const gpu = worker.gpu_summary}
+  {@const storage = worker.storage_summary}
+  <article
+    aria-label={name}
+    class="relative min-w-0 border-t px-0.5 py-2 hover:bg-accent/40 @xl/route-page:px-1.5 @xl/route-page:py-4">
+    <div class="flex items-start gap-2 @xl/route-page:items-center">
+      <div
+        class="flex min-w-0 flex-1 flex-col gap-1 @xl/route-page:flex-row @xl/route-page:items-center @xl/route-page:gap-3">
+        <div class="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1">
+          <h3 class="min-w-0 font-medium">
+            <a href={resolve(path)} class="hover:underline after:absolute after:inset-0">{name}</a>
+          </h3>
+          <Badge variant="outline" class="h-auto max-w-full whitespace-normal">
+            {workerDeploymentModeLabel(worker.deployment_mode)}
+          </Badge>
+        </div>
+        <div class="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-xs @xl/route-page:max-w-1/2">
+          {#if worker.admin_state !== 'active' || showActiveStatus}
+            <StatusIndicator compact tone={management.tone} label={management.label} />
+          {/if}
+          <StatusIndicator compact tone={connection.tone} label={connection.label} />
+          {#if host}<StatusIndicator compact tone={host.tone} label={host.label} />{/if}
+        </div>
+      </div>
+      <div class="relative flex shrink-0 items-center gap-1">
+        <Button class="@xl/route-page:hidden" variant="ghost" size="sm" href={resolve(path)}>
+          {m.workers_open_short()}
+        </Button>
+        {@render workerActions(worker)}
+      </div>
     </div>
-    {#if osArch || worker.worker_software_version}
-      <div class="flex flex-wrap items-center gap-x-2 font-technical text-xs text-muted-foreground">
-        {#if osArch}<span>{osArch}</span>{/if}
-        {#if worker.worker_software_version}<span>v{worker.worker_software_version}</span>{/if}
+    {#if osArch || worker.worker_software_version || worker.tags.length}
+      <div class="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-xs text-muted-foreground">
+        {#if osArch}<span class="font-technical">{osArch}</span>{/if}
+        {#if worker.worker_software_version}<span class="font-technical">v{worker.worker_software_version}</span>{/if}
+        {#if worker.tags.length}<span>{worker.tags.join(' · ')}</span>{/if}
       </div>
     {/if}
-  </div>
+    {#if compute && (gpu || storage || (telemetry && telemetry.total_slots > 0))}
+      <div
+        class="mt-2 flex flex-wrap items-baseline gap-x-3 gap-y-1 font-technical text-xs text-muted-foreground tabular-nums">
+        {#if gpu}
+          <span class="font-sans text-sm font-medium text-foreground">
+            {gpu.primary_name}{#if gpu.gpu_count > 1}
+              ×{gpu.gpu_count}{/if}
+          </span>
+          <span>{formatAcceleratorBackend(gpu.backend)}</span>
+          {#if telemetry}
+            <span>
+              {m.workers_overview_gpu_vram({
+                used: formatBytes(gpu.used_vram_bytes),
+                total: formatBytes(gpu.total_vram_bytes),
+              })}
+            </span>
+          {:else}
+            <span>{m.workers_telemetry_tooltip_vram()} {formatBytes(gpu.total_vram_bytes)}</span>
+          {/if}
+        {:else if storage}
+          <span>{m.workers_cpu_only()}</span>
+          {#if telemetry}
+            <span>
+              {m.workers_disk_free_compact({
+                free: formatBytes(storage.runtime_root_available_bytes),
+                total: formatBytes(storage.runtime_root_total_bytes),
+              })}
+            </span>
+          {/if}
+        {/if}
+        {#if telemetry && telemetry.total_slots > 0}
+          <span>{m.workers_slots_compact({ used: telemetry.used_slots, total: telemetry.total_slots })}</span>
+        {/if}
+      </div>
+    {/if}
+    {#if models || routes || (online && (worker.active_task_count > 0 || worker.active_download_count > 0))}
+      <div
+        class="metrics mt-2 flex flex-wrap gap-x-4 gap-y-1 border-t pt-1 text-xs text-muted-foreground tabular-nums @xl/route-page:grid @xl/route-page:grid-cols-2 @xl/route-page:border-0 @xl/route-page:pt-0">
+        {#if models}
+          <a href={resolve(`${path}?view=models`)}>
+            {m.workers_column_models()} <span class="font-technical">{worker.installed_model_count}</span>
+          </a>
+        {/if}
+        {#if routes}
+          <a href={resolve(`${path}?view=routes`)}>
+            {m.workers_column_routes()} <span class="font-technical">{worker.route_count}</span>
+          </a>
+        {/if}
+        {#if online && worker.active_task_count > 0}
+          <a class="text-foreground" href={resolve(`${path}?view=tasks`)}>
+            {m.workers_active_tasks_compact({ count: worker.active_task_count })}
+          </a>
+        {/if}
+        {#if online && worker.active_download_count > 0}
+          <a class="text-primary" href={resolve(`${path}?view=models&tab=downloads`)}>
+            {m.workers_active_downloads_compact({ count: worker.active_download_count })}
+          </a>
+        {/if}
+      </div>
+    {/if}
+  </article>
 {/snippet}
 
-{#snippet workerStatusCell(context: DataTableCellContext<WorkerSummaryView>)}
-  {@const status = resolveRowStatus(context.row.original)}
-  <StatusIndicator compact tone={status.tone} label={status.label} />
-{/snippet}
-
-{#snippet workerComputeCell(context: DataTableCellContext<WorkerSummaryView>)}
-  {@render workerComputeReadout(context.row.original)}
-{/snippet}
-
-{#snippet workerModelsCell(context: DataTableCellContext<WorkerSummaryView>)}
-  {@const worker = context.row.original}
-  {#if worker.installed_model_count === 0}
-    <span class="font-technical text-muted-foreground tabular-nums">0</span>
-  {:else}
-    <a
-      class="font-technical tabular-nums hover:underline"
-      href={resolve(`admin/workers/${encodeURIComponent(worker.id)}?view=models`)}>
-      {worker.installed_model_count}
-    </a>
-  {/if}
-{/snippet}
-
-{#snippet workerRoutesCell(context: DataTableCellContext<WorkerSummaryView>)}
-  {@const worker = context.row.original}
-  {#if worker.route_count === 0}
-    <span class="font-technical text-muted-foreground tabular-nums">0</span>
-  {:else}
-    <a
-      class="font-technical tabular-nums hover:underline"
-      href={resolve(`admin/workers/${encodeURIComponent(worker.id)}?view=routes`)}>
-      {worker.route_count}
-    </a>
-  {/if}
-{/snippet}
-
-{#snippet workerActionsCell(context: DataTableCellContext<WorkerSummaryView>)}
-  <div class="flex justify-end">
-    {@render workerActions(context.row.original)}
-  </div>
-{/snippet}
-
-<div class={['route-page', workersEmpty ? 'route-page-empty' : 'workers-page']}>
+<RoutePage resource="list" empty={workersEmpty}>
   <PageHeader title={m.workers_title()} meta={pageMeta} actions={pageActions} />
 
-  <section class={['route-section', !workersEmpty && 'workers-workspace']} aria-labelledby="workers-table-title">
+  <section class="route-section flex flex-col gap-4" aria-labelledby="workers-table-title">
     <h2 id="workers-table-title" class="sr-only">{m.workers_list_heading()}</h2>
 
     {#if workersQuery.isPending}
-      <div class="flex flex-col border-y" aria-label={m.workers_loading()}>
+      <div class="workers-grid" aria-label={m.workers_loading()}>
         {#each Array(4) as _, index (index)}
-          <div class="grid grid-cols-[2fr_1fr_2fr_1fr] gap-4 border-b p-3 last:border-b-0">
-            <Skeleton class="h-6" /><Skeleton class="h-6" /><Skeleton class="h-6" /><Skeleton class="h-6" />
+          <div class="flex flex-col gap-3 border-t py-4">
+            <Skeleton class="h-6 w-3/4" /><Skeleton class="h-4 w-1/2" />
           </div>
         {/each}
       </div>
@@ -791,95 +800,37 @@ async function executeDelete(worker: WorkerSummaryView, fromConflictRetry = fals
       </Empty.Root>
     {:else}
       {#if showDesktopInlineProgress}
-        <div class="mb-3">
-          {@render desktopInlineProgressBar()}
-        </div>
+        {@render desktopInlineProgressBar()}
       {/if}
 
-      <div class="route-desktop-table min-h-0 flex-1">
-        <DataTable
-          workbench
-          data={workers}
-          columns={workerColumns}
-          labels={workerTableLabels}
-          getRowId={getWorkerRowId}
-          ariaLabel={m.workers_table_aria_label()}
-          globalFilterEnabled
-          bind:globalFilter={query}
-          globalFilterText={rowSearchText}
-          globalFilterPlaceholder={m.workers_table_search()}
-          columnToggle
-          stripedRows
-          stickyHeader
-          sortMode="multiple"
-          resizableColumns
-          reorderableColumns
-          stateKey="workers-data-table-v1"
-          onRowClick={handleRowClick} />
-      </div>
-
-      <div class="route-mobile-list">
-        <div class="mb-3">
-          <InputGroup.Root class="w-full min-w-0">
-            <InputGroup.Input
-              bind:value={query}
-              aria-label={m.workers_table_search()}
-              placeholder={m.workers_table_search()} />
-            <InputGroup.Addon><SearchIcon /></InputGroup.Addon>
-          </InputGroup.Root>
-        </div>
-
-        {#if visibleWorkers.length === 0}
-          <p class="py-6 text-center text-sm text-muted-foreground" role="status">{m.workers_table_no_results()}</p>
-        {/if}
-
-        {#each visibleWorkers as worker (worker.id)}
-          {@const status = resolveRowStatus(worker)}
-          {@const osArch = formatWorkerOsArch(worker.os, worker.arch)}
-          <div class="route-mobile-row">
-            <div class="min-w-0">
-              <div class="flex flex-wrap items-center gap-2">
-                <a
-                  class="truncate font-medium hover:underline"
-                  href={resolve(`admin/workers/${encodeURIComponent(worker.id)}`)}>
-                  {workerDisplayName(worker)}
-                </a>
-                <Badge variant="outline" class="text-[11px] font-normal">
-                  {workerDeploymentModeLabel(worker.deployment_mode)}
-                </Badge>
-              </div>
-              <div class="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-1">
-                <StatusIndicator compact tone={status.tone} label={status.label} />
-                {#if osArch}
-                  <span class="font-technical text-xs text-muted-foreground">{osArch}</span>
-                {/if}
-              </div>
-              <div class="mt-2">
-                {@render workerComputeReadout(worker)}
-              </div>
-              <dl class="mt-2 flex flex-wrap gap-x-4 gap-y-1.5 text-xs">
-                <div class="flex items-center gap-1.5">
-                  <dt class="text-muted-foreground">{m.workers_column_models()}</dt>
-                  <dd class="font-technical tabular-nums">{worker.installed_model_count}</dd>
-                </div>
-                <div class="flex items-center gap-1.5">
-                  <dt class="text-muted-foreground">{m.workers_column_routes()}</dt>
-                  <dd class="font-technical tabular-nums">{worker.route_count}</dd>
-                </div>
-              </dl>
+      <ResourceToolbar {search} {table} columns="grid" label={m.workers_table_search()} />
+      <DataTable
+        bind:this={table}
+        data={search.rows}
+        columns={workerColumns}
+        labels={getDataTableLabels()}
+        getRowId={getWorkerRowId}
+        sortMode="multiple"
+        stateKey="workers-data-table-v1">
+        {#snippet collection(model: DataTableInstance<WorkerSummaryView>)}
+          {@const rows = model.getCenterRows()}
+          {#if rows.length}
+            {@const compute = model.getColumn('compute')!.getIsVisible()}
+            {@const models = model.getColumn('models')!.getIsVisible()}
+            {@const routes = model.getColumn('routes')!.getIsVisible()}
+            <div class="workers-grid">
+              {#each rows as row (row.id)}
+                {@render workerSection(row.original, compute, models, routes)}
+              {/each}
             </div>
-            <div class="flex items-start gap-1">
-              <Button variant="ghost" size="sm" href={resolve(`admin/workers/${encodeURIComponent(worker.id)}`)}>
-                {m.workers_open_short()}
-              </Button>
-              {@render workerActions(worker)}
-            </div>
-          </div>
-        {/each}
-      </div>
+          {:else}
+            <ResourceNoResults {search} />
+          {/if}
+        {/snippet}
+      </DataTable>
     {/if}
   </section>
-</div>
+</RoutePage>
 
 <WorkerCreateDialog
   bind:open={createOpen}
@@ -934,18 +885,20 @@ async function executeDelete(worker: WorkerSummaryView, fromConflictRetry = fals
   onRetry={conflictTarget ? () => executeDelete(conflictTarget!, true) : undefined} />
 
 <style>
-@media (min-width: 768px) {
-  .workers-page {
-    min-height: 0;
-    height: calc(100svh - 4.75rem);
-    overflow: hidden;
-  }
-
-  .workers-workspace {
-    display: flex;
-    min-height: 0;
-    flex: 1;
-    flex-direction: column;
-  }
+.workers-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 24rem), 1fr));
+  column-gap: 2rem;
+}
+.metrics a {
+  position: relative;
+  width: fit-content;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+}
+.metrics a:hover {
+  color: var(--foreground);
+  text-decoration: underline;
 }
 </style>

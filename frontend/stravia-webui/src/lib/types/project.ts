@@ -87,8 +87,14 @@ export interface EffectiveProjectConfigView {
   reversible_redaction: EffectiveReversibleRedactionView
 }
 
+/** Built-in Lucide identifiers supported by the projects API. */
+export type BuiltinProjectIcon = 'orbit' | 'folder' | 'box' | 'code' | 'rocket' | 'globe' | 'layers' | 'flask-conical'
+export type ProjectIcon = BuiltinProjectIcon | `data:image/png;base64,${string}`
+
 export interface Project {
   id: string
+  /** Older responses without an icon display orbit. */
+  icon?: ProjectIcon
   name: string
   description: string
   is_default: boolean
@@ -109,6 +115,8 @@ export interface Project {
 }
 
 export interface CreateProject {
+  /** Defaults to orbit. */
+  icon?: ProjectIcon
   name: string
   description?: string
   is_enabled?: boolean
@@ -120,6 +128,8 @@ export interface CreateProject {
 }
 
 export interface UpdateProject {
+  /** Omit to keep the current icon. */
+  icon?: ProjectIcon
   name?: string
   description?: string
   is_enabled?: boolean

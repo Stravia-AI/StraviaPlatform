@@ -50,7 +50,7 @@ test('API Key editor discards secret drafts and persists the transparent injecti
   expect(await tableContainer.evaluate((element) => element.scrollWidth)).toBeLessThanOrEqual(
     await tableContainer.evaluate((element) => element.clientWidth),
   )
-  const advancedClient = page.getByRole('cell', { name: 'Advanced client', exact: true })
+  const advancedClient = page.getByRole('button', { name: 'Advanced client', exact: true })
   await advancedClient.click()
   const editor = page.locator('[data-slot="sheet-content"]')
   await expect(editor.getByRole('heading', { name: 'Edit API Key' })).toBeVisible()
@@ -131,7 +131,7 @@ test('Creating and reassigning a key changes the project without copying its mod
   const save = editor.getByRole('button', { name: 'Save API Key' })
   await save.click()
   await editor.getByRole('button', { name: 'Done' }).click()
-  const client = page.getByRole('cell', { name: 'New client', exact: true })
+  const client = page.getByRole('button', { name: 'New client', exact: true })
   await client.click()
   await expect(project).toHaveText('Default project')
   await expect(recall).toBeChecked()
@@ -175,20 +175,20 @@ test('global project filters survive reload and preselect the owner even with no
   await page.route('**/api/v1/api-keys?project_id=team', (route) => route.fulfill({ json: { data: [] } }))
   await page.goto('/admin/api-keys')
   const filter = page.getByRole('combobox', { name: 'Project' })
-  await expect(page.getByRole('cell', { name: 'Layout client', exact: true })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Layout client', exact: true })).toBeVisible()
   await filter.click()
   await page.getByRole('option', { name: 'Team' }).click()
   await expect(page.getByText('No matching API keys')).toBeVisible()
   await page.reload()
   await expect(filter).toHaveText('Team')
-  await expect(page.getByRole('cell', { name: 'Layout client', exact: true })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Layout client', exact: true })).toHaveCount(0)
   await page.getByRole('button', { name: 'Create API Key' }).click()
   await expect(page.getByRole('dialog').locator('#api-key-project')).toHaveText('Team')
   await page.getByRole('button', { name: 'Cancel' }).click()
   await expect(page.getByRole('dialog')).toBeHidden()
   await filter.click()
   await page.getByRole('option', { name: 'All projects' }).click()
-  await expect(page.getByRole('cell', { name: 'Layout client', exact: true })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Layout client', exact: true })).toBeVisible()
 })
 
 test('API Key editor keeps optional help in tooltips and required scope visible at every width', async ({ page }) => {
@@ -351,7 +351,7 @@ test('API Key direct page and Sheet share field order and semantic widths', asyn
 
   await page.setViewportSize({ width: 1440, height: 900 })
   await page.goto('/api-keys')
-  await page.getByRole('cell', { name: 'Layout client', exact: true }).click()
+  await page.getByRole('button', { name: 'Layout client', exact: true }).click()
   const sheet = page.locator('[data-slot="sheet-content"]')
   await expect(sheet.getByRole('heading', { name: 'Edit API Key' })).toBeVisible()
   // The configuration summary that used to repeat under every title is gone.

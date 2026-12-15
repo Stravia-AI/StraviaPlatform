@@ -372,6 +372,7 @@ def downgrade_to_pre_search_schema(server: HistoryServer) -> None:
     0090 的模型分解事实及归档随 0068 的模型分解一并移除。
     0091–0092 将事件中的块和工具引用还原到旧表，并补回 Run 上的旧列。
     0093 先移除事务批次对象；来源触发器与原有统计一起还原。
+    0094 增加项目图标，回退时随 projects 表一并清理。
     """
     migrations_dir = Path(__file__).resolve().parents[3] / "backend/crates/stravia-core/migrations"
 

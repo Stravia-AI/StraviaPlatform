@@ -1,5 +1,6 @@
 <script lang="ts">
 import { untrack } from 'svelte'
+import type { ObservationInspectorLayout } from '#lib/observation-workspace.svelte.js'
 import * as m from '#lib/paraglide/messages.js'
 import { createQuery } from '@tanstack/svelte-query'
 import { renderSnippet } from '@tanstack/svelte-table'
@@ -26,7 +27,7 @@ import {
 } from '#lib/components/ui/data-table/index.js'
 import * as Empty from '#lib/components/ui/empty/index.js'
 import * as Select from '#lib/components/ui/select/index.js'
-import * as Sheet from '#lib/components/ui/sheet/index.js'
+import ObservationInspectorFrame from '#lib/components/observation-inspector-frame.svelte'
 import { Skeleton } from '#lib/components/ui/skeleton/index.js'
 import { Spinner } from '#lib/components/ui/spinner/index.js'
 
@@ -77,7 +78,9 @@ let {
   live = false,
   durationMs,
   active = true,
+  inspectorLayout,
 }: {
+  inspectorLayout: ObservationInspectorLayout
   initialOpId?: string | null
   initialDomain?: string | null
   initialSubjectId?: string | null
@@ -98,10 +101,12 @@ let selectedOpId = $state<string | null>(null)
 let downloading = $state(false)
 
 $effect(() => {
-  if (initialOpId) {
-    selectedOpId = initialOpId
-  }
+  if (initialOpId) selectedOpId = initialOpId
 })
+
+function closeDetail(): void {
+  selectedOpId = null
+}
 
 // 实时模式下窗口每 1s 随页面时钟滑动，queryKey 按窗口模式与时长稳定，避免每秒重建查询闪现骨架屏；
 // 查询实际执行时再读取当前边界，且实时窗口不传上界 end_at。
@@ -111,6 +116,11 @@ const listQueryKey = $derived(
     : (['platform-errors', domainFilter, subjectFilter, 'fixed', startAt ?? null, endAt ?? null] as const),
 )
 const listScopeKey = $derived(listQueryKey.join('\0'))
+let previousScope: string | undefined
+$effect(() => {
+  if (!active || (previousScope && previousScope !== listScopeKey)) closeDetail()
+  previousScope = listScopeKey
+})
 
 function currentWindowBounds(): { start_at?: number; end_at?: number } {
   return live ? { start_at: startAt } : { start_at: startAt, end_at: endAt }
@@ -188,7 +198,7 @@ async function loadMore(): Promise<void> {
 
 const detailQuery = createQuery(() => ({
   queryKey: ['platform-error-detail', selectedOpId],
-  queryFn: () => admin.observations.platformError(selectedOpId!),
+  queryFn: ({ queryKey }) => admin.observations.platformError(queryKey[1]!),
   enabled: selectedOpId !== null,
 }))
 
@@ -256,6 +266,8 @@ const columns = helper.columns([
 {#snippet pinnedTimeCell(row: PlatformErrorSummary)}
   <button
     type="button"
+    aria-current={selectedOpId === row.id ? 'true' : undefined}
+    data-observation-key={`platform:${row.id}`}
     class="text-start underline-offset-4 hover:underline"
     onclick={(event) => {
       event.stopPropagation()
@@ -281,7 +293,7 @@ const columns = helper.columns([
   </div>
 {/snippet}
 
-<div class="flex h-full min-h-0 flex-col gap-3 p-4">
+<div class="flex h-full min-h-0 min-w-0 flex-1 flex-col gap-3 py-3">
   <div class="flex flex-wrap items-center justify-between gap-2">
     <div class="flex flex-wrap items-center gap-2">
       <Select.Root
@@ -293,12 +305,14 @@ const columns = helper.columns([
         <Select.Trigger class="h-8 w-52 text-xs">
           {domainLabel(domainFilter)}
         </Select.Trigger>
-        <Select.Content>
-          {#each DOMAINS as domain (domain)}
-            <Select.Item value={domain}>
-              {domainLabel(domain)}
-            </Select.Item>
-          {/each}
+        <Select.Content portalProps={{ to: inspectorLayout.portalTarget }}>
+          <Select.Group>
+            {#each DOMAINS as domain (domain)}
+              <Select.Item value={domain}>
+                {domainLabel(domain)}
+              </Select.Item>
+            {/each}
+          </Select.Group>
         </Select.Content>
       </Select.Root>
       {#if subjectFilter}
@@ -418,36 +432,35 @@ const columns = helper.columns([
   {/if}
 </div>
 
-<Sheet.Root
-  open={selectedOpId !== null}
-  onOpenChange={(open) => {
-    if (!open) selectedOpId = null
-  }}>
-  <Sheet.Content class="flex w-full max-w-[40rem] flex-col gap-4 overflow-y-auto p-6">
-    {#if detailQuery.isPending}
-      <div class="flex flex-col gap-3" aria-busy="true">
-        <Skeleton class="h-6 w-48" />
-        <Skeleton class="h-24 w-full" />
-        <Skeleton class="h-32 w-full" />
-      </div>
-    {:else if detailQuery.error}
-      <RequestFailure
-        title={m.observation_platform_errors()}
-        message={localizeBackendErrorMessage(detailQuery.error)}
-        retry={() => {
-          void detailQuery.refetch()
-        }}
-        retrying={detailQuery.isFetching} />
-    {:else if detailQuery.data}
-      {@const detail = detailQuery.data}
-      <Sheet.Header>
-        <div class="flex items-start justify-between gap-3">
-          <div>
-            <Sheet.Title class="text-base">{domainLabel(detail.summary.domain)}</Sheet.Title>
-            <Sheet.Description class="mt-1">
-              {detail.summary.message ?? detail.summary.error_code ?? detail.summary.id}
-            </Sheet.Description>
-          </div>
+{#if selectedOpId}
+  <ObservationInspectorFrame {...inspectorLayout} selection={`platform:${selectedOpId}`} onclose={closeDetail}>
+    <header class="flex items-center justify-between gap-3 border-b p-4">
+      <h2 class="font-structural text-lg font-semibold">
+        {detailQuery.data ? domainLabel(detailQuery.data.summary.domain) : m.observation_platform_errors()}
+      </h2>
+      <Button variant="ghost" size="icon" aria-label={m.common_close()} onclick={closeDetail}><XIcon /></Button>
+    </header>
+    <div class="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-4 [overflow-wrap:anywhere]">
+      {#if detailQuery.isPending}
+        <div class="flex flex-col gap-3" aria-busy="true">
+          <Skeleton class="h-6 w-48" />
+          <Skeleton class="h-24 w-full" />
+          <Skeleton class="h-32 w-full" />
+        </div>
+      {:else if detailQuery.error}
+        <RequestFailure
+          title={m.observation_platform_errors()}
+          message={localizeBackendErrorMessage(detailQuery.error)}
+          retry={() => {
+            void detailQuery.refetch()
+          }}
+          retrying={detailQuery.isFetching} />
+      {:else if detailQuery.data}
+        {@const detail = detailQuery.data}
+        <div class="flex flex-wrap items-start justify-between gap-3">
+          <p>
+            {detail.summary.message ?? detail.summary.error_code ?? detail.summary.id}
+          </p>
           <Button
             variant="outline"
             size="sm"
@@ -460,99 +473,100 @@ const columns = helper.columns([
             {m.observation_platform_error_download_bundle()}
           </Button>
         </div>
-      </Sheet.Header>
 
-      <dl class="grid grid-cols-2 gap-x-4 gap-y-2 rounded-md border border-border p-3 text-xs">
-        <div>
-          <dt class="text-muted-foreground">{m.observation_platform_error_op_id()}</dt>
-          <dd><TechnicalValue value={detail.summary.id} copyable /></dd>
-        </div>
-        <div>
-          <dt class="text-muted-foreground">{m.observation_platform_error_pinned_at()}</dt>
-          <dd class="font-technical tabular-nums">{formatLogTime(detail.summary.pinned_at)}</dd>
-        </div>
-        <div>
-          <dt class="text-muted-foreground">{m.observation_platform_error_subject()}</dt>
-          <dd class="font-technical">{detail.summary.subject_name ?? detail.summary.subject_id ?? '—'}</dd>
-        </div>
-        <div>
-          <dt class="text-muted-foreground">{m.observation_platform_error_size()}</dt>
-          <dd class="font-technical tabular-nums">{formatBytes(detail.summary.bytes_written)}</dd>
-        </div>
-        {#if detail.summary.error_fingerprint}
-          <div class="col-span-2">
-            <dt class="text-muted-foreground">{m.observation_platform_error_fingerprint()}</dt>
-            <dd><TechnicalValue value={detail.summary.error_fingerprint} copyable /></dd>
+        <dl class="grid grid-cols-2 gap-x-4 gap-y-2 rounded-md border border-border p-3 text-xs">
+          <div>
+            <dt class="text-muted-foreground">{m.observation_platform_error_op_id()}</dt>
+            <dd><TechnicalValue value={detail.summary.id} copyable /></dd>
           </div>
+          <div>
+            <dt class="text-muted-foreground">{m.observation_platform_error_pinned_at()}</dt>
+            <dd class="font-technical tabular-nums">{formatLogTime(detail.summary.pinned_at)}</dd>
+          </div>
+          <div>
+            <dt class="text-muted-foreground">{m.observation_platform_error_subject()}</dt>
+            <dd class="font-technical">{detail.summary.subject_name ?? detail.summary.subject_id ?? '—'}</dd>
+          </div>
+          <div>
+            <dt class="text-muted-foreground">{m.observation_platform_error_size()}</dt>
+            <dd class="font-technical tabular-nums">{formatBytes(detail.summary.bytes_written)}</dd>
+          </div>
+          {#if detail.summary.error_fingerprint}
+            <div class="col-span-2">
+              <dt class="text-muted-foreground">{m.observation_platform_error_fingerprint()}</dt>
+              <dd><TechnicalValue value={detail.summary.error_fingerprint} copyable /></dd>
+            </div>
+          {/if}
+        </dl>
+
+        {#if detail.error_chain.length}
+          <section class="space-y-2">
+            <h3 class="text-xs font-medium text-muted-foreground">{m.observation_platform_error_chain()}</h3>
+            <ol class="space-y-2">
+              {#each detail.error_chain as cause, index (index)}
+                <li class="rounded-md border border-border bg-muted/20 p-2.5 text-xs">
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <Badge variant="outline" class="font-technical text-[11px]">{cause.layer}/{cause.component}</Badge>
+                    <span class="font-technical font-medium">{cause.code}</span>
+                    {#if cause.http_status}
+                      <Badge variant="destructive" class="font-technical text-[11px]">{cause.http_status}</Badge>
+                    {/if}
+                  </div>
+                  <p class="mt-1.5 whitespace-pre-wrap break-words font-technical text-[11px] text-foreground/90">
+                    {cause.message}
+                  </p>
+                </li>
+              {/each}
+            </ol>
+          </section>
         {/if}
-      </dl>
 
-      {#if detail.error_chain.length}
-        <section class="space-y-2">
-          <h3 class="text-xs font-medium text-muted-foreground">{m.observation_platform_error_chain()}</h3>
-          <ol class="space-y-2">
-            {#each detail.error_chain as cause, index (index)}
-              <li class="rounded-md border border-border bg-muted/20 p-2.5 text-xs">
-                <div class="flex flex-wrap items-center gap-1.5">
-                  <Badge variant="outline" class="font-technical text-[11px]">{cause.layer}/{cause.component}</Badge>
-                  <span class="font-technical font-medium">{cause.code}</span>
-                  {#if cause.http_status}
-                    <Badge variant="destructive" class="font-technical text-[11px]">{cause.http_status}</Badge>
-                  {/if}
-                </div>
-                <p class="mt-1.5 whitespace-pre-wrap break-words font-technical text-[11px] text-foreground/90">
-                  {cause.message}
-                </p>
-              </li>
-            {/each}
-          </ol>
-        </section>
-      {/if}
+        {#if detail.checkpoints.length}
+          <section class="space-y-2">
+            <h3 class="text-xs font-medium text-muted-foreground">{m.observation_platform_error_checkpoints()}</h3>
+            <pre
+              class="max-h-48 overflow-auto rounded-md border border-border bg-muted/20 p-2.5 font-technical text-[11px]">{JSON.stringify(
+                detail.checkpoints,
+                null,
+                2,
+              )}</pre>
+          </section>
+        {/if}
 
-      {#if detail.checkpoints.length}
         <section class="space-y-2">
-          <h3 class="text-xs font-medium text-muted-foreground">{m.observation_platform_error_checkpoints()}</h3>
+          <h3 class="text-xs font-medium text-muted-foreground">{m.observation_platform_error_runtime()}</h3>
           <pre
-            class="max-h-48 overflow-auto rounded-md border border-border bg-muted/20 p-2.5 font-technical text-[11px]">{JSON.stringify(
-              detail.checkpoints,
+            class="overflow-x-auto rounded-md border border-border bg-muted/20 p-2.5 font-technical text-[11px]">{JSON.stringify(
+              detail.runtime_snapshot,
               null,
               2,
             )}</pre>
         </section>
-      {/if}
 
-      <section class="space-y-2">
-        <h3 class="text-xs font-medium text-muted-foreground">{m.observation_platform_error_runtime()}</h3>
-        <pre
-          class="overflow-x-auto rounded-md border border-border bg-muted/20 p-2.5 font-technical text-[11px]">{JSON.stringify(
-            detail.runtime_snapshot,
-            null,
-            2,
-          )}</pre>
-      </section>
-
-      {#if detail.tracing_window.length}
-        <section class="space-y-2">
-          <h3 class="text-xs font-medium text-muted-foreground">{m.observation_platform_error_logs()}</h3>
-          <div
-            class="max-h-60 overflow-auto rounded-md border border-border bg-muted/20 p-2 font-technical text-[11px]">
-            {#each detail.tracing_window as entry, index (index)}
-              <div class="py-0.5">
-                <span class="text-muted-foreground">{formatLogTime(entry.timestamp_ms)}</span>
-                <span class="mx-1 font-medium">{entry.level}</span>
-                <span class="text-muted-foreground">{entry.target}</span>
-                <span class="ml-1">{entry.message}</span>
-              </div>
-            {/each}
-          </div>
-        </section>
+        {#if detail.tracing_window.length}
+          <section class="space-y-2">
+            <h3 class="text-xs font-medium text-muted-foreground">{m.observation_platform_error_logs()}</h3>
+            <div
+              class="max-h-60 overflow-auto rounded-md border border-border bg-muted/20 p-2 font-technical text-[11px]">
+              {#each detail.tracing_window as entry, index (index)}
+                <div class="py-0.5">
+                  <span class="text-muted-foreground">{formatLogTime(entry.timestamp_ms)}</span>
+                  <span class="mx-1 font-medium">{entry.level}</span>
+                  <span class="text-muted-foreground">{entry.target}</span>
+                  <span class="ml-1">{entry.message}</span>
+                </div>
+              {/each}
+            </div>
+          </section>
+        {/if}
       {/if}
-    {/if}
-  </Sheet.Content>
-</Sheet.Root>
+    </div>
+  </ObservationInspectorFrame>
+{/if}
 
 <style>
 .platform-error-table {
+  container: failure-results / inline-size;
   display: flex;
   flex: 1;
   flex-direction: column;
@@ -635,7 +649,7 @@ const columns = helper.columns([
   overflow-wrap: anywhere;
 }
 /* 按所在工作区宽度切换，与 client-error-table / route-mobile-list 断点一致。 */
-@container route-page (max-width: 52rem) {
+@container failure-results (max-width: 52rem) {
   .desktop-table {
     display: none;
   }

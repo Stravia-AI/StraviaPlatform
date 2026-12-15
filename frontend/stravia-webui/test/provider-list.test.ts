@@ -4,7 +4,6 @@ import {
   countLinkedModels,
   providerCostSortValue,
   providerCostState,
-  providerInventorySortValue,
   providerInventoryState,
   type ProviderCostContext,
   type ProviderListRow,
@@ -99,7 +98,7 @@ const stats = (overrides: Partial<ProviderStats> = {}): ProviderStats => ({
 
 const row = (providerOverrides: Partial<Provider> = {}, rowStats: ProviderStats | null = null): ProviderListRow => ({
   provider: provider(providerOverrides),
-  linkedModelCount: null,
+  inventory: { kind: 'unknown' },
   stats: rowStats,
 })
 
@@ -123,7 +122,8 @@ describe('providerInventoryState', () => {
   test('an empty never-checked provider is unsynced only if the channel can discover models', () => {
     const empty = provider({ model_inventory: inventory({ total: 0, available: 0, last_check: null }) })
     expect(providerInventoryState(empty, true)).toEqual({ kind: 'unsynced' })
-    expect(providerInventoryState(empty, false)).toEqual({ kind: 'none' })
+    expect(providerInventoryState(empty, false)).toMatchObject({ kind: 'inventory', available: 0 })
+    expect(providerInventoryState(empty, undefined)).toEqual({ kind: 'unknown' })
   })
 
   test('reports available out of total with a healthy status after a successful check', () => {
@@ -164,10 +164,20 @@ describe('providerInventoryState', () => {
     expect(providerInventoryState(p, true)).toMatchObject({ kind: 'inventory', total: 0, status: 'syncing' })
   })
 
-  test('sorts by available models with unknown first', () => {
-    expect(providerInventorySortValue(provider())).toBe(-1)
-    expect(providerInventorySortValue(provider({ model_inventory: inventory({ available: 0 }) }))).toBe(0)
-    expect(providerInventorySortValue(provider({ model_inventory: inventory() }))).toBe(7)
+  test('an empty failed sync is not a confirmed zero', () => {
+    const failed = inventory({
+      total: 0,
+      available: 0,
+      last_check: { checked_at: '2026-01-02T00:00:00Z', outcome: 'failure' },
+    })
+    expect(providerInventoryState(provider({ model_inventory: failed }), true)).toMatchObject({
+      status: 'failure',
+      available: null,
+    })
+    expect(providerInventoryState(provider({ model_inventory: inventory({ available: 0 }) }), true)).toMatchObject({
+      status: 'ok',
+      available: 0,
+    })
   })
 })
 

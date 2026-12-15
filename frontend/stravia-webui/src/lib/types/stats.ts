@@ -189,6 +189,8 @@ export interface ProjectStats {
   project_id: string
   project_name: string
   request_count: number
+  /** 24 consecutive hours from start_at, only for a one-day window. */
+  hourly_requests?: number[]
   terminal_request_count: number
   failed_request_count: number
   recovered_request_count: number

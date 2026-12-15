@@ -281,6 +281,7 @@ mod tests {
             .create_project(CreateProject {
                 name: "Scoped".into(),
                 description: String::new(),
+                icon: Default::default(),
                 is_enabled: Some(true),
                 expires_at: None,
                 rpm_limit: None,

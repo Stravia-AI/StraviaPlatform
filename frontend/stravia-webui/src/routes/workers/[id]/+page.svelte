@@ -66,6 +66,7 @@ import DesktopWorkerRuntimeSettings from '#lib/components/settings/desktop-worke
 import ExtensionSlot from '#lib/components/extension-slot.svelte'
 import PageHeader from '#lib/components/page-header.svelte'
 import RequestFailure from '#lib/components/request-failure.svelte'
+import RoutePage from '#lib/components/route-page.svelte'
 import ResourceConflictDialog from '#lib/components/ResourceConflictDialog.svelte'
 import StatusIndicator from '#lib/components/status-indicator.svelte'
 import TechnicalValue from '#lib/components/technical-value.svelte'
@@ -646,9 +647,11 @@ async function executeDelete(fromConflictRetry = false): Promise<void> {
 {/snippet}
 
 {#if workerQuery.isPending}
-  <div class="grid min-h-72 place-items-center"><Spinner /></div>
+  <RoutePage>
+    <div class="grid min-h-72 place-items-center"><Spinner /></div>
+  </RoutePage>
 {:else if workerQuery.isError && !worker}
-  <div class="route-page">
+  <RoutePage>
     <PageHeader title={m.workers_detail_title()} />
     <RequestFailure
       title={m.workers_detail_load_failed()}
@@ -658,16 +661,16 @@ async function executeDelete(fromConflictRetry = false): Promise<void> {
     <Button href={resolve('admin/workers')} variant="outline" class="self-start">
       <ArrowLeftIcon data-icon="inline-start" />{m.workers_back_to_list()}
     </Button>
-  </div>
+  </RoutePage>
 {:else if !worker}
-  <div class="route-page">
+  <RoutePage>
     <PageHeader title={m.workers_not_found()} />
     <Button href={resolve('admin/workers')} variant="outline" class="self-start">
       <ArrowLeftIcon data-icon="inline-start" />{m.workers_back_to_list()}
     </Button>
-  </div>
+  </RoutePage>
 {:else}
-  <div class="route-page">
+  <RoutePage>
     <PageHeader title={workerDisplayName(worker)}>
       {#snippet meta()}
         <div class="flex flex-wrap items-center gap-2">
@@ -915,7 +918,7 @@ async function executeDelete(fromConflictRetry = false): Promise<void> {
         {/if}
       {/if}
     {/key}
-  </div>
+  </RoutePage>
 
   <WorkerQuotaSwitchDialog
     bind:open={quotaSwitchOpen}

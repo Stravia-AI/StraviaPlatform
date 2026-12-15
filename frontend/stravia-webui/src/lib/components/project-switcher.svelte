@@ -3,7 +3,8 @@ import { page } from '$app/state'
 import { resolve } from '$app/paths'
 import { createQuery } from '@tanstack/svelte-query'
 import CheckIcon from '@lucide/svelte/icons/check'
-import OrbitIcon from '@lucide/svelte/icons/orbit'
+import type { ProjectIcon } from '#lib/types.js'
+import ProjectGlyph from './project-icon.svelte'
 import type { Snippet } from 'svelte'
 import FolderKanbanIcon from '@lucide/svelte/icons/folder-kanban'
 import ChevronsUpDownIcon from '@lucide/svelte/icons/chevrons-up-down'
@@ -21,6 +22,7 @@ import * as Popover from './ui/popover/index.js'
 let {
   id,
   name,
+  icon,
   active,
   mobile,
   tenant,
@@ -28,6 +30,7 @@ let {
 }: {
   id: string
   name: string
+  icon?: ProjectIcon
   active: ReturnType<typeof projectNavigation>['active']
   mobile: boolean
   tenant?: string
@@ -77,7 +80,7 @@ function toggle(next: boolean) {
         class="h-11 min-w-0 max-w-full gap-1 border-sidebar-primary/45 bg-background/35 px-1.5 text-xs text-sidebar-foreground hover:border-sidebar-primary focus-visible:border-sidebar-primary aria-expanded:border-sidebar-primary md:h-8 md:gap-2 md:px-2 md:text-sm">
         <span
           class="grid size-5 shrink-0 place-items-center rounded-md bg-sidebar-accent text-sidebar-accent-foreground md:size-6">
-          <OrbitIcon class="size-3.5 md:size-4" />
+          <ProjectGlyph {icon} class="size-3.5 md:size-4" />
         </span>
         {#if tenant}
           <span class="shrink-0 font-semibold">{tenant}</span>
@@ -134,7 +137,7 @@ function toggle(next: boolean) {
               )}
               data-sveltekit-reset={mobile ? false : undefined}
               onclick={() => (open = false)}>
-              <FolderKanbanIcon class="size-4 shrink-0" />
+              <ProjectGlyph icon={item.icon} class="size-4 shrink-0" />
               <span class="min-w-0 flex-1 wrap-anywhere">{item.name}</span>
               {#if item.id === id}<CheckIcon class="size-4" />{/if}
             </a>

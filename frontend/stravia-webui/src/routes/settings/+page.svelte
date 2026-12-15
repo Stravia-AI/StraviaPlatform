@@ -1,9 +1,12 @@
 <script lang="ts">
 import * as m from '#lib/paraglide/messages.js'
 import { page } from '$app/state'
+import { afterNavigate } from '$app/navigation'
 import { resolve } from '$app/paths'
 import { createQuery } from '@tanstack/svelte-query'
-import { tick } from 'svelte'
+import ChevronDownIcon from '@lucide/svelte/icons/chevron-down'
+import { Button } from '#lib/components/ui/button/index.js'
+import * as DropdownMenu from '#lib/components/ui/dropdown-menu/index.js'
 
 import { capabilitiesQueryOptions, isTauri } from '#lib/admin-client.js'
 import { hasBrowserCapabilitySignal } from '#lib/desktop-worker.js'
@@ -21,10 +24,12 @@ import PlatformLlmSettings from '#lib/components/settings/platform-llm-settings.
 import PlatformToolDisplaySettings from '#lib/components/settings/platform-tool-display-settings.svelte'
 import ProxySettings from '#lib/components/settings/proxy-settings.svelte'
 import RequestHistorySettings from '#lib/components/settings/request-history-settings.svelte'
+import { provideSettingsSections } from '#lib/components/settings/section-index.js'
 import SettingsSection from '#lib/components/settings/settings-section.svelte'
 import { ensureBuildExtensionsRegistered } from '#lib/extensions/index.js'
 import SettingsNav from '#lib/components/settings/settings-nav.svelte'
 import PageHeader from '#lib/components/page-header.svelte'
+import RoutePage from '#lib/components/route-page.svelte'
 import ProductUpdateSettings from '#lib/components/product-update-settings.svelte'
 import RpmManagement from '#lib/components/rpm-management.svelte'
 import { resolveSettingsGroup, settingsGroupLabels } from '#lib/settings-groups.js'
@@ -85,18 +90,30 @@ const activeExtensionGroup = $derived(
 )
 const groupTitle = $derived(activeExtensionGroup ? activeExtensionGroup.label : settingsGroupLabels[group]())
 
-// 跨页入口附带分区锚点（如 `?view=network#client`）：分组渲染后滚动到该分区。
+const sections = provideSettingsSections()
+let categories: HTMLDivElement
+let navHeight = $state(0)
+const navReady = $derived(navHeight > 0)
+let jumpTarget: HTMLHeadingElement | undefined
+
+function focusHeading(heading: HTMLHeadingElement) {
+  heading.focus({ preventScroll: true })
+  heading.scrollIntoView({ block: 'start' })
+}
+
+// The shell scrolls independently of the document. Reset it only after a
+// category navigation succeeds, never while a dirty draft is still pending.
+afterNavigate(({ from, shallow }) => {
+  if (!shallow && from && !page.url.hash) categories.closest('main')?.scrollTo({ top: 0 })
+})
+
+// Wait for the host-specific target of a deep link to mount.
 $effect(() => {
   const hash = page.url.hash.slice(1)
-  void group
-  void activeExtensionGroup
-  if (!hash) return
-  void tick().then(() => {
-    const section = document.getElementById(hash)
-    const container = section?.closest<HTMLElement>('.shell-scrollbar')
-    if (!section || !container) return
-    container.scrollTop += section.getBoundingClientRect().top - container.getBoundingClientRect().top - 16
-  })
+  const section = hash && sections.get(hash)
+  if (!section || !navReady) return
+  const frame = requestAnimationFrame(() => focusHeading(section.heading))
+  return () => cancelAnimationFrame(frame)
 })
 </script>
 
@@ -107,7 +124,7 @@ $effect(() => {
     <div class="flex min-w-0 flex-col gap-2" data-extension-slot={slotName}>
       {#each items as contribution (contribution.id)}
         <div
-          class="flex min-w-0 flex-col gap-0.5 rounded-lg border bg-card px-3 py-2.5 text-sm"
+          class="flex min-w-0 flex-col gap-0.5 border-t py-2.5 text-sm"
           data-extension-contribution={contribution.id}>
           {#if contribution.title && contribution.href}
             <a
@@ -148,12 +165,51 @@ $effect(() => {
   </SettingsSection>
 {/snippet}
 
-<div class="route-page route-page-column settings-page">
-  <PageHeader title={m.settings_settings()} />
+<RoutePage variant="settings" class="settings-page">
+  <PageHeader title={m.settings_settings()}>
+    {#snippet meta()}
+      {#if sections.size > 1}
+        <DropdownMenu.Root>
+          <DropdownMenu.Trigger>
+            {#snippet child({ props })}
+              <Button
+                {...props}
+                variant="outline"
+                class="h-auto min-h-8 max-w-full shrink wrap-anywhere whitespace-normal pointer-coarse:min-h-11">
+                {m.settings_jump_section()}<ChevronDownIcon data-icon="inline-end" />
+              </Button>
+            {/snippet}
+          </DropdownMenu.Trigger>
+          <DropdownMenu.Content
+            class="max-h-(--bits-dropdown-menu-content-available-height) w-fit max-w-[calc(100vw-2rem)]"
+            onCloseAutoFocus={(event: Event) => {
+              if (!jumpTarget) return
+              event.preventDefault()
+              focusHeading(jumpTarget)
+              jumpTarget = undefined
+            }}>
+            <DropdownMenu.Group>
+              {#each sections as [id, section] (id)}
+                <DropdownMenu.Item
+                  class="wrap-anywhere pointer-coarse:min-h-11"
+                  onSelect={() => {
+                    jumpTarget = section.heading
+                  }}>
+                  {section.title}
+                </DropdownMenu.Item>
+              {/each}
+            </DropdownMenu.Group>
+          </DropdownMenu.Content>
+        </DropdownMenu.Root>
+      {/if}
+    {/snippet}
+  </PageHeader>
 
   <div class="settings-layout">
-    <SettingsNav current={group} />
-    <div class="settings-column">
+    <div class="settings-categories" bind:this={categories} bind:clientHeight={navHeight}>
+      <SettingsNav current={group} />
+    </div>
+    <div class="settings-column" style:--category-height={navHeight + 'px'}>
       {#if activeExtensionGroup}
         {@render extensionSettingsGroupSection(activeExtensionGroup)}
       {:else if group === 'general'}
@@ -182,22 +238,25 @@ $effect(() => {
       {/if}
     </div>
   </div>
-</div>
+</RoutePage>
 
 <DraftDiscardDialog {guard} />
 
 <style>
 /* 窄时页签在页头下方，设置列居中；宽时导航与设置列作为一组居中，页头与导航左缘对齐。 */
-.settings-page {
-  --settings-nav-width: 12rem;
-  --settings-layout-gap: 2rem;
-}
-
 .settings-layout {
   display: flex;
   min-width: 0;
   flex-direction: column;
   gap: 1.5rem;
+}
+
+.settings-categories {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  flex: none;
+  background: var(--background);
 }
 
 .settings-column {
@@ -206,13 +265,77 @@ $effect(() => {
   min-width: 0;
   max-width: var(--content-column-max-width);
   flex-direction: column;
-  gap: 2rem;
+  gap: 1.75rem;
+  overflow-wrap: anywhere;
+}
+
+:global(.settings-page .route-page-header > div) {
+  max-width: 100%;
+}
+
+.settings-column
+  :global(:is([data-slot='button'], [data-slot='popover-trigger'], [data-slot='dropdown-menu-trigger'])) {
+  max-width: 100%;
+  min-height: min-content;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+@media (pointer: coarse) {
+  .settings-column :global(:is(button, input, [data-slot='button'])) {
+    min-height: 44px;
+    min-width: 44px;
+  }
+
+  .settings-column :global([data-slot='field-hint']) {
+    margin-block: -0.5rem;
+  }
+
+  .settings-column :global([data-slot='setting-row']) {
+    padding-block: 0.5rem;
+  }
+}
+
+@container route-page (width < 18rem) {
+  .settings-column {
+    --settings-row-inset: 0px;
+  }
+
+  .settings-column :global([data-slot='setting-row-control']) {
+    flex-wrap: wrap;
+  }
+
+  .settings-categories {
+    position: static;
+  }
+}
+
+/* Include all wrapped rows of pinned tabs in keyboard and section scrolling. */
+@container route-page (18rem <= width < 64rem) {
+  .settings-column :global(:is(section, h2, button, input, a, [tabindex])) {
+    scroll-margin-block-start: calc(var(--category-height) + 1rem);
+  }
+}
+
+@container route-page (width >= 48rem) {
+  :global(.settings-page .route-page-header h1) {
+    font-size: 1.375rem;
+  }
+
+  .settings-column {
+    --settings-row-inset: 0px;
+  }
 }
 
 /* 导航形态随 route 容器宽度切换：不小于 64rem 时纵向导航在左，设置列保持设置列宽度。 */
 @container route-page (min-width: 64rem) {
-  .settings-page > :global(*) {
-    max-width: calc(var(--settings-nav-width) + var(--settings-layout-gap) + var(--content-column-max-width));
+  :global(.settings-page > .route-page-header),
+  .settings-layout {
+    --settings-nav-width: 12rem;
+    --settings-layout-gap: 1.75rem;
+    --route-column-width: calc(
+      var(--settings-nav-width) + var(--settings-layout-gap) + var(--content-column-max-width)
+    );
   }
 
   .settings-layout {

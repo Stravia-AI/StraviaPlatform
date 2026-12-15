@@ -304,6 +304,15 @@ describe('worker helpers', () => {
       updated_at: 1,
     }
 
+    const reconnected = applyWorkerSseToList([{ ...summary, connection_state: 'offline', active_download_count: 2 }], {
+      type: 'worker_state',
+      payload: { worker_id: summary.id, connection_state: 'online', admin_state: 'active', timestamp_ms: 400 },
+    })
+    expect(reconnected.needsRefetch).toBe(true)
+    expect(reconnected.workers[0].telemetry_summary).toBeNull()
+    expect(reconnected.workers[0].active_task_count).toBe(0)
+    expect(reconnected.workers[0].active_download_count).toBe(0)
+
     const listPatched = applyWorkerSseToList([summary], {
       type: 'worker_telemetry',
       payload: {

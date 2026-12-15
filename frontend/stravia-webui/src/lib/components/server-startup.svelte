@@ -2,6 +2,7 @@
 import BrandMark from '#lib/components/brand-mark.svelte'
 import BrandWordmark from '#lib/components/brand-wordmark.svelte'
 import StartupProgress from '#lib/components/startup-progress.svelte'
+import RoutePage from '#lib/components/route-page.svelte'
 import { Button } from '#lib/components/ui/button/index.js'
 import * as m from '#lib/paraglide/messages.js'
 import type { ServerStartupState } from '#lib/server-startup.js'
@@ -18,7 +19,7 @@ let {
 const failed = $derived(state.status === 'failed' || connectionError || !!authenticationError)
 </script>
 
-<main class="flex min-h-svh min-w-0 flex-col bg-background p-4 text-foreground sm:p-8" data-testid="server-startup">
+<RoutePage variant="standalone" class="h-svh overflow-y-auto text-foreground" data-testid="server-startup">
   <div class="flex items-center gap-2" aria-label="Stravia">
     <BrandMark class="size-6" />
     <BrandWordmark class="text-sm" />
@@ -55,4 +56,4 @@ const failed = $derived(state.status === 'failed' || connectionError || !!authen
         progress={state.progress ?? { phase: 'gateway', label: 'Preparing services', completed: 0, total: null }} />
     {/if}
   </section>
-</main>
+</RoutePage>

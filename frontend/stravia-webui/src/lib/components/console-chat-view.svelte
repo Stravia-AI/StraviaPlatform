@@ -22,6 +22,7 @@ import { formatLogTime, formatNumber } from '#lib/format.js'
 import * as m from '#lib/paraglide/messages.js'
 import ConsoleChatActions from '#lib/components/console-chat-actions.svelte'
 import ConsoleChatComposer from '#lib/components/console-chat-composer.svelte'
+import RoutePage from '#lib/components/route-page.svelte'
 import ConsoleResponseProgress from '#lib/components/console-response-progress.svelte'
 import ConversationMessage from '#lib/components/conversation-message.svelte'
 import ConsolePlatformActivity from '#lib/components/console-platform-activity.svelte'
@@ -138,7 +139,6 @@ onMount(() => {
   }
   scroller?.addEventListener('scroll', onScroll, { passive: true })
   const resize = new ResizeObserver(() => {
-    if (surface && scroller) surface.style.setProperty('--chat-workspace-height', `${scroller.clientHeight - 32}px`)
     // 输入框增高会推高页面底部，正文列表看不到这类变化。
     if (follow) messageList?.scrollToEnd()
   })
@@ -460,7 +460,7 @@ async function submitEdit(id: string) {
 {/snippet}
 
 <svelte:head><title>{title} · Stravia</title></svelte:head>
-<section bind:this={surface} class="chat-surface">
+<RoutePage variant="reading" bind:ref={surface}>
   {#if isTauri}<DesktopPortNotice />{/if}
   <header class="flex min-w-0 items-center gap-2">
     <h1 class="min-w-0 flex-1 truncate text-base font-medium" title={heading}>{heading}</h1>
@@ -569,33 +569,23 @@ async function submitEdit(id: string) {
         {m.console_chat_stop()}
       </Button>{/if}
   {/if}
-</section>
+</RoutePage>
 
 <style>
-.chat-surface {
-  display: flex;
-  width: 100%;
-  max-width: var(--reading-max-width);
-  min-width: 0;
-  min-height: var(--chat-workspace-height, calc(100svh - 5rem));
-  flex-direction: column;
-  gap: 1.5rem;
-  margin-inline: auto;
-}
 /* 消息间距由行承担：虚拟化器只量得到行高，量不到外边距。 */
 .message-row {
   padding-bottom: 1.5rem;
 }
 .composer-dock {
   position: sticky;
-  bottom: -1rem;
+  bottom: calc(-1 * var(--page-inset));
   display: flex;
   width: 100%;
   min-width: 0;
   flex-direction: column;
   gap: 0.5rem;
   margin-top: auto;
-  padding-block: 0.75rem max(1rem, env(safe-area-inset-bottom));
+  padding-block: 0.75rem max(var(--page-inset), env(safe-area-inset-bottom));
   background: var(--background);
 }
 /* 正文滚到输入区下方时渐隐，而不是被底色硬切。 */

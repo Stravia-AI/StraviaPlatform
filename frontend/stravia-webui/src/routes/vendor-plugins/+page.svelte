@@ -6,7 +6,8 @@ import type { ComponentProps } from 'svelte'
 import { onDestroy } from 'svelte'
 import PluginProgressNotification from './PluginProgressNotification.svelte'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
-import { renderSnippet } from '@tanstack/svelte-table'
+import CheckIcon from '@lucide/svelte/icons/check'
+import CornerDownRightIcon from '@lucide/svelte/icons/corner-down-right'
 import CircleAlertIcon from '@lucide/svelte/icons/circle-alert'
 import MoreHorizontalIcon from '@lucide/svelte/icons/more-horizontal'
 import RefreshCwIcon from '@lucide/svelte/icons/refresh-cw'
@@ -22,9 +23,12 @@ import { openExternalUrl } from '#lib/open-external.js'
 import type { MarketplaceEntry, MarketplaceRelease, MarketplaceProgress, PluginSourceSummary } from '#lib/types.js'
 import PluginSources from './PluginSources.svelte'
 import SearchCombobox from '#lib/components/search-combobox.svelte'
-import { Input } from '#lib/components/ui/input/index.js'
+import ResourceToolbar from '#lib/components/resource-toolbar.svelte'
+import ResourceNoResults from '#lib/components/resource-no-results.svelte'
+import { createResourceSearch } from '#lib/resource-search.svelte.js'
+import { Skeleton } from '#lib/components/ui/skeleton/index.js'
 import { localizeBackendErrorMessage, localizeMarketplaceError } from '#lib/backend-error.js'
-import { getDataTableLabels } from '#lib/data-table-labels.js'
+
 import type {
   PluginBindingImpact,
   PluginNetworkPermission,
@@ -33,6 +37,7 @@ import type {
   PluginSummary,
 } from '#lib/types.js'
 import PageHeader from '#lib/components/page-header.svelte'
+import RoutePage from '#lib/components/route-page.svelte'
 import ProviderMark from '#lib/components/provider-mark.svelte'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import StatusIndicator from '#lib/components/status-indicator.svelte'
@@ -42,11 +47,6 @@ import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js'
 import { Badge } from '#lib/components/ui/badge/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
 import { Checkbox } from '#lib/components/ui/checkbox/index.js'
-import {
-  DataTable,
-  createDataTableColumnHelper,
-  type DataTableCellContext,
-} from '#lib/components/ui/data-table/index.js'
 import * as Dialog from '#lib/components/ui/dialog/index.js'
 import * as DropdownMenu from '#lib/components/ui/dropdown-menu/index.js'
 import { Label } from '#lib/components/ui/label/index.js'
@@ -82,6 +82,7 @@ let uninstallOpen = $state(false)
 let uninstalling = $state(false)
 let uninstallError = $state<string>()
 let detailOpen = $state(false)
+let detailTrigger: HTMLElement | undefined
 let detailContent = $state<HTMLElement | null>(null)
 let previewCancel = $state<HTMLButtonElement | null>(null)
 
@@ -107,7 +108,6 @@ const PLUGIN_TABS = ['all', 'installed', 'updates'] as const
 type PluginTab = (typeof PLUGIN_TABS)[number]
 
 interface VendorPluginsSnapshot {
-  search: string
   sourceFilter: string
 }
 
@@ -116,8 +116,6 @@ const VIEW_STORAGE_KEY = 'stravia:vendor-plugins:view-v1'
 function parseVendorPluginsView(value: unknown): Partial<VendorPluginsSnapshot> | undefined {
   if (!isPlainObject(value)) return undefined
   const parsed: Partial<VendorPluginsSnapshot> = {}
-  const search = parseString(value.search)
-  if (search !== undefined) parsed.search = search
   const sourceFilter = parseString(value.sourceFilter)
   if (sourceFilter !== undefined) parsed.sourceFilter = sourceFilter
   return parsed
@@ -146,7 +144,6 @@ const marketQuery = createQuery(() => ({
         : false,
 }))
 let sourceOpen = $state(false)
-let search = $state(storedView?.search ?? '')
 let sourceFilter = $state(storedView?.sourceFilter ?? '')
 let tab = $derived<PluginTab>(parseEnumParam(page.url.searchParams, 'tab', PLUGIN_TABS, 'all'))
 
@@ -159,15 +156,14 @@ function selectTab(next: string): void {
 
 snapshot<VendorPluginsSnapshot>({
   id: 'vendor-plugins',
-  capture: () => ({ search, sourceFilter }),
+  capture: () => ({ sourceFilter }),
   restore: (value) => {
-    search = value.search
     sourceFilter = value.sourceFilter
   },
 })
 
 $effect(() => {
-  writeViewState<VendorPluginsSnapshot>(VIEW_STORAGE_KEY, { search, sourceFilter })
+  writeViewState<VendorPluginsSnapshot>(VIEW_STORAGE_KEY, { sourceFilter })
 })
 let detailKey = $state<string>()
 let preparing = $state(false)
@@ -215,13 +211,12 @@ const rows = $derived.by(() => {
   const result: MarketRow[] = entries.map((entry) => {
     const source = sources.find((item) => item.id === entry.source_id)
     const installed = plugins.find((plugin) => plugin.vendor_id === entry.vendor_id)
+    const item = { entry, source, installed }
     return {
-      // 并入官方目录的随附安装沿用独立随附行的 key：目录首次出现或消失时，已打开的详情不丢行。
-      key: bundledInto(installed, source) ? `installed:${entry.vendor_id}` : `${entry.source_id}:${entry.vendor_id}`,
+      // 目录首次出现或消失时，沿用独立安装行的 key，保持已打开的详情。
+      key: sharesOfficialRow(item) ? `installed:${entry.vendor_id}` : `${entry.source_id}:${entry.vendor_id}`,
       vendorId: entry.vendor_id,
-      entry,
-      source,
-      installed,
+      ...item,
     }
   })
   for (const installed of plugins) {
@@ -236,52 +231,98 @@ const rows = $derived.by(() => {
   }
   return result
 })
-const filteredRows = $derived(
-  rows.filter((row) => {
-    const attached = attachedVersion(row) !== undefined
-    const automatic = rowAutoUpdate(row)
-    return (
-      (!search || `${rowName(row)} ${row.vendorId}`.toLowerCase().includes(search.toLowerCase())) &&
-      (!sourceFilter || row.entry?.source_id === sourceFilter) &&
-      (tab === 'all' ||
-        (tab === 'installed' && attached) ||
-        // 后端实际准入阻塞也属于更新，不能因目录没有可安装候选而从更新页消失。
-        (tab === 'updates' &&
-          ((row.entry?.update && row.installed?.origin?.source_id === row.entry.source_id) ||
-            (automatic !== undefined && automatic.state !== 'up_to_date'))))
-    )
-  }),
-)
-const detailRow = $derived(rows.find((row) => row.key === detailKey))
-/** 随附安装只并入后端标记 official 的同 Vendor 目录；不按仓库名或显示名称推断。 */
-function bundledInto(installed: PluginSummary | undefined, source: PluginSourceSummary | undefined): boolean {
-  return installed?.source === 'builtin' && source?.official === true
+function hasUpdate(row: MarketRow): boolean {
+  const automatic = rowAutoUpdate(row)
+  // 后端实际准入阻塞也属于更新，即使目录没有可安装候选。
+  return (
+    Boolean(row.entry?.update && row.installed?.origin?.source_id === row.entry.source_id) ||
+    (automatic !== undefined && automatic.state !== 'up_to_date')
+  )
 }
-/** 合并行仍是随附安装：官方目录只提供可选版本，不建立市场来源或更新关系。 */
-function isBundledOfficial(row: MarketRow): row is MarketRow & { entry: MarketplaceEntry; installed: PluginSummary } {
-  return row.entry !== undefined && bundledInto(row.installed, row.source)
+const repositoryRows = $derived(
+  sourceFilter
+    ? rows.filter((row) => (row.entry?.source_id ?? row.installed?.origin?.source_id) === sourceFilter)
+    : rows,
+)
+const updates = $derived(repositoryRows.filter(hasUpdate))
+const scopedRows = $derived(
+  tab === 'updates'
+    ? updates
+    : tab === 'installed'
+      ? repositoryRows.filter((row) => attachedVersion(row) !== undefined)
+      : repositoryRows,
+)
+const search = createResourceSearch<MarketRow>({
+  scope: () => JSON.stringify(['vendor-plugins', sourceFilter, tab]),
+  rows: () => scopedRows,
+  text: (row) =>
+    [
+      rowName(row),
+      row.vendorId,
+      repository(row),
+      sharesOfficialRow(row) ? sourceLabel(row.installed.source) : undefined,
+      attachedVersion(row),
+      rowRelease(row)?.version,
+      rowAutoUpdate(row)?.target_version,
+      rowStatus(row).label,
+    ].join(' '),
+  filters: () => {
+    const statuses: Record<string, string> = {}
+    for (const row of scopedRows) {
+      const { id, label } = rowStatus(row)
+      statuses[id] = label
+    }
+    return [
+      {
+        id: 'origin',
+        label: m.market_source_type(),
+        values: (row) => (row.source?.official ? 'official' : 'other'),
+        options: [
+          { id: 'official', label: m.market_official_source() },
+          { id: 'other', label: m.market_other_source() },
+        ].filter((option) => scopedRows.some((row) => Boolean(row.source?.official) === (option.id === 'official'))),
+      },
+      {
+        id: 'status',
+        label: m.market_version_status(),
+        values: (row) => rowStatus(row).id,
+        options: Object.entries(statuses).map(([id, label]) => ({ id, label })),
+      },
+    ]
+  },
+})
+const detailRow = $derived(rows.find((row) => row.key === detailKey))
+/** 只合并同 Vendor 的本地或随附安装与官方候选，不建立市场来源或更新关系。 */
+function sharesOfficialRow(
+  row: Pick<MarketRow, 'entry' | 'source' | 'installed'>,
+): row is { entry: MarketplaceEntry; installed: PluginSummary } {
+  return (
+    row.entry !== undefined &&
+    row.source?.official === true &&
+    (row.installed?.source === 'builtin' || row.installed?.source === 'local')
+  )
 }
 function rowName(row: MarketRow): string {
-  if (isBundledOfficial(row)) return row.installed.name
+  if (sharesOfficialRow(row)) return row.installed.name
   return row.entry?.latest?.display_name ?? row.entry?.releases[0]?.display_name ?? row.installed?.name ?? row.vendorId
 }
 function rowIcon(row: MarketRow): string | null | undefined {
-  return isBundledOfficial(row)
+  return sharesOfficialRow(row)
     ? (row.installed.icon_svg ?? row.entry.latest?.icon_svg)
     : (row.entry?.latest?.icon_svg ?? row.installed?.icon_svg)
 }
 function rowRelease(row: MarketRow): MarketplaceRelease | undefined {
   return row.entry?.update ?? row.entry?.latest ?? row.entry?.releases[0] ?? undefined
 }
-/** 只有来自本行来源（随附并入官方目录，或无来源条目）的安装才算本行已安装版本。 */
+/** 安装版本只在所属行展示，不在其他仓库的候选行重复。 */
 function attachedVersion(row: MarketRow): string | undefined {
   return row.installed &&
-    (!row.entry || row.installed.origin?.source_id === row.entry.source_id || isBundledOfficial(row))
+    (!row.entry || row.installed.origin?.source_id === row.entry.source_id || sharesOfficialRow(row))
     ? row.installed.version
     : undefined
 }
 type StatusTone = NonNullable<ComponentProps<typeof StatusIndicator>['tone']>
-type RowStatus = { label: string; tone: StatusTone; primary: boolean; pending?: true }
+type RowStatus = { id: string; label: string; tone: StatusTone; primary: boolean; pending?: true }
 function rowAutoUpdate(row: MarketRow) {
   if (row.installed?.source !== 'marketplace' || attachedVersion(row) === undefined) return undefined
   return marketQuery.data?.auto_updates.find(
@@ -294,49 +335,72 @@ function hostBlocksRelease(row: MarketRow, release: MarketplaceRelease): boolean
   return automatic?.state === 'host_incompatible' && automatic.target_version === release.version
 }
 function rowStatus(row: MarketRow): RowStatus {
-  const status = marketplaceStatus(row.entry, row.source, row.installed)
+  let status = marketplaceStatus(row.entry, row.source, row.installed)
   // Source/trust failures remain visible; otherwise the actual component evaluation outranks catalog metadata.
   if (!['conflict', 'source-error', 'source-disabled', 'source-removed'].includes(status)) {
     switch (rowAutoUpdate(row)?.state) {
       case 'preparing':
-        return { label: m.market_auto_update_preparing(), tone: 'neutral', primary: false, pending: true }
+        return {
+          id: 'preparing',
+          label: m.market_auto_update_preparing(),
+          tone: 'neutral',
+          primary: false,
+          pending: true,
+        }
       case 'manual_required':
-        return { label: m.market_auto_update_manual_required(), tone: 'warning', primary: true }
+        return { id: 'manual_required', label: m.market_auto_update_manual_required(), tone: 'warning', primary: true }
       case 'host_incompatible':
-        return { label: m.market_host_upgrade(), tone: 'warning', primary: false }
+        status = 'host-upgrade'
+        break
       case 'failed':
-        return { label: m.market_auto_update_failed(), tone: 'error', primary: false }
+        return { id: 'failed', label: m.market_auto_update_failed(), tone: 'error', primary: false }
     }
   }
   // 合并行的官方候选正常时显示已安装；冲突、来源停用/异常与需升级宿主照常透出。
-  switch (status === 'available' && isBundledOfficial(row) ? 'installed' : status) {
+  switch (status === 'available' && sharesOfficialRow(row) ? 'installed' : status) {
     case 'conflict':
-      return { label: m.market_conflict(), tone: 'error', primary: false }
+      return { id: 'conflict', label: m.market_conflict(), tone: 'error', primary: false }
     case 'source-error':
-      return { label: m.market_source_error(), tone: 'warning', primary: false }
+      return { id: 'source-error', label: m.market_source_error(), tone: 'warning', primary: false }
     case 'source-disabled':
-      return { label: m.market_source_disabled(), tone: 'neutral', primary: false }
+      return { id: 'source-disabled', label: m.market_source_disabled(), tone: 'neutral', primary: false }
     case 'source-removed':
-      return { label: m.market_source_removed(), tone: 'warning', primary: false }
+      return { id: 'source-removed', label: m.market_source_removed(), tone: 'warning', primary: false }
     case 'update':
-      return { label: m.market_update_available(), tone: 'warning', primary: true }
+      return { id: 'update', label: m.market_update_available(), tone: 'warning', primary: true }
     case 'host-upgrade':
-      return { label: m.market_host_upgrade(), tone: 'warning', primary: false }
+      return { id: 'host-upgrade', label: m.market_host_upgrade(), tone: 'warning', primary: false }
     case 'latest':
-      return { label: m.market_latest(), tone: 'healthy', primary: false }
+      return { id: 'latest', label: m.market_latest(), tone: 'healthy', primary: false }
     case 'installed':
-      return { label: m.market_installed(), tone: 'healthy', primary: false }
+      return { id: 'installed', label: m.market_installed(), tone: 'healthy', primary: false }
     default:
       // 只有新安装与更新是行内主任务；重装、替换来源等低频动作降为次级按钮。
-      return { label: m.market_available(), tone: 'neutral', primary: true }
+      return { id: 'available', label: m.market_available(), tone: 'neutral', primary: true }
   }
+}
+function repository(row: MarketRow): string {
+  return (
+    row.source?.repository ??
+    row.installed?.origin?.repository ??
+    (row.installed ? sourceLabel(row.installed.source) : '')
+  )
+}
+function cannotPrepare(row: MarketRow, release: MarketplaceRelease): boolean {
+  return (
+    !pluginsQuery.data ||
+    preparing ||
+    !row.source?.enabled ||
+    !!row.source.error ||
+    release.conflict ||
+    !release.compatible ||
+    hostBlocksRelease(row, release)
+  )
 }
 function actionLabel(row: MarketRow): string {
   if (!row.installed) return m.market_install()
-  if (!row.installed.origin) return m.market_reinstall()
-  if (row.installed.origin.source_id === row.entry?.source_id)
-    return row.entry?.update ? m.market_update() : m.market_reinstall()
-  return m.market_replace_source()
+  if (row.installed.source === 'local' || attachedVersion(row) === undefined) return m.market_replace_source()
+  return row.entry?.update ? m.market_update() : m.market_reinstall()
 }
 async function refreshMarket(): Promise<void> {
   if (checkingUpdates) return
@@ -420,54 +484,9 @@ function progressLabel(): string {
 function formatSize(bytes: number): string {
   return bytes >= 1024 * 1024 ? `${(bytes / (1024 * 1024)).toFixed(1)} MiB` : `${Math.ceil(bytes / 1024)} KiB`
 }
-const marketColumnHelper = createDataTableColumnHelper<MarketRow>()
-const marketColumns = marketColumnHelper.columns([
-  marketColumnHelper.display({
-    id: 'name',
-    header: () => m.common_name(),
-    cell: (context) => renderSnippet(marketIdentity, context),
-    meta: { label: () => m.common_name(), width: 'fill' },
-    size: 220,
-  }),
-  marketColumnHelper.display({
-    id: 'source',
-    header: () => m.vendor_plugins_source_label(),
-    cell: (context) => renderSnippet(marketSource, context),
-    meta: { label: () => m.vendor_plugins_source_label(), width: 'compact' },
-    size: 160,
-  }),
-  marketColumnHelper.display({
-    id: 'installed',
-    header: () => m.market_installed(),
-    cell: (context) => renderSnippet(marketInstalled, context),
-    meta: { label: () => m.market_installed(), width: 'compact' },
-    size: 88,
-  }),
-  marketColumnHelper.display({
-    id: 'available',
-    header: () => m.market_available(),
-    cell: (context) => renderSnippet(marketAvailable, context),
-    meta: { label: () => m.market_available(), width: 'compact' },
-    size: 128,
-  }),
-  marketColumnHelper.display({
-    id: 'status',
-    header: () => m.common_status(),
-    cell: (context) => renderSnippet(marketStatus, context),
-    meta: { label: () => m.common_status(), width: 'fill' },
-    size: 150,
-  }),
-  marketColumnHelper.display({
-    id: 'actions',
-    header: () => m.common_actions(),
-    cell: (context) => renderSnippet(marketActions, context),
-    meta: { label: () => m.common_actions(), width: 'compact', align: 'end' },
-    size: 200,
-  }),
-])
 const fileDragActive = $derived(fileDragDepth > 0)
 const importBusy = $derived(importing || previewOpen || importQueue.length > 0)
-const tableLabels = $derived(getDataTableLabels())
+
 const dataDiscardRequired = $derived((preview?.discarded_data.length ?? 0) > 0)
 // 同源更新不重复显示「原来源」；只有跨来源替换或从随附/本地迁出时才需要提示。
 const previewSourceChanged = $derived(
@@ -783,141 +802,141 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
 }
 </script>
 
-{#snippet marketIdentity(context: DataTableCellContext<MarketRow>)}
-  {@const row = context.row.original}
-  <div class="flex min-w-0 items-center gap-3">
-    <ProviderMark class="market-icon size-9 shrink-0" name={rowName(row)} svg={rowIcon(row)} logo={row.vendorId} />
-    <span class="truncate font-medium">{rowName(row)}</span>{#if row.source && !row.source.official}<PuzzleIcon
-        class="size-4 shrink-0 text-muted-foreground"
-        aria-label={m.market_external()} />{/if}
-  </div>
-{/snippet}
-{#snippet marketSource(context: DataTableCellContext<MarketRow>)}
-  {@render rowSource(context.row.original, 'flex-wrap')}
-{/snippet}
-{#snippet rowSource(row: MarketRow, className: string)}
-  <!-- 合并行同时标出目录来源与实际随附安装；列宽不足时「随附」换到第二行，仓库名截断而徽章保留。 -->
-  <span class={cn('flex min-w-0 items-center gap-x-2 gap-y-0.5', className)}>
-    <span class="flex min-w-0 items-center gap-2">
-      {#if row.source}<span class="truncate">{row.source.repository}</span>
-        {#if row.source.official}<Badge variant="outline" class="shrink-0">{m.plugin_sources_official()}</Badge>{/if}
-      {:else if row.installed?.origin}<span class="truncate text-muted-foreground">
-          {row.installed.origin.repository}
-        </span>
-      {:else if row.installed}<span class="text-muted-foreground">{sourceLabel(row.installed.source)}</span>{/if}
+{#snippet statusBadge(status: RowStatus)}
+  {#if status.pending}
+    <span class="inline-flex min-h-5 items-center gap-1.5 text-xs font-medium text-muted-foreground" role="status">
+      <Spinner class="size-3.5" aria-hidden="true" />{status.label}
     </span>
-    {#if isBundledOfficial(row)}<span class="shrink-0 text-xs text-muted-foreground">
-        {sourceLabel(row.installed.source)}
-      </span>{/if}
-  </span>
+  {:else}
+    <StatusIndicator compact label={status.label} tone={status.tone} />
+  {/if}
 {/snippet}
-{#snippet marketInstalled(context: DataTableCellContext<MarketRow>)}
-  {@const version = attachedVersion(context.row.original)}
-  {#if version}<span class="font-technical tabular-nums">{version}</span>{:else}<span class="text-muted-foreground">
-      —
-    </span>{/if}
-{/snippet}
-{#snippet marketAvailable(context: DataTableCellContext<MarketRow>)}
-  {@const release = rowRelease(context.row.original)}
-  {#if release}<span class="font-technical tabular-nums">{release.version}</span>
-    <span class="ms-1.5 text-xs text-muted-foreground tabular-nums">{formatSize(release.artifact.size)}</span>
-  {:else}<span class="text-muted-foreground">—</span>{/if}
-{/snippet}
-{#snippet marketStatus(context: DataTableCellContext<MarketRow>)}
-  {@render statusCell(context.row.original)}
-{/snippet}
-{#snippet statusCell(row: MarketRow)}
-  {@const status = rowStatus(row)}
+{#snippet statusReason(row: MarketRow)}
   {@const release = rowRelease(row)}
   {@const automatic = rowAutoUpdate(row)}
-  <!-- 原因在限宽内换行，不撑宽表格把操作列挤出视口。 -->
-  <div class="min-w-0 max-w-72 break-words whitespace-normal">
-    {#if status.pending}
-      <span class="inline-flex min-h-5 items-center gap-1.5 text-xs font-medium text-muted-foreground" role="status">
-        <Spinner class="size-3.5" aria-hidden="true" />{status.label}
-      </span>
-    {:else}
-      <StatusIndicator compact label={status.label} tone={status.tone} />
-    {/if}
-    <!-- 「可用」列已展示同一版本时不再重复；被阻塞的目标不在目录候选里时才单独说明。 -->
-    {#if automatic?.target_version && automatic.target_version !== release?.version}
-      <p class="mt-0.5 text-xs text-muted-foreground">
-        {m.market_auto_update_target()}: <span class="font-technical tabular-nums">{automatic.target_version}</span>
-      </p>
-    {/if}
-    {#if automatic?.reason}
-      <p class="mt-0.5 text-xs text-muted-foreground">{localizeMarketplaceError(automatic.reason)}</p>
-    {/if}
-    {#if release && !release.compatible}
-      <p class="mt-0.5 text-xs text-muted-foreground">
-        {release.incompatibility ?? release.compatibility.host_version_req}
-      </p>
-    {/if}
-  </div>
+  <!-- 自动更新可能被阻塞在不同于目录候选的版本。 -->
+  {#if automatic?.target_version && automatic.target_version !== release?.version}
+    <p class="mt-0.5 text-xs text-muted-foreground">
+      {m.market_auto_update_target()}: <span class="font-technical tabular-nums">{automatic.target_version}</span>
+    </p>
+  {/if}
+  {#if automatic?.reason}
+    <p class="mt-0.5 text-xs text-muted-foreground">{localizeMarketplaceError(automatic.reason)}</p>
+  {/if}
+  {#if release && !release.compatible}
+    <p class="mt-0.5 text-xs text-muted-foreground">
+      {release.incompatibility ?? release.compatibility.host_version_req}
+    </p>
+  {/if}
 {/snippet}
-{#snippet marketActions(context: DataTableCellContext<MarketRow>)}
-  {@render rowActions(context.row.original, 'justify-end')}
-{/snippet}
-{#snippet rowActions(row: MarketRow, className: string)}
+{#snippet pluginRow(row: MarketRow)}
+  {@const current = attachedVersion(row)}
   {@const release = rowRelease(row)}
-  <div class={cn('flex items-center gap-2 whitespace-nowrap', className)}>
-    {#if row.entry && release && row.vendorId !== 'base'}
-      <Button
-        size="sm"
-        variant={rowStatus(row).primary ? 'default' : 'outline'}
-        disabled={preparing ||
-          !row.source?.enabled ||
-          release.conflict ||
-          !release.compatible ||
-          !!row.source?.error ||
-          hostBlocksRelease(row, release)}
-        onclick={() => prepare(row, release)}>
-        {actionLabel(row)}
-      </Button>
+  {@const status = rowStatus(row)}
+  {@const origin = row.installed?.origin}
+  <li class="plugin-row">
+    <ProviderMark class="market-icon size-9.5" name={rowName(row)} svg={rowIcon(row)} logo={row.vendorId} />
+    <div class="plugin-name flex flex-wrap items-center gap-1.5 font-medium">
+      <div class="plugin-title flex items-center gap-1.5">
+        <span>{rowName(row)}</span>
+        {#if row.source && !row.source.official}<PuzzleIcon
+            class="size-4 shrink-0 text-muted-foreground"
+            aria-label={m.market_external()} />{/if}
+      </div>
+      {#if sharesOfficialRow(row)}
+        <span class="current-source text-xs text-muted-foreground">{sourceLabel(row.installed.source)}</span>
+      {:else if current && origin}<span class="current-source inline-flex items-center gap-1 text-xs text-primary">
+          <CheckIcon class="size-3" />{m.market_current_source()}
+        </span>{/if}
+    </div>
+    <div class="plugin-source flex flex-wrap items-center gap-x-2 gap-y-1 text-muted-foreground">
+      <span>{repository(row)}</span>
+      {#if row.source?.official}<Badge variant="outline">{m.plugin_sources_official()}</Badge>{/if}
+    </div>
+    <div class="plugin-status">{@render statusBadge(status)}</div>
+    <div class="plugin-versions">
+      <div class="flex flex-wrap items-center gap-x-2 font-technical tabular-nums">
+        {#if current}
+          <span
+            role="group"
+            aria-label={release?.version === current
+              ? `${m.market_current_version()} / ${m.market_candidate_version()}`
+              : m.market_current_version()}
+            class={cn(release && current !== release.version && 'text-muted-foreground')}>
+            {current}
+          </span>
+        {/if}
+        {#if release && release.version !== current}
+          {#if current}<span aria-hidden="true" class="text-muted-foreground">→</span>{/if}
+          <span role="group" aria-label={m.market_candidate_version()} class="font-medium">{release.version}</span>
+        {/if}
+      </div>
+      {@render statusReason(row)}
+    </div>
+    {#if row.entry && row.installed && current === undefined}
+      <p class="plugin-impact text-xs text-muted-foreground">
+        <CornerDownRightIcon class="me-1 inline size-3" aria-hidden="true" />{m.market_replacement({
+          repository: origin?.repository ?? sourceLabel(row.installed.source),
+        })}
+      </p>
     {/if}
-    <Button
-      size="sm"
-      variant="ghost"
-      onclick={() => {
-        detailKey = row.key
-        detailOpen = true
-      }}>
-      {m.vendor_plugins_details()}
-    </Button>
-  </div>
+    <div class="plugin-actions flex flex-wrap items-center gap-2">
+      {#if row.entry && release && row.vendorId !== 'base'}
+        <Button
+          variant={status.primary && (!row.installed || (current && row.entry.update)) ? 'default' : 'outline'}
+          class="h-auto min-h-(--resource-control-height) whitespace-normal"
+          disabled={cannotPrepare(row, release)}
+          onclick={() => prepare(row, release)}>
+          {actionLabel(row)}
+        </Button>
+      {/if}
+      <Button
+        variant="ghost"
+        onclick={(event: MouseEvent) => {
+          detailTrigger = event.currentTarget as HTMLElement
+          detailKey = row.key
+          detailOpen = true
+        }}>
+        {m.vendor_plugins_details()}
+      </Button>
+    </div>
+  </li>
 {/snippet}
 {#snippet pageActions()}
   {#if marketQuery.data && enabledSources.length > 0}
-    <span class="font-technical text-xs text-muted-foreground tabular-nums">
+    <span class="market-checked font-technical text-xs text-muted-foreground tabular-nums">
       {latestCheckedAt != null
         ? m.market_last_checked({ time: formatLogTime(latestCheckedAt, localeState.current) })
         : m.market_never_checked()}
     </span>
   {/if}
-  <Button variant="outline" disabled={checkingUpdates} aria-busy={checkingUpdates} onclick={refreshMarket}>
-    {#if checkingUpdates}<Spinner data-icon="inline-start" />{:else}<RefreshCwIcon
-        data-icon="inline-start" />{/if}{m.market_check_updates()}
-  </Button>
-  <Button variant="outline" onclick={() => (sourceOpen = true)}>{m.plugin_sources_title()}</Button>
-  <DropdownMenu.Root>
-    <DropdownMenu.Trigger>
-      {#snippet child({ props })}
-        <Button {...props} variant="outline" size="icon" aria-label={m.common_more_actions()}>
-          <MoreHorizontalIcon />
-        </Button>
-      {/snippet}
-    </DropdownMenu.Trigger>
-    <DropdownMenu.Content class="w-48" align="end">
-      <DropdownMenu.Item disabled={importBusy} onSelect={pickPluginFile}>
-        <UploadIcon />{m.vendor_plugins_import_title()}
-      </DropdownMenu.Item>
-    </DropdownMenu.Content>
-  </DropdownMenu.Root>
+  <div class="market-tools flex flex-wrap items-center gap-2">
+    <Button variant="outline" disabled={checkingUpdates} aria-busy={checkingUpdates} onclick={refreshMarket}>
+      {#if checkingUpdates}<Spinner data-icon="inline-start" />{:else}<RefreshCwIcon
+          data-icon="inline-start" />{/if}{m.market_check_updates()}
+    </Button>
+    <Button variant="outline" onclick={() => (sourceOpen = true)}>{m.plugin_sources_title()}</Button>
+    <DropdownMenu.Root>
+      <DropdownMenu.Trigger>
+        {#snippet child({ props })}
+          <Button {...props} variant="outline" size="icon" aria-label={m.common_more_actions()}>
+            <MoreHorizontalIcon />
+          </Button>
+        {/snippet}
+      </DropdownMenu.Trigger>
+      <DropdownMenu.Content class="w-48" align="end">
+        <DropdownMenu.Item disabled={importBusy} onSelect={pickPluginFile}>
+          <UploadIcon />{m.vendor_plugins_import_title()}
+        </DropdownMenu.Item>
+      </DropdownMenu.Content>
+    </DropdownMenu.Root>
+  </div>
 {/snippet}
 <svelte:head><title>{m.vendor_plugins_title()} · Stravia</title></svelte:head>
 <svelte:window ondragover={guardFileDragDefault} ondrop={guardFileDragDefault} />
-<div
-  class="route-page vendor-plugins-page relative"
+<RoutePage
+  resource="list"
+  class="relative"
   role="group"
   aria-label={m.vendor_plugins_title()}
   ondragenter={handleFileDragEnter}
@@ -944,100 +963,83 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
   {#if refreshError || importError || prepareError}<Alert.Root variant="destructive">
       <CircleAlertIcon /><Alert.Description>{refreshError ?? importError ?? prepareError}</Alert.Description>
     </Alert.Root>{/if}
-  <section class="route-section vendor-plugins-workspace">
-    <Tabs.Root bind:value={() => tab, selectTab}>
-      <Tabs.List aria-label={m.vendor_plugins_title()}>
-        <Tabs.Trigger value="all">{m.market_all()}</Tabs.Trigger>
-        <Tabs.Trigger value="installed">{m.market_installed()}</Tabs.Trigger>
-        <Tabs.Trigger value="updates">
-          {m.market_updates()}
-          <Badge variant="outline">{marketQuery.data?.update_count ?? 0}</Badge>
-        </Tabs.Trigger>
-      </Tabs.List>
+  <section class="market-section route-section flex flex-col gap-3">
+    <Tabs.Root bind:value={() => tab, selectTab} class="gap-3">
+      <ResourceToolbar {search} label={m.market_search()}>
+        {#snippet before()}
+          <Tabs.List
+            variant="line"
+            class="me-auto gap-x-5 px-0 max-@3xl/route-page:w-full [&_button]:min-h-7 [&_button]:px-0"
+            aria-label={m.vendor_plugins_title()}>
+            <Tabs.Trigger value="all">{m.market_all()}</Tabs.Trigger>
+            <Tabs.Trigger value="installed">{m.market_installed()}</Tabs.Trigger>
+            <Tabs.Trigger value="updates">
+              {m.market_updates()}
+              {#if marketQuery.data && pluginsQuery.data}<Badge variant="outline">{updates.length}</Badge>{/if}
+            </Tabs.Trigger>
+          </Tabs.List>
+        {/snippet}
+        {#snippet actions()}
+          <SearchCombobox
+            id="marketplace-source-filter"
+            class={cn(
+              'max-w-full min-w-0 @3xl/route-page:flex-[0_0_12rem]',
+              search.chips.length ? 'basis-full' : 'flex-[1_0_13rem]',
+            )}
+            value={sourceFilter}
+            options={sources.map((source) => ({ value: source.id, label: source.repository }))}
+            placeholder={m.market_all_sources()}
+            ariaLabel={m.market_all_sources()}
+            emptyText={m.market_no_results()}
+            clearLabel={m.common_table_clear_filter()}
+            onValueChange={(value: string) => (sourceFilter = value)} />
+        {/snippet}
+      </ResourceToolbar>
+      {#each sources.filter((source) => source.error || (source.enabled && !source.succeeded_at && !source.refreshing && !refreshing)) as source (source.id)}
+        <p class={cn('flex items-center gap-1.5 text-sm', source.error ? 'text-warning' : 'text-muted-foreground')}>
+          {#if source.error}<CircleAlertIcon class="size-4 shrink-0" aria-hidden="true" />{/if}{source.repository}: {source.error
+            ? m.market_cached_error()
+            : m.market_not_checked()}{#if source.succeeded_at}
+            — {m.plugin_sources_last_success({
+              date: formatLogTime(sourceTimestampMs(source.succeeded_at), localeState.current),
+            })}{/if}
+        </p>
+      {/each}
+      {#each PLUGIN_TABS as panel (panel)}
+        <Tabs.Content value={panel}>
+          {#if panel === tab}
+            {#if pluginsQuery.isPending || (marketQuery.isPending && !search.rows.length)}
+              <Skeleton class="h-20 w-full" />
+            {:else if search.rows.length}
+              <ul aria-label={m.vendor_plugins_title()}>
+                {#each search.rows as row (row.key)}{@render pluginRow(row)}{/each}
+              </ul>
+            {:else if !pluginsQuery.error && !marketQuery.error}
+              {#if search.active}
+                <ResourceNoResults {search} />
+              {:else}
+                <div class="py-10 text-center text-muted-foreground">
+                  {sourceFilter || tab !== 'all'
+                    ? m.market_no_results()
+                    : sources.length > 0 && sources.every((source) => source.error)
+                      ? m.market_all_failed()
+                      : m.market_empty()}
+                  <Button variant="link" disabled={checkingUpdates} onclick={refreshMarket}>
+                    {m.market_check_updates()}
+                  </Button>
+                </div>
+              {/if}
+            {/if}
+          {/if}
+        </Tabs.Content>
+      {/each}
     </Tabs.Root>
-    <div class="flex flex-wrap gap-2">
-      <Input
-        class="min-w-0 flex-[999_1_16rem]"
-        aria-label={m.market_search()}
-        placeholder={m.market_search()}
-        bind:value={search} /><SearchCombobox
-        id="marketplace-source-filter"
-        class="max-w-80 min-w-0 flex-[1_1_14rem]"
-        value={sourceFilter}
-        options={sources.map((source) => ({ value: source.id, label: source.repository }))}
-        placeholder={m.market_all_sources()}
-        emptyText={m.market_no_results()}
-        clearLabel={m.common_table_clear_filter()}
-        onValueChange={(value: string) => (sourceFilter = value)} />
-    </div>
-    {#each sources.filter((source) => source.error || (source.enabled && !source.succeeded_at && !source.refreshing && !refreshing)) as source (source.id)}
-      <p class={cn('flex items-center gap-1.5 text-sm', source.error ? 'text-warning' : 'text-muted-foreground')}>
-        {#if source.error}<CircleAlertIcon class="size-4 shrink-0" aria-hidden="true" />{/if}{source.repository}: {source.error
-          ? m.market_cached_error()
-          : m.market_not_checked()}{#if source.succeeded_at}
-          — {m.plugin_sources_last_success({
-            date: formatLogTime(sourceTimestampMs(source.succeeded_at), localeState.current),
-          })}{/if}
-      </p>
-    {/each}
-    {#if !marketQuery.isPending && !pluginsQuery.isPending && filteredRows.length === 0}
-      <div class="py-10 text-center text-muted-foreground">
-        {search || sourceFilter || tab !== 'all'
-          ? m.market_no_results()
-          : sources.length > 0 && sources.every((source) => source.error)
-            ? m.market_all_failed()
-            : m.market_empty()}
-        <Button variant="link" disabled={checkingUpdates} onclick={refreshMarket}>{m.market_check_updates()}</Button>
-      </div>
-    {:else}
-      <div class="route-desktop-table min-h-0 flex-1">
-        <DataTable
-          workbench
-          data={filteredRows}
-          columns={marketColumns}
-          labels={tableLabels}
-          getRowId={(row: MarketRow) => row.key}
-          ariaLabel={m.vendor_plugins_title()}
-          loading={marketQuery.isPending || pluginsQuery.isPending} />
-      </div>
-      <ul class="route-mobile-list border-t">
-        {#each filteredRows as row (row.key)}{@const release = rowRelease(row)}
-          <li class="flex gap-3 border-b py-3">
-            <ProviderMark
-              class="market-icon size-9 shrink-0"
-              name={rowName(row)}
-              svg={rowIcon(row)}
-              logo={row.vendorId} />
-            <div class="flex min-w-0 flex-1 flex-col gap-2">
-              <div class="min-w-0">
-                <p class="flex min-w-0 items-center gap-1.5 font-medium">
-                  <span class="truncate">{rowName(row)}</span>{#if row.source && !row.source.official}<PuzzleIcon
-                      class="size-4 shrink-0 text-muted-foreground"
-                      aria-label={m.market_external()} />{/if}
-                </p>
-                <div class="text-xs text-muted-foreground">{@render rowSource(row, '')}</div>
-              </div>
-              {@render statusCell(row)}
-              <dl class="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-0.5 text-xs">
-                <dt class="text-muted-foreground">{m.market_installed()}</dt>
-                <dd class="font-technical tabular-nums">{attachedVersion(row) ?? '—'}</dd>
-                <dt class="text-muted-foreground">{m.market_available()}</dt>
-                <dd class="tabular-nums">
-                  {#if release}<span class="font-technical">{release.version}</span>
-                    <span class="text-muted-foreground"> · {formatSize(release.artifact.size)}</span>{:else}—{/if}
-                </dd>
-              </dl>
-              {@render rowActions(row, 'flex-wrap')}
-            </div>
-          </li>{/each}
-      </ul>
-    {/if}
   </section>
   {#if fileDragActive}<div
       class="pointer-events-none absolute inset-0 z-40 flex items-center justify-center border-2 border-dashed border-primary bg-background/90">
       {m.vendor_plugins_drop_hint()}
     </div>{/if}
-</div>
+</RoutePage>
 <PluginSources
   bind:open={sourceOpen}
   onchanged={() => queryClient.invalidateQueries({ queryKey: ['plugin-marketplace'] })} />
@@ -1047,14 +1049,20 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
     side="right"
     class="w-full! gap-0 sm:max-w-2xl!"
     closeLabel={m.common_close()}
-    onOpenAutoFocus={focusDetailClose}>
+    onOpenAutoFocus={focusDetailClose}
+    onCloseAutoFocus={(event: Event) => {
+      if (detailTrigger?.isConnected) {
+        event.preventDefault()
+        detailTrigger.focus()
+      }
+    }}>
     {#if detailRow}{@const row = detailRow}{@const release = rowRelease(row)}
-      <Sheet.Header><Sheet.Title>{rowName(row)}</Sheet.Title></Sheet.Header>
+      <Sheet.Header><Sheet.Title class="wrap-anywhere">{rowName(row)}</Sheet.Title></Sheet.Header>
       <div class="route-overlay-body @container flex flex-col gap-6">
         <div class="flex flex-col gap-3">
           <div class="flex flex-wrap items-start gap-x-4 gap-y-2">
             <TechnicalValue class="text-xs text-muted-foreground" value={row.vendorId} copyable />
-            {@render statusCell(row)}
+            <div class="min-w-0 wrap-anywhere">{@render statusBadge(rowStatus(row))}{@render statusReason(row)}</div>
           </div>
           {#if release?.description}<p class="text-pretty">{release.description}</p>{/if}
         </div>
@@ -1064,7 +1072,7 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
               <dd class="flex min-w-0 flex-wrap items-center gap-2">
                 <button
                   type="button"
-                  class="min-w-0 truncate text-primary underline-offset-4 hover:underline"
+                  class="min-w-0 text-start wrap-anywhere text-primary underline-offset-4 hover:underline"
                   onclick={() => void openExternalUrl(row.source!.url)}>
                   {row.source.repository}
                 </button>
@@ -1124,7 +1132,7 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
                   <div class="min-w-0">
                     <button
                       type="button"
-                      class="font-technical text-primary tabular-nums underline-offset-4 hover:underline"
+                      class="font-technical wrap-anywhere text-primary tabular-nums underline-offset-4 hover:underline"
                       onclick={() => void openExternalUrl(version.release_url)}>
                       {version.version}
                     </button>
@@ -1139,11 +1147,7 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
                   {#if row.vendorId !== 'base'}<Button
                       size="sm"
                       variant="outline"
-                      disabled={preparing ||
-                        !row.source?.enabled ||
-                        !!row.source?.error ||
-                        version.conflict ||
-                        !version.compatible}
+                      disabled={cannotPrepare(row, version)}
                       onclick={() => prepare(row, version)}>
                       {m.market_install_version()}
                     </Button>{/if}
@@ -1230,10 +1234,10 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
               svg={preview.icon_svg}
               logo={preview.vendor_id} />
             <div class="min-w-0">
-              <h2 class="truncate font-medium">{preview.name}</h2>
-              <p class="font-technical truncate text-xs text-muted-foreground">{preview.vendor_id}</p>
+              <h2 class="wrap-anywhere font-medium">{preview.name}</h2>
+              <p class="font-technical wrap-anywhere text-xs text-muted-foreground">{preview.vendor_id}</p>
             </div>
-            <span class="ms-auto flex items-center gap-2 text-sm tabular-nums">
+            <span class="ms-auto flex min-w-0 flex-wrap items-center gap-2 wrap-anywhere text-sm tabular-nums">
               {#if preview.is_downgrade}<Badge variant="destructive">{m.vendor_plugins_preview_downgrade()}</Badge>{/if}
               {preview.previous_version
                 ? m.vendor_plugins_preview_version_change({
@@ -1464,11 +1468,115 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
 </Dialog.Root>
 
 <style>
-:global(.market-icon img) {
-  filter: grayscale(1);
+@container route-page (min-width:48rem) {
+  .market-section :global(.resource-toolbar > [role='status']) {
+    margin-inline-start: 0;
+  }
 }
+.plugin-row {
+  display: grid;
+  grid-template-columns: 2.375rem minmax(0, 1fr) minmax(11rem, 20%) minmax(9rem, max-content);
+  grid-template-areas: 'icon name status actions' 'icon source versions actions';
+  gap: 0.25rem 0.75rem;
+  align-items: start;
+  padding: 1.375rem 0.75rem;
+  border-top: 1px solid var(--border);
+}
+.plugin-name {
+  grid-area: name;
+}
+.plugin-source {
+  grid-area: source;
+}
+.plugin-status {
+  grid-area: status;
+}
+.plugin-versions {
+  grid-area: versions;
+}
+.plugin-impact {
+  grid-column: 2;
+}
+.plugin-actions {
+  grid-area: actions;
+  align-self: center;
+  justify-content: flex-end;
+}
+@container route-page (min-width: 42rem) {
+  .plugin-actions :global(button:first-child:not(:only-child)) {
+    min-width: 4.75rem;
+  }
+}
+@container route-page (max-width: 52rem) {
+  .plugin-row {
+    padding: 1.125rem 0;
+  }
+}
+@container route-page (width < 42rem) {
+  .plugin-row {
+    padding-block: 1rem;
+    grid-template-columns: 2.375rem minmax(0, 1fr) fit-content(42%);
+    grid-template-areas: 'icon name status' 'icon source source' '. versions current';
+    row-gap: 0.375rem;
+  }
+  .plugin-name {
+    display: contents;
+  }
+  .plugin-title {
+    grid-area: name;
+  }
+  .current-source {
+    grid-area: current;
+    justify-self: end;
+  }
+  .plugin-status {
+    justify-self: end;
+    text-align: end;
+  }
+  .plugin-row:not(:has(.current-source)) .plugin-versions {
+    grid-column-end: -1;
+  }
+  .plugin-impact,
+  .plugin-actions {
+    grid-area: auto / 2 / auto / -1;
+  }
+  .plugin-actions {
+    margin-top: 0.25rem;
+    justify-content: flex-start;
+  }
+}
+
+.plugin-row :global(.market-icon) {
+  grid-area: icon;
+}
+@container route-page (width < 48rem) {
+  :global(.route-page-header):has(.market-tools) {
+    flex-direction: row;
+    gap: 0.5rem;
+    align-items: center;
+  }
+  :global(.route-page-header > div):has(> .market-tools) {
+    display: contents;
+  }
+  .market-checked {
+    order: 1;
+    width: 100%;
+  }
+  .market-tools {
+    flex: 1 1 auto;
+    justify-content: flex-end;
+  }
+  .market-tools :global(button:not([aria-label])) {
+    flex: auto;
+    white-space: normal;
+    height: auto;
+    min-height: var(--resource-control-height);
+  }
+}
+
 /* 详情里的标签与值成对排列；窄 Sheet 时改为上下堆叠，避免长指纹挤压标签列。 */
 .market-detail-list {
+  overflow-wrap: anywhere;
   display: grid;
   grid-template-columns: minmax(7rem, max-content) minmax(0, 1fr);
   gap: 0.5rem 1rem;
@@ -1486,29 +1594,6 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
   }
   .market-detail-list :global(dd) {
     margin-bottom: 0.5rem;
-  }
-}
-.vendor-plugins-page {
-  /* 与壳层一致，页头与提示按内容占位，其余高度留给资源列表。 */
-  height: calc(100svh - 5rem);
-}
-.vendor-plugins-workspace {
-  display: flex;
-  flex: 1;
-  min-height: 24rem;
-  flex-direction: column;
-  gap: 0.75rem;
-}
-@container route-page (max-width: 52rem) {
-  .vendor-plugins-workspace {
-    flex: none;
-    min-height: 0;
-  }
-}
-@media (max-width: 767px) {
-  .vendor-plugins-page {
-    height: auto;
-    min-height: calc(100svh - 4.5rem);
   }
 }
 </style>

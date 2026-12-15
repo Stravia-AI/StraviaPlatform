@@ -5,8 +5,7 @@ import type { CustomCurrency, Provider, ProviderStats, Route } from '#lib/types.
 /** 供应商列表的一行：供应商本身加上列表单独加载的统计与关联数据，排序与展示共用同一份数据。 */
 export interface ProviderListRow {
   provider: Provider
-  /** 通过 Target 关联到该供应商的模型数；模型清单未加载时为 null。 */
-  linkedModelCount: number | null
+  inventory: ProviderInventoryState
   /** 近 30 天统计行；窗口内没有该供应商的记录，或统计未加载时为 null。 */
   stats: ProviderStats | null
 }
@@ -23,13 +22,11 @@ export type ProviderInventoryProblem = 'failure' | 'partial_success'
 export type ProviderInventoryState =
   /** 列表响应没有携带清单概况。 */
   | { kind: 'unknown' }
-  /** 没有任何模型，渠道也不提供模型发现。 */
-  | { kind: 'none' }
   /** 渠道提供模型发现，但从未检查过。 */
   | { kind: 'unsynced' }
   | {
       kind: 'inventory'
-      available: number
+      available: number | null
       total: number
       /** 最近一次同步检查的时间；手动模型从未同步过时为 null。 */
       checkedAt: string | null
@@ -37,12 +34,13 @@ export type ProviderInventoryState =
     }
 
 /** `canDiscover`：渠道声明了 `model_discovery` 能力。 */
-export function providerInventoryState(provider: Provider, canDiscover: boolean): ProviderInventoryState {
+export function providerInventoryState(provider: Provider, canDiscover: boolean | undefined): ProviderInventoryState {
   const inventory = provider.model_inventory
   if (!inventory) return { kind: 'unknown' }
   const check = inventory.last_check
   if (inventory.total === 0 && !check && !inventory.in_progress) {
-    return canDiscover ? { kind: 'unsynced' } : { kind: 'none' }
+    if (canDiscover === undefined) return { kind: 'unknown' }
+    if (canDiscover) return { kind: 'unsynced' }
   }
   const status = inventory.in_progress
     ? 'syncing'
@@ -51,16 +49,11 @@ export function providerInventoryState(provider: Provider, canDiscover: boolean)
       : 'ok'
   return {
     kind: 'inventory',
-    available: inventory.available,
+    available: inventory.total === 0 && status !== 'ok' ? null : inventory.available,
     total: inventory.total,
     checkedAt: check?.checked_at ?? null,
     status,
   }
-}
-
-/** 排序用：可用模型数；未知排在最前。 */
-export function providerInventorySortValue(provider: Provider): number {
-  return provider.model_inventory?.available ?? -1
 }
 
 export type ProviderCostState =

@@ -202,6 +202,7 @@ export function workerSearchText(worker: WorkerSummaryView, locale: Locale = get
     .toLocaleLowerCase()
 }
 
+/** Merge one event by worker ID without mutating cached rows. Refetch unknown workers and changed connections. */
 export function applyWorkerSseToList(
   workers: readonly WorkerSummaryView[],
   event: WorkerSseEvent,
@@ -225,7 +226,14 @@ export function applyWorkerSseToList(
         last_seen_at: event.payload.timestamp_ms,
         updated_at: event.payload.timestamp_ms,
       }
-      if (event.payload.connection_state === 'online' && current.connection_state !== 'online') {
+      if (
+        event.payload.connection_state === 'online' &&
+        (current.connection_state !== 'online' || updated.runtime_id !== current.runtime_id)
+      ) {
+        // Do not expose the previous connection's load while the new snapshot is in flight.
+        updated.telemetry_summary = null
+        updated.active_task_count = 0
+        updated.active_download_count = 0
         needsRefetch = true
       }
       break

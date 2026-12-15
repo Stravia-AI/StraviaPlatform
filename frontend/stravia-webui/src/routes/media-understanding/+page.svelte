@@ -7,6 +7,7 @@ import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import AudioUnderstandingSection from '#lib/components/audio-understanding-section.svelte'
 import MediaUnderstandingSection from '#lib/components/media-understanding-section.svelte'
 import PageHeader from '#lib/components/page-header.svelte'
+import RoutePage from '#lib/components/route-page.svelte'
 import { Skeleton } from '#lib/components/ui/skeleton/index.js'
 
 const configQuery = createQuery(() => ({
@@ -17,8 +18,8 @@ const configQuery = createQuery(() => ({
 
 <svelte:head><title>{m.media_understanding_title()} · Stravia</title></svelte:head>
 
-<div class="route-page route-page-column">
-  <PageHeader title={m.media_understanding_title()} description={m.global_default_template_banner()} />
+<RoutePage variant="settings">
+  <PageHeader title={m.media_understanding_title()} />
 
   {#if configQuery.isError}
     <RequestFailure
@@ -37,4 +38,4 @@ const configQuery = createQuery(() => ({
       <AudioUnderstandingSection config={configQuery.data.audio} />
     </div>
   {/if}
-</div>
+</RoutePage>

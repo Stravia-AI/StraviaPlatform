@@ -31,6 +31,8 @@ impl AdminService {
             .context("project not found")
     }
 
+    /// Creates a project with its built-in icon and refreshes admission limits.
+    /// Returns an error on invalid configuration, duplicate names or storage failure.
     pub async fn create_project(
         &self,
         input: CreateProject,
@@ -48,6 +50,7 @@ impl AdminService {
             .projects_store()?
             .create(CreateProject {
                 name,
+                icon: input.icon,
                 description: input.description.trim().to_owned(),
                 is_enabled: Some(input.is_enabled.unwrap_or(true)),
                 expires_at,
@@ -62,6 +65,8 @@ impl AdminService {
         Ok(result)
     }
 
+    /// Updates project settings, preserving an omitted icon in the storage transaction.
+    /// Fails for unknown projects, invalid settings, duplicate names or storage errors.
     pub async fn update_project(
         &self,
         id: &str,
@@ -101,6 +106,7 @@ impl AdminService {
                 id,
                 UpdateProject {
                     name: Some(name),
+                    icon: input.icon,
                     description: Some(description),
                     is_enabled: Some(is_enabled),
                     expires_at,

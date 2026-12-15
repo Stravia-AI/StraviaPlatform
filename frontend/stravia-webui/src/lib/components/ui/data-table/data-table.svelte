@@ -119,6 +119,8 @@ interface Props {
   toolbar?: Snippet<[DataTable<TData>]>
   toolbarEnd?: Snippet<[DataTable<TData>]>
   toolbarLast?: Snippet<[DataTable<TData>]>
+  /** Replace the table viewport (including loading and empty states) with a collection rendered from the same row model. */
+  collection?: Snippet<[DataTable<TData>]>
   empty?: Snippet
   loadingContent?: Snippet
   footer?: Snippet<[DataTable<TData>]>
@@ -231,6 +233,7 @@ let {
   toolbar,
   toolbarEnd,
   toolbarLast,
+  collection,
   empty,
   loadingContent,
   footer,
@@ -642,7 +645,8 @@ function isInteractiveTarget(target: EventTarget | null): boolean {
   )
 }
 
-function columnLabel(column: Column<typeof dataTableFeatures, TData, unknown>): string {
+/** Resolve a column's localized label for an external toolbar using getTable(). */
+export function columnLabel(column: Column<typeof dataTableFeatures, TData, unknown>): string {
   const label = column.columnDef.meta?.label
   if (typeof label === 'function') return label()
   if (label) return label
@@ -715,7 +719,8 @@ function renderedRowStyle(item: RenderedRow<TData>): string | undefined {
   return declarations.length > 0 ? declarations.join(';') : undefined
 }
 
-function sortAriaLabel(column: Column<typeof dataTableFeatures, TData, unknown>): string {
+/** Localized next action shared by header sort buttons and external sort menus. */
+export function sortAriaLabel(column: Column<typeof dataTableFeatures, TData, unknown>): string {
   const next = column.getNextSortingOrder()
   const label = columnLabel(column)
   if (next === 'asc') return resolvedLabels.sortAscending(label)
@@ -1060,7 +1065,7 @@ onMount(() => {
       }
     })
   }
-  if (stickyHeader) {
+  if (stickyHeader && headerElement) {
     headerBlockHeight = headerElement.getBoundingClientRect().height
     resizeObserver?.observe(headerElement)
   }
@@ -1076,7 +1081,7 @@ onMount(() => {
         const state = parseDataTableState(raw, stateKey)
         if (Array.isArray(state.sorting)) sorting = state.sorting
         if (Array.isArray(state.columnFilters)) columnFilters = state.columnFilters
-        if (typeof state.globalFilter === 'string') globalFilter = state.globalFilter
+        if (globalFilterEnabled && typeof state.globalFilter === 'string') globalFilter = state.globalFilter
         if (
           state.pagination &&
           Number.isInteger(state.pagination.pageIndex) &&
@@ -1207,6 +1212,33 @@ $effect(() => {
     <Paginator {table} {pagination} {resolvedLabels} {pageSizeOptions} {pageCount} />
   {/if}
 
+  {#if collection}
+    {@render collection(table)}
+  {:else}
+    {@render tableViewport()}
+  {/if}
+
+  {#if (paginator && (paginatorPosition === 'bottom' || paginatorPosition === 'both')) || hasSelectionControl || footer}
+    <div class="flex flex-wrap items-center gap-3" data-slot="data-table-footer">
+      {#if hasSelectionControl}
+        <p class="me-auto text-sm text-muted-foreground">
+          {resolvedLabels.selectedRows(
+            table.getFilteredSelectedRowModel().flatRows.length,
+            table.getFilteredRowModel().flatRows.length,
+          )}
+        </p>
+      {:else}
+        <div class="me-auto"></div>
+      {/if}
+      {#if footer}{@render footer(table)}{/if}
+      {#if paginator && (paginatorPosition === 'bottom' || paginatorPosition === 'both')}
+        <Paginator {table} {pagination} {resolvedLabels} {pageSizeOptions} {pageCount} />
+      {/if}
+    </div>
+  {/if}
+</div>
+
+{#snippet tableViewport()}
   <ScrollArea.Root
     type="auto"
     class={cn('relative min-w-0 rounded-md border border-border/60', workbench && 'flex min-h-0 flex-col')}
@@ -1351,23 +1383,4 @@ $effect(() => {
       </div>
     {/if}
   </ScrollArea.Root>
-
-  {#if (paginator && (paginatorPosition === 'bottom' || paginatorPosition === 'both')) || hasSelectionControl || footer}
-    <div class="flex flex-wrap items-center gap-3" data-slot="data-table-footer">
-      {#if hasSelectionControl}
-        <p class="me-auto text-sm text-muted-foreground">
-          {resolvedLabels.selectedRows(
-            table.getFilteredSelectedRowModel().flatRows.length,
-            table.getFilteredRowModel().flatRows.length,
-          )}
-        </p>
-      {:else}
-        <div class="me-auto"></div>
-      {/if}
-      {#if footer}{@render footer(table)}{/if}
-      {#if paginator && (paginatorPosition === 'bottom' || paginatorPosition === 'both')}
-        <Paginator {table} {pagination} {resolvedLabels} {pageSizeOptions} {pageCount} />
-      {/if}
-    </div>
-  {/if}
-</div>
+{/snippet}

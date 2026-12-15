@@ -7,6 +7,7 @@ import {
   projectedRemainingPercent,
   remainingPercent,
   summarizeForecast,
+  summarizeAllowance,
   usableRemainingPercent,
 } from '../src/lib/provider-allowance-summary'
 import type { Allowance } from '../src/lib/types'
@@ -114,4 +115,23 @@ describe('allowance forecast presentation', () => {
     expect(nextRelevantResetAt([healthy, upcoming])).toBe(upcoming.reset_at)
     expect(nextRelevantResetAt([healthy])).toBe(healthy.reset_at)
   })
+})
+
+test('ranks a model outage ahead of account forecasts without promoting historical windows to alerts', () => {
+  const forecast = allowance({ used_percent: 70, reset_at: 300, forecast: { status: 'will_exhaust' } })
+  const tight = allowance({ condition: 'tight', used_percent: 98, reset_at: 100 })
+  const outage = allowance({ condition: 'exhausted', reset_at: 200, remaining: { value: 0, unit: 'requests' } })
+  const snapshot = {
+    status: 'fresh' as const,
+    allowances: [tight, forecast],
+    models: [{ model: 'Pro', allowances: [outage] }],
+  }
+  const summary = summarizeAllowance(snapshot)
+  expect(summary.windows.map(({ item }) => item)).toEqual([outage, forecast, tight])
+  expect(summary.windows[0].model).toBe('Pro')
+  expect(summary.earliestReset).toBe(100)
+  expect(summary.state).toBe('alert')
+  expect(summarizeAllowance({ ...snapshot, status: 'stale' }).state).toBe('stale')
+  expect(summarizeAllowance({ ...snapshot, status: 'error', allowances: [], models: [] }).state).toBe('failed')
+  expect(summarizeAllowance(undefined).state).toBe('unchecked')
 })

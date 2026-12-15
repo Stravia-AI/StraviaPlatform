@@ -16,7 +16,6 @@ import GaugeIcon from '@lucide/svelte/icons/gauge'
 import GlobeIcon from '@lucide/svelte/icons/globe'
 import KeyRoundIcon from '@lucide/svelte/icons/key-round'
 import MenuIcon from '@lucide/svelte/icons/menu'
-import MessageSquareIcon from '@lucide/svelte/icons/message-square'
 import ListTreeIcon from '@lucide/svelte/icons/list-tree'
 import PanelLeftIcon from '@lucide/svelte/icons/panel-left'
 import PackageOpenIcon from '@lucide/svelte/icons/package-open'
@@ -45,6 +44,7 @@ import { projectNavigation } from '#lib/project-navigation.js'
 import ProjectSwitcher from '#lib/components/project-switcher.svelte'
 import ProjectLaunch from '#lib/components/project-launch.svelte'
 import ProjectScope from '#lib/components/project-scope.svelte'
+import ConsoleChatNavigation from '#lib/components/console-chat-navigation.svelte'
 import BrandMark from '#lib/components/brand-mark.svelte'
 import BrandWordmark from '#lib/components/brand-wordmark.svelte'
 import RequestFailure from '#lib/components/request-failure.svelte'
@@ -76,8 +76,6 @@ let navigationPanel = $state<HTMLElement | null>(null)
 let navigationTrigger = $state<HTMLButtonElement | null>(null)
 let isDesktopNavigation = $state(false)
 let sidebarCollapsed = $state(false)
-let conversationGroupHovered = $state(false)
-let conversationGroupFocused = $state(false)
 let isWindowMaximized = $state(false)
 let isWindowFullscreen = $state(false)
 const showWindowFrame = $derived(
@@ -154,36 +152,10 @@ const project = $derived(
     ? undefined
     : workspaceProject(managedId ? { id: managedId, task: '' } : route, projectQuery.data),
 )
-const conversationRouteActive = $derived(route?.task === 'chat')
 const chat = $derived.by(() => {
   const id = route && project?.id
   return id ? untrack(() => chats.forProject(id)) : null
 })
-const recentConversationsId = $props.id()
-const showRecentConversations = $derived(
-  !isDesktopNavigation ||
-    (!sidebarCollapsed && (conversationRouteActive || conversationGroupHovered || conversationGroupFocused)),
-)
-const RECENT_CONVERSATION_LIMIT = 3
-const recentConversations = $derived(chat?.snapshot.conversations.slice(0, RECENT_CONVERSATION_LIMIT) ?? [])
-$effect(() => {
-  if (chat && showRecentConversations && !conversationRouteActive) void chat.start()
-})
-
-// 对话区只高亮当前可见的最具体一项；子项被折叠隐藏或当前对话不在最近列表时，回退到父项。
-const activeConversationId = $derived.by(() => {
-  if (!conversationRouteActive || !showRecentConversations || page.url.searchParams.get('view') === 'history')
-    return null
-
-  const id = page.url.searchParams.get('conversation')
-
-  return recentConversations.some((conversation) => conversation.id === id) ? id : null
-})
-
-const allConversationsActive = $derived(
-  conversationRouteActive && showRecentConversations && page.url.searchParams.get('view') === 'history',
-)
-const chatNavigationActive = $derived(conversationRouteActive && !activeConversationId && !allConversationsActive)
 const breadcrumbProviderId = $derived(page.route.id === '/providers/[id]' ? (page.params.id ?? '') : '')
 const breadcrumbWorkerId = $derived(page.route.id === '/workers/[id]' ? (page.params.id ?? '') : '')
 
@@ -310,8 +282,8 @@ const jumpItems = $derived.by(() => {
   if (!jumpOpen) return []
   if (route) {
     if (!project || !projectNav) return []
-    const { groups, active } = projectNav
-    return groups.flatMap((group) => group.items.map((item) => ({ ...item, current: item === active })))
+    const { items, active } = projectNav
+    return items.map((item) => ({ ...item, current: item === active }))
   }
   const overview = {
     href: adminPath(),
@@ -572,26 +544,25 @@ onMount(() => {
           {#each group.items as item (item.href)}
             {@const current = projectNav.active === item}
             {@const badge = project && item.badge?.(project)}
-            {#if item.task === 'chat'}{@render conversationMenu(item.href)}{:else}
-              <Sidebar.MenuItem>
-                <Sidebar.MenuButton isActive={current} tooltipContent={item.label()}>
-                  {#snippet child({ props })}
-                    <a
-                      {...props}
-                      href={resolve(item.href)}
-                      aria-label={item.label()}
-                      aria-current={current ? 'page' : undefined}
-                      data-sveltekit-reset={!isDesktopNavigation ? false : undefined}
-                      onclick={() => (navigationOpen = false)}>
-                      <item.icon />
-                      <span>{item.label()}</span>
-                    </a>
-                  {/snippet}
-                </Sidebar.MenuButton>
-                {#if badge != null}<Sidebar.MenuBadge>
-                    <Badge variant="secondary">{badge}</Badge>
-                  </Sidebar.MenuBadge>{/if}
-              </Sidebar.MenuItem>{/if}
+            <Sidebar.MenuItem>
+              <Sidebar.MenuButton isActive={current} tooltipContent={item.label()}>
+                {#snippet child({ props })}
+                  <a
+                    {...props}
+                    href={resolve(item.href)}
+                    aria-label={item.label()}
+                    aria-current={current ? 'page' : undefined}
+                    data-sveltekit-reset={!isDesktopNavigation ? false : undefined}
+                    onclick={() => (navigationOpen = false)}>
+                    <item.icon />
+                    <span>{item.label()}</span>
+                  </a>
+                {/snippet}
+              </Sidebar.MenuButton>
+              {#if badge != null}<Sidebar.MenuBadge>
+                  <Badge variant="secondary">{badge}</Badge>
+                </Sidebar.MenuBadge>{/if}
+            </Sidebar.MenuItem>
           {/each}
         </Sidebar.Menu>
       </Sidebar.Group>
@@ -600,9 +571,8 @@ onMount(() => {
 {/snippet}
 
 {#snippet navigation()}
-  <Sidebar.Content
-    class={sidebarCollapsed && isDesktopNavigation ? 'navigation-scrollbar-compact' : 'navigation-scrollbar'}>
-    <nav class="flex min-h-full flex-col" aria-label={m.app_shell_primary_navigation()}>
+  <nav class="shell-navigation flex min-h-0 flex-1 flex-col" aria-label={m.app_shell_primary_navigation()}>
+    <Sidebar.Content class="group-data-[collapsible=icon]:[scrollbar-width:none]">
       {#if route}
         {@render projectMenu()}
       {:else if inAdmin}
@@ -614,15 +584,30 @@ onMount(() => {
           </Sidebar.Menu>
         </Sidebar.Group>
       {/if}
-      {#if !inAdmin}
-        <Sidebar.Group class="mt-auto">
-          <Sidebar.Menu>
-            {@render workspaceLink(adminPath(), m.app_shell_nav_admin(), GlobeIcon)}
-          </Sidebar.Menu>
-        </Sidebar.Group>
-      {/if}
-    </nav>
-  </Sidebar.Content>
+    </Sidebar.Content>
+    <Sidebar.Footer class={['shrink-0 overflow-hidden', chat && 'border-t border-sidebar-border']}>
+      <Sidebar.Menu class="gap-1">
+        {#if chat}
+          {#key chat}
+            <ConsoleChatNavigation
+              {chat}
+              active={route?.task === 'chat'}
+              mobile={!isDesktopNavigation}
+              onNavigate={() => (navigationOpen = false)} />
+          {/key}
+        {/if}
+        {#if inAdmin}
+          {@render workspaceLink(
+            returnTask ?? '/projects',
+            returnTask ? m.app_shell_nav_return() : m.projects_all(),
+            ArrowLeftIcon,
+          )}
+        {:else}
+          {@render workspaceLink(adminPath(), m.app_shell_nav_admin(), GlobeIcon)}
+        {/if}
+      </Sidebar.Menu>
+    </Sidebar.Footer>
+  </nav>
 {/snippet}
 
 {#snippet workspaceLink(href: string, label: string, Icon: typeof GaugeIcon, active = false)}
@@ -650,86 +635,10 @@ onMount(() => {
 {#snippet instanceMenu()}
   <Sidebar.Group>
     <Sidebar.Menu>
-      {@render workspaceLink(
-        returnTask ?? '/projects',
-        returnTask ? m.app_shell_nav_return() : m.projects_all(),
-        ArrowLeftIcon,
-      )}
       {@render workspaceLink(adminPath(), m.app_shell_nav_admin(), GaugeIcon, currentPath === '')}
     </Sidebar.Menu>
   </Sidebar.Group>
   {@render resourceGroups()}
-{/snippet}
-
-{#snippet conversationMenu(href: string)}
-  <Sidebar.MenuItem>
-    <Sidebar.GroupContent
-      role="group"
-      aria-label={m.console_chat_chat()}
-      onmouseenter={() => (conversationGroupHovered = true)}
-      onmouseleave={() => (conversationGroupHovered = false)}
-      onfocusin={() => (conversationGroupFocused = true)}
-      onfocusout={(event: FocusEvent & { currentTarget: HTMLDivElement }) => {
-        conversationGroupFocused =
-          event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget)
-      }}>
-      <Sidebar.MenuButton isActive={chatNavigationActive} tooltipContent={m.console_chat_chat()}>
-        {#snippet child({ props })}
-          <a
-            {...props}
-            href={resolve(href)}
-            aria-label={m.console_chat_chat()}
-            aria-expanded={isDesktopNavigation && !sidebarCollapsed ? showRecentConversations : undefined}
-            aria-controls={isDesktopNavigation && !sidebarCollapsed ? recentConversationsId : undefined}
-            aria-current={chatNavigationActive ? 'page' : undefined}
-            onclick={() => (navigationOpen = false)}>
-            <MessageSquareIcon />
-            <span>{m.console_chat_chat()}</span>
-          </a>
-        {/snippet}
-      </Sidebar.MenuButton>
-      {#if showRecentConversations}
-        <ul id={recentConversationsId} class="mt-1 flex flex-col gap-1 ps-3">
-          {#each recentConversations as conversation (conversation.id)}
-            <li>
-              <a
-                class={[
-                  'flex min-w-0 items-center gap-2 rounded-md px-3 py-2 text-sm transition-[background-color,color] duration-[140ms]',
-                  activeConversationId === conversation.id
-                    ? 'bg-sidebar-accent font-medium text-sidebar-accent-foreground shadow-[inset_0_0_0_1px_var(--shell-nav-active-border)]'
-                    : 'hover:bg-(--shell-nav-hover) hover:text-sidebar-foreground',
-                ]}
-                href={resolve(`${href}?conversation=${encodeURIComponent(conversation.id)}`)}
-                aria-current={activeConversationId === conversation.id ? 'page' : undefined}
-                onclick={() => (navigationOpen = false)}>
-                <span class="min-w-0 flex-1 truncate">{conversation.title}</span>
-                {#if chat?.snapshot.generations[conversation.id]}<span
-                    role="status"
-                    class="text-xs"
-                    aria-label={m.console_chat_generating()}>
-                    ●
-                  </span>{/if}
-              </a>
-            </li>
-          {/each}
-          <li>
-            <a
-              href={resolve(href + '?view=history')}
-              class={[
-                'flex items-center rounded-md px-3 py-2 text-sm transition-[background-color,color] duration-[140ms]',
-                allConversationsActive
-                  ? 'bg-sidebar-accent font-medium text-sidebar-accent-foreground shadow-[inset_0_0_0_1px_var(--shell-nav-active-border)]'
-                  : 'hover:bg-(--shell-nav-hover) hover:text-sidebar-foreground',
-              ]}
-              aria-current={allConversationsActive ? 'page' : undefined}
-              onclick={() => (navigationOpen = false)}>
-              {m.console_chat_view_more()}
-            </a>
-          </li>
-        </ul>
-      {/if}
-    </Sidebar.GroupContent>
-  </Sidebar.MenuItem>
 {/snippet}
 
 {#snippet resourceGroups()}
@@ -833,7 +742,7 @@ onMount(() => {
   bind:open={() => !sidebarCollapsed, (open) => setSidebarCollapsed(!open)}
   bind:openMobile={navigationOpen}
   isMobile={!isDesktopNavigation}
-  style={`--sidebar-top: 2.5rem; --sidebar-surface: ${translucentChrome ? 'transparent' : 'var(--sidebar)'}`}
+  style={`--sidebar-top: var(--shell-titlebar-height); --sidebar-surface: ${translucentChrome ? 'transparent' : 'var(--sidebar)'}`}
   class={[
     'shell-root relative flex h-svh min-h-0 flex-col overflow-hidden text-foreground',
     translucentChrome ? 'bg-transparent' : 'bg-background',
@@ -843,15 +752,18 @@ onMount(() => {
   <header
     class={[
       'relative z-40 flex shrink-0 select-none items-stretch bg-(--shell-chrome-bg)',
-      hasNavigation ? 'h-14 md:h-10' : 'h-10',
+      hasNavigation ? 'h-14 md:h-(--shell-titlebar-height)' : 'h-(--shell-titlebar-height)',
     ]}
     onmousedown={(event) => windowChrome.startDrag(event)}
     ondblclick={(event) => windowChrome.toggleMaximize(event)}>
     <div
       class={[
-        'flex min-w-0 items-center gap-1 px-1 transition-[width,padding] duration-200 ease-[cubic-bezier(0.2,0,0,1)]',
-        hasNavigation ? (sidebarCollapsed ? (showNativeTrafficLights ? 'md:w-32' : 'md:w-12') : 'md:w-64') : 'w-auto',
-        showNativeTrafficLights ? 'ps-20' : '',
+        'flex shrink-0 items-center gap-1 px-1 transition-[width,padding] duration-200 ease-[cubic-bezier(0.2,0,0,1)] md:px-(--shell-gutter)',
+        hasNavigation && !sidebarCollapsed && 'md:w-(--sidebar-width)',
+        hasNavigation &&
+          sidebarCollapsed &&
+          (showNativeTrafficLights ? 'md:w-[calc(5rem+var(--sidebar-width-icon))]' : 'md:w-(--sidebar-width-icon)'),
+        showNativeTrafficLights && 'ps-20 md:ps-20',
       ]}>
       {#if !hasNavigation || (isDesktopNavigation && !sidebarCollapsed)}
         <div class="flex min-w-0 items-center gap-2 pe-2" aria-label="Stravia 观策行">
@@ -864,7 +776,7 @@ onMount(() => {
           bind:ref={navigationTrigger}
           type="button"
           variant="ghost"
-          class="relative ms-auto size-11 shrink-0 rounded-md p-1 text-sidebar-foreground hover:bg-(--shell-control-hover) hover:text-sidebar-foreground aria-expanded:bg-transparent aria-expanded:text-sidebar-foreground aria-expanded:hover:bg-(--shell-control-hover) md:me-2 md:size-7"
+          class="relative ms-auto size-11 shrink-0 rounded-md p-1 text-sidebar-foreground hover:bg-(--shell-control-hover) hover:text-sidebar-foreground aria-expanded:bg-transparent aria-expanded:text-sidebar-foreground aria-expanded:hover:bg-(--shell-control-hover) md:size-8"
           size="icon-sm"
           onclick={handleNavigationTrigger}
           aria-expanded={isDesktopNavigation ? !sidebarCollapsed : navigationOpen}
@@ -875,7 +787,7 @@ onMount(() => {
       {/if}
     </div>
 
-    <div class="flex min-w-0 flex-1 items-center md:px-4">
+    <div class="flex min-w-0 flex-1 items-center md:px-(--page-inset)">
       {#if hasNavigation && breadcrumbItems.length > 0}
         <Breadcrumb.Root class="min-w-0 flex-1" aria-label={m.app_shell_breadcrumb()}>
           <Breadcrumb.List class="flex-nowrap gap-1.5 md:gap-2">
@@ -884,6 +796,7 @@ onMount(() => {
                 <ProjectSwitcher
                   id={route.id}
                   name={project?.name.trim() || route.id}
+                  icon={project?.icon}
                   active={projectNav.active}
                   identity={username ? identity : undefined}
                   mobile={!isDesktopNavigation} />
@@ -907,7 +820,7 @@ onMount(() => {
       {/if}
     </div>
     {#if hasNavigation}
-      <div class="flex shrink-0 items-center gap-2 pe-1 md:pe-2">
+      <div class="flex shrink-0 items-center gap-2 pe-1 md:pe-(--shell-gutter)">
         {#if isDesktopNavigation}
           <ShellPageJump bind:open={jumpOpen} items={jumpItems} />
         {/if}
@@ -952,10 +865,9 @@ onMount(() => {
       </Sidebar.Root>
 
       <div
-        class="relative min-w-0 flex-1 overflow-hidden p-0 after:pointer-events-none after:absolute after:inset-0 after:z-30 after:shadow-[inset_0_1px_0_0_var(--shell-main-border)] md:pr-2 md:pb-2 md:after:right-2 md:after:bottom-2 md:after:rounded-lg md:after:shadow-[inset_0_0_0_1px_var(--shell-main-border)]">
-        <main
-          class="shell-main shell-scrollbar flex h-full min-w-0 flex-col overflow-y-auto bg-background p-4 md:rounded-lg">
-          <div class="mx-auto w-full max-w-(--content-max-width)">
+        class="relative min-w-0 flex-1 overflow-hidden [container-type:inline-size] after:pointer-events-none after:absolute after:inset-0 after:z-30 after:shadow-[inset_0_1px_0_0_var(--shell-main-border)] md:me-(--shell-gutter) md:mb-(--shell-gutter) md:rounded-lg md:after:rounded-lg md:after:shadow-[inset_0_0_0_1px_var(--shell-main-border)]">
+        <main class="shell-main shell-scrollbar h-full min-w-0 overflow-y-auto bg-background py-(--page-inset)">
+          <div class="shell-content">
             {#if capabilitiesQuery.isError || shellTopSlots.length > 0}
               <div class="mb-4 flex min-w-0 flex-col gap-2" data-slot="shell-notices">
                 {#if capabilitiesQuery.isError}
@@ -1044,19 +956,30 @@ onMount(() => {
   contain: size layout;
 }
 
-.shell-scrollbar {
+.shell-navigation {
+  container-type: inline-size;
+}
+
+.shell-scrollbar,
+.shell-navigation :global([data-sidebar='content']) {
   scrollbar-gutter: stable both-edges;
 }
 
-:global(.navigation-scrollbar) {
-  scrollbar-gutter: stable both-edges;
+.shell-navigation :global([data-sidebar='content']::-webkit-scrollbar) {
+  width: var(--shell-gutter);
 }
 
-:global(.navigation-scrollbar-compact) {
-  scrollbar-width: none;
+/* 原生滚动条占用的宽度算在留白内，覆盖式滚动条和无滚动条时也保持相同边界。 */
+.shell-navigation :global([data-sidebar='group']) {
+  padding-inline: max(0px, calc(var(--shell-gutter) + 50% - 50cqi));
 }
 
-:global(.navigation-scrollbar-compact::-webkit-scrollbar) {
-  display: none;
+.shell-content {
+  container: shell-content / inline-size;
+  display: flex;
+  flex-direction: column;
+  width: min(100%, var(--content-max-width), 100cqi - 2 * var(--page-inset));
+  min-height: 100%;
+  margin-inline: auto;
 }
 </style>

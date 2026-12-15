@@ -2260,7 +2260,9 @@ CREATE TABLE public.projects (
     feature_overrides_json jsonb DEFAULT '{}'::jsonb NOT NULL,
     created_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
     updated_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    icon text DEFAULT 'orbit'::text NOT NULL,
     CONSTRAINT projects_feature_overrides_json_check CHECK ((jsonb_typeof(feature_overrides_json) = 'object'::text)),
+    CONSTRAINT projects_icon_check CHECK (((icon = ANY (ARRAY['orbit'::text, 'folder'::text, 'box'::text, 'code'::text, 'rocket'::text, 'globe'::text, 'layers'::text, 'flask-conical'::text])) OR ((substr(icon, 1, 22) = 'data:image/png;base64,'::text) AND ((length(icon) >= 23) AND (length(icon) <= 32768))))),
     CONSTRAINT projects_rpm_limit_check CHECK (((rpm_limit IS NULL) OR (rpm_limit > 0))),
     CONSTRAINT projects_spend_limit_nanos_check CHECK (((spend_limit_nanos IS NULL) OR (spend_limit_nanos > 0)))
 );

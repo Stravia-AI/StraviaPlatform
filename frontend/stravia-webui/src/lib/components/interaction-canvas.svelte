@@ -75,7 +75,7 @@ let {
   onfollow,
 }: Props = $props()
 
-const { setViewport, setCenter, zoomIn, zoomOut, getViewport, getNode } = useSvelteFlow<FlowInteractionNode, Edge>()
+const { setViewport, zoomIn, zoomOut, getViewport, getNode } = useSvelteFlow<FlowInteractionNode, Edge>()
 const nodeTypes = { interaction: InteractionNode }
 const minZoom = 0.18
 const interactionNodeHandles: NodeHandle[] = [
@@ -160,6 +160,7 @@ let baseNodes = $derived.by<FlowInteractionNode[]>(() => {
         connectable: false,
         deletable: false,
         focusable: true,
+        domAttributes: { 'data-observation-key': `interaction:${interaction.id}` },
         ariaRole: 'button' as const,
         ariaLabel,
       })
@@ -353,6 +354,7 @@ async function fitLoaded(): Promise<void> {
   await setViewport(viewport, { duration: instant ? 0 : cameraDuration(240) })
 }
 
+/** Center the requested interaction in the rendered canvas after the inspector takes its space. */
 export async function focusNode(id: string): Promise<void> {
   // 显式定位优先于首轮自动取景，避免新挂载画布覆盖目标节点。
   initialized = true
@@ -384,7 +386,10 @@ export async function focusNode(id: string): Promise<void> {
     ),
   )
 
-  await setCenter(centerX, centerY, { zoom, duration: instant ? 0 : cameraDuration(260) })
+  await setViewport(
+    { x: canvasElement.clientWidth / 2 - centerX * zoom, y: canvasElement.clientHeight / 2 - centerY * zoom, zoom },
+    { duration: instant ? 0 : cameraDuration(260) },
+  )
 }
 
 function handleMoveStart(event: MouseEvent | TouchEvent | null): void {
@@ -408,10 +413,37 @@ function handleMoveEnd(event: MouseEvent | TouchEvent | null): void {
   if (visibleRight > rightmost - 220) onloadmore()
 }
 
+// A click may open the split over the clicked node. Pan just enough to reveal it,
+// then undo only our own adjustment when closing (never undo a user's pan or zoom).
+type Camera = ReturnType<typeof getViewport>
+let reveal: { before: Camera; after: Camera } | undefined
+function previousCamera(current: Camera) {
+  if (!reveal) return
+  const { before, after } = reveal
+  if (current.x === after.x && current.y === after.y && current.zoom === after.zoom) return before
+}
+$effect(() => {
+  if (selectedId || !reveal) return
+  const before = previousCamera(untrack(getViewport))
+  reveal = undefined
+  if (before) void setViewport(before)
+})
+
 function chooseNode(node: FlowInteractionNode): void {
   const interaction = node.data.interaction
   if (interaction.id !== latestId) onmanualmove()
   onselect(interaction)
+  void tick().then(() => {
+    if (!canvasElement || selectedId !== interaction.id) return
+    const current = getViewport()
+    const left = node.position.x * current.zoom + current.x
+    const right = left + interactionNodeWidth * current.zoom
+    const offset = Math.max(-left, Math.min(0, canvasElement.clientWidth - right))
+    if (!offset) return
+    const after = { ...current, x: current.x + offset }
+    reveal = { before: previousCamera(current) ?? current, after }
+    void setViewport(after)
+  })
 }
 
 function resumeFollow(): void {
@@ -563,7 +595,7 @@ export async function focusLatest(): Promise<void> {
 .observation-canvas :global(.svelte-flow__node) {
   border-radius: var(--radius);
 }
-.observation-canvas :global(.svelte-flow__node:focus-visible) {
+.observation-canvas :global(.svelte-flow__node:focus) {
   outline: 2px solid var(--ring);
   outline-offset: 3px;
 }

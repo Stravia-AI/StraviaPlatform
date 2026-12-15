@@ -1,4 +1,5 @@
 <script lang="ts">
+import RoutePage from '#lib/components/route-page.svelte'
 import { goto } from '$app/navigation'
 import { resolve } from '$app/paths'
 import { useQueryClient } from '@tanstack/svelte-query'
@@ -52,7 +53,7 @@ async function submit(): Promise<void> {
 
 <svelte:head><title>{m.login_sign_stravia()} · Stravia</title></svelte:head>
 
-<main class="grid place-items-center bg-background p-4 sm:p-8">
+<RoutePage variant="standalone">
   <div class="flex w-full max-w-md flex-col gap-8">
     <header class="flex items-center justify-between gap-4">
       <div class="flex min-w-0 items-center gap-2" aria-label="Stravia 观策行">
@@ -101,4 +102,4 @@ async function submit(): Promise<void> {
       </form>
     </section>
   </div>
-</main>
+</RoutePage>

@@ -1765,6 +1765,7 @@ async fn standalone_mcp_observation_records_authenticated_project_snapshot() {
         .create(CreateProject {
             name: "MCP Obs Project".into(),
             description: String::new(),
+            icon: Default::default(),
             is_enabled: Some(true),
             expires_at: None,
             rpm_limit: None,
@@ -1846,6 +1847,7 @@ async fn generate_tool_project_override_on_when_global_default_off() {
         .create(CreateProject {
             name: "Image Gen Project".into(),
             description: String::new(),
+            icon: Default::default(),
             is_enabled: Some(true),
             expires_at: None,
             rpm_limit: None,
@@ -1953,6 +1955,7 @@ async fn agent_call_mcp_tool_project_override_on_when_global_default_off() {
         .create(CreateProject {
             name: "Agent Override Project".into(),
             description: String::new(),
+            icon: Default::default(),
             is_enabled: Some(true),
             expires_at: None,
             rpm_limit: None,

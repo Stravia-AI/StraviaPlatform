@@ -15,9 +15,15 @@ import {
 
 let {
   items,
+  selected,
   loading,
   onselect,
-}: { items: ClientErrorSummary[]; loading: boolean; onselect: (request: ClientErrorSummary) => void } = $props()
+}: {
+  items: ClientErrorSummary[]
+  selected?: ClientErrorSummary
+  loading: boolean
+  onselect: (request: ClientErrorSummary) => void
+} = $props()
 const labels = $derived(getDataTableLabels())
 const helper = createDataTableColumnHelper<ClientErrorSummary>()
 
@@ -111,6 +117,8 @@ const columns = helper.columns([
 
 {#snippet requestTime(request: ClientErrorSummary)}
   <button
+    aria-current={selected?.id === request.id && selected.kind === request.kind ? 'true' : undefined}
+    data-observation-key={`client:${request.kind}:${request.id}`}
     class="text-start underline-offset-4 hover:underline"
     onclick={(event) => {
       event.stopPropagation()
@@ -182,6 +190,7 @@ const columns = helper.columns([
 
 <style>
 .client-error-table {
+  container: failure-results / inline-size;
   display: flex;
   flex: 1;
   flex-direction: column;
@@ -213,10 +222,10 @@ const columns = helper.columns([
   cursor: pointer;
 }
 .failure-row:hover,
-.failure-row:focus-visible {
+.failure-row:focus-within {
   background: color-mix(in oklab, var(--muted) 45%, var(--background));
 }
-.failure-row:focus-visible {
+.failure-row:focus-within {
   outline: 2px solid var(--ring);
   outline-offset: -2px;
 }
@@ -269,7 +278,7 @@ const columns = helper.columns([
   overflow-wrap: anywhere;
 }
 /* 按所在工作区宽度切换，与 route-mobile-list 的断点一致。 */
-@container route-page (max-width: 52rem) {
+@container failure-results (max-width: 52rem) {
   .desktop-table {
     display: none;
   }

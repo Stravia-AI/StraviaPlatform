@@ -553,11 +553,64 @@ impl std::str::FromStr for RouteSelectionStrategy {
 
 pub const DEFAULT_PROJECT_ID: &str = "default";
 
+/// 内置图标标识或仅含像素的 PNG 缩略图。只在写入边界解码，不在列表读取时重复处理图片。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::Type)]
+#[sqlx(transparent)]
+#[serde(try_from = "String")]
+pub struct ProjectIcon(String);
+
+impl Default for ProjectIcon {
+    fn default() -> Self {
+        Self("orbit".to_owned())
+    }
+}
+
+impl TryFrom<String> for ProjectIcon {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use image::{ImageFormat, ImageReader, Limits};
+        use std::io::Cursor;
+
+        const PREFIX: &str = "data:image/png;base64,";
+        const INVALID: &str = "expected a built-in project icon or a PNG thumbnail up to 64 × 64";
+        if matches!(
+            value.as_str(),
+            "orbit" | "folder" | "box" | "code" | "rocket" | "globe" | "layers" | "flask-conical"
+        ) {
+            return Ok(Self(value));
+        }
+        if value.len() > 32 * 1024 {
+            return Err(INVALID);
+        }
+        let png = STANDARD
+            .decode(value.strip_prefix(PREFIX).ok_or(INVALID)?)
+            .map_err(|_| INVALID)?;
+        let mut reader = ImageReader::with_format(Cursor::new(png), ImageFormat::Png);
+        let mut limits = Limits::default();
+        limits.max_image_width = Some(64);
+        limits.max_image_height = Some(64);
+        limits.max_alloc = Some(1024 * 1024);
+        reader.limits(limits);
+        let image = reader.decode().map_err(|_| INVALID)?.into_rgba8();
+        // 重新编码，避免把文件元数据、动画帧或图片尾部的任意附加内容存入项目。
+        let mut clean = Cursor::new(Vec::new());
+        image
+            .write_to(&mut clean, ImageFormat::Png)
+            .map_err(|_| INVALID)?;
+        let mut icon = String::from(PREFIX);
+        STANDARD.encode_string(clean.into_inner(), &mut icon);
+        Ok(Self(icon))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct Project {
     pub id: String,
     pub name: String,
     pub description: String,
+    pub icon: ProjectIcon,
     pub is_default: bool,
     pub is_enabled: bool,
     pub expires_at: Option<String>,
@@ -577,6 +630,7 @@ pub struct ProjectWithBindings {
     pub id: String,
     pub name: String,
     pub description: String,
+    pub icon: ProjectIcon,
     pub is_default: bool,
     pub is_enabled: bool,
     pub expires_at: Option<String>,
@@ -599,6 +653,9 @@ pub struct ProjectWithBindings {
 #[serde(deny_unknown_fields)]
 pub struct CreateProject {
     pub name: String,
+    /// Defaults to orbit when omitted.
+    #[serde(default)]
+    pub icon: ProjectIcon,
     #[serde(default)]
     pub description: String,
     #[serde(default)]
@@ -620,6 +677,13 @@ pub struct CreateProject {
 #[serde(deny_unknown_fields)]
 pub struct UpdateProject {
     pub name: Option<String>,
+    /// Omission preserves the current icon; explicit null is invalid.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present"
+    )]
+    pub icon: Option<ProjectIcon>,
     pub description: Option<String>,
     pub is_enabled: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
@@ -1790,6 +1854,10 @@ pub struct ProjectStats {
     pub project_id: String,
     pub project_name: String,
     pub request_count: i64,
+    /// 仅 24 小时窗口返回，从 start_at 起按小时排列，与 request_count 同口径。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[sqlx(json(nullable))]
+    pub hourly_requests: Option<[i64; 24]>,
     pub terminal_request_count: i64,
     pub failed_request_count: i64,
     pub recovered_request_count: i64,
