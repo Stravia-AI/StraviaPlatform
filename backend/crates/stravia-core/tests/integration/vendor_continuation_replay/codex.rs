@@ -323,10 +323,11 @@ async fn lite_image_continuations(tool_result: bool) -> anyhow::Result<()> {
         assert!(sent[2].get("previous_response_id").is_none());
         assert_eq!(image_urls(&sent[2]), [image.as_str()]);
         for request in sent.iter() {
-            assert_eq!(
-                request["client_metadata"]["ws_request_header_x_openai_internal_codex_responses_lite"],
-                "true",
-                "the fixture must exercise the real Lite encoder"
+            assert!(
+                request["client_metadata"]
+                    .get("ws_request_header_x_openai_internal_codex_responses_lite")
+                    .is_none(),
+                "Responses Lite is hardcoded off even when model metadata declares use_responses_lite"
             );
         }
     }

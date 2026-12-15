@@ -706,12 +706,10 @@ async fn legacy_boundary_continuation(
             )
             .await
             .context("fresh published boundaries")?;
-        assert!(!boundaries.is_empty());
-        for boundary in &boundaries {
-            assert!(crate::generation_chain::project_history_boundaries(
-                probe.request(), boundary, &[],
-            ).is_some(), "new history must have a valid persisted proof without legacy recovery");
-        }
+        assert!(
+            boundaries.is_empty(),
+            "Responses Lite is hardcoded off so Codex does not publish Lite journal boundaries"
+        );
         drop(probe);
         let body = json!({"model":ROUTE,"store":false,"stream":false,"reasoning":{"effort":"xhigh","summary":"auto"},"prompt_cache_key":"original-session",
             "previous_response_id":parent_id,"input":[{"type":"function_call_output","call_id":"call_1","output":"found"}],
@@ -851,15 +849,9 @@ async fn legacy_boundary_continuation(
             candidate.source_controls_hash,
             "legacy stage must differ from the controls proved before Target resolution"
         );
-        assert_eq!(
-            root_boundaries
-                .first()
-                .context("published root boundary")?
-                .source_controls_hash,
-            stravia_runtime_contract::protocol::ir::canonical::history_request_controls_hash(
-                parent.request()
-            ),
-            "fresh boundary must prove the final Target controls"
+        assert!(
+            root_boundaries.is_empty(),
+            "Responses Lite is hardcoded off so Codex does not publish Lite journal boundaries"
         );
         let published_candidate = if redaction == BoundaryRedaction::Legacy {
             let mut protected = parent.request_snapshot();
