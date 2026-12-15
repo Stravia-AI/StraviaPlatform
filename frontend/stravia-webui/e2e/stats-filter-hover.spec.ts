@@ -212,7 +212,18 @@ test('the model media breakdown follows scope and layout changes', async ({ page
   await expect(heading).toBeInViewport()
   await expect(region(page, name)).toContainText('7 images')
 
-  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.setViewportSize({ width: 1600, height: 1000 })
+  await expect(tableRow(page, name, 'Everyday model')).toContainText('7')
+  const [providersBox, mediaBox, keysBox] = [
+    (await region(page, 'Providers').boundingBox())!,
+    (await region(page, name).boundingBox())!,
+    (await region(page, 'API Key usage').boundingBox())!,
+  ]
+  // Wide layout stacks Model media usage under Providers in the left column beside API Key usage.
+  expect(Math.abs(providersBox.x - mediaBox.x)).toBeLessThanOrEqual(1)
+  expect(mediaBox.y).toBeGreaterThanOrEqual(providersBox.y + providersBox.height - 1)
+  expect(keysBox.x).toBeGreaterThanOrEqual(providersBox.x + providersBox.width - 1)
+
   await tableRow(page, 'Providers', 'Alpha').click()
   await expect(region(page, 'Upstream success')).toBeVisible()
   await expect(heading).toHaveCount(0)
@@ -220,6 +231,59 @@ test('the model media breakdown follows scope and layout changes', async ({ page
   await heading.scrollIntoViewIfNeeded()
   await expect(heading).toBeInViewport()
   await expect(tableRow(page, name, 'Everyday model')).toContainText('7')
+})
+
+test('usage panel switches between API Keys and Projects while preserving project-scoped key drilldown', async ({
+  page,
+}) => {
+  await prepareApp(page)
+  const requests = await stubStats(page)
+  await page.route('**/api/v1/stats/projects**', async (route) => {
+    await route.fulfill({
+      json: {
+        data: [
+          {
+            project_id: 'project-team',
+            project_name: 'Team workspace',
+            deleted: false,
+            request_count: 80,
+            total_input_tokens: 400,
+            total_output_tokens: 50,
+            cache_read_tokens: 180,
+            cache_write_tokens: 8,
+            reasoning_tokens: null,
+            last_used_at: END - HOUR,
+            currency: CURRENCY,
+            cost: money,
+            billing: money,
+          },
+        ],
+      },
+    })
+  })
+
+  await page.setViewportSize({ width: 1600, height: 1000 })
+  await page.goto('/stats')
+  const apiKeysRegion = region(page, 'API Key usage')
+  await expect(tableRow(page, 'API Key usage', 'Desktop client')).toBeVisible()
+
+  await apiKeysRegion.getByRole('radio', { name: 'Projects', exact: true }).click()
+  const projectsRegion = region(page, 'Project usage')
+  await expect(tableRow(page, 'Project usage', 'Team workspace')).toBeVisible()
+  await tableRow(page, 'Project usage', 'Team workspace').click()
+  await expect(tableRow(page, 'Project usage', 'Team workspace')).toHaveAttribute('aria-selected', 'true')
+  await expect(page.getByRole('status').filter({ hasText: 'Selected Projects: 1' })).toBeVisible()
+  await expect
+    .poll(() => lastRequest(requests, 'overview', () => true)?.searchParams.get('project_ids'))
+    .toBe('project-team')
+
+  // Switching back to API Keys keeps the selected project filter and scopes keys to that project.
+  await projectsRegion.getByRole('radio', { name: 'API Keys', exact: true }).click()
+  await expect(region(page, 'API Key usage')).toContainText('Selected project only')
+  await expect
+    .poll(() => lastRequest(requests, 'api-keys', () => true)?.searchParams.get('project_id'))
+    .toBe('project-team')
+  await expect(page.getByRole('status').filter({ hasText: 'Selected Projects: 1' })).toBeVisible()
 })
 
 test('a late provider result never replaces the selected key or mixes old totals with its charts', async ({ page }) => {
@@ -668,7 +732,7 @@ test('horizontally scrolling a side-by-side stats table keeps the scrollbar thum
     })
   })
 
-  // 宽工作区（>= 96rem）下供应商表与 API 密钥表并排展示，触发供应商表横向溢出。
+  // 宽工作区（>= 80rem）下供应商表与 API 密钥表并排展示，触发供应商表横向溢出。
   await page.setViewportSize({ width: 2200, height: 1000 })
   await page.goto('/stats')
 

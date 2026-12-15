@@ -415,6 +415,27 @@ async function populateResources(page: Page, total = 12) {
       },
     })
   })
+  await page.route('**/api/v1/stats/projects**', async (route) => {
+    await route.fulfill({
+      json: {
+        data: Array.from({ length: total }, (_, index) => ({
+          project_id: `project-${index + 1}`,
+          project_name: `Project ${String(index + 1).padStart(2, '0')}`,
+          deleted: false,
+          request_count: (total - index) * 100,
+          total_input_tokens: 1_234_567 + index,
+          total_output_tokens: 234_567 + index,
+          cache_read_tokens: 54_321,
+          cache_write_tokens: 4_321,
+          reasoning_tokens: null,
+          last_used_at: END - index * HOUR,
+          currency: CURRENCY,
+          cost: { amount: '0.02', known_count: 1, unknown_count: 0 },
+          billing: emptyMoney,
+        })),
+      },
+    })
+  })
   await page.route('**/api/v1/stats/models**', async (route) => {
     await route.fulfill({
       json: {
@@ -526,34 +547,58 @@ test.describe('usage workspace layout', () => {
     expect(nameColumn.width).toBeGreaterThan(requestColumn.width * 1.5)
   })
 
-  for (const [locale, providerRegion, keyRegion] of [
-    ['en-US', 'Providers', 'API Key usage'],
-    ['zh-CN', '供应商', 'API 密钥使用'],
+  for (const [locale, providerRegion, keyRegion, projectRegion, projectsTab] of [
+    ['en-US', 'Providers', 'API Key usage', 'Project usage', 'Projects'],
+    ['zh-CN', '供应商', 'API 密钥使用', '项目使用', '项目'],
   ] as const) {
-    test(`${locale} puts the provider and API key tables on one row at 2560 without scrolling`, async ({ page }) => {
+    test(`${locale} pairs provider and usage tables at 80rem and 2560 without scrolling`, async ({ page }) => {
       await prepareApp(page)
       await stubStats(page)
       await populateResources(page)
       await page.addInitScript((value) => localStorage.setItem('stravia-locale', value), locale)
-      await page.setViewportSize({ width: 2560, height: 1440 })
+      await page.setViewportSize({ width: 1600, height: 1000 })
       await page.goto('/stats')
       const providers = page.getByRole('region', { name: providerRegion, exact: true })
       const keys = page.getByRole('region', { name: keyRegion, exact: true })
       await expect(providers.getByRole('table')).toBeVisible()
       await expect(keys.getByRole('table')).toBeVisible()
-      const [providerBox, keyBox] = [(await providers.boundingBox())!, (await keys.boundingBox())!]
-      expect(Math.abs(providerBox.y - keyBox.y)).toBeLessThanOrEqual(1)
-      expect(keyBox.x).toBeGreaterThanOrEqual(providerBox.x + providerBox.width)
-      for (const section of [providers, keys]) {
-        const scrolls = await section.getByRole('table').evaluate((table) => {
-          for (let el = table.parentElement; el; el = el.parentElement) {
-            if (el.scrollWidth > el.clientWidth + 1 && getComputedStyle(el).overflowX !== 'visible') return true
-            if (el.matches('section')) break
-          }
-          return false
-        })
-        expect(scrolls).toBe(false)
+
+      for (const width of [1600, 2560]) {
+        await page.setViewportSize({ width, height: 1000 })
+        await expect
+          .poll(async () => {
+            const [providerBox, keyBox] = [(await providers.boundingBox())!, (await keys.boundingBox())!]
+            return Math.abs(providerBox.y - keyBox.y) <= 1 && keyBox.x >= providerBox.x + providerBox.width
+          })
+          .toBe(true)
+        for (const section of [providers, keys]) {
+          const scrolls = await section.getByRole('table').evaluate((table) => {
+            for (let el = table.parentElement; el; el = el.parentElement) {
+              if (el.scrollWidth > el.clientWidth + 1 && getComputedStyle(el).overflowX !== 'visible') return true
+              if (el.matches('section')) break
+            }
+            return false
+          })
+          expect(scrolls).toBe(false)
+        }
       }
+
+      // Switch the right-hand usage breakdown to Projects and verify it stays paired without overflow.
+      await page.setViewportSize({ width: 1600, height: 1000 })
+      await keys.getByRole('radio', { name: projectsTab, exact: true }).click()
+      const projects = page.getByRole('region', { name: projectRegion, exact: true })
+      await expect(projects.getByRole('table')).toBeVisible()
+      const [providerBox, projectBox] = [(await providers.boundingBox())!, (await projects.boundingBox())!]
+      expect(Math.abs(providerBox.y - projectBox.y)).toBeLessThanOrEqual(1)
+      expect(projectBox.x).toBeGreaterThanOrEqual(providerBox.x + providerBox.width)
+      const projectScrolls = await projects.getByRole('table').evaluate((table) => {
+        for (let el = table.parentElement; el; el = el.parentElement) {
+          if (el.scrollWidth > el.clientWidth + 1 && getComputedStyle(el).overflowX !== 'visible') return true
+          if (el.matches('section')) break
+        }
+        return false
+      })
+      expect(projectScrolls).toBe(false)
     })
   }
 
@@ -587,6 +632,8 @@ test.describe('usage workspace layout', () => {
         paired: Math.abs(boxes.activity.y - boxes.latency.y) <= 1 && boxes.latency.x > boxes.activity.x,
         breakdownRow:
           Math.abs(boxes.availability.y - boxes.breakdown.y) <= 1 && Math.abs(boxes.breakdown.y - boxes.models.y) <= 1,
+        tablesPaired:
+          Math.abs(boxes.providers.y - boxes.keys.y) <= 1 && boxes.keys.x >= boxes.providers.x + boxes.providers.width,
       }
     }
     await expect(page.locator('[data-activity-start]').locator('.token-activity-cell').first()).toBeVisible()
@@ -601,14 +648,18 @@ test.describe('usage workspace layout', () => {
       await expect.poll(async () => Math.round((await sideBySide()).width)).toBe(workspace)
       await expect.poll(async () => (await sideBySide()).paired).toBe(wide)
       await expect.poll(async () => (await sideBySide()).breakdownRow).toBe(wide)
+      await expect.poll(async () => (await sideBySide()).tablesPaired).toBe(wide)
     }
 
     await page.setViewportSize({ width: 1440, height: 900 })
     await expect.poll(async () => (await sideBySide()).paired).toBe(false)
+    await expect.poll(async () => (await sideBySide()).tablesPaired).toBe(false)
     await page.keyboard.press('Control+b')
     await expect.poll(async () => (await sideBySide()).paired).toBe(true)
+    await expect.poll(async () => (await sideBySide()).tablesPaired).toBe(true)
     await page.keyboard.press('Control+b')
     await expect.poll(async () => (await sideBySide()).paired).toBe(false)
+    await expect.poll(async () => (await sideBySide()).tablesPaired).toBe(false)
   })
 
   for (const locale of ['en-US', 'zh-CN']) {

@@ -1656,6 +1656,7 @@
   "stats_billed_usage": "Billed usage",
   "stats_incomplete_key_usage": "Key breakdown incomplete for this period.",
   "stats_project_usage": "Project usage",
+  "stats_usage_group_by_label": "Usage breakdown",
   "stats_error_count": "Errors",
   "stats_error_rate": "Error rate",
   "stats_errors": "errors",

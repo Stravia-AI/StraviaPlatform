@@ -34,6 +34,7 @@ import { getDataTableLabels } from '#lib/data-table-labels.js'
 import { experimentalFeatures } from '#lib/experimental-features.svelte.js'
 import {
   formatCompactCount,
+  formatCompactLogTime,
   formatDuration,
   formatList,
   formatLogTime,
@@ -104,8 +105,10 @@ const STATS_STORAGE_KEY = 'stravia:stats:view-v1'
 const HOUR_MS = 3_600_000
 const STATS_PRESET_HOURS = ['6', '24', '72', '168', '360', '720', '2160', '8760'] as const
 const STATS_MODEL_GROUP_BYS = ['route', 'upstream'] as const
+const STATS_USAGE_TABS = ['api-keys', 'projects'] as const
 type StatsPresetHours = (typeof STATS_PRESET_HOURS)[number]
 type StatsHours = StatsPresetHours | ''
+type StatsUsageTab = (typeof STATS_USAGE_TABS)[number]
 const PROVIDER_SORT_IDS = [
   'provider',
   'upstream_request_count',
@@ -151,6 +154,7 @@ interface StatsPersistedViewState {
   live: boolean
   window?: StatsWindow
   modelGroupBy: StatsModelGroupBy
+  usageTab: StatsUsageTab
   providerSorting: SortingState
   apiKeySorting: SortingState
   projectSorting: SortingState
@@ -167,6 +171,7 @@ interface StatsRestoredViewState {
   live: boolean
   window: StatsWindow
   modelGroupBy?: StatsModelGroupBy
+  usageTab?: StatsUsageTab
   providerSorting?: SortingState
   apiKeySorting?: SortingState
   projectSorting?: SortingState
@@ -230,6 +235,7 @@ function parseStatsViewState(value: unknown): StatsRestoredViewState | undefined
     live: restoredLive,
     window: restoredWindow,
     modelGroupBy: parseEnum(value.modelGroupBy, STATS_MODEL_GROUP_BYS),
+    usageTab: parseEnum(value.usageTab, STATS_USAGE_TABS),
     providerSorting: parseSortingState(value.providerSorting, PROVIDER_SORT_IDS),
     apiKeySorting: parseSortingState(value.apiKeySorting, API_KEY_SORT_IDS),
     projectSorting: parseSortingState(value.projectSorting, PROJECT_SORT_IDS),
@@ -286,6 +292,13 @@ let window = $state.raw<StatsWindow>(storedView?.window ?? liveStatsWindow(24 * 
 let modelGroupBy = $state<StatsModelGroupBy>(
   untrack(() => (projectScoped ? 'route' : (storedView?.modelGroupBy ?? 'route'))),
 )
+let usageTab = $state<StatsUsageTab>(untrack(() => (projectScoped ? 'api-keys' : (storedView?.usageTab ?? 'api-keys'))))
+const activeUsageTab = $derived<StatsUsageTab>(projectScoped ? 'api-keys' : usageTab)
+const usageTabOptions = $derived<readonly SegmentedControlOption<StatsUsageTab>[]>([
+  { value: 'api-keys', label: m.app_shell_nav_api_keys() },
+  { value: 'projects', label: m.app_shell_nav_projects() },
+])
+const usageSectionTitleId = $derived(activeUsageTab === 'projects' ? 'analytics-project-title' : 'analytics-key-title')
 let openModelTooltipKey = $state<string | null>(null)
 let hoveredModelKey = $state<string | null>(null)
 let selectedModelKey = $state<string | null>(null)
@@ -611,6 +624,7 @@ $effect(() => {
       live,
       ...(currentWindow ? { window: currentWindow } : {}),
       modelGroupBy,
+      usageTab,
       providerSorting,
       apiKeySorting,
       projectSorting,
@@ -781,22 +795,22 @@ const apiKeyStatsColumns = apiKeyStatsColumnHelper.columns([
     meta: { label: () => m.common_request_count_label(), align: 'end', cellClass: 'font-technical tabular-nums' },
   }),
   apiKeyStatsColumnHelper.accessor('total_input_tokens', {
-    header: () => m.stats_input_tokens(),
+    header: () => m.stats_input(),
     cell: (context) => formatCompactCount(context.getValue()),
     meta: { label: () => m.stats_input_tokens(), align: 'end', cellClass: 'font-technical tabular-nums' },
   }),
   apiKeyStatsColumnHelper.accessor('total_output_tokens', {
-    header: () => m.stats_output_tokens(),
+    header: () => m.stats_output(),
     cell: (context) => formatCompactCount(context.getValue()),
     meta: { label: () => m.stats_output_tokens(), align: 'end', cellClass: 'font-technical tabular-nums' },
   }),
   apiKeyStatsColumnHelper.accessor('cache_read_tokens', {
-    header: () => m.stats_cache_read_tokens(),
+    header: () => m.stats_cache_read(),
     cell: (context) => formatCompactCount(context.getValue()),
     meta: { label: () => m.stats_cache_read_tokens(), align: 'end', cellClass: 'font-technical tabular-nums' },
   }),
   apiKeyStatsColumnHelper.accessor('cache_write_tokens', {
-    header: () => m.stats_cache_write_tokens(),
+    header: () => m.stats_cache_write(),
     cell: (context) => formatCompactCount(context.getValue()),
     meta: { label: () => m.stats_cache_write_tokens(), align: 'end', cellClass: 'font-technical tabular-nums' },
   }),
@@ -807,8 +821,12 @@ const apiKeyStatsColumns = apiKeyStatsColumnHelper.columns([
   }),
   apiKeyStatsColumnHelper.accessor('last_used_at', {
     header: () => m.stats_last_used(),
-    cell: (context) => formatLogTime(context.getValue()),
-    meta: { label: () => m.stats_last_used(), align: 'end', cellClass: 'font-technical text-xs text-muted-foreground' },
+    cell: (context) => renderSnippet(lastUsedCell, context.getValue()),
+    meta: {
+      label: () => m.stats_last_used(),
+      align: 'end',
+      cellClass: 'font-technical text-xs text-muted-foreground tabular-nums whitespace-nowrap',
+    },
   }),
 ])
 const projectStatsColumnHelper = createDataTableColumnHelper<ProjectStats>()
@@ -824,22 +842,22 @@ const projectStatsColumns = projectStatsColumnHelper.columns([
     meta: { label: () => m.common_request_count_label(), align: 'end', cellClass: 'font-technical tabular-nums' },
   }),
   projectStatsColumnHelper.accessor('total_input_tokens', {
-    header: () => m.stats_input_tokens(),
+    header: () => m.stats_input(),
     cell: (context) => formatCompactCount(context.getValue()),
     meta: { label: () => m.stats_input_tokens(), align: 'end', cellClass: 'font-technical tabular-nums' },
   }),
   projectStatsColumnHelper.accessor('total_output_tokens', {
-    header: () => m.stats_output_tokens(),
+    header: () => m.stats_output(),
     cell: (context) => formatCompactCount(context.getValue()),
     meta: { label: () => m.stats_output_tokens(), align: 'end', cellClass: 'font-technical tabular-nums' },
   }),
   projectStatsColumnHelper.accessor('cache_read_tokens', {
-    header: () => m.stats_cache_read_tokens(),
+    header: () => m.stats_cache_read(),
     cell: (context) => formatCompactCount(context.getValue()),
     meta: { label: () => m.stats_cache_read_tokens(), align: 'end', cellClass: 'font-technical tabular-nums' },
   }),
   projectStatsColumnHelper.accessor('cache_write_tokens', {
-    header: () => m.stats_cache_write_tokens(),
+    header: () => m.stats_cache_write(),
     cell: (context) => formatCompactCount(context.getValue()),
     meta: { label: () => m.stats_cache_write_tokens(), align: 'end', cellClass: 'font-technical tabular-nums' },
   }),
@@ -850,8 +868,12 @@ const projectStatsColumns = projectStatsColumnHelper.columns([
   }),
   projectStatsColumnHelper.accessor('last_used_at', {
     header: () => m.stats_last_used(),
-    cell: (context) => formatLogTime(context.getValue()),
-    meta: { label: () => m.stats_last_used(), align: 'end', cellClass: 'font-technical text-xs text-muted-foreground' },
+    cell: (context) => renderSnippet(lastUsedCell, context.getValue()),
+    meta: {
+      label: () => m.stats_last_used(),
+      align: 'end',
+      cellClass: 'font-technical text-xs text-muted-foreground tabular-nums whitespace-nowrap',
+    },
   }),
 ])
 const workerStatsColumnHelper = createDataTableColumnHelper<WorkerStats>()
@@ -1276,6 +1298,10 @@ const selectedPresetLabel = $derived(
   {/if}
 {/snippet}
 
+{#snippet lastUsedCell(value: number | string | null | undefined)}
+  <span title={value != null ? formatLogTime(value) : undefined}>{formatCompactLogTime(value)}</span>
+{/snippet}
+
 {#snippet workerIdentityCell(worker: WorkerStats)}
   {@const subtext = workerStatsSubtext(worker, worker.worker_id ? registeredWorkersById.get(worker.worker_id) : null)}
   <div class="min-w-0 max-w-44">
@@ -1303,7 +1329,7 @@ const selectedPresetLabel = $derived(
 
 {#snippet topRange(total: number, showAll: boolean, toggle: () => void)}
   {#if total > STATS_TOP_N}
-    <div class="flex items-center gap-3">
+    <div class="flex max-w-full min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
       {#if !showAll}
         <span class="font-technical text-xs text-muted-foreground tabular-nums">
           {m.stats_top_range({ count: STATS_TOP_N, total })}
@@ -1671,84 +1697,313 @@ const selectedPresetLabel = $derived(
       </section>
     </div>
 
-    <div class="report-band items-start @min-[96rem]/route-page:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]">
+    <!-- 明细表格区：80rem 起与上方图表同步切为两栏，左侧承接供给/媒体窄表，右侧承接密钥/项目消费切换表。 -->
+    <div
+      class={[
+        'report-band stats-tables items-start',
+        !projectScoped && '@min-[80rem]/route-page:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]',
+      ]}>
       {#if !projectScoped}
-        <section class="route-section" aria-labelledby="analytics-provider-title">
-          <div class="route-section-header">
-            {@render sectionTitle('analytics-provider-title', m.common_model_services(), m.cost_provider_help())}
-            {@render comparisonScope()}
-            {@render topRange(providerStats.length, showAllProviders, () => (showAllProviders = !showAllProviders))}
+        <div class="stats-supply-column">
+          <section class="route-section" aria-labelledby="analytics-provider-title">
+            <div class="route-section-header min-h-7 items-center gap-x-3 gap-y-2">
+              <div class="flex min-w-0 flex-1 flex-wrap items-center gap-x-2.5 gap-y-1">
+                {@render sectionTitle('analytics-provider-title', m.common_model_services(), m.cost_provider_help())}
+                {@render comparisonScope()}
+              </div>
+              {@render topRange(providerStats.length, showAllProviders, () => (showAllProviders = !showAllProviders))}
+            </div>
+            {#if providersQuery.error && providersQuery.data === undefined}
+              {@render queryFailure(providersQuery.error, providersQuery.refetch, providersQuery.isFetching)}
+            {:else if providersQuery.isPending}<Skeleton class="h-40" />
+            {:else if providerStats.length === 0}
+              {@render stateLine(m.stats_no_model_service_traffic())}
+            {:else}
+              <div class="route-desktop-table">
+                <DataTable
+                  data={visibleProviders}
+                  columns={providerStatsColumns}
+                  labels={tableLabels}
+                  getRowId={getProviderStatsRowId}
+                  ariaLabel={m.common_model_services()}
+                  cellClass={providerCellClass}
+                  manualSorting
+                  bind:sorting={providerSorting}
+                  selectionMode="multiple"
+                  showSelectionControl={false}
+                  metaKeySelection={false}
+                  rowSelectable={providerSelectable}
+                  rowClass={selectedRowClass}
+                  bind:rowSelection={providerSelection}
+                  onSelectionChange={(rows: ProviderStats[]) => {
+                    if (rows.length > 0) {
+                      apiKeySelection = {}
+                      workerSelection = {}
+                      projectSelection = {}
+                    }
+                  }} />
+              </div>
+              <div class="route-mobile-list">
+                {#each visibleProviders as provider (provider.provider_id ?? provider.provider)}{@const providerId =
+                    provider.provider_id ?? ''}{@const selectable = providerSelectable(provider)}{@const selected =
+                    selectable && Boolean(providerSelection[providerId])}
+                  <div
+                    class={['route-mobile-row', selectable && MOBILE_SELECTABLE, selected && 'bg-accent']}
+                    role="button"
+                    tabindex={selectable ? 0 : -1}
+                    aria-pressed={selected}
+                    aria-disabled={!selectable}
+                    onclick={() => selectable && applySelectionToggle('providers', providerId, !selected)}
+                    onkeydown={(event) =>
+                      selectable &&
+                      activateOnKey(event, () => applySelectionToggle('providers', providerId, !selected))}>
+                    <div class="min-w-0">
+                      <p class="font-medium wrap-anywhere">{providerLabel(provider)}</p>
+                      <p class="font-technical mt-1 text-xs text-muted-foreground">
+                        {formatTps(provider.avg_output_tps)} ·
+                        <span class={provider.upstream_error_count > 0 ? 'text-destructive' : undefined}>
+                          {provider.upstream_error_count}
+                          {m.stats_errors()}
+                        </span>
+                        · {formatProviderErrorRate(provider)}
+                      </p>
+                      <p class="font-technical mt-1 text-xs text-muted-foreground">
+                        {m.cost_provider()}: {formatMoney(provider.allocated_cost, provider.currency)}
+                      </p>
+                    </div>
+                    <p class="font-technical tabular-nums">{formatCompactCount(provider.upstream_request_count)}</p>
+                  </div>{/each}
+              </div>
+            {/if}
+          </section>
+
+          {#if showWorkersSection}
+            <section
+              class="route-section stats-sub-section"
+              aria-labelledby="analytics-worker-title"
+              data-stats-workers-section="">
+              <div class="route-section-header min-h-7 items-center gap-x-3 gap-y-2">
+                <div class="flex min-w-0 flex-1 flex-wrap items-center gap-x-2.5 gap-y-1">
+                  {@render sectionTitle('analytics-worker-title', m.stats_workers(), m.stats_workers_help())}
+                  {@render comparisonScope()}
+                </div>
+                {@render topRange(workerStats.length, showAllWorkers, () => (showAllWorkers = !showAllWorkers))}
+              </div>
+              {#if workersStatsQuery.error && workersStatsQuery.data === undefined}
+                {@render queryFailure(workersStatsQuery.error, workersStatsQuery.refetch, workersStatsQuery.isFetching)}
+              {:else if workersStatsQuery.isPending}<Skeleton class="h-40" />
+              {:else if workerStats.length === 0}
+                {@render stateLine(m.stats_no_worker_traffic())}
+              {:else}
+                <div class="route-desktop-table">
+                  <DataTable
+                    data={visibleWorkers}
+                    columns={workerStatsColumns}
+                    labels={tableLabels}
+                    getRowId={getWorkerStatsRowId}
+                    ariaLabel={m.stats_workers()}
+                    cellClass={workerCellClass}
+                    manualSorting
+                    bind:sorting={workerSorting}
+                    selectionMode="multiple"
+                    showSelectionControl={false}
+                    metaKeySelection={false}
+                    rowSelectable={workerSelectable}
+                    rowClass={selectedRowClass}
+                    bind:rowSelection={workerSelection}
+                    onSelectionChange={(rows: WorkerStats[]) => {
+                      if (rows.length > 0) {
+                        providerSelection = {}
+                        apiKeySelection = {}
+                        projectSelection = {}
+                      }
+                    }} />
+                </div>
+                <div class="route-mobile-list">
+                  {#each visibleWorkers as worker (worker.worker_id ?? worker.worker_name)}{@const workerId =
+                      worker.worker_id ?? ''}{@const selectable = workerSelectable(worker)}{@const selected =
+                      selectable && Boolean(workerSelection[workerId])}{@const subtext = workerStatsSubtext(
+                      worker,
+                      worker.worker_id ? registeredWorkersById.get(worker.worker_id) : null,
+                    )}{@const physicalSummary = formatPhysicalMetricsSummary(worker)}
+                    <div
+                      class={['route-mobile-row', selectable && MOBILE_SELECTABLE, selected && 'bg-accent']}
+                      role="button"
+                      tabindex={selectable ? 0 : -1}
+                      aria-pressed={selected}
+                      aria-disabled={!selectable}
+                      onclick={() => selectable && applySelectionToggle('workers', workerId, !selected)}
+                      onkeydown={(event) =>
+                        selectable && activateOnKey(event, () => applySelectionToggle('workers', workerId, !selected))}>
+                      <div class="min-w-0">
+                        <p class="font-medium wrap-anywhere">{workerLabel(worker)}</p>
+                        {#if subtext}
+                          <p class="font-technical text-xs text-muted-foreground wrap-anywhere">{subtext}</p>
+                        {/if}
+                        <p class="font-technical mt-1 text-xs text-muted-foreground tabular-nums">
+                          {formatDuration(worker.avg_duration_ms)} ·
+                          <span class={worker.upstream_error_count > 0 ? 'text-destructive' : undefined}>
+                            {worker.upstream_error_count}
+                            {m.stats_errors()}
+                          </span>
+                          · {formatWorkerErrorRate(worker)}
+                        </p>
+                        {#if physicalSummary}
+                          <p class="font-technical mt-1 text-xs text-muted-foreground tabular-nums">
+                            {physicalSummary}
+                          </p>
+                        {/if}
+                        <p class="font-technical mt-1 text-xs text-muted-foreground tabular-nums">
+                          {m.stats_worker_cost()}: {formatWorkerCost(worker)}
+                        </p>
+                      </div>
+                      <p class="font-technical tabular-nums">{formatCompactCount(worker.upstream_request_count)}</p>
+                    </div>{/each}
+                </div>
+              {/if}
+            </section>
+          {/if}
+
+          {#if !filtered && modelGroupBy === 'route' && physicalModelStats.length > 0}
+            <section
+              class="route-section stats-sub-section"
+              aria-labelledby="analytics-model-media-title"
+              data-stats-model-media-section="">
+              <div class="route-section-header min-h-7 items-center gap-x-3 gap-y-2">
+                {@render sectionTitle('analytics-model-media-title', m.stats_model_media_usage())}
+                {@render topRange(
+                  physicalModelStats.length,
+                  showAllPhysicalModels,
+                  () => (showAllPhysicalModels = !showAllPhysicalModels),
+                )}
+              </div>
+              <div class="route-desktop-table">
+                <DataTable
+                  data={visiblePhysicalModels}
+                  columns={modelMediaColumns}
+                  labels={tableLabels}
+                  getRowId={getModelMediaRowId}
+                  ariaLabel={m.stats_model_media_usage()}
+                  manualSorting
+                  bind:sorting={modelMediaSorting} />
+              </div>
+              <div class="route-mobile-list">
+                {#each visiblePhysicalModels as item (item.model_id ?? item.model)}{@const physicalSummary =
+                    formatPhysicalMetricsSummary(item)}
+                  <div class="route-mobile-row">
+                    <div class="min-w-0">
+                      <p class="font-technical font-medium wrap-anywhere">{modelLabel(item)}</p>
+                      {#if physicalSummary}
+                        <p class="font-technical mt-1 text-xs text-muted-foreground tabular-nums">{physicalSummary}</p>
+                      {/if}
+                      <p class="font-technical mt-1 text-xs text-muted-foreground tabular-nums">
+                        {formatDuration(item.avg_duration_ms)} · {m.stats_worker_cost()}:
+                        {hasMoneyRecords(item.cost) ? formatMoney(item.cost, item.currency) : '—'}
+                      </p>
+                    </div>
+                    <p class="font-technical tabular-nums">{formatCompactCount(item.request_count)}</p>
+                  </div>{/each}
+              </div>
+            </section>
+          {/if}
+        </div>
+      {/if}
+
+      <section
+        class={['route-section', projectScoped ? 'col-span-full' : 'stats-usage-section']}
+        aria-labelledby={usageSectionTitleId}>
+        <div class="route-section-header min-h-7 items-center gap-x-3 gap-y-2">
+          <div class="flex min-w-0 flex-1 flex-wrap items-center gap-x-2.5 gap-y-1">
+            <h2 tabindex="-1" id={usageSectionTitleId} class="route-section-title">
+              {activeUsageTab === 'projects' ? m.stats_project_usage() : m.stats_api_key_usage()}
+            </h2>
+            {@render comparisonScope(activeUsageTab === 'api-keys' && keyProjectId !== undefined)}
           </div>
-          {#if providersQuery.error && providersQuery.data === undefined}
-            {@render queryFailure(providersQuery.error, providersQuery.refetch, providersQuery.isFetching)}
-          {:else if providersQuery.isPending}<Skeleton class="h-40" />
-          {:else if providerStats.length === 0}
-            {@render stateLine(m.stats_no_model_service_traffic())}
+          <div class="flex max-w-full min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5">
+            {#if activeUsageTab === 'projects'}
+              {@render topRange(projectStats.length, showAllProjects, () => (showAllProjects = !showAllProjects))}
+            {:else}
+              {@render topRange(apiKeyStats.length, showAllApiKeys, () => (showAllApiKeys = !showAllApiKeys))}
+            {/if}
+            {#if !projectScoped}
+              <SegmentedControl
+                options={usageTabOptions}
+                value={usageTab}
+                onValueChange={(value: StatsUsageTab) => {
+                  usageTab = value
+                }}
+                ariaLabel={m.stats_usage_group_by_label()}
+                class="min-h-7 max-w-full shrink-0 **:data-[slot=segmented-control-item]:min-h-5.5 **:data-[slot=segmented-control-item]:px-2 **:data-[slot=segmented-control-item]:text-xs" />
+            {/if}
+          </div>
+        </div>
+
+        {#if activeUsageTab === 'projects'}
+          {#if projectsStatsQuery.error && projectsStatsQuery.data === undefined}
+            {@render queryFailure(projectsStatsQuery.error, projectsStatsQuery.refetch, projectsStatsQuery.isFetching)}
+          {:else if projectsStatsQuery.isPending}<Skeleton class="h-40" />
+          {:else if projectStats.length === 0}
+            {@render stateLine(m.stats_no_project_traffic())}
           {:else}
             <div class="route-desktop-table">
               <DataTable
-                data={visibleProviders}
-                columns={providerStatsColumns}
+                data={visibleProjects}
+                columns={projectStatsColumns}
                 labels={tableLabels}
-                getRowId={getProviderStatsRowId}
-                ariaLabel={m.common_model_services()}
-                cellClass={providerCellClass}
+                getRowId={getProjectStatsRowId}
+                ariaLabel={m.stats_project_usage()}
                 manualSorting
-                bind:sorting={providerSorting}
+                bind:sorting={projectSorting}
                 selectionMode="multiple"
                 showSelectionControl={false}
                 metaKeySelection={false}
-                rowSelectable={providerSelectable}
+                rowSelectable={projectSelectable}
                 rowClass={selectedRowClass}
-                bind:rowSelection={providerSelection}
-                onSelectionChange={(rows: ProviderStats[]) => {
+                bind:rowSelection={projectSelection}
+                onSelectionChange={(rows: ProjectStats[]) => {
                   if (rows.length > 0) {
+                    providerSelection = {}
                     apiKeySelection = {}
                     workerSelection = {}
-                    projectSelection = {}
                   }
                 }} />
             </div>
             <div class="route-mobile-list">
-              {#each visibleProviders as provider (provider.provider_id ?? provider.provider)}{@const providerId =
-                  provider.provider_id ?? ''}{@const selectable = providerSelectable(provider)}{@const selected =
-                  selectable && Boolean(providerSelection[providerId])}
+              {#each visibleProjects as project (project.project_id)}{@const selectable =
+                  projectSelectable(project)}{@const selected =
+                  selectable && Boolean(projectSelection[project.project_id])}
                 <div
                   class={['route-mobile-row', selectable && MOBILE_SELECTABLE, selected && 'bg-accent']}
                   role="button"
                   tabindex={selectable ? 0 : -1}
                   aria-pressed={selected}
                   aria-disabled={!selectable}
-                  onclick={() => selectable && applySelectionToggle('providers', providerId, !selected)}
+                  onclick={() => selectable && applySelectionToggle('projects', project.project_id, !selected)}
                   onkeydown={(event) =>
-                    selectable && activateOnKey(event, () => applySelectionToggle('providers', providerId, !selected))}>
+                    selectable &&
+                    activateOnKey(event, () => applySelectionToggle('projects', project.project_id, !selected))}>
                   <div class="min-w-0">
-                    <p class="font-medium wrap-anywhere">{providerLabel(provider)}</p>
+                    <p class="font-medium wrap-anywhere">{projectLabel(project)}</p>
                     <p class="font-technical mt-1 text-xs text-muted-foreground">
-                      {formatTps(provider.avg_output_tps)} ·
-                      <span class={provider.upstream_error_count > 0 ? 'text-destructive' : undefined}>
-                        {provider.upstream_error_count}
-                        {m.stats_errors()}
-                      </span>
-                      · {formatProviderErrorRate(provider)}
+                      {m.observation_usage_input()}
+                      {formatCompactCount(project.total_input_tokens)} · {m.observation_usage_output()}
+                      {formatCompactCount(project.total_output_tokens)} ·
+                      {m.observation_usage_cache_read()}
+                      {formatCompactCount(project.cache_read_tokens)} · {m.observation_usage_cache_write()}
+                      {formatCompactCount(project.cache_write_tokens)}
                     </p>
                     <p class="font-technical mt-1 text-xs text-muted-foreground">
-                      {m.cost_provider()}: {formatMoney(provider.allocated_cost, provider.currency)}
+                      <span title={project.last_used_at != null ? formatLogTime(project.last_used_at) : undefined}>
+                        {formatCompactLogTime(project.last_used_at)}
+                      </span>
+                      · {m.stats_billed_usage()}: {billedUsage(project)}
                     </p>
                   </div>
-                  <p class="font-technical tabular-nums">{formatCompactCount(provider.upstream_request_count)}</p>
+                  <p class="font-technical tabular-nums">{formatCompactCount(project.request_count)}</p>
                 </div>{/each}
             </div>
           {/if}
-        </section>
-      {/if}
-      <section class="route-section" class:col-span-full={projectScoped} aria-labelledby="analytics-key-title">
-        <div class="route-section-header">
-          <h2 tabindex="-1" id="analytics-key-title" class="route-section-title">{m.stats_api_key_usage()}</h2>
-          {@render comparisonScope(keyProjectId !== undefined)}
-          {@render topRange(apiKeyStats.length, showAllApiKeys, () => (showAllApiKeys = !showAllApiKeys))}
-        </div>
-        {#if apiKeysQuery.error && apiKeysQuery.data === undefined}
+        {:else if apiKeysQuery.error && apiKeysQuery.data === undefined}
           {@render queryFailure(apiKeysQuery.error, apiKeysQuery.refetch, apiKeysQuery.isFetching)}
         {:else if apiKeysQuery.isPending}<Skeleton class="h-40" />
         {:else if apiKeyStats.length === 0}
@@ -1808,7 +2063,10 @@ const selectedPresetLabel = $derived(
                     {formatCompactCount(apiKey.cache_write_tokens)}
                   </p>
                   <p class="font-technical mt-1 text-xs text-muted-foreground">
-                    {formatLogTime(apiKey.last_used_at)} · {m.stats_billed_usage()}: {billedUsage(apiKey)}
+                    <span title={apiKey.last_used_at != null ? formatLogTime(apiKey.last_used_at) : undefined}>
+                      {formatCompactLogTime(apiKey.last_used_at)}
+                    </span>
+                    · {m.stats_billed_usage()}: {billedUsage(apiKey)}
                   </p>
                 </div>
                 <p class="font-technical tabular-nums">{formatCompactCount(apiKey.request_count)}</p>
@@ -1817,196 +2075,6 @@ const selectedPresetLabel = $derived(
         {/if}
       </section>
     </div>
-
-    {#if !projectScoped}
-      <section class="route-section" aria-labelledby="analytics-project-title">
-        <div class="route-section-header">
-          <h2 tabindex="-1" id="analytics-project-title" class="route-section-title">{m.stats_project_usage()}</h2>
-          {@render comparisonScope()}
-          {@render topRange(projectStats.length, showAllProjects, () => (showAllProjects = !showAllProjects))}
-        </div>
-        {#if projectsStatsQuery.error && projectsStatsQuery.data === undefined}
-          {@render queryFailure(projectsStatsQuery.error, projectsStatsQuery.refetch, projectsStatsQuery.isFetching)}
-        {:else if projectsStatsQuery.isPending}<Skeleton class="h-40" />
-        {:else if projectStats.length === 0}
-          {@render stateLine(m.stats_no_project_traffic())}
-        {:else}
-          <div class="route-desktop-table">
-            <DataTable
-              data={visibleProjects}
-              columns={projectStatsColumns}
-              labels={tableLabels}
-              getRowId={getProjectStatsRowId}
-              ariaLabel={m.stats_project_usage()}
-              manualSorting
-              bind:sorting={projectSorting}
-              selectionMode="multiple"
-              showSelectionControl={false}
-              metaKeySelection={false}
-              rowSelectable={projectSelectable}
-              rowClass={selectedRowClass}
-              bind:rowSelection={projectSelection}
-              onSelectionChange={(rows: ProjectStats[]) => {
-                if (rows.length > 0) {
-                  providerSelection = {}
-                  apiKeySelection = {}
-                  workerSelection = {}
-                }
-              }} />
-          </div>
-          <div class="route-mobile-list">
-            {#each visibleProjects as project (project.project_id)}{@const selectable =
-                projectSelectable(project)}{@const selected =
-                selectable && Boolean(projectSelection[project.project_id])}
-              <div
-                class={['route-mobile-row', selectable && MOBILE_SELECTABLE, selected && 'bg-accent']}
-                role="button"
-                tabindex={selectable ? 0 : -1}
-                aria-pressed={selected}
-                aria-disabled={!selectable}
-                onclick={() => selectable && applySelectionToggle('projects', project.project_id, !selected)}
-                onkeydown={(event) =>
-                  selectable &&
-                  activateOnKey(event, () => applySelectionToggle('projects', project.project_id, !selected))}>
-                <div class="min-w-0">
-                  <p class="font-medium wrap-anywhere">{projectLabel(project)}</p>
-                  <p class="font-technical mt-1 text-xs text-muted-foreground">
-                    {m.observation_usage_input()}
-                    {formatCompactCount(project.total_input_tokens)} · {m.observation_usage_output()}
-                    {formatCompactCount(project.total_output_tokens)} ·
-                    {m.observation_usage_cache_read()}
-                    {formatCompactCount(project.cache_read_tokens)} · {m.observation_usage_cache_write()}
-                    {formatCompactCount(project.cache_write_tokens)}
-                  </p>
-                  <p class="font-technical mt-1 text-xs text-muted-foreground">
-                    {formatLogTime(project.last_used_at)} · {m.stats_billed_usage()}: {billedUsage(project)}
-                  </p>
-                </div>
-                <p class="font-technical tabular-nums">{formatCompactCount(project.request_count)}</p>
-              </div>{/each}
-          </div>
-        {/if}
-      </section>
-    {/if}
-    {#if showWorkersSection}
-      <section class="route-section" aria-labelledby="analytics-worker-title" data-stats-workers-section="">
-        <div class="route-section-header">
-          {@render sectionTitle('analytics-worker-title', m.stats_workers(), m.stats_workers_help())}
-          {@render comparisonScope()}
-          {@render topRange(workerStats.length, showAllWorkers, () => (showAllWorkers = !showAllWorkers))}
-        </div>
-        {#if workersStatsQuery.error && workersStatsQuery.data === undefined}
-          {@render queryFailure(workersStatsQuery.error, workersStatsQuery.refetch, workersStatsQuery.isFetching)}
-        {:else if workersStatsQuery.isPending}<Skeleton class="h-40" />
-        {:else if workerStats.length === 0}
-          {@render stateLine(m.stats_no_worker_traffic())}
-        {:else}
-          <div class="route-desktop-table">
-            <DataTable
-              data={visibleWorkers}
-              columns={workerStatsColumns}
-              labels={tableLabels}
-              getRowId={getWorkerStatsRowId}
-              ariaLabel={m.stats_workers()}
-              cellClass={workerCellClass}
-              manualSorting
-              bind:sorting={workerSorting}
-              selectionMode="multiple"
-              showSelectionControl={false}
-              metaKeySelection={false}
-              rowSelectable={workerSelectable}
-              rowClass={selectedRowClass}
-              bind:rowSelection={workerSelection}
-              onSelectionChange={(rows: WorkerStats[]) => {
-                if (rows.length > 0) {
-                  providerSelection = {}
-                  apiKeySelection = {}
-                  projectSelection = {}
-                }
-              }} />
-          </div>
-          <div class="route-mobile-list">
-            {#each visibleWorkers as worker (worker.worker_id ?? worker.worker_name)}{@const workerId =
-                worker.worker_id ?? ''}{@const selectable = workerSelectable(worker)}{@const selected =
-                selectable && Boolean(workerSelection[workerId])}{@const subtext = workerStatsSubtext(
-                worker,
-                worker.worker_id ? registeredWorkersById.get(worker.worker_id) : null,
-              )}{@const physicalSummary = formatPhysicalMetricsSummary(worker)}
-              <div
-                class={['route-mobile-row', selectable && MOBILE_SELECTABLE, selected && 'bg-accent']}
-                role="button"
-                tabindex={selectable ? 0 : -1}
-                aria-pressed={selected}
-                aria-disabled={!selectable}
-                onclick={() => selectable && applySelectionToggle('workers', workerId, !selected)}
-                onkeydown={(event) =>
-                  selectable && activateOnKey(event, () => applySelectionToggle('workers', workerId, !selected))}>
-                <div class="min-w-0">
-                  <p class="font-medium wrap-anywhere">{workerLabel(worker)}</p>
-                  {#if subtext}
-                    <p class="font-technical text-xs text-muted-foreground wrap-anywhere">{subtext}</p>
-                  {/if}
-                  <p class="font-technical mt-1 text-xs text-muted-foreground tabular-nums">
-                    {formatDuration(worker.avg_duration_ms)} ·
-                    <span class={worker.upstream_error_count > 0 ? 'text-destructive' : undefined}>
-                      {worker.upstream_error_count}
-                      {m.stats_errors()}
-                    </span>
-                    · {formatWorkerErrorRate(worker)}
-                  </p>
-                  {#if physicalSummary}
-                    <p class="font-technical mt-1 text-xs text-muted-foreground tabular-nums">{physicalSummary}</p>
-                  {/if}
-                  <p class="font-technical mt-1 text-xs text-muted-foreground tabular-nums">
-                    {m.stats_worker_cost()}: {formatWorkerCost(worker)}
-                  </p>
-                </div>
-                <p class="font-technical tabular-nums">{formatCompactCount(worker.upstream_request_count)}</p>
-              </div>{/each}
-          </div>
-        {/if}
-      </section>
-    {/if}
-
-    {#if !filtered && modelGroupBy === 'route' && physicalModelStats.length > 0}
-      <section class="route-section" aria-labelledby="analytics-model-media-title" data-stats-model-media-section="">
-        <div class="route-section-header">
-          {@render sectionTitle('analytics-model-media-title', m.stats_model_media_usage())}
-          {@render topRange(
-            physicalModelStats.length,
-            showAllPhysicalModels,
-            () => (showAllPhysicalModels = !showAllPhysicalModels),
-          )}
-        </div>
-        <div class="route-desktop-table">
-          <DataTable
-            data={visiblePhysicalModels}
-            columns={modelMediaColumns}
-            labels={tableLabels}
-            getRowId={getModelMediaRowId}
-            ariaLabel={m.stats_model_media_usage()}
-            manualSorting
-            bind:sorting={modelMediaSorting} />
-        </div>
-        <div class="route-mobile-list">
-          {#each visiblePhysicalModels as item (item.model_id ?? item.model)}{@const physicalSummary =
-              formatPhysicalMetricsSummary(item)}
-            <div class="route-mobile-row">
-              <div class="min-w-0">
-                <p class="font-technical font-medium wrap-anywhere">{modelLabel(item)}</p>
-                {#if physicalSummary}
-                  <p class="font-technical mt-1 text-xs text-muted-foreground tabular-nums">{physicalSummary}</p>
-                {/if}
-                <p class="font-technical mt-1 text-xs text-muted-foreground tabular-nums">
-                  {formatDuration(item.avg_duration_ms)} · {m.stats_worker_cost()}:
-                  {hasMoneyRecords(item.cost) ? formatMoney(item.cost, item.currency) : '—'}
-                </p>
-              </div>
-              <p class="font-technical tabular-nums">{formatCompactCount(item.request_count)}</p>
-            </div>{/each}
-        </div>
-      </section>
-    {/if}
   </div>
 </RoutePage>
 
@@ -2137,6 +2205,22 @@ h2 {
   font-size: 1rem;
   font-weight: 600;
 }
+.stats-supply-column {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 1.5rem;
+}
+.stats-sub-section {
+  border-block-start: 1px solid var(--border);
+  padding-block-start: 1.375rem;
+}
+@container route-page (width < 80rem) {
+  .stats-usage-section {
+    border-block-start: 1px solid var(--border);
+    padding-block-start: 1.375rem;
+  }
+}
 .usage-report :global([data-slot='data-table-viewport']) {
   border: 0;
 }
@@ -2148,6 +2232,12 @@ h2 {
 @container data-table (width <= 65rem) {
   .usage-report :global(:is(th, td)) {
     padding-inline: 0.3125rem;
+  }
+  .usage-report :global(:is(th, td):first-child) {
+    padding-inline-start: 0.625rem;
+  }
+  .usage-report :global(:is(th, td):last-child) {
+    padding-inline-end: 0.625rem;
   }
 }
 @container data-table (width < 76rem) {

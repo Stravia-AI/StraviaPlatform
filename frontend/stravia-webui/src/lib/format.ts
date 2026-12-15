@@ -89,6 +89,22 @@ export function formatLogTime(value: DateInput, locale = getLocale()): string {
   return date ? `${dateFormatters[locale].format(date)} ${timeFormatters[locale].format(date)}` : '–'
 }
 
+/** 紧凑时间戳：同年省略年份与秒，跨年保留年份但不带秒，供多列窄表收紧列宽。 */
+export function formatCompactLogTime(
+  value: DateInput,
+  locale = getLocale(),
+  reference: DateInput = new Date(),
+): string {
+  const date = asDate(value)
+  if (!date) return '–'
+  const ref = asDate(reference)
+  const datePart =
+    ref && date.getFullYear() === ref.getFullYear()
+      ? monthDayFormatters[locale].format(date)
+      : dateFormatters[locale].format(date)
+  return `${datePart} ${minuteTimeFormatters[locale].format(date)}`
+}
+
 /** “9月12日” / “Sep 12” 式短日期，用于热力格标签与提示。 */
 export function formatMonthDay(value: DateInput, locale = getLocale()): string {
   const date = asDate(value)
