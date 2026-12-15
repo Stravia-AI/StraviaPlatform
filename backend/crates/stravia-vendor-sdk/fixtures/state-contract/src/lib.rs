@@ -293,4 +293,5 @@ fn invalid(error: impl std::fmt::Display) -> types::PluginError {
     }
 }
 
+stravia_vendor_sdk::__link_vendor_imports!();
 stravia_vendor_sdk::bindings::export!(Fixture with_types_in stravia_vendor_sdk::bindings);

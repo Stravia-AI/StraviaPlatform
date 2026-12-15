@@ -33,6 +33,24 @@ pub mod platform;
 pub mod state;
 pub mod tool_feedback;
 
+/// 供导出宏在最终 guest 中嵌入 state world 的生成元数据。
+#[cfg(target_arch = "wasm32")]
+#[doc(hidden)]
+pub const __STATE_IMPORT_COMPONENT_TYPE: [u8; state::IMPORT_COMPONENT_TYPE.len()] =
+    state::IMPORT_COMPONENT_TYPE;
+
+/// 供导出宏在最终 guest 中嵌入 codec world 的生成元数据。
+#[cfg(target_arch = "wasm32")]
+#[doc(hidden)]
+pub const __CODEC_IMPORT_COMPONENT_TYPE: [u8; codec::IMPORT_COMPONENT_TYPE.len()] =
+    codec::IMPORT_COMPONENT_TYPE;
+
+/// 供导出宏在最终 guest 中嵌入 platform world 的生成元数据。
+#[cfg(target_arch = "wasm32")]
+#[doc(hidden)]
+pub const __PLATFORM_IMPORT_COMPONENT_TYPE: [u8; platform::IMPORT_COMPONENT_TYPE.len()] =
+    platform::IMPORT_COMPONENT_TYPE;
+
 #[cfg(test)]
 #[allow(dead_code)]
 #[path = "../build-support/messages.rs"]

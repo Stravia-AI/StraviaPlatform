@@ -14,6 +14,11 @@ mod bindings {
     });
 }
 
+// 直接取生成 world 的元数据，保持 WIT 为唯一来源；由最终 guest 在编译期嵌入。
+#[cfg(target_arch = "wasm32")]
+pub(crate) const IMPORT_COMPONENT_TYPE: [u8; bindings::__WIT_BINDGEN_COMPONENT_TYPE.len()] =
+    bindings::__WIT_BINDGEN_COMPONENT_TYPE;
+
 use bindings::stravia::state::{store, volatile};
 
 /// Maximum cell payload size in bytes, shared by durable, conversation,
