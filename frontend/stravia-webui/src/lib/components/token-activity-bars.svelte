@@ -16,8 +16,8 @@ let { model, widthPx = 0 }: Props = $props()
 const DAY_MS = 86_400_000
 // 与右侧 LatencySpeedChart 的 left: 44、top: 20、bottom: 28 保持像素级对齐。
 const Y_AXIS_WIDTH_PX = 44
-const MIN_LABEL_GAP_PX = 56
-const MIN_TRAILING_LABEL_PX = 48
+const MIN_LABEL_GAP_PX = 64
+const MIN_TRAILING_LABEL_PX = 56
 
 const axis = $derived(
   computeMetricAxis(
@@ -69,7 +69,7 @@ const xLabels = $derived.by(() => {
     <div class="relative select-none" aria-hidden="true">
       {#each axis.ticks as tick (tick)}
         <span
-          class="font-technical absolute right-0 translate-y-1/2 pr-2 text-right text-[11px] leading-none whitespace-nowrap text-muted-foreground tabular-nums"
+          class="font-technical absolute right-0 translate-y-1/2 pr-2 text-right text-xs leading-none whitespace-nowrap text-muted-foreground tabular-nums"
           style="bottom:{tickRatio(tick)}%">
           {formatAxisTick(tick)}
         </span>
@@ -130,7 +130,7 @@ const xLabels = $derived.by(() => {
     <div class="relative min-w-0 overflow-hidden" aria-hidden="true">
       {#each xLabels as item (item.index)}
         <span
-          class="font-technical absolute top-2 text-[11px] leading-3 whitespace-nowrap text-muted-foreground tabular-nums"
+          class="font-technical absolute top-2 text-xs leading-3 whitespace-nowrap text-muted-foreground tabular-nums"
           style="left:{(item.index / colCount) * 100}%">
           {item.label}
         </span>
@@ -160,8 +160,8 @@ const xLabels = $derived.by(() => {
 .token-activity-bars :global(.token-activity-bar) {
   outline: 1.5px solid transparent;
   outline-offset: 0;
-  transition-property: background-color, border-color, outline-color;
-  transition-duration: 140ms;
+  transition-property: background-color, border-color, outline-color, height;
+  transition-duration: 140ms, 140ms, 140ms, 300ms;
   transition-timing-function: cubic-bezier(0.2, 0, 0, 1);
 }
 
@@ -170,7 +170,7 @@ const xLabels = $derived.by(() => {
 }
 
 .token-activity-bars :global(.token-activity-cell:hover .token-activity-bar--active) {
-  background-color: color-mix(in oklch, var(--chart-1) 82%, white);
+  background-color: color-mix(in oklch, var(--chart-1) 82%, var(--foreground));
   outline-color: color-mix(in oklch, var(--foreground) 68%, transparent);
 }
 

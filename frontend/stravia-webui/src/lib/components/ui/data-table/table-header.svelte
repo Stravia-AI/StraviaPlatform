@@ -107,7 +107,7 @@ let {
 <Table.Header
   bind:ref
   class={cn(
-    'bg-[var(--data-table-header-background)] shadow-[0_1px_0_var(--border)] [&_[data-slot=table-head]]:bg-[var(--data-table-header-background)] [&_[data-slot=table-head]]:text-xs [&_[data-slot=table-head]]:text-muted-foreground',
+    'bg-[var(--data-table-header-background)] shadow-[0_1px_0_var(--input)] [&_[data-slot=table-head]]:bg-[var(--data-table-header-background)] [&_[data-slot=table-head]]:text-xs [&_[data-slot=table-head]]:text-foreground/80',
     stickyHeader && 'sticky top-0 z-20',
   )}>
   {#each headerGroups as headerGroup, headerRowIndex (headerGroup.id)}
@@ -174,7 +174,7 @@ let {
             {@const filter = header.column.columnDef.meta?.filter}
             <div
               class={cn(
-                'flex min-w-0 items-center gap-1',
+                'flex min-w-0 items-center gap-1 wrap-normal',
                 header.column.columnDef.meta?.align === 'end' ? 'justify-end' : 'justify-between',
               )}>
               {#if header.column.getCanSort()}
@@ -182,8 +182,8 @@ let {
                   variant="ghost"
                   size="sm"
                   class={cn(
-                    'group/sort min-w-0 gap-1.5 px-2 text-inherit',
-                    header.column.getIsSorted() && 'text-foreground',
+                    'group/sort max-w-full min-w-0 gap-1 px-2 text-inherit hover:text-primary focus-visible:text-primary',
+                    header.column.getIsSorted() && 'text-primary',
                     header.column.columnDef.meta?.align === 'end' && 'ms-auto',
                   )}
                   aria-label={sortAriaLabel(header.column)}
@@ -196,7 +196,7 @@ let {
                   {:else}
                     <ArrowUpDownIcon
                       data-icon="inline-end"
-                      class="opacity-40 transition-opacity group-hover/sort:opacity-100 group-focus-visible/sort:opacity-100" />
+                      class="opacity-55 transition-opacity group-hover/sort:opacity-100 group-focus-visible/sort:opacity-100" />
                   {/if}
                   {#if sortMode === 'multiple' && header.column.getSortIndex() >= 0}
                     <span class="font-technical text-[0.65rem] text-muted-foreground">
@@ -233,10 +233,7 @@ let {
                 type="button"
                 aria-label={resolvedLabels.resizeColumn(styles.columnLabel(header.column))}
                 class={cn(
-                  'absolute inset-y-0 w-2 cursor-col-resize touch-none select-none outline-none after:absolute after:inset-y-1 after:start-1/2 after:w-px after:bg-transparent hover:after:bg-border/80 focus-visible:after:w-0.5 focus-visible:after:bg-ring',
-                  header.column.id === visibleLeafColumns[visibleLeafColumns.length - 1]?.id
-                    ? 'end-0 after:hidden'
-                    : '-end-1',
+                  'absolute inset-y-0 end-0 w-2 cursor-col-resize touch-none select-none focus-visible:-outline-offset-2 after:absolute after:inset-y-1 after:end-0 after:w-px after:bg-transparent hover:after:bg-ring focus-visible:after:bg-ring',
                   header.column.getIsResizing() && 'after:w-0.5 after:bg-ring',
                 )}
                 onmousedown={header.getResizeHandler()}

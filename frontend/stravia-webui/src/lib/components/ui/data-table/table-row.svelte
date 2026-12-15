@@ -103,9 +103,9 @@ let {
 {#snippet standardDataRow(item: RenderedRow<TData>, rowIndex: number)}
   <Table.Row
     class={cn(
-      'border-border/50',
+      'border-border/80',
       stripedRows && 'even:bg-muted/30',
-      contextMenuSelection === item.row.id && 'bg-muted',
+      contextMenuSelection === item.row.id && 'bg-accent',
       (selectionMode !== 'none' || clickable) && 'cursor-pointer',
       reorderableRows && !item.row.getIsGrouped() && 'group/data-row',
       rowClass?.(item.row),
@@ -277,8 +277,8 @@ let {
   {#if groupRow && item.row.getIsGrouped()}
     <Table.Row
       class={cn(
-        'border-border/50',
-        contextMenuSelection === item.row.id && 'bg-muted',
+        'border-border/80',
+        contextMenuSelection === item.row.id && 'bg-accent',
         (selectionMode !== 'none' || clickable) && 'cursor-pointer',
         rowClass?.(item.row),
       )}

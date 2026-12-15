@@ -117,6 +117,8 @@ let canvas = $state<{
   focusNode(id: string): Promise<void>
 }>()
 let filterOpen = $state(false)
+let filterTitle = $state<HTMLElement | null>(null)
+let filterTrigger = $state<HTMLElement | null>(null)
 let clearOpen = $state(false)
 let clearResult = $state<ClearHistoryResult>()
 
@@ -779,7 +781,7 @@ async function downloadBundle(): Promise<void> {
 
 {#snippet headerActions()}
   <div class="flex flex-wrap items-center gap-2">
-    <Button variant="outline" onclick={() => (filterOpen = true)}>
+    <Button bind:ref={filterTrigger} variant="outline" onclick={() => (filterOpen = true)}>
       <SlidersHorizontalIcon data-icon="inline-start" />{m.observation_filters()}{#if ws.activeFilterCount}<span>
           · {ws.activeFilterCount}
         </span>{/if}
@@ -1129,10 +1131,18 @@ async function downloadBundle(): Promise<void> {
     side="right"
     class="w-full! max-w-none! sm:max-w-sm!"
     closeLabel={m.observation_close_filters()}
-    aria-describedby={undefined}>
+    aria-describedby={undefined}
+    onOpenAutoFocus={(event: Event) => {
+      event.preventDefault()
+      filterTitle?.focus({ preventScroll: true })
+    }}
+    onCloseAutoFocus={(event: Event) => {
+      event.preventDefault()
+      filterTrigger?.focus({ preventScroll: true })
+    }}>
     <Sheet.Header>
       <div class="flex items-center gap-1.5">
-        <Sheet.Title>{m.observation_filters()}</Sheet.Title>
+        <Sheet.Title bind:ref={filterTitle} tabindex={-1}>{m.observation_filters()}</Sheet.Title>
         <Field.Help hint={m.observation_filters_description()} />
       </div>
     </Sheet.Header>
@@ -1319,7 +1329,9 @@ async function downloadBundle(): Promise<void> {
   flex-direction: column;
   min-height: 0;
   overflow: hidden;
+  border-radius: var(--radius-lg);
   background: var(--background);
+  container: observation / inline-size;
 }
 .workspace-toolbar {
   display: flex;
@@ -1418,10 +1430,32 @@ async function downloadBundle(): Promise<void> {
   min-height: 0;
   overflow-y: auto;
 }
-@container route-page (width < 48rem) {
+@container observation (width < 48rem) {
   .workspace-toolbar {
+    gap: 0.5rem;
     align-items: stretch;
     flex-direction: column;
+  }
+}
+@container observation (width < 34rem) {
+  .toolbar-tabs :global([data-slot='tabs']) {
+    width: 100%;
+    min-width: 0;
+  }
+  .toolbar-tabs :global([data-slot='tabs-list']) {
+    display: grid;
+    width: 100%;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-auto-rows: 1fr;
+    align-items: stretch;
+    gap: 0.25rem;
+  }
+  .toolbar-tabs :global([data-slot='tabs-trigger']) {
+    min-height: 2rem;
+    overflow-wrap: anywhere;
+  }
+  .toolbar-tabs :global([data-slot='tabs-trigger']:last-child:nth-child(3)) {
+    grid-column: 1 / -1;
   }
 }
 </style>

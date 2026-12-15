@@ -12,13 +12,13 @@ let open = $state(false)
 </script>
 
 <div class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-  <dl class="font-technical grid grid-cols-[minmax(0,auto)_auto] gap-x-2 gap-y-1 text-xs tabular-nums">
+  <dl class="grid grid-cols-[minmax(0,auto)_auto] gap-x-2 gap-y-0.5 text-sm tabular-nums">
     {#if mode === 'upstream'}
       <dt class="flex items-center gap-2 text-muted-foreground">
         <span class="w-4 shrink-0 border-t-2 border-chart-1" aria-hidden="true"></span>
         {m.stats_upstream_success_rate()}
       </dt>
-      <dd class="text-right whitespace-nowrap">
+      <dd class="font-technical text-right font-medium whitespace-nowrap">
         {summary.upstreamAttemptSuccess == null ? '—' : formatPercent(summary.upstreamAttemptSuccess)}
       </dd>
     {:else}
@@ -26,12 +26,16 @@ let open = $state(false)
         <span class="w-4 shrink-0 border-t-2 border-chart-1" aria-hidden="true"></span>
         {m.stats_final_success_rate()}
       </dt>
-      <dd class="text-right whitespace-nowrap">{summary.final == null ? '—' : formatPercent(summary.final)}</dd>
+      <dd class="font-technical text-right font-medium whitespace-nowrap">
+        {summary.final == null ? '—' : formatPercent(summary.final)}
+      </dd>
       <dt class="flex items-center gap-2 text-muted-foreground">
         <span class="w-4 shrink-0 border-t-2 border-dashed border-chart-2" aria-hidden="true"></span>
         {m.stats_first_pass_success_rate()}
       </dt>
-      <dd class="text-right whitespace-nowrap">{summary.firstPass == null ? '—' : formatPercent(summary.firstPass)}</dd>
+      <dd class="font-technical text-right font-medium whitespace-nowrap">
+        {summary.firstPass == null ? '—' : formatPercent(summary.firstPass)}
+      </dd>
     {/if}
   </dl>
   <Tooltip.Root bind:open delayDuration={0} disableCloseOnTriggerClick>

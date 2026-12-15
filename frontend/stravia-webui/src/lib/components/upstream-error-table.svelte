@@ -239,6 +239,7 @@ const columns = helper.columns([
   margin: 0;
   padding: 0;
   overflow-y: auto;
+  border-radius: var(--radius-lg);
 }
 .failure-row {
   display: flex;

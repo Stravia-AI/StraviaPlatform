@@ -585,7 +585,7 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
       retry={retryResources}
       retrying={modelsQuery.isFetching || keysQuery.isFetching || proxyQuery.isFetching} />
   {:else}
-    <Tabs.Root bind:value={() => tab, selectTab} class="min-h-0 flex-1">
+    <Tabs.Root bind:value={() => tab, selectTab} class="min-h-0 min-w-0 flex-1">
       <Tabs.List class="shrink-0" aria-label={m.connect_setup_format()}>
         <Tabs.Trigger value="cli">
           <TerminalSquareIcon data-icon="inline-start" />{m.connect_clients_label()}
@@ -598,7 +598,7 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
         <div
           class="grid grid-cols-1 gap-6 @min-[68rem]/route-page:min-h-0 @min-[68rem]/route-page:flex-1 @min-[68rem]/route-page:grid-cols-[minmax(20rem,24rem)_minmax(0,1fr)] @min-[68rem]/route-page:grid-rows-[minmax(0,1fr)]">
           <section
-            class="contents min-w-0 @min-[68rem]/route-page:block @min-[68rem]/route-page:min-h-0 @min-[68rem]/route-page:space-y-5 @min-[68rem]/route-page:overflow-y-auto"
+            class="contents min-w-0 flex-col gap-5 @min-[68rem]/route-page:flex @min-[68rem]/route-page:min-h-0 @min-[68rem]/route-page:[&>*]:shrink-0 @min-[68rem]/route-page:overflow-y-auto"
             aria-labelledby="cli-controls-title">
             <h2 id="cli-controls-title" class="sr-only">{m.connect_client_setup()}</h2>
             <SettingsSection id="connect-cli-base" title={m.connect_section_base()}>
@@ -850,9 +850,9 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
 
       <Tabs.Content value="code" class="mt-5 min-h-0 data-active:flex data-active:flex-col">
         <div
-          class="grid gap-6 @min-[68rem]/route-page:min-h-0 @min-[68rem]/route-page:flex-1 @min-[68rem]/route-page:grid-cols-[minmax(20rem,24rem)_minmax(0,1fr)] @min-[68rem]/route-page:grid-rows-[minmax(0,1fr)]">
+          class="grid min-w-0 grid-cols-1 gap-6 @min-[68rem]/route-page:min-h-0 @min-[68rem]/route-page:flex-1 @min-[68rem]/route-page:grid-cols-[minmax(20rem,24rem)_minmax(0,1fr)] @min-[68rem]/route-page:grid-rows-[minmax(0,1fr)]">
           <section
-            class="min-w-0 space-y-5 @min-[68rem]/route-page:min-h-0 @min-[68rem]/route-page:overflow-y-auto"
+            class="flex min-w-0 flex-col gap-5 @min-[68rem]/route-page:min-h-0 @min-[68rem]/route-page:[&>*]:shrink-0 @min-[68rem]/route-page:overflow-y-auto"
             aria-labelledby="code-controls-title">
             <h2 id="code-controls-title" class="sr-only">{m.connect_api_example_setup()}</h2>
             <SettingsSection id="connect-code-base" title={m.connect_section_base()}>
@@ -1247,9 +1247,9 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
       <Tabs.Content value="mcp" class="mt-5 min-h-0 data-active:flex data-active:flex-col">
         {#if tab === 'mcp'}
           <div
-            class="grid gap-6 @min-[68rem]/route-page:min-h-0 @min-[68rem]/route-page:flex-1 @min-[68rem]/route-page:grid-cols-[minmax(20rem,24rem)_minmax(0,1fr)] @min-[68rem]/route-page:grid-rows-[minmax(0,1fr)]">
+            class="grid min-w-0 grid-cols-1 gap-6 @min-[68rem]/route-page:min-h-0 @min-[68rem]/route-page:flex-1 @min-[68rem]/route-page:grid-cols-[minmax(20rem,24rem)_minmax(0,1fr)] @min-[68rem]/route-page:grid-rows-[minmax(0,1fr)]">
             <section
-              class="min-w-0 space-y-5 @min-[68rem]/route-page:min-h-0 @min-[68rem]/route-page:overflow-y-auto"
+              class="flex min-w-0 flex-col gap-5 @min-[68rem]/route-page:min-h-0 @min-[68rem]/route-page:[&>*]:shrink-0 @min-[68rem]/route-page:overflow-y-auto"
               aria-labelledby="mcp-controls-title">
               <h2 id="mcp-controls-title" class="sr-only">{m.connect_mcp_setup()}</h2>
               <SettingsSection id="connect-mcp-access" title={m.connect_section_mcp_access()}>
@@ -1299,8 +1299,9 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
               </SettingsSection>
 
               {#if !hasConnectMcpSlot && selectedMcpKey}
-                <div class="mt-4">
+                <div class="min-w-0">
                   <StatusIndicator
+                    class="max-w-full wrap-anywhere whitespace-normal!"
                     tone="healthy"
                     label={m.connect_mcp_project_scope({
                       project: selectedMcpKey.project_name || selectedMcpKey.project_id,

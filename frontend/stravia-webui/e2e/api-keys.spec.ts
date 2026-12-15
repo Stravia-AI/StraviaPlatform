@@ -333,16 +333,23 @@ test('API Key direct page and Sheet share field order and semantic widths', asyn
   // The RPM control is the 7rem input group including its unit suffix.
   const rpmGroup = await box('[data-slot="input-group"]:has(#api-key-rpm-limit)')
   expect(Math.abs(rpmGroup.width - 7 * rem)).toBeLessThanOrEqual(1)
-  // Free-text controls fill the centered 48rem form column; short controls keep their semantic widths.
+  // Center both groups as a unit. Free text fills only the primary column.
   const formBox = (await form.boundingBox())!
-  expect(formBox.width).toBeLessThanOrEqual(48 * rem + 1)
+  const basics = (await form.getByRole('region', { name: 'Basic information' }).boundingBox())!
+  const quotas = (await form.getByRole('region', { name: 'Quotas' }).boundingBox())!
+  expect(basics.width).toBeGreaterThan(quotas.width)
+  expect(quotas.x).toBeGreaterThan(basics.x + basics.width)
+  expect(Math.abs(quotas.y - basics.y)).toBeLessThanOrEqual(1)
+  expect(Math.abs(quotas.x + quotas.width - formBox.x - formBox.width)).toBeLessThanOrEqual(1)
+  expect(rpmGroup.x).toBeGreaterThanOrEqual(quotas.x)
+  expect(rpmGroup.x + rpmGroup.width).toBeLessThanOrEqual(quotas.x + quotas.width + 1)
   const route = (await page.locator('.route-page').boundingBox())!
   expect(Math.abs(formBox.x - route.x - (route.x + route.width - formBox.x - formBox.width))).toBeLessThanOrEqual(1)
   const nameBox = await box('#api-key-name')
   expect(Math.abs(nameBox.x - formBox.x)).toBeLessThanOrEqual(1)
-  expect(Math.abs(nameBox.width - formBox.width)).toBeLessThanOrEqual(1)
+  expect(Math.abs(nameBox.width - basics.width)).toBeLessThanOrEqual(1)
   expect((await box('#api-key-expires')).width).toBeLessThanOrEqual(18 * rem + 1)
-  expect((await box('#api-key-secret')).width).toBeLessThanOrEqual(formBox.width + 1)
+  expect((await box('#api-key-secret')).width).toBeLessThanOrEqual(basics.width + 1)
 
   const enabled = await box('#api-key-enabled')
   const injection = await box('#api-key-transparent-injection')

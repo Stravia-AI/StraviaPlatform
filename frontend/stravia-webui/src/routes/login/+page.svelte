@@ -54,10 +54,10 @@ async function submit(): Promise<void> {
 <svelte:head><title>{m.login_sign_stravia()} · Stravia</title></svelte:head>
 
 <RoutePage variant="standalone">
-  <div class="flex w-full max-w-md flex-col gap-8">
-    <header class="flex items-center justify-between gap-4">
+  <div class="flex w-full max-w-md flex-col gap-6">
+    <header class="flex items-center justify-between gap-4 border-b pb-5">
       <div class="flex min-w-0 items-center gap-2" aria-label="Stravia 观策行">
-        <BrandMark class="size-8" state={submitting ? 'running' : 'static'} />
+        <BrandMark class="size-7 shrink-0" state={submitting ? 'running' : 'static'} />
         <p class="text-lg"><BrandWordmark /></p>
         <p class="text-xs tracking-[0.08em] text-muted-foreground">观策行</p>
       </div>
@@ -65,7 +65,11 @@ async function submit(): Promise<void> {
     </header>
 
     <section aria-labelledby="login-title">
-      <h1 id="login-title" class="font-structural text-2xl font-semibold">{m.login_sign_stravia()}</h1>
+      <h1
+        id="login-title"
+        class="font-structural text-[1.375rem] leading-[1.2] font-semibold tracking-[-0.025em] sm:text-2xl sm:leading-[1.15]">
+        {m.login_sign_stravia()}
+      </h1>
       <form
         class="mt-6"
         onsubmit={(event) => {

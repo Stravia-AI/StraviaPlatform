@@ -234,14 +234,4 @@ function lastModel(item: ConsoleConversation) {
 .conversations-meta dt {
   color: var(--muted-foreground);
 }
-
-/* 工作台：桌面表格用满窗口剩余高度，长历史在共享表格视口内滚动，末行与操作可达；短历史保持自然高度。 */
-@container route-page (width > 52rem) {
-  .route-desktop-table {
-    display: flex;
-    min-height: 0;
-    flex: 1;
-    flex-direction: column;
-  }
-}
 </style>

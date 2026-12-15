@@ -703,6 +703,38 @@ test('On a phone the preview starts earlier than the old layout and keeps its mi
   await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)
 })
 
+for (const locale of ['en-US', 'zh-CN'] as const) {
+  test(`MCP scope fits above both snippets at 320px (${locale})`, async ({ page }) => {
+    await setup(page, [key('MCP Key')])
+    await page.addInitScript((language) => localStorage.setItem('stravia-locale', language), locale)
+    await page.setViewportSize({ width: 320, height: 640 })
+    await page.goto('/projects/default/connect?tab=mcp')
+    const main = page.getByRole('main')
+    const scope = main.getByRole('status').filter({ hasText: locale === 'zh-CN' ? /所属项目/ : /Project:/ })
+    await expect(scope).toBeVisible()
+    const output = main.getByRole('region', {
+      name: locale === 'zh-CN' ? 'MCP 客户端配置片段' : 'MCP client snippet',
+      exact: true,
+    })
+    const snippet = output.locator('pre.route-code-plane')
+    for (const name of ['mcpServers JSON', 'cURL']) {
+      const tab = output.getByRole('tab', { name, exact: true })
+      await tab.click()
+      await expect(tab).toHaveAttribute('aria-selected', 'true')
+      await expect(snippet).toBeVisible()
+      await expect(snippet).toHaveText(name === 'cURL' ? /^curl\s+.*\/mcp/ : /^\{\s*"mcpServers"\s*:/)
+      const preview = (await snippet.boundingBox())!
+      expect(preview.x).toBeGreaterThanOrEqual(0)
+      expect(preview.x + preview.width).toBeLessThanOrEqual(320)
+      expect(await main.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
+      const bounds = (await scope.boundingBox())!
+      expect(bounds.x).toBeGreaterThanOrEqual(0)
+      expect(bounds.x + bounds.width).toBeLessThanOrEqual(320)
+      expect(await scope.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true)
+    }
+  })
+}
+
 test('MCP tab links directly to MCP platform errors view', async ({ page }) => {
   await setup(page, [key('MCP Key')])
   await page.goto('/projects/default/connect?tab=mcp')

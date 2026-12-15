@@ -410,10 +410,10 @@ async function save(): Promise<void> {
         type="button"
         aria-expanded={advancedOpen}
         aria-controls={advancedPanelId}
-        class="group/advanced flex min-h-11 w-full items-center justify-between gap-3 px-4 py-2.5 text-left text-[0.8125rem] font-medium text-muted-foreground transition-colors duration-[140ms] ease-[cubic-bezier(0.2,0,0,1)] hover:bg-muted/35 hover:text-foreground dark:hover:bg-muted/20">
+        class="group/advanced flex min-h-11 w-full items-center justify-between gap-3 px-4 py-2.5 text-left text-[0.8125rem] font-medium text-muted-foreground motion-safe:transition-colors motion-safe:duration-[140ms] ease-[cubic-bezier(0.2,0,0,1)] hover:bg-muted/35 hover:text-foreground dark:hover:bg-muted/20">
         <span class="flex min-w-0 items-center gap-2">
           <ChevronRightIcon
-            class="size-4 shrink-0 transition-transform duration-[140ms] ease-[cubic-bezier(0.2,0,0,1)] group-data-[state=open]/advanced:rotate-90"
+            class="size-4 shrink-0 motion-safe:transition-transform motion-safe:duration-[140ms] ease-[cubic-bezier(0.2,0,0,1)] group-data-[state=open]/advanced:rotate-90"
             aria-hidden="true" />
           <span>{m.media_understanding_audio_advanced_title()}</span>
         </span>
@@ -423,7 +423,9 @@ async function save(): Promise<void> {
           </span>
         {/if}
       </Collapsible.Trigger>
-      <Collapsible.Content id={advancedPanelId} class="border-t border-border/40 bg-muted/15 dark:bg-muted/10">
+      <Collapsible.Content
+        id={advancedPanelId}
+        class="rounded-b-lg border-t border-border/40 bg-muted/15 dark:bg-muted/10">
         <SettingRow
           nested
           title={m.media_understanding_audio_default_language_label()}
@@ -516,7 +518,7 @@ async function save(): Promise<void> {
   {/if}
 
   {#if validation.hasChanges || saveError}
-    <div class="flex flex-col gap-3 border-t border-border/60 bg-muted/20 px-4 py-3 dark:bg-muted/15">
+    <div class="flex flex-col gap-3 rounded-b-lg border-t border-border/60 bg-muted/20 px-4 py-3 dark:bg-muted/15">
       {#if saveError}
         <Alert.Root variant="destructive" role="alert">
           <Alert.Description>{saveError}</Alert.Description>

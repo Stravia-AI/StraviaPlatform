@@ -27,10 +27,11 @@ let input = $state<HTMLInputElement | null>(null)
         aria-label={m.app_shell_jump()}
         aria-keyshortcuts="Control+k Meta+k"
         title={`${m.app_shell_jump()} (${shortcut})`}
-        class="size-8 px-0 lg:h-7 lg:w-[clamp(11rem,17vw,16rem)] lg:justify-start lg:rounded-md lg:border-sidebar-border/60 lg:bg-background/60 lg:px-2 lg:text-muted-foreground">
+        class="size-8 px-0 lg:w-[clamp(11.5rem,16vw,15rem)] lg:justify-start lg:border-sidebar-border lg:bg-background/70 lg:px-2.5 lg:text-muted-foreground">
         <SearchIcon />
-        <span class="hidden lg:inline">{m.app_shell_jump()}</span>
-        <kbd class="ms-auto hidden rounded-sm border border-sidebar-border/60 px-1 font-sans text-xs lg:inline">
+        <span class="hidden truncate lg:inline">{m.app_shell_jump()}</span>
+        <kbd
+          class="ms-auto hidden shrink-0 rounded border border-sidebar-border bg-background px-1.5 font-technical text-xs lg:inline">
           {shortcut}
         </kbd>
       </Button>
@@ -39,7 +40,7 @@ let input = $state<HTMLInputElement | null>(null)
   <Popover.Content
     align="end"
     aria-label={m.app_shell_jump()}
-    class="w-80 max-w-[calc(100vw-1rem)] p-0"
+    class="w-88 max-w-[calc(100vw-1rem)] p-0"
     onOpenAutoFocus={(event: Event) => {
       event.preventDefault()
       input?.focus()

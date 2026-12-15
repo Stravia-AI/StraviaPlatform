@@ -28,7 +28,6 @@ Stravia 是本地运行、可自托管的 Agent 基础设施（模型接入、�
 |---|---|
 | Issue 或规格 | `.scratch/` 本地票据与 `docs/agents/issue-tracker.md`；不用远程 Issue 系统 |
 | 领域行为或架构 | `GLOSSARY.md`、相关的 `docs/adr/`、`docs/agents/domain.md` |
-| 前端 UI 设计、实现、评审 | 根目录 `DESIGN.md` 全文 |
 | 修改已有设计 | `docs/design/` 下相关文档 |
 | 工具链或工作流 | `rust-toolchain.toml`、根 `package.json`、`uv.lock`、`Taskfile.yml`；版本号以它们为准，不复制到本文件 |
 | CI / Release Actions | 运行在 Forgejo `https://git.stravia.cn`（仓库 `Stravia/StraviaPlatform`，工作流见 `.github/workflows/`）；GitHub `Stravia-AI/StraviaPlatform` 仅作镜像与 Release / GHCR 发布，工作流在 `github.com` 上自动跳过 |

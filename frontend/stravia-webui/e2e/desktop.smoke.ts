@@ -343,9 +343,7 @@ describe('Stravia desktop smoke', () => {
       await openAdminTask('settings')
       await $('main a[href="/admin/settings?view=network"]').click()
       await expect($('#desktop-fixed-port')).toBeEnabled()
-      await $('button=跳转至分组').click()
-      await $('//*[@role="menuitem" and normalize-space()="客户端"]').click()
-      await expect($('#client h2')).toBeFocused()
+      await $('#client h2').scrollIntoView()
       await expect($('#client h2')).toBeDisplayedInViewport()
       await captureResource('settings')
     } finally {
@@ -1333,9 +1331,7 @@ describe('Stravia desktop smoke', () => {
     await expect($('#credentials')).not.toExist()
     await expect($('#desktop-fixed-port')).not.toExist()
     await openSettingsGroup('network')
-    await $('button=Jump to section').click()
-    await $('//*[@role="menuitem" and normalize-space()="Client"]').click()
-    await expect($('#client h2')).toBeFocused()
+    await $('#client h2').scrollIntoView()
     await expect($('#client h2')).toBeDisplayedInViewport()
     await expect($('#desktop-fixed-port')).toBeDisplayed()
 

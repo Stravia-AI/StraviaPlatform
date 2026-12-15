@@ -508,10 +508,7 @@ async function executeDelete(worker: WorkerSummaryView, fromConflictRetry = fals
 {/snippet}
 
 {#snippet pageActions()}
-  <Button
-    class="h-auto min-h-(--resource-control-height) whitespace-normal @max-[22rem]/route-page:min-w-full"
-    variant="outline"
-    onclick={() => (downloadSettingsOpen = true)}>
+  <Button variant="outline" onclick={() => (downloadSettingsOpen = true)}>
     <SlidersHorizontalIcon data-icon="inline-start" />{m.workers_download_settings_action()}
   </Button>
   {#if showDesktopEnableCta}

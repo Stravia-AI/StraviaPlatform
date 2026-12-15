@@ -116,6 +116,7 @@ import BatchAddSheet from './model-editor/batch-add-sheet.svelte'
 import GroupConfigSheet from './model-editor/group-config-sheet.svelte'
 import TargetDetailSheet from './model-editor/target-detail-sheet.svelte'
 import ModelSpecification from '#lib/components/model-specification.svelte'
+import EditorActions from '#lib/components/editor-actions.svelte'
 import PageHeader from '#lib/components/page-header.svelte'
 import RoutePage from '#lib/components/route-page.svelte'
 import SearchCombobox from '#lib/components/search-combobox.svelte'
@@ -2076,7 +2077,7 @@ async function retryConflictAction(): Promise<void> {
   </div>
 {/snippet}
 
-<RoutePage variant="settings">
+<RoutePage variant="settings" class="@min-[64rem]/shell-content:[--route-column-width:76rem]">
   <PageHeader title={initialModel ? initialModel.display_name?.trim() || initialModel.model_id : m.common_add_model()}>
     {#snippet meta()}
       {#if initialModel}
@@ -2108,229 +2109,240 @@ async function retryConflictAction(): Promise<void> {
   </PageHeader>
 
   <form
-    class="flex flex-1 flex-col gap-8"
+    class="flex min-w-0 flex-1 flex-col gap-5 @2xl/route-page:gap-7"
     onsubmit={(event) => {
       event.preventDefault()
       void saveModel()
     }}>
-    <section class="route-section @container/model-contract" aria-labelledby="route-contract-title">
-      <div class="route-section-header">
-        <div class="flex min-w-0 items-center gap-2">
-          <h2 id="route-contract-title" class="route-section-title">{m.model_editor_client_model()}</h2>
-          <Field.Help hint={m.model_editor_set_model_name_request_type_client_apps_use()} />
+    <div
+      class="grid min-w-0 grid-cols-1 items-start gap-5 @min-[64rem]/route-page:grid-cols-[minmax(0,5fr)_minmax(0,3fr)] @min-[64rem]/route-page:gap-8">
+      <section class="route-section @container/model-contract" aria-labelledby="route-contract-title">
+        <div class="route-section-header">
+          <div class="flex min-w-0 items-center gap-2">
+            <h2 id="route-contract-title" class="route-section-title">{m.model_editor_client_model()}</h2>
+            <Field.Help hint={m.model_editor_set_model_name_request_type_client_apps_use()} />
+          </div>
         </div>
-      </div>
-      <!-- 设置列够宽（≥42rem）时两两并排：Model ID｜显示名称、用途｜请求发送方式；开关行独占一行。 -->
-      <Field.Group class="@2xl/model-contract:grid @2xl/model-contract:grid-cols-2 @2xl/model-contract:gap-x-6">
-        <SettingRow title={m.common_enable_action()} layout="inline" class="py-0 @2xl/model-contract:col-span-2">
-          {#snippet children({ titleId })}
-            <div data-slot="model-enabled-control" class="flex shrink-0 items-center">
-              <Switch
-                id="route-enabled"
-                aria-labelledby={titleId}
-                aria-label={m.common_enable_action()}
-                bind:checked={() => form.enabled, (checked: boolean) => (form.enabled = checked)} />
-            </div>
-          {/snippet}
-        </SettingRow>
-        <Field.Field>
-          <Field.Label for="route-model-id">{m.model_editor_model_id()}</Field.Label>
-          <SearchCombobox
-            id="route-model-id"
-            value={form.modelId}
-            options={canonicalModels.map(idNameOption)}
-            freeText
-            placeholder={m.model_editor_model_id_placeholder()}
-            emptyText={m.common_no_matching_models()}
-            ariaLabel={m.model_editor_model_id()}
-            clearLabel={m.model_editor_clear_selected_model()}
-            onValueChange={(value: string, option?: SearchComboboxOption) => {
-              form.modelId = option ? modelIdFromCatalogId(option.value) : value
-              if (option) form.displayName = option.label
-            }}
-            onClear={() => (form.displayName = '')} />
-        </Field.Field>
-        <Field.Field>
-          <Field.Label for="route-display-name">{m.model_editor_model_name()}</Field.Label>
-          <Input
-            id="route-display-name"
-            bind:value={form.displayName}
-            placeholder={m.model_editor_model_name_placeholder()} />
-        </Field.Field>
-        <Field.Field size="setting">
-          <Field.Label for="route-purpose">{m.route_purpose_label()}</Field.Label>
-          <Select.Root
-            type="single"
-            bind:value={
-              () => form.purpose ?? undefined, (value: RoutePurpose | undefined) => (form.purpose = value ?? null)
-            }>
-            <Select.Trigger id="route-purpose" class="w-full" aria-label={m.route_purpose_label()}>
-              {#if form.purpose}
-                {@const Icon = purposeIcons[form.purpose]}
-                <span class="flex min-w-0 items-center gap-2">
-                  <Icon class="text-muted-foreground" aria-hidden="true" />
-                  {routePurposeLabels[form.purpose]()}
-                </span>
-              {:else}
-                {m.route_purpose_placeholder()}
-              {/if}
-            </Select.Trigger>
-            <Select.Content>
-              <Select.Group>
-                {#each routePurposes as value (value)}
-                  {@const Icon = purposeIcons[value]}
-                  {@const label = routePurposeLabels[value]()}
-                  <Select.Item {value} {label} class="pr-1.5 [&_.cn-select-item-indicator-icon]:hidden">
-                    <Icon class="text-muted-foreground" aria-hidden="true" />{label}
-                  </Select.Item>
-                {/each}
-              </Select.Group>
-            </Select.Content>
-          </Select.Root>
-        </Field.Field>
-        <Field.Field>
-          <Field.Label id="route-balance-label" hint={strategyHelp(form.balance)}>
-            {m.model_editor_how_requests_sent()}
-          </Field.Label>
-          <SegmentedControl
-            id="route-balance"
-            options={balanceOptions}
-            value={form.balance}
-            onValueChange={(value: RouteSelectionStrategy) => {
-              form.balance = value
-            }}
-            ariaLabelledby="route-balance-label"
-            disabled={saving} />
-        </Field.Field>
-      </Field.Group>
-      {#if initialModel && !initialModel.purpose}
-        <p class="mt-3 text-sm text-warning" role="status">{m.route_purpose_reconfigure()}</p>
-      {/if}
-      {#if bindingBlocker}
-        <p class="mt-3 text-sm text-warning" role="status">
-          {m.backend_error_route_web_search_bound()}
-          <a class="underline underline-offset-2" href={resolve('admin/web-search')}>{m.route_purpose_open_search()}</a>
-        </p>
-      {/if}
-      {#if saveError}<p class="mt-3 text-sm text-destructive" role="alert">{saveError}</p>{/if}
-    </section>
-
-    <section class="route-section" aria-labelledby="route-billing-title">
-      <div class="route-section-header">
-        <div class="flex min-w-0 items-center gap-2">
-          <h2 id="route-billing-title" class="route-section-title">{m.billing_section()}</h2>
-          <Field.Help hint={m.billing_help()} />
-        </div>
-      </div>
-      <Field.Group>
-        <Field.Field size="setting">
-          <Field.FieldLabel for="route-billing-mode">{m.billing_mode()}</Field.FieldLabel>
-          <Select.Root
-            type="single"
-            value={billing.mode}
-            disabled={saving}
-            onValueChange={(value: string) => {
-              if (!value) return
-              const nextMode = value as RouteBillingMode
-              billing.mode = nextMode
-              if (!supportsUnitPeakPricing(nextMode)) {
-                billing.peak = null
-              }
-              billingErrors = []
-            }}>
-            <Select.Trigger id="route-billing-mode" class="w-full" aria-label={m.billing_mode()}>
-              {billingModeLabel(billing.mode)}
-            </Select.Trigger>
-            <Select.Content>
-              <Select.Group>
-                {#each billingModes as mode (mode)}
-                  <Select.Item value={mode}>{billingModeLabel(mode)}</Select.Item>
-                {/each}
-              </Select.Group>
-            </Select.Content>
-          </Select.Root>
-        </Field.Field>
-      </Field.Group>
-      <p id="route-billing-mode-help" class="mt-3 text-sm text-muted-foreground">{m.billing_charged_to_key_help()}</p>
-      {#if isUnitBillingMode(billing.mode)}
-        {@const unitSuffix = billingUnitSuffix(billing.mode)}
-        {@const unitHelp = billingUnitHelp(billing.mode)}
-        <div class="mt-4 grid gap-4 @2xl/model-contract:grid-cols-2 @2xl/model-contract:gap-x-6">
-          <Field.Field
-            size="setting"
-            data-invalid={billingAmountIssue && (billingTouched || billing.amount.length > 0) ? true : undefined}>
-            <Field.FieldLabel for="route-billing-amount">{m.billing_amount()}</Field.FieldLabel>
-            <InputGroup.Root>
-              <InputGroup.Addon align="inline-start">
-                <InputGroup.Text class="font-technical">
-                  {currencyForKind(billing.currency, customCurrency).symbol}
-                </InputGroup.Text>
-              </InputGroup.Addon>
-              <InputGroup.Input
-                id="route-billing-amount"
-                bind:value={billing.amount}
-                oninput={() => (billingTouched = true)}
-                inputmode="decimal"
-                class="font-technical tabular-nums"
-                placeholder="0.00"
-                autocomplete="off"
-                disabled={saving} />
-              <InputGroup.Addon align="inline-end">
-                <InputGroup.Text class="font-technical text-xs">{unitSuffix}</InputGroup.Text>
-              </InputGroup.Addon>
-            </InputGroup.Root>
-            <Field.FieldDescription>{unitHelp}</Field.FieldDescription>
-            {#if billingAmountIssue && (billingTouched || billing.amount.length > 0)}
-              <Field.FieldError>{billingAmountIssue}</Field.FieldError>
-            {/if}
+        <!-- 设置列够宽（≥42rem）时两两并排：Model ID｜显示名称、用途｜请求发送方式；开关行独占一行。 -->
+        <Field.Group
+          class="gap-3 @2xl/model-contract:grid @2xl/model-contract:grid-cols-2 @2xl/model-contract:gap-y-4 @2xl/model-contract:gap-x-6">
+          <SettingRow
+            title={m.common_enable_action()}
+            layout="inline"
+            class="min-h-9 py-0 @2xl/model-contract:col-span-2">
+            {#snippet children({ titleId })}
+              <div data-slot="model-enabled-control" class="flex shrink-0 items-center">
+                <Switch
+                  id="route-enabled"
+                  aria-labelledby={titleId}
+                  aria-label={m.common_enable_action()}
+                  bind:checked={() => form.enabled, (checked: boolean) => (form.enabled = checked)} />
+              </div>
+            {/snippet}
+          </SettingRow>
+          <Field.Field>
+            <Field.Label for="route-model-id">{m.model_editor_model_id()}</Field.Label>
+            <SearchCombobox
+              id="route-model-id"
+              value={form.modelId}
+              options={canonicalModels.map(idNameOption)}
+              freeText
+              placeholder={m.model_editor_model_id_placeholder()}
+              emptyText={m.common_no_matching_models()}
+              ariaLabel={m.model_editor_model_id()}
+              clearLabel={m.model_editor_clear_selected_model()}
+              onValueChange={(value: string, option?: SearchComboboxOption) => {
+                form.modelId = option ? modelIdFromCatalogId(option.value) : value
+                if (option) form.displayName = option.label
+              }}
+              onClear={() => (form.displayName = '')} />
           </Field.Field>
-          {#if customCurrency}
-            <Field.Field size="setting">
-              <Field.FieldLabel for="route-billing-currency">{m.billing_currency()}</Field.FieldLabel>
-              <Select.Root
-                type="single"
-                value={billing.currency}
-                disabled={saving}
-                onValueChange={(value: string) => value && (billing.currency = value as CurrencyKind)}>
-                <Select.Trigger id="route-billing-currency" class="w-full" aria-label={m.billing_currency()}>
-                  {billing.currency === 'custom' ? customCurrency.symbol : m.pricing_currency_usd()}
-                </Select.Trigger>
-                <Select.Content>
-                  <Select.Group>
-                    <Select.Item value="usd">{m.pricing_currency_usd()}</Select.Item>
-                    <Select.Item value="custom">{customCurrency.symbol}</Select.Item>
-                  </Select.Group>
-                </Select.Content>
-              </Select.Root>
-            </Field.Field>
-          {/if}
+          <Field.Field>
+            <Field.Label for="route-display-name">{m.model_editor_model_name()}</Field.Label>
+            <Input
+              id="route-display-name"
+              bind:value={form.displayName}
+              placeholder={m.model_editor_model_name_placeholder()} />
+          </Field.Field>
+          <Field.Field size="setting">
+            <Field.Label for="route-purpose">{m.route_purpose_label()}</Field.Label>
+            <Select.Root
+              type="single"
+              bind:value={
+                () => form.purpose ?? undefined, (value: RoutePurpose | undefined) => (form.purpose = value ?? null)
+              }>
+              <Select.Trigger id="route-purpose" class="w-full" aria-label={m.route_purpose_label()}>
+                {#if form.purpose}
+                  {@const Icon = purposeIcons[form.purpose]}
+                  <span class="flex min-w-0 items-center gap-2">
+                    <Icon class="text-muted-foreground" aria-hidden="true" />
+                    {routePurposeLabels[form.purpose]()}
+                  </span>
+                {:else}
+                  {m.route_purpose_placeholder()}
+                {/if}
+              </Select.Trigger>
+              <Select.Content>
+                <Select.Group>
+                  {#each routePurposes as value (value)}
+                    {@const Icon = purposeIcons[value]}
+                    {@const label = routePurposeLabels[value]()}
+                    <Select.Item {value} {label} class="pr-1.5 [&_.cn-select-item-indicator-icon]:hidden">
+                      <Icon class="text-muted-foreground" aria-hidden="true" />{label}
+                    </Select.Item>
+                  {/each}
+                </Select.Group>
+              </Select.Content>
+            </Select.Root>
+          </Field.Field>
+          <Field.Field>
+            <Field.Label id="route-balance-label" hint={strategyHelp(form.balance)}>
+              {m.model_editor_how_requests_sent()}
+            </Field.Label>
+            <SegmentedControl
+              id="route-balance"
+              options={balanceOptions}
+              value={form.balance}
+              onValueChange={(value: RouteSelectionStrategy) => {
+                form.balance = value
+              }}
+              ariaLabelledby="route-balance-label"
+              disabled={saving} />
+          </Field.Field>
+        </Field.Group>
+        {#if initialModel && !initialModel.purpose}
+          <p class="mt-3 text-sm text-warning" role="status">{m.route_purpose_reconfigure()}</p>
+        {/if}
+        {#if bindingBlocker}
+          <p class="mt-3 text-sm text-warning" role="status">
+            {m.backend_error_route_web_search_bound()}
+            <a class="underline underline-offset-2" href={resolve('admin/web-search')}>
+              {m.route_purpose_open_search()}
+            </a>
+          </p>
+        {/if}
+        {#if saveError}<p class="mt-3 text-sm text-destructive" role="alert">{saveError}</p>{/if}
+      </section>
+
+      <section
+        class="route-section @container/billing @min-[64rem]/route-page:border-s @min-[64rem]/route-page:ps-6"
+        aria-labelledby="route-billing-title">
+        <div class="route-section-header">
+          <div class="flex min-w-0 items-center gap-2">
+            <h2 id="route-billing-title" class="route-section-title">{m.billing_section()}</h2>
+            <Field.Help hint={m.billing_help()} />
+          </div>
         </div>
-        {#if supportsUnitPeakPricing(billing.mode)}
-          <PeakPricingEditor
-            bind:value={billing.peak}
-            disabled={saving}
-            idPrefix="route-billing-unit"
-            onTouch={() => (billingTouched = true)}
-            class="mt-4 border-t border-dashed pt-4" />
-        {/if}
-        {#if billingErrors.length > 0}
-          <ul class="mt-3 list-disc pl-5 text-sm text-destructive" role="alert">
-            {#each billingErrors as issue (issue)}<li>{issue}</li>{/each}
-          </ul>
-        {/if}
-      {:else if billing.mode === 'per_token'}
-        <div class="mt-4">
-          <PriceEditor bind:value={billing.price} {customCurrency} idPrefix="route-billing-price" disabled={saving} />
+        <Field.Group>
+          <Field.Field size="setting">
+            <Field.FieldLabel for="route-billing-mode">{m.billing_mode()}</Field.FieldLabel>
+            <Select.Root
+              type="single"
+              value={billing.mode}
+              disabled={saving}
+              onValueChange={(value: string) => {
+                if (!value) return
+                const nextMode = value as RouteBillingMode
+                billing.mode = nextMode
+                if (!supportsUnitPeakPricing(nextMode)) {
+                  billing.peak = null
+                }
+                billingErrors = []
+              }}>
+              <Select.Trigger id="route-billing-mode" class="w-full" aria-label={m.billing_mode()}>
+                {billingModeLabel(billing.mode)}
+              </Select.Trigger>
+              <Select.Content>
+                <Select.Group>
+                  {#each billingModes as mode (mode)}
+                    <Select.Item value={mode}>{billingModeLabel(mode)}</Select.Item>
+                  {/each}
+                </Select.Group>
+              </Select.Content>
+            </Select.Root>
+          </Field.Field>
+        </Field.Group>
+        <p id="route-billing-mode-help" class="mt-3 text-sm text-muted-foreground">{m.billing_charged_to_key_help()}</p>
+        {#if isUnitBillingMode(billing.mode)}
+          {@const unitSuffix = billingUnitSuffix(billing.mode)}
+          {@const unitHelp = billingUnitHelp(billing.mode)}
+          <div class="mt-4 grid gap-4 @min-[24rem]/billing:grid-cols-2">
+            <Field.Field
+              size="setting"
+              data-invalid={billingAmountIssue && (billingTouched || billing.amount.length > 0) ? true : undefined}>
+              <Field.FieldLabel for="route-billing-amount">{m.billing_amount()}</Field.FieldLabel>
+              <InputGroup.Root>
+                <InputGroup.Addon align="inline-start">
+                  <InputGroup.Text class="font-technical">
+                    {currencyForKind(billing.currency, customCurrency).symbol}
+                  </InputGroup.Text>
+                </InputGroup.Addon>
+                <InputGroup.Input
+                  id="route-billing-amount"
+                  bind:value={billing.amount}
+                  oninput={() => (billingTouched = true)}
+                  inputmode="decimal"
+                  class="font-technical tabular-nums"
+                  placeholder="0.00"
+                  autocomplete="off"
+                  disabled={saving} />
+                <InputGroup.Addon align="inline-end">
+                  <InputGroup.Text class="font-technical text-xs">{unitSuffix}</InputGroup.Text>
+                </InputGroup.Addon>
+              </InputGroup.Root>
+              <Field.FieldDescription>{unitHelp}</Field.FieldDescription>
+              {#if billingAmountIssue && (billingTouched || billing.amount.length > 0)}
+                <Field.FieldError>{billingAmountIssue}</Field.FieldError>
+              {/if}
+            </Field.Field>
+            {#if customCurrency}
+              <Field.Field size="setting">
+                <Field.FieldLabel for="route-billing-currency">{m.billing_currency()}</Field.FieldLabel>
+                <Select.Root
+                  type="single"
+                  value={billing.currency}
+                  disabled={saving}
+                  onValueChange={(value: string) => value && (billing.currency = value as CurrencyKind)}>
+                  <Select.Trigger id="route-billing-currency" class="w-full" aria-label={m.billing_currency()}>
+                    {billing.currency === 'custom' ? customCurrency.symbol : m.pricing_currency_usd()}
+                  </Select.Trigger>
+                  <Select.Content>
+                    <Select.Group>
+                      <Select.Item value="usd">{m.pricing_currency_usd()}</Select.Item>
+                      <Select.Item value="custom">{customCurrency.symbol}</Select.Item>
+                    </Select.Group>
+                  </Select.Content>
+                </Select.Root>
+              </Field.Field>
+            {/if}
+          </div>
+          {#if supportsUnitPeakPricing(billing.mode)}
+            <PeakPricingEditor
+              bind:value={billing.peak}
+              disabled={saving}
+              idPrefix="route-billing-unit"
+              onTouch={() => (billingTouched = true)}
+              class="mt-4 border-t border-dashed pt-4" />
+          {/if}
           {#if billingErrors.length > 0}
             <ul class="mt-3 list-disc pl-5 text-sm text-destructive" role="alert">
               {#each billingErrors as issue (issue)}<li>{issue}</li>{/each}
             </ul>
           {/if}
-        </div>
-      {/if}
-    </section>
+        {:else if billing.mode === 'per_token'}
+          <div class="mt-4">
+            <PriceEditor bind:value={billing.price} {customCurrency} idPrefix="route-billing-price" disabled={saving} />
+            {#if billingErrors.length > 0}
+              <ul class="mt-3 list-disc pl-5 text-sm text-destructive" role="alert">
+                {#each billingErrors as issue (issue)}<li>{issue}</li>{/each}
+              </ul>
+            {/if}
+          </div>
+        {/if}
+      </section>
+    </div>
 
-    <section class="route-section" aria-labelledby="route-targets-title">
+    <section class="route-section border-t pt-5" aria-labelledby="route-targets-title">
       <div class={['route-section-header items-center', targetLanes.length > 0 && 'mb-1']}>
         <div class="flex min-w-0 items-center gap-2">
           <h2 id="route-targets-title" class="route-section-title">{m.model_editor_request_destinations()}</h2>
@@ -3177,11 +3189,11 @@ async function retryConflictAction(): Promise<void> {
     </section>
 
     {#if form.purpose === 'inference'}
-      <section class="route-section" aria-labelledby="route-thinking-title">
+      <section class="route-section border-t pt-5" aria-labelledby="route-thinking-title">
         <div class="route-section-header">
           <h2 id="route-thinking-title" class="route-section-title">{m.model_editor_thinking_section()}</h2>
         </div>
-        <Field.Group>
+        <Field.Group class="@2xl/route-page:grid @2xl/route-page:grid-cols-[minmax(0,1fr)_18rem]">
           <Field.Field>
             <div class="flex w-fit min-w-0 items-center gap-2">
               <Field.Title>{m.model_editor_thinking_levels()}</Field.Title>
@@ -3256,16 +3268,12 @@ async function retryConflictAction(): Promise<void> {
       </section>
     {/if}
 
-    <div
-      data-slot="model-editor-footer"
-      class="sticky bottom-0 z-20 mt-auto translate-y-2 border-t bg-background py-2 after:absolute after:inset-x-0 after:top-full after:h-2 after:bg-background after:content-['']">
-      <div class="flex flex-wrap items-center justify-end gap-2">
-        <Button href="/admin/models" variant="outline">{m.common_cancel()}</Button>
-        <Button type="submit" disabled={saving}>
-          {#if saving}<Spinner data-icon="inline-start" />{/if}{m.common_save_model()}
-        </Button>
-      </div>
-    </div>
+    <EditorActions data-slot="model-editor-footer">
+      <Button href="/admin/models" variant="outline">{m.common_cancel()}</Button>
+      <Button type="submit" disabled={saving}>
+        {#if saving}<Spinner data-icon="inline-start" />{/if}{m.common_save_model()}
+      </Button>
+    </EditorActions>
   </form>
 </RoutePage>
 

@@ -535,9 +535,13 @@ test('content container centers full workspaces, resource lists and forms within
   expect(await titleOf('/providers/missing-provider')).toBe(workspace.x)
   expect(await titleOf('/providers')).toBeGreaterThan(workspace.x)
 
-  // 表单页的页头随设置列在容器内居中：左缘 = 容器左缘 + (容器宽 - 设置列宽) / 2。
-  const rem = await page.evaluate(() => parseFloat(getComputedStyle(document.documentElement).fontSize))
+  // 双栏编辑器整体居中；标题和保存栏对齐表单左缘。
   const formTitleLeft = await titleOf('/models/new')
-  expect(Math.abs(formTitleLeft - (workspace.x + (1920 - 48 * rem) / 2))).toBeLessThanOrEqual(1)
+  const form = (await container.locator('form').first().boundingBox())!
+  const actions = (await container.locator('[data-slot="model-editor-footer"]').boundingBox())!
+  expect(form.x).toBeGreaterThan(workspace.x)
+  expect(Math.abs(formTitleLeft - form.x)).toBeLessThanOrEqual(1)
+  expect(Math.abs(actions.x - form.x)).toBeLessThanOrEqual(1)
+  expect(Math.abs(form.x - workspace.x - (workspace.width - form.width) / 2)).toBeLessThanOrEqual(1)
   await expect.poll(containerBox).toMatchObject({ x: workspace.x, width: 1920 })
 })

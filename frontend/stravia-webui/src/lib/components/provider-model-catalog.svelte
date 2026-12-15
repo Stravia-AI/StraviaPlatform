@@ -60,6 +60,7 @@ import type {
   ProviderModelSyncSummary,
 } from '#lib/types.js'
 import type { ProviderModelSubmission } from '#lib/components/price-form.js'
+import EditorActions from '#lib/components/editor-actions.svelte'
 import ProviderModelEditor from '#lib/components/provider-model-editor.svelte'
 import { Badge } from '#lib/components/ui/badge/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
@@ -864,33 +865,37 @@ function clearManualTemplate(): void {
 {#snippet modelAvailability(model: ProviderModelSummary, compact = false)}
   {@const reason = availabilityReason(model)}
   {@const until = modelAllowanceUntil(model.id)}
-  <ModelCellEditor {providerId} {model} field="availability" {compact}>
-    {#if until !== undefined && model.available}
-      <StatusIndicator compact tone="warning" label={m.model_allowance_all()} />
-    {:else}
-      <Badge variant={model.available ? 'secondary' : 'outline'}>
-        {model.available ? m.model_specification_available() : m.common_unavailable()}
-      </Badge>
+  <div class="flex flex-col items-start gap-1.5">
+    <ModelCellEditor {providerId} {model} field="availability" {compact}>
+      {#if until !== undefined && model.available}
+        <StatusIndicator compact tone="warning" label={m.model_allowance_all()} />
+      {:else}
+        <Badge variant={model.available ? 'secondary' : 'outline'}>
+          {model.available ? m.model_specification_available() : m.common_unavailable()}
+        </Badge>
+      {/if}
+    </ModelCellEditor>
+    {#if reason}<p class="text-xs text-muted-foreground">{reason}</p>{/if}
+    {#if until !== undefined}
+      <div class="flex flex-col items-start gap-1.5">
+        {#if !model.available}<StatusIndicator compact tone="warning" label={m.model_allowance_all()} />{/if}
+        <time
+          class="font-technical text-xs leading-snug text-muted-foreground tabular-nums"
+          datetime={new Date(until).toISOString()}>
+          {m.model_allowance_until({ time: formatLogTime(new Date(until).toISOString(), localeState.current) })}
+        </time>
+        <Button
+          variant="outline"
+          size="xs"
+          disabled={resumingModelId !== null}
+          aria-busy={resumingModelId === model.id}
+          onclick={() => void resumeModel(model.id)}>
+          {#if resumingModelId === model.id}<Spinner data-icon="inline-start" aria-hidden="true" />{/if}
+          {m.model_allowance_resume()}
+        </Button>
+      </div>
     {/if}
-  </ModelCellEditor>
-  {#if reason}<p class="mt-1 text-xs text-muted-foreground">{reason}</p>{/if}
-  {#if until !== undefined}
-    <div class="flex flex-col items-start gap-1">
-      {#if !model.available}<StatusIndicator compact tone="warning" label={m.model_allowance_all()} />{/if}
-      <time class="font-technical text-xs text-muted-foreground tabular-nums" datetime={new Date(until).toISOString()}>
-        {m.model_allowance_until({ time: formatLogTime(new Date(until).toISOString(), localeState.current) })}
-      </time>
-      <Button
-        variant="ghost"
-        size="sm"
-        disabled={resumingModelId !== null}
-        aria-busy={resumingModelId === model.id}
-        onclick={() => void resumeModel(model.id)}>
-        {#if resumingModelId === model.id}<Spinner data-icon="inline-start" aria-hidden="true" />{/if}
-        {m.model_allowance_resume()}
-      </Button>
-    </div>
-  {/if}
+  </div>
 {/snippet}
 
 {#snippet providerModelRpmCell(context: DataTableCellContext<ProviderModelSummary>)}
@@ -990,7 +995,9 @@ function clearManualTemplate(): void {
 {/if}
 
 {#if (modelEditing.modelId || requestedModelId) && !modelEditing.draft}
-  <section class="route-section content-column" aria-labelledby="provider-model-editor-title">
+  <section
+    class="route-section content-column flex flex-col [&>fieldset]:mb-6 @min-[52rem]/route-page:[--route-column-width:68rem]"
+    aria-labelledby="provider-model-editor-title">
     {#if modelEditing.loading || modelEditing.preparing || modelsQuery.isPending}
       <div class="grid min-h-72 place-items-center"><Spinner /></div>
     {:else if modelEditing.readError || !modelEditing.detail}
@@ -1086,8 +1093,7 @@ function clearManualTemplate(): void {
           {/key}
         {/snippet}
       </ProviderModelEditor>
-      <div
-        class="sticky bottom-0 z-20 mt-6 flex translate-y-2 flex-wrap items-center justify-end gap-x-4 gap-y-2 border-t bg-background py-2 after:absolute after:inset-x-0 after:top-full after:h-2 after:bg-background after:content-['']">
+      <EditorActions>
         {#if modelEditing.dirty}
           <StatusIndicator tone="warning" label={m.provider_model_editor_unsaved()} class="me-auto" />
         {/if}
@@ -1102,7 +1108,7 @@ function clearManualTemplate(): void {
             {#if modelEditing.busy || rpmSaving}<Spinner data-icon="inline-start" />{/if}{m.common_save_model()}
           </Button>
         </div>
-      </div>
+      </EditorActions>
     {/if}
   </section>
 {:else}

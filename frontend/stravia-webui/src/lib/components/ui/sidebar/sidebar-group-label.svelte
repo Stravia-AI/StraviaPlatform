@@ -13,7 +13,7 @@ let {
 
 const mergedProps = $derived({
   class: cn(
-    'h-8 rounded-md px-2 text-[0.875rem] font-medium text-sidebar-foreground/70 ring-sidebar-ring transition-[margin,opacity] duration-200 ease-linear group-data-[collapsible=icon]:-mt-8 group-data-[collapsible=icon]:opacity-0 focus-visible:ring-2 [&>svg]:size-4 flex shrink-0 items-center outline-hidden [&>svg]:shrink-0',
+    'h-7 gap-3 px-3 text-xs font-medium tracking-wide text-sidebar-foreground/70 after:h-px after:flex-1 after:bg-sidebar-border/65 ring-sidebar-ring transition-[margin,opacity] duration-200 ease-[cubic-bezier(0.2,0,0,1)] group-data-[collapsible=icon]:-mt-7 group-data-[collapsible=icon]:opacity-0 focus-visible:ring-2 [&>svg]:size-4 flex shrink-0 items-center outline-hidden [&>svg]:shrink-0',
     className,
   ),
   'data-slot': 'sidebar-group-label',

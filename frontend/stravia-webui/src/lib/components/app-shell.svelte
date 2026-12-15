@@ -447,7 +447,9 @@ function handleGlobalKeydown(event: KeyboardEvent): void {
 
 function focusNavigation(event: Event): void {
   event.preventDefault()
-  queueMicrotask(() => navigationPanel?.querySelector<HTMLElement>('nav button, nav a')?.focus())
+  // Global administration's return link remains the drawer entry point even though it is pinned below the menu.
+  const entry = inAdmin ? 'nav [data-sidebar="footer"] a' : 'nav button, nav a'
+  queueMicrotask(() => navigationPanel?.querySelector<HTMLElement>(entry)?.focus())
 }
 
 function restoreNavigationFocus(event: Event): void {
@@ -585,7 +587,7 @@ onMount(() => {
         </Sidebar.Group>
       {/if}
     </Sidebar.Content>
-    <Sidebar.Footer class={['shrink-0 overflow-hidden', chat && 'border-t border-sidebar-border']}>
+    <Sidebar.Footer class="shrink-0 overflow-hidden border-t border-sidebar-border">
       <Sidebar.Menu class="gap-1">
         {#if chat}
           {#key chat}
@@ -751,7 +753,7 @@ onMount(() => {
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <header
     class={[
-      'relative z-40 flex shrink-0 select-none items-stretch bg-(--shell-chrome-bg)',
+      'shell-titlebar relative z-40 flex shrink-0 select-none items-stretch bg-(--shell-chrome-bg)',
       hasNavigation ? 'h-14 md:h-(--shell-titlebar-height)' : 'h-(--shell-titlebar-height)',
     ]}
     onmousedown={(event) => windowChrome.startDrag(event)}
@@ -766,8 +768,8 @@ onMount(() => {
         showNativeTrafficLights && 'ps-20 md:ps-20',
       ]}>
       {#if !hasNavigation || (isDesktopNavigation && !sidebarCollapsed)}
-        <div class="flex min-w-0 items-center gap-2 pe-2" aria-label="Stravia 观策行">
-          <BrandMark class="size-6" state="launch" />
+        <div class="shell-brand flex min-w-0 items-center gap-2 ps-1 pe-2" aria-label="Stravia 观策行">
+          <BrandMark class="size-7" state="launch" />
           <BrandWordmark class="text-lg" />
         </div>
       {/if}
@@ -789,10 +791,10 @@ onMount(() => {
 
     <div class="flex min-w-0 flex-1 items-center md:px-(--page-inset)">
       {#if hasNavigation && breadcrumbItems.length > 0}
-        <Breadcrumb.Root class="min-w-0 flex-1" aria-label={m.app_shell_breadcrumb()}>
+        <Breadcrumb.Root class="@container/crumbs min-w-0 flex-1" aria-label={m.app_shell_breadcrumb()}>
           <Breadcrumb.List class="flex-nowrap gap-1.5 md:gap-2">
             {#if route && projectNav}
-              <Breadcrumb.Item class="min-w-0 max-w-[min(72%,24rem)] shrink-0">
+              <Breadcrumb.Item class="min-w-0 max-w-[min(55%,24rem)] shrink-0">
                 <ProjectSwitcher
                   id={route.id}
                   name={project?.name.trim() || route.id}
@@ -801,19 +803,58 @@ onMount(() => {
                   identity={username ? identity : undefined}
                   mobile={!isDesktopNavigation} />
               </Breadcrumb.Item>
-              <Breadcrumb.Separator>/</Breadcrumb.Separator>
+              <Breadcrumb.Separator class="shrink-0 opacity-65" />
             {/if}
-            {#each breadcrumbItems as item, index (`${item.href ?? 'current'}-${item.label}`)}
-              {#if index > 0}<Breadcrumb.Separator>/</Breadcrumb.Separator>{/if}
-              <Breadcrumb.Item class="min-w-0">
-                {#if item.href}
-                  <Breadcrumb.Link class="inline-flex min-w-0 items-center truncate" href={resolve(item.href)}>
+            {#if breadcrumbItems.length > 1}
+              <Breadcrumb.Item class="shrink-0 @[26rem]/crumbs:hidden">
+                <DropdownMenu.Root>
+                  <DropdownMenu.Trigger>
+                    {#snippet child({ props })}
+                      <Button
+                        {...props}
+                        variant="ghost"
+                        size="icon"
+                        class="size-11 md:size-8"
+                        aria-label={m.app_shell_breadcrumb()}>
+                        <Breadcrumb.Ellipsis />
+                      </Button>
+                    {/snippet}
+                  </DropdownMenu.Trigger>
+                  <DropdownMenu.Content align="start" class="max-w-[calc(100vw-1rem)]">
+                    <DropdownMenu.Group>
+                      {#each breadcrumbItems as item (item.href)}
+                        {@const href = item.href}
+                        {#if href}
+                          <DropdownMenu.Item class="min-h-11 wrap-anywhere md:min-h-8">
+                            {#snippet child({ props })}
+                              <a {...props} href={resolve(href)}>{item.label}</a>
+                            {/snippet}
+                          </DropdownMenu.Item>
+                        {/if}
+                      {/each}
+                    </DropdownMenu.Group>
+                  </DropdownMenu.Content>
+                </DropdownMenu.Root>
+              </Breadcrumb.Item>
+              <Breadcrumb.Separator class="shrink-0 opacity-65 @[26rem]/crumbs:hidden" />
+            {/if}
+            {#each breadcrumbItems as item (item.href)}
+              {#if item.href}
+                <Breadcrumb.Item class="hidden min-w-0 @[26rem]/crumbs:inline-flex">
+                  <Breadcrumb.Link class="min-w-0 truncate" href={resolve(item.href)} title={item.label}>
                     {item.label}
                   </Breadcrumb.Link>
-                {:else}
-                  <Breadcrumb.Page class="truncate">{item.label}</Breadcrumb.Page>
-                {/if}
-              </Breadcrumb.Item>
+                </Breadcrumb.Item>
+                <Breadcrumb.Separator class="hidden shrink-0 opacity-65 @[26rem]/crumbs:block" />
+              {:else}
+                <Breadcrumb.Item class="min-w-0">
+                  <Breadcrumb.Page
+                    class="line-clamp-2 font-medium wrap-anywhere md:block md:truncate"
+                    title={item.label}>
+                    {item.label}
+                  </Breadcrumb.Page>
+                </Breadcrumb.Item>
+              {/if}
             {/each}
           </Breadcrumb.List>
         </Breadcrumb.Root>
@@ -851,8 +892,8 @@ onMount(() => {
         onOpenAutoFocus={focusNavigation}
         onCloseAutoFocus={restoreNavigationFocus}>
         {#if !isDesktopNavigation}
-          <Sidebar.Header class="border-b p-4">
-            <div class="flex items-center gap-2">
+          <Sidebar.Header class="border-b border-sidebar-border p-4 pe-14">
+            <div class="shell-brand flex items-center gap-3">
               <BrandMark class="size-8" />
               <div>
                 <p><BrandWordmark class="text-lg" /></p>
@@ -866,7 +907,8 @@ onMount(() => {
 
       <div
         class="relative min-w-0 flex-1 overflow-hidden [container-type:inline-size] after:pointer-events-none after:absolute after:inset-0 after:z-30 after:shadow-[inset_0_1px_0_0_var(--shell-main-border)] md:me-(--shell-gutter) md:mb-(--shell-gutter) md:rounded-lg md:after:rounded-lg md:after:shadow-[inset_0_0_0_1px_var(--shell-main-border)]">
-        <main class="shell-main shell-scrollbar h-full min-w-0 overflow-y-auto bg-background py-(--page-inset)">
+        <main
+          class="shell-main shell-wallpaper shell-scrollbar h-full min-w-0 overflow-y-auto bg-background py-(--page-inset)">
           <div class="shell-content">
             {#if capabilitiesQuery.isError || shellTopSlots.length > 0}
               <div class="mb-4 flex min-w-0 flex-col gap-2" data-slot="shell-notices">
@@ -942,8 +984,8 @@ onMount(() => {
     </div>
   {:else if !signedOut}
     <div
-      class="relative flex min-h-0 flex-1 flex-col overflow-hidden after:pointer-events-none after:absolute after:inset-0 after:z-30 after:shadow-[inset_0_1px_0_0_var(--shell-main-border)]">
-      <div class="grid min-h-0 flex-1 overflow-y-auto bg-background">
+      class="relative flex min-h-0 flex-1 flex-col overflow-hidden [container-type:inline-size] after:pointer-events-none after:absolute after:inset-0 after:z-30 after:shadow-[inset_0_1px_0_0_var(--shell-main-border)]">
+      <div class="shell-standalone shell-wallpaper grid min-h-0 min-w-0 flex-1 overflow-y-auto bg-background">
         {#if bookmark === undefined}{@render children()}{/if}
       </div>
     </div>
@@ -956,8 +998,164 @@ onMount(() => {
   contain: size layout;
 }
 
+.shell-brand :global(.brand-mark) {
+  color: var(--sidebar-primary);
+}
+
+.shell-brand :global([data-unit='middle']) {
+  color: var(--sidebar-foreground);
+}
+
 .shell-navigation {
   container-type: inline-size;
+}
+
+.shell-navigation :global([data-sidebar='menu-button']) {
+  position: relative;
+  min-height: 2rem;
+  padding-inline: 0.75rem;
+  gap: 0.625rem;
+  transition:
+    background-color 140ms ease-out,
+    color 140ms ease-out;
+}
+
+.shell-navigation :global([data-sidebar='menu-button'] > svg) {
+  color: color-mix(in oklab, currentColor 78%, transparent);
+}
+
+.shell-navigation :global([data-sidebar='menu-button'][data-active='true']) {
+  background-color: var(--sidebar-primary);
+  color: var(--sidebar-primary-foreground);
+  font-weight: 600;
+}
+
+.shell-navigation :global([data-sidebar='menu-button'][data-active='true'] > svg) {
+  color: inherit;
+  stroke-width: 2.25;
+}
+
+/* Three beats stay inside the leading gutter, clear of badges and the compact rail's icon axis. */
+.shell-navigation :global([data-sidebar='menu-button'][data-active='true'])::before {
+  content: '';
+  position: absolute;
+  inset-inline-start: 0.25rem;
+  width: 2px;
+  height: 4px;
+  border-radius: 1px;
+  background: currentColor;
+  box-shadow:
+    0 -6px,
+    0 6px;
+  transform: skewY(-24deg);
+}
+
+.shell-navigation :global([data-sidebar='menu-item']:has([data-sidebar='menu-badge']) [data-sidebar='menu-button']) {
+  padding-inline-end: 3rem;
+}
+
+@media (width < 48rem) {
+  .shell-titlebar {
+    padding-inline: env(safe-area-inset-left) env(safe-area-inset-right);
+    margin-top: env(safe-area-inset-top);
+  }
+
+  .shell-navigation :global([data-sidebar='menu-button']) {
+    min-height: 2.75rem;
+  }
+
+  .shell-main {
+    padding-bottom: max(var(--page-inset), env(safe-area-inset-bottom));
+    padding-inline: env(safe-area-inset-left) env(safe-area-inset-right);
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .shell-content > :global(.route-page),
+  .shell-navigation :global([data-sidebar='menu-button'][data-active='true'])::before {
+    animation: arrive 160ms cubic-bezier(0.2, 0, 0, 1);
+  }
+}
+
+@keyframes arrive {
+  from {
+    opacity: 0.65;
+  }
+}
+
+/* The scroll pane owns the artwork; route surfaces and sticky controls retain their opaque tokens. */
+:global(html[data-background]:not([data-background='none'])) .shell-standalone > :global(main) {
+  background-color: transparent;
+}
+
+:global(html[data-background='winter']) .shell-wallpaper {
+  --scene: url('../../assets/backgrounds/winter-mobile-light.webp');
+  --scene-height: min(34cqi, 18svh, 10rem);
+  padding-top: var(--scene-height);
+  background-image:
+    linear-gradient(transparent calc(var(--scene-height) * 0.68), var(--background) var(--scene-height)), var(--scene);
+  /* Anchor the 1000×360 scene around eye level as the available height contracts. */
+  background-position:
+    top,
+    right 0 top calc(var(--scene-height) * 0.38 - 12cqi);
+  background-size:
+    100% 100%,
+    100% auto;
+  background-attachment: local;
+  background-repeat: no-repeat;
+}
+
+:global(html.dark[data-background='winter']) .shell-wallpaper {
+  --scene: url('../../assets/backgrounds/winter-mobile-dark.webp');
+}
+
+/* Leave room for a full table viewport after the portrait, even with the navigation expanded. */
+@media (min-width: 85rem) {
+  :global(html[data-background='winter']) .shell-wallpaper {
+    --scene: url('../../assets/backgrounds/winter-light.webp');
+    --veil: color-mix(in oklab, var(--background) 88%, transparent);
+    --veil-90: color-mix(in oklab, var(--veil) 90%, transparent);
+    --veil-68: color-mix(in oklab, var(--veil) 68%, transparent);
+    --veil-36: color-mix(in oklab, var(--veil) 36%, transparent);
+    --veil-12: color-mix(in oklab, var(--veil) 12%, transparent);
+    --edge-top: color-mix(in oklab, var(--background) 38%, transparent);
+    --edge-bottom-mid: color-mix(in oklab, var(--background) 45%, transparent);
+    padding-top: 0;
+    padding-right: 18.5cqi;
+    background-image:
+      linear-gradient(
+        to right,
+        var(--veil) 66%,
+        var(--veil-90) 73%,
+        var(--veil-68) 79%,
+        var(--veil-36) 84%,
+        var(--veil-12) 88.5%,
+        transparent 93%
+      ),
+      linear-gradient(to bottom, var(--edge-top) 0%, transparent 9cqi),
+      linear-gradient(transparent 42cqi, var(--edge-bottom-mid) 49cqi, var(--background) 55.5cqi), var(--scene);
+    background-position: top right;
+    background-size:
+      100% 100%,
+      100% 100%,
+      100% 100%,
+      100% auto;
+    background-attachment: scroll;
+  }
+
+  :global(html.dark[data-background='winter']) .shell-wallpaper {
+    --scene: url('../../assets/backgrounds/winter-dark.webp');
+    --veil: color-mix(in oklab, var(--background) 92%, transparent);
+    --edge-top: color-mix(in oklab, var(--background) 48%, transparent);
+  }
+
+  :global(html[data-background='winter']) .shell-main {
+    padding-top: var(--page-inset);
+  }
+
+  :global(html[data-background='winter']) .shell-main .shell-content {
+    width: min(100%, var(--content-max-width), 81.5cqi - 2 * var(--page-inset));
+  }
 }
 
 .shell-scrollbar,

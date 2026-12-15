@@ -414,7 +414,7 @@ function selectMatch(match: CredentialMatch): void {
       {/if}
     </ProjectFeatureSection>
   </Tabs.Content>
-  <Tabs.Content value="rules" class="min-w-0 space-y-3 pt-5">
+  <Tabs.Content value="rules" class="flex min-w-0 flex-col gap-3 pt-4">
     <div class="flex justify-end">
       <Button type="button" size="sm" onclick={() => openRuleSheet(null)}>
         <PlusIcon data-icon="inline-start" />
@@ -475,7 +475,7 @@ function selectMatch(match: CredentialMatch): void {
       </div>
     {/if}
   </Tabs.Content>
-  <Tabs.Content value="test" class="min-w-0 space-y-3 pt-5">
+  <Tabs.Content value="test" class="flex min-w-0 flex-col gap-3 pt-4">
     <Textarea
       aria-label={m.credential_protection_tester_input()}
       bind:ref={testTextareaEl}

@@ -185,7 +185,7 @@ async function downloadPerformance(): Promise<void> {
     <SettingRow
       title={m.settings_diagnostics_flight_recorder()}
       hint={m.settings_diagnostics_flight_recorder_description({ days: debugQuery.data.retention_days })}
-      value={m.settings_diagnostics_storage_summary({
+      description={m.settings_diagnostics_storage_summary({
         rolling: formatBytes(debugQuery.data.rolling_bytes),
         pinned: formatBytes(debugQuery.data.pinned_bytes),
         errors: debugQuery.data.pinned_error_count,

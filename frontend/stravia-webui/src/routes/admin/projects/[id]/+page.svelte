@@ -26,6 +26,7 @@ import { Spinner } from '#lib/components/ui/spinner/index.js'
 import { Switch } from '#lib/components/ui/switch/index.js'
 import { untrack } from 'svelte'
 import { getProjectWorkspace } from '#lib/project-workspace.js'
+import EditorActions from '#lib/components/editor-actions.svelte'
 import PageHeader from '#lib/components/page-header.svelte'
 import RoutePage from '#lib/components/route-page.svelte'
 import RequestFailure from '#lib/components/request-failure.svelte'
@@ -195,27 +196,131 @@ async function resetSpent(): Promise<void> {
 
 <DraftDiscardDialog {guard} />
 <svelte:head><title>{m.projects_edit()} · {project.name} · Stravia</title></svelte:head>
-<RoutePage variant="settings">
+<RoutePage variant="settings" class="@min-[64rem]/shell-content:[--route-column-width:76rem]">
   <PageHeader title={m.projects_edit()} />
-  <form class="space-y-6" onsubmit={saveProject}>
-    <fieldset disabled={guard.busy} class="min-w-0 space-y-7">
-      <section class="route-section" aria-labelledby="project-basics">
-        <h2 class="route-section-title" id="project-basics">{m.projects_basics()}</h2>
-        <Field.Group class="gap-4">
-          <div class="grid min-w-0 items-start gap-4 @min-[40rem]/field-group:grid-cols-[1.4fr_1fr]">
-            <ProjectIconPicker bind:value={formIcon} bind:reading={readingIcon} disabled={guard.busy} />
+  <form class="flex flex-1 flex-col gap-6" onsubmit={saveProject}>
+    <fieldset
+      disabled={guard.busy}
+      class="grid min-w-0 grid-cols-1 items-start gap-6 @min-[64rem]/route-page:grid-cols-[minmax(0,1fr)_minmax(0,44%)] @min-[64rem]/route-page:gap-x-8">
+      <div class="flex min-w-0 flex-col gap-6">
+        <section class="route-section" aria-labelledby="project-basics">
+          <h2 class="route-section-title" id="project-basics">{m.projects_basics()}</h2>
+          <Field.Group class="gap-4">
+            <div
+              class="grid min-w-0 items-start gap-4 @min-[38rem]/field-group:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)]">
+              <ProjectIconPicker bind:value={formIcon} bind:reading={readingIcon} disabled={guard.busy} />
+              <Field.Field>
+                <Field.Label for="project-name">{m.projects_name()}</Field.Label>
+                <Input id="project-name" bind:value={formName} required />
+              </Field.Field>
+            </div>
             <Field.Field>
-              <Field.Label for="project-name">{m.projects_name()}</Field.Label>
-              <Input id="project-name" bind:value={formName} required />
+              <Field.Label for="project-description">{m.projects_description_label()}</Field.Label>
+              <Textarea id="project-description" bind:value={formDescription} rows={2} class="min-h-16" />
             </Field.Field>
-          </div>
-          <Field.Field>
-            <Field.Label for="project-description">{m.projects_description_label()}</Field.Label>
-            <Textarea id="project-description" bind:value={formDescription} rows={2} class="min-h-16" />
-          </Field.Field>
-        </Field.Group>
-      </section>
-      <section class="route-section" aria-labelledby="project-quotas">
+          </Field.Group>
+        </section>
+        <section class="route-section border-t pt-5" aria-labelledby="project-access">
+          <h2 class="route-section-title" id="project-access">{m.projects_model_access()}</h2>
+          <SettingRow title={m.projects_allow_all_models()} hint={m.projects_allow_all_models_help()} layout="inline">
+            {#snippet children({ titleId })}
+              <Switch
+                id="project-allow-all-models"
+                aria-labelledby={titleId}
+                disabled={guard.busy || !modelsQuery.isSuccess}
+                checked={formAllowAllModels}
+                onCheckedChange={setAllowAllModels} />
+            {/snippet}
+          </SettingRow>
+          {#if modelsQuery.isError && !modelsQuery.data}
+            <RequestFailure
+              message={localizeBackendErrorMessage(modelsQuery.error)}
+              retry={() => modelsQuery.refetch()}
+              retrying={modelsQuery.isFetching} />
+          {:else if modelsQuery.isPending}
+            <p role="status">{m.common_loading()}</p>
+          {:else if !formAllowAllModels}
+            <SettingRow title={m.projects_allowed_models()} layout="stacked" nested>
+              {#if formModelIds.length === 0}<p class="text-sm text-muted-foreground">
+                  {m.projects_no_models_allowed()}
+                </p>{/if}
+              <Popover.Root bind:open={modelPickerOpen}>
+                <Popover.Trigger>
+                  {#snippet child({ props })}
+                    <Button
+                      {...props}
+                      id="project-model-picker"
+                      type="button"
+                      variant="outline"
+                      class="w-full min-w-0 justify-between font-normal"
+                      role="combobox"
+                      aria-label={m.api_key_editor_select_allowed_models()}
+                      aria-expanded={modelPickerOpen}>
+                      <span class="truncate text-left">
+                        {m.api_key_editor_allowed_model_count({ count: allowedModels.length })}
+                      </span>
+                      <ChevronsUpDownIcon data-icon="inline-end" class="ml-auto opacity-50" />
+                    </Button>
+                  {/snippet}
+                </Popover.Trigger>
+                <Popover.Content align="start" class="w-(--bits-popover-anchor-width) p-0">
+                  <Command.Root label={m.api_key_editor_select_allowed_models()}>
+                    <Command.Input
+                      placeholder={m.api_key_editor_search_models()}
+                      aria-label={m.api_key_editor_search_models()} />
+                    <Command.List>
+                      <Command.Empty forceMount={sortedModels.length === 0}>
+                        {m.api_key_editor_no_models_found()}
+                      </Command.Empty>
+                      {#if allowedModels.length > 0}
+                        <Command.Group heading={m.projects_allowed_models()}>
+                          {#each allowedModels as model (model.id)}
+                            <Command.Item
+                              value={model.id}
+                              keywords={[effectiveModelDisplayName(model), model.model_id]}
+                              data-checked
+                              onSelect={() => setModelChecked(model.id, false)}>
+                              <span class="min-w-0 flex-1 truncate">{effectiveModelDisplayName(model)}</span>
+                              {#if logicalModelSecondaryId(model)}
+                                <span class="truncate font-technical text-xs text-muted-foreground">
+                                  {model.model_id}
+                                </span>
+                              {/if}
+                            </Command.Item>
+                          {/each}
+                        </Command.Group>
+                      {/if}
+                      {#if allowedModels.length > 0 && unallowedModels.length > 0}
+                        <Command.Separator />
+                      {/if}
+                      {#if unallowedModels.length > 0}
+                        <Command.Group heading={m.api_key_editor_unallowed_models()}>
+                          {#each unallowedModels as model (model.id)}
+                            <Command.Item
+                              value={model.id}
+                              keywords={[effectiveModelDisplayName(model), model.model_id]}
+                              onSelect={() => setModelChecked(model.id, true)}>
+                              <span class="min-w-0 flex-1 truncate">{effectiveModelDisplayName(model)}</span>
+                              {#if logicalModelSecondaryId(model)}
+                                <span class="truncate font-technical text-xs text-muted-foreground">
+                                  {model.model_id}
+                                </span>
+                              {/if}
+                            </Command.Item>
+                          {/each}
+                        </Command.Group>
+                      {/if}
+                    </Command.List>
+                  </Command.Root>
+                </Popover.Content>
+              </Popover.Root>
+            </SettingRow>
+          {/if}
+        </section>
+      </div>
+      <section
+        class="route-section @min-[64rem]/route-page:border-s @min-[64rem]/route-page:ps-6"
+        aria-labelledby="project-quotas">
         <h2 class="route-section-title" id="project-quotas">{m.projects_quotas()}</h2>
         <SettingRow title={m.projects_rpm_limit()} labelFor="project-rpm" controlSize="number">
           <InputGroup.Root>
@@ -232,7 +337,7 @@ async function resetSpent(): Promise<void> {
           </InputGroup.Root>
         </SettingRow>
         <SettingRow title={m.projects_spend_limit()} labelFor="project-spend" controlSize="setting">
-          <div class="w-full min-w-0 space-y-1">
+          <div class="flex w-full min-w-0 flex-col gap-1">
             <InputGroup.Root>
               <InputGroup.Addon align="inline-start">
                 <InputGroup.Text class="font-technical">{display.symbol}</InputGroup.Text>
@@ -270,105 +375,8 @@ async function resetSpent(): Promise<void> {
           {/snippet}
         </SettingRow>
       </section>
-      <section class="route-section" aria-labelledby="project-access">
-        <h2 class="route-section-title" id="project-access">{m.projects_model_access()}</h2>
-        <SettingRow title={m.projects_allow_all_models()} hint={m.projects_allow_all_models_help()} layout="inline">
-          {#snippet children({ titleId })}
-            <Switch
-              id="project-allow-all-models"
-              aria-labelledby={titleId}
-              disabled={guard.busy || !modelsQuery.isSuccess}
-              checked={formAllowAllModels}
-              onCheckedChange={setAllowAllModels} />
-          {/snippet}
-        </SettingRow>
-        {#if modelsQuery.isError && !modelsQuery.data}
-          <RequestFailure
-            message={localizeBackendErrorMessage(modelsQuery.error)}
-            retry={() => modelsQuery.refetch()}
-            retrying={modelsQuery.isFetching} />
-        {:else if modelsQuery.isPending}
-          <p role="status">{m.common_loading()}</p>
-        {:else if !formAllowAllModels}
-          <SettingRow title={m.projects_allowed_models()} layout="stacked" nested>
-            {#if formModelIds.length === 0}<p class="text-sm text-muted-foreground">
-                {m.projects_no_models_allowed()}
-              </p>{/if}
-            <Popover.Root bind:open={modelPickerOpen}>
-              <Popover.Trigger>
-                {#snippet child({ props })}
-                  <Button
-                    {...props}
-                    id="project-model-picker"
-                    type="button"
-                    variant="outline"
-                    class="w-full min-w-0 justify-between font-normal"
-                    role="combobox"
-                    aria-label={m.api_key_editor_select_allowed_models()}
-                    aria-expanded={modelPickerOpen}>
-                    <span class="truncate text-left">
-                      {m.api_key_editor_allowed_model_count({ count: allowedModels.length })}
-                    </span>
-                    <ChevronsUpDownIcon data-icon="inline-end" class="ml-auto opacity-50" />
-                  </Button>
-                {/snippet}
-              </Popover.Trigger>
-              <Popover.Content align="start" class="w-(--bits-popover-anchor-width) p-0">
-                <Command.Root label={m.api_key_editor_select_allowed_models()}>
-                  <Command.Input
-                    placeholder={m.api_key_editor_search_models()}
-                    aria-label={m.api_key_editor_search_models()} />
-                  <Command.List>
-                    <Command.Empty forceMount={sortedModels.length === 0}>
-                      {m.api_key_editor_no_models_found()}
-                    </Command.Empty>
-                    {#if allowedModels.length > 0}
-                      <Command.Group heading={m.projects_allowed_models()}>
-                        {#each allowedModels as model (model.id)}
-                          <Command.Item
-                            value={model.id}
-                            keywords={[effectiveModelDisplayName(model), model.model_id]}
-                            data-checked
-                            onSelect={() => setModelChecked(model.id, false)}>
-                            <span class="min-w-0 flex-1 truncate">{effectiveModelDisplayName(model)}</span>
-                            {#if logicalModelSecondaryId(model)}
-                              <span class="truncate font-technical text-xs text-muted-foreground">
-                                {model.model_id}
-                              </span>
-                            {/if}
-                          </Command.Item>
-                        {/each}
-                      </Command.Group>
-                    {/if}
-                    {#if allowedModels.length > 0 && unallowedModels.length > 0}
-                      <Command.Separator />
-                    {/if}
-                    {#if unallowedModels.length > 0}
-                      <Command.Group heading={m.api_key_editor_unallowed_models()}>
-                        {#each unallowedModels as model (model.id)}
-                          <Command.Item
-                            value={model.id}
-                            keywords={[effectiveModelDisplayName(model), model.model_id]}
-                            onSelect={() => setModelChecked(model.id, true)}>
-                            <span class="min-w-0 flex-1 truncate">{effectiveModelDisplayName(model)}</span>
-                            {#if logicalModelSecondaryId(model)}
-                              <span class="truncate font-technical text-xs text-muted-foreground">
-                                {model.model_id}
-                              </span>
-                            {/if}
-                          </Command.Item>
-                        {/each}
-                      </Command.Group>
-                    {/if}
-                  </Command.List>
-                </Command.Root>
-              </Popover.Content>
-            </Popover.Root>
-          </SettingRow>
-        {/if}
-      </section>
     </fieldset>
-    <div class="sticky bottom-0 z-20 flex justify-end gap-2 border-t bg-background py-2">
+    <EditorActions>
       <Button
         type="button"
         variant="outline"
@@ -379,7 +387,7 @@ async function resetSpent(): Promise<void> {
       <Button type="submit" disabled={!baseline.dirty || guard.busy}>
         {#if saving}<Spinner data-icon="inline-start" />{/if}{m.common_save()}
       </Button>
-    </div>
+    </EditorActions>
   </form>
 </RoutePage>
 

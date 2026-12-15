@@ -1164,7 +1164,7 @@ $effect(() => {
   bind:this={rootElement}
   data-slot="data-table"
   class={cn('@container/data-table flex min-w-0 flex-col gap-3', workbench && 'h-full min-h-0', className)}
-  style="--data-table-header-background:color-mix(in oklab,var(--muted) 45%,var(--background))">
+  style="--data-table-header-background:color-mix(in oklab,var(--accent) 65%,var(--muted))">
   {#if showToolbar}
     <div class="flex flex-wrap items-center gap-2" data-slot="data-table-toolbar">
       {#if toolbar}{@render toolbar(table)}{/if}
@@ -1241,7 +1241,7 @@ $effect(() => {
 {#snippet tableViewport()}
   <ScrollArea.Root
     type="auto"
-    class={cn('relative min-w-0 rounded-md border border-border/60', workbench && 'flex min-h-0 flex-col')}
+    class={cn('relative min-w-0 rounded-lg border border-border/60', workbench && 'flex min-h-0 flex-col')}
     data-slot="data-table-viewport">
     <ScrollArea.Viewport
       bind:ref={viewportElement}
@@ -1368,7 +1368,7 @@ $effect(() => {
     <ScrollArea.Corner class="translate-x-full translate-y-full" />
     {#if loading}
       <div
-        class="absolute inset-0 z-40 grid place-items-center bg-background/70"
+        class="absolute inset-0 z-40 grid place-items-center rounded-[inherit] bg-background/70"
         data-slot="data-table-loading-mask"
         role="status"
         aria-live="polite"

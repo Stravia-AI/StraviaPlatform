@@ -1192,25 +1192,6 @@ function retryAll(): void {
   }
   void Promise.all(tasks)
 }
-const metricDestinations = $derived([
-  ['token-activity-title', m.stats_token_activity()],
-  ['latency-trend-title', m.stats_latency_speed()],
-  ['availability-title', availabilityMode === 'upstream' ? m.stats_upstream_availability() : m.stats_availability()],
-  ['token-breakdown-title', m.stats_token_breakdown()],
-  ['analytics-model-title', m.common_models()],
-  ...(!projectScoped ? [['analytics-provider-title', m.common_model_services()]] : []),
-  ['analytics-key-title', m.stats_api_key_usage()],
-  ...(!projectScoped ? [['analytics-project-title', m.stats_project_usage()]] : []),
-  ...(showWorkersSection ? [['analytics-worker-title', m.stats_workers()]] : []),
-  ...(physicalModelStats.length ? [['analytics-model-media-title', m.stats_model_media_usage()]] : []),
-])
-
-function jumpToMetric(select: HTMLSelectElement): void {
-  const heading = document.getElementById(select.value)
-  select.selectedIndex = 0
-  heading?.focus({ preventScroll: true })
-  heading?.scrollIntoView({ block: 'start' })
-}
 
 const windowPresets = $derived([
   { value: '6', label: m.stats_last_6h() },
@@ -1258,15 +1239,6 @@ const selectedPresetLabel = $derived(
     compact
     label={analyticsFetching ? m.stats_updating_30s() : live ? m.stats_live_30s() : m.stats_fixed_window()}
     tone={anyError ? 'error' : 'healthy'} />
-  <select
-    aria-label={m.stats_jump_to_metric()}
-    class="metric-jump"
-    onchange={(event) => jumpToMetric(event.currentTarget)}>
-    <option value="">{m.stats_jump_to_metric()}</option>
-    {#each metricDestinations as [id, label] (id)}
-      <option value={id}>{label}</option>
-    {/each}
-  </select>
   {@render filterBanner()}
 {/snippet}
 
@@ -1385,7 +1357,10 @@ const selectedPresetLabel = $derived(
           {/if}
         </div>
         <div
-          class={['h-40 min-w-0 flex flex-col', activityPlan.mode === 'grid' && 'justify-center py-2']}
+          class={[
+            'h-40 min-w-0 flex flex-col',
+            activityPlan.mode === 'grid' && '@min-[80rem]/route-page:justify-center',
+          ]}
           bind:clientWidth={activityWidth}
           bind:clientHeight={activityHeight}
           aria-busy={activityQuery.isPending}
@@ -2098,28 +2073,8 @@ const selectedPresetLabel = $derived(
 }
 @container route-page (width >= 48rem) {
   :global(.usage-workspace .route-page-header) {
-    padding-top: 0.5rem;
     align-items: center;
   }
-  :global(.usage-workspace h1) {
-    font-size: 1.375rem;
-  }
-}
-.metric-jump:hover {
-  color: var(--foreground);
-  border-color: var(--primary);
-}
-.metric-jump {
-  cursor: pointer;
-  field-sizing: content;
-  max-width: 100%;
-  min-height: var(--resource-control-height, 2rem);
-  padding-inline: 0.5rem;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  background: var(--secondary);
-  color: var(--muted-foreground);
-  font-size: 0.75rem;
 }
 .usage-report {
   display: grid;
@@ -2127,18 +2082,17 @@ const selectedPresetLabel = $derived(
   gap: 1.5rem;
 }
 .usage-report :global(.route-metric-strip) {
-  border: 0;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 1.25rem 0.75rem;
+  gap: 1rem 0.75rem;
 }
 .usage-report :global(.route-metric-strip__item) {
-  border: 0;
-  padding: 0;
-  overflow-wrap: anywhere;
+  display: grid;
+  grid-template-rows: subgrid;
+  grid-row: span 2;
+  row-gap: 0;
 }
 .usage-report :global(.route-metric-strip__item .font-technical) {
-  font-size: clamp(1.125rem, 1rem + 0.5cqi, 1.5rem);
-  line-height: 1.2;
+  font-size: clamp(1.125rem, 1rem + 0.35cqi, 1.3125rem);
 }
 @container route-page (width >= 39rem) {
   .usage-report :global(.route-metric-strip) {
@@ -2147,7 +2101,7 @@ const selectedPresetLabel = $derived(
 }
 @container route-page (width >= 84rem) {
   .usage-report :global(.route-metric-strip) {
-    grid-template-columns: repeat(8, minmax(0, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(9.5rem, 1fr));
   }
 }
 .report-band,
@@ -2157,36 +2111,53 @@ const selectedPresetLabel = $derived(
 }
 .report-band {
   display: grid;
-  gap: 1.75rem clamp(1.5rem, 3.5cqi, 3.5rem);
+  gap: 1.25rem clamp(1.5rem, 3cqi, 3rem);
 }
 .trends {
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 31rem), 1fr));
+  grid-template-columns: minmax(0, 1fr);
+  border-block-start: 0;
+  padding-block-start: 0;
 }
-.trends > section {
-  gap: 0.75rem;
+.trends .route-section-header {
+  row-gap: 0.375rem;
+}
+@container route-page (width >= 80rem) {
+  .trends {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    row-gap: 0;
+  }
+  .trends > section {
+    display: grid;
+    grid-template-rows: subgrid;
+    grid-row: span 2;
+  }
 }
 h2 {
   scroll-margin-block-start: 1rem;
-  font-size: 0.9375rem;
-  font-weight: 500;
+  font-size: 1rem;
+  font-weight: 600;
 }
 .usage-report :global([data-slot='data-table-viewport']) {
   border: 0;
-  border-radius: 0;
+}
+/* 数值列按内容取宽，排序按钮不再叠加单元格的水平内边距，余量留给名称列。 */
+.usage-report :global(th button) {
+  padding-inline: 0.125rem;
+  gap: 0.25rem;
 }
 @container data-table (width <= 65rem) {
-  .usage-report :global(th) {
-    white-space: normal;
-  }
   .usage-report :global(:is(th, td)) {
     padding-inline: 0.3125rem;
+  }
+}
+@container data-table (width < 76rem) {
+  .usage-report :global(th) {
+    white-space: normal;
   }
   .usage-report :global(th button) {
     min-width: min-content;
     height: auto;
     flex-shrink: 1;
-    padding-inline: 0.125rem;
-    gap: 0.25rem;
     font-size: 0.75rem;
     line-height: 1.4;
     text-align: inherit;
@@ -2196,10 +2167,5 @@ h2 {
 }
 .route-mobile-row {
   overflow-wrap: anywhere;
-}
-@media (pointer: coarse) {
-  .metric-jump {
-    min-height: 2.75rem;
-  }
 }
 </style>

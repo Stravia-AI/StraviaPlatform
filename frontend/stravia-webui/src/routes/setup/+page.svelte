@@ -137,18 +137,21 @@ async function complete(): Promise<void> {
 <svelte:head><title>{m.setup_title()} · Stravia</title></svelte:head>
 
 <RoutePage variant="standalone">
-  <div class="mx-auto flex w-full max-w-3xl flex-col gap-8">
-    <header class="flex flex-col gap-5 border-b pb-6">
+  <div class="mx-auto flex w-full max-w-3xl flex-col gap-6">
+    <header class="flex flex-col gap-4 border-b pb-5">
       <div class="flex items-center justify-between gap-4">
         <div class="flex min-w-0 items-center gap-2">
           <BrandMark
-            class="size-8"
+            class="size-7 shrink-0"
             state={loading || claiming || testing || completing ? 'running' : databaseTested ? 'complete' : 'static'} />
           <p class="text-lg"><BrandWordmark /></p>
         </div>
         <LanguageSelector compact class="shrink-0" />
       </div>
-      <h1 class="font-structural text-2xl font-semibold text-balance">{m.setup_title()}</h1>
+      <h1
+        class="font-structural text-[1.375rem] leading-[1.2] font-semibold tracking-[-0.025em] text-balance sm:text-2xl sm:leading-[1.15]">
+        {m.setup_title()}
+      </h1>
     </header>
 
     {#if loading}
@@ -202,7 +205,7 @@ async function complete(): Promise<void> {
             <Field.FieldHelp hint={m.setup_database_description()} />
           </div>
           <Field.FieldGroup>
-            <Field.Field orientation="vertical">
+            <Field.Field orientation="vertical" size="setting">
               <Field.FieldLabel for="database-backend">{m.setup_database_type()}</Field.FieldLabel>
               <Select.Root
                 type="single"
@@ -243,31 +246,28 @@ async function complete(): Promise<void> {
                 </Collapsible.Trigger>
                 <Collapsible.Content>
                   <div class="grid gap-4 sm:grid-cols-3">
-                    <Field.Field orientation="vertical">
+                    <Field.Field orientation="vertical" size="number">
                       <Field.FieldLabel for="max-connections">{m.setup_max_connections()}</Field.FieldLabel>
                       <Input
                         id="max-connections"
-                        class="w-28"
                         type="text"
                         inputmode="numeric"
                         bind:value={maxConnections}
                         oninput={invalidateDatabaseTest} />
                     </Field.Field>
-                    <Field.Field orientation="vertical">
+                    <Field.Field orientation="vertical" size="number">
                       <Field.FieldLabel for="min-connections">{m.setup_min_connections()}</Field.FieldLabel>
                       <Input
                         id="min-connections"
-                        class="w-28"
                         type="text"
                         inputmode="numeric"
                         bind:value={minConnections}
                         oninput={invalidateDatabaseTest} />
                     </Field.Field>
-                    <Field.Field orientation="vertical">
+                    <Field.Field orientation="vertical" size="number">
                       <Field.FieldLabel for="idle-timeout">{m.setup_idle_timeout()}</Field.FieldLabel>
                       <Input
                         id="idle-timeout"
-                        class="w-28"
                         type="text"
                         inputmode="numeric"
                         bind:value={idleTimeoutSeconds}

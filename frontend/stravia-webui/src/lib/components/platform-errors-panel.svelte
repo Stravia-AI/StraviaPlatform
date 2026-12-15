@@ -587,6 +587,7 @@ const columns = helper.columns([
   margin: 0;
   padding: 0;
   overflow-y: auto;
+  border-radius: var(--radius-lg);
 }
 .platform-error-row {
   display: flex;

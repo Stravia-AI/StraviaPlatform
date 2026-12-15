@@ -17,10 +17,10 @@ let { model, cellPx = 14 }: Props = $props()
 
 const GAP_PX = 4
 const MIN_TIME_LABEL_GAP_PX = 56
-const MIN_DAY_LABEL_GAP_PX = 56
+const MIN_DAY_LABEL_GAP_PX = 64
 const MIN_COARSE_LABEL_GAP_PX = 64
-// 最宽中英文日期标签（如 "12月28日"）在 10px 等宽/中文字体下约 44–46px；右端剩余宽度不足时跳过尾部标签避免裁切。
-const MIN_TRAILING_LABEL_PX = 48
+// 为 12px 的中英文日期（如「12月28日」）预留尾端宽度。
+const MIN_TRAILING_LABEL_PX = 56
 
 // 刻度按严格所选窗口的实际跨度与单列跨度分类：
 // - 总跨度 ≤ 24h（如 6h、24h）：按像素间距标时刻（HH:mm），跨本地午夜也不退化成两天日期，与右侧折线图呼应；
@@ -90,7 +90,7 @@ const colLabels = $derived.by(() => {
     </div>
     {#if colLabels.length > 0}
       <div
-        class="font-technical mt-1.5 grid w-fit gap-1 overflow-hidden text-[0.625rem] leading-3 whitespace-nowrap text-muted-foreground tabular-nums"
+        class="font-technical mt-1.5 grid w-fit gap-1 overflow-hidden text-xs leading-4 whitespace-nowrap text-muted-foreground tabular-nums"
         style="grid-template-columns:repeat({model.colCount},{cellPx}px)">
         {#each colLabels as label, index (index)}
           {#if label}

@@ -2,10 +2,42 @@
 <html lang="en-US" translate="no">
   <head>
     <meta charset="utf-8" />
+    <meta name="theme-color" content="#f8fbff" />
     <script>
-      // 在应用模块加载前声明界面语言，避免浏览器先按英文启动自动翻译。
+      // SPA 的入口 HTML 早于布局样式到达。只在首绘前使用纸面色，布局加载后由 app.css 接管。
       {
-        const saved = localStorage.getItem('stravia-locale')
+        function read(key) {
+          try {
+            return localStorage.getItem(key)
+          } catch {
+            return null
+          }
+        }
+        const root = document.documentElement
+        const mode = read('stravia-theme')
+        const dark = mode === 'dark' || (mode !== 'light' && matchMedia('(prefers-color-scheme: dark)').matches)
+        const palette = read('stravia-palette')
+        const background = read('stravia-background')
+        const papers = {
+          steel: ['#f8fbff', '#0d1725'],
+          sky: ['#f4fcfe', '#021a1f'],
+          teal: ['#f4fbf9', '#091b1c'],
+          emerald: ['#f6fcf7', '#0c1a0f'],
+          amber: ['#fff9f4', '#1f1308'],
+          coral: ['#fff9f7', '#22110e'],
+          rose: ['#fff8fb', '#201018'],
+          iris: ['#faf9ff', '#151427'],
+        }
+        root.dataset.palette = Object.hasOwn(papers, palette) ? palette : 'steel'
+        root.dataset.background = background === 'winter' ? 'winter' : 'none'
+        root.classList.toggle('dark', dark)
+        root.style.colorScheme = dark ? 'dark' : 'light'
+        const paper = papers[root.dataset.palette][dark ? 1 : 0]
+        root.style.backgroundColor = paper
+        document.querySelector('meta[name="theme-color"]').content = paper
+
+        // 在应用模块加载前声明界面语言，避免浏览器先按英文启动自动翻译。
+        const saved = read('stravia-locale')
         let language = 'en-US'
         if (saved === 'en-US' || saved === 'zh-CN') {
           language = saved
@@ -29,7 +61,6 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="application-name" content="Stravia" />
     <meta name="google" content="notranslate" />
-    <meta name="theme-color" content="#426581" />
     <link rel="icon" href="%sveltekit.assets%/stravia-favicon.svg" type="image/svg+xml" sizes="any" />
     %sveltekit.head%
   </head>

@@ -51,20 +51,16 @@ function indexHeading(heading: HTMLHeadingElement) {
   {#if nested}
     <div class="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 px-4 pt-3 pb-1">
       <div class="flex min-w-0 items-center gap-2">
-        <h2 id={titleId} class="text-xs leading-snug font-medium tracking-normal text-muted-foreground">{title}</h2>
+        <h2 id={titleId} class="text-sm leading-snug font-semibold tracking-normal">{title}</h2>
         {#if badge}<Badge variant="secondary">{badge}</Badge>{/if}
       </div>
       {#if action}<div class="flex min-w-0 flex-wrap items-center gap-2">{@render action()}</div>{/if}
     </div>
     {@render children()}
   {:else}
-    <div class="mb-2 flex min-h-6 flex-wrap items-center justify-between gap-x-4 gap-y-2">
+    <div class="mb-1.5 flex min-h-6 flex-wrap items-center justify-between gap-x-4 gap-y-2">
       <div class="flex min-w-0 items-center gap-2">
-        <h2
-          {@attach indexHeading}
-          id={titleId}
-          tabindex="-1"
-          class="scroll-mt-4 text-[0.875rem] leading-snug font-medium tracking-normal text-muted-foreground">
+        <h2 {@attach indexHeading} id={titleId} tabindex="-1" class="route-section-title scroll-mt-4">
           {title}
         </h2>
         {#if badge}<Badge variant="secondary">{badge}</Badge>{/if}

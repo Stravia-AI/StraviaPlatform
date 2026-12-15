@@ -9,7 +9,7 @@ let { search }: { search: ResourceSearch } = $props()
 
 <Empty.Root class="py-10" role="status">
   <Empty.Header>
-    <SearchIcon class="size-5 text-muted-foreground" />
+    <Empty.Media variant="icon"><SearchIcon /></Empty.Media>
     <Empty.Title>{m.resource_no_match()}</Empty.Title>
     <Empty.Description>{m.resource_try_shorter()}</Empty.Description>
   </Empty.Header>

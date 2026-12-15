@@ -14,10 +14,11 @@ interface Props {
   value: string
   display?: string
   copyable?: boolean
+  wrap?: boolean
   class?: string
 }
 
-let { value, display = value, copyable = false, class: className }: Props = $props()
+let { value, display = value, copyable = false, wrap = false, class: className }: Props = $props()
 let copied = $state(false)
 let copiedTimer: ReturnType<typeof setTimeout> | undefined
 let disposed = false
@@ -44,18 +45,29 @@ async function copyValue(trigger: HTMLElement): Promise<void> {
 }
 </script>
 
-<span class="flex min-w-0 items-center gap-1">
-  <Tooltip.Root>
-    <Tooltip.Trigger
+<span class={cn('flex min-w-0 gap-1', wrap ? 'items-start' : 'items-center')}>
+  {#if wrap}
+    <span
       class={cn(
-        'font-technical flex min-w-0 items-center truncate text-left text-xs tabular-nums transition-colors duration-[140ms] ease-[cubic-bezier(0.2,0,0,1)]',
+        'font-technical min-w-0 flex-1 break-all text-left text-xs leading-5 tabular-nums transition-colors duration-[140ms] ease-[cubic-bezier(0.2,0,0,1)]',
         copied && 'text-signal',
         className,
       )}>
       {display}
-    </Tooltip.Trigger>
-    <Tooltip.Content class="max-w-[min(32rem,calc(100vw-2rem))] break-all font-mono text-xs">{value}</Tooltip.Content>
-  </Tooltip.Root>
+    </span>
+  {:else}
+    <Tooltip.Root>
+      <Tooltip.Trigger
+        class={cn(
+          'font-technical flex min-w-0 items-center truncate text-left text-xs tabular-nums transition-colors duration-[140ms] ease-[cubic-bezier(0.2,0,0,1)]',
+          copied && 'text-signal',
+          className,
+        )}>
+        {display}
+      </Tooltip.Trigger>
+      <Tooltip.Content class="max-w-[min(32rem,calc(100vw-2rem))] break-all font-mono text-xs">{value}</Tooltip.Content>
+    </Tooltip.Root>
+  {/if}
   {#if copyable}
     <Button
       type="button"

@@ -77,13 +77,13 @@ function toggle(next: boolean) {
         variant="ghost"
         aria-label={tenant ? `${label} — ${tenant}` : label}
         title={label}
-        class="h-11 min-w-0 max-w-full gap-1 border-sidebar-primary/45 bg-background/35 px-1.5 text-xs text-sidebar-foreground hover:border-sidebar-primary focus-visible:border-sidebar-primary aria-expanded:border-sidebar-primary md:h-8 md:gap-2 md:px-2 md:text-sm">
+        class="h-11 min-w-0 max-w-full gap-1 border-sidebar-border bg-background/75 px-1.5 text-xs text-sidebar-foreground hover:border-sidebar-primary focus-visible:border-sidebar-primary aria-expanded:border-sidebar-primary md:h-8 md:gap-2 md:px-2 md:text-sm">
         <span
-          class="grid size-5 shrink-0 place-items-center rounded-md bg-sidebar-accent text-sidebar-accent-foreground md:size-6">
+          class="grid size-5 shrink-0 place-items-center rounded-md bg-sidebar-primary text-sidebar-primary-foreground md:size-6">
           <ProjectGlyph {icon} class="size-3.5 md:size-4" />
         </span>
         {#if tenant}
-          <span class="shrink-0 font-semibold">{tenant}</span>
+          <span class="min-w-0 truncate font-medium">{tenant}</span>
           <span aria-hidden="true" class="text-muted-foreground">/</span>
         {/if}
         <span class="min-w-0 truncate font-semibold">{name}</span>
@@ -98,11 +98,11 @@ function toggle(next: boolean) {
     }}
     align="start"
     aria-label={m.projects_switch()}
-    class="max-h-[min(70dvh,var(--bits-popover-content-available-height))] max-w-[calc(100vw-1rem)] overflow-y-auto overscroll-contain">
+    class="w-80 max-h-[min(70dvh,var(--bits-popover-content-available-height))] max-w-[calc(100vw-1rem)] overflow-y-auto overscroll-contain">
     {#if identity || tenant}
       <div class="flex shrink-0 items-center justify-between gap-2 border-b px-1 pb-2">
         {@render identity?.()}
-        {#if tenant}<span class="shrink-0 text-xs text-muted-foreground">{tenant}</span>{/if}
+        {#if tenant}<span class="min-w-0 truncate text-xs text-muted-foreground">{tenant}</span>{/if}
       </div>
     {/if}
     <Input
@@ -128,7 +128,7 @@ function toggle(next: boolean) {
           {#if group.label}<p class="px-2 py-1 text-xs text-muted-foreground">{group.label}</p>{/if}
           {#each group.items as item (item.id)}
             <a
-              class="flex min-h-11 items-center gap-2 rounded-md px-2 py-1.5 hover:bg-accent focus-visible:bg-accent aria-current:bg-accent aria-current:font-medium aria-current:text-accent-foreground md:min-h-9"
+              class="flex min-h-11 items-center gap-2 rounded-md px-2 py-1.5 transition-colors hover:bg-accent focus-visible:bg-accent aria-current:bg-accent aria-current:font-medium aria-current:text-accent-foreground md:min-h-9"
               aria-current={item.id === id ? 'true' : undefined}
               href={resolve(
                 item.id === id

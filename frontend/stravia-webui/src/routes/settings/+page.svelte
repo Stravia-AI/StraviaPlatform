@@ -4,9 +4,6 @@ import { page } from '$app/state'
 import { afterNavigate } from '$app/navigation'
 import { resolve } from '$app/paths'
 import { createQuery } from '@tanstack/svelte-query'
-import ChevronDownIcon from '@lucide/svelte/icons/chevron-down'
-import { Button } from '#lib/components/ui/button/index.js'
-import * as DropdownMenu from '#lib/components/ui/dropdown-menu/index.js'
 
 import { capabilitiesQueryOptions, isTauri } from '#lib/admin-client.js'
 import { hasBrowserCapabilitySignal } from '#lib/desktop-worker.js'
@@ -94,7 +91,6 @@ const sections = provideSettingsSections()
 let categories: HTMLDivElement
 let navHeight = $state(0)
 const navReady = $derived(navHeight > 0)
-let jumpTarget: HTMLHeadingElement | undefined
 
 function focusHeading(heading: HTMLHeadingElement) {
   heading.focus({ preventScroll: true })
@@ -166,44 +162,7 @@ $effect(() => {
 {/snippet}
 
 <RoutePage variant="settings" class="settings-page">
-  <PageHeader title={m.settings_settings()}>
-    {#snippet meta()}
-      {#if sections.size > 1}
-        <DropdownMenu.Root>
-          <DropdownMenu.Trigger>
-            {#snippet child({ props })}
-              <Button
-                {...props}
-                variant="outline"
-                class="h-auto min-h-8 max-w-full shrink wrap-anywhere whitespace-normal pointer-coarse:min-h-11">
-                {m.settings_jump_section()}<ChevronDownIcon data-icon="inline-end" />
-              </Button>
-            {/snippet}
-          </DropdownMenu.Trigger>
-          <DropdownMenu.Content
-            class="max-h-(--bits-dropdown-menu-content-available-height) w-fit max-w-[calc(100vw-2rem)]"
-            onCloseAutoFocus={(event: Event) => {
-              if (!jumpTarget) return
-              event.preventDefault()
-              focusHeading(jumpTarget)
-              jumpTarget = undefined
-            }}>
-            <DropdownMenu.Group>
-              {#each sections as [id, section] (id)}
-                <DropdownMenu.Item
-                  class="wrap-anywhere pointer-coarse:min-h-11"
-                  onSelect={() => {
-                    jumpTarget = section.heading
-                  }}>
-                  {section.title}
-                </DropdownMenu.Item>
-              {/each}
-            </DropdownMenu.Group>
-          </DropdownMenu.Content>
-        </DropdownMenu.Root>
-      {/if}
-    {/snippet}
-  </PageHeader>
+  <PageHeader title={m.settings_settings()} />
 
   <div class="settings-layout">
     <div class="settings-categories" bind:this={categories} bind:clientHeight={navHeight}>
@@ -265,7 +224,7 @@ $effect(() => {
   min-width: 0;
   max-width: var(--content-column-max-width);
   flex-direction: column;
-  gap: 1.75rem;
+  gap: 1.5rem;
   overflow-wrap: anywhere;
 }
 
@@ -296,11 +255,18 @@ $effect(() => {
   }
 }
 
-@container route-page (width < 18rem) {
+@container route-page (width < 24rem) {
+  .settings-layout,
+  .settings-column {
+    gap: 1rem;
+  }
+
   .settings-column {
     --settings-row-inset: 0px;
   }
+}
 
+@container route-page (width < 18rem) {
   .settings-column :global([data-slot='setting-row-control']) {
     flex-wrap: wrap;
   }

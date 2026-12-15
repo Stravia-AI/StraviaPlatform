@@ -1,6 +1,7 @@
 <script lang="ts">
 import * as m from '#lib/paraglide/messages.js'
 import { onMount, tick, untrack } from 'svelte'
+import { SvelteMap } from 'svelte/reactivity'
 import ChevronDownIcon from '@lucide/svelte/icons/chevron-down'
 import CrosshairIcon from '@lucide/svelte/icons/crosshair'
 import LocateFixedIcon from '@lucide/svelte/icons/locate-fixed'
@@ -254,6 +255,20 @@ let nodes = $derived.by<FlowInteractionNode[]>(() => {
   return result
 })
 
+// XYFlow 每次平移都会先列出视口内的节点，再追加可见连线的端点。
+// 重排已获焦的 DOM 也会丢焦。键盘平移期间只保留最初挂载的窗口及其顺序，
+// 不冻结节点数据，也不让 Tab 不断把新的屏外节点加入本轮遍历。
+let keyboardOrder = $state.raw<string[] | null>(null)
+const keyboardIndexes = $derived.by(() => {
+  if (!keyboardOrder) return null
+  const indexes = new SvelteMap(keyboardOrder.map((id) => [id, -1]))
+  baseNodes.forEach(({ id }, index) => {
+    if (indexes.has(id)) indexes.set(id, index)
+  })
+  return [...indexes.values()].filter((index) => index >= 0)
+})
+let renderedNodes = $derived(keyboardIndexes ? keyboardIndexes.map((index) => nodes[index]) : nodes)
+
 let links = $derived.by(() => canvasLinks(roots.flatMap((root) => root.interactions)))
 let edges = $derived.by<Edge[]>(() =>
   links.map((link) => {
@@ -331,6 +346,7 @@ $effect(() => {
 })
 
 async function fitLoaded(): Promise<void> {
+  keyboardOrder = null
   await pendingLayout
   const instant = !hasFramedViewport
   if (instant) await tick()
@@ -357,6 +373,7 @@ async function fitLoaded(): Promise<void> {
 /** Center the requested interaction in the rendered canvas after the inspector takes its space. */
 export async function focusNode(id: string): Promise<void> {
   // 显式定位优先于首轮自动取景，避免新挂载画布覆盖目标节点。
+  keyboardOrder = null
   initialized = true
   await pendingLayout
   const instant = !hasFramedViewport
@@ -395,6 +412,7 @@ export async function focusNode(id: string): Promise<void> {
 function handleMoveStart(event: MouseEvent | TouchEvent | null): void {
   // 程序定位没有源事件；用户开始手动拖动/缩放时立刻暂停自动跟随，避免实时更新在拖拽中途抢走视口。
   if (!event) return
+  keyboardOrder = null
   panning = true
   hasFramedViewport = true
   onmanualmove()
@@ -428,6 +446,44 @@ $effect(() => {
   reveal = undefined
   if (before) void setViewport(before)
 })
+
+// XYFlow 只要节点与视口相交就不再定位。Tab 也会进入卡片中的预览，
+// 所以统一按所属节点的布局坐标平移，不受浏览器聚焦时临时滚动的影响。
+function revealKeyboardFocus(event: FocusEvent): void {
+  const target = event.target
+  if (!canvasElement || !(target instanceof HTMLElement) || !target.matches(':focus-visible')) return
+  const card = target.closest<HTMLElement>('.svelte-flow__node')
+  if (!card?.dataset.id) return
+  const position = positions.get(card.dataset.id)
+  if (!position) return
+
+  const { x, y, zoom } = getViewport()
+  const offset = (start: number, size: number, extent: number) => {
+    const space = extent - size * zoom
+    // 留出焦点环；放大到整张卡片无法容纳时，仅在该轴上居中。
+    const inset = Math.min(5 * zoom, space / 2)
+    return Math.max(inset - start, Math.min(0, space - inset - start))
+  }
+  const dx = offset(x + position.x * zoom, interactionNodeWidth, canvasElement.clientWidth)
+  const top = y + position.y * zoom
+  let dy = offset(top, interactionNodeHeight, canvasElement.clientHeight)
+  if (target !== card) {
+    const controls = canvasElement.querySelector<HTMLElement>('.canvas-controls')
+    const preview = target.getBoundingClientRect()
+    const nodeRect = card.getBoundingClientRect()
+    const left = x + position.x * zoom + dx + preview.left - nodeRect.left
+    if (controls && left < controls.offsetLeft + controls.offsetWidth && left + preview.width > controls.offsetLeft) {
+      const previewBottom = top + preview.bottom - nodeRect.top
+      dy = Math.min(dy, controls.offsetTop - 4 - previewBottom)
+    }
+  }
+  if (!dx && !dy) return
+  keyboardOrder ??= Array.from(
+    canvasElement.querySelectorAll<HTMLElement>('.svelte-flow__node[data-id]'),
+    (node) => node.dataset.id!,
+  )
+  void setViewport({ x: x + dx, y: y + dy, zoom }, { duration: 0 })
+}
 
 function chooseNode(node: FlowInteractionNode): void {
   const interaction = node.data.interaction
@@ -463,9 +519,19 @@ export async function focusLatest(): Promise<void> {
   bind:this={canvasElement}
   class="observation-canvas"
   data-panning={panning ? '' : undefined}
+  onfocusin={revealKeyboardFocus}
+  onfocusout={(event) => {
+    if (!(event.relatedTarget instanceof Element) || !event.currentTarget.contains(event.relatedTarget)) {
+      keyboardOrder = null
+    }
+  }}
   aria-label={m.observation_interaction_canvas()}>
   <SvelteFlow
-    bind:nodes
+    onclickcapture={(event: MouseEvent) => {
+      if (event.target instanceof Element && event.target.closest('.svelte-flow__panel')) keyboardOrder = null
+    }}
+    autoPanOnNodeFocus={false}
+    bind:nodes={renderedNodes}
     bind:edges
     {nodeTypes}
     proOptions={{ hideAttribution: true }}
@@ -483,7 +549,7 @@ export async function focusLatest(): Promise<void> {
     zoomOnPinch
     zoomOnDoubleClick={false}
     preventScrolling
-    onlyRenderVisibleElements
+    onlyRenderVisibleElements={keyboardOrder === null}
     {minZoom}
     maxZoom={1.6}
     ariaLabelConfig={{
@@ -582,6 +648,10 @@ export async function focusLatest(): Promise<void> {
   /* 隔断全局 body 的 text-wrap: pretty 与 optimizeLegibility，避免虚拟化节点挂载时对卡片预览执行高开销排版。 */
   text-wrap: wrap;
   text-rendering: auto;
+}
+/* 焦点移入屏外卡片时只允许相机平移，避免浏览器先滚动容器再由 XYFlow 异步归零。 */
+.observation-canvas :global(.svelte-flow) {
+  overflow: clip;
 }
 .observation-canvas :global(.svelte-flow__viewport) {
   will-change: transform;

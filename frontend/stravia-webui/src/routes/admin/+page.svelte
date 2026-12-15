@@ -125,10 +125,15 @@ const ranking = $derived(projects.data?.toSorted((a, b) => b.request_count - a.r
 </script>
 
 {#snippet errorLink(label: string, count: number, query: string)}
-  <a class="group flex min-w-0 items-center gap-2 py-2 text-sm hover:text-primary" href={resolve(logs + query)}>
-    <span class="group-hover:underline">{label}</span>
-    <span class="ms-auto font-technical font-medium" class:text-destructive={count > 0}>{formatNumber(count)}</span>
-    <ArrowUpRightIcon class="size-3.5 shrink-0 text-muted-foreground" />
+  <a
+    class="overview-link group flex min-w-0 items-center gap-2 py-2.5 text-sm hover:text-primary"
+    href={resolve(logs + query)}>
+    <span>{label}</span>
+    <span class="ms-auto font-technical text-base font-medium tabular-nums" class:text-destructive={count > 0}>
+      {formatNumber(count)}
+    </span>
+    <ArrowUpRightIcon
+      class="size-3.5 shrink-0 text-muted-foreground transition-colors duration-[140ms] group-hover:text-primary" />
   </a>
 {/snippet}
 
@@ -141,8 +146,8 @@ const ranking = $derived(projects.data?.toSorted((a, b) => b.request_count - a.r
   <a
     href={resolve(href)}
     aria-label={name + ' · ' + label}
-    class="flex items-center justify-between gap-3 py-2 hover:text-primary hover:underline">
-    <span class="min-w-0 flex-1 truncate" title={name}>{name}</span><StatusIndicator
+    class="overview-link flex items-center justify-between gap-3 py-2.5 hover:text-primary">
+    <span class="min-w-0 flex-1 wrap-anywhere" title={name}>{name}</span><StatusIndicator
       compact
       {tone}
       {label}
@@ -163,6 +168,7 @@ const ranking = $derived(projects.data?.toSorted((a, b) => b.request_count - a.r
     {/snippet}
   </PageHeader>
   {#if isTauri}<DesktopPortNotice />{/if}
+  <OverviewTraffic scope="global" {overview} {series} {range} href={adminPath('stats') + windowQuery} />
   <div class="overview-layout">
     <div class="overview-column">
       <OverviewList
@@ -175,7 +181,7 @@ const ranking = $derived(projects.data?.toSorted((a, b) => b.request_count - a.r
         empty={providers.data?.length ? m.admin_overview_no_issues() : m.providers_no_model_services_connected()}>
         {#snippet children(group: (typeof connectionIssues.groups)[number])}
           <div
-            class="grid items-baseline gap-x-4 gap-y-1 py-3 @min-[62rem]/route-page:grid-cols-[minmax(7rem,28%)_1fr]">
+            class="grid items-baseline gap-x-4 gap-y-1 py-3 @min-[28rem]/overview:grid-cols-[minmax(7rem,30%)_minmax(0,1fr)]">
             <StatusIndicator tone="warning" label={group.label} class="whitespace-normal!" />
             <div class="flex min-w-0 flex-wrap gap-x-5 gap-y-2">
               {#each group.items as provider (provider.id)}
@@ -244,7 +250,6 @@ const ranking = $derived(projects.data?.toSorted((a, b) => b.request_count - a.r
           </div>
         </section>
       {/if}
-      <OverviewTraffic scope="global" {overview} {series} {range} href={adminPath('stats') + windowQuery} />
       <OverviewList
         title={m.admin_overview_ranking()}
         query={projects}

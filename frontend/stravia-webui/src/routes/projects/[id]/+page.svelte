@@ -191,18 +191,19 @@ const detail = (id: string) => logs + '&interaction=' + encodeURIComponent(id)
     </section>
   {/if}
 
+  <OverviewTraffic scope="project" {overview} {series} {range} href={usage} />
   <div class="overview-layout">
     <div class="overview-column">
       <section class="route-section" aria-label={m.overview_project_access()}>
         <h2 class="route-section-title">{m.overview_project_access()}</h2>
-        <div class="grid border-y @min-[26rem]/route-page:grid-cols-2">
+        <div class="grid border-y @min-[26rem]/overview:grid-cols-2">
           {#each [{ task: 'models', label: m.project_models_title(), icon: BoxesIcon, count: models.error ? undefined : models.data?.length }, { task: 'api-keys', label: m.projects_tab_api_keys(), icon: KeyRoundIcon, count: keys.error ? undefined : (keys.data?.length ?? project.api_key_count) }] as entry (entry.task)}
             <a
-              class="group flex min-w-0 items-center gap-2.5 py-3 text-sm hover:text-primary not-first:border-t @min-[26rem]/route-page:first:pe-4 @min-[26rem]/route-page:not-first:border-s @min-[26rem]/route-page:not-first:border-t-0 @min-[26rem]/route-page:not-first:ps-4"
+              class="group flex min-w-0 items-center gap-2.5 py-3 text-sm hover:text-primary not-first:border-t @min-[26rem]/overview:first:pe-4 @min-[26rem]/overview:not-first:border-s @min-[26rem]/overview:not-first:border-t-0 @min-[26rem]/overview:not-first:ps-4"
               href={resolve(path(entry.task))}>
               <entry.icon class="size-4 shrink-0 text-muted-foreground" />
               <span class="group-hover:underline">{entry.label}</span>
-              <span class="ms-auto font-technical text-base font-medium tabular-nums">{formatNumber(entry.count)}</span>
+              <span class="ms-auto font-technical text-lg font-medium tabular-nums">{formatNumber(entry.count)}</span>
               <ArrowUpRightIcon class="size-3.5 shrink-0 text-muted-foreground" />
             </a>
           {/each}
@@ -263,12 +264,12 @@ const detail = (id: string) => logs + '&interaction=' + encodeURIComponent(id)
         <div class="mb-2 flex flex-wrap items-center justify-between gap-2">
           <h2 class="route-section-title">{m.projects_overview_budget()}</h2>
         </div>
-        <div class="flex flex-wrap justify-between gap-3 border-t pt-3 text-xs text-muted-foreground">
+        <div class="grid grid-cols-2 gap-3 border-t pt-3 text-sm text-muted-foreground">
           <div>
             {m.spend_spent()}
             <p class="mt-1 font-technical text-lg font-medium text-foreground wrap-anywhere">{budgetValue(spent)}</p>
           </div>
-          <div class="text-end">
+          <div>
             {m.projects_spend_limit()}
             <p class="mt-1 font-technical text-lg font-medium text-foreground wrap-anywhere">{budgetValue(limit)}</p>
           </div>
@@ -277,7 +278,10 @@ const detail = (id: string) => logs + '&interaction=' + encodeURIComponent(id)
           {#if spent != null && Number(limit) > 0}
             <div class="mt-2 h-1.5 overflow-hidden rounded-sm bg-muted" aria-hidden="true">
               <div
-                class={['h-full rounded-sm', exhausted ? 'bg-warning' : 'bg-primary']}
+                class={[
+                  'h-full rounded-sm transition-[width,background-color] duration-300 ease-out',
+                  exhausted ? 'bg-warning' : 'bg-primary',
+                ]}
                 style:width={`${Math.min(100, (Number(spent) * 100) / Number(limit))}%`}>
               </div>
             </div>
@@ -291,7 +295,6 @@ const detail = (id: string) => logs + '&interaction=' + encodeURIComponent(id)
         {/if}
         {#if currency.error}{@render failure(currency)}{/if}
       </section>
-      <OverviewTraffic scope="project" {overview} {series} {range} href={usage} />
       <OverviewList
         title={m.projects_overview_model_distribution()}
         query={distribution}
@@ -325,7 +328,7 @@ const detail = (id: string) => logs + '&interaction=' + encodeURIComponent(id)
   timestamp: number,
   tone: 'healthy' | 'warning' | 'error' | 'neutral',
 )}
-  <a class="@container/event block py-2 hover:text-primary" href={resolve(href)}>
+  <a class="overview-link @container/event block py-2.5 hover:text-primary" href={resolve(href)}>
     <div
       class="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 text-sm @min-[26rem]/event:grid-cols-[minmax(0,1fr)_auto_auto]">
       <span class="truncate" title={name}>{name}</span>

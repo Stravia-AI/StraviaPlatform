@@ -595,7 +595,7 @@ function selectMatch(match: CredentialMatch): void {
   <Tabs.Root
     bind:value={() => tab, selectTab}
     class={cn(
-      'relative min-w-0 gap-0 rounded-lg border bg-background',
+      'relative min-w-0 gap-0 overflow-hidden rounded-lg border bg-background',
       tab !== 'test' && 'credential-workspace route-table-workspace',
     )}>
     <div class="workspace-toolbar">

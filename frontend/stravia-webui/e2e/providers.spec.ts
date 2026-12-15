@@ -4008,6 +4008,34 @@ test('Provider connection draft confirms before tab switch, route leave and relo
   await expect(dialog).toHaveCount(0)
 })
 
+test('Tab keeps the API key and reveal button above wrapped connection actions', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 640 })
+  const provider = detailProvider('alpha', { vendor: 'openai-compatible', configured_credential_fields: [] })
+  await mockProviderDetail(page, [provider])
+  await page.goto('/providers/alpha?view=connection')
+  const key = page.getByLabel('API key', { exact: true })
+  const reveal = page.getByRole('button', { name: 'Show secret' })
+  const actions = page.locator('[data-editor-actions]')
+  await expect(key).toBeVisible()
+  await page.getByLabel('Connection name').focus()
+  await page.keyboard.press('Tab')
+  await expect(page.getByLabel('Base URL')).toBeFocused()
+  for (const control of [key, reveal]) {
+    await page.keyboard.press('Tab')
+    if (await page.locator('[data-slot="field-hint"]:focus').count()) await page.keyboard.press('Tab')
+    await expect(control).toBeFocused()
+    const field = (await control.boundingBox())!
+    const bar = (await actions.boundingBox())!
+    expect(field.y + field.height).toBeLessThanOrEqual(bar.y)
+    expect(
+      await control.evaluate((el) => {
+        const { x, y, width, height } = el.getBoundingClientRect()
+        return el.contains(document.elementFromPoint(x + width / 2, y + height / 2))
+      }),
+    ).toBe(true)
+  }
+})
+
 test('Provider connection actions stay in view and lock while saving, and a saved draft leaves without confirmation', async ({
   page,
 }) => {
@@ -4054,9 +4082,7 @@ test('Provider connection actions stay in view and lock while saving, and a save
   await expect(page.getByRole('alertdialog')).toHaveCount(0)
 })
 
-test('Provider connection form fills a centered 48rem column and shows the side status only with real status', async ({
-  page,
-}) => {
+test('Provider connection form centers the fields and optional status as one group', async ({ page }) => {
   await page.setViewportSize({ width: 2560, height: 1440 })
   const withStatus = detailProvider('status-provider', {
     vendor: 'openai-compatible',
@@ -4110,10 +4136,6 @@ test('Provider connection form fills a centered 48rem column and shows the side 
   expect(Math.abs(apiKeyBox.width - formBox.width)).toBeLessThanOrEqual(1)
   expect(apiKeyBox.y).toBeGreaterThanOrEqual(nameBox.y + nameBox.height)
   expect(labelBox.y + labelBox.height).toBeLessThanOrEqual(nameBox.y)
-  // 表单列在路由容器内居中，辅助栏不参与居中。
-  const route = (await page.locator('.route-page').boundingBox())!
-  expect(Math.abs(formBox.x - route.x - (route.x + route.width - formBox.x - formBox.width))).toBeLessThanOrEqual(1)
-
   // 说明只进问号：复述 label 的说明省略，真正的数据流向说明保留在问号里。
   const apiKeyField = page.locator('[data-slot="field"]').filter({ has: page.getByLabel('API key', { exact: true }) })
   await expect(apiKeyField.locator('[data-slot="field-hint"]')).toHaveCount(1)
@@ -4137,7 +4159,10 @@ test('Provider connection form fills a centered 48rem column and shows the side 
   await expect(aside).toContainText('weekly')
   await expect(aside).toContainText('Last model sync')
   const asideBox = (await aside.boundingBox())!
-  expect(asideBox.x).toBeGreaterThanOrEqual(formBox.x + formBox.width)
+  const route = (await page.locator('.route-page').boundingBox())!
+  expect(formBox.width).toBeGreaterThan(asideBox.width)
+  expect(asideBox.x).toBeGreaterThan(formBox.x + formBox.width)
+  expect(Math.abs(formBox.x - route.x - (route.x + route.width - asideBox.x - asideBox.width))).toBeLessThanOrEqual(1)
   expect(Math.abs(asideBox.y - formBox.y)).toBeLessThanOrEqual(40)
 
   // 没有任何真实状态时不显示辅助栏。
@@ -4147,6 +4172,11 @@ test('Provider connection form fills a centered 48rem column and shows the side 
   await page.goto('/providers/clean-provider?view=connection')
   await expect(page.getByRole('button', { name: 'Save connection' })).toBeVisible()
   await expect(page.getByRole('complementary', { name: 'Connection status' })).toHaveCount(0)
+  const cleanForm = (await form.boundingBox())!
+  expect(cleanForm.width).toBeLessThanOrEqual(48 * 16 + 1)
+  expect(Math.abs(cleanForm.x - route.x - (route.x + route.width - cleanForm.x - cleanForm.width))).toBeLessThanOrEqual(
+    1,
+  )
 })
 
 test('Provider connection form no longer carries a cost basis section', async ({ page }) => {

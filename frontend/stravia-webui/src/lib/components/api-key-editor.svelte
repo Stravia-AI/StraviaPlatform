@@ -16,6 +16,7 @@ import { displayCurrency, formatAmount } from '#lib/money.js'
 import type { ApiKey, Project, UpdateApiKey } from '#lib/types.js'
 import DraftDiscardDialog from '#lib/components/draft-discard-dialog.svelte'
 import ExtensionSlot from '#lib/components/extension-slot.svelte'
+import EditorActions from '#lib/components/editor-actions.svelte'
 import PageHeader from '#lib/components/page-header.svelte'
 import RoutePage from '#lib/components/route-page.svelte'
 import SettingRow from '#lib/components/setting-row.svelte'
@@ -230,171 +231,188 @@ async function saveKey(moveConfirmed = false): Promise<void> {
 </script>
 
 {#snippet keyFields()}
-  <Field.Group>
-    <Field.Field>
-      <Field.Label for="api-key-name">{m.common_name()}</Field.Label>
-      <Input id="api-key-name" bind:value={form.name} required />
-    </Field.Field>
-    {#if !project}
-      <Field.Field>
-        <Field.Label for="api-key-project" hint={m.api_key_editor_project_hint()}>
-          {m.api_key_editor_project()}
-        </Field.Label>
-        <Select.Root
-          type="single"
-          value={form.projectId}
-          onValueChange={(value: string) => {
-            if (value) form.projectId = value
-          }}>
-          <Select.Trigger id="api-key-project" class="w-full">
-            <span class="truncate">{selectedProjectLabel}</span>
-          </Select.Trigger>
-          <Select.Content>
-            {#each projects as project (project.id)}
-              <Select.Item value={project.id} label={project.name}>
-                <span>{project.name}</span>
-                {#if project.is_default}
-                  <span class="ms-2 text-xs text-muted-foreground">({m.projects_default_badge()})</span>
-                {/if}
-              </Select.Item>
-            {/each}
-          </Select.Content>
-        </Select.Root>
-        {#if changingProject}
-          <Field.Description role="status" id="api-key-history-reset">
-            {m.api_key_editor_history_recall_reset()}
-          </Field.Description>
+  <div
+    class="grid min-w-0 grid-cols-1 items-start gap-6 @min-[64rem]/key-editor:grid-cols-[minmax(0,3fr)_minmax(0,2fr)] @min-[64rem]/key-editor:gap-8">
+    <section class="route-section" aria-labelledby="key-basics">
+      <h2 class="route-section-title" id="key-basics">{m.projects_basics()}</h2>
+      <Field.Group class="gap-4">
+        <Field.Field>
+          <Field.Label for="api-key-name">{m.common_name()}</Field.Label>
+          <Input id="api-key-name" bind:value={form.name} required />
+        </Field.Field>
+        {#if !project}
+          <Field.Field>
+            <Field.Label for="api-key-project" hint={m.api_key_editor_project_hint()}>
+              {m.api_key_editor_project()}
+            </Field.Label>
+            <Select.Root
+              type="single"
+              value={form.projectId}
+              onValueChange={(value: string) => {
+                if (value) form.projectId = value
+              }}>
+              <Select.Trigger id="api-key-project" class="w-full">
+                <span class="truncate">{selectedProjectLabel}</span>
+              </Select.Trigger>
+              <Select.Content>
+                {#each projects as project (project.id)}
+                  <Select.Item value={project.id} label={project.name}>
+                    <span>{project.name}</span>
+                    {#if project.is_default}
+                      <span class="ms-2 text-xs text-muted-foreground">({m.projects_default_badge()})</span>
+                    {/if}
+                  </Select.Item>
+                {/each}
+              </Select.Content>
+            </Select.Root>
+            {#if changingProject}
+              <Field.Description role="status" id="api-key-history-reset">
+                {m.api_key_editor_history_recall_reset()}
+              </Field.Description>
+            {/if}
+          </Field.Field>
         {/if}
-      </Field.Field>
-    {/if}
-    {#if !apiKey}
-      <SettingRow
-        title={m.api_key_editor_custom_api_key()}
-        hint={m.api_key_editor_custom_api_key_help()}
-        layout="inline"
-        class="py-0">
-        {#snippet children({ titleId })}
-          <Switch id="api-key-custom" aria-labelledby={titleId} bind:checked={form.customKey} />
-        {/snippet}
-      </SettingRow>
-    {/if}
-    {#if apiKey || form.customKey}
-      <Field.Field>
-        <Field.Label for="api-key-secret" hint={m.api_key_editor_api_key_help()}>
-          {m.api_key_editor_api_key()}
-        </Field.Label>
-        <div class="w-full min-w-0">
-          <SecretInput
-            id="api-key-secret"
-            class="font-technical"
-            bind:value={form.key}
-            resetKey={secretResetKey}
-            showLabel={m.api_key_editor_show_api_key()}
-            hideLabel={m.api_key_editor_hide_api_key()}
-            autocomplete="off"
-            required>
-            {#snippet actions()}
-              <InputGroup.Button type="button" onclick={copyFormKey} disabled={!form.key}>
-                <CopyIcon data-icon="inline-start" />{m.common_copy()}
-              </InputGroup.Button>
+        {#if !apiKey}
+          <SettingRow
+            title={m.api_key_editor_custom_api_key()}
+            hint={m.api_key_editor_custom_api_key_help()}
+            layout="inline"
+            class="py-0">
+            {#snippet children({ titleId })}
+              <Switch id="api-key-custom" aria-labelledby={titleId} bind:checked={form.customKey} />
             {/snippet}
-          </SecretInput>
+          </SettingRow>
+        {/if}
+        {#if apiKey || form.customKey}
+          <Field.Field class="motion-safe:animate-in motion-safe:fade-in motion-safe:duration-150">
+            <Field.Label for="api-key-secret" hint={m.api_key_editor_api_key_help()}>
+              {m.api_key_editor_api_key()}
+            </Field.Label>
+            <div class="w-full min-w-0">
+              <SecretInput
+                id="api-key-secret"
+                class="font-technical"
+                bind:value={form.key}
+                resetKey={secretResetKey}
+                showLabel={m.api_key_editor_show_api_key()}
+                hideLabel={m.api_key_editor_hide_api_key()}
+                autocomplete="off"
+                required>
+                {#snippet actions()}
+                  <InputGroup.Button type="button" onclick={copyFormKey} disabled={!form.key}>
+                    <CopyIcon data-icon="inline-start" />{m.common_copy()}
+                  </InputGroup.Button>
+                {/snippet}
+              </SecretInput>
+            </div>
+          </Field.Field>
+        {/if}
+      </Field.Group>
+      <div class="mt-3 flex min-w-0 flex-col border-t">
+        {#if apiKey}
+          <SettingRow title={m.common_enabled_status()} layout="inline">
+            {#snippet children({ titleId })}
+              <Switch id="api-key-enabled" aria-labelledby={titleId} bind:checked={form.enabled} />
+            {/snippet}
+          </SettingRow>
+        {/if}
+        <SettingRow
+          title={m.api_key_editor_transparent_injection()}
+          description={m.api_key_editor_transparent_injection_help()}
+          layout="inline">
+          {#snippet children({ titleId, descriptionId })}
+            <Switch
+              id="api-key-transparent-injection"
+              aria-labelledby={titleId}
+              aria-describedby={descriptionId}
+              bind:checked={form.transparentInjectionEnabled} />
+          {/snippet}
+        </SettingRow>
+        <SettingRow
+          title={m.api_key_editor_history_recall()}
+          description={m.api_key_editor_history_recall_risk()}
+          hint={m.api_key_editor_history_recall_help()}
+          layout="inline">
+          {#snippet children({ titleId, descriptionId })}
+            <Switch
+              id="api-key-history-recall"
+              aria-labelledby={titleId}
+              aria-describedby={changingProject ? 'api-key-history-reset' : descriptionId}
+              checked={historyRecallEnabled}
+              disabled={changingProject}
+              onCheckedChange={(checked: boolean) => (form.historyRecallEnabled = checked)} />
+          {/snippet}
+        </SettingRow>
+      </div>
+    </section>
+    <section
+      class="route-section border-t pt-5 @min-[64rem]/key-editor:border-s @min-[64rem]/key-editor:border-t-0 @min-[64rem]/key-editor:pt-0 @min-[64rem]/key-editor:ps-6"
+      aria-labelledby="key-quotas">
+      <h2 class="route-section-title" id="key-quotas">{m.projects_quotas()}</h2>
+      <Field.Group class="gap-4">
+        <Field.Field size="number">
+          <Field.Label for="api-key-rpm-limit" hint={m.api_key_editor_rpm_limit_help()}>
+            {m.api_key_editor_requests_per_minute()}
+          </Field.Label>
+          <InputGroup.Root>
+            <InputGroup.Input
+              id="api-key-rpm-limit"
+              bind:value={form.rpmLimit}
+              min="1"
+              step="1"
+              type="number"
+              placeholder={m.api_key_editor_unlimited()} />
+            <InputGroup.Addon align="inline-end">
+              <InputGroup.Text class="font-technical text-xs">{m.api_key_editor_rpm_unit()}</InputGroup.Text>
+            </InputGroup.Addon>
+          </InputGroup.Root>
+        </Field.Field>
+        <Field.Field size="setting" data-invalid={spendLimitIssue ? true : undefined}>
+          <Field.Label for="api-key-spend-limit" hint={m.spend_limit_help()}>{m.spend_limit()}</Field.Label>
+          <InputGroup.Root>
+            <InputGroup.Addon align="inline-start">
+              <InputGroup.Text class="font-technical">{display.symbol}</InputGroup.Text>
+            </InputGroup.Addon>
+            <InputGroup.Input
+              id="api-key-spend-limit"
+              bind:value={form.spendLimit}
+              inputmode="decimal"
+              class="font-technical"
+              placeholder={m.api_key_editor_unlimited()}
+              autocomplete="off" />
+          </InputGroup.Root>
+          <Field.Description>{m.spend_limit_admission_help()}</Field.Description>
+          {#if spendLimitIssue && form.spendLimit.length > 0}
+            <Field.FieldError>{spendLimitIssue}</Field.FieldError>
+          {/if}
+        </Field.Field>
+        <Field.Field size="datetime">
+          <Field.Label for="api-key-expires" hint={m.api_key_editor_never_expires_placeholder()}>
+            {m.api_key_editor_expires()}
+          </Field.Label>
+          <Input id="api-key-expires" bind:value={form.expiresAt} type="datetime-local" />
+        </Field.Field>
+      </Field.Group>
+      {#if apiKey}
+        <div class="mt-4 flex min-w-0 flex-col border-t">
+          <SettingRow title={m.spend_spent()} value={spentLabel} layout="inline" />
+          <SettingRow title={m.spend_last_reset()} value={lastResetLabel} layout="inline" />
+          <SettingRow title={m.spend_reset()} layout="inline">
+            {#snippet children({ titleId })}
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                aria-describedby={titleId}
+                disabled={resettingSpend}
+                onclick={() => (resetConfirmOpen = true)}>
+                {#if resettingSpend}<Spinner data-icon="inline-start" />{/if}{m.spend_reset()}
+              </Button>
+            {/snippet}
+          </SettingRow>
         </div>
-      </Field.Field>
-    {/if}
-    <Field.Field size="number">
-      <Field.Label for="api-key-rpm-limit" hint={m.api_key_editor_rpm_limit_help()}>
-        {m.api_key_editor_requests_per_minute()}
-      </Field.Label>
-      <InputGroup.Root>
-        <InputGroup.Input
-          id="api-key-rpm-limit"
-          bind:value={form.rpmLimit}
-          min="1"
-          step="1"
-          type="number"
-          placeholder={m.api_key_editor_unlimited()} />
-        <InputGroup.Addon align="inline-end">
-          <InputGroup.Text class="font-technical text-xs">{m.api_key_editor_rpm_unit()}</InputGroup.Text>
-        </InputGroup.Addon>
-      </InputGroup.Root>
-    </Field.Field>
-    <Field.Field data-invalid={spendLimitIssue ? true : undefined}>
-      <Field.Label for="api-key-spend-limit" hint={m.spend_limit_help()}>{m.spend_limit()}</Field.Label>
-      <InputGroup.Root>
-        <InputGroup.Addon align="inline-start">
-          <InputGroup.Text class="font-technical">{display.symbol}</InputGroup.Text>
-        </InputGroup.Addon>
-        <InputGroup.Input
-          id="api-key-spend-limit"
-          bind:value={form.spendLimit}
-          inputmode="decimal"
-          class="font-technical"
-          placeholder={m.api_key_editor_unlimited()}
-          autocomplete="off" />
-      </InputGroup.Root>
-      <Field.Description>{m.spend_limit_admission_help()}</Field.Description>
-      {#if spendLimitIssue && form.spendLimit.length > 0}
-        <Field.FieldError>{spendLimitIssue}</Field.FieldError>
       {/if}
-    </Field.Field>
-    <Field.Field size="datetime">
-      <Field.Label for="api-key-expires" hint={m.api_key_editor_never_expires_placeholder()}>
-        {m.api_key_editor_expires()}
-      </Field.Label>
-      <Input id="api-key-expires" bind:value={form.expiresAt} type="datetime-local" />
-    </Field.Field>
-  </Field.Group>
-  <div class="mt-2 flex flex-col">
-    {#if apiKey}
-      <SettingRow title={m.spend_spent()} value={spentLabel} layout="inline" />
-      <SettingRow title={m.spend_last_reset()} value={lastResetLabel} layout="inline" />
-      <SettingRow title={m.spend_reset()} layout="inline">
-        {#snippet children({ titleId })}
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            aria-describedby={titleId}
-            disabled={resettingSpend}
-            onclick={() => (resetConfirmOpen = true)}>
-            {#if resettingSpend}<Spinner data-icon="inline-start" />{/if}{m.spend_reset()}
-          </Button>
-        {/snippet}
-      </SettingRow>
-      <SettingRow title={m.common_enabled_status()} layout="inline">
-        {#snippet children({ titleId })}
-          <Switch id="api-key-enabled" aria-labelledby={titleId} bind:checked={form.enabled} />
-        {/snippet}
-      </SettingRow>
-    {/if}
-    <SettingRow
-      title={m.api_key_editor_transparent_injection()}
-      description={m.api_key_editor_transparent_injection_help()}
-      layout="inline">
-      {#snippet children({ titleId, descriptionId })}
-        <Switch
-          id="api-key-transparent-injection"
-          aria-labelledby={titleId}
-          aria-describedby={descriptionId}
-          bind:checked={form.transparentInjectionEnabled} />
-      {/snippet}
-    </SettingRow>
-    <SettingRow
-      title={m.api_key_editor_history_recall()}
-      description={m.api_key_editor_history_recall_risk()}
-      hint={m.api_key_editor_history_recall_help()}
-      layout="inline">
-      {#snippet children({ titleId, descriptionId })}
-        <Switch
-          id="api-key-history-recall"
-          aria-labelledby={titleId}
-          aria-describedby={changingProject ? 'api-key-history-reset' : descriptionId}
-          checked={historyRecallEnabled}
-          disabled={changingProject}
-          onCheckedChange={(checked: boolean) => (form.historyRecallEnabled = checked)} />
-      {/snippet}
-    </SettingRow>
+    </section>
   </div>
 {/snippet}
 
@@ -421,28 +439,27 @@ async function saveKey(moveConfirmed = false): Promise<void> {
 
 {#snippet editorForm(pageMode: boolean)}
   <form
-    class={pageMode ? 'flex flex-1 flex-col gap-6' : 'route-overlay-form'}
+    class={pageMode ? 'flex min-w-0 flex-1 flex-col gap-6' : 'route-overlay-form'}
     onsubmit={(event) => {
       event.preventDefault()
       void saveKey()
     }}>
     {#if pageMode}
       <!-- 保存中整组字段只读：fieldset[disabled] 同时锁定输入框、开关与选择器。 -->
-      <fieldset class="m-0 flex min-w-0 flex-col gap-6 border-0 p-0" disabled={saving}>
+      <fieldset class="@container/key-editor m-0 min-w-0 border-0 p-0" disabled={saving}>
         {@render keyFields()}
       </fieldset>
       {@render mcpPolicySlot()}
-      <div
-        class="sticky bottom-0 z-20 mt-auto flex translate-y-2 justify-end gap-2 border-t bg-background py-2 after:absolute after:inset-x-0 after:top-full after:h-2 after:bg-background after:content-['']">
+      <EditorActions>
         <Button href={resolve('admin/api-keys')} variant="outline" disabled={saving}>{m.common_cancel()}</Button>
 
         <Button type="submit" disabled={saving}>
           {#if saving}<Spinner data-icon="inline-start" />{/if}{m.api_key_editor_save_api_key()}
         </Button>
-      </div>
+      </EditorActions>
     {:else}
       <div class="route-overlay-body">
-        <fieldset class="m-0 flex min-w-0 flex-col gap-6 border-0 p-0" disabled={saving}>
+        <fieldset class="@container/key-editor m-0 min-w-0 border-0 p-0" disabled={saving}>
           {@render keyFields()}
         </fieldset>
         {@render mcpPolicySlot()}
@@ -459,7 +476,7 @@ async function saveKey(moveConfirmed = false): Promise<void> {
 {/snippet}
 
 {#if presentation === 'page'}
-  <RoutePage variant="settings">
+  <RoutePage variant="settings" class="@min-[64rem]/shell-content:[--route-column-width:76rem]">
     <PageHeader title={apiKey?.name.trim() || apiKey?.id || m.api_key_editor_edit_api_key()} />
     {@render editorForm(true)}
   </RoutePage>

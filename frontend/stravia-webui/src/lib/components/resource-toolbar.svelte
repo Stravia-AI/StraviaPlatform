@@ -118,9 +118,9 @@ function rememberPosition(node: HTMLElement) {
     aria-pressed={option.selected}
     aria-label={option.label + ' ' + option.count}
     class={cn(
-      'h-auto max-w-full gap-1.5 border-border px-2 py-1 text-xs leading-4 whitespace-normal text-muted-foreground aria-pressed:border-primary/60 aria-pressed:bg-accent aria-pressed:text-accent-foreground',
+      'h-auto max-w-full gap-1.5 border-input px-2 py-1 text-xs leading-4 whitespace-normal text-muted-foreground aria-pressed:border-primary/60 aria-pressed:bg-accent aria-pressed:text-accent-foreground',
       inPanel ? (narrow ? 'min-h-10' : 'min-h-7') : 'min-h-(--resource-condition-height)',
-      !inPanel && 'bg-transparent dark:bg-transparent',
+      !inPanel && 'shadow-none',
       narrow && !inPanel && 'px-1.5',
     )}
     disabled={!option.count && !option.selected}
@@ -148,7 +148,7 @@ function rememberPosition(node: HTMLElement) {
       </Button>
     </div>
   </div>
-  <div class="flex min-h-0 flex-col gap-4 overflow-y-auto p-4">
+  <div class="flex min-h-0 flex-col gap-4 overflow-y-auto overscroll-contain p-4">
     {#each groups as group (group.id)}
       <fieldset class="min-w-0">
         <legend class="mb-1.5 text-xs font-medium">{group.label}</legend>
@@ -180,7 +180,7 @@ function rememberPosition(node: HTMLElement) {
     {/each}
   </div>
   <div
-    class="flex flex-wrap items-center justify-between gap-2 border-t px-4 pt-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))]">
+    class="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t px-4 pt-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))]">
     <Button variant="ghost" disabled={!selected} onclick={search.reset}>{m.resource_reset()}</Button>
     <Button onclick={() => (open = false)}>{m.resource_view({ count: search.rows.length })}</Button>
   </div>
@@ -198,7 +198,9 @@ function rememberPosition(node: HTMLElement) {
       narrow && (before ? 'basis-full' : 'basis-44'),
     )}>
     {#key search.view}
-      <InputGroup.Root aria-label={label} class={narrow ? 'h-9' : 'h-(--resource-control-height)'}>
+      <InputGroup.Root
+        aria-label={label}
+        class={cn('@container/search', narrow ? 'h-9' : 'h-(--resource-control-height)')}>
         <InputGroup.Input
           class="text-sm"
           bind:ref={input}
@@ -230,7 +232,9 @@ function rememberPosition(node: HTMLElement) {
             </InputGroup.Button>
           </InputGroup.Addon>
         {:else if !narrow}
-          <InputGroup.Addon align="inline-end"><kbd class="rounded-sm border px-1.5 text-xs">/</kbd></InputGroup.Addon>
+          <InputGroup.Addon align="inline-end" class="hidden @3xs/search:flex">
+            <kbd class="rounded-sm border bg-muted px-1.5 text-xs">/</kbd>
+          </InputGroup.Addon>
         {/if}
       </InputGroup.Root>
     {/key}
@@ -294,7 +298,9 @@ function rememberPosition(node: HTMLElement) {
         {/if}
       </div>
     {/if}
-    <span role="status" class={cn('ms-auto text-xs text-muted-foreground tabular-nums', narrow && 'text-[0.6875rem]')}>
+    <span
+      role="status"
+      class={cn('ms-auto text-xs whitespace-nowrap text-muted-foreground tabular-nums', narrow && 'text-[0.6875rem]')}>
       {search.active
         ? m.resource_matches({ count: search.rows.length, total: search.total })
         : m.resource_count({ total: search.total })}

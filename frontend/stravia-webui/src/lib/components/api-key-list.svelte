@@ -412,9 +412,11 @@ async function deleteKey(): Promise<void> {
     {:else}
       {m.api_keys_requests({ count: formatNumber(stats.request_count) })}
       {#if stats.last_used_at}
-        · {m.api_keys_last_used({
-          time: formatMonthDay(stats.last_used_at) + ' ' + formatMinuteTime(stats.last_used_at),
-        })}{/if}
+        <span class="inline-block max-w-full">
+          · {m.api_keys_last_used({
+            time: formatMonthDay(stats.last_used_at) + ' ' + formatMinuteTime(stats.last_used_at),
+          })}
+        </span>{/if}
     {/if}
   </span>
 {/snippet}
@@ -473,7 +475,9 @@ async function deleteKey(): Promise<void> {
     title={m.api_keys_api_keys()}
     actions={!resourcesEmpty && (project || filterProjectId || apiKeys.length) ? createKeyAction : undefined} />
 
-  <section class={['route-section', !resourcesEmpty && 'route-table-workspace']} aria-labelledby="api-key-table-title">
+  <section
+    class={['route-section', !resourcesEmpty && 'route-table-workspace gap-3']}
+    aria-labelledby="api-key-table-title">
     <h2 id="api-key-table-title" class="sr-only">{m.api_keys_client_credentials()}</h2>
 
     {#if activityQuery.error && apiKeys.length}
@@ -499,17 +503,17 @@ async function deleteKey(): Promise<void> {
           </div>{/each}
       </div>
     {:else if resourcesEmpty}
-      <Empty.Root class="mx-auto my-auto w-full max-w-xl py-10">
+      <Empty.Root class="mx-auto my-auto w-full max-w-xl border-0 py-10">
         <Empty.Header><Empty.Title>{m.api_keys_no_api_keys_created()}</Empty.Title></Empty.Header><Empty.Content>
           <Button onclick={openCreate}>{m.api_keys_create_first_api_key()}</Button>
         </Empty.Content>
       </Empty.Root>
     {:else if apiKeysQuery.data && !apiKeys.length}
-      <Empty.Root><Empty.Header><Empty.Title>{m.api_keys_no_matches()}</Empty.Title></Empty.Header></Empty.Root>
+      <Empty.Root class="border-0">
+        <Empty.Header><Empty.Title>{m.api_keys_no_matches()}</Empty.Title></Empty.Header>
+      </Empty.Root>
     {:else if apiKeysQuery.data !== undefined}
-      <div class="mb-3">
-        <ResourceToolbar {search} {table} columns="table" label={m.api_keys_search()} />
-      </div>
+      <ResourceToolbar {search} {table} columns="table" label={m.api_keys_search()} />
       {#snippet empty()}<ResourceNoResults {search} />{/snippet}
       <div class="route-desktop-table min-h-0 flex-1">
         <DataTable

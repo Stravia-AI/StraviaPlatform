@@ -699,10 +699,8 @@ test.describe('touch settings', () => {
       const queue = page.getByRole('heading', { name: 'Rate-limit queueing (RPM)' })
       await expect(queue).toBeInViewport({ ratio: 1 })
       expect((await queue.boundingBox())!.y).toBeGreaterThan(tabs.y + tabs.height)
-      await page.getByRole('button', { name: 'Jump to section' }).tap()
-      await page.getByRole('menuitem', { name: 'Diagnostics' }).tap()
       const diagnostics = page.getByRole('heading', { name: 'Diagnostics', exact: true })
-      await expect(diagnostics).toBeFocused()
+      await diagnostics.scrollIntoViewIfNeeded()
       await expect(diagnostics).toBeInViewport({ ratio: 1 })
       const download = page.getByRole('button', { name: 'Download performance data' })
       await download.scrollIntoViewIfNeeded()
@@ -711,6 +709,29 @@ test.describe('touch settings', () => {
     })
   }
 })
+
+for (const locale of ['en-US', 'zh-CN'] as const) {
+  test(`diagnostics storage totals stay visible beside the clear action (${locale})`, async ({ page }) => {
+    await page.addInitScript((language) => localStorage.setItem('stravia-locale', language), locale)
+    await page.setViewportSize({ width: 320, height: 640 })
+    await page.goto('/admin/settings?view=advanced')
+    const summary = page.getByText(locale === 'zh-CN' ? /^滚动 .*已固化 .*条错误/ : /^Rolling .*Pinned .*errors/)
+    const clear = page.getByRole('button', { name: locale === 'zh-CN' ? /清除 Debug/ : 'Clear debug data' })
+    await expect(summary).toBeVisible()
+    await expect(clear).toBeVisible()
+    for (const width of [320, 390]) {
+      await page.setViewportSize({ width, height: 640 })
+      const text = (await summary.boundingBox())!
+      const action = (await clear.boundingBox())!
+      expect(text.x + text.width).toBeLessThanOrEqual(width)
+      expect(text.y + text.height).toBeLessThanOrEqual(action.y + 1)
+      expect(action.x + action.width).toBeLessThanOrEqual(width)
+      expect(
+        await summary.evaluate((el) => el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight),
+      ).toBe(true)
+    }
+  })
+}
 
 test('large text keeps diagnostics actions readable in the narrowest settings column', async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 540 })
@@ -721,32 +742,6 @@ test('large text keeps diagnostics actions readable in the narrowest settings co
   await expect(download).toBeInViewport({ ratio: 1 })
   const main = page.getByRole('main')
   expect(await main.evaluate((node) => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(1)
-})
-
-test('keyboard jumps reach visible sections without discarding inline drafts or exposing desktop groups', async ({
-  page,
-}) => {
-  await page.setViewportSize({ width: 320, height: 480 })
-  await page.goto('/admin/settings?view=data')
-  const retention = page.getByRole('spinbutton', { name: 'Retention period (days)' })
-  await retention.fill('30')
-  const jump = page.getByRole('button', { name: 'Jump to section' })
-  await jump.press('Enter')
-  await expect(page.getByRole('menu')).toBeVisible()
-  await page.keyboard.press('Escape')
-  await expect(jump).toBeFocused()
-  await jump.press('Enter')
-  await expect(page.getByRole('menuitem')).toHaveText(['History retention', 'Files and uploads'])
-  await page.keyboard.press('End')
-  await page.keyboard.press('Enter')
-  const files = page.getByRole('heading', { name: 'Files and uploads', exact: true })
-  await expect(files).toBeFocused()
-  await expect(files).toBeInViewport({ ratio: 1 })
-  await expect(retention).toHaveValue('30')
-  await retention.press('Escape')
-  await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Network' }).click()
-  await expect(page.getByRole('heading', { name: 'Proxy', exact: true })).toBeInViewport({ ratio: 1 })
-  await expect(jump).toHaveCount(0)
 })
 
 test('hosts without administrator credentials still offer personal preferences', async ({ page }) => {

@@ -326,7 +326,7 @@ async function executePurge(
   <div
     data-slot="runtime-root-migration-progress"
     aria-live="polite"
-    class="flex flex-col gap-2 border-t border-border/60 bg-muted/20 px-4 py-3">
+    class="flex flex-col gap-2 rounded-b-lg border-t border-border/60 bg-muted/20 px-4 py-3">
     <div class="flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
       <StatusIndicator compact tone="warning" label={migrationStageText} />
       {#if activeMigrationProgress && activeMigrationProgress.total_bytes != null && activeMigrationProgress.total_bytes > 0}
@@ -440,7 +440,7 @@ async function executePurge(
         <div
           data-slot="worker-runtime-operation-notice"
           role="status"
-          class="flex flex-wrap items-center gap-2 border-t border-border/60 bg-muted/20 px-4 py-2.5 text-xs text-muted-foreground">
+          class="flex flex-wrap items-center gap-2 rounded-b-lg border-t border-border/60 bg-muted/20 px-4 py-2.5 text-xs text-muted-foreground">
           <StatusIndicator
             compact
             tone="warning"

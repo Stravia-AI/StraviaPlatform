@@ -179,7 +179,7 @@ async function openUsage(page: Page) {
 const lastRequest = (requests: URL[], endpoint: string, match: (url: URL) => boolean) =>
   requests.findLast((url) => url.pathname.endsWith(`/${endpoint}`) && match(url))
 
-test('a slow model report does not block the summary or keyboard navigation to details', async ({ page }) => {
+test('a slow model report does not block the summary or detail sections', async ({ page }) => {
   await prepareApp(page)
   await stubStats(page)
   const models = Promise.withResolvers<void>()
@@ -191,10 +191,8 @@ test('a slow model report does not block the summary or keyboard navigation to d
   await page.goto('/stats')
   try {
     await expect(page.getByText('600', { exact: true })).toBeVisible()
-    const jump = page.getByRole('combobox', { name: 'Jump to metric' })
-    await jump.selectOption({ label: 'API Key usage' })
     const heading = page.getByRole('heading', { name: 'API Key usage' })
-    await expect(heading).toBeFocused()
+    await heading.scrollIntoViewIfNeeded()
     await expect(heading).toBeInViewport()
     await expect(region(page, 'Models')).not.toContainText('No model traffic')
   } finally {
@@ -203,19 +201,14 @@ test('a slow model report does not block the summary or keyboard navigation to d
   await expect(region(page, 'Models')).toContainText('Everyday model')
 })
 
-test('the metric picker follows the visible model media breakdown across scope and layout changes', async ({
-  page,
-}) => {
+test('the model media breakdown follows scope and layout changes', async ({ page }) => {
   await prepareApp(page)
   await stubStats(page, 7)
   await page.setViewportSize({ width: 390, height: 844 })
   await page.goto('/stats')
   const name = 'Model media usage'
-  const jump = page.getByRole('combobox', { name: 'Jump to metric' })
-  const option = jump.getByRole('option', { name })
-  await jump.selectOption({ label: name })
   const heading = page.getByRole('heading', { name })
-  await expect(heading).toBeFocused()
+  await heading.scrollIntoViewIfNeeded()
   await expect(heading).toBeInViewport()
   await expect(region(page, name)).toContainText('7 images')
 
@@ -223,10 +216,8 @@ test('the metric picker follows the visible model media breakdown across scope a
   await tableRow(page, 'Providers', 'Alpha').click()
   await expect(region(page, 'Upstream success')).toBeVisible()
   await expect(heading).toHaveCount(0)
-  await expect(option).toHaveCount(0)
   await page.getByRole('button', { name: 'Clear selection' }).click()
-  await jump.selectOption({ label: name })
-  await expect(heading).toBeFocused()
+  await heading.scrollIntoViewIfNeeded()
   await expect(heading).toBeInViewport()
   await expect(tableRow(page, name, 'Everyday model')).toContainText('7')
 })

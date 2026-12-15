@@ -1,9 +1,9 @@
 import { cubicOut } from 'svelte/easing'
 import { prefersReducedMotion, Tween } from 'svelte/motion'
 
-/** 数据切换时图形补间的时长；先快后慢、不回弹，符合 DESIGN.md 对动效“快速、可预测”的要求。 */
+/** 数据切换时图形补间的时长；先快后慢、不回弹，保持动效快速、可预测。 */
 export const CHART_MOTION_MS = 300
-/** 悬停高亮属于控件反馈，沿用 DESIGN.md 的 140ms。 */
+/** 悬停高亮属于控件反馈，使用 140ms。 */
 export const CHART_FOCUS_MS = 140
 
 /**

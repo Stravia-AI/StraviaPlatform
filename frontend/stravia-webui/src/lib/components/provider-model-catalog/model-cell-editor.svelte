@@ -170,8 +170,8 @@ async function save(selection?: ProviderModelSelectionPolicy): Promise<void> {
         type="button"
         variant="ghost"
         class={[
-          'w-full min-w-0 justify-start whitespace-normal text-left',
-          compact && 'h-auto min-h-7 gap-1.5 px-1.5 py-0.5',
+          'h-auto min-h-6 w-fit max-w-full justify-start rounded-md px-1.5 py-0.5 text-left whitespace-normal focus-visible:outline-offset-1',
+          compact ? 'min-h-7 gap-1.5' : '-mx-1.5',
         ]}
         aria-label={`${label} ${model.id}`}>
         {@render children()}

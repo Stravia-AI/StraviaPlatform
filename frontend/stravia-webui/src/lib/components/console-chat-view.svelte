@@ -462,8 +462,8 @@ async function submitEdit(id: string) {
 <svelte:head><title>{title} · Stravia</title></svelte:head>
 <RoutePage variant="reading" bind:ref={surface}>
   {#if isTauri}<DesktopPortNotice />{/if}
-  <header class="flex min-w-0 items-center gap-2">
-    <h1 class="min-w-0 flex-1 truncate text-base font-medium" title={heading}>{heading}</h1>
+  <header class="flex min-w-0 items-center gap-2 border-b pb-3">
+    <h1 class="min-w-0 flex-1 truncate font-structural text-base font-semibold" title={heading}>{heading}</h1>
     <div class="flex shrink-0 items-center gap-1">
       {@render iconAction(m.console_chat_new(), SquarePenIcon, () => void newConversation())}
       <ConsoleChatActions {conversation} />

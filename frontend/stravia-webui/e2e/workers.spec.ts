@@ -274,6 +274,30 @@ test.describe('touch', () => {
   })
 })
 
+test('Tab keeps worker notes and policy controls above unsaved actions', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 640 })
+  await openWorkers(page)
+  await page.goto('/admin/workers/edge-a?view=settings')
+  await page.locator('#worker-edit-tags').fill('team')
+  const actions = page.locator('[data-editor-actions]')
+  await expect(actions.getByRole('button', { name: '取消' })).toBeEnabled()
+  for (const id of [
+    'worker-edit-notes',
+    'worker-policy-max-tasks',
+    'worker-policy-max-sessions',
+    'worker-policy-max-vram',
+    'worker-policy-idle-unload',
+    'worker-policy-keep-warm',
+  ]) {
+    await page.keyboard.press('Tab')
+    if (await page.locator('[data-slot="field-hint"]:focus').count()) await page.keyboard.press('Tab')
+    const control = page.locator(`#${id}`)
+    await expect(control).toBeFocused()
+    const field = (await control.boundingBox())!
+    expect(field.y + field.height, id).toBeLessThanOrEqual((await actions.boundingBox())!.y)
+  }
+})
+
 test('empty worker registry offers enrollment, not search recovery', async ({ page }) => {
   await openWorkers(page, [])
   await expect(page.getByText('暂无已注册的执行节点')).toBeVisible()

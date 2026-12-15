@@ -29,6 +29,7 @@ import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
 import type { DataTableRowPointerEvent } from '#lib/components/ui/data-table/index.js'
 import * as DropdownMenu from '#lib/components/ui/dropdown-menu/index.js'
+import * as Empty from '#lib/components/ui/empty/index.js'
 import * as Field from '#lib/components/ui/field/index.js'
 import { Input } from '#lib/components/ui/input/index.js'
 import * as Sheet from '#lib/components/ui/sheet/index.js'
@@ -214,7 +215,10 @@ async function confirmDelete(): Promise<void> {
   </div>
 {/snippet}
 
-<RoutePage variant={governance ? 'table' : 'workspace'} resource={governance ? 'list' : 'entry'}>
+<RoutePage
+  variant={governance ? 'table' : 'workspace'}
+  resource={governance ? 'list' : 'entry'}
+  empty={!projectsQuery.isPending && !projectsQuery.error && !projects.length}>
   <PageHeader {title} actions={createAction} />
 
   {#if page.url.searchParams.has('unavailable')}<p role="alert">{m.projects_unavailable()}</p>{/if}
@@ -235,7 +239,11 @@ async function confirmDelete(): Promise<void> {
         {/each}
       </div>
     {:else if !projects.length && !projectsQuery.error}
-      <p class="text-sm text-muted-foreground">{m.projects_none_available()}</p>
+      <Empty.Root class="mx-auto my-auto w-full max-w-xl border-0 py-10">
+        <Empty.Header>
+          <Empty.Title>{m.projects_none_available()}</Empty.Title>
+        </Empty.Header>
+      </Empty.Root>
     {:else if projects.length && !governance}
       <ProjectEntryList {projects} {recent} {detailPath} onRowClick={handleRowClick} />
     {:else if projects.length && governance}
@@ -245,13 +253,13 @@ async function confirmDelete(): Promise<void> {
 </RoutePage>
 
 <Sheet.Root bind:open={() => createOpen, guard.openChange((next) => (createOpen = next))}>
-  <Sheet.Content locked={guard.busy} class="sm:max-w-lg">
+  <Sheet.Content locked={guard.busy} class="route-overlay-content w-full! gap-0 overflow-hidden p-0">
     <Sheet.Header>
       <Sheet.Title>{m.projects_create()}</Sheet.Title>
       <Sheet.Description>{m.projects_create_description()}</Sheet.Description>
     </Sheet.Header>
-    <form class="flex flex-1 flex-col gap-5 overflow-y-auto px-6 py-4" onsubmit={submitCreate}>
-      <fieldset class="contents" disabled={creating}>
+    <form class="route-overlay-form" onsubmit={submitCreate}>
+      <fieldset class="route-overlay-body min-w-0" disabled={creating}>
         <Field.Group>
           <Field.Field>
             <Field.Label for="project-create-name">{m.projects_name()}</Field.Label>
@@ -275,7 +283,7 @@ async function confirmDelete(): Promise<void> {
           </div>
         </Field.Group>
       </fieldset>
-      <div class="mt-auto flex justify-end gap-2 pt-4">
+      <Sheet.Footer class="route-overlay-footer">
         <Button
           type="button"
           variant="outline"
@@ -284,7 +292,7 @@ async function confirmDelete(): Promise<void> {
           {m.common_cancel()}
         </Button>
         <Button type="submit" disabled={creating}>{m.projects_create()}</Button>
-      </div>
+      </Sheet.Footer>
     </form>
   </Sheet.Content>
 </Sheet.Root>

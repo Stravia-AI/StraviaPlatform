@@ -24,10 +24,10 @@ let { label, labelFor, hint, headerAction, children, below }: Props = $props()
 <div
   data-slot="connect-control-row"
   class="flex min-w-0 flex-col gap-1.5 in-data-[slot=settings-section-panel]:px-4 in-data-[slot=settings-section-panel]:py-2.5 [[data-slot=connect-control-row]+&]:border-t [[data-slot=connect-control-row]+&]:border-border/60 [[data-slot=setting-row]+&]:border-t [[data-slot=setting-row]+&]:border-border/60">
-  <div class="flex min-w-0 items-center justify-between gap-2">
+  <div class="flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-1">
     <Field.FieldLabel for={labelFor} {hint}>{label}</Field.FieldLabel>
     {#if headerAction}
-      <div class="flex shrink-0 items-center gap-1.5 text-xs">{@render headerAction()}</div>
+      <div class="ms-auto flex min-w-0 flex-wrap items-center gap-1.5 text-xs">{@render headerAction()}</div>
     {/if}
   </div>
   <div data-slot="connect-control" class="w-full min-w-0">

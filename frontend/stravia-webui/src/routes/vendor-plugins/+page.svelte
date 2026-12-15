@@ -1036,7 +1036,7 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
     </Tabs.Root>
   </section>
   {#if fileDragActive}<div
-      class="pointer-events-none absolute inset-0 z-40 flex items-center justify-center border-2 border-dashed border-primary bg-background/90">
+      class="pointer-events-none absolute inset-0 z-40 flex items-center justify-center rounded-lg border-2 border-dashed border-primary bg-background/90">
       {m.vendor_plugins_drop_hint()}
     </div>{/if}
 </RoutePage>
@@ -1047,7 +1047,7 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
   <Sheet.Content
     bind:ref={detailContent}
     side="right"
-    class="w-full! gap-0 sm:max-w-2xl!"
+    class="route-overlay-content-md w-full! gap-0"
     closeLabel={m.common_close()}
     onOpenAutoFocus={focusDetailClose}
     onCloseAutoFocus={(event: Event) => {
@@ -1079,7 +1079,7 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
                 {#if row.source.official}<Badge variant="outline">{m.plugin_sources_official()}</Badge>{/if}
               </dd>
               <dt>{m.plugin_sources_fingerprint()}</dt>
-              <dd class="min-w-0"><TechnicalValue value={row.source.fingerprint} copyable /></dd>
+              <dd class="min-w-0"><TechnicalValue value={row.source.fingerprint} copyable wrap /></dd>
             {/if}
             {#if release?.authors?.length}
               <dt>{m.market_authors()}</dt>
@@ -1107,12 +1107,12 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
               {#if row.installed.origin}
                 <dt>{m.plugin_sources_fingerprint()}</dt>
                 <dd class="min-w-0">
-                  <TechnicalValue value={row.installed.origin.public_key_fingerprint} copyable />
+                  <TechnicalValue value={row.installed.origin.public_key_fingerprint} copyable wrap />
                 </dd>
               {/if}
               {#if row.installed.digest}
                 <dt>{m.market_component_digest()}</dt>
-                <dd class="min-w-0"><TechnicalValue value={row.installed.digest} copyable /></dd>
+                <dd class="min-w-0"><TechnicalValue value={row.installed.digest} copyable wrap /></dd>
               {/if}
               {#if row.installed.installed_at}
                 <dt>{m.market_installed_at()}</dt>

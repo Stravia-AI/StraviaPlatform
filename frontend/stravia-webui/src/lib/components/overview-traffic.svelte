@@ -58,14 +58,17 @@ const activity = $derived.by(() => {
 {/snippet}
 
 {#snippet reading(label: string, value: string)}
-  <div class="flex min-w-0 flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5">
-    <dt class="text-xs text-muted-foreground">{label}</dt>
-    <dd class="font-technical text-sm tabular-nums wrap-anywhere">{value}</dd>
+  <div class="flex min-w-0 flex-col justify-between gap-1">
+    <dt class="text-sm font-medium text-muted-foreground">{label}</dt>
+    <dd
+      class="font-technical text-lg leading-tight font-medium tabular-nums wrap-anywhere @min-[36rem]/route-page:text-xl">
+      {value}
+    </dd>
   </div>
 {/snippet}
 
-<section class="route-section" aria-label={m.common_usage_summary()}>
-  <div class="mb-2 flex flex-wrap items-center justify-between gap-2">
+<section class="route-section overview-traffic" aria-label={m.common_usage_summary()}>
+  <div class="col-span-full flex flex-wrap items-center justify-between gap-2">
     <h2 class="route-section-title">{m.stats_last_24h()}</h2>
     <a href={resolve(href)} class="inline-flex items-center gap-1 text-sm text-primary hover:underline">
       {m.app_shell_nav_usage()}<ArrowUpRightIcon class="size-4" />
@@ -76,7 +79,7 @@ const activity = $derived.by(() => {
   {:else if totals?.total_requests === 0 && !hasMoneyRecords(money)}
     <p class="border-t py-3 text-sm text-muted-foreground">{m.stats_send_first_request()}</p>
   {:else if totals}
-    <dl class="grid gap-1.5 border-t pt-3">
+    <dl class="grid min-w-0 grid-cols-2 gap-4 @min-[38rem]/route-page:grid-cols-4">
       {@render reading(m.common_total_requests(), formatNumber(totals.total_requests))}
       {@render reading(m.stats_final_success_rate(), formatPercent(buildAvailabilitySummary(totals).final))}
       {@render reading(m.overview_avg_first_token(), formatDuration(totals.avg_first_token_ms))}
@@ -86,19 +89,23 @@ const activity = $derived.by(() => {
       )}
     </dl>
   {:else}
-    <Skeleton class="h-24" />
+    <Skeleton class="h-28 @min-[38rem]/route-page:h-14" />
   {/if}
   {#if series.error || series.isPending || activity || totals?.total_requests !== 0}
-    <section class="mt-3" aria-label={m.stats_token_activity()}>
+    <section class="overview-activity" aria-label={m.stats_token_activity()}>
       {#if totals}
-        <div class="mb-2 flex flex-wrap justify-between gap-x-2 gap-y-1 text-xs text-muted-foreground">
+        <div class="mb-2 flex flex-wrap gap-x-6 gap-y-1 text-sm text-muted-foreground">
           <span>
             {m.stats_input_tokens()}
-            <span class="font-technical text-foreground">{formatCompactCount(totals.total_input_tokens)}</span>
+            <span class="font-technical font-medium text-foreground tabular-nums">
+              {formatCompactCount(totals.total_input_tokens)}
+            </span>
           </span>
           <span>
             {m.stats_output_tokens()}
-            <span class="font-technical text-foreground">{formatCompactCount(totals.total_output_tokens)}</span>
+            <span class="font-technical font-medium text-foreground tabular-nums">
+              {formatCompactCount(totals.total_output_tokens)}
+            </span>
           </span>
         </div>
       {/if}
@@ -110,7 +117,7 @@ const activity = $derived.by(() => {
         <div class="min-w-0" bind:clientWidth={width}>
           <TokenActivityGrid
             model={activity}
-            cellPx={Math.max(2, Math.min(18, Math.floor((width + 4) / activity.colCount) - 4))} />
+            cellPx={Math.max(2, Math.min(22, Math.floor((width + 4) / activity.colCount) - 4))} />
         </div>
       {:else}
         <p class="text-xs text-muted-foreground">{m.stats_no_token_data()}</p>

@@ -967,7 +967,7 @@ function triggeredSuspension(provider: VisibleProvider, allowance: Allowance): b
       <div
         class={cn(
           'relative grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 gap-y-2.5 px-1 py-3.5 @md:px-3 transition-colors duration-[140ms] hover:bg-muted/30 @2xl:grid-cols-[minmax(14rem,38%)_minmax(0,1fr)_auto]',
-          expanded && 'bg-muted/20',
+          expanded ? 'rounded-t-lg bg-muted/20' : 'rounded-lg',
           highlightedAllowanceId?.startsWith(allowanceElementId(providerId, '')) && 'bg-accent/40',
         )}>
         <div class="flex min-w-0 items-start gap-2.5">
@@ -1061,7 +1061,7 @@ function triggeredSuspension(provider: VisibleProvider, allowance: Allowance): b
       {/if}
       <!-- Collapsible.Content 收起时仍保留隐藏 DOM；只在展开时渲染详情，避免每行常驻一份明细与开关 -->
       {#if expanded}
-        <Collapsible.Content class="border-t bg-muted/10 px-2 pb-2 @md:ps-8">
+        <Collapsible.Content class="rounded-b-lg border-t bg-muted/10 px-2 pb-2 @md:ps-8">
           {#if hasExpandedAlerts}
             <div class="grid gap-2 pt-2.5">{@render providerExpandedAlerts(provider)}</div>
           {/if}

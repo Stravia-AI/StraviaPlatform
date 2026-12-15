@@ -1360,12 +1360,14 @@ test('Model Route editor derives thinking levels and identifies blocking destina
   for (const box of [nameInputBox, displayInputBox, purposeTriggerBox, balanceTriggerBox, columnBox]) {
     expect(box).not.toBeNull()
   }
-  // 设置列（48rem）在内容容器内居中；列宽足够时字段两两并排，短选项保持 16rem 并靠各自单元格左缘。
-  expect(columnBox!.width).toBeLessThanOrEqual(48 * rem + 1)
+  // 契约和计费共用居中的表单宽度；契约列足够宽时字段两两并排，短选项仍保持语义宽度。
+  const billing = (await page.getByRole('region', { name: 'Billing', exact: true }).boundingBox())!
   const route = (await page.locator('.route-page').boundingBox())!
-  expect(
-    Math.abs(columnBox!.x - route.x - (route.x + route.width - columnBox!.x - columnBox!.width)),
-  ).toBeLessThanOrEqual(1)
+  expect(columnBox!.width).toBeGreaterThan(billing.width)
+  expect(columnBox!.width).toBeLessThanOrEqual(48 * rem + 1)
+  expect(billing.x).toBeGreaterThan(columnBox!.x + columnBox!.width)
+  expect(Math.abs(billing.y - columnBox!.y)).toBeLessThanOrEqual(1)
+  expect(Math.abs(columnBox!.x - route.x - (route.x + route.width - billing.x - billing.width))).toBeLessThanOrEqual(1)
   const columnRight = columnBox!.x + columnBox!.width
   const cellWidth = (columnBox!.width - 1.5 * rem) / 2
   const rightCellX = columnBox!.x + cellWidth + 1.5 * rem
@@ -2071,6 +2073,16 @@ test('New model keeps the first destination layer on screen and offers a compact
   await expect(page.locator('[data-slot="target-dock"]')).toHaveCount(0)
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
 
+  const main = page.getByRole('main')
+  const mainBox = (await main.boundingBox())!
+  const bottom = mainBox.y + mainBox.height
+  expect(Math.abs(footerBox.y + footerBox.height - bottom)).toBeLessThanOrEqual(1)
+  await main.evaluate((node) => node.scrollTo({ top: node.scrollHeight }))
+  const lastSection = (await page.getByRole('region', { name: 'Thinking levels', exact: true }).boundingBox())!
+  const scrolledFooter = (await page.locator('[data-slot="model-editor-footer"]').boundingBox())!
+  expect(lastSection.y + lastSection.height).toBeLessThanOrEqual(scrolledFooter.y + 1)
+  expect(Math.abs(scrolledFooter.y + scrolledFooter.height - bottom)).toBeLessThanOrEqual(1)
+
   // 1440：预填一个目标时，首个优先级层完整出现在首屏内。
   await page.setViewportSize({ width: 1440, height: 900 })
   await page.goto('/models/new?provider=geo&model=geo-model')
@@ -2139,7 +2151,19 @@ test('Model editor keeps lanes, disabled area and footer on the form column at e
     const cards = page.locator('[data-slot="target-lane"] [data-slot="target-card"]')
     await expect(cards).toHaveCount(5)
     const { form, stack, dock, footer, save, title } = await stackBoxes()
-    expect(form.width, `form width at ${width}`).toBeLessThanOrEqual(48 * rem + 1)
+    const contract = (await page.getByRole('region', { name: 'Client model', exact: true }).boundingBox())!
+    const billing = (await page.getByRole('region', { name: 'Billing', exact: true }).boundingBox())!
+    expect(Math.abs(contract.x - form.x)).toBeLessThanOrEqual(1)
+    expect(Math.abs(billing.x + billing.width - form.x - form.width)).toBeLessThanOrEqual(1)
+    if (width >= 1440) {
+      expect(contract.width).toBeGreaterThan(billing.width)
+      expect(billing.x).toBeGreaterThan(contract.x + contract.width)
+      expect(Math.abs(contract.y - billing.y)).toBeLessThanOrEqual(1)
+    } else {
+      expect(form.width).toBeLessThanOrEqual(48 * rem + 1)
+      expect(billing.y).toBeGreaterThan(contract.y + contract.height)
+      expect(Math.abs(contract.x - billing.x)).toBeLessThanOrEqual(1)
+    }
     // 页头、层栈、停用区与固定操作区共用表单列的左缘；右缘上，层栈、停用区、固定操作区与主操作按钮对齐。
     expect(Math.abs(title.x - form.x)).toBeLessThanOrEqual(1)
     for (const box of [stack, dock, footer]) {
