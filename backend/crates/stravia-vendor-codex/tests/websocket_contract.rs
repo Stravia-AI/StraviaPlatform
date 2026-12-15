@@ -1331,7 +1331,7 @@ impl HostServices for MockServices {
                     request
                         .headers
                         .get("x-openai-internal-codex-responses-lite"),
-                    Some(&b"true"[..])
+                    None
                 );
                 let frames = astra_frames("resp_lite_replay");
                 let sse = frames
@@ -2366,6 +2366,7 @@ async fn mock_oauth_discovery_and_multi_turn_lite_requests_follow_the_official_c
         let mut turn_request = AiRequest::new(ASTRA, vec![user.clone()]);
         history.push(user);
         turn_request.instructions = Some("base instructions".into());
+        turn_request.parallel_tool_calls = Some(true);
         turn_request.reasoning.summary = Some(ReasoningSummary::Auto);
         turn_request.parameters.continuation = previous_id.map(Continuation::PreviousResponse);
         let OperationOutput::Infer(reply) = execute_once(
@@ -2399,6 +2400,7 @@ async fn mock_oauth_discovery_and_multi_turn_lite_requests_follow_the_official_c
     history.push(user_item("http follow-up"));
     let mut replay = AiRequest::new(ASTRA, history);
     replay.instructions = Some("base instructions".into());
+    replay.parallel_tool_calls = Some(true);
     replay.reasoning.summary = Some(ReasoningSummary::Auto);
     execute_scripted(&runtime, &plugin, provider, replay, [], &recorded)
         .await
@@ -2438,9 +2440,10 @@ async fn mock_oauth_discovery_and_multi_turn_lite_requests_follow_the_official_c
             metadata["x-codex-installation-id"].as_str().unwrap()
         );
         assert!(metadata.get("mcp_attribution").is_none());
-        assert_eq!(
-            metadata["ws_request_header_x_openai_internal_codex_responses_lite"],
-            "true"
+        assert!(
+            metadata
+                .get("ws_request_header_x_openai_internal_codex_responses_lite")
+                .is_none()
         );
         assert!(
             metadata["x-codex-ws-stream-request-start-ms"]
@@ -2450,9 +2453,9 @@ async fn mock_oauth_discovery_and_multi_turn_lite_requests_follow_the_official_c
                 .is_ok()
         );
         assert!(frame.get("instructions").is_none());
-        assert!(frame.get("tools").is_none());
-        assert_eq!(frame["parallel_tool_calls"], false);
-        assert_eq!(frame["reasoning"]["context"], "all_turns");
+        assert_eq!(frame["tools"], serde_json::json!([]));
+        assert_eq!(frame["parallel_tool_calls"], true);
+        assert!(frame["reasoning"].get("context").is_none());
         assert_eq!(frame["reasoning"]["summary"], "auto");
         assert_eq!(frame["stream_options"], sequential);
         assert_eq!(frame["text"]["verbosity"], "low");
@@ -2490,6 +2493,7 @@ async fn mock_oauth_discovery_and_multi_turn_lite_requests_follow_the_official_c
         .take()
         .expect("mock received HTTP fallback");
     assert!(replay.get("previous_response_id").is_none());
+    assert_eq!(replay["parallel_tool_calls"], true);
     assert_eq!(replay["stream_options"], sequential);
     assert_eq!(
         roles(&replay),
@@ -2642,38 +2646,25 @@ async fn lite_history_preserves_first_records_updates_and_window_reset() {
     .await
     .unwrap();
     let sent = recorded.sent.lock();
-    assert_eq!(sent[0]["input"][0]["id"], sent[1]["input"][0]["id"]);
+    assert_eq!(sent[0]["input"][0]["content"][0]["text"], "original");
+    assert_eq!(sent[1]["input"][0]["content"][0]["text"], "replacement");
     assert_eq!(
-        sent[0]["input"][0]["internal_chat_message_metadata_passthrough"],
-        sent[1]["input"][0]["internal_chat_message_metadata_passthrough"]
+        sent[2]["input"][0]["content"][0]["text"],
+        "another replacement"
     );
-    assert_eq!(
-        sent[1]["input"][2]["internal_chat_message_metadata_passthrough"]["content_item_kinds"][0],
-        "model.instructions"
-    );
-    assert!(
-        sent[1]["input"][2]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("replacement")
-    );
-    assert!(
-        sent[2]["input"][2]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("replacement")
-    );
-    assert!(
-        sent[2]["input"][3]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("another replacement")
-    );
-    assert_ne!(sent[0]["input"][0]["id"], sent[3]["input"][0]["id"]);
-    assert_eq!(
-        sent[3]["input"][0]["internal_chat_message_metadata_passthrough"]["content_item_kinds"][0],
-        "model.base_instructions"
-    );
+    assert_eq!(sent[3]["input"][0]["content"][0]["text"], "replacement");
+    for frame in sent.iter() {
+        assert!(
+            frame["client_metadata"]
+                .get("ws_request_header_x_openai_internal_codex_responses_lite")
+                .is_none()
+        );
+        assert_eq!(
+            frame["input"][0]["internal_chat_message_metadata_passthrough"]["content_item_kinds"]
+                [0],
+            "model.base_instructions"
+        );
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]

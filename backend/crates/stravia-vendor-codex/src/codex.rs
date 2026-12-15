@@ -37,6 +37,9 @@ const TURN_METADATA_KEY: &str = "x-codex-turn-metadata";
 const RESPONSES_LITE_HEADER: &str = "x-openai-internal-codex-responses-lite";
 const RESPONSES_LITE_WS_METADATA_KEY: &str =
     "ws_request_header_x_openai_internal_codex_responses_lite";
+/// 硬编码关闭 Responses Lite：上游 Lite 协议强制要求 `parallel_tool_calls: false`，
+/// 会使通用客户端丧失原生并行工具调用能力；保留投影分支以便未来上游强制要求时恢复。
+const ENABLE_RESPONSES_LITE: bool = false;
 const WS_REQUEST_START_METADATA_KEY: &str = "x-codex-ws-stream-request-start-ms";
 /// Only infrastructure cookies; authentication/session cookies are never admitted.
 const COOKIE_POLICY: &str = r#"{"domains":["chat.openai.com","chatgpt.com","chatgpt-staging.com"],"names":["__cf_bm","__cflb","__cfruid","__cfseq","__cfwaitingroom","__oailb","_cfuvid","cf_clearance","cf_ob_info","cf_use_ob"],"prefixes":["cf_chl_"]}"#;
@@ -97,9 +100,10 @@ impl ModelProfile {
             .map(str::to_owned)
             .collect();
         Self {
-            // Only native inference uses the Lite wire; the plugin-constructed
-            // search and image requests keep the public Responses shape.
-            responses_lite: operation.is_inference()
+            // Responses Lite 当前通过 `ENABLE_RESPONSES_LITE` 硬编码关闭，
+            // 推理与独立压缩均走标准 Codex Responses 形态以保留并行工具调用。
+            responses_lite: ENABLE_RESPONSES_LITE
+                && operation.is_inference()
                 && model_metadata(provider, "use_responses_lite").and_then(Value::as_bool)
                     == Some(true),
             supports_reasoning_summary: model_metadata(
@@ -2303,20 +2307,17 @@ mod tests {
     }
 
     #[test]
-    fn lite_turn_moves_tools_and_instructions_into_the_input_prefix() {
+    fn lite_metadata_uses_standard_responses_wire_and_keeps_parallel_tools() {
         let provider = lite_provider();
         let session = NativeSession::new(&provider, BodyOperation::Http);
         let body = project(&session, turn_body());
         assert!(body.get("instructions").is_none());
-        // 0.172.0 keeps hosted `web_search` in top-level `tools` while moving
-        // client-visible tool declarations into `input` `additional_tools`.
-        assert_eq!(body["tools"], json!([{"type":"web_search"}]));
-        assert_eq!(body["parallel_tool_calls"], false);
+        // 关闭 Responses Lite 后，即使模型元数据声明 `use_responses_lite: true`，
+        // 工具仍保留在顶层 `tools` 且透传 `parallel_tool_calls: true`。
+        assert_eq!(body["tools"], turn_body()["tools"]);
+        assert_eq!(body["parallel_tool_calls"], true);
         assert_eq!(body["tool_choice"], "auto");
-        assert_eq!(
-            body["reasoning"],
-            json!({"effort":"low", "context":"all_turns"})
-        );
+        assert_eq!(body["reasoning"], json!({"effort":"low"}));
         assert_eq!(body["text"], json!({"verbosity":"low"}));
         assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
         assert!(body.get("access_programs").is_none());
@@ -2327,59 +2328,19 @@ mod tests {
             body["client_metadata"]["thread_id"]
         );
         let input = body["input"].as_array().unwrap();
-        assert_eq!(input.len(), 3);
-        let declarations = &input[0];
-        assert_eq!(declarations["type"], "additional_tools");
-        assert_eq!(declarations["role"], "developer");
-        assert!(declarations["id"].as_str().unwrap().starts_with("at_"));
-        // Function and freeform tools join `functions` where the first of them
-        // appeared; hosted `web_search` is never placed inside `additional_tools`.
-        assert_eq!(
-            declarations["tools"],
-            json!([
-                {"type":"namespace","name":"functions","description":"","tools":[
-                    {"type":"function","name":"read","parameters":{"type":"object"}},
-                    {"type":"custom","name":"exec","format":{"type":"text"}}
-                ]},
-                {"type":"namespace","name":"clock","description":"clock tools","tools":[
-                    {"type":"function","name":"now","parameters":{"type":"object"}}
-                ]}
-            ])
-        );
-        let instructions = &input[1];
+        assert_eq!(input.len(), 2);
+        let instructions = &input[0];
         assert_eq!(instructions["role"], "developer");
         assert!(instructions["id"].as_str().unwrap().starts_with("msg_"));
         assert_eq!(
             instructions["content"],
             json!([{"type":"input_text","text":"base instructions"}])
         );
-        let passthrough = &instructions["internal_chat_message_metadata_passthrough"];
-        let create_time = passthrough["create_time"].as_f64().unwrap();
-        let started = turn_metadata(&body["client_metadata"])["turn_started_at_unix_ms"]
-            .as_i64()
-            .unwrap();
-        // Fractional Unix seconds stamped when this request recorded the item.
-        assert!(create_time * 1000.0 >= started as f64 - 1.0);
-        assert!(create_time < 1e11);
         assert_eq!(
-            passthrough,
-            &json!({
-                "turn_id": body["client_metadata"]["turn_id"],
-                "create_time": passthrough["create_time"],
-                "content_item_kinds": ["model.base_instructions"],
-                "content_item_metadata": [{"provenance":{"type":"harness","hook":false}}],
-            })
+            instructions["internal_chat_message_metadata_passthrough"],
+            json!({"content_item_kinds": ["model.base_instructions"]})
         );
-        assert_eq!(input[2]["role"], "user");
-
-        // Projection creates fresh candidate IDs; the journal retains whichever
-        // candidate was first recorded for the active window.
-        let retry = project(
-            &NativeSession::new(&provider, BodyOperation::Http),
-            turn_body(),
-        );
-        assert_ne!(retry["input"][0]["id"], input[0]["id"]);
-        assert_ne!(retry["input"][1]["id"], input[1]["id"]);
+        assert_eq!(input[1]["role"], "user");
     }
 
     #[test]
@@ -2389,22 +2350,19 @@ mod tests {
         body["previous_response_id"] = "resp_previous".into();
         let body = project(&session, body);
         assert_eq!(body["previous_response_id"], "resp_previous");
-        // Candidate updates are reduced to the new suffix by the history journal.
-        assert_eq!(body["input"][0]["type"], "additional_tools");
-        assert_eq!(
-            &body["input"].as_array().unwrap()[2..],
-            turn_body()["input"].as_array().unwrap().as_slice()
-        );
-        assert_eq!(body["tools"], json!([{"type":"web_search"}]));
+        assert_eq!(body["input"], turn_body()["input"]);
+        assert_eq!(body["tools"], turn_body()["tools"]);
+        assert_eq!(body["parallel_tool_calls"], true);
         assert!(body.get("instructions").is_none());
-        assert_eq!(body["reasoning"]["context"], "all_turns");
+        assert!(body["reasoning"].get("context").is_none());
 
         let full = project(&session, turn_body());
-        assert_eq!(full["input"][0]["type"], "additional_tools");
+        assert_eq!(full["input"][0]["role"], "developer");
+        assert_eq!(full["input"][1]["role"], "user");
     }
 
     #[test]
-    fn lite_turn_handles_hosted_only_and_incremental_only_tool_sets() {
+    fn lite_metadata_keeps_hosted_only_and_function_only_tools_at_top_level() {
         let provider = lite_provider();
         let session = NativeSession::new(&provider, BodyOperation::Http);
 
@@ -2432,8 +2390,12 @@ mod tests {
                 "tools": [{"type":"function","name":"read","parameters":{"type":"object"}}]
             }),
         );
-        assert!(fn_only.get("tools").is_none());
-        assert_eq!(fn_only["input"][0]["type"], "additional_tools");
+        assert_eq!(
+            fn_only["tools"],
+            json!([{"type":"function","name":"read","parameters":{"type":"object"}}])
+        );
+        assert_eq!(fn_only["input"].as_array().unwrap().len(), 1);
+        assert_eq!(fn_only["input"][0]["role"], "user");
     }
 
     #[test]
@@ -2872,7 +2834,8 @@ mod tests {
             assert!(turn.get(absent).is_none(), "{absent}");
         }
         assert!(body.get("access_programs").is_none());
-        assert_eq!(body["input"][0]["type"], "additional_tools");
+        assert_eq!(body["input"][0]["role"], "developer");
+        assert_eq!(body["tools"], turn_body()["tools"]);
     }
 
     #[test]
@@ -2932,7 +2895,6 @@ mod tests {
                 "x-codex-beta-features",
                 "x-codex-window-id",
                 "x-codex-turn-metadata",
-                "x-openai-internal-codex-responses-lite",
                 "x-codex-routing-hint",
                 "x-client-request-id",
                 "session-id",
