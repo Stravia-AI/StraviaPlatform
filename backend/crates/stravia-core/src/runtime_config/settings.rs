@@ -13,14 +13,30 @@ impl SettingsStore for RuntimeConfig {
     }
 
     async fn get(&self, key: &str) -> anyhow::Result<Option<String>> {
-        if key != crate::outbound_proxy::SETTINGS_KEY {
+        // Only global metadata written through SettingsStore belongs here. In particular,
+        // artifact settings can carry credentials and redaction policy must stay authoritative.
+        if !matches!(
+            key,
+            crate::outbound_proxy::SETTINGS_KEY
+                | crate::Gateway::PLATFORM_TOOL_DISPLAY_SETTING_KEY
+                | stravia_web_search::WEB_SEARCH_CONFIG_KEY
+                | crate::media::stt_bridge::AUDIO_UNDERSTANDING_CONFIG_SETTINGS_KEY
+                | crate::media_generation::config::SETTINGS_KEY
+        ) {
             return self.source.settings().get(key).await;
         }
         self.read(
             Domain::Settings,
             |values| values.settings.get(key).cloned(),
             |values, value| {
-                values.settings.insert(key.to_owned(), value);
+                // Audio prompts can be arbitrarily large; the limit only affects residency.
+                const MAX_SETTING_BYTES: usize = 16 * 1024;
+                if value
+                    .as_ref()
+                    .is_none_or(|raw| raw.len() <= MAX_SETTING_BYTES)
+                {
+                    values.settings.insert(key.to_owned(), value);
+                }
             },
             || self.source.settings().get(key),
         )

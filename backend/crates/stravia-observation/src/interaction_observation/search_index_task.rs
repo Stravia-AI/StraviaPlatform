@@ -4,19 +4,28 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures::{StreamExt, stream::FuturesUnordered};
 use stravia_runtime_contract::CancellationToken;
 use tokio::sync::{Semaphore, broadcast, mpsc};
 use tokio::time::Instant;
 
 use super::{ObservationUpdate, eligible, store::ObservationStore};
-use crate::history_recall::index::{index_postgres, index_sqlite, index_sqlite_batch};
+use crate::history_recall::index::{
+    index_postgres, index_postgres_batch, index_sqlite, index_sqlite_batch,
+};
 
 const RECONCILE_BATCH: i64 = 64;
+const RECONCILE_PRESSURE_BATCH: i64 = 16;
 const COALESCE_DELAY: Duration = Duration::from_millis(50);
+// 前台存在积压时拉长终态合并窗口与批间冷却，减少写租约争用，同时保持有界推进不饿死。
+const PRESSURE_COALESCE_DELAY: Duration = Duration::from_millis(250);
+const PRESSURE_BATCH_GAP: Duration = Duration::from_millis(200);
+const PRESSURE_PAGE_DELAY: Duration = Duration::from_millis(50);
+const RECONCILE_PRESSURE_POLL: Duration = Duration::from_millis(50);
+const RECONCILE_PRESSURE_MAX_WAIT: Duration = Duration::from_millis(500);
 const INDEX_BATCH_LIMIT: usize = 64;
 // 运行中的增量只保留 ID。终态会重建完整索引，短请求不必为每个阶段抢占写租约。
 const ACTIVE_WINDOW: Duration = Duration::from_secs(2);
+const PRESSURE_ACTIVE_WINDOW: Duration = Duration::from_secs(4);
 const MAX_PENDING: usize = INDEX_BATCH_LIMIT * 4;
 // 同一实例的增量与对账共用预算。SQLite 不并行暂存两批正文；PostgreSQL 只并行不同交互。
 const PG_INDEX_CONCURRENCY: usize = 2;
@@ -40,50 +49,133 @@ async fn with_slot<T>(slots: &Semaphore, work: impl Future<Output = T>) -> T {
 struct PendingIndex {
     active: BTreeSet<String>,
     ready: BTreeSet<String>,
-    active_until: Option<Instant>,
-    flush_at: Option<Instant>,
+    active_since: Option<Instant>,
+    ready_since: Option<Instant>,
+    // 仍有未消化完的 ready 积压或分页续批时置位，低负载立即续批、高负载仅受批间冷却约束。
+    drain_ready: bool,
+    last_indexed_at: Option<Instant>,
 }
 
 impl PendingIndex {
-    fn push(&mut self, update: ObservationUpdate) {
+    /// 返回 `true` 表示达到待处理上限而丢弃了新 ID，需要后续对账补齐。
+    fn push(&mut self, update: ObservationUpdate, now: Instant) -> bool {
         let (id, kind) = match update {
             ObservationUpdate::Event(event) => (event.interaction_id, event.kind),
             ObservationUpdate::Change(change) => (change.interaction_id, change.kind),
-            _ => return,
+            _ => return false,
         };
-        let Some(id) = id else { return };
+        let Some(id) = id else { return false };
         if matches!(kind.as_str(), "run_finished" | "run_state_changed") {
+            if !self.ready.contains(&id) && !self.active.contains(&id) && self.full() {
+                return true;
+            }
             self.active.remove(&id);
             if self.active.is_empty() {
-                self.active_until = None;
+                self.active_since = None;
             }
-            self.ready.insert(id);
-            self.flush_at
-                .get_or_insert_with(|| Instant::now() + COALESCE_DELAY);
-        } else if !self.ready.contains(&id) {
+            if self.ready.insert(id) {
+                self.ready_since.get_or_insert(now);
+            }
+        } else if !self.ready.contains(&id) && !self.active.contains(&id) {
+            if self.full() {
+                return true;
+            }
             self.active.insert(id);
             // 从第一次通知起算，连续流式事件不能把截止时间向后推。
-            self.active_until
-                .get_or_insert_with(|| Instant::now() + ACTIVE_WINDOW);
+            self.active_since.get_or_insert(now);
         }
+        false
     }
 
     fn full(&self) -> bool {
         self.active.len() + self.ready.len() >= MAX_PENDING
     }
 
-    fn deadline(&self) -> Option<Instant> {
-        self.flush_at.into_iter().chain(self.active_until).min()
+    fn cooldown_until(&self, pressured: bool) -> Option<Instant> {
+        pressured
+            .then_some(self.last_indexed_at)
+            .flatten()
+            .map(|at| at + PRESSURE_BATCH_GAP)
     }
 
-    fn due(&mut self) -> bool {
-        let now = Instant::now();
-        if self.full() || self.active_until.is_some_and(|at| now >= at) {
-            self.ready.append(&mut self.active);
-            self.active_until = None;
-            self.flush_at = Some(now);
+    fn active_deadline(&self, pressured: bool) -> Option<Instant> {
+        let window = if pressured {
+            PRESSURE_ACTIVE_WINDOW
+        } else {
+            ACTIVE_WINDOW
+        };
+        self.active_since.map(|at| at + window)
+    }
+
+    fn ready_deadline(&self, now: Instant, pressured: bool) -> Option<Instant> {
+        if self.ready.is_empty() {
+            return None;
         }
-        self.ready.len() >= INDEX_BATCH_LIMIT || self.flush_at.is_some_and(|at| now >= at)
+        let base = if self.drain_ready || self.ready.len() >= INDEX_BATCH_LIMIT {
+            now
+        } else {
+            let delay = if pressured {
+                PRESSURE_COALESCE_DELAY
+            } else {
+                COALESCE_DELAY
+            };
+            self.ready_since.map_or(now, |at| at + delay)
+        };
+        Some(match self.cooldown_until(pressured) {
+            Some(cooldown) => base.max(cooldown),
+            None => base,
+        })
+    }
+
+    fn deadline(&self, now: Instant, pressured: bool) -> Option<Instant> {
+        let cooldown = self.cooldown_until(pressured);
+        let active = self
+            .active_deadline(pressured)
+            .map(|at| cooldown.map_or(at, |cd| at.max(cd)));
+        self.ready_deadline(now, pressured)
+            .into_iter()
+            .chain(active)
+            .min()
+    }
+
+    fn due(&mut self, now: Instant, pressured: bool) -> bool {
+        if !self.active.is_empty()
+            && (self.full() || self.active_deadline(pressured).is_some_and(|at| now >= at))
+        {
+            self.ready.append(&mut self.active);
+            self.active_since = None;
+            self.ready_since.get_or_insert(now);
+            self.drain_ready = true;
+        }
+        self.ready_deadline(now, pressured)
+            .is_some_and(|at| now >= at)
+    }
+
+    fn take_batch(&mut self) -> Vec<String> {
+        let mut batch = Vec::with_capacity(self.ready.len().min(INDEX_BATCH_LIMIT));
+        while batch.len() < INDEX_BATCH_LIMIT {
+            let Some(id) = self.ready.pop_first() else {
+                break;
+            };
+            batch.push(id);
+        }
+        if self.ready.is_empty() {
+            self.ready_since = None;
+            self.drain_ready = false;
+        }
+        batch
+    }
+
+    fn finish_batch(&mut self, remaining: Vec<String>, now: Instant) {
+        self.ready.extend(remaining);
+        self.last_indexed_at = Some(now);
+        if self.ready.is_empty() {
+            self.ready_since = None;
+            self.drain_ready = false;
+        } else {
+            self.ready_since.get_or_insert(now);
+            self.drain_ready = true;
+        }
     }
 }
 
@@ -105,11 +197,27 @@ fn reconcile_sql() -> String {
 /// 通知丢失后重新对账；取消时结束在途索引与对账任务，未提交的进度由下次启动恢复。
 pub async fn run(
     db: ObservationStore,
+    updates: broadcast::Receiver<ObservationUpdate>,
+    sweeps: mpsc::Receiver<()>,
+    cancellation: CancellationToken,
+) {
+    run_with_pressure(db, updates, sweeps, cancellation, || false).await;
+}
+
+/// 与 [`run`] 相同，但根据前台积压信号 `pressure` 对增量终态合并与启动/补偿对账做有界让步。
+///
+/// - `pressure()` 为 `false` 时保持低负载实时路径，不引入额外等待；
+/// - `pressure()` 持续为 `true` 时仍以有界周期推进增量与对账，防止后台饿死；
+/// - 所有让步等待均在不持有索引槽位与数据库事务时执行，且响应 `cancellation` 立即退出。
+pub(super) async fn run_with_pressure(
+    db: ObservationStore,
     mut updates: broadcast::Receiver<ObservationUpdate>,
     mut sweeps: mpsc::Receiver<()>,
     cancellation: CancellationToken,
+    pressure: impl Fn() -> bool + Send + Sync + 'static,
 ) {
     let slots = Arc::new(index_slots(&db));
+    let pressure: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(pressure);
     let mut reconcile_needed = true;
     let mut reconciliation: Option<tokio::task::JoinHandle<anyhow::Result<()>>> = None;
     let mut pending = PendingIndex::default();
@@ -118,33 +226,31 @@ pub async fn run(
             let db = db.clone();
             let cancellation = cancellation.clone();
             let slots = Arc::clone(&slots);
+            let pressure = Arc::clone(&pressure);
             reconciliation = Some(tokio::spawn(async move {
-                reconcile_with_slots(&db, &cancellation, &slots).await
+                reconcile_with_slots(&db, &cancellation, &slots, pressure.as_ref()).await
             }));
             reconcile_needed = false;
         }
-        if pending.due() {
-            let mut batch = Vec::with_capacity(pending.ready.len().min(INDEX_BATCH_LIMIT));
-            while batch.len() < INDEX_BATCH_LIMIT {
-                let Some(id) = pending.ready.pop_first() else {
-                    break;
-                };
-                batch.push(id);
-            }
-            let remaining = index_batch(&db, &batch, &cancellation, &slots).await;
-            pending.ready.extend(remaining);
+        let now = Instant::now();
+        let pressured = pressure();
+        if pending.due(now, pressured) {
+            let batch = pending.take_batch();
+            let remaining =
+                index_batch(&db, &batch, &cancellation, &slots, pressure.as_ref()).await;
+            pending.finish_batch(remaining, Instant::now());
             if cancellation.is_cancelled() {
                 break;
             }
-            // 仍有积压或大 Interaction 分页续批时立即继续，不再追加合并等待。
-            pending.flush_at = (!pending.ready.is_empty()).then(Instant::now);
-            if !pending.ready.is_empty() {
+            // 低负载下仍有积压或大 Interaction 分页续批时立即继续，不再追加合并等待。
+            if !pending.ready.is_empty() && !pressure() {
                 tokio::task::yield_now().await;
                 continue;
             }
         }
-        let deadline = pending.deadline();
+        let deadline = pending.deadline(Instant::now(), pressure());
         tokio::select! {
+            biased;
             _ = cancellation.cancelled() => break,
             _ = async {
                 match deadline {
@@ -168,7 +274,11 @@ pub async fn run(
             update = updates.recv() => match update {
                 Ok(ObservationUpdate::ResetRequired { .. })
                 | Err(broadcast::error::RecvError::Lagged(_)) => reconcile_needed = true,
-                Ok(update) => pending.push(update),
+                Ok(update) => {
+                    if pending.push(update, Instant::now()) {
+                        reconcile_needed = true;
+                    }
+                }
                 Err(broadcast::error::RecvError::Closed) => break,
             },
             sweep = sweeps.recv() => match sweep {
@@ -176,15 +286,17 @@ pub async fn run(
                 None => break,
             },
         }
-        // 合并已排队的通知；丢失通知时全量对账覆盖所有受影响的 Interaction。
+        // 合并已排队的通知；丢失通知或队列满时全量对账覆盖所有受影响的 Interaction。
+        let drain_now = Instant::now();
         for _ in 0..MAX_PENDING {
-            if pending.full() {
-                break;
-            }
             match updates.try_recv() {
                 Ok(ObservationUpdate::ResetRequired { .. })
                 | Err(broadcast::error::TryRecvError::Lagged(_)) => reconcile_needed = true,
-                Ok(update) => pending.push(update),
+                Ok(update) => {
+                    if pending.push(update, drain_now) {
+                        reconcile_needed = true;
+                    }
+                }
                 Err(
                     broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed,
                 ) => break,
@@ -210,6 +322,7 @@ async fn index_batch(
     batch: &[String],
     cancellation: &CancellationToken,
     slots: &Semaphore,
+    pressure: &(dyn Fn() -> bool + Send + Sync),
 ) -> Vec<String> {
     if batch.is_empty() {
         return Vec::new();
@@ -226,7 +339,7 @@ async fn index_batch(
                     // 单个失败不阻断同批其它 Interaction：回退到逐条索引隔离故障。
                     tracing::debug!(error = ?error, batch_len = batch.len(), "batched history search indexing failed; falling back to per-interaction indexing");
                     for id in batch {
-                        index_until_current(db, id, cancellation, slots).await;
+                        index_until_current(db, id, cancellation, slots, pressure).await;
                         if cancellation.is_cancelled() {
                             break;
                         }
@@ -235,21 +348,42 @@ async fn index_batch(
                 }
             }
         }
-        ObservationStore::Postgres(_, _) => {
-            // 批内 ID 已去重；同一 Interaction 的分页仍按序执行。取消直接丢弃在途
-            // future，事务随之回滚；不分离任务，也不改变观测事件的全局提交顺序。
-            let mut jobs = FuturesUnordered::new();
-            for id in batch {
-                if cancellation.is_cancelled() {
-                    return Vec::new();
-                }
-                jobs.push(index_until_current(db, id, cancellation, slots));
-                if jobs.len() == PG_INDEX_CONCURRENCY {
-                    jobs.next().await;
+        ObservationStore::Postgres(pool, _) => {
+            // 批内终态与清理在事务外预处理后合并为单次短写事务；超预算或活动态项在
+            // index_postgres_batch 内拆出独立短事务并按页返回剩余 ID，不阻塞同批其它项。
+            let result = tokio::select! {
+                _ = cancellation.cancelled() => return Vec::new(),
+                result = with_slot(slots, index_postgres_batch(pool, batch)) => result,
+            };
+            match result {
+                Ok(more) => more,
+                Err(error) => {
+                    // 单个失败不阻断同批其它 Interaction：回退到逐条单页索引隔离故障。
+                    tracing::debug!(
+                        error = ?error,
+                        batch_len = batch.len(),
+                        "batched postgres history search indexing failed; falling back to per-interaction indexing"
+                    );
+                    let mut more = Vec::new();
+                    for id in batch {
+                        if cancellation.is_cancelled() {
+                            break;
+                        }
+                        let result = tokio::select! {
+                            _ = cancellation.cancelled() => return Vec::new(),
+                            result = with_slot(slots, index_one(db, id)) => result,
+                        };
+                        match result {
+                            Ok(true) => more.push(id.clone()),
+                            Ok(false) => {}
+                            Err(error) => {
+                                tracing::warn!(error = ?error, interaction = id, "history search indexing failed");
+                            }
+                        }
+                    }
+                    more
                 }
             }
-            while jobs.next().await.is_some() {}
-            Vec::new()
         }
     }
 }
@@ -259,6 +393,7 @@ async fn index_until_current(
     id: &str,
     cancellation: &CancellationToken,
     slots: &Semaphore,
+    pressure: &(dyn Fn() -> bool + Send + Sync),
 ) {
     loop {
         let result = tokio::select! {
@@ -266,7 +401,11 @@ async fn index_until_current(
             result = with_slot(slots, index_one(db, id)) => result,
         };
         match result {
-            Ok(true) => tokio::task::yield_now().await,
+            Ok(true) => {
+                if !yield_under_pressure(cancellation, pressure, PRESSURE_PAGE_DELAY).await {
+                    return;
+                }
+            }
             Ok(false) => return,
             Err(error) => {
                 tracing::warn!(error = ?error, interaction = id, "history search indexing failed");
@@ -282,51 +421,113 @@ pub async fn reconcile(
     db: &ObservationStore,
     cancellation: &CancellationToken,
 ) -> anyhow::Result<()> {
-    reconcile_with_slots(db, cancellation, &index_slots(db)).await
+    reconcile_with_slots(db, cancellation, &index_slots(db), &|| false).await
 }
 
 async fn reconcile_with_slots(
     db: &ObservationStore,
     cancellation: &CancellationToken,
     slots: &Semaphore,
+    pressure: &(dyn Fn() -> bool + Send + Sync),
 ) -> anyhow::Result<()> {
     let sql = reconcile_sql();
     let mut cursor = String::new();
     loop {
+        if !wait_reconcile_pressure(cancellation, pressure).await {
+            return Ok(());
+        }
+        let limit = if pressure() {
+            RECONCILE_PRESSURE_BATCH
+        } else {
+            RECONCILE_BATCH
+        };
         let rows: Vec<String> = tokio::select! {
             _ = cancellation.cancelled() => return Ok(()),
-            result = with_slot(slots, behind_rows(db, &sql, &cursor)) => result?,
+            result = with_slot(slots, behind_rows(db, &sql, &cursor, limit)) => result?,
         };
         let Some(last) = rows.last() else {
             return Ok(());
         };
+        let done = (rows.len() as i64) < limit;
         cursor.clone_from(last);
-        let mut remaining = index_batch(db, &rows, cancellation, slots).await;
+        let mut remaining = index_batch(db, &rows, cancellation, slots, pressure).await;
         while !remaining.is_empty() && !cancellation.is_cancelled() {
+            if !wait_reconcile_pressure(cancellation, pressure).await {
+                return Ok(());
+            }
             tokio::task::yield_now().await;
-            remaining = index_batch(db, &remaining, cancellation, slots).await;
+            remaining = index_batch(db, &remaining, cancellation, slots, pressure).await;
         }
-        if cancellation.is_cancelled() {
+        if done || cancellation.is_cancelled() {
             return Ok(());
         }
         tokio::task::yield_now().await;
     }
 }
 
+/// 在不持有任何槽位或数据库事务的前提下，于分页续批间按压力有界让步。
+async fn yield_under_pressure(
+    cancellation: &CancellationToken,
+    pressure: &(dyn Fn() -> bool + Send + Sync),
+    delay: Duration,
+) -> bool {
+    if cancellation.is_cancelled() {
+        return false;
+    }
+    if !pressure() {
+        tokio::task::yield_now().await;
+        return !cancellation.is_cancelled();
+    }
+    tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => false,
+        _ = tokio::time::sleep(delay) => true,
+    }
+}
+
+/// 在不持有任何槽位或数据库事务的前提下，对账遇到前台积压时按小步轮询有界让步。
+/// 积压解除立即恢复；持续积压最多等待 `RECONCILE_PRESSURE_MAX_WAIT` 后仍推进，避免饿死。
+async fn wait_reconcile_pressure(
+    cancellation: &CancellationToken,
+    pressure: &(dyn Fn() -> bool + Send + Sync),
+) -> bool {
+    if cancellation.is_cancelled() {
+        return false;
+    }
+    if !pressure() {
+        return true;
+    }
+    let deadline = Instant::now() + RECONCILE_PRESSURE_MAX_WAIT;
+    while pressure() {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let step = (deadline - now).min(RECONCILE_PRESSURE_POLL);
+        tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => return false,
+            _ = tokio::time::sleep(step) => {}
+        }
+    }
+    !cancellation.is_cancelled()
+}
+
 async fn behind_rows(
     db: &ObservationStore,
     sql: &str,
     cursor: &str,
+    limit: i64,
 ) -> anyhow::Result<Vec<String>> {
     match db {
         ObservationStore::Sqlite(pool, _) => Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
             .bind(cursor)
-            .bind(RECONCILE_BATCH)
+            .bind(limit)
             .fetch_all(pool)
             .await?),
         ObservationStore::Postgres(pool, _) => Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
             .bind(cursor)
-            .bind(RECONCILE_BATCH)
+            .bind(limit)
             .fetch_all(pool)
             .await?),
     }
@@ -341,6 +542,8 @@ async fn index_one(db: &ObservationStore, interaction: &str) -> anyhow::Result<b
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use super::*;
     use crate::interaction_observation::ObservationEvent;
 
@@ -359,21 +562,124 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn finished_runs_advance_without_starving_active_streams() {
         let mut pending = PendingIndex::default();
-        pending.push(event("stream", "run_admitted"));
-        pending.push(event("short", "user_input_recorded"));
+        pending.push(event("stream", "run_admitted"), Instant::now());
+        pending.push(event("short", "user_input_recorded"), Instant::now());
         tokio::time::advance(COALESCE_DELAY).await;
-        assert!(!pending.due());
-        pending.push(event("short", "run_finished"));
-        pending.push(event("short", "model_turn_finished"));
+        assert!(!pending.due(Instant::now(), false));
+        pending.push(event("short", "run_finished"), Instant::now());
+        pending.push(event("short", "model_turn_finished"), Instant::now());
         tokio::time::advance(COALESCE_DELAY).await;
-        assert!(pending.due());
-        assert_eq!(pending.ready.pop_first().as_deref(), Some("short"));
-        assert!(pending.ready.is_empty());
-        pending.flush_at = None;
-        pending.push(event("stream", "client_visible_content"));
+        assert!(pending.due(Instant::now(), false));
+        assert_eq!(pending.take_batch(), vec!["short"]);
+        pending.finish_batch(Vec::new(), Instant::now());
+        pending.push(event("stream", "client_visible_content"), Instant::now());
         tokio::time::advance(ACTIVE_WINDOW - COALESCE_DELAY * 2).await;
-        assert!(pending.due());
-        assert_eq!(pending.ready.pop_first().as_deref(), Some("stream"));
-        assert!(pending.ready.is_empty());
+        assert!(pending.due(Instant::now(), false));
+        assert_eq!(pending.take_batch(), vec!["stream"]);
+        pending.finish_batch(Vec::new(), Instant::now());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pressure_coalesces_terminals_and_paces_without_starving() {
+        let mut pending = PendingIndex::default();
+        pending.push(event("a", "run_finished"), Instant::now());
+        tokio::time::advance(COALESCE_DELAY).await;
+        assert!(
+            !pending.due(Instant::now(), true),
+            "under pressure, terminal runs coalesce past low-load delay"
+        );
+        // 压力解除时立即恢复低负载实时路径。
+        assert!(pending.due(Instant::now(), false));
+
+        // 持续压力下在 PRESSURE_COALESCE_DELAY 到期并合并期间到达的终态。
+        pending.push(event("b", "run_state_changed"), Instant::now());
+        tokio::time::advance(PRESSURE_COALESCE_DELAY - COALESCE_DELAY).await;
+        assert!(pending.due(Instant::now(), true));
+        assert_eq!(pending.take_batch(), vec!["a", "b"]);
+        pending.finish_batch(Vec::new(), Instant::now());
+
+        // 满批在持续压力下仍受批间冷却约束，但到期后必推进不饿死。
+        for i in 0..INDEX_BATCH_LIMIT {
+            assert!(!pending.push(event(&format!("id-{i:03}"), "run_finished"), Instant::now()));
+        }
+        assert!(!pending.due(Instant::now(), true));
+        tokio::time::advance(PRESSURE_BATCH_GAP - Duration::from_millis(1)).await;
+        assert!(!pending.due(Instant::now(), true));
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(pending.due(Instant::now(), true));
+        assert_eq!(pending.take_batch().len(), INDEX_BATCH_LIMIT);
+        pending.finish_batch(Vec::new(), Instant::now());
+
+        // 活跃流在持续压力下推迟到 PRESSURE_ACTIVE_WINDOW，但不饿死。
+        pending.push(event("stream", "run_admitted"), Instant::now());
+        tokio::time::advance(ACTIVE_WINDOW).await;
+        assert!(!pending.due(Instant::now(), true));
+        tokio::time::advance(PRESSURE_ACTIVE_WINDOW - ACTIVE_WINDOW).await;
+        assert!(pending.due(Instant::now(), true));
+        assert_eq!(pending.take_batch(), vec!["stream"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn full_pending_bounds_memory_and_still_promotes_active_to_ready() {
+        let mut pending = PendingIndex::default();
+        for i in 0..MAX_PENDING {
+            assert!(!pending.push(event(&format!("a-{i:03}"), "run_admitted"), Instant::now()));
+        }
+        assert!(pending.full());
+        // 未追踪的新 ID 触发对账兜底，不突破 MAX_PENDING。
+        assert!(pending.push(event("overflow", "run_finished"), Instant::now()));
+        assert_eq!(pending.active.len() + pending.ready.len(), MAX_PENDING);
+        // 已追踪的活跃 ID 仍可原位晋升为终态。
+        assert!(!pending.push(event("a-000", "run_finished"), Instant::now()));
+        assert!(pending.ready.contains("a-000"));
+        assert_eq!(pending.active.len() + pending.ready.len(), MAX_PENDING);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reconciliation_resumes_on_relief_timeout_or_cancellation() {
+        let cancel = CancellationToken::new();
+        let busy = AtomicBool::new(true);
+        let probe = || busy.load(Ordering::Relaxed);
+        let mut waiting = Box::pin(wait_reconcile_pressure(&cancel, &probe));
+        assert!(futures::poll!(&mut waiting).is_pending());
+        busy.store(false, Ordering::Relaxed);
+        tokio::time::advance(RECONCILE_PRESSURE_POLL).await;
+        assert!(matches!(
+            futures::poll!(&mut waiting),
+            std::task::Poll::Ready(true)
+        ));
+
+        busy.store(true, Ordering::Relaxed);
+        let mut sustained = Box::pin(wait_reconcile_pressure(&cancel, &probe));
+        assert!(futures::poll!(&mut sustained).is_pending());
+        tokio::time::advance(RECONCILE_PRESSURE_MAX_WAIT).await;
+        assert!(matches!(
+            futures::poll!(&mut sustained),
+            std::task::Poll::Ready(true)
+        ));
+
+        let mut cancelled = Box::pin(wait_reconcile_pressure(&cancel, &probe));
+        assert!(futures::poll!(&mut cancelled).is_pending());
+        cancel.cancel();
+        assert!(matches!(
+            futures::poll!(&mut cancelled),
+            std::task::Poll::Ready(false)
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn paginated_remaining_requeues_with_pressure_cooldown_without_starving() {
+        let mut pending = PendingIndex::default();
+        pending.push(event("huge", "run_finished"), Instant::now());
+        tokio::time::advance(COALESCE_DELAY).await;
+        assert!(pending.due(Instant::now(), false));
+        assert_eq!(pending.take_batch(), vec!["huge"]);
+        // 模拟单页未消化完返回 remaining；低负载立即可续批，压力下受 PRESSURE_BATCH_GAP 节流但不饿死。
+        pending.finish_batch(vec!["huge".into()], Instant::now());
+        assert!(pending.due(Instant::now(), false));
+        assert!(!pending.due(Instant::now(), true));
+        tokio::time::advance(PRESSURE_BATCH_GAP).await;
+        assert!(pending.due(Instant::now(), true));
+        assert_eq!(pending.take_batch(), vec!["huge"]);
     }
 }

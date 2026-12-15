@@ -29,6 +29,8 @@ pub async fn init_pool(data_dir: &Path) -> anyhow::Result<SqlitePool> {
 
     Ok(SqlitePoolOptions::new()
         .max_connections(4)
+        // 本地 worker 没有网络空闲断连；保留 SQLx 归还时的检查和回滚，取用时不再往返。
+        .test_before_acquire(false)
         .acquire_time_level(log::LevelFilter::Debug)
         .after_connect(|connection, _| {
             Box::pin(async move {

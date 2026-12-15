@@ -122,15 +122,14 @@ def event_rows(database: Path, run_ids: list[str]) -> dict:
     connection = sqlite3.connect(f"file:{database}?mode=ro", uri=True)
     try:
         columns = {row[1] for row in connection.execute("PRAGMA table_info(observation_events)")}
-        blocks = ("observation_blocks" in {row[0] for row in connection.execute(
-            "SELECT name FROM sqlite_master WHERE type='table'")})
+        blocks = "item_ordinal" in columns
         out = {}
         for run_id in run_ids:
             events = connection.execute("SELECT COUNT(*) FROM observation_events WHERE run_id=?", (run_id,)).fetchone()[0]
             row = {"events": events, "kinds": dict(connection.execute(
                 "SELECT kind, COUNT(*) FROM observation_events WHERE run_id=? GROUP BY kind", (run_id,)).fetchall())}
             if blocks:
-                row["blocks"] = connection.execute("SELECT COUNT(*) FROM observation_blocks WHERE run_id=?", (run_id,)).fetchone()[0]
+                row["blocks"] = connection.execute("SELECT COUNT(*) FROM observation_events WHERE run_id=? AND item_ordinal IS NOT NULL", (run_id,)).fetchone()[0]
             out[run_id] = row
         return out
     finally:

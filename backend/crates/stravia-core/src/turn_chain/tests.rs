@@ -345,6 +345,46 @@ async fn assert_redaction_references_contract(store: &SqlTurnChainStore) {
             }
         };
     }
+    // A partially resolved batch must roll back the node and all references. Retrying
+    // the same ID with repeated valid references must link each mapping exactly once.
+    let mut batch = TurnCommit {
+        atomic_checkpoint_id: None,
+        id: TurnNodeId::response(),
+        kind: TurnNodeKind::Response,
+        parent_id: None,
+        principal: owner.clone(),
+        payload_version: 1,
+        payload: serde_json::json!({"items": (0..211).collect::<Vec<_>>()}),
+        marker_references: vec!["absent-marker".to_owned()],
+        redaction_references: vec![first.clone(), second.clone(), "absent-mapping".to_owned()],
+        compaction_record_ids: Vec::new(),
+        reusable_prefix: None,
+    };
+    assert_eq!(
+        store.commit(batch.clone()).await,
+        Err(TurnCommitError::DependencyUnavailable)
+    );
+    assert_eq!(scoped_node_count(store, &batch.id).await, 0);
+    batch.redaction_references[2] = first.clone();
+    store.commit(batch.clone()).await.unwrap();
+    let mut linked = store.redaction_references(&owner, &batch.id).await.unwrap();
+    linked.sort_unstable();
+    assert_eq!(linked, vec![first.clone(), second.clone()]);
+    let original = batch.payload.take();
+    assert_eq!(
+        store.commit(batch.clone()).await,
+        Err(TurnCommitError::AlreadyExists)
+    );
+    batch.parent_id = Some(TurnNodeId::response());
+    assert_eq!(
+        store.commit(batch.clone()).await,
+        Err(TurnCommitError::AlreadyExists)
+    );
+    let restored = store
+        .materialize(&owner, batch.kind, &batch.id)
+        .await
+        .unwrap();
+    assert_eq!(restored[0].payload, original);
     for (id, parent_id, references) in [
         (&root, None, vec![first.clone()]),
         (&child, Some(root.clone()), vec![second.clone()]),
@@ -1547,6 +1587,14 @@ async fn assert_reusable_prefix_store_contract(store: Arc<dyn TurnChainStore>) {
             "contract-short",
         ]
     );
+    let mut long = query.clone();
+    long.fingerprints
+        .extend((1..=64).map(|n| (format!("absent-{n}"), n)));
+    let expanded = store
+        .find_reusable_prefixes(&principal("owner"), TurnNodeKind::Response, &long)
+        .await
+        .unwrap();
+    assert_eq!(expanded, candidates);
     assert_eq!(
         store
             .find_reusable_prefixes(&principal("other"), TurnNodeKind::Response, &query)
@@ -1934,6 +1982,19 @@ async fn assert_projection_lookup_and_recent_ids_contract(store: &SqlTurnChainSt
         .expect("projection lookup");
     let hit_ids: Vec<&str> = hits.iter().map(|h| h.node_id.as_str()).collect();
     assert_eq!(hit_ids, vec!["proj-long", "proj-short"]);
+    let mut long = query.clone();
+    long.context_fingerprints
+        .extend((1..=64).map(|n| ("ctx-2".into(), n)));
+    let expanded = store
+        .find_reusable_prefixes_by_projection(
+            &owner,
+            TurnNodeKind::Response,
+            "generation:session-a",
+            &long,
+        )
+        .await
+        .unwrap();
+    assert_eq!(expanded, hits);
 
     let unknown_version_hits = store
         .find_reusable_prefixes_by_projection(
@@ -2889,6 +2950,14 @@ async fn assert_projection_proofs_exclude_only_known_mismatches_and_rebuild_old_
             .collect::<Vec<_>>(),
         vec!["unknown", "legacy"]
     );
+    let mut long = query.clone();
+    long.fingerprints
+        .extend((1..=64).map(|n| ("hash".into(), n)));
+    let expanded = store
+        .find_reusable_prefixes(&owner, TurnNodeKind::Response, &long)
+        .await
+        .unwrap();
+    assert_eq!(expanded, candidates);
     let unknown_query = ReusablePrefixQuery {
         projection: Some(ReusablePrefixProjectionQuery {
             version: 999,

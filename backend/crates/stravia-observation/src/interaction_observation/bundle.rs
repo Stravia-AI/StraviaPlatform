@@ -414,19 +414,8 @@ fn record_usage<'a>(
     };
     let recorded = attempts.entry(attempt_id).or_default();
     match ConfirmedUsage::deserialize(usage) {
-        Ok(usage) => {
-            let previous = recorded.get_or_insert_with(ConfirmedUsage::default);
-            previous.input_tokens = usage.input_tokens.or(previous.input_tokens);
-            previous.output_tokens = usage.output_tokens.or(previous.output_tokens);
-            previous.cache_read_tokens = usage.cache_read_tokens.or(previous.cache_read_tokens);
-            previous.cache_write_tokens = usage.cache_write_tokens.or(previous.cache_write_tokens);
-            previous.reasoning_tokens = usage.reasoning_tokens.or(previous.reasoning_tokens);
-            previous.image_count = usage.image_count.or(previous.image_count);
-            previous.input_characters = usage.input_characters.or(previous.input_characters);
-            previous.audio_duration_ms = usage.audio_duration_ms.or(previous.audio_duration_ms);
-        }
+        Ok(usage) => super::store::coalesce_usage(recorded, &usage),
         Err(_) => {
-            *recorded = Some(ConfirmedUsage::default());
             *observation_gap = true;
         }
     }

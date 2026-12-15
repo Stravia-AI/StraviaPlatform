@@ -1,12 +1,15 @@
+mod activity;
+mod model_rollup;
+
 use crate::flight_recorder::FlightRecorderEngine;
 use anyhow::Context;
 use serde_json::Value;
 use sqlx::{PgPool, Row, SqlitePool};
 use std::collections::{HashMap, HashSet};
-use std::{borrow::Cow, sync::Arc};
+use std::sync::Arc;
 
 use super::content_refs::{text_content, value_content};
-use super::event_writes::{BlockRow, EventWrites};
+use super::event_writes::{BlockRow, EventWrites, Progress};
 use super::types::{
     ConfirmedUsage, CredentialDiscovery, IngressStart, ObservationEvent, RejectedOutcome, RunEvent,
     RunOutcome, RunStart, parse_item_block_id,
@@ -23,109 +26,280 @@ pub enum ObservationStore {
     Postgres(PgPool, FlightRecorderEngine),
 }
 
-/// Active SQLite group-commit transaction scoped to the single-threaded observation writer task.
-/// Acquires the write lease lazily on the first write so read-only / text-only batches take no lock.
-pub(super) struct SqliteBatchSlot {
-    pool: SqlitePool,
-    created_at: std::time::Instant,
-    opened_at_ns: std::sync::atomic::AtomicU64,
-    pub(super) tx: tokio::sync::Mutex<Option<sqlx::WriteTransaction<sqlx::Sqlite>>>,
+// 一个 writer 只有一个有序提交点。两个后端都在首写时开事务，纯文本预览不占连接。
+pub(super) struct BatchSlot<DB: sqlx::Database> {
+    pub(super) tx: tokio::sync::Mutex<Option<sqlx::WriteTransaction<DB>>>,
+    opened: parking_lot::Mutex<Option<std::time::Instant>>,
+    batch_usage: bool,
+    activity: parking_lot::Mutex<activity::ActivityBatch>,
+    point: parking_lot::Mutex<SavepointState>,
 }
 
-impl SqliteBatchSlot {
-    fn mark_opened(&self) {
-        let elapsed_ns = self
-            .created_at
-            .elapsed()
-            .as_nanos()
-            .clamp(1, u64::MAX as u128) as u64;
-        self.opened_at_ns
-            .store(elapsed_ns, std::sync::atomic::Ordering::Relaxed);
+// 观测批只保留一个已确认的命令边界。成功时把释放旧点与建立下一点合成一次
+// round trip；ROLLBACK TO 自身保留目标点。SQLx 仍拥有外层事务和诊断子事务，
+// 这个中间层使用独立名称，不读写驱动的嵌套深度。外层 COMMIT/ROLLBACK 回收末点。
+#[derive(Clone, Copy)]
+enum SavepointState {
+    Empty,
+    Ready,
+    // 开点、命令或结算中途取消，或数据库未确认边界：整批只允许回滚。
+    Pending,
+}
+
+/// 当前命令独占的批事务借用；调用方须交回 `settle` 或 `settle_read`，中途丢弃使整批不能提交。
+pub(super) struct CommandPoint<'a, DB: sqlx::Database>(&'a mut sqlx::WriteTransaction<DB>);
+
+impl<DB: sqlx::Database> std::ops::Deref for CommandPoint<'_, DB> {
+    type Target = sqlx::ConnectionHandle<'static, DB>;
+    fn deref(&self) -> &Self::Target {
+        self.0
+    }
+}
+impl<DB: sqlx::Database> std::ops::DerefMut for CommandPoint<'_, DB> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0
+    }
+}
+
+impl<DB: sqlx::Database> BatchSlot<DB>
+where
+    for<'c> &'c mut sqlx::ConnectionHandle<'static, DB>: sqlx::Executor<'c, Database = DB>,
+{
+    /// 在持有外层事务锁时进入新命令；上一个命令未结算或无法建立保存点时拒绝继续。
+    pub(super) async fn savepoint<'a>(
+        &self,
+        outer: &'a mut sqlx::WriteTransaction<DB>,
+    ) -> anyhow::Result<CommandPoint<'a, DB>> {
+        let previous = std::mem::replace(&mut *self.point.lock(), SavepointState::Pending);
+        match previous {
+            SavepointState::Empty => {
+                sqlx::raw_sql("SAVEPOINT observation_command")
+                    .execute(&mut **outer)
+                    .await?;
+            }
+            SavepointState::Ready => {}
+            SavepointState::Pending => anyhow::bail!("unsettled observation savepoint"),
+        }
+        Ok(CommandPoint(outer))
+    }
+
+    /// 只允许无副作用且逐句传播错误的 SELECT。成功时没有需要保护的新写入，下一命令
+    /// 可以从原保存点回滚。失败和取消仍分别走回滚、禁止整批提交的路径。
+    pub(super) async fn settle_read<T>(
+        &self,
+        tx: CommandPoint<'_, DB>,
+        result: anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        if result.is_err() {
+            return self.settle(tx, result).await;
+        }
+        *self.point.lock() = SavepointState::Ready;
+        result
+    }
+
+    /// 保留成功命令或回滚失败命令。数据库未确认新边界时返回错误并禁止批提交。
+    pub(super) async fn settle<T>(
+        &self,
+        mut tx: CommandPoint<'_, DB>,
+        result: anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        let statement = if result.is_ok() {
+            "RELEASE SAVEPOINT observation_command; SAVEPOINT observation_command"
+        } else {
+            "ROLLBACK TO SAVEPOINT observation_command"
+        };
+        sqlx::raw_sql(statement).execute(&mut *tx).await?;
+        *self.point.lock() = SavepointState::Ready;
+        result
     }
 }
 
 tokio::task_local! {
-    static SQLITE_BATCH_TX: Arc<SqliteBatchSlot>;
+    static SQLITE_BATCH_TX: Arc<BatchSlot<sqlx::Sqlite>>;
+    static POSTGRES_BATCH_TX: Arc<BatchSlot<sqlx::Postgres>>;
 }
 
-pub(super) fn current_sqlite_batch() -> Option<Arc<SqliteBatchSlot>> {
+pub(super) fn current_sqlite_batch() -> Option<Arc<BatchSlot<sqlx::Sqlite>>> {
     SQLITE_BATCH_TX.try_with(Arc::clone).ok()
 }
 
-pub(super) fn sqlite_batch_hold_exceeded(max_hold: std::time::Duration) -> bool {
-    SQLITE_BATCH_TX
-        .try_with(|slot| {
-            let opened = slot.opened_at_ns.load(std::sync::atomic::Ordering::Relaxed);
-            if opened == 0 {
-                return false;
-            }
-            let now_ns = slot.created_at.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-            now_ns.saturating_sub(opened) >= max_hold.as_nanos().min(u64::MAX as u128) as u64
-        })
-        .unwrap_or(false)
+pub(super) fn current_postgres_batch() -> Option<Arc<BatchSlot<sqlx::Postgres>>> {
+    POSTGRES_BATCH_TX.try_with(Arc::clone).ok()
 }
 
-/// Run an observation writer batch under one lazily-opened SQLite write transaction.
-/// Each store write inside `f` executes inside its own savepoint for exact fault isolation.
-pub(super) async fn with_sqlite_batch<F, T>(pool: SqlitePool, f: F) -> (T, anyhow::Result<bool>)
-where
-    F: std::future::Future<Output = T>,
-{
-    let slot = Arc::new(SqliteBatchSlot {
-        pool,
-        created_at: std::time::Instant::now(),
-        opened_at_ns: std::sync::atomic::AtomicU64::new(0),
+async fn scoped_batch<DB: sqlx::Database, T, F: Future<Output = anyhow::Result<bool>>>(
+    key: &'static tokio::task::LocalKey<Arc<BatchSlot<DB>>>,
+    batch_usage: bool,
+    work: impl Future<Output = T>,
+    commit: impl FnOnce(sqlx::WriteTransaction<DB>, activity::ActivityBatch, bool) -> F,
+) -> (T, anyhow::Result<bool>) {
+    let slot = Arc::new(BatchSlot {
+        batch_usage,
         tx: tokio::sync::Mutex::new(None),
+        opened: parking_lot::Mutex::new(None),
+        activity: parking_lot::Mutex::default(),
+        point: parking_lot::Mutex::new(SavepointState::Empty),
     });
-    let output = SQLITE_BATCH_TX.scope(Arc::clone(&slot), f).await;
+    let output = key.scope(Arc::clone(&slot), work).await;
     let tx = slot.tx.lock().await.take();
-    let commit_result = match tx {
-        Some(tx) => tx
-            .commit()
-            .await
-            .map(|()| true)
-            .map_err(anyhow::Error::from),
+    let result = match tx {
+        Some(tx) if matches!(*slot.point.lock(), SavepointState::Pending) => {
+            if let Err(error) = tx.rollback().await {
+                tracing::warn!(%error, "observation batch rollback failed");
+            }
+            Err(anyhow::anyhow!("unsettled observation savepoint"))
+        }
+        Some(tx) => {
+            let activity = std::mem::take(&mut *slot.activity.lock());
+            commit(tx, activity, batch_usage).await
+        }
         None => Ok(false),
     };
-    (output, commit_result)
+    (output, result)
 }
 
-macro_rules! sqlite_write {
-    ($pool:expr, |$tx:ident| $body:block) => {{
-        if let Some(_slot) = current_sqlite_batch() {
-            let mut _guard = _slot.tx.lock().await;
-            if _guard.is_none() {
-                *_guard = Some(_slot.pool.begin_write().await?);
-                _slot.mark_opened();
+impl ObservationStore {
+    /// 批内按 FIFO 执行；调用方只在外层提交成功后发布结果。
+    pub(super) async fn with_batch<T>(
+        &self,
+        batch_usage: bool,
+        work: impl Future<Output = T>,
+    ) -> (T, anyhow::Result<bool>) {
+        match self {
+            Self::Sqlite(..) => {
+                scoped_batch(&SQLITE_BATCH_TX, batch_usage, work, activity::commit_sqlite).await
             }
-            let _outer = _guard.as_mut().expect("sqlite batch transaction");
-            let mut $tx = _outer.begin().await?;
-            let _res: anyhow::Result<_> = async { $body }.await;
-            match _res {
-                Ok(_val) => {
-                    $tx.commit().await?;
-                    Ok(_val)
-                }
-                Err(_err) => {
-                    if let Err(rollback_err) = $tx.rollback().await {
-                        tracing::debug!(error = %rollback_err, "sqlite batch savepoint rollback failed");
-                    }
-                    Err(_err)
-                }
+            Self::Postgres(..) => {
+                scoped_batch(
+                    &POSTGRES_BATCH_TX,
+                    batch_usage,
+                    work,
+                    activity::commit_postgres,
+                )
+                .await
             }
+        }
+    }
+
+    pub(super) fn batch_hold_exceeded(&self, limit: std::time::Duration) -> bool {
+        let since = match self {
+            Self::Sqlite(..) => SQLITE_BATCH_TX.try_with(|slot| *slot.opened.lock()),
+            Self::Postgres(..) => POSTGRES_BATCH_TX.try_with(|slot| *slot.opened.lock()),
+        };
+        matches!(since, Ok(Some(started)) if started.elapsed() >= limit)
+    }
+}
+
+// 来源登记随命令保存点一起回滚；不能在 Rust 的待发布队列中单独维护。
+async fn begin_sqlite_write(
+    pool: &SqlitePool,
+    batch_usage: bool,
+) -> anyhow::Result<sqlx::WriteTransaction<sqlx::Sqlite>> {
+    let mut tx = pool.begin_write().await?;
+    if batch_usage {
+        sqlx::query("INSERT INTO stats_usage_batch(id) VALUES (1)")
+            .execute(&mut *tx)
+            .await?;
+    }
+    Ok(tx)
+}
+
+// nextval 不随事务回滚。序列分配到提交之间只允许一个写者（含维护与启动恢复），
+// 读取持久水位也必须等它提交或回滚；不能用 MAX(sequence) 代替，清理不得倒退订阅水位。
+async fn begin_postgres_write(
+    pool: &PgPool,
+    batch_usage: bool,
+) -> anyhow::Result<sqlx::WriteTransaction<sqlx::Postgres>> {
+    let mut tx = pool.begin_serial_write().await?;
+    // 统计触发器始终按来源主键命中。只在这笔事务复用通用计划，避免各连接反复规划宽视图。
+    let init = if batch_usage {
+        // 同一次往返获取序列锁并开启统计批，不在等锁前读取任何业务事实。
+        "INSERT INTO stats_usage_batch(id) SELECT 1 FROM (SELECT pg_advisory_xact_lock(hashtext(current_schema()),hashtext('observation_event_sequence')),set_config('plan_cache_mode','force_generic_plan',true)) locked"
+    } else {
+        "SELECT pg_advisory_xact_lock(hashtext(current_schema()),hashtext('observation_event_sequence')),set_config('plan_cache_mode','force_generic_plan',true)"
+    };
+    sqlx::query(init).execute(&mut *tx).await?;
+    Ok(tx)
+}
+
+// 首写失败时外层还没有其他修改，可直接回滚；后续写入各有一个保存点。
+// 批外调用仍独立提交。写锁计时从真正取得连接开始，不含等待锁的时间。
+macro_rules! batch_write {
+    ($current:ident, $begin:ident, $pool:expr, |$tx:ident| $body:block) => {{
+        let slot = $current();
+        let mut guard = match &slot {
+            Some(slot) => Some(slot.tx.lock().await),
+            None => None,
+        };
+        if let Some(outer) = guard.as_deref_mut().and_then(Option::as_mut) {
+            let slot = slot.as_ref().expect("batch transaction");
+            let mut $tx = slot.savepoint(outer).await?;
+            let result: anyhow::Result<_> = async { $body }.await;
+            slot.settle($tx, result).await
         } else {
-            let mut $tx = $pool.begin_write().await?;
-            let _res: anyhow::Result<_> = async { $body }.await;
-            match _res {
-                Ok(_val) => {
-                    $tx.commit().await?;
-                    Ok(_val)
+            let mut $tx = $begin(&$pool, slot.as_ref().is_some_and(|s| s.batch_usage)).await?;
+            if let Some(slot) = &slot {
+                // 首写 future 可在预占序号后被取消。缓存只属于取得写锁的这笔事务，
+                // 不得沿用上一次已被驱动回滚的水位。
+                *slot.activity.lock() = activity::ActivityBatch::default();
+                *slot.opened.lock() = Some(std::time::Instant::now());
+            }
+            let result: anyhow::Result<_> = async { $body }.await;
+            match result {
+                Ok(value) => {
+                    if let Some(mut guard) = guard {
+                        *guard = Some($tx);
+                    } else {
+                        $tx.commit().await?;
+                    }
+                    Ok(value)
                 }
-                Err(_err) => Err(_err),
+                Err(error) => {
+                    if let Some(slot) = &slot {
+                        *slot.opened.lock() = None;
+                    }
+                    if let Err(rollback) = $tx.rollback().await {
+                        tracing::warn!(%rollback, "observation transaction rollback failed");
+                    }
+                    Err(error)
+                }
             }
         }
     }};
 }
+
+macro_rules! sqlite_write {
+    ($pool:expr, $($args:tt)*) => { batch_write!(current_sqlite_batch, begin_sqlite_write, $pool, $($args)*) };
+}
+
+macro_rules! pg_write {
+    ($pool:expr, $($args:tt)*) => { batch_write!(current_postgres_batch, begin_postgres_write, $pool, $($args)*) };
+}
+
+// PostgreSQL 的只读语句也可能令整笔事务进入 aborted 状态。可降级的归属查询
+// 必须既看见前一命令写入的证据，也能在查询失败时只回滚到自己的保存点。
+macro_rules! pg_read {
+    ($pool:expr, |$conn:ident| $body:block) => {{
+        let slot = $crate::interaction_observation::store::current_postgres_batch();
+        let mut guard = match &slot {
+            Some(slot) => Some(slot.tx.lock().await),
+            None => None,
+        };
+        if let Some(outer) = guard.as_deref_mut().and_then(Option::as_mut) {
+            let slot = slot.as_ref().expect("batch transaction");
+            let mut read = slot.savepoint(outer).await?;
+            let $conn: &mut sqlx::PgConnection<'_> = &mut *read;
+            let result: anyhow::Result<_> = async { Ok($body) }.await;
+            slot.settle_read(read, result).await?
+        } else {
+            drop(guard);
+            let mut pooled = $pool.acquire().await?;
+            let $conn: &mut sqlx::PgConnection<'_> = &mut *pooled;
+            $body
+        }
+    }};
+}
+pub(super) use pg_read;
 
 macro_rules! sqlite_read {
     ($pool:expr, |$conn:ident| $body:block) => {{
@@ -450,11 +624,9 @@ impl ObservationStore {
                     for d in chunk {
                         sep.push_bind(d.as_slice());
                     }
-                    sep.push_unseparated(") AND (EXISTS(SELECT 1 FROM observation_event_contents ec JOIN observation_events e ON e.sequence=ec.sequence WHERE ec.content_id=c.id AND e.interaction_id=");
+                    sep.push_unseparated(") AND EXISTS(SELECT 1 FROM observation_event_contents ec JOIN observation_events e ON e.sequence=ec.sequence WHERE ec.content_id=c.id AND e.interaction_id=");
                     qb.push_bind(interaction_id);
-                    qb.push(") OR EXISTS(SELECT 1 FROM observation_tool_results tr JOIN observation_events e ON e.sequence=tr.sequence WHERE tr.content_id=c.id AND e.interaction_id=");
-                    qb.push_bind(interaction_id);
-                    qb.push("))");
+                    qb.push(")");
                     qb.build_query_scalar().fetch_all(pool).await?
                 }
                 Self::Postgres(pool, _) => {
@@ -465,11 +637,9 @@ impl ObservationStore {
                     for d in chunk {
                         sep.push_bind(d.as_slice());
                     }
-                    sep.push_unseparated(") AND (EXISTS(SELECT 1 FROM observation_event_contents ec JOIN observation_events e ON e.sequence=ec.sequence WHERE ec.content_id=c.id AND e.interaction_id=");
+                    sep.push_unseparated(") AND EXISTS(SELECT 1 FROM observation_event_contents ec JOIN observation_events e ON e.sequence=ec.sequence WHERE ec.content_id=c.id AND e.interaction_id=");
                     qb.push_bind(interaction_id);
-                    qb.push(") OR EXISTS(SELECT 1 FROM observation_tool_results tr JOIN observation_events e ON e.sequence=tr.sequence WHERE tr.content_id=c.id AND e.interaction_id=");
-                    qb.push_bind(interaction_id);
-                    qb.push("))");
+                    qb.push(")");
                     qb.build_query_scalar().fetch_all(pool).await?
                 }
             };
@@ -545,13 +715,7 @@ impl ObservationStore {
         Ok((live_interactions, live_rejections))
     }
 
-    pub(super) fn sqlite_pool(&self) -> Option<&SqlitePool> {
-        match self {
-            Self::Sqlite(pool, _) => Some(pool),
-            Self::Postgres(_, _) => None,
-        }
-    }
-
+    #[cfg(test)]
     async fn attempt_usage(&self, attempt_id: &str) -> anyhow::Result<Option<ConfirmedUsage>> {
         type UsageRow = (
             Option<i64>,
@@ -567,7 +731,9 @@ impl ObservationStore {
             Self::Sqlite(pool, _) => sqlite_read!(pool, |conn| {
                 sqlx::query_as("SELECT input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,reasoning_tokens,image_count,input_characters,audio_duration_ms FROM target_attempt_observations WHERE id=? AND usage_recorded=1").bind(attempt_id).fetch_optional(conn).await?
             }),
-            Self::Postgres(pool, _) => sqlx::query_as("SELECT input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,reasoning_tokens,image_count,input_characters,audio_duration_ms FROM target_attempt_observations WHERE id=$1 AND usage_recorded").bind(attempt_id).fetch_optional(pool).await?,
+            Self::Postgres(pool, _) => pg_read!(pool, |conn| {
+                sqlx::query_as("SELECT input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,reasoning_tokens,image_count,input_characters,audio_duration_ms FROM target_attempt_observations WHERE id=$1 AND usage_recorded").bind(attempt_id).fetch_optional(conn).await?
+            }),
         };
         Ok(row.map(
             |(
@@ -639,6 +805,7 @@ impl ObservationStore {
                     .await?
                     {
                         recompute_status_sqlite(&mut tx, interaction_id, seq).await?;
+                        let payload = state_payload(&status, None);
                         insert_event_sqlite(
                             &mut tx,
                             EventInsert {
@@ -648,7 +815,7 @@ impl ObservationStore {
                                 run_id: Some(run_id),
                                 rejection_id: None,
                                 kind: "run_state_changed",
-                                payload: &Value::Null,
+                                payload: &payload,
                             },
                         )
                         .await?;
@@ -659,15 +826,14 @@ impl ObservationStore {
                             Some(run_id),
                             None,
                             "run_state_changed",
-                            serde_json::json!({"status": status, "superseded_by": null}),
+                            payload,
                         )))
                     } else {
                         Ok(None)
                     }
                 })
             }
-            Self::Postgres(pool, _) => {
-                let mut tx = pool.begin().await?;
+            Self::Postgres(pool, _) => pg_write!(pool, |tx| {
                 let seq: i64 = sqlx::query_scalar("SELECT nextval('observation_event_sequence')")
                     .fetch_one(&mut *tx)
                     .await?;
@@ -680,10 +846,10 @@ impl ObservationStore {
                 )
                 .await?
                 else {
-                    tx.commit().await?;
                     return Ok(None);
                 };
                 recompute_status_postgres(&mut tx, interaction_id, seq).await?;
+                let payload = state_payload(&status, None);
                 insert_event_postgres(
                     &mut tx,
                     EventInsert {
@@ -693,11 +859,10 @@ impl ObservationStore {
                         run_id: Some(run_id),
                         rejection_id: None,
                         kind: "run_state_changed",
-                        payload: &Value::Null,
+                        payload: &payload,
                     },
                 )
                 .await?;
-                tx.commit().await?;
                 Ok(Some(event(
                     seq,
                     recorded_at,
@@ -705,9 +870,9 @@ impl ObservationStore {
                     Some(run_id),
                     None,
                     "run_state_changed",
-                    serde_json::json!({"status": status, "superseded_by": null}),
+                    payload,
                 )))
-            }
+            }),
         }
     }
 
@@ -746,27 +911,28 @@ impl ObservationStore {
                 builder.push_bind(limit);
                 builder.build_query_as().fetch_all(conn).await?
             }),
-            Self::Postgres(pool, _) => {
-                let mut builder = sqlx::QueryBuilder::new(
-                    "SELECT run_id,interaction_id,generation_node_id FROM observation_tail_sources s JOIN interaction_observations i ON i.id=s.interaction_id WHERE s.principal=",
-                );
-                builder.push_bind(principal);
-                builder
-                    .push(" AND i.project_id IS NOT DISTINCT FROM ")
-                    .push_bind(project_id);
-                builder.push(" AND run_id<>");
-                builder.push_bind(excluding);
-                builder.push(" AND expires_at>");
-                builder.push_bind(now);
-                builder.push(" AND last_unit_hash IN (");
-                let mut separated = builder.separated(", ");
-                for hash in hashes {
-                    separated.push_bind(hash);
-                }
-                separated.push_unseparated(") ORDER BY expires_at DESC, run_id DESC LIMIT ");
-                builder.push_bind(limit);
-                builder.build_query_as().fetch_all(pool).await?
-            }
+            Self::Postgres(pool, _) => pg_read!(pool, |conn| {
+                // 先按 (principal, last_unit_hash) 找候选。OFFSET 0 隔开外层的时效、排序与
+                // LIMIT，否则通用计划可能倒扫到期索引，在未命中时逐条比对全部历史。
+                sqlx::query_as(
+                    "SELECT s.run_id,s.interaction_id,s.generation_node_id
+                 FROM (SELECT run_id,interaction_id,generation_node_id,expires_at
+                       FROM observation_tail_sources
+                       WHERE principal=$1 AND last_unit_hash=ANY($5::text[]) AND run_id<>$3
+                       OFFSET 0) s
+                 JOIN interaction_observations i ON i.id=s.interaction_id
+                 WHERE i.project_id IS NOT DISTINCT FROM $2 AND s.expires_at>$4
+                 ORDER BY s.expires_at DESC,s.run_id DESC LIMIT $6",
+                )
+                .bind(principal)
+                .bind(project_id)
+                .bind(excluding)
+                .bind(now)
+                .bind(hashes)
+                .bind(limit)
+                .fetch_all(conn)
+                .await?
+            }),
         })
     }
 
@@ -799,7 +965,7 @@ impl ObservationStore {
                 separated.push_unseparated(") ORDER BY expires_at DESC, run_id DESC");
                 builder.build_query_as().fetch_all(conn).await?
             }),
-            Self::Postgres(pool, _) => {
+            Self::Postgres(pool, _) => pg_read!(pool, |conn| {
                 let mut builder = sqlx::QueryBuilder::new(
                     "SELECT tool_id,run_id,interaction_id FROM observation_pending_tools s JOIN interaction_observations i ON i.id=s.interaction_id WHERE s.principal=",
                 );
@@ -815,8 +981,8 @@ impl ObservationStore {
                     separated.push_bind(id);
                 }
                 separated.push_unseparated(") ORDER BY expires_at DESC, run_id DESC");
-                builder.build_query_as().fetch_all(pool).await?
-            }
+                builder.build_query_as().fetch_all(conn).await?
+            }),
         })
     }
 
@@ -852,7 +1018,7 @@ impl ObservationStore {
                 separated.push_unseparated(") ORDER BY expires_at DESC, run_id DESC");
                 builder.build_query_as().fetch_all(conn).await?
             }),
-            Self::Postgres(pool, _) => {
+            Self::Postgres(pool, _) => pg_read!(pool, |conn| {
                 let mut builder = sqlx::QueryBuilder::new(
                     "SELECT marker_reference,run_id,interaction_id FROM observation_delivered_markers s JOIN interaction_observations i ON i.id=s.interaction_id WHERE s.principal=",
                 );
@@ -870,8 +1036,8 @@ impl ObservationStore {
                     separated.push_bind(reference);
                 }
                 separated.push_unseparated(") ORDER BY expires_at DESC, run_id DESC");
-                builder.build_query_as().fetch_all(pool).await?
-            }
+                builder.build_query_as().fetch_all(conn).await?
+            }),
         })
     }
 
@@ -889,7 +1055,7 @@ impl ObservationStore {
             FROM observation_events e
             JOIN inference_run_observations r ON r.id=e.run_id
             JOIN interaction_observations i ON i.id=r.interaction_id
-            JOIN observation_tool_results tr ON tr.sequence=e.sequence
+            JOIN observation_event_contents tr ON tr.sequence=e.sequence AND tr.tool_id IS NOT NULL
             WHERE e.kind='client_tool_result' AND i.principal=";
         Ok(match self {
             Self::Sqlite(pool, _) => sqlite_read!(pool, |conn| {
@@ -908,7 +1074,7 @@ impl ObservationStore {
                 builder.push(super::tail::MAX_CANDIDATES + 1);
                 builder.build_query_as().fetch_all(conn).await?
             }),
-            Self::Postgres(pool, _) => {
+            Self::Postgres(pool, _) => pg_read!(pool, |conn| {
                 let mut builder = sqlx::QueryBuilder::new(SELECT);
                 builder.push_bind(principal);
                 builder
@@ -922,8 +1088,8 @@ impl ObservationStore {
                 separated.push_unseparated(")");
                 builder.push(" ORDER BY r.id LIMIT ");
                 builder.push(super::tail::MAX_CANDIDATES + 1);
-                builder.build_query_as().fetch_all(pool).await?
-            }
+                builder.build_query_as().fetch_all(conn).await?
+            }),
         })
     }
 
@@ -941,13 +1107,15 @@ impl ObservationStore {
                 .await?
                 .flatten()
             }),
-            Self::Postgres(pool, _) => sqlx::query_scalar(
-                "SELECT generation_node_id FROM observation_tail_sources WHERE run_id=$1",
-            )
-            .bind(run_id)
-            .fetch_optional(pool)
-            .await?
-            .flatten(),
+            Self::Postgres(pool, _) => pg_read!(pool, |conn| {
+                sqlx::query_scalar(
+                    "SELECT generation_node_id FROM observation_tail_sources WHERE run_id=$1",
+                )
+                .bind(run_id)
+                .fetch_optional(conn)
+                .await?
+                .flatten()
+            }),
         })
     }
 
@@ -962,13 +1130,15 @@ impl ObservationStore {
                 .await?
                 .flatten()
             }),
-            Self::Postgres(pool, _) => sqlx::query_scalar(
-                "SELECT delivery_completed_at FROM inference_run_observations WHERE id=$1",
-            )
-            .bind(run_id)
-            .fetch_optional(pool)
-            .await?
-            .flatten(),
+            Self::Postgres(pool, _) => pg_read!(pool, |conn| {
+                sqlx::query_scalar(
+                    "SELECT delivery_completed_at FROM inference_run_observations WHERE id=$1",
+                )
+                .bind(run_id)
+                .fetch_optional(conn)
+                .await?
+                .flatten()
+            }),
         })
     }
 
@@ -978,6 +1148,12 @@ impl ObservationStore {
         skip_all
     )]
     pub async fn admit(&self, admission: Admission<'_>) -> anyhow::Result<Admitted> {
+        let admitted = serde_json::json!({
+            "inferred_retry": admission.inferred_retry,
+            "grouping_reason": admission.grouping_reason,
+            "diagnostic_source_run_id": admission.diagnostic_source_run_id,
+            "has_new_user": admission.has_new_user,
+        });
         // A generation parent may outlive the project binding. Keep its provenance,
         // but an unlinked continuation must start its own observation tree.
         let generation_fallback = admission.generation_root_id.filter(|_| {
@@ -1007,50 +1183,32 @@ impl ObservationStore {
                 let sequence = first;
                 let follow_up_sequences: Vec<i64> =
                     (first + 1..=first + i64::try_from(admission.follow_ups.len())?).collect();
-                let parent_root_id: Option<String> = match admission.parent_interaction_id {
-                    Some(parent_id) => {
-                        sqlx::query_scalar(
-                            "SELECT root_id FROM interaction_observations WHERE id=?",
-                        )
-                        .bind(parent_id)
-                        .fetch_optional(&mut *tx)
-                        .await?
-                    }
-                    None => None,
-                };
-                let root_id = parent_root_id
-                    .as_deref()
-                    .or(generation_fallback)
-                    .unwrap_or(admission.interaction_id);
-                sqlx::query("INSERT OR IGNORE INTO interaction_observations (id,principal,api_key_id,api_key_name,project_id,project_name,generation_root_id,parent_interaction_id,root_id,root_run_id,first_route_id,first_model_display_name,status,started_at,last_active_at,last_event_sequence) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'running',?,?,?)")
-                    .bind(admission.interaction_id).bind(&admission.start.principal).bind(&admission.start.api_key_id).bind(&admission.start.api_key_name)
-                    .bind(admission.metadata.and_then(|m| m.project_id.as_deref()))
-                    .bind(admission.metadata.and_then(|m| m.project_name.as_deref()))
-                    .bind(admission.generation_root_id).bind(admission.parent_interaction_id)
-                    .bind(root_id).bind(&admission.start.id)
-                    .bind(&admission.start.route_id).bind(&admission.start.model_display_name).bind(admission.now).bind(admission.now).bind(sequence).execute(&mut *tx).await?;
-                sqlx::query("UPDATE interaction_observations SET status='running',last_active_at=MAX(last_active_at,?),last_event_sequence=? WHERE id=?").bind(admission.now).bind(sequence).bind(admission.interaction_id).execute(&mut *tx).await?;
-                sqlx::query("INSERT INTO inference_run_observations (id,interaction_id,parent_run_id,generation_parent_id,ingress_protocol,route_id,model_display_name,status,debug_enabled,started_at,last_active_at,last_event_sequence,request_model,inferred_retry,grouping_reason,diagnostic_source_run_id,has_new_user) VALUES (?,?,?,?,?,?,?,'running',?,?,?,?,?,?,?,?,?)")
-                    .bind(&admission.start.id).bind(admission.interaction_id).bind(admission.parent_run_id).bind(admission.generation_parent_id)
-                    .bind(&admission.start.ingress_protocol).bind(&admission.start.route_id).bind(&admission.start.model_display_name)
-                    .bind(admission.debug_enabled).bind(admission.ingress_received_at).bind(admission.now).bind(sequence)
-                    .bind(admission.metadata.and_then(|metadata| metadata.model.as_deref()))
-                    .bind(admission.inferred_retry).bind(admission.grouping_reason)
-                    .bind(admission.diagnostic_source_run_id).bind(admission.has_new_user)
-                    .execute(&mut *tx).await?;
-                insert_event_sqlite(
-                    &mut tx,
-                    EventInsert {
-                        sequence,
-                        occurred_at: admission.now,
-                        interaction_id: Some(admission.interaction_id),
-                        run_id: Some(&admission.start.id),
-                        rejection_id: None,
-                        kind: "run_admitted",
-                        payload: &Value::Null,
-                    },
+                // SQLite 驱动按分号顺序执行并连续绑定匿名参数。两个摘要直接使用
+                // 本命令的末序号；可选诊断回滚时才需把水位恢复到准入事件。
+                let last = follow_up_sequences.last().copied().unwrap_or(first);
+                sqlx::query(
+                    "INSERT INTO interaction_observations (id,principal,api_key_id,api_key_name,project_id,project_name,generation_root_id,parent_interaction_id,root_id,root_run_id,first_route_id,first_model_display_name,status,started_at,last_active_at,last_event_sequence)
+                        VALUES (?,?,?,?,?,?,?,?,COALESCE((SELECT root_id FROM interaction_observations WHERE id=?),?,?),?,?,?,'running',?,?,?)
+                        ON CONFLICT(id) DO UPDATE SET status='running',last_active_at=MAX(interaction_observations.last_active_at,excluded.last_active_at),last_event_sequence=excluded.last_event_sequence;
+                     INSERT INTO inference_run_observations (id,interaction_id,parent_run_id,generation_parent_id,ingress_protocol,route_id,model_display_name,status,debug_enabled,started_at,last_active_at,last_event_sequence,request_model,grouping_reason)
+                        VALUES (?,?,?,?,?,?,?,'running',?,?,?,?,?,?);
+                     INSERT INTO observation_events (sequence,occurred_at,interaction_id,run_id,kind,attrs)
+                        VALUES (?,?,?,?,'run_admitted',?)",
                 )
-                .await?;
+                .bind(admission.interaction_id).bind(&admission.start.principal).bind(&admission.start.api_key_id).bind(&admission.start.api_key_name)
+                .bind(admission.metadata.and_then(|m| m.project_id.as_deref()))
+                .bind(admission.metadata.and_then(|m| m.project_name.as_deref()))
+                .bind(admission.generation_root_id).bind(admission.parent_interaction_id)
+                .bind(admission.parent_interaction_id).bind(generation_fallback).bind(admission.interaction_id)
+                .bind(&admission.start.id).bind(&admission.start.route_id).bind(&admission.start.model_display_name)
+                .bind(admission.now).bind(admission.now).bind(last)
+                .bind(&admission.start.id).bind(admission.interaction_id).bind(admission.parent_run_id).bind(admission.generation_parent_id)
+                .bind(&admission.start.ingress_protocol).bind(&admission.start.route_id).bind(&admission.start.model_display_name)
+                .bind(admission.debug_enabled).bind(admission.ingress_received_at).bind(admission.now).bind(last)
+                .bind(admission.metadata.and_then(|metadata| metadata.model.as_deref()))
+                .bind(admission.grouping_reason)
+                .bind(first).bind(admission.now).bind(admission.interaction_id).bind(&admission.start.id).bind(encode_attrs(&admitted)?)
+                .execute(&mut *tx).await?;
                 let mut follow_ups = Vec::new();
                 let mut follow_up_failure = None;
                 if !admission.follow_ups.is_empty() {
@@ -1065,6 +1223,9 @@ impl ObservationStore {
                         }
                         Err(error) => {
                             savepoint.rollback().await?;
+                            EventWrites::new(admission.interaction_id, &admission.start.id)
+                                .flush_sqlite(&mut tx, Some(Progress::RestoreAdmission(sequence)))
+                                .await?;
                             follow_up_failure = Some(error);
                         }
                     }
@@ -1077,14 +1238,13 @@ impl ObservationStore {
                         Some(&admission.start.id),
                         None,
                         "run_admitted",
-                        Value::Null,
+                        admitted,
                     ),
                     follow_ups,
                     follow_up_failure,
                 })
             }),
-            Self::Postgres(pool, _) => {
-                let mut tx = pool.begin().await?;
+            Self::Postgres(pool, _) => pg_write!(pool, |tx| {
                 if admission.interrupt_parent
                     && let Some(parent) = admission.parent_interaction_id
                 {
@@ -1102,70 +1262,46 @@ impl ObservationStore {
                     )
                     .await?;
                 }
-                // 准入事件与随附事件一次取回实际序列值：并发写入下 nextval 跨批不连续。
-                let mut sequences: Vec<i64> = sqlx::query_scalar(
-                    "SELECT nextval('observation_event_sequence') FROM generate_series(1,$1)",
+                // RETURNING 传递依赖，不能在同一语句中重新扫描刚插入的行。准入只往返一次，
+                // 随附事件仍领取各自真实的 nextval，回滚与多写者都不要求序号连续。
+                let sequences: Vec<i64> = sqlx::query_scalar(
+                    "WITH ids AS MATERIALIZED (
+                        SELECT ARRAY(SELECT nextval('observation_event_sequence') FROM generate_series(1, $22::bigint)) AS seq
+                    ), owner AS (
+                        INSERT INTO interaction_observations (id,principal,api_key_id,api_key_name,project_id,project_name,generation_root_id,parent_interaction_id,root_id,root_run_id,first_route_id,first_model_display_name,status,started_at,last_active_at,last_event_sequence)
+                        SELECT $1,$2,$3,$4,$5,$6,$7,$8,COALESCE((SELECT root_id FROM interaction_observations WHERE id=$8),$9,$1),$10,$11,$12,'running',$13,$13,seq[cardinality(seq)] FROM ids
+                        ON CONFLICT (id) DO UPDATE SET status='running',last_active_at=GREATEST(interaction_observations.last_active_at,EXCLUDED.last_active_at),last_event_sequence=EXCLUDED.last_event_sequence
+                        RETURNING id,last_event_sequence
+                    ), admitted AS (
+                        INSERT INTO inference_run_observations (id,interaction_id,parent_run_id,generation_parent_id,ingress_protocol,route_id,model_display_name,status,debug_enabled,started_at,last_active_at,last_event_sequence,request_model,grouping_reason)
+                        SELECT $10,id,$14,$15,$16,$11,$12,'running',$17,$18,$13,last_event_sequence,$19,$20 FROM owner
+                        RETURNING id,interaction_id
+                    ), published AS (
+                        INSERT INTO observation_events (sequence,occurred_at,interaction_id,run_id,kind,attrs)
+                        SELECT ids.seq[1],$13,interaction_id,id,'run_admitted',$21 FROM admitted CROSS JOIN ids RETURNING sequence
+                    ) SELECT seq FROM ids JOIN published ON sequence=seq[1]",
                 )
+                .bind(admission.interaction_id).bind(&admission.start.principal).bind(&admission.start.api_key_id).bind(&admission.start.api_key_name)
+                .bind(admission.metadata.and_then(|m| m.project_id.as_deref()))
+                .bind(admission.metadata.and_then(|m| m.project_name.as_deref()))
+                .bind(admission.generation_root_id).bind(admission.parent_interaction_id)
+                .bind(generation_fallback).bind(&admission.start.id)
+                .bind(&admission.start.route_id).bind(&admission.start.model_display_name).bind(admission.now)
+                .bind(admission.parent_run_id).bind(admission.generation_parent_id)
+                .bind(&admission.start.ingress_protocol).bind(admission.debug_enabled).bind(admission.ingress_received_at)
+                .bind(admission.metadata.and_then(|metadata| metadata.model.as_deref()))
+                .bind(admission.grouping_reason).bind(encode_attrs(&admitted)?)
                 .bind(checked_event_count(1 + admission.follow_ups.len())?)
-                .fetch_all(&mut *tx)
-                .await?;
-                let sequence = sequences.remove(0);
-                let follow_up_sequences = sequences;
-                let parent_root_id: Option<String> = match admission.parent_interaction_id {
-                    Some(parent_id) => {
-                        sqlx::query_scalar(
-                            "SELECT root_id FROM interaction_observations WHERE id=$1",
-                        )
-                        .bind(parent_id)
-                        .fetch_optional(&mut *tx)
-                        .await?
-                    }
-                    None => None,
-                };
-                let root_id = parent_root_id
-                    .as_deref()
-                    .or(generation_fallback)
-                    .unwrap_or(admission.interaction_id);
-                sqlx::query("INSERT INTO interaction_observations (id,principal,api_key_id,api_key_name,project_id,project_name,generation_root_id,parent_interaction_id,root_id,root_run_id,first_route_id,first_model_display_name,status,started_at,last_active_at,last_event_sequence) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'running',$13,$14,$15) ON CONFLICT (id) DO NOTHING")
-                    .bind(admission.interaction_id).bind(&admission.start.principal).bind(&admission.start.api_key_id).bind(&admission.start.api_key_name)
-                    .bind(admission.metadata.and_then(|m| m.project_id.as_deref()))
-                    .bind(admission.metadata.and_then(|m| m.project_name.as_deref()))
-                    .bind(admission.generation_root_id).bind(admission.parent_interaction_id)
-                    .bind(root_id).bind(&admission.start.id)
-                    .bind(&admission.start.route_id).bind(&admission.start.model_display_name).bind(admission.now).bind(admission.now).bind(sequence).execute(&mut *tx).await?;
-                sqlx::query("UPDATE interaction_observations SET status='running',last_active_at=GREATEST(last_active_at,$1),last_event_sequence=$2 WHERE id=$3").bind(admission.now).bind(sequence).bind(admission.interaction_id).execute(&mut *tx).await?;
-                sqlx::query("INSERT INTO inference_run_observations (id,interaction_id,parent_run_id,generation_parent_id,ingress_protocol,route_id,model_display_name,status,debug_enabled,started_at,last_active_at,last_event_sequence,request_model,inferred_retry,grouping_reason,diagnostic_source_run_id,has_new_user) VALUES ($1,$2,$3,$4,$5,$6,$7,'running',$8,$9,$10,$11,$12,$13,$14,$15,$16)")
-                    .bind(&admission.start.id).bind(admission.interaction_id).bind(admission.parent_run_id).bind(admission.generation_parent_id)
-                    .bind(&admission.start.ingress_protocol).bind(&admission.start.route_id).bind(&admission.start.model_display_name)
-                    .bind(admission.debug_enabled).bind(admission.ingress_received_at).bind(admission.now).bind(sequence)
-                    .bind(admission.metadata.and_then(|metadata| metadata.model.as_deref()))
-                    .bind(admission.inferred_retry).bind(admission.grouping_reason)
-                    .bind(admission.diagnostic_source_run_id).bind(admission.has_new_user)
-                    .execute(&mut *tx).await?;
-                insert_event_postgres(
-                    &mut tx,
-                    EventInsert {
-                        sequence,
-                        occurred_at: admission.now,
-                        interaction_id: Some(admission.interaction_id),
-                        run_id: Some(&admission.start.id),
-                        rejection_id: None,
-                        kind: "run_admitted",
-                        payload: &Value::Null,
-                    },
-                )
-                .await?;
+                .fetch_one(&mut *tx).await?;
+                let sequence = sequences[0];
+                let follow_up_sequences = &sequences[1..];
                 let mut follow_ups = Vec::new();
                 let mut follow_up_failure = None;
                 if !admission.follow_ups.is_empty() {
                     // 随附事件是可选诊断：失败时只回滚到保存点，准入照常提交。
                     let mut savepoint = tx.begin().await?;
-                    match write_follow_ups_postgres(
-                        &mut savepoint,
-                        &admission,
-                        &follow_up_sequences,
-                    )
-                    .await
+                    match write_follow_ups_postgres(&mut savepoint, &admission, follow_up_sequences)
+                        .await
                     {
                         Ok(events) => {
                             savepoint.commit().await?;
@@ -1173,11 +1309,13 @@ impl ObservationStore {
                         }
                         Err(error) => {
                             savepoint.rollback().await?;
+                            EventWrites::new(admission.interaction_id, &admission.start.id)
+                                .flush_postgres(&mut tx, Some(Progress::RestoreAdmission(sequence)))
+                                .await?;
                             follow_up_failure = Some(error);
                         }
                     }
                 }
-                tx.commit().await?;
                 Ok(Admitted {
                     event: event(
                         sequence,
@@ -1186,12 +1324,12 @@ impl ObservationStore {
                         Some(&admission.start.id),
                         None,
                         "run_admitted",
-                        Value::Null,
+                        admitted,
                     ),
                     follow_ups,
                     follow_up_failure,
                 })
-            }
+            }),
         }
     }
 
@@ -1211,13 +1349,16 @@ impl ObservationStore {
                         .rows_affected();
                 Ok(affected)
             })?,
-            Self::Postgres(pool, _) => {
-                sqlx::query("UPDATE interaction_observations SET observation_gap=TRUE WHERE id=$1")
-                    .bind(interaction_id)
-                    .execute(pool)
-                    .await?
-                    .rows_affected()
-            }
+            Self::Postgres(pool, _) => pg_write!(pool, |tx| {
+                let affected = sqlx::query(
+                    "UPDATE interaction_observations SET observation_gap=TRUE WHERE id=$1",
+                )
+                .bind(interaction_id)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+                Ok(affected)
+            })?,
         };
         if affected == 0 {
             return Ok(false);
@@ -1228,11 +1369,10 @@ impl ObservationStore {
                 crate::recovery::refresh_sqlite(&mut tx, interaction_id).await?;
                 Ok(())
             })?,
-            Self::Postgres(pool, _) => {
-                let mut tx = pool.begin().await?;
+            Self::Postgres(pool, _) => pg_write!(pool, |tx| {
                 crate::recovery::refresh_postgres(&mut tx, interaction_id).await?;
-                tx.commit().await?;
-            }
+                Ok(())
+            })?,
         }
         Ok(true)
     }
@@ -1281,24 +1421,20 @@ impl ObservationStore {
                     Ok(None)
                 }
             }),
-            Self::Postgres(pool, _) => {
-                let mut tx = pool.begin().await?;
-                let owner: Option<(String, String)> = sqlx::query_as(
-                    "SELECT i.principal,i.root_run_id FROM inference_run_observations r JOIN interaction_observations i ON i.id=r.interaction_id WHERE r.id=$1 AND i.id=$2 FOR UPDATE OF r",
+            Self::Postgres(pool, _) => pg_write!(pool, |tx| {
+                let owner: Option<(String, String, Vec<i64>)> = sqlx::query_as(
+                    "SELECT i.principal,i.root_run_id,ARRAY(SELECT nextval('observation_event_sequence') FROM generate_series(1,$3::bigint))
+                     FROM inference_run_observations r JOIN interaction_observations i ON i.id=r.interaction_id
+                     WHERE r.id=$1 AND i.id=$2 FOR UPDATE OF r",
                 )
                 .bind(run_id)
                 .bind(interaction_id)
+                .bind(checked_event_count(count)?)
                 .fetch_optional(&mut *tx)
                 .await?;
-                let Some((principal, root_run_id)) = owner else {
+                let Some((principal, root_run_id, sequences)) = owner else {
                     return Ok(None);
                 };
-                let sequences: Vec<i64> = sqlx::query_scalar(
-                    "SELECT nextval('observation_event_sequence') FROM generate_series(1,$1)",
-                )
-                .bind(checked_event_count(count)?)
-                .fetch_all(&mut *tx)
-                .await?;
                 let result = write_turn_start_postgres(
                     &mut tx,
                     interaction_id,
@@ -1310,9 +1446,8 @@ impl ObservationStore {
                     &sequences,
                 )
                 .await?;
-                tx.commit().await?;
                 Ok(Some(result))
-            }
+            }),
         }
     }
 
@@ -1363,7 +1498,7 @@ impl ObservationStore {
                             OVER (PARTITION BY COALESCE(tr.tool_id, e.tool_id)) AS handoff_sequence
                     FROM lineage l
                     JOIN observation_events e ON e.run_id=l.id
-                    LEFT JOIN observation_tool_results tr ON tr.sequence=e.sequence
+                    LEFT JOIN observation_event_contents tr ON tr.sequence=e.sequence AND tr.tool_id IS NOT NULL
                     WHERE e.kind IN ('client_tool_handoff','client_tool_result')
                         AND COALESCE(tr.tool_id, e.tool_id) IN (SELECT value FROM json_each(?3))
                 )
@@ -1371,7 +1506,8 @@ impl ObservationStore {
             )
                 .bind(run_id).bind(interaction_id).bind(&ids).fetch_all(conn).await?
             }),
-            Self::Postgres(pool, _) => sqlx::query_as(
+            Self::Postgres(pool, _) => pg_read!(pool, |conn| {
+                sqlx::query_as(
                 "WITH RECURSIVE lineage(id,parent_run_id,principal) AS (
                     SELECT r.id,r.parent_run_id,i.principal
                     FROM inference_run_observations r JOIN interaction_observations i ON i.id=r.interaction_id
@@ -1387,13 +1523,14 @@ impl ObservationStore {
                             OVER (PARTITION BY COALESCE(tr.tool_id, e.tool_id)) AS handoff_sequence
                     FROM lineage l
                     JOIN observation_events e ON e.run_id=l.id
-                    LEFT JOIN observation_tool_results tr ON tr.sequence=e.sequence
+                    LEFT JOIN observation_event_contents tr ON tr.sequence=e.sequence AND tr.tool_id IS NOT NULL
                     WHERE e.kind IN ('client_tool_handoff','client_tool_result')
                         AND COALESCE(tr.tool_id, e.tool_id) IN (SELECT jsonb_array_elements_text($3::jsonb))
                 )
                 SELECT tool_id,kind,is_error,content_id,handoff_sequence IS NOT NULL FROM ranked WHERE position=1",
             )
-                .bind(run_id).bind(interaction_id).bind(&ids).fetch_all(pool).await?,
+                .bind(run_id).bind(interaction_id).bind(&ids).fetch_all(conn).await?
+            }),
         };
         enum PreviousResult {
             Stored(Value, bool),
@@ -1527,36 +1664,48 @@ impl ObservationStore {
                     super::content_refs::intern_sqlite(&mut tx, &principal, &mut tools.units)
                         .await?;
                 writes.push_event(sequence, tools.first_at, "client_tool_result", &Value::Null)?;
-                writes.push_tool_results(sequence, &tools.tools, &content_ids)?;
-                writes.flush_sqlite(&mut tx).await?;
-                sqlx::query("UPDATE inference_run_observations SET last_active_at=MAX(last_active_at,?),last_event_sequence=? WHERE id=?").bind(tools.latest_at).bind(sequence).bind(run_id).execute(&mut *tx).await?;
-                recompute_status_sqlite(&mut tx, interaction_id, sequence).await?;
+                writes.push_tool_results(sequence, tools.tools.into_iter(), &content_ids)?;
+                writes
+                    .flush_sqlite(
+                        &mut tx,
+                        Some(Progress::Refresh {
+                            sequence,
+                            at: tools.latest_at,
+                            background_delta: 0,
+                            input_sequence: None,
+                            defer_projection: false,
+                        }),
+                    )
+                    .await?;
                 Ok(sequence)
             })?,
-            Self::Postgres(pool, _) => {
-                let mut tx = pool.begin().await?;
+            Self::Postgres(pool, _) => pg_write!(pool, |tx| {
                 let mut writes = EventWrites::new(interaction_id, run_id);
-                let principal: String = sqlx::query_scalar(
-                    "SELECT principal FROM interaction_observations WHERE id=$1",
+                let (principal, sequence): (String, i64) = sqlx::query_as(
+                    "SELECT principal,nextval('observation_event_sequence') FROM interaction_observations WHERE id=$1",
                 )
                 .bind(interaction_id)
                 .fetch_one(&mut *tx)
                 .await?;
-                let sequence: i64 =
-                    sqlx::query_scalar("SELECT nextval('observation_event_sequence')")
-                        .fetch_one(&mut *tx)
-                        .await?;
                 let content_ids =
                     super::content_refs::intern_postgres(&mut tx, &principal, &mut tools.units)
                         .await?;
                 writes.push_event(sequence, tools.first_at, "client_tool_result", &Value::Null)?;
-                writes.push_tool_results(sequence, &tools.tools, &content_ids)?;
-                writes.flush_postgres(&mut tx).await?;
-                sqlx::query("UPDATE inference_run_observations SET last_active_at=GREATEST(last_active_at,$1),last_event_sequence=$2 WHERE id=$3").bind(tools.latest_at).bind(sequence).bind(run_id).execute(&mut *tx).await?;
-                recompute_status_postgres(&mut tx, interaction_id, sequence).await?;
-                tx.commit().await?;
-                sequence
-            }
+                writes.push_tool_results(sequence, tools.tools.into_iter(), &content_ids)?;
+                writes
+                    .flush_postgres(
+                        &mut tx,
+                        Some(Progress::Refresh {
+                            sequence,
+                            at: tools.latest_at,
+                            background_delta: 0,
+                            input_sequence: None,
+                            defer_projection: false,
+                        }),
+                    )
+                    .await?;
+                Ok(sequence)
+            })?,
         };
         Ok(Some(event(
             sequence,
@@ -1578,45 +1727,8 @@ impl ObservationStore {
         turn: &RunEvent,
         at: i64,
         attempt: Option<(&RunEvent, i64)>,
-        usage: Option<&ConfirmedUsage>,
     ) -> anyhow::Result<Option<ObservationEvent>> {
-        let mut attrs = attrs_without_kind(turn)?;
-        // 用量按时间顺序逐字段合并：先前已持久的确认 ← 结束事件自带 ← 缓冲期间的后续修订。
-        // 合并结果同时写入 attempt 行与合并事件的 attrs，二者字段一致。
-        let mut merged_usage: Option<ConfirmedUsage> = None;
-        if let Some((
-            RunEvent::TargetAttemptFinished {
-                attempt_id,
-                usage: own,
-                ..
-            },
-            _,
-        )) = attempt
-        {
-            if let Some(durable) = self.attempt_usage(attempt_id).await? {
-                coalesce_usage(&mut merged_usage, &durable);
-            }
-            if let Some(own) = own {
-                coalesce_usage(&mut merged_usage, own);
-            }
-        }
-        if let Some(later) = usage {
-            coalesce_usage(&mut merged_usage, later);
-        }
-        let usage = merged_usage.as_ref();
-        if let Some((attempt, attempt_at)) = attempt {
-            let mut attempt_attrs = attrs_without_kind(attempt)?;
-            if let Some(usage) = usage {
-                attempt_attrs.insert("usage".into(), serde_json::to_value(usage)?);
-            }
-            if let Some(usage) = attempt_attrs.get("usage") {
-                attrs.insert("usage".into(), usage.clone());
-            }
-            attrs.insert("attempt".into(), Value::Object(attempt_attrs));
-            attrs.insert("attempt_at".into(), Value::from(attempt_at));
-        }
-        let payload = Value::Object(attrs);
-        let seq = match self {
+        let (seq, payload) = match self {
             Self::Sqlite(pool, _) => sqlite_write!(pool, |tx| {
                 let seq = next_sqlite(&mut tx).await?;
                 // 非分离轮次的 background_active 扣减并入下方同 Run 的活动时间更新，减少一次 SQL 往返。
@@ -1630,85 +1742,74 @@ impl ObservationStore {
                         !retention_detached
                     }
                     _ => {
-                        apply_sqlite(&mut tx, interaction_id, run_id, turn, seq, at, None).await?;
+                        apply_sqlite(&mut tx, interaction_id, run_id, turn, seq, at).await?;
                         false
                     }
                 };
-                if let Some((attempt, attempt_at)) = attempt {
-                    apply_sqlite(
-                        &mut tx,
-                        interaction_id,
-                        run_id,
-                        attempt,
-                        seq,
-                        attempt_at,
-                        usage,
-                    )
-                    .await?;
-                }
-                insert_event_sqlite(
-                    &mut tx,
-                    EventInsert {
-                        sequence: seq,
-                        occurred_at: at,
-                        interaction_id: Some(interaction_id),
-                        run_id: Some(run_id),
-                        rejection_id: None,
-                        kind: "model_turn_finished",
-                        payload: &payload,
-                    },
-                )
-                .await?;
-                let update_run_sql = if decrement_background {
-                    "UPDATE inference_run_observations SET background_active=MAX(background_active-1,0),last_active_at=MAX(last_active_at,?),last_event_sequence=? WHERE id=?"
-                } else {
-                    "UPDATE inference_run_observations SET last_active_at=MAX(last_active_at,?),last_event_sequence=? WHERE id=?"
+                let usage = match attempt {
+                    Some((attempt, attempt_at)) => {
+                        finish_attempt_sqlite(&mut tx, attempt, seq, attempt_at).await?
+                    }
+                    None => None,
                 };
-                sqlx::query(update_run_sql)
-                    .bind(at)
-                    .bind(seq)
-                    .bind(run_id)
-                    .execute(&mut *tx)
-                    .await?;
-                recompute_status_sqlite(&mut tx, interaction_id, seq).await?;
-                Ok(seq)
-            })?,
-            Self::Postgres(pool, _) => {
-                let mut tx = pool.begin().await?;
-                let seq: i64 = sqlx::query_scalar("SELECT nextval('observation_event_sequence')")
-                    .fetch_one(&mut *tx)
-                    .await?;
-                apply_postgres(&mut tx, interaction_id, run_id, turn, seq, at, None).await?;
-                if let Some((attempt, attempt_at)) = attempt {
-                    apply_postgres(
+                let payload = turn_finish_payload(turn, attempt, usage)?;
+                let mut writes = EventWrites::new(interaction_id, run_id);
+                writes.push_event(seq, at, "model_turn_finished", &payload)?;
+                writes
+                    .flush_sqlite(
                         &mut tx,
-                        interaction_id,
-                        run_id,
-                        attempt,
-                        seq,
-                        attempt_at,
-                        usage,
+                        Some(Progress::Refresh {
+                            sequence: seq,
+                            at,
+                            background_delta: if decrement_background { -1 } else { 0 },
+                            input_sequence: None,
+                            defer_projection: true,
+                        }),
                     )
                     .await?;
-                }
-                insert_event_postgres(
-                    &mut tx,
-                    EventInsert {
-                        sequence: seq,
-                        occurred_at: at,
-                        interaction_id: Some(interaction_id),
-                        run_id: Some(run_id),
-                        rejection_id: None,
-                        kind: "model_turn_finished",
-                        payload: &payload,
-                    },
-                )
-                .await?;
-                sqlx::query("UPDATE inference_run_observations SET last_active_at=GREATEST(last_active_at,$1),last_event_sequence=$2 WHERE id=$3").bind(at).bind(seq).bind(run_id).execute(&mut *tx).await?;
-                recompute_status_postgres(&mut tx, interaction_id, seq).await?;
-                tx.commit().await?;
-                seq
-            }
+                Ok((seq, payload))
+            })?,
+            Self::Postgres(pool, _) => pg_write!(pool, |tx| {
+                let (seq, background_delta) = if let RunEvent::ModelTurnFinished {
+                    model_turn_id,
+                    status,
+                    retention_detached,
+                } = turn
+                {
+                    // 缺少父轮次时仍沿用原来分配过的事件号，后续缺口处理不造父事实。
+                    let seq: i64 = sqlx::query_scalar(
+                        "WITH id AS (SELECT nextval('observation_event_sequence') AS seq),
+                         finished AS (UPDATE model_turn_observations SET status=$1,finished_at=$2,last_event_sequence=id.seq FROM id WHERE model_turn_observations.id=$3)
+                         SELECT seq FROM id",
+                    ).bind(status).bind(at).bind(model_turn_id).fetch_one(&mut *tx).await?;
+                    (seq, if *retention_detached { 0 } else { -1 })
+                } else {
+                    let seq = sqlx::query_scalar("SELECT nextval('observation_event_sequence')")
+                        .fetch_one(&mut *tx)
+                        .await?;
+                    apply_postgres(&mut tx, interaction_id, run_id, turn, seq, at).await?;
+                    (seq, 0)
+                };
+                let usage = match attempt {
+                    Some((attempt, attempt_at)) => {
+                        finish_attempt_postgres(&mut tx, attempt, seq, attempt_at).await?
+                    }
+                    None => None,
+                };
+                let payload = turn_finish_payload(turn, attempt, usage)?;
+                let attrs = attrs_value(&payload);
+                let updated:Option<(String,i64,i64)>=sqlx::query_as(
+                    "WITH posted AS (INSERT INTO observation_events (sequence,occurred_at,interaction_id,run_id,kind,attrs,tool_id,operation_id)
+                        VALUES ($1,$2,$3,$4,'model_turn_finished',$5,$6,$7))
+                     UPDATE inference_run_observations SET background_active=GREATEST(background_active+$8,0),
+                        last_active_at=GREATEST(last_active_at,$2),last_event_sequence=$1
+                     WHERE id=$4 RETURNING status,background_active,last_active_at"
+                ).bind(seq).bind(at).bind(interaction_id).bind(run_id).bind(encode_attrs(&payload)?)
+                 .bind(event_tool_id(attrs)).bind(event_operation_id(attrs)).bind(i64::from(background_delta))
+                 .fetch_optional(&mut *tx).await?;
+                project_touched_postgres(&mut tx, interaction_id, seq, None, updated, true).await?;
+                Ok((seq, payload))
+            })?,
         };
         Ok(Some(event(
             seq,
@@ -1744,9 +1845,17 @@ impl ObservationStore {
                 writes.push_event(seq, at, "user_input_recorded", &Value::Null)?;
                 writes.push_refs(seq, &content_ids)?;
                 // Run 先推进活动时间，Interaction 的状态重算随后一次写入状态、活动、序号与输入序号。
-                writes.flush_sqlite(&mut tx).await?;
-                sqlx::query("UPDATE inference_run_observations SET last_active_at=MAX(last_active_at,?),last_event_sequence=? WHERE id=?").bind(at).bind(seq).bind(run_id).execute(&mut *tx).await?;
-                refresh_interaction_sqlite(&mut tx, interaction_id, seq, is_root.then_some(seq))
+                writes
+                    .flush_sqlite(
+                        &mut tx,
+                        Some(Progress::Refresh {
+                            sequence: seq,
+                            at,
+                            background_delta: 0,
+                            input_sequence: is_root.then_some(seq),
+                            defer_projection: false,
+                        }),
+                    )
                     .await?;
                 Ok(Some(event(
                     seq,
@@ -1758,28 +1867,31 @@ impl ObservationStore {
                     Value::Null,
                 )))
             }),
-            Self::Postgres(pool, _) => {
-                let mut tx = pool.begin().await?;
+            Self::Postgres(pool, _) => pg_write!(pool, |tx| {
                 let mut writes = EventWrites::new(interaction_id, run_id);
-                let (principal, is_root): (String, bool) = sqlx::query_as(
-                    "SELECT i.principal,i.root_run_id=$1 FROM interaction_observations i WHERE i.id=$2",
+                let (principal, is_root, seq): (String, bool, i64) = sqlx::query_as(
+                    "SELECT i.principal,i.root_run_id=$1,nextval('observation_event_sequence') FROM interaction_observations i WHERE i.id=$2",
                 )
                 .bind(run_id)
                 .bind(interaction_id)
                 .fetch_one(&mut *tx)
                 .await?;
-                let seq: i64 = sqlx::query_scalar("SELECT nextval('observation_event_sequence')")
-                    .fetch_one(&mut *tx)
-                    .await?;
                 let content_ids =
                     super::content_refs::intern_postgres(&mut tx, &principal, &mut units).await?;
                 writes.push_event(seq, at, "user_input_recorded", &Value::Null)?;
                 writes.push_refs(seq, &content_ids)?;
-                writes.flush_postgres(&mut tx).await?;
-                sqlx::query("UPDATE inference_run_observations SET last_active_at=GREATEST(last_active_at,$1),last_event_sequence=$2 WHERE id=$3").bind(at).bind(seq).bind(run_id).execute(&mut *tx).await?;
-                refresh_interaction_postgres(&mut tx, interaction_id, seq, is_root.then_some(seq))
+                writes
+                    .flush_postgres(
+                        &mut tx,
+                        Some(Progress::Refresh {
+                            sequence: seq,
+                            at,
+                            background_delta: 0,
+                            input_sequence: is_root.then_some(seq),
+                            defer_projection: false,
+                        }),
+                    )
                     .await?;
-                tx.commit().await?;
                 Ok(Some(event(
                     seq,
                     at,
@@ -1789,10 +1901,12 @@ impl ObservationStore {
                     "user_input_recorded",
                     Value::Null,
                 )))
-            }
+            }),
         }
     }
 
+    /// 先为必写事实预占序号；已结算尝试的用量确有变化时才在事务内补号。
+    /// 返回按提交顺序待发布的事件，提前确认与同值重报不发布。
     pub async fn persist_ordered_run_events(
         &self,
         interaction_id: &str,
@@ -1817,9 +1931,10 @@ impl ObservationStore {
         match self {
             Self::Sqlite(pool, _) => sqlite_write!(pool, |tx| {
                 // 过滤后才按批预占：被跳过的 Wire/空 credential 不占号。
-                let current_sequence: i64 = sqlx::query_scalar(
-                    "SELECT last_event_sequence FROM inference_run_observations WHERE id=?",
+                let (current_sequence, principal): (i64, String) = sqlx::query_as(
+                    "SELECT r.last_event_sequence,i.principal FROM inference_run_observations r JOIN interaction_observations i ON i.id=r.interaction_id WHERE i.id=? AND r.id=?",
                 )
+                .bind(interaction_id)
                 .bind(run_id)
                 .fetch_one(&mut *tx)
                 .await?;
@@ -1829,11 +1944,6 @@ impl ObservationStore {
                 } else {
                     Vec::new()
                 };
-                let principal: String =
-                    sqlx::query_scalar("SELECT principal FROM interaction_observations WHERE id=?")
-                        .bind(interaction_id)
-                        .fetch_one(&mut *tx)
-                        .await?;
                 let result = write_ordered_sqlite(
                     &mut tx,
                     interaction_id,
@@ -1846,29 +1956,15 @@ impl ObservationStore {
                 .await?;
                 Ok(result)
             }),
-            Self::Postgres(pool, _) => {
-                let mut tx = pool.begin().await?;
-                let current_sequence: i64 = sqlx::query_scalar(
-                    "SELECT last_event_sequence FROM inference_run_observations WHERE id=$1",
-                )
-                .bind(run_id)
-                .fetch_one(&mut *tx)
-                .await?;
-                // 按批取回实际序列值再配对：并发写入下 nextval 跨批不连续，不能自行累加。
-                let sequences: Vec<i64> = if count > 0 {
-                    sqlx::query_scalar(
-                        "SELECT nextval('observation_event_sequence') FROM generate_series(1,$1)",
-                    )
-                    .bind(checked_event_count(count)?)
-                    .fetch_all(&mut *tx)
-                    .await?
-                } else {
-                    Vec::new()
-                };
-                let principal: String = sqlx::query_scalar(
-                    "SELECT principal FROM interaction_observations WHERE id=$1",
+            Self::Postgres(pool, _) => pg_write!(pool, |tx| {
+                // 仅有用量确认时不预占序号，是否需要追加修订由事务内的尝试状态决定。
+                let (current_sequence, principal, sequences): (i64, String, Vec<i64>) = sqlx::query_as(
+                    "SELECT r.last_event_sequence,i.principal,ARRAY(SELECT nextval('observation_event_sequence') FROM generate_series(1,$3::bigint))
+                     FROM inference_run_observations r JOIN interaction_observations i ON i.id=r.interaction_id WHERE i.id=$1 AND r.id=$2",
                 )
                 .bind(interaction_id)
+                .bind(run_id)
+                .bind(i64::try_from(count)?)
                 .fetch_one(&mut *tx)
                 .await?;
                 let result = write_ordered_postgres(
@@ -1881,21 +1977,19 @@ impl ObservationStore {
                     current_sequence,
                 )
                 .await?;
-                tx.commit().await?;
                 Ok(result)
-            }
+            }),
         }
     }
 
-    /// 事务外的批准备：过滤、序列化、折叠用量、解析来源。两个后端共用同一份结果。
+    /// 事务外的批准备：过滤、序列化、解析来源。两个后端共用同一份结果。
     async fn prepare_ordered_events<'a>(
         &self,
         events: &'a [(RunEvent, Option<String>, i64)],
         received: &[(i64, u64)],
     ) -> anyhow::Result<PreparedBatch<'a>> {
         let mut prepared = Vec::with_capacity(events.len());
-        let mut tool_units = Vec::new();
-        let mut absorbed_usage = std::collections::HashSet::new();
+        let mut content_units = Vec::new();
         for (index, (run_event, _block_id, now)) in events.iter().enumerate() {
             let now = *now;
             if is_empty_credential_mapping(run_event) {
@@ -1910,12 +2004,15 @@ impl ObservationStore {
             ) {
                 continue;
             }
-            let mut payload = serde_json::to_value(run_event)?;
-            let kind = event_kind(&payload)?;
+            if projection_signal(run_event) {
+                continue;
+            }
+            // 正文直接进入规范块与引用表。不能为提取 kind 序列化大对象后再丢弃。
             let mut block = None;
             let mut tool_result = None;
-            let mut tool_unit = None;
-            match run_event {
+            let (kind, mut payload) = match run_event {
+                // 事务内确认是否需要修订；不序列化独立确认事件。
+                RunEvent::UsageConfirmed { .. } => (String::new(), Value::Null),
                 RunEvent::ModelThinking {
                     model_turn_id,
                     attempt_id,
@@ -1926,16 +2023,17 @@ impl ObservationStore {
                     ..
                 } => {
                     let split = super::blocks::split(Some(item), text);
+                    let unit_count = split.units.len();
+                    content_units.extend(split.units);
                     block = Some(PreparedBlock {
-                        channel: "thinking",
                         model_turn_id: Some(model_turn_id.clone()),
                         attempt_id: Some(attempt_id.clone()),
                         item_ordinal: i64::try_from(parse_item_block_id(block_id)?)?,
                         complete: *complete,
                         envelope: split.envelope,
-                        units: split.units,
+                        unit_count,
                     });
-                    payload = Value::Null;
+                    ("model_thinking".into(), Value::Null)
                 }
                 RunEvent::ClientVisibleContent {
                     text,
@@ -1945,16 +2043,17 @@ impl ObservationStore {
                     ..
                 } => {
                     let split = super::blocks::split(Some(item), text);
+                    let unit_count = split.units.len();
+                    content_units.extend(split.units);
                     block = Some(PreparedBlock {
-                        channel: "visible",
                         model_turn_id: None,
                         attempt_id: None,
                         item_ordinal: i64::try_from(parse_item_block_id(block_id)?)?,
                         complete: *complete,
                         envelope: split.envelope,
-                        units: split.units,
+                        unit_count,
                     });
-                    payload = Value::Null;
+                    ("client_visible_content".into(), Value::Null)
                 }
                 RunEvent::ClientToolResult {
                     tool_id,
@@ -1962,68 +2061,14 @@ impl ObservationStore {
                     is_error,
                 } => {
                     tool_result = Some((tool_id.clone(), *is_error));
-                    tool_unit = Some(value_content(content));
-                    payload = Value::Null;
+                    content_units.push(value_content(content));
+                    ("client_tool_result".into(), Value::Null)
                 }
-                _ => {}
-            }
-            let mut finish_usage = None;
-            let mut absorbs_batch_usage = false;
-            if let RunEvent::TargetAttemptFinished {
-                attempt_id, usage, ..
-            } = run_event
-            {
-                if let Some(usage) = usage {
-                    // The confirmation already preceded the finish; write both
-                    // facts with the same attempt UPDATE.
-                    finish_usage = Some(Cow::Borrowed(usage));
-                } else {
-                    // 事件 attrs 里的用量与 attempt 行一致：已持久的确认 ← 同批先于本次
-                    // 结束的确认 ← 随后折叠进来的确认，逐字段后者优先。
-                    let mut merged_usage = self.attempt_usage(attempt_id).await?;
-                    for (event, _, _) in &events[..index] {
-                        if let RunEvent::UsageConfirmed {
-                            attempt_id: id,
-                            usage,
-                            ..
-                        } = event
-                            && id == attempt_id
-                        {
-                            coalesce_usage(&mut merged_usage, usage);
-                        }
-                    }
-                    // Fold confirmations that precede this attempt's next finish.
-                    // Later confirmations keep their own revision order, and the
-                    // fold coalesces fields exactly like per-event COALESCE writes.
-                    let end = events[index + 1..]
-                        .iter()
-                        .position(|(event, _, _)| {
-                            matches!(
-                                event,
-                                RunEvent::TargetAttemptFinished { attempt_id: id, .. }
-                                    if id == attempt_id
-                            )
-                        })
-                        .map_or(events.len(), |offset| index + 1 + offset);
-                    for (offset, (event, _, _)) in events[index + 1..end].iter().enumerate() {
-                        if let RunEvent::UsageConfirmed {
-                            attempt_id: id,
-                            usage,
-                            ..
-                        } = event
-                            && id == attempt_id
-                        {
-                            merge_confirmed_usage(&mut finish_usage, usage);
-                            coalesce_usage(&mut merged_usage, usage);
-                            absorbed_usage.insert(index + 1 + offset);
-                        }
-                    }
-                    if let Some(usage) = &merged_usage {
-                        payload["usage"] = serde_json::to_value(usage)?;
-                    }
-                    absorbs_batch_usage = finish_usage.is_some();
+                _ => {
+                    let payload = serde_json::to_value(run_event)?;
+                    (event_kind(&payload)?, payload)
                 }
-            }
+            };
             if let RunEvent::NativeCompactionAssociated {
                 source_generation_id,
                 source_operation_id,
@@ -2037,7 +2082,9 @@ impl ObservationStore {
                         Self::Sqlite(pool, _) => sqlite_read!(pool, |conn| {
                             sqlx::query_as("SELECT e.interaction_id,e.run_id FROM observation_events e JOIN inference_run_observations r ON r.id=e.run_id WHERE e.kind='compaction_operation' AND e.operation_id=? ORDER BY e.sequence LIMIT 1").bind(operation).fetch_optional(conn).await?
                         }),
-                        Self::Postgres(pool, _) => sqlx::query_as("SELECT e.interaction_id,e.run_id FROM observation_events e JOIN inference_run_observations r ON r.id=e.run_id WHERE e.kind='compaction_operation' AND e.operation_id=$1 ORDER BY e.sequence LIMIT 1").bind(operation).fetch_optional(pool).await?,
+                        Self::Postgres(pool, _) => pg_read!(pool, |conn| {
+                            sqlx::query_as("SELECT e.interaction_id,e.run_id FROM observation_events e JOIN inference_run_observations r ON r.id=e.run_id WHERE e.kind='compaction_operation' AND e.operation_id=$1 ORDER BY e.sequence LIMIT 1").bind(operation).fetch_optional(conn).await?
+                        }),
                     }
                 } else {
                     None
@@ -2050,62 +2097,30 @@ impl ObservationStore {
             // 首次接收时间与接收顺序随事件落盘：块与迟到的规范收尾可能晚于其后到达的事件写入，
             // 读取方只能靠这两个值还原客户端实际看到的先后。批落库独有：Turn 开始前的前置事件
             // 与准入随附事件在到达时已按序落库，没有迟到问题，不带这两个值。
-            if let Some((first_received_at, receive_order)) = received.get(index)
-                && !matches!(run_event, RunEvent::UsageConfirmed { .. })
-            {
+            if let Some((first_received_at, receive_order)) = received.get(index) {
                 if !payload.is_object() {
                     payload = Value::Object(serde_json::Map::new());
                 }
                 payload["first_received_at"] = Value::from(*first_received_at);
                 payload["receive_order"] = Value::from(*receive_order);
             }
-            // 投影信号只更新行，不产生事件；用量确认在收尾事务里随 attempt 一起写。
-            if projection_signal(run_event) {
-                if matches!(run_event, RunEvent::UsageConfirmed { .. }) {
-                    prepared.push(PreparedEvent {
-                        source_index: index,
-                        event: run_event,
-                        at: now,
-                        kind,
-                        payload: Value::Null,
-                        block,
-                        tool_result,
-                        finish_usage,
-                        absorbs_batch_usage,
-                    });
-                }
-                continue;
-            }
-            // request_failed 的错误正文只落在 run.failure_json；事件行不带 attrs。
-            if matches!(run_event, RunEvent::RequestFailed { .. }) {
-                payload = Value::Null;
-            }
-            // 工具结果正文按事件顺序排列，写入时一次登记整批。
-            tool_units.extend(tool_unit);
             prepared.push(PreparedEvent {
-                source_index: index,
                 event: run_event,
                 at: now,
                 kind,
                 payload,
                 block,
                 tool_result,
-                finish_usage,
-                absorbs_batch_usage,
             });
         }
-        let (durable_count, latest_at) = prepared
+        let durable_count = prepared
             .iter()
-            .filter(|prepared| prepared.kind != "usage_confirmed")
-            .fold((0, i64::MIN), |(count, latest), prepared| {
-                (count + 1, latest.max(prepared.at))
-            });
+            .filter(|item| !matches!(item.event, RunEvent::UsageConfirmed { .. }))
+            .count();
         Ok(PreparedBatch {
             events: prepared,
-            tool_units,
-            absorbed_usage,
+            content_units,
             durable_count,
-            latest_at,
         })
     }
 
@@ -2146,6 +2161,7 @@ impl ObservationStore {
                 .execute(&mut *tx)
                 .await?;
                 recompute_status_sqlite(&mut tx, &interaction, seq).await?;
+                let payload = state_payload("disconnected", None);
                 insert_event_sqlite(
                     &mut tx,
                     EventInsert {
@@ -2155,7 +2171,7 @@ impl ObservationStore {
                         run_id: Some(run_id),
                         rejection_id: None,
                         kind: "run_state_changed",
-                        payload: &Value::Null,
+                        payload: &payload,
                     },
                 )
                 .await?;
@@ -2166,11 +2182,10 @@ impl ObservationStore {
                     Some(run_id),
                     None,
                     "run_state_changed",
-                    serde_json::json!({"status": "disconnected", "superseded_by": null}),
+                    payload,
                 )))
             }),
-            Self::Postgres(pool, _) => {
-                let mut tx = pool.begin().await?;
+            Self::Postgres(pool, _) => pg_write!(pool, |tx| {
                 let interaction: Option<String> = sqlx::query_scalar("SELECT interaction_id FROM inference_run_observations WHERE id=$1 AND status='waiting_client' AND NOT EXISTS(SELECT 1 FROM inference_run_observations c WHERE c.parent_run_id=inference_run_observations.id AND c.interaction_id=inference_run_observations.interaction_id)")
                     .bind(run_id).fetch_optional(&mut *tx).await?;
                 let Some(interaction) = interaction else {
@@ -2197,6 +2212,7 @@ impl ObservationStore {
                 .execute(&mut *tx)
                 .await?;
                 recompute_status_postgres(&mut tx, &interaction, seq).await?;
+                let payload = state_payload("disconnected", None);
                 insert_event_postgres(
                     &mut tx,
                     EventInsert {
@@ -2206,11 +2222,10 @@ impl ObservationStore {
                         run_id: Some(run_id),
                         rejection_id: None,
                         kind: "run_state_changed",
-                        payload: &Value::Null,
+                        payload: &payload,
                     },
                 )
                 .await?;
-                tx.commit().await?;
                 Ok(Some(event(
                     seq,
                     now,
@@ -2218,9 +2233,9 @@ impl ObservationStore {
                     Some(run_id),
                     None,
                     "run_state_changed",
-                    serde_json::json!({"status": "disconnected", "superseded_by": null}),
+                    payload,
                 )))
-            }
+            }),
         }
     }
 
@@ -2263,6 +2278,7 @@ impl ObservationStore {
                         }
                         let seq = next_sqlite(&mut tx).await?;
                         sqlx::query("UPDATE inference_run_observations SET last_event_sequence=? WHERE id=?").bind(seq).bind(&rid).execute(&mut *tx).await?;
+                        let payload = state_payload("disconnected", None);
                         insert_event_sqlite(
                             &mut tx,
                             EventInsert {
@@ -2272,7 +2288,7 @@ impl ObservationStore {
                                 run_id: Some(&rid),
                                 rejection_id: None,
                                 kind: "run_state_changed",
-                                payload: &Value::Null,
+                                payload: &payload,
                             },
                         )
                         .await?;
@@ -2283,7 +2299,7 @@ impl ObservationStore {
                             Some(&rid),
                             None,
                             "run_state_changed",
-                            serde_json::json!({"status": "disconnected", "superseded_by": null}),
+                            payload,
                         ));
                         last_seq = Some(seq);
                     }
@@ -2295,7 +2311,7 @@ impl ObservationStore {
                 Ok(events)
             }
             Self::Postgres(pool, _) => {
-                let mut tx = pool.begin().await?;
+                let mut tx = begin_postgres_write(pool, false).await?;
                 let candidates: Vec<(String, String)> = sqlx::query_as("SELECT interaction_id,id FROM inference_run_observations r WHERE r.status='waiting_client' AND r.last_active_at<=$1 AND NOT EXISTS(SELECT 1 FROM inference_run_observations c WHERE c.parent_run_id=r.id) ORDER BY r.interaction_id,r.id").bind(cutoff).fetch_all(&mut *tx).await?;
                 let mut events = Vec::new();
                 let mut index = 0;
@@ -2319,6 +2335,7 @@ impl ObservationStore {
                                 .fetch_one(&mut *tx)
                                 .await?;
                         sqlx::query("UPDATE inference_run_observations SET last_event_sequence=$1 WHERE id=$2").bind(seq).bind(&rid).execute(&mut *tx).await?;
+                        let payload = state_payload("disconnected", None);
                         insert_event_postgres(
                             &mut tx,
                             EventInsert {
@@ -2328,7 +2345,7 @@ impl ObservationStore {
                                 run_id: Some(&rid),
                                 rejection_id: None,
                                 kind: "run_state_changed",
-                                payload: &Value::Null,
+                                payload: &payload,
                             },
                         )
                         .await?;
@@ -2339,7 +2356,7 @@ impl ObservationStore {
                             Some(&rid),
                             None,
                             "run_state_changed",
-                            serde_json::json!({"status": "disconnected", "superseded_by": null}),
+                            payload,
                         ));
                         last_seq = Some(seq);
                     }
@@ -2369,7 +2386,9 @@ impl ObservationStore {
             Self::Sqlite(pool, _) => sqlite_read!(pool, |conn| {
                 sqlx::query_scalar("SELECT last_active_at FROM inference_run_observations r WHERE r.id=? AND (r.background_active>0 OR EXISTS(SELECT 1 FROM model_turn_observations m WHERE m.run_id=r.id AND m.status='running') OR EXISTS(SELECT 1 FROM target_attempt_observations a WHERE a.run_id=r.id AND a.status='running'))").bind(run_id).fetch_optional(conn).await?
             }),
-            Self::Postgres(pool, _) => sqlx::query_scalar("SELECT last_active_at FROM inference_run_observations r WHERE r.id=$1 AND (r.background_active>0 OR EXISTS(SELECT 1 FROM model_turn_observations m WHERE m.run_id=r.id AND m.status='running') OR EXISTS(SELECT 1 FROM target_attempt_observations a WHERE a.run_id=r.id AND a.status='running'))").bind(run_id).fetch_optional(pool).await?,
+            Self::Postgres(pool, _) => pg_read!(pool, |conn| {
+                sqlx::query_scalar("SELECT last_active_at FROM inference_run_observations r WHERE r.id=$1 AND (r.background_active>0 OR EXISTS(SELECT 1 FROM model_turn_observations m WHERE m.run_id=r.id AND m.status='running') OR EXISTS(SELECT 1 FROM target_attempt_observations a WHERE a.run_id=r.id AND a.status='running'))").bind(run_id).fetch_optional(conn).await?
+            }),
         };
         let Some(previous) = previous else {
             return Ok(None);
@@ -2456,8 +2475,7 @@ impl ObservationStore {
                 .await?;
                 Ok(seq)
             })?,
-            Self::Postgres(pool, _) => {
-                let mut tx = pool.begin().await?;
+            Self::Postgres(pool, _) => pg_write!(pool, |tx| {
                 let attempts = sqlx::query("SELECT id,model_turn_id,started_at,first_token_ms,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,reasoning_tokens,image_count,input_characters,audio_duration_ms,usage_recorded FROM target_attempt_observations WHERE run_id=$1 AND status='running' ORDER BY id").bind(run_id).fetch_all(&mut *tx).await?;
                 for attempt in attempts {
                     let recorded: bool = attempt.try_get("usage_recorded")?;
@@ -2535,9 +2553,8 @@ impl ObservationStore {
                     },
                 )
                 .await?;
-                tx.commit().await?;
-                seq
-            }
+                Ok(seq)
+            })?,
         };
         Ok(Some(event(
             seq,
@@ -2589,7 +2606,7 @@ impl ObservationStore {
                     completion_delivered_at.or(outcome.delivery_completed_at);
                 // 耗时采用实际结束时刻；终态事件不能排到延迟记录的前序事件之前。
                 // 将客户端交付结算与 Run 收尾合并为单次 UPDATE，避免同事务内重复触发 stats_usage_run_update。
-                let (interrupted, recorded_at, committed, parent, status, reason, delivered_at): (
+                type FinishedRunRow = (
                     bool,
                     i64,
                     bool,
@@ -2597,7 +2614,10 @@ impl ObservationStore {
                     String,
                     Option<String>,
                     Option<i64>,
-                ) = sqlx::query_as(
+                    bool,
+                    bool,
+                );
+                let (interrupted, recorded_at, committed, parent, status, reason, delivered_at, background, only_run): FinishedRunRow = sqlx::query_as(
                     "UPDATE inference_run_observations SET \
                         status=CASE \
                             WHEN user_interrupted=1 AND ?1!='failed' THEN 'user_interrupted' \
@@ -2615,7 +2635,8 @@ impl ObservationStore {
                         delivery_completed_at=COALESCE(delivery_completed_at,?10),\
                         client_output_committed=MAX(client_output_committed,?11) \
                      WHERE id=?7 \
-                     RETURNING user_interrupted,last_active_at,client_output_committed,generation_parent_id,status,terminal_reason,delivery_completed_at",
+                     RETURNING user_interrupted,last_active_at,client_output_committed,generation_parent_id,status,terminal_reason,delivery_completed_at,background_active>0,
+                          NOT EXISTS(SELECT 1 FROM inference_run_observations sibling WHERE sibling.interaction_id=?12 AND sibling.id<>?7)",
                 )
                 .bind(&outcome.status)
                 .bind(&outcome.terminal_reason)
@@ -2628,8 +2649,22 @@ impl ObservationStore {
                 .bind(completion_delivered_at)
                 .bind(effective_delivered_at)
                 .bind(outcome.client_output_committed)
+                .bind(interaction_id)
                 .fetch_one(&mut *tx)
                 .await?;
+                // 只有唯一 Run 且无需客户端工具证据时，RETURNING 已包含汇总所需的全部事实。
+                let projection =
+                    current_sqlite_batch().filter(|_| only_run && status != "waiting_client");
+                let rolled = projection.as_ref().map(|_| {
+                    super::grouping::rollup_status([(
+                        if background {
+                            "running"
+                        } else {
+                            status.as_str()
+                        },
+                        true,
+                    )])
+                });
                 let mut payload = finish_payload(outcome, interrupted)?;
                 payload["finished_at"] = Value::from(now);
                 payload["status"] = Value::String(status);
@@ -2637,7 +2672,9 @@ impl ObservationStore {
                 payload["delivery_completed_at"] = serde_json::to_value(delivered_at)?;
                 payload["client_output_committed"] = Value::Bool(committed);
                 payload["generation_parent_id"] = serde_json::to_value(parent)?;
-                recompute_status_sqlite(&mut tx, interaction_id, seq).await?;
+                if projection.is_none() {
+                    recompute_status_sqlite(&mut tx, interaction_id, seq).await?;
+                }
                 if let Some(tail) = completion.as_ref().and_then(|c| c.tail.as_ref()) {
                     write_tail_source_sqlite(
                         &mut tx,
@@ -2669,6 +2706,12 @@ impl ObservationStore {
                     },
                 )
                 .await?;
+                // 必须是本保存点最后一步；前面的尾源或事件若失败，不能在外层提交虚假终态。
+                if let Some(slot) = projection {
+                    slot.activity
+                        .lock()
+                        .record(interaction_id, recorded_at, seq, rolled, None);
+                }
                 Ok(event(
                     seq,
                     recorded_at,
@@ -2679,23 +2722,71 @@ impl ObservationStore {
                     payload,
                 ))
             }),
-            Self::Postgres(pool, _) => {
-                let mut tx = pool.begin().await?;
-                let seq: i64 = sqlx::query_scalar("SELECT nextval('observation_event_sequence')")
-                    .fetch_one(&mut *tx)
-                    .await?;
-                if let Some(completion) = &completion {
-                    apply_client_completion_postgres(
-                        &mut tx,
-                        run_id,
-                        interaction_id,
-                        completion,
-                        seq,
-                    )
-                    .await?;
-                }
-                let (interrupted, recorded_at): (bool, i64) = sqlx::query_as("UPDATE inference_run_observations SET status=CASE WHEN user_interrupted AND $1!='failed' THEN 'user_interrupted' WHEN $1='waiting_client' AND EXISTS(SELECT 1 FROM inference_run_observations c WHERE c.parent_run_id=inference_run_observations.id AND c.interaction_id=inference_run_observations.interaction_id) THEN 'superseded' ELSE $1 END,terminal_reason=CASE WHEN user_interrupted AND $1!='failed' THEN 'user_interrupted' ELSE $2 END,generation_node_id=COALESCE($3,generation_node_id),finished_at=$4,last_active_at=GREATEST(last_active_at,$5),last_event_sequence=$6,rejected_before_target=rejected_before_target OR $8 WHERE id=$7 RETURNING user_interrupted,last_active_at").bind(&outcome.status).bind(&outcome.terminal_reason).bind(&outcome.generation_node_id).bind(now).bind(now).bind(seq).bind(run_id).bind(rejected_before_target).fetch_one(&mut *tx).await?;
-                let (committed, parent, status, reason, delivered_at): (bool, Option<String>, String, Option<String>, Option<i64>) = sqlx::query_as("UPDATE inference_run_observations SET delivery_completed_at=COALESCE(delivery_completed_at,$1),client_output_committed=client_output_committed OR $2,terminal_reason=CASE WHEN status='superseded' THEN 'superseded' ELSE terminal_reason END WHERE id=$3 RETURNING client_output_committed,generation_parent_id,status,terminal_reason,delivery_completed_at").bind(outcome.delivery_completed_at).bind(outcome.client_output_committed).bind(run_id).fetch_one(&mut *tx).await?;
+            Self::Postgres(pool, _) => pg_write!(pool, |tx| {
+                let completion_delivered_at = completion.as_ref().map(|c| c.delivered_at);
+                let effective_delivered_at =
+                    completion_delivered_at.or(outcome.delivery_completed_at);
+                // 耗时采用实际结束时刻；终态事件不能排到延迟记录的前序事件之前。
+                // 将客户端交付结算与 Run 收尾合并为单次 UPDATE，避免同事务内重复触发 stats_usage_run_update。
+                type FinishedRunRow = (
+                    bool,
+                    i64,
+                    bool,
+                    Option<String>,
+                    String,
+                    Option<String>,
+                    Option<i64>,
+                    i64,
+                    bool,
+                    bool,
+                );
+                let (interrupted, recorded_at, committed, parent, status, reason, delivered_at, seq, background,only_run): FinishedRunRow = sqlx::query_as(
+                    "UPDATE inference_run_observations SET \
+                        status=CASE \
+                            WHEN user_interrupted AND $1!='failed' THEN 'user_interrupted' \
+                            WHEN $1='waiting_client' AND EXISTS(SELECT 1 FROM inference_run_observations c WHERE c.parent_run_id=inference_run_observations.id AND c.interaction_id=inference_run_observations.interaction_id) THEN 'superseded' \
+                            ELSE $1 END,\
+                        terminal_reason=CASE \
+                            WHEN user_interrupted AND $1!='failed' THEN 'user_interrupted' \
+                            WHEN $1='superseded' OR ($1='waiting_client' AND EXISTS(SELECT 1 FROM inference_run_observations c WHERE c.parent_run_id=inference_run_observations.id AND c.interaction_id=inference_run_observations.interaction_id)) THEN 'superseded' \
+                            ELSE $2 END,\
+                        generation_node_id=COALESCE($3,generation_node_id),\
+                        finished_at=$4,\
+                        last_active_at=GREATEST(last_active_at,CASE WHEN delivery_completed_at IS NULL AND $8::bigint IS NOT NULL THEN GREATEST($5,$8) ELSE $5 END),\
+                        last_event_sequence=nextval('observation_event_sequence'),\
+                        rejected_before_target=rejected_before_target OR $7,\
+                        delivery_completed_at=COALESCE(delivery_completed_at,$9),\
+                        client_output_committed=client_output_committed OR $10 \
+                     WHERE id=$6 \
+                     RETURNING user_interrupted,last_active_at,client_output_committed,generation_parent_id,status,terminal_reason,delivery_completed_at,last_event_sequence,background_active>0,
+                          NOT EXISTS(SELECT 1 FROM inference_run_observations sibling WHERE sibling.interaction_id=$11 AND sibling.id<>$6)",
+                )
+                .bind(&outcome.status)
+                .bind(&outcome.terminal_reason)
+                .bind(&outcome.generation_node_id)
+                .bind(now)
+                .bind(now)
+                .bind(run_id)
+                .bind(rejected_before_target)
+                .bind(completion_delivered_at)
+                .bind(effective_delivered_at)
+                .bind(outcome.client_output_committed)
+                .bind(interaction_id)
+                .fetch_one(&mut *tx)
+                .await?;
+                // 只有唯一 Run 且无需客户端工具证据时，RETURNING 已包含汇总所需的全部事实。
+                let projection =
+                    current_postgres_batch().filter(|_| only_run && status != "waiting_client");
+                let rolled = projection.as_ref().map(|_| {
+                    super::grouping::rollup_status([(
+                        if background {
+                            "running"
+                        } else {
+                            status.as_str()
+                        },
+                        true,
+                    )])
+                });
                 let mut payload = finish_payload(outcome, interrupted)?;
                 payload["finished_at"] = Value::from(now);
                 payload["status"] = Value::String(status);
@@ -2703,30 +2794,49 @@ impl ObservationStore {
                 payload["delivery_completed_at"] = serde_json::to_value(delivered_at)?;
                 payload["client_output_committed"] = Value::Bool(committed);
                 payload["generation_parent_id"] = serde_json::to_value(parent)?;
-                recompute_status_postgres(&mut tx, interaction_id, seq).await?;
-                if let Some(node) = outcome.generation_node_id.as_deref() {
-                    sqlx::query(
+                if projection.is_none() {
+                    recompute_status_postgres(&mut tx, interaction_id, seq).await?;
+                }
+                if let Some(tail) = completion.as_ref().and_then(|c| c.tail.as_ref()) {
+                    write_tail_source_postgres(
+                        &mut tx,
+                        run_id,
+                        interaction_id,
+                        tail,
+                        outcome.generation_node_id.as_deref(),
+                        Some((seq, recorded_at, &payload)),
+                    )
+                    .await?;
+                } else {
+                    if let Some(node) = outcome.generation_node_id.as_deref() {
+                        sqlx::query(
                         "UPDATE observation_tail_sources SET generation_node_id=$1 WHERE run_id=$2",
                     )
                     .bind(node)
                     .bind(run_id)
                     .execute(&mut *tx)
                     .await?;
+                    }
+                    insert_event_postgres(
+                        &mut tx,
+                        EventInsert {
+                            sequence: seq,
+                            occurred_at: recorded_at,
+                            interaction_id: Some(interaction_id),
+                            run_id: Some(run_id),
+                            rejection_id: None,
+                            kind: "run_finished",
+                            payload: &payload,
+                        },
+                    )
+                    .await?;
                 }
-                insert_event_postgres(
-                    &mut tx,
-                    EventInsert {
-                        sequence: seq,
-                        occurred_at: recorded_at,
-                        interaction_id: Some(interaction_id),
-                        run_id: Some(run_id),
-                        rejection_id: None,
-                        kind: "run_finished",
-                        payload: &payload,
-                    },
-                )
-                .await?;
-                tx.commit().await?;
+                // 必须是本保存点最后一步；前面的尾源或事件若失败，不能在外层提交虚假终态。
+                if let Some(slot) = projection {
+                    slot.activity
+                        .lock()
+                        .record(interaction_id, recorded_at, seq, rolled, None);
+                }
                 Ok(event(
                     seq,
                     recorded_at,
@@ -2736,7 +2846,7 @@ impl ObservationStore {
                     "run_finished",
                     payload,
                 ))
-            }
+            }),
         }
     }
 
@@ -2815,8 +2925,7 @@ impl ObservationStore {
                     payload,
                 ))
             }),
-            Self::Postgres(pool, _) => {
-                let mut tx = pool.begin().await?;
+            Self::Postgres(pool, _) => pg_write!(pool, |tx| {
                 let seq: i64 = sqlx::query_scalar("SELECT nextval('observation_event_sequence')")
                     .fetch_one(&mut *tx)
                     .await?;
@@ -2836,7 +2945,6 @@ impl ObservationStore {
                     },
                 )
                 .await?;
-                tx.commit().await?;
                 Ok(event(
                     seq,
                     now,
@@ -2846,7 +2954,7 @@ impl ObservationStore {
                     "request_rejected",
                     payload,
                 ))
-            }
+            }),
         }
     }
 
@@ -2862,8 +2970,10 @@ impl ObservationStore {
                 sqlx::query_as("SELECT i.project_id,r.interaction_id,r.id AS run_id,r.delivery_completed_at AS delivery_completed_at FROM inference_run_observations r JOIN interaction_observations i ON i.id=r.interaction_id WHERE r.generation_node_id=? AND i.principal=? LIMIT 1")
                     .bind(generation_node_id).bind(principal).fetch_optional(conn).await?
             })),
-            Self::Postgres(pool, _) => Ok(sqlx::query_as("SELECT i.project_id,r.interaction_id,r.id AS run_id,r.delivery_completed_at AS delivery_completed_at FROM inference_run_observations r JOIN interaction_observations i ON i.id=r.interaction_id WHERE r.generation_node_id=$1 AND i.principal=$2 LIMIT 1")
-                .bind(generation_node_id).bind(principal).fetch_optional(pool).await?),
+            Self::Postgres(pool, _) => Ok(pg_read!(pool, |conn| {
+                sqlx::query_as("SELECT i.project_id,r.interaction_id,r.id AS run_id,r.delivery_completed_at AS delivery_completed_at FROM inference_run_observations r JOIN interaction_observations i ON i.id=r.interaction_id WHERE r.generation_node_id=$1 AND i.principal=$2 LIMIT 1")
+                    .bind(generation_node_id).bind(principal).fetch_optional(conn).await?
+            })),
         }
     }
 
@@ -2875,7 +2985,9 @@ impl ObservationStore {
             Self::Sqlite(pool, _) => Ok(sqlite_read!(pool, |conn| {
                 sqlx::query_as("SELECT interaction_id,id FROM inference_run_observations WHERE generation_node_id=? LIMIT 1").bind(generation_node_id).fetch_optional(conn).await?
             })),
-            Self::Postgres(pool, _) => Ok(sqlx::query_as("SELECT interaction_id,id FROM inference_run_observations WHERE generation_node_id=$1 LIMIT 1").bind(generation_node_id).fetch_optional(pool).await?),
+            Self::Postgres(pool, _) => Ok(pg_read!(pool, |conn| {
+                sqlx::query_as("SELECT interaction_id,id FROM inference_run_observations WHERE generation_node_id=$1 LIMIT 1").bind(generation_node_id).fetch_optional(conn).await?
+            })),
         }
     }
 
@@ -2932,7 +3044,7 @@ impl ObservationStore {
                             run_id: Some(rid),
                             rejection_id: None,
                             kind: "run_state_changed",
-                            payload: &Value::Null,
+                            payload: &state_payload(status, None),
                         },
                     )
                     .await?;
@@ -2945,7 +3057,7 @@ impl ObservationStore {
                 tx.commit().await?;
             }
             Self::Postgres(pool, _) => {
-                let mut tx = pool.begin().await?;
+                let mut tx = begin_postgres_write(pool, false).await?;
                 let mut runs:Vec<(String,String,String)>=sqlx::query_as("SELECT r.interaction_id,r.id,r.status FROM inference_run_observations r WHERE r.status='running' OR r.background_active>0 OR EXISTS(SELECT 1 FROM model_turn_observations mt WHERE mt.run_id=r.id AND mt.status='running') OR EXISTS(SELECT 1 FROM target_attempt_observations ta WHERE ta.run_id=r.id AND ta.status='running')").fetch_all(&mut *tx).await?;
                 let old_interactions: Vec<(String, i64)> = sqlx::query_as("SELECT id,last_event_sequence FROM interaction_observations WHERE status IN ('running','waiting_client')").fetch_all(&mut *tx).await?;
                 let mut affected: std::collections::HashMap<String, i64> =
@@ -2994,7 +3106,7 @@ impl ObservationStore {
                             run_id: Some(rid),
                             rejection_id: None,
                             kind: "run_state_changed",
-                            payload: &Value::Null,
+                            payload: &state_payload(status, None),
                         },
                     )
                     .await?;
@@ -3010,8 +3122,25 @@ impl ObservationStore {
         Ok(())
     }
 
+    /// 已结算的分配水位，包含清理或回滚留下的空号，不包含尚可能提交的事件。
     pub async fn max_sequence(&self) -> anyhow::Result<i64> {
-        match self{Self::Sqlite(p, _)=>Ok(sqlx::query_scalar("SELECT next_sequence-1 FROM observation_sequence WHERE singleton_id=1").fetch_one(p).await?),Self::Postgres(p, _)=>Ok(sqlx::query_scalar("SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM observation_event_sequence").fetch_one(p).await?)}
+        match self {
+            Self::Sqlite(pool, _) => Ok(sqlx::query_scalar(
+                "SELECT next_sequence-1 FROM observation_sequence WHERE singleton_id=1",
+            )
+            .fetch_one(pool)
+            .await?),
+            Self::Postgres(pool, _) => {
+                let mut tx = pool.begin().await?;
+                sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtext(current_schema()),hashtext('observation_event_sequence'))")
+                    .execute(&mut *tx).await?;
+                let sequence = sqlx::query_scalar(
+                    "SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM observation_event_sequence",
+                ).fetch_one(&mut *tx).await?;
+                tx.commit().await?;
+                Ok(sequence)
+            }
+        }
     }
     pub async fn min_sequence(&self) -> anyhow::Result<Option<i64>> {
         match self {
@@ -3035,6 +3164,27 @@ impl ObservationStore {
         super::hydrate::hydrate(self, &mut events).await?;
         Ok(events)
     }
+}
+
+fn turn_finish_payload(
+    turn: &RunEvent,
+    attempt: Option<(&RunEvent, i64)>,
+    merged_usage: Option<ConfirmedUsage>,
+) -> anyhow::Result<Value> {
+    let mut attrs = attrs_without_kind(turn)?;
+    let usage = merged_usage.as_ref();
+    if let Some((attempt, attempt_at)) = attempt {
+        let mut attempt_attrs = attrs_without_kind(attempt)?;
+        if let Some(usage) = usage {
+            attempt_attrs.insert("usage".into(), serde_json::to_value(usage)?);
+        }
+        if let Some(usage) = attempt_attrs.get("usage") {
+            attrs.insert("usage".into(), usage.clone());
+        }
+        attrs.insert("attempt".into(), Value::Object(attempt_attrs));
+        attrs.insert("attempt_at".into(), Value::from(attempt_at));
+    }
+    Ok(Value::Object(attrs))
 }
 
 fn finish_payload(outcome: &RunOutcome, interrupted: bool) -> anyhow::Result<Value> {
@@ -3074,7 +3224,7 @@ async fn interrupt_predecessors_sqlite(
                 run_id: Some(&rid),
                 rejection_id: None,
                 kind: "run_state_changed",
-                payload: &Value::Null,
+                payload: &state_payload(status, None),
             },
         )
         .await?;
@@ -3112,7 +3262,7 @@ async fn interrupt_predecessors_postgres(
                 run_id: Some(&rid),
                 rejection_id: None,
                 kind: "run_state_changed",
-                payload: &Value::Null,
+                payload: &state_payload(status, None),
             },
         )
         .await?;
@@ -3147,8 +3297,8 @@ async fn supersede_waiting_parent_sqlite(
         return Ok(());
     }
     let seq = next_sqlite(tx).await?;
-    let changed = sqlx::query("UPDATE inference_run_observations SET status='superseded',terminal_reason='superseded',superseded_by=?,last_event_sequence=? WHERE id=? AND status='waiting_client'")
-        .bind(superseded_by).bind(seq).bind(parent_run_id).execute(&mut *tx).await?.rows_affected();
+    let changed = sqlx::query("UPDATE inference_run_observations SET status='superseded',terminal_reason='superseded',last_event_sequence=? WHERE id=? AND status='waiting_client'")
+        .bind(seq).bind(parent_run_id).execute(&mut *tx).await?.rows_affected();
     if changed == 0 {
         return Ok(());
     }
@@ -3161,7 +3311,7 @@ async fn supersede_waiting_parent_sqlite(
             run_id: Some(parent_run_id),
             rejection_id: None,
             kind: "run_state_changed",
-            payload: &Value::Null,
+            payload: &state_payload("superseded", Some(superseded_by)),
         },
     )
     .await?;
@@ -3190,8 +3340,8 @@ async fn supersede_waiting_parent_postgres(
     let seq: i64 = sqlx::query_scalar("SELECT nextval('observation_event_sequence')")
         .fetch_one(&mut *tx)
         .await?;
-    let changed = sqlx::query("UPDATE inference_run_observations SET status='superseded',terminal_reason='superseded',superseded_by=$1,last_event_sequence=$2 WHERE id=$3 AND status='waiting_client'")
-        .bind(superseded_by).bind(seq).bind(parent_run_id).execute(&mut *tx).await?.rows_affected();
+    let changed = sqlx::query("UPDATE inference_run_observations SET status='superseded',terminal_reason='superseded',last_event_sequence=$1 WHERE id=$2 AND status='waiting_client'")
+        .bind(seq).bind(parent_run_id).execute(&mut *tx).await?.rows_affected();
     if changed == 0 {
         return Ok(());
     }
@@ -3204,7 +3354,7 @@ async fn supersede_waiting_parent_postgres(
             run_id: Some(parent_run_id),
             rejection_id: None,
             kind: "run_state_changed",
-            payload: &Value::Null,
+            payload: &state_payload("superseded", Some(superseded_by)),
         },
     )
     .await?;
@@ -3229,6 +3379,26 @@ async fn next_sqlite_batch(
     count: usize,
 ) -> anyhow::Result<i64> {
     let count = checked_event_count(count)?;
+    if let Some(slot) = current_sqlite_batch() {
+        // BEGIN IMMEDIATE 已排除其他写者。只读一次水位，批末和事件一起推进；
+        // 保存点回滚允许留下未发布的空号，外层回滚则整批水位作废。
+        let next = slot.activity.lock().sqlite_next;
+        let first: i64 = match next {
+            Some(value) => value,
+            None => {
+                sqlx::query_scalar(
+                    "SELECT next_sequence FROM observation_sequence WHERE singleton_id=1",
+                )
+                .fetch_one(&mut *tx)
+                .await?
+            }
+        };
+        let next = first
+            .checked_add(count)
+            .context("observation event sequence is exhausted")?;
+        slot.activity.lock().sqlite_next = Some(next);
+        return Ok(first);
+    }
     sqlx::query_scalar(
         "UPDATE observation_sequence SET next_sequence=next_sequence+?1 WHERE singleton_id=1 AND next_sequence<=?2 RETURNING next_sequence-?1",
     )
@@ -3237,6 +3407,10 @@ async fn next_sqlite_batch(
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(|| anyhow::anyhow!("observation event sequence is exhausted"))
+}
+
+fn state_payload(status: &str, superseded_by: Option<&str>) -> Value {
+    serde_json::json!({"status": status, "superseded_by": superseded_by})
 }
 
 struct EventInsert<'a> {
@@ -3489,128 +3663,302 @@ fn attempt_amount_columns(amounts: &AttemptAmounts) -> AttemptAmountColumns {
     )
 }
 
-/// 把较新的用量修订并入已落盘的 attempt 结束事实：独立的 `target_attempt_finished` 行，
-/// 或合并进 `model_turn_finished` 的 attempt 属性。找不到（结束尚未落盘）则无事可做。
-fn merge_usage_into_finish_attrs(
+/// 只读取尝试投影和它指向的一条终态。事务内尚未 flush 的终态从待发布队列取。
+/// 修订复用原 kind 和非用量属性，不重新执行终态结算，也不重放费用或后台计数。
+struct UsageRevision {
+    kind: String,
+    payload: Value,
+}
+
+impl UsageRevision {
+    fn from_terminal(
+        kind: String,
+        mut payload: Value,
+        attempt_id: &str,
+        usage: &ConfirmedUsage,
+    ) -> anyhow::Result<Option<Self>> {
+        let target = match kind.as_str() {
+            "target_attempt_finished" => &mut payload,
+            "model_turn_finished" => &mut payload["attempt"],
+            _ => return Ok(None),
+        };
+        if target["attempt_id"].as_str() != Some(attempt_id) {
+            return Ok(None);
+        }
+        target["usage"] = serde_json::to_value(usage)?;
+        if kind == "model_turn_finished" {
+            payload["usage"] = payload["attempt"]["usage"].clone();
+        }
+        if let Some(attrs) = payload.as_object_mut() {
+            attrs.remove("first_received_at");
+            attrs.remove("receive_order");
+        }
+        Ok(Some(Self { kind, payload }))
+    }
+}
+
+enum UsageChange {
+    Unchanged,
+    Early,
+    Revised(UsageRevision),
+    MissingAttempt(UsageRevision),
+}
+
+// 缺失开始投影时仍可能有结束事实。只走同一 Run 的倒序索引，遇到匹配的最新
+// 事实即止；绝不把别的尝试或同一 ID 在其他 Run 上的统计归到这里。
+fn missing_attempt_revision(
     kind: &str,
-    attrs: &mut Value,
+    payload: &Value,
     attempt_id: &str,
-    revision: &ConfirmedUsage,
-) -> anyhow::Result<bool> {
-    let target = match kind {
-        "target_attempt_finished" => Some(&mut *attrs),
-        "model_turn_finished" => attrs.get_mut("attempt"),
-        _ => None,
+    usage: &ConfirmedUsage,
+) -> anyhow::Result<Option<UsageChange>> {
+    let attrs = match kind {
+        "target_attempt_finished" => payload,
+        "model_turn_finished" => &payload["attempt"],
+        _ => return Ok(None),
     };
-    let Some(target) = target else {
-        return Ok(false);
-    };
-    if target["attempt_id"].as_str() != Some(attempt_id) {
-        return Ok(false);
+    if attrs["attempt_id"].as_str() != Some(attempt_id) {
+        return Ok(None);
     }
-    let mut merged = match target.get("usage") {
-        Some(existing) if !existing.is_null() => {
-            Some(serde_json::from_value::<ConfirmedUsage>(existing.clone())?)
+    let mut current = serde_json::from_value::<Option<ConfirmedUsage>>(attrs["usage"].clone())?;
+    if let Some(previous) = &mut current {
+        let old = previous.clone();
+        merge_usage_fields(previous, usage);
+        if *previous == old {
+            return Ok(Some(UsageChange::Unchanged));
         }
-        _ => None,
-    };
-    coalesce_usage(&mut merged, revision);
-    let usage = serde_json::to_value(&merged)?;
-    target["usage"] = usage.clone();
-    if kind == "model_turn_finished" {
-        attrs["usage"] = usage;
     }
-    Ok(true)
+    let revision = UsageRevision::from_terminal(
+        kind.into(),
+        payload.clone(),
+        attempt_id,
+        current.as_ref().unwrap_or(usage),
+    )?
+    .context("observation terminal lost its attempt")?;
+    Ok(Some(UsageChange::MissingAttempt(revision)))
 }
 
-async fn refresh_finished_usage_sqlite(
-    tx: &mut sqlx::SqliteConnection<'_>,
-    run_id: &str,
-    attempt_id: &str,
-    revision: &ConfirmedUsage,
-) -> anyhow::Result<()> {
-    let rows: Vec<(i64, String, Vec<u8>)> = sqlx::query_as("SELECT sequence,kind,attrs FROM observation_events WHERE run_id=? AND kind IN ('target_attempt_finished','model_turn_finished') AND attrs IS NOT NULL ORDER BY sequence DESC")
-        .bind(run_id)
-        .fetch_all(&mut *tx)
-        .await?;
-    for (sequence, kind, bytes) in rows {
-        let mut attrs: Value = serde_json::from_slice(&crate::storage_codec::decode(&bytes)?)?;
-        if merge_usage_into_finish_attrs(&kind, &mut attrs, attempt_id, revision)? {
-            sqlx::query("UPDATE observation_events SET attrs=? WHERE sequence=?")
-                .bind(encode_attrs(&attrs)?)
-                .bind(sequence)
-                .execute(&mut *tx)
-                .await?;
-            break;
+macro_rules! usage_change {
+    ($name:ident, $conn:ty, $predicate:literal, $terminal:literal) => {
+        async fn $name(
+            tx: &mut $conn,
+            run_id: &str,
+            attempt_id: &str,
+            usage: &ConfirmedUsage,
+            pending: &[ObservationEvent],
+        ) -> anyhow::Result<UsageChange> {
+            let row = sqlx::query(concat!(
+                "SELECT model_turn_id,status,status_code,error_code,finished_at,duration_ms,first_token_ms,",
+                "last_event_sequence,usage_recorded,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,",
+                "reasoning_tokens,image_count,input_characters,audio_duration_ms FROM target_attempt_observations WHERE ",
+                $predicate
+            ))
+            .bind(attempt_id)
+            .bind(run_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some(row) = row else {
+                use futures::TryStreamExt;
+                for event in pending.iter().rev() {
+                    if let Some(change) = missing_attempt_revision(&event.kind, &event.payload, attempt_id, usage)? {
+                        return Ok(change);
+                    }
+                }
+                let mut rows = sqlx::query_as::<_,(String,Vec<u8>)>(
+                    "SELECT kind,attrs FROM observation_events WHERE run_id=$1 AND kind IN ('target_attempt_finished','model_turn_finished') AND attrs IS NOT NULL ORDER BY sequence DESC"
+                ).bind(run_id).fetch(&mut *tx);
+                while let Some((kind, bytes)) = rows.try_next().await? {
+                    let payload = serde_json::from_slice(&crate::storage_codec::decode(&bytes)?)?;
+                    if let Some(change) = missing_attempt_revision(&kind, &payload, attempt_id, usage)? {
+                        return Ok(change);
+                    }
+                }
+                anyhow::bail!("usage confirmation has neither an attempt nor a terminal fact");
+            };
+            let previous = ConfirmedUsage {
+                input_tokens: row.try_get("input_tokens")?,
+                output_tokens: row.try_get("output_tokens")?,
+                cache_read_tokens: row.try_get("cache_read_tokens")?,
+                cache_write_tokens: row.try_get("cache_write_tokens")?,
+                reasoning_tokens: row.try_get("reasoning_tokens")?,
+                image_count: row.try_get("image_count")?,
+                input_characters: row.try_get("input_characters")?,
+                audio_duration_ms: row.try_get("audio_duration_ms")?,
+                coverage: None,
+            };
+            let mut merged = previous.clone();
+            merge_usage_fields(&mut merged, usage);
+            if row.try_get::<bool, _>("usage_recorded")? && merged == previous {
+                return Ok(UsageChange::Unchanged);
+            }
+            let Some(finished_at) = row.try_get::<Option<i64>, _>("finished_at")? else {
+                return Ok(UsageChange::Early);
+            };
+            let sequence = row.try_get::<i64, _>("last_event_sequence")?;
+            let terminal = match pending.binary_search_by_key(&sequence, |e| e.sequence) {
+                Ok(i) => Some((pending[i].kind.clone(), pending[i].payload.clone())),
+                Err(_) => {
+                    let stored: Option<(String, Vec<u8>)> = sqlx::query_as($terminal)
+                        .bind(sequence)
+                        .bind(run_id)
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                    match stored {
+                        Some((kind, bytes)) => {
+                            let attrs = serde_json::from_slice(&crate::storage_codec::decode(&bytes)?)?;
+                            Some((kind, attrs))
+                        }
+                        None => None,
+                    }
+                }
+            };
+            if let Some((kind, attrs)) = terminal
+                && let Some(revision) = UsageRevision::from_terminal(kind, attrs, attempt_id, &merged)?
+            {
+                return Ok(UsageChange::Revised(revision));
+            }
+            // 缺口收尾或旧投影的游标可能指向 Run 事件。仅从已结算尝试恢复已知字段，
+            // 不扫描整段历史，也不把其他尝试的结束事实当作当前尝试。
+
+            Ok(UsageChange::Revised(UsageRevision {
+                kind: "target_attempt_finished".into(),
+                payload: serde_json::json!({
+                    "model_turn_id": row.try_get::<String, _>("model_turn_id")?,
+                    "attempt_id": attempt_id,
+                    "status": row.try_get::<String, _>("status")?,
+                    "status_code": row.try_get::<Option<i64>, _>("status_code")?,
+                    "error_code": row.try_get::<Option<String>, _>("error_code")?,
+                    "duration_ms": row.try_get::<Option<i64>, _>("duration_ms")?,
+                    "first_token_ms": row.try_get::<Option<i64>, _>("first_token_ms")?,
+                    "finished_at": finished_at,
+                    "usage": merged,
+                }),
+            }))
         }
-    }
-    Ok(())
+    };
 }
 
-async fn refresh_finished_usage_postgres(
-    tx: &mut sqlx::PgConnection<'_>,
-    run_id: &str,
-    attempt_id: &str,
-    revision: &ConfirmedUsage,
-) -> anyhow::Result<()> {
-    let rows: Vec<(i64, String, Vec<u8>)> = sqlx::query_as("SELECT sequence,kind,attrs FROM observation_events WHERE run_id=$1 AND kind IN ('target_attempt_finished','model_turn_finished') AND attrs IS NOT NULL ORDER BY sequence DESC")
-        .bind(run_id)
-        .fetch_all(&mut *tx)
-        .await?;
-    for (sequence, kind, bytes) in rows {
-        let mut attrs: Value = serde_json::from_slice(&crate::storage_codec::decode(&bytes)?)?;
-        if merge_usage_into_finish_attrs(&kind, &mut attrs, attempt_id, revision)? {
-            sqlx::query("UPDATE observation_events SET attrs=$1 WHERE sequence=$2")
-                .bind(encode_attrs(&attrs)?)
-                .bind(sequence)
-                .execute(&mut *tx)
-                .await?;
-            break;
-        }
-    }
-    Ok(())
+usage_change!(
+    usage_change_sqlite,
+    sqlx::SqliteConnection<'_>,
+    "id=? AND run_id=?",
+    "SELECT kind,attrs FROM observation_events WHERE sequence=? AND run_id=? AND kind IN ('target_attempt_finished','model_turn_finished')"
+);
+usage_change!(
+    usage_change_postgres,
+    sqlx::PgConnection<'_>,
+    "id=$1 AND run_id=$2 FOR UPDATE",
+    "SELECT kind,attrs FROM observation_events WHERE sequence=$1 AND run_id=$2 AND kind IN ('target_attempt_finished','model_turn_finished')"
+);
+
+async fn next_postgres(tx: &mut sqlx::PgConnection<'_>) -> anyhow::Result<i64> {
+    Ok(
+        sqlx::query_scalar("SELECT nextval('observation_event_sequence')")
+            .fetch_one(tx)
+            .await?,
+    )
 }
 
 /// 把较新的用量修订并入累计值：已知字段覆盖旧值，未知字段保留旧值。
 pub(super) fn coalesce_usage(into: &mut Option<ConfirmedUsage>, newer: &ConfirmedUsage) {
     match into {
-        Some(current) => {
-            current.input_tokens = newer.input_tokens.or(current.input_tokens);
-            current.output_tokens = newer.output_tokens.or(current.output_tokens);
-            current.cache_read_tokens = newer.cache_read_tokens.or(current.cache_read_tokens);
-            current.cache_write_tokens = newer.cache_write_tokens.or(current.cache_write_tokens);
-            current.reasoning_tokens = newer.reasoning_tokens.or(current.reasoning_tokens);
-            current.image_count = newer.image_count.or(current.image_count);
-            current.input_characters = newer.input_characters.or(current.input_characters);
-            current.audio_duration_ms = newer.audio_duration_ms.or(current.audio_duration_ms);
-            if newer.coverage.is_some() {
-                current.coverage = newer.coverage.clone();
-            }
-        }
+        Some(current) => merge_usage_fields(current, newer),
         None => *into = Some(newer.clone()),
     }
 }
 
-/// 批内合并与逐事件 `COALESCE` 同义：后到的已知字段覆盖先前值，未知字段保留先前已知值。
-fn merge_confirmed_usage<'a>(
-    into: &mut Option<Cow<'a, ConfirmedUsage>>,
-    usage: &'a ConfirmedUsage,
-) {
-    match into {
-        Some(current) => {
-            let current = current.to_mut();
-            current.input_tokens = usage.input_tokens.or(current.input_tokens);
-            current.output_tokens = usage.output_tokens.or(current.output_tokens);
-            current.cache_read_tokens = usage.cache_read_tokens.or(current.cache_read_tokens);
-            current.cache_write_tokens = usage.cache_write_tokens.or(current.cache_write_tokens);
-            current.reasoning_tokens = usage.reasoning_tokens.or(current.reasoning_tokens);
-            current.image_count = usage.image_count.or(current.image_count);
-            current.input_characters = usage.input_characters.or(current.input_characters);
-            current.audio_duration_ms = usage.audio_duration_ms.or(current.audio_duration_ms);
-        }
-        None => *into = Some(Cow::Borrowed(usage)),
+fn merge_usage_fields(current: &mut ConfirmedUsage, newer: &ConfirmedUsage) {
+    current.input_tokens = newer.input_tokens.or(current.input_tokens);
+    current.output_tokens = newer.output_tokens.or(current.output_tokens);
+    current.cache_read_tokens = newer.cache_read_tokens.or(current.cache_read_tokens);
+    current.cache_write_tokens = newer.cache_write_tokens.or(current.cache_write_tokens);
+    current.reasoning_tokens = newer.reasoning_tokens.or(current.reasoning_tokens);
+    current.image_count = newer.image_count.or(current.image_count);
+    current.input_characters = newer.input_characters.or(current.input_characters);
+    current.audio_duration_ms = newer.audio_duration_ms.or(current.audio_duration_ms);
+    if newer.coverage.is_some() {
+        current.coverage = newer.coverage.clone();
     }
 }
+
+// 首个尝试直接继承同一轮次的归属。独立或跨轮次到达的尝试仍查询其所属轮次，
+// 不能把当前 Run 的项目当成另一轮次的初始快照。
+macro_rules! insert_start {
+    ($name:ident, $db:ty, $postgres:literal) => {
+        async fn $name(
+            tx: &mut sqlx::ConnectionHandle<'_, $db>,
+            iid: &str,
+            rid: &str,
+            turn: Option<(&RunEvent, i64, i64)>,
+            attempt: Option<(&RunEvent, i64, i64)>,
+        ) -> anyhow::Result<()> {
+            let mut sql = sqlx::QueryBuilder::<$db>::new("");
+            let paired = turn.is_some() && attempt.is_some();
+            if let Some((event, at, seq)) = turn {
+                let RunEvent::ModelTurnStarted {
+                    model_turn_id, route_id, model_display_name, route_purpose,
+                    estimated_input_tokens, ..
+                } = event else { anyhow::bail!("turn start requires a model turn") };
+                if paired && $postgres {
+                    sql.push("WITH created AS (");
+                }
+                sql.push("INSERT INTO model_turn_observations (id,run_id,interaction_id,route_id,model_display_name,route_purpose,api_key_id,api_key_name,project_id,project_name,status,started_at,last_event_sequence,estimated_input_tokens) SELECT ")
+                    .push_bind(model_turn_id).push(",").push_bind(rid).push(",id,")
+                    .push_bind(route_id).push(",").push_bind(model_display_name).push(",")
+                    .push_bind(route_purpose.map(crate::types::RoutePurpose::as_str))
+                    .push(",api_key_id,api_key_name,project_id,project_name,'running',")
+                    .push_bind(at).push(",").push_bind(seq).push(",").push_bind(*estimated_input_tokens)
+                    .push(" FROM interaction_observations WHERE id=").push_bind(iid);
+                if paired {
+                    sql.push(if $postgres {
+                        " RETURNING id,run_id,interaction_id,project_id), attempted AS ("
+                    } else { "; " });
+                }
+            }
+            if let Some((event, at, seq)) = attempt {
+                let RunEvent::TargetAttemptStarted {
+                    model_turn_id, attempt_id, target_id, backend_kind, provider_id, provider_name,
+                    worker_id, worker_name, engine_id, upstream_model, protocol, route_purpose,
+                    cost_basis, ..
+                } = event else { anyhow::bail!("attempt start requires a target attempt") };
+                sql.push(if $postgres { "INSERT INTO " } else { "INSERT OR IGNORE INTO " })
+                    .push("target_attempt_observations (id,model_turn_id,run_id,interaction_id,project_id,target_id,backend_kind,provider_id,provider_name,worker_id,worker_name,engine_id,upstream_model,protocol,route_purpose,cost_basis,status,started_at,last_event_sequence) SELECT ")
+                    .push_bind(attempt_id);
+                if paired {
+                    sql.push(",id,run_id,interaction_id,project_id,");
+                } else {
+                    sql.push(",").push_bind(model_turn_id).push(",").push_bind(rid).push(",").push_bind(iid)
+                        .push(",COALESCE((SELECT project_id FROM model_turn_observations WHERE id=")
+                        .push_bind(model_turn_id).push("),(SELECT project_id FROM interaction_observations WHERE id=")
+                        .push_bind(iid).push(")),");
+                }
+                sql.push_bind(target_id).push(",").push_bind(backend_kind.as_str()).push(",")
+                    .push_bind(provider_id).push(",").push_bind(provider_name).push(",")
+                    .push_bind(worker_id).push(",").push_bind(worker_name).push(",")
+                    .push_bind(engine_id).push(",").push_bind(upstream_model).push(",").push_bind(protocol)
+                    .push(",").push_bind(route_purpose.map(crate::types::RoutePurpose::as_str))
+                    .push(",").push_bind(cost_basis_column(*cost_basis)).push(",'running',")
+                    .push_bind(at).push(",").push_bind(seq);
+                if $postgres {
+                    // 已有 attempt 允许幂等跳过。最终计数必须来自 created，而非 attempted。
+                    sql.push(if paired {
+                        " FROM created ON CONFLICT (id) DO NOTHING) SELECT 1 FROM created"
+                    } else { " ON CONFLICT (id) DO NOTHING" });
+                } else if paired {
+                    // SQLite 逐句执行，changes() 只计前一条直接插入的行（不计触发器）。
+                    sql.push(" FROM model_turn_observations WHERE changes()>0 AND id=").push_bind(model_turn_id);
+                }
+            }
+            let inserted = sql.build().execute(&mut *tx).await?;
+            if turn.is_some() && inserted.rows_affected() == 0 {
+                return Err(sqlx::Error::RowNotFound.into());
+            }
+            Ok(())
+        }
+    };
+}
+insert_start!(insert_start_sqlite, sqlx::Sqlite, false);
+insert_start!(insert_start_postgres, sqlx::Postgres, true);
 
 async fn finish_model_turn_sqlite(
     tx: &mut sqlx::SqliteConnection<'_>,
@@ -3624,6 +3972,125 @@ async fn finish_model_turn_sqlite(
     Ok(())
 }
 
+// 获取 UPDATE 已经逐字段合并的用量，不在结算写事务外再读一次 attempt。
+// 独立终态与合并终态使用同一份 RETURNING 快照。
+type StoredUsage = (
+    bool,
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+);
+
+macro_rules! finish_attempt {
+    ($name:ident,$conn:ty,$all:literal,$cost:literal,$tokens:literal,$plain:literal) => {
+        async fn $name(tx: &mut $conn,event:&RunEvent,seq:i64,now:i64)->anyhow::Result<Option<ConfirmedUsage>> {
+        let RunEvent::TargetAttemptFinished {
+            attempt_id,
+            status,
+            status_code,
+            error_code,
+            error,
+            duration_ms,
+            first_token_ms,
+            usage,
+            amounts,
+            ..
+        } = event else { anyhow::bail!("attempt settlement requires a terminal attempt") };
+            let usage=usage.as_ref();
+            macro_rules! returning {
+                ($update:literal) => {concat!($update," RETURNING usage_recorded,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,reasoning_tokens,image_count,input_characters,audio_duration_ms")};
+            }
+            let sql=match (amounts.is_some(),usage.is_some()) {
+                (true,true)=>returning!($all), (true,false)=>returning!($cost),
+                (false,true)=>returning!($tokens), (false,false)=>returning!($plain),
+            };
+            let mut query = sqlx::query_as::<_,StoredUsage>(sqlx::AssertSqlSafe(sql))
+                .bind(status)
+                .bind(status_code.map(i64::from))
+                .bind(error_code)
+                .bind(error.as_ref().and_then(|error| error.source.as_deref()))
+                .bind(error.as_ref().and_then(|error| error.message.as_deref()))
+                .bind(
+                    error
+                        .as_ref()
+                        .and_then(|error| error.upstream_code.as_deref()),
+                )
+                .bind(now)
+                .bind(duration_ms)
+                .bind(first_token_ms);
+            if let Some(amounts) = amounts {
+                let (cost_basis, cost_usd, cost_custom, billing_state, billing_usd, billing_custom) =
+                    attempt_amount_columns(amounts);
+                query = query
+                    .bind(cost_basis)
+                    .bind(cost_usd)
+                    .bind(cost_custom)
+                    .bind(billing_state)
+                    .bind(billing_usd)
+                    .bind(billing_custom);
+            }
+            if let Some(usage) = usage {
+                query = query
+                    .bind(usage.input_tokens)
+                    .bind(usage.output_tokens)
+                    .bind(usage.cache_read_tokens)
+                    .bind(usage.cache_write_tokens)
+                    .bind(usage.reasoning_tokens)
+                    .bind(usage.image_count)
+                    .bind(usage.input_characters)
+                    .bind(usage.audio_duration_ms);
+            }
+
+            let row=query.bind(seq).bind(attempt_id).fetch_optional(&mut *tx).await?;
+            Ok(row.and_then(|(recorded,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,reasoning_tokens,image_count,input_characters,audio_duration_ms)| recorded.then(|| ConfirmedUsage {
+                input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,reasoning_tokens,image_count,input_characters,audio_duration_ms,coverage:usage.and_then(|v|v.coverage.clone()),
+            })))
+        }
+    };
+}
+finish_attempt!(
+    finish_attempt_sqlite,
+    sqlx::SqliteConnection<'_>,
+    "UPDATE target_attempt_observations SET status=?,status_code=?,error_code=?,error_source=?,error_message=?,upstream_error_code=?,finished_at=?,duration_ms=?,first_token_ms=?,cost_basis=?,cost_usd_nanos=?,cost_custom_nanos=?,billing_state=?,billing_usd_nanos=?,billing_custom_nanos=?,input_tokens=COALESCE(?,input_tokens),output_tokens=COALESCE(?,output_tokens),cache_read_tokens=COALESCE(?,cache_read_tokens),cache_write_tokens=COALESCE(?,cache_write_tokens),reasoning_tokens=COALESCE(?,reasoning_tokens),image_count=COALESCE(?,image_count),input_characters=COALESCE(?,input_characters),audio_duration_ms=COALESCE(?,audio_duration_ms),usage_recorded=1,last_event_sequence=? WHERE id=?",
+    "UPDATE target_attempt_observations SET status=?,status_code=?,error_code=?,error_source=?,error_message=?,upstream_error_code=?,finished_at=?,duration_ms=?,first_token_ms=?,cost_basis=?,cost_usd_nanos=?,cost_custom_nanos=?,billing_state=?,billing_usd_nanos=?,billing_custom_nanos=?,last_event_sequence=? WHERE id=?",
+    "UPDATE target_attempt_observations SET status=?,status_code=?,error_code=?,error_source=?,error_message=?,upstream_error_code=?,finished_at=?,duration_ms=?,first_token_ms=?,input_tokens=COALESCE(?,input_tokens),output_tokens=COALESCE(?,output_tokens),cache_read_tokens=COALESCE(?,cache_read_tokens),cache_write_tokens=COALESCE(?,cache_write_tokens),reasoning_tokens=COALESCE(?,reasoning_tokens),image_count=COALESCE(?,image_count),input_characters=COALESCE(?,input_characters),audio_duration_ms=COALESCE(?,audio_duration_ms),usage_recorded=1,last_event_sequence=? WHERE id=?",
+    "UPDATE target_attempt_observations SET status=?,status_code=?,error_code=?,error_source=?,error_message=?,upstream_error_code=?,finished_at=?,duration_ms=?,first_token_ms=?,last_event_sequence=? WHERE id=?"
+);
+finish_attempt!(
+    finish_attempt_postgres,
+    sqlx::PgConnection<'_>,
+    "UPDATE target_attempt_observations SET status=$1,status_code=$2,error_code=$3,error_source=$4,error_message=$5,upstream_error_code=$6,finished_at=$7,duration_ms=$8,first_token_ms=$9,cost_basis=$10,cost_usd_nanos=$11,cost_custom_nanos=$12,billing_state=$13,billing_usd_nanos=$14,billing_custom_nanos=$15,input_tokens=COALESCE($16,input_tokens),output_tokens=COALESCE($17,output_tokens),cache_read_tokens=COALESCE($18,cache_read_tokens),cache_write_tokens=COALESCE($19,cache_write_tokens),reasoning_tokens=COALESCE($20,reasoning_tokens),image_count=COALESCE($21,image_count),input_characters=COALESCE($22,input_characters),audio_duration_ms=COALESCE($23,audio_duration_ms),usage_recorded=TRUE,last_event_sequence=$24 WHERE id=$25",
+    "UPDATE target_attempt_observations SET status=$1,status_code=$2,error_code=$3,error_source=$4,error_message=$5,upstream_error_code=$6,finished_at=$7,duration_ms=$8,first_token_ms=$9,cost_basis=$10,cost_usd_nanos=$11,cost_custom_nanos=$12,billing_state=$13,billing_usd_nanos=$14,billing_custom_nanos=$15,last_event_sequence=$16 WHERE id=$17",
+    "UPDATE target_attempt_observations SET status=$1,status_code=$2,error_code=$3,error_source=$4,error_message=$5,upstream_error_code=$6,finished_at=$7,duration_ms=$8,first_token_ms=$9,input_tokens=COALESCE($10,input_tokens),output_tokens=COALESCE($11,output_tokens),cache_read_tokens=COALESCE($12,cache_read_tokens),cache_write_tokens=COALESCE($13,cache_write_tokens),reasoning_tokens=COALESCE($14,reasoning_tokens),image_count=COALESCE($15,image_count),input_characters=COALESCE($16,input_characters),audio_duration_ms=COALESCE($17,audio_duration_ms),usage_recorded=TRUE,last_event_sequence=$18 WHERE id=$19",
+    "UPDATE target_attempt_observations SET status=$1,status_code=$2,error_code=$3,error_source=$4,error_message=$5,upstream_error_code=$6,finished_at=$7,duration_ms=$8,first_token_ms=$9,last_event_sequence=$10 WHERE id=$11"
+);
+
+macro_rules! mark_observation_gap {
+    ($name:ident, $conn:ty, $refresh:path) => {
+        async fn $name(tx: &mut $conn, interaction_id: &str) -> anyhow::Result<()> {
+            sqlx::query("UPDATE interaction_observations SET observation_gap=TRUE WHERE id=$1 AND NOT observation_gap")
+                .bind(interaction_id).execute(&mut *tx).await?;
+            $refresh(tx, interaction_id).await
+        }
+    };
+}
+
+mark_observation_gap!(
+    gap_sqlite,
+    sqlx::SqliteConnection<'_>,
+    crate::recovery::refresh_sqlite
+);
+mark_observation_gap!(
+    gap_postgres,
+    sqlx::PgConnection<'_>,
+    crate::recovery::refresh_postgres
+);
+
 async fn apply_sqlite(
     tx: &mut sqlx::SqliteConnection<'_>,
     iid: &str,
@@ -3631,9 +4098,7 @@ async fn apply_sqlite(
     e: &RunEvent,
     seq: i64,
     now: i64,
-    finish_usage: Option<&ConfirmedUsage>,
-) -> anyhow::Result<bool> {
-    let mut wrote_usage = false;
+) -> anyhow::Result<Option<ConfirmedUsage>> {
     match e {
         RunEvent::RequestFailed { error } => {
             sqlx::query("UPDATE inference_run_observations SET failure_json=? WHERE id=?")
@@ -3643,20 +4108,9 @@ async fn apply_sqlite(
                 .await?;
         }
         RunEvent::ModelTurnStarted {
-            retention_detached,
-            model_turn_id,
-            route_id,
-            model_display_name,
-            route_purpose,
-            estimated_input_tokens,
+            retention_detached, ..
         } => {
-            let key: (Option<String>, Option<String>, Option<String>, Option<String>) = sqlx::query_as(
-                "SELECT api_key_id,api_key_name,project_id,project_name FROM interaction_observations WHERE id=?",
-            )
-            .bind(iid)
-            .fetch_one(&mut *tx)
-            .await?;
-            sqlx::query("INSERT INTO model_turn_observations (id,run_id,interaction_id,route_id,model_display_name,route_purpose,api_key_id,api_key_name,project_id,project_name,status,started_at,last_event_sequence,estimated_input_tokens) VALUES (?,?,?,?,?,?,?,?,?,?,'running',?,?,?)").bind(model_turn_id).bind(rid).bind(iid).bind(route_id).bind(model_display_name).bind(route_purpose.map(crate::types::RoutePurpose::as_str)).bind(key.0).bind(key.1).bind(key.2).bind(key.3).bind(now).bind(seq).bind(estimated_input_tokens).execute(&mut *tx).await?;
+            insert_start_sqlite(tx, iid, rid, Some((e, now, seq)), None).await?;
             if !retention_detached {
                 sqlx::query("UPDATE inference_run_observations SET background_active=background_active+1 WHERE id=?").bind(rid).execute(&mut *tx).await?;
             }
@@ -3671,106 +4125,12 @@ async fn apply_sqlite(
                 sqlx::query("UPDATE inference_run_observations SET background_active=MAX(background_active-1,0) WHERE id=?").bind(rid).execute(&mut *tx).await?;
             }
         }
-        RunEvent::TargetAttemptStarted {
-            model_turn_id,
-            attempt_id,
-            target_id,
-            backend_kind,
-            provider_id,
-            provider_name,
-            worker_id,
-            worker_name,
-            engine_id,
-            upstream_model,
-            protocol,
-            route_purpose,
-            cost_basis,
-            ..
-        } => {
-            let project_id: Option<String> = sqlx::query_scalar(
-                "SELECT COALESCE((SELECT project_id FROM model_turn_observations WHERE id=?), (SELECT project_id FROM interaction_observations WHERE id=?))",
-            )
-            .bind(model_turn_id)
-            .bind(iid)
-            .fetch_one(&mut *tx)
-            .await?;
-            sqlx::query("INSERT OR IGNORE INTO target_attempt_observations (id,model_turn_id,run_id,interaction_id,project_id,target_id,backend_kind,provider_id,provider_name,worker_id,worker_name,engine_id,upstream_model,protocol,route_purpose,cost_basis,status,started_at,last_event_sequence) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'running',?,?)").bind(attempt_id).bind(model_turn_id).bind(rid).bind(iid).bind(project_id).bind(target_id).bind(backend_kind.as_str()).bind(provider_id).bind(provider_name).bind(worker_id).bind(worker_name).bind(engine_id).bind(upstream_model).bind(protocol).bind(route_purpose.map(crate::types::RoutePurpose::as_str)).bind(cost_basis_column(*cost_basis)).bind(now).bind(seq).execute(&mut *tx).await?;
+        RunEvent::TargetAttemptStarted { .. } => {
+            insert_start_sqlite(tx, iid, rid, None, Some((e, now, seq))).await?;
         }
-        RunEvent::TargetAttemptFinished {
-            attempt_id,
-            status,
-            status_code,
-            error_code,
-            error,
-            duration_ms,
-            first_token_ms,
-            usage,
-            amounts,
-            ..
-        } => {
-            let usage = finish_usage.or(usage.as_ref());
-            let sql = match (amounts.is_some(), usage.is_some()) {
-                (true, true) => {
-                    "UPDATE target_attempt_observations SET status=?,status_code=?,error_code=?,error_source=?,error_message=?,upstream_error_code=?,finished_at=?,duration_ms=?,first_token_ms=?,cost_basis=?,cost_usd_nanos=?,cost_custom_nanos=?,billing_state=?,billing_usd_nanos=?,billing_custom_nanos=?,input_tokens=COALESCE(?,input_tokens),output_tokens=COALESCE(?,output_tokens),cache_read_tokens=COALESCE(?,cache_read_tokens),cache_write_tokens=COALESCE(?,cache_write_tokens),reasoning_tokens=COALESCE(?,reasoning_tokens),image_count=COALESCE(?,image_count),input_characters=COALESCE(?,input_characters),audio_duration_ms=COALESCE(?,audio_duration_ms),usage_recorded=1,last_event_sequence=? WHERE id=?"
-                }
-                (true, false) => {
-                    "UPDATE target_attempt_observations SET status=?,status_code=?,error_code=?,error_source=?,error_message=?,upstream_error_code=?,finished_at=?,duration_ms=?,first_token_ms=?,cost_basis=?,cost_usd_nanos=?,cost_custom_nanos=?,billing_state=?,billing_usd_nanos=?,billing_custom_nanos=?,last_event_sequence=? WHERE id=?"
-                }
-                (false, true) => {
-                    "UPDATE target_attempt_observations SET status=?,status_code=?,error_code=?,error_source=?,error_message=?,upstream_error_code=?,finished_at=?,duration_ms=?,first_token_ms=?,input_tokens=COALESCE(?,input_tokens),output_tokens=COALESCE(?,output_tokens),cache_read_tokens=COALESCE(?,cache_read_tokens),cache_write_tokens=COALESCE(?,cache_write_tokens),reasoning_tokens=COALESCE(?,reasoning_tokens),image_count=COALESCE(?,image_count),input_characters=COALESCE(?,input_characters),audio_duration_ms=COALESCE(?,audio_duration_ms),usage_recorded=1,last_event_sequence=? WHERE id=?"
-                }
-                (false, false) => {
-                    "UPDATE target_attempt_observations SET status=?,status_code=?,error_code=?,error_source=?,error_message=?,upstream_error_code=?,finished_at=?,duration_ms=?,first_token_ms=?,last_event_sequence=? WHERE id=?"
-                }
-            };
-            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
-                .bind(status)
-                .bind(status_code.map(i64::from))
-                .bind(error_code)
-                .bind(error.as_ref().and_then(|error| error.source.as_deref()))
-                .bind(error.as_ref().and_then(|error| error.message.as_deref()))
-                .bind(
-                    error
-                        .as_ref()
-                        .and_then(|error| error.upstream_code.as_deref()),
-                )
-                .bind(now)
-                .bind(duration_ms)
-                .bind(first_token_ms);
-            if let Some(amounts) = amounts {
-                let (cost_basis, cost_usd, cost_custom, billing_state, billing_usd, billing_custom) =
-                    attempt_amount_columns(amounts);
-                query = query
-                    .bind(cost_basis)
-                    .bind(cost_usd)
-                    .bind(cost_custom)
-                    .bind(billing_state)
-                    .bind(billing_usd)
-                    .bind(billing_custom);
-            }
-            if let Some(usage) = usage {
-                query = query
-                    .bind(usage.input_tokens)
-                    .bind(usage.output_tokens)
-                    .bind(usage.cache_read_tokens)
-                    .bind(usage.cache_write_tokens)
-                    .bind(usage.reasoning_tokens)
-                    .bind(usage.image_count)
-                    .bind(usage.input_characters)
-                    .bind(usage.audio_duration_ms);
-            }
-            let changed = query
-                .bind(seq)
-                .bind(attempt_id)
-                .execute(&mut *tx)
-                .await?
-                .rows_affected()
-                > 0;
-            wrote_usage = changed && usage.is_some();
+        RunEvent::TargetAttemptFinished { .. } => {
+            return finish_attempt_sqlite(tx, e, seq, now).await;
         }
-        RunEvent::UsageConfirmed {
-            attempt_id, usage, ..
-        } => wrote_usage = usage_sqlite(tx, attempt_id, usage, seq).await?,
         RunEvent::PlatformToolStarted { .. } => {
             sqlx::query("UPDATE inference_run_observations SET background_active=background_active+1 WHERE id=?").bind(rid).execute(&mut *tx).await?;
         }
@@ -3783,16 +4143,10 @@ async fn apply_sqlite(
                 .execute(&mut *tx)
                 .await?;
         }
-        RunEvent::ObservationGap { .. } => {
-            sqlx::query("UPDATE interaction_observations SET observation_gap=1 WHERE id=?")
-                .bind(iid)
-                .execute(&mut *tx)
-                .await?;
-            crate::recovery::refresh_sqlite(tx, iid).await?;
-        }
+        RunEvent::ObservationGap { .. } => gap_sqlite(tx, iid).await?,
         _ => {}
     }
-    Ok(wrote_usage)
+    Ok(None)
 }
 
 async fn apply_postgres(
@@ -3802,9 +4156,7 @@ async fn apply_postgres(
     e: &RunEvent,
     seq: i64,
     now: i64,
-    finish_usage: Option<&ConfirmedUsage>,
-) -> anyhow::Result<bool> {
-    let mut wrote_usage = false;
+) -> anyhow::Result<Option<ConfirmedUsage>> {
     match e {
         RunEvent::RequestFailed { error } => {
             sqlx::query("UPDATE inference_run_observations SET failure_json=$1 WHERE id=$2")
@@ -3814,20 +4166,9 @@ async fn apply_postgres(
                 .await?;
         }
         RunEvent::ModelTurnStarted {
-            retention_detached,
-            model_turn_id,
-            route_id,
-            model_display_name,
-            route_purpose,
-            estimated_input_tokens,
+            retention_detached, ..
         } => {
-            let key: (Option<String>, Option<String>, Option<String>, Option<String>) = sqlx::query_as(
-                "SELECT api_key_id,api_key_name,project_id,project_name FROM interaction_observations WHERE id=$1",
-            )
-            .bind(iid)
-            .fetch_one(&mut *tx)
-            .await?;
-            sqlx::query("INSERT INTO model_turn_observations (id,run_id,interaction_id,route_id,model_display_name,route_purpose,api_key_id,api_key_name,project_id,project_name,status,started_at,last_event_sequence,estimated_input_tokens) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'running',$11,$12,$13)").bind(model_turn_id).bind(rid).bind(iid).bind(route_id).bind(model_display_name).bind(route_purpose.map(crate::types::RoutePurpose::as_str)).bind(key.0).bind(key.1).bind(key.2).bind(key.3).bind(now).bind(seq).bind(estimated_input_tokens).execute(&mut *tx).await?;
+            insert_start_postgres(tx, iid, rid, Some((e, now, seq)), None).await?;
             if !retention_detached {
                 sqlx::query("UPDATE inference_run_observations SET background_active=background_active+1 WHERE id=$1").bind(rid).execute(&mut *tx).await?;
             }
@@ -3842,106 +4183,12 @@ async fn apply_postgres(
                 sqlx::query("UPDATE inference_run_observations SET background_active=GREATEST(background_active-1,0) WHERE id=$1").bind(rid).execute(&mut *tx).await?;
             }
         }
-        RunEvent::TargetAttemptStarted {
-            model_turn_id,
-            attempt_id,
-            target_id,
-            backend_kind,
-            provider_id,
-            provider_name,
-            worker_id,
-            worker_name,
-            engine_id,
-            upstream_model,
-            protocol,
-            route_purpose,
-            cost_basis,
-            ..
-        } => {
-            let project_id: Option<String> = sqlx::query_scalar(
-                "SELECT COALESCE((SELECT project_id FROM model_turn_observations WHERE id=$1), (SELECT project_id FROM interaction_observations WHERE id=$2))",
-            )
-            .bind(model_turn_id)
-            .bind(iid)
-            .fetch_one(&mut *tx)
-            .await?;
-            sqlx::query("INSERT INTO target_attempt_observations (id,model_turn_id,run_id,interaction_id,project_id,target_id,backend_kind,provider_id,provider_name,worker_id,worker_name,engine_id,upstream_model,protocol,route_purpose,cost_basis,status,started_at,last_event_sequence) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,'running',$17,$18) ON CONFLICT (id) DO NOTHING").bind(attempt_id).bind(model_turn_id).bind(rid).bind(iid).bind(project_id).bind(target_id).bind(backend_kind.as_str()).bind(provider_id).bind(provider_name).bind(worker_id).bind(worker_name).bind(engine_id).bind(upstream_model).bind(protocol).bind(route_purpose.map(crate::types::RoutePurpose::as_str)).bind(cost_basis_column(*cost_basis)).bind(now).bind(seq).execute(&mut *tx).await?;
+        RunEvent::TargetAttemptStarted { .. } => {
+            insert_start_postgres(tx, iid, rid, None, Some((e, now, seq))).await?;
         }
-        RunEvent::TargetAttemptFinished {
-            attempt_id,
-            status,
-            status_code,
-            error_code,
-            error,
-            duration_ms,
-            first_token_ms,
-            usage,
-            amounts,
-            ..
-        } => {
-            let usage = finish_usage.or(usage.as_ref());
-            let sql = match (amounts.is_some(), usage.is_some()) {
-                (true, true) => {
-                    "UPDATE target_attempt_observations SET status=$1,status_code=$2,error_code=$3,error_source=$4,error_message=$5,upstream_error_code=$6,finished_at=$7,duration_ms=$8,first_token_ms=$9,cost_basis=$10,cost_usd_nanos=$11,cost_custom_nanos=$12,billing_state=$13,billing_usd_nanos=$14,billing_custom_nanos=$15,input_tokens=COALESCE($16,input_tokens),output_tokens=COALESCE($17,output_tokens),cache_read_tokens=COALESCE($18,cache_read_tokens),cache_write_tokens=COALESCE($19,cache_write_tokens),reasoning_tokens=COALESCE($20,reasoning_tokens),image_count=COALESCE($21,image_count),input_characters=COALESCE($22,input_characters),audio_duration_ms=COALESCE($23,audio_duration_ms),usage_recorded=TRUE,last_event_sequence=$24 WHERE id=$25"
-                }
-                (true, false) => {
-                    "UPDATE target_attempt_observations SET status=$1,status_code=$2,error_code=$3,error_source=$4,error_message=$5,upstream_error_code=$6,finished_at=$7,duration_ms=$8,first_token_ms=$9,cost_basis=$10,cost_usd_nanos=$11,cost_custom_nanos=$12,billing_state=$13,billing_usd_nanos=$14,billing_custom_nanos=$15,last_event_sequence=$16 WHERE id=$17"
-                }
-                (false, true) => {
-                    "UPDATE target_attempt_observations SET status=$1,status_code=$2,error_code=$3,error_source=$4,error_message=$5,upstream_error_code=$6,finished_at=$7,duration_ms=$8,first_token_ms=$9,input_tokens=COALESCE($10,input_tokens),output_tokens=COALESCE($11,output_tokens),cache_read_tokens=COALESCE($12,cache_read_tokens),cache_write_tokens=COALESCE($13,cache_write_tokens),reasoning_tokens=COALESCE($14,reasoning_tokens),image_count=COALESCE($15,image_count),input_characters=COALESCE($16,input_characters),audio_duration_ms=COALESCE($17,audio_duration_ms),usage_recorded=TRUE,last_event_sequence=$18 WHERE id=$19"
-                }
-                (false, false) => {
-                    "UPDATE target_attempt_observations SET status=$1,status_code=$2,error_code=$3,error_source=$4,error_message=$5,upstream_error_code=$6,finished_at=$7,duration_ms=$8,first_token_ms=$9,last_event_sequence=$10 WHERE id=$11"
-                }
-            };
-            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
-                .bind(status)
-                .bind(status_code.map(i64::from))
-                .bind(error_code)
-                .bind(error.as_ref().and_then(|error| error.source.as_deref()))
-                .bind(error.as_ref().and_then(|error| error.message.as_deref()))
-                .bind(
-                    error
-                        .as_ref()
-                        .and_then(|error| error.upstream_code.as_deref()),
-                )
-                .bind(now)
-                .bind(duration_ms)
-                .bind(first_token_ms);
-            if let Some(amounts) = amounts {
-                let (cost_basis, cost_usd, cost_custom, billing_state, billing_usd, billing_custom) =
-                    attempt_amount_columns(amounts);
-                query = query
-                    .bind(cost_basis)
-                    .bind(cost_usd)
-                    .bind(cost_custom)
-                    .bind(billing_state)
-                    .bind(billing_usd)
-                    .bind(billing_custom);
-            }
-            if let Some(usage) = usage {
-                query = query
-                    .bind(usage.input_tokens)
-                    .bind(usage.output_tokens)
-                    .bind(usage.cache_read_tokens)
-                    .bind(usage.cache_write_tokens)
-                    .bind(usage.reasoning_tokens)
-                    .bind(usage.image_count)
-                    .bind(usage.input_characters)
-                    .bind(usage.audio_duration_ms);
-            }
-            let changed = query
-                .bind(seq)
-                .bind(attempt_id)
-                .execute(&mut *tx)
-                .await?
-                .rows_affected()
-                > 0;
-            wrote_usage = changed && usage.is_some();
+        RunEvent::TargetAttemptFinished { .. } => {
+            return finish_attempt_postgres(tx, e, seq, now).await;
         }
-        RunEvent::UsageConfirmed {
-            attempt_id, usage, ..
-        } => wrote_usage = usage_postgres(tx, attempt_id, usage, seq).await?,
         RunEvent::PlatformToolStarted { .. } => {
             sqlx::query("UPDATE inference_run_observations SET background_active=background_active+1 WHERE id=$1").bind(rid).execute(&mut *tx).await?;
         }
@@ -3956,35 +4203,32 @@ async fn apply_postgres(
             .execute(&mut *tx)
             .await?;
         }
-        RunEvent::ObservationGap { .. } => {
-            sqlx::query("UPDATE interaction_observations SET observation_gap=TRUE WHERE id=$1")
-                .bind(iid)
-                .execute(&mut *tx)
-                .await?;
-            crate::recovery::refresh_postgres(tx, iid).await?;
-        }
+        RunEvent::ObservationGap { .. } => gap_postgres(tx, iid).await?,
         _ => {}
     }
-    Ok(wrote_usage)
+    Ok(None)
 }
 
-// attempt 明细是唯一用量事实；interaction/model_turn 的汇总列按读取时聚合，
-// 写路径不再重算，避免每次确认都跨表 SUM 并刷新无读者的投影。
+// 仅更新已知字段与游标，不重写成本和计费；事务内已通过尝试主键确认归属并锁定。
 async fn usage_sqlite(
     tx: &mut sqlx::SqliteConnection<'_>,
     aid: &str,
     u: &ConfirmedUsage,
     seq: i64,
-) -> anyhow::Result<bool> {
-    Ok(sqlx::query("UPDATE target_attempt_observations SET input_tokens=COALESCE(?,input_tokens),output_tokens=COALESCE(?,output_tokens),cache_read_tokens=COALESCE(?,cache_read_tokens),cache_write_tokens=COALESCE(?,cache_write_tokens),reasoning_tokens=COALESCE(?,reasoning_tokens),image_count=COALESCE(?,image_count),input_characters=COALESCE(?,input_characters),audio_duration_ms=COALESCE(?,audio_duration_ms),usage_recorded=1,last_event_sequence=? WHERE id=?").bind(u.input_tokens).bind(u.output_tokens).bind(u.cache_read_tokens).bind(u.cache_write_tokens).bind(u.reasoning_tokens).bind(u.image_count).bind(u.input_characters).bind(u.audio_duration_ms).bind(seq).bind(aid).execute(&mut *tx).await?.rows_affected() > 0)
+) -> anyhow::Result<()> {
+    let updated = sqlx::query("UPDATE target_attempt_observations SET input_tokens=COALESCE(?,input_tokens),output_tokens=COALESCE(?,output_tokens),cache_read_tokens=COALESCE(?,cache_read_tokens),cache_write_tokens=COALESCE(?,cache_write_tokens),reasoning_tokens=COALESCE(?,reasoning_tokens),image_count=COALESCE(?,image_count),input_characters=COALESCE(?,input_characters),audio_duration_ms=COALESCE(?,audio_duration_ms),usage_recorded=1,last_event_sequence=? WHERE id=?").bind(u.input_tokens).bind(u.output_tokens).bind(u.cache_read_tokens).bind(u.cache_write_tokens).bind(u.reasoning_tokens).bind(u.image_count).bind(u.input_characters).bind(u.audio_duration_ms).bind(seq).bind(aid).execute(&mut *tx).await?.rows_affected();
+    anyhow::ensure!(updated == 1, "usage projection lost its attempt");
+    Ok(())
 }
 async fn usage_postgres(
     tx: &mut sqlx::PgConnection<'_>,
     aid: &str,
     u: &ConfirmedUsage,
     seq: i64,
-) -> anyhow::Result<bool> {
-    Ok(sqlx::query("UPDATE target_attempt_observations SET input_tokens=COALESCE($1,input_tokens),output_tokens=COALESCE($2,output_tokens),cache_read_tokens=COALESCE($3,cache_read_tokens),cache_write_tokens=COALESCE($4,cache_write_tokens),reasoning_tokens=COALESCE($5,reasoning_tokens),image_count=COALESCE($6,image_count),input_characters=COALESCE($7,input_characters),audio_duration_ms=COALESCE($8,audio_duration_ms),usage_recorded=TRUE,last_event_sequence=$9 WHERE id=$10").bind(u.input_tokens).bind(u.output_tokens).bind(u.cache_read_tokens).bind(u.cache_write_tokens).bind(u.reasoning_tokens).bind(u.image_count).bind(u.input_characters).bind(u.audio_duration_ms).bind(seq).bind(aid).execute(&mut *tx).await?.rows_affected() > 0)
+) -> anyhow::Result<()> {
+    let updated = sqlx::query("UPDATE target_attempt_observations SET input_tokens=COALESCE($1,input_tokens),output_tokens=COALESCE($2,output_tokens),cache_read_tokens=COALESCE($3,cache_read_tokens),cache_write_tokens=COALESCE($4,cache_write_tokens),reasoning_tokens=COALESCE($5,reasoning_tokens),image_count=COALESCE($6,image_count),input_characters=COALESCE($7,input_characters),audio_duration_ms=COALESCE($8,audio_duration_ms),usage_recorded=TRUE,last_event_sequence=$9 WHERE id=$10").bind(u.input_tokens).bind(u.output_tokens).bind(u.cache_read_tokens).bind(u.cache_write_tokens).bind(u.reasoning_tokens).bind(u.image_count).bind(u.input_characters).bind(u.audio_duration_ms).bind(seq).bind(aid).execute(&mut *tx).await?.rows_affected();
+    anyhow::ensure!(updated == 1, "usage projection lost its attempt");
+    Ok(())
 }
 fn resolved_evidence(
     events: &[(i64, String, Option<String>, bool)],
@@ -4003,7 +4247,7 @@ async fn client_tool_evidence_sqlite(
     tx: &mut sqlx::SqliteConnection<'_>,
     iid: &str,
 ) -> anyhow::Result<Vec<(i64, String, Option<String>, bool)>> {
-    Ok(sqlx::query_as("SELECT e.sequence,e.run_id,COALESCE(tr.tool_id,e.tool_id),e.kind='client_tool_handoff' FROM observation_events e LEFT JOIN observation_tool_results tr ON tr.sequence=e.sequence WHERE e.interaction_id=? AND e.run_id IS NOT NULL AND e.kind IN ('client_tool_handoff','client_tool_result') ORDER BY e.sequence,tr.ordinal")
+    Ok(sqlx::query_as("SELECT e.sequence,e.run_id,COALESCE(tr.tool_id,e.tool_id),e.kind='client_tool_handoff' FROM observation_events e LEFT JOIN observation_event_contents tr ON tr.sequence=e.sequence AND tr.tool_id IS NOT NULL WHERE e.interaction_id=? AND e.run_id IS NOT NULL AND e.kind IN ('client_tool_handoff','client_tool_result') ORDER BY e.sequence,tr.ordinal")
         .bind(iid).fetch_all(&mut *tx).await?)
 }
 
@@ -4017,6 +4261,79 @@ async fn recompute_status_sqlite(
     refresh_interaction_sqlite(tx, iid, seq, None).await
 }
 
+/// Run 更新后的活动状态足以证明 Interaction 仍在运行时，避免扫描同一交互全部 Run。
+pub(super) async fn project_touched_sqlite(
+    tx: &mut sqlx::SqliteConnection<'_>,
+    interaction_id: &str,
+    seq: i64,
+    input_sequence: Option<i64>,
+    updated: Option<(String, i64, i64)>,
+    defer_projection: bool,
+) -> anyhow::Result<()> {
+    if let Some((status, background_active, run_last_active_at)) = updated
+        && (status == "running" || background_active > 0)
+    {
+        if defer_projection && let Some(slot) = current_sqlite_batch() {
+            slot.activity.lock().record(
+                interaction_id,
+                run_last_active_at,
+                seq,
+                Some("running"),
+                input_sequence,
+            );
+            return Ok(());
+        }
+        sqlx::query(
+            "UPDATE interaction_observations SET status='running',last_active_at=MAX(last_active_at,?),last_event_sequence=?,input_sequence=COALESCE(?,input_sequence) WHERE id=?",
+        )
+        .bind(run_last_active_at)
+        .bind(seq)
+        .bind(input_sequence)
+        .bind(interaction_id)
+        .execute(&mut *tx)
+        .await?;
+    } else {
+        refresh_interaction_sqlite(tx, interaction_id, seq, input_sequence).await?;
+    }
+    Ok(())
+}
+
+pub(super) async fn project_touched_postgres(
+    tx: &mut sqlx::PgConnection<'_>,
+    interaction_id: &str,
+    seq: i64,
+    input_sequence: Option<i64>,
+    updated: Option<(String, i64, i64)>,
+    defer_projection: bool,
+) -> anyhow::Result<()> {
+    if let Some((status, background_active, run_last_active_at)) = updated
+        && (status == "running" || background_active > 0)
+    {
+        if defer_projection && let Some(slot) = current_postgres_batch() {
+            slot.activity.lock().record(
+                interaction_id,
+                run_last_active_at,
+                seq,
+                Some("running"),
+                input_sequence,
+            );
+            return Ok(());
+        }
+        sqlx::query(
+            "UPDATE interaction_observations SET status='running',last_active_at=GREATEST(last_active_at,$1),last_event_sequence=$2,input_sequence=COALESCE($3,input_sequence) WHERE id=$4",
+        )
+        .bind(run_last_active_at)
+        .bind(seq)
+        .bind(input_sequence)
+        .bind(interaction_id)
+        .execute(&mut *tx)
+        .await?;
+    } else {
+        refresh_interaction_postgres(tx, interaction_id, seq, input_sequence).await?;
+    }
+    Ok(())
+}
+
 /// 重算 Interaction 状态、活动时间与末事件序号，并可在同一条 UPDATE 里登记输入事件序号，
 /// 使一个事务对 Interaction 行只写一次。
 async fn refresh_interaction_sqlite(
@@ -4027,16 +4344,21 @@ async fn refresh_interaction_sqlite(
 ) -> anyhow::Result<()> {
     let runs: Vec<(String, String, bool, bool, i64)> = sqlx::query_as("SELECT r.id,r.status,r.background_active>0,NOT EXISTS(SELECT 1 FROM inference_run_observations c WHERE c.parent_run_id=r.id AND c.interaction_id=r.interaction_id),r.last_active_at FROM inference_run_observations r WHERE r.interaction_id=?")
         .bind(iid).fetch_all(&mut *tx).await?;
-    let evidence = if runs
+    let status = if runs
         .iter()
-        .any(|(_, status, _, leaf, _)| status == "waiting_client" && *leaf)
+        .any(|(_, status, background, _, _)| *background || status == "running")
     {
-        client_tool_evidence_sqlite(tx, iid).await?
+        "running"
     } else {
-        Vec::new()
-    };
-    let resolved = resolved_evidence(&evidence);
-    let status =
+        let evidence = if runs
+            .iter()
+            .any(|(_, status, _, leaf, _)| status == "waiting_client" && *leaf)
+        {
+            client_tool_evidence_sqlite(tx, iid).await?
+        } else {
+            Vec::new()
+        };
+        let resolved = resolved_evidence(&evidence);
         super::grouping::rollup_status(runs.iter().map(|(id, status, background, leaf, _)| {
             (
                 if *background {
@@ -4046,7 +4368,8 @@ async fn refresh_interaction_sqlite(
                 },
                 *leaf && !(status == "waiting_client" && resolved.contains(id.as_str())),
             )
-        }));
+        }))
+    };
     let activity: Option<i64> = runs.iter().map(|run| run.4).max();
     sqlx::query("UPDATE interaction_observations SET status=?,last_active_at=MAX(last_active_at,COALESCE(?,last_active_at)),last_event_sequence=?,input_sequence=COALESCE(?,input_sequence) WHERE id=?")
         .bind(status).bind(activity).bind(seq).bind(input_sequence).bind(iid).execute(&mut *tx).await?;
@@ -4057,7 +4380,7 @@ async fn client_tool_evidence_postgres(
     tx: &mut sqlx::PgConnection<'_>,
     iid: &str,
 ) -> anyhow::Result<Vec<(i64, String, Option<String>, bool)>> {
-    Ok(sqlx::query_as("SELECT e.sequence,e.run_id,COALESCE(tr.tool_id,e.tool_id),e.kind='client_tool_handoff' FROM observation_events e LEFT JOIN observation_tool_results tr ON tr.sequence=e.sequence WHERE e.interaction_id=$1 AND e.run_id IS NOT NULL AND e.kind IN ('client_tool_handoff','client_tool_result') ORDER BY e.sequence,tr.ordinal")
+    Ok(sqlx::query_as("SELECT e.sequence,e.run_id,COALESCE(tr.tool_id,e.tool_id),e.kind='client_tool_handoff' FROM observation_events e LEFT JOIN observation_event_contents tr ON tr.sequence=e.sequence AND tr.tool_id IS NOT NULL WHERE e.interaction_id=$1 AND e.run_id IS NOT NULL AND e.kind IN ('client_tool_handoff','client_tool_result') ORDER BY e.sequence,tr.ordinal")
         .bind(iid).fetch_all(&mut *tx).await?)
 }
 
@@ -4189,7 +4512,7 @@ async fn apply_client_completion_postgres(
     .fetch_optional(&mut *tx)
     .await?;
     if let Some(tail) = &completion.tail {
-        write_tail_source_postgres(tx, run_id, interaction_id, tail).await?;
+        write_tail_source_postgres(tx, run_id, interaction_id, tail, None, None).await?;
     }
     let Some((status, recorded_at)) = row else {
         return Ok(None);
@@ -4226,7 +4549,7 @@ async fn write_tail_source_sqlite(
     tail: &TailSource<'_>,
     generation_node_id: Option<&str>,
 ) -> anyhow::Result<()> {
-    sqlx::query("INSERT INTO observation_tail_sources (run_id,interaction_id,principal,last_unit_hash,generation_node_id,expires_at) VALUES (?,?,?,?,?,?) ON CONFLICT(run_id) DO UPDATE SET interaction_id=excluded.interaction_id,principal=excluded.principal,last_unit_hash=excluded.last_unit_hash,generation_node_id=COALESCE(excluded.generation_node_id,observation_tail_sources.generation_node_id),expires_at=excluded.expires_at")
+    let inserted = sqlx::query("INSERT INTO observation_tail_sources (run_id,interaction_id,principal,last_unit_hash,generation_node_id,expires_at) VALUES (?,?,?,?,?,?) ON CONFLICT(run_id) DO NOTHING")
         .bind(run_id)
         .bind(interaction_id)
         .bind(tail.principal)
@@ -4234,11 +4557,27 @@ async fn write_tail_source_sqlite(
         .bind(generation_node_id)
         .bind(tail.expires_at)
         .execute(&mut *tx)
-        .await?;
-    sqlx::query("DELETE FROM observation_pending_tools WHERE run_id=?")
-        .bind(run_id)
-        .execute(&mut *tx)
-        .await?;
+        .await?
+        .rows_affected();
+    if inserted == 0 {
+        sqlx::query("UPDATE observation_tail_sources SET interaction_id=?,principal=?,last_unit_hash=?,generation_node_id=COALESCE(?,generation_node_id),expires_at=? WHERE run_id=?")
+            .bind(interaction_id)
+            .bind(tail.principal)
+            .bind(tail.last_unit_hash)
+            .bind(generation_node_id)
+            .bind(tail.expires_at)
+            .bind(run_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM observation_pending_tools WHERE run_id=?")
+            .bind(run_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM observation_delivered_markers WHERE run_id=?")
+            .bind(run_id)
+            .execute(&mut *tx)
+            .await?;
+    }
     for tools in tail.pending_tool_ids.chunks(PENDING_TOOLS_BATCH_SIZE) {
         let mut insert = sqlx::QueryBuilder::<sqlx::Sqlite>::new(INSERT_PENDING_TOOLS);
         insert.push_values(tools, |mut row, tool_id| {
@@ -4250,10 +4589,6 @@ async fn write_tail_source_sqlite(
         });
         insert.build().execute(&mut *tx).await?;
     }
-    sqlx::query("DELETE FROM observation_delivered_markers WHERE run_id=?")
-        .bind(run_id)
-        .execute(&mut *tx)
-        .await?;
     for markers in tail.delivered_markers.chunks(PENDING_TOOLS_BATCH_SIZE) {
         let mut insert = sqlx::QueryBuilder::<sqlx::Sqlite>::new(INSERT_DELIVERED_MARKERS);
         insert.push_values(markers, |mut row, marker_reference| {
@@ -4273,19 +4608,53 @@ async fn write_tail_source_postgres(
     run_id: &str,
     interaction_id: &str,
     tail: &TailSource<'_>,
+    generation_node_id: Option<&str>,
+    finished: Option<(i64, i64, &Value)>,
 ) -> anyhow::Result<()> {
-    sqlx::query("INSERT INTO observation_tail_sources (run_id,interaction_id,principal,last_unit_hash,expires_at) VALUES ($1,$2,$3,$4,$5) ON CONFLICT(run_id) DO UPDATE SET interaction_id=EXCLUDED.interaction_id,principal=EXCLUDED.principal,last_unit_hash=EXCLUDED.last_unit_hash,expires_at=EXCLUDED.expires_at")
+    // 完成与交付可先后到达。只有终态需要事件；主语句的受影响行数只表示尾源是否新建，
+    // 已交付的尾源仍须替换工具和标记，不能根据事件插入结果跳过清理。
+    let (seq, occurred_at, attrs) = match finished {
+        Some((seq, at, payload)) => (Some(seq), Some(at), encode_attrs(payload)?),
+        None => (None, None, None),
+    };
+    let inserted = sqlx::query(
+        "WITH posted AS (
+            INSERT INTO observation_events (sequence,occurred_at,interaction_id,run_id,kind,attrs)
+            SELECT $7,$8,$2,$1,'run_finished',$9 WHERE $7::bigint IS NOT NULL
+        ) INSERT INTO observation_tail_sources (run_id,interaction_id,principal,last_unit_hash,generation_node_id,expires_at)
+          VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT(run_id) DO NOTHING",
+    )
         .bind(run_id)
         .bind(interaction_id)
         .bind(tail.principal)
         .bind(tail.last_unit_hash)
+        .bind(generation_node_id)
         .bind(tail.expires_at)
+        .bind(seq)
+        .bind(occurred_at)
+        .bind(attrs)
         .execute(&mut *tx)
-        .await?;
-    sqlx::query("DELETE FROM observation_pending_tools WHERE run_id=$1")
-        .bind(run_id)
-        .execute(&mut *tx)
-        .await?;
+        .await?
+        .rows_affected();
+    if inserted == 0 {
+        sqlx::query("UPDATE observation_tail_sources SET interaction_id=$1,principal=$2,last_unit_hash=$3,generation_node_id=COALESCE($4,generation_node_id),expires_at=$5 WHERE run_id=$6")
+            .bind(interaction_id)
+            .bind(tail.principal)
+            .bind(tail.last_unit_hash)
+            .bind(generation_node_id)
+            .bind(tail.expires_at)
+            .bind(run_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM observation_pending_tools WHERE run_id=$1")
+            .bind(run_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM observation_delivered_markers WHERE run_id=$1")
+            .bind(run_id)
+            .execute(&mut *tx)
+            .await?;
+    }
     for tools in tail.pending_tool_ids.chunks(PENDING_TOOLS_BATCH_SIZE) {
         let mut insert = sqlx::QueryBuilder::<sqlx::Postgres>::new(INSERT_PENDING_TOOLS);
         insert.push_values(tools, |mut row, tool_id| {
@@ -4297,10 +4666,6 @@ async fn write_tail_source_postgres(
         });
         insert.build().execute(&mut *tx).await?;
     }
-    sqlx::query("DELETE FROM observation_delivered_markers WHERE run_id=$1")
-        .bind(run_id)
-        .execute(&mut *tx)
-        .await?;
     for markers in tail.delivered_markers.chunks(PENDING_TOOLS_BATCH_SIZE) {
         let mut insert = sqlx::QueryBuilder::<sqlx::Postgres>::new(INSERT_DELIVERED_MARKERS);
         insert.push_values(markers, |mut row, marker_reference| {
@@ -4400,7 +4765,6 @@ fn projection_signal(event: &RunEvent) -> bool {
     matches!(
         event,
         RunEvent::GenerationAssociated { .. }
-            | RunEvent::UsageConfirmed { .. }
             | RunEvent::ClientOutputCommitted
             | RunEvent::DeliveryFinished { .. }
     )
@@ -4446,17 +4810,12 @@ struct PlainEvent<'a> {
     at: i64,
     kind: &'a str,
     payload: Value,
-    /// 随事件写入 attempt 行的用量（仅收尾事件）。
-    finish_usage: Option<&'a ConfirmedUsage>,
-    /// `false`：投影已由同批前序事件吸收（用量折叠），只写事件行。
-    apply: bool,
 }
 
 /// 各后端的“普通事件落库”与“准入随附事件落库”。
 ///
 /// 普通事件的写入步骤——更新投影行、收集事件行、同事务登记凭据映射复用、产出给订阅方的
-/// 事件——在 Turn 开始前置事件、批量落库与准入随附事件之间共用同一份定义；
-/// 各路径的差异只体现在传入的 `PlainEvent` 上（是否应用投影、是否带收尾用量）。
+/// 事件——在 Turn 开始前置事件、批量落库与准入随附事件之间共用同一份定义。
 macro_rules! backend_event_writers {
     (
         $record:ident,
@@ -4464,32 +4823,27 @@ macro_rules! backend_event_writers {
         $db:ty,
         $apply:ident,
         $upsert:ident,
-        $flush:ident,
-        $touch_run:literal,
-        $touch_interaction:literal
+        $flush:ident
     ) => {
-        /// 返回 `(本事件是否写入了用量, 订阅方事件)`。
         async fn $record(
             tx: &mut sqlx::ConnectionHandle<'_, $db>,
             writes: &mut EventWrites<'_>,
             interaction_id: &str,
             run_id: &str,
-            record: PlainEvent<'_>,
-        ) -> anyhow::Result<(bool, ObservationEvent)> {
-            let wrote_usage = if record.apply {
-                $apply(
-                    tx,
-                    interaction_id,
-                    run_id,
-                    record.event,
-                    record.sequence,
-                    record.at,
-                    record.finish_usage,
-                )
-                .await?
-            } else {
-                false
-            };
+            mut record: PlainEvent<'_>,
+        ) -> anyhow::Result<ObservationEvent> {
+            if let Some(usage) = $apply(
+                tx,
+                interaction_id,
+                run_id,
+                record.event,
+                record.sequence,
+                record.at,
+            )
+            .await?
+            {
+                record.payload["usage"] = serde_json::to_value(usage)?;
+            }
             writes.push_event(record.sequence, record.at, record.kind, &record.payload)?;
             // 复用与事件同一事务登记：侧栏只读登记表，事件与登记行不能分叉。
             if let RunEvent::CredentialMappingsReused { discoveries, .. } = record.event {
@@ -4504,10 +4858,10 @@ macro_rules! backend_event_writers {
                 record.kind,
                 record.payload,
             );
-            Ok((wrote_usage, observed))
+            Ok(observed)
         }
 
-        /// 准入事务内写随附事件，并把 Run 与 Interaction 的最新事件序号推进到最后一个。
+        /// 只写随附事件，两个摘要已在本命令的准入写入中指向最后一个序号。
         async fn $follow_ups(
             tx: &mut sqlx::ConnectionHandle<'_, $db>,
             admission: &Admission<'_>,
@@ -4520,7 +4874,7 @@ macro_rules! backend_event_writers {
             for (follow_up, sequence) in admission.follow_ups.iter().zip(sequences) {
                 let payload = serde_json::to_value(follow_up)?;
                 let kind = event_kind(&payload)?;
-                let (_, observed) = $record(
+                let observed = $record(
                     tx,
                     &mut writes,
                     interaction_id,
@@ -4531,27 +4885,12 @@ macro_rules! backend_event_writers {
                         at: admission.now,
                         kind: &kind,
                         payload,
-                        finish_usage: None,
-                        apply: true,
                     },
                 )
                 .await?;
                 events.push(observed);
             }
-            writes.$flush(tx).await?;
-            let last = *sequences
-                .last()
-                .context("admission follow-ups allocate no sequence")?;
-            sqlx::query($touch_run)
-                .bind(last)
-                .bind(run_id)
-                .execute(&mut *tx)
-                .await?;
-            sqlx::query($touch_interaction)
-                .bind(last)
-                .bind(interaction_id)
-                .execute(&mut *tx)
-                .await?;
+            writes.$flush(tx, None).await?;
             Ok(events)
         }
     };
@@ -4563,9 +4902,7 @@ backend_event_writers!(
     sqlx::Sqlite,
     apply_sqlite,
     upsert_credential_mapping_reuses_sqlite,
-    flush_sqlite,
-    "UPDATE inference_run_observations SET last_event_sequence=? WHERE id=?",
-    "UPDATE interaction_observations SET last_event_sequence=? WHERE id=?"
+    flush_sqlite
 );
 backend_event_writers!(
     record_event_postgres,
@@ -4573,10 +4910,25 @@ backend_event_writers!(
     sqlx::Postgres,
     apply_postgres,
     upsert_credential_mapping_reuses_postgres,
-    flush_postgres,
-    "UPDATE inference_run_observations SET last_event_sequence=$1 WHERE id=$2",
-    "UPDATE interaction_observations SET last_event_sequence=$1 WHERE id=$2"
+    flush_postgres
 );
+
+// 在前置事件不会扣减后台活动计数时，递增可以与末尾的 Run 活动更新合并。
+// 匹配的首个尝试与轮次一同写入；跨轮次的尝试独立按原归属处理。
+fn defer_turn_increment(start: &TurnStart<'_>) -> bool {
+    matches!(
+        start.turn,
+        RunEvent::ModelTurnStarted {
+            retention_detached: false,
+            ..
+        }
+    ) && start.leading.iter().all(|(event, _)| {
+        !matches!(
+            event,
+            RunEvent::PlatformToolFinished { .. } | RunEvent::ModelTurnFinished { .. }
+        )
+    })
+}
 
 /// 首轮写入在事务内的全部写入：Turn 开始（含首个 attempt）、前置事件、输入与工具结果，
 /// 最后各推进一次 Run 与 Interaction 的活动字段。
@@ -4585,12 +4937,10 @@ macro_rules! backend_turn_start_writer {
         $write:ident,
         $db:ty,
         $record:ident,
+        $insert:ident,
         $apply:ident,
         $intern:path,
-        $flush:ident,
-        $refresh:ident,
-        $touch_run:literal,
-        $touch_interaction:literal
+        $flush:ident
     ) => {
         #[allow(clippy::too_many_arguments)]
         async fn $write(
@@ -4608,33 +4958,30 @@ macro_rules! backend_turn_start_writer {
                 turn_payload,
                 leading,
                 input_units,
-                tools,
+                mut tools,
                 latest_at,
                 ..
             } = prepared;
             let mut writes = EventWrites::new(interaction_id, run_id);
             let mut result = Vec::with_capacity(sequences.len());
-            $apply(
-                tx,
-                interaction_id,
-                run_id,
-                start.turn,
-                layout.turn,
-                start.at,
-                None,
-            )
-            .await?;
-            if let Some(attempt) = start.attempt {
-                $apply(
-                    tx,
-                    interaction_id,
-                    run_id,
-                    attempt,
-                    layout.attempt,
-                    start.attempt_at,
-                    None,
-                )
-                .await?;
+            let defer = defer_turn_increment(start);
+            let paired = defer && matches!(
+                (start.turn, start.attempt),
+                (RunEvent::ModelTurnStarted { model_turn_id, .. },
+                 Some(RunEvent::TargetAttemptStarted { model_turn_id: target_turn, .. }))
+                    if model_turn_id == target_turn
+            );
+            if defer {
+                $insert(
+                    tx, interaction_id, run_id,
+                    Some((start.turn, start.at, layout.turn)),
+                    start.attempt.filter(|_| paired).map(|attempt| (attempt, start.attempt_at, layout.attempt)),
+                ).await?;
+            } else {
+                $apply(tx, interaction_id, run_id, start.turn, layout.turn, start.at).await?;
+            }
+            if !paired && let Some(attempt) = start.attempt {
+                $apply(tx, interaction_id, run_id, attempt, layout.attempt, start.attempt_at).await?;
             }
             writes.push_event(layout.turn, start.at, "model_turn_started", &turn_payload)?;
             result.push(event(
@@ -4647,7 +4994,7 @@ macro_rules! backend_turn_start_writer {
                 turn_payload,
             ));
             for (item, sequence) in leading.into_iter().zip(layout.leading) {
-                let (_, observed) = $record(
+                let observed = $record(
                     tx,
                     &mut writes,
                     interaction_id,
@@ -4658,23 +5005,32 @@ macro_rules! backend_turn_start_writer {
                         at: item.at,
                         kind: &item.kind,
                         payload: item.payload,
-                        finish_usage: None,
-                        apply: true,
                     },
                 )
                 .await?;
                 result.push(observed);
             }
             let mut root_input_sequence = None;
-            if let (Some(mut units), Some(sequence)) = (input_units, layout.input) {
-                let content_ids = $intern(tx, principal, &mut units).await?;
+            // 按输入、工具结果的顺序一次登记；同一正文只做一次查找，各自的 ordinal 从零开始。
+            let mut units = input_units.unwrap_or_default();
+            let input_count = units.len();
+            if let Some(tools) = &mut tools {
+                if units.is_empty() {
+                    units = std::mem::take(&mut tools.units);
+                } else {
+                    units.append(&mut tools.units);
+                }
+            }
+            let ids = $intern(tx, principal, &mut units).await?;
+            let (input_ids, tool_ids) = ids.split_at(input_count);
+            if let Some(sequence) = layout.input {
                 writes.push_event(
                     sequence,
                     start.input_at,
                     "user_input_recorded",
                     &Value::Null,
                 )?;
-                writes.push_refs(sequence, &content_ids)?;
+                writes.push_refs(sequence, input_ids)?;
                 if is_root_run {
                     root_input_sequence = Some(sequence);
                 }
@@ -4688,10 +5044,9 @@ macro_rules! backend_turn_start_writer {
                     Value::Null,
                 ));
             }
-            if let (Some(mut tools), Some(sequence)) = (tools, layout.tools) {
-                let content_ids = $intern(tx, principal, &mut tools.units).await?;
+            if let (Some(tools), Some(sequence)) = (tools, layout.tools) {
                 writes.push_event(sequence, tools.first_at, "client_tool_result", &Value::Null)?;
-                writes.push_tool_results(sequence, &tools.tools, &content_ids)?;
+                writes.push_tool_results(sequence, tools.tools.into_iter(), tool_ids)?;
                 result.push(event(
                     sequence,
                     tools.first_at,
@@ -4702,26 +5057,13 @@ macro_rules! backend_turn_start_writer {
                     Value::Null,
                 ));
             }
-            // Run 与 Interaction 的活动字段各只写一次：先写 Run，Interaction 的状态重算
-            // 读取到的就是已推进的 Run 活动时间。
-            writes.$flush(tx).await?;
-            sqlx::query($touch_run)
-                .bind(latest_at)
-                .bind(layout.last)
-                .bind(run_id)
-                .execute(&mut *tx)
-                .await?;
-            if status_event(start.turn) || !start.tool_results.is_empty() {
-                $refresh(tx, interaction_id, layout.last, root_input_sequence).await?;
-            } else {
-                sqlx::query($touch_interaction)
-                    .bind(latest_at)
-                    .bind(layout.last)
-                    .bind(root_input_sequence)
-                    .bind(interaction_id)
-                    .execute(&mut *tx)
-                    .await?;
-            }
+            writes.$flush(tx, Some(Progress::Refresh {
+                sequence: layout.last,
+                at: latest_at,
+                background_delta: i8::from(defer),
+                input_sequence: root_input_sequence,
+                defer_projection: true,
+            })).await?;
             result.sort_by_key(|event| event.sequence);
             Ok(result)
         }
@@ -4732,63 +5074,91 @@ backend_turn_start_writer!(
     write_turn_start_sqlite,
     sqlx::Sqlite,
     record_event_sqlite,
+    insert_start_sqlite,
     apply_sqlite,
     super::content_refs::intern_sqlite,
-    flush_sqlite,
-    refresh_interaction_sqlite,
-    "UPDATE inference_run_observations SET last_active_at=MAX(last_active_at,?),last_event_sequence=? WHERE id=?",
-    "UPDATE interaction_observations SET last_active_at=MAX(last_active_at,?),last_event_sequence=?,input_sequence=COALESCE(?,input_sequence) WHERE id=?"
+    flush_sqlite
 );
 backend_turn_start_writer!(
     write_turn_start_postgres,
     sqlx::Postgres,
     record_event_postgres,
+    insert_start_postgres,
     apply_postgres,
     super::content_refs::intern_postgres,
-    flush_postgres,
-    refresh_interaction_postgres,
-    "UPDATE inference_run_observations SET last_active_at=GREATEST(last_active_at,$1),last_event_sequence=$2 WHERE id=$3",
-    "UPDATE interaction_observations SET last_active_at=GREATEST(last_active_at,$1),last_event_sequence=$2,input_sequence=COALESCE($3,input_sequence) WHERE id=$4"
+    flush_postgres
 );
 
 struct PreparedBlock {
-    channel: &'static str,
     model_turn_id: Option<String>,
     attempt_id: Option<String>,
     item_ordinal: i64,
     complete: bool,
     envelope: Option<Value>,
-    units: Vec<Content>,
+    /// 本块在 `PreparedBatch::content_units` 中占用的连续正文单元数。
+    unit_count: usize,
 }
 
 struct PreparedEvent<'a> {
-    source_index: usize,
     event: &'a RunEvent,
     at: i64,
     kind: String,
     payload: Value,
     block: Option<PreparedBlock>,
-    /// `(tool_id, is_error)`；正文单元在 `PreparedBatch::tool_units` 里按事件顺序排列。
+    /// `(tool_id, is_error)`；正文单元在 `PreparedBatch::content_units` 里按事件顺序排列。
     tool_result: Option<(String, bool)>,
-    /// Usage written by this event's single attempt UPDATE. A finish with
-    /// `None` here keeps the durable row's already recorded usage.
-    finish_usage: Option<Cow<'a, ConfirmedUsage>>,
-    /// A finish whose folded usage came from same-batch confirmations;
-    /// those confirmations must not write the attempt row a second time.
-    absorbs_batch_usage: bool,
 }
 
 /// 一批有序事件在进入事务前的准备结果。
 struct PreparedBatch<'a> {
     events: Vec<PreparedEvent<'a>>,
-    /// 全批工具结果正文，写入时一次登记。
-    tool_units: Vec<Content>,
-    /// 其用量已折叠进同批收尾事件的确认事件下标。
-    absorbed_usage: std::collections::HashSet<usize>,
-    /// 产生事件行的条数（用量确认不占行）。
+    /// 全批块正文与工具结果正文按事件顺序排列，写入时一次登记。
+    content_units: Vec<Content>,
+    /// 不含事务内才可判定的迟到修订。
     durable_count: usize,
-    latest_at: i64,
 }
+
+// 可选事件的投影必须和事件本身共用保存点。若已有待提交的状态，按原序号门控
+// 一起带入；不提前移除批内值，诊断失败时仍由批末提交此前成功的命令。
+macro_rules! finish_ordered {
+    ($name:ident, $conn:ty, $current:ident) => {
+        async fn $name(
+            tx: &mut $conn,
+            interaction_id: &str,
+            latest_at: i64,
+            last_sequence: i64,
+            defer_projection: bool,
+        ) -> anyhow::Result<()> {
+            let mut status = None;
+            if let Some(slot) = $current() {
+                let mut pending = slot.activity.lock();
+                if defer_projection {
+                    pending.record(interaction_id, latest_at, last_sequence, None, None);
+                    return Ok(());
+                }
+                status = pending.pending_status(interaction_id);
+            }
+            sqlx::query("UPDATE interaction_observations SET
+                last_active_at=CASE WHEN $1 > last_active_at THEN $1 ELSE last_active_at END,
+                last_event_sequence=$2, status=CASE WHEN $3 >= last_event_sequence THEN $4 ELSE status END
+                WHERE id=$5")
+                .bind(latest_at).bind(last_sequence).bind(status.map(|s| s.0))
+                .bind(status.map(|s| s.1)).bind(interaction_id).execute(&mut *tx).await?;
+            Ok(())
+        }
+    };
+}
+
+finish_ordered!(
+    finish_ordered_sqlite,
+    sqlx::SqliteConnection<'_>,
+    current_sqlite_batch
+);
+finish_ordered!(
+    finish_ordered_postgres,
+    sqlx::PgConnection<'_>,
+    current_postgres_batch
+);
 
 /// 有序事件批在事务内的写入。块、工具结果与用量确认各有专门步骤，其余事件走共用的
 /// `record_event_*`。
@@ -4797,14 +5167,14 @@ macro_rules! backend_ordered_writer {
         $write:ident,
         $db:ty,
         $record:ident,
-        $apply:ident,
+        $usage:ident,
         $intern:path,
         $flush:ident,
-        $refresh_usage:ident,
-        $recompute:ident,
-        $turn_exists:literal,
-        $touch_run:literal,
-        $touch_interaction:literal
+        $change:ident,
+        $gap:ident,
+        $next:ident,
+        $finish:ident,
+        $turn_exists:literal
     ) => {
         async fn $write(
             tx: &mut sqlx::ConnectionHandle<'_, $db>,
@@ -4817,109 +5187,133 @@ macro_rules! backend_ordered_writer {
         ) -> anyhow::Result<Vec<ObservationEvent>> {
             let PreparedBatch {
                 events,
-                mut tool_units,
-                absorbed_usage,
-                latest_at,
+                mut content_units,
                 ..
             } = batch;
             let mut sequences = sequences.iter().copied();
-            // 全批工具结果一次登记，按事件顺序领取。
-            let mut tool_content_ids = $intern(tx, principal, &mut tool_units)
-                .await?
-                .into_iter();
+            // 全批块正文与工具结果正文一次登记，按事件顺序领取。
+            let content_ids = $intern(tx, principal, &mut content_units).await?;
+            let mut content_cursor = 0usize;
             let mut result = Vec::with_capacity(events.len());
             let mut status_changed = false;
-            let mut folded_attempts = std::collections::HashSet::new();
+            let mut usage_bearing = false;
+            let mut latest_at = i64::MIN;
             let mut writes = EventWrites::new(interaction_id, run_id);
             for PreparedEvent {
-                source_index,
                 event: run_event,
                 at,
                 mut kind,
                 mut payload,
                 block,
                 tool_result,
-                finish_usage,
-                absorbs_batch_usage,
             } in events
             {
-                let attempt_id = match run_event {
-                    RunEvent::TargetAttemptFinished { attempt_id, .. }
-                    | RunEvent::UsageConfirmed { attempt_id, .. } => Some(attempt_id.as_str()),
-                    _ => None,
-                };
-                let absorbed = absorbed_usage.contains(&source_index)
-                    && matches!(run_event, RunEvent::UsageConfirmed { attempt_id, .. }
-                        if folded_attempts.contains(attempt_id.as_str()));
+                usage_bearing |= super::writer::affects_usage(run_event);
                 // 有界队列可能丢失父 Turn 开始；不能捏造父事实，也不能让子事件外键回滚整批。
                 // 检查位于事务内，能观察到本批已写入的父 Turn。
                 let gap;
-                let run_event = if let RunEvent::TargetAttemptStarted { model_turn_id, .. } =
-                    run_event
-                {
-                    let exists: bool = sqlx::query_scalar($turn_exists)
-                        .bind(model_turn_id)
-                        .bind(run_id)
-                        .fetch_one(&mut *tx)
-                        .await?;
-                    if exists {
-                        run_event
+                let run_event =
+                    if let RunEvent::TargetAttemptStarted { model_turn_id, .. } = run_event {
+                        let exists: bool = sqlx::query_scalar($turn_exists)
+                            .bind(model_turn_id)
+                            .bind(run_id)
+                            .fetch_one(&mut *tx)
+                            .await?;
+                        if exists {
+                            run_event
+                        } else {
+                            gap = RunEvent::ObservationGap {
+                                reason: "model_turn_start_unavailable".into(),
+                            };
+                            kind = "observation_gap".into();
+                            payload = serde_json::to_value(&gap)?;
+                            &gap
+                        }
                     } else {
-                        gap = RunEvent::ObservationGap {
-                            reason: "model_turn_start_unavailable".into(),
-                        };
-                        kind = "observation_gap".into();
-                        payload = serde_json::to_value(&gap)?;
-                        &gap
-                    }
-                } else {
-                    run_event
-                };
-                if kind == "usage_confirmed" {
-                    if !absorbed {
-                        $apply(
-                            tx,
-                            interaction_id,
-                            run_id,
-                            run_event,
-                            current_sequence,
-                            at,
-                            None,
-                        )
-                        .await?;
-                        if let RunEvent::UsageConfirmed {
-                            attempt_id, usage, ..
-                        } = run_event
-                        {
-                            writes.$flush(tx).await?;
-                            $refresh_usage(tx, run_id, attempt_id, usage).await?;
+                        run_event
+                    };
+                let mut missing_attempt = false;
+                if let RunEvent::UsageConfirmed {
+                    attempt_id, usage, ..
+                } = run_event
+                {
+                    let change = $change(tx, run_id, attempt_id, usage, &result).await?;
+                    missing_attempt = matches!(&change, UsageChange::MissingAttempt(_));
+                    match change {
+                        UsageChange::Unchanged => continue,
+                        UsageChange::Early => {
+                            $usage(tx, attempt_id, usage, current_sequence).await?;
+                            continue;
+                        }
+                        UsageChange::Revised(revision) | UsageChange::MissingAttempt(revision) => {
+                            kind = revision.kind;
+                            let mut attrs = revision.payload;
+                            attrs["kind"] = Value::String(kind.clone());
+                            if let Value::Object(received) = payload {
+                                attrs
+                                    .as_object_mut()
+                                    .expect("terminal attributes")
+                                    .extend(received);
+                            }
+                            payload = attrs;
                         }
                     }
+                }
+                // 迟到修订与普通事件共用预占号，按实际写入顺序取号；耗尽后只补本条。
+                let sequence = match sequences.next() {
+                    Some(sequence) => sequence,
+                    None => $next(tx).await?,
+                };
+                current_sequence = sequence;
+                if let RunEvent::UsageConfirmed {
+                    attempt_id, usage, ..
+                } = run_event
+                {
+                    if missing_attempt {
+                        $gap(tx, interaction_id).await?;
+                    } else {
+                        $usage(tx, attempt_id, usage, sequence).await?;
+                    }
+                    writes.push_event(sequence, at, &kind, &payload)?;
+                    result.push(event(
+                        sequence,
+                        at,
+                        Some(interaction_id),
+                        Some(run_id),
+                        None,
+                        &kind,
+                        payload,
+                    ));
                     continue;
                 }
-                let sequence = sequences
-                    .next()
-                    .context("ordered batch ran out of allocated event sequences")?;
-                current_sequence = sequence;
-                if let Some(mut block) = block {
-                    writes.push_event(sequence, at, &kind, &payload)?;
-                    let content_ids = $intern(tx, principal, &mut block.units).await?;
+                // 补报发布时间不是请求活动；纯修订保留最大值运算的幺元，不续期历史。
+                latest_at = latest_at.max(at);
+                if let Some(block) = block {
+                    let end = content_cursor + block.unit_count;
+                    let block_content_ids = content_ids
+                        .get(content_cursor..end)
+                        .context("ordered batch ran out of interned block contents")?;
+                    content_cursor = end;
                     let envelope = block
                         .envelope
                         .map(|envelope| {
                             crate::storage_codec::encode(serde_json::to_vec(&envelope)?.into())
                         })
                         .transpose()?;
-                    writes.push_block(BlockRow {
+                    writes.push_fact(
                         sequence,
-                        model_turn_id: block.model_turn_id.clone(),
-                        attempt_id: block.attempt_id.clone(),
-                        item_ordinal: block.item_ordinal,
-                        channel: block.channel,
-                        complete: block.complete,
-                        envelope,
-                    });
-                    writes.push_refs(sequence, &content_ids)?;
+                        at,
+                        &kind,
+                        &payload,
+                        Some(BlockRow {
+                            model_turn_id: block.model_turn_id,
+                            attempt_id: block.attempt_id,
+                            item_ordinal: block.item_ordinal,
+                            complete: block.complete,
+                            envelope,
+                        }),
+                    )?;
+                    writes.push_refs(sequence, block_content_ids)?;
                     result.push(event(
                         sequence,
                         at,
@@ -4932,11 +5326,12 @@ macro_rules! backend_ordered_writer {
                     continue;
                 }
                 if let Some(tool) = tool_result {
-                    let content_id = tool_content_ids
-                        .next()
+                    let content_id = *content_ids
+                        .get(content_cursor)
                         .context("ordered batch ran out of interned tool contents")?;
+                    content_cursor += 1;
                     writes.push_event(sequence, at, &kind, &payload)?;
-                    writes.push_tool_results(sequence, &[tool], &[content_id])?;
+                    writes.push_tool_results(sequence, std::iter::once(tool), &[content_id])?;
                     status_changed = true;
                     result.push(event(
                         sequence,
@@ -4949,7 +5344,7 @@ macro_rules! backend_ordered_writer {
                     ));
                     continue;
                 }
-                let (wrote_usage, observed) = $record(
+                let observed = $record(
                     tx,
                     &mut writes,
                     interaction_id,
@@ -4960,37 +5355,36 @@ macro_rules! backend_ordered_writer {
                         at,
                         kind: &kind,
                         payload,
-                        finish_usage: finish_usage.as_deref(),
-                        apply: !absorbed,
                     },
                 )
                 .await?;
-                if wrote_usage
-                    && absorbs_batch_usage
-                    && let Some(attempt_id) = attempt_id
-                {
-                    folded_attempts.insert(attempt_id);
-                }
                 status_changed |= status_event(run_event);
                 result.push(observed);
             }
-            writes.$flush(tx).await?;
+            // 独立补报只推进尝试和交互可见水位，并非新的 Run 活动；不重写 Run，
+            // 也不能让同批可选诊断的 Run 水位故障回滚本次计量。
             if let Some(last) = result.last() {
-                sqlx::query($touch_run)
-                    .bind(latest_at)
-                    .bind(last.sequence)
-                    .bind(run_id)
-                    .execute(&mut *tx)
-                    .await?;
+                let sequence = last.sequence;
                 if status_changed {
-                    $recompute(tx, interaction_id, last.sequence).await?;
-                } else {
-                    sqlx::query($touch_interaction)
-                        .bind(latest_at)
-                        .bind(last.sequence)
-                        .bind(interaction_id)
-                        .execute(&mut *tx)
+                    writes
+                        .$flush(
+                            tx,
+                            Some(Progress::Refresh {
+                                sequence,
+                                at: latest_at,
+                                background_delta: 0,
+                                input_sequence: None,
+                                defer_projection: usage_bearing,
+                            }),
+                        )
                         .await?;
+                } else {
+                    let progress = (batch.durable_count != 0).then_some(Progress::Activity {
+                        sequence,
+                        at: latest_at,
+                    });
+                    writes.$flush(tx, progress).await?;
+                    $finish(tx, interaction_id, latest_at, sequence, usage_bearing).await?;
                 }
             }
             Ok(result)
@@ -5002,27 +5396,27 @@ backend_ordered_writer!(
     write_ordered_sqlite,
     sqlx::Sqlite,
     record_event_sqlite,
-    apply_sqlite,
+    usage_sqlite,
     super::content_refs::intern_sqlite,
     flush_sqlite,
-    refresh_finished_usage_sqlite,
-    recompute_status_sqlite,
-    "SELECT EXISTS(SELECT 1 FROM model_turn_observations WHERE id=? AND run_id=?)",
-    "UPDATE inference_run_observations SET last_active_at=MAX(last_active_at,?),last_event_sequence=? WHERE id=?",
-    "UPDATE interaction_observations SET last_active_at=MAX(last_active_at,?),last_event_sequence=? WHERE id=?"
+    usage_change_sqlite,
+    gap_sqlite,
+    next_sqlite,
+    finish_ordered_sqlite,
+    "SELECT EXISTS(SELECT 1 FROM model_turn_observations WHERE id=? AND run_id=?)"
 );
 backend_ordered_writer!(
     write_ordered_postgres,
     sqlx::Postgres,
     record_event_postgres,
-    apply_postgres,
+    usage_postgres,
     super::content_refs::intern_postgres,
     flush_postgres,
-    refresh_finished_usage_postgres,
-    recompute_status_postgres,
-    "SELECT EXISTS(SELECT 1 FROM model_turn_observations WHERE id=$1 AND run_id=$2)",
-    "UPDATE inference_run_observations SET last_active_at=GREATEST(last_active_at,$1),last_event_sequence=$2 WHERE id=$3",
-    "UPDATE interaction_observations SET last_active_at=GREATEST(last_active_at,$1),last_event_sequence=$2 WHERE id=$3"
+    usage_change_postgres,
+    gap_postgres,
+    next_postgres,
+    finish_ordered_postgres,
+    "SELECT EXISTS(SELECT 1 FROM model_turn_observations WHERE id=$1 AND run_id=$2)"
 );
 
 #[cfg(test)]
@@ -5358,6 +5752,187 @@ mod tests {
         Ok(())
     }
 
+    // 两库共享：旧水位重读、合并终态、同批部分修订和重复确认必须给出同一条时间线。
+    async fn late_usage_snapshot_scenario(store: &ObservationStore) -> anyhow::Result<()> {
+        let id = "usage-snapshot";
+        admit_tool_run(store, id, None, "alice").await?;
+        let turn = RunEvent::ModelTurnStarted {
+            retention_detached: false,
+            model_turn_id: id.into(),
+            route_id: "route".into(),
+            route_purpose: None,
+            model_display_name: None,
+            estimated_input_tokens: None,
+        };
+        let attempt = RunEvent::TargetAttemptStarted {
+            model_turn_id: id.into(),
+            attempt_id: id.into(),
+            target_id: "target".into(),
+            backend_kind: crate::types::BackendKind::Provider,
+            provider_id: Some("provider".into()),
+            provider_name: Some("provider".into()),
+            worker_id: None,
+            worker_name: None,
+            engine_id: None,
+            route_purpose: None,
+            upstream_model: "model".into(),
+            protocol: "responses".into(),
+            upstream_url: "http://localhost".into(),
+            cost_basis: None,
+        };
+        let start = store
+            .persist_run_events(id, id, &[(turn, None, 2), (attempt, None, 3)])
+            .await?;
+        let confirm = |input_tokens, output_tokens| RunEvent::UsageConfirmed {
+            model_turn_id: id.into(),
+            attempt_id: id.into(),
+            usage: ConfirmedUsage {
+                input_tokens,
+                output_tokens,
+                ..Default::default()
+            },
+        };
+        // 首次报告即便所有值均未知也要保留确认标记。
+        store
+            .persist_run_event(id, id, &confirm(None, None), 3)
+            .await?;
+        assert!(store.attempt_usage(id).await?.is_some());
+        let early = confirm(Some(12), Some(4));
+        assert!(store.persist_run_event(id, id, &early, 4).await?.is_none());
+        let finish = RunEvent::TargetAttemptFinished {
+            model_turn_id: id.into(),
+            attempt_id: id.into(),
+            status: "completed".into(),
+            status_code: Some(200),
+            error_code: None,
+            error: None,
+            duration_ms: 2,
+            first_token_ms: Some(1),
+            usage: Some(ConfirmedUsage {
+                cache_read_tokens: Some(5),
+                ..Default::default()
+            }),
+            amounts: None,
+        };
+        let terminal = store
+            .persist_turn_finish(
+                id,
+                id,
+                &RunEvent::ModelTurnFinished {
+                    retention_detached: false,
+                    model_turn_id: id.into(),
+                    status: "completed".into(),
+                },
+                6,
+                Some((&finish, 5)),
+            )
+            .await?
+            .unwrap();
+        let through = terminal.sequence;
+        assert_eq!(through, start.last().unwrap().sequence + 1);
+        let revised = store
+            .persist_ordered_run_events(
+                id,
+                id,
+                &[
+                    (early, None, 7),
+                    (confirm(Some(15), None), None, 8),
+                    (confirm(Some(15), None), None, 9),
+                    (confirm(None, Some(0)), None, 10),
+                    (
+                        RunEvent::ObservationGap {
+                            reason: "test".into(),
+                        },
+                        None,
+                        11,
+                    ),
+                ],
+                &[(7, 1), (8, 2), (9, 3), (10, 4), (11, 5)],
+            )
+            .await?;
+        assert_eq!(revised.len(), 3);
+        for (i, output) in [4, 0].into_iter().enumerate() {
+            let event = &revised[i];
+            assert_eq!(event.sequence, through + 1 + i as i64);
+            assert_eq!(event.kind, "model_turn_finished");
+            assert_eq!(event.payload["receive_order"], (i + 1) * 2);
+            assert_eq!(event.payload["attempt_at"], 5);
+            assert_eq!(event.payload["attempt"]["first_token_ms"], 1);
+            assert_eq!(event.payload["attempt"]["usage"], event.payload["usage"]);
+            assert_eq!(event.payload["usage"]["input_tokens"], 15);
+            assert_eq!(event.payload["usage"]["output_tokens"], output);
+            assert_eq!(event.payload["usage"]["cache_read_tokens"], 5);
+        }
+        assert_eq!(revised[2].sequence, through + 3);
+        assert_eq!(revised[2].kind, "observation_gap");
+        let history = store
+            .get_interaction_events(
+                id,
+                crate::interaction_observation::types::InteractionEventsQuery {
+                    through_sequence: Some(through),
+                    ..Default::default()
+                },
+            )
+            .await?
+            .unwrap();
+        assert_eq!(history.snapshot_sequence, through);
+        let original = history.runs[0].events.last().unwrap();
+        assert_eq!(original.sequence, through);
+        assert_eq!(original.payload["usage"]["input_tokens"], 7);
+        assert_eq!(original.payload["attempt"]["usage"]["output_tokens"], 4);
+        let detail = store
+            .get_interaction(id, ForestQuery::default())
+            .await?
+            .unwrap();
+        assert_eq!(detail.interaction.usage.input_tokens, Some(10));
+        assert_eq!(detail.interaction.usage.output_tokens, Some(0));
+        assert_eq!(detail.interaction.last_event_sequence, through + 3);
+
+        // 无尝试开始投影时，独立终态仍可成为事实来源；未知、零和未确认不同。
+        let mut orphan = finish;
+        if let RunEvent::TargetAttemptFinished {
+            attempt_id, usage, ..
+        } = &mut orphan
+        {
+            *attempt_id = "orphan".into();
+            *usage = None;
+        }
+        store.persist_run_event(id, id, &orphan, 12).await?;
+        let mut report = confirm(None, None);
+        if let RunEvent::UsageConfirmed { attempt_id, .. } = &mut report {
+            *attempt_id = "orphan".into();
+        }
+        let unknown = store.persist_run_event(id, id, &report, 13).await?.unwrap();
+        assert!(unknown.payload["usage"].is_object());
+        assert!(
+            store
+                .persist_run_event(id, id, &report, 14)
+                .await?
+                .is_none()
+        );
+        if let RunEvent::UsageConfirmed { usage, .. } = &mut report {
+            usage.input_tokens = Some(0);
+        }
+        let zero = store.persist_run_event(id, id, &report, 15).await?.unwrap();
+        assert_eq!(zero.payload["usage"]["input_tokens"], 0);
+        assert_eq!(zero.sequence, unknown.sequence + 1);
+        let detail = store
+            .get_interaction(id, ForestQuery::default())
+            .await?
+            .unwrap();
+        assert!(detail.interaction.observation_gap);
+        assert_eq!(detail.interaction.last_event_sequence, zero.sequence);
+        assert_eq!(detail.interaction.last_active_at, 12);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sqlite_late_usage_preserves_published_snapshot() -> anyhow::Result<()> {
+        let pool = crate::test_db::migrated_sqlite_pool_unleased().await?;
+        let store = ObservationStore::Sqlite(pool, FlightRecorderEngine::degraded());
+        late_usage_snapshot_scenario(&store).await
+    }
+
     #[tokio::test]
     async fn confirmed_usage_survives_unknown_and_failed_attempts() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
@@ -5394,6 +5969,100 @@ mod tests {
             Some(7)
         );
         pool.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn diagnostic_interaction_failure_keeps_other_usage_in_batch() -> anyhow::Result<()> {
+        let pool = crate::test_db::migrated_sqlite_pool_unleased().await?;
+        let store = ObservationStore::Sqlite(pool.clone(), FlightRecorderEngine::degraded());
+        confirmed_usage_scenario(&store).await?;
+        admit_tool_run(&store, "diagnostic", None, "alice").await?;
+        let mut tx = pool.begin_write().await?;
+        sqlx::query("CREATE TRIGGER fail_diagnostic BEFORE UPDATE OF last_event_sequence ON interaction_observations WHEN NEW.id='diagnostic' BEGIN SELECT RAISE(ABORT,'diagnostic unavailable'); END;")
+            .execute(&mut *tx).await?;
+        tx.commit().await?;
+        let revision = RunEvent::UsageConfirmed {
+            model_turn_id: "partial-usage".into(),
+            attempt_id: "partial-usage-reported".into(),
+            usage: ConfirmedUsage {
+                output_tokens: Some(99),
+                ..Default::default()
+            },
+        };
+        let (result, commit) = store
+            .with_batch(true, async {
+                store
+                    .persist_run_event("partial-usage", "partial-usage", &revision, 90)
+                    .await?;
+                let diagnostic = RunEvent::CredentialMappingsCreated {
+                    discoveries: vec![CredentialDiscovery::default()],
+                    omitted_discoveries: 0,
+                };
+                store
+                    .persist_run_event("diagnostic", "diagnostic", &diagnostic, 91)
+                    .await
+            })
+            .await;
+        commit?;
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("diagnostic unavailable")
+        );
+        let stored: (i64, i64, i64) = sqlx::query_as("SELECT output_tokens,
+                (SELECT last_active_at FROM interaction_observations WHERE id='partial-usage'),
+                (SELECT COUNT(*) FROM observation_events WHERE run_id='diagnostic' AND kind='credential_mappings_created')
+            FROM target_attempt_observations WHERE id='partial-usage-reported'")
+            .fetch_one(&pool).await?;
+        assert_eq!(stored, (99, 6, 0));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn missing_attempt_revision_invalidates_recovery_coverage() -> anyhow::Result<()> {
+        let pool = crate::test_db::migrated_sqlite_pool_unleased().await?;
+        let store = ObservationStore::Sqlite(pool.clone(), FlightRecorderEngine::degraded());
+        confirmed_usage_scenario(&store).await?;
+        let id = "partial-usage";
+        let outcome = RunOutcome {
+            client_output_committed: true,
+            delivery: None,
+            delivery_completed_at: Some(7),
+            status: "completed".into(),
+            terminal_reason: None,
+            generation_node_id: None,
+            generation_root_id: None,
+        };
+        store.finish_run(id, id, &outcome, 7, false).await?;
+        let finish = RunEvent::TargetAttemptFinished {
+            model_turn_id: id.into(),
+            attempt_id: "missing".into(),
+            status: "completed".into(),
+            status_code: Some(200),
+            error_code: None,
+            error: None,
+            duration_ms: 2,
+            first_token_ms: None,
+            usage: None,
+            amounts: None,
+        };
+        store.persist_run_event(id, id, &finish, 8).await?;
+        let coverage = || async {
+            sqlx::query_as::<_, (i64, i64)>("SELECT recovery_known_request_count,
+                (SELECT SUM(recovery_known_request_count) FROM stats_usage_buckets WHERE scope='global')
+                FROM stats_usage_checkpoints WHERE scope='global' AND source_kind='run' AND source_id='partial-usage'")
+                .fetch_one(&pool).await
+        };
+        assert_eq!(coverage().await?, (1, 1));
+        let revision = RunEvent::UsageConfirmed {
+            model_turn_id: id.into(),
+            attempt_id: "missing".into(),
+            usage: ConfirmedUsage::default(),
+        };
+        store.persist_run_event(id, id, &revision, 9).await?;
+        assert_eq!(coverage().await?, (0, 0));
         Ok(())
     }
 
@@ -5684,11 +6353,17 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let pool = crate::test_db::migrated_sqlite_file_pool(directory.path()).await?;
         let store = ObservationStore::Sqlite(pool.clone(), FlightRecorderEngine::degraded());
+        tail_candidates_scenario(&store).await?;
+        pool.close().await;
+        Ok(())
+    }
+
+    async fn tail_candidates_scenario(store: &ObservationStore) -> anyhow::Result<()> {
         let total = crate::history_tail::MAX_CANDIDATES + 5;
         for i in 0..total {
-            let run_id = format!("run-{i:04}");
+            let run_id = format!("tail-{i:04}");
             let expires_at = 1_000 + i as i64;
-            admit_tool_run(&store, &run_id, None, "alice").await?;
+            admit_tool_run(store, &run_id, None, "alice").await?;
             store
                 .persist_client_completion(
                     &run_id,
@@ -5697,7 +6372,7 @@ mod tests {
                     false,
                     Some(TailSource {
                         principal: "alice",
-                        last_unit_hash: "shared-tail-hash",
+                        last_unit_hash: if i % 2 == 0 { "even" } else { "odd" },
                         pending_tool_ids: &[],
                         delivered_markers: &[],
                         expires_at,
@@ -5706,19 +6381,37 @@ mod tests {
                 .await?;
         }
 
+        let hashes = ["even".to_owned(), "even".to_owned(), "odd".to_owned()];
+        let rows = store
+            .tail_sources_by_hashes("alice", None, "excluding-run", &hashes, 100)
+            .await?;
+        assert_eq!(rows.len(), crate::history_tail::MAX_CANDIDATES + 1);
+        assert_eq!(rows[0].0, format!("tail-{:04}", total - 1));
+        assert_eq!(rows[1].0, format!("tail-{:04}", total - 2));
+        // 重复摘要不能消耗候选名额。排除当前 Run、恰好过期以及同主体的其他项目。
+        let cutoff = 1_000 + total as i64 - 4;
         let rows = store
             .tail_sources_by_hashes(
                 "alice",
                 None,
-                "excluding-run",
-                &["shared-tail-hash".into()],
-                100,
+                &format!("tail-{:04}", total - 1),
+                &hashes,
+                cutoff,
             )
             .await?;
-        assert_eq!(rows.len(), crate::history_tail::MAX_CANDIDATES + 1);
-        assert_eq!(rows[0].0, format!("run-{:04}", total - 1));
-        assert_eq!(rows[1].0, format!("run-{:04}", total - 2));
-        pool.close().await;
+        assert_eq!(
+            rows.into_iter().map(|row| row.0).collect::<Vec<_>>(),
+            [
+                format!("tail-{:04}", total - 2),
+                format!("tail-{:04}", total - 3)
+            ]
+        );
+        assert!(
+            store
+                .tail_sources_by_hashes("alice", Some("other"), "other-run", &hashes, cutoff)
+                .await?
+                .is_empty()
+        );
         Ok(())
     }
 
@@ -6865,9 +7558,12 @@ mod tests {
             let store =
                 ObservationStore::Postgres(isolated.pool.clone(), FlightRecorderEngine::degraded());
             confirmed_usage_scenario(&store).await?;
+            late_usage_snapshot_scenario(&store).await?;
             sibling_result_scenario(&store, "failed-sibling", "failed").await?;
             restart_reconciliation_scenario(&store).await?;
-            close_and_priority_scenario(&store).await
+            close_and_priority_scenario(&store).await?;
+            paired_start_scenario(&store).await?;
+            run_watermark_scenario(&store).await
         }
         .await;
         let cleanup = isolated.close().await;
@@ -7272,7 +7968,8 @@ mod tests {
                 ObservationStore::Postgres(isolated.pool.clone(), FlightRecorderEngine::degraded());
             interleaved_batch_scenario(&store).await?;
             pending_tools_replacement_scenario(&store).await?;
-            delivered_markers_replacement_scenario(&store).await
+            delivered_markers_replacement_scenario(&store).await?;
+            tail_candidates_scenario(&store).await
         }
         .await;
         let cleanup = isolated.close().await;
@@ -7669,29 +8366,13 @@ mod tests {
         assert_eq!(parent.status, "superseded");
         assert_eq!(parent.terminal_reason.as_deref(), Some("superseded"));
         assert!(!parent.user_interrupted);
-        assert!(
-            parent
-                .events
-                .iter()
-                .any(|event| event.kind == "run_state_changed")
-        );
-        let superseded_by: Option<String> = match &store {
-            ObservationStore::Sqlite(pool, _) => {
-                sqlx::query_scalar(
-                    "SELECT superseded_by FROM inference_run_observations WHERE id='parent'",
-                )
-                .fetch_one(pool)
-                .await?
-            }
-            ObservationStore::Postgres(pool, _) => {
-                sqlx::query_scalar(
-                    "SELECT superseded_by FROM inference_run_observations WHERE id='parent'",
-                )
-                .fetch_one(pool)
-                .await?
-            }
-        };
-        assert_eq!(superseded_by.as_deref(), Some("child"));
+        let supersession = parent
+            .events
+            .iter()
+            .find(|e| e.kind == "run_state_changed")
+            .unwrap();
+        assert_eq!(supersession.payload["superseded_by"], "child");
+        assert_eq!(supersession.payload["status"], "superseded");
         assert_eq!(
             detail
                 .runs
@@ -8040,7 +8721,6 @@ mod tests {
                 },
                 20,
                 None,
-                None,
             )
             .await?;
         let (bg_after, last_active): (i64, i64) = sqlx::query_as(
@@ -8049,6 +8729,635 @@ mod tests {
         .fetch_one(&pool)
         .await?;
         assert_eq!((bg_after, last_active), (0, 20));
+
+        pool.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires STRAVIA_TEST_POSTGRES_URL pointing to an isolated test database"]
+    async fn postgres_batch_reads_own_writes_and_isolates_statement_errors() -> anyhow::Result<()> {
+        let url = std::env::var("STRAVIA_TEST_POSTGRES_URL")?;
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&url)
+            .await?;
+        let store = ObservationStore::Postgres(pool.clone(), FlightRecorderEngine::degraded());
+        let (writes, commit) = store
+            .with_batch(false, async {
+                // 临时表只能在当前连接读取，外部连接通过事务状态核对可见边界。
+                let xid: String = pg_write!(pool, |tx| {
+                    sqlx::query(
+                        "CREATE TEMP TABLE batch_events (sequence INT PRIMARY KEY) ON COMMIT DROP",
+                    )
+                    .execute(&mut *tx)
+                    .await?;
+                    let id = sqlx::query_scalar(
+                        "INSERT INTO batch_events VALUES (1) RETURNING pg_current_xact_id()::text",
+                    )
+                    .fetch_one(&mut *tx)
+                    .await?;
+                    Ok(id)
+                })?;
+                let state: String = sqlx::query_scalar("SELECT pg_xact_status($1::text::xid8)")
+                    .bind(&xid)
+                    .fetch_one(&pool)
+                    .await?;
+                assert_eq!(state, "in progress");
+                let first: i32 = pg_read!(pool, |conn| {
+                    sqlx::query_scalar("SELECT sequence FROM batch_events")
+                        .fetch_one(conn)
+                        .await?
+                });
+                assert_eq!(first, 1);
+                let invalid_read: anyhow::Result<i32> = async {
+                    Ok(pg_read!(pool, |conn| {
+                        sqlx::query_scalar("SELECT 1/0").fetch_one(conn).await?
+                    }))
+                }
+                .await;
+                assert!(invalid_read.is_err());
+                let duplicate: anyhow::Result<()> = pg_write!(pool, |tx| {
+                    sqlx::query("INSERT INTO batch_events VALUES (2), (1)")
+                        .execute(&mut *tx)
+                        .await?;
+                    Ok(())
+                });
+                assert!(duplicate.is_err());
+                pg_write!(pool, |tx| {
+                    sqlx::query("INSERT INTO batch_events VALUES (3)")
+                        .execute(&mut *tx)
+                        .await?;
+                    Ok(())
+                })?;
+                let ids: Vec<i32> = pg_read!(pool, |conn| {
+                    sqlx::query_scalar("SELECT sequence FROM batch_events ORDER BY sequence")
+                        .fetch_all(conn)
+                        .await?
+                });
+                assert_eq!(ids, [1, 3]);
+                Ok::<_, anyhow::Error>(xid)
+            })
+            .await;
+        let xid = writes?;
+        assert!(commit?);
+        let state: String = sqlx::query_scalar("SELECT pg_xact_status($1::text::xid8)")
+            .bind(&xid)
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(state, "committed");
+
+        // 故意在保存点里吞掉 SQL 错误，令 RELEASE 失败。驱动层的 COMMIT 可能返回
+        // ROLLBACK 完成标签；批边界必须拒绝发布，而不是将它当作成功。
+        let (writes, commit) = store
+            .with_batch(false, async {
+                let xid: String = pg_write!(pool, |tx| {
+                    Ok(sqlx::query_scalar("SELECT pg_current_xact_id()::text")
+                        .fetch_one(&mut *tx)
+                        .await?)
+                })?;
+                let unresolved: anyhow::Result<()> = async {
+                    pg_write!(pool, |tx| {
+                        assert!(sqlx::query("SELECT 1/0").execute(&mut *tx).await.is_err());
+                        Ok(())
+                    })
+                }
+                .await;
+                assert!(unresolved.is_err());
+                Ok::<_, anyhow::Error>(xid)
+            })
+            .await;
+        let xid = writes?;
+        assert!(commit.is_err());
+        let state: String = sqlx::query_scalar("SELECT pg_xact_status($1::text::xid8)")
+            .bind(&xid)
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(state, "aborted");
+        pool.close().await;
+        Ok(())
+    }
+
+    // 相同 Attempt ID 的补发不能吞掉新的 Turn，也不能挪动已登记的尝试归属。
+    async fn paired_start_scenario(store: &ObservationStore) -> anyhow::Result<()> {
+        let run = "paired-turns";
+        admit_tool_run(store, run, None, "owner").await?;
+        let (writes, commit) = store
+            .with_batch(true, async {
+                for (id, at) in [("first-turn", 40), ("next-turn", 10)] {
+                    let turn = RunEvent::ModelTurnStarted {
+                        model_turn_id: id.into(),
+                        retention_detached: false,
+                        route_id: "route".into(),
+                        route_purpose: None,
+                        model_display_name: None,
+                        estimated_input_tokens: Some(7),
+                    };
+                    let attempt = RunEvent::TargetAttemptStarted {
+                        model_turn_id: id.into(),
+                        attempt_id: "same-attempt".into(),
+                        target_id: "target".into(),
+                        backend_kind: crate::types::BackendKind::Provider,
+                        provider_id: Some(id.into()),
+                        provider_name: Some(id.into()),
+                        worker_id: None,
+                        worker_name: None,
+                        engine_id: None,
+                        route_purpose: None,
+                        upstream_model: "model".into(),
+                        protocol: "responses".into(),
+                        upstream_url: "http://localhost".into(),
+                        cost_basis: None,
+                    };
+                    store
+                        .persist_turn_start(
+                            run,
+                            run,
+                            TurnStart {
+                                turn: &turn,
+                                at,
+                                attempt: Some(&attempt),
+                                attempt_at: at + 1,
+                                leading: &[],
+                                input: None,
+                                input_at: at,
+                                tool_results: &[],
+                                tools_first: false,
+                            },
+                        )
+                        .await?
+                        .context("admitted run exists")?;
+                }
+                Ok::<_, anyhow::Error>(())
+            })
+            .await;
+        writes?;
+        assert!(commit?);
+        let sql = "SELECT m.id,a.provider_id,a.started_at,r.background_active,i.last_active_at,
+                       m.last_event_sequence=i.last_event_sequence
+                   FROM model_turn_observations m
+                   JOIN inference_run_observations r ON r.id=m.run_id
+                   JOIN interaction_observations i ON i.id=m.interaction_id
+                   LEFT JOIN target_attempt_observations a ON a.model_turn_id=m.id
+                   WHERE r.id='paired-turns' ORDER BY m.last_event_sequence";
+        type Snapshot = (String, Option<String>, Option<i64>, i64, i64, bool);
+        let rows: Vec<Snapshot> = match store {
+            ObservationStore::Sqlite(pool, _) => sqlx::query_as(sql).fetch_all(pool).await?,
+            ObservationStore::Postgres(pool, _) => sqlx::query_as(sql).fetch_all(pool).await?,
+        };
+        assert_eq!(
+            rows,
+            [
+                (
+                    "first-turn".into(),
+                    Some("first-turn".into()),
+                    Some(41),
+                    2,
+                    40,
+                    false
+                ),
+                ("next-turn".into(), None, None, 2, 40, true),
+            ]
+        );
+        Ok(())
+    }
+
+    async fn run_watermark_scenario(store: &ObservationStore) -> anyhow::Result<()> {
+        let content = RunEvent::ClientVisibleContent {
+            text: "later activity".into(),
+            parts: Vec::new(),
+            block_id: "watermark:item:0".into(),
+            item: Value::Null,
+            complete: true,
+        };
+        let (writes, commit) = store
+            .with_batch(true, async {
+                for id in ["wm-active", "wm-delivered", "wm-finished"] {
+                    admit_tool_run(store, id, None, "alice").await?;
+                    store.persist_run_event(id, id, &content, 42).await?;
+                }
+                let last = store
+                    .persist_run_event("wm-active", "wm-active", &content, 9)
+                    .await?
+                    .unwrap();
+                let delivery = store
+                    .persist_client_completion("wm-delivered", "wm-delivered", 7, false, None)
+                    .await?
+                    .unwrap();
+                assert_eq!(delivery.occurred_at, 42);
+                finish_scenario_run(store, "wm-finished", "wm-finished", "completed").await?;
+                Ok::<_, anyhow::Error>((last.sequence, delivery.sequence))
+            })
+            .await;
+        let (active, delivered) = writes?;
+        assert!(commit?);
+        let sql = "SELECT r.id,r.last_active_at,i.last_active_at,r.last_event_sequence,i.last_event_sequence,
+            r.finished_at, r.delivery_completed_at, e.occurred_at FROM inference_run_observations r
+            JOIN interaction_observations i ON i.id=r.interaction_id
+            JOIN observation_events e ON e.sequence=r.last_event_sequence
+            WHERE r.id IN ('wm-active','wm-delivered','wm-finished') ORDER BY r.id";
+        type Snapshot = (String, i64, i64, i64, i64, Option<i64>, Option<i64>, i64);
+        let rows: Vec<Snapshot> = match store {
+            ObservationStore::Sqlite(pool, _) => sqlx::query_as(sql).fetch_all(pool).await?,
+            ObservationStore::Postgres(pool, _) => sqlx::query_as(sql).fetch_all(pool).await?,
+        };
+        let finished = store.max_sequence().await?;
+        assert_eq!(
+            rows,
+            [
+                ("wm-active".into(), 42, 42, active, active, None, None, 9),
+                (
+                    "wm-delivered".into(),
+                    42,
+                    42,
+                    delivered,
+                    delivered,
+                    Some(7),
+                    Some(7),
+                    42
+                ),
+                (
+                    "wm-finished".into(),
+                    42,
+                    42,
+                    finished,
+                    finished,
+                    Some(3),
+                    Some(3),
+                    42
+                ),
+            ]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sqlite_watermarks_preserve_out_of_order_activity() -> anyhow::Result<()> {
+        let pool = crate::test_db::migrated_sqlite_pool().await?;
+        let store = ObservationStore::Sqlite(pool.clone(), FlightRecorderEngine::degraded());
+        paired_start_scenario(&store).await?;
+        run_watermark_scenario(&store).await?;
+        pool.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn activity_batch_preserves_reactivation_until_a_newer_status() -> anyhow::Result<()> {
+        let pool = crate::test_db::migrated_sqlite_pool().await?;
+        let store = ObservationStore::Sqlite(pool.clone(), FlightRecorderEngine::degraded());
+        for id in ["reactivated", "settled"] {
+            admit_tool_run(&store, id, None, "alice").await?;
+        }
+        let mut seed = pool.begin_write().await?;
+        sqlx::query("UPDATE inference_run_observations SET status='waiting_client'")
+            .execute(&mut *seed)
+            .await?;
+        sqlx::query("UPDATE interaction_observations SET status='waiting_client'")
+            .execute(&mut *seed)
+            .await?;
+        seed.commit().await?;
+        let (writes, commit) = store
+            .with_batch(true, async {
+                for id in ["reactivated", "settled"] {
+                    sqlite_write!(pool, |tx| {
+                        EventWrites::new(id, id)
+                            .flush_sqlite(
+                                &mut tx,
+                                Some(Progress::Refresh {
+                                    sequence: 10,
+                                    at: 30,
+                                    background_delta: 1,
+                                    input_sequence: Some(10),
+                                    defer_projection: true,
+                                }),
+                            )
+                            .await
+                    })?;
+                    // 更高序号、较早发生的时间及无状态更新都不能撤销前一命令。
+                    sqlite_write!(pool, |tx| {
+                        EventWrites::new(id, id)
+                            .flush_sqlite(
+                                &mut tx,
+                                Some(Progress::Activity {
+                                    sequence: 11,
+                                    at: 25,
+                                }),
+                            )
+                            .await?;
+                        finish_ordered_sqlite(&mut tx, id, 25, 11, false).await
+                    })?;
+                }
+                sqlite_write!(pool, |tx| {
+                    EventWrites::new("settled", "settled")
+                        .flush_sqlite(
+                            &mut tx,
+                            Some(Progress::Refresh {
+                                sequence: 12,
+                                at: 40,
+                                background_delta: -1,
+                                input_sequence: None,
+                                defer_projection: true,
+                            }),
+                        )
+                        .await
+                })
+            })
+            .await;
+        writes?;
+        commit?;
+        let rows: Vec<(String, i64, i64, i64)> = sqlx::query_as("SELECT status,last_active_at,last_event_sequence,input_sequence FROM interaction_observations ORDER BY id").fetch_all(&pool).await?;
+        assert_eq!(
+            rows,
+            [
+                ("running".into(), 30, 11, 10),
+                ("waiting_client".into(), 40, 12, 10)
+            ]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancelled_first_write_cannot_rewind_another_writers_cursor() -> anyhow::Result<()> {
+        let pool = crate::test_db::migrated_sqlite_pool().await?;
+        let store = ObservationStore::Sqlite(pool.clone(), FlightRecorderEngine::degraded());
+        let (writes, commit) = store
+            .with_batch(true, async {
+                let (allocated, ready) = tokio::sync::oneshot::channel();
+                let first = async {
+                    sqlite_write!(pool, |tx| {
+                        let _seq = next_sqlite(&mut tx).await?;
+                        allocated.send(()).unwrap();
+                        std::future::pending::<anyhow::Result<()>>().await
+                    })
+                };
+                tokio::select! {
+                    result = first => panic!("first write unexpectedly completed: {result:?}"),
+                    signal = ready => signal?,
+                }
+                // 新任务不继承当前批上下文，模拟另一个 writer 在两次获取写锁之间提交。
+                let other = store.clone();
+                let sequence = tokio::spawn(async move {
+                    admit_tool_run(&other, "other-one", None, "alice").await?;
+                    admit_tool_run(&other, "other-two", None, "alice").await?;
+                    other.max_sequence().await
+                })
+                .await??;
+                assert!(store.mark_observation_gap("other-one").await?);
+                Ok::<_, anyhow::Error>(sequence)
+            })
+            .await;
+        let sequence = writes?;
+        assert!(commit?);
+        assert_eq!(store.max_sequence().await?, sequence);
+        admit_tool_run(&store, "third", None, "alice").await?;
+        assert!(store.max_sequence().await? > sequence);
+        pool.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sqlite_batch_first_write_failure_rolls_back_and_later_savepoints_isolate()
+    -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let pool = crate::test_db::migrated_sqlite_file_pool(directory.path()).await?;
+        let store = ObservationStore::Sqlite(pool.clone(), FlightRecorderEngine::degraded());
+        let ((), commit_result) = store
+            .with_batch(true, async {
+                // 1) First write fails (missing interaction/run): outer tx must roll back cleanly.
+                let first_err = store
+                    .persist_ordered_run_events(
+                        "missing-interaction",
+                        "missing-run",
+                        &[(
+                            RunEvent::ClientVisibleContent {
+                                text: "ghost".into(),
+                                parts: Vec::new(),
+                                block_id: "b:item:0".into(),
+                                item: Value::Null,
+                                complete: true,
+                            },
+                            None,
+                            1,
+                        )],
+                        &[],
+                    )
+                    .await;
+                assert!(first_err.is_err());
+                assert!(
+                    !store.batch_hold_exceeded(Duration::ZERO),
+                    "rolled-back first write must clear opened_at_ns"
+                );
+
+                // 2) Next write succeeds (now opens outer tx cleanly) and is visible to in-batch reads.
+                admit_tool_run(&store, "batch-iso", None, "alice")
+                    .await
+                    .expect("admit in batch");
+                assert!(
+                    store
+                        .delivery_completed_at("batch-iso")
+                        .await
+                        .expect("in-batch read")
+                        .is_none()
+                );
+
+                // 3) Third write fails inside savepoint: must not roll back step 2.
+                let third_err = store
+                    .persist_ordered_run_events(
+                        "batch-iso",
+                        "missing-run-2",
+                        &[(
+                            RunEvent::ClientVisibleContent {
+                                text: "ghost-2".into(),
+                                parts: Vec::new(),
+                                block_id: "b:item:1".into(),
+                                item: Value::Null,
+                                complete: true,
+                            },
+                            None,
+                            2,
+                        )],
+                        &[],
+                    )
+                    .await;
+                assert!(third_err.is_err());
+            })
+            .await;
+        assert!(commit_result?);
+        let detail = store
+            .get_interaction("batch-iso", ForestQuery::default())
+            .await?;
+        assert!(
+            detail.is_some(),
+            "step 2 must survive step 3 savepoint rollback"
+        );
+        let events: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM observation_events WHERE interaction_id='missing-interaction'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(events, 0);
+        pool.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ordered_batch_interns_mixed_blocks_and_tools_and_skips_projection_signals()
+    -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let pool = crate::test_db::migrated_sqlite_file_pool(directory.path()).await?;
+        let store = ObservationStore::Sqlite(pool.clone(), FlightRecorderEngine::degraded());
+        admit_tool_run(&store, "mix-batch", None, "alice").await?;
+        store
+            .persist_run_events(
+                "mix-batch",
+                "mix-batch",
+                &[
+                    (
+                        RunEvent::ModelTurnStarted {
+                            retention_detached: false,
+                            model_turn_id: "mix-turn".into(),
+                            route_id: "route".into(),
+                            route_purpose: None,
+                            model_display_name: None,
+                            estimated_input_tokens: None,
+                        },
+                        None,
+                        2,
+                    ),
+                    (
+                        RunEvent::TargetAttemptStarted {
+                            model_turn_id: "mix-turn".into(),
+                            attempt_id: "mix-att".into(),
+                            target_id: "target".into(),
+                            backend_kind: crate::types::BackendKind::Provider,
+                            provider_id: Some("provider".into()),
+                            provider_name: Some("provider".into()),
+                            worker_id: None,
+                            worker_name: None,
+                            engine_id: None,
+                            route_purpose: None,
+                            upstream_model: "model".into(),
+                            protocol: "responses".into(),
+                            upstream_url: "http://localhost".into(),
+                            cost_basis: None,
+                        },
+                        None,
+                        3,
+                    ),
+                ],
+            )
+            .await?;
+
+        let emitted = store
+            .persist_ordered_run_events(
+                "mix-batch",
+                "mix-batch",
+                &[
+                    (
+                        RunEvent::GenerationAssociated {
+                            root_id: "gen-root".into(),
+                            parent_id: None,
+                            has_new_user: true,
+                        },
+                        None,
+                        4,
+                    ),
+                    (
+                        RunEvent::ModelThinking {
+                            model_turn_id: "mix-turn".into(),
+                            attempt_id: "mix-att".into(),
+                            text: "step-by-step".into(),
+                            parts: Vec::new(),
+                            block_id: "blk:item:0".into(),
+                            item: Value::Null,
+                            complete: true,
+                        },
+                        None,
+                        5,
+                    ),
+                    (
+                        RunEvent::ClientToolResult {
+                            tool_id: "call-1".into(),
+                            content: Value::String("tool-out".into()),
+                            is_error: false,
+                        },
+                        None,
+                        6,
+                    ),
+                    (RunEvent::ClientOutputCommitted, None, 7),
+                    (
+                        RunEvent::ClientVisibleContent {
+                            text: "final-answer".into(),
+                            parts: Vec::new(),
+                            block_id: "blk:item:1".into(),
+                            item: Value::Null,
+                            complete: true,
+                        },
+                        None,
+                        8,
+                    ),
+                    (
+                        RunEvent::DeliveryFinished {
+                            status: "completed".into(),
+                            reason: None,
+                        },
+                        None,
+                        9,
+                    ),
+                    (
+                        RunEvent::UsageConfirmed {
+                            model_turn_id: "mix-turn".into(),
+                            attempt_id: "mix-att".into(),
+                            usage: ConfirmedUsage {
+                                input_tokens: Some(42),
+                                output_tokens: Some(11),
+                                ..Default::default()
+                            },
+                        },
+                        None,
+                        10,
+                    ),
+                ],
+                &[],
+            )
+            .await?;
+        let kinds: Vec<&str> = emitted.iter().map(|e| e.kind.as_str()).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "model_thinking",
+                "client_tool_result",
+                "client_visible_content"
+            ]
+        );
+        let usage = store
+            .attempt_usage("mix-att")
+            .await?
+            .expect("usage recorded");
+        assert_eq!(usage.input_tokens, Some(42));
+        assert_eq!(usage.output_tokens, Some(11));
+
+        let detail = store
+            .get_interaction("mix-batch", ForestQuery::default())
+            .await?
+            .expect("interaction detail");
+        let run_events = &detail.runs[0].events;
+        let thinking = run_events
+            .iter()
+            .find(|e| e.kind == "model_thinking")
+            .expect("thinking event");
+        assert_eq!(thinking.payload["text"], "step-by-step");
+        let visible = run_events
+            .iter()
+            .find(|e| e.kind == "client_visible_content")
+            .expect("visible event");
+        assert_eq!(visible.payload["text"], "final-answer");
+        let tool = run_events
+            .iter()
+            .find(|e| e.kind == "client_tool_result")
+            .expect("tool result event");
+        assert_eq!(tool.payload["results"][0]["tool_id"], "call-1");
+        assert_eq!(tool.payload["results"][0]["content"], "tool-out");
 
         pool.close().await;
         Ok(())

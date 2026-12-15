@@ -9,6 +9,82 @@ use support::Captured;
 
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires STRAVIA_TEST_POSTGRES_URL"]
+async fn serial_writer_reuses_its_session_within_the_pool_budget()
+-> Result<(), Box<dyn std::error::Error>> {
+    let url = std::env::var("STRAVIA_TEST_POSTGRES_URL")?;
+    let captured = Captured::default();
+    let _subscriber = tracing::subscriber::set_default(captured.subscriber(&["stravia::sql"]));
+    for (max, min, general) in [(1, 0, 1), (4, 4, 4), (4, 1, 3)] {
+        let pool = stravia_sql::postgres::PgPoolOptions::new()
+            .max_connections(max)
+            .min_connections(min)
+            .connect_with_serial_writer(&url)
+            .await?;
+        let mut ordinary = Vec::new();
+        for _ in 0..general {
+            ordinary.push(pool.begin_write().await?);
+        }
+        // 主池饱和时保留通道应能独立推进；小池则必须和普通语句共享配额。
+        if general == max {
+            ordinary.pop().unwrap().commit().await?;
+        }
+        let mut tx = pool.begin_serial_write().await?;
+        stravia_sql::query("CREATE TEMP TABLE committed_fact (value INT NOT NULL)")
+            .execute(&mut *tx)
+            .await?;
+        stravia_sql::query("INSERT INTO committed_fact VALUES (8)")
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        let mut next = pool.begin_serial_write().await?;
+        let value: i32 = stravia_sql::query_scalar("SELECT value FROM committed_fact")
+            .fetch_one(&mut *next)
+            .await?;
+        assert_eq!(value, 8);
+        assert_eq!(pool.size(), general);
+        next.commit().await?;
+        drop(ordinary);
+        pool.close().await;
+        assert!(matches!(
+            pool.begin_serial_write().await,
+            Err(stravia_sql::Error::PoolClosed)
+        ));
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires STRAVIA_TEST_POSTGRES_URL"]
+async fn hot_postgres_checkout_cannot_inherit_cancelled_writes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let url = std::env::var("STRAVIA_TEST_POSTGRES_URL")?;
+    let captured = Captured::default();
+    let _subscriber = tracing::subscriber::set_default(captured.subscriber(&["stravia::sql"]));
+    for idle in [std::time::Duration::MAX, std::time::Duration::ZERO] {
+        let pool = stravia_sql::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .ping_after_idle(idle)
+            .connect(&url)
+            .await?;
+        stravia_sql::query("CREATE TEMP TABLE pending_write (amount BIGINT NOT NULL)")
+            .execute(&pool)
+            .await?;
+        let mut tx = pool.begin_write().await?;
+        stravia_sql::query("INSERT INTO pending_write VALUES (19)")
+            .execute(&mut *tx)
+            .await?;
+        drop(tx);
+        let count: i64 = stravia_sql::query_scalar("SELECT COUNT(*) FROM pending_write")
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(count, 0);
+        pool.close().await;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires STRAVIA_TEST_POSTGRES_URL"]
 async fn postgres_write_leases_preserve_database_lock_concurrency()
 -> Result<(), Box<dyn std::error::Error>> {
     let url =

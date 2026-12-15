@@ -22,9 +22,6 @@ macro_rules! referenced {
             ")",
             " OR EXISTS(SELECT 1 FROM observation_event_contents r WHERE r.content_id=",
             $c,
-            ")",
-            " OR EXISTS(SELECT 1 FROM observation_tool_results r WHERE r.content_id=",
-            $c,
             ")"
         )
     };
@@ -107,19 +104,24 @@ macro_rules! backend {
                     if let Some(scope) = scope {
                         return Ok(scope);
                     }
-                    let inserted: Option<i64> = {
-                        let mut query = sqlx::QueryBuilder::<$db>::new(
-                            "INSERT INTO content_scopes(principal) VALUES(",
-                        );
-                        query.push_bind(principal);
-                        query.push(") ON CONFLICT(principal) DO NOTHING RETURNING id");
-                        query.build_query_scalar().fetch_optional(&mut *connection).await?
-                    };
+                    let inserted = insert_scope(connection, principal).await?;
                     if let Some(scope) = inserted {
                         return Ok(scope);
                     }
                 }
                 anyhow::bail!("content scope could not be resolved")
+            }
+
+            async fn insert_scope(
+                connection: &mut $conn,
+                principal: &str,
+            ) -> anyhow::Result<Option<i64>> {
+                let mut query = sqlx::QueryBuilder::<$db>::new(
+                    "INSERT INTO content_scopes(principal) VALUES(",
+                );
+                query.push_bind(principal);
+                query.push(") ON CONFLICT(principal) DO NOTHING RETURNING id");
+                Ok(query.build_query_scalar().fetch_optional(&mut *connection).await?)
             }
 
             /// 只读的 scope 查询。
@@ -151,6 +153,27 @@ macro_rules! backend {
                 let positions = DigestPositions::new(contents);
                 let mut digests: Vec<ContentDigest> = positions.digests().collect();
                 digests.sort_unstable();
+                lookup_sorted(connection, scope, &digests, lock, &positions, &mut ids).await?;
+                Ok(ids)
+            }
+
+            fn bind_digests(query: &mut sqlx::QueryBuilder<$db>, digests: &[ContentDigest]) {
+                query.push(" AND digest IN (");
+                let mut list = query.separated(",");
+                for digest in digests {
+                    list.push_bind(digest.as_slice());
+                }
+                list.push_unseparated(")");
+            }
+
+            async fn lookup_sorted(
+                connection: &mut $conn,
+                scope: LookupScope<'_>,
+                digests: &[ContentDigest],
+                lock: bool,
+                positions: &DigestPositions,
+                ids: &mut [Option<i64>],
+            ) -> anyhow::Result<()> {
                 for chunk in digests.chunks(400) {
                     let mut query = sqlx::QueryBuilder::<$db>::new(
                         "SELECT id, digest FROM contents WHERE scope_id = ",
@@ -165,12 +188,7 @@ macro_rules! backend {
                                 .push(")");
                         }
                     }
-                    query.push(" AND digest IN (");
-                    let mut list = query.separated(",");
-                    for digest in chunk {
-                        list.push_bind(digest.as_slice());
-                    }
-                    list.push_unseparated(")");
+                    bind_digests(&mut query, chunk);
                     // 并发提交按固定摘要顺序取锁。
                     query.push(" ORDER BY digest");
                     if lock {
@@ -179,49 +197,117 @@ macro_rules! backend {
                     let rows: Vec<(i64, Vec<u8>)> =
                         query.build_query_as().fetch_all(&mut *connection).await?;
                     for (id, digest) in rows {
-                        positions.observe(&mut ids, &digest, id)?;
+                        positions.observe(ids, &digest, id)?;
                     }
                 }
-                Ok(ids)
+                Ok(())
             }
 
-            /// 事务内权威查找加缺失行插入。按输入位置返回 ID。
-            ///
-            /// 先复用（`FOR KEY SHARE`），再 `INSERT … ON CONFLICT DO NOTHING RETURNING id`。
-            /// 冲突但未返回的行用一条新的加锁查询重读；若该行已被 GC 删除，重读为空，
-            /// 重新插入。正确性不依赖捕获外键错误后重试。
+            /// 按 Principal 登记正文。调用方持有写事务；返回与输入同序的 ID，
+            /// 成功后释放正文缓冲。作用域竞争、编码或 SQL 错误交给调用方回滚。
+            pub(crate) async fn intern_principal(
+                connection: &mut $conn,
+                principal: &str,
+                contents: &mut [Content],
+            ) -> anyhow::Result<Vec<i64>> {
+                intern_scoped(connection, LookupScope::Principal(principal), contents).await
+            }
+
+            /// 事务内权威查找加缺失行插入。调用方已锁定 scope；按输入位置返回 ID。
+            /// 成功后释放正文缓冲；编码、SQL 或有界竞争重试失败时由调用方回滚。
             pub async fn intern(
                 connection: &mut $conn,
                 scope_id: i64,
                 contents: &mut [Content],
             ) -> anyhow::Result<Vec<i64>> {
-                let mut ids =
-                    lookup(connection, LookupScope::Id(scope_id), contents, true).await?;
+                intern_scoped(connection, LookupScope::Id(scope_id), contents).await
+            }
+
+            // 已有 scope 和第一批正文只走一次往返。先锁 scope 再锁正文；不能给
+            // LEFT JOIN 的可空侧直接加行锁，也不能把空 scope 与未命中正文混淆。
+            async fn lookup_principal(
+                connection: &mut $conn,
+                principal: &str,
+                digests: &[ContentDigest],
+                positions: &DigestPositions,
+                ids: &mut [Option<i64>],
+            ) -> anyhow::Result<Option<i64>> {
+                let mut query = sqlx::QueryBuilder::<$db>::new("");
+                if $key_share.is_empty() {
+                    // SQLite 已持有写租约，不需要为行锁物化中间结果。
+                    query.push("SELECT s.id, c.id, c.digest FROM content_scopes s LEFT JOIN contents c ON c.scope_id = s.id");
+                    bind_digests(&mut query, digests);
+                    query.push(" WHERE s.principal = ").push_bind(principal);
+                } else {
+                    query.push("WITH locked_scope AS (SELECT id FROM content_scopes WHERE principal = ");
+                    query.push_bind(principal).push($key_share);
+                    query.push("), hits AS (SELECT id, digest FROM contents WHERE scope_id = (SELECT id FROM locked_scope)");
+                    bind_digests(&mut query, digests);
+                    query.push(" ORDER BY digest").push($key_share);
+                    query.push(") SELECT s.id, h.id, h.digest FROM locked_scope s LEFT JOIN hits h ON true");
+                }
+                let rows: Vec<(i64, Option<i64>, Option<Vec<u8>>)> =
+                    query.build_query_as().fetch_all(&mut *connection).await?;
+                let scope = rows.first().map(|row| row.0);
+                for (_, id, digest) in rows {
+                    if let Some(id) = id {
+                        positions.observe(ids, &digest.context("missing content digest")?, id)?;
+                    }
+                }
+                Ok(scope)
+            }
+
+            async fn intern_scoped(
+                connection: &mut $conn,
+                scope: LookupScope<'_>,
+                contents: &mut [Content],
+            ) -> anyhow::Result<Vec<i64>> {
+                if contents.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let positions = DigestPositions::new(contents);
+                let mut ids = vec![None; contents.len()];
+                let mut digests: Vec<_> = positions.digests().collect();
+                digests.sort_unstable();
+                let mut remaining = digests.as_slice();
+                let scope_id = match scope {
+                    LookupScope::Id(id) => id,
+                    LookupScope::Principal(principal) => {
+                        let (first, rest) = remaining.split_at(remaining.len().min(400));
+                        match lookup_principal(connection, principal, first, &positions, &mut ids).await? {
+                            Some(id) => {
+                                remaining = rest;
+                                id
+                            }
+                            None => match insert_scope(connection, principal).await? {
+                                Some(id) => {
+                                    // 本事务刚创建的 scope 不可能已有正文。
+                                    remaining = &[];
+                                    id
+                                }
+                                // 其他事务刚创建 scope，重新锁定后查全批。
+                                None => resolve_scope(connection, principal).await?,
+                            },
+                        }
+                    }
+                };
+                let scope = LookupScope::Id(scope_id);
+                lookup_sorted(connection, scope, remaining, true, &positions, &mut ids).await?;
                 for (content, id) in contents.iter_mut().zip(&ids) {
                     if id.is_some() {
                         content.release();
                     }
                 }
+                if ids.iter().all(Option::is_some) {
+                    return Ok(ids.into_iter().map(|id| id.expect("all ids resolved")).collect());
+                }
                 prepare_missing(contents, &ids).await?;
-                let positions = DigestPositions::new(contents);
-
-                let mut unresolved: Vec<usize> = ids
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, id)| id.is_none().then_some(index))
-                    .collect();
-                // 有界重试只覆盖「重读后行已被 GC 删除」；不是外键错误重试。
+                // 复用首次查询的去重、排序结果；只将每个缺失摘要的一个代表交给插入。
+                let mut unique: Vec<_> = digests.iter().map(|key| positions.first[key])
+                    .filter(|&index| ids[index].is_none()).collect();
+                // 有界重试只覆盖「冲突后重读，行已被 GC 删除」；不是外键错误重试。
                 for _ in 0..4 {
-                    if unresolved.is_empty() {
-                        break;
-                    }
-                    // 固定插入顺序：并发写入方按相同摘要顺序取投机插入锁。
-                    let mut unique: Vec<usize> = unresolved.clone();
-                    unique.sort_unstable_by(|left, right| {
-                        contents[*left].digest.cmp(&contents[*right].digest)
-                    });
-                    unique.dedup_by(|left, right| contents[*left].digest == contents[*right].digest);
-                    for chunk in unique.chunks(200) {
+                    for chunk in unique.chunks(180) {
                         for index in chunk {
                             ensure!(
                                 contents[*index].encoded && !contents[*index].bytes.is_empty(),
@@ -236,7 +322,7 @@ macro_rules! backend {
                                 .push_bind(contents[*index].digest.as_slice())
                                 .push_bind(i64::from(format_code(contents[*index].format)))
                                 .push_bind(contents[*index].raw_len)
-                                .push_bind(contents[*index].bytes.as_slice());
+                                .push_bind(contents[*index].bytes.as_ref());
                         });
                         query.push(
                             " ON CONFLICT (scope_id, digest) DO NOTHING RETURNING id, digest",
@@ -249,44 +335,18 @@ macro_rules! backend {
                             positions.observe(&mut ids, &digest, id)?;
                         }
                     }
-                    unresolved = ids
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(index, id)| id.is_none().then_some(index))
-                        .collect();
-                    if unresolved.is_empty() {
+                    unique.retain(|&index| ids[index].is_none());
+                    if unique.is_empty() {
                         break;
                     }
-                    // 冲突行由一条新的加锁查询解析；若已被删除，下一轮重新插入。
-                    let mut keys: Vec<ContentDigest> = unresolved
-                        .iter()
-                        .map(|index| contents[*index].digest)
-                        .collect();
-                    keys.sort_unstable();
-                    keys.dedup();
-                    for chunk in keys.chunks(400) {
-                        let mut query = sqlx::QueryBuilder::<$db>::new(
-                            "SELECT id, digest FROM contents WHERE scope_id = ",
-                        );
-                        query.push_bind(scope_id).push(" AND digest IN (");
-                        let mut list = query.separated(",");
-                        for digest in chunk {
-                            list.push_bind(digest.as_slice());
-                        }
-                        list.push_unseparated(")");
-                        query.push(" ORDER BY digest");
-                        query.push($key_share);
-                        let rows: Vec<(i64, Vec<u8>)> =
-                            query.build_query_as().fetch_all(&mut *connection).await?;
-                        for (id, digest) in rows {
-                            positions.observe(&mut ids, &digest, id)?;
-                        }
+                    // 新语句快照下按同一顺序加锁；若已被删除，下一轮重新插入。
+                    digests.clear();
+                    digests.extend(unique.iter().map(|&index| contents[index].digest));
+                    lookup_sorted(connection, scope, &digests, true, &positions, &mut ids).await?;
+                    unique.retain(|&index| ids[index].is_none());
+                    if unique.is_empty() {
+                        break;
                     }
-                    unresolved = ids
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(index, id)| id.is_none().then_some(index))
-                        .collect();
                 }
                 let ids = ids
                     .into_iter()
@@ -402,12 +462,11 @@ macro_rules! backend {
                 if let Some(scope_id) = scope_id {
                     query.push(" AND scope_id = ").push_bind(scope_id);
                 } else if let Some(project) = project_id {
-                    query.push(" AND (EXISTS(SELECT 1 FROM observation_event_contents ec JOIN observation_events e ON e.sequence=ec.sequence JOIN interaction_observations i ON i.id=e.interaction_id WHERE ec.content_id=contents.id AND i.project_id=")
+                    query.push(" AND EXISTS(SELECT 1 FROM observation_event_contents ec JOIN observation_events e ON e.sequence=ec.sequence JOIN interaction_observations i ON i.id=e.interaction_id WHERE ec.content_id=contents.id AND i.project_id=")
                         .push_bind(project)
-                        .push(") OR EXISTS(SELECT 1 FROM observation_tool_results tr JOIN observation_events e ON e.sequence=tr.sequence JOIN interaction_observations i ON i.id=e.interaction_id WHERE tr.content_id=contents.id AND i.project_id=")
-                        .push_bind(project).push("))");
+                        .push(")");
                 } else {
-                    query.push(" AND (EXISTS(SELECT 1 FROM observation_event_contents ec JOIN observation_events e ON e.sequence=ec.sequence WHERE ec.content_id=contents.id AND e.interaction_id IS NOT NULL) OR EXISTS(SELECT 1 FROM observation_tool_results tr JOIN observation_events e ON e.sequence=tr.sequence WHERE tr.content_id=contents.id AND e.interaction_id IS NOT NULL))");
+                    query.push(" AND EXISTS(SELECT 1 FROM observation_event_contents ec JOIN observation_events e ON e.sequence=ec.sequence WHERE ec.content_id=contents.id AND e.interaction_id IS NOT NULL)");
                 }
                 query.push(" ORDER BY id");
                 Ok(query.build_query_as().fetch_all(&mut *connection).await?)

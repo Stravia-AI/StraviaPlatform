@@ -165,6 +165,23 @@ pub(crate) struct IsolatedPostgresSchema {
     base_url: String,
 }
 
+// 空测试 schema 无历史内容要转换，但与 turn_chain::upgrade 一样，必须在
+// 0033 删除旧节点之前移除 0007 为迁移保留的旧引用表及其外键。
+async fn migrate_empty_postgres(pool: &PgPool) -> anyhow::Result<()> {
+    let migrations = POSTGRES_MIGRATOR.migrations.as_ref();
+    let prefix = migrations.partition_point(|migration| migration.version < 33);
+    let prepare = sqlx::migrate::Migrator {
+        migrations: std::borrow::Cow::Borrowed(&migrations[..prefix]),
+        ..sqlx::migrate::Migrator::DEFAULT
+    };
+    prepare.run(pool.migration_pool()).await?;
+    sqlx::raw_sql("DROP TABLE turn_chain_legacy_refs; DROP TABLE turn_chain_legacy_contents;")
+        .execute(pool)
+        .await?;
+    POSTGRES_MIGRATOR.run(pool.migration_pool()).await?;
+    Ok(())
+}
+
 impl IsolatedPostgresSchema {
     pub async fn connect_latest(
         url: &str,
@@ -195,10 +212,10 @@ impl IsolatedPostgresSchema {
                 return Err(error.into());
             }
         };
-        if let Err(error) = POSTGRES_MIGRATOR.run(pool.migration_pool()).await {
+        if let Err(error) = migrate_empty_postgres(&pool).await {
             pool.close().await;
             Self::drop_schema_best_effort(&base_url, &schema).await;
-            return Err(error.into());
+            return Err(error);
         }
         Ok(Self {
             pool,

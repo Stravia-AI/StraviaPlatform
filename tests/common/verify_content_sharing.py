@@ -32,11 +32,12 @@ QUERIES = {
         "FROM contents c "
         "LEFT JOIN (SELECT DISTINCT content_id AS c FROM turn_node_contents) t ON t.c = c.id "
         "LEFT JOIN (SELECT DISTINCT content_id AS c FROM history_marker_contents) m ON m.c = c.id "
-        "LEFT JOIN (SELECT content_id AS c FROM observation_event_contents UNION SELECT content_id FROM observation_tool_results) o ON o.c = c.id "
+        "LEFT JOIN (SELECT DISTINCT content_id AS c FROM observation_event_contents) o ON o.c = c.id "
         "GROUP BY 1, 2, 3 ORDER BY 1, 2, 3"),
     "reference_rows": (
         "SELECT (SELECT COUNT(*) FROM turn_node_contents), (SELECT COUNT(*) FROM history_marker_contents), "
-        "(SELECT COUNT(*) FROM observation_event_contents), (SELECT COUNT(*) FROM observation_tool_results)"),
+        "(SELECT COUNT(*) FROM observation_event_contents WHERE tool_id IS NULL), "
+        "(SELECT COUNT(*) FROM observation_event_contents WHERE tool_id IS NOT NULL)"),
     "content_bytes": "SELECT COALESCE(SUM(length(body)), 0), COALESCE(SUM(raw_len), 0) FROM contents",
 }
 

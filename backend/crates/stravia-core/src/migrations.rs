@@ -1,3 +1,4 @@
+mod observation_facts;
 mod project_key_usage;
 
 use std::borrow::Cow;
@@ -185,7 +186,7 @@ async fn ensure_sqlite_foreign_keys(
 
 /// 已审查外键策略的 SQLite 迁移版本上界；新增迁移必须审查后推进该常量，
 /// 若涉及重建被外键引用的父表，须同时登记到 `SQLITE_FK_REBUILD_VERSIONS`。
-const SQLITE_FK_POLICY_AUDITED_THROUGH: i64 = 88;
+const SQLITE_FK_POLICY_AUDITED_THROUGH: i64 = 93;
 /// 需要关闭外键约束并在迁移前后做全库 `PRAGMA foreign_key_check` 审计的重构/重建迁移。
 const SQLITE_FK_REBUILD_VERSIONS: &[i64] = &[2, 7, 8, 12, 24, 32, 33, 37, 38, 40, 72];
 
@@ -214,6 +215,10 @@ fn sqlite_migration_keeps_foreign_keys(migration: &sqlx::migrate::Migration) -> 
     // 86 仅转换 settings 与 projects 中的媒体生成 JSON，不修改表结构或外键；
     // 87 仅给 api_keys 追加默认关闭的历史回看布尔列并约束取值，不重建父表；
     // 88 扩展用量源视图并回填项目密钥交叉桶，不重建父表；
+    // 89 改写统计来源视图与等待超时索引，保留历史桶与检查点，不修改表或外键；
+    // 90 归并无外键的模型分解检查点，原汇总表转为归档；来源父表与既有外键不变；
+    // 91 新增事实列和升级游标；92 仅移除无入站引用的旧子表、非键列与游标，父表主键及外键不变；
+    // 93 新增仅在写事务内使用的批标记和来源表，替换统计触发器，不重建已有数据表；
     // 其余已审查的非重建迁移不删除或重建父表，始终保持外键约束开启。
     // 新迁移须审查后推进 SQLITE_FK_POLICY_AUDITED_THROUGH；未知 SQL 不凭版本号继承已审核 SQL 的检查策略。
     if migration.version < 1
@@ -634,7 +639,40 @@ pub async fn run_sqlite_migrator(
         ensure_sqlite_foreign_keys(pinned.connection()).await?;
         project_key_usage::sqlite(pinned.connection()).await?;
     }
+    // 0090 归并历史检查点，0092 构建可见项和工具索引。只在升级连接上让排序使用临时文件；
+    // 失败或取消时 pinned 关闭连接，成功时恢复调用方配置，正常启动不切换。
+    let migrate_facts = runner.version_exists(92) && last_applied < 92;
+    let spill = migrate_facts || (runner.version_exists(90) && last_applied < 90);
+    let temp_store: i64 = if spill {
+        let mode = sqlx::query_scalar("PRAGMA temp_store")
+            .fetch_one(pinned.connection())
+            .await?;
+        if mode != 1 {
+            sqlx::query("PRAGMA temp_store=FILE")
+                .execute(pinned.connection())
+                .await?;
+        }
+        mode
+    } else {
+        1
+    };
+    if migrate_facts {
+        runner
+            .run_direct(Some(91), pinned.connection(), false)
+            .await?;
+        report("observation_data", "Migrating observation records", 0, None);
+        observation_facts::sqlite(pinned.connection()).await?;
+    }
     runner.run_direct(None, pinned.connection(), false).await?;
+    if temp_store != 1 {
+        sqlx::query(if temp_store == 2 {
+            "PRAGMA temp_store=MEMORY"
+        } else {
+            "PRAGMA temp_store=DEFAULT"
+        })
+        .execute(pinned.connection())
+        .await?;
+    }
     report("migration_verify", "Verifying database integrity", 0, None);
     if requires_rebuild {
         let violations: Vec<(String, i64, String, i64)> =
@@ -892,6 +930,11 @@ pub async fn run_postgres_migrator(
     if runner.version_exists(88) && last_applied < 88 {
         runner.run_direct(Some(87), &mut *connection, false).await?;
         project_key_usage::postgres(&mut connection).await?;
+    }
+    if runner.version_exists(92) && last_applied < 92 {
+        runner.run_direct(Some(91), &mut *connection, false).await?;
+        report("observation_data", "Migrating observation records", 0, None);
+        observation_facts::postgres(&mut connection).await?;
     }
     runner.run_direct(None, &mut *connection, false).await?;
     report(
@@ -1374,6 +1417,266 @@ mod tests {
             .await
             .expect("cached prefix SQLite file");
         sqlite_file_pool(directory).await
+    }
+
+    // 同一序号的工具引用跨批；最后一个与普通引用冲突。首批必须可恢复，
+    // 失败批不能推进游标或丢弃旧表，纠正源数据后不得重复第一批的引用。
+    macro_rules! observation_fact_fixture {
+        ($test:ident, $pool:ty, $migrate:ident) => {
+            async fn $test(pool: &$pool) -> anyhow::Result<()> {
+                sqlx::raw_sql(r#"
+                    INSERT INTO interaction_observations(id,principal,root_id,root_run_id,first_route_id,status,started_at,last_active_at)
+                        VALUES('i','alice','i','r','route','failed',10,20);
+                    INSERT INTO inference_run_observations(id,interaction_id,ingress_protocol,route_id,status,debug_enabled,started_at,last_active_at,
+                        inferred_retry,grouping_reason,diagnostic_source_run_id,has_new_user,superseded_by,failure_json)
+                        VALUES('r','i','responses','route','superseded',FALSE,10,20,TRUE,'retry','p',TRUE,'child','{"code":"sample"}');
+                    INSERT INTO observation_events(sequence,occurred_at,interaction_id,run_id,kind) VALUES
+                        (0,10,'i','r','run_admitted'),(1,11,'i','r','model_thinking'),(2,12,'i','r','client_tool_result'),
+                        (3,13,'i','r','request_failed'),(4,14,'i','r','run_state_changed'),(5,15,'i','r','client_tool_result');
+                    INSERT INTO observation_blocks(sequence,interaction_id,run_id,model_turn_id,attempt_id,item_ordinal,channel,complete)
+                        VALUES(1,'i','r','turn','attempt',7,'thinking',FALSE);
+                    INSERT INTO content_scopes(id,principal) VALUES(99,'alice');
+                "#).execute(pool).await?;
+                let body = crate::storage_codec::encode(b"body".as_slice().into())?;
+                sqlx::query("INSERT INTO contents(id,scope_id,digest,format,raw_len,body) VALUES(99,99,$1,0,4,$2)")
+                    .bind(vec![0u8;32]).bind(body).execute(pool).await?;
+                sqlx::raw_sql("INSERT INTO observation_event_contents(sequence,ordinal,content_id) VALUES(1,0,99),(5,0,99);
+                    WITH RECURSIVE ids(n) AS (SELECT 0 UNION ALL SELECT n+1 FROM ids WHERE n < 404)
+                    INSERT INTO observation_tool_results(sequence,ordinal,tool_id,is_error,content_id)
+                    SELECT 2,n,'call',n=404,99 FROM ids;
+                    INSERT INTO observation_tool_results(sequence,ordinal,tool_id,is_error,content_id) VALUES(5,0,'conflict',FALSE,99);")
+                    .execute(pool).await?;
+                assert!($migrate(pool,None).await.is_err());
+                let done: i64 = sqlx::query_scalar("SELECT completed FROM observation_fact_cursor WHERE source=2").fetch_one(pool).await?;
+                assert!(done > 0 && done < 405);
+                let retained:i64 = sqlx::query_scalar("SELECT COUNT(*) FROM observation_tool_results").fetch_one(pool).await?;
+                assert_eq!(retained,406);
+                let copied:i64 = sqlx::query_scalar("SELECT COUNT(*) FROM observation_event_contents WHERE sequence=2").fetch_one(pool).await?;
+                assert_eq!(copied,done);
+                sqlx::query("DELETE FROM observation_event_contents WHERE sequence=5").execute(pool).await?;
+                // 只有普通引用、没有旧工具结果行的事件不会经过工具迁移循环。
+                sqlx::raw_sql("INSERT INTO observation_events(sequence,occurred_at,interaction_id,run_id,kind)
+                    VALUES(6,16,'i','r','client_tool_result');
+                    INSERT INTO observation_event_contents(sequence,ordinal,content_id) VALUES(6,0,99);")
+                    .execute(pool).await?;
+                let error = $migrate(pool,None).await.expect_err("invalid reference must block cutover");
+                assert!(format!("{error:#}").contains("sequence 6"), "{error:#}");
+                let retained:i64 = sqlx::query_scalar("SELECT COUNT(*) FROM observation_tool_results").fetch_one(pool).await?;
+                assert_eq!(retained,406);
+                sqlx::query("DELETE FROM observation_event_contents WHERE sequence=6").execute(pool).await?;
+                $migrate(pool,None).await?;
+                $migrate(pool,None).await?;
+                let refs:(i64,i64) = sqlx::query_as("SELECT COUNT(*), COUNT(CASE WHEN ordinal=404 AND is_error THEN 1 END)
+                    FROM observation_event_contents WHERE tool_id='call' AND sequence=2 AND content_id=99").fetch_one(pool).await?;
+                assert_eq!(refs,(405,1));
+                let block:(String,String,i64,bool) = sqlx::query_as("SELECT model_turn_id,attempt_id,item_ordinal,complete FROM observation_events WHERE sequence=1")
+                    .fetch_one(pool).await?;
+                assert_eq!(block,("turn".into(),"attempt".into(),7,false));
+                // 当前 Run 投影改变不应改写旧快照。
+                sqlx::query("UPDATE inference_run_observations SET status='completed',failure_json=NULL WHERE id='r'").execute(pool).await?;
+                let rows:Vec<Vec<u8>> = sqlx::query_scalar("SELECT attrs FROM observation_events WHERE sequence IN (0,3,4) ORDER BY sequence").fetch_all(pool).await?;
+                let payloads:Vec<serde_json::Value> = rows.iter().map(|bytes| -> anyhow::Result<_> {
+                    Ok(serde_json::from_slice(&crate::storage_codec::decode(bytes)?)?)
+                }).collect::<anyhow::Result<_>>()?;
+                assert_eq!(payloads, [serde_json::json!({"inferred_retry":true,"has_new_user":true,"grouping_reason":"retry","diagnostic_source_run_id":"p"}),
+                    serde_json::json!({"error":{"code":"sample"}}),serde_json::json!({"status":"superseded","superseded_by":"child"})]);
+                for sql in ["UPDATE observation_events SET kind='changed' WHERE sequence=0",
+                    "UPDATE observation_event_contents SET tool_id='different' WHERE sequence=2"] {
+                    let error=sqlx::query(sql).execute(pool).await.expect_err("committed facts must be immutable");
+                    assert!(error.to_string().contains("immutable"),"{error}");
+                }
+                sqlx::query("DELETE FROM interaction_observations WHERE id='i'").execute(pool).await?;
+                let refs:i64=sqlx::query_scalar("SELECT COUNT(*) FROM observation_event_contents").fetch_one(pool).await?;
+                assert_eq!(refs,0);
+                Ok(())
+            }
+        };
+    }
+    observation_fact_fixture!(sqlite_upgrade_facts, sqlx::SqlitePool, migrate_sqlite);
+    observation_fact_fixture!(postgres_upgrade_facts, sqlx::PgPool, migrate_postgres);
+
+    #[tokio::test]
+    async fn sqlite_observation_fact_upgrade_resumes_after_conflict() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let pool = sqlite_file_pool_through(directory.path(), 90).await;
+        sqlite_upgrade_facts(&pool).await
+    }
+
+    #[tokio::test]
+    async fn postgres_observation_fact_upgrade_resumes_after_conflict() -> anyhow::Result<()> {
+        let Some(url) = std::env::var("STRAVIA_TEST_POSTGRES_URL")
+            .ok()
+            .or_else(|| std::env::var("DB_URL").ok())
+        else {
+            return Ok(());
+        };
+        let isolated = crate::test_support::IsolatedPostgresSchema::connect_through(
+            &url,
+            "upgrade_facts",
+            90,
+            2,
+        )
+        .await?;
+        let result = tokio::spawn({
+            let pool = isolated.pool.clone();
+            async move { postgres_upgrade_facts(&pool).await }
+        })
+        .await;
+        isolated.close().await?;
+        result?
+    }
+
+    // 相同来源在独立提交、同一批和保存点回滚后必须给出完全相同的贡献。
+    // 两个请求共用 Provider、Key 和模型；第二次尝试覆盖同一桶，迟到用量含真零。
+    const USAGE_RUNS: &str = "
+        INSERT INTO interaction_observations(id,principal,api_key_id,api_key_name,root_id,root_run_id,first_route_id,status,started_at,last_active_at)
+          VALUES('i1','p','k','Key','i1','r1','m','running',899990,899990),('i2','p','k','Key','i2','r2','m','running',899991,899991);
+        INSERT INTO inference_run_observations(id,interaction_id,ingress_protocol,route_id,status,debug_enabled,started_at,last_active_at)
+          VALUES('r1','i1','responses','m','running',FALSE,899990,899990),('r2','i2','responses','m','running',FALSE,899991,899991);
+        UPDATE interaction_observations SET project_id='p', project_name='Project' WHERE id='i2';";
+    const USAGE_STARTS: &str = "
+        INSERT INTO model_turn_observations(id,run_id,interaction_id,route_id,model_display_name,api_key_id,api_key_name,status,started_at,last_event_sequence)
+          VALUES('t1','r1','i1','m','model','k','Key','running',899992,1),('t2','r2','i2','m','renamed','k','New Key','running',899993,2);
+        INSERT INTO target_attempt_observations(id,model_turn_id,run_id,interaction_id,target_id,provider_id,provider_name,upstream_model,protocol,status,started_at,last_event_sequence)
+          VALUES('a1','t1','r1','i1','target','provider','Provider','model','responses','running',899994,3),
+                ('a2','t2','r2','i2','target','provider','New Provider','model','responses','running',899996,4);
+        SAVEPOINT abandoned;
+        UPDATE target_attempt_observations SET status='completed',output_tokens=999,finished_at=900001 WHERE id='a2';
+        ROLLBACK TO SAVEPOINT abandoned;
+        RELEASE SAVEPOINT abandoned;";
+    const USAGE_RETRY: &str = "
+        UPDATE target_attempt_observations SET status='failed',error_source='upstream',duration_ms=2,finished_at=899996 WHERE id='a1';
+        INSERT INTO target_attempt_observations(id,model_turn_id,run_id,interaction_id,target_id,provider_id,provider_name,upstream_model,protocol,status,started_at,last_event_sequence)
+          VALUES('a3','t1','r1','i1','target','provider','Provider','model','responses','running',900001,5);
+        UPDATE target_attempt_observations SET status='completed',finished_at=900012,duration_ms=16,usage_recorded=TRUE,
+          input_tokens=10,output_tokens=8,cache_read_tokens=0,billing_state='charged',billing_usd_nanos=100 WHERE id='a2';
+        UPDATE target_attempt_observations SET status='completed',finished_at=900015,duration_ms=14,usage_recorded=TRUE,
+          input_tokens=5,cache_read_tokens=1,output_tokens=0 WHERE id='a3';
+        UPDATE model_turn_observations SET finished_at=900016,status='completed';
+        UPDATE inference_run_observations SET finished_at=900017,status='completed';
+        UPDATE target_attempt_observations SET output_tokens=0,cache_write_tokens=3 WHERE id='a2';";
+
+    macro_rules! usage_batch_fixture {
+        ($name:ident, $pool:ty, $migrate:ident) => {
+            async fn $name(pool: &$pool) -> anyhow::Result<()> {
+                sqlx::query("INSERT INTO api_keys(id,token,name) VALUES('k','test','Key')").execute(pool).await?;
+                let mut initial=pool.begin().await?;
+                for sql in [USAGE_RUNS, USAGE_STARTS, USAGE_RETRY] {
+                    sqlx::raw_sql(sql).execute(&mut *initial).await?;
+                }
+                initial.commit().await?;
+                sqlx::raw_sql("CREATE TABLE expected_checkpoints AS SELECT * FROM stats_usage_checkpoints;
+                    CREATE TABLE expected_buckets AS SELECT * FROM stats_usage_buckets;").execute(pool).await?;
+                $migrate(pool,None).await?;
+                for phase in ["upgrade", "immediate", "batched"] {
+                    if phase != "upgrade" {
+                        let mut tx = pool.begin().await?;
+                        sqlx::raw_sql("DELETE FROM interaction_observations; DELETE FROM stats_usage_buckets;
+                            DELETE FROM api_key_spend;").execute(&mut *tx).await?;
+                        if phase == "batched" {
+                            sqlx::query("INSERT INTO stats_usage_batch(id) VALUES(1)").execute(&mut *tx).await?;
+                        }
+                        for sql in [USAGE_RUNS, USAGE_STARTS, USAGE_RETRY] {
+                            sqlx::raw_sql(sql).execute(&mut *tx).await?;
+                        }
+                        let charged: i64 = sqlx::query_scalar("SELECT spent_usd_unconverted_nanos FROM api_key_spend WHERE api_key_id='k'")
+                            .fetch_one(&mut *tx).await?;
+                        assert_eq!(charged, 100, "spend must be visible before projecting stats");
+                        if phase == "batched" {
+                            sqlx::query("DELETE FROM stats_usage_batch WHERE id=1").execute(&mut *tx).await?;
+                        }
+                        tx.commit().await?;
+                    }
+                    for query in [
+                        "SELECT COUNT(*) FROM (SELECT * FROM stats_usage_checkpoints EXCEPT SELECT * FROM expected_checkpoints) diff",
+                        "SELECT COUNT(*) FROM (SELECT * FROM expected_checkpoints EXCEPT SELECT * FROM stats_usage_checkpoints) diff",
+                        "SELECT COUNT(*) FROM (SELECT * FROM stats_usage_buckets EXCEPT SELECT * FROM expected_buckets) diff",
+                        "SELECT COUNT(*) FROM (SELECT * FROM expected_buckets EXCEPT SELECT * FROM stats_usage_buckets) diff",
+                        "SELECT COUNT(*) FROM stats_usage_batch_sources",
+                    ] {
+                        let diff:i64=sqlx::query_scalar(query).fetch_one(pool).await?;
+                        assert_eq!(diff,0,"{phase}: {query}");
+                    }
+                }
+                // 误提前提交时，延迟外键必须阻止半批状态逃出写事务。
+                let mut tx=pool.begin().await?;
+                sqlx::query("INSERT INTO stats_usage_batch(id) VALUES(1)").execute(&mut *tx).await?;
+                sqlx::query("UPDATE target_attempt_observations SET output_tokens=42 WHERE id='a2'").execute(&mut *tx).await?;
+                let failed=tx.commit().await.expect_err("unsettled usage batch must not commit");
+                assert!(failed.as_database_error().is_some_and(|error| error.is_foreign_key_violation()),"{failed}");
+                let output:i64 = sqlx::query_scalar("SELECT output_tokens FROM target_attempt_observations WHERE id='a2'").fetch_one(pool).await?;
+                assert_eq!(output,0);
+
+                // 准入已提交且尚无后端；中断通知可能先于首试到达，不能重复增加后端请求。
+                let mut tx = pool.begin().await?;
+                sqlx::raw_sql("DELETE FROM interaction_observations; DELETE FROM stats_usage_buckets;").execute(&mut *tx).await?;
+                sqlx::raw_sql(USAGE_RUNS).execute(&mut *tx).await?;
+                sqlx::raw_sql("INSERT INTO stats_usage_batch(id) VALUES(1);
+                    UPDATE inference_run_observations SET terminal_reason='user_interrupted' WHERE id='r1';").execute(&mut *tx).await?;
+                sqlx::raw_sql(USAGE_STARTS).execute(&mut *tx).await?;
+                sqlx::query("DELETE FROM stats_usage_batch WHERE id=1").execute(&mut *tx).await?;
+                let requests: i64 = sqlx::query_scalar("SELECT request_count FROM stats_usage_buckets WHERE scope='provider' AND identity='provider'")
+                    .fetch_one(&mut *tx).await?;
+                assert_eq!(requests, 2);
+
+                // 第一个来源的迟到修订改回旧值，净差额为零，但最后一次写入仍决定名称。
+                sqlx::raw_sql("UPDATE target_attempt_observations SET status='completed',output_tokens=7,finished_at=900008 WHERE id='a1';
+                    UPDATE target_attempt_observations SET status='completed',output_tokens=8,finished_at=900009 WHERE id='a2';
+                    INSERT INTO stats_usage_batch(id) VALUES(1);
+                    UPDATE target_attempt_observations SET output_tokens=9 WHERE id='a1';
+                    UPDATE target_attempt_observations SET output_tokens=7 WHERE id='a1';
+                    DELETE FROM stats_usage_batch WHERE id=1;").execute(&mut *tx).await?;
+                let last: (String, i64) = sqlx::query_as("SELECT label,output_tokens_sum FROM stats_usage_buckets WHERE scope='provider' AND identity='provider'")
+                    .fetch_one(&mut *tx).await?;
+                assert_eq!(last, ("Provider".into(), 15));
+
+                // Run 先结束，之后才报告缺口；后续缺口刷新前不能追溯改写收尾时可见的证据。
+                sqlx::raw_sql("INSERT INTO stats_usage_batch(id) VALUES(1);
+                    UPDATE inference_run_observations SET status='completed',finished_at=900015 WHERE id='r2';
+                    UPDATE interaction_observations SET observation_gap=TRUE WHERE id='i2';
+                    DELETE FROM stats_usage_batch WHERE id=1;").execute(&mut *tx).await?;
+                let known: i64 = sqlx::query_scalar("SELECT recovery_known_request_count FROM stats_usage_checkpoints WHERE source_id='r2' AND scope='project'")
+                    .fetch_one(&mut *tx).await?;
+                assert_eq!(known, 1);
+                tx.rollback().await?;
+                Ok(())
+            }
+        };
+    }
+    usage_batch_fixture!(sqlite_batch_projection, sqlx::SqlitePool, migrate_sqlite);
+    usage_batch_fixture!(postgres_batch_projection, sqlx::PgPool, migrate_postgres);
+
+    #[tokio::test]
+    async fn sqlite_usage_batch_matches_pre_upgrade_and_rejects_partial_commit()
+    -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let pool = sqlite_file_pool_through(directory.path(), 92).await;
+        sqlite_batch_projection(&pool).await
+    }
+
+    #[tokio::test]
+    async fn postgres_usage_batch_matches_pre_upgrade_and_rejects_partial_commit()
+    -> anyhow::Result<()> {
+        let Some(url) = std::env::var("STRAVIA_TEST_POSTGRES_URL")
+            .ok()
+            .or_else(|| std::env::var("DB_URL").ok())
+        else {
+            return Ok(());
+        };
+        let isolated = crate::test_support::IsolatedPostgresSchema::connect_through(
+            &url,
+            "batch_usage",
+            92,
+            2,
+        )
+        .await?;
+        let result = tokio::spawn({
+            let pool = isolated.pool.clone();
+            async move { postgres_batch_projection(&pool).await }
+        })
+        .await;
+        isolated.close().await?;
+        result?
     }
 
     macro_rules! usage_pair_fixture {

@@ -3,10 +3,10 @@ use std::{borrow::Cow, cell::RefCell};
 use anyhow::{Context, ensure};
 
 const VERSION: u8 = 1;
-const TRAILER_BYTES: usize = 14;
+pub(crate) const TRAILER_BYTES: usize = 14;
 const RAW: u8 = 0;
 const ZSTD: u8 = 1;
-const MIN_COMPRESS_BYTES: usize = 128;
+pub(crate) const MIN_COMPRESS_BYTES: usize = 128;
 
 thread_local! {
     // 上下文在线程间不共享，避免热写入重复创建 zstd 工作区或争用全局锁。

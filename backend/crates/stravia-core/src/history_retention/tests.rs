@@ -1984,9 +1984,9 @@ async fn nothing_is_left_behind_once_every_floor_has_passed(fx: Fixture) {
         "interaction_observations",
         "inference_run_observations",
         "observation_events",
-        "observation_blocks",
+        "observation_events WHERE item_ordinal IS NOT NULL",
         "observation_event_contents",
-        "observation_tool_results",
+        "observation_event_contents WHERE tool_id IS NOT NULL",
     ] {
         assert!(
             fx.count(table).await > 0,
@@ -2014,9 +2014,7 @@ async fn nothing_is_left_behind_once_every_floor_has_passed(fx: Fixture) {
         "inference_run_observations",
         "rejected_request_observations",
         "observation_events",
-        "observation_blocks",
         "observation_event_contents",
-        "observation_tool_results",
         "contents",
         "content_scopes",
     ]

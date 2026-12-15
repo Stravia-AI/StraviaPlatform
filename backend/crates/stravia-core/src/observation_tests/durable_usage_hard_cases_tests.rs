@@ -334,6 +334,20 @@ async fn retention_and_failed_clear(
         Some(67)
     );
     db.remove_fault("stats_usage_buckets").await?;
+    // 回收和归档同事务：失败不得丢失可修订的贡献，重试也不能重复入账。
+    const MODEL_OUTPUT: &str = "SELECT CAST(SUM(output_tokens_sum) AS BIGINT) FROM stats_model_breakdown_buckets WHERE filter_scope='api_key' AND filter_id='key' AND model_kind='route'";
+    let before_clear = db.scalar(MODEL_OUTPUT).await?;
+    assert_eq!(before_clear, 67);
+    db.install_fault("stats_model_breakdown_archive", "INSERT")
+        .await?;
+    assert!(observation.purge_clear_rows().await.is_err());
+    assert_eq!(db.scalar(MODEL_OUTPUT).await?, before_clear);
+    db.remove_fault("stats_model_breakdown_archive").await?;
+    db.execute("UPDATE target_attempt_observations SET output_tokens=9 WHERE id='protected'")
+        .await?;
+    assert_eq!(db.scalar(MODEL_OUTPUT).await?, 69);
+    db.execute("UPDATE target_attempt_observations SET output_tokens=7 WHERE id='protected'")
+        .await?;
     // Checkpoint reclamation is part of the same real clear transaction. Its failure
     // must preserve source facts and expose failure instead of reporting a successful clear.
     db.install_fault("stats_usage_checkpoints", "DELETE")
@@ -358,6 +372,7 @@ async fn retention_and_failed_clear(
     );
     db.remove_fault("stats_usage_checkpoints").await?;
     assert_eq!(observation.purge_clear_rows().await?, vec!["protected"]);
+    assert_eq!(db.scalar(MODEL_OUTPUT).await?, before_clear);
     assert_eq!(
         db.scalar("SELECT COUNT(*) FROM interaction_observations WHERE id='long'")
             .await?,
@@ -597,7 +612,8 @@ async fn persist_batch(
 async fn seed_batch_interaction(db: &Database, interaction: &str) -> anyhow::Result<()> {
     db.seed(interaction, BATCH, BATCH, 1000, 20, 0).await?;
     db.execute(format!(
-        "INSERT INTO target_attempt_observations (id,model_turn_id,run_id,interaction_id,target_id,provider_id,provider_name,upstream_model,protocol,status,started_at,last_event_sequence) VALUES ('{interaction}-b','{interaction}','{interaction}','{interaction}','target','provider','Provider','upstream','responses','running',{BATCH},0)"
+        "UPDATE target_attempt_observations SET status='running', finished_at=NULL, duration_ms=NULL, first_token_ms=NULL, input_tokens=NULL, output_tokens=NULL, cache_read_tokens=NULL, usage_recorded=FALSE WHERE id='{interaction}';
+         INSERT INTO target_attempt_observations (id,model_turn_id,run_id,interaction_id,target_id,provider_id,provider_name,upstream_model,protocol,status,started_at,last_event_sequence) VALUES ('{interaction}-b','{interaction}','{interaction}','{interaction}','target','provider','Provider','upstream','responses','running',{BATCH},0)"
     ))
     .await
 }
@@ -618,9 +634,11 @@ async fn ordered_batch_usage_and_billing(
     assert_eq!(before.total_input_tokens, None);
     seed_batch_interaction(db, "batch-one").await?;
     seed_batch_interaction(db, "batch-split").await?;
+    // 进行中且没有时长、成本或计费金额时，尝试贡献延后；上游请求不能漏记。
+    assert_eq!(db.scalar("SELECT COUNT(*) FROM stats_usage_checkpoints WHERE source_kind='attempt' AND source_id='batch-one-b'").await?, 0);
+    assert_eq!(db.scalar("SELECT request_count FROM stats_usage_checkpoints WHERE source_kind='run' AND source_id='batch-one' AND scope='provider' AND identity='provider'").await?, 1);
 
-    // One batch: a confirmation precedes its finish, a late revision follows the
-    // finish, and a second attempt's finish absorbs its own confirmation.
+    // 同一批也保持收到顺序：首个尝试既有提前确认也有迟到修订，第二个在终态之后才收到确认。
     persist_batch(
         observation,
         "batch-one",
@@ -727,29 +745,25 @@ async fn ordered_batch_usage_and_billing(
     assert_eq!(split.interaction.usage, expected);
     assert_eq!(one.interaction.usage, split.interaction.usage);
 
-    let revisions = split.runs[0]
-        .events
-        .iter()
-        .filter(|event| {
-            event.kind == "target_attempt_finished" && event.payload["attempt_id"] == "batch-split"
-        })
-        .count();
-    // 迟到确认并入既有的结束事实，不再追加行；结束事实随之逐字段合并。
-    assert_eq!(
-        revisions, 1,
-        "late confirmation revises the finish fact in place"
-    );
-    let revised = split.runs[0]
-        .events
-        .iter()
-        .find(|event| {
-            event.kind == "target_attempt_finished" && event.payload["attempt_id"] == "batch-split"
-        })
-        .unwrap();
-    assert_eq!(revised.payload["usage"]["input_tokens"], 15);
-    assert_eq!(revised.payload["usage"]["output_tokens"], 9);
-    assert_eq!(revised.payload["usage"]["cache_read_tokens"], 0);
-    assert_eq!(revised.payload["usage"]["cache_write_tokens"], 2);
+    for (detail, id) in [(&one, "batch-one"), (&split, "batch-split")] {
+        let revisions: Vec<_> = detail.runs[0]
+            .events
+            .iter()
+            .filter(|event| {
+                event.kind == "target_attempt_finished" && event.payload["attempt_id"] == id
+            })
+            .collect();
+        let [original, revised] = revisions.as_slice() else {
+            anyhow::bail!("expected original finish and its late revision for {id}");
+        };
+        assert!(original.sequence < revised.sequence);
+        assert_eq!(original.payload["usage"]["input_tokens"], 10);
+        assert_eq!(original.payload["usage"]["output_tokens"], 7);
+        assert_eq!(revised.payload["usage"]["input_tokens"], 15);
+        assert_eq!(revised.payload["usage"]["output_tokens"], 9);
+        assert_eq!(revised.payload["usage"]["cache_read_tokens"], 0);
+        assert_eq!(revised.payload["usage"]["cache_write_tokens"], 2);
+    }
 
     let after = stats.stats_overview(selected, StatsFilter::All).await?;
     assert_eq!(after.total_requests, 2);
@@ -921,6 +935,16 @@ async fn admission_follow_ups_commit_with_the_admission(
         [(faulted.event.sequence, "run_admitted".to_owned())],
         "only the admission survives; its follow-ups roll back together"
     );
+    for table in ["inference_run_observations", "interaction_observations"] {
+        assert_eq!(
+            db.scalar_with(format!(
+                "SELECT last_event_sequence FROM {table} WHERE id='follow-fault'"
+            ))
+            .await?,
+            faulted.event.sequence,
+            "{table} must not refer to a rolled-back diagnostic"
+        );
+    }
     assert_eq!(
         db.scalar(
             "SELECT COUNT(*) FROM inference_run_observations WHERE id='follow-fault' AND status='running'"
@@ -958,7 +982,7 @@ async fn malformed_block_id_fails_the_write(
         "{error:#}"
     );
     assert_eq!(
-        db.scalar("SELECT COUNT(*) FROM observation_blocks WHERE run_id='malformed-block'")
+        db.scalar("SELECT COUNT(*) FROM observation_events WHERE run_id='malformed-block' AND kind='client_visible_content'")
             .await?,
         0
     );

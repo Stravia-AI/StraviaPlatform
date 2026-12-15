@@ -96,7 +96,8 @@ pub struct Pool<DB: Database> {
     /// dedicated 1-connection pool so pooled read connections stay permanently
     /// `PRAGMA query_only = ON` without toggling the flag (which emits SQLite
     /// `OP_Expire` and invalidates every cached prepared statement on every
-    /// write transaction).
+    /// write transaction). PostgreSQL can instead reserve one connection from
+    /// the configured budget for explicitly serial transactions only.
     writer_pool: Option<sqlx_native::Pool<DB>>,
     name: &'static str,
     write_gate: Option<Arc<tokio::sync::Mutex<()>>>,
@@ -312,9 +313,34 @@ impl<DB: Database> Pool<DB> {
     }
 }
 
+const SERIAL_WRITER: &str = "serial_writer";
+
+impl Pool<sqlx_native::Postgres> {
+    /// 同一个串行消费者重复执行的语句和触发器尽量留在同一个后端进程。
+    /// 不是数据库互斥机制；跨实例的顺序仍由事务锁保证。
+    pub async fn begin_serial_write(&self) -> Result<WriteTransaction<Postgres>, Error> {
+        let Some(writer) = &self.writer_pool else {
+            return self.begin_write().await;
+        };
+        let connection = diagnostics::acquire_named(writer, SERIAL_WRITER).await?;
+        let pooled = PoolConnection {
+            handle: ConnectionHandle {
+                inner: ConnectionInner::Pooled(connection),
+                name: SERIAL_WRITER,
+            },
+        };
+        WriteTransaction::begin(WriteConnection::new(pooled, None)).await
+    }
+}
+
 /// Samples only borrowed pools; no registry prolongs pool or connection lifetime.
 pub fn sample_pool<DB: Database>(pool: &Pool<DB>, pool_name: &'static str) {
     diagnostics::sample_pool(&pool.inner, pool_name);
+    if DB::NAME == <sqlx_native::Postgres as Database>::NAME
+        && let Some(writer) = &pool.writer_pool
+    {
+        diagnostics::sample_pool(writer, SERIAL_WRITER);
+    }
 }
 
 type AfterConnect<DB> = Arc<
@@ -546,6 +572,45 @@ impl<DB: Database> PoolOptions<DB> {
         let writer_pool = writer_native
             .map(|writer| writer.connect_lazy_with(writer_options.expect("cloned writer options")));
         Pool::wrap(inner, writer_pool, write_mode)
+    }
+}
+impl PoolOptions<sqlx_native::Postgres> {
+    /// 从上限中划出一条惰性连接，保留主池的最小值和至少三条并发业务连接。
+    /// 小池继续共享；两个池继承相同的初始化、存活检查和淘汰策略。
+    pub async fn connect_with_serial_writer(self, url: &str) -> Result<PgPool, Error> {
+        let max = self.native.get_max_connections();
+        if max <= self.native.get_min_connections().max(3) {
+            return self.connect(url).await;
+        }
+        let options: sqlx_native::postgres::PgConnectOptions = url.parse()?;
+        let (native, _, _) = self.split_native(Some(&options));
+        let writer = native.clone().max_connections(1).min_connections(0);
+        let main = native
+            .max_connections(max - 1)
+            .connect_with(options.clone())
+            .await?;
+        Ok(Pool::wrap(
+            main,
+            Some(writer.connect_lazy_with(options)),
+            None,
+        ))
+    }
+
+    /// SQLx 归还连接时已做 ping 并完成取消清理。热连接直接复用，闲置后仍先检查存活。
+    /// 只影响取用时的探测，不重试已经发出的业务 SQL。
+    pub fn ping_after_idle(self, idle: Duration) -> Self {
+        self.map_native(|native| {
+            native
+                .test_before_acquire(false)
+                .before_acquire(move |conn, meta| {
+                    Box::pin(async move {
+                        if meta.idle_for >= idle {
+                            conn.ping().await?;
+                        }
+                        Ok(true)
+                    })
+                })
+        })
     }
 }
 impl PoolOptions<Sqlite> {

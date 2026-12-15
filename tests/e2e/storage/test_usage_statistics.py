@@ -426,7 +426,6 @@ def age_observations(env):
         (f"UPDATE interaction_observations SET last_active_at={placeholder}", (old,)),
         (f"UPDATE inference_run_observations SET last_active_at={placeholder}", (old,)),
         (f"UPDATE rejected_request_observations SET occurred_at={placeholder}", (old,)),
-        (f"UPDATE observation_events SET occurred_at={placeholder}", (old,)),
     ])
 
 

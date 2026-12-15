@@ -4,6 +4,68 @@ use stravia_runtime_contract::protocol::ir::content::ContentFormat;
 use super::descriptor::{Descriptor, Slot, SlotKind};
 use super::*;
 
+#[tokio::test]
+async fn scoped_intern_preserves_order_and_isolation_across_chunks() -> anyhow::Result<()> {
+    let pool = crate::test_db::migrated_sqlite_pool_unleased().await?;
+    let mut tx = pool.begin_write().await?;
+    let mut seed = [Content::text("0"), Content::text("400")];
+    let first = sqlite::intern_principal(&mut tx, "api-key:a", &mut seed).await?;
+    let other = sqlite::intern_principal(&mut tx, "api-key:b", &mut [Content::text("0")]).await?;
+    let mut batch: Vec<_> = (0..=400)
+        .rev()
+        .map(|i| Content::text(i.to_string()))
+        .collect();
+    batch.extend([
+        Content::text("0"),
+        Content::text("1"),
+        Content::json(b"0".to_vec()),
+    ]);
+    let ids = sqlite::intern_principal(&mut tx, "api-key:a", &mut batch).await?;
+    assert_eq!(ids[0], first[1]);
+    assert_eq!(ids[400], first[0]);
+    assert_eq!(ids[401], ids[400]);
+    assert_eq!(ids[402], ids[399]);
+    assert_ne!(ids[403], ids[400]);
+    assert_ne!(ids[400], other[0]);
+    let scope = sqlite::scope_id(&mut tx, "api-key:a").await?.unwrap();
+    let bodies = Bodies::from_rows(sqlite::read(&mut tx, scope, &ids).await?);
+    for (id, unit) in ids.into_iter().zip(batch) {
+        assert_eq!(bodies.get(id).unwrap().digest, unit.digest());
+    }
+    assert!(sqlite::read(&mut tx, scope, &other).await?.is_empty());
+    tx.rollback().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires STRAVIA_TEST_POSTGRES_URL pointing to an isolated test database"]
+async fn postgres_scoped_intern_protects_gc_candidate_until_rollback() -> anyhow::Result<()> {
+    let url = std::env::var("STRAVIA_TEST_POSTGRES_URL")?;
+    let isolated =
+        crate::test_db::IsolatedPostgresSchema::connect_latest(&url, "intern_gc", 2).await?;
+    let result = async {
+        let pool = &isolated.pool;
+        let mut tx = pool.begin_write().await?;
+        let mut body = [Content::text("candidate")];
+        let ids = postgres::intern_principal(&mut tx, "api-key:a", &mut body).await?;
+        postgres::enqueue_unreferenced(&mut tx, &ids).await?;
+        tx.commit().await?;
+
+        // 写方已取得正文但尚未登记引用；GC 必须跳过该行，回滚后才能领到它。
+        let mut writer = pool.begin_write().await?;
+        let mut mixed = [Content::text("other"), Content::text("candidate")];
+        let reused = postgres::intern_principal(&mut writer, "api-key:a", &mut mixed).await?;
+        anyhow::ensure!(reused[1] == ids[0]);
+        anyhow::ensure!(sweep_postgres(pool).await? == 0);
+        writer.rollback().await?;
+        anyhow::ensure!(sweep_postgres(pool).await? == 1);
+        Ok(())
+    }
+    .await;
+    isolated.close().await?;
+    result
+}
+
 // 用独立字面量固定身份算法；同字节不同 format 必须是不同身份。
 #[test]
 fn digest_depends_on_format_and_bytes() {

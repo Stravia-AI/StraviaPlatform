@@ -971,7 +971,7 @@ def test_idle_waiting_client_expires_to_disconnected_on_retention_sweep(
                 transitions = [
                     event for event in run["events"] if event["kind"] == "run_state_changed"
                 ]
-                # 状态变更事件只带 Run 列的 status / superseded_by；原因在 terminal_reason 列。
+                # 状态变更事件保留当时的 status / superseded_by；原因在 terminal_reason 列。
                 assert transitions[-1]["payload"]["status"] == "disconnected"
                 assert "reason" not in transitions[-1]["payload"]
             finally:

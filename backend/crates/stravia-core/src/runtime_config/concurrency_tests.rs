@@ -1,10 +1,11 @@
 use super::*;
 use async_trait::async_trait;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::sync::Notify;
 
 struct ControlledStorage {
     source: DynStorage,
+    settings_reads: AtomicUsize,
     pause_read: AtomicBool,
     pause_write: AtomicBool,
     pause_project_read: AtomicBool,
@@ -17,6 +18,7 @@ impl ControlledStorage {
     fn new(source: DynStorage) -> Self {
         Self {
             source,
+            settings_reads: AtomicUsize::new(0),
             pause_read: AtomicBool::new(false),
             pause_write: AtomicBool::new(false),
             pause_project_read: AtomicBool::new(false),
@@ -39,6 +41,7 @@ impl SettingsStore for ControlledStorage {
     }
 
     async fn get(&self, key: &str) -> anyhow::Result<Option<String>> {
+        self.settings_reads.fetch_add(1, Ordering::Relaxed);
         let value = self.source.settings().get(key).await?;
         if self.pause_read.swap(false, Ordering::SeqCst) {
             self.entered.notify_one();
@@ -161,6 +164,91 @@ impl Storage for ControlledStorage {
     fn bootstrap(&self) -> &dyn StorageBootstrap {
         self.source.bootstrap()
     }
+}
+
+#[tokio::test]
+async fn feature_settings_reuse_misses_and_refresh_after_writes() -> anyhow::Result<()> {
+    use crate::media::stt_bridge::{load_audio_config, save_audio_config};
+    use stravia_media::{AudioUnderstandingConfig, AudioUnderstandingMode};
+    use stravia_web_search::{SettingsWebSearchConfigStore, WebSearchConfig, WebSearchConfigStore};
+
+    let (_directory, _pool, source) = super::tests::source().await?;
+    let controlled = Arc::new(ControlledStorage::new(source));
+    let config = RuntimeConfig::attach(controlled.clone()).await?;
+    let search = SettingsWebSearchConfigStore::new(Arc::new(
+        crate::web_search::host::SearchSettings(config.clone()),
+    ));
+    let reads = || controlled.settings_reads.load(Ordering::Relaxed);
+    let initial = search.load().await?;
+    let before = reads();
+    assert_eq!(search.load().await?, initial);
+    assert_eq!(reads(), before);
+
+    let updated = WebSearchConfig {
+        revision: initial.revision + 1,
+        ..initial
+    };
+    search.save(&updated).await?;
+    assert_eq!(search.load().await?, updated);
+    let before = reads();
+    assert_eq!(search.load().await?, updated);
+    assert_eq!(reads(), before);
+
+    let audio = AudioUnderstandingConfig {
+        mode: AudioUnderstandingMode::SttBridge,
+        stt_route_id: Some("speech-route".into()),
+        ..Default::default()
+    };
+    save_audio_config(&config, &audio).await?;
+    assert_eq!(load_audio_config(&config).await?, audio);
+    let before = reads();
+    assert_eq!(load_audio_config(&config).await?, audio);
+    assert_eq!(reads(), before);
+
+    let display = crate::Gateway::PLATFORM_TOOL_DISPLAY_SETTING_KEY;
+    assert_eq!(config.settings().get(display).await?, None);
+    let before = reads();
+    assert_eq!(config.settings().get(display).await?, None);
+    assert_eq!(reads(), before);
+    assert_eq!(
+        config.settings().get_or_insert(display, "off").await?,
+        "off"
+    );
+    assert_eq!(
+        config.settings().get(display).await?.as_deref(),
+        Some("off")
+    );
+
+    let generation = crate::media_generation::config::SETTINGS_KEY;
+    let enabled = r#"{"image":{"enabled":true}}"#;
+    config.settings().set(generation, enabled).await?;
+    assert_eq!(
+        config.settings().get(generation).await?.as_deref(),
+        Some(enabled)
+    );
+    let before = reads();
+    assert_eq!(
+        config.settings().get(generation).await?.as_deref(),
+        Some(enabled)
+    );
+    assert_eq!(reads(), before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn sensitive_settings_always_consult_authoritative_storage() -> anyhow::Result<()> {
+    let (_directory, _pool, source) = super::tests::source().await?;
+    let config = RuntimeConfig::attach(source.clone()).await?;
+    for key in [
+        "artifact_settings",
+        stravia_credential_protection::SETTING_KEY,
+    ] {
+        source.settings().set(key, "first").await?;
+        assert_eq!(config.settings().get(key).await?.as_deref(), Some("first"));
+        source.settings().set(key, "second").await?;
+        assert_eq!(config.settings().get(key).await?.as_deref(), Some("second"));
+    }
+    Ok(())
 }
 
 #[tokio::test]

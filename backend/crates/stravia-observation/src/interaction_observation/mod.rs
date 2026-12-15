@@ -30,6 +30,7 @@ pub use crate::flight_recorder::optimize_trace_directory;
 pub use attribution::AdmissionFacts;
 pub use bundle::hex;
 pub use hydrate::{index_events_postgres, index_events_sqlite};
+pub(crate) use hydrate::{terminal_events_postgres, terminal_events_sqlite};
 pub use recall::*;
 pub use redaction::{ProtectedSecrets, is_credential_key, redact_text, redact_url, redact_value};
 pub use search_index_task::index_progress_inconsistent;
@@ -209,7 +210,9 @@ impl InteractionObservation {
         let (updates, _) = broadcast::channel(2048);
         let live_content = Arc::new(live::LiveState::default());
         let active_traces = Arc::new(Mutex::new(HashMap::new()));
+        let model_rollup = Arc::new(tokio::sync::Notify::new());
         let (writer, task) = writer::spawn(writer::WriterDeps {
+            model_rollup: Arc::clone(&model_rollup),
             store: store.clone(),
             flight_recorder: flight_recorder.clone(),
             retention: retention.clone(),
@@ -229,7 +232,11 @@ impl InteractionObservation {
         let sweeper_engine = flight_recorder.clone();
         let sweeper_store = store.clone();
         let sweeper_cancel = shutdown.clone();
+        let pressured = writer.pressure_probe();
         let rolling_sweeper = tokio::spawn(async move {
+            let mut model_tick = tokio::time::interval(std::time::Duration::from_secs(2));
+            model_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            model_tick.tick().await;
             let mut rolling_tick = tokio::time::interval(std::time::Duration::from_secs(120));
             rolling_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut platform_tick = tokio::time::interval(std::time::Duration::from_secs(900));
@@ -241,6 +248,32 @@ impl InteractionObservation {
                 tokio::select! {
                     biased;
                     _ = sweeper_cancel.cancelled() => break,
+                    _ = async {
+                        // 队列排空时立即并桶；连续高负载、重启遗留与未拿到事务锁的批次靠定时推进。
+                        tokio::select! {
+                            _ = model_rollup.notified() => (),
+                            _ = model_tick.tick() => (),
+                        }
+                    } => {
+                        // 有积压仍推进一批，空闲时用独立短事务追赶。取消或中断不改变读侧总数。
+                        for _ in 0..8 {
+                            match sweeper_store.fold_model_facts().await {
+                                Ok(false) => break,
+                                Ok(true) if sweeper_cancel.is_cancelled() => break,
+                                Ok(true) if pressured() => {
+                                    // 持续积压时也要消化未合并事实。每次仍只占一个短事务，
+                                    // 有进展才提前下一拍，不增加空闲轮询或锁冲突重试。
+                                    model_tick.reset_after(std::time::Duration::from_secs(1));
+                                    break;
+                                }
+                                Ok(true) => tokio::task::yield_now().await,
+                                Err(error) => {
+                                    tracing::warn!(%error, "model breakdown rollup failed");
+                                    break;
+                                }
+                            }
+                        }
+                    }
                     _ = rolling_tick.tick() => {
                         let now = chrono::Utc::now().timestamp_millis();
                         if let Err(error) = sweeper_engine.sweep_rolling(now).await {
@@ -263,7 +296,7 @@ impl InteractionObservation {
             inner: Arc::new(Inner {
                 store,
                 writer,
-                text_slots: Arc::new(tokio::sync::Semaphore::new(writer::QUEUE_CAPACITY / 2)),
+                text_slots: Arc::new(tokio::sync::Semaphore::new(writer::TEXT_SLOTS)),
                 writer_task: Mutex::new(Some(task)),
                 updates,
                 live_content,
@@ -474,11 +507,12 @@ impl InteractionObservation {
         sweeps: mpsc::Receiver<()>,
         cancellation: stravia_runtime_contract::CancellationToken,
     ) -> impl Future<Output = ()> + Send + 'static {
-        search_index_task::run(
+        search_index_task::run_with_pressure(
             self.inner.store.clone(),
             self.inner.updates.subscribe(),
             sweeps,
             cancellation,
+            self.inner.writer.pressure_probe(),
         )
     }
 
@@ -1771,7 +1805,7 @@ impl RunObserver {
         }
     }
     fn send_event(&self, mut event: RunEvent) {
-        if !self.inner.admission_queued {
+        if !self.inner.admission_queued || store::is_empty_credential_mapping(&event) {
             return;
         }
         let occurred_at = writer::now();
@@ -1780,9 +1814,14 @@ impl RunObserver {
         let _boundary = self.inner.event_boundary.lock();
         if matches!(event, RunEvent::ClientOutputCommitted) {
             // 已确认的提交不能随普通事件队列溢出丢失；最终由保留的 Finish 槽合并落盘。
-            self.inner
+            // 同一 Run 重复发出的幂等提交信号在入口去重，避免额外入队与 DB 事务。
+            if self
+                .inner
                 .client_output_committed
-                .store(true, Ordering::Release);
+                .swap(true, Ordering::AcqRel)
+            {
+                return;
+            }
         }
         if matches!(event, RunEvent::ClientToolResult { .. }) {
             self.send_tool_results(vec![event], occurred_at);
@@ -2163,7 +2202,7 @@ impl RunPublicationGuard {
         mut discoveries: Vec<CredentialDiscovery>,
         event: impl FnOnce(Vec<CredentialDiscovery>, usize) -> RunEvent,
     ) {
-        if !self.inner.admission_queued {
+        if !self.inner.admission_queued || discoveries.is_empty() {
             return;
         }
         let omitted_discoveries = discoveries.len().saturating_sub(MAX_EVENT_DISCOVERIES);
@@ -2767,7 +2806,9 @@ mod snapshot_tests {
             drop(observation);
             pool.close().await;
         }
-        for diagnostic_first in [true, false] {
+        for (diagnostic_first, fail_watermark) in
+            [(true, false), (false, false), (true, true), (false, true)]
+        {
             let directory = tempfile::tempdir()?;
             let pool = crate::test_db::migrated_sqlite_pool().await?;
             let observation = test_observation(&pool, directory.path(), false).await;
@@ -2816,7 +2857,12 @@ mod snapshot_tests {
                 amounts: None,
             });
             observation.flush().await?;
-            write_fixture(&pool, "CREATE TRIGGER mixed_diagnostic_fault BEFORE INSERT ON observation_events WHEN NEW.kind='credential_mappings_created' BEGIN SELECT RAISE(ABORT,'diagnostic unavailable'); END;").await?;
+            let fault = if fail_watermark {
+                "CREATE TRIGGER mixed_diagnostic_fault BEFORE UPDATE OF last_event_sequence ON inference_run_observations WHEN NEW.id='mixed-batch' BEGIN SELECT RAISE(ABORT,'watermark unavailable'); END;"
+            } else {
+                "CREATE TRIGGER mixed_diagnostic_fault BEFORE INSERT ON observation_events WHEN NEW.kind='credential_mappings_created' BEGIN SELECT RAISE(ABORT,'diagnostic unavailable'); END;"
+            };
+            write_fixture(&pool, fault).await?;
             let diagnostic = RunEvent::CredentialMappingsCreated {
                 discoveries: vec![CredentialDiscovery {
                     rule_ids: vec!["rule".into()],
@@ -2856,7 +2902,11 @@ mod snapshot_tests {
             drop(observation);
             pool.close().await;
 
-            assert_eq!(retained, (99, true), "diagnostic_first={diagnostic_first}");
+            assert_eq!(
+                retained,
+                (99, true),
+                "diagnostic_first={diagnostic_first}, fail_watermark={fail_watermark}"
+            );
             assert!(
                 flushed.is_ok(),
                 "diagnostic loss must not poison usage durability"
@@ -3090,6 +3140,82 @@ mod snapshot_tests {
             "SELECT status,delivery_completed_at,terminal_reason FROM inference_run_observations WHERE id='failed-receipt'",
         ).fetch_one(&pool).await?;
         assert_eq!(row, ("failed".into(), None, Some("terminal_fault".into())));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unrelated_admission_does_not_split_a_delivery_but_a_matching_tail_sees_it()
+    -> anyhow::Result<()> {
+        use stravia_runtime_contract::protocol::ir::{AiItem, MessageContent, Role};
+        let directory = tempfile::tempdir()?;
+        let pool = crate::test_db::migrated_sqlite_pool().await?;
+        let observation = test_observation(&pool, directory.path(), false).await;
+        let user = |text: &str| AiItem {
+            role: Role::User,
+            content: MessageContent::Text(Arc::new(text.into())),
+            tool_calls: None,
+            tool_call_id: None,
+            meta: None,
+        };
+        let outcome = |at| RunOutcome {
+            client_output_committed: true,
+            delivery: None,
+            delivery_completed_at: Some(at),
+            status: "completed".into(),
+            terminal_reason: None,
+            generation_node_id: None,
+            generation_root_id: None,
+        };
+        let answer = AiItem::output_text(
+            "answer long enough to identify a retained assistant turn. ".repeat(8),
+        );
+        let question = user("first question");
+        let first = test_run(&observation, "receipt-first", facts(vec![question.clone()]));
+        let at = writer::now();
+        first.observe_client_completion(
+            std::slice::from_ref(&question),
+            std::slice::from_ref(&answer),
+            at,
+            false,
+        );
+        let other = test_run(
+            &observation,
+            "receipt-other",
+            facts(vec![user("unrelated")]),
+        );
+        let other_at = writer::now();
+        other.observe_client_completion(
+            &[],
+            &[AiItem::output_text("unrelated result")],
+            other_at,
+            false,
+        );
+        let mut follows = facts(vec![question, answer]);
+        follows.has_new_user = false;
+        let child = test_run(&observation, "receipt-follow", follows);
+        first.finish(outcome(at));
+        other.finish(outcome(other_at));
+        child.finish(outcome(writer::now()));
+        observation.flush().await?;
+        let events = replayed(&observation).await?;
+        assert!(events_of(&events, Some("receipt-other"), "run_state_changed").is_empty());
+        let receipt = only_event(&events, Some("receipt-first"), "run_state_changed");
+        let admitted = only_event(&events, Some("receipt-follow"), "run_admitted");
+        assert!(receipt.sequence < admitted.sequence);
+        let parent: Option<String> = sqlx::query_scalar(
+            "SELECT parent_run_id FROM inference_run_observations WHERE id='receipt-follow'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(parent.as_deref(), Some("receipt-first"));
+        let stored: i64 = sqlx::query_scalar(
+            "SELECT delivery_completed_at FROM inference_run_observations WHERE id='receipt-other'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(stored, other_at);
+        observation.shutdown().await;
+        pool.close().await;
         Ok(())
     }
 
@@ -3736,7 +3862,7 @@ mod snapshot_tests {
 
             let row = sqlx::query(
                 "SELECT i.project_id,i.parent_interaction_id,i.root_id,i.generation_root_id,
-                        r.parent_run_id,r.diagnostic_source_run_id,r.generation_parent_id,
+                        r.parent_run_id,r.generation_parent_id,
                         r.interaction_id=s.interaction_id AS reused,s.status AS source_status
                  FROM inference_run_observations r JOIN interaction_observations i ON i.id=r.interaction_id
                  JOIN inference_run_observations s ON s.id=? WHERE r.id=?
@@ -3752,21 +3878,80 @@ mod snapshot_tests {
             assert_eq!(row.get::<&str, _>("generation_parent_id"), node);
             assert_eq!(row.get::<&str, _>("generation_root_id"), node);
             assert_eq!(row.get::<bool, _>("reused"), before == after);
+            let events = replayed(&observation).await?;
+            let admitted = only_event(&events, Some(&child_id), "run_admitted");
+            let source = &admitted.payload["diagnostic_source_run_id"];
             if before != after {
                 assert_ne!(row.get::<&str, _>("root_id"), node);
                 assert_eq!(row.get::<&str, _>("source_status"), "waiting_client");
-                for link in [
-                    "parent_interaction_id",
-                    "parent_run_id",
-                    "diagnostic_source_run_id",
-                ] {
+                assert!(source.is_null());
+                for link in ["parent_interaction_id", "parent_run_id"] {
                     assert_eq!(row.get::<Option<&str>, _>(link), None);
                 }
             } else {
                 assert_eq!(row.get::<&str, _>("parent_run_id"), source_id);
-                assert_eq!(row.get::<&str, _>("diagnostic_source_run_id"), source_id);
+                assert_eq!(source, &source_id);
             }
         }
+        observation.shutdown().await;
+        pool.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tool_result_flushes_only_the_matching_pending_handoff() -> anyhow::Result<()> {
+        use stravia_runtime_contract::protocol::ir::{AiItem, ToolCall};
+        let directory = tempfile::tempdir()?;
+        let pool = crate::test_db::migrated_sqlite_pool().await?;
+        let observation = test_observation(&pool, directory.path(), false).await;
+        let at = writer::now();
+        let handoff = |id: &str| {
+            let run = test_run(&observation, id, facts(Vec::new()));
+            let call = AiItem::function_call(ToolCall {
+                id: id.into(),
+                name: "probe".into(),
+                arguments: "{}".into(),
+            });
+            run.observe_client_completion(&[], &[call], at, true);
+            run
+        };
+        let a = handoff("handoff-a");
+        let b = handoff("handoff-b");
+        let child = test_run(
+            &observation,
+            "reply-a",
+            facts(vec![AiItem::function_call_output(
+                "handoff-a",
+                serde_json::json!("result"),
+            )]),
+        );
+        for source in [&a, &b] {
+            source.finish(RunOutcome {
+                client_output_committed: true,
+                delivery: None,
+                delivery_completed_at: Some(at),
+                status: "waiting_client".into(),
+                terminal_reason: None,
+                generation_node_id: None,
+                generation_root_id: None,
+            });
+        }
+        let events = replayed(&observation).await?;
+        let parent: Option<String> =
+            sqlx::query_scalar("SELECT parent_run_id FROM inference_run_observations WHERE id=?")
+                .bind(child.run_id())
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(parent.as_deref(), Some(a.run_id()));
+        assert!(events_of(&events, Some(b.run_id()), "run_state_changed").is_empty());
+        let delivered: Option<i64> = sqlx::query_scalar(
+            "SELECT delivery_completed_at FROM inference_run_observations WHERE id=?",
+        )
+        .bind(b.run_id())
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(delivered, Some(at));
+        drop(child);
         observation.shutdown().await;
         pool.close().await;
         Ok(())
@@ -3999,7 +4184,7 @@ mod snapshot_tests {
             assert_eq!(result.payload["results"][0]["content"], expected);
         }
         let results: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM observation_tool_results tr JOIN observation_events e ON e.sequence=tr.sequence WHERE e.kind='client_tool_result' AND tr.tool_id='history-call'",
+            "SELECT COUNT(*) FROM observation_event_contents tr JOIN observation_events e ON e.sequence=tr.sequence WHERE e.kind='client_tool_result' AND tr.tool_id='history-call'",
         )
         .fetch_one(&pool)
         .await?;
@@ -5206,7 +5391,8 @@ mod snapshot_tests {
         use stravia_runtime_contract::protocol::ir::{AiItem, MessageContent, Role, ToolCall};
 
         let directory = tempfile::tempdir()?;
-        let pool = crate::test_db::migrated_sqlite_pool().await?;
+        // 重启必须读到同一份历史。后台任务退出可释放内存库的最后一个连接。
+        let pool = crate::test_db::migrated_sqlite_file_pool(directory.path()).await?;
         let observation = test_observation(&pool, directory.path(), false).await;
         let user = AiItem {
             role: Role::User,
@@ -6199,7 +6385,7 @@ mod snapshot_tests {
                         .bind(seed.run_id).bind(seed.kind).bind(seed.tool_id)
                         .execute(&mut *tx).await?;
                     if let Some(tool_id) = seed.tool_id {
-                        sqlx::query("INSERT INTO observation_tool_results(sequence,ordinal,tool_id,is_error,content_id) VALUES (?,0,?,0,?)")
+                        sqlx::query("INSERT INTO observation_event_contents(sequence,ordinal,tool_id,is_error,content_id) VALUES (?,0,?,0,?)")
                             .bind(seed.sequence).bind(tool_id).bind(ids[0])
                             .execute(&mut *tx).await?;
                     } else {
@@ -6227,7 +6413,7 @@ mod snapshot_tests {
                         .bind(seed.run_id).bind(seed.kind).bind(seed.tool_id)
                         .execute(&mut *tx).await?;
                     if let Some(tool_id) = seed.tool_id {
-                        sqlx::query("INSERT INTO observation_tool_results(sequence,ordinal,tool_id,is_error,content_id) VALUES ($1,0,$2,FALSE,$3)")
+                        sqlx::query("INSERT INTO observation_event_contents(sequence,ordinal,tool_id,is_error,content_id) VALUES ($1,0,$2,FALSE,$3)")
                             .bind(seed.sequence).bind(tool_id).bind(ids[0])
                             .execute(&mut *tx).await?;
                     } else {
@@ -6513,26 +6699,29 @@ mod snapshot_tests {
                 text: "later preview",
             },
         ];
+        let handoff_tool = |sequence: i64| match sequence {
+            17 => Some("call-5"),
+            18 => Some("call-4"),
+            19 => Some("call-3"),
+            20 => Some("call-1"),
+            _ => None,
+        };
         match store {
             store::ObservationStore::Sqlite(pool, _) => {
                 let mut connection = pool.begin_write().await?;
                 for (sequence, interaction, run_id, kind, occurred_at, payload) in events {
-                    sqlx::query("INSERT INTO observation_events(sequence,occurred_at,interaction_id,run_id,kind,attrs) VALUES (?,?,?,?,?,?)")
+                    sqlx::query("INSERT INTO observation_events(sequence,occurred_at,interaction_id,run_id,kind,attrs,tool_id) VALUES (?,?,?,?,?,?,?)")
                         .bind(sequence).bind(occurred_at).bind(interaction).bind(run_id)
-                        .bind(kind).bind(payload).execute(&mut *connection).await?;
+                        .bind(kind).bind(payload).bind(handoff_tool(sequence)).execute(&mut *connection).await?;
                 }
-                sqlx::query("UPDATE observation_events SET tool_id=CASE sequence WHEN 17 THEN 'call-5' WHEN 18 THEN 'call-4' WHEN 19 THEN 'call-3' WHEN 20 THEN 'call-1' END WHERE sequence BETWEEN 17 AND 20")
-                    .execute(&mut *connection).await?;
                 connection.commit().await?;
             }
             store::ObservationStore::Postgres(pool, _) => {
                 for (sequence, interaction, run_id, kind, occurred_at, payload) in events {
-                    sqlx::query("INSERT INTO observation_events(sequence,occurred_at,interaction_id,run_id,kind,attrs) VALUES ($1,$2,$3,$4,$5,$6)")
+                    sqlx::query("INSERT INTO observation_events(sequence,occurred_at,interaction_id,run_id,kind,attrs,tool_id) VALUES ($1,$2,$3,$4,$5,$6,$7)")
                         .bind(sequence).bind(occurred_at).bind(interaction).bind(run_id)
-                        .bind(kind).bind(payload).execute(pool).await?;
+                        .bind(kind).bind(payload).bind(handoff_tool(sequence)).execute(pool).await?;
                 }
-                sqlx::query("UPDATE observation_events SET tool_id=CASE sequence WHEN 17 THEN 'call-5' WHEN 18 THEN 'call-4' WHEN 19 THEN 'call-3' WHEN 20 THEN 'call-1' END WHERE sequence BETWEEN 17 AND 20")
-                    .execute(pool).await?;
             }
         }
         seed_content_events(store, &content_events).await?;
@@ -8854,6 +9043,158 @@ mod snapshot_tests {
             serde_json::json!({"content": "clean webpage markdown"})
         );
 
+        observation.shutdown().await;
+        pool.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn buffered_finish_preserves_confirmation_across_barrier_or_rollback()
+    -> anyhow::Result<()> {
+        for rollback in [false, true] {
+            let directory = tempfile::tempdir()?;
+            let pool = crate::test_db::migrated_sqlite_pool().await?;
+            let observation = test_observation(&pool, directory.path(), false).await;
+            let run = test_run(&observation, "buffered", facts(Vec::new()));
+            run.record(flow_turn_started("turn"));
+            run.record(flow_attempt_started("turn", "attempt"));
+            run.record(RunEvent::UsageConfirmed {
+                model_turn_id: "turn".into(),
+                attempt_id: "attempt".into(),
+                usage: ConfirmedUsage {
+                    input_tokens: Some(13),
+                    ..Default::default()
+                },
+            });
+            observation.flush().await?;
+            let usage = ConfirmedUsage {
+                output_tokens: Some(7),
+                ..Default::default()
+            };
+            let revision = RunEvent::UsageConfirmed {
+                model_turn_id: "turn".into(),
+                attempt_id: "attempt".into(),
+                usage: usage.clone(),
+            };
+            let mut finish = flow_attempt_finished("turn", "attempt", "completed");
+            if rollback {
+                write_fixture(&pool, "CREATE TRIGGER fail_turn BEFORE INSERT ON observation_events WHEN NEW.kind='model_turn_finished' BEGIN SELECT RAISE(ABORT,'missing turn event'); END;").await?;
+                if let RunEvent::TargetAttemptFinished { usage: own, .. } = &mut finish {
+                    *own = Some(usage);
+                }
+                run.record(revision);
+                run.record(finish);
+                run.record(flow_turn_finished("turn", "completed"));
+                assert!(observation.flush().await.is_err());
+            } else {
+                run.record(finish);
+                // 明确跨提交边界：修订必须给后续订阅读者新序号，不能覆盖旧快照。
+                observation.flush().await?;
+                run.record(RunEvent::ModelThinking {
+                    model_turn_id: "turn".into(),
+                    attempt_id: "attempt".into(),
+                    text: "reason".into(),
+                    parts: Vec::new(),
+                    block_id: types::canonical_item_block_id("attempt", 0),
+                    item: serde_json::json!({"id":"attempt","content":"reason"}),
+                    complete: true,
+                });
+                run.record(revision);
+                observation.flush().await?;
+                let events = replayed(&observation).await?;
+                let finishes = events_of(&events, Some("buffered"), "target_attempt_finished");
+                let [first, revision] = finishes.as_slice() else {
+                    anyhow::bail!("missing committed usage revision");
+                };
+                assert!(first.sequence < revision.sequence);
+                assert_eq!(first.payload["usage"]["input_tokens"], 13);
+                assert!(first.payload["usage"]["output_tokens"].is_null());
+                assert_eq!(revision.payload["usage"]["input_tokens"], 13);
+                assert_eq!(revision.payload["usage"]["output_tokens"], 7);
+            }
+            let saved: (Option<i64>,Option<i64>) = sqlx::query_as("SELECT input_tokens,output_tokens FROM target_attempt_observations WHERE id='attempt'").fetch_one(&pool).await?;
+            assert_eq!(saved, (Some(13), Some(7)), "rollback={rollback}");
+            observation.stop_background();
+            drop(run);
+            drop(observation);
+            pool.close().await;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn thinking_is_live_until_run_finish_and_persists_once_across_turns() -> anyhow::Result<()>
+    {
+        use futures::StreamExt;
+        let directory = tempfile::tempdir()?;
+        let pool = crate::test_db::migrated_sqlite_pool().await?;
+        let observation = test_observation(&pool, directory.path(), false).await;
+        let run = test_run(&observation, "deferred-thinking", facts(Vec::new()));
+        for (turn, attempt, text) in [("t1", "a1", "reason one"), ("t2", "a2", "reason two")] {
+            run.record(flow_turn_started(turn));
+            run.record(flow_attempt_started(turn, attempt));
+            run.record(RunEvent::ModelThinkingDelta {
+                item_ordinal: 0,
+                part_index: (false, 0),
+                model_turn_id: turn.into(),
+                attempt_id: attempt.into(),
+                text: "reason".into(),
+            });
+            for _ in 0..2 {
+                run.record(RunEvent::ModelThinking {
+                    model_turn_id: turn.into(),
+                    attempt_id: attempt.into(),
+                    text: text.into(),
+                    parts: Vec::new(),
+                    block_id: types::canonical_item_block_id(attempt, 0),
+                    item: serde_json::json!({"id":attempt,"content":text}),
+                    complete: true,
+                });
+            }
+            run.record(flow_attempt_finished(turn, attempt, "completed"));
+            run.record(flow_turn_finished(turn, "completed"));
+            observation.flush().await?;
+        }
+        run.record(visible_item(run.run_id(), "visible answer"));
+        let before = replayed(&observation).await?;
+        let visible = only_event(&before, Some(run.run_id()), "client_visible_content");
+        assert_eq!(visible.payload["text"], "visible answer");
+        let interaction = visible.interaction_id.clone().unwrap();
+        let mut selected = observation.subscribe_live(interaction);
+        assert!(matches!(selected.next().await,
+            Some(ObservationUpdate::LiveSnapshot { blocks }) if blocks.iter().map(|b| b.text.as_str()).collect::<Vec<_>>() == ["reason one", "reason two"]));
+        assert!(events_of(&before, Some(run.run_id()), "model_thinking").is_empty());
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM observation_events WHERE kind='model_thinking' AND item_ordinal IS NOT NULL")
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(count, 0);
+        run.finish(RunOutcome {
+            client_output_committed: true,
+            delivery: None,
+            delivery_completed_at: None,
+            status: "completed".into(),
+            terminal_reason: None,
+            generation_node_id: None,
+            generation_root_id: None,
+        });
+        let after = replayed(&observation).await?;
+        let items = events_of(&after, Some(run.run_id()), "model_thinking");
+        assert_eq!(items.len(), 2);
+        for (item, (turn, attempt, text)) in items
+            .iter()
+            .zip([("t1", "a1", "reason one"), ("t2", "a2", "reason two")])
+        {
+            assert_eq!(item.payload["model_turn_id"], turn);
+            assert_eq!(item.payload["attempt_id"], attempt);
+            assert_eq!(item.payload["text"], text);
+            assert!(
+                item.payload["receive_order"].as_u64().unwrap()
+                    < visible.payload["receive_order"].as_u64().unwrap()
+            );
+            assert!(item.sequence > visible.sequence);
+        }
+        drop(run);
         observation.shutdown().await;
         pool.close().await;
         Ok(())

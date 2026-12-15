@@ -1087,7 +1087,7 @@ fn prepare_orchestration<'a>(
                             .as_ref()
                             .is_some_and(|write| write.has_matching_pending_tool_result())),
                 generation_root_id: generation_root_id.clone(),
-                generation_parent_id: generation_parent_id.clone(),
+                generation_parent_id,
             },
         );
         // Generation Chain has removed restored parent history from this verified
@@ -1100,13 +1100,6 @@ fn prepare_orchestration<'a>(
         observer.capture_client_tool_results(submitted_items);
         if has_new_user {
             observer.capture_user_input(&client_request.items);
-        }
-        if let Some(root_id) = generation_root_id.clone() {
-            observer.record(RunEvent::GenerationAssociated {
-                root_id,
-                parent_id: generation_parent_id,
-                has_new_user,
-            });
         }
         if (compact
             || generation_chain_write

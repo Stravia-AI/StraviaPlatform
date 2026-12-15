@@ -276,7 +276,7 @@ where
         .push_bind(active_since)
         .push(" AND (")
         .push(eligible("i"))
-        .push(")) SELECT sequence,occurred_at,interaction_id,run_id,rejection_id,kind,attrs FROM (SELECT e.sequence,e.occurred_at,e.interaction_id,e.run_id,e.rejection_id,e.kind,e.attrs,ROW_NUMBER() OVER (PARTITION BY e.interaction_id ORDER BY CASE WHEN e.kind='user_input_recorded' THEN 0 ELSE 1 END,e.sequence) AS rn FROM eligible_ids m JOIN observation_events e ON e.interaction_id=m.id LEFT JOIN observation_blocks b ON b.sequence=e.sequence WHERE e.kind='user_input_recorded' OR (e.kind='client_visible_content' AND b.channel='visible' AND b.complete)) ranked WHERE rn=1");
+        .push(")) SELECT sequence,occurred_at,interaction_id,run_id,rejection_id,kind,attrs FROM (SELECT e.sequence,e.occurred_at,e.interaction_id,e.run_id,e.rejection_id,e.kind,e.attrs,ROW_NUMBER() OVER (PARTITION BY e.interaction_id ORDER BY CASE WHEN e.kind='user_input_recorded' THEN 0 ELSE 1 END,e.sequence) AS rn FROM eligible_ids m JOIN observation_events e ON e.interaction_id=m.id WHERE e.kind='user_input_recorded' OR (e.kind='client_visible_content' AND e.item_ordinal IS NOT NULL AND e.complete)) ranked WHERE rn=1");
     sql
 }
 
@@ -481,7 +481,7 @@ impl RecallInteraction<'_> {
         after_sequence: i64,
         limit: usize,
     ) -> anyhow::Result<Vec<ObservationEvent>> {
-        let sql = "SELECT e.sequence,e.occurred_at,e.interaction_id,e.run_id,e.rejection_id,e.kind,e.attrs FROM observation_events e LEFT JOIN observation_blocks b ON b.sequence=e.sequence WHERE e.interaction_id=$1 AND e.sequence>$2 AND (e.kind IN ('user_input_recorded','client_tool_handoff','platform_tool_started','client_tool_result','platform_tool_finished','observation_gap','request_failed') OR (e.kind='client_visible_content' AND b.channel='visible' AND b.complete)) ORDER BY e.sequence LIMIT $3";
+        let sql = "SELECT e.sequence,e.occurred_at,e.interaction_id,e.run_id,e.rejection_id,e.kind,e.attrs FROM observation_events e WHERE e.interaction_id=$1 AND e.sequence>$2 AND (e.kind IN ('user_input_recorded','client_tool_handoff','platform_tool_started','client_tool_result','platform_tool_finished','observation_gap','request_failed') OR (e.kind='client_visible_content' AND e.item_ordinal IS NOT NULL AND e.complete)) ORDER BY e.sequence LIMIT $3";
         let store = self.store;
         let mut events = match store {
             ObservationStore::Sqlite(pool, _) => query::map_sqlite_events(
@@ -523,7 +523,7 @@ impl RecallInteraction<'_> {
         let Some((sequence, tool_id)) = row else {
             return Ok(None);
         };
-        let sql = "SELECT e.sequence,e.occurred_at,e.interaction_id,e.run_id,e.rejection_id,e.kind,e.attrs FROM observation_events e WHERE e.interaction_id=$1 AND (e.sequence=$2 OR (e.sequence>$2 AND ((e.kind='platform_tool_finished' AND e.tool_id=$3) OR (e.kind='client_tool_result' AND EXISTS (SELECT 1 FROM observation_tool_results tr WHERE tr.sequence=e.sequence AND tr.tool_id=$3))))) ORDER BY e.sequence";
+        let sql = "SELECT e.sequence,e.occurred_at,e.interaction_id,e.run_id,e.rejection_id,e.kind,e.attrs FROM observation_events e WHERE e.interaction_id=$1 AND (e.sequence=$2 OR (e.sequence>$2 AND ((e.kind='platform_tool_finished' AND e.tool_id=$3) OR (e.kind='client_tool_result' AND EXISTS (SELECT 1 FROM observation_event_contents tr WHERE tr.sequence=e.sequence AND tr.tool_id=$3))))) ORDER BY e.sequence";
         let mut events = match store {
             ObservationStore::Sqlite(pool, _) => query::map_sqlite_events(
                 sqlx::query(sql)

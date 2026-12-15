@@ -422,6 +422,43 @@ impl<E: AttributionEvidence> RunAttribution<E> {
         }
     }
 
+    /// 精确父链、缺失或逐出的尾窗口仍先落收据。其余情况只排除尾指纹、
+    /// 待回传工具和已交付 Marker 均无交集的来源；命中后仍按持久证据裁决。
+    pub(super) fn receipt_dependency<'a>(
+        &'a self,
+        project_id: Option<&str>,
+        start: &RunStart,
+        facts: &'a PreparedAdmission,
+    ) -> impl Fn(&str, Option<super::store::TailSource<'_>>) -> bool + 'a {
+        let candidates = facts
+            .received_input
+            .as_ref()
+            .filter(|_| facts.generation_parent_id.is_none())
+            .map(|input| {
+                (
+                    self.tail
+                        .fingerprint_runs(input, &tail_key(&start.principal, project_id)),
+                    input.current_tail_tool_ids(),
+                    input.last_assistant_markers(),
+                )
+            });
+        move |run, tail| {
+            let (Some((runs, tools, markers)), Some(tail)) = (&candidates, tail) else {
+                return true;
+            };
+            !self.tail.has_run(run)
+                || runs.iter().any(|candidate| candidate == run)
+                || tools
+                    .as_ref()
+                    .is_some_and(|ids| tail.pending_tool_ids.iter().any(|id| ids.contains(id)))
+                || markers.is_some_and(|m| {
+                    tail.delivered_markers
+                        .iter()
+                        .any(|id| m.references.contains(id))
+                })
+        }
+    }
+
     /// Resolves one admission. `ingress_received_at` is the receipt captured at
     /// ingress; the module stamps it onto the attribution — callers ship no
     /// placeholder.

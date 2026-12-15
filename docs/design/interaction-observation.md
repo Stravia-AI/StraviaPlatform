@@ -115,7 +115,7 @@ Provider 汇总用上游口径，不是客户端请求分解。比率从窗口�
 - 客户端终态使用独立 Run 账本，不读 Observation；隐藏轮与重试的用量只合计一次，缺失的缓存及推理分项不冒充完整。见[客户端协议](open-responses.md)。
 - Run TPS 使用已交付全耗时（未交付终态可用实际结束时刻）和已知完整输出；Attempt TPS 用自身全耗时。首 Token 延迟含首次 canonical 输出（含可读思考），不从 TPS 分母扣除；缺少有效耗时或必要用量时不猜。
 
-管理面保留每项已报告覆盖和缺失信息。迟到报告先修正可查询数值，再发布同 kind 的持久终态修订，不发单独的易失 usage 通道。
+管理面保留每项已报告覆盖和缺失信息。迟到报告先修正可查询数值，再发布同 kind 的持久终态修订，不发单独的易失 usage 通道。单独补报不改变最近活动时间或延长历史保留期。只有终态而缺少对应尝试时，标记观测缺口并重新计算恢复统计的覆盖范围。
 部分观察丢失、确认用量字段本身未知与没有输出是三种不同状态。
 
 请求记录的轮次筛选（`min_runs`）取完整根链（含子孙交互）的总 Inference Run 数量（对应详情中的 R1、R2…）；`min_runs` 为 0、1 或缺省时不过滤，WebUI 默认值为 2（至少出现第 2 轮）。
@@ -128,26 +128,29 @@ Attempt 自身没有聚合 coverage；Run 与 Interaction 的覆盖同时报告�
 长期统计读取独立数值汇总，不以仍保留的 Observation 明细代替。SQLite 与 PostgreSQL 维护全局、Route、Provider 与 API Key 的绝对时间整刻钟桶，不保存正文、工具内容、Trace 或长期逐请求账本。
 
 - 用量分析的请求级分类来自请求／拒绝事实；通常展示的 Token、首字与 TPS 从已成功尝试汇总。加权 TPS 是 `Σ output / Σ 完整耗时`；缺输出或耗时、分母无效为未知，已知零保留。
-- 同一来源及修订在事务内以 checkpoint 差额更新桶；删除明细只回收工作 checkpoint，不扣长期累计。历史身份按内部 ID，配置删改不抹掉已累计事实，同名重建不合并。
+- 同一来源及修订在事务内以 checkpoint 差额更新桶。批内可以合并中间状态，但不能跨过改变归属、恢复证据或同桶显示名称的修订；删除明细只回收工作 checkpoint，不扣长期累计。历史身份按内部 ID，配置删改不抹掉已累计事实，同名重建不合并。
 - 汇总写入失败回滚来源事务；若进程不能证明携带统计的事实可靠入账，拒绝手动或自动破坏性清理，不能先删来源再丢贡献。纯正文、工具或 Debug 缺口不触发此闸；未保存事实不可从旧 Debug 或上游重建。
 - 查询窗口为绝对时间整刻钟 `[start_at, end_at)`；长窗口合并充分聚合量再算均值与比率。Provider／API Key 边际过滤互斥：API Key 筛选保留请求级终态成功率、自动恢复率与上游尝试计数；Provider 筛选以 `1 - upstream_error / upstream_request` 表达上游尝试成功率，不推算跨供应商请求级恢复率。
-- 「模型占比」支持按配置路由（`group_by=route`，默认）或底层上游模型（`group_by=upstream`）分组，均支持全量、Provider 与 API Key 筛选。全量路由直接复用 `stats_usage_buckets(scope='model')`；筛选路由与底层调用分布由窄表 `stats_model_breakdown_buckets` / `stats_model_breakdown_checkpoints` 按 15 分钟桶持久累计（不写 `canonical_id`、不随明细清理回滚），查询时经 `ProviderCatalog` 内存索引做跨供应商规范模型归并并保留各供应商变体明细。
+- 「模型占比」支持按配置路由（`group_by=route`，默认）或底层上游模型（`group_by=upstream`）分组，均支持全量、Provider 与 API Key 筛选。全量路由直接复用 `stats_usage_buckets(scope='model')`；筛选路由与底层调用分布合并同一快照下仍可修订的模型事实和已归档的 15 分钟桶（不写 `canonical_id`、不随明细清理回滚），查询时经 `ProviderCatalog` 内存索引做跨供应商规范模型归并并保留各供应商变体明细。
 - 清历史、Debug 或本地聊天都不重置 Stats。选路使用自身短窗口原始事实，不读长期桶冒充实时调度。金额规则见[成本与计费](cost-and-billing.md)。
 
 独立持久汇总不设自动过期或长周期降采样，空间随时间和统计维度增长；只剩汇总时，不能追溯已删除正文或恢复秒级历史。
-统计展示保留未知与零的区别，不以所选范围中的小桶均值代替整体；按量金额与用量各有独立口径。
+运行中的上游尝试若没有已结算金额或时长，最近使用时间可延后到尝试结束时更新；请求计数不等待分词或诊断。统计展示保留未知与零的区别，不以所选范围中的小桶均值代替整体；按量金额与用量各有独立口径。
 
 ## 普通事件、内容与实时游标
 
 ### Canonical Item 与事件形态
 
-普通时间线保存准入／执行／交付／终态、模型轮、尝试、工具、使用量、归属和 gap。事件只保存变更顺序及小属性，正文引用共享内容存储；结构见 [SQLite](../database/sqlite.sql)、[PostgreSQL](../database/postgres.sql) 与[共享正文存储](data-layout-performance.md#共享正文存储与引用回收)。
+普通时间线保存准入／执行／交付／终态、模型轮、尝试、工具、使用量、归属和 gap。以 `sequence` 唯一标识一条不可变事实，正文引用共享内容存储；结构见 [SQLite](../database/sqlite.sql)、[PostgreSQL](../database/postgres.sql) 与[共享正文存储](data-layout-performance.md#共享正文存储与引用回收)。
+
+`observation_events` 保留事件当时的准入、状态、错误及规范项元数据。回放历史水位时不从当前 Run 反推旧状态。`observation_event_contents` 按事件和项内序号关联正文；工具结果同一行保留调用 ID 和错误标记。按交互读取可见输出、按调用 ID 查工具结果各有独立的部分索引，不再额外维护一份块表或工具结果表。Run、Interaction 和尝试的当前摘要仍用于列表、结算和活动判断，不能代替历史事实。
 
 - `model_thinking` 与 `client_visible_content` 按真实 Canonical Item 收口，保留 item 与 part 边界。成功保存完整项；可处理的失败或取消仅保存已收到部分并标未完成。崩溃可丢失未落盘项。
 - 可读思考不是客户端可见输出，不含签名、密文或混淆快照；WS 可见正文仅来自实际发成功的消息。物理分块不制造逻辑项。见 [ADR-0062](../adr/0062-persist-diagnostic-content-at-canonical-item-boundaries.md)。
+- 可读思考在请求执行期间只用于实时展示；普通时间线在本次推理运行结束时统一保存各轮规范项，工具往返、轮次结束和读取历史都不会提前保存。实时断线后可以重新获取仍在内存的最新内容；进程异常退出可能丢失整个请求尚未保存的思考，超出暂存容量会标记观测缺口。推理用量、受保护的回放状态与独立的原始诊断不受此延后影响。
 - `user_input_recorded` 保存本轮输入的完整文本单元（不含媒体或纯工具结果），只在模型侧凭据映射完成后发布；失败或取消不提前发布。它与客户端工具结果仍保留实际收到的内容，采集不等于模型侧替换。
 - 工具开始与结果保留可解析 JSON 或原始参数；无字段表示未采集，JSON null 是实际值。客户端结果每批一行，依调用 ID 关联；同一调用在 UI 上就地合并，不把结果重复展示为新调用。
-- Model Turn 开始／结束合并首个／最后一个 attempt；仍需独立观察的 retry、failover 或等待中的后续尝试分别保留。用量进入尝试终态，迟到报告以更高 sequence 修订同一事实；交付并入 Run 结束。见 [ADR-0077](../adr/0077-slim-interaction-observation-and-file-debug-manifests.md)。
+- Model Turn 开始／结束合并首个／最后一个 attempt；仍需独立观察的 retry、failover 或等待中的后续尝试分别保留。用量进入尝试终态，已提交后收到不同的确认时，以更高 sequence 追加同类终态修订，不重写原行也不重复收费。重复确认不占新序号，未报告、未知与零分别处理；交付并入 Run 结束。见 [ADR-0077](../adr/0077-slim-interaction-observation-and-file-debug-manifests.md)。
 - 缺父观察事实时记录 gap，不造孤儿开始事件、假 parent 或零用量。收口并不重新取发生时间：事件保留生产边界的 `occurred_at`，writer 的接收顺序、实际发生时间和持久 sequence 各有意义。
 
 用户输入与客户端工具结果共用映射登记后的发布边界；纯工具续接没有新文本时仍可发表真实结果。

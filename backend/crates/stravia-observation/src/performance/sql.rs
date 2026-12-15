@@ -100,6 +100,7 @@ impl SqlDetails {
                 self.pool = match value {
                     "main" => Some("main"),
                     "artifact_lock" => Some("artifact_lock"),
+                    "serial_writer" => Some("serial_writer"),
                     "connection" | "unknown" | "unregistered" => Some("unregistered"),
                     _ => None,
                 }

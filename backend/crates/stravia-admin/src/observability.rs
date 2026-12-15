@@ -1738,7 +1738,7 @@ mod tests {
             ),
         ] {
             sqlx::query(
-                "INSERT INTO stats_model_breakdown_buckets
+                "INSERT INTO stats_model_breakdown_archive
                  (filter_scope, filter_id, model_kind, bucket_start, provider_id, model_key, label, request_count,
                   input_tokens_sum, input_tokens_known, output_tokens_sum, output_tokens_known,
                   cache_read_tokens_sum, cache_read_tokens_known, cache_write_tokens_sum, cache_write_tokens_known)

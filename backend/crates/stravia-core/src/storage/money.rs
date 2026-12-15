@@ -45,6 +45,23 @@ pub fn encode_custom_currency(currency: &CustomCurrency) -> anyhow::Result<Strin
     Ok(serde_json::to_string(currency)?)
 }
 
+/// 与 Provider 在同一条语句读取，避免并发追加成本方案时混合两个快照。
+#[derive(sqlx::FromRow)]
+pub(super) struct ProviderWithBasis {
+    #[sqlx(flatten)]
+    provider: crate::db::models::Provider,
+    latest_basis: Option<String>,
+}
+
+impl ProviderWithBasis {
+    pub(super) fn decode(mut self) -> anyhow::Result<crate::db::models::Provider> {
+        if let Some(basis) = self.latest_basis {
+            self.provider.cost_basis = parse_cost_basis(&basis)?;
+        }
+        Ok(self.provider)
+    }
+}
+
 pub fn cost_basis_str(basis: CostBasis) -> &'static str {
     match basis {
         CostBasis::Untracked => "none",

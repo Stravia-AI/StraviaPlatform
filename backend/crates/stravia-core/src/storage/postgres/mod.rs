@@ -43,11 +43,13 @@ impl PostgresAdapter {
     pub async fn connect(config: SqlBackendConfig) -> anyhow::Result<Self> {
         let pool = PgPoolOptions::new()
             .max_connections(config.max_connections)
+            // 高并发下同一连接刚归还就被取走，省掉连续两次存活检查中的第二次。
+            .ping_after_idle(Duration::from_millis(100))
             .acquire_time_level(log::LevelFilter::Debug)
             .min_connections(config.min_connections)
             .acquire_timeout(config.acquire_timeout)
             .idle_timeout(config.idle_timeout)
-            .connect(&config.url)
+            .connect_with_serial_writer(&config.url)
             .await
             .context("failed to connect postgres")?;
         Ok(Self { pool })

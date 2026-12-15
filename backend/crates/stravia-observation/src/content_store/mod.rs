@@ -13,9 +13,11 @@
 //! 方按摘要命中已有行、只写引用。摘要命中只是提示，事务内重检。
 
 use std::collections::HashMap;
+use std::sync::LazyLock;
 
 use anyhow::{Context, ensure};
 use aws_lc_rs::digest::{Context as Sha256Context, SHA256};
+use bytes::Bytes;
 use sqlx::{PgPool, SqlitePool};
 
 use stravia_runtime_contract::protocol::ir::content::{ContentFormat, ContentUnitBody};
@@ -95,11 +97,12 @@ pub fn format_from_code(code: i64) -> Option<ContentFormat> {
 
 /// 一份待写入的正文。`bytes` 在 `prepare_missing` 之前是原始字节，之后是 codec 字节；
 /// `encoded` 记录当前形态，陈旧的存在性提示可以在不重新序列化的前提下重建正文。
+#[derive(Clone)]
 pub struct Content {
     digest: ContentDigest,
     format: ContentFormat,
     raw_len: i64,
-    bytes: Vec<u8>,
+    bytes: Bytes,
     encoded: bool,
 }
 
@@ -149,14 +152,14 @@ impl Content {
             digest,
             format,
             raw_len,
-            bytes: raw,
+            bytes: raw.into(),
             encoded: false,
         }
     }
 
     /// 释放正文；只有在调用方的事务已锁定对应行（或已写入）后才可调用。
     fn release(&mut self) {
-        self.bytes = Vec::new();
+        self.bytes = Bytes::new();
         self.encoded = true;
     }
 }
@@ -261,31 +264,107 @@ impl Bodies {
     }
 }
 
-/// 压缩尚未确认存在的内容正文；存在性提示在写事务之前给出，因此这里只处理缺失项。
-/// 巨大正文的压缩在阻塞线程池完成，不占用异步调度线程。
+// 等效工作量包含每帧固定开销。小批在当前任务完成，大批最多分给四个阻塞任务。
+const PREPARE_WORK_UNIT: usize = 64 * 1024;
+const MAX_PREPARE_WORKERS: usize = 4;
+static PREPARE_WORKERS: LazyLock<usize> = LazyLock::new(|| {
+    std::thread::available_parallelism()
+        .map(|n| n.get().min(MAX_PREPARE_WORKERS))
+        .unwrap_or(1)
+});
+
+fn encode_work(bytes: usize) -> usize {
+    if bytes < crate::storage_codec::MIN_COMPRESS_BYTES {
+        256
+    } else {
+        bytes.saturating_add(16 * 1024)
+    }
+}
+
+impl Content {
+    fn take_raw(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.bytes).into()
+    }
+
+    fn set_encoded(&mut self, bytes: Bytes) {
+        self.bytes = bytes;
+        self.encoded = true;
+    }
+}
+
+/// 只压缩未命中的摘要。重复项共享编码帧，每个位置都能单独交给后续事务重检。
 pub async fn prepare_missing(contents: &mut [Content], ids: &[Option<i64>]) -> anyhow::Result<()> {
     ensure!(contents.len() == ids.len(), "content id count mismatch");
-    let pending: Vec<_> = contents
-        .iter_mut()
+    if !contents
+        .iter()
         .zip(ids)
-        .enumerate()
-        .filter(|(_, (content, id))| id.is_none() && !content.encoded)
-        .map(|(index, (content, _))| (index, std::mem::take(&mut content.bytes)))
-        .collect();
-    if pending.is_empty() {
+        .any(|(c, id)| id.is_none() && !c.encoded)
+    {
         return Ok(());
     }
-    let prepared = tokio::task::spawn_blocking(move || {
-        pending
-            .into_iter()
-            .map(|(index, raw)| Ok((index, crate::storage_codec::encode(raw.into())?)))
-            .collect::<anyhow::Result<Vec<_>>>()
-    })
-    .await
-    .context("content preparation worker failed")??;
-    for (index, bytes) in prepared {
-        contents[index].bytes = bytes;
-        contents[index].encoded = true;
+    let mut pending = Vec::new();
+    let mut duplicates = Vec::new();
+    let mut first = HashMap::new();
+    let mut work = 0usize;
+    for (i, (content, id)) in contents.iter().zip(ids).enumerate() {
+        if id.is_some() {
+            continue;
+        }
+        if contents.len() > 1 {
+            let representative = *first.entry(content.digest).or_insert(i);
+            if representative != i {
+                if !content.encoded {
+                    duplicates.push((i, representative));
+                }
+                continue;
+            }
+        }
+        if !content.encoded {
+            work = work.saturating_add(encode_work(content.bytes.len()));
+            pending.push(i);
+        }
+    }
+    if work <= PREPARE_WORK_UNIT {
+        for i in pending {
+            let bytes = crate::storage_codec::encode(contents[i].take_raw().into())?;
+            contents[i].set_encoded(bytes.into());
+        }
+    } else {
+        let workers = (work / PREPARE_WORK_UNIT)
+            .min(*PREPARE_WORKERS)
+            .min(pending.len());
+        // 从最重的帧开始分配，避免大帧集中在同一任务。只移动字节，原位置与 SQL 锁序不变。
+        if workers > 1 {
+            pending.sort_unstable_by_key(|&i| std::cmp::Reverse(contents[i].bytes.len()));
+        }
+        let mut buckets = vec![Vec::new(); workers];
+        let mut loads = [0usize; MAX_PREPARE_WORKERS];
+        for i in pending {
+            let target = (0..workers)
+                .min_by_key(|&j| loads[j])
+                .expect("nonempty work");
+            let raw = contents[i].take_raw();
+            loads[target] = loads[target].saturating_add(encode_work(raw.len()));
+            buckets[target].push((i, raw));
+        }
+        let mut jobs = tokio::task::JoinSet::new();
+        for mut bucket in buckets {
+            jobs.spawn_blocking(move || {
+                for (_, raw) in &mut bucket {
+                    *raw = crate::storage_codec::encode(std::mem::take(raw).into())?;
+                }
+                Ok::<_, anyhow::Error>(bucket)
+            });
+        }
+        while let Some(result) = jobs.join_next().await {
+            for (i, bytes) in result.context("content preparation worker failed")?? {
+                contents[i].set_encoded(bytes.into());
+            }
+        }
+    }
+    for (i, representative) in duplicates {
+        let bytes = contents[representative].bytes.clone();
+        contents[i].set_encoded(bytes);
     }
     Ok(())
 }
@@ -327,6 +406,56 @@ impl DigestPositions {
                     ids[*index] = Some(id);
                 }
             }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod prepare_tests {
+    use super::*;
+
+    fn synthetic_incompressible(len: usize, seed: u64) -> Vec<u8> {
+        let mut x = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut out = Vec::with_capacity(len);
+        while out.len() < len {
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            let bytes = x.wrapping_mul(0x2545_F491_4F6C_DD1D).to_le_bytes();
+            let take = (len - out.len()).min(bytes.len());
+            out.extend_from_slice(&bytes[..take]);
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn missing_and_duplicate_frames_survive_partial_hints_and_reordering()
+    -> anyhow::Result<()> {
+        let raws = [
+            b"small".to_vec(),
+            "compressed".repeat(20_000).into_bytes(),
+            synthetic_incompressible(200_000, 1),
+            b"small".to_vec(),
+            "compressed".repeat(20_000).into_bytes(),
+            synthetic_incompressible(200_000, 2),
+        ];
+        let mut contents: Vec<_> = raws
+            .iter()
+            .map(|raw| {
+                Content::with_digest(
+                    content_digest(ContentFormat::Text, raw),
+                    ContentFormat::Text,
+                    raw.clone(),
+                )
+            })
+            .collect();
+        prepare_missing(&mut contents, &[None, None, None, Some(1), None, None]).await?;
+        // 提示在事务内失效，再准备先前跳过的内容。拆批、换序后每个位置仍持有完整正文。
+        assert!(!contents[3].encoded);
+        prepare_missing(&mut contents, &[None; 6]).await?;
+        for (content, raw) in contents.into_iter().rev().zip(raws.iter().rev()) {
+            assert_eq!(crate::storage_codec::decode(&content.bytes)?.as_ref(), raw);
         }
         Ok(())
     }

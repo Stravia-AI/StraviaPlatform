@@ -5,22 +5,13 @@ const REJECTION_BATCH_SIZE: i64 = 100;
 /// SQLite 下一条到期交互；写事务与写租约外的预读共用，预读据此猜测写事务将删除的交互。
 const SQLITE_NEXT_EXPIRED: &str = "SELECT id FROM interaction_observations WHERE last_active_at<=? AND status<>'running' ORDER BY last_active_at,id LIMIT 1";
 /// SQLite 删除交互 `?1` 后将失去这一处引用的正文。
-const SQLITE_EXPIRED_CONTENT_IDS: &str = "SELECT content_id FROM observation_event_contents WHERE sequence IN (SELECT sequence FROM observation_events WHERE interaction_id=?1) UNION SELECT content_id FROM observation_tool_results WHERE sequence IN (SELECT sequence FROM observation_events WHERE interaction_id=?1)";
+const SQLITE_EXPIRED_CONTENT_IDS: &str = "SELECT DISTINCT content_id FROM observation_event_contents WHERE sequence IN (SELECT sequence FROM observation_events WHERE interaction_id=?1)";
 /// 删除交互 `?1` 时改写的表，以及选出被删行的谓词；新增被删表时与删除语句一起更新。
-/// observation_blocks 不在删除语句里：它随 observation_events 的外键级联删除。
-const SQLITE_PURGED_ROWS: [(&str, &str); 14] = [
+const SQLITE_PURGED_ROWS: [(&str, &str); 12] = [
     ("history_search_segments", "interaction_id=?1"),
     ("history_search_progress", "interaction_id=?1"),
     (
         "observation_event_contents",
-        "sequence IN (SELECT sequence FROM observation_events WHERE interaction_id=?1)",
-    ),
-    (
-        "observation_tool_results",
-        "sequence IN (SELECT sequence FROM observation_events WHERE interaction_id=?1)",
-    ),
-    (
-        "observation_blocks",
         "sequence IN (SELECT sequence FROM observation_events WHERE interaction_id=?1)",
     ),
     ("observation_events", "interaction_id=?1"),
@@ -35,7 +26,7 @@ const SQLITE_PURGED_ROWS: [(&str, &str); 14] = [
 ];
 
 /// 清空历史时将被删除的交互（非 running / waiting_client）引用的全部正文。
-const CLEARED_CONTENT_IDS: &str = "SELECT content_id FROM observation_event_contents WHERE sequence IN (SELECT e.sequence FROM observation_events e JOIN interaction_observations i ON i.id=e.interaction_id WHERE i.status NOT IN ('running','waiting_client')) UNION SELECT content_id FROM observation_tool_results WHERE sequence IN (SELECT e.sequence FROM observation_events e JOIN interaction_observations i ON i.id=e.interaction_id WHERE i.status NOT IN ('running','waiting_client'))";
+const CLEARED_CONTENT_IDS: &str = "SELECT DISTINCT content_id FROM observation_event_contents WHERE sequence IN (SELECT e.sequence FROM observation_events e JOIN interaction_observations i ON i.id=e.interaction_id WHERE i.status NOT IN ('running','waiting_client'))";
 
 pub struct RetentionBatch {
     pub removed_interactions: Vec<String>,
@@ -138,7 +129,6 @@ impl ObservationStore {
                         "DELETE FROM history_search_segments WHERE interaction_id=?",
                         "DELETE FROM history_search_progress WHERE interaction_id=?",
                         "DELETE FROM observation_event_contents WHERE sequence IN (SELECT sequence FROM observation_events WHERE interaction_id=?)",
-                        "DELETE FROM observation_tool_results WHERE sequence IN (SELECT sequence FROM observation_events WHERE interaction_id=?)",
                         "DELETE FROM observation_events WHERE interaction_id=?",
                         "DELETE FROM credential_mapping_reuses WHERE interaction_id=?",
                         "DELETE FROM observation_pending_tools WHERE interaction_id=?",
@@ -178,7 +168,7 @@ impl ObservationStore {
                     .await?;
                 if let Some(id) = &interaction {
                     let content_ids: Vec<i64> = sqlx::query_scalar(
-                        "SELECT content_id FROM observation_event_contents WHERE sequence IN (SELECT sequence FROM observation_events WHERE interaction_id=$1) UNION SELECT content_id FROM observation_tool_results WHERE sequence IN (SELECT sequence FROM observation_events WHERE interaction_id=$1)",
+                        "SELECT DISTINCT content_id FROM observation_event_contents WHERE sequence IN (SELECT sequence FROM observation_events WHERE interaction_id=$1)",
                     )
                     .bind(id)
                     .fetch_all(&mut *tx)
@@ -187,7 +177,6 @@ impl ObservationStore {
                         "DELETE FROM history_search_progress WHERE interaction_id=$1",
                         "DELETE FROM history_search_segments WHERE interaction_id=$1",
                         "DELETE FROM observation_event_contents WHERE sequence IN (SELECT sequence FROM observation_events WHERE interaction_id=$1)",
-                        "DELETE FROM observation_tool_results WHERE sequence IN (SELECT sequence FROM observation_events WHERE interaction_id=$1)",
                         "DELETE FROM observation_events WHERE interaction_id=$1",
                         "DELETE FROM credential_mapping_reuses WHERE interaction_id=$1",
                         "DELETE FROM observation_pending_tools WHERE interaction_id=$1",
@@ -372,7 +361,7 @@ impl ObservationStore {
                     .fetch_all(&mut *tx)
                     .await?;
                 // 引用行随交互级联删除；先记下将失去引用的正文，删除后在同一事务入 GC 队列。
-                let content_ids: Vec<i64> = sqlx::query_scalar("SELECT content_id FROM observation_event_contents WHERE sequence IN (SELECT sequence FROM observation_events WHERE interaction_id = ANY($1)) UNION SELECT content_id FROM observation_tool_results WHERE sequence IN (SELECT sequence FROM observation_events WHERE interaction_id = ANY($1))")
+                let content_ids: Vec<i64> = sqlx::query_scalar("SELECT DISTINCT content_id FROM observation_event_contents WHERE sequence IN (SELECT sequence FROM observation_events WHERE interaction_id = ANY($1))")
                     .bind(&interaction_ids)
                     .fetch_all(&mut *tx)
                     .await?;

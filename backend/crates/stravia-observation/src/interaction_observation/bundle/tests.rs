@@ -431,13 +431,40 @@ async fn bundle_usage_revision_preserves_reported_fields() -> anyhow::Result<()>
         model_turn_id: "turn".into(),
         status: "completed".into(),
     });
+    // 先让合并终态可见，再补一条修订，之后才分别申请历史与当前票据。
+    observation.flush().await?;
+    let forest = observation.query_forest(ForestQuery::default()).await?;
+    let through = forest.snapshot_sequence;
+    let interaction = &forest.roots.first().expect("fixture root").interactions[0];
+    run.record(RunEvent::UsageConfirmed {
+        model_turn_id: "turn".into(),
+        attempt_id: "attempt".into(),
+        usage: ConfirmedUsage {
+            input_tokens: Some(31),
+            ..Default::default()
+        },
+    });
     finish(&run, "completed", None);
-    // 用量修订在 Turn 收尾前并入合并后的尾事件，不再追加行；导出只反映修订后的事实。
+    observation.flush().await?;
+    let historical = observation
+        .issue_bundle_ticket(BundleRequest {
+            kind: BundleResourceKind::Interaction,
+            resource_id: interaction.id.clone(),
+            through_sequence: Some(through),
+        })
+        .await?;
+    let (_, before) = download(&observation, &historical).await?;
+    assert_eq!(before["through_event_sequence"], through);
+    assert_eq!(before["usage"]["input_tokens"], 24);
+    assert_eq!(before["usage"]["output_tokens"], 7);
+    let old = before["events"].as_array().unwrap().last().unwrap();
+    assert_eq!(old["kind"], "model_turn_finished");
+    assert_eq!(old["payload"]["attempt"]["usage"]["input_tokens"], 30);
     let issued = ticket(&observation).await?;
     let (manifest, summary) = download(&observation, &issued).await?;
     assert_eq!(manifest["through_event_sequence"], issued.through_sequence);
     assert_eq!(summary["status"], "completed");
-    assert_eq!(summary["usage"]["input_tokens"], 24);
+    assert_eq!(summary["usage"]["input_tokens"], 25);
     assert_eq!(summary["usage"]["output_tokens"], 7);
     assert_eq!(summary["usage"]["cache_write_tokens"], 0);
     assert_eq!(summary["usage"]["reasoning_tokens"], Value::Null);
@@ -459,7 +486,9 @@ async fn bundle_usage_revision_preserves_reported_fields() -> anyhow::Result<()>
         .rev()
         .find(|event| event["kind"] == "model_turn_finished")
         .expect("merged turn terminal");
-    assert_eq!(finished["payload"]["usage"]["input_tokens"], 30);
+    assert!(finished["sequence"].as_i64().unwrap() > through);
+    assert_eq!(finished["payload"]["usage"]["input_tokens"], 31);
+    assert_eq!(finished["payload"]["attempt"]["usage"]["output_tokens"], 7);
     drop(run);
     observation.shutdown().await;
     pool.close().await;

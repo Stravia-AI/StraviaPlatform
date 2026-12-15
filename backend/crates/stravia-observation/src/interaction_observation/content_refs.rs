@@ -39,7 +39,8 @@ pub(super) fn unit_content(unit: &ContentUnit<'_>) -> Content {
     Content::from_unit_body(unit.body)
 }
 
-/// 在调用方事务内登记正文，返回与 `contents` 同序的 content id。
+/// 在调用方写事务内按 Principal 登记正文并释放正文缓冲，返回与 `contents` 同序的 ID。
+/// 编码或数据库错误由调用方回滚。
 pub async fn intern_sqlite(
     connection: &mut SqliteConnection<'_>,
     principal: &str,
@@ -48,10 +49,10 @@ pub async fn intern_sqlite(
     if contents.is_empty() {
         return Ok(Vec::new());
     }
-    let scope = content_store::sqlite::resolve_scope(connection, &scope_key(principal)).await?;
-    content_store::sqlite::intern(connection, scope, contents).await
+    content_store::sqlite::intern_principal(connection, &scope_key(principal), contents).await
 }
 
+/// PostgreSQL 版 [`intern_sqlite`]；作用域与正文共享锁持有至调用方事务结束。
 pub async fn intern_postgres(
     connection: &mut PgConnection<'_>,
     principal: &str,
@@ -60,8 +61,7 @@ pub async fn intern_postgres(
     if contents.is_empty() {
         return Ok(Vec::new());
     }
-    let scope = content_store::postgres::resolve_scope(connection, &scope_key(principal)).await?;
-    content_store::postgres::intern(connection, scope, contents).await
+    content_store::postgres::intern_principal(connection, &scope_key(principal), contents).await
 }
 
 /// 读取某个交互 Principal 的一批正文；该 Principal 没有 scope 时没有正文。
@@ -105,15 +105,14 @@ pub(super) async fn read_scoped(
                 content_store::sqlite::read(&mut connection, scope, content_ids).await?
             }
         }
-        ObservationStore::Postgres(pool, _) => {
-            let mut connection = pool.acquire().await?;
-            let Some(scope) =
-                content_store::postgres::scope_id(&mut connection, &scope_key).await?
-            else {
-                return Ok(Bodies::from_rows(Vec::new()));
-            };
-            content_store::postgres::read(&mut connection, scope, content_ids).await?
-        }
+        ObservationStore::Postgres(pool, _) => super::store::pg_read!(pool, |connection| {
+            match content_store::postgres::scope_id(connection, &scope_key).await? {
+                Some(scope) => {
+                    content_store::postgres::read(connection, scope, content_ids).await?
+                }
+                None => Vec::new(),
+            }
+        }),
     };
     Ok(Bodies::from_rows(rows))
 }

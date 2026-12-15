@@ -1,7 +1,9 @@
+mod thinking;
+
 use std::{
     collections::{HashMap, HashSet},
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicI64, Ordering},
     },
     time::{Duration, Instant},
@@ -32,13 +34,68 @@ pub(super) struct AdmitPayload {
     pub interaction_id: tokio::sync::watch::Sender<Option<String>>,
 }
 
-pub(super) const QUEUE_CAPACITY: usize = 2048;
+// 为突发请求的生命周期命令留出余量；正文槽独立限量，避免扩容同步放大在途正文。
+pub(super) const QUEUE_CAPACITY: usize = 3072;
+pub(super) const TEXT_SLOTS: usize = 1024;
+const QUEUE_PRESSURE: u64 = 128;
+const PACK_COMMANDS: usize = 6;
+const PACK_BYTES: usize = 8 * 1024;
+
+// 仅追加到 FIFO 最后一槽。控制命令和可增长的正文切断合并；弱引用不延长槽或租约的寿命。
+type SharedPack = Mutex<Option<CommandPack>>;
+type QueueTail = Arc<Mutex<Weak<SharedPack>>>;
+
+struct CommandPack {
+    bytes: usize,
+    following: Vec<CommandEnvelope>,
+}
 
 struct CommandEnvelope {
     command: WriterCommand,
     context: PerfContext,
     enqueued: Instant,
     _lease: QueueLease,
+    pack: Option<Arc<SharedPack>>,
+}
+
+struct WriterReceiver {
+    receiver: mpsc::Receiver<CommandEnvelope>,
+    following: std::vec::IntoIter<CommandEnvelope>,
+}
+
+impl WriterReceiver {
+    fn unpack(&mut self, mut head: CommandEnvelope) -> CommandEnvelope {
+        if let Some(pack) = head.pack.take() {
+            // 与最后一次追加互斥。取走后，即使生产者刚升级了弱引用也不能再追加。
+            self.following = pack
+                .lock()
+                .take()
+                .expect("queued pack")
+                .following
+                .into_iter();
+        }
+        head
+    }
+
+    async fn recv(&mut self) -> Option<CommandEnvelope> {
+        if let Some(next) = self.following.next() {
+            return Some(next);
+        }
+        let head = self.receiver.recv().await?;
+        Some(self.unpack(head))
+    }
+
+    fn try_recv(&mut self) -> Result<CommandEnvelope, mpsc::error::TryRecvError> {
+        if let Some(next) = self.following.next() {
+            return Ok(next);
+        }
+        let head = self.receiver.try_recv()?;
+        Ok(self.unpack(head))
+    }
+
+    fn len(&self) -> usize {
+        self.receiver.len() + self.following.len()
+    }
 }
 
 enum QueueLease {
@@ -55,6 +112,45 @@ impl Drop for QueueLease {
 }
 
 impl CommandEnvelope {
+    // 预留凭证保证的是发送时仍有容量，不代表已经占据某个 FIFO 位置。
+    // 所有生产者在同一把尾锁内决定追加或发送，接收方取走包后禁止再追加。
+    fn pack(mut self, tail: &mut Weak<SharedPack>, bytes: usize, pressured: bool) -> Option<Self> {
+        if !pressured
+            || bytes >= PACK_BYTES
+            || !matches!(
+                self.command,
+                WriterCommand::Event { .. }
+                    | WriterCommand::UserInput { .. }
+                    | WriterCommand::Admit(_)
+                    | WriterCommand::ClientCompletion { .. }
+                    | WriterCommand::Finish { .. }
+                    | WriterCommand::Finalize { .. }
+                    | WriterCommand::ClientToolResults { .. }
+                    | WriterCommand::CommitTurnStart { .. }
+                    | WriterCommand::Reject { .. }
+            )
+        {
+            *tail = Weak::new();
+            return Some(self);
+        }
+        if let Some(slot) = tail.upgrade()
+            && let Some(pack) = slot.lock().as_mut()
+            && pack.following.len() < PACK_COMMANDS - 1
+            && pack.bytes + bytes <= PACK_BYTES
+        {
+            pack.bytes += bytes;
+            pack.following.push(self);
+            return None;
+        }
+        let slot = Arc::new(Mutex::new(Some(CommandPack {
+            bytes,
+            following: Vec::new(),
+        })));
+        *tail = Arc::downgrade(&slot);
+        self.pack = Some(slot);
+        Some(self)
+    }
+
     fn dequeue(self) -> (WriterCommand, PerfContext) {
         performance::record_wait(
             "observation.queue.wait",
@@ -71,11 +167,13 @@ impl CommandEnvelope {
 pub(super) struct WriterSender {
     sender: mpsc::Sender<CommandEnvelope>,
     usage: ResourceUsage,
+    tail: QueueTail,
 }
 
 pub(super) struct WriterPermit {
     permit: mpsc::OwnedPermit<CommandEnvelope>,
     usage: ResourceUsage,
+    tail: QueueTail,
 }
 
 pub(super) struct QueuedText {
@@ -104,24 +202,51 @@ impl QueuedText {
 }
 
 impl WriterSender {
-    fn envelope(usage: &ResourceUsage, command: WriterCommand) -> CommandEnvelope {
+    fn channel(capacity: usize) -> (Self, WriterReceiver) {
+        let (sender, receiver) = mpsc::channel(capacity);
+        (
+            Self {
+                sender,
+                usage: ResourceUsage::new("observation_queue", "observation"),
+                tail: QueueTail::default(),
+            },
+            WriterReceiver {
+                receiver,
+                following: Default::default(),
+            },
+        )
+    }
+
+    pub(super) fn pressure_probe(&self) -> impl Fn() -> bool + Send + Sync + 'static {
+        // 预留但未使用的生命周期槽不算积压。回调不持有 Sender，不能阻止关停。
+        let usage = self.usage.clone();
+        move || usage.items() >= QUEUE_PRESSURE
+    }
+
+    fn envelope(usage: &ResourceUsage, command: WriterCommand) -> (CommandEnvelope, usize) {
+        let bytes;
         let lease = if let WriterCommand::Text { run_id, event, .. } = &command {
             let mut text = event.lock();
             text.base_bytes = std::mem::size_of::<WriterCommand>() + run_id.len();
-            let bytes = text.base_bytes + text.event.as_ref().map_or(0, event_bytes);
+            bytes = text.base_bytes + text.event.as_ref().map_or(0, event_bytes);
             text.lease = Some(usage.lease(1, bytes as u64));
             QueueLease::Text(Arc::clone(event))
         } else {
+            bytes = command.logical_bytes();
             QueueLease::Direct {
-                _lease: usage.lease(1, command.logical_bytes() as u64),
+                _lease: usage.lease(1, bytes as u64),
             }
         };
-        CommandEnvelope {
-            _lease: lease,
-            command,
-            context: performance::current_context(),
-            enqueued: Instant::now(),
-        }
+        (
+            CommandEnvelope {
+                _lease: lease,
+                command,
+                context: performance::current_context(),
+                enqueued: Instant::now(),
+                pack: None,
+            },
+            bytes,
+        )
     }
 
     pub(super) fn capacity(&self) -> usize {
@@ -150,8 +275,10 @@ impl WriterSender {
             Ok(permit) => permit,
             Err(_) => return Err(mpsc::error::SendError(())),
         };
-        let mut envelope = Self::envelope(&self.usage, command);
+        let (mut envelope, _) = Self::envelope(&self.usage, command);
         envelope.context = context;
+        let mut tail = self.tail.lock();
+        *tail = Weak::new();
         permit.send(envelope);
         Ok(())
     }
@@ -160,16 +287,20 @@ impl WriterSender {
         &self,
         command: WriterCommand,
     ) -> Result<(), mpsc::error::TrySendError<Box<WriterCommand>>> {
-        self.sender
-            .try_send(Self::envelope(&self.usage, command))
-            .map_err(|error| match error {
-                mpsc::error::TrySendError::Full(envelope) => {
-                    mpsc::error::TrySendError::Full(Box::new(envelope.command))
-                }
-                mpsc::error::TrySendError::Closed(envelope) => {
-                    mpsc::error::TrySendError::Closed(Box::new(envelope.command))
-                }
-            })
+        let (envelope, bytes) = Self::envelope(&self.usage, command);
+        let mut tail = self.tail.lock();
+        let pressured = self.usage.items() >= QUEUE_PRESSURE && !self.sender.is_closed();
+        let Some(envelope) = envelope.pack(&mut tail, bytes, pressured) else {
+            return Ok(());
+        };
+        self.sender.try_send(envelope).map_err(|error| match error {
+            mpsc::error::TrySendError::Full(envelope) => {
+                mpsc::error::TrySendError::Full(Box::new(envelope.command))
+            }
+            mpsc::error::TrySendError::Closed(envelope) => {
+                mpsc::error::TrySendError::Closed(Box::new(envelope.command))
+            }
+        })
     }
 
     pub(super) fn try_reserve_owned(self) -> Result<WriterPermit, ()> {
@@ -178,6 +309,7 @@ impl WriterSender {
             .map(|permit| WriterPermit {
                 permit,
                 usage: self.usage,
+                tail: self.tail,
             })
             .map_err(|_| ())
     }
@@ -185,10 +317,18 @@ impl WriterSender {
 
 impl WriterPermit {
     pub(super) fn send(self, command: WriterCommand) -> WriterSender {
-        let envelope = WriterSender::envelope(&self.usage, command);
+        let (envelope, bytes) = WriterSender::envelope(&self.usage, command);
+        let mut tail = self.tail.lock();
+        let sender = match envelope.pack(&mut tail, bytes, self.usage.items() >= QUEUE_PRESSURE) {
+            Some(head) => self.permit.send(head),
+            // 先将命令和独立的资源租约交给末槽，再归还未使用的预留容量。
+            None => self.permit.release(),
+        };
+        drop(tail);
         WriterSender {
-            sender: self.permit.send(envelope),
+            sender,
             usage: self.usage,
+            tail: self.tail,
         }
     }
 }
@@ -226,7 +366,7 @@ impl TestQueueHold {
         }
     }
 
-    async fn recv(&mut self, rx: &mut mpsc::Receiver<CommandEnvelope>) -> Option<CommandEnvelope> {
+    async fn recv(&mut self, rx: &mut WriterReceiver) -> Option<CommandEnvelope> {
         use tokio::io::AsyncReadExt;
         loop {
             if let Some(stream) = &mut self.held {
@@ -243,7 +383,7 @@ impl TestQueueHold {
                 }
                 continue;
             }
-            if self.draining && rx.is_empty() {
+            if self.draining && rx.len() == 0 {
                 self.draining = false;
                 println!("STRAVIA_TEST_OBSERVATION_QUEUE_DRAINED");
             }
@@ -718,6 +858,7 @@ fn metadata_bytes(metadata: &super::RequestMetadata) -> usize {
 }
 
 pub(super) struct WriterDeps {
+    pub model_rollup: Arc<tokio::sync::Notify>,
     pub store: ObservationStore,
     pub flight_recorder: crate::flight_recorder::FlightRecorderEngine,
     pub retention: crate::history_retention::HistoryRetention,
@@ -761,7 +902,84 @@ struct PendingTurnFinish {
     attempt_id: Option<String>,
     attempt: RunEvent,
     at: i64,
-    usage: Option<ConfirmedUsage>,
+}
+
+impl PendingTurnFinish {
+    // 尚未持久化的 attempt 可直接合并确认；一旦终态已提交，后到修订必须另占序号。
+    fn merge_usage(&mut self, revision: &ConfirmedUsage) {
+        let RunEvent::TargetAttemptFinished { usage, .. } = &mut self.attempt else {
+            unreachable!("attempt finish")
+        };
+        super::store::coalesce_usage(usage, revision);
+    }
+
+    // 终态事件保存点已回滚。用量确认是独立事实，即使终态无法写入也要保住它；
+    // 终态本身的缺口仍阻止历史清理。只在失败路径构造单独的修订。
+    async fn preserve_usage(
+        store: &ObservationStore,
+        interaction: &str,
+        run_id: &str,
+        event: &RunEvent,
+        at: i64,
+        updates: &broadcast::Sender<ObservationUpdate>,
+        trace_sequence: &AtomicI64,
+    ) {
+        let RunEvent::TargetAttemptFinished {
+            model_turn_id,
+            attempt_id,
+            usage: Some(usage),
+            ..
+        } = event
+        else {
+            return;
+        };
+        let revision = RunEvent::UsageConfirmed {
+            model_turn_id: model_turn_id.clone(),
+            attempt_id: attempt_id.clone(),
+            usage: usage.clone(),
+        };
+        match store
+            .persist_run_events(interaction, run_id, &[(revision, None, at)])
+            .await
+        {
+            Ok(events) => {
+                for event in events {
+                    publish(updates, trace_sequence, event);
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%run_id, cause=%redacted_persist_cause(&error), "confirmed usage persistence failed after terminal rollback");
+            }
+        }
+    }
+
+    // 正常完成走合并路径。独立结算和故障补偿的写事务 Future 在使用时才装箱，
+    // 不让嵌套保存点和完整 RunEvent 撑大常驻 writer 的状态机与 poll 栈帧。
+    async fn persist_alone(
+        self,
+        store: &ObservationStore,
+        interaction: &str,
+        updates: &broadcast::Sender<ObservationUpdate>,
+        trace_sequence: &AtomicI64,
+    ) -> anyhow::Result<Vec<ObservationEvent>> {
+        let batch = [(self.attempt, None, self.at)];
+        let result = store
+            .persist_run_events(interaction, &self.run_id, &batch)
+            .await;
+        if result.is_err() {
+            Box::pin(Self::preserve_usage(
+                store,
+                interaction,
+                &self.run_id,
+                &batch[0].0,
+                self.at,
+                updates,
+                trace_sequence,
+            ))
+            .await;
+        }
+        result
+    }
 }
 
 async fn persist_turn_start_phase(
@@ -817,14 +1035,22 @@ async fn persist_turn_finish_phase(
             turn,
             at,
             Some((&pending.attempt, pending.at)),
-            pending.usage.as_ref(),
         )
         .await
 }
 
-const SQLITE_BATCH_MAX_COMMANDS: usize = 16;
-const SQLITE_BATCH_COALESCE_WINDOW: Duration = Duration::from_millis(2);
-const SQLITE_BATCH_MAX_HOLD: Duration = Duration::from_millis(4);
+const BATCH_COALESCE_WINDOW: Duration = Duration::from_millis(2);
+
+// 只有已排满一大批时才延长持锁预算，不为凑大批增加空闲等待。
+// 在命令间检查软上限；单次写入和最终提交仍不可拆分。
+fn sqlite_batch_limits(backlog: usize) -> (usize, Duration) {
+    const BUSY_BATCH: usize = 64;
+    if backlog >= BUSY_BATCH {
+        (BUSY_BATCH, Duration::from_millis(24))
+    } else {
+        (16, Duration::from_millis(4))
+    }
+}
 
 fn is_batchable_command(command: &WriterCommand) -> bool {
     !matches!(
@@ -836,10 +1062,39 @@ fn is_batchable_command(command: &WriterCommand) -> bool {
     )
 }
 
+// 一个轮次会发送多个通知。PG 只合并 Turn 和 Attempt，单次收尾的额外
+// 结算往返比即时更新更贵。SQLite 还合并 Run，同一请求内就可以折叠状态。
+// 只看本批已有的写入，不为凑批等待；正文、诊断、空操作均不计数。
+fn should_batch_usage<'a>(
+    store: &ObservationStore,
+    commands: impl Iterator<Item = &'a WriterCommand>,
+) -> bool {
+    let sqlite = matches!(store, ObservationStore::Sqlite(..));
+    let minimum = if sqlite { 2 } else { 3 };
+    commands
+        .filter(|cmd| match cmd {
+            WriterCommand::Event { event, .. } => match event {
+                RunEvent::TargetAttemptStarted { .. } | RunEvent::TargetAttemptFinished { .. } => {
+                    true
+                }
+                RunEvent::ModelTurnStarted { .. }
+                | RunEvent::ModelTurnFinished { .. }
+                | RunEvent::UsageConfirmed { .. }
+                | RunEvent::RequestFailed { .. } => sqlite,
+                _ => false,
+            },
+            WriterCommand::CommitTurnStart { .. } | WriterCommand::Finish { .. } => sqlite,
+            _ => false,
+        })
+        .nth(minimum - 1)
+        .is_some()
+}
+
 #[derive(Default)]
 struct BatchPostCommit {
     events: Vec<ObservationEvent>,
     live_updates: Vec<ObservationUpdate>,
+    retired_thinking: Vec<String>,
     admitted_runs: Vec<String>,
     touched_interactions: HashMap<String, i64>,
     had_usage: bool,
@@ -1033,6 +1288,7 @@ async fn run_deferred_trace_actions(
 
 pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<()>) {
     let WriterDeps {
+        model_rollup,
         store,
         flight_recorder,
         retention,
@@ -1052,7 +1308,8 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
     let capacity = QUEUE_CAPACITY;
     #[cfg(feature = "test-support")]
     let mut queue_hold = TestQueueHold::new();
-    let (tx, mut rx) = mpsc::channel(capacity);
+    let (tx, mut rx) = WriterSender::channel(capacity);
+    let queued = tx.usage.clone();
     let handle = tokio::spawn(async move {
         let mut attribution =
             RunAttribution::new(ObservationEvidence::new(store.clone(), generation_chains));
@@ -1060,6 +1317,7 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
         // diagnostic content arrives separately at canonical item boundaries.
         let mut receive_order = 0_u64;
         let mut pending_text = TextBuffer {
+            thinking: thinking::Thinking::default(),
             retained_bytes: 0,
             blocks: HashMap::new(),
             live: Arc::clone(&live),
@@ -1067,7 +1325,6 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
         let mut terminal_facts: HashMap<String, (Option<DeliveryOutcome>, bool)> = HashMap::new();
         let mut replayed_tool_results = HashSet::new();
         let mut failed_attempts_by_run: HashMap<String, HashSet<String>> = HashMap::new();
-        let mut run_has_gap: HashSet<String> = HashSet::new();
         let mut run_terminal_meta: HashMap<String, (String, bool, Option<String>)> = HashMap::new();
         let mut rejected_outcomes: HashMap<String, (RejectedOutcome, String)> = HashMap::new();
         let mut interval = tokio::time::interval(Duration::from_millis(100));
@@ -1075,7 +1332,9 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
         let mut deferred = None;
         let mut pending_batch: std::collections::VecDeque<(WriterCommand, PerfContext)> =
             std::collections::VecDeque::new();
+        let mut batch_queue = std::collections::VecDeque::new();
         let mut maintenance = tokio::time::Instant::now();
+        let mut model_dirty = false;
         let mut next_live_publish = tokio::time::Instant::now() + Duration::from_millis(100);
         // A discarded stats-bearing transaction cannot be declared summarized by a later barrier.
         // Keep cleanup blocked for this runtime; ordinary diagnostic gaps do not set this state.
@@ -1128,6 +1387,11 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                         continue;
                     },
                     _ = interval.tick() => {
+                        // 在已有的空闲维护点合并一次通知。仅成功提交的结算触发，不逐请求抢写租约。
+                        if model_dirty && rx.len() == 0 {
+                            model_dirty = false;
+                            model_rollup.notify_one();
+                        }
                         attribution.sweep(now());
                         if maintenance.elapsed() < Duration::from_secs(2) { continue; }
                         maintenance = tokio::time::Instant::now();
@@ -1147,18 +1411,27 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                     } => command.map(CommandEnvelope::dequeue),
                 }
             };
-            let sqlite_batch_pool = match (&command, store.sqlite_pool()) {
-                (Some((cmd, _)), Some(pool)) if is_batchable_command(cmd) => Some(pool.clone()),
-                _ => None,
-            };
-            let in_sqlite_batch = sqlite_batch_pool.is_some();
-            let mut batch_queue = std::collections::VecDeque::with_capacity(if in_sqlite_batch {
-                SQLITE_BATCH_MAX_COMMANDS
+            let in_batch = command
+                .as_ref()
+                .is_some_and(|(cmd, _)| is_batchable_command(cmd));
+            let (batch_limit, hold_limit) = if in_batch {
+                // 合包后槽数不再代表工作量。已从接收端移出的剩余命令不再持有队列租约。
+                let backlog = pending_batch.len() + queued.items() as usize;
+                match &store {
+                    ObservationStore::Sqlite(..) => sqlite_batch_limits(backlog),
+                    // 单个有序提交点：不按 Run 分片，以免较大 sequence 先提交使游标越过早期事件。
+                    // 积压时按已有工作量摊薄事务与结算成本，不额外等候，仍受同一持锁时限约束。
+                    ObservationStore::Postgres(..) if backlog >= 64 => {
+                        (backlog.min(256), Duration::from_millis(96))
+                    }
+                    ObservationStore::Postgres(..) => (16, Duration::from_millis(20)),
+                }
             } else {
-                1
-            });
-            if in_sqlite_batch {
-                let first = command.expect("batchable sqlite command");
+                (1, Duration::ZERO)
+            };
+            batch_queue.reserve(batch_limit);
+            if in_batch {
+                let first = command.expect("batchable command");
                 let should_coalesce = {
                     let non_text = !matches!(first.0, WriterCommand::Text { .. });
                     #[cfg(feature = "test-support")]
@@ -1175,7 +1448,7 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                     WriterCommand::Finish { .. } | WriterCommand::Reject { .. }
                 );
                 batch_queue.push_back(Some(first));
-                while batch_queue.len() < SQLITE_BATCH_MAX_COMMANDS {
+                while batch_queue.len() < batch_limit {
                     let Some((cmd, ctx)) = pending_batch.pop_front() else {
                         break;
                     };
@@ -1196,7 +1469,7 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                     }
                 };
                 if !queue_held && pending_batch.is_empty() && deferred.is_none() {
-                    while batch_queue.len() < SQLITE_BATCH_MAX_COMMANDS {
+                    while batch_queue.len() < batch_limit {
                         match rx.try_recv().map(CommandEnvelope::dequeue) {
                             Ok((cmd, ctx)) if is_batchable_command(&cmd) => {
                                 saw_flush_trigger |= matches!(
@@ -1217,10 +1490,10 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                     && !saw_flush_trigger
                     && deferred.is_none()
                     && pending_batch.is_empty()
-                    && batch_queue.len() < SQLITE_BATCH_MAX_COMMANDS
+                    && batch_queue.len() < batch_limit
                 {
-                    let deadline = tokio::time::Instant::now() + SQLITE_BATCH_COALESCE_WINDOW;
-                    while batch_queue.len() < SQLITE_BATCH_MAX_COMMANDS {
+                    let deadline = tokio::time::Instant::now() + BATCH_COALESCE_WINDOW;
+                    while batch_queue.len() < batch_limit {
                         tokio::select! {
                             biased;
                             next = rx.recv() => {
@@ -1238,7 +1511,7 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                                 );
                                 batch_queue.push_back(Some((cmd, ctx)));
                                 if is_trigger {
-                                    while batch_queue.len() < SQLITE_BATCH_MAX_COMMANDS {
+                                    while batch_queue.len() < batch_limit {
                                         match rx.try_recv().map(CommandEnvelope::dequeue) {
                                             Ok((cmd, ctx)) if is_batchable_command(&cmd) => {
                                                 batch_queue.push_back(Some((cmd, ctx)));
@@ -1260,14 +1533,13 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
             } else {
                 batch_queue.push_back(command);
             }
+            let batch_usage = in_batch
+                && should_batch_usage(&store, batch_queue.iter().flatten().map(|(cmd, _)| cmd));
             let run_batch = async {
                 let mut should_stop = false;
                 let mut processed = 0_usize;
                 while !batch_queue.is_empty() {
-                    if in_sqlite_batch
-                        && processed > 0
-                        && super::store::sqlite_batch_hold_exceeded(SQLITE_BATCH_MAX_HOLD)
-                    {
+                    if in_batch && processed > 0 && store.batch_hold_exceeded(hold_limit) {
                         break;
                     }
                     let Some(command) = batch_queue.pop_front() else {
@@ -1300,6 +1572,49 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                 }
                 command => command,
             };
+            // 规范项可能出现在 attempt 与 turn 结束之间。暂存它不应拆开同一轮的结算。
+            let command = match command {
+                Some(WriterCommand::Event { run_id, event: event @ RunEvent::ModelThinking { .. }, occurred_at })
+                    if !run_terminal_meta.contains_key(&run_id) => {
+                    if let Some(interaction) = attribution.interaction_for_run(&run_id) {
+                        receive_order += 1;
+                        if !pending_text.stage_thinking(interaction, &run_id, event, occurred_at, receive_order) {
+                            failures.gaps.insert(interaction.to_owned(), occurred_at);
+                            live.emit(ObservationUpdate::LiveGap {
+                                interaction_id: interaction.into(), run_id: run_id.clone(), reason: "thinking_capacity".into(),
+                            });
+                            failures.run_has_gap.insert(run_id);
+                        }
+                    }
+                    return false;
+                }
+                Some(WriterCommand::Event { run_id, event: RunEvent::ModelThinkingFinished { .. }, .. }) => {
+                    flush_one(&mut pending_text, &run_id);
+                    return false;
+                }
+                // 纯投影信号只参与 Run 收尾，无需组批、查询或分配事件序号。
+                Some(WriterCommand::Event { run_id, event: RunEvent::ClientOutputCommitted, .. }) => {
+                    attribution.output_committed(&run_id);
+                    terminal_facts.entry(run_id).or_default().1 = true;
+                    return false;
+                }
+                Some(WriterCommand::Event { run_id, event: RunEvent::DeliveryFinished { status, reason }, occurred_at }) => {
+                    flush_one(&mut pending_text, &run_id);
+                    terminal_facts.entry(run_id).or_default().0 = Some(DeliveryOutcome {
+                        completed_at: (status == "delivered").then_some(occurred_at), status, reason,
+                    });
+                    return false;
+                }
+                other => other,
+            };
+            if let Some(WriterCommand::Event {
+                run_id, event: RunEvent::UsageConfirmed { model_turn_id, attempt_id, usage }, ..
+            }) = &command
+                && !phases.finishes.contains_key(run_id)
+                && confirmed_by_queued_finish(run_id, model_turn_id, attempt_id, usage, &batch_queue)
+            {
+                return false;
+            }
             // 轮次开始：Turn 开始、凭据映射、首个 attempt、输入与工具结果在 attempt 开始时一次落盘。
             let command = match command {
                 Some(WriterCommand::Event {
@@ -1427,7 +1742,7 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                         RunEvent::UsageConfirmed {
                             attempt_id, usage, ..
                         } if finish.attempt_id.as_deref() == Some(attempt_id.as_str()) => {
-                            super::store::coalesce_usage(&mut finish.usage, &usage);
+                            finish.merge_usage(&usage);
                             phases.finishes.insert(run_id.clone(), finish);
                             return false;
                         }
@@ -1451,6 +1766,7 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                                     }
                                     Ok(None) => {}
                                     Err(error) => {
+                                        Box::pin(PendingTurnFinish::preserve_usage(&store, &interaction, &run_id, &finish.attempt, finish.at, &updates, &trace_sequence)).await;
                                         failures.lose_usage(interaction, occurred_at);
                                         tracing::warn!(%run_id, cause=%redacted_persist_cause(&error), "turn finish persistence failed");
                                     }
@@ -1498,13 +1814,8 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                         event => {
                             if let Some(interaction) = attribution.interaction_for_run(&run_id) {
                                 let interaction = interaction.to_owned();
-                                match store
-                                    .persist_run_events(
-                                        &interaction,
-                                        &run_id,
-                                        &[(finish.attempt, None, finish.at)],
-                                    )
-                                    .await
+                                let at = finish.at;
+                                match Box::pin(finish.persist_alone(&store, &interaction, &updates, &trace_sequence)).await
                                 {
                                     Ok(events) => {
                                         for event in events {
@@ -1512,7 +1823,7 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                                         }
                                     }
                                     Err(error) => {
-                                        failures.lose_usage(interaction, finish.at);
+                                        failures.lose_usage(interaction, at);
                                         tracing::warn!(%run_id, cause=%redacted_persist_cause(&error), "attempt finish persistence failed");
                                     }
                                 }
@@ -1532,12 +1843,11 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                 }) if matches!(event, RunEvent::TargetAttemptFinished { .. })
                     && !phases.finishes.contains_key(&run_id) =>
                 {
-                    let (model_turn_id, attempt_id, usage) = match &event {
+                    let (model_turn_id, attempt_id) = match &event {
                         RunEvent::TargetAttemptFinished {
                             model_turn_id,
                             attempt_id,
                             status,
-                            usage,
                             ..
                         } => {
                             if status != "completed" {
@@ -1546,7 +1856,7 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                                     .or_default()
                                     .insert(attempt_id.clone());
                             }
-                            (model_turn_id.clone(), Some(attempt_id.clone()), usage.clone())
+                            (model_turn_id.clone(), Some(attempt_id.clone()))
                         }
                         _ => unreachable!("guarded target attempt finish"),
                     };
@@ -1556,7 +1866,6 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                         attempt_id,
                         attempt: event,
                         at: occurred_at,
-                        usage,
                     });
                     return false;
                 }
@@ -1587,7 +1896,7 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                         &attribution,
                         &mut failures,
                         &mut phases,
-                        |_| true,
+                        |_, _| true,
                     )
                     .await;
                     for run_id in runs {
@@ -1688,7 +1997,7 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                         &attribution,
                         &mut failures,
                         &mut phases,
-                        |_| true,
+                        |_, _| true,
                     )
                     .await;
                     if let Err(error) = ensure_usage_complete(failures.incomplete_usage || gap_projection_failed) {
@@ -1712,8 +2021,10 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                         }
                         attribution.forget_interactions(&removed);
                         failures.gaps.retain(|interaction, _| !removed.contains(interaction));
-                        pending_text
-                            .retain(|run| attribution.interaction_for_run(run).is_some());
+                        let retained = |run: &str| attribution.interaction_for_run(run).is_some();
+                        pending_text.retain(retained);
+                        pending_text.thinking.retain(retained);
+                        failures.run_has_gap.retain(|run| retained(run));
                         if expired_before.is_none() {
                             attribution.clear_tail();
                             store.remove_orphan_manifests().await?;
@@ -1791,20 +2102,41 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                         interaction_id,
                     } = *payload;
                     let now = occurred_at;
-                    // 新请求可能续接上一个 Run 的尾源与待回传工具：先让缓冲的交付结算落盘。
-                    commit_buffered_completions(
-                        &context,
-                        &attribution,
-                        &mut failures,
-                        &mut phases,
-                        |_| true,
-                    )
-                    .await;
+                    // 无关准入不再强制前一批交付单独结算，保留与 Finish 合并的机会。
+                    // 若大量交付等待收尾，按现有压力边界主动释放积压，不延长等待。
+                    if !phases.completions.is_empty() {
+                        let drain = phases.completions.len() >= QUEUE_PRESSURE as usize;
+                        let dependent = attribution.receipt_dependency(
+                            metadata.project_id.as_deref(), &start, &facts,
+                        );
+                        commit_buffered_completions(
+                            &context,
+                            &attribution,
+                            &mut failures,
+                            &mut phases,
+                            |run, receipt| drain || (receipt.principal == start.principal && dependent(run, receipt.write().tail)),
+                        )
+                        .await;
+                    }
                     // Run Attribution owns the placement decision end to end; the
                     // writer only persists the outcome and publishes it.
                     let mut decision = attribution
                         .admit(metadata.project_id.as_deref(), &start, &mut facts, received_at, now)
                         .await;
+                    // 分叉会中断父交互中所有仍活跃的 Run，包括未命中本次尾指纹的同级 Run。
+                    if decision.interrupt_parent
+                        && let Some(parent) = decision.parent_interaction_id.as_deref()
+                        && !phases.completions.is_empty()
+                    {
+                        commit_buffered_completions(
+                            &context,
+                            &attribution,
+                            &mut failures,
+                            &mut phases,
+                            |run, _| attribution.interaction_for_run(run) == Some(parent),
+                        )
+                        .await;
+                    }
                     drop(interaction_id.send_replace(Some(decision.interaction_id.clone())));
                     if decision.fingerprint_gap
                         && let Some(trace) = &trace
@@ -1869,7 +2201,7 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                         .await
                     {
                         Ok(admitted) => {
-                            if in_sqlite_batch {
+                            if in_batch {
                                 let _ = BATCH_POST_COMMIT.try_with(|cell| {
                                     cell.borrow_mut().admitted_runs.push(start.id.clone());
                                 });
@@ -2010,7 +2342,7 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                     let mut received = vec![(occurred_at, receive_order)];
                     let mut batch_spans = Vec::new();
                     while batch.len() < 64 {
-                        let next_item = if in_sqlite_batch {
+                        let next_item = if in_batch {
                             match batch_queue.pop_front() {
                                 Some(Some(item)) => Some(item),
                                 Some(None) => {
@@ -2033,6 +2365,10 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                                     event,
                                     RunEvent::ClientVisibleContentDelta { .. }
                                         | RunEvent::ModelThinkingDelta { .. }
+                                        | RunEvent::ModelThinking { .. }
+                                        | RunEvent::ModelThinkingFinished { .. }
+                                        | RunEvent::ClientOutputCommitted
+                                        | RunEvent::DeliveryFinished { .. }
                                         | RunEvent::NativeCompactionAssociated { .. }
                                         // 轮次与 attempt 的开始/结束是阶段边界：交回主循环，
                                         // 由写入端缓冲按阶段合并，不并进流式批次。
@@ -2057,7 +2393,7 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                                 latest_at = latest_at.max(next_occurred_at);
                             }
                             Some(command) => {
-                                if in_sqlite_batch {
+                                if in_batch {
                                     batch_queue.push_front(Some(command));
                                 } else {
                                     deferred = Some(command);
@@ -2067,14 +2403,11 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                             None => break,
                         }
                     }
-                    for (index, (event, block_id, occurred_at)) in batch.iter().enumerate() {
-                        if block_id.is_some()
-                            || matches!(
-                                event,
-                                RunEvent::DeliveryFinished { .. }
-                                    | RunEvent::ModelThinkingFinished { .. }
-                            )
-                        {
+                    for (index, (event, block_id, _)) in batch.iter().enumerate() {
+                        if matches!(event, RunEvent::ObservationGap { .. }) {
+                            failures.run_has_gap.insert(run_id.clone());
+                        }
+                        if block_id.is_some() {
                             flush_one(&mut pending_text, &run_id);
                         }
                         if let Some(id) = block_id {
@@ -2083,25 +2416,6 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                                 pending_text.retained_bytes -= block.allocated_bytes;
                             }
                             pending_text.live.remove(id);
-                        }
-                        match event {
-                            RunEvent::ClientOutputCommitted => {
-                                attribution.output_committed(&run_id);
-                                terminal_facts.entry(run_id.clone()).or_default().1 = true;
-                            }
-                            RunEvent::DeliveryFinished { status, reason } => {
-                                terminal_facts.entry(run_id.clone()).or_default().0 =
-                                    Some(DeliveryOutcome {
-                                        status: status.clone(),
-                                        reason: reason.clone(),
-                                        completed_at: (status == "delivered")
-                                            .then_some(*occurred_at),
-                                    });
-                            }
-                            RunEvent::ObservationGap { .. } => {
-                                run_has_gap.insert(run_id.clone());
-                            }
-                            _ => {}
                         }
                     }
                     if let Some(interaction) = attribution.interaction_for_run(&run_id) {
@@ -2116,12 +2430,22 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                             .await
                         {
                             Ok(events) => {
+                                // 提前确认只更新尝试投影；迟到修订随同 kind 的新终态在提交后发布。
+                                if usage_bearing && events.is_empty()
+                                    && batch.iter().any(|(event, _, _)| matches!(event, RunEvent::UsageConfirmed { .. }))
+                                {
+                                    let _ = BATCH_POST_COMMIT.try_with(|cell| {
+                                        let mut post = cell.borrow_mut();
+                                        post.had_usage = true;
+                                        post.touched_interactions.insert(interaction.to_owned(), at);
+                                    });
+                                }
                                 for event in events {
                                     publish(&updates, &trace_sequence, event);
                                 }
                             }
                             Err(error) => {
-                                if batch.iter().any(|(event, _, _)| affects_usage(event)) {
+                                if usage_bearing {
                                     failures.incomplete_usage = true;
                                 }
                                 failures.gaps.insert(interaction.to_owned(), at);
@@ -2168,7 +2492,7 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                     );
                     let trace = active_traces.lock().get(&run_id).cloned();
                     if let Some(trace) = trace {
-                        if in_sqlite_batch {
+                        if in_batch {
                             let _ = BATCH_POST_COMMIT.try_with(|cell| {
                                 cell.borrow_mut()
                                     .actions
@@ -2256,13 +2580,13 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                                 &attribution,
                                 &mut failures,
                                 &mut phases,
-                                |buffered| buffered == run_id,
+                                |buffered, _| buffered == run_id,
                             )
                             .await;
                         }
                         replayed_tool_results.remove(run_id);
                         if gap {
-                            run_has_gap.insert(run_id.to_owned());
+                            failures.run_has_gap.insert(run_id.to_owned());
                             if let Some(trace) = &trace {
                                 trace.mark_partial("writer_overflow", false);
                             }
@@ -2335,10 +2659,8 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                         .as_deref()
                         .and_then(|id| failed_attempts_by_run.remove(id))
                         .unwrap_or_default();
-                    let had_gap = gap
-                        || run_id
-                            .as_deref()
-                            .is_some_and(|id| run_has_gap.remove(id));
+                    let recorded_gap = run_id.as_deref().is_some_and(|id| failures.run_has_gap.remove(id));
+                    let had_gap = gap || recorded_gap;
                     let promotion = if let Some(rej_id) = rejection_id.as_deref() {
                         let (rej_outcome, protocol) = rejected_outcomes
                             .remove(rej_id)
@@ -2440,7 +2762,7 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                     };
                     let mut deferred_finalize_trace = false;
                     if let Some(trace) = trace {
-                        if in_sqlite_batch {
+                        if in_batch {
                             deferred_finalize_trace = true;
                             let _ = BATCH_POST_COMMIT.try_with(|cell| {
                                 cell.borrow_mut().actions.push(
@@ -2501,7 +2823,7 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                         &attribution,
                         &mut failures,
                         &mut phases,
-                        |buffered| attribution.interaction_for_run(buffered) == Some(interaction_id.as_str()),
+                        |buffered, _| attribution.interaction_for_run(buffered) == Some(interaction_id.as_str()),
                     )
                     .await;
                     flush_active_traces(
@@ -2527,7 +2849,7 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                         &attribution,
                         &mut failures,
                         &mut phases,
-                        |_| true,
+                        |_, _| true,
                     )
                     .await;
                     // 读己之写屏障不绕过正文限频；新订阅从当前镜像读取。
@@ -2549,7 +2871,7 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                         &attribution,
                         &mut failures,
                         &mut phases,
-                        |_| true,
+                        |_, _| true,
                     )
                     .await;
                     pending_text.publish_live();
@@ -2571,23 +2893,35 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                 }
                 should_stop
             };
-            let stop = if let Some(pool) = sqlite_batch_pool {
-                let ((should_stop, post), commit_result) = super::store::with_sqlite_batch(
-                    pool,
-                    BATCH_POST_COMMIT.scope(
-                        std::cell::RefCell::new(BatchPostCommit::default()),
-                        async {
-                            let should_stop = run_batch.await;
-                            let post = BATCH_POST_COMMIT
-                                .with(|cell| std::mem::take(&mut *cell.borrow_mut()));
-                            (should_stop, post)
-                        },
-                    ),
-                )
-                .await;
+            let stop = if in_batch {
+                let ((should_stop, post), commit_result) = store
+                    .with_batch(
+                        batch_usage,
+                        BATCH_POST_COMMIT.scope(
+                            std::cell::RefCell::new(BatchPostCommit::default()),
+                            async {
+                                let should_stop = run_batch.await;
+                                let post = BATCH_POST_COMMIT
+                                    .with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+                                (should_stop, post)
+                            },
+                        ),
+                    )
+                    .await;
+                // 即使保存点已成功，新订阅者在外层提交前仍要看到实时正文。
+                for block_id in post.retired_thinking {
+                    live.remove(&block_id);
+                }
                 match commit_result {
                     Ok(_) => {
                         for event in post.events {
+                            model_dirty = model_dirty
+                                || matches!(
+                                    event.kind.as_str(),
+                                    "model_turn_finished"
+                                        | "target_attempt_finished"
+                                        | "run_finished"
+                                );
                             publish(&updates, &trace_sequence, event);
                         }
                         for update in post.live_updates {
@@ -2605,17 +2939,35 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                         if post.had_usage {
                             failures.incomplete_usage = true;
                         }
-                        for run_id in post.admitted_runs {
-                            attribution.abandon_admission(&run_id);
-                            replayed_tool_results.remove(&run_id);
+                        for run_id in &post.admitted_runs {
+                            attribution.abandon_admission(run_id);
+                            pending_text.take_thinking(run_id);
+                            replayed_tool_results.remove(run_id);
                         }
+                        // 之前已经提交的 Run 仍需结束 Trace；明确标注缺口，不把失败批当作完整记录。
                         for action in post.actions {
                             if let DeferredTraceAction::FinalizeTrace {
                                 run_id: Some(run_id),
-                                ..
+                                interaction_id,
+                                trace,
+                                promotion,
                             } = action
                             {
-                                active_traces.lock().remove(&run_id);
+                                if post.admitted_runs.contains(&run_id) {
+                                    active_traces.lock().remove(&run_id);
+                                    continue;
+                                }
+                                trace.mark_observation_gap();
+                                finalize_and_maybe_pin(
+                                    &store,
+                                    &flight_recorder,
+                                    &active_traces,
+                                    Some(run_id),
+                                    interaction_id,
+                                    trace,
+                                    promotion.map(|p| *p),
+                                )
+                                .await;
                             }
                         }
                         for (interaction_id, at) in post.touched_interactions {
@@ -2628,7 +2980,7 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                         }
                         tracing::warn!(
                             cause = %redacted_persist_cause(&error),
-                            "sqlite observation batch commit failed"
+                            "observation batch commit failed"
                         );
                     }
                 }
@@ -2646,13 +2998,7 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
             }
         }
     });
-    (
-        WriterSender {
-            sender: tx,
-            usage: ResourceUsage::new("observation_queue", "observation"),
-        },
-        handle,
-    )
+    (tx, handle)
 }
 
 async fn flush_active_traces(
@@ -2745,13 +3091,13 @@ async fn commit_buffered_completions(
     attribution: &RunAttribution<ObservationEvidence>,
     failures: &mut PersistFailures,
     buffers: &mut PhaseBuffers,
-    selects: impl Fn(&str) -> bool,
+    selects: impl Fn(&str, &PendingCompletion) -> bool,
 ) {
     let runs: Vec<String> = buffers
         .completions
-        .keys()
-        .filter(|run| selects(run))
-        .cloned()
+        .iter()
+        .filter(|(run, completion)| selects(run, completion))
+        .map(|(run, _)| run.clone())
         .collect();
     for run_id in runs {
         let Some(completion) = buffers.completions.remove(&run_id) else {
@@ -2793,6 +3139,7 @@ const TOOL_RESULT_BATCH: usize = 64;
 /// 直到本进程结束；普通诊断缺口只进 `gaps` 等待重试。
 #[derive(Default)]
 struct PersistFailures {
+    run_has_gap: HashSet<String>,
     gaps: HashMap<String, i64>,
     incomplete_usage: bool,
 }
@@ -2855,10 +3202,14 @@ async fn commit_buffered_phases(
             continue;
         };
         let interaction = interaction.to_owned();
-        match context
-            .store
-            .persist_run_events(&interaction, &run_id, &[(finish.attempt, None, finish.at)])
-            .await
+        let at = finish.at;
+        match Box::pin(finish.persist_alone(
+            context.store,
+            &interaction,
+            context.updates,
+            context.trace_sequence,
+        ))
+        .await
         {
             Ok(events) => {
                 for event in events {
@@ -2866,7 +3217,7 @@ async fn commit_buffered_phases(
                 }
             }
             Err(error) => {
-                failures.lose_usage(interaction, finish.at);
+                failures.lose_usage(interaction, at);
                 tracing::warn!(%run_id, cause=%redacted_persist_cause(&error), "attempt finish persistence failed");
             }
         }
@@ -2892,13 +3243,13 @@ fn publish(
             if matches!(
                 event.kind.as_str(),
                 "run_admitted"
+                    | "run_state_changed"
                     | "run_finished"
                     | "request_rejected"
                     | "model_turn_started"
                     | "model_turn_finished"
                     | "target_attempt_started"
                     | "target_attempt_finished"
-                    | "usage_confirmed"
                     | "delivery_finished"
                     | "client_output_committed"
             ) {
@@ -2915,7 +3266,8 @@ fn publish(
     let _ = updates.send(ObservationUpdate::Event(event));
 }
 
-fn affects_usage(event: &RunEvent) -> bool {
+/// 计量命令与可选诊断不能共享命令保存点或延迟写入的交互投影。
+pub(super) fn affects_usage(event: &RunEvent) -> bool {
     matches!(
         event,
         RunEvent::ModelTurnStarted { .. }
@@ -2960,7 +3312,32 @@ async fn persist_finish(
     } = finish;
     flush_one(pending_text, run_id);
     pending_text.retain(|run| run != run_id);
+    let thinking = pending_text.take_thinking(run_id);
     if let Some(interaction) = attribution.interaction_for_run(run_id) {
+        // 同一有序事务、独立保存点：思考项失败要标记缺口，不能阻止用量与交付结算。
+        if let Some(items) = thinking {
+            match context
+                .store
+                .persist_ordered_run_events(interaction, run_id, &items.events, &items.received)
+                .await
+            {
+                Ok(events) => {
+                    for event in events {
+                        publish(context.updates, context.trace_sequence, event);
+                    }
+                }
+                Err(error) => {
+                    failures.gaps.insert(interaction.to_owned(), at);
+                    failures.run_has_gap.insert(run_id.to_owned());
+                    context.live.emit(ObservationUpdate::LiveGap {
+                        interaction_id: interaction.into(),
+                        run_id: run_id.into(),
+                        reason: "persistence_failed".into(),
+                    });
+                    tracing::warn!(%run_id, cause=%redacted_persist_cause(&error), "thinking persistence failed");
+                }
+            }
+        }
         use tracing::Instrument as _;
         let span = tracing::info_span!(target: "stravia::perf", "observation.writer.finish_run", status = tracing::field::Empty);
         let result = context
@@ -2983,9 +3360,9 @@ async fn persist_finish(
             }
             Err(error) => {
                 failures.incomplete_usage = true;
-                if let Err(error) = context.store.mark_observation_gap(interaction).await {
-                    tracing::debug!(%run_id, %error, "failed to mark Interaction observation gap");
-                }
+                failures.run_has_gap.insert(run_id.to_owned());
+                // 与其他写入失败一样在事务外补记，避免失败批整体回滚时连缺口也丢失。
+                failures.gaps.insert(interaction.to_owned(), at);
                 context.live.emit(ObservationUpdate::LiveGap {
                     interaction_id: interaction.to_owned(),
                     run_id: run_id.to_owned(),
@@ -3003,6 +3380,10 @@ async fn persist_finish(
                 run_id: run_id.to_owned(),
             },
         );
+    }
+    // 首次提交信号可能因队列满而丢失；保留槽中的收尾携带权威提交位。
+    if outcome.client_output_committed {
+        attribution.output_committed(run_id);
     }
     attribution.finish(run_id, &outcome.status, at);
 }
@@ -3026,9 +3407,47 @@ fn is_turn_leading(event: &RunEvent) -> bool {
     )
 }
 
-/// attempt 结束与 Turn 结束之间可能到达、且不改变 Turn 内容的事件：
-/// 客户端输出提交、可见正文增量、交付结果与调试线路记录。
-/// 其余事件（新 attempt、其他 Turn、工具等）仍先落盘缓冲的 attempt 结束，保持来源顺序。
+/// 只折叠队列里已存在的同值确认，不等待未来命令。首次确认若没有配对终态
+/// 必须立即可落库；重试、部分报告和迟到修订仍各自经过原有持久化路径。
+fn confirmed_by_queued_finish(
+    run: &str,
+    turn: &str,
+    attempt: &str,
+    confirmed: &ConfirmedUsage,
+    commands: &std::collections::VecDeque<Option<(WriterCommand, PerfContext)>>,
+) -> bool {
+    let mut paired = false;
+    for next in commands {
+        match next.as_ref().map(|(cmd, _)| cmd) {
+            Some(WriterCommand::Event { run_id, event, .. }) if run_id == run => match event {
+                RunEvent::TargetAttemptFinished {
+                    model_turn_id,
+                    attempt_id,
+                    usage: Some(usage),
+                    status,
+                    ..
+                } if !paired
+                    && status == "completed"
+                    && model_turn_id == turn
+                    && attempt_id == attempt
+                    && usage == confirmed =>
+                {
+                    paired = true
+                }
+                RunEvent::ModelTurnFinished { model_turn_id, .. } => {
+                    return paired && model_turn_id == turn;
+                }
+                event if is_turn_independent(event) => (),
+                _ => return false,
+            },
+            Some(WriterCommand::Event { .. } | WriterCommand::Text { .. }) => (),
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// 这些信号不修改尝试的结算，不需要先提交缓冲中的 attempt。
 fn is_turn_independent(event: &RunEvent) -> bool {
     matches!(
         event,
@@ -3149,6 +3568,7 @@ impl TextBlock {
     }
 }
 struct TextBuffer {
+    thinking: thinking::Thinking,
     retained_bytes: usize,
     blocks: HashMap<String, TextBlock>,
     live: Arc<super::live::LiveState>,
@@ -3261,12 +3681,137 @@ fn delta_block_id(event: &RunEvent, run_id: &str) -> String {
 #[cfg(test)]
 mod block_tests {
     #[tokio::test]
-    async fn queue_text_accounting_releases_on_dequeue_failure_and_receiver_drop() {
-        let (sender, mut receiver) = mpsc::channel(1);
-        let writer = WriterSender {
-            sender,
-            usage: ResourceUsage::new("observation_queue", "observation"),
+    async fn packed_commands_respect_reserved_and_async_barriers_and_release_leases() {
+        let depth = QUEUE_PRESSURE as usize - 1;
+        let (writer, mut receiver) = WriterSender::channel(depth + 5);
+        let pressure = writer.pressure_probe();
+        let reserved = writer.clone().try_reserve_owned().ok().unwrap();
+        for _ in 0..depth {
+            assert!(writer.try_send(WriterCommand::ClearTail).is_ok());
+        }
+        assert!(!pressure(), "unfilled permits are not work");
+        let event = |at: i64| WriterCommand::Event {
+            run_id: at.to_string(),
+            event: RunEvent::ClientOutputCommitted,
+            occurred_at: at,
         };
+        for at in 1..=2 {
+            assert!(writer.try_send(event(at)).is_ok());
+        }
+        assert!(pressure());
+        let (before, _) = oneshot::channel();
+        reserved.send(WriterCommand::Barrier(before));
+        assert!(writer.try_send(event(3)).is_ok());
+        let (after, _) = oneshot::channel();
+        writer.send(WriterCommand::Barrier(after)).await.unwrap();
+        for at in 4..4 + PACK_COMMANDS as i64 {
+            assert!(writer.try_send(event(at)).is_ok());
+        }
+        assert!(matches!(
+            writer.try_send(event(100)),
+            Err(mpsc::error::TrySendError::Full(_))
+        ));
+        for _ in 0..depth {
+            assert!(matches!(
+                receiver.try_recv().unwrap().dequeue().0,
+                WriterCommand::ClearTail
+            ));
+        }
+        for expected in [1, 2, 0, 3, 0, 4] {
+            match receiver.recv().await.unwrap().dequeue().0 {
+                WriterCommand::Event { occurred_at, .. } => assert_eq!(occurred_at, expected),
+                WriterCommand::Barrier(_) => assert_eq!(expected, 0),
+                _ => panic!("unexpected command"),
+            }
+        }
+        assert_eq!(writer.usage.totals().0, (PACK_COMMANDS - 1) as u64);
+        drop(receiver);
+        assert!(matches!(
+            writer.try_send(event(101)),
+            Err(mpsc::error::TrySendError::Closed(_))
+        ));
+        assert_eq!(writer.usage.totals(), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn packed_receipt_frees_reserved_capacity_without_overtaking_a_barrier() {
+        let depth = QUEUE_PRESSURE as usize - 1;
+        let (writer, mut receiver) = WriterSender::channel(depth + 2);
+        let reserved = writer.clone().try_reserve_owned().ok().unwrap();
+        for _ in 0..depth {
+            assert!(writer.try_send(WriterCommand::ClearTail).is_ok());
+        }
+        let event = |at| WriterCommand::Event {
+            run_id: "pending".into(),
+            event: RunEvent::ClientOutputCommitted,
+            occurred_at: at,
+        };
+        assert!(writer.try_send(event(10)).is_ok());
+        assert_eq!(writer.capacity(), 0);
+        reserved.send(WriterCommand::ClientCompletion {
+            run_id: "pending".into(),
+            principal: "project".into(),
+            window: None,
+            delivered_at: 11,
+            waiting_client: false,
+        });
+        // 不消费任何命令，释放的预留容量应能供真实屏障使用，屏障之后不得再加入旧包。
+        let (done, _) = oneshot::channel();
+        assert!(writer.try_send(WriterCommand::Barrier(done)).is_ok());
+        assert!(matches!(
+            writer.try_send(event(12)),
+            Err(mpsc::error::TrySendError::Full(_))
+        ));
+        for _ in 0..depth {
+            assert!(matches!(
+                receiver.try_recv().unwrap().dequeue().0,
+                WriterCommand::ClearTail
+            ));
+        }
+        assert!(matches!(
+            receiver.try_recv().unwrap().dequeue().0,
+            WriterCommand::Event {
+                occurred_at: 10,
+                ..
+            }
+        ));
+        assert!(matches!(
+            receiver.try_recv().unwrap().dequeue().0,
+            WriterCommand::ClientCompletion {
+                delivered_at: 11,
+                ..
+            }
+        ));
+        assert!(matches!(
+            receiver.try_recv().unwrap().dequeue().0,
+            WriterCommand::Barrier(_)
+        ));
+        assert_eq!(writer.usage.totals(), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn large_input_cannot_hide_behind_a_full_slot() {
+        let (writer, receiver) = WriterSender::channel(QUEUE_PRESSURE as usize);
+        for _ in 1..QUEUE_PRESSURE {
+            assert!(writer.try_send(WriterCommand::ClearTail).is_ok());
+        }
+        let input = |len| WriterCommand::UserInput {
+            run_id: "run".into(),
+            units: vec!["x".repeat(len)],
+            occurred_at: 1,
+        };
+        assert!(writer.try_send(input(PACK_BYTES / 2)).is_ok());
+        assert!(matches!(
+            writer.try_send(input(PACK_BYTES / 2)),
+            Err(mpsc::error::TrySendError::Full(_))
+        ));
+        drop(receiver);
+        assert_eq!(writer.usage.totals(), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn queue_text_accounting_releases_on_dequeue_failure_and_receiver_drop() {
+        let (writer, mut receiver) = WriterSender::channel(1);
         let slots = Arc::new(tokio::sync::Semaphore::new(4));
         let command = || {
             let text = Arc::new(Mutex::new(QueuedText::new(
@@ -3311,11 +3856,7 @@ mod block_tests {
 
     #[tokio::test]
     async fn cancelled_queue_admission_preserves_reserved_control_slot_and_fifo() {
-        let (sender, mut receiver) = mpsc::channel(2);
-        let writer = WriterSender {
-            sender,
-            usage: ResourceUsage::new("observation_queue", "observation"),
-        };
+        let (writer, mut receiver) = WriterSender::channel(2);
         let permit = writer.clone().try_reserve_owned().ok().unwrap();
         assert!(writer.try_send(WriterCommand::ClearTail).is_ok());
         let (done, mut cancelled) = oneshot::channel();
@@ -3347,6 +3888,7 @@ mod block_tests {
         use futures::StreamExt;
         let mirror = Arc::new(super::super::live::LiveState::default());
         let mut buffer = TextBuffer {
+            thinking: thinking::Thinking::default(),
             retained_bytes: 0,
             blocks: HashMap::new(),
             live: mirror.clone(),
@@ -3400,6 +3942,7 @@ mod block_tests {
         use futures::StreamExt;
         let live = Arc::new(super::super::live::LiveState::default());
         let mut buffer = TextBuffer {
+            thinking: thinking::Thinking::default(),
             retained_bytes: 0,
             blocks: HashMap::new(),
             live: live.clone(),

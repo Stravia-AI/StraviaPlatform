@@ -1,4 +1,16 @@
 use super::*;
+use crate::storage::money::ProviderWithBasis;
+
+macro_rules! provider_select {
+    ($suffix:literal) => {
+        concat!(
+            "SELECT providers.*, (SELECT basis FROM provider_cost_plans ",
+            "WHERE provider_id = providers.id ORDER BY effective_from DESC, id DESC LIMIT 1) ",
+            "AS latest_basis FROM providers ",
+            $suffix
+        )
+    };
+}
 
 #[derive(Clone)]
 pub(super) struct SqliteProviderStore {
@@ -9,29 +21,21 @@ pub(super) struct SqliteProviderStore {
 #[async_trait]
 impl ProviderStore for SqliteProviderStore {
     async fn list(&self) -> anyhow::Result<Vec<Provider>> {
-        let mut providers = sqlx::query_as::<_, Provider>(
-    "SELECT id, name, vendor, protocol, base_url, preset_key, channel, models_source, static_models, api_key, adapter_credentials, vendor_options, auth_mode, proxy_mode, last_test_success, last_test_at, is_enabled, credential_status, credential_invalid_at, revision, created_at, updated_at FROM providers ORDER BY created_at DESC",
-            )
+        sqlx::query_as::<_, ProviderWithBasis>(provider_select!("ORDER BY created_at DESC"))
             .fetch_all(&self.pool)
-            .await?;
-        let bases = load_cost_bases(&self.pool).await?;
-        for provider in &mut providers {
-            provider.cost_basis = bases.get(&provider.id).copied().unwrap_or_default();
-        }
-        Ok(providers)
+            .await?
+            .into_iter()
+            .map(ProviderWithBasis::decode)
+            .collect()
     }
 
     async fn get(&self, id: &str) -> anyhow::Result<Option<Provider>> {
-        let mut provider = sqlx::query_as::<_, Provider>(
-    "SELECT id, name, vendor, protocol, base_url, preset_key, channel, models_source, static_models, api_key, adapter_credentials, vendor_options, auth_mode, proxy_mode, last_test_success, last_test_at, is_enabled, credential_status, credential_invalid_at, revision, created_at, updated_at FROM providers WHERE id = ?",
-            )
+        sqlx::query_as::<_, ProviderWithBasis>(provider_select!("WHERE id = ?"))
             .bind(id)
             .fetch_optional(&self.pool)
-            .await?;
-        if let Some(provider) = provider.as_mut() {
-            load_cost_basis(&self.pool, provider).await?;
-        }
-        Ok(provider)
+            .await?
+            .map(ProviderWithBasis::decode)
+            .transpose()
     }
 
     async fn create(&self, input: CreateProviderRecord) -> anyhow::Result<Provider> {
@@ -865,46 +869,6 @@ pub(super) fn normalize_provider_vendor(vendor: Option<&str>) -> Option<String> 
         .map(str::trim)
         .filter(|v| !v.is_empty())
         .map(|v| v.to_lowercase())
-}
-
-async fn load_cost_basis(pool: &SqlitePool, provider: &mut Provider) -> anyhow::Result<()> {
-    let basis: Option<String> = sqlx::query_scalar(
-        "SELECT basis FROM provider_cost_plans WHERE provider_id = ? \
-         ORDER BY effective_from DESC, id DESC LIMIT 1",
-    )
-    .bind(&provider.id)
-    .fetch_optional(pool)
-    .await?;
-    provider.cost_basis = basis
-        .as_deref()
-        .map(crate::storage::money::parse_cost_basis)
-        .transpose()?
-        .unwrap_or_default();
-    Ok(())
-}
-
-async fn load_cost_bases(
-    pool: &SqlitePool,
-) -> anyhow::Result<std::collections::HashMap<String, crate::pricing::CostBasis>> {
-    let rows: Vec<(String, String)> = sqlx::query_as(
-        "SELECT provider_id, basis FROM (\
-           SELECT provider_id, basis, \
-                  ROW_NUMBER() OVER (\
-                    PARTITION BY provider_id ORDER BY effective_from DESC, id DESC\
-                  ) AS row_number \
-           FROM provider_cost_plans\
-         ) WHERE row_number = 1",
-    )
-    .fetch_all(pool)
-    .await?;
-    rows.into_iter()
-        .map(|(provider_id, basis)| {
-            Ok((
-                provider_id,
-                crate::storage::money::parse_cost_basis(&basis)?,
-            ))
-        })
-        .collect()
 }
 
 #[cfg(test)]

@@ -320,7 +320,7 @@ def finished_detail(session, interaction_id: str) -> dict[str, Any] | None:
 # ---------------------------------------------------------------------------
 
 def read_event_counts(args, directory: str, run_ids: list[str]) -> dict[str, dict[str, int | None]]:
-    """每个 Run 的 observation_events 行数；存在 observation_blocks.run_id 时同时给出块行数。"""
+    """每个 Run 的 observation_events 行数；若事实包含规范项，同时给出规范项数量。"""
     connection, placeholder, _backend = _connect(args, directory)
     try:
         tables = _history_tables(connection, placeholder)
@@ -328,9 +328,9 @@ def read_event_counts(args, directory: str, run_ids: list[str]) -> dict[str, dic
         events = {str(run_id): count for run_id, count in connection.execute(
             "SELECT run_id, COUNT(*) FROM observation_events GROUP BY run_id")}
         blocks = None
-        if "observation_blocks" in tables and "run_id" in _table_columns(connection, placeholder, "observation_blocks"):
+        if "item_ordinal" in _table_columns(connection, placeholder, "observation_events"):
             blocks = {str(run_id): count for run_id, count in connection.execute(
-                "SELECT run_id, COUNT(*) FROM observation_blocks GROUP BY run_id")}
+                "SELECT run_id, COUNT(*) FROM observation_events WHERE item_ordinal IS NOT NULL GROUP BY run_id")}
         return {run_id: {"events": events.get(run_id, 0),
                          "blocks": None if blocks is None else blocks.get(run_id, 0)}
                 for run_id in run_ids}

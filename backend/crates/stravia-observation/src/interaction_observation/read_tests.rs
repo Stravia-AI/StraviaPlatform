@@ -445,7 +445,7 @@ async fn events_use_merged_turn_projection(
         .expect("client_visible_content");
     assert_eq!(text.payload["text"], seeded.output);
 
-    // 无载荷 kind 的字段来自 Run 列。
+    // 准入和状态字段来自事件本身，不依赖回放时的 Run 投影。
     let admitted = events
         .iter()
         .find(|event| event.kind == "run_admitted")
@@ -651,13 +651,13 @@ async fn observation_tool_result_content_ids(
 ) -> anyhow::Result<Vec<i64>> {
     let ids = match &observation.inner.store {
         store::ObservationStore::Sqlite(pool, _) => sqlx::query_scalar(
-            "SELECT tr.content_id FROM observation_tool_results tr JOIN observation_events e ON e.sequence=tr.sequence WHERE e.interaction_id=? ORDER BY tr.sequence,tr.ordinal",
+            "SELECT tr.content_id FROM observation_event_contents tr JOIN observation_events e ON e.sequence=tr.sequence WHERE e.interaction_id=? AND tr.tool_id IS NOT NULL ORDER BY tr.sequence,tr.ordinal",
         )
         .bind(interaction_id)
         .fetch_all(pool)
         .await?,
         store::ObservationStore::Postgres(pool, _) => sqlx::query_scalar(
-            "SELECT tr.content_id FROM observation_tool_results tr JOIN observation_events e ON e.sequence=tr.sequence WHERE e.interaction_id=$1 ORDER BY tr.sequence,tr.ordinal",
+            "SELECT tr.content_id FROM observation_event_contents tr JOIN observation_events e ON e.sequence=tr.sequence WHERE e.interaction_id=$1 AND tr.tool_id IS NOT NULL ORDER BY tr.sequence,tr.ordinal",
         )
         .bind(interaction_id)
         .fetch_all(pool)

@@ -58,6 +58,23 @@ END $$;
 
 
 --
+-- Name: check_observation_reference(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.check_observation_reference() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM observation_events
+        WHERE sequence = NEW.sequence AND (kind = 'client_tool_result') = (NEW.tool_id IS NOT NULL)) THEN
+        RAISE EXCEPTION 'observation reference does not match event kind';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+
+--
 -- Name: native_compaction_sources_release(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -194,6 +211,19 @@ END $$;
 
 
 --
+-- Name: reject_observation_update(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.reject_observation_update() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    RAISE EXCEPTION 'observation facts are immutable';
+END;
+$$;
+
+
+--
 -- Name: retain_terminal_tool_execution(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -222,11 +252,30 @@ CREATE FUNCTION public.stats_model_breakdown_attempt_reclaim() RETURNS trigger
     LANGUAGE plpgsql
     AS $$
 BEGIN
-    DELETE FROM stats_model_breakdown_checkpoints
-    WHERE source_kind = 'attempt' AND source_id = OLD.id;
-    RETURN NULL;
-END;
-$$;
+    PERFORM pg_advisory_xact_lock_shared(hashtext(current_schema()),hashtext('stats_model_facts'));
+    INSERT INTO stats_model_breakdown_archive (
+        filter_scope, filter_id, model_kind, bucket_start, provider_id, model_key, label, request_count,
+        input_tokens_sum, input_tokens_known, output_tokens_sum, output_tokens_known, cache_read_tokens_sum,
+        cache_read_tokens_known, cache_write_tokens_sum, cache_write_tokens_known
+    )
+    SELECT filter_scope, filter_id, model_kind, bucket_start, provider_id, model_key, label, request_count,
+        input_tokens_sum, input_tokens_known, output_tokens_sum, output_tokens_known, cache_read_tokens_sum,
+        cache_read_tokens_known, cache_write_tokens_sum, cache_write_tokens_known
+    FROM stats_model_live WHERE NOT folded AND source_kind = 'attempt' AND source_id = OLD.id
+    ON CONFLICT (filter_scope, filter_id, model_kind, bucket_start, provider_id, model_key) DO UPDATE SET
+        label = GREATEST(stats_model_breakdown_archive.label, excluded.label),
+        request_count = stats_model_breakdown_archive.request_count + excluded.request_count,
+        input_tokens_sum = stats_model_breakdown_archive.input_tokens_sum + excluded.input_tokens_sum,
+        input_tokens_known = stats_model_breakdown_archive.input_tokens_known + excluded.input_tokens_known,
+        output_tokens_sum = stats_model_breakdown_archive.output_tokens_sum + excluded.output_tokens_sum,
+        output_tokens_known = stats_model_breakdown_archive.output_tokens_known + excluded.output_tokens_known,
+        cache_read_tokens_sum = stats_model_breakdown_archive.cache_read_tokens_sum + excluded.cache_read_tokens_sum,
+        cache_read_tokens_known = stats_model_breakdown_archive.cache_read_tokens_known + excluded.cache_read_tokens_known,
+        cache_write_tokens_sum = stats_model_breakdown_archive.cache_write_tokens_sum + excluded.cache_write_tokens_sum,
+        cache_write_tokens_known = stats_model_breakdown_archive.cache_write_tokens_known + excluded.cache_write_tokens_known;
+    DELETE FROM stats_model_facts WHERE source_kind = 'attempt' AND source_id = OLD.id;
+    RETURN OLD;
+END $$;
 
 
 --
@@ -237,209 +286,53 @@ CREATE FUNCTION public.stats_model_breakdown_attempt_refresh() RETURNS trigger
     LANGUAGE plpgsql
     AS $$
 BEGIN
-    IF TG_OP = 'UPDATE' THEN
-        DELETE FROM stats_model_breakdown_checkpoints
-        WHERE source_kind = 'attempt' AND source_id = OLD.id
-          AND NOT EXISTS (
-              SELECT 1 FROM stats_model_breakdown_attempt_source AS s
-              WHERE s.source_id = NEW.id
-                AND s.filter_scope = stats_model_breakdown_checkpoints.filter_scope
-                AND s.filter_id = stats_model_breakdown_checkpoints.filter_id
-                AND s.model_kind = stats_model_breakdown_checkpoints.model_kind
-                AND s.bucket_start = stats_model_breakdown_checkpoints.bucket_start
-                AND s.provider_id = stats_model_breakdown_checkpoints.provider_id
-                AND s.model_key = stats_model_breakdown_checkpoints.model_key
+    IF TG_OP = 'UPDATE' AND (OLD.status = 'completed' OR (OLD.status = 'failed' AND OLD.error_source = 'upstream')) THEN
+        -- 修订只冲回已经合并的旧贡献；新事实由后台或回收路径合并。
+        PERFORM pg_advisory_xact_lock_shared(hashtext(current_schema()),hashtext('stats_model_facts'));
+        UPDATE stats_model_breakdown_archive AS b SET
+            request_count = b.request_count - r.request_count,
+            input_tokens_sum = b.input_tokens_sum - r.input_tokens_sum,
+            input_tokens_known = b.input_tokens_known - r.input_tokens_known,
+            output_tokens_sum = b.output_tokens_sum - r.output_tokens_sum,
+            output_tokens_known = b.output_tokens_known - r.output_tokens_known,
+            cache_read_tokens_sum = b.cache_read_tokens_sum - r.cache_read_tokens_sum,
+            cache_read_tokens_known = b.cache_read_tokens_known - r.cache_read_tokens_known,
+            cache_write_tokens_sum = b.cache_write_tokens_sum - r.cache_write_tokens_sum,
+            cache_write_tokens_known = b.cache_write_tokens_known - r.cache_write_tokens_known
+        FROM stats_model_live AS r
+        WHERE r.folded AND r.source_kind = 'attempt' AND r.source_id = OLD.id
+            AND (b.filter_scope, b.filter_id, b.model_kind, b.bucket_start, b.provider_id, b.model_key)
+              = (r.filter_scope, r.filter_id, r.model_kind, r.bucket_start, r.provider_id, r.model_key);
+        DELETE FROM stats_model_breakdown_archive
+        WHERE request_count = 0 AND input_tokens_known = 0 AND output_tokens_known = 0
+          AND cache_read_tokens_known = 0 AND cache_write_tokens_known = 0
+          AND (filter_scope, filter_id, model_kind, bucket_start, provider_id, model_key) IN (
+              SELECT filter_scope, filter_id, model_kind, bucket_start, provider_id, model_key
+              FROM stats_model_live WHERE folded AND source_kind = 'attempt' AND source_id = OLD.id
           );
+        DELETE FROM stats_model_facts WHERE source_kind = 'attempt' AND source_id = OLD.id;
     END IF;
-    INSERT INTO stats_model_breakdown_checkpoints (
-        source_kind, source_id, filter_scope, filter_id, model_kind,
-        bucket_start, provider_id, model_key, label, request_count,
-        input_tokens_sum, input_tokens_known,
-        output_tokens_sum, output_tokens_known,
-        cache_read_tokens_sum, cache_read_tokens_known,
-        cache_write_tokens_sum, cache_write_tokens_known
+    INSERT INTO stats_model_facts (
+        source_kind, source_id, model_kind, bucket_start, provider_id, model_key, label,
+        backend_kind, backend_id, api_key_id, project_id, backend_requests, subject_requests,
+        input_tokens_sum, input_tokens_known, output_tokens_sum, output_tokens_known, cache_read_tokens_sum,
+        cache_read_tokens_known, cache_write_tokens_sum, cache_write_tokens_known
     )
-    SELECT
-        source_kind, source_id, filter_scope, filter_id, model_kind,
-        bucket_start, provider_id, model_key, label, request_count,
-        input_tokens_sum, input_tokens_known,
-        output_tokens_sum, output_tokens_known,
-        cache_read_tokens_sum, cache_read_tokens_known,
-        cache_write_tokens_sum, cache_write_tokens_known
-    FROM stats_model_breakdown_attempt_source
-    WHERE source_id = NEW.id
-    ON CONFLICT (source_kind, source_id, filter_scope, filter_id, model_kind, bucket_start, provider_id, model_key) DO UPDATE SET
-        label = EXCLUDED.label,
-        request_count = EXCLUDED.request_count,
-        input_tokens_sum = EXCLUDED.input_tokens_sum,
-        input_tokens_known = EXCLUDED.input_tokens_known,
-        output_tokens_sum = EXCLUDED.output_tokens_sum,
-        output_tokens_known = EXCLUDED.output_tokens_known,
-        cache_read_tokens_sum = EXCLUDED.cache_read_tokens_sum,
-        cache_read_tokens_known = EXCLUDED.cache_read_tokens_known,
-        cache_write_tokens_sum = EXCLUDED.cache_write_tokens_sum,
-        cache_write_tokens_known = EXCLUDED.cache_write_tokens_known
-    WHERE (
-        stats_model_breakdown_checkpoints.label,
-        stats_model_breakdown_checkpoints.request_count,
-        stats_model_breakdown_checkpoints.input_tokens_sum,
-        stats_model_breakdown_checkpoints.input_tokens_known,
-        stats_model_breakdown_checkpoints.output_tokens_sum,
-        stats_model_breakdown_checkpoints.output_tokens_known,
-        stats_model_breakdown_checkpoints.cache_read_tokens_sum,
-        stats_model_breakdown_checkpoints.cache_read_tokens_known,
-        stats_model_breakdown_checkpoints.cache_write_tokens_sum,
-        stats_model_breakdown_checkpoints.cache_write_tokens_known
-    ) IS DISTINCT FROM (
-        EXCLUDED.label,
-        EXCLUDED.request_count,
-        EXCLUDED.input_tokens_sum,
-        EXCLUDED.input_tokens_known,
-        EXCLUDED.output_tokens_sum,
-        EXCLUDED.output_tokens_known,
-        EXCLUDED.cache_read_tokens_sum,
-        EXCLUDED.cache_read_tokens_known,
-        EXCLUDED.cache_write_tokens_sum,
-        EXCLUDED.cache_write_tokens_known
-    );
-    RETURN NULL;
-END;
-$$;
-
-
---
--- Name: stats_model_breakdown_credit(); Type: FUNCTION; Schema: public; Owner: -
---
-
-CREATE FUNCTION public.stats_model_breakdown_credit() RETURNS trigger
-    LANGUAGE plpgsql
-    AS $$
-BEGIN
-    INSERT INTO stats_model_breakdown_buckets (
-        filter_scope, filter_id, model_kind, bucket_start,
-        provider_id, model_key, label, request_count,
-        input_tokens_sum, input_tokens_known,
-        output_tokens_sum, output_tokens_known,
-        cache_read_tokens_sum, cache_read_tokens_known,
-        cache_write_tokens_sum, cache_write_tokens_known
-    ) VALUES (
-        NEW.filter_scope, NEW.filter_id, NEW.model_kind, NEW.bucket_start,
-        NEW.provider_id, NEW.model_key, NEW.label, NEW.request_count,
-        NEW.input_tokens_sum, NEW.input_tokens_known,
-        NEW.output_tokens_sum, NEW.output_tokens_known,
-        NEW.cache_read_tokens_sum, NEW.cache_read_tokens_known,
-        NEW.cache_write_tokens_sum, NEW.cache_write_tokens_known
-    )
-    ON CONFLICT (filter_scope, filter_id, model_kind, bucket_start, provider_id, model_key) DO UPDATE SET
-        label = EXCLUDED.label,
-        request_count = stats_model_breakdown_buckets.request_count + EXCLUDED.request_count,
-        input_tokens_sum = stats_model_breakdown_buckets.input_tokens_sum + EXCLUDED.input_tokens_sum,
-        input_tokens_known = stats_model_breakdown_buckets.input_tokens_known + EXCLUDED.input_tokens_known,
-        output_tokens_sum = stats_model_breakdown_buckets.output_tokens_sum + EXCLUDED.output_tokens_sum,
-        output_tokens_known = stats_model_breakdown_buckets.output_tokens_known + EXCLUDED.output_tokens_known,
-        cache_read_tokens_sum = stats_model_breakdown_buckets.cache_read_tokens_sum + EXCLUDED.cache_read_tokens_sum,
-        cache_read_tokens_known = stats_model_breakdown_buckets.cache_read_tokens_known + EXCLUDED.cache_read_tokens_known,
-        cache_write_tokens_sum = stats_model_breakdown_buckets.cache_write_tokens_sum + EXCLUDED.cache_write_tokens_sum,
-        cache_write_tokens_known = stats_model_breakdown_buckets.cache_write_tokens_known + EXCLUDED.cache_write_tokens_known;
-    RETURN NULL;
-END;
-$$;
-
-
---
--- Name: stats_model_breakdown_debit(); Type: FUNCTION; Schema: public; Owner: -
---
-
-CREATE FUNCTION public.stats_model_breakdown_debit() RETURNS trigger
-    LANGUAGE plpgsql
-    AS $$
-BEGIN
-    IF (OLD.source_kind = 'attempt' AND EXISTS (SELECT 1 FROM target_attempt_observations WHERE id = OLD.source_id))
-       OR (OLD.source_kind <> 'attempt' AND EXISTS (SELECT 1 FROM model_turn_observations WHERE id = OLD.source_id))
-    THEN
-        UPDATE stats_model_breakdown_buckets
-        SET request_count = request_count - OLD.request_count,
-            input_tokens_sum = input_tokens_sum - OLD.input_tokens_sum,
-            input_tokens_known = input_tokens_known - OLD.input_tokens_known,
-            output_tokens_sum = output_tokens_sum - OLD.output_tokens_sum,
-            output_tokens_known = output_tokens_known - OLD.output_tokens_known,
-            cache_read_tokens_sum = cache_read_tokens_sum - OLD.cache_read_tokens_sum,
-            cache_read_tokens_known = cache_read_tokens_known - OLD.cache_read_tokens_known,
-            cache_write_tokens_sum = cache_write_tokens_sum - OLD.cache_write_tokens_sum,
-            cache_write_tokens_known = cache_write_tokens_known - OLD.cache_write_tokens_known
-        WHERE filter_scope = OLD.filter_scope
-          AND filter_id = OLD.filter_id
-          AND model_kind = OLD.model_kind
-          AND bucket_start = OLD.bucket_start
-          AND provider_id = OLD.provider_id
-          AND model_key = OLD.model_key;
-        DELETE FROM stats_model_breakdown_buckets
-        WHERE filter_scope = OLD.filter_scope
-          AND filter_id = OLD.filter_id
-          AND model_kind = OLD.model_kind
-          AND bucket_start = OLD.bucket_start
-          AND provider_id = OLD.provider_id
-          AND model_key = OLD.model_key
-          AND request_count <= 0
-          AND input_tokens_known <= 0
-          AND output_tokens_known <= 0
-          AND cache_read_tokens_known <= 0
-          AND cache_write_tokens_known <= 0;
-    END IF;
-    RETURN NULL;
-END;
-$$;
-
-
---
--- Name: stats_model_breakdown_delta(); Type: FUNCTION; Schema: public; Owner: -
---
-
-CREATE FUNCTION public.stats_model_breakdown_delta() RETURNS trigger
-    LANGUAGE plpgsql
-    AS $$
-BEGIN
-    INSERT INTO stats_model_breakdown_buckets (
-        filter_scope, filter_id, model_kind, bucket_start,
-        provider_id, model_key, label, request_count,
-        input_tokens_sum, input_tokens_known,
-        output_tokens_sum, output_tokens_known,
-        cache_read_tokens_sum, cache_read_tokens_known,
-        cache_write_tokens_sum, cache_write_tokens_known
-    ) VALUES (
-        NEW.filter_scope, NEW.filter_id, NEW.model_kind, NEW.bucket_start,
-        NEW.provider_id, NEW.model_key, NEW.label, NEW.request_count - OLD.request_count,
-        NEW.input_tokens_sum - OLD.input_tokens_sum, NEW.input_tokens_known - OLD.input_tokens_known,
-        NEW.output_tokens_sum - OLD.output_tokens_sum, NEW.output_tokens_known - OLD.output_tokens_known,
-        NEW.cache_read_tokens_sum - OLD.cache_read_tokens_sum, NEW.cache_read_tokens_known - OLD.cache_read_tokens_known,
-        NEW.cache_write_tokens_sum - OLD.cache_write_tokens_sum, NEW.cache_write_tokens_known - OLD.cache_write_tokens_known
-    )
-    ON CONFLICT (filter_scope, filter_id, model_kind, bucket_start, provider_id, model_key) DO UPDATE SET
-        label = EXCLUDED.label,
-        request_count = stats_model_breakdown_buckets.request_count + EXCLUDED.request_count,
-        input_tokens_sum = stats_model_breakdown_buckets.input_tokens_sum + EXCLUDED.input_tokens_sum,
-        input_tokens_known = stats_model_breakdown_buckets.input_tokens_known + EXCLUDED.input_tokens_known,
-        output_tokens_sum = stats_model_breakdown_buckets.output_tokens_sum + EXCLUDED.output_tokens_sum,
-        output_tokens_known = stats_model_breakdown_buckets.output_tokens_known + EXCLUDED.output_tokens_known,
-        cache_read_tokens_sum = stats_model_breakdown_buckets.cache_read_tokens_sum + EXCLUDED.cache_read_tokens_sum,
-        cache_read_tokens_known = stats_model_breakdown_buckets.cache_read_tokens_known + EXCLUDED.cache_read_tokens_known,
-        cache_write_tokens_sum = stats_model_breakdown_buckets.cache_write_tokens_sum + EXCLUDED.cache_write_tokens_sum,
-        cache_write_tokens_known = stats_model_breakdown_buckets.cache_write_tokens_known + EXCLUDED.cache_write_tokens_known;
-    DELETE FROM stats_model_breakdown_buckets
-    WHERE filter_scope = NEW.filter_scope
-      AND filter_id = NEW.filter_id
-      AND model_kind = NEW.model_kind
-      AND bucket_start = NEW.bucket_start
-      AND provider_id = NEW.provider_id
-      AND model_key = NEW.model_key
-      AND request_count <= 0
-      AND input_tokens_known <= 0
-      AND output_tokens_known <= 0
-      AND cache_read_tokens_known <= 0
-      AND cache_write_tokens_known <= 0;
-    RETURN NULL;
-END;
-$$;
+    SELECT source_kind, source_id, model_kind, bucket_start, provider_id, model_key, label,
+        MAX(CASE WHEN filter_scope IN ('provider','worker') THEN filter_scope END),
+        MAX(CASE WHEN filter_scope IN ('provider','worker') THEN filter_id END),
+        MAX(CASE WHEN filter_scope = 'api_key' THEN filter_id END),
+        MAX(CASE WHEN filter_scope = 'project' THEN filter_id END),
+        MAX(CASE WHEN filter_scope IN ('provider','worker') THEN request_count END),
+        MAX(CASE WHEN filter_scope IN ('api_key','project') THEN request_count END),
+        input_tokens_sum, input_tokens_known, output_tokens_sum, output_tokens_known, cache_read_tokens_sum,
+        cache_read_tokens_known, cache_write_tokens_sum, cache_write_tokens_known
+    FROM stats_model_breakdown_attempt_source WHERE source_id = NEW.id
+    GROUP BY source_kind, source_id, model_kind, bucket_start, provider_id, model_key, label,
+        input_tokens_sum, input_tokens_known, output_tokens_sum, output_tokens_known, cache_read_tokens_sum,
+        cache_read_tokens_known, cache_write_tokens_sum, cache_write_tokens_known;
+    RETURN NEW;
+END $$;
 
 
 --
@@ -450,11 +343,30 @@ CREATE FUNCTION public.stats_model_breakdown_turn_reclaim() RETURNS trigger
     LANGUAGE plpgsql
     AS $$
 BEGIN
-    DELETE FROM stats_model_breakdown_checkpoints
-    WHERE source_kind = 'turn' AND source_id = OLD.id;
-    RETURN NULL;
-END;
-$$;
+    PERFORM pg_advisory_xact_lock_shared(hashtext(current_schema()),hashtext('stats_model_facts'));
+    INSERT INTO stats_model_breakdown_archive (
+        filter_scope, filter_id, model_kind, bucket_start, provider_id, model_key, label, request_count,
+        input_tokens_sum, input_tokens_known, output_tokens_sum, output_tokens_known, cache_read_tokens_sum,
+        cache_read_tokens_known, cache_write_tokens_sum, cache_write_tokens_known
+    )
+    SELECT filter_scope, filter_id, model_kind, bucket_start, provider_id, model_key, label, request_count,
+        input_tokens_sum, input_tokens_known, output_tokens_sum, output_tokens_known, cache_read_tokens_sum,
+        cache_read_tokens_known, cache_write_tokens_sum, cache_write_tokens_known
+    FROM stats_model_live WHERE NOT folded AND source_kind = 'turn' AND source_id = OLD.id
+    ON CONFLICT (filter_scope, filter_id, model_kind, bucket_start, provider_id, model_key) DO UPDATE SET
+        label = GREATEST(stats_model_breakdown_archive.label, excluded.label),
+        request_count = stats_model_breakdown_archive.request_count + excluded.request_count,
+        input_tokens_sum = stats_model_breakdown_archive.input_tokens_sum + excluded.input_tokens_sum,
+        input_tokens_known = stats_model_breakdown_archive.input_tokens_known + excluded.input_tokens_known,
+        output_tokens_sum = stats_model_breakdown_archive.output_tokens_sum + excluded.output_tokens_sum,
+        output_tokens_known = stats_model_breakdown_archive.output_tokens_known + excluded.output_tokens_known,
+        cache_read_tokens_sum = stats_model_breakdown_archive.cache_read_tokens_sum + excluded.cache_read_tokens_sum,
+        cache_read_tokens_known = stats_model_breakdown_archive.cache_read_tokens_known + excluded.cache_read_tokens_known,
+        cache_write_tokens_sum = stats_model_breakdown_archive.cache_write_tokens_sum + excluded.cache_write_tokens_sum,
+        cache_write_tokens_known = stats_model_breakdown_archive.cache_write_tokens_known + excluded.cache_write_tokens_known;
+    DELETE FROM stats_model_facts WHERE source_kind = 'turn' AND source_id = OLD.id;
+    RETURN OLD;
+END $$;
 
 
 --
@@ -466,44 +378,52 @@ CREATE FUNCTION public.stats_model_breakdown_turn_refresh() RETURNS trigger
     AS $$
 BEGIN
     IF TG_OP = 'UPDATE' THEN
-        DELETE FROM stats_model_breakdown_checkpoints
-        WHERE source_kind = 'turn' AND source_id = OLD.id
-          AND NOT EXISTS (
-              SELECT 1 FROM stats_model_breakdown_turn_source AS s
-              WHERE s.source_id = NEW.id
-                AND s.filter_scope = stats_model_breakdown_checkpoints.filter_scope
-                AND s.filter_id = stats_model_breakdown_checkpoints.filter_id
-                AND s.model_kind = stats_model_breakdown_checkpoints.model_kind
-                AND s.bucket_start = stats_model_breakdown_checkpoints.bucket_start
-                AND s.provider_id = stats_model_breakdown_checkpoints.provider_id
-                AND s.model_key = stats_model_breakdown_checkpoints.model_key
+        -- 修订只冲回已经合并的旧贡献；新事实由后台或回收路径合并。
+        PERFORM pg_advisory_xact_lock_shared(hashtext(current_schema()),hashtext('stats_model_facts'));
+        UPDATE stats_model_breakdown_archive AS b SET
+            request_count = b.request_count - r.request_count,
+            input_tokens_sum = b.input_tokens_sum - r.input_tokens_sum,
+            input_tokens_known = b.input_tokens_known - r.input_tokens_known,
+            output_tokens_sum = b.output_tokens_sum - r.output_tokens_sum,
+            output_tokens_known = b.output_tokens_known - r.output_tokens_known,
+            cache_read_tokens_sum = b.cache_read_tokens_sum - r.cache_read_tokens_sum,
+            cache_read_tokens_known = b.cache_read_tokens_known - r.cache_read_tokens_known,
+            cache_write_tokens_sum = b.cache_write_tokens_sum - r.cache_write_tokens_sum,
+            cache_write_tokens_known = b.cache_write_tokens_known - r.cache_write_tokens_known
+        FROM stats_model_live AS r
+        WHERE r.folded AND r.source_kind = 'turn' AND r.source_id = OLD.id
+            AND (b.filter_scope, b.filter_id, b.model_kind, b.bucket_start, b.provider_id, b.model_key)
+              = (r.filter_scope, r.filter_id, r.model_kind, r.bucket_start, r.provider_id, r.model_key);
+        DELETE FROM stats_model_breakdown_archive
+        WHERE request_count = 0 AND input_tokens_known = 0 AND output_tokens_known = 0
+          AND cache_read_tokens_known = 0 AND cache_write_tokens_known = 0
+          AND (filter_scope, filter_id, model_kind, bucket_start, provider_id, model_key) IN (
+              SELECT filter_scope, filter_id, model_kind, bucket_start, provider_id, model_key
+              FROM stats_model_live WHERE folded AND source_kind = 'turn' AND source_id = OLD.id
           );
+        DELETE FROM stats_model_facts WHERE source_kind = 'turn' AND source_id = OLD.id;
     END IF;
-    INSERT INTO stats_model_breakdown_checkpoints (
-        source_kind, source_id, filter_scope, filter_id, model_kind,
-        bucket_start, provider_id, model_key, label, request_count,
-        input_tokens_sum, input_tokens_known,
-        output_tokens_sum, output_tokens_known,
-        cache_read_tokens_sum, cache_read_tokens_known,
-        cache_write_tokens_sum, cache_write_tokens_known
+    INSERT INTO stats_model_facts (
+        source_kind, source_id, model_kind, bucket_start, provider_id, model_key, label,
+        backend_kind, backend_id, api_key_id, project_id, backend_requests, subject_requests,
+        input_tokens_sum, input_tokens_known, output_tokens_sum, output_tokens_known, cache_read_tokens_sum,
+        cache_read_tokens_known, cache_write_tokens_sum, cache_write_tokens_known
     )
-    SELECT
-        source_kind, source_id, filter_scope, filter_id, model_kind,
-        bucket_start, provider_id, model_key, label, request_count,
-        input_tokens_sum, input_tokens_known,
-        output_tokens_sum, output_tokens_known,
-        cache_read_tokens_sum, cache_read_tokens_known,
-        cache_write_tokens_sum, cache_write_tokens_known
-    FROM stats_model_breakdown_turn_source
-    WHERE source_id = NEW.id
-    ON CONFLICT (source_kind, source_id, filter_scope, filter_id, model_kind, bucket_start, provider_id, model_key) DO UPDATE SET
-        label = EXCLUDED.label,
-        request_count = EXCLUDED.request_count
-    WHERE (stats_model_breakdown_checkpoints.label, stats_model_breakdown_checkpoints.request_count)
-          IS DISTINCT FROM (EXCLUDED.label, EXCLUDED.request_count);
-    RETURN NULL;
-END;
-$$;
+    SELECT source_kind, source_id, model_kind, bucket_start, provider_id, model_key, label,
+        MAX(CASE WHEN filter_scope IN ('provider','worker') THEN filter_scope END),
+        MAX(CASE WHEN filter_scope IN ('provider','worker') THEN filter_id END),
+        MAX(CASE WHEN filter_scope = 'api_key' THEN filter_id END),
+        MAX(CASE WHEN filter_scope = 'project' THEN filter_id END),
+        MAX(CASE WHEN filter_scope IN ('provider','worker') THEN request_count END),
+        MAX(CASE WHEN filter_scope IN ('api_key','project') THEN request_count END),
+        input_tokens_sum, input_tokens_known, output_tokens_sum, output_tokens_known, cache_read_tokens_sum,
+        cache_read_tokens_known, cache_write_tokens_sum, cache_write_tokens_known
+    FROM stats_model_breakdown_turn_source WHERE source_id = NEW.id
+    GROUP BY source_kind, source_id, model_kind, bucket_start, provider_id, model_key, label,
+        input_tokens_sum, input_tokens_known, output_tokens_sum, output_tokens_known, cache_read_tokens_sum,
+        cache_read_tokens_known, cache_write_tokens_sum, cache_write_tokens_known;
+    RETURN NEW;
+END $$;
 
 
 --
@@ -513,40 +433,154 @@ $$;
 CREATE FUNCTION public.stats_usage_attempt_change() RETURNS trigger
     LANGUAGE plpgsql
     AS $$
+DECLARE
+    run_finished boolean;
+    run_started bigint;
+    backend_id text;
+    backend_label text;
 BEGIN
     IF TG_OP = 'DELETE' THEN
-        DELETE FROM stats_usage_checkpoints
-        WHERE source_kind = 'attempt' AND source_id = OLD.id;
+        DELETE FROM stats_usage_checkpoints WHERE source_kind = 'attempt' AND source_id = OLD.id;
         RETURN OLD;
     END IF;
-    PERFORM 1 FROM inference_run_observations WHERE id = NEW.run_id FOR UPDATE;
-    IF TG_OP = 'UPDATE' THEN
-        DELETE FROM stats_usage_checkpoints
-        WHERE source_kind = 'attempt' AND source_id = NEW.id
-          AND (scope, identity, bucket_start) NOT IN (
-            SELECT s.scope, s.identity, s.bucket_start FROM stats_usage_attempt_source AS s WHERE s.source_id = NEW.id
-          );
+    backend_id := COALESCE(NEW.provider_id, NEW.worker_id);
+    backend_label := COALESCE(NULLIF(COALESCE(NEW.provider_name, NEW.worker_name), ''), backend_id);
+    SELECT finished_at IS NOT NULL, started_at INTO run_finished, run_started
+    FROM inference_run_observations WHERE id = NEW.run_id FOR UPDATE;
+
+    -- 进行中的尝试没有贡献时，新增无需读视图；修订仍须撤销先前的贡献。
+    IF TG_OP = 'UPDATE' OR NEW.status <> 'running' OR NEW.duration_ms IS NOT NULL
+        OR NEW.cost_usd_nanos IS NOT NULL OR NEW.cost_custom_nanos IS NOT NULL
+        OR NEW.billing_state IN ('charged', 'unknown') THEN
+        IF EXISTS (SELECT FROM stats_usage_batch) THEN
+            INSERT INTO stats_usage_batch_sources (source_kind, source_id)
+            VALUES ('attempt', NEW.id)
+            ON CONFLICT (source_kind, source_id, scope, identity, bucket_start) DO UPDATE SET
+                ordinal = excluded.ordinal;
+        ELSE
+            WITH projected AS MATERIALIZED (
+                SELECT
+                    source_kind, source_id, scope, identity, bucket_start, entity_id, label, request_count,
+                    terminal_request_count, failed_request_count, recovered_request_count,
+                    recovery_known_request_count, upstream_request_count, upstream_error_count, input_tokens_sum,
+                    input_tokens_known, output_tokens_sum, output_tokens_known, cache_read_tokens_sum,
+                    cache_read_tokens_known, cache_write_tokens_sum, cache_write_tokens_known,
+                    reasoning_tokens_sum, reasoning_tokens_known, duration_ms_sum, duration_ms_count,
+                    first_token_ms_sum, first_token_ms_count, successful_attempt_count,
+                    successful_output_known_count, successful_duration_known_count, successful_output_sum,
+                    successful_duration_sum, last_used_at, cost_custom_nanos, cost_usd_unconverted_nanos,
+                    cost_known_count, cost_unknown_count, payg_cost_custom_nanos,
+                    payg_cost_usd_unconverted_nanos, payg_cost_known_count, payg_cost_unknown_count,
+                    billing_custom_nanos, billing_usd_unconverted_nanos, billing_charged_count,
+                    billing_unknown_count, image_count_sum, input_characters_sum, audio_duration_ms_sum,
+                    audio_duration_known_count, tps_excluded_attempt_count
+                FROM stats_usage_attempt_source WHERE source_id = NEW.id
+            ), removed AS (
+                DELETE FROM stats_usage_checkpoints
+                WHERE TG_OP = 'UPDATE' AND source_kind = 'attempt' AND source_id = NEW.id
+                  AND (scope, identity, bucket_start) NOT IN (
+                      SELECT scope, identity, bucket_start FROM projected
+                  )
+            )
+            INSERT INTO stats_usage_checkpoints AS c (
+                source_kind, source_id, scope, identity, bucket_start, entity_id, label, request_count,
+                terminal_request_count, failed_request_count, recovered_request_count,
+                recovery_known_request_count, upstream_request_count, upstream_error_count, input_tokens_sum,
+                input_tokens_known, output_tokens_sum, output_tokens_known, cache_read_tokens_sum,
+                cache_read_tokens_known, cache_write_tokens_sum, cache_write_tokens_known, reasoning_tokens_sum,
+                reasoning_tokens_known, duration_ms_sum, duration_ms_count, first_token_ms_sum,
+                first_token_ms_count, successful_attempt_count, successful_output_known_count,
+                successful_duration_known_count, successful_output_sum, successful_duration_sum, last_used_at,
+                cost_custom_nanos, cost_usd_unconverted_nanos, cost_known_count, cost_unknown_count,
+                payg_cost_custom_nanos, payg_cost_usd_unconverted_nanos, payg_cost_known_count,
+                payg_cost_unknown_count, billing_custom_nanos, billing_usd_unconverted_nanos,
+                billing_charged_count, billing_unknown_count, image_count_sum, input_characters_sum,
+                audio_duration_ms_sum, audio_duration_known_count, tps_excluded_attempt_count
+            )
+            SELECT * FROM projected
+            ON CONFLICT (source_kind, source_id, scope, identity, bucket_start) DO UPDATE SET
+                (
+                    entity_id, label, request_count, terminal_request_count, failed_request_count,
+                    recovered_request_count, recovery_known_request_count, upstream_request_count,
+                    upstream_error_count, input_tokens_sum, input_tokens_known, output_tokens_sum,
+                    output_tokens_known, cache_read_tokens_sum, cache_read_tokens_known, cache_write_tokens_sum,
+                    cache_write_tokens_known, reasoning_tokens_sum, reasoning_tokens_known, duration_ms_sum,
+                    duration_ms_count, first_token_ms_sum, first_token_ms_count, successful_attempt_count,
+                    successful_output_known_count, successful_duration_known_count, successful_output_sum,
+                    successful_duration_sum, last_used_at, cost_custom_nanos, cost_usd_unconverted_nanos,
+                    cost_known_count, cost_unknown_count, payg_cost_custom_nanos,
+                    payg_cost_usd_unconverted_nanos, payg_cost_known_count, payg_cost_unknown_count,
+                    billing_custom_nanos, billing_usd_unconverted_nanos, billing_charged_count,
+                    billing_unknown_count, image_count_sum, input_characters_sum, audio_duration_ms_sum,
+                    audio_duration_known_count, tps_excluded_attempt_count
+                ) = (
+                    excluded.entity_id, excluded.label, excluded.request_count, excluded.terminal_request_count,
+                    excluded.failed_request_count, excluded.recovered_request_count,
+                    excluded.recovery_known_request_count, excluded.upstream_request_count,
+                    excluded.upstream_error_count, excluded.input_tokens_sum, excluded.input_tokens_known,
+                    excluded.output_tokens_sum, excluded.output_tokens_known, excluded.cache_read_tokens_sum,
+                    excluded.cache_read_tokens_known, excluded.cache_write_tokens_sum,
+                    excluded.cache_write_tokens_known, excluded.reasoning_tokens_sum,
+                    excluded.reasoning_tokens_known, excluded.duration_ms_sum, excluded.duration_ms_count,
+                    excluded.first_token_ms_sum, excluded.first_token_ms_count,
+                    excluded.successful_attempt_count, excluded.successful_output_known_count,
+                    excluded.successful_duration_known_count, excluded.successful_output_sum,
+                    excluded.successful_duration_sum, excluded.last_used_at, excluded.cost_custom_nanos,
+                    excluded.cost_usd_unconverted_nanos, excluded.cost_known_count, excluded.cost_unknown_count,
+                    excluded.payg_cost_custom_nanos, excluded.payg_cost_usd_unconverted_nanos,
+                    excluded.payg_cost_known_count, excluded.payg_cost_unknown_count,
+                    excluded.billing_custom_nanos, excluded.billing_usd_unconverted_nanos,
+                    excluded.billing_charged_count, excluded.billing_unknown_count, excluded.image_count_sum,
+                    excluded.input_characters_sum, excluded.audio_duration_ms_sum,
+                    excluded.audio_duration_known_count, excluded.tps_excluded_attempt_count
+                )
+            WHERE c.* IS DISTINCT FROM excluded.*;
+        END IF;
     END IF;
-INSERT INTO stats_usage_checkpoints (source_kind, source_id, scope, identity, bucket_start, entity_id, label, request_count, terminal_request_count, failed_request_count, recovered_request_count, recovery_known_request_count, upstream_request_count, upstream_error_count, input_tokens_sum, input_tokens_known, output_tokens_sum, output_tokens_known, cache_read_tokens_sum, cache_read_tokens_known, cache_write_tokens_sum, cache_write_tokens_known, reasoning_tokens_sum, reasoning_tokens_known, duration_ms_sum, duration_ms_count, first_token_ms_sum, first_token_ms_count, successful_attempt_count, successful_output_known_count, successful_duration_known_count, successful_output_sum, successful_duration_sum, last_used_at, cost_custom_nanos, cost_usd_unconverted_nanos, cost_known_count, cost_unknown_count, payg_cost_custom_nanos, payg_cost_usd_unconverted_nanos, payg_cost_known_count, payg_cost_unknown_count, billing_custom_nanos, billing_usd_unconverted_nanos, billing_charged_count, billing_unknown_count, image_count_sum, input_characters_sum, audio_duration_ms_sum, audio_duration_known_count, tps_excluded_attempt_count)
-SELECT source_kind, source_id, scope, identity, bucket_start, entity_id, label, request_count, terminal_request_count, failed_request_count, recovered_request_count, recovery_known_request_count, upstream_request_count, upstream_error_count, input_tokens_sum, input_tokens_known, output_tokens_sum, output_tokens_known, cache_read_tokens_sum, cache_read_tokens_known, cache_write_tokens_sum, cache_write_tokens_known, reasoning_tokens_sum, reasoning_tokens_known, duration_ms_sum, duration_ms_count, first_token_ms_sum, first_token_ms_count, successful_attempt_count, successful_output_known_count, successful_duration_known_count, successful_output_sum, successful_duration_sum, last_used_at, cost_custom_nanos, cost_usd_unconverted_nanos, cost_known_count, cost_unknown_count, payg_cost_custom_nanos, payg_cost_usd_unconverted_nanos, payg_cost_known_count, payg_cost_unknown_count, billing_custom_nanos, billing_usd_unconverted_nanos, billing_charged_count, billing_unknown_count, image_count_sum, input_characters_sum, audio_duration_ms_sum, audio_duration_known_count, tps_excluded_attempt_count
-FROM stats_usage_attempt_source
-WHERE source_id = NEW.id
-ON CONFLICT (source_kind, source_id, scope, identity, bucket_start) DO UPDATE SET
-    (entity_id, label, request_count, terminal_request_count, failed_request_count, recovered_request_count, recovery_known_request_count, upstream_request_count, upstream_error_count, input_tokens_sum, input_tokens_known, output_tokens_sum, output_tokens_known, cache_read_tokens_sum, cache_read_tokens_known, cache_write_tokens_sum, cache_write_tokens_known, reasoning_tokens_sum, reasoning_tokens_known, duration_ms_sum, duration_ms_count, first_token_ms_sum, first_token_ms_count, successful_attempt_count, successful_output_known_count, successful_duration_known_count, successful_output_sum, successful_duration_sum, last_used_at, cost_custom_nanos, cost_usd_unconverted_nanos, cost_known_count, cost_unknown_count, payg_cost_custom_nanos, payg_cost_usd_unconverted_nanos, payg_cost_known_count, payg_cost_unknown_count, billing_custom_nanos, billing_usd_unconverted_nanos, billing_charged_count, billing_unknown_count, image_count_sum, input_characters_sum, audio_duration_ms_sum, audio_duration_known_count, tps_excluded_attempt_count) = (EXCLUDED.entity_id, EXCLUDED.label, EXCLUDED.request_count, EXCLUDED.terminal_request_count, EXCLUDED.failed_request_count, EXCLUDED.recovered_request_count, EXCLUDED.recovery_known_request_count, EXCLUDED.upstream_request_count, EXCLUDED.upstream_error_count, EXCLUDED.input_tokens_sum, EXCLUDED.input_tokens_known, EXCLUDED.output_tokens_sum, EXCLUDED.output_tokens_known, EXCLUDED.cache_read_tokens_sum, EXCLUDED.cache_read_tokens_known, EXCLUDED.cache_write_tokens_sum, EXCLUDED.cache_write_tokens_known, EXCLUDED.reasoning_tokens_sum, EXCLUDED.reasoning_tokens_known, EXCLUDED.duration_ms_sum, EXCLUDED.duration_ms_count, EXCLUDED.first_token_ms_sum, EXCLUDED.first_token_ms_count, EXCLUDED.successful_attempt_count, EXCLUDED.successful_output_known_count, EXCLUDED.successful_duration_known_count, EXCLUDED.successful_output_sum, EXCLUDED.successful_duration_sum, EXCLUDED.last_used_at, EXCLUDED.cost_custom_nanos, EXCLUDED.cost_usd_unconverted_nanos, EXCLUDED.cost_known_count, EXCLUDED.cost_unknown_count, EXCLUDED.payg_cost_custom_nanos, EXCLUDED.payg_cost_usd_unconverted_nanos, EXCLUDED.payg_cost_known_count, EXCLUDED.payg_cost_unknown_count, EXCLUDED.billing_custom_nanos, EXCLUDED.billing_usd_unconverted_nanos, EXCLUDED.billing_charged_count, EXCLUDED.billing_unknown_count, EXCLUDED.image_count_sum, EXCLUDED.input_characters_sum, EXCLUDED.audio_duration_ms_sum, EXCLUDED.audio_duration_known_count, EXCLUDED.tps_excluded_attempt_count)
-WHERE (stats_usage_checkpoints.entity_id, stats_usage_checkpoints.label, stats_usage_checkpoints.request_count, stats_usage_checkpoints.terminal_request_count, stats_usage_checkpoints.failed_request_count, stats_usage_checkpoints.recovered_request_count, stats_usage_checkpoints.recovery_known_request_count, stats_usage_checkpoints.upstream_request_count, stats_usage_checkpoints.upstream_error_count, stats_usage_checkpoints.input_tokens_sum, stats_usage_checkpoints.input_tokens_known, stats_usage_checkpoints.output_tokens_sum, stats_usage_checkpoints.output_tokens_known, stats_usage_checkpoints.cache_read_tokens_sum, stats_usage_checkpoints.cache_read_tokens_known, stats_usage_checkpoints.cache_write_tokens_sum, stats_usage_checkpoints.cache_write_tokens_known, stats_usage_checkpoints.reasoning_tokens_sum, stats_usage_checkpoints.reasoning_tokens_known, stats_usage_checkpoints.duration_ms_sum, stats_usage_checkpoints.duration_ms_count, stats_usage_checkpoints.first_token_ms_sum, stats_usage_checkpoints.first_token_ms_count, stats_usage_checkpoints.successful_attempt_count, stats_usage_checkpoints.successful_output_known_count, stats_usage_checkpoints.successful_duration_known_count, stats_usage_checkpoints.successful_output_sum, stats_usage_checkpoints.successful_duration_sum, stats_usage_checkpoints.last_used_at, stats_usage_checkpoints.cost_custom_nanos, stats_usage_checkpoints.cost_usd_unconverted_nanos, stats_usage_checkpoints.cost_known_count, stats_usage_checkpoints.cost_unknown_count, stats_usage_checkpoints.payg_cost_custom_nanos, stats_usage_checkpoints.payg_cost_usd_unconverted_nanos, stats_usage_checkpoints.payg_cost_known_count, stats_usage_checkpoints.payg_cost_unknown_count, stats_usage_checkpoints.billing_custom_nanos, stats_usage_checkpoints.billing_usd_unconverted_nanos, stats_usage_checkpoints.billing_charged_count, stats_usage_checkpoints.billing_unknown_count, stats_usage_checkpoints.image_count_sum, stats_usage_checkpoints.input_characters_sum, stats_usage_checkpoints.audio_duration_ms_sum, stats_usage_checkpoints.audio_duration_known_count, stats_usage_checkpoints.tps_excluded_attempt_count) IS DISTINCT FROM (EXCLUDED.entity_id, EXCLUDED.label, EXCLUDED.request_count, EXCLUDED.terminal_request_count, EXCLUDED.failed_request_count, EXCLUDED.recovered_request_count, EXCLUDED.recovery_known_request_count, EXCLUDED.upstream_request_count, EXCLUDED.upstream_error_count, EXCLUDED.input_tokens_sum, EXCLUDED.input_tokens_known, EXCLUDED.output_tokens_sum, EXCLUDED.output_tokens_known, EXCLUDED.cache_read_tokens_sum, EXCLUDED.cache_read_tokens_known, EXCLUDED.cache_write_tokens_sum, EXCLUDED.cache_write_tokens_known, EXCLUDED.reasoning_tokens_sum, EXCLUDED.reasoning_tokens_known, EXCLUDED.duration_ms_sum, EXCLUDED.duration_ms_count, EXCLUDED.first_token_ms_sum, EXCLUDED.first_token_ms_count, EXCLUDED.successful_attempt_count, EXCLUDED.successful_output_known_count, EXCLUDED.successful_duration_known_count, EXCLUDED.successful_output_sum, EXCLUDED.successful_duration_sum, EXCLUDED.last_used_at, EXCLUDED.cost_custom_nanos, EXCLUDED.cost_usd_unconverted_nanos, EXCLUDED.cost_known_count, EXCLUDED.cost_unknown_count, EXCLUDED.payg_cost_custom_nanos, EXCLUDED.payg_cost_usd_unconverted_nanos, EXCLUDED.payg_cost_known_count, EXCLUDED.payg_cost_unknown_count, EXCLUDED.billing_custom_nanos, EXCLUDED.billing_usd_unconverted_nanos, EXCLUDED.billing_charged_count, EXCLUDED.billing_unknown_count, EXCLUDED.image_count_sum, EXCLUDED.input_characters_sum, EXCLUDED.audio_duration_ms_sum, EXCLUDED.audio_duration_known_count, EXCLUDED.tps_excluded_attempt_count);
-DELETE FROM stats_usage_checkpoints
-WHERE source_kind = 'run' AND source_id = NEW.run_id
-  AND (scope, identity, bucket_start) NOT IN (
-    SELECT s.scope, s.identity, s.bucket_start FROM stats_usage_run_source AS s WHERE s.source_id = NEW.run_id
-  );
-INSERT INTO stats_usage_checkpoints (source_kind, source_id, scope, identity, bucket_start, entity_id, label, request_count, terminal_request_count, failed_request_count, recovered_request_count, recovery_known_request_count, upstream_request_count, upstream_error_count, input_tokens_sum, input_tokens_known, output_tokens_sum, output_tokens_known, cache_read_tokens_sum, cache_read_tokens_known, cache_write_tokens_sum, cache_write_tokens_known, reasoning_tokens_sum, reasoning_tokens_known, duration_ms_sum, duration_ms_count, first_token_ms_sum, first_token_ms_count, successful_attempt_count, successful_output_known_count, successful_duration_known_count, successful_output_sum, successful_duration_sum, last_used_at, cost_custom_nanos, cost_usd_unconverted_nanos, cost_known_count, cost_unknown_count, payg_cost_custom_nanos, payg_cost_usd_unconverted_nanos, payg_cost_known_count, payg_cost_unknown_count, billing_custom_nanos, billing_usd_unconverted_nanos, billing_charged_count, billing_unknown_count, image_count_sum, input_characters_sum, audio_duration_ms_sum, audio_duration_known_count, tps_excluded_attempt_count)
-SELECT source_kind, source_id, scope, identity, bucket_start, entity_id, label, request_count, terminal_request_count, failed_request_count, recovered_request_count, recovery_known_request_count, upstream_request_count, upstream_error_count, input_tokens_sum, input_tokens_known, output_tokens_sum, output_tokens_known, cache_read_tokens_sum, cache_read_tokens_known, cache_write_tokens_sum, cache_write_tokens_known, reasoning_tokens_sum, reasoning_tokens_known, duration_ms_sum, duration_ms_count, first_token_ms_sum, first_token_ms_count, successful_attempt_count, successful_output_known_count, successful_duration_known_count, successful_output_sum, successful_duration_sum, last_used_at, cost_custom_nanos, cost_usd_unconverted_nanos, cost_known_count, cost_unknown_count, payg_cost_custom_nanos, payg_cost_usd_unconverted_nanos, payg_cost_known_count, payg_cost_unknown_count, billing_custom_nanos, billing_usd_unconverted_nanos, billing_charged_count, billing_unknown_count, image_count_sum, input_characters_sum, audio_duration_ms_sum, audio_duration_known_count, tps_excluded_attempt_count
-FROM stats_usage_run_source
-WHERE source_id = NEW.run_id
-ON CONFLICT (source_kind, source_id, scope, identity, bucket_start) DO UPDATE SET
-    (entity_id, label, request_count, terminal_request_count, failed_request_count, recovered_request_count, recovery_known_request_count, upstream_request_count, upstream_error_count, input_tokens_sum, input_tokens_known, output_tokens_sum, output_tokens_known, cache_read_tokens_sum, cache_read_tokens_known, cache_write_tokens_sum, cache_write_tokens_known, reasoning_tokens_sum, reasoning_tokens_known, duration_ms_sum, duration_ms_count, first_token_ms_sum, first_token_ms_count, successful_attempt_count, successful_output_known_count, successful_duration_known_count, successful_output_sum, successful_duration_sum, last_used_at, cost_custom_nanos, cost_usd_unconverted_nanos, cost_known_count, cost_unknown_count, payg_cost_custom_nanos, payg_cost_usd_unconverted_nanos, payg_cost_known_count, payg_cost_unknown_count, billing_custom_nanos, billing_usd_unconverted_nanos, billing_charged_count, billing_unknown_count, image_count_sum, input_characters_sum, audio_duration_ms_sum, audio_duration_known_count, tps_excluded_attempt_count) = (EXCLUDED.entity_id, EXCLUDED.label, EXCLUDED.request_count, EXCLUDED.terminal_request_count, EXCLUDED.failed_request_count, EXCLUDED.recovered_request_count, EXCLUDED.recovery_known_request_count, EXCLUDED.upstream_request_count, EXCLUDED.upstream_error_count, EXCLUDED.input_tokens_sum, EXCLUDED.input_tokens_known, EXCLUDED.output_tokens_sum, EXCLUDED.output_tokens_known, EXCLUDED.cache_read_tokens_sum, EXCLUDED.cache_read_tokens_known, EXCLUDED.cache_write_tokens_sum, EXCLUDED.cache_write_tokens_known, EXCLUDED.reasoning_tokens_sum, EXCLUDED.reasoning_tokens_known, EXCLUDED.duration_ms_sum, EXCLUDED.duration_ms_count, EXCLUDED.first_token_ms_sum, EXCLUDED.first_token_ms_count, EXCLUDED.successful_attempt_count, EXCLUDED.successful_output_known_count, EXCLUDED.successful_duration_known_count, EXCLUDED.successful_output_sum, EXCLUDED.successful_duration_sum, EXCLUDED.last_used_at, EXCLUDED.cost_custom_nanos, EXCLUDED.cost_usd_unconverted_nanos, EXCLUDED.cost_known_count, EXCLUDED.cost_unknown_count, EXCLUDED.payg_cost_custom_nanos, EXCLUDED.payg_cost_usd_unconverted_nanos, EXCLUDED.payg_cost_known_count, EXCLUDED.payg_cost_unknown_count, EXCLUDED.billing_custom_nanos, EXCLUDED.billing_usd_unconverted_nanos, EXCLUDED.billing_charged_count, EXCLUDED.billing_unknown_count, EXCLUDED.image_count_sum, EXCLUDED.input_characters_sum, EXCLUDED.audio_duration_ms_sum, EXCLUDED.audio_duration_known_count, EXCLUDED.tps_excluded_attempt_count)
-WHERE (stats_usage_checkpoints.entity_id, stats_usage_checkpoints.label, stats_usage_checkpoints.request_count, stats_usage_checkpoints.terminal_request_count, stats_usage_checkpoints.failed_request_count, stats_usage_checkpoints.recovered_request_count, stats_usage_checkpoints.recovery_known_request_count, stats_usage_checkpoints.upstream_request_count, stats_usage_checkpoints.upstream_error_count, stats_usage_checkpoints.input_tokens_sum, stats_usage_checkpoints.input_tokens_known, stats_usage_checkpoints.output_tokens_sum, stats_usage_checkpoints.output_tokens_known, stats_usage_checkpoints.cache_read_tokens_sum, stats_usage_checkpoints.cache_read_tokens_known, stats_usage_checkpoints.cache_write_tokens_sum, stats_usage_checkpoints.cache_write_tokens_known, stats_usage_checkpoints.reasoning_tokens_sum, stats_usage_checkpoints.reasoning_tokens_known, stats_usage_checkpoints.duration_ms_sum, stats_usage_checkpoints.duration_ms_count, stats_usage_checkpoints.first_token_ms_sum, stats_usage_checkpoints.first_token_ms_count, stats_usage_checkpoints.successful_attempt_count, stats_usage_checkpoints.successful_output_known_count, stats_usage_checkpoints.successful_duration_known_count, stats_usage_checkpoints.successful_output_sum, stats_usage_checkpoints.successful_duration_sum, stats_usage_checkpoints.last_used_at, stats_usage_checkpoints.cost_custom_nanos, stats_usage_checkpoints.cost_usd_unconverted_nanos, stats_usage_checkpoints.cost_known_count, stats_usage_checkpoints.cost_unknown_count, stats_usage_checkpoints.payg_cost_custom_nanos, stats_usage_checkpoints.payg_cost_usd_unconverted_nanos, stats_usage_checkpoints.payg_cost_known_count, stats_usage_checkpoints.payg_cost_unknown_count, stats_usage_checkpoints.billing_custom_nanos, stats_usage_checkpoints.billing_usd_unconverted_nanos, stats_usage_checkpoints.billing_charged_count, stats_usage_checkpoints.billing_unknown_count, stats_usage_checkpoints.image_count_sum, stats_usage_checkpoints.input_characters_sum, stats_usage_checkpoints.audio_duration_ms_sum, stats_usage_checkpoints.audio_duration_known_count, stats_usage_checkpoints.tps_excluded_attempt_count) IS DISTINCT FROM (EXCLUDED.entity_id, EXCLUDED.label, EXCLUDED.request_count, EXCLUDED.terminal_request_count, EXCLUDED.failed_request_count, EXCLUDED.recovered_request_count, EXCLUDED.recovery_known_request_count, EXCLUDED.upstream_request_count, EXCLUDED.upstream_error_count, EXCLUDED.input_tokens_sum, EXCLUDED.input_tokens_known, EXCLUDED.output_tokens_sum, EXCLUDED.output_tokens_known, EXCLUDED.cache_read_tokens_sum, EXCLUDED.cache_read_tokens_known, EXCLUDED.cache_write_tokens_sum, EXCLUDED.cache_write_tokens_known, EXCLUDED.reasoning_tokens_sum, EXCLUDED.reasoning_tokens_known, EXCLUDED.duration_ms_sum, EXCLUDED.duration_ms_count, EXCLUDED.first_token_ms_sum, EXCLUDED.first_token_ms_count, EXCLUDED.successful_attempt_count, EXCLUDED.successful_output_known_count, EXCLUDED.successful_duration_known_count, EXCLUDED.successful_output_sum, EXCLUDED.successful_duration_sum, EXCLUDED.last_used_at, EXCLUDED.cost_custom_nanos, EXCLUDED.cost_usd_unconverted_nanos, EXCLUDED.cost_known_count, EXCLUDED.cost_unknown_count, EXCLUDED.payg_cost_custom_nanos, EXCLUDED.payg_cost_usd_unconverted_nanos, EXCLUDED.payg_cost_known_count, EXCLUDED.payg_cost_unknown_count, EXCLUDED.billing_custom_nanos, EXCLUDED.billing_usd_unconverted_nanos, EXCLUDED.billing_charged_count, EXCLUDED.billing_unknown_count, EXCLUDED.image_count_sum, EXCLUDED.input_characters_sum, EXCLUDED.audio_duration_ms_sum, EXCLUDED.audio_duration_known_count, EXCLUDED.tps_excluded_attempt_count);
+
+    -- 仅一次尝试且尚未收尾：此后端的去重与 MAX 名称等价于本行。
+    -- 只接受全局已入账、没有其他旧维度的状态，其余均按当前来源重新核对。
+    IF NOT run_finished AND NOT EXISTS (
+        SELECT FROM target_attempt_observations WHERE run_id = NEW.run_id AND id <> NEW.id
+    ) AND EXISTS (
+        SELECT FROM stats_usage_checkpoints
+        WHERE source_kind = 'run' AND source_id = NEW.run_id
+        HAVING count(*) FILTER (WHERE scope = 'global') = 1
+           AND bool_and(bucket_start = (run_started / 900000) * 900000 AND (
+               scope = 'global' OR (scope, identity, label) = (NEW.backend_kind, backend_id, backend_label)
+           ))
+    ) THEN
+        INSERT INTO stats_usage_checkpoints (
+            source_kind, source_id, scope, identity, bucket_start, entity_id, label, request_count, last_used_at
+        )
+        SELECT 'run', NEW.run_id, NEW.backend_kind, backend_id, (run_started / 900000) * 900000,
+            NULLIF(backend_id, ''), backend_label, 1, run_started
+        WHERE NOT EXISTS (
+            SELECT FROM stats_usage_checkpoints WHERE source_kind = 'run' AND source_id = NEW.run_id
+              AND scope = NEW.backend_kind
+        )
+        ON CONFLICT (source_kind, source_id, scope, identity, bucket_start) DO UPDATE SET
+            label = excluded.label
+        WHERE stats_usage_checkpoints.label IS DISTINCT FROM excluded.label;
+    ELSE
+        PERFORM stats_usage_refresh_run(NEW.run_id, TRUE);
+    END IF;
     RETURN NEW;
+END $$;
+
+
+--
+-- Name: stats_usage_close_batch(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.stats_usage_close_batch() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF EXISTS (SELECT FROM stats_usage_batch_sources WHERE guard = 0 AND batch_xid = txid_current()) THEN
+        PERFORM stats_usage_flush_batch();
+    END IF;
+    RETURN OLD;
 END $$;
 
 
@@ -607,6 +641,232 @@ ON CONFLICT (scope, identity, bucket_start) DO UPDATE SET
     label = excluded.label,
     last_used_at = GREATEST(stats_usage_buckets.last_used_at, excluded.last_used_at);
     RETURN NEW;
+END $$;
+
+
+--
+-- Name: stats_usage_credit_projection(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.stats_usage_credit_projection() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF pg_trigger_depth() = 1 OR NOT EXISTS (SELECT FROM inserted) THEN
+        RETURN NULL;
+    END IF;
+    -- 通常每个来源只投影一次每个桶。轮次改路由时会一起修订多次尝试，
+    -- 同桶增量须先合并，保留原来首次创建的身份、最后写入的名称和最大时间。
+    IF EXISTS (SELECT FROM inserted GROUP BY scope, identity, bucket_start HAVING count(*) > 1) THEN
+        INSERT INTO stats_usage_buckets AS b (
+            scope, identity, bucket_start, entity_id, label, request_count, terminal_request_count,
+            failed_request_count, recovered_request_count, recovery_known_request_count,
+            upstream_request_count, upstream_error_count, input_tokens_sum, input_tokens_known,
+            output_tokens_sum, output_tokens_known, cache_read_tokens_sum, cache_read_tokens_known,
+            cache_write_tokens_sum, cache_write_tokens_known, reasoning_tokens_sum,
+            reasoning_tokens_known, duration_ms_sum, duration_ms_count, first_token_ms_sum,
+            first_token_ms_count, successful_attempt_count, successful_output_known_count,
+            successful_duration_known_count, successful_output_sum, successful_duration_sum,
+            last_used_at, cost_custom_nanos, cost_usd_unconverted_nanos, cost_known_count,
+            cost_unknown_count, payg_cost_custom_nanos, payg_cost_usd_unconverted_nanos,
+            payg_cost_known_count, payg_cost_unknown_count, billing_custom_nanos,
+            billing_usd_unconverted_nanos, billing_charged_count, billing_unknown_count,
+            image_count_sum, input_characters_sum, audio_duration_ms_sum, audio_duration_known_count,
+            tps_excluded_attempt_count
+        )
+        SELECT scope, identity, bucket_start, (array_agg(entity_id))[1],
+            (array_agg(label))[count(*)],
+            sum(request_count), sum(terminal_request_count), sum(failed_request_count),
+            sum(recovered_request_count), sum(recovery_known_request_count),
+            sum(upstream_request_count), sum(upstream_error_count), sum(input_tokens_sum),
+            sum(input_tokens_known), sum(output_tokens_sum), sum(output_tokens_known),
+            sum(cache_read_tokens_sum), sum(cache_read_tokens_known), sum(cache_write_tokens_sum),
+            sum(cache_write_tokens_known), sum(reasoning_tokens_sum), sum(reasoning_tokens_known),
+            sum(duration_ms_sum), sum(duration_ms_count), sum(first_token_ms_sum),
+            sum(first_token_ms_count), sum(successful_attempt_count),
+            sum(successful_output_known_count), sum(successful_duration_known_count),
+            sum(successful_output_sum), sum(successful_duration_sum), max(last_used_at),
+            sum(cost_custom_nanos), sum(cost_usd_unconverted_nanos), sum(cost_known_count),
+            sum(cost_unknown_count), sum(payg_cost_custom_nanos), sum(payg_cost_usd_unconverted_nanos),
+            sum(payg_cost_known_count), sum(payg_cost_unknown_count), sum(billing_custom_nanos),
+            sum(billing_usd_unconverted_nanos), sum(billing_charged_count), sum(billing_unknown_count),
+            sum(image_count_sum), sum(input_characters_sum), sum(audio_duration_ms_sum),
+            sum(audio_duration_known_count), sum(tps_excluded_attempt_count)
+        FROM inserted
+        GROUP BY scope, identity, bucket_start
+        ORDER BY scope, identity, bucket_start
+        ON CONFLICT (scope, identity, bucket_start) DO UPDATE SET
+            request_count = b.request_count + excluded.request_count,
+            terminal_request_count = b.terminal_request_count + excluded.terminal_request_count,
+            failed_request_count = b.failed_request_count + excluded.failed_request_count,
+            recovered_request_count = b.recovered_request_count + excluded.recovered_request_count,
+            recovery_known_request_count = b.recovery_known_request_count + excluded.recovery_known_request_count,
+            upstream_request_count = b.upstream_request_count + excluded.upstream_request_count,
+            upstream_error_count = b.upstream_error_count + excluded.upstream_error_count,
+            input_tokens_sum = b.input_tokens_sum + excluded.input_tokens_sum,
+            input_tokens_known = b.input_tokens_known + excluded.input_tokens_known,
+            output_tokens_sum = b.output_tokens_sum + excluded.output_tokens_sum,
+            output_tokens_known = b.output_tokens_known + excluded.output_tokens_known,
+            cache_read_tokens_sum = b.cache_read_tokens_sum + excluded.cache_read_tokens_sum,
+            cache_read_tokens_known = b.cache_read_tokens_known + excluded.cache_read_tokens_known,
+            cache_write_tokens_sum = b.cache_write_tokens_sum + excluded.cache_write_tokens_sum,
+            cache_write_tokens_known = b.cache_write_tokens_known + excluded.cache_write_tokens_known,
+            reasoning_tokens_sum = b.reasoning_tokens_sum + excluded.reasoning_tokens_sum,
+            reasoning_tokens_known = b.reasoning_tokens_known + excluded.reasoning_tokens_known,
+            duration_ms_sum = b.duration_ms_sum + excluded.duration_ms_sum,
+            duration_ms_count = b.duration_ms_count + excluded.duration_ms_count,
+            first_token_ms_sum = b.first_token_ms_sum + excluded.first_token_ms_sum,
+            first_token_ms_count = b.first_token_ms_count + excluded.first_token_ms_count,
+            successful_attempt_count = b.successful_attempt_count + excluded.successful_attempt_count,
+            successful_output_known_count = b.successful_output_known_count + excluded.successful_output_known_count,
+            successful_duration_known_count = b.successful_duration_known_count + excluded.successful_duration_known_count,
+            successful_output_sum = b.successful_output_sum + excluded.successful_output_sum,
+            successful_duration_sum = b.successful_duration_sum + excluded.successful_duration_sum,
+            cost_custom_nanos = b.cost_custom_nanos + excluded.cost_custom_nanos,
+            cost_usd_unconverted_nanos = b.cost_usd_unconverted_nanos + excluded.cost_usd_unconverted_nanos,
+            cost_known_count = b.cost_known_count + excluded.cost_known_count,
+            cost_unknown_count = b.cost_unknown_count + excluded.cost_unknown_count,
+            payg_cost_custom_nanos = b.payg_cost_custom_nanos + excluded.payg_cost_custom_nanos,
+            payg_cost_usd_unconverted_nanos = b.payg_cost_usd_unconverted_nanos + excluded.payg_cost_usd_unconverted_nanos,
+            payg_cost_known_count = b.payg_cost_known_count + excluded.payg_cost_known_count,
+            payg_cost_unknown_count = b.payg_cost_unknown_count + excluded.payg_cost_unknown_count,
+            billing_custom_nanos = b.billing_custom_nanos + excluded.billing_custom_nanos,
+            billing_usd_unconverted_nanos = b.billing_usd_unconverted_nanos + excluded.billing_usd_unconverted_nanos,
+            billing_charged_count = b.billing_charged_count + excluded.billing_charged_count,
+            billing_unknown_count = b.billing_unknown_count + excluded.billing_unknown_count,
+            image_count_sum = b.image_count_sum + excluded.image_count_sum,
+            input_characters_sum = b.input_characters_sum + excluded.input_characters_sum,
+            audio_duration_ms_sum = b.audio_duration_ms_sum + excluded.audio_duration_ms_sum,
+            audio_duration_known_count = b.audio_duration_known_count + excluded.audio_duration_known_count,
+            tps_excluded_attempt_count = b.tps_excluded_attempt_count + excluded.tps_excluded_attempt_count,
+            label = excluded.label,
+            last_used_at = GREATEST(b.last_used_at, excluded.last_used_at);
+    ELSE
+        INSERT INTO stats_usage_buckets AS b (
+            scope, identity, bucket_start, entity_id, label, request_count, terminal_request_count,
+            failed_request_count, recovered_request_count, recovery_known_request_count,
+            upstream_request_count, upstream_error_count, input_tokens_sum, input_tokens_known,
+            output_tokens_sum, output_tokens_known, cache_read_tokens_sum, cache_read_tokens_known,
+            cache_write_tokens_sum, cache_write_tokens_known, reasoning_tokens_sum,
+            reasoning_tokens_known, duration_ms_sum, duration_ms_count, first_token_ms_sum,
+            first_token_ms_count, successful_attempt_count, successful_output_known_count,
+            successful_duration_known_count, successful_output_sum, successful_duration_sum,
+            last_used_at, cost_custom_nanos, cost_usd_unconverted_nanos, cost_known_count,
+            cost_unknown_count, payg_cost_custom_nanos, payg_cost_usd_unconverted_nanos,
+            payg_cost_known_count, payg_cost_unknown_count, billing_custom_nanos,
+            billing_usd_unconverted_nanos, billing_charged_count, billing_unknown_count,
+            image_count_sum, input_characters_sum, audio_duration_ms_sum, audio_duration_known_count,
+            tps_excluded_attempt_count
+        )
+        SELECT
+            scope, identity, bucket_start, entity_id, label, request_count, terminal_request_count,
+            failed_request_count, recovered_request_count, recovery_known_request_count,
+            upstream_request_count, upstream_error_count, input_tokens_sum, input_tokens_known,
+            output_tokens_sum, output_tokens_known, cache_read_tokens_sum, cache_read_tokens_known,
+            cache_write_tokens_sum, cache_write_tokens_known, reasoning_tokens_sum,
+            reasoning_tokens_known, duration_ms_sum, duration_ms_count, first_token_ms_sum,
+            first_token_ms_count, successful_attempt_count, successful_output_known_count,
+            successful_duration_known_count, successful_output_sum, successful_duration_sum,
+            last_used_at, cost_custom_nanos, cost_usd_unconverted_nanos, cost_known_count,
+            cost_unknown_count, payg_cost_custom_nanos, payg_cost_usd_unconverted_nanos,
+            payg_cost_known_count, payg_cost_unknown_count, billing_custom_nanos,
+            billing_usd_unconverted_nanos, billing_charged_count, billing_unknown_count,
+            image_count_sum, input_characters_sum, audio_duration_ms_sum, audio_duration_known_count,
+            tps_excluded_attempt_count
+        FROM inserted
+        ON CONFLICT (scope, identity, bucket_start) DO UPDATE SET
+            request_count = b.request_count + excluded.request_count,
+            terminal_request_count = b.terminal_request_count + excluded.terminal_request_count,
+            failed_request_count = b.failed_request_count + excluded.failed_request_count,
+            recovered_request_count = b.recovered_request_count + excluded.recovered_request_count,
+            recovery_known_request_count = b.recovery_known_request_count + excluded.recovery_known_request_count,
+            upstream_request_count = b.upstream_request_count + excluded.upstream_request_count,
+            upstream_error_count = b.upstream_error_count + excluded.upstream_error_count,
+            input_tokens_sum = b.input_tokens_sum + excluded.input_tokens_sum,
+            input_tokens_known = b.input_tokens_known + excluded.input_tokens_known,
+            output_tokens_sum = b.output_tokens_sum + excluded.output_tokens_sum,
+            output_tokens_known = b.output_tokens_known + excluded.output_tokens_known,
+            cache_read_tokens_sum = b.cache_read_tokens_sum + excluded.cache_read_tokens_sum,
+            cache_read_tokens_known = b.cache_read_tokens_known + excluded.cache_read_tokens_known,
+            cache_write_tokens_sum = b.cache_write_tokens_sum + excluded.cache_write_tokens_sum,
+            cache_write_tokens_known = b.cache_write_tokens_known + excluded.cache_write_tokens_known,
+            reasoning_tokens_sum = b.reasoning_tokens_sum + excluded.reasoning_tokens_sum,
+            reasoning_tokens_known = b.reasoning_tokens_known + excluded.reasoning_tokens_known,
+            duration_ms_sum = b.duration_ms_sum + excluded.duration_ms_sum,
+            duration_ms_count = b.duration_ms_count + excluded.duration_ms_count,
+            first_token_ms_sum = b.first_token_ms_sum + excluded.first_token_ms_sum,
+            first_token_ms_count = b.first_token_ms_count + excluded.first_token_ms_count,
+            successful_attempt_count = b.successful_attempt_count + excluded.successful_attempt_count,
+            successful_output_known_count = b.successful_output_known_count + excluded.successful_output_known_count,
+            successful_duration_known_count = b.successful_duration_known_count + excluded.successful_duration_known_count,
+            successful_output_sum = b.successful_output_sum + excluded.successful_output_sum,
+            successful_duration_sum = b.successful_duration_sum + excluded.successful_duration_sum,
+            cost_custom_nanos = b.cost_custom_nanos + excluded.cost_custom_nanos,
+            cost_usd_unconverted_nanos = b.cost_usd_unconverted_nanos + excluded.cost_usd_unconverted_nanos,
+            cost_known_count = b.cost_known_count + excluded.cost_known_count,
+            cost_unknown_count = b.cost_unknown_count + excluded.cost_unknown_count,
+            payg_cost_custom_nanos = b.payg_cost_custom_nanos + excluded.payg_cost_custom_nanos,
+            payg_cost_usd_unconverted_nanos = b.payg_cost_usd_unconverted_nanos + excluded.payg_cost_usd_unconverted_nanos,
+            payg_cost_known_count = b.payg_cost_known_count + excluded.payg_cost_known_count,
+            payg_cost_unknown_count = b.payg_cost_unknown_count + excluded.payg_cost_unknown_count,
+            billing_custom_nanos = b.billing_custom_nanos + excluded.billing_custom_nanos,
+            billing_usd_unconverted_nanos = b.billing_usd_unconverted_nanos + excluded.billing_usd_unconverted_nanos,
+            billing_charged_count = b.billing_charged_count + excluded.billing_charged_count,
+            billing_unknown_count = b.billing_unknown_count + excluded.billing_unknown_count,
+            image_count_sum = b.image_count_sum + excluded.image_count_sum,
+            input_characters_sum = b.input_characters_sum + excluded.input_characters_sum,
+            audio_duration_ms_sum = b.audio_duration_ms_sum + excluded.audio_duration_ms_sum,
+            audio_duration_known_count = b.audio_duration_known_count + excluded.audio_duration_known_count,
+            tps_excluded_attempt_count = b.tps_excluded_attempt_count + excluded.tps_excluded_attempt_count,
+            label = excluded.label,
+            last_used_at = GREATEST(b.last_used_at, excluded.last_used_at)
+        -- 全局轮次刚开始时没有计数，若 Run 已推进最近使用时间，不写空版本。
+        WHERE b.label <> excluded.label OR b.last_used_at < excluded.last_used_at
+           OR excluded.request_count <> 0
+           OR excluded.terminal_request_count <> 0
+           OR excluded.failed_request_count <> 0
+           OR excluded.recovered_request_count <> 0
+           OR excluded.recovery_known_request_count <> 0
+           OR excluded.upstream_request_count <> 0
+           OR excluded.upstream_error_count <> 0
+           OR excluded.input_tokens_sum <> 0
+           OR excluded.input_tokens_known <> 0
+           OR excluded.output_tokens_sum <> 0
+           OR excluded.output_tokens_known <> 0
+           OR excluded.cache_read_tokens_sum <> 0
+           OR excluded.cache_read_tokens_known <> 0
+           OR excluded.cache_write_tokens_sum <> 0
+           OR excluded.cache_write_tokens_known <> 0
+           OR excluded.reasoning_tokens_sum <> 0
+           OR excluded.reasoning_tokens_known <> 0
+           OR excluded.duration_ms_sum <> 0
+           OR excluded.duration_ms_count <> 0
+           OR excluded.first_token_ms_sum <> 0
+           OR excluded.first_token_ms_count <> 0
+           OR excluded.successful_attempt_count <> 0
+           OR excluded.successful_output_known_count <> 0
+           OR excluded.successful_duration_known_count <> 0
+           OR excluded.successful_output_sum <> 0
+           OR excluded.successful_duration_sum <> 0
+           OR excluded.cost_custom_nanos <> 0
+           OR excluded.cost_usd_unconverted_nanos <> 0
+           OR excluded.cost_known_count <> 0
+           OR excluded.cost_unknown_count <> 0
+           OR excluded.payg_cost_custom_nanos <> 0
+           OR excluded.payg_cost_usd_unconverted_nanos <> 0
+           OR excluded.payg_cost_known_count <> 0
+           OR excluded.payg_cost_unknown_count <> 0
+           OR excluded.billing_custom_nanos <> 0
+           OR excluded.billing_usd_unconverted_nanos <> 0
+           OR excluded.billing_charged_count <> 0
+           OR excluded.billing_unknown_count <> 0
+           OR excluded.image_count_sum <> 0
+           OR excluded.input_characters_sum <> 0
+           OR excluded.audio_duration_ms_sum <> 0
+           OR excluded.audio_duration_known_count <> 0
+           OR excluded.tps_excluded_attempt_count <> 0;
+    END IF;
+    RETURN NULL;
 END $$;
 
 
@@ -783,6 +1043,188 @@ END $$;
 
 
 --
+-- Name: stats_usage_flush_batch(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.stats_usage_flush_batch() RETURNS void
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+    correction RECORD;
+BEGIN
+    -- 队列表很短且基数不稳定；OFFSET 0 保持按来源主键查找，不展开历史视图。
+    FOR correction IN
+        WITH pending AS (
+            DELETE FROM stats_usage_batch_sources WHERE guard = 0 AND batch_xid = txid_current()
+            RETURNING source_kind, source_id, scope, identity, bucket_start, label, ordinal
+        ), projected AS MATERIALIZED (
+            SELECT s.* FROM pending p CROSS JOIN LATERAL (
+                SELECT * FROM stats_usage_turn_source WHERE source_id = p.source_id OFFSET 0
+            ) s WHERE p.source_kind = 'turn'
+            UNION ALL
+            SELECT s.* FROM pending p CROSS JOIN LATERAL (
+                SELECT * FROM stats_usage_attempt_source WHERE source_id = p.source_id OFFSET 0
+            ) s WHERE p.source_kind = 'attempt'
+        ), stale AS (
+            SELECT c.source_kind, c.source_id, c.scope, c.identity, c.bucket_start
+            FROM pending p CROSS JOIN LATERAL (
+                SELECT scope, identity, bucket_start, source_kind, source_id
+                FROM stats_usage_checkpoints
+                WHERE source_kind = p.source_kind AND source_id = p.source_id OFFSET 0
+            ) c
+            WHERE p.source_kind <> 'run' AND NOT EXISTS (
+                SELECT FROM projected s WHERE (s.source_kind, s.source_id, s.scope, s.identity, s.bucket_start)
+                    = (c.source_kind, c.source_id, c.scope, c.identity, c.bucket_start)
+            )
+        ), changed AS (
+            INSERT INTO stats_usage_checkpoints AS c (
+                source_kind, source_id, scope, identity, bucket_start, entity_id, label, request_count,
+                terminal_request_count, failed_request_count, recovered_request_count,
+                recovery_known_request_count, upstream_request_count, upstream_error_count, input_tokens_sum,
+                input_tokens_known, output_tokens_sum, output_tokens_known, cache_read_tokens_sum,
+                cache_read_tokens_known, cache_write_tokens_sum, cache_write_tokens_known, reasoning_tokens_sum,
+                reasoning_tokens_known, duration_ms_sum, duration_ms_count, first_token_ms_sum,
+                first_token_ms_count, successful_attempt_count, successful_output_known_count,
+                successful_duration_known_count, successful_output_sum, successful_duration_sum, last_used_at,
+                cost_custom_nanos, cost_usd_unconverted_nanos, cost_known_count, cost_unknown_count,
+                payg_cost_custom_nanos, payg_cost_usd_unconverted_nanos, payg_cost_known_count,
+                payg_cost_unknown_count, billing_custom_nanos, billing_usd_unconverted_nanos,
+                billing_charged_count, billing_unknown_count, image_count_sum, input_characters_sum,
+                audio_duration_ms_sum, audio_duration_known_count, tps_excluded_attempt_count
+            )
+            SELECT s.* FROM projected s JOIN pending p USING (source_kind, source_id)
+            ORDER BY p.ordinal
+            ON CONFLICT (source_kind, source_id, scope, identity, bucket_start) DO UPDATE SET
+                (
+                    entity_id, label, request_count, terminal_request_count, failed_request_count,
+                    recovered_request_count, recovery_known_request_count, upstream_request_count,
+                    upstream_error_count, input_tokens_sum, input_tokens_known, output_tokens_sum,
+                    output_tokens_known, cache_read_tokens_sum, cache_read_tokens_known, cache_write_tokens_sum,
+                    cache_write_tokens_known, reasoning_tokens_sum, reasoning_tokens_known, duration_ms_sum,
+                    duration_ms_count, first_token_ms_sum, first_token_ms_count, successful_attempt_count,
+                    successful_output_known_count, successful_duration_known_count, successful_output_sum,
+                    successful_duration_sum, last_used_at, cost_custom_nanos, cost_usd_unconverted_nanos,
+                    cost_known_count, cost_unknown_count, payg_cost_custom_nanos,
+                    payg_cost_usd_unconverted_nanos, payg_cost_known_count, payg_cost_unknown_count,
+                    billing_custom_nanos, billing_usd_unconverted_nanos, billing_charged_count,
+                    billing_unknown_count, image_count_sum, input_characters_sum, audio_duration_ms_sum,
+                    audio_duration_known_count, tps_excluded_attempt_count
+                ) = (
+                    excluded.entity_id, excluded.label, excluded.request_count, excluded.terminal_request_count,
+                    excluded.failed_request_count, excluded.recovered_request_count,
+                    excluded.recovery_known_request_count, excluded.upstream_request_count,
+                    excluded.upstream_error_count, excluded.input_tokens_sum, excluded.input_tokens_known,
+                    excluded.output_tokens_sum, excluded.output_tokens_known, excluded.cache_read_tokens_sum,
+                    excluded.cache_read_tokens_known, excluded.cache_write_tokens_sum,
+                    excluded.cache_write_tokens_known, excluded.reasoning_tokens_sum,
+                    excluded.reasoning_tokens_known, excluded.duration_ms_sum, excluded.duration_ms_count,
+                    excluded.first_token_ms_sum, excluded.first_token_ms_count,
+                    excluded.successful_attempt_count, excluded.successful_output_known_count,
+                    excluded.successful_duration_known_count, excluded.successful_output_sum,
+                    excluded.successful_duration_sum, excluded.last_used_at, excluded.cost_custom_nanos,
+                    excluded.cost_usd_unconverted_nanos, excluded.cost_known_count, excluded.cost_unknown_count,
+                    excluded.payg_cost_custom_nanos, excluded.payg_cost_usd_unconverted_nanos,
+                    excluded.payg_cost_known_count, excluded.payg_cost_unknown_count,
+                    excluded.billing_custom_nanos, excluded.billing_usd_unconverted_nanos,
+                    excluded.billing_charged_count, excluded.billing_unknown_count, excluded.image_count_sum,
+                    excluded.input_characters_sum, excluded.audio_duration_ms_sum,
+                    excluded.audio_duration_known_count, excluded.tps_excluded_attempt_count
+                )
+            WHERE c.* IS DISTINCT FROM excluded.*
+            RETURNING c.source_kind, c.source_id, c.scope, c.identity, c.bucket_start, c.label
+        ), writes AS (
+            SELECT c.scope, c.identity, c.bucket_start, c.label, p.ordinal
+            FROM changed c JOIN pending p USING (source_kind, source_id)
+            UNION ALL
+            SELECT scope, identity, bucket_start, label, ordinal FROM pending WHERE source_kind = 'run'
+        )
+        -- 语句级聚合晚于行级更新，名称冲突时按最后一次有差额的写入裁决。
+        SELECT NULL::text AS source_kind, NULL::text AS source_id, scope, identity, bucket_start,
+            (array_agg(label ORDER BY ordinal DESC))[1] AS label
+        FROM writes GROUP BY scope, identity, bucket_start HAVING min(label) <> max(label)
+        UNION ALL
+        SELECT source_kind, source_id, scope, identity, bucket_start, NULL FROM stale
+    LOOP
+        IF correction.source_kind IS NULL THEN
+            UPDATE stats_usage_buckets SET label = correction.label
+            WHERE scope = correction.scope AND identity = correction.identity
+              AND bucket_start = correction.bucket_start AND label <> correction.label;
+        ELSE
+            DELETE FROM stats_usage_checkpoints
+            WHERE source_kind = correction.source_kind AND source_id = correction.source_id
+              AND scope = correction.scope AND identity = correction.identity
+              AND bucket_start = correction.bucket_start;
+        END IF;
+    END LOOP;
+END $$;
+
+
+--
+-- Name: stats_usage_queue_source(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.stats_usage_queue_source() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF NOT EXISTS (SELECT FROM stats_usage_batch) THEN
+        RETURN NEW;
+    END IF;
+    IF TG_TABLE_NAME = 'stats_usage_checkpoints' THEN
+        INSERT INTO stats_usage_batch_sources (source_kind, source_id, scope, identity, bucket_start, label)
+        VALUES ('run', NEW.source_id, NEW.scope, NEW.identity, NEW.bucket_start, NEW.label)
+        ON CONFLICT (source_kind, source_id, scope, identity, bucket_start) DO UPDATE SET
+            ordinal = excluded.ordinal, label = excluded.label;
+    ELSIF TG_TABLE_NAME = 'model_turn_observations' OR EXISTS (
+        SELECT FROM stats_usage_batch_sources WHERE source_kind = 'attempt' AND source_id = OLD.id
+    ) THEN
+        PERFORM stats_usage_flush_batch();
+    END IF;
+    RETURN NEW;
+END $$;
+
+
+--
+-- Name: stats_usage_refresh_run(text, boolean); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.stats_usage_refresh_run(run_key text, prune boolean) RETURNS void
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    WITH projected AS MATERIALIZED (
+        SELECT
+            source_kind, source_id, scope, identity, bucket_start, entity_id, label, request_count,
+            terminal_request_count, failed_request_count, recovered_request_count,
+            recovery_known_request_count, last_used_at
+        FROM stats_usage_run_source WHERE source_id = run_key
+    ), removed AS (
+        DELETE FROM stats_usage_checkpoints
+        WHERE prune AND source_kind = 'run' AND source_id = run_key
+          AND (scope, identity, bucket_start) NOT IN (
+              SELECT scope, identity, bucket_start FROM projected
+          )
+    )
+    INSERT INTO stats_usage_checkpoints AS c (
+        source_kind, source_id, scope, identity, bucket_start, entity_id, label, request_count,
+        terminal_request_count, failed_request_count, recovered_request_count,
+        recovery_known_request_count, last_used_at
+    )
+    SELECT * FROM projected
+    ON CONFLICT (source_kind, source_id, scope, identity, bucket_start) DO UPDATE SET
+        (
+            entity_id, label, request_count, terminal_request_count, failed_request_count,
+            recovered_request_count, recovery_known_request_count, last_used_at
+        ) = (
+            excluded.entity_id, excluded.label, excluded.request_count, excluded.terminal_request_count,
+            excluded.failed_request_count, excluded.recovered_request_count,
+            excluded.recovery_known_request_count, excluded.last_used_at
+        )
+    WHERE c.* IS DISTINCT FROM excluded.*;
+END $$;
+
+
+--
 -- Name: stats_usage_rejection_change(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -822,24 +1264,20 @@ CREATE FUNCTION public.stats_usage_run_change() RETURNS trigger
     AS $$
 BEGIN
     IF TG_OP = 'DELETE' THEN
-        DELETE FROM stats_usage_checkpoints
-        WHERE source_kind = 'run' AND source_id = OLD.id;
+        DELETE FROM stats_usage_checkpoints WHERE source_kind = 'run' AND source_id = OLD.id;
         RETURN OLD;
     END IF;
-    IF TG_OP = 'UPDATE' THEN
-        DELETE FROM stats_usage_checkpoints
-        WHERE source_kind = 'run' AND source_id = NEW.id
-          AND (scope, identity, bucket_start) NOT IN (
-            SELECT s.scope, s.identity, s.bucket_start FROM stats_usage_run_source AS s WHERE s.source_id = NEW.id
-          );
+    IF TG_OP = 'INSERT' AND NEW.finished_at IS NULL AND NOT EXISTS (
+        SELECT FROM target_attempt_observations WHERE run_id = NEW.id
+    ) AND NOT EXISTS (
+        SELECT FROM stats_usage_checkpoints WHERE source_kind = 'run' AND source_id = NEW.id
+    ) THEN
+        INSERT INTO stats_usage_checkpoints (
+            source_kind, source_id, scope, identity, bucket_start, label, request_count, last_used_at
+        ) VALUES ('run', NEW.id, 'global', '', (NEW.started_at / 900000) * 900000, '', 1, NEW.started_at);
+    ELSE
+        PERFORM stats_usage_refresh_run(NEW.id, TG_OP = 'UPDATE');
     END IF;
-INSERT INTO stats_usage_checkpoints (source_kind, source_id, scope, identity, bucket_start, entity_id, label, request_count, terminal_request_count, failed_request_count, recovered_request_count, recovery_known_request_count, upstream_request_count, upstream_error_count, input_tokens_sum, input_tokens_known, output_tokens_sum, output_tokens_known, cache_read_tokens_sum, cache_read_tokens_known, cache_write_tokens_sum, cache_write_tokens_known, reasoning_tokens_sum, reasoning_tokens_known, duration_ms_sum, duration_ms_count, first_token_ms_sum, first_token_ms_count, successful_attempt_count, successful_output_known_count, successful_duration_known_count, successful_output_sum, successful_duration_sum, last_used_at, cost_custom_nanos, cost_usd_unconverted_nanos, cost_known_count, cost_unknown_count, payg_cost_custom_nanos, payg_cost_usd_unconverted_nanos, payg_cost_known_count, payg_cost_unknown_count, billing_custom_nanos, billing_usd_unconverted_nanos, billing_charged_count, billing_unknown_count, image_count_sum, input_characters_sum, audio_duration_ms_sum, audio_duration_known_count, tps_excluded_attempt_count)
-SELECT source_kind, source_id, scope, identity, bucket_start, entity_id, label, request_count, terminal_request_count, failed_request_count, recovered_request_count, recovery_known_request_count, upstream_request_count, upstream_error_count, input_tokens_sum, input_tokens_known, output_tokens_sum, output_tokens_known, cache_read_tokens_sum, cache_read_tokens_known, cache_write_tokens_sum, cache_write_tokens_known, reasoning_tokens_sum, reasoning_tokens_known, duration_ms_sum, duration_ms_count, first_token_ms_sum, first_token_ms_count, successful_attempt_count, successful_output_known_count, successful_duration_known_count, successful_output_sum, successful_duration_sum, last_used_at, cost_custom_nanos, cost_usd_unconverted_nanos, cost_known_count, cost_unknown_count, payg_cost_custom_nanos, payg_cost_usd_unconverted_nanos, payg_cost_known_count, payg_cost_unknown_count, billing_custom_nanos, billing_usd_unconverted_nanos, billing_charged_count, billing_unknown_count, image_count_sum, input_characters_sum, audio_duration_ms_sum, audio_duration_known_count, tps_excluded_attempt_count
-FROM stats_usage_run_source
-WHERE source_id = NEW.id
-ON CONFLICT (source_kind, source_id, scope, identity, bucket_start) DO UPDATE SET
-    (entity_id, label, request_count, terminal_request_count, failed_request_count, recovered_request_count, recovery_known_request_count, upstream_request_count, upstream_error_count, input_tokens_sum, input_tokens_known, output_tokens_sum, output_tokens_known, cache_read_tokens_sum, cache_read_tokens_known, cache_write_tokens_sum, cache_write_tokens_known, reasoning_tokens_sum, reasoning_tokens_known, duration_ms_sum, duration_ms_count, first_token_ms_sum, first_token_ms_count, successful_attempt_count, successful_output_known_count, successful_duration_known_count, successful_output_sum, successful_duration_sum, last_used_at, cost_custom_nanos, cost_usd_unconverted_nanos, cost_known_count, cost_unknown_count, payg_cost_custom_nanos, payg_cost_usd_unconverted_nanos, payg_cost_known_count, payg_cost_unknown_count, billing_custom_nanos, billing_usd_unconverted_nanos, billing_charged_count, billing_unknown_count, image_count_sum, input_characters_sum, audio_duration_ms_sum, audio_duration_known_count, tps_excluded_attempt_count) = (EXCLUDED.entity_id, EXCLUDED.label, EXCLUDED.request_count, EXCLUDED.terminal_request_count, EXCLUDED.failed_request_count, EXCLUDED.recovered_request_count, EXCLUDED.recovery_known_request_count, EXCLUDED.upstream_request_count, EXCLUDED.upstream_error_count, EXCLUDED.input_tokens_sum, EXCLUDED.input_tokens_known, EXCLUDED.output_tokens_sum, EXCLUDED.output_tokens_known, EXCLUDED.cache_read_tokens_sum, EXCLUDED.cache_read_tokens_known, EXCLUDED.cache_write_tokens_sum, EXCLUDED.cache_write_tokens_known, EXCLUDED.reasoning_tokens_sum, EXCLUDED.reasoning_tokens_known, EXCLUDED.duration_ms_sum, EXCLUDED.duration_ms_count, EXCLUDED.first_token_ms_sum, EXCLUDED.first_token_ms_count, EXCLUDED.successful_attempt_count, EXCLUDED.successful_output_known_count, EXCLUDED.successful_duration_known_count, EXCLUDED.successful_output_sum, EXCLUDED.successful_duration_sum, EXCLUDED.last_used_at, EXCLUDED.cost_custom_nanos, EXCLUDED.cost_usd_unconverted_nanos, EXCLUDED.cost_known_count, EXCLUDED.cost_unknown_count, EXCLUDED.payg_cost_custom_nanos, EXCLUDED.payg_cost_usd_unconverted_nanos, EXCLUDED.payg_cost_known_count, EXCLUDED.payg_cost_unknown_count, EXCLUDED.billing_custom_nanos, EXCLUDED.billing_usd_unconverted_nanos, EXCLUDED.billing_charged_count, EXCLUDED.billing_unknown_count, EXCLUDED.image_count_sum, EXCLUDED.input_characters_sum, EXCLUDED.audio_duration_ms_sum, EXCLUDED.audio_duration_known_count, EXCLUDED.tps_excluded_attempt_count)
-WHERE (stats_usage_checkpoints.entity_id, stats_usage_checkpoints.label, stats_usage_checkpoints.request_count, stats_usage_checkpoints.terminal_request_count, stats_usage_checkpoints.failed_request_count, stats_usage_checkpoints.recovered_request_count, stats_usage_checkpoints.recovery_known_request_count, stats_usage_checkpoints.upstream_request_count, stats_usage_checkpoints.upstream_error_count, stats_usage_checkpoints.input_tokens_sum, stats_usage_checkpoints.input_tokens_known, stats_usage_checkpoints.output_tokens_sum, stats_usage_checkpoints.output_tokens_known, stats_usage_checkpoints.cache_read_tokens_sum, stats_usage_checkpoints.cache_read_tokens_known, stats_usage_checkpoints.cache_write_tokens_sum, stats_usage_checkpoints.cache_write_tokens_known, stats_usage_checkpoints.reasoning_tokens_sum, stats_usage_checkpoints.reasoning_tokens_known, stats_usage_checkpoints.duration_ms_sum, stats_usage_checkpoints.duration_ms_count, stats_usage_checkpoints.first_token_ms_sum, stats_usage_checkpoints.first_token_ms_count, stats_usage_checkpoints.successful_attempt_count, stats_usage_checkpoints.successful_output_known_count, stats_usage_checkpoints.successful_duration_known_count, stats_usage_checkpoints.successful_output_sum, stats_usage_checkpoints.successful_duration_sum, stats_usage_checkpoints.last_used_at, stats_usage_checkpoints.cost_custom_nanos, stats_usage_checkpoints.cost_usd_unconverted_nanos, stats_usage_checkpoints.cost_known_count, stats_usage_checkpoints.cost_unknown_count, stats_usage_checkpoints.payg_cost_custom_nanos, stats_usage_checkpoints.payg_cost_usd_unconverted_nanos, stats_usage_checkpoints.payg_cost_known_count, stats_usage_checkpoints.payg_cost_unknown_count, stats_usage_checkpoints.billing_custom_nanos, stats_usage_checkpoints.billing_usd_unconverted_nanos, stats_usage_checkpoints.billing_charged_count, stats_usage_checkpoints.billing_unknown_count, stats_usage_checkpoints.image_count_sum, stats_usage_checkpoints.input_characters_sum, stats_usage_checkpoints.audio_duration_ms_sum, stats_usage_checkpoints.audio_duration_known_count, stats_usage_checkpoints.tps_excluded_attempt_count) IS DISTINCT FROM (EXCLUDED.entity_id, EXCLUDED.label, EXCLUDED.request_count, EXCLUDED.terminal_request_count, EXCLUDED.failed_request_count, EXCLUDED.recovered_request_count, EXCLUDED.recovery_known_request_count, EXCLUDED.upstream_request_count, EXCLUDED.upstream_error_count, EXCLUDED.input_tokens_sum, EXCLUDED.input_tokens_known, EXCLUDED.output_tokens_sum, EXCLUDED.output_tokens_known, EXCLUDED.cache_read_tokens_sum, EXCLUDED.cache_read_tokens_known, EXCLUDED.cache_write_tokens_sum, EXCLUDED.cache_write_tokens_known, EXCLUDED.reasoning_tokens_sum, EXCLUDED.reasoning_tokens_known, EXCLUDED.duration_ms_sum, EXCLUDED.duration_ms_count, EXCLUDED.first_token_ms_sum, EXCLUDED.first_token_ms_count, EXCLUDED.successful_attempt_count, EXCLUDED.successful_output_known_count, EXCLUDED.successful_duration_known_count, EXCLUDED.successful_output_sum, EXCLUDED.successful_duration_sum, EXCLUDED.last_used_at, EXCLUDED.cost_custom_nanos, EXCLUDED.cost_usd_unconverted_nanos, EXCLUDED.cost_known_count, EXCLUDED.cost_unknown_count, EXCLUDED.payg_cost_custom_nanos, EXCLUDED.payg_cost_usd_unconverted_nanos, EXCLUDED.payg_cost_known_count, EXCLUDED.payg_cost_unknown_count, EXCLUDED.billing_custom_nanos, EXCLUDED.billing_usd_unconverted_nanos, EXCLUDED.billing_charged_count, EXCLUDED.billing_unknown_count, EXCLUDED.image_count_sum, EXCLUDED.input_characters_sum, EXCLUDED.audio_duration_ms_sum, EXCLUDED.audio_duration_known_count, EXCLUDED.tps_excluded_attempt_count);
     RETURN NEW;
 END $$;
 
@@ -853,32 +1291,116 @@ CREATE FUNCTION public.stats_usage_turn_change() RETURNS trigger
     AS $$
 BEGIN
     IF TG_OP = 'DELETE' THEN
-        DELETE FROM stats_usage_checkpoints
-        WHERE source_kind = 'turn' AND source_id = OLD.id;
+        DELETE FROM stats_usage_checkpoints WHERE source_kind = 'turn' AND source_id = OLD.id;
         RETURN OLD;
     END IF;
-    IF TG_OP = 'UPDATE' THEN
-        DELETE FROM stats_usage_checkpoints
-        WHERE source_kind = 'turn' AND source_id = NEW.id
-          AND (scope, identity, bucket_start) NOT IN (
-            SELECT s.scope, s.identity, s.bucket_start FROM stats_usage_turn_source AS s WHERE s.source_id = NEW.id
-          );
+    IF EXISTS (SELECT FROM stats_usage_batch) AND (
+        TG_OP = 'INSERT' OR (OLD.route_id, OLD.route_purpose, OLD.model_display_name, OLD.api_key_id,
+            OLD.api_key_name, OLD.project_id, OLD.project_name, OLD.started_at) IS NOT DISTINCT FROM
+            (NEW.route_id, NEW.route_purpose, NEW.model_display_name, NEW.api_key_id,
+            NEW.api_key_name, NEW.project_id, NEW.project_name, NEW.started_at)
+    ) THEN
+        INSERT INTO stats_usage_batch_sources (source_kind, source_id)
+        VALUES ('turn', NEW.id)
+        ON CONFLICT (source_kind, source_id, scope, identity, bucket_start) DO UPDATE SET
+            ordinal = excluded.ordinal;
+        RETURN NEW;
     END IF;
-INSERT INTO stats_usage_checkpoints (source_kind, source_id, scope, identity, bucket_start, entity_id, label, request_count, terminal_request_count, failed_request_count, recovered_request_count, recovery_known_request_count, upstream_request_count, upstream_error_count, input_tokens_sum, input_tokens_known, output_tokens_sum, output_tokens_known, cache_read_tokens_sum, cache_read_tokens_known, cache_write_tokens_sum, cache_write_tokens_known, reasoning_tokens_sum, reasoning_tokens_known, duration_ms_sum, duration_ms_count, first_token_ms_sum, first_token_ms_count, successful_attempt_count, successful_output_known_count, successful_duration_known_count, successful_output_sum, successful_duration_sum, last_used_at, cost_custom_nanos, cost_usd_unconverted_nanos, cost_known_count, cost_unknown_count, payg_cost_custom_nanos, payg_cost_usd_unconverted_nanos, payg_cost_known_count, payg_cost_unknown_count, billing_custom_nanos, billing_usd_unconverted_nanos, billing_charged_count, billing_unknown_count, image_count_sum, input_characters_sum, audio_duration_ms_sum, audio_duration_known_count, tps_excluded_attempt_count)
-SELECT source_kind, source_id, scope, identity, bucket_start, entity_id, label, request_count, terminal_request_count, failed_request_count, recovered_request_count, recovery_known_request_count, upstream_request_count, upstream_error_count, input_tokens_sum, input_tokens_known, output_tokens_sum, output_tokens_known, cache_read_tokens_sum, cache_read_tokens_known, cache_write_tokens_sum, cache_write_tokens_known, reasoning_tokens_sum, reasoning_tokens_known, duration_ms_sum, duration_ms_count, first_token_ms_sum, first_token_ms_count, successful_attempt_count, successful_output_known_count, successful_duration_known_count, successful_output_sum, successful_duration_sum, last_used_at, cost_custom_nanos, cost_usd_unconverted_nanos, cost_known_count, cost_unknown_count, payg_cost_custom_nanos, payg_cost_usd_unconverted_nanos, payg_cost_known_count, payg_cost_unknown_count, billing_custom_nanos, billing_usd_unconverted_nanos, billing_charged_count, billing_unknown_count, image_count_sum, input_characters_sum, audio_duration_ms_sum, audio_duration_known_count, tps_excluded_attempt_count
-FROM stats_usage_turn_source
-WHERE source_id = NEW.id
-ON CONFLICT (source_kind, source_id, scope, identity, bucket_start) DO UPDATE SET
-    (entity_id, label, request_count, terminal_request_count, failed_request_count, recovered_request_count, recovery_known_request_count, upstream_request_count, upstream_error_count, input_tokens_sum, input_tokens_known, output_tokens_sum, output_tokens_known, cache_read_tokens_sum, cache_read_tokens_known, cache_write_tokens_sum, cache_write_tokens_known, reasoning_tokens_sum, reasoning_tokens_known, duration_ms_sum, duration_ms_count, first_token_ms_sum, first_token_ms_count, successful_attempt_count, successful_output_known_count, successful_duration_known_count, successful_output_sum, successful_duration_sum, last_used_at, cost_custom_nanos, cost_usd_unconverted_nanos, cost_known_count, cost_unknown_count, payg_cost_custom_nanos, payg_cost_usd_unconverted_nanos, payg_cost_known_count, payg_cost_unknown_count, billing_custom_nanos, billing_usd_unconverted_nanos, billing_charged_count, billing_unknown_count, image_count_sum, input_characters_sum, audio_duration_ms_sum, audio_duration_known_count, tps_excluded_attempt_count) = (EXCLUDED.entity_id, EXCLUDED.label, EXCLUDED.request_count, EXCLUDED.terminal_request_count, EXCLUDED.failed_request_count, EXCLUDED.recovered_request_count, EXCLUDED.recovery_known_request_count, EXCLUDED.upstream_request_count, EXCLUDED.upstream_error_count, EXCLUDED.input_tokens_sum, EXCLUDED.input_tokens_known, EXCLUDED.output_tokens_sum, EXCLUDED.output_tokens_known, EXCLUDED.cache_read_tokens_sum, EXCLUDED.cache_read_tokens_known, EXCLUDED.cache_write_tokens_sum, EXCLUDED.cache_write_tokens_known, EXCLUDED.reasoning_tokens_sum, EXCLUDED.reasoning_tokens_known, EXCLUDED.duration_ms_sum, EXCLUDED.duration_ms_count, EXCLUDED.first_token_ms_sum, EXCLUDED.first_token_ms_count, EXCLUDED.successful_attempt_count, EXCLUDED.successful_output_known_count, EXCLUDED.successful_duration_known_count, EXCLUDED.successful_output_sum, EXCLUDED.successful_duration_sum, EXCLUDED.last_used_at, EXCLUDED.cost_custom_nanos, EXCLUDED.cost_usd_unconverted_nanos, EXCLUDED.cost_known_count, EXCLUDED.cost_unknown_count, EXCLUDED.payg_cost_custom_nanos, EXCLUDED.payg_cost_usd_unconverted_nanos, EXCLUDED.payg_cost_known_count, EXCLUDED.payg_cost_unknown_count, EXCLUDED.billing_custom_nanos, EXCLUDED.billing_usd_unconverted_nanos, EXCLUDED.billing_charged_count, EXCLUDED.billing_unknown_count, EXCLUDED.image_count_sum, EXCLUDED.input_characters_sum, EXCLUDED.audio_duration_ms_sum, EXCLUDED.audio_duration_known_count, EXCLUDED.tps_excluded_attempt_count)
-WHERE (stats_usage_checkpoints.entity_id, stats_usage_checkpoints.label, stats_usage_checkpoints.request_count, stats_usage_checkpoints.terminal_request_count, stats_usage_checkpoints.failed_request_count, stats_usage_checkpoints.recovered_request_count, stats_usage_checkpoints.recovery_known_request_count, stats_usage_checkpoints.upstream_request_count, stats_usage_checkpoints.upstream_error_count, stats_usage_checkpoints.input_tokens_sum, stats_usage_checkpoints.input_tokens_known, stats_usage_checkpoints.output_tokens_sum, stats_usage_checkpoints.output_tokens_known, stats_usage_checkpoints.cache_read_tokens_sum, stats_usage_checkpoints.cache_read_tokens_known, stats_usage_checkpoints.cache_write_tokens_sum, stats_usage_checkpoints.cache_write_tokens_known, stats_usage_checkpoints.reasoning_tokens_sum, stats_usage_checkpoints.reasoning_tokens_known, stats_usage_checkpoints.duration_ms_sum, stats_usage_checkpoints.duration_ms_count, stats_usage_checkpoints.first_token_ms_sum, stats_usage_checkpoints.first_token_ms_count, stats_usage_checkpoints.successful_attempt_count, stats_usage_checkpoints.successful_output_known_count, stats_usage_checkpoints.successful_duration_known_count, stats_usage_checkpoints.successful_output_sum, stats_usage_checkpoints.successful_duration_sum, stats_usage_checkpoints.last_used_at, stats_usage_checkpoints.cost_custom_nanos, stats_usage_checkpoints.cost_usd_unconverted_nanos, stats_usage_checkpoints.cost_known_count, stats_usage_checkpoints.cost_unknown_count, stats_usage_checkpoints.payg_cost_custom_nanos, stats_usage_checkpoints.payg_cost_usd_unconverted_nanos, stats_usage_checkpoints.payg_cost_known_count, stats_usage_checkpoints.payg_cost_unknown_count, stats_usage_checkpoints.billing_custom_nanos, stats_usage_checkpoints.billing_usd_unconverted_nanos, stats_usage_checkpoints.billing_charged_count, stats_usage_checkpoints.billing_unknown_count, stats_usage_checkpoints.image_count_sum, stats_usage_checkpoints.input_characters_sum, stats_usage_checkpoints.audio_duration_ms_sum, stats_usage_checkpoints.audio_duration_known_count, stats_usage_checkpoints.tps_excluded_attempt_count) IS DISTINCT FROM (EXCLUDED.entity_id, EXCLUDED.label, EXCLUDED.request_count, EXCLUDED.terminal_request_count, EXCLUDED.failed_request_count, EXCLUDED.recovered_request_count, EXCLUDED.recovery_known_request_count, EXCLUDED.upstream_request_count, EXCLUDED.upstream_error_count, EXCLUDED.input_tokens_sum, EXCLUDED.input_tokens_known, EXCLUDED.output_tokens_sum, EXCLUDED.output_tokens_known, EXCLUDED.cache_read_tokens_sum, EXCLUDED.cache_read_tokens_known, EXCLUDED.cache_write_tokens_sum, EXCLUDED.cache_write_tokens_known, EXCLUDED.reasoning_tokens_sum, EXCLUDED.reasoning_tokens_known, EXCLUDED.duration_ms_sum, EXCLUDED.duration_ms_count, EXCLUDED.first_token_ms_sum, EXCLUDED.first_token_ms_count, EXCLUDED.successful_attempt_count, EXCLUDED.successful_output_known_count, EXCLUDED.successful_duration_known_count, EXCLUDED.successful_output_sum, EXCLUDED.successful_duration_sum, EXCLUDED.last_used_at, EXCLUDED.cost_custom_nanos, EXCLUDED.cost_usd_unconverted_nanos, EXCLUDED.cost_known_count, EXCLUDED.cost_unknown_count, EXCLUDED.payg_cost_custom_nanos, EXCLUDED.payg_cost_usd_unconverted_nanos, EXCLUDED.payg_cost_known_count, EXCLUDED.payg_cost_unknown_count, EXCLUDED.billing_custom_nanos, EXCLUDED.billing_usd_unconverted_nanos, EXCLUDED.billing_charged_count, EXCLUDED.billing_unknown_count, EXCLUDED.image_count_sum, EXCLUDED.input_characters_sum, EXCLUDED.audio_duration_ms_sum, EXCLUDED.audio_duration_known_count, EXCLUDED.tps_excluded_attempt_count);
-    IF TG_OP = 'UPDATE' AND (OLD.route_id IS DISTINCT FROM NEW.route_id OR OLD.route_purpose IS DISTINCT FROM NEW.route_purpose) THEN
-INSERT INTO stats_usage_checkpoints (source_kind, source_id, scope, identity, bucket_start, entity_id, label, request_count, terminal_request_count, failed_request_count, recovered_request_count, recovery_known_request_count, upstream_request_count, upstream_error_count, input_tokens_sum, input_tokens_known, output_tokens_sum, output_tokens_known, cache_read_tokens_sum, cache_read_tokens_known, cache_write_tokens_sum, cache_write_tokens_known, reasoning_tokens_sum, reasoning_tokens_known, duration_ms_sum, duration_ms_count, first_token_ms_sum, first_token_ms_count, successful_attempt_count, successful_output_known_count, successful_duration_known_count, successful_output_sum, successful_duration_sum, last_used_at, cost_custom_nanos, cost_usd_unconverted_nanos, cost_known_count, cost_unknown_count, payg_cost_custom_nanos, payg_cost_usd_unconverted_nanos, payg_cost_known_count, payg_cost_unknown_count, billing_custom_nanos, billing_usd_unconverted_nanos, billing_charged_count, billing_unknown_count, image_count_sum, input_characters_sum, audio_duration_ms_sum, audio_duration_known_count, tps_excluded_attempt_count)
-SELECT source_kind, source_id, scope, identity, bucket_start, entity_id, label, request_count, terminal_request_count, failed_request_count, recovered_request_count, recovery_known_request_count, upstream_request_count, upstream_error_count, input_tokens_sum, input_tokens_known, output_tokens_sum, output_tokens_known, cache_read_tokens_sum, cache_read_tokens_known, cache_write_tokens_sum, cache_write_tokens_known, reasoning_tokens_sum, reasoning_tokens_known, duration_ms_sum, duration_ms_count, first_token_ms_sum, first_token_ms_count, successful_attempt_count, successful_output_known_count, successful_duration_known_count, successful_output_sum, successful_duration_sum, last_used_at, cost_custom_nanos, cost_usd_unconverted_nanos, cost_known_count, cost_unknown_count, payg_cost_custom_nanos, payg_cost_usd_unconverted_nanos, payg_cost_known_count, payg_cost_unknown_count, billing_custom_nanos, billing_usd_unconverted_nanos, billing_charged_count, billing_unknown_count, image_count_sum, input_characters_sum, audio_duration_ms_sum, audio_duration_known_count, tps_excluded_attempt_count
-FROM stats_usage_attempt_source
-WHERE source_id IN (SELECT a2.id FROM target_attempt_observations a2 WHERE a2.model_turn_id = NEW.id)
-ON CONFLICT (source_kind, source_id, scope, identity, bucket_start) DO UPDATE SET
-    (entity_id, label, request_count, terminal_request_count, failed_request_count, recovered_request_count, recovery_known_request_count, upstream_request_count, upstream_error_count, input_tokens_sum, input_tokens_known, output_tokens_sum, output_tokens_known, cache_read_tokens_sum, cache_read_tokens_known, cache_write_tokens_sum, cache_write_tokens_known, reasoning_tokens_sum, reasoning_tokens_known, duration_ms_sum, duration_ms_count, first_token_ms_sum, first_token_ms_count, successful_attempt_count, successful_output_known_count, successful_duration_known_count, successful_output_sum, successful_duration_sum, last_used_at, cost_custom_nanos, cost_usd_unconverted_nanos, cost_known_count, cost_unknown_count, payg_cost_custom_nanos, payg_cost_usd_unconverted_nanos, payg_cost_known_count, payg_cost_unknown_count, billing_custom_nanos, billing_usd_unconverted_nanos, billing_charged_count, billing_unknown_count, image_count_sum, input_characters_sum, audio_duration_ms_sum, audio_duration_known_count, tps_excluded_attempt_count) = (EXCLUDED.entity_id, EXCLUDED.label, EXCLUDED.request_count, EXCLUDED.terminal_request_count, EXCLUDED.failed_request_count, EXCLUDED.recovered_request_count, EXCLUDED.recovery_known_request_count, EXCLUDED.upstream_request_count, EXCLUDED.upstream_error_count, EXCLUDED.input_tokens_sum, EXCLUDED.input_tokens_known, EXCLUDED.output_tokens_sum, EXCLUDED.output_tokens_known, EXCLUDED.cache_read_tokens_sum, EXCLUDED.cache_read_tokens_known, EXCLUDED.cache_write_tokens_sum, EXCLUDED.cache_write_tokens_known, EXCLUDED.reasoning_tokens_sum, EXCLUDED.reasoning_tokens_known, EXCLUDED.duration_ms_sum, EXCLUDED.duration_ms_count, EXCLUDED.first_token_ms_sum, EXCLUDED.first_token_ms_count, EXCLUDED.successful_attempt_count, EXCLUDED.successful_output_known_count, EXCLUDED.successful_duration_known_count, EXCLUDED.successful_output_sum, EXCLUDED.successful_duration_sum, EXCLUDED.last_used_at, EXCLUDED.cost_custom_nanos, EXCLUDED.cost_usd_unconverted_nanos, EXCLUDED.cost_known_count, EXCLUDED.cost_unknown_count, EXCLUDED.payg_cost_custom_nanos, EXCLUDED.payg_cost_usd_unconverted_nanos, EXCLUDED.payg_cost_known_count, EXCLUDED.payg_cost_unknown_count, EXCLUDED.billing_custom_nanos, EXCLUDED.billing_usd_unconverted_nanos, EXCLUDED.billing_charged_count, EXCLUDED.billing_unknown_count, EXCLUDED.image_count_sum, EXCLUDED.input_characters_sum, EXCLUDED.audio_duration_ms_sum, EXCLUDED.audio_duration_known_count, EXCLUDED.tps_excluded_attempt_count)
-WHERE (stats_usage_checkpoints.entity_id, stats_usage_checkpoints.label, stats_usage_checkpoints.request_count, stats_usage_checkpoints.terminal_request_count, stats_usage_checkpoints.failed_request_count, stats_usage_checkpoints.recovered_request_count, stats_usage_checkpoints.recovery_known_request_count, stats_usage_checkpoints.upstream_request_count, stats_usage_checkpoints.upstream_error_count, stats_usage_checkpoints.input_tokens_sum, stats_usage_checkpoints.input_tokens_known, stats_usage_checkpoints.output_tokens_sum, stats_usage_checkpoints.output_tokens_known, stats_usage_checkpoints.cache_read_tokens_sum, stats_usage_checkpoints.cache_read_tokens_known, stats_usage_checkpoints.cache_write_tokens_sum, stats_usage_checkpoints.cache_write_tokens_known, stats_usage_checkpoints.reasoning_tokens_sum, stats_usage_checkpoints.reasoning_tokens_known, stats_usage_checkpoints.duration_ms_sum, stats_usage_checkpoints.duration_ms_count, stats_usage_checkpoints.first_token_ms_sum, stats_usage_checkpoints.first_token_ms_count, stats_usage_checkpoints.successful_attempt_count, stats_usage_checkpoints.successful_output_known_count, stats_usage_checkpoints.successful_duration_known_count, stats_usage_checkpoints.successful_output_sum, stats_usage_checkpoints.successful_duration_sum, stats_usage_checkpoints.last_used_at, stats_usage_checkpoints.cost_custom_nanos, stats_usage_checkpoints.cost_usd_unconverted_nanos, stats_usage_checkpoints.cost_known_count, stats_usage_checkpoints.cost_unknown_count, stats_usage_checkpoints.payg_cost_custom_nanos, stats_usage_checkpoints.payg_cost_usd_unconverted_nanos, stats_usage_checkpoints.payg_cost_known_count, stats_usage_checkpoints.payg_cost_unknown_count, stats_usage_checkpoints.billing_custom_nanos, stats_usage_checkpoints.billing_usd_unconverted_nanos, stats_usage_checkpoints.billing_charged_count, stats_usage_checkpoints.billing_unknown_count, stats_usage_checkpoints.image_count_sum, stats_usage_checkpoints.input_characters_sum, stats_usage_checkpoints.audio_duration_ms_sum, stats_usage_checkpoints.audio_duration_known_count, stats_usage_checkpoints.tps_excluded_attempt_count) IS DISTINCT FROM (EXCLUDED.entity_id, EXCLUDED.label, EXCLUDED.request_count, EXCLUDED.terminal_request_count, EXCLUDED.failed_request_count, EXCLUDED.recovered_request_count, EXCLUDED.recovery_known_request_count, EXCLUDED.upstream_request_count, EXCLUDED.upstream_error_count, EXCLUDED.input_tokens_sum, EXCLUDED.input_tokens_known, EXCLUDED.output_tokens_sum, EXCLUDED.output_tokens_known, EXCLUDED.cache_read_tokens_sum, EXCLUDED.cache_read_tokens_known, EXCLUDED.cache_write_tokens_sum, EXCLUDED.cache_write_tokens_known, EXCLUDED.reasoning_tokens_sum, EXCLUDED.reasoning_tokens_known, EXCLUDED.duration_ms_sum, EXCLUDED.duration_ms_count, EXCLUDED.first_token_ms_sum, EXCLUDED.first_token_ms_count, EXCLUDED.successful_attempt_count, EXCLUDED.successful_output_known_count, EXCLUDED.successful_duration_known_count, EXCLUDED.successful_output_sum, EXCLUDED.successful_duration_sum, EXCLUDED.last_used_at, EXCLUDED.cost_custom_nanos, EXCLUDED.cost_usd_unconverted_nanos, EXCLUDED.cost_known_count, EXCLUDED.cost_unknown_count, EXCLUDED.payg_cost_custom_nanos, EXCLUDED.payg_cost_usd_unconverted_nanos, EXCLUDED.payg_cost_known_count, EXCLUDED.payg_cost_unknown_count, EXCLUDED.billing_custom_nanos, EXCLUDED.billing_usd_unconverted_nanos, EXCLUDED.billing_charged_count, EXCLUDED.billing_unknown_count, EXCLUDED.image_count_sum, EXCLUDED.input_characters_sum, EXCLUDED.audio_duration_ms_sum, EXCLUDED.audio_duration_known_count, EXCLUDED.tps_excluded_attempt_count);
+    WITH projected AS MATERIALIZED (
+        SELECT
+            source_kind, source_id, scope, identity, bucket_start, entity_id, label, request_count,
+            duration_ms_sum, duration_ms_count, last_used_at
+        FROM stats_usage_turn_source WHERE source_id = NEW.id
+    ), removed AS (
+        DELETE FROM stats_usage_checkpoints
+        WHERE TG_OP = 'UPDATE' AND source_kind = 'turn' AND source_id = NEW.id
+          AND (scope, identity, bucket_start) NOT IN (
+              SELECT scope, identity, bucket_start FROM projected
+          )
+    )
+    INSERT INTO stats_usage_checkpoints AS c (
+        source_kind, source_id, scope, identity, bucket_start, entity_id, label, request_count,
+        duration_ms_sum, duration_ms_count, last_used_at
+    )
+    SELECT * FROM projected
+    ON CONFLICT (source_kind, source_id, scope, identity, bucket_start) DO UPDATE SET
+        (
+            entity_id, label, request_count, duration_ms_sum, duration_ms_count, last_used_at
+        ) = (
+            excluded.entity_id, excluded.label, excluded.request_count, excluded.duration_ms_sum,
+            excluded.duration_ms_count, excluded.last_used_at
+        )
+    WHERE c.* IS DISTINCT FROM excluded.*;
+    IF TG_OP = 'UPDATE' AND (OLD.route_id IS DISTINCT FROM NEW.route_id
+                             OR OLD.route_purpose IS DISTINCT FROM NEW.route_purpose) THEN
+        INSERT INTO stats_usage_checkpoints AS c (
+            source_kind, source_id, scope, identity, bucket_start, entity_id, label, request_count,
+            terminal_request_count, failed_request_count, recovered_request_count,
+            recovery_known_request_count, upstream_request_count, upstream_error_count, input_tokens_sum,
+            input_tokens_known, output_tokens_sum, output_tokens_known, cache_read_tokens_sum,
+            cache_read_tokens_known, cache_write_tokens_sum, cache_write_tokens_known, reasoning_tokens_sum,
+            reasoning_tokens_known, duration_ms_sum, duration_ms_count, first_token_ms_sum,
+            first_token_ms_count, successful_attempt_count, successful_output_known_count,
+            successful_duration_known_count, successful_output_sum, successful_duration_sum, last_used_at,
+            cost_custom_nanos, cost_usd_unconverted_nanos, cost_known_count, cost_unknown_count,
+            payg_cost_custom_nanos, payg_cost_usd_unconverted_nanos, payg_cost_known_count,
+            payg_cost_unknown_count, billing_custom_nanos, billing_usd_unconverted_nanos,
+            billing_charged_count, billing_unknown_count, image_count_sum, input_characters_sum,
+            audio_duration_ms_sum, audio_duration_known_count, tps_excluded_attempt_count
+        )
+        SELECT
+            source_kind, source_id, scope, identity, bucket_start, entity_id, label, request_count,
+            terminal_request_count, failed_request_count, recovered_request_count,
+            recovery_known_request_count, upstream_request_count, upstream_error_count, input_tokens_sum,
+            input_tokens_known, output_tokens_sum, output_tokens_known, cache_read_tokens_sum,
+            cache_read_tokens_known, cache_write_tokens_sum, cache_write_tokens_known, reasoning_tokens_sum,
+            reasoning_tokens_known, duration_ms_sum, duration_ms_count, first_token_ms_sum,
+            first_token_ms_count, successful_attempt_count, successful_output_known_count,
+            successful_duration_known_count, successful_output_sum, successful_duration_sum, last_used_at,
+            cost_custom_nanos, cost_usd_unconverted_nanos, cost_known_count, cost_unknown_count,
+            payg_cost_custom_nanos, payg_cost_usd_unconverted_nanos, payg_cost_known_count,
+            payg_cost_unknown_count, billing_custom_nanos, billing_usd_unconverted_nanos,
+            billing_charged_count, billing_unknown_count, image_count_sum, input_characters_sum,
+            audio_duration_ms_sum, audio_duration_known_count, tps_excluded_attempt_count
+        FROM stats_usage_attempt_source
+        WHERE source_id IN (SELECT id FROM target_attempt_observations WHERE model_turn_id = NEW.id)
+        ON CONFLICT (source_kind, source_id, scope, identity, bucket_start) DO UPDATE SET
+            (
+                entity_id, label, request_count, terminal_request_count, failed_request_count,
+                recovered_request_count, recovery_known_request_count, upstream_request_count,
+                upstream_error_count, input_tokens_sum, input_tokens_known, output_tokens_sum,
+                output_tokens_known, cache_read_tokens_sum, cache_read_tokens_known, cache_write_tokens_sum,
+                cache_write_tokens_known, reasoning_tokens_sum, reasoning_tokens_known, duration_ms_sum,
+                duration_ms_count, first_token_ms_sum, first_token_ms_count, successful_attempt_count,
+                successful_output_known_count, successful_duration_known_count, successful_output_sum,
+                successful_duration_sum, last_used_at, cost_custom_nanos, cost_usd_unconverted_nanos,
+                cost_known_count, cost_unknown_count, payg_cost_custom_nanos,
+                payg_cost_usd_unconverted_nanos, payg_cost_known_count, payg_cost_unknown_count,
+                billing_custom_nanos, billing_usd_unconverted_nanos, billing_charged_count,
+                billing_unknown_count, image_count_sum, input_characters_sum, audio_duration_ms_sum,
+                audio_duration_known_count, tps_excluded_attempt_count
+            ) = (
+                excluded.entity_id, excluded.label, excluded.request_count, excluded.terminal_request_count,
+                excluded.failed_request_count, excluded.recovered_request_count,
+                excluded.recovery_known_request_count, excluded.upstream_request_count,
+                excluded.upstream_error_count, excluded.input_tokens_sum, excluded.input_tokens_known,
+                excluded.output_tokens_sum, excluded.output_tokens_known, excluded.cache_read_tokens_sum,
+                excluded.cache_read_tokens_known, excluded.cache_write_tokens_sum,
+                excluded.cache_write_tokens_known, excluded.reasoning_tokens_sum,
+                excluded.reasoning_tokens_known, excluded.duration_ms_sum, excluded.duration_ms_count,
+                excluded.first_token_ms_sum, excluded.first_token_ms_count,
+                excluded.successful_attempt_count, excluded.successful_output_known_count,
+                excluded.successful_duration_known_count, excluded.successful_output_sum,
+                excluded.successful_duration_sum, excluded.last_used_at, excluded.cost_custom_nanos,
+                excluded.cost_usd_unconverted_nanos, excluded.cost_known_count, excluded.cost_unknown_count,
+                excluded.payg_cost_custom_nanos, excluded.payg_cost_usd_unconverted_nanos,
+                excluded.payg_cost_known_count, excluded.payg_cost_unknown_count,
+                excluded.billing_custom_nanos, excluded.billing_usd_unconverted_nanos,
+                excluded.billing_charged_count, excluded.billing_unknown_count, excluded.image_count_sum,
+                excluded.input_characters_sum, excluded.audio_duration_ms_sum,
+                excluded.audio_duration_known_count, excluded.tps_excluded_attempt_count
+            )
+        WHERE c.* IS DISTINCT FROM excluded.*;
     END IF;
     RETURN NEW;
 END $$;
@@ -1397,11 +1919,7 @@ CREATE TABLE public.inference_run_observations (
     request_model text,
     delivery_completed_at bigint,
     rejected_before_target boolean DEFAULT false NOT NULL,
-    inferred_retry boolean DEFAULT false NOT NULL,
     grouping_reason text,
-    diagnostic_source_run_id text,
-    has_new_user boolean DEFAULT false NOT NULL,
-    superseded_by text,
     CONSTRAINT inference_run_background_active_contract CHECK ((background_active >= 0))
 );
 
@@ -1613,25 +2131,6 @@ CREATE TABLE public.native_compactions (
 
 
 --
--- Name: observation_blocks; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.observation_blocks (
-    sequence bigint NOT NULL,
-    interaction_id text NOT NULL,
-    run_id text NOT NULL,
-    model_turn_id text,
-    attempt_id text,
-    item_ordinal bigint NOT NULL,
-    channel text NOT NULL,
-    complete boolean NOT NULL,
-    envelope bytea,
-    CONSTRAINT observation_blocks_channel_check CHECK ((channel = ANY (ARRAY['thinking'::text, 'visible'::text]))),
-    CONSTRAINT observation_blocks_item_ordinal_check CHECK ((item_ordinal >= 0))
-);
-
-
---
 -- Name: observation_delivered_markers; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -1652,7 +2151,10 @@ CREATE TABLE public.observation_event_contents (
     sequence bigint NOT NULL,
     ordinal bigint NOT NULL,
     content_id bigint NOT NULL,
-    CONSTRAINT observation_event_contents_ordinal_check CHECK ((ordinal >= 0))
+    tool_id text,
+    is_error boolean,
+    CONSTRAINT observation_event_contents_ordinal_check CHECK ((ordinal >= 0)),
+    CONSTRAINT observation_reference_pair CHECK (((tool_id IS NULL) = (is_error IS NULL)))
 );
 
 
@@ -1681,7 +2183,13 @@ CREATE TABLE public.observation_events (
     kind text NOT NULL,
     tool_id text,
     operation_id text,
-    attrs bytea
+    attrs bytea,
+    model_turn_id text,
+    attempt_id text,
+    item_ordinal bigint,
+    complete boolean,
+    envelope bytea,
+    CONSTRAINT observation_event_block CHECK ((((item_ordinal IS NULL) AND (complete IS NULL) AND (model_turn_id IS NULL) AND (attempt_id IS NULL) AND (envelope IS NULL)) OR ((item_ordinal IS NOT NULL) AND (item_ordinal >= 0) AND (complete IS NOT NULL) AND (interaction_id IS NOT NULL) AND (run_id IS NOT NULL) AND (kind = ANY (ARRAY['model_thinking'::text, 'client_visible_content'::text])))))
 );
 
 
@@ -1709,20 +2217,6 @@ CREATE TABLE public.observation_tail_sources (
     last_unit_hash text NOT NULL,
     generation_node_id text,
     expires_at bigint NOT NULL
-);
-
-
---
--- Name: observation_tool_results; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.observation_tool_results (
-    sequence bigint NOT NULL,
-    ordinal bigint NOT NULL,
-    tool_id text NOT NULL,
-    is_error boolean NOT NULL,
-    content_id bigint NOT NULL,
-    CONSTRAINT observation_tool_results_ordinal_check CHECK ((ordinal >= 0))
 );
 
 
@@ -2151,6 +2645,30 @@ CREATE TABLE public.settings (
 
 
 --
+-- Name: stats_model_breakdown_archive; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.stats_model_breakdown_archive (
+    filter_scope text NOT NULL,
+    filter_id text NOT NULL,
+    model_kind text NOT NULL,
+    bucket_start bigint NOT NULL,
+    provider_id text NOT NULL,
+    model_key text NOT NULL,
+    label text NOT NULL,
+    request_count bigint DEFAULT 0 NOT NULL,
+    input_tokens_sum bigint DEFAULT 0 NOT NULL,
+    input_tokens_known bigint DEFAULT 0 NOT NULL,
+    output_tokens_sum bigint DEFAULT 0 NOT NULL,
+    output_tokens_known bigint DEFAULT 0 NOT NULL,
+    cache_read_tokens_sum bigint DEFAULT 0 NOT NULL,
+    cache_read_tokens_known bigint DEFAULT 0 NOT NULL,
+    cache_write_tokens_sum bigint DEFAULT 0 NOT NULL,
+    cache_write_tokens_known bigint DEFAULT 0 NOT NULL
+);
+
+
+--
 -- Name: target_attempt_observations; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -2205,235 +2723,41 @@ CREATE TABLE public.target_attempt_observations (
 --
 
 CREATE VIEW public.stats_model_breakdown_attempt_source AS
+ WITH filters(kind) AS (
+         VALUES ('backend'::text), ('api_key'::text), ('project'::text)
+        ), models(kind) AS (
+         VALUES ('upstream'::text), ('route'::text)
+        )
  SELECT 'attempt'::text AS source_kind,
     a.id AS source_id,
-    'provider'::text AS filter_scope,
-    a.provider_id AS filter_id,
-    'upstream'::text AS model_kind,
+        CASE f.kind
+            WHEN 'backend'::text THEN a.backend_kind
+            ELSE f.kind
+        END AS filter_scope,
+        CASE f.kind
+            WHEN 'backend'::text THEN a.backend_id
+            WHEN 'api_key'::text THEN t.api_key_id
+            ELSE COALESCE(NULLIF(a.project_id, ''::text), t.project_id)
+        END AS filter_id,
+    m.kind AS model_kind,
     ((t.started_at / 900000) * 900000) AS bucket_start,
-    a.provider_id,
-    a.upstream_model AS model_key,
-    a.upstream_model AS label,
-    (1)::bigint AS request_count,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.input_tokens IS NOT NULL) AND (a.cache_read_tokens IS NOT NULL)) THEN
-            CASE
-                WHEN (a.input_tokens > a.cache_read_tokens) THEN (a.input_tokens - a.cache_read_tokens)
-                ELSE (0)::bigint
-            END
-            ELSE (0)::bigint
-        END AS input_tokens_sum,
-    (
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.input_tokens IS NOT NULL) AND (a.cache_read_tokens IS NOT NULL)) THEN 1
-            ELSE 0
-        END)::bigint AS input_tokens_known,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.output_tokens IS NOT NULL)) THEN a.output_tokens
-            ELSE (0)::bigint
-        END AS output_tokens_sum,
-    (
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.output_tokens IS NOT NULL)) THEN 1
-            ELSE 0
-        END)::bigint AS output_tokens_known,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.cache_read_tokens IS NOT NULL)) THEN a.cache_read_tokens
-            ELSE (0)::bigint
-        END AS cache_read_tokens_sum,
-    (
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.cache_read_tokens IS NOT NULL)) THEN 1
-            ELSE 0
-        END)::bigint AS cache_read_tokens_known,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.cache_write_tokens IS NOT NULL)) THEN a.cache_write_tokens
-            ELSE (0)::bigint
-        END AS cache_write_tokens_sum,
-    (
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.cache_write_tokens IS NOT NULL)) THEN 1
-            ELSE 0
-        END)::bigint AS cache_write_tokens_known
-   FROM (public.target_attempt_observations a
-     JOIN public.model_turn_observations t ON ((t.id = a.model_turn_id)))
-  WHERE (((a.status = 'completed'::text) OR ((a.status = 'failed'::text) AND (a.error_source = 'upstream'::text))) AND (a.backend_kind = 'provider'::text) AND (a.provider_id IS NOT NULL) AND (a.provider_id <> ''::text) AND (a.upstream_model <> ''::text))
-UNION ALL
- SELECT 'attempt'::text AS source_kind,
-    a.id AS source_id,
-    'provider'::text AS filter_scope,
-    a.provider_id AS filter_id,
-    'route'::text AS model_kind,
-    ((t.started_at / 900000) * 900000) AS bucket_start,
-    ''::text AS provider_id,
-    t.route_id AS model_key,
-    COALESCE(NULLIF(t.model_display_name, ''::text), t.route_id) AS label,
-    (1)::bigint AS request_count,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.input_tokens IS NOT NULL) AND (a.cache_read_tokens IS NOT NULL)) THEN
-            CASE
-                WHEN (a.input_tokens > a.cache_read_tokens) THEN (a.input_tokens - a.cache_read_tokens)
-                ELSE (0)::bigint
-            END
-            ELSE (0)::bigint
-        END AS input_tokens_sum,
-    (
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.input_tokens IS NOT NULL) AND (a.cache_read_tokens IS NOT NULL)) THEN 1
-            ELSE 0
-        END)::bigint AS input_tokens_known,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.output_tokens IS NOT NULL)) THEN a.output_tokens
-            ELSE (0)::bigint
-        END AS output_tokens_sum,
-    (
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.output_tokens IS NOT NULL)) THEN 1
-            ELSE 0
-        END)::bigint AS output_tokens_known,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.cache_read_tokens IS NOT NULL)) THEN a.cache_read_tokens
-            ELSE (0)::bigint
-        END AS cache_read_tokens_sum,
-    (
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.cache_read_tokens IS NOT NULL)) THEN 1
-            ELSE 0
-        END)::bigint AS cache_read_tokens_known,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.cache_write_tokens IS NOT NULL)) THEN a.cache_write_tokens
-            ELSE (0)::bigint
-        END AS cache_write_tokens_sum,
-    (
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.cache_write_tokens IS NOT NULL)) THEN 1
-            ELSE 0
-        END)::bigint AS cache_write_tokens_known
-   FROM (public.target_attempt_observations a
-     JOIN public.model_turn_observations t ON ((t.id = a.model_turn_id)))
-  WHERE (((a.status = 'completed'::text) OR ((a.status = 'failed'::text) AND (a.error_source = 'upstream'::text))) AND (a.backend_kind = 'provider'::text) AND (a.provider_id IS NOT NULL) AND (a.provider_id <> ''::text) AND (t.route_id <> ''::text))
-UNION ALL
- SELECT 'attempt'::text AS source_kind,
-    a.id AS source_id,
-    'worker'::text AS filter_scope,
-    a.worker_id AS filter_id,
-    'upstream'::text AS model_kind,
-    ((t.started_at / 900000) * 900000) AS bucket_start,
-    a.worker_id AS provider_id,
-    a.upstream_model AS model_key,
-    a.upstream_model AS label,
-    (1)::bigint AS request_count,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.input_tokens IS NOT NULL) AND (a.cache_read_tokens IS NOT NULL)) THEN
-            CASE
-                WHEN (a.input_tokens > a.cache_read_tokens) THEN (a.input_tokens - a.cache_read_tokens)
-                ELSE (0)::bigint
-            END
-            ELSE (0)::bigint
-        END AS input_tokens_sum,
-    (
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.input_tokens IS NOT NULL) AND (a.cache_read_tokens IS NOT NULL)) THEN 1
-            ELSE 0
-        END)::bigint AS input_tokens_known,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.output_tokens IS NOT NULL)) THEN a.output_tokens
-            ELSE (0)::bigint
-        END AS output_tokens_sum,
-    (
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.output_tokens IS NOT NULL)) THEN 1
-            ELSE 0
-        END)::bigint AS output_tokens_known,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.cache_read_tokens IS NOT NULL)) THEN a.cache_read_tokens
-            ELSE (0)::bigint
-        END AS cache_read_tokens_sum,
-    (
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.cache_read_tokens IS NOT NULL)) THEN 1
-            ELSE 0
-        END)::bigint AS cache_read_tokens_known,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.cache_write_tokens IS NOT NULL)) THEN a.cache_write_tokens
-            ELSE (0)::bigint
-        END AS cache_write_tokens_sum,
-    (
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.cache_write_tokens IS NOT NULL)) THEN 1
-            ELSE 0
-        END)::bigint AS cache_write_tokens_known
-   FROM (public.target_attempt_observations a
-     JOIN public.model_turn_observations t ON ((t.id = a.model_turn_id)))
-  WHERE (((a.status = 'completed'::text) OR ((a.status = 'failed'::text) AND (a.error_source = 'upstream'::text))) AND (a.backend_kind = 'worker'::text) AND (a.worker_id IS NOT NULL) AND (a.worker_id <> ''::text) AND (a.upstream_model <> ''::text))
-UNION ALL
- SELECT 'attempt'::text AS source_kind,
-    a.id AS source_id,
-    'worker'::text AS filter_scope,
-    a.worker_id AS filter_id,
-    'route'::text AS model_kind,
-    ((t.started_at / 900000) * 900000) AS bucket_start,
-    ''::text AS provider_id,
-    t.route_id AS model_key,
-    COALESCE(NULLIF(t.model_display_name, ''::text), t.route_id) AS label,
-    (1)::bigint AS request_count,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.input_tokens IS NOT NULL) AND (a.cache_read_tokens IS NOT NULL)) THEN
-            CASE
-                WHEN (a.input_tokens > a.cache_read_tokens) THEN (a.input_tokens - a.cache_read_tokens)
-                ELSE (0)::bigint
-            END
-            ELSE (0)::bigint
-        END AS input_tokens_sum,
-    (
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.input_tokens IS NOT NULL) AND (a.cache_read_tokens IS NOT NULL)) THEN 1
-            ELSE 0
-        END)::bigint AS input_tokens_known,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.output_tokens IS NOT NULL)) THEN a.output_tokens
-            ELSE (0)::bigint
-        END AS output_tokens_sum,
-    (
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.output_tokens IS NOT NULL)) THEN 1
-            ELSE 0
-        END)::bigint AS output_tokens_known,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.cache_read_tokens IS NOT NULL)) THEN a.cache_read_tokens
-            ELSE (0)::bigint
-        END AS cache_read_tokens_sum,
-    (
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.cache_read_tokens IS NOT NULL)) THEN 1
-            ELSE 0
-        END)::bigint AS cache_read_tokens_known,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.cache_write_tokens IS NOT NULL)) THEN a.cache_write_tokens
-            ELSE (0)::bigint
-        END AS cache_write_tokens_sum,
-    (
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.cache_write_tokens IS NOT NULL)) THEN 1
-            ELSE 0
-        END)::bigint AS cache_write_tokens_known
-   FROM (public.target_attempt_observations a
-     JOIN public.model_turn_observations t ON ((t.id = a.model_turn_id)))
-  WHERE (((a.status = 'completed'::text) OR ((a.status = 'failed'::text) AND (a.error_source = 'upstream'::text))) AND (a.backend_kind = 'worker'::text) AND (a.worker_id IS NOT NULL) AND (a.worker_id <> ''::text) AND (t.route_id <> ''::text))
-UNION ALL
- SELECT 'attempt'::text AS source_kind,
-    a.id AS source_id,
-    'api_key'::text AS filter_scope,
-    t.api_key_id AS filter_id,
-    'upstream'::text AS model_kind,
-    ((t.started_at / 900000) * 900000) AS bucket_start,
-        CASE
-            WHEN (a.backend_kind = 'worker'::text) THEN a.worker_id
-            ELSE a.provider_id
+        CASE m.kind
+            WHEN 'upstream'::text THEN a.backend_id
+            ELSE ''::text
         END AS provider_id,
-    a.upstream_model AS model_key,
-    a.upstream_model AS label,
-    (1)::bigint AS request_count,
+        CASE m.kind
+            WHEN 'upstream'::text THEN a.upstream_model
+            ELSE t.route_id
+        END AS model_key,
+        CASE m.kind
+            WHEN 'upstream'::text THEN a.upstream_model
+            ELSE COALESCE(NULLIF(t.model_display_name, ''::text), t.route_id)
+        END AS label,
+    (
+        CASE
+            WHEN ((m.kind = 'route'::text) AND (f.kind <> 'backend'::text)) THEN 0
+            ELSE 1
+        END)::bigint AS request_count,
         CASE
             WHEN ((a.status = 'completed'::text) AND (a.input_tokens IS NOT NULL) AND (a.cache_read_tokens IS NOT NULL)) THEN
             CASE
@@ -2474,224 +2798,191 @@ UNION ALL
             WHEN ((a.status = 'completed'::text) AND (a.cache_write_tokens IS NOT NULL)) THEN 1
             ELSE 0
         END)::bigint AS cache_write_tokens_known
-   FROM (public.target_attempt_observations a
+   FROM (((( SELECT target_attempt_observations.id,
+            target_attempt_observations.model_turn_id,
+            target_attempt_observations.project_id,
+            target_attempt_observations.backend_kind,
+            target_attempt_observations.upstream_model,
+            target_attempt_observations.status,
+                CASE target_attempt_observations.backend_kind
+                    WHEN 'provider'::text THEN target_attempt_observations.provider_id
+                    WHEN 'worker'::text THEN target_attempt_observations.worker_id
+                    ELSE NULL::text
+                END AS backend_id,
+            target_attempt_observations.input_tokens,
+            target_attempt_observations.output_tokens,
+            target_attempt_observations.cache_read_tokens,
+            target_attempt_observations.cache_write_tokens
+           FROM public.target_attempt_observations
+          WHERE ((target_attempt_observations.status = 'completed'::text) OR ((target_attempt_observations.status = 'failed'::text) AND (target_attempt_observations.error_source = 'upstream'::text)))) a
      JOIN public.model_turn_observations t ON ((t.id = a.model_turn_id)))
-  WHERE (((a.status = 'completed'::text) OR ((a.status = 'failed'::text) AND (a.error_source = 'upstream'::text))) AND (((a.backend_kind = 'provider'::text) AND (a.provider_id IS NOT NULL) AND (a.provider_id <> ''::text)) OR ((a.backend_kind = 'worker'::text) AND (a.worker_id IS NOT NULL) AND (a.worker_id <> ''::text))) AND (a.upstream_model <> ''::text) AND (t.api_key_id IS NOT NULL) AND (t.api_key_id <> ''::text))
-UNION ALL
- SELECT 'attempt'::text AS source_kind,
-    a.id AS source_id,
-    'api_key'::text AS filter_scope,
-    t.api_key_id AS filter_id,
-    'route'::text AS model_kind,
-    ((t.started_at / 900000) * 900000) AS bucket_start,
-    ''::text AS provider_id,
-    t.route_id AS model_key,
-    COALESCE(NULLIF(t.model_display_name, ''::text), t.route_id) AS label,
-    (0)::bigint AS request_count,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.input_tokens IS NOT NULL) AND (a.cache_read_tokens IS NOT NULL)) THEN
-            CASE
-                WHEN (a.input_tokens > a.cache_read_tokens) THEN (a.input_tokens - a.cache_read_tokens)
-                ELSE (0)::bigint
-            END
-            ELSE (0)::bigint
-        END AS input_tokens_sum,
-    (
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.input_tokens IS NOT NULL) AND (a.cache_read_tokens IS NOT NULL)) THEN 1
-            ELSE 0
-        END)::bigint AS input_tokens_known,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.output_tokens IS NOT NULL)) THEN a.output_tokens
-            ELSE (0)::bigint
-        END AS output_tokens_sum,
-    (
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.output_tokens IS NOT NULL)) THEN 1
-            ELSE 0
-        END)::bigint AS output_tokens_known,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.cache_read_tokens IS NOT NULL)) THEN a.cache_read_tokens
-            ELSE (0)::bigint
-        END AS cache_read_tokens_sum,
-    (
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.cache_read_tokens IS NOT NULL)) THEN 1
-            ELSE 0
-        END)::bigint AS cache_read_tokens_known,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.cache_write_tokens IS NOT NULL)) THEN a.cache_write_tokens
-            ELSE (0)::bigint
-        END AS cache_write_tokens_sum,
-    (
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.cache_write_tokens IS NOT NULL)) THEN 1
-            ELSE 0
-        END)::bigint AS cache_write_tokens_known
-   FROM (public.target_attempt_observations a
-     JOIN public.model_turn_observations t ON ((t.id = a.model_turn_id)))
-  WHERE ((a.status = 'completed'::text) AND (t.api_key_id IS NOT NULL) AND (t.api_key_id <> ''::text) AND (t.route_id <> ''::text))
-UNION ALL
- SELECT 'attempt'::text AS source_kind,
-    a.id AS source_id,
-    'project'::text AS filter_scope,
-    COALESCE(NULLIF(a.project_id, ''::text), t.project_id) AS filter_id,
-    'upstream'::text AS model_kind,
-    ((t.started_at / 900000) * 900000) AS bucket_start,
-        CASE
-            WHEN (a.backend_kind = 'worker'::text) THEN a.worker_id
-            ELSE a.provider_id
-        END AS provider_id,
-    a.upstream_model AS model_key,
-    a.upstream_model AS label,
-    (1)::bigint AS request_count,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.input_tokens IS NOT NULL) AND (a.cache_read_tokens IS NOT NULL)) THEN
-            CASE
-                WHEN (a.input_tokens > a.cache_read_tokens) THEN (a.input_tokens - a.cache_read_tokens)
-                ELSE (0)::bigint
-            END
-            ELSE (0)::bigint
-        END AS input_tokens_sum,
-    (
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.input_tokens IS NOT NULL) AND (a.cache_read_tokens IS NOT NULL)) THEN 1
-            ELSE 0
-        END)::bigint AS input_tokens_known,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.output_tokens IS NOT NULL)) THEN a.output_tokens
-            ELSE (0)::bigint
-        END AS output_tokens_sum,
-    (
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.output_tokens IS NOT NULL)) THEN 1
-            ELSE 0
-        END)::bigint AS output_tokens_known,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.cache_read_tokens IS NOT NULL)) THEN a.cache_read_tokens
-            ELSE (0)::bigint
-        END AS cache_read_tokens_sum,
-    (
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.cache_read_tokens IS NOT NULL)) THEN 1
-            ELSE 0
-        END)::bigint AS cache_read_tokens_known,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.cache_write_tokens IS NOT NULL)) THEN a.cache_write_tokens
-            ELSE (0)::bigint
-        END AS cache_write_tokens_sum,
-    (
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.cache_write_tokens IS NOT NULL)) THEN 1
-            ELSE 0
-        END)::bigint AS cache_write_tokens_known
-   FROM (public.target_attempt_observations a
-     JOIN public.model_turn_observations t ON ((t.id = a.model_turn_id)))
-  WHERE (((a.status = 'completed'::text) OR ((a.status = 'failed'::text) AND (a.error_source = 'upstream'::text))) AND (((a.backend_kind = 'provider'::text) AND (a.provider_id IS NOT NULL) AND (a.provider_id <> ''::text)) OR ((a.backend_kind = 'worker'::text) AND (a.worker_id IS NOT NULL) AND (a.worker_id <> ''::text))) AND (a.upstream_model <> ''::text) AND (COALESCE(NULLIF(a.project_id, ''::text), t.project_id) IS NOT NULL) AND (COALESCE(NULLIF(a.project_id, ''::text), t.project_id) <> ''::text))
-UNION ALL
- SELECT 'attempt'::text AS source_kind,
-    a.id AS source_id,
-    'project'::text AS filter_scope,
-    COALESCE(NULLIF(a.project_id, ''::text), t.project_id) AS filter_id,
-    'route'::text AS model_kind,
-    ((t.started_at / 900000) * 900000) AS bucket_start,
-    ''::text AS provider_id,
-    t.route_id AS model_key,
-    COALESCE(NULLIF(t.model_display_name, ''::text), t.route_id) AS label,
-    (0)::bigint AS request_count,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.input_tokens IS NOT NULL) AND (a.cache_read_tokens IS NOT NULL)) THEN
-            CASE
-                WHEN (a.input_tokens > a.cache_read_tokens) THEN (a.input_tokens - a.cache_read_tokens)
-                ELSE (0)::bigint
-            END
-            ELSE (0)::bigint
-        END AS input_tokens_sum,
-    (
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.input_tokens IS NOT NULL) AND (a.cache_read_tokens IS NOT NULL)) THEN 1
-            ELSE 0
-        END)::bigint AS input_tokens_known,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.output_tokens IS NOT NULL)) THEN a.output_tokens
-            ELSE (0)::bigint
-        END AS output_tokens_sum,
-    (
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.output_tokens IS NOT NULL)) THEN 1
-            ELSE 0
-        END)::bigint AS output_tokens_known,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.cache_read_tokens IS NOT NULL)) THEN a.cache_read_tokens
-            ELSE (0)::bigint
-        END AS cache_read_tokens_sum,
-    (
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.cache_read_tokens IS NOT NULL)) THEN 1
-            ELSE 0
-        END)::bigint AS cache_read_tokens_known,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.cache_write_tokens IS NOT NULL)) THEN a.cache_write_tokens
-            ELSE (0)::bigint
-        END AS cache_write_tokens_sum,
-    (
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.cache_write_tokens IS NOT NULL)) THEN 1
-            ELSE 0
-        END)::bigint AS cache_write_tokens_known
-   FROM (public.target_attempt_observations a
-     JOIN public.model_turn_observations t ON ((t.id = a.model_turn_id)))
-  WHERE ((a.status = 'completed'::text) AND (COALESCE(NULLIF(a.project_id, ''::text), t.project_id) IS NOT NULL) AND (COALESCE(NULLIF(a.project_id, ''::text), t.project_id) <> ''::text) AND (t.route_id <> ''::text));
+     CROSS JOIN filters f)
+     CROSS JOIN models m)
+  WHERE (((f.kind <> 'backend'::text) OR (a.backend_id <> ''::text)) AND ((f.kind <> 'api_key'::text) OR (t.api_key_id <> ''::text)) AND ((f.kind <> 'project'::text) OR (COALESCE(NULLIF(a.project_id, ''::text), t.project_id) <> ''::text)) AND (((m.kind = 'upstream'::text) AND (a.upstream_model <> ''::text) AND (a.backend_id <> ''::text)) OR ((m.kind = 'route'::text) AND (t.route_id <> ''::text) AND ((a.status = 'completed'::text) OR (f.kind = 'backend'::text)))));
 
 
 --
--- Name: stats_model_breakdown_buckets; Type: TABLE; Schema: public; Owner: -
+-- Name: stats_model_facts; Type: TABLE; Schema: public; Owner: -
 --
 
-CREATE TABLE public.stats_model_breakdown_buckets (
-    filter_scope text NOT NULL,
-    filter_id text NOT NULL,
-    model_kind text NOT NULL,
-    bucket_start bigint NOT NULL,
-    provider_id text NOT NULL,
-    model_key text NOT NULL,
-    label text NOT NULL,
-    request_count bigint DEFAULT 0 NOT NULL,
-    input_tokens_sum bigint DEFAULT 0 NOT NULL,
-    input_tokens_known bigint DEFAULT 0 NOT NULL,
-    output_tokens_sum bigint DEFAULT 0 NOT NULL,
-    output_tokens_known bigint DEFAULT 0 NOT NULL,
-    cache_read_tokens_sum bigint DEFAULT 0 NOT NULL,
-    cache_read_tokens_known bigint DEFAULT 0 NOT NULL,
-    cache_write_tokens_sum bigint DEFAULT 0 NOT NULL,
-    cache_write_tokens_known bigint DEFAULT 0 NOT NULL
-);
-
-
---
--- Name: stats_model_breakdown_checkpoints; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.stats_model_breakdown_checkpoints (
+CREATE TABLE public.stats_model_facts (
     source_kind text NOT NULL,
     source_id text NOT NULL,
-    filter_scope text NOT NULL,
-    filter_id text NOT NULL,
     model_kind text NOT NULL,
     bucket_start bigint NOT NULL,
     provider_id text NOT NULL,
     model_key text NOT NULL,
     label text NOT NULL,
-    request_count bigint DEFAULT 0 NOT NULL,
-    input_tokens_sum bigint DEFAULT 0 NOT NULL,
-    input_tokens_known bigint DEFAULT 0 NOT NULL,
-    output_tokens_sum bigint DEFAULT 0 NOT NULL,
-    output_tokens_known bigint DEFAULT 0 NOT NULL,
-    cache_read_tokens_sum bigint DEFAULT 0 NOT NULL,
-    cache_read_tokens_known bigint DEFAULT 0 NOT NULL,
-    cache_write_tokens_sum bigint DEFAULT 0 NOT NULL,
-    cache_write_tokens_known bigint DEFAULT 0 NOT NULL
+    backend_kind text,
+    backend_id text,
+    api_key_id text,
+    project_id text,
+    backend_requests bigint,
+    subject_requests bigint,
+    input_tokens_sum bigint NOT NULL,
+    input_tokens_known bigint NOT NULL,
+    output_tokens_sum bigint NOT NULL,
+    output_tokens_known bigint NOT NULL,
+    cache_read_tokens_sum bigint NOT NULL,
+    cache_read_tokens_known bigint NOT NULL,
+    cache_write_tokens_sum bigint NOT NULL,
+    cache_write_tokens_known bigint NOT NULL,
+    folded boolean DEFAULT false NOT NULL,
+    CONSTRAINT stats_model_facts_check CHECK (((backend_id IS NOT NULL) OR (api_key_id IS NOT NULL) OR (project_id IS NOT NULL)))
 );
+
+
+--
+-- Name: stats_model_live; Type: VIEW; Schema: public; Owner: -
+--
+
+CREATE VIEW public.stats_model_live AS
+ SELECT stats_model_facts.folded,
+    stats_model_facts.source_kind,
+    stats_model_facts.source_id,
+    stats_model_facts.backend_kind AS filter_scope,
+    stats_model_facts.backend_id AS filter_id,
+    stats_model_facts.model_kind,
+    stats_model_facts.bucket_start,
+    stats_model_facts.provider_id,
+    stats_model_facts.model_key,
+    stats_model_facts.label,
+    stats_model_facts.backend_requests AS request_count,
+    stats_model_facts.input_tokens_sum,
+    stats_model_facts.input_tokens_known,
+    stats_model_facts.output_tokens_sum,
+    stats_model_facts.output_tokens_known,
+    stats_model_facts.cache_read_tokens_sum,
+    stats_model_facts.cache_read_tokens_known,
+    stats_model_facts.cache_write_tokens_sum,
+    stats_model_facts.cache_write_tokens_known
+   FROM public.stats_model_facts
+  WHERE (stats_model_facts.backend_id IS NOT NULL)
+UNION ALL
+ SELECT stats_model_facts.folded,
+    stats_model_facts.source_kind,
+    stats_model_facts.source_id,
+    'api_key'::text AS filter_scope,
+    stats_model_facts.api_key_id AS filter_id,
+    stats_model_facts.model_kind,
+    stats_model_facts.bucket_start,
+    stats_model_facts.provider_id,
+    stats_model_facts.model_key,
+    stats_model_facts.label,
+    stats_model_facts.subject_requests AS request_count,
+    stats_model_facts.input_tokens_sum,
+    stats_model_facts.input_tokens_known,
+    stats_model_facts.output_tokens_sum,
+    stats_model_facts.output_tokens_known,
+    stats_model_facts.cache_read_tokens_sum,
+    stats_model_facts.cache_read_tokens_known,
+    stats_model_facts.cache_write_tokens_sum,
+    stats_model_facts.cache_write_tokens_known
+   FROM public.stats_model_facts
+  WHERE (stats_model_facts.api_key_id IS NOT NULL)
+UNION ALL
+ SELECT stats_model_facts.folded,
+    stats_model_facts.source_kind,
+    stats_model_facts.source_id,
+    'project'::text AS filter_scope,
+    stats_model_facts.project_id AS filter_id,
+    stats_model_facts.model_kind,
+    stats_model_facts.bucket_start,
+    stats_model_facts.provider_id,
+    stats_model_facts.model_key,
+    stats_model_facts.label,
+    stats_model_facts.subject_requests AS request_count,
+    stats_model_facts.input_tokens_sum,
+    stats_model_facts.input_tokens_known,
+    stats_model_facts.output_tokens_sum,
+    stats_model_facts.output_tokens_known,
+    stats_model_facts.cache_read_tokens_sum,
+    stats_model_facts.cache_read_tokens_known,
+    stats_model_facts.cache_write_tokens_sum,
+    stats_model_facts.cache_write_tokens_known
+   FROM public.stats_model_facts
+  WHERE (stats_model_facts.project_id IS NOT NULL);
+
+
+--
+-- Name: stats_model_breakdown_buckets; Type: VIEW; Schema: public; Owner: -
+--
+
+CREATE VIEW public.stats_model_breakdown_buckets AS
+ SELECT filter_scope,
+    filter_id,
+    model_kind,
+    bucket_start,
+    provider_id,
+    model_key,
+    max(label) AS label,
+    (sum(request_count))::bigint AS request_count,
+    (sum(input_tokens_sum))::bigint AS input_tokens_sum,
+    (sum(input_tokens_known))::bigint AS input_tokens_known,
+    (sum(output_tokens_sum))::bigint AS output_tokens_sum,
+    (sum(output_tokens_known))::bigint AS output_tokens_known,
+    (sum(cache_read_tokens_sum))::bigint AS cache_read_tokens_sum,
+    (sum(cache_read_tokens_known))::bigint AS cache_read_tokens_known,
+    (sum(cache_write_tokens_sum))::bigint AS cache_write_tokens_sum,
+    (sum(cache_write_tokens_known))::bigint AS cache_write_tokens_known
+   FROM ( SELECT stats_model_breakdown_archive.filter_scope,
+            stats_model_breakdown_archive.filter_id,
+            stats_model_breakdown_archive.model_kind,
+            stats_model_breakdown_archive.bucket_start,
+            stats_model_breakdown_archive.provider_id,
+            stats_model_breakdown_archive.model_key,
+            stats_model_breakdown_archive.label,
+            stats_model_breakdown_archive.request_count,
+            stats_model_breakdown_archive.input_tokens_sum,
+            stats_model_breakdown_archive.input_tokens_known,
+            stats_model_breakdown_archive.output_tokens_sum,
+            stats_model_breakdown_archive.output_tokens_known,
+            stats_model_breakdown_archive.cache_read_tokens_sum,
+            stats_model_breakdown_archive.cache_read_tokens_known,
+            stats_model_breakdown_archive.cache_write_tokens_sum,
+            stats_model_breakdown_archive.cache_write_tokens_known
+           FROM public.stats_model_breakdown_archive
+        UNION ALL
+         SELECT stats_model_live.filter_scope,
+            stats_model_live.filter_id,
+            stats_model_live.model_kind,
+            stats_model_live.bucket_start,
+            stats_model_live.provider_id,
+            stats_model_live.model_key,
+            stats_model_live.label,
+            stats_model_live.request_count,
+            stats_model_live.input_tokens_sum,
+            stats_model_live.input_tokens_known,
+            stats_model_live.output_tokens_sum,
+            stats_model_live.output_tokens_known,
+            stats_model_live.cache_read_tokens_sum,
+            stats_model_live.cache_read_tokens_known,
+            stats_model_live.cache_write_tokens_sum,
+            stats_model_live.cache_write_tokens_known
+           FROM public.stats_model_live
+          WHERE (NOT stats_model_live.folded)) facts
+  GROUP BY filter_scope, filter_id, model_kind, bucket_start, provider_id, model_key
+ HAVING ((sum(request_count) > (0)::numeric) OR (sum(input_tokens_known) > (0)::numeric) OR (sum(output_tokens_known) > (0)::numeric) OR (sum(cache_read_tokens_known) > (0)::numeric) OR (sum(cache_write_tokens_known) > (0)::numeric));
 
 
 --
@@ -2747,462 +3038,57 @@ UNION ALL
 --
 
 CREATE VIEW public.stats_usage_attempt_source AS
+ WITH dimensions(kind) AS (
+         VALUES ('global'::text), ('model'::text), ('api_key'::text), ('project_key'::text), ('project'::text), ('provider'::text), ('worker'::text)
+        )
  SELECT 'attempt'::text AS source_kind,
     a.id AS source_id,
-    'global'::text AS scope,
-    ''::text AS identity,
-    ((t.started_at / 900000) * 900000) AS bucket_start,
-    NULL::text AS entity_id,
-    ''::text AS label,
-    0 AS request_count,
-    0 AS terminal_request_count,
-    0 AS failed_request_count,
-    0 AS recovered_request_count,
-    0 AS recovery_known_request_count,
-        CASE
-            WHEN ((a.status = 'completed'::text) OR ((a.status = 'failed'::text) AND (a.error_source = 'upstream'::text))) THEN 1
-            ELSE 0
-        END AS upstream_request_count,
-        CASE
-            WHEN ((a.status = 'failed'::text) AND (a.error_source = 'upstream'::text)) THEN 1
-            ELSE 0
-        END AS upstream_error_count,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.input_tokens IS NOT NULL) AND ((a.cache_read_tokens IS NOT NULL) OR (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
-               FROM public.models m
-              WHERE (m.id = t.route_id)
-             LIMIT 1),
-            CASE
-                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
-                ELSE 'inference'::text
-            END) <> 'inference'::text))) THEN
-            CASE
-                WHEN (a.input_tokens > COALESCE(a.cache_read_tokens, (0)::bigint)) THEN (a.input_tokens - COALESCE(a.cache_read_tokens, (0)::bigint))
-                ELSE (0)::bigint
-            END
-            ELSE (0)::bigint
-        END AS input_tokens_sum,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.input_tokens IS NOT NULL) AND ((a.cache_read_tokens IS NOT NULL) OR (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
-               FROM public.models m
-              WHERE (m.id = t.route_id)
-             LIMIT 1),
-            CASE
-                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
-                ELSE 'inference'::text
-            END) <> 'inference'::text))) THEN 1
-            ELSE 0
-        END AS input_tokens_known,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.output_tokens IS NOT NULL)) THEN a.output_tokens
-            ELSE (0)::bigint
-        END AS output_tokens_sum,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.output_tokens IS NOT NULL)) THEN 1
-            ELSE 0
-        END AS output_tokens_known,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.cache_read_tokens IS NOT NULL)) THEN a.cache_read_tokens
-            ELSE (0)::bigint
-        END AS cache_read_tokens_sum,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.cache_read_tokens IS NOT NULL)) THEN 1
-            ELSE 0
-        END AS cache_read_tokens_known,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.cache_write_tokens IS NOT NULL)) THEN a.cache_write_tokens
-            ELSE (0)::bigint
-        END AS cache_write_tokens_sum,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.cache_write_tokens IS NOT NULL)) THEN 1
-            ELSE 0
-        END AS cache_write_tokens_known,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.reasoning_tokens IS NOT NULL)) THEN a.reasoning_tokens
-            ELSE (0)::bigint
-        END AS reasoning_tokens_sum,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.reasoning_tokens IS NOT NULL)) THEN 1
-            ELSE 0
-        END AS reasoning_tokens_known,
-    0 AS duration_ms_sum,
-    0 AS duration_ms_count,
-        CASE
-            WHEN (a.status = 'completed'::text) THEN COALESCE(a.first_token_ms, (0)::bigint)
-            ELSE (0)::bigint
-        END AS first_token_ms_sum,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.first_token_ms IS NOT NULL)) THEN 1
-            ELSE 0
-        END AS first_token_ms_count,
-        CASE
-            WHEN (a.status = 'completed'::text) THEN 1
-            ELSE 0
-        END AS successful_attempt_count,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
-               FROM public.models m
-              WHERE (m.id = t.route_id)
-             LIMIT 1),
-            CASE
-                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
-                ELSE 'inference'::text
-            END) = 'inference'::text) AND (a.output_tokens IS NOT NULL)) THEN 1
-            ELSE 0
-        END AS successful_output_known_count,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
-               FROM public.models m
-              WHERE (m.id = t.route_id)
-             LIMIT 1),
-            CASE
-                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
-                ELSE 'inference'::text
-            END) = 'inference'::text) AND (a.output_tokens IS NOT NULL) AND (a.duration_ms IS NOT NULL)) THEN 1
-            ELSE 0
-        END AS successful_duration_known_count,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
-               FROM public.models m
-              WHERE (m.id = t.route_id)
-             LIMIT 1),
-            CASE
-                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
-                ELSE 'inference'::text
-            END) = 'inference'::text)) THEN COALESCE(a.output_tokens, (0)::bigint)
-            ELSE (0)::bigint
-        END AS successful_output_sum,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
-               FROM public.models m
-              WHERE (m.id = t.route_id)
-             LIMIT 1),
-            CASE
-                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
-                ELSE 'inference'::text
-            END) = 'inference'::text) AND (a.output_tokens IS NOT NULL) AND (a.duration_ms IS NOT NULL)) THEN a.duration_ms
-            ELSE (0)::bigint
-        END AS successful_duration_sum,
-    t.started_at AS last_used_at,
-        CASE
-            WHEN (a.cost_custom_nanos IS NOT NULL) THEN a.cost_custom_nanos
-            ELSE (0)::bigint
-        END AS cost_custom_nanos,
-        CASE
-            WHEN (a.cost_custom_nanos IS NULL) THEN COALESCE(a.cost_usd_nanos, (0)::bigint)
-            ELSE (0)::bigint
-        END AS cost_usd_unconverted_nanos,
-        CASE
-            WHEN (a.cost_usd_nanos IS NOT NULL) THEN 1
-            ELSE 0
-        END AS cost_known_count,
-        CASE
-            WHEN ((a.status <> 'running'::text) AND (a.cost_basis IS NOT NULL) AND (a.cost_usd_nanos IS NULL)) THEN 1
-            ELSE 0
-        END AS cost_unknown_count,
-        CASE
-            WHEN ((a.cost_basis = 'usage'::text) AND (a.cost_custom_nanos IS NOT NULL)) THEN a.cost_custom_nanos
-            ELSE (0)::bigint
-        END AS payg_cost_custom_nanos,
-        CASE
-            WHEN ((a.cost_basis = 'usage'::text) AND (a.cost_custom_nanos IS NULL)) THEN COALESCE(a.cost_usd_nanos, (0)::bigint)
-            ELSE (0)::bigint
-        END AS payg_cost_usd_unconverted_nanos,
-        CASE
-            WHEN ((a.cost_basis = 'usage'::text) AND (a.cost_usd_nanos IS NOT NULL)) THEN 1
-            ELSE 0
-        END AS payg_cost_known_count,
-        CASE
-            WHEN ((a.status <> 'running'::text) AND (a.cost_basis = 'usage'::text) AND (a.cost_usd_nanos IS NULL)) THEN 1
-            ELSE 0
-        END AS payg_cost_unknown_count,
-        CASE
-            WHEN ((a.billing_state = 'charged'::text) AND (a.billing_custom_nanos IS NOT NULL)) THEN a.billing_custom_nanos
-            ELSE (0)::bigint
-        END AS billing_custom_nanos,
-        CASE
-            WHEN ((a.billing_state = 'charged'::text) AND (a.billing_custom_nanos IS NULL)) THEN COALESCE(a.billing_usd_nanos, (0)::bigint)
-            ELSE (0)::bigint
-        END AS billing_usd_unconverted_nanos,
-        CASE
-            WHEN (a.billing_state = 'charged'::text) THEN 1
-            ELSE 0
-        END AS billing_charged_count,
-        CASE
-            WHEN (a.billing_state = 'unknown'::text) THEN 1
-            ELSE 0
-        END AS billing_unknown_count,
-        CASE
-            WHEN (a.status = 'completed'::text) THEN COALESCE(a.image_count, (0)::bigint)
-            ELSE (0)::bigint
-        END AS image_count_sum,
-        CASE
-            WHEN (a.status = 'completed'::text) THEN COALESCE(a.input_characters, (0)::bigint)
-            ELSE (0)::bigint
-        END AS input_characters_sum,
-        CASE
-            WHEN (a.status = 'completed'::text) THEN COALESCE(a.audio_duration_ms, (0)::bigint)
-            ELSE (0)::bigint
-        END AS audio_duration_ms_sum,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.audio_duration_ms IS NOT NULL)) THEN 1
-            ELSE 0
-        END AS audio_duration_known_count,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
-               FROM public.models m
-              WHERE (m.id = t.route_id)
-             LIMIT 1),
-            CASE
-                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
-                ELSE 'inference'::text
-            END) <> 'inference'::text)) THEN 1
-            ELSE 0
-        END AS tps_excluded_attempt_count
-   FROM (public.target_attempt_observations a
-     JOIN public.model_turn_observations t ON ((t.id = a.model_turn_id)))
-UNION ALL
- SELECT 'attempt'::text AS source_kind,
-    a.id AS source_id,
-    'model'::text AS scope,
-    t.route_id AS identity,
-    ((t.started_at / 900000) * 900000) AS bucket_start,
-    NULLIF(t.route_id, ''::text) AS entity_id,
-    COALESCE(NULLIF(t.model_display_name, ''::text), t.route_id) AS label,
-    0 AS request_count,
-    0 AS terminal_request_count,
-    0 AS failed_request_count,
-    0 AS recovered_request_count,
-    0 AS recovery_known_request_count,
-    0 AS upstream_request_count,
-    0 AS upstream_error_count,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.input_tokens IS NOT NULL) AND ((a.cache_read_tokens IS NOT NULL) OR (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
-               FROM public.models m
-              WHERE (m.id = t.route_id)
-             LIMIT 1),
-            CASE
-                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
-                ELSE 'inference'::text
-            END) <> 'inference'::text))) THEN
-            CASE
-                WHEN (a.input_tokens > COALESCE(a.cache_read_tokens, (0)::bigint)) THEN (a.input_tokens - COALESCE(a.cache_read_tokens, (0)::bigint))
-                ELSE (0)::bigint
-            END
-            ELSE (0)::bigint
-        END AS input_tokens_sum,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.input_tokens IS NOT NULL) AND ((a.cache_read_tokens IS NOT NULL) OR (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
-               FROM public.models m
-              WHERE (m.id = t.route_id)
-             LIMIT 1),
-            CASE
-                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
-                ELSE 'inference'::text
-            END) <> 'inference'::text))) THEN 1
-            ELSE 0
-        END AS input_tokens_known,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.output_tokens IS NOT NULL)) THEN a.output_tokens
-            ELSE (0)::bigint
-        END AS output_tokens_sum,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.output_tokens IS NOT NULL)) THEN 1
-            ELSE 0
-        END AS output_tokens_known,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.cache_read_tokens IS NOT NULL)) THEN a.cache_read_tokens
-            ELSE (0)::bigint
-        END AS cache_read_tokens_sum,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.cache_read_tokens IS NOT NULL)) THEN 1
-            ELSE 0
-        END AS cache_read_tokens_known,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.cache_write_tokens IS NOT NULL)) THEN a.cache_write_tokens
-            ELSE (0)::bigint
-        END AS cache_write_tokens_sum,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.cache_write_tokens IS NOT NULL)) THEN 1
-            ELSE 0
-        END AS cache_write_tokens_known,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.reasoning_tokens IS NOT NULL)) THEN a.reasoning_tokens
-            ELSE (0)::bigint
-        END AS reasoning_tokens_sum,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.reasoning_tokens IS NOT NULL)) THEN 1
-            ELSE 0
-        END AS reasoning_tokens_known,
-    0 AS duration_ms_sum,
-    0 AS duration_ms_count,
-        CASE
-            WHEN (a.status = 'completed'::text) THEN COALESCE(a.first_token_ms, (0)::bigint)
-            ELSE (0)::bigint
-        END AS first_token_ms_sum,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.first_token_ms IS NOT NULL)) THEN 1
-            ELSE 0
-        END AS first_token_ms_count,
-        CASE
-            WHEN (a.status = 'completed'::text) THEN 1
-            ELSE 0
-        END AS successful_attempt_count,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
-               FROM public.models m
-              WHERE (m.id = t.route_id)
-             LIMIT 1),
-            CASE
-                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
-                ELSE 'inference'::text
-            END) = 'inference'::text) AND (a.output_tokens IS NOT NULL)) THEN 1
-            ELSE 0
-        END AS successful_output_known_count,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
-               FROM public.models m
-              WHERE (m.id = t.route_id)
-             LIMIT 1),
-            CASE
-                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
-                ELSE 'inference'::text
-            END) = 'inference'::text) AND (a.output_tokens IS NOT NULL) AND (a.duration_ms IS NOT NULL)) THEN 1
-            ELSE 0
-        END AS successful_duration_known_count,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
-               FROM public.models m
-              WHERE (m.id = t.route_id)
-             LIMIT 1),
-            CASE
-                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
-                ELSE 'inference'::text
-            END) = 'inference'::text)) THEN COALESCE(a.output_tokens, (0)::bigint)
-            ELSE (0)::bigint
-        END AS successful_output_sum,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
-               FROM public.models m
-              WHERE (m.id = t.route_id)
-             LIMIT 1),
-            CASE
-                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
-                ELSE 'inference'::text
-            END) = 'inference'::text) AND (a.output_tokens IS NOT NULL) AND (a.duration_ms IS NOT NULL)) THEN a.duration_ms
-            ELSE (0)::bigint
-        END AS successful_duration_sum,
-    t.started_at AS last_used_at,
-        CASE
-            WHEN (a.cost_custom_nanos IS NOT NULL) THEN a.cost_custom_nanos
-            ELSE (0)::bigint
-        END AS cost_custom_nanos,
-        CASE
-            WHEN (a.cost_custom_nanos IS NULL) THEN COALESCE(a.cost_usd_nanos, (0)::bigint)
-            ELSE (0)::bigint
-        END AS cost_usd_unconverted_nanos,
-        CASE
-            WHEN (a.cost_usd_nanos IS NOT NULL) THEN 1
-            ELSE 0
-        END AS cost_known_count,
-        CASE
-            WHEN ((a.status <> 'running'::text) AND (a.cost_basis IS NOT NULL) AND (a.cost_usd_nanos IS NULL)) THEN 1
-            ELSE 0
-        END AS cost_unknown_count,
-        CASE
-            WHEN ((a.cost_basis = 'usage'::text) AND (a.cost_custom_nanos IS NOT NULL)) THEN a.cost_custom_nanos
-            ELSE (0)::bigint
-        END AS payg_cost_custom_nanos,
-        CASE
-            WHEN ((a.cost_basis = 'usage'::text) AND (a.cost_custom_nanos IS NULL)) THEN COALESCE(a.cost_usd_nanos, (0)::bigint)
-            ELSE (0)::bigint
-        END AS payg_cost_usd_unconverted_nanos,
-        CASE
-            WHEN ((a.cost_basis = 'usage'::text) AND (a.cost_usd_nanos IS NOT NULL)) THEN 1
-            ELSE 0
-        END AS payg_cost_known_count,
-        CASE
-            WHEN ((a.status <> 'running'::text) AND (a.cost_basis = 'usage'::text) AND (a.cost_usd_nanos IS NULL)) THEN 1
-            ELSE 0
-        END AS payg_cost_unknown_count,
-        CASE
-            WHEN ((a.billing_state = 'charged'::text) AND (a.billing_custom_nanos IS NOT NULL)) THEN a.billing_custom_nanos
-            ELSE (0)::bigint
-        END AS billing_custom_nanos,
-        CASE
-            WHEN ((a.billing_state = 'charged'::text) AND (a.billing_custom_nanos IS NULL)) THEN COALESCE(a.billing_usd_nanos, (0)::bigint)
-            ELSE (0)::bigint
-        END AS billing_usd_unconverted_nanos,
-        CASE
-            WHEN (a.billing_state = 'charged'::text) THEN 1
-            ELSE 0
-        END AS billing_charged_count,
-        CASE
-            WHEN (a.billing_state = 'unknown'::text) THEN 1
-            ELSE 0
-        END AS billing_unknown_count,
-        CASE
-            WHEN (a.status = 'completed'::text) THEN COALESCE(a.image_count, (0)::bigint)
-            ELSE (0)::bigint
-        END AS image_count_sum,
-        CASE
-            WHEN (a.status = 'completed'::text) THEN COALESCE(a.input_characters, (0)::bigint)
-            ELSE (0)::bigint
-        END AS input_characters_sum,
-        CASE
-            WHEN (a.status = 'completed'::text) THEN COALESCE(a.audio_duration_ms, (0)::bigint)
-            ELSE (0)::bigint
-        END AS audio_duration_ms_sum,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.audio_duration_ms IS NOT NULL)) THEN 1
-            ELSE 0
-        END AS audio_duration_known_count,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
-               FROM public.models m
-              WHERE (m.id = t.route_id)
-             LIMIT 1),
-            CASE
-                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
-                ELSE 'inference'::text
-            END) <> 'inference'::text)) THEN 1
-            ELSE 0
-        END AS tps_excluded_attempt_count
-   FROM (public.target_attempt_observations a
-     JOIN public.model_turn_observations t ON ((t.id = a.model_turn_id)))
-UNION ALL
- SELECT 'attempt'::text AS source_kind,
-    a.id AS source_id,
-        CASE
-            WHEN (dimensions.scoped = 1) THEN ('project_api_key:'::text || COALESCE(NULLIF(a.project_id, ''::text), t.project_id))
-            ELSE 'api_key'::text
+        CASE d.kind
+            WHEN 'project_key'::text THEN ('project_api_key:'::text || a.project_id)
+            ELSE d.kind
         END AS scope,
-    COALESCE(t.api_key_id, ''::text) AS identity,
-    ((t.started_at / 900000) * 900000) AS bucket_start,
-    t.api_key_id AS entity_id,
-    COALESCE(NULLIF(t.api_key_name, ''::text), t.api_key_id, 'Unknown API Key'::text) AS label,
+        CASE d.kind
+            WHEN 'global'::text THEN ''::text
+            WHEN 'model'::text THEN a.route_id
+            WHEN 'project'::text THEN a.project_id
+            WHEN 'provider'::text THEN a.provider_id
+            WHEN 'worker'::text THEN a.worker_id
+            ELSE COALESCE(a.api_key_id, ''::text)
+        END AS identity,
+    ((a.started_at / 900000) * 900000) AS bucket_start,
+        CASE d.kind
+            WHEN 'global'::text THEN NULL::text
+            WHEN 'model'::text THEN NULLIF(a.route_id, ''::text)
+            WHEN 'project'::text THEN a.project_id
+            WHEN 'provider'::text THEN NULLIF(a.provider_id, ''::text)
+            WHEN 'worker'::text THEN NULLIF(a.worker_id, ''::text)
+            ELSE a.api_key_id
+        END AS entity_id,
+        CASE d.kind
+            WHEN 'global'::text THEN ''::text
+            WHEN 'model'::text THEN COALESCE(NULLIF(a.model_display_name, ''::text), a.route_id)
+            WHEN 'project'::text THEN COALESCE(NULLIF(a.project_name, ''::text), ( SELECT p.name
+               FROM public.projects p
+              WHERE (p.id = a.project_id)), a.project_id)
+            WHEN 'provider'::text THEN COALESCE(NULLIF(a.provider_name, ''::text), a.provider_id)
+            WHEN 'worker'::text THEN COALESCE(NULLIF(a.worker_name, ''::text), a.worker_id)
+            ELSE COALESCE(NULLIF(a.api_key_name, ''::text), a.api_key_id, 'Unknown API Key'::text)
+        END AS label,
     0 AS request_count,
     0 AS terminal_request_count,
     0 AS failed_request_count,
     0 AS recovered_request_count,
     0 AS recovery_known_request_count,
         CASE
-            WHEN ((a.status = 'completed'::text) OR ((a.status = 'failed'::text) AND (a.error_source = 'upstream'::text))) THEN 1
+            WHEN ((d.kind <> 'model'::text) AND ((a.status = 'completed'::text) OR ((a.status = 'failed'::text) AND (a.error_source = 'upstream'::text)))) THEN 1
             ELSE 0
         END AS upstream_request_count,
         CASE
-            WHEN ((a.status = 'failed'::text) AND (a.error_source = 'upstream'::text)) THEN 1
+            WHEN ((d.kind <> 'model'::text) AND (a.status = 'failed'::text) AND (a.error_source = 'upstream'::text)) THEN 1
             ELSE 0
         END AS upstream_error_count,
         CASE
-            WHEN ((a.status = 'completed'::text) AND (a.input_tokens IS NOT NULL) AND ((a.cache_read_tokens IS NOT NULL) OR (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
-               FROM public.models m
-              WHERE (m.id = t.route_id)
-             LIMIT 1),
-            CASE
-                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
-                ELSE 'inference'::text
-            END) <> 'inference'::text))) THEN
+            WHEN ((a.status = 'completed'::text) AND (a.input_tokens IS NOT NULL) AND ((a.cache_read_tokens IS NOT NULL) OR (a.effective_purpose <> 'inference'::text))) THEN
             CASE
                 WHEN (a.input_tokens > COALESCE(a.cache_read_tokens, (0)::bigint)) THEN (a.input_tokens - COALESCE(a.cache_read_tokens, (0)::bigint))
                 ELSE (0)::bigint
@@ -3210,14 +3096,7 @@ UNION ALL
             ELSE (0)::bigint
         END AS input_tokens_sum,
         CASE
-            WHEN ((a.status = 'completed'::text) AND (a.input_tokens IS NOT NULL) AND ((a.cache_read_tokens IS NOT NULL) OR (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
-               FROM public.models m
-              WHERE (m.id = t.route_id)
-             LIMIT 1),
-            CASE
-                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
-                ELSE 'inference'::text
-            END) <> 'inference'::text))) THEN 1
+            WHEN ((a.status = 'completed'::text) AND (a.input_tokens IS NOT NULL) AND ((a.cache_read_tokens IS NOT NULL) OR (a.effective_purpose <> 'inference'::text))) THEN 1
             ELSE 0
         END AS input_tokens_known,
         CASE
@@ -3252,228 +3131,12 @@ UNION ALL
             WHEN ((a.status = 'completed'::text) AND (a.reasoning_tokens IS NOT NULL)) THEN 1
             ELSE 0
         END AS reasoning_tokens_known,
-    0 AS duration_ms_sum,
-    0 AS duration_ms_count,
         CASE
-            WHEN (a.status = 'completed'::text) THEN COALESCE(a.first_token_ms, (0)::bigint)
+            WHEN (d.kind = ANY (ARRAY['provider'::text, 'worker'::text])) THEN COALESCE(a.duration_ms, (0)::bigint)
             ELSE (0)::bigint
-        END AS first_token_ms_sum,
+        END AS duration_ms_sum,
         CASE
-            WHEN ((a.status = 'completed'::text) AND (a.first_token_ms IS NOT NULL)) THEN 1
-            ELSE 0
-        END AS first_token_ms_count,
-        CASE
-            WHEN (a.status = 'completed'::text) THEN 1
-            ELSE 0
-        END AS successful_attempt_count,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
-               FROM public.models m
-              WHERE (m.id = t.route_id)
-             LIMIT 1),
-            CASE
-                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
-                ELSE 'inference'::text
-            END) = 'inference'::text) AND (a.output_tokens IS NOT NULL)) THEN 1
-            ELSE 0
-        END AS successful_output_known_count,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
-               FROM public.models m
-              WHERE (m.id = t.route_id)
-             LIMIT 1),
-            CASE
-                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
-                ELSE 'inference'::text
-            END) = 'inference'::text) AND (a.output_tokens IS NOT NULL) AND (a.duration_ms IS NOT NULL)) THEN 1
-            ELSE 0
-        END AS successful_duration_known_count,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
-               FROM public.models m
-              WHERE (m.id = t.route_id)
-             LIMIT 1),
-            CASE
-                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
-                ELSE 'inference'::text
-            END) = 'inference'::text)) THEN COALESCE(a.output_tokens, (0)::bigint)
-            ELSE (0)::bigint
-        END AS successful_output_sum,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
-               FROM public.models m
-              WHERE (m.id = t.route_id)
-             LIMIT 1),
-            CASE
-                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
-                ELSE 'inference'::text
-            END) = 'inference'::text) AND (a.output_tokens IS NOT NULL) AND (a.duration_ms IS NOT NULL)) THEN a.duration_ms
-            ELSE (0)::bigint
-        END AS successful_duration_sum,
-    t.started_at AS last_used_at,
-        CASE
-            WHEN (a.cost_custom_nanos IS NOT NULL) THEN a.cost_custom_nanos
-            ELSE (0)::bigint
-        END AS cost_custom_nanos,
-        CASE
-            WHEN (a.cost_custom_nanos IS NULL) THEN COALESCE(a.cost_usd_nanos, (0)::bigint)
-            ELSE (0)::bigint
-        END AS cost_usd_unconverted_nanos,
-        CASE
-            WHEN (a.cost_usd_nanos IS NOT NULL) THEN 1
-            ELSE 0
-        END AS cost_known_count,
-        CASE
-            WHEN ((a.status <> 'running'::text) AND (a.cost_basis IS NOT NULL) AND (a.cost_usd_nanos IS NULL)) THEN 1
-            ELSE 0
-        END AS cost_unknown_count,
-        CASE
-            WHEN ((a.cost_basis = 'usage'::text) AND (a.cost_custom_nanos IS NOT NULL)) THEN a.cost_custom_nanos
-            ELSE (0)::bigint
-        END AS payg_cost_custom_nanos,
-        CASE
-            WHEN ((a.cost_basis = 'usage'::text) AND (a.cost_custom_nanos IS NULL)) THEN COALESCE(a.cost_usd_nanos, (0)::bigint)
-            ELSE (0)::bigint
-        END AS payg_cost_usd_unconverted_nanos,
-        CASE
-            WHEN ((a.cost_basis = 'usage'::text) AND (a.cost_usd_nanos IS NOT NULL)) THEN 1
-            ELSE 0
-        END AS payg_cost_known_count,
-        CASE
-            WHEN ((a.status <> 'running'::text) AND (a.cost_basis = 'usage'::text) AND (a.cost_usd_nanos IS NULL)) THEN 1
-            ELSE 0
-        END AS payg_cost_unknown_count,
-        CASE
-            WHEN ((a.billing_state = 'charged'::text) AND (a.billing_custom_nanos IS NOT NULL)) THEN a.billing_custom_nanos
-            ELSE (0)::bigint
-        END AS billing_custom_nanos,
-        CASE
-            WHEN ((a.billing_state = 'charged'::text) AND (a.billing_custom_nanos IS NULL)) THEN COALESCE(a.billing_usd_nanos, (0)::bigint)
-            ELSE (0)::bigint
-        END AS billing_usd_unconverted_nanos,
-        CASE
-            WHEN (a.billing_state = 'charged'::text) THEN 1
-            ELSE 0
-        END AS billing_charged_count,
-        CASE
-            WHEN (a.billing_state = 'unknown'::text) THEN 1
-            ELSE 0
-        END AS billing_unknown_count,
-        CASE
-            WHEN (a.status = 'completed'::text) THEN COALESCE(a.image_count, (0)::bigint)
-            ELSE (0)::bigint
-        END AS image_count_sum,
-        CASE
-            WHEN (a.status = 'completed'::text) THEN COALESCE(a.input_characters, (0)::bigint)
-            ELSE (0)::bigint
-        END AS input_characters_sum,
-        CASE
-            WHEN (a.status = 'completed'::text) THEN COALESCE(a.audio_duration_ms, (0)::bigint)
-            ELSE (0)::bigint
-        END AS audio_duration_ms_sum,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.audio_duration_ms IS NOT NULL)) THEN 1
-            ELSE 0
-        END AS audio_duration_known_count,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
-               FROM public.models m
-              WHERE (m.id = t.route_id)
-             LIMIT 1),
-            CASE
-                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
-                ELSE 'inference'::text
-            END) <> 'inference'::text)) THEN 1
-            ELSE 0
-        END AS tps_excluded_attempt_count
-   FROM ((public.target_attempt_observations a
-     JOIN public.model_turn_observations t ON ((t.id = a.model_turn_id)))
-     CROSS JOIN ( SELECT 0 AS scoped
-        UNION ALL
-         SELECT 1) dimensions)
-  WHERE ((dimensions.scoped = 0) OR (COALESCE(NULLIF(a.project_id, ''::text), t.project_id) <> ''::text))
-UNION ALL
- SELECT 'attempt'::text AS source_kind,
-    a.id AS source_id,
-    'provider'::text AS scope,
-    a.provider_id AS identity,
-    ((t.started_at / 900000) * 900000) AS bucket_start,
-    NULLIF(a.provider_id, ''::text) AS entity_id,
-    COALESCE(NULLIF(a.provider_name, ''::text), a.provider_id) AS label,
-    0 AS request_count,
-    0 AS terminal_request_count,
-    0 AS failed_request_count,
-    0 AS recovered_request_count,
-    0 AS recovery_known_request_count,
-        CASE
-            WHEN ((a.status = 'completed'::text) OR ((a.status = 'failed'::text) AND (a.error_source = 'upstream'::text))) THEN 1
-            ELSE 0
-        END AS upstream_request_count,
-        CASE
-            WHEN ((a.status = 'failed'::text) AND (a.error_source = 'upstream'::text)) THEN 1
-            ELSE 0
-        END AS upstream_error_count,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.input_tokens IS NOT NULL) AND ((a.cache_read_tokens IS NOT NULL) OR (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
-               FROM public.models m
-              WHERE (m.id = t.route_id)
-             LIMIT 1),
-            CASE
-                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
-                ELSE 'inference'::text
-            END) <> 'inference'::text))) THEN
-            CASE
-                WHEN (a.input_tokens > COALESCE(a.cache_read_tokens, (0)::bigint)) THEN (a.input_tokens - COALESCE(a.cache_read_tokens, (0)::bigint))
-                ELSE (0)::bigint
-            END
-            ELSE (0)::bigint
-        END AS input_tokens_sum,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.input_tokens IS NOT NULL) AND ((a.cache_read_tokens IS NOT NULL) OR (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
-               FROM public.models m
-              WHERE (m.id = t.route_id)
-             LIMIT 1),
-            CASE
-                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
-                ELSE 'inference'::text
-            END) <> 'inference'::text))) THEN 1
-            ELSE 0
-        END AS input_tokens_known,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.output_tokens IS NOT NULL)) THEN a.output_tokens
-            ELSE (0)::bigint
-        END AS output_tokens_sum,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.output_tokens IS NOT NULL)) THEN 1
-            ELSE 0
-        END AS output_tokens_known,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.cache_read_tokens IS NOT NULL)) THEN a.cache_read_tokens
-            ELSE (0)::bigint
-        END AS cache_read_tokens_sum,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.cache_read_tokens IS NOT NULL)) THEN 1
-            ELSE 0
-        END AS cache_read_tokens_known,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.cache_write_tokens IS NOT NULL)) THEN a.cache_write_tokens
-            ELSE (0)::bigint
-        END AS cache_write_tokens_sum,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.cache_write_tokens IS NOT NULL)) THEN 1
-            ELSE 0
-        END AS cache_write_tokens_known,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.reasoning_tokens IS NOT NULL)) THEN a.reasoning_tokens
-            ELSE (0)::bigint
-        END AS reasoning_tokens_sum,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.reasoning_tokens IS NOT NULL)) THEN 1
-            ELSE 0
-        END AS reasoning_tokens_known,
-    COALESCE(a.duration_ms, (0)::bigint) AS duration_ms_sum,
-        CASE
-            WHEN (a.duration_ms IS NOT NULL) THEN 1
+            WHEN ((d.kind = ANY (ARRAY['provider'::text, 'worker'::text])) AND (a.duration_ms IS NOT NULL)) THEN 1
             ELSE 0
         END AS duration_ms_count,
         CASE
@@ -3489,50 +3152,22 @@ UNION ALL
             ELSE 0
         END AS successful_attempt_count,
         CASE
-            WHEN ((a.status = 'completed'::text) AND (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
-               FROM public.models m
-              WHERE (m.id = t.route_id)
-             LIMIT 1),
-            CASE
-                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
-                ELSE 'inference'::text
-            END) = 'inference'::text) AND (a.output_tokens IS NOT NULL)) THEN 1
+            WHEN ((a.status = 'completed'::text) AND (a.effective_purpose = 'inference'::text) AND (a.output_tokens IS NOT NULL)) THEN 1
             ELSE 0
         END AS successful_output_known_count,
         CASE
-            WHEN ((a.status = 'completed'::text) AND (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
-               FROM public.models m
-              WHERE (m.id = t.route_id)
-             LIMIT 1),
-            CASE
-                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
-                ELSE 'inference'::text
-            END) = 'inference'::text) AND (a.output_tokens IS NOT NULL) AND (a.duration_ms IS NOT NULL)) THEN 1
+            WHEN ((a.status = 'completed'::text) AND (a.effective_purpose = 'inference'::text) AND (a.output_tokens IS NOT NULL) AND (a.duration_ms IS NOT NULL)) THEN 1
             ELSE 0
         END AS successful_duration_known_count,
         CASE
-            WHEN ((a.status = 'completed'::text) AND (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
-               FROM public.models m
-              WHERE (m.id = t.route_id)
-             LIMIT 1),
-            CASE
-                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
-                ELSE 'inference'::text
-            END) = 'inference'::text)) THEN COALESCE(a.output_tokens, (0)::bigint)
+            WHEN ((a.status = 'completed'::text) AND (a.effective_purpose = 'inference'::text)) THEN COALESCE(a.output_tokens, (0)::bigint)
             ELSE (0)::bigint
         END AS successful_output_sum,
         CASE
-            WHEN ((a.status = 'completed'::text) AND (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
-               FROM public.models m
-              WHERE (m.id = t.route_id)
-             LIMIT 1),
-            CASE
-                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
-                ELSE 'inference'::text
-            END) = 'inference'::text) AND (a.output_tokens IS NOT NULL) AND (a.duration_ms IS NOT NULL)) THEN a.duration_ms
+            WHEN ((a.status = 'completed'::text) AND (a.effective_purpose = 'inference'::text) AND (a.output_tokens IS NOT NULL) AND (a.duration_ms IS NOT NULL)) THEN a.duration_ms
             ELSE (0)::bigint
         END AS successful_duration_sum,
-    t.started_at AS last_used_at,
+    a.started_at AS last_used_at,
         CASE
             WHEN (a.cost_custom_nanos IS NOT NULL) THEN a.cost_custom_nanos
             ELSE (0)::bigint
@@ -3598,456 +3233,94 @@ UNION ALL
             ELSE 0
         END AS audio_duration_known_count,
         CASE
-            WHEN ((a.status = 'completed'::text) AND (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
-               FROM public.models m
-              WHERE (m.id = t.route_id)
-             LIMIT 1),
-            CASE
-                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
-                ELSE 'inference'::text
-            END) <> 'inference'::text)) THEN 1
+            WHEN ((a.status = 'completed'::text) AND (a.effective_purpose <> 'inference'::text)) THEN 1
             ELSE 0
         END AS tps_excluded_attempt_count
-   FROM (public.target_attempt_observations a
-     JOIN public.model_turn_observations t ON ((t.id = a.model_turn_id)))
-  WHERE (a.backend_kind = 'provider'::text)
-UNION ALL
- SELECT 'attempt'::text AS source_kind,
-    a.id AS source_id,
-    'worker'::text AS scope,
-    a.worker_id AS identity,
-    ((t.started_at / 900000) * 900000) AS bucket_start,
-    NULLIF(a.worker_id, ''::text) AS entity_id,
-    COALESCE(NULLIF(a.worker_name, ''::text), a.worker_id) AS label,
-    0 AS request_count,
-    0 AS terminal_request_count,
-    0 AS failed_request_count,
-    0 AS recovered_request_count,
-    0 AS recovery_known_request_count,
-        CASE
-            WHEN ((a.status = 'completed'::text) OR ((a.status = 'failed'::text) AND (a.error_source = 'upstream'::text))) THEN 1
-            ELSE 0
-        END AS upstream_request_count,
-        CASE
-            WHEN ((a.status = 'failed'::text) AND (a.error_source = 'upstream'::text)) THEN 1
-            ELSE 0
-        END AS upstream_error_count,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.input_tokens IS NOT NULL) AND ((a.cache_read_tokens IS NOT NULL) OR (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
-               FROM public.models m
-              WHERE (m.id = t.route_id)
-             LIMIT 1),
-            CASE
-                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
-                ELSE 'inference'::text
-            END) <> 'inference'::text))) THEN
-            CASE
-                WHEN (a.input_tokens > COALESCE(a.cache_read_tokens, (0)::bigint)) THEN (a.input_tokens - COALESCE(a.cache_read_tokens, (0)::bigint))
-                ELSE (0)::bigint
-            END
-            ELSE (0)::bigint
-        END AS input_tokens_sum,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.input_tokens IS NOT NULL) AND ((a.cache_read_tokens IS NOT NULL) OR (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
-               FROM public.models m
-              WHERE (m.id = t.route_id)
-             LIMIT 1),
-            CASE
-                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
-                ELSE 'inference'::text
-            END) <> 'inference'::text))) THEN 1
-            ELSE 0
-        END AS input_tokens_known,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.output_tokens IS NOT NULL)) THEN a.output_tokens
-            ELSE (0)::bigint
-        END AS output_tokens_sum,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.output_tokens IS NOT NULL)) THEN 1
-            ELSE 0
-        END AS output_tokens_known,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.cache_read_tokens IS NOT NULL)) THEN a.cache_read_tokens
-            ELSE (0)::bigint
-        END AS cache_read_tokens_sum,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.cache_read_tokens IS NOT NULL)) THEN 1
-            ELSE 0
-        END AS cache_read_tokens_known,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.cache_write_tokens IS NOT NULL)) THEN a.cache_write_tokens
-            ELSE (0)::bigint
-        END AS cache_write_tokens_sum,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.cache_write_tokens IS NOT NULL)) THEN 1
-            ELSE 0
-        END AS cache_write_tokens_known,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.reasoning_tokens IS NOT NULL)) THEN a.reasoning_tokens
-            ELSE (0)::bigint
-        END AS reasoning_tokens_sum,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.reasoning_tokens IS NOT NULL)) THEN 1
-            ELSE 0
-        END AS reasoning_tokens_known,
-    COALESCE(a.duration_ms, (0)::bigint) AS duration_ms_sum,
-        CASE
-            WHEN (a.duration_ms IS NOT NULL) THEN 1
-            ELSE 0
-        END AS duration_ms_count,
-        CASE
-            WHEN (a.status = 'completed'::text) THEN COALESCE(a.first_token_ms, (0)::bigint)
-            ELSE (0)::bigint
-        END AS first_token_ms_sum,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.first_token_ms IS NOT NULL)) THEN 1
-            ELSE 0
-        END AS first_token_ms_count,
-        CASE
-            WHEN (a.status = 'completed'::text) THEN 1
-            ELSE 0
-        END AS successful_attempt_count,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
-               FROM public.models m
-              WHERE (m.id = t.route_id)
-             LIMIT 1),
-            CASE
-                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
-                ELSE 'inference'::text
-            END) = 'inference'::text) AND (a.output_tokens IS NOT NULL)) THEN 1
-            ELSE 0
-        END AS successful_output_known_count,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
-               FROM public.models m
-              WHERE (m.id = t.route_id)
-             LIMIT 1),
-            CASE
-                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
-                ELSE 'inference'::text
-            END) = 'inference'::text) AND (a.output_tokens IS NOT NULL) AND (a.duration_ms IS NOT NULL)) THEN 1
-            ELSE 0
-        END AS successful_duration_known_count,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
-               FROM public.models m
-              WHERE (m.id = t.route_id)
-             LIMIT 1),
-            CASE
-                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
-                ELSE 'inference'::text
-            END) = 'inference'::text)) THEN COALESCE(a.output_tokens, (0)::bigint)
-            ELSE (0)::bigint
-        END AS successful_output_sum,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
-               FROM public.models m
-              WHERE (m.id = t.route_id)
-             LIMIT 1),
-            CASE
-                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
-                ELSE 'inference'::text
-            END) = 'inference'::text) AND (a.output_tokens IS NOT NULL) AND (a.duration_ms IS NOT NULL)) THEN a.duration_ms
-            ELSE (0)::bigint
-        END AS successful_duration_sum,
-    t.started_at AS last_used_at,
-        CASE
-            WHEN (a.cost_custom_nanos IS NOT NULL) THEN a.cost_custom_nanos
-            ELSE (0)::bigint
-        END AS cost_custom_nanos,
-        CASE
-            WHEN (a.cost_custom_nanos IS NULL) THEN COALESCE(a.cost_usd_nanos, (0)::bigint)
-            ELSE (0)::bigint
-        END AS cost_usd_unconverted_nanos,
-        CASE
-            WHEN (a.cost_usd_nanos IS NOT NULL) THEN 1
-            ELSE 0
-        END AS cost_known_count,
-        CASE
-            WHEN ((a.status <> 'running'::text) AND (a.cost_basis IS NOT NULL) AND (a.cost_usd_nanos IS NULL)) THEN 1
-            ELSE 0
-        END AS cost_unknown_count,
-        CASE
-            WHEN ((a.cost_basis = 'usage'::text) AND (a.cost_custom_nanos IS NOT NULL)) THEN a.cost_custom_nanos
-            ELSE (0)::bigint
-        END AS payg_cost_custom_nanos,
-        CASE
-            WHEN ((a.cost_basis = 'usage'::text) AND (a.cost_custom_nanos IS NULL)) THEN COALESCE(a.cost_usd_nanos, (0)::bigint)
-            ELSE (0)::bigint
-        END AS payg_cost_usd_unconverted_nanos,
-        CASE
-            WHEN ((a.cost_basis = 'usage'::text) AND (a.cost_usd_nanos IS NOT NULL)) THEN 1
-            ELSE 0
-        END AS payg_cost_known_count,
-        CASE
-            WHEN ((a.status <> 'running'::text) AND (a.cost_basis = 'usage'::text) AND (a.cost_usd_nanos IS NULL)) THEN 1
-            ELSE 0
-        END AS payg_cost_unknown_count,
-        CASE
-            WHEN ((a.billing_state = 'charged'::text) AND (a.billing_custom_nanos IS NOT NULL)) THEN a.billing_custom_nanos
-            ELSE (0)::bigint
-        END AS billing_custom_nanos,
-        CASE
-            WHEN ((a.billing_state = 'charged'::text) AND (a.billing_custom_nanos IS NULL)) THEN COALESCE(a.billing_usd_nanos, (0)::bigint)
-            ELSE (0)::bigint
-        END AS billing_usd_unconverted_nanos,
-        CASE
-            WHEN (a.billing_state = 'charged'::text) THEN 1
-            ELSE 0
-        END AS billing_charged_count,
-        CASE
-            WHEN (a.billing_state = 'unknown'::text) THEN 1
-            ELSE 0
-        END AS billing_unknown_count,
-        CASE
-            WHEN (a.status = 'completed'::text) THEN COALESCE(a.image_count, (0)::bigint)
-            ELSE (0)::bigint
-        END AS image_count_sum,
-        CASE
-            WHEN (a.status = 'completed'::text) THEN COALESCE(a.input_characters, (0)::bigint)
-            ELSE (0)::bigint
-        END AS input_characters_sum,
-        CASE
-            WHEN (a.status = 'completed'::text) THEN COALESCE(a.audio_duration_ms, (0)::bigint)
-            ELSE (0)::bigint
-        END AS audio_duration_ms_sum,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.audio_duration_ms IS NOT NULL)) THEN 1
-            ELSE 0
-        END AS audio_duration_known_count,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
-               FROM public.models m
-              WHERE (m.id = t.route_id)
-             LIMIT 1),
-            CASE
-                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
-                ELSE 'inference'::text
-            END) <> 'inference'::text)) THEN 1
-            ELSE 0
-        END AS tps_excluded_attempt_count
-   FROM (public.target_attempt_observations a
-     JOIN public.model_turn_observations t ON ((t.id = a.model_turn_id)))
-  WHERE (a.backend_kind = 'worker'::text)
-UNION ALL
- SELECT 'attempt'::text AS source_kind,
-    a.id AS source_id,
-    'project'::text AS scope,
-    COALESCE(NULLIF(a.project_id, ''::text), t.project_id) AS identity,
-    ((t.started_at / 900000) * 900000) AS bucket_start,
-    COALESCE(NULLIF(a.project_id, ''::text), t.project_id) AS entity_id,
-    COALESCE(NULLIF(t.project_name, ''::text), ( SELECT p.name
-           FROM public.projects p
-          WHERE (p.id = COALESCE(NULLIF(a.project_id, ''::text), t.project_id))), COALESCE(NULLIF(a.project_id, ''::text), t.project_id)) AS label,
-    0 AS request_count,
-    0 AS terminal_request_count,
-    0 AS failed_request_count,
-    0 AS recovered_request_count,
-    0 AS recovery_known_request_count,
-        CASE
-            WHEN ((a.status = 'completed'::text) OR ((a.status = 'failed'::text) AND (a.error_source = 'upstream'::text))) THEN 1
-            ELSE 0
-        END AS upstream_request_count,
-        CASE
-            WHEN ((a.status = 'failed'::text) AND (a.error_source = 'upstream'::text)) THEN 1
-            ELSE 0
-        END AS upstream_error_count,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.input_tokens IS NOT NULL) AND ((a.cache_read_tokens IS NOT NULL) OR (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
-               FROM public.models m
-              WHERE (m.id = t.route_id)
-             LIMIT 1),
-            CASE
-                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
-                ELSE 'inference'::text
-            END) <> 'inference'::text))) THEN
-            CASE
-                WHEN (a.input_tokens > COALESCE(a.cache_read_tokens, (0)::bigint)) THEN (a.input_tokens - COALESCE(a.cache_read_tokens, (0)::bigint))
-                ELSE (0)::bigint
-            END
-            ELSE (0)::bigint
-        END AS input_tokens_sum,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.input_tokens IS NOT NULL) AND ((a.cache_read_tokens IS NOT NULL) OR (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
-               FROM public.models m
-              WHERE (m.id = t.route_id)
-             LIMIT 1),
-            CASE
-                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
-                ELSE 'inference'::text
-            END) <> 'inference'::text))) THEN 1
-            ELSE 0
-        END AS input_tokens_known,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.output_tokens IS NOT NULL)) THEN a.output_tokens
-            ELSE (0)::bigint
-        END AS output_tokens_sum,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.output_tokens IS NOT NULL)) THEN 1
-            ELSE 0
-        END AS output_tokens_known,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.cache_read_tokens IS NOT NULL)) THEN a.cache_read_tokens
-            ELSE (0)::bigint
-        END AS cache_read_tokens_sum,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.cache_read_tokens IS NOT NULL)) THEN 1
-            ELSE 0
-        END AS cache_read_tokens_known,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.cache_write_tokens IS NOT NULL)) THEN a.cache_write_tokens
-            ELSE (0)::bigint
-        END AS cache_write_tokens_sum,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.cache_write_tokens IS NOT NULL)) THEN 1
-            ELSE 0
-        END AS cache_write_tokens_known,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.reasoning_tokens IS NOT NULL)) THEN a.reasoning_tokens
-            ELSE (0)::bigint
-        END AS reasoning_tokens_sum,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.reasoning_tokens IS NOT NULL)) THEN 1
-            ELSE 0
-        END AS reasoning_tokens_known,
-    0 AS duration_ms_sum,
-    0 AS duration_ms_count,
-        CASE
-            WHEN (a.status = 'completed'::text) THEN COALESCE(a.first_token_ms, (0)::bigint)
-            ELSE (0)::bigint
-        END AS first_token_ms_sum,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.first_token_ms IS NOT NULL)) THEN 1
-            ELSE 0
-        END AS first_token_ms_count,
-        CASE
-            WHEN (a.status = 'completed'::text) THEN 1
-            ELSE 0
-        END AS successful_attempt_count,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
-               FROM public.models m
-              WHERE (m.id = t.route_id)
-             LIMIT 1),
-            CASE
-                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
-                ELSE 'inference'::text
-            END) = 'inference'::text) AND (a.output_tokens IS NOT NULL)) THEN 1
-            ELSE 0
-        END AS successful_output_known_count,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
-               FROM public.models m
-              WHERE (m.id = t.route_id)
-             LIMIT 1),
-            CASE
-                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
-                ELSE 'inference'::text
-            END) = 'inference'::text) AND (a.output_tokens IS NOT NULL) AND (a.duration_ms IS NOT NULL)) THEN 1
-            ELSE 0
-        END AS successful_duration_known_count,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
-               FROM public.models m
-              WHERE (m.id = t.route_id)
-             LIMIT 1),
-            CASE
-                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
-                ELSE 'inference'::text
-            END) = 'inference'::text)) THEN COALESCE(a.output_tokens, (0)::bigint)
-            ELSE (0)::bigint
-        END AS successful_output_sum,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
-               FROM public.models m
-              WHERE (m.id = t.route_id)
-             LIMIT 1),
-            CASE
-                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
-                ELSE 'inference'::text
-            END) = 'inference'::text) AND (a.output_tokens IS NOT NULL) AND (a.duration_ms IS NOT NULL)) THEN a.duration_ms
-            ELSE (0)::bigint
-        END AS successful_duration_sum,
-    t.started_at AS last_used_at,
-        CASE
-            WHEN (a.cost_custom_nanos IS NOT NULL) THEN a.cost_custom_nanos
-            ELSE (0)::bigint
-        END AS cost_custom_nanos,
-        CASE
-            WHEN (a.cost_custom_nanos IS NULL) THEN COALESCE(a.cost_usd_nanos, (0)::bigint)
-            ELSE (0)::bigint
-        END AS cost_usd_unconverted_nanos,
-        CASE
-            WHEN (a.cost_usd_nanos IS NOT NULL) THEN 1
-            ELSE 0
-        END AS cost_known_count,
-        CASE
-            WHEN ((a.status <> 'running'::text) AND (a.cost_basis IS NOT NULL) AND (a.cost_usd_nanos IS NULL)) THEN 1
-            ELSE 0
-        END AS cost_unknown_count,
-        CASE
-            WHEN ((a.cost_basis = 'usage'::text) AND (a.cost_custom_nanos IS NOT NULL)) THEN a.cost_custom_nanos
-            ELSE (0)::bigint
-        END AS payg_cost_custom_nanos,
-        CASE
-            WHEN ((a.cost_basis = 'usage'::text) AND (a.cost_custom_nanos IS NULL)) THEN COALESCE(a.cost_usd_nanos, (0)::bigint)
-            ELSE (0)::bigint
-        END AS payg_cost_usd_unconverted_nanos,
-        CASE
-            WHEN ((a.cost_basis = 'usage'::text) AND (a.cost_usd_nanos IS NOT NULL)) THEN 1
-            ELSE 0
-        END AS payg_cost_known_count,
-        CASE
-            WHEN ((a.status <> 'running'::text) AND (a.cost_basis = 'usage'::text) AND (a.cost_usd_nanos IS NULL)) THEN 1
-            ELSE 0
-        END AS payg_cost_unknown_count,
-        CASE
-            WHEN ((a.billing_state = 'charged'::text) AND (a.billing_custom_nanos IS NOT NULL)) THEN a.billing_custom_nanos
-            ELSE (0)::bigint
-        END AS billing_custom_nanos,
-        CASE
-            WHEN ((a.billing_state = 'charged'::text) AND (a.billing_custom_nanos IS NULL)) THEN COALESCE(a.billing_usd_nanos, (0)::bigint)
-            ELSE (0)::bigint
-        END AS billing_usd_unconverted_nanos,
-        CASE
-            WHEN (a.billing_state = 'charged'::text) THEN 1
-            ELSE 0
-        END AS billing_charged_count,
-        CASE
-            WHEN (a.billing_state = 'unknown'::text) THEN 1
-            ELSE 0
-        END AS billing_unknown_count,
-        CASE
-            WHEN (a.status = 'completed'::text) THEN COALESCE(a.image_count, (0)::bigint)
-            ELSE (0)::bigint
-        END AS image_count_sum,
-        CASE
-            WHEN (a.status = 'completed'::text) THEN COALESCE(a.input_characters, (0)::bigint)
-            ELSE (0)::bigint
-        END AS input_characters_sum,
-        CASE
-            WHEN (a.status = 'completed'::text) THEN COALESCE(a.audio_duration_ms, (0)::bigint)
-            ELSE (0)::bigint
-        END AS audio_duration_ms_sum,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (a.audio_duration_ms IS NOT NULL)) THEN 1
-            ELSE 0
-        END AS audio_duration_known_count,
-        CASE
-            WHEN ((a.status = 'completed'::text) AND (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
-               FROM public.models m
-              WHERE (m.id = t.route_id)
-             LIMIT 1),
-            CASE
-                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
-                ELSE 'inference'::text
-            END) <> 'inference'::text)) THEN 1
-            ELSE 0
-        END AS tps_excluded_attempt_count
-   FROM (public.target_attempt_observations a
-     JOIN public.model_turn_observations t ON ((t.id = a.model_turn_id)))
-  WHERE ((COALESCE(NULLIF(a.project_id, ''::text), t.project_id) IS NOT NULL) AND (COALESCE(NULLIF(a.project_id, ''::text), t.project_id) <> ''::text));
+   FROM (( SELECT a_1.id,
+            a_1.status,
+            a_1.error_source,
+            a_1.backend_kind,
+            a_1.provider_id,
+            a_1.provider_name,
+            a_1.worker_id,
+            a_1.worker_name,
+            a_1.first_token_ms,
+            a_1.duration_ms,
+            a_1.input_tokens,
+            a_1.output_tokens,
+            a_1.cache_read_tokens,
+            a_1.cache_write_tokens,
+            a_1.reasoning_tokens,
+            a_1.cost_custom_nanos,
+            a_1.cost_usd_nanos,
+            a_1.cost_basis,
+            a_1.billing_custom_nanos,
+            a_1.billing_usd_nanos,
+            a_1.billing_state,
+            a_1.image_count,
+            a_1.input_characters,
+            a_1.audio_duration_ms,
+            COALESCE(NULLIF(a_1.project_id, ''::text), mt.project_id) AS project_id,
+            mt.project_name,
+            mt.api_key_id,
+            mt.api_key_name,
+            mt.route_id,
+            mt.started_at,
+            mt.model_display_name,
+            COALESCE(a_1.route_purpose, mt.route_purpose, ( SELECT m.purpose
+                   FROM public.models m
+                  WHERE (m.id = mt.route_id)
+                 LIMIT 1),
+                CASE
+                    WHEN (((a_1.image_count IS NOT NULL) OR (a_1.input_characters IS NOT NULL) OR (a_1.audio_duration_ms IS NOT NULL)) AND (a_1.input_tokens IS NULL) AND (a_1.output_tokens IS NULL)) THEN 'non_inference'::text
+                    ELSE 'inference'::text
+                END) AS effective_purpose
+           FROM (public.target_attempt_observations a_1
+             JOIN public.model_turn_observations mt ON ((mt.id = a_1.model_turn_id)))) a
+     CROSS JOIN dimensions d)
+  WHERE (((d.kind <> ALL (ARRAY['project'::text, 'project_key'::text])) OR (a.project_id <> ''::text)) AND ((d.kind <> ALL (ARRAY['provider'::text, 'worker'::text])) OR (d.kind = a.backend_kind)) AND ((a.status <> 'running'::text) OR (a.duration_ms IS NOT NULL) OR (a.cost_usd_nanos IS NOT NULL) OR (a.cost_custom_nanos IS NOT NULL) OR (a.billing_state = ANY (ARRAY['charged'::text, 'unknown'::text]))));
+
+
+--
+-- Name: stats_usage_batch; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.stats_usage_batch (
+    id integer NOT NULL,
+    guard integer GENERATED ALWAYS AS (0) STORED,
+    CONSTRAINT stats_usage_batch_id_check CHECK ((id = 1))
+);
+
+
+--
+-- Name: stats_usage_batch_sources; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.stats_usage_batch_sources (
+    batch_xid bigint DEFAULT txid_current() NOT NULL,
+    ordinal bigint NOT NULL,
+    source_kind text NOT NULL,
+    source_id text NOT NULL,
+    scope text DEFAULT ''::text NOT NULL,
+    identity text DEFAULT ''::text NOT NULL,
+    bucket_start bigint DEFAULT 0 NOT NULL,
+    label text,
+    guard integer GENERATED ALWAYS AS (0) STORED
+);
+
+
+--
+-- Name: stats_usage_batch_sources_ordinal_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+ALTER TABLE public.stats_usage_batch_sources ALTER COLUMN ordinal ADD GENERATED BY DEFAULT AS IDENTITY (
+    SEQUENCE NAME public.stats_usage_batch_sources_ordinal_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
 
 
 --
@@ -4262,14 +3535,34 @@ CREATE VIEW public.stats_usage_run_recovery_source AS
 --
 
 CREATE VIEW public.stats_usage_run_source AS
+ WITH dimensions(kind) AS (
+         VALUES ('global'::text), ('api_key'::text), ('project'::text)
+        )
  SELECT 'run'::text AS source_kind,
     r.id AS source_id,
-    'global'::text AS scope,
-    ''::text AS identity,
+    d.kind AS scope,
+        CASE d.kind
+            WHEN 'global'::text THEN ''::text
+            WHEN 'api_key'::text THEN i.api_key_id
+            ELSE i.project_id
+        END AS identity,
     ((r.started_at / 900000) * 900000) AS bucket_start,
-    NULL::text AS entity_id,
-    ''::text AS label,
-    1 AS request_count,
+        CASE d.kind
+            WHEN 'api_key'::text THEN i.api_key_id
+            WHEN 'project'::text THEN i.project_id
+            ELSE NULL::text
+        END AS entity_id,
+        CASE d.kind
+            WHEN 'global'::text THEN ''::text
+            WHEN 'api_key'::text THEN COALESCE(NULLIF(i.api_key_name, ''::text), i.api_key_id)
+            ELSE COALESCE(NULLIF(i.project_name, ''::text), ( SELECT p.name
+               FROM public.projects p
+              WHERE (p.id = i.project_id)), i.project_id)
+        END AS label,
+        CASE
+            WHEN (d.kind = 'global'::text) THEN 1
+            ELSE 0
+        END AS request_count,
         CASE
             WHEN ((r.status = ANY (ARRAY['completed'::text, 'failed'::text, 'waiting_client'::text, 'superseded'::text])) AND (r.finished_at IS NOT NULL) AND ((r.failure_json IS NOT NULL) OR (COALESCE(r.terminal_reason, ''::text) <> ALL (ARRAY['cancelled'::text, 'client_disconnected'::text, 'websocket_delivery_dropped'::text, 'request_aborted'::text]))) AND (NOT r.rejected_before_target)) THEN 1
             ELSE 0
@@ -4319,16 +3612,23 @@ CREATE VIEW public.stats_usage_run_source AS
     0 AS audio_duration_ms_sum,
     0 AS audio_duration_known_count,
     0 AS tps_excluded_attempt_count
-   FROM (public.inference_run_observations r
-     JOIN public.stats_usage_run_recovery_source recovery ON ((recovery.run_id = r.id)))
+   FROM (((public.inference_run_observations r
+     CROSS JOIN LATERAL ( SELECT stats_usage_run_recovery_source.recovered_request_count,
+            stats_usage_run_recovery_source.recovery_known_request_count
+           FROM public.stats_usage_run_recovery_source
+          WHERE (stats_usage_run_recovery_source.run_id = r.id)
+         OFFSET 0) recovery)
+     LEFT JOIN public.interaction_observations i ON ((i.id = r.interaction_id)))
+     CROSS JOIN dimensions d)
+  WHERE ((d.kind = 'global'::text) OR ((((d.kind = 'api_key'::text) AND (i.api_key_id <> ''::text)) OR ((d.kind = 'project'::text) AND (i.project_id <> ''::text))) AND (r.status = ANY (ARRAY['completed'::text, 'failed'::text, 'waiting_client'::text, 'superseded'::text])) AND (r.finished_at IS NOT NULL) AND ((r.failure_json IS NOT NULL) OR (COALESCE(r.terminal_reason, ''::text) <> ALL (ARRAY['cancelled'::text, 'client_disconnected'::text, 'websocket_delivery_dropped'::text, 'request_aborted'::text]))) AND (NOT r.rejected_before_target)))
 UNION ALL
  SELECT 'run'::text AS source_kind,
     r.id AS source_id,
-    'provider'::text AS scope,
-    p.provider_id AS identity,
+    a.backend_kind AS scope,
+    a.backend_id AS identity,
     ((r.started_at / 900000) * 900000) AS bucket_start,
-    NULLIF(p.provider_id, ''::text) AS entity_id,
-    COALESCE(NULLIF(p.provider_name, ''::text), p.provider_id) AS label,
+    NULLIF(a.backend_id, ''::text) AS entity_id,
+    COALESCE(NULLIF(max(a.backend_name), ''::text), a.backend_id) AS label,
     1 AS request_count,
     0 AS terminal_request_count,
     0 AS failed_request_count,
@@ -4375,190 +3675,18 @@ UNION ALL
     0 AS tps_excluded_attempt_count
    FROM (public.inference_run_observations r
      JOIN ( SELECT target_attempt_observations.run_id,
-            target_attempt_observations.provider_id,
-            max(target_attempt_observations.provider_name) AS provider_name
+            target_attempt_observations.backend_kind,
+                CASE target_attempt_observations.backend_kind
+                    WHEN 'provider'::text THEN target_attempt_observations.provider_id
+                    ELSE target_attempt_observations.worker_id
+                END AS backend_id,
+                CASE target_attempt_observations.backend_kind
+                    WHEN 'provider'::text THEN target_attempt_observations.provider_name
+                    ELSE target_attempt_observations.worker_name
+                END AS backend_name
            FROM public.target_attempt_observations
-          WHERE (target_attempt_observations.backend_kind = 'provider'::text)
-          GROUP BY target_attempt_observations.run_id, target_attempt_observations.provider_id) p ON ((p.run_id = r.id)))
-UNION ALL
- SELECT 'run'::text AS source_kind,
-    r.id AS source_id,
-    'worker'::text AS scope,
-    w.worker_id AS identity,
-    ((r.started_at / 900000) * 900000) AS bucket_start,
-    NULLIF(w.worker_id, ''::text) AS entity_id,
-    COALESCE(NULLIF(w.worker_name, ''::text), w.worker_id) AS label,
-    1 AS request_count,
-    0 AS terminal_request_count,
-    0 AS failed_request_count,
-    0 AS recovered_request_count,
-    0 AS recovery_known_request_count,
-    0 AS upstream_request_count,
-    0 AS upstream_error_count,
-    0 AS input_tokens_sum,
-    0 AS input_tokens_known,
-    0 AS output_tokens_sum,
-    0 AS output_tokens_known,
-    0 AS cache_read_tokens_sum,
-    0 AS cache_read_tokens_known,
-    0 AS cache_write_tokens_sum,
-    0 AS cache_write_tokens_known,
-    0 AS reasoning_tokens_sum,
-    0 AS reasoning_tokens_known,
-    0 AS duration_ms_sum,
-    0 AS duration_ms_count,
-    0 AS first_token_ms_sum,
-    0 AS first_token_ms_count,
-    0 AS successful_attempt_count,
-    0 AS successful_output_known_count,
-    0 AS successful_duration_known_count,
-    0 AS successful_output_sum,
-    0 AS successful_duration_sum,
-    r.started_at AS last_used_at,
-    0 AS cost_custom_nanos,
-    0 AS cost_usd_unconverted_nanos,
-    0 AS cost_known_count,
-    0 AS cost_unknown_count,
-    0 AS payg_cost_custom_nanos,
-    0 AS payg_cost_usd_unconverted_nanos,
-    0 AS payg_cost_known_count,
-    0 AS payg_cost_unknown_count,
-    0 AS billing_custom_nanos,
-    0 AS billing_usd_unconverted_nanos,
-    0 AS billing_charged_count,
-    0 AS billing_unknown_count,
-    0 AS image_count_sum,
-    0 AS input_characters_sum,
-    0 AS audio_duration_ms_sum,
-    0 AS audio_duration_known_count,
-    0 AS tps_excluded_attempt_count
-   FROM (public.inference_run_observations r
-     JOIN ( SELECT target_attempt_observations.run_id,
-            target_attempt_observations.worker_id,
-            max(target_attempt_observations.worker_name) AS worker_name
-           FROM public.target_attempt_observations
-          WHERE (target_attempt_observations.backend_kind = 'worker'::text)
-          GROUP BY target_attempt_observations.run_id, target_attempt_observations.worker_id) w ON ((w.run_id = r.id)))
-UNION ALL
- SELECT 'run'::text AS source_kind,
-    r.id AS source_id,
-    'api_key'::text AS scope,
-    i.api_key_id AS identity,
-    ((r.started_at / 900000) * 900000) AS bucket_start,
-    i.api_key_id AS entity_id,
-    COALESCE(NULLIF(i.api_key_name, ''::text), i.api_key_id) AS label,
-    0 AS request_count,
-    1 AS terminal_request_count,
-        CASE
-            WHEN (r.status = 'failed'::text) THEN 1
-            ELSE 0
-        END AS failed_request_count,
-    recovery.recovered_request_count,
-    recovery.recovery_known_request_count,
-    0 AS upstream_request_count,
-    0 AS upstream_error_count,
-    0 AS input_tokens_sum,
-    0 AS input_tokens_known,
-    0 AS output_tokens_sum,
-    0 AS output_tokens_known,
-    0 AS cache_read_tokens_sum,
-    0 AS cache_read_tokens_known,
-    0 AS cache_write_tokens_sum,
-    0 AS cache_write_tokens_known,
-    0 AS reasoning_tokens_sum,
-    0 AS reasoning_tokens_known,
-    0 AS duration_ms_sum,
-    0 AS duration_ms_count,
-    0 AS first_token_ms_sum,
-    0 AS first_token_ms_count,
-    0 AS successful_attempt_count,
-    0 AS successful_output_known_count,
-    0 AS successful_duration_known_count,
-    0 AS successful_output_sum,
-    0 AS successful_duration_sum,
-    r.started_at AS last_used_at,
-    0 AS cost_custom_nanos,
-    0 AS cost_usd_unconverted_nanos,
-    0 AS cost_known_count,
-    0 AS cost_unknown_count,
-    0 AS payg_cost_custom_nanos,
-    0 AS payg_cost_usd_unconverted_nanos,
-    0 AS payg_cost_known_count,
-    0 AS payg_cost_unknown_count,
-    0 AS billing_custom_nanos,
-    0 AS billing_usd_unconverted_nanos,
-    0 AS billing_charged_count,
-    0 AS billing_unknown_count,
-    0 AS image_count_sum,
-    0 AS input_characters_sum,
-    0 AS audio_duration_ms_sum,
-    0 AS audio_duration_known_count,
-    0 AS tps_excluded_attempt_count
-   FROM ((public.inference_run_observations r
-     JOIN public.interaction_observations i ON ((i.id = r.interaction_id)))
-     JOIN public.stats_usage_run_recovery_source recovery ON ((recovery.run_id = r.id)))
-  WHERE ((i.api_key_id IS NOT NULL) AND (i.api_key_id <> ''::text) AND (r.status = ANY (ARRAY['completed'::text, 'failed'::text, 'waiting_client'::text, 'superseded'::text])) AND (r.finished_at IS NOT NULL) AND ((r.failure_json IS NOT NULL) OR (COALESCE(r.terminal_reason, ''::text) <> ALL (ARRAY['cancelled'::text, 'client_disconnected'::text, 'websocket_delivery_dropped'::text, 'request_aborted'::text]))) AND (NOT r.rejected_before_target))
-UNION ALL
- SELECT 'run'::text AS source_kind,
-    r.id AS source_id,
-    'project'::text AS scope,
-    i.project_id AS identity,
-    ((r.started_at / 900000) * 900000) AS bucket_start,
-    i.project_id AS entity_id,
-    COALESCE(NULLIF(i.project_name, ''::text), ( SELECT p.name
-           FROM public.projects p
-          WHERE (p.id = i.project_id)), i.project_id) AS label,
-    0 AS request_count,
-    1 AS terminal_request_count,
-        CASE
-            WHEN (r.status = 'failed'::text) THEN 1
-            ELSE 0
-        END AS failed_request_count,
-    recovery.recovered_request_count,
-    recovery.recovery_known_request_count,
-    0 AS upstream_request_count,
-    0 AS upstream_error_count,
-    0 AS input_tokens_sum,
-    0 AS input_tokens_known,
-    0 AS output_tokens_sum,
-    0 AS output_tokens_known,
-    0 AS cache_read_tokens_sum,
-    0 AS cache_read_tokens_known,
-    0 AS cache_write_tokens_sum,
-    0 AS cache_write_tokens_known,
-    0 AS reasoning_tokens_sum,
-    0 AS reasoning_tokens_known,
-    0 AS duration_ms_sum,
-    0 AS duration_ms_count,
-    0 AS first_token_ms_sum,
-    0 AS first_token_ms_count,
-    0 AS successful_attempt_count,
-    0 AS successful_output_known_count,
-    0 AS successful_duration_known_count,
-    0 AS successful_output_sum,
-    0 AS successful_duration_sum,
-    r.started_at AS last_used_at,
-    0 AS cost_custom_nanos,
-    0 AS cost_usd_unconverted_nanos,
-    0 AS cost_known_count,
-    0 AS cost_unknown_count,
-    0 AS payg_cost_custom_nanos,
-    0 AS payg_cost_usd_unconverted_nanos,
-    0 AS payg_cost_known_count,
-    0 AS payg_cost_unknown_count,
-    0 AS billing_custom_nanos,
-    0 AS billing_usd_unconverted_nanos,
-    0 AS billing_charged_count,
-    0 AS billing_unknown_count,
-    0 AS image_count_sum,
-    0 AS input_characters_sum,
-    0 AS audio_duration_ms_sum,
-    0 AS audio_duration_known_count,
-    0 AS tps_excluded_attempt_count
-   FROM ((public.inference_run_observations r
-     JOIN public.interaction_observations i ON ((i.id = r.interaction_id)))
-     JOIN public.stats_usage_run_recovery_source recovery ON ((recovery.run_id = r.id)))
-  WHERE ((i.project_id IS NOT NULL) AND (i.project_id <> ''::text) AND (r.status = ANY (ARRAY['completed'::text, 'failed'::text, 'waiting_client'::text, 'superseded'::text])) AND (r.finished_at IS NOT NULL) AND ((r.failure_json IS NOT NULL) OR (COALESCE(r.terminal_reason, ''::text) <> ALL (ARRAY['cancelled'::text, 'client_disconnected'::text, 'websocket_delivery_dropped'::text, 'request_aborted'::text]))) AND (NOT r.rejected_before_target));
+          WHERE (target_attempt_observations.backend_kind = ANY (ARRAY['provider'::text, 'worker'::text]))) a ON ((a.run_id = r.id)))
+  GROUP BY r.id, r.started_at, a.backend_kind, a.backend_id;
 
 
 --
@@ -4566,129 +3694,40 @@ UNION ALL
 --
 
 CREATE VIEW public.stats_usage_turn_source AS
+ WITH dimensions(kind) AS (
+         VALUES ('global'::text), ('model'::text), ('api_key'::text), ('project_key'::text), ('project'::text)
+        )
  SELECT 'turn'::text AS source_kind,
     t.id AS source_id,
-    'global'::text AS scope,
-    ''::text AS identity,
-    ((t.started_at / 900000) * 900000) AS bucket_start,
-    NULL::text AS entity_id,
-    ''::text AS label,
-    0 AS request_count,
-    0 AS terminal_request_count,
-    0 AS failed_request_count,
-    0 AS recovered_request_count,
-    0 AS recovery_known_request_count,
-    0 AS upstream_request_count,
-    0 AS upstream_error_count,
-    0 AS input_tokens_sum,
-    0 AS input_tokens_known,
-    0 AS output_tokens_sum,
-    0 AS output_tokens_known,
-    0 AS cache_read_tokens_sum,
-    0 AS cache_read_tokens_known,
-    0 AS cache_write_tokens_sum,
-    0 AS cache_write_tokens_known,
-    0 AS reasoning_tokens_sum,
-    0 AS reasoning_tokens_known,
-    COALESCE((t.finished_at - t.started_at), (0)::bigint) AS duration_ms_sum,
-        CASE
-            WHEN (t.finished_at IS NOT NULL) THEN 1
-            ELSE 0
-        END AS duration_ms_count,
-    0 AS first_token_ms_sum,
-    0 AS first_token_ms_count,
-    0 AS successful_attempt_count,
-    0 AS successful_output_known_count,
-    0 AS successful_duration_known_count,
-    0 AS successful_output_sum,
-    0 AS successful_duration_sum,
-    t.started_at AS last_used_at,
-    0 AS cost_custom_nanos,
-    0 AS cost_usd_unconverted_nanos,
-    0 AS cost_known_count,
-    0 AS cost_unknown_count,
-    0 AS payg_cost_custom_nanos,
-    0 AS payg_cost_usd_unconverted_nanos,
-    0 AS payg_cost_known_count,
-    0 AS payg_cost_unknown_count,
-    0 AS billing_custom_nanos,
-    0 AS billing_usd_unconverted_nanos,
-    0 AS billing_charged_count,
-    0 AS billing_unknown_count,
-    0 AS image_count_sum,
-    0 AS input_characters_sum,
-    0 AS audio_duration_ms_sum,
-    0 AS audio_duration_known_count,
-    0 AS tps_excluded_attempt_count
-   FROM public.model_turn_observations t
-UNION ALL
- SELECT 'turn'::text AS source_kind,
-    t.id AS source_id,
-    'model'::text AS scope,
-    t.route_id AS identity,
-    ((t.started_at / 900000) * 900000) AS bucket_start,
-    NULLIF(t.route_id, ''::text) AS entity_id,
-    COALESCE(NULLIF(t.model_display_name, ''::text), t.route_id) AS label,
-    1 AS request_count,
-    0 AS terminal_request_count,
-    0 AS failed_request_count,
-    0 AS recovered_request_count,
-    0 AS recovery_known_request_count,
-    0 AS upstream_request_count,
-    0 AS upstream_error_count,
-    0 AS input_tokens_sum,
-    0 AS input_tokens_known,
-    0 AS output_tokens_sum,
-    0 AS output_tokens_known,
-    0 AS cache_read_tokens_sum,
-    0 AS cache_read_tokens_known,
-    0 AS cache_write_tokens_sum,
-    0 AS cache_write_tokens_known,
-    0 AS reasoning_tokens_sum,
-    0 AS reasoning_tokens_known,
-    COALESCE((t.finished_at - t.started_at), (0)::bigint) AS duration_ms_sum,
-        CASE
-            WHEN (t.finished_at IS NOT NULL) THEN 1
-            ELSE 0
-        END AS duration_ms_count,
-    0 AS first_token_ms_sum,
-    0 AS first_token_ms_count,
-    0 AS successful_attempt_count,
-    0 AS successful_output_known_count,
-    0 AS successful_duration_known_count,
-    0 AS successful_output_sum,
-    0 AS successful_duration_sum,
-    t.started_at AS last_used_at,
-    0 AS cost_custom_nanos,
-    0 AS cost_usd_unconverted_nanos,
-    0 AS cost_known_count,
-    0 AS cost_unknown_count,
-    0 AS payg_cost_custom_nanos,
-    0 AS payg_cost_usd_unconverted_nanos,
-    0 AS payg_cost_known_count,
-    0 AS payg_cost_unknown_count,
-    0 AS billing_custom_nanos,
-    0 AS billing_usd_unconverted_nanos,
-    0 AS billing_charged_count,
-    0 AS billing_unknown_count,
-    0 AS image_count_sum,
-    0 AS input_characters_sum,
-    0 AS audio_duration_ms_sum,
-    0 AS audio_duration_known_count,
-    0 AS tps_excluded_attempt_count
-   FROM public.model_turn_observations t
-UNION ALL
- SELECT 'turn'::text AS source_kind,
-    t.id AS source_id,
-        CASE
-            WHEN (dimensions.scoped = 1) THEN ('project_api_key:'::text || t.project_id)
-            ELSE 'api_key'::text
+        CASE d.kind
+            WHEN 'project_key'::text THEN ('project_api_key:'::text || t.project_id)
+            ELSE d.kind
         END AS scope,
-    COALESCE(t.api_key_id, ''::text) AS identity,
+        CASE d.kind
+            WHEN 'global'::text THEN ''::text
+            WHEN 'model'::text THEN t.route_id
+            WHEN 'project'::text THEN t.project_id
+            ELSE COALESCE(t.api_key_id, ''::text)
+        END AS identity,
     ((t.started_at / 900000) * 900000) AS bucket_start,
-    t.api_key_id AS entity_id,
-    COALESCE(NULLIF(t.api_key_name, ''::text), t.api_key_id, 'Unknown API Key'::text) AS label,
-    1 AS request_count,
+        CASE d.kind
+            WHEN 'global'::text THEN NULL::text
+            WHEN 'model'::text THEN NULLIF(t.route_id, ''::text)
+            WHEN 'project'::text THEN t.project_id
+            ELSE t.api_key_id
+        END AS entity_id,
+        CASE d.kind
+            WHEN 'global'::text THEN ''::text
+            WHEN 'model'::text THEN COALESCE(NULLIF(t.model_display_name, ''::text), t.route_id)
+            WHEN 'project'::text THEN COALESCE(NULLIF(t.project_name, ''::text), ( SELECT p.name
+               FROM public.projects p
+              WHERE (p.id = t.project_id)), t.project_id)
+            ELSE COALESCE(NULLIF(t.api_key_name, ''::text), t.api_key_id, 'Unknown API Key'::text)
+        END AS label,
+        CASE
+            WHEN (d.kind = 'global'::text) THEN 0
+            ELSE 1
+        END AS request_count,
     0 AS terminal_request_count,
     0 AS failed_request_count,
     0 AS recovered_request_count,
@@ -4736,69 +3775,8 @@ UNION ALL
     0 AS audio_duration_known_count,
     0 AS tps_excluded_attempt_count
    FROM (public.model_turn_observations t
-     CROSS JOIN ( SELECT 0 AS scoped
-        UNION ALL
-         SELECT 1) dimensions)
-  WHERE ((dimensions.scoped = 0) OR (t.project_id <> ''::text))
-UNION ALL
- SELECT 'turn'::text AS source_kind,
-    t.id AS source_id,
-    'project'::text AS scope,
-    t.project_id AS identity,
-    ((t.started_at / 900000) * 900000) AS bucket_start,
-    t.project_id AS entity_id,
-    COALESCE(NULLIF(t.project_name, ''::text), ( SELECT p.name
-           FROM public.projects p
-          WHERE (p.id = t.project_id)), t.project_id) AS label,
-    1 AS request_count,
-    0 AS terminal_request_count,
-    0 AS failed_request_count,
-    0 AS recovered_request_count,
-    0 AS recovery_known_request_count,
-    0 AS upstream_request_count,
-    0 AS upstream_error_count,
-    0 AS input_tokens_sum,
-    0 AS input_tokens_known,
-    0 AS output_tokens_sum,
-    0 AS output_tokens_known,
-    0 AS cache_read_tokens_sum,
-    0 AS cache_read_tokens_known,
-    0 AS cache_write_tokens_sum,
-    0 AS cache_write_tokens_known,
-    0 AS reasoning_tokens_sum,
-    0 AS reasoning_tokens_known,
-    COALESCE((t.finished_at - t.started_at), (0)::bigint) AS duration_ms_sum,
-        CASE
-            WHEN (t.finished_at IS NOT NULL) THEN 1
-            ELSE 0
-        END AS duration_ms_count,
-    0 AS first_token_ms_sum,
-    0 AS first_token_ms_count,
-    0 AS successful_attempt_count,
-    0 AS successful_output_known_count,
-    0 AS successful_duration_known_count,
-    0 AS successful_output_sum,
-    0 AS successful_duration_sum,
-    t.started_at AS last_used_at,
-    0 AS cost_custom_nanos,
-    0 AS cost_usd_unconverted_nanos,
-    0 AS cost_known_count,
-    0 AS cost_unknown_count,
-    0 AS payg_cost_custom_nanos,
-    0 AS payg_cost_usd_unconverted_nanos,
-    0 AS payg_cost_known_count,
-    0 AS payg_cost_unknown_count,
-    0 AS billing_custom_nanos,
-    0 AS billing_usd_unconverted_nanos,
-    0 AS billing_charged_count,
-    0 AS billing_unknown_count,
-    0 AS image_count_sum,
-    0 AS input_characters_sum,
-    0 AS audio_duration_ms_sum,
-    0 AS audio_duration_known_count,
-    0 AS tps_excluded_attempt_count
-   FROM public.model_turn_observations t
-  WHERE ((t.project_id IS NOT NULL) AND (t.project_id <> ''::text));
+     CROSS JOIN dimensions d)
+  WHERE ((d.kind <> ALL (ARRAY['project'::text, 'project_key'::text])) OR (t.project_id <> ''::text));
 
 
 --
@@ -5844,14 +4822,6 @@ ALTER TABLE ONLY public.native_compactions
 
 
 --
--- Name: observation_blocks observation_blocks_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.observation_blocks
-    ADD CONSTRAINT observation_blocks_pkey PRIMARY KEY (sequence);
-
-
---
 -- Name: observation_delivered_markers observation_delivered_markers_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -5889,14 +4859,6 @@ ALTER TABLE ONLY public.observation_pending_tools
 
 ALTER TABLE ONLY public.observation_tail_sources
     ADD CONSTRAINT observation_tail_sources_pkey PRIMARY KEY (run_id);
-
-
---
--- Name: observation_tool_results observation_tool_results_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.observation_tool_results
-    ADD CONSTRAINT observation_tool_results_pkey PRIMARY KEY (sequence, ordinal);
 
 
 --
@@ -6084,19 +5046,35 @@ ALTER TABLE ONLY public.settings
 
 
 --
--- Name: stats_model_breakdown_buckets stats_model_breakdown_buckets_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+-- Name: stats_model_breakdown_archive stats_model_breakdown_buckets_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.stats_model_breakdown_buckets
+ALTER TABLE ONLY public.stats_model_breakdown_archive
     ADD CONSTRAINT stats_model_breakdown_buckets_pkey PRIMARY KEY (filter_scope, filter_id, model_kind, bucket_start, provider_id, model_key);
 
 
 --
--- Name: stats_model_breakdown_checkpoints stats_model_breakdown_checkpoints_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+-- Name: stats_model_facts stats_model_facts_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.stats_model_breakdown_checkpoints
-    ADD CONSTRAINT stats_model_breakdown_checkpoints_pkey PRIMARY KEY (source_kind, source_id, filter_scope, filter_id, model_kind, bucket_start, provider_id, model_key);
+ALTER TABLE ONLY public.stats_model_facts
+    ADD CONSTRAINT stats_model_facts_pkey PRIMARY KEY (source_kind, source_id, model_kind);
+
+
+--
+-- Name: stats_usage_batch stats_usage_batch_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.stats_usage_batch
+    ADD CONSTRAINT stats_usage_batch_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: stats_usage_batch_sources stats_usage_batch_sources_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.stats_usage_batch_sources
+    ADD CONSTRAINT stats_usage_batch_sources_pkey PRIMARY KEY (source_kind, source_id, scope, identity, bucket_start);
 
 
 --
@@ -6944,10 +5922,10 @@ CREATE INDEX inference_runs_parent_idx ON public.inference_run_observations USIN
 
 
 --
--- Name: inference_runs_status_idx; Type: INDEX; Schema: public; Owner: -
+-- Name: inference_runs_waiting_active_idx; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE INDEX inference_runs_status_idx ON public.inference_run_observations USING btree (status, last_active_at);
+CREATE INDEX inference_runs_waiting_active_idx ON public.inference_run_observations USING btree (last_active_at) WHERE (status = 'waiting_client'::text);
 
 
 --
@@ -7049,20 +6027,6 @@ CREATE INDEX native_compactions_pending_until_idx ON public.native_compactions U
 
 
 --
--- Name: observation_blocks_channel_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX observation_blocks_channel_idx ON public.observation_blocks USING btree (interaction_id, channel, sequence DESC);
-
-
---
--- Name: observation_blocks_run_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX observation_blocks_run_idx ON public.observation_blocks USING btree (run_id);
-
-
---
 -- Name: observation_delivered_markers_expiry_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -7088,6 +6052,13 @@ CREATE INDEX observation_delivered_markers_run_idx ON public.observation_deliver
 --
 
 CREATE INDEX observation_event_contents_content_idx ON public.observation_event_contents USING btree (content_id);
+
+
+--
+-- Name: observation_event_contents_tool_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX observation_event_contents_tool_idx ON public.observation_event_contents USING btree (tool_id, sequence) WHERE (tool_id IS NOT NULL);
 
 
 --
@@ -7140,6 +6111,13 @@ CREATE INDEX observation_events_tool_idx ON public.observation_events USING btre
 
 
 --
+-- Name: observation_events_visible_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX observation_events_visible_idx ON public.observation_events USING btree (interaction_id, sequence) WHERE ((kind = 'client_visible_content'::text) AND (item_ordinal IS NOT NULL));
+
+
+--
 -- Name: observation_pending_tools_expiry_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -7186,20 +6164,6 @@ CREATE INDEX observation_tail_sources_hash_idx ON public.observation_tail_source
 --
 
 CREATE INDEX observation_tail_sources_interaction_idx ON public.observation_tail_sources USING btree (interaction_id);
-
-
---
--- Name: observation_tool_results_content_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX observation_tool_results_content_idx ON public.observation_tool_results USING btree (content_id);
-
-
---
--- Name: observation_tool_results_tool_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX observation_tool_results_tool_idx ON public.observation_tool_results USING btree (tool_id, sequence);
 
 
 --
@@ -7276,7 +6240,21 @@ CREATE INDEX reversible_redaction_mappings_pending_until_idx ON public.reversibl
 -- Name: stats_model_breakdown_window_idx; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE INDEX stats_model_breakdown_window_idx ON public.stats_model_breakdown_buckets USING btree (filter_scope, model_kind, bucket_start);
+CREATE INDEX stats_model_breakdown_window_idx ON public.stats_model_breakdown_archive USING btree (filter_scope, model_kind, bucket_start);
+
+
+--
+-- Name: stats_model_pending_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX stats_model_pending_idx ON public.stats_model_facts USING btree (source_kind, source_id, model_kind) WHERE (NOT folded);
+
+
+--
+-- Name: stats_usage_batch_pending_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX stats_usage_batch_pending_idx ON public.stats_usage_batch_sources USING btree (guard, batch_xid);
 
 
 --
@@ -7483,6 +6461,27 @@ CREATE TRIGGER native_compactions_release_source_node AFTER DELETE ON public.nat
 
 
 --
+-- Name: observation_events observation_event_update; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER observation_event_update BEFORE UPDATE ON public.observation_events FOR EACH ROW EXECUTE FUNCTION public.reject_observation_update();
+
+
+--
+-- Name: observation_event_contents observation_reference_insert; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER observation_reference_insert AFTER INSERT ON public.observation_event_contents FOR EACH ROW EXECUTE FUNCTION public.check_observation_reference();
+
+
+--
+-- Name: observation_event_contents observation_reference_update; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER observation_reference_update BEFORE UPDATE ON public.observation_event_contents FOR EACH ROW EXECUTE FUNCTION public.reject_observation_update();
+
+
+--
 -- Name: target_attempt_observations project_spend_credit; Type: TRIGGER; Schema: public; Owner: -
 --
 
@@ -7525,27 +6524,6 @@ CREATE TRIGGER stats_model_breakdown_attempt_update AFTER UPDATE OF id, model_tu
 
 
 --
--- Name: stats_model_breakdown_checkpoints stats_model_breakdown_credit; Type: TRIGGER; Schema: public; Owner: -
---
-
-CREATE TRIGGER stats_model_breakdown_credit AFTER INSERT ON public.stats_model_breakdown_checkpoints FOR EACH ROW EXECUTE FUNCTION public.stats_model_breakdown_credit();
-
-
---
--- Name: stats_model_breakdown_checkpoints stats_model_breakdown_debit; Type: TRIGGER; Schema: public; Owner: -
---
-
-CREATE TRIGGER stats_model_breakdown_debit AFTER DELETE ON public.stats_model_breakdown_checkpoints FOR EACH ROW EXECUTE FUNCTION public.stats_model_breakdown_debit();
-
-
---
--- Name: stats_model_breakdown_checkpoints stats_model_breakdown_delta; Type: TRIGGER; Schema: public; Owner: -
---
-
-CREATE TRIGGER stats_model_breakdown_delta AFTER UPDATE ON public.stats_model_breakdown_checkpoints FOR EACH ROW EXECUTE FUNCTION public.stats_model_breakdown_delta();
-
-
---
 -- Name: model_turn_observations stats_model_breakdown_turn_insert; Type: TRIGGER; Schema: public; Owner: -
 --
 
@@ -7581,10 +6559,24 @@ CREATE TRIGGER stats_usage_attempt_update AFTER UPDATE OF id, model_turn_id, run
 
 
 --
+-- Name: stats_usage_batch stats_usage_close_batch; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER stats_usage_close_batch AFTER DELETE ON public.stats_usage_batch FOR EACH ROW EXECUTE FUNCTION public.stats_usage_close_batch();
+
+
+--
 -- Name: stats_usage_checkpoints stats_usage_credit; Type: TRIGGER; Schema: public; Owner: -
 --
 
-CREATE TRIGGER stats_usage_credit AFTER INSERT ON public.stats_usage_checkpoints FOR EACH ROW EXECUTE FUNCTION public.stats_usage_credit();
+CREATE TRIGGER stats_usage_credit AFTER INSERT ON public.stats_usage_checkpoints FOR EACH ROW WHEN ((pg_trigger_depth() = 0)) EXECUTE FUNCTION public.stats_usage_credit();
+
+
+--
+-- Name: stats_usage_checkpoints stats_usage_credit_projection; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER stats_usage_credit_projection AFTER INSERT ON public.stats_usage_checkpoints REFERENCING NEW TABLE AS inserted FOR EACH STATEMENT EXECUTE FUNCTION public.stats_usage_credit_projection();
 
 
 --
@@ -7599,6 +6591,13 @@ CREATE TRIGGER stats_usage_debit AFTER DELETE ON public.stats_usage_checkpoints 
 --
 
 CREATE TRIGGER stats_usage_delta AFTER UPDATE ON public.stats_usage_checkpoints FOR EACH ROW EXECUTE FUNCTION public.stats_usage_delta();
+
+
+--
+-- Name: stats_usage_checkpoints stats_usage_queue_run; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER stats_usage_queue_run AFTER INSERT OR UPDATE ON public.stats_usage_checkpoints FOR EACH ROW WHEN (((new.source_kind = 'run'::text) AND (new.scope <> 'global'::text))) EXECUTE FUNCTION public.stats_usage_queue_source();
 
 
 --
@@ -7627,6 +6626,20 @@ CREATE TRIGGER stats_usage_run_change AFTER INSERT OR DELETE ON public.inference
 --
 
 CREATE TRIGGER stats_usage_run_update AFTER UPDATE OF id, started_at, status, finished_at, failure_json, terminal_reason, rejected_before_target ON public.inference_run_observations FOR EACH ROW WHEN (((old.id IS DISTINCT FROM new.id) OR (old.started_at IS DISTINCT FROM new.started_at) OR (old.status IS DISTINCT FROM new.status) OR (old.finished_at IS DISTINCT FROM new.finished_at) OR (old.failure_json IS DISTINCT FROM new.failure_json) OR (old.terminal_reason IS DISTINCT FROM new.terminal_reason) OR (old.rejected_before_target IS DISTINCT FROM new.rejected_before_target))) EXECUTE FUNCTION public.stats_usage_run_change();
+
+
+--
+-- Name: target_attempt_observations stats_usage_settle_attempt; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER stats_usage_settle_attempt BEFORE UPDATE ON public.target_attempt_observations FOR EACH ROW WHEN (((old.status <> 'running'::text) OR (old.duration_ms IS NOT NULL) OR (old.cost_usd_nanos IS NOT NULL) OR (old.cost_custom_nanos IS NOT NULL) OR (old.billing_state = ANY (ARRAY['charged'::text, 'unknown'::text])))) EXECUTE FUNCTION public.stats_usage_queue_source();
+
+
+--
+-- Name: model_turn_observations stats_usage_settle_turn; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER stats_usage_settle_turn BEFORE UPDATE ON public.model_turn_observations FOR EACH ROW WHEN (((((((((old.route_id IS DISTINCT FROM new.route_id) OR (old.route_purpose IS DISTINCT FROM new.route_purpose)) OR (old.model_display_name IS DISTINCT FROM new.model_display_name)) OR (old.api_key_id IS DISTINCT FROM new.api_key_id)) OR (old.api_key_name IS DISTINCT FROM new.api_key_name)) OR (old.project_id IS DISTINCT FROM new.project_id)) OR (old.project_name IS DISTINCT FROM new.project_name)) OR (old.started_at IS DISTINCT FROM new.started_at))) EXECUTE FUNCTION public.stats_usage_queue_source();
 
 
 --
@@ -7960,30 +6973,6 @@ ALTER TABLE ONLY public.native_compactions
 
 
 --
--- Name: observation_blocks observation_blocks_interaction_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.observation_blocks
-    ADD CONSTRAINT observation_blocks_interaction_id_fkey FOREIGN KEY (interaction_id) REFERENCES public.interaction_observations(id) ON DELETE CASCADE;
-
-
---
--- Name: observation_blocks observation_blocks_run_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.observation_blocks
-    ADD CONSTRAINT observation_blocks_run_id_fkey FOREIGN KEY (run_id) REFERENCES public.inference_run_observations(id) ON DELETE CASCADE;
-
-
---
--- Name: observation_blocks observation_blocks_sequence_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.observation_blocks
-    ADD CONSTRAINT observation_blocks_sequence_fkey FOREIGN KEY (sequence) REFERENCES public.observation_events(sequence) ON DELETE CASCADE;
-
-
---
 -- Name: observation_delivered_markers observation_delivered_markers_interaction_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -8069,22 +7058,6 @@ ALTER TABLE ONLY public.observation_tail_sources
 
 ALTER TABLE ONLY public.observation_tail_sources
     ADD CONSTRAINT observation_tail_sources_run_id_fkey FOREIGN KEY (run_id) REFERENCES public.inference_run_observations(id) ON DELETE CASCADE;
-
-
---
--- Name: observation_tool_results observation_tool_results_content_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.observation_tool_results
-    ADD CONSTRAINT observation_tool_results_content_id_fkey FOREIGN KEY (content_id) REFERENCES public.contents(id) ON DELETE RESTRICT;
-
-
---
--- Name: observation_tool_results observation_tool_results_sequence_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.observation_tool_results
-    ADD CONSTRAINT observation_tool_results_sequence_fkey FOREIGN KEY (sequence) REFERENCES public.observation_events(sequence) ON DELETE CASCADE;
 
 
 --
@@ -8197,6 +7170,22 @@ ALTER TABLE ONLY public.provider_oauth_credentials
 
 ALTER TABLE ONLY public.redaction_mapping_gc
     ADD CONSTRAINT redaction_mapping_gc_reference_fkey FOREIGN KEY (reference) REFERENCES public.reversible_redaction_mappings(reference) ON DELETE CASCADE;
+
+
+--
+-- Name: stats_usage_batch stats_usage_batch_guard_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.stats_usage_batch
+    ADD CONSTRAINT stats_usage_batch_guard_fkey FOREIGN KEY (guard) REFERENCES public.stats_usage_batch(id) DEFERRABLE INITIALLY DEFERRED;
+
+
+--
+-- Name: stats_usage_batch_sources stats_usage_batch_sources_guard_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.stats_usage_batch_sources
+    ADD CONSTRAINT stats_usage_batch_sources_guard_fkey FOREIGN KEY (guard) REFERENCES public.stats_usage_batch(id) DEFERRABLE INITIALLY DEFERRED;
 
 
 --

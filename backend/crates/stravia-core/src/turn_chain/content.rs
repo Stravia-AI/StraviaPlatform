@@ -44,15 +44,10 @@ const PROFILE_KEYS: &[&str] = &[
     "__open_responses_effective_request",
 ];
 
-pub(super) struct Extracted {
-    pub data: Value,
-    pub slots: Vec<Slot>,
-    pub contents: Vec<Content>,
-}
-
 pub(crate) struct Encoded {
     pub(crate) payload: Vec<u8>,
     pub(crate) contents: Vec<Content>,
+    pub(super) probe_before_encoding: bool,
 }
 
 pub(super) struct StoredNode {
@@ -97,15 +92,17 @@ struct Extraction {
     slots: Vec<Slot>,
     contents: Vec<Content>,
     index: HashMap<ContentDigest, usize>,
+    raw_bytes: usize,
 }
 
 impl Extraction {
     fn intern(&mut self, digest: ContentDigest, format: ContentFormat, raw: Vec<u8>) -> usize {
-        if let Some(ordinal) = self.index.get(&digest) {
-            return *ordinal;
-        }
         let ordinal = self.contents.len();
-        self.index.insert(digest, ordinal);
+        match self.index.entry(digest) {
+            std::collections::hash_map::Entry::Occupied(entry) => return *entry.get(),
+            std::collections::hash_map::Entry::Vacant(entry) => entry.insert(ordinal),
+        };
+        self.raw_bytes = self.raw_bytes.saturating_add(raw.len());
         self.contents
             .push(Content::with_digest(digest, format, raw));
         ordinal
@@ -279,68 +276,69 @@ fn walk(target: &mut Value, path: &mut String, state: &mut Extraction) -> anyhow
 
 /// 外置全部正文单元；重复正文共享一个 `Content`，每次出现保留独立槽位，
 /// 因此顺序、重复、转义与 null 都能还原。
-pub(super) fn extract(payload: Value) -> anyhow::Result<Extracted> {
+pub(crate) fn encode(mut payload: Value) -> anyhow::Result<Encoded> {
     let mut state = Extraction::default();
-    let mut path = String::new();
-    let mut payload = payload;
-    walk(&mut payload, &mut path, &mut state)?;
-    Ok(Extracted {
-        data: payload,
-        slots: state.slots,
+    walk(&mut payload, &mut String::new(), &mut state)?;
+    drop(state.index);
+    let payload = content_store::encode_descriptor(&payload, &state.slots)?;
+    // 小批直接在事务外编码，省去一次单独借连接的非权威探查。任一预算超限
+    // 则先查已存摘要，避免为长历史重复压缩；两种路径都在事务内锁定重检。
+    Ok(Encoded {
+        payload,
+        probe_before_encoding: state.contents.len() > 16 || state.raw_bytes > 4096,
         contents: state.contents,
     })
 }
 
-pub(crate) fn encode(payload: Value) -> anyhow::Result<Encoded> {
-    let Extracted {
-        data,
-        slots,
-        contents,
-    } = extract(payload)?;
-    let payload = content_store::encode_descriptor(&data, &slots)?;
-    Ok(Encoded { payload, contents })
+/// 已 intern 的节点与去重后的正文 ID 建引用。ID 顺序就是 descriptor
+/// 的 ordinal；调用方持有写事务。两库的 UNIQUE(node_pk,content_id) 同时
+/// 拒绝多个 ordinal 指向同一正文，不必为每次提交再构造一份 ID 集合。
+pub(super) async fn link_sqlite(
+    connection: &mut sqlx::SqliteConnection<'_>,
+    node_pk: i64,
+    scope_id: i64,
+    ids: &[i64],
+) -> anyhow::Result<()> {
+    i64::try_from(ids.len()).context("history content ordinal overflow")?;
+    for (base, chunk) in ids.chunks(200).enumerate() {
+        let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+            "INSERT INTO turn_node_contents (node_pk, scope_id, ordinal, content_id) ",
+        );
+        query.push_values(chunk.iter().enumerate(), |mut row, (offset, id)| {
+            let ordinal = base * 200 + offset;
+            row.push_bind(node_pk)
+                .push_bind(scope_id)
+                .push_bind(ordinal as i64)
+                .push_bind(*id);
+        });
+        query.build().execute(&mut *connection).await?;
+    }
+    Ok(())
 }
 
-macro_rules! link_backend {
-    ($name:ident, $db:ty, $conn:ty) => {
-        /// 已 intern 的节点与去重后的正文 ID 建引用。ID 顺序就是 descriptor
-        /// 的 ordinal；调用方持有写事务。
-        pub(super) async fn $name(
-            connection: &mut $conn,
-            node_pk: i64,
-            scope_id: i64,
-            ids: &[i64],
-        ) -> anyhow::Result<()> {
-            if ids.is_empty() {
-                return Ok(());
-            }
-            let mut seen = HashSet::with_capacity(ids.len());
-            for id in ids {
-                ensure!(
-                    seen.insert(*id),
-                    "duplicate history content identity at multiple ordinals"
-                );
-            }
-            i64::try_from(ids.len()).context("history content ordinal overflow")?;
-            for (base, chunk) in ids.chunks(200).enumerate() {
-                let mut query = sqlx::QueryBuilder::<$db>::new(
-                    "INSERT INTO turn_node_contents (node_pk, scope_id, ordinal, content_id) ",
-                );
-                query.push_values(chunk.iter().enumerate(), |mut row, (offset, id)| {
-                    let ordinal = base * 200 + offset;
-                    row.push_bind(node_pk)
-                        .push_bind(scope_id)
-                        .push_bind(ordinal as i64)
-                        .push_bind(*id);
-                });
-                query.build().execute(&mut *connection).await?;
-            }
-            Ok(())
-        }
-    };
+/// 同 SQLite 的引用约束；用数组位置恢复零基 ordinal，避免每行重复绑定节点与 scope。
+pub(super) async fn link_postgres(
+    connection: &mut sqlx::PgConnection<'_>,
+    node_pk: i64,
+    scope_id: i64,
+    ids: &[i64],
+) -> anyhow::Result<()> {
+    i64::try_from(ids.len()).context("history content ordinal overflow")?;
+    for (base, chunk) in ids.chunks(200).enumerate() {
+        sqlx::query(
+            "INSERT INTO turn_node_contents(node_pk,scope_id,ordinal,content_id) \
+             SELECT $1,$2,$3::bigint + pos - 1,id \
+             FROM unnest($4::bigint[]) WITH ORDINALITY AS refs(id,pos)",
+        )
+        .bind(node_pk)
+        .bind(scope_id)
+        .bind((base * 200) as i64)
+        .bind(chunk)
+        .execute(&mut *connection)
+        .await?;
+    }
+    Ok(())
 }
-link_backend!(link_sqlite, sqlx::Sqlite, sqlx::SqliteConnection<'_>);
-link_backend!(link_postgres, sqlx::Postgres, sqlx::PgConnection<'_>);
 
 pub(super) async fn read_sqlite(
     connection: &mut sqlx::SqliteConnection<'_>,

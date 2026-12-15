@@ -2918,11 +2918,10 @@ mod tests {
             .execute(&pool)
             .await?;
 
-        let remaining_checkpoints: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM stats_model_breakdown_checkpoints")
-                .fetch_one(&pool)
-                .await?;
-        assert_eq!(remaining_checkpoints, 0);
+        let remaining_facts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM stats_model_facts")
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(remaining_facts, 0);
 
         let retained_upstream = store
             .stats_upstream_models(selected, StatsFilter::All)

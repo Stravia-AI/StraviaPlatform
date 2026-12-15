@@ -1,8 +1,7 @@
 //! 读取侧把归一化行还原成事件视图。
 //!
-//! 事件表的 `attrs` 只含 kind 独有属性；thinking / visible 的块元数据在
-//! `observation_blocks`，正文在共享内容存储。读取方仍通过 `ObservationEvent.payload`
-//! 取完整视图，因此这里在批量读取后统一回填，避免每个查询各写一套拼装逻辑。
+//! 事件表保存块元数据，`attrs` 只含 kind 独有属性，正文在共享内容存储。
+//! 批量读取后统一回填 `ObservationEvent.payload`，避免每个查询各写一套拼装逻辑。
 
 use std::collections::HashMap;
 
@@ -23,12 +22,9 @@ use super::{
 const SEQUENCE_BATCH: usize = 400;
 
 struct BlockRow {
-    interaction_id: String,
-    run_id: String,
     model_turn_id: Option<String>,
     attempt_id: Option<String>,
     item_ordinal: i64,
-    channel: String,
     complete: bool,
     envelope: Option<Value>,
 }
@@ -52,13 +48,12 @@ pub(super) async fn hydrate(
         .map(|event| event.sequence)
         .collect();
     if sequences.is_empty() {
-        return fill_run_payloads(store, events).await;
+        return Ok(());
     }
     let rows = load_rows(store, &sequences).await?;
-    let contents = read_bodies(store, events, &sequences, &rows).await?;
+    let contents = read_bodies(store, events, &rows).await?;
 
-    apply_body_payloads(events, &rows, &contents, &sequences)?;
-    fill_run_payloads(store, events).await
+    apply_body_payloads(events, &rows, &contents, &sequences)
 }
 
 /// 只回填 `sequences` 中的事件；建索引只请求可检索的 kind，其余事件保持原样。
@@ -84,14 +79,19 @@ fn apply_body_payloads(
                     format!("observation block row missing for event {}", event.sequence)
                 })?;
                 let bodies = bodies_for(event.sequence, refs.get(&event.sequence), contents)?;
-                let channel = if block.channel == "thinking" {
-                    BlockChannel::Thinking
+                let (channel, name) = if event.kind == "model_thinking" {
+                    (BlockChannel::Thinking, "thinking")
                 } else {
-                    BlockChannel::Visible
+                    (BlockChannel::Visible, "visible")
                 };
                 let filled = fill(block.envelope.as_ref(), &bodies, channel)
                     .with_context(|| format!("restore block body of event {}", event.sequence))?;
-                let scope = block.attempt_id.as_deref().unwrap_or(&block.run_id);
+                let run_id = event.run_id.as_deref().context("block without run")?;
+                let interaction_id = event
+                    .interaction_id
+                    .as_deref()
+                    .context("block without interaction")?;
+                let scope = block.attempt_id.as_deref().unwrap_or(run_id);
                 let item_ordinal = usize::try_from(block.item_ordinal).with_context(|| {
                     format!("invalid block item ordinal {}", block.item_ordinal)
                 })?;
@@ -103,14 +103,14 @@ fn apply_body_payloads(
                     "block_id": block_id,
                     "item": filled.item,
                     "complete": block.complete,
-                    "channel": block.channel,
+                    "channel": name,
+                    "interaction_id": interaction_id,
+                    "run_id": run_id,
                 });
                 if channel == BlockChannel::Thinking {
                     payload["model_turn_id"] = json!(block.model_turn_id);
                     payload["attempt_id"] = json!(block.attempt_id);
                 }
-                payload["interaction_id"] = json!(block.interaction_id);
-                payload["run_id"] = json!(block.run_id);
                 // 首次接收时间与接收顺序在事件 attrs 里，块元数据重建时要带上。
                 for key in ["first_received_at", "receive_order"] {
                     if let Some(value) = event.payload.get(key) {
@@ -155,132 +155,6 @@ fn apply_body_payloads(
     Ok(())
 }
 
-/// 无载荷 kind 的字段来自投影列：读取时按事件所属 Run 批量回填。
-async fn fill_run_payloads(
-    store: &ObservationStore,
-    events: &mut [ObservationEvent],
-) -> anyhow::Result<()> {
-    let sequences: Vec<i64> = events
-        .iter()
-        .filter(|event| {
-            matches!(
-                event.kind.as_str(),
-                "run_admitted" | "run_state_changed" | "request_failed"
-            )
-        })
-        .map(|event| event.sequence)
-        .collect();
-    if sequences.is_empty() {
-        return Ok(());
-    }
-    let mut rows: HashMap<i64, RunPayloadRow> = HashMap::new();
-    for chunk in sequences.chunks(SEQUENCE_BATCH) {
-        match store {
-            ObservationStore::Sqlite(pool, _) => {
-                let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
-                    "SELECT e.sequence,r.status,r.failure_json,r.superseded_by,r.inferred_retry,r.grouping_reason,r.diagnostic_source_run_id,r.has_new_user FROM observation_events e JOIN inference_run_observations r ON r.id=e.run_id WHERE e.sequence IN (",
-                );
-                let mut separated = query.separated(",");
-                for sequence in chunk {
-                    separated.push_bind(*sequence);
-                }
-                separated.push_unseparated(")");
-                for row in query.build().fetch_all(pool).await? {
-                    rows.insert(row.try_get("sequence")?, RunPayloadRow::from_sqlite(&row)?);
-                }
-            }
-            ObservationStore::Postgres(pool, _) => {
-                let mut query = sqlx::QueryBuilder::<sqlx::Postgres>::new(
-                    "SELECT e.sequence,r.status,r.failure_json,r.superseded_by,r.inferred_retry,r.grouping_reason,r.diagnostic_source_run_id,r.has_new_user FROM observation_events e JOIN inference_run_observations r ON r.id=e.run_id WHERE e.sequence IN (",
-                );
-                let mut separated = query.separated(",");
-                for sequence in chunk {
-                    separated.push_bind(*sequence);
-                }
-                separated.push_unseparated(")");
-                for row in query.build().fetch_all(pool).await? {
-                    rows.insert(
-                        row.try_get("sequence")?,
-                        RunPayloadRow::from_postgres(&row)?,
-                    );
-                }
-            }
-        }
-    }
-    apply_run_payloads(events, &rows)
-}
-
-fn apply_run_payloads(
-    events: &mut [ObservationEvent],
-    rows: &HashMap<i64, RunPayloadRow>,
-) -> anyhow::Result<()> {
-    for event in events {
-        let Some(row) = rows.get(&event.sequence) else {
-            continue;
-        };
-        match event.kind.as_str() {
-            "run_admitted" => {
-                event.payload["inferred_retry"] = json!(row.inferred_retry);
-                event.payload["grouping_reason"] = json!(row.grouping_reason);
-                event.payload["diagnostic_source_run_id"] = json!(row.diagnostic_source_run_id);
-                event.payload["has_new_user"] = json!(row.has_new_user);
-            }
-            "run_state_changed" => {
-                event.payload["status"] = json!(row.status);
-                event.payload["superseded_by"] = json!(row.superseded_by);
-            }
-            "request_failed" => {
-                // 没有失败记录的 request_failed 事件只是缺省为 null；有记录却无法解析是损坏。
-                let error: Value = match row.failure_json.as_deref() {
-                    Some(json) => serde_json::from_str(json).with_context(|| {
-                        format!("invalid failure_json for event {}", event.sequence)
-                    })?,
-                    None => Value::Null,
-                };
-                event.payload["error"] = error;
-            }
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
-struct RunPayloadRow {
-    status: String,
-    failure_json: Option<String>,
-    superseded_by: Option<String>,
-    inferred_retry: bool,
-    grouping_reason: Option<String>,
-    diagnostic_source_run_id: Option<String>,
-    has_new_user: bool,
-}
-
-impl RunPayloadRow {
-    fn from_sqlite(row: &sqlx::sqlite::SqliteRow) -> anyhow::Result<Self> {
-        Ok(Self {
-            status: row.try_get("status")?,
-            failure_json: row.try_get("failure_json")?,
-            superseded_by: row.try_get("superseded_by")?,
-            inferred_retry: row.try_get("inferred_retry")?,
-            grouping_reason: row.try_get("grouping_reason")?,
-            diagnostic_source_run_id: row.try_get("diagnostic_source_run_id")?,
-            has_new_user: row.try_get("has_new_user")?,
-        })
-    }
-
-    fn from_postgres(row: &sqlx::postgres::PgRow) -> anyhow::Result<Self> {
-        Ok(Self {
-            status: row.try_get("status")?,
-            failure_json: row.try_get("failure_json")?,
-            superseded_by: row.try_get("superseded_by")?,
-            inferred_retry: row.try_get("inferred_retry")?,
-            grouping_reason: row.try_get("grouping_reason")?,
-            diagnostic_source_run_id: row.try_get("diagnostic_source_run_id")?,
-            has_new_user: row.try_get("has_new_user")?,
-        })
-    }
-}
-
 /// 按 Principal 分批读到的正文；content id 全局唯一，查找时逐批尝试。
 struct BodySet(Vec<crate::content_store::Bodies>);
 
@@ -293,12 +167,12 @@ impl BodySet {
 /// 事件引用的全部正文，按引用顺序；任何一个读不到都是存储损坏，不能静默少拼一段。
 fn bodies_for<'a>(
     sequence: i64,
-    refs: Option<&Vec<(i64, i64)>>,
+    refs: Option<&Vec<i64>>,
     contents: &'a BodySet,
 ) -> anyhow::Result<Vec<&'a Body>> {
     refs.into_iter()
         .flatten()
-        .map(|(_, content_id)| {
+        .map(|content_id| {
             contents.get(content_id).with_context(|| {
                 format!("content {content_id} referenced by event {sequence} is missing")
             })
@@ -310,42 +184,24 @@ fn bodies_for<'a>(
 async fn read_bodies(
     store: &ObservationStore,
     events: &[ObservationEvent],
-    sequences: &[i64],
     rows: &BodyRows,
 ) -> anyhow::Result<BodySet> {
     let BodyRows {
         refs, tool_results, ..
     } = rows;
-    let wanted: std::collections::HashSet<i64> = sequences.iter().copied().collect();
-    let interactions: Vec<String> = events
-        .iter()
-        .filter(|event| wanted.contains(&event.sequence))
-        .filter_map(|event| event.interaction_id.clone())
+    let referenced = events.iter().filter(|event| {
+        refs.contains_key(&event.sequence) || tool_results.contains_key(&event.sequence)
+    });
+    let interactions: Vec<String> = referenced
+        .clone()
+        .filter_map(|event| event.interaction_id.as_ref())
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
+        .cloned()
         .collect();
     let principals = store.interaction_principals(&interactions).await?;
     let mut by_principal: HashMap<&str, Vec<i64>> = HashMap::new();
-    for event in events
-        .iter()
-        .filter(|event| wanted.contains(&event.sequence))
-    {
-        let mut ids: Vec<i64> = refs
-            .get(&event.sequence)
-            .into_iter()
-            .flatten()
-            .map(|(_, content_id)| *content_id)
-            .collect();
-        ids.extend(
-            tool_results
-                .get(&event.sequence)
-                .into_iter()
-                .flatten()
-                .map(|row| row.content_id),
-        );
-        if ids.is_empty() {
-            continue;
-        }
+    for event in referenced {
         let principal = event
             .interaction_id
             .as_ref()
@@ -356,10 +212,13 @@ async fn read_bodies(
                     event.sequence
                 )
             })?;
-        by_principal
-            .entry(principal.as_str())
-            .or_default()
-            .extend(ids);
+        let ids = by_principal.entry(principal.as_str()).or_default();
+        if let Some(contents) = refs.get(&event.sequence) {
+            ids.extend_from_slice(contents);
+        }
+        if let Some(results) = tool_results.get(&event.sequence) {
+            ids.extend(results.iter().map(|row| row.content_id));
+        }
     }
     let mut contents = Vec::with_capacity(by_principal.len());
     for (principal, ids) in by_principal {
@@ -402,6 +261,53 @@ index_events!(
     hydrate_postgres_transaction
 );
 
+/// 仅供终态整页重建。调用方在同一读快照内核过主体、事件数与字节预算；
+/// 每组只用一个内容作用域，不能把不同 Principal 的引用合并回填。
+macro_rules! terminal_events {
+    ($name:ident, $connection:ty, $db:ty, $map:path, $hydrate:ident) => {
+        pub(crate) async fn $name(
+            conn: &mut $connection,
+            principal: &str,
+            sequences: &[i64],
+        ) -> anyhow::Result<HashMap<String, Vec<ObservationEvent>>> {
+            let mut results = HashMap::<String, Vec<ObservationEvent>>::new();
+            for chunk in sequences.chunks(SEQUENCE_BATCH) {
+                let mut query=sqlx::QueryBuilder::<$db>::new(
+                    "SELECT sequence,occurred_at,interaction_id,run_id,rejection_id,kind,attrs FROM observation_events WHERE sequence IN (",
+                );
+                let mut bindings=query.separated(",");
+                for sequence in chunk {bindings.push_bind(*sequence);}
+                bindings.push_unseparated(") ORDER BY sequence");
+                let mut events=$map(query.build().fetch_all(&mut *conn).await?)?;
+                $hydrate(conn,&mut events,principal).await?;
+                for event in events {
+                    let id=event.interaction_id.as_deref().context("index event without interaction")?;
+                    if let Some(group) = results.get_mut(id) {
+                        group.push(event);
+                    } else {
+                        results.insert(id.to_owned(), vec![event]);
+                    }
+                }
+            }
+            Ok(results)
+        }
+    };
+}
+terminal_events!(
+    terminal_events_sqlite,
+    sqlx::SqliteConnection<'_>,
+    sqlx::Sqlite,
+    super::query::map_sqlite_events,
+    hydrate_sqlite_transaction
+);
+terminal_events!(
+    terminal_events_postgres,
+    sqlx::PgConnection<'_>,
+    sqlx::Postgres,
+    super::query::map_postgres_events,
+    hydrate_postgres_transaction
+);
+
 /// 在建索引事务内回填可检索事件的载荷；行与池读取共用同一份查询。
 macro_rules! transaction_hydrator {
     ($name:ident, $connection:ty, $load:ident, $store:ident) => {
@@ -421,18 +327,7 @@ macro_rules! transaction_hydrator {
                 .map(|event| event.sequence)
                 .collect();
             let rows = $load(connection, &sequences).await?;
-            let ids: Vec<i64> = rows
-                .refs
-                .values()
-                .flatten()
-                .map(|(_, id)| *id)
-                .chain(
-                    rows.tool_results
-                        .values()
-                        .flatten()
-                        .map(|row| row.content_id),
-                )
-                .collect();
+            let ids: Vec<i64> = rows.refs.values().flatten().copied().collect();
             let contents = if ids.is_empty() {
                 BodySet(Vec::new())
             } else {
@@ -477,7 +372,7 @@ struct ToolResultRow {
 /// 事件的块元数据、正文引用与工具结果，按事件序号索引。
 struct BodyRows {
     blocks: HashMap<i64, BlockRow>,
-    refs: HashMap<i64, Vec<(i64, i64)>>,
+    refs: HashMap<i64, Vec<i64>>,
     tool_results: HashMap<i64, Vec<ToolResultRow>>,
 }
 
@@ -508,7 +403,7 @@ macro_rules! row_loader {
             };
             for chunk in sequences.chunks(SEQUENCE_BATCH) {
                 let mut query = sqlx::QueryBuilder::<$db>::new(
-                    "SELECT sequence,interaction_id,run_id,model_turn_id,attempt_id,item_ordinal,channel,complete,envelope FROM observation_blocks WHERE sequence IN (",
+                    "SELECT sequence,model_turn_id,attempt_id,item_ordinal,complete,envelope FROM observation_events WHERE item_ordinal IS NOT NULL AND sequence IN (",
                 );
                 let mut separated = query.separated(",");
                 for sequence in chunk {
@@ -520,12 +415,9 @@ macro_rules! row_loader {
                     rows.blocks.insert(
                         row.try_get("sequence")?,
                         BlockRow {
-                            interaction_id: row.try_get("interaction_id")?,
-                            run_id: row.try_get("run_id")?,
                             model_turn_id: row.try_get("model_turn_id")?,
                             attempt_id: row.try_get("attempt_id")?,
                             item_ordinal: row.try_get("item_ordinal")?,
-                            channel: row.try_get("channel")?,
                             complete: row.try_get("complete")?,
                             envelope: envelope
                                 .map(|bytes| -> anyhow::Result<Value> {
@@ -538,7 +430,7 @@ macro_rules! row_loader {
                     );
                 }
                 let mut query = sqlx::QueryBuilder::<$db>::new(
-                    "SELECT sequence,ordinal,content_id FROM observation_event_contents WHERE sequence IN (",
+                    "SELECT sequence,content_id,tool_id,is_error FROM observation_event_contents WHERE sequence IN (",
                 );
                 let mut separated = query.separated(",");
                 for sequence in chunk {
@@ -546,28 +438,20 @@ macro_rules! row_loader {
                 }
                 separated.push_unseparated(") ORDER BY sequence,ordinal");
                 for row in query.build().fetch_all(&mut *connection).await? {
-                    rows.refs
-                        .entry(row.try_get("sequence")?)
-                        .or_default()
-                        .push((row.try_get("ordinal")?, row.try_get("content_id")?));
-                }
-                let mut query = sqlx::QueryBuilder::<$db>::new(
-                    "SELECT sequence,ordinal,tool_id,is_error,content_id FROM observation_tool_results WHERE sequence IN (",
-                );
-                let mut separated = query.separated(",");
-                for sequence in chunk {
-                    separated.push_bind(*sequence);
-                }
-                separated.push_unseparated(") ORDER BY sequence,ordinal");
-                for row in query.build().fetch_all(&mut *connection).await? {
-                    rows.tool_results
-                        .entry(row.try_get("sequence")?)
-                        .or_default()
-                        .push(ToolResultRow {
-                            tool_id: row.try_get("tool_id")?,
-                            is_error: row.try_get("is_error")?,
-                            content_id: row.try_get("content_id")?,
-                        });
+                    let sequence = row.try_get("sequence")?;
+                    let content_id = row.try_get("content_id")?;
+                    if let Some(tool_id) = row.try_get::<Option<String>, _>("tool_id")? {
+                        rows.tool_results
+                            .entry(sequence)
+                            .or_default()
+                            .push(ToolResultRow {
+                                tool_id,
+                                is_error: row.try_get("is_error")?,
+                                content_id,
+                            });
+                    } else {
+                        rows.refs.entry(sequence).or_default().push(content_id);
+                    }
                 }
             }
             Ok(rows)

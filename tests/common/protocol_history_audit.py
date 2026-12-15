@@ -453,7 +453,7 @@ def read_history_evidence(args, directory, generation_ids, *, allow_legacy=False
 
 
 def _observation_new(reader, run_id):
-    """ADR-0089 layout: blocks and event/tool-result references into the shared content store."""
+    """Immutable facts with ordered references into the shared content store."""
     owner = reader.rows(
         "SELECT i.principal FROM inference_run_observations r "
         "JOIN interaction_observations i ON i.id=r.interaction_id WHERE r.id=?", (run_id,))
@@ -464,31 +464,30 @@ def _observation_new(reader, run_id):
     _require(bool(sequences), "observation_events_missing")
     scopes, refs = set(), 0
     units = {}
-    for table, ordinal_column in (("observation_event_contents", "ordinal"), ("observation_tool_results", "ordinal")):
-        for row in reader.rows(
-                f"SELECT r.sequence,r.{ordinal_column},c.id,s.principal,c.digest,c.format,c.raw_len,c.body "
-                f"FROM {table} r JOIN observation_events e ON e.sequence=r.sequence "
-                "LEFT JOIN contents c ON c.id=r.content_id "
-                "LEFT JOIN content_scopes s ON s.id=c.scope_id "
-                f"WHERE e.run_id=? ORDER BY r.sequence,r.{ordinal_column}", (run_id,)):
-            sequence, ordinal, content_id, principal, *unit = row
-            _require(content_id is not None and principal is not None and unit[3] is not None, "observation_reference_missing")
-            units.setdefault((table, sequence), []).append((ordinal, verified_unit(unit)))
-            scopes.add(principal)
-            refs += 1
+    for row in reader.rows(
+            "SELECT r.sequence,r.ordinal,c.id,s.principal,c.digest,c.format,c.raw_len,c.body "
+            "FROM observation_event_contents r JOIN observation_events e ON e.sequence=r.sequence "
+            "LEFT JOIN contents c ON c.id=r.content_id "
+            "LEFT JOIN content_scopes s ON s.id=c.scope_id "
+            "WHERE e.run_id=? ORDER BY r.sequence,r.ordinal", (run_id,)):
+        sequence, ordinal, content_id, principal, *unit = row
+        _require(content_id is not None and principal is not None and unit[3] is not None, "observation_reference_missing")
+        units.setdefault(sequence, []).append((ordinal, verified_unit(unit)))
+        scopes.add(principal)
+        refs += 1
     for rows in units.values():
         _require([ordinal for ordinal, _ in rows] == list(range(len(rows))), "observation_ordinal_sequence")
     visible = []
     blocks = reader.rows(
-        "SELECT sequence,channel,complete FROM observation_blocks WHERE run_id=? ORDER BY sequence", (run_id,))
+        "SELECT sequence,kind,complete FROM observation_events WHERE run_id=? AND item_ordinal IS NOT NULL ORDER BY sequence", (run_id,))
     for sequence, channel, complete in blocks:
-        _require(channel in ("thinking", "visible") and complete in (0, 1), "observation_block_shape")
-        if channel == "visible" and complete == 1:
-            text = [value for _, value in units.get(("observation_event_contents", sequence), [])]
+        _require(channel in ("model_thinking", "client_visible_content") and complete in (0, 1), "observation_block_shape")
+        if channel == "client_visible_content" and complete == 1:
+            text = [value for _, value in units.get(sequence, [])]
             _require(all(isinstance(value, str) for value in text), "observation_visible_not_text")
             visible.extend(text)
     return {"output_sha256": hashlib.sha256("".join(visible).encode()).hexdigest(),
-            "visible_blocks": sum(1 for _, channel, complete in blocks if channel == "visible" and complete == 1),
+            "visible_blocks": sum(1 for _, channel, complete in blocks if channel == "client_visible_content" and complete == 1),
             "content_refs": refs, "scopes": scopes, "interaction_principal": interaction_principal}
 
 
@@ -511,8 +510,8 @@ def _observation_legacy(reader, run_id):
 def read_observation_evidence(args, directory, run_ids, *, allow_legacy=False):
     """Verify each Run's persisted Observation text straight from storage.
 
-    The ADR-0089 layout is read through ``observation_blocks`` and the event /
-    tool-result reference tables with the same digest, length and codec checks
+    The current layout is read through immutable ``observation_events`` and
+    ``observation_event_contents`` with the same digest, length and codec checks
     as Turn Chain contents. ``allow_legacy`` additionally accepts the frozen
     baseline payload-per-event layout. Text is hashed unmasked: admin reads
     mask credentials (ADR-0088), the stored bytes must equal the client body.
@@ -528,7 +527,8 @@ def read_observation_evidence(args, directory, run_ids, *, allow_legacy=False):
         connection, placeholder, backend = _connect(args, directory)
         tables = _history_tables(connection, placeholder)
         reader = _SqlReader(connection, placeholder)
-        if "observation_event_contents" in tables and "observation_blocks" in tables:
+        if "observation_event_contents" in tables and "item_ordinal" in _table_columns(
+                connection, placeholder, "observation_events"):
             layout, read = NORMALIZED_HISTORY, _observation_new
         else:
             layout, read = LEGACY_HISTORY, _observation_legacy

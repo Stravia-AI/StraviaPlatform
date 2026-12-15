@@ -31,14 +31,15 @@ impl PoolCounters {
         }
     }
 }
-static POOLS: [PoolCounters; 6] = [const { PoolCounters::new() }; 6];
+static POOLS: [PoolCounters; 8] = [const { PoolCounters::new() }; 8];
 
 fn counters<DB: Database>(name: &str) -> &'static PoolCounters {
-    let backend = usize::from(DB::NAME == "PostgreSQL") * 3;
+    let backend = usize::from(DB::NAME == "PostgreSQL") * 4;
     let role = match name {
         "main" => 0,
         "artifact_lock" => 1,
-        _ => 2,
+        super::SERIAL_WRITER => 2,
+        _ => 3,
     };
     &POOLS[backend + role]
 }

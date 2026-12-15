@@ -1089,7 +1089,7 @@ impl ObservationStore {
         let stored: Option<(i64, i64)> = match self {
             Self::Sqlite(pool, _) => {
                 let mut query = QueryBuilder::<sqlx::Sqlite>::new(
-                    "SELECT tr.sequence,tr.content_id FROM observation_tool_results tr JOIN observation_events e ON e.sequence=tr.sequence WHERE e.interaction_id=",
+                    "SELECT tr.sequence,tr.content_id FROM observation_event_contents tr JOIN observation_events e ON e.sequence=tr.sequence WHERE e.interaction_id=",
                 );
                 query
                     .push_bind(&record.interaction_id)
@@ -1101,7 +1101,7 @@ impl ObservationStore {
                     found
                 } else {
                     let mut query = QueryBuilder::<sqlx::Sqlite>::new(
-                        "SELECT tr.sequence,tr.content_id FROM observation_tool_results tr JOIN observation_events e ON e.sequence=tr.sequence JOIN interaction_observations i ON i.id=e.interaction_id WHERE tr.tool_id=",
+                        "SELECT tr.sequence,tr.content_id FROM observation_event_contents tr JOIN observation_events e ON e.sequence=tr.sequence JOIN interaction_observations i ON i.id=e.interaction_id WHERE tr.tool_id=",
                     );
                     query
                         .push_bind(tool_id)
@@ -1115,7 +1115,7 @@ impl ObservationStore {
             }
             Self::Postgres(pool, _) => {
                 let mut query = QueryBuilder::<sqlx::Postgres>::new(
-                    "SELECT tr.sequence,tr.content_id FROM observation_tool_results tr JOIN observation_events e ON e.sequence=tr.sequence WHERE e.interaction_id=",
+                    "SELECT tr.sequence,tr.content_id FROM observation_event_contents tr JOIN observation_events e ON e.sequence=tr.sequence WHERE e.interaction_id=",
                 );
                 query
                     .push_bind(&record.interaction_id)
@@ -1127,7 +1127,7 @@ impl ObservationStore {
                     found
                 } else {
                     let mut query = QueryBuilder::<sqlx::Postgres>::new(
-                        "SELECT tr.sequence,tr.content_id FROM observation_tool_results tr JOIN observation_events e ON e.sequence=tr.sequence JOIN interaction_observations i ON i.id=e.interaction_id WHERE tr.tool_id=",
+                        "SELECT tr.sequence,tr.content_id FROM observation_event_contents tr JOIN observation_events e ON e.sequence=tr.sequence JOIN interaction_observations i ON i.id=e.interaction_id WHERE tr.tool_id=",
                     );
                     query
                         .push_bind(tool_id)
@@ -1235,10 +1235,9 @@ impl ObservationStore {
         let Some(refs) = refs.get(&sequence) else {
             return Ok(Some(String::new()));
         };
-        let content_ids: Vec<i64> = refs.iter().map(|(_, content_id)| *content_id).collect();
-        let contents = super::content_refs::read_scoped(self, principal, &content_ids).await?;
+        let contents = super::content_refs::read_scoped(self, principal, refs).await?;
         let texts = contents
-            .require(content_ids)?
+            .require(refs.iter().copied())?
             .into_iter()
             .map(|body| body.text())
             .collect::<anyhow::Result<Vec<_>>>()?;
@@ -1828,7 +1827,9 @@ impl ObservationStore {
                         separated.push_bind(id);
                     }
                     query.push(")");
-                    query.build_query_as().fetch_all(pool).await?
+                    super::store::pg_read!(pool, |conn| {
+                        query.build_query_as().fetch_all(conn).await?
+                    })
                 }
             };
             principals.extend(rows);
@@ -2671,20 +2672,13 @@ impl ContentSummaries {
     }
 }
 
-fn refs_summary(
-    refs: &[(i64, i64)],
-    lengths: &std::collections::HashMap<i64, i64>,
-) -> anyhow::Result<ContentSummary> {
-    refs_summary_filtered(refs, lengths, false)
-}
-
-fn refs_summary_filtered(
-    refs: &[(i64, i64)],
+fn refs_summary<'a>(
+    refs: impl Iterator<Item = &'a i64>,
     lengths: &std::collections::HashMap<i64, i64>,
     skip_empty: bool,
 ) -> anyhow::Result<ContentSummary> {
-    let mut resolved = Vec::with_capacity(refs.len());
-    for (_, content_id) in refs {
+    let mut resolved = Vec::with_capacity(refs.size_hint().0);
+    for content_id in refs {
         let raw_len = *lengths
             .get(content_id)
             .with_context(|| format!("referenced content {content_id} is missing"))?;
@@ -2724,7 +2718,7 @@ impl ObservationStore {
                         inputs.push((row.try_get("id")?, row.try_get("input_sequence")?));
                     }
                     let mut query = QueryBuilder::<sqlx::Sqlite>::new(
-                        "SELECT interaction_id,sequence FROM observation_blocks WHERE channel='visible' AND interaction_id IN (",
+                        "SELECT interaction_id,sequence FROM observation_events WHERE kind='client_visible_content' AND item_ordinal IS NOT NULL AND interaction_id IN (",
                     );
                     let mut separated = query.separated(",");
                     for id in chunk {
@@ -2752,7 +2746,7 @@ impl ObservationStore {
                         inputs.push((row.try_get("id")?, row.try_get("input_sequence")?));
                     }
                     let mut query = QueryBuilder::<sqlx::Postgres>::new(
-                        "SELECT interaction_id,sequence FROM observation_blocks WHERE channel='visible' AND interaction_id IN (",
+                        "SELECT interaction_id,sequence FROM observation_events WHERE kind='client_visible_content' AND item_ordinal IS NOT NULL AND interaction_id IN (",
                     );
                     let mut separated = query.separated(",");
                     for id in chunk {
@@ -2778,28 +2772,22 @@ impl ObservationStore {
             .chain(outputs.values().flatten().copied())
             .collect();
         let refs = self.event_refs(&sequences).await?;
-        let content_ids: Vec<i64> = refs
-            .values()
-            .flatten()
-            .map(|(_, content_id)| *content_id)
-            .collect();
+        let content_ids: Vec<i64> = refs.values().flatten().copied().collect();
         let lengths = self.content_lengths(&content_ids).await?;
         for (id, sequence) in inputs {
             let summary = refs
                 .get(&sequence)
-                .map(|refs| refs_summary(refs, &lengths))
+                .map(|refs| refs_summary(refs.iter(), &lengths, false))
                 .transpose()?
                 .unwrap_or_default();
             summaries.input.insert(id, summary);
         }
         for (id, sequences) in outputs {
-            let block_refs: Vec<(i64, i64)> = sequences
+            let block_refs = sequences
                 .into_iter()
                 .filter_map(|sequence| refs.get(&sequence))
-                .flatten()
-                .copied()
-                .collect();
-            let summary = refs_summary_filtered(&block_refs, &lengths, true)?;
+                .flatten();
+            let summary = refs_summary(block_refs, &lengths, true)?;
             summaries.output.insert(id, summary);
         }
         Ok(summaries)
@@ -2841,17 +2829,16 @@ impl ObservationStore {
     async fn event_refs(
         &self,
         sequences: &[i64],
-    ) -> anyhow::Result<std::collections::HashMap<i64, Vec<(i64, i64)>>> {
-        let mut refs: std::collections::HashMap<i64, Vec<(i64, i64)>> =
-            std::collections::HashMap::new();
+    ) -> anyhow::Result<std::collections::HashMap<i64, Vec<i64>>> {
+        let mut refs: std::collections::HashMap<i64, Vec<i64>> = std::collections::HashMap::new();
         if sequences.is_empty() {
             return Ok(refs);
         }
         for chunk in sequences.chunks(IN_LIST_BATCH) {
-            let rows: Vec<(i64, i64, i64)> = match self {
+            let rows: Vec<(i64, i64)> = match self {
                 Self::Sqlite(pool, _) => {
                     let mut query = QueryBuilder::<sqlx::Sqlite>::new(
-                        "SELECT sequence,ordinal,content_id FROM observation_event_contents WHERE sequence IN (",
+                        "SELECT sequence,content_id FROM observation_event_contents WHERE tool_id IS NULL AND sequence IN (",
                     );
                     let mut separated = query.separated(",");
                     for sequence in chunk {
@@ -2862,7 +2849,7 @@ impl ObservationStore {
                 }
                 Self::Postgres(pool, _) => {
                     let mut query = QueryBuilder::<sqlx::Postgres>::new(
-                        "SELECT sequence,ordinal,content_id FROM observation_event_contents WHERE sequence IN (",
+                        "SELECT sequence,content_id FROM observation_event_contents WHERE tool_id IS NULL AND sequence IN (",
                     );
                     let mut separated = query.separated(",");
                     for sequence in chunk {
@@ -2872,10 +2859,8 @@ impl ObservationStore {
                     query.build_query_as().fetch_all(pool).await?
                 }
             };
-            for (sequence, ordinal, content_id) in rows {
-                refs.entry(sequence)
-                    .or_default()
-                    .push((ordinal, content_id));
+            for (sequence, content_id) in rows {
+                refs.entry(sequence).or_default().push(content_id);
             }
         }
         Ok(refs)
@@ -2911,35 +2896,28 @@ impl ObservationStore {
         let Some(refs) = refs.get(&sequence) else {
             return Ok(String::new());
         };
-        let content_ids: Vec<i64> = refs.iter().map(|(_, content_id)| *content_id).collect();
-        let contents = self
-            .read_interaction_bodies(interaction_id, &content_ids)
-            .await?;
+        let contents = self.read_interaction_bodies(interaction_id, refs).await?;
         Ok(contents
-            .require(content_ids)?
+            .require(refs.iter().copied())?
             .into_iter()
             .map(|body| body.text())
             .collect::<anyhow::Result<Vec<_>>>()?
             .join("\n"))
     }
 
-    /// 完整可见输出：从块表按 sequence 顺序展开正文，模型轮次之间以空行分隔。
+    /// 完整可见输出：按 sequence 顺序展开正文，模型轮次之间以空行分隔。
     pub(super) async fn visible_output_text(
         &self,
         interaction_id: &str,
         through: i64,
     ) -> anyhow::Result<String> {
-        let blocks = self.visible_blocks(interaction_id, through).await?;
+        let blocks = self.visible_blocks(interaction_id, through, false).await?;
         if blocks.is_empty() {
             return Ok(String::new());
         }
         let sequences: Vec<i64> = blocks.iter().map(|block| block.sequence).collect();
         let refs = self.event_refs(&sequences).await?;
-        let content_ids: Vec<i64> = refs
-            .values()
-            .flatten()
-            .map(|(_, content_id)| *content_id)
-            .collect();
+        let content_ids: Vec<i64> = refs.values().flatten().copied().collect();
         let contents = self
             .read_interaction_bodies(interaction_id, &content_ids)
             .await?;
@@ -2949,12 +2927,8 @@ impl ObservationStore {
         let mut output = String::new();
         let mut current_turn: Option<i64> = None;
         for block in blocks {
-            let bodies = contents.require(
-                refs.get(&block.sequence)
-                    .into_iter()
-                    .flatten()
-                    .map(|(_, content_id)| *content_id),
-            )?;
+            let bodies =
+                contents.require(refs.get(&block.sequence).into_iter().flatten().copied())?;
             let text = super::blocks::fill(
                 block.envelope.as_ref(),
                 &bodies,
@@ -2990,22 +2964,28 @@ impl ObservationStore {
         &self,
         interaction_id: &str,
         through: i64,
+        latest_only: bool,
     ) -> anyhow::Result<Vec<VisibleBlockRow>> {
+        let sql = if latest_only {
+            "SELECT sequence,run_id,envelope FROM observation_events WHERE interaction_id=$1 AND kind='client_visible_content' AND item_ordinal IS NOT NULL AND sequence<=$2 ORDER BY sequence DESC LIMIT 1"
+        } else {
+            "SELECT sequence,run_id,envelope FROM observation_events WHERE interaction_id=$1 AND kind='client_visible_content' AND item_ordinal IS NOT NULL AND sequence<=$2 ORDER BY sequence"
+        };
         let rows: Vec<(i64, String, Option<Vec<u8>>)> = match self {
-            Self::Sqlite(pool, _) => sqlx::query_as(
-                "SELECT sequence,run_id,envelope FROM observation_blocks WHERE interaction_id=? AND channel='visible' AND sequence<=? ORDER BY sequence",
-            )
-            .bind(interaction_id)
-            .bind(through)
-            .fetch_all(pool)
-            .await?,
-            Self::Postgres(pool, _) => sqlx::query_as(
-                "SELECT sequence,run_id,envelope FROM observation_blocks WHERE interaction_id=$1 AND channel='visible' AND sequence<=$2 ORDER BY sequence",
-            )
-            .bind(interaction_id)
-            .bind(through)
-            .fetch_all(pool)
-            .await?,
+            Self::Sqlite(pool, _) => {
+                sqlx::query_as(sql)
+                    .bind(interaction_id)
+                    .bind(through)
+                    .fetch_all(pool)
+                    .await?
+            }
+            Self::Postgres(pool, _) => {
+                sqlx::query_as(sql)
+                    .bind(interaction_id)
+                    .bind(through)
+                    .fetch_all(pool)
+                    .await?
+            }
         };
         rows.into_iter()
             .map(|(sequence, run_id, envelope)| {
@@ -3074,25 +3054,7 @@ impl ObservationStore {
                         separated.push_bind(*id);
                     }
                     separated.push_unseparated(")");
-                    let mut rows = query
-                        .build_query_as::<(i64, String)>()
-                        .fetch_all(pool)
-                        .await?;
-                    let mut query = QueryBuilder::<sqlx::Sqlite>::new(
-                        "SELECT tr.content_id,e.interaction_id FROM observation_tool_results tr JOIN observation_events e ON e.sequence=tr.sequence WHERE e.interaction_id IS NOT NULL AND tr.content_id IN (",
-                    );
-                    let mut separated = query.separated(",");
-                    for id in chunk {
-                        separated.push_bind(*id);
-                    }
-                    separated.push_unseparated(")");
-                    rows.extend(
-                        query
-                            .build_query_as::<(i64, String)>()
-                            .fetch_all(pool)
-                            .await?,
-                    );
-                    rows
+                    query.build_query_as().fetch_all(pool).await?
                 }
                 Self::Postgres(pool, _) => {
                     let mut query = QueryBuilder::<sqlx::Postgres>::new(
@@ -3103,25 +3065,7 @@ impl ObservationStore {
                         separated.push_bind(*id);
                     }
                     separated.push_unseparated(")");
-                    let mut rows = query
-                        .build_query_as::<(i64, String)>()
-                        .fetch_all(pool)
-                        .await?;
-                    let mut query = QueryBuilder::<sqlx::Postgres>::new(
-                        "SELECT tr.content_id,e.interaction_id FROM observation_tool_results tr JOIN observation_events e ON e.sequence=tr.sequence WHERE e.interaction_id IS NOT NULL AND tr.content_id IN (",
-                    );
-                    let mut separated = query.separated(",");
-                    for id in chunk {
-                        separated.push_bind(*id);
-                    }
-                    separated.push_unseparated(")");
-                    rows.extend(
-                        query
-                            .build_query_as::<(i64, String)>()
-                            .fetch_all(pool)
-                            .await?,
-                    );
-                    rows
+                    query.build_query_as().fetch_all(pool).await?
                 }
             };
             for (content_id, interaction_id) in rows {
@@ -3140,21 +3084,19 @@ impl ObservationStore {
         interaction_id: &str,
         through: i64,
     ) -> anyhow::Result<String> {
-        let blocks = self.visible_blocks(interaction_id, through).await?;
+        let blocks = self.visible_blocks(interaction_id, through, true).await?;
         let Some(block) = blocks.last() else {
             return Ok(String::new());
         };
         let refs = self.event_refs(&[block.sequence]).await?;
-        let content_ids: Vec<i64> = refs
+        let content_ids = refs
             .get(&block.sequence)
-            .into_iter()
-            .flatten()
-            .map(|(_, content_id)| *content_id)
-            .collect();
+            .map(Vec::as_slice)
+            .unwrap_or_default();
         let contents = self
-            .read_interaction_bodies(interaction_id, &content_ids)
+            .read_interaction_bodies(interaction_id, content_ids)
             .await?;
-        let bodies = contents.require(content_ids)?;
+        let bodies = contents.require(content_ids.iter().copied())?;
         Ok(super::blocks::fill(
             block.envelope.as_ref(),
             &bodies,

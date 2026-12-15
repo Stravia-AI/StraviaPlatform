@@ -63,12 +63,13 @@ impl ResourceUsage {
         }
     }
 
+    pub(crate) fn items(&self) -> u64 {
+        self.0.items.load(Ordering::Relaxed)
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn totals(&self) -> (u64, u64) {
-        (
-            self.0.items.load(Ordering::Relaxed),
-            self.0.bytes.load(Ordering::Relaxed),
-        )
+        (self.items(), self.0.bytes.load(Ordering::Relaxed))
     }
 }
 

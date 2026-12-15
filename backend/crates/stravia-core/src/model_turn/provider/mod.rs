@@ -891,7 +891,7 @@ mod diagnostic_tests {
             estimated_input_tokens: None,
         });
         let attempt = AttemptObservation::new(
-            Some(run),
+            Some(run.clone()),
             "turn-thinking".into(),
             "target".into(),
             "provider".into(),
@@ -916,15 +916,24 @@ mod diagnostic_tests {
             ),
         });
         attempt.finish("completed", Some(200), None, None, None);
+        run.finish(crate::interaction_observation::RunOutcome {
+            client_output_committed: true,
+            delivery: None,
+            delivery_completed_at: None,
+            status: "completed".into(),
+            terminal_reason: None,
+            generation_node_id: None,
+            generation_root_id: None,
+        });
         observation.flush().await?;
         let count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM observation_blocks WHERE run_id = 'thinking-empty-carrier' AND channel = 'thinking'",
+            "SELECT COUNT(*) FROM observation_events WHERE run_id = 'thinking-empty-carrier' AND kind = 'model_thinking' AND item_ordinal IS NOT NULL",
         )
         .fetch_one(&pool)
         .await?;
         assert_eq!(
             count, 1,
-            "signature-only empty thinking carrier must not create a blank observation_blocks row"
+            "signature-only empty thinking carrier must not create a blank thinking fact"
         );
         observation.shutdown().await;
         Ok(())

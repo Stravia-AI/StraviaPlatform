@@ -184,6 +184,17 @@ fn top_level_instructions_are_not_inserted_into_message_history() {
         request.instructions.as_deref(),
         Some("Follow the request-level contract.")
     );
+    assert!(!request.parameters.resets(ParameterReset::Instructions));
+    for instructions in [serde_json::json!(""), serde_json::Value::Null] {
+        let cleared = ResponsesDecoder
+            .decode_request(serde_json::json!({
+                "previous_response_id": "resp_previous",
+                "instructions": instructions,
+                "input": "continue"
+            }))
+            .expect("explicit reset");
+        assert!(cleared.parameters.resets(ParameterReset::Instructions));
+    }
     assert_eq!(request.items.len(), 1);
     assert_eq!(request.items[0].role, Role::User);
 }
@@ -248,6 +259,27 @@ fn resolves_item_references_from_the_current_request_graph() {
     assert_eq!(request.items[1].content.to_text(), "repeat me");
     assert_eq!(request.items[1].id_ref(), Some("msg_local"));
 }
+
+#[test]
+fn forward_references_use_the_last_named_item_without_replacing_earlier_messages() {
+    let request = ResponsesDecoder
+        .decode_request(serde_json::json!({
+            "model": "logical-model",
+            "input": [
+                {"id": "msg"},
+                {"id": "msg", "role": "user", "content": "first"},
+                {"role": "user", "content": "middle"},
+                {"id": "msg", "role": "assistant", "content": "last"},
+                {"type": "item_reference", "id": "msg"}
+            ]
+        }))
+        .unwrap();
+    let text: Vec<_> = request.items.iter().map(|i| i.content.to_text()).collect();
+    assert_eq!(text, ["last", "first", "middle", "last", "last"]);
+    assert_eq!(request.items[0].role, Role::Assistant);
+    assert_eq!(request.items[1].role, Role::User);
+}
+
 #[test]
 fn preserves_fields_added_after_the_dated_protocol() {
     let request = ResponsesDecoder

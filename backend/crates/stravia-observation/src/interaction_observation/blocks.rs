@@ -5,6 +5,7 @@
 //! 指针顺序把正文填回外壳，再派生出事件视图需要的 `text` 与 `parts`。
 
 use anyhow::{Context, ensure};
+use serde::Deserialize;
 use serde_json::Value;
 use stravia_runtime_contract::protocol::ir::{AiItem, content::item_content_units};
 
@@ -33,7 +34,7 @@ pub(super) fn split(item: Option<&Value>, fallback_text: &str) -> SplitBlock {
             envelope: None,
         };
     };
-    let typed = match serde_json::from_value::<AiItem>(item.clone()) {
+    let typed = match AiItem::deserialize(item) {
         Ok(typed) => typed,
         Err(error) => {
             tracing::warn!(%error, "observation block item is not a canonical AI item; storing its text only");
@@ -43,16 +44,14 @@ pub(super) fn split(item: Option<&Value>, fallback_text: &str) -> SplitBlock {
             };
         }
     };
-    let mut units = Vec::new();
-    let mut pointers = Vec::new();
-    for unit in item_content_units(&typed) {
-        pointers.push(unit.pointer.clone());
-        units.push(unit_content(&unit));
-    }
     let mut shell = item.clone();
-    for pointer in &pointers {
-        clear_pointer(&mut shell, pointer);
-    }
+    let units = item_content_units(&typed)
+        .into_iter()
+        .map(|unit| {
+            clear_pointer(&mut shell, &unit.pointer);
+            unit_content(&unit)
+        })
+        .collect();
     SplitBlock {
         units,
         envelope: Some(shell),
@@ -82,26 +81,23 @@ pub(super) fn fill(
             text: join_text(bodies)?,
         });
     };
-    let typed = serde_json::from_value::<AiItem>(envelope.clone())
+    let typed = AiItem::deserialize(envelope)
         .context("stored block envelope is not a canonical AI item")?;
-    let pointers: Vec<String> = item_content_units(&typed)
-        .into_iter()
-        .map(|unit| unit.pointer)
-        .collect();
+    let units = item_content_units(&typed);
     ensure!(
-        pointers.len() == bodies.len(),
+        units.len() == bodies.len(),
         "block has {} content units but {} bodies",
-        pointers.len(),
+        units.len(),
         bodies.len()
     );
     let mut filled = envelope.clone();
-    for (pointer, body) in pointers.iter().zip(bodies) {
-        set_pointer(&mut filled, pointer, body)?;
+    for (unit, body) in units.into_iter().zip(bodies) {
+        set_pointer(&mut filled, &unit.pointer, body)?;
     }
     let text = match channel {
         BlockChannel::Thinking => join_text(bodies)?,
         BlockChannel::Visible => {
-            let item = serde_json::from_value::<AiItem>(filled.clone())
+            let item = AiItem::deserialize(&filled)
                 .context("restored block is not a canonical AI item")?;
             match item.output_text_ref().or_else(|| item.refusal_ref()) {
                 Some(text) => text.to_owned(),

@@ -711,7 +711,7 @@ impl GenerationChainWrite {
             parent_checkpoint = Some(snapshot);
             parent_guard = Some(guard);
         }
-        let admission = crate::storage::PromptAdmission {
+        let mut admission = crate::storage::PromptAdmission {
             context_window_id: Some(window.id),
             context_window_index: Some(window.index),
             atomic_lineage_created: self.chain.atomic_state.is_some(),
@@ -775,47 +775,28 @@ impl GenerationChainWrite {
             if store.shares_sql_database() && state.is_sql_backed() {
                 let lease_id =
                     stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
-                let committed = state
+                let (committed, lease_id) = state
                     .fork_atomic_state_and_insert_prompt_admission(
-                        &principal,
-                        &admission.id,
-                        parent_checkpoint.as_deref(),
-                        &lease_id,
+                        parent_checkpoint,
+                        lease_id,
                         history_epoch,
-                        &admission,
+                        admission,
                     )
                     .await?;
+                admission = committed;
                 drop(parent_guard);
-                if committed {
-                    let guard = crate::plugin::atomic_lease::AtomicLeaseGuard::from_established(
-                        state.clone(),
-                        principal.clone(),
-                        admission_id.clone(),
-                        lease_id.clone(),
-                    );
-                    let context = crate::plugin::execution::AtomicConversationContext {
-                        principal,
-                        admission_id,
-                        atomic_lease_id: lease_id,
-                    };
-                    (Some(context), Some(guard))
-                } else {
-                    let guard = crate::plugin::atomic_lease::AtomicLeaseGuard::fork_at_epoch(
-                        state.clone(),
-                        principal.clone(),
-                        admission_id.clone(),
-                        parent_checkpoint.as_deref(),
-                        history_epoch,
-                    )
-                    .await?;
-                    store.insert_at_epoch(&admission, history_epoch).await?;
-                    let context = crate::plugin::execution::AtomicConversationContext {
-                        principal,
-                        admission_id,
-                        atomic_lease_id: guard.lease_id().to_owned(),
-                    };
-                    (Some(context), Some(guard))
-                }
+                let guard = crate::plugin::atomic_lease::AtomicLeaseGuard::from_established(
+                    state.clone(),
+                    principal.clone(),
+                    admission_id.clone(),
+                    lease_id.clone(),
+                );
+                let context = crate::plugin::execution::AtomicConversationContext {
+                    principal,
+                    admission_id,
+                    atomic_lease_id: lease_id,
+                };
+                (Some(context), Some(guard))
             } else {
                 let guard = crate::plugin::atomic_lease::AtomicLeaseGuard::fork_at_epoch(
                     state.clone(),

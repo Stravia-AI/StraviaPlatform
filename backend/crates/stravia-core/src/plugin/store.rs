@@ -11,6 +11,7 @@ use crate::db::models::Provider;
 use crate::provider_models::{ProviderModelMetadata, ProviderModelPresence, ProviderModelRecord};
 use crate::storage::memory::MemoryOAuthCredentialStore;
 
+mod admission;
 #[path = "atomic_journal.rs"]
 pub(crate) mod atomic_journal;
 #[path = "atomic_journal_gc.rs"]
@@ -20,6 +21,7 @@ mod atomic_journal_gc;
 mod atomic_journal_tests;
 mod automatic;
 mod marketplace;
+pub(crate) mod sqlite_batch;
 
 pub(super) use automatic::AutomaticInstall;
 
@@ -27,6 +29,7 @@ pub(super) use automatic::AutomaticInstall;
 #[derive(Clone)]
 pub struct PluginStore {
     backend: PluginStoreBackend,
+    sqlite_admissions: Arc<sqlite_batch::Groups<admission::Admission>>,
     config_projection: Option<Arc<crate::runtime_config::Projection>>,
     volatile_store: Arc<std::sync::RwLock<Option<super::volatile_state::VolatileStore>>>,
 }
@@ -1000,6 +1003,7 @@ impl PluginStore {
             backend: self.backend.clone(),
             config_projection: Some(projection),
             volatile_store: self.volatile_store.clone(),
+            sqlite_admissions: self.sqlite_admissions.clone(),
         }
     }
 
@@ -1038,6 +1042,7 @@ impl PluginStore {
             }),
             config_projection: None,
             volatile_store: Arc::new(std::sync::RwLock::new(None)),
+            sqlite_admissions: Default::default(),
         }
     }
 
@@ -1155,6 +1160,7 @@ impl PluginStore {
             backend: PluginStoreBackend::Sqlite(pool),
             config_projection: None,
             volatile_store: Arc::new(std::sync::RwLock::new(None)),
+            sqlite_admissions: Default::default(),
         }
     }
 
@@ -1163,6 +1169,7 @@ impl PluginStore {
             backend: PluginStoreBackend::Postgres(pool),
             config_projection: None,
             volatile_store: Arc::new(std::sync::RwLock::new(None)),
+            sqlite_admissions: Default::default(),
         }
     }
 
@@ -2024,131 +2031,31 @@ impl PluginStore {
             .await
     }
 
-    /// Atomically fork an atomic state lineage/lease and insert the corresponding
-    /// `prompt_admissions` row in a single SQLite/PostgreSQL write transaction.
-    /// Returns `Ok(false)` on the in-memory backend so callers can use the
-    /// standalone two-step path.
-    #[allow(clippy::too_many_arguments)]
+    /// SQL-only: fork the prompt's lineage, establish its lease and insert the prompt
+    /// atomically. Returns the owned prompt and lease only after commit. A stale
+    /// epoch/checkpoint, duplicate lease or failed insertion aborts this fork.
     pub(crate) async fn fork_atomic_state_and_insert_prompt_admission(
         &self,
-        principal: &str,
-        admission_id: &str,
-        parent_checkpoint: Option<&str>,
-        lease: &str,
+        parent_checkpoint: Option<String>,
+        lease: String,
         expected_epoch: i64,
-        prompt_admission: &crate::storage::PromptAdmission,
-    ) -> anyhow::Result<bool> {
-        macro_rules! fork_and_insert {
-            ($pool:expr, $lock:literal, $pg:expr, $insert_fn:path) => {{
-                let mut tx = $pool.begin_write().await?;
-                sqlx::query($lock).execute(&mut *tx).await?;
-                let epoch_sql = if $pg {
-                    "SELECT epoch FROM prompt_admission_epoch WHERE id=1 FOR SHARE"
-                } else {
-                    "SELECT epoch FROM prompt_admission_epoch WHERE id=1"
-                };
-                let current_epoch: i64 = sqlx::query_scalar(epoch_sql).fetch_one(&mut *tx).await?;
-                if expected_epoch != current_epoch {
-                    return Err(PluginStorageError::StaleOperation.into());
-                }
-                if $pg {
-                    sqlx::query(
-                        "SELECT pg_advisory_xact_lock(hashtext('lineage:' || $1),hashtext($2))",
-                    )
-                    .bind(principal)
-                    .bind(admission_id)
-                    .execute(&mut *tx)
-                    .await?;
-                }
-                let exists: Option<i64> = sqlx::query_scalar(
-                    "SELECT CAST(1 AS BIGINT) FROM vendor_atomic_lineages WHERE principal=$1 AND admission_id=$2",
-                )
-                .bind(principal)
-                .bind(admission_id)
-                .fetch_optional(&mut *tx)
-                .await?;
-                if exists.is_none() {
-                    let mut boundary_head: Option<String> = None;
-                    let mut model_turn_cursor: Option<String> = None;
-                    let mut branched = false;
-                    if let Some(parent) = parent_checkpoint {
-                        let found: Option<(Option<String>, Option<String>, i64)> = sqlx::query_as(
-                            "UPDATE vendor_atomic_checkpoints SET fork_count=fork_count+1 WHERE principal=$1 AND checkpoint_id=$2 RETURNING boundary_head, model_turn_cursor, fork_count",
-                        )
-                        .bind(principal)
-                        .bind(parent)
-                        .fetch_optional(&mut *tx)
-                        .await?;
-                        let (head, cursor, fork_count) =
-                            found.ok_or(PluginStorageError::StaleOperation)?;
-                        boundary_head = head;
-                        model_turn_cursor = cursor;
-                        branched = fork_count > 1;
-                        sqlx::query(
-                            "INSERT INTO vendor_atomic_cells(vendor_id,provider_id,principal,admission_id,cell_key,revision,payload,journal_head) SELECT vendor_id,provider_id,principal,$3,cell_key,revision,payload,journal_head FROM vendor_atomic_checkpoint_cells WHERE principal=$1 AND checkpoint_id=$2",
-                        )
-                        .bind(principal)
-                        .bind(parent)
-                        .bind(admission_id)
-                        .execute(&mut *tx)
-                        .await?;
-                    }
-                    sqlx::query(
-                        "INSERT INTO vendor_atomic_lineages(principal,admission_id,created_at_ms,history_epoch,boundary_head,model_turn_cursor,branched) VALUES($1,$2,$3,$4,$5,$6,$7)",
-                    )
-                    .bind(principal)
-                    .bind(admission_id)
-                    .bind(chrono::Utc::now().timestamp_millis())
-                    .bind(current_epoch)
-                    .bind(boundary_head)
-                    .bind(model_turn_cursor)
-                    .bind(branched)
-                    .execute(&mut *tx)
-                    .await?;
-                } else {
-                    let lineage_epoch: i64 = sqlx::query_scalar(
-                        "SELECT history_epoch FROM vendor_atomic_lineages WHERE principal=$1 AND admission_id=$2",
-                    )
-                    .bind(principal)
-                    .bind(admission_id)
-                    .fetch_one(&mut *tx)
-                    .await?;
-                    if lineage_epoch != current_epoch {
-                        return Err(PluginStorageError::StaleOperation.into());
-                    }
-                }
-                let inserted = sqlx::query(
-                    "INSERT INTO vendor_atomic_leases(principal,admission_id,lease_id,expires_at_ms) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING",
-                )
-                .bind(principal)
-                .bind(admission_id)
-                .bind(lease)
-                .bind(chrono::Utc::now().timestamp_millis() + 120_000)
-                .execute(&mut *tx)
-                .await?
-                .rows_affected();
-                if inserted != 1 {
-                    return Err(PluginStorageError::StaleOperation.into());
-                }
-                $insert_fn(&mut tx, prompt_admission, expected_epoch, false).await?;
-                tx.commit().await?;
-                Ok(true)
-            }};
-        }
+        prompt: crate::storage::PromptAdmission,
+    ) -> anyhow::Result<(crate::storage::PromptAdmission, String)> {
+        let job = admission::Admission {
+            prompt,
+            parent_checkpoint,
+            lease,
+            expected_epoch,
+        };
         match &self.backend {
-            PluginStoreBackend::Memory(_) => Ok(false),
-            PluginStoreBackend::Sqlite(pool) => fork_and_insert!(
-                pool,
-                "UPDATE vendor_atomic_revision SET revision=revision WHERE id=1",
-                false,
-                crate::storage::sqlite::prompt_admissions::insert_in_tx
-            ),
-            PluginStoreBackend::Postgres(pool) => fork_and_insert!(
-                pool,
-                "SELECT pg_advisory_xact_lock_shared(7342179085017261)",
-                true,
-                crate::storage::postgres::prompt_admissions::insert_in_tx
-            ),
+            PluginStoreBackend::Memory(_) => anyhow::bail!("atomic prompt admission requires SQL"),
+            PluginStoreBackend::Sqlite(pool) => self.sqlite_admissions.submit(pool, job).await,
+            PluginStoreBackend::Postgres(pool) => {
+                let mut tx = pool.begin_write().await?;
+                job.write_postgres(&mut tx).await?;
+                tx.commit().await?;
+                Ok((job.prompt, job.lease))
+            }
         }
     }
 

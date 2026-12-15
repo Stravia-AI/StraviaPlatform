@@ -1,4 +1,5 @@
 use super::*;
+use crate::storage::money::ProviderWithBasis;
 
 #[derive(Clone)]
 pub(super) struct PostgresProviderStore {
@@ -9,28 +10,23 @@ pub(super) struct PostgresProviderStore {
 #[async_trait]
 impl ProviderStore for PostgresProviderStore {
     async fn list(&self) -> anyhow::Result<Vec<Provider>> {
-        let mut providers =
-            sqlx::query_as::<_, Provider>(sqlx::AssertSqlSafe(provider_select(None)))
-                .fetch_all(&self.pool)
-                .await?;
-        let bases = load_cost_bases(&self.pool).await?;
-        for provider in &mut providers {
-            provider.cost_basis = bases.get(&provider.id).copied().unwrap_or_default();
-        }
-        Ok(providers)
+        sqlx::query_as::<_, ProviderWithBasis>(sqlx::AssertSqlSafe(provider_select(None)))
+            .fetch_all(&self.pool)
+            .await?
+            .into_iter()
+            .map(ProviderWithBasis::decode)
+            .collect()
     }
 
     async fn get(&self, id: &str) -> anyhow::Result<Option<Provider>> {
-        let mut provider = sqlx::query_as::<_, Provider>(sqlx::AssertSqlSafe(provider_select(
-            Some("WHERE id = $1"),
-        )))
+        sqlx::query_as::<_, ProviderWithBasis>(sqlx::AssertSqlSafe(provider_select(Some(
+            "WHERE id = $1",
+        ))))
         .bind(id)
         .fetch_optional(&self.pool)
-        .await?;
-        if let Some(provider) = provider.as_mut() {
-            load_cost_basis(&self.pool, provider).await?;
-        }
-        Ok(provider)
+        .await?
+        .map(ProviderWithBasis::decode)
+        .transpose()
     }
 
     async fn create(&self, input: CreateProviderRecord) -> anyhow::Result<Provider> {
@@ -893,46 +889,6 @@ impl ProviderStore for PostgresProviderStore {
         .into_iter()
         .collect())
     }
-}
-
-async fn load_cost_basis(pool: &Pool<Postgres>, provider: &mut Provider) -> anyhow::Result<()> {
-    let basis: Option<String> = sqlx::query_scalar(
-        "SELECT basis FROM provider_cost_plans WHERE provider_id = $1 \
-         ORDER BY effective_from DESC, id DESC LIMIT 1",
-    )
-    .bind(&provider.id)
-    .fetch_optional(pool)
-    .await?;
-    provider.cost_basis = basis
-        .as_deref()
-        .map(crate::storage::money::parse_cost_basis)
-        .transpose()?
-        .unwrap_or_default();
-    Ok(())
-}
-
-async fn load_cost_bases(
-    pool: &Pool<Postgres>,
-) -> anyhow::Result<std::collections::HashMap<String, crate::pricing::CostBasis>> {
-    let rows: Vec<(String, String)> = sqlx::query_as(
-        "SELECT provider_id, basis FROM (\
-           SELECT provider_id, basis, \
-                  ROW_NUMBER() OVER (\
-                    PARTITION BY provider_id ORDER BY effective_from DESC, id DESC\
-                  ) AS row_number \
-           FROM provider_cost_plans\
-         ) ranked WHERE row_number = 1",
-    )
-    .fetch_all(pool)
-    .await?;
-    rows.into_iter()
-        .map(|(provider_id, basis)| {
-            Ok((
-                provider_id,
-                crate::storage::money::parse_cost_basis(&basis)?,
-            ))
-        })
-        .collect()
 }
 
 #[cfg(test)]
