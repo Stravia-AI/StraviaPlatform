@@ -739,7 +739,8 @@ jobs:
             target/vendor-plugins-all
             target/vendor-test-fixtures
           if-no-files-found: error
-          retention-days: 1
+          # Forgejo upload-artifact@v4 写入的 expires_at 比 retention-days 少 1 天，设为 1 会立即过期。
+          retention-days: 2
 
       - name: Prune Linux x64 E2E Cargo target cache
         id: target-cache-prune
@@ -1670,7 +1671,8 @@ jobs:
             frontend/stravia-webui/dist
             target/vendor-plugins
           if-no-files-found: error
-          retention-days: 1
+          # Forgejo upload-artifact@v4 写入的 expires_at 比 retention-days 少 1 天，设为 1 会立即过期。
+          retention-days: 2
 
   macos-cross-smoke:
     name: macOS cross-compile & rcodesign/DMG smoke (${{ matrix.suffix }})
