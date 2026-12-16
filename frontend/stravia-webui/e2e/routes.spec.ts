@@ -1919,34 +1919,40 @@ test('Destination status reflects runtime state without overwriting the editor d
   const resourceTitle = page.getByRole('heading', { level: 1 })
   await expect(resourceTitle).toHaveText('status-route')
   const card = page.locator('[data-slot="target-card"][data-key="target-1"]')
-  await expect(card).toContainText('Cooling down')
-  await expect(card.getByRole('status')).toContainText('left')
+  const mark = card.locator('button[data-tone]')
+  await expect(mark).toHaveAccessibleName('Cooling down · 42s left')
+  await mark.focus()
+  await expect(page.getByRole('tooltip')).toHaveText('Cooling down · 42s left')
+  await page.keyboard.press('Escape')
+  await expect(page.getByRole('tooltip')).toHaveCount(0)
 
   await page.locator('#route-display-name').fill('My unsaved label')
   await expect(resourceTitle).toHaveText('status-route')
   statusMode = 'paused'
-  await expect(card.getByRole('status')).toHaveText('Allowance paused')
+  await expect(mark).toHaveAccessibleName('Allowance paused')
+  await mark.hover()
+  await expect(page.getByRole('tooltip')).toHaveText('Allowance paused')
   statusMode = 'invalid'
-  await expect(card.getByRole('status')).toHaveText('Invalid')
+  await expect(mark).toHaveAccessibleName('Invalid')
   statusMode = 'available'
-  await expect(card.getByRole('status')).toHaveText('Available')
+  await expect(mark).toHaveAccessibleName('Available')
   await expect(page.locator('#route-display-name')).toHaveValue('My unsaved label')
 
   const purposeSelect = page.getByRole('combobox', { name: 'Purpose', exact: true })
   await purposeSelect.click()
   await page.getByRole('option', { name: 'Image Generation', exact: true }).click()
-  await expect(card.getByRole('status')).toHaveText('Destination does not support this purpose')
-  await expect(card.getByRole('status')).toHaveAttribute('data-tone', 'error')
+  await expect(mark).toHaveAccessibleName('Destination does not support this purpose')
+  await expect(mark).toHaveAttribute('data-tone', 'error')
   await expect(page.getByRole('alert')).toHaveCount(0)
   await page.getByRole('button', { name: 'Save model', exact: true }).click()
   await expect(page.getByRole('alert')).toContainText('Provider · upstream-model')
   expect(writes).toBe(0)
   await purposeSelect.click()
   await page.getByRole('option', { name: 'Inference', exact: true }).click()
-  await expect(card.getByRole('status')).toHaveText('Available')
+  await expect(mark).toHaveAccessibleName('Available')
 
   statusMode = 'error'
-  await expect(card.getByRole('status')).toHaveCount(0)
+  await expect(mark).toHaveCount(0)
   const failure = page.getByRole('status').filter({ hasText: 'Destination status unavailable' })
   await expect(failure).toContainText('Status store unavailable')
   const retryButton = page.getByRole('button', { name: 'Retry' })
@@ -1954,7 +1960,7 @@ test('Destination status reflects runtime state without overwriting the editor d
 
   statusMode = 'available'
   await retryButton.click()
-  await expect(card.getByRole('status')).toHaveText('Available')
+  await expect(mark).toHaveAccessibleName('Available')
   await expect(page.getByRole('status').filter({ hasText: 'Destination status unavailable' })).toHaveCount(0)
   await expect(page.locator('#route-display-name')).toHaveValue('My unsaved label')
 })
@@ -2663,7 +2669,9 @@ test('Model editor pools same-model accounts, deduplicates strategy labels, and 
   page,
 }) => {
   const providers = [
-    geometryProvider('pool-a', 'Antigravity 1'),
+    geometryProvider('pool-a', 'Antigravity 1', ['inference'], {
+      account_hold: { reason: 'appeal_required', held_at: '2026-08-17T00:00:00Z', updated_at: '2026-08-17T00:00:00Z' },
+    }),
     geometryProvider('pool-b', 'Antigravity 2'),
     geometryProvider('pool-c', 'Antigravity 3'),
     geometryProvider('pool-d', 'Antigravity 4'),
@@ -2752,7 +2760,22 @@ test('Model editor pools same-model accounts, deduplicates strategy labels, and 
     }
     return route.fulfill({ json: { data: saved } })
   })
-  await page.route('**/api/v1/models/pooled-route/target-statuses', (route) => route.fulfill({ json: { data: [] } }))
+  await page.route('**/api/v1/models/pooled-route/target-statuses', (route) =>
+    route.fulfill({
+      json: {
+        data: saved.targets.map((item) => ({
+          target_id: item.id,
+          backend_kind: 'provider',
+          provider_id: item.provider_id,
+          model: item.model,
+          state: 'available',
+          credential_invalid: false,
+          allowance_suspended: item.id === 't2',
+          cooldown_remaining_ms: null,
+        })),
+      },
+    }),
+  )
   await page.route('**/api/v1/models/pooled-route/target-groups/thinking-map/regenerate', (route) => {
     regenPayload = route.request().postDataJSON()
     const nextTargets = saved.targets.map((item) =>
@@ -2776,8 +2799,24 @@ test('Model editor pools same-model accounts, deduplicates strategy labels, and 
   await expect(laneStack).not.toContainText('Latency preference')
   await expect(laneStack).not.toContainText('priority 20')
 
-  // 打开模型组配置抽屉：修改共享超时 300s → 180s（不勾选覆盖独立），并触发组级重新生成思考映射。
+  // 同一挂起账号的独立目标和池内目标都不能因未冷却而显示正常。
   const neonGroup = laneStack.locator('[data-slot="target-model-group"][data-model="gemini-4-neon"]')
+  const cards = neonGroup.locator('[data-slot="target-card"]')
+  await expect(laneStack.getByRole('button', { name: 'Appeal required' })).toHaveCount(2)
+  for (const [name, label, tone] of [
+    ['Antigravity 1', 'Appeal required', 'warning'],
+    ['Antigravity 2', 'Allowance paused', 'warning'],
+    ['Antigravity 3', 'Available', 'healthy'],
+  ]) {
+    const card = cards.filter({ hasText: name })
+    const mark = card.getByRole('button', { name: label, exact: true })
+    await expect(mark).toHaveAttribute('data-tone', tone)
+    await expect(card).not.toContainText(label)
+    await mark.hover()
+    await expect(page.getByRole('tooltip', { name: label, exact: true })).toBeVisible()
+  }
+
+  // 打开模型组配置抽屉：修改共享超时 300s → 180s（不勾选覆盖独立），并触发组级重新生成思考映射。
   await expect(neonGroup.locator('[data-slot="target-card"][data-config-mode="custom"]')).toHaveCount(1)
   await neonGroup.getByRole('button', { name: 'Group config', exact: true }).click()
 
@@ -3247,7 +3286,20 @@ test('Single-account target renders as flat row and upgrades to pooled group whe
   )
   await page.route('**/api/v1/models/flat-to-pooled-route', (route) => route.fulfill({ json: { data: saved } }))
   await page.route('**/api/v1/models/flat-to-pooled-route/target-statuses', (route) =>
-    route.fulfill({ json: { data: [] } }),
+    route.fulfill({
+      json: {
+        data: [
+          {
+            target_id: 't1',
+            backend_kind: 'provider',
+            provider_id: 'ag-1',
+            model: 'gemini-2.5-pro',
+            state: 'available',
+            cooldown_remaining_ms: null,
+          },
+        ],
+      },
+    }),
   )
 
   await page.setViewportSize({ width: 1280, height: 900 })
@@ -3262,10 +3314,14 @@ test('Single-account target renders as flat row and upgrades to pooled group whe
   await expect(group).toContainText('Antigravity 1')
   await expect(group).toContainText('300s')
 
-  // 无嵌套 button，点击主行可打开单目标详情抽屉。
+  // 状态标识和编辑入口相互独立，点击标识不打开详情抽屉。
   const card = group.locator('[data-slot="target-card"]')
-  await expect(card.locator('button')).toHaveCount(0)
-  await card.click()
+  const edit = card.getByRole('button', { name: 'Edit destination 1' })
+  await expect(edit.getByRole('button')).toHaveCount(0)
+  await card.getByRole('button', { name: 'Available' }).click()
+  await expect(page.getByRole('tooltip', { name: 'Available' })).toBeVisible()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await edit.click()
   await expect(page.getByRole('dialog')).toBeVisible()
   await page.getByRole('button', { name: 'Confirm', exact: true }).click()
   await expect(page.getByRole('dialog')).toHaveCount(0)
@@ -3519,24 +3575,24 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
     // 1. Flat single target with disabled provider shows neutral "Provider disabled" instead of green "Available".
     const flatCard = page.locator('[data-slot="target-card"][data-key="target-1"]')
     await expect(flatCard).toHaveAttribute('data-provider-disabled', 'true')
-    await expect(flatCard.getByRole('status')).toHaveText(disabledProviderLabel)
-    await expect(flatCard.getByRole('status')).toHaveAttribute('data-tone', 'neutral')
+    await expect(flatCard.getByRole('button', { name: disabledProviderLabel })).toHaveAttribute('data-tone', 'neutral')
 
     // 2. Pooled group marks only the disabled account pill while enabled sibling remains healthy.
     const activePill = page.locator('[data-slot="target-card"][data-key="target-2"]')
     await expect(activePill).not.toHaveAttribute('data-provider-disabled', 'true')
-    await expect(activePill.getByRole('status')).toHaveText(availableLabel)
-    await expect(activePill.getByRole('status')).toHaveAttribute('data-tone', 'healthy')
+    await expect(activePill.getByRole('button', { name: availableLabel })).toHaveAttribute('data-tone', 'healthy')
 
     const disabledPill = page.locator('[data-slot="target-card"][data-key="target-3"]')
     await expect(disabledPill).toHaveAttribute('data-provider-disabled', 'true')
-    await expect(disabledPill.getByRole('status')).toHaveText(disabledProviderLabel)
-    await expect(disabledPill.getByRole('status')).toHaveAttribute('data-tone', 'neutral')
+    await expect(disabledPill.getByRole('button', { name: disabledProviderLabel })).toHaveAttribute(
+      'data-tone',
+      'neutral',
+    )
 
     // 3. Disabled dock target also surfaces provider-disabled status.
     const dockCard = page.locator('[data-slot="target-card"][data-key="target-4"]')
     await expect(dockCard).toHaveAttribute('data-provider-disabled', 'true')
-    await expect(dockCard.getByRole('status')).toHaveText(disabledProviderLabel)
+    await expect(dockCard.getByRole('button', { name: disabledProviderLabel })).toHaveAttribute('data-tone', 'neutral')
 
     const pooledGroup = page.locator('[data-slot="target-model-group"][data-model="gemini-4-neon"]')
     const config = pooledGroup.getByRole('button', { name: zh ? '组配置' : 'Group config', exact: true })
@@ -3544,8 +3600,13 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
     await page.setViewportSize({ width: zh ? 360 : 320, height: 800 })
     const account = (await activePill.boundingBox())!
     const otherAccount = (await disabledPill.boundingBox())!
+    // 状态文字收进提示后，窄屏也能并排展示两个短账号，且点击区域不重叠。
     expect(account.height).toBeGreaterThanOrEqual(36)
-    expect(otherAccount.y).toBeGreaterThanOrEqual(account.y + account.height)
+    expect(otherAccount.height).toBeGreaterThanOrEqual(36)
+    expect(otherAccount.y).toBe(account.y)
+    expect(otherAccount.x).toBeGreaterThanOrEqual(account.x + account.width)
+    await disabledPill.getByRole('button', { name: disabledProviderLabel }).hover()
+    await expect(page.getByRole('tooltip', { name: disabledProviderLabel })).toBeVisible()
     expect((await config.boundingBox())!.y).toBe((await add.boundingBox())!.y)
     for (const lane of await page.locator('[data-slot="target-lane"]').all()) {
       expect(await lane.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true)
@@ -3590,7 +3651,15 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
     // 7. Live status refresh flips flat card back to healthy once provider is re-enabled upstream.
     flatProviderDisabled = false
     await expect(flatCard).not.toHaveAttribute('data-provider-disabled', 'true')
-    await expect(flatCard.getByRole('status')).toHaveText(availableLabel)
-    await expect(flatCard.getByRole('status')).toHaveAttribute('data-tone', 'healthy')
+    await expect(flatCard.getByRole('button', { name: availableLabel })).toHaveAttribute('data-tone', 'healthy')
+
+    // 停用区的用途冲突不应遮掉供应商禁用提示。
+    await page.getByRole('combobox', { name: zh ? '用途' : 'Purpose', exact: true }).click()
+    await page.getByRole('option', { name: zh ? '图片生成' : 'Image Generation', exact: true }).click()
+    const dockMark = dockCard.getByRole('button', { name: new RegExp(disabledProviderLabel) })
+    await expect(dockMark).toHaveAttribute('data-tone', 'error')
+    await dockMark.hover()
+    const hint = page.getByRole('tooltip').filter({ hasText: disabledProviderLabel })
+    await expect(hint).toContainText(zh ? '请求目标不支持此用途' : 'Destination does not support this purpose')
   })
 }

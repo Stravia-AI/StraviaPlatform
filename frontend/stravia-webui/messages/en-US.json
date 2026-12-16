@@ -1201,7 +1201,7 @@
   "model_editor_target_status_half_open": "Waiting to retry",
   "model_editor_target_status_probing": "Retrying",
   "model_editor_target_status_provider_disabled": "Provider disabled",
-  "model_editor_target_status_refresh_note": "Destination status refreshes every 2 seconds while this page is open; it reflects the last saved configuration.",
+  "model_editor_target_status_refresh_note": "Runtime status refreshes every 2 seconds for saved destinations. Reload the page to see changes to account restrictions.",
   "model_editor_target_status_unavailable": "Destination status unavailable: {error}",
   "model_editor_tried_order": "tried in order",
   "model_editor_unconfigured_target": "Unconfigured destination",

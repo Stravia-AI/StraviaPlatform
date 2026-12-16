@@ -21,7 +21,7 @@ import SearchIcon from '@lucide/svelte/icons/search'
 import SlidersHorizontalIcon from '@lucide/svelte/icons/sliders-horizontal'
 import Trash2Icon from '@lucide/svelte/icons/trash-2'
 import UserRoundPlusIcon from '@lucide/svelte/icons/user-round-plus'
-import { tick, untrack } from 'svelte'
+import { tick, untrack, type ComponentProps } from 'svelte'
 import { SvelteMap } from 'svelte/reactivity'
 import { toast } from 'svelte-sonner'
 import { admin, currencyQueryOptions, invalidateRouteCatalogs } from '#lib/admin-client.js'
@@ -31,6 +31,8 @@ import { localizeBackendErrorMessage, unrepresentableThinkingTarget } from '#lib
 import { startDragAutoscroll } from '#lib/drag-autoscroll.js'
 import { experimentalFeatures } from '#lib/experimental-features.svelte.js'
 import { beginPointerDrag } from '#lib/pointer-drag.js'
+import { accountHoldReasonLabel, accountHoldStatusTone } from '#lib/provider-account-hold.js'
+import { providerUnavailableReason } from '#lib/route-destinations.js'
 import { idNameOption, type SearchComboboxOption } from '#lib/search-combobox-option.js'
 import { formatList } from '#lib/format.js'
 import { currencyForKind, formatMoney, hasMoneyRecords } from '#lib/money.js'
@@ -116,6 +118,7 @@ import {
 import BatchAddSheet from './model-editor/batch-add-sheet.svelte'
 import GroupConfigSheet from './model-editor/group-config-sheet.svelte'
 import TargetDetailSheet from './model-editor/target-detail-sheet.svelte'
+import TargetStatusMark from './model-editor/target-status-mark.svelte'
 import ModelSpecification from '#lib/components/model-specification.svelte'
 import EditorActions from '#lib/components/editor-actions.svelte'
 import PageHeader from '#lib/components/page-header.svelte'
@@ -434,19 +437,68 @@ function targetStateLabel(state: TargetRuntimeStatus['state'], cooldownMs: numbe
     : label
 }
 
-function isTargetProviderDisabled(target: RouteTargetForm, status = targetRuntimeStatus(target)): boolean {
-  if (target.backendKind !== 'provider') return false
-  if (status?.backend_kind === 'provider' && status.provider_disabled !== undefined) {
-    return status.provider_disabled
-  }
+type TargetMark = ComponentProps<typeof TargetStatusMark>
+
+function targetProviderReason(target: RouteTargetForm, runtime = targetRuntimeStatus(target)) {
+  if (target.backendKind !== 'provider') return null
   const provider = providerById.get(target.providerId)
-  return Boolean(provider && !provider.is_enabled)
+  const status = runtime?.backend_kind === 'provider' ? runtime : undefined
+  if (!provider) return status?.provider_disabled ? 'provider_disabled' : null
+  return providerUnavailableReason(provider, status)
 }
 
-function targetHasRuntimeError(status: TargetRuntimeStatus | undefined, providerDisabled = false): boolean {
-  if (!status) return false
-  if (status.backend_kind === 'worker') return !status.worker_online
-  return !providerDisabled && Boolean(status.credential_invalid)
+function targetStatus(
+  target: RouteTargetForm,
+  status: TargetRuntimeStatus | undefined,
+  reason: ReturnType<typeof targetProviderReason>,
+): TargetMark | undefined {
+  if (targetPurposeMismatch(target)) {
+    const mismatch = m.route_purpose_mismatch()
+    const label =
+      !target.enabled && reason === 'provider_disabled'
+        ? formatList([m.model_editor_target_status_provider_disabled(), mismatch])
+        : mismatch
+    return { tone: 'error', label }
+  }
+  if (reason === 'provider_disabled')
+    return { tone: 'neutral', label: m.model_editor_target_status_provider_disabled() }
+  if (!target.enabled || !status) return
+  if (status.backend_kind === 'worker') {
+    if (!status.worker_online) return { tone: 'error', label: m.model_editor_target_status_worker_offline() }
+    const ready = status.model_ready && status.state === 'available'
+    const label = !status.model_ready
+      ? m.model_editor_target_status_worker_model_unavailable()
+      : ready
+        ? m.model_editor_target_status_worker_ready()
+        : targetStateLabel(status.state, status.cooldown_remaining_ms)
+    return {
+      tone: ready ? 'healthy' : 'warning',
+      label: `${label} · ${m.model_editor_target_status_worker_queue({ count: status.active_queue_depth })}`,
+    }
+  }
+  const provider = providerById.get(status.provider_id)
+  if (!provider) return
+  switch (reason) {
+    case 'credential_invalid':
+      return { tone: 'error', label: m.model_editor_target_status_credential_invalid() }
+    case 'account_held': {
+      const { reason: hold } = provider.account_hold!
+      return { tone: accountHoldStatusTone(hold), label: accountHoldReasonLabel(hold) }
+    }
+    case 'allowance_suspended':
+      return { tone: 'warning', label: m.allowances_suspended() }
+    case null:
+      return {
+        tone: status.state === 'available' ? 'healthy' : 'warning',
+        label: targetStateLabel(status.state, status.cooldown_remaining_ms),
+      }
+  }
+}
+
+function targetPresentation(target: RouteTargetForm) {
+  const runtime = targetRuntimeStatus(target)
+  const reason = targetProviderReason(target, runtime)
+  return { providerDisabled: reason === 'provider_disabled', mark: targetStatus(target, runtime, reason) }
 }
 
 const balanceOptions = $derived<readonly SegmentedControlOption<RouteSelectionStrategy>[]>([
@@ -851,11 +903,7 @@ function targetProviderLabel(target: RouteTargetForm): string {
     if (!workerName) return m.model_editor_unconfigured_target()
     return target.engineId ? `${workerName} · ${target.engineId}` : workerName
   }
-  return (
-    providers.find((provider) => provider.id === target.providerId)?.name ||
-    target.providerId ||
-    m.model_editor_unconfigured_target()
-  )
+  return providerById.get(target.providerId)?.name || target.providerId || m.model_editor_unconfigured_target()
 }
 
 function shortProtocolLabel(raw: string): string {
@@ -901,7 +949,7 @@ function providerTypeLabel(providerType: string): string {
   if (descriptorName) return descriptorName
   if (normalized.startsWith('provider:') || normalized.startsWith('unknown:')) {
     const id = normalized.slice(normalized.indexOf(':') + 1)
-    return providers.find((provider) => provider.id === id)?.name || id
+    return providerById.get(id)?.name || id
   }
   if (resolveProtocol(normalized)) return shortProtocolLabel(normalized)
   return normalized
@@ -1914,76 +1962,18 @@ async function retryConflictAction(): Promise<void> {
   </div>
 {/snippet}
 
-{#snippet targetStatus(target: RouteTargetForm)}
-  {@const status = targetRuntimeStatus(target)}
-  {@const mismatch = targetPurposeMismatch(target)}
-  {@const providerDisabled = isTargetProviderDisabled(target, status)}
-  {#if mismatch}
-    <StatusIndicator compact tone="error" label={m.route_purpose_mismatch()} />
-  {:else if providerDisabled}
-    <StatusIndicator compact tone="neutral" label={m.model_editor_target_status_provider_disabled()} />
-  {:else if status}
-    {#if status.backend_kind === 'worker'}
-      {@const statusTone = !status.worker_online
-        ? 'error'
-        : !status.model_ready || status.state !== 'available'
-          ? 'warning'
-          : 'healthy'}
-      {@const statusLabel = !status.worker_online
-        ? m.model_editor_target_status_worker_offline()
-        : !status.model_ready
-          ? m.model_editor_target_status_worker_model_unavailable()
-          : status.state !== 'available'
-            ? targetStateLabel(status.state, status.cooldown_remaining_ms)
-            : m.model_editor_target_status_worker_ready()}
-      <span data-slot="worker-runtime-status" class="inline-flex flex-wrap items-center gap-1.5">
-        <StatusIndicator compact tone={statusTone} label={statusLabel} />
-        {#if status.worker_online}
-          <span
-            data-slot="worker-queue-depth-chip"
-            class={[
-              'inline-flex items-center rounded border px-1.5 py-0.5 font-technical text-[11px] leading-tight tabular-nums',
-              status.active_queue_depth > 0
-                ? 'border-warning/40 bg-warning/10 text-warning'
-                : 'border-border/75 bg-muted/35 text-muted-foreground',
-            ]}>
-            {m.model_editor_target_status_worker_queue({ count: status.active_queue_depth })}
-          </span>
-        {/if}
-      </span>
-    {:else}
-      {@const statusLabel = status.credential_invalid
-        ? m.model_editor_target_status_credential_invalid()
-        : status.allowance_suspended
-          ? m.allowances_suspended()
-          : targetStateLabel(status.state, status.cooldown_remaining_ms)}
-      {@const statusTone = status.credential_invalid
-        ? 'error'
-        : status.allowance_suspended
-          ? 'warning'
-          : status.state === 'available'
-            ? 'healthy'
-            : 'warning'}
-      {#if statusTone === 'healthy'}
-        <span class="route-status route-status--compact" data-tone="healthy" role="status" title={statusLabel}>
-          <span class="route-status__mark" aria-hidden="true"></span>
-          <span class="sr-only">{statusLabel}</span>
-        </span>
-      {:else}
-        <StatusIndicator compact tone={statusTone} label={statusLabel} />
-      {/if}
-    {/if}
-  {/if}
-{/snippet}
-
-{#snippet targetGrip(target: RouteTargetForm)}
-  <span
-    data-slot="target-drag-handle"
-    role="presentation"
-    class="-my-1 -ml-1.5 flex size-9 shrink-0 touch-none items-center justify-center rounded text-muted-foreground transition-colors group-hover:text-foreground @2xl/targets:size-7"
-    onpointerdown={(event) => startTargetPointerDrag(event, target, true)}>
-    <GripVerticalIcon class="size-4" aria-hidden="true" />
-  </span>
+{#snippet targetControls(target: RouteTargetForm, mark: TargetMark | undefined)}
+  <div class="flex shrink-0 items-center">
+    <span
+      data-slot="target-drag-handle"
+      role="presentation"
+      class="flex h-8 w-6 shrink-0 cursor-grab touch-none items-center justify-center rounded text-muted-foreground transition-colors select-none group-hover:text-foreground active:cursor-grabbing pointer-coarse:size-9 @2xl/targets:h-6"
+      onpointerdown={(event) => startTargetPointerDrag(event, target, true)}
+      onclick={() => editTarget(target)}>
+      <GripVerticalIcon class="size-4" aria-hidden="true" />
+    </span>
+    {#if mark}<TargetStatusMark {...mark} />{/if}
+  </div>
 {/snippet}
 
 {#snippet groupGrip(group: RouteTargetModelGroup)}
@@ -2021,15 +2011,11 @@ async function retryConflictAction(): Promise<void> {
   {@const summary = isWorker ? undefined : selectedSummary(target)}
   {@const issueLabels = targetIssueLabels(target, summary)}
   {@const modelIdentity = targetModelIdentity(target, summary)}
-  {@const mismatch = targetPurposeMismatch(target)}
-  {@const providerDisabled = isTargetProviderDisabled(target)}
+  {@const { providerDisabled, mark } = targetPresentation(target)}
   {@const isCustom = target.configMode === 'custom'}
-  {@const hasError = mismatch || issueLabels.length > 0}
+  {@const hasError = mark?.tone === 'error' || issueLabels.length > 0}
   <div class="relative min-w-0">
     <div
-      role="button"
-      tabindex="0"
-      aria-label={m.model_editor_edit_destination_value({ index: targetIndex(target) + 1 })}
       data-slot="target-card"
       data-enabled="false"
       data-backend-kind={target.backendKind}
@@ -2037,7 +2023,7 @@ async function retryConflictAction(): Promise<void> {
       data-key={target.key}
       data-config-mode={target.configMode}
       class={[
-        'group flex w-full min-w-0 cursor-grab select-none flex-col items-start rounded-md border bg-background px-2.5 py-2 pr-10 text-left transition-[border-color,background-color,opacity] hover:border-primary/40 focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 active:cursor-grabbing motion-reduce:transition-none',
+        'group flex w-full min-w-0 items-center rounded-md border bg-background pr-10 transition-[border-color,background-color,opacity] hover:border-primary/40 motion-reduce:transition-none',
         hasError
           ? 'border-destructive/50 bg-destructive/[0.04]'
           : providerDisabled
@@ -2046,56 +2032,56 @@ async function retryConflictAction(): Promise<void> {
               ? 'border-warning/50 bg-warning/[0.04]'
               : 'border-border',
         draggedKeys.has(target.key) && 'opacity-50',
-      ]}
-      onpointerdown={(event) => startTargetPointerDrag(event, target, false)}
-      onclick={() => editTarget(target)}
-      onkeydown={(event) => handleTargetCardKeydown(event, target)}>
-      <div class="flex w-full min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-        {@render targetGrip(target)}
-        {#if isWorker}
+      ]}>
+      {@render targetControls(target, mark)}
+      <div
+        role="button"
+        tabindex="0"
+        aria-label={m.model_editor_edit_destination_value({ index: targetIndex(target) + 1 })}
+        class="flex min-w-0 flex-1 cursor-grab flex-col items-start rounded-md py-2 pr-2.5 pl-1 text-left select-none active:cursor-grabbing"
+        onpointerdown={(event) => startTargetPointerDrag(event, target, false)}
+        onclick={() => editTarget(target)}
+        onkeydown={(event) => handleTargetCardKeydown(event, target)}>
+        <div class="flex w-full min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+          {#if isWorker}
+            <span
+              data-slot="target-worker-badge"
+              class="inline-flex shrink-0 items-center gap-1 rounded border border-border bg-muted/40 px-1.5 py-0.5 text-[11px] font-medium leading-tight text-foreground">
+              <CpuIcon class="size-3" aria-hidden="true" />
+              {m.model_editor_worker_badge()}
+            </span>
+          {/if}
           <span
-            data-slot="target-worker-badge"
-            class="inline-flex shrink-0 items-center gap-1 rounded border border-border bg-muted/40 px-1.5 py-0.5 text-[11px] font-medium leading-tight text-foreground">
-            <CpuIcon class="size-3" aria-hidden="true" />
-            {m.model_editor_worker_badge()}
+            class={[
+              'min-w-0 font-medium wrap-anywhere',
+              modelIdentity.technical && 'font-technical text-sm',
+              providerDisabled && 'text-muted-foreground',
+            ]}>
+            {modelIdentity.label}
           </span>
-        {/if}
-        <span
-          class={[
-            'min-w-0 font-medium wrap-anywhere',
-            modelIdentity.technical && 'font-technical text-sm',
-            providerDisabled && 'text-muted-foreground',
-          ]}>
-          {modelIdentity.label}
-        </span>
-        <span class="min-w-0 max-w-full text-sm wrap-anywhere text-muted-foreground">
-          {targetProviderLabel(target)}
-        </span>
-        {#if providerDisabled}
-          <StatusIndicator compact tone="neutral" label={m.model_editor_target_status_provider_disabled()} />
-        {/if}
-        {#if disambiguatingTypeLabel}
-          <span
-            data-slot="target-provider-type"
-            class="max-w-full truncate rounded border border-border/75 bg-muted/40 px-1.5 py-0.5 text-[11px] leading-tight text-muted-foreground">
-            {disambiguatingTypeLabel}
+          <span class="min-w-0 max-w-full text-sm wrap-anywhere text-muted-foreground">
+            {targetProviderLabel(target)}
           </span>
-        {/if}
-        {#if isCustom}
-          <span
-            class="inline-flex shrink-0 items-center rounded border border-warning/40 bg-warning/10 px-1.5 py-0.5 text-[11px] font-medium leading-none text-warning">
-            {m.model_editor_custom_badge()}
-          </span>
-        {/if}
-        {#if mismatch}
-          <StatusIndicator compact label={m.route_purpose_mismatch()} tone="error" />
+          {#if disambiguatingTypeLabel}
+            <span
+              data-slot="target-provider-type"
+              class="max-w-full truncate rounded border border-border/75 bg-muted/40 px-1.5 py-0.5 text-[11px] leading-tight text-muted-foreground">
+              {disambiguatingTypeLabel}
+            </span>
+          {/if}
+          {#if isCustom}
+            <span
+              class="inline-flex shrink-0 items-center rounded border border-warning/40 bg-warning/10 px-1.5 py-0.5 text-[11px] font-medium leading-none text-warning">
+              {m.model_editor_custom_badge()}
+            </span>
+          {/if}
+        </div>
+        {#if issueLabels.length > 0}
+          <div class="mt-1.5 flex w-full min-w-0 flex-wrap gap-1.5">
+            {@render targetIssues(issueLabels)}
+          </div>
         {/if}
       </div>
-      {#if issueLabels.length > 0}
-        <div class="mt-1.5 flex w-full min-w-0 flex-wrap gap-1.5 pl-6">
-          {@render targetIssues(issueLabels)}
-        </div>
-      {/if}
     </div>
     <Button
       type="button"
@@ -2551,11 +2537,7 @@ async function retryConflictAction(): Promise<void> {
                         {@const disableBlocked = enabledTargetCount <= group.targets.length}
                         {#snippet modelHeading(name: string, technical: boolean, muted = false)}
                           <div class="flex min-h-8 min-w-0 items-center gap-1 @2xl/targets:min-h-6">
-                            {#if isPooled}
-                              {@render groupGrip(group)}
-                            {:else}
-                              {@render targetGrip(first)}
-                            {/if}
+                            {#if isPooled}{@render groupGrip(group)}{/if}
                             <span
                               title={name}
                               class={[
@@ -2613,7 +2595,6 @@ async function retryConflictAction(): Promise<void> {
                                 </span>
                               {/if}
                             {:else}
-                              {@render targetStatus(first)}
                               {#if first.configMode === 'custom'}
                                 <span
                                   class="inline-flex shrink-0 items-center rounded border border-warning/40 bg-warning/10 px-1.5 py-0.5 text-[11px] font-medium leading-tight text-warning">
@@ -2629,7 +2610,10 @@ async function retryConflictAction(): Promise<void> {
                             maxQueueWaitMs: first.maxQueueWaitMs,
                           })}
                           <div
-                            class="col-span-full flex min-w-0 flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-muted-foreground @lg/targets:pl-8 @2xl/targets:pl-6">
+                            class={[
+                              'col-span-full flex min-w-0 flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-muted-foreground',
+                              isPooled && '@lg/targets:pl-8 @2xl/targets:pl-6',
+                            ]}>
                             {#if groupSummary}
                               <ModelSpecification specification={groupSummary.specification ?? {}} density="target" />
                             {/if}
@@ -2660,23 +2644,17 @@ async function retryConflictAction(): Promise<void> {
                           ]}>
                           <div
                             class={[
-                              'grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-start px-1.5 py-1',
+                              'grid min-w-0 items-start px-1.5 py-1',
+                              isPooled ? 'grid-cols-[minmax(0,1fr)_auto]' : 'grid-cols-[auto_minmax(0,1fr)_auto]',
                               isPooled && 'border-b border-border/60 bg-muted/15',
                             ]}>
                             {#if !isPooled}
-                              {@const status = targetRuntimeStatus(first)}
-                              {@const providerDisabled = isTargetProviderDisabled(first, status)}
+                              {@const { providerDisabled, mark } = targetPresentation(first)}
                               {@const issueLabels = targetIssueLabels(first, groupSummary)}
                               {@const modelIdentity = targetModelIdentity(first, groupSummary)}
                               {@const isCustom = first.configMode === 'custom'}
-                              {@const hasError =
-                                targetPurposeMismatch(first) ||
-                                targetHasRuntimeError(status, providerDisabled) ||
-                                issueLabels.length > 0}
+                              {@const hasError = mark?.tone === 'error' || issueLabels.length > 0}
                               <div
-                                role="button"
-                                tabindex="0"
-                                aria-label={m.model_editor_edit_destination_value({ index: targetIndex(first) + 1 })}
                                 data-slot="target-card"
                                 data-enabled="true"
                                 data-backend-kind={first.backendKind}
@@ -2684,7 +2662,7 @@ async function retryConflictAction(): Promise<void> {
                                 data-key={first.key}
                                 data-config-mode={first.configMode}
                                 class={[
-                                  'group col-span-full row-start-1 grid min-w-0 cursor-grab grid-cols-subgrid gap-y-0.5 rounded-md border px-1.5 pt-0.5 pb-1.5 text-left transition-[border-color,background-color,opacity] select-none focus-visible:ring-[3px] focus-visible:ring-ring/50 focus-visible:outline-none active:cursor-grabbing data-[drag-over=true]:border-primary data-[drag-over=true]:bg-primary/10 motion-reduce:transition-none',
+                                  'group col-span-full row-start-1 grid min-w-0 grid-cols-subgrid items-start rounded-md border pt-0.5 transition-[border-color,background-color,opacity] data-[drag-over=true]:border-primary data-[drag-over=true]:bg-primary/10 motion-reduce:transition-none',
                                   hasError
                                     ? 'border-destructive/45 bg-destructive/[0.04]'
                                     : providerDisabled
@@ -2695,19 +2673,30 @@ async function retryConflictAction(): Promise<void> {
                                         ? 'border-warning/45 bg-warning/[0.04]'
                                         : 'border-transparent hover:bg-muted/50',
                                   draggedKeys.has(first.key) && 'opacity-50',
-                                ]}
-                                onpointerdown={(event) => startTargetPointerDrag(event, first, false)}
-                                onclick={() => editTarget(first)}
-                                onkeydown={(event) => handleTargetCardKeydown(event, first)}>
+                                ]}>
+                                {@render targetControls(first, mark)}
                                 <div
-                                  class={[
-                                    'min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5',
-                                    showTechnicalId ? 'contents @lg/targets:flex' : 'flex',
-                                  ]}>
-                                  {@render modelHeading(modelIdentity.label, modelIdentity.technical, providerDisabled)}
-                                  {@render modelLabels(providerDisabled)}
+                                  role="button"
+                                  tabindex="0"
+                                  aria-label={m.model_editor_edit_destination_value({ index: targetIndex(first) + 1 })}
+                                  class="col-span-2 grid min-w-0 cursor-grab grid-cols-subgrid gap-y-0.5 rounded-md pr-1.5 pb-1.5 pl-1 text-left select-none active:cursor-grabbing"
+                                  onpointerdown={(event) => startTargetPointerDrag(event, first, false)}
+                                  onclick={() => editTarget(first)}
+                                  onkeydown={(event) => handleTargetCardKeydown(event, first)}>
+                                  <div
+                                    class={[
+                                      'min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5',
+                                      showTechnicalId ? 'contents @lg/targets:flex' : 'flex',
+                                    ]}>
+                                    {@render modelHeading(
+                                      modelIdentity.label,
+                                      modelIdentity.technical,
+                                      providerDisabled,
+                                    )}
+                                    {@render modelLabels(providerDisabled)}
+                                  </div>
+                                  {@render modelDetails(issueLabels)}
                                 </div>
-                                {@render modelDetails(issueLabels)}
                               </div>
                             {:else}
                               <div
@@ -2720,7 +2709,7 @@ async function retryConflictAction(): Promise<void> {
                               </div>
                             {/if}
 
-                            <div class="relative col-start-2 row-start-1 flex items-center text-muted-foreground">
+                            <div class="relative col-start-[-2] row-start-1 flex items-center text-muted-foreground">
                               {#if isPooled}
                                 {@render groupConfigAction(group)}
                               {/if}
@@ -2824,30 +2813,24 @@ async function retryConflictAction(): Promise<void> {
                             <div class="flex flex-wrap gap-1 p-1.5">
                               {#each group.targets as target (target.key)}
                                 {@const summary = selectedSummary(target)}
-                                {@const status = targetRuntimeStatus(target)}
-                                {@const mismatch = targetPurposeMismatch(target)}
-                                {@const providerDisabled = isTargetProviderDisabled(target, status)}
+                                {@const { providerDisabled, mark } = targetPresentation(target)}
                                 {@const issueLabels = targetIssueLabels(target, summary)}
                                 {@const modelIdentity = targetModelIdentity(target, summary)}
                                 {@const isCustom = target.configMode === 'custom'}
-                                {@const hasError =
-                                  mismatch || targetHasRuntimeError(status, providerDisabled) || issueLabels.length > 0}
+                                {@const hasError = mark?.tone === 'error' || issueLabels.length > 0}
                                 {@const timeoutDiffHint =
                                   isCustom &&
                                   target.firstTokenTimeoutSeconds !== group.sharedConfig.firstTokenTimeoutSeconds
                                     ? `${target.firstTokenTimeoutSeconds}${m.model_editor_unit_seconds()}`
                                     : ''}
                                 <div
-                                  role="button"
-                                  tabindex="0"
-                                  aria-label={m.model_editor_edit_destination_value({ index: targetIndex(target) + 1 })}
                                   data-slot="target-card"
                                   data-enabled="true"
                                   data-provider-disabled={providerDisabled ? 'true' : undefined}
                                   data-key={target.key}
                                   data-config-mode={target.configMode}
                                   class={[
-                                    'group flex min-h-9 max-w-full min-w-0 grow cursor-grab items-center gap-0.5 rounded-md border px-1.5 py-0.5 text-sm transition-[border-color,background-color,opacity] select-none hover:border-primary/50 focus-visible:ring-[3px] focus-visible:ring-ring/50 focus-visible:outline-none active:cursor-grabbing data-[drag-over=true]:border-primary data-[drag-over=true]:bg-primary/10 motion-reduce:transition-none @lg/targets:grow-0 @2xl/targets:min-h-7',
+                                    'group flex min-h-9 max-w-full min-w-0 grow items-center rounded-md border text-sm transition-[border-color,background-color,opacity] hover:border-primary/50 data-[drag-over=true]:border-primary data-[drag-over=true]:bg-primary/10 motion-reduce:transition-none @lg/targets:grow-0 @2xl/targets:min-h-7',
                                     hasError
                                       ? 'border-destructive/50 bg-destructive/[0.04]'
                                       : providerDisabled
@@ -2858,12 +2841,18 @@ async function retryConflictAction(): Promise<void> {
                                           ? 'border-warning/50 bg-warning/[0.04]'
                                           : 'border-border bg-card',
                                     activeDrag?.kind === 'target' && activeDrag.key === target.key && 'opacity-50',
-                                  ]}
-                                  onpointerdown={(event) => startTargetPointerDrag(event, target, false)}
-                                  onclick={() => editTarget(target)}
-                                  onkeydown={(event) => handleTargetCardKeydown(event, target)}>
-                                  {@render targetGrip(target)}
-                                  <div class="flex min-w-0 grow flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                                  ]}>
+                                  {@render targetControls(target, mark)}
+                                  <div
+                                    role="button"
+                                    tabindex="0"
+                                    aria-label={m.model_editor_edit_destination_value({
+                                      index: targetIndex(target) + 1,
+                                    })}
+                                    class="flex min-w-0 grow cursor-grab flex-wrap items-center gap-x-1.5 gap-y-0.5 self-stretch rounded-md py-0.5 pr-1.5 pl-1 select-none active:cursor-grabbing"
+                                    onpointerdown={(event) => startTargetPointerDrag(event, target, false)}
+                                    onclick={() => editTarget(target)}
+                                    onkeydown={(event) => handleTargetCardKeydown(event, target)}>
                                     <span
                                       class={[
                                         'mr-auto max-w-full truncate font-medium @lg/targets:max-w-[14rem]',
@@ -2872,7 +2861,6 @@ async function retryConflictAction(): Promise<void> {
                                       {targetProviderLabel(target)}
                                     </span>
                                     <span class="sr-only">{modelIdentity.label}</span>
-                                    {@render targetStatus(target)}
                                     {#if isCustom}
                                       <span
                                         class="inline-flex shrink-0 items-center gap-1 rounded border border-warning/40 bg-warning/10 px-1.5 py-0.5 text-[11px] font-medium leading-none text-warning">
@@ -3066,7 +3054,7 @@ async function retryConflictAction(): Promise<void> {
         specification={activeGroupSummary?.specification}
         {savedRouteId}
         providerLabel={targetProviderLabel}
-        isProviderDisabled={(member: RouteTargetForm) => isTargetProviderDisabled(member)}
+        isProviderDisabled={(member: RouteTargetForm) => targetProviderReason(member) === 'provider_disabled'}
         modelAlternatives={(members: RouteTargetForm[]) => groupModelAlternatives(targets, members, form.purpose)}
         onPrepareModel={prepareGroupModel}
         onRetryInventory={(member: RouteTargetForm) => void loadInventory(member, false, true)}

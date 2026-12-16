@@ -2,6 +2,7 @@ import * as m from '#lib/paraglide/messages.js'
 import { priorityLanes } from '#lib/components/route-targets-form.js'
 import type {
   Provider,
+  ProviderTargetRuntimeStatus,
   Route,
   RouteSelectionStrategy,
   Target,
@@ -44,6 +45,15 @@ export interface RouteDestinationSummary {
   unavailableReasons: Record<TargetUnavailableReason, number>
 }
 
+/** 模型列表和编辑器共用的不可用原因；同一目标的运行时启停、凭据和额度状态优先于供应商快照。 */
+export function providerUnavailableReason(provider: Provider, runtime?: ProviderTargetRuntimeStatus) {
+  if (runtime?.provider_disabled ?? !provider.is_enabled) return 'provider_disabled'
+  if (runtime?.credential_invalid ?? provider.credential_status === 'invalid') return 'credential_invalid'
+  if (provider.account_hold) return 'account_held'
+  if (runtime?.allowance_suspended ?? provider.allowance_suspension) return 'allowance_suspended'
+  return null
+}
+
 function unavailableReason(
   target: Target,
   providers: ReadonlyMap<string, Provider>,
@@ -60,12 +70,7 @@ function unavailableReason(
   }
   const provider = providers.get(target.provider_id)
   // 两个查询之间 Provider 被删除时，目标已无法路由，但没有可向用户陈述的原因。
-  if (!provider) return 'backend_missing'
-  if (!provider.is_enabled) return 'provider_disabled'
-  if (provider.credential_status === 'invalid') return 'credential_invalid'
-  if (provider.account_hold) return 'account_held'
-  if (provider.allowance_suspension) return 'allowance_suspended'
-  return null
+  return provider ? providerUnavailableReason(provider) : 'backend_missing'
 }
 
 export function summarizeRouteDestinations(

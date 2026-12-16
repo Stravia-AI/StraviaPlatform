@@ -1201,7 +1201,7 @@
   "model_editor_target_status_half_open": "等待重试",
   "model_editor_target_status_probing": "重试中",
   "model_editor_target_status_provider_disabled": "供应商已禁用",
-  "model_editor_target_status_refresh_note": "请求目标状态在本页打开期间每 2 秒刷新一次；它反映的是最近一次保存的配置。",
+  "model_editor_target_status_refresh_note": "已保存的请求目标每 2 秒刷新一次运行状态。重新加载页面可查看最新的账号限制。",
   "model_editor_target_status_unavailable": "无法获取请求目标状态：{error}",
   "model_editor_tried_order": "按顺序尝试",
   "model_editor_unconfigured_target": "未配置请求目标",
