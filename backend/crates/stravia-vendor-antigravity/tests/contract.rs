@@ -978,6 +978,7 @@ async fn search_discovery_grounding_and_errors_at_real_http_boundary() {
             panic!("search output")
         };
         assert_eq!(output.answer, "中文[sc:g1]答案第二段[sc:g2]");
+        assert!(output.limitations.is_empty());
         assert_eq!(output.sources.len(), 2);
         assert_eq!(output.sources[0].id, "g1");
         assert_eq!(output.sources[0].url, "https://example.com/a");
@@ -1049,6 +1050,30 @@ async fn search_discovery_grounding_and_errors_at_real_http_boundary() {
         .as_object_mut()
         .unwrap()
         .remove("groundingMetadata");
+    no_grounding["response"]["usageMetadata"] = json!({
+        "promptTokenCount": 7, "candidatesTokenCount": 13, "totalTokenCount": 20
+    });
+    *fixture.search_response.lock() = Some((StatusCode::OK, no_grounding));
+    let OperationOutput::Search(output) = run(
+        runtime,
+        plugin,
+        &services,
+        OperationInput::Search {
+            provider: provider.clone(),
+            request: request.clone(),
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!("search output")
+    };
+    assert_eq!(output.answer, "中文答案第二段");
+    assert!(output.sources.is_empty());
+    assert!(output.limitations.iter().any(|s| s.contains("unverified")));
+    let usage = output.usage.unwrap();
+    assert_eq!(usage.prompt_tokens, 7);
+    assert_eq!(usage.completion_tokens, 13);
+
     let mut invalid_utf8 = response.clone();
     invalid_utf8["response"]["candidates"][0]["groundingMetadata"]["groundingSupports"][0]["segment"]
         ["startIndex"] = json!(1);
@@ -1060,13 +1085,7 @@ async fn search_discovery_grounding_and_errors_at_real_http_boundary() {
         json!([99]);
     let mut max_tokens = response.clone();
     max_tokens["response"]["candidates"][0]["finishReason"] = json!("MAX_TOKENS");
-    for bad in [
-        no_grounding,
-        invalid_utf8,
-        out_of_bounds,
-        out_of_range,
-        max_tokens,
-    ] {
+    for bad in [invalid_utf8, out_of_bounds, out_of_range, max_tokens] {
         *fixture.search_response.lock() = Some((StatusCode::OK, bad));
         let error = run(
             runtime,

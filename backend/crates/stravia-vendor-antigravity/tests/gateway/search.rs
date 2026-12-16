@@ -10,7 +10,7 @@ use stravia_web_search::{WebSearchBackendDraft, WebSearchConfig, WebSearchResult
 
 #[tokio::test]
 async fn antigravity_discovered_search_route_through_stravia_read() -> anyhow::Result<()> {
-    let mut server = local_tls_server(2, |request| {
+    let mut server = local_tls_server(3, |request| {
         match request.path.as_str() {
             "/v1internal:fetchAvailableModels" => LocalResponse::json(json!({
                 "defaultAgentModelId": "ordinary-infer",
@@ -22,6 +22,15 @@ async fn antigravity_discovered_search_route_through_stravia_read() -> anyhow::R
                     "selected-search": {"displayName": "Selected search", "apiProvider": 3}
                 }
             })),
+            "/v1internal:generateContent"
+                if serde_json::from_slice::<Value>(&request.body).unwrap()["request"]["contents"][0]
+                    ["parts"][0]["text"] == "Unknown project" =>
+            {
+                LocalResponse::json(json!({"response": {"candidates": [{
+                    "finishReason": "STOP",
+                    "content": {"parts": [{"text": "Which project do you mean?"}]}
+                }]}}))
+            }
             "/v1internal:generateContent" => LocalResponse::json(json!({"response": {
                 "candidates": [{
                     "finishReason": "STOP",
@@ -108,20 +117,29 @@ async fn antigravity_discovered_search_route_through_stravia_read() -> anyhow::R
         })
         .await?;
     let reader = stravia_core::mcp::read::ReadTool::new(&gateway);
-    let output = reader.execute(
-        json!({"path": "stravia://search", "body": {"question": "What is the grounded answer?"}}),
-        ToolExecutionContext {
-            request_id: "search-acceptance".into(), run_id: "search-acceptance".into(),
-            interaction_id: None, principal: Principal::new(key.id), read_scope: ReadExposureScope::FULL,
-            generate_scope: stravia_runtime_contract::hook::GenerateExposureScope::FULL,
-            cancellation: CancellationToken::new(), progress: None,
-        },
-    ).await?;
-    assert!(!output.is_error, "{output:?}");
-    let [ContentBlock::Unknown { raw }] = output.content.as_slice() else {
-        panic!("unexpected StraviaRead output: {:?}", output.content)
+    let search = async |id: &str, question: &str| -> anyhow::Result<WebSearchResult> {
+        let output = reader
+            .execute(
+                json!({"path": "stravia://search", "body": {"question": question}}),
+                ToolExecutionContext {
+                    request_id: id.into(),
+                    run_id: id.into(),
+                    interaction_id: None,
+                    principal: Principal::new(key.id.clone()),
+                    read_scope: ReadExposureScope::FULL,
+                    generate_scope: stravia_runtime_contract::hook::GenerateExposureScope::FULL,
+                    cancellation: CancellationToken::new(),
+                    progress: None,
+                },
+            )
+            .await?;
+        assert!(!output.is_error, "{output:?}");
+        let [ContentBlock::Unknown { raw }] = output.content.as_slice() else {
+            panic!("unexpected StraviaRead output: {:?}", output.content)
+        };
+        Ok(serde_json::from_value(raw.clone())?)
     };
-    let result: WebSearchResult = serde_json::from_value(raw.clone())?;
+    let result = search("search-acceptance", "What is the grounded answer?").await?;
     assert_eq!(
         result.completion,
         stravia_web_search::SearchCompletion::Complete
@@ -139,6 +157,17 @@ async fn antigravity_discovered_search_route_through_stravia_read() -> anyhow::R
         format!("Grounded answer[{}]", source.path)
     );
     assert!(result.report.limitations.is_empty());
+
+    let unverified = search("search-unverified", "Unknown project").await?;
+    assert_eq!(unverified.report.answer, "Which project do you mean?");
+    assert!(unverified.report.sources.is_empty());
+    assert!(
+        unverified
+            .report
+            .limitations
+            .iter()
+            .any(|s| s.contains("unverified"))
+    );
 
     let discovery = server.requests.recv().await.expect("discovery request");
     let search = server.requests.recv().await.expect("search request");

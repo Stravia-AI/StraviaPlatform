@@ -88,7 +88,7 @@
 
 [推理请求中的工具投影](../../backend/crates/stravia-vendor-antigravity/src/wire.rs)与[独立搜索请求](../../backend/crates/stravia-vendor-antigravity/src/search.rs)是两条路径。前者能声明 `googleSearch`，不代表它能返回可核验的完整搜索报告。后者使用目录中的搜索身份，需同时核对工具分支、grounding、引用偏移和最终来源。
 
-[Stravia Web Search](../design/web-search.md) 的外部 Route 要求完整、有引用的 `SearchReport`。宿主仍须验证来源公网 URL、DNS 和允许域名。生成文本、HTTP 200 或查询中的 `site:` 条件都不能单独证明来源有效。
+[Stravia Web Search](../design/web-search.md) 的外部 Route 返回 `SearchReport`。Antigravity 返回完整摘要但缺少可见正文引用时，报告保留正文、返回空来源，并在 `limitations` 中提示答案未经核实。损坏的引用仍报错。生成文本、HTTP 200 或查询中的 `site:` 条件都不能单独证明来源有效。
 
 ## 6. 静态复核入口
 

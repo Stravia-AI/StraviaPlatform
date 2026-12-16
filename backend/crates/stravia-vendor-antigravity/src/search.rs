@@ -207,7 +207,12 @@ fn decode_response(
             ));
         }
     }
-    let (answer, sources) = grounded_answer(candidate, limit)?;
+    let (answer, sources) = render_answer(candidate, limit)?;
+    let limitations = if sources.is_empty() {
+        vec!["No web sources were provided for this answer. Treat it as unverified.".into()]
+    } else {
+        Vec::new()
+    };
     let usage = if inner.get("usageMetadata").is_some() {
         wire::normalize_final_usage(&mut inner);
         let metadata = inner.get_mut("usageMetadata").map(Value::take);
@@ -229,12 +234,12 @@ fn decode_response(
     Ok(SearchResponse {
         answer,
         sources,
-        limitations: Vec::new(),
+        limitations,
         usage,
     })
 }
 
-fn grounded_answer(
+fn render_answer(
     candidate: &Value,
     limit: usize,
 ) -> Result<(String, Vec<SearchSource>), PluginError> {
@@ -246,11 +251,12 @@ fn grounded_answer(
     let mut text_bytes = 0usize;
     let mut has_summary = false;
     for part in parts {
-        let text = part.get("text").and_then(Value::as_str).filter(|text| {
-            !text.is_empty() && part.get("thought").and_then(Value::as_bool) != Some(true)
-        });
-        rendered_parts.push(text.map(|text| (text_bytes, text)));
-        if let Some(text) = text {
+        let text = part.get("text").and_then(Value::as_str).unwrap_or_default();
+        let visible =
+            !text.is_empty() && part.get("thought").and_then(Value::as_bool) != Some(true);
+        // 隐藏文本只参与引用校验，没有可写入答案的偏移。
+        rendered_parts.push((visible.then_some(text_bytes), text));
+        if visible {
             text_bytes += text.len();
             has_summary = has_summary || !text.trim().is_empty();
         }
@@ -258,17 +264,25 @@ fn grounded_answer(
     if !has_summary || text_bytes > MAX_ANSWER_BYTES {
         return Err(upstream("Antigravity search summary is empty or too large"));
     }
-    let grounding = candidate
-        .get("groundingMetadata")
-        .ok_or_else(|| upstream("Antigravity search returned no grounding evidence"))?;
-    let chunks = grounding
-        .get("groundingChunks")
-        .and_then(Value::as_array)
-        .ok_or_else(|| upstream("Antigravity search returned no grounded sources"))?;
-    let supports = grounding
-        .get("groundingSupports")
-        .and_then(Value::as_array)
-        .ok_or_else(|| upstream("Antigravity search returned no grounded citations"))?;
+    // 没有引用时仍交付可见文本；已返回的引用必须逐条通过校验。
+    let grounding = match candidate.get("groundingMetadata") {
+        None => None,
+        Some(Value::Object(fields)) => Some(fields),
+        Some(_) => {
+            return Err(upstream(
+                "Antigravity search returned invalid grounding metadata",
+            ));
+        }
+    };
+    let entries = |key: &str| match grounding.and_then(|fields| fields.get(key)) {
+        None => Ok(&[][..]),
+        Some(Value::Array(items)) => Ok(items.as_slice()),
+        Some(_) => Err(upstream(
+            "Antigravity search returned invalid grounding entries",
+        )),
+    };
+    let chunks = entries("groundingChunks")?;
+    let supports = entries("groundingSupports")?;
     let mut sources: Vec<SearchSource> = Vec::new();
     let mut source_by_url: HashMap<&str, usize> = HashMap::new();
     let mut citations = Vec::new();
@@ -277,17 +291,14 @@ fn grounded_answer(
             .get("segment")
             .ok_or_else(|| upstream("Antigravity search citation omitted its segment"))?;
         let part_index = optional_index(segment, "partIndex")?;
-        let part = rendered_parts
+        let &(base, text) = rendered_parts
             .get(part_index)
             .ok_or_else(|| upstream("Antigravity search citation references an unknown part"))?;
-        let Some((base, text)) = part else {
-            if parts[part_index].get("thought").and_then(Value::as_bool) == Some(true) {
-                continue;
-            }
+        if text.is_empty() {
             return Err(upstream(
                 "Antigravity search citation references a non-text part",
             ));
-        };
+        }
         let start = optional_index(segment, "startIndex")?;
         let end = segment
             .get("endIndex")
@@ -330,6 +341,7 @@ fn grounded_answer(
                 .and_then(Value::as_str)
                 .filter(|url| !url.trim().is_empty())
                 .ok_or_else(|| upstream("Antigravity search source omitted its URL"))?;
+            let Some(base) = base else { continue };
             let source_index = if let Some(index) = source_by_url.get(url) {
                 *index
             } else {
@@ -357,16 +369,12 @@ fn grounded_answer(
             citations.push((base + end, source_index));
         }
     }
-    if citations.is_empty() {
-        return Err(upstream(
-            "Antigravity search returned no citations for its summary",
-        ));
-    }
     citations.sort_unstable();
     citations.dedup();
     let mut citations = citations.into_iter().peekable();
     let mut answer = String::with_capacity(text_bytes + citations.len() * 10);
-    for (base, text) in rendered_parts.into_iter().flatten() {
+    for (base, text) in rendered_parts {
+        let Some(base) = base else { continue };
         let mut position = 0;
         while let Some(&(offset, source_index)) = citations.peek() {
             if offset > base + text.len() {
@@ -453,6 +461,14 @@ mod tests {
         let cases = [
             ("/response/candidates/0/groundingMetadata", Value::Null),
             (
+                "/response/candidates/0/groundingMetadata/groundingSupports",
+                json!({}),
+            ),
+            (
+                "/response/candidates/0/groundingMetadata/groundingChunks",
+                json!([]),
+            ),
+            (
                 "/response/candidates/0/groundingMetadata/groundingSupports/0/segment/endIndex",
                 json!(8),
             ),
@@ -500,12 +516,35 @@ mod tests {
     }
 
     #[test]
-    fn grounded_thoughts_are_not_exposed_as_answer_or_sources() {
+    fn broken_thought_citations_do_not_pass_as_missing_evidence() {
         let mut value = response();
-        value["response"]["candidates"][0]["groundingMetadata"]["groundingSupports"] = json!([
-            {"segment": {"partIndex": 0, "endIndex": 17}, "groundingChunkIndices": [0]}
-        ]);
+        value["response"]["candidates"][0]["groundingMetadata"] = json!({
+            "groundingSupports": [
+                {"segment": {"partIndex": 0, "endIndex": 17}, "groundingChunkIndices": [0]}
+            ]
+        });
         assert!(decode_response(value, &Default::default(), 20).is_err());
+    }
+
+    #[test]
+    fn missing_or_thought_only_citations_leave_visible_text_unverified() {
+        for grounding in [
+            json!({}),
+            json!({"webSearchQueries": ["query"], "groundingSupports": []}),
+            json!({
+                "groundingChunks": [{"web": {"uri": "https://example.org"}}],
+                "groundingSupports": [
+                    {"segment": {"partIndex": 0, "endIndex": 17}, "groundingChunkIndices": [0]}
+                ]
+            }),
+        ] {
+            let mut value = response();
+            value["response"]["candidates"][0]["groundingMetadata"] = grounding;
+            let result = decode_response(value, &Default::default(), 20).unwrap();
+            assert_eq!(result.answer, "你好。Second.");
+            assert!(result.sources.is_empty());
+            assert!(result.limitations.iter().any(|s| s.contains("unverified")));
+        }
     }
 
     #[test]

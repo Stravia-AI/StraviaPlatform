@@ -1,6 +1,6 @@
 # Web Search 与 Web Fetch
 
-Web Search 执行一次完整搜索并返回带来源的报告；Web Fetch 读取具体公网 URL，不启动研究会话。
+Web Search 返回搜索报告，包含答案、可用来源及限制说明；Web Fetch 读取具体公网 URL，不启动研究会话。
 两者经同一个 [StraviaRead](agent-core.md#straviaread-统一读取契约) 入口，共用 Web Search 平台 Gate 和 `web_search` 注入项；
 显式调用与 MCP 的权限见[平台能力门禁与透明注入](agent-core.md#平台能力门禁与透明注入)。
 
@@ -60,6 +60,7 @@ Core 通过宿主接口提供外部搜索执行与权限校验，并装配 MCP �
 
 - External 采用供应商返回的答案、来源 URL、标题与限制说明，将来源按序投影为当前 Turn Path 加 `/sources/<ordinal>`，
   并把正文中的 `[sc:<id>]` 替换为对应 Turn 来源路径；不对报告内容、来源地址、DNS 或引用完整性做后置校验。
+- `complete` 表示请求已完成，不保证答案有网页佐证。Antigravity 返回完整文本但没有可用于答案的网页引用时，`report.answer` 保留原文，`report.sources` 为空，`report.limitations` 提示答案未经网页来源核实。此时不会因缺少引用而重试。
 
 完整报告直接提交；长答案交付复用 [Read Snapshot](agent-core.md#straviaread-统一读取契约)。
 来源列表不会为了答案分页而被裁剪。
