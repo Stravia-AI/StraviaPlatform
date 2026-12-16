@@ -312,7 +312,8 @@ jobs:
             frontend/stravia-webui/dist
             target/vendor-plugins
           if-no-files-found: error
-          retention-days: 1
+          # Forgejo upload-artifact@v4 写入的 expires_at 比 retention-days 少 1 天，设为 1 会立即过期。
+          retention-days: 2
 
   build-vendor-plugins:
     name: Standalone vendor plugins (wasm32-wasip2)
@@ -1857,7 +1858,8 @@ jobs:
         with:
           name: release-notes
           path: ${{ runner.temp }}/release-notes.md
-          retention-days: 1
+          # 与 release-assets 保持一致，避免 Forgejo retention-days=1 导致跨清理窗口立即过期。
+          retention-days: 7
 
   prepare-draft:
     name: Prepare draft release
