@@ -2908,6 +2908,7 @@
   "market_source_removed": "来源已移除",
   "market_update_available": "有更新",
   "market_host_upgrade": "需升级 Stravia",
+  "market_update_requires_host_upgrade": "有新版，需先升级 Stravia",
   "market_latest": "已是最新",
   "market_available": "可用",
   "market_install": "安装",

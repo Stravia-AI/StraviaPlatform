@@ -275,8 +275,8 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
     {
       state: 'host_incompatible',
       code: 'host_incompatible',
-      en: 'Update Stravia first',
-      zh: '需升级 Stravia',
+      en: 'New version · Update Stravia first',
+      zh: '有新版，需先升级 Stravia',
       enReason: /This Stravia version cannot run this plugin version/,
       zhReason: /当前 Stravia 版本无法运行此插件版本/,
     },
@@ -351,7 +351,7 @@ test('a target the current host cannot run leaves no manual update action', asyn
   await page.route('**/api/v1/plugin-marketplace', (route) => route.fulfill({ json: { data: catalog } }))
   await page.goto('/vendor-plugins')
   const row = page.getByRole('listitem').filter({ hasText: 'WorkBuddy' })
-  await expect(row).toContainText('Update Stravia first')
+  await expect(row).toContainText('New version · Update Stravia first')
   // 手动重试同一目标只会复现准入失败：行内保留状态说明，不提供注定失败的动作。
   await expect(row.getByRole('button', { name: 'Update', exact: true })).toBeDisabled()
   const incompatible = { ...release, vendor_id: 'legacy', display_name: 'Legacy', compatible: false }
@@ -360,6 +360,9 @@ test('a target the current host cannot run leaves no manual update action', asyn
     { ...catalog.entries[0], vendor_id: 'other', update: null },
   )
   await page.reload()
+  const legacy = page.getByRole('listitem').filter({ hasText: 'Legacy' })
+  await expect(legacy.getByRole('status')).toHaveText('Update Stravia first')
+  await expect(page.getByRole('tab', { name: 'Updates 1' })).toBeVisible()
   await page.getByRole('button', { name: 'Filters', exact: true }).click()
   await expect(page.getByRole('button', { name: 'Update Stravia first 2' })).toBeVisible()
   // 目录候选与被阻塞的目标不是同一版本时，行内动作不受影响。
@@ -577,6 +580,48 @@ test('local and official copies share one installed row without silently changin
   await dialog.getByRole('button', { name: 'Cancel' }).click()
   await expect(row.getByText('Local', { exact: true })).toBeVisible()
   expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(0)
+})
+
+test('host-blocked updates align with local and bundled rows regardless of their actions', async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem('stravia-locale', 'zh-CN'))
+  const bundled = { ...installed, source: 'builtin' as const, origin: null, builtin_version: installed.version }
+  const local = {
+    ...bundled,
+    vendor_id: 'local',
+    name: 'Local plugin',
+    source: 'local' as const,
+    builtin_version: null,
+  }
+  const base = { ...bundled, vendor_id: 'base', name: 'Stravia Base Providers' }
+  await mockMarketplace(page, [bundled, local, base])
+  const catalog = view()
+  catalog.sources = [official]
+  catalog.entries = [bundled, local].map(({ vendor_id, name, version }) => {
+    const newest = { ...release, vendor_id, display_name: name, compatible: false }
+    const latest = { ...release, vendor_id, display_name: name, version }
+    return { ...catalog.entries[0], source_id: official.id, vendor_id, releases: [newest, latest], latest }
+  })
+  await page.route('**/api/v1/plugin-marketplace', (route) => route.fulfill({ json: { data: catalog } }))
+  await page.goto('/vendor-plugins')
+  const rows = page.getByRole('list', { name: '供应商插件' }).getByRole('listitem')
+  await expect(rows).toHaveCount(3)
+  await page.evaluate(() => document.fonts.ready)
+  for (const width of [1440, 640, 320]) {
+    await page.setViewportSize({ width, height: 900 })
+    const positions = await rows
+      .getByRole('status')
+      .or(rows.getByLabel('当前版本'))
+      .evaluateAll((cells) => cells.map((cell) => cell.getBoundingClientRect().x))
+    expect(positions).toHaveLength(6)
+    expect(new Set(positions).size).toBe(1)
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
+  }
+  await expect(rows.getByText('有新版，需先升级 Stravia')).toHaveCount(2)
+  await expect(rows.filter({ hasText: base.name }).getByRole('status')).toHaveText('已安装')
+  await page.getByRole('tab', { name: '有更新 2' }).click()
+  await expect(rows).toHaveCount(2)
+  await expect(rows.getByRole('button', { name: '从来源重新安装' })).toBeEnabled()
+  await expect(rows.getByRole('button', { name: '替换来源' })).toBeEnabled()
 })
 
 test('bundled plugins share the official catalog row without merging other sources', async ({ page }) => {

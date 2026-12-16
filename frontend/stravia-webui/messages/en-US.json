@@ -2911,6 +2911,7 @@
   "market_source_removed": "Source removed",
   "market_update_available": "Update available",
   "market_host_upgrade": "Update Stravia first",
+  "market_update_requires_host_upgrade": "New version · Update Stravia first",
   "market_latest": "Up to date",
   "market_available": "Available",
   "market_install": "Install",

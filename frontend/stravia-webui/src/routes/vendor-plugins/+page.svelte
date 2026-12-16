@@ -233,10 +233,16 @@ const rows = $derived.by(() => {
 })
 function hasUpdate(row: MarketRow): boolean {
   const automatic = rowAutoUpdate(row)
-  // 后端实际准入阻塞也属于更新，即使目录没有可安装候选。
+  if (automatic && automatic.state !== 'up_to_date') return true
+  if (row.entry?.update && row.installed?.origin?.source_id === row.entry.source_id) return true
+
+  const current = attachedVersion(row)
+  if (!current || !row.entry || marketplaceStatus(row.entry, row.source, row.installed) !== 'host-upgrade') return false
+  // Core 按版本降序返回目录；只在能定位当前版本时判断升版，构建元数据不影响优先级。
+  const { releases } = row.entry
   return (
-    Boolean(row.entry?.update && row.installed?.origin?.source_id === row.entry.source_id) ||
-    (automatic !== undefined && automatic.state !== 'up_to_date')
+    releases[0].version.split('+', 1)[0] !== current.split('+', 1)[0] &&
+    releases.some((release) => release.version === current)
   )
 }
 const repositoryRows = $derived(
@@ -270,7 +276,7 @@ const search = createResourceSearch<MarketRow>({
     const statuses: Record<string, string> = {}
     for (const row of scopedRows) {
       const { id, label } = rowStatus(row)
-      statuses[id] = label
+      statuses[id] = id === 'host-upgrade' ? m.market_host_upgrade() : label
     }
     return [
       {
@@ -369,7 +375,12 @@ function rowStatus(row: MarketRow): RowStatus {
     case 'update':
       return { id: 'update', label: m.market_update_available(), tone: 'warning', primary: true }
     case 'host-upgrade':
-      return { id: 'host-upgrade', label: m.market_host_upgrade(), tone: 'warning', primary: false }
+      return {
+        id: 'host-upgrade',
+        label: hasUpdate(row) ? m.market_update_requires_host_upgrade() : m.market_host_upgrade(),
+        tone: 'warning',
+        primary: false,
+      }
     case 'latest':
       return { id: 'latest', label: m.market_latest(), tone: 'healthy', primary: false }
     case 'installed':
@@ -837,15 +848,15 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
   <li class="plugin-row">
     <ProviderMark class="market-icon size-9.5" name={rowName(row)} svg={rowIcon(row)} logo={row.vendorId} />
     <div class="plugin-name flex flex-wrap items-center gap-1.5 font-medium">
-      <div class="plugin-title flex items-center gap-1.5">
+      <div class="flex items-center gap-1.5">
         <span>{rowName(row)}</span>
         {#if row.source && !row.source.official}<PuzzleIcon
             class="size-4 shrink-0 text-muted-foreground"
             aria-label={m.market_external()} />{/if}
       </div>
       {#if sharesOfficialRow(row)}
-        <span class="current-source text-xs text-muted-foreground">{sourceLabel(row.installed.source)}</span>
-      {:else if current && origin}<span class="current-source inline-flex items-center gap-1 text-xs text-primary">
+        <span class="text-xs text-muted-foreground">{sourceLabel(row.installed.source)}</span>
+      {:else if current && origin}<span class="inline-flex items-center gap-1 text-xs text-primary">
           <CheckIcon class="size-3" />{m.market_current_source()}
         </span>{/if}
     </div>
@@ -1011,7 +1022,7 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
             {#if pluginsQuery.isPending || (marketQuery.isPending && !search.rows.length)}
               <Skeleton class="h-20 w-full" />
             {:else if search.rows.length}
-              <ul aria-label={m.vendor_plugins_title()}>
+              <ul class="plugin-list" aria-label={m.vendor_plugins_title()}>
                 {#each search.rows as row (row.key)}{@render pluginRow(row)}{/each}
               </ul>
             {:else if !pluginsQuery.error && !marketQuery.error}
@@ -1475,9 +1486,8 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
 }
 .plugin-row {
   display: grid;
-  grid-template-columns: 2.375rem minmax(0, 1fr) minmax(11rem, 20%) minmax(9rem, max-content);
   grid-template-areas: 'icon name status actions' 'icon source versions actions';
-  gap: 0.25rem 0.75rem;
+  row-gap: 0.25rem;
   align-items: start;
   padding: 1.375rem 0.75rem;
   border-top: 1px solid var(--border);
@@ -1503,6 +1513,15 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
   justify-content: flex-end;
 }
 @container route-page (min-width: 42rem) {
+  .plugin-list {
+    display: grid;
+    grid-template-columns: max-content minmax(0, 1fr) minmax(11rem, 20%) minmax(9rem, max-content);
+    column-gap: 0.75rem;
+  }
+  .plugin-row {
+    grid-column: 1 / -1;
+    grid-template-columns: subgrid;
+  }
   .plugin-actions :global(button:first-child:not(:only-child)) {
     min-width: 4.75rem;
   }
@@ -1515,26 +1534,9 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
 @container route-page (width < 42rem) {
   .plugin-row {
     padding-block: 1rem;
-    grid-template-columns: 2.375rem minmax(0, 1fr) fit-content(42%);
-    grid-template-areas: 'icon name status' 'icon source source' '. versions current';
-    row-gap: 0.375rem;
-  }
-  .plugin-name {
-    display: contents;
-  }
-  .plugin-title {
-    grid-area: name;
-  }
-  .current-source {
-    grid-area: current;
-    justify-self: end;
-  }
-  .plugin-status {
-    justify-self: end;
-    text-align: end;
-  }
-  .plugin-row:not(:has(.current-source)) .plugin-versions {
-    grid-column-end: -1;
+    grid-template-columns: 2.375rem minmax(0, 1fr) 11rem;
+    grid-template-areas: 'icon name status' 'icon source versions';
+    gap: 0.375rem 0.75rem;
   }
   .plugin-impact,
   .plugin-actions {
@@ -1543,6 +1545,13 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
   .plugin-actions {
     margin-top: 0.25rem;
     justify-content: flex-start;
+  }
+}
+
+@container route-page (width < 30rem) {
+  .plugin-row {
+    grid-template-columns: 2.375rem minmax(0, 1fr);
+    grid-template-areas: 'icon name' 'icon source' '. status' '. versions';
   }
 }
 
