@@ -30,6 +30,8 @@ for (const locale of ['en-US', 'zh-CN']) {
       },
     }
     await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: [provider] } }))
+    await page.clock.setFixedTime(provider.allowance_suspension.earliest_reset_at - 65 * 60_000)
+    const reset = locale === 'en-US' ? 'Expected to reset in 1h 5m' : '预计 1 小时 5 分钟后重置'
     await page.route('**/api/v1/providers/paused-provider', (route) => route.fulfill({ json: { data: provider } }))
     await page.route('**/api/v1/providers/paused-provider/models', (route) =>
       route.fulfill({ json: { data: { models: [] } } }),
@@ -49,6 +51,7 @@ for (const locale of ['en-US', 'zh-CN']) {
     expect(height).toBeLessThan(100)
     await pause.hover()
     await expect(page.getByRole('tooltip')).toContainText('weekly')
+    await expect(page.getByRole('tooltip')).toContainText(reset)
     expect((await row.boundingBox())!.height).toBe(height)
     await pause.press('Escape')
     await expect(page.getByRole('tooltip')).not.toBeVisible()
@@ -62,6 +65,7 @@ for (const locale of ['en-US', 'zh-CN']) {
         .filter({ hasText: locale === 'en-US' ? 'Credential invalid' : '凭据失效' })
         .first(),
     ).toBeVisible()
+    await expect(page.getByRole('button', { name: reset })).toBeVisible()
     await page.getByRole('button', { name: pauseLabel, exact: true }).focus()
     await expect(page.getByRole('tooltip')).toContainText('weekly')
     await page.setViewportSize({ width: 320, height: 850 })

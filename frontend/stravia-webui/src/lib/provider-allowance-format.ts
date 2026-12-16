@@ -255,6 +255,42 @@ export function allowanceErrorMessage(category: ProviderAllowanceErrorCategory):
   }
 }
 
+/** 用上报的重置时刻和当前时刻（毫秒）生成最多两级的倒计时。到期不代表额度已恢复。 */
+export function allowanceResetText(
+  resetAt: number,
+  now: number,
+  mode: 'window' | 'next' | 'timeline' | 'estimated' = 'window',
+  locale = getLocale(),
+): string {
+  const options = { locale }
+  if (resetAt <= now) return m.allowances_reset_pending({}, options)
+  const minutes = Math.floor((resetAt - now) / 60_000)
+  if (minutes < 1) return m.allowances_reset_soon({}, options)
+
+  const hours = Math.floor(minutes / 60)
+  const days = Math.floor(hours / 24)
+  let time: string
+  if (days) {
+    time = m.allowances_reset_days({ count: days }, options)
+    if (hours % 24) time += ' ' + m.allowances_reset_hours({ count: hours % 24 }, options)
+  } else if (hours) {
+    time = m.allowances_reset_hours({ count: hours }, options)
+    if (minutes % 60) time += ' ' + m.allowances_reset_minutes({ count: minutes % 60 }, options)
+  } else {
+    time = m.allowances_reset_minutes({ count: minutes }, options)
+  }
+  switch (mode) {
+    case 'next':
+      return m.allowances_next_reset({ time }, options)
+    case 'timeline':
+      return m.allowances_timeline_in({ time }, options)
+    case 'estimated':
+      return m.allowances_estimated_reset_in({ time }, options)
+    case 'window':
+      return m.allowances_reset_in({ time }, options)
+  }
+}
+
 /** Localized date and minute of a reported instant. Never infer a reset from a window duration. */
 export function allowanceTime(value: number | string): string {
   const date = new Date(value)

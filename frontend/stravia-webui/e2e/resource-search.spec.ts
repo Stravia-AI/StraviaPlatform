@@ -888,6 +888,17 @@ test.describe('provider allowance navigation', () => {
     await expect(page.getByRole('columnheader', { name: /状态/ })).toHaveCount(0)
   })
 
+  test('provider previews and details share the same countdown and precise reset hint', async ({ page }) => {
+    await page.clock.setFixedTime(new Date('2026-12-15T00:00:00+08:00'))
+    await page.goto('/admin/providers')
+    const preview = page.getByRole('link').filter({ hasText: '2 小时后重置' })
+    await preview.focus()
+    await expect(page.getByRole('tooltip')).toContainText('重置时间：')
+    await preview.click()
+    await expect(page.getByRole('button', { name: '2 小时后重置' })).toBeVisible()
+    await expect(page.getByRole('button', { name: '2 天后重置' })).toBeVisible()
+  })
+
   test('stale shared readings keep their model and period without presenting a current reset', async ({ page }) => {
     const data = allowanceTargets()
     const window = {
@@ -921,7 +932,7 @@ test.describe('provider allowance navigation', () => {
     await expect(row).toContainText('上次记录：75%')
     await expect(row).toContainText('Claude / GPT')
     await expect(row).toContainText('每周')
-    await expect(row).not.toContainText('重置于')
+    await expect(row).not.toContainText(/重置|等待更新/)
     await expect(row.getByRole('progressbar')).toHaveCount(0)
   })
   test('keeps providers usable during eligibility lookup and retries once for the whole list', async ({ page }) => {

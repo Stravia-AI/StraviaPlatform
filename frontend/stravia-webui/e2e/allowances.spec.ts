@@ -775,7 +775,7 @@ test('renders the cards, shared summary, timeline, forecast, model details, and 
   await expect(alphaDialog.getByText('openai-codex / codex')).toHaveCount(0)
   await alphaDialog.getByLabel('Show model allowances for Alpha account').click()
   await alphaDialog.getByRole('button', { name: 'gpt-5.3-codex-spark' }).click()
-  await expect(alphaDialog.getByText(/Resets/).last()).toBeVisible()
+  await expect(alphaDialog.getByText('Waiting for update')).toBeVisible()
   await alphaDialog.getByRole('button', { name: 'Close' }).click()
   await expect(alphaDialog).toHaveCount(0)
   await expect(alphaDetailsButton).toHaveAttribute('aria-expanded', 'false')
@@ -920,6 +920,8 @@ for (const width of [320, 390, 1440]) {
     await expect(readings).toContainText(['5 小时', '每周', '5 小时', '每周'])
     await expect(readings).toContainText(['100%', '100%', '99.97%', '6.78%'])
     await expect(gemini.getByRole('listitem').nth(1)).toContainText('预计耗尽')
+    await expect(gemini.getByRole('listitem').nth(1)).toContainText('4 天 6 小时后重置')
+    await expect(card).toContainText('下次重置：4 小时 15 分钟后')
     await expect(claudeGpt).not.toContainText('预计耗尽')
     await expect(card.getByRole('switch')).toHaveCount(0)
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width)
@@ -1546,6 +1548,43 @@ function timelineSnapshot() {
     models: [],
   }
 }
+
+test('counts down across views and waits for fresh evidence after the reset', async ({ page }) => {
+  await page.clock.install({ time: NOW })
+  const at = NOW + 150_000
+  await mockAllowances(page, [{ ...freshSnapshot, allowances: [resetWindow('weekly', at, 'exhausted')], models: [] }])
+  await page.goto('/admin/providers/allowances')
+  const card = page.getByTestId('allowance-provider-provider-alpha')
+  const summary = page.getByRole('region', { name: 'Allowance summary' })
+  await expect(summary).toContainText('Next reset in 2m')
+  const countdown = card.getByRole('button', { name: 'Resets in 2m' })
+  const localTime = await page.evaluate((ms) => new Date(ms).toTimeString().slice(0, 8), at)
+  const hint = page.getByRole('tooltip')
+  await countdown.hover()
+  await expect(hint).toContainText(`2026 ${localTime}`)
+  await page.mouse.move(0, 0)
+  await expect(hint).toHaveCount(0)
+  await summary.getByRole('button', { name: 'Next reset in 2m' }).focus()
+  await expect(hint).toContainText(`2026 ${localTime}`)
+  await page.getByRole('button', { name: 'Reset timeline' }).click()
+  const timeline = page.getByRole('list', { name: 'Reset timeline' })
+  await expect(timeline).toContainText('In 2m')
+  await page.clock.fastForward(60_001)
+  await expect(timeline).toContainText('In 1m')
+  await expect(card).toContainText('Resets in 1m')
+  await page.clock.setFixedTime(at - 1)
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+  await expect(timeline).toContainText('Resets soon')
+  await page.clock.setFixedTime(at)
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+  await expect(timeline).toHaveCount(0)
+  await summary.getByRole('button', { name: 'Waiting for update' }).focus()
+  await expect(hint).toContainText(`2026 ${localTime}`)
+  await expect(card).toContainText('Exhausted')
+  await page.getByRole('button', { name: 'Exhaustion forecast' }).click()
+  await page.getByRole('button', { name: 'Exception details (1)' }).click()
+  await expect(page.getByTestId('allowance-forecast-items')).toContainText('is exhausted · Waiting for update')
+})
 
 test('timeline previews 10 resets within 168 hours, expands to all future resets and follows filters', async ({
   page,

@@ -1,10 +1,13 @@
 <script lang="ts">
 import * as m from '#lib/paraglide/messages.js'
 import { localeState } from '#lib/localization.svelte.js'
+import { allowanceNow } from '#lib/allowance-clock.js'
+import AllowanceReset from '#lib/components/allowance-reset.svelte'
 import {
   allowanceDisplayKind,
   allowanceLabel,
   allowanceReading,
+  allowanceResetText,
   allowanceStatus,
   allowanceTime,
   allowanceWindowAlert,
@@ -84,7 +87,7 @@ const groups = $derived.by(() => {
         <!-- 模型耗尽不能被误读成账户耗尽；只省略与账户 0% 重复的提示。 -->
         {@const exhaustedAccount = !model && window.risk === 3 && percent === 0 && meter}
         {#if summary.state !== 'normal' && !exhaustedAccount}<StatusIndicator compact {...status} />{/if}
-        {#if item.reset_at != null}<span>{m.allowances_reset_at({ time: allowanceTime(item.reset_at) })}</span>{/if}
+        {#if item.reset_at != null}<span>{allowanceResetText(item.reset_at, allowanceNow())}</span>{/if}
       {/if}
     </div>
   </div>
@@ -185,9 +188,9 @@ const groups = $derived.by(() => {
                 {#if !model && guarded}
                   <span>{item.guarded ? m.allowances_guard_enabled() : m.allowances_guard_off()}</span>
                 {/if}
-                {#if item.reset_at != null}<span class="@xl:ms-auto">
-                    {m.allowances_reset_at({ time: allowanceTime(item.reset_at) })}
-                  </span>{/if}
+                {#if item.reset_at != null}
+                  <span class="@xl:ms-auto"><AllowanceReset at={item.reset_at} /></span>
+                {/if}
               </div>
             </div>
           {/if}

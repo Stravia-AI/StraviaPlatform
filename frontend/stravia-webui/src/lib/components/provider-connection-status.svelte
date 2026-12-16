@@ -4,6 +4,7 @@ import { resolve } from '$app/paths'
 import { createQuery } from '@tanstack/svelte-query'
 import { admin } from '#lib/admin-client.js'
 import { formatLogTime } from '#lib/format.js'
+import AllowanceReset from '#lib/components/allowance-reset.svelte'
 import { localeState } from '#lib/localization.svelte.js'
 import { modelChangeReason, sourceLabel, summaryDescription } from '#lib/model-changes.js'
 import { accountHoldReasonLabel, accountHoldStatusTone } from '#lib/provider-account-hold.js'
@@ -24,6 +25,7 @@ interface StatusItem {
   value: string
   valueTone?: 'warning' | 'destructive'
   notes: Array<{ text: string; tone?: 'destructive' }>
+  resetAt?: number | null
 }
 
 let { provider, oauth, discovery }: Props = $props()
@@ -85,12 +87,8 @@ const items = $derived.by<StatusItem[]>(() => {
       key: 'allowance',
       label: m.provider_connection_status_allowance(),
       value: m.allowances_suspended_since({ time: formatLogTime(suspension.suspended_at, locale) }),
-      notes: [
-        { text: m.allowances_suspension_triggers({ keys: suspension.triggered_keys.join(', ') }) },
-        ...(suspension.earliest_reset_at != null
-          ? [{ text: m.allowances_reset_at({ time: formatLogTime(suspension.earliest_reset_at, locale) }) }]
-          : []),
-      ],
+      notes: [{ text: m.allowances_suspension_triggers({ keys: suspension.triggered_keys.join(', ') }) }],
+      resetAt: suspension.earliest_reset_at,
     })
   }
   const check = syncStateQuery.data?.last_check
@@ -135,6 +133,9 @@ const items = $derived.by<StatusItem[]>(() => {
               {note.text}
             </dd>
           {/each}
+          {#if item.resetAt != null}
+            <dd class="mt-0.5 text-muted-foreground"><AllowanceReset at={item.resetAt} mode="estimated" /></dd>
+          {/if}
         </div>
       {/each}
     </dl>

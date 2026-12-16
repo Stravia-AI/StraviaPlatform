@@ -7,6 +7,8 @@ import { createResourceSearch } from '#lib/resource-search.svelte.js'
 import ResourceToolbar from '#lib/components/resource-toolbar.svelte'
 import ProviderMark from '#lib/components/provider-mark.svelte'
 import { allowanceCardReadings } from '#lib/provider-allowance-card.js'
+import { allowanceNow } from '#lib/allowance-clock.js'
+import AllowanceReset from '#lib/components/allowance-reset.svelte'
 import * as Card from '#lib/components/ui/card/index.js'
 import * as Sheet from '#lib/components/ui/sheet/index.js'
 import RequestFailure from '#lib/components/request-failure.svelte'
@@ -41,6 +43,7 @@ import {
   allowanceLabel,
   allowancePeriod,
   allowanceReading,
+  allowanceResetText,
   allowanceStateOptions,
   allowanceStatus,
   allowanceTime,
@@ -95,6 +98,7 @@ interface VisibleProvider extends ProviderAllowanceReadEntry {
   summary: AllowanceRow['summary']
   allowances: Allowance[]
   nextReset?: number
+  lastReset?: number
 }
 
 interface VisibleAllowance {
@@ -220,16 +224,19 @@ function visibleEntry({ entry, summary }: AllowanceRow, condition: 'all' | Allow
       models: [],
     })
   }
-  // 上游可能同时报告已过期和即将重置的窗口。卡片和排序都只用未来时间。
+  // 只有未来时间参与排序；所有窗口都到期时，提示中仍可查看最近一次上报的重置时刻。
   let nextReset = summary.earliestReset
+  let lastReset: number | undefined
   if (nextReset != null && nextReset <= timelineNow) {
     nextReset = undefined
     for (const { item } of summary.windows) {
-      if (item.reset_at == null || item.reset_at <= timelineNow || allowanceSpecialState(item)) continue
-      if (nextReset == null || item.reset_at < nextReset) nextReset = item.reset_at
+      if (item.reset_at == null || allowanceSpecialState(item)) continue
+      if (item.reset_at <= timelineNow) {
+        if (lastReset == null || item.reset_at > lastReset) lastReset = item.reset_at
+      } else if (nextReset == null || item.reset_at < nextReset) nextReset = item.reset_at
     }
   }
-  return { ...entry, summary, allowances, nextReset }
+  return { ...entry, summary, allowances, nextReset, lastReset }
 }
 const periods = $derived({
   '5h': m.allowances_period_five_hour(),
@@ -382,11 +389,7 @@ const timeline = $derived.by(() =>
         collator.compare(allowanceLabel(left.allowance), allowanceLabel(right.allowance)),
     ),
 )
-const timelineNow = $derived.by(() => {
-  // 时间窗口跟随读取快照更新，不因搜索、展开或悬停重算，也不增加独立计时器。
-  void readState
-  return Date.now()
-})
+const timelineNow = $derived(allowanceNow())
 // 展示范围与预报统计分开；过去的重置时间仍可能携带有效的耗尽证据。
 const futureTimeline = $derived(timeline.filter(({ allowance }) => allowance.reset_at > timelineNow))
 const upcoming = $derived(
@@ -398,7 +401,9 @@ const highlightedAllowanceId = $derived.by(() => {
   const id = (insight === 'timeline' && hoveredAllowanceId) || focusedAllowanceId
   return displayedTimeline.some(({ allowance }) => windowIds.get(allowance) === id) ? id : null
 })
-const nextResetAt = $derived(nextRelevantResetAt(futureTimeline.map(({ allowance }) => allowance)))
+const summaryResetAt = $derived(
+  nextRelevantResetAt(futureTimeline.map(({ allowance }) => allowance)) ?? timeline.at(-1)?.allowance.reset_at,
+)
 const emptyWindows = $derived.by(() =>
   visibleAllowances
     .filter(({ allowance }) => effectiveAllowanceCondition(allowance) === 'exhausted')
@@ -608,19 +613,13 @@ function conditionLabel(condition: AllowanceCondition | undefined): string {
 function forecastItemCopy(item: VisibleAllowance): string {
   const provider = item.snapshot.provider_name
   const label = allowanceLabel(item.allowance)
-  const reset = item.allowance.reset_at
   if (forecastBucket(item.allowance) === 'exhausted') {
     return item.allowance.forecast.exhausts_at == null
-      ? m.allowances_forecast_exhausted_item_resets({
-          provider,
-          item: label,
-          reset: formatLogTime(reset, localeState.current),
-        })
-      : m.allowances_forecast_exhausted_at_resets({
+      ? m.allowances_forecast_exhausted_item({ provider, item: label })
+      : m.allowances_forecast_exhausted_at({
           provider,
           item: label,
           time: formatLogTime(item.allowance.forecast.exhausts_at, localeState.current),
-          reset: formatLogTime(reset, localeState.current),
         })
   }
   return item.allowance.forecast.exhausts_at == null
@@ -658,10 +657,6 @@ function conditionStatusTone(condition: AllowanceCondition | undefined): 'health
     default:
       return 'neutral'
   }
-}
-
-function resetDisplay(allowance: Allowance): string {
-  return allowance.reset_at != null ? formatLogTime(allowance.reset_at, localeState.current) : '–'
 }
 
 function providerViewPath(providerId: string, view: 'connection' | 'allowance'): string {
@@ -747,7 +742,9 @@ function triggeredSuspension(provider: VisibleProvider, allowance: Allowance): b
     {#if alert}
       <div class="flex flex-wrap items-center justify-between gap-x-2 text-xs text-muted-foreground">
         <StatusIndicator compact {...alert} />
-        {#if item.reset_at != null}<span>{m.allowances_reset_at({ time: allowanceTime(item.reset_at) })}</span>{/if}
+        {#if item.reset_at != null}
+          <AllowanceReset at={item.reset_at} onclick={() => showDetails(provider.target.provider_id)} />
+        {/if}
       </div>
     {/if}
   </li>
@@ -998,9 +995,9 @@ function triggeredSuspension(provider: VisibleProvider, allowance: Allowance): b
               <span class="min-w-0 break-words font-medium">{allowanceLabel(allowance)}</span>
               {#if triggered}<Badge variant="outline">{m.allowances_suspension_trigger()}</Badge>{/if}
               {#if !historical && !allowanceSpecialState(allowance)}{@render windowForecast(allowance)}{/if}
-              {#if allowance.reset_at != null}
+              {#if !historical && allowance.reset_at != null}
                 <span class="font-technical text-xs text-muted-foreground tabular-nums @2xl:hidden">
-                  {m.allowances_reset_at({ time: resetDisplay(allowance) })}
+                  <AllowanceReset at={allowance.reset_at} />
                 </span>
               {/if}
             </div>
@@ -1016,8 +1013,9 @@ function triggeredSuspension(provider: VisibleProvider, allowance: Allowance): b
                 )}{/if}
             </div>
           </Table.Cell>
-          <Table.Cell class="font-technical hidden py-1 text-muted-foreground tabular-nums @2xl:table-cell">
-            {resetDisplay(allowance)}
+          <Table.Cell
+            class="font-technical hidden py-1 whitespace-normal text-muted-foreground tabular-nums @2xl:table-cell">
+            {#if !historical && allowance.reset_at != null}<AllowanceReset at={allowance.reset_at} />{/if}
           </Table.Cell>
           {#if guardSnapshot}
             <Table.Cell class="py-1">{@render guardControl(provider, guardSnapshot, allowance)}</Table.Cell>
@@ -1089,6 +1087,7 @@ function triggeredSuspension(provider: VisibleProvider, allowance: Allowance): b
   {@const providerId = provider.target.provider_id}
   {@const name = provider.target.provider_name || providerId}
   {@const snapshot = provider.snapshot}
+  {@const resetAt = provider.nextReset ?? provider.lastReset}
   {@const suspension = snapshot ? snapshot.suspension : provider.target.suspension}
   {@const accountHold = snapshot?.account_hold ?? provider.target.account_hold ?? null}
   {@const presentation = snapshot ? rowStatusPresentation(snapshot, accountHold) : undefined}
@@ -1169,8 +1168,8 @@ function triggeredSuspension(provider: VisibleProvider, allowance: Allowance): b
         <div class="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 text-xs text-muted-foreground tabular-nums">
           {#if stale && snapshot?.fetched_at}
             <span>{m.allowances_previous({ value: formatLogTime(snapshot.fetched_at, localeState.current) })}</span>
-          {:else if provider.nextReset != null}
-            <span>{m.allowances_next_reset({ time: allowanceTime(provider.nextReset) })}</span>
+          {:else if resetAt != null}
+            <AllowanceReset at={resetAt} mode="next" onclick={() => showDetails(providerId)} />
           {:else if snapshot?.fetched_at}
             <span>{m.allowances_last_updated({ time: allowanceTime(snapshot.fetched_at) })}</span>
           {:else}
@@ -1405,9 +1404,11 @@ function triggeredSuspension(provider: VisibleProvider, allowance: Allowance): b
           allowanceReading(allowance, valueMode, localeState.current).value,
           historical,
         )}
-        <span class="font-technical text-muted-foreground tabular-nums">
-          {allowance.reset_at != null ? m.allowances_reset_at({ time: resetDisplay(allowance) }) : '–'}
-        </span>
+        {#if !historical && allowance.reset_at != null}
+          <span class="font-technical text-muted-foreground tabular-nums">
+            <AllowanceReset at={allowance.reset_at} />
+          </span>
+        {/if}
       </div>
     {/each}
   </div>
@@ -1616,11 +1617,9 @@ function triggeredSuspension(provider: VisibleProvider, allowance: Allowance): b
                       value: formatAllowancePercent(lowestRemaining, localeState.current),
                     })}
               </p>
-              <p class="font-technical tabular-nums">
-                {nextResetAt == null
-                  ? m.allowances_no_upcoming_reset()
-                  : m.allowances_next_reset({ time: allowanceTime(nextResetAt) })}
-              </p>
+              {#if summaryResetAt != null}
+                <p class="font-technical tabular-nums"><AllowanceReset at={summaryResetAt} mode="next" /></p>
+              {/if}
               {#if emptyWindows.length > 0}
                 <Collapsible.Root open={exhaustedOpen} onOpenChange={(open: boolean) => (exhaustedOpen = open)}>
                   <Collapsible.Trigger
@@ -1639,9 +1638,7 @@ function triggeredSuspension(provider: VisibleProvider, allowance: Allowance): b
                             {item.snapshot.provider_name} · {allowanceLabel(item.allowance)}
                             {#if item.allowance.reset_at != null}
                               <span class="font-technical text-muted-foreground tabular-nums">
-                                · {m.allowances_reset_at({
-                                  time: formatLogTime(item.allowance.reset_at, localeState.current),
-                                })}
+                                · <AllowanceReset at={item.allowance.reset_at} />
                               </span>
                             {/if}
                           </li>
@@ -1704,32 +1701,40 @@ function triggeredSuspension(provider: VisibleProvider, allowance: Allowance): b
                   aria-label={m.allowances_timeline_title()}>
                   {#each displayedTimeline as item (windowIds.get(item.allowance))}
                     {@const id = windowIds.get(item.allowance)!}
+                    {@const time = allowanceResetText(item.allowance.reset_at, timelineNow, 'timeline')}
                     <li class="min-w-0">
-                      <Button
-                        variant="ghost"
-                        class="h-auto min-h-6 w-full justify-start px-2 py-0.5 text-start font-normal whitespace-normal pointer-coarse:min-h-10"
-                        aria-controls={id}
-                        aria-label={m.allowances_timeline_locate({
-                          provider: item.snapshot.provider_name,
-                          item: allowanceLabel(item.allowance),
-                          time: formatLogTime(item.allowance.reset_at, localeState.current),
-                        })}
-                        onpointerenter={(event: PointerEvent) => {
-                          if (event.pointerType !== 'touch') hoveredAllowanceId = id
-                        }}
-                        onpointerleave={() => (hoveredAllowanceId = null)}
-                        onfocus={() => (focusedAllowanceId = id)}
-                        onblur={() => (focusedAllowanceId = null)}
-                        onclick={() => locateAllowance(id)}>
-                        <span class="grid w-full min-w-0 grid-cols-[auto_minmax(0,1fr)] items-baseline gap-x-3">
-                          <span class="font-technical text-xs text-muted-foreground tabular-nums">
-                            {allowanceTime(item.allowance.reset_at)}
+                      <Tooltip.Root>
+                        <Tooltip.Trigger
+                          type="button"
+                          class={buttonVariants({
+                            variant: 'ghost',
+                            class:
+                              'h-auto min-h-6 w-full justify-start px-2 py-0.5 text-start font-normal whitespace-normal pointer-coarse:min-h-10',
+                          })}
+                          aria-controls={id}
+                          aria-label={m.allowances_timeline_locate({
+                            provider: item.snapshot.provider_name,
+                            item: allowanceLabel(item.allowance),
+                            time,
+                          })}
+                          onpointerenter={(event: PointerEvent) => {
+                            if (event.pointerType !== 'touch') hoveredAllowanceId = id
+                          }}
+                          onpointerleave={() => (hoveredAllowanceId = null)}
+                          onfocus={() => (focusedAllowanceId = id)}
+                          onblur={() => (focusedAllowanceId = null)}
+                          onclick={() => locateAllowance(id)}>
+                          <span class="grid w-full min-w-0 grid-cols-[auto_minmax(0,1fr)] items-baseline gap-x-3">
+                            <span class="font-technical text-xs text-muted-foreground tabular-nums">{time}</span>
+                            <span class="line-clamp-2 text-sm break-words">
+                              {item.snapshot.provider_name} · {compactAllowanceLabel(item.allowance)}
+                            </span>
                           </span>
-                          <span class="line-clamp-2 text-sm break-words">
-                            {item.snapshot.provider_name} · {compactAllowanceLabel(item.allowance)}
-                          </span>
-                        </span>
-                      </Button>
+                        </Tooltip.Trigger>
+                        <Tooltip.Content role="tooltip">
+                          {m.allowances_reset_at({ time: formatLogTime(item.allowance.reset_at) })}
+                        </Tooltip.Content>
+                      </Tooltip.Root>
                     </li>
                   {/each}
                 </ol>
@@ -1816,7 +1821,12 @@ function triggeredSuspension(provider: VisibleProvider, allowance: Allowance): b
                 {#if willExhaustOpen}
                   <ul class="mt-2 grid gap-1 text-sm" data-testid="allowance-forecast-items">
                     {#each [...forecastSummary.exhaustedItems, ...forecastSummary.willExhaustItems] as item (windowIds.get(item.allowance))}
-                      <li>{forecastItemCopy(item)}</li>
+                      <li>
+                        {forecastItemCopy(item)}
+                        {#if forecastBucket(item.allowance) === 'exhausted'}
+                          · <AllowanceReset at={item.allowance.reset_at} />
+                        {/if}
+                      </li>
                     {/each}
                   </ul>
                 {/if}

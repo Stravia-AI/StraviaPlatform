@@ -56,6 +56,7 @@ import { serializeRouteTarget } from '#lib/components/route-targets-form.js'
 import StatusIndicator from '#lib/components/status-indicator.svelte'
 import AccountHoldBadge from '#lib/components/account-hold-badge.svelte'
 import AllowanceSuspension from '#lib/components/allowance-suspension.svelte'
+import * as Tooltip from '#lib/components/ui/tooltip/index.js'
 import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js'
 import { Badge } from '#lib/components/ui/badge/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
@@ -695,24 +696,38 @@ async function copyProvider(): Promise<void> {
   {@const row = reading.rows.get(provider.id)}
   {#if row && row.summary.state !== 'unchecked'}
     {@const { entry, summary } = row}
-    <a
-      data-slot="allowance-link"
-      class={[
-        'flex min-w-0 items-center gap-2 rounded-sm leading-4 hover:text-primary',
-        mobile ? 'col-span-full' : 'me-2',
-      ]}
-      aria-label={m.allowances_provider_details({ provider: provider.name || provider.id }) +
-        ' · ' +
-        allowanceStatus(summary).label}
-      href={resolve(providerViewPath(provider, 'allowance'))}>
-      <div class="min-w-0 flex-1">
-        {#if mobile}<span class="mb-1 block text-xs text-muted-foreground">
-            {m.providers_remaining_allowance()}
-          </span>{/if}
-        <AllowanceReadings {summary} fetchedAt={entry.snapshot?.fetched_at} />
-      </div>
-      <ChevronRightIcon class="size-3.5 shrink-0 text-muted-foreground" />
-    </a>
+    {@const resetAt = summary.state === 'stale' ? undefined : summary.windows[0]?.item.reset_at}
+    {#snippet link(props: Record<string, unknown>)}
+      <a
+        {...props}
+        data-slot="allowance-link"
+        class={[
+          'flex min-w-0 items-center gap-2 rounded-sm leading-4 hover:text-primary',
+          mobile ? 'col-span-full' : 'me-2',
+        ]}
+        aria-label={m.allowances_provider_details({ provider: provider.name || provider.id }) +
+          ' · ' +
+          allowanceStatus(summary).label}
+        href={resolve(providerViewPath(provider, 'allowance'))}>
+        <div class="min-w-0 flex-1">
+          {#if mobile}<span class="mb-1 block text-xs text-muted-foreground">
+              {m.providers_remaining_allowance()}
+            </span>{/if}
+          <AllowanceReadings {summary} fetchedAt={entry.snapshot?.fetched_at} />
+        </div>
+        <ChevronRightIcon class="size-3.5 shrink-0 text-muted-foreground" />
+      </a>
+    {/snippet}
+    {#if resetAt != null}
+      <Tooltip.Root>
+        <Tooltip.Trigger>
+          {#snippet child({ props }: { props: Record<string, unknown> })}{@render link(props)}{/snippet}
+        </Tooltip.Trigger>
+        <Tooltip.Content role="tooltip">{m.allowances_reset_at({ time: formatLogTime(resetAt) })}</Tooltip.Content>
+      </Tooltip.Root>
+    {:else}
+      {@render link({})}
+    {/if}
   {/if}
 {/snippet}
 
