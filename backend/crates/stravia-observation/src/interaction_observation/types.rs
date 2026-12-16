@@ -314,6 +314,54 @@ pub struct ClientErrorDetail {
     pub snapshot_sequence: i64,
 }
 
+/// 按项目与时间窗口聚合客户端异常分组的查询参数；与 [`ClientErrorQuery`] 共享时间范围、
+/// 分类与过滤语义，但必须提供非空 `project_id`，缺失或空白时返回
+/// [`ObservationQueryError::InvalidFilter`]。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ClientErrorGroupQuery {
+    pub start_at: Option<i64>,
+    pub end_at: Option<i64>,
+    #[serde(default)]
+    pub live_window: bool,
+    pub anchor_at: Option<i64>,
+    pub window_index: Option<u32>,
+    /// 最多返回的异常分组数；缺省为 5，范围限制在 `1..=200`。
+    pub limit: Option<u32>,
+    pub provider: Option<String>,
+    pub worker: Option<String>,
+    /// 按路由 ID（`route_id`）过滤，与 [`ClientErrorQuery::model`] 一致。
+    pub model: Option<String>,
+    pub api_key: Option<String>,
+    #[serde(default, alias = "project")]
+    pub project_id: Option<String>,
+    /// 客户端错误的类型（`failed` / `rejected`）；缺省为全部，非法值返回
+    /// [`ObservationQueryError::InvalidFilter`]。
+    #[serde(rename = "type")]
+    pub request_type: Option<String>,
+}
+
+/// 窗口内按 `(route_id, model, type, code, status_code)` 聚合后的单条异常分组摘要。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientErrorGroupSummary {
+    pub route_id: Option<String>,
+    pub model: Option<String>,
+    pub model_display_name: Option<String>,
+    /// 客户端视角的分类：未进入 Target 选择即终止为 `rejected`，其余失败为 `failed`。
+    #[serde(rename = "type")]
+    pub request_type: String,
+    pub code: Option<String>,
+    pub status_code: Option<u16>,
+    pub count: i64,
+    pub started_at: i64,
+}
+
+/// 客户端异常分组响应：`total` 为窗口内所有匹配异常请求总数，`items` 为最近若干分组。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientErrorGroupPage {
+    pub items: Vec<ClientErrorGroupSummary>,
+    pub total: i64,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UpstreamErrorQuery {
     pub start_at: Option<i64>,

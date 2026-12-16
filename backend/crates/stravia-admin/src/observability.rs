@@ -29,6 +29,15 @@ impl AdminService {
         Ok(page)
     }
 
+    /// 按项目与窗口聚合客户端异常分组；结果不含自由文本错误消息或载荷，无需加载凭据脱敏映射。
+    /// 必须提供非空 `project_id`，否则返回 [`ObservationQueryError::InvalidFilter`]。
+    pub async fn client_error_groups(
+        &self,
+        query: ClientErrorGroupQuery,
+    ) -> anyhow::Result<ClientErrorGroupPage> {
+        self.gw.observation.client_error_groups(query).await
+    }
+
     /// Return a masked detail only when its recorded project matches the optional filter.
     pub async fn client_error_detail(
         &self,

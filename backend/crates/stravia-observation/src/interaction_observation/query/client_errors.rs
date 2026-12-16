@@ -101,48 +101,227 @@ impl ClientErrorRow {
     }
 }
 
+const DEFAULT_GROUP_LIMIT: u32 = 5;
+
 type ClientErrorCursor = (i64, String, String);
+
+struct ClientErrorFilters<'a> {
+    project_id: Option<&'a str>,
+    model: Option<&'a str>,
+    api_key: Option<&'a str>,
+    provider: Option<&'a str>,
+    worker: Option<&'a str>,
+    request_type: Option<&'a str>,
+}
+
+impl<'a> From<&'a ClientErrorQuery> for ClientErrorFilters<'a> {
+    fn from(query: &'a ClientErrorQuery) -> Self {
+        Self {
+            project_id: query.project_id.as_deref(),
+            model: query.model.as_deref(),
+            api_key: query.api_key.as_deref(),
+            provider: query.provider.as_deref(),
+            worker: query.worker.as_deref(),
+            request_type: query.request_type.as_deref(),
+        }
+    }
+}
+
+fn validate_request_type(request_type: Option<&str>) -> anyhow::Result<()> {
+    if let Some(request_type) = request_type {
+        anyhow::ensure!(
+            matches!(request_type, "failed" | "rejected"),
+            ObservationQueryError::InvalidFilter
+        );
+    }
+    Ok(())
+}
+
+fn push_client_error_filters<'a, DB>(
+    sql: &mut QueryBuilder<DB>,
+    filters: &ClientErrorFilters<'a>,
+    window: &QueryWindow,
+    identity: Option<(&'a str, &'a str)>,
+) where
+    DB: sqlx::Database,
+    i64: sqlx::Encode<'a, DB> + sqlx::Type<DB>,
+    &'a str: sqlx::Encode<'a, DB> + sqlx::Type<DB>,
+{
+    if let Some(project_id) = filters.project_id {
+        sql.push(" AND f.project_id=").push_bind(project_id);
+    }
+    if let Some((kind, id)) = identity {
+        sql.push(" AND f.kind=")
+            .push_bind(kind)
+            .push(" AND f.id=")
+            .push_bind(id);
+        return;
+    }
+    sql.push(" AND f.started_at>=").push_bind(window.start);
+    if window.bounded_end {
+        sql.push(" AND f.started_at<").push_bind(window.end);
+    }
+    if let Some(model) = filters.model {
+        sql.push(" AND f.route_id=").push_bind(model);
+    }
+    if let Some(key) = filters.api_key {
+        sql.push(" AND (f.api_key_id=")
+            .push_bind(key)
+            .push(" OR f.api_key_name=")
+            .push_bind(key)
+            .push(")");
+    }
+    if let Some(provider) = filters.provider {
+        sql.push(" AND EXISTS(SELECT 1 FROM target_attempt_observations a WHERE a.run_id=f.run_id AND a.provider_id=")
+            .push_bind(provider)
+            .push(")");
+    }
+    if let Some(worker) = filters.worker {
+        sql.push(" AND EXISTS(SELECT 1 FROM target_attempt_observations a WHERE a.run_id=f.run_id AND a.backend_kind='worker' AND a.worker_id=")
+            .push_bind(worker)
+            .push(")");
+    }
+    if let Some(request_type) = filters.request_type {
+        sql.push(" AND f.error_type=").push_bind(request_type);
+    }
+}
+
+#[derive(FromRow)]
+struct ClientErrorGroupRow {
+    route_id: Option<String>,
+    model: Option<String>,
+    model_display_name: Option<String>,
+    error_type: String,
+    code: Option<String>,
+    status_code: Option<i64>,
+    count: i64,
+    started_at: i64,
+    total: i64,
+}
+
+#[derive(Clone, Copy)]
+enum GroupSqlDialect {
+    Sqlite,
+    Postgres,
+}
+
+impl GroupSqlDialect {
+    // 与 ClientErrorRow::summary 保持一致：failure_json 存在且为合法 JSON 时以其中的
+    // code/status_code 为准（不回退到外层列）；缺失或损坏时回退到外层列。
+    fn effective_code_sql(self) -> &'static str {
+        match self {
+            Self::Sqlite => {
+                "CASE WHEN f.failure_json IS NOT NULL AND json_valid(f.failure_json) THEN \
+                 CASE WHEN json_type(f.failure_json,'$.code')='text' \
+                 THEN CAST(json_extract(f.failure_json,'$.code') AS TEXT) ELSE NULL END \
+                 ELSE f.code END"
+            }
+            Self::Postgres => {
+                "CASE WHEN f.failure_json IS NOT NULL AND pg_input_is_valid(f.failure_json,'jsonb') THEN \
+                 CASE WHEN jsonb_typeof((f.failure_json::jsonb)->'code')='string' \
+                 THEN (f.failure_json::jsonb)->>'code' ELSE NULL END \
+                 ELSE f.code END"
+            }
+        }
+    }
+
+    fn effective_status_code_sql(self) -> &'static str {
+        match self {
+            Self::Sqlite => {
+                "CASE WHEN f.failure_json IS NOT NULL AND json_valid(f.failure_json) THEN \
+                 CASE WHEN json_type(f.failure_json,'$.status_code')='integer' \
+                 AND CAST(json_extract(f.failure_json,'$.status_code') AS BIGINT) BETWEEN 0 AND 65535 \
+                 THEN CAST(json_extract(f.failure_json,'$.status_code') AS BIGINT) ELSE NULL END \
+                 ELSE CASE WHEN f.status_code BETWEEN 0 AND 65535 THEN f.status_code ELSE NULL END END"
+            }
+            Self::Postgres => {
+                "CASE WHEN f.failure_json IS NOT NULL AND pg_input_is_valid(f.failure_json,'jsonb') THEN \
+                 CASE WHEN jsonb_typeof((f.failure_json::jsonb)->'status_code')='number' \
+                 AND ((f.failure_json::jsonb)->>'status_code') ~ '^[0-9]{1,5}$' \
+                 THEN CASE WHEN CAST((f.failure_json::jsonb)->>'status_code' AS BIGINT)<=65535 \
+                 THEN CAST((f.failure_json::jsonb)->>'status_code' AS BIGINT) ELSE NULL END \
+                 ELSE NULL END \
+                 ELSE CASE WHEN f.status_code BETWEEN 0 AND 65535 THEN f.status_code ELSE NULL END END"
+            }
+        }
+    }
+
+    // PostgreSQL 在非 C locale 下字符串排序会与 SQLite BINARY 字节序分叉，显式指定 C 排序以保证双后端一致。
+    fn text_collation(self) -> &'static str {
+        match self {
+            Self::Sqlite => "",
+            Self::Postgres => " COLLATE \"C\"",
+        }
+    }
+}
+
+fn build_client_error_groups_query<'a, DB>(
+    select: &str,
+    filters: &ClientErrorFilters<'a>,
+    window: &QueryWindow,
+    limit: i64,
+    dialect: GroupSqlDialect,
+) -> QueryBuilder<DB>
+where
+    DB: sqlx::Database,
+    i64: sqlx::Encode<'a, DB> + sqlx::Type<DB>,
+    &'a str: sqlx::Encode<'a, DB> + sqlx::Type<DB>,
+{
+    let collation = dialect.text_collation();
+    let mut sql = QueryBuilder::<DB>::new(
+        "WITH filtered AS (SELECT f.route_id,f.model,f.model_display_name,f.error_type,",
+    );
+    sql.push(dialect.effective_code_sql())
+        .push(" AS code,")
+        .push(dialect.effective_status_code_sql())
+        .push(" AS status_code,f.started_at,f.kind,f.id FROM (")
+        .push(select)
+        .push(") f WHERE 1=1");
+    push_client_error_filters(&mut sql, filters, window, None);
+    sql.push(
+        "),ranked AS (SELECT route_id,model,model_display_name,error_type,code,status_code,started_at,\
+         ROW_NUMBER() OVER (PARTITION BY route_id,model,error_type,code,status_code \
+         ORDER BY CASE WHEN model_display_name IS NOT NULL THEN 0 ELSE 1 END,started_at DESC,kind",
+    )
+    .push(collation)
+    .push(" ASC,id")
+    .push(collation)
+    .push(
+        " ASC) AS name_rank FROM filtered),\
+         grouped AS (SELECT route_id,model,\
+         MAX(CASE WHEN name_rank=1 THEN model_display_name END) AS model_display_name,\
+         error_type,code,status_code,CAST(COUNT(*) AS BIGINT) AS count,MAX(started_at) AS started_at \
+         FROM ranked GROUP BY route_id,model,error_type,code,status_code) \
+         SELECT route_id,model,model_display_name,error_type,code,status_code,count,started_at,\
+         CAST(SUM(count) OVER () AS BIGINT) AS total FROM grouped \
+         ORDER BY started_at DESC,count DESC,error_type",
+    )
+    .push(collation)
+    .push(" ASC,CASE WHEN route_id IS NULL THEN 1 ELSE 0 END ASC,route_id")
+    .push(collation)
+    .push(" ASC,CASE WHEN model IS NULL THEN 1 ELSE 0 END ASC,model")
+    .push(collation)
+    .push(" ASC,CASE WHEN code IS NULL THEN 1 ELSE 0 END ASC,code")
+    .push(collation)
+    .push(" ASC,CASE WHEN status_code IS NULL THEN 1 ELSE 0 END ASC,status_code ASC LIMIT ")
+    .push_bind(limit);
+    sql
+}
 
 // 两个后端使用同一查询形状，仅绑定参数的编码由 SQLx 后端决定。
 macro_rules! client_error_rows {
     ($pool:expr, $db:ty, $query:expr, $cursor:expr, $window:expr, $limit:expr, $identity:expr) => {{
-        let q: &ClientErrorQuery = $query;
+        let filters = ClientErrorFilters::from($query);
         let window: &QueryWindow = $window;
         let identity: Option<(&str, &str)> = $identity;
         let select = client_error_select();
         let filtered = |columns: &str| {
             let mut sql = QueryBuilder::<$db>::new("SELECT ");
-            sql.push(columns).push(" FROM (").push(&select).push(") f WHERE 1=1");
-            if let Some(project_id) = &q.project_id {
-                    sql.push(" AND f.project_id=").push_bind(project_id);
-                }
-            if let Some((kind, id)) = identity {
-                sql.push(" AND f.kind=").push_bind(kind).push(" AND f.id=").push_bind(id);
-            } else {
-                sql.push(" AND f.started_at>=").push_bind(window.start);
-                if window.bounded_end {
-                    sql.push(" AND f.started_at<").push_bind(window.end);
-                }
-                if let Some(model) = &q.model {
-                    sql.push(" AND f.route_id=").push_bind(model);
-                }
-                if let Some(key) = &q.api_key {
-                    sql.push(" AND (f.api_key_id=").push_bind(key)
-                        .push(" OR f.api_key_name=").push_bind(key).push(")");
-                }
-
-                if let Some(provider) = &q.provider {
-                    sql.push(" AND EXISTS(SELECT 1 FROM target_attempt_observations a WHERE a.run_id=f.run_id AND a.provider_id=")
-                        .push_bind(provider).push(")");
-                }
-                if let Some(worker) = &q.worker {
-                    sql.push(" AND EXISTS(SELECT 1 FROM target_attempt_observations a WHERE a.run_id=f.run_id AND a.backend_kind='worker' AND a.worker_id=")
-                        .push_bind(worker).push(")");
-                }
-                if let Some(request_type) = &q.request_type {
-                    sql.push(" AND f.error_type=").push_bind(request_type);
-                }
-            }
+            sql.push(columns)
+                .push(" FROM (")
+                .push(&select)
+                .push(") f WHERE 1=1");
+            push_client_error_filters(&mut sql, &filters, window, identity);
             sql
         };
         let total = if identity.is_none() {
@@ -153,20 +332,41 @@ macro_rules! client_error_rows {
         };
         let mut sql = filtered("f.*");
         if let Some((started_at, kind, id)) = $cursor {
-            sql.push(" AND (f.started_at<").push_bind(*started_at)
-                .push(" OR (f.started_at=").push_bind(*started_at)
-                .push(" AND (f.kind>").push_bind(kind)
-                .push(" OR (f.kind=").push_bind(kind)
-                .push(" AND f.id>").push_bind(id).push("))))");
+            sql.push(" AND (f.started_at<")
+                .push_bind(*started_at)
+                .push(" OR (f.started_at=")
+                .push_bind(*started_at)
+                .push(" AND (f.kind>")
+                .push_bind(kind)
+                .push(" OR (f.kind=")
+                .push_bind(kind)
+                .push(" AND f.id>")
+                .push_bind(id)
+                .push("))))");
         }
-        sql.push(" ORDER BY f.started_at DESC,f.kind,f.id LIMIT ").push_bind($limit);
-        (total, sql.build_query_as::<ClientErrorRow>().fetch_all($pool).await?)
+        sql.push(" ORDER BY f.started_at DESC,f.kind,f.id LIMIT ")
+            .push_bind($limit);
+        (
+            total,
+            sql.build_query_as::<ClientErrorRow>()
+                .fetch_all($pool)
+                .await?,
+        )
     }};
 }
 
 impl super::super::InteractionObservation {
     pub async fn client_errors(&self, q: ClientErrorQuery) -> anyhow::Result<ClientErrorPage> {
         self.inner.store.client_errors(q).await
+    }
+
+    /// 按项目与窗口聚合客户端异常分组；必须提供非空 `project_id`，否则返回
+    /// [`ObservationQueryError::InvalidFilter`]。
+    pub async fn client_error_groups(
+        &self,
+        q: ClientErrorGroupQuery,
+    ) -> anyhow::Result<ClientErrorGroupPage> {
+        self.inner.store.client_error_groups(q).await
     }
 
     pub async fn client_error_detail(
@@ -184,12 +384,7 @@ impl super::super::InteractionObservation {
 
 impl ObservationStore {
     pub async fn client_errors(&self, q: ClientErrorQuery) -> anyhow::Result<ClientErrorPage> {
-        if let Some(request_type) = &q.request_type {
-            anyhow::ensure!(
-                matches!(request_type.as_str(), "failed" | "rejected"),
-                ObservationQueryError::InvalidFilter
-            );
-        }
+        validate_request_type(q.request_type.as_deref())?;
         let mut window = query_window(q.start_at, q.end_at, q.anchor_at, q.window_index)?;
         if q.live_window {
             window.bounded_end = false;
@@ -251,6 +446,75 @@ impl ObservationStore {
             next_cursor,
             snapshot_sequence: self.max_sequence().await?,
         })
+    }
+
+    /// 按项目与窗口直接由 SQL 聚合客户端异常分组，避免拉取明细与调试轨迹。
+    ///
+    /// - 必须提供非空 `project_id`，否则返回 [`ObservationQueryError::InvalidFilter`]。
+    /// - 过滤条件、时间窗口与分类语义与 [`Self::client_errors`] 保持一致。
+    /// - 返回按最新请求时间倒序（同时间按请求数倒序与稳定键顺序）截断的分组列表，
+    ///   `total` 反映整个窗口内所有匹配异常请求总数。
+    pub async fn client_error_groups(
+        &self,
+        q: ClientErrorGroupQuery,
+    ) -> anyhow::Result<ClientErrorGroupPage> {
+        let project_id = q
+            .project_id
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .ok_or(ObservationQueryError::InvalidFilter)?;
+        validate_request_type(q.request_type.as_deref())?;
+        let mut window = query_window(q.start_at, q.end_at, q.anchor_at, q.window_index)?;
+        if q.live_window {
+            window.bounded_end = false;
+        }
+        let limit = i64::from(q.limit.unwrap_or(DEFAULT_GROUP_LIMIT).clamp(1, MAX_LIMIT));
+        let filters = ClientErrorFilters {
+            project_id: Some(project_id),
+            model: q.model.as_deref(),
+            api_key: q.api_key.as_deref(),
+            provider: q.provider.as_deref(),
+            worker: q.worker.as_deref(),
+            request_type: q.request_type.as_deref(),
+        };
+        let select = client_error_select();
+        let rows: Vec<ClientErrorGroupRow> = match self {
+            Self::Sqlite(pool, _) => {
+                let mut sql = build_client_error_groups_query::<sqlx::Sqlite>(
+                    &select,
+                    &filters,
+                    &window,
+                    limit,
+                    GroupSqlDialect::Sqlite,
+                );
+                sql.build_query_as().fetch_all(pool).await?
+            }
+            Self::Postgres(pool, _) => {
+                let mut sql = build_client_error_groups_query::<sqlx::Postgres>(
+                    &select,
+                    &filters,
+                    &window,
+                    limit,
+                    GroupSqlDialect::Postgres,
+                );
+                sql.build_query_as().fetch_all(pool).await?
+            }
+        };
+        let total = rows.first().map_or(0, |row| row.total);
+        let items = rows
+            .into_iter()
+            .map(|row| ClientErrorGroupSummary {
+                route_id: row.route_id,
+                model: row.model,
+                model_display_name: row.model_display_name,
+                request_type: row.error_type,
+                code: row.code,
+                status_code: row.status_code.and_then(|code| u16::try_from(code).ok()),
+                count: row.count,
+                started_at: row.started_at,
+            })
+            .collect();
+        Ok(ClientErrorGroupPage { items, total })
     }
 
     async fn client_error_services(&self, items: &mut [ClientErrorSummary]) -> anyhow::Result<()> {

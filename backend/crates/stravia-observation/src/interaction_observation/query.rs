@@ -5283,4 +5283,966 @@ mod tests {
         assert!(detail.root.interactions.iter().all(|item| !item.matched));
         Ok(())
     }
+
+    async fn insert_test_model(
+        store: &ObservationStore,
+        route_id: &str,
+        model_id: &str,
+        display_name: &str,
+    ) -> anyhow::Result<()> {
+        match store {
+            ObservationStore::Sqlite(pool, _) => {
+                sqlx::query("INSERT INTO models (id,model_id,display_name) VALUES (?,?,?)")
+                    .bind(route_id)
+                    .bind(model_id)
+                    .bind(display_name)
+                    .execute(pool)
+                    .await?;
+            }
+            ObservationStore::Postgres(pool, _) => {
+                sqlx::query("INSERT INTO models (id,model_id,display_name) VALUES ($1,$2,$3)")
+                    .bind(route_id)
+                    .bind(model_id)
+                    .bind(display_name)
+                    .execute(pool)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn set_rejection_failure_json(
+        store: &ObservationStore,
+        id: &str,
+        failure_json: &str,
+    ) -> anyhow::Result<()> {
+        match store {
+            ObservationStore::Sqlite(pool, _) => {
+                sqlx::query("UPDATE rejected_request_observations SET failure_json=? WHERE id=?")
+                    .bind(failure_json)
+                    .bind(id)
+                    .execute(pool)
+                    .await?;
+            }
+            ObservationStore::Postgres(pool, _) => {
+                sqlx::query("UPDATE rejected_request_observations SET failure_json=$1 WHERE id=$2")
+                    .bind(failure_json)
+                    .bind(id)
+                    .execute(pool)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    struct SeedFailedRun<'a> {
+        id: &'a str,
+        project_id: Option<&'a str>,
+        api_key_id: Option<&'a str>,
+        api_key_name: Option<&'a str>,
+        route_id: &'a str,
+        request_model: Option<&'a str>,
+        model_display_name: Option<&'a str>,
+        started_at: i64,
+        terminal_reason: Option<&'a str>,
+        failure: Option<FailureDiagnostic>,
+        rejected_before_target: bool,
+        finished: bool,
+        provider_id: Option<&'a str>,
+        worker_id: Option<&'a str>,
+    }
+
+    async fn seed_failed_run(
+        store: &ObservationStore,
+        run: SeedFailedRun<'_>,
+    ) -> anyhow::Result<()> {
+        let start = RunStart {
+            id: run.id.into(),
+            principal: "owner".into(),
+            api_key_id: run.api_key_id.map(str::to_owned),
+            api_key_name: run.api_key_name.map(str::to_owned),
+            route_id: run.route_id.into(),
+            model_display_name: run.model_display_name.map(str::to_owned),
+            ingress_protocol: "openai".into(),
+        };
+        let metadata = crate::interaction_observation::RequestMetadata {
+            model: run.request_model.map(str::to_owned),
+            api_key_id: run.api_key_id.map(str::to_owned),
+            api_key_name: run.api_key_name.map(str::to_owned),
+            project_id: run.project_id.map(str::to_owned),
+            project_name: run.project_id.map(|p| format!("Name {p}")),
+        };
+        store
+            .admit(Admission {
+                start: &start,
+                metadata: Some(&metadata),
+                interaction_id: run.id,
+                generation_root_id: None,
+                generation_parent_id: None,
+                has_new_user: true,
+                ingress_received_at: run.started_at,
+                parent_run_id: None,
+                parent_interaction_id: None,
+                debug_enabled: false,
+                inferred_retry: false,
+                grouping_reason: "new_root",
+                diagnostic_source_run_id: None,
+                interrupt_parent: false,
+                follow_ups: &[],
+                now: run.started_at,
+            })
+            .await?;
+        if run.provider_id.is_some() || run.worker_id.is_some() {
+            let turn_id = format!("{}-turn", run.id);
+            let attempt_id = format!("{}-attempt", run.id);
+            store
+                .persist_run_event(
+                    run.id,
+                    run.id,
+                    &RunEvent::ModelTurnStarted {
+                        retention_detached: false,
+                        model_turn_id: turn_id.clone(),
+                        route_id: run.route_id.into(),
+                        route_purpose: None,
+                        model_display_name: run.model_display_name.map(str::to_owned),
+                        estimated_input_tokens: None,
+                    },
+                    run.started_at + 1,
+                )
+                .await?;
+            store
+                .persist_run_event(
+                    run.id,
+                    run.id,
+                    &RunEvent::TargetAttemptStarted {
+                        model_turn_id: turn_id,
+                        attempt_id,
+                        target_id: "target-1".into(),
+                        backend_kind: if run.worker_id.is_some() {
+                            crate::types::BackendKind::Worker
+                        } else {
+                            crate::types::BackendKind::Provider
+                        },
+                        provider_id: run.provider_id.map(str::to_owned),
+                        provider_name: run.provider_id.map(|p| format!("Provider {p}")),
+                        worker_id: run.worker_id.map(str::to_owned),
+                        worker_name: run.worker_id.map(|w| format!("Worker {w}")),
+                        engine_id: run.worker_id.map(|_| "engine-1".into()),
+                        route_purpose: None,
+                        upstream_model: "upstream".into(),
+                        protocol: "responses".into(),
+                        upstream_url: "http://localhost".into(),
+                        cost_basis: None,
+                    },
+                    run.started_at + 2,
+                )
+                .await?;
+        }
+        if let Some(error) = run.failure {
+            store
+                .persist_run_event(
+                    run.id,
+                    run.id,
+                    &RunEvent::RequestFailed { error },
+                    run.started_at + 3,
+                )
+                .await?;
+        }
+        if run.finished {
+            store
+                .finish_run(
+                    run.id,
+                    run.id,
+                    &RunOutcome {
+                        status: "failed".into(),
+                        terminal_reason: run.terminal_reason.map(str::to_owned),
+                        delivery: None,
+                        client_output_committed: false,
+                        delivery_completed_at: None,
+                        generation_node_id: None,
+                        generation_root_id: None,
+                    },
+                    run.started_at + 5,
+                    run.rejected_before_target,
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn client_error_groups_scenario(store: &ObservationStore) -> anyhow::Result<()> {
+        use crate::interaction_observation::store::Rejection;
+
+        let base = 1_700_000_000_000i64;
+        let window_start = base;
+        let window_end = base + 60_000;
+
+        // 1. 参数校验：缺少/空白 project_id、非法 type、半边/非法窗口均须被拒绝。
+        for bad_project in [None, Some(String::new()), Some("   ".into())] {
+            let err = store
+                .client_error_groups(ClientErrorGroupQuery {
+                    project_id: bad_project,
+                    start_at: Some(window_start),
+                    end_at: Some(window_end),
+                    ..Default::default()
+                })
+                .await
+                .expect_err("missing/blank project_id must be rejected");
+            assert!(
+                matches!(
+                    err.downcast_ref::<ObservationQueryError>(),
+                    Some(ObservationQueryError::InvalidFilter)
+                ),
+                "unexpected error: {err:?}"
+            );
+        }
+        let bad_type = store
+            .client_error_groups(ClientErrorGroupQuery {
+                project_id: Some("proj-a".into()),
+                start_at: Some(window_start),
+                end_at: Some(window_end),
+                request_type: Some("bogus".into()),
+                ..Default::default()
+            })
+            .await
+            .expect_err("invalid type must be rejected");
+        assert!(matches!(
+            bad_type.downcast_ref::<ObservationQueryError>(),
+            Some(ObservationQueryError::InvalidFilter)
+        ));
+        let incomplete = store
+            .client_error_groups(ClientErrorGroupQuery {
+                project_id: Some("proj-a".into()),
+                start_at: Some(window_start),
+                ..Default::default()
+            })
+            .await
+            .expect_err("incomplete window must be rejected");
+        assert!(matches!(
+            incomplete.downcast_ref::<ObservationQueryError>(),
+            Some(ObservationQueryError::IncompleteWindow)
+        ));
+        let invalid_window = store
+            .client_error_groups(ClientErrorGroupQuery {
+                project_id: Some("proj-a".into()),
+                start_at: Some(window_end),
+                end_at: Some(window_start),
+                ..Default::default()
+            })
+            .await
+            .expect_err("reversed window must be rejected");
+        assert!(matches!(
+            invalid_window.downcast_ref::<ObservationQueryError>(),
+            Some(ObservationQueryError::InvalidWindow)
+        ));
+
+        // 2. 空项目返回 total=0, items=[]。
+        let empty = store
+            .client_error_groups(ClientErrorGroupQuery {
+                project_id: Some("proj-empty".into()),
+                start_at: Some(window_start),
+                end_at: Some(window_end),
+                ..Default::default()
+            })
+            .await?;
+        assert_eq!(
+            empty,
+            ClientErrorGroupPage {
+                items: Vec::new(),
+                total: 0
+            }
+        );
+
+        insert_test_model(store, "route-a", "gpt-5", "GPT-5").await?;
+        insert_test_model(store, "route-b", "claude-4", "Claude 4").await?;
+
+        // Group 1 (count=2, started_at=base+5000): 同一 (route-a, gpt-5, rejected, forbidden, 403)
+        // 由较早的 rejected_before_target run（带 display_name）与较晚的 rejection（无 display_name）合并。
+        seed_failed_run(
+            store,
+            SeedFailedRun {
+                id: "g1-run",
+                project_id: Some("proj-a"),
+                api_key_id: Some("key-1"),
+                api_key_name: Some("Alpha Key"),
+                route_id: "route-a",
+                request_model: Some("gpt-5"),
+                model_display_name: Some("GPT-5"),
+                started_at: base + 4_000,
+                terminal_reason: Some("forbidden"),
+                failure: Some(FailureDiagnostic::platform("forbidden", "denied", 403)),
+                rejected_before_target: true,
+                finished: true,
+                provider_id: None,
+                worker_id: None,
+            },
+        )
+        .await?;
+        store
+            .reject(Rejection {
+                ingress: &IngressStart {
+                    id: "g1-rej".into(),
+                    method: "POST".into(),
+                    path: "/v1/responses".into(),
+                    protocol: "openai".into(),
+                },
+                outcome: &RejectedOutcome {
+                    stage: "auth".into(),
+                    code: "forbidden".into(),
+                    status_code: 403,
+                    failure: None,
+                },
+                metadata: &crate::interaction_observation::RequestMetadata {
+                    model: Some("gpt-5".into()),
+                    api_key_id: Some("key-1".into()),
+                    api_key_name: Some("Alpha Key".into()),
+                    project_id: Some("proj-a".into()),
+                    project_name: Some("Name proj-a".into()),
+                },
+                debug_enabled: false,
+                occurred_at: base + 5_000,
+                started_at: base + 5_000,
+                duration_ms: 2,
+            })
+            .await?;
+
+        // Group 2 (count=3, started_at=base+4500): display_name 更新时取组内最新非空名称。
+        for (id, at, name, prov) in [
+            ("g2-1", base + 1_500, Some("GPT-5 Old"), Some("prov-1")),
+            ("g2-2", base + 3_500, Some("GPT-5 New"), Some("prov-1")),
+            ("g2-3", base + 4_500, None, Some("prov-2")),
+        ] {
+            seed_failed_run(
+                store,
+                SeedFailedRun {
+                    id,
+                    project_id: Some("proj-a"),
+                    api_key_id: Some("key-2"),
+                    api_key_name: Some("Beta Key"),
+                    route_id: "route-a",
+                    request_model: Some("gpt-5"),
+                    model_display_name: name,
+                    started_at: at,
+                    terminal_reason: Some("rate_limited"),
+                    failure: Some(FailureDiagnostic {
+                        source: Some("upstream".into()),
+                        code: Some("rate_limited".into()),
+                        message: Some("slow down".into()),
+                        status_code: Some(429),
+                        upstream_code: Some("rate_limit_exceeded".into()),
+                    }),
+                    rejected_before_target: false,
+                    finished: true,
+                    provider_id: prov,
+                    worker_id: None,
+                },
+            )
+            .await?;
+        }
+
+        // Group 3 (count=2, started_at=base+4000): 同 started_at=base+4000，比 Group 4 count 更大。
+        for (id, at) in [("g3-1", base + 3_900), ("g3-2", base + 4_000)] {
+            seed_failed_run(
+                store,
+                SeedFailedRun {
+                    id,
+                    project_id: Some("proj-a"),
+                    api_key_id: Some("key-2"),
+                    api_key_name: Some("Beta Key"),
+                    route_id: "route-b",
+                    request_model: Some("claude-4"),
+                    model_display_name: Some("Claude 4"),
+                    started_at: at,
+                    terminal_reason: Some("upstream_error"),
+                    failure: Some(FailureDiagnostic {
+                        source: Some("upstream".into()),
+                        code: Some("upstream_error".into()),
+                        message: Some("bad gateway".into()),
+                        status_code: Some(502),
+                        upstream_code: None,
+                    }),
+                    rejected_before_target: false,
+                    finished: true,
+                    provider_id: None,
+                    worker_id: Some("worker-1"),
+                },
+            )
+            .await?;
+        }
+
+        // Group 4 & Group 5 (均为 count=1, started_at=base+4000): 验证 NULL 稳定排序与 route_id/model 共分组。
+        // Group 4: route_id=Some("route-a"), model=None, type=failed, code=Some("no_json_reason"), status_code=None (failure_json IS NULL)
+        seed_failed_run(
+            store,
+            SeedFailedRun {
+                id: "g4-1",
+                project_id: Some("proj-a"),
+                api_key_id: None,
+                api_key_name: None,
+                route_id: "route-a",
+                request_model: None,
+                model_display_name: Some("GPT-5"),
+                started_at: base + 4_000,
+                terminal_reason: Some("no_json_reason"),
+                failure: None,
+                rejected_before_target: false,
+                finished: true,
+                provider_id: None,
+                worker_id: None,
+            },
+        )
+        .await?;
+        // Group 5: route_id=None (未知模型), model=Some("ghost-model"), type=rejected, code=Some("model_not_found"), status_code=Some(404)
+        store
+            .reject(Rejection {
+                ingress: &IngressStart {
+                    id: "g5-1".into(),
+                    method: "POST".into(),
+                    path: "/v1/responses".into(),
+                    protocol: "openai".into(),
+                },
+                outcome: &RejectedOutcome {
+                    stage: "route".into(),
+                    code: "model_not_found".into(),
+                    status_code: 404,
+                    failure: Some(FailureDiagnostic::platform(
+                        "model_not_found",
+                        "missing",
+                        404,
+                    )),
+                },
+                metadata: &crate::interaction_observation::RequestMetadata {
+                    model: Some("ghost-model".into()),
+                    api_key_id: Some("key-1".into()),
+                    api_key_name: Some("Alpha Key".into()),
+                    project_id: Some("proj-a".into()),
+                    project_name: Some("Name proj-a".into()),
+                },
+                debug_enabled: false,
+                occurred_at: base + 4_000,
+                started_at: base + 4_000,
+                duration_ms: 1,
+            })
+            .await?;
+
+        // Group 6 (count=1, started_at=base+2000): 损坏的 failure_json 应安全回退到外层列，不报错。
+        store
+            .reject(Rejection {
+                ingress: &IngressStart {
+                    id: "g6-corrupt".into(),
+                    method: "POST".into(),
+                    path: "/v1/responses".into(),
+                    protocol: "openai".into(),
+                },
+                outcome: &RejectedOutcome {
+                    stage: "decode".into(),
+                    code: "invalid_request".into(),
+                    status_code: 400,
+                    failure: None,
+                },
+                metadata: &crate::interaction_observation::RequestMetadata {
+                    model: Some("gpt-5".into()),
+                    api_key_id: None,
+                    api_key_name: None,
+                    project_id: Some("proj-a".into()),
+                    project_name: Some("Name proj-a".into()),
+                },
+                debug_enabled: false,
+                occurred_at: base + 2_000,
+                started_at: base + 2_000,
+                duration_ms: 1,
+            })
+            .await?;
+        set_rejection_failure_json(store, "g6-corrupt", "{not-valid-json").await?;
+
+        // Group 7 (count=1, started_at=base+1000): 落在 top 5 之外，但应计入 total。
+        seed_failed_run(
+            store,
+            SeedFailedRun {
+                id: "g7-old",
+                project_id: Some("proj-a"),
+                api_key_id: None,
+                api_key_name: None,
+                route_id: "route-b",
+                request_model: Some("claude-4"),
+                model_display_name: Some("Claude 4"),
+                started_at: base + 1_000,
+                terminal_reason: Some("timeout"),
+                failure: Some(FailureDiagnostic {
+                    source: Some("upstream".into()),
+                    code: Some("timeout".into()),
+                    message: Some("timed out".into()),
+                    status_code: None,
+                    upstream_code: None,
+                }),
+                rejected_before_target: false,
+                finished: true,
+                provider_id: None,
+                worker_id: None,
+            },
+        )
+        .await?;
+
+        // 应被排除的噪音：其他项目、无归属项目、取消类拒绝/运行、未结束运行、窗口外（>= window_end）。
+        seed_failed_run(
+            store,
+            SeedFailedRun {
+                id: "noise-other-project",
+                project_id: Some("proj-b"),
+                api_key_id: None,
+                api_key_name: None,
+                route_id: "route-a",
+                request_model: Some("gpt-5"),
+                model_display_name: Some("GPT-5"),
+                started_at: base + 5_500,
+                terminal_reason: Some("upstream_error"),
+                failure: Some(FailureDiagnostic::platform("upstream_error", "other", 500)),
+                rejected_before_target: false,
+                finished: true,
+                provider_id: None,
+                worker_id: None,
+            },
+        )
+        .await?;
+        seed_failed_run(
+            store,
+            SeedFailedRun {
+                id: "noise-unattributed",
+                project_id: None,
+                api_key_id: None,
+                api_key_name: None,
+                route_id: "route-a",
+                request_model: Some("gpt-5"),
+                model_display_name: Some("GPT-5"),
+                started_at: base + 5_600,
+                terminal_reason: Some("upstream_error"),
+                failure: Some(FailureDiagnostic::platform("upstream_error", "none", 500)),
+                rejected_before_target: false,
+                finished: true,
+                provider_id: None,
+                worker_id: None,
+            },
+        )
+        .await?;
+        seed_failed_run(
+            store,
+            SeedFailedRun {
+                id: "noise-cancelled-run",
+                project_id: Some("proj-a"),
+                api_key_id: None,
+                api_key_name: None,
+                route_id: "route-a",
+                request_model: Some("gpt-5"),
+                model_display_name: Some("GPT-5"),
+                started_at: base + 5_700,
+                terminal_reason: Some("client_disconnected"),
+                failure: None,
+                rejected_before_target: false,
+                finished: true,
+                provider_id: None,
+                worker_id: None,
+            },
+        )
+        .await?;
+        seed_failed_run(
+            store,
+            SeedFailedRun {
+                id: "noise-unfinished",
+                project_id: Some("proj-a"),
+                api_key_id: None,
+                api_key_name: None,
+                route_id: "route-a",
+                request_model: Some("gpt-5"),
+                model_display_name: Some("GPT-5"),
+                started_at: base + 5_800,
+                terminal_reason: Some("upstream_error"),
+                failure: Some(FailureDiagnostic::platform(
+                    "upstream_error",
+                    "running",
+                    500,
+                )),
+                rejected_before_target: false,
+                finished: false,
+                provider_id: None,
+                worker_id: None,
+            },
+        )
+        .await?;
+        store
+            .reject(Rejection {
+                ingress: &IngressStart {
+                    id: "noise-499".into(),
+                    method: "POST".into(),
+                    path: "/v1/responses".into(),
+                    protocol: "openai".into(),
+                },
+                outcome: &RejectedOutcome {
+                    stage: "ingress".into(),
+                    code: "client_disconnected".into(),
+                    status_code: 499,
+                    failure: None,
+                },
+                metadata: &crate::interaction_observation::RequestMetadata {
+                    model: Some("gpt-5".into()),
+                    api_key_id: None,
+                    api_key_name: None,
+                    project_id: Some("proj-a".into()),
+                    project_name: Some("Name proj-a".into()),
+                },
+                debug_enabled: false,
+                occurred_at: base + 5_900,
+                started_at: base + 5_900,
+                duration_ms: 0,
+            })
+            .await?;
+        store
+            .reject(Rejection {
+                ingress: &IngressStart {
+                    id: "skewed-after-end".into(),
+                    method: "POST".into(),
+                    path: "/v1/responses".into(),
+                    protocol: "openai".into(),
+                },
+                outcome: &RejectedOutcome {
+                    stage: "decode".into(),
+                    code: "after_end".into(),
+                    status_code: 400,
+                    failure: None,
+                },
+                metadata: &crate::interaction_observation::RequestMetadata {
+                    model: Some("gpt-5".into()),
+                    api_key_id: None,
+                    api_key_name: None,
+                    project_id: Some("proj-a".into()),
+                    project_name: Some("Name proj-a".into()),
+                },
+                debug_enabled: false,
+                occurred_at: window_end,
+                started_at: window_end,
+                duration_ms: 0,
+            })
+            .await?;
+
+        // 3. 默认最多返回 5 组，但 total 覆盖整个窗口内的全部 7 组（2+3+2+1+1+1+1 = 11）。
+        let page = store
+            .client_error_groups(ClientErrorGroupQuery {
+                project_id: Some("proj-a".into()),
+                start_at: Some(window_start),
+                end_at: Some(window_end),
+                ..Default::default()
+            })
+            .await?;
+        assert_eq!(page.total, 11);
+        assert_eq!(
+            page.items,
+            vec![
+                ClientErrorGroupSummary {
+                    route_id: Some("route-a".into()),
+                    model: Some("gpt-5".into()),
+                    model_display_name: Some("GPT-5".into()),
+                    request_type: "rejected".into(),
+                    code: Some("forbidden".into()),
+                    status_code: Some(403),
+                    count: 2,
+                    started_at: base + 5_000,
+                },
+                ClientErrorGroupSummary {
+                    route_id: Some("route-a".into()),
+                    model: Some("gpt-5".into()),
+                    model_display_name: Some("GPT-5 New".into()),
+                    request_type: "failed".into(),
+                    code: Some("rate_limited".into()),
+                    status_code: Some(429),
+                    count: 3,
+                    started_at: base + 4_500,
+                },
+                ClientErrorGroupSummary {
+                    route_id: Some("route-b".into()),
+                    model: Some("claude-4".into()),
+                    model_display_name: Some("Claude 4".into()),
+                    request_type: "failed".into(),
+                    code: Some("upstream_error".into()),
+                    status_code: Some(502),
+                    count: 2,
+                    started_at: base + 4_000,
+                },
+                ClientErrorGroupSummary {
+                    route_id: Some("route-a".into()),
+                    model: None,
+                    model_display_name: Some("GPT-5".into()),
+                    request_type: "failed".into(),
+                    code: Some("no_json_reason".into()),
+                    status_code: None,
+                    count: 1,
+                    started_at: base + 4_000,
+                },
+                ClientErrorGroupSummary {
+                    route_id: None,
+                    model: Some("ghost-model".into()),
+                    model_display_name: None,
+                    request_type: "rejected".into(),
+                    code: Some("model_not_found".into()),
+                    status_code: Some(404),
+                    count: 1,
+                    started_at: base + 4_000,
+                },
+            ]
+        );
+
+        // 4. 放开 limit=10 可见损坏 JSON 回退组（g6）与旧组（g7），total 不变。
+        let all_groups = store
+            .client_error_groups(ClientErrorGroupQuery {
+                project_id: Some("proj-a".into()),
+                start_at: Some(window_start),
+                end_at: Some(window_end),
+                limit: Some(10),
+                ..Default::default()
+            })
+            .await?;
+        assert_eq!(all_groups.total, 11);
+        assert_eq!(all_groups.items.len(), 7);
+        assert_eq!(all_groups.items[5].code.as_deref(), Some("invalid_request"));
+        assert_eq!(all_groups.items[5].status_code, Some(400));
+        assert_eq!(all_groups.items[6].code.as_deref(), Some("timeout"));
+        assert_eq!(all_groups.items[6].status_code, None);
+
+        // 5. 过滤器与 client-errors 口径一致：type / model(route_id) / api_key / provider / worker / live_window。
+        let rejected_only = store
+            .client_error_groups(ClientErrorGroupQuery {
+                project_id: Some("proj-a".into()),
+                start_at: Some(window_start),
+                end_at: Some(window_end),
+                request_type: Some("rejected".into()),
+                ..Default::default()
+            })
+            .await?;
+        assert_eq!(rejected_only.total, 4);
+        assert!(
+            rejected_only
+                .items
+                .iter()
+                .all(|item| item.request_type == "rejected")
+        );
+
+        let by_route = store
+            .client_error_groups(ClientErrorGroupQuery {
+                project_id: Some("proj-a".into()),
+                start_at: Some(window_start),
+                end_at: Some(window_end),
+                model: Some("route-b".into()),
+                ..Default::default()
+            })
+            .await?;
+        assert_eq!(by_route.total, 3);
+        assert_eq!(by_route.items.len(), 2);
+        assert!(
+            by_route
+                .items
+                .iter()
+                .all(|item| item.route_id.as_deref() == Some("route-b"))
+        );
+
+        let by_api_key_name = store
+            .client_error_groups(ClientErrorGroupQuery {
+                project_id: Some("proj-a".into()),
+                start_at: Some(window_start),
+                end_at: Some(window_end),
+                api_key: Some("Alpha Key".into()),
+                ..Default::default()
+            })
+            .await?;
+        assert_eq!(by_api_key_name.total, 3);
+        assert_eq!(by_api_key_name.items.len(), 2);
+
+        let by_provider = store
+            .client_error_groups(ClientErrorGroupQuery {
+                project_id: Some("proj-a".into()),
+                start_at: Some(window_start),
+                end_at: Some(window_end),
+                provider: Some("prov-1".into()),
+                ..Default::default()
+            })
+            .await?;
+        assert_eq!(by_provider.total, 2);
+        assert_eq!(by_provider.items.len(), 1);
+        assert_eq!(by_provider.items[0].count, 2);
+        assert_eq!(by_provider.items[0].started_at, base + 3_500);
+
+        let by_worker = store
+            .client_error_groups(ClientErrorGroupQuery {
+                project_id: Some("proj-a".into()),
+                start_at: Some(window_start),
+                end_at: Some(window_end),
+                worker: Some("worker-1".into()),
+                ..Default::default()
+            })
+            .await?;
+        assert_eq!(by_worker.total, 2);
+        assert_eq!(by_worker.items.len(), 1);
+        assert_eq!(by_worker.items[0].route_id.as_deref(), Some("route-b"));
+
+        let live = store
+            .client_error_groups(ClientErrorGroupQuery {
+                project_id: Some("proj-a".into()),
+                start_at: Some(window_start),
+                end_at: Some(window_end),
+                live_window: true,
+                ..Default::default()
+            })
+            .await?;
+        assert_eq!(live.total, 12);
+        assert_eq!(live.items[0].code.as_deref(), Some("after_end"));
+        assert_eq!(live.items[0].started_at, window_end);
+
+        // 6. 同 started_at、同 count、同 type 时，非空键排在 NULL 前，且双后端字节序一致。
+        let tie_at = base + 9_000;
+        for (id, model, failure) in [
+            (
+                "tie-null-route-null-model",
+                None,
+                FailureDiagnostic {
+                    source: Some("platform".into()),
+                    code: Some("bad_request".into()),
+                    message: None,
+                    status_code: Some(400),
+                    upstream_code: None,
+                },
+            ),
+            (
+                "tie-null-route-has-model",
+                Some("unknown-z"),
+                FailureDiagnostic {
+                    source: Some("platform".into()),
+                    code: Some("bad_request".into()),
+                    message: None,
+                    status_code: Some(400),
+                    upstream_code: None,
+                },
+            ),
+            (
+                "tie-route-a-null-code",
+                Some("gpt-5"),
+                FailureDiagnostic {
+                    source: Some("platform".into()),
+                    code: None,
+                    message: None,
+                    status_code: Some(400),
+                    upstream_code: None,
+                },
+            ),
+            (
+                "tie-route-a-null-status",
+                Some("gpt-5"),
+                FailureDiagnostic {
+                    source: Some("platform".into()),
+                    code: Some("alpha".into()),
+                    message: None,
+                    status_code: None,
+                    upstream_code: None,
+                },
+            ),
+            (
+                "tie-route-a-status-400",
+                Some("gpt-5"),
+                FailureDiagnostic {
+                    source: Some("platform".into()),
+                    code: Some("alpha".into()),
+                    message: None,
+                    status_code: Some(400),
+                    upstream_code: None,
+                },
+            ),
+        ] {
+            store
+                .reject(Rejection {
+                    ingress: &IngressStart {
+                        id: id.into(),
+                        method: "POST".into(),
+                        path: "/v1/responses".into(),
+                        protocol: "openai".into(),
+                    },
+                    outcome: &RejectedOutcome {
+                        stage: "decode".into(),
+                        code: "fallback".into(),
+                        status_code: 400,
+                        failure: Some(failure),
+                    },
+                    metadata: &crate::interaction_observation::RequestMetadata {
+                        model: model.map(str::to_owned),
+                        api_key_id: None,
+                        api_key_name: None,
+                        project_id: Some("proj-ties".into()),
+                        project_name: Some("Name proj-ties".into()),
+                    },
+                    debug_enabled: false,
+                    occurred_at: tie_at,
+                    started_at: tie_at,
+                    duration_ms: 1,
+                })
+                .await?;
+        }
+        let ties = store
+            .client_error_groups(ClientErrorGroupQuery {
+                project_id: Some("proj-ties".into()),
+                start_at: Some(window_start),
+                end_at: Some(window_end),
+                ..Default::default()
+            })
+            .await?;
+        assert_eq!(ties.total, 5);
+        assert_eq!(
+            ties.items
+                .iter()
+                .map(|item| (
+                    item.route_id.as_deref(),
+                    item.model.as_deref(),
+                    item.code.as_deref(),
+                    item.status_code,
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                (Some("route-a"), Some("gpt-5"), Some("alpha"), Some(400)),
+                (Some("route-a"), Some("gpt-5"), Some("alpha"), None),
+                (Some("route-a"), Some("gpt-5"), None, Some(400)),
+                (None, Some("unknown-z"), Some("bad_request"), Some(400)),
+                (None, None, Some("bad_request"), Some(400)),
+            ]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn client_error_groups_sqlite_contract() -> anyhow::Result<()> {
+        let pool = crate::test_db::migrated_sqlite_pool_unleased().await?;
+        let store = ObservationStore::Sqlite(
+            pool,
+            crate::flight_recorder::FlightRecorderEngine::degraded(),
+        );
+        client_error_groups_scenario(&store).await
+    }
+
+    #[tokio::test]
+    async fn client_error_groups_postgres_when_configured() -> anyhow::Result<()> {
+        let Ok(url) =
+            std::env::var("STRAVIA_TEST_POSTGRES_URL").or_else(|_| std::env::var("DB_URL"))
+        else {
+            eprintln!("跳过 PostgreSQL 动态验证：未显式设置 STRAVIA_TEST_POSTGRES_URL 或 DB_URL");
+            return Ok(());
+        };
+        let isolated = crate::test_db::IsolatedPostgresSchema::connect_latest(
+            &url,
+            "stravia_obs_client_error_groups",
+            4,
+        )
+        .await?;
+        let store = ObservationStore::Postgres(
+            isolated.pool.clone(),
+            crate::flight_recorder::FlightRecorderEngine::degraded(),
+        );
+        let result = client_error_groups_scenario(&store).await;
+        let cleanup = isolated.close().await;
+        result?;
+        cleanup?;
+        Ok(())
+    }
 }

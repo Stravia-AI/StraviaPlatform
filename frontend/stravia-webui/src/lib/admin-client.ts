@@ -1,5 +1,6 @@
 import type { QueryClient } from '@tanstack/svelte-query'
 import type { StatsFilter, StatsWindow } from '#lib/types/stats.js'
+import type { ResourceRange, ResourceSnapshot } from '#lib/types/runtime-resources.js'
 import {
   apiBase,
   authenticatedFetch,
@@ -78,6 +79,7 @@ import type {
   RootChangesPage,
   ClientErrorQuery,
   ClientErrorPage,
+  ClientErrorGroup,
   ClientErrorDetail,
   ClientErrorSummary,
   UpstreamErrorQuery,
@@ -913,6 +915,11 @@ export const admin = {
       request<ApiKeySpend>('POST', apiKeyPath(projectId, id, '/spend/reset')),
   },
   observations: {
+    clientErrorGroups: (query: StatsWindow & { project_id: string }) =>
+      request<{ total: number; items: ClientErrorGroup[] }>(
+        'GET',
+        `/observations/client-error-groups${queryString(query)}`,
+      ),
     clientErrors: (query: ClientErrorQuery) =>
       request<ClientErrorPage>('GET', `/observations/client-errors${queryString(query)}`),
     clientError: (kind: ClientErrorSummary['kind'], id: string, project_id?: string) =>
@@ -1004,6 +1011,8 @@ export const admin = {
     },
   },
   stats: {
+    runtimeResources: (range: ResourceRange) =>
+      request<ResourceSnapshot | null>('GET', `/stats/runtime-resources${queryString({ range })}`),
     overview: (window?: StatsWindow, filter?: StatsFilter) =>
       request<StatsOverview>('GET', statsPath('/stats/overview', window, undefined, filter)),
     series: (window?: StatsWindow, bucket?: number, filter?: StatsFilter) =>

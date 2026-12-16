@@ -65,6 +65,64 @@ async fn send_json(
 }
 
 #[tokio::test]
+async fn runtime_resources_observe_the_running_instance_without_performance_recording()
+-> anyhow::Result<()> {
+    use stravia_core::runtime_resources::ResourceRange;
+
+    let (_dir, gateway, app, token) = sqlite_app_fixture().await?;
+    let uri = "/api/v1/stats/runtime-resources";
+    let denied = app
+        .clone()
+        .oneshot(Request::get(uri).body(Body::empty())?)
+        .await?;
+    assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+    let (status, _) = send_json(
+        &app,
+        &token,
+        Method::GET,
+        &format!("{uri}?range=week"),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // 初始化在阻塞线程上异步运行，首个样本就绪前管理接口允许返回 null。
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while gateway.runtime_resources(ResourceRange::Hour).is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    for (range, interval) in [("hour", 5_000), ("day", 60_000), ("month", 900_000)] {
+        let (status, body) = send_json(
+            &app,
+            &token,
+            Method::GET,
+            &format!("{uri}?range={range}"),
+            None,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        let data = &body["data"];
+        assert_eq!(data["interval_ms"], interval);
+        assert!(data["info"]["logical_cpus"].as_u64().is_some_and(|n| n > 0));
+        assert!(
+            data["current"]["service_memory_bytes"]
+                .as_f64()
+                .is_some_and(|n| n > 0.0)
+        );
+        let point = data["points"].as_array().unwrap().last().unwrap();
+        assert_eq!(point["peak"].is_null(), range == "hour");
+        if range == "hour" {
+            assert_eq!(point["avg"], data["current"]);
+            assert_eq!(point["at"], data["sampled_at"]);
+        }
+    }
+    gateway.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn project_observability_and_stats_preserve_historical_attribution_after_key_reassignment()
 -> anyhow::Result<()> {
     let (_dir, gw, app, token) = sqlite_app_fixture().await?;
@@ -624,6 +682,248 @@ async fn stage_a_upgraded_sqlite_database_boots_full_http_app_and_rejects_legacy
             "expected 4xx for legacy field payload, got {status}"
         );
     }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn client_error_groups_route_enforces_auth_project_scope_and_filters() -> anyhow::Result<()> {
+    let (_dir, gw, app, token) = sqlite_app_fixture().await?;
+    let pool = gw.sqlite_pool().expect("sqlite pool");
+
+    let (status, proj_a) = send_json(
+        &app,
+        &token,
+        Method::POST,
+        "/api/v1/projects",
+        Some(json!({ "name": "Errors Alpha" })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let proj_a_id = proj_a["data"]["id"].as_str().unwrap().to_string();
+
+    let (status, proj_b) = send_json(
+        &app,
+        &token,
+        Method::POST,
+        "/api/v1/projects",
+        Some(json!({ "name": "Errors Beta" })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let proj_b_id = proj_b["data"]["id"].as_str().unwrap().to_string();
+
+    let start_ms = 1_700_000_000_000_i64;
+    let end_ms = start_ms + 60_000;
+
+    // 1. Unauthenticated request is denied.
+    let unauth = app
+        .clone()
+        .oneshot(
+            Request::get(format!(
+                "/api/v1/observations/client-error-groups?project_id={proj_a_id}&start_at={start_ms}&end_at={end_ms}"
+            ))
+            .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Missing or blank project_id is rejected with 400 invalid_observation_filter.
+    for uri in [
+        format!("/api/v1/observations/client-error-groups?start_at={start_ms}&end_at={end_ms}"),
+        format!(
+            "/api/v1/observations/client-error-groups?project_id=&start_at={start_ms}&end_at={end_ms}"
+        ),
+        format!(
+            "/api/v1/observations/client-error-groups?project_id=%20%20&start_at={start_ms}&end_at={end_ms}"
+        ),
+        format!(
+            "/api/v1/observations/client-error-groups?project_id={proj_a_id}&type=unknown&start_at={start_ms}&end_at={end_ms}"
+        ),
+    ] {
+        let (status, body) = send_json(&app, &token, Method::GET, &uri, None).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "uri={uri}");
+        assert_eq!(body["code"], json!("invalid_observation_filter"));
+    }
+
+    let (status, body) = send_json(
+        &app,
+        &token,
+        Method::GET,
+        &format!(
+            "/api/v1/observations/client-error-groups?project_id={proj_a_id}&start_at={start_ms}"
+        ),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["code"], json!("invalid_observation_window"));
+
+    // Seed models + 6 distinct groups in proj_a, plus noise in proj_b and unattributed history.
+    {
+        let mut tx = pool.begin_write().await?;
+        sqlx::query(
+            "INSERT INTO models (id, model_id, display_name) VALUES
+                ('route-gpt5', 'gpt-5', 'GPT-5'),
+                ('route-claude4', 'claude-4', 'Claude 4')",
+        )
+        .execute(&mut *tx)
+        .await?;
+
+        // Two failed runs in proj_a sharing (route-gpt5, gpt-5, failed, rate_limited, 429).
+        for (id, at) in [("run-a1", start_ms + 2_000), ("run-a2", start_ms + 6_000)] {
+            sqlx::query(
+                "INSERT INTO interaction_observations
+                    (id, principal, project_id, project_name, root_id, root_run_id, first_route_id,
+                     first_model_display_name, status, started_at, last_active_at, last_event_sequence)
+                 VALUES (?, 'owner', ?, 'Errors Alpha', ?, ?, 'route-gpt5', 'GPT-5', 'failed', ?, ?, 1)",
+            )
+            .bind(id)
+            .bind(&proj_a_id)
+            .bind(id)
+            .bind(id)
+            .bind(at)
+            .bind(at + 10)
+            .execute(&mut *tx)
+            .await?;
+
+            sqlx::query(
+                "INSERT INTO inference_run_observations
+                    (id, interaction_id, ingress_protocol, route_id, model_display_name, request_model,
+                     status, terminal_reason, failure_json, rejected_before_target, debug_enabled,
+                     started_at, last_active_at, finished_at, last_event_sequence)
+                 VALUES (?, ?, 'openai', 'route-gpt5', 'GPT-5', 'gpt-5', 'failed', 'rate_limited',
+                     '{\"source\":\"upstream\",\"code\":\"rate_limited\",\"status_code\":429}', 0, 0, ?, ?, ?, 2)",
+            )
+            .bind(id)
+            .bind(id)
+            .bind(at)
+            .bind(at + 10)
+            .bind(at + 10)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        // Five distinct rejected groups in proj_a (oldest at +1000 falls out of top 5, still counted in total).
+        for (idx, (req_model, code, http_status, at)) in [
+            (Some("claude-4"), "forbidden", 403_i64, start_ms + 5_000),
+            (
+                Some("unknown-model"),
+                "model_not_found",
+                404,
+                start_ms + 4_000,
+            ),
+            (Some("gpt-5"), "invalid_request", 400, start_ms + 3_000),
+            (Some("claude-4"), "quota_exceeded", 429, start_ms + 2_500),
+            (Some("gpt-5"), "old_rejection", 400, start_ms + 1_000),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            sqlx::query(
+                "INSERT INTO rejected_request_observations
+                    (id, occurred_at, method, path, ingress_protocol, stage, code, status_code,
+                     debug_enabled, last_event_sequence, started_at, duration_ms, failure_json,
+                     request_model, project_id, project_name)
+                 VALUES (?, ?, 'POST', '/v1/responses', 'openai', 'decode', ?, ?, 0, ?, ?, 1, NULL, ?, ?, 'Errors Alpha')",
+            )
+            .bind(format!("rej-a-{idx}"))
+            .bind(at)
+            .bind(code)
+            .bind(http_status)
+            .bind((idx + 10) as i64)
+            .bind(at)
+            .bind(req_model)
+            .bind(&proj_a_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        // Noise in proj_b and unattributed (project_id IS NULL) must never leak into proj_a.
+        for (id, pid) in [("rej-b", Some(proj_b_id.as_str())), ("rej-null", None)] {
+            sqlx::query(
+                "INSERT INTO rejected_request_observations
+                    (id, occurred_at, method, path, ingress_protocol, stage, code, status_code,
+                     debug_enabled, last_event_sequence, started_at, duration_ms, failure_json,
+                     request_model, project_id)
+                 VALUES (?, ?, 'POST', '/v1/responses', 'openai', 'auth', 'forbidden', 403, 0, 99, ?, 1, NULL, 'gpt-5', ?)",
+            )
+            .bind(id)
+            .bind(start_ms + 9_000)
+            .bind(start_ms + 9_000)
+            .bind(pid)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+    }
+
+    // 3. Top-5 groups returned in order while total covers all 7 errors in proj_a.
+    let (status, body) = send_json(
+        &app,
+        &token,
+        Method::GET,
+        &format!(
+            "/api/v1/observations/client-error-groups?project_id={proj_a_id}&start_at={start_ms}&end_at={end_ms}"
+        ),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["data"]["total"], json!(7));
+    let items = body["data"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 5);
+    assert_eq!(
+        items[0],
+        json!({
+            "route_id": "route-gpt5",
+            "model": "gpt-5",
+            "model_display_name": "GPT-5",
+            "type": "failed",
+            "code": "rate_limited",
+            "status_code": 429,
+            "count": 2,
+            "started_at": start_ms + 6_000,
+        })
+    );
+    assert_eq!(items[1]["route_id"], json!("route-claude4"));
+    assert_eq!(items[1]["type"], json!("rejected"));
+    assert_eq!(items[1]["code"], json!("forbidden"));
+    assert_eq!(items[2]["route_id"], Value::Null);
+    assert_eq!(items[2]["model"], json!("unknown-model"));
+
+    // 4. Route-id filter (`model=`) + `type=` filter + `project=` alias work consistently.
+    let (status, filtered) = send_json(
+        &app,
+        &token,
+        Method::GET,
+        &format!(
+            "/api/v1/observations/client-error-groups?project={proj_a_id}&model=route-gpt5&type=rejected&start_at={start_ms}&end_at={end_ms}"
+        ),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(filtered["data"]["total"], json!(2));
+    let filtered_items = filtered["data"]["items"].as_array().unwrap();
+    assert_eq!(filtered_items.len(), 2);
+    assert_eq!(filtered_items[0]["code"], json!("invalid_request"));
+    assert_eq!(filtered_items[1]["code"], json!("old_rejection"));
+
+    // 5. proj_b only sees its own rejection.
+    let (status, beta) = send_json(
+        &app,
+        &token,
+        Method::GET,
+        &format!(
+            "/api/v1/observations/client-error-groups?project_id={proj_b_id}&start_at={start_ms}&end_at={end_ms}"
+        ),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(beta["data"]["total"], json!(1));
+    assert_eq!(beta["data"]["items"].as_array().unwrap().len(), 1);
 
     Ok(())
 }

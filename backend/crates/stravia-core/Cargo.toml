@@ -71,7 +71,7 @@ tracing-appender = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 metrics = { workspace = true }
 metrics-exporter-prometheus = { workspace = true }
-sysinfo = { workspace = true }
+sysinfo = { workspace = true, features = ["disk", "network"] }
 log = { workspace = true }
 uuid = { workspace = true }
 chrono = { workspace = true, features = ["clock", "serde", "std"] }
@@ -110,7 +110,7 @@ md-5 = { workspace = true }
 num-bigint = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { workspace = true, features = ["pipe", "process"] }
+rustix = { workspace = true, features = ["fs", "pipe", "process"] }
 toml_datetime = { workspace = true }
 toml_parser = { workspace = true }
 winnow = { workspace = true }

@@ -18,6 +18,7 @@ Server 的数据库连接只归应用可写的 `server.toml`；默认在所选�
 - `plugins/artifacts/`：已安装的外部 Wasm 字节；SQL 保存安装身份和私有状态，不保存组件字节。内嵌插件跟随程序。
 - `artifacts/`：实例本地 Artifact；用外部对象存储时亦须保全对应对象与 SQL 引用。
 - `diagnostics/observation-debug/`：常开飞行记录器目录，包含 `rolling/<bucket>/`（10 分钟分桶 1 小时滚动池，桶内 FastCDC + Zstd CAS）、`pinned/`（自动固化的失败/恢复/平台错误 Trace、manifest 与 CAS）及 `crashes/`（panic 脱敏遗言）；导出与访问边界见[交互观察](interaction-observation.md) 与 [ADR-0112](../adr/0112-always-on-flight-recorder-and-platform-diagnostics.md)。
+- `diagnostics/resources-*-v1.ring`：当前实例的运行资源历史，独立于性能录制和请求记录。每 5 秒采样一次，最近 1 小时的原始采样只在内存保留；最近 24 小时按分钟、最近 30 天按 15 分钟记录平均值与峰值。两份本地环形文件合计最多约 4.22 MiB，异常退出可能丢失最近一分钟。共享业务数据库的不同实例不会合并资源历史。
 - `cache/`：可重建的目录与编译产物，不是历史或安装事实源。
 
 备份或搬迁必须取得**一致的数据库、配置和本地数据根**，包含安装插件、Artifact、诊断文件及相关外部存储。

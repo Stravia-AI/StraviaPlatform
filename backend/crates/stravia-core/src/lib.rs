@@ -49,6 +49,7 @@ pub mod rpm;
 mod run_usage;
 pub mod runtime_cache;
 mod runtime_config;
+pub mod runtime_resources;
 pub use stravia_observation::spend_reset;
 pub use stravia_observation::startup_progress;
 pub mod storage;

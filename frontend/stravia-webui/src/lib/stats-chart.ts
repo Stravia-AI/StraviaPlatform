@@ -676,7 +676,7 @@ export type TokenTotals = Pick<
   'total_input_tokens' | 'total_output_tokens' | 'total_cache_read_tokens' | 'total_cache_write_tokens'
 >
 
-function tokenTotal(row: TokenStats): number | null {
+export function tokenTotal(row: TokenStats): number | null {
   // 管理输入已扣除缓存读取；缓存分项不再加回输入与输出的合计。
   if (row.total_input_tokens == null && row.total_output_tokens == null) return null
   return (row.total_input_tokens ?? 0) + (row.total_output_tokens ?? 0)

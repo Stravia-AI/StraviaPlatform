@@ -744,13 +744,28 @@ html[data-background]:not([data-background='none'])
   min-height: 1.25rem;
 }
 
+.overview-page {
+  padding: clamp(0rem, 1.5cqi - 0.5rem, 1.5rem);
+  gap: clamp(1.75rem, 3cqi, 3rem);
+}
+
+.overview-page .route-page-header h1 {
+  font-size: clamp(1.5rem, 2.5cqi, 2rem);
+  font-weight: 550;
+}
+
+.overview-page .route-section-title {
+  font-size: clamp(1.125rem, 1.45vw, 1.375rem);
+  font-weight: 550;
+  letter-spacing: -0.015em;
+}
+
 .overview-layout {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: 1.75rem;
 }
 
-.overview-traffic,
 .route-metric-strip {
   display: grid;
   min-width: 0;
@@ -758,31 +773,6 @@ html[data-background]:not([data-background='none'])
   background: color-mix(in oklch, var(--primary) 4%, var(--card));
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
-}
-
-.overview-traffic {
-  grid-template-columns: minmax(0, 1fr);
-  gap: 1rem;
-}
-
-.overview-activity {
-  min-width: 0;
-  border-block-start: 1px solid var(--border);
-  padding-block-start: 0.875rem;
-}
-
-@container route-page (width >= 64rem) {
-  .overview-traffic:has(.overview-activity) {
-    grid-template-columns: minmax(0, 1fr) min(38%, 41rem);
-    column-gap: 1.5rem;
-    align-items: center;
-  }
-
-  .overview-activity {
-    border-block-start: 0;
-    border-inline-start: 1px solid var(--border);
-    padding: 0 0 0 1.5rem;
-  }
 }
 
 .overview-link {
@@ -793,7 +783,7 @@ html[data-background]:not([data-background='none'])
 
 .overview-link::before {
   position: absolute;
-  inset: 2px -0.5rem;
+  inset: 2px -0.25rem;
   z-index: -1;
   border-radius: var(--radius-md);
   background: transparent;
@@ -823,15 +813,10 @@ html[data-background]:not([data-background='none'])
   gap: 1.75rem;
 }
 
-@container route-page (width >= 45rem) {
+@container route-page (width >= 56rem) {
   .overview-layout {
-    grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr);
-    gap: clamp(1.25rem, 2cqi, 2.25rem);
-  }
-
-  .overview-column + .overview-column {
-    border-inline-start: 1px solid var(--border);
-    padding-inline-start: clamp(1.25rem, 2cqi, 2.25rem);
+    grid-template-columns: minmax(0, 53fr) minmax(0, 47fr);
+    gap: clamp(1.5rem, 4.5cqi, 4rem);
   }
 }
 

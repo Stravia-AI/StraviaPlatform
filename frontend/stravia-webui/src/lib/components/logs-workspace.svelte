@@ -555,7 +555,7 @@ onMount(() => {
         customRange: true,
         windowStart: start,
         windowEnd: end,
-        ...(globalErrorWindow && initialUrlTab === 'client-errors'
+        ...(!snapshotRestored && initialUrlTab === 'client-errors'
           ? { clientErrorTypeFilter: parseEnumParam(params, 'type', CLIENT_ERROR_TYPE_FILTERS, 'all') }
           : {}),
       })

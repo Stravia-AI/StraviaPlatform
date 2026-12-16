@@ -109,27 +109,30 @@ test('overview separates billed usage from cost, keeps partial data and switches
         : [
             {
               bucket_start: Number(url.searchParams.get('start_at')),
-              bucket_ms: 3600000,
+              bucket_ms: 900000,
+              request_count: 6,
               total_input_tokens: 46,
               total_output_tokens: 1,
             },
           ]
     return route.fulfill({ json: { data } })
   })
-  await page.route('**/api/v1/observations/**', (route) => {
+  await page.route('**/api/v1/observations/client-error-groups?**', (route) => {
     const url = new URL(route.request().url())
     if (url.searchParams.get('project_id') !== 'team') return route.fallback()
-    const started_at = Date.now()
-    const data = url.pathname.endsWith('/interactions')
-      ? {
-          roots: [
-            {
-              id: 'r',
-              interactions: [{ id: 'i', started_at, status: 'failed', first_model_display_name: 'Team request' }],
-            },
-          ],
-        }
-      : { items: [{ id: 'f', kind: 'run', type: 'failed', started_at, interaction_id: 'i', model: 'Team failure' }] }
+    const data = {
+      total: 1,
+      items: [
+        {
+          route_id: 'private',
+          type: 'failed',
+          count: 1,
+          started_at: Date.now(),
+          model_display_name: 'Team failure',
+          status_code: 429,
+        },
+      ],
+    }
     return route.fulfill({ json: { data } })
   })
   await page.goto('/projects/team')
@@ -137,9 +140,9 @@ test('overview separates billed usage from cost, keeps partial data and switches
   for (const value of ['≥$7.00', '$30.00', '$13.00', '75%', 'Team model', 'Team failure'])
     await expect(main).toContainText(value)
   await expect(main).not.toContainText('$19.00')
-  await expect(main.getByRole('link', { name: /Team request/ })).toHaveAttribute(
+  await expect(main.getByRole('link', { name: /Team failure.*Rate limited/ })).toHaveAttribute(
     'href',
-    /\/projects\/team\/logs\?.*interaction=i/,
+    /\/projects\/team\/logs\?.*tab=client-errors&type=failed&model=private/,
   )
   const modelLink = main.getByRole('link', { name: /Team model/ })
   await expect(modelLink).toHaveAttribute('href', /\/projects\/team\/logs\?.*model=private/)
@@ -152,16 +155,54 @@ test('overview separates billed usage from cost, keeps partial data and switches
   expect(query.get('project_id')).toBe('team')
   expect(query.get('start_at')).toBe(new URL(page.url()).searchParams.get('start_at'))
   await page.goBack()
-  const retry = main.getByRole('region', { name: 'Token activity' }).getByRole('button', { name: 'Retry' })
+  const retry = main.getByRole('region', { name: 'Traffic trend' }).getByRole('button', { name: 'Retry' })
   await expect(retry).toBeVisible()
   fail = false
   await retry.click()
-  await expect(main.getByRole('button', { name: /47 tokens/ })).toBeVisible()
+  await main.getByRole('tab', { name: 'Tokens' }).click()
+  await expect(main.getByRole('slider', { name: 'Tokens' })).toHaveAttribute('aria-valuetext', /Tokens: 47$/)
   await page.getByRole('button', { name: 'Switch project: Team' }).click()
   await page.getByRole('searchbox', { name: 'Search projects' }).fill('beta')
   await page.getByRole('link', { name: 'Beta', exact: true }).click()
   await expect(main).toContainText('No usage recorded in this time range.')
   await expect(main).not.toContainText(/Team|75%|\$7.00/)
+})
+
+test('overview opens a repeated rejection in the same project, model and time window', async ({ page }) => {
+  let window: URLSearchParams
+  await page.route('**/api/v1/observations/client-error-groups?**', (route) => {
+    window = new URL(route.request().url()).searchParams
+    return route.fulfill({
+      json: {
+        data: {
+          total: 12,
+          items: [
+            {
+              type: 'rejected',
+              route_id: modelId,
+              model_display_name: 'Smol',
+              count: 12,
+              started_at: Number(window.get('start_at')) + 60_000,
+              code: 'invalid_request',
+              status_code: 400,
+            },
+          ],
+        },
+      },
+    })
+  })
+  await page.goto('/projects/team')
+  const issues = page.getByRole('region', { name: 'Recent request issues' })
+  const entry = issues.getByRole('link', { name: /Smol.*Invalid request.*12/ })
+  await expect(entry).toBeVisible()
+  const opened = page.waitForRequest('**/api/v1/observations/client-errors?**')
+  await entry.click()
+  const query = new URL((await opened).url()).searchParams
+  expect(query.get('type')).toBe('rejected')
+  expect(query.get('model')).toBe(modelId)
+  expect(query.get('project_id')).toBe('team')
+  expect(query.get('start_at')).toBe(window!.get('start_at'))
+  expect(query.get('end_at')).toBe(window!.get('end_at'))
 })
 
 test('overview ranks models against all requests and keeps hidden models reachable on mobile', async ({ page }) => {

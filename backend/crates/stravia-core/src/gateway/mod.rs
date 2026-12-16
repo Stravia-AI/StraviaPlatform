@@ -163,6 +163,7 @@ pub struct Gateway {
     pub _postgres_pool: Option<Pool<Postgres>>,
     pub(crate) history_marker_execution_gate: Arc<tokio::sync::RwLock<()>>,
     pub lifecycle: Arc<GatewayLifecycle>,
+    resources: Arc<crate::runtime_resources::RuntimeResources>,
     pub provider_model_sync: Arc<provider_model_sync::ProviderModelSyncRuntime>,
     pub project_lifecycle_hook:
         Arc<parking_lot::RwLock<Arc<dyn crate::project::ProjectLifecycleHook>>>,
@@ -250,6 +251,7 @@ impl Gateway {
             _postgres_pool: self._postgres_pool.clone(),
             history_marker_execution_gate: Arc::clone(&self.history_marker_execution_gate),
             lifecycle: Arc::clone(&self.lifecycle),
+            resources: Arc::clone(&self.resources),
             provider_model_sync: Arc::clone(&self.provider_model_sync),
             project_lifecycle_hook: Arc::clone(&self.project_lifecycle_hook),
             worker_delete_guard: Arc::clone(&self.worker_delete_guard),

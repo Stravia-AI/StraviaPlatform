@@ -65,18 +65,18 @@ pub use stravia_core::flight_recorder::{
 pub use stravia_core::interaction_observation::CredentialVisibility;
 pub use stravia_core::interaction_observation::{
     BundleRequest, BundleResourceKind, BundleStream, ClearHistoryResult, ClientErrorDetail,
-    ClientErrorPage, ClientErrorQuery, ClientErrorSummary, ConfirmedUsage,
-    CredentialDiscoveryError, CredentialDiscoveryField, CredentialDiscoveryHit,
-    CredentialDiscoveryHitDetail, CredentialDiscoveryItem, CredentialDiscoveryPage,
-    CredentialDiscoveryQuery, CredentialDiscoveryReuse, CredentialDiscoveryReuseQuery,
-    CredentialDiscoveryReuses, DebugState, DownloadTicket, ForestPage, ForestQuery, ForestRoot,
-    InteractionDetail, InteractionEventsPage, InteractionEventsQuery, InteractionSnapshot,
-    InteractionSummary, KnownInteraction, ObservationChange, ObservationContentBatch,
-    ObservationEvent, ObservationQueryError, ObservationStream, ObservationUpdate, RejectionDetail,
-    RejectionPage, RejectionQuery, RejectionSummary, RootChange, RootChangesBaseline,
-    RootChangesPage, RootChangesQuery, RunDetail, TraceManifest, UpstreamAttemptTiming,
-    UpstreamErrorDetail, UpstreamErrorPage, UpstreamErrorQuery, UpstreamErrorSummary,
-    UsageCoverage,
+    ClientErrorGroupPage, ClientErrorGroupQuery, ClientErrorGroupSummary, ClientErrorPage,
+    ClientErrorQuery, ClientErrorSummary, ConfirmedUsage, CredentialDiscoveryError,
+    CredentialDiscoveryField, CredentialDiscoveryHit, CredentialDiscoveryHitDetail,
+    CredentialDiscoveryItem, CredentialDiscoveryPage, CredentialDiscoveryQuery,
+    CredentialDiscoveryReuse, CredentialDiscoveryReuseQuery, CredentialDiscoveryReuses, DebugState,
+    DownloadTicket, ForestPage, ForestQuery, ForestRoot, InteractionDetail, InteractionEventsPage,
+    InteractionEventsQuery, InteractionSnapshot, InteractionSummary, KnownInteraction,
+    ObservationChange, ObservationContentBatch, ObservationEvent, ObservationQueryError,
+    ObservationStream, ObservationUpdate, RejectionDetail, RejectionPage, RejectionQuery,
+    RejectionSummary, RootChange, RootChangesBaseline, RootChangesPage, RootChangesQuery,
+    RunDetail, TraceManifest, UpstreamAttemptTiming, UpstreamErrorDetail, UpstreamErrorPage,
+    UpstreamErrorQuery, UpstreamErrorSummary, UsageCoverage,
 };
 pub use stravia_core::performance::PerformanceRecordingState;
 

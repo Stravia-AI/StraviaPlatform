@@ -14,8 +14,10 @@ import { STATS_TOP_N } from '#lib/stats-table.js'
 import { Button } from '#lib/components/ui/button/index.js'
 import PageHeader from '#lib/components/page-header.svelte'
 import ArrowUpRightIcon from '@lucide/svelte/icons/arrow-up-right'
+import ChevronRightIcon from '@lucide/svelte/icons/chevron-right'
 import OverviewList from '#lib/components/overview-list.svelte'
 import OverviewTraffic from '#lib/components/overview-traffic.svelte'
+import OverviewResources from '#lib/components/overview-resources.svelte'
 import OverviewRequestShare from '#lib/components/overview-request-share.svelte'
 import { experimentalFeatures } from '#lib/experimental-features.svelte.js'
 import { resolveWorkerStatus, workerDisplayName } from '#lib/workers.js'
@@ -101,16 +103,19 @@ function allowanceReading(target: ProviderAllowanceTarget) {
     priority: first?.risk ? 1 + first.risk : 0,
   }
 }
-const readings = $derived(
-  (allowances.data ?? [])
+// 连接暂停已在上方按原因汇总；只额外提示额度风险和无法取得的读数。
+const readings = $derived.by(() => {
+  const affected = new Set(connectionIssues.groups.flatMap((group) => group.items.map((item) => item.id)))
+  return (allowances.data ?? [])
+    .filter((target) => !affected.has(target.provider_id))
     .map((target) => ({ target, ...allowanceReading(target) }))
-    .sort((a, b) => b.priority - a.priority),
-)
+    .filter((reading) => reading.priority > 0 || reading.tone !== 'healthy')
+    .sort((a, b) => b.priority - a.priority)
+})
 const currentWindow = overviewWindow()
 const range = $derived(currentWindow())
 const windowQuery = $derived('?start_at=' + range.start_at + '&end_at=' + range.end_at)
 const logs = $derived(adminPath('logs') + windowQuery)
-const hourSeconds = 3600
 function usage<T>(name: string, load: (view: typeof range) => Promise<T>) {
   return createQuery(() => {
     const view = range
@@ -118,19 +123,19 @@ function usage<T>(name: string, load: (view: typeof range) => Promise<T>) {
   })
 }
 const overview = usage('overview', admin.stats.overview)
-const series = usage('series', (view) => admin.stats.series(view, hourSeconds))
+const series = usage('series', (view) => admin.stats.series(view, 900))
 const projects = usage('projects', admin.stats.projects)
 const totals = $derived(overview.data)
 const ranking = $derived(projects.data?.toSorted((a, b) => b.request_count - a.request_count) ?? [])
 </script>
 
-{#snippet errorLink(label: string, count: number, query: string)}
+{#snippet errorLink(label: string, count: number, reading: string, query: string)}
   <a
-    class="overview-link group flex min-w-0 items-center gap-2 py-2.5 text-sm hover:text-primary"
+    class="overview-link group flex min-w-0 items-center gap-2 py-1.5 text-sm hover:text-primary"
     href={resolve(logs + query)}>
     <span>{label}</span>
-    <span class="ms-auto font-technical text-base font-medium tabular-nums" class:text-destructive={count > 0}>
-      {formatNumber(count)}
+    <span class="font-medium tabular-nums" class:text-destructive={count > 0}>
+      {reading}
     </span>
     <ArrowUpRightIcon
       class="size-3.5 shrink-0 text-muted-foreground transition-colors duration-[140ms] group-hover:text-primary" />
@@ -155,21 +160,41 @@ const ranking = $derived(projects.data?.toSorted((a, b) => b.request_count - a.r
   </a>
 {/snippet}
 
-<RoutePage>
+<RoutePage class="overview-page">
   <PageHeader title={m.admin_overview_title()}>
     {#snippet actions()}
       <Button variant="ghost" size="sm" href={resolve(adminPath('projects'))}>{m.app_shell_nav_projects()}</Button>
       <Button variant="ghost" size="sm" href={resolve(adminPath('providers/allowances'))}>
         {m.allowances_title()}
       </Button>
-      <Button variant="outline" size="sm" href={resolve(adminPath('providers'))}>
+      <Button size="sm" href={resolve(adminPath('providers'))}>
         {m.allowances_manage_providers()}
       </Button>
     {/snippet}
   </PageHeader>
   {#if isTauri}<DesktopPortNotice />{/if}
-  <OverviewTraffic scope="global" {overview} {series} {range} href={adminPath('stats') + windowQuery} />
+  <OverviewTraffic scope="global" {overview} {series} {range} href={adminPath('stats') + windowQuery}>
+    <OverviewResources />
+  </OverviewTraffic>
   <div class="overview-layout">
+    <div class="overview-column">
+      <OverviewList
+        title={m.admin_overview_ranking()}
+        query={projects}
+        rows={ranking}
+        rowKey={(item: ProjectStats) => item.project_id}
+        limit={STATS_TOP_N}
+        empty={m.stats_no_project_traffic()}>
+        {#snippet children(project: ProjectStats)}
+          <OverviewRequestShare
+            name={(project.project_name || project.project_id) +
+              (project.deleted ? ' · ' + m.stats_deleted_resource() : '')}
+            href={project.deleted || !project.project_id ? undefined : projectPath(project.project_id)}
+            count={project.request_count}
+            total={overview.error ? undefined : totals?.total_requests} />
+        {/snippet}
+      </OverviewList>
+    </div>
     <div class="overview-column">
       <OverviewList
         title={m.admin_overview_connections()}
@@ -180,10 +205,16 @@ const ranking = $derived(projects.data?.toSorted((a, b) => b.request_count - a.r
         limit={connectionIssues.groups.length}
         empty={providers.data?.length ? m.admin_overview_no_issues() : m.providers_no_model_services_connected()}>
         {#snippet children(group: (typeof connectionIssues.groups)[number])}
-          <div
-            class="grid items-baseline gap-x-4 gap-y-1 py-3 @min-[28rem]/overview:grid-cols-[minmax(7rem,30%)_minmax(0,1fr)]">
-            <StatusIndicator tone="warning" label={group.label} class="whitespace-normal!" />
-            <div class="flex min-w-0 flex-wrap gap-x-5 gap-y-2">
+          <details class="group">
+            <summary class="overview-link flex cursor-pointer items-center gap-2 py-2">
+              <span class="flex min-w-0 items-center gap-2 wrap-anywhere">
+                <span class="size-1.5 shrink-0 rounded-full bg-warning" aria-hidden="true"></span>
+                {group.label}
+              </span>
+              <span class="ms-auto tabular-nums">{formatNumber(group.items.length)}</span>
+              <ChevronRightIcon class="size-3.5 text-muted-foreground group-open:rotate-90" />
+            </summary>
+            <div class="flex min-w-0 flex-wrap gap-x-5 gap-y-2 py-2 ps-3.5">
               {#each group.items as provider (provider.id)}
                 {@const name = provider.name || provider.id}
                 <a
@@ -195,25 +226,49 @@ const ranking = $derived(projects.data?.toSorted((a, b) => b.request_count - a.r
                 </a>
               {/each}
             </div>
+          </details>
+        {/snippet}
+      </OverviewList>
+      {#if !overview.error && totals}
+        <section aria-label={m.overview_request_errors()}>
+          <div class="mb-2 flex flex-wrap items-baseline justify-between gap-2">
+            <h2 class="route-section-title">{m.overview_request_errors()}</h2>
+            <span class="text-xs text-muted-foreground">{m.stats_last_24h()}</span>
           </div>
-        {/snippet}
-      </OverviewList>
-      <OverviewList
-        title={m.allowances_title()}
-        query={allowances}
-        rows={readings}
-        rowKey={(item: (typeof readings)[number]) => item.target.provider_id}
-        empty={m.allowances_empty_title()}>
-        {#snippet children(reading: (typeof readings)[number])}
-          {@const target = reading.target}
-          {@render resource(
-            adminPath('providers/allowances') + '?provider=' + encodeURIComponent(target.provider_id),
-            target.provider_name || target.provider_id,
-            reading.label,
-            reading.tone,
-          )}
-        {/snippet}
-      </OverviewList>
+          <div class="flex flex-wrap gap-x-8 gap-y-1">
+            {@render errorLink(
+              m.admin_overview_failed(),
+              totals.failed_request_count,
+              m.overview_failed_requests({ count: formatNumber(totals.failed_request_count) }),
+              '&tab=client-errors&type=failed',
+            )}
+            {@render errorLink(
+              m.stats_upstream_errors(),
+              totals.upstream_error_count,
+              m.overview_error_attempts({ count: formatNumber(totals.upstream_error_count) }),
+              '&tab=upstream-errors',
+            )}
+          </div>
+        </section>
+      {/if}
+      {#if allowances.isError || readings.length}
+        <OverviewList
+          title={m.allowances_title()}
+          query={allowances}
+          rows={readings}
+          rowKey={(item: (typeof readings)[number]) => item.target.provider_id}
+          empty={m.allowances_empty_title()}>
+          {#snippet children(reading: (typeof readings)[number])}
+            {@const target = reading.target}
+            {@render resource(
+              adminPath('providers/allowances') + '?provider=' + encodeURIComponent(target.provider_id),
+              target.provider_name || target.provider_id,
+              reading.label,
+              reading.tone,
+            )}
+          {/snippet}
+        </OverviewList>
+      {/if}
       {#if workersEnabled && (workers.isError || workers.data?.length)}
         <OverviewList
           title={m.app_shell_nav_workers()}
@@ -232,41 +287,6 @@ const ranking = $derived(projects.data?.toSorted((a, b) => b.request_count - a.r
           {/snippet}
         </OverviewList>
       {/if}
-    </div>
-    <div class="overview-column">
-      {#if !overview.error && totals}
-        <section aria-label={m.overview_request_errors()}>
-          <div class="mb-2 flex flex-wrap items-baseline justify-between gap-2">
-            <h2 class="route-section-title">{m.overview_request_errors()}</h2>
-            <span class="text-xs text-muted-foreground">{m.stats_last_24h()}</span>
-          </div>
-          <div class="divide-y border-t">
-            {@render errorLink(
-              m.admin_overview_failed(),
-              totals.failed_request_count,
-              '&tab=client-errors&type=failed',
-            )}
-            {@render errorLink(m.stats_upstream_errors(), totals.upstream_error_count, '&tab=upstream-errors')}
-          </div>
-        </section>
-      {/if}
-      <OverviewList
-        title={m.admin_overview_ranking()}
-        query={projects}
-        rows={ranking}
-        rowKey={(item: ProjectStats) => item.project_id}
-        limit={STATS_TOP_N}
-        empty={m.stats_no_project_traffic()}>
-        {#snippet children(project: ProjectStats, i: number)}
-          <OverviewRequestShare
-            name={(project.project_name || project.project_id) +
-              (project.deleted ? ' · ' + m.stats_deleted_resource() : '')}
-            href={project.deleted || !project.project_id ? undefined : projectPath(project.project_id)}
-            count={project.request_count}
-            total={overview.error ? undefined : totals?.total_requests}
-            rank={i + 1} />
-        {/snippet}
-      </OverviewList>
     </div>
   </div>
 </RoutePage>

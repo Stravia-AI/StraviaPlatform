@@ -1,5 +1,30 @@
 use super::*;
 use stravia_admin::GatewayAdminExt;
+use stravia_core::runtime_resources::{ResourceRange, ResourceSnapshot};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ResourceParams {
+    #[serde(default)]
+    range: ResourceRange,
+}
+
+#[derive(serde::Serialize)]
+struct ResourcesResponse {
+    data: Option<ResourceSnapshot>,
+}
+
+pub(super) async fn runtime_resources(
+    State(gw): State<Gateway>,
+    Query(params): Query<ResourceParams>,
+) -> impl IntoResponse {
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(ResourcesResponse {
+            data: gw.runtime_resources(params.range),
+        }),
+    )
+}
 
 fn resolve_project_filter_param<'a>(
     project_id: Option<&'a str>,

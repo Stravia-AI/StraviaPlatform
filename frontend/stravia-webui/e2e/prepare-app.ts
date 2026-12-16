@@ -513,6 +513,14 @@ export async function prepareApp(page: Page): Promise<void> {
       })
       return
     }
+    if (path === '/stats/runtime-resources') {
+      await route.fulfill({ json: { data: null } })
+      return
+    }
+    if (path === '/observations/client-error-groups') {
+      await route.fulfill({ json: { data: { items: [], total: 0 } } })
+      return
+    }
     if (path === '/observations/client-errors') {
       await route.fulfill({ json: { data: { items: [], total: 0, next_cursor: null, snapshot_sequence: 0 } } })
       return

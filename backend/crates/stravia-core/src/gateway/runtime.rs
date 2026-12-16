@@ -708,6 +708,7 @@ impl Gateway {
             _postgres_pool: postgres_pool,
             history_marker_execution_gate: Arc::new(tokio::sync::RwLock::new(())),
             lifecycle: Arc::new(GatewayLifecycle::new()),
+            resources: Arc::default(),
             provider_model_sync: Arc::new(
                 super::provider_model_sync::ProviderModelSyncRuntime::default(),
             ),
@@ -1089,7 +1090,19 @@ impl Gateway {
             });
         }
 
+        gw.lifecycle.spawn(Arc::clone(&gw.resources).run(
+            gw.config.data_dir.clone(),
+            gw.lifecycle.cancellation.clone(),
+        ));
         Ok(gw)
+    }
+
+    /// 返回本实例所选窗口的内存快照，不访问磁盘；首次采样完成前返回 `None`。
+    pub fn runtime_resources(
+        &self,
+        range: crate::runtime_resources::ResourceRange,
+    ) -> Option<crate::runtime_resources::ResourceSnapshot> {
+        self.resources.snapshot(range)
     }
 
     pub fn retention(&self) -> &crate::history_retention::HistoryRetention {

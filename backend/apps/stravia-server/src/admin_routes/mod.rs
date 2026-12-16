@@ -538,6 +538,10 @@ fn create_router_inner(
         .route("/observations/rejections", get(rejection_list))
         .route("/observations/client-errors", get(client_error_list))
         .route(
+            "/observations/client-error-groups",
+            get(client_error_groups),
+        )
+        .route(
             "/observations/client-errors/{kind}/{id}",
             get(client_error_detail),
         )
@@ -578,6 +582,7 @@ fn create_router_inner(
             post(issue_rejection_bundle_ticket),
         )
         .route("/stats/overview", get(stats_overview))
+        .route("/stats/runtime-resources", get(stats::runtime_resources))
         .route("/stats/series", get(stats_series))
         .route("/stats/models", get(stats_by_model))
         .route("/stats/providers", get(stats_by_provider))

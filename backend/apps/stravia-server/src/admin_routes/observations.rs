@@ -10,9 +10,9 @@ use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
 use serde::Deserialize;
 use stravia_admin::{
-    BundleRequest, BundleResourceKind, ClientErrorQuery, ForestQuery, InteractionEventsQuery,
-    ObservationQueryError, ObservationUpdate, PlatformErrorQuery, RejectionQuery, RootChangesQuery,
-    UpstreamErrorQuery,
+    BundleRequest, BundleResourceKind, ClientErrorGroupQuery, ClientErrorQuery, ForestQuery,
+    InteractionEventsQuery, ObservationQueryError, ObservationUpdate, PlatformErrorQuery,
+    RejectionQuery, RootChangesQuery, UpstreamErrorQuery,
 };
 use stravia_core::Gateway;
 
@@ -159,6 +159,16 @@ pub(super) async fn client_error_list(
     Query(query): Query<ClientErrorQuery>,
 ) -> Response {
     match gateway.admin().client_errors(query).await {
+        Ok(data) => Json(serde_json::json!({ "data": data })).into_response(),
+        Err(error) => observation_query_error(error),
+    }
+}
+
+pub(super) async fn client_error_groups(
+    State(gateway): State<Gateway>,
+    Query(query): Query<ClientErrorGroupQuery>,
+) -> Response {
+    match gateway.admin().client_error_groups(query).await {
         Ok(data) => Json(serde_json::json!({ "data": data })).into_response(),
         Err(error) => observation_query_error(error),
     }

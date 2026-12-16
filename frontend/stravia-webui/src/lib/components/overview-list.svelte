@@ -20,7 +20,7 @@ let {
   query: { error: unknown; isPending: boolean; isFetching: boolean; refetch: () => unknown }
   rows: readonly T[]
   rowKey: (row: T) => string
-  children: Snippet<[T, number]>
+  children: Snippet<[T]>
   empty: string
   summary?: string
   limit?: number
@@ -60,9 +60,9 @@ const visible = $derived(!expanded && rows.length > limit ? rows.slice(0, limit)
   {:else if query.isPending}
     <Skeleton class="h-16" />
   {:else if rows.length}
-    <ul class="divide-y border-t text-sm">
-      {#each visible as row, i (rowKey(row))}
-        <li>{@render children(row, i)}</li>
+    <ul class="text-sm">
+      {#each visible as row (rowKey(row))}
+        <li>{@render children(row)}</li>
       {/each}
     </ul>
   {:else}

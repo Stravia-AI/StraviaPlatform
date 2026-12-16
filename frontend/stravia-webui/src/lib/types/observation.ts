@@ -34,6 +34,17 @@ export interface ClientErrorSummary {
   observation_gap: boolean
 }
 
+export interface ClientErrorGroup {
+  route_id: string | null
+  model: string | null
+  model_display_name: string | null
+  type: ClientErrorType
+  code: string | null
+  status_code: number | null
+  count: number
+  started_at: number
+}
+
 export interface ClientErrorPage {
   items: ClientErrorSummary[]
   total: number
