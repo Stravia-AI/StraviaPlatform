@@ -2189,6 +2189,7 @@ test('Model editor keeps lanes, disabled area and footer on the form column at e
     const route = (await page.locator('.route-page').boundingBox())!
     expect(Math.abs(form.x - route.x - (route.x + route.width - form.x - form.width))).toBeLessThanOrEqual(1)
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
+    expect(await page.getByRole('main').evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true)
   }
 })
 
@@ -2303,6 +2304,31 @@ test('Dragging a destination toward the page edge scrolls the page so it can rea
 
 test.describe('touch drag on a phone', () => {
   test.use({ hasTouch: true, isMobile: true, viewport: { width: 390, height: 740 } })
+
+  test('layer and destination actions keep the same draft when the editor changes width', async ({ page }) => {
+    await mockScrollRoute(page)
+    await page.goto('/models/scroll-route')
+    const lanes = page.locator('[data-slot="target-lane"]')
+    const first = lanes.first()
+    await first.getByRole('button', { name: 'Move layer down' }).tap()
+    await expect(first).toContainText('upstream-b')
+    await first.getByRole('button', { name: 'More actions for destination 2' }).tap()
+    await page.getByRole('menuitem', { name: 'Move to Layer 2' }).tap()
+    await expect(lanes).toHaveCount(2)
+    await expect(first).toContainText('upstream-a')
+    await expect(first).toContainText('upstream-b')
+
+    await page.setViewportSize({ width: 1280, height: 900 })
+    await first.getByRole('button', { name: 'More actions for destination 2' }).click()
+    await page.getByRole('menuitem', { name: 'Move destination 2 up' }).click()
+    await expect(lanes).toHaveCount(3)
+    await expect(first).toContainText('upstream-b')
+    await page.setViewportSize({ width: 320, height: 800 })
+    await lanes.nth(1).getByRole('button', { name: 'Merge up' }).tap()
+    await expect(lanes).toHaveCount(2)
+    await expect(first).toContainText('upstream-a')
+    await expect(first).toContainText('upstream-b')
+  })
 
   test('a destination moves between layers and into the disabled area by its handle, and a tap still opens the editor', async ({
     page,
@@ -3244,8 +3270,23 @@ test('Single-account target renders as flat row and upgrades to pooled group whe
   await page.getByRole('button', { name: 'Confirm', exact: true }).click()
   await expect(page.getByRole('dialog')).toHaveCount(0)
 
+  const add = group.getByRole('button', { name: 'Add accounts', exact: true })
+  for (const width of [1280, 360, 320]) {
+    await page.setViewportSize({ width, height: 800 })
+    const info = (await card.boundingBox())!
+    const name = (await card.getByText('Gemini 2.5 Pro', { exact: true }).boundingBox())!
+    const button = (await add.boundingBox())!
+    expect(info.width).toBeGreaterThan((await group.boundingBox())!.width * 0.9)
+    expect(button.x).toBeGreaterThanOrEqual(name.x + name.width)
+    expect(button.y).toBeLessThanOrEqual(name.y)
+    expect(button.y + button.height).toBeGreaterThanOrEqual(name.y + name.height)
+  }
+  await card.getByText('Gemini 2.5 Pro', { exact: true }).click()
+  await expect(page.locator('[data-slot="target-detail-sheet"]')).toBeVisible()
+  await page.getByRole('button', { name: 'Confirm', exact: true }).click()
+
   // 通过加账号加入第 2 个同类型账号后，自动升级为多账号聚合组并继承 300s 配置。
-  await group.getByRole('button', { name: 'Add accounts', exact: true }).click()
+  await add.click()
   const batchSheet = page.locator('[data-slot="batch-add-sheet"]')
   await expect(batchSheet).toBeVisible()
   await batchSheet.getByText('Antigravity 2').click()
@@ -3258,6 +3299,17 @@ test('Single-account target renders as flat row and upgrades to pooled group whe
   await expect(group.getByRole('button', { name: 'Group config', exact: true })).toBeVisible()
   await expect(group).toContainText('2 accounts')
   await expect(group).toContainText('300s')
+
+  // 短账号并排显示，点按其中一个仍只编辑对应的目标。
+  await page.setViewportSize({ width: 360, height: 800 })
+  const firstAccount = group.getByRole('button', { name: 'Edit destination 1', exact: true })
+  const secondAccount = group.getByRole('button', { name: 'Edit destination 2', exact: true })
+  const left = (await firstAccount.boundingBox())!
+  const right = (await secondAccount.boundingBox())!
+  expect(right.y).toBe(left.y)
+  expect(right.x).toBeGreaterThanOrEqual(left.x + left.width)
+  await secondAccount.click()
+  await expect(page.getByRole('combobox', { name: 'Destination 2 provider' })).toHaveValue('Antigravity 2')
 })
 
 for (const locale of ['en-US', 'zh-CN'] as const) {
@@ -3306,14 +3358,20 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
       name: 'GPT-6.3-Astra',
       available: true,
       route_purposes: ['inference'],
-      specification: { context_window: 272_000, modalities: { input: ['text'], output: ['text'] } },
+      specification: {
+        limit: { context: 272_000 },
+        modalities: { input: ['text', 'image', 'audio'], output: ['text'] },
+      },
     }
     const agSummary = {
       id: 'gemini-4-neon',
       name: 'Gemini 4 Neon',
       available: true,
       route_purposes: ['inference'],
-      specification: { context_window: 512_000, modalities: { input: ['text'], output: ['text'] } },
+      specification: {
+        limit: { context: 512_000 },
+        modalities: { input: ['text', 'image', 'video'], output: ['text'] },
+      },
     }
     const saved = {
       id: 'disabled-provider-route',
@@ -3480,6 +3538,19 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
     await expect(dockCard).toHaveAttribute('data-provider-disabled', 'true')
     await expect(dockCard.getByRole('status')).toHaveText(disabledProviderLabel)
 
+    const pooledGroup = page.locator('[data-slot="target-model-group"][data-model="gemini-4-neon"]')
+    const config = pooledGroup.getByRole('button', { name: zh ? '组配置' : 'Group config', exact: true })
+    const add = pooledGroup.getByRole('button', { name: zh ? '加账号' : 'Add accounts', exact: true })
+    await page.setViewportSize({ width: zh ? 360 : 320, height: 800 })
+    const account = (await activePill.boundingBox())!
+    const otherAccount = (await disabledPill.boundingBox())!
+    expect(account.height).toBeGreaterThanOrEqual(36)
+    expect(otherAccount.y).toBeGreaterThanOrEqual(account.y + account.height)
+    expect((await config.boundingBox())!.y).toBe((await add.boundingBox())!.y)
+    for (const lane of await page.locator('[data-slot="target-lane"]').all()) {
+      expect(await lane.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true)
+    }
+
     // 4. TargetDetailSheet displays disabled notice and marks disabled providers in combobox.
     await flatCard.click()
     const detailSheet = page.locator('[data-slot="target-detail-sheet"]')
@@ -3498,8 +3569,7 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
     await expect(detailSheet).toHaveCount(0)
 
     // 5. GroupConfigSheet marks disabled member chip.
-    const pooledGroup = page.locator('[data-slot="target-model-group"][data-model="gemini-4-neon"]')
-    await pooledGroup.getByRole('button', { name: zh ? '组配置' : 'Group config', exact: true }).click()
+    await config.click()
     const groupSheet = page.locator('[data-slot="group-config-sheet"]')
     await expect(groupSheet).toBeVisible()
     const disabledMemberBtn = groupSheet.locator('button[data-provider-disabled="true"]')
@@ -3509,7 +3579,7 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
     await expect(groupSheet).toHaveCount(0)
 
     // 6. BatchAddSheet marks disabled candidate providers.
-    await pooledGroup.getByRole('button', { name: zh ? '加账号' : 'Add accounts', exact: true }).click()
+    await add.click()
     const batchSheet = page.locator('[data-slot="batch-add-sheet"]')
     await expect(batchSheet).toBeVisible()
     const candidateRow = batchSheet.locator('label').filter({ hasText: 'Antigravity 3' })

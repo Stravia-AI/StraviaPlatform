@@ -20,6 +20,7 @@ import PlusIcon from '@lucide/svelte/icons/plus'
 import SearchIcon from '@lucide/svelte/icons/search'
 import SlidersHorizontalIcon from '@lucide/svelte/icons/sliders-horizontal'
 import Trash2Icon from '@lucide/svelte/icons/trash-2'
+import UserRoundPlusIcon from '@lucide/svelte/icons/user-round-plus'
 import { tick, untrack } from 'svelte'
 import { SvelteMap } from 'svelte/reactivity'
 import { toast } from 'svelte-sonner'
@@ -1892,7 +1893,7 @@ async function retryConflictAction(): Promise<void> {
     data-lower-priority={insertion.position === 'between' ? insertion.lowerPriority : undefined}
     class={[
       'relative mx-auto flex w-full items-center justify-center rounded-lg border transition-[border-color,background-color,color] duration-150 motion-reduce:transition-none',
-      'h-6',
+      isBetween ? 'min-h-6 text-center' : 'h-6',
       isDragging
         ? 'border-dashed border-primary/60 bg-primary/5 text-primary data-[drag-over=true]:border-primary data-[drag-over=true]:bg-primary/20'
         : 'border-transparent text-muted-foreground',
@@ -1906,7 +1907,7 @@ async function retryConflictAction(): Promise<void> {
       </span>
     {:else if isBetween}
       <span class="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
-        <ArrowDownIcon class="size-3.5" aria-hidden="true" />
+        <ArrowDownIcon class="size-3.5 shrink-0" aria-hidden="true" />
         {m.model_editor_layer_fallback_connector()}
       </span>
     {/if}
@@ -1975,6 +1976,46 @@ async function retryConflictAction(): Promise<void> {
   {/if}
 {/snippet}
 
+{#snippet targetGrip(target: RouteTargetForm)}
+  <span
+    data-slot="target-drag-handle"
+    role="presentation"
+    class="-my-1 -ml-1.5 flex size-9 shrink-0 touch-none items-center justify-center rounded text-muted-foreground transition-colors group-hover:text-foreground @2xl/targets:size-7"
+    onpointerdown={(event) => startTargetPointerDrag(event, target, true)}>
+    <GripVerticalIcon class="size-4" aria-hidden="true" />
+  </span>
+{/snippet}
+
+{#snippet groupGrip(group: RouteTargetModelGroup)}
+  <span
+    data-slot="target-group-drag-handle"
+    role="presentation"
+    title={m.model_editor_group_drag_hint()}
+    class="-my-1 -ml-1.5 flex size-9 shrink-0 cursor-grab touch-none items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground active:cursor-grabbing @2xl/targets:size-7"
+    onpointerdown={(event) => startGroupPointerDrag(event, group)}>
+    <GripVerticalIcon class="size-4" aria-hidden="true" />
+  </span>
+{/snippet}
+
+{#snippet groupConfigAction(group: RouteTargetModelGroup)}
+  <Button
+    type="button"
+    variant="ghost"
+    size="icon"
+    class="size-9 @2xl/targets:size-7"
+    aria-label={m.model_editor_group_config()}
+    title={m.model_editor_group_config()}
+    onclick={() => openGroupConfig(group.scope, group.model, group.providerType)}>
+    <SlidersHorizontalIcon />
+  </Button>
+{/snippet}
+
+{#snippet targetIssues(labels: string[])}
+  {#each labels as label (label)}
+    <Badge variant="destructive" class="h-auto max-w-full whitespace-normal">{label}</Badge>
+  {/each}
+{/snippet}
+
 {#snippet disabledTargetCard(target: RouteTargetForm, disambiguatingTypeLabel = '')}
   {@const isWorker = target.backendKind === 'worker'}
   {@const summary = isWorker ? undefined : selectedSummary(target)}
@@ -2010,13 +2051,7 @@ async function retryConflictAction(): Promise<void> {
       onclick={() => editTarget(target)}
       onkeydown={(event) => handleTargetCardKeydown(event, target)}>
       <div class="flex w-full min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-        <span
-          data-slot="target-drag-handle"
-          role="presentation"
-          class="-my-1 -ml-1 flex size-7 shrink-0 touch-none items-center justify-center text-muted-foreground"
-          onpointerdown={(event) => startTargetPointerDrag(event, target, true)}>
-          <GripVerticalIcon class="size-3.5" aria-hidden="true" />
-        </span>
+        {@render targetGrip(target)}
         {#if isWorker}
           <span
             data-slot="target-worker-badge"
@@ -2033,8 +2068,7 @@ async function retryConflictAction(): Promise<void> {
           ]}>
           {modelIdentity.label}
         </span>
-        <span class="text-muted-foreground" aria-hidden="true">·</span>
-        <span class="min-w-0 truncate text-sm text-muted-foreground">
+        <span class="min-w-0 max-w-full text-sm wrap-anywhere text-muted-foreground">
           {targetProviderLabel(target)}
         </span>
         {#if providerDisabled}
@@ -2043,7 +2077,7 @@ async function retryConflictAction(): Promise<void> {
         {#if disambiguatingTypeLabel}
           <span
             data-slot="target-provider-type"
-            class="inline-flex max-w-[12rem] shrink-0 items-center truncate rounded border border-border/75 bg-muted/40 px-1.5 py-0.5 text-[11px] leading-tight text-muted-foreground">
+            class="max-w-full truncate rounded border border-border/75 bg-muted/40 px-1.5 py-0.5 text-[11px] leading-tight text-muted-foreground">
             {disambiguatingTypeLabel}
           </span>
         {/if}
@@ -2059,9 +2093,7 @@ async function retryConflictAction(): Promise<void> {
       </div>
       {#if issueLabels.length > 0}
         <div class="mt-1.5 flex w-full min-w-0 flex-wrap gap-1.5 pl-6">
-          {#each issueLabels as label (label)}
-            <Badge variant="destructive">{label}</Badge>
-          {/each}
+          {@render targetIssues(issueLabels)}
         </div>
       {/if}
     </div>
@@ -2069,7 +2101,7 @@ async function retryConflictAction(): Promise<void> {
       type="button"
       variant="ghost"
       size="icon"
-      class="absolute right-1 top-1/2 size-8 -translate-y-1/2"
+      class="absolute top-1/2 right-0 size-10 -translate-y-1/2 @2xl/targets:size-8"
       aria-label={m.model_editor_remove_destination_value({ index: targetIndex(target) + 1 })}
       onclick={() => removeDisabledTarget(target)}>
       <Trash2Icon />
@@ -2342,7 +2374,7 @@ async function retryConflictAction(): Promise<void> {
       </section>
     </div>
 
-    <section class="route-section border-t pt-5" aria-labelledby="route-targets-title">
+    <section class="route-section @container/targets border-t pt-5" aria-labelledby="route-targets-title">
       <div class={['route-section-header items-center', targetLanes.length > 0 && 'mb-1']}>
         <div class="flex min-w-0 items-center gap-2">
           <h2 id="route-targets-title" class="route-section-title">{m.model_editor_request_destinations()}</h2>
@@ -2429,12 +2461,11 @@ async function retryConflictAction(): Promise<void> {
                         : 'border-border',
                     ]}
                     aria-label={m.model_editor_layer_value({ index: laneIndex + 1 })}>
-                    <div
-                      class="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-muted/30 px-2.5 py-1">
-                      <div class="flex min-w-0 items-center gap-2">
+                    <div class="flex items-center justify-between gap-1 border-b bg-muted/30 py-0.5 pr-1 pl-2.5">
+                      <div class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
                         <span
                           class={[
-                            'inline-flex items-center rounded-md px-2 py-0.5 font-technical text-xs font-medium tabular-nums',
+                            'inline-flex shrink-0 items-center rounded-md px-2 py-0.5 font-technical text-xs font-medium whitespace-nowrap tabular-nums',
                             laneIndex === 0
                               ? 'bg-primary text-primary-foreground'
                               : 'border border-border bg-background text-foreground',
@@ -2445,32 +2476,37 @@ async function retryConflictAction(): Promise<void> {
                           {layerStatsLabel(groups.length, countDistinctTargetAccounts(lane.targets))}
                         </span>
                       </div>
-                      <div class="flex shrink-0 items-center gap-1">
+                      <div class="flex shrink-0 items-center">
                         {#if workersEnabled && workers.length > 0}
                           <Button
                             type="button"
                             variant="ghost"
-                            size="xs"
+                            size="sm"
+                            class="h-9 @max-lg/targets:size-9 @2xl/targets:h-7"
+                            title={m.model_editor_batch_add_lane_action()}
                             onclick={() => openWorkerBatchAddForLane(laneScope)}>
                             <CpuIcon data-icon="inline-start" />
-                            {m.model_editor_batch_add_lane_action()}
+                            <span class="@max-lg/targets:sr-only">{m.model_editor_batch_add_lane_action()}</span>
                           </Button>
                         {/if}
                         {#if laneIndex > 0}
                           <Button
                             type="button"
                             variant="ghost"
-                            size="xs"
+                            size="sm"
+                            class="h-9 @max-xs/targets:size-9 @2xl/targets:h-7"
+                            title={m.model_editor_layer_merge_upper()}
                             onclick={() =>
                               handleMergeLaneIntoUpper(lane.priority, targetLanes[laneIndex - 1].priority)}>
                             <MergeIcon data-icon="inline-start" />
-                            {m.model_editor_layer_merge_upper()}
+                            <span class="@max-xs/targets:sr-only">{m.model_editor_layer_merge_upper()}</span>
                           </Button>
                         {/if}
                         <Button
                           type="button"
                           variant="ghost"
-                          size="icon-xs"
+                          size="icon"
+                          class="size-9 @2xl/targets:size-7"
                           disabled={laneIndex === 0}
                           aria-label={m.model_editor_layer_move_up()}
                           title={m.model_editor_layer_move_up()}
@@ -2480,7 +2516,8 @@ async function retryConflictAction(): Promise<void> {
                         <Button
                           type="button"
                           variant="ghost"
-                          size="icon-xs"
+                          size="icon"
+                          class="size-9 @2xl/targets:size-7"
                           disabled={laneIndex === targetLanes.length - 1}
                           aria-label={m.model_editor_layer_move_down()}
                           title={m.model_editor_layer_move_down()}
@@ -2492,7 +2529,8 @@ async function retryConflictAction(): Promise<void> {
 
                     <div class="divide-y divide-border">
                       {#each groups as group (group.key)}
-                        {@const isWorkerGroup = group.targets[0]?.backendKind === 'worker'}
+                        {@const first = group.targets[0]}
+                        {@const isWorkerGroup = first.backendKind === 'worker'}
                         {@const groupSummary = groupModelSummary(group)}
                         {@const groupName = groupDisplayName(group, groupSummary)}
                         {@const showTechnicalId = Boolean(group.model.trim() && groupName !== group.model.trim())}
@@ -2509,187 +2547,242 @@ async function retryConflictAction(): Promise<void> {
                             routeProviderIdsForModel(group.model),
                           )}
                         {@const isPooled = !isWorkerGroup && group.targets.length >= 2}
-                        {#if !isPooled}
-                          {@const target = group.targets[0]}
-                          {@const isWorker = target.backendKind === 'worker'}
-                          {@const summary = isWorker ? undefined : selectedSummary(target)}
-                          {@const status = targetRuntimeStatus(target)}
-                          {@const mismatch = targetPurposeMismatch(target)}
-                          {@const providerDisabled = isTargetProviderDisabled(target, status)}
-                          {@const issueLabels = targetIssueLabels(target, summary)}
-                          {@const modelIdentity = targetModelIdentity(target, summary)}
-                          {@const isCustom = target.configMode === 'custom'}
-                          {@const hasError =
-                            mismatch || targetHasRuntimeError(status, providerDisabled) || issueLabels.length > 0}
-                          {@const isSoloTopTarget = laneIndex === 0 && lane.targets.length === 1}
-                          {@const isSoloBottomTarget =
-                            laneIndex === targetLanes.length - 1 && lane.targets.length === 1}
-                          {@const disableTargetBlocked = enabledTargetCount <= 1}
-                          <div
-                            data-slot="target-model-group"
-                            data-model={group.model}
-                            data-provider-type={group.providerType}
-                            data-backend-kind={target.backendKind}
-                            data-pooled="false"
-                            class="flex min-w-0 flex-wrap items-start justify-between gap-x-2 gap-y-1 px-2 py-1.5">
-                            <div
-                              role="button"
-                              tabindex="0"
-                              aria-label={m.model_editor_edit_destination_value({ index: targetIndex(target) + 1 })}
-                              data-slot="target-card"
-                              data-enabled="true"
-                              data-backend-kind={target.backendKind}
-                              data-provider-disabled={providerDisabled ? 'true' : undefined}
-                              data-key={target.key}
-                              data-config-mode={target.configMode}
+                        {@const canStep = groups.length > 1}
+                        {@const disableBlocked = enabledTargetCount <= group.targets.length}
+                        {#snippet modelHeading(name: string, technical: boolean, muted = false)}
+                          <div class="flex min-h-8 min-w-0 items-center gap-1 @2xl/targets:min-h-6">
+                            {#if isPooled}
+                              {@render groupGrip(group)}
+                            {:else}
+                              {@render targetGrip(first)}
+                            {/if}
+                            <span
+                              title={name}
                               class={[
-                                'group flex min-w-0 flex-1 basis-44 cursor-grab select-none items-start gap-1.5 rounded-md border px-1.5 py-1 text-left transition-[border-color,background-color,opacity] focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 active:cursor-grabbing data-[drag-over=true]:border-primary data-[drag-over=true]:bg-primary/10 motion-reduce:transition-none',
-                                hasError
-                                  ? 'border-destructive/45 bg-destructive/[0.04]'
-                                  : providerDisabled
-                                    ? isCustom
-                                      ? 'border-dashed border-warning/45 bg-muted/25 hover:bg-muted/40'
-                                      : 'border-dashed border-border bg-muted/25 hover:bg-muted/40'
-                                    : isCustom
-                                      ? 'border-warning/45 bg-warning/[0.04]'
-                                      : 'border-transparent hover:bg-muted/50',
-                                draggedKeys.has(target.key) && 'opacity-50',
-                              ]}
-                              onpointerdown={(event) => startTargetPointerDrag(event, target, false)}
-                              onclick={() => editTarget(target)}
-                              onkeydown={(event) => handleTargetCardKeydown(event, target)}>
+                                'truncate text-sm font-medium',
+                                technical && 'font-technical',
+                                muted && 'text-muted-foreground',
+                              ]}>
+                              {name}
+                            </span>
+                          </div>
+                        {/snippet}
+                        {#snippet modelLabels(providerDisabled = false)}
+                          <div class="col-span-full flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                            {#if showTechnicalId}
                               <span
-                                data-slot="target-drag-handle"
-                                role="presentation"
-                                class="-my-0.5 -ml-1 flex size-7 shrink-0 touch-none items-center justify-center rounded text-muted-foreground transition-colors group-hover:text-foreground"
-                                onpointerdown={(event) => startTargetPointerDrag(event, target, true)}>
-                                <GripVerticalIcon class="size-3.5" aria-hidden="true" />
+                                class="max-w-full truncate font-technical text-xs text-muted-foreground"
+                                title={group.model}>
+                                {group.model}
                               </span>
-
-                              <div class="flex min-w-0 flex-1 flex-col gap-0.5">
-                                <div class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
-                                  {@render targetStatus(target)}
-                                  {#if isWorker}
-                                    <span
-                                      data-slot="target-worker-badge"
-                                      class="inline-flex shrink-0 items-center gap-1 rounded border border-border bg-muted/40 px-1.5 py-0.5 text-[11px] font-medium leading-tight text-foreground">
-                                      <CpuIcon class="size-3" aria-hidden="true" />
-                                      {m.model_editor_worker_badge()}
-                                    </span>
-                                  {/if}
-                                  <span
-                                    title={modelIdentity.label}
-                                    class={[
-                                      'max-w-full truncate text-sm font-medium',
-                                      providerDisabled ? 'text-muted-foreground' : 'text-foreground',
-                                      modelIdentity.technical && 'font-technical',
-                                    ]}>
-                                    {modelIdentity.label}
-                                  </span>
-                                  {#if showTechnicalId}
-                                    <span class="max-w-full truncate font-technical text-xs text-muted-foreground">
-                                      {group.model}
-                                    </span>
-                                  {/if}
-                                  <span
-                                    class={[
-                                      'inline-flex max-w-[16rem] items-center truncate rounded border px-1.5 py-0.5 text-xs font-medium leading-tight',
-                                      providerDisabled
-                                        ? 'border-dashed border-border/75 bg-muted/20 text-muted-foreground'
-                                        : 'border-border/75 bg-muted/35 text-foreground/90',
-                                    ]}>
-                                    {targetProviderLabel(target)}
-                                  </span>
-                                  {#if showDisambiguatingType && groupTypeLabel}
-                                    <span
-                                      data-slot="target-provider-type"
-                                      class="inline-flex max-w-[12rem] items-center truncate rounded border border-border/75 bg-background px-1.5 py-0.5 text-[11px] leading-tight text-muted-foreground">
-                                      {groupTypeLabel}
-                                    </span>
-                                  {/if}
-                                  {#if isCustom}
-                                    <span
-                                      class="inline-flex shrink-0 items-center rounded border border-warning/40 bg-warning/10 px-1.5 py-0.5 text-[11px] font-medium leading-tight text-warning">
-                                      {m.model_editor_custom_badge()}
-                                    </span>
-                                  {/if}
-                                </div>
-
+                            {/if}
+                            {#if isWorkerGroup}
+                              <span
+                                data-slot="target-worker-badge"
+                                class="inline-flex shrink-0 items-center gap-1 rounded border border-border bg-muted/40 px-1.5 py-0.5 text-[11px] font-medium leading-tight text-foreground">
+                                <CpuIcon class="size-3" aria-hidden="true" />
+                                {m.model_editor_worker_badge()}
+                              </span>
+                            {/if}
+                            {#if !isPooled}
+                              <span
+                                class={[
+                                  'max-w-full truncate rounded border px-1.5 py-0.5 text-xs font-medium leading-tight',
+                                  providerDisabled
+                                    ? 'border-dashed border-border/75 bg-muted/20 text-muted-foreground'
+                                    : 'border-border/75 bg-muted/35 text-foreground/90',
+                                ]}>
+                                {targetProviderLabel(first)}
+                              </span>
+                            {/if}
+                            {#if (isPooled || showDisambiguatingType) && groupTypeLabel}
+                              <span
+                                data-slot="target-provider-type"
+                                class="max-w-full truncate rounded border border-border/75 bg-background px-1.5 py-0.5 text-[11px] leading-tight text-muted-foreground">
+                                {groupTypeLabel}
+                              </span>
+                            {/if}
+                            {#if isPooled}
+                              <Badge variant="secondary" class="tabular-nums">
+                                {m.model_editor_group_accounts_count({ count: group.targets.length })}
+                              </Badge>
+                              {#if group.customTargets.length > 0}
+                                <span
+                                  class="rounded-full border border-warning/40 bg-warning/10 px-2 py-0.5 text-xs font-medium text-warning tabular-nums">
+                                  {m.model_editor_group_custom_badge({ count: group.customTargets.length })}
+                                </span>
+                              {/if}
+                            {:else}
+                              {@render targetStatus(first)}
+                              {#if first.configMode === 'custom'}
+                                <span
+                                  class="inline-flex shrink-0 items-center rounded border border-warning/40 bg-warning/10 px-1.5 py-0.5 text-[11px] font-medium leading-tight text-warning">
+                                  {m.model_editor_custom_badge()}
+                                </span>
+                              {/if}
+                            {/if}
+                          </div>
+                        {/snippet}
+                        {#snippet modelDetails(issues?: string[])}
+                          {@const config = formatGroupConfigSummary(group.sharedConfig, {
+                            isWorker: isWorkerGroup,
+                            maxQueueWaitMs: first.maxQueueWaitMs,
+                          })}
+                          <div
+                            class="col-span-full flex min-w-0 flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-muted-foreground @lg/targets:pl-8 @2xl/targets:pl-6">
+                            {#if groupSummary}
+                              <ModelSpecification specification={groupSummary.specification ?? {}} density="target" />
+                            {/if}
+                            {#if isPooled}
+                              <button
+                                type="button"
+                                class="rounded text-left font-technical tabular-nums transition-colors hover:bg-muted hover:text-foreground focus-visible:ring-[3px] focus-visible:ring-ring/50 focus-visible:outline-none"
+                                onclick={() => openGroupConfig(laneScope, group.model, group.providerType)}>
+                                {config}
+                              </button>
+                            {:else}
+                              <span class="font-technical tabular-nums">{config}</span>
+                            {/if}
+                            {#if issues}
+                              {@render targetIssues(issues)}
+                            {/if}
+                          </div>
+                        {/snippet}
+                        <div
+                          data-slot="target-model-group"
+                          data-model={group.model}
+                          data-provider-type={group.providerType}
+                          data-backend-kind={isPooled ? undefined : first.backendKind}
+                          data-pooled={isPooled ? 'true' : 'false'}
+                          class={[
+                            '@container/targets min-w-0 transition-opacity',
+                            activeDrag?.kind === 'group' && activeDrag.key === group.key && 'opacity-50',
+                          ]}>
+                          <div
+                            class={[
+                              'grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-start px-1.5 py-1',
+                              isPooled && 'border-b border-border/60 bg-muted/15',
+                            ]}>
+                            {#if !isPooled}
+                              {@const status = targetRuntimeStatus(first)}
+                              {@const providerDisabled = isTargetProviderDisabled(first, status)}
+                              {@const issueLabels = targetIssueLabels(first, groupSummary)}
+                              {@const modelIdentity = targetModelIdentity(first, groupSummary)}
+                              {@const isCustom = first.configMode === 'custom'}
+                              {@const hasError =
+                                targetPurposeMismatch(first) ||
+                                targetHasRuntimeError(status, providerDisabled) ||
+                                issueLabels.length > 0}
+                              <div
+                                role="button"
+                                tabindex="0"
+                                aria-label={m.model_editor_edit_destination_value({ index: targetIndex(first) + 1 })}
+                                data-slot="target-card"
+                                data-enabled="true"
+                                data-backend-kind={first.backendKind}
+                                data-provider-disabled={providerDisabled ? 'true' : undefined}
+                                data-key={first.key}
+                                data-config-mode={first.configMode}
+                                class={[
+                                  'group col-span-full row-start-1 grid min-w-0 cursor-grab grid-cols-subgrid gap-y-0.5 rounded-md border px-1.5 pt-0.5 pb-1.5 text-left transition-[border-color,background-color,opacity] select-none focus-visible:ring-[3px] focus-visible:ring-ring/50 focus-visible:outline-none active:cursor-grabbing data-[drag-over=true]:border-primary data-[drag-over=true]:bg-primary/10 motion-reduce:transition-none',
+                                  hasError
+                                    ? 'border-destructive/45 bg-destructive/[0.04]'
+                                    : providerDisabled
+                                      ? isCustom
+                                        ? 'border-dashed border-warning/45 bg-muted/25 hover:bg-muted/40'
+                                        : 'border-dashed border-border bg-muted/25 hover:bg-muted/40'
+                                      : isCustom
+                                        ? 'border-warning/45 bg-warning/[0.04]'
+                                        : 'border-transparent hover:bg-muted/50',
+                                  draggedKeys.has(first.key) && 'opacity-50',
+                                ]}
+                                onpointerdown={(event) => startTargetPointerDrag(event, first, false)}
+                                onclick={() => editTarget(first)}
+                                onkeydown={(event) => handleTargetCardKeydown(event, first)}>
                                 <div
-                                  class="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-muted-foreground">
-                                  {#if summary}
-                                    <ModelSpecification specification={summary.specification ?? {}} density="target" />
-                                  {/if}
-                                  <span class="font-technical text-xs text-muted-foreground tabular-nums">
-                                    {formatGroupConfigSummary(group.sharedConfig, {
-                                      isWorker,
-                                      maxQueueWaitMs: target.maxQueueWaitMs,
-                                    })}
-                                  </span>
-                                  {#each issueLabels as label (label)}
-                                    <Badge variant="destructive">{label}</Badge>
-                                  {/each}
+                                  class={[
+                                    'min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5',
+                                    showTechnicalId ? 'contents @lg/targets:flex' : 'flex',
+                                  ]}>
+                                  {@render modelHeading(modelIdentity.label, modelIdentity.technical, providerDisabled)}
+                                  {@render modelLabels(providerDisabled)}
                                 </div>
+                                {@render modelDetails(issueLabels)}
                               </div>
-                            </div>
+                            {:else}
+                              <div
+                                class="col-span-full row-start-1 grid min-w-0 grid-cols-subgrid gap-y-0.5 px-1.5 pt-0.5 pb-1.5">
+                                <div class="contents min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 @lg/targets:flex">
+                                  {@render modelHeading(groupName, !showTechnicalId)}
+                                  {@render modelLabels()}
+                                </div>
+                                {@render modelDetails()}
+                              </div>
+                            {/if}
 
-                            <div class="ml-auto flex shrink-0 items-center gap-0.5 pt-0.5">
+                            <div class="relative col-start-2 row-start-1 flex items-center text-muted-foreground">
+                              {#if isPooled}
+                                {@render groupConfigAction(group)}
+                              {/if}
                               {#if canBatchAdd}
                                 <Button
                                   type="button"
                                   variant="ghost"
-                                  size="xs"
-                                  class="h-6 gap-1 px-1.5 text-xs text-muted-foreground hover:text-foreground"
+                                  size="icon"
+                                  class="size-9 @2xl/targets:size-7"
+                                  aria-label={m.model_editor_group_add_accounts()}
+                                  title={m.model_editor_group_add_accounts()}
                                   onclick={() => openBatchAdd(laneScope, group.model, group.providerType)}>
-                                  <PlusIcon data-icon="inline-start" />
-                                  {m.model_editor_group_add_accounts()}
+                                  <UserRoundPlusIcon />
                                 </Button>
                               {/if}
-                              <Button
-                                type="button"
-                                variant="ghost"
-                                size="icon-xs"
-                                class="size-6"
-                                disabled={isSoloTopTarget}
-                                aria-label={m.model_editor_move_destination_value_up({
-                                  index: targetIndex(target) + 1,
-                                })}
-                                title={m.model_editor_move_destination_value_up({ index: targetIndex(target) + 1 })}
-                                onclick={() => handleStepSingleTarget(target, 'up')}>
-                                <ArrowUpIcon />
-                              </Button>
-                              <Button
-                                type="button"
-                                variant="ghost"
-                                size="icon-xs"
-                                class="size-6"
-                                disabled={isSoloBottomTarget}
-                                aria-label={m.model_editor_move_destination_value_down({
-                                  index: targetIndex(target) + 1,
-                                })}
-                                title={m.model_editor_move_destination_value_down({ index: targetIndex(target) + 1 })}
-                                onclick={() => handleStepSingleTarget(target, 'down')}>
-                                <ArrowDownIcon />
-                              </Button>
                               <DropdownMenu.Root>
                                 <DropdownMenu.Trigger>
                                   {#snippet child({ props })}
                                     <Button
                                       type="button"
                                       variant="ghost"
-                                      size="icon-xs"
-                                      class="size-6"
-                                      aria-label={m.model_editor_target_more_actions({
-                                        index: targetIndex(target) + 1,
-                                      })}
+                                      size="icon"
+                                      class="size-9 @2xl/targets:size-7"
+                                      aria-label={isPooled
+                                        ? m.model_editor_group_more_actions({ model: groupName })
+                                        : m.model_editor_target_more_actions({ index: targetIndex(first) + 1 })}
                                       {...props}>
                                       <EllipsisIcon />
                                     </Button>
                                   {/snippet}
                                 </DropdownMenu.Trigger>
-                                <DropdownMenu.Content align="end">
-                                  {#if targetLanes.length > 1 || lane.targets.length > 1}
+                                <DropdownMenu.Content
+                                  align="end"
+                                  class="w-max max-w-[min(20rem,calc(100vw-1rem))] wrap-anywhere">
+                                  {#if targetLanes.length > 1 || canStep}
                                     <DropdownMenu.Group>
+                                      {#if canStep}
+                                        <DropdownMenu.Item
+                                          onclick={() =>
+                                            isPooled
+                                              ? handleStepGroup(group, 'up')
+                                              : handleStepSingleTarget(first, 'up')}>
+                                          <ArrowUpIcon />
+                                          {isPooled
+                                            ? m.model_editor_group_move_up({ model: groupName })
+                                            : m.model_editor_move_destination_value_up({
+                                                index: targetIndex(first) + 1,
+                                              })}
+                                        </DropdownMenu.Item>
+                                        <DropdownMenu.Item
+                                          onclick={() =>
+                                            isPooled
+                                              ? handleStepGroup(group, 'down')
+                                              : handleStepSingleTarget(first, 'down')}>
+                                          <ArrowDownIcon />
+                                          {isPooled
+                                            ? m.model_editor_group_move_down({ model: groupName })
+                                            : m.model_editor_move_destination_value_down({
+                                                index: targetIndex(first) + 1,
+                                              })}
+                                        </DropdownMenu.Item>
+                                      {/if}
                                       {#each targetLanes as destLane, destIdx (destLane.priority)}
                                         {#if destLane.priority !== lane.priority}
                                           <DropdownMenu.Item
@@ -2698,7 +2791,7 @@ async function retryConflictAction(): Promise<void> {
                                           </DropdownMenu.Item>
                                         {/if}
                                       {/each}
-                                      {#if lane.targets.length > 1}
+                                      {#if canStep}
                                         <DropdownMenu.Item onclick={() => handleSplitGroupToNewLayer(group, laneIndex)}>
                                           {m.model_editor_group_split_layer()}
                                         </DropdownMenu.Item>
@@ -2708,180 +2801,27 @@ async function retryConflictAction(): Promise<void> {
                                   {/if}
                                   <DropdownMenu.Group>
                                     <DropdownMenu.Item
-                                      disabled={disableTargetBlocked}
+                                      variant={isPooled ? 'destructive' : 'default'}
+                                      disabled={disableBlocked}
                                       onclick={() => handleDisableGroup(group)}>
-                                      {m.model_editor_target_disable()}
+                                      {isPooled ? m.model_editor_group_disable() : m.model_editor_target_disable()}
                                     </DropdownMenu.Item>
-                                    <DropdownMenu.Item
-                                      variant="destructive"
-                                      disabled={disableTargetBlocked}
-                                      onclick={() => handleRemoveTarget(target)}>
-                                      {m.model_editor_target_remove()}
-                                    </DropdownMenu.Item>
+                                    {#if !isPooled}
+                                      <DropdownMenu.Item
+                                        variant="destructive"
+                                        disabled={disableBlocked}
+                                        onclick={() => handleRemoveTarget(first)}>
+                                        {m.model_editor_target_remove()}
+                                      </DropdownMenu.Item>
+                                    {/if}
                                   </DropdownMenu.Group>
                                 </DropdownMenu.Content>
                               </DropdownMenu.Root>
                             </div>
                           </div>
-                        {:else}
-                          {@const isSoloTopGroup = laneIndex === 0 && groups.length === 1}
-                          {@const isSoloBottomGroup = laneIndex === targetLanes.length - 1 && groups.length === 1}
-                          {@const disableGroupBlocked = enabledTargetCount <= group.targets.length}
-                          {@const groupBeingDragged = activeDrag?.kind === 'group' && activeDrag.key === group.key}
-                          <div
-                            data-slot="target-model-group"
-                            data-model={group.model}
-                            data-provider-type={group.providerType}
-                            data-pooled="true"
-                            class={['min-w-0 transition-opacity', groupBeingDragged && 'opacity-50']}>
-                            <div class="flex flex-col gap-1 border-b border-border/60 bg-muted/15 px-2.5 py-1.5">
-                              <div class="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
-                                <div class="flex min-w-40 flex-1 flex-wrap items-center gap-x-1.5 gap-y-0.5">
-                                  <span
-                                    data-slot="target-group-drag-handle"
-                                    role="presentation"
-                                    title={m.model_editor_group_drag_hint()}
-                                    class="-ml-1 flex size-6 shrink-0 cursor-grab touch-none items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted hover:text-foreground active:cursor-grabbing"
-                                    onpointerdown={(event) => startGroupPointerDrag(event, group)}>
-                                    <GripVerticalIcon class="size-3.5" aria-hidden="true" />
-                                  </span>
-                                  <span
-                                    title={groupName}
-                                    class={[
-                                      'max-w-full truncate font-medium text-foreground',
-                                      !showTechnicalId && 'font-technical text-sm',
-                                    ]}>
-                                    {groupName}
-                                  </span>
-                                  {#if showTechnicalId}
-                                    <span class="max-w-full truncate font-technical text-xs text-muted-foreground">
-                                      {group.model}
-                                    </span>
-                                  {/if}
-                                  {#if groupTypeLabel}
-                                    <span
-                                      data-slot="target-provider-type"
-                                      class="inline-flex max-w-[12rem] shrink-0 items-center truncate rounded border border-border/75 bg-background px-1.5 py-0.5 text-[11px] leading-tight text-muted-foreground">
-                                      {groupTypeLabel}
-                                    </span>
-                                  {/if}
-                                  {#if groupSummary}
-                                    <ModelSpecification
-                                      specification={groupSummary.specification ?? {}}
-                                      density="target" />
-                                  {/if}
-                                </div>
 
-                                <div class="flex shrink-0 flex-wrap items-center gap-1">
-                                  <Button
-                                    type="button"
-                                    variant="outline"
-                                    size="xs"
-                                    class="h-6 gap-1 px-1.5 text-xs"
-                                    onclick={() => openGroupConfig(laneScope, group.model, group.providerType)}>
-                                    <SlidersHorizontalIcon data-icon="inline-start" />
-                                    {m.model_editor_group_config()}
-                                  </Button>
-                                  {#if canBatchAdd}
-                                    <Button
-                                      type="button"
-                                      variant="ghost"
-                                      size="xs"
-                                      class="h-6 gap-1 px-1.5 text-xs"
-                                      onclick={() => openBatchAdd(laneScope, group.model, group.providerType)}>
-                                      <PlusIcon data-icon="inline-start" />
-                                      {m.model_editor_group_add_accounts()}
-                                    </Button>
-                                  {/if}
-                                  <Button
-                                    type="button"
-                                    variant="ghost"
-                                    size="icon-xs"
-                                    class="size-6"
-                                    disabled={isSoloTopGroup}
-                                    aria-label={m.model_editor_group_move_up({ model: groupName })}
-                                    title={m.model_editor_group_move_up({ model: groupName })}
-                                    onclick={() => handleStepGroup(group, 'up')}>
-                                    <ArrowUpIcon />
-                                  </Button>
-                                  <Button
-                                    type="button"
-                                    variant="ghost"
-                                    size="icon-xs"
-                                    class="size-6"
-                                    disabled={isSoloBottomGroup}
-                                    aria-label={m.model_editor_group_move_down({ model: groupName })}
-                                    title={m.model_editor_group_move_down({ model: groupName })}
-                                    onclick={() => handleStepGroup(group, 'down')}>
-                                    <ArrowDownIcon />
-                                  </Button>
-                                  <DropdownMenu.Root>
-                                    <DropdownMenu.Trigger>
-                                      {#snippet child({ props })}
-                                        <Button
-                                          type="button"
-                                          variant="ghost"
-                                          size="icon-xs"
-                                          class="size-6"
-                                          aria-label={m.model_editor_group_more_actions({ model: groupName })}
-                                          {...props}>
-                                          <EllipsisIcon />
-                                        </Button>
-                                      {/snippet}
-                                    </DropdownMenu.Trigger>
-                                    <DropdownMenu.Content align="end">
-                                      <DropdownMenu.Group>
-                                        {#each targetLanes as destLane, destIdx (destLane.priority)}
-                                          {#if destLane.priority !== lane.priority}
-                                            <DropdownMenu.Item
-                                              onclick={() => handleMoveGroupToExistingLayer(group, destLane.priority)}>
-                                              {m.model_editor_group_move_to_layer({ index: destIdx + 1 })}
-                                            </DropdownMenu.Item>
-                                          {/if}
-                                        {/each}
-                                        {#if groups.length > 1}
-                                          <DropdownMenu.Item
-                                            onclick={() => handleSplitGroupToNewLayer(group, laneIndex)}>
-                                            {m.model_editor_group_split_layer()}
-                                          </DropdownMenu.Item>
-                                        {/if}
-                                      </DropdownMenu.Group>
-                                      {#if targetLanes.length > 1 || groups.length > 1}
-                                        <DropdownMenu.Separator />
-                                      {/if}
-                                      <DropdownMenu.Group>
-                                        <DropdownMenu.Item
-                                          variant="destructive"
-                                          disabled={disableGroupBlocked}
-                                          onclick={() => handleDisableGroup(group)}>
-                                          {m.model_editor_group_disable()}
-                                        </DropdownMenu.Item>
-                                      </DropdownMenu.Group>
-                                    </DropdownMenu.Content>
-                                  </DropdownMenu.Root>
-                                </div>
-                              </div>
-
-                              <div class="flex flex-wrap items-center gap-x-2 gap-y-1 pl-6 text-xs">
-                                <Badge variant="secondary" class="tabular-nums">
-                                  {m.model_editor_group_accounts_count({ count: group.targets.length })}
-                                </Badge>
-                                {#if group.customTargets.length > 0}
-                                  <span
-                                    class="inline-flex items-center rounded-full border border-warning/40 bg-warning/10 px-2 py-0.5 text-xs font-medium text-warning tabular-nums">
-                                    {m.model_editor_group_custom_badge({ count: group.customTargets.length })}
-                                  </span>
-                                {/if}
-                                <button
-                                  type="button"
-                                  class="inline-block max-w-full truncate whitespace-nowrap rounded px-1 py-0.5 text-left font-technical text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
-                                  onclick={() => openGroupConfig(laneScope, group.model, group.providerType)}>
-                                  {formatGroupConfigSummary(group.sharedConfig)}
-                                </button>
-                              </div>
-                            </div>
-
-                            <div class="flex flex-wrap gap-1.5 px-2.5 py-2">
+                          {#if isPooled}
+                            <div class="flex flex-wrap gap-1 p-1.5">
                               {#each group.targets as target (target.key)}
                                 {@const summary = selectedSummary(target)}
                                 {@const status = targetRuntimeStatus(target)}
@@ -2907,7 +2847,7 @@ async function retryConflictAction(): Promise<void> {
                                   data-key={target.key}
                                   data-config-mode={target.configMode}
                                   class={[
-                                    'group relative inline-flex max-w-full min-w-0 cursor-grab select-none flex-wrap items-center gap-1.5 rounded-md border px-2 py-1 text-sm transition-[border-color,background-color,opacity] hover:border-primary/50 focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 active:cursor-grabbing data-[drag-over=true]:border-primary data-[drag-over=true]:bg-primary/10 motion-reduce:transition-none',
+                                    'group flex min-h-9 max-w-full min-w-0 grow cursor-grab items-center gap-0.5 rounded-md border px-1.5 py-0.5 text-sm transition-[border-color,background-color,opacity] select-none hover:border-primary/50 focus-visible:ring-[3px] focus-visible:ring-ring/50 focus-visible:outline-none active:cursor-grabbing data-[drag-over=true]:border-primary data-[drag-over=true]:bg-primary/10 motion-reduce:transition-none @lg/targets:grow-0 @2xl/targets:min-h-7',
                                     hasError
                                       ? 'border-destructive/50 bg-destructive/[0.04]'
                                       : providerDisabled
@@ -2922,44 +2862,33 @@ async function retryConflictAction(): Promise<void> {
                                   onpointerdown={(event) => startTargetPointerDrag(event, target, false)}
                                   onclick={() => editTarget(target)}
                                   onkeydown={(event) => handleTargetCardKeydown(event, target)}>
-                                  <span
-                                    data-slot="target-drag-handle"
-                                    role="presentation"
-                                    class="-my-1 -ml-1 flex size-7 shrink-0 touch-none items-center justify-center text-muted-foreground"
-                                    onpointerdown={(event) => startTargetPointerDrag(event, target, true)}>
-                                    <GripVerticalIcon class="size-3.5" aria-hidden="true" />
-                                  </span>
-
-                                  {@render targetStatus(target)}
-
-                                  <span
-                                    class={[
-                                      'min-w-0 max-w-[14rem] truncate font-medium',
-                                      providerDisabled ? 'text-muted-foreground' : 'text-foreground',
-                                    ]}>
-                                    {targetProviderLabel(target)}
-                                  </span>
-
-                                  <span class="sr-only">{modelIdentity.label}</span>
-
-                                  {#if isCustom}
+                                  {@render targetGrip(target)}
+                                  <div class="flex min-w-0 grow flex-wrap items-center gap-x-1.5 gap-y-0.5">
                                     <span
-                                      class="inline-flex shrink-0 items-center gap-1 rounded border border-warning/40 bg-warning/10 px-1.5 py-0.5 text-[11px] font-medium leading-none text-warning">
-                                      {m.model_editor_custom_badge()}
-                                      {#if timeoutDiffHint}
-                                        <span class="font-technical tabular-nums">{timeoutDiffHint}</span>
-                                      {/if}
+                                      class={[
+                                        'mr-auto max-w-full truncate font-medium @lg/targets:max-w-[14rem]',
+                                        providerDisabled ? 'text-muted-foreground' : 'text-foreground',
+                                      ]}>
+                                      {targetProviderLabel(target)}
                                     </span>
-                                  {/if}
-
-                                  {#each issueLabels as label (label)}
-                                    <Badge variant="destructive">{label}</Badge>
-                                  {/each}
+                                    <span class="sr-only">{modelIdentity.label}</span>
+                                    {@render targetStatus(target)}
+                                    {#if isCustom}
+                                      <span
+                                        class="inline-flex shrink-0 items-center gap-1 rounded border border-warning/40 bg-warning/10 px-1.5 py-0.5 text-[11px] font-medium leading-none text-warning">
+                                        {m.model_editor_custom_badge()}
+                                        {#if timeoutDiffHint}
+                                          <span class="font-technical tabular-nums">{timeoutDiffHint}</span>
+                                        {/if}
+                                      </span>
+                                    {/if}
+                                    {@render targetIssues(issueLabels)}
+                                  </div>
                                 </div>
                               {/each}
                             </div>
-                          </div>
-                        {/if}
+                          {/if}
+                        </div>
                       {/each}
                     </div>
                   </section>
@@ -3016,21 +2945,14 @@ async function retryConflictAction(): Promise<void> {
                         'flex flex-col gap-1.5 rounded-md border border-border/70 bg-muted/20 p-2 transition-opacity',
                         groupBeingDragged && 'opacity-50',
                       ]}>
-                      <div class="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 px-0.5">
-                        <div class="flex min-w-40 flex-1 flex-wrap items-center gap-1.5 text-xs">
-                          <span
-                            data-slot="target-group-drag-handle"
-                            role="presentation"
-                            title={m.model_editor_group_drag_hint()}
-                            class="flex size-5 shrink-0 cursor-grab touch-none items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground active:cursor-grabbing"
-                            onpointerdown={(event) => startGroupPointerDrag(event, group)}>
-                            <GripVerticalIcon class="size-3.5" aria-hidden="true" />
-                          </span>
+                      <div class="flex items-center justify-between gap-1 px-0.5 text-muted-foreground">
+                        <div class="flex min-w-0 flex-1 flex-wrap items-center gap-1.5 text-xs">
+                          {@render groupGrip(group)}
                           <span title={groupName} class="truncate font-medium text-muted-foreground">{groupName}</span>
                           {#if groupTypeLabel}
                             <span
                               data-slot="target-provider-type"
-                              class="inline-flex max-w-[12rem] shrink-0 items-center truncate rounded border border-border/75 bg-background px-1.5 py-0.5 text-[11px] leading-tight text-muted-foreground">
+                              class="max-w-full truncate rounded border border-border/75 bg-background px-1.5 py-0.5 text-[11px] leading-tight text-muted-foreground">
                               {groupTypeLabel}
                             </span>
                           {/if}
@@ -3038,15 +2960,7 @@ async function retryConflictAction(): Promise<void> {
                             {m.model_editor_group_accounts_count({ count: group.targets.length })}
                           </Badge>
                         </div>
-                        <Button
-                          type="button"
-                          variant="outline"
-                          size="xs"
-                          class="h-6 gap-1 px-1.5 text-xs"
-                          onclick={() => openGroupConfig({ enabled: false }, group.model, group.providerType)}>
-                          <SlidersHorizontalIcon data-icon="inline-start" />
-                          {m.model_editor_group_config()}
-                        </Button>
+                        {@render groupConfigAction(group)}
                       </div>
                       <div class="flex flex-col gap-1.5">
                         {#each group.targets as target (target.key)}

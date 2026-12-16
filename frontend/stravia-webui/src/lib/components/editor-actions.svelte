@@ -39,6 +39,11 @@ function reserveActionSpace(actions: HTMLElement) {
   }
 
   const observer = new ResizeObserver(() => {
+    // 原生滚动条会占用页面两侧的留白，浮层背景只能延伸到可滚动区域的内缘。
+    const left = scrollHost.getBoundingClientRect().left + scrollHost.clientLeft - scrollHost.scrollLeft
+    const bar = actions.getBoundingClientRect()
+    const space = Math.max(0, Math.min(bar.left - left, left + scrollHost.clientWidth - bar.right))
+    actions.style.setProperty('--action-bleed', `${space}px`)
     updateHeight()
     scheduleStuckCheck()
   })
@@ -77,7 +82,7 @@ function reserveActionSpace(actions: HTMLElement) {
   position: absolute;
   inset-block-start: 0.125rem;
   inset-block-end: calc(max(var(--page-inset), env(safe-area-inset-bottom)) - 0.625rem);
-  inset-inline: -0.75rem;
+  inset-inline: calc(-1 * min(0.75rem, var(--action-bleed, 0px)));
   z-index: -1;
   border: 1px solid transparent;
   border-radius: var(--radius-xl);
