@@ -180,7 +180,7 @@ async fn regex_policy_reauthorizes_http_redirect_before_sending() {
     ])
     .unwrap();
     let response = network
-        .http_start(Request::new("GET", url), Options::new())
+        .http_start(Request::new("GET", &url), Options::new())
         .unwrap();
     let error = response
         .status()
@@ -188,10 +188,106 @@ async fn regex_policy_reauthorizes_http_redirect_before_sending() {
         .expect_err("redirect port is outside frozen policy");
     assert!(matches!(error.kind, stravia_vendor_sdk::ErrorKind::Trapped));
     assert_eq!(reached.load(Ordering::SeqCst), 1);
+    let mut manual = Options::new();
+    manual
+        .set(stravia_vendor_sdk::net::keys::HTTP_REDIRECT, "manual")
+        .unwrap();
+    let response = network
+        .http_start(Request::new("GET", url), manual)
+        .unwrap();
+    assert_eq!(response.status().await.unwrap(), 307);
+    let fields = response.headers().await.unwrap();
+    let location = fields
+        .iter()
+        .find(|field| field.name.eq_ignore_ascii_case("location"))
+        .unwrap();
+    assert_eq!(
+        location.bytes,
+        format!("http://{}/forbidden", destination.local_addr().unwrap()).as_bytes()
+    );
+    assert_eq!(reached.load(Ordering::SeqCst), 2);
     assert_eq!(
         destination.into_std().unwrap().accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock,
     );
+    task.abort();
+}
+
+#[tokio::test]
+async fn optional_followup_get_respects_rpm_without_failing_the_primary_send() {
+    use crate::rpm::{DestinationKey, RpmConfig, SendAdmission, TargetAdmission};
+    use stravia_runtime_contract::Deadline;
+
+    let admission = TargetAdmission::default();
+    admission.configure(RpmConfig::from_setting(Some(
+        r#"{"preferred_wait_ms":0,"total_wait_ms":0,"destinations":[{"provider_id":"p","model":"m","rpm_limit":1}]}"#,
+    )).unwrap());
+    let send = SendAdmission {
+        admission,
+        root: Default::default(),
+        key: DestinationKey::for_provider("p", "m"),
+        cancellation: CancellationToken::new(),
+        deadline: Deadline::from_now(Duration::from_secs(30)),
+        failure: Default::default(),
+        sent: Default::default(),
+        upstream_state: None,
+        eligibility: None,
+    };
+    send.acquire().await.unwrap();
+    let failure = send.failure.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let network =
+        network(&url, Arc::new(VendorWebSocketPool::default())).with_send_admission(Some(send));
+    let mut options = Options::new();
+    options
+        .set(stravia_vendor_sdk::net::keys::HTTP_OPTIONAL, "true")
+        .unwrap();
+    let response = network
+        .http_start(Request::new("GET", &url), options)
+        .unwrap();
+    assert!(matches!(
+        response.status().await.unwrap_err().kind,
+        ErrorKind::Invalid
+    ));
+    assert!(failure.lock().is_none());
+    let required = network
+        .http_start(Request::new("GET", url), Options::new())
+        .unwrap();
+    assert!(required.status().await.is_err());
+    assert!(matches!(
+        *failure.lock(),
+        Some(crate::rpm::AdmissionError::Exhausted { .. })
+    ));
+    assert_eq!(
+        listener.into_std().unwrap().accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[tokio::test]
+async fn header_timeout_ends_only_the_pending_request() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let network = network(&url, Arc::new(VendorWebSocketPool::default()));
+    let mut options = Options::new();
+    options
+        .set(stravia_vendor_sdk::net::keys::HTTP_HEADERS_TIMEOUT, "100")
+        .unwrap();
+    let response = network
+        .http_start(Request::new("GET", &url), options)
+        .unwrap();
+    let error = response.status().await.unwrap_err();
+    assert_eq!(error.kind.model_error_kind(), Some(AiErrorKind::Timeout));
+    let task = tokio::spawn(async move {
+        axum::serve(listener, Router::new().route("/", get(|| async { "ok" })))
+            .await
+            .unwrap();
+    });
+    let next = network
+        .http_start(Request::new("GET", url), Options::new())
+        .unwrap();
+    assert_eq!(next.status().await.unwrap(), 200);
     task.abort();
 }
 

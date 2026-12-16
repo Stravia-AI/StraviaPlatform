@@ -409,6 +409,7 @@ pub fn descriptor() -> VendorDescriptor {
                     "aicode.googleapis.com",
                     "generativelanguage.googleapis.com",
                     "www.googleapis.com",
+                    search::GROUNDING_HOST,
                 ]
                 .into_iter()
                 .map(|host| OriginDeclaration {

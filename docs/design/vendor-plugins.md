@@ -110,6 +110,8 @@ Codex 与 Claude Code 可报告账号的一次性重置权益；不能从额度�
 - 只有声明非秘密布尔 `use_websocket` 且管理员确实开启时，才为 base URL 增加同主机、同有效端口对应的 ws/wss origin；不扩大附属地址权限。
 - 用户可将连接明确配置为本机或私网服务，只允许该 origin。上游响应、OAuth 返回地址、重定向、私有状态和代理不能扩大授权。
 - 检查首次请求、每跳重定向和池化连接实际地址；独立判定能否发送凭据，不自动把原 origin 的认证转给另一 origin。
+- HTTP 默认自动跟随重定向；`http.redirect=manual` 只返回首跳响应，不授权访问 `Location`。`http.headers-timeout-millis` 可设置等待响应头的正整数毫秒上限（含自动跳转），不延长操作期限或改变正文读取期限。
+- 已有发送获准后，`http.optional=true` 允许插件自行处理后续 GET 的准入失败，不覆盖主请求结果。每次发送仍须通过相同的权限、冷却和 RPM 检查，不改变操作级取消和期限。
 - 有序字段保留能在目标协议表达的顺序、大小写、重复值和字节；HTTP/2 仍遵循协议限制。不会自动注入 Accept、Accept-Encoding 或 User-Agent。
 - Slot Header 是交给宿主按实际连接或正文补值的位置，而不是插件预设的任意 header。Host、分帧及 WS 握手值由宿主校验；冲突、非法值或未知选项在出站前报错。
 - 压缩、解码与握手约束以 [Net SDK](../../backend/crates/stravia-vendor-sdk/src/net) 为准。压缩声明须与字段一致，不把未知编码、畸形握手或无效选项静默降级。
@@ -264,6 +266,7 @@ State 资源的 key、payload 和 journal 正文有明确配额；超限失败�
 - 开启 ACP 前缀后，模型若仍请求内置工具，支持反馈的宿主不会执行它，而是用原工具名和调用 ID 把错误作为 `functionResponse` 送回模型。只有本次确实声明同名调用方工具且工具选择配置允许时，才提示其实际出站名称；否则提示改用已声明的工具或直接作答。混合调用仍按正常流程交接客户端工具，不代为执行。代理每个推理运行最多因这类反馈自动续跑三轮，内置 Agent 计入原有工具和轮次预算。续轮按正常模型调用计量；无反馈能力时仍拒绝原生调用。
 - 会话累计计数基于宿主持久 Model Turn 事实与 CAS，分支独立；从 checkpoint 分叉时，子分支首轮更换会话、`cascade_id` 与 `trajectory_id`，继承分叉点的计数并记录来源 cascade 和步骤边界。同轮重试不重复轮换，父分支的后续请求仍沿用原身份。每条 Antigravity trajectory 始终使用 5 段式派发 `requestId` 与单调递增的 `labels.request_id` / `last_step_index`（不再退回 2 段 `agent/<uuid>`），冷启动多轮历史按可见步数校准初始步号与保守标志，出站前拦截末条 `model` 轮并净化非法或被篡改的 `thoughtSignature`，遇到历史缺口或跨 Provider 时清除未决工具基线并标记保守模型使用标志。任何归属信息都不能当作上游已执行的证明。
 - 完整搜索与生图按 CLI 1.5.19/1.5.20 实测对齐非流式 `generateContent` 外层形态（均携带 `userAgent: "antigravity"`；`web_search` 无 `requestId` 且保持逐字 `SEARCH_INSTRUCTION`，`image_gen` 使用 4 段 `image_gen/<ms>/<uuid>/1` 且仅发 `aspectRatio`）；搜索用已登记身份，不猜其他工具，不提供外部续接。完整回答缺少网页引用时返回空来源并在 `limitations` 中提示未经核实；损坏的引用仍报错。协议证据见[搜索捕获](../research/antigravity-cli-web-search.md)；生图映射见[媒体生成](media-generation.md)。
+- 搜索默认解析 Google Grounding 中转链接。插件仅对已声明的 `https://vertexaisearch.cloud.google.com/grounding-api-redirect/…` 发起匿名请求，取跳转响应中的 HTTP(S) 来源网址，不访问来源站点。并发最多 6 条，共享 4 秒预算；失败、超时或旧宿主不支持手动跳转时保留原链接。引用编号、标题、顺序不变。来源站点自身的后续跳转由 Web Fetch 在读取时处理。
 - 静态声明 `extra_origins` 包含 `oauth2.googleapis.com`、`cloudcode-pa.googleapis.com` 与 `aicode.googleapis.com`；`loadCodeAssist` 报告 `paidTier.usesGcpTos == true` 时在 Provider 状态内切往 `cloudcode-pa.googleapis.com`（自定义 `base_url` 覆盖不受影响，连接检查保持只读）。AICode `/v1alpha` 双栈路由（`src/aicode.rs`）已就绪并在 `auto` 下遇到 `403 ACCESS_TOKEN_SCOPE_INSUFFICIENT` 时自动记录冷却并回退 CCPA；因当前上游默认未放量，`api_backend` 选项暂不暴露于 `config_fields`（默认走 CCPA）。OAuth token 请求使用 Go HTTP/2 内置 shape `antigravity-oauth`。
 
 ### Kiro · `kiro`

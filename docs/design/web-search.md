@@ -92,7 +92,7 @@ Web Search 仅支持 External Route 后端，绑定用途为 `web_search` 的 Ro
   基础链接列表不是完整报告；缺失用量不能伪造为零。
 - 调用受请求取消、deadline 与响应大小约束。结果提交前可按 Route 策略对明确可重试的上游错误重试或切换 Target；
   取消、参数及权限错误不触发重试，提交后不重放。重试可能重复消费额度。
-- 外部搜索直接保留上游返回的来源 URL（包括 Google grounding 中转链接），不做额外跳转追查。
+- 外部搜索直接保留插件返回的来源 URL，不做额外跳转追查。[Antigravity 插件](vendor-plugins.md#antigravity--antigravity)默认在返回报告前解析 Google Grounding 中转链接。
 - 外部搜索不续接上游会话，即使上游支持续接标识；Web Fetch 独立选择自己的来源，不借用完整搜索 Route 抓页面。
 
 ## Web Fetch

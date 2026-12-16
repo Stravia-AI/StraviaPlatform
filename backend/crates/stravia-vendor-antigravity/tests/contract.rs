@@ -111,6 +111,11 @@ async fn upstream(
         .lock()
         .push((uri.to_string(), headers, body.to_vec()));
     let payload = match uri.path() {
+        "/grounding-api-redirect/ok-A_B==" => {
+            return axum::response::Redirect::to("https://example.com/article?q=a%2Bb#section")
+                .into_response();
+        }
+        "/grounding-api-redirect/expired" => return StatusCode::GONE.into_response(),
         "/token" => {
             let fields: BTreeMap<_, _> = url::form_urlencoded::parse(&body).into_owned().collect();
             if fields
@@ -323,7 +328,7 @@ impl HostServices for Services {
     fn http_start(
         &self,
         request: stravia_vendor_sdk::net::Request,
-        _options: stravia_vendor_sdk::net::Options,
+        options: stravia_vendor_sdk::net::Options,
     ) -> Result<Arc<dyn HostHttpResponse>, HostFailure> {
         let url = url::Url::parse(&request.url).unwrap();
         assert!(matches!(
@@ -333,9 +338,20 @@ impl HostServices for Services {
                     | "cloudcode-pa.googleapis.com"
                     | "aicode.googleapis.com"
                     | "oauth2.googleapis.com"
+                    | "vertexaisearch.cloud.google.com"
                     | "unverified.example"
             )
         ));
+        if url.host_str() == Some("vertexaisearch.cloud.google.com") {
+            assert_eq!(request.method, "GET");
+            assert!(request.body.is_empty());
+            assert!(request.headers.iter().next().is_none());
+            assert!(
+                options
+                    .iter()
+                    .any(|(key, value)| key == "http.redirect" && value == "manual")
+            );
+        }
         let mut local = format!("{}{}", self.root, url.path());
         if let Some(query) = url.query() {
             local.push('?');
@@ -866,7 +882,11 @@ async fn search_discovery_grounding_and_errors_at_real_http_boundary() {
         .with_state(Arc::clone(&fixture));
     let services = Arc::new(Services {
         root: format!("http://{}", listener.local_addr().unwrap()),
-        client: reqwest::Client::builder().no_proxy().build().unwrap(),
+        client: reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap(),
         state: Mutex::new(None),
         conversation: Arc::new(FixtureCell(Mutex::new(StateSnapshot {
             revision: 0,
@@ -1023,6 +1043,37 @@ async fn search_discovery_grounding_and_errors_at_real_http_boundary() {
         );
         assert_eq!(envelope["request"]["tools"], json!([tool]));
     }
+    let mut redirected = response.clone();
+    let chunks =
+        &mut redirected["response"]["candidates"][0]["groundingMetadata"]["groundingChunks"];
+    let first = "https://vertexaisearch.cloud.google.com/grounding-api-redirect/ok-A_B==";
+    let expired = "https://vertexaisearch.cloud.google.com/grounding-api-redirect/expired";
+    chunks[0]["web"]["uri"] = json!(first);
+    chunks[1]["web"]["uri"] = json!(first);
+    chunks[2]["web"]["uri"] = json!(expired);
+    *fixture.search_response.lock() = Some((StatusCode::OK, redirected));
+    let before = fixture.received.lock().len();
+    let OperationOutput::Search(output) = run(
+        runtime,
+        plugin,
+        &services,
+        OperationInput::Search {
+            provider: provider.clone(),
+            request: request.clone(),
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!("search output")
+    };
+    assert_eq!(fixture.received.lock().len() - before, 3);
+    assert_eq!(output.answer, "中文[sc:g1]答案第二段[sc:g2]");
+    assert_eq!(
+        output.sources[0].url,
+        "https://example.com/article?q=a%2Bb#section"
+    );
+    assert_eq!(output.sources[0].title.as_deref(), Some("来源一"));
+    assert_eq!(output.sources[1].url, expired);
     let before = fixture.received.lock().len();
     let mut missing = provider.clone();
     missing.model_metadata = None;
@@ -3598,6 +3649,7 @@ async fn load_code_assist_gcp_tos_switches_ccpa_endpoint_to_prod_and_connection_
     assert!(extra_hosts.contains(&"oauth2.googleapis.com"));
     assert!(extra_hosts.contains(&"cloudcode-pa.googleapis.com"));
     assert!(extra_hosts.contains(&"aicode.googleapis.com"));
+    assert!(extra_hosts.contains(&"vertexaisearch.cloud.google.com"));
     assert!(
         !desc
             .config_fields

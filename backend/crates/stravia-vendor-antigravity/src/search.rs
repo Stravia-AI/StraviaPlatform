@@ -1,18 +1,23 @@
 use std::collections::HashMap;
 use std::fmt::Write;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use stravia_protocol_contract::protocol::{
     ids::GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA, ir::AiErrorKind,
 };
 use stravia_vendor_common::common;
+use stravia_vendor_sdk::net::{Options, Request, keys};
 use stravia_vendor_sdk::{
-    ErrorKind, GuestHost, PluginError, ProviderSnapshot, SearchRequest, SearchResponse,
+    ErrorKind, GuestHost, LogLevel, PluginError, ProviderSnapshot, SearchRequest, SearchResponse,
     SearchSource, read_http_body,
 };
 
 use crate::{client, wire};
 
+pub(super) const GROUNDING_HOST: &str = "vertexaisearch.cloud.google.com";
+const REDIRECT_CONCURRENCY: usize = 6;
+const REDIRECT_BUDGET: Duration = Duration::from_secs(4);
 const MAX_SOURCES: usize = 20;
 const MAX_ANSWER_BYTES: usize = 64 * 1024;
 // CLI 1.5.19 NewCCPARequest 的搜索专用指令；不携带 CLI 的 Agent 提示词或工具。
@@ -71,7 +76,103 @@ pub(crate) fn execute(
     }
     let value = serde_json::from_slice(&body)
         .map_err(|_| upstream("Antigravity search response is not valid JSON"))?;
-    decode_response(value, &headers, limit)
+    let mut result = decode_response(value, &headers, limit)?;
+    resolve_grounding_urls(host, &mut result.sources)?;
+    Ok(result)
+}
+
+fn is_grounding_url(url: &str) -> bool {
+    url.strip_prefix("https://")
+        .and_then(|rest| rest.strip_prefix(GROUNDING_HOST))
+        .and_then(|rest| rest.strip_prefix("/grounding-api-redirect/"))
+        .is_some_and(|token| {
+            !token.is_empty()
+                && token
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_=".contains(&b))
+        })
+}
+
+fn redirect_destination(status: u16, headers: &stravia_vendor_sdk::Fields) -> Option<String> {
+    if !matches!(status, 301 | 302 | 303 | 307 | 308) {
+        return None;
+    }
+    let mut locations = headers
+        .iter()
+        .filter(|f| f.name.eq_ignore_ascii_case("location"));
+    let location = std::str::from_utf8(&locations.next()?.bytes).ok()?;
+    if locations.next().is_some() {
+        return None;
+    }
+    let url = url::Url::parse(location).ok()?;
+    (matches!(url.scheme(), "http" | "https")
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.host_str()? != GROUNDING_HOST)
+        .then(|| url.into())
+}
+
+// 只向固定的中转服务发起匿名请求。Location 仅作为来源数据，不向站点发送请求或授予其网络权限。
+fn resolve_grounding_urls(
+    host: &GuestHost,
+    sources: &mut [SearchSource],
+) -> Result<(), PluginError> {
+    let mut urls = sources
+        .iter_mut()
+        .map(|s| &mut s.url)
+        .filter(|url| is_grounding_url(url))
+        .peekable();
+    if urls.peek().is_none() {
+        return Ok(());
+    }
+    let mut options = Options::new();
+    options
+        .set(keys::HTTP_REDIRECT, "manual")
+        .expect("valid redirect policy");
+    options
+        .set(keys::HTTP_OPTIONAL, "true")
+        .expect("valid optional request");
+    let start = Instant::now();
+    let mut pending = Vec::with_capacity(REDIRECT_CONCURRENCY);
+    while urls.peek().is_some() {
+        let remaining = REDIRECT_BUDGET.saturating_sub(start.elapsed()).as_millis();
+        if remaining == 0 {
+            host.log(LogLevel::Debug, "Grounding redirect budget exhausted");
+            break;
+        }
+        options
+            .set(keys::HTTP_HEADERS_TIMEOUT, &remaining.to_string())
+            .expect("bounded header timeout");
+        // http_start 返回在途句柄，先启动整批再等待响应头，避免逐条串行等待。
+        for url in urls.by_ref().take(REDIRECT_CONCURRENCY) {
+            let response = host.http_start(Request::new("GET", url.as_str()), &options);
+            pending.push((url, response));
+        }
+        for (url, response) in pending.drain(..) {
+            let destination = response.and_then(|response| {
+                Ok(redirect_destination(
+                    response.status()?,
+                    &response.headers()?,
+                ))
+            });
+            match destination {
+                Ok(Some(destination)) => *url = destination,
+                Err(error)
+                    if matches!(
+                        error.kind,
+                        ErrorKind::Cancelled | ErrorKind::DeadlineExceeded
+                    ) =>
+                {
+                    return Err(error);
+                }
+                Ok(None) | Err(_) => host.log(
+                    LogLevel::Debug,
+                    "Grounding redirect unavailable; retaining original source",
+                ),
+            }
+        }
+    }
+    Ok(())
 }
 
 fn source_limit(limit: Option<u32>) -> Result<usize, PluginError> {
@@ -439,6 +540,34 @@ mod tests {
                 ]
             }
         }]}})
+    }
+
+    #[test]
+    fn only_grounding_tokens_are_requested_and_only_web_destinations_are_published() {
+        for url in [
+            "https://example.org/grounding-api-redirect/X",
+            "https://vertexaisearch.cloud.google.com.evil.test/grounding-api-redirect/X",
+            "https://vertexaisearch.cloud.google.com/grounding-api-redirect/../other",
+            "https://vertexaisearch.cloud.google.com/grounding-api-redirect/",
+            "http://vertexaisearch.cloud.google.com/grounding-api-redirect/X",
+        ] {
+            assert!(!is_grounding_url(url), "{url}");
+        }
+        let mut headers = stravia_vendor_sdk::Fields::new();
+        assert_eq!(redirect_destination(302, &headers), None);
+        for location in [
+            "javascript:alert(1)",
+            "https://user@example.org",
+            "/other",
+            "https://vertexaisearch.cloud.google.com/again",
+        ] {
+            headers.set("Location", location);
+            assert_eq!(redirect_destination(302, &headers), None);
+        }
+        headers.set("Location", "https://example.org/a");
+        assert_eq!(redirect_destination(200, &headers), None);
+        headers.append("location", "https://example.org/b");
+        assert_eq!(redirect_destination(307, &headers), None);
     }
 
     #[test]

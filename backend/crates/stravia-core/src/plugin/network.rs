@@ -888,7 +888,15 @@ impl VendorNetwork {
         )
         .map_err(|error| HostFailure::new(ErrorKind::Invalid, error))?;
         let network = self.clone();
-        let sending = network.clone();
+        let mut sending = network.clone();
+        // 可选的后续 GET 仍逐次准入、扣额；只隔离失败槽，不能覆盖主请求的准入结果。
+        if method == Method::GET
+            && option(&options, net::keys::HTTP_OPTIONAL) == Some("true")
+            && let Some(admission) = &mut sending.send_admission
+            && admission.sent.load(Ordering::Acquire)
+        {
+            admission.failure = Default::default();
+        }
         let task = tokio::spawn(
             async move {
                 let raw_body = tokio::select! {
@@ -921,9 +929,21 @@ impl VendorNetwork {
                     fields::finish_http(&mut headers, body.len(), shape)
                         .map_err(|error| HostFailure::new(ErrorKind::Invalid, error))?;
                 }
-                sending
-                    .send_http(method, url, headers, body, options, route)
-                    .await
+                let timeout = option(&options, net::keys::HTTP_HEADERS_TIMEOUT).map(|value| {
+                    Duration::from_millis(value.parse().expect("validated header timeout"))
+                });
+                let send = sending.send_http(method, url, headers, body, options, route);
+                match timeout {
+                    Some(limit) => tokio::time::timeout(limit, send).await.map_err(|_| {
+                        HostFailure::upstream(
+                            Some(AiErrorKind::Timeout),
+                            None,
+                            None,
+                            "HTTP response headers timed out",
+                        )
+                    })?,
+                    None => send.await,
+                }
             }
             .in_current_span(),
         );
@@ -1016,7 +1036,9 @@ impl VendorNetwork {
                 },
                 || Value::Null,
             );
-            if !matches!(status, 301 | 302 | 303 | 307 | 308) {
+            if !matches!(status, 301 | 302 | 303 | 307 | 308)
+                || option(&options, net::keys::HTTP_REDIRECT) == Some("manual")
+            {
                 return self
                     .finish_http_response(response, url, method.as_str(), &options)
                     .await;
