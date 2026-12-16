@@ -51,6 +51,22 @@ describe('allowance forecast presentation', () => {
     expect(remainingPercent(item)).toBe(0)
   })
 
+  test('keeps disabled and unlimited readings without promoting them to active alerts or reset times', () => {
+    const disabled = allowance({ label: 'Weekly (disabled)', condition: 'tight', used_percent: 95, reset_at: 10 })
+    const unlimited = allowance({
+      key: 'credits_unlimited',
+      kind: 'balance',
+      forecast: { status: 'will_exhaust' },
+      reset_at: 20,
+    })
+    const active = allowance({ key: 'daily', condition: 'normal', used_percent: 30, reset_at: 40 })
+    const summary = summarizeAllowance({ status: 'fresh', allowances: [disabled, unlimited, active], models: [] })
+    expect(summary.windows.map(({ item }) => item)).toEqual([active, disabled, unlimited])
+    expect(summary.state).toBe('normal')
+    expect(summary.earliestReset).toBe(40)
+    expect(summarizeAllowance({ status: 'fresh', allowances: [disabled], models: [] }).state).toBe('unknown')
+  })
+
   test('does not call a flat empty window no-risk', () => {
     const item = allowance({
       used_percent: 100,

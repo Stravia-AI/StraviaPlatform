@@ -2,7 +2,9 @@
 import * as m from '#lib/paraglide/messages.js'
 import { localeState } from '#lib/localization.svelte.js'
 import {
+  allowanceDisplayKind,
   allowanceLabel,
+  allowanceReading,
   allowanceTime,
   allowanceWindowAlert,
   formatAllowanceAmount,
@@ -10,8 +12,8 @@ import {
   usedPercent,
 } from '#lib/provider-allowance-format.js'
 import {
+  allowanceSpecialState,
   projectedRemainingPercent,
-  remainingPercent,
   type AllowanceSummary,
   type AllowanceWindow,
 } from '#lib/provider-allowance-summary.js'
@@ -42,16 +44,15 @@ const groups = $derived.by(() => {
         {index ? m.allowances_model_allowances() : m.allowances_account()}
       </h3>{/if}
     <div class={cn('flex min-w-0 flex-col divide-y wrap-anywhere tabular-nums', detail && 'border-t')}>
-      {#each readings as window (JSON.stringify([window.model, window.item.key]))}
+      {#each readings as window (window.item)}
         {@const { item, model, risk } = window}
-        {@const percent = item.kind === 'balance' ? undefined : remainingPercent(item)}
-        {@const value = item.remaining
-          ? formatAllowanceAmount(item.remaining, locale)
-          : formatAllowancePercent(percent, locale)}
+        {@const kind = allowanceDisplayKind(item)}
+        {@const special = allowanceSpecialState(item)}
+        {@const { percent, value } = allowanceReading(item, 'remaining', locale)}
         {@const label = (model ? model + ' · ' : '') + allowanceLabel(item)}
         {#if historical}
           <div class={cn('text-xs text-muted-foreground', detail && 'py-3')}>
-            {#if model || item.kind !== 'balance'}{label} ·
+            {#if model || kind !== 'balance'}{label} ·
             {/if}{m.allowances_previous({ value })}{#if fetchedAt}
               ({allowanceTime(fetchedAt)}){/if}
           </div>
@@ -79,15 +80,23 @@ const groups = $derived.by(() => {
               </span>
               <span
                 class={cn(
-                  'shrink-0 text-sm font-semibold text-foreground',
+                  'min-w-0 text-end text-sm font-semibold text-foreground',
                   detail && 'text-base',
-                  risk === 3 ? 'text-destructive' : risk > 0 && 'text-warning',
+                  special === 'disabled'
+                    ? 'text-muted-foreground'
+                    : risk === 3
+                      ? 'text-destructive'
+                      : risk > 0 && 'text-warning',
                 )}>
-                {#if item.remaining || percent != null}
-                  {item.kind === 'balance' ? value : m.allowances_remaining() + ' ' + value}
+                {#if kind === 'balance' || kind === 'unlimited'}{value}
+                {:else if item.remaining || percent != null}
+                  {m.allowances_remaining()}
+                  {kind === 'window' && item.remaining && item.remaining.unit !== 'unknown'
+                    ? formatAllowanceAmount(item.remaining, locale)
+                    : value}
                 {:else if item.used}{m.allowances_used()} {formatAllowanceAmount(item.used, locale)}
                 {:else if item.limit}{m.allowances_limit()} {formatAllowanceAmount(item.limit, locale)}
-                {:else}{m.allowances_condition_unknown()}{/if}
+                {:else}{value}{/if}
               </span>
             </div>
             {#if percent != null}
@@ -104,7 +113,7 @@ const groups = $derived.by(() => {
             {/if}
             {#if item.reset_at != null || detail}
               <div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-muted-foreground">
-                {#if detail}
+                {#if detail && !special}
                   {@const projected = projectedRemainingPercent(item)}
                   {#if item.used}<span>
                       {m.allowances_used()}
@@ -125,9 +134,9 @@ const groups = $derived.by(() => {
                   {:else if projected != null}<span>
                       {m.allowances_projected({ value: formatAllowancePercent(projected, locale) })}
                     </span>{/if}
-                  {#if !model && guarded}<span>
-                      {item.guarded ? m.allowances_guard_enabled() : m.allowances_guard_off()}
-                    </span>{/if}
+                {/if}
+                {#if detail && !model && guarded}
+                  <span>{item.guarded ? m.allowances_guard_enabled() : m.allowances_guard_off()}</span>
                 {/if}
                 {#if item.reset_at != null}<span class={detail ? '@xl:ms-auto' : undefined}>
                     {m.allowances_reset_at({ time: allowanceTime(item.reset_at) })}

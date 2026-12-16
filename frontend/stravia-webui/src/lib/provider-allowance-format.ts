@@ -1,7 +1,12 @@
 import { formatNumber, formatPercent, formatMinuteTime, formatMonthDay } from '#lib/format.js'
 import * as m from '#lib/paraglide/messages.js'
-import type { Locale } from '#lib/paraglide/runtime.js'
-import { remainingPercent, type AllowanceSummary, type AllowanceWindow } from '#lib/provider-allowance-summary.js'
+import { getLocale, type Locale } from '#lib/paraglide/runtime.js'
+import {
+  allowanceSpecialState,
+  remainingPercent,
+  type AllowanceSummary,
+  type AllowanceWindow,
+} from '#lib/provider-allowance-summary.js'
 import type {
   Allowance,
   AllowanceAmount,
@@ -47,6 +52,8 @@ export function formatAllowancePercent(value: number | undefined, locale: Locale
 function localizedAllowanceUnit(unit: string, locale: Locale): string {
   const options = { locale }
   switch (unit.trim()) {
+    case 'unknown':
+      return ''
     case 'tokens':
       return m.allowances_unit_tokens({}, options)
     case 'requests':
@@ -67,12 +74,95 @@ export function usedPercent(allowance: Allowance): number | undefined {
   const remaining = remainingPercent(allowance)
   return remaining == null ? undefined : 100 - remaining
 }
-function knownAllowanceLabel(key: string): string | undefined {
+
+/** 总览从短到长排列已明确标识的周期；账单周期不等同于自然月。 */
+export const allowancePeriods = ['5h', 'daily', 'weekly', 'monthly', 'billing_cycle'] as const
+
+function standardPeriod(key: string) {
   switch (key) {
     case '5h':
     case 'five_hour':
-      return m.allowances_label_five_hour()
+      return '5h'
+    case '1d':
+      return 'daily'
     case '7d':
+      return 'weekly'
+    case 'daily':
+    case 'weekly':
+    case 'monthly':
+    case 'billing_cycle':
+      return key
+  }
+}
+
+// 同一份上游标签映射供矩阵和完整名称使用；不拆译文，也不从 bucket ID 猜测共享关系。
+const claudeGpt = { pool: 'Claude / GPT', models: m.allowances_label_claude_gpt_models }
+const gemini = { pool: 'Gemini', models: m.allowances_label_gemini_models }
+function sharedPeriod(label: string) {
+  switch (label) {
+    case 'Claude and GPT models / Five Hour Limit Remaining (5h)':
+      return { ...claudeGpt, period: '5h' } as const
+    case 'Claude and GPT models / Weekly Limit Remaining (weekly)':
+      return { ...claudeGpt, period: 'weekly' } as const
+    case 'Gemini Models / Five Hour Limit Remaining (5h)':
+      return { ...gemini, period: '5h' } as const
+    case 'Gemini Models / Weekly Limit Remaining (weekly)':
+      return { ...gemini, period: 'weekly' } as const
+  }
+}
+
+/** 识别已知周期和共享池；自定义、禁用项保留完整名称，不从时长推测归属。 */
+export function allowancePeriod(
+  item: Allowance,
+): { period: (typeof allowancePeriods)[number]; pool?: string } | undefined {
+  if (item.kind !== 'quota_window' || allowanceSpecialState(item)) return
+  const period = standardPeriod(item.key) ?? standardPeriod(item.label)
+  return period ? { period } : sharedPeriod(item.label)
+}
+
+/** 同为 balance 的预付余额与消费上限有不同语义。只有明确的无限标记才代表无限制。 */
+export function allowanceDisplayKind(item: Allowance) {
+  if (item.kind === 'balance') {
+    if (allowanceSpecialState(item) === 'unlimited') return 'unlimited'
+    return item.limit || item.used || item.used_percent != null ? 'measured' : 'balance'
+  }
+  const unit = (item.limit ?? item.remaining ?? item.used)?.unit
+  // 共享池可能同时报告可信比例与无计量含义的 0；不得用后者覆盖比例或拆散共享池。
+  if (unit === 'unknown') return 'window'
+  if (item.kind === 'request_allowance' || (unit && unit !== 'tokens' && unit !== 'units')) return 'measured'
+  return 'window'
+}
+
+/** 按选中的方向格式化单条读数及其进度。余额不反转，缺少分母不绘制进度，缺失读数不补零。 */
+export function allowanceReading(item: Allowance, mode: 'remaining' | 'used', locale: Locale) {
+  const kind = allowanceDisplayKind(item)
+  if (kind === 'unlimited') return { value: m.allowances_unlimited({}, { locale }) }
+  if (kind === 'balance') {
+    return {
+      value: item.remaining ? formatAllowanceAmount(item.remaining, locale) : m.allowances_no_data({}, { locale }),
+    }
+  }
+  const amount = item[mode]
+  const percent = mode === 'used' ? usedPercent(item) : remainingPercent(item)
+  let value: string
+  if (amount && (kind === 'measured' || percent == null)) {
+    value = formatAllowanceAmount(amount, locale, item.limit)
+  } else if (percent != null) {
+    value = formatAllowancePercent(percent, locale)
+  } else if (item.limit) {
+    value = formatAllowanceAmount(undefined, locale, item.limit)
+  } else if (mode === 'remaining' && item.used) {
+    value = `${m.allowances_used({}, { locale })} ${formatAllowanceAmount(item.used, locale)}`
+  } else {
+    value = m.allowances_no_data({}, { locale })
+  }
+  return { value, percent: allowanceSpecialState(item) ? undefined : percent }
+}
+
+function knownAllowanceLabel(key: string): string | undefined {
+  switch (standardPeriod(key)) {
+    case '5h':
+      return m.allowances_label_five_hour()
     case 'weekly':
       return m.allowances_label_weekly()
     case 'daily':
@@ -81,8 +171,10 @@ function knownAllowanceLabel(key: string): string | undefined {
       return m.allowances_label_monthly()
     case 'billing_cycle':
       return m.allowances_label_billing_cycle()
+  }
+  switch (key) {
     case 'credits_unlimited':
-      return m.allowances_label_unlimited_credits()
+      return m.allowances_label_credits()
     case 'premium_interactions':
       return m.allowances_label_premium_interactions()
     case 'mcp_tools':
@@ -100,35 +192,31 @@ function knownAllowanceLabel(key: string): string | undefined {
 
 /** Translate known window labels, preserving custom upstream text. */
 export function allowanceLabel(allowance: Allowance): string {
-  // 各供应商余额 key 不一致（credits、credits_balance_cny、balance_usd 等），统一显示为账户余额
-  if (
-    allowance.key === 'credits' ||
-    allowance.key.startsWith('credits_balance') ||
-    allowance.key.startsWith('balance_')
-  ) {
-    return m.allowances_label_balance()
-  }
-  const known = knownAllowanceLabel(allowance.key) ?? knownAllowanceLabel(allowance.label)
-  if (known) return known
-  // 只识别已知上游标签组合；未知模型组或窗口保持原文，不从持久化 key 推断。
-  const disabled = allowance.label.endsWith(' (disabled)')
+  const { key } = allowance
+  const disabled = allowanceSpecialState(allowance) === 'disabled'
   const label = disabled ? allowance.label.slice(0, -' (disabled)'.length) : allowance.label
+  const shared = sharedPeriod(label)
   let localized: string
-  switch (label) {
-    case 'Claude and GPT models / Five Hour Limit Remaining (5h)':
-      localized = m.allowances_label_models_five_hour_remaining({ models: m.allowances_label_claude_gpt_models() })
-      break
-    case 'Claude and GPT models / Weekly Limit Remaining (weekly)':
-      localized = m.allowances_label_models_weekly_remaining({ models: m.allowances_label_claude_gpt_models() })
-      break
-    case 'Gemini Models / Five Hour Limit Remaining (5h)':
-      localized = m.allowances_label_models_five_hour_remaining({ models: m.allowances_label_gemini_models() })
-      break
-    case 'Gemini Models / Weekly Limit Remaining (weekly)':
-      localized = m.allowances_label_models_weekly_remaining({ models: m.allowances_label_gemini_models() })
-      break
-    default:
-      return allowance.label
+  if (
+    allowance.kind === 'balance' &&
+    (key === 'credits' || key.startsWith('credits_balance') || key.startsWith('balance_'))
+  ) {
+    localized =
+      allowanceDisplayKind(allowance) === 'measured'
+        ? m.allowances_label_spending_limit()
+        : m.allowances_label_balance()
+  } else if (shared) {
+    localized = m.allowances_label_model_window({
+      models: shared.models(),
+      period: shared.period === '5h' ? m.allowances_label_five_hour() : m.allowances_label_weekly(),
+    })
+  } else {
+    localized = knownAllowanceLabel(key) ?? knownAllowanceLabel(label) ?? label
+    // 同一周期可能有多种计量，共用守护键。详情、时间轴也必须能区分它们。
+    const amount = allowance.limit ?? allowance.remaining ?? allowance.used
+    if (amount && standardPeriod(key) && allowanceDisplayKind(allowance) === 'measured') {
+      localized += ` · ${amount.currency || localizedAllowanceUnit(amount.unit, getLocale())}`
+    }
   }
   return disabled ? m.allowances_label_disabled({ label: localized }) : localized
 }

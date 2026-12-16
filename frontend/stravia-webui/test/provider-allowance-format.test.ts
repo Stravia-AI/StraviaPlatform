@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 
-import { formatAllowanceAmount, formatAllowancePercent } from '../src/lib/provider-allowance-format'
+import { allowanceReading, formatAllowanceAmount, formatAllowancePercent } from '../src/lib/provider-allowance-format'
+import type { Allowance } from '../src/lib/types'
 
 const EN = 'en-US' as const
 const ZH = 'zh-CN' as const
@@ -22,6 +23,37 @@ describe('provider allowance values', () => {
     expect(formatAllowanceAmount({ value: 34_247.125, unit: 'currency', currency: 'CNY' }, EN)).toBe('34,247.13 CNY')
     expect(formatAllowanceAmount({ value: 34_247, unit: 'currency', currency: 'CNY' }, EN)).toBe('34,247.00 CNY')
     expect(formatAllowanceAmount({ value: 1.25, unit: 'units' }, EN)).toBe('1.25 units')
+  })
+
+  test('does not infer unlimited requests or zero usage from a missing count', () => {
+    const item: Allowance = {
+      key: 'premium_interactions',
+      label: 'Premium interactions',
+      kind: 'request_allowance',
+      guarded: false,
+      forecast: { status: 'unknown' },
+    }
+    expect(allowanceReading(item, 'remaining', ZH).value).toBe('暂无数据')
+    expect(allowanceReading({ ...item, limit: { value: 50, unit: 'requests' } }, 'used', EN).value).toBe(
+      '– / 50 requests',
+    )
+    expect(allowanceReading({ ...item, used_percent: 32 }, 'remaining', EN)).toEqual({ value: '68%', percent: 68 })
+    expect(allowanceReading({ ...item, used: { value: 2, unit: 'requests' } }, 'remaining', EN).value).toBe(
+      'Used 2 requests',
+    )
+  })
+
+  test('prefers a reported percentage over an opaque zero without dropping an amount-only reading', () => {
+    const item: Allowance = {
+      key: 'bucket:examples',
+      label: 'Example',
+      kind: 'quota_window',
+      guarded: false,
+      forecast: { status: 'unknown' },
+      remaining: { value: 0, unit: 'unknown' },
+    }
+    expect(allowanceReading({ ...item, used_percent: 50 }, 'remaining', EN)).toEqual({ value: '50%', percent: 50 })
+    expect(allowanceReading(item, 'remaining', EN).value).toBe('0')
   })
 
   test('formats the normalized percentage without inventing a quota', () => {

@@ -21,7 +21,7 @@ import { experimentalFeatures } from '#lib/experimental-features.svelte.js'
 import { resolveWorkerStatus, workerDisplayName } from '#lib/workers.js'
 import { accountHoldReasonLabel } from '#lib/provider-account-hold.js'
 import { providerOAuthStatusLabel } from '#lib/provider-oauth.js'
-import { summarizeAllowance, remainingPercent } from '#lib/provider-allowance-summary.js'
+import { allowanceSpecialState, summarizeAllowance, remainingPercent } from '#lib/provider-allowance-summary.js'
 import { formatAllowancePercent, allowanceStatus } from '#lib/provider-allowance-format.js'
 import { localeState } from '#lib/localization.svelte.js'
 import StatusIndicator from '#lib/components/status-indicator.svelte'
@@ -88,7 +88,7 @@ function allowanceReading(target: ProviderAllowanceTarget) {
   if (snapshot.missing_guarded_keys?.length)
     return { label: m.allowances_missing_guards(), tone: 'warning', priority: 2 } as const
   const summary = summarizeAllowance(snapshot)
-  const first = summary.windows[0]
+  const first = summary.windows.find(({ item }) => !allowanceSpecialState(item))
   const remaining = first && remainingPercent(first.item)
   const status = allowanceStatus(summary)
   const label =

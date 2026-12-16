@@ -821,13 +821,11 @@ test.describe('provider allowance navigation', () => {
     await expect(rows.first()).toContainText('模型已耗尽')
     await expect(page.getByRole('button', { name: '额度预警 2' })).toBeVisible()
     await expect(page.getByRole('link', { name: '额度矩阵' })).toHaveCount(0)
-    await expect(rows.nth(1)).not.toContainText('每周窗口')
+    const quotas = rows.nth(1).getByRole('table', { name: '额度矩阵' })
+    await expect(quotas.getByRole('columnheader')).toHaveText(['剩余', '5 小时', '每周'])
+    await expect(quotas.getByRole('cell')).toContainText(['12%', '31%'])
     await expect(page.getByTestId('allowance-forecast-exhausted')).toHaveAttribute('aria-label', '已耗尽 0')
     await capture(page, 'desktop-quota')
-    const expand = page.getByRole('checkbox', { name: '显示全部窗口' })
-    await expand.click()
-    await expect(rows.nth(1).getByText('每周窗口')).toBeVisible()
-    await capture(page, 'state-quota-expanded')
     await page.getByRole('combobox', { name: '预警优先' }).click()
     await page.getByRole('option', { name: '最早重置' }).click()
     await expect(rows.first()).toContainText('Anthropic')
@@ -855,19 +853,40 @@ test.describe('provider allowance navigation', () => {
     await expect(rows.last()).toContainText('本次刷新失败，当前显示上次成功结果。')
     await expect(page.getByText('已刷新全部供应商额度。')).toHaveCount(0)
     await rows.first().getByRole('link', { name: '额度', exact: true }).click()
+    // 总览侧栏也有“账户额度”标题，先确认详情导航已经完成再返回。
+    await expect(page).toHaveURL('/admin/providers/anthropic?view=allowance')
     await expect(page.getByRole('heading', { name: '账户额度' })).toBeVisible()
     await page.goBack()
-    await expect(expand).toBeChecked()
+    await expect(rows.first().getByRole('switch')).toHaveCount(2)
     await expect(page.getByRole('combobox', { name: '名称' })).toBeVisible()
     await expect(rows.first()).toContainText('Anthropic')
   })
-  test('locating a secondary window reveals and focuses it in the same list', async ({ page }) => {
+  test('locating a weekly window focuses its matrix cell without opening details', async ({ page }) => {
     await page.goto('/admin/providers/allowances')
     const weekly = page.getByRole('button', { name: /定位 .*每周窗口/ })
     await expect(weekly).toBeVisible()
     await weekly.click()
-    await expect(page.getByRole('checkbox', { name: '显示全部窗口' })).toBeChecked()
-    await expect(page.locator(':focus')).toContainText('每周窗口')
+    await expect(page.getByRole('cell', { name: '31%' }).locator(':focus')).toBeFocused()
+    await expect(page.getByRole('button', { name: /Anthropic.*额度详情/ })).toHaveAttribute('aria-expanded', 'false')
+  })
+  test('provider details keep a disabled guard and prefer reported utilization to opaque quantities', async ({
+    page,
+  }) => {
+    const [, account] = allowanceTargets()
+    const base = { kind: 'quota_window', guarded: false, forecast: { status: 'unknown' } }
+    const allowances = [
+      { ...base, key: 'bucket:A', label: 'Shared quota', remaining: { value: 0, unit: 'unknown' }, used_percent: 50 },
+      { ...base, key: 'weekly', label: 'Weekly (disabled)', guarded: true, condition: 'tight', used_percent: 95 },
+    ]
+    const target = { ...account, snapshot: { ...account.snapshot, allowances } }
+    await page.route('**/api/v1/provider-allowances', (route) => route.fulfill({ json: { data: [target] } }))
+    await page.goto('/admin/providers/anthropic?view=allowance')
+    const main = page.getByRole('main')
+    await expect(main.getByText('Shared quota', { exact: true })).toBeVisible()
+    await expect(main).toContainText('剩余 50%')
+    await expect(main.getByText('每周窗口（已禁用）')).toBeVisible()
+    await expect(main.getByText('耗尽时暂停此供应商', { exact: true })).toBeVisible()
+    await expect(main.getByRole('progressbar', { name: /每周窗口/ })).toHaveCount(0)
   })
   test('a model outage does not change the healthy account window on the same connection', async ({ page }) => {
     const [, account, , model] = allowanceTargets()

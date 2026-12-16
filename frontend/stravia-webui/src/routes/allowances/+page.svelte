@@ -5,9 +5,9 @@ import { page } from '$app/state'
 import { createResourceSearch } from '#lib/resource-search.svelte.js'
 import ResourceToolbar from '#lib/components/resource-toolbar.svelte'
 import ProviderMark from '#lib/components/provider-mark.svelte'
-import { Checkbox } from '#lib/components/ui/checkbox/index.js'
+import { allowanceMatrix } from '#lib/provider-allowance-matrix.js'
 import RequestFailure from '#lib/components/request-failure.svelte'
-import { onMount, tick } from 'svelte'
+import { onMount } from 'svelte'
 import { useQueryClient } from '@tanstack/svelte-query'
 import ChevronDownIcon from '@lucide/svelte/icons/chevron-down'
 import ChevronRightIcon from '@lucide/svelte/icons/chevron-right'
@@ -32,24 +32,27 @@ import { formatDate, formatLogTime, formatMonthDay, formatTime } from '#lib/form
 import { localeState } from '#lib/localization.svelte.js'
 import { verificationLinks } from '#lib/provider-account-hold.js'
 import {
+  allowanceDisplayKind,
   allowanceLabel,
+  allowancePeriod,
+  allowanceReading,
   allowanceStateOptions,
   allowanceStatus,
   allowanceTime,
   allowanceWindowAlert,
   allowanceErrorMessage,
   allowanceRefreshFailure,
-  usedPercent,
-  formatAllowanceAmount,
   formatAllowancePercent,
 } from '#lib/provider-allowance-format.js'
 import { ProviderAllowanceRead, type AllowanceRow } from '#lib/provider-allowance-read.svelte.js'
 import type { ProviderAllowanceReadEntry } from '#lib/provider-allowance-read.js'
 import {
+  allowanceSpecialState,
   effectiveAllowanceCondition,
   forecastBucket,
   nextRelevantResetAt,
-  remainingPercent,
+  projectedRemainingPercent,
+  type AllowanceWindow,
   summarizeAllowance,
   summarizeForecast,
   usableRemainingPercent,
@@ -100,7 +103,6 @@ interface AllowancesSnapshot {
   freshnessFilter: 'all' | ProviderAllowanceStatus
   expandedProviderIds: string[]
   order: string
-  expanded: boolean
 }
 
 interface AllowancesPersistedFilters {
@@ -142,8 +144,6 @@ const expandedProviderIds = new SvelteSet<string>()
 const focusedProvider = $derived(page.url.searchParams.get('provider'))
 let order = $state('risk')
 let filtersOpen = $state(false)
-// 旧矩阵书签直接展开所有窗口，不再维护另一套工作区。
-let showAllWindows = $state(page.url.searchParams.get('view') === 'matrix')
 let focusedExpanded = $derived(Boolean(focusedProvider))
 let timelineExpanded = $state(false)
 let exhaustedOpen = $state(false)
@@ -159,11 +159,9 @@ snapshot<AllowancesSnapshot>({
     freshnessFilter,
     expandedProviderIds: [...expandedProviderIds],
     order,
-    expanded: showAllWindows,
   }),
   restore: (value) => {
     order = value.order
-    showAllWindows = value.expanded
 
     catalogFilter = value.catalogFilter
     conditionFilter = value.conditionFilter
@@ -203,7 +201,9 @@ function visibleEntry({ entry, summary }: AllowanceRow, condition: 'all' | Allow
   const allowances = entry.snapshot?.allowances ?? []
   if (condition === 'all' || !entry.snapshot) return { ...entry, summary, allowances }
   // 条件筛选只比较账户窗口；模型不参与账户汇总、守护或重置定位。
-  const matched = allowances.filter((item) => effectiveAllowanceCondition(item) === condition)
+  const matched = allowances.filter(
+    (item) => !allowanceSpecialState(item) && effectiveAllowanceCondition(item) === condition,
+  )
   return {
     ...entry,
     allowances: matched,
@@ -215,6 +215,13 @@ function visibleEntry({ entry, summary }: AllowanceRow, condition: 'all' | Allow
     }),
   }
 }
+const periods = $derived({
+  '5h': m.allowances_period_five_hour(),
+  daily: m.allowances_period_daily(),
+  weekly: m.allowances_period_weekly(),
+  monthly: m.allowances_period_monthly(),
+  billing_cycle: m.allowances_label_billing_cycle(),
+})
 const search = createResourceSearch({
   scope: () => 'admin/providers/allowances',
   rows: () => {
@@ -236,7 +243,12 @@ const search = createResourceSearch({
       target.catalog_provider_id,
       target.channel,
       allowanceStatus(summary).label,
-      ...summary.windows.map(({ item, model }) => (model ?? '') + ' ' + allowanceLabel(item)),
+      ...summary.windows.map(({ item, model }) => {
+        const slot = allowancePeriod(item)
+        const label = `${model ?? ''} ${allowanceLabel(item)}`
+        if (slot) return `${label} ${slot.pool ?? ''} ${slot.period} ${periods[slot.period]}`
+        return allowanceDisplayKind(item) === 'unlimited' ? `${label} ${m.allowances_unlimited()}` : label
+      }),
     ].join(' '),
   filters: () => [
     { id: 'state', label: m.common_status(), options: allowanceStateOptions(), values: (row) => row.summary.state },
@@ -316,13 +328,17 @@ const modelOnly = $derived(
   visibleProviders.length > 0 &&
     visibleProviders.every((provider) => !provider.allowances.length && provider.summary.windows.length > 0),
 )
-const visibleAllowances = $derived(
-  visibleProviders.flatMap(({ snapshot, allowances, checkError, refreshError }) =>
-    snapshot?.status !== 'fresh' || snapshot.error || checkError || refreshError || readState.loadError
-      ? []
-      : allowances.map((allowance) => ({ snapshot, allowance })),
-  ),
-)
+const visibleAllowances = $derived.by(() => {
+  const active: VisibleAllowance[] = []
+  if (readState.loadError) return active
+  for (const { snapshot, allowances, checkError, refreshError } of visibleProviders) {
+    if (snapshot?.status !== 'fresh' || snapshot.error || checkError || refreshError) continue
+    for (const allowance of allowances) {
+      if (!allowanceSpecialState(allowance)) active.push({ snapshot, allowance })
+    }
+  }
+  return active
+})
 const valueModeLabel = $derived(valueMode === 'used' ? m.allowances_used() : m.allowances_remaining())
 const overallCondition = $derived(
   worstAllowanceCondition(visibleAllowances.map(({ allowance }) => effectiveAllowanceCondition(allowance))),
@@ -361,11 +377,7 @@ const timelinePreview = $derived(
 const displayedTimeline = $derived(timelineExpanded ? futureTimeline : timelinePreview)
 const highlightedAllowanceId = $derived.by(() => {
   const id = hoveredAllowanceId ?? focusedAllowanceId
-  return displayedTimeline.some(
-    ({ snapshot, allowance }) => allowanceElementId(snapshot.provider_id, allowance.key) === id,
-  )
-    ? id
-    : null
+  return displayedTimeline.some(({ allowance }) => windowIds.get(allowance) === id) ? id : null
 })
 const nextResetAt = $derived(nextRelevantResetAt(visibleAllowances.map(({ allowance }) => allowance)))
 const emptyWindows = $derived.by(() =>
@@ -393,15 +405,29 @@ const latestFetchedAt = $derived.by(() => {
   return timestamps.at(-1)
 })
 
-function allowanceElementId(providerId: string, key: string): string {
-  return `allowance-${encodeURIComponent(providerId)}:${encodeURIComponent(key)}`
+function allowancePrefix(providerId: string): string {
+  return `allowance-${encodeURIComponent(providerId)}:`
 }
 
-async function locateAllowance(id: string): Promise<void> {
-  if (!document.getElementById(id) && !showAllWindows) {
-    showAllWindows = true
-    await tick()
+// 不同计量可共用守护键。用单位、币种保持刷新后的定位，只有仍然重名时才依赖上游顺序。
+const windowIds = $derived.by(() => {
+  const ids = new SvelteMap<Allowance, string>()
+  for (const { target, snapshot } of entries) {
+    if (!snapshot) continue
+    const prefix = allowancePrefix(target.provider_id)
+    const counts = new SvelteMap<string, number>()
+    for (const item of snapshot.allowances) {
+      const amount = item.limit ?? item.remaining ?? item.used
+      const identity = `${encodeURIComponent(item.key)}:${encodeURIComponent(amount?.unit ?? '')}:${encodeURIComponent(amount?.currency ?? '')}`
+      const occurrence = counts.get(identity) ?? 0
+      counts.set(identity, occurrence + 1)
+      ids.set(item, `${prefix}${identity}:${occurrence}`)
+    }
   }
+  return ids
+})
+
+function locateAllowance(id: string): void {
   const target = document.getElementById(id)
   if (!target) return
   hoveredAllowanceId = null
@@ -587,29 +613,6 @@ function forecastItemCopy(item: VisibleAllowance): string {
       })
 }
 
-// 账户余额本身就是剩余金额，没有可对照的上限，不随剩余/已用切换
-function modePercent(allowance: Allowance): number | undefined {
-  if (allowance.kind === 'balance') return undefined
-  return valueMode === 'used' ? usedPercent(allowance) : remainingPercent(allowance)
-}
-
-// Keep a reported percentage as the primary reading. For amount-based credit pools,
-// the meter can show the calculated percentage without hiding the actual quota.
-function creditQuotaLimit(allowance: Allowance) {
-  if (allowance.kind !== 'balance' && allowance.used_percent == null && allowance.limit?.unit === 'credits') {
-    return allowance.limit
-  }
-}
-
-function valueDisplay(allowance: Allowance): string {
-  const amount = allowance.kind === 'balance' || valueMode === 'remaining' ? allowance.remaining : allowance.used
-  const limit = creditQuotaLimit(allowance)
-  if (limit) return formatAllowanceAmount(amount, localeState.current, limit)
-  const percent = modePercent(allowance)
-  if (percent != null) return formatAllowancePercent(percent, localeState.current)
-  return formatAllowanceAmount(amount, localeState.current)
-}
-
 function meterToneClass(condition: AllowanceCondition | undefined): string {
   switch (condition) {
     case 'exhausted':
@@ -658,21 +661,21 @@ function triggeredSuspension(provider: VisibleProvider, allowance: Allowance): b
   {/if}
 {/snippet}
 
-{#snippet allowanceValue(allowance: Allowance, className: string)}
-  {@const condition = effectiveAllowanceCondition(allowance)}
+{#snippet allowanceValue(allowance: Allowance, value: string, historical: boolean)}
+  {@const special = allowanceSpecialState(allowance)}
+  {@const muted = historical || special === 'disabled'}
+  {@const condition = historical || special ? undefined : effectiveAllowanceCondition(allowance)}
   <span
     class={cn(
       'font-technical inline-flex items-center gap-1.5 tabular-nums',
-      creditQuotaLimit(allowance) ? 'min-w-0 whitespace-normal' : 'whitespace-nowrap',
-      conditionTextClass(condition),
-      className,
+      'min-w-0 whitespace-normal wrap-anywhere',
+      muted ? 'text-muted-foreground' : conditionTextClass(condition),
     )}>
-    {@render conditionMark(condition)}{valueDisplay(allowance)}
+    {@render conditionMark(condition)}{value}
   </span>
 {/snippet}
 
-{#snippet allowanceMeter(allowance: Allowance, className: string, decorative: boolean)}
-  {@const percent = modePercent(allowance)}
+{#snippet allowanceMeter(allowance: Allowance, percent: number | undefined, className: string, decorative: boolean)}
   {#if percent != null}
     <Progress
       value={Math.min(100, Math.max(0, percent))}
@@ -682,7 +685,78 @@ function triggeredSuspension(provider: VisibleProvider, allowance: Allowance): b
   {/if}
 {/snippet}
 
-{#snippet allowanceChips(provider: VisibleProvider)}
+{#snippet windowReading(provider: VisibleProvider, window: AllowanceWindow, standalone: boolean)}
+  {@const { item, model } = window}
+  {@const historical = provider.summary.state === 'stale'}
+  {@const special = allowanceSpecialState(item)}
+  {@const muted = historical || special === 'disabled'}
+  {@const readingValue = allowanceReading(item, valueMode, localeState.current)}
+  {@const id = model ? undefined : windowIds.get(item)}
+  <div
+    {id}
+    tabindex="-1"
+    onfocus={() => (focusedAllowanceId = id ?? null)}
+    onblur={() => (focusedAllowanceId = null)}
+    data-highlighted={highlightedAllowanceId === id ? 'true' : undefined}
+    class={cn(
+      'flex min-w-0 scroll-m-4 flex-col gap-1 rounded-sm',
+      muted && 'text-muted-foreground',
+      highlightedAllowanceId === id && 'bg-accent ring-2 ring-primary ring-offset-2 ring-offset-background',
+    )}>
+    <div class="flex min-w-0 flex-wrap items-baseline justify-end gap-x-2 gap-y-0.5">
+      {#if standalone}
+        <span class="me-auto min-w-0 text-xs wrap-anywhere">
+          {model ? `${model} · ${allowanceLabel(item)}` : allowanceLabel(item)}
+        </span>
+      {/if}
+      <span
+        class={cn(
+          'font-technical inline-flex min-w-0 flex-wrap items-center justify-end gap-1 text-right text-sm font-semibold tabular-nums wrap-anywhere',
+          !historical && !special && conditionTextClass(effectiveAllowanceCondition(item)),
+        )}>
+        {#if !model && provider.snapshot?.guard_supported && item.guarded}
+          <ShieldCheckIcon class="size-3 shrink-0 text-primary" aria-hidden="true" />
+          <span class="sr-only">{m.allowances_guard_enabled()}</span>
+        {/if}
+        {readingValue.value}
+      </span>
+    </div>
+    {#if !muted}{@render allowanceMeter(item, readingValue.percent, 'w-full h-1', true)}{/if}
+  </div>
+{/snippet}
+
+{#snippet windowAlert(window: AllowanceWindow, label?: string)}
+  {@const alert = allowanceWindowAlert(window)}
+  {#if alert}
+    <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted-foreground">
+      {#if label}<span class="font-medium text-foreground wrap-anywhere">{label}</span>{/if}
+      <StatusIndicator compact {...alert} />
+      {#if window.item.reset_at != null}
+        <span>{m.allowances_reset_at({ time: allowanceTime(window.item.reset_at) })}</span>
+      {/if}
+    </div>
+  {/if}
+{/snippet}
+
+{#snippet readingList(provider: VisibleProvider, windows: AllowanceWindow[], showAlerts: boolean, label?: string)}
+  {#if windows.length}
+    <ul
+      aria-label={label}
+      class={cn(
+        'grid min-w-0 grid-cols-1 gap-x-5 gap-y-3 not-first:border-t not-first:pt-3',
+        !label && windows.length > 1 ? '@sm:grid-cols-[repeat(auto-fill,11.5rem)]' : 'max-w-[34.5rem]',
+      )}>
+      {#each windows as window (window.model ? window.item : windowIds.get(window.item))}
+        <li class="flex min-w-0 flex-col gap-1.5">
+          {@render windowReading(provider, window, true)}
+          {#if showAlerts && window.risk}{@render windowAlert(window)}{/if}
+        </li>
+      {/each}
+    </ul>
+  {/if}
+{/snippet}
+
+{#snippet allowanceChips(provider: VisibleProvider, matrix: ReturnType<typeof allowanceMatrix>)}
   {@const providerId = provider.target.provider_id}
   {#if provider.pending}
     <div class="flex min-h-10 items-center" data-testid={`allowance-loading-${providerId}`}>
@@ -705,65 +779,83 @@ function triggeredSuspension(provider: VisibleProvider, allowance: Allowance): b
       <span class="text-sm text-muted-foreground">{m.allowances_not_checked_yet()}</span>
     </div>
   {:else if provider.summary.windows.length}
-    {@const windows = provider.summary.windows}
-    {@const displayAll = showAllWindows || focusedProvider}
-    {@const historical = provider.summary.state === 'stale'}
-    <ul
-      class={cn('grid min-w-0 grid-cols-1 gap-x-5 gap-y-3', displayAll && '@md:grid-cols-[repeat(auto-fill,11.5rem)]')}>
-      {#each displayAll ? windows : windows.slice(0, 1) as window (JSON.stringify([window.model, window.item.key]))}
-        {@const { item: allowance, model } = window}
-        {@const alert = !historical && allowanceWindowAlert(window)}
-        {@const id = model ? undefined : allowanceElementId(providerId, allowance.key)}
-        <li
-          {id}
-          tabindex="-1"
-          onfocus={() => (focusedAllowanceId = id ?? null)}
-          onblur={() => (focusedAllowanceId = null)}
-          data-highlighted={highlightedAllowanceId === id ? 'true' : undefined}
-          class={cn(
-            'flex min-w-0 scroll-m-4 flex-col gap-1.5 rounded-sm',
-            highlightedAllowanceId === id && 'bg-accent ring-2 ring-primary ring-offset-2 ring-offset-background',
-          )}>
-          <div
-            class={cn(
-              'flex min-w-0 flex-wrap items-baseline justify-between gap-x-2 gap-y-1',
-              historical && 'text-muted-foreground',
-            )}>
-            <span class="flex min-w-0 items-center gap-1 text-xs wrap-anywhere">
-              <span>
-                {#if model}{model} ·
-                {/if}{allowanceLabel(allowance)}
-              </span>
-              {#if !model && provider.snapshot?.guard_supported && allowance.guarded}
-                <ShieldCheckIcon class="size-3 shrink-0 text-primary" aria-hidden="true" />
-                <span class="sr-only">{m.allowances_guard_enabled()}</span>
+    <div class="@container grid min-w-0 gap-2">
+      {#if matrix.rows.length}
+        {@const many = matrix.columns.length > 2}
+        <div class={cn('min-w-0', many ? 'max-w-[46rem]' : 'max-w-[34.5rem]')}>
+          <Table.Root class={cn('table-fixed', many && 'block @xl:table')} aria-label={m.allowances_matrix_title()}>
+            <Table.Header class={many ? 'sr-only @xl:not-sr-only' : undefined}>
+              <Table.Row class="hover:bg-transparent">
+                <Table.Head
+                  scope="col"
+                  class={cn('h-6 ps-0 text-xs text-muted-foreground', many ? 'w-[23%]' : 'w-[36%]')}>
+                  {valueModeLabel}
+                </Table.Head>
+                {#each matrix.columns as period (period)}
+                  <Table.Head
+                    scope="col"
+                    class="h-6 px-1 text-end text-xs whitespace-normal text-muted-foreground @md:px-2">
+                    {periods[period]}
+                  </Table.Head>
+                {/each}
+              </Table.Row>
+            </Table.Header>
+            <Table.Body class={many ? 'block @xl:table-row-group' : undefined}>
+              {#each matrix.rows as row (row.id)}
+                <Table.Row
+                  class={cn(
+                    'border-border/50 hover:bg-transparent',
+                    many && 'grid @xl:table-row',
+                    many && (matrix.columns.length === 4 ? 'grid-cols-2 @sm:grid-cols-4' : 'grid-cols-3'),
+                    matrix.columns.length === 5 && '@sm:grid-cols-5',
+                  )}>
+                  <Table.Head
+                    scope="row"
+                    class="col-span-full h-auto py-2 ps-0 pe-1 text-xs whitespace-normal wrap-anywhere @md:text-sm">
+                    {row.name ?? m.allowances_primary_pool()}
+                  </Table.Head>
+                  {#each matrix.columns as period (period)}
+                    {@const window = row.cells[period]}
+                    <Table.Cell class="px-1 py-2 text-end whitespace-normal @md:px-2">
+                      {#if many}
+                        <span aria-hidden="true" class="block text-xs text-muted-foreground @xl:hidden">
+                          {periods[period]}
+                        </span>
+                      {/if}
+                      {#if window}
+                        {@render windowReading(provider, window, false)}
+                      {:else}<span class="text-muted-foreground">—</span>{/if}
+                    </Table.Cell>
+                  {/each}
+                </Table.Row>
+              {/each}
+            </Table.Body>
+          </Table.Root>
+        </div>
+        {#if matrix.alertCount}
+          {#each matrix.rows as row (row.id)}
+            {#each matrix.columns as period (period)}
+              {@const window = row.cells[period]}
+              {#if window?.risk}
+                {@render windowAlert(window, `${row.name ?? m.allowances_primary_pool()} · ${periods[period]}`)}
               {/if}
-            </span>
-            <span
-              class={cn(
-                'font-technical text-sm font-semibold leading-4 wrap-anywhere tabular-nums',
-                alert && (alert.tone === 'error' ? 'text-destructive' : 'text-warning'),
-              )}>
-              {valueDisplay(allowance)}
-            </span>
-          </div>
-          {#if !historical}
-            {@render allowanceMeter(allowance, 'w-full h-1', true)}
-            {#if alert || allowance.reset_at != null}
-              <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-xs text-muted-foreground">
-                {#if alert}<StatusIndicator compact {...alert} />{/if}
-                {#if allowance.reset_at != null}<span>
-                    {m.allowances_reset_at({ time: allowanceTime(allowance.reset_at) })}
-                  </span>{/if}
-              </div>
-            {/if}
-          {/if}
-        </li>
-      {/each}
-    </ul>
-    {#if !displayAll && windows.length > 1}
-      <span class="mt-1 block text-xs text-muted-foreground">{m.allowances_more({ count: windows.length - 1 })}</span>
-    {/if}
+            {/each}
+          {/each}
+        {/if}
+      {/if}
+      {@render readingList(provider, matrix.singles, matrix.alertCount > 0)}
+      {@render readingList(provider, matrix.measured, matrix.alertCount > 0, m.allowances_measured())}
+      {@render readingList(provider, matrix.balances, matrix.alertCount > 0, m.allowances_balances())}
+      {#if matrix.hiddenModels}
+        <Button
+          variant="link"
+          size="sm"
+          class="relative z-10 justify-self-start px-0"
+          onclick={() => setProviderExpanded(providerId, true)}>
+          {m.allowances_more_models({ count: matrix.hiddenModels })}
+        </Button>
+      {/if}
+    </div>
   {:else if provider.summary.state === 'unknown'}
     <span class="text-sm text-muted-foreground">{m.allowances_condition_unknown()}</span>
   {/if}
@@ -888,6 +980,21 @@ function triggeredSuspension(provider: VisibleProvider, allowance: Allowance): b
   </span>
 {/snippet}
 
+{#snippet windowForecast(item: Allowance)}
+  {@const projected = projectedRemainingPercent(item)}
+  {#if forecastBucket(item) === 'will_exhaust'}
+    <span class="text-xs text-warning">
+      {item.forecast.exhausts_at == null
+        ? m.allowances_forecast_will_exhaust()
+        : m.allowances_depleted_by({ time: allowanceTime(item.forecast.exhausts_at) })}
+    </span>
+  {:else if projected != null}
+    <span class="text-xs text-muted-foreground">
+      {m.allowances_projected({ value: formatAllowancePercent(projected, localeState.current) })}
+    </span>
+  {/if}
+{/snippet}
+
 {#snippet allowanceDetailTable(provider: VisibleProvider)}
   {@const snapshot = provider.snapshot}
   {@const guardSnapshot = snapshot?.guard_supported ? snapshot : undefined}
@@ -909,8 +1016,10 @@ function triggeredSuspension(provider: VisibleProvider, allowance: Allowance): b
       </Table.Row>
     </Table.Header>
     <Table.Body class="block @2xl:table-row-group">
-      {#each provider.allowances as allowance (allowance.key)}
+      {#each provider.allowances as allowance (windowIds.get(allowance))}
         {@const triggered = triggeredSuspension(provider, allowance)}
+        {@const historical = provider.summary.state === 'stale'}
+        {@const readingValue = allowanceReading(allowance, valueMode, localeState.current)}
         <Table.Row
           class={cn(
             'grid grid-cols-[minmax(0,1fr)_auto] items-center py-1 last:border-b-0 hover:bg-muted/30 @2xl:table-row @2xl:h-8 @2xl:py-0',
@@ -920,6 +1029,7 @@ function triggeredSuspension(provider: VisibleProvider, allowance: Allowance): b
             <div class="flex min-w-0 flex-wrap items-center gap-2">
               <span class="min-w-0 break-words font-medium">{allowanceLabel(allowance)}</span>
               {#if triggered}<Badge variant="outline">{m.allowances_suspension_trigger()}</Badge>{/if}
+              {#if !historical && !allowanceSpecialState(allowance)}{@render windowForecast(allowance)}{/if}
               {#if allowance.reset_at != null}
                 <span class="font-technical text-xs text-muted-foreground tabular-nums @2xl:hidden">
                   {m.allowances_reset_at({ time: resetDisplay(allowance) })}
@@ -929,8 +1039,13 @@ function triggeredSuspension(provider: VisibleProvider, allowance: Allowance): b
           </Table.Cell>
           <Table.Cell class="py-1">
             <div class="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
-              {@render allowanceValue(allowance, 'min-w-[4.5rem]')}
-              {@render allowanceMeter(allowance, 'hidden w-16 @md:block', false)}
+              {@render allowanceValue(allowance, readingValue.value, historical)}
+              {#if !historical}{@render allowanceMeter(
+                  allowance,
+                  readingValue.percent,
+                  'hidden w-16 @md:block',
+                  false,
+                )}{/if}
             </div>
           </Table.Cell>
           <Table.Cell class="font-technical hidden py-1 text-muted-foreground tabular-nums @2xl:table-cell">
@@ -953,6 +1068,7 @@ function triggeredSuspension(provider: VisibleProvider, allowance: Allowance): b
   {@const presentation = snapshot ? rowStatusPresentation(snapshot, accountHold) : undefined}
   {@const refreshingProvider = provider.refreshing}
   {@const expanded = focusedProvider ? focusedExpanded : expandedProviderIds.has(providerId)}
+  {@const matrix = allowanceMatrix(provider.summary, expanded || Boolean(focusedProvider || search.view.query))}
   {@const hasVerificationPanel =
     Boolean(accountHold) || (!provider.credentialInvalid && snapshot?.error?.category === 'verification_required')}
   {@const hasInlineAlerts = provider.credentialInvalid || (!hasVerificationPanel && Boolean(snapshot?.error))}
@@ -966,9 +1082,9 @@ function triggeredSuspension(provider: VisibleProvider, allowance: Allowance): b
     <Collapsible.Root open={expanded} onOpenChange={(open: boolean) => setProviderExpanded(providerId, open)}>
       <div
         class={cn(
-          'relative grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 gap-y-2.5 px-1 py-3.5 @md:px-3 transition-colors duration-[140ms] hover:bg-muted/30 @2xl:grid-cols-[minmax(14rem,38%)_minmax(0,1fr)_auto]',
+          'relative grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 gap-y-2.5 px-1 py-3.5 @md:px-3 transition-colors duration-[140ms] hover:bg-muted/30 @2xl:grid-cols-[minmax(14rem,38%)_minmax(0,1fr)_auto] @2xl:items-start',
           expanded ? 'rounded-t-lg bg-muted/20' : 'rounded-lg',
-          highlightedAllowanceId?.startsWith(allowanceElementId(providerId, '')) && 'bg-accent/40',
+          highlightedAllowanceId?.startsWith(allowancePrefix(providerId)) && 'bg-accent/40',
         )}>
         <div class="flex min-w-0 items-start gap-2.5">
           <ProviderMark
@@ -979,7 +1095,7 @@ function triggeredSuspension(provider: VisibleProvider, allowance: Allowance): b
             <h3 class="min-w-0 w-full font-semibold wrap-anywhere">
               <!-- 伸展命中区让整行可点击展开；行内其他控件以 z-10 浮于其上 -->
               <Collapsible.Trigger
-                class="flex min-w-0 cursor-pointer items-center gap-1 rounded-sm text-start after:absolute after:inset-0 after:content-['']"
+                class="flex min-w-0 cursor-pointer items-center gap-1 rounded-sm text-start after:absolute after:inset-0 after:z-1 after:content-['']"
                 aria-label={m.allowances_provider_details({ provider: provider.target.provider_name || providerId })}>
                 {provider.target.provider_name || providerId}
                 <ChevronRightIcon
@@ -990,6 +1106,24 @@ function triggeredSuspension(provider: VisibleProvider, allowance: Allowance): b
                   aria-hidden="true" />
               </Collapsible.Trigger>
             </h3>
+            {#if snapshot?.plan_label || matrix.alertCount}
+              <div class="flex w-full min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
+                {#if snapshot?.plan_label}
+                  <span
+                    class="wrap-anywhere"
+                    data-testid={`allowance-plan-${providerId}`}
+                    aria-label={m.allowances_plan({ plan: snapshot.plan_label })}>
+                    {snapshot.plan_label}
+                  </span>
+                {/if}
+                {#if matrix.alertCount}
+                  <StatusIndicator
+                    compact
+                    label={m.allowances_alert_count({ count: matrix.alertCount })}
+                    tone={provider.summary.windows[0].risk === 3 ? 'error' : 'warning'} />
+                {/if}
+              </div>
+            {/if}
             {#if !provider.credentialInvalid}
               <Button
                 variant="link"
@@ -1033,8 +1167,8 @@ function triggeredSuspension(provider: VisibleProvider, allowance: Allowance): b
             {/if}
           </div>
         </div>
-        <div class="col-span-2 min-w-0 ps-10 @2xl:col-span-1 @2xl:col-start-2 @2xl:row-start-1 @2xl:ps-0">
-          {@render allowanceChips(provider)}
+        <div class="col-span-2 min-w-0 @2xl:col-span-1 @2xl:col-start-2 @2xl:row-start-1">
+          {@render allowanceChips(provider, matrix)}
         </div>
         <Button
           size="icon"
@@ -1066,7 +1200,7 @@ function triggeredSuspension(provider: VisibleProvider, allowance: Allowance): b
             <div class="grid gap-2 pt-2.5">{@render providerExpandedAlerts(provider)}</div>
           {/if}
           <Collapsible.Root>
-            {#if snapshot?.account_label || snapshot?.plan_label || snapshot?.resets?.grants.length}
+            {#if snapshot?.account_label || snapshot?.resets?.grants.length}
               <div class="flex min-h-10 min-w-0 items-center gap-2">
                 <div class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
                   {#if snapshot.account_label}
@@ -1076,13 +1210,6 @@ function triggeredSuspension(provider: VisibleProvider, allowance: Allowance): b
                         {snapshot.account_label}
                       </dd>
                     </dl>
-                  {/if}
-                  {#if snapshot.plan_label}
-                    <span
-                      data-testid={`allowance-plan-${providerId}`}
-                      aria-label={m.allowances_plan({ plan: snapshot.plan_label })}>
-                      {snapshot.plan_label}
-                    </span>
                   {/if}
                 </div>
                 {#if snapshot?.resets && snapshot.resets.grants.length > 0}
@@ -1234,7 +1361,9 @@ function triggeredSuspension(provider: VisibleProvider, allowance: Allowance): b
                 aria-label={m.allowances_show_model_allowances({ provider: provider.target.provider_name })}>
                 {m.allowances_model_allowances()}<ChevronDownIcon class="size-3.5" />
               </Collapsible.Trigger>
-              <Collapsible.Content class="mt-2 max-w-2xl">{@render modelRows(snapshot.models)}</Collapsible.Content>
+              <Collapsible.Content class="mt-2 max-w-2xl">
+                {@render modelRows(snapshot.models, provider.summary.state === 'stale')}
+              </Collapsible.Content>
             </Collapsible.Root>
           {/if}
         </Collapsible.Content>
@@ -1243,12 +1372,19 @@ function triggeredSuspension(provider: VisibleProvider, allowance: Allowance): b
   </li>
 {/snippet}
 
-{#snippet compactAllowanceRows(allowances: Allowance[])}
+{#snippet compactAllowanceRows(allowances: Allowance[], historical: boolean)}
   <div class="grid gap-2">
-    {#each allowances as allowance (allowance.key)}
+    {#each allowances as allowance (allowance)}
       <div class="grid gap-2 rounded-md border bg-muted/20 p-3 text-sm sm:grid-cols-[minmax(0,1fr)_auto_auto]">
-        <span class="font-medium">{allowanceLabel(allowance)}</span>
-        {@render allowanceValue(allowance, '')}
+        <div class="grid min-w-0 gap-1 wrap-anywhere">
+          <span class="font-medium">{allowanceLabel(allowance)}</span>
+          {#if !historical && !allowanceSpecialState(allowance)}{@render windowForecast(allowance)}{/if}
+        </div>
+        {@render allowanceValue(
+          allowance,
+          allowanceReading(allowance, valueMode, localeState.current).value,
+          historical,
+        )}
         <span class="font-technical text-muted-foreground tabular-nums">
           {allowance.reset_at != null ? m.allowances_reset_at({ time: resetDisplay(allowance) }) : '–'}
         </span>
@@ -1257,12 +1393,12 @@ function triggeredSuspension(provider: VisibleProvider, allowance: Allowance): b
   </div>
 {/snippet}
 
-{#snippet modelRows(models: ModelAllowance[])}
+{#snippet modelRows(models: ModelAllowance[], historical: boolean)}
   <Accordion.Root type="multiple" class="grid gap-2">
     {#each models as model (model.model)}
       <Accordion.Item value={model.model}>
         <Accordion.Trigger><span class="min-w-0 break-all">{model.model}</span></Accordion.Trigger>
-        <Accordion.Content>{@render compactAllowanceRows(model.allowances)}</Accordion.Content>
+        <Accordion.Content>{@render compactAllowanceRows(model.allowances, historical)}</Accordion.Content>
       </Accordion.Item>
     {/each}
   </Accordion.Root>
@@ -1435,13 +1571,8 @@ function triggeredSuspension(provider: VisibleProvider, allowance: Allowance): b
             {#if hasFilters}<Button variant="link" size="xs" onclick={resetFilters}>{m.resource_reset()}</Button>{/if}
           </div>
         {/if}
-        <div class="flex min-w-0 flex-auto flex-wrap items-center justify-between gap-3 @3xl:justify-end">
-          {#if !focusedProvider}
-            <label class="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
-              <Checkbox bind:checked={showAllWindows} />{m.allowances_expand()}
-            </label>
-          {/if}
-          <Tabs.Root class={focusedProvider ? 'ms-auto' : undefined} bind:value={() => valueMode, changeValueMode}>
+        <div class="ms-auto">
+          <Tabs.Root bind:value={() => valueMode, changeValueMode}>
             <Tabs.List aria-label={m.allowances_value_mode()}>
               <Tabs.Trigger value="remaining">{m.allowances_remaining()}</Tabs.Trigger>
               <Tabs.Trigger value="used">{m.allowances_used()}</Tabs.Trigger>
@@ -1522,7 +1653,7 @@ function triggeredSuspension(provider: VisibleProvider, allowance: Allowance): b
                       <Collapsible.Content>
                         <!-- 汇总只定位例外：明细按需展开，不复制矩阵内容 -->
                         <ul class="mt-1 grid gap-1 text-sm" data-testid="allowance-empty-windows">
-                          {#each emptyWindows as item (`${item.snapshot.provider_id}:${item.allowance.key}`)}
+                          {#each emptyWindows as item (windowIds.get(item.allowance))}
                             <li>
                               {item.snapshot.provider_name} · {allowanceLabel(item.allowance)}
                               {#if item.allowance.reset_at != null}
@@ -1555,8 +1686,8 @@ function triggeredSuspension(provider: VisibleProvider, allowance: Allowance): b
                 <p class="text-sm text-muted-foreground">{m.allowances_timeline_preview_empty()}</p>
               {:else}
                 <ol aria-label={m.allowances_timeline_title()}>
-                  {#each displayedTimeline as item, index (`${item.snapshot.provider_id}:${item.allowance.key}`)}
-                    {@const id = allowanceElementId(item.snapshot.provider_id, item.allowance.key)}
+                  {#each displayedTimeline as item, index (windowIds.get(item.allowance))}
+                    {@const id = windowIds.get(item.allowance)!}
                     {@const startsDay =
                       index === 0 ||
                       formatDate(item.allowance.reset_at, localeState.current) !==
@@ -1679,7 +1810,7 @@ function triggeredSuspension(provider: VisibleProvider, allowance: Allowance): b
               {#if forecastSummary.exhaustedItems.length > 0 || forecastSummary.willExhaustItems.length > 0}
                 {#if willExhaustOpen}
                   <ul class="mt-2 grid gap-1 text-sm" data-testid="allowance-forecast-items">
-                    {#each [...forecastSummary.exhaustedItems, ...forecastSummary.willExhaustItems] as item (`${item.snapshot.provider_id}:${item.allowance.key}`)}
+                    {#each [...forecastSummary.exhaustedItems, ...forecastSummary.willExhaustItems] as item (windowIds.get(item.allowance))}
                       <li>{forecastItemCopy(item)}</li>
                     {/each}
                   </ul>
