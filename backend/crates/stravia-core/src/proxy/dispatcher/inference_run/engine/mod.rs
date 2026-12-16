@@ -256,6 +256,7 @@ pub(super) struct GenerationChainRun {
     compaction_source_generation_id: Option<String>,
     vendor_publications: Vec<crate::plugin::VendorPublicationFence>,
     initial_lineage: Option<crate::generation_chain::TurnLineage>,
+    marker_projection: crate::history_marker::MarkerProjection,
 }
 
 struct DispatchContext<'a> {
@@ -402,6 +403,7 @@ struct StandaloneCompactionInput<'a> {
     history_epoch: i64,
     prepared: Option<&'a crate::generation_chain::PreparedCompactionInput>,
     history_boundary_gaps: Vec<usize>,
+    marker_projection: crate::history_marker::MarkerProjection,
     atomic_parent_checkpoint_id: Option<String>,
     compaction_source_generation_id: Option<String>,
     generation_root_id: Option<String>,
@@ -545,6 +547,7 @@ async fn execute_standalone_compaction(input: StandaloneCompactionInput<'_>) -> 
         history_epoch,
         prepared,
         history_boundary_gaps,
+        marker_projection,
         atomic_parent_checkpoint_id,
         compaction_source_generation_id,
         generation_root_id,
@@ -559,6 +562,7 @@ async fn execute_standalone_compaction(input: StandaloneCompactionInput<'_>) -> 
         history_epoch,
         prepared.expect("standalone compaction source was prepared before admission"),
         history_boundary_gaps,
+        marker_projection,
         atomic_parent_checkpoint_id.as_deref(),
         compaction_source_generation_id,
         generation_root_id,
@@ -967,31 +971,33 @@ fn prepare_orchestration<'a>(
         // Generation write's later model legs or upstream stream lifetime.
         drop(discovery_workspace);
         let execution_window = ctx.deadline.remaining();
-        let mut history_boundary_gaps = (0..=request.items.len()).collect::<Vec<_>>();
-        if crate::history_marker::request_needs_marker_resolution(&request) {
-            match crate::history_marker::resolve_request_markers(
-                gw.history_markers.as_ref(),
-                &principal,
-                Arc::make_mut(&mut request),
-            )
-            .await
-            {
-                Ok(resolution) => history_boundary_gaps = resolution.source_item_gaps,
-                Err(error) => {
-                    let response = coded_error_response(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "history_marker_unavailable",
-                        &error.to_string(),
-                    );
-                    return OrchestrationPreparation::Finished(reject_before_admission(
-                        &mut Some(ingress_observer),
-                        "restoration",
-                        "history_marker_unavailable",
-                        response,
-                    ));
+        let (history_boundary_gaps, marker_projection) =
+            if crate::history_marker::request_needs_marker_resolution(&request) {
+                match crate::history_marker::MarkerProjection::resolve(
+                    gw.history_markers.as_ref(),
+                    &principal,
+                    Arc::make_mut(&mut request),
+                )
+                .await
+                {
+                    Ok((resolution, projection)) => (resolution.source_item_gaps, projection),
+                    Err(error) => {
+                        let response = coded_error_response(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "history_marker_unavailable",
+                            &error.to_string(),
+                        );
+                        return OrchestrationPreparation::Finished(reject_before_admission(
+                            &mut Some(ingress_observer),
+                            "restoration",
+                            "history_marker_unavailable",
+                            response,
+                        ));
+                    }
                 }
-            }
-        }
+            } else {
+                ((0..=request.items.len()).collect(), Default::default())
+            };
         if let Err(error) = crate::media::ingest::normalize_shared_request(
             &gw,
             &principal,
@@ -1165,6 +1171,7 @@ fn prepare_orchestration<'a>(
                 history_epoch: epoch,
                 prepared: compact_prepared.as_ref(),
                 history_boundary_gaps,
+                marker_projection,
                 atomic_parent_checkpoint_id: compact_atomic_parent_checkpoint_id,
                 compaction_source_generation_id,
                 generation_root_id,
@@ -1197,6 +1204,7 @@ fn prepare_orchestration<'a>(
             compaction_source_generation_id,
             vendor_publications: Vec::new(),
             initial_lineage,
+            marker_projection,
         };
         if warmup {
             let response =
@@ -1435,7 +1443,7 @@ async fn dispatch_round(
             .await;
         let hook_duration_ms = hook_started.elapsed().as_millis() as u64;
         let request_hook_result = request_hook_result.map(|outcome| {
-            lineage.after_hook(request, &outcome);
+            lineage.after_hook(request, &outcome, &mut generation_chain.marker_projection);
             outcome.control
         });
         if let Some(observer) = observer {
@@ -1679,8 +1687,9 @@ async fn acquire_turn(input: AcquireTurnInput<'_>) -> Result<ModelTurn, RoundOut
     drop(span);
     let turn = first_attempt.map_err(model_turn_execute_failure)?;
     if let Some(write) = generation.write.as_mut() {
-        let mut client_view =
-            crate::history_marker::client_shaped_request(effective_request, write.request());
+        let mut client_view = generation
+            .marker_projection
+            .client_shaped_request(effective_request, write.request());
         run.restore_client_tools(&mut client_view, write.request());
         write.observe_effective(client_view);
     }

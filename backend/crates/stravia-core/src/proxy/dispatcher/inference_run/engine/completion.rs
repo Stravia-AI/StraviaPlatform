@@ -278,6 +278,7 @@ impl PlatformOnlyContinuation {
         context: &CompletionContext,
         ledger: &RunLedger,
         request: &mut AiRequest,
+        marker_projection: &mut crate::history_marker::MarkerProjection,
         run: &mut crate::hook::InferenceRun,
         phase: &mut PhaseTracker,
         ops: &mut super::leg::LegOps<'_>,
@@ -436,6 +437,7 @@ impl PlatformOnlyContinuation {
                 )
             {
                 request.items.drain(..start);
+                marker_projection.trim_prefix(start);
                 result_gap = result_gap.saturating_sub(start);
                 crate::router::clear_previous_response_id(request);
             }

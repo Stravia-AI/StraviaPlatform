@@ -87,6 +87,107 @@ pub struct MarkerResolution {
     pub source_item_gaps: Vec<usize>,
 }
 
+/// 仅在本次执行中保留未展开引用的零宽位置，不写入 IR、提供方请求或历史。
+#[derive(Clone, Debug, Default)]
+pub struct MarkerProjection {
+    // None 仅用于没有解析记录的旧证明回放。有记录但无锚点的引用已被移除。
+    missing: Option<std::sync::Arc<HashMap<String, std::ops::Range<usize>>>>,
+}
+
+impl MarkerProjection {
+    /// 与普通解析共用一次查库，同时记录每个未展开引用所在的执行视图 gap。
+    pub async fn resolve(
+        store: &dyn HistoryMarkerStore,
+        principal: &Principal,
+        request: &mut AiRequest,
+    ) -> Result<(MarkerResolution, Self), HistoryMarkerError> {
+        let mut projection = Self {
+            missing: Some(Default::default()),
+        };
+        let resolution = resolve_markers(store, principal, request, Some(&mut projection)).await?;
+        Ok((resolution, projection))
+    }
+
+    /// 将零宽引用及其可读预览范围投影到编辑后的历史。返回 None 表示引用已移除。
+    pub fn project_gaps(
+        &mut self,
+        mut project: impl FnMut(std::ops::Range<usize>) -> Option<std::ops::Range<usize>>,
+    ) {
+        if let Some(missing) = &mut self.missing {
+            std::sync::Arc::make_mut(missing).retain(|_, span| {
+                if let Some(updated) = project(span.clone()) {
+                    *span = updated;
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+    }
+
+    /// 压缩后的执行窗口从 `start` 开始，旧前缀以及被截断的预览不再有可回投的引用。
+    pub fn trim_prefix(&mut self, start: usize) {
+        self.project_gaps(|span| Some(span.start.checked_sub(start)?..span.end - start));
+    }
+
+    /// 给隐藏轮次复核已登记的 writer 前缀。第 i 项是持久化 gap i 在执行输入中的位置；
+    /// 只在有 Marker 解析记录且所有位置都可证时提供逆映射。
+    pub fn writer_history(
+        &self,
+        model: std::sync::Arc<AiRequest>,
+        writer: &AiRequest,
+        item_gap: usize,
+        writer_gap: usize,
+    ) -> Option<(std::sync::Arc<AiRequest>, usize, Vec<usize>)> {
+        self.missing.as_ref()?;
+        if item_gap > model.items.len() || writer_gap > writer.items.len() {
+            return None;
+        }
+        let mut gaps = Vec::new();
+        let (view, gap) = project_client_shaped_request(
+            model,
+            writer,
+            Some(item_gap),
+            self,
+            Some(writer_gap),
+            Some(&mut gaps),
+        );
+        (gaps.len() == view.items.len() + 1 && gaps.is_sorted()).then_some((view, gap?, gaps))
+    }
+
+    /// 将解析后的执行输入还原为持久化输入，保留可见的 Hook 修改。
+    pub fn client_shaped_request(
+        &self,
+        model: std::sync::Arc<AiRequest>,
+        writer: &AiRequest,
+    ) -> std::sync::Arc<AiRequest> {
+        project_client_shaped_request(model, writer, None, self, None, None).0
+    }
+
+    /// 将同一边界从执行视图投影到持久化视图。多个来源 gap 折叠时仅用原始
+    /// writer 边界决定零宽引用的归属；边界越界或切开同一引用时返回 None。
+    pub fn client_shaped_request_with_boundary(
+        &self,
+        model: std::sync::Arc<AiRequest>,
+        writer: &AiRequest,
+        item_gap: usize,
+        writer_gap: usize,
+    ) -> Option<(std::sync::Arc<AiRequest>, usize)> {
+        if item_gap > model.items.len() || writer_gap > writer.items.len() {
+            return None;
+        }
+        let (view, gap) = project_client_shaped_request(
+            model,
+            writer,
+            Some(item_gap),
+            self,
+            Some(writer_gap),
+            None,
+        );
+        Some((view, gap?))
+    }
+}
+
 pub fn render_history_marker(marker: &HistoryMarker) -> String {
     render_history_marker_reference(&marker.reference)
 }
@@ -1351,6 +1452,7 @@ struct ResolutionContext<'a> {
     cache: &'a mut HashMap<String, Option<ResolvedHistoryMarker>>,
     resolved_items: &'a mut Vec<AiItem>,
     summary: &'a mut MarkerResolution,
+    projection: Option<&'a mut MarkerProjection>,
 }
 
 async fn materialize_parsed_item(
@@ -1367,6 +1469,12 @@ async fn materialize_parsed_item(
         strip_redundant_reasoning_meta(&mut meta);
     }
     let mut remaining_calls = original.tool_calls.take().unwrap_or_default();
+    let standalone_preview = remaining_calls.is_empty()
+        && original.tool_call_id.is_none()
+        && matches!(atoms.split_last(), Some((CarrierAtom::Marker(token), previews))
+            if !previews.is_empty() && previews.iter().all(|atom| matches!(atom,
+                CarrierAtom::Projection { reference, mode: ProjectionMode::Preview, .. }
+                if reference == token)));
     for atom in atoms {
         match atom {
             CarrierAtom::Visible(block) => {
@@ -1420,27 +1528,29 @@ async fn materialize_parsed_item(
                 if !context.seen.insert(reference.clone()) {
                     continue;
                 }
-                let Some(mut marker) =
-                    cached_marker(store, principal, context.cache, &reference).await?
-                else {
-                    continue;
-                };
-                if !marker.published {
-                    continue;
-                }
+                let mut marker = cached_marker(store, principal, context.cache, &reference)
+                    .await?
+                    .filter(|marker| marker.published);
                 if matches!(
-                    marker.execution_state,
+                    marker.as_ref().and_then(|marker| marker.execution_state),
                     Some(PlatformExecutionState::Pending | PlatformExecutionState::Running)
                 ) {
-                    let Some(terminal) = store.wait_terminal(principal, &reference).await? else {
-                        continue;
-                    };
-                    context
-                        .cache
-                        .insert(reference.clone(), Some(terminal.clone()));
-                    marker = terminal;
+                    marker = store.wait_terminal(principal, &reference).await?;
+                    if marker.is_some() {
+                        context.cache.insert(reference.clone(), marker.clone());
+                    }
                 }
-                let Some(segment) = marker.segment else {
+                let Some(segment) = marker.and_then(|marker| marker.segment) else {
+                    if let Some(projection) = &mut context.projection {
+                        let missing = projection.missing.get_or_insert_with(Default::default);
+                        let end = context.resolved_items.len();
+                        let start = if standalone_preview {
+                            output_start
+                        } else {
+                            end
+                        };
+                        std::sync::Arc::make_mut(missing).insert(reference, start..end);
+                    }
                     continue;
                 };
                 let (mut restored, restored_summary) = segment_items(segment, &reference);
@@ -1493,6 +1603,15 @@ pub async fn resolve_request_markers(
     store: &dyn HistoryMarkerStore,
     principal: &Principal,
     request: &mut AiRequest,
+) -> Result<MarkerResolution, HistoryMarkerError> {
+    resolve_markers(store, principal, request, None).await
+}
+
+async fn resolve_markers(
+    store: &dyn HistoryMarkerStore,
+    principal: &Principal,
+    request: &mut AiRequest,
+    mut projection: Option<&mut MarkerProjection>,
 ) -> Result<MarkerResolution, HistoryMarkerError> {
     let parsed_items = std::mem::take(&mut request.items)
         .into_iter()
@@ -1586,6 +1705,7 @@ pub async fn resolve_request_markers(
                         cache: &mut cache,
                         resolved_items: &mut resolved_items,
                         summary: &mut summary,
+                        projection: projection.as_deref_mut(),
                     },
                 )
                 .await?;
@@ -1611,7 +1731,7 @@ pub fn client_shaped_request(
     model: std::sync::Arc<AiRequest>,
     client: &AiRequest,
 ) -> std::sync::Arc<AiRequest> {
-    project_client_shaped_request(model, client, None).0
+    MarkerProjection::default().client_shaped_request(model, client)
 }
 
 pub fn client_shaped_request_with_boundary(
@@ -1622,7 +1742,14 @@ pub fn client_shaped_request_with_boundary(
     if item_gap > model.items.len() {
         return None;
     }
-    let (request, gap) = project_client_shaped_request(model, client, Some(item_gap));
+    let (request, gap) = project_client_shaped_request(
+        model,
+        client,
+        Some(item_gap),
+        &MarkerProjection::default(),
+        None,
+        None,
+    );
     Some((request, gap?))
 }
 
@@ -1666,6 +1793,9 @@ fn project_client_shaped_request(
     mut model: std::sync::Arc<AiRequest>,
     client: &AiRequest,
     item_gap: Option<usize>,
+    projection: &MarkerProjection,
+    writer_gap: Option<usize>,
+    mut reverse: Option<&mut Vec<usize>>,
 ) -> (std::sync::Arc<AiRequest>, Option<usize>) {
     let restored = |item: &AiItem| {
         item.meta
@@ -1681,19 +1811,11 @@ fn project_client_shaped_request(
             .and_then(serde_json::Value::as_bool)
             == Some(true)
     };
-    let mut gap = item_gap.map(|index| {
-        model.items[..index]
-            .iter()
-            .filter(|item| !restored(item) && !projected(item))
-            .count()
-    });
     let mut references = Vec::new();
+    let mut seen = HashSet::new();
     for (source_index, item) in client.items.iter().enumerate() {
         for reference in history_marker_references(std::slice::from_ref(item)) {
-            if !references
-                .iter()
-                .any(|(_, existing)| existing == &reference)
-            {
+            if seen.insert(reference.clone()) {
                 references.push((source_index, reference));
             }
         }
@@ -1704,69 +1826,118 @@ fn project_client_shaped_request(
             .iter()
             .any(|item| restored(item) || projected(item))
     {
-        return (model, gap);
+        if let Some(gaps) = reverse {
+            gaps.extend(0..=model.items.len());
+        }
+        return (model, item_gap);
     }
-    let mut insertions = references
-        .into_iter()
-        .enumerate()
-        .map(|(ordinal, (source_index, reference))| {
-            let matches = |item: &AiItem| {
-                restored(item)
-                    && item
-                        .meta
-                        .as_ref()
-                        .and_then(|meta| meta.get("__stravia_history_marker_reference"))
-                        .and_then(serde_json::Value::as_str)
-                        == Some(reference.as_str())
+
+    // 按执行视图定位，不把含 Marker 的 writer 下标当作移除恢复项后的紧凑下标。
+    let mut anchors: HashMap<&str, std::ops::Range<usize>> = HashMap::new();
+    let mut kept = Vec::with_capacity(model.items.len());
+    for (index, item) in model.items.iter().enumerate() {
+        let restored = restored(item);
+        if restored
+            && let Some(reference) = item
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.get("__stravia_history_marker_reference"))
+                .and_then(serde_json::Value::as_str)
+        {
+            anchors
+                .entry(reference)
+                .and_modify(|span| span.end = index + 1)
+                .or_insert(index..index + 1);
+        }
+        kept.push(!restored && !projected(item));
+    }
+    let mut insertions = Vec::with_capacity(references.len());
+    let mut valid = true;
+    for (source_index, reference) in references {
+        let missing = projection
+            .missing
+            .as_ref()
+            .and_then(|map| map.get(&reference));
+        let span = if let Some(span) = missing {
+            let Some(preview) = kept.get_mut(span.clone()) else {
+                valid = false;
+                continue;
             };
-            let anchor = model.items.iter().position(&matches);
-            let index = anchor.map_or(source_index, |anchor| {
-                model.items[..anchor]
-                    .iter()
-                    .filter(|item| !restored(item) && !projected(item))
-                    .count()
-            });
-            let before_gap = item_gap.and_then(|boundary| {
-                if let Some(anchor) = anchor {
-                    if anchor < boundary && model.items[boundary..].iter().any(matches) {
-                        // 一个引用恢复的多个 items 不能在持久化 marker 内重新划边界。
-                        return None;
-                    }
-                    Some(anchor < boundary)
-                } else {
-                    // 缺少恢复锚点时，不能猜测同一 gap 上新插入 marker 的归属。
-                    let boundary = gap?;
-                    (index != boundary).then_some(index < boundary)
+            // 退化预览仍在执行输入中，只能以原载体折叠一次。
+            preview.fill(false);
+            Some(span.clone())
+        } else if let Some(span) = anchors.remove(reference.as_str()) {
+            Some(span)
+        } else if projection.missing.is_some() {
+            // 已解析但锚点被 Hook 或内联压缩移除，不能从旧 writer 恢复。
+            continue;
+        } else {
+            // 旧边界证明回放没有解析记录，必须逐字复原旧版的 writer。
+            None
+        };
+        let carrier = pure_marker_carrier(
+            &client.items[source_index],
+            &reference,
+            span.as_ref().is_some_and(|span| !span.is_empty()),
+        )
+        .unwrap_or_else(|| AiItem::thinking(render_history_marker_reference(&reference), None));
+        insertions.push((source_index, span, carrier));
+    }
+    let positions = kept
+        .iter()
+        .enumerate()
+        .filter_map(|(i, keep)| keep.then_some(i))
+        .collect::<Vec<_>>();
+    let compact_gap = |at| positions.partition_point(|index| *index < at);
+    let mut gap = item_gap.map(compact_gap);
+    let mut ordered = insertions
+        .into_iter()
+        .map(|(source_index, span, carrier)| {
+            let index = span
+                .as_ref()
+                .map_or(source_index, |span| compact_gap(span.start));
+            let before = item_gap.and_then(|at| match &span {
+                Some(span) if span.start < at && at < span.end => None,
+                Some(span) if span.is_empty() && span.start == at => {
+                    writer_gap.map(|gap| source_index < gap)
                 }
+                Some(span) => Some(span.end <= at),
+                None => gap.and_then(|boundary| (index != boundary).then_some(index < boundary)),
             });
-            if item_gap.is_some() && before_gap.is_none() {
-                gap = None;
+            if item_gap.is_some() && before.is_none() {
+                valid = false;
             }
-            let carrier =
-                pure_marker_carrier(&client.items[source_index], &reference, anchor.is_some())
-                    .unwrap_or_else(|| {
-                        AiItem::thinking(render_history_marker_reference(&reference), None)
-                    });
-            (index, ordinal, carrier, before_gap)
+            (index, span, carrier, before)
         })
         .collect::<Vec<_>>();
     if let Some(gap) = &mut gap {
-        *gap += insertions
-            .iter()
-            .filter(|entry| entry.3 == Some(true))
-            .count();
+        *gap += ordered.iter().filter(|entry| entry.3 == Some(true)).count();
+    }
+    if let Some(gaps) = reverse.as_deref_mut() {
+        gaps.push(0);
+        gaps.extend(positions.into_iter().map(|index| index + 1));
     }
     let request = std::sync::Arc::make_mut(&mut model);
+    let mut keep = kept.into_iter();
     request
         .items
-        .retain(|item| !restored(item) && !projected(item));
-    insertions.sort_by_key(|(index, ordinal, _, _)| (*index, *ordinal));
-    for (offset, (index, _, carrier, before_gap)) in insertions.into_iter().enumerate() {
+        .retain(|_| keep.next().expect("one flag per model item"));
+    ordered.sort_by_key(|entry| entry.0);
+    for (offset, (index, span, carrier, before)) in ordered.into_iter().enumerate() {
         let index = index.saturating_add(offset).min(request.items.len());
-        if gap.is_some_and(|gap| Some(index < gap) != before_gap) {
-            gap = None;
+        if gap.is_some_and(|gap| Some(index < gap) != before) {
+            valid = false;
+        }
+        if let (Some(gaps), Some(span)) = (reverse.as_deref_mut(), span) {
+            gaps.insert(index + 1, span.end);
         }
         request.items.insert(index, carrier);
+    }
+    if !valid {
+        gap = None;
+        if let Some(gaps) = reverse {
+            gaps.clear();
+        }
     }
     (model, gap)
 }

@@ -812,6 +812,7 @@ impl ModelLegConsume {
                 &self.completion,
                 ledger,
                 Arc::make_mut(request),
+                &mut env.generation.marker_projection,
                 run,
                 phase,
                 ops,
@@ -1207,6 +1208,7 @@ mod tests {
             compaction_source_generation_id: None,
             vendor_publications: Vec::new(),
             initial_lineage: None,
+            marker_projection: Default::default(),
         };
         LegFixture {
             gateway,

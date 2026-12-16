@@ -701,6 +701,22 @@ async fn request_provenance_distinguishes_controls_from_structural_replacements(
     }
 }
 
+#[test]
+fn marker_preview_span_preserves_unedited_history_only() {
+    let outcome = RequestHookOutcome {
+        control: HookControl::Continue,
+        history_edits: vec![super::types::RequestHistoryEdit::Splice {
+            range: 3..5,
+            inserted: 1,
+        }],
+        refresh_context: false,
+    };
+    assert_eq!(outcome.project_marker_span(1..3), Some(1..3));
+    assert_eq!(outcome.project_marker_span(5..7), Some(4..6));
+    assert_eq!(outcome.project_marker_span(2..6), Some(5..5));
+    assert_eq!(outcome.project_marker_span(4..4), None);
+}
+
 #[tokio::test]
 async fn request_provenance_survives_early_hook_control() {
     let runtime = provenance_runtime(&[

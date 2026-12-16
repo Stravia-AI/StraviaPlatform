@@ -79,7 +79,9 @@ pub(super) async fn prepare_hook_response(
         .await
         .map_err(|error| HookRespondError::Failure(error.to_string()))?;
     let pending_generation_chain = generation.write.take().and_then(|mut write| {
-        let mut client_view = std::sync::Arc::clone(request);
+        let mut client_view = generation
+            .marker_projection
+            .client_shaped_request(std::sync::Arc::clone(request), write.request());
         inference_run.restore_client_tools(&mut client_view, write.request());
         write.observe_effective(client_view);
         let mut staged_response = response.clone();
@@ -183,7 +185,7 @@ pub(super) async fn acquire_followup_model_turn(
         .on_request_with_provenance(std::sync::Arc::make_mut(request))
         .await;
     let hook_outcome = hook_outcome.map(|outcome| {
-        lineage.after_hook(request, &outcome);
+        lineage.after_hook(request, &outcome, &mut generation.marker_projection);
         outcome.control
     });
     match hook_outcome {

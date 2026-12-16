@@ -444,6 +444,175 @@ async fn sqlite_deadline_and_lost_lease_become_distinct_terminal_errors() {
 }
 
 #[tokio::test]
+async fn missing_markers_keep_the_tool_continuation_boundary_and_order() {
+    let store = sqlite_store().await;
+    let owner = principal("owner");
+    let missing = |reference| {
+        AiItem::reasoning(
+            vec![],
+            vec![],
+            Some(render_history_marker_reference(reference)),
+        )
+    };
+    let writer = AiRequest::new(
+        "model",
+        vec![
+            AiItem::output_text("prefix"),
+            missing("abcdefghijklmnopqrstuvwxyzab"),
+            missing("bcdefghijklmnopqrstuvwxyzabc"),
+            AiItem::function_call(call("read")),
+            AiItem::function_call_output("read", serde_json::json!("result")),
+        ],
+    );
+    let mut model = writer.clone();
+    let (resolution, projection) = MarkerProjection::resolve(store.as_ref(), &owner, &mut model)
+        .await
+        .unwrap();
+    let model = Arc::new(model);
+    let persisted = projection.client_shaped_request(Arc::clone(&model), &writer);
+    for (source_gap, &model_gap) in resolution.source_item_gaps.iter().enumerate() {
+        let (view, gap) = projection
+            .client_shaped_request_with_boundary(Arc::clone(&model), &writer, model_gap, source_gap)
+            .expect("tool result boundary must project into the persisted writer view");
+        assert_eq!(gap, source_gap);
+        assert!(
+            stravia_runtime_contract::protocol::ir::canonical::history_items_equal(
+                &view.items,
+                &persisted.items,
+            )
+        );
+    }
+    assert!(
+        stravia_runtime_contract::protocol::ir::canonical::history_items_equal(
+            &persisted.items,
+            &writer.items,
+        )
+    );
+}
+
+#[tokio::test]
+async fn missing_marker_positions_follow_hook_edits_and_keep_visible_fragments() {
+    let store = sqlite_store().await;
+    let owner = principal("owner");
+    let reference = "abcdefghijklmnopqrstuvwxyzab";
+    let marker = render_history_marker_reference(reference);
+    let writer = AiRequest::new(
+        "model",
+        vec![
+            AiItem::thinking(format!("left{marker}right"), None),
+            AiItem::output_text("tail"),
+        ],
+    );
+    let mut model = writer.clone();
+    let (_, mut projection) = MarkerProjection::resolve(store.as_ref(), &owner, &mut model)
+        .await
+        .unwrap();
+    model.items.insert(0, AiItem::output_text("hook summary"));
+    projection.project_gaps(|span| Some(span.start + 1..span.end + 1));
+    let model = Arc::new(model);
+    let (view, gap) = projection
+        .client_shaped_request_with_boundary(Arc::clone(&model), &writer, 3, 1)
+        .unwrap();
+    assert_eq!(gap, 4);
+    assert_eq!(view.items[0].output_text_ref(), Some("hook summary"));
+    assert_eq!(view.items[1].thinking_ref(), Some(("left", None)));
+    assert_eq!(view.items[2].thinking_ref(), Some((marker.as_str(), None)));
+    assert_eq!(view.items[3].thinking_ref(), Some(("right", None)));
+    assert_eq!(view.items[gap].output_text_ref(), Some("tail"));
+    projection.project_gaps(|_| None);
+    let replaced = projection.client_shaped_request(model, &writer);
+    assert!(history_marker_references(&replaced.items).is_empty());
+}
+
+#[tokio::test]
+async fn missing_preview_collapses_only_when_intact_and_cannot_overwrite_compacted_history() {
+    let store = sqlite_store().await;
+    let owner = principal("owner");
+    let reference = "abcdefghijklmnopqrstuvwxyzab";
+    let writer = AiRequest::new(
+        "model",
+        vec![
+            AiItem::output_text("old"),
+            AiItem::reasoning(
+                vec!["summary".into()],
+                vec!["detail".into()],
+                Some(render_history_marker_reference(reference)),
+            ),
+            AiItem::output_text("keep"),
+            AiItem::output_text("suffix"),
+        ],
+    );
+    let mut model = writer.clone();
+    let (_, mut projection) = MarkerProjection::resolve(store.as_ref(), &owner, &mut model)
+        .await
+        .unwrap();
+    model.items[4] = AiItem::output_text("new suffix");
+    let model = Arc::new(model);
+    assert!(
+        projection
+            .client_shaped_request_with_boundary(Arc::clone(&model), &writer, 2, 1)
+            .is_none()
+    );
+    let (view, gap, gaps) = projection
+        .writer_history(Arc::clone(&model), &writer, 3, 2)
+        .unwrap();
+    assert_eq!(gap, 2);
+    assert_eq!(gaps, [0, 1, 3, 4, 5]);
+    assert!(
+        matches!(view.items[1].reasoning_ref(), Some((summary, content, Some(_))) if summary == ["summary"] && content == ["detail"])
+    );
+    assert_eq!(view.items[3].output_text_ref(), Some("new suffix"));
+    let mut compact = Arc::unwrap_or_clone(model);
+    compact.items.drain(..3);
+    compact.items.push(AiItem::output_text("latest"));
+    projection.trim_prefix(3);
+    let view = projection.client_shaped_request(Arc::new(compact), &writer);
+    assert_eq!(view.items[0].output_text_ref(), Some("keep"));
+    assert_eq!(view.items[2].output_text_ref(), Some("latest"));
+    assert!(history_marker_references(&view.items).is_empty());
+}
+
+#[tokio::test]
+async fn hook_removal_does_not_reinsert_a_previously_resolved_marker() {
+    let store = sqlite_store().await;
+    let owner = principal("owner");
+    let marker = store
+        .create_thinking(
+            &owner,
+            ThinkingMarkerInput {
+                source: None,
+                block: ContentBlock::Thinking {
+                    thinking: "removed".into(),
+                    signature: None,
+                },
+                activity: "Thinking".into(),
+            },
+        )
+        .await
+        .unwrap();
+    store
+        .publish(&owner, std::slice::from_ref(&marker.reference))
+        .await
+        .unwrap();
+    let writer = AiRequest::new(
+        "model",
+        vec![
+            AiItem::thinking(render_history_marker(&marker), None),
+            AiItem::output_text("visible"),
+        ],
+    );
+    let mut model = writer.clone();
+    let (resolution, projection) = MarkerProjection::resolve(store.as_ref(), &owner, &mut model)
+        .await
+        .unwrap();
+    assert_eq!(resolution.restored_thinking_segments, 1);
+    model.items.remove(0);
+    let view = projection.client_shaped_request(Arc::new(model), &writer);
+    assert!(history_marker_references(&view.items).is_empty());
+    assert_eq!(view.items[0].output_text_ref(), Some("visible"));
+}
+
+#[tokio::test]
 async fn resolver_maps_identity_empty_expansions_and_storage_errors() {
     let pool = sqlite_pool().await;
     let store = SqlHistoryMarkerStore::sqlite(pool.clone());

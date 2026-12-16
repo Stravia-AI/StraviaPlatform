@@ -130,6 +130,9 @@ struct BoundaryProvenance {
     source: Arc<AiRequest>,
     /// Hook 可改写证明来源；最终持久化仍按原始 writer 的 marker 恢复。
     writer_source: Arc<AiRequest>,
+    /// Marker 展开可将多个来源边界折叠到同一个 gap；Hook 改写后仍需原来的归属。
+    writer_gap: usize,
+    marker_projection: crate::history_marker::MarkerProjection,
     /// Proven source-gap to request-gap projection.
     gaps: Vec<usize>,
     /// Resolved Generation Chain parent, used only to recover legacy proofs.
@@ -137,6 +140,37 @@ struct BoundaryProvenance {
     exposed_tools: Vec<String>,
     /// Host-owned source proof; never reconstructed from guest metadata.
     candidate: HistoryBoundaryCandidate,
+}
+
+impl BoundaryProvenance {
+    /// 隐藏轮的执行输入已展开 Marker，但同一次准入内的前轮证明绑定的是 writer。
+    /// 先分别验证当前执行边界与持久化前缀，再把已验证的旧边界映回执行输入。
+    fn project_writer_history(
+        &self,
+        retained: &[HistoryBoundaryCandidate],
+    ) -> Option<HistoryBoundaryMap> {
+        if Arc::ptr_eq(&self.source, &self.writer_source) {
+            return None;
+        }
+        project_history_boundaries(&self.source, &self.candidate, &[])?;
+        let current = usize::try_from(self.candidate.source_item_gap).ok()?;
+        let (writer, gap, gaps) = self.marker_projection.writer_history(
+            Arc::clone(&self.source),
+            &self.writer_source,
+            current,
+            self.writer_gap,
+        )?;
+        let candidate = self.candidate.at_projected_gap(&writer, gap)?;
+        let mut map = project_history_boundaries(&writer, &candidate, retained)?;
+        for entry in &mut map.boundaries {
+            entry.item_index = if entry.id == candidate.id {
+                current
+            } else {
+                *gaps.get(entry.item_index)?
+            };
+        }
+        Some(map)
+    }
 }
 
 #[derive(Clone)]
@@ -328,6 +362,8 @@ impl TurnLineage {
             Some(BoundaryProvenance {
                 source: Arc::clone(&source),
                 writer_source: source,
+                writer_gap: write.history_delta_start?,
+                marker_projection: Default::default(),
                 gaps: history_boundary_gaps,
                 parent_id: write.parent_id().map(str::to_owned),
                 exposed_tools: Vec::new(),
@@ -357,6 +393,9 @@ impl TurnLineage {
             Some(BoundaryProvenance {
                 source: Arc::clone(request),
                 writer_source: write.request_snapshot(),
+                // 隐藏轮次仅追加在已投影的输入之后。
+                writer_gap: write.request().items.len(),
+                marker_projection: Default::default(),
                 gaps: (0..=request.items.len()).collect(),
                 parent_id: write.parent_id().map(str::to_owned),
                 exposed_tools: Vec::new(),
@@ -373,10 +412,15 @@ impl TurnLineage {
         &mut self,
         request: &Arc<AiRequest>,
         outcome: &crate::hook::RequestHookOutcome,
+        markers: &mut crate::history_marker::MarkerProjection,
     ) {
-        let Some(boundary) = self.boundary.take() else {
+        if !outcome.preserves_history() {
+            markers.project_gaps(|span| outcome.project_marker_span(span));
+        }
+        let Some(mut boundary) = self.boundary.take() else {
             return;
         };
+        boundary.marker_projection = markers.clone();
         if outcome.preserves_history() {
             self.boundary = Some(boundary);
             return;
@@ -412,6 +456,7 @@ impl TurnLineage {
         history_epoch: i64,
         prepared: &PreparedCompactionInput,
         history_boundary_gaps: Vec<usize>,
+        marker_projection: crate::history_marker::MarkerProjection,
         parent_checkpoint_id: Option<&str>,
         compaction_source_generation_id: Option<String>,
         generation_root_id: Option<String>,
@@ -442,16 +487,22 @@ impl TurnLineage {
         let (id, created_at_ms) =
             prepared.client_conversation_for_admission(prompt_uuid, created_at_ms);
         let client_conversation = Some(ClientConversation { id, created_at_ms });
-        let candidate = prepared.history_delta_start.and_then(|gap| {
-            history_boundary_candidate(&atomic.context.admission_id, window, &prepared.request, gap)
-        });
-        let boundary = candidate.map(|candidate| BoundaryProvenance {
-            source: Arc::clone(&prepared.request),
-            writer_source: Arc::clone(&prepared.request),
-            gaps: history_boundary_gaps,
-            parent_id: prepared.parent_id.clone(),
-            exposed_tools: Vec::new(),
-            candidate,
+        let boundary = prepared.history_delta_start.and_then(|gap| {
+            Some(BoundaryProvenance {
+                source: Arc::clone(&prepared.request),
+                writer_source: Arc::clone(&prepared.request),
+                writer_gap: gap,
+                marker_projection,
+                gaps: history_boundary_gaps,
+                parent_id: prepared.parent_id.clone(),
+                exposed_tools: Vec::new(),
+                candidate: history_boundary_candidate(
+                    &atomic.context.admission_id,
+                    window,
+                    &prepared.request,
+                    gap,
+                )?,
+            })
         });
         let user_prompt = metadata.map(|meta| UserPromptFacts {
             user_prompt_index: meta.user_prompt_index,
@@ -666,6 +717,8 @@ impl TurnLineage {
             .expect("root boundary at gap zero"),
             source: Arc::clone(&source),
             writer_source: source,
+            writer_gap: 0,
+            marker_projection: Default::default(),
             gaps: (0..=request.items.len()).collect(),
             parent_id: None,
             exposed_tools: Vec::new(),
@@ -900,6 +953,8 @@ impl AgentRunLineage {
             Some(BoundaryProvenance {
                 source: Arc::clone(source_request),
                 writer_source: Arc::clone(source_request),
+                writer_gap: gap,
+                marker_projection: Default::default(),
                 gaps: (0..=source_request.items.len()).collect(),
                 parent_id: None,
                 exposed_tools: Vec::new(),
@@ -1173,6 +1228,9 @@ impl SealedTurnLineage {
             {
                 let mut projected =
                     project_history_boundaries(&boundary.source, candidate, &retained);
+                if projected.is_none() && !retained.is_empty() {
+                    projected = boundary.project_writer_history(&retained);
+                }
                 if projected.is_none()
                     && !retained.is_empty()
                     && let Some(parent_id) = boundary.parent_id.as_deref()
@@ -1221,10 +1279,11 @@ impl SealedTurnLineage {
                 .iter()
                 .find(|entry| entry.id == current_id)
                 .and_then(|entry| {
-                    let (full, gap) = crate::history_marker::client_shaped_request_with_boundary(
+                    let (full, gap) = boundary.marker_projection.client_shaped_request_with_boundary(
                         Arc::clone(&sealed_boundary.effective_source),
                         &boundary.writer_source,
                         entry.item_index,
+                        boundary.writer_gap,
                     )?;
                     let tools_change = full.tools.as_ref().is_some_and(|tools| {
                         tools.iter().any(|tool| {
@@ -1417,6 +1476,56 @@ mod tests {
         let mut item = AiItem::output_text(text);
         item.role = Role::User;
         item
+    }
+
+    #[tokio::test]
+    async fn hidden_round_verifies_retained_writer_prefix_before_mapping_missing_markers() {
+        let principal = Principal::new("hidden-round");
+        let store = crate::history_marker::SqlHistoryMarkerStore::sqlite(test_sqlite_pool().await);
+        let window = VirtualWindow::root();
+        let writer = Arc::new(AiRequest::new(
+            "model",
+            vec![
+                user_item("question"),
+                AiItem::reasoning(
+                    vec![],
+                    vec![],
+                    Some("<!--sh:abcdefghijklmnopqrstuvwxyzab-->".into()),
+                ),
+                AiItem::output_text("answer"),
+                user_item("continue"),
+            ],
+        ));
+        let mut model = writer.as_ref().clone();
+        let (_, projection) =
+            crate::history_marker::MarkerProjection::resolve(&store, &principal, &mut model)
+                .await
+                .unwrap();
+        let mut retained = history_boundary_candidate("admission", window, &writer, 3).unwrap();
+        let mut hidden = [
+            AiItem::output_text("hidden call"),
+            AiItem::output_text("hidden result"),
+        ];
+        crate::history_marker::mark_current_run_projected(&mut hidden);
+        model.items.extend(hidden);
+        let candidate = history_boundary_candidate("admission", window, &model, 4).unwrap();
+        let boundary = BoundaryProvenance {
+            writer_gap: writer.items.len(),
+            writer_source: writer,
+            marker_projection: projection,
+            gaps: (0..=model.items.len()).collect(),
+            source: Arc::new(model),
+            candidate,
+            parent_id: None,
+            exposed_tools: vec![],
+        };
+        let map = boundary
+            .project_writer_history(std::slice::from_ref(&retained))
+            .unwrap();
+        assert_eq!(map.boundaries[0].item_index, 2);
+        assert_eq!(map.boundaries[1].item_index, 4);
+        retained.source_prefix_hash[0] ^= 1;
+        assert!(boundary.project_writer_history(&[retained]).is_none());
     }
 
     #[test]
@@ -1973,6 +2082,7 @@ mod tests {
                 history_epoch,
                 &prepared,
                 (0..=prepared.request.items.len()).collect(),
+                Default::default(),
                 prepared.atomic_parent_checkpoint_id.as_deref(),
                 prepared.parent_id.clone(),
                 prepared.root_id.clone(),

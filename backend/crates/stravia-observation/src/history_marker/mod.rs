@@ -18,7 +18,7 @@ use stravia_runtime_contract::protocol::ir::ToolCall;
 pub use rejections::{ReasoningRejections, RejectedReasoning, protected_payload_digest};
 pub use sql::SqlHistoryMarkerStore;
 pub use syntax::{
-    HISTORY_MARKER_PREFIX, MarkerResolution, PROJECTION_DELIMITER_PREFIX,
+    HISTORY_MARKER_PREFIX, MarkerProjection, MarkerResolution, PROJECTION_DELIMITER_PREFIX,
     history_marker_references, render_history_marker, resolve_request_markers,
 };
 pub use syntax::{
