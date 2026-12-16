@@ -21,6 +21,7 @@ import type { UpdateChannel, UpdateReleaseNotes, UpdateStatus } from '#lib/produ
 import type {
   ApiKey,
   ApiKeySpend,
+  SpendResetPolicy,
   AudioUnderstandingOverride,
   CapabilitiesResponse,
   CreateProject,
@@ -316,18 +317,25 @@ function statsPath(
   return `${path}${queryString({ ...window, bucket, ...ids, ...extra })}`
 }
 
+/** Send an authenticated API request, returning decoded data or rejecting on abort or API failure. */
 export async function adminRequest<T>(
   method: HttpMethod,
   path: string,
   body?: unknown,
   retryOnUnauthorized = true,
+  signal?: AbortSignal,
 ): Promise<T> {
   const headers = new Headers()
   if (method !== 'GET') headers.set('X-Stravia-CSRF', '1')
   if (body !== undefined) headers.set('Content-Type', 'application/json')
   const response = await authenticatedFetch(
     path,
-    { method, headers, body: body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body) },
+    {
+      method,
+      headers,
+      signal,
+      body: body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body),
+    },
     retryOnUnauthorized,
   )
   return decodeAdmin<T>(response)
@@ -427,6 +435,9 @@ async function prepareMarketplaceInstall(
 }
 
 export const admin = {
+  /** Resolve the next UTC boundary without saving; rejects invalid schedules and aborted requests. */
+  previewSpendReset: (policy: SpendResetPolicy, signal: AbortSignal) =>
+    request<{ next_reset_at: string }>('POST', '/spend/preview', policy, true, signal),
   currency: {
     /** `null` means the instance still uses USD. */
     get: async (): Promise<CustomCurrency | null> =>

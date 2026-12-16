@@ -744,6 +744,7 @@ async fn set_rpm_limit(gateway: &Gateway, limit: i32) {
                 history_recall_enabled: None,
                 transparent_injection_enabled: None,
                 expires_at: None,
+                spend_reset_policy: None,
                 spend_limit: None,
             },
         )
@@ -2042,6 +2043,7 @@ async fn assert_hidden_round_rechecks_access(
             expires_at: None,
             history_recall_enabled: false,
             transparent_injection_enabled: false,
+            spend_reset_policy: None,
             spend_limit: None,
         })
         .await

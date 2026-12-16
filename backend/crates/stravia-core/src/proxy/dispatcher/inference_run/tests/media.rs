@@ -27,6 +27,7 @@ async fn master_only_injection_can_download_owned_artifacts_without_media_or_net
                 expires_at: None,
                 history_recall_enabled: false,
                 transparent_injection_enabled: enabled,
+                spend_reset_policy: None,
                 spend_limit: None,
             })
             .await
@@ -206,6 +207,7 @@ async fn media_only_injection_rejects_guessed_search_before_research_execution()
             expires_at: None,
             history_recall_enabled: false,
             transparent_injection_enabled: true,
+            spend_reset_policy: None,
             spend_limit: None,
         })
         .await
@@ -382,6 +384,7 @@ async fn non_vision_parent_uses_capability_owned_media_model() {
             expires_at: None,
             history_recall_enabled: false,
             transparent_injection_enabled: true,
+            spend_reset_policy: None,
             spend_limit: None,
         })
         .await
@@ -849,6 +852,7 @@ async fn mixed_media_route_prefers_eligible_native_then_bridges_after_output_dri
             expires_at: None,
             history_recall_enabled: false,
             transparent_injection_enabled: true,
+            spend_reset_policy: None,
             spend_limit: None,
         })
         .await

@@ -285,6 +285,7 @@ mod tests {
                 is_enabled: Some(true),
                 rpm_limit: None,
                 spend_limit: None,
+                spend_reset_policy: None,
                 allow_all_models: Some(false),
                 model_ids: vec![first.id.to_string(), second.id.to_string()],
             })
@@ -298,6 +299,7 @@ mod tests {
                 project_id: Some(project.id.clone()),
                 rpm_limit: None,
                 spend_limit: None,
+                spend_reset_policy: None,
                 expires_at: None,
                 history_recall_enabled: false,
                 transparent_injection_enabled: false,

@@ -1,4 +1,5 @@
 <script lang="ts">
+import SpendSummary from '#lib/components/spend-summary.svelte'
 import type { Snippet } from 'svelte'
 import { goto } from '$app/navigation'
 import { resolve } from '$app/paths'
@@ -142,6 +143,7 @@ function handleRowClick({ event, original }: DataTableRowPointerEvent<Project>) 
           ? formatAmount(project.spend_limit, display.symbol)
           : '—'}
   </span>
+  <SpendSummary source={project} />
 {/snippet}
 
 {#snippet spend(project: Project)}

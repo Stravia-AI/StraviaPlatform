@@ -1,4 +1,5 @@
 <script lang="ts">
+import { spendRefresh } from '#lib/spend.js'
 import * as m from '#lib/paraglide/messages.js'
 import { goto } from '$app/navigation'
 import { resolve } from '$app/paths'
@@ -14,7 +15,7 @@ import { Button } from '#lib/components/ui/button/index.js'
 import { Spinner } from '#lib/components/ui/spinner/index.js'
 
 const apiKeyId = $derived(page.params.id ?? '')
-const apiKeysQuery = createQuery(() => ({ queryKey: ['api-keys'], queryFn: admin.apiKeys.list }))
+const apiKeysQuery = createQuery(() => ({ queryKey: ['api-keys'], queryFn: admin.apiKeys.list, ...spendRefresh }))
 
 const apiKey = $derived(apiKeysQuery.data?.find((item) => item.id === apiKeyId))
 
@@ -29,7 +30,7 @@ async function returnToApiKeys(): Promise<void> {
   <RoutePage variant="settings">
     <div class="grid min-h-72 place-items-center"><Spinner /></div>
   </RoutePage>
-{:else if apiKeysQuery.isError}
+{:else if apiKeysQuery.isError && !apiKey}
   <RoutePage variant="settings">
     <PageHeader title={m.common_api_key()} />
     <RequestFailure
@@ -46,6 +47,13 @@ async function returnToApiKeys(): Promise<void> {
   </RoutePage>
 {:else}
   {#key apiKey.id}
+    {#if apiKeysQuery.error}
+      <RequestFailure
+        title={m.api_keys_api_keys_not_loaded()}
+        message={localizeBackendErrorMessage(apiKeysQuery.error)}
+        retry={() => apiKeysQuery.refetch()}
+        retrying={apiKeysQuery.isFetching} />
+    {/if}
     <ApiKeyEditor presentation="page" {apiKey} onSaved={returnToApiKeys} />
   {/key}
 {/if}

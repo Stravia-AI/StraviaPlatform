@@ -963,6 +963,7 @@ async fn public_model_input_snapshots_media_without_scanning_text() {
             expires_at: None,
             history_recall_enabled: false,
             transparent_injection_enabled: false,
+            spend_reset_policy: None,
             spend_limit: None,
         })
         .await
@@ -1268,6 +1269,7 @@ async fn public_gemini_generated_media_is_reusable_without_inline_history() {
                 expires_at: None,
                 history_recall_enabled: false,
                 transparent_injection_enabled: false,
+                spend_reset_policy: None,
                 spend_limit: None,
             })
             .await

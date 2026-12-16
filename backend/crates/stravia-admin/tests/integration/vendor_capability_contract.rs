@@ -90,6 +90,7 @@ impl TestHarness {
                 history_recall_enabled: false,
                 transparent_injection_enabled: false,
                 spend_limit: None,
+                spend_reset_policy: None,
             })
             .await?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -132,6 +133,7 @@ impl TestHarness {
                 history_recall_enabled: false,
                 transparent_injection_enabled: false,
                 spend_limit: None,
+                spend_reset_policy: None,
             })
             .await?;
         Ok((key.id, key.token))
@@ -3292,6 +3294,7 @@ async fn newer_builtin_removes_bound_search_and_media_without_confirmation_or_re
             history_recall_enabled: false,
             transparent_injection_enabled: false,
             spend_limit: None,
+            spend_reset_policy: None,
         })
         .await?;
 
@@ -3502,6 +3505,7 @@ async fn dedicated_profile_wholly_replaces_base_and_never_falls_back_when_its_ar
             history_recall_enabled: false,
             transparent_injection_enabled: false,
             spend_limit: None,
+            spend_reset_policy: None,
         })
         .await?;
 
@@ -3695,6 +3699,7 @@ async fn dedicated_profile_wholly_replaces_base_and_never_falls_back_when_its_ar
             history_recall_enabled: false,
             transparent_injection_enabled: false,
             spend_limit: None,
+            spend_reset_policy: None,
         })
         .await?;
     upstream

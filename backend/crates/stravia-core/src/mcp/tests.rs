@@ -298,6 +298,7 @@ async fn test_app_with_tools(mcp_tools: Vec<Arc<dyn McpTool>>) -> TestApp {
             expires_at: None,
             transparent_injection_enabled: true,
             history_recall_enabled: false,
+            spend_reset_policy: None,
             spend_limit: None,
         })
         .await
@@ -365,6 +366,7 @@ async fn set_rpm_limit(app: &TestApp, limit: i32) {
                 transparent_injection_enabled: None,
                 history_recall_enabled: None,
                 expires_at: None,
+                spend_reset_policy: None,
                 spend_limit: None,
             },
         )
@@ -456,6 +458,7 @@ async fn media_test_app_with_answer(
             expires_at: None,
             transparent_injection_enabled: false,
             history_recall_enabled: false,
+            spend_reset_policy: None,
             spend_limit: None,
         })
         .await
@@ -1350,6 +1353,7 @@ async fn artifact_download_remains_available_without_media_and_rejects_other_pri
             expires_at: None,
             transparent_injection_enabled: false,
             history_recall_enabled: false,
+            spend_reset_policy: None,
             spend_limit: None,
         })
         .await
@@ -1612,6 +1616,7 @@ async fn mcp_transport_preserves_bearer_only_authentication_mappings() {
                 transparent_injection_enabled: None,
                 history_recall_enabled: None,
                 expires_at: None,
+                spend_reset_policy: None,
                 spend_limit: None,
             },
         )
@@ -1681,6 +1686,7 @@ async fn expired_mcp_credential_uses_canonical_unauthorized_status() {
                 transparent_injection_enabled: None,
                 history_recall_enabled: None,
                 expires_at: Some(Some("2000-01-01T00:00:00Z".into())),
+                spend_reset_policy: None,
                 spend_limit: None,
             },
         )
@@ -1768,6 +1774,7 @@ async fn standalone_mcp_observation_records_authenticated_project_snapshot() {
             icon: Default::default(),
             is_enabled: Some(true),
             rpm_limit: None,
+            spend_reset_policy: None,
             spend_limit: None,
             allow_all_models: Some(true),
             model_ids: vec![],
@@ -1784,6 +1791,7 @@ async fn standalone_mcp_observation_records_authenticated_project_snapshot() {
             name: "MCP Obs Key".into(),
             project_id: Some(project.id.clone()),
             rpm_limit: None,
+            spend_reset_policy: None,
             spend_limit: None,
             transparent_injection_enabled: false,
             history_recall_enabled: false,
@@ -1849,6 +1857,7 @@ async fn generate_tool_project_override_on_when_global_default_off() {
             icon: Default::default(),
             is_enabled: Some(true),
             rpm_limit: None,
+            spend_reset_policy: None,
             spend_limit: None,
             allow_all_models: Some(true),
             model_ids: vec![],
@@ -1865,6 +1874,7 @@ async fn generate_tool_project_override_on_when_global_default_off() {
             name: "Image Gen Key".into(),
             project_id: Some(project.id.clone()),
             rpm_limit: None,
+            spend_reset_policy: None,
             spend_limit: None,
             transparent_injection_enabled: false,
             history_recall_enabled: false,
@@ -1956,6 +1966,7 @@ async fn agent_call_mcp_tool_project_override_on_when_global_default_off() {
             icon: Default::default(),
             is_enabled: Some(true),
             rpm_limit: None,
+            spend_reset_policy: None,
             spend_limit: None,
             allow_all_models: Some(true),
             model_ids: vec![],
@@ -1972,6 +1983,7 @@ async fn agent_call_mcp_tool_project_override_on_when_global_default_off() {
             name: "Agent Override Key".into(),
             project_id: Some(project.id.clone()),
             rpm_limit: None,
+            spend_reset_policy: None,
             spend_limit: None,
             transparent_injection_enabled: false,
             history_recall_enabled: false,

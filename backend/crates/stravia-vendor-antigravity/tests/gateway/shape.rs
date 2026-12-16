@@ -151,6 +151,7 @@ async fn antigravity_real_wasm_inference_matches_inference_capture() -> anyhow::
             history_recall_enabled: false,
             transparent_injection_enabled: false,
             spend_limit: None,
+            spend_reset_policy: None,
         })
         .await?;
     let response = with_real_time_limit(
@@ -349,6 +350,7 @@ async fn native_tool_feedback_case(stream: bool, caller_tool: &str) -> anyhow::R
             history_recall_enabled: false,
             transparent_injection_enabled: false,
             spend_limit: None,
+            spend_reset_policy: None,
         })
         .await?;
 
@@ -1588,6 +1590,7 @@ async fn assert_antigravity_vendor_invalid_request_routing(
             history_recall_enabled: false,
             transparent_injection_enabled: false,
             spend_limit: None,
+            spend_reset_policy: None,
         })
         .await?;
 
@@ -1961,6 +1964,7 @@ async fn antigravity_foreign_thought_signature_rejection_strips_only_foreign_and
             history_recall_enabled: false,
             transparent_injection_enabled: false,
             spend_limit: None,
+            spend_reset_policy: None,
         })
         .await?;
 
@@ -2404,6 +2408,7 @@ async fn antigravity_google_ai_ultra_real_wasm_inference_matches_opencode_captur
             history_recall_enabled: false,
             transparent_injection_enabled: false,
             spend_limit: None,
+            spend_reset_policy: None,
         })
         .await?;
 

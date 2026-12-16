@@ -350,6 +350,7 @@ async fn principal_rpm_atomic_burst_isolates_keys_and_retains_cancelled_admissio
             expires_at: None,
             history_recall_enabled: false,
             transparent_injection_enabled: false,
+            spend_reset_policy: None,
             spend_limit: None,
         })
         .await

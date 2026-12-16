@@ -126,6 +126,7 @@ async fn expired_key_is_rejected_before_request_hook_model_rewrite() {
             expires_at: Some("2000-01-01T00:00:00Z".into()),
             history_recall_enabled: false,
             transparent_injection_enabled: false,
+            spend_reset_policy: None,
             spend_limit: None,
         })
         .await
@@ -235,6 +236,7 @@ async fn hook_rewrite_checks_the_final_model_binding() {
             expires_at: None,
             history_recall_enabled: false,
             transparent_injection_enabled: false,
+            spend_reset_policy: None,
             spend_limit: None,
         })
         .await

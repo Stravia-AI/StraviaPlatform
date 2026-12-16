@@ -250,6 +250,7 @@ mod tests {
                 history_recall_enabled: false,
                 transparent_injection_enabled: false,
                 expires_at: None,
+                spend_reset_policy: None,
                 spend_limit: None,
             })
             .await

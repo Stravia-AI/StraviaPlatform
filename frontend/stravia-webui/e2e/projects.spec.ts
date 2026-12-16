@@ -642,6 +642,109 @@ test('the switcher opens the shared creation form and keeps input after failure 
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('Beta')
 })
 
+test('project spend cycle previews a monthly reset and keeps it on unrelated edits', async ({ page }) => {
+  const policy = { type: 'monthly', day: 31, time: '09:30', timezone: 'Asia/Shanghai' }
+  const next = '2030-02-28T01:30:00Z'
+  let preview: unknown
+  let created: Record<string, unknown> | undefined
+  const updates: unknown[] = []
+  let stored = { ...project, spend: { spent: '0', reset_at: null, next_reset_at: next } }
+  await page.route('**/api/v1/spend/preview', (route) => {
+    preview = route.request().postDataJSON()
+    return route.fulfill({ json: { data: { next_reset_at: next } } })
+  })
+  await page.route('**/api/v1/projects', (route) => {
+    if (route.request().method() !== 'POST') return route.fulfill({ json: { data: created ? [stored] : [] } })
+    created = route.request().postDataJSON()
+    stored = { ...stored, ...created }
+    return route.fulfill({ json: { data: stored } })
+  })
+  await page.route('**/api/v1/projects/team', (route) => {
+    if (route.request().method() === 'PUT') {
+      const input = route.request().postDataJSON()
+      updates.push(input)
+      stored = { ...stored, ...input }
+    }
+    return route.fulfill({ json: { data: stored } })
+  })
+  await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: [] } }))
+  await page.goto('/projects?create=1')
+  const sheet = page.getByRole('dialog', { name: 'Create project' })
+  await sheet.getByLabel('Name', { exact: true }).fill('Team')
+  await sheet.locator('#project-create-spend').fill('42.50')
+  await sheet.locator('#project-create-spend-mode').click()
+  await page.getByRole('option', { name: 'Monthly' }).click()
+  await sheet.getByLabel('Day of month').fill('31')
+  await sheet.getByLabel('Reset time').fill('09:30')
+  await sheet.getByLabel('Time zone (IANA)').fill('Asia/Shanghai')
+  await expect.poll(() => preview).toEqual(policy)
+  await expect(sheet).toContainText('09:30 Asia/Shanghai. Available after reset: $42.50')
+  await sheet.getByRole('button', { name: 'Create project' }).click()
+  const main = page.getByRole('main')
+  await expect(main).toContainText('Monthly on day 31')
+  await expect(main).toContainText('Next reset: 02/28/2030, 09:30 Asia/Shanghai')
+  expect(created).toMatchObject({ spend_limit: '42.50', spend_reset_policy: policy })
+  await page.goto('/projects/team/settings')
+  await expect(main).toContainText('Monthly on day 31')
+  await main.getByRole('link', { name: 'Edit project' }).click()
+  await expect(main.getByLabel('Day of month')).toHaveValue('31')
+  await main.getByLabel('Description').fill('Team budget')
+  const save = main.getByRole('button', { name: 'Save', exact: true })
+  await save.click()
+  await expect(save).toBeDisabled()
+  await expect.poll(() => updates[0]).toEqual({ description: 'Team budget' })
+  await main.locator('#project-spend-mode').click()
+  await page.getByRole('option', { name: /Fixed/ }).click()
+  await save.click()
+  await expect.poll(() => updates[1]).toEqual({ spend_reset_policy: null })
+  await expect(main.locator('#project-spend')).toHaveValue('42.50')
+})
+
+test('project spend cycle requires a confirmed display currency and a valid server time zone', async ({ page }) => {
+  let currencyReady = false
+  let submissions = 0
+  await page.addInitScript(() => localStorage.setItem('stravia-locale', 'zh-CN'))
+  await page.route('**/api/v1/currency', (route) =>
+    currencyReady
+      ? route.fulfill({ json: { data: { custom: { symbol: '¥', usd_rate: '7', first_rate: '7' } } } })
+      : route.fulfill({ status: 503, json: { error: 'Unavailable' } }),
+  )
+  await page.route('**/api/v1/projects', (route) => {
+    if (route.request().method() === 'POST') submissions++
+    return route.fulfill({ json: { data: [project] } })
+  })
+  await page.route('**/api/v1/spend/preview', (route) =>
+    route.request().postDataJSON().timezone === 'Invalid/Zone'
+      ? route.fulfill({ status: 400, json: { error: 'invalid spend reset IANA timezone' } })
+      : route.fulfill({ json: { data: { next_reset_at: '2031-01-01T00:00:00Z' } } }),
+  )
+  await page.goto('/projects?create=1')
+  const sheet = page.getByRole('dialog')
+  await sheet.locator('#project-create-name').fill('Custom')
+  await sheet.locator('#project-create-spend-mode').click()
+  await page.getByRole('option', { name: '每月', exact: true }).click()
+  const submit = sheet.locator('button[type=submit]')
+  const amount = sheet.locator('#project-create-spend')
+  await expect(sheet).toContainText('自定义币种未能加载')
+  await expect(amount).toHaveCount(0)
+  await expect(submit).toBeDisabled()
+  currencyReady = true
+  await sheet.getByRole('button', { name: '重试' }).click()
+  await amount.fill('45')
+  await expect(sheet).toContainText('重置后可用额度：¥45.00')
+  const zone = sheet.locator('#project-create-spend-timezone')
+  await zone.fill('Invalid/Zone')
+  await expect(submit).toBeDisabled()
+  await expect(sheet).toContainText('请输入有效的 IANA 时区')
+  await expect(sheet).not.toContainText('invalid spend reset')
+  await expect(sheet).not.toContainText('重置后可用额度')
+  await zone.press('Enter')
+  await zone.fill('Asia/Shanghai')
+  await expect(sheet).toContainText('重置后可用额度：¥45.00')
+  await expect(submit).toBeEnabled()
+  expect(submissions).toBe(0)
+})
+
 async function openModelAccess(
   page: Page,
   initial: Omit<typeof project, 'rpm_limit'> & { rpm_limit: number | null } = project,

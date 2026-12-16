@@ -1,5 +1,6 @@
 mod activity;
 mod model_rollup;
+mod spend;
 
 use crate::flight_recorder::FlightRecorderEngine;
 use anyhow::Context;
@@ -3987,7 +3988,7 @@ type StoredUsage = (
 );
 
 macro_rules! finish_attempt {
-    ($name:ident,$conn:ty,$all:literal,$cost:literal,$tokens:literal,$plain:literal) => {
+    ($name:ident,$conn:ty,$rollover:path,$all:literal,$cost:literal,$tokens:literal,$plain:literal) => {
         async fn $name(tx: &mut $conn,event:&RunEvent,seq:i64,now:i64)->anyhow::Result<Option<ConfirmedUsage>> {
         let RunEvent::TargetAttemptFinished {
             attempt_id,
@@ -4026,6 +4027,9 @@ macro_rules! finish_attempt {
             if let Some(amounts) = amounts {
                 let (cost_basis, cost_usd, cost_custom, billing_state, billing_usd, billing_custom) =
                     attempt_amount_columns(amounts);
+                if billing_state == Some("charged") {
+                    $rollover(&mut *tx, attempt_id, chrono::Utc::now().timestamp()).await?;
+                }
                 query = query
                     .bind(cost_basis)
                     .bind(cost_usd)
@@ -4056,6 +4060,7 @@ macro_rules! finish_attempt {
 finish_attempt!(
     finish_attempt_sqlite,
     sqlx::SqliteConnection<'_>,
+    spend::sqlite,
     "UPDATE target_attempt_observations SET status=?,status_code=?,error_code=?,error_source=?,error_message=?,upstream_error_code=?,finished_at=?,duration_ms=?,first_token_ms=?,cost_basis=?,cost_usd_nanos=?,cost_custom_nanos=?,billing_state=?,billing_usd_nanos=?,billing_custom_nanos=?,input_tokens=COALESCE(?,input_tokens),output_tokens=COALESCE(?,output_tokens),cache_read_tokens=COALESCE(?,cache_read_tokens),cache_write_tokens=COALESCE(?,cache_write_tokens),reasoning_tokens=COALESCE(?,reasoning_tokens),image_count=COALESCE(?,image_count),input_characters=COALESCE(?,input_characters),audio_duration_ms=COALESCE(?,audio_duration_ms),usage_recorded=1,last_event_sequence=? WHERE id=?",
     "UPDATE target_attempt_observations SET status=?,status_code=?,error_code=?,error_source=?,error_message=?,upstream_error_code=?,finished_at=?,duration_ms=?,first_token_ms=?,cost_basis=?,cost_usd_nanos=?,cost_custom_nanos=?,billing_state=?,billing_usd_nanos=?,billing_custom_nanos=?,last_event_sequence=? WHERE id=?",
     "UPDATE target_attempt_observations SET status=?,status_code=?,error_code=?,error_source=?,error_message=?,upstream_error_code=?,finished_at=?,duration_ms=?,first_token_ms=?,input_tokens=COALESCE(?,input_tokens),output_tokens=COALESCE(?,output_tokens),cache_read_tokens=COALESCE(?,cache_read_tokens),cache_write_tokens=COALESCE(?,cache_write_tokens),reasoning_tokens=COALESCE(?,reasoning_tokens),image_count=COALESCE(?,image_count),input_characters=COALESCE(?,input_characters),audio_duration_ms=COALESCE(?,audio_duration_ms),usage_recorded=1,last_event_sequence=? WHERE id=?",
@@ -4064,6 +4069,7 @@ finish_attempt!(
 finish_attempt!(
     finish_attempt_postgres,
     sqlx::PgConnection<'_>,
+    spend::postgres,
     "UPDATE target_attempt_observations SET status=$1,status_code=$2,error_code=$3,error_source=$4,error_message=$5,upstream_error_code=$6,finished_at=$7,duration_ms=$8,first_token_ms=$9,cost_basis=$10,cost_usd_nanos=$11,cost_custom_nanos=$12,billing_state=$13,billing_usd_nanos=$14,billing_custom_nanos=$15,input_tokens=COALESCE($16,input_tokens),output_tokens=COALESCE($17,output_tokens),cache_read_tokens=COALESCE($18,cache_read_tokens),cache_write_tokens=COALESCE($19,cache_write_tokens),reasoning_tokens=COALESCE($20,reasoning_tokens),image_count=COALESCE($21,image_count),input_characters=COALESCE($22,input_characters),audio_duration_ms=COALESCE($23,audio_duration_ms),usage_recorded=TRUE,last_event_sequence=$24 WHERE id=$25",
     "UPDATE target_attempt_observations SET status=$1,status_code=$2,error_code=$3,error_source=$4,error_message=$5,upstream_error_code=$6,finished_at=$7,duration_ms=$8,first_token_ms=$9,cost_basis=$10,cost_usd_nanos=$11,cost_custom_nanos=$12,billing_state=$13,billing_usd_nanos=$14,billing_custom_nanos=$15,last_event_sequence=$16 WHERE id=$17",
     "UPDATE target_attempt_observations SET status=$1,status_code=$2,error_code=$3,error_source=$4,error_message=$5,upstream_error_code=$6,finished_at=$7,duration_ms=$8,first_token_ms=$9,input_tokens=COALESCE($10,input_tokens),output_tokens=COALESCE($11,output_tokens),cache_read_tokens=COALESCE($12,cache_read_tokens),cache_write_tokens=COALESCE($13,cache_write_tokens),reasoning_tokens=COALESCE($14,reasoning_tokens),image_count=COALESCE($15,image_count),input_characters=COALESCE($16,input_characters),audio_duration_ms=COALESCE($17,audio_duration_ms),usage_recorded=TRUE,last_event_sequence=$18 WHERE id=$19",

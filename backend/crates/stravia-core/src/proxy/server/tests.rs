@@ -227,6 +227,7 @@ async fn protected_responses_router_with_base_url(
             expires_at: None,
             history_recall_enabled: false,
             transparent_injection_enabled: false,
+            spend_reset_policy: None,
             spend_limit: None,
         })
         .await
@@ -244,6 +245,7 @@ async fn protected_responses_router_with_base_url(
                     history_recall_enabled: None,
                     transparent_injection_enabled: None,
                     expires_at: None,
+                    spend_reset_policy: None,
                     spend_limit: None,
                 },
             )
@@ -842,6 +844,7 @@ async fn artifact_upload_fixture() -> ArtifactUploadFixture {
             expires_at: None,
             history_recall_enabled: false,
             transparent_injection_enabled: false,
+            spend_reset_policy: None,
             spend_limit: None,
         })
         .await
@@ -1038,6 +1041,7 @@ async fn artifact_repeated_http_uploads_keep_one_identity_and_download() {
             expires_at: None,
             history_recall_enabled: false,
             transparent_injection_enabled: false,
+            spend_reset_policy: None,
             spend_limit: None,
         })
         .await

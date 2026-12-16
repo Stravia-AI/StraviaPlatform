@@ -372,7 +372,8 @@ def downgrade_to_pre_search_schema(server: HistoryServer) -> None:
     0090 的模型分解事实及归档随 0068 的模型分解一并移除。
     0091–0092 将事件中的块和工具引用还原到旧表，并补回 Run 上的旧列。
     0093 先移除事务批次对象；来源触发器与原有统计一起还原。
-    0094 增加项目图标，回退时随 projects 表一并清理。
+    0094 增加项目图标，0095 移除项目有效期，回退时随 projects 表一并清理。
+    0096 的项目计划随 project_spend 清理，保留的密钥消费表须移除计划列。
     """
     migrations_dir = Path(__file__).resolve().parents[3] / "backend/crates/stravia-core/migrations"
 
@@ -426,6 +427,8 @@ def downgrade_to_pre_search_schema(server: HistoryServer) -> None:
 
     # 两种数据库均在删除统计视图和触发器后回退，保留已有 Key、模型绑定和历史记录。
     pre_project = """
+        ALTER TABLE api_key_spend DROP COLUMN next_reset_at;
+        ALTER TABLE api_key_spend DROP COLUMN reset_policy;
         ALTER TABLE api_keys DROP COLUMN history_recall_enabled;
         DROP TABLE provider_model_allowance_suspensions;
         DROP INDEX vendor_atomic_cells_provider_idx;

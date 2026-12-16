@@ -126,6 +126,7 @@ async fn antigravity_independent_image_recovery_case(
             history_recall_enabled: false,
             transparent_injection_enabled: false,
             spend_limit: None,
+            spend_reset_policy: None,
         })
         .await?;
     // Exercise the real independent-capability consumer and installed Wasm

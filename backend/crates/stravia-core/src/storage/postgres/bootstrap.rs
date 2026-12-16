@@ -62,25 +62,6 @@ pub(super) fn api_key_select(suffix: Option<&str>) -> String {
     sql
 }
 
-pub(super) fn api_key_with_bindings(row: ApiKey) -> ApiKeyWithBindings {
-    ApiKeyWithBindings {
-        id: row.id,
-        token: row.token,
-        name: row.name,
-        project_id: row.project_id,
-        project_name: String::new(),
-        rpm_limit: row.rpm_limit,
-        spend_limit_nanos: row.spend_limit_nanos,
-        spend: crate::storage::traits::ApiKeySpend::default(),
-        is_enabled: row.is_enabled,
-        transparent_injection_enabled: row.transparent_injection_enabled,
-        history_recall_enabled: row.history_recall_enabled,
-        expires_at: row.expires_at,
-        created_at: row.created_at,
-        updated_at: row.updated_at,
-    }
-}
-
 pub(super) fn normalize_provider_vendor(vendor: Option<&str>) -> Option<String> {
     vendor
         .map(str::trim)

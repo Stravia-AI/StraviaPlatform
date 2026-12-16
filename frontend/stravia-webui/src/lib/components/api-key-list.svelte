@@ -1,4 +1,6 @@
 <script lang="ts">
+import { spendRefresh } from '#lib/spend.js'
+import SpendSummary from '#lib/components/spend-summary.svelte'
 import * as m from '#lib/paraglide/messages.js'
 import { goto } from '$app/navigation'
 import { page } from '$app/state'
@@ -85,9 +87,11 @@ const apiKeysQuery = createQuery(() => {
   return {
     queryKey: id !== undefined ? ['api-keys', { projectId: id }] : ['api-keys'],
     queryFn: () => (id !== undefined ? admin.apiKeys.listByProject(id) : admin.apiKeys.list()),
+    ...spendRefresh,
     staleTime: 0,
   }
 })
+const apiKeys = $derived(apiKeysQuery.data ?? [])
 const activityQuery = createQuery(() => {
   const id = scopeId
   return {
@@ -99,15 +103,21 @@ const activityQuery = createQuery(() => {
 })
 const activityById = $derived(new Map(activityQuery.data?.map((item) => [item.api_key_id, item])))
 const currencyQuery = createQuery(() => currencyQueryOptions())
-const display = $derived(displayCurrency(currencyQuery.data ?? null))
+const symbol = $derived(currencyQuery.isSuccess ? displayCurrency(currencyQuery.data).symbol : undefined)
 let editorOpen = $state(false)
 let editorApiKey = $state<ApiKey>()
+let openedRows: ApiKey[] | undefined
+// Keep the detail's secret and draft independent of refreshed (possibly masked) rows.
+const refreshedKey = $derived(
+  editorOpen && editorApiKey && apiKeysQuery.data !== openedRows
+    ? apiKeys.find((item) => item.id === editorApiKey?.id)
+    : undefined,
+)
 let editorSession = $state(0)
 let deleteTarget = $state<ApiKey>()
 let deleteOpen = $state(false)
 let actingKeyId = $state<string>()
 
-const apiKeys = $derived(apiKeysQuery.data ?? [])
 let table = $state<DataTableController<ApiKey>>()
 let pagination = $state({ pageIndex: 0, pageSize: 25 })
 const projectNames = $derived(new Map(projects.map((item) => [item.id, item.name])))
@@ -176,7 +186,7 @@ const columns = apiKeyColumnHelper.columns([
     {
       id: 'availableBalance',
       header: () => m.api_keys_available_balance(),
-      cell: (context) => balanceLabel(context.row.original),
+      cell: (context) => renderSnippet(balanceCell, context.row.original),
       meta: {
         label: () => m.api_keys_available_balance(),
         cellClass: 'font-technical whitespace-normal wrap-anywhere tabular-nums',
@@ -235,7 +245,9 @@ function limitsLabel(apiKey: ApiKey): string {
 function balanceLabel(apiKey: ApiKey): string {
   return apiKey.spend_available == null
     ? m.api_key_editor_unlimited()
-    : formatCostAmount(apiKey.spend_available, display.symbol)
+    : symbol
+      ? formatCostAmount(apiKey.spend_available, symbol)
+      : '—'
 }
 
 function openApiKey(apiKey: ApiKey, event: MouseEvent): void {
@@ -263,6 +275,7 @@ async function openEditor(apiKey?: ApiKey, id = apiKey?.id): Promise<void> {
     const detail = id && projectId ? await admin.apiKeys.get(projectId, id) : apiKey
     if (disposed || request !== editorRequest) return
     editorApiKey = detail
+    openedRows = apiKeysQuery.data
     editorSession += 1
     editorOpen = true
   } catch (error) {
@@ -398,6 +411,11 @@ async function deleteKey(): Promise<void> {
     class="inline-flex items-center text-sm whitespace-normal wrap-anywhere underline-offset-2 hover:underline">
     {owner(apiKey)}
   </a>
+{/snippet}
+
+{#snippet balanceCell(apiKey: ApiKey)}
+  <span>{balanceLabel(apiKey)}</span>
+  <SpendSummary source={apiKey} {symbol} />
 {/snippet}
 
 {#snippet activity(apiKey: ApiKey)}
@@ -542,6 +560,7 @@ async function deleteKey(): Promise<void> {
               {#if !project}<span class="rounded-sm bg-muted px-1.5 py-0.5">{owner(apiKey)}</span>{/if}
               <span class="font-technical">{limitsLabel(apiKey)}</span>
               <span>{m.api_keys_available_balance()}: {balanceLabel(apiKey)}</span>
+              <SpendSummary source={apiKey} {symbol} />
               {@render status(apiKey)}
               {@render expiry(apiKey)}
               <div class="mt-1 w-full">{@render activity(apiKey)}</div>
@@ -575,6 +594,7 @@ async function deleteKey(): Promise<void> {
     initialProjectId={filterProjectId}
     {focusHistoryRecall}
     bind:open={editorOpen}
+    {refreshedKey}
     apiKey={editorApiKey} />
 {/key}
 

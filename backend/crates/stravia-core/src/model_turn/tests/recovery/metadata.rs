@@ -159,6 +159,7 @@ async fn continuation_recovery_discards_failed_operation_metadata() {
             expires_at: None,
             history_recall_enabled: false,
             transparent_injection_enabled: false,
+            spend_reset_policy: None,
             spend_limit: None,
         })
         .await

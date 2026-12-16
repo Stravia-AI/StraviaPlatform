@@ -91,6 +91,7 @@ async fn replay_token(gateway: &Gateway, project_id: &str, name: &str) -> anyhow
             history_recall_enabled: false,
             transparent_injection_enabled: false,
             spend_limit: None,
+            spend_reset_policy: None,
         })
         .await?;
     Ok(key.token)

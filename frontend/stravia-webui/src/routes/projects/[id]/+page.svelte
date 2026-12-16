@@ -1,4 +1,5 @@
 <script lang="ts">
+import SpendSummary from '#lib/components/spend-summary.svelte'
 import RoutePage from '#lib/components/route-page.svelte'
 import { untrack } from 'svelte'
 import { resolve } from '$app/paths'
@@ -292,6 +293,7 @@ const detail = (id: string) => logs + '&interaction=' + encodeURIComponent(id)
             </span>
           </div>
         {/if}
+        <SpendSummary source={project} />
         {#if currency.error}{@render failure(currency)}{/if}
       </section>
       <OverviewList

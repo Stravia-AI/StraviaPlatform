@@ -291,6 +291,7 @@ async fn create_key_in_project(
             history_recall_enabled: false,
             transparent_injection_enabled: true,
             spend_limit: None,
+            spend_reset_policy: None,
         })
         .await
 }

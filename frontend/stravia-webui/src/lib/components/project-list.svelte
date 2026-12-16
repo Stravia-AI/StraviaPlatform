@@ -1,4 +1,7 @@
 <script lang="ts">
+import SpendFields from '#lib/components/spend-fields.svelte'
+import { spendRefresh, spendChanges, spendDraft } from '#lib/spend.js'
+import { createSpendEditor } from '#lib/spend-editor.svelte.js'
 import ProjectEntryList from '#lib/components/project-entry-list.svelte'
 import RoutePage from '#lib/components/route-page.svelte'
 import * as m from '#lib/paraglide/messages.js'
@@ -41,7 +44,12 @@ let { governance = false }: { governance?: boolean } = $props()
 const title = $derived(governance ? m.projects_title() : m.projects_all())
 const recent = recentProjectIds()
 const queryClient = useQueryClient()
-const projectsQuery = createQuery(() => ({ queryKey: ['projects'], queryFn: admin.projects.list, staleTime: 0 }))
+const projectsQuery = createQuery(() => ({
+  queryKey: ['projects'],
+  queryFn: admin.projects.list,
+  staleTime: 0,
+  ...spendRefresh,
+}))
 const projects = $derived.by(() => {
   const items = projectsQuery.data ?? []
   if (governance || !recent.length) return items
@@ -61,7 +69,12 @@ let createName = $state('')
 let createDescription = $state('')
 let createEnabled = $state(true)
 let creating = $state(false)
-const baseline = new DraftBaseline(() => [createName, createDescription, createEnabled])
+let quota = $state(spendDraft())
+const spend = createSpendEditor(
+  () => quota,
+  () => createOpen,
+)
+const baseline = new DraftBaseline(() => [createName, createDescription, createEnabled, quota])
 const guard = new DraftGuard({ dirty: () => createOpen && baseline.dirty, busy: () => creating })
 
 let deleteTarget = $state<Project>()
@@ -86,6 +99,8 @@ function openCreate(): void {
   createName = ''
   createDescription = ''
   createEnabled = true
+  quota = spendDraft()
+  baseline.reset()
   createOpen = true
 }
 
@@ -96,12 +111,18 @@ async function submitCreate(event: SubmitEvent): Promise<void> {
     toast.error(m.projects_name_required())
     return
   }
+  const issue = spend.issue
+  if (issue) {
+    toast.error(issue)
+    return
+  }
   creating = true
   try {
     const created = await admin.projects.create({
       name: createName.trim(),
       description: createDescription.trim(),
       is_enabled: createEnabled,
+      ...spendChanges(quota),
     })
     createOpen = false
     await queryClient.invalidateQueries({ queryKey: ['projects'] })
@@ -277,6 +298,7 @@ async function confirmDelete(): Promise<void> {
               placeholder={m.projects_description_placeholder()}
               rows={3} />
           </Field.Field>
+          <SpendFields id="project-create-spend" projectBudget bind:draft={quota} editor={spend} />
           <div class="flex items-center justify-between gap-4 py-1">
             <span class="text-sm font-medium">{m.common_enabled_status()}</span>
             <Switch aria-label={m.common_enabled_status()} bind:checked={createEnabled} />
@@ -291,7 +313,7 @@ async function confirmDelete(): Promise<void> {
           onclick={() => guard.request(() => (createOpen = false))}>
           {m.common_cancel()}
         </Button>
-        <Button type="submit" disabled={creating}>{m.projects_create()}</Button>
+        <Button type="submit" disabled={creating || !!spend.issue}>{m.projects_create()}</Button>
       </Sheet.Footer>
     </form>
   </Sheet.Content>

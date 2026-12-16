@@ -1,17 +1,21 @@
 <script lang="ts">
+import SpendFields from '#lib/components/spend-fields.svelte'
+import { resetTime, spendChanges, spendDraft } from '#lib/spend.js'
+import { createSpendEditor } from '#lib/spend-editor.svelte.js'
+import SpendSummary from '#lib/components/spend-summary.svelte'
 import * as m from '#lib/paraglide/messages.js'
 import { resolve } from '$app/paths'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
 import CopyIcon from '@lucide/svelte/icons/copy'
 import type { MouseEventHandler } from 'svelte/elements'
 import { toast } from 'svelte-sonner'
-import { admin, capabilitiesQueryOptions, currencyQueryOptions } from '#lib/admin-client.js'
+import { admin, capabilitiesQueryOptions } from '#lib/admin-client.js'
+import { untrack } from 'svelte'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { copyText } from '#lib/clipboard.js'
 import { DraftBaseline, DraftGuard } from '#lib/draft-guard.svelte.js'
-import { formatLogTime } from '#lib/format.js'
 
-import { displayCurrency, formatAmount } from '#lib/money.js'
+import { formatAmount } from '#lib/money.js'
 
 import type { ApiKey, Project, UpdateApiKey } from '#lib/types.js'
 import DraftDiscardDialog from '#lib/components/draft-discard-dialog.svelte'
@@ -38,7 +42,7 @@ interface KeyForm {
   name: string
   projectId: string
   rpmLimit: string
-  spendLimit: string
+  quota: ReturnType<typeof spendDraft>
   expiresAt: string
   enabled: boolean
   transparentInjectionEnabled: boolean
@@ -48,6 +52,7 @@ interface KeyForm {
 interface Props {
   open?: boolean
   apiKey?: ApiKey
+  refreshedKey?: ApiKey
   project?: Project
   initialProjectId?: string
   focusHistoryRecall?: boolean
@@ -58,6 +63,7 @@ interface Props {
 let {
   open = $bindable(false),
   apiKey,
+  refreshedKey,
   project,
   initialProjectId,
   focusHistoryRecall,
@@ -70,11 +76,23 @@ const projectsQuery = createQuery(() => ({ queryKey: ['projects'], queryFn: admi
 const projects = $derived(projectsQuery.data ?? [])
 const capabilitiesQuery = createQuery(() => capabilitiesQueryOptions())
 const capabilities = $derived(capabilitiesQuery.data?.capabilities ?? [])
-const currencyQuery = createQuery(() => currencyQueryOptions())
-const currency = $derived(currencyQuery.data ?? null)
-const display = $derived(displayCurrency(currency))
+// Edits compare against the opened snapshot, never a later query refresh.
+const initial = untrack(() => apiKey)
+let createdSecret = $state<string>()
 let form = $state(keyForm())
-const changingProject = $derived(apiKey != null && form.projectId !== apiKey.project_id)
+const live = $derived(refreshedKey ?? apiKey)
+let counter = $derived(live?.spend)
+const savedQuota = $derived({
+  spend: counter,
+  spend_reset_policy: live?.spend_reset_policy,
+  spend_limit: live?.spend_limit,
+})
+const spend = createSpendEditor(
+  () => form.quota,
+  () => (presentation === 'page' || open) && !createdSecret,
+  () => savedQuota,
+)
+const changingProject = $derived(initial != null && form.projectId !== initial.project_id)
 const historyRecallEnabled = $derived(!changingProject && form.historyRecallEnabled)
 const selectedProjectLabel = $derived(
   projects.find((project) => project.id === form.projectId)?.name ??
@@ -84,25 +102,20 @@ let saving = $state(false)
 let resettingSpend = $state(false)
 let resetConfirmOpen = $state(false)
 let moveConfirmOpen = $state(false)
-let createdSecret = $state<string>()
 const secretResetKey = $derived(`${open}:${apiKey?.id ?? 'new'}`)
 // 草稿离开保护：创建成功后密钥只读展示，不再是草稿。
 const baseline = new DraftBaseline(() => form)
 const guard = new DraftGuard({ dirty: () => !createdSecret && baseline.dirty, busy: () => saving })
-const spendLimitIssue = $derived.by(() => {
-  const value = form.spendLimit.trim()
-  if (!value) return ''
-  return /^(?:0|[1-9]\d*)(?:\.\d+)?$/.test(value) && Number(value) > 0 ? '' : m.spend_limit_invalid()
-})
+const spendLimitIssue = $derived(spend.issue)
 
-function keyForm(source: ApiKey | undefined = apiKey): KeyForm {
+function keyForm(source: ApiKey | undefined = initial): KeyForm {
   return {
     key: source?.key ?? '',
     customKey: source != null,
     name: source?.name ?? '',
     projectId: project?.id ?? source?.project_id ?? initialProjectId ?? DEFAULT_PROJECT_ID,
     rpmLimit: source?.rpm_limit ? String(source.rpm_limit) : '',
-    spendLimit: source?.spend_limit == null ? '' : String(source.spend_limit),
+    quota: spendDraft(source),
     expiresAt: source?.expires_at ? toDateTimeLocal(source.expires_at) : '',
     enabled: source?.is_enabled ?? true,
     transparentInjectionEnabled: source?.transparent_injection_enabled ?? false,
@@ -143,7 +156,7 @@ async function resetSpent(): Promise<void> {
   if (!apiKey || resettingSpend) return
   resettingSpend = true
   try {
-    await admin.apiKeys.resetSpend(apiKey.id, project?.id)
+    counter = await admin.apiKeys.resetSpend(apiKey.id, project?.id)
     resetConfirmOpen = false
     await queryClient.invalidateQueries({ queryKey: ['api-keys'] })
     toast.success(m.spend_reset_done())
@@ -154,8 +167,12 @@ async function resetSpent(): Promise<void> {
   }
 }
 
-const spentLabel = $derived(apiKey?.spend ? formatAmount(apiKey.spend.spent, display.symbol) : m.spend_not_recorded())
-const lastResetLabel = $derived(apiKey?.spend?.reset_at ? formatLogTime(apiKey.spend.reset_at) : m.spend_never_reset())
+const spentLabel = $derived(
+  !counter ? m.spend_not_recorded() : spend.symbol ? formatAmount(counter.spent, spend.symbol) : '—',
+)
+const lastResetLabel = $derived(
+  counter?.reset_at ? resetTime(counter.reset_at, live?.spend_reset_policy?.timezone) : m.spend_never_reset(),
+)
 
 async function saveKey(moveConfirmed = false): Promise<void> {
   if (saving) return
@@ -185,19 +202,19 @@ async function saveKey(moveConfirmed = false): Promise<void> {
       name: form.name.trim(),
       project_id: project?.id ?? form.projectId,
       rpm_limit: form.rpmLimit === '' || form.rpmLimit == null ? null : Number(form.rpmLimit),
-      spend_limit: form.spendLimit.trim() || null,
+      ...spendChanges(form.quota, initial),
       transparent_injection_enabled: form.transparentInjectionEnabled,
       history_recall_enabled: historyRecallEnabled,
       expires_at: form.expiresAt ? new Date(form.expiresAt).toISOString() : undefined,
     }
-    if (apiKey) {
+    if (initial) {
+      const apiKey = initial
       const changes: UpdateApiKey = { ...input, is_enabled: form.enabled }
       // Never replay an old binding or grant when editing unrelated fields.
       if (!changingProject) delete changes.project_id
       if (input.key === apiKey.key) delete changes.key
       if (input.name === apiKey.name) delete changes.name
       if (input.rpm_limit === apiKey.rpm_limit) delete changes.rpm_limit
-      if (input.spend_limit === (apiKey.spend_limit ?? null)) delete changes.spend_limit
       if (form.enabled === apiKey.is_enabled) delete changes.is_enabled
       if (input.transparent_injection_enabled === apiKey.transparent_injection_enabled)
         delete changes.transparent_injection_enabled
@@ -367,25 +384,7 @@ async function saveKey(moveConfirmed = false): Promise<void> {
             </InputGroup.Addon>
           </InputGroup.Root>
         </Field.Field>
-        <Field.Field size="setting" data-invalid={spendLimitIssue ? true : undefined}>
-          <Field.Label for="api-key-spend-limit" hint={m.spend_limit_help()}>{m.spend_limit()}</Field.Label>
-          <InputGroup.Root>
-            <InputGroup.Addon align="inline-start">
-              <InputGroup.Text class="font-technical">{display.symbol}</InputGroup.Text>
-            </InputGroup.Addon>
-            <InputGroup.Input
-              id="api-key-spend-limit"
-              bind:value={form.spendLimit}
-              inputmode="decimal"
-              class="font-technical"
-              placeholder={m.api_key_editor_unlimited()}
-              autocomplete="off" />
-          </InputGroup.Root>
-          <Field.Description>{m.spend_limit_admission_help()}</Field.Description>
-          {#if spendLimitIssue && form.spendLimit.length > 0}
-            <Field.FieldError>{spendLimitIssue}</Field.FieldError>
-          {/if}
-        </Field.Field>
+        <SpendFields id="api-key-spend-limit" bind:draft={form.quota} editor={spend} />
         <Field.Field size="datetime">
           <Field.Label for="api-key-expires" hint={m.api_key_editor_never_expires_placeholder()}>
             {m.api_key_editor_expires()}
@@ -396,6 +395,7 @@ async function saveKey(moveConfirmed = false): Promise<void> {
       {#if apiKey}
         <div class="mt-4 flex min-w-0 flex-col border-t">
           <SettingRow title={m.spend_spent()} value={spentLabel} layout="inline" />
+          <SpendSummary source={savedQuota} symbol={spend.symbol} />
           <SettingRow title={m.spend_last_reset()} value={lastResetLabel} layout="inline" />
           <SettingRow title={m.spend_reset()} layout="inline">
             {#snippet children({ titleId })}
@@ -453,7 +453,7 @@ async function saveKey(moveConfirmed = false): Promise<void> {
       <EditorActions>
         <Button href={resolve('admin/api-keys')} variant="outline" disabled={saving}>{m.common_cancel()}</Button>
 
-        <Button type="submit" disabled={saving}>
+        <Button type="submit" disabled={saving || !!spendLimitIssue}>
           {#if saving}<Spinner data-icon="inline-start" />{/if}{m.api_key_editor_save_api_key()}
         </Button>
       </EditorActions>
@@ -467,7 +467,7 @@ async function saveKey(moveConfirmed = false): Promise<void> {
       <Sheet.Footer class="route-overlay-footer">
         <Button type="button" variant="outline" disabled={saving} onclick={() => guard.request(() => setOpen(false))}>
           {m.common_cancel()}
-        </Button><Button type="submit" disabled={saving}>
+        </Button><Button type="submit" disabled={saving || !!spendLimitIssue}>
           {#if saving}<Spinner data-icon="inline-start" />{/if}{m.api_key_editor_save_api_key()}
         </Button>
       </Sheet.Footer>

@@ -1,4 +1,4 @@
-import type { ApiKeySpend } from './money'
+import type { ApiKeySpend, SpendResetPolicy } from './money'
 
 export interface ApiKey {
   id: string
@@ -9,6 +9,8 @@ export interface ApiKey {
   rpm_limit: number | null
   /** Decimal string in the current display currency; null means unlimited. */
   spend_limit?: string | null
+  /** Omitted on unchanged updates; null disables automatic resets. */
+  spend_reset_policy?: SpendResetPolicy | null
   spend?: ApiKeySpend
   /** 剩余可消费金额（展示币种，已消费超出上限时为 "0"）；不限时为 null。 */
   spend_available?: string | null
@@ -27,6 +29,8 @@ export interface CreateApiKey {
   project_id?: string
   rpm_limit?: number | null
   spend_limit?: string | null
+  /** Omitted on unchanged updates; null disables automatic resets. */
+  spend_reset_policy?: SpendResetPolicy | null
   transparent_injection_enabled: boolean
   /** Project-wide history access is off unless explicitly granted. */
   history_recall_enabled?: boolean
@@ -39,6 +43,8 @@ export interface UpdateApiKey {
   project_id?: string
   rpm_limit?: number | null
   spend_limit?: string | null
+  /** Omitted on unchanged updates; null disables automatic resets. */
+  spend_reset_policy?: SpendResetPolicy | null
   is_enabled?: boolean
   transparent_injection_enabled?: boolean
   /** Omit to preserve the grant. Changing projects always revokes it, even when true is sent. */

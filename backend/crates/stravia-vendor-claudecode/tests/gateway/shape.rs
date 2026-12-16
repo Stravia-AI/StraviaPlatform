@@ -233,6 +233,7 @@ async fn claude_inference_uses_genuine_tls_shape_and_ordered_http1() -> anyhow::
             history_recall_enabled: false,
             transparent_injection_enabled: false,
             spend_limit: None,
+            spend_reset_policy: None,
         })
         .await?;
     let response = tokio::time::timeout(

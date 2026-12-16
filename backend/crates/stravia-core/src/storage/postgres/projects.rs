@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use crate::db::models::{CreateProject, Project, ProjectWithBindings, UpdateProject};
-use crate::storage::money::parse_spend_limit;
+use crate::storage::spend::{self, Owner, postgres as spends};
 use crate::storage::traits::{ProjectSpend, ProjectStore};
 
 use super::*;
@@ -11,32 +11,35 @@ pub(super) struct PostgresProjectStore {
     pub(super) pool: Pool<Postgres>,
 }
 
-fn project_select(suffix: Option<&str>) -> String {
-    let mut sql = String::from(
-        "SELECT id, name, description, icon, is_default, is_enabled, rpm_limit, spend_limit_nanos, allow_all_models, feature_overrides_json, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS created_at, to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS updated_at FROM projects",
-    );
-    if let Some(suffix) = suffix {
-        sql.push(' ');
-        sql.push_str(suffix);
-    } else {
-        sql.push_str(" ORDER BY is_default DESC, created_at ASC, id ASC");
-    }
-    sql
-}
+const PROJECT_WITH_SPEND: &str =
+    "SELECT p.id, p.name, p.description, p.icon, p.is_default, p.is_enabled,
+    p.rpm_limit, p.spend_limit_nanos, p.allow_all_models, p.feature_overrides_json,
+    to_char(p.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS created_at,
+    to_char(p.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS updated_at,
+    COALESCE(s.spent_custom_nanos, 0) AS spent_custom_nanos,
+    COALESCE(s.spent_usd_unconverted_nanos, 0) AS spent_usd_unconverted_nanos,
+    s.reset_at, s.reset_policy, s.next_reset_at
+    FROM projects p LEFT JOIN project_spend s ON s.project_id = p.id";
 
 #[async_trait]
 impl ProjectStore for PostgresProjectStore {
     async fn list(&self) -> anyhow::Result<Vec<ProjectWithBindings>> {
-        let rows = sqlx::query_as::<_, Project>(sqlx::AssertSqlSafe(project_select(None)))
-            .fetch_all(&self.pool)
-            .await?;
+        let rows = sqlx::query_as::<_, spend::ProjectRow>(sqlx::AssertSqlSafe(format!(
+            "{PROJECT_WITH_SPEND} ORDER BY p.is_default DESC, p.created_at ASC, p.id ASC"
+        )))
+        .fetch_all(&self.pool)
+        .await?;
+        let now = chrono::Utc::now().timestamp();
         let mut model_ids = load_all_project_model_ids(&self.pool).await?;
-        let mut spends = load_all_project_spends(&self.pool).await?;
         let mut key_counts = load_all_project_api_key_counts(&self.pool).await?;
         let mut items = Vec::with_capacity(rows.len());
-        for row in rows {
+        for spend::ProjectRow {
+            project: row,
+            mut spend,
+        } in rows
+        {
             let project_model_ids = model_ids.remove(&row.id).unwrap_or_default();
-            let spend = spends.remove(&row.id).unwrap_or_default();
+            spend.advance(now)?;
             let api_key_count = key_counts.remove(&row.id).unwrap_or(0);
             items.push(project_with_bindings(
                 row,
@@ -49,17 +52,21 @@ impl ProjectStore for PostgresProjectStore {
     }
 
     async fn get(&self, id: &str) -> anyhow::Result<Option<ProjectWithBindings>> {
-        let row = sqlx::query_as::<_, Project>(sqlx::AssertSqlSafe(project_select(Some(
-            "WHERE id = $1",
-        ))))
+        let row = sqlx::query_as::<_, spend::ProjectRow>(sqlx::AssertSqlSafe(format!(
+            "{PROJECT_WITH_SPEND} WHERE p.id = $1"
+        )))
         .bind(id)
         .fetch_optional(&self.pool)
         .await?;
-        let Some(row) = row else {
+        let Some(spend::ProjectRow {
+            project: row,
+            mut spend,
+        }) = row
+        else {
             return Ok(None);
         };
+        spend.advance(chrono::Utc::now().timestamp())?;
         let model_ids = list_project_model_ids(&self.pool, id).await?;
-        let spend = load_project_spend(&self.pool, id).await?;
         let api_key_count = count_project_api_keys(&self.pool, id).await?;
         Ok(Some(project_with_bindings(
             row,
@@ -83,7 +90,11 @@ impl ProjectStore for PostgresProjectStore {
 
     async fn create(&self, input: CreateProject) -> anyhow::Result<ProjectWithBindings> {
         let id = stravia_runtime_contract::identifier::new_id();
-        let spend_limit_nanos = parse_spend_limit(input.spend_limit.as_deref())?;
+        let (spend_limit_nanos, spend_change) = spend::merge_limit(
+            None,
+            Some(input.spend_limit),
+            input.spend_reset_policy.map(Some),
+        )?;
         let (allow_all_models, model_ids) =
             crate::storage::resolve_create_model_scope(input.allow_all_models, &input.model_ids)?;
         let is_enabled = input.is_enabled.unwrap_or(true);
@@ -102,15 +113,21 @@ impl ProjectStore for PostgresProjectStore {
         .execute(&mut *tx)
         .await?;
         replace_project_models_tx(&mut tx, &id, &model_ids).await?;
+        if let Some(change) = spend_change {
+            spends::change(&mut tx, Owner::Project, &id, change).await?;
+        }
         tx.commit().await?;
         self.get(&id).await?.context("project missing after create")
     }
 
     async fn update(&self, id: &str, input: UpdateProject) -> anyhow::Result<ProjectWithBindings> {
         let mut tx = self.pool.begin().await?;
-        let current = sqlx::query_as::<_, Project>(sqlx::AssertSqlSafe(project_select(Some(
-            "WHERE id = $1 FOR UPDATE",
-        ))))
+        if input.spend_reset_policy.is_some() || input.spend_limit.is_some() {
+            super::money::lock_spend_change(&mut tx).await?;
+        }
+        let current = sqlx::query_as::<_, Project>(sqlx::AssertSqlSafe(format!(
+            "{PROJECT_WITH_SPEND} WHERE p.id = $1 FOR NO KEY UPDATE OF p"
+        )))
         .bind(id)
         .fetch_optional(&mut *tx)
         .await?
@@ -130,6 +147,9 @@ impl ProjectStore for PostgresProjectStore {
         .bind(id)
         .execute(&mut *tx)
         .await?;
+        if let Some(change) = merged.spend_change {
+            spends::change(&mut tx, Owner::Project, id, change).await?;
+        }
         if let Some(model_ids) = merged.model_ids.as_deref() {
             replace_project_models_tx(&mut tx, id, model_ids).await?;
         }
@@ -276,52 +296,6 @@ async fn replace_project_models_tx(
         .await?;
     }
     Ok(())
-}
-
-async fn load_project_spend(
-    pool: &Pool<Postgres>,
-    project_id: &str,
-) -> anyhow::Result<ProjectSpend> {
-    let row: Option<(i64, i64, Option<String>)> = sqlx::query_as(
-        "SELECT spent_custom_nanos, spent_usd_unconverted_nanos, reset_at FROM project_spend WHERE project_id = $1",
-    )
-    .bind(project_id)
-    .fetch_optional(pool)
-    .await?;
-    Ok(row
-        .map(
-            |(spent_custom_nanos, spent_usd_unconverted_nanos, reset_at)| ProjectSpend {
-                spent_custom_nanos,
-                spent_usd_unconverted_nanos,
-                reset_at,
-            },
-        )
-        .unwrap_or_default())
-}
-
-async fn load_all_project_spends(
-    pool: &Pool<Postgres>,
-) -> anyhow::Result<HashMap<String, ProjectSpend>> {
-    let rows: Vec<(String, i64, i64, Option<String>)> = sqlx::query_as(
-        "SELECT project_id, spent_custom_nanos, spent_usd_unconverted_nanos, reset_at FROM project_spend",
-    )
-    .fetch_all(pool)
-    .await?;
-    Ok(rows
-        .into_iter()
-        .map(
-            |(project_id, spent_custom_nanos, spent_usd_unconverted_nanos, reset_at)| {
-                (
-                    project_id,
-                    ProjectSpend {
-                        spent_custom_nanos,
-                        spent_usd_unconverted_nanos,
-                        reset_at,
-                    },
-                )
-            },
-        )
-        .collect())
 }
 
 async fn count_project_api_keys(pool: &Pool<Postgres>, project_id: &str) -> anyhow::Result<i64> {

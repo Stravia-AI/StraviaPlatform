@@ -53,10 +53,17 @@ export type NewProviderCostPlan =
   | { basis: 'usage' }
   | { basis: 'subscription'; period: SubscriptionPeriod; price: ProviderCostPlanPrice }
 
+/** Natural-day schedule in an IANA timezone. Local time is HH:MM and the anchor is YYYY-MM-DD. */
+export type SpendResetPolicy = { time: string; timezone: string } & (
+  { type: 'monthly'; day: number } | { type: 'interval_days'; days: number; first_reset_date: string }
+)
+
+/** Current project or key spending counter and UTC reset instants. */
 export interface ApiKeySpend {
   /** Spent amount in the current display currency, decimal string. */
   spent: string
   reset_at: string | null
+  next_reset_at?: string | null
 }
 
 export type AttemptBillingState = 'charged' | 'unknown'

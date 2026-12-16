@@ -449,6 +449,7 @@ async fn api_key(gateway: &Gateway, route_id: &str) -> anyhow::Result<String> {
             history_recall_enabled: false,
             transparent_injection_enabled: false,
             spend_limit: None,
+            spend_reset_policy: None,
         })
         .await?
         .token)

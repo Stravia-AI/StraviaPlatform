@@ -391,6 +391,7 @@ async fn history_project(gw: &Gateway, name: &str) -> anyhow::Result<String> {
             is_enabled: Some(true),
             rpm_limit: None,
             spend_limit: None,
+            spend_reset_policy: None,
             allow_all_models: Some(true),
             model_ids: Vec::new(),
         })
@@ -670,6 +671,7 @@ async fn mcp_catalog_provider_receives_project_id_and_reflects_project_capabilit
             is_enabled: Some(true),
             rpm_limit: None,
             spend_limit: None,
+            spend_reset_policy: None,
             allow_all_models: Some(true),
             model_ids: Vec::new(),
         })
@@ -683,6 +685,7 @@ async fn mcp_catalog_provider_receives_project_id_and_reflects_project_capabilit
             name: "key-seam".into(),
             rpm_limit: None,
             spend_limit: None,
+            spend_reset_policy: None,
             expires_at: None,
             transparent_injection_enabled: false,
             history_recall_enabled: false,

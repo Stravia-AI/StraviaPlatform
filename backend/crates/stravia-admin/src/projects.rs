@@ -54,6 +54,7 @@ impl AdminService {
                 is_enabled: Some(input.is_enabled.unwrap_or(true)),
                 rpm_limit,
                 spend_limit: input.spend_limit,
+                spend_reset_policy: input.spend_reset_policy,
                 allow_all_models: Some(allow_all_models),
                 model_ids,
             })
@@ -105,6 +106,7 @@ impl AdminService {
                     is_enabled: Some(is_enabled),
                     rpm_limit: Some(rpm_limit),
                     spend_limit: input.spend_limit,
+                    spend_reset_policy: input.spend_reset_policy,
                     allow_all_models: Some(allow_all_models),
                     model_ids,
                 },

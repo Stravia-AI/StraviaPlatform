@@ -83,6 +83,7 @@ impl AdminService {
                 history_recall_enabled: input.history_recall_enabled,
                 expires_at,
                 spend_limit: input.spend_limit,
+                spend_reset_policy: input.spend_reset_policy,
             })
             .await?;
         self.gw.principal_admission.set_limit(&result.id, rpm_limit);
@@ -162,6 +163,7 @@ impl AdminService {
                     history_recall_enabled: input.history_recall_enabled,
                     expires_at,
                     spend_limit: input.spend_limit,
+                    spend_reset_policy: input.spend_reset_policy,
                 },
             )
             .await?;
@@ -325,6 +327,7 @@ mod expiry_tests {
                 transparent_injection_enabled: false,
                 history_recall_enabled: false,
                 spend_limit: None,
+                spend_reset_policy: None,
             })
             .await
             .expect("API key");
@@ -343,6 +346,7 @@ mod expiry_tests {
                     history_recall_enabled: None,
                     expires_at: None,
                     spend_limit: None,
+                    spend_reset_policy: None,
                 },
             )
             .await
@@ -362,6 +366,7 @@ mod expiry_tests {
                     history_recall_enabled: None,
                     expires_at: None,
                     spend_limit: None,
+                    spend_reset_policy: None,
                 },
             )
             .await
@@ -381,6 +386,7 @@ mod expiry_tests {
                     history_recall_enabled: None,
                     expires_at: None,
                     spend_limit: None,
+                    spend_reset_policy: None,
                 },
             )
             .await
@@ -402,6 +408,7 @@ mod expiry_tests {
                         transparent_injection_enabled: false,
                         history_recall_enabled: false,
                         spend_limit: None,
+                        spend_reset_policy: None,
                     })
                     .await
                     .is_err()

@@ -254,6 +254,7 @@ async fn codex_native_compaction_preserves_errors_and_account_identity() {
             history_recall_enabled: false,
             transparent_injection_enabled: false,
             spend_limit: None,
+            spend_reset_policy: None,
         })
         .await
         .unwrap();

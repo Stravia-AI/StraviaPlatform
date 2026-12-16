@@ -107,6 +107,7 @@ async fn project_observability_and_stats_preserve_historical_attribution_after_k
             project_id: Some(proj_a_id.clone()),
             rpm_limit: None,
             spend_limit: None,
+            spend_reset_policy: None,
             history_recall_enabled: false,
             transparent_injection_enabled: false,
             expires_at: None,

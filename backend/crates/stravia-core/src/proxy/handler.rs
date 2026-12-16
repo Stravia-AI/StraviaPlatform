@@ -299,6 +299,7 @@ mod tests {
                 expires_at: None,
                 history_recall_enabled: false,
                 transparent_injection_enabled: false,
+                spend_reset_policy: None,
                 spend_limit: None,
             })
             .await
@@ -435,6 +436,7 @@ mod tests {
                     history_recall_enabled: None,
                     transparent_injection_enabled: None,
                     expires_at: None,
+                    spend_reset_policy: None,
                     spend_limit: None,
                 },
             )
@@ -456,6 +458,7 @@ mod tests {
                     history_recall_enabled: None,
                     transparent_injection_enabled: None,
                     expires_at: Some(Some("2000-01-01T00:00:00Z".into())),
+                    spend_reset_policy: None,
                     spend_limit: None,
                 },
             )
@@ -656,6 +659,7 @@ mod tests {
             expires_at: None,
             history_recall_enabled: false,
             transparent_injection_enabled: media_understanding,
+            spend_reset_policy: None,
             spend_limit: None,
         };
         let plain_key = gateway
@@ -1078,6 +1082,7 @@ mod tests {
                 expires_at: None,
                 history_recall_enabled: false,
                 transparent_injection_enabled: false,
+                spend_reset_policy: None,
                 spend_limit: None,
             })
             .await

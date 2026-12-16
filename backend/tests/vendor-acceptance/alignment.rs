@@ -928,6 +928,7 @@ async fn run(input: Input, details: &mut ReportDetails) -> Result<usize, &'stati
                         history_recall_enabled: false,
                         transparent_injection_enabled: false,
                         spend_limit: None,
+                        spend_reset_policy: None,
                     })
                     .await?;
                 details.stage = "principal_auth";
@@ -1023,6 +1024,7 @@ async fn run(input: Input, details: &mut ReportDetails) -> Result<usize, &'stati
                         history_recall_enabled: false,
                         transparent_injection_enabled: false,
                         spend_limit: None,
+                        spend_reset_policy: None,
                     })
                     .await?;
                 let principal = stravia_runtime_contract::Principal::new(key.id);

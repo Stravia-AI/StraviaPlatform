@@ -232,6 +232,7 @@ async fn provider_route_and_key(
             history_recall_enabled: false,
             transparent_injection_enabled: false,
             spend_limit: None,
+            spend_reset_policy: None,
         })
         .await?;
     Ok((route.model_id.into(), key.token))

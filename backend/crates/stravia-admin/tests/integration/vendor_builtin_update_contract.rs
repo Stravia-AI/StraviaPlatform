@@ -329,6 +329,7 @@ async fn connection(gateway: &Gateway, base_url: &str) -> anyhow::Result<Connect
             history_recall_enabled: false,
             transparent_injection_enabled: false,
             spend_limit: None,
+            spend_reset_policy: None,
         })
         .await?;
     Ok(Connection {

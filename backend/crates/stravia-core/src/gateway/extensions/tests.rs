@@ -82,6 +82,7 @@ async fn external_search_binding_uses_public_route_name_and_respects_enabled_sta
             expires_at: None,
             history_recall_enabled: false,
             transparent_injection_enabled: false,
+            spend_reset_policy: None,
             spend_limit: None,
         })
         .await

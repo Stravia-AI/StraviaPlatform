@@ -326,6 +326,7 @@ async fn generation_http_fixture_with_usage(
             expires_at: None,
             history_recall_enabled: false,
             transparent_injection_enabled,
+            spend_reset_policy: None,
             spend_limit: None,
         })
         .await
@@ -387,6 +388,7 @@ async fn set_generation_injection(
                 history_recall_enabled: None,
                 transparent_injection_enabled: Some(transparent_injection_enabled),
                 expires_at: None,
+                spend_reset_policy: None,
                 spend_limit: None,
             },
         )

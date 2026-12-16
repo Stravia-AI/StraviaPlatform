@@ -275,6 +275,7 @@ async fn manually_installed_devin_discovers_families_assigns_a_router_and_stream
             history_recall_enabled: false,
             transparent_injection_enabled: false,
             spend_limit: None,
+            spend_reset_policy: None,
         })
         .await?;
     let request = json!({
@@ -690,6 +691,7 @@ async fn devin_mock_route(
             history_recall_enabled: false,
             transparent_injection_enabled: false,
             spend_limit: None,
+            spend_reset_policy: None,
         })
         .await?;
     Ok((directory, gateway, route.model_id.into(), key.token))

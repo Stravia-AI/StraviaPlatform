@@ -133,6 +133,15 @@ impl AdminService {
         Ok(plan)
     }
 
+    /// Validate a proposed schedule without writing it. Returns the next RFC3339 UTC
+    /// boundary using the server clock, or an error for invalid calendar settings.
+    pub fn preview_spend_reset(
+        policy: &stravia_core::spend_reset::SpendResetPolicy,
+    ) -> anyhow::Result<String> {
+        let (_, next) = policy.window(Utc::now().timestamp())?;
+        reset_timestamp(next)
+    }
+
     pub async fn api_key_spend(&self, id: &str) -> anyhow::Result<ApiKeySpend> {
         self.api_keys_store()?
             .get(id)
@@ -175,16 +184,7 @@ impl AdminService {
         spend: &stravia_core::storage::traits::ProjectSpend,
         custom: Option<&CustomCurrency>,
     ) -> anyhow::Result<serde_json::Value> {
-        let spent = stravia_core::pricing::display_nanos(
-            spend.spent_custom_nanos,
-            spend.spent_usd_unconverted_nanos,
-            custom,
-        )
-        .context("spent amount exceeds the supported range")?;
-        Ok(serde_json::json!({
-            "spent": stravia_core::pricing::nanos_to_decimal_string(spent),
-            "reset_at": spend.reset_at,
-        }))
+        spend_value(spend, custom).map(|(_, value)| value)
     }
 
     pub async fn api_key_spend_json(
@@ -199,16 +199,7 @@ impl AdminService {
         spend: &ApiKeySpend,
         custom: Option<&CustomCurrency>,
     ) -> anyhow::Result<serde_json::Value> {
-        let spent = stravia_core::pricing::display_nanos(
-            spend.spent_custom_nanos,
-            spend.spent_usd_unconverted_nanos,
-            custom,
-        )
-        .context("spent amount exceeds the supported range")?;
-        Ok(serde_json::json!({
-            "spent": stravia_core::pricing::nanos_to_decimal_string(spent),
-            "reset_at": spend.reset_at,
-        }))
+        spend_value(spend, custom).map(|(_, value)| value)
     }
 
     /// Management projection with display-currency strings for spend.
@@ -225,43 +216,12 @@ impl AdminService {
         key: &stravia_core::db::models::ApiKeyWithBindings,
         custom: Option<&CustomCurrency>,
     ) -> anyhow::Result<serde_json::Value> {
-        let spent = stravia_core::pricing::display_nanos(
-            key.spend.spent_custom_nanos,
-            key.spend.spent_usd_unconverted_nanos,
+        with_spend(
+            serde_json::to_value(key)?,
+            key.spend_limit_nanos,
+            &key.spend,
             custom,
         )
-        .context("spent amount exceeds the supported range")?;
-        let mut value = serde_json::to_value(key)?;
-        let object = value
-            .as_object_mut()
-            .context("api key projection is not an object")?;
-        object.insert(
-            "spend_limit".to_string(),
-            key.spend_limit_nanos
-                .map(|nanos| {
-                    serde_json::Value::String(stravia_core::pricing::nanos_to_decimal_string(nanos))
-                })
-                .unwrap_or(serde_json::Value::Null),
-        );
-        object.insert(
-            "spend".to_string(),
-            serde_json::json!({
-                "spent": stravia_core::pricing::nanos_to_decimal_string(spent),
-                "reset_at": key.spend.reset_at,
-            }),
-        );
-        // 可用余额：展示币种下 max(0, 限额 - 已用)；无限额时为 null。
-        object.insert(
-            "spend_available".to_string(),
-            key.spend_limit_nanos
-                .map(|limit| {
-                    serde_json::Value::String(stravia_core::pricing::nanos_to_decimal_string(
-                        limit.saturating_sub(spent).max(0),
-                    ))
-                })
-                .unwrap_or(serde_json::Value::Null),
-        );
-        Ok(value)
     }
 
     pub async fn project_json(
@@ -277,45 +237,64 @@ impl AdminService {
         project: &stravia_core::db::models::ProjectWithBindings,
         custom: Option<&CustomCurrency>,
     ) -> anyhow::Result<serde_json::Value> {
-        let spent = stravia_core::pricing::display_nanos(
-            project.spend.spent_custom_nanos,
-            project.spend.spent_usd_unconverted_nanos,
+        with_spend(
+            serde_json::to_value(project)?,
+            project.spend_limit_nanos,
+            &project.spend,
             custom,
         )
-        .context("spent amount exceeds the supported range")?;
-        let mut value = serde_json::to_value(project)?;
-        let object = value
-            .as_object_mut()
-            .context("project projection is not an object")?;
-        object.insert(
-            "spend_limit".to_string(),
-            project
-                .spend_limit_nanos
-                .map(|nanos| {
-                    serde_json::Value::String(stravia_core::pricing::nanos_to_decimal_string(nanos))
-                })
-                .unwrap_or(serde_json::Value::Null),
-        );
-        object.insert(
-            "spend".to_string(),
-            serde_json::json!({
-                "spent": stravia_core::pricing::nanos_to_decimal_string(spent),
-                "reset_at": project.spend.reset_at,
-            }),
-        );
-        object.insert(
-            "spend_available".to_string(),
-            project
-                .spend_limit_nanos
-                .map(|limit| {
-                    serde_json::Value::String(stravia_core::pricing::nanos_to_decimal_string(
-                        limit.saturating_sub(spent).max(0),
-                    ))
-                })
-                .unwrap_or(serde_json::Value::Null),
-        );
-        Ok(value)
     }
+}
+
+fn reset_timestamp(seconds: i64) -> anyhow::Result<String> {
+    Ok(DateTime::<Utc>::from_timestamp(seconds, 0)
+        .context("spend reset timestamp out of range")?
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+}
+
+// Keep the display-currency nanos for available balance rather than converting twice.
+fn spend_value(
+    spend: &ApiKeySpend,
+    custom: Option<&CustomCurrency>,
+) -> anyhow::Result<(i64, Value)> {
+    let spent = stravia_core::pricing::display_nanos(
+        spend.spent_custom_nanos,
+        spend.spent_usd_unconverted_nanos,
+        custom,
+    )
+    .context("spent amount exceeds the supported range")?;
+    let value = serde_json::json!({
+        "spent": stravia_core::pricing::nanos_to_decimal_string(spent),
+        "reset_at": spend.reset_at,
+        "next_reset_at": spend.next_reset_at.map(reset_timestamp).transpose()?,
+    });
+    Ok((spent, value))
+}
+
+fn with_spend(
+    mut value: Value,
+    limit: Option<i64>,
+    spend: &ApiKeySpend,
+    custom: Option<&CustomCurrency>,
+) -> anyhow::Result<Value> {
+    let (spent, summary) = spend_value(spend, custom)?;
+    let object = value
+        .as_object_mut()
+        .context("spend projection is not an object")?;
+    let amount = |nanos| Value::String(stravia_core::pricing::nanos_to_decimal_string(nanos));
+    object.insert("spend_limit".into(), limit.map_or(Value::Null, amount));
+    object.insert(
+        "spend_reset_policy".into(),
+        serde_json::to_value(&spend.reset_policy)?,
+    );
+    object.insert("spend".into(), summary);
+    object.insert(
+        "spend_available".into(),
+        limit.map_or(Value::Null, |limit| {
+            amount(limit.saturating_sub(spent).max(0))
+        }),
+    );
+    Ok(value)
 }
 
 /// Management projection for one Provider cost plan. `Custom` prices must

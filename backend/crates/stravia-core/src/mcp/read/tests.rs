@@ -101,6 +101,7 @@ async fn document_fixture() -> (
             expires_at: None,
             history_recall_enabled: false,
             transparent_injection_enabled: true,
+            spend_reset_policy: None,
             spend_limit: None,
         })
         .await
@@ -608,6 +609,7 @@ async fn search_source_path_resolves_turn_url_follows_final_url_and_applies_sele
             expires_at: None,
             history_recall_enabled: false,
             transparent_injection_enabled: true,
+            spend_reset_policy: None,
             spend_limit: None,
         })
         .await
@@ -692,6 +694,7 @@ async fn search_source_path_enforces_principal_scope_kind_and_bounds() {
             expires_at: None,
             history_recall_enabled: false,
             transparent_injection_enabled: true,
+            spend_reset_policy: None,
             spend_limit: None,
         })
         .await
@@ -933,6 +936,7 @@ async fn web_read_context(gateway: &crate::Gateway) -> ToolExecutionContext {
             expires_at: None,
             history_recall_enabled: false,
             transparent_injection_enabled: true,
+            spend_reset_policy: None,
             spend_limit: None,
         })
         .await

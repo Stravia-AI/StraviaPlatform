@@ -91,6 +91,7 @@ async fn execute_fails_over_before_canonical_output_and_returns_the_locked_targe
             expires_at: None,
             history_recall_enabled: false,
             transparent_injection_enabled: false,
+            spend_reset_policy: None,
             spend_limit: None,
         })
         .await
@@ -187,6 +188,7 @@ async fn http_continuation_not_retained_by_zdr_replays_full_request_once() {
             expires_at: None,
             history_recall_enabled: false,
             transparent_injection_enabled: false,
+            spend_reset_policy: None,
             spend_limit: None,
         })
         .await
@@ -316,6 +318,7 @@ async fn execute_does_not_fail_over_after_the_first_canonical_delta() {
             expires_at: None,
             history_recall_enabled: false,
             transparent_injection_enabled: false,
+            spend_reset_policy: None,
             spend_limit: None,
         })
         .await
@@ -513,6 +516,7 @@ async fn clean_empty_stream_eof_caps_same_target_retries_and_fails_over() {
             expires_at: None,
             history_recall_enabled: false,
             transparent_injection_enabled: false,
+            spend_reset_policy: None,
             spend_limit: None,
         })
         .await

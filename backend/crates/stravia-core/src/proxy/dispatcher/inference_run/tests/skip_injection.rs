@@ -26,6 +26,7 @@ pub(super) async fn injection_authorization(gateway: &Gateway) -> HeaderValue {
             project_id: None,
             history_recall_enabled: true,
             transparent_injection_enabled: true,
+            spend_reset_policy: None,
             spend_limit: None,
         })
         .await

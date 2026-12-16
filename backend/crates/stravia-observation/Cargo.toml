@@ -28,6 +28,7 @@ chrono = { workspace = true, features = ["clock", "serde", "std"] }
 dashmap = { workspace = true }
 futures = { workspace = true }
 http = { workspace = true }
+jiff = { workspace = true }
 log = { workspace = true }
 metrics = { workspace = true }
 metrics-exporter-prometheus = { workspace = true }

@@ -9,6 +9,16 @@ pub(super) struct CurrencyInput {
     pub usd_rate: String,
 }
 
+/// Preview the next UTC reset without saving the policy. Invalid policies return 4xx.
+pub(super) async fn preview_spend_reset(
+    Json(policy): Json<stravia_core::spend_reset::SpendResetPolicy>,
+) -> impl IntoResponse {
+    match stravia_admin::AdminService::preview_spend_reset(&policy) {
+        Ok(next) => Json(serde_json::json!({ "data": { "next_reset_at": next } })).into_response(),
+        Err(e) => err(e),
+    }
+}
+
 pub(super) async fn get_currency(State(gw): State<Gateway>) -> impl IntoResponse {
     match gw.admin().custom_currency().await {
         Ok(custom) => Json(serde_json::json!({ "data": { "custom": custom } })).into_response(),

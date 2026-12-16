@@ -436,6 +436,7 @@ fn create_router_inner(
             get(list_models_handler).post(create_model_handler),
         )
         .route("/routes/{route_id}", models_item)
+        .route("/spend/preview", post(money::preview_spend_reset))
         .route(
             "/projects",
             get(list_projects_handler).post(create_project_handler),

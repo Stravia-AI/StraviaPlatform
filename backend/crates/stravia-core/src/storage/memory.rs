@@ -76,7 +76,6 @@ pub struct MemoryStorage {
         Arc<RwLock<std::collections::HashMap<String, crate::db::models::ProviderAccountHoldState>>>,
     provider_cost_plans: Arc<RwLock<Vec<ProviderCostPlan>>>,
     api_key_spends: Arc<RwLock<std::collections::HashMap<String, ApiKeySpend>>>,
-    project_spends: Arc<RwLock<std::collections::HashMap<String, ProjectSpend>>>,
     projects: Arc<RwLock<Vec<crate::db::models::ProjectWithBindings>>>,
     plugin_store: PluginStore,
     pub(super) worker_state: Arc<RwLock<super::memory_workers::MemoryWorkerState>>,
@@ -129,7 +128,6 @@ impl MemoryStorage {
             account_holds: Arc::new(RwLock::new(std::collections::HashMap::new())),
             provider_cost_plans: Arc::new(RwLock::new(Vec::new())),
             api_key_spends: Arc::new(RwLock::new(std::collections::HashMap::new())),
-            project_spends: Arc::new(RwLock::new(std::collections::HashMap::new())),
             projects: Arc::new(RwLock::new(vec![crate::db::models::ProjectWithBindings {
                 id: crate::db::models::DEFAULT_PROJECT_ID.to_owned(),
                 name: "Default".to_owned(),
@@ -404,10 +402,10 @@ impl Storage for MemoryStorage {
 #[async_trait]
 impl super::traits::ProjectStore for MemoryStorage {
     async fn list(&self) -> anyhow::Result<Vec<crate::db::models::ProjectWithBindings>> {
-        let spends = self.project_spends.read().await;
         let mut projects = self.projects.read().await.clone();
+        let now = chrono::Utc::now().timestamp();
         for project in &mut projects {
-            project.spend = spends.get(&project.id).cloned().unwrap_or_default();
+            project.spend.advance(now)?;
         }
         projects.sort_by(|a, b| {
             b.is_default
@@ -422,39 +420,21 @@ impl super::traits::ProjectStore for MemoryStorage {
         &self,
         id: &str,
     ) -> anyhow::Result<Option<crate::db::models::ProjectWithBindings>> {
-        let spend = self
-            .project_spends
-            .read()
-            .await
-            .get(id)
-            .cloned()
-            .unwrap_or_default();
-        Ok(self
+        let mut project = self
             .projects
             .read()
             .await
             .iter()
-            .find(|project| project.id == id)
-            .cloned()
-            .map(|mut project| {
-                project.spend = spend;
-                project
-            }))
+            .find(|p| p.id == id)
+            .cloned();
+        if let Some(project) = &mut project {
+            project.spend.advance(chrono::Utc::now().timestamp())?;
+        }
+        Ok(project)
     }
 
     async fn get_default(&self) -> anyhow::Result<Option<crate::db::models::ProjectWithBindings>> {
-        let spends = self.project_spends.read().await;
-        Ok(self
-            .projects
-            .read()
-            .await
-            .iter()
-            .find(|project| project.is_default)
-            .cloned()
-            .map(|mut project| {
-                project.spend = spends.get(&project.id).cloned().unwrap_or_default();
-                project
-            }))
+        super::traits::ProjectStore::get(self, crate::db::models::DEFAULT_PROJECT_ID).await
     }
 
     async fn create(
@@ -462,8 +442,15 @@ impl super::traits::ProjectStore for MemoryStorage {
         input: crate::db::models::CreateProject,
     ) -> anyhow::Result<crate::db::models::ProjectWithBindings> {
         let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
-        let spend_limit_nanos =
-            crate::storage::money::parse_spend_limit(input.spend_limit.as_deref())?;
+        let (spend_limit_nanos, change) = super::spend::merge_limit(
+            None,
+            Some(input.spend_limit),
+            input.spend_reset_policy.map(Some),
+        )?;
+        let mut spend = ProjectSpend::default();
+        if let Some(change) = change {
+            spend.apply_change(change, chrono::Utc::now().timestamp())?;
+        }
         let (allow_all_models, model_ids) =
             crate::storage::resolve_create_model_scope(input.allow_all_models, &input.model_ids)?;
         let project = crate::db::models::ProjectWithBindings {
@@ -475,7 +462,7 @@ impl super::traits::ProjectStore for MemoryStorage {
             is_enabled: input.is_enabled.unwrap_or(true),
             rpm_limit: input.rpm_limit,
             spend_limit_nanos,
-            spend: crate::storage::traits::ProjectSpend::default(),
+            spend,
             allow_all_models,
             model_ids,
             feature_overrides: serde_json::json!({}),
@@ -512,6 +499,12 @@ impl super::traits::ProjectStore for MemoryStorage {
             updated_at: project.updated_at.clone(),
         };
         let merged = crate::storage::merge_project_update(current, input)?;
+        let now = chrono::Utc::now().timestamp();
+        if let Some(change) = merged.spend_change {
+            project.spend.apply_change(change, now)?;
+        } else {
+            project.spend.advance(now)?;
+        }
         project.name = merged.name.trim().to_owned();
         project.description = merged.description.trim().to_owned();
         project.icon = merged.icon;
@@ -539,6 +532,7 @@ impl super::traits::ProjectStore for MemoryStorage {
             .iter_mut()
             .find(|project| project.id == id)
             .context("project not found for update")?;
+        project.spend.advance(chrono::Utc::now().timestamp())?;
         project.feature_overrides = feature_overrides;
         project.updated_at = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
         Ok(project.clone())
@@ -2401,9 +2395,8 @@ impl MoneyStore for MemoryStorage {
 
     async fn reset_api_key_spend(&self, api_key_id: &str) -> anyhow::Result<ApiKeySpend> {
         let spend = ApiKeySpend {
-            spent_custom_nanos: 0,
-            spent_usd_unconverted_nanos: 0,
             reset_at: Some(now_rfc3339()),
+            ..Default::default()
         };
         self.api_key_spends
             .write()
@@ -2413,33 +2406,29 @@ impl MoneyStore for MemoryStorage {
     }
 
     async fn project_spend(&self, project_id: &str) -> anyhow::Result<ProjectSpend> {
-        Ok(self
-            .project_spends
-            .read()
-            .await
-            .get(project_id)
-            .cloned()
-            .unwrap_or_default())
-    }
-
-    async fn reset_project_spend(&self, project_id: &str) -> anyhow::Result<ProjectSpend> {
-        let exists = self
+        let mut spend = self
             .projects
             .read()
             .await
             .iter()
-            .any(|project| project.id == project_id);
-        anyhow::ensure!(exists, "project not found: {project_id}");
-        let spend = ProjectSpend {
-            spent_custom_nanos: 0,
-            spent_usd_unconverted_nanos: 0,
-            reset_at: Some(now_rfc3339()),
-        };
-        self.project_spends
-            .write()
-            .await
-            .insert(project_id.to_string(), spend.clone());
+            .find(|p| p.id == project_id)
+            .map(|p| p.spend.clone())
+            .unwrap_or_default();
+        spend.advance(chrono::Utc::now().timestamp())?;
         Ok(spend)
+    }
+
+    async fn reset_project_spend(&self, project_id: &str) -> anyhow::Result<ProjectSpend> {
+        let mut projects = self.projects.write().await;
+        let project = projects
+            .iter_mut()
+            .find(|p| p.id == project_id)
+            .with_context(|| format!("project not found: {project_id}"))?;
+        project.spend.apply_change(
+            super::spend::SpendChange::Reset,
+            chrono::Utc::now().timestamp(),
+        )?;
+        Ok(project.spend.clone())
     }
 }
 

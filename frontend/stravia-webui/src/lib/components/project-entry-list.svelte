@@ -1,7 +1,9 @@
 <script lang="ts">
+import SpendSummary from '#lib/components/spend-summary.svelte'
+import { displayCurrency } from '#lib/money.js'
 import { resolve } from '$app/paths'
 import { createQuery } from '@tanstack/svelte-query'
-import { admin, capabilitiesQueryOptions } from '#lib/admin-client.js'
+import { admin, capabilitiesQueryOptions, currencyQueryOptions } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import { overviewWindow } from '#lib/overview-window.svelte.js'
@@ -41,6 +43,11 @@ let {
   onRowClick: (event: DataTableRowPointerEvent<Project>) => void
 } = $props()
 const capabilities = createQuery(capabilitiesQueryOptions)
+const currency = createQuery(() => ({
+  ...currencyQueryOptions(),
+  enabled: projects.some((p) => p.spend_limit != null),
+}))
+const symbol = $derived(currency.isSuccess ? displayCurrency(currency.data).symbol : undefined)
 const currentWindow = overviewWindow()
 const range = $derived(currentWindow())
 const queryString = $derived('?start_at=' + range.start_at + '&end_at=' + range.end_at)
@@ -119,9 +126,16 @@ const labels = $derived(getDataTableLabels())
         {#if !project.is_enabled}<StatusIndicator compact label={m.common_disabled_status()} />{/if}
       </div>
     </div>
-    {#if project.description}<p class="wrap-anywhere text-xs text-muted-foreground @lg/route-page:ps-11">
-        {project.description}
-      </p>{/if}
+    {#if project.description || project.spend_limit !== undefined}
+      <div class="wrap-anywhere text-xs text-muted-foreground @lg/route-page:ps-11">
+        {#if project.description}<p>{project.description}</p>{/if}
+        {#if project.spend_limit === null}
+          {m.projects_spend_limit()}: {m.api_key_editor_unlimited()}
+        {:else}
+          <SpendSummary source={project} {symbol} projectBudget />
+        {/if}
+      </div>
+    {/if}
 
     <a
       href={resolve(projectPath(project.id, 'stats') + queryString)}

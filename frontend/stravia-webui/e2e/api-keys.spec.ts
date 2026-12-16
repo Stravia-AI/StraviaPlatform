@@ -286,6 +286,120 @@ test('API Key direct page titles itself with the key name, falls back to its ID,
   await expect(page.getByRole('link', { name: 'Back to API Keys' })).toHaveAttribute('href', '/admin/api-keys')
 })
 
+test('key spend cycle uses a calendar anchor, preserves its schedule on reset and clears it with the limit', async ({
+  page,
+}) => {
+  const policy = { type: 'interval_days', days: 14, first_reset_date: '2020-01-01', time: '22:45', timezone: 'UTC' }
+  const next = '2030-01-02T22:45:00Z'
+  let key = {
+    ...advancedKey,
+    spend: { spent: '5', reset_at: null as string | null, next_reset_at: next },
+    spend_available: '15',
+  }
+  let created: unknown
+  let preview: unknown
+  let update: unknown
+  await page.route('**/api/v1/spend/preview', (route) => {
+    preview = route.request().postDataJSON()
+    return route.fulfill({ json: { data: { next_reset_at: next } } })
+  })
+  await page.route('**/api/v1/api-keys', (route) => {
+    if (route.request().method() !== 'POST') return route.fulfill({ json: { data: created ? [key] : [] } })
+    const input = route.request().postDataJSON()
+    created = input
+    key = { ...key, ...input }
+    return route.fulfill({ json: { data: key } })
+  })
+  await page.route('**/api/v1/api-keys/key-layout/spend/reset', (route) => {
+    key.spend = { spent: '0', reset_at: '2030-01-03T00:00:00Z', next_reset_at: '2030-01-16T22:45:00Z' }
+    key.spend_available = '20'
+    return route.fulfill({ json: { data: key.spend } })
+  })
+  await page.route('**/api/v1/api-keys/key-layout', (route) => {
+    update = route.request().postDataJSON()
+    return route.fulfill({ json: { data: { ...key, spend_limit: null, spend_reset_policy: null } } })
+  })
+  await page.goto('/admin/api-keys')
+  await page.getByRole('button', { name: 'Create first API Key' }).click()
+  const editor = page.locator('[data-slot="sheet-content"]')
+  await editor.getByLabel('Name', { exact: true }).fill('Scheduled client')
+  const amount = editor.locator('#api-key-spend-limit')
+  await amount.fill('20')
+  await editor.locator('#api-key-spend-limit-mode').click()
+  await page.getByRole('option', { name: 'Every N days' }).click()
+  await editor.getByLabel('Interval (days)').fill('14')
+  await editor.getByLabel('First reset date').fill('2020-01-01')
+  await editor.getByLabel('Reset time').fill('22:45')
+  await editor.getByLabel('Time zone (IANA)').fill('UTC')
+  await expect.poll(() => preview).toEqual(policy)
+  await expect(editor).toContainText('22:45 UTC. Available after reset: $20.00')
+  const save = editor.getByRole('button', { name: 'Save API Key' })
+  await save.click()
+  await editor.getByRole('button', { name: 'Done' }).click()
+  expect(created).toMatchObject({ spend_limit: '20', spend_reset_policy: policy })
+  const row = page.getByRole('row').filter({ hasText: 'Scheduled client' })
+  await expect(row).toContainText('Every 14 days')
+  await expect(row).toContainText('Next reset: 01/02/2030, 22:45 UTC')
+  await row.getByRole('button', { name: 'Scheduled client', exact: true }).click()
+  await expect(editor.getByLabel('First reset date')).toHaveValue('2020-01-01')
+  await editor.getByRole('button', { name: 'Reset spent' }).click()
+  await page.getByRole('alertdialog').getByRole('button', { name: 'Reset spent' }).click()
+  await expect(editor).toContainText('$0.00')
+  await expect(editor).toContainText('Next reset: 01/16/2030, 22:45 UTC')
+  await expect(editor).not.toContainText('01/02/2030')
+  await amount.clear()
+  await amount.press('Tab')
+  await expect(editor.locator('#api-key-spend-limit-mode')).toHaveText('Unlimited')
+  await save.click()
+  await expect(editor).toBeHidden()
+  expect(update).toEqual({ spend_limit: null, spend_reset_policy: null })
+})
+
+test('key spend cycle reloads at the boundary without overwriting the opened draft or a concurrent schedule', async ({
+  page,
+}) => {
+  await page.clock.install({ time: new Date('2030-01-31T15:58:00Z') })
+  const timeZone = 'Asia/Shanghai'
+  const schedule = { type: 'monthly', day: 1, time: '00:00', timezone: timeZone }
+  const next = '2030-01-31T16:00:00Z'
+  const capped = {
+    ...advancedKey,
+    spend_limit: '30',
+    spend_reset_policy: schedule,
+    spend_available: '0',
+    spend: { spent: '30', reset_at: '2029-12-31T16:00:00Z', next_reset_at: next },
+  }
+  let current = capped
+  let update: unknown
+  await page.route('**/api/v1/api-keys', (route) => route.fulfill({ json: { data: [current] } }))
+  await page.route('**/api/v1/spend/preview', (route) =>
+    route.fulfill({ json: { data: { next_reset_at: '2030-02-28T16:00:00Z' } } }),
+  )
+  await page.route('**/api/v1/api-keys/key-layout', (route) => {
+    update = route.request().postDataJSON()
+    return route.fulfill({ json: { data: current } })
+  })
+  await page.goto('/api-keys/key-layout')
+  const form = page.locator('form')
+  await expect(form).toContainText('01/01/2030, 00:00 Asia/Shanghai')
+  await expect(form).toContainText('Next reset: 02/01/2030, 00:00 Asia/Shanghai')
+  const name = form.locator('#api-key-name')
+  await name.fill('My draft')
+  current = {
+    ...capped,
+    spend_available: '30',
+    spend_reset_policy: { ...schedule, day: 2 },
+    spend: { spent: '0', reset_at: next, next_reset_at: '2030-02-01T16:00:00Z' },
+  }
+  await page.clock.fastForward('02:01')
+  await expect(form).toContainText('Next reset: 02/02/2030, 00:00 Asia/Shanghai')
+  await expect(form).toContainText('$0.00')
+  await expect(name).toHaveValue('My draft')
+  await expect(form.getByLabel('Day of month')).toHaveValue('1')
+  await form.getByRole('button', { name: 'Save API Key' }).click()
+  await expect.poll(() => update).toEqual({ name: 'My draft' })
+})
+
 const advancedKey = {
   id: 'key-layout',
   key: 'sk-layout-secret',

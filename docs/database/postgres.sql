@@ -1597,7 +1597,9 @@ CREATE TABLE public.api_key_spend (
     spent_custom_nanos bigint DEFAULT 0 NOT NULL,
     spent_usd_unconverted_nanos bigint DEFAULT 0 NOT NULL,
     reset_at text,
-    updated_at text NOT NULL
+    updated_at text NOT NULL,
+    reset_policy jsonb,
+    next_reset_at bigint
 );
 
 
@@ -2239,7 +2241,9 @@ CREATE TABLE public.project_spend (
     spent_custom_nanos bigint DEFAULT 0 NOT NULL,
     spent_usd_unconverted_nanos bigint DEFAULT 0 NOT NULL,
     reset_at text,
-    updated_at text NOT NULL
+    updated_at text NOT NULL,
+    reset_policy jsonb,
+    next_reset_at bigint
 );
 
 

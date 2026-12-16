@@ -154,6 +154,7 @@ async fn setup_fixture_at(base_url: &str) -> ImageRouteFixture {
             history_recall_enabled: false,
             transparent_injection_enabled: false,
             spend_limit: None,
+            spend_reset_policy: None,
         })
         .await
         .expect("api key");

@@ -104,6 +104,7 @@ async fn antigravity_discovered_search_route_through_stravia_read() -> anyhow::R
             history_recall_enabled: false,
             transparent_injection_enabled: true,
             spend_limit: None,
+            spend_reset_policy: None,
         })
         .await?;
     let reader = stravia_core::mcp::read::ReadTool::new(&gateway);

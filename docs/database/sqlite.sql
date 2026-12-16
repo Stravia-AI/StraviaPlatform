@@ -49,7 +49,7 @@ CREATE TABLE api_key_spend (
     spent_usd_unconverted_nanos INTEGER NOT NULL DEFAULT 0,
     reset_at TEXT,
     updated_at TEXT NOT NULL
-);
+, reset_policy TEXT, next_reset_at INTEGER);
 
 CREATE TABLE api_keys (
     id         TEXT PRIMARY KEY,
@@ -456,7 +456,7 @@ CREATE TABLE project_spend (
     spent_usd_unconverted_nanos INTEGER NOT NULL DEFAULT 0,
     reset_at                    TEXT,
     updated_at                  TEXT NOT NULL
-);
+, reset_policy TEXT, next_reset_at INTEGER);
 
 CREATE TABLE projects (
     id TEXT PRIMARY KEY,

@@ -663,6 +663,9 @@ pub struct CreateProject {
     /// Decimal string in the current display currency; `None` means unlimited.
     #[serde(default)]
     pub spend_limit: Option<String>,
+    /// 有消费上限时可选。首次清零发生在保存之后的下一个周期边界。
+    #[serde(default)]
+    pub spend_reset_policy: Option<crate::spend_reset::SpendResetPolicy>,
     #[serde(default)]
     pub allow_all_models: Option<bool>,
     #[serde(default)]
@@ -688,6 +691,13 @@ pub struct UpdateProject {
     /// `null` clears, a string replaces.
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub spend_limit: Option<Option<String>>,
+    /// 省略保留，显式 null 关闭；取消上限时一并关闭。调整周期不赠送新额度。
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub spend_reset_policy: Option<Option<crate::spend_reset::SpendResetPolicy>>,
     pub allow_all_models: Option<bool>,
     pub model_ids: Option<Vec<String>>,
 }
@@ -1218,6 +1228,9 @@ pub struct CreateApiKey {
     /// Decimal string in the current display currency; `None` means unlimited.
     #[serde(default)]
     pub spend_limit: Option<String>,
+    /// 有消费上限时可选。首次清零发生在保存之后的下一个周期边界。
+    #[serde(default)]
+    pub spend_reset_policy: Option<crate::spend_reset::SpendResetPolicy>,
     pub expires_at: Option<String>,
     #[serde(default)]
     pub transparent_injection_enabled: bool,
@@ -1238,6 +1251,13 @@ pub struct UpdateApiKey {
     /// `null` clears, a string replaces.
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub spend_limit: Option<Option<String>>,
+    /// 省略保留，显式 null 关闭；取消上限时一并关闭。调整周期不赠送新额度。
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub spend_reset_policy: Option<Option<crate::spend_reset::SpendResetPolicy>>,
     pub is_enabled: Option<bool>,
     pub transparent_injection_enabled: Option<bool>,
     /// Omission preserves the grant. Changing projects always revokes it, even if set to true.

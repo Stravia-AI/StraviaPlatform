@@ -423,6 +423,7 @@ async fn claude_code_anthropic_streaming_native_web_search_and_multiturn_replay(
             expires_at: None,
             history_recall_enabled: false,
             transparent_injection_enabled: false,
+            spend_reset_policy: None,
             spend_limit: None,
         })
         .await
@@ -774,6 +775,7 @@ async fn decoded_search_tools_share_one_query_and_keep_independent_web_fetch() {
             project_id: None,
             history_recall_enabled: false,
             transparent_injection_enabled: true,
+            spend_reset_policy: None,
             spend_limit: None,
         })
         .await
@@ -851,6 +853,7 @@ async fn anthropic_native_web_search_cross_protocol_openai_upstream_non_stream()
             expires_at: None,
             history_recall_enabled: false,
             transparent_injection_enabled: true,
+            spend_reset_policy: None,
             spend_limit: None,
         })
         .await

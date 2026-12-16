@@ -791,7 +791,12 @@ pub use stravia_worker::store::{SettingsStore, WorkerStorage, WorkerStore};
 pub struct ApiKeySpend {
     pub spent_custom_nanos: i64,
     pub spent_usd_unconverted_nanos: i64,
+    /// 最近一次生效的手动或自动清零时刻，RFC 3339 UTC。
     pub reset_at: Option<String>,
+    /// 清零计划与累计金额在同一行更新，避免并发配置写入覆盖入账。
+    pub reset_policy: Option<sqlx::types::Json<crate::spend_reset::SpendResetPolicy>>,
+    /// 下次清零的 Unix 秒；无计划时为 None。
+    pub next_reset_at: Option<i64>,
 }
 
 /// Durable cumulative spend for one Project. A missing row is zero.

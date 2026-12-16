@@ -25,6 +25,7 @@ impl Reader {
                 project_id: None,
                 transparent_injection_enabled: true,
                 history_recall_enabled: true,
+                spend_reset_policy: None,
                 spend_limit: None,
             })
             .await

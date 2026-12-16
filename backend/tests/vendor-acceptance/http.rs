@@ -224,6 +224,7 @@ async fn route_key(
             history_recall_enabled: false,
             transparent_injection_enabled: false,
             spend_limit: None,
+            spend_reset_policy: None,
         })
         .await?
         .token)

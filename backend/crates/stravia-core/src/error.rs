@@ -99,11 +99,10 @@ pub enum GatewayError {
     /// Project 的严格滑动窗口已满，客户端应等待后重新提交根请求。
     ProjectRpmExceeded { retry_after_secs: u64 },
 
-    /// 根 API Key 的已消费已达到消费上限；不会自动恢复，因此不提供
-    /// `Retry-After`。Key 本身不被禁用。
+    /// API Key 达到消费上限，不禁用密钥，也不承诺重试时间。
     ApiKeySpendLimitReached,
 
-    /// 所属 Project 的累计已消费已达到项目消费上限；不会自动恢复。
+    /// 项目达到消费上限；额度恢复后仍须通过单 Key 准入。
     ProjectSpendLimitReached,
 
     /// No model matched the requested model / path.

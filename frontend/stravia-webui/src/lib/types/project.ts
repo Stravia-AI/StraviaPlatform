@@ -1,4 +1,4 @@
-import type { ApiKeySpend } from './money'
+import type { ApiKeySpend, SpendResetPolicy } from './money'
 import type { MediaGenerationCapabilityConfig, MediaGenerationValidation } from './media-generation'
 import type { ThinkingLevel } from './route'
 import type { AudioUnderstandingMode, MediaUnderstandingKindConfig, WebSearchBackend, WebSearchConfig } from './web'
@@ -102,6 +102,8 @@ export interface Project {
   rpm_limit: number | null
   /** Decimal string in the current display currency; null means unlimited. */
   spend_limit?: string | null
+  /** Omitted on unchanged updates; null disables automatic resets. */
+  spend_reset_policy?: SpendResetPolicy | null
   spend?: ApiKeySpend
   /** Remaining available spend in display currency; null means unlimited. */
   spend_available?: string | null
@@ -121,6 +123,8 @@ export interface CreateProject {
   is_enabled?: boolean
   rpm_limit?: number | null
   spend_limit?: string | null
+  /** Omitted on unchanged updates; null disables automatic resets. */
+  spend_reset_policy?: SpendResetPolicy | null
   allow_all_models?: boolean
   model_ids?: string[]
 }
@@ -133,6 +137,8 @@ export interface UpdateProject {
   is_enabled?: boolean
   rpm_limit?: number | null
   spend_limit?: string | null
+  /** Omitted on unchanged updates; null disables automatic resets. */
+  spend_reset_policy?: SpendResetPolicy | null
   allow_all_models?: boolean
   model_ids?: string[]
 }

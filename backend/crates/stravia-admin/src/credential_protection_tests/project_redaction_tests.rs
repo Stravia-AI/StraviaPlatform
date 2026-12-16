@@ -24,6 +24,7 @@ fn new_project(name: &str) -> CreateProject {
         is_enabled: Some(true),
         rpm_limit: None,
         spend_limit: None,
+        spend_reset_policy: None,
         allow_all_models: Some(true),
         model_ids: Vec::new(),
     }
@@ -39,6 +40,7 @@ fn new_api_key(name: &str, project_id: &str) -> CreateApiKey {
         transparent_injection_enabled: false,
         rpm_limit: None,
         spend_limit: None,
+        spend_reset_policy: None,
     }
 }
 
@@ -435,6 +437,7 @@ async fn api_key_rebind_stops_outbound_replacement_for_old_project_private_rule_
                 transparent_injection_enabled: None,
                 rpm_limit: None,
                 spend_limit: None,
+                spend_reset_policy: None,
             },
         )
         .await

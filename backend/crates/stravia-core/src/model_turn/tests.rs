@@ -737,6 +737,7 @@ async fn gateway_with_captured_protocol(
             expires_at: None,
             history_recall_enabled: false,
             transparent_injection_enabled: false,
+            spend_reset_policy: None,
             spend_limit: None,
         })
         .await
@@ -949,6 +950,7 @@ async fn first_token_timeout_fixture(
             expires_at: None,
             history_recall_enabled: false,
             transparent_injection_enabled: false,
+            spend_reset_policy: None,
             spend_limit: None,
         })
         .await
@@ -1304,6 +1306,7 @@ async fn run_anthropic_reasoning_rejection(
             expires_at: None,
             history_recall_enabled: false,
             transparent_injection_enabled: false,
+            spend_reset_policy: None,
             spend_limit: None,
         })
         .await
@@ -1441,6 +1444,7 @@ async fn request_scoped_http_errors_count_without_same_target_retries() {
             expires_at: None,
             history_recall_enabled: false,
             transparent_injection_enabled: false,
+            spend_reset_policy: None,
             spend_limit: None,
         })
         .await
@@ -1889,6 +1893,7 @@ mod rpm_admission {
                 expires_at: None,
                 history_recall_enabled: false,
                 transparent_injection_enabled: false,
+                spend_reset_policy: None,
                 spend_limit: None,
             })
             .await
@@ -2896,6 +2901,7 @@ async fn execute_tools_without_model_capability_declarations() {
             expires_at: None,
             history_recall_enabled: false,
             transparent_injection_enabled: false,
+            spend_reset_policy: None,
             spend_limit: None,
         })
         .await

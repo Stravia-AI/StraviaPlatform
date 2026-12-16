@@ -1,4 +1,8 @@
 <script lang="ts">
+import SpendFields from '#lib/components/spend-fields.svelte'
+import { resetTime, spendChanges, spendDraft } from '#lib/spend.js'
+import { createSpendEditor } from '#lib/spend-editor.svelte.js'
+import SpendSummary from '#lib/components/spend-summary.svelte'
 import * as m from '#lib/paraglide/messages.js'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
 import ChevronsUpDownIcon from '@lucide/svelte/icons/chevrons-up-down'
@@ -6,11 +10,10 @@ import { toast } from 'svelte-sonner'
 
 import { DraftBaseline, DraftGuard } from '#lib/draft-guard.svelte.js'
 import DraftDiscardDialog from '#lib/components/draft-discard-dialog.svelte'
-import { admin, currencyQueryOptions } from '#lib/admin-client.js'
+import { admin } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
-import { formatLogTime } from '#lib/format.js'
 import { effectiveModelDisplayName, logicalModelSecondaryId, sortLogicalModels } from '#lib/logical-model.js'
-import { displayCurrency, formatAmount } from '#lib/money.js'
+import { formatAmount } from '#lib/money.js'
 import type { Project, ProjectIcon, UpdateProject } from '#lib/types.js'
 import SettingRow from '#lib/components/setting-row.svelte'
 import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js'
@@ -37,8 +40,6 @@ const modelsQuery = createQuery(() => ({ queryKey: ['models'], queryFn: admin.mo
 const models = $derived(modelsQuery.data ?? [])
 
 const queryClient = useQueryClient()
-const currencyQuery = createQuery(() => currencyQueryOptions())
-const display = $derived(displayCurrency(currencyQuery.data ?? null))
 
 let initial: Project
 let formIcon = $state<ProjectIcon>('orbit')
@@ -46,7 +47,7 @@ let readingIcon = $state(false)
 let formName = $state('')
 let formDescription = $state('')
 let formRpmLimit = $state<number | undefined>()
-let formSpendLimit = $state('')
+let quota = $state(spendDraft())
 let formAllowAllModels = $state(true)
 let formModelIds = $state<string[]>([])
 
@@ -60,25 +61,30 @@ const baseline = new DraftBaseline(() => [
   formName,
   formDescription,
   formRpmLimit,
-  formSpendLimit,
+  quota,
   formAllowAllModels,
   formModelIds,
 ])
 const guard = new DraftGuard({ dirty: () => baseline.dirty, busy: () => saving || resettingSpend || readingIcon })
 
-const spendLimitIssue = $derived.by(() => {
-  const value = String(formSpendLimit ?? '').trim()
-  if (!value) return ''
-  return /^(?:0|[1-9]\d*)(?:\.\d+)?$/.test(value) && Number(value) > 0 ? '' : m.spend_limit_invalid()
-})
+const spend = createSpendEditor(
+  () => quota,
+  () => true,
+  () => project,
+)
+const spendLimitIssue = $derived(spend.issue)
 
 const sortedModels = $derived(sortLogicalModels(models))
 const allowedModels = $derived(sortedModels.filter((model) => formModelIds.includes(model.id)))
 const unallowedModels = $derived(sortedModels.filter((model) => !formModelIds.includes(model.id)))
 
-const spentLabel = $derived(project.spend ? formatAmount(project.spend.spent, display.symbol) : m.spend_not_recorded())
+const spentLabel = $derived(
+  !project.spend ? m.spend_not_recorded() : spend.symbol ? formatAmount(project.spend.spent, spend.symbol) : '—',
+)
 const lastResetLabel = $derived(
-  project.spend?.reset_at ? formatLogTime(project.spend.reset_at) : m.projects_budget_never_reset(),
+  project.spend?.reset_at
+    ? resetTime(project.spend.reset_at, project.spend_reset_policy?.timezone)
+    : m.projects_budget_never_reset(),
 )
 
 function reset(project: Project) {
@@ -87,7 +93,7 @@ function reset(project: Project) {
   formName = project.name
   formDescription = project.description
   formRpmLimit = project.rpm_limit ?? undefined
-  formSpendLimit = project.spend_limit == null ? '' : String(project.spend_limit)
+  quota = spendDraft(project)
   formAllowAllModels = project.allow_all_models
   formModelIds = [...project.model_ids]
   baseline.reset()
@@ -118,13 +124,11 @@ function setAllowAllModels(checked: boolean): void {
 
 // 只提交相对打开时快照有变化的字段，避免改名时覆盖其他操作更新的资源范围。
 function projectChanges(): UpdateProject {
-  const changes: UpdateProject = {}
+  const changes: UpdateProject = spendChanges(quota, initial)
   if (formIcon !== (initial.icon ?? 'orbit')) changes.icon = formIcon
   if (formName !== initial.name) changes.name = formName.trim()
   if (formDescription !== initial.description) changes.description = formDescription.trim()
   if ((formRpmLimit ?? null) !== initial.rpm_limit) changes.rpm_limit = formRpmLimit ?? null
-  const spend = formSpendLimit.trim() || null
-  if (spend !== (initial.spend_limit ?? null)) changes.spend_limit = spend
   if (
     formAllowAllModels !== initial.allow_all_models ||
     formModelIds.length !== initial.model_ids.length ||
@@ -325,31 +329,9 @@ async function resetSpent(): Promise<void> {
             </InputGroup.Addon>
           </InputGroup.Root>
         </SettingRow>
-        <SettingRow
-          title={m.projects_spend_limit()}
-          hint={m.spend_limit_help()}
-          labelFor="project-spend"
-          controlSize="setting">
-          <div class="flex w-full min-w-0 flex-col gap-1">
-            <InputGroup.Root>
-              <InputGroup.Addon align="inline-start">
-                <InputGroup.Text class="font-technical">{display.symbol}</InputGroup.Text>
-              </InputGroup.Addon>
-              <InputGroup.Input
-                id="project-spend"
-                aria-invalid={!!spendLimitIssue}
-                bind:value={formSpendLimit}
-                inputmode="decimal"
-                class="font-technical"
-                placeholder={m.api_key_editor_unlimited()}
-                autocomplete="off" />
-            </InputGroup.Root>
-            {#if spendLimitIssue && formSpendLimit.length > 0}
-              <Field.FieldError>{spendLimitIssue}</Field.FieldError>
-            {/if}
-          </div>
-        </SettingRow>
+        <SpendFields id="project-spend" projectBudget bind:draft={quota} editor={spend} />
         <SettingRow title={m.projects_budget_spent()} value={spentLabel} layout="inline" />
+        <SpendSummary source={project} symbol={spend.symbol} projectBudget />
         <SettingRow title={m.projects_budget_last_reset()} value={lastResetLabel} layout="inline" />
         <SettingRow title={m.projects_budget_reset()} layout="inline">
           {#snippet children({ titleId })}
@@ -374,7 +356,7 @@ async function resetSpent(): Promise<void> {
         onclick={() => guard.request(() => reset(project))}>
         {m.common_cancel()}
       </Button>
-      <Button type="submit" disabled={!baseline.dirty || guard.busy}>
+      <Button type="submit" disabled={!baseline.dirty || guard.busy || !!spendLimitIssue}>
         {#if saving}<Spinner data-icon="inline-start" />{/if}{m.common_save()}
       </Button>
     </EditorActions>

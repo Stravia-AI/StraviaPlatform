@@ -1,4 +1,5 @@
 <script lang="ts">
+import { spendRefresh } from '#lib/spend.js'
 import * as m from '#lib/paraglide/messages.js'
 import { resolve } from '$app/paths'
 import { goto, onNavigate } from '$app/navigation'
@@ -145,10 +146,22 @@ const managedId = $derived(page.route.id === '/admin/projects/[id]' ? page.param
 const projectId = $derived(route?.id ?? managedId)
 const projectQuery = createQuery(() => {
   const id = projectId
-  return { queryKey: ['project', id], queryFn: id ? () => admin.projects.get(id) : skipToken, staleTime: 0 }
+  return {
+    queryKey: ['project', id],
+    queryFn: id ? () => admin.projects.get(id) : skipToken,
+    staleTime: 0,
+    ...spendRefresh,
+  }
+})
+const inaccessibleProject = $derived.by(() => {
+  const error = projectQuery.error
+  return (
+    !!error &&
+    (error.message === 'project not found' || ('status' in error && (error.status === 403 || error.status === 404)))
+  )
 })
 const project = $derived(
-  projectQuery.isError
+  projectQuery.isError && (!managedId || !projectQuery.data || inaccessibleProject)
     ? undefined
     : workspaceProject(managedId ? { id: managedId, task: '' } : route, projectQuery.data),
 )
@@ -265,10 +278,7 @@ $effect(() => {
 })
 
 $effect(() => {
-  const error = projectQuery.error
-  if (!route || !error || projectQuery.isFetching) return
-  // Desktop exposes the Core error directly; HTTP also carries a response status.
-  if (error.message === 'project not found' || ('status' in error && (error.status === 403 || error.status === 404))) {
+  if (route && inaccessibleProject && !projectQuery.isFetching) {
     void goto(resolve('/projects?unavailable'), { replace: true })
   }
 })
@@ -964,6 +974,13 @@ onMount(() => {
             {:else if !route && !managedId}
               {@render children()}
             {:else if project}
+              {#if projectQuery.error}
+                <RequestFailure
+                  title={m.projects_load_failed()}
+                  message={localizeBackendErrorMessage(projectQuery.error)}
+                  retry={() => projectQuery.refetch()}
+                  retrying={projectQuery.isFetching} />
+              {/if}
               {#key project.id}
                 <ProjectScope {project}>{@render children()}</ProjectScope>
               {/key}

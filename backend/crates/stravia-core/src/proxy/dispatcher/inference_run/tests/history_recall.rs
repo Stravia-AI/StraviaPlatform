@@ -24,6 +24,7 @@ async fn merged_full_read_scope_does_not_count_as_client_declaration() {
             expires_at: None,
             transparent_injection_enabled: true,
             history_recall_enabled: true,
+            spend_reset_policy: None,
             spend_limit: None,
         })
         .await
@@ -97,6 +98,7 @@ async fn disabled_transparent_injection_does_not_expose_history_reader() {
             expires_at: None,
             transparent_injection_enabled: false,
             history_recall_enabled: true,
+            spend_reset_policy: None,
             spend_limit: None,
         })
         .await
@@ -149,6 +151,7 @@ async fn internal_agent_reader_cannot_access_history_for_history_key() {
             expires_at: None,
             transparent_injection_enabled: true,
             history_recall_enabled: true,
+            spend_reset_policy: None,
             spend_limit: None,
         })
         .await
@@ -209,6 +212,7 @@ async fn history_recall_follows_key_for_explicit_and_transparent_read() {
                 expires_at: None,
                 transparent_injection_enabled: !explicit,
                 history_recall_enabled: granted,
+                spend_reset_policy: None,
                 spend_limit: None,
             })
             .await

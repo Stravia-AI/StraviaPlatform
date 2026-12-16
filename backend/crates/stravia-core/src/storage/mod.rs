@@ -6,6 +6,7 @@ pub mod money;
 pub mod postgres;
 #[cfg(test)]
 mod prompt_admission_tests;
+mod spend;
 pub mod sql;
 pub mod sqlite;
 pub mod traits;
@@ -49,6 +50,7 @@ pub(crate) struct MergedApiKeyUpdate {
     pub(crate) project_id: String,
     pub(crate) rpm_limit: Option<i32>,
     pub(crate) spend_limit_nanos: Option<i64>,
+    pub(crate) spend_change: Option<spend::SpendChange>,
     pub(crate) is_enabled: bool,
     pub(crate) transparent_injection_enabled: bool,
     pub(crate) history_recall_enabled: bool,
@@ -62,6 +64,7 @@ pub(crate) struct MergedProjectUpdate {
     pub(crate) is_enabled: bool,
     pub(crate) rpm_limit: Option<i32>,
     pub(crate) spend_limit_nanos: Option<i64>,
+    pub(crate) spend_change: Option<spend::SpendChange>,
     pub(crate) allow_all_models: bool,
     pub(crate) model_ids: Option<Vec<String>>,
 }
@@ -70,10 +73,11 @@ pub(crate) fn merge_project_update(
     current: crate::db::models::Project,
     input: crate::db::models::UpdateProject,
 ) -> anyhow::Result<MergedProjectUpdate> {
-    let spend_limit_nanos = match input.spend_limit {
-        Some(value) => crate::storage::money::parse_spend_limit(value.as_deref())?,
-        None => current.spend_limit_nanos,
-    };
+    let (spend_limit_nanos, spend_change) = spend::merge_limit(
+        current.spend_limit_nanos,
+        input.spend_limit,
+        input.spend_reset_policy,
+    )?;
     let (allow_all_models, model_ids) = resolve_update_model_scope(
         current.allow_all_models,
         input.allow_all_models,
@@ -86,6 +90,7 @@ pub(crate) fn merge_project_update(
         is_enabled: input.is_enabled.unwrap_or(current.is_enabled),
         rpm_limit: input.rpm_limit.unwrap_or(current.rpm_limit),
         spend_limit_nanos,
+        spend_change,
         allow_all_models,
         model_ids,
     })
@@ -153,10 +158,11 @@ pub(crate) fn merge_api_key_update(
     current: crate::db::models::ApiKey,
     input: crate::db::models::UpdateApiKey,
 ) -> anyhow::Result<MergedApiKeyUpdate> {
-    let spend_limit_nanos = match input.spend_limit {
-        Some(value) => crate::storage::money::parse_spend_limit(value.as_deref())?,
-        None => current.spend_limit_nanos,
-    };
+    let (spend_limit_nanos, spend_change) = spend::merge_limit(
+        current.spend_limit_nanos,
+        input.spend_limit,
+        input.spend_reset_policy,
+    )?;
     // Compare against the locked row: an earlier admin read may predate a rebind.
     let same_project = input
         .project_id
@@ -172,6 +178,7 @@ pub(crate) fn merge_api_key_update(
         project_id: input.project_id.unwrap_or(current.project_id),
         rpm_limit: input.rpm_limit.unwrap_or(current.rpm_limit),
         spend_limit_nanos,
+        spend_change,
         is_enabled: input.is_enabled.unwrap_or(current.is_enabled),
         transparent_injection_enabled: input
             .transparent_injection_enabled

@@ -1,4 +1,4 @@
-use crate::storage::money::parse_spend_limit;
+use crate::storage::spend::{self, Owner, sqlite as spends};
 
 use super::*;
 
@@ -6,6 +6,15 @@ use super::*;
 pub(super) struct SqliteApiKeyStore {
     pub(super) pool: SqlitePool,
 }
+
+const KEY_WITH_SPEND: &str = "SELECT k.id, k.token, k.name, k.project_id, p.name AS project_name,
+    k.rpm_limit, k.spend_limit_nanos, k.is_enabled, k.transparent_injection_enabled,
+    k.history_recall_enabled, k.expires_at, k.created_at, k.updated_at,
+    COALESCE(s.spent_custom_nanos, 0) AS spent_custom_nanos,
+    COALESCE(s.spent_usd_unconverted_nanos, 0) AS spent_usd_unconverted_nanos,
+    s.reset_at, s.reset_policy, s.next_reset_at
+    FROM api_keys k JOIN projects p ON p.id = k.project_id
+    LEFT JOIN api_key_spend s ON s.api_key_id = k.id";
 
 #[async_trait]
 impl ApiKeyStore for SqliteApiKeyStore {
@@ -18,20 +27,15 @@ impl ApiKeyStore for SqliteApiKeyStore {
     ) -> anyhow::Result<(Vec<ApiKeyWithBindings>, i64)> {
         const FILTER: &str =
             "(?1 IS NULL OR k.project_id = ?1) AND instr(lower(k.name), lower(?2)) > 0";
-        let rows = sqlx::query_as::<_, ApiKeyWithBindings>(sqlx::AssertSqlSafe(format!(
-            "SELECT k.id, k.token, k.name, k.project_id, p.name AS project_name,
-                    k.rpm_limit, k.spend_limit_nanos, k.is_enabled, k.transparent_injection_enabled,
-                    k.history_recall_enabled, k.expires_at,
-                    k.created_at,
-                    k.updated_at,
-                    COALESCE(s.spent_custom_nanos, 0) AS spent_custom_nanos,
-                    COALESCE(s.spent_usd_unconverted_nanos, 0) AS spent_usd_unconverted_nanos, s.reset_at
-             FROM api_keys k JOIN projects p ON p.id = k.project_id
-             LEFT JOIN api_key_spend s ON s.api_key_id = k.id
-             WHERE {FILTER} ORDER BY k.created_at DESC, k.id DESC LIMIT ?3 OFFSET ?4"
+        let mut rows = sqlx::query_as::<_, ApiKeyWithBindings>(sqlx::AssertSqlSafe(format!(
+            "{KEY_WITH_SPEND} WHERE {FILTER} ORDER BY k.created_at DESC, k.id DESC LIMIT ?3 OFFSET ?4"
         )))
-        .bind(project_id).bind(search).bind(limit.map(i64::from).unwrap_or(-1)).bind(i64::from(offset))
-        .fetch_all(&self.pool).await?;
+        .bind(project_id)
+        .bind(search)
+        .bind(limit.map(i64::from).unwrap_or(-1))
+        .bind(i64::from(offset))
+        .fetch_all(&self.pool)
+        .await?;
         let total = if limit.is_none() && offset == 0 {
             rows.len() as i64
         } else {
@@ -43,38 +47,24 @@ impl ApiKeyStore for SqliteApiKeyStore {
             .fetch_one(&self.pool)
             .await?
         };
+        let now = chrono::Utc::now().timestamp();
+        for row in &mut rows {
+            row.spend.advance(now)?;
+        }
         Ok((rows, total))
     }
 
     async fn get(&self, id: &str) -> anyhow::Result<Option<ApiKeyWithBindings>> {
-        let row = sqlx::query_as::<_, ApiKey>(
-            "SELECT id, token, name, project_id, rpm_limit, spend_limit_nanos, is_enabled, transparent_injection_enabled, history_recall_enabled, expires_at, created_at, updated_at FROM api_keys WHERE id = ?",
-        )
+        let mut key = sqlx::query_as::<_, ApiKeyWithBindings>(sqlx::AssertSqlSafe(format!(
+            "{KEY_WITH_SPEND} WHERE k.id = ?"
+        )))
         .bind(id)
         .fetch_optional(&self.pool)
         .await?;
-
-        let Some(row) = row else {
-            return Ok(None);
-        };
-        let spend = load_api_key_spend(&self.pool, id).await?;
-        let project_name = load_project_name(&self.pool, &row.project_id).await?;
-        Ok(Some(ApiKeyWithBindings {
-            id: row.id,
-            token: row.token,
-            name: row.name,
-            project_id: row.project_id,
-            project_name,
-            rpm_limit: row.rpm_limit,
-            spend_limit_nanos: row.spend_limit_nanos,
-            spend,
-            is_enabled: row.is_enabled,
-            transparent_injection_enabled: row.transparent_injection_enabled,
-            history_recall_enabled: row.history_recall_enabled,
-            expires_at: row.expires_at,
-            created_at: row.created_at,
-            updated_at: row.updated_at,
-        }))
+        if let Some(key) = &mut key {
+            key.spend.advance(chrono::Utc::now().timestamp())?;
+        }
+        Ok(key)
     }
 
     async fn create(&self, input: CreateApiKey) -> anyhow::Result<ApiKeyWithBindings> {
@@ -91,7 +81,11 @@ impl ApiKeyStore for SqliteApiKeyStore {
             .filter(|v| !v.is_empty())
             .unwrap_or(crate::db::models::DEFAULT_PROJECT_ID)
             .to_owned();
-        let spend_limit_nanos = parse_spend_limit(input.spend_limit.as_deref())?;
+        let (spend_limit_nanos, spend_change) = spend::merge_limit(
+            None,
+            Some(input.spend_limit),
+            input.spend_reset_policy.map(Some),
+        )?;
         let mut connection = self.pool.begin_write().await?;
         sqlx::query(
             "INSERT INTO api_keys (id, token, name, project_id, rpm_limit, spend_limit_nanos, transparent_injection_enabled, history_recall_enabled, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -113,6 +107,9 @@ impl ApiKeyStore for SqliteApiKeyStore {
         )
         .execute(&mut *connection)
         .await?;
+        if let Some(change) = spend_change {
+            spends::change(&mut connection, Owner::Key, &id, change).await?;
+        }
         connection.commit().await?;
         self.get(&id).await?.context("api key missing after create")
     }
@@ -150,6 +147,9 @@ impl ApiKeyStore for SqliteApiKeyStore {
         .bind(id)
         .execute(&mut *connection)
         .await?;
+        if let Some(change) = merged.spend_change {
+            spends::change(&mut connection, Owner::Key, id, change).await?;
+        }
         connection.commit().await?;
 
         self.get(id).await?.context("api key missing after update")
@@ -293,38 +293,4 @@ impl AuthAccessStore for SqliteAuthAccessStore {
         .fetch_all(&self.pool)
         .await?)
     }
-}
-
-async fn load_api_key_spend(
-    pool: &SqlitePool,
-    id: &str,
-) -> anyhow::Result<crate::storage::traits::ApiKeySpend> {
-    let row: Option<(i64, i64, Option<String>)> = sqlx::query_as(
-        "SELECT spent_custom_nanos, spent_usd_unconverted_nanos, reset_at \
-         FROM api_key_spend WHERE api_key_id = ?",
-    )
-    .bind(id)
-    .fetch_optional(pool)
-    .await?;
-    Ok(row
-        .map(
-            |(spent_custom_nanos, spent_usd_unconverted_nanos, reset_at)| {
-                crate::storage::traits::ApiKeySpend {
-                    spent_custom_nanos,
-                    spent_usd_unconverted_nanos,
-                    reset_at,
-                }
-            },
-        )
-        .unwrap_or_default())
-}
-
-async fn load_project_name(pool: &SqlitePool, project_id: &str) -> anyhow::Result<String> {
-    Ok(
-        sqlx::query_scalar::<_, String>("SELECT name FROM projects WHERE id = ?")
-            .bind(project_id)
-            .fetch_optional(pool)
-            .await?
-            .unwrap_or_default(),
-    )
 }

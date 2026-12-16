@@ -160,6 +160,7 @@ async fn deepseek_search_follows_bound_flash_thinking_level_through_stravia_read
             history_recall_enabled: false,
             transparent_injection_enabled: true,
             spend_limit: None,
+            spend_reset_policy: None,
         })
         .await?;
 
@@ -358,6 +359,7 @@ async fn deepseek_search_live_upstream_smoke() -> anyhow::Result<()> {
             history_recall_enabled: false,
             transparent_injection_enabled: true,
             spend_limit: None,
+            spend_reset_policy: None,
         })
         .await?;
 

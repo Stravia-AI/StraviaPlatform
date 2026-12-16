@@ -276,6 +276,7 @@ async fn configured_adapters_observe_proxy_snapshot_empty_success_and_failover()
             expires_at: None,
             history_recall_enabled: false,
             transparent_injection_enabled: true,
+            spend_reset_policy: None,
             spend_limit: None,
         })
         .await
@@ -618,6 +619,7 @@ async fn unavailable_factory_skips_offline_provider_while_retaining_available_so
             expires_at: None,
             history_recall_enabled: false,
             transparent_injection_enabled: true,
+            spend_reset_policy: None,
             spend_limit: None,
         })
         .await
@@ -705,6 +707,7 @@ async fn legacy_switch_does_not_block_snapshots_and_source_changes_preserve_acti
             expires_at: None,
             history_recall_enabled: false,
             transparent_injection_enabled: true,
+            spend_reset_policy: None,
             spend_limit: None,
         })
         .await
@@ -894,6 +897,7 @@ async fn configured_fetch_retries_only_failed_urls_on_secondary_provider() {
             expires_at: None,
             history_recall_enabled: false,
             transparent_injection_enabled: true,
+            spend_reset_policy: None,
             spend_limit: None,
         })
         .await

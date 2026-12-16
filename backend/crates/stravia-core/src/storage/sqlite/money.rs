@@ -4,6 +4,7 @@ use rust_decimal::Decimal;
 use super::*;
 use crate::pricing::{Amount, CostBasis, CustomCurrency};
 use crate::storage::money;
+use crate::storage::spend::{Owner, SpendChange, sqlite as spends};
 use crate::storage::traits::{
     ApiKeySpend, MoneyStore, NewProviderCostPlan, ProjectSpend, ProviderCostPlan,
 };
@@ -244,96 +245,24 @@ impl MoneyStore for SqliteStorage {
     }
 
     async fn api_key_spend(&self, api_key_id: &str) -> anyhow::Result<ApiKeySpend> {
-        let row: Option<(i64, i64, Option<String>)> = sqlx::query_as(
-            "SELECT spent_custom_nanos, spent_usd_unconverted_nanos, reset_at \
-             FROM api_key_spend WHERE api_key_id = ?",
-        )
-        .bind(api_key_id)
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(row
-            .map(
-                |(spent_custom_nanos, spent_usd_unconverted_nanos, reset_at)| ApiKeySpend {
-                    spent_custom_nanos,
-                    spent_usd_unconverted_nanos,
-                    reset_at,
-                },
-            )
-            .unwrap_or_default())
+        spends::get(&self.pool, Owner::Key, api_key_id).await
     }
 
     async fn reset_api_key_spend(&self, api_key_id: &str) -> anyhow::Result<ApiKeySpend> {
-        let now = Self::now_rfc3339();
         let mut tx = self.pool.begin_write().await?;
-        let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM api_keys WHERE id = ?)")
-            .bind(api_key_id)
-            .fetch_one(&mut *tx)
-            .await?;
-        anyhow::ensure!(exists, "api key not found: {api_key_id}");
-        sqlx::query(
-            "INSERT INTO api_key_spend (api_key_id, spent_custom_nanos, \
-             spent_usd_unconverted_nanos, reset_at, updated_at) VALUES (?, 0, 0, ?, ?) \
-             ON CONFLICT(api_key_id) DO UPDATE SET spent_custom_nanos = 0, \
-             spent_usd_unconverted_nanos = 0, reset_at = excluded.reset_at, \
-             updated_at = excluded.updated_at",
-        )
-        .bind(api_key_id)
-        .bind(&now)
-        .bind(&now)
-        .execute(&mut *tx)
-        .await?;
+        let spend = spends::change(&mut tx, Owner::Key, api_key_id, SpendChange::Reset).await?;
         tx.commit().await?;
-        Ok(ApiKeySpend {
-            spent_custom_nanos: 0,
-            spent_usd_unconverted_nanos: 0,
-            reset_at: Some(now),
-        })
+        Ok(spend)
     }
 
     async fn project_spend(&self, project_id: &str) -> anyhow::Result<ProjectSpend> {
-        let row: Option<(i64, i64, Option<String>)> = sqlx::query_as(
-            "SELECT spent_custom_nanos, spent_usd_unconverted_nanos, reset_at \
-             FROM project_spend WHERE project_id = ?",
-        )
-        .bind(project_id)
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(row
-            .map(
-                |(spent_custom_nanos, spent_usd_unconverted_nanos, reset_at)| ProjectSpend {
-                    spent_custom_nanos,
-                    spent_usd_unconverted_nanos,
-                    reset_at,
-                },
-            )
-            .unwrap_or_default())
+        spends::get(&self.pool, Owner::Project, project_id).await
     }
 
     async fn reset_project_spend(&self, project_id: &str) -> anyhow::Result<ProjectSpend> {
-        let now = Self::now_rfc3339();
         let mut tx = self.pool.begin_write().await?;
-        let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?)")
-            .bind(project_id)
-            .fetch_one(&mut *tx)
-            .await?;
-        anyhow::ensure!(exists, "project not found: {project_id}");
-        sqlx::query(
-            "INSERT INTO project_spend (project_id, spent_custom_nanos, \
-             spent_usd_unconverted_nanos, reset_at, updated_at) VALUES (?, 0, 0, ?, ?) \
-             ON CONFLICT(project_id) DO UPDATE SET spent_custom_nanos = 0, \
-             spent_usd_unconverted_nanos = 0, reset_at = excluded.reset_at, \
-             updated_at = excluded.updated_at",
-        )
-        .bind(project_id)
-        .bind(&now)
-        .bind(&now)
-        .execute(&mut *tx)
-        .await?;
+        let spend = spends::change(&mut tx, Owner::Project, project_id, SpendChange::Reset).await?;
         tx.commit().await?;
-        Ok(ProjectSpend {
-            spent_custom_nanos: 0,
-            spent_usd_unconverted_nanos: 0,
-            reset_at: Some(now),
-        })
+        Ok(spend)
     }
 }

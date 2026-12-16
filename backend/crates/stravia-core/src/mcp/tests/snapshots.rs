@@ -238,6 +238,7 @@ async fn cursor_validation_and_expiry_cannot_bypass_snapshot_ownership() {
             expires_at: None,
             history_recall_enabled: false,
             transparent_injection_enabled: false,
+            spend_reset_policy: None,
             spend_limit: None,
         })
         .await

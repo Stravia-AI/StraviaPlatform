@@ -1,4 +1,5 @@
 <script lang="ts">
+import SpendSummary from '#lib/components/spend-summary.svelte'
 import { resolve } from '$app/paths'
 import { createQuery } from '@tanstack/svelte-query'
 import { currencyQueryOptions } from '#lib/admin-client.js'
@@ -15,7 +16,7 @@ import { getProjectWorkspace, projectPath } from '#lib/project-workspace.js'
 const current = getProjectWorkspace()
 const project = $derived(current())
 const currency = createQuery(() => currencyQueryOptions())
-const display = $derived(displayCurrency(currency.data ?? null))
+const symbol = $derived(currency.isSuccess ? displayCurrency(currency.data).symbol : undefined)
 const scope = $derived(
   project.allow_all_models
     ? m.common_all_models()
@@ -60,7 +61,10 @@ const scope = $derived(
       title={m.projects_spend_limit()}
       value={project.spend_limit == null
         ? m.api_key_editor_unlimited()
-        : formatAmount(project.spend_limit, display.symbol)}
+        : symbol
+          ? formatAmount(project.spend_limit, symbol)
+          : '—'}
       layout="inline" />
+    <SpendSummary source={project} />
   </section>
 </RoutePage>

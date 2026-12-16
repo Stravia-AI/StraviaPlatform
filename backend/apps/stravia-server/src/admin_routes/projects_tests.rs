@@ -70,6 +70,163 @@ async fn send_json(
     Ok((status, json))
 }
 
+#[tokio::test]
+async fn spend_reset_preview_and_independent_project_and_key_schedules() -> anyhow::Result<()> {
+    let (_dir, _gw, app, token) = sqlite_app_fixture(None).await?;
+    let interval = json!({
+        "type": "interval_days", "days": 7, "first_reset_date": "2099-01-01",
+        "time": "00:15", "timezone": "Asia/Shanghai"
+    });
+    let monthly = json!({
+        "type": "monthly", "day": 31, "time": "11:30", "timezone": "Asia/Shanghai"
+    });
+    let preview = "/api/v1/spend/preview";
+    let (status, _) = send_json(
+        &app,
+        "invalid",
+        Method::POST,
+        preview,
+        Some(interval.clone()),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, body) =
+        send_json(&app, &token, Method::POST, preview, Some(interval.clone())).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let next = "2098-12-31T16:15:00Z";
+    assert_eq!(body["data"]["next_reset_at"], next);
+
+    let (status, project) = send_json(
+        &app,
+        &token,
+        Method::POST,
+        "/api/v1/projects",
+        Some(json!({"name": "Team", "spend_limit": "50", "spend_reset_policy": monthly})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{project}");
+    let id = project["data"]["id"].as_str().unwrap();
+    let path = format!("/api/v1/projects/{id}");
+    assert_eq!(project["data"]["spend_reset_policy"], monthly);
+    assert!(project["data"]["spend"]["next_reset_at"].is_string());
+
+    let (status, key) = send_json(
+        &app,
+        &token,
+        Method::POST,
+        &format!("/api/v1/api-keys?project_id={id}"),
+        Some(json!({"name": "Member", "spend_limit": "5.5", "spend_reset_policy": interval})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{key}");
+    assert_eq!(key["data"]["spend"]["next_reset_at"], next);
+    assert_eq!(key["data"]["spend_available"], "5.5");
+    let key_path = format!("/api/v1/api-keys/{}", key["data"]["id"].as_str().unwrap());
+    let (status, reset) = send_json(
+        &app,
+        &token,
+        Method::POST,
+        &format!("{key_path}/spend/reset"),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{reset}");
+    assert!(reset["data"]["reset_at"].is_string());
+    assert_eq!(reset["data"]["next_reset_at"], next);
+
+    let (status, edited) = send_json(
+        &app,
+        &token,
+        Method::PUT,
+        &key_path,
+        Some(json!({"spend_limit": "6"})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{edited}");
+    assert_eq!(edited["data"]["spend_reset_policy"], interval);
+    assert_eq!(edited["data"]["spend"]["next_reset_at"], next);
+    let (status, disabled) = send_json(
+        &app,
+        &token,
+        Method::PUT,
+        &key_path,
+        Some(json!({"spend_reset_policy": null})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{disabled}");
+    assert_eq!(disabled["data"]["spend_limit"], "6");
+    assert_eq!(
+        disabled["data"].get("spend_reset_policy"),
+        Some(&Value::Null)
+    );
+    assert_eq!(
+        disabled["data"]["spend"].get("next_reset_at"),
+        Some(&Value::Null)
+    );
+
+    let (status, unchanged) = send_json(&app, &token, Method::GET, &path, None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(unchanged["data"]["spend_reset_policy"], monthly);
+    let (status, cleared) = send_json(
+        &app,
+        &token,
+        Method::PUT,
+        &path,
+        Some(json!({"spend_limit": null})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{cleared}");
+    assert_eq!(cleared["data"].get("spend_available"), Some(&Value::Null));
+    assert_eq!(
+        cleared["data"].get("spend_reset_policy"),
+        Some(&Value::Null)
+    );
+    assert_eq!(
+        cleared["data"]["spend"].get("next_reset_at"),
+        Some(&Value::Null)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn spend_reset_rejects_invalid_calendar_and_missing_limit() -> anyhow::Result<()> {
+    let (_dir, _gw, app, token) = sqlite_app_fixture(None).await?;
+    let policy = json!({
+        "type": "monthly", "day": 1, "time": "00:00", "timezone": "Asia/Shanghai"
+    });
+    let mut invalid = policy.clone();
+    invalid["time"] = json!("24:00");
+    let (status, _) = send_json(
+        &app,
+        &token,
+        Method::POST,
+        "/api/v1/spend/preview",
+        Some(invalid.clone()),
+    )
+    .await?;
+    assert!(status.is_client_error());
+    for collection in ["/api/v1/projects", "/api/v1/api-keys"] {
+        for input in [
+            json!({"name": "No limit", "spend_reset_policy": policy}),
+            json!({"name": "Invalid time", "spend_limit": "1", "spend_reset_policy": invalid}),
+        ] {
+            let (status, body) =
+                send_json(&app, &token, Method::POST, collection, Some(input)).await?;
+            assert!(status.is_client_error(), "{collection}: {status} {body}");
+        }
+    }
+    let (status, _) = send_json(
+        &app,
+        &token,
+        Method::PUT,
+        &format!("/api/v1/projects/{DEFAULT_PROJECT_ID}"),
+        Some(json!({"spend_reset_policy": policy})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    Ok(())
+}
+
 #[derive(Default)]
 struct RecordingProjectLifecycleHook {
     block_delete: AtomicBool,

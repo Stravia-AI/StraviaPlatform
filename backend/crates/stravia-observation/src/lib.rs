@@ -11,6 +11,7 @@ pub mod interaction_observation;
 pub mod performance;
 pub mod recovery;
 pub mod seam;
+pub mod spend_reset;
 pub mod startup_progress;
 pub mod storage_codec;
 #[cfg(feature = "test-support")]

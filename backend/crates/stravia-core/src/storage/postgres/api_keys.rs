@@ -1,4 +1,4 @@
-use crate::storage::money::parse_spend_limit;
+use crate::storage::spend::{self, Owner, postgres as spends};
 
 use super::*;
 
@@ -6,6 +6,17 @@ use super::*;
 pub(super) struct PostgresApiKeyStore {
     pub(super) pool: Pool<Postgres>,
 }
+
+const KEY_WITH_SPEND: &str = "SELECT k.id, k.token, k.name, k.project_id, p.name AS project_name,
+    k.rpm_limit, k.spend_limit_nanos, k.is_enabled, k.transparent_injection_enabled,
+    k.history_recall_enabled, to_char(k.expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS expires_at,
+    to_char(k.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS created_at,
+    to_char(k.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS updated_at,
+    COALESCE(s.spent_custom_nanos, 0) AS spent_custom_nanos,
+    COALESCE(s.spent_usd_unconverted_nanos, 0) AS spent_usd_unconverted_nanos,
+    s.reset_at, s.reset_policy, s.next_reset_at
+    FROM api_keys k JOIN projects p ON p.id = k.project_id
+    LEFT JOIN api_key_spend s ON s.api_key_id = k.id";
 
 #[async_trait]
 impl ApiKeyStore for PostgresApiKeyStore {
@@ -18,17 +29,8 @@ impl ApiKeyStore for PostgresApiKeyStore {
     ) -> anyhow::Result<(Vec<ApiKeyWithBindings>, i64)> {
         const FILTER: &str =
             "($1::text IS NULL OR k.project_id = $1) AND strpos(lower(k.name), lower($2)) > 0";
-        let rows = sqlx::query_as::<_, ApiKeyWithBindings>(sqlx::AssertSqlSafe(format!(
-            "SELECT k.id, k.token, k.name, k.project_id, p.name AS project_name,
-                    k.rpm_limit, k.spend_limit_nanos, k.is_enabled, k.transparent_injection_enabled,
-                    k.history_recall_enabled, to_char(k.expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS expires_at,
-                    to_char(k.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS created_at,
-                    to_char(k.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS updated_at,
-                    COALESCE(s.spent_custom_nanos, 0) AS spent_custom_nanos,
-                    COALESCE(s.spent_usd_unconverted_nanos, 0) AS spent_usd_unconverted_nanos, s.reset_at
-             FROM api_keys k JOIN projects p ON p.id = k.project_id
-             LEFT JOIN api_key_spend s ON s.api_key_id = k.id
-             WHERE {FILTER} ORDER BY k.created_at DESC, k.id DESC LIMIT $3 OFFSET $4"
+        let mut rows = sqlx::query_as::<_, ApiKeyWithBindings>(sqlx::AssertSqlSafe(format!(
+            "{KEY_WITH_SPEND} WHERE {FILTER} ORDER BY k.created_at DESC, k.id DESC LIMIT $3 OFFSET $4"
         )))
         .bind(project_id).bind(search).bind(limit.map(i64::from)).bind(i64::from(offset))
         .fetch_all(&self.pool).await?;
@@ -43,22 +45,24 @@ impl ApiKeyStore for PostgresApiKeyStore {
             .fetch_one(&self.pool)
             .await?
         };
+        let now = chrono::Utc::now().timestamp();
+        for row in &mut rows {
+            row.spend.advance(now)?;
+        }
         Ok((rows, total))
     }
 
     async fn get(&self, id: &str) -> anyhow::Result<Option<ApiKeyWithBindings>> {
-        let row =
-            sqlx::query_as::<_, ApiKey>(sqlx::AssertSqlSafe(api_key_select(Some("WHERE id = $1"))))
-                .bind(id)
-                .fetch_optional(&self.pool)
-                .await?;
-        let Some(row) = row else {
-            return Ok(None);
-        };
-        let mut item = api_key_with_bindings(row);
-        item.project_name = load_project_name(&self.pool, &item.project_id).await?;
-        item.spend = load_api_key_spend(&self.pool, id).await?;
-        Ok(Some(item))
+        let mut key = sqlx::query_as::<_, ApiKeyWithBindings>(sqlx::AssertSqlSafe(format!(
+            "{KEY_WITH_SPEND} WHERE k.id = $1"
+        )))
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        if let Some(key) = &mut key {
+            key.spend.advance(chrono::Utc::now().timestamp())?;
+        }
+        Ok(key)
     }
 
     async fn create(&self, input: CreateApiKey) -> anyhow::Result<ApiKeyWithBindings> {
@@ -75,7 +79,11 @@ impl ApiKeyStore for PostgresApiKeyStore {
             .filter(|v| !v.is_empty())
             .unwrap_or(crate::db::models::DEFAULT_PROJECT_ID)
             .to_owned();
-        let spend_limit_nanos = parse_spend_limit(input.spend_limit.as_deref())?;
+        let (spend_limit_nanos, spend_change) = spend::merge_limit(
+            None,
+            Some(input.spend_limit),
+            input.spend_reset_policy.map(Some),
+        )?;
         let mut tx = self.pool.begin().await?;
         sqlx::query(
             "INSERT INTO api_keys (id, token, name, project_id, rpm_limit, spend_limit_nanos, transparent_injection_enabled, history_recall_enabled, expires_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULLIF($9, '')::timestamptz)",
@@ -91,14 +99,20 @@ impl ApiKeyStore for PostgresApiKeyStore {
         .bind(input.expires_at.as_deref().map(str::trim).unwrap_or(""))
         .execute(&mut *tx)
         .await?;
+        if let Some(change) = spend_change {
+            spends::change(&mut tx, Owner::Key, &id, change).await?;
+        }
         tx.commit().await?;
         self.get(&id).await?.context("api key missing after create")
     }
 
     async fn update(&self, id: &str, input: UpdateApiKey) -> anyhow::Result<ApiKeyWithBindings> {
         let mut tx = self.pool.begin().await?;
+        if input.spend_reset_policy.is_some() || input.spend_limit.is_some() {
+            super::money::lock_spend_change(&mut tx).await?;
+        }
         let current = sqlx::query_as::<_, ApiKey>(sqlx::AssertSqlSafe(api_key_select(Some(
-            "WHERE id = $1 FOR UPDATE",
+            "WHERE id = $1 FOR NO KEY UPDATE",
         ))))
         .bind(id)
         .fetch_optional(&mut *tx)
@@ -122,6 +136,9 @@ impl ApiKeyStore for PostgresApiKeyStore {
         .execute(&mut *tx)
         .await?;
 
+        if let Some(change) = merged.spend_change {
+            spends::change(&mut tx, Owner::Key, id, change).await?;
+        }
         tx.commit().await?;
         self.get(id).await?.context("api key missing after update")
     }
@@ -264,38 +281,4 @@ impl AuthAccessStore for PostgresAuthAccessStore {
         .fetch_all(&self.pool)
         .await?)
     }
-}
-
-async fn load_api_key_spend(
-    pool: &Pool<Postgres>,
-    id: &str,
-) -> anyhow::Result<crate::storage::traits::ApiKeySpend> {
-    let row: Option<(i64, i64, Option<String>)> = sqlx::query_as(
-        "SELECT spent_custom_nanos, spent_usd_unconverted_nanos, reset_at \
-         FROM api_key_spend WHERE api_key_id = $1",
-    )
-    .bind(id)
-    .fetch_optional(pool)
-    .await?;
-    Ok(row
-        .map(
-            |(spent_custom_nanos, spent_usd_unconverted_nanos, reset_at)| {
-                crate::storage::traits::ApiKeySpend {
-                    spent_custom_nanos,
-                    spent_usd_unconverted_nanos,
-                    reset_at,
-                }
-            },
-        )
-        .unwrap_or_default())
-}
-
-async fn load_project_name(pool: &Pool<Postgres>, project_id: &str) -> anyhow::Result<String> {
-    Ok(
-        sqlx::query_scalar::<_, String>("SELECT name FROM projects WHERE id = $1")
-            .bind(project_id)
-            .fetch_optional(pool)
-            .await?
-            .unwrap_or_default(),
-    )
 }
