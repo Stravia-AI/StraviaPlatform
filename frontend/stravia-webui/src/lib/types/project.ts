@@ -99,7 +99,6 @@ export interface Project {
   description: string
   is_default: boolean
   is_enabled: boolean
-  expires_at?: string | null
   rpm_limit: number | null
   /** Decimal string in the current display currency; null means unlimited. */
   spend_limit?: string | null
@@ -120,7 +119,6 @@ export interface CreateProject {
   name: string
   description?: string
   is_enabled?: boolean
-  expires_at?: string
   rpm_limit?: number | null
   spend_limit?: string | null
   allow_all_models?: boolean
@@ -133,7 +131,6 @@ export interface UpdateProject {
   name?: string
   description?: string
   is_enabled?: boolean
-  expires_at?: string | null
   rpm_limit?: number | null
   spend_limit?: string | null
   allow_all_models?: boolean

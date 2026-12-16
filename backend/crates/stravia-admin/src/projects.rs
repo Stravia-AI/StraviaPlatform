@@ -41,7 +41,6 @@ impl AdminService {
         let name = normalize_name(&input.name, "project name")?;
         self.ensure_project_name_unique(None, &name).await?;
         let rpm_limit = validate_project_rpm_limit(input.rpm_limit)?;
-        let expires_at = normalize_project_expiry(input.expires_at)?;
         let (allow_all_models, model_ids) = stravia_core::storage::resolve_create_model_scope(
             input.allow_all_models,
             &input.model_ids,
@@ -53,7 +52,6 @@ impl AdminService {
                 icon: input.icon,
                 description: input.description.trim().to_owned(),
                 is_enabled: Some(input.is_enabled.unwrap_or(true)),
-                expires_at,
                 rpm_limit,
                 spend_limit: input.spend_limit,
                 allow_all_models: Some(allow_all_models),
@@ -90,10 +88,6 @@ impl AdminService {
             Some(value) => validate_project_rpm_limit(value)?,
             None => current.rpm_limit,
         };
-        let expires_at = match input.expires_at {
-            Some(value) => Some(normalize_project_expiry(value)?),
-            None => None,
-        };
         let (allow_all_models, model_ids) = stravia_core::storage::resolve_update_model_scope(
             current.allow_all_models,
             input.allow_all_models,
@@ -109,7 +103,6 @@ impl AdminService {
                     icon: input.icon,
                     description: Some(description),
                     is_enabled: Some(is_enabled),
-                    expires_at,
                     rpm_limit: Some(rpm_limit),
                     spend_limit: input.spend_limit,
                     allow_all_models: Some(allow_all_models),
@@ -587,19 +580,4 @@ fn validate_project_rpm_limit(value: Option<i32>) -> anyhow::Result<Option<i32>>
         anyhow::bail!("RPM limit must be a positive integer");
     }
     Ok(value)
-}
-
-fn normalize_project_expiry(value: Option<String>) -> anyhow::Result<Option<String>> {
-    let Some(value) = value else {
-        return Ok(None);
-    };
-    let value = value.trim();
-    if value.is_empty() {
-        return Ok(None);
-    }
-    let parsed = super::auth_data::parse_datetime_utc(value)
-        .context("invalid project expiration; expected RFC 3339")?;
-    Ok(Some(
-        parsed.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-    ))
 }

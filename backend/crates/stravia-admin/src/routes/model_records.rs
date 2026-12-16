@@ -2,7 +2,7 @@ use super::*;
 use crate::GatewayAdminExt;
 use std::collections::BTreeMap;
 use stravia_core::provider_models::ModelModalities;
-use stravia_core::proxy::security::{VisibleModels, is_key_expired};
+use stravia_core::proxy::security::VisibleModels;
 use stravia_core::router::TargetRuntimeState;
 
 /// 一个 Target 所选 Provider Model 快照中、管理面读取 Route 时需要投影的字段。
@@ -58,15 +58,10 @@ impl RouteTargetStatus {
 
 impl AdminService {
     /// Project-scoped callable models, sorted by client name. Unknown projects and storage
-    /// failures are errors; disabled, expired or unallocated projects have no callable models.
+    /// failures are errors; disabled or unallocated projects have no callable models.
     pub async fn project_models(&self, id: &str) -> anyhow::Result<Vec<ProjectModel>> {
         let project = self.get_project(id).await?;
-        if !project.is_enabled
-            || project
-                .expires_at
-                .as_deref()
-                .is_some_and(|expiry| is_key_expired(expiry).unwrap_or(true))
-        {
+        if !project.is_enabled {
             return Ok(Vec::new());
         }
         let scope = if project.allow_all_models {

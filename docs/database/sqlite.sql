@@ -464,7 +464,6 @@ CREATE TABLE projects (
     description TEXT NOT NULL DEFAULT '',
     is_default INTEGER NOT NULL DEFAULT 0,
     is_enabled INTEGER NOT NULL DEFAULT 1,
-    expires_at TEXT,
     rpm_limit INTEGER CHECK (rpm_limit IS NULL OR rpm_limit > 0),
     spend_limit_nanos INTEGER CHECK (spend_limit_nanos IS NULL OR spend_limit_nanos > 0),
     allow_all_models INTEGER NOT NULL DEFAULT 1,

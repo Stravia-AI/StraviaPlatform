@@ -208,10 +208,9 @@ const detail = (id: string) => logs + '&interaction=' + encodeURIComponent(id)
             </a>
           {/each}
         </div>
-        {#if project.rpm_limit != null || project.expires_at}
+        {#if project.rpm_limit != null}
           <div class="mt-2 flex flex-wrap gap-x-5 gap-y-1 text-xs text-muted-foreground tabular-nums">
-            {#if project.rpm_limit != null}<span>{m.projects_rpm_limit()} {formatNumber(project.rpm_limit)}</span>{/if}
-            {#if project.expires_at}<span>{m.projects_expires_at()} {formatLogTime(project.expires_at)}</span>{/if}
+            <span>{m.projects_rpm_limit()} {formatNumber(project.rpm_limit)}</span>
           </div>
         {/if}
       </section>
@@ -266,11 +265,11 @@ const detail = (id: string) => logs + '&interaction=' + encodeURIComponent(id)
         </div>
         <div class="grid grid-cols-2 gap-3 border-t pt-3 text-sm text-muted-foreground">
           <div>
-            {m.spend_spent()}
+            {m.projects_budget_spent()}
             <p class="mt-1 font-technical text-lg font-medium text-foreground wrap-anywhere">{budgetValue(spent)}</p>
           </div>
           <div>
-            {m.projects_spend_limit()}
+            {m.projects_budget_limit()}
             <p class="mt-1 font-technical text-lg font-medium text-foreground wrap-anywhere">{budgetValue(limit)}</p>
           </div>
         </div>
@@ -287,7 +286,7 @@ const detail = (id: string) => logs + '&interaction=' + encodeURIComponent(id)
             </div>
           {/if}
           <div class="mt-2 flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
-            {m.api_keys_available_balance()}
+            {m.projects_budget_remaining()}
             <span class="font-technical text-foreground" class:text-warning={exhausted}>
               {budgetValue(project.spend_available)}
             </span>

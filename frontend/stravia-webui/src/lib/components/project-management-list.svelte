@@ -213,7 +213,7 @@ function handleRowClick({ event, original }: DataTableRowPointerEvent<Project>) 
         <dd class="justify-self-end font-technical text-sm text-foreground tabular-nums">{project.api_key_count}</dd>
         <dt>{m.projects_quotas()}</dt>
         <dd class="text-right text-sm">{@render quotas(project)}</dd>
-        <dt>{m.spend_spent()}</dt>
+        <dt>{m.projects_spend_summary()}</dt>
         <dd class="justify-self-end text-sm text-foreground">{@render spend(project)}</dd>
       </dl>
     </article>

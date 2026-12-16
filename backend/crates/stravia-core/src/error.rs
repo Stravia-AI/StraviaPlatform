@@ -49,8 +49,6 @@ pub enum AuthFailure {
     Invalid,
     /// The credential is valid but expired.
     Expired,
-    /// The API key's Project has expired.
-    ProjectExpired,
 }
 
 impl AuthFailure {
@@ -59,7 +57,6 @@ impl AuthFailure {
             AuthFailure::Missing => "missing_credential",
             AuthFailure::Invalid => "invalid_api_key",
             AuthFailure::Expired => "expired_api_key",
-            AuthFailure::ProjectExpired => "expired_project",
         }
     }
 }
@@ -430,7 +427,6 @@ pub(crate) fn project_media_gateway_error(error: GatewayError) -> MediaErrorProj
                 AuthFailure::Missing => ("missing_api_key", "Missing API key"),
                 AuthFailure::Invalid => ("invalid_api_key", "Invalid API key"),
                 AuthFailure::Expired => ("expired_api_key", "API key expired"),
-                AuthFailure::ProjectExpired => ("expired_project", "Project expired"),
             };
             (401, "authentication_error", code, message.to_owned())
         }
@@ -524,15 +520,6 @@ mod tests {
                 "authentication_error",
                 "expired_api_key",
                 "API key expired",
-            ),
-            (
-                || GatewayError::Unauthorized {
-                    reason: AuthFailure::ProjectExpired,
-                },
-                401,
-                "authentication_error",
-                "expired_project",
-                "Project expired",
             ),
             (
                 || GatewayError::Forbidden {

@@ -93,7 +93,7 @@ test('combined quota filters, sorting and allocation return keep the global proj
   await page.setViewportSize({ width: 1440, height: 900 })
   await openProjects(page)
   const main = page.getByRole('main')
-  const capped = main.getByRole('button', { name: '已设消费限额 2' })
+  const capped = main.getByRole('button', { name: '已设预算 2' })
   const rate = main.getByRole('button', { name: '已限速 1' })
   await expect(capped).toBeVisible()
   await capture(page, 'desktop-admin')
@@ -151,7 +151,7 @@ test.describe('touch', () => {
     await expect(omp).toContainText('剩余 $13.00')
     await capture(page, 'mobile-admin')
     await main.getByRole('button', { name: '排序', exact: true }).click()
-    await page.getByRole('menuitem', { name: /按已消费与剩余/ }).click()
+    await page.getByRole('menuitem', { name: /按预算使用/ }).click()
     await expect(main.getByRole('article').first()).toHaveAccessibleName('omp')
     for (const width of [320, 500, 768, 920, 1090]) {
       await page.setViewportSize({ width, height: 760 })

@@ -305,12 +305,6 @@ fn redacted_headers_json(headers: &[(String, String)]) -> serde_json::Value {
 
 fn map_gateway_auth_error(err: GatewayError) -> AudioTranscriptionError {
     match err {
-        GatewayError::Unauthorized {
-            reason: crate::error::AuthFailure::ProjectExpired,
-        } => AudioTranscriptionError::Unauthorized {
-            code: "expired_project",
-            message: "Project expired".to_owned(),
-        },
         GatewayError::Unauthorized { .. } => AudioTranscriptionError::Unauthorized {
             code: "unauthorized",
             message: err.to_string(),

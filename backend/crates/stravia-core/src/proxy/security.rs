@@ -367,21 +367,6 @@ fn validate_project_state(project: &ProjectAccessRecord) -> Result<(), GatewayEr
             reason: AccessDenial::ProjectDisabled,
         });
     }
-    if let Some(expires_at) = project.expires_at.as_deref() {
-        match is_key_expired(expires_at) {
-            Ok(true) => {
-                return Err(GatewayError::Unauthorized {
-                    reason: AuthFailure::ProjectExpired,
-                });
-            }
-            Ok(false) => {}
-            Err(_) => {
-                return Err(GatewayError::Unauthorized {
-                    reason: AuthFailure::Invalid,
-                });
-            }
-        }
-    }
     Ok(())
 }
 
@@ -577,7 +562,6 @@ mod tests {
                     name: "Default".into(),
                     is_default: true,
                     is_enabled: true,
-                    expires_at: None,
                     rpm_limit: None,
                     spend_limit_nanos: None,
                     allow_all_models: false,
@@ -1016,21 +1000,6 @@ mod tests {
                 .await,
             Err(GatewayError::Forbidden {
                 reason: AccessDenial::ProjectDisabled
-            })
-        ));
-
-        let mut project_expired = TestStore::valid();
-        project_expired
-            .project
-            .as_mut()
-            .expect("test project")
-            .expires_at = Some("2000-01-01T00:00:00Z".into());
-        assert!(matches!(
-            Security::new(Some(&project_expired))
-                .required_principal(&credential())
-                .await,
-            Err(GatewayError::Unauthorized {
-                reason: AuthFailure::ProjectExpired
             })
         ));
     }

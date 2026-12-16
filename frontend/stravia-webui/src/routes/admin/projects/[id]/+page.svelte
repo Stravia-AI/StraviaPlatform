@@ -47,7 +47,6 @@ let formName = $state('')
 let formDescription = $state('')
 let formRpmLimit = $state<number | undefined>()
 let formSpendLimit = $state('')
-let formExpiresAt = $state('')
 let formAllowAllModels = $state(true)
 let formModelIds = $state<string[]>([])
 
@@ -62,7 +61,6 @@ const baseline = new DraftBaseline(() => [
   formDescription,
   formRpmLimit,
   formSpendLimit,
-  formExpiresAt,
   formAllowAllModels,
   formModelIds,
 ])
@@ -79,14 +77,9 @@ const allowedModels = $derived(sortedModels.filter((model) => formModelIds.inclu
 const unallowedModels = $derived(sortedModels.filter((model) => !formModelIds.includes(model.id)))
 
 const spentLabel = $derived(project.spend ? formatAmount(project.spend.spent, display.symbol) : m.spend_not_recorded())
-const lastResetLabel = $derived(project.spend?.reset_at ? formatLogTime(project.spend.reset_at) : m.spend_never_reset())
-
-function toDateTimeLocal(value: string): string {
-  const date = new Date(value)
-  if (Number.isNaN(date.valueOf())) return ''
-  const offset = date.getTimezoneOffset() * 60_000
-  return new Date(date.valueOf() - offset).toISOString().slice(0, 16)
-}
+const lastResetLabel = $derived(
+  project.spend?.reset_at ? formatLogTime(project.spend.reset_at) : m.projects_budget_never_reset(),
+)
 
 function reset(project: Project) {
   initial = project
@@ -95,7 +88,6 @@ function reset(project: Project) {
   formDescription = project.description
   formRpmLimit = project.rpm_limit ?? undefined
   formSpendLimit = project.spend_limit == null ? '' : String(project.spend_limit)
-  formExpiresAt = project.expires_at ? toDateTimeLocal(project.expires_at) : ''
   formAllowAllModels = project.allow_all_models
   formModelIds = [...project.model_ids]
   baseline.reset()
@@ -124,7 +116,7 @@ function setAllowAllModels(checked: boolean): void {
   formModelIds = initial.allow_all_models ? models.map((model) => model.id) : [...initial.model_ids]
 }
 
-// 只提交相对打开时快照有变化的字段，避免改名时覆盖其他操作更新的资源范围或丢失有效期精度。
+// 只提交相对打开时快照有变化的字段，避免改名时覆盖其他操作更新的资源范围。
 function projectChanges(): UpdateProject {
   const changes: UpdateProject = {}
   if (formIcon !== (initial.icon ?? 'orbit')) changes.icon = formIcon
@@ -133,9 +125,6 @@ function projectChanges(): UpdateProject {
   if ((formRpmLimit ?? null) !== initial.rpm_limit) changes.rpm_limit = formRpmLimit ?? null
   const spend = formSpendLimit.trim() || null
   if (spend !== (initial.spend_limit ?? null)) changes.spend_limit = spend
-  if (formExpiresAt !== (initial.expires_at ? toDateTimeLocal(initial.expires_at) : '')) {
-    changes.expires_at = formExpiresAt ? new Date(formExpiresAt).toISOString() : null
-  }
   if (
     formAllowAllModels !== initial.allow_all_models ||
     formModelIds.length !== initial.model_ids.length ||
@@ -185,7 +174,7 @@ async function resetSpent(): Promise<void> {
       queryClient.invalidateQueries({ queryKey: ['project', project.id] }),
       queryClient.invalidateQueries({ queryKey: ['projects'] }),
     ])
-    toast.success(m.spend_reset_done())
+    toast.success(m.projects_budget_reset_done())
   } catch (error) {
     toast.error(localizeBackendErrorMessage(error))
   } finally {
@@ -336,7 +325,11 @@ async function resetSpent(): Promise<void> {
             </InputGroup.Addon>
           </InputGroup.Root>
         </SettingRow>
-        <SettingRow title={m.projects_spend_limit()} labelFor="project-spend" controlSize="setting">
+        <SettingRow
+          title={m.projects_spend_limit()}
+          hint={m.spend_limit_help()}
+          labelFor="project-spend"
+          controlSize="setting">
           <div class="flex w-full min-w-0 flex-col gap-1">
             <InputGroup.Root>
               <InputGroup.Addon align="inline-start">
@@ -356,12 +349,9 @@ async function resetSpent(): Promise<void> {
             {/if}
           </div>
         </SettingRow>
-        <SettingRow title={m.projects_expires_at()} labelFor="project-expires" controlSize="datetime">
-          <Input id="project-expires" type="datetime-local" bind:value={formExpiresAt} />
-        </SettingRow>
-        <SettingRow title={m.spend_spent()} value={spentLabel} layout="inline" />
-        <SettingRow title={m.spend_last_reset()} value={lastResetLabel} layout="inline" />
-        <SettingRow title={m.spend_reset()} layout="inline">
+        <SettingRow title={m.projects_budget_spent()} value={spentLabel} layout="inline" />
+        <SettingRow title={m.projects_budget_last_reset()} value={lastResetLabel} layout="inline" />
+        <SettingRow title={m.projects_budget_reset()} layout="inline">
           {#snippet children({ titleId })}
             <Button
               type="button"
@@ -370,7 +360,7 @@ async function resetSpent(): Promise<void> {
               aria-describedby={titleId}
               disabled={guard.busy}
               onclick={() => (resetConfirmOpen = true)}>
-              {#if resettingSpend}<Spinner data-icon="inline-start" />{/if}{m.spend_reset()}
+              {#if resettingSpend}<Spinner data-icon="inline-start" />{/if}{m.projects_budget_reset_action()}
             </Button>
           {/snippet}
         </SettingRow>
@@ -394,7 +384,7 @@ async function resetSpent(): Promise<void> {
 <AlertDialog.Root bind:open={resetConfirmOpen}>
   <AlertDialog.Content>
     <AlertDialog.Header>
-      <AlertDialog.Title>{m.spend_reset_title()}</AlertDialog.Title>
+      <AlertDialog.Title>{m.projects_budget_reset_title()}</AlertDialog.Title>
       <AlertDialog.Description>
         {m.projects_spend_reset_confirm({ name: project.name })}
       </AlertDialog.Description>
@@ -402,7 +392,7 @@ async function resetSpent(): Promise<void> {
     <AlertDialog.Footer>
       <AlertDialog.Cancel onclick={() => (resetConfirmOpen = false)}>{m.common_cancel()}</AlertDialog.Cancel>
       <AlertDialog.Action disabled={resettingSpend} onclick={() => void resetSpent()}>
-        {m.spend_reset()}
+        {m.projects_budget_reset_action()}
       </AlertDialog.Action>
     </AlertDialog.Footer>
   </AlertDialog.Content>

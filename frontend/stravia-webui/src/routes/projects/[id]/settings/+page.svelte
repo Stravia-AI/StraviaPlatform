@@ -8,7 +8,6 @@ import PageHeader from '#lib/components/page-header.svelte'
 import RoutePage from '#lib/components/route-page.svelte'
 import SettingRow from '#lib/components/setting-row.svelte'
 import { Button } from '#lib/components/ui/button/index.js'
-import { formatLogTime } from '#lib/format.js'
 import { displayCurrency, formatAmount } from '#lib/money.js'
 import * as m from '#lib/paraglide/messages.js'
 import { getProjectWorkspace, projectPath } from '#lib/project-workspace.js'
@@ -62,10 +61,6 @@ const scope = $derived(
       value={project.spend_limit == null
         ? m.api_key_editor_unlimited()
         : formatAmount(project.spend_limit, display.symbol)}
-      layout="inline" />
-    <SettingRow
-      title={m.projects_expires_at()}
-      value={project.expires_at ? formatLogTime(project.expires_at) : m.api_keys_never()}
       layout="inline" />
   </section>
 </RoutePage>

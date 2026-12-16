@@ -836,7 +836,8 @@ async fn project_route_allowlist_and_dual_layer_quotas_enforce_distinguishable_e
         "expected project message: {body}"
     );
 
-    // 5. Expire project -> 401 with project-specific message.
+    // 5. Projects do not support expiration: unknown field `expires_at` is rejected,
+    // and re-enabling the project restores access.
     let (status, _) = send_json(
         &app,
         &token,
@@ -845,35 +846,19 @@ async fn project_route_allowlist_and_dual_layer_quotas_enforce_distinguishable_e
         Some(json!({ "is_enabled": true, "expires_at": "2020-01-01T00:00:00Z" })),
     )
     .await?;
-    assert_eq!(status, StatusCode::OK);
-    let (status, _, body) = send_proxy_json(
-        &app,
-        &key1_secret,
-        Method::POST,
-        "/v1/chat/completions",
-        Some(chat_req("route-a")),
-    )
-    .await?;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "expired project: {body}");
-    assert!(
-        body["error"]["message"]
-            .as_str()
-            .unwrap_or("")
-            .to_lowercase()
-            .contains("project"),
-        "expected project message: {body}"
-    );
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
 
-    // Restore project & verify project spend reset endpoint works independently of key spend.
-    let (status, _) = send_json(
+    // Re-enable project & verify project spend reset endpoint works independently of key spend.
+    let (status, restored) = send_json(
         &app,
         &token,
         Method::PUT,
         &format!("/api/v1/projects/{project_id}"),
-        Some(json!({ "expires_at": null })),
+        Some(json!({ "is_enabled": true })),
     )
     .await?;
     assert_eq!(status, StatusCode::OK);
+    assert!(restored["data"].get("expires_at").is_none());
 
     // Reset project spend via admin endpoint.
     let (status, reset_body) = send_json(

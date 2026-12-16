@@ -1736,14 +1736,6 @@ async fn generation_gate_controls_discovery_without_injection_permission() {
             },
             reqwest::StatusCode::FORBIDDEN,
         ),
-        (
-            crate::db::models::UpdateApiKey::default(),
-            crate::db::models::UpdateProject {
-                expires_at: Some(Some("2000-01-01T00:00:00Z".into())),
-                ..Default::default()
-            },
-            reqwest::StatusCode::UNAUTHORIZED,
-        ),
     ] {
         admin.update_api_key(&app.key_id, key_update).await.unwrap();
         admin
@@ -1780,7 +1772,6 @@ async fn generation_gate_controls_discovery_without_injection_permission() {
                 &project_id,
                 crate::db::models::UpdateProject {
                     is_enabled: Some(true),
-                    expires_at: Some(None),
                     ..Default::default()
                 },
             )

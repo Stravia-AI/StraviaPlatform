@@ -186,7 +186,7 @@ async fn ensure_sqlite_foreign_keys(
 
 /// 已审查外键策略的 SQLite 迁移版本上界；新增迁移必须审查后推进该常量，
 /// 若涉及重建被外键引用的父表，须同时登记到 `SQLITE_FK_REBUILD_VERSIONS`。
-const SQLITE_FK_POLICY_AUDITED_THROUGH: i64 = 94;
+const SQLITE_FK_POLICY_AUDITED_THROUGH: i64 = 95;
 /// 需要关闭外键约束并在迁移前后做全库 `PRAGMA foreign_key_check` 审计的重构/重建迁移。
 const SQLITE_FK_REBUILD_VERSIONS: &[i64] = &[2, 7, 8, 12, 24, 32, 33, 37, 38, 40, 72];
 
@@ -220,6 +220,7 @@ fn sqlite_migration_keeps_foreign_keys(migration: &sqlx::migrate::Migration) -> 
     // 91 新增事实列和升级游标；92 仅移除无入站引用的旧子表、非键列与游标，父表主键及外键不变；
     // 93 新增仅在写事务内使用的批标记和来源表，替换统计触发器，不重建已有数据表；
     // 94 仅给 projects 追加带默认值和取值约束的图标列，不重建父表；
+    // 95 仅删除 projects 的可空非外键列 expires_at，不重建父表；
     // 其余已审查的非重建迁移不删除或重建父表，始终保持外键约束开启。
     // 新迁移须审查后推进 SQLITE_FK_POLICY_AUDITED_THROUGH；未知 SQL 不凭版本号继承已审核 SQL 的检查策略。
     if migration.version < 1
@@ -7678,6 +7679,112 @@ mod tests {
                         .await
                         .unwrap();
                 assert_eq!(collide_name, "default (2)");
+            }
+        })
+        .await;
+        isolated.close().await.unwrap();
+        result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sqlite_v94_to_v95_drops_project_expires_at() {
+        let pool = sqlite_pool_through(94).await;
+        sqlx::query(
+            "INSERT INTO projects(id, name, description, is_default, is_enabled, expires_at, rpm_limit, spend_limit_nanos, allow_all_models, icon) \
+             VALUES ('p-exp', 'Legacy Expiring', 'desc', 0, 1, '2030-01-01T00:00:00Z', 60, 5000000000, 1, 'rocket')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        migrate_sqlite(&pool, None).await.unwrap();
+        migrate_sqlite(&pool, None).await.unwrap();
+
+        let has_expires_at: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pragma_table_info('projects') WHERE name = 'expires_at'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(has_expires_at, 0);
+
+        let preserved: (String, String, bool, Option<i32>, Option<i64>, String) = sqlx::query_as(
+            "SELECT name, description, is_enabled, rpm_limit, spend_limit_nanos, icon FROM projects WHERE id = 'p-exp'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            preserved,
+            (
+                "Legacy Expiring".to_string(),
+                "desc".to_string(),
+                true,
+                Some(60),
+                Some(5_000_000_000),
+                "rocket".to_string()
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn postgres_v94_to_v95_drops_project_expires_at_when_configured() {
+        let Some(url) = std::env::var("STRAVIA_TEST_POSTGRES_URL")
+            .ok()
+            .or_else(|| std::env::var("DB_URL").ok())
+            .or_else(|| std::env::var("DATABASE_URL").ok())
+        else {
+            return;
+        };
+        let isolated = crate::test_support::IsolatedPostgresSchema::connect_through(
+            &url,
+            "drop_project_expires_at_v95",
+            94,
+            2,
+        )
+        .await
+        .unwrap();
+
+        let result = tokio::spawn({
+            let pool = isolated.pool.clone();
+            async move {
+                sqlx::query(
+                    "INSERT INTO projects(id, name, description, is_default, is_enabled, expires_at, rpm_limit, spend_limit_nanos, allow_all_models, icon) \
+                     VALUES ('p-exp', 'Legacy Expiring', 'desc', FALSE, TRUE, '2030-01-01T00:00:00Z'::timestamptz, 60, 5000000000, TRUE, 'rocket')",
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+
+                migrate_postgres(&pool, None).await.unwrap();
+                migrate_postgres(&pool, None).await.unwrap();
+
+                let has_expires_at: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM information_schema.columns \
+                     WHERE table_schema = current_schema() AND table_name = 'projects' AND column_name = 'expires_at'",
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                assert_eq!(has_expires_at, 0);
+
+                let preserved: (String, String, bool, Option<i32>, Option<i64>, String) = sqlx::query_as(
+                    "SELECT name, description, is_enabled, rpm_limit, spend_limit_nanos, icon FROM projects WHERE id = 'p-exp'",
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                assert_eq!(
+                    preserved,
+                    (
+                        "Legacy Expiring".to_string(),
+                        "desc".to_string(),
+                        true,
+                        Some(60),
+                        Some(5_000_000_000),
+                        "rocket".to_string()
+                    )
+                );
             }
         })
         .await;

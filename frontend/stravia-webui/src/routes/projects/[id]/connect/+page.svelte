@@ -219,14 +219,14 @@ const usesExtension = $derived(isExtensionClient(cliToolId))
 const supportsCompaction = $derived(cliToolId === 'omp' || cliToolId === 'pi' || cliToolId === 'deepseek-harness')
 let now = $state(Date.now())
 const activeKeys = $derived(
-  projectReadOnlyReason(currentProject(), now)
+  projectReadOnlyReason(currentProject())
     ? []
     : apiKeys.filter((key) => key.project_id === projectId && !apiKeyReadOnlyReason(key, now)),
 )
 // Expiring credentials must disappear even if the user leaves a preview open.
 $effect(() => {
   if (!activeKeys.length) return
-  let expiry = apiKeyExpiryTime(currentProject().expires_at)
+  let expiry = Infinity
   for (const key of activeKeys) expiry = Math.min(expiry, apiKeyExpiryTime(key.expires_at))
   if (!Number.isFinite(expiry)) return
   const timer = window.setTimeout(

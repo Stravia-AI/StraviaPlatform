@@ -2253,7 +2253,6 @@ CREATE TABLE public.projects (
     description text DEFAULT ''::text NOT NULL,
     is_default boolean DEFAULT false NOT NULL,
     is_enabled boolean DEFAULT true NOT NULL,
-    expires_at timestamp with time zone,
     rpm_limit integer,
     spend_limit_nanos bigint,
     allow_all_models boolean DEFAULT true NOT NULL,

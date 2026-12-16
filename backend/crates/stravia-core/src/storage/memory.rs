@@ -137,7 +137,6 @@ impl MemoryStorage {
                 icon: Default::default(),
                 is_default: true,
                 is_enabled: true,
-                expires_at: None,
                 rpm_limit: None,
                 spend_limit_nanos: None,
                 spend: crate::storage::traits::ProjectSpend::default(),
@@ -474,10 +473,6 @@ impl super::traits::ProjectStore for MemoryStorage {
             icon: input.icon,
             is_default: false,
             is_enabled: input.is_enabled.unwrap_or(true),
-            expires_at: input
-                .expires_at
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty()),
             rpm_limit: input.rpm_limit,
             spend_limit_nanos,
             spend: crate::storage::traits::ProjectSpend::default(),
@@ -509,7 +504,6 @@ impl super::traits::ProjectStore for MemoryStorage {
             icon: project.icon.clone(),
             is_default: project.is_default,
             is_enabled: project.is_enabled,
-            expires_at: project.expires_at.clone(),
             rpm_limit: project.rpm_limit,
             spend_limit_nanos: project.spend_limit_nanos,
             allow_all_models: project.allow_all_models,
@@ -522,10 +516,6 @@ impl super::traits::ProjectStore for MemoryStorage {
         project.description = merged.description.trim().to_owned();
         project.icon = merged.icon;
         project.is_enabled = merged.is_enabled;
-        project.expires_at = merged
-            .expires_at
-            .map(|v| v.trim().to_owned())
-            .filter(|v| !v.is_empty());
         project.rpm_limit = merged.rpm_limit;
         project.spend_limit_nanos = merged.spend_limit_nanos;
         project.allow_all_models = merged.allow_all_models;

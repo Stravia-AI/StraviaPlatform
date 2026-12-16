@@ -521,7 +521,6 @@ test('default project settings preserve allocations and return from the same glo
     allow_all_models: false,
     rpm_limit: 23,
     spend_limit: '14.50',
-    expires_at: '2030-10-02T14:25:00Z',
   }
   await page.route('**/api/v1/projects/default', (route) => {
     if (route.request().method() === 'PUT') stored = { ...stored, ...route.request().postDataJSON() }
@@ -534,7 +533,7 @@ test('default project settings preserve allocations and return from the same glo
   await expect(main.getByRole('radio')).toHaveCount(0)
   await expect(main).toContainText('No models allowed')
   await expect(main).toContainText('$14.50')
-  await expect(main).toContainText('2030')
+  await expect(main).not.toContainText('Expiration')
   await expect(main.getByRole('spinbutton')).toHaveCount(0)
   await main.getByRole('link', { name: 'Edit project' }).click()
   await expect(page).toHaveURL('/admin/projects/default')
@@ -732,9 +731,9 @@ test('Project groups and filters model permissions and clears the list when all 
 
   const rpm = page.locator('#project-rpm')
   await expect(rpm).toHaveValue('')
+  await expect(page.locator('#project-expires')).toHaveCount(0)
   await rpm.fill('2')
   await page.locator('#project-spend').fill('12.50')
-  await page.locator('#project-expires').fill('2030-10-02T14:25')
   await page.getByRole('button', { name: 'Save', exact: true }).click()
   await expect(page.getByText('Project saved', { exact: true })).toBeVisible()
   expect(updates).toEqual([expect.objectContaining({ allow_all_models: false, model_ids: [modelId], rpm_limit: 2 })])
@@ -743,7 +742,7 @@ test('Project groups and filters model permissions and clears the list when all 
   await page.reload()
   await expect(rpm).toHaveValue('2')
   await expect(page.locator('#project-spend')).toHaveValue('12.50')
-  await expect(page.locator('#project-expires')).toHaveValue('2030-10-02T14:25')
+  await expect(page.locator('#project-expires')).toHaveCount(0)
   expect(updates[0]).not.toHaveProperty('name')
   await expect(allowAllModels).not.toBeChecked()
   await expect(modelPicker).toContainText('Allowed: 1')

@@ -15,7 +15,7 @@ pub(super) struct SqliteProjectStore {
 impl ProjectStore for SqliteProjectStore {
     async fn list(&self) -> anyhow::Result<Vec<ProjectWithBindings>> {
         let rows = sqlx::query_as::<_, Project>(
-            "SELECT id, name, description, icon, is_default, is_enabled, expires_at, rpm_limit, spend_limit_nanos, allow_all_models, feature_overrides_json, created_at, updated_at FROM projects ORDER BY is_default DESC, created_at ASC, id ASC",
+            "SELECT id, name, description, icon, is_default, is_enabled, rpm_limit, spend_limit_nanos, allow_all_models, feature_overrides_json, created_at, updated_at FROM projects ORDER BY is_default DESC, created_at ASC, id ASC",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -41,7 +41,7 @@ impl ProjectStore for SqliteProjectStore {
 
     async fn get(&self, id: &str) -> anyhow::Result<Option<ProjectWithBindings>> {
         let row = sqlx::query_as::<_, Project>(
-            "SELECT id, name, description, icon, is_default, is_enabled, expires_at, rpm_limit, spend_limit_nanos, allow_all_models, feature_overrides_json, created_at, updated_at FROM projects WHERE id = ?",
+            "SELECT id, name, description, icon, is_default, is_enabled, rpm_limit, spend_limit_nanos, allow_all_models, feature_overrides_json, created_at, updated_at FROM projects WHERE id = ?",
         )
         .bind(id)
         .fetch_optional(&self.pool)
@@ -79,19 +79,12 @@ impl ProjectStore for SqliteProjectStore {
         let is_enabled = input.is_enabled.unwrap_or(true);
         let mut connection = self.pool.begin_write().await?;
         sqlx::query(
-            "INSERT INTO projects (id, name, description, is_default, is_enabled, expires_at, rpm_limit, spend_limit_nanos, allow_all_models, icon, feature_overrides_json) VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, ?, '{}')",
+            "INSERT INTO projects (id, name, description, is_default, is_enabled, rpm_limit, spend_limit_nanos, allow_all_models, icon, feature_overrides_json) VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, '{}')",
         )
         .bind(&id)
         .bind(input.name.trim())
         .bind(input.description.trim())
         .bind(is_enabled)
-        .bind(
-            input
-                .expires_at
-                .as_ref()
-                .map(|v| v.trim())
-                .filter(|v| !v.is_empty()),
-        )
         .bind(input.rpm_limit)
         .bind(spend_limit_nanos)
         .bind(allow_all_models)
@@ -106,7 +99,7 @@ impl ProjectStore for SqliteProjectStore {
     async fn update(&self, id: &str, input: UpdateProject) -> anyhow::Result<ProjectWithBindings> {
         let mut connection = self.pool.begin_write().await?;
         let current = sqlx::query_as::<_, Project>(
-            "SELECT id, name, description, icon, is_default, is_enabled, expires_at, rpm_limit, spend_limit_nanos, allow_all_models, feature_overrides_json, created_at, updated_at FROM projects WHERE id = ?",
+            "SELECT id, name, description, icon, is_default, is_enabled, rpm_limit, spend_limit_nanos, allow_all_models, feature_overrides_json, created_at, updated_at FROM projects WHERE id = ?",
         )
         .bind(id)
         .fetch_optional(&mut *connection)
@@ -116,18 +109,11 @@ impl ProjectStore for SqliteProjectStore {
         let merged = crate::storage::merge_project_update(current, input)?;
 
         sqlx::query(
-            "UPDATE projects SET name=?, description=?, is_enabled=?, expires_at=?, rpm_limit=?, spend_limit_nanos=?, allow_all_models=?, icon=?, updated_at=datetime('now') WHERE id=?",
+            "UPDATE projects SET name=?, description=?, is_enabled=?, rpm_limit=?, spend_limit_nanos=?, allow_all_models=?, icon=?, updated_at=datetime('now') WHERE id=?",
         )
         .bind(merged.name.trim())
         .bind(merged.description.trim())
         .bind(merged.is_enabled)
-        .bind(
-            merged
-                .expires_at
-                .as_ref()
-                .map(|v| v.trim())
-                .filter(|v| !v.is_empty()),
-        )
         .bind(merged.rpm_limit)
         .bind(merged.spend_limit_nanos)
         .bind(merged.allow_all_models)
@@ -224,7 +210,6 @@ fn project_with_bindings(
         icon: row.icon,
         is_default: row.is_default,
         is_enabled: row.is_enabled,
-        expires_at: row.expires_at,
         rpm_limit: row.rpm_limit,
         spend_limit_nanos: row.spend_limit_nanos,
         spend,

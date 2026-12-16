@@ -22,7 +22,6 @@ fn new_project(name: &str) -> CreateProject {
         description: String::new(),
         icon: Default::default(),
         is_enabled: Some(true),
-        expires_at: None,
         rpm_limit: None,
         spend_limit: None,
         allow_all_models: Some(true),

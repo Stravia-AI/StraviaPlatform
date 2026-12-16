@@ -191,7 +191,7 @@ export function defineClientModel(model: Route | ProjectModel): ClientModelDefin
   }
 }
 
-export type ProjectRouteScope = Pick<Project, 'id' | 'is_enabled' | 'expires_at' | 'allow_all_models' | 'model_ids'>
+export type ProjectRouteScope = Pick<Project, 'id' | 'is_enabled' | 'allow_all_models' | 'model_ids'>
 
 export function projectAllowsModel(
   project: Pick<Project, 'allow_all_models' | 'model_ids'> | undefined,
@@ -248,13 +248,9 @@ export function apiKeyReadOnlyReason(
   return null
 }
 
-export function projectReadOnlyReason(
-  project: Pick<Project, 'is_enabled' | 'expires_at'> | undefined,
-  now = Date.now(),
-): 'deleted' | 'disabled' | 'expired' | null {
+export function projectReadOnlyReason(project: Pick<Project, 'is_enabled'> | undefined): 'deleted' | 'disabled' | null {
   if (!project) return 'deleted'
   if (!project.is_enabled) return 'disabled'
-  if (!(apiKeyExpiryTime(project.expires_at) > now)) return 'expired'
   return null
 }
 
@@ -270,7 +266,7 @@ export function eligibleConnectKeys(
     if (apiKeyReadOnlyReason(key, now)) return false
     if (projectsById) {
       const project = projectsById.get(key.project_id)
-      if (projectReadOnlyReason(project, now)) return false
+      if (projectReadOnlyReason(project)) return false
       return !models || models.some((model) => model.is_enabled && projectAllowsModel(project, model.id))
     }
     return !models || models.some((model) => model.is_enabled && apiKeyAllowsModel(key, model.id))

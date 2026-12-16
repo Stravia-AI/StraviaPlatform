@@ -58,7 +58,6 @@ pub struct ProjectAccessRecord {
     pub name: String,
     pub is_default: bool,
     pub is_enabled: bool,
-    pub expires_at: Option<String>,
     pub rpm_limit: Option<i32>,
     /// Display-currency nanos; `None` means unlimited.
     pub spend_limit_nanos: Option<i64>,

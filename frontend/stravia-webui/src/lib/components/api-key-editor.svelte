@@ -348,7 +348,7 @@ async function saveKey(moveConfirmed = false): Promise<void> {
     <section
       class="route-section border-t pt-5 @min-[64rem]/key-editor:border-s @min-[64rem]/key-editor:border-t-0 @min-[64rem]/key-editor:pt-0 @min-[64rem]/key-editor:ps-6"
       aria-labelledby="key-quotas">
-      <h2 class="route-section-title" id="key-quotas">{m.projects_quotas()}</h2>
+      <h2 class="route-section-title" id="key-quotas">{m.api_key_editor_quotas()}</h2>
       <Field.Group class="gap-4">
         <Field.Field size="number">
           <Field.Label for="api-key-rpm-limit" hint={m.api_key_editor_rpm_limit_help()}>

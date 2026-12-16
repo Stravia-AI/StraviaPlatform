@@ -613,7 +613,6 @@ pub struct Project {
     pub icon: ProjectIcon,
     pub is_default: bool,
     pub is_enabled: bool,
-    pub expires_at: Option<String>,
     pub rpm_limit: Option<i32>,
     /// Display-currency nanos; `None` means unlimited.
     pub spend_limit_nanos: Option<i64>,
@@ -633,7 +632,6 @@ pub struct ProjectWithBindings {
     pub icon: ProjectIcon,
     pub is_default: bool,
     pub is_enabled: bool,
-    pub expires_at: Option<String>,
     pub rpm_limit: Option<i32>,
     /// Display-currency nanos; `None` means unlimited.
     #[serde(skip)]
@@ -661,8 +659,6 @@ pub struct CreateProject {
     #[serde(default)]
     pub is_enabled: Option<bool>,
     #[serde(default)]
-    pub expires_at: Option<String>,
-    #[serde(default)]
     pub rpm_limit: Option<i32>,
     /// Decimal string in the current display currency; `None` means unlimited.
     #[serde(default)]
@@ -686,8 +682,6 @@ pub struct UpdateProject {
     pub icon: Option<ProjectIcon>,
     pub description: Option<String>,
     pub is_enabled: Option<bool>,
-    #[serde(default, deserialize_with = "deserialize_double_option")]
-    pub expires_at: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub rpm_limit: Option<Option<i32>>,
     /// Decimal string in the current display currency; omitted preserves,

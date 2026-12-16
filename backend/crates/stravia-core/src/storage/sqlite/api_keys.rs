@@ -228,13 +228,12 @@ impl AuthAccessStore for SqliteAuthAccessStore {
                 String,
                 bool,
                 bool,
-                Option<String>,
                 Option<i32>,
                 Option<i64>,
                 bool,
                 sqlx::types::Json<serde_json::Value>,
             ),
-        >("SELECT id, name, is_default, is_enabled, expires_at, rpm_limit, spend_limit_nanos, allow_all_models, feature_overrides_json FROM projects WHERE id = ?")
+        >("SELECT id, name, is_default, is_enabled, rpm_limit, spend_limit_nanos, allow_all_models, feature_overrides_json FROM projects WHERE id = ?")
         .bind(id)
         .fetch_optional(&self.pool)
         .await?;
@@ -244,7 +243,6 @@ impl AuthAccessStore for SqliteAuthAccessStore {
                 name,
                 is_default,
                 is_enabled,
-                expires_at,
                 rpm_limit,
                 spend_limit_nanos,
                 allow_all_models,
@@ -254,7 +252,6 @@ impl AuthAccessStore for SqliteAuthAccessStore {
                 name,
                 is_default,
                 is_enabled,
-                expires_at,
                 rpm_limit,
                 spend_limit_nanos,
                 allow_all_models,

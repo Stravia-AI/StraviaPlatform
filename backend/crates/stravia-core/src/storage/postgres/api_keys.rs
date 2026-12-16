@@ -197,14 +197,13 @@ impl AuthAccessStore for PostgresAuthAccessStore {
                 String,
                 bool,
                 bool,
-                Option<String>,
                 Option<i32>,
                 Option<i64>,
                 bool,
                 sqlx::types::Json<serde_json::Value>,
             ),
         >(
-            "SELECT id, name, is_default, is_enabled, to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS expires_at, rpm_limit, spend_limit_nanos, allow_all_models, feature_overrides_json FROM projects WHERE id = $1",
+            "SELECT id, name, is_default, is_enabled, rpm_limit, spend_limit_nanos, allow_all_models, feature_overrides_json FROM projects WHERE id = $1",
         )
         .bind(id)
         .fetch_optional(&self.pool)
@@ -215,7 +214,6 @@ impl AuthAccessStore for PostgresAuthAccessStore {
                 name,
                 is_default,
                 is_enabled,
-                expires_at,
                 rpm_limit,
                 spend_limit_nanos,
                 allow_all_models,
@@ -225,7 +223,6 @@ impl AuthAccessStore for PostgresAuthAccessStore {
                 name,
                 is_default,
                 is_enabled,
-                expires_at,
                 rpm_limit,
                 spend_limit_nanos,
                 allow_all_models,

@@ -518,7 +518,7 @@ test('real gateway accepts original images and persisted reasoning replay under 
       await expect(page.getByRole('link', { name: 'Console ownership', exact: true })).toBeVisible()
       await expect(page.getByText('Disposable', { exact: true })).toHaveCount(0)
     })
-    await test.step('allocation distinguishes an empty model list from unrestricted access and enforces expiration', async () => {
+    await test.step('allocation distinguishes an empty model list from unrestricted access and enforces project disablement', async () => {
       const key = record(await api('/api-keys', 'POST', { name: 'Allocation probe', project_id: projectId }))
       if (typeof key.key !== 'string') throw new Error('Allocation probe key not returned')
       const headers = { authorization: 'Bearer ' + key.key }
@@ -550,14 +550,12 @@ test('real gateway accepts original images and persisted reasoning replay under 
       await allowAll.click()
       await saveAndReload()
       await expect(allowAll).toBeChecked()
+      await expect(page.locator('#project-expires')).toHaveCount(0)
       expect(await api(directory)).toContainEqual(expect.objectContaining({ model_id: 'browser-reasoner' }))
-      await page.locator('#project-expires').fill('2000-01-01T00:00')
-      await saveAndReload()
-      const expired = await probe()
-      expect(expired.status()).toBe(401)
-      expect(await expired.json()).toMatchObject({
-        error: { code: 'authentication_error', message: 'authentication failed: expired_project' },
-      })
+      await api('/projects/' + projectId, 'PUT', { is_enabled: false })
+      const disabled = await probe()
+      expect(disabled.status()).toBe(403)
+      expect(await disabled.json()).toMatchObject({ error: { code: 'permission_denied', message: 'project disabled' } })
       expect(await api('/projects/default/models')).toEqual(otherModels)
     })
   } finally {
