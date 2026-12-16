@@ -466,7 +466,11 @@ describe('Stravia desktop smoke', () => {
       })
       route = createdRoute(await adminRequest(port, `/models/${encodeURIComponent(modelId)}`))
       expect(route.purpose).toBe('image_generation')
-      await $(`a[href="/admin/models/${encodeURIComponent(modelId)}"]`).click()
+      await expect($('main')).toHaveText(expect.stringContaining(modelId))
+      const routeLink = await visibleResourceControl(
+        `//main//a[@href="/admin/models/${encodeURIComponent(modelId)}" and normalize-space()="${modelId}"]`,
+      )
+      await routeLink.click()
       await $('#route-purpose').waitForDisplayed()
       await expect($('#route-purpose')).toHaveText('Image Generation')
     } finally {

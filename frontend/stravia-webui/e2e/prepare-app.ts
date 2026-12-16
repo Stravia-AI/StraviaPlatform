@@ -1,4 +1,4 @@
-import type { Page } from '@playwright/test'
+import type { BrowserContext, Page } from '@playwright/test'
 import type { ImageCompressionSettings } from '../src/lib/admin-client'
 import type { UpdateStatus } from '../src/lib/product-update'
 import type { CapabilitiesResponse, ProviderMetadata } from '../src/lib/types'
@@ -276,6 +276,26 @@ export async function installDesktop(page: Page, options: DesktopOptions): Promi
     { state: options.state, failing: options.failing ?? [], clipboard: options.clipboard ?? 'ok' },
   )
   await page.addInitScript(() => localStorage.setItem('stravia-locale', 'en-US'))
+}
+
+/** 未使用隔离代理的 Server 夹具也会在启动时自行检查更新，不能连接生产更新源。 */
+export function productServerEnv(): NodeJS.ProcessEnv {
+  return { ...process.env, NO_COLOR: '1', STRAVIA_UPDATER_URL: 'https://updates.invalid' }
+}
+
+/** 真实 Server 用例只隔离版本状态和检查，避免新版本发布后出现常驻更新提示。 */
+export async function isolateUpdateCheck(context: BrowserContext): Promise<void> {
+  const data: UpdateStatus = {
+    current_version: '0.0.0',
+    channel: 'release',
+    check_status: 'up-to-date',
+    last_success_at: null,
+    last_failure: null,
+    available_update: null,
+    skipped: false,
+    download_supported: false,
+  }
+  await context.route(/\/api\/v1\/updates(?:\/check)?$/, (route) => route.fulfill({ json: { data } }))
 }
 
 /** Seed a fresh browser and install the API fixtures without overwriting preferences on reload. */

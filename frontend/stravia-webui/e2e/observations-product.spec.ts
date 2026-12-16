@@ -6,6 +6,7 @@ import { join, resolve } from 'node:path'
 import { stripVTControlCharacters } from 'node:util'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
+import { isolateUpdateCheck, productServerEnv } from './prepare-app'
 
 // Uses the production setup/session APIs; even a delayed detail comes from the real server.
 test('real Chromium selects, switches and closes native HTTP observation scopes', async ({ browser }) => {
@@ -21,7 +22,7 @@ test('real Chromium selects, switches and closes native HTTP observation scopes'
   const server = spawn(binary, ['--host', '127.0.0.1', '--port', '0', '--data-dir', directory], {
     cwd: directory,
     stdio: ['ignore', 'pipe', 'pipe'],
-    env: { ...process.env, NO_COLOR: '1' },
+    env: productServerEnv(),
   })
   const closed = new Promise<void>((resolve) => server.once('close', () => resolve()))
   const context = await browser.newContext()
@@ -103,6 +104,7 @@ test('real Chromium selects, switches and closes native HTTP observation scopes'
         reject(new Error(`Server exited before readiness: ${code}`))
       })
     })
+    await isolateUpdateCheck(context)
     await context.addInitScript(() => {
       localStorage.setItem('stravia-locale', 'en-US')
       localStorage.setItem('stravia-sidebar-state', 'expanded')
@@ -307,9 +309,10 @@ test('real Chromium selects, switches and closes native HTTP observation scopes'
     await switchToBeta()
     const returned = page.waitForResponse((response) => new URL(response.url()).pathname === `/api/v1${resource}`)
     release()
-    await returned
+    expect(await (await returned).finished()).toBeNull()
+    await expect(page.getByText('Fixed range', { exact: true })).toBeVisible()
+    await expect(page.getByText('No interaction chains yet', { exact: true })).toBeVisible()
     await expect(page.getByRole('log')).toHaveCount(0)
-    await expect(page.getByText('Live', { exact: true })).toBeVisible()
     // Two genuine rejected client requests create separate persisted diagnostic records.
     // No provider is needed: unknown routes are real zero-output failures, not injected observations.
     const key = await api('/api-keys', 'POST', { name: 'isolated browser observation key' })

@@ -8,6 +8,7 @@ import { createServer as createHttpsServer } from 'node:https'
 import { tmpdir } from 'node:os'
 import { resolve, join } from 'node:path'
 import { stripVTControlCharacters } from 'node:util'
+import { isolateUpdateCheck } from './prepare-app'
 
 const root = resolve(import.meta.dirname, '../../..')
 const binary =
@@ -47,23 +48,7 @@ async function api(page: Page, path: string, method = 'GET', body?: unknown): Pr
 async function isolatedContext(browser: Browser) {
   const context = await browser.newContext()
   await context.addInitScript(() => localStorage.setItem('stravia-locale', 'en-US'))
-  // 更新检查不属于入口契约；只隔离此端点，认证、设置和管理准入均走真实 Server。
-  await context.route('**/api/v1/updates/check', (route) =>
-    route.fulfill({
-      json: {
-        data: {
-          current_version: '0.0.0',
-          channel: 'release',
-          check_status: 'up-to-date',
-          last_success_at: null,
-          last_failure: null,
-          available_update: null,
-          skipped: false,
-          download_supported: false,
-        },
-      },
-    }),
-  )
+  await isolateUpdateCheck(context)
   return context
 }
 

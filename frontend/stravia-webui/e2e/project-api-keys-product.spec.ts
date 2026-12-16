@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { stripVTControlCharacters } from 'node:util'
 import type { ApiKey, Project } from '../src/lib/types'
+import { isolateUpdateCheck, productServerEnv } from './prepare-app'
 
 const test = base.extend<{
   instance: { origin: string; api: <T = unknown>(path: string, method?: string, body?: unknown) => Promise<T> }
@@ -24,7 +25,7 @@ const test = base.extend<{
     const server = spawn(binary, ['--host', '127.0.0.1', '--port', '0', '--data-dir', directory], {
       cwd: directory,
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...process.env, NO_COLOR: '1' },
+      env: productServerEnv(),
     })
     const closed = new Promise<void>((resolve) => server.once('close', () => resolve()))
     try {
@@ -51,6 +52,7 @@ const test = base.extend<{
           reject(new Error(`Server exited before readiness: ${code}`))
         })
       })
+      await isolateUpdateCheck(context)
       await context.addInitScript(() => {
         localStorage.setItem('stravia-locale', 'en-US')
         localStorage.setItem('stravia-sidebar-state', 'expanded')

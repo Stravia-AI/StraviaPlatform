@@ -16,6 +16,7 @@ import type {
   Route,
 } from '../src/lib/types'
 import type { RpmConfig } from '../src/lib/rpm'
+import { isolateUpdateCheck } from './prepare-app'
 
 const root = resolve(import.meta.dirname, '../../..')
 const binary = resolve(
@@ -211,23 +212,7 @@ test.beforeEach(async ({ page, context, management }) => {
   await context.addInitScript(() => {
     if (!localStorage.getItem('stravia-locale')) localStorage.setItem('stravia-locale', 'en-US')
   })
-  // Only the unrelated external update check is stubbed; all feature APIs are real.
-  await context.route('**/api/v1/updates/check', (route) =>
-    route.fulfill({
-      json: {
-        data: {
-          current_version: '0.0.0',
-          channel: 'release',
-          check_status: 'up-to-date',
-          last_success_at: null,
-          last_failure: null,
-          available_update: null,
-          skipped: false,
-          download_supported: false,
-        },
-      },
-    }),
-  )
+  await isolateUpdateCheck(context)
   const goto = (path: string) => page.goto(`${management.origin}${path}`)
   await goto('/setup')
   await expect(page.locator('#setup-token')).toBeVisible()

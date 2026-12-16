@@ -908,7 +908,7 @@ async fn legacy_boundary_continuation(
                 .context("publishing legacy journal")?
         );
         let parent_id = parent.id().to_owned();
-        parent.persist().await?;
+        Box::pin(parent.persist()).await?;
         let mut probe_request = stravia_runtime_contract::protocol::ir::AiRequest::new(
             ROUTE,
             vec![
@@ -930,17 +930,15 @@ async fn legacy_boundary_continuation(
             .context("probe boundary")?;
         let mut forged = published_candidate.clone();
         forged.source_prefix_hash[0] ^= 1;
-        let recovered = gateway
-            .generation_chains
-            .recover_legacy_history_boundaries(
-                &principal,
-                &parent_id,
-                probe.request(),
-                std::slice::from_ref(&forged),
-                gateway.redaction.mappings.as_ref(),
-            )
-            .await
-            .context("ancestor recovery")?;
+        let recovered = Box::pin(gateway.generation_chains.recover_legacy_history_boundaries(
+            &principal,
+            &parent_id,
+            probe.request(),
+            std::slice::from_ref(&forged),
+            gateway.redaction.mappings.as_ref(),
+        ))
+        .await
+        .context("ancestor recovery")?;
         assert!(
             crate::generation_chain::project_history_boundaries(
                 probe.request(),
@@ -952,17 +950,15 @@ async fn legacy_boundary_continuation(
         if redaction == BoundaryRedaction::Legacy {
             let mut forged = published_candidate.clone();
             forged.source_controls_hash[0] ^= 1;
-            let recovered = gateway
-                .generation_chains
-                .recover_legacy_history_boundaries(
-                    &principal,
-                    &parent_id,
-                    probe.request(),
-                    std::slice::from_ref(&forged),
-                    gateway.redaction.mappings.as_ref(),
-                )
-                .await
-                .context("forged controls recovery")?;
+            let recovered = Box::pin(gateway.generation_chains.recover_legacy_history_boundaries(
+                &principal,
+                &parent_id,
+                probe.request(),
+                std::slice::from_ref(&forged),
+                gateway.redaction.mappings.as_ref(),
+            ))
+            .await
+            .context("forged controls recovery")?;
             assert!(
                 crate::generation_chain::project_history_boundaries(
                     probe.request(),
@@ -972,17 +968,15 @@ async fn legacy_boundary_continuation(
                 .is_none()
             );
         }
-        let recovered = gateway
-            .generation_chains
-            .recover_legacy_history_boundaries(
-                &principal,
-                root_id,
-                probe.request(),
-                std::slice::from_ref(&published_candidate),
-                gateway.redaction.mappings.as_ref(),
-            )
-            .await
-            .context("other branch")?;
+        let recovered = Box::pin(gateway.generation_chains.recover_legacy_history_boundaries(
+            &principal,
+            root_id,
+            probe.request(),
+            std::slice::from_ref(&published_candidate),
+            gateway.redaction.mappings.as_ref(),
+        ))
+        .await
+        .context("other branch")?;
         assert!(
             crate::generation_chain::project_history_boundaries(
                 probe.request(),
@@ -1086,34 +1080,70 @@ async fn legacy_boundary_continuation(
 
 #[tokio::test]
 async fn lite_tool_continuation_redacted_fresh_boundary_survives_restart() -> anyhow::Result<()> {
-    legacy_boundary_continuation(false, false, false, BoundaryRedaction::Fresh).await
+    Box::pin(legacy_boundary_continuation(
+        false,
+        false,
+        false,
+        BoundaryRedaction::Fresh,
+    ))
+    .await
 }
 
 #[tokio::test]
 async fn lite_tool_continuation_recovers_persisted_redacted_legacy_boundary() -> anyhow::Result<()>
 {
-    legacy_boundary_continuation(false, false, false, BoundaryRedaction::Legacy).await
+    Box::pin(legacy_boundary_continuation(
+        false,
+        false,
+        false,
+        BoundaryRedaction::Legacy,
+    ))
+    .await
 }
 
 #[tokio::test]
 async fn lite_tool_continuation_recovers_persisted_pre_replay_boundary() -> anyhow::Result<()> {
-    legacy_boundary_continuation(false, false, false, BoundaryRedaction::None).await
+    Box::pin(legacy_boundary_continuation(
+        false,
+        false,
+        false,
+        BoundaryRedaction::None,
+    ))
+    .await
 }
 
 #[tokio::test]
 async fn lite_tool_continuation_recovers_removed_reasoning_item() -> anyhow::Result<()> {
-    legacy_boundary_continuation(false, false, true, BoundaryRedaction::None).await
+    Box::pin(legacy_boundary_continuation(
+        false,
+        false,
+        true,
+        BoundaryRedaction::None,
+    ))
+    .await
 }
 
 #[tokio::test]
 async fn lite_tool_continuation_recovers_selectively_replayed_reasoning() -> anyhow::Result<()> {
-    legacy_boundary_continuation(false, true, false, BoundaryRedaction::None).await
+    Box::pin(legacy_boundary_continuation(
+        false,
+        true,
+        false,
+        BoundaryRedaction::None,
+    ))
+    .await
 }
 
 #[tokio::test]
 async fn lite_tool_continuation_preserves_client_tools_with_exposed_platform_tool()
 -> anyhow::Result<()> {
-    legacy_boundary_continuation(true, false, false, BoundaryRedaction::None).await
+    Box::pin(legacy_boundary_continuation(
+        true,
+        false,
+        false,
+        BoundaryRedaction::None,
+    ))
+    .await
 }
 
 #[tokio::test]

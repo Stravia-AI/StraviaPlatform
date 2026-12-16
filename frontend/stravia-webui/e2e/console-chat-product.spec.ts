@@ -6,6 +6,7 @@ import { join, resolve } from 'node:path'
 import { stripVTControlCharacters } from 'node:util'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
+import { isolateUpdateCheck, productServerEnv } from './prepare-app'
 
 function record(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value))
@@ -202,7 +203,7 @@ test('real gateway accepts original images and persisted reasoning replay under 
   const server = spawn(binary, ['--host', '127.0.0.1', '--port', '0', '--data-dir', directory], {
     cwd: directory,
     stdio: ['ignore', 'pipe', 'pipe'],
-    env: { ...process.env, NO_COLOR: '1' },
+    env: productServerEnv(),
   })
   const closed = new Promise<void>((resolve) => server.once('close', () => resolve()))
   const ready = new Promise<{ origin: string; token: string }>((resolve, reject) => {
@@ -231,6 +232,7 @@ test('real gateway accepts original images and persisted reasoning replay under 
   const context = await browser.newContext()
   try {
     const { origin, token } = await ready
+    await isolateUpdateCheck(context)
     await context.addInitScript(() => {
       localStorage.setItem('stravia-locale', 'en-US')
       localStorage.setItem('stravia-sidebar-state', 'expanded')

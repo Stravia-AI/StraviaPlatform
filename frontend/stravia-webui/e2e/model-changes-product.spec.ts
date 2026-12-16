@@ -7,6 +7,7 @@ import { stripVTControlCharacters } from 'node:util'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
 import type { Provider } from '../src/lib/types'
+import { isolateUpdateCheck, productServerEnv } from './prepare-app'
 
 test('real backend records discovery, manual policy, failure and retained deleted-service history', async ({
   context,
@@ -58,7 +59,7 @@ test('real backend records discovery, manual policy, failure and retained delete
       '--test-catalog-base-url',
       `${upstreamOrigin}/catalog`,
     ],
-    { cwd: directory, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, NO_COLOR: '1' } },
+    { cwd: directory, stdio: ['ignore', 'pipe', 'pipe'], env: productServerEnv() },
   )
   const closed = new Promise<void>((done) => server.once('close', () => done()))
   const ready = new Promise<{ origin: string; token: string }>((done, reject) => {
@@ -106,6 +107,7 @@ test('real backend records discovery, manual policy, failure and retained delete
       if (location.protocol === 'http:' || location.protocol === 'https:')
         localStorage.setItem('stravia-locale', 'en-US')
     })
+    await isolateUpdateCheck(context)
     await page.goto(`${origin}/login`)
     await page.locator('#admin-username').fill('admin')
     await page.locator('input[autocomplete="current-password"]').fill('isolated model history password')

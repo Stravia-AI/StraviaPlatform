@@ -612,17 +612,35 @@ test('Usage analytics finishes its first load when breakdowns arrive before the 
   const breakdowns = ['series', 'providers', 'api-keys', 'models'].map((name) =>
     page.waitForResponse((response) => new URL(response.url()).pathname === `/api/v1/stats/${name}`),
   )
-  await page.goto('/stats')
-  await Promise.all(breakdowns)
-  await expect(page.locator('[data-slot="skeleton"]').first()).toBeVisible()
-  await expect(page.getByLabel('Latency and speed chart', { exact: true })).toHaveCount(0)
-  // 让已返回的分项查询完成订阅通知，再交付汇总，模拟桌面 IPC 的乱序完成。
-  await page.evaluate(
-    () => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))),
-  )
-  releaseOverview()
+  const summary = page.locator('.route-metric-strip')
+  const totalRequests = page.locator('.route-metric-strip__item').filter({ hasText: 'Total requests' })
+  const latency = page.getByRole('region', { name: 'Latency and speed', exact: true })
+  const latencyHeader = latency.locator('.route-section-header')
+  const tokenBreakdown = page.getByRole('region', { name: 'Token breakdown', exact: true })
+  try {
+    await Promise.all([...breakdowns, page.goto('/stats')])
+    // 各区段按自身查询渐进加载：已到达的序列先绘图，仍等待汇总的指标条、Token 构成与聚合读数保持占位或中性态。
+    await expect(latency.getByLabel('Latency and speed chart', { exact: true })).toBeVisible()
+    await expect(latencyHeader.getByText('—', { exact: true })).toHaveCount(2)
+    await expect(summary).toHaveAttribute('aria-busy', 'true')
+    await expect(summary.locator('[data-slot="skeleton"]').first()).toBeVisible()
+    await expect(totalRequests).toHaveCount(0)
+    await expect(tokenBreakdown.locator('[data-slot="skeleton"]')).toBeVisible()
+    await expect(tokenBreakdown.getByRole('img', { name: 'Token breakdown', exact: true })).toHaveCount(0)
+    // 让已返回的分项查询完成订阅通知，再交付汇总，模拟桌面 IPC 的乱序完成。
+    await page.evaluate(
+      () => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))),
+    )
+  } finally {
+    releaseOverview()
+  }
+  await expect(summary).toHaveAttribute('aria-busy', 'false')
+  await expect(totalRequests).toContainText('12')
+  await expect(tokenBreakdown.getByRole('img', { name: 'Token breakdown', exact: true })).toBeVisible()
   await expect(page.getByRole('group', { name: 'Token activity' })).toBeVisible()
-  await expect(page.getByLabel('Latency and speed chart', { exact: true })).toBeVisible()
+  await expect(latency.getByLabel('Latency and speed chart', { exact: true })).toBeVisible()
+  await expect(latencyHeader.getByText('0.04 s', { exact: true })).toBeVisible()
+  await expect(latencyHeader.getByText('25 tok/s', { exact: true })).toBeVisible()
   await expect(page.locator('[data-slot="skeleton"]')).toHaveCount(0)
 })
 
