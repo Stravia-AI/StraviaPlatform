@@ -1124,12 +1124,18 @@ pub trait AdminIdentityStore: Send + Sync {
         new_refresh_hash: &str,
     ) -> anyhow::Result<bool>;
     async fn revoke_session(&self, id: &str) -> anyhow::Result<()>;
+    async fn update_username(&self, expected_revision: i64, username: &str)
+    -> anyhow::Result<bool>;
+    /// Updates credentials atomically and revokes all active sessions.
+    ///
+    /// When `username` is `None`, preserves the current database username (including any
+    /// concurrent username-only update) and returns the committed username if the revision matched.
     async fn update_credentials_and_revoke_all(
         &self,
         expected_revision: i64,
-        username: &str,
+        username: Option<&str>,
         password_hash: &str,
-    ) -> anyhow::Result<bool>;
+    ) -> anyhow::Result<Option<Option<String>>>;
     async fn recover_credentials_and_revoke_all(
         &self,
         username: &str,

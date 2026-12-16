@@ -29,7 +29,7 @@
           iris: ['#faf9ff', '#151427'],
         }
         root.dataset.palette = Object.hasOwn(papers, palette) ? palette : 'steel'
-        root.dataset.background = background === 'winter' ? 'winter' : 'none'
+        root.dataset.background = background === 'winter' || background === 'custom' ? background : 'none'
         root.classList.toggle('dark', dark)
         root.style.colorScheme = dark ? 'dark' : 'light'
         const paper = papers[root.dataset.palette][dark ? 1 : 0]

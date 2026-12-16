@@ -40,6 +40,17 @@ pub struct AdminSession {
     pub role: String,
 }
 
+/// Outcome returned by [`AdminAuthProvider::change_credentials`].
+///
+/// When `sessions_revoked` is `true` (e.g. after a password change), callers must clear session
+/// cookies and require re-authentication. When `false` (username-only change), the caller's
+/// current session remains active with the updated `username`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CredentialChangeResult {
+    pub username: Option<String>,
+    pub sessions_revoked: bool,
+}
+
 impl AdminSession {
     /// 是否允许在命中详情中查看明文。当前唯一的角色是管理员；后续 RBAC 只改这里。
     pub fn may_reveal_credentials(&self) -> bool {
@@ -155,13 +166,17 @@ pub trait AdminAuthProvider: Send + Sync {
 
     async fn logout(&self, session_id: &str) -> Result<(), AuthError>;
 
+    /// Updates the authenticated user's username, password, or both after verifying `current_password`.
+    ///
+    /// At least one of `username` or `password` must be `Some`. Changing the password must revoke
+    /// all active sessions and set `sessions_revoked = true`.
     async fn change_credentials(
         &self,
         principal: &AdminPrincipal,
         current_password: &str,
-        username: &str,
-        password: &str,
-    ) -> Result<(), AuthError>;
+        username: Option<&str>,
+        password: Option<&str>,
+    ) -> Result<CredentialChangeResult, AuthError>;
 }
 
 /// Extension seam for authorizing management actions on resources.
@@ -218,9 +233,9 @@ impl AdminAuthProvider for SingleAdminAuthProvider {
         &self,
         principal: &AdminPrincipal,
         current_password: &str,
-        username: &str,
-        password: &str,
-    ) -> Result<(), AuthError> {
+        username: Option<&str>,
+        password: Option<&str>,
+    ) -> Result<CredentialChangeResult, AuthError> {
         let session = principal.to_session();
         self.auth
             .change_credentials(&session, current_password, username, password)
@@ -463,15 +478,27 @@ impl AdminAuth {
             .map_err(storage_error)
     }
 
+    /// Updates the current account's username, password, or both.
+    ///
+    /// Password updates always increment `credential_revision` and revoke all active sessions.
+    /// Username-only updates preserve active sessions while checking `credential_revision` to
+    /// guard against concurrent password changes or recovery.
     pub async fn change_credentials(
         &self,
         session: &AdminSession,
         current_password: &str,
-        username: &str,
-        password: &str,
-    ) -> Result<(), AuthError> {
-        let username = validate_username(username)?;
-        validate_password(password)?;
+        username: Option<&str>,
+        password: Option<&str>,
+    ) -> Result<CredentialChangeResult, AuthError> {
+        let next_username = username.map(validate_username).transpose()?;
+        if let Some(password) = password {
+            validate_password(password)?;
+        }
+        if next_username.is_none() && password.is_none() {
+            return Err(AuthError::InvalidInput(
+                "username or password change is required".to_string(),
+            ));
+        }
         let stored_session = self
             .store()?
             .load_session_by_id(&session.session_id)
@@ -497,20 +524,42 @@ impl AdminAuth {
         if !verify_password(current_password, password_hash).await? {
             return Err(AuthError::InvalidCredentials);
         }
-        let new_password_hash = hash_password(password).await?;
-        let updated = self
-            .store()?
-            .update_credentials_and_revoke_all(
-                identity.credential_revision,
-                username,
-                &new_password_hash,
-            )
-            .await
-            .map_err(storage_error)?;
-        if !updated {
-            return Err(AuthError::Unauthorized);
+        if identity.username.is_none() {
+            return Err(AuthError::InvalidCredentials);
         }
-        Ok(())
+        if let Some(password) = password {
+            let new_password_hash = hash_password(password).await?;
+            let committed_username = self
+                .store()?
+                .update_credentials_and_revoke_all(
+                    identity.credential_revision,
+                    next_username,
+                    &new_password_hash,
+                )
+                .await
+                .map_err(storage_error)?
+                .ok_or(AuthError::Unauthorized)?;
+            Ok(CredentialChangeResult {
+                username: committed_username,
+                sessions_revoked: true,
+            })
+        } else {
+            let target_username = next_username.ok_or_else(|| {
+                AuthError::InvalidInput("username or password change is required".to_string())
+            })?;
+            let updated = self
+                .store()?
+                .update_username(identity.credential_revision, target_username)
+                .await
+                .map_err(storage_error)?;
+            if !updated {
+                return Err(AuthError::Unauthorized);
+            }
+            Ok(CredentialChangeResult {
+                username: Some(target_username.to_string()),
+                sessions_revoked: false,
+            })
+        }
     }
 
     pub async fn recover_credentials(
@@ -857,5 +906,97 @@ mod tests {
             provider.authenticate(&tokens.access_token).await,
             Err(AuthError::Unauthorized)
         ));
+    }
+
+    #[tokio::test]
+    async fn change_credentials_supports_independent_username_and_password_updates() {
+        let (auth, _now) = auth_at(1_900_000_000).await;
+        auth.create_admin("alice", "initial-password")
+            .await
+            .expect("create admin");
+        let tokens = auth
+            .login("alice", "initial-password")
+            .await
+            .expect("login");
+        let session = auth
+            .authenticate(&tokens.access_token)
+            .await
+            .expect("authenticate");
+
+        // Reject missing changes and empty values.
+        assert!(matches!(
+            auth.change_credentials(&session, "initial-password", None, None)
+                .await,
+            Err(AuthError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            auth.change_credentials(&session, "initial-password", Some("   "), None)
+                .await,
+            Err(AuthError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            auth.change_credentials(&session, "initial-password", None, Some(""))
+                .await,
+            Err(AuthError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            auth.change_credentials(&session, "wrong-password", Some("bob"), None)
+                .await,
+            Err(AuthError::InvalidCredentials)
+        ));
+
+        // Username-only update trims whitespace, preserves session, and switches login username.
+        let rename = auth
+            .change_credentials(&session, "initial-password", Some("  bob  "), None)
+            .await
+            .expect("rename username");
+        assert_eq!(
+            rename,
+            CredentialChangeResult {
+                username: Some("bob".to_string()),
+                sessions_revoked: false,
+            }
+        );
+        let after_rename = auth
+            .authenticate(&tokens.access_token)
+            .await
+            .expect("session remains valid after username-only change");
+        assert_eq!(after_rename.username.as_deref(), Some("bob"));
+        assert!(matches!(
+            auth.login("alice", "initial-password").await,
+            Err(AuthError::InvalidCredentials)
+        ));
+        auth.login("bob", "initial-password")
+            .await
+            .expect("login with new username and unchanged password");
+
+        // Password-only update preserves username and revokes all active sessions.
+        let password_change = auth
+            .change_credentials(
+                &after_rename,
+                "initial-password",
+                None,
+                Some("next-password"),
+            )
+            .await
+            .expect("change password");
+        assert_eq!(
+            password_change,
+            CredentialChangeResult {
+                username: Some("bob".to_string()),
+                sessions_revoked: true,
+            }
+        );
+        assert!(matches!(
+            auth.authenticate(&tokens.access_token).await,
+            Err(AuthError::Unauthorized)
+        ));
+        assert!(matches!(
+            auth.login("bob", "initial-password").await,
+            Err(AuthError::InvalidCredentials)
+        ));
+        auth.login("bob", "next-password")
+            .await
+            .expect("login with preserved username and updated password");
     }
 }

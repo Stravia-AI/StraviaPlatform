@@ -7,7 +7,7 @@ Core 通过 `AdminAuthProvider` 验证管理会话，以 `AdminAuthorizer` 判�
 每实例只有一个具备全部管理权限的 `admin`。Server 支持用户名和密码登录、退出和修改凭据，不支持公开注册或邮件找回。
 
 - Access JWT 有效期为 15 分钟，轮换 refresh token 可续期，登录总期限最多 7 天。验签后还须检查服务端会话。
-- 退出撤销当前会话；改密或本地恢复撤销全部旧会话，旧 access 和 refresh 均失效。会话和签名密钥存于所选数据库，普通重启不撤销有效会话。
+- 退出撤销当前会话；改密或本地恢复撤销全部旧会话，旧 access 和 refresh 均失效；仅修改用户名保留当前有效会话并返回更新后的用户名。会话和签名密钥存于所选数据库，普通重启不撤销有效会话。
 - 认证存储故障返回 `503`；撤销未提交不清 Cookie、不报告退出成功。WebUI 只有收到 refresh 的明确 `401` 才回到登录；网络错误、`403` 和服务端错误保留地址及查询参数，提供重试。
 - Server 使用 `HttpOnly`、`SameSite=Strict` 的 `stravia_access`（`Path=/`）和 `stravia_refresh`（`Path=/api/v1/auth`），HTTPS 再加 `Secure`。不在响应正文或 localStorage 交付令牌。
 - `GET /api/v1/auth/state` 只报告 `setup`、`server`、`desktop` 或 `unavailable` 与请求资格，不刷新会话。Web 写请求要求精确同源的 `Origin`、`X-Stravia-CSRF: 1`，有请求正文时要求 JSON。

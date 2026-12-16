@@ -744,16 +744,18 @@ test('large text keeps diagnostics actions readable in the narrowest settings co
   expect(await main.evaluate((node) => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(1)
 })
 
-test('hosts without administrator credentials still offer personal preferences', async ({ page }) => {
+test('hosts without account credentials still offer personal preferences', async ({ page }) => {
   await page.route('**/api/v1/auth/state', (route) =>
     route.fulfill({ json: { mode: 'desktop', authenticated: true, setup_authorized: false, username: null } }),
   )
   await page.goto('/account')
   await expect(page.getByRole('heading', { name: 'Appearance' })).toBeVisible()
-  await expect(page.getByRole('heading', { name: 'Administrator credentials' })).toHaveCount(0)
+  await expect(page.getByRole('heading', { name: 'Account', exact: true })).toHaveCount(0)
 })
 
-test('personal settings separate device preferences from credentials and instance controls', async ({ page }) => {
+test('personal settings separate device preferences from account credentials and instance controls', async ({
+  page,
+}) => {
   await page.setViewportSize({ width: 320, height: 740 })
   await page.goto('/settings')
   const trigger = page.getByRole('button', { name: 'Personal menu' })
@@ -764,7 +766,7 @@ test('personal settings separate device preferences from credentials and instanc
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('Personal settings')
   await expect(page.getByRole('heading', { level: 2 })).toHaveText([
     'Appearance',
-    'Administrator credentials',
+    'Account',
     'This device only',
     'Experimental features',
   ])
@@ -787,48 +789,79 @@ test('server settings omit desktop-only controls', async ({ page }) => {
   }
 })
 
-test('administrator credentials are edited in a sheet that states every session signs out', async ({ page }) => {
-  let submitted: unknown
+test('account username and password are edited independently in separate sheets', async ({ page }) => {
+  const submissions: unknown[] = []
+  let rejectNextCurrentPassword = true
   await page.route('**/api/v1/auth/credentials', async (route) => {
-    submitted = route.request().postDataJSON()
-    await route.fulfill({ status: 204 })
+    const body = route.request().postDataJSON() as { current_password?: string; username?: string; password?: string }
+    submissions.push(body)
+    if (rejectNextCurrentPassword) {
+      rejectNextCurrentPassword = false
+      await route.fulfill({ status: 401, json: { error: 'invalid_credentials', code: 'invalid_credentials' } })
+      return
+    }
+    if (body.password !== undefined) {
+      await route.fulfill({ status: 204 })
+      return
+    }
+    await route.fulfill({ status: 200, json: { username: body.username, sessions_revoked: false } })
   })
   await page.goto('/account')
   await expect(page.getByRole('main').getByText('playwright-admin', { exact: true })).toBeVisible()
-  await page.getByRole('button', { name: /^Edit/ }).click()
-  const sheet = page.getByRole('dialog', { name: 'Administrator credentials' })
-  await expect(sheet.getByText('Saving signs out every session.')).toBeVisible()
-  const save = sheet.getByRole('button', { name: 'Save credentials', exact: true })
-  await expect(save).toBeDisabled()
-  // 无草稿时取消直接关闭，不弹放弃确认。
-  await sheet.getByRole('button', { name: 'Cancel', exact: true }).click()
-  await expect(sheet).toHaveCount(0)
+
+  // Edit username sheet: unchanged username disables save, wrong current password stays on sheet.
+  await page.getByRole('button', { name: 'Edit Username' }).click()
+  const usernameSheet = page.getByRole('dialog', { name: 'Change username' })
+  const saveUsername = usernameSheet.getByRole('button', { name: 'Save username', exact: true })
+  await expect(usernameSheet.getByLabel('Username')).toHaveValue('playwright-admin')
+  await expect(saveUsername).toBeDisabled()
+  await usernameSheet.getByRole('button', { name: 'Cancel', exact: true }).click()
+  await expect(usernameSheet).toHaveCount(0)
   await expect(page.getByRole('alertdialog', { name: 'Discard unsaved changes?' })).toHaveCount(0)
 
-  await page.getByRole('button', { name: /^Edit/ }).click()
-  await sheet.getByLabel('Current password').fill('old-password')
-  await sheet.getByLabel('New password').fill('new-password')
-  await sheet.getByLabel('Confirm password').fill('different')
-  await expect(sheet.getByText('The passwords must match.')).toBeVisible()
-  await expect(save).toBeDisabled()
-  await sheet.getByLabel('Confirm password').fill('new-password')
-  await sheet.getByRole('button', { name: 'Cancel', exact: true }).click()
+  await page.getByRole('button', { name: 'Edit Username' }).click()
+  await usernameSheet.getByLabel('Username').fill('alice')
+  await usernameSheet.getByLabel('Current password').fill('wrong-password')
+  await saveUsername.click()
+  await expect(usernameSheet.getByRole('alert')).toHaveText('Current password is incorrect.')
+  await expect(page).toHaveURL(/\/account$/)
+
+  await usernameSheet.getByLabel('Current password').fill('old-password')
+  await saveUsername.click()
+  await expect(usernameSheet).toHaveCount(0)
+  await expect(page.getByRole('main').getByText('alice', { exact: true })).toBeVisible()
+  expect(submissions[1]).toEqual({ current_password: 'old-password', username: 'alice' })
+
+  // Edit password sheet: states every session signs out, validates confirmation, and submits password-only payload.
+  await page.getByRole('button', { name: 'Edit Password' }).click()
+  const passwordSheet = page.getByRole('dialog', { name: 'Change password' })
+  await expect(passwordSheet.getByText('Saving signs out every session.')).toBeVisible()
+  const savePassword = passwordSheet.getByRole('button', { name: 'Save password', exact: true })
+  await expect(savePassword).toBeDisabled()
+  await passwordSheet.getByRole('button', { name: 'Cancel', exact: true }).click()
+  await expect(passwordSheet).toHaveCount(0)
+  await expect(page.getByRole('alertdialog', { name: 'Discard unsaved changes?' })).toHaveCount(0)
+
+  await page.getByRole('button', { name: 'Edit Password' }).click()
+  await passwordSheet.getByLabel('Current password').fill('old-password')
+  await passwordSheet.getByLabel('New password').fill('new-password')
+  await passwordSheet.getByLabel('Confirm password').fill('different')
+  await expect(passwordSheet.getByText('The passwords must match.')).toBeVisible()
+  await expect(savePassword).toBeDisabled()
+  await passwordSheet.getByLabel('Confirm password').fill('new-password')
+  await passwordSheet.getByRole('button', { name: 'Cancel', exact: true }).click()
   const discard = page.getByRole('alertdialog', { name: 'Discard unsaved changes?' })
   await expect(discard).toBeVisible()
-  expect(submitted).toBeUndefined()
   await discard.getByRole('button', { name: 'Discard changes', exact: true }).click()
-  await expect(sheet).toHaveCount(0)
-  expect(submitted).toBeUndefined()
+  await expect(passwordSheet).toHaveCount(0)
 
-  await page.getByRole('button', { name: /^Edit/ }).click()
-  await expect(sheet.getByLabel('Current password')).toHaveValue('')
-  await sheet.getByLabel('Current password').fill('old-password')
-  await sheet.getByLabel('New password').fill('new-password')
-  await sheet.getByLabel('Confirm password').fill('new-password')
-  await save.click()
-  await expect
-    .poll(() => submitted)
-    .toEqual({ current_password: 'old-password', username: 'playwright-admin', password: 'new-password' })
+  await page.getByRole('button', { name: 'Edit Password' }).click()
+  await expect(passwordSheet.getByLabel('Current password')).toHaveValue('')
+  await passwordSheet.getByLabel('Current password').fill('old-password')
+  await passwordSheet.getByLabel('New password').fill('new-password')
+  await passwordSheet.getByLabel('Confirm password').fill('new-password')
+  await savePassword.click()
+  await expect.poll(() => submissions.at(-1)).toEqual({ current_password: 'old-password', password: 'new-password' })
 })
 
 test('unconfigured web search requires selecting an External Route before enabling and supports unlinking', async ({

@@ -1070,7 +1070,8 @@ onMount(() => {
   }
 
   /* 画布在工作区内滚动。Chromium 的 local 背景会扣掉两侧预留的滚动条宽度，右侧留下空带。 */
-  :global(html[data-background='winter']) .shell-main:has(:global(.route-page[data-variant='canvas'])) {
+  :global(html[data-background]:not([data-background='none']))
+    .shell-main:has(:global(.route-page[data-variant='canvas'])) {
     scrollbar-gutter: auto;
   }
 }
@@ -1112,6 +1113,19 @@ onMount(() => {
 
 :global(html.dark[data-background='winter']) .shell-wallpaper {
   --scene: url('../../assets/backgrounds/winter-mobile-dark.webp');
+}
+
+:global(html[data-background='custom']) .shell-wallpaper {
+  --custom-veil: color-mix(in oklab, var(--background) 82%, transparent);
+  background-image: linear-gradient(var(--custom-veil), var(--custom-veil)), var(--custom-scene);
+  background-position: center;
+  background-size: cover;
+  background-attachment: scroll;
+  background-repeat: no-repeat;
+}
+
+:global(html.dark[data-background='custom']) .shell-wallpaper {
+  --custom-veil: color-mix(in oklab, var(--background) 85%, transparent);
 }
 
 /* Leave room for a full table viewport after the portrait, even with the navigation expanded. */

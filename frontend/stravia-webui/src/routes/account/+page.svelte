@@ -7,7 +7,7 @@ import { hasExperimentalFeatures } from '#lib/experimental-features.js'
 import PageHeader from '#lib/components/page-header.svelte'
 import RoutePage from '#lib/components/route-page.svelte'
 import RequestFailure from '#lib/components/request-failure.svelte'
-import AdminCredentialsSettings from '#lib/components/settings/admin-credentials-settings.svelte'
+import AccountCredentialsSettings from '#lib/components/settings/account-credentials-settings.svelte'
 import AppearanceSettings from '#lib/components/settings/appearance-settings.svelte'
 import DesktopStartupSettings from '#lib/components/settings/desktop-startup-settings.svelte'
 import ExperimentalFeaturesSettings from '#lib/components/settings/experimental-features-settings.svelte'
@@ -27,12 +27,12 @@ const auth = createQuery(() => ({ ...adminIdentityQuery, enabled: !isTauri }))
       <Skeleton class="h-9" aria-busy="true" />
     {:else if auth.isError}
       <RequestFailure
-        title={m.settings_admin_credentials()}
+        title={m.account_sign_in_section()}
         message={localizeBackendErrorMessage(auth.error)}
         retry={() => auth.refetch()}
         retrying={auth.isFetching} />
     {:else if auth.data}
-      <AdminCredentialsSettings username={auth.data.username?.trim() ?? ''} />
+      <AccountCredentialsSettings username={auth.data.username?.trim() ?? ''} />
     {/if}
   {/if}
   {#if isTauri || hasExperimentalFeatures()}

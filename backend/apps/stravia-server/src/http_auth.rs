@@ -54,8 +54,10 @@ struct LoginInput {
 #[derive(Deserialize)]
 struct CredentialsInput {
     current_password: String,
-    username: String,
-    password: String,
+    #[serde(default)]
+    username: Option<String>,
+    #[serde(default)]
+    password: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -305,12 +307,12 @@ async fn change_credentials(
         .change_credentials(
             &principal,
             &input.current_password,
-            &input.username,
-            &input.password,
+            input.username.as_deref(),
+            input.password.as_deref(),
         )
         .await
     {
-        Ok(()) => {
+        Ok(result) if result.sessions_revoked => {
             let mut response = StatusCode::NO_CONTENT.into_response();
             clear_session_cookies(
                 origin.as_ref().is_some_and(|origin| origin.secure()),
@@ -318,6 +320,12 @@ async fn change_credentials(
             );
             response
         }
+        Ok(result) => (
+            StatusCode::OK,
+            [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+            Json(result),
+        )
+            .into_response(),
         Err(AuthError::InvalidCredentials) => {
             auth_error(StatusCode::UNAUTHORIZED, "invalid_credentials")
         }

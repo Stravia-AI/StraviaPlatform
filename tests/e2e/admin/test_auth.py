@@ -824,6 +824,55 @@ def test_changing_credentials_revokes_every_existing_session(
 
 @pytest.mark.e2e
 @pytest.mark.admin
+def test_changing_username_and_password_independently(
+    stravia_binary: Path,
+) -> None:
+    with _initialized_server(stravia_binary) as server:
+        base = str(server["base"])
+        session = server["session"]
+        assert isinstance(session, WebSession)
+
+        # Missing both username and password is rejected.
+        status, _ = session.request(
+            "PUT",
+            "/api/v1/auth/credentials",
+            {"current_password": "correct horse battery staple"},
+        )
+        assert status == 400
+
+        # Username-only update keeps the current session active and updates auth state.
+        status, body = session.request(
+            "PUT",
+            "/api/v1/auth/credentials",
+            {
+                "current_password": "correct horse battery staple",
+                "username": "alice",
+            },
+        )
+        assert status == 200, body
+        assert body == {"username": "alice", "sessions_revoked": False}
+        assert session.request("GET", "/api/v1/status")[0] == 200
+        state_status, state_body = session.request("GET", "/api/v1/auth/state")
+        assert state_status == 200
+        assert state_body["username"] == "alice"
+
+        # Password-only update preserves the renamed username and revokes active sessions.
+        status, body = session.request(
+            "PUT",
+            "/api/v1/auth/credentials",
+            {
+                "current_password": "correct horse battery staple",
+                "password": "updated horse battery staple",
+            },
+        )
+        assert status == 204, body
+        assert session.request("GET", "/api/v1/status")[0] == 401
+        reauthed = _login(base, "alice", "updated horse battery staple")
+        assert reauthed.request("GET", "/api/v1/status")[0] == 200
+
+
+@pytest.mark.e2e
+@pytest.mark.admin
 @pytest.mark.parametrize("expire_access", [False, True], ids=["original-access", "refresh-access"])
 def test_authenticated_session_survives_server_restart(
     stravia_binary: Path, expire_access: bool,

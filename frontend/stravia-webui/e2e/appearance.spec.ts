@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
 import { expect, test, type Request } from '@playwright/test'
 
 import { prepareApp } from './prepare-app'
@@ -193,14 +195,78 @@ function contrastIssues(target: 'palette' | 'focus'): string[] {
   return issues
 }
 
+const firstWallpaper = readFileSync(
+  fileURLToPath(new URL('../src/assets/backgrounds/winter-preview.webp', import.meta.url)),
+)
+const secondWallpaper = readFileSync(
+  fileURLToPath(new URL('../src/assets/backgrounds/winter-mobile-dark.webp', import.meta.url)),
+)
+
+test('custom background upload persists across reload, supports replace and remove, and rejects invalid files', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.goto('/account')
+  const panel = page.locator('#appearance')
+  const root = page.locator('html')
+  const wallpaper = page.locator('main.shell-wallpaper')
+  const fileInput = panel.locator('input[type="file"]')
+
+  await expect(panel.getByRole('button', { name: 'Upload image' })).toBeVisible()
+  await fileInput.setInputFiles({
+    name: 'bad.svg',
+    mimeType: 'image/svg+xml',
+    buffer: Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"></svg>'),
+  })
+  await expect(panel.getByRole('alert')).toHaveText('Use a PNG, JPEG, or WebP image up to 10 MiB.')
+  await expect(root).toHaveAttribute('data-background', 'none')
+
+  await fileInput.setInputFiles({ name: 'corrupt.png', mimeType: 'image/png', buffer: Buffer.from('not-a-png') })
+  await expect(panel.getByRole('alert')).toContainText('Could not read that image')
+  await expect(root).toHaveAttribute('data-background', 'none')
+
+  await fileInput.setInputFiles({ name: 'scene.webp', mimeType: 'image/webp', buffer: firstWallpaper })
+  const customRadio = panel.getByRole('radio', { name: 'Custom', exact: true })
+  await expect(customRadio).toBeChecked()
+  await expect(root).toHaveAttribute('data-background', 'custom')
+  await expect.poll(() => wallpaper.evaluate((el) => getComputedStyle(el).backgroundImage)).toContain('blob:')
+  expect(await panel.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true)
+
+  await page.reload()
+  await expect(panel.getByRole('radio', { name: 'Custom', exact: true })).toBeChecked()
+  await expect(root).toHaveAttribute('data-background', 'custom')
+  await expect.poll(() => wallpaper.evaluate((el) => getComputedStyle(el).backgroundImage)).toContain('blob:')
+  const reloadedBlobUrl = await root.evaluate((el) => el.style.getPropertyValue('--custom-scene'))
+  const firstNaturalSize = await panel
+    .locator('[data-scene="custom"] img')
+    .evaluate((image: HTMLImageElement) => image.decode().then(() => [image.naturalWidth, image.naturalHeight]))
+
+  await fileInput.setInputFiles({ name: 'scene-2.webp', mimeType: 'image/webp', buffer: secondWallpaper })
+  await expect.poll(() => root.evaluate((el) => el.style.getPropertyValue('--custom-scene'))).not.toBe(reloadedBlobUrl)
+  await expect(panel.getByRole('radio', { name: 'Custom', exact: true })).toBeChecked()
+
+  await page.reload()
+  await expect(panel.getByRole('radio', { name: 'Custom', exact: true })).toBeChecked()
+  const replacedNaturalSize = await panel
+    .locator('[data-scene="custom"] img')
+    .evaluate((image: HTMLImageElement) => image.decode().then(() => [image.naturalWidth, image.naturalHeight]))
+  expect(replacedNaturalSize).not.toEqual(firstNaturalSize)
+
+  await panel.getByRole('button', { name: 'Remove', exact: true }).click()
+  await expect(panel.getByRole('radio', { name: 'None', exact: true })).toBeChecked()
+  await expect(panel.getByRole('button', { name: 'Upload image' })).toBeVisible()
+  await expect(root).toHaveAttribute('data-background', 'none')
+  await expect.poll(() => root.evaluate((el) => el.style.getPropertyValue('--custom-scene'))).toBe('')
+})
+
 test('keyboard focus on a primary action has a solid contrasting outline', async ({ page }) => {
   await page.goto('/account')
-  await page.locator('#credentials').getByRole('button', { name: /^Edit/ }).click()
-  const sheet = page.getByRole('dialog', { name: 'Administrator credentials' })
+  await page.locator('#credentials').getByRole('button', { name: 'Edit Password' }).click()
+  const sheet = page.getByRole('dialog', { name: 'Change password' })
   await sheet.getByLabel('Current password').fill('current')
   await sheet.getByLabel('New password').fill('draft')
   await sheet.getByLabel('Confirm password').fill('draft')
-  const save = sheet.getByRole('button', { name: 'Save credentials', exact: true })
+  const save = sheet.getByRole('button', { name: 'Save password', exact: true })
   await expect(save).toBeEnabled()
   await sheet.getByRole('button', { name: 'Cancel' }).press('Tab')
   for (const colorScheme of ['light', 'dark'] as const) {
