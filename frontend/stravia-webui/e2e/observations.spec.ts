@@ -522,6 +522,12 @@ async function installObservationFixture(
       await route.fulfill({ json: { data: { items: [], total: 0, next_cursor: null } } })
       return
     }
+    if (path === '/observations/upstream-errors') {
+      await route.fulfill({
+        json: { data: { items: [], total: 0, next_cursor: null, snapshot_sequence: snapshotSequence } },
+      })
+      return
+    }
 
     if (path === '/observations/client-errors') {
       failureRequests.push(url)
@@ -927,6 +933,7 @@ test.describe('Interaction Observation canvas', () => {
     await prepareApp(page)
   })
 
+  const dir = process.env.LOGS_SCREENSHOTS
   for (const mobile of [false, true]) {
     test.describe(mobile ? 'Touch' : 'Desktop', () => {
       test.use({
@@ -955,7 +962,6 @@ test.describe('Interaction Observation canvas', () => {
         await expect(range).toContainText('2026/12/14 23:53:00 — 实时')
         await page.evaluate(() => document.fonts.ready)
         const before = await cinder.boundingBox()
-        const dir = process.env.LOGS_SCREENSHOTS
         if (dir) await page.screenshot({ path: dir + (mobile ? '/mobile-logs.png' : '/desktop-logs.png') })
         const title = cinder.getByRole('heading', { name: 'Cinder' })
         if (mobile) await title.tap()
@@ -979,6 +985,45 @@ test.describe('Interaction Observation canvas', () => {
       })
     })
   }
+
+  test('keeps project controls together and the focused chain readable on a short phone screen', async ({ page }) => {
+    await page.setViewportSize({ width: 385, height: 658 })
+    await page.emulateMedia({ colorScheme: 'dark', reducedMotion: 'reduce' })
+    await page.addInitScript(() => {
+      localStorage.setItem('stravia-locale', 'zh-CN')
+      localStorage.setItem('stravia-background', 'winter')
+    })
+    await installPersistentObservationStream(page)
+    await installObservationFixture(page)
+    await page.goto('/projects/default/logs')
+    const cinder = node(page, 'Cinder', '运行中')
+    await expect(cinder).toContainText('Cinder client-visible answer')
+    await page.evaluate(() => document.fonts.ready)
+    const main = page.getByRole('main')
+    const tabs = main.getByRole('tab')
+    await expect(tabs).toHaveCount(3)
+    const heading = (await main.getByRole('heading', { level: 1 }).boundingBox())!
+    const filter = (await main.getByRole('button', { name: '筛选' }).boundingBox())!
+    expect(filter.y).toBeLessThan(heading.y + heading.height)
+    expect(await tabs.evaluateAll((items) => new Set(items.map((tab) => tab.getBoundingClientRect().top)).size)).toBe(1)
+    const card = (await cinder.boundingBox())!
+    const progress = (await main.getByText('1 条运行中').boundingBox())!
+    const zoom = (await main.locator('.canvas-controls').boundingBox())!
+    expect(progress.y + progress.height).toBeLessThanOrEqual(card.y)
+    expect(card.y + card.height).toBeLessThanOrEqual(zoom.y)
+    if (dir) await page.screenshot({ path: dir + '/mobile-project-logs.png' })
+
+    await page.setViewportSize({ width: 320, height: 658 })
+    const preset = (await main.getByRole('combobox', { name: '时间范围' }).boundingBox())!
+    const expand = (await main.getByRole('button', { name: '进入全屏' }).boundingBox())!
+    expect(expand.y).toBeLessThan(preset.y + preset.height)
+    await main.getByRole('button', { name: '较早' }).click()
+    await expect(main.getByText('固定历史', { exact: true })).toBeVisible()
+    await expect(main.getByRole('button', { name: '选择日期和时间范围' })).toBeInViewport({ ratio: 1 })
+    await main.getByRole('tab', { name: '上游错误' }).click()
+    await expect(main.getByRole('tab', { name: '上游错误' })).toHaveAttribute('aria-selected', 'true')
+    expect(await main.evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(0)
+  })
 
   test('locating a chain opens its inspector and leaves adjacent nodes available', async ({ page }) => {
     await page.setViewportSize({ width: 1440, height: 900 })

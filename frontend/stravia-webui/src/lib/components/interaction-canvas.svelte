@@ -393,18 +393,17 @@ export async function focusNode(id: string): Promise<void> {
 
   const centerX = target.x + interactionNodeWidth / 2
   const centerY = target.y + interactionNodeHeight / 2
-  // 定位用于阅读目标节点；整条链的总览由“适配全部”负责。
+  // 居中阅读时上下给运行状态和缩放按钮留出空间；整条链的总览由“适配全部”负责。
+  const { clientWidth: width, clientHeight: height } = canvasElement
+  const controls = canvasElement.querySelector<HTMLElement>('.canvas-controls')
+  const insetY = controls ? height - controls.offsetTop + 4 : 16
   const zoom = Math.max(
     minZoom,
-    Math.min(
-      1,
-      (canvasElement.clientWidth - 32) / interactionNodeWidth,
-      (canvasElement.clientHeight - 32) / interactionNodeHeight,
-    ),
+    Math.min(1, (width - 32) / interactionNodeWidth, (height - 2 * insetY) / interactionNodeHeight),
   )
 
   await setViewport(
-    { x: canvasElement.clientWidth / 2 - centerX * zoom, y: canvasElement.clientHeight / 2 - centerY * zoom, zoom },
+    { x: width / 2 - centerX * zoom, y: height / 2 - centerY * zoom, zoom },
     { duration: instant ? 0 : cameraDuration(260) },
   )
 }
@@ -644,7 +643,6 @@ export async function focusLatest(): Promise<void> {
   inset: 0;
   overflow: hidden;
   contain: layout paint;
-  background: var(--background);
   /* 隔断全局 body 的 text-wrap: pretty 与 optimizeLegibility，避免虚拟化节点挂载时对卡片预览执行高开销排版。 */
   text-wrap: wrap;
   text-rendering: auto;
@@ -686,6 +684,16 @@ export async function focusLatest(): Promise<void> {
   color: var(--muted-foreground);
   font-family: var(--font-technical);
   font-size: 0.7rem;
+}
+@container observation (width < 34rem) {
+  .observation-canvas :global(.canvas-controls),
+  .observation-canvas :global(.canvas-progress) {
+    margin: 0.375rem;
+  }
+  .observation-canvas :global(.canvas-progress) {
+    min-width: 0;
+    padding: 0.25rem 0.5rem;
+  }
 }
 .activity-mark {
   width: 0.45rem;

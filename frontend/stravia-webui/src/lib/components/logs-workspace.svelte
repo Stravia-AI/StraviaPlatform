@@ -725,6 +725,9 @@ async function downloadBundle(): Promise<void> {
         ? m.observation_live()
         : m.observation_reconnecting()}
     tone={ws.liveWindow && ws.streamConnected ? 'healthy' : 'neutral'} />
+{/snippet}
+
+{#snippet headerActions()}
   {#if ws.activeTab === 'interactions' && (ws.canvasRoots.length > 1 || ws.canvasRoots[0]?.interactions.length > 1)}
     <Select.Root
       type="single"
@@ -758,6 +761,7 @@ async function downloadBundle(): Promise<void> {
       </Select.Content>
     </Select.Root>
   {/if}
+  {@render filterActions()}
 {/snippet}
 
 {#snippet windowTrailing()}
@@ -779,8 +783,8 @@ async function downloadBundle(): Promise<void> {
   </Button>
 {/snippet}
 
-{#snippet headerActions()}
-  <div class="flex flex-wrap items-center gap-2">
+{#snippet filterActions()}
+  <div class="filter-actions ms-auto flex flex-wrap items-center gap-2">
     <Button bind:ref={filterTrigger} variant="outline" onclick={() => (filterOpen = true)}>
       <SlidersHorizontalIcon data-icon="inline-start" />{m.observation_filters()}{#if ws.activeFilterCount}<span>
           · {ws.activeFilterCount}
@@ -803,7 +807,7 @@ async function downloadBundle(): Promise<void> {
   </div>
 {/snippet}
 
-<RoutePage variant="canvas">
+<RoutePage variant="canvas" class="logs-page">
   <PageHeader title={m.common_request_history()} meta={liveMeta} actions={headerActions} />
 
   {#if clearResult?.skipped_active}
@@ -815,7 +819,10 @@ async function downloadBundle(): Promise<void> {
   <section
     bind:this={workspaceEl}
     bind:clientWidth={workspaceWidth}
-    class={['observation-workspace', { 'workspace-fullscreen': fullscreen }]}
+    class={[
+      'observation-workspace',
+      { 'workspace-fullscreen': fullscreen, 'wallpaper-canvas': ws.activeTab === 'interactions' && !fullscreen },
+    ]}
     aria-labelledby="observation-workspace-title">
     <h2 id="observation-workspace-title" class="sr-only">{m.observation_interaction_chains()}</h2>
     <div class="workspace-toolbar">
@@ -1333,6 +1340,11 @@ async function downloadBundle(): Promise<void> {
   background: var(--background);
   container: observation / inline-size;
 }
+/* 壳层壁纸自带渐变遮罩，只清除工作区和 XYFlow 的底色，不降低节点和连线的对比度。 */
+:global(html[data-background]:not([data-background='none'])) .wallpaper-canvas:not(:fullscreen) {
+  background: transparent;
+  --xy-background-color: transparent;
+}
 .workspace-toolbar {
   display: flex;
   min-width: 0;
@@ -1377,6 +1389,10 @@ async function downloadBundle(): Promise<void> {
   min-width: 0;
   z-index: 0;
 }
+/* 空态保留画布尺寸和视口；XYFlow 节点自设 visibility，需整层隐藏。 */
+.canvas-host[inert] {
+  opacity: 0;
+}
 .canvas-refresh-error {
   position: absolute;
   z-index: 10;
@@ -1400,7 +1416,6 @@ async function downloadBundle(): Promise<void> {
   position: absolute;
   inset: 0;
   z-index: 2;
-  background: var(--background);
 }
 .error-list-view {
   display: flex;
@@ -1430,6 +1445,31 @@ async function downloadBundle(): Promise<void> {
   min-height: 0;
   overflow-y: auto;
 }
+:global(.logs-page .route-page-header) {
+  align-items: center;
+  column-gap: 0.75rem;
+}
+/* 定位和筛选作为一组换行；有余量时筛选仍靠右。 */
+:global(.logs-page .route-page-header > div):has(> .filter-actions) {
+  flex-grow: 1;
+  width: auto;
+}
+@container shell-content (width < 36rem) {
+  :global(.logs-page.route-page) {
+    gap: 1rem;
+  }
+}
+@container route-page (width < 36rem) {
+  :global(.logs-page.route-page .route-page-header) {
+    flex-direction: row;
+    gap: 0.5rem;
+    padding-top: 0.25rem;
+  }
+  :global(.logs-page .route-page-header [data-slot='select-trigger']),
+  .filter-actions :global(button:first-child) {
+    padding-inline: 0.5rem;
+  }
+}
 @container observation (width < 48rem) {
   .workspace-toolbar {
     gap: 0.5rem;
@@ -1438,6 +1478,16 @@ async function downloadBundle(): Promise<void> {
   }
 }
 @container observation (width < 34rem) {
+  .workspace-toolbar :global(.window-controls > [data-slot='select-trigger']) {
+    flex: 1 1 0;
+  }
+  .workspace-toolbar :global(.window-controls > [data-slot='button']) {
+    padding-inline: 0.375rem;
+    min-height: 2rem;
+  }
+  .workspace-toolbar :global(.range-label) {
+    text-wrap: balance;
+  }
   .toolbar-tabs :global([data-slot='tabs']) {
     width: 100%;
     min-width: 0;
@@ -1445,17 +1495,15 @@ async function downloadBundle(): Promise<void> {
   .toolbar-tabs :global([data-slot='tabs-list']) {
     display: grid;
     width: 100%;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    grid-auto-rows: 1fr;
+    grid-auto-flow: column;
+    grid-auto-columns: 1fr;
     align-items: stretch;
-    gap: 0.25rem;
   }
   .toolbar-tabs :global([data-slot='tabs-trigger']) {
     min-height: 2rem;
-    overflow-wrap: anywhere;
-  }
-  .toolbar-tabs :global([data-slot='tabs-trigger']:last-child:nth-child(3)) {
-    grid-column: 1 / -1;
+    padding-inline: 0.25rem;
+    word-break: keep-all;
+    overflow-wrap: break-word;
   }
 }
 </style>

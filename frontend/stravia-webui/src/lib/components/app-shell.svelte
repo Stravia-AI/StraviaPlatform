@@ -1068,6 +1068,11 @@ onMount(() => {
     padding-bottom: max(var(--page-inset), env(safe-area-inset-bottom));
     padding-inline: env(safe-area-inset-left) env(safe-area-inset-right);
   }
+
+  /* 画布在工作区内滚动。Chromium 的 local 背景会扣掉两侧预留的滚动条宽度，右侧留下空带。 */
+  :global(html[data-background='winter']) .shell-main:has(:global(.route-page[data-variant='canvas'])) {
+    scrollbar-gutter: auto;
+  }
 }
 
 @media (prefers-reduced-motion: no-preference) {
