@@ -968,7 +968,7 @@ test('advanced features keep separate media and web search surfaces', async ({ p
   await page.setViewportSize({ width: 2560, height: 1440 })
   await page.goto('/media-understanding')
   const navigation = page.getByRole('navigation', { name: 'Primary navigation' })
-  const defaults = navigation.getByRole('link', { name: 'Capability defaults', exact: true })
+  const defaults = navigation.getByRole('link', { name: 'Global defaults', exact: true })
   await expect(defaults).toHaveAttribute('aria-current', 'page')
   const title = page.getByRole('heading', { level: 1, name: 'Media understanding', exact: true })
   await expect(title).toBeVisible()
@@ -2410,7 +2410,7 @@ for (const locale of ['en-US', 'zh-CN']) {
     await page.goto('/reversible-redaction')
     await expect(page.getByRole('heading', { level: 1, name: zh ? '凭据保护' : 'Credential Protection' })).toBeVisible()
     await expect(page.locator('a[href="/admin/features"][aria-current="page"]')).toContainText(
-      zh ? '能力默认配置' : 'Capability defaults',
+      zh ? '全局默认配置' : 'Global defaults',
     )
     await expect(page.getByRole('switch')).not.toBeChecked()
     const tabBar = page.getByRole('tablist')

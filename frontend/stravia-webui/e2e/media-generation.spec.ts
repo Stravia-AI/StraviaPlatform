@@ -169,7 +169,7 @@ test('enabling an eligible model refreshes the cached media validation when retu
   await expect(page.getByRole('row').filter({ hasText: 'Restored image model' })).toContainText('Enabled')
   await page
     .getByRole('navigation', { name: 'Primary navigation' })
-    .getByRole('link', { name: 'Capability defaults' })
+    .getByRole('link', { name: 'Global defaults' })
     .click()
   await page.locator("main a[href='/admin/media-generation']").click()
   await expect(image.getByText('restored-image-route', { exact: true })).toBeVisible()

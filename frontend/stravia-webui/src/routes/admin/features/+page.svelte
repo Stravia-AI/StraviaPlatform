@@ -94,7 +94,7 @@ const defaults = $derived({
     <SettingsSection id={template.href.slice(1)} title={template.label()}>
       {#snippet action()}
         <Button variant="outline" size="sm" href={resolve(adminPath(template.href.slice(1)))}>
-          {m.common_edit()}
+          {m.feature_defaults_configure()}
         </Button>
       {/snippet}
       {#if query.isError}
@@ -109,7 +109,11 @@ const defaults = $derived({
           <SettingRow
             {title}
             layout="inline"
-            description={count === undefined ? undefined : m.feature_defaults_count({ count })}>
+            description={count === undefined
+              ? undefined
+              : count === 0
+                ? m.feature_defaults_all_inherited()
+                : m.feature_defaults_count({ count })}>
             <StatusIndicator
               tone={enabled ? 'healthy' : 'neutral'}
               label={enabled ? m.common_enabled_status() : m.common_disabled_status()} />

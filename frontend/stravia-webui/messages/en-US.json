@@ -4254,10 +4254,18 @@
   "api_keys_filter_all_projects": "All projects",
   "api_key_editor_project": "Project",
   "api_key_editor_project_hint": "The project controls model access and shared quotas. Past conversations stay with the project where they took place.",
-  "feature_defaults_title": "Capability defaults",
-  "feature_defaults_count": "Project overrides: {count}",
+  "feature_defaults_title": "Global defaults",
+  "feature_defaults_all_inherited": "Inherited by all projects",
+  "feature_defaults_count": [
+    {
+      "declarations": ["input count", "local countPlural = count: plural"],
+      "selectors": ["countPlural"],
+      "match": { "countPlural=one": "{count} project override", "countPlural=other": "{count} project overrides" }
+    }
+  ],
   "feature_defaults_failed": "Could not load project overrides.",
-  "feature_defaults_status": "Default",
+  "feature_defaults_status": "Global default",
+  "feature_defaults_configure": "Configure",
   "projects_features_unsaved": "Unsaved changes",
   "projects_features_mode_inherit": "Inherit global",
   "projects_features_mode_override": "Project override",
@@ -4281,7 +4289,7 @@
   "projects_features_invalid_duration": "Max audio duration must be a positive integer.",
   "connect_mcp_project_scope": "Project: {project} · Built-in /mcp is available for all active API keys.",
   "projects_redaction_settings": "Protection",
-  "projects_redaction_override_saved": "Project reversible redaction override saved.",
+  "projects_redaction_override_saved": "Project credential protection override saved.",
   "projects_redaction_builtin_rules": "Built-in rules",
   "projects_redaction_builtin_search": "Filter built-in rules...",
   "projects_redaction_disabled_count": "{count} disabled",

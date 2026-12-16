@@ -31,21 +31,19 @@ test('Capability defaults count independent project overrides only after the lis
   )
   await page.goto('/admin/features')
   await expect(page.getByText('Could not load project overrides.')).toBeVisible({ timeout: 23000 })
-  await expect(page.getByText('Project overrides: 0')).toHaveCount(0)
+  await expect(page.getByText('Inherited by all projects')).toHaveCount(0)
   available = true
   await page.getByRole('button', { name: 'Retry' }).click()
   const protection = page.getByRole('region', { name: 'Credential Protection' })
   await expect(protection.getByRole('status')).toHaveText('Enabled')
   const generation = page.getByRole('region', { name: 'Media generation' })
-  await expect(generation).toContainText(
-    /Image generation.*Project overrides: 2.*Speech synthesis.*Project overrides: 1/,
-  )
+  await expect(generation).toContainText(/Image generation.*2 project overrides.*Speech synthesis.*1 project override/)
   await expect(page.getByRole('region', { name: 'Media understanding' })).toContainText(
-    /Images and documents.*Project overrides: 0.*Audio.*Project overrides: 1/,
+    /Images and documents.*Inherited by all projects.*Audio.*1 project override/,
   )
-  await expect(page.getByRole('region', { name: 'Web search' })).toContainText('Project overrides: 0')
-  await generation.getByRole('link', { name: 'Edit' }).click()
+  await expect(page.getByRole('region', { name: 'Web search' })).toContainText('Inherited by all projects')
+  await generation.getByRole('link', { name: 'Configure' }).click()
   await expect(page.getByRole('switch', { name: 'Enable image generation' })).not.toBeChecked()
-  await page.getByRole('navigation', { name: 'Breadcrumb' }).getByRole('link', { name: 'Capability defaults' }).click()
+  await page.getByRole('navigation', { name: 'Breadcrumb' }).getByRole('link', { name: 'Global defaults' }).click()
   await expect(generation.getByRole('status')).toHaveText(['Disabled', 'Disabled'])
 })
