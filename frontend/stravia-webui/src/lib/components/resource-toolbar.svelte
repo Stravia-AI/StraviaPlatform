@@ -7,6 +7,7 @@ import SlidersHorizontalIcon from '@lucide/svelte/icons/sliders-horizontal'
 import XIcon from '@lucide/svelte/icons/x'
 import * as m from '#lib/paraglide/messages.js'
 import { cn } from '#lib/utils.js'
+import ResourceCount from '#lib/components/resource-count.svelte'
 import ResourceTableActions from '#lib/components/resource-table-actions.svelte'
 import SearchCombobox from '#lib/components/search-combobox.svelte'
 import { idNameOption } from '#lib/search-combobox-option.js'
@@ -26,6 +27,7 @@ let {
   table,
   columns,
   searchOnly = false,
+  unifiedView = false,
 }: {
   search: ResourceSearch
   label: string
@@ -35,6 +37,7 @@ let {
   actions?: Snippet
   table?: DataTableController<T>
   columns?: 'table' | 'grid' | 'compact'
+  unifiedView?: boolean
 } = $props()
 const id = $props.id()
 let width = $state(0)
@@ -131,6 +134,17 @@ function rememberPosition(node: HTMLElement) {
       {#if inPanel}<CheckIcon data-icon="inline-end" />{:else}<XIcon data-icon="inline-end" />{/if}
     {/if}
   </Button>
+{/snippet}
+
+{#snippet chipList()}
+  {#each searchOnly ? [] : search.chips as option (JSON.stringify([option.group, option.id]))}
+    {@render chip(option)}
+  {/each}
+  {#if search.active}
+    <Button size="xs" variant="link" class={narrow ? 'px-0.5' : undefined} onclick={search.clear}>
+      {m.common_clear()}
+    </Button>
+  {/if}
 {/snippet}
 
 {#snippet panel()}
@@ -277,35 +291,43 @@ function rememberPosition(node: HTMLElement) {
       </Root>
     {/if}
   </div>
-  {#if table && !narrow}
-    <ResourceTableActions controller={table} {columns} children={actions} />
-  {:else}
-    {@render actions?.()}
-  {/if}
-  <div
-    class={narrow && !searchOnly && search.chips.length
-      ? 'mt-0.5 flex w-full flex-wrap items-center gap-1.5'
-      : 'contents'}>
+  {#if unifiedView && !narrow}
     {#if (!searchOnly && search.chips.length) || search.active}
-      <div class={narrow ? 'contents' : 'flex max-w-full flex-wrap items-center gap-2'}>
-        {#each searchOnly ? [] : search.chips as option (JSON.stringify([option.group, option.id]))}
-          {@render chip(option)}
-        {/each}
-        {#if search.active}
-          <Button size="xs" variant="link" class={narrow ? 'px-0.5' : undefined} onclick={search.clear}>
-            {m.common_clear()}
-          </Button>
+      <div class="flex max-w-full flex-wrap items-center gap-2">
+        {@render chipList()}
+      </div>
+    {/if}
+    {#if table || actions}
+      <div class="ms-auto flex flex-wrap items-center gap-2">
+        {#if table}
+          <ResourceTableActions controller={table} {columns} unified children={actions} />
+        {:else}
+          {@render actions?.()}
         {/if}
       </div>
     {/if}
-    <span
-      role="status"
-      class={cn('ms-auto text-xs whitespace-nowrap text-muted-foreground tabular-nums', narrow && 'text-[0.6875rem]')}>
-      {search.active
-        ? m.resource_matches({ count: search.rows.length, total: search.total })
-        : m.resource_count({ total: search.total })}
-    </span>
-  </div>
+  {:else}
+    {#if table && !narrow}
+      <ResourceTableActions controller={table} {columns} children={actions} />
+    {:else}
+      {@render actions?.()}
+    {/if}
+    {#if (!searchOnly && search.chips.length) || search.active || !unifiedView}
+      <div
+        class={narrow && !searchOnly && search.chips.length
+          ? 'mt-0.5 flex w-full flex-wrap items-center gap-1.5'
+          : 'contents'}>
+        {#if (!searchOnly && search.chips.length) || search.active}
+          <div class={narrow ? 'contents' : 'flex max-w-full flex-wrap items-center gap-2'}>
+            {@render chipList()}
+          </div>
+        {/if}
+        {#if !unifiedView}
+          <ResourceCount {search} class={cn('ms-auto whitespace-nowrap', narrow && 'text-[0.6875rem]')} />
+        {/if}
+      </div>
+    {/if}
+  {/if}
 </div>
 
 <style>

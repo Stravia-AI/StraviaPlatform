@@ -5625,6 +5625,7 @@ test.describe('Interaction Observation canvas', () => {
       error_fingerprint: 'a'.repeat(64),
       bytes_written: 4096,
     }
+    const queries: URLSearchParams[] = []
     await page.route('**/api/v1/observations/platform-errors**', async (route) => {
       const url = new URL(route.request().url())
       if (url.pathname.endsWith('/op-mcp-001')) {
@@ -5651,15 +5652,36 @@ test.describe('Interaction Observation canvas', () => {
         })
         return
       }
-      await route.fulfill({ json: { data: { items: [summary], next_cursor: null } } })
+      queries.push(url.searchParams)
+      const items = url.searchParams.get('domain') === 'provider_allowance' ? [] : [summary]
+      await route.fulfill({ json: { data: { items, total: items.length, next_cursor: null } } })
     })
 
-    await page.goto('/logs?tab=platform-errors&domain=mcp')
+    await page.goto('/logs?tab=platform-errors&domain=mcp&subject_id=web_search')
     const table = page.getByRole('table', { name: 'Platform errors', exact: true })
     await expect(table).toBeVisible()
     await expect(table.getByRole('columnheader')).toHaveText(['Pinned at', 'Domain', 'Subject', 'Summary'])
     await expect(table).toContainText('web_search')
     await expect(table).toContainText('upstream MCP search failed')
+    await expect(page.getByRole('status').filter({ hasText: '1 / 1' })).toBeVisible()
+    expect(queries[0].get('domain')).toBe('mcp')
+    expect(queries[0].get('subject_id')).toBe('web_search')
+
+    // 深链接带入的操作域和主体仅在应用后才改变列表；清空后恢复所有平台错误。
+    await page.getByRole('button', { name: /Filters.*2/ }).click()
+    await page.getByRole('button', { name: 'Clear subject filter' }).click()
+    await page.getByLabel('Domain', { exact: true }).click()
+    await page.getByRole('option', { name: 'Allowance sampling' }).click()
+    expect(queries).toHaveLength(1)
+    await page.getByRole('button', { name: 'Apply filters' }).click()
+    await expect(page.getByRole('status').filter({ hasText: '0 / 0' })).toBeVisible()
+    await expect.poll(() => queries.at(-1)?.get('domain')).toBe('provider_allowance')
+    expect(queries.at(-1)?.has('subject_id')).toBe(false)
+    await page.getByRole('button', { name: /Filters.*1/ }).click()
+    await page.getByRole('button', { name: 'Clear filters' }).click()
+    await page.getByRole('button', { name: 'Apply filters' }).click()
+    await expect(table).toBeVisible()
+    expect(queries.at(-1)?.has('domain')).toBe(false)
 
     await table.getByRole('button', { name: logTime(pinnedAt), exact: true }).click()
     const details = page.getByRole('complementary', { name: 'Observation details' })
@@ -5673,6 +5695,44 @@ test.describe('Interaction Observation canvas', () => {
     const mobileList = page.getByRole('list', { name: 'Platform errors', exact: true })
     await expect(mobileList).toBeVisible()
     await expect(mobileList).toContainText('upstream MCP search failed')
+  })
+
+  test('platform pagination updates the total and fullscreen refresh preserves the historical range', async ({
+    page,
+  }) => {
+    await installObservationFixture(page)
+    const requests: URL[] = []
+    await page.route('**/api/v1/observations/platform-errors**', async (route) => {
+      const url = new URL(route.request().url())
+      requests.push(url)
+      const more = url.searchParams.has('cursor')
+      const items = [
+        {
+          id: more ? 'second' : 'first',
+          domain: 'mcp',
+          subject_id: 'web_search',
+          pinned_at: Number(url.searchParams.get('start_at')) + (more ? 1000 : 2000),
+          message: more ? 'earlier failure' : 'latest failure',
+          bytes_written: 4096,
+        },
+      ]
+      await route.fulfill({ json: { data: { items, total: more ? 2 : 3, next_cursor: more ? null : 'first' } } })
+    })
+    await page.goto('/logs?tab=platform-errors')
+    await page.getByRole('button', { name: 'Older', exact: true }).click()
+    await expect.poll(() => requests.at(-1)?.searchParams.has('end_at')).toBe(true)
+    await page.getByRole('button', { name: 'Load more', exact: true }).click()
+    await expect(page.getByRole('table', { name: 'Platform errors' })).toContainText('earlier failure')
+    await expect(page.getByRole('status').filter({ hasText: '2 / 2' })).toBeVisible()
+    const range = requests.at(-1)!.searchParams
+    await page.getByRole('button', { name: 'Enter fullscreen' }).click()
+    await page.getByRole('button', { name: 'More actions' }).click()
+    await page.getByRole('menuitem', { name: 'Refresh platform errors' }).click()
+    await expect(page.getByRole('status').filter({ hasText: '1 / 3' })).toBeVisible()
+    const refreshed = requests.at(-1)!.searchParams
+    expect(refreshed.has('cursor')).toBe(false)
+    expect(refreshed.get('start_at')).toBe(range.get('start_at'))
+    expect(refreshed.get('end_at')).toBe(range.get('end_at'))
   })
 
   test('platform errors stay stable across live clock ticks, refresh without flashing skeletons, and track window changes', async ({

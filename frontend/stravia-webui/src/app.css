@@ -492,6 +492,39 @@ html[lang='zh-CN'] .font-structural {
   max-width: var(--comparison-max-width);
 }
 
+.route-page[data-resource='comparison'] :is([data-slot='data-table-viewport'], .route-mobile-list) {
+  --data-table-header-background: color-mix(in oklab, var(--muted) 45%, var(--background));
+  border-radius: var(--radius-lg);
+}
+
+html[data-background]:not([data-background='none'])
+  .route-page[data-resource='comparison']
+  :is([data-slot='data-table-viewport'], .route-mobile-list) {
+  background: color-mix(in oklab, var(--background) 24%, transparent);
+  backdrop-filter: blur(12px);
+}
+
+.route-page[data-resource='comparison'] [data-slot='table-header'] {
+  box-shadow: 0 1px 0 var(--border);
+}
+
+.route-page[data-resource='comparison'] :is([data-slot='table-row'], .route-mobile-row) {
+  border-color: color-mix(in oklab, var(--border) 55%, transparent);
+}
+
+.route-page[data-resource='comparison'] .route-mobile-row {
+  padding: 0.75rem;
+  gap: 0.5rem;
+}
+
+.route-page[data-resource='comparison'] .route-mobile-row:first-child {
+  border-top: 0;
+}
+
+.route-page[data-resource='comparison'] .route-mobile-row:last-child {
+  border-bottom: 0;
+}
+
 .route-page[data-resource='entry'] {
   --resource-row-height: 5.625rem;
   max-width: var(--entry-max-width);
@@ -532,10 +565,9 @@ html[lang='zh-CN'] .font-structural {
   border: 0;
 }
 
-/* 原生细滚动条与表内滚动条共享 16px 沟槽；不能让后者撑出页面横滚。 */
-.route-page[data-resource] [data-slot='data-table-viewport'] > [data-orientation='vertical'] {
-  width: 6px;
-  padding-inline: 0;
+/* 只在横向溢出时给末行留出滑块空间，滚到底仍可操作整行。 */
+[data-slot='data-table-viewport']:has(> [data-orientation='horizontal']) [data-slot='table-container'] {
+  padding-bottom: 0.5rem;
 }
 
 .route-page[data-resource] [data-slot='data-table-toolbar'] button {

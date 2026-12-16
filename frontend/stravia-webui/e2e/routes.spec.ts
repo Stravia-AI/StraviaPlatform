@@ -679,7 +679,7 @@ test('Models table fits the desktop content width without horizontal scrolling',
           balance: 'weighted',
           purpose: 'inference',
           web_search_bound: false,
-          is_enabled: true,
+          is_enabled: modelId !== 'gpt-5.6-luna',
           targets: [
             {
               id: `${modelId}-target`,
@@ -709,11 +709,17 @@ test('Models table fits the desktop content width without horizontal scrolling',
     })
   })
   await page.goto('/models')
+  const header = page.locator('header').filter({ has: page.getByRole('heading', { level: 1 }) })
+  await expect(header.getByRole('status')).toHaveText('3 total')
+  await expect(page.getByRole('button', { name: 'View', exact: true })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Columns', exact: true })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Sort', exact: true })).toHaveCount(0)
   const tableContainer = page.locator('[data-slot="table-container"]')
   await expect(tableContainer).toBeVisible()
-  await expect(tableContainer.getByRole('columnheader', { name: 'Display name' })).toBeVisible()
-  await expect(tableContainer.getByRole('columnheader', { name: /^Purpose\b/ })).toBeVisible()
-  await expect(tableContainer.getByRole('columnheader', { name: 'Target status and capabilities' })).toBeVisible()
+  for (const heading of ['Model', 'Target availability', 'Purpose / input', '24h requests', 'Context']) {
+    await expect(tableContainer.getByRole('columnheader', { name: heading })).toHaveText(heading)
+  }
+  await expect(tableContainer.getByRole('columnheader', { name: 'Status' })).toHaveCount(0)
   await expect(tableContainer.getByText('GPT 5.6 Sol', { exact: true })).toBeVisible()
   await expect(tableContainer.getByText('gpt-5.6-sol', { exact: true })).toBeVisible()
   await expect(tableContainer.getByText('grok-4.6', { exact: true })).toHaveCount(2)
@@ -722,16 +728,26 @@ test('Models table fits the desktop content width without horizontal scrolling',
   const cells = rows.nth(1).getByRole('cell')
   await expect(cells.nth(0)).toContainText('GPT 5.6 Sol')
   await expect(cells.nth(0)).toContainText('gpt-5.6-sol')
+  await expect(cells.nth(0)).not.toContainText(/Enabled|Disabled/)
+  await expect(cells.nth(3)).toHaveText('—')
   await expect(rows.nth(1)).toContainText('Inference')
   await expect(rows.nth(1)).toContainText('Targets available')
   await expect(rows.nth(1)).not.toContainText('Codex')
-  await expect(rows.nth(1)).toContainText('Enabled')
+  await expect(rows.nth(1)).not.toContainText('Enabled')
   await expect(rows.nth(1)).not.toContainText('disabled-shadow-model')
-  await expect(rows.nth(2)).toContainText('gpt-5.6-luna')
+  await expect(rows.nth(2).getByRole('cell').nth(0)).toContainText('gpt-5.6-luna')
+  await expect(rows.nth(2).getByRole('cell').nth(0)).toContainText('Disabled')
   await expect(rows.nth(3)).toContainText('grok-4.6')
   expect(await tableContainer.evaluate((element) => element.scrollWidth)).toBeLessThanOrEqual(
     await tableContainer.evaluate((element) => element.clientWidth),
   )
+
+  await page.getByRole('button', { name: 'View', exact: true }).click()
+  await page.getByRole('menuitemcheckbox', { name: 'Status' }).click()
+  await expect(tableContainer.getByRole('columnheader', { name: 'Status' })).toHaveText('Status')
+  await expect(rows.nth(1).getByRole('cell').nth(5)).toContainText('Enabled')
+  await expect(rows.nth(2).getByRole('cell').nth(0)).not.toContainText('Disabled')
+  await expect(rows.nth(2).getByRole('cell').nth(5)).toContainText('Disabled')
 })
 
 for (const { width, locale } of [
@@ -917,7 +933,8 @@ test('Model destinations summarize the preferred layer across any number of laye
   await expect(rows.nth(2)).toContainText('Fallback available 2/4')
   await expect(rows.nth(3)).toContainText('Targets available 2/2')
   await expect(rows.nth(4)).toContainText('Targets unavailable')
-  await expect(rows.nth(4)).toContainText('Enabled')
+  await expect(rows.nth(4)).toContainText('Credential invalid: 1')
+  await expect(rows.nth(4)).not.toContainText(/Enabled|Disabled/)
   await expect(page.getByRole('table')).not.toContainText(/GPT-6-Luna|OpenAI Codex|Zhipu|claude-x/i)
 })
 

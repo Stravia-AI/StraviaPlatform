@@ -7,6 +7,7 @@ import { failureOriginLabel, upstreamErrorOutcomeLabel, upstreamErrorOutcomeTone
 import { resolveExecutionBackend } from '#lib/observation-worker.js'
 import { formatPhysicalMetricsSummary } from '#lib/physical-metrics.js'
 import type { UpstreamErrorSummary } from '#lib/types.js'
+import ObservationErrorSummary from '#lib/components/observation-error-summary.svelte'
 import { Badge } from '#lib/components/ui/badge/index.js'
 import {
   DataTable,
@@ -141,14 +142,10 @@ const columns = helper.columns([
 {/snippet}
 
 {#snippet errorCell(error: UpstreamErrorSummary)}
-  <div class="min-w-0">
-    <span class="block whitespace-normal break-words" title={error.error.message ?? error.error.code ?? undefined}>
-      {errorLabel(error)}
-    </span>
-    <span class="block font-technical text-xs whitespace-normal break-words text-muted-foreground">
-      {[error.error.code, failureOriginLabel(error.error.source)].filter(Boolean).join(' · ')}
-    </span>
-  </div>
+  <ObservationErrorSummary
+    message={error.error.message}
+    code={error.error.code}
+    source={failureOriginLabel(error.error.source)} />
 {/snippet}
 
 {#snippet outcomeCell(error: UpstreamErrorSummary)}

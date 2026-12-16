@@ -3,6 +3,26 @@ import * as m from '#lib/paraglide/messages.js'
 
 type LabelMessage = () => string
 
+const PLATFORM_DOMAIN_LABELS: Record<string, LabelMessage> = {
+  all: m.observation_platform_error_domain_all,
+  oauth_refresh: m.observation_platform_error_domain_oauth_refresh,
+  oauth_session: m.observation_platform_error_domain_oauth_session,
+  provider_connection_check: m.observation_platform_error_domain_provider_connection_check,
+  provider_model_sync: m.observation_platform_error_domain_provider_model_sync,
+  provider_allowance: m.observation_platform_error_domain_provider_allowance,
+  plugin_lifecycle: m.observation_platform_error_domain_plugin_lifecycle,
+  mcp: m.observation_platform_error_domain_mcp,
+  process_crash: m.observation_platform_error_domain_process_crash,
+}
+
+export const PLATFORM_ERROR_DOMAINS = Object.keys(PLATFORM_DOMAIN_LABELS)
+
+/** 筛选与记录共用操作域文案；未知域保留服务端原值。 */
+export function platformErrorDomainLabel(domain: string): string {
+  const key = domain === 'mcp_builtin' ? 'mcp' : domain
+  return Object.hasOwn(PLATFORM_DOMAIN_LABELS, key) ? PLATFORM_DOMAIN_LABELS[key]() : domain
+}
+
 const STATUS_LABELS: Record<string, LabelMessage> = {
   cancelled: m.observation_status_cancelled,
   completed: m.observation_status_completed,

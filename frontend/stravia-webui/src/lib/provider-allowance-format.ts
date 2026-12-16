@@ -95,7 +95,7 @@ function standardPeriod(key: string) {
   }
 }
 
-// 同一份上游标签映射供矩阵和完整名称使用；不拆译文，也不从 bucket ID 猜测共享关系。
+// 列表、卡片与完整名称共用上游标签映射；不拆译文，也不从 bucket ID 猜测共享关系。
 const claudeGpt = { pool: 'Claude / GPT', models: m.allowances_label_claude_gpt_models }
 const gemini = { pool: 'Gemini', models: m.allowances_label_gemini_models }
 function sharedPeriod(label: string) {
@@ -188,6 +188,22 @@ function knownAllowanceLabel(key: string): string | undefined {
     case 'tokens':
       return m.allowances_label_tokens()
   }
+}
+
+/** 列表把已知共享池与周期分行显示；自定义窗口保留原名，不推断周期。 */
+export function compactAllowanceParts(item: Allowance) {
+  const shared = sharedPeriod(item.label)
+  if (!shared) return { label: allowanceLabel(item) }
+  return {
+    label: shared.pool,
+    period: shared.period === '5h' ? m.allowances_period_five_hour() : m.allowances_period_weekly(),
+  }
+}
+
+/** 时间轴在一行内显示同一份简称。 */
+export function compactAllowanceLabel(item: Allowance): string {
+  const { label, period } = compactAllowanceParts(item)
+  return period ? `${label} · ${period}` : label
 }
 
 /** Translate known window labels, preserving custom upstream text. */

@@ -10,6 +10,7 @@ import { ProviderAllowanceRead } from '#lib/provider-allowance-read.svelte.js'
 import { allowanceStateOptions, allowanceStatus } from '#lib/provider-allowance-format.js'
 import AllowanceReadings from '#lib/components/allowance-readings.svelte'
 import ChevronRightIcon from '@lucide/svelte/icons/chevron-right'
+import ResourceCount from '#lib/components/resource-count.svelte'
 import ResourceToolbar from '#lib/components/resource-toolbar.svelte'
 import ResourceNoResults from '#lib/components/resource-no-results.svelte'
 import { createResourceSearch, enabledFilter, type ResourceFilter } from '#lib/resource-search.svelte.js'
@@ -22,7 +23,7 @@ import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { accountHoldReasonLabel } from '#lib/provider-account-hold.js'
 import { providerOAuthStatusLabel } from '#lib/provider-oauth.js'
 import { getDataTableLabels } from '#lib/data-table-labels.js'
-import { formatLogTime } from '#lib/format.js'
+import { formatLogTime, formatNumber } from '#lib/format.js'
 import { effectiveModelDisplayName, logicalModelSecondaryId } from '#lib/logical-model.js'
 import {
   providerCostSortValue,
@@ -182,6 +183,8 @@ const driftsByProvider = $derived.by(() => {
   }
   return grouped
 })
+// 比例换算成表格的默认像素宽度，避免第一次拖动或键盘调宽从最小值起算。手动列宽仍由 DataTable 优先恢复。
+let tableWidth = $state(0)
 const providerColumnHelper = createDataTableColumnHelper<ProviderListRow>()
 const providerColumns = $derived(
   providerColumnHelper.columns([
@@ -204,11 +207,11 @@ const providerColumns = $derived(
       ? [
           providerColumnHelper.display({
             id: 'allowance',
-            header: () => m.allowances_tab(),
+            header: () => m.providers_remaining_allowance(),
             enableSorting: false,
             cell: (context) => renderSnippet(providerAllowanceCell, context),
-            meta: { label: () => m.allowances_tab(), width: 'compact' },
-            size: 246,
+            meta: { label: () => m.providers_remaining_allowance() },
+            size: Math.max(264, tableWidth * 0.32),
           }),
         ]
       : []),
@@ -218,23 +221,23 @@ const providerColumns = $derived(
         id: 'upstream_models',
         header: () => m.resource_inventory(),
         cell: (context) => renderSnippet(providerInventoryCell, context),
-        meta: { label: () => m.resource_inventory(), width: 'compact' },
-        size: 104,
+        meta: { label: () => m.resource_inventory(), align: 'center', headerClass: '[&>div]:justify-center' },
+        size: Math.max(88, tableWidth * 0.09),
       },
     ),
     providerColumnHelper.accessor(providerCostSortValue, {
       id: 'cost',
       header: () => m.providers_cost_column(),
       cell: (context) => renderSnippet(providerCostCell, context),
-      meta: { label: () => m.providers_cost_column(), width: 'compact' },
-      size: 126,
+      meta: { label: () => m.providers_cost_column(), align: 'end', cellClass: '[&>*]:ms-auto' },
+      size: Math.max(118, tableWidth * 0.12),
     }),
     providerColumnHelper.accessor((row) => row.provider.is_enabled, {
       id: 'is_enabled',
       header: () => m.common_status(),
       cell: (context) => renderSnippet(providerStatusCell, context),
-      meta: { label: () => m.common_status(), width: 'compact' },
-      size: 142,
+      meta: { label: () => m.common_status() },
+      size: Math.max(130, tableWidth * 0.14),
     }),
     providerColumnHelper.display({
       id: 'actions',
@@ -243,7 +246,7 @@ const providerColumns = $derived(
       enableHiding: false,
       enableSorting: false,
       meta: { label: () => m.common_actions(), align: 'end', exportable: false, width: 'compact' },
-      size: 64,
+      size: 48,
     }),
   ]),
 )
@@ -308,7 +311,7 @@ function providerFilters(): ResourceFilter<ProviderListRow>[] {
       options: [
         { id: 'none', label: m.resource_none() },
         { id: 'single', label: m.resource_single() },
-        { id: 'multiple', label: m.resource_multiple(), quick: true },
+        { id: 'multiple', label: m.resource_multiple() },
       ],
       values: ({ inventory }) => {
         if (inventory.kind !== 'inventory' || inventory.available == null) return null
@@ -349,6 +352,15 @@ function providerSearchText(provider: Provider): string {
     provider.is_enabled ? m.common_enabled_status() : m.common_disabled_status(),
     provider.account_hold ? accountHoldReasonLabel(provider.account_hold.reason) : undefined,
   ].join(' ')
+}
+
+function hasProviderRestriction(provider: Provider): boolean {
+  return Boolean(
+    provider.credential_status === 'invalid' ||
+    provider.account_hold ||
+    provider.allowance_suspension ||
+    provider.model_allowance_suspension,
+  )
 }
 
 function oauthStatusLabel(status: ProviderOAuthStatus | undefined): string | undefined {
@@ -558,8 +570,12 @@ async function copyProvider(): Promise<void> {
 }
 </script>
 
+{#snippet providerCount()}
+  {#if providers.length}<ResourceCount {search} />{/if}
+{/snippet}
+
 {#snippet modelChangesAction()}
-  <Button data-model-changes-trigger variant="outline" class="px-2.5" onclick={() => changesSheet.show()}>
+  <Button data-model-changes-trigger variant="ghost" class="px-2.5" onclick={() => changesSheet.show()}>
     {m.model_changes_title()}
   </Button>
 {/snippet}
@@ -631,9 +647,13 @@ async function copyProvider(): Promise<void> {
 {#snippet activity(provider: Provider)}
   {@const stats = activityByProvider.get(provider.id)}
   <p class="text-xs text-muted-foreground tabular-nums">
-    {m.providers_activity({ count: stats?.upstream_request_count ?? '—' })}
+    {stats?.upstream_request_count == null
+      ? m.providers_activity_unavailable()
+      : m.providers_activity({ count: formatNumber(stats.upstream_request_count) })}
     {#if stats && stats.upstream_error_count > 0}
-      · <span class="text-destructive">{m.providers_activity_errors({ count: stats.upstream_error_count })}</span>
+      · <span class="inline-block text-destructive">
+        {m.providers_activity_errors({ count: formatNumber(stats.upstream_error_count) })}
+      </span>
     {/if}
   </p>
 {/snippet}
@@ -678,25 +698,25 @@ async function copyProvider(): Promise<void> {
     <a
       data-slot="allowance-link"
       class={[
-        'flex min-w-0 flex-col leading-4 rounded-sm hover:text-primary',
-        mobile && 'col-span-full gap-2 border-t pt-3',
+        'flex min-w-0 items-center gap-2 rounded-sm leading-4 hover:text-primary',
+        mobile ? 'col-span-full' : 'me-2',
       ]}
       aria-label={m.allowances_provider_details({ provider: provider.name || provider.id }) +
         ' · ' +
         allowanceStatus(summary).label}
       href={resolve(providerViewPath(provider, 'allowance'))}>
-      <span class="flex items-center gap-2 text-xs text-muted-foreground">
-        <span class={mobile ? undefined : 'sr-only'}>{m.allowances_tab()}</span>
-        <span class="sr-only">{provider.name}</span>
-        {#if summary.state !== 'normal' || mobile}<StatusIndicator compact {...allowanceStatus(summary)} />{/if}
-        <ChevronRightIcon class="ms-auto size-3.5" />
-      </span>
-      <AllowanceReadings {summary} fetchedAt={entry.snapshot?.fetched_at} compact />
+      <div class="min-w-0 flex-1">
+        {#if mobile}<span class="mb-1 block text-xs text-muted-foreground">
+            {m.providers_remaining_allowance()}
+          </span>{/if}
+        <AllowanceReadings {summary} fetchedAt={entry.snapshot?.fetched_at} />
+      </div>
+      <ChevronRightIcon class="size-3.5 shrink-0 text-muted-foreground" />
     </a>
   {/if}
 {/snippet}
 
-{#snippet inventoryValue(row: ProviderListRow)}
+{#snippet inventoryValue(row: ProviderListRow, centered = false)}
   {@const inventory = row.inventory}
   {#if inventory.kind === 'unknown'}
     <span class="text-muted-foreground">—</span>
@@ -704,7 +724,10 @@ async function copyProvider(): Promise<void> {
     <span class="text-muted-foreground">{m.providers_inventory_unsynced()}</span>
   {:else}
     <a
-      class="flex w-fit max-w-full flex-wrap items-center gap-x-2 gap-y-0.5 hover:underline"
+      class={[
+        'flex w-fit max-w-full flex-wrap items-center gap-x-2 gap-y-0.5 hover:underline',
+        centered && 'mx-auto justify-center',
+      ]}
       href={resolve(providerViewPath(row.provider, 'models'))}
       title={inventory.checkedAt
         ? m.providers_inventory_last_checked({ time: formatLogTime(inventory.checkedAt) })
@@ -757,7 +780,7 @@ async function copyProvider(): Promise<void> {
 {/snippet}
 
 {#snippet providerInventoryCell(context: DataTableCellContext<ProviderListRow>)}
-  {@render inventoryValue(context.row.original)}
+  {@render inventoryValue(context.row.original, true)}
 {/snippet}
 
 {#snippet providerCostCell(context: DataTableCellContext<ProviderListRow>)}
@@ -769,20 +792,24 @@ async function copyProvider(): Promise<void> {
 {/snippet}
 
 {#snippet enabledStatus(provider: Provider)}
-  <StatusIndicator
-    compact
-    label={provider.is_enabled ? m.common_enabled_status() : m.common_disabled_status()}
-    tone={provider.is_enabled ? 'healthy' : 'neutral'} />
+  {@const label = provider.is_enabled ? m.common_enabled_status() : m.common_disabled_status()}
+  {#if hasProviderRestriction(provider) || (provider.oauth_status && provider.oauth_status !== 'connected')}
+    <span class="block text-xs text-muted-foreground">{label}</span>
+  {:else}
+    <StatusIndicator compact {label} tone={provider.is_enabled ? 'healthy' : 'neutral'} />
+  {/if}
 {/snippet}
 
 {#snippet providerStatus(provider: Provider, mobile = false)}
-  {@const credentialInvalid = provider.credential_status === 'invalid'}
-  {@const accountHold = provider.account_hold}
-  {#if !mobile || credentialInvalid || accountHold || provider.allowance_suspension || provider.model_allowance_suspension}
-    <div class="flex flex-wrap items-center gap-x-2 gap-y-1">
-      {#if !mobile}{@render enabledStatus(provider)}{/if}
-      {#if credentialInvalid}<StatusIndicator compact tone="error" label={m.providers_credential_invalid()} />{/if}
-      {#if accountHold}<AccountHoldBadge hold={accountHold} />{/if}
+  {#if hasProviderRestriction(provider)}
+    <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+      {#if provider.credential_status === 'invalid'}<StatusIndicator
+          compact
+          tone="error"
+          label={m.providers_credential_invalid()} />{/if}
+      {#if provider.account_hold}<AccountHoldBadge
+          hold={provider.account_hold}
+          class="max-w-full whitespace-normal" />{/if}
       {#if provider.allowance_suspension}<AllowanceSuspension suspension={provider.allowance_suspension} />{/if}
       {#if provider.model_allowance_suspension}
         <StatusIndicator
@@ -805,6 +832,7 @@ async function copyProvider(): Promise<void> {
   {:else}
     {@render oauthRecovery(provider)}
   {/if}
+  {#if !mobile}{@render enabledStatus(provider)}{/if}
 {/snippet}
 
 {#snippet oauthRecovery(provider: Provider)}
@@ -830,7 +858,10 @@ async function copyProvider(): Promise<void> {
 {/snippet}
 
 <RoutePage variant="table" resource="comparison" empty={providersEmpty}>
-  <PageHeader title={m.common_model_services()} actions={providers.length > 0 ? providerPageActions : undefined} />
+  <PageHeader
+    title={m.common_model_services()}
+    meta={providerCount}
+    actions={providers.length > 0 ? providerPageActions : undefined} />
 
   <section
     class={['route-section gap-3', !providersEmpty && 'route-table-workspace']}
@@ -877,11 +908,12 @@ async function copyProvider(): Promise<void> {
         {search}
         {table}
         columns="table"
+        unifiedView
         label={m.providers_table_search()}
         placeholder={eligible ? m.resource_provider_allowance_placeholder() : m.resource_provider_placeholder()}
         actions={modelChangesAction} />
       {#snippet empty()}<ResourceNoResults {search} />{/snippet}
-      <div class="route-desktop-table min-h-0 flex-1">
+      <div bind:clientWidth={tableWidth} class="route-desktop-table min-h-0 flex-1">
         <DataTable
           bind:this={table}
           workbench

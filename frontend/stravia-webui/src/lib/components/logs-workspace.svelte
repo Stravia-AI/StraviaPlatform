@@ -25,7 +25,13 @@ import { experimentalFeatures } from '#lib/experimental-features.svelte.js'
 import { HIT_HIGHLIGHT_QUERY, HIT_HIGHLIGHT_VALUE } from '#lib/credential-hit-records.js'
 import { credentialRulesQuery, customCredentialRulesQuery } from '#lib/credential-protection-queries.js'
 import { logicalModelOption } from '#lib/logical-model.js'
-import { clientErrorTypeLabel, observationStatusLabel, upstreamErrorOutcomeLabel } from '#lib/observation-labels.js'
+import {
+  clientErrorTypeLabel,
+  observationStatusLabel,
+  PLATFORM_ERROR_DOMAINS,
+  platformErrorDomainLabel,
+  upstreamErrorOutcomeLabel,
+} from '#lib/observation-labels.js'
 import { observationOutputPreview } from '#lib/observation-conversation.js'
 import { shouldShowWorkerFilter } from '#lib/observation-worker.js'
 import { navigateToBundle, subscribeToInteractionLive, subscribeToObservations } from '#lib/observation-stream.js'
@@ -274,6 +280,46 @@ const ws = new ObservationWorkspace(
   },
   (id, update) => subscribeToInteractionLive(id, update, undefined, projectId),
 )
+
+let platformPanel = $state<{
+  results: { loaded: number; total: number; refreshing: boolean; refresh: () => Promise<unknown> }
+}>()
+const platformActive = $derived(ws.activeTab === 'platform-errors')
+const initialDomain = $derived(parseEnumParam(page.url.searchParams, 'domain', PLATFORM_ERROR_DOMAINS, 'all'))
+const initialSubject = $derived(page.url.searchParams.get('subject_id'))
+let platformDomain = $derived<string>(initialDomain)
+let platformSubject = $derived(initialSubject)
+let draftDomain = $state('all')
+let draftSubject = $state<string | null>(null)
+const filterCount = $derived(
+  platformActive ? Number(platformDomain !== 'all') + Number(!!platformSubject) : ws.activeFilterCount,
+)
+
+function openFilters(): void {
+  if (platformActive) {
+    draftDomain = platformDomain
+    draftSubject = platformSubject
+  }
+  filterOpen = true
+}
+
+function clearFilters(): void {
+  if (platformActive) {
+    draftDomain = 'all'
+    draftSubject = null
+  } else ws.clearFilters()
+}
+
+function applyFilters(): void {
+  filterOpen = false
+  if (platformActive) {
+    platformDomain = draftDomain
+    platformSubject = draftSubject
+    return
+  }
+  void ws.applyFilters()
+  void syncWorkerQuery(ws.workerFilter)
+}
 
 // Include one-off requests in a project's first view; the global workspace retains its saved threshold.
 const selectedKey = $derived(keysQuery.data?.find((item) => item.id === ws.apiKeyFilter))
@@ -711,7 +757,7 @@ async function downloadBundle(): Promise<void> {
   }} />
 <svelte:window
   onkeydown={(event: KeyboardEvent) => {
-    if (event.key === 'Escape' && fullscreen && !rangeOpen && !event.defaultPrevented) {
+    if (event.key === 'Escape' && fullscreen && !rangeOpen && !filterOpen && !event.defaultPrevented) {
       void toggleFullscreen()
     }
   }} />
@@ -761,7 +807,7 @@ async function downloadBundle(): Promise<void> {
       </Select.Content>
     </Select.Root>
   {/if}
-  {@render filterActions()}
+  {#if !fullscreen}{@render filterActions()}{/if}
 {/snippet}
 
 {#snippet windowTrailing()}
@@ -785,9 +831,9 @@ async function downloadBundle(): Promise<void> {
 
 {#snippet filterActions()}
   <div class="filter-actions ms-auto flex flex-wrap items-center gap-2">
-    <Button bind:ref={filterTrigger} variant="outline" onclick={() => (filterOpen = true)}>
-      <SlidersHorizontalIcon data-icon="inline-start" />{m.observation_filters()}{#if ws.activeFilterCount}<span>
-          · {ws.activeFilterCount}
+    <Button bind:ref={filterTrigger} variant="outline" onclick={openFilters}>
+      <SlidersHorizontalIcon data-icon="inline-start" />{m.observation_filters()}{#if filterCount}<span>
+          · {filterCount}
         </span>{/if}
     </Button>
     {#if !projectId}<DropdownMenu.Root>
@@ -798,10 +844,21 @@ async function downloadBundle(): Promise<void> {
             </Button>
           {/snippet}
         </DropdownMenu.Trigger>
-        <DropdownMenu.Content class="w-48" align="end">
-          <DropdownMenu.Item variant="destructive" onSelect={() => (clearOpen = true)}>
-            {m.observation_clear_history()}
-          </DropdownMenu.Item>
+        <DropdownMenu.Content class="w-48" align="end" portalProps={{ to: inspectorLayout.portalTarget }}>
+          <DropdownMenu.Group>
+            {#if platformActive && platformPanel}
+              <DropdownMenu.Item
+                disabled={platformPanel.results.refreshing}
+                onSelect={() => void platformPanel?.results.refresh()}>
+                {m.observation_platform_error_refresh()}
+              </DropdownMenu.Item>
+            {/if}
+            {#if !fullscreen}
+              <DropdownMenu.Item variant="destructive" onSelect={() => (clearOpen = true)}>
+                {m.observation_clear_history()}
+              </DropdownMenu.Item>
+            {/if}
+          </DropdownMenu.Group>
         </DropdownMenu.Content>
       </DropdownMenu.Root>{/if}
   </div>
@@ -819,10 +876,8 @@ async function downloadBundle(): Promise<void> {
   <section
     bind:this={workspaceEl}
     bind:clientWidth={workspaceWidth}
-    class={[
-      'observation-workspace',
-      { 'workspace-fullscreen': fullscreen, 'wallpaper-canvas': ws.activeTab === 'interactions' && !fullscreen },
-    ]}
+    class="observation-workspace"
+    class:workspace-fullscreen={fullscreen}
     aria-labelledby="observation-workspace-title">
     <h2 id="observation-workspace-title" class="sr-only">{m.observation_interaction_chains()}</h2>
     <div class="workspace-toolbar">
@@ -839,15 +894,18 @@ async function downloadBundle(): Promise<void> {
               </Tabs.Trigger>{/if}
           </Tabs.List>
         </Tabs.Root>
-        {#if ws.activeTab === 'client-errors'}
+        {#if ws.activeTab !== 'interactions'}
           <span class="font-technical text-xs tabular-nums whitespace-nowrap text-muted-foreground" role="status">
-            {ws.clientErrors.length} / {ws.clientErrorTotal}
-          </span>
-        {:else if ws.activeTab === 'upstream-errors'}
-          <span class="font-technical text-xs tabular-nums whitespace-nowrap text-muted-foreground" role="status">
-            {ws.upstreamErrors.length} / {ws.upstreamErrorTotal}
+            {#if ws.activeTab === 'client-errors'}
+              {ws.clientErrors.length} / {ws.clientErrorTotal}
+            {:else if ws.activeTab === 'upstream-errors'}
+              {ws.upstreamErrors.length} / {ws.upstreamErrorTotal}
+            {:else if platformPanel}
+              {platformPanel.results.loaded} / {platformPanel.results.total}
+            {/if}
           </span>
         {/if}
+        {#if fullscreen && platformActive}{@render filterActions()}{/if}
       </div>
       <TimeWindowControls
         presets={windowPresets}
@@ -1067,10 +1125,11 @@ async function downloadBundle(): Promise<void> {
       <div class="error-list-view" {hidden} aria-hidden={hidden || undefined} inert={hidden || undefined}>
         <h2 class="sr-only">{m.observation_platform_errors()}</h2>
         <PlatformErrorsPanel
+          bind:this={platformPanel}
           {inspectorLayout}
           initialOpId={page.url.searchParams.get('op')}
-          initialDomain={page.url.searchParams.get('domain')}
-          initialSubjectId={page.url.searchParams.get('subject_id')}
+          domainFilter={platformDomain}
+          subjectFilter={platformSubject}
           startAt={ws.windowStart}
           endAt={ws.windowEnd}
           live={ws.liveWindow}
@@ -1135,6 +1194,7 @@ async function downloadBundle(): Promise<void> {
 
 <Sheet.Root bind:open={filterOpen}>
   <Sheet.Content
+    portalProps={{ to: inspectorLayout.portalTarget }}
     side="right"
     class="w-full! max-w-none! sm:max-w-sm!"
     closeLabel={m.observation_close_filters()}
@@ -1150,173 +1210,202 @@ async function downloadBundle(): Promise<void> {
     <Sheet.Header>
       <div class="flex items-center gap-1.5">
         <Sheet.Title bind:ref={filterTitle} tabindex={-1}>{m.observation_filters()}</Sheet.Title>
-        <Field.Help hint={m.observation_filters_description()} />
+        {#if !platformActive}<Field.Help hint={m.observation_filters_description()} />{/if}
       </div>
     </Sheet.Header>
     <div class="route-overlay-body">
-      <Field.FieldGroup>
-        <Field.Field>
-          <Field.FieldLabel for="observation-provider">{m.common_model_service()}</Field.FieldLabel><SearchCombobox
-            id="observation-provider"
-            value={ws.providerFilter === 'all' ? '' : ws.providerFilter}
-            options={(providersQuery.data ?? []).map((provider) => ({ value: provider.id, label: provider.name }))}
-            placeholder={m.logs_all_model_services()}
-            emptyText={m.common_no_matching_providers()}
-            clearLabel={m.common_table_clear_filter()}
-            onValueChange={(value: string) => ws.setProviderFilter(value || 'all')} />
-        </Field.Field>
-        {#if showWorkerFilter}
-          <Field.Field data-worker-filter-field="">
-            <Field.FieldLabel for="observation-worker">{m.observation_worker_filter()}</Field.FieldLabel><SearchCombobox
-              id="observation-worker"
-              value={ws.workerFilter === 'all' ? '' : ws.workerFilter}
-              options={(workersQuery.data ?? []).map(idNameOption)}
-              placeholder={m.logs_all_workers()}
-              emptyText={m.observation_no_matching_workers()}
+      {#if !platformActive}
+        <Field.FieldGroup>
+          <Field.Field>
+            <Field.FieldLabel for="observation-provider">{m.common_model_service()}</Field.FieldLabel><SearchCombobox
+              id="observation-provider"
+              value={ws.providerFilter === 'all' ? '' : ws.providerFilter}
+              options={(providersQuery.data ?? []).map((provider) => ({ value: provider.id, label: provider.name }))}
+              placeholder={m.logs_all_model_services()}
+              emptyText={m.common_no_matching_providers()}
               clearLabel={m.common_table_clear_filter()}
-              onValueChange={(value: string) => ws.setWorkerFilter(value || 'all')} />
+              onValueChange={(value: string) => ws.setProviderFilter(value || 'all')} />
           </Field.Field>
-        {/if}
-        <Field.Field>
-          <Field.FieldLabel for="observation-model">{m.common_model()}</Field.FieldLabel><SearchCombobox
-            id="observation-model"
-            value={ws.modelFilter === 'all' ? '' : ws.modelFilter}
-            options={(modelsQuery.data ?? []).map(logicalModelOption)}
-            placeholder={m.common_all_models()}
-            emptyText={m.common_no_matching_models()}
-            clearLabel={m.common_table_clear_filter()}
-            onValueChange={(value: string) => ws.setModelFilter(value || 'all')} />
-        </Field.Field>
-        <Field.Field>
-          <Field.FieldLabel for="observation-key">{m.common_api_key()}</Field.FieldLabel><Select.Root
-            type="single"
-            bind:value={() => ws.apiKeyFilter, (value: string) => ws.setApiKeyFilter(value)}>
-            <Select.Trigger id="observation-key" class="w-full">
-              {selectedKey ? keyLabel(selectedKey) : m.observation_all()}
-            </Select.Trigger><Select.Content>
-              <Select.Group>
-                <Select.Item value="all">
-                  {m.observation_all()}
-                </Select.Item>{#each keysQuery.data ?? [] as key (key.id)}<Select.Item
-                    value={key.id}
-                    label={keyLabel(key)}>
-                    {keyLabel(key)}
-                  </Select.Item>{/each}
-              </Select.Group>
-            </Select.Content>
-          </Select.Root>
-        </Field.Field>
-        {#if !projectId}<Field.Field>
-            <Field.FieldLabel for="observation-project">{m.common_project()}</Field.FieldLabel><Select.Root
+          {#if showWorkerFilter}
+            <Field.Field data-worker-filter-field="">
+              <Field.FieldLabel for="observation-worker">
+                {m.observation_worker_filter()}
+              </Field.FieldLabel><SearchCombobox
+                id="observation-worker"
+                value={ws.workerFilter === 'all' ? '' : ws.workerFilter}
+                options={(workersQuery.data ?? []).map(idNameOption)}
+                placeholder={m.logs_all_workers()}
+                emptyText={m.observation_no_matching_workers()}
+                clearLabel={m.common_table_clear_filter()}
+                onValueChange={(value: string) => ws.setWorkerFilter(value || 'all')} />
+            </Field.Field>
+          {/if}
+          <Field.Field>
+            <Field.FieldLabel for="observation-model">{m.common_model()}</Field.FieldLabel><SearchCombobox
+              id="observation-model"
+              value={ws.modelFilter === 'all' ? '' : ws.modelFilter}
+              options={(modelsQuery.data ?? []).map(logicalModelOption)}
+              placeholder={m.common_all_models()}
+              emptyText={m.common_no_matching_models()}
+              clearLabel={m.common_table_clear_filter()}
+              onValueChange={(value: string) => ws.setModelFilter(value || 'all')} />
+          </Field.Field>
+          <Field.Field>
+            <Field.FieldLabel for="observation-key">{m.common_api_key()}</Field.FieldLabel><Select.Root
               type="single"
-              bind:value={() => ws.projectFilter, (value: string) => ws.setProjectFilter(value)}>
-              <Select.Trigger id="observation-project" class="w-full">
-                {projectsQuery.data?.find((item) => item.id === ws.projectFilter)?.name ?? m.observation_all()}
+              bind:value={() => ws.apiKeyFilter, (value: string) => ws.setApiKeyFilter(value)}>
+              <Select.Trigger id="observation-key" class="w-full">
+                {selectedKey ? keyLabel(selectedKey) : m.observation_all()}
               </Select.Trigger><Select.Content>
                 <Select.Group>
                   <Select.Item value="all">
                     {m.observation_all()}
-                  </Select.Item>{#each projectsQuery.data ?? [] as project (project.id)}<Select.Item
-                      value={project.id}
-                      label={project.name}>
-                      {project.name}
-                    </Select.Item>{/each}
-                </Select.Group>
-              </Select.Content>
-            </Select.Root>
-          </Field.Field>{/if}
-        {#if ws.activeTab === 'client-errors'}<Field.Field>
-            <Field.FieldLabel for="observation-client-error-type">
-              {m.observation_client_error_type()}
-            </Field.FieldLabel><Select.Root
-              type="single"
-              bind:value={
-                () => ws.clientErrorTypeFilter,
-                (value: string) => ws.setClientErrorTypeFilter(value as ClientErrorType | 'all')
-              }>
-              <Select.Trigger id="observation-client-error-type" class="w-full">
-                {ws.clientErrorTypeFilter === 'all'
-                  ? m.observation_all()
-                  : clientErrorTypeLabel(ws.clientErrorTypeFilter)}
-              </Select.Trigger><Select.Content>
-                <Select.Group>
-                  {#each ['all', 'failed', 'rejected'] as type (type)}<Select.Item value={type}>
-                      {type === 'all' ? m.observation_all() : clientErrorTypeLabel(type)}
+                  </Select.Item>{#each keysQuery.data ?? [] as key (key.id)}<Select.Item
+                      value={key.id}
+                      label={keyLabel(key)}>
+                      {keyLabel(key)}
                     </Select.Item>{/each}
                 </Select.Group>
               </Select.Content>
             </Select.Root>
           </Field.Field>
-        {:else if ws.activeTab === 'upstream-errors'}<Field.Field>
-            <Field.FieldLabel for="observation-upstream-outcome">
-              {m.observation_upstream_result()}
-            </Field.FieldLabel><Select.Root
-              type="single"
-              bind:value={
-                () => ws.upstreamErrorOutcomeFilter,
-                (value: string) => ws.setUpstreamErrorOutcomeFilter(value as UpstreamErrorOutcome | 'all')
-              }>
-              <Select.Trigger id="observation-upstream-outcome" class="w-full">
-                {ws.upstreamErrorOutcomeFilter === 'all'
-                  ? m.observation_all()
-                  : upstreamErrorOutcomeLabel(ws.upstreamErrorOutcomeFilter)}
-              </Select.Trigger><Select.Content>
-                <Select.Group>
-                  {#each ['all', 'recovered', 'caused_failure', 'in_progress', 'interrupted'] as outcome (outcome)}<Select.Item
-                      value={outcome}>
-                      {outcome === 'all' ? m.observation_all() : upstreamErrorOutcomeLabel(outcome)}
-                    </Select.Item>{/each}
-                </Select.Group>
-              </Select.Content>
-            </Select.Root>
-          </Field.Field>
-        {/if}
-        {#if ws.activeTab === 'interactions'}<Field.Field>
-            <Field.FieldLabel for="observation-status">{m.common_status()}</Field.FieldLabel><Select.Root
-              type="single"
-              bind:value={() => ws.statusFilter, (value: string) => ws.setStatusFilter(value)}>
-              <Select.Trigger id="observation-status" class="w-full">
-                {ws.statusFilter === 'all' ? m.observation_all() : observationStatusLabel(ws.statusFilter)}
-              </Select.Trigger><Select.Content>
-                <Select.Group>
-                  {#each ['all', 'running', 'waiting_client', 'completed', 'interrupted'] as status (status)}<Select.Item
-                      value={status}>
-                      {status === 'all' ? m.observation_all() : observationStatusLabel(status)}
-                    </Select.Item>{/each}
-                </Select.Group>
-              </Select.Content>
-            </Select.Root>
-          </Field.Field>
+          {#if !projectId}<Field.Field>
+              <Field.FieldLabel for="observation-project">{m.common_project()}</Field.FieldLabel><Select.Root
+                type="single"
+                bind:value={() => ws.projectFilter, (value: string) => ws.setProjectFilter(value)}>
+                <Select.Trigger id="observation-project" class="w-full">
+                  {projectsQuery.data?.find((item) => item.id === ws.projectFilter)?.name ?? m.observation_all()}
+                </Select.Trigger><Select.Content>
+                  <Select.Group>
+                    <Select.Item value="all">
+                      {m.observation_all()}
+                    </Select.Item>{#each projectsQuery.data ?? [] as project (project.id)}<Select.Item
+                        value={project.id}
+                        label={project.name}>
+                        {project.name}
+                      </Select.Item>{/each}
+                  </Select.Group>
+                </Select.Content>
+              </Select.Root>
+            </Field.Field>{/if}
+          {#if ws.activeTab === 'client-errors'}<Field.Field>
+              <Field.FieldLabel for="observation-client-error-type">
+                {m.observation_client_error_type()}
+              </Field.FieldLabel><Select.Root
+                type="single"
+                bind:value={
+                  () => ws.clientErrorTypeFilter,
+                  (value: string) => ws.setClientErrorTypeFilter(value as ClientErrorType | 'all')
+                }>
+                <Select.Trigger id="observation-client-error-type" class="w-full">
+                  {ws.clientErrorTypeFilter === 'all'
+                    ? m.observation_all()
+                    : clientErrorTypeLabel(ws.clientErrorTypeFilter)}
+                </Select.Trigger><Select.Content>
+                  <Select.Group>
+                    {#each ['all', 'failed', 'rejected'] as type (type)}<Select.Item value={type}>
+                        {type === 'all' ? m.observation_all() : clientErrorTypeLabel(type)}
+                      </Select.Item>{/each}
+                  </Select.Group>
+                </Select.Content>
+              </Select.Root>
+            </Field.Field>
+          {:else if ws.activeTab === 'upstream-errors'}<Field.Field>
+              <Field.FieldLabel for="observation-upstream-outcome">
+                {m.observation_upstream_result()}
+              </Field.FieldLabel><Select.Root
+                type="single"
+                bind:value={
+                  () => ws.upstreamErrorOutcomeFilter,
+                  (value: string) => ws.setUpstreamErrorOutcomeFilter(value as UpstreamErrorOutcome | 'all')
+                }>
+                <Select.Trigger id="observation-upstream-outcome" class="w-full">
+                  {ws.upstreamErrorOutcomeFilter === 'all'
+                    ? m.observation_all()
+                    : upstreamErrorOutcomeLabel(ws.upstreamErrorOutcomeFilter)}
+                </Select.Trigger><Select.Content>
+                  <Select.Group>
+                    {#each ['all', 'recovered', 'caused_failure', 'in_progress', 'interrupted'] as outcome (outcome)}<Select.Item
+                        value={outcome}>
+                        {outcome === 'all' ? m.observation_all() : upstreamErrorOutcomeLabel(outcome)}
+                      </Select.Item>{/each}
+                  </Select.Group>
+                </Select.Content>
+              </Select.Root>
+            </Field.Field>
+          {/if}
+          {#if ws.activeTab === 'interactions'}<Field.Field>
+              <Field.FieldLabel for="observation-status">{m.common_status()}</Field.FieldLabel><Select.Root
+                type="single"
+                bind:value={() => ws.statusFilter, (value: string) => ws.setStatusFilter(value)}>
+                <Select.Trigger id="observation-status" class="w-full">
+                  {ws.statusFilter === 'all' ? m.observation_all() : observationStatusLabel(ws.statusFilter)}
+                </Select.Trigger><Select.Content>
+                  <Select.Group>
+                    {#each ['all', 'running', 'waiting_client', 'completed', 'interrupted'] as status (status)}<Select.Item
+                        value={status}>
+                        {status === 'all' ? m.observation_all() : observationStatusLabel(status)}
+                      </Select.Item>{/each}
+                  </Select.Group>
+                </Select.Content>
+              </Select.Root>
+            </Field.Field>
+            <Field.Field>
+              <Field.FieldLabel for="observation-min-runs" hint={m.observation_min_runs_hint()}>
+                {m.observation_min_runs()}
+              </Field.FieldLabel>
+              <div class="flex items-center gap-3">
+                <Slider
+                  id="observation-min-runs"
+                  bind:value={() => ws.minRunStop, (value: number) => ws.setMinRunStop(value)}
+                  min={0}
+                  max={OBSERVATION_MIN_RUN_STOPS.length - 1}
+                  step={1}
+                  class="flex-1"
+                  aria-label={m.observation_min_runs()} />
+                <span class="font-technical w-14 shrink-0 text-right text-sm tabular-nums" aria-live="polite">
+                  {ws.minRunsFilter > 1 ? ws.minRunsFilter : m.observation_all()}
+                </span>
+              </div>
+            </Field.Field>
+          {/if}
+        </Field.FieldGroup>
+      {:else}
+        <Field.FieldGroup>
           <Field.Field>
-            <Field.FieldLabel for="observation-min-runs" hint={m.observation_min_runs_hint()}>
-              {m.observation_min_runs()}
-            </Field.FieldLabel>
-            <div class="flex items-center gap-3">
-              <Slider
-                id="observation-min-runs"
-                bind:value={() => ws.minRunStop, (value: number) => ws.setMinRunStop(value)}
-                min={0}
-                max={OBSERVATION_MIN_RUN_STOPS.length - 1}
-                step={1}
-                class="flex-1"
-                aria-label={m.observation_min_runs()} />
-              <span class="font-technical w-14 shrink-0 text-right text-sm tabular-nums" aria-live="polite">
-                {ws.minRunsFilter > 1 ? ws.minRunsFilter : m.observation_all()}
-              </span>
-            </div>
+            <Field.FieldLabel for="observation-domain">{m.observation_platform_error_domain()}</Field.FieldLabel>
+            <Select.Root
+              type="single"
+              value={draftDomain}
+              onValueChange={(value: string) => (draftDomain = value || 'all')}>
+              <Select.Trigger id="observation-domain" class="w-full">
+                {platformErrorDomainLabel(draftDomain)}
+              </Select.Trigger>
+              <Select.Content portalProps={{ to: inspectorLayout.portalTarget }}>
+                <Select.Group>
+                  {#each PLATFORM_ERROR_DOMAINS as domain (domain)}
+                    <Select.Item value={domain}>{platformErrorDomainLabel(domain)}</Select.Item>
+                  {/each}
+                </Select.Group>
+              </Select.Content>
+            </Select.Root>
           </Field.Field>
-        {/if}
-      </Field.FieldGroup>
+          {#if draftSubject}
+            <Field.Field>
+              <span class="font-technical text-xs wrap-anywhere">
+                {m.observation_platform_error_subject_filter({ subject: draftSubject })}
+              </span>
+              <Button variant="outline" onclick={() => (draftSubject = null)}>
+                {m.observation_platform_error_clear_subject_filter()}
+              </Button>
+            </Field.Field>
+          {/if}
+        </Field.FieldGroup>
+      {/if}
     </div>
     <Sheet.Footer>
-      <Button variant="ghost" onclick={() => ws.clearFilters()}>{m.observation_clear_filters()}</Button><Button
-        onclick={() => {
-          filterOpen = false
-          void ws.applyFilters()
-          void syncWorkerQuery(ws.workerFilter)
-        }}>
-        {m.observation_apply_filters()}
-      </Button>
+      <Button variant="ghost" onclick={clearFilters}>{m.observation_clear_filters()}</Button>
+      <Button onclick={applyFilters}>{m.observation_apply_filters()}</Button>
     </Sheet.Footer>
   </Sheet.Content>
 </Sheet.Root>
@@ -1340,10 +1429,16 @@ async function downloadBundle(): Promise<void> {
   background: var(--background);
   container: observation / inline-size;
 }
-/* 壳层壁纸自带渐变遮罩，只清除工作区和 XYFlow 的底色，不降低节点和连线的对比度。 */
-:global(html[data-background]:not([data-background='none'])) .wallpaper-canvas:not(:fullscreen) {
-  background: transparent;
+/* 壳层已遮罩壁纸，画布和列表只叠一层底色；原生全屏和窗口内全屏都用实色。 */
+:global(html[data-background]:not([data-background='none']))
+  .observation-workspace:not(.workspace-fullscreen, :fullscreen) {
+  background: color-mix(in oklab, var(--background) 24%, transparent);
   --xy-background-color: transparent;
+  --observation-tabs: color-mix(in oklab, var(--muted) 68%, transparent);
+  @supports (backdrop-filter: blur(12px)) {
+    --observation-header-opacity: 78%;
+    --observation-header-filter: blur(12px);
+  }
 }
 .workspace-toolbar {
   display: flex;
@@ -1355,7 +1450,7 @@ async function downloadBundle(): Promise<void> {
   gap: 0.75rem;
   flex-wrap: wrap;
   border-bottom: 1px solid var(--border);
-  padding-block: 0.5rem;
+  padding: 0.5rem 0.75rem;
 }
 .toolbar-tabs {
   display: flex;
@@ -1364,6 +1459,9 @@ async function downloadBundle(): Promise<void> {
   flex-wrap: wrap;
   align-items: center;
   gap: 0.5rem 0.75rem;
+}
+.toolbar-tabs :global([data-slot='tabs-list']) {
+  background-color: var(--observation-tabs, var(--muted));
 }
 .observation-workspace.workspace-fullscreen,
 .observation-workspace:fullscreen {
@@ -1430,6 +1528,35 @@ async function downloadBundle(): Promise<void> {
   min-height: 0;
   overflow: hidden;
 }
+/* 三类错误列表共用工作区外角；只处理结果表，不影响详情中的表格。 */
+.error-list-view :global(.desktop-table [data-slot='data-table-viewport']) {
+  --data-table-header-background: color-mix(in oklab, var(--muted) 45%, var(--background));
+  border: 0;
+  border-radius: 0;
+}
+.error-list-view :global(.desktop-table [data-slot='table-container']),
+.error-list-view :global(.mobile-list) {
+  border-radius: 0;
+}
+/* 只在吸顶表头合成一次底色，避免滚动时透出行文字或每个单元格重复叠色。 */
+.error-list-view :global(.desktop-table [data-slot='table-header']) {
+  background-color: color-mix(
+    in oklab,
+    var(--data-table-header-background) var(--observation-header-opacity, 100%),
+    transparent
+  );
+  backdrop-filter: var(--observation-header-filter, none);
+  box-shadow: 0 1px 0 var(--border);
+}
+.error-list-view :global(.desktop-table [data-slot='table-head']) {
+  background-color: transparent;
+}
+.error-list-view :global(.desktop-table :is(th, td):first-child) {
+  padding-inline-start: 0.75rem;
+}
+.error-list-view :global(.desktop-table :is(th, td):last-child) {
+  padding-inline-end: 0.75rem;
+}
 .canvas-stage[hidden],
 .error-list-view[hidden] {
   display: none;
@@ -1478,6 +1605,9 @@ async function downloadBundle(): Promise<void> {
   }
 }
 @container observation (width < 34rem) {
+  .workspace-toolbar {
+    padding-inline: 0;
+  }
   .workspace-toolbar :global(.window-controls > [data-slot='select-trigger']) {
     flex: 1 1 0;
   }

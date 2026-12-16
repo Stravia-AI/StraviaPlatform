@@ -614,7 +614,7 @@ test('configured Providers table shows available inventory, upstream activity an
   const zeta = table.getByRole('row', { name: /Zeta Service/ })
   await expect(table).not.toContainText('openai-compatible')
   await expect(zeta).toContainText('24h · Upstream requests: 4')
-  await expect(zeta).not.toContainText('errors')
+  await expect(zeta).not.toContainText(/errors/i)
   await expect(zeta.getByRole('link', { name: '1', exact: true })).toHaveAttribute(
     'href',
     '/admin/providers/zeta-provider?view=models',
@@ -626,7 +626,7 @@ test('configured Providers table shows available inventory, upstream activity an
     '/admin/providers/alpha-provider?view=models',
   )
   await expect(alpha).toContainText('Sync failed')
-  await expect(alpha).toContainText('Upstream errors: 2')
+  await expect(alpha).toContainText('Errors: 2')
   await expect(alpha).toContainText('$20.00 / mo')
   await expect(alpha).toContainText('2.50× value')
 
@@ -643,7 +643,12 @@ test('configured Providers table shows available inventory, upstream activity an
   await expect(page.getByRole('button', { name: 'Clear search and filters' })).toBeVisible()
   await search.fill('')
 
-  await page.getByRole('button', { name: 'Columns' }).click()
+  const header = page.locator('header').filter({ has: page.getByRole('heading', { level: 1 }) })
+  await expect(header.getByRole('status')).toHaveText('2 total')
+  await expect(page.getByRole('button', { name: 'Columns', exact: true })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Sort', exact: true })).toHaveCount(0)
+
+  await page.getByRole('button', { name: 'View', exact: true }).click()
   await page.getByRole('menuitemcheckbox', { name: 'Cost · 30 days' }).click()
   await expect(table.getByRole('columnheader', { name: /Cost · 30 days/ })).toHaveCount(0)
 
@@ -3646,8 +3651,20 @@ test('duplicate names retain independent activity, cost and actions after filter
     })
   })
   await page.goto('/admin/providers')
-  await page.getByRole('button', { name: 'Multiple available models 2' }).click()
-  await page.getByRole('button', { name: 'Sort', exact: true }).click()
+  const header = page.locator('header').filter({ has: page.getByRole('heading', { level: 1 }) })
+  await expect(header.getByRole('status')).toHaveText('3 total')
+  await expect(page.getByRole('button', { name: 'Multiple available models 2' })).toHaveCount(0)
+  await page.getByRole('button', { name: 'Filters', exact: true }).click()
+  const filterPanel = page.getByRole('dialog', { name: 'Filters' })
+  await filterPanel.getByRole('button', { name: 'Multiple available models 2' }).click()
+  await filterPanel.getByRole('button', { name: 'View results (2)' }).click()
+  await expect(filterPanel).toBeHidden()
+  await expect(page.getByRole('button', { name: 'Multiple available models 2' })).toHaveAttribute(
+    'aria-pressed',
+    'true',
+  )
+  await expect(header.getByRole('status')).toHaveText('2 / 3')
+  await page.getByRole('button', { name: 'View', exact: true }).click()
   await page.getByRole('menuitem', { name: 'Sort Protocol ascending' }).click()
   const table = page.getByRole('table', { name: 'Connected AI providers' })
   await expect(table.getByRole('row')).toHaveCount(3)
@@ -3655,10 +3672,10 @@ test('duplicate names retain independent activity, cost and actions after filter
   const second = table.getByRole('row').nth(2)
   await expect(first).toContainText('Upstream requests: 0')
   await expect(first).not.toContainText('$0.00')
-  await expect(second).toContainText('Upstream requests: —')
+  await expect(second).toContainText('24h · No upstream data')
   await expect(second).toContainText('$0.00')
   expect(spans.sort((a, b) => a - b)).toEqual([1, 30])
-  await page.getByRole('button', { name: 'Columns' }).click()
+  await page.getByRole('button', { name: 'View', exact: true }).click()
   await page.getByRole('menuitemcheckbox', { name: 'Cost · 30 days' }).click()
   await page.keyboard.press('Escape')
   await expect(first.getByRole('link', { name: '2', exact: true })).toHaveAttribute(

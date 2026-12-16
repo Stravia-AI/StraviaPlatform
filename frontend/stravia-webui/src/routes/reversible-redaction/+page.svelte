@@ -1134,17 +1134,13 @@ function selectMatch(match: CredentialMatch): void {
   border-bottom: 1px solid var(--border);
   padding: 0.5rem 0.75rem;
 }
-/* 工作区外框已提供边界：规则表贴边，分页器与表体以细线分隔。
- * 表格滚动条默认画在表格盒外侧，贴边后改为叠在表格内。 */
+/* 工作区外框已提供边界：规则表贴边，分页器与表体以细线分隔。 */
 .rules-panel :global([data-slot='data-table']) {
   gap: 0;
 }
 .rules-panel :global([data-slot='data-table-viewport']) {
   border: 0;
   border-radius: 0;
-}
-.rules-panel :global([data-scroll-area-scrollbar]) {
-  translate: none;
 }
 .rules-panel :global([data-slot='data-table-footer']) {
   border-top: 1px solid var(--border);

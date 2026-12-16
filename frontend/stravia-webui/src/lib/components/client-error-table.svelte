@@ -5,6 +5,7 @@ import { formatDuration, formatLogTime } from '#lib/format.js'
 import { getDataTableLabels } from '#lib/data-table-labels.js'
 import { clientErrorTypeLabel, clientErrorTypeTone, failureOriginLabel } from '#lib/observation-labels.js'
 import type { ClientErrorSummary } from '#lib/types.js'
+import ObservationErrorSummary from '#lib/components/observation-error-summary.svelte'
 import { Badge } from '#lib/components/ui/badge/index.js'
 import {
   DataTable,
@@ -129,14 +130,10 @@ const columns = helper.columns([
 {/snippet}
 
 {#snippet errorCell(request: ClientErrorSummary)}
-  <div class="min-w-0">
-    <span class="block truncate" title={request.error.message ?? request.error.code ?? undefined}>
-      {errorLabel(request)}
-    </span>
-    {#if request.error.status_code !== null}
-      <span class="font-technical text-xs text-muted-foreground">HTTP {request.error.status_code}</span>
-    {/if}
-  </div>
+  <ObservationErrorSummary
+    message={request.error.message}
+    code={request.error.code}
+    status={request.error.status_code} />
 {/snippet}
 
 <div class="client-error-table">

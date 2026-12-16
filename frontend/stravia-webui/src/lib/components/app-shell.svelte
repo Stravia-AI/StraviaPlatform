@@ -1086,9 +1086,7 @@ onMount(() => {
     padding-inline: env(safe-area-inset-left) env(safe-area-inset-right);
   }
 
-  /* 画布在工作区内滚动。Chromium 的 local 背景会扣掉两侧预留的滚动条宽度，右侧留下空带。 */
-  :global(html[data-background]:not([data-background='none']))
-    .shell-main:has(:global(.route-page[data-variant='canvas'])) {
+  :global(html[data-background='custom']) .shell-main:has(:global(.route-page[data-variant='canvas'])) {
     scrollbar-gutter: auto;
   }
 }
@@ -1143,6 +1141,19 @@ onMount(() => {
 
 :global(html.dark[data-background='custom']) .shell-wallpaper {
   --custom-veil: color-mix(in oklab, var(--background) 85%, transparent);
+}
+
+@media (width < 85rem) {
+  /* Chromium 会从 local 背景的绘制区域扣除两侧预留的滚动条，导致横幅右侧空出两条滚动条的宽度。 */
+  :global(html[data-background='winter']) .shell-main {
+    scrollbar-gutter: auto;
+  }
+
+  /* 内容宽度仍以外框为准；实际滚动条占用末端留白，不让长页面的内容向左偏移。 */
+  :global(html[data-background='winter']) .shell-main .shell-content {
+    margin-inline-start: var(--page-inset);
+    max-width: calc(100% - var(--page-inset));
+  }
 }
 
 /* Leave room for a full table viewport after the portrait, even with the navigation expanded. */

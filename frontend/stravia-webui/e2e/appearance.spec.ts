@@ -146,6 +146,58 @@ test('only the enabled winter scene loads, matching viewport and mode', async ({
   expect(scenes).toEqual(expected)
 })
 
+test('winter banner reaches the edge of the workspace and keeps scrolling content centered', async ({ page }) => {
+  await page.setViewportSize({ width: 1024, height: 800 })
+  await page.emulateMedia({ colorScheme: 'dark', reducedMotion: 'reduce' })
+  await page.addInitScript(() => {
+    localStorage.setItem('stravia-background', 'winter')
+    localStorage.setItem('stravia-sidebar-state', 'collapsed')
+  })
+  const scene = page.waitForResponse(/winter-mobile-dark.*\.webp$/)
+  await page.goto('/admin/providers')
+  const response = await scene
+  await response.finished()
+  const main = page.getByRole('main')
+  await expect(main.getByRole('heading', { level: 1 })).toBeVisible()
+  // 背景图即使被裁掉也会报告正确的 CSS 宽度；在圆角下方检查实际绘制的右边缘是否整条纯色。
+  const frame = (await main.boundingBox())!
+  const strip = await page.screenshot({
+    clip: { x: frame.x + frame.width - 6, y: frame.y + 16, width: 4, height: 56 },
+    scale: 'css',
+  })
+  const hasDetail = await page.evaluate(async (png) => {
+    const image = new Image()
+    image.src = `data:image/png;base64,${png}`
+    await image.decode()
+    const ctx = document.createElement('canvas').getContext('2d')!
+    ctx.drawImage(image, 0, 0)
+    const pixels = ctx.getImageData(0, 0, image.width, image.height).data
+    return pixels.some((value, i) => value !== pixels[i % 4])
+  }, strip.toString('base64'))
+  expect(hasDetail).toBe(true)
+
+  await page.goto('/admin/settings')
+  await expect(page.locator('#currency')).toBeVisible()
+  for (const width of [1024, 390]) {
+    await page.setViewportSize({ width, height: 650 })
+    await expect
+      .poll(() =>
+        main.evaluate((node) => {
+          const outer = node.getBoundingClientRect()
+          const inner = node.firstElementChild!.getBoundingClientRect()
+          node.scrollTop = node.scrollHeight
+          return [
+            inner.left - outer.left,
+            outer.right - inner.right,
+            node.scrollWidth - node.clientWidth,
+            node.scrollTop > 0,
+          ]
+        }),
+      )
+      .toEqual([16, 16, 0, true])
+  }
+})
+
 function contrastIssues(target: 'palette' | 'focus'): string[] {
   const style = getComputedStyle(document.documentElement)
   const canvas = document.createElement('canvas')

@@ -1354,18 +1354,19 @@ $effect(() => {
         {/if}
       </Table.Root>
     </ScrollArea.Viewport>
+    <!-- 透明边框也可拖动；悬停时只加粗滑块，不改变轨道尺寸和滚动位置。 -->
     <ScrollArea.Scrollbar
       orientation="vertical"
-      class="z-30 flex w-2.5 translate-x-full touch-none select-none p-0.5"
+      class="z-30 flex w-2 touch-none py-1 select-none"
       style={stickyHeader ? `margin-top:${headerBlockHeight}px` : undefined}>
-      <ScrollArea.Thumb class="relative flex-1 rounded-full bg-muted-foreground/40 hover:bg-muted-foreground/70" />
+      <ScrollArea.Thumb
+        class="relative flex-1 rounded-full border-x-2 border-transparent bg-muted-foreground/35 bg-clip-padding hover:border-x hover:bg-muted-foreground/65 active:bg-muted-foreground/80" />
     </ScrollArea.Scrollbar>
-    <ScrollArea.Scrollbar
-      orientation="horizontal"
-      class="z-30 flex h-2.5 flex-col translate-y-full touch-none select-none p-0.5">
-      <ScrollArea.Thumb class="relative flex-1 rounded-full bg-muted-foreground/40 hover:bg-muted-foreground/70" />
+    <ScrollArea.Scrollbar orientation="horizontal" class="z-30 flex h-2 touch-none flex-col px-1 select-none">
+      <ScrollArea.Thumb
+        class="relative flex-1 rounded-full border-y-2 border-transparent bg-muted-foreground/35 bg-clip-padding hover:border-y hover:bg-muted-foreground/65 active:bg-muted-foreground/80" />
     </ScrollArea.Scrollbar>
-    <ScrollArea.Corner class="translate-x-full translate-y-full" />
+    <ScrollArea.Corner />
     {#if loading}
       <div
         class="absolute inset-0 z-40 grid place-items-center rounded-[inherit] bg-background/70"

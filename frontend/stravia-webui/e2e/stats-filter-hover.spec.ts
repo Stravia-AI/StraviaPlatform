@@ -756,6 +756,8 @@ test('horizontally scrolling a side-by-side stats table keeps the scrollbar thum
 
   const barBox = (await bar.boundingBox())!
   const initialThumbBox = (await thumb.boundingBox())!
+  const viewportBox = (await viewport.boundingBox())!
+  expect(barBox.y + barBox.height).toBeLessThanOrEqual(viewportBox.y + viewportBox.height + 0.5)
   // 滑块宽度按可视比例计算，不应被横向 flex-1 拉满整条轨道。
   expect(initialThumbBox.width).toBeLessThan(barBox.width - 10)
   expect(initialThumbBox.height).toBeGreaterThanOrEqual(4)

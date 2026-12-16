@@ -7,6 +7,7 @@ import { renderSnippet } from '@tanstack/svelte-table'
 import ExternalLinkIcon from '@lucide/svelte/icons/external-link'
 import MoreHorizontalIcon from '@lucide/svelte/icons/more-horizontal'
 import PlusIcon from '@lucide/svelte/icons/plus'
+import ResourceCount from '#lib/components/resource-count.svelte'
 import ResourceToolbar from '#lib/components/resource-toolbar.svelte'
 import ResourceNoResults from '#lib/components/resource-no-results.svelte'
 import { createResourceSearch, enabledFilter, type ResourceFilter } from '#lib/resource-search.svelte.js'
@@ -16,6 +17,7 @@ import { isResourceConflictError } from '#lib/auth.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { getDataTableLabels } from '#lib/data-table-labels.js'
 import { experimentalFeatures } from '#lib/experimental-features.svelte.js'
+import { formatNumber } from '#lib/format.js'
 import { effectiveModelDisplayName, routePurposeLabels, sortLogicalModels } from '#lib/logical-model.js'
 import { formatSpecificationTokens } from '#lib/model-specification.js'
 import { openExternalUrl } from '#lib/open-external.js'
@@ -39,7 +41,6 @@ import { Button } from '#lib/components/ui/button/index.js'
 import {
   DataTable,
   createDataTableColumnHelper,
-  type DataTableCellContext,
   type DataTableController,
   type DataTableRowPointerEvent,
 } from '#lib/components/ui/data-table/index.js'
@@ -66,7 +67,12 @@ const mediaUnderstandingQuery = createQuery(() => ({
   queryFn: admin.mediaUnderstanding.get,
 }))
 
-let table = $state<DataTableController<Route>>()
+type ModelRow = { model: Route; requests: number | undefined; destination: ReturnType<typeof summarizeModel> }
+let table = $state<DataTableController<ModelRow>>()
+let tableWidth = $state(0)
+let columnVisibility = $state<Record<string, boolean>>({ model_id: false, is_enabled: false })
+const statusWidth = 92
+const comparisonWidth = $derived(tableWidth - (columnVisibility.is_enabled ? statusWidth : 0))
 let deleteTarget = $state<Route>()
 let deleteOpen = $state(false)
 let actingModelId = $state<string>()
@@ -88,7 +94,7 @@ const requestsQuery = createQuery(() => ({
 }))
 const requests = $derived(
   new Map(
-    (requestsQuery.data ?? []).flatMap((row) =>
+    (requestsQuery.isError ? [] : (requestsQuery.data ?? [])).flatMap((row) =>
       row.model_id && !row.deleted ? [[row.model_id, row.request_count] as const] : [],
     ),
   ),
@@ -99,11 +105,15 @@ const search = createResourceSearch({
   text: modelSearchText,
   filters: modelFilters,
 })
-const visibleModels = $derived(
+// 表格会缓存访问器的排序值；统计或目标状态晚到时，行数据也必须更新。
+const modelRows = $derived(
+  search.rows.map((model) => ({ model, requests: requests.get(model.id), destination: destinationState(model) })),
+)
+const visibleRows = $derived(
   table
     ?.getTable()
     .getCenterRows()
-    .map((row) => row.original) ?? search.rows,
+    .map((row) => row.original) ?? modelRows,
 )
 // 只有一个供应商时直接进入它的模型清单；否则先到供应商列表选择。
 const providerModelsHref = $derived(
@@ -130,70 +140,83 @@ const modelTableLabels = $derived({
   search: m.models_table_search(),
   noResults: m.models_table_no_results(),
 })
-const modelColumnHelper = createDataTableColumnHelper<Route>()
-
-const modelColumns = modelColumnHelper.columns([
-  modelColumnHelper.accessor((model) => effectiveModelDisplayName(model), {
-    id: 'display-name',
-    header: () => m.models_display_name(),
-    cell: (context) => renderSnippet(modelDisplayNameCell, context),
-    meta: { label: () => m.models_display_name(), width: 'fill' },
-    size: 222,
-    enableHiding: false,
-  }),
-  // 客户端 ID 与展示名联读，保留按 ID 单独排序。
-  modelColumnHelper.accessor('model_id', {
-    header: () => m.models_client_model_id(),
-    meta: { label: () => m.models_client_model_id() },
-    enableHiding: false,
-  }),
-  modelColumnHelper.accessor((model) => destinationState(model).severity, {
-    id: 'destinations',
-    header: () => m.models_destinations(),
-    cell: (context) => renderSnippet(modelDestinations, context.row.original),
-    meta: { label: () => m.models_destinations(), width: 'fill' },
-    size: 250,
-  }),
-  modelColumnHelper.display({
-    id: 'purpose',
-    header: () => m.route_purpose_label(),
-    cell: (context) => renderSnippet(purposeState, context.row.original),
-    enableSorting: false,
-    meta: { label: () => m.route_purpose_label(), width: 'compact' },
-    size: 76,
-  }),
-  modelColumnHelper.accessor('context_window', {
-    header: () => m.model_specification_context(),
-    cell: (context) => renderSnippet(modelContext, context.row.original),
-    meta: { label: () => m.model_specification_context(), align: 'end', width: 'compact' },
-    size: 92,
-  }),
-  modelColumnHelper.accessor('is_enabled', {
-    header: () => m.common_status(),
-    cell: (context) => renderSnippet(modelStatus, context.row.original),
-    meta: { label: () => m.common_status(), width: 'compact' },
-    size: 92,
-  }),
-  modelColumnHelper.display({
-    id: 'actions',
-    header: () => m.common_actions(),
-    cell: (context) => renderSnippet(modelActionsCell, context),
-    enableHiding: false,
-    enableSorting: false,
-    meta: { label: () => m.common_actions(), align: 'end', exportable: false, width: 'compact' },
-    size: 60,
-  }),
-])
+const modelColumnHelper = createDataTableColumnHelper<ModelRow>()
+const modelColumns = $derived(
+  modelColumnHelper.columns([
+    modelColumnHelper.accessor(({ model }) => effectiveModelDisplayName(model), {
+      id: 'display-name',
+      header: () => m.common_model(),
+      cell: (context) => renderSnippet(modelDisplayNameCell, context.row.original.model),
+      meta: { label: () => m.common_model(), width: 'fill' },
+      size: 148,
+      enableHiding: false,
+    }),
+    // 客户端 ID 与展示名联读，保留按 ID 单独排序。
+    modelColumnHelper.accessor(({ model }) => model.model_id, {
+      id: 'model_id',
+      header: () => m.models_client_model_id(),
+      meta: { label: () => m.models_client_model_id() },
+      enableHiding: false,
+    }),
+    modelColumnHelper.accessor(({ destination }) => destination.severity, {
+      id: 'destinations',
+      header: () => m.models_destinations(),
+      cell: (context) => renderSnippet(modelDestinations, context.row.original),
+      meta: { label: () => m.models_destinations() },
+      size: Math.max(158, comparisonWidth * 0.25),
+      sortDescFirst: true,
+    }),
+    modelColumnHelper.display({
+      id: 'purpose',
+      header: () => m.models_purpose_input(),
+      cell: (context) => renderSnippet(purposeAndInput, context.row.original.model),
+      enableSorting: false,
+      meta: { label: () => m.models_purpose_input() },
+      size: Math.max(110, comparisonWidth * 0.18),
+    }),
+    modelColumnHelper.accessor('requests', {
+      header: () => m.models_requests_column(),
+      cell: (context) => renderSnippet(requestCount, context.row.original.requests),
+      meta: { label: () => m.models_requests_column(), align: 'end' },
+      sortUndefined: 'last',
+      sortDescFirst: true,
+      size: Math.max(100, comparisonWidth * 0.14),
+    }),
+    modelColumnHelper.accessor(({ model }) => model.context_window, {
+      id: 'context_window',
+      header: () => m.model_specification_context(),
+      cell: (context) => renderSnippet(modelContext, context.row.original.model),
+      meta: { label: () => m.model_specification_context(), align: 'end' },
+      size: Math.max(82, comparisonWidth * 0.12),
+    }),
+    modelColumnHelper.accessor(({ model }) => model.is_enabled, {
+      id: 'is_enabled',
+      header: () => m.common_status(),
+      cell: (context) => renderSnippet(modelStatus, context.row.original.model),
+      meta: { label: () => m.common_status() },
+      size: statusWidth,
+    }),
+    modelColumnHelper.display({
+      id: 'actions',
+      header: () => '',
+      cell: (context) => renderSnippet(modelActionsCell, context.row.original.model),
+      enableHiding: false,
+      enableSorting: false,
+      meta: { label: () => m.common_actions(), align: 'end', exportable: false, width: 'compact' },
+      size: 48,
+    }),
+  ]),
+)
 
 function purposeLabel(model: Route): string {
   return model.purpose ? routePurposeLabels[model.purpose]() : m.route_purpose_missing()
 }
 
 const destinationOptions = $derived({
-  available: { id: 'available', label: m.resource_available(), tone: 'healthy' },
-  partial: { id: 'partial', label: m.resource_partial(), tone: 'warning' },
-  fallback: { id: 'fallback', label: m.resource_fallback(), tone: 'warning' },
   unavailable: { id: 'unavailable', label: m.resource_unavailable(), tone: 'error', quick: true },
+  partial: { id: 'partial', label: m.resource_partial(), tone: 'warning', quick: true },
+  fallback: { id: 'fallback', label: m.resource_fallback(), tone: 'warning' },
+  available: { id: 'available', label: m.resource_available(), tone: 'healthy' },
   none: { id: 'none', label: m.resource_no_targets(), tone: 'neutral' },
   unknown: { id: 'unknown', label: m.resource_unknown_targets(), tone: 'neutral' },
   failed: { id: 'failed', label: m.models_target_status_failed(), tone: 'neutral' },
@@ -219,7 +242,7 @@ function summarizeModel(model: Route) {
   }
   if (!enabled || missing || failed) {
     const option = !enabled ? destinationOptions.none : failed ? destinationOptions.failed : destinationOptions.unknown
-    return { ...option, severity: -1, details: '' }
+    return { ...option, severity: -1, details: '', ratio: '', text: option.label }
   }
   const summary = summarizeRouteDestinations(model, providers, workers)
   const severity = routeDestinationSeverity(summary)
@@ -231,7 +254,8 @@ function summarizeModel(model: Route) {
     : mismatch
       ? m.route_purpose_mismatch()
       : ''
-  return { ...option, severity, details, label: enabled > 1 ? `${option.label} ${available}/${enabled}` : option.label }
+  const ratio = enabled > 1 ? `${available}/${enabled}` : ''
+  return { ...option, severity, details, ratio, text: ratio ? `${option.label} ${ratio}` : option.label }
 }
 
 const summaries = $derived(new Map(models.map((model) => [model.id, summarizeModel(model)])))
@@ -258,16 +282,14 @@ function modelFilters(): ResourceFilter<Route>[] {
     {
       id: 'targets',
       label: m.resource_targets(),
-      options: Object.values(destinationOptions).filter(
-        (option) => option.id === 'unavailable' || states.has(option.id),
-      ),
+      options: Object.values(destinationOptions).filter((option) => states.has(option.id)),
       values: (model) => destinationState(model).id,
     },
     {
       id: 'input',
       label: m.resource_input(),
       options: [
-        { id: 'image', label: m.resource_images(), quick: true },
+        { id: 'image', label: m.resource_images() },
         { id: 'text', label: m.resource_text_only() },
       ],
       values: inputCapability,
@@ -306,7 +328,7 @@ function modelSearchText(model: Route): string {
     model.is_enabled ? m.common_enabled_status() : m.common_disabled_status(),
     model.purpose,
     purposeLabel(model),
-    destinationState(model).label,
+    destinationState(model).text,
     model.context_window,
     model.context_window == null ? '' : formatSpecificationTokens(model.context_window),
     inputCapability(model) === 'image'
@@ -337,7 +359,7 @@ function modelSearchText(model: Route): string {
   return fields.join(' ')
 }
 
-function getModelRowId(model: Route): string {
+function getModelRowId({ model }: ModelRow): string {
   return model.id
 }
 
@@ -376,8 +398,8 @@ function openModel(model: Route, event: MouseEvent): void {
   void goto(resolve(modelPath(model)))
 }
 
-function handleModelTableRowClick({ event, original }: DataTableRowPointerEvent<Route>): void {
-  openModel(original, event)
+function handleModelTableRowClick({ event, original }: DataTableRowPointerEvent<ModelRow>): void {
+  openModel(original.model, event)
 }
 
 function askDelete(model: Route): void {
@@ -499,16 +521,39 @@ async function retryConflictDelete(): Promise<void> {
   <TechnicalValue value={model.model_id} copyable class="wrap-anywhere whitespace-normal text-muted-foreground" />
 {/snippet}
 
-{#snippet modelDisplayNameCell(context: DataTableCellContext<Route>)}
-  {@const model = context.row.original}
-  <div class="flex items-start gap-2">
+{#snippet modelDisplayNameCell(model: Route)}
+  <div class="flex items-center gap-2">
     <ModelMark modelId={model.model_id} />
-    <div class="min-w-0">{@render modelName(model)}{@render modelId(model)}</div>
+    <div class="min-w-0">
+      <div class="flex flex-wrap items-center gap-x-2">
+        {@render modelName(model)}
+        {#if !model.is_enabled && !columnVisibility.is_enabled}{@render modelStatus(model)}{/if}
+      </div>
+      {@render modelId(model)}
+    </div>
   </div>
 {/snippet}
 
 {#snippet purposeState(model: Route)}
   <span class={['block text-xs font-medium', !model.purpose && 'text-warning']}>{purposeLabel(model)}</span>
+{/snippet}
+
+{#snippet purposeAndInput(model: Route)}
+  {@const capability = inputCapability(model)}
+  <div class="flex flex-col gap-1 text-xs">
+    {@render purposeState(model)}
+    {#if capability}
+      <span class="text-muted-foreground">
+        {capability === 'image' ? m.models_image_input() : m.models_text_input()}
+      </span>
+    {/if}
+  </div>
+{/snippet}
+
+{#snippet requestCount(count: number | undefined)}
+  <span class="font-technical tabular-nums" class:text-muted-foreground={count == null}>
+    {count == null ? '—' : formatNumber(count)}
+  </span>
 {/snippet}
 
 {#snippet modelContext(model: Route)}
@@ -519,28 +564,21 @@ async function retryConflictDelete(): Promise<void> {
   </span>
 {/snippet}
 
-{#snippet modelDestinations(model: Route)}
-  {@const state = destinationState(model)}
-  {@const capability = inputCapability(model)}
-  {@const count = requestsQuery.isError ? undefined : requests.get(model.id)}
-  <div class="flex min-w-0 flex-col items-start gap-1.5 text-xs">
-    <a
-      href={resolve(modelPath(model))}
-      aria-label={`${state.label} · ${model.model_id}`}
-      class="flex max-w-full flex-wrap items-center justify-start! gap-x-2 tabular-nums hover:underline">
+{#snippet modelDestinations(row: ModelRow)}
+  {@const state = row.destination}
+  <a
+    href={resolve(modelPath(row.model))}
+    aria-label={`${state.text} · ${row.model.model_id}`}
+    class="flex max-w-full flex-col items-start gap-0.5 text-xs tabular-nums hover:underline">
+    <span
+      class="flex max-w-full items-center justify-between gap-2"
+      class:partial={state.id === 'partial'}
+      class:with-ratio={state.ratio}>
       <StatusIndicator compact label={state.label} tone={state.tone} />
-      {#if state.details}<span class="border-s ps-2 text-muted-foreground">{state.details}</span>{/if}
-    </a>
-    {#if capability || count != null}
-      <span class="text-muted-foreground tabular-nums">
-        {#if capability}{capability === 'image'
-            ? m.models_image_input()
-            : m.models_text_input()}{/if}{#if capability && count != null}<span class="mx-1">
-            ·
-          </span>{/if}{#if count != null}{m.models_requests_day({ count })}{/if}
-      </span>
-    {/if}
-  </div>
+      {#if state.ratio}<span class="min-w-10 text-end font-technical whitespace-nowrap">&nbsp;{state.ratio}</span>{/if}
+    </span>
+    {#if state.details}<span class="text-muted-foreground">{state.details}</span>{/if}
+  </a>
 {/snippet}
 
 {#snippet modelStatus(model: Route)}
@@ -550,12 +588,16 @@ async function retryConflictDelete(): Promise<void> {
     tone={model.is_enabled ? 'healthy' : 'neutral'} />
 {/snippet}
 
-{#snippet modelActionsCell(context: DataTableCellContext<Route>)}
-  <div class="flex justify-end gap-1">{@render modelActions(context.row.original)}</div>
+{#snippet modelActionsCell(model: Route)}
+  <div class="flex justify-end gap-1">{@render modelActions(model)}</div>
 {/snippet}
 
-<RoutePage variant="table" resource="list" empty={resourcesEmpty}>
-  <PageHeader title={m.common_models()} actions={pageActions} />
+{#snippet modelCount()}
+  {#if models.length}<ResourceCount {search} />{/if}
+{/snippet}
+
+<RoutePage variant="table" resource="comparison" empty={resourcesEmpty}>
+  <PageHeader title={m.common_models()} meta={modelCount} actions={pageActions} />
 
   <section
     class={['route-section gap-3', !resourcesEmpty && 'route-table-workspace']}
@@ -638,29 +680,36 @@ async function retryConflictDelete(): Promise<void> {
         {search}
         {table}
         columns="compact"
+        unifiedView
         label={m.models_table_search()}
         placeholder={m.resource_model_placeholder()} />
       {#snippet empty()}<ResourceNoResults {search} />{/snippet}
-      <div class="route-desktop-table model-table min-h-0 flex-1">
+      <div bind:clientWidth={tableWidth} class="route-desktop-table model-table min-h-0 flex-1">
         <DataTable
           workbench
           stickyHeader
           bind:this={table}
-          data={search.rows}
+          data={modelRows}
           {empty}
           columns={modelColumns}
           labels={modelTableLabels}
           getRowId={getModelRowId}
           ariaLabel={m.models_configured_models()}
           size="small"
-          columnVisibility={{ model_id: false }}
+          bind:columnVisibility
+          onStateRestore={() => {
+            // 旧视图未手动切换过状态列时，保存的可见性中没有该字段。
+            columnVisibility.is_enabled ??= false
+          }}
           sortMode="multiple"
           resizableColumns
           stateKey="stravia:models:table-v2"
           onRowClick={handleModelTableRowClick} />
       </div>
       <div class="route-mobile-list model-list">
-        {#each visibleModels as model (model.id)}
+        {#each visibleRows as row (row.model.id)}
+          {@const model = row.model}
+          {@const capability = inputCapability(model)}
           <div class="route-mobile-row gap-y-1!">
             <div class="flex min-w-0 items-center gap-2 text-sm">
               <ModelMark modelId={model.model_id} />
@@ -679,7 +728,17 @@ async function retryConflictDelete(): Promise<void> {
                   <dd>{@render modelContext(model)}</dd>
                 </div>
               </dl>
-              {@render modelDestinations(model)}
+              {@render modelDestinations(row)}
+              {#if capability || row.requests != null}
+                <div class="flex flex-wrap gap-x-2 text-xs text-muted-foreground tabular-nums">
+                  {#if capability}<span>
+                      {capability === 'image' ? m.models_image_input() : m.models_text_input()}
+                    </span>{/if}
+                  {#if row.requests != null}<span>
+                      {m.models_requests_day({ count: formatNumber(row.requests) })}
+                    </span>{/if}
+                </div>
+              {/if}
             </div>
           </div>
         {:else}
@@ -756,6 +815,17 @@ async function retryConflictDelete(): Promise<void> {
   onRetry={retryConflictDelete} />
 
 <style>
+.with-ratio {
+  width: 11rem;
+}
+:global(html[lang^='zh']) .with-ratio {
+  width: 8rem;
+}
+
+.partial :global(.route-status) {
+  color: var(--foreground);
+}
+
 /* 模型 ID 与名称合列后，在窄桌面仍能完整比较目标状态。 */
 @container route-page (width >= 48rem) {
   .model-table {

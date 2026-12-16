@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test'
+import { expect, test, type Locator, type Page } from '@playwright/test'
 import { prepareApp } from './prepare-app'
 
 const providers = ['OpenAI', 'Anthropic · Claude Code Pro', 'DeepSeek', 'Google Gemini', 'Local Ollama'].map(
@@ -139,7 +139,7 @@ test.beforeEach(async ({ page }) => {
 async function capture(page: Page, name: string) {
   if (name === 'desktop-providers' || name === 'desktop-models') {
     const input = page.getByRole('group', { name: /搜索模型|搜索供应商/ })
-    const quick = page.getByRole('button', { name: /支持图片 4|有上游错误 2/ })
+    const quick = page.getByRole('button', { name: /目标不可用 1|有上游错误 2/ })
     expect((await input.boundingBox())?.height).toBeCloseTo(32, 0)
     expect((await quick.boundingBox())?.height).toBeCloseTo(26, 0)
   }
@@ -151,10 +151,34 @@ async function capture(page: Page, name: string) {
 test('resource filters count other groups and retain a removable zero match', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 })
   await page.goto('/admin/models')
+  const header = page.locator('header').filter({ has: page.getByRole('heading', { level: 1 }) })
+  const countStatus = header.getByRole('status')
   const input = page.getByRole('textbox', { name: /搜索模型/ })
   await expect(input).toBeVisible()
-  await expect(page.getByRole('button', { name: '支持图片 4' })).toBeVisible()
-  await expect(page.getByRole('row', { name: /Claude Sonnet/ })).toContainText('近 24 小时 423 次请求')
+  await expect(countStatus).toHaveText('共 6 项')
+  await expect(page.getByRole('status').filter({ hasText: '共 6 项' })).toHaveCount(1)
+  await expect(page.getByRole('button', { name: '视图', exact: true })).toBeVisible()
+  await expect(page.getByRole('button', { name: '列', exact: true })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: '排序', exact: true })).toHaveCount(0)
+  const unavailableChip = page.getByRole('button', { name: '目标不可用 1' })
+  const partialChip = page.getByRole('button', { name: '部分可用 1' })
+  const longContextChip = page.getByRole('button', { name: '≥ 200K 3' })
+  await expect(unavailableChip).toBeVisible()
+  await expect(partialChip).toBeVisible()
+  await expect(longContextChip).toBeVisible()
+  await expect(page.getByRole('button', { name: /^支持图片/ })).toHaveCount(0)
+  const [unavailableBox, partialBox, longBox] = await Promise.all([
+    unavailableChip.boundingBox(),
+    partialChip.boundingBox(),
+    longContextChip.boundingBox(),
+  ])
+  expect(unavailableBox!.x).toBeLessThan(partialBox!.x)
+  expect(partialBox!.x).toBeLessThan(longBox!.x)
+  const sonnet = page.getByRole('row', { name: /Claude Sonnet/ })
+  await expect(sonnet.getByRole('cell').nth(2)).toContainText('对话推理')
+  await expect(sonnet.getByRole('cell').nth(2)).toContainText('文本、图片输入')
+  await expect(sonnet.getByRole('cell').nth(3)).toHaveText('423')
+  await expect(sonnet).not.toContainText('近 24 小时')
   await capture(page, 'desktop-models')
   await page.keyboard.press('/')
   await expect(input).toBeFocused()
@@ -194,7 +218,7 @@ test('resource filters count other groups and retain a removable zero match', as
   await page.keyboard.press('Escape')
   await expect(panel).toBeHidden()
   await expect(input).toHaveValue('Claude')
-  await expect(page.getByRole('button', { name: '支持图片 2' })).toHaveAttribute('aria-pressed', 'false')
+  await expect(page.getByRole('button', { name: /^支持图片/ })).toHaveCount(0)
 })
 test('model marks follow calling IDs, not display names or relay providers, at both widths', async ({ page }) => {
   const data = ['gpt-6.3-astra', 'openrouter/Claude-Sonnet-4.5', 'fast', 'gemini-3-pro'].map((model_id, index) => ({
@@ -233,10 +257,12 @@ test('model status and client ID lead to independent actions even in a short wor
   })
   await page.setViewportSize({ width: 1090, height: 760 })
   await page.goto('/admin/models')
+  const header = page.locator('header').filter({ has: page.getByRole('heading', { level: 1 }) })
   const llama = page.getByRole('row', { name: /Llama 3.3/ })
   await expect(llama).toContainText('目标不可用')
-  await expect(llama).toContainText('已启用')
-  await expect(llama).toContainText('近 24 小时 81 次请求')
+  await expect(llama).not.toContainText('已启用')
+  await expect(llama.getByRole('cell').nth(3)).toHaveText('81')
+  await expect(llama).not.toContainText('近 24 小时')
   await expect(llama).toBeInViewport({ ratio: 1 })
   await expect(page.getByRole('row', { name: /DeepSeek/ })).toContainText('后备可用 1/2')
   await expect(page.getByRole('table')).not.toContainText(/Anthropic|legacy|Local Ollama/)
@@ -248,7 +274,7 @@ test('model status and client ID lead to independent actions even in a short wor
   const panel = page.getByRole('dialog', { name: '筛选' })
   await panel.getByRole('button', { name: '部分可用 1' }).click()
   await panel.getByRole('button', { name: '查看 1 项' }).click()
-  await expect(page.getByText('1 / 6 项')).toBeVisible()
+  await expect(header.getByRole('status')).toHaveText('1 / 6 项')
   const sonnet = page.getByRole('row', { name: /Claude Sonnet/ })
   await sonnet.getByRole('button', { name: '复制完整值' }).click()
   await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe('claude-sonnet-4.5')
@@ -269,8 +295,8 @@ test('model status and client ID lead to independent actions even in a short wor
   await expect(llama).toBeVisible()
   await expect(sonnet).toBeHidden()
   await page.getByRole('button', { name: '目标不可用 1' }).click()
-  await page.getByRole('button', { name: '排序', exact: true }).click()
-  await page.getByRole('menuitem', { name: '按目标状态与能力降序排列' }).click()
+  await page.getByRole('button', { name: '视图', exact: true }).click()
+  await page.getByRole('menuitem', { name: '按目标可用性降序排列' }).click()
   const rows = page.getByRole('row')
   await expect(rows.nth(1)).toContainText('Llama')
   await expect(rows.nth(2)).toContainText('DeepSeek')
@@ -343,16 +369,32 @@ test('mixed backends count only enabled targets and never turn missing stats int
     }),
   )
   await page.goto('/admin/models')
+  await expect(page.getByRole('button', { name: /^目标不可用|^部分可用/ })).toHaveCount(0)
   const first = page.getByRole('row', { name: /Opus/ })
   await expect(first).toContainText('后备可用 1/2')
-  await expect(first).not.toContainText(/engine-x|Hidden node|private-engine-model|shadow|近 24 小时/)
+  await expect(first.getByRole('cell').nth(3)).toHaveText('—')
+  await expect(first).not.toContainText(/engine-x|Hidden node|private-engine-model|shadow|近 24 小时|\b18\b/)
   const second = page.getByRole('row', { name: /Sonnet/ })
-  await expect(second).toContainText('近 24 小时 0 次请求')
+  await expect(second.getByRole('cell').nth(3)).toHaveText('0')
+  await expect(second).not.toContainText('近 24 小时')
   await expect(second).toContainText('无启用目标')
-  await expect(page.getByRole('row', { name: /DeepSeek/ })).toContainText('目标状态未知')
+  const third = page.getByRole('row', { name: /DeepSeek/ })
+  await expect(third).toContainText('目标状态未知')
+  await expect(third.getByRole('cell').nth(3)).toHaveText('—')
   await page.getByRole('textbox', { name: /搜索模型/ }).fill('engine-x hidden node shadow')
   await expect(first).toBeVisible()
   await expect(second).toBeHidden()
+  await page.getByRole('button', { name: '清除搜索', exact: true }).click()
+  await page.setViewportSize({ width: 390, height: 844 })
+  await expect(page.locator('.model-list .route-mobile-row', { hasText: 'Claude Sonnet 4.5' })).toContainText(
+    '近 24 小时 0 次请求',
+  )
+  await expect(page.locator('.model-list .route-mobile-row', { hasText: 'Claude Opus 4.6' })).not.toContainText(
+    '近 24 小时',
+  )
+  await expect(page.locator('.model-list .route-mobile-row', { hasText: 'DeepSeek V3.2' })).not.toContainText(
+    '近 24 小时',
+  )
 })
 
 test('failed provider query preserves models and separates unknown, failed and unavailable targets', async ({
@@ -370,11 +412,99 @@ test('failed provider query preserves models and separates unknown, failed and u
   await expect(llama).toContainText('目标状态未知')
   gate.resolve()
   await expect(llama).toContainText('目标状态读取失败')
-  await expect(page.getByRole('button', { name: '目标不可用 0' })).toBeVisible()
+  await expect(page.getByRole('button', { name: /^目标不可用/ })).toHaveCount(0)
   failed = false
   await page.getByRole('button', { name: '重试', exact: true }).click()
   await expect(llama).toContainText('目标不可用')
   await expect(page.getByRole('button', { name: '目标不可用 1' })).toBeVisible()
+})
+
+test('async model request stats sort descending first with missing last and restore hidden Status column', async ({
+  page,
+}) => {
+  const statsGate = Promise.withResolvers<void>()
+  const subset = models.slice(0, 4).map((model, index) => (index === 1 ? { ...model, is_enabled: false } : model))
+  await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: subset } }))
+  await page.route('**/api/v1/stats/models**', async (route) => {
+    await statsGate.promise
+    await route.fulfill({
+      json: {
+        data: [
+          { model_id: subset[0].id, deleted: false, request_count: 423 },
+          { model_id: subset[1].id, deleted: false, request_count: 1250 },
+          { model_id: subset[2].id, deleted: false, request_count: 0 },
+        ],
+      },
+    })
+  })
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.goto('/admin/models')
+
+  const table = page.getByRole('table')
+  for (const heading of ['模型', '目标可用性', '用途 / 输入', '24h 请求', '上下文']) {
+    await expect(table.getByRole('columnheader', { name: new RegExp(heading) })).toHaveText(heading)
+  }
+  await expect(table.getByRole('columnheader', { name: /状态/ })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: /^目标不可用/ })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: '部分可用 1' })).toBeVisible()
+
+  const opus = table.getByRole('row', { name: /Claude Opus/ })
+  const sonnet = table.getByRole('row', { name: /Claude Sonnet/ })
+  const deepseek = table.getByRole('row', { name: /DeepSeek/ })
+  const gpt = table.getByRole('row', { name: /GPT-5\.4/ })
+  for (const row of [opus, sonnet, deepseek, gpt]) {
+    await expect(row.getByRole('cell').nth(3)).toHaveText('—')
+  }
+  await expect(sonnet.getByRole('cell').nth(0)).toContainText('已禁用')
+  await expect(opus).not.toContainText(/已启用|已禁用/)
+
+  statsGate.resolve()
+  await expect(sonnet.getByRole('cell').nth(3)).toHaveText('1,250')
+  await expect(opus.getByRole('cell').nth(3)).toHaveText('423')
+  await expect(deepseek.getByRole('cell').nth(3)).toHaveText('0')
+  await expect(gpt.getByRole('cell').nth(3)).toHaveText('—')
+
+  await table.getByRole('button', { name: '按24h 请求降序排列' }).click()
+  const rows = table.getByRole('row')
+  await expect(rows.nth(1)).toContainText('Claude Sonnet 4.5')
+  await expect(rows.nth(2)).toContainText('Claude Opus 4.6')
+  await expect(rows.nth(3)).toContainText('DeepSeek V3.2')
+  await expect(rows.nth(4)).toContainText('GPT-5.4')
+
+  await table.getByRole('button', { name: '按24h 请求升序排列' }).click()
+  await expect(rows.nth(1)).toContainText('DeepSeek V3.2')
+  await expect(rows.nth(2)).toContainText('Claude Opus 4.6')
+  await expect(rows.nth(3)).toContainText('Claude Sonnet 4.5')
+  await expect(rows.nth(4)).toContainText('GPT-5.4')
+
+  await page.getByRole('button', { name: '视图', exact: true }).click()
+  const statusCheckbox = page.getByRole('menuitemcheckbox', { name: '状态' })
+  await expect(statusCheckbox).toHaveAttribute('aria-checked', 'false')
+  await statusCheckbox.click()
+  await expect(table.getByRole('columnheader', { name: /状态/ })).toHaveText('状态')
+  await expect(opus.getByRole('cell').nth(5)).toContainText('已启用')
+  await expect(sonnet.getByRole('cell').nth(0)).not.toContainText('已禁用')
+  await expect(sonnet.getByRole('cell').nth(5)).toContainText('已禁用')
+
+  await page.reload()
+  await expect(table.getByRole('columnheader', { name: /状态/ })).toHaveText('状态')
+  await expect(
+    table
+      .getByRole('row', { name: /Claude Sonnet/ })
+      .getByRole('cell')
+      .nth(5),
+  ).toContainText('已禁用')
+
+  await page.setViewportSize({ width: 390, height: 844 })
+  const sonnetMobile = page.locator('.model-list .route-mobile-row', { hasText: 'Claude Sonnet 4.5' })
+  const opusMobile = page.locator('.model-list .route-mobile-row', { hasText: 'Claude Opus 4.6' })
+  const gptMobile = page.locator('.model-list .route-mobile-row', { hasText: 'GPT-5.4' })
+  await expect(sonnetMobile).toContainText('已禁用')
+  await expect(sonnetMobile).toContainText('近 24 小时 1,250 次请求')
+  await expect(opusMobile).toContainText('已启用')
+  await expect(opusMobile).toContainText('近 24 小时 423 次请求')
+  await expect(gptMobile).toContainText('已启用')
+  await expect(gptMobile).not.toContainText('近 24 小时')
 })
 
 test.describe('touch filters', () => {
@@ -413,10 +543,17 @@ test.describe('touch filters', () => {
   })
   test('preserves model filters across details, IME composition and resizing', async ({ page }) => {
     await page.goto('/admin/models')
+    const header = page.locator('header').filter({ has: page.getByRole('heading', { level: 1 }) })
     const input = page.getByRole('textbox', { name: /搜索模型/ })
     const llama = page.getByRole('link', { name: 'Llama 3.3 70B' })
     await expect(llama).toBeVisible()
+    await expect(header.getByRole('status')).toHaveText('共 6 项')
     await expect(page.getByRole('link', { name: /部分可用 1\/2/ })).toBeVisible()
+    await expect(page.locator('.model-list .route-mobile-row', { hasText: 'Claude Sonnet 4.5' })).toContainText(
+      '近 24 小时 423 次请求',
+    )
+    await expect(page.locator('.model-list .route-mobile-row', { hasText: 'Llama 3.3 70B' })).toContainText('已启用')
+    await expect(page.getByRole('button', { name: /^支持图片/ })).toHaveCount(0)
     await capture(page, 'mobile-models')
     await page.setViewportSize({ width: 320, height: 780 })
     await expect(page.getByRole('link', { name: /部分可用 1\/2/ })).toBeInViewport()
@@ -430,7 +567,12 @@ test.describe('touch filters', () => {
     await input.press('/')
     await expect(input).toHaveValue('Claude/')
     await input.fill('Claude')
-    await page.getByRole('button', { name: '支持图片 2' }).click()
+    await page.getByRole('button', { name: '筛选', exact: true }).click()
+    const panel = page.getByRole('dialog', { name: '筛选' })
+    await panel.getByRole('button', { name: '支持图片 2' }).click()
+    await panel.getByRole('button', { name: '查看 2 项' }).click()
+    await expect(panel).toBeHidden()
+    await expect(page.getByRole('button', { name: '支持图片 2' })).toHaveAttribute('aria-pressed', 'true')
     await page.getByRole('link', { name: 'Claude Sonnet 4.5' }).click()
     await expect(page).toHaveURL(/models\/claude-sonnet-4.5/)
     await page.goBack()
@@ -460,6 +602,8 @@ test.describe('touch filters', () => {
   test('provider sheet synchronizes quick filters and recovers from no match', async ({ page }) => {
     await page.route('**/api/v1/provider-allowances', (route) => route.fulfill({ json: { data: allowanceTargets() } }))
     await page.goto('/admin/providers')
+    const header = page.locator('header').filter({ has: page.getByRole('heading', { level: 1 }) })
+    const countStatus = header.getByRole('status')
     const input = page.getByRole('textbox', { name: /搜索供应商/ })
     const filter = page.getByRole('button', { name: '筛选', exact: true })
     await expect(page.getByRole('button', { name: '有上游错误 2' })).toBeVisible()
@@ -471,9 +615,9 @@ test.describe('touch filters', () => {
     await page.keyboard.press('Escape')
     await expect(filter).toBeFocused()
     await input.fill('ｃｌａｕｄｅ  MESSAGES')
-    await expect(page.getByText('1 / 5 项')).toBeVisible()
+    await expect(countStatus).toHaveText('1 / 5 项')
     await page.getByRole('button', { name: '清除搜索', exact: true }).click()
-    await expect(page.getByText('2 / 5 项')).toBeVisible()
+    await expect(countStatus).toHaveText('2 / 5 项')
     await page.getByRole('button', { name: '清除', exact: true }).click()
     await input.fill('no-match-42')
     await input.blur()
@@ -482,22 +626,26 @@ test.describe('touch filters', () => {
     await expect(page.getByRole('link', { name: '额度总览' })).toBeVisible()
     const quick = page.getByRole('button', { name: '额度预警 0' })
     await expect(quick).toBeDisabled()
+    await expect(countStatus).toHaveText('0 / 5 项')
+    await expect(page.getByRole('status').filter({ hasText: '0 / 5 项' })).toHaveCount(1)
     await page.evaluate(() => document.fonts.ready)
+    const title = (await header.getByRole('heading', { level: 1 }).boundingBox())!
     const add = (await page.getByRole('button', { name: '添加供应商' }).boundingBox())!
     const search = (await page.getByRole('group', { name: /搜索供应商/ }).boundingBox())!
     const changes = (await page.getByRole('button', { name: '变更记录' }).boundingBox())!
     const condition = (await quick.boundingBox())!
-    const count = (await page.getByText('0 / 5 项').boundingBox())!
+    const count = (await countStatus.boundingBox())!
     expect(add.height).toBe(32)
     expect(search.y - add.y - add.height).toBeCloseTo(24, 0)
     expect(search.height).toBe(36)
     expect(changes.y + changes.height / 2).toBeCloseTo(search.y + search.height / 2, 0)
     expect(condition.height).toBe(32)
     expect(condition.y - search.y - search.height).toBeCloseTo(10, 0)
-    expect(count.y + count.height / 2).toBeCloseTo(condition.y + condition.height / 2, 0)
+    expect(count.x).toBeGreaterThanOrEqual(title.x + title.width)
+    expect(Math.abs(count.y + count.height / 2 - (title.y + title.height / 2))).toBeLessThan(title.height / 2)
     await capture(page, 'state-search-empty')
     await clear.click()
-    await expect(page.getByText('共 5 项')).toBeVisible()
+    await expect(countStatus).toHaveText('共 5 项')
     await expect(input).toHaveValue('')
     await expect(page.getByText('Local Ollama', { exact: true }).filter({ visible: true })).toBeVisible()
     await filter.tap()
@@ -511,14 +659,48 @@ test.describe('touch filters', () => {
 test('provider filters use 24-hour errors and confirmed inventory counts', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 })
   await page.goto('/admin/providers')
-  const multiple = page.getByRole('button', { name: '多个可用模型 1' })
-  await expect(multiple).toBeVisible()
+  await expect(page.getByRole('button', { name: '多个可用模型 1' })).toHaveCount(0)
   await expect(page.getByRole('button', { name: '有上游错误 2' })).toBeVisible()
-  await multiple.click()
+  await page.getByRole('button', { name: '筛选', exact: true }).click()
+  const panel = page.getByRole('dialog', { name: '筛选' })
+  await panel.getByRole('button', { name: '多个可用模型 1' }).click()
+  await panel.getByRole('button', { name: '查看 1 项' }).click()
+  await expect(panel).toBeHidden()
+  await expect(page.getByRole('button', { name: '多个可用模型 1' })).toHaveAttribute('aria-pressed', 'true')
   await expect(page.getByRole('button', { name: '有上游错误 1' })).toBeVisible()
   await expect(page.getByText('Anthropic · Claude Code Pro', { exact: true }).filter({ visible: true })).toBeVisible()
   await expect(page.getByText('DeepSeek', { exact: true })).toHaveCount(0)
 })
+
+test('model scrollbar stays inside the body without covering row actions', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 560 })
+  await page.goto('/admin/models')
+  const area = page.locator('[data-slot="data-table-viewport"]')
+  const viewport = area.locator('[data-scroll-area-viewport]')
+  const vertical = area.locator('[data-scroll-area-scrollbar][data-orientation="vertical"]')
+  const thumb = vertical.locator('[data-scroll-area-thumb]')
+  await expect(thumb).toBeVisible()
+  const body = (await viewport.boundingBox())!
+  const header = (await area.locator('thead').boundingBox())!
+  const track = (await vertical.boundingBox())!
+  const action = (await area
+    .getByRole('row')
+    .nth(1)
+    .getByRole('button', { name: /更多操作/ })
+    .boundingBox())!
+  expect(track.x + track.width).toBeLessThanOrEqual(body.x + body.width + 0.5)
+  expect(track.x).toBeGreaterThanOrEqual(action.x + action.width - 0.5)
+  expect(track.y).toBeCloseTo(header.y + header.height, 0)
+
+  await viewport.evaluate((node) => node.scrollTo(0, node.scrollHeight))
+  await area
+    .getByRole('row')
+    .last()
+    .getByRole('button', { name: /更多操作/ })
+    .click()
+  await expect(page.getByRole('menuitem', { name: '禁用模型' })).toBeVisible()
+})
+
 test('returning from a provider restores its sorted position and does not persist the query', async ({ page }) => {
   const many = Array.from({ length: 35 }, (_, i) => ({
     ...providers[1],
@@ -530,8 +712,11 @@ test('returning from a provider restores its sorted position and does not persis
   await page.goto('/admin/providers')
   const input = page.getByRole('textbox', { name: /搜索供应商/ })
   await input.fill('ＥＸＡＭＰＬＥ messages')
-  await page.getByRole('button', { name: '多个可用模型 35' }).click()
-  await page.getByRole('button', { name: '排序', exact: true }).click()
+  await page.getByRole('button', { name: '筛选', exact: true }).click()
+  const panel = page.getByRole('dialog', { name: '筛选' })
+  await panel.getByRole('button', { name: '多个可用模型 35' }).click()
+  await panel.getByRole('button', { name: '查看 35 项' }).click()
+  await page.getByRole('button', { name: '视图', exact: true }).click()
   await page.getByRole('menuitem', { name: '按供应商升序排列' }).click()
   await page.getByRole('button', { name: '按供应商降序排列' }).click()
   const link = page.getByRole('link', { name: 'Example 01', exact: true })
@@ -563,19 +748,23 @@ test('late provider activity honors the current query and does not index credent
     }),
   )
   await page.goto('/admin/providers')
+  const countStatus = page
+    .locator('header')
+    .filter({ has: page.getByRole('heading', { level: 1 }) })
+    .getByRole('status')
   const input = page.getByRole('textbox', { name: /搜索供应商/ })
   await input.fill('Claude')
   await input.fill('deepseek')
   delayed.resolve()
   await page.getByRole('button', { name: '有上游错误 1' }).click()
   await expect(input).toHaveValue('deepseek')
-  await expect(page.getByText('1 / 5 项')).toBeVisible()
+  await expect(countStatus).toHaveText('1 / 5 项')
   for (const term of ['excluded-userinfo', 'excluded-query']) {
     await input.fill(term)
-    await expect(page.getByText('0 / 5 项')).toBeVisible()
+    await expect(countStatus).toHaveText('0 / 5 项')
   }
   await input.fill('example.invalid')
-  await expect(page.getByText('2 / 5 项')).toBeVisible()
+  await expect(countStatus).toHaveText('2 / 5 项')
 })
 
 function allowanceTargets() {
@@ -611,11 +800,9 @@ function allowanceTargets() {
   const daily = {
     key: 'requests',
     label: '每日请求',
-    kind: 'request_allowance',
+    kind: 'quota_window',
     guarded: false,
-    used: { value: 100, unit: 'requests' },
-    remaining: { value: 0, unit: 'requests' },
-    limit: { value: 100, unit: 'requests' },
+    used_percent: 100,
     condition: 'exhausted',
     reset_at: Date.parse('2026-12-15T04:00:00+08:00'),
     forecast: { status: 'unknown' },
@@ -654,6 +841,11 @@ function allowanceTargets() {
   })
 }
 
+async function allowanceMenuItem(row: Locator) {
+  await row.getByRole('button', { name: /的更多操作/ }).click()
+  return row.page().getByRole('menuitem', { name: '额度', exact: true })
+}
+
 test.describe('provider allowance navigation', () => {
   test.use({ viewport: { width: 1440, height: 900 } })
   test.beforeEach(async ({ page }) => {
@@ -673,6 +865,65 @@ test.describe('provider allowance navigation', () => {
       }),
     )
   })
+  test('a short workspace keeps the last view option reachable and resizes from the displayed allowance width', async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1440, height: 420 })
+    await page.goto('/admin/providers')
+    const column = page.getByRole('columnheader', { name: /剩余额度/ })
+    const handle = column.getByRole('button', { name: '调整剩余额度列宽' })
+    await expect(handle).toBeVisible()
+    const width = async () => (await column.boundingBox())!.width
+    const start = await width()
+    await handle.press('ArrowRight')
+    await expect.poll(width).toBeCloseTo(start + 10, 0)
+    await page.reload()
+    await expect(handle).toBeVisible()
+    await expect.poll(width).toBeCloseTo(start + 10, 0)
+    await page.getByRole('button', { name: '视图', exact: true }).click()
+    const menu = page.getByRole('menu')
+    await expect(menu).toBeInViewport({ ratio: 1 })
+    const status = menu.getByRole('menuitemcheckbox', { name: '状态' })
+    await status.click()
+    await expect(page.getByRole('columnheader', { name: /状态/ })).toHaveCount(0)
+  })
+
+  test('stale shared readings keep their model and period without presenting a current reset', async ({ page }) => {
+    const data = allowanceTargets()
+    const window = {
+      key: 'claude-weekly',
+      label: 'Claude and GPT models / Weekly Limit Remaining (weekly)',
+      kind: 'quota_window',
+      guarded: false,
+      used_percent: 25,
+      reset_at: Date.parse('2026-12-17T02:00:00+08:00'),
+      forecast: { status: 'unknown' },
+    }
+    await page.route('**/api/v1/provider-allowances', (route) =>
+      route.fulfill({
+        json: {
+          data: [
+            {
+              ...data[0],
+              snapshot: {
+                ...data[0].snapshot,
+                allowances: [],
+                models: [{ model: 'custom-model', allowances: [window] }],
+              },
+            },
+          ],
+        },
+      }),
+    )
+    await page.goto('/admin/providers')
+    const row = page.getByRole('row').filter({ hasText: 'OpenAI' })
+    await expect(row).toContainText('custom-model')
+    await expect(row).toContainText('上次记录：75%')
+    await expect(row).toContainText('Claude / GPT')
+    await expect(row).toContainText('每周')
+    await expect(row).not.toContainText('重置于')
+    await expect(row.getByRole('progressbar')).toHaveCount(0)
+  })
   test('keeps providers usable during eligibility lookup and retries once for the whole list', async ({ page }) => {
     const pending = Promise.withResolvers<void>()
     let fail = true
@@ -683,7 +934,7 @@ test.describe('provider allowance navigation', () => {
     })
     await page.goto('/admin/providers')
     const main = page.getByRole('main')
-    await expect(main.getByText('共 5 项')).toBeVisible()
+    await expect(main.locator('header').getByRole('status')).toHaveText('共 5 项')
     await expect(main).not.toContainText('无法加载供应商额度')
     pending.resolve()
     const retry = main.getByRole('button', { name: '重试' })
@@ -753,17 +1004,18 @@ test.describe('provider allowance navigation', () => {
       route.fulfill({ json: { data: data.map((t) => ({ ...t, provider_name: 'Same' })) } }),
     )
     await page.goto('/admin/providers/allowances')
-    const rows = page.getByRole('list', { name: '额度矩阵' }).locator(':scope > li')
-    await expect(rows.filter({ hasText: '尚未检测' }).getByRole('link', { name: '额度', exact: true })).toHaveAttribute(
+    const cards = page.getByRole('list', { name: '额度卡片' }).locator(':scope > li')
+    await expect(await allowanceMenuItem(cards.filter({ hasText: '尚未检测' }))).toHaveAttribute(
       'href',
       '/admin/providers/anthropic?view=allowance',
     )
-    await expect(rows.filter({ hasText: '不可用' })).toContainText('频率受限')
-    const zero = rows.filter({ hasText: '0.00 CNY' })
+    await page.keyboard.press('Escape')
+    await expect(cards.filter({ hasText: '不可用' })).toContainText('频率受限')
+    const zero = cards.filter({ hasText: '0.00 CNY' })
     await expect(zero).not.toContainText('耗尽')
     await expect(zero.getByRole('progressbar')).toHaveCount(0)
     await expect(zero).not.toContainText('重置')
-    await zero.getByRole('link', { name: '额度', exact: true }).click()
+    await (await allowanceMenuItem(zero)).click()
     await expect(page).toHaveURL(/deepseek[?]view=allowance/)
   })
   test('overview status and keywords share one result count and clear action', async ({ page }) => {
@@ -772,7 +1024,7 @@ test.describe('provider allowance navigation', () => {
     await page.getByRole('textbox', { name: '搜索供应商' }).fill('DeepSeek')
     await expect(page.getByText('0 / 4 项')).toBeVisible()
     await page.getByRole('button', { name: '清除搜索和筛选' }).click()
-    await expect(page.getByRole('list', { name: '额度矩阵' }).locator(':scope > li')).toHaveCount(4)
+    await expect(page.getByRole('list', { name: '额度卡片' }).locator(':scope > li')).toHaveCount(4)
   })
 
   test('provider list filters unknown allowance independently of unchecked', async ({ page }) => {
@@ -780,9 +1032,13 @@ test.describe('provider allowance navigation', () => {
     data[2].snapshot.allowances = []
     await page.route('**/api/v1/provider-allowances', (route) => route.fulfill({ json: { data } }))
     await page.goto('/admin/providers')
+    const countStatus = page
+      .locator('header')
+      .filter({ has: page.getByRole('heading', { level: 1 }) })
+      .getByRole('status')
     await page.getByRole('button', { name: '筛选', exact: true }).click()
     await page.getByRole('button', { name: '未计算 1' }).click()
-    await expect(page.getByText('1 / 5 项')).toBeVisible()
+    await expect(countStatus).toHaveText('1 / 5 项')
   })
 
   test('detail refresh reports a stale upstream response instead of success', async ({ page }) => {
@@ -815,58 +1071,87 @@ test.describe('provider allowance navigation', () => {
     )
     await page.goto('/admin/providers')
     await page.getByRole('link', { name: '额度总览' }).click()
-    const rows = page.getByRole('list', { name: '额度矩阵' }).locator(':scope > li')
-    await expect(rows).toHaveCount(4)
-    await expect(rows.first()).toContainText('Google Gemini')
-    await expect(rows.first()).toContainText('模型已耗尽')
+    const cards = page.getByRole('list', { name: '额度卡片' }).locator(':scope > li')
+    await expect(cards).toHaveCount(4)
+    await expect(cards.first()).toContainText('Google Gemini')
+    await expect(cards.first()).toContainText('模型已耗尽')
     await expect(page.getByRole('button', { name: '额度预警 2' })).toBeVisible()
     await expect(page.getByRole('link', { name: '额度矩阵' })).toHaveCount(0)
-    const quotas = rows.nth(1).getByRole('table', { name: '额度矩阵' })
-    await expect(quotas.getByRole('columnheader')).toHaveText(['剩余', '5 小时', '每周'])
-    await expect(quotas.getByRole('cell')).toContainText(['12%', '31%'])
+    await expect(cards.nth(1).getByRole('table')).toHaveCount(0)
+    const windows = cards.nth(1).getByRole('group', { name: '主额度' }).getByRole('listitem')
+    await expect(windows).toContainText(['5 小时', '每周'])
+    await expect(windows).toContainText(['12%', '31%'])
+    const forecastToggle = page.getByRole('button', { name: '预计耗尽', exact: true })
+    const timelineToggle = page.getByRole('button', { name: '重置时间轴', exact: true })
+    await expect(forecastToggle).toHaveAttribute('aria-expanded', 'false')
+    await expect(timelineToggle).toHaveAttribute('aria-expanded', 'false')
+    await expect(page.getByRole('region', { name: '预计耗尽' })).toHaveCount(0)
+    await expect(page.getByRole('region', { name: '重置时间轴' })).toHaveCount(0)
+    await forecastToggle.click()
+    await expect(forecastToggle).toHaveAttribute('aria-expanded', 'true')
     await expect(page.getByTestId('allowance-forecast-exhausted')).toHaveAttribute('aria-label', '已耗尽 0')
+    await forecastToggle.click()
+    await expect(page.getByRole('region', { name: '预计耗尽' })).toHaveCount(0)
     await capture(page, 'desktop-quota')
     await page.getByRole('combobox', { name: '预警优先' }).click()
     await page.getByRole('option', { name: '最早重置' }).click()
-    await expect(rows.first()).toContainText('Anthropic')
+    await expect(cards.first()).toContainText('Anthropic')
     const input = page.getByRole('textbox', { name: '搜索供应商' })
     await input.fill('ＧＥＭＩＮＩ pro')
-    await expect(rows).toHaveCount(1)
+    await expect(cards).toHaveCount(1)
     await input.press('Escape')
-    await expect(rows).toHaveCount(4)
+    await expect(cards).toHaveCount(4)
     await page.getByRole('combobox', { name: '最早重置' }).click()
     await page.getByRole('option', { name: '名称' }).click()
-    await expect(rows.last()).toContainText('OpenAI')
+    await expect(cards.last()).toContainText('OpenAI')
     await page.getByRole('button', { name: '额度预警 2' }).click()
-    await expect(rows).toHaveCount(2)
+    await expect(cards).toHaveCount(2)
     await page.getByRole('button', { name: '全部 4' }).click()
-    await rows
-      .first()
-      .getByRole('button', { name: /额度详情/ })
-      .click()
-    await expect(rows.first().getByRole('switch')).toHaveCount(2)
+    await timelineToggle.click()
+    await expect(timelineToggle).toHaveAttribute('aria-expanded', 'true')
     await expect(page.getByRole('region', { name: '重置时间轴' })).toBeVisible()
-    await capture(page, 'state-quota-matrix')
     expect(actions).toEqual([])
     await page.getByRole('button', { name: '全部刷新' }).click()
     await expect.poll(() => actions).toEqual(['POST', 'POST', 'POST', 'POST'])
-    await expect(rows.last()).toContainText('本次刷新失败，当前显示上次成功结果。')
+    await expect(cards.last()).toContainText('本次刷新失败，当前显示上次成功结果。')
     await expect(page.getByText('已刷新全部供应商额度。')).toHaveCount(0)
-    await rows.first().getByRole('link', { name: '额度', exact: true }).click()
-    // 总览侧栏也有“账户额度”标题，先确认详情导航已经完成再返回。
+    await cards
+      .first()
+      .getByRole('button', { name: /额度详情/ })
+      .click()
+    const sheet = page.getByRole('dialog', { name: 'Anthropic · Claude Code Pro 额度详情' })
+    await expect(sheet).toBeVisible()
+    await expect(sheet.getByRole('switch')).toHaveCount(2)
+    await expect(page.getByTestId('allowance-provider-anthropic').locator('[role="switch"]')).toHaveCount(0)
+    await capture(page, 'state-quota-matrix')
+    await (await allowanceMenuItem(sheet)).click()
     await expect(page).toHaveURL('/admin/providers/anthropic?view=allowance')
     await expect(page.getByRole('heading', { name: '账户额度' })).toBeVisible()
     await page.goBack()
-    await expect(rows.first().getByRole('switch')).toHaveCount(2)
+    await expect(sheet).toBeVisible()
+    await expect(sheet.getByRole('switch')).toHaveCount(2)
+    await page.keyboard.press('Escape')
+    await expect(sheet).toHaveCount(0)
     await expect(page.getByRole('combobox', { name: '名称' })).toBeVisible()
-    await expect(rows.first()).toContainText('Anthropic')
+    await expect(cards.first()).toContainText('Anthropic')
   })
-  test('locating a weekly window focuses its matrix cell without opening details', async ({ page }) => {
+  test('locating a weekly window focuses its card reading without opening details', async ({ page }) => {
     await page.goto('/admin/providers/allowances')
+    await page.getByRole('button', { name: '重置时间轴', exact: true }).click()
     const weekly = page.getByRole('button', { name: /定位 .*每周窗口/ })
     await expect(weekly).toBeVisible()
+    const targetId = await weekly.getAttribute('aria-controls')
+    expect(targetId).toBeTruthy()
     await weekly.click()
-    await expect(page.getByRole('cell', { name: '31%' }).locator(':focus')).toBeFocused()
+    const weeklyItem = page
+      .getByTestId('allowance-provider-anthropic')
+      .getByRole('group', { name: '主额度' })
+      .getByRole('listitem')
+      .filter({ hasText: '31%' })
+    await expect(weeklyItem).toContainText('每周')
+    await expect(weeklyItem).toHaveAttribute('id', targetId!)
+    await expect(weeklyItem).toBeFocused()
+    await expect(page.getByRole('dialog')).toHaveCount(0)
     await expect(page.getByRole('button', { name: /Anthropic.*额度详情/ })).toHaveAttribute('aria-expanded', 'false')
   })
   test('provider details keep a disabled guard and prefer reported utilization to opaque quantities', async ({
@@ -901,9 +1186,10 @@ test.describe('provider allowance navigation', () => {
     await page.route('**/api/v1/provider-allowances', (route) => route.fulfill({ json: { data: [target] } }))
     await page.goto('/admin/providers/allowances')
     await expect(page.getByRole('button', { name: '额度预警 1' })).toBeVisible()
+    await page.getByRole('button', { name: '预计耗尽', exact: true }).click()
     await expect(page.getByTestId('allowance-forecast-exhausted')).toHaveAttribute('aria-label', '已耗尽 0')
     await expect(page.getByRole('region', { name: /额度汇总/ })).toContainText('正常')
-    await page.getByRole('list', { name: '额度矩阵' }).getByRole('link', { name: '额度', exact: true }).click()
+    await (await allowanceMenuItem(page.getByRole('list', { name: '额度卡片' }))).click()
     await expect(page.getByText('gemini-3-pro · 每日请求').locator('..')).toContainText('模型已耗尽')
     await expect(page.getByText('每周窗口', { exact: true }).locator('..')).toHaveText('每周窗口')
   })
@@ -942,11 +1228,16 @@ test.describe('provider allowance navigation', () => {
     await expect(global).not.toContainText('Local Ollama')
     await global.getByRole('link', { name: /Google Gemini.*gemini-3-pro.*模型已耗尽/ }).click()
     await expect(page).toHaveURL(/allowances[?]provider=google/)
-    const matrix = page.getByRole('list', { name: '额度矩阵' })
-    await expect(matrix).toContainText('Google Gemini')
-    await expect(matrix).not.toContainText('Anthropic')
+    const sheet = page.getByRole('dialog', { name: 'Google Gemini 额度详情' })
+    await expect(sheet).toBeVisible()
+    await expect(sheet.getByRole('button', { name: '展开 Google Gemini 的模型额度' })).toBeVisible()
+    await page.keyboard.press('Escape')
+    await expect(sheet).toHaveCount(0)
+    const cards = page.getByRole('list', { name: '额度卡片' })
+    await expect(cards).toContainText('Google Gemini')
+    await expect(cards).not.toContainText('Anthropic')
     await expect(page.getByRole('heading', { name: /账户额度/ })).toHaveCount(0)
-    await matrix.getByRole('link', { name: '额度', exact: true }).click()
+    await (await allowanceMenuItem(cards)).click()
     await expect(page.getByRole('heading', { name: '模型额度' })).toBeVisible()
   })
   test('shows only current connection risks and preserves eligibility across history', async ({ page }) => {
@@ -955,23 +1246,66 @@ test.describe('provider allowance navigation', () => {
       if (request.url().includes('/provider-allowances/')) singles.push(request.method())
     })
     await page.goto('/admin/providers')
+    const header = page.locator('header').filter({ has: page.getByRole('heading', { level: 1 }) })
+    const countStatus = header.getByRole('status')
     const alert = page.getByRole('button', { name: '额度预警 2' })
+    const errorsChip = page.getByRole('button', { name: '有上游错误 2' })
+    const viewButton = page.getByRole('button', { name: '视图', exact: true })
+    await expect(countStatus).toHaveText('共 5 项')
+    await expect(page.getByRole('status').filter({ hasText: '共 5 项' })).toHaveCount(1)
     await expect(alert).toBeVisible()
+    await expect(errorsChip).toBeVisible()
+    await expect(page.getByRole('button', { name: '多个可用模型 1' })).toHaveCount(0)
+    await expect(page.getByRole('button', { name: '列', exact: true })).toHaveCount(0)
+    await expect(page.getByRole('button', { name: '排序', exact: true })).toHaveCount(0)
+    await expect(page.getByRole('columnheader', { name: /剩余额度/ })).toHaveText('剩余额度')
+    const anthropicRow = page.getByRole('row').filter({ hasText: 'Anthropic' })
+    const googleRow = page.getByRole('row').filter({ hasText: 'Google Gemini' })
     await expect(page.getByRole('row').filter({ hasText: 'Local Ollama' })).not.toContainText('额度')
     await expect(page.getByRole('row').filter({ hasText: 'OpenAI' })).toContainText('上次记录')
-    await expect(page.getByRole('row').filter({ hasText: 'Anthropic' })).toContainText('剩余 12%')
-    await expect(page.getByRole('button', { name: '有上游错误 2' })).toBeVisible()
+    await expect(page.getByRole('row').filter({ hasText: 'DeepSeek' }).getByRole('progressbar')).toHaveCount(0)
+    await expect(anthropicRow).toContainText('12%')
+    await expect(anthropicRow).not.toContainText('剩余 12%')
+    await expect(anthropicRow).toContainText('预计耗尽')
+    await expect(googleRow).toContainText('0%')
+    await expect(googleRow).toContainText('模型已耗尽')
+    await page.evaluate(() => document.fonts.ready)
+    const anthropicBar = anthropicRow.getByRole('progressbar')
+    const googleBar = googleRow.getByRole('progressbar')
+    await expect(anthropicBar).toBeVisible()
+    await expect(googleBar).toBeVisible()
+    const [anthropicBarBox, googleBarBox] = await Promise.all([anthropicBar.boundingBox(), googleBar.boundingBox()])
+    expect(anthropicBarBox!.width).toBeGreaterThan(20)
+    expect(Math.abs(anthropicBarBox!.x - googleBarBox!.x)).toBeLessThanOrEqual(1)
+    expect(Math.abs(anthropicBarBox!.width - googleBarBox!.width)).toBeLessThanOrEqual(1)
     await capture(page, 'desktop-providers')
     const inputGroup = page.getByRole('group', { name: /搜索供应商/ })
     await expect(inputGroup.getByRole('textbox')).toHaveAttribute('placeholder', '搜索供应商、协议、额度状态')
     const inputBox = (await inputGroup.boundingBox())!
     const filterBox = (await page.getByRole('button', { name: '筛选', exact: true }).boundingBox())!
-    const columnsBox = (await page.getByRole('button', { name: '列', exact: true }).boundingBox())!
+    const errorsBox = (await errorsChip.boundingBox())!
+    const alertBox = (await alert.boundingBox())!
+    const viewBox = (await viewButton.boundingBox())!
+    const changesBox = (await page.getByRole('button', { name: '变更记录', exact: true }).boundingBox())!
+    const titleBox = (await header.getByRole('heading', { level: 1 }).boundingBox())!
+    const countBox = (await countStatus.boundingBox())!
     expect(inputBox.width).toBeGreaterThanOrEqual(270)
     expect(inputBox.width).toBeLessThanOrEqual(285)
     expect(filterBox.x - inputBox.x - inputBox.width).toBeCloseTo(6, 0)
-    expect(columnsBox.x - filterBox.x - filterBox.width).toBeCloseTo(12, 0)
-    expect((await alert.boundingBox())!.y + 13).toBeCloseTo(inputBox.y + inputBox.height / 2, 0)
+    expect(errorsBox.x - filterBox.x - filterBox.width).toBeCloseTo(12, 0)
+    expect(alertBox.y + alertBox.height / 2).toBeCloseTo(inputBox.y + inputBox.height / 2, 0)
+    expect(viewBox.x).toBeGreaterThan(alertBox.x + alertBox.width)
+    expect(changesBox.x).toBeGreaterThan(viewBox.x + viewBox.width)
+    expect(viewBox.y + viewBox.height / 2).toBeCloseTo(inputBox.y + inputBox.height / 2, 0)
+    expect(changesBox.y + changesBox.height / 2).toBeCloseTo(inputBox.y + inputBox.height / 2, 0)
+    expect(countBox.x).toBeGreaterThanOrEqual(titleBox.x + titleBox.width)
+    expect(Math.abs(countBox.y + countBox.height / 2 - (titleBox.y + titleBox.height / 2))).toBeLessThan(
+      titleBox.height / 2,
+    )
+    await viewButton.click()
+    await expect(page.getByRole('menuitem', { name: '按供应商升序排列' })).toBeVisible()
+    await expect(page.getByRole('menuitemcheckbox', { name: '剩余额度' })).toBeVisible()
+    await page.keyboard.press('Escape')
     if (process.env.RESOURCE_SCREENSHOTS) {
       await page.emulateMedia({ colorScheme: 'light' })
       await expect(page.locator('html')).not.toHaveClass(/dark/)
@@ -980,7 +1314,7 @@ test.describe('provider allowance navigation', () => {
       await expect(page.locator('html')).toHaveClass(/dark/)
     }
     await alert.click()
-    await expect(page.getByText('2 / 5 项')).toBeVisible()
+    await expect(countStatus).toHaveText('2 / 5 项')
     await capture(page, 'state-providers-alerts')
     await page.getByRole('link', { name: /预计耗尽/ }).click()
     await expect(page.getByRole('heading', { name: '账户额度' })).toBeVisible()

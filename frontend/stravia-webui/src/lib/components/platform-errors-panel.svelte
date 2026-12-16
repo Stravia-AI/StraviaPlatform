@@ -1,11 +1,11 @@
 <script lang="ts">
 import { untrack } from 'svelte'
-import type { ObservationInspectorLayout } from '#lib/observation-workspace.svelte.js'
 import * as m from '#lib/paraglide/messages.js'
+import { platformErrorDomainLabel } from '#lib/observation-labels.js'
+import type { ObservationInspectorLayout } from '#lib/observation-workspace.svelte.js'
 import { createQuery } from '@tanstack/svelte-query'
 import { renderSnippet } from '@tanstack/svelte-table'
 import DownloadIcon from '@lucide/svelte/icons/download'
-import RefreshCwIcon from '@lucide/svelte/icons/refresh-cw'
 import XIcon from '@lucide/svelte/icons/x'
 import { toast } from 'svelte-sonner'
 
@@ -14,7 +14,7 @@ import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { getDataTableLabels } from '#lib/data-table-labels.js'
 import { formatBytes, formatLogTime } from '#lib/format.js'
 import { navigateToBundle } from '#lib/observation-stream.js'
-import type { PlatformErrorSummary } from '#lib/types.js'
+import type { PlatformErrorPage, PlatformErrorSummary } from '#lib/types/observation.js'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import TechnicalValue from '#lib/components/technical-value.svelte'
 import { Badge } from '#lib/components/ui/badge/index.js'
@@ -26,53 +26,15 @@ import {
   type DataTableRowPointerEvent,
 } from '#lib/components/ui/data-table/index.js'
 import * as Empty from '#lib/components/ui/empty/index.js'
-import * as Select from '#lib/components/ui/select/index.js'
+import ObservationErrorSummary from '#lib/components/observation-error-summary.svelte'
 import ObservationInspectorFrame from '#lib/components/observation-inspector-frame.svelte'
 import { Skeleton } from '#lib/components/ui/skeleton/index.js'
 import { Spinner } from '#lib/components/ui/spinner/index.js'
 
-const DOMAINS = [
-  'all',
-  'oauth_refresh',
-  'oauth_session',
-  'provider_connection_check',
-  'provider_model_sync',
-  'provider_allowance',
-  'plugin_lifecycle',
-  'mcp',
-  'process_crash',
-] as const
-
-function domainLabel(domain: string): string {
-  switch (domain) {
-    case 'all':
-      return m.observation_platform_error_domain_all()
-    case 'oauth_refresh':
-      return m.observation_platform_error_domain_oauth_refresh()
-    case 'oauth_session':
-      return m.observation_platform_error_domain_oauth_session()
-    case 'provider_connection_check':
-      return m.observation_platform_error_domain_provider_connection_check()
-    case 'provider_model_sync':
-      return m.observation_platform_error_domain_provider_model_sync()
-    case 'provider_allowance':
-      return m.observation_platform_error_domain_provider_allowance()
-    case 'plugin_lifecycle':
-      return m.observation_platform_error_domain_plugin_lifecycle()
-    case 'mcp':
-    case 'mcp_builtin':
-      return m.observation_platform_error_domain_mcp()
-    case 'process_crash':
-      return m.observation_platform_error_domain_process_crash()
-    default:
-      return domain
-  }
-}
-
 let {
   initialOpId = null,
-  initialDomain = null,
-  initialSubjectId = null,
+  domainFilter,
+  subjectFilter,
   startAt,
   endAt,
   live = false,
@@ -82,8 +44,8 @@ let {
 }: {
   inspectorLayout: ObservationInspectorLayout
   initialOpId?: string | null
-  initialDomain?: string | null
-  initialSubjectId?: string | null
+  domainFilter: string
+  subjectFilter: string | null
   startAt?: number
   endAt?: number
   live?: boolean
@@ -91,11 +53,7 @@ let {
   active?: boolean
 } = $props()
 
-let domainFilter = $derived<string>(
-  initialDomain && DOMAINS.includes(initialDomain as (typeof DOMAINS)[number]) ? initialDomain : 'all',
-)
-let subjectFilter = $derived<string | null>(initialSubjectId ?? null)
-let extraPage = $state<{ scopeKey: string; items: PlatformErrorSummary[]; nextCursor: string | null } | null>(null)
+let extraPage = $state.raw<(PlatformErrorPage & { scopeKey: string }) | null>(null)
 let loadingMore = $state(false)
 let selectedOpId = $state<string | null>(null)
 let downloading = $state(false)
@@ -148,16 +106,29 @@ const listQuery = createQuery(() => {
   }
 })
 
+const currentExtra = $derived(extraPage?.scopeKey === listScopeKey ? extraPage : null)
+const latestPage = $derived(currentExtra ?? listQuery.data)
+const nextCursor = $derived(latestPage?.next_cursor)
 const visibleItems = $derived.by(() => {
   const base = listQuery.data?.items ?? []
-  if (!extraPage || extraPage.scopeKey !== listScopeKey || extraPage.items.length === 0) return base
+  if (!currentExtra?.items.length) return base
   const seen = new Set(base.map((item) => item.id))
-  return [...base, ...extraPage.items.filter((item) => !seen.has(item.id))]
+  return [...base, ...currentExtra.items.filter((item) => !seen.has(item.id))]
 })
 
-const nextCursor = $derived(
-  extraPage?.scopeKey === listScopeKey ? extraPage.nextCursor : (listQuery.data?.next_cursor ?? null),
-)
+// 工具栏读取与当前列表相同的分页结果，不再维护第二份计数或查询。
+export const results = {
+  get loaded() {
+    return visibleItems.length
+  },
+  get total() {
+    return latestPage?.total ?? 0
+  },
+  get refreshing() {
+    return listQuery.isFetching
+  },
+  refresh: () => listQuery.refetch(),
+}
 
 // 实时窗口滑动使已展示条目滑出左边界时，静默重查一次以移除过期条目（保留当前列表，不闪骨架屏）。
 $effect(() => {
@@ -187,8 +158,7 @@ async function loadMore(): Promise<void> {
       limit: 100,
     })
     if (scopeKey !== listScopeKey) return
-    const previous = extraPage?.scopeKey === scopeKey ? extraPage.items : []
-    extraPage = { scopeKey, items: [...previous, ...page.items], nextCursor: page.next_cursor ?? null }
+    extraPage = { ...page, scopeKey, items: currentExtra ? [...currentExtra.items, ...page.items] : page.items }
   } catch (error) {
     toast.error(localizeBackendErrorMessage(error))
   } finally {
@@ -278,70 +248,14 @@ const columns = helper.columns([
 {/snippet}
 
 {#snippet domainCell(row: PlatformErrorSummary)}
-  <Badge variant="outline" class="text-xs">{domainLabel(row.domain)}</Badge>
+  <Badge variant="outline" class="text-xs">{platformErrorDomainLabel(row.domain)}</Badge>
 {/snippet}
 
 {#snippet summaryCell(row: PlatformErrorSummary)}
-  <div class="flex min-w-0 items-center gap-1.5">
-    {#if row.http_status}
-      <Badge variant="destructive" class="shrink-0 font-technical text-xs">{row.http_status}</Badge>
-    {/if}
-    {#if row.error_code}
-      <span class="shrink-0 font-technical text-xs text-muted-foreground">{row.error_code}</span>
-    {/if}
-    <span class="truncate" title={row.message ?? row.error_code ?? undefined}>{row.message ?? '—'}</span>
-  </div>
+  <ObservationErrorSummary message={row.message} code={row.error_code} status={row.http_status} />
 {/snippet}
 
-<div class="flex h-full min-h-0 min-w-0 flex-1 flex-col gap-3 py-3">
-  <div class="flex flex-wrap items-center justify-between gap-2">
-    <div class="flex flex-wrap items-center gap-2">
-      <Select.Root
-        type="single"
-        value={domainFilter}
-        onValueChange={(value: string) => {
-          domainFilter = value || 'all'
-        }}>
-        <Select.Trigger class="h-8 w-52 text-xs">
-          {domainLabel(domainFilter)}
-        </Select.Trigger>
-        <Select.Content portalProps={{ to: inspectorLayout.portalTarget }}>
-          <Select.Group>
-            {#each DOMAINS as domain (domain)}
-              <Select.Item value={domain}>
-                {domainLabel(domain)}
-              </Select.Item>
-            {/each}
-          </Select.Group>
-        </Select.Content>
-      </Select.Root>
-      {#if subjectFilter}
-        <Badge variant="secondary" class="gap-1 font-technical text-xs">
-          <span>{m.observation_platform_error_subject_filter({ subject: subjectFilter })}</span>
-          <button
-            type="button"
-            class="rounded-sm p-0.5 hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            aria-label={m.observation_platform_error_clear_subject_filter()}
-            onclick={() => {
-              subjectFilter = null
-            }}>
-            <XIcon class="size-3" />
-          </button>
-        </Badge>
-      {/if}
-    </div>
-    <Button
-      variant="ghost"
-      size="icon-sm"
-      aria-label={m.observation_platform_error_refresh()}
-      disabled={listQuery.isFetching}
-      onclick={() => {
-        void listQuery.refetch()
-      }}>
-      <RefreshCwIcon class={['size-3.5', listQuery.isFetching && 'animate-spin']} />
-    </Button>
-  </div>
-
+<div class="flex h-full min-h-0 min-w-0 flex-1 flex-col">
   {#if listQuery.error}
     <RequestFailure
       title={m.observation_platform_errors()}
@@ -416,15 +330,9 @@ const columns = helper.columns([
         {/each}
       </ul>
       {#if nextCursor}
-        <div class="flex shrink-0 justify-center border-t border-border py-3">
-          <Button
-            variant="outline"
-            size="sm"
-            disabled={loadingMore}
-            aria-busy={loadingMore}
-            onclick={() => void loadMore()}>
-            {#if loadingMore}<Spinner class="size-3.5" />{/if}
-            {m.observation_platform_error_load_more()}
+        <div class="shrink-0 border-t p-3 text-center">
+          <Button variant="outline" disabled={loadingMore} aria-busy={loadingMore} onclick={() => void loadMore()}>
+            {loadingMore ? m.observation_loading_more() : m.observation_platform_error_load_more()}
           </Button>
         </div>
       {/if}
@@ -436,7 +344,7 @@ const columns = helper.columns([
   <ObservationInspectorFrame {...inspectorLayout} selection={`platform:${selectedOpId}`} onclose={closeDetail}>
     <header class="flex items-center justify-between gap-3 border-b p-4">
       <h2 class="font-structural text-lg font-semibold">
-        {detailQuery.data ? domainLabel(detailQuery.data.summary.domain) : m.observation_platform_errors()}
+        {detailQuery.data ? platformErrorDomainLabel(detailQuery.data.summary.domain) : m.observation_platform_errors()}
       </h2>
       <Button variant="ghost" size="icon" aria-label={m.common_close()} onclick={closeDetail}><XIcon /></Button>
     </header>
@@ -599,10 +507,10 @@ const columns = helper.columns([
   cursor: pointer;
 }
 .platform-error-row:hover,
-.platform-error-row:focus-visible {
+.platform-error-row:focus-within {
   background: color-mix(in oklab, var(--muted) 45%, var(--background));
 }
-.platform-error-row:focus-visible {
+.platform-error-row:focus-within {
   outline: 2px solid var(--ring);
   outline-offset: -2px;
 }
