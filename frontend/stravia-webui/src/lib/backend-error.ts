@@ -196,7 +196,7 @@ function localizeArtifactValidationError(raw: string, options: { locale: Locale 
 export function localizeBackendErrorMessage(error: unknown, locale: Locale = getLocale()): string {
   const { raw, payload } = resolveErrorPayload(error)
   const options = { locale }
-  if (raw === 'invalid spend reset IANA timezone') return m.spend_timezone_invalid({}, options)
+  if (raw === 'invalid spend reset IANA timezone') return m.spend_local_time_invalid({}, options)
   if (!payload?.code) {
     return localizeArtifactValidationError(raw, options) ?? m.backend_error_unknown({ message: raw }, options)
   }

@@ -608,8 +608,8 @@ test.describe('statistics local time across DST', () => {
     await dialog.getByRole('button', { name: 'Apply range', exact: true }).click()
     await expectWindow(requests, { start: Date.UTC(2026, 2, 8, 4, 45), end: Date.UTC(2026, 2, 9, 4) })
     await page.getByRole('button', { name: 'Date and time range', exact: true }).click()
-    await expect(page.getByRole('dialog').getByLabel('Start', { exact: true })).toHaveValue('2026-03-07T23:45')
-    await expect(page.getByRole('dialog').getByLabel('End', { exact: true })).toHaveValue('2026-03-09T00:00')
+    await expect(page.getByRole('dialog').getByLabel('Start', { exact: true })).toHaveValue('2026-03-07 23:45')
+    await expect(page.getByRole('dialog').getByLabel('End', { exact: true })).toHaveValue('2026-03-09 00:00')
   })
 
   for (const [name, start, end] of [

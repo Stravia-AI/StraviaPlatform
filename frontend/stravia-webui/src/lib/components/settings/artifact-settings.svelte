@@ -11,6 +11,8 @@ import {
   type ImageCompressionSettings,
 } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
+import DateTimePicker from '#lib/components/date-time-picker.svelte'
+import { localDateTime } from '#lib/local-date-time.js'
 import FormSection from '#lib/components/form-section.svelte'
 import InlineSettingInput from '#lib/components/inline-setting-input.svelte'
 import RequestFailure from '#lib/components/request-failure.svelte'
@@ -98,20 +100,9 @@ let s3ExpiryInitial = ''
 let s3Saving = $state(false)
 let s3Error = $state('')
 
-function pad(value: number): string {
-  return String(value).padStart(2, '0')
-}
-
-function toLocalDatetime(ms: number | null | undefined): string {
-  if (ms == null) return ''
-  const date = new Date(ms)
-  if (Number.isNaN(date.getTime())) return ''
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`
-}
-
 function openS3Editor(): void {
   s3Draft = { ...emptyS3, ...artifact?.s3 }
-  s3ExpiryText = toLocalDatetime(s3Draft.credentials_expires_at)
+  s3ExpiryText = localDateTime(s3Draft.credentials_expires_at)
   s3ExpiryInitial = s3ExpiryText
   s3Error = ''
   s3Open = true
@@ -496,7 +487,7 @@ async function saveImageCompression(): Promise<void> {
     <Field.Field size="datetime">
       <Field.FieldLabel for="artifact-s3-expiry">{m.artifact_s3_expiry()}</Field.FieldLabel>
       <Field.FieldDescription>{m.artifact_s3_expiry_help()}</Field.FieldDescription>
-      <Input id="artifact-s3-expiry" type="datetime-local" bind:value={s3ExpiryText} disabled={s3Saving} />
+      <DateTimePicker id="artifact-s3-expiry" bind:value={s3ExpiryText} disabled={s3Saving} />
     </Field.Field>
   </Field.FieldGroup>
 </SettingsSheet>

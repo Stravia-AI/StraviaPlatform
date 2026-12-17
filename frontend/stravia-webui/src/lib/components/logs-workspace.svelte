@@ -82,7 +82,8 @@ import * as Dialog from '#lib/components/ui/dialog/index.js'
 import * as DropdownMenu from '#lib/components/ui/dropdown-menu/index.js'
 import * as Empty from '#lib/components/ui/empty/index.js'
 import * as Field from '#lib/components/ui/field/index.js'
-import { Input } from '#lib/components/ui/input/index.js'
+import DateTimePicker from '#lib/components/date-time-picker.svelte'
+import { localDateTime, localTimestamp } from '#lib/local-date-time.js'
 import * as Select from '#lib/components/ui/select/index.js'
 import * as Sheet from '#lib/components/ui/sheet/index.js'
 import { Slider } from '#lib/components/ui/slider/index.js'
@@ -493,8 +494,8 @@ function locateInteraction(id: string): void {
     return
   }
 }
-const draftStartMs = $derived(new Date(draftStart).getTime())
-const draftEndMs = $derived(new Date(draftEnd).getTime())
+const draftStartMs = $derived(localTimestamp(draftStart, true))
+const draftEndMs = $derived(localTimestamp(draftEnd, true))
 const validDraftRange = $derived(isValidObservationRange(draftStartMs, draftEndMs))
 
 let globalErrorWindow = false
@@ -694,15 +695,9 @@ const windowSelectedLabel = $derived(
 )
 const windowPresetValue = $derived(ws.customRange ? '' : String(ws.durationMs / 60_000))
 
-function localDateTime(timestamp: number): string {
-  const date = new Date(timestamp)
-  const pad = (value: number) => String(value).padStart(2, '0')
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
-}
-
 function openRange(): void {
-  draftStart = localDateTime(ws.windowStart)
-  draftEnd = localDateTime(ws.windowEnd)
+  draftStart = localDateTime(ws.windowStart, true)
+  draftEnd = localDateTime(ws.windowEnd, true)
   rangeOpen = true
 }
 
@@ -1158,10 +1153,10 @@ async function downloadBundle(): Promise<void> {
       <Field.FieldGroup>
         <Field.Field data-invalid={!validDraftRange || undefined}>
           <Field.FieldLabel for="observation-start">{m.observation_start_time()}</Field.FieldLabel>
-          <Input
+          <DateTimePicker
             id="observation-start"
-            type="datetime-local"
-            step="1"
+            portalTarget={fullscreen ? workspaceEl : undefined}
+            seconds
             required
             bind:value={draftStart}
             aria-invalid={!validDraftRange}
@@ -1169,10 +1164,10 @@ async function downloadBundle(): Promise<void> {
         </Field.Field>
         <Field.Field data-invalid={!validDraftRange || undefined}>
           <Field.FieldLabel for="observation-end">{m.observation_end_time()}</Field.FieldLabel>
-          <Input
+          <DateTimePicker
             id="observation-end"
-            type="datetime-local"
-            step="1"
+            portalTarget={fullscreen ? workspaceEl : undefined}
+            seconds
             required
             bind:value={draftEnd}
             aria-invalid={!validDraftRange}

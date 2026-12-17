@@ -40,10 +40,3 @@ export function hitWindowQuery(
 ): Required<Pick<CredentialDiscoveryQuery, 'start_at'>> & Pick<CredentialDiscoveryQuery, 'end_at'> {
   return window.live ? { start_at: now - window.spanMs } : { start_at: window.startAt, end_at: window.endAt }
 }
-
-/** `datetime-local` 输入框使用的本地时间，精确到秒。 */
-export function toLocalDateTimeInput(timestamp: number): string {
-  const date = new Date(timestamp)
-  const pad = (value: number) => String(value).padStart(2, '0')
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
-}

@@ -29,7 +29,8 @@ import { Button } from '#lib/components/ui/button/index.js'
 import * as Dialog from '#lib/components/ui/dialog/index.js'
 import * as Empty from '#lib/components/ui/empty/index.js'
 import * as Field from '#lib/components/ui/field/index.js'
-import { Input } from '#lib/components/ui/input/index.js'
+import DateTimePicker from '#lib/components/date-time-picker.svelte'
+import { localDateTime, localTimestamp } from '#lib/local-date-time.js'
 import * as InputGroup from '#lib/components/ui/input-group/index.js'
 import { renderSnippet, type SortingState } from '@tanstack/svelte-table'
 import ListFilterIcon from '@lucide/svelte/icons/list-filter'
@@ -66,7 +67,6 @@ import {
   hitWindowBounds,
   isValidHitRange,
   shiftHitWindow,
-  toLocalDateTimeInput,
   type HitWindow,
 } from '#lib/credential-hit-window.js'
 import { getDataTableLabels } from '#lib/data-table-labels.js'
@@ -310,8 +310,8 @@ const windowPresetValue = $derived(hitWindow.custom ? '' : String(hitWindow.span
 const windowSelectedLabel = $derived(
   windowPresets.find((preset) => preset.value === windowPresetValue)?.label ?? m.observation_custom_range(),
 )
-const draftStartMs = $derived(new Date(draftStart).getTime())
-const draftEndMs = $derived(new Date(draftEnd).getTime())
+const draftStartMs = $derived(localTimestamp(draftStart, true))
+const draftEndMs = $derived(localTimestamp(draftEnd, true))
 const validDraftRange = $derived(isValidHitRange(draftStartMs, draftEndMs))
 
 $effect(() => {
@@ -322,8 +322,8 @@ $effect(() => {
 })
 
 function openRange(): void {
-  draftStart = toLocalDateTimeInput(hitBounds.startAt)
-  draftEnd = toLocalDateTimeInput(hitBounds.endAt)
+  draftStart = localDateTime(hitBounds.startAt, true)
+  draftEnd = localDateTime(hitBounds.endAt, true)
   rangeOpen = true
 }
 
@@ -865,10 +865,9 @@ function selectMatch(match: CredentialMatch): void {
       <Field.FieldGroup>
         <Field.Field data-invalid={!validDraftRange || undefined}>
           <Field.FieldLabel for="credential-range-start">{m.observation_start_time()}</Field.FieldLabel>
-          <Input
+          <DateTimePicker
             id="credential-range-start"
-            type="datetime-local"
-            step="1"
+            seconds
             required
             bind:value={draftStart}
             aria-invalid={!validDraftRange}
@@ -876,10 +875,9 @@ function selectMatch(match: CredentialMatch): void {
         </Field.Field>
         <Field.Field data-invalid={!validDraftRange || undefined}>
           <Field.FieldLabel for="credential-range-end">{m.observation_end_time()}</Field.FieldLabel>
-          <Input
+          <DateTimePicker
             id="credential-range-end"
-            type="datetime-local"
-            step="1"
+            seconds
             required
             bind:value={draftEnd}
             aria-invalid={!validDraftRange}

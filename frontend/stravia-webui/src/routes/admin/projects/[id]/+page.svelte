@@ -82,9 +82,7 @@ const spentLabel = $derived(
   !project.spend ? m.spend_not_recorded() : spend.symbol ? formatAmount(project.spend.spent, spend.symbol) : '—',
 )
 const lastResetLabel = $derived(
-  project.spend?.reset_at
-    ? resetTime(project.spend.reset_at, project.spend_reset_policy?.timezone)
-    : m.projects_budget_never_reset(),
+  project.spend?.reset_at ? resetTime(project.spend.reset_at) : m.projects_budget_never_reset(),
 )
 
 function reset(project: Project) {

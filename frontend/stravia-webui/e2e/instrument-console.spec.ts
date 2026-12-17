@@ -808,7 +808,7 @@ test('API Key editor keeps compact controls and help inside the editor', async (
       nameBox: measure(element.querySelector('#api-key-name')!),
       overlayBox: measure(element),
       rpmBox: measure(element.querySelector('[data-slot="input-group"]:has(#api-key-rpm-limit)')!),
-      expiresAtBox: measure(element.querySelector('#api-key-expires')!),
+      expiresAtBox: measure(element.querySelector('[data-slot="input-group"]:has(#api-key-expires)')!),
       rem: parseFloat(getComputedStyle(document.documentElement).fontSize),
     }
   })

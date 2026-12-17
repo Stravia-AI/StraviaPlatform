@@ -1,4 +1,6 @@
 <script lang="ts">
+import DateTimePicker from '#lib/components/date-time-picker.svelte'
+import { localDateTime } from '#lib/local-date-time.js'
 import SpendFields from '#lib/components/spend-fields.svelte'
 import { resetTime, spendChanges, spendDraft } from '#lib/spend.js'
 import { createSpendEditor } from '#lib/spend-editor.svelte.js'
@@ -116,18 +118,11 @@ function keyForm(source: ApiKey | undefined = initial): KeyForm {
     projectId: project?.id ?? source?.project_id ?? initialProjectId ?? DEFAULT_PROJECT_ID,
     rpmLimit: source?.rpm_limit ? String(source.rpm_limit) : '',
     quota: spendDraft(source),
-    expiresAt: source?.expires_at ? toDateTimeLocal(source.expires_at) : '',
+    expiresAt: localDateTime(source?.expires_at),
     enabled: source?.is_enabled ?? true,
     transparentInjectionEnabled: source?.transparent_injection_enabled ?? false,
     historyRecallEnabled: source?.history_recall_enabled ?? false,
   }
-}
-
-function toDateTimeLocal(value: string): string {
-  const date = new Date(value)
-  if (Number.isNaN(date.valueOf())) return ''
-  const offset = date.getTimezoneOffset() * 60_000
-  return new Date(date.valueOf() - offset).toISOString().slice(0, 16)
 }
 
 function setOpen(next: boolean): void {
@@ -170,9 +165,7 @@ async function resetSpent(): Promise<void> {
 const spentLabel = $derived(
   !counter ? m.spend_not_recorded() : spend.symbol ? formatAmount(counter.spent, spend.symbol) : '—',
 )
-const lastResetLabel = $derived(
-  counter?.reset_at ? resetTime(counter.reset_at, live?.spend_reset_policy?.timezone) : m.spend_never_reset(),
-)
+const lastResetLabel = $derived(counter?.reset_at ? resetTime(counter.reset_at) : m.spend_never_reset())
 
 async function saveKey(moveConfirmed = false): Promise<void> {
   if (saving) return
@@ -219,7 +212,7 @@ async function saveKey(moveConfirmed = false): Promise<void> {
       if (input.transparent_injection_enabled === apiKey.transparent_injection_enabled)
         delete changes.transparent_injection_enabled
       if (historyRecallEnabled === apiKey.history_recall_enabled) delete changes.history_recall_enabled
-      if (form.expiresAt === (apiKey.expires_at ? toDateTimeLocal(apiKey.expires_at) : '')) delete changes.expires_at
+      if (form.expiresAt === localDateTime(apiKey.expires_at)) delete changes.expires_at
       else changes.expires_at = input.expires_at ?? null
       await admin.apiKeys.update(apiKey.id, changes, project?.id)
       baseline.reset()
@@ -389,7 +382,7 @@ async function saveKey(moveConfirmed = false): Promise<void> {
           <Field.Label for="api-key-expires" hint={m.api_key_editor_never_expires_placeholder()}>
             {m.api_key_editor_expires()}
           </Field.Label>
-          <Input id="api-key-expires" bind:value={form.expiresAt} type="datetime-local" />
+          <DateTimePicker id="api-key-expires" bind:value={form.expiresAt} />
         </Field.Field>
       </Field.Group>
       {#if apiKey}

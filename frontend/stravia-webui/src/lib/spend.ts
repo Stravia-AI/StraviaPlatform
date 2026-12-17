@@ -1,3 +1,5 @@
+import { getLocalTimeZone, parseDateTime, resetLocalTimeZone } from '@internationalized/date'
+import { isLocalDate, isLocalTime, localDateTime } from '#lib/local-date-time.js'
 import * as m from '#lib/paraglide/messages.js'
 import { getLocale } from '#lib/paraglide/runtime.js'
 import type { Project, SpendResetPolicy } from '#lib/types.js'
@@ -12,20 +14,50 @@ export interface SpendDraft {
   days: number | undefined
   firstDate: string
   time: string
-  timezone: string
+  readonly deviceZone: string
+  original?: { saved: SpendResetPolicy; local: SpendResetPolicy | null }
 }
 
-/** Start an unlimited draft or copy the current project/key settings without its counter. */
-export function spendDraft(source?: SpendSettings): SpendDraft {
-  const policy = source?.spend_reset_policy
+// 跨区的月计划以服务端下次边界为准；间隔计划换算首次边界，保留周期起点。
+function localPolicy(saved: SpendResetPolicy, timezone: string, next?: string | null): SpendResetPolicy | null {
+  if (saved.timezone === timezone) return saved
+  let sourceDay: Intl.DateTimeFormat
+  try {
+    sourceDay = new Intl.DateTimeFormat('en-US', { day: 'numeric', timeZone: saved.timezone })
+  } catch (error) {
+    // 旧 WebView 可能不认识服务端已支持的地区；不把原钟点冒充本地时间。
+    if (error instanceof RangeError) return null
+    throw error
+  }
+  if (sourceDay.resolvedOptions().timeZone === timezone) return { ...saved, timezone }
+  if (saved.type === 'monthly') {
+    if (!next) return null
+    const date = new Date(next)
+    // 换算没有跨日时保留原计划日，不能把短月的 28 日写回每月 31 日计划。
+    const day = Number(sourceDay.format(date)) === date.getDate() ? saved.day : date.getDate()
+    return { type: saved.type, day, time: localDateTime(date).slice(11), timezone }
+  }
+  const instant = parseDateTime(`${saved.first_reset_date}T${saved.time}`).toDate(saved.timezone)
+  const [date, time] = localDateTime(instant).split('T')
+  return { ...saved, time, timezone, first_reset_date: date }
+}
+
+/** 把打开时的计划投影到本地；不同地区的自然日周期不一定等价，未编辑时必须保留原计划。 */
+export function spendDraft(source?: SpendSettings & Pick<Project, 'spend'>): SpendDraft {
+  // 长驻页面可能跨设备时区切换；每次打开重读一次，预览和提交共用快照。
+  resetLocalTimeZone()
+  const deviceZone = getLocalTimeZone()
+  const saved = source?.spend_reset_policy
+  const policy = saved ? localPolicy(saved, deviceZone, source?.spend?.next_reset_at) : null
   return {
     amount: source?.spend_limit ?? '',
-    mode: policy?.type ?? (source?.spend_limit == null ? 'unlimited' : 'fixed'),
+    mode: saved?.type ?? (source?.spend_limit == null ? 'unlimited' : 'fixed'),
     day: policy?.type === 'monthly' ? policy.day : 1,
     days: policy?.type === 'interval_days' ? policy.days : 7,
     firstDate: policy?.type === 'interval_days' ? policy.first_reset_date : '',
     time: policy?.time ?? '00:00',
-    timezone: policy?.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone,
+    deviceZone,
+    original: saved && saved !== policy ? { saved, local: policy } : undefined,
   }
 }
 
@@ -36,11 +68,17 @@ export function amountIssue(draft: SpendDraft): string {
   return /^(?:0|[1-9]\d*)(?:\.\d+)?$/.test(value) && /[1-9]/.test(value) ? '' : m.spend_limit_invalid()
 }
 
-/** Build a complete policy for preview or submission; Core validates the IANA zone and computes dates. */
+/** 预览和提交使用同一份计划；只有修改周期时才按当前设备的自然日重新安排。 */
 export function resetPolicy(draft: SpendDraft): SpendResetPolicy | null {
-  const { mode, day, days, firstDate, time } = draft
-  const timezone = draft.timezone.trim()
-  if (!timezone || !/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) return null
+  const { original } = draft
+  if (original && !original.local && draft.mode === original.saved.type) return original.saved
+  const policy = draftPolicy(draft)
+  return original?.local && samePolicy(policy, original.local) ? original.saved : policy
+}
+
+function draftPolicy(draft: SpendDraft): SpendResetPolicy | null {
+  const { mode, day, days, firstDate, time, deviceZone: timezone } = draft
+  if (!isLocalTime(time)) return null
   if (mode === 'monthly' && day && Number.isInteger(day) && day >= 1 && day <= 31)
     return { type: mode, day, time, timezone }
   if (
@@ -49,7 +87,7 @@ export function resetPolicy(draft: SpendDraft): SpendResetPolicy | null {
     Number.isInteger(days) &&
     days >= 1 &&
     days <= 36500 &&
-    /^\d{4}-\d{2}-\d{2}$/.test(firstDate)
+    isLocalDate(firstDate)
   )
     return { type: mode, days, first_reset_date: firstDate, time, timezone }
   return null
@@ -84,23 +122,18 @@ export function spendChanges(draft: SpendDraft, initial?: SpendSettings): SpendS
   return changes
 }
 
-/** Render the server's UTC instant in the policy zone, retaining UTC if browser tzdata is older. */
-export function resetTime(instant: string, timezone = Intl.DateTimeFormat().resolvedOptions().timeZone): string {
-  try {
-    const formatter = new Intl.DateTimeFormat(getLocale(), {
-      timeZone: timezone,
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-      hourCycle: 'h23',
-    })
-    return `${formatter.format(new Date(instant))} ${timezone}`
-  } catch (error) {
-    if (error instanceof RangeError) return instant
-    throw error
-  }
+/** 将服务端的 UTC 重置时刻显示为当前设备的本地日期和时间。 */
+export function resetTime(instant: string): string {
+  const date = new Date(instant)
+  if (!Number.isFinite(date.getTime())) return '—'
+  return date.toLocaleString(getLocale(), {
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+  })
 }
 
 /** One timer per query. Keep long intervals inside browser limits and back off stale server projections. */

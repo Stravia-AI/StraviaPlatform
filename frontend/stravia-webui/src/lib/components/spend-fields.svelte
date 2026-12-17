@@ -1,7 +1,9 @@
 <script lang="ts">
 import type { createSpendEditor } from '#lib/spend-editor.svelte.js'
+import DateTimePicker from '#lib/components/date-time-picker.svelte'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
+import { Button } from '#lib/components/ui/button/index.js'
 import * as Field from '#lib/components/ui/field/index.js'
 import { Input } from '#lib/components/ui/input/index.js'
 import * as InputGroup from '#lib/components/ui/input-group/index.js'
@@ -26,7 +28,6 @@ const modes = $derived({
 const periodic = $derived(draft.mode === 'monthly' || draft.mode === 'interval_days')
 const issue = $derived(amountIssue(draft))
 const policy = $derived(editor.policy)
-const zones = $derived(periodic ? Intl.supportedValuesOf('timeZone') : [])
 
 function changeMode(mode: string) {
   if (mode === 'unlimited' || mode === 'fixed' || mode === 'monthly' || mode === 'interval_days') {
@@ -96,44 +97,38 @@ function setAmount(value: unknown) {
   </Field.Group>
   {#if periodic}
     {@const monthly = draft.mode === 'monthly'}
-    <Field.Group
-      class={cn(
-        'grid grid-cols-1 gap-3 @min-[22rem]/field-group:grid-cols-2',
-        monthly && '@min-[27rem]/field-group:grid-cols-[1fr_1fr_1.3fr]',
-      )}>
-      {#if monthly}
+    {#if draft.original?.local === null && draft.mode === draft.original.saved.type}
+      <Field.Description>{m.spend_conversion_unavailable()}</Field.Description>
+      <Button variant="outline" size="sm" class="self-start" onclick={() => (draft.original = undefined)}>
+        {m.spend_replace_schedule()}
+      </Button>
+    {:else}
+      <Field.Group
+        class={cn(
+          'grid grid-cols-1 gap-3 @min-[22rem]/field-group:grid-cols-2',
+          !monthly && '@min-[29rem]/field-group:grid-cols-[1fr_1.45fr_1fr]',
+        )}>
+        {#if monthly}
+          <Field.Field>
+            <Field.Label for={`${id}-day`} hint={m.spend_short_month()}>{m.spend_day()}</Field.Label>
+            <Input id={`${id}-day`} type="number" min={1} max={31} step={1} required bind:value={draft.day} />
+          </Field.Field>
+        {:else}
+          <Field.Field>
+            <Field.Label for={`${id}-days`}>{m.spend_days()}</Field.Label>
+            <Input id={`${id}-days`} type="number" min={1} max={36500} step={1} required bind:value={draft.days} />
+          </Field.Field>
+          <Field.Field>
+            <Field.Label for={`${id}-date`} hint={m.spend_anchor_help()}>{m.spend_first_date()}</Field.Label>
+            <DateTimePicker id={`${id}-date`} type="date" required bind:value={draft.firstDate} />
+          </Field.Field>
+        {/if}
         <Field.Field>
-          <Field.Label for={`${id}-day`} hint={m.spend_short_month()}>{m.spend_day()}</Field.Label>
-          <Input id={`${id}-day`} type="number" min={1} max={31} step={1} required bind:value={draft.day} />
+          <Field.Label for={`${id}-time`}>{m.spend_time()}</Field.Label>
+          <DateTimePicker id={`${id}-time`} type="time" required bind:value={draft.time} />
         </Field.Field>
-      {:else}
-        <Field.Field>
-          <Field.Label for={`${id}-days`}>{m.spend_days()}</Field.Label>
-          <Input id={`${id}-days`} type="number" min={1} max={36500} step={1} required bind:value={draft.days} />
-        </Field.Field>
-        <Field.Field>
-          <Field.Label for={`${id}-date`} hint={m.spend_anchor_help()}>{m.spend_first_date()}</Field.Label>
-          <Input id={`${id}-date`} type="date" required bind:value={draft.firstDate} />
-        </Field.Field>
-      {/if}
-      <Field.Field>
-        <Field.Label for={`${id}-time`}>{m.spend_time()}</Field.Label>
-        <Input id={`${id}-time`} type="time" required bind:value={draft.time} />
-      </Field.Field>
-      <Field.Field class={cn(monthly && 'col-span-full @min-[27rem]/field-group:col-span-1')}>
-        <Field.Label for={`${id}-timezone`}>{m.spend_timezone()}</Field.Label>
-        <Input
-          id={`${id}-timezone`}
-          required
-          list={`${id}-zones`}
-          bind:value={draft.timezone}
-          placeholder="Asia/Shanghai" />
-        <datalist id={`${id}-zones`}>
-          <option value="UTC"></option>
-          {#each zones as zone (zone)}<option value={zone}></option>{/each}
-        </datalist>
-      </Field.Field>
-    </Field.Group>
+      </Field.Group>
+    {/if}
     {#if editor.symbol && policy && editor.schedule.error}
       <RequestFailure
         message={m.spend_preview_failed({ reason: localizeBackendErrorMessage(editor.schedule.error) })}
@@ -144,7 +139,7 @@ function setAmount(value: unknown) {
         {#if !policy}{m.spend_schedule_invalid()}
         {:else if !editor.next}{m.common_loading()}
         {:else}{m.spend_preview({
-            time: resetTime(editor.next, policy.timezone),
+            time: resetTime(editor.next),
             amount: formatAmount(draft.amount.trim(), editor.symbol),
           })}
         {/if}

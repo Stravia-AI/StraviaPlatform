@@ -7,7 +7,8 @@ import { goto } from '$app/navigation'
 import { resolve } from '$app/paths'
 import { page } from '$app/state'
 import { keyLabeler } from '#lib/key-label.js'
-import { STATS_QUARTER_MS, liveStatsWindow, localStatsDateTime, parseLocalStatsDateTime } from '#lib/stats-window.js'
+import { STATS_QUARTER_MS, liveStatsWindow, parseLocalStatsDateTime } from '#lib/stats-window.js'
+import { localDateTime } from '#lib/local-date-time.js'
 import {
   isPlainObject,
   parseBoolean,
@@ -20,7 +21,7 @@ import {
 import type { StatsFilter, StatsWindow } from '#lib/types/stats.js'
 import * as Dialog from '#lib/components/ui/dialog/index.js'
 import * as Field from '#lib/components/ui/field/index.js'
-import { Input } from '#lib/components/ui/input/index.js'
+import DateTimePicker from '#lib/components/date-time-picker.svelte'
 import * as Popover from '#lib/components/ui/popover/index.js'
 import { SegmentedControl, type SegmentedControlOption } from '#lib/components/ui/segmented-control/index.js'
 import * as Tooltip from '#lib/components/ui/tooltip/index.js'
@@ -517,8 +518,8 @@ function returnLive(): void {
   syncProjectWindow()
 }
 function openRange(): void {
-  draftStart = localStatsDateTime(window.start_at)
-  draftEnd = localStatsDateTime(window.end_at)
+  draftStart = localDateTime(window.start_at)
+  draftEnd = localDateTime(window.end_at)
   rangeOpen = true
 }
 function applyRange(): void {
@@ -2093,10 +2094,9 @@ const selectedPresetLabel = $derived(
       <Field.FieldGroup>
         <Field.Field data-invalid={startIssue != null || undefined}>
           <Field.FieldLabel for="stats-start">{m.stats_range_start()}</Field.FieldLabel>
-          <Input
+          <DateTimePicker
             id="stats-start"
-            type="datetime-local"
-            step="900"
+            minuteStep={15}
             required
             bind:value={draftStart}
             aria-invalid={startIssue != null}
@@ -2105,10 +2105,9 @@ const selectedPresetLabel = $derived(
         </Field.Field>
         <Field.Field data-invalid={endIssue != null || undefined}>
           <Field.FieldLabel for="stats-end">{m.stats_range_end()}</Field.FieldLabel>
-          <Input
+          <DateTimePicker
             id="stats-end"
-            type="datetime-local"
-            step="900"
+            minuteStep={15}
             required
             bind:value={draftEnd}
             aria-invalid={endIssue != null}
