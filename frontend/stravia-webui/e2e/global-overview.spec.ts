@@ -235,11 +235,11 @@ test('resource errors stay independent, recover on retry, and open the affected 
   await allowances.getByRole('button', { name: 'Retry' }).click()
   await expect(allowances.getByRole('link', { name: /Alpha.*Tight/ })).toHaveAttribute(
     'href',
-    '/admin/providers/allowances?provider=low',
+    '/admin/allowances?provider=low',
   )
   await expect(allowances.getByRole('link', { name: /Bravo.*Stale/ })).toHaveAttribute(
     'href',
-    '/admin/providers/allowances?provider=old',
+    '/admin/allowances?provider=old',
   )
   await expect(allowances).not.toContainText('Normal')
   await expect(main.getByRole('link', { name: /Upstream errors.*5/ })).toHaveAttribute('href', /tab=upstream-errors/)

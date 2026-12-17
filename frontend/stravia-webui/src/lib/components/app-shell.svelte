@@ -24,6 +24,7 @@ import PlugZapIcon from '@lucide/svelte/icons/plug-zap'
 import ScrollTextIcon from '@lucide/svelte/icons/scroll-text'
 import UserRoundIcon from '@lucide/svelte/icons/user-round'
 import SignOutIcon from '@lucide/svelte/icons/log-out'
+import WalletIcon from '@lucide/svelte/icons/wallet'
 import { userPrefersMode } from 'mode-watcher'
 import { onMount, tick, untrack } from 'svelte'
 import type { Snippet } from 'svelte'
@@ -215,6 +216,7 @@ const builtInNavigationGroups = $derived<NavigationGroup[]>([
     label: m.app_shell_nav_infrastructure,
     items: [
       { href: '/providers', label: m.app_shell_nav_model_services, icon: PlugZapIcon },
+      { href: '/allowances', label: m.app_shell_nav_allowances, icon: WalletIcon },
       { href: '/workers', label: m.app_shell_nav_workers, icon: CpuIcon, experimentalFeature: 'workers' },
       { href: '/models', label: m.app_shell_nav_models, icon: ListTreeIcon },
     ],
@@ -355,9 +357,6 @@ function taskBreadcrumbs(): BreadcrumbItem[] {
   if (currentPath === navigationHrefPath(navigationItem.href)) return [parent]
 
   if (managedId) return [{ ...parent, href: adminPath('projects') }, { label: project?.name.trim() || managedId }]
-  if (currentPath === '/providers/allowances') {
-    return [{ ...parent, href: adminPath('providers') }, { label: m.allowances_title() }]
-  }
   if (breadcrumbProviderId) {
     const providerName =
       breadcrumbProvidersQuery.data?.find((provider) => provider.id === breadcrumbProviderId)?.name ??

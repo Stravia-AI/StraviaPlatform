@@ -9,6 +9,7 @@ import {
   formatDuration,
   formatNumber,
   formatPercent,
+  formatPercentRange,
   formatPixels,
   formatTime,
   formatTokenCount,
@@ -38,6 +39,12 @@ describe('locale-aware standalone values', () => {
     expect(formatNumber(1_234_567.89, ZH)).toBe('1,234,567.89')
     expect(formatPercent(0.125, EN)).toBe('12.5%')
     expect(formatPercent(0.125, ZH)).toBe('12.5%')
+  })
+
+  test('small gaps do not round up to a perfect first-pass rate', () => {
+    expect(formatPercentRange([0.999999, 1], ZH)).toBe('99.99%–100%')
+    expect(formatPercentRange([0.000001, 0.000002], EN)).toBe('0%–0.01%')
+    expect(formatPercentRange([0.57, 0.574], ZH)).toBe('57%–57.4%')
   })
 
   test('uses locale date order and a 24-hour local time', () => {

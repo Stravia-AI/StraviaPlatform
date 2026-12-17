@@ -2,7 +2,7 @@
 import CircleHelpIcon from '@lucide/svelte/icons/circle-help'
 
 import * as m from '#lib/paraglide/messages.js'
-import { formatPercent } from '#lib/format.js'
+import { formatPercent, formatPercentRange } from '#lib/format.js'
 import type { AvailabilityMode, AvailabilitySummary as AvailabilitySummaryData } from '#lib/stats-chart.js'
 import * as Tooltip from '#lib/components/ui/tooltip/index.js'
 
@@ -34,7 +34,11 @@ let open = $state(false)
         {m.stats_first_pass_success_rate()}
       </dt>
       <dd class="font-technical text-right font-medium whitespace-nowrap">
-        {summary.firstPass == null ? '—' : formatPercent(summary.firstPass)}
+        {#if summary.firstPassRange}
+          {formatPercentRange(summary.firstPassRange)}
+        {:else}
+          {summary.firstPass == null ? '—' : formatPercent(summary.firstPass)}
+        {/if}
       </dd>
     {/if}
   </dl>

@@ -3,20 +3,18 @@ import { Axis, Chart, Circle, Path, Svg, Tooltip, type ChartState } from 'layerc
 
 import { chartMotion } from '#lib/chart-motion.svelte.js'
 import * as m from '#lib/paraglide/messages.js'
-import { formatCompactCount, formatNumber, formatPercent, formatTime } from '#lib/format.js'
+import { formatCompactCount, formatNumber, formatPercent, formatPercentRange, formatTime } from '#lib/format.js'
 import {
   computeAvailabilityAxis,
   sampleSmoothCubicY,
-  smoothCubicBandPath,
   smoothCubicPath,
   type AvailabilityChartPoint,
   type AvailabilityMode,
-  type ChartBandPoint,
   type ChartXYPoint,
 } from '#lib/stats-chart.js'
 
 type AvailabilityChartContext = ChartState<AvailabilityChartPoint>
-type AvailabilitySeries = 'final' | 'firstPass' | 'upstreamAttemptSuccess'
+type RequestCoord = ChartXYPoint & { top: number; bottom: number }
 
 let {
   points,
@@ -41,12 +39,12 @@ const descriptionId = $props.id()
 const axis = $derived(computeAvailabilityAxis(points, mode))
 
 // 仅收集有实测值的点用于保界平滑曲线与贴线高亮采样，空桶不断线；单点由独立圆点呈现。
-function seriesCoords(chart: AvailabilityChartContext, series: AvailabilitySeries): ChartXYPoint[] {
+function upstreamSeries(chart: AvailabilityChartContext): ChartXYPoint[] {
   const scale = chart.yScale
   if (!scale) return []
   const coords: ChartXYPoint[] = []
   for (const point of points) {
-    const value = point[series]
+    const value = point.upstreamAttemptSuccess
     if (value == null) continue
     const x = Number(chart.xScale(point.bucket))
     const y = Number(scale(value))
@@ -55,21 +53,70 @@ function seriesCoords(chart: AvailabilityChartContext, series: AvailabilitySerie
   return coords
 }
 
-/** 两线之间的自动恢复差值带，仅取最终成功率与一次通过率均已知的实测桶生成连续平滑填充。 */
-function bandPath(chart: AvailabilityChartContext): string {
-  const scale = chart.yScale
-  if (!scale) return ''
-  const bandPoints: ChartBandPoint[] = []
-  for (const point of points) {
-    if (point.final == null || point.firstPass == null) continue
-    const x = Number(chart.xScale(point.bucket))
-    const yUpper = Number(scale(point.final))
-    const yLower = Number(scale(point.firstPass))
-    if (Number.isFinite(x) && Number.isFinite(yUpper) && Number.isFinite(yLower)) {
-      bandPoints.push({ x, yUpper, yLower })
-    }
+/** 每段共用横向控制点和两端的水平切线，确保曲线穿过各桶实测值且上下界不交叉。反向用于闭合色带。 */
+function requestPath(coords: RequestCoord[], field: 'y' | 'top' | 'bottom', reverse = false): string {
+  if (coords.length < 2) return ''
+  const step = reverse ? -1 : 1
+  let i = reverse ? coords.length - 1 : 0
+  let prev = coords[i]
+  let path = `${reverse ? 'L' : 'M'}${prev.x},${prev[field]}`
+  for (i += step; i >= 0 && i < coords.length; i += step) {
+    const next = coords[i]
+    const middle = (prev.x + next.x) / 2
+    path += `C${middle},${prev[field]},${middle},${next[field]},${next.x},${next[field]}`
+    prev = next
   }
-  return smoothCubicBandPath(bandPoints)
+  return path
+}
+
+/** 实测值是上下界重合的特例。部分缺失时虚线沿下界延伸，缺失部分单独着色；完全未知才断开。 */
+function requestPlot(chart: AvailabilityChartContext) {
+  const scale = chart.yScale
+  const final: RequestCoord[] = []
+  const segment: RequestCoord[] = []
+  const singles: RequestCoord[] = []
+  let firstPassPath = ''
+  let bandPath = ''
+  let rangePath = ''
+  let ranges = ''
+  let partial = false
+
+  function finishSegment() {
+    if (segment.length > 1) {
+      firstPassPath += requestPath(segment, 'bottom')
+      bandPath += requestPath(segment, 'y') + requestPath(segment, 'top', true) + 'Z'
+      if (partial) rangePath += requestPath(segment, 'top') + requestPath(segment, 'bottom', true) + 'Z'
+    } else if (segment.length === 1 && !partial) {
+      singles.push(segment[0])
+    }
+    segment.length = 0
+    partial = false
+  }
+
+  if (scale) {
+    for (const point of points) {
+      if (point.final == null) continue
+      const x = Number(chart.xScale(point.bucket))
+      const y = Number(scale(point.final))
+      if (!Number.isFinite(x) || !Number.isFinite(y)) continue
+      const coord = { x, y, top: y, bottom: y }
+      final.push(coord)
+      if (point.firstPassRange) {
+        coord.top = Number(scale(point.firstPassRange[1]))
+        coord.bottom = Number(scale(point.firstPassRange[0]))
+        partial = true
+        ranges += `M${x - 3},${coord.top}h6m-3,0V${coord.bottom}m-3,0h6`
+      } else if (point.firstPass != null) {
+        coord.top = coord.bottom = Number(scale(point.firstPass))
+      } else {
+        finishSegment()
+        continue
+      }
+      segment.push(coord)
+    }
+    finishSegment()
+  }
+  return { finalPath: requestPath(final, 'y'), final, firstPassPath, singles, bandPath, rangePath, ranges }
 }
 
 function rateText(value: number | null): string {
@@ -82,15 +129,40 @@ function gainText(value: number | null): string {
   return `${value > 0 ? '+' : ''}${formatNumber(value)}`
 }
 
+function recoveryText(point: AvailabilityChartPoint): string {
+  if (point.maxRecoveredRequests != null) {
+    return m.stats_recovery_range({
+      low: formatNumber(point.recoveredRequests),
+      high: formatNumber(point.maxRecoveredRequests),
+    })
+  }
+  if (point.firstPass == null) return '—'
+  return m.stats_recovery_gain({
+    count: formatCompactCount(point.recoveredRequests),
+    points: gainText(point.recoveryGainPoints),
+  })
+}
+
+function missingRecoveryText(point: AvailabilityChartPoint): string {
+  return m.stats_recovery_unknown_reading({
+    missing: formatNumber(point.terminalRequests - point.recoveryKnownRequests),
+    total: formatNumber(point.terminalRequests),
+  })
+}
+
 function readout(point: AvailabilityChartPoint): string {
   if (mode === 'upstream') {
     return `${formatBucket(point.bucket)} · ${m.stats_upstream_success_rate()}: ${rateText(point.upstreamAttemptSuccess)} · ${m.stats_upstream_attempts()}: ${formatCompactCount(point.upstreamRequests)} · ${m.stats_upstream_errors()}: ${formatCompactCount(point.upstreamErrors)}`
   }
   const final = `${m.stats_final_success_rate()}: ${rateText(point.final)} (${m.stats_availability_final_reading({ failed: formatCompactCount(point.failedRequests), total: formatCompactCount(point.terminalRequests) })})`
-  const firstPass =
-    point.firstPass == null
-      ? `${m.stats_first_pass_success_rate()}: —${point.final == null ? '' : ` · ${m.stats_recovery_unknown_reading()}`}`
-      : `${m.stats_first_pass_success_rate()}: ${rateText(point.firstPass)} (${m.stats_availability_first_pass_reading({ passed: formatCompactCount(point.terminalRequests - point.failedRequests - point.recoveredRequests), total: formatCompactCount(point.terminalRequests) })}) · ${m.stats_recovery_gain({ count: formatCompactCount(point.recoveredRequests), points: gainText(point.recoveryGainPoints) })}`
+  const rate = point.firstPassRange ? formatPercentRange(point.firstPassRange) : rateText(point.firstPass)
+  let firstPass = `${m.stats_first_pass_success_rate()}: ${rate}`
+  if (point.firstPass != null) {
+    firstPass += ` (${m.stats_availability_first_pass_reading({ passed: formatCompactCount(point.terminalRequests - point.failedRequests - point.recoveredRequests), total: formatCompactCount(point.terminalRequests) })})`
+  } else if (point.final != null) {
+    firstPass += ` · ${missingRecoveryText(point)}`
+  }
+  if (point.firstPass != null || point.firstPassRange) firstPass += ` · ${recoveryText(point)}`
   const upstream = `${m.stats_upstream_attempts()}: ${formatCompactCount(point.upstreamRequests)} · ${m.stats_upstream_attempt_success_rate()}: ${rateText(point.upstreamAttemptSuccess)} · ${m.stats_availability_upstream_reading({ errors: formatCompactCount(point.upstreamErrors), total: formatCompactCount(point.upstreamRequests) })}`
   return `${formatBucket(point.bucket)} · ${final} · ${firstPass} · ${upstream}`
 }
@@ -174,9 +246,9 @@ function onkeydown(event: KeyboardEvent) {
     tooltipContext={{ mode: 'bisect-x' }}
     bind:context>
     {#snippet children({ context: chart }: { context: AvailabilityChartContext })}
-      {@const upstreamCoords = mode === 'upstream' ? seriesCoords(chart, 'upstreamAttemptSuccess') : []}
-      {@const firstPassCoords = mode === 'request' ? seriesCoords(chart, 'firstPass') : []}
-      {@const finalCoords = mode === 'request' ? seriesCoords(chart, 'final') : []}
+      {@const upstreamCoords = mode === 'upstream' ? upstreamSeries(chart) : []}
+      {@const recovery = mode === 'request' ? requestPlot(chart) : undefined}
+      {@const finalCoords = recovery?.final ?? []}
       {@const baselineY = Math.max(0, chart.height)}
       {@const activePoint = chart.tooltip.data as AvailabilityChartPoint | undefined}
       {@const activeX = activePoint ? Number(chart.xScale(activePoint.bucket)) : Number.NaN}
@@ -186,12 +258,12 @@ function onkeydown(event: KeyboardEvent) {
           ? sampleSmoothCubicY(upstreamCoords, activeX)
           : null}
       {@const activeFirstPassY =
-        mode === 'request' && hasActiveX && activePoint?.firstPass != null
-          ? sampleSmoothCubicY(firstPassCoords, activeX)
+        recovery && hasActiveX && activePoint?.firstPass != null && chart.yScale
+          ? Number(chart.yScale(activePoint.firstPass))
           : null}
       {@const activeFinalY =
-        mode === 'request' && hasActiveX && activePoint?.final != null
-          ? sampleSmoothCubicY(finalCoords, activeX)
+        recovery && hasActiveX && activePoint?.final != null && chart.yScale
+          ? Number(chart.yScale(activePoint.final))
           : null}
       <Svg>
         <Axis
@@ -253,17 +325,29 @@ function onkeydown(event: KeyboardEvent) {
               aria-hidden="true" />
           {/if}
         {:else}
-          <!-- 差值带先铺底，随后一次通过虚线、最终成功实线；重叠时实线在上方。 -->
+          <!-- 虚线画在实线上方，比率相等或很接近时仍能看到两种线型。 -->
           <Path
-            pathData={bandPath(chart)}
+            pathData={recovery?.bandPath ?? ''}
             data-slot="recovery-band"
             aria-hidden="true"
             fill="var(--chart-2)"
             fillOpacity={0.14}
             stroke="none"
             motion="none" />
+          {#if recovery?.rangePath}
+            <path d={recovery.rangePath} fill="var(--chart-2)" fill-opacity="0.3" aria-hidden="true" />
+          {/if}
           <Path
-            pathData={smoothCubicPath(firstPassCoords)}
+            pathData={recovery?.finalPath ?? ''}
+            aria-label={m.stats_final_success_rate()}
+            fill="none"
+            stroke="var(--chart-1)"
+            strokeWidth={2}
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            motion="none" />
+          <Path
+            pathData={recovery?.firstPassPath ?? ''}
             aria-label={m.stats_first_pass_success_rate()}
             fill="none"
             stroke="var(--chart-2)"
@@ -272,24 +356,18 @@ function onkeydown(event: KeyboardEvent) {
             stroke-linecap="round"
             stroke-linejoin="round"
             motion="none" />
-          <Path
-            pathData={smoothCubicPath(finalCoords)}
-            aria-label={m.stats_final_success_rate()}
-            fill="none"
-            stroke="var(--chart-1)"
-            strokeWidth={2}
-            stroke-linecap="round"
-            stroke-linejoin="round"
-            motion="none" />
-          {#if firstPassCoords.length === 1}
-            <Circle
-              cx={firstPassCoords[0].x}
-              cy={firstPassCoords[0].y}
-              r={3}
-              fill="var(--chart-2)"
-              aria-hidden="true"
-              {motion} />
+          {#if recovery?.ranges}
+            <path
+              d={recovery.ranges}
+              data-slot="first-pass-range"
+              stroke="var(--chart-2)"
+              stroke-width="2"
+              fill="none"
+              aria-hidden="true" />
           {/if}
+          {#each recovery?.singles ?? [] as coord (coord)}
+            <Circle cx={coord.x} cy={coord.bottom} r={3} fill="var(--chart-2)" aria-hidden="true" {motion} />
+          {/each}
           {#if finalCoords.length === 1}
             <Circle
               cx={finalCoords[0].x}
@@ -389,7 +467,7 @@ function onkeydown(event: KeyboardEvent) {
                     <span>{m.stats_first_pass_success_rate()}</span>
                   </dt>
                   <dd class="text-right font-technical font-semibold text-foreground tabular-nums">
-                    {rateText(point.firstPass)}
+                    {point.firstPassRange ? formatPercentRange(point.firstPassRange) : rateText(point.firstPass)}
                   </dd>
                   {#if point.firstPass != null}
                     <dd
@@ -418,21 +496,14 @@ function onkeydown(event: KeyboardEvent) {
                         ? 'text-foreground'
                         : 'text-muted-foreground',
                     ]}>
-                    {#if point.firstPass == null}
-                      —
-                    {:else}
-                      {m.stats_recovery_gain({
-                        count: formatCompactCount(point.recoveredRequests),
-                        points: gainText(point.recoveryGainPoints),
-                      })}
-                    {/if}
+                    {recoveryText(point)}
                   </dd>
                 </div>
               </dl>
               {#if point.firstPass == null && point.final != null}
                 <p
                   class="mt-2 border-t border-border/70 pt-1.5 font-sans text-[11px] leading-snug text-pretty text-muted-foreground">
-                  {m.stats_recovery_unknown_reading()}
+                  {missingRecoveryText(point)}
                 </p>
               {/if}
               <div class="mt-2.5 border-t border-border/70 pt-2">

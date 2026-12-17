@@ -304,10 +304,8 @@ async function syncModels(id = providerId): Promise<ProviderModelSyncSummary | u
               <h2 id="allowance-details" class="font-structural text-base font-semibold">{m.allowances_detail()}</h2>
               {#if snapshot?.plan_label}<span class="text-muted-foreground">{snapshot.plan_label}</span>{/if}
               <div class="ms-auto flex flex-wrap items-center gap-2">
-                <Button variant="outline" href="/admin/providers/allowances">{m.allowances_title()}</Button>
-                <Button
-                  variant="outline"
-                  href={resolve(`admin/providers/allowances?provider=${encodeURIComponent(providerId)}`)}>
+                <Button variant="outline" href="/admin/allowances">{m.allowances_title()}</Button>
+                <Button variant="outline" href={resolve(`admin/allowances?provider=${encodeURIComponent(providerId)}`)}>
                   {m.allowances_manage_connection()}
                 </Button>
                 <Button

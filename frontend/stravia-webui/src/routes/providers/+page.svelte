@@ -584,7 +584,6 @@ async function copyProvider(): Promise<void> {
 <svelte:head><title>{m.common_model_services()} · Stravia</title></svelte:head>
 
 {#snippet providerPageActions()}
-  {#if eligible}<Button variant="outline" href="/admin/providers/allowances">{m.allowances_title()}</Button>{/if}
   <Button onclick={openCreate}><PlusIcon data-icon="inline-start" />{m.providers_add()}</Button>
 {/snippet}
 

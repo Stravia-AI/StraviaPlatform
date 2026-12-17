@@ -1560,7 +1560,7 @@ mod tests {
         UPDATE target_attempt_observations SET output_tokens=0,cache_write_tokens=3 WHERE id='a2';";
 
     macro_rules! usage_batch_fixture {
-        ($name:ident, $pool:ty, $migrate:ident) => {
+        ($name:ident, $pool:ty, $migrate:ident, $refresh:ident) => {
             async fn $name(pool: &$pool) -> anyhow::Result<()> {
                 sqlx::query("INSERT INTO api_keys(id,token,name) VALUES('k','test','Key')").execute(pool).await?;
                 let mut initial=pool.begin().await?;
@@ -1641,13 +1641,30 @@ mod tests {
                 let known: i64 = sqlx::query_scalar("SELECT recovery_known_request_count FROM stats_usage_checkpoints WHERE source_id='r2' AND scope='project'")
                     .fetch_one(&mut *tx).await?;
                 assert_eq!(known, 1);
+                // 显式刷新后，项目、全局与密钥桶必须同时撤回这次「一次通过」判定。
+                crate::storage::sql::recovery::$refresh(&mut tx, "i2").await?;
+                let coverage: Vec<(String, i64, i64)> = sqlx::query_as(
+                    "SELECT scope,terminal_request_count,recovery_known_request_count FROM stats_usage_buckets
+                     WHERE scope IN ('global','api_key','project') AND terminal_request_count > 0 ORDER BY scope"
+                ).fetch_all(&mut *tx).await?;
+                assert_eq!(coverage, [("api_key".into(), 1, 0), ("global".into(), 1, 0), ("project".into(), 1, 0)]);
                 tx.rollback().await?;
                 Ok(())
             }
         };
     }
-    usage_batch_fixture!(sqlite_batch_projection, sqlx::SqlitePool, migrate_sqlite);
-    usage_batch_fixture!(postgres_batch_projection, sqlx::PgPool, migrate_postgres);
+    usage_batch_fixture!(
+        sqlite_batch_projection,
+        sqlx::SqlitePool,
+        migrate_sqlite,
+        refresh_sqlite
+    );
+    usage_batch_fixture!(
+        postgres_batch_projection,
+        sqlx::PgPool,
+        migrate_postgres,
+        refresh_postgres
+    );
 
     #[tokio::test]
     async fn sqlite_usage_batch_matches_pre_upgrade_and_rejects_partial_commit()

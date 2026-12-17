@@ -6,6 +6,7 @@ const builtInNavigation = [
   '/admin',
   '/features',
   '/providers',
+  '/allowances',
   '/models',
   '/projects',
   '/api-keys',
@@ -22,6 +23,8 @@ const copy = {
     primaryNavigation: 'Primary navigation',
     openNavigation: 'Open navigation',
     providers: 'Providers',
+    allowances: 'Allowance',
+    allowanceTitle: 'Allowance overview',
     settingsSections: 'Settings sections',
     settingsGroups: ['General', 'Network', 'Data', 'Advanced'],
     loadFailedTitle: "Couldn't load edition features",
@@ -33,6 +36,8 @@ const copy = {
     primaryNavigation: '主导航',
     openNavigation: '打开导航',
     providers: '供应商',
+    allowances: '额度',
+    allowanceTitle: '额度总览',
     settingsSections: '设置分组',
     settingsGroups: ['通用', '网络', '数据', '高级'],
     loadFailedTitle: '无法加载版本功能',
@@ -86,6 +91,12 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
       .locator('a[href]')
       .evaluateAll((links) => links.map((link) => new URL((link as HTMLAnchorElement).href).pathname))
     expect(hrefs.filter((href) => !builtInNavigation.includes(href.replace(/^\/admin\//, '/')))).toEqual([])
+    const providersIndex = hrefs.indexOf('/admin/providers')
+    expect(hrefs.slice(providersIndex, providersIndex + 3)).toEqual([
+      '/admin/providers',
+      '/admin/allowances',
+      '/admin/models',
+    ])
 
     const settingsNav = page.getByRole('navigation', { name: text.settingsSections })
     await expect(settingsNav.getByRole('link')).toHaveText([...text.settingsGroups])
@@ -96,9 +107,16 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
     await expect(page.locator('#edition')).toHaveCount(0)
     await expectNoHorizontalOverflow(page)
 
-    await navigation.getByRole('link', { name: text.providers, exact: true }).click()
+    const providers = navigation.getByRole('link', { name: text.providers, exact: true })
+    await providers.click()
     await expect(page).toHaveURL(/\/providers$/)
     await expect(page.locator('[data-slot="shell-notices"]')).toHaveCount(0)
+    const allowances = navigation.getByRole('link', { name: text.allowances, exact: true })
+    await allowances.click()
+    await expect(page).toHaveURL('/admin/allowances')
+    await expect(page.getByRole('heading', { name: text.allowanceTitle, exact: true })).toBeVisible()
+    await expect(allowances).toHaveAttribute('aria-current', 'page')
+    await expect(providers).not.toHaveAttribute('aria-current', 'page')
 
     await page.setViewportSize({ width: 390, height: 800 })
     await page.goto('/admin/settings')

@@ -225,4 +225,4 @@ Bun.serve({
     })
   },
 })
-console.log(`Quota mock preview: http://${host}:${port}/allowances`)
+console.log(`Quota mock preview: http://${host}:${port}/admin/allowances`)

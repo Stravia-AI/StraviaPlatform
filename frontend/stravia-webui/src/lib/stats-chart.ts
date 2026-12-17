@@ -96,6 +96,10 @@ interface AvailabilityRates {
   final: number | null
   /** 0–1 的一次通过率；恢复统计不完整或分母为零时为 null。 */
   firstPass: number | null
+  /** 只在恢复记录部分可用时给出一次通过率的上下界，不用估计值代替实测值。 */
+  firstPassRange?: readonly [number, number]
+  /** 部分覆盖时自动恢复的次数上限；下限是已确认的 recoveredRequests。 */
+  maxRecoveredRequests?: number
   /** 最终成功率与一次通过率之差，单位为百分点；未知时为 null。 */
   recoveryGainPoints: number | null
 }
@@ -109,11 +113,8 @@ export interface AvailabilityChartPoint extends AvailabilityCounts, Availability
 
 export type AvailabilityMode = 'request' | 'upstream'
 
-export interface AvailabilitySummary {
-  /** 0–1 的窗口最终成功率；分母为零表示未知。 */
-  final: number | null
-  /** 0–1 的窗口一次通过率；恢复统计不完整或分母为零时为 null。 */
-  firstPass: number | null
+/** 窗口使用与单桶相同的请求成功率口径，分母与覆盖范围取自概览。 */
+export interface AvailabilitySummary extends Pick<AvailabilityRates, 'final' | 'firstPass' | 'firstPassRange'> {
   /** 0–1 的窗口上游尝试成功率；分母为零表示未知。 */
   upstreamAttemptSuccess: number | null
 }
@@ -131,21 +132,31 @@ type AvailabilityTotals = Pick<
 /**
  * 两条请求口径都由已终结请求集合定义：最终成功率 = (N − F) ÷ N，
  * 一次通过率 = (N − F − R) ÷ N，差值即 R ÷ N。
- * 仅当恢复判定覆盖全部已终结请求时才给出恢复相关读数；不 clamp、不推断缺失。
+ * 恢复记录不全时，未判定的成功请求可能全部依赖恢复，也可能全部一次通过。
  */
 function availabilityRates(counts: AvailabilityCounts): AvailabilityRates {
   const total = counts.terminalRequests
-  const recoveryKnown = total > 0 && counts.recoveryKnownRequests === total
-  return {
-    final: total > 0 ? (total - counts.failedRequests) / total : null,
-    firstPass: recoveryKnown ? (total - counts.failedRequests - counts.recoveredRequests) / total : null,
-    recoveryGainPoints: recoveryKnown ? (counts.recoveredRequests / total) * 100 : null,
+  const known = counts.recoveryKnownRequests
+  const successful = total - counts.failedRequests
+  const maxPassed = successful - counts.recoveredRequests
+  const complete = total > 0 && known === total
+  const rates: AvailabilityRates = {
+    final: total > 0 ? successful / total : null,
+    firstPass: complete ? maxPassed / total : null,
+    recoveryGainPoints: complete ? (counts.recoveredRequests / total) * 100 : null,
   }
+  if (known > 0 && known < total) {
+    // 旧桶可能连失败请求都没有恢复判定；未判定的成功数不能超过尚未归类的成功数。
+    const minPassed = Math.max(0, maxPassed - (total - known))
+    rates.firstPassRange = [minPassed / total, maxPassed / total]
+    rates.maxRecoveredRequests = successful - minPassed
+  }
+  return rates
 }
 
 /**
  * 窗口聚合取概览的总量相除；概览与折线同一窗口，但聚合不经过桶边界。
- * 没有已终结请求时全部未知；恢复判定不完整时仅保留最终成功率。
+ * 没有已终结请求时请求成功率未知；部分覆盖时仅提供一次通过率范围。
  */
 export function buildAvailabilitySummary(totals: AvailabilityTotals): AvailabilitySummary {
   const counts: AvailabilityCounts = {
@@ -156,10 +167,10 @@ export function buildAvailabilitySummary(totals: AvailabilityTotals): Availabili
     upstreamRequests: totals.upstream_request_count,
     upstreamErrors: totals.upstream_error_count,
   }
-  const { final, firstPass } = availabilityRates(counts)
+  const { final, firstPass, firstPassRange } = availabilityRates(counts)
   const upstreamAttemptSuccess =
     counts.upstreamRequests > 0 ? (counts.upstreamRequests - counts.upstreamErrors) / counts.upstreamRequests : null
-  return { final, firstPass, upstreamAttemptSuccess }
+  return { final, firstPass, firstPassRange, upstreamAttemptSuccess }
 }
 
 export interface ChartXYPoint {
@@ -459,7 +470,8 @@ export function computeAvailabilityAxis(
       if (value != null && Number.isFinite(value) && value < min) min = value
     } else {
       if (point.final != null && Number.isFinite(point.final) && point.final < min) min = point.final
-      if (point.firstPass != null && Number.isFinite(point.firstPass) && point.firstPass < min) min = point.firstPass
+      const firstPass = point.firstPass ?? point.firstPassRange?.[0]
+      if (firstPass != null && Number.isFinite(firstPass) && firstPass < min) min = firstPass
     }
   }
   if (!Number.isFinite(min)) return { domain: [0, 1], ticks: [0, 0.5, 1] }

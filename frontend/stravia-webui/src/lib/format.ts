@@ -52,6 +52,8 @@ const percentFormatters: Record<Locale, Intl.NumberFormat> = {
   'zh-CN': new Intl.NumberFormat('zh-CN', { style: 'percent', maximumFractionDigits: 2 }),
 }
 
+const percentBounds = new Map<Locale, { lower: Intl.NumberFormat; upper: Intl.NumberFormat }>()
+
 function asDate(value: DateInput): Date | null {
   if (value == null) return null
   if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : value
@@ -72,6 +74,20 @@ export function formatNumber(value: number | null | undefined, locale = getLocal
 export function formatPercent(value: number | null | undefined, locale = getLocale()): string {
   if (value == null || !Number.isFinite(value)) return '–'
   return percentFormatters[locale].format(value)
+}
+
+/** 将 0–1 的比例区间向外取整到百分比小数点后两位，避免窄区间被四舍五入成同一个值。 */
+export function formatPercentRange([low, high]: readonly [number, number], locale = getLocale()): string {
+  let bounds = percentBounds.get(locale)
+  if (!bounds) {
+    const options = { style: 'percent', maximumFractionDigits: 2 } as const
+    bounds = {
+      lower: new Intl.NumberFormat(locale, { ...options, roundingMode: 'floor' }),
+      upper: new Intl.NumberFormat(locale, { ...options, roundingMode: 'ceil' }),
+    }
+    percentBounds.set(locale, bounds)
+  }
+  return `${bounds.lower.format(low)}–${bounds.upper.format(high)}`
 }
 
 export function formatDate(value: DateInput, locale = getLocale()): string {

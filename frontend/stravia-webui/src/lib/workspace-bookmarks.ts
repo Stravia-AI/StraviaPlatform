@@ -15,7 +15,7 @@ export function selectedProjectPath(id: string, query: Pick<URLSearchParams, 'ge
   return projectPath(id, task) + (tab ? `?tab=${tab}` : '')
 }
 
-/** Resolve a pre-workspace URL without mounting an editor. Undefined means canonical, null waits for extension gates. */
+/** Resolve an old bookmark without mounting an editor. Undefined means canonical, null waits for extension gates. */
 export function bookmarkDestination(
   url: Pick<URL, 'pathname' | 'search' | 'hash'>,
   route: ProjectRoute | null,
@@ -55,7 +55,8 @@ export function bookmarkDestination(
   }
   if (pathname === '/settings' && (view === 'account' || (view === 'advanced' && hash === '#experimental-features')))
     return '/account' + hash
-  const destination = adminPath(pathname === '/allowances' ? 'providers/allowances' : pathname.slice(1))
+  if (pathname === adminPath('providers/allowances')) return adminPath('allowances') + search + hash
+  const destination = adminPath(pathname.slice(1))
   if (!adminResource(destination)) return
   if (pathname.startsWith('/providers/') && searchParams.has('sync')) {
     const query = new URLSearchParams(searchParams)

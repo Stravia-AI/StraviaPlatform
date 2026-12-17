@@ -624,7 +624,7 @@ test.describe('touch filters', () => {
     await input.blur()
     const clear = page.getByRole('button', { name: '清除搜索和筛选' })
     await expect(clear).toBeVisible()
-    await expect(page.getByRole('link', { name: '额度总览' })).toBeVisible()
+    await expect(header.getByRole('link', { name: '额度总览' })).toHaveCount(0)
     const quick = page.getByRole('button', { name: '额度预警 0' })
     await expect(quick).toBeDisabled()
     await expect(countStatus).toHaveText('0 / 5 项')
@@ -955,7 +955,7 @@ test.describe('provider allowance navigation', () => {
     await retry.click()
     await expect(retry).toBeHidden()
     await expect(main).not.toContainText('额度')
-    await page.goto('/admin/providers/allowances')
+    await page.goto('/admin/allowances')
     await expect(main.getByRole('heading', { name: '暂无额度数据' })).toBeVisible()
     await expect(main).not.toContainText('全部刷新')
     await expect(main).not.toContainText('更新于')
@@ -985,7 +985,7 @@ test.describe('provider allowance navigation', () => {
     eligible = false
     pending.resolve()
     await expect(page.getByRole('link', { name: '连接设置' })).toHaveAttribute('aria-current', 'page')
-    await expect(page.getByRole('link', { name: '额度' })).toHaveCount(0)
+    await expect(page.getByRole('main').getByRole('link', { name: '额度' })).toHaveCount(0)
     expect(refreshes).toBe(1)
   })
   test('disambiguates same-named connections and distinguishes failed, unchecked and zero without reset', async ({
@@ -1015,7 +1015,7 @@ test.describe('provider allowance navigation', () => {
     await page.route('**/api/v1/provider-allowances', (route) =>
       route.fulfill({ json: { data: data.map((t) => ({ ...t, provider_name: 'Same' })) } }),
     )
-    await page.goto('/admin/providers/allowances')
+    await page.goto('/admin/allowances')
     const cards = page.getByRole('list', { name: '额度卡片' }).locator(':scope > li')
     await expect(await allowanceMenuItem(cards.filter({ hasText: '尚未检测' }))).toHaveAttribute(
       'href',
@@ -1031,7 +1031,7 @@ test.describe('provider allowance navigation', () => {
     await expect(page).toHaveURL(/deepseek[?]view=allowance/)
   })
   test('overview status and keywords share one result count and clear action', async ({ page }) => {
-    await page.goto('/admin/providers/allowances')
+    await page.goto('/admin/allowances')
     await page.getByRole('button', { name: '额度预警 2' }).click()
     await page.getByRole('textbox', { name: '搜索供应商' }).fill('DeepSeek')
     await expect(page.getByText('0 / 4 项')).toBeVisible()
@@ -1082,7 +1082,7 @@ test.describe('provider allowance navigation', () => {
       }),
     )
     await page.goto('/admin/providers')
-    await page.getByRole('link', { name: '额度总览' }).click()
+    await page.getByRole('navigation', { name: '主导航' }).getByRole('link', { name: '额度', exact: true }).click()
     const cards = page.getByRole('list', { name: '额度卡片' }).locator(':scope > li')
     await expect(cards).toHaveCount(4)
     await expect(cards.first()).toContainText('Google Gemini')
@@ -1148,7 +1148,7 @@ test.describe('provider allowance navigation', () => {
     await expect(cards.first()).toContainText('Anthropic')
   })
   test('locating a weekly window focuses its card reading without opening details', async ({ page }) => {
-    await page.goto('/admin/providers/allowances')
+    await page.goto('/admin/allowances')
     await page.getByRole('button', { name: '重置时间轴', exact: true }).click()
     const weekly = page.getByRole('button', { name: /定位 .*每周窗口/ })
     await expect(weekly).toBeVisible()
@@ -1196,7 +1196,7 @@ test.describe('provider allowance navigation', () => {
       },
     }
     await page.route('**/api/v1/provider-allowances', (route) => route.fulfill({ json: { data: [target] } }))
-    await page.goto('/admin/providers/allowances')
+    await page.goto('/admin/allowances')
     await expect(page.getByRole('button', { name: '额度预警 1' })).toBeVisible()
     await page.getByRole('button', { name: '预计耗尽', exact: true }).click()
     await expect(page.getByTestId('allowance-forecast-exhausted')).toHaveAttribute('aria-label', '已耗尽 0')
@@ -1239,16 +1239,16 @@ test.describe('provider allowance navigation', () => {
     await expect(global.getByRole('link')).toHaveCount(3)
     await expect(global.getByRole('link', { name: /OpenAI.*旧数据/ })).toHaveAttribute(
       'href',
-      '/admin/providers/allowances?provider=openai',
+      '/admin/allowances?provider=openai',
     )
     await expect(global.getByRole('link', { name: /Anthropic.*预计耗尽/ })).toHaveAttribute(
       'href',
-      '/admin/providers/allowances?provider=anthropic',
+      '/admin/allowances?provider=anthropic',
     )
     await expect(global).not.toContainText('DeepSeek')
     await expect(global).not.toContainText('Local Ollama')
     await global.getByRole('link', { name: /Google Gemini.*gemini-3-pro.*模型已耗尽/ }).click()
-    await expect(page).toHaveURL(/allowances[?]provider=google/)
+    await expect(page).toHaveURL('/admin/allowances?provider=google')
     const sheet = page.getByRole('dialog', { name: 'Google Gemini 额度详情' })
     await expect(sheet).toBeVisible()
     await expect(sheet.getByRole('button', { name: '展开 Google Gemini 的模型额度' })).toBeVisible()
@@ -1356,13 +1356,14 @@ test.describe('provider allowance navigation', () => {
     await expect(tab).toHaveAttribute('aria-current', 'page')
     await page.goto('/admin/providers/openai?view=allowance')
     await expect(page.getByText(/频率受限/)).toBeVisible()
-    await expect(page.getByRole('link', { name: '额度', exact: true })).toHaveAttribute('aria-current', 'page')
+    const allowanceTab = page.getByRole('main').getByRole('link', { name: '额度', exact: true })
+    await expect(allowanceTab).toHaveAttribute('aria-current', 'page')
     await capture(page, 'state-quota-stale')
     await page.goto('/admin/providers/local?view=allowance')
     await expect(page.getByRole('link', { name: '连接设置' })).toHaveAttribute('aria-current', 'page')
     await page.getByRole('link', { name: '成本' }).click()
     await expect(page.getByRole('heading', { name: '成本方式' })).toBeVisible()
-    await expect(page.getByRole('link', { name: /额度/ })).toHaveCount(0)
+    await expect(page.getByRole('main').getByRole('link', { name: /额度/ })).toHaveCount(0)
     await capture(page, 'state-providers-no-quota')
     expect(singles).toEqual([])
   })

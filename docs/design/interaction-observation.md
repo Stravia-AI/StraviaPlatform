@@ -96,7 +96,7 @@ Bundle 内的分支状态只从截止快照内的交付和回传推导；晚到�
 
 - **Final Success Rate**：`(T - F) / T`。
 - **Recovered Request**：同一请求经自动重试或切换从失败恢复且最终成功；每请求最多一次。后来发起的请求不追改旧行，也不将安全恢复过程中的非上游发送误作上游失败。
-- **First-pass Success Rate**：`(T - F - R) / T`；只在 `recovery_known_request_count = T > 0` 时展示，恢复次数及百分点提升同样要求完整覆盖，未知不填零。
+- **First-pass Success Rate**：`(T - F - R) / T`；只在 `recovery_known_request_count = T > 0` 时展示精确值和百分点提升。部分缺失时，已确认的恢复数为下限，上限为已确认数加上缺失数且不超过成功请求数。图例和提示框展示由此得到的一次通过率范围，虚线沿范围下界延伸，竖线和深色色带标出不确定范围。完全缺失时虚线断开，读数显示「—」。
 - **Upstream Attempt Success Rate**：`已完成的 Target 尝试 / (已完成尝试 + 上游错误)`。实际重试和 failover 各计，包含客户端无感的内部错误；不与请求分母混用。
 
 请求分类按 Run 开始时间分桶；上游尝试在所属 Model Turn 开始时间入桶。没有 Model Turn 的拒绝仍计入客户端请求量，但不进成功率。

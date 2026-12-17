@@ -246,7 +246,7 @@ const periods = $derived({
   billing_cycle: m.allowances_label_billing_cycle(),
 })
 const search = createResourceSearch({
-  scope: () => 'admin/providers/allowances',
+  scope: () => 'admin/allowances',
   rows: () => {
     const result: VisibleProvider[] = []
     for (const row of reading.rows.values()) {
@@ -1438,9 +1438,8 @@ function triggeredSuspension(provider: VisibleProvider, allowance: Allowance): b
     {/snippet}
     {#snippet actions()}
       {#if focusedProvider}
-        <Button variant="outline" href="/admin/providers/allowances">{m.allowances_title()}</Button>
+        <Button variant="outline" href="/admin/allowances">{m.allowances_title()}</Button>
       {:else if hasEntries}
-        <Button variant="outline" href="/admin/providers">{m.providers_back_model_services()}</Button>
         <Button onclick={refreshAll} disabled={readState.refreshAllDisabled}>
           {#if readState.refreshingAll}<Spinner
               data-icon="inline-start"

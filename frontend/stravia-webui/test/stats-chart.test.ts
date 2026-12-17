@@ -190,6 +190,19 @@ describe('availability chart', () => {
     ])
   })
 
+  test('one missing recovery record bounds first-pass success without claiming every request passed', () => {
+    const totals = row(0, { terminal: 1300, failed: 0, recovered: 0, known: 1299, upstream: 1300, upstreamErrors: 0 })
+    const [point] = buildAvailabilityChart([totals], HOUR_MS)
+    for (const result of [point, buildAvailabilitySummary(totals)]) {
+      expect(result.final).toBe(1)
+      expect(result.firstPass).toBeNull()
+      expect(result.firstPassRange).toEqual([1299 / 1300, 1])
+    }
+    const unknown = { ...totals, recovery_known_request_count: 0 }
+    expect(buildAvailabilitySummary(unknown).firstPassRange).toBeUndefined()
+    expect(buildAvailabilityChart([unknown], HOUR_MS)[0].firstPassRange).toBeUndefined()
+  })
+
   test('the window aggregate divides overview totals instead of averaging buckets', () => {
     const start = Date.UTC(2026, 8, 2, 18)
     const points = buildAvailabilityChart(
@@ -237,7 +250,7 @@ describe('availability chart', () => {
         upstream_error_count: 1,
       }),
     ).toEqual({ final: null, firstPass: null, upstreamAttemptSuccess: 0.75 })
-    // 恢复判定未覆盖全部已终结请求：最终成功率照常，一次通过率保持未知。
+    // 已知 2 个恢复、1 个失败；剩余 1 个未知请求可能是一次通过，也可能是恢复成功。
     expect(
       buildAvailabilitySummary({
         terminal_request_count: 10,
@@ -247,7 +260,7 @@ describe('availability chart', () => {
         upstream_request_count: 10,
         upstream_error_count: 0,
       }),
-    ).toEqual({ final: 0.9, firstPass: null, upstreamAttemptSuccess: 1 })
+    ).toEqual({ final: 0.9, firstPass: null, firstPassRange: [0.6, 0.7], upstreamAttemptSuccess: 1 })
   })
 })
 

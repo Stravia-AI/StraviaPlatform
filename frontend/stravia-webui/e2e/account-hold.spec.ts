@@ -209,7 +209,7 @@ test('verification actions are tucked inside detail sheets and fetch a fresh lin
   )
   await page.context().grantPermissions(['clipboard-read', 'clipboard-write'])
 
-  const allowancesUrl = new URL('/admin/providers/allowances', baseURL).href
+  const allowancesUrl = new URL('/admin/allowances', baseURL).href
   let popupCount = 0
   page.on('popup', () => (popupCount += 1))
   await page.goto(allowancesUrl)
@@ -286,7 +286,7 @@ test('missing or unsafe probe links never reuse a stored or previously refreshed
     ],
   )
 
-  const allowancesUrl = new URL('/admin/providers/allowances', baseURL).href
+  const allowancesUrl = new URL('/admin/allowances', baseURL).href
   await page.goto(allowancesUrl)
   const card = page.getByTestId(`allowance-provider-${providerId}`)
   await card.getByTestId('provider-account-hold-badge').click()
@@ -320,7 +320,7 @@ for (const status of ['resumed', 'not_held'] as const) {
       [{ status }],
     )
 
-    const allowancesUrl = new URL('/admin/providers/allowances', baseURL).href
+    const allowancesUrl = new URL('/admin/allowances', baseURL).href
     await page.goto(allowancesUrl)
     const card = page.getByTestId(`allowance-provider-${providerId}`)
     const badge = card.getByTestId('provider-account-hold-badge')

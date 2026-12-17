@@ -57,7 +57,7 @@ const setupRoute = $derived(projectRoute(page.route.id, page.params.id))
 const isSetupResource = $derived(
   setupRoute
     ? setupRoute.id === connectSetup.draft?.projectId && ['api-keys', 'features', 'models'].includes(setupRoute.task)
-    : /^\/admin\/(providers|models)(\/|$)/.test(page.url.pathname),
+    : /^\/admin\/(providers|allowances|models)(\/|$)/.test(page.url.pathname),
 )
 
 afterNavigate(({ shallow, type }) => {

@@ -177,11 +177,6 @@ test.describe('statistics request success chart', () => {
 
     const lines = region.locator('path[aria-label]')
     await expect(lines).toHaveCount(2)
-    // 一次通过虚线先画、最终成功实线后画：重叠时实线在上方。
-    expect(await lines.evaluateAll((els) => els.map((el) => el.getAttribute('aria-label')))).toEqual([
-      'First-pass success rate',
-      'Final success rate',
-    ])
     const styles = await page.evaluate(() => {
       const style = (label: string) => {
         const element = document.querySelector(`path[aria-label="${label}"]`)
@@ -299,30 +294,83 @@ test.describe('statistics request success chart', () => {
     await expect(header.getByText('85%', { exact: true })).toBeVisible()
   })
 
-  test('incomplete recovery coverage keeps final success but marks the recovery readings unknown', async ({ page }) => {
+  test('partial recovery coverage shows bounds without treating missing records as first-pass successes', async ({
+    page,
+  }) => {
     await page.clock.setFixedTime(NOW)
     await page.setViewportSize({ width: 1600, height: 1000 })
     await stubStats(page, {
       overview: { ...overview, recovery_known_request_count: 39 },
-      rows: buckets.map((bucket) => ({ ...bucket, known: bucket.terminal - 1 })),
+      rows: [
+        { offset: 0, terminal: 1300, failed: 0, recovered: 0, known: 1299, upstream: 1300, upstreamErrors: 0 },
+        buckets[1],
+        { offset: 2, terminal: 10, failed: 0, recovered: 0, known: 0, upstream: 10, upstreamErrors: 0 },
+        buckets[2],
+      ],
     })
     await page.goto('/stats')
     const { region, slider } = await availability(page)
     const header = region.locator('.route-section-header')
-    // 最终成功率照常；一次通过率保持未知，说明在帮助提示与图表提示框中。
     await expect(header.getByText('90%', { exact: true })).toBeVisible()
-    await expect(header.getByText('—', { exact: true })).toHaveCount(1)
+    await expect(header.getByText('82.5%–85%', { exact: true })).toBeVisible()
+    await expect(slider.locator('[data-slot="first-pass-range"]')).toBeVisible()
+    // 一次通过率的虚线覆盖部分缺失的首桶和第二桶，但不连接完全未知的第三桶。
+    const line = region.locator('path[aria-label="First-pass success rate"]')
+    await expect(line).toBeVisible()
+    // 用 SVG 中心线坐标比较，避免不同描边宽度和圆角端点改变外接框。
+    const extent = (path: Element) => {
+      const { x, width } = (path as SVGPathElement).getBBox()
+      return { x, width }
+    }
+    const span = await line.evaluate(extent)
+    const full = await region.locator('path[aria-label="Final success rate"]').evaluate(extent)
+    expect(span.x).toBeCloseTo(full.x, 1)
+    expect(span.width).toBeCloseTo(full.width / 3, 1)
 
     await slider.focus()
     const tooltip = page.locator('.lc-tooltip-root')
     await expect(tooltip).toContainText('Final success rate')
     await expect(tooltip).toContainText('First-pass success rate')
-    await expect(tooltip).toContainText('Recovery tracking is incomplete for this time slot')
+    await expect(tooltip).toContainText('99.92%–100%')
+    await expect(tooltip).toContainText('0–1 recovered')
+    await expect(tooltip).toContainText('Recovery data is missing for 1 of 1,300 finished requests')
+    await expect(slider).toHaveAttribute('aria-valuetext', /First-pass success rate: 99.92%–100%/)
+    await slider.press('ArrowRight')
+    await expect(tooltip).toContainText('0 recovered · 0 pp')
+    await slider.press('ArrowRight')
+    await expect(tooltip).toContainText('Recovery data is missing for 10 of 10 finished requests')
+    await expect(slider).toHaveAttribute('aria-valuetext', /First-pass success rate: —/)
 
     await header.getByRole('button', { name: 'About request success', exact: true }).hover()
     await expect(page.locator('[data-slot="tooltip-content"][data-state$="open"]')).toContainText(
       'recovery data is incomplete',
     )
+  })
+
+  test('the dashed line meets the lower bound even at a sharp drop between perfect buckets', async ({ page }) => {
+    await page.clock.setFixedTime(NOW)
+    const perfect = { terminal: 100, failed: 0, recovered: 0, known: 100, upstream: 100, upstreamErrors: 0 }
+    await stubStats(page, {
+      rows: [
+        { ...perfect, offset: 0 },
+        { ...perfect, offset: 1, recovered: 98, known: 99 },
+        { ...perfect, offset: 2 },
+      ],
+    })
+    await page.goto('/stats')
+    const { region, slider } = await availability(page)
+    await slider.press('Home')
+    await slider.press('ArrowRight')
+    await expect(page.locator('.lc-tooltip-root')).toContainText('1%–2%')
+    const bounds = await region.locator('[data-slot="first-pass-range"]').evaluate((el) => {
+      const { y, height } = (el as SVGPathElement).getBBox()
+      return y + height
+    })
+    const middle = await region.locator('path[aria-label="First-pass success rate"]').evaluate((el) => {
+      const line = el as SVGPathElement
+      return line.getPointAtLength(line.getTotalLength() / 2).y
+    })
+    expect(middle).toBeCloseTo(bounds, 2)
   })
 
   test('a bucket without traffic keeps smooth continuous curves without forging dots or tooltip values', async ({

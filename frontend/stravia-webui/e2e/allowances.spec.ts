@@ -182,7 +182,7 @@ test('keeps confirmed guards and open details when an older account read finishe
   const releaseRead = requestGate()
   const readFinished = requestGate()
   try {
-    await page.goto('/admin/providers/allowances')
+    await page.goto('/admin/allowances')
     const provider = page.getByTestId('allowance-provider-provider-alpha')
     const toggleDetails = provider.getByRole('button', { name: 'Alpha account allowance details' })
     await toggleDetails.click()
@@ -269,7 +269,7 @@ test('publishes successful bulk refreshes and toasts the first target failure ev
     }
   })
   try {
-    await page.goto('/admin/providers/allowances')
+    await page.goto('/admin/allowances')
     const beta = page.getByTestId('allowance-provider-provider-beta')
     const betaDetailsButton = beta.getByRole('button', { name: 'Beta account allowance details' })
     await betaDetailsButton.click()
@@ -356,7 +356,7 @@ for (const locale of ['en-US', 'zh-CN']) {
       })
     })
     try {
-      await page.goto('/admin/providers/allowances')
+      await page.goto('/admin/allowances')
       const detailsName = locale === 'en-US' ? 'Alpha account allowance details' : 'Alpha account 额度详情'
       const provider = page.getByTestId('allowance-provider-provider-alpha')
       await provider.getByRole('button', { name: detailsName }).click()
@@ -445,7 +445,7 @@ for (const locale of ['en-US', 'zh-CN']) {
         },
       })
     })
-    await page.goto('/admin/providers/allowances')
+    await page.goto('/admin/allowances')
     const detailsName = locale === 'en-US' ? 'Alpha account allowance details' : 'Alpha account 额度详情'
     const moreActionsName = locale === 'en-US' ? 'More actions for Alpha account' : 'Alpha account 的更多操作'
     const dialog = page.getByRole('dialog', { name: detailsName })
@@ -530,9 +530,12 @@ for (const locale of ['en-US', 'zh-CN']) {
         JSON.stringify({ catalogFilter: 'github-copilot::default' }),
       ),
     )
-    await page.getByRole('link', { name: locale === 'en-US' ? /^Allowance/ : /^额度/ }).click()
+    await page
+      .getByRole('main')
+      .getByRole('link', { name: locale === 'en-US' ? /^Allowance/ : /^额度/ })
+      .click()
     await page.getByRole('link', { name: locale === 'en-US' ? 'Manage this connection' : '管理此连接' }).click()
-    await expect(page).toHaveURL('/admin/providers/allowances?provider=provider-alpha')
+    await expect(page).toHaveURL('/admin/allowances?provider=provider-alpha')
     await expect(dialog).toBeVisible()
     await expect(weekly).toBeChecked()
     await page.reload()
@@ -582,7 +585,7 @@ test('pauses invalid credentials without blocking healthy providers and resumes 
       },
     })
   })
-  await page.goto('/admin/providers/allowances')
+  await page.goto('/admin/allowances')
   const invalid = page.getByTestId(`allowance-provider-${freshSnapshot.provider_id}`)
   const healthy = page.getByTestId(`allowance-provider-${staleSnapshot.provider_id}`)
   const invalidRefresh = invalid.getByRole('button', { name: 'Refresh Alpha account' })
@@ -641,7 +644,7 @@ test('pauses immediately when a snapshot reports persisted credential invalidati
       },
     })
   })
-  await page.goto('/admin/providers/allowances')
+  await page.goto('/admin/allowances')
   const provider = page.getByTestId(`allowance-provider-${freshSnapshot.provider_id}`)
   const refresh = provider.getByRole('button', { name: 'Refresh Alpha account' })
   await expect(refresh).toBeEnabled()
@@ -826,7 +829,7 @@ test('renders provider shells first and fills each group as its snapshot arrives
       },
     })
   })
-  await page.goto('/admin/providers/allowances')
+  await page.goto('/admin/allowances')
 
   const cards = page.getByRole('list', { name: 'Allowance cards' })
   const conditionSummary = page.getByRole('region', { name: 'Allowance summary' })
@@ -852,7 +855,7 @@ test('keeps multiple model allowances open and distinguishes unknown utilization
       ],
     },
   ])
-  await page.goto('/admin/providers/allowances')
+  await page.goto('/admin/allowances')
   const cards = page.getByRole('list', { name: 'Allowance cards' })
   await cards.getByRole('button', { name: 'Alpha account allowance details' }).click()
   const dialog = page.getByRole('dialog', { name: 'Alpha account allowance details' })
@@ -907,7 +910,7 @@ for (const width of [320, 390, 1440]) {
       models: [],
     }
     await mockAllowances(page, [snapshot])
-    await page.goto('/admin/providers/allowances')
+    await page.goto('/admin/allowances')
     const card = page.getByTestId('allowance-provider-provider-alpha')
     await expect(card.getByRole('table')).toHaveCount(0)
     const groups = card.getByRole('group')
@@ -986,7 +989,7 @@ test('keeps model alerts visible beyond the preview and does not merge unknown o
       })),
     },
   ])
-  await page.goto('/admin/providers/allowances')
+  await page.goto('/admin/allowances')
   const card = page.getByTestId('allowance-provider-provider-alpha')
   await expect(card.getByRole('table')).toHaveCount(0)
   const groups = card.getByRole('group')
@@ -1021,7 +1024,7 @@ test('keeps model alerts visible beyond the preview and does not merge unknown o
 
 test('switches every allowance value between remaining and used and remembers the choice', async ({ page }) => {
   await mockAllowances(page, [freshSnapshot, staleSnapshot])
-  await page.goto('/admin/providers/allowances')
+  await page.goto('/admin/allowances')
   const cards = page.getByRole('list', { name: 'Allowance cards' })
   const alpha = cards.getByTestId('allowance-provider-provider-alpha')
   const beta = cards.getByTestId('allowance-provider-provider-beta')
@@ -1109,7 +1112,7 @@ for (const { locale, width, monthly, trial, bonus, used, unit } of [
       },
       freshSnapshot,
     ])
-    await page.goto('/admin/providers/allowances')
+    await page.goto('/admin/allowances')
     const provider = page.getByTestId('allowance-provider-kiro-demo')
     await expect(provider).toContainText(monthly)
     await expect(provider).toContainText(trial)
@@ -1191,7 +1194,7 @@ for (const width of [320, 1440, 2240]) {
         ],
       },
     ])
-    await page.goto('/admin/providers/allowances')
+    await page.goto('/admin/allowances')
     const card = page.getByTestId('allowance-provider-provider-alpha')
     await expect(card.getByRole('table')).toHaveCount(0)
     const primary = card.getByRole('group', { name: '主额度' }).getByRole('listitem')
@@ -1282,7 +1285,7 @@ test('distinguishes unlimited, unknown, disabled, and capped money from an ordin
       ],
     },
   ])
-  await page.goto('/admin/providers/allowances')
+  await page.goto('/admin/allowances')
   const card = page.getByTestId('allowance-provider-provider-alpha')
   await expect(card.getByRole('table')).toHaveCount(0)
   const primary = card.getByRole('group', { name: 'Main quota' }).getByRole('listitem')
@@ -1321,7 +1324,7 @@ test('locates independent readings with the same guard key and period', async ({
   }
   const snapshot = { ...freshSnapshot, allowances: [tokens, credits], models: [] }
   await mockAllowances(page, [snapshot])
-  await page.goto('/admin/providers/allowances')
+  await page.goto('/admin/allowances')
   const card = page.getByTestId('allowance-provider-provider-alpha')
   await page.getByRole('button', { name: 'Reset timeline' }).click()
   const entries = page.getByRole('list', { name: 'Reset timeline' }).getByRole('button')
@@ -1352,7 +1355,7 @@ test('locates independent readings with the same guard key and period', async ({
 test('keeps allowance details visible when refresh replaces provider snapshots', async ({ page }) => {
   const alpha = structuredClone(freshSnapshot)
   const posts = await mockAllowances(page, [alpha, staleSnapshot])
-  await page.goto('/admin/providers/allowances')
+  await page.goto('/admin/allowances')
   const cards = page.getByRole('list', { name: 'Allowance cards' })
   const dialog = page.getByRole('dialog', { name: 'Alpha account allowance details' })
   const details = dialog.getByRole('table', { name: 'Alpha account allowance details' })
@@ -1383,7 +1386,7 @@ test('keeps allowance details visible when refresh replaces provider snapshots',
 
 test('does not treat an exhausted allowance without a reset date as exhausted', async ({ page }) => {
   await mockAllowances(page, [freshSnapshot])
-  await page.goto('/admin/providers/allowances')
+  await page.goto('/admin/allowances')
 
   const cards = page.getByRole('list', { name: 'Allowance cards' })
   const provider = cards.getByTestId('allowance-provider-provider-alpha')
@@ -1405,7 +1408,7 @@ test('does not treat an exhausted allowance without a reset date as exhausted', 
 test('search and all filters drive the same visible collection', async ({ page }) => {
   await page.clock.setFixedTime(new Date('2026-09-02T12:00:00Z'))
   await mockAllowances(page, [errorSnapshot, currentOutage, freshSnapshot])
-  await page.goto('/admin/providers/allowances')
+  await page.goto('/admin/allowances')
 
   const cards = page.getByRole('list', { name: 'Allowance cards' })
   const search = page.getByRole('textbox', { name: 'Search providers' })
@@ -1479,7 +1482,7 @@ test('search and all filters drive the same visible collection', async ({ page }
 
 test('renders the empty and request-error states with recovery guidance', async ({ page }) => {
   await mockAllowances(page, [])
-  await page.goto('/admin/providers/allowances')
+  await page.goto('/admin/allowances')
   await expect(page.getByRole('heading', { name: 'No allowance data available' })).toBeVisible()
   await expect(page.getByText(/Enable and connect a supported provider/)).toBeVisible()
   await expect(page.getByRole('link', { name: 'Manage providers' })).toHaveAttribute('href', '/admin/providers')
@@ -1553,7 +1556,7 @@ test('counts down across views and waits for fresh evidence after the reset', as
   await page.clock.install({ time: NOW })
   const at = NOW + 150_000
   await mockAllowances(page, [{ ...freshSnapshot, allowances: [resetWindow('weekly', at, 'exhausted')], models: [] }])
-  await page.goto('/admin/providers/allowances')
+  await page.goto('/admin/allowances')
   const card = page.getByTestId('allowance-provider-provider-alpha')
   const summary = page.getByRole('region', { name: 'Allowance summary' })
   await expect(summary).toContainText('Next reset in 2m')
@@ -1591,7 +1594,7 @@ test('timeline previews 10 resets within 168 hours, expands to all future resets
 }) => {
   await page.clock.setFixedTime(new Date(NOW))
   await mockAllowances(page, [timelineSnapshot()])
-  await page.goto('/admin/providers/allowances')
+  await page.goto('/admin/allowances')
 
   await page.getByRole('button', { name: 'Reset timeline' }).click()
   const timeline = page.getByRole('list', { name: 'Reset timeline' })
@@ -1631,7 +1634,7 @@ test('keeps provider details and timeline expansion across filters and refreshes
   await page.clock.setFixedTime(new Date(NOW))
   const snapshots = structuredClone([timelineSnapshot(), staleSnapshot])
   const posts = await mockAllowances(page, snapshots)
-  await page.goto('/admin/providers/allowances')
+  await page.goto('/admin/allowances')
 
   const alpha = page.getByTestId('allowance-provider-provider-alpha')
   const alphaDetailsButton = alpha.getByRole('button', { name: 'Alpha account allowance details' })
@@ -1693,7 +1696,7 @@ test('keeps provider details and timeline expansion across filters and refreshes
 
 test('filters always name their dimension and stay reachable on narrow viewports', async ({ page }) => {
   await mockAllowances(page, [freshSnapshot, staleSnapshot, errorSnapshot])
-  await page.goto('/admin/providers/allowances')
+  await page.goto('/admin/allowances')
   for (const name of ['All provider types', 'All allowance states', 'All data states']) {
     await expect(page.getByRole('combobox', { name, exact: true })).toBeVisible()
   }
@@ -1721,7 +1724,7 @@ for (const width of [390, 320]) {
       },
       staleSnapshot,
     ])
-    await page.goto('/admin/providers/allowances')
+    await page.goto('/admin/allowances')
 
     await page.getByRole('button', { name: '筛选 · 排序' }).click()
     for (const name of ['全部供应商类型', '全部额度状态', '全部数据状态']) {
@@ -1777,7 +1780,7 @@ test('lays out allowance cards across responsive columns without horizontal over
     })
 
   await page.setViewportSize({ width: 1680, height: 900 })
-  await page.goto('/admin/providers/allowances')
+  await page.goto('/admin/allowances')
   await expect(page.getByTestId('allowance-provider-provider-grid-5')).toBeVisible()
   // 常驻侧栏已移除，时间轴与预计耗尽默认关闭
   await expect(page.getByRole('region', { name: 'Reset timeline' })).toHaveCount(0)
@@ -1800,7 +1803,7 @@ test('lays out allowance cards across responsive columns without horizontal over
 
 test('hides unknown reset counts but keeps a reported zero', async ({ page }) => {
   await mockAllowances(page, [freshSnapshot, { ...staleSnapshot, resets: { remaining: 0, grants: [] } }])
-  await page.goto('/admin/providers/allowances')
+  await page.goto('/admin/allowances')
   await expect(page.getByTestId('allowance-provider-provider-alpha')).toBeVisible()
   await expect(page.getByTestId('allowance-reset-count-provider-alpha')).toHaveCount(0)
   await expect(page.getByTestId('allowance-reset-count-provider-beta')).toHaveText('0 resets')
@@ -1823,7 +1826,7 @@ test('confirms a free reset explicitly and leaves ordinary reads non-consuming',
     snapshot.resets.grants[0].remaining -= 1
     await route.fulfill({ json: { data: { outcome: 'reset' } } })
   })
-  await page.goto('/admin/providers/allowances')
+  await page.goto('/admin/allowances')
   const provider = page.getByTestId('allowance-provider-provider-alpha')
   const resetCount = provider.getByTestId('allowance-reset-count-provider-alpha')
   await expect(resetCount).toContainText('2')
@@ -1872,7 +1875,7 @@ test('retains an unresolved request when the server cannot recover its history',
         json: { error: 'Unknown request', code: 'PROVIDER_ALLOWANCE_RESET_UNKNOWN_REQUEST' },
       })
   })
-  await page.goto('/admin/providers/allowances')
+  await page.goto('/admin/allowances')
   const provider = page.getByTestId('allowance-provider-provider-alpha')
   await provider.getByRole('button', { name: 'Alpha account allowance details' }).click()
   const sheet = page.getByRole('dialog', { name: 'Alpha account allowance details' })
@@ -1896,7 +1899,7 @@ test('shows the stale reason and blocks reset entitlements', async ({ page }) =>
     resets: { remaining: 1, grants: [{ id: 'grant-stale', label: 'Stale grant', remaining: 1, usable: true }] },
   }
   await mockAllowances(page, [snapshot])
-  await page.goto('/admin/providers/allowances')
+  await page.goto('/admin/allowances')
   const provider = page.getByTestId('allowance-provider-provider-beta')
   await provider.getByRole('button', { name: 'Beta account allowance details' }).click()
   const sheet = page.getByRole('dialog', { name: 'Beta account allowance details' })
@@ -1909,7 +1912,7 @@ test('keeps the cards, details sheet, and inline panels usable on a narrow Chine
   await page.setViewportSize({ width: 375, height: 760 })
   await page.addInitScript(() => localStorage.setItem('stravia-locale', 'zh-CN'))
   await mockAllowances(page, [freshSnapshot])
-  await page.goto('/admin/providers/allowances')
+  await page.goto('/admin/allowances')
 
   await expect(page.getByRole('heading', { name: '额度总览' })).toBeVisible()
   await expect(page.getByRole('button', { name: '全部刷新' })).toBeVisible()
@@ -1963,7 +1966,7 @@ test('renders unchecked idle providers without firing GET /{id} and populates on
     await route.fulfill({ json: { data: freshSnapshot } })
   })
 
-  await page.goto('/admin/providers/allowances')
+  await page.goto('/admin/allowances')
   const provider = page.getByTestId('allowance-provider-provider-alpha')
   await expect(provider.getByTestId('allowance-unchecked-provider-alpha')).toHaveText('Not checked yet')
   expect(gets).toEqual([])
@@ -2040,7 +2043,7 @@ test('legacy verification fetches a fresh link for every action', async ({ conte
     })
   })
 
-  await page.goto('/admin/providers/allowances')
+  await page.goto('/admin/allowances')
   const provider = page.getByTestId('allowance-provider-provider-verify')
   const dialog = page.getByRole('dialog', { name: 'Antigravity Primary allowance details' })
   const alert = dialog.getByTestId('allowance-verification-provider-verify')
@@ -2145,7 +2148,7 @@ test('legacy appeal retries missing links and request errors, then recovers with
     }
   })
 
-  await page.goto('/admin/providers/allowances')
+  await page.goto('/admin/allowances')
   const row = page.getByTestId(`allowance-provider-${providerId}`)
   const dialog = page.getByRole('dialog', { name: 'Appeal Account allowance details' })
   const alert = dialog.getByTestId(`allowance-verification-${providerId}`)
@@ -2218,7 +2221,7 @@ test('verification alert stays readable without overflow on a 320px Chinese view
     },
   ])
 
-  await page.goto('/admin/providers/allowances')
+  await page.goto('/admin/allowances')
   const row = page.getByTestId('allowance-provider-provider-narrow-verify')
   const dialog = page.getByRole('dialog', { name: 'Google Antigravity 额度详情' })
   const alert = dialog.getByTestId('allowance-verification-provider-narrow-verify')

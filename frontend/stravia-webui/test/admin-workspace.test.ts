@@ -1,9 +1,11 @@
 import { expect, test } from 'bun:test'
 import { adminPath, adminResource, projectReturn } from '../src/lib/admin-workspace'
+import { bookmarkDestination } from '../src/lib/workspace-bookmarks'
 
 test('global deep links keep resource IDs, views and anchors and do not alias project or account tasks', () => {
   expect(adminPath('providers/a%2Fb?view=cost#usage')).toBe('/admin/providers/a%2Fb?view=cost#usage')
   expect(adminResource('/admin/providers/a%2Fb')).toBe('/providers/a%2Fb')
+  expect(adminResource('/admin/allowances')).toBe('/allowances')
   expect(adminResource('/admin/providers/allowances')).toBe('/allowances')
   expect(adminResource('/admin/workers/worker-a')).toBe('/workers/worker-a')
   for (const path of [
@@ -15,6 +17,16 @@ test('global deep links keep resource IDs, views and anchors and do not alias pr
   ]) {
     expect(adminResource(path)).toBeUndefined()
   }
+})
+
+test('old allowance bookmarks keep the focused provider and anchor without redirecting the new page', () => {
+  const suffix = '?provider=team%2Falpha#weekly'
+  const canonical = '/admin/allowances' + suffix
+  for (const path of ['/allowances', '/admin/providers/allowances']) {
+    const bookmark = new URL(path + suffix, 'https://example.org')
+    expect(bookmarkDestination(bookmark, null, undefined)).toBe(canonical)
+  }
+  expect(bookmarkDestination(new URL(canonical, 'https://example.org'), null, undefined)).toBeUndefined()
 })
 
 test('return to the originating task including its selection, never to another tab or a global resource', () => {

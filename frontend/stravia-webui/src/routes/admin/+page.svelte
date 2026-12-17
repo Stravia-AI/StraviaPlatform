@@ -164,7 +164,7 @@ const ranking = $derived(projects.data?.toSorted((a, b) => b.request_count - a.r
   <PageHeader title={m.admin_overview_title()}>
     {#snippet actions()}
       <Button variant="ghost" size="sm" href={resolve(adminPath('projects'))}>{m.app_shell_nav_projects()}</Button>
-      <Button variant="ghost" size="sm" href={resolve(adminPath('providers/allowances'))}>
+      <Button variant="ghost" size="sm" href={resolve(adminPath('allowances'))}>
         {m.allowances_title()}
       </Button>
       <Button size="sm" href={resolve(adminPath('providers'))}>
@@ -261,7 +261,7 @@ const ranking = $derived(projects.data?.toSorted((a, b) => b.request_count - a.r
           {#snippet children(reading: (typeof readings)[number])}
             {@const target = reading.target}
             {@render resource(
-              adminPath('providers/allowances') + '?provider=' + encodeURIComponent(target.provider_id),
+              adminPath('allowances') + '?provider=' + encodeURIComponent(target.provider_id),
               target.provider_name || target.provider_id,
               reading.label,
               reading.tone,
