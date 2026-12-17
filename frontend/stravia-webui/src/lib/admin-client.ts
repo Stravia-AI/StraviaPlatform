@@ -509,6 +509,26 @@ export const admin = {
     ompOptions: (apiKey: string) => request<OmpOptions>('POST', '/connect-clients/omp-options', { apiKey }),
     preview: (input: ConnectClientApplyRequest) =>
       request<ConnectClientApplyPlan>('POST', '/connect-clients/preview', input),
+    /** Issue a temporary setup link after confirmation. Reject aborted, failed or off-origin responses. */
+    createPrompt: async (projectId: string, keyId: string, input: ConnectClientApplyRequest, signal: AbortSignal) => {
+      const { url } = await request<{ url: string }>(
+        'POST',
+        '/connect-clients/prompts',
+        { projectId, keyId, input },
+        true,
+        signal,
+      )
+      const link = new URL(url)
+      if (
+        !['https:', 'http:'].includes(link.protocol) ||
+        link.origin !== new URL(input.host).origin ||
+        link.username ||
+        link.password
+      ) {
+        throw new Error('Invalid connection prompt URL')
+      }
+      return link.href
+    },
   },
   modelChanges: {
     list: (query: ModelChangeQuery = {}) => request<ModelChangePage>('GET', `/model-changes${queryString(query)}`),

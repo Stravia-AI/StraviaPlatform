@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
 
 use super::{
-    ConnectClientApplyInput, ConnectClientApplyPlan, ConnectClientId, ConnectClientModel,
-    antigravity_catalog, codex_catalog, plan_connect_client_apply, preview_connect_client_apply,
+    AGENT_KEY_PLACEHOLDER, ConnectClientApplyInput, ConnectClientApplyPlan, ConnectClientId,
+    ConnectClientModel, agent_connect_client_files, antigravity_catalog, codex_catalog,
+    plan_connect_client_apply, preview_connect_client_apply,
 };
 
 pub(super) fn model(id: &str, display_name: &str) -> ConnectClientModel {
@@ -49,6 +50,100 @@ pub(super) fn planned_text(plan: &ConnectClientApplyPlan, suffix: &str) -> Strin
         .find(|file| file.path.ends_with(suffix))
         .unwrap_or_else(|| panic!("missing planned file ending with {suffix}"));
     String::from_utf8(file.bytes.clone()).expect("UTF-8 config")
+}
+
+#[test]
+fn agent_codex_substitutes_only_the_bearer_token() {
+    let mut input = standard_input(ConnectClientId::CodexCli);
+    input.api_key = "stravia".into();
+    let (configs, assets) = agent_connect_client_files(&input).unwrap();
+    assert!(assets.is_empty());
+    assert_eq!(configs[0].path, "~/.codex/config.toml");
+    let document: toml::Table = toml::from_str(&configs[0].content).unwrap();
+    assert_eq!(document["model_provider"].as_str(), Some("stravia"));
+    assert_eq!(
+        document["model_providers"]["stravia"]["experimental_bearer_token"].as_str(),
+        Some(AGENT_KEY_PLACEHOLDER)
+    );
+    let original =
+        super::plan_client_config(&input, super::ConfigPaths::Portable, &BTreeMap::new()).unwrap();
+    assert_eq!(
+        configs[0]
+            .content
+            .replace(AGENT_KEY_PLACEHOLDER, &input.api_key),
+        planned_text(&original, "config.toml")
+    );
+    input.host.push_str(AGENT_KEY_PLACEHOLDER);
+    assert_eq!(
+        agent_connect_client_files(&input).unwrap_err().code,
+        "invalid_input"
+    );
+}
+
+#[test]
+fn agent_templates_preserve_repeated_model_keys_and_yaml_strings() {
+    let mut input = standard_input(ConnectClientId::Workbuddy);
+    let (configs, _) = agent_connect_client_files(&input).unwrap();
+    let models: Vec<serde_json::Value> = serde_json::from_str(&configs[0].content).unwrap();
+    assert_eq!(models.len(), input.models.len());
+    assert!(
+        models
+            .iter()
+            .all(|model| model["apiKey"] == AGENT_KEY_PLACEHOLDER)
+    );
+
+    input.tool = ConnectClientId::Trae;
+    input.api_key = "123".into();
+    let (configs, _) = agent_connect_client_files(&input).unwrap();
+    let restored = configs[0]
+        .content
+        .replace(AGENT_KEY_PLACEHOLDER, &input.api_key);
+    let yaml: serde_json::Value = serde_saphyr::from_str(&restored).unwrap();
+    assert_eq!(yaml["model_providers"]["stravia"]["api_key"], "123");
+}
+
+#[test]
+fn agent_openclaw_separates_manifests_and_restores_upgradeable_config() {
+    let mut input = standard_input(ConnectClientId::Openclaw);
+    assert!(agent_connect_client_files(&input).is_err());
+    input.models.clear();
+    assert!(agent_connect_client_files(&input).is_err());
+    input.omp = Some(super::OmpOptions {
+        web_search: true,
+        image_generation: false,
+        compaction_model: None,
+    });
+    let (configs, assets) = agent_connect_client_files(&input).unwrap();
+    assert_eq!(configs.len(), 2);
+    assert!(
+        configs
+            .iter()
+            .any(|file| file.path == "~/.openclaw/openclaw.json")
+    );
+    for name in ["index.js", "package.json", "openclaw.plugin.json"] {
+        let path = format!("~/.openclaw/extensions/stravia/{name}");
+        assert!(assets.iter().any(|file| file.path == path));
+    }
+    let home = tempfile::tempdir().unwrap();
+    let env = environment(home.path());
+    let install = plan_connect_client_apply(&input, &env, &BTreeMap::new()).unwrap();
+    let mut snapshot = BTreeMap::new();
+    for file in configs.into_iter().chain(assets) {
+        assert!(!file.content.contains(&input.api_key));
+        let path =
+            super::support::join_relative(home.path(), file.path.strip_prefix("~/").unwrap());
+        let restored = file.content.replace(AGENT_KEY_PLACEHOLDER, &input.api_key);
+        if path.ends_with("stravia.json") {
+            assert_eq!(restored, planned_text(&install, "stravia.json"));
+        }
+        snapshot.insert(path, restored.into_bytes());
+    }
+    input.omp = None;
+    let upgrade = plan_connect_client_apply(&input, &env, &snapshot).unwrap();
+    assert_eq!(
+        planned_text(&upgrade, "stravia.json"),
+        planned_text(&install, "stravia.json")
+    );
 }
 
 #[test]

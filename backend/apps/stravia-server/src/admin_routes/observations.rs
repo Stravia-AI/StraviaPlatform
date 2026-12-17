@@ -485,7 +485,7 @@ pub(super) async fn consume_bundle_ticket(
     response
 }
 
-fn apply_download_safety_headers(headers: &mut HeaderMap) {
+pub(super) fn apply_download_safety_headers(headers: &mut HeaderMap) {
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     headers.insert(
         header::HeaderName::from_static("referrer-policy"),

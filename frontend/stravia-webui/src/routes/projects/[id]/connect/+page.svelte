@@ -60,6 +60,7 @@ import {
   type OpenAiImageSize,
 } from '#lib/connect.js'
 import ConnectClientNotices from '#lib/components/connect-client-notices.svelte'
+import ConnectAgentPrompt from '#lib/components/connect-agent-prompt.svelte'
 import ConnectControlRow from '#lib/components/connect-control-row.svelte'
 import ConnectHarnessInstall from '#lib/components/connect-harness-install.svelte'
 import ConnectOmpOptions from '#lib/components/connect-omp-options.svelte'
@@ -139,6 +140,7 @@ let cliKeyId = $state(initial?.cliKeyId ?? '')
 let mcpKeyId = $state(initial?.mcpKeyId ?? '')
 let mcpSnippetFormat = $state<'json' | 'curl'>(initial?.mcpSnippetFormat ?? 'json')
 let applyingClient = $state(false)
+let agentPrompt = $state.raw<{ cancelCopy(): void }>()
 let applyFailure = $state.raw<{ input: ConnectClientApplyRequest; message: string; path?: string }>()
 let ompSelection = $state(0)
 let updateExtensionOnly = $state(false)
@@ -472,6 +474,7 @@ const copyGeneratedMcpSnippet: MouseEventHandler<HTMLElement> = ({ currentTarget
   void copyOutput(generatedMcpSnippet, currentTarget)
 
 async function copyOutput(value: string, trigger: HTMLElement): Promise<void> {
+  agentPrompt?.cancelCopy()
   try {
     await copyText(value, trigger)
     toast.success(m.common_copied_clipboard())
@@ -596,7 +599,7 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
 
       <Tabs.Content value="cli" class="mt-5 min-h-0 data-active:flex data-active:flex-col">
         <div
-          class="grid grid-cols-1 gap-6 @min-[68rem]/route-page:min-h-0 @min-[68rem]/route-page:flex-1 @min-[68rem]/route-page:grid-cols-[minmax(20rem,24rem)_minmax(0,1fr)] @min-[68rem]/route-page:grid-rows-[minmax(0,1fr)]">
+          class="grid grid-cols-1 gap-4 sm:gap-6 @min-[68rem]/route-page:min-h-0 @min-[68rem]/route-page:flex-1 @min-[68rem]/route-page:grid-cols-[minmax(20rem,24rem)_minmax(0,1fr)] @min-[68rem]/route-page:grid-rows-[minmax(0,1fr)]">
           <section
             class="contents min-w-0 flex-col gap-5 @min-[68rem]/route-page:flex @min-[68rem]/route-page:min-h-0 @min-[68rem]/route-page:[&>*]:shrink-0 @min-[68rem]/route-page:overflow-y-auto"
             aria-labelledby="cli-controls-title">
@@ -719,10 +722,43 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
           <section
             class={['flex min-h-0 min-w-0 flex-col', usesExtension && 'overflow-y-auto']}
             aria-labelledby="cli-output-title">
+            {#if ompUpgrade}
+              <h2 id="cli-output-title" class="sr-only">{m.providers_connection_check_stage_configuration()}</h2>
+            {:else}
+              <div
+                class="mb-3 flex shrink-0 flex-col gap-2 sm:mb-5 sm:rounded-xl sm:border sm:border-primary/20 sm:bg-primary/5 sm:p-4">
+                <h2 id="cli-output-title" class="route-section-title font-structural max-sm:sr-only">
+                  {m.connect_agent_prompt_title({ client: selectedTool.name })}
+                </h2>
+                <p class="text-xs text-muted-foreground sm:text-sm">{m.connect_agent_prompt_hint()}</p>
+                <div class="flex flex-wrap gap-2 sm:mt-1">
+                  {#key connectClientInput}
+                    <ConnectAgentPrompt
+                      bind:this={agentPrompt}
+                      {projectId}
+                      keyId={selectedCliKey?.id}
+                      input={connectClientInput}
+                      client={selectedTool.name}
+                      disabled={!generatedCliConfig || applyingClient || tab !== 'cli'} />
+                  {/key}
+                  {#if !usesExtension}
+                    {#if isTauri}
+                      <Button
+                        variant="outline"
+                        onclick={() => void applySelectedClient()}
+                        disabled={!connectPlan || applyingClient}>
+                        {#if applyingClient}<Spinner data-icon="inline-start" />{:else}<CheckIcon
+                            data-icon="inline-start" />{/if}{applyingClient ? m.connect_applying() : m.connect_apply()}
+                      </Button>
+                    {/if}
+                    <Button variant="outline" onclick={copyGeneratedCliConfig} disabled={!generatedCliConfig}>
+                      <ClipboardCopyIcon data-icon="inline-start" />{m.connect_copy_configuration()}
+                    </Button>
+                  {/if}
+                </div>
+              </div>
+            {/if}
             {#if usesExtension && connectPlan}
-              <h2 id="cli-output-title" class="sr-only">
-                {m.providers_connection_check_stage_configuration()}
-              </h2>
               {@const failure = applyFailure}
               {#if failure && failure.input === connectClientInput}
                 <RequestFailure
@@ -763,27 +799,6 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
                   onCopy={copyOutput} />
               {/key}
             {:else}
-              <div class="mb-3.5 flex shrink-0 flex-wrap items-start justify-between gap-4">
-                <h2 id="cli-output-title" class="route-section-title font-structural">
-                  {m.providers_connection_check_stage_configuration()}
-                </h2>
-                <div class="flex flex-wrap gap-2">
-                  {#if isTauri && !usesExtension}
-                    <Button onclick={() => void applySelectedClient()} disabled={!connectPlan || applyingClient}>
-                      {#if applyingClient}<Spinner data-icon="inline-start" />{:else}<CheckIcon
-                          data-icon="inline-start" />{/if}{applyingClient ? m.connect_applying() : m.connect_apply()}
-                    </Button>
-                  {/if}
-                  {#if !usesExtension}
-                    <Button
-                      variant={isTauri ? 'outline' : 'default'}
-                      onclick={copyGeneratedCliConfig}
-                      disabled={!generatedCliConfig}>
-                      <ClipboardCopyIcon data-icon="inline-start" />{m.connect_copy_configuration()}
-                    </Button>
-                  {/if}
-                </div>
-              </div>
               {#if !ompUpgrade && ompKey && ompQuery.isError}
                 <RequestFailure
                   title={m.connect_omp_failed()}

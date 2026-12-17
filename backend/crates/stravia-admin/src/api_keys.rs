@@ -29,19 +29,27 @@ impl AdminService {
         id: &str,
         scope: Option<&str>,
     ) -> anyhow::Result<ApiKeyWithBindings> {
-        let key = self.get_api_key(id).await?;
-        anyhow::ensure!(
-            scope.is_none_or(|pid| pid.trim() == key.project_id),
-            "api key not found"
-        );
-        Ok(key)
-    }
-
-    pub async fn get_api_key(&self, id: &str) -> anyhow::Result<ApiKeyWithBindings> {
-        self.api_keys_store()?
-            .get(id)
+        self.find_scoped_api_key(id, scope)
             .await?
             .context("api key not found")
+    }
+
+    /// 缺失与越界都返回 None，保留实际存储错误，避免把暂时不可用误判为凭据失效。
+    pub(super) async fn find_scoped_api_key(
+        &self,
+        id: &str,
+        scope: Option<&str>,
+    ) -> anyhow::Result<Option<ApiKeyWithBindings>> {
+        Ok(self
+            .api_keys_store()?
+            .get(id)
+            .await?
+            .filter(|key| scope.is_none_or(|pid| pid.trim() == key.project_id)))
+    }
+
+    /// Return a key for global administration, or an error on missing key or storage failure.
+    pub async fn get_api_key(&self, id: &str) -> anyhow::Result<ApiKeyWithBindings> {
+        self.scoped_api_key(id, None).await
     }
 
     /// Create a key in the requested project. Reject conflicting ownership instead of falling back to the default.

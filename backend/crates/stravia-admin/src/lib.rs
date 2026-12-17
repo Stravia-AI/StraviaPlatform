@@ -16,6 +16,7 @@ use stravia_core::db::models::*;
 mod api_keys;
 mod auth_data;
 mod connect_clients;
+mod connect_prompts;
 mod credential_masking;
 mod credential_protection;
 mod extensions;

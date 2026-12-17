@@ -95,7 +95,11 @@ const copyPrimary: MouseEventHandler<HTMLElement> = ({ currentTarget }) => {
               {/each}
             </ul>
           {/if}
-          <Button class="self-start" disabled={applying} onclick={() => (confirming = true)}>
+          <Button
+            class="self-start"
+            variant={upgradeOnly ? 'default' : 'outline'}
+            disabled={applying}
+            onclick={() => (confirming = true)}>
             {#if applying}<Spinner data-icon="inline-start" />{/if}
             {applying ? m.connect_applying() : applyLabel}
           </Button>
@@ -200,7 +204,7 @@ const copyPrimary: MouseEventHandler<HTMLElement> = ({ currentTarget }) => {
                   </div>
                   <Button
                     aria-label={duplicate ? m.connect_harness_download({ name: file.path }) : undefined}
-                    variant={name === 'stravia.json' ? 'default' : 'outline'}
+                    variant="outline"
                     size="sm"
                     onclick={() => download(name, file.content)}>
                     <DownloadIcon data-icon="inline-start" />{m.connect_harness_download({ name })}

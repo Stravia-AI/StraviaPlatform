@@ -97,6 +97,10 @@ fn create_router_inner(
             post(preview_connect_client_handler),
         )
         .route(
+            "/connect-clients/prompts",
+            post(connect_clients::issue_prompt),
+        )
+        .route(
             "/connect-clients/omp-options",
             post(connect_clients::omp_options_handler),
         )
@@ -661,6 +665,18 @@ fn create_router_inner(
     // Catalog logos are public assets. Debug bundle downloads are separately authorized
     // by a single-use opaque ticket so browser navigation never exposes Admin credentials.
     let mut public_api = Router::new()
+        .route(
+            "/connect-clients/prompts/{ticket}",
+            get(connect_clients::read_prompt),
+        )
+        .route(
+            "/connect-clients/prompts/{ticket}/files/{index}",
+            get(connect_clients::download_file),
+        )
+        .route(
+            "/connect-clients/prompts/{ticket}/key",
+            post(connect_clients::claim_key),
+        )
         .route(
             "/catalog/providers/{provider_id}/logo",
             get(catalog_logo_handler),

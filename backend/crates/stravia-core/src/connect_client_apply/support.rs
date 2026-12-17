@@ -15,6 +15,8 @@ pub(super) enum ConfigPaths<'a> {
     Inspect(&'a BTreeMap<String, String>),
     Local(&'a BTreeMap<String, String>),
     Portable,
+    /// 便携安装模板：配置保存在 files，只有静态插件资源进入 downloads。
+    Agent,
 }
 
 pub(super) fn join_relative(root: &Path, relative: &str) -> PathBuf {
@@ -27,7 +29,7 @@ pub(super) fn join_relative(root: &Path, relative: &str) -> PathBuf {
 impl ConfigPaths<'_> {
     pub(super) fn join(&self, root: &Path, name: &str) -> PathBuf {
         match self {
-            Self::Portable => PathBuf::from(format!("{}/{name}", root.display())),
+            Self::Portable | Self::Agent => PathBuf::from(format!("{}/{name}", root.display())),
             _ => join_relative(root, name),
         }
     }
@@ -39,7 +41,7 @@ impl ConfigPaths<'_> {
     ) -> Result<[PathBuf; N], ConnectClientApplyError> {
         match self {
             Self::Inspect(environment) | Self::Local(environment) => local(environment),
-            Self::Portable => Ok(portable.map(PathBuf::from)),
+            Self::Portable | Self::Agent => Ok(portable.map(PathBuf::from)),
         }
     }
 }

@@ -43,10 +43,14 @@ impl Config {
     const VERSION: u8 = 1;
 
     // Detect manual edits independently of the newly selected key and routes.
-    fn generated(&mut self) -> String {
+    fn update_digest(&mut self) {
         self.generated_sha256 = None;
         let bytes = serde_json::to_vec(&self).expect("serializable extension config");
         self.generated_sha256 = Some(sha256(&bytes));
+    }
+
+    fn generated(&mut self) -> String {
+        self.update_digest();
         serde_json::to_string_pretty(&self).expect("serializable extension config")
     }
 
@@ -205,7 +209,7 @@ pub(super) fn plan(
         ConfigPaths::Inspect(env) | ConfigPaths::Local(env) => {
             user_home(env).ok().filter(|home| root.starts_with(home))
         }
-        ConfigPaths::Portable => None,
+        ConfigPaths::Portable | ConfigPaths::Agent => None,
     };
     let boundary = boundary.as_deref().unwrap_or(&root);
     let config = paths.join(&root, "stravia.json");
@@ -255,6 +259,31 @@ pub(super) fn plan(
         } else {
             selected.asset_sha256.insert(name.to_owned(), digest);
         }
+    }
+    if matches!(paths, ConfigPaths::Agent) {
+        // 校验摘要覆盖真实密钥；只在最后一次序列化前替换字段，不触碰其他同值文本。
+        selected.update_digest();
+        super::AGENT_KEY_PLACEHOLDER.clone_into(&mut selected.api_key);
+        let mut files = vec![PlannedConnectClientFile {
+            path: config.display().to_string(),
+            root: root.display().to_string(),
+            bytes: serde_json::to_vec_pretty(&selected).expect("serializable extension config"),
+        }];
+        if let Some(native) = native {
+            files.extend(native.files);
+        }
+        return Ok(ConnectClientApplyPlan {
+            files,
+            downloads: assets
+                .iter()
+                .map(|&(name, source)| ConnectClientDownload {
+                    path: paths.join(&root, name).display().to_string(),
+                    content: source.to_owned(),
+                })
+                .collect(),
+            paths: Vec::new(),
+            preview: String::new(),
+        });
     }
     let mut masked = serde_json::to_value(&selected).expect("serializable extension config");
     masked["apiKey"] = json!("********");

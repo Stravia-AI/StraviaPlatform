@@ -388,6 +388,7 @@ test('OMP can update only the installed extension after reopening without chat m
   await upgrade.click()
   await expect(page.locator('#omp-compaction, #omp-image, #omp-search')).toHaveCount(0)
   await expect(page.locator('pre')).toHaveText('/home/reader/.omp/agent/extensions/stravia.js')
+  await expect(page.getByRole('button', { name: 'Copy Agent prompt' })).toHaveCount(0)
   await page.getByRole('button', { name: 'Update extension only' }).click()
   const dialog = page.getByRole('alertdialog')
   await expect(dialog).toContainText('stravia.json will not change')
@@ -443,6 +444,7 @@ test('Connect keeps an explicit key and client selection after managing credenti
   await setup(page, [key('Personal'), key('Separate')])
   await page.goto('/projects/default/connect')
   await expect(page.getByRole('button', { name: 'Copy configuration', exact: true })).toBeDisabled()
+  await expect(page.getByRole('button', { name: 'Copy Agent prompt' })).toBeDisabled()
   await page.locator('#cli-key').click()
   await page.getByRole('option', { name: /Separate/ }).click()
   await page.locator('#cli-tool').click()
@@ -498,6 +500,127 @@ test('Connect exposes recovery without eligible keys and retains code choices on
   await expect(page.getByRole('button', { name: 'Copy', exact: true })).toBeEnabled()
 })
 
+async function confirmAgentPrompt(page: Page): Promise<void> {
+  await page.getByRole('button', { name: 'Copy Agent prompt' }).click()
+  const dialog = page.getByRole('alertdialog')
+  await dialog.getByRole('button', { name: 'Copy Agent prompt' }).click()
+  await expect(dialog).not.toBeVisible()
+}
+
+// Exercise the browser's deferred ClipboardItem without sharing the OS clipboard with parallel tests.
+async function captureAgentPrompt(page: Page): Promise<void> {
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'clipboard', {
+      value: {
+        writeText(text: string) {
+          Object.assign(window, { copiedText: text })
+          return Promise.resolve()
+        },
+        async write([item]: ClipboardItem[]) {
+          try {
+            const data = await item.getType('text/plain')
+            const text = await data.text()
+            Object.assign(window, { copiedPrompt: text, copiedText: text })
+          } catch (error) {
+            Object.assign(window, { copiedPrompt: null })
+            throw error
+          }
+        },
+      },
+    })
+  })
+}
+
+function copiedPrompt(page: Page) {
+  return page.evaluate(() => (window as Window & { copiedPrompt?: string | null }).copiedPrompt)
+}
+
+test('Agent prompt only issues on confirmation and copies a link, never the selected key', async ({ page }) => {
+  await captureAgentPrompt(page)
+  const selected = key('Selected', { project_id: 'limited' })
+  await setup(page, [key('Other'), selected])
+  const requests: unknown[] = []
+  await page.route('**/api/v1/connect-clients/prompts', (route) => {
+    requests.push(route.request().postDataJSON())
+    return route.fulfill({ json: { data: { url: new URL('/setup/once', page.url()).href } } })
+  })
+  await page.goto('/projects/limited/connect')
+  await page.getByRole('button', { name: 'Copy Agent prompt' }).click()
+  const dialog = page.getByRole('alertdialog')
+  await expect(dialog).toContainText('Anyone with the link')
+  await expect(dialog).toContainText('15 minutes')
+  await expect(dialog).toContainText('30 minutes after its first successful use')
+  await expect(dialog).toContainText('45 minutes after copying')
+  await dialog.getByRole('button', { name: 'Cancel' }).click()
+  await expect(dialog).not.toBeVisible()
+  expect(requests).toEqual([])
+  await confirmAgentPrompt(page)
+  await expect.poll(() => copiedPrompt(page)).toContain('/setup/once')
+  await expect(page.getByText(/Prompt copied\. Paste it into a trusted AI assistant/)).toBeVisible()
+  expect(requests).toMatchObject([{ projectId: 'limited', keyId: selected.id, input: { tool: 'codex-cli' } }])
+  const copied = await copiedPrompt(page)
+  expect(copied).toContain(new URL('/setup/once', page.url()).href)
+  expect(copied).toContain('Codex CLI')
+  expect(copied).not.toContain(selected.key)
+  await expect(page.locator('body')).not.toContainText('/setup/once')
+})
+
+test('Extension prompt rejects a foreign link and reports clipboard denial without exposing the link', async ({
+  page,
+}) => {
+  await setup(page, [key('Personal')])
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: (text: string) => Promise.reject(new Error(text)) },
+    })
+  })
+  let url = 'https://example.invalid/setup/foreign'
+  await page.route('**/api/v1/connect-clients/prompts', (route) => route.fulfill({ json: { data: { url } } }))
+  await openOmp(page)
+  await confirmAgentPrompt(page)
+  await expect(page.getByText(/Could not create the Agent prompt/)).toBeVisible()
+  url = new URL('/setup/denied', page.url()).href
+  await confirmAgentPrompt(page)
+  await expect(page.getByText(/Could not copy the Agent prompt/)).toBeVisible()
+  await expect(page.locator('body')).not.toContainText('/setup/')
+  await expect(page.getByText(/Prompt copied\./)).toHaveCount(0)
+})
+
+async function startPendingPrompt(page: Page) {
+  await setup(page, [key('Personal')])
+  await captureAgentPrompt(page)
+  const started = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  await page.route('**/api/v1/connect-clients/prompts', async (route) => {
+    started.resolve()
+    await release.promise
+    await route.fulfill({ json: { data: { url: new URL('/setup/stale', page.url()).href } } })
+  })
+  await page.goto('/projects/default/connect')
+  await confirmAgentPrompt(page)
+  await started.promise
+  return release
+}
+
+test('Changing clients cancels an outstanding prompt instead of copying a stale link', async ({ page }) => {
+  const release = await startPendingPrompt(page)
+  await selectOmp(page)
+  release.resolve()
+  await expect.poll(() => copiedPrompt(page)).toBeNull()
+  await expect(page.getByRole('button', { name: 'Copy Agent prompt' })).toBeEnabled()
+  await expect(page.getByText(/Prompt copied\./)).toHaveCount(0)
+})
+
+test('Manual copy supersedes a pending Agent prompt', async ({ page }) => {
+  const release = await startPendingPrompt(page)
+  await page.getByRole('button', { name: 'Copy configuration', exact: true }).click()
+  release.resolve()
+  await expect.poll(() => copiedPrompt(page)).toBeNull()
+  expect(await page.evaluate(() => (window as Window & { copiedText?: string }).copiedText)).toBe(
+    await page.locator('pre.route-code-plane').textContent(),
+  )
+})
+
 test('Copy failure never reports success and leaves the configuration available', async ({ page }) => {
   await setup(page, [key('Personal')])
   await page.addInitScript(() => {
@@ -506,7 +629,7 @@ test('Copy failure never reports success and leaves the configuration available'
   await page.goto('/projects/default/connect')
   await page.getByRole('button', { name: 'Copy configuration', exact: true }).click()
   await expect(page.getByText('Could not copy to clipboard')).toBeVisible()
-  await expect(page.getByText('Copied to clipboard', { exact: true })).toHaveCount(0)
+  await expect(page.getByText('Copied to clipboard.', { exact: true })).toHaveCount(0)
   await expect(page.locator('pre')).toBeVisible()
 })
 

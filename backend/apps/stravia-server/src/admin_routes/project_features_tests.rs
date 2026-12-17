@@ -162,6 +162,22 @@ async fn create_route(
         .await
 }
 
+/// 在同一隔离实例创建可接入的对话模型；不调用上游。
+pub(super) async fn seed_chat_route(gw: &Gateway, name: &str) -> anyhow::Result<()> {
+    let provider = seed_openai_provider(gw, "connect").await?;
+    register_manual_model(
+        gw,
+        &provider,
+        name,
+        vec!["text".into()],
+        vec!["text".into()],
+        None,
+    )
+    .await?;
+    create_route(gw, &provider, name, name, RoutePurpose::Inference).await?;
+    Ok(())
+}
+
 async fn create_project_via_http(
     app: &axum::Router,
     token: &str,

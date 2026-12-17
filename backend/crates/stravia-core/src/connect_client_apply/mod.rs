@@ -118,15 +118,22 @@ impl ConnectClientApplyInput {
     /// 显式工具选择或无模型的桌面升级请求走扩展安装；旧客户端的静态模型请求仍只写配置。
     /// 调用方须在使用模型列表前以接入密钥重新校验扩展选择。
     pub fn uses_extension(&self) -> bool {
-        match self.tool {
-            ConnectClientId::Omp => true,
-            ConnectClientId::DeepseekHarness
-            | ConnectClientId::Pi
-            | ConnectClientId::Opencode
-            | ConnectClientId::Openclaw
-            | ConnectClientId::HermesAgent => self.omp.is_some() || self.models.is_empty(),
-            _ => false,
-        }
+        self.supports_extension()
+            && (matches!(self.tool, ConnectClientId::Omp)
+                || self.omp.is_some()
+                || self.models.is_empty())
+    }
+
+    fn supports_extension(&self) -> bool {
+        matches!(
+            self.tool,
+            ConnectClientId::Omp
+                | ConnectClientId::DeepseekHarness
+                | ConnectClientId::Pi
+                | ConnectClientId::Opencode
+                | ConnectClientId::Openclaw
+                | ConnectClientId::HermesAgent
+        )
     }
 }
 
@@ -222,6 +229,62 @@ pub fn preview_connect_client_apply(
     Ok(plan)
 }
 
+/// Replace every occurrence in the credential-bearing file, without adding a newline.
+pub const AGENT_KEY_PLACEHOLDER: &str = "__STRAVIA_API_KEY__";
+
+/// Plans a fresh installation as (portable configuration templates, key-free plugin assets).
+/// The caller must supply a nonempty printable ASCII key without quotes, backslashes or the
+/// placeholder. Returns a planning error for legacy modes, invalid selections or ambiguous
+/// templates. Does not inspect or write local files.
+pub fn agent_connect_client_files(
+    input: &ConnectClientApplyInput,
+) -> Result<(Vec<ConnectClientDownload>, Vec<ConnectClientDownload>), ConnectClientApplyError> {
+    if input.supports_extension() != input.omp.is_some() {
+        return Err(error("invalid_input", "Invalid installation mode", None));
+    }
+    let plan = plan_client_config(input, ConfigPaths::Agent, &BTreeMap::new())?;
+    let mut configs = Vec::with_capacity(plan.files.len());
+    // Workbuddy stores one credential per model in the same file.
+    let expected = if matches!(input.tool, ConnectClientId::Workbuddy) {
+        input
+            .models
+            .iter()
+            .filter(|model| !is_web_search(model))
+            .count()
+    } else {
+        1
+    };
+    let mut slots = 0;
+    for file in plan.files {
+        let mut content = String::from_utf8(file.bytes).expect("UTF-8 client configuration");
+        slots += content.matches(AGENT_KEY_PLACEHOLDER).count();
+        // A plain YAML scalar would turn e.g. a numeric key into a number after substitution.
+        if matches!(input.tool, ConnectClientId::Trae)
+            && let Some(index) = content.find(AGENT_KEY_PLACEHOLDER)
+            && content[..index].ends_with(": ")
+        {
+            content.insert(index + AGENT_KEY_PLACEHOLDER.len(), '"');
+            content.insert(index, '"');
+        }
+        configs.push(ConnectClientDownload {
+            path: file.path,
+            content,
+        });
+    }
+    if slots != expected {
+        return Err(error(
+            "invalid_input",
+            "Ambiguous API key placeholder",
+            None,
+        ));
+    }
+    Ok((configs, plan.downloads))
+}
+
+fn is_web_search(model: &ConnectClientModel) -> bool {
+    model.purpose == Some(crate::db::models::RoutePurpose::WebSearch)
+}
+
 fn plan_client_config(
     input: &ConnectClientApplyInput,
     paths: ConfigPaths<'_>,
@@ -229,15 +292,13 @@ fn plan_client_config(
 ) -> Result<ConnectClientApplyPlan, ConnectClientApplyError> {
     let extension = input.uses_extension();
     let mut filtered_input;
-    let input = if input
-        .models
-        .iter()
-        .any(|model| model.purpose == Some(crate::db::models::RoutePurpose::WebSearch))
-    {
+    let template = !extension && matches!(paths, ConfigPaths::Agent);
+    let input = if template || input.models.iter().any(is_web_search) {
         filtered_input = input.clone();
-        filtered_input
-            .models
-            .retain(|model| model.purpose != Some(crate::db::models::RoutePurpose::WebSearch));
+        filtered_input.models.retain(|model| !is_web_search(model));
+        if template {
+            AGENT_KEY_PLACEHOLDER.clone_into(&mut filtered_input.api_key);
+        }
         &filtered_input
     } else {
         input

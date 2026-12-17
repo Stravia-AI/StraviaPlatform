@@ -313,6 +313,9 @@ pub fn redact_value(value: &mut Value) -> RedactionReport {
     report
 }
 
+const CONNECT_PROMPT_PREFIX: &str = "/api/v1/connect-clients/prompts/";
+
+/// 脱敏绝对或相对 URL 中的凭据及临时票据，保留后续路径和非敏感参数。
 pub fn redact_url(value: &str) -> (String, RedactionReport) {
     let mut report = RedactionReport::default();
     let (mut url, relative) = match reqwest::Url::parse(value) {
@@ -328,6 +331,7 @@ pub fn redact_url(value: &str) -> (String, RedactionReport) {
 
     for prefix in [
         "/v1/artifacts/downloads/",
+        CONNECT_PROMPT_PREFIX,
         "/worker/v1/streams/",
         "/worker/v1/transfers/",
     ] {
@@ -1089,6 +1093,7 @@ fn redact_text_token_without_markers<'a>(
     } else if let Some(path_start) = trimmed
         .find("/worker/v1/streams/")
         .or_else(|| trimmed.find("/worker/v1/transfers/"))
+        .or_else(|| trimmed.find(CONNECT_PROMPT_PREFIX))
     {
         let candidate = &trimmed[path_start..];
         let (redacted, url_report) = redact_url(candidate);
@@ -1687,6 +1692,19 @@ mod tests {
             report.kinds.into_iter().collect::<Vec<_>>(),
             vec![RedactionKind::CredentialField]
         );
+    }
+
+    #[test]
+    fn redact_url_masks_agent_setup_capabilities_in_instructions() {
+        for suffix in ["", "/files/1", "/key"] {
+            let path = format!("/api/v1/connect-clients/prompts/private-ticket{suffix}");
+            let masked = format!("/api/v1/connect-clients/prompts/***{suffix}");
+            assert_eq!(redact_text(&format!("GET {path}")), format!("GET {masked}"));
+            assert_eq!(
+                redact_text(&format!("POST 'https://example.test{path}'")),
+                format!("POST 'https://example.test{masked}'")
+            );
+        }
     }
 
     #[test]

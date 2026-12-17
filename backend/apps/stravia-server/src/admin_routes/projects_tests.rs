@@ -71,6 +71,112 @@ async fn send_json(
 }
 
 #[tokio::test]
+async fn connect_prompt_is_project_scoped_and_rechecks_the_original_key_on_every_claim()
+-> anyhow::Result<()> {
+    let (_dir, gw, app, token) = sqlite_app_fixture(None).await?;
+    let (_, created) = send_json(
+        &app,
+        &token,
+        Method::POST,
+        "/api/v1/api-keys",
+        Some(json!({"name":"connect"})),
+    )
+    .await?;
+    let key = &created["data"];
+    let secret = key["key"].as_str().unwrap();
+    let host = "http://localhost:7331";
+    let issue = "/api/v1/connect-clients/prompts";
+    let mut request = json!({
+        "projectId": "another-project", "keyId": key["id"],
+        "input": {"tool":"codex-cli", "host":host, "apiKey":secret,
+                  "models":[{"modelId":"chat","displayName":"Chat"}]}
+    });
+    assert_eq!(
+        send_json(&app, &token, Method::POST, issue, Some(request.clone()))
+            .await?
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    request["projectId"] = key["project_id"].clone();
+    assert_eq!(
+        send_json(&app, "invalid", Method::POST, issue, Some(request.clone()))
+            .await?
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    // 页面仍持有旧模型清单时，不得签发不可用的配置。
+    assert_eq!(
+        send_json(&app, &token, Method::POST, issue, Some(request.clone()))
+            .await?
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    super::project_features_tests::seed_chat_route(&gw, "chat").await?;
+    let mut claims = Vec::new();
+    for _ in 0..2 {
+        let (status, body) =
+            send_json(&app, &token, Method::POST, issue, Some(request.clone())).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!body.to_string().contains(secret));
+        let link = body["data"]["url"]
+            .as_str()
+            .unwrap()
+            .strip_prefix(host)
+            .unwrap();
+        let response = app
+            .clone()
+            .oneshot(Request::get(link).body(Body::empty())?)
+            .await?;
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(response.headers()[header::REFERRER_POLICY], "no-referrer");
+        let bytes = to_bytes(response.into_body(), usize::MAX).await?;
+        let text = std::str::from_utf8(&bytes)?;
+        assert!(!text.contains(secret));
+        assert!(text.contains("experimental_bearer_token = \"__STRAVIA_API_KEY__\""));
+        let claim = text
+            .split('\'')
+            .find(|s| s.ends_with("/key"))
+            .unwrap()
+            .strip_prefix(host)
+            .unwrap();
+        let head = app
+            .clone()
+            .oneshot(Request::head(claim).body(Body::empty())?)
+            .await?;
+        assert_eq!(head.status(), StatusCode::METHOD_NOT_ALLOWED);
+        claims.push(claim.to_owned());
+    }
+    let claim = |path: &str| {
+        app.clone()
+            .oneshot(Request::post(path).body(Body::empty()).unwrap())
+    };
+    let (a, b) = tokio::try_join!(claim(&claims[0]), claim(&claims[0]))?;
+    for ok in [a, b] {
+        assert_eq!(ok.status(), StatusCode::OK);
+        assert_eq!(ok.headers()[header::CACHE_CONTROL], "no-store");
+        assert!(to_bytes(ok.into_body(), usize::MAX).await? == secret.as_bytes());
+    }
+    gw.admin()
+        .update_api_key(
+            key["id"].as_str().unwrap(),
+            UpdateApiKey {
+                key: Some("rotated-test-credential".into()),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert_eq!(claim(&claims[0]).await?.status(), StatusCode::NOT_FOUND);
+    assert_eq!(claim(&claims[1]).await?.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        send_json(&app, &token, Method::POST, issue, Some(request))
+            .await?
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn spend_reset_preview_and_independent_project_and_key_schedules() -> anyhow::Result<()> {
     let (_dir, _gw, app, token) = sqlite_app_fixture(None).await?;
     let interval = json!({

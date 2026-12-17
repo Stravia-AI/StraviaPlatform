@@ -320,6 +320,87 @@ mod tests {
             ])
         );
 
+        // 便携扩展和提示词使用完全相同的文件。读取说明不能续期，文件链接不能越权领取。
+        let admin = gateway.admin();
+        let input: super::ConnectClientApplyInput = serde_json::from_value(serde_json::json!({
+            "tool": "omp", "apiKey": key.token, "host": "http://localhost:7331",
+            "models": [], "omp": {"webSearch": false, "compactionModel": "first-model"}
+        }))
+        .unwrap();
+        let early_link = admin
+            .issue_connect_prompt(project.id.clone(), key.id.clone(), input.clone())
+            .await
+            .unwrap();
+        let link = admin
+            .issue_connect_prompt(project.id.clone(), key.id.clone(), input)
+            .await
+            .unwrap();
+        let ticket = link.rsplit('/').next().unwrap();
+        let text = admin.connect_prompt(ticket).unwrap();
+        assert!(!text.contains(&key.token));
+        assert!(text.contains("\"compactionModel\": \"first-model\""));
+        let files = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("GET "))
+            .collect::<Vec<_>>();
+        let file_id = files[0].rsplit('/').nth(2).unwrap();
+        let mut downloads = files.iter().map(|url| {
+            let index = url.rsplit('/').next().unwrap().parse().unwrap();
+            admin.connect_prompt_file(file_id, index).unwrap()
+        });
+        let config = downloads.next().unwrap();
+        assert!(config.contains("__STRAVIA_API_KEY__"));
+        assert!(!config.contains(&key.token));
+        let plugin = downloads.next().unwrap();
+        assert!(plugin.contains("stravia.json"));
+        assert!(!plugin.contains(&key.token));
+        assert!(admin.claim_connect_key(file_id).await.unwrap().is_none());
+        assert!(admin.connect_prompt(file_id).is_none());
+        fn claim_ticket(text: &str) -> &str {
+            text.split('\'')
+                .find(|s| s.ends_with("/key"))
+                .unwrap()
+                .rsplit('/')
+                .nth(1)
+                .unwrap()
+        }
+        let early_text = admin
+            .connect_prompt(early_link.rsplit('/').next().unwrap())
+            .unwrap();
+        let early = claim_ticket(&early_text);
+        let late = claim_ticket(&text);
+        // 只在推进时间时暂停，避免 SQLite 等待连接期间 Tokio 自动跳到定时器终点。
+        async fn advance(seconds: u64) {
+            tokio::time::pause();
+            tokio::time::advance(std::time::Duration::from_secs(seconds)).await;
+            tokio::time::resume();
+        }
+        advance(300).await;
+        assert!(
+            admin.claim_connect_key(early).await.unwrap().as_deref() == Some(key.token.as_str())
+        );
+        advance(599).await;
+        assert!(admin.connect_prompt(ticket).is_some());
+        advance(1).await;
+        assert!(admin.connect_prompt(ticket).is_none());
+        assert!(admin.connect_prompt_file(file_id, 0).is_none());
+        advance(300).await;
+        assert!(
+            admin.claim_connect_key(late).await.unwrap().as_deref() == Some(key.token.as_str())
+        );
+        advance(899).await;
+        assert!(
+            admin.claim_connect_key(early).await.unwrap().as_deref() == Some(key.token.as_str())
+        );
+        advance(1).await;
+        assert!(admin.claim_connect_key(early).await.unwrap().is_none());
+        advance(599).await;
+        assert!(
+            admin.claim_connect_key(late).await.unwrap().as_deref() == Some(key.token.as_str())
+        );
+        advance(1).await;
+        assert!(admin.claim_connect_key(late).await.unwrap().is_none());
+
         gateway
             .admin()
             .update_project(
