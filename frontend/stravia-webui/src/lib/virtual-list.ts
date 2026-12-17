@@ -1,3 +1,5 @@
+import type { Virtualizer } from '@tanstack/svelte-virtual'
+
 export interface VirtualRow<T> {
   key: string
   index: number
@@ -50,4 +52,31 @@ export function virtualSegments<T>(
     segment.key = ordinal === 0 ? base : `${base}#${ordinal}`
   }
   return segments
+}
+
+type RowVirtualizer = Virtualizer<HTMLElement, HTMLElement>
+
+/** 挂载时子组件可能尚未渲染，先沿用缓存或估算值；绘制前由 ResizeObserver 提供保留小数的行高。 */
+export function measureVirtualRow(
+  element: HTMLElement,
+  entry: ResizeObserverEntry | undefined,
+  instance: RowVirtualizer,
+) {
+  if (entry) return entry.borderBoxSize?.[0]?.blockSize ?? element.getBoundingClientRect().height
+  const index = instance.indexFromElement(element)
+  return instance.itemSizeCache.get(instance.options.getItemKey(index)) ?? instance.options.estimateSize(index)
+}
+
+/**
+ * 向虚拟化器登记行节点及其 ResizeObserver，不让同步占位回读把估算高度写入 `itemSizeCache`。
+ * 否则首次 ResizeObserver 测量到来时会被当成二次重测，跨过视口顶边的首行将失去估算误差补偿。
+ */
+export function registerVirtualRow(virtualizer: RowVirtualizer, node: HTMLElement): void {
+  const previous = virtualizer.options.useCachedMeasurements
+  virtualizer.options.useCachedMeasurements = true
+  try {
+    virtualizer.measureElement(node)
+  } finally {
+    virtualizer.options.useCachedMeasurements = previous
+  }
 }
