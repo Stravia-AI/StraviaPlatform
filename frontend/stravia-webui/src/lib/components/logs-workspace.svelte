@@ -714,7 +714,7 @@ async function refreshWindowAnchor(): Promise<void> {
   </div>
 {/snippet}
 
-<RoutePage variant="canvas" class="logs-page">
+<RoutePage variant="canvas" class="logs-page route-tabbed">
   <PageHeader title={m.common_request_history()} meta={liveMeta} actions={headerActions} />
 
   {#if clearResult?.skipped_active}
@@ -730,18 +730,16 @@ async function refreshWindowAnchor(): Promise<void> {
     class:workspace-fullscreen={fullscreen}
     aria-labelledby="observation-workspace-title">
     <h2 id="observation-workspace-title" class="sr-only">{m.observation_interaction_chains()}</h2>
-    <div class="workspace-toolbar">
+    <div class="workspace-toolbar route-tab-bar">
       <div class="toolbar-tabs">
-        <Tabs.Root value={ws.activeTab} onValueChange={handleTabChange}>
-          <Tabs.List>
-            <Tabs.Trigger value="interactions">{m.observation_interaction_chains()}</Tabs.Trigger><Tabs.Trigger
-              value="client-errors">
-              {m.observation_client_errors()}
-            </Tabs.Trigger><Tabs.Trigger value="upstream-errors">
-              {m.observation_upstream_errors()}
-            </Tabs.Trigger>{#if !projectId}<Tabs.Trigger value="platform-errors">
-                {m.observation_platform_errors()}
-              </Tabs.Trigger>{/if}
+        <Tabs.Root class="min-w-0" value={ws.activeTab} onValueChange={handleTabChange}>
+          <Tabs.List variant="line" class="route-tabs">
+            <Tabs.Trigger value="interactions">{m.observation_interaction_chains()}</Tabs.Trigger>
+            <Tabs.Trigger value="client-errors">{m.observation_client_errors()}</Tabs.Trigger>
+            <Tabs.Trigger value="upstream-errors">{m.observation_upstream_errors()}</Tabs.Trigger>
+            {#if !projectId}
+              <Tabs.Trigger value="platform-errors">{m.observation_platform_errors()}</Tabs.Trigger>
+            {/if}
           </Tabs.List>
         </Tabs.Root>
         {#if ws.activeTab !== 'interactions'}
@@ -890,23 +888,13 @@ async function refreshWindowAnchor(): Promise<void> {
   .observation-workspace:not(.workspace-fullscreen, :fullscreen) {
   background: color-mix(in oklab, var(--background) 24%, transparent);
   --xy-background-color: transparent;
-  --observation-tabs: color-mix(in oklab, var(--muted) 68%, transparent);
   @supports (backdrop-filter: blur(12px)) {
     --observation-header-opacity: 78%;
     --observation-header-filter: blur(12px);
   }
 }
-.workspace-toolbar {
-  display: flex;
-  min-width: 0;
-  flex-shrink: 0;
-  min-height: 3rem;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.75rem;
-  flex-wrap: wrap;
-  border-bottom: 1px solid var(--border);
-  padding: 0.5rem 0.75rem;
+.workspace-toolbar :global(.window-controls) {
+  padding-block: 0.25rem;
 }
 .toolbar-tabs {
   display: flex;
@@ -915,9 +903,6 @@ async function refreshWindowAnchor(): Promise<void> {
   flex-wrap: wrap;
   align-items: center;
   gap: 0.5rem 0.75rem;
-}
-.toolbar-tabs :global([data-slot='tabs-list']) {
-  background-color: var(--observation-tabs, var(--muted));
 }
 .observation-workspace.workspace-fullscreen,
 .observation-workspace:fullscreen {
@@ -939,11 +924,6 @@ async function refreshWindowAnchor(): Promise<void> {
   flex-grow: 1;
   width: auto;
 }
-@container shell-content (width < 36rem) {
-  :global(.logs-page.route-page) {
-    gap: 1rem;
-  }
-}
 @container route-page (width < 36rem) {
   :global(.logs-page.route-page .route-page-header) {
     flex-direction: row;
@@ -956,32 +936,14 @@ async function refreshWindowAnchor(): Promise<void> {
   }
 }
 @container observation (width < 48rem) {
-  .workspace-toolbar {
-    gap: 0.5rem;
+  .workspace-toolbar.route-tab-bar {
     align-items: stretch;
     flex-direction: column;
   }
 }
-@container observation (width < 34rem) {
-  .workspace-toolbar {
-    padding-inline: 0;
-  }
+@container observation (width < 36rem) {
   .toolbar-tabs :global([data-slot='tabs']) {
     width: 100%;
-    min-width: 0;
-  }
-  .toolbar-tabs :global([data-slot='tabs-list']) {
-    display: grid;
-    width: 100%;
-    grid-auto-flow: column;
-    grid-auto-columns: 1fr;
-    align-items: stretch;
-  }
-  .toolbar-tabs :global([data-slot='tabs-trigger']) {
-    min-height: 2rem;
-    padding-inline: 0.25rem;
-    word-break: keep-all;
-    overflow-wrap: break-word;
   }
 }
 </style>

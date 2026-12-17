@@ -2674,7 +2674,6 @@ test('Provider detail separates connection, inventory, references, and guarded m
   await expect(providerBreadcrumb.getByRole('link', { name: 'Providers' })).toHaveAttribute('href', '/admin/providers')
   await expect(providerBreadcrumb.getByText(provider.name, { exact: true })).toHaveAttribute('aria-current', 'page')
   const providerViews = page.getByRole('navigation', { name: 'Provider details' })
-  await expect(providerViews).toHaveCSS('border-bottom-width', '0px')
   await providerViews.getByRole('link', { name: 'Connection settings' }).click()
   const connectionSection = page
     .locator('section')
@@ -4234,6 +4233,14 @@ test('Provider upstream model table fills the 120rem container at 2560', async (
   const container = page.locator('.route-page')
   const tableBox = (await table.boundingBox())!
   const containerBox = (await container.boundingBox())!
+  const header = (await container
+    .locator('header')
+    .filter({ has: page.getByRole('heading', { level: 1 }) })
+    .boundingBox())!
+  const tabs = (await page.getByRole('navigation', { name: 'Provider details' }).boundingBox())!
+  expect(header.width).toBeLessThan(tableBox.width)
+  expect(header.x + header.width / 2).toBeCloseTo(tableBox.x + tableBox.width / 2, 0)
+  expect(tabs.x).toBeCloseTo(header.x, 0)
   expect(containerBox.width).toBeLessThanOrEqual(1920 + 1)
   expect(Math.abs(tableBox.width - containerBox.width)).toBeLessThanOrEqual(2)
   expect(tableBox.width).toBeGreaterThanOrEqual(1900)

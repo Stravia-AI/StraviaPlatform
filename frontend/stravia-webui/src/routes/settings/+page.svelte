@@ -87,75 +87,57 @@ $effect(() => {
   <ExtensionSettings group={item} {slotName} contributions={extensions.activeSlots(capabilities, slotName)} />
 {/snippet}
 
-<RoutePage variant="settings" class="settings-page">
+<RoutePage class="route-tabbed">
   <PageHeader title={m.settings_settings()} />
 
-  <div class="settings-layout">
-    <div class="settings-categories" bind:this={categories} bind:clientHeight={navHeight}>
-      <SettingsNav current={group} />
-    </div>
-    <div class="settings-column" style:--category-height={navHeight + 'px'}>
-      {#if activeExtensionGroup}
-        {@render extensionGroup(activeExtensionGroup)}
-      {:else if group === 'general'}
-        <ExtensionSettings
-          slotName="settings:general:top"
-          contributions={extensions.activeSlots(capabilities, 'settings:general:top')} />
-        <CurrencySettings />
-        <PlatformLlmSettings />
-        <PlatformToolDisplaySettings />
-        <ProductUpdateSettings />
-        <AboutSettings />
-        {#each extensionSettingsGroups as extGroup (extGroup.id)}
-          {@render extensionGroup(extGroup)}
-        {/each}
-      {:else if group === 'network'}
-        <ProxySettings />
-        {#if isTauri}<DesktopServiceSettings />{/if}
-      {:else if group === 'data'}
-        <RequestHistorySettings />
-        <ArtifactSettings />
-        {#if isTauri && experimentalFeatures.isEnabled('workers')}<DesktopWorkerRuntimeSettings
-            {hasBrowserCapability} />{/if}
-      {:else}
-        <RpmManagement />
-        <DiagnosticsSettings />
-      {/if}
-    </div>
+  <div class="route-tab-bar settings-categories" bind:this={categories} bind:offsetHeight={navHeight}>
+    <SettingsNav current={group} />
+  </div>
+  <div class="content-column settings-column" style:--category-height={navHeight + 'px'}>
+    {#if activeExtensionGroup}
+      {@render extensionGroup(activeExtensionGroup)}
+    {:else if group === 'general'}
+      <ExtensionSettings
+        slotName="settings:general:top"
+        contributions={extensions.activeSlots(capabilities, 'settings:general:top')} />
+      <CurrencySettings />
+      <PlatformLlmSettings />
+      <PlatformToolDisplaySettings />
+      <ProductUpdateSettings />
+      <AboutSettings />
+      {#each extensionSettingsGroups as extGroup (extGroup.id)}
+        {@render extensionGroup(extGroup)}
+      {/each}
+    {:else if group === 'network'}
+      <ProxySettings />
+      {#if isTauri}<DesktopServiceSettings />{/if}
+    {:else if group === 'data'}
+      <RequestHistorySettings />
+      <ArtifactSettings />
+      {#if isTauri && experimentalFeatures.isEnabled('workers')}<DesktopWorkerRuntimeSettings
+          {hasBrowserCapability} />{/if}
+    {:else}
+      <RpmManagement />
+      <DiagnosticsSettings />
+    {/if}
   </div>
 </RoutePage>
 
 <DraftDiscardDialog {guard} />
 
 <style>
-/* 窄时页签在页头下方，设置列居中；宽时导航与设置列作为一组居中，页头与导航左缘对齐。 */
-.settings-layout {
-  display: flex;
-  min-width: 0;
-  flex-direction: column;
-  gap: 1.5rem;
-}
-
 .settings-categories {
   position: sticky;
   top: 0;
   z-index: 1;
-  flex: none;
   background: var(--background);
 }
 
 .settings-column {
   display: flex;
-  width: 100%;
-  min-width: 0;
-  max-width: var(--content-column-max-width);
   flex-direction: column;
   gap: 1.5rem;
   overflow-wrap: anywhere;
-}
-
-:global(.settings-page .route-page-header > div) {
-  max-width: 100%;
 }
 
 .settings-column
@@ -182,13 +164,9 @@ $effect(() => {
 }
 
 @container route-page (width < 24rem) {
-  .settings-layout,
-  .settings-column {
-    gap: 1rem;
-  }
-
   .settings-column {
     --settings-row-inset: 0px;
+    gap: 1rem;
   }
 }
 
@@ -202,42 +180,16 @@ $effect(() => {
   }
 }
 
-/* Include all wrapped rows of pinned tabs in keyboard and section scrolling. */
-@container route-page (18rem <= width < 64rem) {
+/* 键盘聚焦和锚点定位时让出吸顶导航的实际高度。 */
+@container route-page (width >= 18rem) {
   .settings-column :global(:is(section, h2, button, input, a, [tabindex])) {
     scroll-margin-block-start: calc(var(--category-height) + 1rem);
   }
 }
 
 @container route-page (width >= 48rem) {
-  :global(.settings-page .route-page-header h1) {
-    font-size: 1.375rem;
-  }
-
   .settings-column {
     --settings-row-inset: 0px;
-  }
-}
-
-/* 导航形态随 route 容器宽度切换：不小于 64rem 时纵向导航在左，设置列保持设置列宽度。 */
-@container route-page (min-width: 64rem) {
-  :global(.settings-page > .route-page-header),
-  .settings-layout {
-    --settings-nav-width: 12rem;
-    --settings-layout-gap: 1.75rem;
-    --route-column-width: calc(
-      var(--settings-nav-width) + var(--settings-layout-gap) + var(--content-column-max-width)
-    );
-  }
-
-  .settings-layout {
-    flex-direction: row;
-    align-items: flex-start;
-    gap: var(--settings-layout-gap);
-  }
-
-  .settings-column {
-    flex: 1;
   }
 }
 </style>

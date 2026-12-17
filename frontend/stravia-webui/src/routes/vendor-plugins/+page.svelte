@@ -947,7 +947,7 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
 <svelte:window ondragover={guardFileDragDefault} ondrop={guardFileDragDefault} />
 <RoutePage
   resource="list"
-  class="relative"
+  class="route-tabbed relative"
   role="group"
   aria-label={m.vendor_plugins_title()}
   ondragenter={handleFileDragEnter}
@@ -964,32 +964,29 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
     multiple
     class="hidden"
     onchange={() => importPluginFiles(Array.from(selectedFiles ?? []))} />
-  {#if pluginsQuery.error}<RequestFailure
-      title={m.vendor_plugins_load_failed()}
-      message={localizeBackendErrorMessage(pluginsQuery.error)}
-      retry={() => pluginsQuery.refetch()} />{/if}
-  {#if marketQuery.error}<RequestFailure
-      message={localizeBackendErrorMessage(marketQuery.error)}
-      retry={() => marketQuery.refetch()} />{/if}
-  {#if refreshError || importError || prepareError}<Alert.Root variant="destructive">
-      <CircleAlertIcon /><Alert.Description>{refreshError ?? importError ?? prepareError}</Alert.Description>
-    </Alert.Root>{/if}
-  <section class="market-section route-section flex flex-col gap-3">
-    <Tabs.Root bind:value={() => tab, selectTab} class="gap-3">
+  <Tabs.Root bind:value={() => tab, selectTab} class="min-w-0 gap-6">
+    <div class="route-tab-bar">
+      <Tabs.List variant="line" class="route-tabs" aria-label={m.vendor_plugins_title()}>
+        <Tabs.Trigger value="all">{m.market_all()}</Tabs.Trigger>
+        <Tabs.Trigger value="installed">{m.market_installed()}</Tabs.Trigger>
+        <Tabs.Trigger value="updates">
+          {m.market_updates()}
+          {#if marketQuery.data && pluginsQuery.data}<Badge variant="outline">{updates.length}</Badge>{/if}
+        </Tabs.Trigger>
+      </Tabs.List>
+    </div>
+    <section class="route-section mx-auto flex w-full max-w-(--resource-max-width) flex-col gap-3">
+      {#if pluginsQuery.error}<RequestFailure
+          title={m.vendor_plugins_load_failed()}
+          message={localizeBackendErrorMessage(pluginsQuery.error)}
+          retry={() => pluginsQuery.refetch()} />{/if}
+      {#if marketQuery.error}<RequestFailure
+          message={localizeBackendErrorMessage(marketQuery.error)}
+          retry={() => marketQuery.refetch()} />{/if}
+      {#if refreshError || importError || prepareError}<Alert.Root variant="destructive">
+          <CircleAlertIcon /><Alert.Description>{refreshError ?? importError ?? prepareError}</Alert.Description>
+        </Alert.Root>{/if}
       <ResourceToolbar {search} label={m.market_search()}>
-        {#snippet before()}
-          <Tabs.List
-            variant="line"
-            class="me-auto gap-x-5 px-0 max-@3xl/route-page:w-full [&_button]:min-h-7 [&_button]:px-0"
-            aria-label={m.vendor_plugins_title()}>
-            <Tabs.Trigger value="all">{m.market_all()}</Tabs.Trigger>
-            <Tabs.Trigger value="installed">{m.market_installed()}</Tabs.Trigger>
-            <Tabs.Trigger value="updates">
-              {m.market_updates()}
-              {#if marketQuery.data && pluginsQuery.data}<Badge variant="outline">{updates.length}</Badge>{/if}
-            </Tabs.Trigger>
-          </Tabs.List>
-        {/snippet}
         {#snippet actions()}
           <SearchCombobox
             id="marketplace-source-filter"
@@ -1044,8 +1041,8 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
           {/if}
         </Tabs.Content>
       {/each}
-    </Tabs.Root>
-  </section>
+    </section>
+  </Tabs.Root>
   {#if fileDragActive}<div
       class="pointer-events-none absolute inset-0 z-40 flex items-center justify-center rounded-lg border-2 border-dashed border-primary bg-background/90">
       {m.vendor_plugins_drop_hint()}
@@ -1471,11 +1468,6 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
 </Dialog.Root>
 
 <style>
-@container route-page (min-width:48rem) {
-  .market-section :global(.resource-toolbar > [role='status']) {
-    margin-inline-start: 0;
-  }
-}
 .plugin-row {
   display: grid;
   grid-template-areas: 'icon name status actions' 'icon source versions actions';

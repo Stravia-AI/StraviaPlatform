@@ -1488,9 +1488,11 @@ test.describe('rules workspace', () => {
     const table = page.getByRole('table')
     await expect(table.getByRole('button', { name: /Fixture credential 0/ })).toBeVisible()
     const title = await box(page.locator('main h1').last())
+    const firstTab = await box(page.getByRole('tab').first())
     const tableArea = await box(page.locator('[data-slot="data-table"]'))
-    // 容器上限 120rem = 1920px，表格与页头共用左缘并填满容器。
-    expect(Math.abs(tableArea.x - title.x)).toBeLessThan(2)
+    // 一级标签与页头共用左缘；表格独立填满 120rem 工作区。
+    expect(Math.abs(firstTab.x - title.x)).toBeLessThan(2)
+    expect(tableArea.x).toBeLessThan(firstTab.x)
     expect(tableArea.width).toBeGreaterThan(1900)
     expect(tableArea.width).toBeLessThanOrEqual(1921)
     // 名称列按内容定宽，条件列吸收其余宽度：不会把两列均匀拉开。

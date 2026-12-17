@@ -57,6 +57,24 @@
     margin-inline: auto;
   }
 
+  /* 仅页头和一级导航限宽，分隔线、表格及画布可用满工作区。 */
+  .route-page.route-tabbed {
+    max-width: none;
+    gap: 1.75rem;
+  }
+
+  .route-tab-bar {
+    display: flex;
+    min-width: 0;
+    flex: none;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem 1rem;
+    padding-inline: max(0px, (100% - var(--page-heading-max-width)) / 2);
+    border-bottom: 1px solid var(--border);
+  }
+
   .route-section {
     min-width: 0;
   }
@@ -87,5 +105,58 @@
   /* 没有 route-section-header 包裹的标题同样与内容相隔 12px。 */
   .route-section > .route-section-title {
     margin-bottom: 0.75rem;
+  }
+}
+
+@layer utilities {
+  .route-tab-bar .route-tabs {
+    min-width: 0;
+    flex-wrap: nowrap;
+    align-items: stretch;
+    gap: 1.875rem;
+    padding: 0;
+    overflow-x: auto;
+  }
+
+  .route-tab-bar .route-tabs > :is(a, [role='tab']) {
+    flex-shrink: 1;
+    min-height: 2.75rem;
+    border: none;
+    border-radius: 0;
+    padding-inline: 0;
+    overflow-wrap: normal;
+    text-wrap: balance;
+    outline-offset: -2px;
+  }
+
+  /* 不切换字重，避免标签随选中状态改变宽度或折行。 */
+  .route-tabs > :is([aria-current='page'], [aria-selected='true']) {
+    color: var(--primary);
+  }
+
+  .route-tab-bar .route-tabs > :is(a, [role='tab'])::after {
+    inset: auto 0 0;
+    height: 2px;
+  }
+
+  .route-tabs > [aria-current='page']::after {
+    opacity: 1;
+  }
+
+  @container route-page (width < 36rem) {
+    .route-tab-bar .route-tabs {
+      width: 100%;
+      justify-content: space-between;
+      column-gap: 0.375rem;
+    }
+
+    .route-tab-bar .route-tabs > :is(a, [role='tab']) {
+      gap: 0.1875rem;
+      font-size: 0.75rem;
+    }
+
+    .route-tabs [data-slot='badge'] {
+      padding-inline: 0.25rem;
+    }
   }
 }

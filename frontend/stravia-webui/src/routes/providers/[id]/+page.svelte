@@ -222,20 +222,24 @@ async function syncModels(id = providerId, session = syncSession): Promise<Provi
     </Button>
   </RoutePage>
 {:else}
-  <RoutePage resource={effectiveView === 'allowance' ? 'entry' : undefined}>
+  <RoutePage class="route-tabbed provider-detail">
     <PageHeader title={provider.name.trim() || provider.id}>
+      {#snippet mark()}
+        <ProviderMark
+          class="size-full"
+          icon={descriptor?.catalog_id ?? provider.preset_key ?? provider.vendor ?? 'custom'}
+          name={provider.name}
+          logo={provider.id} />
+      {/snippet}
+      {#snippet details()}
+        {#if provider.vendor}<TechnicalValue value={provider.vendor} copyable class="text-muted-foreground" />{/if}
+        {#if provider.protocol && provider.protocol !== provider.vendor}
+          <TechnicalValue value={provider.protocol} copyable class="text-muted-foreground" />
+        {/if}
+      {/snippet}
       {#snippet meta()}
         {@const credentialInvalid = provider.credential_status === 'invalid'}
-        <div class="flex flex-wrap items-center gap-2">
-          <ProviderMark
-            icon={descriptor?.catalog_id ?? provider.preset_key ?? provider.vendor ?? 'custom'}
-            name={provider.name}
-            logo={provider.id} />
-          {#if provider.vendor}<TechnicalValue value={provider.vendor} copyable class="text-muted-foreground" />{/if}
-          {#if provider.protocol && provider.protocol !== provider.vendor}<TechnicalValue
-              value={provider.protocol}
-              copyable
-              class="text-muted-foreground" />{/if}
+        <div class="flex min-w-0 flex-wrap items-center gap-2">
           <StatusIndicator
             compact
             label={provider.is_enabled ? m.common_enabled_status() : m.common_disabled_status()}
@@ -260,8 +264,15 @@ async function syncModels(id = providerId, session = syncSession): Promise<Provi
       {/snippet}
       {#snippet actions()}
         {#if usesProviderModels}
-          <Button variant="outline" href={`/admin/models/new?provider=${encodeURIComponent(provider.id)}`}>
-            <PlusIcon data-icon="inline-start" />{m.providers_use_model()}
+          <Button
+            variant="outline"
+            aria-label={m.providers_use_model()}
+            title={m.providers_use_model()}
+            class="@max-[36rem]/route-page:size-8 @max-[36rem]/route-page:px-0"
+            href={`/admin/models/new?provider=${encodeURIComponent(provider.id)}`}>
+            <PlusIcon /><span class="@max-[36rem]/route-page:hidden">
+              {m.provider_model_catalog_confirm_add_purpose_new()}
+            </span>
           </Button>
         {/if}
       {/snippet}
@@ -280,28 +291,35 @@ async function syncModels(id = providerId, session = syncSession): Promise<Provi
         retry={reading.retryTargets}
         retrying={reading.snapshot.fetching} />
     {/if}
-    <nav class={tabsListVariants()} data-variant="default" aria-label={m.common_model_service_details()}>
-      {#each detailTabs as item (item.id)}
-        <a
-          class={tabsTriggerVariants({ class: 'max-sm:gap-1 max-sm:px-1.5' })}
-          data-state={effectiveView === item.id ? 'active' : 'inactive'}
-          aria-label={item.id === 'allowance' && allowance?.summary.state === 'alert'
-            ? item.label() + ' · ' + m.allowances_alerts()
-            : undefined}
-          aria-current={effectiveView === item.id ? 'page' : undefined}
-          href={resolve(`admin/providers/${encodeURIComponent(providerId)}?view=${encodeURIComponent(item.id)}`)}>
-          {item.label()}
-          {#if item.id === 'allowance' && allowance?.summary.state === 'alert'}
-            <span
-              aria-hidden="true"
-              class={allowance.summary.windows[0].risk === 3
-                ? 'size-1.5 rotate-45 rounded-[1px] bg-destructive'
-                : 'size-1.5 rounded-full bg-warning'}></span>
-          {/if}
-          {#if item.count}<Badge variant="secondary">{item.count}</Badge>{/if}
-        </a>
-      {/each}
-    </nav>
+    <div class="route-tab-bar">
+      <nav
+        class={tabsListVariants({ variant: 'line', class: 'route-tabs' })}
+        data-variant="line"
+        aria-label={m.common_model_service_details()}>
+        {#each detailTabs as item (item.id)}
+          <a
+            class={tabsTriggerVariants()}
+            data-state={effectiveView === item.id ? 'active' : 'inactive'}
+            aria-label={item.id === 'allowance' && allowance?.summary.state === 'alert'
+              ? item.label() + ' · ' + m.allowances_alerts()
+              : undefined}
+            aria-current={effectiveView === item.id ? 'page' : undefined}
+            href={resolve(`admin/providers/${encodeURIComponent(providerId)}?view=${encodeURIComponent(item.id)}`)}>
+            {item.label()}
+            {#if item.id === 'allowance' && allowance?.summary.state === 'alert'}
+              <span
+                aria-hidden="true"
+                class={allowance.summary.windows[0].risk === 3
+                  ? 'size-1.5 rotate-45 rounded-[1px] bg-destructive'
+                  : 'size-1.5 rounded-full bg-warning'}></span>
+            {/if}
+            {#if item.count}
+              <Badge variant="secondary" class="@max-[20rem]/route-page:sr-only">{item.count}</Badge>
+            {/if}
+          </a>
+        {/each}
+      </nav>
+    </div>
 
     {#key providerId}
       {#if accountHold || legacyVerification}
@@ -319,17 +337,24 @@ async function syncModels(id = providerId, session = syncSession): Promise<Provi
             : undefined}
           collapsible={Boolean(accountHold)}
           bind:open={accountHoldExpanded}
-          class={effectiveView === 'connection' ? 'content-column' : 'w-full'} />
+          class={effectiveView === 'connection'
+            ? 'content-column'
+            : effectiveView === 'allowance'
+              ? 'content-column wrap-anywhere [--route-column-width:var(--entry-max-width)]'
+              : 'w-full'} />
       {/if}
       {#if effectiveView === 'connection'}
         <ProviderConnectionView {provider} onSaved={handleProviderSaved} />
       {:else if effectiveView === 'cost'}
         <ProviderCostView {provider} allowance={provider.is_enabled ? allowance?.entry.snapshot : undefined} />
       {:else if effectiveView === 'allowance'}
-        {#if allowance}
-          <ProviderAllowanceView {allowance} {reading} />
-        {:else if reading.snapshot.loading || reading.snapshot.fetching}<Spinner
-            aria-label={m.allowances_loading()} />{/if}
+        <RoutePage resource="entry">
+          {#if allowance}
+            <ProviderAllowanceView {allowance} {reading} />
+          {:else if reading.snapshot.loading || reading.snapshot.fetching}
+            <Spinner aria-label={m.allowances_loading()} />
+          {/if}
+        </RoutePage>
       {:else if effectiveView === 'models' && usesProviderModels}
         {#if syncSession.status === 'syncing' || syncSession.status === 'error'}
           <section class="rounded-xl border p-4" aria-live="polite">

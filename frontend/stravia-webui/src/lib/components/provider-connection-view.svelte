@@ -279,7 +279,7 @@ async function testConnection(): Promise<void> {
 
   <!-- 只有真实状态才占用辅助列，连接字段始终保持可读宽度。 -->
   <div
-    class="mx-auto grid w-full max-w-(--content-column-max-width) items-start gap-6 @min-[64rem]/route-page:has-[>aside]:max-w-[72rem] @min-[64rem]/route-page:has-[>aside]:grid-cols-[minmax(0,2fr)_minmax(0,1fr)] @min-[64rem]/route-page:gap-x-8">
+    class="mx-auto grid w-full max-w-(--content-column-max-width) items-start gap-6 @min-[64rem]/route-page:has-[>aside]:max-w-(--page-heading-max-width) @min-[64rem]/route-page:has-[>aside]:grid-cols-[minmax(0,2fr)_minmax(0,1fr)] @min-[64rem]/route-page:gap-x-8">
     <form
       class="@container/provider-form flex min-w-0 flex-col gap-6"
       onsubmit={(event) => {

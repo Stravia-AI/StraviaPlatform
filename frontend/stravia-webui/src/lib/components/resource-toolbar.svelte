@@ -24,7 +24,6 @@ let {
   search,
   label,
   placeholder = label,
-  before,
   actions,
   table,
   columns,
@@ -35,7 +34,6 @@ let {
   label: string
   placeholder?: string
   searchOnly?: boolean
-  before?: Snippet
   actions?: Snippet
   table?: DataTableController<T>
   columns?: 'table' | 'grid' | 'compact'
@@ -227,11 +225,10 @@ function rememberPosition(node: HTMLElement) {
   {@attach rememberPosition}
   class="resource-toolbar flex min-w-0 flex-wrap items-center gap-2"
   class:narrow>
-  {@render before?.()}
   <div
     class={cn(
       'search-controls flex min-w-0 flex-[1_0_min(100%,14rem)] items-center gap-2 @3xl/route-page:max-w-[26rem]',
-      narrow && (before ? 'basis-full' : 'basis-44'),
+      narrow && 'basis-44',
     )}>
     {#key search.view}
       <InputGroup.Root
@@ -287,7 +284,7 @@ function rememberPosition(node: HTMLElement) {
               class={cn('px-2', narrow ? 'h-9 min-w-9' : 'h-(--resource-control-height)')}
               data-selected={selected > 0}>
               <SlidersHorizontalIcon />
-              {#if !narrow || before}{m.resource_filter()}{/if}
+              {#if !narrow}{m.resource_filter()}{/if}
               {#if selected}<span class="rounded-sm bg-primary px-1 text-xs text-primary-foreground tabular-nums">
                   {selected}
                 </span>{/if}

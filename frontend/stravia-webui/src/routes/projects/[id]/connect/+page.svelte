@@ -570,12 +570,14 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
   </div>
 {/snippet}
 
-<RoutePage variant="split">
+<RoutePage variant="split" class="route-tabbed">
   <PageHeader title={m.connect_connect_apps()} />
 
   {#if resourcesPending}
-    <div class="grid w-full max-w-72 grid-cols-2 gap-1" aria-label={m.connect_loading_output_modes()}>
-      <Skeleton class="h-10" /><Skeleton class="h-10" />
+    <div class="route-tab-bar" aria-label={m.connect_loading_output_modes()}>
+      <div class="route-tabs flex min-h-11 items-center">
+        <Skeleton class="h-5 w-20" /><Skeleton class="h-5 w-16" /><Skeleton class="h-5 w-14" />
+      </div>
     </div>
     <div class="grid gap-6 @min-[68rem]/route-page:grid-cols-[minmax(20rem,24rem)_minmax(0,1fr)]">
       <Skeleton class="h-96" />
@@ -589,13 +591,15 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
       retrying={modelsQuery.isFetching || keysQuery.isFetching || proxyQuery.isFetching} />
   {:else}
     <Tabs.Root bind:value={() => tab, selectTab} class="min-h-0 min-w-0 flex-1">
-      <Tabs.List class="shrink-0" aria-label={m.connect_setup_format()}>
-        <Tabs.Trigger value="cli">
-          <TerminalSquareIcon data-icon="inline-start" />{m.connect_clients_label()}
-        </Tabs.Trigger>
-        <Tabs.Trigger value="code"><Code2Icon data-icon="inline-start" />{m.connect_code()}</Tabs.Trigger>
-        <Tabs.Trigger value="mcp"><BlocksIcon data-icon="inline-start" />{m.connect_mcp_tab()}</Tabs.Trigger>
-      </Tabs.List>
+      <div class="route-tab-bar">
+        <Tabs.List variant="line" class="route-tabs" aria-label={m.connect_setup_format()}>
+          <Tabs.Trigger value="cli">
+            <TerminalSquareIcon data-icon="inline-start" />{m.connect_clients_label()}
+          </Tabs.Trigger>
+          <Tabs.Trigger value="code"><Code2Icon data-icon="inline-start" />{m.connect_code()}</Tabs.Trigger>
+          <Tabs.Trigger value="mcp"><BlocksIcon data-icon="inline-start" />{m.connect_mcp_tab()}</Tabs.Trigger>
+        </Tabs.List>
+      </div>
 
       <Tabs.Content value="cli" class="mt-5 min-h-0 data-active:flex data-active:flex-col">
         <div

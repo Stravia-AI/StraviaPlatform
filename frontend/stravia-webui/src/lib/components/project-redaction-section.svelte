@@ -243,12 +243,14 @@ function selectMatch(match: CredentialMatch): void {
 <DraftDiscardDialog {guard} />
 
 <Tabs.Root activationMode="manual" value="settings" class="min-w-0 gap-0">
-  <Tabs.List variant="line" aria-label={m.reversible_redaction_title()}>
-    <Tabs.Trigger value="settings">{m.projects_redaction_settings()}</Tabs.Trigger>
-    <Tabs.Trigger value="rules">{m.projects_redaction_project_rules_title()}</Tabs.Trigger>
-    <Tabs.Trigger value="test">{m.credential_protection_test_tab()}</Tabs.Trigger>
-  </Tabs.List>
-  <Tabs.Content value="settings" class="min-w-0">
+  <div class="route-tab-bar">
+    <Tabs.List variant="line" class="route-tabs" aria-label={m.reversible_redaction_title()}>
+      <Tabs.Trigger value="settings">{m.projects_redaction_settings()}</Tabs.Trigger>
+      <Tabs.Trigger value="rules">{m.projects_redaction_project_rules_title()}</Tabs.Trigger>
+      <Tabs.Trigger value="test">{m.credential_protection_test_tab()}</Tabs.Trigger>
+    </Tabs.List>
+  </div>
+  <Tabs.Content value="settings" class="content-column @container/feature">
     <ProjectFeatureSection
       title={m.reversible_redaction_title()}
       view={effective}
@@ -353,7 +355,7 @@ function selectMatch(match: CredentialMatch): void {
       {/if}
     </ProjectFeatureSection>
   </Tabs.Content>
-  <Tabs.Content value="rules" class="flex min-w-0 flex-col gap-3 pt-4">
+  <Tabs.Content value="rules" class="content-column flex flex-col gap-3 pt-4">
     <div class="flex justify-end">
       <Button bind:ref={addRuleButton} type="button" size="sm" onclick={() => customSheet?.show(null)}>
         <PlusIcon data-icon="inline-start" />
@@ -416,7 +418,7 @@ function selectMatch(match: CredentialMatch): void {
       </div>
     {/if}
   </Tabs.Content>
-  <Tabs.Content value="test" class="flex min-w-0 flex-col gap-3 pt-4">
+  <Tabs.Content value="test" class="content-column flex flex-col gap-3 pt-4">
     <Textarea
       aria-label={m.credential_protection_tester_input()}
       bind:ref={testTextareaEl}

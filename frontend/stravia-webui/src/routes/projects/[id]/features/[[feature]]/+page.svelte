@@ -20,6 +20,7 @@ const extensions = ensureBuildExtensionsRegistered()
 const capabilitiesQuery = createQuery(() => capabilitiesQueryOptions())
 const capabilities = $derived(capabilitiesQuery.data?.capabilities ?? [])
 const feature = $derived(page.params.feature)
+const isRedaction = $derived(feature === 'reversible-redaction')
 const extension = $derived(
   !feature &&
     extensions.activeProjectDetailTabs(capabilities).find((tab) => tab.view === page.url.searchParams.get('view')),
@@ -43,7 +44,9 @@ const title = $derived(
     <ArrowLeftIcon />
   </Button>
 {/snippet}
-<RoutePage variant={extension ? 'workspace' : 'settings'}>
+<RoutePage
+  variant={extension || isRedaction ? 'workspace' : 'settings'}
+  class={isRedaction ? 'route-tabbed' : undefined}>
   <PageHeader {title} meta={feature || extension ? back : undefined} />
   {#if extension}
     {#await extension.component() then mod}

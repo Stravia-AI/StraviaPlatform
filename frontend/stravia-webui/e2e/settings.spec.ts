@@ -615,7 +615,7 @@ test('settings fields align in wide containers and stack in narrow containers', 
   expect(narrowSystemTitle.y + narrowSystemTitle.height).toBeLessThanOrEqual(narrowSystemProbe.y)
 })
 
-test('settings column stays 48rem and centered with its navigation on ultra-wide screens', async ({ page }) => {
+test('settings column stays 48rem and independently centered on ultra-wide screens', async ({ page }) => {
   await page.setViewportSize({ width: 2560, height: 1440 })
   await page.route('**/api/v1/settings/outbound-proxy/system', (route) =>
     route.fulfill({ json: { data: { source: 'os', detected_url: null } } }),
@@ -639,11 +639,9 @@ test('settings column stays 48rem and centered with its navigation on ultra-wide
     expect(control.right - label.x).toBeLessThanOrEqual(48 * rem + 1)
     expect(column.width).toBeLessThanOrEqual(48 * rem + 1)
     if (url !== '/account') edges.push(control.right - column.x)
-    // The navigation and the column form one group centered in the route container.
     const route = await boxOf(page, '.route-page')
-    const nav = url === '/account' ? column : await boxOf(page, 'nav[aria-label="Settings sections"]')
-    expect(Math.abs(nav.x - route.x - (route.right - column.right))).toBeLessThan(1)
-    expect(Math.abs(nav.x - (await boxOf(page, '.route-page-header')).x)).toBeLessThan(1)
+    expect(Math.abs(column.x - route.x - (route.right - column.right))).toBeLessThan(1)
+    if (url === '/account') expect(Math.abs(column.x - (await boxOf(page, '.route-page-header')).x)).toBeLessThan(1)
     expect(
       await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth),
     ).toBe(true)
@@ -656,77 +654,47 @@ test('settings column stays 48rem and centered with its navigation on ultra-wide
   const networkColumn = await boxOf(page, '.settings-column')
   const networkPanel = await boxOf(page, '#proxy [data-slot="settings-section-panel"]')
   const networkRoute = await boxOf(page, '.route-page')
-  const networkNav = await boxOf(page, 'nav[aria-label="Settings sections"]')
-  expect(networkColumn.width).toBeLessThanOrEqual(48 * rem + 1)
+  expect(networkColumn.width).toBeCloseTo(48 * rem, 0)
   expect(Math.abs(networkPanel.right - networkColumn.right)).toBeLessThan(1)
-  expect(Math.abs(networkNav.x - networkRoute.x - (networkRoute.right - networkColumn.right))).toBeLessThan(1)
-  expect(Math.abs(networkNav.x - (await boxOf(page, '.route-page-header')).x)).toBeLessThan(1)
+  expect(Math.abs(networkColumn.x - networkRoute.x - (networkRoute.right - networkColumn.right))).toBeLessThan(1)
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(
     true,
   )
 })
 
-test('settings navigation switches between vertical and horizontal at a 64rem route width', async ({ page }) => {
-  const measure = async () =>
-    page.evaluate(() => {
-      const route = document.querySelector('.route-page')!.getBoundingClientRect().width
-      const nav = document.querySelector('nav[aria-label="Settings sections"]')!
-      const links = [...nav.querySelectorAll('a')].map((link) => {
-        const { x, y, width, height } = link.getBoundingClientRect()
-        const icon = link.querySelector('svg')
-        return { x, y, width, height, iconVisible: icon ? getComputedStyle(icon).display !== 'none' : false }
-      })
-      const navBox = nav.getBoundingClientRect()
-      const routeBox = document.querySelector('.route-page')!.getBoundingClientRect()
-      const column = document.querySelector('.settings-column')!.getBoundingClientRect()
-      const header = document.querySelector('.route-page-header')!.getBoundingClientRect()
-      const firstTitle = document.querySelector('.settings-column h2')!.getBoundingClientRect()
-      return {
-        route,
-        routeX: routeBox.x,
-        nav: { x: navBox.x, y: navBox.y, width: navBox.width, height: navBox.height, scrollW: nav.scrollWidth },
-        links,
-        column: { x: column.x, width: column.width },
-        headerX: header.x,
-        firstTitleY: firstTitle.y,
-        overflow: document.documentElement.scrollWidth <= innerWidth,
-      }
-    })
-
-  const seen = new Set<string>()
-  for (const width of [1100, 1280, 1310, 1320, 1328, 1336, 1360, 1440, 1920, 2560]) {
+test('horizontal settings links align with the title above an independently centered column', async ({ page }) => {
+  for (const width of [320, 390, 1100, 1440, 2560]) {
     await page.setViewportSize({ width, height: 900 })
     await page.goto('/settings')
     await expect(page.locator('#currency')).toBeVisible()
     await page.evaluate(() => document.fonts.ready.then(() => undefined))
-    const m = await measure()
-    const vertical = m.route >= 1024
-    seen.add(vertical ? 'vertical' : 'horizontal')
-    expect(m.overflow).toBe(true)
-    expect(m.links).toHaveLength(4)
-    if (vertical) {
-      // Same links, stacked at the left: 12rem wide, 28px gap to a 48rem column; the pair is centered.
-      expect(Math.abs(m.nav.width - 192)).toBeLessThan(1)
-      expect(Math.abs(m.nav.x - m.headerX)).toBeLessThan(1)
-      expect(Math.abs(m.column.x - (m.nav.x + m.nav.width + 28))).toBeLessThan(1)
-      expect(Math.abs(m.column.width - 48 * 16)).toBeLessThan(1)
-      expect(Math.abs(m.nav.x - m.routeX - (m.routeX + m.route - (m.column.x + m.column.width)))).toBeLessThan(1)
-      expect(m.links.every((link) => link.iconVisible)).toBe(true)
-      for (let index = 1; index < m.links.length; index += 1) {
-        expect(m.links[index].y).toBeGreaterThan(m.links[index - 1].y)
-        expect(Math.abs(m.links[index].x - m.links[0].x)).toBeLessThan(1)
-      }
-      expect(Math.abs(m.nav.y - m.firstTitleY)).toBeLessThanOrEqual(12)
-    } else {
-      // Tabs under the header, text only, wrapping instead of scrolling.
-      expect(Math.abs(m.nav.x - m.headerX)).toBeLessThan(1)
-      expect(m.links.every((link) => !link.iconVisible)).toBe(true)
-      expect(m.nav.scrollW).toBeLessThanOrEqual(Math.ceil(m.nav.width))
-      expect(m.column.x).toBeLessThanOrEqual(m.nav.x + 1)
-      expect(m.firstTitleY).toBeGreaterThan(m.nav.y + m.nav.height - 1)
+    const route = await boxOf(page, '.route-page')
+    const title = await boxOf(page, '.route-page-header h1')
+    const bar = await boxOf(page, '.settings-categories')
+    const column = await boxOf(page, '.settings-column')
+    const nav = page.getByRole('navigation', { name: 'Settings sections' })
+    const links = await nav.getByRole('link').evaluateAll((nodes) =>
+      nodes.map((node) => {
+        const { x, y, right } = node.getBoundingClientRect()
+        return { x, y, right }
+      }),
+    )
+    expect(bar.x).toBeCloseTo(route.x, 0)
+    expect(bar.width).toBeCloseTo(route.width, 0)
+    expect(bar.y).toBeGreaterThanOrEqual(title.bottom)
+    expect(title.x).toBeCloseTo(route.x + Math.max(0, (route.width - 72 * 16) / 2), 0)
+    expect(links).toHaveLength(4)
+    expect(links[0].x).toBeCloseTo(title.x, 0)
+    for (let index = 1; index < links.length; index += 1) {
+      expect(links[index].y).toBeCloseTo(links[0].y, 0)
+      expect(links[index].x).toBeGreaterThan(links[index - 1].right)
     }
+    expect(links[links.length - 1].right).toBeLessThanOrEqual(bar.right + 1)
+    expect(column.y).toBeGreaterThan(bar.bottom)
+    expect(column.width).toBeCloseTo(Math.min(route.width, 48 * 16), 0)
+    expect(Math.abs(column.x - route.x - (route.right - column.right))).toBeLessThan(1)
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
   }
-  expect([...seen].sort()).toEqual(['horizontal', 'vertical'])
 })
 
 test('settings groups are links with history, current state, and a General fallback', async ({ page }) => {

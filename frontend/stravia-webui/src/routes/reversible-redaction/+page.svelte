@@ -561,7 +561,7 @@ function selectMatch(match: CredentialMatch): void {
   {/if}
 {/snippet}
 
-<RoutePage variant={tab === 'test' ? 'workspace' : 'table'}>
+<RoutePage variant={tab === 'test' ? 'workspace' : 'table'} class="route-tabbed">
   <PageHeader title={m.reversible_redaction_title()} actions={pageActions}>
     {#snippet meta()}
       <div class="flex items-center gap-2">
@@ -601,12 +601,9 @@ function selectMatch(match: CredentialMatch): void {
 
   <Tabs.Root
     bind:value={() => tab, selectTab}
-    class={cn(
-      'relative min-w-0 gap-0 overflow-hidden rounded-lg border bg-background',
-      tab !== 'test' && 'credential-workspace route-table-workspace',
-    )}>
-    <div class="workspace-toolbar">
-      <Tabs.List aria-label={m.reversible_redaction_title()}>
+    class={cn('relative min-w-0 gap-0', tab !== 'test' && 'credential-workspace route-table-workspace')}>
+    <div class="workspace-toolbar route-tab-bar">
+      <Tabs.List variant="line" class="route-tabs" aria-label={m.reversible_redaction_title()}>
         <Tabs.Trigger value="records"><HistoryIcon />{m.credential_protection_records_tab()}</Tabs.Trigger>
         <Tabs.Trigger value="rules">
           <ListFilterIcon />{m.credential_protection_catalog_title()}
@@ -764,7 +761,7 @@ function selectMatch(match: CredentialMatch): void {
     </Tabs.Content>
 
     <Tabs.Content value="test" class="min-w-0">
-      <section class="workspace-panel" aria-labelledby="credential-tester-title">
+      <section class="workspace-panel content-column" aria-labelledby="credential-tester-title">
         <h2 id="credential-tester-title" class="sr-only">{m.credential_protection_tester_title()}</h2>
         <div class="test-workspace">
           <div class="test-input-pane">
@@ -1088,16 +1085,9 @@ function selectMatch(match: CredentialMatch): void {
     height: 41rem;
   }
 }
-.workspace-toolbar {
-  display: flex;
-  flex-shrink: 0;
-  min-height: 3.5rem;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.5rem 1rem;
-  border-bottom: 1px solid var(--border);
-  padding: 0.55rem 0.75rem;
+.workspace-toolbar :global(.window-controls),
+.toolbar-actions {
+  padding-block: 0.25rem;
 }
 .toolbar-actions {
   display: flex;
@@ -1115,7 +1105,7 @@ function selectMatch(match: CredentialMatch): void {
   }
 }
 @container route-page (max-width: 52rem) {
-  .workspace-toolbar {
+  .workspace-toolbar.route-tab-bar {
     align-items: stretch;
     flex-direction: column;
   }
@@ -1133,6 +1123,11 @@ function selectMatch(match: CredentialMatch): void {
   flex-direction: column;
   min-height: 0;
   min-width: 0;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-top: 0;
+  border-radius: 0 0 var(--radius-lg) var(--radius-lg);
+  background: var(--background);
 }
 .panel-state {
   display: grid;
@@ -1201,6 +1196,9 @@ function selectMatch(match: CredentialMatch): void {
   font-family: var(--font-technical);
   font-size: 0.75rem;
   line-height: 1.7;
+}
+.workspace-panel.content-column {
+  --route-column-width: var(--page-heading-max-width);
 }
 .test-workspace {
   display: grid;

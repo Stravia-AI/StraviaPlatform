@@ -183,6 +183,36 @@ async function mockAllowances(page: Page, snapshots: AllowanceFixture[]) {
   return posts
 }
 
+test('keeps the provider header and tabs in place when switching to allowance details', async ({ page }) => {
+  await page.setViewportSize({ width: 1920, height: 1080 })
+  await mockAllowances(page, [freshSnapshot])
+  await page.goto('/admin/providers/provider-alpha?view=connection')
+
+  const title = page.getByRole('heading', { level: 1, name: freshSnapshot.provider_name })
+  const header = page.locator('header').filter({ has: title })
+  const tabs = page.getByRole('navigation', { name: 'Provider details' })
+  const allowance = tabs.getByRole('link', { name: /^Allowance/ })
+  await expect(allowance).toBeVisible()
+  await expect(tabs.getByRole('link', { name: 'Upstream models' })).toBeVisible()
+  await page.evaluate(() => document.fonts.ready)
+  const links = await tabs.getByRole('link').all()
+  const layout = () => Promise.all([header, title, tabs, ...links].map((item) => item.boundingBox()))
+  const connectionLayout = await layout()
+
+  await allowance.click()
+  const details = page.getByRole('region', { name: 'Allowance details' })
+  await expect(details).toBeVisible()
+  expect(await layout()).toEqual(connectionLayout)
+  const body = (await details.boundingBox())!
+  const frame = connectionLayout[0]!
+  expect(body.width).toBeLessThan(frame.width)
+  expect(body.x + body.width / 2).toBeCloseTo(frame.x + frame.width / 2, 0)
+
+  await tabs.getByRole('link', { name: 'Connection settings' }).click()
+  await expect(page).toHaveURL(/view=connection/)
+  expect(await layout()).toEqual(connectionLayout)
+})
+
 async function selectFilter(page: Page, label: string, option: string): Promise<void> {
   await page.getByRole('combobox', { name: label, exact: true }).click()
   await page.getByRole('option', { name: option, exact: true }).click()

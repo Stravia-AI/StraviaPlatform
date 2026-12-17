@@ -5,6 +5,7 @@ import { resolve } from '$app/paths'
 import { page } from '$app/state'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
 import ArrowLeftIcon from '@lucide/svelte/icons/arrow-left'
+import CpuIcon from '@lucide/svelte/icons/cpu'
 import DownloadIcon from '@lucide/svelte/icons/download'
 import KeyRoundIcon from '@lucide/svelte/icons/key-round'
 import MoreHorizontalIcon from '@lucide/svelte/icons/more-horizontal'
@@ -682,10 +683,15 @@ async function executeDelete(fromConflictRetry = false): Promise<void> {
     </Button>
   </RoutePage>
 {:else}
-  <RoutePage>
+  <RoutePage class="route-tabbed">
     <PageHeader title={workerDisplayName(worker)}>
+      {#snippet mark()}
+        <div class="grid size-full place-items-center rounded-lg border bg-card text-primary">
+          <CpuIcon class="size-3/5" aria-hidden="true" />
+        </div>
+      {/snippet}
       {#snippet meta()}
-        <div class="flex flex-wrap items-center gap-2">
+        <div class="flex min-w-0 flex-wrap items-center gap-2">
           <Badge variant="outline" class="text-xs font-normal">
             {workerDeploymentModeLabel(worker.deployment_mode)}
           </Badge>
@@ -695,13 +701,15 @@ async function executeDelete(fromConflictRetry = false): Promise<void> {
           {#if sseEverConnected && !sseConnected}
             <StatusIndicator compact tone="warning" label={m.workers_sse_reconnecting()} />
           {/if}
-          {#if hardwareSummaryText}
-            <span class="font-technical text-xs text-muted-foreground">{hardwareSummaryText}</span>
-          {/if}
-          {#if worker.name.trim() && worker.name.trim() !== worker.id}
-            <TechnicalValue value={worker.id} copyable class="text-muted-foreground" />
-          {/if}
         </div>
+      {/snippet}
+      {#snippet details()}
+        {#if hardwareSummaryText}
+          <span class="font-technical text-xs text-muted-foreground">{hardwareSummaryText}</span>
+        {/if}
+        {#if worker.name.trim() && worker.name.trim() !== worker.id}
+          <TechnicalValue value={worker.id} copyable class="text-muted-foreground" />
+        {/if}
       {/snippet}
 
       {#snippet actions()}
@@ -846,8 +854,11 @@ async function executeDelete(fromConflictRetry = false): Promise<void> {
       {/snippet}
     </PageHeader>
 
-    <div class="flex flex-wrap items-center gap-3">
-      <nav class={tabsListVariants()} data-variant="default" aria-label={m.workers_detail_title()}>
+    <div class="route-tab-bar">
+      <nav
+        class={tabsListVariants({ variant: 'line', class: 'route-tabs' })}
+        data-variant="line"
+        aria-label={m.workers_detail_title()}>
         {#each primaryTabs as item (item.id)}
           <a
             class={tabsTriggerVariants()}

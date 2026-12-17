@@ -6,21 +6,26 @@ interface Props {
   /** Only for essential risk or data-flow notes the title cannot carry; omitted by default. */
   description?: string
   actions?: Snippet
+  /** 资源标识与次行技术信息；状态仍与标题同行。 */
+  mark?: Snippet
+  details?: Snippet
   /** Resource or live status shown on the title row, after the title. */
   meta?: Snippet
 }
 
-let { title, description, actions, meta }: Props = $props()
+let { title, description, actions, mark, meta, details }: Props = $props()
 </script>
 
 <header class="route-page-header">
-  <div class="min-w-0">
-    <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
+  <div class="min-w-0" class:route-identity={mark !== undefined}>
+    {#if mark}<div class="route-identity-mark">{@render mark()}</div>{/if}
+    <div class="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
       <h1 class="min-w-0 font-structural font-semibold tracking-[-0.025em] text-balance [overflow-wrap:anywhere]">
         {title}
       </h1>
       {#if meta}{@render meta()}{/if}
     </div>
+    {#if details}<div class="route-identity-details">{@render details()}</div>{/if}
     {#if description}
       <p class="mt-2 max-w-3xl text-sm leading-[1.5] text-pretty text-muted-foreground">{description}</p>
     {/if}
@@ -47,6 +52,38 @@ let { title, description, actions, meta }: Props = $props()
   :global(.route-page:is([data-resource], [data-variant='canvas'])) .route-page-header {
     flex-wrap: wrap;
     padding-top: 0.5rem;
+  }
+
+  :global(.route-page.route-tabbed) > .route-page-header {
+    width: 100%;
+    max-width: var(--page-heading-max-width);
+    margin-inline: auto;
+    margin-block-end: -0.875rem;
+    padding-top: 0.5rem;
+    align-items: center;
+  }
+
+  .route-identity {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    align-items: center;
+    column-gap: 0.875rem;
+  }
+
+  .route-identity-mark {
+    grid-row: span 2;
+    display: grid;
+    place-items: center;
+    width: 2.875rem;
+    height: 2.875rem;
+  }
+
+  .route-identity-details {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0 0.75rem;
+    overflow-wrap: anywhere;
   }
 
   h1 {
@@ -87,6 +124,53 @@ let { title, description, actions, meta }: Props = $props()
     :global(.route-page[data-resource]) .route-page-header {
       padding-top: 0.25rem;
     }
+
+    :global(.route-page.route-tabbed) > .route-page-header {
+      align-items: flex-start;
+      padding-top: 0;
+    }
+
+    :global(.provider-detail) > .route-page-header {
+      flex-direction: row;
+      gap: 0.25rem;
+    }
+
+    :global(.provider-detail) > .route-page-header > :last-child:not(:first-child) {
+      width: auto;
+      flex: none;
+    }
+
+    .route-identity h1 {
+      font-size: 1.125rem;
+    }
+
+    .route-identity {
+      column-gap: 0.5rem;
+      row-gap: 0.375rem;
+    }
+
+    .route-identity-mark {
+      width: 2rem;
+      height: 2rem;
+      grid-row: auto;
+    }
+
+    .route-identity-details {
+      grid-column: 1 / -1;
+      column-gap: 0.375rem;
+    }
+  }
+}
+
+@layer utilities {
+  .route-identity-details :global([data-slot='button']) {
+    width: 1.5rem;
+    height: 1.5rem;
+  }
+
+  .route-identity-details :global(svg) {
+    width: 0.85rem;
+    height: 0.85rem;
   }
 }
 </style>
