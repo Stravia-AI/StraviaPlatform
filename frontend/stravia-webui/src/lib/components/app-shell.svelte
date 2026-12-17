@@ -4,6 +4,7 @@ import { resolve } from '$app/paths'
 import { useWorkspaceNavigation } from '#lib/workspace-navigation.svelte.js'
 import { page } from '$app/state'
 import { createQuery } from '@tanstack/svelte-query'
+import { ScrollArea } from 'bits-ui'
 import ArrowLeftIcon from '@lucide/svelte/icons/arrow-left'
 import ChevronDownIcon from '@lucide/svelte/icons/chevron-down'
 import ChevronRightIcon from '@lucide/svelte/icons/chevron-right'
@@ -412,6 +413,13 @@ onMount(() => {
   </DropdownMenu.Root>
 {/snippet}
 
+{#snippet pageScrollbar()}
+  <ScrollArea.Scrollbar orientation="vertical" class="z-30 flex w-2 touch-none py-1 select-none">
+    <ScrollArea.Thumb
+      class="flex-1 rounded-full border-x-2 border-transparent bg-muted-foreground/35 bg-clip-padding hover:bg-muted-foreground/65 active:bg-muted-foreground/80" />
+  </ScrollArea.Scrollbar>
+{/snippet}
+
 <Sidebar.Provider
   bind:open={() => !sidebarCollapsed, (open) => setSidebarCollapsed(!open)}
   bind:openMobile={navigationOpen}
@@ -577,10 +585,13 @@ onMount(() => {
         {@render navigation()}
       </Sidebar.Root>
 
-      <div
-        class="relative min-w-0 flex-1 overflow-hidden [container-type:inline-size] after:pointer-events-none after:absolute after:inset-0 after:z-30 after:shadow-[inset_0_1px_0_0_var(--shell-main-border)] md:me-(--shell-gutter) md:mb-(--shell-gutter) md:rounded-lg md:after:rounded-lg md:after:shadow-[inset_0_0_0_1px_var(--shell-main-border)]">
-        <main
-          class="shell-main shell-wallpaper shell-scrollbar h-full min-w-0 overflow-y-auto bg-background py-(--page-inset)">
+      <ScrollArea.Root
+        type="auto"
+        class="min-w-0 flex-1 overflow-hidden [container-type:inline-size] after:pointer-events-none after:absolute after:inset-0 after:z-30 after:shadow-[inset_0_1px_0_0_var(--shell-main-border)] md:after:shadow-[inset_1px_1px_0_0_var(--shell-main-border)]">
+        <ScrollArea.Viewport
+          role="main"
+          tabindex={0}
+          class="shell-main shell-wallpaper shell-scrollbar h-full min-w-0 bg-background py-(--page-inset) focus-visible:-outline-offset-2">
           <div class="shell-content">
             {#if capabilitiesQuery.isError || shellTopSlots.length > 0}
               <div class="mb-4 flex min-w-0 flex-col gap-2" data-slot="shell-notices">
@@ -658,16 +669,19 @@ onMount(() => {
               </RequestFailure>
             {/if}
           </div>
-        </main>
-      </div>
+        </ScrollArea.Viewport>
+        {@render pageScrollbar()}
+      </ScrollArea.Root>
     </div>
   {:else if !signedOut}
-    <div
-      class="relative flex min-h-0 flex-1 flex-col overflow-hidden [container-type:inline-size] after:pointer-events-none after:absolute after:inset-0 after:z-30 after:shadow-[inset_0_1px_0_0_var(--shell-main-border)]">
-      <div class="shell-standalone shell-wallpaper grid min-h-0 min-w-0 flex-1 overflow-y-auto bg-background">
+    <ScrollArea.Root
+      type="auto"
+      class="min-h-0 flex-1 overflow-hidden [container-type:inline-size] after:pointer-events-none after:absolute after:inset-0 after:z-30 after:shadow-[inset_0_1px_0_0_var(--shell-main-border)]">
+      <ScrollArea.Viewport class="shell-standalone shell-wallpaper h-full min-w-0 bg-background">
         {#if bookmark === undefined}{@render children()}{/if}
-      </div>
-    </div>
+      </ScrollArea.Viewport>
+      {@render pageScrollbar()}
+    </ScrollArea.Root>
   {/if}
 </Sidebar.Provider>
 
@@ -743,13 +757,8 @@ onMount(() => {
     min-height: 2.75rem;
   }
 
-  .shell-main {
+  :global(.shell-main) {
     padding-bottom: max(var(--page-inset), env(safe-area-inset-bottom));
-    padding-inline: env(safe-area-inset-left) env(safe-area-inset-right);
-  }
-
-  :global(html[data-background='custom']) .shell-main:has(:global(.route-page[data-variant='canvas'])) {
-    scrollbar-gutter: auto;
   }
 }
 
@@ -766,21 +775,40 @@ onMount(() => {
   }
 }
 
-/* The scroll pane owns the artwork; route surfaces and sticky controls retain their opaque tokens. */
-:global(html[data-background]:not([data-background='none'])) .shell-standalone > :global(main) {
+/* 背景铺满滚动视口，滑块覆盖在内边距上。只限制壳层的直接内容，不影响页内表格的滚动区。 */
+:global(.shell-main) {
+  padding-left: calc(var(--page-inset) + var(--space-left, 0px) + env(safe-area-inset-left));
+  padding-right: calc(var(--page-inset) + var(--space-right, 0px) + env(safe-area-inset-right));
+}
+
+:global(.shell-main > [data-scroll-area-content]) {
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+  width: 100%;
+  max-width: var(--content-max-width);
+  align-self: center;
+}
+
+:global(.shell-standalone > [data-scroll-area-content]) {
+  display: grid;
+  flex-shrink: 0;
+}
+
+:global(html[data-background]:not([data-background='none']) .shell-standalone main) {
   background-color: transparent;
 }
 
-:global(html[data-background='winter']) .shell-wallpaper {
+:global(html[data-background='winter'] .shell-wallpaper) {
   --scene: url('../../assets/backgrounds/winter-mobile-light.webp');
   --scene-height: min(34cqi, 18svh, 10rem);
-  padding-top: var(--scene-height);
+  padding-top: 0;
   background-image:
     linear-gradient(transparent calc(var(--scene-height) * 0.68), var(--background) var(--scene-height)), var(--scene);
   /* Anchor the 1000×360 scene around eye level as the available height contracts. */
   background-position:
     top,
-    right 0 top calc(var(--scene-height) * 0.38 - 12cqi);
+    right 0 top min(0px, var(--scene-height) * 0.38 - 12cqi);
   background-size:
     100% 100%,
     100% auto;
@@ -788,26 +816,21 @@ onMount(() => {
   background-repeat: no-repeat;
 }
 
-:global(html.dark[data-background='winter']) .shell-wallpaper {
+:global(html.dark[data-background='winter'] .shell-wallpaper) {
   --scene: url('../../assets/backgrounds/winter-mobile-dark.webp');
 }
 
+/* 横幅占用的高度计入 ScrollArea 观察的内容尺寸，切换背景时滑块也能更新。 */
 @media (width < 85rem) {
-  /* Chromium 会从 local 背景的绘制区域扣除两侧预留的滚动条，导致横幅右侧空出两条滚动条的宽度。 */
-  :global(html[data-background='winter']) .shell-main {
-    scrollbar-gutter: auto;
-  }
-
-  /* 内容宽度仍以外框为准；实际滚动条占用末端留白，不让长页面的内容向左偏移。 */
-  :global(html[data-background='winter']) .shell-main .shell-content {
-    margin-inline-start: var(--page-inset);
-    max-width: calc(100% - var(--page-inset));
+  :global(html[data-background='winter']) .shell-content,
+  :global(html[data-background='winter'] .shell-standalone > [data-scroll-area-content]) {
+    padding-top: var(--scene-height);
   }
 }
 
 /* Leave room for a full table viewport after the portrait, even with the navigation expanded. */
 @media (min-width: 85rem) {
-  :global(html[data-background='winter']) .shell-wallpaper {
+  :global(html[data-background='winter'] .shell-wallpaper) {
     --scene: url('../../assets/backgrounds/winter-light.webp');
     --veil: color-mix(in oklab, var(--background) 88%, transparent);
     --veil-90: color-mix(in oklab, var(--veil) 90%, transparent);
@@ -816,7 +839,6 @@ onMount(() => {
     --veil-12: color-mix(in oklab, var(--veil) 12%, transparent);
     --edge-top: color-mix(in oklab, var(--background) 38%, transparent);
     --edge-bottom-mid: color-mix(in oklab, var(--background) 45%, transparent);
-    padding-top: 0;
     --space-right: 18.5cqi;
     background-image:
       linear-gradient(
@@ -839,23 +861,22 @@ onMount(() => {
     background-attachment: scroll;
   }
 
-  :global(html.dark[data-background='winter']) .shell-wallpaper {
+  :global(html.dark[data-background='winter'] .shell-wallpaper) {
     --scene: url('../../assets/backgrounds/winter-dark.webp');
     --veil: color-mix(in oklab, var(--background) 92%, transparent);
     --edge-top: color-mix(in oklab, var(--background) 48%, transparent);
   }
 
-  :global(html[data-background='winter']) .shell-main {
+  :global(html[data-background='winter'] .shell-main) {
     padding-top: var(--page-inset);
   }
 
-  :global(html[data-background]:not([data-background='none'])) .shell-wallpaper {
+  :global(.shell-standalone) {
     padding-left: var(--space-left, 0px);
     padding-right: var(--space-right, 0px);
   }
 }
 
-.shell-scrollbar,
 .shell-navigation :global([data-sidebar='content']) {
   scrollbar-gutter: stable both-edges;
 }
@@ -873,12 +894,6 @@ onMount(() => {
   container: shell-content / inline-size;
   display: flex;
   flex-direction: column;
-  width: min(
-    100%,
-    var(--content-max-width),
-    100cqi - var(--space-left, 0px) - var(--space-right, 0px) - 2 * var(--page-inset)
-  );
-  min-height: 100%;
-  margin-inline: auto;
+  flex: 1 0 auto;
 }
 </style>

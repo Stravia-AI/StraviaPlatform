@@ -138,7 +138,7 @@ $effect(() => {
   }
 })
 onMount(() => {
-  scroller = surface?.closest('main') ?? null
+  scroller = surface?.closest<HTMLElement>('.shell-main') ?? null
   const onScroll = () => {
     if (scroller) follow = scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop < 80
   }

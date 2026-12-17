@@ -55,7 +55,7 @@ async function expectNoHorizontalOverflow(page: Page): Promise<void> {
   await expect
     .poll(() =>
       page.evaluate(() => {
-        const main = document.querySelector('main')
+        const main = document.querySelector('.shell-main')
         return document.documentElement.scrollWidth <= innerWidth && (!main || main.scrollWidth <= main.clientWidth)
       }),
     )

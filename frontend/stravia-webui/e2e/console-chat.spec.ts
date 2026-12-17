@@ -282,7 +282,7 @@ test('title row, messages and composer stay at the 56rem reading width while the
   }
   const container = page.getByRole('main').locator('> div')
   for (const [viewport, containerWidth] of [
-    [{ width: 1440, height: 900 }, 1440 - 256 - 8 - 2 * 16],
+    [{ width: 1440, height: 900 }, 1440 - 256 - 2 * 16],
     [{ width: 2560, height: 1440 }, 1920],
   ] as const) {
     await page.setViewportSize(viewport)

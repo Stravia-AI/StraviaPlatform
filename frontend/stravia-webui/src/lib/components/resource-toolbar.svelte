@@ -101,7 +101,7 @@ function focusShortcut(event: KeyboardEvent) {
 // Results can scroll in the shell (narrow list) or in the table's viewport.
 function rememberPosition(node: HTMLElement) {
   const view = search.view
-  const main = node.closest('main')
+  const main = node.closest<HTMLElement>('.shell-main')
   if (!main) return
   const frame = requestAnimationFrame(() => {
     const viewport = main.querySelector<HTMLElement>('[data-slot="data-table-viewport"] [data-scroll-area-viewport]')

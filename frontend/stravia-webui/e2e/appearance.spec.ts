@@ -129,7 +129,7 @@ test('only the enabled winter scene loads, matching viewport and mode', async ({
     const request = requests.get(name)!
     const response = await request.response()
     expect(response?.ok(), request.url()).toBe(true)
-    const background = await page.locator('main.shell-wallpaper').evaluate((el) => getComputedStyle(el).backgroundImage)
+    const background = await page.getByRole('main').evaluate((el) => getComputedStyle(el).backgroundImage)
     expect(background).toContain(request.url())
     // Decode the bytes fetched by the shell, never a second request initiated by the test.
     const body = await response!.body()
@@ -168,10 +168,21 @@ test('winter banner reaches the edge of the workspace and keeps scrolling conten
   await response.finished()
   const main = page.getByRole('main')
   await expect(main.getByRole('heading', { level: 1 })).toBeVisible()
-  // 背景图即使被裁掉也会报告正确的 CSS 宽度；在圆角下方检查实际绘制的右边缘是否整条纯色。
+  const thumb = page.locator('.shell-main + [data-scroll-area-scrollbar] [data-scroll-area-thumb]')
+  await expect(thumb).toBeHidden()
+  const short = (await main.locator('> div').boundingBox())!
+  await page.goto('/admin/settings')
+  await expect(page.locator('#currency')).toBeVisible()
+  await expect(thumb).toBeVisible()
+  const long = (await main.locator('> div').boundingBox())!
+  expect([long.x, long.width]).toEqual([short.x, short.width])
   const frame = (await main.boundingBox())!
+  const bar = (await thumb.boundingBox())!
+  expect(bar.x).toBeGreaterThanOrEqual(long.x + long.width)
+  expect(bar.x + bar.width).toBe(frame.x + frame.width)
+  // 检查滑块透明外沿下的实际像素，避免只验证背景的 CSS 宽度。
   const strip = await page.screenshot({
-    clip: { x: frame.x + frame.width - 6, y: frame.y + 16, width: 4, height: 56 },
+    clip: { x: frame.x + frame.width - 2, y: frame.y + 16, width: 2, height: 56 },
     scale: 'css',
   })
   const hasDetail = await page.evaluate(async (png) => {
@@ -185,8 +196,13 @@ test('winter banner reaches the edge of the workspace and keeps scrolling conten
   }, strip.toString('base64'))
   expect(hasDetail).toBe(true)
 
-  await page.goto('/admin/settings')
-  await expect(page.locator('#currency')).toBeVisible()
+  await page.mouse.move(bar.x + bar.width / 2, bar.y + bar.height / 2)
+  await page.mouse.down()
+  await page.mouse.move(bar.x + bar.width / 2, bar.y + bar.height / 2 + 60, { steps: 4 })
+  await page.mouse.up()
+  await expect.poll(() => main.evaluate((node) => node.scrollTop)).toBeGreaterThan(0)
+  await main.press('Home')
+  await expect.poll(() => main.evaluate((node) => node.scrollTop)).toBe(0)
   for (const width of [1024, 390]) {
     await page.setViewportSize({ width, height: 650 })
     await expect
@@ -205,6 +221,24 @@ test('winter banner reaches the edge of the workspace and keeps scrolling conten
       )
       .toEqual([16, 16, 0, true])
   }
+})
+
+test('the scrollbar reaches the end after adding a winter banner to a long page', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 650 })
+  await page.goto('/account')
+  const main = page.getByRole('main')
+  const thumb = page.locator('.shell-main + [data-scroll-area-scrollbar] [data-scroll-area-thumb]')
+  await expect(thumb).toBeVisible()
+  const initialHeight = (await thumb.boundingBox())!.height
+  await main.getByRole('radio', { name: 'Winter' }).click()
+  await expect.poll(async () => (await thumb.boundingBox())!.height).toBeLessThan(initialHeight)
+  const bar = (await thumb.boundingBox())!
+  const frame = (await main.boundingBox())!
+  await page.mouse.move(bar.x + bar.width / 2, bar.y + bar.height / 2)
+  await page.mouse.down()
+  await page.mouse.move(bar.x + bar.width / 2, frame.y + frame.height - 1, { steps: 4 })
+  await page.mouse.up()
+  expect(await main.evaluate((node) => node.scrollHeight - node.clientHeight - node.scrollTop)).toBeLessThanOrEqual(1)
 })
 
 function contrastIssues(target: 'palette' | 'focus'): string[] {
@@ -463,7 +497,7 @@ test('custom backgrounds keep the chosen name across replacement, support remova
   await page.goto('/account')
   const panel = page.locator('#appearance')
   const root = page.locator('html')
-  const wallpaper = page.locator('main.shell-wallpaper')
+  const wallpaper = page.getByRole('main')
   const fileInput = panel.locator('input[type="file"]')
   const editor = page.getByRole('dialog', { name: 'Adjust background' })
   const name = editor.getByRole('textbox', { name: 'Background name' })
@@ -565,7 +599,7 @@ test('one custom slot syncs framing and deletion without replacing the selected 
   const upload = panel.getByRole('button', { name: 'Upload image' })
   const editor = page.getByRole('dialog', { name: 'Adjust background' })
   const offset = () =>
-    page.locator('main.shell-wallpaper').evaluate((main) => {
+    page.getByRole('main').evaluate((main) => {
       const outer = main.getBoundingClientRect()
       const inner = main.firstElementChild!.getBoundingClientRect()
       return Math.round(inner.left + inner.right - outer.left - outer.right)

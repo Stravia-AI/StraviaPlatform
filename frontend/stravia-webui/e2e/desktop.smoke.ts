@@ -105,7 +105,7 @@ async function openAdminTask(
   const link = `nav a[data-sidebar="menu-button"][href="/admin/${section}"]`
   if (!(await $(link).isExisting())) await $('nav a[data-sidebar="menu-button"][href="/admin"]').click()
   await $(link).click()
-  if (section === 'features') await $('main a[href="/admin/reversible-redaction"]').click()
+  if (section === 'features') await $('.shell-main a[href="/admin/reversible-redaction"]').click()
   await expect(browser).toHaveUrl(expect.stringContaining(`/admin/${task}`))
 }
 
@@ -244,7 +244,7 @@ describe('Stravia desktop smoke', () => {
       resources.push(path + '/' + encodeURIComponent(key))
       return resource.id
     }
-    const search = () => $('main input[aria-keyshortcuts="/"]')
+    const search = () => $('.shell-main input[aria-keyshortcuts="/"]')
     try {
       const provider = await create('/providers', {
         name: 'Local Ollama',
@@ -285,53 +285,53 @@ describe('Stravia desktop smoke', () => {
       const project = await create('/projects', { name: 'Studio', allow_all_models: false, model_ids: [assignedModel] })
       await browser.url(new URL('/projects', origin).href)
       await search().setValue('studio')
-      const directory = await $('main a[href="/projects/' + project + '/models"]')
+      const directory = await $('.shell-main a[href="/projects/' + project + '/models"]')
       await expect(directory).toBeDisplayedInViewport()
       await captureResource('projects')
       await directory.click()
-      await expect($('main article[aria-label="Native atlas"]')).toBeDisplayed()
-      await expect($('main')).not.toHaveText(expect.stringContaining('boreal'))
-      await expect($('main a[href^="/admin/models/"]')).not.toExist()
+      await expect($('.shell-main article[aria-label="Native atlas"]')).toBeDisplayed()
+      await expect($('.shell-main')).not.toHaveText(expect.stringContaining('boreal'))
+      await expect($('.shell-main a[href^="/admin/models/"]')).not.toExist()
       await captureResource('project-models')
       await browser.back()
       await expect(search()).toHaveValue('studio')
 
       await openAdminTask('providers')
       await search().setValue('ollama')
-      await expect($('main')).toHaveText(expect.stringContaining('Local Ollama'))
+      await expect($('.shell-main')).toHaveText(expect.stringContaining('Local Ollama'))
       const local = await visibleResourceControl('a=Local Ollama')
       await expect(local).toBeDisplayedInViewport()
-      await expect($('main')).not.toHaveText(expect.stringContaining('额度'))
+      await expect($('.shell-main')).not.toHaveText(expect.stringContaining('额度'))
       await captureResource('providers')
       await local.click()
       await $('a=成本').click()
-      await expect($('main')).toHaveText(expect.stringContaining('成本方式'))
-      await expect($('main a[href*="view=allowance"]')).not.toExist()
+      await expect($('.shell-main')).toHaveText(expect.stringContaining('成本方式'))
+      await expect($('.shell-main a[href*="view=allowance"]')).not.toExist()
       await expect($('nav a[href="/admin/allowances"]')).toHaveText('额度')
       await captureResource('providers-no-quota')
 
       await openAdminTask('models')
-      await expect($('main')).toHaveText(expect.stringContaining('Native boreal'))
-      await expect($('main')).not.toHaveText(expect.stringContaining('legacy'))
-      await expect($('main header [role="status"]')).toHaveText('共 6 项')
+      await expect($('.shell-main')).toHaveText(expect.stringContaining('Native boreal'))
+      await expect($('.shell-main')).not.toHaveText(expect.stringContaining('legacy'))
+      await expect($('.shell-main header [role="status"]')).toHaveText('共 6 项')
       await captureResource('models')
       await search().setValue('Ollama legacy')
-      await expect($('main')).not.toHaveText(expect.stringContaining('Native boreal'))
-      await $('main button[aria-label="筛选"]').click()
+      await expect($('.shell-main')).not.toHaveText(expect.stringContaining('Native boreal'))
+      await $('.shell-main button[aria-label="筛选"]').click()
       await $('[role="dialog"] button[aria-label="支持图片 1"]').click()
       await $('button=查看 1 项').click()
       await $('[role="dialog"] button[aria-label="支持图片 1"]').waitForDisplayed({ reverse: true })
-      const route = '//main//a[@href="/admin/models/atlas" and contains(.,"Native atlas")]'
+      const route = '//*[@role="main"]//a[@href="/admin/models/atlas" and contains(.,"Native atlas")]'
       const edit = await visibleResourceControl(route)
       await expect(edit).toBeDisplayedInViewport()
       await captureResource('models-filter')
-      await (await visibleResourceControl('main button[aria-label="复制完整值"]')).click()
+      await (await visibleResourceControl('.shell-main button[aria-label="复制完整值"]')).click()
       await browser.waitUntil(() => nativeClipboardMatches('atlas'), {
         timeoutMsg: 'client ID did not reach the native clipboard',
       })
       await edit.click()
       await expect($('#route-model-id')).toHaveValue('atlas')
-      await expect($('main')).toHaveText(expect.stringContaining('legacy'))
+      await expect($('.shell-main')).toHaveText(expect.stringContaining('legacy'))
       await browser.back()
       await expect(search()).toHaveValue('Ollama legacy')
       await expect($('button[aria-label="支持图片 1"]')).toHaveAttribute('aria-pressed', 'true')
@@ -345,7 +345,7 @@ describe('Stravia desktop smoke', () => {
       await $('//*[text()="已复制到剪贴板。"]').waitForDisplayed({ reverse: true })
       await captureResource('account')
       await openAdminTask('settings')
-      await $('main a[href="/admin/settings?view=network"]').click()
+      await $('.shell-main a[href="/admin/settings?view=network"]').click()
       await expect($('#desktop-fixed-port')).toBeEnabled()
       await $('#client h2').scrollIntoView()
       await expect($('#client h2')).toBeDisplayedInViewport()
@@ -467,9 +467,9 @@ describe('Stravia desktop smoke', () => {
       })
       route = createdRoute(await adminRequest(port, `/models/${encodeURIComponent(modelId)}`))
       expect(route.purpose).toBe('image_generation')
-      await expect($('main')).toHaveText(expect.stringContaining(modelId))
+      await expect($('.shell-main')).toHaveText(expect.stringContaining(modelId))
       const routeLink = await visibleResourceControl(
-        `//main//a[@href="/admin/models/${encodeURIComponent(modelId)}" and normalize-space()="${modelId}"]`,
+        `//*[@role="main"]//a[@href="/admin/models/${encodeURIComponent(modelId)}" and normalize-space()="${modelId}"]`,
       )
       await routeLink.click()
       await $('#route-purpose').waitForDisplayed()
@@ -1023,7 +1023,7 @@ describe('Stravia desktop smoke', () => {
       await expect($('button[aria-label="Add images"]')).toBeDisplayed()
       const geometry = await browser.execute(() => {
         const message = document.querySelector('#chat-message')!.getBoundingClientRect()
-        const main = document.querySelector('main')!.getBoundingClientRect()
+        const main = document.querySelector('.shell-main')!.getBoundingClientRect()
         return { top: message.top, bottom: message.bottom, mainBottom: main.bottom }
       })
       expect(geometry.bottom).toBeLessThanOrEqual(geometry.mainBottom)

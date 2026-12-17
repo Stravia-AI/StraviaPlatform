@@ -36,7 +36,7 @@ async function expectNoHorizontalOverflow(page: Page): Promise<void> {
   await expect
     .poll(() =>
       page.evaluate(() => {
-        const main = document.querySelector('main')
+        const main = document.querySelector('.shell-main')
         return document.documentElement.scrollWidth <= innerWidth && (!main || main.scrollWidth <= main.clientWidth)
       }),
     )
@@ -238,7 +238,7 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
 
     // CE 零商业内容：不渲染任何扩展槽位、StraviaIris 或商业升级占位。
     await expect(page.locator('[data-extension-slot]')).toHaveCount(0)
-    await expect(page.locator('main')).not.toContainText(/StraviaIris|Iris/i)
+    await expect(page.getByRole('main')).not.toContainText(/StraviaIris|Iris/i)
     await expectNoHorizontalOverflow(page)
 
     // 窄屏（390px / 320px）：无横向溢出且下拉框占满设置行宽。

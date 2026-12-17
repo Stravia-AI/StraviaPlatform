@@ -82,7 +82,7 @@ const filtered = $derived(Boolean(providerId || type || source || search))
 function focusFallback(): HTMLElement | null {
   for (const selector of [
     '[data-model-changes-trigger]',
-    'main [aria-current="page"]',
+    '.shell-main [aria-current="page"]',
     'nav a[aria-current="page"]',
     'header button[aria-expanded]',
   ]) {

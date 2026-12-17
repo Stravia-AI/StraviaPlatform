@@ -479,7 +479,7 @@ test('shell insets stay symmetric when the mobile top bar replaces the desktop r
           }
         }),
       )
-      .toEqual({ top: width < 768 ? 56 : 40, frame: width < 768 ? [0, 0] : [8, 8], insets: [16, 16, 16, 16] })
+      .toEqual({ top: width < 768 ? 56 : 40, frame: [0, 0], insets: [16, 16, 16, 16] })
   }
 })
 
@@ -511,17 +511,15 @@ test('content container centers full workspaces, resource lists and forms within
   await page.setViewportSize({ width: 1440, height: 900 })
   await page.goto('/admin/providers')
   await expect(container.getByRole('heading', { level: 1 })).toBeVisible()
-  await expect.poll(containerBox).toEqual({ x: 256 + 16, width: 1440 - 256 - 8 - 2 * 16 })
+  await expect.poll(containerBox).toEqual({ x: 256 + 16, width: 1440 - 256 - 2 * 16 })
 
   await page.setViewportSize({ width: 2560, height: 1440 })
-  // 展开侧栏时主区 2296px，内容达到 120rem 上限，两侧各留 188px。
-  await expect.poll(containerBox).toEqual({ x: 256 + 188, width: 1920 })
+  const workspace = { x: 256 + (2560 - 256 - 1920) / 2, width: 1920 }
+  await expect.poll(containerBox).toEqual(workspace)
   await page.getByRole('button', { name: 'Collapse navigation' }).click()
-  // 折叠侧栏后主区 2504px，容器仍是 1920px，仅向左移动 104px。
-  await expect.poll(containerBox).toEqual({ x: 48 + 292, width: 1920 })
+  await expect.poll(containerBox).toEqual({ x: 48 + (2560 - 48 - 1920) / 2, width: 1920 })
 
   await page.getByRole('button', { name: 'Expand navigation' }).click()
-  const workspace = { x: 256 + 188, width: 1920 }
   await expect.poll(containerBox).toEqual(workspace)
   const titleOf = async (path: string) => {
     await page.goto(path)

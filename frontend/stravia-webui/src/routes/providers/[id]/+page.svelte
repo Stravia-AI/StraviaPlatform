@@ -310,7 +310,7 @@ async function syncModels(id = providerId, session = syncSession): Promise<Provi
               <span
                 aria-hidden="true"
                 class={allowance.summary.windows[0].risk === 3
-                  ? 'size-1.5 rotate-45 rounded-[1px] bg-destructive'
+                  ? 'me-0.5 size-1.5 rotate-45 rounded-[1px] bg-destructive'
                   : 'size-1.5 rounded-full bg-warning'}></span>
             {/if}
             {#if item.count}

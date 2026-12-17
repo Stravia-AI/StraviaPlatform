@@ -1487,7 +1487,7 @@ test.describe('rules workspace', () => {
     await openRules(page)
     const table = page.getByRole('table')
     await expect(table.getByRole('button', { name: /Fixture credential 0/ })).toBeVisible()
-    const title = await box(page.locator('main h1').last())
+    const title = await box(page.getByRole('main').getByRole('heading', { level: 1 }).last())
     const firstTab = await box(page.getByRole('tab').first())
     const tableArea = await box(page.locator('[data-slot="data-table"]'))
     // 一级标签与页头共用左缘；表格独立填满 120rem 工作区。

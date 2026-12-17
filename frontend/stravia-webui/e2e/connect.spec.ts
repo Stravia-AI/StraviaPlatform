@@ -680,7 +680,7 @@ test('Connect shrinks the config preview on short windows instead of scrolling t
   await page.goto('/projects/default/connect')
   const preview = page.locator('pre.route-code-plane')
   await expect(preview).toBeVisible()
-  const main = page.locator('main')
+  const main = page.getByRole('main')
   await expect.poll(async () => main.evaluate((el) => el.scrollHeight - el.clientHeight)).toBeLessThanOrEqual(1)
   const previewBox = await preview.evaluate((el) => ({ scroll: el.scrollHeight, client: el.clientHeight }))
   expect(previewBox.scroll).toBeGreaterThan(previewBox.client)

@@ -1123,7 +1123,7 @@ test('advanced features keep separate media and web search surfaces', async ({ p
   await expect(page.locator('#media-model-audio')).toHaveValue('')
 
   await defaults.click()
-  await page.locator('main a[href="/admin/web-search"]').click()
+  await page.getByRole('main').locator('a[href="/admin/web-search"]').click()
   await expect(page).toHaveURL(/\/web-search$/)
   await expect(page.getByRole('heading', { level: 1, name: 'Web search', exact: true })).toBeVisible()
   await expect(page.locator('#web-search-sources')).toHaveCount(0)
@@ -2031,7 +2031,7 @@ test('web search keeps one settings column with aligned actions and handles unav
   const unlink = (await page.getByRole('button', { name: 'Unlink search route', exact: true }).boundingBox())!
   expect(Math.abs(unlink.x + unlink.width - (column.x + column.width))).toBeLessThanOrEqual(1.5)
   await expect(page.getByRole('combobox', { name: 'Search route', exact: true })).toHaveValue('retired-search-route')
-  const status = page.locator('main [data-slot="alert"][role="status"]')
+  const status = page.getByRole('main').locator('[data-slot="alert"][role="status"]')
   await expect(status).toContainText('Unavailable')
   await expect(status.getByRole('link', { name: 'Manage models', exact: true })).toHaveAttribute(
     'href',

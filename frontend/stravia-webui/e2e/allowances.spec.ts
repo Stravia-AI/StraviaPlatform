@@ -185,13 +185,14 @@ async function mockAllowances(page: Page, snapshots: AllowanceFixture[]) {
 
 test('keeps the provider header and tabs in place when switching to allowance details', async ({ page }) => {
   await page.setViewportSize({ width: 1920, height: 1080 })
-  await mockAllowances(page, [freshSnapshot])
+  await page.clock.setFixedTime(NOW)
+  await mockAllowances(page, [{ ...freshSnapshot, allowances: currentOutage.allowances }])
   await page.goto('/admin/providers/provider-alpha?view=connection')
 
   const title = page.getByRole('heading', { level: 1, name: freshSnapshot.provider_name })
   const header = page.locator('header').filter({ has: title })
   const tabs = page.getByRole('navigation', { name: 'Provider details' })
-  const allowance = tabs.getByRole('link', { name: /^Allowance/ })
+  const allowance = tabs.getByRole('link', { name: /Allowance alerts/ })
   await expect(allowance).toBeVisible()
   await expect(tabs.getByRole('link', { name: 'Upstream models' })).toBeVisible()
   await page.evaluate(() => document.fonts.ready)
@@ -203,6 +204,7 @@ test('keeps the provider header and tabs in place when switching to allowance de
   const details = page.getByRole('region', { name: 'Allowance details' })
   await expect(details).toBeVisible()
   expect(await layout()).toEqual(connectionLayout)
+  expect(await tabs.evaluate((nav) => nav.scrollWidth - nav.clientWidth)).toBe(0)
   const body = (await details.boundingBox())!
   const frame = connectionLayout[0]!
   expect(body.width).toBeLessThan(frame.width)
@@ -211,6 +213,11 @@ test('keeps the provider header and tabs in place when switching to allowance de
   await tabs.getByRole('link', { name: 'Connection settings' }).click()
   await expect(page).toHaveURL(/view=connection/)
   expect(await layout()).toEqual(connectionLayout)
+
+  await page.setViewportSize({ width: 390, height: 844 })
+  await allowance.click()
+  await expect(details).toBeVisible()
+  expect(await tabs.evaluate((nav) => nav.scrollWidth - nav.clientWidth)).toBe(0)
 })
 
 async function selectFilter(page: Page, label: string, option: string): Promise<void> {

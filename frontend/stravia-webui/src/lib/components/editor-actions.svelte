@@ -39,7 +39,7 @@ function reserveActionSpace(actions: HTMLElement) {
   }
 
   const observer = new ResizeObserver(() => {
-    // 原生滚动条会占用页面两侧的留白，浮层背景只能延伸到可滚动区域的内缘。
+    // 背景偏移或安全区可能让两侧留白不等，浮层不能超出较窄的一侧。
     const left = scrollHost.getBoundingClientRect().left + scrollHost.clientLeft - scrollHost.scrollLeft
     const bar = actions.getBoundingClientRect()
     const space = Math.max(0, Math.min(bar.left - left, left + scrollHost.clientWidth - bar.right))

@@ -2005,7 +2005,7 @@ test.describe('Interaction Observation canvas', () => {
         await expect
           .poll(() =>
             page.locator('.observation-workspace').evaluate((workspace) => {
-              const main = document.querySelector('main')!
+              const main = document.querySelector('.shell-main')!
               const bottom = main.getBoundingClientRect().bottom - parseFloat(getComputedStyle(main).paddingBottom)
               return {
                 gap: Math.round(bottom - workspace.getBoundingClientRect().bottom),

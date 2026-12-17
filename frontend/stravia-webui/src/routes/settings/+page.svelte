@@ -67,7 +67,7 @@ function focusHeading(heading: HTMLHeadingElement) {
 // The shell scrolls independently of the document. Reset it only after a
 // category navigation succeeds, never while a dirty draft is still pending.
 afterNavigate(({ from, shallow }) => {
-  if (!shallow && from && !page.url.hash) categories.closest('main')?.scrollTo({ top: 0 })
+  if (!shallow && from && !page.url.hash) categories.closest('.shell-main')?.scrollTo({ top: 0 })
 })
 
 // Wait for the host-specific target of a deep link to mount.
