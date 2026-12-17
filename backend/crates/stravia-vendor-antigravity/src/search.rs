@@ -1,18 +1,23 @@
 use std::collections::HashMap;
 use std::fmt::Write;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use stravia_protocol_contract::protocol::{
     ids::GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA, ir::AiErrorKind,
 };
 use stravia_vendor_common::common;
+use stravia_vendor_sdk::net::{Options, Request, keys};
 use stravia_vendor_sdk::{
-    ErrorKind, GuestHost, PluginError, ProviderSnapshot, SearchRequest, SearchResponse,
+    ErrorKind, GuestHost, LogLevel, PluginError, ProviderSnapshot, SearchRequest, SearchResponse,
     SearchSource, read_http_body,
 };
 
 use crate::{client, wire};
 
+pub(super) const GROUNDING_HOST: &str = "vertexaisearch.cloud.google.com";
+const REDIRECT_CONCURRENCY: usize = 6;
+const REDIRECT_BUDGET: Duration = Duration::from_secs(4);
 const MAX_SOURCES: usize = 20;
 const MAX_ANSWER_BYTES: usize = 64 * 1024;
 // CLI 1.5.19 NewCCPARequest 的搜索专用指令；不携带 CLI 的 Agent 提示词或工具。
@@ -71,7 +76,103 @@ pub(crate) fn execute(
     }
     let value = serde_json::from_slice(&body)
         .map_err(|_| upstream("Antigravity search response is not valid JSON"))?;
-    decode_response(value, &headers, limit)
+    let mut result = decode_response(value, &headers, limit)?;
+    resolve_grounding_urls(host, &mut result.sources)?;
+    Ok(result)
+}
+
+fn is_grounding_url(url: &str) -> bool {
+    url.strip_prefix("https://")
+        .and_then(|rest| rest.strip_prefix(GROUNDING_HOST))
+        .and_then(|rest| rest.strip_prefix("/grounding-api-redirect/"))
+        .is_some_and(|token| {
+            !token.is_empty()
+                && token
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_=".contains(&b))
+        })
+}
+
+fn redirect_destination(status: u16, headers: &stravia_vendor_sdk::Fields) -> Option<String> {
+    if !matches!(status, 301 | 302 | 303 | 307 | 308) {
+        return None;
+    }
+    let mut locations = headers
+        .iter()
+        .filter(|f| f.name.eq_ignore_ascii_case("location"));
+    let location = std::str::from_utf8(&locations.next()?.bytes).ok()?;
+    if locations.next().is_some() {
+        return None;
+    }
+    let url = url::Url::parse(location).ok()?;
+    (matches!(url.scheme(), "http" | "https")
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.host_str()? != GROUNDING_HOST)
+        .then(|| url.into())
+}
+
+// 只向固定的中转服务发起匿名请求。Location 仅作为来源数据，不向站点发送请求或授予其网络权限。
+fn resolve_grounding_urls(
+    host: &GuestHost,
+    sources: &mut [SearchSource],
+) -> Result<(), PluginError> {
+    let mut urls = sources
+        .iter_mut()
+        .map(|s| &mut s.url)
+        .filter(|url| is_grounding_url(url))
+        .peekable();
+    if urls.peek().is_none() {
+        return Ok(());
+    }
+    let mut options = Options::new();
+    options
+        .set(keys::HTTP_REDIRECT, "manual")
+        .expect("valid redirect policy");
+    options
+        .set(keys::HTTP_OPTIONAL, "true")
+        .expect("valid optional request");
+    let start = Instant::now();
+    let mut pending = Vec::with_capacity(REDIRECT_CONCURRENCY);
+    while urls.peek().is_some() {
+        let remaining = REDIRECT_BUDGET.saturating_sub(start.elapsed()).as_millis();
+        if remaining == 0 {
+            host.log(LogLevel::Debug, "Grounding redirect budget exhausted");
+            break;
+        }
+        options
+            .set(keys::HTTP_HEADERS_TIMEOUT, &remaining.to_string())
+            .expect("bounded header timeout");
+        // http_start 返回在途句柄，先启动整批再等待响应头，避免逐条串行等待。
+        for url in urls.by_ref().take(REDIRECT_CONCURRENCY) {
+            let response = host.http_start(Request::new("GET", url.as_str()), &options);
+            pending.push((url, response));
+        }
+        for (url, response) in pending.drain(..) {
+            let destination = response.and_then(|response| {
+                Ok(redirect_destination(
+                    response.status()?,
+                    &response.headers()?,
+                ))
+            });
+            match destination {
+                Ok(Some(destination)) => *url = destination,
+                Err(error)
+                    if matches!(
+                        error.kind,
+                        ErrorKind::Cancelled | ErrorKind::DeadlineExceeded
+                    ) =>
+                {
+                    return Err(error);
+                }
+                Ok(None) | Err(_) => host.log(
+                    LogLevel::Debug,
+                    "Grounding redirect unavailable; retaining original source",
+                ),
+            }
+        }
+    }
+    Ok(())
 }
 
 fn source_limit(limit: Option<u32>) -> Result<usize, PluginError> {
@@ -207,7 +308,12 @@ fn decode_response(
             ));
         }
     }
-    let (answer, sources) = grounded_answer(candidate, limit)?;
+    let (answer, sources) = render_answer(candidate, limit)?;
+    let limitations = if sources.is_empty() {
+        vec!["No web sources were provided for this answer. Treat it as unverified.".into()]
+    } else {
+        Vec::new()
+    };
     let usage = if inner.get("usageMetadata").is_some() {
         wire::normalize_final_usage(&mut inner);
         let metadata = inner.get_mut("usageMetadata").map(Value::take);
@@ -229,12 +335,12 @@ fn decode_response(
     Ok(SearchResponse {
         answer,
         sources,
-        limitations: Vec::new(),
+        limitations,
         usage,
     })
 }
 
-fn grounded_answer(
+fn render_answer(
     candidate: &Value,
     limit: usize,
 ) -> Result<(String, Vec<SearchSource>), PluginError> {
@@ -246,11 +352,12 @@ fn grounded_answer(
     let mut text_bytes = 0usize;
     let mut has_summary = false;
     for part in parts {
-        let text = part.get("text").and_then(Value::as_str).filter(|text| {
-            !text.is_empty() && part.get("thought").and_then(Value::as_bool) != Some(true)
-        });
-        rendered_parts.push(text.map(|text| (text_bytes, text)));
-        if let Some(text) = text {
+        let text = part.get("text").and_then(Value::as_str).unwrap_or_default();
+        let visible =
+            !text.is_empty() && part.get("thought").and_then(Value::as_bool) != Some(true);
+        // 隐藏文本只参与引用校验，没有可写入答案的偏移。
+        rendered_parts.push((visible.then_some(text_bytes), text));
+        if visible {
             text_bytes += text.len();
             has_summary = has_summary || !text.trim().is_empty();
         }
@@ -258,17 +365,25 @@ fn grounded_answer(
     if !has_summary || text_bytes > MAX_ANSWER_BYTES {
         return Err(upstream("Antigravity search summary is empty or too large"));
     }
-    let grounding = candidate
-        .get("groundingMetadata")
-        .ok_or_else(|| upstream("Antigravity search returned no grounding evidence"))?;
-    let chunks = grounding
-        .get("groundingChunks")
-        .and_then(Value::as_array)
-        .ok_or_else(|| upstream("Antigravity search returned no grounded sources"))?;
-    let supports = grounding
-        .get("groundingSupports")
-        .and_then(Value::as_array)
-        .ok_or_else(|| upstream("Antigravity search returned no grounded citations"))?;
+    // 没有引用时仍交付可见文本；已返回的引用必须逐条通过校验。
+    let grounding = match candidate.get("groundingMetadata") {
+        None => None,
+        Some(Value::Object(fields)) => Some(fields),
+        Some(_) => {
+            return Err(upstream(
+                "Antigravity search returned invalid grounding metadata",
+            ));
+        }
+    };
+    let entries = |key: &str| match grounding.and_then(|fields| fields.get(key)) {
+        None => Ok(&[][..]),
+        Some(Value::Array(items)) => Ok(items.as_slice()),
+        Some(_) => Err(upstream(
+            "Antigravity search returned invalid grounding entries",
+        )),
+    };
+    let chunks = entries("groundingChunks")?;
+    let supports = entries("groundingSupports")?;
     let mut sources: Vec<SearchSource> = Vec::new();
     let mut source_by_url: HashMap<&str, usize> = HashMap::new();
     let mut citations = Vec::new();
@@ -277,17 +392,14 @@ fn grounded_answer(
             .get("segment")
             .ok_or_else(|| upstream("Antigravity search citation omitted its segment"))?;
         let part_index = optional_index(segment, "partIndex")?;
-        let part = rendered_parts
+        let &(base, text) = rendered_parts
             .get(part_index)
             .ok_or_else(|| upstream("Antigravity search citation references an unknown part"))?;
-        let Some((base, text)) = part else {
-            if parts[part_index].get("thought").and_then(Value::as_bool) == Some(true) {
-                continue;
-            }
+        if text.is_empty() {
             return Err(upstream(
                 "Antigravity search citation references a non-text part",
             ));
-        };
+        }
         let start = optional_index(segment, "startIndex")?;
         let end = segment
             .get("endIndex")
@@ -330,6 +442,7 @@ fn grounded_answer(
                 .and_then(Value::as_str)
                 .filter(|url| !url.trim().is_empty())
                 .ok_or_else(|| upstream("Antigravity search source omitted its URL"))?;
+            let Some(base) = base else { continue };
             let source_index = if let Some(index) = source_by_url.get(url) {
                 *index
             } else {
@@ -357,16 +470,12 @@ fn grounded_answer(
             citations.push((base + end, source_index));
         }
     }
-    if citations.is_empty() {
-        return Err(upstream(
-            "Antigravity search returned no citations for its summary",
-        ));
-    }
     citations.sort_unstable();
     citations.dedup();
     let mut citations = citations.into_iter().peekable();
     let mut answer = String::with_capacity(text_bytes + citations.len() * 10);
-    for (base, text) in rendered_parts.into_iter().flatten() {
+    for (base, text) in rendered_parts {
+        let Some(base) = base else { continue };
         let mut position = 0;
         while let Some(&(offset, source_index)) = citations.peek() {
             if offset > base + text.len() {
@@ -434,6 +543,34 @@ mod tests {
     }
 
     #[test]
+    fn only_grounding_tokens_are_requested_and_only_web_destinations_are_published() {
+        for url in [
+            "https://example.org/grounding-api-redirect/X",
+            "https://vertexaisearch.cloud.google.com.evil.test/grounding-api-redirect/X",
+            "https://vertexaisearch.cloud.google.com/grounding-api-redirect/../other",
+            "https://vertexaisearch.cloud.google.com/grounding-api-redirect/",
+            "http://vertexaisearch.cloud.google.com/grounding-api-redirect/X",
+        ] {
+            assert!(!is_grounding_url(url), "{url}");
+        }
+        let mut headers = stravia_vendor_sdk::Fields::new();
+        assert_eq!(redirect_destination(302, &headers), None);
+        for location in [
+            "javascript:alert(1)",
+            "https://user@example.org",
+            "/other",
+            "https://vertexaisearch.cloud.google.com/again",
+        ] {
+            headers.set("Location", location);
+            assert_eq!(redirect_destination(302, &headers), None);
+        }
+        headers.set("Location", "https://example.org/a");
+        assert_eq!(redirect_destination(200, &headers), None);
+        headers.append("location", "https://example.org/b");
+        assert_eq!(redirect_destination(307, &headers), None);
+    }
+
+    #[test]
     fn citations_use_part_local_utf8_bytes_and_deduplicate_sources() {
         let result = decode_response(response(), &Default::default(), 20).unwrap();
         assert_eq!(result.answer, "你好。[sc:g2]Second.[sc:g1]");
@@ -452,6 +589,14 @@ mod tests {
     fn malformed_grounding_never_becomes_a_successful_search() {
         let cases = [
             ("/response/candidates/0/groundingMetadata", Value::Null),
+            (
+                "/response/candidates/0/groundingMetadata/groundingSupports",
+                json!({}),
+            ),
+            (
+                "/response/candidates/0/groundingMetadata/groundingChunks",
+                json!([]),
+            ),
             (
                 "/response/candidates/0/groundingMetadata/groundingSupports/0/segment/endIndex",
                 json!(8),
@@ -500,12 +645,35 @@ mod tests {
     }
 
     #[test]
-    fn grounded_thoughts_are_not_exposed_as_answer_or_sources() {
+    fn broken_thought_citations_do_not_pass_as_missing_evidence() {
         let mut value = response();
-        value["response"]["candidates"][0]["groundingMetadata"]["groundingSupports"] = json!([
-            {"segment": {"partIndex": 0, "endIndex": 17}, "groundingChunkIndices": [0]}
-        ]);
+        value["response"]["candidates"][0]["groundingMetadata"] = json!({
+            "groundingSupports": [
+                {"segment": {"partIndex": 0, "endIndex": 17}, "groundingChunkIndices": [0]}
+            ]
+        });
         assert!(decode_response(value, &Default::default(), 20).is_err());
+    }
+
+    #[test]
+    fn missing_or_thought_only_citations_leave_visible_text_unverified() {
+        for grounding in [
+            json!({}),
+            json!({"webSearchQueries": ["query"], "groundingSupports": []}),
+            json!({
+                "groundingChunks": [{"web": {"uri": "https://example.org"}}],
+                "groundingSupports": [
+                    {"segment": {"partIndex": 0, "endIndex": 17}, "groundingChunkIndices": [0]}
+                ]
+            }),
+        ] {
+            let mut value = response();
+            value["response"]["candidates"][0]["groundingMetadata"] = grounding;
+            let result = decode_response(value, &Default::default(), 20).unwrap();
+            assert_eq!(result.answer, "你好。Second.");
+            assert!(result.sources.is_empty());
+            assert!(result.limitations.iter().any(|s| s.contains("unverified")));
+        }
     }
 
     #[test]

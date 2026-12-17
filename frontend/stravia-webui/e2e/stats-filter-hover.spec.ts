@@ -28,7 +28,7 @@ function scopeOf(url: URL): Scope {
 /** 概览输入 Token 随筛选口径变化，用来确认页面真的换成了筛选后的结果。 */
 const OVERVIEW_INPUT: Record<Scope, number> = { all: 600, provider: 111, 'api-key': 222 }
 
-async function stubStats(page: Page) {
+async function stubStats(page: Page, imageCount = 0) {
   await page.clock.setFixedTime(END - 8 * 60_000)
   const requests: URL[] = []
   await page.route('**/api/v1/stats/**', async (route) => {
@@ -99,6 +99,7 @@ async function stubStats(page: Page) {
               model: period ? 'Hovered model' : 'Everyday model',
               deleted: false,
               request_count: period ? 3 : 90,
+              image_count: imageCount,
               total_input_tokens: 1,
               total_output_tokens: 1,
               cache_read_tokens: null,
@@ -177,6 +178,156 @@ async function openUsage(page: Page) {
 
 const lastRequest = (requests: URL[], endpoint: string, match: (url: URL) => boolean) =>
   requests.findLast((url) => url.pathname.endsWith(`/${endpoint}`) && match(url))
+
+test('a slow model report does not block the summary or detail sections', async ({ page }) => {
+  await prepareApp(page)
+  await stubStats(page)
+  const models = Promise.withResolvers<void>()
+  await page.route('**/api/v1/stats/models**', async (route) => {
+    await models.promise
+    await route.fallback()
+  })
+  await page.setViewportSize({ width: 320, height: 780 })
+  await page.goto('/stats')
+  try {
+    await expect(page.getByText('600', { exact: true })).toBeVisible()
+    const heading = page.getByRole('heading', { name: 'API Key usage' })
+    await heading.scrollIntoViewIfNeeded()
+    await expect(heading).toBeInViewport()
+    await expect(region(page, 'Models')).not.toContainText('No model traffic')
+  } finally {
+    models.resolve()
+  }
+  await expect(region(page, 'Models')).toContainText('Everyday model')
+})
+
+test('the model media breakdown follows scope and layout changes', async ({ page }) => {
+  await prepareApp(page)
+  await stubStats(page, 7)
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.goto('/stats')
+  const name = 'Model media usage'
+  const heading = page.getByRole('heading', { name })
+  await heading.scrollIntoViewIfNeeded()
+  await expect(heading).toBeInViewport()
+  await expect(region(page, name)).toContainText('7 images')
+
+  await page.setViewportSize({ width: 1600, height: 1000 })
+  await expect(tableRow(page, name, 'Everyday model')).toContainText('7')
+  const [providersBox, mediaBox, keysBox] = [
+    (await region(page, 'Providers').boundingBox())!,
+    (await region(page, name).boundingBox())!,
+    (await region(page, 'API Key usage').boundingBox())!,
+  ]
+  // Wide layout stacks Model media usage under Providers in the left column beside API Key usage.
+  expect(Math.abs(providersBox.x - mediaBox.x)).toBeLessThanOrEqual(1)
+  expect(mediaBox.y).toBeGreaterThanOrEqual(providersBox.y + providersBox.height - 1)
+  expect(keysBox.x).toBeGreaterThanOrEqual(providersBox.x + providersBox.width - 1)
+
+  await tableRow(page, 'Providers', 'Alpha').click()
+  await expect(region(page, 'Upstream success')).toBeVisible()
+  await expect(heading).toHaveCount(0)
+  await page.getByRole('button', { name: 'Clear selection' }).click()
+  await heading.scrollIntoViewIfNeeded()
+  await expect(heading).toBeInViewport()
+  await expect(tableRow(page, name, 'Everyday model')).toContainText('7')
+})
+
+test('usage panel switches between API Keys and Projects while preserving project-scoped key drilldown', async ({
+  page,
+}) => {
+  await prepareApp(page)
+  const requests = await stubStats(page)
+  await page.route('**/api/v1/stats/projects**', async (route) => {
+    await route.fulfill({
+      json: {
+        data: [
+          {
+            project_id: 'project-team',
+            project_name: 'Team workspace',
+            deleted: false,
+            request_count: 80,
+            total_input_tokens: 400,
+            total_output_tokens: 50,
+            cache_read_tokens: 180,
+            cache_write_tokens: 8,
+            reasoning_tokens: null,
+            last_used_at: END - HOUR,
+            currency: CURRENCY,
+            cost: money,
+            billing: money,
+          },
+        ],
+      },
+    })
+  })
+
+  await page.setViewportSize({ width: 1600, height: 1000 })
+  await page.goto('/stats')
+  const apiKeysRegion = region(page, 'API Key usage')
+  await expect(tableRow(page, 'API Key usage', 'Desktop client')).toBeVisible()
+
+  await apiKeysRegion.getByRole('radio', { name: 'Projects', exact: true }).click()
+  const projectsRegion = region(page, 'Project usage')
+  await expect(tableRow(page, 'Project usage', 'Team workspace')).toBeVisible()
+  await tableRow(page, 'Project usage', 'Team workspace').click()
+  await expect(tableRow(page, 'Project usage', 'Team workspace')).toHaveAttribute('aria-selected', 'true')
+  await expect(page.getByRole('status').filter({ hasText: 'Selected Projects: 1' })).toBeVisible()
+  await expect
+    .poll(() => lastRequest(requests, 'overview', () => true)?.searchParams.get('project_ids'))
+    .toBe('project-team')
+
+  // Switching back to API Keys keeps the selected project filter and scopes keys to that project.
+  await projectsRegion.getByRole('radio', { name: 'API Keys', exact: true }).click()
+  await expect(region(page, 'API Key usage')).toContainText('Selected project only')
+  await expect
+    .poll(() => lastRequest(requests, 'api-keys', () => true)?.searchParams.get('project_id'))
+    .toBe('project-team')
+  await expect(page.getByRole('status').filter({ hasText: 'Selected Projects: 1' })).toBeVisible()
+})
+
+test('a late provider result never replaces the selected key or mixes old totals with its charts', async ({ page }) => {
+  await openUsage(page)
+  const provider = Promise.withResolvers<void>()
+  const key = Promise.withResolvers<void>()
+  await page.route('**/api/v1/stats/overview**', async (route) => {
+    const scope = scopeOf(new URL(route.request().url()))
+    if (scope === 'provider') await provider.promise
+    if (scope === 'api-key') await key.promise
+    await route.fallback()
+  })
+  const late = page.waitForResponse((r) => r.url().includes('stats/overview') && r.url().includes('provider_ids'))
+  await tableRow(page, 'Providers', 'Alpha').click()
+  await expect(region(page, 'Upstream success')).toBeVisible()
+  await tableRow(page, 'API Key usage', 'Desktop client').click()
+  await expect(region(page, 'Request success')).toBeVisible()
+  await expect(page.getByText('600', { exact: true })).toHaveCount(0)
+  key.resolve()
+  await expect(metric(page, 'Input Tokens')).toContainText('222')
+  provider.resolve()
+  await late
+  await expect(metric(page, 'Input Tokens')).toContainText('222')
+  await expect(tableRow(page, 'API Key usage', 'Desktop client')).toHaveAttribute('aria-selected', 'true')
+})
+
+test('a bookmarked project scopes key details even without a project ranking row', async ({ page }) => {
+  await prepareApp(page)
+  const requests = await stubStats(page)
+  await page.route('**/api/v1/stats/api-keys**', async (route) => {
+    const project = new URL(route.request().url()).searchParams.get('project_id')
+    if (project !== 'team') return route.fallback()
+    await route.fulfill({ json: { data: [] } })
+  })
+  await page.goto('/stats?project_ids=team')
+  await expect(page.getByText('Selected Projects: 1')).toBeVisible()
+  await expect(region(page, 'API Key usage')).toContainText('Key breakdown incomplete for this period.')
+  await expect(page.getByText('Desktop client')).toHaveCount(0)
+  for (const endpoint of ['overview', 'series', 'models']) {
+    await expect.poll(() => lastRequest(requests, endpoint, () => true)?.searchParams.get('project_ids')).toBe('team')
+  }
+  await page.getByRole('button', { name: 'Clear selection' }).click()
+  await expect(tableRow(page, 'API Key usage', 'Desktop client')).toBeVisible()
+})
 
 test('selecting Providers filters the charts and clears API Key selection, and vice versa', async ({ page }) => {
   const requests = await openUsage(page)
@@ -553,4 +704,92 @@ test('Models panel toggles Route vs Upstream, shows merged variants on hover, an
   await breakdownRegion.getByRole('button', { name: 'Clear model selection', exact: true }).click()
   await expect(breakdownRegion.getByText('Gemini 4.0 Flash', { exact: true })).toHaveCount(0)
   await expect(breakdownRegion.getByText('910', { exact: true })).toBeVisible()
+})
+
+test('horizontally scrolling a side-by-side stats table keeps the scrollbar thumb inside its track', async ({
+  page,
+}) => {
+  await prepareApp(page)
+  await stubStats(page)
+  await page.route('**/api/v1/stats/providers**', async (route) => {
+    await route.fulfill({
+      json: {
+        data: [
+          {
+            provider_id: 'provider-long',
+            provider: 'Antigravity Google AI Ultra Enterprise Dedicated Cluster (OpenCode)',
+            deleted: true,
+            upstream_request_count: 35_200,
+            upstream_error_count: 1_501,
+            avg_duration_ms: 120,
+            avg_output_tps: 28.5,
+            currency: CURRENCY,
+            allocated_cost: { amount: '1312.09', known_count: 1, unknown_count: 0 },
+            subscription: null,
+          },
+        ],
+      },
+    })
+  })
+
+  // 宽工作区（>= 80rem）下供应商表与 API 密钥表并排展示，触发供应商表横向溢出。
+  await page.setViewportSize({ width: 2200, height: 1000 })
+  await page.goto('/stats')
+
+  const providersRegion = region(page, 'Providers')
+  const apiKeysRegion = region(page, 'API Key usage')
+  await expect(providersRegion.getByRole('cell', { name: /Antigravity Google AI Ultra/ })).toBeVisible()
+  await expect(apiKeysRegion.getByRole('cell', { name: 'Desktop client' })).toBeVisible()
+
+  // 确认两张表确实处于并排布局。
+  const providersBox = (await providersRegion.boundingBox())!
+  const apiKeysBox = (await apiKeysRegion.boundingBox())!
+  expect(apiKeysBox.x).toBeGreaterThan(providersBox.x + providersBox.width - 1)
+
+  const scrollArea = providersRegion.locator('[data-slot="data-table-viewport"]')
+  const viewport = scrollArea.locator('[data-scroll-area-viewport]')
+  const bar = scrollArea.locator('[data-scroll-area-scrollbar][data-orientation="horizontal"]')
+  const thumb = bar.locator('[data-scroll-area-thumb]')
+
+  await expect(thumb).toBeVisible()
+  await expect.poll(() => viewport.evaluate((el) => el.scrollWidth > el.clientWidth)).toBe(true)
+
+  const barBox = (await bar.boundingBox())!
+  const initialThumbBox = (await thumb.boundingBox())!
+  const viewportBox = (await viewport.boundingBox())!
+  expect(barBox.y + barBox.height).toBeLessThanOrEqual(viewportBox.y + viewportBox.height + 0.5)
+  // 滑块宽度按可视比例计算，不应被横向 flex-1 拉满整条轨道。
+  expect(initialThumbBox.width).toBeLessThan(barBox.width - 10)
+  expect(initialThumbBox.height).toBeGreaterThanOrEqual(4)
+  expect(initialThumbBox.x).toBeGreaterThanOrEqual(barBox.x - 0.5)
+  expect(initialThumbBox.x + initialThumbBox.width).toBeLessThanOrEqual(barBox.x + barBox.width + 0.5)
+
+  // 拖动横向滑块应能滚动表格，且滑块保持在轨道边界内。
+  await page.mouse.move(initialThumbBox.x + initialThumbBox.width / 2, initialThumbBox.y + initialThumbBox.height / 2)
+  await page.mouse.down()
+  await page.mouse.move(
+    initialThumbBox.x + initialThumbBox.width / 2 + 80,
+    initialThumbBox.y + initialThumbBox.height / 2,
+    { steps: 6 },
+  )
+  await page.mouse.up()
+  await expect.poll(() => viewport.evaluate((el) => el.scrollLeft)).toBeGreaterThan(0)
+
+  // 向右滚到尽头后，滑块仍留在轨道与表格边界内，不得越界侵入右侧相邻表格。
+  await viewport.evaluate((el) => {
+    el.scrollLeft = el.scrollWidth - el.clientWidth
+  })
+  await expect
+    .poll(async () => {
+      const movedThumb = (await thumb.boundingBox())!
+      return movedThumb.x - initialThumbBox.x
+    })
+    .toBeGreaterThan(0)
+
+  const scrolledThumbBox = (await thumb.boundingBox())!
+  const scrollAreaBox = (await scrollArea.boundingBox())!
+  expect(scrolledThumbBox.x).toBeGreaterThanOrEqual(barBox.x - 0.5)
+  expect(scrolledThumbBox.x + scrolledThumbBox.width).toBeLessThanOrEqual(barBox.x + barBox.width + 0.5)
+  expect(scrolledThumbBox.x + scrolledThumbBox.width).toBeLessThanOrEqual(scrollAreaBox.x + scrollAreaBox.width + 0.5)
+  expect(scrolledThumbBox.x + scrolledThumbBox.width).toBeLessThan(apiKeysBox.x)
 })

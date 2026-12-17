@@ -108,6 +108,10 @@ fn sanitize_visible_text(raw: &str, max_chars: usize) -> Option<String> {
         || lower.contains("<!--sh:")
         || lower.contains("<!--sp:")
         || lower.contains("<!--sr:")
+        || lower.contains("<!-- stravia")
+        || lower.contains("<!-- /stravia")
+        || lower.contains("[stravia ·")
+        || lower.contains("[/stravia]")
         || lower.contains("bearer ")
         || lower.contains("sk-")
         || lower.contains("api_key=")
@@ -377,6 +381,10 @@ mod tests {
             None
         );
         assert_eq!(sanitize_activity_title("<!--sh:abc-->"), None);
+        assert_eq!(sanitize_activity_title("<!-- Stravia Ref · abc -->"), None);
+        assert_eq!(sanitize_activity_title("<!-- /Stravia -->"), None);
+        assert_eq!(sanitize_activity_title("[Stravia · Thinking · abc]"), None);
+        assert_eq!(sanitize_activity_title("[/Stravia]"), None);
         assert_eq!(sanitize_activity_title("   "), None);
 
         let long = "中".repeat(90);

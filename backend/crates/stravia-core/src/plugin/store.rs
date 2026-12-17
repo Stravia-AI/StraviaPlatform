@@ -11,6 +11,7 @@ use crate::db::models::Provider;
 use crate::provider_models::{ProviderModelMetadata, ProviderModelPresence, ProviderModelRecord};
 use crate::storage::memory::MemoryOAuthCredentialStore;
 
+mod admission;
 #[path = "atomic_journal.rs"]
 pub(crate) mod atomic_journal;
 #[path = "atomic_journal_gc.rs"]
@@ -18,12 +19,17 @@ mod atomic_journal_gc;
 #[cfg(test)]
 #[path = "atomic_journal_tests.rs"]
 mod atomic_journal_tests;
+mod automatic;
 mod marketplace;
+pub(crate) mod sqlite_batch;
+
+pub(super) use automatic::AutomaticInstall;
 
 /// Storage-backed vendor plugin packages and their provider-scoped state.
 #[derive(Clone)]
 pub struct PluginStore {
     backend: PluginStoreBackend,
+    sqlite_admissions: Arc<sqlite_batch::Groups<admission::Admission>>,
     config_projection: Option<Arc<crate::runtime_config::Projection>>,
     volatile_store: Arc<std::sync::RwLock<Option<super::volatile_state::VolatileStore>>>,
 }
@@ -47,7 +53,7 @@ struct MemoryPluginStore {
 
 type AtomicLineageCells = HashMap<(String, String), BTreeSet<(String, String, String)>>;
 type BoundaryFactCandidates =
-    HashMap<(String, String, String, i64, String, uuid::Uuid), BTreeSet<String>>;
+    HashMap<(String, String, String, i64, String, String), BTreeSet<String>>;
 type AtomicLoadRow = (i64, Option<i64>, Option<Vec<u8>>, Option<String>);
 
 #[derive(Default)]
@@ -216,7 +222,7 @@ pub(crate) struct ProviderReset {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum PluginStorageError {
+pub enum PluginStorageError {
     #[error("plugin or provider changed; review the update again")]
     Changed,
     #[error("plugin source signing key has changed")]
@@ -233,7 +239,7 @@ pub(crate) enum PluginStorageError {
     Storage,
 }
 
-fn parse_install_origin(
+pub(super) fn parse_install_origin(
     next: &InstalledPlugin,
 ) -> Result<Option<crate::plugin::types::PluginInstallOrigin>, PluginStorageError> {
     next.origin
@@ -285,16 +291,12 @@ fn decode_boundary_rows(
             id.as_ref()?;
             Some((|| {
                 Ok(crate::generation_chain::HistoryBoundaryCandidate {
-                    id: uuid::Uuid::parse_str(id.as_deref().ok_or(PluginStorageError::Storage)?)
-                        .map_err(|_| PluginStorageError::Storage)?,
+                    id: id.ok_or(PluginStorageError::Storage)?,
                     window_id: uuid::Uuid::parse_str(
                         window.as_deref().ok_or(PluginStorageError::Storage)?,
                     )
                     .map_err(|_| PluginStorageError::Storage)?,
-                    source_admission_id: uuid::Uuid::parse_str(
-                        admission.as_deref().ok_or(PluginStorageError::Storage)?,
-                    )
-                    .map_err(|_| PluginStorageError::Storage)?,
+                    source_admission_id: admission.ok_or(PluginStorageError::Storage)?,
                     source_item_gap: u64::try_from(item.ok_or(PluginStorageError::Storage)?)
                         .map_err(|_| PluginStorageError::Storage)?,
                     source_unit_gap: u64::try_from(unit.ok_or(PluginStorageError::Storage)?)
@@ -353,6 +355,7 @@ async fn install_memory(
     next: &InstalledPlugin,
     expected_revision: Option<i64>,
     resets: &[ProviderReset],
+    automatic: Option<&AutomaticInstall<'_>>,
 ) -> Result<(), PluginStorageError> {
     // All multi-store memory mutations take locks in this order. Provider deletion
     // follows the same order before it reaches plugin data.
@@ -361,12 +364,24 @@ async fn install_memory(
     let mut oauth_credentials = store.oauth_credentials.credentials.write().await;
     let mut data = store.data.write().await;
 
+    if let Some(automatic) = automatic {
+        automatic.validate_providers(providers.iter().map(|provider| {
+            (
+                provider.id.as_str(),
+                provider.vendor.as_deref(),
+                provider.revision,
+            )
+        }))?;
+    }
     if let Some(origin) = parse_install_origin(next)? {
         let source = data
             .marketplace
             .sources
             .get(&origin.source_id)
             .ok_or(PluginStorageError::Changed)?;
+        if let Some(automatic) = automatic {
+            automatic.validate_install(next, data.installed.get(&next.vendor_id), source)?;
+        }
         if !source.enabled
             || source.trust_revision != origin.trust_revision
             || source.repository_id != origin.repository_id
@@ -393,6 +408,10 @@ async fn install_memory(
         {
             return Err(PluginStorageError::VersionConflict);
         }
+    }
+
+    if automatic.is_some() && (next.origin.is_none() || !resets.is_empty()) {
+        return Err(PluginStorageError::Changed);
     }
 
     let revision_matches = match expected_revision {
@@ -984,6 +1003,7 @@ impl PluginStore {
             backend: self.backend.clone(),
             config_projection: Some(projection),
             volatile_store: self.volatile_store.clone(),
+            sqlite_admissions: self.sqlite_admissions.clone(),
         }
     }
 
@@ -1022,6 +1042,7 @@ impl PluginStore {
             }),
             config_projection: None,
             volatile_store: Arc::new(std::sync::RwLock::new(None)),
+            sqlite_admissions: Default::default(),
         }
     }
 
@@ -1139,6 +1160,7 @@ impl PluginStore {
             backend: PluginStoreBackend::Sqlite(pool),
             config_projection: None,
             volatile_store: Arc::new(std::sync::RwLock::new(None)),
+            sqlite_admissions: Default::default(),
         }
     }
 
@@ -1147,6 +1169,7 @@ impl PluginStore {
             backend: PluginStoreBackend::Postgres(pool),
             config_projection: None,
             volatile_store: Arc::new(std::sync::RwLock::new(None)),
+            sqlite_admissions: Default::default(),
         }
     }
 
@@ -1281,6 +1304,32 @@ impl PluginStore {
         expected_revision: Option<i64>,
         resets: &[ProviderReset],
     ) -> Result<(), PluginStorageError> {
+        self.install_authorized(next, expected_revision, resets, None)
+            .await
+    }
+
+    /// Commits a same-origin, strictly higher market version without resetting
+    /// data. SQL backends recheck policy revision, authorization, source trust
+    /// and channel in the installation transaction. The caller must hold the
+    /// manager settings lock for the memory backend. A stale authorization or
+    /// installation returns `Changed` without modifying the installed package.
+    pub(crate) async fn install_automatic(
+        &self,
+        next: &InstalledPlugin,
+        expected_revision: Option<i64>,
+        automatic: &AutomaticInstall<'_>,
+    ) -> Result<(), PluginStorageError> {
+        self.install_authorized(next, expected_revision, &[], Some(automatic))
+            .await
+    }
+
+    async fn install_authorized(
+        &self,
+        next: &InstalledPlugin,
+        expected_revision: Option<i64>,
+        resets: &[ProviderReset],
+        automatic: Option<&AutomaticInstall<'_>>,
+    ) -> Result<(), PluginStorageError> {
         let volatile = self.volatile_store();
         let guard = match &volatile {
             Some(store) => Some(store.lock().await),
@@ -1297,7 +1346,9 @@ impl PluginStore {
             .config_projection
             .as_ref()
             .map(|projection| projection.begin());
-        let result = self.install_inner(next, expected_revision, resets).await;
+        let result = self
+            .install_inner(next, expected_revision, resets, automatic)
+            .await;
         if result.is_ok()
             && let Some(guard) = &guard
         {
@@ -1328,11 +1379,30 @@ impl PluginStore {
         next: &InstalledPlugin,
         expected_revision: Option<i64>,
         resets: &[ProviderReset],
+        automatic: Option<&AutomaticInstall<'_>>,
     ) -> Result<(), PluginStorageError> {
         macro_rules! install {
-    ($pool:expr, $lock:literal, $source:literal) => {{
+    ($pool:expr, $lock:literal, $source:literal, $settings:literal, $configuration_lock:expr) => {{
         let mut tx = $pool.begin_write().await.map_err(storage_error)?;
         sqlx::query($lock).execute(&mut *tx).await.map_err(storage_error)?;
+        if let Some(automatic) = automatic {
+            let settings: Vec<(String, String)> = sqlx::query_as($settings)
+                .fetch_all(&mut *tx).await.map_err(storage_error)?;
+            automatic.validate_settings(&settings)?;
+            if next.origin.is_none() || !resets.is_empty() {
+                return Err(PluginStorageError::Changed);
+            }
+            // PostgreSQL 的普通配置写入不取插件门锁；表级共享锁也覆盖新建与改绑。
+            // SQLite 的 begin_write 已排除所有并发写入。
+            if let Some(lock) = $configuration_lock {
+                sqlx::query(lock).execute(&mut *tx).await.map_err(storage_error)?;
+            }
+            let providers: Vec<(String, Option<String>, i64)> = sqlx::query_as("SELECT id, vendor, revision FROM providers")
+                .fetch_all(&mut *tx).await.map_err(storage_error)?;
+            automatic.validate_providers(providers.iter().map(|(id, vendor, revision)| {
+                (id.as_str(), vendor.as_deref(), *revision)
+            }))?;
+        }
         if let Some(origin) = parse_install_origin(next)? {
             let source: Option<(String, String, String, i64, bool)> = sqlx::query_as($source)
                 .bind(&origin.source_id).fetch_optional(&mut *tx).await.map_err(storage_error)?;
@@ -1340,6 +1410,11 @@ impl PluginStore {
                 return Err(PluginStorageError::Changed);
             };
             let source: crate::plugin::marketplace::PluginSourceSummary = serde_json::from_str(&json).map_err(|_| PluginStorageError::Storage)?;
+            if let Some(automatic) = automatic {
+                let previous: Option<InstalledPlugin> = sqlx::query_as("SELECT vendor_id, version, source, descriptor, digest, revision, data_epoch, installed_at, origin FROM vendor_plugins WHERE vendor_id=$1")
+                    .bind(&next.vendor_id).fetch_optional(&mut *tx).await.map_err(storage_error)?;
+                automatic.validate_install(next, previous.as_ref(), &source)?;
+            }
             if !enabled || revision != origin.trust_revision || repository_id != origin.repository_id.to_string()
                 || fingerprint != origin.public_key_fingerprint {
                 return Err(PluginStorageError::Changed);
@@ -1502,17 +1577,21 @@ impl PluginStore {
             }
         match &self.backend {
             PluginStoreBackend::Memory(store) => {
-                install_memory(store, next, expected_revision, resets).await
+                install_memory(store, next, expected_revision, resets, automatic).await
             }
             PluginStoreBackend::Sqlite(pool) => install!(
                 pool,
                 "UPDATE vendor_atomic_revision SET revision=revision WHERE id=1",
-                "SELECT repository_id, fingerprint, source_json, trust_revision, enabled FROM vendor_plugin_sources WHERE id=$1"
+                "SELECT repository_id, fingerprint, source_json, trust_revision, enabled FROM vendor_plugin_sources WHERE id=$1",
+                "SELECT name, value FROM settings WHERE name='vendor_plugin_auto_update_revision'",
+                None::<&str>
             ),
             PluginStoreBackend::Postgres(pool) => install!(
                 pool,
                 "SELECT pg_advisory_xact_lock(7342179085017261)",
-                "SELECT repository_id, fingerprint, source_json, trust_revision, enabled FROM vendor_plugin_sources WHERE id=$1 FOR UPDATE"
+                "SELECT repository_id, fingerprint, source_json, trust_revision, enabled FROM vendor_plugin_sources WHERE id=$1 FOR UPDATE",
+                "SELECT name, value FROM settings WHERE name='vendor_plugin_auto_update_revision' FOR UPDATE",
+                Some("LOCK TABLE providers IN SHARE MODE")
             ),
         }
     }
@@ -1952,131 +2031,31 @@ impl PluginStore {
             .await
     }
 
-    /// Atomically fork an atomic state lineage/lease and insert the corresponding
-    /// `prompt_admissions` row in a single SQLite/PostgreSQL write transaction.
-    /// Returns `Ok(false)` on the in-memory backend so callers can use the
-    /// standalone two-step path.
-    #[allow(clippy::too_many_arguments)]
+    /// SQL-only: fork the prompt's lineage, establish its lease and insert the prompt
+    /// atomically. Returns the owned prompt and lease only after commit. A stale
+    /// epoch/checkpoint, duplicate lease or failed insertion aborts this fork.
     pub(crate) async fn fork_atomic_state_and_insert_prompt_admission(
         &self,
-        principal: &str,
-        admission_id: &str,
-        parent_checkpoint: Option<&str>,
-        lease: &str,
+        parent_checkpoint: Option<String>,
+        lease: String,
         expected_epoch: i64,
-        prompt_admission: &crate::storage::PromptAdmission,
-    ) -> anyhow::Result<bool> {
-        macro_rules! fork_and_insert {
-            ($pool:expr, $lock:literal, $pg:expr, $insert_fn:path) => {{
-                let mut tx = $pool.begin_write().await?;
-                sqlx::query($lock).execute(&mut *tx).await?;
-                let epoch_sql = if $pg {
-                    "SELECT epoch FROM prompt_admission_epoch WHERE id=1 FOR SHARE"
-                } else {
-                    "SELECT epoch FROM prompt_admission_epoch WHERE id=1"
-                };
-                let current_epoch: i64 = sqlx::query_scalar(epoch_sql).fetch_one(&mut *tx).await?;
-                if expected_epoch != current_epoch {
-                    return Err(PluginStorageError::StaleOperation.into());
-                }
-                if $pg {
-                    sqlx::query(
-                        "SELECT pg_advisory_xact_lock(hashtext('lineage:' || $1),hashtext($2))",
-                    )
-                    .bind(principal)
-                    .bind(admission_id)
-                    .execute(&mut *tx)
-                    .await?;
-                }
-                let exists: Option<i64> = sqlx::query_scalar(
-                    "SELECT CAST(1 AS BIGINT) FROM vendor_atomic_lineages WHERE principal=$1 AND admission_id=$2",
-                )
-                .bind(principal)
-                .bind(admission_id)
-                .fetch_optional(&mut *tx)
-                .await?;
-                if exists.is_none() {
-                    let mut boundary_head: Option<String> = None;
-                    let mut model_turn_cursor: Option<String> = None;
-                    let mut branched = false;
-                    if let Some(parent) = parent_checkpoint {
-                        let found: Option<(Option<String>, Option<String>, i64)> = sqlx::query_as(
-                            "UPDATE vendor_atomic_checkpoints SET fork_count=fork_count+1 WHERE principal=$1 AND checkpoint_id=$2 RETURNING boundary_head, model_turn_cursor, fork_count",
-                        )
-                        .bind(principal)
-                        .bind(parent)
-                        .fetch_optional(&mut *tx)
-                        .await?;
-                        let (head, cursor, fork_count) =
-                            found.ok_or(PluginStorageError::StaleOperation)?;
-                        boundary_head = head;
-                        model_turn_cursor = cursor;
-                        branched = fork_count > 1;
-                        sqlx::query(
-                            "INSERT INTO vendor_atomic_cells(vendor_id,provider_id,principal,admission_id,cell_key,revision,payload,journal_head) SELECT vendor_id,provider_id,principal,$3,cell_key,revision,payload,journal_head FROM vendor_atomic_checkpoint_cells WHERE principal=$1 AND checkpoint_id=$2",
-                        )
-                        .bind(principal)
-                        .bind(parent)
-                        .bind(admission_id)
-                        .execute(&mut *tx)
-                        .await?;
-                    }
-                    sqlx::query(
-                        "INSERT INTO vendor_atomic_lineages(principal,admission_id,created_at_ms,history_epoch,boundary_head,model_turn_cursor,branched) VALUES($1,$2,$3,$4,$5,$6,$7)",
-                    )
-                    .bind(principal)
-                    .bind(admission_id)
-                    .bind(chrono::Utc::now().timestamp_millis())
-                    .bind(current_epoch)
-                    .bind(boundary_head)
-                    .bind(model_turn_cursor)
-                    .bind(branched)
-                    .execute(&mut *tx)
-                    .await?;
-                } else {
-                    let lineage_epoch: i64 = sqlx::query_scalar(
-                        "SELECT history_epoch FROM vendor_atomic_lineages WHERE principal=$1 AND admission_id=$2",
-                    )
-                    .bind(principal)
-                    .bind(admission_id)
-                    .fetch_one(&mut *tx)
-                    .await?;
-                    if lineage_epoch != current_epoch {
-                        return Err(PluginStorageError::StaleOperation.into());
-                    }
-                }
-                let inserted = sqlx::query(
-                    "INSERT INTO vendor_atomic_leases(principal,admission_id,lease_id,expires_at_ms) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING",
-                )
-                .bind(principal)
-                .bind(admission_id)
-                .bind(lease)
-                .bind(chrono::Utc::now().timestamp_millis() + 120_000)
-                .execute(&mut *tx)
-                .await?
-                .rows_affected();
-                if inserted != 1 {
-                    return Err(PluginStorageError::StaleOperation.into());
-                }
-                $insert_fn(&mut tx, prompt_admission, expected_epoch, false).await?;
-                tx.commit().await?;
-                Ok(true)
-            }};
-        }
+        prompt: crate::storage::PromptAdmission,
+    ) -> anyhow::Result<(crate::storage::PromptAdmission, String)> {
+        let job = admission::Admission {
+            prompt,
+            parent_checkpoint,
+            lease,
+            expected_epoch,
+        };
         match &self.backend {
-            PluginStoreBackend::Memory(_) => Ok(false),
-            PluginStoreBackend::Sqlite(pool) => fork_and_insert!(
-                pool,
-                "UPDATE vendor_atomic_revision SET revision=revision WHERE id=1",
-                false,
-                crate::storage::sqlite::prompt_admissions::insert_in_tx
-            ),
-            PluginStoreBackend::Postgres(pool) => fork_and_insert!(
-                pool,
-                "SELECT pg_advisory_xact_lock_shared(7342179085017261)",
-                true,
-                crate::storage::postgres::prompt_admissions::insert_in_tx
-            ),
+            PluginStoreBackend::Memory(_) => anyhow::bail!("atomic prompt admission requires SQL"),
+            PluginStoreBackend::Sqlite(pool) => self.sqlite_admissions.submit(pool, job).await,
+            PluginStoreBackend::Postgres(pool) => {
+                let mut tx = pool.begin_write().await?;
+                job.write_postgres(&mut tx).await?;
+                tx.commit().await?;
+                Ok((job.prompt, job.lease))
+            }
         }
     }
 
@@ -2833,11 +2812,7 @@ impl PluginStore {
         }
     }
 
-    pub(crate) async fn recovered(
-        &self,
-        provider_id: &str,
-        kind: &str,
-    ) -> Result<(), PluginStorageError> {
+    pub async fn recovered(&self, provider_id: &str, kind: &str) -> Result<(), PluginStorageError> {
         const SQL: &str = "DELETE FROM vendor_data_recovery WHERE provider_id=$1 AND data_kind=$2";
         match &self.backend {
             PluginStoreBackend::Memory(store) => {

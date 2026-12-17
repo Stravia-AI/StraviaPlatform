@@ -10,8 +10,9 @@ use axum::routing::{delete, get, post};
 use axum::{Extension, Json};
 use futures::stream;
 use std::{convert::Infallible, sync::Arc};
+use stravia_admin::GatewayAdminExt;
+use stravia_admin::identity::AdminSession;
 use stravia_core::Gateway;
-use stravia_core::admin::identity::AdminSession;
 use stravia_core::plugin::ConfirmPluginUpdate;
 use stravia_core::plugin::marketplace::{MarketError, PreviewInstallRequest};
 
@@ -69,6 +70,7 @@ struct PreviewIdInput {
 struct SourcePatchInput {
     enabled: Option<bool>,
     include_prerelease: Option<bool>,
+    auto_update: Option<bool>,
 }
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -133,7 +135,13 @@ async fn patch_source(
 ) -> Response {
     let result = gw
         .marketplace
-        .patch_source(&id, input.enabled, input.include_prerelease)
+        .patch_source(
+            &gw,
+            &id,
+            input.enabled,
+            input.include_prerelease,
+            input.auto_update,
+        )
         .await;
     if let Ok(source) = &result
         && source.enabled

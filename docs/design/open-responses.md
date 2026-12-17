@@ -181,6 +181,8 @@ Gemini 工具结果要求对象时，标量或数组业务值由 `{"result": …
 
 媒体按合法原生载体逐项编码。支持的 PDF 或纯文本可使用文件或 inline data；标准 Messages 不制造音频 block。无法表达的附件不会被 stringify 后冒充等价输入，也不因此删除同消息的正文。
 
+Responses 用户消息及工具调用结果可包含 `input_audio`。每段录音二选一：`audio_url` 使用 Base64 Data URL（WAV、MP3、M4A、WebM 或 Ogg，不接受外部链接），或用 `file_id` 引用目标账户有权访问的文件。供应商文件 ID 不会自动上传或跨账户迁移。OpenAI 与 Codex 目标均需要选择支持音频的模型；Chat Completions 目标只能接收内联 WAV、MP3。
+
 ### Gemini 3+ 工具历史导入
 
 只有官方 Gemini HTTPS `generativelanguage.googleapis.com` 的 `/v1beta/models/…:generateContent` / `:streamGenerateContent` 和 Antigravity 默认原生端点可在 Gemini 3+（`gemini-<major>-…` / `gemini-<major>.<minor>-…`，`major >= 3`，含 Gemini 3 / 3.x / 4 及后续数字主版本）公开模型上使用 `skip_thought_signature_validator`。
@@ -197,6 +199,14 @@ Gemini 工具结果要求对象时，标量或数组业务值由 `{"result": …
 
 客户端收到标准流及**恰好一个**已完成的原生 compaction item；由客户端决定保留窗口，不合成 `response.compaction` 资源。
 `response.output_item.done` 的完整条目可作为权威状态，即使后续 Codex `response.completed.output` 不重复；若终态给出相同索引，两者必须一致。截断、拒绝、重复状态、未完成输出都不登记为成功。
+
+### omp 客户端
+
+在「接入客户端 → omp」选择 API Key。桌面端确认后会安装可执行扩展 `~/.omp/agent/extensions/stravia.js` 和凭据文件 `~/.omp/agent/stravia.json`。Web 端下载相同的两个文件，在运行 omp 的机器上备份后安装。凭据文件和备份仅限本人读取，不要分享。升级旧静态接入时，仅移除 `~/.omp/agent/models.yml` 中确认由 Stravia 生成、未经修改的 `providers.stravia`。不能确认时先手动核对，不要覆盖同名配置。只升级扩展时保留凭据文件。
+
+omp 19.5.1 通过 `GET /omp/models`（Bearer API Key）刷新对话路由与已授权生图路由清单（生图清单同时受项目媒体生成「图片」开关门控），不改当前或默认模型。若目录暂未更新，可运行 `omp models refresh`。首选压缩模型只对 Stravia 对话生效。omp 先选择压缩方法；合格的同提供方模型可参与原生压缩，`soft` 可用首选模型生成文本摘要。首选不可用时，其他候选可能接收历史并产生费用。
+
+联网搜索与生图分别接管 `web_search`、`generate_image`，也能在其他对话服务下使用。查询、提示词和工作区参考图会发送给 Stravia，调用计入所选 Key，结果可能被当前对话服务接收。搜索跟随[项目的搜索绑定](web-search.md)，[生图](media-generation.md#客户端直连-api)受项目媒体生成「图片」开关门控，由对话模型在调用时从 `/omp/models` 返回的已授权生图路由中选择 `model`，结果保存在本机临时目录。两者不改变透明注入或其他工具的选路。
 
 ### Inline 控制
 

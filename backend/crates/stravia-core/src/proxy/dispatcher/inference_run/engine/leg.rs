@@ -394,6 +394,7 @@ impl ModelLegConsume {
             observer,
         } = env;
         run.set_tool_feedback_enabled(turn.tool_feedback_enabled);
+        run.select_generate_scope(turn.generate_scope);
         projection.begin_model_leg(
             super::thinking_carrier_facts(ingress, turn.route.egress),
             run.exposed_tool_names()
@@ -811,6 +812,7 @@ impl ModelLegConsume {
                 &self.completion,
                 ledger,
                 Arc::make_mut(request),
+                &mut env.generation.marker_projection,
                 run,
                 phase,
                 ops,
@@ -828,6 +830,10 @@ impl ModelLegConsume {
             // 隐藏轮已完成自己的受栅栏写入；仍保留轻量结果 fence，确保最终
             // Generation Chain 不会在中途发生不兼容更新后收录旧代输出。
             env.generation.vendor_publications.push(publication);
+        }
+        // 平台活动已交付。无论下一段由模型还是请求 Hook 直接生成，索引都从头开始。
+        if let LegOps::Live(live) = ops {
+            live.delivery.begin_output_segment();
         }
         match acquire_followup_model_turn(FollowupLeg {
             executor: env.executor,
@@ -1166,6 +1172,7 @@ mod tests {
                     ingress: INGRESS,
                     transport: stravia_runtime_contract::hook::TransportKind::Http,
                     principal: principal.clone(),
+                    project_id: crate::db::models::DEFAULT_PROJECT_ID.to_owned(),
                     transparent_injections: None,
                     cancellation: stravia_runtime_contract::CancellationToken::new(),
                     inherited_media_turns: Vec::new(),
@@ -1201,6 +1208,7 @@ mod tests {
             compaction_source_generation_id: None,
             vendor_publications: Vec::new(),
             initial_lineage: None,
+            marker_projection: Default::default(),
         };
         LegFixture {
             gateway,

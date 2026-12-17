@@ -335,13 +335,51 @@ export async function logout(): Promise<void> {
   await decodeAdmin<void>(response)
 }
 
-export async function changeCredentials(currentPassword: string, username: string, password: string): Promise<void> {
-  const response = await authenticatedFetch('/auth/credentials', {
-    method: 'PUT',
-    headers: unsafeHeaders(true),
-    body: JSON.stringify({ current_password: currentPassword, username, password }),
-  })
-  await decodeAdmin<void>(response)
+export interface CredentialChangeInput {
+  currentPassword: string
+  username?: string
+  password?: string
+}
+
+export interface CredentialChangeResult {
+  username?: string | null
+  sessions_revoked: boolean
+}
+
+async function isSessionExpiredUnauthorized(response: Response): Promise<boolean> {
+  try {
+    const payload = (await response.clone().json()) as { code?: unknown; error?: unknown }
+    const code =
+      typeof payload?.code === 'string' ? payload.code : typeof payload?.error === 'string' ? payload.error : ''
+    return code !== 'invalid_credentials'
+  } catch {
+    return true
+  }
+}
+
+/**
+ * Updates the signed-in account's username, password, or both after verifying `currentPassword`.
+ *
+ * A `401 invalid_credentials` response indicates an incorrect current password and is surfaced to
+ * the caller without triggering a session refresh or `/login` redirect.
+ */
+export async function changeCredentials(input: CredentialChangeInput): Promise<CredentialChangeResult> {
+  const body: Record<string, string> = { current_password: input.currentPassword }
+  if (input.username !== undefined) body.username = input.username
+  if (input.password !== undefined) body.password = input.password
+  const init: RequestInit = { method: 'PUT', headers: unsafeHeaders(true), body: JSON.stringify(body) }
+  let response = await rawFetch('/auth/credentials', init)
+  if (response.status === 401 && (await isSessionExpiredUnauthorized(response))) {
+    if (
+      !(await renewAuthentication()) ||
+      ((response = await rawFetch('/auth/credentials', init)).status === 401 &&
+        (await isSessionExpiredUnauthorized(response)))
+    ) {
+      if (window.location.pathname !== '/login') authenticationRequired()
+    }
+  }
+  if (response.status === 204) return { sessions_revoked: true }
+  return decodeAdmin<CredentialChangeResult>(response)
 }
 
 export async function claimSetup(token: string): Promise<void> {

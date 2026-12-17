@@ -1108,11 +1108,11 @@ async fn history_clear_fences_inflight_admissions(fx: Fixture) {
     let atomic = &fx.maintenance.atomic_state;
     let principal = "retention-owner".to_owned();
     let stale_epoch = store.history_epoch().await.unwrap();
-    let pending_id = uuid::Uuid::new_v4();
+    let pending_id = stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
     let pending = AtomicLeaseGuard::fork_at_epoch(
         atomic.clone(),
         principal.clone(),
-        pending_id,
+        pending_id.clone(),
         None,
         stale_epoch,
     )
@@ -1124,16 +1124,21 @@ async fn history_clear_fences_inflight_admissions(fx: Fixture) {
     fx.maintenance.clear_history().await.unwrap();
     assert!(
         store
-            .insert_at_epoch(&admission(&pending_id.to_string(), None, 1), stale_epoch)
+            .insert_at_epoch(&admission(&pending_id, None, 1), stale_epoch)
             .await
             .is_err()
     );
-    assert!(pending.checkpoint(uuid::Uuid::new_v4()).await.is_err());
+    assert!(
+        pending
+            .checkpoint(&stravia_runtime_contract::identifier::GenerationChainId::new())
+            .await
+            .is_err()
+    );
     assert!(
         AtomicLeaseGuard::fork_at_epoch(
             atomic.clone(),
             principal.clone(),
-            uuid::Uuid::new_v4(),
+            stravia_runtime_contract::identifier::GenerationChainId::new().into_string(),
             None,
             stale_epoch,
         )
@@ -1143,16 +1148,24 @@ async fn history_clear_fences_inflight_admissions(fx: Fixture) {
 
     let current_epoch = store.history_epoch().await.unwrap();
     assert_ne!(current_epoch, stale_epoch);
-    let fresh_id = uuid::Uuid::new_v4();
-    let fresh =
-        AtomicLeaseGuard::fork_at_epoch(atomic.clone(), principal, fresh_id, None, current_epoch)
-            .await
-            .unwrap();
+    let fresh_id = stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
+    let fresh = AtomicLeaseGuard::fork_at_epoch(
+        atomic.clone(),
+        principal,
+        fresh_id.clone(),
+        None,
+        current_epoch,
+    )
+    .await
+    .unwrap();
     store
-        .insert_at_epoch(&admission(&fresh_id.to_string(), None, 1), current_epoch)
+        .insert_at_epoch(&admission(&fresh_id, None, 1), current_epoch)
         .await
         .unwrap();
-    fresh.checkpoint(uuid::Uuid::new_v4()).await.unwrap();
+    fresh
+        .checkpoint(&stravia_runtime_contract::identifier::GenerationChainId::new())
+        .await
+        .unwrap();
     assert!(
         store
             .get("retention-owner", &fresh_id.to_string())
@@ -1971,9 +1984,9 @@ async fn nothing_is_left_behind_once_every_floor_has_passed(fx: Fixture) {
         "interaction_observations",
         "inference_run_observations",
         "observation_events",
-        "observation_blocks",
+        "observation_events WHERE item_ordinal IS NOT NULL",
         "observation_event_contents",
-        "observation_tool_results",
+        "observation_event_contents WHERE tool_id IS NOT NULL",
     ] {
         assert!(
             fx.count(table).await > 0,
@@ -2001,9 +2014,7 @@ async fn nothing_is_left_behind_once_every_floor_has_passed(fx: Fixture) {
         "inference_run_observations",
         "rejected_request_observations",
         "observation_events",
-        "observation_blocks",
         "observation_event_contents",
-        "observation_tool_results",
         "contents",
         "content_scopes",
     ]

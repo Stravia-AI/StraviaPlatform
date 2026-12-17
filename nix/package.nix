@@ -41,9 +41,9 @@ let
 
       [[package]]
       name = "rustls"
-      version = "0.23.46"
+      version = "0.23.48"
       source = "registry+https://github.com/rust-lang/crates.io-index"
-      checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
+      checksum = "86c8de8f13bac4bb046743409c751e2343621c0293a805c143ede57c5c95c3f8"
 
       [[package]]
       name = "rama-http-core"
@@ -59,9 +59,9 @@ let
 
       [[package]]
       name = "TinyUFO"
-      version = "0.9.0"
+      version = "0.9.1"
       source = "registry+https://github.com/rust-lang/crates.io-index"
-      checksum = "ec216270884504fd1df6bd4fb1cbf5086813883f1de411c4ed0b1df9a791b27b"
+      checksum = "72518a72324e6fefaa2d456e4ac4ff950c02f12e885e1ff5aab32c8549fc518d"
     '';
   };
 
@@ -165,6 +165,9 @@ let
 
   coreCrateDirs = [
     "backend/crates/stravia-core"
+    "backend/crates/stravia-admin"
+    "backend/crates/stravia-worker"
+    "backend/crates/stravia-observation"
     "backend/crates/stravia-protocol-contract"
     "backend/crates/stravia-runtime-contract"
     "backend/crates/stravia-worker-contract"
@@ -503,9 +506,9 @@ let
         runHook preBuild
         # 保持与 stravia-devtools/src/bin/build_vendors.rs 相同的两批构建与环境变量清理，避免 feature 合并漂移。
         env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS \
-          cargo build --locked --offline --release --lib --target wasm32-wasip2 -p stravia-vendor-base
+          cargo build --locked --offline --profile wasm-release --lib --target wasm32-wasip2 -p stravia-vendor-base
         env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS \
-          cargo build --locked --offline --release --lib --target wasm32-wasip2 ${extraVendorArgs}
+          cargo build --locked --offline --profile wasm-release --lib --target wasm32-wasip2 ${extraVendorArgs}
         runHook postBuild
       '';
       installPhase = ''
@@ -578,9 +581,9 @@ let
         runHook preBuild
         # base 必须独立构建，避免与其余插件合并 Cargo feature 图导致摘要不一致。
         env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS \
-          cargo build --locked --offline --release --lib --target wasm32-wasip2 -p stravia-vendor-base
+          cargo build --locked --offline --profile wasm-release --lib --target wasm32-wasip2 -p stravia-vendor-base
         env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS \
-          cargo build --locked --offline --release --lib --target wasm32-wasip2 ${extraVendorArgs}
+          cargo build --locked --offline --profile wasm-release --lib --target wasm32-wasip2 ${extraVendorArgs}
         runHook postBuild
       '';
       installPhase = ''
@@ -592,7 +595,7 @@ let
         out_dir = pathlib.Path(sys.argv[1])
         version = sys.argv[2]
         components = json.loads(sys.argv[3])
-        wasm_dir = pathlib.Path("target/wasm32-wasip2/release")
+        wasm_dir = pathlib.Path("target/wasm32-wasip2/wasm-release")
         records = []
         for entry in components:
             vendor_id = entry["id"]
@@ -713,7 +716,12 @@ rustStdenv.mkDerivation (
       export CARGO_BUILD_JOBS="$NIX_BUILD_CORES"
       mkdir -p "$CARGO_HOME"
       runHook preBuild
-      cargo build --locked --offline ${cargoProfileFlag} -p stravia-server --bin stravia-server --features bundled-vendors
+      ${
+        if cargoProfile == "release" then
+          ''cargo rustc --locked --offline --release -p stravia-server --bin stravia-server --features bundled-vendors -- -C link-arg=-Wl,--icf=safe -C link-arg=-Wl,--pack-dyn-relocs=relr''
+        else
+          ''cargo build --locked --offline ${cargoProfileFlag} -p stravia-server --bin stravia-server --features bundled-vendors''
+      }
       runHook postBuild
     '';
     installPhase = ''

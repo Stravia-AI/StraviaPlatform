@@ -10,18 +10,18 @@ use std::collections::HashSet;
 use axum::http::{HeaderMap, header};
 use chrono::{NaiveDateTime, Utc};
 
-use crate::db::models::{RouteConfig, TransparentInjection, TransparentInjectionSet};
+use crate::db::models::RouteConfig;
 use crate::error::{AccessDenial, AuthFailure, GatewayError};
-use crate::storage::traits::{ApiKeyAccessRecord, AuthAccessStore};
+use crate::storage::traits::{ApiKeyAccessRecord, AuthAccessStore, ProjectAccessRecord};
 
 /// A normalized client credential. Its secret is intentionally opaque and is
 /// never exposed through formatting traits or typed outcomes.
-pub(crate) struct ClientCredential {
+pub struct ClientCredential {
     secret: Option<String>,
 }
 
 impl ClientCredential {
-    pub(crate) fn from_secret(secret: Option<String>) -> Self {
+    pub fn from_secret(secret: Option<String>) -> Self {
         Self {
             secret: secret.and_then(|s| {
                 let trimmed = s.trim();
@@ -63,51 +63,52 @@ pub(crate) struct ModelAccessGrant {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AuthenticatedPrincipal {
+    pub(crate) injections: EffectiveInjections,
     pub(crate) principal: stravia_runtime_contract::Principal,
     pub(crate) api_key_name: String,
+    pub(crate) project_id: String,
+    pub(crate) project_name: String,
     pub(crate) rpm_limit: Option<i32>,
     /// Display-currency nanos; `None` means unlimited.
     pub(crate) spend_limit_nanos: Option<i64>,
+    pub(crate) project_rpm_limit: Option<i32>,
+    /// Display-currency nanos; `None` means unlimited.
+    pub(crate) project_spend_limit_nanos: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct EffectiveInjections {
     pub(crate) enabled: bool,
-    selections: TransparentInjectionSet,
+    history_recall: bool,
 }
 
-impl EffectiveInjections {
-    pub(crate) fn contains(&self, injection: TransparentInjection) -> bool {
-        self.enabled && self.selections.contains(injection)
+impl From<&ApiKeyAccessRecord> for EffectiveInjections {
+    fn from(key: &ApiKeyAccessRecord) -> Self {
+        Self {
+            enabled: key.transparent_injection_enabled,
+            history_recall: key.history_recall_enabled,
+        }
     }
 }
 
 impl From<EffectiveInjections> for stravia_runtime_contract::hook::TransparentInjectionSnapshot {
     fn from(value: EffectiveInjections) -> Self {
-        Self {
-            enabled: value.enabled,
-            web_search: value.selections.contains(TransparentInjection::WebSearch),
-            media_understanding: value
-                .selections
-                .contains(TransparentInjection::MediaUnderstanding),
-            media_generation: value
-                .selections
-                .contains(TransparentInjection::MediaGeneration),
-            history_recall: value
-                .selections
-                .contains(TransparentInjection::HistoryRecall),
+        if value.enabled {
+            Self::enabled(value.history_recall)
+        } else {
+            Self::default()
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum VisibleModels {
+pub enum VisibleModels {
     All,
     Restricted(HashSet<String>),
 }
 
 impl VisibleModels {
-    pub(crate) fn allows(&self, route_id: &str) -> bool {
+    pub fn allows(&self, route_id: &str) -> bool {
         match self {
             Self::All => true,
             Self::Restricted(bound_route_ids) => bound_route_ids.contains(route_id),
@@ -116,28 +117,28 @@ impl VisibleModels {
 }
 
 /// 一个 Key 的客户端模型目录视图：可见 Route 范围与透明注入授权。
-pub(crate) struct ModelCatalogAccess {
+pub struct ModelCatalogAccess {
+    pub project_id: String,
     visible_models: VisibleModels,
     injections: EffectiveInjections,
 }
 
 impl ModelCatalogAccess {
-    pub(crate) fn allows(&self, route_id: &str) -> bool {
+    pub fn allows(&self, route_id: &str) -> bool {
         self.visible_models.allows(route_id)
     }
 
-    pub(crate) fn media_understanding(&self) -> bool {
-        self.injections
-            .contains(TransparentInjection::MediaUnderstanding)
+    pub fn media_understanding(&self) -> bool {
+        self.injections.enabled
     }
 }
 
-pub(crate) struct Security<'a> {
+pub struct Security<'a> {
     auth: Option<&'a dyn AuthAccessStore>,
 }
 
 impl<'a> Security<'a> {
-    pub(crate) fn new(auth: Option<&'a dyn AuthAccessStore>) -> Self {
+    pub fn new(auth: Option<&'a dyn AuthAccessStore>) -> Self {
         Self { auth }
     }
 
@@ -152,12 +153,17 @@ impl<'a> Security<'a> {
         &self,
         credential: &ClientCredential,
     ) -> Result<AuthenticatedPrincipal, GatewayError> {
-        let (_, key) = self.authenticated_key(credential).await?;
+        let (_, key, project) = self.authenticated_key(credential).await?;
         Ok(AuthenticatedPrincipal {
+            injections: (&key).into(),
             principal: stravia_runtime_contract::Principal::new(key.id),
             api_key_name: key.name,
+            project_id: key.project_id,
+            project_name: project.name,
             rpm_limit: key.rpm_limit,
             spend_limit_nanos: key.spend_limit_nanos,
+            project_rpm_limit: project.rpm_limit,
+            project_spend_limit_nanos: project.spend_limit_nanos,
         })
     }
 
@@ -165,49 +171,66 @@ impl<'a> Security<'a> {
         &self,
         credential: &ClientCredential,
     ) -> Result<VisibleModels, GatewayError> {
-        let (auth, key) = self.authenticated_key(credential).await?;
-        if key.allow_all_models {
+        let (auth, key, project) = self.authenticated_key(credential).await?;
+        Self::visible_models_for_key(auth, &key, &project).await
+    }
+
+    /// Resolves the principal's Route scope once for a dynamically generated tool catalog.
+    pub(crate) async fn visible_models_for_principal(
+        &self,
+        principal: &stravia_runtime_contract::Principal,
+    ) -> Result<VisibleModels, GatewayError> {
+        let (key, project) = self.principal_key_and_project(principal).await?;
+        validate_project_state(&project)?;
+        validate_key_state(&key)?;
+        let auth = self.auth.ok_or_else(|| {
+            GatewayError::internal(anyhow::anyhow!("API key authentication is unavailable"))
+        })?;
+        Self::visible_models_for_key(auth, &key, &project).await
+    }
+
+    async fn visible_models_for_key(
+        auth: &dyn AuthAccessStore,
+        key: &ApiKeyAccessRecord,
+        project: &ProjectAccessRecord,
+    ) -> Result<VisibleModels, GatewayError> {
+        if project.allow_all_models {
             return Ok(VisibleModels::All);
         }
-        let bound_route_ids = auth
-            .list_bound_model_ids(&key.id)
-            .await
-            .map_err(auth_storage_error)?
-            .into_iter()
-            .collect();
-        Ok(VisibleModels::Restricted(bound_route_ids))
+        Ok(VisibleModels::Restricted(
+            auth.list_bound_model_ids(&key.id)
+                .await
+                .map_err(auth_storage_error)?
+                .into_iter()
+                .collect(),
+        ))
     }
 
     /// 一次 Key 查询同时给出模型可见范围与透明注入授权，供客户端模型目录使用。
-    pub(crate) async fn model_catalog_access(
+    pub async fn model_catalog_access(
         &self,
         credential: &ClientCredential,
     ) -> Result<ModelCatalogAccess, GatewayError> {
-        let (auth, key) = self.authenticated_key(credential).await?;
-        let visible_models = if key.allow_all_models {
-            VisibleModels::All
-        } else {
-            VisibleModels::Restricted(
-                auth.list_bound_model_ids(&key.id)
-                    .await
-                    .map_err(auth_storage_error)?
-                    .into_iter()
-                    .collect(),
-            )
-        };
+        let (auth, key, project) = self.authenticated_key(credential).await?;
+        let visible_models = Self::visible_models_for_key(auth, &key, &project).await?;
         Ok(ModelCatalogAccess {
+            injections: (&key).into(),
+            project_id: key.project_id,
             visible_models,
-            injections: EffectiveInjections {
-                enabled: key.transparent_injection_enabled,
-                selections: key.transparent_injections,
-            },
         })
     }
 
     async fn authenticated_key(
         &self,
         credential: &ClientCredential,
-    ) -> Result<(&'a dyn AuthAccessStore, ApiKeyAccessRecord), GatewayError> {
+    ) -> Result<
+        (
+            &'a dyn AuthAccessStore,
+            ApiKeyAccessRecord,
+            ProjectAccessRecord,
+        ),
+        GatewayError,
+    > {
         let raw_key = credential.secret().ok_or(GatewayError::Unauthorized {
             reason: AuthFailure::Missing,
         })?;
@@ -221,8 +244,16 @@ impl<'a> Security<'a> {
             .ok_or(GatewayError::Unauthorized {
                 reason: AuthFailure::Invalid,
             })?;
+        let project = auth
+            .find_project_by_id(&key.project_id)
+            .await
+            .map_err(auth_storage_error)?
+            .ok_or(GatewayError::Unauthorized {
+                reason: AuthFailure::Invalid,
+            })?;
+        validate_project_state(&project)?;
         validate_key_state(&key)?;
-        Ok((auth, key))
+        Ok((auth, key, project))
     }
 
     pub(crate) async fn authorize_principal_model(
@@ -230,15 +261,16 @@ impl<'a> Security<'a> {
         principal: &stravia_runtime_contract::Principal,
         model: &RouteConfig,
     ) -> Result<ModelAccessGrant, GatewayError> {
-        let key = self.principal_key(principal).await?;
-        self.authorize_key_model(&key, model).await
+        let (key, project) = self.principal_key_and_project(principal).await?;
+        self.authorize_key_model(&key, &project, model).await
     }
 
     pub(crate) async fn authorize_principal_capability(
         &self,
         principal: &stravia_runtime_contract::Principal,
     ) -> Result<ModelAccessGrant, GatewayError> {
-        let key = self.principal_key(principal).await?;
+        let (key, project) = self.principal_key_and_project(principal).await?;
+        validate_project_state(&project)?;
         validate_key_state(&key)?;
         Ok(ModelAccessGrant {
             api_key_id: Some(key.id),
@@ -246,42 +278,67 @@ impl<'a> Security<'a> {
         })
     }
 
+    /// 从同一条有效 Key 记录取得回看权限与项目，避免改绑时套用另一项目的授权。
+    pub(crate) async fn authorize_history_recall(
+        &self,
+        principal: &stravia_runtime_contract::Principal,
+    ) -> Result<String, GatewayError> {
+        let (key, project) = self.principal_key_and_project(principal).await?;
+        validate_project_state(&project)?;
+        validate_key_state(&key)?;
+        if !key.history_recall_enabled {
+            return Err(GatewayError::Forbidden {
+                reason: AccessDenial::Custom("History Recall is disabled for this API key.".into()),
+            });
+        }
+        Ok(key.project_id)
+    }
+
     /// Authorizes the principal’s Key and returns its effective injection selections.
     pub(crate) async fn authorize_transparent_injections(
         &self,
         principal: &stravia_runtime_contract::Principal,
     ) -> Result<EffectiveInjections, GatewayError> {
-        let key = self.principal_key(principal).await?;
+        let (key, project) = self.principal_key_and_project(principal).await?;
+        validate_project_state(&project)?;
         validate_key_state(&key)?;
-        Ok(EffectiveInjections {
-            enabled: key.transparent_injection_enabled,
-            selections: key.transparent_injections,
-        })
+        Ok((&key).into())
     }
 
-    async fn principal_key(
+    async fn principal_key_and_project(
         &self,
         principal: &stravia_runtime_contract::Principal,
-    ) -> Result<ApiKeyAccessRecord, GatewayError> {
+    ) -> Result<(ApiKeyAccessRecord, ProjectAccessRecord), GatewayError> {
         let id = principal.api_key_id();
         let Some(auth) = self.auth else {
             return Err(GatewayError::Unauthorized {
                 reason: AuthFailure::Invalid,
             });
         };
-        auth.find_api_key_by_id(id)
+        let key = auth
+            .find_api_key_by_id(id)
             .await
             .map_err(auth_storage_error)?
             .ok_or(GatewayError::Unauthorized {
                 reason: AuthFailure::Invalid,
-            })
+            })?;
+        let project = auth
+            .find_project_by_id(&key.project_id)
+            .await
+            .map_err(auth_storage_error)?
+            .ok_or(GatewayError::Unauthorized {
+                reason: AuthFailure::Invalid,
+            })?;
+        Ok((key, project))
     }
 
     async fn authorize_key_model(
         &self,
         key: &ApiKeyAccessRecord,
+        project: &ProjectAccessRecord,
         model: &RouteConfig,
     ) -> Result<ModelAccessGrant, GatewayError> {
+        validate_project_state(project)?;
         validate_key_state(key)?;
         let Some(auth) = self.auth else {
             return Err(GatewayError::Unauthorized {
@@ -304,6 +361,15 @@ impl<'a> Security<'a> {
     }
 }
 
+fn validate_project_state(project: &ProjectAccessRecord) -> Result<(), GatewayError> {
+    if !project.is_enabled {
+        return Err(GatewayError::Forbidden {
+            reason: AccessDenial::ProjectDisabled,
+        });
+    }
+    Ok(())
+}
+
 fn validate_key_state(key: &ApiKeyAccessRecord) -> Result<(), GatewayError> {
     if !key.is_enabled {
         return Err(GatewayError::Forbidden {
@@ -318,7 +384,7 @@ fn validate_key_state(key: &ApiKeyAccessRecord) -> Result<(), GatewayError> {
                 });
             }
             Ok(false) => {}
-            Err(()) => {
+            Err(_) => {
                 return Err(GatewayError::Unauthorized {
                     reason: AuthFailure::Invalid,
                 });
@@ -360,13 +426,12 @@ fn extract_api_key(headers: &HeaderMap) -> Option<String> {
     None
 }
 
-pub(crate) fn is_key_expired(expires_at: &str) -> Result<bool, ()> {
+pub fn is_key_expired(expires_at: &str) -> Result<bool, chrono::ParseError> {
     if let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(expires_at) {
         return Ok(parsed.with_timezone(&Utc) <= Utc::now());
     }
     NaiveDateTime::parse_from_str(expires_at, "%Y-%m-%d %H:%M:%S")
         .map(|parsed| parsed.and_utc() <= Utc::now())
-        .map_err(|_| ())
 }
 
 #[cfg(test)]
@@ -430,29 +495,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn web_search_authorization_returns_the_injection_grant() {
+    async fn transparent_injection_authorization_returns_enabled_flag() {
         let store = TestStore::valid();
         let grant = Security::new(Some(&store))
             .authorize_transparent_injections(&Principal::new("key-id"))
             .await
-            .expect("Web Search access");
+            .expect("transparent injection access");
 
-        assert!(grant.contains(super::TransparentInjection::WebSearch));
+        assert!(grant.enabled);
     }
 
     #[tokio::test]
-    async fn web_search_authorization_uses_selection_only_for_injection() {
+    async fn transparent_injection_authorization_respects_disabled_flag() {
         let mut store = TestStore::valid();
-        store.key.as_mut().expect("test key").transparent_injections =
-            super::TransparentInjectionSet::empty();
+        store
+            .key
+            .as_mut()
+            .expect("test key")
+            .transparent_injection_enabled = false;
 
         let grant = Security::new(Some(&store))
             .authorize_transparent_injections(&Principal::new("key-id"))
             .await
             .expect("valid principal");
-        assert!(!grant.contains(super::TransparentInjection::WebSearch));
-        assert!(grant.enabled);
+        assert!(!grant.enabled);
     }
+
     #[tokio::test]
     async fn capability_model_authorization_uses_platform_gate_not_direct_binding() {
         let mut store = TestStore::valid();
@@ -466,36 +534,9 @@ mod tests {
         assert_eq!(grant.api_key_id.as_deref(), Some("key-id"));
     }
 
-    #[tokio::test]
-    async fn media_injection_requires_the_master_and_media_selection() {
-        let mut store = TestStore::valid();
-        store.key.as_mut().expect("test key").transparent_injections =
-            super::TransparentInjectionSet::from_items([
-                super::TransparentInjection::MediaUnderstanding,
-            ]);
-        assert!(
-            Security::new(Some(&store))
-                .authorize_transparent_injections(&Principal::new("key-id"))
-                .await
-                .expect("valid principal")
-                .contains(super::TransparentInjection::MediaUnderstanding)
-        );
-
-        store
-            .key
-            .as_mut()
-            .expect("test key")
-            .transparent_injection_enabled = false;
-        assert!(
-            !Security::new(Some(&store))
-                .authorize_transparent_injections(&Principal::new("key-id"))
-                .await
-                .expect("valid principal")
-                .contains(super::TransparentInjection::MediaUnderstanding)
-        );
-    }
     struct TestStore {
         key: Option<ApiKeyAccessRecord>,
+        project: Option<crate::storage::traits::ProjectAccessRecord>,
         binding: bool,
         visible_model_ids: Vec<String>,
         fail_lookup: bool,
@@ -508,15 +549,23 @@ mod tests {
                 key: Some(ApiKeyAccessRecord {
                     id: "key-id".into(),
                     name: "Test key".into(),
+                    project_id: crate::db::models::DEFAULT_PROJECT_ID.into(),
                     is_enabled: true,
                     expires_at: None,
                     rpm_limit: None,
                     spend_limit_nanos: None,
+                    history_recall_enabled: false,
                     transparent_injection_enabled: true,
-                    transparent_injections: super::TransparentInjectionSet::from_items([
-                        super::TransparentInjection::WebSearch,
-                    ]),
+                }),
+                project: Some(crate::storage::traits::ProjectAccessRecord {
+                    id: crate::db::models::DEFAULT_PROJECT_ID.into(),
+                    name: "Default".into(),
+                    is_default: true,
+                    is_enabled: true,
+                    rpm_limit: None,
+                    spend_limit_nanos: None,
                     allow_all_models: false,
+                    feature_overrides_json: serde_json::json!({}),
                 }),
                 binding: true,
                 visible_model_ids: vec!["protected-model-id".into()],
@@ -548,12 +597,22 @@ mod tests {
             Ok(self.key.clone().filter(|key| key.id == id))
         }
 
+        async fn find_project_by_id(
+            &self,
+            id: &str,
+        ) -> anyhow::Result<Option<crate::storage::traits::ProjectAccessRecord>> {
+            if self.fail_lookup {
+                anyhow::bail!("lookup unavailable");
+            }
+            Ok(self.project.clone().filter(|project| project.id == id))
+        }
+
         async fn model_access_allowed(
             &self,
             _api_key_id: &str,
             _model_id: &str,
         ) -> anyhow::Result<bool> {
-            Ok(self.key.as_ref().is_some_and(|key| key.allow_all_models) || self.binding)
+            Ok(self.project.as_ref().is_some_and(|p| p.allow_all_models) || self.binding)
         }
 
         async fn list_bound_model_ids(&self, _api_key_id: &str) -> anyhow::Result<Vec<String>> {
@@ -567,8 +626,6 @@ mod tests {
     fn protected_model() -> RouteConfig {
         RouteConfig {
             purpose: Some(crate::db::models::RoutePurpose::Inference),
-            image_generation_bound: false,
-            speech_generation_bound: false,
             web_search_bound: false,
             id: "protected-model-id".into(),
             model_id: "protected-model".into(),
@@ -615,7 +672,11 @@ mod tests {
         );
 
         let mut allow_all = TestStore::valid();
-        allow_all.key.as_mut().expect("test key").allow_all_models = true;
+        allow_all
+            .project
+            .as_mut()
+            .expect("test project")
+            .allow_all_models = true;
         allow_all.visible_model_ids.clear();
         assert_eq!(
             Security::new(Some(&allow_all))
@@ -744,9 +805,9 @@ mod tests {
     async fn principal_model_authorization_allows_every_model_when_unrestricted() {
         let mut unrestricted = TestStore::valid();
         unrestricted
-            .key
+            .project
             .as_mut()
-            .expect("test key")
+            .expect("test project")
             .allow_all_models = true;
         unrestricted.binding = false;
         unrestricted.visible_model_ids.clear();
@@ -926,5 +987,20 @@ mod tests {
                 .expect("valid required Principal"),
             Principal::new("key-id")
         );
+
+        let mut project_disabled = TestStore::valid();
+        project_disabled
+            .project
+            .as_mut()
+            .expect("test project")
+            .is_enabled = false;
+        assert!(matches!(
+            Security::new(Some(&project_disabled))
+                .required_principal(&credential())
+                .await,
+            Err(GatewayError::Forbidden {
+                reason: AccessDenial::ProjectDisabled
+            })
+        ));
     }
 }

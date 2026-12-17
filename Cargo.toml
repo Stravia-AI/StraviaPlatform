@@ -1,21 +1,24 @@
 [workspace]
 resolver = "2"
 exclude = ["target/patch"]
-members = ["backend/crates/stravia-core", "backend/crates/stravia-devtools", "backend/apps/stravia-desktop", "backend/apps/stravia-server", "backend/crates/stravia-web-access", "backend/crates/stravia-web-access-contract", "backend/crates/stravia-protocol-contract", "backend/crates/stravia-runtime-contract", "backend/crates/stravia-worker-contract", "backend/crates/stravia-protocol-codec", "backend/crates/stravia-vendor-sdk", "backend/crates/stravia-vendor-platform", "backend/crates/stravia-vendor-runtime", "backend/crates/stravia-vendor-common", "backend/crates/stravia-vendor-base", "backend/crates/stravia-vendor-codex", "backend/crates/stravia-vendor-grok", "backend/crates/stravia-vendor-command-code", "backend/crates/stravia-vendor-devin", "backend/crates/stravia-vendor-opencode-free", "backend/crates/stravia-vendor-claudecode", "backend/crates/stravia-vendor-antigravity", "backend/crates/stravia-vendor-kiro", "backend/crates/stravia-media", "backend/crates/stravia-web-search", "backend/crates/stravia-credential-protection", "backend/crates/stravia-vendor-sdk/fixtures/capability-contract", "backend/crates/stravia-vendor-sdk/fixtures/lifecycle-contract", "backend/crates/stravia-vendor-sdk/fixtures/management-contract", "backend/crates/stravia-vendor-sdk/fixtures/manual-contract", "backend/crates/stravia-vendor-sdk/fixtures/net-1.0-compat", "backend/crates/stravia-vendor-sdk/fixtures/state-contract"]
+members = ["backend/crates/stravia-core", "backend/crates/stravia-admin", "backend/crates/stravia-worker", "backend/crates/stravia-observation", "backend/crates/stravia-devtools", "backend/apps/stravia-desktop", "backend/apps/stravia-server", "backend/crates/stravia-web-access", "backend/crates/stravia-web-access-contract", "backend/crates/stravia-protocol-contract", "backend/crates/stravia-runtime-contract", "backend/crates/stravia-worker-contract", "backend/crates/stravia-protocol-codec", "backend/crates/stravia-vendor-sdk", "backend/crates/stravia-vendor-platform", "backend/crates/stravia-vendor-runtime", "backend/crates/stravia-vendor-common", "backend/crates/stravia-vendor-base", "backend/crates/stravia-vendor-codex", "backend/crates/stravia-vendor-grok", "backend/crates/stravia-vendor-command-code", "backend/crates/stravia-vendor-devin", "backend/crates/stravia-vendor-opencode-free", "backend/crates/stravia-vendor-claudecode", "backend/crates/stravia-vendor-antigravity", "backend/crates/stravia-vendor-kiro", "backend/crates/stravia-media", "backend/crates/stravia-web-search", "backend/crates/stravia-credential-protection", "backend/crates/stravia-vendor-sdk/fixtures/capability-contract", "backend/crates/stravia-vendor-sdk/fixtures/lifecycle-contract", "backend/crates/stravia-vendor-sdk/fixtures/management-contract", "backend/crates/stravia-vendor-sdk/fixtures/manual-contract", "backend/crates/stravia-vendor-sdk/fixtures/net-1.0-compat", "backend/crates/stravia-vendor-sdk/fixtures/state-contract"]
 # 与 dev:server 保持相同的依赖特性图，避免裸 build 先构建桌面特性并集。
 default-members = ["backend/apps/stravia-server"]
 
 [workspace.metadata.patch]
-crates = ["rustls@0.23.46", "rama-http-core@0.4.0", "rama-http-types@0.4.0", "TinyUFO@0.9.0"]
+crates = ["rustls@0.23.48", "rama-http-core@0.4.0", "rama-http-types@0.4.0", "TinyUFO@0.9.1"]
 
 [workspace.package]
-version = "0.7.21"
+version = "0.8.0-beta.1"
 edition = "2024"
 rust-version = "1.99.0"
 license = "AGPL-3.0-only"
 
 [workspace.dependencies]
 stravia-core = { path = "backend/crates/stravia-core" }
+stravia-admin = { path = "backend/crates/stravia-admin" }
+stravia-worker = { path = "backend/crates/stravia-worker" }
+stravia-observation = { path = "backend/crates/stravia-observation" }
 stravia-protocol-contract = { path = "backend/crates/stravia-protocol-contract" }
 stravia-runtime-contract = { path = "backend/crates/stravia-runtime-contract" }
 stravia-worker-contract = { path = "backend/crates/stravia-worker-contract" }
@@ -32,54 +35,55 @@ stravia-web-access = { path = "backend/crates/stravia-web-access" }
 stravia-web-access-contract = { path = "backend/crates/stravia-web-access-contract" }
 tokio = { version = "1", default-features = false }
 axum = { version = "0.8", default-features = false }
-rmcp = { version = "=3.11.0", default-features = false }
-sse-stream = "=0.2.6"
-# 与桌面更新器统一 TLS/代理编译特性；运行时代理由客户端显式选择。
-reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "system-proxy", "socks"] }
+rmcp = { version = "=3.13.0", default-features = false }
+sse-stream = "=0.3.0"
+# 与桌面更新器统一 TLS/代理及压缩编译特性，避免 build/test/nextest 缓存撕裂；运行时代理由客户端显式选择。
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "system-proxy", "socks", "brotli", "deflate", "gzip", "zstd"] }
 reqwest-websocket = "0.6"
 cookie_store = { version = "=0.22.1", default-features = false }
 # 固定 Codex 使用的 RFC 7692 实现；不全局替换其他客户端的 WebSocket 依赖。
 tungstenite-deflate = { package = "tungstenite", git = "https://github.com/openai-oss-forks/tungstenite-rs", rev = "4fffad30fe373adbdcffab9545e9e9bf4f2fc19f", default-features = false, features = ["deflate", "handshake"] }
-tokio-tungstenite-deflate = { package = "tokio-tungstenite", git = "https://github.com/openai-oss-forks/tokio-tungstenite", rev = "0e5b2d73aa18dd9f0a50ee9ff199d5aef7594186", default-features = false }
+tokio-tungstenite-deflate = { package = "tokio-tungstenite", git = "https://github.com/openai-oss-forks/tokio-tungstenite", rev = "0e5b2d73aa18dd9f0a50ee9ff199d5aef7594186", default-features = false, features = ["handshake"] }
 async-compression = { version = "=0.4.54", default-features = false, features = ["tokio", "gzip", "zlib", "brotli", "zstd"] }
 tower-http = { version = "0.7.1", features = ["cors", "trace"] }
 sqlx = { package = "stravia-sql", path = "backend/crates/stravia-sql" }
 sqlx-native = { package = "sqlx", version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite-bundled", "postgres", "tls-rustls-aws-lc-rs", "migrate", "macros", "rust_decimal", "json"] }
 sqlx-core = { version = "=0.9.1", default-features = false }
 serde = { version = "1", features = ["derive", "rc"] }
-serde_json = "1"
+# 对齐 dev-dependencies（jsonschema）引入的 float_roundtrip，消除 build/test 外部依赖缓存撕裂。
+serde_json = { version = "1", features = ["float_roundtrip"] }
 semver = { version = "1", features = ["serde"] }
-wasmtime = { version = "=51.0.0", default-features = false, features = ["std", "runtime", "cranelift", "component-model", "component-model-async", "async", "parallel-compilation", "pooling-allocator"] }
+wasmtime = { version = "=51.0.1", default-features = false, features = ["std", "runtime", "cranelift", "component-model", "component-model-async", "async", "parallel-compilation", "pooling-allocator"] }
 # 复用 wasmtime parallel-compilation 已引入的 rayon，在临时线程池编译并在结束后退出线程归还内存。
 rayon = "1.12.0"
-wasmtime-wasi = { version = "=51.0.0", default-features = false, features = ["p2"] }
-wasmprinter = "=0.263.0"
-wat = "=1.263.0"
-serde-saphyr = "2"
+wasmtime-wasi = { version = "=51.0.1", default-features = false, features = ["p2"] }
+wasmprinter = "=0.264.0"
+wat = "=1.264.0"
+serde-saphyr = "3"
 json5 = "1"
 async-trait = "0.1"
-tracing = "0.1"
+tracing = { version = "0.1", features = ["release_max_level_debug"] }
 tracing-appender = "0.2"
 tracing-subscriber = "0.3"
-metrics = "0.24.2"
-metrics-exporter-prometheus = { version = "0.18.1", default-features = false }
-sysinfo = { version = "0.40.4", default-features = false, features = ["system"] }
-log = "0.4"
-uuid = { version = "1", features = ["v4", "serde"] }
+metrics = "0.25.1"
+metrics-exporter-prometheus = { version = "0.19.0", default-features = false }
+sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
+log = { version = "0.4", features = ["release_max_level_debug"] }
+uuid = { version = "1", features = ["v4", "v5", "v7", "serde"] }
 chrono = { version = "0.4", default-features = false }
-chrono-tz = { version = "0.10.4", features = ["case-insensitive"] }
-rust_decimal = { version = "1.42", features = ["serde-with-arbitrary-precision"] }
+jiff = { version = "0.2.46", default-features = false, features = ["std", "tzdb-bundle-always"] }
+rust_decimal = { version = "1.43", features = ["serde-with-arbitrary-precision"] }
 anyhow = "1"
 thiserror = "2"
 tokio-stream = "0.1"
 futures = { version = "0.3", default-features = false, features = ["async-await", "std"] }
 http-body-util = "0.1"
-htmd = "0.6"
+htmd = "0.7"
 bytes = "1"
 flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
 zstd = { version = "=0.14.5", default-features = false }
-# 与 shellexpand 复用 dirs 6；相同的 home_dir 实现无需在服务端额外编译 dirs 7。
-dirs = "6"
+# 与桌面依赖复用 dirs 7；shellexpand 的旧版本约束仍由 Cargo 独立解析。
+dirs = "7"
 dom_smoothie = "0.20"
 base64 = "0.23"
 base64-022 = { package = "base64", version = "0.22.1" }
@@ -90,22 +94,22 @@ md-5 = "0.11"
 hex = "0.4"
 hpack = "0.3"
 argon2 = { version = "0.6", features = ["getrandom"] }
-jsonwebtoken = { version = "12", default-features = false }
+jsonwebtoken = { version = "12", default-features = false, features = ["use_pem"] }
 rpassword = "7.5"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 office_oxide = "0.1.17"
-cfb = "0.16"
-zip = { version = "=9.8.2", default-features = false }
+cfb = "0.17"
+zip = { version = "=9.9.0", default-features = false }
 dashmap = "6"
 inventory = "0.3"
-aws-credential-types = "1.3.1"
-aws-sigv4 = "1.6.6"
+aws-credential-types = "1.3.2"
+aws-sigv4 = "1.7.0"
 http = "1"
-tokio-rustls = "0.26.4"
-rustls = { version = "=0.23.46", default-features = false, features = ["std", "tls12", "aws_lc_rs"] }
+tokio-rustls = "0.26.6"
+rustls = { version = "=0.23.48", default-features = false, features = ["std", "tls12", "aws_lc_rs"] }
 aws-lc-rs = "1.19.0"
 rustls-platform-verifier = { version = "0.7", default-features = false }
-brotli-decompressor = "6.4.0"
+brotli-decompressor = "6.4.2"
 rama-core = { version = "=0.4.0", features = ["std"] }
 rama-http = "=0.4.0"
 rama-http-core = "=0.4.0"
@@ -113,12 +117,12 @@ rama-http-types = "=0.4.0"
 rama-net = "=0.4.0"
 percent-encoding = "2"
 hyper = { version = "1", default-features = false, features = ["http1", "server"] }
-hyper-util = { version = "0.1.21", features = ["client-proxy", "client-proxy-system", "tokio"] }
+hyper-util = { version = "0.1.22", features = ["client-proxy", "client-proxy-system", "tokio"] }
 parking_lot = "0.13.0"
 # 避免碎片化主机上的透明大页缺页触发同步内存整理，不改系统 THP 配置。
 mimalloc = { version = "0.1.52", features = ["no_thp"] }
-tinyufo = { package = "TinyUFO", version = "=0.9.0" }
-redis = { version = "=1.8.3", default-features = false, features = ["tokio-rustls-comp", "tls-rustls-webpki-roots", "script"] }
+tinyufo = { package = "TinyUFO", version = "=0.9.1" }
+redis = { version = "=1.8.4", default-features = false, features = ["tokio-rustls-comp", "tls-rustls-webpki-roots", "script"] }
 tempfile = "3"
 regex = "1.13.2"
 # 凭据检测关键词预筛选的多模式匹配；与 regex 已依赖的版本相同，不引入新的构建产物。
@@ -128,7 +132,7 @@ scraper = { version = "0.29.0", default-features = false, features = ["errors"] 
 tower = { version = "0.5", features = ["util"] }
 clap = { version = "4", features = ["derive", "env"] }
 dotenvy = "0.15"
-walkdir = "2"
+walkdir = "3"
 url = { version = "2", features = ["serde"] }
 urlencoding = "2.1.3"
 unicode-normalization = "=0.1.26"
@@ -137,9 +141,9 @@ shellexpand = "3"
 rust-embed = { version = "8", features = ["compression"] }
 listeners = "0.6.1"
 local-ip-address = "0.6"
-tauri = { version = "=2.12.7", features = ["tray-icon"] }
+tauri = { version = "=2.13.0", features = ["tray-icon"] }
 tauri-plugin-autostart = "2.7.0"
-tauri-plugin-dialog = "2.8.4"
+tauri-plugin-dialog = "2.9.0"
 tauri-plugin-single-instance = "2.5.5"
 tauri-plugin-opener = "2.7.3"
 tauri-plugin-process = "2.4.0"
@@ -147,20 +151,22 @@ tauri-plugin-store = "2.5.1"
 # 禁用默认的 rustls-tls（上游硬编码 rustls/ring），经 Cargo 特性统一复用 workspace 的 reqwest/rustls (aws-lc-rs)；
 # stravia-desktop 通过 configure_client 传入 workspace 的 reqwest::ClientBuilder，编译期保证共享同一 reqwest。
 tauri-plugin-updater = { version = "2.14.1", default-features = false, features = ["system-proxy", "zip"] }
-tauri-build = { version = "2.7.6", features = [] }
-tauri-plugin-wdio = "1.5.0"
-tauri-plugin-wdio-webdriver = "1.5.0"
+tauri-build = { version = "2.8.0", features = [] }
+# 与 GTK 0.19 / WDIO 10 对齐的桥接插件，仅由 desktop-e2e 测试特性启用。
+tauri-plugin-wdio = "=2.0.0-next.1"
+tauri-plugin-wdio-webdriver = "=2.0.0-next.1"
 
 # 多版本依赖以独立键区分；crate 只继承版本并声明自身所需特性。
 bitflags = "2.13.2"
-byteorder = "1.5.0"
+byteorder = "1.5.1"
 foldhash = "0.2.0"
-serde_core = "1.0.229"
+serde_core = "1.0.230"
 proc-macro2 = "1.0.107"
-libc = "0.2.189"
+libc = "0.2.191"
 crc32fast = "1.5.6"
 regex-automata = "0.4.19"
 time = "0.3.55"
+# 仅合并桌面依赖的 Windows 特性，版本需匹配上游依赖线，避免引入重复绑定。
 windows-sys = "0.61"
 windows = "0.61"
 winapi = "0.3.9"
@@ -170,11 +176,17 @@ toml_datetime = "1.1.3"
 toml_parser = "1.1.7"
 winnow = "1.0.5"
 objc2-core-foundation = { version = "0.3.2", default-features = false }
-objc2 = "0.6.4"
-jsonschema = { version = "0.63.1", default-features = false }
-rcgen = { version = "0.14.5", default-features = false, features = ["crypto", "pem", "aws_lc_rs"] }
-wit-bindgen = "0.63.0"
+objc2 = "0.6.5"
+jsonschema = { version = "0.65.0", default-features = false }
+rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "pem", "aws_lc_rs"] }
+wit-bindgen = "0.64.0"
 stable_deref_trait = "1.2.1"
+# 对齐 dev-dependencies 与 workspace 成员启用的底层特性，防止 build/test/nextest/clippy 互撕外部依赖缓存。
+hashbrown = { version = "0.17.2", features = ["default"] }
+ahash = { version = "0.8.17", features = ["serde"] }
+tokio-util = { version = "0.7.20", features = ["compat"] }
+blake2 = { version = "0.11.0", features = ["default"] }
+num-bigint = { version = "0.4.8", features = ["default"] }
 
 [workspace.lints.rust]
 # rustc 默认警告由 task check 的 -D warnings 统一升级为错误；
@@ -187,9 +199,76 @@ stable_deref_trait = "1.2.1"
 let_underscore_lock = "deny"
 let_underscore_future = "deny"
 
+[workspace.lints.cargo]
+# Cargo 1.100 起默认告警；工作区有意声明仅用于统一版本与特性的依赖，不按此 lint 判定冗余。
+unused_dependencies = "allow"
+
 [profile.release]
+opt-level = "s"
 lto = "thin"
+codegen-units = 8
 strip = "symbols"
+
+# 外部冷依赖收紧至 CGU=1（靠 sccache / target 缓存复用，不影响日常增量迭代）。
+[profile.release.package."*"]
+codegen-units = 1
+
+# 避免冷构建与 Wasm bindgen 单核长尾阻塞。
+[profile.release.package.cranelift-codegen]
+codegen-units = 8
+[profile.release.package.cranelift-assembler-x64]
+codegen-units = 4
+[profile.release.package.stravia-vendor-runtime]
+codegen-units = 16
+
+# 性能敏感热点 crate 保持 opt-level = 3（协议编解码、密钥加密、压缩、SQLite、正则与 JSON）。
+[profile.release.package.stravia-protocol-codec]
+opt-level = 3
+[profile.release.package.stravia-credential-protection]
+opt-level = 3
+[profile.release.package.aws-lc-sys]
+opt-level = 3
+[profile.release.package.aws-lc-rs]
+opt-level = 3
+[profile.release.package.zstd-sys]
+opt-level = 3
+[profile.release.package.libsqlite3-sys]
+opt-level = 3
+[profile.release.package.libmimalloc-sys]
+opt-level = 3
+[profile.release.package.serde_json]
+opt-level = 3
+[profile.release.package.regex-automata]
+opt-level = 3
+[profile.release.package.aho-corasick]
+opt-level = 3
+[profile.release.package.flate2]
+opt-level = 3
+[profile.release.package.zlib-rs]
+opt-level = 3
+
+# Wasm vendor 插件专用极限体积 profile（不影响主二进制构建速度）。
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+# 覆盖从 release 继承的 opt-level = 3 热点包，避免 Wasm 体积回弹。
+[profile.wasm-release.package.stravia-protocol-codec]
+opt-level = "z"
+[profile.wasm-release.package.serde_json]
+opt-level = "z"
+[profile.wasm-release.package.regex-automata]
+opt-level = "z"
+[profile.wasm-release.package.aho-corasick]
+opt-level = "z"
+[profile.wasm-release.package.flate2]
+opt-level = "z"
+[profile.wasm-release.package.zlib-rs]
+opt-level = "z"
 
 # E2E 测试服务专用 profile：继承 release（保留 debug_assertions = false 与嵌入式 WebUI 行为），
 # 关闭 LTO 与符号剥离以大幅缩短本地与 CI 的增量构建链接耗时。
@@ -199,6 +278,10 @@ opt-level = 2
 lto = false
 codegen-units = 16
 strip = false
+
+# 覆盖从 release 继承的外部依赖 CGU=1，保持 E2E 依赖并行构建速度。
+[profile.e2e.package."*"]
+codegen-units = 16
 
 [profile.dev]
 opt-level = 0
@@ -212,11 +295,47 @@ incremental = true
 opt-level = 0
 
 [profile.dev.package."*"]
-opt-level = 3
+opt-level = 1
 # 工作区保留文件与行号调试信息；外部依赖关闭调试信息，降低增量构建体积与链接/PDB 耗时。
+# 外部依赖默认采用 opt-level = 1 以压缩冷编耗时；下方对运行时计算热点单独保留高优化级别。
 # 不在此处关闭 debug-assertions：sqlx-core::rt::timeout 依赖 #[cfg(debug_assertions)]
 # 对内部 Future 做 Box::pin，关闭会导致 opt-level = 0 工作区测试在默认 2MB 线程栈上溢出。
 debug = 0
+
+# 运行时计算热点（密码学哈希、压缩解压、图像解码、SQLite C 引擎）保持较高优化，
+# 保证本地开发与测试运行速度；其余外部依赖维持 opt-level = 1 缩短冷编关键路径。
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.aws-lc-rs]
+opt-level = 3
+[profile.dev.package.aws-lc-sys]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
+[profile.dev.package."sha2@0.11"]
+opt-level = 3
+[profile.dev.package.zstd-sys]
+opt-level = 2
+[profile.dev.package.zstd-safe]
+opt-level = 2
+[profile.dev.package.zstd]
+opt-level = 2
+[profile.dev.package.flate2]
+opt-level = 2
+[profile.dev.package.brotli]
+opt-level = 2
+[profile.dev.package.brotli-decompressor]
+opt-level = 2
+[profile.dev.package.image]
+opt-level = 2
+[profile.dev.package.png]
+opt-level = 2
+[profile.dev.package.zune-jpeg]
+opt-level = 2
+[profile.dev.package.image-webp]
+opt-level = 2
+[profile.dev.package.libsqlite3-sys]
+opt-level = 2
 
 # sccache 无法缓存 proc-macro（调用系统链接器）；将主要跨平台 proc-macro 保持 opt-level = 0，
 # 同时保留 syn / quote / sqlx-macros-core 等可缓存 rlib 的 -O3 以维持宏展开速度。
@@ -289,10 +408,10 @@ opt-level = 0
 debug = true
 
 [patch.crates-io]
-rustls = { path = "target/patch/rustls-0.23.46" }
+rustls = { path = "target/patch/rustls-0.23.48" }
 rama-http-core = { path = "target/patch/rama-http-core-0.4.0" }
 rama-http-types = { path = "target/patch/rama-http-types-0.4.0" }
-TinyUFO = { path = "target/patch/TinyUFO-0.9.0" }
+TinyUFO = { path = "target/patch/TinyUFO-0.9.1" }
 
 [profile.dev.package.glob]
 debug = true

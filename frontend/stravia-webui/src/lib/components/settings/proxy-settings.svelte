@@ -296,7 +296,7 @@ async function confirmDelete(): Promise<void> {
   <div class="@container/proxy-list min-w-0">
     <!-- Top row: system proxy summary + inline IP probe -->
     <div
-      class="px-4 py-3 transition-colors duration-[140ms] ease-[cubic-bezier(0.2,0,0,1)] hover:bg-muted/35 dark:hover:bg-muted/20">
+      class="px-(--settings-row-inset,1rem) py-3 transition-colors duration-[140ms] ease-[cubic-bezier(0.2,0,0,1)] hover:bg-muted/35 dark:hover:bg-muted/20">
       <div
         class="flex min-w-0 flex-col gap-2 @min-[30rem]/proxy-list:flex-row @min-[30rem]/proxy-list:items-start @min-[30rem]/proxy-list:justify-between @min-[30rem]/proxy-list:gap-4 @min-[34rem]/proxy-list:items-center">
         <div
@@ -351,11 +351,12 @@ async function confirmDelete(): Promise<void> {
           retrying={proxyQuery.isFetching} />
       </div>
     {:else if proxyQuery.isPending}
-      <div class="flex flex-col gap-3 border-t border-border/60 px-4 py-3" aria-busy="true">
+      <div class="flex flex-col gap-3 border-t border-border/60 px-(--settings-row-inset,1rem) py-3" aria-busy="true">
         <Skeleton class="h-7" />
       </div>
     {:else if proxies.length === 0}
-      <div class="flex min-h-13 flex-wrap items-center justify-between gap-3 border-t border-border/60 px-4 py-3">
+      <div
+        class="flex min-h-13 flex-wrap items-center justify-between gap-3 border-t border-border/60 px-(--settings-row-inset,1rem) py-3">
         <p class="text-sm text-muted-foreground">{m.settings_proxy_list_empty()}</p>
       </div>
     {:else}
@@ -367,7 +368,7 @@ async function confirmDelete(): Promise<void> {
         {@const probe = probes[entry.id]}
         {@const isDeleting = deletingId === entry.id}
         <div
-          class="border-t border-border/60 px-4 py-3 transition-colors duration-[140ms] ease-[cubic-bezier(0.2,0,0,1)] hover:bg-muted/35 dark:hover:bg-muted/20">
+          class="border-t border-border/60 px-(--settings-row-inset,1rem) py-3 transition-colors duration-[140ms] ease-[cubic-bezier(0.2,0,0,1)] hover:bg-muted/35 dark:hover:bg-muted/20">
           <div
             class="flex min-w-0 flex-col gap-2 @min-[30rem]/proxy-list:flex-row @min-[30rem]/proxy-list:items-start @min-[30rem]/proxy-list:justify-between @min-[30rem]/proxy-list:gap-4 @min-[34rem]/proxy-list:items-center">
             <div

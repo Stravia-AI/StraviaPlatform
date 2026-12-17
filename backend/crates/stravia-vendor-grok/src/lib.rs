@@ -1,6 +1,6 @@
-//! Dedicated Grok Build 2.0.9 unified Wasm vendor guest.
+//! Dedicated Grok Build unified Wasm vendor guest.
 //!
-//! Aligns with Grok Build 2.0.9 (`unified` channel):
+//! Aligns with Grok Build 2.0.15 (`unified` channel):
 //! - Authentication: Cursor DeepControl PKCE (`cursor.com/loginDeepControl` +
 //!   `POST api2.cursor.sh/auth/poll`, refresh via `POST api2.cursor.sh/oauth/token`)
 //! - Model discovery: `POST api2.cursor.sh/aiserver.v1.AiService/AvailableModels`
@@ -37,9 +37,8 @@ use stravia_vendor_sdk::{
 pub(crate) const VENDOR_ID: &str = "xai-grok";
 pub(crate) const CHANNEL_ID: &str = "grok";
 pub(crate) const CURSOR_RUN_INFERENCE_PROTOCOL: &str = "cursor-run-inference-v1";
-pub(crate) const GROK_CLIENT_VERSION: &str = "2.0.9";
+pub(crate) const GROK_CLIENT_VERSION: &str = "2.0.15";
 pub(crate) const CURSOR_SHELL_CLIENT_VERSION: &str = "cli-2026.08.11";
-pub(crate) const CURSOR_AGENT_HOST_CLIENT_VERSION: &str = "cli-2026.12.04-agent-host";
 pub(crate) const DEFAULT_CURSOR_BASE_URL: &str = "https://api2.cursor.sh";
 pub(crate) const CURSOR_LOGIN_BASE_URL: &str = "https://cursor.com";
 pub(crate) const MAX_JSON_BODY: usize = 8 * 1024 * 1024;
@@ -98,6 +97,7 @@ pub fn execute(
     }
 }
 
+/// Describe the unified Grok OAuth channel and its supported operations.
 pub fn descriptor() -> VendorDescriptor {
     let capabilities = BTreeSet::from([
         Capability::Infer,
@@ -107,6 +107,7 @@ pub fn descriptor() -> VendorDescriptor {
     ]);
     VendorDescriptor {
         supports_tool_feedback: false,
+        forwards_responses_image_generation: Some(false),
         egress_shapes: vec![
             serde_json::from_str(include_str!("../egress-shape.json"))
                 .expect("valid Grok egress shape"),
@@ -115,7 +116,9 @@ pub fn descriptor() -> VendorDescriptor {
         version: Version::parse(env!("CARGO_PKG_VERSION"))
             .expect("package version must be valid semver"),
         display_name: "xAI Grok".into(),
-        description: Some("Dedicated Grok Build 2.0.9 OAuth vendor component".into()),
+        description: Some(format!(
+            "Dedicated Grok Build {GROK_CLIENT_VERSION} OAuth vendor component"
+        )),
         icon_svg: None,
         authors: vec!["Stravia".into()],
         canonical_format_version: CANONICAL_FORMAT_VERSION,
@@ -128,9 +131,9 @@ pub fn descriptor() -> VendorDescriptor {
                     .to_owned(),
             ),
             display_name: "xAI Grok".into(),
-            description: Some(
-                "Grok Build 2.0.9 access through the Cursor unified CLI service".into(),
-            ),
+            description: Some(format!(
+                "Grok Build {GROK_CLIENT_VERSION} access through the Cursor unified CLI service"
+            )),
             channels: vec![ChannelDescriptor {
                 id: CHANNEL_ID.into(),
                 catalog_id: None,
@@ -157,6 +160,9 @@ pub fn descriptor() -> VendorDescriptor {
             capabilities,
             website: None,
             implementation: None,
+            image_reference_limits: Default::default(),
+            default_image_reference_limit: None,
+            supports_transparent_image_background: false,
             config_groups: Vec::new(),
             config_fields: Vec::new(),
             network: NetworkDeclaration {
@@ -259,6 +265,7 @@ pub(crate) fn cursor_client_key(provider: &ProviderSnapshot) -> String {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .or_else(|| provider.credentials.get("user_id").and_then(Value::as_str))
+        // This seed identifies existing installations and must not rotate on CLI updates.
         .unwrap_or("stravia-grok-build-2.0.9");
     let digest = Sha256::digest(seed.as_bytes());
     let mut out = String::with_capacity(64);
@@ -317,7 +324,7 @@ mod tests {
     };
 
     #[test]
-    fn descriptor_declares_209_cursor_unified_channel() {
+    fn descriptor_declares_cursor_unified_channel() {
         let desc = descriptor();
         assert_eq!(desc.vendor_id, "xai-grok");
         assert_eq!(desc.providers.len(), 1);
@@ -384,7 +391,7 @@ mod tests {
 
     #[test]
     fn stream_decoder_emits_text_thinking_tool_calls_usage_and_done() {
-        // Build a RunInferenceServerMessage sequence matching Grok Build 2.0.9 proto tags:
+        // Build a RunInferenceServerMessage sequence matching Grok Build unified proto tags:
         // RunReady (f2) -> Thinking (f3->f9) -> Text (f3->f1) + ToolCall (f3->f2) + ExtendedUsage (f3->f5) -> End (f4)
         let mut run_ready = proto::ProtoWriter::new();
         run_ready.write_message(1, &proto::encode_requested_model("grok-4.6", false, &[]));
@@ -1170,8 +1177,12 @@ mod tests {
         );
 
         // Verify wire encoding in RunInferenceRunRequest (field 1 -> field 3)
+        let conversation = proto::RunConversation {
+            id: "conv-1".into(),
+            fork_source: None,
+        };
         let client_run_msg =
-            infer::encode_run_request_for("conv-1", "grok-4.6", &xhigh_res, &xhigh_req);
+            infer::encode_run_request_for(&conversation, "grok-4.6", &xhigh_res, &xhigh_req);
         let mut outer = proto::ProtoReader::new(&client_run_msg);
         let run_req_bytes = match outer.next_field().unwrap() {
             Some((1, proto::WireField::Bytes(b))) => b,
@@ -1180,6 +1191,7 @@ mod tests {
         let mut rr = proto::ProtoReader::new(run_req_bytes);
         let mut rr_requested = None;
         while let Some((f, v)) = rr.next_field().unwrap() {
+            assert_ne!(f, 28, "ordinary turns have no fork cache key");
             if f == 3
                 && let proto::WireField::Bytes(b) = v
             {

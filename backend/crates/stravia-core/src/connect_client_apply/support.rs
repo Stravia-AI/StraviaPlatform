@@ -11,18 +11,34 @@ use super::{
 };
 
 pub(super) enum ConfigPaths<'a> {
+    /// 枚举首次安装、升级和迁移前需要读取的所有文件。
+    Inspect(&'a BTreeMap<String, String>),
     Local(&'a BTreeMap<String, String>),
     Portable,
 }
 
+pub(super) fn join_relative(root: &Path, relative: &str) -> PathBuf {
+    relative
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .fold(root.to_path_buf(), |path, segment| path.join(segment))
+}
+
 impl ConfigPaths<'_> {
+    pub(super) fn join(&self, root: &Path, name: &str) -> PathBuf {
+        match self {
+            Self::Portable => PathBuf::from(format!("{}/{name}", root.display())),
+            _ => join_relative(root, name),
+        }
+    }
+
     pub(super) fn resolve<const N: usize>(
         &self,
         portable: [&str; N],
         local: impl FnOnce(&BTreeMap<String, String>) -> Result<[PathBuf; N], ConnectClientApplyError>,
     ) -> Result<[PathBuf; N], ConnectClientApplyError> {
         match self {
-            Self::Local(environment) => local(environment),
+            Self::Inspect(environment) | Self::Local(environment) => local(environment),
             Self::Portable => Ok(portable.map(PathBuf::from)),
         }
     }
@@ -246,6 +262,7 @@ pub(super) fn yaml_plan(
         String::from_utf8(serialize_yaml(&path, &preview)?).expect("YAML serializer emits UTF-8");
     let path_string = path.display().to_string();
     Ok(ConnectClientApplyPlan {
+        downloads: Vec::new(),
         paths: vec![path_string.clone()],
         preview: format!("# {path_string}\n{preview}"),
         files: vec![PlannedConnectClientFile {
@@ -330,6 +347,7 @@ pub(super) fn json_plan(
         .map_err(|cause| error("serialize_error", cause.to_string(), Some(&path)))?;
     let path_string = path.display().to_string();
     Ok(ConnectClientApplyPlan {
+        downloads: Vec::new(),
         paths: vec![path_string.clone()],
         preview: format!("# {path_string}\n{preview}"),
         files: vec![PlannedConnectClientFile {
@@ -385,7 +403,7 @@ pub(super) fn configured_root(
     {
         PathBuf::from(configured)
     } else {
-        user_home(environment)?.join(default_directory)
+        join_relative(&user_home(environment)?, default_directory)
     };
     require_absolute_root(root, variable)
 }

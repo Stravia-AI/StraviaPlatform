@@ -4,8 +4,10 @@ mod antigravity;
 mod claude;
 mod codex;
 mod deepseek_harness;
+mod extension;
 mod hermes;
 mod omp;
+mod omp_catalog;
 mod openclaw;
 mod opencode;
 mod pi;
@@ -23,6 +25,7 @@ use serde::{Deserialize, Serialize};
 
 pub use antigravity::antigravity_catalog;
 pub use codex::codex_catalog;
+pub use omp_catalog::omp_catalog;
 use support::{ConfigPaths, error};
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -87,6 +90,17 @@ pub struct ClaudeModelMappings {
     pub opus_model: String,
 }
 
+/// 扩展工具与压缩偏好。只有 OMP、Pi 和 dsh 可指定压缩模型，否则规划时返回 invalid_input。
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OmpOptions {
+    pub web_search: bool,
+    #[serde(default)]
+    pub image_generation: bool,
+    pub compaction_model: Option<String>,
+}
+
+/// 本机安装和便携预览的选择。客户端扩展可独立于对话模型接入工具。
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectClientApplyInput {
@@ -97,6 +111,23 @@ pub struct ConnectClientApplyInput {
     #[serde(default)]
     pub transparent_image_input_enabled: bool,
     pub mappings: Option<ClaudeModelMappings>,
+    pub omp: Option<OmpOptions>,
+}
+
+impl ConnectClientApplyInput {
+    /// 显式工具选择或无模型的桌面升级请求走扩展安装；旧客户端的静态模型请求仍只写配置。
+    /// 调用方须在使用模型列表前以接入密钥重新校验扩展选择。
+    pub fn uses_extension(&self) -> bool {
+        match self.tool {
+            ConnectClientId::Omp => true,
+            ConnectClientId::DeepseekHarness
+            | ConnectClientId::Pi
+            | ConnectClientId::Opencode
+            | ConnectClientId::Openclaw
+            | ConnectClientId::HermesAgent => self.omp.is_some() || self.models.is_empty(),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -109,9 +140,20 @@ pub struct PlannedConnectClientFile {
     pub root: String,
 }
 
+/// A complete UTF-8 file with a portable user-relative destination for manual installation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectClientDownload {
+    pub path: String,
+    pub content: String,
+}
+
+/// Preview and portable downloads (which may contain credentials), plus local writes for Desktop.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectClientApplyPlan {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub downloads: Vec<ConnectClientDownload>,
     pub paths: Vec<String>,
     pub preview: String,
     #[serde(skip)]
@@ -126,7 +168,43 @@ pub struct ConnectClientApplyError {
     pub path: Option<String>,
 }
 
-/// Plans incremental writes using the Desktop user's directory environment and existing files.
+/// Resolves all (global directory, file) pairs Desktop must inspect before planning.
+/// Includes migration-only files even when a fresh install would not write them.
+/// Returns a planning error for invalid inputs or unavailable user directories.
+pub fn connect_client_targets(
+    input: &ConnectClientApplyInput,
+    environment: &BTreeMap<String, String>,
+) -> Result<Vec<(PathBuf, PathBuf)>, ConnectClientApplyError> {
+    let plan = plan_client_config(input, ConfigPaths::Inspect(environment), &BTreeMap::new())?;
+    let mut targets: Vec<(PathBuf, PathBuf)> = plan
+        .files
+        .into_iter()
+        .map(|file| (file.root.into(), file.path.into()))
+        .collect();
+    // 即使新安装不写旧版模型文件，也要先检查其中是否存在同名静态提供方。
+    if input.uses_extension() {
+        let legacy = match input.tool {
+            ConnectClientId::Omp => Some("models.yml"),
+            ConnectClientId::Pi => Some("models.json"),
+            ConnectClientId::Opencode => Some("opencode.json"),
+            _ => None,
+        };
+        if let Some(name) = legacy {
+            let (root, config) = targets
+                .iter()
+                .find(|(_, path)| path.ends_with("stravia.json"))
+                .expect("extension configuration");
+            let path = config.with_file_name(name);
+            if !targets.iter().any(|(_, target)| *target == path) {
+                targets.push((root.clone(), path));
+            }
+        }
+    }
+    Ok(targets)
+}
+
+/// Plans incremental writes from Desktop's environment and a snapshot of all existing targets.
+/// Invalid input, unrecognized managed files or merge conflicts return errors without writes.
 pub fn plan_connect_client_apply(
     input: &ConnectClientApplyInput,
     environment: &BTreeMap<String, String>,
@@ -149,6 +227,7 @@ fn plan_client_config(
     paths: ConfigPaths<'_>,
     existing_files: &BTreeMap<PathBuf, Vec<u8>>,
 ) -> Result<ConnectClientApplyPlan, ConnectClientApplyError> {
+    let extension = input.uses_extension();
     let mut filtered_input;
     let input = if input
         .models
@@ -163,7 +242,7 @@ fn plan_client_config(
     } else {
         input
     };
-    if input.models.is_empty() {
+    if !extension && input.models.is_empty() {
         return Err(error(
             "invalid_input",
             "At least one authorized model is required",
@@ -174,6 +253,13 @@ fn plan_client_config(
     match input.tool {
         ConnectClientId::CodexCli => codex::plan(input, &paths, existing_files),
         ConnectClientId::ClaudeCode => claude::plan(input, &paths, existing_files),
+        ConnectClientId::Opencode if extension => opencode::plugin(input, &paths, existing_files),
+        ConnectClientId::Openclaw if extension => openclaw::plugin(input, &paths, existing_files),
+        ConnectClientId::HermesAgent if extension => hermes::plugin(input, &paths, existing_files),
+        ConnectClientId::DeepseekHarness if extension => {
+            deepseek_harness::plugin(input, &paths, existing_files)
+        }
+        ConnectClientId::Pi if extension => pi::plugin(input, &paths, existing_files),
         ConnectClientId::Opencode => opencode::plan(input, &paths, existing_files),
         ConnectClientId::Openclaw => openclaw::plan(input, &paths, existing_files),
         ConnectClientId::HermesAgent => hermes::plan(input, &paths, existing_files),

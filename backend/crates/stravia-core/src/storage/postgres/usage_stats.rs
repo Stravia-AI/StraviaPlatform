@@ -51,11 +51,12 @@ fn filtered_scope(filter: &StatsFilter) -> Option<&'static str> {
         StatsFilter::Providers(_) => Some("provider"),
         StatsFilter::ApiKeys(_) => Some("api_key"),
         StatsFilter::Workers(_) => Some("worker"),
+        StatsFilter::Projects(_) => Some("project"),
     }
 }
 
 /// Provider / Worker 口径的“请求数”是带上游结论的 Target 尝试数；请求级分类列不按 Provider / Worker 记账。
-/// API key 口径沿用自身请求数，同时提供完整请求级终态/自动恢复与上游尝试指标。
+/// API key / Project 口径沿用自身请求数，同时提供完整请求级终态/自动恢复与上游尝试指标。
 fn filtered_columns(filter: &StatsFilter, request_alias: &str) -> Option<(String, &'static str)> {
     let columns = match filter {
         StatsFilter::All => return None,
@@ -68,7 +69,7 @@ fn filtered_columns(filter: &StatsFilter, request_alias: &str) -> Option<(String
        (COALESCE(SUM(upstream_request_count), 0))::BIGINT AS upstream_request_count,
        (COALESCE(SUM(upstream_error_count), 0))::BIGINT AS upstream_error_count"
         ),
-        StatsFilter::ApiKeys(_) => format!(
+        StatsFilter::ApiKeys(_) | StatsFilter::Projects(_) => format!(
             "(COALESCE(SUM(request_count), 0))::BIGINT AS {request_alias},
        (COALESCE(SUM(terminal_request_count), 0))::BIGINT AS terminal_request_count,
        (COALESCE(SUM(failed_request_count), 0))::BIGINT AS failed_request_count,
@@ -84,9 +85,10 @@ fn filtered_columns(filter: &StatsFilter, request_alias: &str) -> Option<(String
 fn filter_identities(filter: &StatsFilter) -> Vec<String> {
     match filter {
         StatsFilter::All => Vec::new(),
-        StatsFilter::Providers(ids) | StatsFilter::ApiKeys(ids) | StatsFilter::Workers(ids) => {
-            ids.clone()
-        }
+        StatsFilter::Providers(ids)
+        | StatsFilter::ApiKeys(ids)
+        | StatsFilter::Workers(ids)
+        | StatsFilter::Projects(ids) => ids.clone(),
     }
 }
 
@@ -163,15 +165,17 @@ impl UsageStatsStore for PostgresUsageStatsStore {
     ) -> anyhow::Result<StatsOverview> {
         window.validate()?;
         filter.validate()?;
+        let start_at = window.start_at.unwrap_or(i64::MIN);
+        let end_at = window.end_at.unwrap_or(i64::MAX);
         if let Some((request_columns, scope)) = filtered_columns(&filter, "total_requests") {
             let identities = filter_identities(&filter);
             return Ok(sqlx::query_as::<_, StatsOverview>(sqlx::AssertSqlSafe(format!(
                 "SELECT {request_columns},
        {STATS_TOKEN_AND_RATE_COLUMNS},
-       {MONEY_TOTALS_COLUMNS} FROM stats_usage_buckets WHERE scope = '{scope}' AND identity = ANY($3::text[]) AND bucket_start >= COALESCE($1::BIGINT, -9223372036854775808) AND bucket_start < COALESCE($2::BIGINT, 9223372036854775807)"
+       {MONEY_TOTALS_COLUMNS} FROM stats_usage_buckets WHERE scope = '{scope}' AND identity = ANY($3::text[]) AND bucket_start >= $1 AND bucket_start < $2"
             )))
-            .bind(window.start_at)
-            .bind(window.end_at)
+            .bind(start_at)
+            .bind(end_at)
             .bind(identities)
             .fetch_one(&self.pool)
             .await?);
@@ -185,10 +189,10 @@ impl UsageStatsStore for PostgresUsageStatsStore {
        (COALESCE(SUM(upstream_request_count), 0))::BIGINT AS upstream_request_count,
        (COALESCE(SUM(upstream_error_count), 0))::BIGINT AS upstream_error_count,
        {STATS_TOKEN_AND_RATE_COLUMNS},
-       {MONEY_TOTALS_COLUMNS} FROM stats_usage_buckets WHERE scope = 'global' AND bucket_start >= COALESCE($1::BIGINT, -9223372036854775808) AND bucket_start < COALESCE($2::BIGINT, 9223372036854775807)")),
+       {MONEY_TOTALS_COLUMNS} FROM stats_usage_buckets WHERE scope = 'global' AND bucket_start >= $1 AND bucket_start < $2")),
         )
-        .bind(window.start_at)
-        .bind(window.end_at)
+        .bind(start_at)
+        .bind(end_at)
         .fetch_one(&self.pool)
         .await?)
     }
@@ -244,7 +248,7 @@ impl UsageStatsStore for PostgresUsageStatsStore {
        (COALESCE(SUM(upstream_request_count), 0))::BIGINT AS upstream_request_count,
        (COALESCE(SUM(upstream_error_count), 0))::BIGINT AS upstream_error_count,
        {STATS_TOKEN_AND_RATE_COLUMNS},
-       {MONEY_TOTALS_COLUMNS} FROM stats_usage_buckets WHERE scope = 'global' AND bucket_start >= COALESCE($1::BIGINT, -9223372036854775808) AND bucket_start < COALESCE($2::BIGINT, 9223372036854775807) GROUP BY (bucket_start - $4) / $3 * $3 + $4 ORDER BY bucket_start"
+       {MONEY_TOTALS_COLUMNS} FROM stats_usage_buckets WHERE scope = 'global' AND bucket_start >= $1 AND bucket_start < $2 GROUP BY (bucket_start - $4) / $3 * $3 + $4 ORDER BY bucket_start"
                 ),
                 None,
             ),
@@ -252,7 +256,7 @@ impl UsageStatsStore for PostgresUsageStatsStore {
                 format!(
                     "SELECT (bucket_start - $4) / $3 * $3 + $4 AS bucket_start, $3 AS bucket_ms, {request_columns},
        {STATS_TOKEN_AND_RATE_COLUMNS},
-       {MONEY_TOTALS_COLUMNS} FROM stats_usage_buckets WHERE scope = '{scope}' AND identity = ANY($5::text[]) AND bucket_start >= COALESCE($1::BIGINT, -9223372036854775808) AND bucket_start < COALESCE($2::BIGINT, 9223372036854775807) GROUP BY (bucket_start - $4) / $3 * $3 + $4 ORDER BY bucket_start"
+       {MONEY_TOTALS_COLUMNS} FROM stats_usage_buckets WHERE scope = '{scope}' AND identity = ANY($5::text[]) AND bucket_start >= $1 AND bucket_start < $2 GROUP BY (bucket_start - $4) / $3 * $3 + $4 ORDER BY bucket_start"
                 ),
                 Some(filter_identities(&filter)),
             ),
@@ -275,6 +279,8 @@ impl UsageStatsStore for PostgresUsageStatsStore {
     ) -> anyhow::Result<Vec<ModelStats>> {
         window.validate()?;
         filter.validate()?;
+        let start_at = window.start_at.unwrap_or(i64::MIN);
+        let end_at = window.end_at.unwrap_or(i64::MAX);
         if let Some(scope) = filtered_scope(&filter) {
             let identities = filter_identities(&filter);
             return Ok(sqlx::query_as::<_, ModelStats>(sqlx::AssertSqlSafe(format!(
@@ -308,13 +314,13 @@ FROM stats_model_breakdown_buckets b
 WHERE b.filter_scope = '{scope}'
   AND b.filter_id = ANY($3::text[])
   AND b.model_kind = 'route'
-  AND b.bucket_start >= COALESCE($1::BIGINT, -9223372036854775808)
-  AND b.bucket_start < COALESCE($2::BIGINT, 9223372036854775807)
+  AND b.bucket_start >= $1
+  AND b.bucket_start < $2
 GROUP BY b.model_key
 ORDER BY request_count DESC, b.model_key"
             )))
-            .bind(window.start_at)
-            .bind(window.end_at)
+            .bind(start_at)
+            .bind(end_at)
             .bind(identities)
             .fetch_all(&self.pool)
             .await?);
@@ -328,10 +334,10 @@ ORDER BY request_count DESC, b.model_key"
        CASE WHEN SUM(reasoning_tokens_known) > 0 THEN (SUM(reasoning_tokens_sum))::BIGINT END AS total_reasoning_tokens,
        SUM(duration_ms_sum)::FLOAT8 / NULLIF(SUM(duration_ms_count), 0) AS avg_duration_ms,
        {PHYSICAL_METRICS_COLUMNS},
-       {MONEY_TOTALS_COLUMNS} FROM stats_usage_buckets b WHERE scope = 'model' AND bucket_start >= COALESCE($1::BIGINT, -9223372036854775808) AND bucket_start < COALESCE($2::BIGINT, 9223372036854775807) GROUP BY identity, entity_id ORDER BY request_count DESC, identity")),
+       {MONEY_TOTALS_COLUMNS} FROM stats_usage_buckets b WHERE scope = 'model' AND bucket_start >= $1 AND bucket_start < $2 GROUP BY identity, entity_id ORDER BY request_count DESC, identity")),
         )
-        .bind(window.start_at)
-        .bind(window.end_at)
+        .bind(start_at)
+        .bind(end_at)
         .fetch_all(&self.pool)
         .await?)
     }
@@ -343,6 +349,8 @@ ORDER BY request_count DESC, b.model_key"
     ) -> anyhow::Result<Vec<crate::db::models::UpstreamModelBreakdownRow>> {
         window.validate()?;
         filter.validate()?;
+        let start_at = window.start_at.unwrap_or(i64::MIN);
+        let end_at = window.end_at.unwrap_or(i64::MAX);
         if let Some(scope) = filtered_scope(&filter) {
             let identities = filter_identities(&filter);
             return Ok(
@@ -359,14 +367,14 @@ FROM stats_model_breakdown_buckets
 WHERE filter_scope = '{scope}'
   AND filter_id = ANY($3::text[])
   AND model_kind = 'upstream'
-  AND bucket_start >= COALESCE($1::BIGINT, -9223372036854775808)
-  AND bucket_start < COALESCE($2::BIGINT, 9223372036854775807)
+  AND bucket_start >= $1
+  AND bucket_start < $2
 GROUP BY provider_id, model_key
 ORDER BY request_count DESC, provider_id, model_key"
                     )),
                 )
-                .bind(window.start_at)
-                .bind(window.end_at)
+                .bind(start_at)
+                .bind(end_at)
                 .bind(identities)
                 .fetch_all(&self.pool)
                 .await?,
@@ -384,13 +392,13 @@ ORDER BY request_count DESC, provider_id, model_key"
 FROM stats_model_breakdown_buckets
 WHERE filter_scope IN ('provider', 'worker')
   AND model_kind = 'upstream'
-  AND bucket_start >= COALESCE($1::BIGINT, -9223372036854775808)
-  AND bucket_start < COALESCE($2::BIGINT, 9223372036854775807)
+  AND bucket_start >= $1
+  AND bucket_start < $2
 GROUP BY provider_id, model_key
 ORDER BY request_count DESC, provider_id, model_key",
             )
-            .bind(window.start_at)
-            .bind(window.end_at)
+            .bind(start_at)
+            .bind(end_at)
             .fetch_all(&self.pool)
             .await?,
         )
@@ -398,38 +406,49 @@ ORDER BY request_count DESC, provider_id, model_key",
 
     async fn stats_by_provider(&self, window: StatsWindow) -> anyhow::Result<Vec<ProviderStats>> {
         window.validate()?;
+        let start_at = window.start_at.unwrap_or(i64::MIN);
+        let end_at = window.end_at.unwrap_or(i64::MAX);
         Ok(sqlx::query_as::<_, ProviderStats>(sqlx::AssertSqlSafe(format!(
             "SELECT entity_id AS provider_id, MAX(label) AS provider, NOT EXISTS (SELECT 1 FROM providers live WHERE live.id = b.entity_id) AS deleted, (COALESCE(SUM(upstream_request_count), 0))::BIGINT AS upstream_request_count,
        (COALESCE(SUM(upstream_error_count), 0))::BIGINT AS upstream_error_count,
        SUM(duration_ms_sum)::FLOAT8 / NULLIF(SUM(duration_ms_count), 0) AS avg_duration_ms,
        CASE WHEN (SUM(successful_attempt_count) - SUM(tps_excluded_attempt_count)) > 0 AND SUM(successful_output_known_count) = (SUM(successful_attempt_count) - SUM(tps_excluded_attempt_count)) AND SUM(successful_duration_known_count) = (SUM(successful_attempt_count) - SUM(tps_excluded_attempt_count)) AND SUM(successful_duration_sum) > 0 THEN SUM(successful_output_sum)::FLOAT8 * 1000.0 / SUM(successful_duration_sum) END AS avg_output_tps,
-       {MONEY_TOTALS_COLUMNS} FROM stats_usage_buckets b WHERE scope = 'provider' AND bucket_start >= COALESCE($1::BIGINT, -9223372036854775808) AND bucket_start < COALESCE($2::BIGINT, 9223372036854775807) GROUP BY identity, entity_id ORDER BY upstream_request_count DESC, identity")),
+       {MONEY_TOTALS_COLUMNS} FROM stats_usage_buckets b WHERE scope = 'provider' AND bucket_start >= $1 AND bucket_start < $2 GROUP BY identity, entity_id ORDER BY upstream_request_count DESC, identity")),
         )
-        .bind(window.start_at)
-        .bind(window.end_at)
+        .bind(start_at)
+        .bind(end_at)
         .fetch_all(&self.pool)
         .await?)
     }
 
     async fn stats_by_worker(&self, window: StatsWindow) -> anyhow::Result<Vec<WorkerStats>> {
         window.validate()?;
+        let start_at = window.start_at.unwrap_or(i64::MIN);
+        let end_at = window.end_at.unwrap_or(i64::MAX);
         Ok(sqlx::query_as::<_, WorkerStats>(sqlx::AssertSqlSafe(format!(
             "SELECT entity_id AS worker_id, MAX(label) AS worker_name, NOT EXISTS (SELECT 1 FROM workers live WHERE live.id = b.entity_id) AS deleted, (COALESCE(SUM(upstream_request_count), 0))::BIGINT AS upstream_request_count,
        (COALESCE(SUM(upstream_error_count), 0))::BIGINT AS upstream_error_count,
        SUM(duration_ms_sum)::FLOAT8 / NULLIF(SUM(duration_ms_count), 0) AS avg_duration_ms,
        CASE WHEN (SUM(successful_attempt_count) - SUM(tps_excluded_attempt_count)) > 0 AND SUM(successful_output_known_count) = (SUM(successful_attempt_count) - SUM(tps_excluded_attempt_count)) AND SUM(successful_duration_known_count) = (SUM(successful_attempt_count) - SUM(tps_excluded_attempt_count)) AND SUM(successful_duration_sum) > 0 THEN SUM(successful_output_sum)::FLOAT8 * 1000.0 / SUM(successful_duration_sum) END AS avg_output_tps,
        {PHYSICAL_METRICS_COLUMNS},
-       {MONEY_TOTALS_COLUMNS} FROM stats_usage_buckets b WHERE scope = 'worker' AND bucket_start >= COALESCE($1::BIGINT, -9223372036854775808) AND bucket_start < COALESCE($2::BIGINT, 9223372036854775807) GROUP BY identity, entity_id ORDER BY upstream_request_count DESC, identity")),
+       {MONEY_TOTALS_COLUMNS} FROM stats_usage_buckets b WHERE scope = 'worker' AND bucket_start >= $1 AND bucket_start < $2 GROUP BY identity, entity_id ORDER BY upstream_request_count DESC, identity")),
         )
-        .bind(window.start_at)
-        .bind(window.end_at)
+        .bind(start_at)
+        .bind(end_at)
         .fetch_all(&self.pool)
         .await?)
     }
 
-    async fn stats_by_api_key(&self, window: StatsWindow) -> anyhow::Result<Vec<ApiKeyStats>> {
+    async fn stats_by_api_key(
+        &self,
+        window: StatsWindow,
+        project_id: Option<&str>,
+    ) -> anyhow::Result<Vec<ApiKeyStats>> {
         window.validate()?;
-        Ok(sqlx::query_as::<_, ApiKeyStats>(sqlx::AssertSqlSafe(format!(
+        let start_at = window.start_at.unwrap_or(i64::MIN);
+        let end_at = window.end_at.unwrap_or(i64::MAX);
+        let scope = project_id.map(|id| format!("project_api_key:{id}"));
+        let query = sqlx::query_as::<_, ApiKeyStats>(sqlx::AssertSqlSafe(format!(
             "SELECT COALESCE(entity_id, '') AS api_key_id, MAX(label) AS api_key_name, NOT EXISTS (SELECT 1 FROM api_keys live WHERE live.id = b.entity_id) AS deleted, (COALESCE(SUM(request_count), 0))::BIGINT AS request_count,
        CASE WHEN SUM(input_tokens_known) > 0 THEN (SUM(input_tokens_sum))::BIGINT END AS total_input_tokens,
        CASE WHEN SUM(output_tokens_known) > 0 THEN (SUM(output_tokens_sum))::BIGINT END AS total_output_tokens,
@@ -437,7 +456,42 @@ ORDER BY request_count DESC, provider_id, model_key",
        CASE WHEN SUM(cache_write_tokens_known) > 0 THEN (SUM(cache_write_tokens_sum))::BIGINT END AS cache_write_tokens,
        CASE WHEN SUM(reasoning_tokens_known) > 0 THEN (SUM(reasoning_tokens_sum))::BIGINT END AS reasoning_tokens,
        MAX(last_used_at) AS last_used_at,
-       {MONEY_TOTALS_COLUMNS} FROM stats_usage_buckets b WHERE scope = 'api_key' AND bucket_start >= COALESCE($1::BIGINT, -9223372036854775808) AND bucket_start < COALESCE($2::BIGINT, 9223372036854775807) GROUP BY identity, entity_id ORDER BY request_count DESC, identity")),
+       {MONEY_TOTALS_COLUMNS} FROM stats_usage_buckets b WHERE scope = $3 AND bucket_start >= $1 AND bucket_start < $2 GROUP BY identity, entity_id ORDER BY request_count DESC, identity")),
+        )
+        .bind(start_at)
+        .bind(end_at)
+        .bind(scope.as_deref().unwrap_or("api_key"));
+        Ok(query.fetch_all(&self.pool).await?)
+    }
+
+    async fn stats_by_project(&self, window: StatsWindow) -> anyhow::Result<Vec<ProjectStats>> {
+        window.validate()?;
+        let hourly = crate::storage::sql::project_hourly_requests(window, StorageBackend::Postgres);
+        Ok(sqlx::query_as::<_, ProjectStats>(sqlx::AssertSqlSafe(format!(
+            "SELECT COALESCE(entity_id, '') AS project_id,
+       COALESCE((SELECT live.name FROM projects live WHERE live.id = b.entity_id), MAX(label)) AS project_name,
+       NOT EXISTS (SELECT 1 FROM projects live WHERE live.id = b.entity_id) AS deleted,
+       (COALESCE(SUM(request_count), 0))::BIGINT AS request_count,
+       {hourly} AS hourly_requests,
+       (COALESCE(SUM(terminal_request_count), 0))::BIGINT AS terminal_request_count,
+       (COALESCE(SUM(failed_request_count), 0))::BIGINT AS failed_request_count,
+       (COALESCE(SUM(recovered_request_count), 0))::BIGINT AS recovered_request_count,
+       (COALESCE(SUM(recovery_known_request_count), 0))::BIGINT AS recovery_known_request_count,
+       (COALESCE(SUM(upstream_request_count), 0))::BIGINT AS upstream_request_count,
+       (COALESCE(SUM(upstream_error_count), 0))::BIGINT AS upstream_error_count,
+       CASE WHEN SUM(input_tokens_known) > 0 THEN (SUM(input_tokens_sum))::BIGINT END AS total_input_tokens,
+       CASE WHEN SUM(output_tokens_known) > 0 THEN (SUM(output_tokens_sum))::BIGINT END AS total_output_tokens,
+       CASE WHEN SUM(cache_read_tokens_known) > 0 THEN (SUM(cache_read_tokens_sum))::BIGINT END AS cache_read_tokens,
+       CASE WHEN SUM(cache_write_tokens_known) > 0 THEN (SUM(cache_write_tokens_sum))::BIGINT END AS cache_write_tokens,
+       CASE WHEN SUM(reasoning_tokens_known) > 0 THEN (SUM(reasoning_tokens_sum))::BIGINT END AS reasoning_tokens,
+       MAX(last_used_at) AS last_used_at,
+       {MONEY_TOTALS_COLUMNS}
+FROM stats_usage_buckets b
+WHERE scope = 'project'
+  AND bucket_start >= COALESCE($1::BIGINT, -9223372036854775808)
+  AND bucket_start < COALESCE($2::BIGINT, 9223372036854775807)
+GROUP BY identity, entity_id
+ORDER BY request_count DESC, identity")),
         )
         .bind(window.start_at)
         .bind(window.end_at)
@@ -1020,6 +1074,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn project_hourly_requests_follow_the_selected_window() -> anyhow::Result<()> {
+        let Ok(url) = std::env::var("DB_URL") else {
+            eprintln!("skip PostgreSQL project activity verification: DB_URL is not set");
+            return Ok(());
+        };
+        let isolated = crate::test_support::IsolatedPostgresSchema::connect_latest(
+            &url,
+            "stravia_project_activity",
+            1,
+        )
+        .await?;
+        let result = async {
+            let store = PostgresUsageStatsStore {
+                pool: isolated.pool.clone(),
+                route_snapshot: crate::storage::RouteSnapshotCache::default(),
+            };
+            // 从整点后 15 分开始，覆盖首小时内合并、跨小时、缺口及右端点排除。
+            sqlx::query(
+                "INSERT INTO stats_usage_buckets
+                 (scope, identity, entity_id, label, bucket_start, request_count, last_used_at)
+                 VALUES ('project','a','a','A',900000,2,900000),
+                        ('project','a','a','A',3600000,3,3600000),
+                        ('project','a','a','A',4500000,7,4500000),
+                        ('project','b','b','B',86400000,4,86400000),
+                        ('project','a','a','A',87300000,50,87300000)",
+            )
+            .execute(&store.pool)
+            .await?;
+            let rows = store
+                .stats_by_project(StatsWindow {
+                    start_at: Some(900_000),
+                    end_at: Some(87_300_000),
+                })
+                .await?;
+            let mut a = [0; 24];
+            a[0] = 5;
+            a[1] = 7;
+            let mut b = [0; 24];
+            b[23] = 4;
+            assert_eq!(rows[0].request_count, 12);
+            assert_eq!(rows[0].hourly_requests, Some(a));
+            assert_eq!(rows[1].hourly_requests, Some(b));
+            let all = store.stats_by_project(StatsWindow::default()).await?;
+            assert_eq!(all[0].request_count, 62);
+            assert_eq!(all[0].hourly_requests, None);
+            Ok(())
+        }
+        .await;
+        isolated.close().await?;
+        result
+    }
+
+    #[tokio::test]
     async fn postgres_management_stats_project_net_input_and_preserve_full_attempt_tps()
     -> anyhow::Result<()> {
         let Ok(url) = std::env::var("DB_URL") else {
@@ -1109,7 +1216,7 @@ mod tests {
                 assert_eq!(models[0].total_output_tokens, Some(50));
                 assert_eq!(models[0].total_reasoning_tokens, Some(2));
 
-                let api_keys = store.stats_by_api_key(window(3)).await?;
+                let api_keys = store.stats_by_api_key(window(3), None).await?;
                 assert_eq!(api_keys.len(), 1);
                 assert_eq!(api_keys[0].total_input_tokens, Some(7));
                 assert_eq!(api_keys[0].total_output_tokens, Some(50));
@@ -1211,7 +1318,7 @@ mod tests {
                     assert_eq!(store.stats_overview(window(3), StatsFilter::All).await?.total_input_tokens, expected);
                     assert_eq!(store.stats_series(window(3), StatsFilter::All, 3_600_000).await?[0].total_input_tokens, expected);
                     assert_eq!(store.stats_by_model(window(3), StatsFilter::All).await?[0].total_input_tokens, expected);
-                    assert_eq!(store.stats_by_api_key(window(3)).await?[0].total_input_tokens, expected);
+                    assert_eq!(store.stats_by_api_key(window(3), None).await?[0].total_input_tokens, expected);
                 }
                 // 分属两桶仍按原始窗口合计计算，不平均两个桶的 TPS。
                 let next = recent + 3_600_000;
@@ -1270,7 +1377,7 @@ mod tests {
         assert_eq!(models[0].model_id.as_deref(), Some("revision-model-b"));
         assert_eq!(models[0].model, "Revised model");
         assert_eq!(models[0].avg_duration_ms, None);
-        let keys = store.stats_by_api_key(selected).await?;
+        let keys = store.stats_by_api_key(selected, None).await?;
         assert_eq!(keys[0].api_key_name, "Unknown API Key");
         assert!(
             store
@@ -1844,7 +1951,7 @@ mod tests {
                 .len(),
             2
         );
-        assert_eq!(store.stats_by_api_key(selected).await?.len(), 2);
+        assert_eq!(store.stats_by_api_key(selected, None).await?.len(), 2);
         // Legacy/internal turns can legitimately have no API key attribution.
         insert_turn(
             pool,
@@ -1870,7 +1977,7 @@ mod tests {
         )
         .execute(pool)
         .await?;
-        let keys = store.stats_by_api_key(selected).await?;
+        let keys = store.stats_by_api_key(selected, None).await?;
         assert_eq!(keys.len(), 3);
         let unknown = keys.iter().find(|key| key.api_key_id.is_empty()).unwrap();
         assert!(unknown.deleted);
@@ -1882,7 +1989,7 @@ mod tests {
         sqlx::query("DELETE FROM interaction_observations WHERE id='durable-unknown-key'")
             .execute(pool)
             .await?;
-        let retained_keys = store.stats_by_api_key(selected).await?;
+        let retained_keys = store.stats_by_api_key(selected, None).await?;
         assert_eq!(retained_keys.len(), 3);
         let retained_unknown = retained_keys
             .iter()

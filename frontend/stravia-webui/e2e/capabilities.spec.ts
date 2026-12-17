@@ -3,42 +3,38 @@ import { expect, test, type Page, type Request } from '@playwright/test'
 import { communityCapabilities, prepareApp } from './prepare-app'
 
 const builtInNavigation = [
-  '/',
-  '/conversations',
+  '/admin',
+  '/features',
   '/providers',
   '/models',
+  '/projects',
   '/api-keys',
-  '/connect',
-  '/media-understanding',
-  '/media-generation',
-  '/web-search',
-  '/reversible-redaction',
   '/logs',
   '/stats',
-  '/allowances',
   '/vendor-plugins',
+  '/workers',
   '/settings',
 ]
 
 const copy = {
   'en-US': {
-    settings: 'Settings',
+    settings: 'System settings',
     primaryNavigation: 'Primary navigation',
     openNavigation: 'Open navigation',
     providers: 'Providers',
     settingsSections: 'Settings sections',
-    settingsGroups: ['General', 'Network', 'Data', 'Account', 'Advanced'],
+    settingsGroups: ['General', 'Network', 'Data', 'Advanced'],
     loadFailedTitle: "Couldn't load edition features",
     loadFailedDescription: 'Navigation may be missing features of your edition until they load.',
     retry: 'Retry',
   },
   'zh-CN': {
-    settings: '设置',
+    settings: '系统设置',
     primaryNavigation: '主导航',
     openNavigation: '打开导航',
     providers: '供应商',
     settingsSections: '设置分组',
-    settingsGroups: ['通用', '网络', '数据', '账号', '高级'],
+    settingsGroups: ['通用', '网络', '数据', '高级'],
     loadFailedTitle: '无法加载版本功能',
     loadFailedDescription: '加载成功前，导航中可能缺少当前版本的功能。',
     retry: '重试',
@@ -81,7 +77,7 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
     await useLocale(page, locale)
     await page.setViewportSize({ width: 1280, height: 800 })
 
-    await page.goto('/settings')
+    await page.goto('/admin/settings')
     await expect(page.getByRole('heading', { name: text.settings, exact: true })).toBeVisible()
 
     const navigation = page.getByRole('navigation', { name: text.primaryNavigation })
@@ -89,7 +85,7 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
     const hrefs = await navigation
       .locator('a[href]')
       .evaluateAll((links) => links.map((link) => new URL((link as HTMLAnchorElement).href).pathname))
-    expect(hrefs.filter((href) => !builtInNavigation.includes(href))).toEqual([])
+    expect(hrefs.filter((href) => !builtInNavigation.includes(href.replace(/^\/admin\//, '/')))).toEqual([])
 
     const settingsNav = page.getByRole('navigation', { name: text.settingsSections })
     await expect(settingsNav.getByRole('link')).toHaveText([...text.settingsGroups])
@@ -105,7 +101,7 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
     await expect(page.locator('[data-slot="shell-notices"]')).toHaveCount(0)
 
     await page.setViewportSize({ width: 390, height: 800 })
-    await page.goto('/settings')
+    await page.goto('/admin/settings')
     await expect(page.getByRole('heading', { name: text.settings, exact: true })).toBeVisible()
     await expect(page.locator('[data-slot="shell-notices"]')).toHaveCount(0)
     await expect(page.locator('[data-extension-slot]')).toHaveCount(0)
@@ -136,7 +132,7 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
     })
 
     await page.setViewportSize({ width: 390, height: 800 })
-    await page.goto('/settings')
+    await page.goto('/admin/settings')
     const failure = page.getByRole('alert').filter({ hasText: text.loadFailedTitle })
     await expect(failure).toBeVisible()
     await expect(failure).toContainText(text.loadFailedDescription)

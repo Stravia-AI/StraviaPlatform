@@ -1,6 +1,6 @@
 <script lang="ts">
 import * as m from '#lib/paraglide/messages.js'
-import { goto } from '$app/navigation'
+import { afterNavigate, goto } from '$app/navigation'
 import { resolve } from '$app/paths'
 import { page } from '$app/state'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
@@ -8,6 +8,15 @@ import ArrowLeftIcon from '@lucide/svelte/icons/arrow-left'
 import PlusIcon from '@lucide/svelte/icons/plus'
 import RefreshCwIcon from '@lucide/svelte/icons/refresh-cw'
 
+import { ProviderAllowanceRead } from '#lib/provider-allowance-read.svelte.js'
+import {
+  allowanceStatus,
+  allowanceTime,
+  allowanceRefreshFailure,
+  allowanceErrorMessage,
+} from '#lib/provider-allowance-format.js'
+import AllowanceReadings from '#lib/components/allowance-readings.svelte'
+import { toast } from 'svelte-sonner'
 import { getModelChanges, syncToast, syncErrorToast, modelChangeReason } from '#lib/model-changes.js'
 
 import { admin } from '#lib/admin-client.js'
@@ -15,9 +24,10 @@ import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { effectiveModelDisplayName, logicalModelSecondaryId } from '#lib/logical-model.js'
 import { countLinkedModels } from '#lib/provider-list.js'
 import { parseEnumParam } from '#lib/url-query-state.js'
-import type { Provider, ProviderAccountHoldResumeResult, ProviderModelSyncSummary } from '#lib/types.js'
+import type { Provider, ProviderModelSyncSummary } from '#lib/types.js'
 import PageHeader from '#lib/components/page-header.svelte'
 import RequestFailure from '#lib/components/request-failure.svelte'
+import RoutePage from '#lib/components/route-page.svelte'
 import ProviderAccountHoldPanel from '#lib/components/provider-account-hold-panel.svelte'
 import ProviderConnectionView from '#lib/components/provider-connection-view.svelte'
 import ProviderCostView from '#lib/components/provider-cost-view.svelte'
@@ -34,12 +44,16 @@ import { tabsListVariants, tabsTriggerVariants } from '#lib/components/ui/tabs/i
 
 const providerId = $derived(page.params.id ?? '')
 
-const PROVIDER_DETAIL_VIEWS = ['connection', 'models', 'routes', 'cost'] as const
+const PROVIDER_DETAIL_VIEWS = ['connection', 'models', 'routes', 'cost', 'allowance'] as const
 type ProviderDetailView = (typeof PROVIDER_DETAIL_VIEWS)[number]
 
 const view = $derived(parseEnumParam(page.url.searchParams, 'view', PROVIDER_DETAIL_VIEWS, 'connection'))
 const queryClient = useQueryClient()
-const providersQuery = createQuery(() => ({ queryKey: ['providers'], queryFn: admin.providers.list }))
+const providersQuery = createQuery(() => ({
+  queryKey: ['providers'],
+  queryFn: admin.providers.list,
+  refetchInterval: 15_000,
+}))
 
 const providerDescriptorsQuery = createQuery(() => ({
   queryKey: ['provider-descriptors'],
@@ -52,14 +66,36 @@ let syncProviderId = $state('')
 const changesSheet = getModelChanges()
 let syncError = $state('')
 let autoSyncStarted = $state(false)
-let savedProvider = $state<Provider>()
 let accountHoldExpanded = $state(true)
-const provider = $derived(
-  savedProvider?.id === providerId ? savedProvider : providersQuery.data?.find((item) => item.id === providerId),
-)
+const provider = $derived(providersQuery.data?.find((item) => item.id === providerId))
 const descriptor = $derived(providerDescriptorsQuery.data?.find((item) => item.provider_id === provider?.vendor))
 const channel = $derived(descriptor?.channels.find((item) => item.id === provider?.channel))
-const supportsAllowance = $derived(channel?.capabilities.includes('allowance') ?? false)
+const reading = new ProviderAllowanceRead(queryClient, { providers: admin.providers.list, ...admin.allowances }, true)
+const allowance = $derived(reading.rows.get(providerId))
+
+// A cached absence while revalidating is not an eligibility decision.
+$effect(() => {
+  if (
+    provider &&
+    view === 'allowance' &&
+    !allowance &&
+    reading.snapshot.hasTargets &&
+    !reading.snapshot.fetching &&
+    !reading.snapshot.loadError
+  ) {
+    void goto(resolve(`admin/providers/${encodeURIComponent(providerId)}?view=connection`), { replaceState: true })
+  }
+})
+
+async function refreshAllowance() {
+  const result = await reading.refreshProvider(providerId)
+  if (result.status === 'failed') toast.error(localizeBackendErrorMessage(result.error))
+  if (result.status === 'refreshed') {
+    const failure = allowanceRefreshFailure(result.snapshot)
+    if (failure) toast.error(failure)
+    else toast.success(m.allowances_refreshed_provider({ provider: result.snapshot.provider_name }))
+  }
+}
 const canDiscoverModels = $derived(channel?.capabilities.includes('model_discovery') ?? false)
 const usesProviderModels = $derived(
   Boolean(
@@ -87,22 +123,26 @@ const detailTabs: Array<{ id: ProviderDetailView; label: () => string; count?: n
     count: countLinkedModels(providerId, routesQuery.data ?? []) || undefined,
   },
   { id: 'cost', label: m.provider_detail_tab_cost },
+  ...(allowance ? [{ id: 'allowance' as const, label: m.allowances_tab }] : []),
 ])
 
+// Only a completed creation action starts discovery. Bookmarks, reloads and history never replay it.
+let createdProvider = $state<string>()
+afterNavigate(({ type, from, shallow }) => {
+  if (!shallow)
+    createdProvider = type === 'goto' && from?.route.id === '/providers' ? page.state.createdProvider : undefined
+})
 $effect(() => {
-  if (page.url.searchParams.get('sync') === 'created' && provider && canDiscoverModels && !autoSyncStarted) {
+  if (createdProvider === providerId && provider && canDiscoverModels && !autoSyncStarted) {
     autoSyncStarted = true
     void syncModels()
   }
 })
 
-function handleAccountHoldResult(result: ProviderAccountHoldResumeResult): void {
-  if (savedProvider?.id === providerId) {
-    savedProvider = {
-      ...savedProvider,
-      account_hold: result.status === 'still_held' ? (result.account_hold ?? null) : null,
-    }
-  }
+function handleProviderSaved(saved: Provider): void {
+  queryClient.setQueryData<Provider[]>(['providers'], (items) =>
+    items?.map((item) => (item.id === saved.id ? saved : item)),
+  )
 }
 
 async function syncModels(id = providerId): Promise<ProviderModelSyncSummary | undefined> {
@@ -117,12 +157,6 @@ async function syncModels(id = providerId): Promise<ProviderModelSyncSummary | u
     if (id === providerId) syncStatus = 'success'
     await queryClient.invalidateQueries({ queryKey: ['provider-models', id] })
     await queryClient.invalidateQueries({ queryKey: ['provider-model-sync-state', id] })
-    if (page.params.id === id && page.url.searchParams.get('sync') === 'created') {
-      const url = new URL(page.url.href)
-
-      url.searchParams.delete('sync')
-      await goto(resolve(`providers/${encodeURIComponent(id)}${url.search}`), { replace: true, reset: false })
-    }
     syncToast(summary, changesSheet.reveal, () => void syncModels(id))
     return summary
   } catch (error) {
@@ -142,28 +176,30 @@ async function syncModels(id = providerId): Promise<ProviderModelSyncSummary | u
 </svelte:head>
 
 {#if providersQuery.isPending}
-  <div class="grid min-h-72 place-items-center"><Spinner /></div>
+  <RoutePage>
+    <div class="grid min-h-72 place-items-center"><Spinner /></div>
+  </RoutePage>
 {:else if providersQuery.isError && !provider}
-  <div class="route-page">
+  <RoutePage>
     <PageHeader title={m.common_model_service_details()} />
     <RequestFailure
       title={m.providers_model_services_not_loaded()}
       message={localizeBackendErrorMessage(providersQuery.error)}
       retry={() => providersQuery.refetch()}
       retrying={providersQuery.isFetching} />
-    <Button href="/providers" variant="outline">
+    <Button href="/admin/providers" variant="outline">
       <ArrowLeftIcon data-icon="inline-start" />{m.providers_back_model_services()}
     </Button>
-  </div>
+  </RoutePage>
 {:else if !provider}
-  <div class="route-page">
+  <RoutePage>
     <PageHeader title={m.providers_model_service_not_found()} />
-    <Button href="/providers" variant="outline">
+    <Button href="/admin/providers" variant="outline">
       <ArrowLeftIcon data-icon="inline-start" />{m.providers_back_model_services()}
     </Button>
-  </div>
+  </RoutePage>
 {:else}
-  <div class="route-page">
+  <RoutePage resource={effectiveView === 'allowance' ? 'entry' : undefined}>
     <PageHeader title={provider.name.trim() || provider.id}>
       {#snippet meta()}
         {@const credentialInvalid = provider.credential_status === 'invalid'}
@@ -174,16 +210,15 @@ async function syncModels(id = providerId): Promise<ProviderModelSyncSummary | u
             name={provider.name}
             logo={provider.id} />
           {#if provider.vendor}<TechnicalValue value={provider.vendor} copyable class="text-muted-foreground" />{/if}
-          {#if credentialInvalid || !provider.is_enabled || (!accountHold && !provider.allowance_suspension)}
-            <StatusIndicator
-              compact
-              label={credentialInvalid && provider.is_enabled
-                ? m.providers_credential_invalid()
-                : provider.is_enabled
-                  ? m.common_enabled_status()
-                  : m.common_inactive_status()}
-              tone={credentialInvalid && provider.is_enabled ? 'error' : provider.is_enabled ? 'healthy' : 'neutral'} />
-          {/if}
+          {#if provider.protocol && provider.protocol !== provider.vendor}<TechnicalValue
+              value={provider.protocol}
+              copyable
+              class="text-muted-foreground" />{/if}
+          <StatusIndicator
+            compact
+            label={provider.is_enabled ? m.common_enabled_status() : m.common_disabled_status()}
+            tone={provider.is_enabled ? 'healthy' : 'neutral'} />
+          {#if credentialInvalid}<StatusIndicator compact tone="error" label={m.providers_credential_invalid()} />{/if}
           {#if accountHold}
             <AccountHoldBadge
               hold={accountHold}
@@ -191,27 +226,56 @@ async function syncModels(id = providerId): Promise<ProviderModelSyncSummary | u
               onclick={() => (accountHoldExpanded = !accountHoldExpanded)} />
           {/if}
           {#if provider.allowance_suspension}<AllowanceSuspension suspension={provider.allowance_suspension} />{/if}
-          {#if credentialInvalid && !provider.is_enabled}
-            <Badge variant="destructive">{m.providers_credential_invalid()}</Badge>
+          {#if provider.model_allowance_suspension}
+            <StatusIndicator
+              compact
+              tone="warning"
+              label={provider.model_allowance_suspension === 'partial'
+                ? m.model_allowance_partial()
+                : m.model_allowance_all()} />
           {/if}
         </div>
       {/snippet}
       {#snippet actions()}
         {#if usesProviderModels}
-          <Button variant="outline" href={`/models/new?provider=${encodeURIComponent(provider.id)}`}>
+          <Button variant="outline" href={`/admin/models/new?provider=${encodeURIComponent(provider.id)}`}>
             <PlusIcon data-icon="inline-start" />{m.providers_use_model()}
           </Button>
         {/if}
       {/snippet}
     </PageHeader>
+    {#if providersQuery.isError}
+      <RequestFailure
+        title={m.providers_model_services_not_loaded()}
+        message={localizeBackendErrorMessage(providersQuery.error)}
+        retry={() => providersQuery.refetch()}
+        retrying={providersQuery.isFetching} />
+    {/if}
+    {#if reading.snapshot.loadError}
+      <RequestFailure
+        title={m.allowances_load_failed()}
+        message={localizeBackendErrorMessage(reading.snapshot.loadError)}
+        retry={reading.retryTargets}
+        retrying={reading.snapshot.fetching} />
+    {/if}
     <nav class={tabsListVariants()} data-variant="default" aria-label={m.common_model_service_details()}>
       {#each detailTabs as item (item.id)}
         <a
-          class={tabsTriggerVariants()}
+          class={tabsTriggerVariants({ class: 'max-sm:gap-1 max-sm:px-1.5' })}
           data-state={effectiveView === item.id ? 'active' : 'inactive'}
+          aria-label={item.id === 'allowance' && allowance?.summary.state === 'alert'
+            ? item.label() + ' · ' + m.allowances_alerts()
+            : undefined}
           aria-current={effectiveView === item.id ? 'page' : undefined}
-          href={resolve(`providers/${encodeURIComponent(providerId)}?view=${encodeURIComponent(item.id)}`)}>
+          href={resolve(`admin/providers/${encodeURIComponent(providerId)}?view=${encodeURIComponent(item.id)}`)}>
           {item.label()}
+          {#if item.id === 'allowance' && allowance?.summary.state === 'alert'}
+            <span
+              aria-hidden="true"
+              class={allowance.summary.windows[0].risk === 3
+                ? 'size-1.5 rotate-45 rounded-[1px] bg-destructive'
+                : 'size-1.5 rounded-full bg-warning'}></span>
+          {/if}
           {#if item.count}<Badge variant="secondary">{item.count}</Badge>{/if}
         </a>
       {/each}
@@ -225,13 +289,56 @@ async function syncModels(id = providerId): Promise<ProviderModelSyncSummary | u
           hold={provider.account_hold}
           collapsible
           bind:open={accountHoldExpanded}
-          class={effectiveView === 'connection' ? 'mx-auto w-full max-w-(--content-column-max-width)' : 'w-full'}
-          onResult={handleAccountHoldResult} />
+          class={effectiveView === 'connection' ? 'content-column' : 'w-full'} />
       {/if}
       {#if effectiveView === 'connection'}
-        <ProviderConnectionView {provider} onSaved={(saved: Provider) => (savedProvider = saved)} />
+        <ProviderConnectionView {provider} onSaved={handleProviderSaved} />
       {:else if effectiveView === 'cost'}
-        <ProviderCostView {provider} {supportsAllowance} />
+        <ProviderCostView {provider} allowance={provider.is_enabled ? allowance?.entry.snapshot : undefined} />
+      {:else if effectiveView === 'allowance'}
+        {#if allowance}
+          {@const { entry, summary } = allowance}
+          {@const snapshot = entry.snapshot}
+          <section class="route-section @container flex flex-col gap-3" aria-labelledby="allowance-details">
+            <div class="flex flex-wrap items-center gap-3">
+              <h2 id="allowance-details" class="font-structural text-base font-semibold">{m.allowances_detail()}</h2>
+              {#if snapshot?.plan_label}<span class="text-muted-foreground">{snapshot.plan_label}</span>{/if}
+              <div class="ms-auto flex flex-wrap items-center gap-2">
+                <Button variant="outline" href="/admin/providers/allowances">{m.allowances_title()}</Button>
+                <Button
+                  variant="outline"
+                  href={resolve(`admin/providers/allowances?provider=${encodeURIComponent(providerId)}`)}>
+                  {m.allowances_manage_connection()}
+                </Button>
+                <Button
+                  variant="outline"
+                  onclick={refreshAllowance}
+                  disabled={!entry.canRefresh}
+                  aria-busy={entry.refreshing}>
+                  {#if entry.refreshing}<Spinner aria-hidden="true" data-icon="inline-start" />{:else}<RefreshCwIcon
+                      data-icon="inline-start" />{/if}{m.common_refresh()}
+                </Button>
+              </div>
+            </div>
+            {#if summary.state === 'stale' || summary.state === 'failed' || summary.state === 'unchecked'}
+              <StatusIndicator compact {...allowanceStatus(summary, entry.refreshing)} />
+            {/if}
+            <AllowanceReadings {summary} detail fetchedAt={snapshot?.fetched_at} guarded={snapshot?.guard_supported} />
+            {#if entry.checkError}<p role="alert">{localizeBackendErrorMessage(entry.checkError)}</p>
+            {:else if entry.credentialInvalid}<p>{m.allowances_credential_invalid()}</p>
+            {:else if snapshot?.error}<p>{allowanceErrorMessage(snapshot.error.category)}</p>{/if}
+            {#if summary.state === 'stale'}<p>{m.allowances_history()}</p>
+            {:else if snapshot?.fetched_at}
+              <p class="text-xs text-muted-foreground">
+                {m.allowances_last_updated({ time: allowanceTime(snapshot.fetched_at) })}
+                {#if summary.windows.some(({ item }) => item.kind !== 'balance')}
+                  · {m.allowances_updated_hint()}{/if}
+              </p>
+            {/if}
+            {#if snapshot?.missing_guarded_keys?.length}<p class="text-warning">{m.allowances_missing_guards()}</p>{/if}
+          </section>
+        {:else if reading.snapshot.loading || reading.snapshot.fetching}<Spinner
+            aria-label={m.allowances_loading()} />{/if}
       {:else if effectiveView === 'models' && usesProviderModels}
         {#if syncProviderId === providerId && (syncStatus === 'syncing' || syncStatus === 'error')}
           <section class="rounded-xl border p-4" aria-live="polite">
@@ -249,7 +356,7 @@ async function syncModels(id = providerId): Promise<ProviderModelSyncSummary | u
               <div class="flex flex-wrap items-center justify-between gap-3">
                 <div>
                   <p class="font-medium text-destructive">
-                    {page.url.searchParams.get('sync') === 'created'
+                    {autoSyncStarted
                       ? m.providers_connection_saved_but_models_couldn_t_synced()
                       : m.model_changes_failed()}
                   </p>
@@ -285,7 +392,9 @@ async function syncModels(id = providerId): Promise<ProviderModelSyncSummary | u
             <div class="flex flex-col items-center gap-3 rounded-xl border border-dashed px-4 py-10 text-center">
               <p class="text-sm text-muted-foreground">{m.providers_no_models_use_model_service_yet()}</p>
               {#if usesProviderModels}
-                <Button variant="outline" href={resolve(`providers/${encodeURIComponent(providerId)}?view=models`)}>
+                <Button
+                  variant="outline"
+                  href={resolve(`admin/providers/${encodeURIComponent(providerId)}?view=models`)}>
                   {m.providers_browse_service_models()}
                 </Button>
               {/if}
@@ -318,7 +427,7 @@ async function syncModels(id = providerId): Promise<ProviderModelSyncSummary | u
                     </span>
                     <a
                       class="block font-medium hover:underline"
-                      href={resolve('/models/[id]', { id: reference.route.model_id })}>
+                      href={resolve(`admin/models/${encodeURIComponent(reference.route.model_id)}`)}>
                       <span class="block break-words">{effectiveModelDisplayName(reference.route)}</span>
                       {#if logicalModelSecondaryId(reference.route)}
                         <span class="block break-all font-technical text-xs font-normal text-muted-foreground">
@@ -350,5 +459,5 @@ async function syncModels(id = providerId): Promise<ProviderModelSyncSummary | u
         </section>
       {/if}
     {/key}
-  </div>
+  </RoutePage>
 {/if}

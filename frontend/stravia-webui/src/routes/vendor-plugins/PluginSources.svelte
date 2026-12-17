@@ -116,7 +116,10 @@ function confirmTrust() {
     await changed()
   })
 }
-function update(source: PluginSourceSummary, patch: { enabled?: boolean; include_prerelease?: boolean }) {
+function update(
+  source: PluginSourceSummary,
+  patch: { enabled?: boolean; include_prerelease?: boolean; auto_update?: boolean },
+) {
   void run(async () => {
     await api.pluginSources.update(source.id, patch)
     await changed()
@@ -310,6 +313,14 @@ function dateLabel(timestamp: number): string {
                     <Switch
                       bind:checked={() => source.enabled, (checked: boolean) => update(source, { enabled: checked })}
                       disabled={busy} />{m.plugin_sources_enabled()}
+                  </label>
+                  <label class="flex items-center gap-2">
+                    <Switch
+                      bind:checked={
+                        () => source.auto_update === true,
+                        (checked: boolean) => update(source, { auto_update: checked })
+                      }
+                      disabled={busy} />{m.plugin_sources_auto_update()}
                   </label>
                   {#if !source.official}
                     <label class="flex items-center gap-2">

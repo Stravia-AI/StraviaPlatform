@@ -8,6 +8,7 @@ use stravia_runtime_contract::protocol::ir::AiResponse;
 use stravia_runtime_contract::protocol::ir::ContentBlock;
 use stravia_runtime_contract::protocol::ir::MessageContent;
 use stravia_runtime_contract::protocol::ir::Role;
+use stravia_runtime_contract::protocol::ir::canonical::native_compaction_item;
 use stravia_runtime_contract::protocol::ir::vendor_ext::CHAT_REASONING_FIELD_META;
 
 pub struct ResponsesResponseFormatter;
@@ -22,8 +23,14 @@ impl ResponsesResponseFormatter {
                 .as_deref()
                 .unwrap_or(std::slice::from_ref(original))
             {
-                if let Some(native) = super::native_compaction_item(item) {
+                if let Some(native) = native_compaction_item(item) {
                     output.push(native);
+                    continue;
+                }
+                if let Some(update) = item.configuration_update_ref() {
+                    output.push(super::encoder::encode_configuration_update_item(
+                        item, update,
+                    ));
                     continue;
                 }
                 if item.role == Role::Assistant

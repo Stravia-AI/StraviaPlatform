@@ -296,7 +296,10 @@ def assert_mapping_and_hit_detail(env: dict[str, Any], fixture: dict[str, Any]) 
     redaction = fixture["expectations"]["redaction"]
     content = restored(env, redaction["key"], redaction["model"], f"Again {SECRET} please.")
     assert content == f"Again {SECRET} please."
-    reference = REFERENCE.search(json.dumps(env["received"]["redaction"][-1]["body"]))
+    any_reference = re.compile(rf"(?:{REFERENCE.pattern}|<!--sr:[a-z]{{28}}-->)")
+    reference = any_reference.search(
+        json.dumps(env["received"]["redaction"][-1]["body"], ensure_ascii=False)
+    )
     assert reference is not None and reference.group() == redaction["reference"], (
         "the upgraded mapping must be reused for the same plaintext"
     )
@@ -455,25 +458,24 @@ def assert_native_compaction_survives(env: dict[str, Any], fixture: dict[str, An
 
 
 def assert_api_key_injections_converted(env: dict[str, Any]) -> None:
-    """Legacy booleans survive as canonical arrays, independently of the master switch."""
-    expected = {
-        "none": (True, []),
-        "web": (True, ["web_search"]),
-        "understanding": (True, ["media_understanding"]),
-        "generation": (True, ["media_generation"]),
-        "web-understanding": (True, ["web_search", "media_understanding"]),
-        "web-generation": (True, ["web_search", "media_generation"]),
-        "understanding-generation": (True, ["media_understanding", "media_generation"]),
-        "all-disabled": (False, ["web_search", "media_understanding", "media_generation"]),
-        "all-enabled": (True, ["web_search", "media_understanding", "media_generation"]),
-    }
+    """Legacy item flags must not disable inherited features or change the master switch."""
+    status, body = http_request("GET", f"{env['admin']}/api/v1/projects", headers=env["auth"])
+    assert status == 200, body
+    default, = [item for item in body["data"] if item["is_default"]]
+    assert default["allow_all_models"] is True and default["feature_overrides"] == {}, default
     status, body = http_request("GET", f"{env['admin']}/api/v1/api-keys", headers=env["auth"])
     assert status == 200, body
     keys = {item["name"]: item for item in body["data"]}
-    for suffix, (enabled, injections) in expected.items():
+    for key in keys.values():
+        assert key["history_recall_enabled"] is False, key
+    for suffix in (
+        "none", "web", "understanding", "generation", "web-understanding", "web-generation",
+        "understanding-generation", "all-disabled", "all-enabled",
+    ):
         key = keys[f"upgrade-injection-{suffix}"]
-        assert key["transparent_injection_enabled"] is enabled, key
-        assert key["transparent_injections"] == injections, key
+        assert key["transparent_injection_enabled"] is (suffix != "all-disabled"), key
+        assert key["project_id"] == default["id"], key
+        assert "transparent_injections" not in key and "mcp_access_enabled" not in key, key
 
 
 @BACKENDS

@@ -113,6 +113,7 @@ pub struct SessionContext {
     pub ingress: ProtocolId,
     pub transport: TransportKind,
     pub principal: Principal,
+    pub project_id: String,
     /// 请求规划阶段预加载的透明注入偏好快照；未预加载时（如独立 Hook 测试）为 `None`。
     pub transparent_injections: Option<super::tool::TransparentInjectionSnapshot>,
     pub cancellation: crate::CancellationToken,
@@ -234,9 +235,10 @@ pub enum HookAction {
     PatchResponse(ResponsePatch),
     PatchToolResult(ToolResultPatch),
     ExposeTool(ToolId),
+    /// Principal-authorized generation Route IDs, resolved once by the request hook.
     ExposeGenerate {
-        image: bool,
-        speech: bool,
+        image: Vec<String>,
+        speech: Vec<String>,
     },
     ExposeRead {
         scope: super::tool::ReadExposureScope,

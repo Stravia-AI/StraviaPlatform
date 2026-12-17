@@ -126,10 +126,7 @@ impl VendorCatalogSync {
     /// provider index in the same confirmed revision when the cached scope is
     /// missing. A provider absent from the index or returning no scope is
     /// `ProviderNotFound`, never an empty success.
-    pub(crate) async fn provider_scope(
-        &self,
-        provider_id: &str,
-    ) -> anyhow::Result<CatalogProviderScope> {
+    pub async fn provider_scope(&self, provider_id: &str) -> anyhow::Result<CatalogProviderScope> {
         if let Some(scope) = self.catalog.cached_provider_scope(provider_id).await? {
             return Ok(scope);
         }
@@ -220,6 +217,7 @@ impl VendorCatalogSync {
     /// and WebSockets stay unavailable and no provider identity reaches the
     /// guest through host imports.
     async fn run(&self, request: CatalogSyncRequest) -> anyhow::Result<CatalogSyncOutcome> {
+        self.plugins.synchronize_catalog().await?;
         let (plugin, operation, _epoch) = self.plugins.acquire_fallback_package()?;
         let cancellation = CancellationToken::new();
         let deadline = Deadline::fixed(Instant::now() + SYNC_DEADLINE);

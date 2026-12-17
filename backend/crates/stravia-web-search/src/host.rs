@@ -14,6 +14,12 @@ pub trait PublicSearchHost: Send + Sync {
     async fn authorize(&self, principal: &Principal) -> Option<SearchAccess>;
     async fn runner_ready(&self) -> bool;
     async fn config(&self) -> Result<WebSearchConfig, WebSearchError>;
+    async fn config_for_principal(
+        &self,
+        _principal: &Principal,
+    ) -> Result<WebSearchConfig, WebSearchError> {
+        self.config().await
+    }
     async fn runner(&self) -> Result<WebSearchRunner, WebSearchError>;
 }
 

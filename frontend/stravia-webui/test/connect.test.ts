@@ -3,10 +3,9 @@ import { describe, expect, test } from 'bun:test'
 import {
   CLI_TOOLS,
   apiKeyAllowsModel,
-  apiKeyHasWebSearch,
   buildCode,
+  cliToolSupportsModel,
   cliToolSupportsWebSearchNotice,
-  connectWebSearchNoticeState,
   defineClientModel,
   isNonLoopbackHttpUrl,
   maskApiKey,
@@ -23,11 +22,24 @@ describe('Connect clients', () => {
     }
   })
 
-  test('respects explicit allow_all_models and allows empty restricted allowlists', () => {
-    expect(apiKeyAllowsModel({ allow_all_models: true, model_ids: [] }, 'model-id')).toBe(true)
-    expect(apiKeyAllowsModel({ allow_all_models: false, model_ids: [] }, 'model-id')).toBe(false)
-    expect(apiKeyAllowsModel({ allow_all_models: false, model_ids: ['model-id'] }, 'model-id')).toBe(true)
-    expect(apiKeyAllowsModel({ allow_all_models: false, model_ids: ['other-model-id'] }, 'model-id')).toBe(false)
+  test('excludes image generation from chat mappings while retaining OpenCode image output', () => {
+    expect(cliToolSupportsModel('codex-cli', 'image_generation')).toBe(false)
+    expect(cliToolSupportsModel('claude-code', 'image_generation')).toBe(false)
+    expect(cliToolSupportsModel('opencode', 'image_generation')).toBe(true)
+    expect(cliToolSupportsModel('opencode', 'inference')).toBe(true)
+  })
+
+  test('derives route access from the API key project', () => {
+    const projectsById = new Map([
+      ['proj-all', { allow_all_models: true, model_ids: [] }],
+      ['proj-restricted', { allow_all_models: false, model_ids: ['model-a'] }],
+      ['proj-empty', { allow_all_models: false, model_ids: [] }],
+    ])
+    expect(apiKeyAllowsModel({ project_id: 'proj-all' }, 'model-a', projectsById)).toBe(true)
+    expect(apiKeyAllowsModel({ project_id: 'proj-restricted' }, 'model-a', projectsById)).toBe(true)
+    expect(apiKeyAllowsModel({ project_id: 'proj-restricted' }, 'model-b', projectsById)).toBe(false)
+    expect(apiKeyAllowsModel({ project_id: 'proj-empty' }, 'model-a', projectsById)).toBe(false)
+    expect(apiKeyAllowsModel({ project_id: 'proj-missing' }, 'model-a', projectsById)).toBe(false)
   })
 
   test('masks API Keys consistently without exposing most of the prefix', () => {
@@ -55,10 +67,11 @@ describe('Connect clients', () => {
       apiKey: 'sk-img-key',
       host: 'http://localhost:5174',
       language: 'curl',
-      imageOptions: { size: '1792x1024', responseFormat: 'url', n: 3 },
+      imageOptions: { size: '1792x1024', responseFormat: 'url', background: 'transparent', n: 3 },
     })
     expect(t2iCurl).toContain('http://localhost:5174/v1/images/generations')
     expect(t2iCurl).toContain('"size":"1792x1024"')
+    expect(t2iCurl).toContain('"background":"transparent"')
     expect(t2iCurl).toContain('"response_format":"url"')
     expect(t2iCurl).toContain('"n":3')
 
@@ -68,11 +81,21 @@ describe('Connect clients', () => {
       apiKey: 'sk-img-key',
       host: 'http://localhost:5174',
       language: 'curl',
-      imageOptions: { size: '2048x2048', responseFormat: 'b64_json', n: 2 },
+      imageOptions: { size: '2048x2048', responseFormat: 'b64_json', background: 'transparent', n: 2 },
     })
     expect(editCurl).toContain('http://localhost:5174/v1/images/edits')
     expect(editCurl).toContain('-F "image[]=@./reference.png"')
+    expect(editCurl).toContain('-F "background=transparent"')
     expect(editCurl).toContain('-F "n=2"')
+
+    const defaultGenCurl = buildCode({
+      protocol: 'openai-images-generations',
+      model: 'nano-img',
+      apiKey: 'sk-img-key',
+      host: 'http://localhost:5174',
+      language: 'curl',
+    })
+    expect(defaultGenCurl).not.toContain('"background"')
 
     const geminiStreamCurl = buildCode({
       protocol: 'google-gemini-image',
@@ -82,7 +105,7 @@ describe('Connect clients', () => {
       language: 'curl',
       imageOptions: {
         geminiMode: 'image-to-image',
-        geminiAspectRatio: '16:9',
+        geminiAspectRatio: '2:3',
         geminiImageSize: '2K',
         geminiCandidateCount: 2,
         geminiStream: true,
@@ -90,7 +113,7 @@ describe('Connect clients', () => {
     })
     expect(geminiStreamCurl).toContain('http://localhost:5174/v1beta/models/gemini-img:streamGenerateContent?alt=sse')
     expect(geminiStreamCurl).toContain('"inlineData"')
-    expect(geminiStreamCurl).toContain('"aspectRatio":"16:9"')
+    expect(geminiStreamCurl).toContain('"aspectRatio":"2:3"')
     expect(geminiStreamCurl).toContain('"imageSize":"2K"')
     expect(geminiStreamCurl).toContain('"candidateCount":2')
 
@@ -110,7 +133,6 @@ describe('Connect clients', () => {
     const route = {
       id: 'route',
       purpose: 'inference',
-      image_generation_bound: false,
       web_search_bound: false,
       model_id: 'shared-model',
       display_name: 'Shared Model',
@@ -145,35 +167,7 @@ describe('Connect clients', () => {
     expect(isNonLoopbackHttpUrl('http://0.0.0.0:8080')).toBe(true)
   })
 
-  test('derives web search notice states from platform status and API key grant', () => {
-    const granted = { transparent_injection_enabled: true, transparent_injections: ['web_search'] as const }
-    const denied = { transparent_injection_enabled: true, transparent_injections: [] as const }
-    const injectionOff = { transparent_injection_enabled: false, transparent_injections: ['web_search'] as const }
-
-    expect(apiKeyHasWebSearch({ ...granted, transparent_injections: [...granted.transparent_injections] })).toBe(true)
-    expect(
-      apiKeyHasWebSearch({ ...injectionOff, transparent_injections: [...injectionOff.transparent_injections] }),
-    ).toBe(false)
-
-    const withGrant = { ...granted, transparent_injections: [...granted.transparent_injections] }
-    const withoutGrant = { ...denied, transparent_injections: [...denied.transparent_injections] }
-
-    expect(connectWebSearchNoticeState('enabled', withGrant)).toBe('ready')
-    expect(connectWebSearchNoticeState('enabled', withoutGrant)).toBe('missing_key')
-    expect(connectWebSearchNoticeState('enabled', undefined)).toBe('unknown')
-
-    expect(connectWebSearchNoticeState('disabled', withGrant)).toBe('missing_platform')
-    expect(connectWebSearchNoticeState('disabled', withoutGrant)).toBe('missing_both')
-    expect(connectWebSearchNoticeState('disabled', undefined)).toBe('missing_platform')
-
-    expect(connectWebSearchNoticeState('loading', withoutGrant)).toBe('missing_key')
-    expect(connectWebSearchNoticeState('loading', withGrant)).toBe('loading')
-    expect(connectWebSearchNoticeState('loading', undefined)).toBe('loading')
-
-    expect(connectWebSearchNoticeState('unavailable', withoutGrant)).toBe('missing_key')
-    expect(connectWebSearchNoticeState('unavailable', withGrant)).toBe('unknown')
-    expect(connectWebSearchNoticeState('unavailable', undefined)).toBe('unknown')
-
+  test('identifies clients with a native web search notice', () => {
     expect(cliToolSupportsWebSearchNotice('codex-cli')).toBe(true)
     expect(cliToolSupportsWebSearchNotice('claude-code')).toBe(true)
     expect(cliToolSupportsWebSearchNotice('antigravity')).toBe(true)

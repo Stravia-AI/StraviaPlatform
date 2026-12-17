@@ -78,24 +78,23 @@ pub(crate) fn content_block_wire_value(block: &ContentBlock) -> serde_json::Valu
     value
 }
 
+fn base64_data_url(url: &str) -> Option<(&str, &str)> {
+    let (mime, payload) = url.strip_prefix("data:")?.split_once(';')?;
+    Some((mime, payload.strip_prefix("base64,")?))
+}
+
 /// Parse a `data:<media_type>;base64,<data>` URL into canonical media.
 ///
 /// Unrecognized data URLs remain ordinary URLs so protocol validation can
 /// report the unsupported source instead of silently discarding it.
 pub(crate) fn parse_data_url_source(mut url: String) -> MediaSource {
-    if let Some(rest) = url.strip_prefix("data:")
-        && let Some(semi) = rest.find(';')
-    {
-        let after = &rest[semi + 1..];
-        if after.starts_with("base64,") {
-            let media_type = rest[..semi].to_string();
-            let prefix_len = "data:".len() + semi + 1 + "base64,".len();
-            url.drain(..prefix_len);
-            return MediaSource::Base64 {
-                media_type,
-                data: url,
-            };
-        }
+    if let Some((mime, data)) = base64_data_url(&url) {
+        let media_type = mime.to_owned();
+        url.drain(..url.len() - data.len());
+        return MediaSource::Base64 {
+            media_type,
+            data: url,
+        };
     }
     MediaSource::Url(url)
 }

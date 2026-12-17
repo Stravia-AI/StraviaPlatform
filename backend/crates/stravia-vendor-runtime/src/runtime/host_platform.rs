@@ -57,10 +57,23 @@ fn to_wit_codec_error(err: CodecError) -> wit_codec::CodecError {
     }
 }
 
+// WIT gives us an owned buffer. Once decoded, no field of the request borrows
+// it. Write the reply in place instead of sizing the entire JSON first and
+// holding a second body-sized allocation until the host call returns.
+fn encode_into_request_buffer(
+    mut input: Vec<u8>,
+    value: &impl serde::Serialize,
+) -> serde_json::Result<Vec<u8>> {
+    input.clear();
+    serde_json::to_writer(&mut input, value)?;
+    Ok(input)
+}
+
 fn to_wit_encoded_request(
     encoded: stravia_vendor_sdk::codec::EncodedRequest,
+    request_json: Vec<u8>,
 ) -> Result<wit_codec::EncodedRequest, wit_codec::CodecError> {
-    let body = stravia_protocol_contract::json::to_vec(&encoded.body)
+    let body = encode_into_request_buffer(request_json, &encoded.body)
         .map_err(|e| codec_err("trapped", format!("failed to serialize encoded body: {e}")))?;
     let metadata_json = encoded
         .metadata
@@ -358,7 +371,7 @@ impl wit_codec::Host for StoreState {
             None => None,
         };
         match codec::encode_request(&egress_protocol, request, options.as_ref()) {
-            Ok(encoded) => Ok(to_wit_encoded_request(encoded)),
+            Ok(encoded) => Ok(to_wit_encoded_request(encoded, request_json)),
             Err(err) => Ok(Err(to_wit_codec_error(err))),
         }
     }
@@ -473,7 +486,7 @@ impl wit_codec::Host for StoreState {
             }
         };
         codec::normalize_request_tool_results(&mut request);
-        match stravia_protocol_contract::json::to_vec(&request) {
+        match encode_into_request_buffer(request_json, &request) {
             Ok(bytes) => Ok(Ok(bytes)),
             Err(err) => Ok(Err(codec_err(
                 "trapped",
@@ -513,7 +526,7 @@ impl wit_codec::Host for StoreState {
         if let Err(err) = codec::prune_request(&egress_protocol, &caps, &mut request) {
             return Ok(Err(to_wit_codec_error(err)));
         }
-        match stravia_protocol_contract::json::to_vec(&request) {
+        match encode_into_request_buffer(request_json, &request) {
             Ok(bytes) => Ok(Ok(bytes)),
             Err(err) => Ok(Err(codec_err(
                 "trapped",
@@ -586,7 +599,7 @@ impl wit_open_responses::Host for StoreState {
             }
         };
         codec::prepare_responses_compaction_request(&mut request);
-        match stravia_protocol_contract::json::to_vec(&request) {
+        match encode_into_request_buffer(request_json, &request) {
             Ok(bytes) => Ok(Ok(bytes)),
             Err(err) => Ok(Err(codec_err(
                 "trapped",
@@ -728,7 +741,7 @@ impl wit_anthropic_thinking::Host for StoreState {
             }
         };
         anthropic_thinking::apply_anthropic_egress_metadata(&provider, &mut request);
-        match stravia_protocol_contract::json::to_vec(&request) {
+        match encode_into_request_buffer(request_json, &request) {
             Ok(bytes) => Ok(Ok(bytes)),
             Err(err) => Ok(Err(platform_err(
                 "trapped",
@@ -793,7 +806,7 @@ impl wit_anthropic_thinking::Host for StoreState {
             Ok(body) => body,
             Err(err) => return Ok(Err(to_wit_platform_error(err))),
         };
-        match stravia_protocol_contract::json::to_vec(&normalized) {
+        match encode_into_request_buffer(input_json, &normalized) {
             Ok(bytes) => Ok(Ok(bytes)),
             Err(err) => Ok(Err(platform_err(
                 "trapped",
@@ -835,6 +848,20 @@ impl wit_anthropic_thinking::Host for StoreState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rewritten_request_has_no_stale_tail_and_preserves_escaped_text_on_growth() {
+        let original = vec![b'x'; 4096];
+        let small = serde_json::json!({"input": "短"});
+        let bytes = encode_into_request_buffer(original, &small).unwrap();
+        assert_eq!(bytes, serde_json::to_vec(&small).unwrap());
+
+        let expanded = serde_json::json!({"input": "\n\"\\".repeat(4096)});
+        assert_eq!(
+            encode_into_request_buffer(bytes, &expanded).unwrap(),
+            serde_json::to_vec(&expanded).unwrap()
+        );
+    }
 
     #[test]
     fn request_and_response_codec_limits_are_split() {

@@ -38,6 +38,16 @@ export type {
   ObservationWorkspaceSnapshot,
 } from '#lib/observation-workspace.js'
 
+/** Shared inspector geometry. Width callbacks use rem; the workspace is measured
+ * in CSS pixels. Commit writes the user's preference only after resizing ends. */
+export interface ObservationInspectorLayout {
+  width: number
+  containerWidth: number
+  onwidthchange: (width: number) => void
+  onwidthcommit: (width: number) => void
+  portalTarget?: HTMLElement
+}
+
 /**
  * ObservationWorkspaceController 的 Svelte 壳：把推送快照镜像为 $state 字段，
  * 方法逐字透传。编排语义全部在控制器里；这里不新增逻辑。
@@ -53,6 +63,7 @@ export class ObservationWorkspace {
   workerFilter = $state('all')
   modelFilter = $state('all')
   apiKeyFilter = $state('all')
+  projectFilter = $state('all')
   statusFilter = $state('all')
   minRunStop = $state(0)
   minRunsFilter = $state(1)
@@ -137,6 +148,7 @@ export class ObservationWorkspace {
   setWorkerFilter = (value: string): void => this.#controller.setWorkerFilter(value)
   setModelFilter = (value: string): void => this.#controller.setModelFilter(value)
   setApiKeyFilter = (value: string): void => this.#controller.setApiKeyFilter(value)
+  setProjectFilter = (value: string): void => this.#controller.setProjectFilter(value)
   setStatusFilter = (value: string): void => this.#controller.setStatusFilter(value)
   setMinRunStop = (value: number): void => this.#controller.setMinRunStop(value)
   setClientErrorTypeFilter = (value: ClientErrorType | 'all'): void => this.#controller.setClientErrorTypeFilter(value)
@@ -174,6 +186,7 @@ export class ObservationWorkspace {
     this.workerFilter = snapshot.workerFilter
     this.modelFilter = snapshot.modelFilter
     this.apiKeyFilter = snapshot.apiKeyFilter
+    this.projectFilter = snapshot.projectFilter
     this.statusFilter = snapshot.statusFilter
     this.minRunStop = snapshot.minRunStop
     this.minRunsFilter = snapshot.minRunsFilter

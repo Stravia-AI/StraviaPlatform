@@ -17,6 +17,7 @@ impl AgentRunner {
             run_limits: Arc::new(Mutex::new(HashMap::new())),
             run_lifecycles: Arc::from([]),
             tool_authorizer: None,
+            definition_config_resolver: None,
             turns,
             atomic_state_store: None,
             prompt_admissions: None,
@@ -48,6 +49,14 @@ impl AgentRunner {
 
     pub(crate) fn with_tool_authorizer(mut self, authorizer: Arc<dyn AgentToolAuthorizer>) -> Self {
         self.tool_authorizer = Some(authorizer);
+        self
+    }
+
+    pub(crate) fn with_definition_config_resolver(
+        mut self,
+        resolver: Arc<dyn AgentDefinitionConfigResolver>,
+    ) -> Self {
+        self.definition_config_resolver = Some(resolver);
         self
     }
 
@@ -88,6 +97,19 @@ impl AgentRunner {
             .and_then(|record| record.config.model_id)
     }
 
+    pub(crate) async fn definition_model_for_principal(
+        &self,
+        principal: &Principal,
+        id: &AgentDefinitionId,
+    ) -> Option<String> {
+        if let Some(resolver) = &self.definition_config_resolver
+            && let Ok(Some(config)) = resolver.resolve(principal, id).await
+        {
+            return config.enabled.then_some(config.model_id).flatten();
+        }
+        self.definition_model(id).await
+    }
+
     pub(crate) async fn definition_model_with_thinking_level(
         &self,
         id: &AgentDefinitionId,
@@ -98,6 +120,22 @@ impl AgentRunner {
             .ok()
             .filter(|record| record.config.enabled)
             .and_then(|record| record.config.model_id.zip(record.config.thinking_level))
+    }
+
+    pub(crate) async fn definition_model_with_thinking_level_for_principal(
+        &self,
+        principal: &Principal,
+        id: &AgentDefinitionId,
+    ) -> Option<(String, stravia_runtime_contract::thinking::ThinkingLevel)> {
+        if let Some(resolver) = &self.definition_config_resolver
+            && let Ok(Some(config)) = resolver.resolve(principal, id).await
+        {
+            return config
+                .enabled
+                .then(|| config.model_id.zip(config.thinking_level))
+                .flatten();
+        }
+        self.definition_model_with_thinking_level(id).await
     }
 
     pub(crate) fn validate_definition_tools(
@@ -201,12 +239,27 @@ impl AgentRunner {
                     "Parent Turn belongs to a different Agent Definition",
                 ));
             }
-            if self
-                .definitions
-                .get_current(&snapshot.definition_id)
-                .await
-                .is_ok_and(|current| !current.config.enabled)
-            {
+            let effective_enabled = match &self.definition_config_resolver {
+                Some(resolver) => match resolver
+                    .resolve(&input.principal, &snapshot.definition_id)
+                    .await?
+                {
+                    Some(config) => config.enabled,
+                    None => self
+                        .definitions
+                        .get_current(&snapshot.definition_id)
+                        .await
+                        .map(|current| current.config.enabled)
+                        .unwrap_or(true),
+                },
+                None => self
+                    .definitions
+                    .get_current(&snapshot.definition_id)
+                    .await
+                    .map(|current| current.config.enabled)
+                    .unwrap_or(true),
+            };
+            if !effective_enabled {
                 return Err(AgentRunError::new(
                     "definition_disabled",
                     "Agent Definition is disabled",
@@ -229,11 +282,18 @@ impl AgentRunner {
                 snapshot.thinking_level,
             )
         } else {
-            let record = self
+            let mut record = self
                 .definitions
                 .get_current(&input.definition_id)
                 .await
                 .map_err(|error| AgentRunError::new("definition_unavailable", error.to_string()))?;
+            if let Some(resolver) = &self.definition_config_resolver
+                && let Some(resolved_config) = resolver
+                    .resolve(&input.principal, &input.definition_id)
+                    .await?
+            {
+                record.config = resolved_config;
+            }
             if !record.config.enabled {
                 return Err(AgentRunError::new(
                     "definition_disabled",
@@ -295,8 +355,10 @@ impl AgentRunner {
             }
         };
         let turn_id = AgentTurnId::agent();
-        let admission_id = uuid::Uuid::new_v4();
-        let user_prompt_id = admission_id.to_string();
+        let admission_id =
+            stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
+        let logical_turn_uuid = uuid::Uuid::new_v4();
+        let user_prompt_id = logical_turn_uuid.to_string();
         let user_prompt_created_at_ms = chrono::Utc::now().timestamp_millis();
         let (client_conversation_id, client_conversation_created_at_ms) = if root_turn_id.is_none()
         {
@@ -316,6 +378,7 @@ impl AgentRunner {
             crate::generation_chain::AgentRunLineageConfig {
                 principal: &input.principal,
                 admission_id,
+                logical_turn_id: logical_turn_uuid,
                 created_at_ms: user_prompt_created_at_ms,
                 generation_root_id: generation_session_id.as_str().to_owned(),
                 parent_checkpoint_id,
@@ -420,6 +483,7 @@ impl AgentRunner {
                         ingress: stravia_runtime_contract::protocol::ids::OPEN_RESPONSES_2026_04_24,
                         transport: TransportKind::Http,
                         principal: input.principal.clone(),
+                        project_id: crate::db::models::DEFAULT_PROJECT_ID.to_owned(),
                         transparent_injections: None,
                         cancellation: cancellation.clone(),
                         inherited_media_turns: Vec::new(),
@@ -981,7 +1045,7 @@ impl AgentRunner {
                 principal: commit.input.principal.clone(),
                 kind: TurnNodeKind::Agent,
                 payload_version: 1,
-                atomic_checkpoint_id: commit.state_checkpoint_id.map(|id| id.to_string()),
+                atomic_checkpoint_id: commit.state_checkpoint_id.clone(),
                 payload: serde_json::json!({
                     "state_checkpoint_id": commit.state_checkpoint_id,
                     "context_window_id": commit.context_window_id,
@@ -1034,7 +1098,7 @@ struct TurnCommitContext<'a> {
     model_id: &'a str,
     thinking_level: Option<stravia_runtime_contract::thinking::ThinkingLevel>,
     turn_id: &'a AgentTurnId,
-    state_checkpoint_id: Option<uuid::Uuid>,
+    state_checkpoint_id: Option<String>,
     context_window_id: Option<uuid::Uuid>,
     context_window_index: Option<u64>,
     user_prompt_id: &'a str,

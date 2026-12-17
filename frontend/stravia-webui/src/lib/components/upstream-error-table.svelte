@@ -7,6 +7,7 @@ import { failureOriginLabel, upstreamErrorOutcomeLabel, upstreamErrorOutcomeTone
 import { resolveExecutionBackend } from '#lib/observation-worker.js'
 import { formatPhysicalMetricsSummary } from '#lib/physical-metrics.js'
 import type { UpstreamErrorSummary } from '#lib/types.js'
+import ObservationErrorSummary from '#lib/components/observation-error-summary.svelte'
 import { Badge } from '#lib/components/ui/badge/index.js'
 import {
   DataTable,
@@ -17,9 +18,15 @@ import {
 
 let {
   items,
+  selected,
   loading,
   onselect,
-}: { items: UpstreamErrorSummary[]; loading: boolean; onselect: (error: UpstreamErrorSummary) => void } = $props()
+}: {
+  items: UpstreamErrorSummary[]
+  selected?: UpstreamErrorSummary
+  loading: boolean
+  onselect: (error: UpstreamErrorSummary) => void
+} = $props()
 const labels = $derived(getDataTableLabels())
 const helper = createDataTableColumnHelper<UpstreamErrorSummary>()
 
@@ -123,6 +130,8 @@ const columns = helper.columns([
 
 {#snippet requestTime(error: UpstreamErrorSummary)}
   <button
+    aria-current={selected?.id === error.id ? 'true' : undefined}
+    data-observation-key={`upstream:${error.id}`}
     class="text-start underline-offset-4 hover:underline"
     onclick={(event) => {
       event.stopPropagation()
@@ -133,14 +142,10 @@ const columns = helper.columns([
 {/snippet}
 
 {#snippet errorCell(error: UpstreamErrorSummary)}
-  <div class="min-w-0">
-    <span class="block whitespace-normal break-words" title={error.error.message ?? error.error.code ?? undefined}>
-      {errorLabel(error)}
-    </span>
-    <span class="block font-technical text-xs whitespace-normal break-words text-muted-foreground">
-      {[error.error.code, failureOriginLabel(error.error.source)].filter(Boolean).join(' · ')}
-    </span>
-  </div>
+  <ObservationErrorSummary
+    message={error.error.message}
+    code={error.error.code}
+    source={failureOriginLabel(error.error.source)} />
 {/snippet}
 
 {#snippet outcomeCell(error: UpstreamErrorSummary)}
@@ -210,6 +215,7 @@ const columns = helper.columns([
 
 <style>
 .upstream-error-table {
+  container: failure-results / inline-size;
   display: flex;
   flex: 1;
   flex-direction: column;
@@ -230,6 +236,7 @@ const columns = helper.columns([
   margin: 0;
   padding: 0;
   overflow-y: auto;
+  border-radius: var(--radius-lg);
 }
 .failure-row {
   display: flex;
@@ -241,10 +248,10 @@ const columns = helper.columns([
   cursor: pointer;
 }
 .failure-row:hover,
-.failure-row:focus-visible {
+.failure-row:focus-within {
   background: color-mix(in oklab, var(--muted) 45%, var(--background));
 }
-.failure-row:focus-visible {
+.failure-row:focus-within {
   outline: 2px solid var(--ring);
   outline-offset: -2px;
 }
@@ -296,7 +303,7 @@ const columns = helper.columns([
   min-width: 0;
   overflow-wrap: anywhere;
 }
-@container route-page (max-width: 52rem) {
+@container failure-results (max-width: 52rem) {
   .desktop-table {
     display: none;
   }

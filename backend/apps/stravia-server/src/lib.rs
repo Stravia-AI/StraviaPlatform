@@ -16,8 +16,8 @@ use axum::response::{IntoResponse, Response};
 #[cfg(all(feature = "embed-webui", not(debug_assertions)))]
 use rust_embed::RustEmbed;
 
+use stravia_admin::identity::{AdminAuth, SingleAdminAuthProvider, SingleAdminAuthorizer};
 use stravia_core::Gateway;
-use stravia_core::admin::identity::{AdminAuth, SingleAdminAuthProvider, SingleAdminAuthorizer};
 
 mod admin_entry;
 mod admin_routes;
@@ -285,16 +285,19 @@ async fn api_not_found() -> StatusCode {
     StatusCode::NOT_FOUND
 }
 
+// 启动、管理入口和 WebUI 回退必须对网关协议路径作出相同判断。
+fn is_gateway_namespace(path: &str) -> bool {
+    matches!(
+        path.strip_prefix('/').and_then(|p| p.split('/').next()),
+        Some("v1" | "v1beta" | "mcp" | "codex" | "omp")
+    )
+}
+
 #[cfg(all(feature = "embed-webui", not(debug_assertions)))]
 fn is_reserved_api_namespace(path: &str) -> bool {
-    matches!(
-        path,
-        "/api" | "/v1" | "/v1beta" | "/mcp" | "/codex" | "/worker"
-    ) || path.starts_with("/mcp/")
+    is_gateway_namespace(path)
+        || matches!(path, "/api" | "/worker")
         || path.starts_with("/api/")
-        || path.starts_with("/v1/")
-        || path.starts_with("/v1beta/")
-        || path.starts_with("/codex/")
         || path.starts_with("/worker/")
 }
 
@@ -467,23 +470,21 @@ mod tests {
     }
 
     #[async_trait::async_trait]
-    impl stravia_core::admin::identity::AdminAuthorizer for DenyingAuthorizer {
+    impl stravia_admin::identity::AdminAuthorizer for DenyingAuthorizer {
         async fn authorize(
             &self,
-            _principal: &stravia_core::admin::identity::AdminPrincipal,
-            _action: stravia_core::admin::identity::AdminAction,
-            resource: &stravia_core::admin::identity::AdminResourceRef<'_>,
-        ) -> Result<(), stravia_core::admin::identity::AuthorizationDenied> {
+            _principal: &stravia_admin::identity::AdminPrincipal,
+            _action: stravia_admin::identity::AdminAction,
+            resource: &stravia_admin::identity::AdminResourceRef<'_>,
+        ) -> Result<(), stravia_admin::identity::AuthorizationDenied> {
             if resource
                 .id
                 .is_some_and(|path| path.starts_with(self.denied_prefix))
             {
-                return Err(
-                    stravia_core::admin::identity::AuthorizationDenied::forbidden(
-                        "ee_role_denied",
-                        "Not permitted by commercial authorizer",
-                    ),
-                );
+                return Err(stravia_admin::identity::AuthorizationDenied::forbidden(
+                    "ee_role_denied",
+                    "Not permitted by commercial authorizer",
+                ));
             }
             Ok(())
         }
@@ -502,7 +503,7 @@ mod tests {
         .build()
         .await
         .expect("build gateway");
-        let admin_auth = stravia_core::admin::identity::AdminAuth::new(gateway.storage.clone());
+        let admin_auth = stravia_admin::identity::AdminAuth::new(gateway.storage.clone());
         admin_auth
             .ensure_native_admin()
             .await
@@ -722,7 +723,7 @@ mod tests {
                     .header(header::CONTENT_TYPE, "application/json")
                     .header("x-stravia-csrf", "1")
                     .body(Body::from(
-                        r#"{"name":"ce-mcp-key","mcp_access_enabled":true,"transparent_injection_enabled":false,"transparent_injections":[],"model_ids":[]}"#,
+                        r#"{"name":"ce-mcp-key","transparent_injection_enabled":false}"#,
                     ))
                     .unwrap(),
             )

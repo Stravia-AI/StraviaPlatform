@@ -38,10 +38,20 @@ async fn official_source_has_embedded_trust_and_recovers_missing_key() {
         MarketClient::with_test_origins(storage.clone(), origin.clone(), origin.clone(), origin)
             .unwrap();
     let store = Arc::new(storage.vendor_plugins().clone());
-    let market = PluginMarketplace::new(store.clone(), client);
+    let market = Arc::new(PluginMarketplace::new(store.clone(), client));
+    let dir = tempfile::tempdir().unwrap();
+    let gateway = Gateway::from_storage(
+        GatewayConfig {
+            data_dir: dir.path().to_owned(),
+            ..Default::default()
+        },
+        storage.clone(),
+    )
+    .await
+    .unwrap();
     market.initialize_official(false).await.unwrap();
     let source = market.list_sources().await.unwrap().pop().unwrap();
-    assert!(source.official && source.enabled && !source.include_prerelease);
+    assert!(source.official && source.enabled && !source.include_prerelease && !source.auto_update);
     assert!(source.error.is_none());
     assert!(!source.public_key.is_empty());
     assert_eq!(
@@ -70,13 +80,13 @@ async fn official_source_has_embedded_trust_and_recovers_missing_key() {
     assert!(restored.trust_revision > unconfigured.trust_revision);
 
     let patch_err = market
-        .patch_source(&source.id, None, Some(false))
+        .patch_source(&gateway, &source.id, None, Some(false), None)
         .await
         .unwrap_err();
     assert_eq!(patch_err.code, "invalid_request");
 
     market
-        .patch_source(&source.id, Some(false), None)
+        .patch_source(&gateway, &source.id, Some(false), None, None)
         .await
         .unwrap();
     market.initialize_official(true).await.unwrap();
@@ -175,7 +185,7 @@ struct Harness {
     _dir: tempfile::TempDir,
     _server: tokio::task::JoinHandle<()>,
     gateway: Gateway,
-    market: PluginMarketplace,
+    market: Arc<PluginMarketplace>,
     storage: DynStorage,
     base: String,
     state: Arc<FixtureState>,
@@ -198,7 +208,10 @@ impl Harness {
             base.clone(),
         )
         .unwrap();
-        let market = PluginMarketplace::new(Arc::new(storage.vendor_plugins().clone()), client);
+        let market = Arc::new(PluginMarketplace::new(
+            Arc::new(storage.vendor_plugins().clone()),
+            client,
+        ));
         let dir = tempfile::tempdir().unwrap();
         let gateway = Gateway::from_storage(
             GatewayConfig {
@@ -212,7 +225,7 @@ impl Harness {
         for source in market.list_sources().await.unwrap() {
             if source.official && source.enabled {
                 market
-                    .patch_source(&source.id, Some(false), None)
+                    .patch_source(&gateway, &source.id, Some(false), None, None)
                     .await
                     .unwrap();
             }
@@ -366,7 +379,7 @@ async fn stale_source_does_not_stop_other_sources_refreshing() {
     let change = async {
         h.state.release_list_blocked.notified().await;
         h.market
-            .patch_source(&one, Some(false), None)
+            .patch_source(&h.gateway, &one, Some(false), None, None)
             .await
             .unwrap();
         h.state.resume_release_list.notify_one();
@@ -991,6 +1004,7 @@ fn source_is_due_enforces_one_hour_success_ttl_fifteen_minute_failure_backoff_an
         trust_revision: 1,
         enabled: true,
         include_prerelease: false,
+        auto_update: false,
         mirrored: Some(true),
         checked_at: None,
         succeeded_at: None,

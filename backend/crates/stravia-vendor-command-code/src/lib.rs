@@ -81,6 +81,7 @@ pub fn descriptor() -> VendorDescriptor {
     ]);
     VendorDescriptor {
         supports_tool_feedback: false,
+        forwards_responses_image_generation: Some(false),
         egress_shapes: vec![
             serde_json::from_str(include_str!("../egress-shape.json"))
                 .expect("valid Command Code egress shape"),
@@ -123,6 +124,9 @@ pub fn descriptor() -> VendorDescriptor {
             capabilities,
             website: None,
             implementation: None,
+            image_reference_limits: Default::default(),
+            default_image_reference_limit: None,
+            supports_transparent_image_background: false,
             config_groups: vec![
                 ConfigGroup {
                     id: "authentication".into(),

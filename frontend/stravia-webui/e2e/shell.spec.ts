@@ -1,31 +1,70 @@
 import { expect, test } from '@playwright/test'
 
-import { prepareApp } from './prepare-app'
+import { communityCapabilities, prepareApp } from './prepare-app'
 
 test.beforeEach(async ({ page }) => {
   await prepareApp(page)
 })
 
+test('the shell omits absent tenants and only shows account details outside single-admin mode', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.goto('/projects/default/connect')
+  const scope = page
+    .getByRole('navigation', { name: 'Breadcrumb' })
+    .getByRole('button', { name: 'Switch project: Default', exact: true })
+  await expect(scope).toHaveText('Default')
+  const personal = page.getByRole('button', { name: 'Personal menu' })
+  await expect(personal).toHaveText('')
+  await expect(page.getByText('Global admin', { exact: true })).toHaveCount(0)
+  await personal.press('Enter')
+  const menu = page.getByRole('menu')
+  await expect(menu.getByRole('menuitem')).toHaveText(['Personal settings', 'Sign out'])
+  await expect(menu).not.toContainText(/playwright-admin|Global admin/)
+  await page.keyboard.press('Escape')
+  await expect(personal).toBeFocused()
+  await scope.press('Enter')
+  const detail = page.getByRole('dialog', { name: 'Switch project' })
+  await expect(detail.getByRole('searchbox')).toBeFocused()
+  await expect(detail).not.toContainText(/playwright-admin|Global admin|Standalone/)
+  await page.keyboard.press('Escape')
+  await expect(scope).toBeFocused()
+  await page.route('**/api/v1/capabilities', (route) =>
+    route.fulfill({ json: { ...communityCapabilities, auth_mode: 'external' } }),
+  )
+  await page.reload()
+  await expect(personal).toContainText('playwright-admin')
+  await personal.click()
+  await expect(menu).toContainText('playwright-admin')
+  await expect(page.getByText('Global admin', { exact: true })).toHaveCount(0)
+  await page.keyboard.press('Escape')
+  await expect(scope).toHaveText('Default')
+  await scope.click()
+  await expect(detail).toContainText('playwright-admin')
+})
+
 test('navigation shows the marketplace update count from the API', async ({ page }) => {
   await page.setViewportSize({ width: 1200, height: 800 })
   await page.route('**/api/v1/plugin-marketplace', (route) =>
-    route.fulfill({ json: { data: { sources: [], entries: [], update_count: 2 } } }),
+    route.fulfill({ json: { data: { sources: [], entries: [], update_count: 2, auto_updates: [] } } }),
   )
-  await page.goto('/settings')
+  await page.goto('/admin/settings')
   const navigation = page.getByRole('navigation', { name: 'Primary navigation' })
   const link = navigation.getByRole('link', { name: /Vendor plugins.*Update available.*2/i })
   await expect(link).toBeVisible()
-  await expect(navigation.locator('a[href="/vendor-plugins"]').locator('..')).toContainText('2')
+  await expect(navigation.locator('a[href="/admin/vendor-plugins"]').locator('..')).toContainText('2')
   await page.getByRole('button', { name: 'Collapse navigation' }).click()
   await expect(link).toHaveAttribute('aria-label', /Update available.*2/)
+  await link.click()
+  await expect(page).toHaveURL(/\/admin\/vendor-plugins$/)
+  await expect(link).toHaveAttribute('aria-current', 'page')
 })
 
 test('current navigation stays highlighted without hover across routes and sidebar modes', async ({ page }) => {
   await page.setViewportSize({ width: 1200, height: 800 })
-  await page.goto('/connect')
+  await page.goto('/projects/default/connect')
   const navigation = page.getByRole('navigation', { name: 'Primary navigation' })
-  const connect = navigation.locator('a[href="/connect"]')
-  const models = navigation.locator('a[href="/models"]')
+  const connect = navigation.locator('a[href="/projects/default/connect"]')
+  const models = navigation.locator('a[href="/projects/default/models"]')
 
   for (const colorScheme of ['light', 'dark'] as const) {
     await page.emulateMedia({ colorScheme })
@@ -38,6 +77,11 @@ test('current navigation stays highlighted without hover across routes and sideb
 
   await page.getByRole('button', { name: 'Collapse navigation' }).click()
   await expect(connect).not.toHaveCSS('background-color', 'rgba(0, 0, 0, 0)')
+  await models.hover()
+  await expect(models).not.toHaveCSS(
+    'background-color',
+    await connect.evaluate((el) => getComputedStyle(el).backgroundColor),
+  )
   await models.click()
   await page.mouse.move(1000, 700)
   await expect(models).toHaveAttribute('aria-current', 'page')
@@ -46,7 +90,7 @@ test('current navigation stays highlighted without hover across routes and sideb
 
   await page.setViewportSize({ width: 500, height: 800 })
   await page.getByRole('button', { name: 'Open navigation' }).click()
-  await expect(page.getByRole('dialog').locator('a[href="/models"]')).not.toHaveCSS(
+  await expect(page.getByRole('dialog').locator('a[href="/projects/default/models"]')).not.toHaveCSS(
     'background-color',
     'rgba(0, 0, 0, 0)',
   )
@@ -54,11 +98,14 @@ test('current navigation stays highlighted without hover across routes and sideb
 
 test('sidebar stays usable in expanded and compact modes', async ({ page }) => {
   await page.setViewportSize({ width: 1200, height: 800 })
-  await page.goto('/settings')
-  await expect(page.getByRole('heading', { name: 'Settings', exact: true })).toBeVisible()
+  await page.goto('/admin/settings')
+  await expect(page.getByRole('heading', { name: 'System settings', exact: true })).toBeVisible()
   const firstLevelBreadcrumb = page.getByRole('navigation', { name: 'Breadcrumb' })
-  await expect(firstLevelBreadcrumb).toHaveText('Settings')
-  await expect(firstLevelBreadcrumb.getByText('Settings')).toHaveAttribute('aria-current', 'page')
+  await expect(firstLevelBreadcrumb.getByRole('link', { name: 'Global administration' })).toHaveAttribute(
+    'href',
+    '/admin',
+  )
+  await expect(firstLevelBreadcrumb.getByText('System settings')).toHaveAttribute('aria-current', 'page')
 
   const navigation = page.getByRole('navigation', { name: 'Primary navigation' })
   const main = page.getByRole('main')
@@ -66,9 +113,12 @@ test('sidebar stays usable in expanded and compact modes', async ({ page }) => {
   await page.getByRole('button', { name: 'Collapse navigation' }).click()
   await expect(page.getByRole('button', { name: 'Expand navigation' })).toHaveAttribute('aria-expanded', 'false')
   await expect.poll(async () => (await main.boundingBox())!.width).toBeGreaterThan(expandedContent!.width)
-  await expect(navigation.getByRole('link', { name: 'Settings', exact: true })).toHaveAttribute('aria-current', 'page')
+  await expect(navigation.getByRole('link', { name: 'System settings', exact: true })).toHaveAttribute(
+    'aria-current',
+    'page',
+  )
   const providerItem = navigation.getByRole('link', { name: 'Providers', exact: true })
-  await expect(providerItem).toHaveAttribute('href', '/providers')
+  await expect(providerItem).toHaveAttribute('href', '/admin/providers')
   await providerItem.click()
   await expect(page).toHaveURL(/\/providers$/)
   await page.goBack()
@@ -77,9 +127,38 @@ test('sidebar stays usable in expanded and compact modes', async ({ page }) => {
   await expect(page.getByRole('button', { name: 'Collapse navigation' })).toHaveAttribute('aria-expanded', 'true')
 })
 
+test('the compact rail centers the titlebar toggle, navigation and footer actions on the same axis', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1200, height: 540 })
+  await page.goto('/projects/default/chat')
+  await page.getByRole('button', { name: 'Collapse navigation' }).click()
+  const navigation = page.getByRole('navigation', { name: 'Primary navigation' })
+  const toggle = page.getByRole('button', { name: 'Expand navigation' })
+  for (const name of ['Global administration', 'Return to project']) {
+    const destination = navigation.getByRole('link', { name, exact: true })
+    await expect(destination).toBeVisible()
+    await expect
+      .poll(async () => {
+        const rail = (await navigation.boundingBox())!
+        const icons = navigation.locator('a > svg, button > svg').or(toggle.locator('svg'))
+        return icons.evaluateAll(
+          (elements, axis) =>
+            elements.every((icon) => {
+              const box = icon.getBoundingClientRect()
+              return Math.abs(box.left + box.width / 2 - axis) <= 0.5
+            }),
+          rail.x + rail.width / 2,
+        )
+      })
+      .toBe(true)
+    await destination.click()
+  }
+})
+
 test('sidebar preferences survive reloads and ignore shortcuts while editing', async ({ page }) => {
   await page.setViewportSize({ width: 1200, height: 800 })
-  await page.goto('/settings?view=data')
+  await page.goto('/admin/settings?view=data')
   await page.getByRole('button', { name: 'Collapse navigation' }).click()
   await expect.poll(() => page.evaluate(() => localStorage.getItem('stravia-sidebar-state'))).toBe('collapsed')
   await page.reload()
@@ -87,6 +166,8 @@ test('sidebar preferences survive reloads and ignore shortcuts while editing', a
 
   const input = page.getByRole('main').locator('input:not([type="hidden"]):enabled').first()
   await input.focus()
+  await page.keyboard.press('Control+k')
+  await expect(page.getByRole('dialog', { name: 'Jump to page' })).toHaveCount(0)
   await page.keyboard.press('Control+b')
   await page.keyboard.press('Meta+b')
   await expect(input).toBeFocused()
@@ -112,14 +193,44 @@ test('sidebar preferences survive reloads and ignore shortcuts while editing', a
   await expect(link).toBeFocused()
 })
 
+test('page jump follows the current workspace and excludes hidden pages', async ({ page }) => {
+  await page.goto('/projects/default/connect')
+  const jump = page.getByRole('button', { name: 'Jump to page' })
+  await jump.focus()
+  await page.keyboard.press('Control+k')
+  const dialog = page.getByRole('dialog', { name: 'Jump to page' })
+  const search = dialog.getByRole('combobox')
+  await expect(search).toBeFocused()
+  await search.fill('Providers')
+  await expect(dialog.getByText('No matching pages.')).toBeVisible()
+  await search.fill('available MODELS')
+  await search.press('Enter')
+  await expect(page).toHaveURL('/projects/default/models')
+  await expect(dialog).toHaveCount(0)
+  await page
+    .getByRole('navigation', { name: 'Primary navigation' })
+    .getByRole('link', { name: 'Global administration' })
+    .click()
+  await jump.click()
+  await expect(search).toHaveValue('')
+  await expect(dialog.getByRole('option', { name: 'Workers' })).toHaveCount(0)
+  await dialog.getByRole('option', { name: 'Providers' }).click()
+  await expect(page).toHaveURL('/admin/providers')
+  await jump.press('Meta+k')
+  await search.press('Escape')
+  await expect(jump).toBeFocused()
+  await page.setViewportSize({ width: 390, height: 844 })
+  await expect(jump).toHaveCount(0)
+})
+
 test('mobile navigation closes on Escape and selection and restores its trigger', async ({ page }) => {
   await page.setViewportSize({ width: 767, height: 800 })
-  await page.goto('/settings')
+  await page.goto('/admin/settings')
   const trigger = page.getByRole('button', { name: 'Open navigation' })
   await trigger.click()
   const dialog = page.getByRole('dialog')
   await expect(dialog).toBeVisible()
-  await expect(dialog.getByRole('link', { name: 'Chat', exact: true })).toBeFocused()
+  await expect(dialog.getByRole('link', { name: 'All projects', exact: true })).toBeFocused()
   await page.keyboard.press('Escape')
   await expect(dialog).toHaveCount(0)
   await expect(trigger).toBeFocused()
@@ -136,10 +247,10 @@ test('mobile navigation closes on Escape and selection and restores its trigger'
 })
 
 test('nested breadcrumbs keep real parent destinations', async ({ page }) => {
-  await page.goto('/models/new')
+  await page.goto('/admin/models/new')
   const breadcrumb = page.getByRole('navigation', { name: 'Breadcrumb' })
   const parent = breadcrumb.getByRole('link', { name: 'Models', exact: true })
-  await expect(parent).toHaveAttribute('href', '/models')
+  await expect(parent).toHaveAttribute('href', '/admin/models')
   await expect(breadcrumb.getByText('Create', { exact: true })).toHaveAttribute('aria-current', 'page')
   await parent.click()
   await expect(page).toHaveURL(/\/models$/)
@@ -149,12 +260,12 @@ test('nested breadcrumbs keep real parent destinations', async ({ page }) => {
 
 test('settings groups use one in-page navigation instead of nesting another sidebar', async ({ page }) => {
   await page.setViewportSize({ width: 1200, height: 800 })
-  await page.goto('/settings')
+  await page.goto('/admin/settings')
 
   const nav = page.getByRole('navigation', { name: 'Settings sections' })
   await expect(nav).toHaveCount(1)
   await expect(page.getByRole('button', { name: 'Select Settings section' })).toHaveCount(0)
-  await expect(page.getByRole('region', { name: 'Appearance' })).toHaveCount(1)
+  await expect(page.getByRole('region', { name: 'Custom currency' })).toHaveCount(1)
   await expect(page.getByRole('region', { name: 'Proxy' })).toHaveCount(0)
 
   await nav.getByRole('link', { name: 'Network' }).click()
@@ -167,16 +278,43 @@ test('settings groups use one in-page navigation instead of nesting another side
 })
 
 test('desktop port controls stay hidden outside the Tauri shell', async ({ page }) => {
-  await page.goto('/settings')
+  await page.goto('/admin/settings')
   await expect(page.getByRole('heading', { name: 'Desktop', exact: true })).toHaveCount(0)
 
   await page.goto('/')
   await expect(page.getByRole('heading', { name: 'Fixed desktop port unavailable' })).toHaveCount(0)
 })
 
+test('sign out leaves no workspace visible, including on history navigation', async ({ page }) => {
+  let authenticated = true
+  await page.route('**/api/v1/auth/state', (route) =>
+    route.fulfill({
+      json: { mode: 'server', authenticated, setup_authorized: false, username: authenticated ? 'test-admin' : null },
+    }),
+  )
+  await page.route('**/api/v1/auth/logout', (route) => {
+    authenticated = false
+    return route.fulfill({ status: 204 })
+  })
+  await page.route('**/api/v1/auth/refresh', (route) => route.fulfill({ status: 401 }))
+  await page.goto('/admin/settings')
+  await page.getByRole('button', { name: 'Personal menu' }).press('Enter')
+  await page.getByRole('menuitem', { name: 'Personal settings' }).press('Enter')
+  await expect(page.getByRole('main').getByText('test-admin', { exact: true })).toBeVisible()
+  await page.getByRole('button', { name: 'Personal menu' }).press('Enter')
+  await page.getByRole('menuitem', { name: 'Sign out' }).press('Enter')
+  await page.waitForURL('**/login')
+  await expect(page.getByRole('button', { name: 'Sign in', exact: true })).toBeVisible()
+  await page.goBack()
+  await expect(page).toHaveURL(/\/login$/)
+  await expect(page.getByRole('button', { name: 'Sign in', exact: true })).toBeVisible()
+  await expect(page.getByText('test-admin', { exact: true })).toHaveCount(0)
+  await expect(page.getByRole('navigation', { name: 'Primary navigation' })).toHaveCount(0)
+})
+
 test('system theme follows browser color-scheme changes', async ({ page }) => {
   await page.emulateMedia({ colorScheme: 'light' })
-  await page.goto('/settings')
+  await page.goto('/account')
   const root = page.locator('html')
   const body = page.locator('body')
   await expect(root).not.toHaveClass(/\bdark\b/)
@@ -196,7 +334,7 @@ test('system theme follows browser color-scheme changes', async ({ page }) => {
 
 test('settings sections only scroll the main content', async ({ page }) => {
   await page.setViewportSize({ width: 900, height: 360 })
-  await page.goto('/settings?view=data')
+  await page.goto('/admin/settings?view=data')
 
   const trigger = page.getByRole('button', { name: 'Collapse navigation' })
   const navigation = page.getByRole('navigation', { name: 'Primary navigation' })
@@ -216,16 +354,16 @@ test('settings sections only scroll the main content', async ({ page }) => {
 const standardPages = [
   '/allowances',
   '/api-keys',
-  '/connect',
+  '/projects/default/connect',
   '/logs',
   '/media-generation',
   '/media-understanding',
+  '/web-search',
   '/models',
   '/providers',
   '/settings',
   '/stats',
   '/vendor-plugins',
-  '/web-search',
 ]
 
 for (const path of standardPages) {
@@ -258,7 +396,7 @@ for (const path of standardPages) {
   })
 }
 
-test('Credential Protection keeps the enable switch and one-sentence data flow in its header', async ({ page }) => {
+test('Credential Protection keeps the enable switch beside the heading', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 })
   await page.route('**/api/v1/reversible-redaction/rules', (route) =>
     route.fulfill({ json: { data: { rules: [], prefilter: '', filter: '' } } }),
@@ -266,13 +404,11 @@ test('Credential Protection keeps the enable switch and one-sentence data flow i
   await page.route('**/api/v1/reversible-redaction/discoveries**', (route) =>
     route.fulfill({ json: { data: { items: [], next_cursor: null } } }),
   )
-  await page.goto('/reversible-redaction')
+  await page.goto('/admin/reversible-redaction')
   const title = page.getByRole('heading', { level: 1, name: 'Credential Protection' })
   await expect(title).toBeVisible()
   const header = page.locator('header').filter({ has: title })
-  const note = header.locator('p')
-  await expect(note).toHaveCount(1)
-  await expect(note).toHaveText('When enabled, replace detected credentials in requests from every API key.')
+  await expect(header.locator('p')).toHaveCount(0)
   // 总开关与标题同行，不再另占一个设置行。
   const toggle = header.getByRole('switch', { name: 'Enable credential protection' })
   await expect(toggle).toBeVisible()
@@ -284,19 +420,21 @@ test('Credential Protection keeps the enable switch and one-sentence data flow i
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
 })
 
-test('All conversations keeps only the one-sentence local history risk under its title', async ({ page }) => {
+test('Conversation history keeps only the one-sentence local history risk under its title', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 })
-  await page.goto('/conversations')
+  await page.goto('/projects/default/chat?view=history')
   const title = page.getByRole('heading', { level: 1, name: 'All conversations' })
   await expect(title).toBeVisible()
   const note = page.locator('header').filter({ has: title }).locator('p')
   await expect(note).toHaveCount(1)
   await expect(note).toHaveText('History stays in this browser; clearing site data deletes it.')
+  const navigation = page.getByRole('navigation', { name: 'Primary navigation' })
+  await expect(navigation.getByRole('link', { name: 'Legacy conversations' })).toHaveCount(0)
 })
 
 test('page header status sits on the title row and stays after the title on narrow screens', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 })
-  await page.goto('/logs')
+  await page.goto('/admin/logs')
   const title = page.getByRole('heading', { level: 1 })
   const header = page.locator('header').filter({ has: title })
   const status = header.getByRole('status')
@@ -317,7 +455,53 @@ test('page header status sits on the title row and stays after the title on narr
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
 })
 
-test('content container caps at 120rem, centers, and keeps one left edge across workbench pages', async ({ page }) => {
+test('shell insets stay symmetric when the mobile top bar replaces the desktop rail', async ({ page }) => {
+  await page.goto('/projects/default/connect')
+  const main = page.getByRole('main')
+  await expect(main.getByRole('heading', { level: 1 })).toBeVisible()
+  for (const width of [320, 767, 768, 1440]) {
+    await page.setViewportSize({ width, height: 720 })
+    await expect
+      .poll(() =>
+        main.evaluate((node) => {
+          const outer = node.getBoundingClientRect()
+          const inner = node.firstElementChild!.getBoundingClientRect()
+          const top = inner.top - outer.top + node.scrollTop
+          return {
+            top: outer.top,
+            frame: [innerWidth - outer.right, innerHeight - outer.bottom],
+            insets: [
+              inner.left - outer.left,
+              outer.right - inner.right,
+              top,
+              Math.round(node.scrollHeight - top - inner.height),
+            ],
+          }
+        }),
+      )
+      .toEqual({ top: width < 768 ? 56 : 40, frame: width < 768 ? [0, 0] : [8, 8], insets: [16, 16, 16, 16] })
+  }
+})
+
+test('a long settings column keeps its bottom inset after scrolling to the end', async ({ page }) => {
+  await page.setViewportSize({ width: 1250, height: 540 })
+  await page.goto('/admin/settings')
+  await expect(page.locator('#currency')).toBeVisible()
+  const main = page.getByRole('main')
+  await expect
+    .poll(() =>
+      main.evaluate((node) => {
+        node.scrollTop = node.scrollHeight
+        const content = node.querySelector('.settings-column')!
+        return node.scrollTop > 0
+          ? Math.round(node.getBoundingClientRect().bottom - content.getBoundingClientRect().bottom)
+          : null
+      }),
+    )
+    .toBe(16)
+})
+
+test('content container centers full workspaces, resource lists and forms within the shell', async ({ page }) => {
   const container = page.getByRole('main').locator('> div')
   const containerBox = async () => {
     const box = await container.boundingBox()
@@ -325,9 +509,9 @@ test('content container caps at 120rem, centers, and keeps one left edge across 
   }
 
   await page.setViewportSize({ width: 1440, height: 900 })
-  await page.goto('/providers')
+  await page.goto('/admin/providers')
   await expect(container.getByRole('heading', { level: 1 })).toBeVisible()
-  await expect.poll(containerBox).toEqual({ x: 282, width: 1124 })
+  await expect.poll(containerBox).toEqual({ x: 256 + 16, width: 1440 - 256 - 8 - 2 * 16 })
 
   await page.setViewportSize({ width: 2560, height: 1440 })
   // 展开侧栏时主区 2296px，内容达到 120rem 上限，两侧各留 188px。
@@ -337,7 +521,8 @@ test('content container caps at 120rem, centers, and keeps one left edge across 
   await expect.poll(containerBox).toEqual({ x: 48 + 292, width: 1920 })
 
   await page.getByRole('button', { name: 'Expand navigation' }).click()
-  const titleLeft: Record<string, number> = {}
+  const workspace = { x: 256 + 188, width: 1920 }
+  await expect.poll(containerBox).toEqual(workspace)
   const titleOf = async (path: string) => {
     await page.goto(path)
     // 刷新后先出现启动页（自带 main 与 h1），页头必须限定在应用壳层容器内，否则会量到随后被卸载的启动标题。
@@ -347,14 +532,16 @@ test('content container caps at 120rem, centers, and keeps one left edge across 
     await expect.poll(async () => (await title.boundingBox()) !== null).toBe(true)
     return Math.round((await title.boundingBox())!.x)
   }
-  for (const path of ['/providers', '/providers/missing-provider', '/models']) {
-    titleLeft[path] = await titleOf(path)
-  }
-  expect(new Set(Object.values(titleLeft)).size, JSON.stringify(titleLeft)).toBe(1)
+  expect(await titleOf('/providers/missing-provider')).toBe(workspace.x)
+  expect(await titleOf('/providers')).toBeGreaterThan(workspace.x)
 
-  // 表单页的页头随设置列在容器内居中：左缘 = 容器左缘 + (容器宽 - 设置列宽) / 2。
-  const rem = await page.evaluate(() => parseFloat(getComputedStyle(document.documentElement).fontSize))
+  // 双栏编辑器整体居中；标题和保存栏对齐表单左缘。
   const formTitleLeft = await titleOf('/models/new')
-  expect(Math.abs(formTitleLeft - (titleLeft['/providers'] + (1920 - 48 * rem) / 2))).toBeLessThanOrEqual(1)
-  await expect.poll(containerBox).toMatchObject({ x: titleLeft['/providers'], width: 1920 })
+  const form = (await container.locator('form').first().boundingBox())!
+  const actions = (await container.locator('[data-slot="model-editor-footer"]').boundingBox())!
+  expect(form.x).toBeGreaterThan(workspace.x)
+  expect(Math.abs(formTitleLeft - form.x)).toBeLessThanOrEqual(1)
+  expect(Math.abs(actions.x - form.x)).toBeLessThanOrEqual(1)
+  expect(Math.abs(form.x - workspace.x - (workspace.width - form.width) / 2)).toBeLessThanOrEqual(1)
+  await expect.poll(containerBox).toMatchObject({ x: workspace.x, width: 1920 })
 })

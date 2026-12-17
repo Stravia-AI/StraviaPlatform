@@ -115,32 +115,51 @@ impl AdminIdentityStore for SqliteAdminIdentityStore {
         Ok(())
     }
 
-    async fn update_credentials_and_revoke_all(
+    async fn update_username(
         &self,
         expected_revision: i64,
         username: &str,
-        password_hash: &str,
     ) -> anyhow::Result<bool> {
         let mut transaction = self.pool.begin_write().await?;
         let result = sqlx::query(
-            "UPDATE admin_identity SET username = ?, password_hash = ?, \
-     credential_revision = credential_revision + 1 \
+            "UPDATE admin_identity SET username = ? \
      WHERE singleton_id = 1 AND credential_revision = ?",
+        )
+        .bind(username)
+        .bind(expected_revision)
+        .execute(&mut *transaction)
+        .await?;
+        transaction.commit().await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    async fn update_credentials_and_revoke_all(
+        &self,
+        expected_revision: i64,
+        username: Option<&str>,
+        password_hash: &str,
+    ) -> anyhow::Result<Option<Option<String>>> {
+        let mut transaction = self.pool.begin_write().await?;
+        let updated = sqlx::query_as::<_, (Option<String>,)>(
+            "UPDATE admin_identity SET username = COALESCE(?, username), password_hash = ?, \
+     credential_revision = credential_revision + 1 \
+     WHERE singleton_id = 1 AND credential_revision = ? \
+     RETURNING username",
         )
         .bind(username)
         .bind(password_hash)
         .bind(expected_revision)
-        .execute(&mut *transaction)
+        .fetch_optional(&mut *transaction)
         .await?;
-        if result.rows_affected() == 0 {
+        let Some((committed_username,)) = updated else {
             transaction.rollback().await?;
-            return Ok(false);
-        }
+            return Ok(None);
+        };
         sqlx::query("UPDATE admin_sessions SET revoked = 1 WHERE revoked = 0")
             .execute(&mut *transaction)
             .await?;
         transaction.commit().await?;
-        Ok(true)
+        Ok(Some(committed_username))
     }
 
     async fn recover_credentials_and_revoke_all(

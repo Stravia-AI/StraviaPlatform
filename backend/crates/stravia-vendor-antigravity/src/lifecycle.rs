@@ -168,18 +168,26 @@ struct Generation {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Fork {
+    fork_source_cascade_id: uuid::Uuid,
+    fork_boundary_step_index: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 struct State {
     version: u8,
     trajectory_id: uuid::Uuid,
     /// Client-side conversation ID used only to verify atomic cell integrity.
     cascade_id: String,
     /// Account-isolated upstream cascade UUID generated once per `(provider_id, conversation)`
-    /// atomic cell. Stable across model switches and rewind branches on the same account,
+    /// atomic cell. Stable across model switches, rotated on checkpoint forks,
     /// and strictly isolated across cross-account failover so two accounts never emit the
     /// same `cascade_id`, `requestId` prefix, or `sessionId`.
     /// `None` only when deserializing legacy v1 state written before this field existed.
     #[serde(default)]
     upstream_cascade_id: Option<uuid::Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fork: Option<Fork>,
     window_id: String,
     logical_turn_id: String,
     last_execution_id: Option<String>,
@@ -218,6 +226,7 @@ pub(crate) struct Input {
 pub(crate) struct Labels {
     pub request_id: String,
     pub cascade_id: String,
+    pub fork: Option<Fork>,
     pub trajectory_id: uuid::Uuid,
     pub last_step_index: u64,
     pub last_execution_id: Option<String>,
@@ -356,6 +365,7 @@ impl State {
             trajectory_id,
             cascade_id: input.cascade.clone(),
             upstream_cascade_id: Some(upstream_cascade_id),
+            fork: None,
             window_id: input.window.clone(),
             logical_turn_id: input.logical.clone(),
             last_execution_id: None,
@@ -382,7 +392,7 @@ impl State {
     fn begin_with_rotator(
         &mut self,
         input: &Input,
-        next_trajectory: &mut impl FnMut() -> uuid::Uuid,
+        next_ids: &mut impl FnMut() -> (uuid::Uuid, uuid::Uuid),
     ) -> Result<Labels, PluginError> {
         if self.version != 1 || self.cascade_id != input.cascade {
             return Err(crate::wire::invalid("invalid Antigravity lifecycle state"));
@@ -415,14 +425,21 @@ impl State {
             self.pending_tools.clear();
         }
         if !retry {
-            // 官方 CLI 1.5.19 RevertExecutor.Execute -> Branch 总是生成新 trajectory_id，
-            // 同时保留 cascade_id 与回滚后的步数/生成计数；按 admission_id 去重避免目标重试重复轮换。
+            // ACP session/fork inherits the checkpoint counters, not the parent's session.
+            // Multiple dispatches under one admission must share the new identity.
             let already_rotated = input
                 .admission_id
                 .as_deref()
                 .is_some_and(|id| self.rotated_admission_id.as_deref() == Some(id));
             if input.branched && !already_rotated {
-                self.trajectory_id = next_trajectory();
+                let (trajectory, cascade) = next_ids();
+                // Never substitute a client conversation ID for a missing legacy upstream ID.
+                self.fork = self.upstream_cascade_id.map(|source| Fork {
+                    fork_source_cascade_id: source,
+                    fork_boundary_step_index: self.step.to_string(),
+                });
+                self.trajectory_id = trajectory;
+                self.upstream_cascade_id = Some(cascade);
                 self.rotated_admission_id = input.admission_id.clone();
                 if self.logical_turn_id != input.logical {
                     self.pending_tools.clear();
@@ -500,6 +517,7 @@ impl State {
         Ok(Labels {
             request_id: format!("{}-{}", self.trajectory_id, generation.ordinal),
             cascade_id: self.effective_upstream_cascade_id(),
+            fork: self.fork.clone(),
             trajectory_id: self.trajectory_id,
             last_step_index: generation.input_step,
             last_execution_id: self.last_execution_id.clone(),
@@ -613,7 +631,7 @@ impl Reservation {
         let cell = state::open(Scope::Conversation, KEY).map_err(PluginError::from)?;
         let mut trajectory = None;
         let mut upstream_cascade = None;
-        let mut rotated_trajectory = None;
+        let mut rotated_ids = None;
         let labels = update(&cell, |state| {
             let mut state = state.unwrap_or_else(|| {
                 let trajectory_id = *trajectory.get_or_insert_with(uuid::Uuid::new_v4);
@@ -627,8 +645,9 @@ impl Reservation {
                 });
                 State::new(&input, trajectory_id, upstream_cascade_id)
             });
-            let mut next_trajectory = || *rotated_trajectory.get_or_insert_with(uuid::Uuid::new_v4);
-            let labels = state.begin_with_rotator(&input, &mut next_trajectory)?;
+            let labels = state.begin_with_rotator(&input, &mut || {
+                *rotated_ids.get_or_insert_with(|| (uuid::Uuid::new_v4(), uuid::Uuid::new_v4()))
+            })?;
             Ok((state, labels))
         })?;
         Ok((
@@ -681,7 +700,7 @@ mod tests {
     }
     impl State {
         fn begin(&mut self, input: &Input) -> Result<Labels, PluginError> {
-            self.begin_with_rotator(input, &mut uuid::Uuid::new_v4)
+            self.begin_with_rotator(input, &mut || (uuid::Uuid::new_v4(), uuid::Uuid::new_v4()))
         }
     }
     fn response(ids: &[&str]) -> AiResponse {
@@ -1069,7 +1088,7 @@ mod tests {
     }
 
     #[test]
-    fn rewind_branch_rotates_trajectory_id_once_and_preserves_cascade_and_counters() {
+    fn checkpoint_fork_rotates_trajectory_and_cascade_once_and_inherits_counters() {
         let a = input("a", "first");
         let mut state = new_state(&a);
         let first = state.begin(&a).unwrap();
@@ -1087,14 +1106,14 @@ mod tests {
         let mut rotator = || {
             let next = calls.get() + 1;
             calls.set(next);
-            if next == 1 { rotated_1 } else { rotated_2 }
+            (rotated_1, rotated_2)
         };
         let branch_labels = state.begin_with_rotator(&rewind, &mut rotator).unwrap();
-        assert_eq!(branch_labels.cascade_id, first.cascade_id);
-        assert_eq!(
-            branch_labels.cascade_id,
-            uuid::Uuid::from_u128(1).to_string()
-        );
+        assert_ne!(branch_labels.cascade_id, first.cascade_id);
+        assert_eq!(branch_labels.cascade_id, rotated_2.to_string());
+        let fork = branch_labels.fork.unwrap();
+        assert_eq!(fork.fork_source_cascade_id.to_string(), first.cascade_id);
+        assert_eq!(fork.fork_boundary_step_index, "1");
         assert_eq!(branch_labels.trajectory_id, rotated_1);
         assert_eq!(branch_labels.request_id, format!("{rotated_1}-1"));
         assert_eq!(branch_labels.last_step_index, 2);
@@ -1103,6 +1122,7 @@ mod tests {
         // Retry of the same branched model turn must keep the rotated trajectory_id.
         state.finish("b", &rewind.result_counts, None).unwrap();
         let retry_labels = state.begin_with_rotator(&rewind, &mut rotator).unwrap();
+        assert_eq!(retry_labels.cascade_id, branch_labels.cascade_id);
         assert_eq!(retry_labels.trajectory_id, rotated_1);
         assert_eq!(retry_labels.request_id, format!("{rotated_1}-1"));
         assert_eq!(calls.get(), 1);
@@ -1112,6 +1132,7 @@ mod tests {
         fallback.branched = true;
         fallback.admission_id = Some("adm-branch-1".into());
         let fallback_labels = state.begin_with_rotator(&fallback, &mut rotator).unwrap();
+        assert_eq!(fallback_labels.cascade_id, branch_labels.cascade_id);
         assert_eq!(fallback_labels.trajectory_id, rotated_1);
         assert_eq!(fallback_labels.request_id, format!("{rotated_1}-2"));
         assert_eq!(calls.get(), 1);

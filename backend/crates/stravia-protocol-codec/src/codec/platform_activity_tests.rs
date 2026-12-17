@@ -7,6 +7,7 @@ use stravia_runtime_contract::protocol::ir::{
     PlatformToolActivityKind, PlatformToolActivityResult, PlatformToolActivitySearchSource,
     PlatformToolActivityStatus, PlatformToolActivityStep,
     STRAVIA_ANTHROPIC_WEB_SEARCH_TOOL_USE_ID_PREFIX, encode_signature_marker,
+    format_history_marker_badge,
 };
 
 use crate::codec::anthropic::messages::{
@@ -367,8 +368,8 @@ fn openai_compatible_streams_reasoning_content_for_antigravity_and_respects_hidd
     let hidden_reasoning = formatted["choices"][0]["message"]["reasoning_content"]
         .as_str()
         .expect("hidden OpenAI response must still carry history_marker");
-    assert!(!hidden_reasoning.contains("[Stravia ·"));
-    assert!(hidden_reasoning.contains(MARKER));
+    assert!(!hidden_reasoning.contains("[Stravia · WebSearch]"));
+    assert!(hidden_reasoning.contains(&format_history_marker_badge(REF)));
 }
 
 // ── 4. Google Gemini fixture ────────────────────────────────────────────────
@@ -597,7 +598,7 @@ fn openai_stream_emits_activity_history_marker_and_separates_from_preceding_thin
         "activity start must begin on its own line after preceding thinking: {reasoning:?}"
     );
     assert!(
-        reasoning.contains(&format!("<!--sh:{reference}-->\n")),
+        reasoning.contains(&format!("{}\n", format_history_marker_badge(reference))),
         "OpenAI stream must emit PlatformToolActivity history_marker: {reasoning:?}"
     );
 
@@ -634,9 +635,9 @@ fn openai_stream_emits_activity_history_marker_and_separates_from_preceding_thin
                 .map(str::to_owned)
         })
         .collect();
-    assert!(!hidden_reasoning.contains("[Stravia ·"));
+    assert!(!hidden_reasoning.contains("[Stravia · StraviaRead]"));
     assert!(
-        hidden_reasoning.contains(&format!("<!--sh:{reference}-->")),
+        hidden_reasoning.contains(&format_history_marker_badge(reference)),
         "hidden OpenAI activity must still emit history_marker: {hidden_reasoning:?}"
     );
 
@@ -670,7 +671,7 @@ fn openai_stream_emits_activity_history_marker_and_separates_from_preceding_thin
         .collect();
     assert_eq!(
         start_reasoning
-            .matches(&format!("<!--sh:{reference}-->"))
+            .matches(&format_history_marker_badge(reference))
             .count(),
         1,
         "start delta must publish history_marker immediately: {start_reasoning:?}"
@@ -699,7 +700,7 @@ fn openai_stream_emits_activity_history_marker_and_separates_from_preceding_thin
         .collect();
     assert_eq!(
         done_reasoning
-            .matches(&format!("<!--sh:{reference}-->"))
+            .matches(&format_history_marker_badge(reference))
             .count(),
         0,
         "done delta must not duplicate history_marker already published on start: {done_reasoning:?}"
@@ -745,4 +746,68 @@ fn anthropic_decoder_excludes_synthetic_activity_thinking_from_reasoning_meta() 
         "synthetic Stravia thinking blocks must not populate meta.reasoning_content: {:?}",
         assistant.meta
     );
+}
+
+#[test]
+fn gemini_hidden_stravia_signature_preserves_thought_carrier_and_coalesces_stream_parts() {
+    use stravia_runtime_contract::protocol::ir::{
+        AiItem, AiResponse, ContentBlock, MessageContent, encode_signature_marker,
+    };
+
+    let sig = encode_signature_marker("abcdefghijklmnopqrstuvwxyzab");
+
+    // Non-streaming: standalone empty-thought Stravia signature before text must stay
+    // on its own `thought: true` part (never hoisted onto the following non-thought text part).
+    let mut response = AiResponse::new("resp-1", "gemini-2.5-pro");
+    response.items = vec![
+        AiItem::thinking("", Some(sig.clone())),
+        AiItem::output_text("Final answer."),
+    ];
+    let formatted =
+        crate::codec::google::gemini::stream::GoogleResponseFormatter.format_response(&response);
+    let parts = formatted["candidates"][0]["content"]["parts"]
+        .as_array()
+        .expect("parts");
+    assert_eq!(parts.len(), 2, "{parts:?}");
+    assert_eq!(parts[0]["thought"], serde_json::json!(true));
+    assert_eq!(parts[0]["thoughtSignature"], serde_json::json!(sig));
+    assert_eq!(parts[1]["text"], serde_json::json!("Final answer."));
+    assert!(parts[1].get("thoughtSignature").is_none());
+
+    // Streaming replay: client echoing separate `{text, thought:true}` + `{text:"", thought:true, thoughtSignature:"stravia:h:..."}`
+    // coalesces back into a single signed Thinking block without duplicating the preview.
+    let replay = serde_json::json!({
+        "contents": [
+            {"role": "user", "parts": [{"text": "hi"}]},
+            {
+                "role": "model",
+                "parts": [
+                    {"text": "public thought", "thought": true},
+                    {"text": "", "thought": true, "thoughtSignature": sig},
+                    {"text": "Final answer."}
+                ]
+            }
+        ]
+    });
+    let decoded = crate::codec::google::gemini::decoder::GoogleDecoder
+        .decode_request(replay)
+        .unwrap();
+    let model = decoded
+        .items
+        .iter()
+        .find(|item| item.role == stravia_runtime_contract::protocol::ir::Role::Assistant)
+        .expect("assistant item");
+    let MessageContent::Blocks(blocks) = &model.content else {
+        panic!("expected blocks");
+    };
+    assert_eq!(blocks.len(), 2, "{blocks:?}");
+    assert!(matches!(
+        &blocks[0],
+        ContentBlock::Thinking { thinking, signature: Some(s) }
+            if thinking == "public thought" && s == &sig
+    ));
+    assert!(matches!(
+        &blocks[1],
+        ContentBlock::Text { text, .. } if text.as_ref() == "Final answer."
+    ));
 }

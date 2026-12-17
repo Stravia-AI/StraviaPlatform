@@ -187,6 +187,10 @@ impl GenerationChainWrite {
         }
         self.provider_context = Some(ProviderHistoryContext {
             hash,
+            controls:
+                stravia_runtime_contract::protocol::ir::canonical::history_request_controls_hash(
+                    request,
+                ),
             items: request.items.len() + response.items.len(),
             reasoning: request.reasoning.clone(),
         });
@@ -246,7 +250,7 @@ impl GenerationChainWrite {
             }
             (hash, self.request.items.len() + response.items.len())
         });
-        let (effective_state, upstream_response_id) = match source {
+        let (mut effective_state, upstream_response_id) = match source {
             GenerationSource::Target(source) => (
                 GenerationChainState::from_request_with_context(
                     &self.request,
@@ -278,6 +282,11 @@ impl GenerationChainWrite {
                 None,
             ),
         };
+        // 上游续接证明使用实际发送的工具；可继承的请求仍只保留客户端声明。
+        if let Some(provider) = &self.provider_context {
+            effective_state.canonical_controls_fingerprint =
+                stravia_runtime_contract::protocol::ir::canonical::hash_hex(&provider.controls);
+        }
         let projected = match project_client_commit_cached(
             &self.parent,
             &self.request_delta,
@@ -357,7 +366,8 @@ impl GenerationChainWrite {
         let mut pending_turns_backup: Option<Vec<crate::plugin::atomic_lease::PendingModelTurn>> =
             None;
         if let Some(guard) = &self.atomic_guard {
-            let checkpoint = uuid::Uuid::new_v4();
+            let checkpoint =
+                stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
             if guard.store().is_sql_backed() && self.chain.store.has_sql_turn_chain() {
                 if let Some(failure) = guard.failure() {
                     let error = crate::plugin::PluginStorageError::from(failure);
@@ -373,12 +383,12 @@ impl GenerationChainWrite {
                 pending_turns_backup = Some(pending_model_turns.clone());
                 inline_checkpoint = Some(crate::turn_chain::InlineAtomicCheckpoint {
                     admission_id: guard.admission_id().to_owned(),
-                    lease_id: guard.lease_id().to_string(),
-                    checkpoint_id: checkpoint.to_string(),
+                    lease_id: guard.lease_id().to_owned(),
+                    checkpoint_id: checkpoint.clone(),
                     pending_model_turns,
                 });
             } else {
-                guard.checkpoint(checkpoint).await.map_err(|error| {
+                guard.checkpoint(&checkpoint).await.map_err(|error| {
                     PersistError::Store(match error {
                         crate::plugin::PluginStorageError::StaleOperation
                         | crate::plugin::PluginStorageError::MissingLineage => {
@@ -455,7 +465,10 @@ impl GenerationChainWrite {
                                 history_epoch,
                                 conversation_id: admission.conversation_id.clone(),
                                 conversation_created_at_ms: admission.conversation_created_at_ms,
-                                atomic_checkpoint_id: staged.effective_state.atomic_checkpoint_id,
+                                atomic_checkpoint_id: staged
+                                    .effective_state
+                                    .atomic_checkpoint_id
+                                    .clone(),
                                 virtual_window: self.virtual_window,
                                 logical_turn: self.logical_turn,
                             },
@@ -585,7 +598,7 @@ fn media_turn_id(segment: &crate::history_marker::HiddenHistorySegment) -> Optio
         .get("path")?
         .as_str()?
         .strip_prefix("stravia://turns/")
-        .filter(|turn_id| stravia_runtime_contract::identifier::valid_id(turn_id))
+        .filter(|turn_id| stravia_runtime_contract::identifier::is_accepted_llm_id(turn_id))
 }
 
 #[cfg(test)]

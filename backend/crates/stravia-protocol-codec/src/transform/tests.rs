@@ -2767,6 +2767,76 @@ fn donor_responses_reasoning_summary_stream_maps_to_anthropic_thinking() {
 }
 
 #[test]
+fn responses_audio_survives_user_and_tool_inputs_without_relabeling_chat_audio() {
+    let pair = ProtocolTransform::global()
+        .bind(OPEN_RESPONSES_2026_04_24, OPEN_RESPONSES_2026_04_24)
+        .unwrap();
+    let content = json!([
+        {"type":"input_audio","file_id":"file-clip"},
+        {"type":"input_text","text":"Listen"},
+        {"type":"input_audio","audio_url":"data:audio/ogg;base64,T2dnUw=="},
+        {"type":"input_audio","audio_url":"data:audio/mpeg;base64,SUQz"}
+    ]);
+    let request = pair
+        .decode_request(json!({
+            "model":"gpt-6.3-astra",
+            "input":[{"role":"user","content":content}]
+        }))
+        .unwrap();
+    let gemini = ProtocolTransform::global()
+        .bind(
+            OPEN_RESPONSES_2026_04_24,
+            GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA,
+        )
+        .unwrap()
+        .encode_request(request.clone())
+        .unwrap()
+        .body;
+    assert_eq!(
+        gemini["contents"][0]["parts"],
+        json!([
+            {"text":"Listen"},
+            {"inlineData":{"mimeType":"audio/ogg","data":"T2dnUw=="}},
+            {"inlineData":{"mimeType":"audio/mpeg","data":"SUQz"}}
+        ])
+    );
+    let chat = ProtocolTransform::global()
+        .bind(
+            OPEN_RESPONSES_2026_04_24,
+            OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
+        )
+        .unwrap()
+        .encode_request(request.clone())
+        .unwrap()
+        .body;
+    assert_eq!(
+        chat["messages"][0]["content"],
+        json!([
+            {"type":"text","text":"Listen"},
+            {"type":"input_audio","input_audio":{"format":"mp3","data":"SUQz"}}
+        ])
+    );
+    assert_eq!(
+        pair.encode_request(request).unwrap().body["input"][0]["content"],
+        content
+    );
+
+    let tool = pair
+        .decode_request(json!({
+            "model":"gpt-6.3-astra",
+            "input":[
+                {"type":"function_call","name":"listen","call_id":"call_audio","arguments":"{}"},
+                {"type":"function_call_output","call_id":"call_audio","output":content}
+            ]
+        }))
+        .unwrap();
+    assert_eq!(
+        pair.encode_request(tool).unwrap().body["input"][1]["output"],
+        content
+    );
+}
+
+#[test]
 fn canonical_video_is_native_for_gemini_and_omitted_for_anthropic() {
     let request = AiRequest::new(
         "gemini-video",

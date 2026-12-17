@@ -92,7 +92,7 @@ struct RootWait {
 type ValidationGate = (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
 
 #[derive(Clone, Default)]
-pub(crate) struct TargetAdmission {
+pub struct TargetAdmission {
     inner: Arc<Mutex<State>>,
     changed: Arc<tokio::sync::Notify>,
     #[cfg(test)]
@@ -216,7 +216,7 @@ impl TargetAdmission {
         )
     }
 
-    pub(crate) fn configure(&self, config: RpmConfig) {
+    pub fn configure(&self, config: RpmConfig) {
         let mut state = self.inner.lock();
         let mut limits = HashMap::new();
         for destination in &config.destinations {
@@ -233,7 +233,7 @@ impl TargetAdmission {
         self.changed.notify_waiters();
     }
 
-    pub(crate) fn targets_changed(&self) {
+    pub fn targets_changed(&self) {
         self.inner.lock().version += 1;
         self.changed.notify_waiters();
     }
@@ -444,6 +444,8 @@ pub(crate) struct SendEligibility {
     pub(crate) capability: stravia_vendor_sdk::Capability,
     pub(crate) requires_video: bool,
     pub(crate) requires_image: bool,
+    pub(crate) image_reference_count: usize,
+    pub(crate) requires_transparent_image_background: bool,
 }
 
 impl SendEligibility {
@@ -537,6 +539,7 @@ impl SendEligibility {
         {
             return Err(rejected());
         }
+        let model_id = self.target.model().ok_or_else(rejected)?.as_str();
         if provider.vendor.as_deref().map(str::trim) != Some(self.admitted_provider_id.as_str()) {
             return Err(rejected());
         }
@@ -553,10 +556,7 @@ impl SendEligibility {
         let model = self
             .storage
             .provider_models()
-            .find(
-                self.target.provider_id().ok_or_else(rejected)?.as_str(),
-                self.target.model().ok_or_else(rejected)?.as_str(),
-            )
+            .find(&provider.id, model_id)
             .await
             .map_err(|error| {
                 AdmissionError::Rejected(ModelTurnError::new(
@@ -564,11 +564,46 @@ impl SendEligibility {
                     error.to_string(),
                 ))
             })?;
-        if model
-            .as_ref()
-            .is_some_and(|model| !model.effective_available())
-        {
-            return Err(rejected());
+        if let Some(model) = &model {
+            if !model.effective_available() {
+                return Err(rejected());
+            }
+            if self.requires_transparent_image_background
+                && !descriptor.supports_transparent_image_background
+            {
+                return Err(rejected());
+            }
+            if self.image_reference_count > 0 {
+                let selector = model
+                    .metadata
+                    .extensions
+                    .get("selector")
+                    .and_then(serde_json::Value::as_str);
+                if self.image_reference_count
+                    > descriptor.max_image_references_for(model_id, selector)
+                {
+                    return Err(rejected());
+                }
+            }
+            let suspensions = self
+                .storage
+                .providers()
+                .model_allowance_suspensions()
+                .await
+                .map_err(|error| {
+                    AdmissionError::Rejected(ModelTurnError::new(
+                        "provider_unavailable",
+                        error.to_string(),
+                    ))
+                })?;
+            if crate::router::selector::model_allowance_is_suspended(
+                &suspensions,
+                &provider.id,
+                &model.model_id,
+                chrono::Utc::now().timestamp_millis(),
+            ) {
+                return Err(rejected());
+            }
         }
         if !model
             .as_ref()

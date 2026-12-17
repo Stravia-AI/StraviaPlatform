@@ -4,26 +4,18 @@ import { resolve } from '$app/paths'
 import DatabaseIcon from '@lucide/svelte/icons/database'
 import GlobeIcon from '@lucide/svelte/icons/globe'
 import SlidersHorizontalIcon from '@lucide/svelte/icons/sliders-horizontal'
-import UserRoundIcon from '@lucide/svelte/icons/user-round'
 import WrenchIcon from '@lucide/svelte/icons/wrench'
 
 import { tabsListVariants, tabsTriggerVariants } from '#lib/components/ui/tabs/index.js'
-import { settingsGroupHref, settingsGroupLabels, type SettingsGroup } from '#lib/settings-groups.js'
+import { settingsGroups, settingsGroupHref, settingsGroupLabels, type SettingsGroup } from '#lib/settings-groups.js'
 
 interface Props {
-  groups: readonly SettingsGroup[]
   current: SettingsGroup
 }
 
-let { groups, current }: Props = $props()
+let { current }: Props = $props()
 
-const icons = {
-  general: SlidersHorizontalIcon,
-  network: GlobeIcon,
-  data: DatabaseIcon,
-  account: UserRoundIcon,
-  advanced: WrenchIcon,
-} as const
+const icons = { general: SlidersHorizontalIcon, network: GlobeIcon, data: DatabaseIcon, advanced: WrenchIcon } as const
 </script>
 
 <!--
@@ -32,12 +24,13 @@ const icons = {
   不小于 64rem 为设置列左侧 `--settings-nav-width` 宽的纵向导航（图标 + 文字，sticky）。
 -->
 <nav class="settings-nav {tabsListVariants()}" data-variant="default" aria-label={m.settings_sections()}>
-  {#each groups as group (group)}
+  {#each settingsGroups as group (group)}
     {@const Icon = icons[group]}
     <a
       class="settings-nav-link {tabsTriggerVariants()}"
-      data-state={current === group ? 'active' : 'inactive'}
+      data-active={current === group ? '' : undefined}
       aria-current={current === group ? 'page' : undefined}
+      data-sveltekit-keepfocus
       href={resolve(settingsGroupHref(group))}>
       <Icon class="settings-nav-icon" aria-hidden="true" />
       <span class="min-w-0">{settingsGroupLabels[group]()}</span>
@@ -46,14 +39,29 @@ const icons = {
 </nav>
 
 <style>
+.settings-nav-link {
+  line-height: 1.25rem;
+  overflow-wrap: anywhere;
+}
+
+.settings-nav-link[aria-current] {
+  background: var(--accent);
+  color: var(--accent-foreground);
+  box-shadow: none;
+}
+
+@media (pointer: coarse) {
+  .settings-nav-link {
+    min-height: 2.75rem;
+  }
+}
+
 .settings-nav :global(.settings-nav-icon) {
   display: none;
 }
 
 @container route-page (min-width: 64rem) {
   .settings-nav {
-    position: sticky;
-    top: 0;
     width: var(--settings-nav-width);
     flex: none;
     flex-direction: column;
@@ -72,8 +80,8 @@ const icons = {
     border-radius: 6px;
     border-color: transparent;
     background: transparent;
-    padding: 0.25rem 0.75rem;
-    font-size: 0.875rem;
+    padding: 0.25rem 0.5625rem;
+    font-size: 0.8125rem;
     font-weight: 500;
     line-height: 1.25rem;
     box-shadow: none;
@@ -90,13 +98,6 @@ const icons = {
   .settings-nav-link:hover {
     background: color-mix(in oklab, var(--accent) 55%, transparent);
     color: var(--accent-foreground);
-  }
-
-  .settings-nav-link[data-state='active'] {
-    border-color: transparent;
-    background: var(--accent);
-    color: var(--accent-foreground);
-    box-shadow: none;
   }
 }
 </style>

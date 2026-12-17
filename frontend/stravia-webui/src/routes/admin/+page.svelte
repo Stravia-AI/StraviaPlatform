@@ -1,0 +1,292 @@
+<script lang="ts">
+import RoutePage from '#lib/components/route-page.svelte'
+import { resolve } from '$app/paths'
+import * as m from '#lib/paraglide/messages.js'
+import { createQuery } from '@tanstack/svelte-query'
+import { SvelteMap } from 'svelte/reactivity'
+import { admin, isTauri } from '#lib/admin-client.js'
+import DesktopPortNotice from '#lib/components/desktop-port-notice.svelte'
+import { adminPath } from '#lib/admin-workspace.js'
+import { projectPath } from '#lib/project-workspace.js'
+import { formatNumber } from '#lib/format.js'
+import { overviewWindow } from '#lib/overview-window.svelte.js'
+import { STATS_TOP_N } from '#lib/stats-table.js'
+import { Button } from '#lib/components/ui/button/index.js'
+import PageHeader from '#lib/components/page-header.svelte'
+import ArrowUpRightIcon from '@lucide/svelte/icons/arrow-up-right'
+import ChevronRightIcon from '@lucide/svelte/icons/chevron-right'
+import OverviewList from '#lib/components/overview-list.svelte'
+import OverviewTraffic from '#lib/components/overview-traffic.svelte'
+import OverviewResources from '#lib/components/overview-resources.svelte'
+import OverviewRequestShare from '#lib/components/overview-request-share.svelte'
+import { experimentalFeatures } from '#lib/experimental-features.svelte.js'
+import { resolveWorkerStatus, workerDisplayName } from '#lib/workers.js'
+import { accountHoldReasonLabel } from '#lib/provider-account-hold.js'
+import { providerOAuthStatusLabel } from '#lib/provider-oauth.js'
+import { allowanceSpecialState, summarizeAllowance, remainingPercent } from '#lib/provider-allowance-summary.js'
+import { formatAllowancePercent, allowanceStatus } from '#lib/provider-allowance-format.js'
+import { localeState } from '#lib/localization.svelte.js'
+import StatusIndicator from '#lib/components/status-indicator.svelte'
+import type { ProjectStats, Provider, ProviderAllowanceTarget, WorkerSummaryView } from '#lib/types.js'
+
+const monitoring = { refetchInterval: 60_000, retry: false } as const
+const workersEnabled = $derived(experimentalFeatures.isEnabled('workers'))
+const workers = createQuery(() => ({
+  ...monitoring,
+  queryKey: ['workers'],
+  queryFn: admin.workers.list,
+  enabled: workersEnabled,
+  refetchInterval: 30_000,
+}))
+const providers = createQuery(() => ({ ...monitoring, queryKey: ['providers'], queryFn: admin.providers.list }))
+const allowances = createQuery(() => ({
+  ...monitoring,
+  queryKey: ['provider-allowances'],
+  queryFn: admin.allowances.list,
+}))
+
+function providerIssue(provider: Provider) {
+  if (provider.account_hold) return accountHoldReasonLabel(provider.account_hold.reason)
+  if (provider.credential_status === 'invalid') return m.providers_credential_invalid()
+  if (provider.oauth_status && provider.oauth_status !== 'connected')
+    return providerOAuthStatusLabel(provider.oauth_status)
+  if (provider.oauth_last_error) return m.provider_connection_oauth_error()
+  if (provider.allowance_suspension) return m.allowances_suspended()
+  if (provider.model_allowance_suspension)
+    return provider.model_allowance_suspension === 'all' ? m.model_allowance_all() : m.model_allowance_partial()
+  const outcome = provider.model_inventory?.last_check?.outcome
+  if (outcome === 'failure') return m.providers_inventory_failed()
+  if (outcome === 'partial_success') return m.providers_inventory_partial()
+  if (!provider.credential_status && !provider.oauth_status) return m.common_unavailable()
+}
+const connectionIssues = $derived.by(() => {
+  const groups = new SvelteMap<string, Provider[]>()
+  let count = 0
+  for (const provider of providers.data ?? []) {
+    const label = providerIssue(provider)
+    if (!label) continue
+    const group = groups.get(label)
+    if (group) group.push(provider)
+    else groups.set(label, [provider])
+    count++
+  }
+  return { count, groups: Array.from(groups, ([label, items]) => ({ label, items })) }
+})
+function allowanceReading(target: ProviderAllowanceTarget) {
+  const snapshot = target.snapshot
+  const hold = target.account_hold ?? snapshot?.account_hold
+  if (hold) return { label: accountHoldReasonLabel(hold.reason), tone: 'warning', priority: 5 } as const
+  if (target.suspension || snapshot?.suspension)
+    return { label: m.allowances_suspended(), tone: 'warning', priority: 5 } as const
+  if (!snapshot)
+    return {
+      label: target.refreshing ? m.allowances_checking() : m.allowances_not_checked_yet(),
+      tone: 'neutral',
+      priority: 0,
+    } as const
+  if (snapshot.status === 'stale') return { label: m.allowances_status_stale(), tone: 'neutral', priority: 1 } as const
+  if (snapshot.status !== 'fresh' || snapshot.error)
+    return { label: m.common_unavailable(), tone: 'neutral', priority: 1 } as const
+  if (snapshot.missing_guarded_keys?.length)
+    return { label: m.allowances_missing_guards(), tone: 'warning', priority: 2 } as const
+  const summary = summarizeAllowance(snapshot)
+  const first = summary.windows.find(({ item }) => !allowanceSpecialState(item))
+  const remaining = first && remainingPercent(first.item)
+  const status = allowanceStatus(summary)
+  const label =
+    summary.state !== 'alert' && remaining != null
+      ? m.allowances_lowest_remaining({ value: formatAllowancePercent(remaining, localeState.current) })
+      : status.label
+  return {
+    label: first?.model ? first.model + ' · ' + label : label,
+    tone: status.tone,
+    priority: first?.risk ? 1 + first.risk : 0,
+  }
+}
+// 连接暂停已在上方按原因汇总；只额外提示额度风险和无法取得的读数。
+const readings = $derived.by(() => {
+  const affected = new Set(connectionIssues.groups.flatMap((group) => group.items.map((item) => item.id)))
+  return (allowances.data ?? [])
+    .filter((target) => !affected.has(target.provider_id))
+    .map((target) => ({ target, ...allowanceReading(target) }))
+    .filter((reading) => reading.priority > 0 || reading.tone !== 'healthy')
+    .sort((a, b) => b.priority - a.priority)
+})
+const currentWindow = overviewWindow()
+const range = $derived(currentWindow())
+const windowQuery = $derived('?start_at=' + range.start_at + '&end_at=' + range.end_at)
+const logs = $derived(adminPath('logs') + windowQuery)
+function usage<T>(name: string, load: (view: typeof range) => Promise<T>) {
+  return createQuery(() => {
+    const view = range
+    return { queryKey: ['global-overview', name, view], queryFn: () => load(view), ...monitoring }
+  })
+}
+const overview = usage('overview', admin.stats.overview)
+const series = usage('series', (view) => admin.stats.series(view, 900))
+const projects = usage('projects', admin.stats.projects)
+const totals = $derived(overview.data)
+const ranking = $derived(projects.data?.toSorted((a, b) => b.request_count - a.request_count) ?? [])
+</script>
+
+{#snippet errorLink(label: string, count: number, reading: string, query: string)}
+  <a
+    class="overview-link group flex min-w-0 items-center gap-2 py-1.5 text-sm hover:text-primary"
+    href={resolve(logs + query)}>
+    <span>{label}</span>
+    <span class="font-medium tabular-nums" class:text-destructive={count > 0}>
+      {reading}
+    </span>
+    <ArrowUpRightIcon
+      class="size-3.5 shrink-0 text-muted-foreground transition-colors duration-[140ms] group-hover:text-primary" />
+  </a>
+{/snippet}
+
+{#snippet resource(
+  href: string,
+  name: string,
+  label: string,
+  tone: 'neutral' | 'error' | 'healthy' | 'warning' = 'neutral',
+)}
+  <a
+    href={resolve(href)}
+    aria-label={name + ' · ' + label}
+    class="overview-link flex items-center justify-between gap-3 py-2.5 hover:text-primary">
+    <span class="min-w-0 flex-1 wrap-anywhere" title={name}>{name}</span><StatusIndicator
+      compact
+      {tone}
+      {label}
+      class="max-w-[65%] wrap-anywhere whitespace-normal!" />
+  </a>
+{/snippet}
+
+<RoutePage class="overview-page">
+  <PageHeader title={m.admin_overview_title()}>
+    {#snippet actions()}
+      <Button variant="ghost" size="sm" href={resolve(adminPath('projects'))}>{m.app_shell_nav_projects()}</Button>
+      <Button variant="ghost" size="sm" href={resolve(adminPath('providers/allowances'))}>
+        {m.allowances_title()}
+      </Button>
+      <Button size="sm" href={resolve(adminPath('providers'))}>
+        {m.allowances_manage_providers()}
+      </Button>
+    {/snippet}
+  </PageHeader>
+  {#if isTauri}<DesktopPortNotice />{/if}
+  <OverviewTraffic scope="global" {overview} {series} {range} href={adminPath('stats') + windowQuery}>
+    <OverviewResources />
+  </OverviewTraffic>
+  <div class="overview-layout">
+    <div class="overview-column">
+      <OverviewList
+        title={m.admin_overview_ranking()}
+        query={projects}
+        rows={ranking}
+        rowKey={(item: ProjectStats) => item.project_id}
+        limit={STATS_TOP_N}
+        empty={m.stats_no_project_traffic()}>
+        {#snippet children(project: ProjectStats)}
+          <OverviewRequestShare
+            name={(project.project_name || project.project_id) +
+              (project.deleted ? ' · ' + m.stats_deleted_resource() : '')}
+            href={project.deleted || !project.project_id ? undefined : projectPath(project.project_id)}
+            count={project.request_count}
+            total={overview.error ? undefined : totals?.total_requests} />
+        {/snippet}
+      </OverviewList>
+    </div>
+    <div class="overview-column">
+      <OverviewList
+        title={m.admin_overview_connections()}
+        query={providers}
+        rows={connectionIssues.groups}
+        rowKey={(group: (typeof connectionIssues.groups)[number]) => group.label}
+        summary={m.overview_affected_providers({ count: connectionIssues.count })}
+        limit={connectionIssues.groups.length}
+        empty={providers.data?.length ? m.admin_overview_no_issues() : m.providers_no_model_services_connected()}>
+        {#snippet children(group: (typeof connectionIssues.groups)[number])}
+          <details class="group">
+            <summary class="overview-link flex cursor-pointer items-center gap-2 py-2">
+              <span class="flex min-w-0 items-center gap-2 wrap-anywhere">
+                <span class="size-1.5 shrink-0 rounded-full bg-warning" aria-hidden="true"></span>
+                {group.label}
+              </span>
+              <span class="ms-auto tabular-nums">{formatNumber(group.items.length)}</span>
+              <ChevronRightIcon class="size-3.5 text-muted-foreground group-open:rotate-90" />
+            </summary>
+            <div class="flex min-w-0 flex-wrap gap-x-5 gap-y-2 py-2 ps-3.5">
+              {#each group.items as provider (provider.id)}
+                {@const name = provider.name || provider.id}
+                <a
+                  class="inline-flex min-w-0 items-center gap-1 hover:text-primary hover:underline"
+                  href={resolve(adminPath('providers/' + encodeURIComponent(provider.id)) + '?view=connection')}
+                  aria-label={name + ' · ' + group.label}>
+                  <span class="wrap-anywhere">{name}</span><ArrowUpRightIcon
+                    class="size-3.5 shrink-0 text-muted-foreground" />
+                </a>
+              {/each}
+            </div>
+          </details>
+        {/snippet}
+      </OverviewList>
+      {#if !overview.error && totals}
+        <section aria-label={m.overview_request_errors()}>
+          <div class="mb-2 flex flex-wrap items-baseline justify-between gap-2">
+            <h2 class="route-section-title">{m.overview_request_errors()}</h2>
+            <span class="text-xs text-muted-foreground">{m.stats_last_24h()}</span>
+          </div>
+          <div class="flex flex-wrap gap-x-8 gap-y-1">
+            {@render errorLink(
+              m.admin_overview_failed(),
+              totals.failed_request_count,
+              m.overview_failed_requests({ count: formatNumber(totals.failed_request_count) }),
+              '&tab=client-errors&type=failed',
+            )}
+            {@render errorLink(
+              m.stats_upstream_errors(),
+              totals.upstream_error_count,
+              m.overview_error_attempts({ count: formatNumber(totals.upstream_error_count) }),
+              '&tab=upstream-errors',
+            )}
+          </div>
+        </section>
+      {/if}
+      {#if allowances.isError || readings.length}
+        <OverviewList
+          title={m.allowances_title()}
+          query={allowances}
+          rows={readings}
+          rowKey={(item: (typeof readings)[number]) => item.target.provider_id}
+          empty={m.allowances_empty_title()}>
+          {#snippet children(reading: (typeof readings)[number])}
+            {@const target = reading.target}
+            {@render resource(
+              adminPath('providers/allowances') + '?provider=' + encodeURIComponent(target.provider_id),
+              target.provider_name || target.provider_id,
+              reading.label,
+              reading.tone,
+            )}
+          {/snippet}
+        </OverviewList>
+      {/if}
+      {#if workersEnabled && (workers.isError || workers.data?.length)}
+        <OverviewList
+          title={m.app_shell_nav_workers()}
+          query={workers}
+          rows={workers.data ?? []}
+          rowKey={(worker: WorkerSummaryView) => worker.id}
+          empty={m.common_unavailable()}>
+          {#snippet children(worker: WorkerSummaryView)}
+            {@const status = resolveWorkerStatus(worker, localeState.current)}
+            {@render resource(
+              adminPath('workers/' + encodeURIComponent(worker.id)),
+              workerDisplayName(worker),
+              status.label,
+              status.tone,
+            )}
+          {/snippet}
+        </OverviewList>
+      {/if}
+    </div>
+  </div>
+</RoutePage>

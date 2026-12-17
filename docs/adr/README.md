@@ -17,6 +17,7 @@
 - [0088-carry-responses-thinking-markers-in-encrypted-content.md](0088-carry-responses-thinking-markers-in-encrypted-content.md)：在 Responses encrypted content 中携带 Thinking Marker。
 - [ADR-0100](0100-simplify-thinking-level-map.md)：收敛思考等级映射为 Effort/Hidden，移除内部 Budget 计算并下沉旧协议翻译到出口层。
 - [ADR-0113](0113-project-platform-tool-activity-via-unified-ir.md)：以统一 `PlatformToolActivity` IR 实时投影平台工具活动，按四协议对称编解码并移除 Anthropic 联网搜索整轮缓冲特例。
+- [ADR-0114](0114-three-layer-identifiers-compact-vocab-and-friendly-markers.md)：建立三层正交标识体系（内部 TypeID、LLM 紧凑词表 ID、Artifact 摘要解耦），三协议消除思考预览可见标签，OpenAI Chat 按载体分治呈现友好标签并短期双读旧格式。
 
 ## 历史链与上下文
 
@@ -85,6 +86,7 @@
 - [ADR-0099](0099-centralized-mcp-management-and-http-bridge.md)：集中管理 MCP 服务、多作用域入口与 HTTP 转 MCP 桥接。
 - [ADR-0105](0105-audio-gateway-stt-bridge-and-managed-engine-runners.md)：接入音频网关、`StraviaGenerate(speech)`、`audio-understanding` STT 桥接与受管引擎子进程隔离。
 - [ADR-0107](0107-commercial-stravia-browser-tool-and-ssrf-bridge.md)：商业版经中性扩展缝暴露单一复合工具 `StraviaBrowser`，确立四视角反检测观测、单 `SharedWorker` 多会话命名 Profile 与强制安全出站桥 SSRF 隔离。
+- [ADR-0115](0115-direct-web-search-reports.md)：独立 HTTP 搜索入口按项目绑定同步交付带来源的报告，不依赖 MCP。
 
 ## 凭据保护
 
@@ -121,6 +123,8 @@
 - [ADR-0059](0059-connect-client-apply-upserts-provider-not-model.md)：Connect Client Apply 更新 Provider 而非逻辑 Model。
 - [0073-cutover-to-single-baseline-schema.md](0073-cutover-to-single-baseline-schema.md)：每种数据库仅维护一个建库基线。
 - [ADR-0079](0079-keep-console-chat-history-in-the-admin-client.md)：对话历史留在管理客户端本地。
+- [ADR-0114（项目）](0114-introduce-project-capability-and-quota-container.md)：以项目承载模型范围、能力覆写和总配额。
+- [ADR-0115](0115-project-first-management-workspaces.md)：以项目为管理面的主要工作范围，分离全局管理。
 
 ## 执行节点（StraviaWorker）
 

@@ -6,11 +6,11 @@ use tokio::sync::watch;
 
 type SharedResult = Result<ProviderModelSyncSummary, Arc<anyhow::Error>>;
 #[derive(Default)]
-pub(crate) struct ProviderModelSyncRuntime {
+pub struct ProviderModelSyncRuntime {
     flights: Mutex<HashMap<String, watch::Receiver<Option<SharedResult>>>>,
 }
 impl ProviderModelSyncRuntime {
-    pub(crate) fn in_progress(&self, id: &str) -> bool {
+    pub fn in_progress(&self, id: &str) -> bool {
         self.flights.lock().contains_key(id)
     }
 }
@@ -40,7 +40,7 @@ impl std::error::Error for SharedSyncError {
 }
 
 impl Gateway {
-    pub(crate) async fn sync_provider_inventory(
+    pub async fn sync_provider_inventory(
         &self,
         provider_id: &str,
         source: ModelChangeSource,
@@ -62,8 +62,9 @@ impl Gateway {
                     provider_id: provider_id.to_owned(),
                 };
                 self.lifecycle.spawn(async move {
-                    let result = crate::admin::routes::RouteModule::new(&gw)
-                        .sync(&flight.provider_id, source)
+                    let result = gw
+                        .admin_runtime()
+                        .sync_provider_models(&gw, &flight.provider_id, source)
                         .await
                         .map_err(Arc::new);
                     sender.send_replace(Some(result));
@@ -90,7 +91,7 @@ impl Gateway {
         }
     }
 
-    pub(crate) fn provider_model_pause_reason(
+    pub fn provider_model_pause_reason(
         &self,
         provider: &db::models::Provider,
         automatic: bool,
@@ -131,7 +132,7 @@ impl Gateway {
         reason.map(str::to_owned)
     }
 
-    pub(super) async fn start_provider_model_sync(
+    pub async fn start_provider_model_sync(
         &self,
         started_at: tokio::time::Instant,
     ) -> anyhow::Result<()> {
@@ -169,7 +170,7 @@ impl Gateway {
                         if let Err(error) = connection.sync_provider_inventory(&provider.id, ModelChangeSource::AutomaticSync).await {
                             tracing::warn!(
                                 provider_id = %provider.id,
-                                cause = %crate::admin::routes::sync_failure_cause(&error),
+                                cause = %connection.admin_runtime().sync_failure_cause(&error),
                                 error = %error,
                                 "automatic model inventory synchronization failed"
                             );

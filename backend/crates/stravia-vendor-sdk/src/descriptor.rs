@@ -614,6 +614,21 @@ pub struct ProviderDescriptor {
     pub channels: Vec<ChannelDescriptor>,
     /// Union of all channel capabilities, used for coarse admission.
     pub capabilities: BTreeSet<Capability>,
+    /// Maximum reference images per image editing request, keyed by exact model ID.
+    /// Omitted model IDs fall back to [`Self::default_image_reference_limit`] and then
+    /// [`DEFAULT_IMAGE_REFERENCE_LIMIT`]. This does not grant image input or output
+    /// capability to any model.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub image_reference_limits: BTreeMap<String, usize>,
+    /// Provider-wide default reference image limit used when a model ID is absent
+    /// from [`Self::image_reference_limits`]. `None` falls back to
+    /// [`DEFAULT_IMAGE_REFERENCE_LIMIT`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_image_reference_limit: Option<usize>,
+    /// Whether this provider's image generation backend honors transparent
+    /// backgrounds (`MediaImageBackground::Transparent`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_transparent_image_background: bool,
     /// Named form sections referenced by config fields.
     #[serde(default)]
     pub config_groups: Vec<ConfigGroup>,
@@ -663,6 +678,10 @@ pub struct VendorDescriptor {
     /// Older guests omit this field; older hosts never offer the alias.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub supports_tool_feedback: bool,
+    /// 在推理操作中，是否为所有可推理模型保留标准 Responses 生图工具和选择。
+    /// false 表示编码器明确丢弃；旧插件未声明时不可推断其出口行为。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forwards_responses_image_generation: Option<bool>,
     /// Transport shapes owned by this component, selected as `plugin:<name>`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub egress_shapes: Vec<crate::net::EgressShape>,
@@ -671,7 +690,44 @@ pub struct VendorDescriptor {
 /// Maximum number of transport shapes declared by one component.
 pub const MAX_EGRESS_SHAPES: usize = 64;
 
+/// Reference image limit when a media plugin does not declare a model limit.
+pub const DEFAULT_IMAGE_REFERENCE_LIMIT: usize = 5;
+
+/// Resolve an editing limit by known upstream selector, then configured model ID.
+/// An omitted or unrecognized selector does not override a known model ID.
+pub fn resolve_image_reference_limit(
+    model_id: &str,
+    selector: Option<&str>,
+    lookup: impl Fn(&str) -> Option<usize>,
+) -> usize {
+    selector
+        .map(str::trim)
+        .filter(|selector| !selector.is_empty() && *selector != model_id)
+        .and_then(&lookup)
+        .or_else(|| lookup(model_id))
+        .unwrap_or(DEFAULT_IMAGE_REFERENCE_LIMIT)
+}
+
 impl ProviderDescriptor {
+    /// Resolve the maximum reference count for the configured model ID.
+    pub fn max_image_references(&self, model_id: &str) -> usize {
+        self.max_image_references_for(model_id, None)
+    }
+
+    /// Resolve the editing limit, preferring a recognized upstream selector,
+    /// then configured model ID, then [`Self::default_image_reference_limit`],
+    /// and finally [`DEFAULT_IMAGE_REFERENCE_LIMIT`].
+    pub fn max_image_references_for(&self, model_id: &str, selector: Option<&str>) -> usize {
+        let exact = selector
+            .map(str::trim)
+            .filter(|selector| !selector.is_empty() && *selector != model_id)
+            .and_then(|id| self.image_reference_limits.get(id).copied())
+            .or_else(|| self.image_reference_limits.get(model_id).copied());
+        exact
+            .or(self.default_image_reference_limit)
+            .unwrap_or(DEFAULT_IMAGE_REFERENCE_LIMIT)
+    }
+
     /// Resolve the effective catalog provider scope id for a channel, falling
     /// back from the selected channel's `catalog_id` to the provider-level
     /// `catalog_id`. Blank values are treated as unset.
@@ -732,6 +788,9 @@ mod tests {
             capabilities,
             website: None,
             implementation: None,
+            image_reference_limits: Default::default(),
+            default_image_reference_limit: None,
+            supports_transparent_image_background: false,
             config_groups: Vec::new(),
             config_fields: Vec::new(),
             network: NetworkDeclaration::default(),
@@ -755,6 +814,7 @@ mod tests {
             kind,
             providers,
             supports_tool_feedback: false,
+            forwards_responses_image_generation: None,
             egress_shapes: Vec::new(),
         }
     }
@@ -774,6 +834,43 @@ mod tests {
             serde_json::to_value(descriptor).unwrap()["supports_tool_feedback"],
             true
         );
+    }
+
+    #[test]
+    fn image_reference_limit_precedence_and_transparent_flag_default_compatibly() {
+        let mut profile = provider("alpha");
+        let serialized = serde_json::to_value(&profile).unwrap();
+        assert!(serialized.get("default_image_reference_limit").is_none());
+        assert!(
+            serialized
+                .get("supports_transparent_image_background")
+                .is_none()
+        );
+        let decoded: ProviderDescriptor = serde_json::from_value(serialized).unwrap();
+        assert_eq!(decoded.default_image_reference_limit, None);
+        assert!(!decoded.supports_transparent_image_background);
+        assert_eq!(
+            decoded.max_image_references_for("any-model", None),
+            DEFAULT_IMAGE_REFERENCE_LIMIT
+        );
+
+        profile.default_image_reference_limit = Some(3);
+        profile.image_reference_limits.insert("special".into(), 8);
+        profile.supports_transparent_image_background = true;
+        assert_eq!(profile.max_image_references_for("unknown", None), 3);
+        assert_eq!(profile.max_image_references_for("special", None), 8);
+        assert_eq!(
+            profile.max_image_references_for("alias", Some("special")),
+            8
+        );
+        assert_eq!(
+            profile.max_image_references_for("alias", Some("unknown-selector")),
+            3
+        );
+        let roundtrip: ProviderDescriptor =
+            serde_json::from_value(serde_json::to_value(&profile).unwrap()).unwrap();
+        assert_eq!(roundtrip.default_image_reference_limit, Some(3));
+        assert!(roundtrip.supports_transparent_image_background);
     }
 
     #[test]

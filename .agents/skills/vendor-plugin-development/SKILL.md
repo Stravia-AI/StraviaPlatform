@@ -147,7 +147,7 @@ description: 新建、开发、扩展、重构 Stravia Vendor Wasm 插件（stra
 | SDK 公开接口与描述符校验 | `backend/crates/stravia-vendor-sdk/src/{lib.rs,descriptor.rs,guest.rs,net/,state.rs}`、`backend/crates/stravia-vendor-runtime/src/descriptor_validation.rs` |
 | 跨插件共享工具（Codec / Thinking / Gemini / 错误） | `backend/crates/stravia-vendor-common/src/` |
 | 构建清单与构建器 | `backend/vendor-plugins.toml`、`backend/crates/stravia-devtools/src/bin/build_vendors.rs` |
-| 抓包、离线形态校验 CLI 与夹具／宿主验收入口 | `backend/crates/stravia-devtools/src/{capture_client/,verify_egress_shape.rs}`、`backend/crates/stravia-core/src/plugin/network/shape/{data/,fixtures/,tests.rs}`、`backend/crates/stravia-core/src/gateway/vendor_auxiliary_tests.rs` |
+| 抓包、离线形态校验 CLI 与夹具／宿主验收入口 | `backend/crates/stravia-devtools/src/{capture_client/,verify_egress_shape.rs}`、`backend/crates/stravia-vendor-<crate>/tests/{fixtures/,gateway/}`、`backend/tests/vendor-acceptance/`、`backend/crates/stravia-core/src/plugin/network/shape/tests.rs` |
 | 全能力参考（配置生成/校验/升级、工具反馈、搜索、生图、状态） | `backend/crates/stravia-vendor-antigravity/` |
 | HTTP+WebSocket 双栈、Responses 续接、Compact、一次性额度重置 | `backend/crates/stravia-vendor-codex/` |
 | 多通道 Device Auth、私有二进制流（EventStream）、干净轻量骨架 | `backend/crates/stravia-vendor-kiro/` |

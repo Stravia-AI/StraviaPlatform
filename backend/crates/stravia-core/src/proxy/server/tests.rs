@@ -193,7 +193,7 @@ async fn protected_responses_router_with_base_url(
         )
         .await
         .expect("Provider Model");
-    let model = admin
+    admin
         .create_model(CreateRoute {
             purpose: crate::db::models::RoutePurpose::Inference,
             model_id: "auth-model".into(),
@@ -220,15 +220,14 @@ async fn protected_responses_router_with_base_url(
         .expect("Model Route");
     let api_key = admin
         .create_api_key(crate::db::models::CreateApiKey {
+            project_id: None,
             key: None,
             name: "Responses auth key".into(),
             rpm_limit: None,
             expires_at: None,
-            mcp_access_enabled: false,
+            history_recall_enabled: false,
             transparent_injection_enabled: false,
-            transparent_injections: Default::default(),
-            allow_all_models: None,
-            model_ids: vec![model.id.into()],
+            spend_reset_policy: None,
             spend_limit: None,
         })
         .await
@@ -238,16 +237,15 @@ async fn protected_responses_router_with_base_url(
             .update_api_key(
                 &api_key.id,
                 crate::db::models::UpdateApiKey {
+                    project_id: None,
                     key: None,
                     name: None,
                     rpm_limit: None,
                     is_enabled: Some(false),
-                    mcp_access_enabled: None,
+                    history_recall_enabled: None,
                     transparent_injection_enabled: None,
-                    transparent_injections: None,
                     expires_at: None,
-                    allow_all_models: None,
-                    model_ids: None,
+                    spend_reset_policy: None,
                     spend_limit: None,
                 },
             )
@@ -839,15 +837,14 @@ async fn artifact_upload_fixture() -> ArtifactUploadFixture {
     let api_key = gateway
         .admin()
         .create_api_key(crate::db::models::CreateApiKey {
+            project_id: None,
             key: None,
             name: "Artifact key".into(),
             rpm_limit: None,
             expires_at: None,
-            mcp_access_enabled: false,
+            history_recall_enabled: false,
             transparent_injection_enabled: false,
-            transparent_injections: Default::default(),
-            allow_all_models: None,
-            model_ids: vec![],
+            spend_reset_policy: None,
             spend_limit: None,
         })
         .await
@@ -1037,15 +1034,14 @@ async fn artifact_repeated_http_uploads_keep_one_identity_and_download() {
     let api_key = gateway
         .admin()
         .create_api_key(crate::db::models::CreateApiKey {
+            project_id: None,
             key: None,
             name: "Artifact identity key".into(),
             rpm_limit: None,
             expires_at: None,
-            mcp_access_enabled: false,
+            history_recall_enabled: false,
             transparent_injection_enabled: false,
-            transparent_injections: Default::default(),
-            allow_all_models: None,
-            model_ids: vec![],
+            spend_reset_policy: None,
             spend_limit: None,
         })
         .await

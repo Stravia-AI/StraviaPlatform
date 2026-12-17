@@ -419,6 +419,7 @@ mod tests {
                     interaction_id: None,
                     principal: Principal::new("test-key"),
                     read_scope: ReadExposureScope::NONE,
+                    generate_scope: stravia_runtime_contract::hook::GenerateExposureScope::FULL,
                     cancellation: stravia_runtime_contract::CancellationToken::new(),
                     progress: None,
                 },

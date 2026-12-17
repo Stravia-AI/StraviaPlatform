@@ -1,12 +1,40 @@
 # Web Search 与 Web Fetch
 
-Web Search 执行一次完整搜索并返回带来源的报告；Web Fetch 读取具体公网 URL，不启动研究会话。
+Web Search 返回搜索报告，包含答案、可用来源及限制说明；Web Fetch 读取具体公网 URL，不启动研究会话。
 两者经同一个 [StraviaRead](agent-core.md#straviaread-统一读取契约) 入口，共用 Web Search 平台 Gate 和 `web_search` 注入项；
 显式调用与 MCP 的权限见[平台能力门禁与透明注入](agent-core.md#平台能力门禁与透明注入)。
 
 [stravia-web-search](../../backend/crates/stravia-web-search/) 拥有搜索执行、External Route backend 与配置策略。
 Core 通过宿主接口提供外部搜索执行与权限校验，并装配 MCP 和管理入口。
 基础来源及网络执行归 [Web Access Provider](web-access-providers.md)，不用完整搜索接口替代基础抓取。
+
+## 接入客户端直连 API
+
+`POST /v1/web/search` 同步执行一次完整搜索。用 `Authorization: Bearer <Stravia API Key>` 鉴权，发送 `Content-Type: application/json`。不需要 MCP、透明注入或对话模型。使用该 Key 所属项目当前生效的联网搜索开关和后端绑定，不允许客户端自选路由。示例：
+
+```json
+{
+  "query": "这个项目支持哪些操作系统？",
+  "allowed_domains": ["example.org"]
+}
+```
+
+解压后的 JSON 请求体最多 1 MiB。`query` 必填，须为非空白字符串，原文按 UTF-8 计最多 64 KiB。可选 `allowed_domains` 是字符串数组，规范化和去重前最多 20 项，每项须为非空域名；空数组与省略等价。它仅约束搜索来源，不授予额外网络访问权限。不接受其他字段，包括 `question`、`model`、`blocked_domains`、`recency` 和 `max_results`。
+
+成功时 HTTP 200 一次返回完整报告，例如：
+
+```json
+{
+  "answer": "支持 Linux 和 macOS [1]。",
+  "sources": [{"id": 1, "url": "https://example.org/platforms", "title": "支持的平台"}],
+  "limitations": ["未找到 Windows 支持情况的说明。"]
+}
+```
+
+- `sources` 按后端报告顺序列出，整数 `id` 从 1 开始，`title` 可省略。答案中能对应到本次报告来源的引用转为 `[1]` 等编号，普通数字不变。编号不代表相关度排名，平台不核实来源或补造引用。
+- `limitations` 是搜索后端指出的证据或覆盖范围局限，不是额度或执行错误。没有来源或局限说明时，相应字段为 `[]`，不表示证据完整。
+- 输入无效返回 400，认证失败返回 401，权限不足或项目未启用搜索返回 403，Key 或项目限额触发返回 429。上游失败、路由不可用、超时等返回非成功状态及网关 `error` 对象，不返回部分报告。
+- 请求按所选 Key 和项目准入、观测与计费，并提交搜索轮次；直连响应不包含内部资源路径、分页、流式事件或后台任务引用。长搜索可能超过反向代理等待时间，断开不能保证上游停止计费，也不能凭任务引用取回结果。请勿自动重发；同一路由内仍按已有策略重试或切换目标。
 
 ## 搜索输入与报告
 
@@ -32,13 +60,14 @@ Core 通过宿主接口提供外部搜索执行与权限校验，并装配 MCP �
 
 - External 采用供应商返回的答案、来源 URL、标题与限制说明，将来源按序投影为当前 Turn Path 加 `/sources/<ordinal>`，
   并把正文中的 `[sc:<id>]` 替换为对应 Turn 来源路径；不对报告内容、来源地址、DNS 或引用完整性做后置校验。
+- `complete` 表示请求已完成，不保证答案有网页佐证。Antigravity 返回完整文本但没有可用于答案的网页引用时，`report.answer` 保留原文，`report.sources` 为空，`report.limitations` 提示答案未经网页来源核实。此时不会因缺少引用而重试。
 
 完整报告直接提交；长答案交付复用 [Read Snapshot](agent-core.md#straviaread-统一读取契约)。
 来源列表不会为了答案分页而被裁剪。
 
 ## 协议原生搜索适配
 
-当客户端在推理请求中声明协议原生搜索工具（如 Open Responses `web_search`、Anthropic Messages `web_search_20250305` / `web_search_20260209`、Gemini `googleSearch` 或 Chat `web_search_options`）且未自行声明 `StraviaRead` 时，`WebSearchHook` 统一校验访问权限与 `allowed_domains`（拒绝 `blocked_domains` 与超限列表），从发往上游的请求中剥离原生搜索声明并自动暴露 `StraviaRead`（网络能力），不要求额外开启透明注入或接入 MCP。
+客户端声明协议原生搜索（Open Responses `web_search` 或预览变体、Anthropic Messages 版本化搜索、Gemini `googleSearch` 或 Chat `web_search_options`）时，`WebSearchHook` 校验访问权限与 `allowed_domains`（拒绝 `blocked_domains` 与超限列表），从发往上游的请求中剥离原生搜索声明，将查询合并到 `StraviaRead`，不要求开启透明注入或接入 MCP。即使另有显式读取声明，原生域名限制仍适用。网页读取独立按显式来源和[本轮透明注入范围](agent-core.md#避免与客户端插件重复提供工具)决定。
 
 对于 Anthropic Messages 入口，每次经 `StraviaRead` 完成的搜索还会向客户端投影原生 `server_tool_use`（ID 带 `srvtoolu_stravia_` 前缀）与 `web_search_tool_result` 块，并在 `usage.server_tool_use.web_search_requests` 中计次（覆盖流式 SSE、非流式响应及跨协议上游）。多轮回放时，入站接受这些块，出站到任意上游前统一剥离 `srvtoolu_stravia_` 合成块，真实搜索上下文通过 Platform History Marker 恢复。
 
@@ -63,7 +92,7 @@ Web Search 仅支持 External Route 后端，绑定用途为 `web_search` 的 Ro
   基础链接列表不是完整报告；缺失用量不能伪造为零。
 - 调用受请求取消、deadline 与响应大小约束。结果提交前可按 Route 策略对明确可重试的上游错误重试或切换 Target；
   取消、参数及权限错误不触发重试，提交后不重放。重试可能重复消费额度。
-- 外部搜索直接保留上游返回的来源 URL（包括 Google grounding 中转链接），不做额外跳转追查。
+- 外部搜索直接保留插件返回的来源 URL，不做额外跳转追查。[Antigravity 插件](vendor-plugins.md#antigravity--antigravity)默认在返回报告前解析 Google Grounding 中转链接。
 - 外部搜索不续接上游会话，即使上游支持续接标识；Web Fetch 独立选择自己的来源，不借用完整搜索 Route 抓页面。
 
 ## Web Fetch

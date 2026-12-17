@@ -2,6 +2,8 @@
 import * as m from '#lib/paraglide/messages.js'
 import type { AllowanceSuspension } from '#lib/types/provider-allowance.js'
 import { formatLogTime } from '#lib/format.js'
+import { allowanceNow } from '#lib/allowance-clock.js'
+import { allowanceResetText } from '#lib/provider-allowance-format.js'
 import { localeState } from '#lib/localization.svelte.js'
 import StatusIndicator from '#lib/components/status-indicator.svelte'
 import * as Tooltip from '#lib/components/ui/tooltip/index.js'
@@ -30,7 +32,9 @@ let open = $state(false)
       </p>
       {#if suspension.earliest_reset_at != null}
         <p class="font-technical tabular-nums">
-          {m.allowances_reset_at({ time: formatLogTime(suspension.earliest_reset_at, localeState.current) })}
+          {allowanceResetText(suspension.earliest_reset_at, allowanceNow(), 'estimated')}
+          <br />
+          {m.allowances_reset_at({ time: formatLogTime(suspension.earliest_reset_at) })}
         </p>
       {/if}
     </div>

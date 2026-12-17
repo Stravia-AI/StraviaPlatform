@@ -1,5 +1,5 @@
 import type { CurrencyKind } from './money'
-import type { PeakPricing, ProviderModelCost } from './provider'
+import type { PeakPricing, ProviderModelCost, ProviderModelModalities } from './provider'
 
 export type RouteBilling =
   | { mode: 'per_call'; amount: string; currency: CurrencyKind }
@@ -11,8 +11,6 @@ export type RouteBilling =
 export interface Route {
   id: string
   purpose: RoutePurpose | null
-  image_generation_bound: boolean
-  speech_generation_bound?: boolean
   model_id: string
   web_search_bound: boolean
   display_name?: string | null
@@ -28,6 +26,24 @@ export interface Route {
   supports_image_input?: boolean
   supports_remote_compaction: boolean
   targets: Target[]
+}
+
+/** Allowlisted project directory entry: client identity, capabilities and user-facing prices only. */
+export type ProjectModel = Pick<
+  Route,
+  | 'id'
+  | 'model_id'
+  | 'display_name'
+  | 'is_enabled'
+  | 'default_thinking_level'
+  | 'supported_thinking_levels'
+  | 'context_window'
+  | 'supports_image_input'
+  | 'supports_remote_compaction'
+> & {
+  purpose: Exclude<RoutePurpose, 'web_search'>
+  billing: RouteBilling | null
+  modalities: ProviderModelModalities | null
 }
 
 export type RouteSelectionStrategy = 'traffic_equalization' | 'latency_preference'
@@ -188,6 +204,8 @@ export interface ProviderTargetRuntimeStatus {
   provider_id: string
   model: string
   state: TargetRuntimeState
+  /** Owning Provider is administratively disabled (`is_enabled = false`). */
+  provider_disabled?: boolean
   /** ADR-0073: the owning Provider's credentials were rejected upstream. */
   credential_invalid?: boolean
   allowance_suspended?: boolean

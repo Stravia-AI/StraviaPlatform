@@ -489,13 +489,22 @@ const activeSelectedCount = $derived(source === 'worker' ? selectedWorkerModelKe
                         (value: boolean) => toggleProvider(entry.provider.id, value)
                       } />
                     <div class="min-w-0">
-                      <span class="block truncate font-medium text-foreground">{entry.provider.name}</span>
+                      <span
+                        class={[
+                          'block truncate font-medium',
+                          entry.provider.is_enabled ? 'text-foreground' : 'text-muted-foreground',
+                        ]}>
+                        {entry.provider.name}
+                      </span>
                       <span class="block truncate font-technical text-xs text-muted-foreground">
                         {entry.provider.id}
                       </span>
                     </div>
                   </div>
                   <div class="flex shrink-0 items-center gap-1.5">
+                    {#if !entry.provider.is_enabled}
+                      <StatusIndicator compact tone="neutral" label={m.common_disabled_status()} />
+                    {/if}
                     {#if entry.alreadyInGroup}
                       <Badge variant="secondary">{m.model_editor_batch_add_already_in_group()}</Badge>
                     {:else if entry.alreadyInOtherScope}
@@ -525,7 +534,7 @@ const activeSelectedCount = $derived(source === 'worker' ? selectedWorkerModelKe
             <Empty.Description>{m.model_editor_no_workers_hint()}</Empty.Description>
           </Empty.Header>
           <Empty.Content>
-            <Button href="/workers" variant="outline" size="sm" onclick={onClose}>
+            <Button href="/admin/workers" variant="outline" size="sm" onclick={onClose}>
               {m.model_editor_manage_workers()}
             </Button>
           </Empty.Content>

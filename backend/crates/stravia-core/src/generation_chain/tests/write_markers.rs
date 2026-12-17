@@ -402,11 +402,12 @@ async fn recompaction_excludes_source_prefix_and_native_window_from_new_user_del
     );
     assert!(source.stage(&mut answer, &generation_source(), None));
     source.persist().await.unwrap();
-    let compact_checkpoint = uuid::Uuid::new_v4();
+    let compact_checkpoint =
+        stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
     source
         .atomic_lease()
         .unwrap()
-        .checkpoint(compact_checkpoint)
+        .checkpoint(&compact_checkpoint)
         .await
         .unwrap();
     let state = stravia_protocol_codec::codec::open_responses::decoder::decode_input_item(
@@ -423,7 +424,7 @@ async fn recompaction_excludes_source_prefix_and_native_window_from_new_user_del
                 ]))),
                 source_window: source.virtual_window(),
                 user_prompt_metadata: source_metadata.clone(),
-                atomic_checkpoint_id: Some(compact_checkpoint),
+                atomic_checkpoint_id: Some(compact_checkpoint.clone()),
                 source_generation_id: Some(source.id().to_owned()),
                 source_record_ids: Vec::new(),
                 operation_id: "first-boundary".into(),
@@ -963,9 +964,13 @@ async fn observe_effective_persists_marker_at_ordered_projection_atom() {
         .await
         .expect("begin generation");
     let mut effective = write.request().clone();
-    crate::history_marker::resolve_request_markers(marker_store.as_ref(), &owner, &mut effective)
-        .await
-        .expect("resolve ordered marker");
+    let (_, projection) = crate::history_marker::MarkerProjection::resolve(
+        marker_store.as_ref(),
+        &owner,
+        &mut effective,
+    )
+    .await
+    .expect("resolve ordered marker");
     assert_eq!(effective.items.len(), 4);
     assert_eq!(effective.items[0].thinking_ref(), Some(("R1", None)));
     assert_eq!(effective.items[1].output_text_ref(), Some("C1"));
@@ -975,8 +980,7 @@ async fn observe_effective_persists_marker_at_ordered_projection_atom() {
     );
     assert_eq!(effective.items[3].thinking_ref(), Some(("R2", None)));
 
-    let client_view =
-        crate::history_marker::client_shaped_request(Arc::new(effective), write.request());
+    let client_view = projection.client_shaped_request(Arc::new(effective), write.request());
     write.observe_effective(client_view);
     let marker_text = crate::history_marker::render_history_marker_reference(&marker.reference);
     let unknown_marker_text =
@@ -1548,7 +1552,28 @@ async fn responses_thinking_marker_roundtrip_persists_append_instead_of_replace(
         issued: Vec::new(),
     });
 
-    let mut history = vec![user_message("turn 0")];
+    // 同一前缀混有旧 Responses 预览、空引用和后续各轮可解析的思考。
+    let preview = "abcdefghijklmnopqrstuvwxyzab";
+    let mut history = vec![
+        AiItem::reasoning(
+            vec![],
+            vec![format!(
+                "<!--sp:{preview}:p:0:s-->readable<!--sp:{preview}:p:0:e-->"
+            )],
+            Some(format!("<!--sh:{preview}-->")),
+        ),
+        AiItem::reasoning(
+            vec![],
+            vec![],
+            Some("<!--sh:bcdefghijklmnopqrstuvwxyzabc-->".into()),
+        ),
+        AiItem::reasoning(
+            vec![],
+            vec![],
+            Some("<!--sh:cdefghijklmnopqrstuvwxyzabcd-->".into()),
+        ),
+        user_message("turn 0"),
+    ];
     let mut last_id = String::new();
     for turn in 0..4 {
         let mut write = chain
@@ -1559,17 +1584,37 @@ async fn responses_thinking_marker_roundtrip_persists_append_instead_of_replace(
             assert_eq!(write.parent_id(), Some(last_id.as_str()));
         }
         let mut exec_req = write.request().clone();
-        if crate::history_marker::request_needs_marker_resolution(&exec_req) {
-            crate::history_marker::resolve_request_markers(
-                marker_store.as_ref(),
-                &owner,
-                &mut exec_req,
+        let (resolution, projection) = crate::history_marker::MarkerProjection::resolve(
+            marker_store.as_ref(),
+            &owner,
+            &mut exec_req,
+        )
+        .await
+        .expect("resolve thinking markers");
+        assert_eq!(resolution.restored_thinking_segments, turn);
+        assert!(
+            matches!(exec_req.items[0].reasoning_ref(), Some((_, content, None)) if content == ["readable"])
+        );
+        let writer_gap = write.request().items.len() - write.request_delta().items.len();
+        let exec_req = Arc::new(exec_req);
+        let (view, gap) = projection
+            .client_shaped_request_with_boundary(
+                Arc::clone(&exec_req),
+                write.request(),
+                resolution.source_item_gaps[writer_gap],
+                writer_gap,
             )
-            .await
-            .expect("resolve thinking markers");
+            .expect("history boundary");
+        assert_eq!(gap, writer_gap);
+        let client_view = projection.client_shaped_request(exec_req, write.request());
+        for projected in [view, Arc::clone(&client_view)] {
+            assert!(
+                stravia_runtime_contract::protocol::ir::canonical::history_items_equal(
+                    &projected.items,
+                    &history,
+                )
+            );
         }
-        let client_view =
-            crate::history_marker::client_shaped_request(Arc::new(exec_req), write.request());
         write.observe_effective(client_view);
 
         let marker = marker_store

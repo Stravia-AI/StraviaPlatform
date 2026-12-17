@@ -7,26 +7,31 @@ import { renderSnippet } from '@tanstack/svelte-table'
 import ExternalLinkIcon from '@lucide/svelte/icons/external-link'
 import MoreHorizontalIcon from '@lucide/svelte/icons/more-horizontal'
 import PlusIcon from '@lucide/svelte/icons/plus'
-import SearchIcon from '@lucide/svelte/icons/search'
+import ResourceCount from '#lib/components/resource-count.svelte'
+import ResourceToolbar from '#lib/components/resource-toolbar.svelte'
+import ResourceNoResults from '#lib/components/resource-no-results.svelte'
+import { createResourceSearch, enabledFilter, type ResourceFilter } from '#lib/resource-search.svelte.js'
 import { toast } from 'svelte-sonner'
 import { admin, invalidateRouteCatalogs } from '#lib/admin-client.js'
 import { isResourceConflictError } from '#lib/auth.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { getDataTableLabels } from '#lib/data-table-labels.js'
 import { experimentalFeatures } from '#lib/experimental-features.svelte.js'
+import { formatNumber } from '#lib/format.js'
 import { effectiveModelDisplayName, routePurposeLabels, sortLogicalModels } from '#lib/logical-model.js'
 import { formatSpecificationTokens } from '#lib/model-specification.js'
 import { openExternalUrl } from '#lib/open-external.js'
 
 import {
-  formatRouteDestinations,
+  destinationFailureLabels,
   routeDestinationSeverity,
   summarizeRouteDestinations,
-  type RouteDestinationSummary,
 } from '#lib/route-destinations.js'
-import { cn } from '#lib/utils.js'
+import ModelMark from '#lib/components/model-mark.svelte'
+import { liveStatsWindow } from '#lib/stats-window.js'
 import type { ResourceBlocker, Route } from '#lib/types.js'
 import PageHeader from '#lib/components/page-header.svelte'
+import RoutePage from '#lib/components/route-page.svelte'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import ResourceConflictDialog from '#lib/components/ResourceConflictDialog.svelte'
 import StatusIndicator from '#lib/components/status-indicator.svelte'
@@ -36,13 +41,12 @@ import { Button } from '#lib/components/ui/button/index.js'
 import {
   DataTable,
   createDataTableColumnHelper,
-  type DataTableCellContext,
+  type DataTableController,
   type DataTableRowPointerEvent,
 } from '#lib/components/ui/data-table/index.js'
 
 import * as DropdownMenu from '#lib/components/ui/dropdown-menu/index.js'
 import * as Empty from '#lib/components/ui/empty/index.js'
-import * as InputGroup from '#lib/components/ui/input-group/index.js'
 import { Skeleton } from '#lib/components/ui/skeleton/index.js'
 
 const modelPickerUrl = 'https://model-picker.stravia.cn/'
@@ -56,13 +60,19 @@ const workersQuery = createQuery(() => ({
   enabled: workersEnabled,
 }))
 const apiKeysQuery = createQuery(() => ({ queryKey: ['api-keys'], queryFn: admin.apiKeys.list }))
+const projectsQuery = createQuery(() => ({ queryKey: ['projects'], queryFn: admin.projects.list }))
 
 const mediaUnderstandingQuery = createQuery(() => ({
   queryKey: ['media-understanding-config'],
   queryFn: admin.mediaUnderstanding.get,
 }))
 
-let query = $state('')
+type ModelRow = { model: Route; requests: number | undefined; destination: ReturnType<typeof summarizeModel> }
+let table = $state<DataTableController<ModelRow>>()
+let tableWidth = $state(0)
+let columnVisibility = $state<Record<string, boolean>>({ model_id: false, is_enabled: false })
+const statusWidth = 92
+const comparisonWidth = $derived(tableWidth - (columnVisibility.is_enabled ? statusWidth : 0))
 let deleteTarget = $state<Route>()
 let deleteOpen = $state(false)
 let actingModelId = $state<string>()
@@ -76,100 +86,238 @@ const providers = $derived(providersQuery.data ?? [])
 const workers = $derived(workersEnabled ? (workersQuery.data ?? []) : [])
 const hasBackends = $derived(providers.length > 0 || workers.length > 0)
 const providerNames = $derived(new Map(providers.map((provider) => [provider.id, provider.name])))
-const workerNames = $derived(new Map(workers.map((worker) => [worker.id, worker.name])))
-const normalizedQuery = $derived(query.trim().toLocaleLowerCase())
-const visibleModels = $derived(
-  normalizedQuery ? models.filter((model) => modelSearchText(model).includes(normalizedQuery)) : models,
+const workersById = $derived(new Map(workers.map((worker) => [worker.id, worker])))
+const requestsQuery = createQuery(() => ({
+  queryKey: ['stats-models', 'route-requests-24h'],
+  queryFn: () => admin.stats.models(liveStatsWindow(86_400_000), undefined, 'route'),
+  enabled: models.length > 0,
+}))
+const requests = $derived(
+  new Map(
+    (requestsQuery.isError ? [] : (requestsQuery.data ?? [])).flatMap((row) =>
+      row.model_id && !row.deleted ? [[row.model_id, row.request_count] as const] : [],
+    ),
+  ),
+)
+const search = createResourceSearch({
+  scope: () => 'admin/models',
+  rows: () => models,
+  text: modelSearchText,
+  filters: modelFilters,
+})
+// 表格会缓存访问器的排序值；统计或目标状态晚到时，行数据也必须更新。
+const modelRows = $derived(
+  search.rows.map((model) => ({ model, requests: requests.get(model.id), destination: destinationState(model) })),
+)
+const visibleRows = $derived(
+  table
+    ?.getTable()
+    .getCenterRows()
+    .map((row) => row.original) ?? modelRows,
 )
 // 只有一个供应商时直接进入它的模型清单；否则先到供应商列表选择。
 const providerModelsHref = $derived(
-  providers.length === 1 ? `/providers/${encodeURIComponent(providers[0].id)}?view=models` : '/providers',
+  providers.length === 1 ? `/admin/providers/${encodeURIComponent(providers[0].id)}?view=models` : '/admin/providers',
 )
 
-// 先读取全部查询状态，避免短路跳过订阅后错过先完成的依赖。
-const resourcesPending = $derived.by(() => {
-  const models = modelsQuery.isPending
-  const providers = providersQuery.isPending
-  return models || providers
+// 有模型时先列出身份；空目录的创建指引才需要等所有后端。
+// 分别订阅，避免短路时错过先完成的查询。
+const resourceStatus = $derived.by(() => {
+  const modelStatus = modelsQuery.status
+  const providerStatus = providersQuery.status
+  const workerStatus = workersEnabled ? workersQuery.status : 'success'
+  if (models.length > 0 || modelStatus === 'error') return 'ready'
+  if (modelStatus === 'pending' || providerStatus === 'pending' || workerStatus === 'pending') return 'pending'
+  if (providerStatus === 'error' || workerStatus === 'error') return 'error'
+  return 'empty'
 })
-const resourcesFetching = $derived.by(() => {
-  const models = modelsQuery.isFetching
-  const providers = providersQuery.isFetching
-  return models || providers
-})
-const resourceError = $derived.by(() => {
-  const models = modelsQuery.error
-  const providers = providersQuery.error
-
-  return models ?? providers
-})
-const resourcesEmpty = $derived(
-  !resourcesPending && modelsQuery.data !== undefined && providersQuery.data !== undefined && models.length === 0,
-)
-
+const resourcesEmpty = $derived(resourceStatus === 'empty')
 const apiKeys = $derived(apiKeysQuery.data ?? [])
+const projects = $derived(projectsQuery.data ?? [])
+const projectsById = $derived(new Map(projects.map((project) => [project.id, project])))
 const modelTableLabels = $derived({
   ...getDataTableLabels(),
   search: m.models_table_search(),
   noResults: m.models_table_no_results(),
 })
-const modelColumnHelper = createDataTableColumnHelper<Route>()
-
-const modelColumns = modelColumnHelper.columns([
-  modelColumnHelper.accessor((model) => effectiveModelDisplayName(model), {
-    id: 'display-name',
-    header: () => m.models_display_name(),
-    cell: (context) => renderSnippet(modelDisplayNameCell, context),
-    meta: { label: () => m.models_display_name(), width: 'fill' },
-    size: 140,
-  }),
-  modelColumnHelper.display({
-    id: 'purpose',
-    header: () => m.route_purpose_label(),
-    cell: (context) => renderSnippet(purposeState, context.row.original),
-    enableSorting: false,
-    meta: { label: () => m.route_purpose_label(), width: 'compact' },
-    size: 100,
-  }),
-  modelColumnHelper.accessor('model_id', {
-    header: () => m.models_client_model_id(),
-    cell: (context) => renderSnippet(modelIdCell, context),
-    meta: { label: () => m.models_client_model_id() },
-    size: 190,
-  }),
-  modelColumnHelper.accessor('context_window', {
-    header: () => m.model_specification_context(),
-    cell: (context) => renderSnippet(modelContextCell, context),
-    meta: { label: () => m.model_specification_context(), align: 'end', width: 'compact' },
-    size: 130,
-  }),
-  // 按严重度排序：表格默认顺序已按名称排好，稳定排序使同级保持名称顺序。
-  modelColumnHelper.accessor((model) => routeDestinationSeverity(destinationSummary(model)), {
-    id: 'destinations',
-    header: () => m.models_destinations(),
-    cell: (context) => renderSnippet(modelDestinationsCell, context),
-    meta: { label: () => m.models_destinations(), width: 'fill' },
-    size: 200,
-  }),
-  modelColumnHelper.accessor('is_enabled', {
-    header: () => m.common_status(),
-    cell: (context) => renderSnippet(modelStatusCell, context),
-    meta: { label: () => m.common_status(), width: 'compact' },
-    size: 130,
-  }),
-  modelColumnHelper.display({
-    id: 'actions',
-    header: () => m.common_actions(),
-    cell: (context) => renderSnippet(modelActionsCell, context),
-    enableHiding: false,
-    enableSorting: false,
-    meta: { label: () => m.common_actions(), align: 'end', exportable: false, width: 'compact' },
-    size: 64,
-  }),
-])
+const modelColumnHelper = createDataTableColumnHelper<ModelRow>()
+const modelColumns = $derived(
+  modelColumnHelper.columns([
+    modelColumnHelper.accessor(({ model }) => effectiveModelDisplayName(model), {
+      id: 'display-name',
+      header: () => m.common_model(),
+      cell: (context) => renderSnippet(modelDisplayNameCell, context.row.original.model),
+      meta: { label: () => m.common_model(), width: 'fill' },
+      size: 148,
+      enableHiding: false,
+    }),
+    // 客户端 ID 与展示名联读，保留按 ID 单独排序。
+    modelColumnHelper.accessor(({ model }) => model.model_id, {
+      id: 'model_id',
+      header: () => m.models_client_model_id(),
+      meta: { label: () => m.models_client_model_id() },
+      enableHiding: false,
+    }),
+    modelColumnHelper.accessor(({ destination }) => destination.severity, {
+      id: 'destinations',
+      header: () => m.models_destinations(),
+      cell: (context) => renderSnippet(modelDestinations, context.row.original),
+      meta: { label: () => m.models_destinations() },
+      size: Math.max(158, comparisonWidth * 0.25),
+      sortDescFirst: true,
+    }),
+    modelColumnHelper.display({
+      id: 'purpose',
+      header: () => m.models_purpose_input(),
+      cell: (context) => renderSnippet(purposeAndInput, context.row.original.model),
+      enableSorting: false,
+      meta: { label: () => m.models_purpose_input() },
+      size: Math.max(110, comparisonWidth * 0.18),
+    }),
+    modelColumnHelper.accessor('requests', {
+      header: () => m.models_requests_column(),
+      cell: (context) => renderSnippet(requestCount, context.row.original.requests),
+      meta: { label: () => m.models_requests_column(), align: 'end' },
+      sortUndefined: 'last',
+      sortDescFirst: true,
+      size: Math.max(100, comparisonWidth * 0.14),
+    }),
+    modelColumnHelper.accessor(({ model }) => model.context_window, {
+      id: 'context_window',
+      header: () => m.model_specification_context(),
+      cell: (context) => renderSnippet(modelContext, context.row.original.model),
+      meta: { label: () => m.model_specification_context(), align: 'end' },
+      size: Math.max(82, comparisonWidth * 0.12),
+    }),
+    modelColumnHelper.accessor(({ model }) => model.is_enabled, {
+      id: 'is_enabled',
+      header: () => m.common_status(),
+      cell: (context) => renderSnippet(modelStatus, context.row.original.model),
+      meta: { label: () => m.common_status() },
+      size: statusWidth,
+    }),
+    modelColumnHelper.display({
+      id: 'actions',
+      header: () => '',
+      cell: (context) => renderSnippet(modelActionsCell, context.row.original.model),
+      enableHiding: false,
+      enableSorting: false,
+      meta: { label: () => m.common_actions(), align: 'end', exportable: false, width: 'compact' },
+      size: 48,
+    }),
+  ]),
+)
 
 function purposeLabel(model: Route): string {
   return model.purpose ? routePurposeLabels[model.purpose]() : m.route_purpose_missing()
+}
+
+const destinationOptions = $derived({
+  unavailable: { id: 'unavailable', label: m.resource_unavailable(), tone: 'error', quick: true },
+  partial: { id: 'partial', label: m.resource_partial(), tone: 'warning', quick: true },
+  fallback: { id: 'fallback', label: m.resource_fallback(), tone: 'warning' },
+  available: { id: 'available', label: m.resource_available(), tone: 'healthy' },
+  none: { id: 'none', label: m.resource_no_targets(), tone: 'neutral' },
+  unknown: { id: 'unknown', label: m.resource_unknown_targets(), tone: 'neutral' },
+  failed: { id: 'failed', label: m.models_target_status_failed(), tone: 'neutral' },
+} as const)
+
+function summarizeModel(model: Route) {
+  let enabled = 0
+  let missing = false
+  let failed = false
+  let mismatch = false
+  for (const target of model.targets) {
+    if (!target.enabled) continue
+    enabled++
+    mismatch ||= target.purpose_mismatch
+    if (target.backend_kind === 'worker') {
+      failed ||= workersEnabled && workersQuery.isError
+      const worker = workersById.get(target.worker_id)
+      missing ||= !worker?.admin_state || !worker.connection_state
+    } else {
+      failed ||= providersQuery.isError
+      missing ||= !providerNames.has(target.provider_id)
+    }
+  }
+  if (!enabled || missing || failed) {
+    const option = !enabled ? destinationOptions.none : failed ? destinationOptions.failed : destinationOptions.unknown
+    return { ...option, severity: -1, details: '', ratio: '', text: option.label }
+  }
+  const summary = summarizeRouteDestinations(model, providers, workers)
+  const severity = routeDestinationSeverity(summary)
+  const option = destinationOptions[(['available', 'partial', 'fallback', 'unavailable'] as const)[severity]]
+  const preferred = summary.preferred
+  const available = (preferred?.kind === 'multiple' ? preferred.count : preferred ? 1 : 0) + summary.fallbackTargets
+  const details = !preferred
+    ? destinationFailureLabels(summary.unavailableReasons).join(' · ')
+    : mismatch
+      ? m.route_purpose_mismatch()
+      : ''
+  const ratio = enabled > 1 ? `${available}/${enabled}` : ''
+  return { ...option, severity, details, ratio, text: ratio ? `${option.label} ${ratio}` : option.label }
+}
+
+const summaries = $derived(new Map(models.map((model) => [model.id, summarizeModel(model)])))
+function destinationState(model: Route) {
+  return summaries.get(model.id)!
+}
+
+function modelProviders(model: Route) {
+  return Array.from(
+    new Set(model.targets.flatMap((target) => (target.backend_kind === 'worker' ? [] : [target.provider_id]))),
+  )
+}
+
+function inputCapability(model: Route) {
+  if (model.supports_image_input === true) return 'image'
+  if (model.supports_image_input === false && model.purpose === 'inference') return 'text'
+}
+
+function modelFilters(): ResourceFilter<Route>[] {
+  const providerIds = new Set(models.flatMap(modelProviders))
+  const purposes = new Map(models.map((model) => [model.purpose ?? 'missing', purposeLabel(model)]))
+  const states = new Set(models.map((model) => destinationState(model).id))
+  return [
+    {
+      id: 'targets',
+      label: m.resource_targets(),
+      options: Object.values(destinationOptions).filter((option) => states.has(option.id)),
+      values: (model) => destinationState(model).id,
+    },
+    {
+      id: 'input',
+      label: m.resource_input(),
+      options: [
+        { id: 'image', label: m.resource_images() },
+        { id: 'text', label: m.resource_text_only() },
+      ],
+      values: inputCapability,
+    },
+    {
+      id: 'context',
+      label: m.model_specification_context(),
+      options: [
+        { id: 'long', label: m.resource_long_context(), quick: true },
+        { id: 'short', label: m.resource_short_context() },
+      ],
+      values: (model) => (model.context_window == null ? null : model.context_window >= 200000 ? 'long' : 'short'),
+    },
+    {
+      id: 'providers',
+      label: m.common_model_service(),
+      picker: { placeholder: m.model_changes_all_services(), emptyText: m.common_no_matching_providers() },
+      options: Array.from(providerIds, (id) => ({ id, label: providerNames.get(id) ?? id })),
+      values: modelProviders,
+    },
+    {
+      id: 'purpose',
+      label: m.route_purpose_label(),
+      options: Array.from(purposes, ([id, label]) => ({ id, label })),
+      values: (model) => model.purpose ?? 'missing',
+    },
+    enabledFilter(models, (model) => model.is_enabled),
+  ]
 }
 
 function modelSearchText(model: Route): string {
@@ -180,6 +328,15 @@ function modelSearchText(model: Route): string {
     model.is_enabled ? m.common_enabled_status() : m.common_disabled_status(),
     model.purpose,
     purposeLabel(model),
+    destinationState(model).text,
+    model.context_window,
+    model.context_window == null ? '' : formatSpecificationTokens(model.context_window),
+    inputCapability(model) === 'image'
+      ? m.resource_images()
+      : inputCapability(model) === 'text'
+        ? m.resource_text_only()
+        : '',
+    model.targets.some((target) => target.purpose_mismatch) ? m.route_purpose_mismatch() : '',
   ]
   for (const target of model.targets) {
     if (target.backend_kind === 'worker') {
@@ -188,7 +345,7 @@ function modelSearchText(model: Route): string {
         target.model_name ?? '',
         target.worker_id,
         target.engine_id,
-        workerNames.get(target.worker_id) ?? '',
+        workersById.get(target.worker_id)?.name ?? '',
       )
     } else {
       fields.push(
@@ -199,22 +356,29 @@ function modelSearchText(model: Route): string {
       )
     }
   }
-  return fields.join(' ').toLocaleLowerCase()
+  return fields.join(' ')
 }
 
-function getModelRowId(model: Route): string {
+function getModelRowId({ model }: ModelRow): string {
   return model.id
 }
 
 const routeDependenciesUnavailable = $derived(
   apiKeysQuery.isPending ||
     apiKeysQuery.isError ||
+    projectsQuery.isPending ||
+    projectsQuery.isError ||
     mediaUnderstandingQuery.isPending ||
     mediaUnderstandingQuery.isError,
 )
 
 const deleteApiKeyReferences = $derived(
-  deleteTarget ? apiKeys.filter((apiKey) => apiKey.model_ids.includes(deleteTarget!.id)) : [],
+  deleteTarget
+    ? apiKeys.filter((apiKey) => {
+        const project = projectsById.get(apiKey.project_id)
+        return Boolean(project && !project.allow_all_models && project.model_ids.includes(deleteTarget!.id))
+      })
+    : [],
 )
 
 const deletesWebSearchRoute = $derived(Boolean(deleteTarget?.web_search_bound))
@@ -225,17 +389,17 @@ const deletesAudioUnderstandingRoute = $derived(
   Boolean(deleteTarget && mediaUnderstandingQuery.data?.audio.model_id === deleteTarget.id),
 )
 
-function destinationSummary(model: Route): RouteDestinationSummary {
-  return summarizeRouteDestinations(model, providers, workers)
+function modelPath(model: Route): string {
+  return `admin/models/${encodeURIComponent(model.model_id)}`
 }
 
 function openModel(model: Route, event: MouseEvent): void {
   if (event.target instanceof Element && event.target.closest('a, button, [role="button"]')) return
-  void goto(resolve(`models/${encodeURIComponent(model.model_id)}`))
+  void goto(resolve(modelPath(model)))
 }
 
-function handleModelTableRowClick({ event, original }: DataTableRowPointerEvent<Route>): void {
-  openModel(original, event)
+function handleModelTableRowClick({ event, original }: DataTableRowPointerEvent<ModelRow>): void {
+  openModel(original.model, event)
 }
 
 function askDelete(model: Route): void {
@@ -264,7 +428,6 @@ async function performDelete(target: Route): Promise<boolean> {
       queryClient.invalidateQueries({ queryKey: ['api-keys'] }),
       queryClient.invalidateQueries({ queryKey: ['web-search-config'] }),
       queryClient.invalidateQueries({ queryKey: ['media-understanding-config'] }),
-      queryClient.invalidateQueries({ queryKey: ['media-generation-config'] }),
     ])
     deleteOpen = false
     deleteTarget = undefined
@@ -312,7 +475,7 @@ async function retryConflictDelete(): Promise<void> {
   </Button>
   {#if models.length > 0}
     <Button
-      href="/models/new"
+      href="/admin/models/new"
       disabled={!hasBackends || (providersQuery.isPending && (!workersEnabled || workersQuery.isPending))}>
       <PlusIcon data-icon="inline-start" />{m.common_add_model()}
     </Button>
@@ -348,82 +511,129 @@ async function retryConflictDelete(): Promise<void> {
   </DropdownMenu.Root>
 {/snippet}
 
-{#snippet modelDisplayNameCell(context: DataTableCellContext<Route>)}
-  <span class="block truncate font-medium">{effectiveModelDisplayName(context.row.original)}</span>
+{#snippet modelName(model: Route)}
+  <a class="block justify-start! font-medium wrap-anywhere hover:underline" href={resolve(modelPath(model))}>
+    {effectiveModelDisplayName(model)}
+  </a>
+{/snippet}
+
+{#snippet modelId(model: Route)}
+  <TechnicalValue value={model.model_id} copyable class="wrap-anywhere whitespace-normal text-muted-foreground" />
+{/snippet}
+
+{#snippet modelDisplayNameCell(model: Route)}
+  <div class="flex items-center gap-2">
+    <ModelMark modelId={model.model_id} />
+    <div class="min-w-0">
+      <div class="flex flex-wrap items-center gap-x-2">
+        {@render modelName(model)}
+        {#if !model.is_enabled && !columnVisibility.is_enabled}{@render modelStatus(model)}{/if}
+      </div>
+      {@render modelId(model)}
+    </div>
+  </div>
 {/snippet}
 
 {#snippet purposeState(model: Route)}
-  <span class={['block text-xs', !model.purpose && 'text-warning']}>
-    {purposeLabel(model)}
-  </span>
-  {#if model.targets.some((target) => target.purpose_mismatch)}
-    <span class="block text-xs whitespace-normal text-warning">{m.route_purpose_mismatch()}</span>
-  {/if}
+  <span class={['block text-xs font-medium', !model.purpose && 'text-warning']}>{purposeLabel(model)}</span>
 {/snippet}
 
-{#snippet modelIdCell(context: DataTableCellContext<Route>)}
-  <TechnicalValue value={context.row.original.model_id} copyable />
-{/snippet}
-
-{#snippet modelContextCell(context: DataTableCellContext<Route>)}
-  {@const value = context.row.original.context_window}
-  <span class="font-technical tabular-nums">
-    {value == null ? m.model_specification_not_registered() : formatSpecificationTokens(value)}
-  </span>
-{/snippet}
-
-{#snippet modelDestinations(model: Route)}
-  {@const summary = destinationSummary(model)}
-  {@const text = formatRouteDestinations(summary)}
-  <div class="min-w-0">
-    <span
-      class={cn('block truncate', !summary.preferred && 'text-warning', !model.is_enabled && 'text-muted-foreground')}>
-      {text.primary}
-    </span>
-    {#if text.details.length > 0}
-      <span class="block truncate text-xs text-muted-foreground">
-        {#each text.details as detail, index (detail.text)}
-          {#if index > 0}<span aria-hidden="true"> · </span>{/if}<span
-            class={cn(detail.tone === 'warning' && 'text-warning')}>
-            {detail.text}
-          </span>
-        {/each}
+{#snippet purposeAndInput(model: Route)}
+  {@const capability = inputCapability(model)}
+  <div class="flex flex-col gap-1 text-xs">
+    {@render purposeState(model)}
+    {#if capability}
+      <span class="text-muted-foreground">
+        {capability === 'image' ? m.models_image_input() : m.models_text_input()}
       </span>
     {/if}
   </div>
 {/snippet}
 
-{#snippet modelDestinationsCell(context: DataTableCellContext<Route>)}
-  {@render modelDestinations(context.row.original)}
+{#snippet requestCount(count: number | undefined)}
+  <span class="font-technical tabular-nums" class:text-muted-foreground={count == null}>
+    {count == null ? '—' : formatNumber(count)}
+  </span>
 {/snippet}
 
-{#snippet modelStatusCell(context: DataTableCellContext<Route>)}
-  {@const model = context.row.original}
+{#snippet modelContext(model: Route)}
+  <span class="font-technical tabular-nums">
+    {model.context_window == null
+      ? m.model_specification_not_registered()
+      : formatSpecificationTokens(model.context_window)}
+  </span>
+{/snippet}
+
+{#snippet modelDestinations(row: ModelRow)}
+  {@const state = row.destination}
+  <a
+    href={resolve(modelPath(row.model))}
+    aria-label={`${state.text} · ${row.model.model_id}`}
+    class="flex max-w-full flex-col items-start gap-0.5 text-xs tabular-nums hover:underline">
+    <span
+      class="flex max-w-full items-center justify-between gap-2"
+      class:partial={state.id === 'partial'}
+      class:with-ratio={state.ratio}>
+      <StatusIndicator compact label={state.label} tone={state.tone} />
+      {#if state.ratio}<span class="min-w-10 text-end font-technical whitespace-nowrap">&nbsp;{state.ratio}</span>{/if}
+    </span>
+    {#if state.details}<span class="text-muted-foreground">{state.details}</span>{/if}
+  </a>
+{/snippet}
+
+{#snippet modelStatus(model: Route)}
   <StatusIndicator
     compact
     label={model.is_enabled ? m.common_enabled_status() : m.common_disabled_status()}
     tone={model.is_enabled ? 'healthy' : 'neutral'} />
 {/snippet}
 
-{#snippet modelActionsCell(context: DataTableCellContext<Route>)}
-  <div class="flex justify-end gap-1">{@render modelActions(context.row.original)}</div>
+{#snippet modelActionsCell(model: Route)}
+  <div class="flex justify-end gap-1">{@render modelActions(model)}</div>
 {/snippet}
 
-<div class={['route-page', resourcesEmpty ? 'route-page-empty' : 'models-page']}>
-  <PageHeader title={m.common_models()} actions={pageActions} />
+{#snippet modelCount()}
+  {#if models.length}<ResourceCount {search} />{/if}
+{/snippet}
 
-  <section class="route-section models-workspace" aria-labelledby="model-route-table-title">
+<RoutePage variant="table" resource="comparison" empty={resourcesEmpty}>
+  <PageHeader title={m.common_models()} meta={modelCount} actions={pageActions} />
+
+  <section
+    class={['route-section gap-3', !resourcesEmpty && 'route-table-workspace']}
+    aria-labelledby="model-route-table-title">
     <h2 id="model-route-table-title" class="sr-only">{m.models_configured_models()}</h2>
 
-    {#if resourceError}
+    {#if modelsQuery.error}
       <RequestFailure
         title={m.models_models_not_loaded()}
-        message={localizeBackendErrorMessage(resourceError)}
+        message={localizeBackendErrorMessage(modelsQuery.error)}
+        retry={() => modelsQuery.refetch()}
+        retrying={modelsQuery.isFetching} />
+    {/if}
+    {#if providersQuery.error}
+      <RequestFailure
+        title={m.providers_model_services_not_loaded()}
+        message={localizeBackendErrorMessage(providersQuery.error)}
         retry={() => Promise.all([modelsQuery.refetch(), providersQuery.refetch()])}
-        retrying={resourcesFetching} />
+        retrying={providersQuery.isFetching} />
+    {/if}
+    {#if workersEnabled && workersQuery.error}
+      <RequestFailure
+        title={m.workers_load_failed()}
+        message={localizeBackendErrorMessage(workersQuery.error)}
+        retry={() => workersQuery.refetch()}
+        retrying={workersQuery.isFetching} />
+    {/if}
+    {#if models.length && requestsQuery.error}
+      <RequestFailure
+        title={m.models_requests_failed()}
+        message={localizeBackendErrorMessage(requestsQuery.error)}
+        retry={() => requestsQuery.refetch()}
+        retrying={requestsQuery.isFetching} />
     {/if}
 
-    {#if resourcesPending}
+    {#if resourceStatus === 'pending'}
       <div class="flex flex-col border-y" aria-label={m.models_loading_models()}>
         {#each Array(5) as _, index (index)}<div
             class="grid grid-cols-[2fr_1fr_3fr_1fr] gap-4 border-b p-3 last:border-b-0">
@@ -450,86 +660,94 @@ async function retryConflictDelete(): Promise<void> {
         </Empty.Header>
         <Empty.Content>
           {#if !hasBackends}
-            <Button href="/providers">{m.models_go_model_services()}</Button>
+            <Button href="/admin/providers">{m.models_go_model_services()}</Button>
             {#if workersEnabled}
-              <Button href="/workers" variant="outline">{m.model_editor_manage_workers()}</Button>
+              <Button href="/admin/workers" variant="outline">{m.model_editor_manage_workers()}</Button>
             {/if}
           {:else if providers.length > 0}
             <Button href={providerModelsHref}>{m.models_browse_provider_models()}</Button>
-            <Button href="/models/new" variant="outline">{m.models_add_manually()}</Button>
+            <Button href="/admin/models/new" variant="outline">{m.models_add_manually()}</Button>
           {:else}
-            <Button href="/models/new">{m.common_add_model()}</Button>
+            <Button href="/admin/models/new">{m.common_add_model()}</Button>
             {#if workersEnabled}
-              <Button href="/workers" variant="outline">{m.model_editor_manage_workers()}</Button>
+              <Button href="/admin/workers" variant="outline">{m.model_editor_manage_workers()}</Button>
             {/if}
           {/if}
         </Empty.Content>
       </Empty.Root>
-    {:else if modelsQuery.data !== undefined && providersQuery.data !== undefined}
-      <div class="route-desktop-table min-h-0 flex-1">
+    {:else if models.length > 0}
+      <ResourceToolbar
+        {search}
+        {table}
+        columns="compact"
+        unifiedView
+        label={m.models_table_search()}
+        placeholder={m.resource_model_placeholder()} />
+      {#snippet empty()}<ResourceNoResults {search} />{/snippet}
+      <div bind:clientWidth={tableWidth} class="route-desktop-table model-table min-h-0 flex-1">
         <DataTable
           workbench
           stickyHeader
-          data={models}
+          bind:this={table}
+          data={modelRows}
+          {empty}
           columns={modelColumns}
           labels={modelTableLabels}
           getRowId={getModelRowId}
           ariaLabel={m.models_configured_models()}
-          globalFilterEnabled
-          bind:globalFilter={query}
-          globalFilterText={modelSearchText}
-          globalFilterPlaceholder={m.models_table_search()}
           size="small"
-          stripedRows
+          bind:columnVisibility
+          onStateRestore={() => {
+            // 旧视图未手动切换过状态列时，保存的可见性中没有该字段。
+            columnVisibility.is_enabled ??= false
+          }}
           sortMode="multiple"
           resizableColumns
-          stateKey="stravia:models:table-v1"
+          stateKey="stravia:models:table-v2"
           onRowClick={handleModelTableRowClick} />
       </div>
-      <div class="route-mobile-list">
-        <InputGroup.Root class="mb-3 w-full min-w-0">
-          <InputGroup.Input
-            bind:value={query}
-            aria-label={m.models_table_search()}
-            placeholder={m.models_table_search()} />
-          <InputGroup.Addon><SearchIcon /></InputGroup.Addon>
-        </InputGroup.Root>
-        {#each visibleModels as model (model.id)}
-          <div class="route-mobile-row">
-            <div class="min-w-0">
-              <a class="block truncate font-medium" href={resolve(`models/${encodeURIComponent(model.model_id)}`)}>
-                {effectiveModelDisplayName(model)}
-              </a>
-
-              <TechnicalValue value={model.model_id} copyable />
-              <dl class="mt-1 flex min-w-0 items-start gap-1.5">
-                <dt class="shrink-0 text-xs text-muted-foreground">{m.route_purpose_label()}</dt>
-                <dd class="min-w-0">{@render purposeState(model)}</dd>
-              </dl>
-              <p class="mt-1 text-xs text-muted-foreground">
-                {m.model_specification_context()}:
-                <span class="font-technical tabular-nums">
-                  {model.context_window == null
-                    ? m.model_specification_not_registered()
-                    : formatSpecificationTokens(model.context_window)}
-                </span>
-              </p>
-              <div class="mt-1 text-sm">{@render modelDestinations(model)}</div>
-              <StatusIndicator
-                class="mt-1"
-                compact
-                label={model.is_enabled ? m.common_enabled_status() : m.common_disabled_status()}
-                tone={model.is_enabled ? 'healthy' : 'neutral'} />
+      <div class="route-mobile-list model-list">
+        {#each visibleRows as row (row.model.id)}
+          {@const model = row.model}
+          {@const capability = inputCapability(model)}
+          <div class="route-mobile-row gap-y-1!">
+            <div class="flex min-w-0 items-center gap-2 text-sm">
+              <ModelMark modelId={model.model_id} />
+              {@render modelName(model)}
             </div>
-            <div class="flex items-start gap-1">{@render modelActions(model)}</div>
+            <div class="flex items-center gap-1">{@render modelStatus(model)}{@render modelActions(model)}</div>
+            <div class="col-span-full flex min-w-0 flex-col gap-1">
+              {@render modelId(model)}
+              <dl class="flex flex-wrap items-center gap-x-3 text-xs">
+                <div class="flex gap-2">
+                  <dt class="text-muted-foreground">{m.route_purpose_label()}</dt>
+                  <dd>{@render purposeState(model)}</dd>
+                </div>
+                <div class="flex gap-1">
+                  <dt class="text-muted-foreground">{m.model_specification_context()}</dt>
+                  <dd>{@render modelContext(model)}</dd>
+                </div>
+              </dl>
+              {@render modelDestinations(row)}
+              {#if capability || row.requests != null}
+                <div class="flex flex-wrap gap-x-2 text-xs text-muted-foreground tabular-nums">
+                  {#if capability}<span>
+                      {capability === 'image' ? m.models_image_input() : m.models_text_input()}
+                    </span>{/if}
+                  {#if row.requests != null}<span>
+                      {m.models_requests_day({ count: formatNumber(row.requests) })}
+                    </span>{/if}
+                </div>
+              {/if}
+            </div>
           </div>
         {:else}
-          <p class="py-6 text-center text-sm text-muted-foreground" role="status">{m.models_table_no_results()}</p>
+          {@render empty()}
         {/each}
       </div>
     {/if}
   </section>
-</div>
+</RoutePage>
 
 <AlertDialog.Root bind:open={deleteOpen}>
   <AlertDialog.Content>
@@ -597,25 +815,24 @@ async function retryConflictDelete(): Promise<void> {
   onRetry={retryConflictDelete} />
 
 <style>
-.models-page {
-  /* 与壳层一致，标题按内容占位，其余高度留给模型列表。 */
-  height: calc(100svh - 5rem);
+.with-ratio {
+  width: 11rem;
 }
-.models-workspace {
-  display: flex;
-  flex: 1;
-  min-height: 24rem;
-  flex-direction: column;
+:global(html[lang^='zh']) .with-ratio {
+  width: 8rem;
 }
-@container route-page (max-width: 52rem) {
-  .models-workspace {
-    flex: none;
-    min-height: 0;
+
+.partial :global(.route-status) {
+  color: var(--foreground);
+}
+
+/* 模型 ID 与名称合列后，在窄桌面仍能完整比较目标状态。 */
+@container route-page (width >= 48rem) {
+  .model-table {
+    display: block;
   }
-}
-@media (max-width: 767px) {
-  .models-page {
-    height: calc(100svh - 4.5rem);
+  .model-list {
+    display: none;
   }
 }
 </style>

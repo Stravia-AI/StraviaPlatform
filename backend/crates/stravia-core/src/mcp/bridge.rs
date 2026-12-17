@@ -17,18 +17,17 @@ use crate::{
     interaction_observation::{AdmissionFacts, IngressStart, RunOutcome, RunStart},
 };
 
-/// 检查指定 API Key 是否处于启用状态且允许访问内置 MCP 端点。
+/// 检查指定 API Key 是否有效（启用且未过期），以决定内置 MCP 工具是否可用。
 pub(crate) async fn api_key_allows_mcp(
     gateway: &Gateway,
     api_key_id: &str,
 ) -> Result<bool, McpToolError> {
-    let Some(keys) = gateway.storage.api_keys() else {
-        return Ok(false);
-    };
-    let key = keys.get(api_key_id).await.map_err(|_| {
-        McpToolError::new("mcp_access_check_failed", "MCP access could not be checked")
-    })?;
-    Ok(key.is_some_and(|key| key.is_enabled && key.mcp_access_enabled))
+    Ok(
+        crate::proxy::security::Security::new(gateway.storage.auth())
+            .authorize_principal_capability(&Principal::new(api_key_id.to_owned()))
+            .await
+            .is_ok(),
+    )
 }
 
 /// 通过 ADR-0082 有界同步等待与后台交接管线执行平台工具，并统一映射 MCP 输出与取消错误码。
@@ -47,13 +46,16 @@ pub(crate) async fn call_platform_tool<T: PlatformTool + Clone>(
         )
     });
     let caller_cancellation = cancellation.clone();
-    let run_id = stravia_runtime_contract::identifier::new_id();
+    let run_id = stravia_runtime_contract::identifier::new_type_id(
+        stravia_runtime_contract::identifier::prefix::RUN,
+    );
     let execution_context = ToolExecutionContext {
         request_id: run_id.clone(),
         run_id,
         interaction_id: None,
         principal: Principal::new(context.api_key_id.clone()),
         read_scope: ReadExposureScope::FULL,
+        generate_scope: stravia_runtime_contract::hook::GenerateExposureScope::FULL,
         cancellation,
         progress: None,
     };
@@ -110,28 +112,38 @@ pub(crate) struct StandaloneMcpObservationScope {
 }
 
 impl StandaloneMcpObservationScope {
-    pub(crate) fn enter(
+    pub(crate) async fn enter(
         gateway: &Gateway,
         build_meta: impl FnOnce() -> StandaloneMcpObservation,
     ) -> Self {
         let inherited = crate::interaction_observation::scope::current();
         let standalone = inherited.is_none();
-        let observer = inherited.unwrap_or_else(|| {
-            let meta = build_meta();
-            gateway
-                .observation
-                .observe_ingress(IngressStart {
+        let observer = match inherited {
+            Some(observer) => observer,
+            None => {
+                let meta = build_meta();
+                let mut ingress = gateway.observation.observe_ingress(IngressStart {
                     id: meta.run_id.clone(),
                     method: "MCP".into(),
                     path: format!("tools/call/{}", meta.tool_name),
                     protocol: "mcp".into(),
-                })
-                .admit(
+                });
+                let auth_snapshot =
+                    resolve_standalone_auth_snapshot(gateway, &meta.principal_id).await;
+                let api_key_name = if let Some((key_name, project_id, project_name)) = auth_snapshot
+                {
+                    ingress.set_authenticated_source(&meta.principal_id, &key_name);
+                    ingress.set_authenticated_project(&project_id, &project_name);
+                    Some(key_name)
+                } else {
+                    None
+                };
+                ingress.admit(
                     RunStart {
                         id: meta.run_id,
                         principal: meta.principal_id.clone(),
                         api_key_id: Some(meta.principal_id),
-                        api_key_name: None,
+                        api_key_name,
                         route_id: meta.route_id,
                         model_display_name: meta.model_display_name,
                         ingress_protocol: "mcp".into(),
@@ -144,7 +156,8 @@ impl StandaloneMcpObservationScope {
                         generation_parent_id: None,
                     },
                 )
-        });
+            }
+        };
         Self {
             observer,
             standalone,
@@ -184,4 +197,42 @@ impl StandaloneMcpObservationScope {
         }
         result
     }
+}
+
+async fn resolve_standalone_auth_snapshot(
+    gateway: &Gateway,
+    api_key_id: &str,
+) -> Option<(String, String, String)> {
+    let auth = gateway.storage.auth()?;
+    let key = match auth.find_api_key_by_id(api_key_id).await {
+        Ok(Some(key)) => key,
+        Ok(None) => return None,
+        Err(error) => {
+            tracing::warn!(
+                api_key_id,
+                %error,
+                "failed to load API key metadata for standalone MCP observation"
+            );
+            return None;
+        }
+    };
+    let project_id = if key.project_id.trim().is_empty() {
+        crate::db::models::DEFAULT_PROJECT_ID.to_owned()
+    } else {
+        key.project_id
+    };
+    let project_name = match auth.find_project_by_id(&project_id).await {
+        Ok(Some(project)) => project.name,
+        Ok(None) => String::new(),
+        Err(error) => {
+            tracing::warn!(
+                api_key_id,
+                project_id = %project_id,
+                %error,
+                "failed to load project metadata for standalone MCP observation"
+            );
+            String::new()
+        }
+    };
+    Some((key.name, project_id, project_name))
 }

@@ -95,7 +95,7 @@ pub const GET_CHAT_MESSAGE_PATH: &str = "/exa.api_server_pb.ApiServerService/Get
 /// while GetUserStatus uses `chisel`; all use `chisel` at #12 and #28.
 const CLIENT_NAME: &str = "chisel";
 const INTERACTIVE_CLIENT_NAME: &str = "devin-cli";
-const CLIENT_VERSION: &str = "3000.15.14";
+const CLIENT_VERSION: &str = "3000.17.16";
 const CLIENT_LANGUAGE: &str = "en";
 
 /// ClientMetadata #5 platform identity.

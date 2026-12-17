@@ -23,6 +23,7 @@ import type {
 } from '#lib/types/worker.js'
 import { bytesPerSecToMibInput, formatGraceRemaining, mibToBytesPerSec } from '#lib/workers.js'
 import DraftDiscardDialog from '#lib/components/draft-discard-dialog.svelte'
+import EditorActions from '#lib/components/editor-actions.svelte'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import SecretInput from '#lib/components/secret-input.svelte'
 import SettingRow from '#lib/components/setting-row.svelte'
@@ -667,12 +668,11 @@ async function saveWorkerSettings(event: SubmitEvent): Promise<void> {
       <p class="text-sm text-destructive" role="alert">{settingsError}</p>
     {/if}
 
-    <div
-      class="sticky bottom-0 z-10 flex items-center justify-between gap-3 border-t bg-background/95 py-3 backdrop-blur-xs">
-      <span class="text-xs text-muted-foreground" role="status">
+    <EditorActions>
+      <span class="me-auto min-w-0 text-xs wrap-anywhere text-muted-foreground empty:hidden" role="status">
         {#if baseline.dirty}{m.workers_unsaved_changes()}{/if}
       </span>
-      <div class="flex items-center gap-2">
+      <div class="flex min-w-0 flex-wrap items-center justify-end gap-2">
         <Button
           type="button"
           variant="outline"
@@ -685,7 +685,7 @@ async function saveWorkerSettings(event: SubmitEvent): Promise<void> {
           {m.workers_save_settings()}
         </Button>
       </div>
-    </div>
+    </EditorActions>
   </form>
 </div>
 

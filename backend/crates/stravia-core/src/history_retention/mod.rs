@@ -6,118 +6,21 @@
 //! 条件，扫描是唯一的删除方。
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use stravia_runtime_contract::turn_chain::TurnChainStore;
 
 use stravia_credential_protection::store::MappingStore;
 
-pub(crate) const DEFAULT_RETENTION_DAYS: u32 = 7;
-pub(crate) const MIN_RETENTION_DAYS: u32 = 1;
-
-/// PostgreSQL 依赖回收事务的全局互斥（事务级咨询锁）。
-///
-/// 释放触发器会在事务内对被引用对象依次加 `FOR NO KEY UPDATE`；两个同时回收的事务
-/// 以不同顺序取得同一批对象的锁就会互相死锁。回收事务先取此锁，使取锁顺序总是
-/// 串行的。批量更新对象行的写入方取同一把锁的共享模式（见 [`PG_GC_LOCK_SHARED`]），
-/// 提交路径只对依赖行加不冲突的 `FOR KEY SHARE`，不取此锁。节点回收先取 `turn_nodes`
-/// 的表锁、再取此锁，使等待在途提交的期间不阻塞发布；取锁层级见 ADR-0089 §PostgreSQL 锁协议。
-pub(crate) const PG_GC_LOCK: &str = stravia_credential_protection::store::PG_GC_LOCK;
-/// 批量更新对象行的写入方（Marker 发布、原生压缩确认、映射发布、启动恢复）取同一把锁的共享模式。
-pub(crate) const PG_GC_LOCK_SHARED: &str = stravia_credential_protection::store::PG_GC_LOCK_SHARED;
-
-/// 共享正文存储的回收入口；必须在所有引用方回收之后调用。
-#[derive(Clone)]
-pub(crate) enum ContentGc {
-    Sqlite(sqlx::SqlitePool),
-    Postgres(sqlx::PgPool),
-}
-
-impl ContentGc {
-    async fn sweep(&self) -> anyhow::Result<u64> {
-        match self {
-            Self::Sqlite(pool) => crate::content_store::sweep_sqlite(pool).await,
-            Self::Postgres(pool) => crate::content_store::sweep_postgres(pool).await,
-        }
-    }
-}
-
-pub(crate) const DAY_MILLIS: i64 = 24 * 60 * 60 * 1000;
-
-/// Gateway 持有的保留期句柄；各域读取同一份内存天数。
-#[derive(Clone)]
-pub(crate) struct HistoryRetention {
-    days: Arc<AtomicU32>,
-}
-
-impl HistoryRetention {
-    pub(crate) fn new(days: u32) -> Self {
-        Self {
-            days: Arc::new(AtomicU32::new(days.max(MIN_RETENTION_DAYS))),
-        }
-    }
-
-    /// 测试用的默认保留期：与生产默认值相同，但生产构造必须显式传入句柄。
-    #[cfg(test)]
-    pub(crate) fn for_tests() -> Self {
-        Self::new(DEFAULT_RETENTION_DAYS)
-    }
-
-    /// 解析 `log_retention_days` 配置值：缺失按默认值；无法解析时告警并回退默认值；
-    /// 低于最小值的值按最小值处理。
-    pub(crate) fn parse_setting_days(value: Option<&str>) -> u32 {
-        let days = match value {
-            None => DEFAULT_RETENTION_DAYS,
-            Some(raw) => raw.trim().parse::<u32>().unwrap_or_else(|_| {
-                tracing::warn!(
-                    value = raw,
-                    "history retention setting is not a day count; using the default"
-                );
-                DEFAULT_RETENTION_DAYS
-            }),
-        };
-        days.max(MIN_RETENTION_DAYS)
-    }
-
-    pub(crate) fn days_to_window(days: u32) -> Duration {
-        let millis = i64::from(days.max(MIN_RETENTION_DAYS)) * DAY_MILLIS;
-        Duration::from_millis(u64::try_from(millis).unwrap_or(u64::MAX))
-    }
-
-    /// 启动时读取存储设置：缺失按默认值；无法解析时告警并回退默认值；
-    /// 低于最小值的值按最小值处理。
-    pub(crate) fn from_setting(value: Option<&str>) -> Self {
-        Self::new(Self::parse_setting_days(value))
-    }
-
-    pub(crate) fn days(&self) -> u32 {
-        self.days.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn set_days(&self, days: u32) -> u32 {
-        let days = days.max(MIN_RETENTION_DAYS);
-        self.days.store(days, Ordering::Release);
-        days
-    }
-
-    pub(crate) fn window_millis(&self) -> i64 {
-        i64::from(self.days()) * DAY_MILLIS
-    }
-
-    pub(crate) fn window(&self) -> Duration {
-        Duration::from_millis(u64::try_from(self.window_millis()).unwrap_or(u64::MAX))
-    }
-
-    /// 根对象计时：`since_ms + N`。
-    pub(crate) fn deadline(&self, since_ms: i64) -> i64 {
-        since_ms.saturating_add(self.window_millis())
-    }
-}
+#[allow(unused_imports)]
+pub use stravia_observation::history_retention::{
+    ContentGc, DAY_MILLIS, DEFAULT_RETENTION_DAYS, HistoryRetention, MIN_RETENTION_DAYS,
+    PG_GC_LOCK, PG_GC_LOCK_SHARED,
+};
 
 /// Core 的单一历史维护入口。顺序固定为 Observation、Turn 节点、依赖、正文，
 /// 先删引用方，同一轮释放的依赖与正文在同一轮删除。
-pub(crate) struct HistoryMaintenance {
+pub struct HistoryMaintenance {
     pub(crate) retention: HistoryRetention,
     pub(crate) observation: crate::interaction_observation::InteractionObservation,
     pub(crate) turn_chain: Arc<dyn TurnChainStore>,
@@ -130,7 +33,7 @@ pub(crate) struct HistoryMaintenance {
 }
 
 impl HistoryMaintenance {
-    pub(crate) async fn clear_history(
+    pub async fn clear_history(
         &self,
     ) -> anyhow::Result<crate::interaction_observation::ClearHistoryResult> {
         let history = self.observation.clear_history().await;

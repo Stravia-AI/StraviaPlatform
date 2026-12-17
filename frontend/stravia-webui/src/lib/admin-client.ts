@@ -1,25 +1,40 @@
 import type { QueryClient } from '@tanstack/svelte-query'
 import type { StatsFilter, StatsWindow } from '#lib/types/stats.js'
+import type { ResourceRange, ResourceSnapshot } from '#lib/types/runtime-resources.js'
 import {
   apiBase,
   authenticatedFetch,
   decodeAdmin,
+  getAuthState,
   isLicenseAcceptanceRequiredError,
   isResourceConflictError,
   isTauri,
   isWorkerQuotaExceededError,
   LicenseAcceptanceRequiredError,
   ResourceConflictError,
+  restoreAuthentication,
   WorkerQuotaExceededError,
 } from '#lib/auth.js'
 import type { ConnectClientApplyPlan } from '#lib/connect-client-apply.js'
-import type { ConnectClientApplyRequest } from '#lib/connect.js'
+import type { ConnectClientApplyRequest, OmpOptions } from '#lib/connect.js'
 import type { Locale } from '#lib/paraglide/runtime.js'
 import type { UpdateChannel, UpdateReleaseNotes, UpdateStatus } from '#lib/product-update.js'
 import type {
   ApiKey,
   ApiKeySpend,
+  SpendResetPolicy,
+  AudioUnderstandingOverride,
   CapabilitiesResponse,
+  CreateProject,
+  EffectiveProjectConfigView,
+  FeatureOverride,
+  ImageUnderstandingOverride,
+  MediaGenerationCapabilityConfig,
+  Project,
+  ProjectModel,
+  ReversibleRedactionProjectOverride,
+  UpdateProject,
+  WebSearchOverride,
   ConversationTitleInput,
   ConversationTitleResult,
   CustomCurrency,
@@ -51,6 +66,7 @@ import type {
   ModelChangeRecord,
   CanonicalModelList,
   ApiKeyStats,
+  ProjectStats,
   CreateApiKey,
   BindRouteInput,
   CreateRoute,
@@ -63,6 +79,7 @@ import type {
   RootChangesPage,
   ClientErrorQuery,
   ClientErrorPage,
+  ClientErrorGroup,
   ClientErrorDetail,
   ClientErrorSummary,
   UpstreamErrorQuery,
@@ -297,28 +314,42 @@ function statsPath(
     provider_ids: filter && 'provider_ids' in filter ? filter.provider_ids.join(',') : undefined,
     api_key_ids: filter && 'api_key_ids' in filter ? filter.api_key_ids.join(',') : undefined,
     worker_ids: filter && 'worker_ids' in filter ? filter.worker_ids.join(',') : undefined,
+    project_ids: filter && 'project_ids' in filter ? filter.project_ids.join(',') : undefined,
   }
   return `${path}${queryString({ ...window, bucket, ...ids, ...extra })}`
 }
 
+/** Send an authenticated API request, returning decoded data or rejecting on abort or API failure. */
 export async function adminRequest<T>(
   method: HttpMethod,
   path: string,
   body?: unknown,
   retryOnUnauthorized = true,
+  signal?: AbortSignal,
 ): Promise<T> {
   const headers = new Headers()
   if (method !== 'GET') headers.set('X-Stravia-CSRF', '1')
   if (body !== undefined) headers.set('Content-Type', 'application/json')
   const response = await authenticatedFetch(
     path,
-    { method, headers, body: body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body) },
+    {
+      method,
+      headers,
+      signal,
+      body: body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body),
+    },
     retryOnUnauthorized,
   )
   return decodeAdmin<T>(response)
 }
 
 const request = adminRequest
+
+// An explicitly empty scope must never degrade to a global key query.
+function apiKeyPath(projectId?: string, id?: string, suffix = '') {
+  const path = id === undefined ? '/api-keys' : '/api-keys/' + encodeURIComponent(id) + suffix
+  return projectId === undefined ? path : path + '?' + new URLSearchParams({ project_id: projectId }).toString()
+}
 
 async function uploadWasm<T>(path: string, file: File): Promise<T> {
   const response = await authenticatedFetch(path, {
@@ -406,6 +437,9 @@ async function prepareMarketplaceInstall(
 }
 
 export const admin = {
+  /** Resolve the next UTC boundary without saving; rejects invalid schedules and aborted requests. */
+  previewSpendReset: (policy: SpendResetPolicy, signal: AbortSignal) =>
+    request<{ next_reset_at: string }>('POST', '/spend/preview', policy, true, signal),
   currency: {
     /** `null` means the instance still uses USD. */
     get: async (): Promise<CustomCurrency | null> =>
@@ -418,7 +452,7 @@ export const admin = {
     preview: (input: { url: string; fingerprint?: string | null }) =>
       request<SourcePreview>('POST', '/plugin-sources/preview', input),
     confirm: (input: { preview_id: string }) => request<PluginSourceSummary>('POST', '/plugin-sources', input),
-    update: (id: string, input: { enabled?: boolean; include_prerelease?: boolean }) =>
+    update: (id: string, input: { enabled?: boolean; include_prerelease?: boolean; auto_update?: boolean }) =>
       request<PluginSourceSummary>('PATCH', `/plugin-sources/${encodeURIComponent(id)}`, input),
     delete: (id: string) => request<void>('DELETE', `/plugin-sources/${encodeURIComponent(id)}`),
     trustPreview: (id: string) =>
@@ -471,6 +505,8 @@ export const admin = {
     },
   },
   connectClients: {
+    /** Discover eligible routes and search availability without invoking paid tools. */
+    ompOptions: (apiKey: string) => request<OmpOptions>('POST', '/connect-clients/omp-options', { apiKey }),
     preview: (input: ConnectClientApplyRequest) =>
       request<ConnectClientApplyPlan>('POST', '/connect-clients/preview', input),
   },
@@ -497,6 +533,12 @@ export const admin = {
       request<ProviderAccountHoldResumeResult>('POST', `/providers/${encodeURIComponent(id)}/account-hold/resume`, {
         force,
       }),
+    /** Clear upstream-model allowance pauses only; omitted modelId clears every model on this provider. */
+    clearModelAllowanceSuspensions: (id: string, modelId?: string) =>
+      request<void>(
+        'DELETE',
+        `/providers/${encodeURIComponent(id)}/model-allowance-suspension${modelId === undefined ? '' : `?model_id=${encodeURIComponent(modelId)}`}`,
+      ),
     capabilityDrifts: () => request<ImageCapabilityDrift[]>('GET', '/providers/image-capability-drifts'),
     costPlans: (id: string) => request<ProviderCostPlan[]>('GET', `/providers/${encodeURIComponent(id)}/cost-plans`),
     appendCostPlan: (id: string, input: NewProviderCostPlan) =>
@@ -785,25 +827,113 @@ export const admin = {
         ),
     },
   },
+  projects: {
+    /** Active client models for this project. Rejects unavailable projects instead of querying global settings. */
+    models: (id: string) => request<ProjectModel[]>('GET', `/projects/${encodeURIComponent(id)}/models`),
+    list: () => request<Project[]>('GET', '/projects'),
+    get: (id: string) => request<Project>('GET', `/projects/${encodeURIComponent(id)}`),
+    create: (input: CreateProject) => request<Project>('POST', '/projects', input),
+    update: (id: string, input: UpdateProject) => request<Project>('PUT', `/projects/${encodeURIComponent(id)}`, input),
+    delete: (id: string) => request<void>('DELETE', `/projects/${encodeURIComponent(id)}`),
+    resetSpend: (id: string) => request<ApiKeySpend>('POST', `/projects/${encodeURIComponent(id)}/spend/reset`),
+    effectiveConfig: (id: string) =>
+      request<EffectiveProjectConfigView>('GET', `/projects/${encodeURIComponent(id)}/effective-config`),
+    features: {
+      updateWebSearch: (id: string, input: FeatureOverride<WebSearchOverride>) =>
+        request<EffectiveProjectConfigView>('PUT', `/projects/${encodeURIComponent(id)}/features/web-search`, input),
+      updateMediaUnderstandingImage: (id: string, input: FeatureOverride<ImageUnderstandingOverride>) =>
+        request<EffectiveProjectConfigView>(
+          'PUT',
+          `/projects/${encodeURIComponent(id)}/features/media-understanding/image`,
+          input,
+        ),
+      updateMediaUnderstandingAudio: (id: string, input: FeatureOverride<AudioUnderstandingOverride>) =>
+        request<EffectiveProjectConfigView>(
+          'PUT',
+          `/projects/${encodeURIComponent(id)}/features/media-understanding/audio`,
+          input,
+        ),
+      updateMediaGenerationImage: (id: string, input: FeatureOverride<MediaGenerationCapabilityConfig>) =>
+        request<EffectiveProjectConfigView>(
+          'PUT',
+          `/projects/${encodeURIComponent(id)}/features/media-generation/image`,
+          input,
+        ),
+      updateMediaGenerationSpeech: (id: string, input: FeatureOverride<MediaGenerationCapabilityConfig>) =>
+        request<EffectiveProjectConfigView>(
+          'PUT',
+          `/projects/${encodeURIComponent(id)}/features/media-generation/speech`,
+          input,
+        ),
+      updateReversibleRedaction: (id: string, input: FeatureOverride<ReversibleRedactionProjectOverride>) =>
+        request<EffectiveProjectConfigView>(
+          'PUT',
+          `/projects/${encodeURIComponent(id)}/features/reversible-redaction`,
+          input,
+        ),
+    },
+    redaction: {
+      customRules: {
+        list: (projectId: string) =>
+          request<CustomCredentialRule[]>('GET', `/projects/${encodeURIComponent(projectId)}/redaction/custom-rules`),
+        create: (projectId: string, input: CustomCredentialRuleInput) =>
+          request<CustomCredentialRule>(
+            'POST',
+            `/projects/${encodeURIComponent(projectId)}/redaction/custom-rules`,
+            input,
+          ),
+        update: (projectId: string, ruleId: string, input: CustomCredentialRuleInput) =>
+          request<CustomCredentialRule>(
+            'PUT',
+            `/projects/${encodeURIComponent(projectId)}/redaction/custom-rules/${encodeURIComponent(ruleId)}`,
+            input,
+          ),
+        delete: (projectId: string, ruleId: string) =>
+          request<void>(
+            'DELETE',
+            `/projects/${encodeURIComponent(projectId)}/redaction/custom-rules/${encodeURIComponent(ruleId)}`,
+          ),
+      },
+      test: (projectId: string, text: string) =>
+        request<{ matches: CredentialMatch[] }>('POST', `/projects/${encodeURIComponent(projectId)}/redaction/test`, {
+          text,
+        }),
+    },
+  },
   apiKeys: {
     list: () => request<ApiKey[]>('GET', '/api-keys'),
-    create: (input: CreateApiKey) => request<ApiKey>('POST', '/api-keys', input),
-    update: (id: string, input: UpdateApiKey) => request<ApiKey>('PUT', `/api-keys/${id}`, input),
-    delete: (id: string) => request<void>('DELETE', `/api-keys/${id}`),
-    resetSpend: (id: string) => request<ApiKeySpend>('POST', `/api-keys/${id}/spend/reset`),
+    /** Complete authorized set for the project list and project-scoped selectors. */
+    listByProject: (projectId: string) => request<ApiKey[]>('GET', apiKeyPath(projectId)),
+    /** The server rejects a missing or moved key rather than returning another project's details. */
+    get: (projectId: string, id: string) => request<ApiKey>('GET', apiKeyPath(projectId, id)),
+    /** Pass the workspace ID to enforce ownership on creation and every mutation. */
+    create: (input: CreateApiKey, projectId?: string) => request<ApiKey>('POST', apiKeyPath(projectId), input),
+    update: (id: string, input: UpdateApiKey, projectId?: string) =>
+      request<ApiKey>('PUT', apiKeyPath(projectId, id), input),
+    delete: (id: string, projectId?: string) => request<void>('DELETE', apiKeyPath(projectId, id)),
+    resetSpend: (id: string, projectId?: string) =>
+      request<ApiKeySpend>('POST', apiKeyPath(projectId, id, '/spend/reset')),
   },
   observations: {
+    clientErrorGroups: (query: StatsWindow & { project_id: string }) =>
+      request<{ total: number; items: ClientErrorGroup[] }>(
+        'GET',
+        `/observations/client-error-groups${queryString(query)}`,
+      ),
     clientErrors: (query: ClientErrorQuery) =>
       request<ClientErrorPage>('GET', `/observations/client-errors${queryString(query)}`),
-    clientError: (kind: ClientErrorSummary['kind'], id: string) =>
+    clientError: (kind: ClientErrorSummary['kind'], id: string, project_id?: string) =>
       request<ClientErrorDetail>(
         'GET',
-        `/observations/client-errors/${encodeURIComponent(kind)}/${encodeURIComponent(id)}`,
+        `/observations/client-errors/${encodeURIComponent(kind)}/${encodeURIComponent(id)}${queryString({ project_id })}`,
       ),
     upstreamErrors: (query: UpstreamErrorQuery) =>
       request<UpstreamErrorPage>('GET', `/observations/upstream-errors${queryString(query)}`),
-    upstreamError: (attemptId: string) =>
-      request<UpstreamErrorDetail>('GET', `/observations/upstream-errors/${encodeURIComponent(attemptId)}`),
+    upstreamError: (attemptId: string, project_id?: string) =>
+      request<UpstreamErrorDetail>(
+        'GET',
+        `/observations/upstream-errors/${encodeURIComponent(attemptId)}${queryString({ project_id })}`,
+      ),
     forest: (query: ForestQuery) => request<ForestPage>('GET', `/observations/interactions${queryString(query)}`),
     changes: (query: RootChangesQuery) => request<RootChangesPage>('POST', '/observations/interactions/changes', query),
     interaction: (id: string, query: ForestQuery = {}) =>
@@ -814,28 +944,28 @@ export const admin = {
           worker: query.worker,
           model: query.model,
           api_key: query.api_key,
+          project_id: query.project_id,
           status: query.status,
           min_runs: query.min_runs,
         })}`,
       ),
-    interactionEvents: (id: string, query: InteractionEventsQuery) =>
+    interactionEvents: (id: string, query: InteractionEventsQuery, project_id?: string) =>
       request<InteractionEventsPage>(
         'GET',
-        `/observations/interactions/${encodeURIComponent(id)}/events${queryString(query) || '?'}`,
+        `/observations/interactions/${encodeURIComponent(id)}/events${queryString({ ...query, project_id }) || '?'}`,
       ),
     /**
      * 批量读取 Observation 引用的正文；调用方保证 ids 不超过 256 个。
      * 显式带 `If-None-Match` 并绕过浏览器 HTTP 缓存：验证与 304 复用由 `ObservationContents` 自己负责，
      * 行为不依赖浏览器的缓存启发式。
      */
-    contents: async (ids: number[], etag: string | null): Promise<ObservationContentsResponse> => {
+    contents: async (ids: number[], etag: string | null, project_id?: string): Promise<ObservationContentsResponse> => {
       const headers = new Headers()
       if (etag !== null) headers.set('If-None-Match', etag)
-      const response = await authenticatedFetch(`/observations/contents${queryString({ ids: ids.join(',') })}`, {
-        method: 'GET',
-        headers,
-        cache: 'no-store',
-      })
+      const response = await authenticatedFetch(
+        `/observations/contents${queryString({ ids: ids.join(','), project_id })}`,
+        { method: 'GET', headers, cache: 'no-store' },
+      )
       if (response.status === 304) return { status: 'not-modified' }
       const page = await decodeAdmin<ObservationContentsPage>(response)
       return { status: 'modified', etag: response.headers.get('ETag'), contents: page.contents }
@@ -857,12 +987,12 @@ export const admin = {
     platformError: (opId: string) =>
       request<PlatformErrorDetail>('GET', `/observations/platform-errors/${encodeURIComponent(opId)}`),
     clearHistory: () => request<ClearHistoryResult>('DELETE', '/observations/history'),
-    issueBundleTicket: (kind: BundleResourceKind, id: string, throughSequence?: number) => {
+    issueBundleTicket: (kind: BundleResourceKind, id: string, throughSequence?: number, project_id?: string) => {
       const segment =
         kind === 'rejected_request' ? 'rejections' : kind === 'platform_op' ? 'platform-errors' : 'interactions'
       return request<DownloadTicket>(
         'POST',
-        `/observations/${segment}/${encodeURIComponent(id)}/debug-bundle-tickets`,
+        `/observations/${segment}/${encodeURIComponent(id)}/debug-bundle-tickets${queryString({ project_id })}`,
         throughSequence == null ? {} : { through_sequence: throughSequence },
       )
     },
@@ -881,6 +1011,8 @@ export const admin = {
     },
   },
   stats: {
+    runtimeResources: (range: ResourceRange) =>
+      request<ResourceSnapshot | null>('GET', `/stats/runtime-resources${queryString({ range })}`),
     overview: (window?: StatsWindow, filter?: StatsFilter) =>
       request<StatsOverview>('GET', statsPath('/stats/overview', window, undefined, filter)),
     series: (window?: StatsWindow, bucket?: number, filter?: StatsFilter) =>
@@ -892,7 +1024,13 @@ export const admin = {
       ),
     providers: (window?: StatsWindow) => request<ProviderStats[]>('GET', statsPath('/stats/providers', window)),
     workers: (window?: StatsWindow) => request<WorkerStats[]>('GET', statsPath('/stats/workers', window)),
-    apiKeys: (window?: StatsWindow) => request<ApiKeyStats[]>('GET', statsPath('/stats/api-keys', window)),
+    /** Key breakdown for the original project snapshot, or all projects when omitted. */
+    apiKeys: (window?: StatsWindow, projectId?: string) =>
+      request<ApiKeyStats[]>(
+        'GET',
+        statsPath('/stats/api-keys', window, undefined, undefined, { project_id: projectId }),
+      ),
+    projects: (window?: StatsWindow) => request<ProjectStats[]>('GET', statsPath('/stats/projects', window)),
   },
   allowances: {
     list: () => request<ProviderAllowanceTarget[]>('GET', '/provider-allowances'),
@@ -974,6 +1112,15 @@ export const admin = {
   capabilities: { get: () => request<CapabilitiesResponse>('GET', '/capabilities') },
 }
 
+// 仅缓存已登录账号的显示信息，不把会话或权限判断放入查询缓存。
+export const adminIdentityQuery = {
+  queryKey: ['admin-identity'] as const,
+  queryFn: async () => {
+    const state = await restoreAuthentication(await getAuthState())
+    return state.mode === 'server' && state.authenticated ? { username: state.username } : null
+  },
+}
+
 export const capabilitiesQueryKey = ['capabilities'] as const
 
 export function capabilitiesQueryOptions() {
@@ -1001,11 +1148,13 @@ export function platformLlmQueryOptions() {
   return { queryKey: platformLlmQueryKey, queryFn: admin.platformLlm.get, staleTime: 60_000 }
 }
 
-/** Changing a route can also change which routes can be bound in the advanced settings. */
+/** Refresh route-derived catalogs and global/project capability validation after a route or destination mutation. */
 export function invalidateRouteCatalogs(client: QueryClient) {
   return Promise.all([
     client.invalidateQueries({ queryKey: ['models'] }),
     client.invalidateQueries({ queryKey: ['media-generation-eligible-routes'] }),
+    client.invalidateQueries({ queryKey: ['media-generation-config'] }),
+    client.invalidateQueries({ queryKey: ['project-effective-config'] }),
     client.invalidateQueries({ queryKey: ['web-search-external-routes'] }),
     client.invalidateQueries({ queryKey: platformLlmQueryKey }),
   ])

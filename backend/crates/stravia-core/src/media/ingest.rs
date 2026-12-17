@@ -12,6 +12,7 @@ use stravia_protocol_codec::attachment::{
 use stravia_runtime_contract::artifact::{
     ArtifactError, ArtifactId, ArtifactSettings, ArtifactStore,
 };
+use stravia_runtime_contract::hook::ReadExposureScope;
 use stravia_runtime_contract::protocol::ids::ProtocolId;
 use stravia_runtime_contract::protocol::ir::{
     AiRequest, ContentBlock, DocumentSource, MediaSource, MessageContent, ToolResultContentKind,
@@ -585,6 +586,7 @@ pub(crate) async fn materialize_request(
         protocol,
         false,
         &CancellationToken::new(),
+        ReadExposureScope::FULL,
     )
     .await?;
     Ok(transfers)
@@ -592,7 +594,9 @@ pub(crate) async fn materialize_request(
 
 /// Materializes media attachments for a vendor execution attempt, applying
 /// configured deterministic image compression and per-operation deferred inline
-/// media handles when supported by the target protocol.
+/// media handles when supported by the target protocol. Only add stable
+/// reference hints for modalities allowed by this run's effective read scope;
+/// native delivery is independent of that scope.
 pub(crate) async fn materialize_request_for_vendor(
     gateway: &crate::Gateway,
     principal: &Principal,
@@ -600,6 +604,7 @@ pub(crate) async fn materialize_request_for_vendor(
     protocol: Option<ProtocolId>,
     vendor_protocol: &str,
     cancellation: &CancellationToken,
+    read_scope: ReadExposureScope,
 ) -> Result<Option<Arc<super::inline_registry::InlineMediaRegistry>>, ArtifactError> {
     let defer_inline =
         super::inline_registry::supports_deferred_inline_media(protocol, vendor_protocol);
@@ -610,6 +615,7 @@ pub(crate) async fn materialize_request_for_vendor(
         protocol,
         defer_inline,
         cancellation,
+        read_scope,
     )
     .await?;
     Ok(inline_media)
@@ -622,6 +628,7 @@ async fn materialize_request_inner(
     protocol: Option<ProtocolId>,
     defer_inline: bool,
     cancellation: &CancellationToken,
+    read_scope: ReadExposureScope,
 ) -> Result<
     (
         Vec<(String, ArtifactId)>,
@@ -666,15 +673,7 @@ async fn materialize_request_inner(
         principal,
         settings: &settings,
         retention,
-        annotate_references: crate::proxy::security::Security::new(gateway.storage.auth())
-            .authorize_transparent_injections(principal)
-            .await
-            .map_err(|error| {
-                ArtifactError::Storage(format!(
-                    "Failed to resolve transparent tool injection: {error}"
-                ))
-            })?
-            .enabled,
+        read_scope,
         image_overrides: &image_overrides,
     };
     let mut transfers = Vec::new();
@@ -703,7 +702,7 @@ struct ArtifactAccess<'a> {
     principal: &'a Principal,
     settings: &'a ArtifactSettings,
     retention: Duration,
-    annotate_references: bool,
+    read_scope: ReadExposureScope,
     image_overrides: &'a std::collections::HashMap<usize, ArtifactId>,
 }
 
@@ -751,18 +750,7 @@ fn materialize_blocks<'a>(
                         None
                     };
                     attachment_index += 1;
-                    // FileId 与 Url 一样会被改写为临时地址或 base64，同样补稳定引用。
-                    // 压缩场景下仍标注原始源 Artifact 引用，保证模型引用原图而非衍生物。
-                    if access.annotate_references
-                        && let Some(reference) = artifact_reference(source)
-                    {
-                        let _ = writeln!(
-                            references,
-                            "Attachment {attachment_index} ({kind}): {reference}",
-                            kind = kind.as_str()
-                        );
-                    }
-                    materialize_source(
+                    let hint = materialize_source(
                         access,
                         source,
                         protocol,
@@ -772,18 +760,19 @@ fn materialize_blocks<'a>(
                         override_id,
                     )
                     .await?;
+                    if let Some(reference) = hint.as_ref().and_then(artifact_reference) {
+                        let _ = writeln!(
+                            references,
+                            "Attachment {attachment_index} ({kind}): {reference}",
+                            kind = kind.as_str()
+                        );
+                    }
                 }
                 ContentBlock::Document { source, .. } => match source {
                     DocumentSource::Url(url) => {
                         attachment_index += 1;
-                        if access.annotate_references {
-                            let _ = writeln!(
-                                references,
-                                "Attachment {attachment_index} (document): {url}"
-                            );
-                        }
                         let mut media = MediaSource::Url(url.clone());
-                        materialize_source(
+                        let hint = materialize_source(
                             access,
                             &mut media,
                             protocol,
@@ -793,6 +782,12 @@ fn materialize_blocks<'a>(
                             None,
                         )
                         .await?;
+                        if hint.is_some() {
+                            let _ = writeln!(
+                                references,
+                                "Attachment {attachment_index} (document): {url}"
+                            );
+                        }
                         *source = match media {
                             MediaSource::Url(url) => DocumentSource::Url(url),
                             MediaSource::Base64 { data, media_type }
@@ -877,12 +872,23 @@ async fn materialize_source(
     transfers: &mut Vec<(String, ArtifactId)>,
     inline_registry: Option<&mut super::inline_registry::InlineMediaRegistry>,
     override_artifact_id: Option<&ArtifactId>,
-) -> Result<(), ArtifactError> {
+) -> Result<Option<MediaSource>, ArtifactError> {
     // Url 与 Artifact 形式的 FileId 走同一条交付路径；供应商自己的 file id 原样透传。
     let Some(reference) = artifact_reference(source) else {
-        return Ok(());
+        return Ok(None);
     };
     let source_id = ArtifactId::from_reference(reference)?;
+    // 文件块也能携带音频，按与 StraviaRead 相同的实际 MIME 裁剪提示。
+    // 压缩后仍返回原始源引用而非衍生物，且不复制引用字符串。
+    let hint_allowed = |mime: &str| {
+        if super::audio_mime(mime) {
+            access.read_scope.audio()
+        } else if super::image_mime(mime) || stravia_media::documents::is_office_document(mime) {
+            access.read_scope.image()
+        } else {
+            access.read_scope.basic()
+        }
+    };
     let id = override_artifact_id
         .cloned()
         .unwrap_or_else(|| source_id.clone());
@@ -917,8 +923,8 @@ async fn materialize_source(
                 ));
             }
             transfers.push((download.url.clone(), id));
-            *source = MediaSource::Url(download.url);
-            return Ok(());
+            let original = std::mem::replace(source, MediaSource::Url(download.url));
+            return Ok(hint_allowed(&download.artifact.mime_type).then_some(original));
         }
     }
     if !delivery.inline {
@@ -955,11 +961,13 @@ async fn materialize_source(
             access.principal.clone(),
             access.retention,
         );
-        *source = MediaSource::Base64 {
+        let annotate = hint_allowed(&reader.artifact.mime_type);
+        let inline = MediaSource::Base64 {
             media_type: reader.artifact.mime_type,
             data: token,
         };
-        return Ok(());
+        let original = std::mem::replace(source, inline);
+        return Ok(annotate.then_some(original));
     }
     let (artifact, bytes) = access
         .store
@@ -980,9 +988,11 @@ async fn materialize_source(
             kind.as_str()
         )));
     }
-    *source = MediaSource::Base64 {
+    let annotate = hint_allowed(&artifact.mime_type);
+    let inline = MediaSource::Base64 {
         media_type: artifact.mime_type,
         data: base64::engine::general_purpose::STANDARD.encode(bytes),
     };
-    Ok(())
+    let original = std::mem::replace(source, inline);
+    Ok(annotate.then_some(original))
 }

@@ -383,10 +383,21 @@ fn decode_content(
                 thought_signature,
             } => {
                 if thought.unwrap_or(false) {
-                    blocks.push(ContentBlock::Thinking {
-                        thinking: text,
-                        signature: thought_signature,
-                    });
+                    if text.is_empty()
+                        && let Some(sig) = thought_signature.as_deref()
+                        && stravia_runtime_contract::protocol::ir::is_stravia_signature_marker(sig)
+                        && let Some(ContentBlock::Thinking {
+                            signature: prev_sig @ None,
+                            ..
+                        }) = blocks.last_mut()
+                    {
+                        *prev_sig = thought_signature;
+                    } else {
+                        blocks.push(ContentBlock::Thinking {
+                            thinking: text,
+                            signature: thought_signature,
+                        });
+                    }
                 } else if let Some(signature) = thought_signature {
                     if !text.is_empty() {
                         blocks.push(ContentBlock::Text {

@@ -8,7 +8,7 @@ from typing import Any, Iterator
 
 import pytest
 
-from tests.common.helpers import http_request
+from tests.common.helpers import create_scoped_project, http_request
 from tests.e2e.admin.test_reversible_redaction import REFERENCE, SECRET, set_enabled
 
 
@@ -91,7 +91,7 @@ def wire_route(env: dict[str, Any], url: str, protocol: str, model: str) -> str:
     route_id = body["data"]["id"]
     status, body = http_request(
         "POST", f"{env['admin']}/api/v1/api-keys", headers=env["auth"],
-        payload={"name": model, "model_ids": [route_id]},
+        payload={"name": model, "project_id": create_scoped_project(env["admin"], env["auth"], [route_id])},
     )
     assert status == 200, body
     return str(body["data"]["key"])
@@ -277,7 +277,7 @@ def test_raw_encoder_carriers_are_protected_without_losing_fidelity(
                 }, sort_keys=True) in result_wire
             else:
                 result = next(message for message in actual["messages"] if message["role"] == "tool")
-                assert result["content"] == json.dumps([{"type": "image", "value": secret_ref}])
+                assert result["content"] == json.dumps([{"type": "image", "value": secret_ref}], ensure_ascii=False)
                 assert "prediction" not in actual
                 tool = actual["response_format"]["json_schema"]
                 assert tool["schema"] == expected_schema

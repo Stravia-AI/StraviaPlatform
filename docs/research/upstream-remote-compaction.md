@@ -5,7 +5,7 @@
 | 研究截点 | 2026-11-02 |
 | 范围 | 仅厂商官方文档、官方 API reference、官方 SDK/源码仓库。覆盖 Anthropic Messages API、OpenAI Responses API、`openai/codex` 客户端源码、Google Gemini API 与 Vertex AI、xAI Grok、Amazon Bedrock、Microsoft Foundry、OpenRouter、DeepSeek、Mistral、阿里云百炼（Qwen/DashScope）、Moonshot Kimi、智谱 GLM。不把“应用侧自己写 summary”当作原生压缩。 |
 | 总结 | 具备**可转发的服务端原生压缩契约**的只有三家：Anthropic（`compaction` / `context_management` 两套 beta）、OpenAI（`context_management`、`compaction_trigger`、`POST /responses/compact` 三种形态）、xAI（`POST /v1/responses/compact`，OpenAI 兼容形状）。Google Gemini 只在 **Managed Agents（Interactions API 的 `agent`）** 内有自动压缩（约 135k tokens），`generateContent`/模型级 Interactions 没有压缩参数，Live API 的 `contextWindowCompression` 只作用于实时会话，因此没有可被外部 compact 请求驱动的契约。Bedrock 的 Claude 走 InvokeModel/`/anthropic` 可用，Converse 明确不支持；Vertex AI 的 Claude（Google managed）可用，Vertex 上的 Gemini 不可用。其余上游（OpenRouter、DeepSeek、Mistral、Qwen、Kimi、GLM）官方文档未发现任何原生压缩端点或参数。 |
-| Stravia 判断 | 远端压缩必须**原样转发**：上游返回的不透明/签名结果不可本地重建，也不可跨 Target 重放。对没有原生能力的上游，Stravia 只能返回 `compaction_unsupported`，不得本地合成摘要；对已绑定到某 Target 的压缩状态，跨 Target 使用时返回 `compaction_target_mismatch`（现有代码语义，见第 8 节）。 |
+| 状态边界 | 各厂商的压缩结果是上游持有的不透明状态。能否返回状态、能否显式触发、状态可在哪里重放，是三个不同的问题。 |
 
 > 当前产品范围：Stravia 已按 [ADR-0098](../adr/0098-remove-anthropic-remote-compaction.md) 完全删除 Anthropic 远程压缩，仅保留 Responses 原生压缩。本文保留厂商事实与历史实现分析，不把厂商 API 支持等同于当前 Stravia 支持。
 
@@ -379,36 +379,13 @@ OpenAI 有**三种**原生形态，且互相独立。[O1][O2][O4]
 | Moonshot Kimi | 否 | 否（建议应用侧截断/摘要） | — | — | — | [K1][K2][K3] |
 | 智谱 GLM | 否 | 否（仅上下文缓存） | — | — | — | [Z1][Z2] |
 
-## 8. 对 Stravia 的含义
+## 8. 上游能力与 Stravia 支持范围
 
-以下区分上游能力与 Stravia 接入契约。Stravia 独立压缩现已切换为 V2：`POST /v1/responses`、`stream: true`、末尾唯一 `compaction_trigger`；不再暴露或回退到 `/v1/responses/compact`。本报告保留的厂商旧端点描述是上游事实，不代表当前 Stravia 支持该入口；仅支持旧端点的上游不因此具有 V2 能力。客户端重建保留窗口，平台不再执行旧的保留消息预算与截断。当前边界见[原生压缩契约](../design/open-responses.md#原生压缩)。
+[对比表](#7-对比表)列的是上游能力，不是 Stravia 的接口清单。判断能否复用压缩状态时，需要分别确认触发方式、返回结构和目标绑定。
 
-### 8.1 可以忠实转发的上游
-
-只有 Anthropic、OpenAI、xAI 三家具备“服务端压缩 + 可回传状态”的完整闭环：
-
-- **Anthropic**：两套机制要分别建模，不能合并。`compaction` 是“一次请求只返回 block、不产生回复”，适合 `/v1/responses/compact` 或 `/v1/messages` 的显式压缩语义；`context_management.edits[compact_20260112]` 是普通轮次内的自动压缩，返回的是“block + 正常回复”，语义上不能当作 standalone compact 结果。block 必须逐字节透传（含 `signature`），Stravia 不得重新序列化或补字段。
-- **OpenAI**：`/responses/compact` 与 `context_management`、`compaction_trigger` 是三种不同契约；`CompactedResponse.output` 必须整体作为下一次 input，不能只取 compaction item。`compaction_trigger` 必须位于 input 末尾，转发时不能重排 items。
-- **xAI**：形状与 OpenAI 兼容但**不是同一个密钥体系**；`encrypted_content` 只对 xAI 有意义，绝不能把 OpenAI 的 compaction item 发给 xAI，反之亦然。
-
-### 8.2 没有原生能力、必须返回 unsupported 的上游
-
-以下上游**无法忠实转发**远端压缩请求，Stravia 必须明确返回 unsupported，而不是本地生成摘要：
-
-- **Google Gemini（模型级 `generateContent` / Interactions）**：没有任何压缩参数或端点；Managed Agents 的自动压缩是 agent 运行时内部行为，不能被外部 compact 请求驱动，也没有可回放结果；Live API 的 `contextWindowCompression` 只作用于实时会话。**结论：对 `/v1/responses/compact` 类请求一律 unsupported。**
-- **OpenRouter**：只有 middle-out **截断**（丢中间消息），既不保留语义，也不返回可回放状态；把它当 compaction 会静默改变对话内容，属于不可接受的语义降级。
-- **DeepSeek / Mistral / 阿里云百炼 / Moonshot / 智谱 GLM**：官方文档只有“应用侧截断或摘要”的建议与上下文缓存；服务端没有压缩操作。
-- **Amazon Bedrock Converse、Bedrock OpenAI 兼容路由**：Claude 的压缩能力只在 InvokeModel / `/anthropic` 路由上；走 Converse 或 `/openai/v1/responses` 的请求不能转发压缩参数。
-- **Vertex AI 上的 Gemini**：同 Gemini API，无压缩能力。
-
-现有代码已经按这个方向落地：`backend/crates/stravia-core/src/model_turn/live.rs:795-804` 在 `native_compaction_requested` 时把上游 `vendor_operation_unsupported` 映射为**终止性**错误 `compaction_unsupported`（“Selected Target does not support native compaction”），不会回退到本地摘要；`live.rs:1435-1446` 在压缩状态解析出的 `CompactionTarget` 与当前 Target 绑定不一致时返回 `compaction_target_mismatch`（“Native compaction state is not compatible with this Target binding”），该次尝试可改投到状态所绑定的 Target。这与本文的结论一致：**远端压缩是上游持有的不透明状态，Stravia 只能转发，不能合成；压缩状态只能回到产生它的 Target，不能换一个上游重放。**
-
-### 8.3 平台/模型 gating 建议
-
-1. **按“机制 × 平台 × 模型”三元组做能力声明**，不要按 vendor 一刀切：Anthropic 的 on-demand 与 threshold 平台表不同（Bedrock 只在 threshold 表里，且 AWS 文档与 Anthropic 表对 on-demand 的 Bedrock 支持存在矛盾）；Bedrock 的 `compact-2026-01-12` 只覆盖 Sonnet 4.6 / Opus 4.6，`compact-2026-09-04` 需逐模型卡确认。
-2. **beta header 是硬门槛**：Anthropic 漏 header 会在压缩请求和携带 block 的请求上分别报不同的 400；Stravia 必须在携带 block 的每一跳都保留 header。
-3. **计费口径**：Anthropic 的 compaction 用量只在 `usage.iterations`；OpenAI 的压缩 item 在 `output` 里；xAI 的 `usage.dropped_message_count` 只是统计字段。Stravia 的 usage 结算不能把顶层 `input_tokens`/`output_tokens` 当作全部成本。
-4. **错误可诊断性**：Anthropic 的 529 `compaction_unavailable`、Bedrock 的 529 签名/分类器失败、OpenAI 的 compaction 事件缺失，都需要保留原始错误体，不能折叠成通用 5xx。
+- **触发方式**：OpenAI 的旧 `/responses/compact`、`context_management` 和 `compaction_trigger` 是不同契约。只支持旧端点的服务不一定支持触发式压缩。Gemini Managed Agents 的自动处理、Live API 的会话压缩与 OpenRouter 的中间截断也不能替代独立压缩。
+- **返回结构**：Anthropic 单独压缩与轮次内自动压缩的返回内容不同；平台、模型和 beta 要求也不同。OpenAI 的 `CompactedResponse.output` 不能简化为其中一个 item。xAI 和 OpenAI 的响应形状相近，不代表两个平台能解读彼此的 `encrypted_content`。
+- **目标绑定**：Stravia 不合成本地摘要，也不把压缩状态交给其他 Target。独立压缩通过 `POST /v1/responses` 发送流式请求，唯一的 `compaction_trigger` 位于输入末尾。支持范围和错误语义见[原生压缩契约](../design/open-responses.md#原生压缩)与 [ADR-0098](../adr/0098-remove-anthropic-remote-compaction.md)。
 
 ## 9. 无法确认项
 

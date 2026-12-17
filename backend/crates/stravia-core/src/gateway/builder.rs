@@ -13,14 +13,16 @@ pub struct GatewayBuilder {
     public_read_fetch_policy_hook: Option<Arc<dyn crate::web_access::PublicReadFetchPolicyHook>>,
     policy_resolver: Option<Arc<dyn crate::policy::PolicyResolver>>,
     extension_factory: Option<Arc<dyn GatewayExtensionFactory>>,
-    worker_delete_guard: Option<Arc<dyn crate::worker::WorkerDeleteGuard>>,
-    maintenance_sweep_hook: Option<Arc<dyn crate::worker::MaintenanceSweepHook>>,
-    worker_entitlement_provider: Option<Arc<dyn crate::worker::WorkerEntitlementProvider>>,
-    worker_admission_policy: Option<Arc<dyn crate::worker::WorkerAdmissionPolicy>>,
-    worker_extension_handlers: Vec<Arc<dyn crate::worker::WorkerExtensionHandler>>,
-    worker_engine_upstream_source: Option<Arc<dyn crate::worker::WorkerEngineUpstreamSource>>,
+    project_lifecycle_hook: Option<Arc<dyn crate::project::ProjectLifecycleHook>>,
+    worker_delete_guard: Option<Arc<dyn stravia_worker::WorkerDeleteGuard>>,
+    maintenance_sweep_hook: Option<Arc<dyn stravia_worker::MaintenanceSweepHook>>,
+    worker_entitlement_provider: Option<Arc<dyn stravia_worker::WorkerEntitlementProvider>>,
+    worker_admission_policy: Option<Arc<dyn stravia_worker::WorkerAdmissionPolicy>>,
+    worker_extension_handlers: Vec<Arc<dyn stravia_worker::WorkerExtensionHandler>>,
+    worker_engine_upstream_source: Option<Arc<dyn stravia_worker::WorkerEngineUpstreamSource>>,
     media_preprocessor_backend: Option<Arc<dyn stravia_media::MediaPreprocessorBackend>>,
-    worker_control_plane_config: Option<crate::worker::WorkerControlPlaneConfig>,
+    worker_control_plane_config: Option<stravia_worker::WorkerControlPlaneConfig>,
+    admin_runtime: Option<Arc<dyn crate::admin_seam::AdminRuntimeSeam>>,
 }
 
 impl GatewayBuilder {
@@ -39,6 +41,7 @@ impl GatewayBuilder {
             public_read_fetch_policy_hook: None,
             policy_resolver: None,
             extension_factory: None,
+            project_lifecycle_hook: None,
             worker_delete_guard: None,
             maintenance_sweep_hook: None,
             worker_entitlement_provider: None,
@@ -47,6 +50,7 @@ impl GatewayBuilder {
             worker_engine_upstream_source: None,
             media_preprocessor_backend: None,
             worker_control_plane_config: None,
+            admin_runtime: None,
         }
     }
 
@@ -124,7 +128,18 @@ impl GatewayBuilder {
         self
     }
 
-    pub fn worker_delete_guard(mut self, guard: Arc<dyn crate::worker::WorkerDeleteGuard>) -> Self {
+    pub fn project_lifecycle_hook(
+        mut self,
+        hook: Arc<dyn crate::project::ProjectLifecycleHook>,
+    ) -> Self {
+        self.project_lifecycle_hook = Some(hook);
+        self
+    }
+
+    pub fn worker_delete_guard(
+        mut self,
+        guard: Arc<dyn stravia_worker::WorkerDeleteGuard>,
+    ) -> Self {
         self.worker_delete_guard = Some(guard);
         self
     }
@@ -139,7 +154,7 @@ impl GatewayBuilder {
 
     pub fn maintenance_sweep_hook(
         mut self,
-        hook: Arc<dyn crate::worker::MaintenanceSweepHook>,
+        hook: Arc<dyn stravia_worker::MaintenanceSweepHook>,
     ) -> Self {
         self.maintenance_sweep_hook = Some(hook);
         self
@@ -147,7 +162,7 @@ impl GatewayBuilder {
 
     pub fn worker_entitlement_provider(
         mut self,
-        provider: Arc<dyn crate::worker::WorkerEntitlementProvider>,
+        provider: Arc<dyn stravia_worker::WorkerEntitlementProvider>,
     ) -> Self {
         self.worker_entitlement_provider = Some(provider);
         self
@@ -155,7 +170,7 @@ impl GatewayBuilder {
 
     pub fn worker_admission_policy(
         mut self,
-        policy: Arc<dyn crate::worker::WorkerAdmissionPolicy>,
+        policy: Arc<dyn stravia_worker::WorkerAdmissionPolicy>,
     ) -> Self {
         self.worker_admission_policy = Some(policy);
         self
@@ -163,7 +178,7 @@ impl GatewayBuilder {
 
     pub fn worker_extension_handler(
         mut self,
-        handler: Arc<dyn crate::worker::WorkerExtensionHandler>,
+        handler: Arc<dyn stravia_worker::WorkerExtensionHandler>,
     ) -> Self {
         self.worker_extension_handlers.push(handler);
         self
@@ -171,7 +186,7 @@ impl GatewayBuilder {
 
     pub fn worker_engine_upstream_source(
         mut self,
-        source: Arc<dyn crate::worker::WorkerEngineUpstreamSource>,
+        source: Arc<dyn stravia_worker::WorkerEngineUpstreamSource>,
     ) -> Self {
         self.worker_engine_upstream_source = Some(source);
         self
@@ -179,9 +194,14 @@ impl GatewayBuilder {
 
     pub fn worker_control_plane_config(
         mut self,
-        config: crate::worker::WorkerControlPlaneConfig,
+        config: stravia_worker::WorkerControlPlaneConfig,
     ) -> Self {
         self.worker_control_plane_config = Some(config);
+        self
+    }
+
+    pub fn admin_runtime(mut self, runtime: Arc<dyn crate::admin_seam::AdminRuntimeSeam>) -> Self {
+        self.admin_runtime = Some(runtime);
         self
     }
 
@@ -199,6 +219,7 @@ impl GatewayBuilder {
             mut public_read_fetch_policy_hook,
             mut policy_resolver,
             extension_factory,
+            mut project_lifecycle_hook,
             mut worker_delete_guard,
             mut maintenance_sweep_hook,
             mut worker_entitlement_provider,
@@ -207,11 +228,16 @@ impl GatewayBuilder {
             mut worker_engine_upstream_source,
             mut media_preprocessor_backend,
             worker_control_plane_config,
+            admin_runtime,
         } = self;
         let mut gateway = if let Some(storage) = storage {
-            Gateway::from_storage(config, storage).await?
+            Gateway::from_storage_with_admin(config, storage, admin_runtime).await?
         } else {
-            Gateway::new(config).await?
+            let mut prepared = Gateway::prepare(config).await?;
+            if let Some(runtime) = admin_runtime {
+                prepared = prepared.admin_runtime(runtime);
+            }
+            prepared.start().await?
         };
         if let Some(factory) = extension_factory {
             let ext = factory.build_extensions(&gateway.background_clone());
@@ -228,6 +254,9 @@ impl GatewayBuilder {
             }
             if policy_resolver.is_none() {
                 policy_resolver = ext.policy_resolver;
+            }
+            if project_lifecycle_hook.is_none() {
+                project_lifecycle_hook = ext.project_lifecycle_hook;
             }
             if worker_delete_guard.is_none() {
                 worker_delete_guard = ext.worker_delete_guard;
@@ -263,6 +292,9 @@ impl GatewayBuilder {
         if let Some(provider) = mcp_catalog_provider {
             gateway.mcp_catalog_provider = provider;
         }
+        if let Some(hook) = project_lifecycle_hook {
+            *gateway.project_lifecycle_hook.write() = hook;
+        }
         if let Some(guard) = worker_delete_guard {
             *gateway.worker_delete_guard.write() = guard;
         }
@@ -280,25 +312,25 @@ impl GatewayBuilder {
         }
         if !worker_extension_handlers.is_empty() {
             *gateway.worker_extension_registry.write() =
-                crate::worker::WorkerExtensionRegistry::new(worker_extension_handlers)?;
+                stravia_worker::WorkerExtensionRegistry::new(worker_extension_handlers)?;
         }
         if let Some(source) = worker_engine_upstream_source {
             *gateway.worker_engine_upstream_source.write() = source;
         }
         if let Some(control_config) = worker_control_plane_config {
             gateway.worker_connection_registry =
-                Arc::new(crate::worker::InMemoryWorkerConnectionRegistry::new(
-                    Arc::clone(&gateway.storage),
+                Arc::new(stravia_worker::InMemoryWorkerConnectionRegistry::new(
+                    Arc::clone(&gateway.storage) as stravia_worker::DynWorkerStorage,
                     Arc::clone(&gateway.instance_id),
-                    crate::worker::WorkerControlSeams {
+                    stravia_worker::WorkerControlSeams {
                         admission_policy: Arc::clone(&gateway.worker_admission_policy),
                         entitlement_provider: Arc::clone(&gateway.worker_entitlement_provider),
                         extension_registry: Arc::clone(&gateway.worker_extension_registry),
                     },
                     control_config,
                 ));
-            let scheduler = Arc::new(crate::worker::WorkerDownloadScheduler::new(
-                Arc::clone(&gateway.storage),
+            let scheduler = Arc::new(stravia_worker::WorkerDownloadScheduler::new(
+                Arc::clone(&gateway.storage) as stravia_worker::DynWorkerStorage,
                 Arc::clone(&gateway.worker_connection_registry),
             ));
             gateway.worker_download_scheduler = Arc::clone(&scheduler);

@@ -94,10 +94,18 @@ impl ProviderModelStore for PostgresStorage {
                       presence,
                       lifecycle_status,
                       selection_policy,
-                      CASE WHEN jsonb_typeof(metadata_json->'modalities'->'output') = 'array'
+                      CASE WHEN (selection_policy = 'force_enabled'
+                                 OR (selection_policy = 'auto'
+                                     AND (source_kind = 'manual' OR presence = 'present')
+                                     AND (lifecycle_status IS NULL OR lifecycle_status != 'deprecated')))
+                                AND jsonb_typeof(metadata_json->'modalities'->'output') = 'array'
                            THEN (metadata_json->'modalities'->'output')::text
                       END AS output_modalities,
-                      CASE WHEN jsonb_typeof(metadata_json->'capabilities') = 'array'
+                      CASE WHEN (selection_policy = 'force_enabled'
+                                 OR (selection_policy = 'auto'
+                                     AND (source_kind = 'manual' OR presence = 'present')
+                                     AND (lifecycle_status IS NULL OR lifecycle_status != 'deprecated')))
+                                AND jsonb_typeof(metadata_json->'capabilities') = 'array'
                            THEN (metadata_json->'capabilities')::text
                       END AS capabilities,
                       COUNT(*)
@@ -129,6 +137,26 @@ impl ProviderModelStore for PostgresStorage {
                 }
             },
         ))
+    }
+
+    async fn available_model_ids_by_provider(
+        &self,
+    ) -> anyhow::Result<HashMap<String, std::collections::HashSet<String>>> {
+        let rows: Vec<(String, String, String, String, String, Option<String>)> = sqlx::query_as(
+            "SELECT provider_id, model_id, selection_policy, source_kind, presence, lifecycle_status FROM provider_models",
+        ).fetch_all(&self.pool).await?;
+        let mut ids = HashMap::<String, std::collections::HashSet<String>>::new();
+        for (provider_id, model_id, policy, source, presence, lifecycle) in rows {
+            if crate::provider_models::effective_availability(
+                ProviderModelSelectionPolicy::from_str(&policy)?,
+                ProviderModelSourceKind::from_str(&source)?,
+                ProviderModelPresence::from_str(&presence)?,
+                lifecycle.as_deref(),
+            ) {
+                ids.entry(provider_id).or_default().insert(model_id);
+            }
+        }
+        Ok(ids)
     }
 
     async fn get(
@@ -437,6 +465,44 @@ impl ProviderModelStore for PostgresStorage {
 
     async fn sync_state(&self, provider_id: &str) -> anyhow::Result<ProviderModelSyncState> {
         load_sync_state(&mut *self.pool.acquire().await?, provider_id).await
+    }
+
+    async fn list_sync_states(
+        &self,
+        provider_ids: &[String],
+    ) -> anyhow::Result<HashMap<String, ProviderModelSyncState>> {
+        let mut states = HashMap::with_capacity(provider_ids.len());
+        if provider_ids.is_empty() {
+            return Ok(states);
+        }
+        let mut connection = self.pool.acquire().await?;
+        for chunk in provider_ids.chunks(400) {
+            let mut query = sqlx::QueryBuilder::<sqlx::Postgres>::new(
+                "SELECT provider_id, automatic_sync, has_successful_sync, last_check \
+                 FROM provider_model_sync_state WHERE provider_id IN (",
+            );
+            let mut separated = query.separated(", ");
+            for id in chunk {
+                separated.push_bind(id);
+            }
+            separated.push_unseparated(")");
+            let rows: Vec<(String, bool, bool, Option<String>)> =
+                query.build_query_as().fetch_all(&mut *connection).await?;
+            for (provider_id, automatic_sync, has_successful_sync, last_check) in rows {
+                states.insert(
+                    provider_id,
+                    ProviderModelSyncState {
+                        automatic_sync,
+                        has_successful_sync,
+                        last_check: last_check
+                            .map(|json| serde_json::from_str(&json))
+                            .transpose()?,
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        Ok(states)
     }
 
     async fn set_automatic_sync(

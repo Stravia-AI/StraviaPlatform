@@ -1,7 +1,7 @@
 use super::*;
 
-pub(crate) struct GatewayLifecycle {
-    pub(crate) cancellation: stravia_runtime_contract::CancellationToken,
+pub struct GatewayLifecycle {
+    pub cancellation: stravia_runtime_contract::CancellationToken,
     owners: AtomicUsize,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
@@ -23,7 +23,7 @@ impl GatewayLifecycle {
         self.owners.fetch_sub(1, Ordering::AcqRel) == 1
     }
 
-    pub(crate) fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
+    pub fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
         let handle = tokio::spawn(task);
         let mut tasks = self.tasks.lock();
         // 周期维护不断启动有限任务；完成的句柄不应随实例运行时间累积。

@@ -1,10 +1,12 @@
 <script lang="ts">
+import RoutePage from '#lib/components/route-page.svelte'
 import { browser } from '$app/env'
 import { afterNavigate } from '$app/navigation'
 import { resolve } from '$app/paths'
 import { page } from '$app/state'
 import { QueryClient, QueryClientProvider } from '@tanstack/svelte-query'
-import { ModeWatcher } from 'mode-watcher'
+import { mode, ModeWatcher } from 'mode-watcher'
+import { appearance } from '#lib/appearance.svelte.js'
 import { onMount, untrack } from 'svelte'
 import type { Component, Snippet } from 'svelte'
 import '../app.css'
@@ -21,9 +23,9 @@ import { setModelChanges, type ModelChanges } from '#lib/model-changes.js'
 import { Button } from '#lib/components/ui/button/index.js'
 import { Toaster } from '#lib/components/ui/sonner/index.js'
 import * as Tooltip from '#lib/components/ui/tooltip/index.js'
+import { projectPath, projectRoute } from '#lib/project-workspace.js'
 import { setConnectSetup } from '#lib/connect-setup.js'
-import { createConsoleChat, setConsoleChat } from '#lib/console-chat.svelte.js'
-import { apiKeyExpiryTime } from '#lib/connect.js'
+import { ConsoleChats, setConsoleChats } from '#lib/console-chat.svelte.js'
 import type { ConnectSetup } from '#lib/connect-setup.js'
 
 import { connectDesktopStartup, desktopFrontendFailure, initialDesktopStartupState } from '#lib/desktop-startup.js'
@@ -32,7 +34,7 @@ import type { DesktopStartupState } from '#lib/desktop-startup.js'
 import { experimentalFeatures } from '#lib/experimental-features.svelte.js'
 import { localeState } from '#lib/localization.svelte.js'
 import * as m from '#lib/paraglide/messages.js'
-import { admin, isTauri } from '#lib/admin-client.js'
+import { admin, adminIdentityQuery, isTauri } from '#lib/admin-client.js'
 import { getAuthState, restoreAuthentication } from '#lib/auth.js'
 
 import {
@@ -44,31 +46,26 @@ import {
 let { children }: { children: Snippet } = $props()
 const connectSetup = $state<ConnectSetup>({ draft: undefined, createKey: false })
 setConnectSetup(connectSetup)
-const chat = createConsoleChat()
-setConsoleChat(chat)
+const chats = new ConsoleChats()
+setConsoleChats(chats)
 let modelChanges = $state<ModelChanges>()
 setModelChanges({
   show: (providerId) => modelChanges?.show(providerId),
   reveal: (recordId) => modelChanges?.reveal(recordId),
 })
-const isSetupResource = $derived(/^\/(providers|models|api-keys|web-search)(\/|$)/.test(page.url.pathname))
+const setupRoute = $derived(projectRoute(page.route.id, page.params.id))
+const isSetupResource = $derived(
+  setupRoute
+    ? setupRoute.id === connectSetup.draft?.projectId && ['api-keys', 'features', 'models'].includes(setupRoute.task)
+    : /^\/admin\/(providers|models)(\/|$)/.test(page.url.pathname),
+)
 
-afterNavigate(({ from, shallow, type }) => {
+afterNavigate(({ shallow, type }) => {
   if (shallow && type === 'goto') return
 
-  if (!isSetupResource && page.url.pathname !== resolve('connect')) {
+  if (!isSetupResource && setupRoute?.task !== 'connect') {
     connectSetup.draft = undefined
     connectSetup.createKey = false
-  }
-
-  if (
-    authReady &&
-    page.url.pathname !== '/login' &&
-    page.url.pathname !== '/setup' &&
-    from &&
-    /^\/(login|providers|models|api-keys)(\/|$)/.test(from.url.pathname)
-  ) {
-    void chat.start().then(() => chat.refreshCatalog())
   }
 })
 
@@ -111,20 +108,6 @@ $effect(() => {
   }
 })
 
-$effect(() => {
-  if (authReady && !isPublicAuthRoute && !isPublicExtensionRoute) void chat.start()
-})
-$effect(() => {
-  if (!browser || !authReady) return
-  const expiry = Math.min(...chat.snapshot.keyCandidates.map((key) => apiKeyExpiryTime(key.expires_at)))
-  if (!Number.isFinite(expiry)) return
-  // 在已知有效期边界重新派生，不轮询目录；远期 Key 遵守浏览器定时器上限。
-  const timer = window.setTimeout(
-    () => chat.refreshEligibility(),
-    Math.min(Math.max(0, expiry - Date.now()), 2_147_483_647),
-  )
-  return () => window.clearTimeout(timer)
-})
 let desktopStartup = $state.raw<DesktopStartupState>(initialDesktopStartupState)
 let serverStartup = $state.raw<ServerStartupState>(initialServerStartupState)
 let serverConnectionError = $state(false)
@@ -192,9 +175,48 @@ const desktopE2eBridge =
   browser && isTauri && import.meta.env.MODE === 'desktop-e2e' ? import('@wdio/tauri-plugin') : Promise.resolve()
 
 if (browser) {
+  appearance.restore()
+  document.documentElement.style.removeProperty('background-color')
   localeState.restore()
   experimentalFeatures.restore()
 }
+
+// 首次挂载只记录表面色。保留 ModeWatcher 对文字和控件的即时换色，仅让壳层底色补间。
+let previousPaint: { mode: string; palette: string; paper: string; sidebar: string } | undefined
+$effect(() => {
+  const scheme = mode.current
+  if (!scheme) return
+  const root = document.documentElement
+  const style = getComputedStyle(root)
+  const next = {
+    mode: scheme,
+    palette: appearance.palette,
+    paper: style.getPropertyValue('--background').trim(),
+    sidebar: style.getPropertyValue('--sidebar').trim(),
+  }
+  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', next.paper)
+  const previous = previousPaint
+  previousPaint = next
+  if (!previous || (previous.mode === scheme && previous.palette === next.palette)) return
+  if (matchMedia('(prefers-reduced-motion: reduce)').matches) return
+
+  const animations: Animation[] = []
+  const sameMode = previous.mode === scheme
+  function blend(selector: string, before: string, after: string) {
+    // 跨明暗从接近新纸面的亮度开始，避免经过灰底灰字。末帧自动回到当前 CSS 表面。
+    const from = sameMode ? before : `color-mix(in oklab, ${after}, ${before} 7%)`
+    for (const surface of document.querySelectorAll(selector)) {
+      animations.push(surface.animate([{ backgroundColor: from, offset: 0 }], { duration: 170, easing: 'ease-out' }))
+    }
+  }
+  if (root.dataset.background === 'none') blend('.shell-wallpaper', previous.paper, next.paper)
+  if (!root.classList.contains('window-material')) {
+    blend('.shell-titlebar, [data-slot="sidebar-inner"]', previous.sidebar, next.sidebar)
+  }
+  return () => {
+    for (const animation of animations) animation.cancel()
+  }
+})
 
 onMount(() => {
   let disposed = false
@@ -216,6 +238,9 @@ onMount(() => {
     }
     try {
       const state = await restoreAuthentication(await getAuthState())
+      if (state.authenticated && state.mode === 'server') {
+        queryClient.setQueryData(adminIdentityQuery.queryKey, { username: state.username })
+      }
       const path = window.location.pathname
       const authenticationPage = path === '/login'
       const setupPage = path === '/setup'
@@ -320,9 +345,12 @@ onMount(() => {
 })
 </script>
 
-<svelte:window onpagehide={() => void chat.stopAll()} onbeforeunload={() => void chat.stopAll()} />
+<svelte:window
+  onstorage={(event: StorageEvent) => appearance.sync(event)}
+  onpagehide={() => void chats.stopAll()}
+  onbeforeunload={() => void chats.stopAll()} />
 
-<ModeWatcher defaultMode="system" modeStorageKey="stravia-theme" />
+<ModeWatcher defaultMode="system" modeStorageKey="stravia-theme" disableHeadScriptInjection synchronousModeChanges />
 
 {#if matchedPublicRoute}
   <QueryClientProvider client={queryClient}>
@@ -333,11 +361,11 @@ onMount(() => {
           classes: { actionButton: 'pointer-events-auto', cancelButton: 'pointer-events-auto' },
         }} />
       {#if publicRouteError}
-        <div class="grid min-h-[100svh] place-items-center p-6">
+        <RoutePage variant="standalone" class="h-svh overflow-y-auto">
           <p class="text-sm text-destructive">
             {publicRouteError instanceof Error ? publicRouteError.message : m.workers_detail_load_failed()}
           </p>
-        </div>
+        </RoutePage>
       {:else if loadedPublicRoute && loadedPublicRoute.id === matchedPublicRoute.route.id}
         {@const PublicRouteComponent = loadedPublicRoute.component}
         <PublicRouteComponent params={matchedPublicRoute.params} />
@@ -370,12 +398,12 @@ onMount(() => {
             <div class="mb-6 flex flex-wrap items-center justify-between gap-3 border-b pb-4">
               <p class="text-sm text-muted-foreground">{m.connect_continue_setup_description()}</p>
               <Button
-                href={resolve('connect')}
+                href={resolve(projectPath(connectSetup.draft.projectId, 'connect'))}
                 variant="outline"
                 onclick={() => {
-                  void queryClient.invalidateQueries({ queryKey: ['models'] })
-                  void queryClient.invalidateQueries({ queryKey: ['api-keys'] })
-                  void queryClient.invalidateQueries({ queryKey: ['web-search-config'] })
+                  void queryClient.invalidateQueries({
+                    queryKey: ['project-effective-config', connectSetup.draft?.projectId],
+                  })
                 }}>
                 {m.connect_continue_setup()}
               </Button>

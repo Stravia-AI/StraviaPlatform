@@ -142,23 +142,24 @@ const handleCopyWechatName: MouseEventHandler<HTMLElement> = ({ currentTarget })
 <SettingsSection id="about" title={m.settings_about()}>
   <div class="min-w-0 divide-y divide-border/60">
     <!-- 第 1 行：品牌标识与发行版 -->
-    <div class="flex min-h-11 flex-wrap items-center justify-between gap-x-4 gap-y-2 px-4 py-3">
+    <div
+      class="flex min-h-11 flex-wrap items-center justify-between gap-x-4 gap-y-2 px-4 py-3 @max-[18rem]/route-page:px-0">
       <div class="flex min-w-0 items-center gap-2.5">
         <BrandMark class="size-6" />
-        <BrandWordmark class="text-base text-foreground" />
+        <BrandWordmark class="min-w-0 shrink text-base text-foreground [&>svg]:max-w-full" />
       </div>
 
-      <div class="flex flex-wrap items-center gap-2">
+      <div class="flex min-w-0 flex-wrap items-center gap-2">
         <span class="text-xs text-muted-foreground">{m.settings_about_edition()}</span>
         {#if editionLabel}
           {#if isCommercial}
             <Badge
               variant="outline"
-              class="border-primary/25 bg-primary/10 text-primary dark:border-primary/35 dark:bg-primary/15">
+              class="h-auto max-w-full whitespace-normal border-primary/25 bg-primary/10 text-primary dark:border-primary/35 dark:bg-primary/15">
               {editionLabel}
             </Badge>
           {:else}
-            <Badge variant="secondary">{editionLabel}</Badge>
+            <Badge variant="secondary" class="h-auto max-w-full whitespace-normal">{editionLabel}</Badge>
           {/if}
           {#if licenseNotice}
             <StatusIndicator compact label={licenseNotice.label} tone={licenseNotice.tone} />
@@ -170,7 +171,7 @@ const handleCopyWechatName: MouseEventHandler<HTMLElement> = ({ currentTarget })
     </div>
 
     <!-- 第 2 行：官方链接与社区入口 -->
-    <div class="flex min-h-11 flex-wrap items-center justify-center gap-2 px-4 py-3">
+    <div class="flex min-h-11 flex-wrap items-center justify-center gap-2 px-4 py-3 @max-[18rem]/route-page:px-0">
       <Button
         type="button"
         variant="ghost"

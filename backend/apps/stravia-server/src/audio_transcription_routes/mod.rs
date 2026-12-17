@@ -25,9 +25,9 @@ use stravia_core::audio_transcription::{
     AudioTranscriptionFormFields, AudioTranscriptionRequest, MAX_AUDIO_TRANSCRIPTION_BYTES,
     execute_gateway_transcription, validate_and_sniff_audio,
 };
-use stravia_core::worker::EphemeralStagingGuard;
-use stravia_core::worker::crypto::{Sha256Hasher, new_uuid_v7};
 use stravia_runtime_contract::CancellationToken;
+use stravia_worker::EphemeralStagingGuard;
+use stravia_worker::crypto::{Sha256Hasher, new_uuid_v7};
 use stravia_worker_contract::{SttResponseFormat, TimestampGranularity};
 use tokio::io::{AsyncWriteExt, BufWriter};
 

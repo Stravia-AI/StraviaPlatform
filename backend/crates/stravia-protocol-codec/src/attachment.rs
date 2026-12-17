@@ -86,7 +86,7 @@ impl AttachmentDelivery {
 /// - watsonx Text Chat：复用 chat-completions encoder，但上游文档只定义
 ///   `image_url` 与 `input_audio` 部件，没有 `file` 部件：图片两者皆可，音频仅
 ///   内联，其余无载体；
-/// - Open Responses：图片、文件、视频与文档两者皆可，音频无载体；
+/// - Open Responses：图片、文件、视频与文档两者皆可，音频仅内联或原生 file_id；
 /// - Bedrock Converse：图片、文件与文档仅内联（`bytes` 来源）；
 /// - Cohere Chat：仅图片；
 /// - Gateway Language Model：图片、文件与视频两者皆可。
@@ -107,7 +107,7 @@ pub fn attachment_delivery(protocol: Protocol, kind: AttachmentKind) -> Attachme
         (WatsonxTextChat, Audio) => AttachmentDelivery::INLINE,
         (WatsonxTextChat, File | Video | Document) => AttachmentDelivery::NONE,
         (OpenResponses, Image | File | Video | Document) => AttachmentDelivery::BOTH,
-        (OpenResponses, Audio) => AttachmentDelivery::NONE,
+        (OpenResponses, Audio) => AttachmentDelivery::INLINE,
         (BedrockConverse, Image | File | Document) => AttachmentDelivery::INLINE,
         (BedrockConverse, Audio | Video) => AttachmentDelivery::NONE,
         (CohereChat, Image) => AttachmentDelivery::BOTH,
@@ -119,7 +119,7 @@ pub fn attachment_delivery(protocol: Protocol, kind: AttachmentKind) -> Attachme
 
 /// 内联交付是否被协议接受。
 ///
-/// 只有协议实际拒绝的 MIME 才返回 `false`：例如 OpenAI 形状的 `input_audio`
+/// 只有协议实际拒绝的 MIME 才返回 `false`：例如 Chat Completions 的 `input_audio`
 /// 只区分 WAV 与 MP3，Anthropic 与 Bedrock 的图片只接受 JPEG/PNG/GIF/WebP，
 /// Anthropic 文档与 Bedrock 文档只接受 PDF。调用方应先确认
 /// [`attachment_delivery`] 允许内联。
@@ -156,11 +156,25 @@ pub fn inline_media_type_supported(
                 | "text/markdown"
                 | "text/x-markdown"
         ),
+        (Protocol::OpenResponses, Audio) => responses_audio_mime(media_type).is_some(),
         (OpenAICompatible | WatsonxTextChat, Audio) => matches!(
             media_type,
             "audio/wav" | "audio/x-wav" | "audio/wave" | "audio/mp3" | "audio/mpeg"
         ),
         _ => true,
+    }
+}
+
+// Responses 使用容器 MIME，不沿用 Chat Completions 的 wav/mp3 格式字段。
+// 不接收需要额外采样率参数的裸 PCM。
+pub(crate) fn responses_audio_mime(media_type: &str) -> Option<&'static str> {
+    match media_type {
+        "audio/wav" | "audio/x-wav" | "audio/wave" | "audio/vnd.wave" => Some("audio/wav"),
+        "audio/mpeg" | "audio/mp3" => Some("audio/mpeg"),
+        "audio/mp4" | "audio/m4a" | "audio/x-m4a" => Some("audio/mp4"),
+        "audio/webm" => Some("audio/webm"),
+        "audio/ogg" => Some("audio/ogg"),
+        _ => None,
     }
 }
 

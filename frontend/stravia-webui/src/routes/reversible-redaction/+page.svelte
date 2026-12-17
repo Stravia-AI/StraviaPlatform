@@ -18,6 +18,7 @@ import {
 } from '#lib/credential-rule-catalog.js'
 
 import PageHeader from '#lib/components/page-header.svelte'
+import RoutePage from '#lib/components/route-page.svelte'
 import TechnicalValue from '#lib/components/technical-value.svelte'
 import CredentialMatchItem from '#lib/components/credential-match-item.svelte'
 import RequestFailure from '#lib/components/request-failure.svelte'
@@ -74,6 +75,7 @@ import { Switch } from '#lib/components/ui/switch/index.js'
 import { Textarea } from '#lib/components/ui/textarea/index.js'
 import { syncQueryParams } from '#lib/url-query-nav.js'
 import { parseEnumParam } from '#lib/url-query-state.js'
+import { cn } from '#lib/utils.js'
 import {
   isPlainObject,
   parseBoolean,
@@ -552,11 +554,8 @@ function selectMatch(match: CredentialMatch): void {
   {/if}
 {/snippet}
 
-<div class={['route-page', { 'table-workspace': tab !== 'test' }]}>
-  <PageHeader
-    title={m.reversible_redaction_title()}
-    description={m.credential_protection_scope_brief()}
-    actions={pageActions}>
+<RoutePage variant={tab === 'test' ? 'workspace' : 'table'}>
+  <PageHeader title={m.reversible_redaction_title()} actions={pageActions}>
     {#snippet meta()}
       <div class="flex items-center gap-2">
         {#if settingQuery.isPending}
@@ -595,7 +594,10 @@ function selectMatch(match: CredentialMatch): void {
 
   <Tabs.Root
     bind:value={() => tab, selectTab}
-    class="credential-workspace relative min-h-0 min-w-0 gap-0 rounded-lg border bg-background">
+    class={cn(
+      'relative min-w-0 gap-0 overflow-hidden rounded-lg border bg-background',
+      tab !== 'test' && 'credential-workspace route-table-workspace',
+    )}>
     <div class="workspace-toolbar">
       <Tabs.List aria-label={m.reversible_redaction_title()}>
         <Tabs.Trigger value="records"><HistoryIcon />{m.credential_protection_records_tab()}</Tabs.Trigger>
@@ -635,7 +637,7 @@ function selectMatch(match: CredentialMatch): void {
       {:else if tab === 'rules'}
         <div class="toolbar-actions" data-slot="credential-rules-toolbar">
           {#if !rulesQuery.isError}
-            <InputGroup.Root class="w-full min-w-0 sm:w-40 sm:max-w-72 sm:flex-1">
+            <InputGroup.Root class="w-full min-w-0">
               <InputGroup.Input
                 id="credential-rule-search"
                 bind:value={ruleSearch}
@@ -843,7 +845,7 @@ function selectMatch(match: CredentialMatch): void {
       </section>
     </Tabs.Content>
   </Tabs.Root>
-</div>
+</RoutePage>
 
 <Dialog.Root bind:open={rangeOpen}>
   <Dialog.Content>
@@ -1066,30 +1068,13 @@ function selectMatch(match: CredentialMatch): void {
 </Sheet.Root>
 
 <style>
-.table-workspace {
-  /* 页头与可选的错误区段取自然高度，工作区吸收其余高度；不依赖兄弟节点数量定位行。 */
-  display: flex;
-  flex-direction: column;
-  /* 预留标题栏、主内容内边距与桌面底部沟槽，其余高度交给工作区；超出时页面滚动并保留底部内边距。 */
-  min-height: calc(100svh - 5rem);
-}
-@media (max-width: 767px) {
-  .table-workspace {
-    min-height: calc(100svh - 4.5rem);
-  }
-}
-/* 工作区不以表格内容撑高，而是吸收剩余高度，表体在其中滚动。
- * 低窗口至少保留 24rem 的列表工作区（外加工具栏）；窄屏的工具栏与分页器各占多行，需要更多高度。
- * 命中记录与现有规则共用这套布局；匹配测试以自然高度显示。 */
-.table-workspace > :global(.credential-workspace) {
-  flex: 1 1 calc(24rem + 3.5rem + 2px);
+/* 工具栏之外保留 24rem 表格区；窄屏仍有虚拟列表与分页表，需要有界的滚动区。 */
+:global(.credential-workspace.route-table-workspace) {
   min-height: calc(24rem + 3.5rem + 2px);
-  contain: size;
 }
-@media (max-width: 767px) {
-  .table-workspace > :global(.credential-workspace) {
-    flex-basis: calc(34rem + 7rem);
-    min-height: calc(34rem + 7rem);
+@container route-page (max-width: 52rem) {
+  :global(.credential-workspace.route-table-workspace) {
+    height: 41rem;
   }
 }
 .workspace-toolbar {
@@ -1111,7 +1096,14 @@ function selectMatch(match: CredentialMatch): void {
   align-items: center;
   gap: 0.5rem;
 }
-@media (max-width: 767px) {
+@container route-page (width > 52rem) {
+  .toolbar-actions :global([data-slot='input-group']) {
+    width: 10rem;
+    max-width: 18rem;
+    flex: 1;
+  }
+}
+@container route-page (max-width: 52rem) {
   .workspace-toolbar {
     align-items: stretch;
     flex-direction: column;
@@ -1142,17 +1134,13 @@ function selectMatch(match: CredentialMatch): void {
   border-bottom: 1px solid var(--border);
   padding: 0.5rem 0.75rem;
 }
-/* 工作区外框已提供边界：规则表贴边，分页器与表体以细线分隔。
- * 表格滚动条默认画在表格盒外侧，贴边后改为叠在表格内。 */
+/* 工作区外框已提供边界：规则表贴边，分页器与表体以细线分隔。 */
 .rules-panel :global([data-slot='data-table']) {
   gap: 0;
 }
 .rules-panel :global([data-slot='data-table-viewport']) {
   border: 0;
   border-radius: 0;
-}
-.rules-panel :global([data-scroll-area-scrollbar]) {
-  translate: none;
 }
 .rules-panel :global([data-slot='data-table-footer']) {
   border-top: 1px solid var(--border);

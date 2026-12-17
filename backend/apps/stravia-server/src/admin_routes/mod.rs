@@ -12,11 +12,11 @@ use crate::extensions::CeCapabilityProvider;
 use crate::extensions::{CapabilitiesResponse, CapabilityProvider};
 use crate::http_auth::{AdminHttpState, auth_router, require_admin};
 use serde::Deserialize;
-use stravia_core::Gateway;
-use stravia_core::admin::{
+use stravia_admin::{
     BindRouteInput, CopyProviderOptions, ProviderConnectionCheckInput,
     TargetGroupThinkingRegenerateInput, TargetGroupThinkingResetInput, UnbindRouteInput,
 };
+use stravia_core::Gateway;
 use stravia_core::auth::{
     AuthCompletionInput, AuthSessionCandidate, AuthSessionStatusData, OAuthCallbackMode,
 };
@@ -82,6 +82,9 @@ fn create_router_inner(
     let models_item = get(get_model_handler)
         .put(update_model_handler)
         .delete(delete_model_handler);
+    let projects_item = get(get_project_handler)
+        .put(update_project_handler)
+        .delete(delete_project_handler);
     let api_keys_item = get(get_api_key_handler)
         .put(update_api_key_handler)
         .delete(delete_api_key_handler);
@@ -92,6 +95,10 @@ fn create_router_inner(
         .route(
             "/connect-clients/preview",
             post(preview_connect_client_handler),
+        )
+        .route(
+            "/connect-clients/omp-options",
+            post(connect_clients::omp_options_handler),
         )
         .route("/vendors", get(list_vendor_metadata))
         .route(
@@ -288,6 +295,10 @@ fn create_router_inner(
         .route("/providers/{id}", providers_item)
         .route("/providers/{id}/test", post(test_provider_handler))
         .route(
+            "/providers/{id}/model-allowance-suspension",
+            delete(clear_provider_model_allowance_suspensions_handler),
+        )
+        .route(
             "/providers/{id}/account-hold/resume",
             post(resume_provider_account_hold_handler),
         )
@@ -425,6 +436,59 @@ fn create_router_inner(
             get(list_models_handler).post(create_model_handler),
         )
         .route("/routes/{route_id}", models_item)
+        .route("/spend/preview", post(money::preview_spend_reset))
+        .route(
+            "/projects",
+            get(list_projects_handler).post(create_project_handler),
+        )
+        .route(
+            "/projects/{id}/spend/reset",
+            post(reset_project_spend_handler),
+        )
+        .route("/projects/{id}/models", get(project_models_handler))
+        .route("/projects/{id}", projects_item)
+        .route(
+            "/projects/{id}/effective-config",
+            get(get_project_effective_config_handler),
+        )
+        .route(
+            "/projects/{id}/features/web-search",
+            put(update_project_web_search_override_handler),
+        )
+        .route(
+            "/projects/{id}/features/media-understanding/image",
+            put(update_project_media_understanding_image_override_handler),
+        )
+        .route(
+            "/projects/{id}/features/media-understanding/audio",
+            put(update_project_media_understanding_audio_override_handler),
+        )
+        .route(
+            "/projects/{id}/features/media-generation/image",
+            put(update_project_media_generation_image_override_handler),
+        )
+        .route(
+            "/projects/{id}/features/media-generation/speech",
+            put(update_project_media_generation_speech_override_handler),
+        )
+        .route(
+            "/projects/{id}/features/reversible-redaction",
+            put(update_project_reversible_redaction_override_handler),
+        )
+        .route(
+            "/projects/{id}/redaction/custom-rules",
+            get(list_project_custom_credential_rules_handler)
+                .post(create_project_custom_credential_rule_handler),
+        )
+        .route(
+            "/projects/{id}/redaction/custom-rules/{rule_id}",
+            put(update_project_custom_credential_rule_handler)
+                .delete(delete_project_custom_credential_rule_handler),
+        )
+        .route(
+            "/projects/{id}/redaction/test",
+            post(test_project_credentials_handler),
+        )
         .route(
             "/api-keys",
             get(list_api_keys_handler).post(create_api_key_handler),
@@ -474,6 +538,10 @@ fn create_router_inner(
         .route("/observations/rejections", get(rejection_list))
         .route("/observations/client-errors", get(client_error_list))
         .route(
+            "/observations/client-error-groups",
+            get(client_error_groups),
+        )
+        .route(
             "/observations/client-errors/{kind}/{id}",
             get(client_error_detail),
         )
@@ -514,11 +582,13 @@ fn create_router_inner(
             post(issue_rejection_bundle_ticket),
         )
         .route("/stats/overview", get(stats_overview))
+        .route("/stats/runtime-resources", get(stats::runtime_resources))
         .route("/stats/series", get(stats_series))
         .route("/stats/models", get(stats_by_model))
         .route("/stats/providers", get(stats_by_provider))
         .route("/stats/workers", get(stats_by_worker))
         .route("/stats/api-keys", get(stats_by_api_key))
+        .route("/stats/projects", get(stats_by_project))
         .route(
             "/performance/recording",
             get(performance::recording_state).put(performance::update_recording_state),
@@ -662,6 +732,7 @@ mod credential_protection;
 mod media_generation;
 mod models;
 mod observations;
+mod projects;
 mod providers;
 mod settings;
 mod stats;
@@ -676,6 +747,7 @@ use credential_protection::*;
 use media_generation::*;
 use models::*;
 use observations::*;
+use projects::*;
 use providers::*;
 use settings::*;
 use stats::*;
@@ -683,5 +755,15 @@ use status::*;
 use updates::*;
 use web::*;
 
+#[cfg(test)]
+mod history_recall_mcp_cutover_tests;
+#[cfg(test)]
+mod project_features_tests;
+#[cfg(test)]
+mod project_observability_tests;
+#[cfg(test)]
+mod project_redaction_tests;
+#[cfg(test)]
+mod projects_tests;
 #[cfg(test)]
 mod tests;

@@ -365,19 +365,34 @@ function handleToggleEnabled(
         {/if}
 
         {#if !isWorker}
+          {@const selectedProvider = allProviders.find((provider) => provider.id === target.providerId)}
           <Field.Group class="grid gap-4 sm:grid-cols-2">
             <Field.Field>
               <Field.Label for={`target-provider-${target.key}`}>{m.common_model_service()}</Field.Label>
               <SearchCombobox
                 id={`target-provider-${target.key}`}
                 value={target.providerId}
-                options={providers.map((provider) => ({ value: provider.id, label: provider.name }))}
-                selectedLabel={allProviders.find((provider) => provider.id === target.providerId)?.name}
+                options={providers.map((provider) => ({
+                  value: provider.id,
+                  label: provider.name,
+                  detail: provider.is_enabled ? undefined : m.common_disabled_status(),
+                  keywords: provider.is_enabled ? undefined : [m.common_disabled_status()],
+                }))}
+                selectedLabel={selectedProvider?.name}
                 placeholder={m.model_editor_choose_model_service()}
                 emptyText={m.common_no_matching_providers()}
                 ariaLabel={m.model_editor_destination_value_model_service({ index: index + 1 })}
                 disabled={providers.length === 0}
                 onValueChange={(value: string) => void onChangeProvider(target, value)} />
+              {#if selectedProvider && !selectedProvider.is_enabled}
+                <div data-slot="target-provider-disabled-notice" class="pt-0.5">
+                  <StatusIndicator
+                    compact
+                    tone="neutral"
+                    class="items-start whitespace-normal [&_.route-status__mark]:mt-[0.35rem]"
+                    label={m.model_editor_provider_disabled_notice()} />
+                </div>
+              {/if}
               {#if !purpose}
                 <p class="text-sm text-warning" role="status">{m.route_purpose_select_first()}</p>
               {:else if providers.length === 0}
@@ -466,7 +481,7 @@ function handleToggleEnabled(
               <p class="text-sm font-medium text-foreground">{m.model_editor_no_workers_registered()}</p>
               <p class="text-xs text-muted-foreground">{m.model_editor_no_workers_hint()}</p>
               {#if allowWorkers}
-                <Button href="/workers" variant="outline" size="sm">
+                <Button href="/admin/workers" variant="outline" size="sm">
                   {m.model_editor_manage_workers()}
                 </Button>
               {/if}

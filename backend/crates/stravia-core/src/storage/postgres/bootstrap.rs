@@ -37,7 +37,8 @@ pub(super) async fn pg_table_exists(
 
 pub(super) fn provider_select(suffix: Option<&str>) -> String {
     let mut sql = String::from(
-        "SELECT id, name, vendor, protocol, base_url, preset_key, channel, models_source, static_models, api_key, adapter_credentials, vendor_options, auth_mode, proxy_mode, last_test_success, to_char(last_test_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS last_test_at, is_enabled, credential_status, to_char(credential_invalid_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS credential_invalid_at, revision, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS created_at, to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS updated_at FROM providers",
+        "SELECT id, name, vendor, protocol, base_url, preset_key, channel, models_source, static_models, api_key, adapter_credentials, vendor_options, auth_mode, proxy_mode, last_test_success, to_char(last_test_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS last_test_at, is_enabled, credential_status, to_char(credential_invalid_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS credential_invalid_at, revision, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS created_at, to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS updated_at, \
+         (SELECT basis FROM provider_cost_plans WHERE provider_id = providers.id ORDER BY effective_from DESC, id DESC LIMIT 1) AS latest_basis FROM providers",
     );
     if let Some(suffix) = suffix {
         sql.push(' ');
@@ -50,7 +51,7 @@ pub(super) fn provider_select(suffix: Option<&str>) -> String {
 
 pub(super) fn api_key_select(suffix: Option<&str>) -> String {
     let mut sql = String::from(
-        "SELECT id, token, name, rpm_limit, spend_limit_nanos, is_enabled, mcp_access_enabled, transparent_injection_enabled, transparent_injections, to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS expires_at, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS created_at, to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS updated_at, allow_all_models FROM api_keys",
+        "SELECT id, token, name, project_id, rpm_limit, spend_limit_nanos, is_enabled, transparent_injection_enabled, history_recall_enabled, to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS expires_at, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS created_at, to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS updated_at FROM api_keys",
     );
     if let Some(suffix) = suffix {
         sql.push(' ');
@@ -59,26 +60,6 @@ pub(super) fn api_key_select(suffix: Option<&str>) -> String {
         sql.push_str(" ORDER BY created_at DESC");
     }
     sql
-}
-
-pub(super) fn api_key_with_bindings(row: ApiKey, model_ids: Vec<String>) -> ApiKeyWithBindings {
-    ApiKeyWithBindings {
-        id: row.id,
-        token: row.token,
-        name: row.name,
-        rpm_limit: row.rpm_limit,
-        spend_limit_nanos: row.spend_limit_nanos,
-        spend: crate::storage::traits::ApiKeySpend::default(),
-        is_enabled: row.is_enabled,
-        mcp_access_enabled: row.mcp_access_enabled,
-        transparent_injection_enabled: row.transparent_injection_enabled,
-        transparent_injections: row.transparent_injections,
-        expires_at: row.expires_at,
-        created_at: row.created_at,
-        updated_at: row.updated_at,
-        allow_all_models: row.allow_all_models,
-        model_ids,
-    }
 }
 
 pub(super) fn normalize_provider_vendor(vendor: Option<&str>) -> Option<String> {

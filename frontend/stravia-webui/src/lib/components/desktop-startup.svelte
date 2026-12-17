@@ -1,4 +1,5 @@
 <script lang="ts">
+import RoutePage from '#lib/components/route-page.svelte'
 import AlertTriangleIcon from '@lucide/svelte/icons/alert-triangle'
 import CopyIcon from '@lucide/svelte/icons/copy'
 import FileTextIcon from '@lucide/svelte/icons/file-text'
@@ -169,12 +170,12 @@ onMount(() => {
   data-status={startup.status}>
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <header
-    class="relative z-40 flex h-10 shrink-0 select-none items-stretch bg-(--shell-chrome-bg)"
+    class="relative z-40 flex h-(--shell-titlebar-height) shrink-0 select-none items-stretch bg-(--shell-chrome-bg)"
     onmousedown={(event) => windowChrome.startDrag(event)}
     ondblclick={(event) => windowChrome.toggleMaximize(event)}>
     <div
       class={[
-        'flex min-w-0 items-center gap-2 px-2 transition-[padding] duration-200 ease-[cubic-bezier(0.2,0,0,1)]',
+        'flex min-w-0 items-center gap-2 px-(--shell-gutter) transition-[padding] duration-200 ease-[cubic-bezier(0.2,0,0,1)]',
         showNativeTrafficLights ? 'ps-20' : '',
       ]}
       aria-label="Stravia 观策行">
@@ -197,7 +198,7 @@ onMount(() => {
 
   <div
     class="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden after:pointer-events-none after:absolute after:inset-0 after:z-30 after:shadow-[inset_0_1px_0_0_var(--shell-main-border)]">
-    <main class="grid min-h-0 min-w-0 flex-1 grid-cols-1 overflow-y-auto bg-background p-4 sm:p-8">
+    <RoutePage variant="standalone" class="flex-1 overflow-y-auto">
       <section class="m-auto flex w-full min-w-0 max-w-2xl flex-col gap-6" aria-labelledby="desktop-startup-title">
         {#if startup.status === 'starting'}
           <div class="flex items-center gap-4">
@@ -296,6 +297,6 @@ onMount(() => {
           </p>
         {/if}
       </section>
-    </main>
+    </RoutePage>
   </div>
 </div>

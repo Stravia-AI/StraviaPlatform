@@ -249,10 +249,10 @@ pub enum AuthSessionStatusData {
 }
 
 #[derive(Clone)]
-pub(crate) struct VendorAuthSessionRuntime {
-    pub(crate) scope: Arc<VendorSessionScope>,
-    pub(crate) cancellation: CancellationToken,
-    pub(crate) publication: Arc<tokio::sync::Mutex<Option<crate::plugin::VendorPublicationFence>>>,
+pub struct VendorAuthSessionRuntime {
+    pub scope: Arc<VendorSessionScope>,
+    pub cancellation: CancellationToken,
+    pub publication: Arc<tokio::sync::Mutex<Option<crate::plugin::VendorPublicationFence>>>,
 }
 
 impl std::fmt::Debug for VendorAuthSessionRuntime {
@@ -293,7 +293,7 @@ pub struct AuthSession {
     pub created_at: String,
     pub updated_at: String,
     #[serde(skip)]
-    pub(crate) vendor_runtime: Option<Arc<VendorAuthSessionRuntime>>,
+    pub vendor_runtime: Option<Arc<VendorAuthSessionRuntime>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

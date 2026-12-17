@@ -46,6 +46,36 @@ pub(crate) use turn_lineage::{
     SealedTurnLineage, TurnLineage, TurnLineageError,
 };
 pub(crate) use window::{SourceHistoryProof, VirtualWindow};
+
+impl stravia_observation::seam::GenerationCommitFenceHandle for GenerationCommitFence {
+    fn resolve(self: Box<Self>) {
+        (*self).resolve();
+    }
+}
+
+#[async_trait]
+impl stravia_observation::seam::AncestorHistorySource for GenerationChain {
+    async fn visit_ancestor_client_items(
+        &self,
+        principal: &Principal,
+        node: &str,
+        workspace: &mut Option<stravia_observation::seam::AncestorVisitWorkspace>,
+        visit: &mut (dyn for<'a> FnMut(&'a str, &'a [Cow<'a, AiItem>], usize) + Send),
+    ) -> anyhow::Result<bool> {
+        let mut typed = workspace
+            .take()
+            .and_then(|boxed| boxed.downcast::<GenerationDiscoveryWorkspace>().ok())
+            .map(|boxed| *boxed);
+        let result = self
+            .visit_ancestor_client_items(principal, node, &mut typed, |n, items, end| {
+                visit(n, items, end);
+            })
+            .await;
+        *workspace =
+            typed.map(|ws| Box::new(ws) as stravia_observation::seam::AncestorVisitWorkspace);
+        result
+    }
+}
 #[cfg(not(test))]
 use window::{history_boundary_candidate, project_history_boundaries};
 #[cfg(test)]
@@ -170,9 +200,23 @@ pub(super) fn owned_items(items: &[FrozenItem]) -> Vec<AiItem> {
 /// Context digest over owned or shared items. Folding the canonical per-item
 /// units keeps the exact persisted fingerprint contract.
 pub(super) fn history_context_hash_with_count<I: HistoryItem>(items: &[I]) -> ([u8; 32], usize) {
-    let mut digest = stravia_runtime_contract::protocol::ir::canonical::history_context_hash(&[]);
-    let mut count = 0;
-    for item in items {
+    history_context_hash_from_prefix(items, None)
+}
+
+fn history_context_hash_from_prefix<I: HistoryItem>(
+    items: &[I],
+    prefix: Option<(usize, [u8; 32], usize)>,
+) -> ([u8; 32], usize) {
+    let (start, mut digest, mut count) = prefix
+        .filter(|(len, _, _)| *len <= items.len())
+        .unwrap_or_else(|| {
+            (
+                0,
+                stravia_runtime_contract::protocol::ir::canonical::history_context_hash(&[]),
+                0,
+            )
+        });
+    for item in &items[start..] {
         let (next, units) =
             stravia_runtime_contract::protocol::ir::canonical::append_history_context_hash_with_count(
                 &digest,
@@ -207,8 +251,8 @@ pub(super) fn shared_inline_compaction_boundary(
 /// Test-only chain on a fresh migrated SQLite store; used by tests outside this
 /// module that need to construct a `GenerationChain` (e.g. Interaction
 /// Observation).
-#[cfg(test)]
-pub(crate) async fn test_chain() -> GenerationChain {
+#[cfg(any(test, feature = "test-support"))]
+pub async fn test_chain() -> GenerationChain {
     GenerationChain::from_turn_chain(
         std::sync::Arc::new(crate::turn_chain::test_store().await),
         None,
@@ -218,7 +262,7 @@ pub(crate) async fn test_chain() -> GenerationChain {
 }
 
 #[derive(Clone)]
-pub(crate) struct GenerationChain {
+pub struct GenerationChain {
     store: GenerationChainStore,
     pending_commits: PendingGenerationCommits,
     artifacts: Option<Arc<dyn stravia_runtime_contract::artifact::ArtifactStore>>,
@@ -282,6 +326,7 @@ pub(crate) struct GenerationChainWrite {
 #[derive(Clone)]
 struct ProviderHistoryContext {
     hash: [u8; 32],
+    controls: [u8; 32],
     items: usize,
     reasoning: stravia_runtime_contract::protocol::ir::ReasoningConfig,
 }
@@ -394,9 +439,9 @@ impl std::error::Error for PersistError {}
 /// The identifier is reused for all transport attempts of one ModelTurn.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct HistoryBoundaryCandidate {
-    pub id: uuid::Uuid,
+    pub id: String,
     pub window_id: uuid::Uuid,
-    pub source_admission_id: uuid::Uuid,
+    pub source_admission_id: String,
     pub source_item_gap: u64,
     pub source_unit_gap: u64,
     pub source_prefix_hash: [u8; 32],
@@ -427,13 +472,14 @@ pub(crate) struct UserPromptMetadata {
 
 pub(crate) struct PreparedCompactionInput {
     pub request: Arc<AiRequest>,
+    history_delta_start: Option<usize>,
     pub parent_id: Option<String>,
     pub root_id: Option<String>,
     pub has_new_user: bool,
     pub user_prompt_metadata: Option<UserPromptMetadata>,
     compact_prompt_counts: Option<(u64, u64)>,
     prompt_count_proven: bool,
-    pub atomic_parent_checkpoint_id: Option<uuid::Uuid>,
+    pub atomic_parent_checkpoint_id: Option<String>,
     source_window: Option<VirtualWindow>,
     source_logical_turn: Option<LogicalTurn>,
     pub has_matching_pending_tool_result: bool,
@@ -668,7 +714,7 @@ impl GenerationChain {
                 write.parent.compaction_input_range.as_ref(),
             )
         };
-        let atomic_parent_checkpoint_id = write.parent.parent_atomic_checkpoint_id;
+        let atomic_parent_checkpoint_id = write.parent.parent_atomic_checkpoint_id.clone();
         let source_window = if write.window_proof_missing {
             None
         } else if let Some(boundary) = write.pending_window_boundary.as_ref() {
@@ -700,8 +746,28 @@ impl GenerationChain {
         };
         let parent_target = write.parent_target();
         let discovery_workspace = write.take_discovery_workspace();
+        let suffix_start = |delta: &[AiItem]| {
+            write
+                .request
+                .items
+                .len()
+                .checked_sub(delta.len())
+                .filter(|start| {
+                    admission::same_item_positions(&write.request.items[*start..], delta)
+                })
+        };
+        let history_delta_start = suffix_start(&write.request_delta.items).or_else(|| {
+            // 过滤旧历史后可能仍有原始 leading control；只有双方确为同一载体
+            // 才可跳过它。新根或新加入的 developer 历史仍由原始后缀覆盖。
+            let control = project::canonical_instructions(&write.request)?;
+            if project::canonical_instructions(&write.request_delta) != Some(control) {
+                return None;
+            }
+            suffix_start(&write.request_delta.items[1..])
+        });
         Ok(PreparedCompactionInput {
             request: write.request,
+            history_delta_start,
             parent_id,
             root_id,
             has_new_user,
@@ -1140,7 +1206,7 @@ impl GenerationChain {
                 if parent.parent_virtual_window.is_none() && native.source_history.is_some() {
                     parent.parent_virtual_window = native.source_window;
                 }
-                if let Some(checkpoint) = native.atomic_checkpoint_id {
+                if let Some(checkpoint) = native.atomic_checkpoint_id.clone() {
                     parent.parent_atomic_checkpoint_id = Some(checkpoint);
                 }
                 if let Some(turn) = native.logical_turn {
@@ -1279,7 +1345,8 @@ impl GenerationChain {
             .map_err(|_| BeginError::CompactionUnavailable)?;
         if write.parent.parent_id.as_deref() == Some(source_id.as_str()) {
             if write.parent.parent_atomic_checkpoint_id.is_some() {
-                parent.parent_atomic_checkpoint_id = write.parent.parent_atomic_checkpoint_id;
+                parent.parent_atomic_checkpoint_id =
+                    write.parent.parent_atomic_checkpoint_id.clone();
             }
             if write.parent.parent_logical_turn.is_some() {
                 parent.parent_logical_turn = write.parent.parent_logical_turn;
@@ -1385,7 +1452,7 @@ struct GenerationChainState {
     #[serde(default)]
     prompt_zero_proven: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    atomic_checkpoint_id: Option<uuid::Uuid>,
+    atomic_checkpoint_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     virtual_window: Option<VirtualWindow>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1535,7 +1602,7 @@ struct ActiveGenerationChain {
     parent_prompt_admission_id: Option<String>,
     parent_prompt_metadata: Option<UserPromptMetadata>,
     parent_prompt_zero_proven: bool,
-    parent_atomic_checkpoint_id: Option<uuid::Uuid>,
+    parent_atomic_checkpoint_id: Option<String>,
     parent_virtual_window: Option<VirtualWindow>,
     parent_logical_turn: Option<LogicalTurn>,
     ordinal_delta_unproven: bool,
@@ -1669,20 +1736,7 @@ impl ClientHistoryState {
         cached_controls: Option<[u8; 32]>,
         cached_prefix: Option<(usize, [u8; 32], usize)>,
     ) -> (Self, usize) {
-        let (context, units) = match cached_prefix {
-            Some((prefix_len, mut digest, mut count)) if prefix_len <= items.len() => {
-                for item in &items[prefix_len..] {
-                    let (next, added) = stravia_runtime_contract::protocol::ir::canonical::append_history_context_hash_with_count(
-                        &digest,
-                        item.history_item(),
-                    );
-                    digest = next;
-                    count += added;
-                }
-                (digest, count)
-            }
-            _ => history_context_hash_with_count(items),
-        };
+        let (context, units) = history_context_hash_from_prefix(items, cached_prefix);
         let controls_hash = cached_controls.unwrap_or_else(|| {
             stravia_runtime_contract::protocol::ir::canonical::history_request_controls_hash(
                 request,
@@ -1854,8 +1908,19 @@ impl EffectiveRequestConfig {
             frequency_penalty => FrequencyPenalty);
         inherit_option(&mut request.generation.seed, &self.generation.seed);
         inherit_option(&mut request.generation.stop, &self.generation.stop);
-        inherit_option(&mut request.tools, &self.tools);
-        inherit_option(&mut request.tool_choice, &self.tool_choice);
+        // 协议的 tools 是一份声明，解码后才分为普通工具和原生工具。替换其中
+        // 任一类时，另一类和父轮强制选择都不能从旧列表复活。
+        if request.tools.is_none()
+            && request.parameters.native_tools.is_empty()
+            && !request.parameters.resets(ParameterReset::NativeTools)
+        {
+            request.tools.clone_from(&self.tools);
+            request
+                .parameters
+                .native_tools
+                .clone_from(&self.parameters.native_tools);
+            inherit_option(&mut request.tool_choice, &self.tool_choice);
+        }
         if !request.parameters.resets(ParameterReset::ParallelToolCalls) {
             inherit_option(&mut request.parallel_tool_calls, &self.parallel_tool_calls);
         }
@@ -1938,9 +2003,6 @@ fn inherit_parameters(
         inherit_option(&mut current.cache.retention, &parent.cache.retention);
     }
     // 留存、预热与续接身份只属于本轮请求，不能作为父请求的生成默认值继承。
-    if !current.resets(ParameterReset::NativeTools) && current.native_tools.is_empty() {
-        current.native_tools.clone_from(&parent.native_tools);
-    }
     // 重置只阻止本轮继承，不能成为后续请求的默认值。
 }
 

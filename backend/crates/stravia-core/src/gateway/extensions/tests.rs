@@ -75,21 +75,22 @@ async fn external_search_binding_uses_public_route_name_and_respects_enabled_sta
         .expect("Model");
     let key = admin
         .create_api_key(CreateApiKey {
+            project_id: None,
             key: None,
             name: "Search binding fixture".into(),
             rpm_limit: None,
             expires_at: None,
-            mcp_access_enabled: true,
+            history_recall_enabled: false,
             transparent_injection_enabled: false,
-            transparent_injections: Default::default(),
-            allow_all_models: None,
-            model_ids: Vec::new(),
+            spend_reset_policy: None,
             spend_limit: None,
         })
         .await
         .expect("API key without inference model bindings");
     let principal = Principal::new(key.id);
-    let authorizer = GatewayWebSearchAuthorizer { gateway };
+    let authorizer = GatewayWebSearchAuthorizer {
+        gateway: gateway.clone(),
+    };
 
     authorizer
         .authorize(

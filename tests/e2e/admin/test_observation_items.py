@@ -17,10 +17,12 @@ from urllib.parse import urlparse
 import pytest
 
 from tests.common.helpers import (
+    create_scoped_project,
     download_observation_bundle,
     http_bytes,
     http_request,
     observation_bundle_events,
+    responses_websocket_completed,
 )
 from tests.common.observation_contents import input_text
 from tests.e2e.admin.test_observations import (
@@ -235,7 +237,7 @@ def _create_media_route(env: dict[str, Any], name: str) -> tuple[str, str]:
     status, body = http_request(
         "POST",
         f"{env['admin']}/api/v1/api-keys",
-        payload={"name": f"{name}-key", "model_ids": [route_id]},
+        payload={"name": f"{name}-key", "project_id": create_scoped_project(env["admin"], env["auth"], [route_id])},
         headers=env["auth"],
     )
     assert status == 200, body
@@ -308,31 +310,6 @@ def _websocket_send(connection: socket.socket, payload: dict[str, Any]) -> None:
     connection.sendall(
         header + mask + bytes(value ^ mask[index % 4] for index, value in enumerate(body))
     )
-
-
-def _websocket_completed(connection: socket.socket) -> None:
-    def read_exact(size: int) -> bytes:
-        result = bytearray()
-        while len(result) < size:
-            chunk = connection.recv(size - len(result))
-            assert chunk, "WebSocket closed before response completed"
-            result.extend(chunk)
-        return bytes(result)
-
-    while True:
-        opcode, size = read_exact(2)
-        assert not size & 0x80
-        size &= 0x7F
-        if size == 126:
-            size = struct.unpack("!H", read_exact(2))[0]
-        elif size == 127:
-            size = struct.unpack("!Q", read_exact(8))[0]
-        payload = read_exact(size)
-        assert opcode & 0xF == 1, payload
-        event = json.loads(payload)
-        assert event["type"] not in {"error", "response.failed"}, event
-        if event["type"] == "response.completed":
-            return
 
 
 def _duplicate_header_request(
@@ -905,7 +882,7 @@ def test_client_websocket_handshake_is_recorded_once_for_first_debug_run(
                     "input": [{"role": "user", "content": prompt}],
                 },
             )
-            _websocket_completed(connection)
+            responses_websocket_completed(connection)
             details.append(
                 _wait_for(
                     f"terminal WebSocket run for {prompt}",

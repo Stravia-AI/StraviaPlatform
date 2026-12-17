@@ -6,7 +6,7 @@ import PlusIcon from '@lucide/svelte/icons/plus'
 import UnlinkIcon from '@lucide/svelte/icons/unlink'
 import { toast } from 'svelte-sonner'
 
-import { admin, isResourceConflictError } from '#lib/admin-client.js'
+import { admin, invalidateRouteCatalogs, isResourceConflictError } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { effectiveModelDisplayName, logicalModelSecondaryId } from '#lib/logical-model.js'
 import type { Route, WorkerTarget, WorkerTargetRuntimeStatus } from '#lib/types/route.js'
@@ -138,7 +138,7 @@ async function executeUnbind(ref: RouteReference, fromConflictRetry = false): Pr
       model: ref.target.model,
     })
     await Promise.all([
-      queryClient.invalidateQueries({ queryKey: ['models'] }),
+      invalidateRouteCatalogs(queryClient),
       queryClient.invalidateQueries({ queryKey: ['worker', worker.id] }),
       queryClient.invalidateQueries({ queryKey: ['workers'] }),
       queryClient.invalidateQueries({ queryKey: ['worker-models', worker.id] }),
@@ -169,7 +169,7 @@ async function executeUnbind(ref: RouteReference, fromConflictRetry = false): Pr
   <div class="route-section-header">
     <h2 id="worker-routes-heading" class="route-section-title">{m.workers_tab_routes()}</h2>
     <div class="flex flex-wrap items-center gap-2">
-      <Button variant="outline" size="sm" href={resolve('/models/new')}>
+      <Button variant="outline" size="sm" href={resolve('admin/models/new')}>
         <PlusIcon data-icon="inline-start" />{m.workers_routes_new_route()}
       </Button>
       <Button size="sm" onclick={openBindDialog}>
@@ -191,7 +191,7 @@ async function executeUnbind(ref: RouteReference, fromConflictRetry = false): Pr
       <p class="text-sm text-muted-foreground">{m.workers_routes_empty()}</p>
       <div class="flex flex-wrap items-center justify-center gap-2">
         <Button variant="outline" size="sm" onclick={openBindDialog}>{m.workers_routes_bind_action()}</Button>
-        <Button variant="outline" size="sm" href={resolve('/models/new')}>{m.workers_routes_new_route()}</Button>
+        <Button variant="outline" size="sm" href={resolve('admin/models/new')}>{m.workers_routes_new_route()}</Button>
       </div>
     </div>
   {:else}
@@ -221,7 +221,9 @@ async function executeUnbind(ref: RouteReference, fromConflictRetry = false): Pr
             <span class="block text-xs text-muted-foreground @min-[48rem]/worker-routes:hidden">
               {m.providers_route_client_model()}
             </span>
-            <a class="block font-medium hover:underline" href={resolve('/models/[id]', { id: ref.route.model_id })}>
+            <a
+              class="block font-medium hover:underline"
+              href={resolve(`admin/models/${encodeURIComponent(ref.route.model_id)}`)}>
               <span class="block break-words">{effectiveModelDisplayName(ref.route)}</span>
               {#if logicalModelSecondaryId(ref.route)}
                 <span class="block font-technical text-xs font-normal break-all text-muted-foreground">

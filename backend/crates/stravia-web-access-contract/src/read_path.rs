@@ -6,13 +6,13 @@
 //!
 //! 支持的 path 形式：
 //! - `stravia://search`：搜索；搜索文本放在 `question`，`allowed_domains` 限定最终来源。
-//! - `stravia://turns/<28 lowercase>`：续接上一轮；问题放在 `question`，附加媒体放在 `attachments`，
+//! - `stravia://turns/<turn-id>`：续接上一轮（7 词紧凑词表 CamelCase ID，短期双读旧 28 位小写 ID）；问题放在 `question`，附加媒体放在 `attachments`，
 //!   域名限制放在 `allowed_domains`。解析器不知道 turn 的类型，两者由 core 在查明类型后校验。
-//! - `stravia://turns/<28 lowercase>/sources/<ordinal>[选择器]`：读取已有搜索轮中第 `ordinal`
+//! - `stravia://turns/<turn-id>/sources/<ordinal>[选择器]`：读取已有搜索轮中第 `ordinal`
 //!   （1-based，无前导零）条来源指向的公网资源；接受与公网资源相同的选择器与 `question`，
 //!   归属与存在性由 core 按当前 Principal 校验。
-//! - `stravia://tool-executions/<28 lowercase>`：观察已有执行；等待秒数放在 `wait`。
-//! - `stravia://artifacts/<55 lowercase>[选择器]`：Artifact 资源。
+//! - `stravia://tool-executions/<id>`：观察已有执行；等待秒数放在 `wait`。
+//! - `stravia://artifacts/<artifact-id>[选择器]`：Artifact 资源（7 词紧凑词表 CamelCase ID，短期双读旧 55 位小写摘要 ID）。
 //! - `http(s)://…[选择器]`：公网资源。
 //! - `stravia://history/…[选择器]`：历史回看的目录、交互转录与工具文件（[`HistoryNode`]）；
 //!   根目录、链路目录和转录接受 `question` 在该范围内检索，工具文件不接受；选择器只有行范围（仅文件）与 `cursor=`，
@@ -20,7 +20,7 @@
 //!
 //! 资源路径与历史路径接受选择器，从 path 末尾按 `:` 自右向左剥离：
 //! `raw`、`download`、`cursor=<base64url>`，以及行范围 `N`、`N-M`、`N+K`、`-K`
-//! （逗号分隔多段）。剥离有“底线”：Artifact 的底线是 55 位 id 结束处；HTTP(S) 的
+//! （逗号分隔多段）。剥离有“底线”：Artifact 的底线是 `stravia://artifacts/` 前缀结束处；HTTP(S) 的
 //! 底线是 authority 结束处，即 `scheme://` 之后第一个 `/`、`?` 或 `#`。没有该字符时
 //! 不剥离，因此 `https://host:8080` 里的 `:8080` 是端口。token 严格符合语法才剥离，
 //! 否则停止，剩余部分按字面作为地址。源 URL 本身以选择器形态结尾时，把那个 `:`
@@ -56,7 +56,9 @@ const HISTORY_SCHEME_PATH: &str = "stravia://history";
 const MAX_HISTORY_ID_LEN: usize = 64;
 /// 旧 HTTP(S) 工具选项所在的保留 fragment 前缀。
 const LEGACY_OPTIONS_FRAGMENT_PREFIX: &str = "stravia?";
+#[cfg(test)]
 const TURN_ID_LEN: usize = 28;
+#[cfg(test)]
 const ARTIFACT_DIGEST_LEN: usize = 55;
 
 /// StraviaRead 工具的全部输入。
@@ -311,17 +313,17 @@ pub enum ReadPathError {
     InvalidArtifactReference { reason: &'static str },
     /// Turn 引用不是精确的稳定 URI。
     #[error(
-        "invalid Turn Reference; use exactly `stravia://turns/<turn-id>` with a 28-character lowercase id"
+        "invalid Turn Reference; use exactly `stravia://turns/<turn-id>` with a valid turn id"
     )]
     InvalidTurnReference,
     /// Search Source 引用不是精确的稳定 URI 或序号非法。
     #[error(
-        "invalid Search Source Reference; use `stravia://turns/<turn-id>/sources/<n>` with a 28-character lowercase id and a 1-based source number"
+        "invalid Search Source Reference; use `stravia://turns/<turn-id>/sources/<n>` with a valid turn id and a 1-based source number"
     )]
     InvalidSearchSourceReference,
     /// Tool Execution 引用不是精确的稳定 URI。
     #[error(
-        "invalid Tool Execution Reference; use exactly `stravia://tool-executions/<id>` with a 28-character lowercase id"
+        "invalid Tool Execution Reference; use exactly `stravia://tool-executions/<id>` with a valid tool execution id"
     )]
     InvalidToolExecutionReference,
     /// 同一种选择器出现多次。
@@ -701,11 +703,11 @@ fn parse_artifact(fields: &PresentFields, path: &str) -> Result<ReadTarget, Read
     if path.contains('?') || path.contains('#') {
         return Err(ReadPathError::LegacyOptionsSyntax);
     }
-    let floor = ARTIFACT_REFERENCE_PREFIX.len() + ARTIFACT_DIGEST_LEN;
+    let floor = ARTIFACT_REFERENCE_PREFIX.len();
     let (url, selectors) = split_selectors(path, Some(floor))?;
     if !is_artifact_reference(&url) {
         return Err(ReadPathError::InvalidArtifactReference {
-            reason: "identity must be exactly 55 lowercase ASCII letters after `stravia://artifacts/`; append options as `:` selectors such as :raw, :download or :1-50",
+            reason: "identity must be a valid artifact ID after `stravia://artifacts/`; append options as `:` selectors such as :raw, :download or :1-50",
         });
     }
     reject_resource_fields(fields)?;
@@ -1046,16 +1048,13 @@ fn is_attachment(attachment: &str) -> bool {
 }
 
 fn is_stable_id(id: &str) -> bool {
-    id.len() == TURN_ID_LEN && id.bytes().all(|byte| byte.is_ascii_lowercase())
+    stravia_runtime_contract::identifier::is_accepted_llm_id(id)
 }
 
-/// 校验裸 Artifact 身份：完整 SHA-256 的 55 位小写 base26 编码。
+/// 校验裸 Artifact 身份：新 7 词紧凑 CamelCase ID 或短期双读的旧 55 位小写 base26 编码。
 fn is_artifact_reference(url: &str) -> bool {
     url.strip_prefix(ARTIFACT_REFERENCE_PREFIX)
-        .is_some_and(|identity| {
-            identity.len() == ARTIFACT_DIGEST_LEN
-                && identity.bytes().all(|byte| byte.is_ascii_lowercase())
-        })
+        .is_some_and(stravia_runtime_contract::identifier::is_accepted_artifact_id)
 }
 
 fn validate_http_url(url: &str) -> Result<(), ReadPathError> {

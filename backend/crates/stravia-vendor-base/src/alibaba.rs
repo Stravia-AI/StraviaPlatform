@@ -1,12 +1,12 @@
 use std::collections::BTreeSet;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use serde_json::{Value, json};
+use serde_json::Value;
 use stravia_protocol_contract::protocol::ir::{AiErrorKind, Usage};
 use stravia_vendor_common::common;
 use stravia_vendor_sdk::{
-    Capability, DiscoverResponse, DiscoveredModel, ErrorKind, GuestHost, MediaArtifact,
-    MediaImageAspectRatio, MediaImageRequest, MediaImageResolution, MediaImageResponse,
+    Capability, DiscoverResponse, ErrorKind, GuestHost, MediaArtifact, MediaImageAspectRatio,
+    MediaImageBackground, MediaImageRequest, MediaImageResolution, MediaImageResponse,
     OriginDeclaration, OriginHost, PluginError, ProviderDescriptor, ProviderSnapshot,
     read_http_body,
 };
@@ -18,7 +18,26 @@ const REQUEST_LIMIT: usize = 64 * 1024 * 1024;
 const REFERENCE_LIMIT: usize = 20 * 1024 * 1024;
 const IMAGE_LIMIT: usize = 32 * 1024 * 1024;
 const RESPONSE_LIMIT: usize = IMAGE_LIMIT.div_ceil(3) * 4 + 2 * 1024 * 1024;
-const MAX_REFERENCES: usize = 10;
+// Exact IDs only: regional DashScope APIs, not unrelated Wan video/edit endpoints.
+// https://help.aliyun.com/zh/model-studio/qwen-image-generation-and-editing-api-reference
+// https://help.aliyun.com/zh/model-studio/qwen-image-edit-api
+// https://help.aliyun.com/zh/model-studio/wan-image-generation-and-editing-api-reference
+// https://help.aliyun.com/zh/model-studio/wan-image-generation-api-reference
+const IMAGE_REFERENCE_LIMITS: &[(&str, usize)] = &[
+    ("qwen-image-3.0-pro", 3),
+    ("qwen-image-3.0", 3),
+    ("qwen-image-2.1-pro", 10),
+    ("qwen-image-2.1-turbo", 10),
+    ("qwen-image-2.0-pro", 3),
+    ("qwen-image-2.0-pro-2026-06-22", 3),
+    ("qwen-image-2.0-pro-2026-04-22", 3),
+    ("qwen-image-2.0-pro-2026-03-03", 3),
+    ("qwen-image-2.0", 3),
+    ("qwen-image-2.0-2026-03-03", 3),
+    ("wan2.7-image-pro", 9),
+    ("wan2.7-image", 9),
+    ("wan2.6-image", 4),
+];
 
 /// DashScope generated image URLs are hosted on Alibaba Cloud OSS buckets such as
 /// `dashscope-a717.oss-accelerate.aliyuncs.com` or `dashscope-result-bj.oss-cn-beijing.aliyuncs.com`.
@@ -35,6 +54,11 @@ pub(crate) fn configure_descriptor(descriptor: &mut ProviderDescriptor) {
     if !supports(&descriptor.provider_id) {
         return;
     }
+    descriptor.image_reference_limits.extend(
+        IMAGE_REFERENCE_LIMITS
+            .iter()
+            .map(|&(model, limit)| (model.to_owned(), limit)),
+    );
     if let Some(channel) = descriptor.channels.iter_mut().find(|c| c.id == "default") {
         channel.capabilities.insert(Capability::MediaImage);
         descriptor.capabilities.insert(Capability::MediaImage);
@@ -354,63 +378,13 @@ fn ensure_existing_image_capabilities(response: &mut DiscoverResponse) {
 
 fn merge_models(response: &mut DiscoverResponse, models: &[ImageModelEntry], restricted: bool) {
     for entry in models {
-        let edit = entry.supports_image_input;
-        if let Some(model) = response.models.iter_mut().find(|m| m.id == entry.id) {
-            crate::add_media_image_capability(model);
-            let modalities = model
-                .metadata
-                .entry("modalities".into())
-                .or_insert_with(|| json!({}));
-            if !modalities.is_object() {
-                *modalities = json!({});
-            }
-            for (key, additions) in [
-                (
-                    "input",
-                    if edit {
-                        vec!["text", "image"]
-                    } else {
-                        vec!["text"]
-                    },
-                ),
-                ("output", vec!["image"]),
-            ] {
-                let field = modalities
-                    .as_object_mut()
-                    .unwrap()
-                    .entry(key)
-                    .or_insert_with(|| json!([]));
-                if !field.is_array() {
-                    *field = json!([]);
-                }
-                let array = field.as_array_mut().unwrap();
-                if key == "input" && !edit {
-                    array.retain(|value| value.as_str() != Some("image"));
-                }
-                for addition in additions {
-                    if !array.iter().any(|v| v.as_str() == Some(addition)) {
-                        array.push(json!(addition));
-                    }
-                }
-            }
-        } else if !restricted && response.next_cursor.is_none() {
-            response.models.push(DiscoveredModel {
-                id: entry.id.clone(),
-                display_name: entry.display_name.clone(),
-                family: None,
-                selector: Some(entry.id.clone()),
-                capabilities: vec!["media_image".into()],
-                metadata: [(
-                    "modalities".into(),
-                    json!({
-                        "input": if edit { vec!["text", "image"] } else { vec!["text"] },
-                        "output": ["image"]
-                    }),
-                )]
-                .into_iter()
-                .collect(),
-            });
-        }
+        crate::image_models::merge_entry(
+            response,
+            &entry.id,
+            &entry.display_name,
+            entry.supports_image_input,
+            restricted,
+        );
     }
 }
 
@@ -419,16 +393,22 @@ pub(crate) fn generate(
     provider: &ProviderSnapshot,
     request: MediaImageRequest,
 ) -> Result<MediaImageResponse, PluginError> {
-    let model = provider
+    let selector = provider
         .model_metadata
         .as_ref()
         .and_then(|m| m.selector.as_deref())
-        .filter(|s| !s.trim().is_empty())
-        .or(provider.model.as_deref().filter(|s| !s.trim().is_empty()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let model = provider
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(selector)
         .ok_or_else(|| invalid("Alibaba image model is missing"))?;
     let key = api_key(provider)
         .ok_or_else(|| common::plugin_error(ErrorKind::Auth, "Alibaba apiKey is missing"))?;
-    let body = build_request(model, &request)?;
+    let body = build_request(model, selector, &request)?;
     let url = images_endpoint(&provider.base_url)?;
     let headers = crate::fields(vec![
         ("authorization".into(), format!("Bearer {key}")),
@@ -546,11 +526,15 @@ fn map_size(
             if is_wan26 {
                 return Some(match (tier, ratio) {
                     (MediaImageResolution::OneK, MediaImageAspectRatio::Square) => "1024*1024",
+                    (MediaImageResolution::OneK, MediaImageAspectRatio::Portrait2x3) => "832*1248",
+                    (MediaImageResolution::OneK, MediaImageAspectRatio::Landscape3x2) => "1248*832",
                     (MediaImageResolution::OneK, MediaImageAspectRatio::Portrait) => "864*1152",
                     (MediaImageResolution::OneK, MediaImageAspectRatio::Landscape) => "1152*864",
                     (MediaImageResolution::OneK, MediaImageAspectRatio::Tall) => "720*1280",
                     (MediaImageResolution::OneK, MediaImageAspectRatio::Wide) => "1280*720",
                     (_, MediaImageAspectRatio::Square) => "1280*1280",
+                    (_, MediaImageAspectRatio::Portrait2x3) => "1024*1536",
+                    (_, MediaImageAspectRatio::Landscape3x2) => "1536*1024",
                     (_, MediaImageAspectRatio::Portrait) => "1104*1472",
                     (_, MediaImageAspectRatio::Landscape) => "1472*1104",
                     (_, MediaImageAspectRatio::Tall) => "960*1696",
@@ -559,6 +543,8 @@ fn map_size(
             }
             Some(match (tier, ratio) {
                 (MediaImageResolution::OneK, MediaImageAspectRatio::Square) => "1024*1024",
+                (MediaImageResolution::OneK, MediaImageAspectRatio::Portrait2x3) => "832*1248",
+                (MediaImageResolution::OneK, MediaImageAspectRatio::Landscape3x2) => "1248*832",
                 (MediaImageResolution::OneK, MediaImageAspectRatio::Portrait) => "864*1152",
                 (MediaImageResolution::OneK, MediaImageAspectRatio::Landscape) => "1152*864",
                 (MediaImageResolution::OneK, MediaImageAspectRatio::Tall) if is_wan27 => "768*1344",
@@ -566,11 +552,15 @@ fn map_size(
                 (MediaImageResolution::OneK, MediaImageAspectRatio::Tall) => "720*1280",
                 (MediaImageResolution::OneK, MediaImageAspectRatio::Wide) => "1280*720",
                 (MediaImageResolution::TwoK, MediaImageAspectRatio::Square) => "2048*2048",
+                (MediaImageResolution::TwoK, MediaImageAspectRatio::Portrait2x3) => "1664*2496",
+                (MediaImageResolution::TwoK, MediaImageAspectRatio::Landscape3x2) => "2496*1664",
                 (MediaImageResolution::TwoK, MediaImageAspectRatio::Portrait) => "1728*2304",
                 (MediaImageResolution::TwoK, MediaImageAspectRatio::Landscape) => "2304*1728",
                 (MediaImageResolution::TwoK, MediaImageAspectRatio::Tall) => "1440*2560",
                 (MediaImageResolution::TwoK, MediaImageAspectRatio::Wide) => "2560*1440",
                 (MediaImageResolution::FourK, MediaImageAspectRatio::Square) => "4096*4096",
+                (MediaImageResolution::FourK, MediaImageAspectRatio::Portrait2x3) => "3328*4992",
+                (MediaImageResolution::FourK, MediaImageAspectRatio::Landscape3x2) => "4992*3328",
                 (MediaImageResolution::FourK, MediaImageAspectRatio::Portrait) => "3456*4608",
                 (MediaImageResolution::FourK, MediaImageAspectRatio::Landscape) => "4608*3456",
                 (MediaImageResolution::FourK, MediaImageAspectRatio::Tall) => "2880*5120",
@@ -580,12 +570,30 @@ fn map_size(
     }
 }
 
-fn build_request(model: &str, request: &MediaImageRequest) -> Result<Vec<u8>, PluginError> {
+fn build_request(
+    model: &str,
+    selector: Option<&str>,
+    request: &MediaImageRequest,
+) -> Result<Vec<u8>, PluginError> {
     if request.prompt.trim().is_empty() {
         return Err(invalid("Alibaba image prompt is empty"));
     }
-    if request.references.len() > MAX_REFERENCES {
-        return Err(invalid("Alibaba allows at most 10 reference images"));
+    if request.background == Some(MediaImageBackground::Transparent) {
+        return Err(common::plugin_error(
+            ErrorKind::Unsupported,
+            "Alibaba image generation does not support transparent background",
+        ));
+    }
+    let limit = stravia_vendor_sdk::resolve_image_reference_limit(model, selector, |model_id| {
+        IMAGE_REFERENCE_LIMITS
+            .iter()
+            .find_map(|&(id, limit)| (id == model_id).then_some(limit))
+    });
+    let model = selector.unwrap_or(model);
+    if request.references.len() > limit {
+        return Err(invalid(&format!(
+            "Image model {model} allows at most {limit} reference images"
+        )));
     }
     let mut content = Vec::with_capacity(request.references.len() + 1);
     let mut encoded_size = 0usize;
@@ -930,7 +938,58 @@ fn upstream(message: &str) -> PluginError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use stravia_vendor_sdk::MediaReference;
+
+    #[test]
+    fn image_reference_limits_enforce_exact_boundaries_before_send() {
+        for provider_id in [
+            "alibaba",
+            "alibaba-cn",
+            "alibaba-token-plan",
+            "alibaba-token-plan-cn",
+        ] {
+            for &(model, limit) in IMAGE_REFERENCE_LIMITS {
+                crate::tests::assert_image_reference_boundary(
+                    provider_id,
+                    model,
+                    None,
+                    limit,
+                    |selector, request| build_request(model, selector, request),
+                    generate,
+                );
+            }
+            for model in [
+                "qwen-image-3.0-future",
+                "qwen-image-edit-plus",
+                "wan2.7-image-future",
+            ] {
+                crate::tests::assert_image_reference_boundary(
+                    provider_id,
+                    model,
+                    None,
+                    5,
+                    |selector, request| build_request(model, selector, request),
+                    generate,
+                );
+            }
+            for (model, selector, limit) in [
+                ("custom-alias", Some("  qwen-image-2.1-pro  "), 10),
+                ("qwen-image-2.1-pro", Some("qwen-image-3.0-pro"), 3),
+                ("qwen-image-2.1-pro", Some("custom-deployment"), 10),
+                ("qwen-image-2.1-pro", Some("  "), 10),
+            ] {
+                crate::tests::assert_image_reference_boundary(
+                    provider_id,
+                    model,
+                    selector,
+                    limit,
+                    |selector, request| build_request(model, selector, request),
+                    generate,
+                );
+            }
+        }
+    }
 
     #[test]
     fn profile_support_excludes_coding_plan() {
@@ -1141,6 +1200,37 @@ mod tests {
             ),
             Some("1696*960")
         );
+        assert_eq!(
+            map_size(
+                "wan2.6-image",
+                Some(MediaImageAspectRatio::Portrait2x3),
+                Some(MediaImageResolution::TwoK),
+                false,
+            ),
+            Some("1024*1536")
+        );
+        assert_eq!(
+            map_size(
+                "qwen-image-3.0-pro",
+                Some(MediaImageAspectRatio::Landscape3x2),
+                Some(MediaImageResolution::TwoK),
+                false,
+            ),
+            Some("2496*1664")
+        );
+        let transparent = MediaImageRequest {
+            prompt: "transparent sticker".into(),
+            references: vec![],
+            aspect_ratio: None,
+            resolution: None,
+            background: Some(MediaImageBackground::Transparent),
+        };
+        assert!(matches!(
+            build_request("qwen-image-3.0-pro", None, &transparent)
+                .unwrap_err()
+                .kind,
+            ErrorKind::Unsupported
+        ));
     }
 
     #[test]
@@ -1150,9 +1240,11 @@ mod tests {
             references: vec![],
             aspect_ratio: None,
             resolution: None,
+            background: None,
         };
         let body: Value =
-            serde_json::from_slice(&build_request("qwen-image-3.0-pro", &plain).unwrap()).unwrap();
+            serde_json::from_slice(&build_request("qwen-image-3.0-pro", None, &plain).unwrap())
+                .unwrap();
         assert_eq!(
             body,
             json!({
@@ -1180,9 +1272,11 @@ mod tests {
             ],
             aspect_ratio: Some(MediaImageAspectRatio::Landscape),
             resolution: Some(MediaImageResolution::TwoK),
+            background: None,
         };
         let body: Value =
-            serde_json::from_slice(&build_request("wan2.7-image-pro", &edit).unwrap()).unwrap();
+            serde_json::from_slice(&build_request("wan2.7-image-pro", None, &edit).unwrap())
+                .unwrap();
         assert_eq!(
             body,
             json!({

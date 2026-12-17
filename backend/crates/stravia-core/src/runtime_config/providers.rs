@@ -1,8 +1,11 @@
-use std::collections::HashSet;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use async_trait::async_trait;
 
-use super::RuntimeConfig;
+use super::{Domain, Domains, RuntimeConfig};
 use crate::db::models::{
     AllowanceSuspensionState, CreateProviderRecord, Provider, ProviderCredentialVersion,
     UpdateProvider,
@@ -17,6 +20,7 @@ impl ProviderStore for RuntimeConfig {
 
     async fn get(&self, id: &str) -> anyhow::Result<Option<Provider>> {
         self.read(
+            Domain::Providers,
             |values| values.providers.get(id).cloned(),
             |values, provider| {
                 values.providers.insert(id.to_owned(), provider);
@@ -27,21 +31,23 @@ impl ProviderStore for RuntimeConfig {
     }
 
     async fn create(&self, input: CreateProviderRecord) -> anyhow::Result<Provider> {
-        let mutation = self.projection.begin();
+        let mutation = self.projection.begin_domains(Domains::PROVIDERS);
         let result = self.source.providers().create(input).await;
         mutation.finish();
         result
     }
 
     async fn update(&self, id: &str, input: UpdateProvider) -> anyhow::Result<Provider> {
-        let mutation = self.projection.begin();
+        let mutation = self
+            .projection
+            .begin_provider(Domains::PROVIDERS.union(Domains::INVALID_PROVIDERS), id);
         let result = self.source.providers().update(id, input).await;
         mutation.finish();
         result
     }
 
     async fn delete(&self, id: &str) -> anyhow::Result<()> {
-        let mutation = self.projection.begin();
+        let mutation = self.projection.begin_domains(Domains::ALL);
         let result = self.source.providers().delete(id).await;
         mutation.finish();
         result
@@ -60,7 +66,9 @@ impl ProviderStore for RuntimeConfig {
         expected: ProviderCredentialVersion,
         result: ProviderConnectionCheckWrite,
     ) -> anyhow::Result<bool> {
-        let mutation = self.projection.begin();
+        let mutation = self
+            .projection
+            .begin_provider(Domains::PROVIDERS, provider_id);
         let result = self
             .source
             .providers()
@@ -75,7 +83,9 @@ impl ProviderStore for RuntimeConfig {
         id: &str,
         expected: ProviderCredentialVersion,
     ) -> anyhow::Result<bool> {
-        let mutation = self.projection.begin();
+        let mutation = self
+            .projection
+            .begin_provider(Domains::PROVIDERS.union(Domains::INVALID_PROVIDERS), id);
         let result = self
             .source
             .providers()
@@ -86,7 +96,9 @@ impl ProviderStore for RuntimeConfig {
     }
 
     async fn clear_credential_invalid(&self, id: &str) -> anyhow::Result<()> {
-        let mutation = self.projection.begin();
+        let mutation = self
+            .projection
+            .begin_provider(Domains::PROVIDERS.union(Domains::INVALID_PROVIDERS), id);
         let result = self.source.providers().clear_credential_invalid(id).await;
         mutation.finish();
         result
@@ -94,6 +106,7 @@ impl ProviderStore for RuntimeConfig {
 
     async fn credential_invalid_provider_ids(&self) -> anyhow::Result<HashSet<String>> {
         self.read(
+            Domain::InvalidProviders,
             |values| values.invalid_providers.clone(),
             |values, providers| values.invalid_providers = Some(providers),
             || self.source.providers().credential_invalid_provider_ids(),
@@ -110,7 +123,7 @@ impl ProviderStore for RuntimeConfig {
         id: &str,
         keys: &[String],
     ) -> anyhow::Result<()> {
-        let mutation = self.projection.begin();
+        let mutation = self.projection.begin_provider(Domains::PROVIDERS, id);
         let result = self
             .source
             .providers()
@@ -127,7 +140,7 @@ impl ProviderStore for RuntimeConfig {
         state: &AllowanceSuspensionState,
         expected_guarded_keys: &[String],
     ) -> anyhow::Result<bool> {
-        let mutation = self.projection.begin();
+        let mutation = self.projection.begin_domains(Domains::SUSPENDED_PROVIDERS);
         let result = self
             .source
             .providers()
@@ -144,8 +157,19 @@ impl ProviderStore for RuntimeConfig {
         self.source.providers().allowance_suspension(id).await
     }
 
+    async fn list_allowance_suspensions(
+        &self,
+        provider_ids: &[String],
+    ) -> anyhow::Result<std::collections::HashMap<String, AllowanceSuspensionState>> {
+        self.source
+            .providers()
+            .list_allowance_suspensions(provider_ids)
+            .await
+    }
+
     async fn allowance_suspended_provider_ids(&self) -> anyhow::Result<HashSet<String>> {
         self.read(
+            Domain::SuspendedProviders,
             |values| values.suspended_providers.clone(),
             |values, providers| values.suspended_providers = Some(providers),
             || self.source.providers().allowance_suspended_provider_ids(),
@@ -153,12 +177,59 @@ impl ProviderStore for RuntimeConfig {
         .await
     }
 
+    async fn model_allowance_suspensions(
+        &self,
+    ) -> anyhow::Result<Arc<HashMap<String, HashMap<String, i64>>>> {
+        self.read(
+            Domain::Models,
+            |values| values.model_allowance_suspensions.clone(),
+            |values, states| values.model_allowance_suspensions = Some(states),
+            || self.source.providers().model_allowance_suspensions(),
+        )
+        .await
+    }
+
+    async fn record_model_allowance_suspension(
+        &self,
+        provider_id: &str,
+        model_id: &str,
+        observed_at_micros: i64,
+        until_ms: i64,
+    ) -> anyhow::Result<()> {
+        let mutation = self.projection.begin_provider(Domains::MODELS, provider_id);
+        let result = self
+            .source
+            .providers()
+            .record_model_allowance_suspension(provider_id, model_id, observed_at_micros, until_ms)
+            .await;
+        mutation.finish();
+        result
+    }
+
+    async fn clear_model_allowance_suspensions(
+        &self,
+        provider_id: &str,
+        model_id: Option<&str>,
+        observed_through_micros: i64,
+    ) -> anyhow::Result<()> {
+        let mutation = self.projection.begin_provider(Domains::MODELS, provider_id);
+        let result = self
+            .source
+            .providers()
+            .clear_model_allowance_suspensions(provider_id, model_id, observed_through_micros)
+            .await;
+        mutation.finish();
+        result
+    }
+
     async fn record_account_hold(
         &self,
         id: &str,
         evidence: &crate::db::models::ProviderAccountHoldEvidence,
     ) -> anyhow::Result<bool> {
-        let mutation = self.projection.begin();
+        let mutation = self
+            .projection
+            .begin_domains(Domains::ACCOUNT_HELD_PROVIDERS);
         let result = self
             .source
             .providers()
@@ -169,7 +240,9 @@ impl ProviderStore for RuntimeConfig {
     }
 
     async fn clear_account_hold(&self, id: &str, cleared_at_micros: i64) -> anyhow::Result<bool> {
-        let mutation = self.projection.begin();
+        let mutation = self
+            .projection
+            .begin_domains(Domains::ACCOUNT_HELD_PROVIDERS);
         let result = self
             .source
             .providers()
@@ -186,8 +259,21 @@ impl ProviderStore for RuntimeConfig {
         self.source.providers().account_hold(id).await
     }
 
+    async fn list_account_holds(
+        &self,
+        provider_ids: &[String],
+    ) -> anyhow::Result<
+        std::collections::HashMap<String, crate::db::models::ProviderAccountHoldState>,
+    > {
+        self.source
+            .providers()
+            .list_account_holds(provider_ids)
+            .await
+    }
+
     async fn account_held_provider_ids(&self) -> anyhow::Result<HashSet<String>> {
         self.read(
+            Domain::AccountHeldProviders,
             |values| values.account_held_providers.clone(),
             |values, providers| values.account_held_providers = Some(providers),
             || self.source.providers().account_held_provider_ids(),

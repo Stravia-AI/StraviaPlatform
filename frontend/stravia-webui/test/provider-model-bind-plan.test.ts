@@ -34,8 +34,6 @@ function makeRoute(
     model_id: modelId,
     display_name: null,
     purpose,
-    image_generation_bound: false,
-    speech_generation_bound: false,
     web_search_bound: false,
     balance: 'traffic_equalization',
     target_provider: targets[0]?.providerId ?? '',

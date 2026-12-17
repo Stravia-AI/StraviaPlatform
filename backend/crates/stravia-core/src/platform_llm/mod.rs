@@ -1,9 +1,6 @@
 pub mod config;
 pub mod service;
 
-#[cfg(test)]
-mod tests;
-
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;

@@ -8,5 +8,5 @@ let { ref = $bindable(null), class: className, ...restProps }: SheetPrimitive.Ti
 <SheetPrimitive.Title
   bind:ref
   data-slot="sheet-title"
-  class={cn('text-base font-medium text-foreground', className)}
+  class={cn('text-base leading-snug font-semibold wrap-anywhere text-foreground', className)}
   {...restProps} />

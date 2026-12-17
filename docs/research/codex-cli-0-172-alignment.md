@@ -19,8 +19,8 @@
 
 脱敏夹具保存在：
 
-- [HTTP Round 1](../../backend/crates/stravia-core/src/plugin/network/shape/fixtures/codex-http.json) / [HTTP Round 2](../../backend/crates/stravia-core/src/plugin/network/shape/fixtures/codex-http.repeat.json)
-- [WS Round 1](../../backend/crates/stravia-core/src/plugin/network/shape/fixtures/codex-ws.json) / [WS Round 2](../../backend/crates/stravia-core/src/plugin/network/shape/fixtures/codex-ws.repeat.json)
+- [HTTP Round 1](../../backend/crates/stravia-vendor-codex/tests/fixtures/codex-http.json) / [HTTP Round 2](../../backend/crates/stravia-vendor-codex/tests/fixtures/codex-http.repeat.json)
+- [WS Round 1](../../backend/crates/stravia-vendor-codex/tests/fixtures/codex-ws.json) / [WS Round 2](../../backend/crates/stravia-vendor-codex/tests/fixtures/codex-ws.repeat.json)
 
 实测结果：
 

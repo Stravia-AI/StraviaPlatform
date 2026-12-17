@@ -200,14 +200,14 @@ async fn persistent_cache_hits_still_reject_invalid_descriptors() -> Result<(), 
     let cold = VendorRuntime::with_cache(&cache_directory)?;
     assert!(matches!(
         cold.load(&bytes).await,
-        Err(LoadError::DescriptorExecution(_))
+        Err(LoadError::IncompatibleComponent(_))
     ));
     drop(cold);
 
     let warm = VendorRuntime::with_cache(&cache_directory)?;
     assert!(matches!(
         warm.load(&bytes).await,
-        Err(LoadError::DescriptorExecution(_))
+        Err(LoadError::IncompatibleComponent(_))
     ));
     assert!(
         metrics(&warm).0 > 0,

@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, HashMap};
 use super::formatter::{format_usage, gateway_item_id, response_resource_snapshot};
 use crate::SseEvent;
 use stravia_runtime_contract::protocol::ir::AiItemStatus;
+use stravia_runtime_contract::protocol::ir::canonical::native_compaction_item;
 use stravia_runtime_contract::protocol::ir::usage::Usage;
 use stravia_runtime_contract::protocol::ir::vendor_ext::CHAT_REASONING_FIELD_META;
 use stravia_runtime_contract::protocol::ir::vendor_ext::OPEN_RESPONSES_PROVIDER_STORE_META;
@@ -125,6 +126,7 @@ pub struct ResponsesStreamFormatter {
     completion_frontier: usize,
     pending_completions: BTreeMap<usize, Vec<SseEvent>>,
     completed_messages: BTreeMap<usize, serde_json::Value>,
+    output_index_base: usize,
     next_output_index: usize,
     next_sequence_number: u64,
     reasoning_item_id: Option<String>,
@@ -174,6 +176,7 @@ impl ResponsesStreamFormatter {
             completion_frontier: 0,
             pending_completions: BTreeMap::new(),
             completed_messages: BTreeMap::new(),
+            output_index_base: 0,
             next_output_index: 0,
             next_sequence_number: 0,
             reasoning_item_id: None,
@@ -194,6 +197,15 @@ impl ResponsesStreamFormatter {
             response_profile: serde_json::Map::new(),
             compaction_requested: false,
         }
+    }
+
+    pub(crate) fn begin_output_segment(&mut self) {
+        // 后续上游响应从 0 重新编号。已公开的消息和平台活动仍占据原来的槽位，
+        // 因此整段使用相同基址，保留段内稀疏索引和乱序完成的相对顺序。
+        self.output_index_base = self.next_output_index;
+        self.tool_index_map.clear();
+        self.pending_tool_namespaces.clear();
+        self.pending_custom_tools.clear();
     }
 
     pub(crate) fn set_response_profile_from_request(
@@ -700,6 +712,10 @@ impl ResponsesStreamFormatter {
         obfuscation: Option<&str>,
     ) {
         self.ensure_reasoning_started(events);
+        // 空增量只负责为随后到达的密文打开条目，不代表一个可读正文片段。
+        if text.is_empty() {
+            return;
+        }
         self.accumulated_reasoning_content.push_str(text);
         let mut event = serde_json::json!({
             "type": "response.reasoning_text.delta",
@@ -908,6 +924,9 @@ impl ResponsesStreamFormatter {
         obfuscation: Option<&str>,
     ) {
         self.ensure_indexed_reasoning(events, output_index, None);
+        if text.is_empty() {
+            return;
+        }
         let reasoning = self
             .indexed_reasoning
             .get_mut(&output_index)
@@ -1686,7 +1705,7 @@ impl ResponsesStreamFormatter {
                     content_index: Some(content_index),
                 } => self.emit_indexed_reasoning_delta(
                     &mut events,
-                    *output_index,
+                    self.output_index_base + *output_index,
                     *content_index,
                     text,
                     obfuscation.as_deref(),
@@ -1703,7 +1722,7 @@ impl ResponsesStreamFormatter {
                     content_index: Some(content_index),
                 } => self.emit_indexed_reasoning_summary_delta(
                     &mut events,
-                    *output_index,
+                    self.output_index_base + *output_index,
                     *content_index,
                     text,
                     obfuscation.as_deref(),
@@ -1980,7 +1999,7 @@ impl ResponsesStreamFormatter {
                     content_index: Some(content_index),
                 } => self.emit_indexed_text_delta(
                     &mut events,
-                    *output_index,
+                    self.output_index_base + *output_index,
                     *content_index,
                     text,
                     Some((logprobs, obfuscation.as_deref())),
@@ -2019,7 +2038,7 @@ impl ResponsesStreamFormatter {
                     content_index,
                 } => self.emit_indexed_refusal_delta(
                     &mut events,
-                    *output_index,
+                    self.output_index_base + *output_index,
                     *content_index,
                     text,
                 ),
@@ -2175,6 +2194,7 @@ impl ResponsesStreamFormatter {
                             if let (Some(output_index), Some(content_index)) =
                                 (output_index, content_index)
                             {
+                                let output_index = self.output_index_base + output_index;
                                 self.ensure_indexed_content_part(
                                     &mut events,
                                     output_index,
@@ -2256,7 +2276,12 @@ impl ResponsesStreamFormatter {
                         ));
                     }
                 }
-                AiStreamDelta::ItemDone { index, item } => {
+                AiStreamDelta::ItemDone {
+                    index: source_index,
+                    item,
+                } => {
+                    // 函数调用的分片按上游局部索引关联；其公开索引在 ToolCallStart 时分配。
+                    let index = &(self.output_index_base + *source_index);
                     if let Some(parts) = super::formatter::split_assistant_output(item) {
                         self.finish_unindexed_message(&mut events);
                         self.ensure_started(&mut events);
@@ -2315,7 +2340,7 @@ impl ResponsesStreamFormatter {
                     {
                         let target_output_index = if item.function_call_ref().is_some() {
                             self.tool_index_map
-                                .get(index)
+                                .get(source_index)
                                 .copied()
                                 .and_then(|pos| self.tool_calls.get_mut(pos))
                                 .map(|call| {
@@ -2334,7 +2359,11 @@ impl ResponsesStreamFormatter {
                         self.completed_item_fields
                             .insert(target_output_index, fields.clone());
                     }
-                    if let Some(native) = super::native_compaction_item(item) {
+                    if let Some(native) = native_compaction_item(item).or_else(|| {
+                        item.configuration_update_ref().map(|update| {
+                            super::encoder::encode_configuration_update_item(item, update)
+                        })
+                    }) {
                         self.finish_unindexed_message(&mut events);
                         self.ensure_started(&mut events);
                         self.seal_reasoning_item(&mut events);
@@ -2370,7 +2399,7 @@ impl ResponsesStreamFormatter {
                     if let Some(call) = item.function_call_ref() {
                         self.emit_function_call_done(
                             &mut events,
-                            *index,
+                            *source_index,
                             Some(call),
                             item.status(),
                         );

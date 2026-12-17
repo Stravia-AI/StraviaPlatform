@@ -7,9 +7,9 @@ use tokio::sync::RwLock;
 
 use crate::db::models::{
     ApiKeyStats, CreateProviderRecord, DEFAULT_FIRST_TOKEN_TIMEOUT_MS, DEFAULT_TARGET_COOLDOWN_MS,
-    DEFAULT_TARGET_PRIORITY, DEFAULT_TARGET_RETRY_BUDGET, ModelStats, OAuthCredential, Provider,
-    ProviderCredentialVersion, ProviderStats, PutRoute, RouteConfig, StatsOverview, StatsSeries,
-    TargetConfig, UpdateProvider, UpsertOAuthCredential, WorkerStats,
+    DEFAULT_TARGET_PRIORITY, DEFAULT_TARGET_RETRY_BUDGET, ModelStats, OAuthCredential,
+    ProjectStats, Provider, ProviderCredentialVersion, ProviderStats, PutRoute, RouteConfig,
+    StatsOverview, StatsSeries, TargetConfig, UpdateProvider, UpsertOAuthCredential, WorkerStats,
 };
 use crate::plugin::PluginStore;
 use crate::pricing::{CostBasis, CustomCurrency};
@@ -22,9 +22,9 @@ use crate::provider_models::{
 
 use super::traits::{
     ApiKeySpend, ApiKeyStore, AuthAccessStore, MoneyStore, NewProviderCostPlan,
-    OAuthCredentialStore, ProviderConnectionCheckWrite, ProviderCostPlan, ProviderModelStore,
-    ProviderStore, RouteStore, SettingsStore, Storage, StorageBackend, StorageBootstrap,
-    StorageHealth, UsageStatsStore,
+    OAuthCredentialStore, ProjectSpend, ProviderConnectionCheckWrite, ProviderCostPlan,
+    ProviderModelStore, ProviderStore, RouteStore, SettingsStore, Storage, StorageBackend,
+    StorageBootstrap, StorageHealth, UsageStatsStore,
 };
 use crate::storage::money;
 
@@ -53,6 +53,8 @@ impl MemoryAdmissions {
     }
 }
 
+type ModelAllowanceSuspensions = HashMap<String, HashMap<String, (i64, i64)>>;
+
 #[derive(Clone)]
 pub struct MemoryStorage {
     memory_history_lock: Arc<RwLock<()>>,
@@ -69,10 +71,12 @@ pub struct MemoryStorage {
         Arc<RwLock<std::collections::HashMap<String, std::collections::BTreeMap<String, String>>>>,
     allowance_suspensions:
         Arc<RwLock<std::collections::HashMap<String, crate::db::models::AllowanceSuspensionState>>>,
+    model_allowance_suspensions: Arc<RwLock<ModelAllowanceSuspensions>>,
     account_holds:
         Arc<RwLock<std::collections::HashMap<String, crate::db::models::ProviderAccountHoldState>>>,
     provider_cost_plans: Arc<RwLock<Vec<ProviderCostPlan>>>,
     api_key_spends: Arc<RwLock<std::collections::HashMap<String, ApiKeySpend>>>,
+    projects: Arc<RwLock<Vec<crate::db::models::ProjectWithBindings>>>,
     plugin_store: PluginStore,
     pub(super) worker_state: Arc<RwLock<super::memory_workers::MemoryWorkerState>>,
 }
@@ -120,9 +124,27 @@ impl MemoryStorage {
             oauth_credentials,
             allowance_guards: Arc::new(RwLock::new(std::collections::HashMap::new())),
             allowance_suspensions: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            model_allowance_suspensions: Arc::new(RwLock::new(HashMap::new())),
             account_holds: Arc::new(RwLock::new(std::collections::HashMap::new())),
             provider_cost_plans: Arc::new(RwLock::new(Vec::new())),
             api_key_spends: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            projects: Arc::new(RwLock::new(vec![crate::db::models::ProjectWithBindings {
+                id: crate::db::models::DEFAULT_PROJECT_ID.to_owned(),
+                name: "Default".to_owned(),
+                description: String::new(),
+                icon: Default::default(),
+                is_default: true,
+                is_enabled: true,
+                rpm_limit: None,
+                spend_limit_nanos: None,
+                spend: crate::storage::traits::ProjectSpend::default(),
+                allow_all_models: true,
+                model_ids: Vec::new(),
+                feature_overrides: serde_json::json!({}),
+                api_key_count: 0,
+                created_at: chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                updated_at: chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+            }])),
             plugin_store,
             worker_state: Arc::new(RwLock::new(
                 super::memory_workers::MemoryWorkerState::default(),
@@ -325,6 +347,15 @@ impl super::traits::PromptAdmissionStore for MemoryStorage {
     }
 }
 
+impl stravia_worker::WorkerStorage for MemoryStorage {
+    fn settings(&self) -> &dyn SettingsStore {
+        self
+    }
+    fn workers(&self) -> &dyn super::traits::WorkerStore {
+        self
+    }
+}
+
 impl Storage for MemoryStorage {
     fn prompt_admissions(&self) -> Arc<dyn super::traits::PromptAdmissionStore> {
         Arc::new(self.clone())
@@ -342,17 +373,14 @@ impl Storage for MemoryStorage {
     fn provider_models(&self) -> &dyn ProviderModelStore {
         self
     }
-    fn settings(&self) -> &dyn SettingsStore {
-        self
-    }
-    fn workers(&self) -> &dyn super::traits::WorkerStore {
-        self
-    }
     fn audio_transcript_derivatives(&self) -> &dyn super::traits::AudioTranscriptDerivativeStore {
         self
     }
     fn money(&self) -> &dyn MoneyStore {
         self
+    }
+    fn projects(&self) -> Option<&dyn super::traits::ProjectStore> {
+        Some(self)
     }
     fn api_keys(&self) -> Option<&dyn ApiKeyStore> {
         None
@@ -368,6 +396,169 @@ impl Storage for MemoryStorage {
     }
     fn bootstrap(&self) -> &dyn StorageBootstrap {
         self
+    }
+}
+
+#[async_trait]
+impl super::traits::ProjectStore for MemoryStorage {
+    async fn list(&self) -> anyhow::Result<Vec<crate::db::models::ProjectWithBindings>> {
+        let mut projects = self.projects.read().await.clone();
+        let now = chrono::Utc::now().timestamp();
+        for project in &mut projects {
+            project.spend.advance(now)?;
+        }
+        projects.sort_by(|a, b| {
+            b.is_default
+                .cmp(&a.is_default)
+                .then_with(|| a.created_at.cmp(&b.created_at))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(projects)
+    }
+
+    async fn get(
+        &self,
+        id: &str,
+    ) -> anyhow::Result<Option<crate::db::models::ProjectWithBindings>> {
+        let mut project = self
+            .projects
+            .read()
+            .await
+            .iter()
+            .find(|p| p.id == id)
+            .cloned();
+        if let Some(project) = &mut project {
+            project.spend.advance(chrono::Utc::now().timestamp())?;
+        }
+        Ok(project)
+    }
+
+    async fn get_default(&self) -> anyhow::Result<Option<crate::db::models::ProjectWithBindings>> {
+        super::traits::ProjectStore::get(self, crate::db::models::DEFAULT_PROJECT_ID).await
+    }
+
+    async fn create(
+        &self,
+        input: crate::db::models::CreateProject,
+    ) -> anyhow::Result<crate::db::models::ProjectWithBindings> {
+        let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        let (spend_limit_nanos, change) = super::spend::merge_limit(
+            None,
+            Some(input.spend_limit),
+            input.spend_reset_policy.map(Some),
+        )?;
+        let mut spend = ProjectSpend::default();
+        if let Some(change) = change {
+            spend.apply_change(change, chrono::Utc::now().timestamp())?;
+        }
+        let (allow_all_models, model_ids) =
+            crate::storage::resolve_create_model_scope(input.allow_all_models, &input.model_ids)?;
+        let project = crate::db::models::ProjectWithBindings {
+            id: stravia_runtime_contract::identifier::new_id(),
+            name: input.name.trim().to_owned(),
+            description: input.description.trim().to_owned(),
+            icon: input.icon,
+            is_default: false,
+            is_enabled: input.is_enabled.unwrap_or(true),
+            rpm_limit: input.rpm_limit,
+            spend_limit_nanos,
+            spend,
+            allow_all_models,
+            model_ids,
+            feature_overrides: serde_json::json!({}),
+            api_key_count: 0,
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        self.projects.write().await.push(project.clone());
+        Ok(project)
+    }
+
+    async fn update(
+        &self,
+        id: &str,
+        input: crate::db::models::UpdateProject,
+    ) -> anyhow::Result<crate::db::models::ProjectWithBindings> {
+        let mut projects = self.projects.write().await;
+        let project = projects
+            .iter_mut()
+            .find(|project| project.id == id)
+            .context("project not found for update")?;
+        let current = crate::db::models::Project {
+            id: project.id.clone(),
+            name: project.name.clone(),
+            description: project.description.clone(),
+            icon: project.icon.clone(),
+            is_default: project.is_default,
+            is_enabled: project.is_enabled,
+            rpm_limit: project.rpm_limit,
+            spend_limit_nanos: project.spend_limit_nanos,
+            allow_all_models: project.allow_all_models,
+            feature_overrides_json: project.feature_overrides.clone(),
+            created_at: project.created_at.clone(),
+            updated_at: project.updated_at.clone(),
+        };
+        let merged = crate::storage::merge_project_update(current, input)?;
+        let now = chrono::Utc::now().timestamp();
+        if let Some(change) = merged.spend_change {
+            project.spend.apply_change(change, now)?;
+        } else {
+            project.spend.advance(now)?;
+        }
+        project.name = merged.name.trim().to_owned();
+        project.description = merged.description.trim().to_owned();
+        project.icon = merged.icon;
+        project.is_enabled = merged.is_enabled;
+        project.rpm_limit = merged.rpm_limit;
+        project.spend_limit_nanos = merged.spend_limit_nanos;
+        project.allow_all_models = merged.allow_all_models;
+        if let Some(model_ids) = merged.model_ids {
+            project.model_ids = model_ids;
+        }
+        project.updated_at = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        Ok(project.clone())
+    }
+
+    async fn update_feature_overrides(
+        &self,
+        id: &str,
+        feature_overrides: serde_json::Value,
+    ) -> anyhow::Result<crate::db::models::ProjectWithBindings> {
+        if !feature_overrides.is_object() {
+            anyhow::bail!("project feature overrides must be a JSON object");
+        }
+        let mut projects = self.projects.write().await;
+        let project = projects
+            .iter_mut()
+            .find(|project| project.id == id)
+            .context("project not found for update")?;
+        project.spend.advance(chrono::Utc::now().timestamp())?;
+        project.feature_overrides = feature_overrides;
+        project.updated_at = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        Ok(project.clone())
+    }
+
+    async fn delete(&self, id: &str) -> anyhow::Result<()> {
+        self.projects
+            .write()
+            .await
+            .retain(|project| project.id != id);
+        Ok(())
+    }
+
+    async fn exists_by_name(&self, name: &str, exclude_id: Option<&str>) -> anyhow::Result<bool> {
+        let needle = name.trim().to_lowercase();
+        Ok(self.projects.read().await.iter().any(|project| {
+            project.name.trim().to_lowercase() == needle
+                && exclude_id.is_none_or(|excluded| project.id != excluded)
+        }))
+    }
+
+    async fn list_api_key_ids_and_names(
+        &self,
+        _project_id: &str,
+    ) -> anyhow::Result<Vec<(String, String)>> {
+        Ok(Vec::new())
     }
 }
 
@@ -398,7 +589,9 @@ impl ProviderStore for MemoryStorage {
     async fn create(&self, input: CreateProviderRecord) -> anyhow::Result<Provider> {
         let now = now_rfc3339();
         let provider = Provider {
-            id: stravia_runtime_contract::identifier::new_id(),
+            id: stravia_runtime_contract::identifier::new_type_id(
+                stravia_runtime_contract::identifier::prefix::PRV,
+            ),
             name: input.name,
             vendor: input.vendor,
             protocol: input.protocol,
@@ -533,7 +726,9 @@ impl ProviderStore for MemoryStorage {
                         .context("cost plan timestamp overflow")?,
                 );
                 plans.push(ProviderCostPlan {
-                    id: stravia_runtime_contract::identifier::new_id(),
+                    id: stravia_runtime_contract::identifier::new_type_id(
+                        stravia_runtime_contract::identifier::prefix::PRV,
+                    ),
                     provider_id: id.to_string(),
                     effective_from,
                     basis: CostBasis::Usage,
@@ -550,6 +745,7 @@ impl ProviderStore for MemoryStorage {
         oauth_credentials.remove(id);
         self.allowance_guards.write().await.remove(id);
         self.allowance_suspensions.write().await.remove(id);
+        self.model_allowance_suspensions.write().await.remove(id);
         self.account_holds.write().await.remove(id);
         for route in routes.iter_mut() {
             route
@@ -640,7 +836,9 @@ impl ProviderStore for MemoryStorage {
         let Some(index) = providers.iter().position(|provider| provider.id == id) else {
             return Ok(false);
         };
-        if providers[index].revision != expected.provider_revision {
+        if providers[index].revision != expected.provider_revision
+            || providers[index].credential_invalid()
+        {
             return Ok(false);
         }
         let oauth_status_version = self
@@ -798,6 +996,72 @@ impl ProviderStore for MemoryStorage {
             .filter(|(_, state)| state.suspended)
             .map(|(id, _)| id.clone())
             .collect())
+    }
+
+    async fn model_allowance_suspensions(
+        &self,
+    ) -> anyhow::Result<Arc<HashMap<String, HashMap<String, i64>>>> {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let states = self.model_allowance_suspensions.read().await;
+        let mut snapshot = HashMap::new();
+        for (provider_id, models) in states.iter() {
+            let active: HashMap<String, i64> = models
+                .iter()
+                .filter(|(_, (_, until_ms))| *until_ms > now_ms)
+                .map(|(model_id, (_, until_ms))| (model_id.clone(), *until_ms))
+                .collect();
+            if !active.is_empty() {
+                snapshot.insert(provider_id.clone(), active);
+            }
+        }
+        Ok(Arc::new(snapshot))
+    }
+
+    async fn record_model_allowance_suspension(
+        &self,
+        provider_id: &str,
+        model_id: &str,
+        observed_at_micros: i64,
+        until_ms: i64,
+    ) -> anyhow::Result<()> {
+        // Hold parent reads through the write, matching deletion's lock order.
+        let providers = self.providers.read().await;
+        let models = self.provider_models.read().await;
+        anyhow::ensure!(
+            providers.iter().any(|provider| provider.id == provider_id)
+                && models
+                    .iter()
+                    .any(|model| model.provider_id == provider_id && model.model_id == model_id),
+            "Provider Model not found"
+        );
+        let mut states = self.model_allowance_suspensions.write().await;
+        let evidence = states
+            .entry(provider_id.to_owned())
+            .or_default()
+            .entry(model_id.to_owned())
+            .or_insert((observed_at_micros, until_ms));
+        evidence.0 = evidence.0.max(observed_at_micros);
+        evidence.1 = evidence.1.max(until_ms);
+        Ok(())
+    }
+
+    async fn clear_model_allowance_suspensions(
+        &self,
+        provider_id: &str,
+        model_id: Option<&str>,
+        observed_through_micros: i64,
+    ) -> anyhow::Result<()> {
+        let mut states = self.model_allowance_suspensions.write().await;
+        if let Some(models) = states.get_mut(provider_id) {
+            models.retain(|id, (observed_at_micros, _)| {
+                model_id.is_some_and(|selected| selected != id)
+                    || *observed_at_micros > observed_through_micros
+            });
+            if models.is_empty() {
+                states.remove(provider_id);
+            }
+        }
+        Ok(())
     }
 
     async fn record_account_hold(
@@ -983,7 +1247,9 @@ impl RouteStore for MemoryStorage {
             .id
             .as_ref()
             .map(|id| id.as_str().to_owned())
-            .unwrap_or_else(stravia_runtime_contract::identifier::new_id);
+            .unwrap_or_else(|| {
+                stravia_runtime_contract::identifier::RouteRecordId::new().into_string()
+            });
         if is_update && !routes.iter().any(|route| route.id == storage_id) {
             anyhow::bail!("Route not found for update");
         }
@@ -1008,8 +1274,6 @@ impl RouteStore for MemoryStorage {
             route.model_id = input.model_id;
             route.display_name = input.display_name;
             route.purpose = input.purpose;
-            route.image_generation_bound = false;
-            route.speech_generation_bound = false;
             route.balance = input.selection_strategy;
             route.is_enabled = input.is_enabled;
             route.default_thinking_level = input
@@ -1058,7 +1322,11 @@ impl RouteStore for MemoryStorage {
                 TargetConfig {
                     id: previous
                         .map(|current| current.id.clone())
-                        .unwrap_or_else(|| stravia_runtime_contract::identifier::new_id().into()),
+                        .unwrap_or_else(|| {
+                            stravia_runtime_contract::identifier::TargetRecordId::new()
+                                .into_string()
+                                .into()
+                        }),
                     model_id: storage_id.clone().into(),
                     destination,
                     enabled: target.enabled,
@@ -1089,8 +1357,6 @@ impl RouteStore for MemoryStorage {
             model_id: input.model_id,
             display_name: input.display_name,
             purpose: input.purpose,
-            image_generation_bound: false,
-            speech_generation_bound: false,
             web_search_bound: false,
             balance: input.selection_strategy,
             is_enabled: input.is_enabled,
@@ -1225,7 +1491,16 @@ impl UsageStatsStore for MemoryStorage {
     async fn stats_by_api_key(
         &self,
         window: crate::db::models::StatsWindow,
+        _project_id: Option<&str>,
     ) -> anyhow::Result<Vec<ApiKeyStats>> {
+        window.validate()?;
+        Ok(vec![])
+    }
+
+    async fn stats_by_project(
+        &self,
+        window: crate::db::models::StatsWindow,
+    ) -> anyhow::Result<Vec<ProjectStats>> {
         window.validate()?;
         Ok(vec![])
     }
@@ -1262,6 +1537,19 @@ fn parse_datetime_utc(value: &str) -> Option<chrono::DateTime<chrono::Utc>> {
 
 #[async_trait]
 impl ProviderModelStore for MemoryStorage {
+    async fn available_model_ids_by_provider(
+        &self,
+    ) -> anyhow::Result<HashMap<String, std::collections::HashSet<String>>> {
+        let models = self.provider_models.read().await;
+        let mut ids = HashMap::<String, std::collections::HashSet<String>>::new();
+        for model in models.iter().filter(|model| model.effective_available()) {
+            ids.entry(model.provider_id.clone())
+                .or_default()
+                .insert(model.model_id.clone());
+        }
+        Ok(ids)
+    }
+
     async fn list_for_provider(
         &self,
         provider_id: &str,
@@ -1751,7 +2039,17 @@ impl ProviderModelStore for MemoryStorage {
                 || item.model_id != model_id
                 || item.source_kind != ProviderModelSourceKind::Manual
         });
-        Ok(items.len() != old_len)
+        let deleted = items.len() != old_len;
+        if deleted {
+            let mut states = self.model_allowance_suspensions.write().await;
+            if let Some(models) = states.get_mut(provider_id) {
+                models.remove(model_id);
+                if models.is_empty() {
+                    states.remove(provider_id);
+                }
+            }
+        }
+        Ok(deleted)
     }
 }
 
@@ -1793,7 +2091,9 @@ impl OAuthCredentialStore for MemoryOAuthCredentialStore {
             .unwrap_or(0);
         let cred = OAuthCredential {
             provider_id: provider_id.to_string(),
-            connection_id: stravia_runtime_contract::identifier::new_id(),
+            connection_id: stravia_runtime_contract::identifier::new_type_id(
+                stravia_runtime_contract::identifier::prefix::OAU,
+            ),
             driver_key: input.driver_key,
             scheme: input.scheme,
             access_token: input.access_token,
@@ -2068,7 +2368,9 @@ impl MoneyStore for MemoryStorage {
                 .context("cost plan timestamp overflow")?,
         );
         let plan = ProviderCostPlan {
-            id: stravia_runtime_contract::identifier::new_id(),
+            id: stravia_runtime_contract::identifier::new_type_id(
+                stravia_runtime_contract::identifier::prefix::PRV,
+            ),
             provider_id: provider_id.to_string(),
             effective_from,
             basis: input.basis,
@@ -2093,15 +2395,40 @@ impl MoneyStore for MemoryStorage {
 
     async fn reset_api_key_spend(&self, api_key_id: &str) -> anyhow::Result<ApiKeySpend> {
         let spend = ApiKeySpend {
-            spent_custom_nanos: 0,
-            spent_usd_unconverted_nanos: 0,
             reset_at: Some(now_rfc3339()),
+            ..Default::default()
         };
         self.api_key_spends
             .write()
             .await
             .insert(api_key_id.to_string(), spend.clone());
         Ok(spend)
+    }
+
+    async fn project_spend(&self, project_id: &str) -> anyhow::Result<ProjectSpend> {
+        let mut spend = self
+            .projects
+            .read()
+            .await
+            .iter()
+            .find(|p| p.id == project_id)
+            .map(|p| p.spend.clone())
+            .unwrap_or_default();
+        spend.advance(chrono::Utc::now().timestamp())?;
+        Ok(spend)
+    }
+
+    async fn reset_project_spend(&self, project_id: &str) -> anyhow::Result<ProjectSpend> {
+        let mut projects = self.projects.write().await;
+        let project = projects
+            .iter_mut()
+            .find(|p| p.id == project_id)
+            .with_context(|| format!("project not found: {project_id}"))?;
+        project.spend.apply_change(
+            super::spend::SpendChange::Reset,
+            chrono::Utc::now().timestamp(),
+        )?;
+        Ok(project.spend.clone())
     }
 }
 
@@ -2127,6 +2454,7 @@ mod tests {
     use crate::provider_models::ProviderModelPresence;
     use crate::provider_models::SourceStamp;
     use stravia_runtime_contract::thinking::{TargetThinkingControl, ThinkingLevel};
+    use stravia_worker::WorkerStorage;
 
     fn provider(id: &str) -> Provider {
         Provider {
@@ -2686,6 +3014,15 @@ mod tests {
                 .expect("ids")
                 .contains("p1")
         );
+    }
+
+    #[tokio::test]
+    async fn model_allowance_suspension_storage_contract() -> anyhow::Result<()> {
+        let storage = MemoryStorage::new(vec![provider("p1"), provider("p2")], vec![], vec![]);
+        crate::storage::traits::verify_model_allowance_suspension_storage_contract(
+            &storage, &storage, "p1", "p2",
+        )
+        .await
     }
 
     #[tokio::test]

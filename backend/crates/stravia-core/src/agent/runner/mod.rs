@@ -36,6 +36,15 @@ mod types;
 use types::RunLimitStore;
 pub(crate) use types::{AgentRunGuard, AgentRunLifecycle, AgentToolAuthorizer};
 
+#[async_trait]
+pub(crate) trait AgentDefinitionConfigResolver: Send + Sync {
+    async fn resolve(
+        &self,
+        principal: &Principal,
+        definition_id: &AgentDefinitionId,
+    ) -> Result<Option<stravia_runtime_contract::agent::AgentDefinitionConfig>, AgentRunError>;
+}
+
 #[derive(Clone)]
 pub struct AgentRunner {
     definitions: AgentDefinitionRegistry,
@@ -47,6 +56,7 @@ pub struct AgentRunner {
     artifacts: Option<Arc<dyn ArtifactStore>>,
     run_lifecycles: Arc<[Arc<dyn AgentRunLifecycle>]>,
     tool_authorizer: Option<Arc<dyn AgentToolAuthorizer>>,
+    definition_config_resolver: Option<Arc<dyn AgentDefinitionConfigResolver>>,
     run_limits: RunLimitStore,
     output_validators: Arc<HashMap<(AgentDefinitionId, u32), Arc<dyn AgentOutputValidator>>>,
     capability_model_authorizations:

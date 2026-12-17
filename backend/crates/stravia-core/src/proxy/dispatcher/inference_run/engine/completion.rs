@@ -278,6 +278,7 @@ impl PlatformOnlyContinuation {
         context: &CompletionContext,
         ledger: &RunLedger,
         request: &mut AiRequest,
+        marker_projection: &mut crate::history_marker::MarkerProjection,
         run: &mut crate::hook::InferenceRun,
         phase: &mut PhaseTracker,
         ops: &mut super::leg::LegOps<'_>,
@@ -436,6 +437,7 @@ impl PlatformOnlyContinuation {
                 )
             {
                 request.items.drain(..start);
+                marker_projection.trim_prefix(start);
                 result_gap = result_gap.saturating_sub(start);
                 crate::router::clear_previous_response_id(request);
             }
@@ -916,7 +918,6 @@ pub(super) async fn complete_canonical_response(
 
     let mut generation_chain = context.generation_chain.clone();
     if let Some(chain) = generation_chain.as_mut() {
-        run.remove_exposed_tools(chain.write.request_mut());
         chain
             .write
             .observe_provider_response(&chain.provider_request, &canonical_response);
@@ -1025,7 +1026,7 @@ fn stamp_canonical_item_metadata(context: &CompletionContext, response: &mut AiR
 fn stamp_canonical_item_metadata_with_id(response_id: &str, response: &mut AiResponse) {
     let terminal_item_status = response_item_default_status(response);
     for (index, item) in response.items.iter_mut().enumerate() {
-        if item.is_compaction() || item.is_compaction_trigger() {
+        if item.is_compaction() || item.is_compaction_trigger() || item.is_configuration_update() {
             continue;
         }
         if item.platform_tool_activity_ref().is_some() {

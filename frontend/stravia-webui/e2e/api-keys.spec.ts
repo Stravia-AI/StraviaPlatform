@@ -5,58 +5,42 @@ import { prepareApp } from './prepare-app'
 
 test.beforeEach(async ({ page }) => {
   await prepareApp(page)
+  await page.route('**/api/v1/projects', (route) =>
+    route.fulfill({
+      json: {
+        data: [
+          { id: 'default', name: 'Default project', is_default: true, allow_all_models: true, model_ids: [] },
+          { id: 'team', name: 'Team', is_default: false, allow_all_models: false, model_ids: [] },
+        ],
+      },
+    }),
+  )
 })
 
-test('API Key editor preserves disabled transparent injection selections', async ({ page }) => {
+test('API Key editor discards secret drafts and persists the transparent injection switch', async ({ page }) => {
   let writes = 0
-  let submittedInjections: string[] | undefined
   let persistedKey = {
     id: 'key-advanced',
     key: 'sk-advanced',
     name: 'Advanced client',
     rpm_limit: null,
     is_enabled: true,
-    mcp_access_enabled: true,
+    project_id: 'default',
     transparent_injection_enabled: true,
-    transparent_injections: ['web_search', 'media_understanding', 'media_generation'],
+    history_recall_enabled: false,
     expires_at: null,
     created_at: '2026-08-17T00:00:00Z',
     updated_at: '2026-08-17T00:00:00Z',
-    allow_all_models: true,
-    model_ids: [],
   }
 
-  await page.route('**/api/v1/models', async (route) => {
-    await route.fulfill({ json: { data: [] } })
-  })
   await page.route('**/api/v1/api-keys/key-advanced', async (route) => {
     writes += 1
     const input = route.request().postDataJSON()
-    submittedInjections = input.transparent_injections
     persistedKey = { ...persistedKey, ...input }
     await route.fulfill({ json: { data: persistedKey } })
   })
   await page.route('**/api/v1/api-keys', async (route) => {
     await route.fulfill({ json: { data: [persistedKey] } })
-  })
-  await page.route('**/api/v1/web-search/config', async (route) => {
-    await route.fulfill({ json: { data: { enabled: false } } })
-  })
-  await page.route('**/api/v1/media-understanding', async (route) => {
-    await route.fulfill({ json: { data: { image: { enabled: false }, audio: { enabled: false } } } })
-  })
-  await page.route('**/api/v1/media-generation/config', async (route) => {
-    await route.fulfill({
-      json: {
-        data: {
-          config: { image: { enabled: false, route_id: null }, speech: { enabled: false, route_id: null } },
-          validation: {
-            image: { valid: false, code: 'media_generation_route_missing', message: null },
-            speech: { valid: false, code: 'media_generation_route_missing', message: null },
-          },
-        },
-      },
-    })
   })
 
   await page.setViewportSize({ width: 1279, height: 800 })
@@ -66,7 +50,7 @@ test('API Key editor preserves disabled transparent injection selections', async
   expect(await tableContainer.evaluate((element) => element.scrollWidth)).toBeLessThanOrEqual(
     await tableContainer.evaluate((element) => element.clientWidth),
   )
-  const advancedClient = page.getByRole('cell', { name: 'Advanced client', exact: true })
+  const advancedClient = page.getByRole('button', { name: 'Advanced client', exact: true })
   await advancedClient.click()
   const editor = page.locator('[data-slot="sheet-content"]')
   await expect(editor.getByRole('heading', { name: 'Edit API Key' })).toBeVisible()
@@ -92,146 +76,122 @@ test('API Key editor preserves disabled transparent injection selections', async
   await advancedClient.click()
   await expect(secret).toHaveAttribute('type', 'password')
   await expect(secret).toHaveValue('sk-advanced')
-  await expect(page.locator('#api-key-mcp-access')).toHaveAttribute('aria-checked', 'true')
-  await expect(page.locator('#api-key-transparent-injection')).toHaveAttribute('aria-checked', 'true')
-  const mediaSelection = page.locator('#api-key-inject-media-understanding')
-  const generationSelection = page.locator('#api-key-inject-media-generation')
-  const searchSelection = page.locator('#api-key-inject-web-search')
-  const historySelection = page.locator('#api-key-inject-history-recall')
-  await expect(historySelection).toBeEnabled()
-  await expect(historySelection).toHaveAttribute('aria-checked', 'false')
-  await historySelection.click()
-  await expect(mediaSelection).toHaveAttribute('aria-checked', 'true')
-  await expect(generationSelection).toHaveAttribute('aria-checked', 'true')
-  await expect(searchSelection).toHaveAttribute('aria-checked', 'true')
-  await expect(mediaSelection).toBeDisabled()
-  await expect(generationSelection).toBeDisabled()
-  await expect(searchSelection).toBeDisabled()
-  await expect(
-    page.getByRole('link', { name: 'Turn on this feature in Advanced Features before Stravia can expose it.' }),
-  ).toHaveCount(3)
-  await page.locator('#api-key-transparent-injection').click()
-  await expect(historySelection).toBeHidden()
-  await page.getByRole('button', { name: 'Save API Key' }).click()
-
-  expect(submittedInjections).toEqual(['web_search', 'media_understanding', 'media_generation', 'history_recall'])
-  expect(persistedKey.transparent_injection_enabled).toBe(false)
-  expect(persistedKey.transparent_injections).toEqual([
-    'web_search',
-    'media_understanding',
-    'media_generation',
-    'history_recall',
-  ])
-  await expect(editor).toBeHidden()
-  await expect(page).toHaveURL(/\/api-keys$/)
-  await page.reload()
-  await advancedClient.click()
-  await expect(page.locator('#api-key-transparent-injection')).toHaveAttribute('aria-checked', 'false')
-  await page.locator('#api-key-transparent-injection').click()
-  await expect(page.locator('#api-key-inject-media-understanding')).toHaveAttribute('aria-checked', 'true')
-  await expect(page.locator('#api-key-inject-media-generation')).toHaveAttribute('aria-checked', 'true')
-  await expect(page.locator('#api-key-inject-web-search')).toHaveAttribute('aria-checked', 'true')
-  await expect(historySelection).toBeEnabled()
-  await expect(historySelection).toHaveAttribute('aria-checked', 'true')
-  await page.getByRole('button', { name: 'Save API Key' }).click()
-  await expect(editor).toBeHidden()
-  expect(persistedKey.transparent_injection_enabled).toBe(true)
-  expect(submittedInjections).toEqual(['web_search', 'media_understanding', 'media_generation', 'history_recall'])
-  await page.reload()
-  await advancedClient.click()
-  await expect(historySelection).toHaveAttribute('aria-checked', 'true')
+  const injection = editor.locator('#api-key-transparent-injection')
+  const recall = editor.getByRole('switch', { name: 'History recall' })
+  await expect(recall).not.toBeChecked()
+  await expect(injection).toBeChecked()
+  await expect(editor.locator('#api-key-project')).toHaveText('Default project')
+  for (const enabled of [false, true]) {
+    await injection.click()
+    await recall.click()
+    await expect(recall).toBeChecked({ checked: !enabled })
+    await expect(injection).toBeChecked({ checked: enabled })
+    await editor.getByRole('button', { name: 'Save API Key' }).click()
+    await expect(editor).toBeHidden()
+    expect(persistedKey.transparent_injection_enabled).toBe(enabled)
+    expect(persistedKey.history_recall_enabled).toBe(!enabled)
+    await page.reload()
+    await advancedClient.click()
+    await expect(recall).toBeChecked({ checked: !enabled })
+    await expect(injection).toBeChecked({ checked: enabled })
+  }
+  expect(writes).toBe(2)
 })
 
-test('API Key editor saves injection selections in canonical order', async ({ page }) => {
-  let submittedInjections: string[] | undefined
-  let persistedKey = {
-    id: 'key-selections',
-    key: 'sk-selections',
-    name: 'Selection client',
-    rpm_limit: null,
-    is_enabled: true,
-    mcp_access_enabled: false,
-    transparent_injection_enabled: true,
-    transparent_injections: [] as string[],
-    expires_at: null,
-    created_at: '2026-08-17T00:00:00Z',
-    updated_at: '2026-08-17T00:00:00Z',
-    allow_all_models: true,
-    model_ids: [],
-  }
-
-  await page.route('**/api/v1/models', async (route) => {
-    await route.fulfill({ json: { data: [] } })
-  })
-  await page.route('**/api/v1/api-keys/key-selections', async (route) => {
-    const input = route.request().postDataJSON()
-    submittedInjections = input.transparent_injections
-    persistedKey = { ...persistedKey, ...input }
-    await route.fulfill({ json: { data: persistedKey } })
-  })
+test('Creating and reassigning a key changes the project without copying its model or feature policy', async ({
+  page,
+}) => {
+  let key = { ...advancedKey, project_id: 'team', project_name: 'Team' }
+  const writes: Record<string, unknown>[] = []
   await page.route('**/api/v1/api-keys', async (route) => {
-    await route.fulfill({ json: { data: [persistedKey] } })
+    if (route.request().method() === 'POST') {
+      const input = route.request().postDataJSON()
+      writes.push(input)
+      key = { ...key, ...input, project_name: 'Default project' }
+      await route.fulfill({ json: { data: key } })
+    } else {
+      await route.fulfill({ json: { data: writes.length ? [key] : [] } })
+    }
   })
-  await page.route('**/api/v1/web-search/config', async (route) => {
-    await route.fulfill({ json: { data: { enabled: true } } })
+  await page.route('**/api/v1/api-keys/key-layout', async (route) => {
+    const input = route.request().postDataJSON()
+    writes.push(input)
+    key = { ...key, ...input, project_name: 'Team' }
+    await route.fulfill({ json: { data: key } })
   })
-  await page.route('**/api/v1/media-understanding', async (route) => {
-    await route.fulfill({ json: { data: { image: { enabled: true }, audio: { enabled: false } } } })
-  })
-  await page.route('**/api/v1/media-generation/config', async (route) => {
-    await route.fulfill({
-      json: {
-        data: {
-          config: { image: { enabled: true, route_id: 'image' }, speech: { enabled: false, route_id: null } },
-          validation: {
-            image: { valid: true, code: null, message: null },
-            speech: { valid: false, code: 'media_generation_route_missing', message: null },
-          },
-        },
-      },
-    })
-  })
-
-  await page.goto('/api-keys')
-  await page.getByRole('row').filter({ hasText: 'Selection client' }).getByRole('cell').nth(1).click()
+  await page.goto('/admin/api-keys')
+  await page.getByRole('button', { name: 'Create first API Key' }).click()
   const editor = page.locator('[data-slot="sheet-content"]')
-  const mediaSelection = editor.locator('#api-key-inject-media-understanding')
-  const generationSelection = editor.locator('#api-key-inject-media-generation')
-  const searchSelection = editor.locator('#api-key-inject-web-search')
-  const historySelection = editor.locator('#api-key-inject-history-recall')
-  await expect(historySelection).toBeEnabled()
-  await expect(historySelection).toHaveAttribute('aria-checked', 'false')
-  await expect(mediaSelection).toBeEnabled()
-  await expect(generationSelection).toBeEnabled()
-  await expect(searchSelection).toBeEnabled()
-  await expect(mediaSelection).toHaveAttribute('aria-checked', 'false')
-  await expect(generationSelection).toHaveAttribute('aria-checked', 'false')
-  await expect(searchSelection).toHaveAttribute('aria-checked', 'false')
-  await historySelection.click()
-  await generationSelection.click()
-  await mediaSelection.click()
-  await searchSelection.click()
-  await editor.getByRole('button', { name: 'Save API Key' }).click()
+  const project = editor.locator('#api-key-project')
+  await expect(project).toHaveText('Default project')
+  const recall = editor.getByRole('switch', { name: 'History recall' })
+  await expect(recall).not.toBeChecked()
+  await recall.click()
+  await editor.getByLabel('Name', { exact: true }).fill('New client')
+  const save = editor.getByRole('button', { name: 'Save API Key' })
+  await save.click()
+  await editor.getByRole('button', { name: 'Done' }).click()
+  const client = page.getByRole('button', { name: 'New client', exact: true })
+  await client.click()
+  await expect(project).toHaveText('Default project')
+  await expect(recall).toBeChecked()
+  await project.click()
+  await page.getByRole('option', { name: 'Team' }).click()
+  await expect(project).toHaveText('Team')
+  await expect(editor.getByText('Changing projects will turn off history recall.', { exact: false })).toBeVisible()
+  await expect(recall).toBeDisabled()
+  await expect(recall).not.toBeChecked()
+  await expect(editor.getByRole('switch', { name: 'Allow all models' })).toHaveCount(0)
+  await save.click()
+  const confirm = page.getByRole('alertdialog', { name: 'Move API Key?' })
+  await expect(confirm).toContainText('from Default project to Team')
+  await expect(confirm).toContainText('Past requests, usage and charges stay')
+  await expect(confirm).toContainText('History recall will be revoked')
+  await confirm.getByRole('button', { name: 'Cancel' }).click()
+  await expect(project).toHaveText('Team')
+  expect(writes).toHaveLength(1)
+  await save.click()
+  await confirm.getByRole('button', { name: 'Move API Key' }).click()
   await expect(editor).toBeHidden()
-  expect(submittedInjections).toEqual(['web_search', 'media_understanding', 'media_generation', 'history_recall'])
-
+  const common = { name: 'New client', rpm_limit: null, spend_limit: null, transparent_injection_enabled: false }
+  expect(writes).toEqual([
+    { ...common, project_id: 'default', history_recall_enabled: true },
+    { project_id: 'team', history_recall_enabled: false },
+  ])
   await page.reload()
-  await page.getByRole('row').filter({ hasText: 'Selection client' }).getByRole('cell').nth(1).click()
-  await expect(editor.locator('#api-key-transparent-injection')).toHaveAttribute('aria-checked', 'true')
-  await expect(mediaSelection).toHaveAttribute('aria-checked', 'true')
-  await expect(generationSelection).toHaveAttribute('aria-checked', 'true')
-  await expect(searchSelection).toHaveAttribute('aria-checked', 'true')
-  await expect(historySelection).toHaveAttribute('aria-checked', 'true')
-  await historySelection.click()
-  await editor.getByRole('button', { name: 'Save API Key' }).click()
+  await expect(page.getByRole('cell').getByRole('link', { name: 'Team' })).toHaveAttribute('href', '/projects/team')
+  await client.click()
+  await expect(project).toHaveText('Team')
+  await expect(recall).toBeEnabled()
+  await expect(recall).not.toBeChecked()
+  await recall.click()
+  await save.click()
   await expect(editor).toBeHidden()
-  expect(submittedInjections).toEqual(['web_search', 'media_understanding', 'media_generation'])
+  expect(writes[2]).toEqual({ history_recall_enabled: true })
+})
+
+test('global project filters survive reload and preselect the owner even with no matching keys', async ({ page }) => {
+  await page.route('**/api/v1/api-keys', (route) => route.fulfill({ json: { data: [advancedKey] } }))
+  await page.route('**/api/v1/api-keys?project_id=team', (route) => route.fulfill({ json: { data: [] } }))
+  await page.goto('/admin/api-keys')
+  const filter = page.getByRole('combobox', { name: 'Project' })
+  await expect(page.getByRole('button', { name: 'Layout client', exact: true })).toBeVisible()
+  await filter.click()
+  await page.getByRole('option', { name: 'Team' }).click()
+  await expect(page.getByText('No matching API keys')).toBeVisible()
+  await page.reload()
+  await expect(filter).toHaveText('Team')
+  await expect(page.getByRole('button', { name: 'Layout client', exact: true })).toHaveCount(0)
+  await page.getByRole('button', { name: 'Create API Key' }).click()
+  await expect(page.getByRole('dialog').locator('#api-key-project')).toHaveText('Team')
+  await page.getByRole('button', { name: 'Cancel' }).click()
+  await expect(page.getByRole('dialog')).toBeHidden()
+  await filter.click()
+  await page.getByRole('option', { name: 'All projects' }).click()
+  await expect(page.getByRole('button', { name: 'Layout client', exact: true })).toBeVisible()
 })
 
 test('API Key editor keeps optional help in tooltips and required scope visible at every width', async ({ page }) => {
-  await page.route('**/api/v1/models', async (route) => {
-    await route.fulfill({ json: { data: [] } })
-  })
   await page.route('**/api/v1/api-keys', async (route) => {
     await route.fulfill({ json: { data: [] } })
   })
@@ -258,8 +218,7 @@ test('API Key editor keeps optional help in tooltips and required scope visible 
     await expect(page.locator('[data-slot="tooltip-content"]')).toHaveCount(0)
 
     // Access scope is required information and stays visible without hover.
-    await expect(overlay.getByText('Lets this key call Stravia tools through MCP.')).toBeVisible()
-    await expect(overlay.getByText(/all existing models.*in the future/)).toBeVisible()
+    await expect(overlay.locator('#api-key-project')).toHaveText('Default project')
     await expect(
       overlay.getByText(
         'Automatically makes the selected features available to compatible model requests without changing client settings',
@@ -274,9 +233,6 @@ test.describe('touch help', () => {
   test.use({ hasTouch: true })
 
   test('question-mark help opens on tap and closes with Escape', async ({ page }) => {
-    await page.route('**/api/v1/models', async (route) => {
-      await route.fulfill({ json: { data: [] } })
-    })
     await page.route('**/api/v1/api-keys', async (route) => {
       await route.fulfill({ json: { data: [] } })
     })
@@ -296,253 +252,6 @@ test.describe('touch help', () => {
   })
 })
 
-test('API Key editor groups and filters allowed model selections', async ({ page }) => {
-  const modelId = '4d93a8ac-0d1f-4891-8780-55c2f566c084'
-  const secondModelId = 'd414f418-547e-4269-b917-fec9a10c39bb'
-  const modelName = 'gpt-5.6-sol'
-  const secondModelName = 'gpt-5.6-luna'
-  let allowAllModelsState = true
-  let modelIds: string[] = []
-  let rpmLimit: number | null = null
-  const apiKey = {
-    id: 'key-test',
-    key: 'sk-test-secret',
-    name: 'test',
-    rpm_limit: null,
-    is_enabled: true,
-    mcp_access_enabled: true,
-    transparent_injection_enabled: true,
-    transparent_injections: ['web_search', 'media_understanding', 'media_generation'],
-    expires_at: null,
-    created_at: '2026-08-17T00:00:00Z',
-    updated_at: '2026-08-17T00:00:00Z',
-  }
-
-  await page.route('**/api/v1/models', async (route) => {
-    await route.fulfill({
-      json: {
-        data: [
-          {
-            id: modelId,
-            model_id: modelName,
-            display_name: 'GPT 5.6 Sol',
-            balance: 'weighted',
-            is_enabled: true,
-            created_at: '2026-08-17T00:00:00Z',
-            targets: [],
-          },
-          {
-            id: secondModelId,
-            model_id: secondModelName,
-            display_name: null,
-            balance: 'priority',
-            is_enabled: true,
-            created_at: '2026-08-17T00:00:00Z',
-            targets: [],
-          },
-        ],
-      },
-    })
-  })
-  await page.route('**/api/v1/api-keys', async (route) => {
-    await route.fulfill({
-      json: { data: [{ ...apiKey, rpm_limit: rpmLimit, allow_all_models: allowAllModelsState, model_ids: modelIds }] },
-    })
-  })
-  await page.route('**/api/v1/api-keys/key-test', async (route) => {
-    const input = route.request().postDataJSON()
-    allowAllModelsState = input.allow_all_models
-    modelIds = input.model_ids
-    rpmLimit = input.rpm_limit
-    await route.fulfill({
-      json: { data: { ...apiKey, rpm_limit: rpmLimit, allow_all_models: allowAllModelsState, model_ids: modelIds } },
-    })
-  })
-
-  await page.goto('/api-keys')
-  await page.getByRole('row').filter({ hasText: 'test' }).getByRole('cell').nth(2).click()
-  const editor = page.locator('[data-slot="sheet-content"]')
-  await expect(editor.getByRole('heading', { name: 'Edit API Key' })).toBeVisible()
-  await expect(page).toHaveURL(/\/api-keys$/)
-  await page.setViewportSize({ width: 493, height: 832 })
-  await page.setViewportSize({ width: 544, height: 832 })
-  const allowAllModels = page.getByRole('switch', { name: 'Allow all models' })
-  await expect(allowAllModels).toBeChecked()
-  await expect(page.getByRole('combobox', { name: 'Select allowed models' })).toHaveCount(0)
-  await allowAllModels.click()
-  await expect(allowAllModels).not.toBeChecked()
-  const modelPicker = page.locator('#api-key-model-picker')
-  await expect(modelPicker).toContainText('Allowed: 2')
-  await modelPicker.click()
-  const modelMenu = page.locator('[data-slot="popover-content"]')
-  const modelSearch = modelMenu.getByPlaceholder('Search models…')
-  await expect(modelSearch).toBeVisible()
-  await expect(modelMenu.getByText('GPT 5.6 Sol', { exact: true })).toBeVisible()
-  await expect(modelMenu.getByText(modelName, { exact: true })).toBeVisible()
-  await modelSearch.fill('GPT 5.6 Sol')
-  await expect(modelMenu.getByText(modelName, { exact: true })).toBeVisible()
-  await modelSearch.fill('luna')
-  await expect(modelMenu.getByText(secondModelName, { exact: true })).toBeVisible()
-  await expect(modelMenu.getByText(modelName, { exact: true })).toBeHidden()
-  await modelSearch.fill('')
-  await modelMenu.getByText(secondModelName, { exact: true }).click()
-  await expect(modelPicker).toContainText('Allowed: 1')
-  const allowedGroup = modelMenu.getByRole('group', { name: 'Allowed models' })
-  const unallowedGroup = modelMenu.getByRole('group', { name: 'Not allowed' })
-  await expect(allowedGroup).toBeVisible()
-  await expect(unallowedGroup).toBeVisible()
-  const [allowedGroupBox, unallowedGroupBox] = await Promise.all([
-    allowedGroup.boundingBox(),
-    unallowedGroup.boundingBox(),
-  ])
-  if (!allowedGroupBox || !unallowedGroupBox) throw new Error('Model permission groups are not visible')
-  expect(allowedGroupBox.y).toBeLessThan(unallowedGroupBox.y)
-  await page.keyboard.press('Escape')
-  await page.setViewportSize({ width: 493, height: 832 })
-
-  await expect(page.getByLabel('Requests per minute (RPM)')).toHaveValue('')
-  await page.getByLabel('Requests per minute (RPM)').fill('2')
-  await page.getByRole('button', { name: 'Save API Key' }).click()
-  await expect(page.getByText('API key saved.')).toBeVisible()
-  await expect.poll(() => modelIds).toEqual([modelId])
-  await expect(editor).toBeHidden()
-  await page.setViewportSize({ width: 1280, height: 720 })
-
-  await page.getByRole('row').filter({ hasText: 'test' }).getByRole('cell').nth(3).click()
-  const reopenedAllowAllModels = page.getByRole('switch', { name: 'Allow all models' })
-  await expect(reopenedAllowAllModels).not.toBeChecked()
-  await expect(page.getByRole('combobox', { name: 'Select allowed models' })).toContainText('Allowed: 1')
-  await reopenedAllowAllModels.click()
-  await expect(reopenedAllowAllModels).toBeChecked()
-  await expect(page.locator('#api-key-model-picker')).toHaveCount(0)
-  await page.getByRole('button', { name: 'Save API Key' }).click()
-  await expect.poll(() => ({ allowAllModelsState, modelIds })).toEqual({ allowAllModelsState: true, modelIds: [] })
-})
-
-test('New API Key starts with zero models checked when Allow all models is turned off, and zero models can be saved', async ({
-  page,
-}) => {
-  const modelId = '4d93a8ac-0d1f-4891-8780-55c2f566c084'
-  const secondModelId = 'd414f418-547e-4269-b917-fec9a10c39bb'
-  let storedKeys: Record<string, unknown>[] = [
-    {
-      id: 'key-single',
-      key: 'sk-single-secret',
-      name: 'Single model key',
-      rpm_limit: null,
-      is_enabled: true,
-      mcp_access_enabled: false,
-      transparent_injection_enabled: false,
-      transparent_injections: [],
-      expires_at: null,
-      created_at: '2026-08-17T00:00:00Z',
-      updated_at: '2026-08-17T00:00:00Z',
-      allow_all_models: false,
-      model_ids: [modelId],
-    },
-  ]
-  let createdInput: Record<string, unknown> | undefined
-  let updatedInput: Record<string, unknown> | undefined
-
-  await page.route('**/api/v1/models', async (route) => {
-    await route.fulfill({
-      json: {
-        data: [
-          {
-            id: modelId,
-            model_id: 'gpt-5.6-sol',
-            display_name: 'GPT 5.6 Sol',
-            balance: 'weighted',
-            is_enabled: true,
-            created_at: '2026-08-17T00:00:00Z',
-            targets: [],
-          },
-          {
-            id: secondModelId,
-            model_id: 'gpt-5.6-luna',
-            display_name: null,
-            balance: 'priority',
-            is_enabled: true,
-            created_at: '2026-08-17T00:00:00Z',
-            targets: [],
-          },
-        ],
-      },
-    })
-  })
-  await page.route('**/api/v1/api-keys', async (route) => {
-    if (route.request().method() === 'POST') {
-      createdInput = route.request().postDataJSON()
-      const created = {
-        id: 'key-new-zero',
-        key: 'sk-new-zero-secret',
-        name: createdInput?.name,
-        rpm_limit: null,
-        is_enabled: true,
-        mcp_access_enabled: Boolean(createdInput?.mcp_access_enabled),
-        transparent_injection_enabled: Boolean(createdInput?.transparent_injection_enabled),
-        transparent_injections: createdInput?.transparent_injections ?? [],
-        expires_at: null,
-        created_at: '2026-08-17T00:00:00Z',
-        updated_at: '2026-08-17T00:00:00Z',
-        allow_all_models: Boolean(createdInput?.allow_all_models),
-        model_ids: (createdInput?.model_ids as string[]) ?? [],
-      }
-      storedKeys = [created, ...storedKeys]
-      await route.fulfill({ json: { data: created } })
-      return
-    }
-    await route.fulfill({ json: { data: storedKeys } })
-  })
-  await page.route('**/api/v1/api-keys/key-single', async (route) => {
-    updatedInput = route.request().postDataJSON()
-    storedKeys = storedKeys.map((item) => (item.id === 'key-single' ? { ...item, ...updatedInput } : item))
-    await route.fulfill({ json: { data: storedKeys.find((item) => item.id === 'key-single') } })
-  })
-
-  await page.goto('/api-keys')
-  await page.getByRole('button', { name: 'Create API Key' }).click()
-  const editor = page.locator('[data-slot="sheet-content"]')
-  await expect(editor.getByRole('heading', { name: 'Create API Key' })).toBeVisible()
-  await editor.getByLabel('Name', { exact: true }).fill('MCP only')
-  const allowAllModels = editor.getByRole('switch', { name: 'Allow all models' })
-  await expect(allowAllModels).toBeChecked()
-  await allowAllModels.click()
-  await expect(allowAllModels).not.toBeChecked()
-
-  const modelPicker = editor.locator('#api-key-model-picker')
-  await expect(modelPicker).toContainText('Allowed: 0')
-  await modelPicker.click()
-  const modelMenu = page.locator('[data-slot="popover-content"]')
-  await expect(modelMenu.getByRole('group', { name: 'Allowed models' })).toHaveCount(0)
-  await expect(modelMenu.getByRole('group', { name: 'Not allowed' })).toBeVisible()
-  await page.keyboard.press('Escape')
-
-  await editor.getByRole('button', { name: 'Save API Key' }).click()
-  await expect.poll(() => createdInput).toMatchObject({ name: 'MCP only', allow_all_models: false, model_ids: [] })
-  await editor.getByRole('button', { name: 'Done' }).click()
-  await expect(editor).toBeHidden()
-
-  // Reopen the newly created 0-model key and verify it remains restricted with 0 allowed models.
-  await page.getByRole('row').filter({ hasText: 'MCP only' }).getByRole('cell').first().click()
-  await expect(editor.getByRole('switch', { name: 'Allow all models' })).not.toBeChecked()
-  await expect(editor.locator('#api-key-model-picker')).toContainText('Allowed: 0')
-  await editor.getByRole('button', { name: 'Cancel' }).click()
-  await expect(editor).toBeHidden()
-
-  // Existing restricted key with 1 model can uncheck that last model down to 0 and save.
-  await page.getByRole('row').filter({ hasText: 'Single model key' }).getByRole('cell').first().click()
-  await expect(editor.getByRole('switch', { name: 'Allow all models' })).not.toBeChecked()
-  await expect(editor.locator('#api-key-model-picker')).toContainText('Allowed: 1')
-  await editor.locator('#api-key-model-picker').click()
-  const singleMenu = page.locator('[data-slot="popover-content"]')
-  await singleMenu.getByText('GPT 5.6 Sol', { exact: true }).click()
-  await expect(editor.locator('#api-key-model-picker')).toContainText('Allowed: 0')
-  await page.keyboard.press('Escape')
-  await editor.getByRole('button', { name: 'Save API Key' }).click()
-  await expect.poll(() => updatedInput).toMatchObject({ allow_all_models: false, model_ids: [] })
-})
-
 test('API Key direct page titles itself with the key name, falls back to its ID, and keeps recovery when missing', async ({
   page,
 }) => {
@@ -553,17 +262,14 @@ test('API Key direct page titles itself with the key name, falls back to its ID,
     name: 'Direct client',
     rpm_limit: null,
     is_enabled: true,
-    mcp_access_enabled: false,
+    project_id: 'default',
     transparent_injection_enabled: false,
-    transparent_injections: [],
+    history_recall_enabled: false,
     expires_at: null,
     created_at: '2026-08-17T00:00:00Z',
     updated_at: '2026-08-17T00:00:00Z',
-    allow_all_models: true,
-    model_ids: [],
   }
   const unnamedKey = { ...apiKey, id: 'key-unnamed', key: 'sk-unnamed', name: '' }
-  await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: [] } }))
   await page.route('**/api/v1/api-keys', (route) => route.fulfill({ json: { data: [apiKey, unnamedKey] } }))
 
   await page.goto('/api-keys/key-direct')
@@ -577,7 +283,121 @@ test('API Key direct page titles itself with the key name, falls back to its ID,
 
   await page.goto('/api-keys/key-missing')
   await expect(title).toHaveText('API Key not found')
-  await expect(page.getByRole('link', { name: 'Back to API Keys' })).toHaveAttribute('href', '/api-keys')
+  await expect(page.getByRole('link', { name: 'Back to API Keys' })).toHaveAttribute('href', '/admin/api-keys')
+})
+
+test('key spend cycle uses a calendar anchor, preserves its schedule on reset and clears it with the limit', async ({
+  page,
+}) => {
+  const policy = { type: 'interval_days', days: 14, first_reset_date: '2020-01-01', time: '22:45', timezone: 'UTC' }
+  const next = '2030-01-02T22:45:00Z'
+  let key = {
+    ...advancedKey,
+    spend: { spent: '5', reset_at: null as string | null, next_reset_at: next },
+    spend_available: '15',
+  }
+  let created: unknown
+  let preview: unknown
+  let update: unknown
+  await page.route('**/api/v1/spend/preview', (route) => {
+    preview = route.request().postDataJSON()
+    return route.fulfill({ json: { data: { next_reset_at: next } } })
+  })
+  await page.route('**/api/v1/api-keys', (route) => {
+    if (route.request().method() !== 'POST') return route.fulfill({ json: { data: created ? [key] : [] } })
+    const input = route.request().postDataJSON()
+    created = input
+    key = { ...key, ...input }
+    return route.fulfill({ json: { data: key } })
+  })
+  await page.route('**/api/v1/api-keys/key-layout/spend/reset', (route) => {
+    key.spend = { spent: '0', reset_at: '2030-01-03T00:00:00Z', next_reset_at: '2030-01-16T22:45:00Z' }
+    key.spend_available = '20'
+    return route.fulfill({ json: { data: key.spend } })
+  })
+  await page.route('**/api/v1/api-keys/key-layout', (route) => {
+    update = route.request().postDataJSON()
+    return route.fulfill({ json: { data: { ...key, spend_limit: null, spend_reset_policy: null } } })
+  })
+  await page.goto('/admin/api-keys')
+  await page.getByRole('button', { name: 'Create first API Key' }).click()
+  const editor = page.locator('[data-slot="sheet-content"]')
+  await editor.getByLabel('Name', { exact: true }).fill('Scheduled client')
+  const amount = editor.locator('#api-key-spend-limit')
+  await amount.fill('20')
+  await editor.locator('#api-key-spend-limit-mode').click()
+  await page.getByRole('option', { name: 'Every N days' }).click()
+  await editor.getByLabel('Interval (days)').fill('14')
+  await editor.getByLabel('First reset date').fill('2020-01-01')
+  await editor.getByLabel('Reset time').fill('22:45')
+  await editor.getByLabel('Time zone (IANA)').fill('UTC')
+  await expect.poll(() => preview).toEqual(policy)
+  await expect(editor).toContainText('22:45 UTC. Available after reset: $20.00')
+  const save = editor.getByRole('button', { name: 'Save API Key' })
+  await save.click()
+  await editor.getByRole('button', { name: 'Done' }).click()
+  expect(created).toMatchObject({ spend_limit: '20', spend_reset_policy: policy })
+  const row = page.getByRole('row').filter({ hasText: 'Scheduled client' })
+  await expect(row).toContainText('Every 14 days')
+  await expect(row).toContainText('Next reset: 01/02/2030, 22:45 UTC')
+  await row.getByRole('button', { name: 'Scheduled client', exact: true }).click()
+  await expect(editor.getByLabel('First reset date')).toHaveValue('2020-01-01')
+  await editor.getByRole('button', { name: 'Reset spent' }).click()
+  await page.getByRole('alertdialog').getByRole('button', { name: 'Reset spent' }).click()
+  await expect(editor).toContainText('$0.00')
+  await expect(editor).toContainText('Next reset: 01/16/2030, 22:45 UTC')
+  await expect(editor).not.toContainText('01/02/2030')
+  await amount.clear()
+  await amount.press('Tab')
+  await expect(editor.locator('#api-key-spend-limit-mode')).toHaveText('Unlimited')
+  await save.click()
+  await expect(editor).toBeHidden()
+  expect(update).toEqual({ spend_limit: null, spend_reset_policy: null })
+})
+
+test('key spend cycle reloads at the boundary without overwriting the opened draft or a concurrent schedule', async ({
+  page,
+}) => {
+  await page.clock.install({ time: new Date('2030-01-31T15:58:00Z') })
+  const timeZone = 'Asia/Shanghai'
+  const schedule = { type: 'monthly', day: 1, time: '00:00', timezone: timeZone }
+  const next = '2030-01-31T16:00:00Z'
+  const capped = {
+    ...advancedKey,
+    spend_limit: '30',
+    spend_reset_policy: schedule,
+    spend_available: '0',
+    spend: { spent: '30', reset_at: '2029-12-31T16:00:00Z', next_reset_at: next },
+  }
+  let current = capped
+  let update: unknown
+  await page.route('**/api/v1/api-keys', (route) => route.fulfill({ json: { data: [current] } }))
+  await page.route('**/api/v1/spend/preview', (route) =>
+    route.fulfill({ json: { data: { next_reset_at: '2030-02-28T16:00:00Z' } } }),
+  )
+  await page.route('**/api/v1/api-keys/key-layout', (route) => {
+    update = route.request().postDataJSON()
+    return route.fulfill({ json: { data: current } })
+  })
+  await page.goto('/api-keys/key-layout')
+  const form = page.locator('form')
+  await expect(form).toContainText('01/01/2030, 00:00 Asia/Shanghai')
+  await expect(form).toContainText('Next reset: 02/01/2030, 00:00 Asia/Shanghai')
+  const name = form.locator('#api-key-name')
+  await name.fill('My draft')
+  current = {
+    ...capped,
+    spend_available: '30',
+    spend_reset_policy: { ...schedule, day: 2 },
+    spend: { spent: '0', reset_at: next, next_reset_at: '2030-02-01T16:00:00Z' },
+  }
+  await page.clock.fastForward('02:01')
+  await expect(form).toContainText('Next reset: 02/02/2030, 00:00 Asia/Shanghai')
+  await expect(form).toContainText('$0.00')
+  await expect(name).toHaveValue('My draft')
+  await expect(form.getByLabel('Day of month')).toHaveValue('1')
+  await form.getByRole('button', { name: 'Save API Key' }).click()
+  await expect.poll(() => update).toEqual({ name: 'My draft' })
 })
 
 const advancedKey = {
@@ -586,65 +406,91 @@ const advancedKey = {
   name: 'Layout client',
   rpm_limit: 60,
   is_enabled: true,
-  mcp_access_enabled: true,
+  project_id: 'default',
   transparent_injection_enabled: true,
-  transparent_injections: ['web_search'],
+  history_recall_enabled: false,
   expires_at: null,
   created_at: '2026-08-17T00:00:00Z',
   updated_at: '2026-08-17T00:00:00Z',
-  allow_all_models: true,
-  model_ids: [],
 }
 
 async function mockLayoutKey(page: Page, update?: (route: Route) => Promise<void>) {
-  await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: [] } }))
   await page.route('**/api/v1/api-keys', (route) => route.fulfill({ json: { data: [advancedKey] } }))
   await page.route('**/api/v1/api-keys/key-layout', async (route) => {
     if (update) await update(route)
     else await route.fulfill({ json: { data: advancedKey } })
   })
-  await page.route('**/api/v1/web-search/config', (route) => route.fulfill({ json: { data: { enabled: true } } }))
-  await page.route('**/api/v1/media-understanding', (route) =>
-    route.fulfill({ json: { data: { image: { enabled: false }, audio: { enabled: false } } } }),
-  )
-  await page.route('**/api/v1/media-generation/config', (route) =>
-    route.fulfill({
-      json: {
-        data: {
-          config: { image: { enabled: false, route_id: null }, speech: { enabled: false, route_id: null } },
-          validation: {
-            image: { valid: false, code: 'media_generation_route_missing', message: null },
-            speech: { valid: false, code: 'media_generation_route_missing', message: null },
-          },
-        },
-      },
-    }),
-  )
 }
 
+const editorControlIds = (scope: Locator) =>
+  scope.evaluate((root) =>
+    [...root.querySelectorAll('input[id], button[role="combobox"][id], button[role="switch"][id]')]
+      .map((element) => element.id)
+      .filter((id) => id.startsWith('api-key-')),
+  )
+
+test('API Key direct page and Sheet share field order and semantic widths', async ({ page }) => {
+  await mockLayoutKey(page)
+
+  await page.setViewportSize({ width: 2560, height: 1440 })
+  await page.goto('/api-keys/key-layout')
+  const form = page.locator('form')
+  await expect(form.getByLabel('Name', { exact: true })).toHaveValue('Layout client')
+  await expect(page.getByRole('heading', { level: 1, name: 'Layout client' })).toBeVisible()
+  const pageOrder = await editorControlIds(form)
+  const box = async (selector: string) => {
+    const rect = await page.locator(selector).boundingBox()
+    if (!rect) throw new Error(`${selector} is not visible`)
+    return rect
+  }
+  const rem = await page.evaluate(() => parseFloat(getComputedStyle(document.documentElement).fontSize))
+  // The RPM control is the 7rem input group including its unit suffix.
+  const rpmGroup = await box('[data-slot="input-group"]:has(#api-key-rpm-limit)')
+  expect(Math.abs(rpmGroup.width - 7 * rem)).toBeLessThanOrEqual(1)
+  // Center both groups as a unit. Free text fills only the primary column.
+  const formBox = (await form.boundingBox())!
+  const basics = (await form.getByRole('region', { name: 'Basic information' }).boundingBox())!
+  const quotas = (await form.getByRole('region', { name: 'Quotas' }).boundingBox())!
+  expect(basics.width).toBeGreaterThan(quotas.width)
+  expect(quotas.x).toBeGreaterThan(basics.x + basics.width)
+  expect(Math.abs(quotas.y - basics.y)).toBeLessThanOrEqual(1)
+  expect(Math.abs(quotas.x + quotas.width - formBox.x - formBox.width)).toBeLessThanOrEqual(1)
+  expect(rpmGroup.x).toBeGreaterThanOrEqual(quotas.x)
+  expect(rpmGroup.x + rpmGroup.width).toBeLessThanOrEqual(quotas.x + quotas.width + 1)
+  const route = (await page.locator('.route-page').boundingBox())!
+  expect(Math.abs(formBox.x - route.x - (route.x + route.width - formBox.x - formBox.width))).toBeLessThanOrEqual(1)
+  const nameBox = await box('#api-key-name')
+  expect(Math.abs(nameBox.x - formBox.x)).toBeLessThanOrEqual(1)
+  expect(Math.abs(nameBox.width - basics.width)).toBeLessThanOrEqual(1)
+  expect((await box('#api-key-expires')).width).toBeLessThanOrEqual(18 * rem + 1)
+  expect((await box('#api-key-secret')).width).toBeLessThanOrEqual(basics.width + 1)
+
+  const enabled = await box('#api-key-enabled')
+  const injection = await box('#api-key-transparent-injection')
+  expect(injection.y).toBeGreaterThan(enabled.y + enabled.height)
+  expect(Math.abs(injection.x - enabled.x)).toBeLessThan(1)
+
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.goto('/api-keys')
+  await page.getByRole('button', { name: 'Layout client', exact: true }).click()
+  const sheet = page.locator('[data-slot="sheet-content"]')
+  await expect(sheet.getByRole('heading', { name: 'Edit API Key' })).toBeVisible()
+  // The configuration summary that used to repeat under every title is gone.
+  await expect(sheet.getByText(/Set RPM, expiry, model access/)).toHaveCount(0)
+  expect(await editorControlIds(sheet)).toEqual(pageOrder)
+})
+
 for (const locale of ['en-US', 'zh-CN'] as const) {
-  test(`history recall remains readable and available when platform capabilities are unavailable (${locale}, 390px)`, async ({
-    page,
-  }) => {
+  test(`History recall explains cross-key access without clipping (${locale}, 390px)`, async ({ page }) => {
+    await mockLayoutKey(page)
     await page.addInitScript((language) => localStorage.setItem('stravia-locale', language), locale)
     await page.setViewportSize({ width: 390, height: 844 })
-    await mockLayoutKey(page)
-    for (const endpoint of ['web-search/config', 'media-understanding', 'media-generation/config']) {
-      await page.route(`**/api/v1/${endpoint}`, (route) => route.fulfill({ status: 503 }))
-    }
     await page.goto('/api-keys/key-layout')
     await expect(page.locator('html')).toHaveAttribute('lang', locale)
-    const history = page.locator('#api-key-inject-history-recall')
-    await history.scrollIntoViewIfNeeded()
-    await expect(history).toBeVisible()
-    await expect(history).toBeEnabled()
-    await expect(history).toHaveAttribute('aria-checked', 'false')
-    if (locale === 'zh-CN') {
-      await expect(page.getByRole('switch', { name: '历史回看', exact: true })).toBeVisible()
-    }
-    const descriptionId = await history.getAttribute('aria-describedby')
-    expect(descriptionId).toBeTruthy()
-    const description = page.locator(`[id="${descriptionId}"]`)
+    const zh = locale === 'zh-CN'
+    const recall = page.getByRole('switch', { name: zh ? '历史回看' : 'History recall' })
+    await expect(recall).toHaveAccessibleDescription(zh ? /其他 API Key/ : /other API keys/)
+    const description = page.getByText(zh ? /其他 API Key 的对话/ : /including those from other API keys/)
     await description.scrollIntoViewIfNeeded()
     await expect(description).toBeVisible()
     await expect(description).toContainText(locale === 'zh-CN' ? /[\u4e00-\u9fff]/ : /[a-zA-Z]/)
@@ -676,64 +522,8 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
       }),
     ).toBe(true)
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)
-    await history.click()
-    await expect(history).toHaveAttribute('aria-checked', 'true')
   })
 }
-
-const editorControlIds = (scope: Locator) =>
-  scope.evaluate((root) =>
-    [...root.querySelectorAll('input[id], button[role="combobox"][id], button[role="switch"][id]')]
-      .map((element) => element.id)
-      .filter((id) => id.startsWith('api-key-')),
-  )
-
-test('API Key direct page and Sheet share field order and semantic widths', async ({ page }) => {
-  await mockLayoutKey(page)
-
-  await page.setViewportSize({ width: 2560, height: 1440 })
-  await page.goto('/api-keys/key-layout')
-  const form = page.locator('form')
-  await expect(form.getByLabel('Name', { exact: true })).toHaveValue('Layout client')
-  await expect(page.getByRole('heading', { level: 1 }).filter({ hasText: 'Layout client' })).toBeVisible()
-  const pageOrder = await editorControlIds(form)
-  const box = async (selector: string) => {
-    const rect = await page.locator(selector).boundingBox()
-    if (!rect) throw new Error(`${selector} is not visible`)
-    return rect
-  }
-  const rem = await page.evaluate(() => parseFloat(getComputedStyle(document.documentElement).fontSize))
-  // The RPM control is the 7rem input group including its unit suffix.
-  const rpmGroup = await box('[data-slot="input-group"]:has(#api-key-rpm-limit)')
-  expect(Math.abs(rpmGroup.width - 7 * rem)).toBeLessThanOrEqual(1)
-  // Free-text controls fill the centered 48rem form column; short controls keep their semantic widths.
-  const formBox = (await form.boundingBox())!
-  expect(formBox.width).toBeLessThanOrEqual(48 * rem + 1)
-  const route = (await page.locator('.route-page').boundingBox())!
-  expect(Math.abs(formBox.x - route.x - (route.x + route.width - formBox.x - formBox.width))).toBeLessThanOrEqual(1)
-  const nameBox = await box('#api-key-name')
-  expect(Math.abs(nameBox.x - formBox.x)).toBeLessThanOrEqual(1)
-  expect(Math.abs(nameBox.width - formBox.width)).toBeLessThanOrEqual(1)
-  expect((await box('#api-key-expires')).width).toBeLessThanOrEqual(18 * rem + 1)
-  expect((await box('#api-key-secret')).width).toBeLessThanOrEqual(formBox.width + 1)
-
-  // Switches are rows, never side by side; auto-exposed features sit indented under their parent row.
-  const parent = await box('#api-key-transparent-injection')
-  const mcp = await box('#api-key-mcp-access')
-  const child = await box('#api-key-inject-web-search')
-  expect(parent.y).toBeGreaterThan(mcp.y + mcp.height)
-  expect(child.y).toBeGreaterThan(parent.y + parent.height)
-  expect(Math.abs(child.x + child.width - (parent.x + parent.width))).toBeLessThan(8)
-
-  await page.setViewportSize({ width: 1440, height: 900 })
-  await page.goto('/api-keys')
-  await page.getByRole('row').filter({ hasText: 'Layout client' }).getByRole('cell').nth(1).click()
-  const sheet = page.locator('[data-slot="sheet-content"]')
-  await expect(sheet.getByRole('heading', { name: 'Edit API Key' })).toBeVisible()
-  // The configuration summary that used to repeat under every title is gone.
-  await expect(sheet.getByText(/Set RPM, expiry, model access/)).toHaveCount(0)
-  expect(await editorControlIds(sheet)).toEqual(pageOrder)
-})
 
 test('API Key Sheet keeps switch rows readable at 390px', async ({ page }) => {
   await mockLayoutKey(page)
@@ -746,13 +536,7 @@ test('API Key Sheet keeps switch rows readable at 390px', async ({ page }) => {
   const sheet = page.locator('[data-slot="sheet-content"]')
   await expect(sheet.getByRole('heading', { name: 'Edit API Key' })).toBeVisible()
 
-  const ids = [
-    'api-key-enabled',
-    'api-key-allow-all-models',
-    'api-key-mcp-access',
-    'api-key-transparent-injection',
-    'api-key-inject-web-search',
-  ]
+  const ids = ['api-key-enabled', 'api-key-transparent-injection', 'api-key-history-recall']
   // Read every row in one layout pass. Scrolling each control into view between
   // measurements changes the viewport origin and invalidates earlier y values.
   const rects = await sheet.evaluate(
@@ -787,10 +571,12 @@ test('API Key direct page locks editing and leaving while saving and keeps the d
   await page.getByRole('button', { name: 'Save API Key' }).click()
 
   await expect(name).toBeDisabled()
-  await expect(page.locator('#api-key-mcp-access')).toBeDisabled()
+  await expect(page.locator('#api-key-project')).toBeDisabled()
+  await expect(page.locator('#api-key-transparent-injection')).toBeDisabled()
+  await expect(page.locator('#api-key-history-recall')).toBeDisabled()
   await expect(page.getByRole('button', { name: 'Save API Key' })).toBeDisabled()
   await expect(page.getByRole('link', { name: 'Cancel' })).toHaveAttribute('aria-disabled', 'true')
-  await page.locator('a[href="/providers"]').first().click()
+  await page.locator('a[href="/admin/providers"]').first().click()
   await expect(page).toHaveURL(/\/api-keys\/key-layout$/)
   await expect(page.getByRole('alertdialog', { name: 'Discard unsaved changes?' })).toHaveCount(0)
 
@@ -799,6 +585,6 @@ test('API Key direct page locks editing and leaving while saving and keeps the d
   await expect(name).toHaveValue('Renamed on page')
   await expect(page.locator('[data-sonner-toast]')).toBeVisible()
   // The draft survived, so leaving now asks first.
-  await page.locator('a[href="/providers"]').first().click()
+  await page.locator('a[href="/admin/providers"]').first().click()
   await expect(page.getByRole('alertdialog', { name: 'Discard unsaved changes?' })).toBeVisible()
 })

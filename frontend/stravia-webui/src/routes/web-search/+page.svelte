@@ -11,6 +11,7 @@ import { effectiveModelDisplayName, logicalModelOption, sortLogicalModels } from
 import type { ExternalSearchRoute, WebAccessSettings, WebSearchBackend, WebSearchConfig } from '#lib/types.js'
 import ExtensionSlot from '#lib/components/extension-slot.svelte'
 import PageHeader from '#lib/components/page-header.svelte'
+import RoutePage from '#lib/components/route-page.svelte'
 import ProxySelect from '#lib/components/proxy-select.svelte'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import SearchCombobox from '#lib/components/search-combobox.svelte'
@@ -247,7 +248,7 @@ async function selectFetchProxyMode(nextMode: string): Promise<void> {
 
 <svelte:head><title>{m.web_search_title()} · Stravia</title></svelte:head>
 
-<div class="route-page route-page-column">
+<RoutePage variant="settings">
   <PageHeader title={m.web_search_title()} />
 
   <section id="web-search" class="route-section" aria-labelledby="web-search-section-title">
@@ -316,7 +317,7 @@ async function selectFetchProxyMode(nextMode: string): Promise<void> {
                 <Spinner class="shrink-0" aria-label={m.web_search_saving_route()} />
               {/if}
               {#if routesReady && availableRoutes.length === 0 && !boundRouteId}
-                <Button type="button" variant="outline" size="sm" class="shrink-0" href={resolve('/models')}>
+                <Button type="button" variant="outline" size="sm" class="shrink-0" href={resolve('admin/models')}>
                   {m.connect_add_a_model()}
                 </Button>
               {/if}
@@ -348,7 +349,7 @@ async function selectFetchProxyMode(nextMode: string): Promise<void> {
             <Alert.Description class="flex flex-wrap items-baseline gap-x-2 gap-y-1">
               <span>{m.web_search_external_route_unavailable()}</span>
               <a
-                href={resolve('/models')}
+                href={resolve('admin/models')}
                 class="shrink-0 font-medium text-primary underline underline-offset-3 hover:text-primary/80">
                 {m.web_search_manage_models()}
               </a>
@@ -410,7 +411,7 @@ async function selectFetchProxyMode(nextMode: string): Promise<void> {
       {capabilities}
       props={{ settings: webAccessSettings, saving: fetchProxySaving }} />
   </section>
-</div>
+</RoutePage>
 
 <SettingsSheet
   bind:open={clearOpen}

@@ -125,7 +125,7 @@ async fn continuation_recovery_discards_failed_operation_metadata() {
         )
         .await
         .unwrap();
-    let model = admin
+    admin
         .create_model(CreateRoute {
             purpose: crate::db::models::RoutePurpose::Inference,
             model_id: "zdr-model".into(),
@@ -152,15 +152,14 @@ async fn continuation_recovery_discards_failed_operation_metadata() {
         .expect("Model");
     let key = admin
         .create_api_key(crate::db::models::CreateApiKey {
+            project_id: None,
             key: None,
             name: "ZDR key".into(),
             rpm_limit: None,
             expires_at: None,
-            mcp_access_enabled: true,
+            history_recall_enabled: false,
             transparent_injection_enabled: false,
-            transparent_injections: Default::default(),
-            allow_all_models: None,
-            model_ids: vec![model.id.into()],
+            spend_reset_policy: None,
             spend_limit: None,
         })
         .await

@@ -5,6 +5,7 @@ import Columns3Icon from '@lucide/svelte/icons/columns-3'
 
 import { Button } from '#lib/components/ui/button/index.js'
 import * as DropdownMenu from '#lib/components/ui/dropdown-menu/index.js'
+import ColumnMenuItems from './column-menu-items.svelte'
 import { dataTableFeatures, type DataTable } from './data-table.js'
 
 interface Props {
@@ -25,14 +26,6 @@ let { table, label, columnLabel }: Props = $props()
     {/snippet}
   </DropdownMenu.Trigger>
   <DropdownMenu.Content align="end" class="min-w-44">
-    <DropdownMenu.Group>
-      <DropdownMenu.Label>{label}</DropdownMenu.Label>
-      {#each table.getAllLeafColumns().filter((column) => column.getCanHide()) as column (column.id)}
-        <DropdownMenu.CheckboxItem
-          bind:checked={() => column.getIsVisible(), (value) => column.toggleVisibility(Boolean(value))}>
-          {columnLabel(column)}
-        </DropdownMenu.CheckboxItem>
-      {/each}
-    </DropdownMenu.Group>
+    <ColumnMenuItems {table} {label} {columnLabel} />
   </DropdownMenu.Content>
 </DropdownMenu.Root>

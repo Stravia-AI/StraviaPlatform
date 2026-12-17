@@ -6,7 +6,7 @@
 
 先从仓库 live 文件确立现状，不凭记忆或旧文档假设版本：
 
-- 读取目标插件 crate（`backend/crates/stravia-vendor-<crate>/src/`、`egress-shape*.json` 与 `tests/`）、对应 `backend/crates/stravia-core/src/plugin/network/shape/fixtures/*`、宿主验收测试与 `docs/research/` 文档，列出当前对齐版本、UA、端点、头序、传输封装、请求体白名单、shape 名称及 `revision`（若引用内置通用 shape，同时核对 `stravia-core/src/plugin/network/shape/data/`）。
+- 读取目标插件 crate（`backend/crates/stravia-vendor-<crate>/src/`、`egress-shape*.json` 与 `tests/`）、对应 `backend/crates/stravia-vendor-<crate>/tests/fixtures/*`、宿主验收测试与 `docs/research/` 文档，列出当前对齐版本、UA、端点、头序、传输封装、请求体白名单、shape 名称及 `revision`（若引用内置通用 shape，同时核对 `stravia-core/src/plugin/network/shape/data/`）。
 - **锁定官方最新主线目标版本**：先从官方默认面向用户的发布入口确立唯一目标版本（官方默认安装脚本、官网 changelog / latest 端点或主包 registry），核验版本与发布日期，不以滞后的开源镜像或仍在维护的旧渠道（如 legacy `stable` / v1）替代最新主线（如 `unified` / v2）。若最新主线相对现有插件发生架构或协议断代、改动明显超出当前范围，须在完成最新主线实抓取证后向用户呈报差异与取舍，不得静默降级到旧渠道版本。
 - 核对目标版本变更：
   - **开源客户端**：对比当前对齐 tag 至目标版本源码 diff，重点检查版本常量、UA 组合、模型发现与版本门控、HTTP／WS 头序与 beta 标志、请求体白名单、工具声明与会话元数据；若开源仓库滞后于最新发行包，仅作辅证，线缆行为以最新发行包实抓为准。
@@ -37,7 +37,7 @@
   - **TLS 或传输身份字节有变化**：必须递增对应 `backend/crates/stravia-vendor-<crate>/egress-shape*.json`（或通用内置 `shape/data/*.json`）的 `revision`，或新增独立 shape，禁止复用已变更连接身份的旧 `revision`。
   - **仅更新采集元数据（`source` provenance）且 TLS 字节完全一致**：保持 `revision` 不变。
 - **测试夹具与回归**：
-  - 刷新对应 `backend/crates/stravia-core/src/plugin/network/shape/fixtures/*.json` 与 `*.repeat.json`；有对照价值的历史 CLI 请求样本可按版本保留。
+  - 刷新对应 `backend/crates/stravia-vendor-<crate>/tests/fixtures/*.json` 与 `*.repeat.json`；有对照价值的历史 CLI 请求样本可按版本保留。
   - 同步更新插件单元测试、真实 Wasm 契约测试与宿主 shape 验收测试，断言精准覆盖变更点（头序、帧封装、标签、工具形状与关键回归）。
 - **文档**：更新对应 `docs/research/*.md`（写明版本、采集日期、实连与合成样本边界，不把客户端抓包写成上游永久放行承诺）。
 

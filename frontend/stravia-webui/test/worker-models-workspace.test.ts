@@ -18,7 +18,6 @@ import {
   buildFilesFromHubSelection,
   buildFilesFromUpdateCheck,
   buildHubWorkerModelId,
-  componentProgressPercent,
   DEFAULT_DISCOVER_FIT_FILTER,
   discoverLicenseDisplay,
   downloadProgressPercent,
@@ -403,7 +402,6 @@ describe('SSE download & component job patching', () => {
       downloaded_bytes: 50_000_000,
       total_bytes: 100_000_000,
     })
-    expect(componentProgressPercent(50_000_000, 100_000_000)).toBe(50)
 
     const doneEvt: ComponentJobEventPayload = {
       worker_id: 'wrk_01',

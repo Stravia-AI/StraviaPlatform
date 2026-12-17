@@ -66,7 +66,7 @@ impl LocalArtifactStore {
         &self,
         id: &ArtifactId,
     ) -> Result<Arc<dyn ArtifactReadGuard>, ArtifactError> {
-        if !valid_digest_id(id.as_str()) {
+        if !is_accepted_artifact_id(id.as_str()) {
             return Err(ArtifactError::NotFound);
         }
         match &self.database {

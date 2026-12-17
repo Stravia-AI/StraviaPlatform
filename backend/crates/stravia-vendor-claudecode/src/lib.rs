@@ -1,7 +1,7 @@
 //! Claude 订阅（Claude Code OAuth）专用供应商插件。
 //!
 //! 使用 Claude Pro/Max 账号的 OAuth 令牌调用 Anthropic Messages API。请求以
-//! 官方 2.1.334 的第一方交互流量为基准，并保留自定义工具的 `_` 名称隔离
+//! 官方 2.1.346 的第一方交互流量为基准，并保留自定义工具的 `_` 名称隔离
 //! （见 [`request`]）；客户端仍使用原始工具名。
 
 mod allowance;
@@ -187,6 +187,7 @@ pub fn descriptor() -> VendorDescriptor {
     ]);
     VendorDescriptor {
         supports_tool_feedback: false,
+        forwards_responses_image_generation: Some(false),
         egress_shapes: vec![
             serde_json::from_str(include_str!("../egress-shape.json"))
                 .expect("valid Claude Code egress shape"),
@@ -256,6 +257,9 @@ pub fn descriptor() -> VendorDescriptor {
             capabilities,
             website: None,
             implementation: None,
+            image_reference_limits: Default::default(),
+            default_image_reference_limit: None,
+            supports_transparent_image_background: false,
             config_groups: vec![ConfigGroup {
                 id: "advanced".into(),
                 label: crate::messages::advanced_group(),

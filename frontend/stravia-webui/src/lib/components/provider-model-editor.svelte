@@ -51,7 +51,7 @@ const modalityTargets = ['input', 'output'] as const
 const alignedActions = 'flex flex-wrap gap-2 empty:hidden'
 // 设置列够宽时短字段两列并排；窄时退回单列。
 const pairGrid =
-  'grid gap-x-6 gap-y-4 grid-cols-[repeat(auto-fill,minmax(max(min(100%,20rem),calc((100%-1.5rem)/2)),1fr))]'
+  'grid gap-x-6 gap-y-4 grid-cols-[repeat(auto-fill,minmax(max(min(100%,14rem),calc((100%-1.5rem)/2)),1fr))]'
 const stringFields: Array<{ key: StringField; label: () => string; multiline?: boolean }> = [
   { key: 'name', label: m.provider_model_field_name },
   { key: 'description', label: m.provider_model_field_description, multiline: true },
@@ -251,147 +251,153 @@ export function submit(): void {
     <p class="text-sm text-muted-foreground">{m.provider_model_editor_restore_unavailable_hint()}</p>
   {/if}
 
-  <FormSection title={m.provider_model_editor_model_information()}>
-    <!-- 设置列够宽时短字段两列并排；描述是多行文本，独占一行。 -->
-    <Field.Group class={`${pairGrid} empty:hidden`}>
-      {#each stringFields.filter((field) => !field.multiline) as field (field.key)}
-        {@render stringControl(field)}
-      {/each}
-      {#if !draft}
-        <Field.Field>
-          <Field.Label for="provider-model-selection" hint={m.provider_model_editor_visibility_help()}>
-            {m.common_availability_adding_models()}
-          </Field.Label>
-          <Select.Root
-            type="single"
-            {disabled}
-            value={detail.selection_policy}
-            onValueChange={(value: string) => value && onSelectionChange(value as ProviderModelSelectionPolicy)}>
-            <Select.Trigger
-              id="provider-model-selection"
-              class="w-full min-w-0"
-              aria-label={m.common_availability_adding_models()}>
-              {providerModelSelectionPolicyLabel(detail.selection_policy, localeState.current)}
-            </Select.Trigger>
-            <Select.Content>
-              <Select.Group>
-                <Select.Item value="auto">{m.common_use_synced_status()}</Select.Item>
-                <Select.Item value="force_enabled">{m.common_always_allow()}</Select.Item>
-                <Select.Item value="force_disabled">{m.common_don_t_allow()}</Select.Item>
-              </Select.Group>
-            </Select.Content>
-          </Select.Root>
-        </Field.Field>
-      {/if}
-      {#each stringFields.filter((field) => field.multiline) as field (field.key)}
-        {@render stringControl(field)}
-      {/each}
-    </Field.Group>
-    <div class={alignedActions}>
-      {#each stringFields.filter((field) => !hasField(field.key)) as field (field.key)}
-        <Button type="button" variant="outline" size="sm" onclick={() => addStringField(field.key)}>
-          <PlusIcon data-icon="inline-start" />{field.label()}
-        </Button>
-      {/each}
-    </div>
-  </FormSection>
+  <div
+    class="grid min-w-0 grid-cols-1 items-start gap-6 @min-[52rem]/model-editor:grid-cols-[minmax(0,4fr)_minmax(0,3fr)]">
+    <div class="flex min-w-0 flex-col gap-6">
+      <FormSection title={m.provider_model_editor_model_information()}>
+        <!-- 设置列够宽时短字段两列并排；描述是多行文本，独占一行。 -->
+        <Field.Group class={`${pairGrid} empty:hidden`}>
+          {#each stringFields.filter((field) => !field.multiline) as field (field.key)}
+            {@render stringControl(field)}
+          {/each}
+          {#if !draft}
+            <Field.Field>
+              <Field.Label for="provider-model-selection" hint={m.provider_model_editor_visibility_help()}>
+                {m.common_availability_adding_models()}
+              </Field.Label>
+              <Select.Root
+                type="single"
+                {disabled}
+                value={detail.selection_policy}
+                onValueChange={(value: string) => value && onSelectionChange(value as ProviderModelSelectionPolicy)}>
+                <Select.Trigger
+                  id="provider-model-selection"
+                  class="w-full min-w-0"
+                  aria-label={m.common_availability_adding_models()}>
+                  {providerModelSelectionPolicyLabel(detail.selection_policy, localeState.current)}
+                </Select.Trigger>
+                <Select.Content>
+                  <Select.Group>
+                    <Select.Item value="auto">{m.common_use_synced_status()}</Select.Item>
+                    <Select.Item value="force_enabled">{m.common_always_allow()}</Select.Item>
+                    <Select.Item value="force_disabled">{m.common_don_t_allow()}</Select.Item>
+                  </Select.Group>
+                </Select.Content>
+              </Select.Root>
+            </Field.Field>
+          {/if}
+          {#each stringFields.filter((field) => field.multiline) as field (field.key)}
+            {@render stringControl(field)}
+          {/each}
+        </Field.Group>
+        <div class={alignedActions}>
+          {#each stringFields.filter((field) => !hasField(field.key)) as field (field.key)}
+            <Button type="button" variant="outline" size="sm" onclick={() => addStringField(field.key)}>
+              <PlusIcon data-icon="inline-start" />{field.label()}
+            </Button>
+          {/each}
+        </div>
+      </FormSection>
 
-  <FormSection title={m.provider_model_editor_capabilities()}>
-    <Field.Group class={pairGrid}>
-      <Field.Field>
-        <div class="flex min-h-6 flex-wrap items-center justify-between gap-1">
-          <Field.Label for="provider-model-limit-context">{m.provider_model_editor_context()}</Field.Label>
-          {@render pinnedControl('limit.context', m.provider_model_editor_context())}
-        </div>
-        <Input
-          id="provider-model-limit-context"
-          type="number"
-          min="0"
-          step="1"
-          class="font-technical"
-          value={metadata.limit?.context ?? ''}
-          placeholder={m.model_specification_not_registered()}
-          oninput={(event: Event) => setLimit(inputValue(event))} />
-      </Field.Field>
-      <Field.Field>
-        <div class="flex min-h-6 flex-wrap items-center justify-between gap-1">
-          <Field.Label for="provider-model-reasoning-efforts" hint={m.provider_model_editor_effort_help()}>
-            {m.provider_model_editor_reasoning_efforts()}
-          </Field.Label>
-          {@render pinnedControl('reasoning_efforts', m.provider_model_editor_reasoning_efforts())}
-        </div>
-        <ReasoningEffortSelect
-          id="provider-model-reasoning-efforts"
-          {disabled}
-          registered={detail.metadata.reasoning_efforts}
-          bind:value={() => metadata.reasoning_efforts ?? [], setEfforts} />
-      </Field.Field>
-      {#if hasField('modalities') && metadata.modalities}
-        {#each modalityTargets as target (target)}
-          {@const label =
-            target === 'input'
-              ? m.provider_model_editor_accepted_input_types()
-              : m.provider_model_editor_generated_output_types()}
+      <FormSection title={m.provider_model_editor_capabilities()}>
+        <Field.Group class={pairGrid}>
           <Field.Field>
             <div class="flex min-h-6 flex-wrap items-center justify-between gap-1">
-              <Field.Label for={`provider-model-${target}-modalities`}>{label}</Field.Label>
-              {@render pinnedControl(`modalities.${target}`, label)}
+              <Field.Label for="provider-model-limit-context">{m.provider_model_editor_context()}</Field.Label>
+              {@render pinnedControl('limit.context', m.provider_model_editor_context())}
             </div>
-            <ModalitySelect
-              id={`provider-model-${target}-modalities`}
-              registered={detail.metadata.modalities?.[target]}
-              {target}
-              {disabled}
-              bind:value={
-                () => metadata.modalities?.[target] ?? [], (values: string[]) => setModalityValues(target, values)
-              } />
+            <Input
+              id="provider-model-limit-context"
+              type="number"
+              min="0"
+              step="1"
+              class="font-technical"
+              value={metadata.limit?.context ?? ''}
+              placeholder={m.model_specification_not_registered()}
+              oninput={(event: Event) => setLimit(inputValue(event))} />
           </Field.Field>
-        {/each}
-      {/if}
-    </Field.Group>
-    <div class={alignedActions}>
-      {#if !hasField('modalities')}
-        <Button type="button" variant="outline" size="sm" onclick={addModalities}>
-          <PlusIcon data-icon="inline-start" />{m.provider_model_editor_modalities()}
-        </Button>
-      {/if}
+          <Field.Field>
+            <div class="flex min-h-6 flex-wrap items-center justify-between gap-1">
+              <Field.Label for="provider-model-reasoning-efforts" hint={m.provider_model_editor_effort_help()}>
+                {m.provider_model_editor_reasoning_efforts()}
+              </Field.Label>
+              {@render pinnedControl('reasoning_efforts', m.provider_model_editor_reasoning_efforts())}
+            </div>
+            <ReasoningEffortSelect
+              id="provider-model-reasoning-efforts"
+              {disabled}
+              registered={detail.metadata.reasoning_efforts}
+              bind:value={() => metadata.reasoning_efforts ?? [], setEfforts} />
+          </Field.Field>
+          {#if hasField('modalities') && metadata.modalities}
+            {#each modalityTargets as target (target)}
+              {@const label =
+                target === 'input'
+                  ? m.provider_model_editor_accepted_input_types()
+                  : m.provider_model_editor_generated_output_types()}
+              <Field.Field>
+                <div class="flex min-h-6 flex-wrap items-center justify-between gap-1">
+                  <Field.Label for={`provider-model-${target}-modalities`}>{label}</Field.Label>
+                  {@render pinnedControl(`modalities.${target}`, label)}
+                </div>
+                <ModalitySelect
+                  id={`provider-model-${target}-modalities`}
+                  registered={detail.metadata.modalities?.[target]}
+                  {target}
+                  {disabled}
+                  bind:value={
+                    () => metadata.modalities?.[target] ?? [], (values: string[]) => setModalityValues(target, values)
+                  } />
+              </Field.Field>
+            {/each}
+          {/if}
+        </Field.Group>
+        <div class={alignedActions}>
+          {#if !hasField('modalities')}
+            <Button type="button" variant="outline" size="sm" onclick={addModalities}>
+              <PlusIcon data-icon="inline-start" />{m.provider_model_editor_modalities()}
+            </Button>
+          {/if}
+        </div>
+      </FormSection>
     </div>
-  </FormSection>
-
-  <FormSection title={rpm ? m.provider_model_editor_pricing_limits() : m.provider_model_editor_pricing()}>
-    <div class="flex flex-col gap-4">
-      {#if rpm}
-        <div class={pairGrid}>{@render rpm()}</div>
-      {/if}
-      {#if hasField('cost')}
-        <PriceEditor
-          bind:value={cost}
-          {customCurrency}
-          {disabled}
-          idPrefix="provider-model-cost"
-          {pinnedFields}
-          {restorableFields}
-          onRestore={(field: string) => onRestore?.([field])}
-          onFieldTouch={(field) => touch(`cost.${field}`)}
-          onRemove={removeCost} />
-      {:else}
-        <Button type="button" variant="outline" size="sm" class="self-start" onclick={addCost}>
-          <PlusIcon data-icon="inline-start" />{m.provider_model_editor_pricing()}
-        </Button>
-      {/if}
-    </div>
-  </FormSection>
+    <FormSection
+      class="@min-[52rem]/model-editor:border-s @min-[52rem]/model-editor:ps-5"
+      title={rpm ? m.provider_model_editor_pricing_limits() : m.provider_model_editor_pricing()}>
+      <div class="flex flex-col gap-4">
+        {#if rpm}
+          <div class={pairGrid}>{@render rpm()}</div>
+        {/if}
+        {#if hasField('cost')}
+          <PriceEditor
+            bind:value={cost}
+            {customCurrency}
+            {disabled}
+            idPrefix="provider-model-cost"
+            {pinnedFields}
+            {restorableFields}
+            onRestore={(field: string) => onRestore?.([field])}
+            onFieldTouch={(field) => touch(`cost.${field}`)}
+            onRemove={removeCost} />
+        {:else}
+          <Button type="button" variant="outline" size="sm" class="self-start" onclick={addCost}>
+            <PlusIcon data-icon="inline-start" />{m.provider_model_editor_pricing()}
+          </Button>
+        {/if}
+      </div>
+    </FormSection>
+  </div>
 
   {#if extensionEntries.length > 0}
     <Collapsible.Root class="border-t pt-2" bind:open={extensionsOpen}>
       <Collapsible.Trigger
         type="button"
-        class="group/extensions flex w-full items-center gap-2 rounded-md py-2 text-left text-sm font-medium text-muted-foreground transition-colors duration-[140ms] ease-[cubic-bezier(0.2,0,0,1)] hover:text-foreground">
+        class="group/extensions flex w-full items-center gap-2 rounded-md py-2 text-left text-sm font-medium text-muted-foreground motion-safe:transition-colors motion-safe:duration-[140ms] ease-[cubic-bezier(0.2,0,0,1)] hover:text-foreground">
         <ChevronRightIcon
-          class="size-4 shrink-0 transition-transform duration-[140ms] ease-[cubic-bezier(0.2,0,0,1)] group-data-[state=open]/extensions:rotate-90"
+          class="size-4 shrink-0 motion-safe:transition-transform motion-safe:duration-[140ms] ease-[cubic-bezier(0.2,0,0,1)] group-data-[state=open]/extensions:rotate-90"
           aria-hidden="true" />{m.provider_model_editor_extension_fields_read_only()} · {extensionEntries.length}
       </Collapsible.Trigger>
-      <Collapsible.Content>
+      <Collapsible.Content class="motion-safe:animate-in motion-safe:fade-in motion-safe:duration-150">
         <pre
           class="mt-2 max-h-64 overflow-auto whitespace-pre-wrap break-all rounded-lg border bg-muted/40 p-3 font-technical text-xs">{JSON.stringify(
             detail.extensions,

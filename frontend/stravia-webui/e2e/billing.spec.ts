@@ -4,6 +4,9 @@ import { prepareApp } from './prepare-app'
 
 test.beforeEach(async ({ page }) => {
   await prepareApp(page)
+  await page.route('**/api/v1/projects', (route) =>
+    route.fulfill({ json: { data: [{ id: 'default', name: 'Default project', is_default: true }] } }),
+  )
 })
 
 test('custom currency requires first-save confirmation and shows the frozen summary', async ({ page }) => {
@@ -48,14 +51,11 @@ test('API Key spend limit, spent amount, and reset use the display currency', as
     spend_limit: '36' as string | null,
     spend: { spent: '12.5', reset_at: null as string | null },
     is_enabled: true,
-    mcp_access_enabled: false,
+    project_id: 'default',
     transparent_injection_enabled: false,
-    transparent_injections: [],
     expires_at: null,
     created_at: '2026-10-01T00:00:00Z',
     updated_at: '2026-10-01T00:00:00Z',
-    allow_all_models: true,
-    model_ids: [],
   }
   let savedInput: Record<string, unknown> | undefined
 
@@ -79,28 +79,6 @@ test('API Key spend limit, spent amount, and reset use the display currency', as
   })
   await page.route('**/api/v1/api-keys', async (route) => {
     await route.fulfill({ json: { data: [apiKey] } })
-  })
-  await page.route('**/api/v1/models', async (route) => {
-    await route.fulfill({ json: { data: [] } })
-  })
-  await page.route('**/api/v1/web-search/config', async (route) => {
-    await route.fulfill({ json: { data: { enabled: false } } })
-  })
-  await page.route('**/api/v1/media-understanding', async (route) => {
-    await route.fulfill({ json: { data: { image: { enabled: false }, audio: { enabled: false } } } })
-  })
-  await page.route('**/api/v1/media-generation/config', async (route) => {
-    await route.fulfill({
-      json: {
-        data: {
-          config: { image: { enabled: false, route_id: null }, speech: { enabled: false, route_id: null } },
-          validation: {
-            image: { valid: false, code: 'media_generation_route_missing', message: null },
-            speech: { valid: false, code: 'media_generation_route_missing', message: null },
-          },
-        },
-      },
-    })
   })
 
   await page.setViewportSize({ width: 1279, height: 900 })
@@ -130,14 +108,11 @@ test('API Key list shows the available balance in the display currency and Unlim
   const base = {
     rpm_limit: null,
     is_enabled: true,
-    mcp_access_enabled: false,
+    project_id: 'default',
     transparent_injection_enabled: false,
-    transparent_injections: [],
     expires_at: null,
     created_at: '2026-10-01T00:00:00Z',
     updated_at: '2026-10-01T00:00:00Z',
-    allow_all_models: true,
-    model_ids: [],
   }
   const apiKeys = [
     {
@@ -178,9 +153,6 @@ test('API Key list shows the available balance in the display currency and Unlim
   })
   await page.route('**/api/v1/api-keys', async (route) => {
     await route.fulfill({ json: { data: apiKeys } })
-  })
-  await page.route('**/api/v1/models', async (route) => {
-    await route.fulfill({ json: { data: [] } })
   })
 
   await page.setViewportSize({ width: 1279, height: 900 })

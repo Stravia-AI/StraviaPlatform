@@ -6,6 +6,7 @@ pub mod money;
 pub mod postgres;
 #[cfg(test)]
 mod prompt_admission_tests;
+mod spend;
 pub mod sql;
 pub mod sqlite;
 pub mod traits;
@@ -13,6 +14,7 @@ pub mod traits;
 mod worker_tests;
 
 pub use money::CUSTOM_CURRENCY_SETTING_KEY;
+pub use traits::WorkerStorage;
 
 fn validate_admission(admission: &PromptAdmission) -> anyhow::Result<Option<i64>> {
     anyhow::ensure!(
@@ -45,18 +47,56 @@ fn validate_admission(admission: &PromptAdmission) -> anyhow::Result<Option<i64>
 pub(crate) struct MergedApiKeyUpdate {
     pub(crate) token: String,
     pub(crate) name: String,
+    pub(crate) project_id: String,
     pub(crate) rpm_limit: Option<i32>,
     pub(crate) spend_limit_nanos: Option<i64>,
+    pub(crate) spend_change: Option<spend::SpendChange>,
     pub(crate) is_enabled: bool,
-    pub(crate) mcp_access_enabled: bool,
     pub(crate) transparent_injection_enabled: bool,
-    pub(crate) transparent_injections: crate::db::models::TransparentInjectionSet,
+    pub(crate) history_recall_enabled: bool,
     pub(crate) expires_at: Option<String>,
+}
+
+pub(crate) struct MergedProjectUpdate {
+    pub(crate) icon: crate::db::models::ProjectIcon,
+    pub(crate) name: String,
+    pub(crate) description: String,
+    pub(crate) is_enabled: bool,
+    pub(crate) rpm_limit: Option<i32>,
+    pub(crate) spend_limit_nanos: Option<i64>,
+    pub(crate) spend_change: Option<spend::SpendChange>,
     pub(crate) allow_all_models: bool,
     pub(crate) model_ids: Option<Vec<String>>,
 }
 
-pub(crate) fn resolve_create_model_scope(
+pub(crate) fn merge_project_update(
+    current: crate::db::models::Project,
+    input: crate::db::models::UpdateProject,
+) -> anyhow::Result<MergedProjectUpdate> {
+    let (spend_limit_nanos, spend_change) = spend::merge_limit(
+        current.spend_limit_nanos,
+        input.spend_limit,
+        input.spend_reset_policy,
+    )?;
+    let (allow_all_models, model_ids) = resolve_update_model_scope(
+        current.allow_all_models,
+        input.allow_all_models,
+        input.model_ids.as_deref(),
+    )?;
+    Ok(MergedProjectUpdate {
+        icon: input.icon.unwrap_or(current.icon),
+        name: input.name.unwrap_or(current.name),
+        description: input.description.unwrap_or(current.description),
+        is_enabled: input.is_enabled.unwrap_or(current.is_enabled),
+        rpm_limit: input.rpm_limit.unwrap_or(current.rpm_limit),
+        spend_limit_nanos,
+        spend_change,
+        allow_all_models,
+        model_ids,
+    })
+}
+
+pub fn resolve_create_model_scope(
     allow_all_models: Option<bool>,
     model_ids: &[String],
 ) -> anyhow::Result<(bool, Vec<String>)> {
@@ -82,7 +122,7 @@ pub(crate) fn resolve_create_model_scope(
     }
 }
 
-pub(crate) fn resolve_update_model_scope(
+pub fn resolve_update_model_scope(
     current_allow_all: bool,
     allow_all_models: Option<bool>,
     model_ids: Option<&[String]>,
@@ -118,33 +158,33 @@ pub(crate) fn merge_api_key_update(
     current: crate::db::models::ApiKey,
     input: crate::db::models::UpdateApiKey,
 ) -> anyhow::Result<MergedApiKeyUpdate> {
-    let spend_limit_nanos = match input.spend_limit {
-        Some(value) => crate::storage::money::parse_spend_limit(value.as_deref())?,
-        None => current.spend_limit_nanos,
-    };
-    let (allow_all_models, model_ids) = resolve_update_model_scope(
-        current.allow_all_models,
-        input.allow_all_models,
-        input.model_ids.as_deref(),
+    let (spend_limit_nanos, spend_change) = spend::merge_limit(
+        current.spend_limit_nanos,
+        input.spend_limit,
+        input.spend_reset_policy,
     )?;
+    // Compare against the locked row: an earlier admin read may predate a rebind.
+    let same_project = input
+        .project_id
+        .as_deref()
+        .is_none_or(|id| id.trim() == current.project_id);
+    let history_recall_enabled = same_project
+        && input
+            .history_recall_enabled
+            .unwrap_or(current.history_recall_enabled);
     Ok(MergedApiKeyUpdate {
         token: input.key.unwrap_or(current.token),
         name: input.name.unwrap_or(current.name),
+        project_id: input.project_id.unwrap_or(current.project_id),
         rpm_limit: input.rpm_limit.unwrap_or(current.rpm_limit),
         spend_limit_nanos,
+        spend_change,
         is_enabled: input.is_enabled.unwrap_or(current.is_enabled),
-        mcp_access_enabled: input
-            .mcp_access_enabled
-            .unwrap_or(current.mcp_access_enabled),
         transparent_injection_enabled: input
             .transparent_injection_enabled
             .unwrap_or(current.transparent_injection_enabled),
-        transparent_injections: input
-            .transparent_injections
-            .unwrap_or(current.transparent_injections),
+        history_recall_enabled,
         expires_at: input.expires_at.unwrap_or(current.expires_at),
-        allow_all_models,
-        model_ids,
     })
 }
 

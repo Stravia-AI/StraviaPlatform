@@ -19,18 +19,15 @@ use futures::StreamExt;
 use serde::Deserialize;
 use stravia_core::Gateway;
 use stravia_core::media_generation::client::{
-    ImageGatewayError, MAX_CLIENT_IMAGE_BYTES, MAX_CLIENT_REFERENCE_IMAGES, OpenAiImageEditRequest,
-    OpenAiImageGenerateRequest, RawReferenceImage, parse_json_reference_image,
+    ImageGatewayError, MAX_CLIENT_IMAGE_BYTES, OpenAiImageEditRequest, OpenAiImageGenerateRequest,
+    RawReferenceImage, parse_json_reference_image,
 };
 use stravia_runtime_contract::CancellationToken;
 
 const MAX_GENERATE_JSON_BYTES: usize = 1024 * 1024;
-/// Up to 5 reference images × 32 MiB + 10 MiB multipart/JSON framing overhead.
-const MAX_EDIT_MULTIPART_BYTES: u64 =
-    (MAX_CLIENT_IMAGE_BYTES as u64) * (MAX_CLIENT_REFERENCE_IMAGES as u64) + 10 * 1024 * 1024;
-/// Base64-encoded JSON body for 5 × 32 MiB images (~214 MiB) + overhead.
-const MAX_EDIT_JSON_BYTES: usize =
-    (MAX_CLIENT_IMAGE_BYTES.div_ceil(3) * 4) * MAX_CLIENT_REFERENCE_IMAGES + 4 * 1024 * 1024;
+// Body byte budgets, independent of target model reference limits.
+const MAX_EDIT_MULTIPART_BYTES: u64 = 170 * 1024 * 1024;
+const MAX_EDIT_JSON_BYTES: usize = 218 * 1024 * 1024;
 const MAX_PART_HEADER_BYTES: usize = 16 * 1024;
 const MAX_TEXT_FIELD_BYTES: usize = 1024 * 1024;
 
@@ -150,6 +147,8 @@ struct JsonImageEditBody {
     #[serde(default)]
     resolution: Option<String>,
     #[serde(default)]
+    background: Option<String>,
+    #[serde(default)]
     quality: Option<String>,
     #[serde(default)]
     user: Option<String>,
@@ -231,14 +230,6 @@ async fn parse_edit_json(body: Body) -> Result<OpenAiImageEditRequest, ImageGate
                 references.push(parse_json_reference_image(&item)?);
             }
             JsonImageInput::Many(items) => {
-                if items.len() > MAX_CLIENT_REFERENCE_IMAGES {
-                    return Err(ImageGatewayError::invalid_request(
-                        Some("image"),
-                        format!(
-                            "Image generation accepts at most {MAX_CLIENT_REFERENCE_IMAGES} reference images"
-                        ),
-                    ));
-                }
                 for item in items {
                     references.push(parse_json_reference_image(&item)?);
                 }
@@ -246,14 +237,6 @@ async fn parse_edit_json(body: Body) -> Result<OpenAiImageEditRequest, ImageGate
         }
     }
     if let Some(images) = raw.images {
-        if references.len() + images.len() > MAX_CLIENT_REFERENCE_IMAGES {
-            return Err(ImageGatewayError::invalid_request(
-                Some("images"),
-                format!(
-                    "Image generation accepts at most {MAX_CLIENT_REFERENCE_IMAGES} reference images"
-                ),
-            ));
-        }
         for item in images {
             let value = match item {
                 JsonImageEntry::Raw(s) => s,
@@ -274,6 +257,7 @@ async fn parse_edit_json(body: Body) -> Result<OpenAiImageEditRequest, ImageGate
         output_format: raw.output_format,
         aspect_ratio: raw.aspect_ratio,
         resolution: raw.resolution,
+        background: raw.background,
         quality: raw.quality,
         user: raw.user,
     })
@@ -404,6 +388,7 @@ async fn parse_edit_multipart(
     let mut output_format: Option<String> = None;
     let mut aspect_ratio: Option<String> = None;
     let mut resolution: Option<String> = None;
+    let mut background: Option<String> = None;
     let mut quality: Option<String> = None;
     let mut user: Option<String> = None;
 
@@ -473,15 +458,6 @@ async fn parse_edit_multipart(
         let field_name = headers.name.as_deref().unwrap_or_default();
         let is_image_part = matches!(field_name, "image" | "image[]");
         let is_mask_part = field_name == "mask";
-
-        if is_image_part && references.len() >= MAX_CLIENT_REFERENCE_IMAGES {
-            return Err(ImageGatewayError::invalid_request(
-                Some("image"),
-                format!(
-                    "Image generation accepts at most {MAX_CLIENT_REFERENCE_IMAGES} reference images"
-                ),
-            ));
-        }
 
         let max_part_bytes = if is_image_part || is_mask_part {
             MAX_CLIENT_IMAGE_BYTES
@@ -574,6 +550,7 @@ async fn parse_edit_multipart(
                         "output_format" => output_format = Some(value),
                         "aspect_ratio" => aspect_ratio = Some(value),
                         "resolution" => resolution = Some(value),
+                        "background" => background = Some(value),
                         "quality" => quality = Some(value),
                         "user" => user = Some(value),
                         _ => {}
@@ -632,6 +609,7 @@ async fn parse_edit_multipart(
         output_format,
         aspect_ratio,
         resolution,
+        background,
         quality,
         user,
     })

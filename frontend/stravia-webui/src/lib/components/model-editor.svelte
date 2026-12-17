@@ -20,7 +20,8 @@ import PlusIcon from '@lucide/svelte/icons/plus'
 import SearchIcon from '@lucide/svelte/icons/search'
 import SlidersHorizontalIcon from '@lucide/svelte/icons/sliders-horizontal'
 import Trash2Icon from '@lucide/svelte/icons/trash-2'
-import { tick, untrack } from 'svelte'
+import UserRoundPlusIcon from '@lucide/svelte/icons/user-round-plus'
+import { tick, untrack, type ComponentProps } from 'svelte'
 import { SvelteMap } from 'svelte/reactivity'
 import { toast } from 'svelte-sonner'
 import { admin, currencyQueryOptions, invalidateRouteCatalogs } from '#lib/admin-client.js'
@@ -30,9 +31,12 @@ import { localizeBackendErrorMessage, unrepresentableThinkingTarget } from '#lib
 import { startDragAutoscroll } from '#lib/drag-autoscroll.js'
 import { experimentalFeatures } from '#lib/experimental-features.svelte.js'
 import { beginPointerDrag } from '#lib/pointer-drag.js'
+import { accountHoldReasonLabel, accountHoldStatusTone } from '#lib/provider-account-hold.js'
+import { providerUnavailableReason } from '#lib/route-destinations.js'
 import { idNameOption, type SearchComboboxOption } from '#lib/search-combobox-option.js'
 import { formatList } from '#lib/format.js'
-import { currencyForKind } from '#lib/money.js'
+import { currencyForKind, formatMoney, hasMoneyRecords } from '#lib/money.js'
+import { liveStatsWindow } from '#lib/stats-window.js'
 import { effectiveModelDisplayName, routePurposeLabels } from '#lib/logical-model.js'
 import { protocolDisplayName, resolveProtocol } from '#lib/protocol.js'
 import {
@@ -78,6 +82,7 @@ import {
   createRouteTargetForms,
   extractTargetGroupConfig,
   groupLaneTargetsByModel,
+  groupModelAlternatives,
   hasOtherSameTypeProvidersForModel,
   inheritGroupConfigForNewTarget,
   isTargetConfigured,
@@ -113,8 +118,11 @@ import {
 import BatchAddSheet from './model-editor/batch-add-sheet.svelte'
 import GroupConfigSheet from './model-editor/group-config-sheet.svelte'
 import TargetDetailSheet from './model-editor/target-detail-sheet.svelte'
+import TargetStatusMark from './model-editor/target-status-mark.svelte'
 import ModelSpecification from '#lib/components/model-specification.svelte'
+import EditorActions from '#lib/components/editor-actions.svelte'
 import PageHeader from '#lib/components/page-header.svelte'
+import RoutePage from '#lib/components/route-page.svelte'
 import SearchCombobox from '#lib/components/search-combobox.svelte'
 import SettingRow from '#lib/components/setting-row.svelte'
 import StatusIndicator from '#lib/components/status-indicator.svelte'
@@ -191,6 +199,13 @@ let billing = $state(untrack(() => routeBillingDraftFromModel(initialModel?.bill
 let billingTouched = $state(false)
 let billingErrors = $state<string[]>([])
 const billingCurrencyQuery = createQuery(() => currencyQueryOptions())
+const routeCosts = createQuery(() => ({
+  queryKey: ['stats-models', 'route-cost-30d'],
+  queryFn: () => admin.stats.models(liveStatsWindow(30 * 86_400_000), undefined, 'route'),
+  enabled: Boolean(initialModel),
+}))
+// Stats track the immutable route UUID, not the editable client-facing model ID.
+const usage = $derived(routeCosts.data?.find((item) => item.model_id === initialModel?.id && !item.deleted))
 const customCurrency = $derived(billingCurrencyQuery.data ?? null)
 const billingModes = $derived(orderedBillingModesForPurpose(form.purpose))
 const billingAmountIssue = $derived(isUnitBillingMode(billing.mode) ? validateUnitBillingAmount(billing.amount) : '')
@@ -305,6 +320,7 @@ const workersQuery = createQuery(() => ({
 const workers = $derived(workersQueryEnabled ? (workersQuery.data ?? []) : [])
 
 const availableProviders = $derived(providersForRoutePurpose(providers, form.purpose))
+const providerById = $derived(new Map(providers.map((provider) => [provider.id, provider] as const)))
 const targetLanes = $derived(priorityLanes(targets))
 const enabledTargetCount = $derived(targets.filter((target) => target.enabled).length)
 const disabledTargets = $derived(targets.filter((target) => !target.enabled))
@@ -421,10 +437,68 @@ function targetStateLabel(state: TargetRuntimeStatus['state'], cooldownMs: numbe
     : label
 }
 
-function targetHasRuntimeError(status: TargetRuntimeStatus | undefined): boolean {
-  if (!status) return false
-  if (status.backend_kind === 'worker') return !status.worker_online
-  return Boolean(status.credential_invalid)
+type TargetMark = ComponentProps<typeof TargetStatusMark>
+
+function targetProviderReason(target: RouteTargetForm, runtime = targetRuntimeStatus(target)) {
+  if (target.backendKind !== 'provider') return null
+  const provider = providerById.get(target.providerId)
+  const status = runtime?.backend_kind === 'provider' ? runtime : undefined
+  if (!provider) return status?.provider_disabled ? 'provider_disabled' : null
+  return providerUnavailableReason(provider, status)
+}
+
+function targetStatus(
+  target: RouteTargetForm,
+  status: TargetRuntimeStatus | undefined,
+  reason: ReturnType<typeof targetProviderReason>,
+): TargetMark | undefined {
+  if (targetPurposeMismatch(target)) {
+    const mismatch = m.route_purpose_mismatch()
+    const label =
+      !target.enabled && reason === 'provider_disabled'
+        ? formatList([m.model_editor_target_status_provider_disabled(), mismatch])
+        : mismatch
+    return { tone: 'error', label }
+  }
+  if (reason === 'provider_disabled')
+    return { tone: 'neutral', label: m.model_editor_target_status_provider_disabled() }
+  if (!target.enabled || !status) return
+  if (status.backend_kind === 'worker') {
+    if (!status.worker_online) return { tone: 'error', label: m.model_editor_target_status_worker_offline() }
+    const ready = status.model_ready && status.state === 'available'
+    const label = !status.model_ready
+      ? m.model_editor_target_status_worker_model_unavailable()
+      : ready
+        ? m.model_editor_target_status_worker_ready()
+        : targetStateLabel(status.state, status.cooldown_remaining_ms)
+    return {
+      tone: ready ? 'healthy' : 'warning',
+      label: `${label} · ${m.model_editor_target_status_worker_queue({ count: status.active_queue_depth })}`,
+    }
+  }
+  const provider = providerById.get(status.provider_id)
+  if (!provider) return
+  switch (reason) {
+    case 'credential_invalid':
+      return { tone: 'error', label: m.model_editor_target_status_credential_invalid() }
+    case 'account_held': {
+      const { reason: hold } = provider.account_hold!
+      return { tone: accountHoldStatusTone(hold), label: accountHoldReasonLabel(hold) }
+    }
+    case 'allowance_suspended':
+      return { tone: 'warning', label: m.allowances_suspended() }
+    case null:
+      return {
+        tone: status.state === 'available' ? 'healthy' : 'warning',
+        label: targetStateLabel(status.state, status.cooldown_remaining_ms),
+      }
+  }
+}
+
+function targetPresentation(target: RouteTargetForm) {
+  const runtime = targetRuntimeStatus(target)
+  const reason = targetProviderReason(target, runtime)
+  return { providerDisabled: reason === 'provider_disabled', mark: targetStatus(target, runtime, reason) }
 }
 
 const balanceOptions = $derived<readonly SegmentedControlOption<RouteSelectionStrategy>[]>([
@@ -516,13 +590,11 @@ function targetPurposeMismatch(target: RouteTargetForm): boolean {
 const purposeBlockers = $derived(targets.filter(targetPurposeMismatch))
 const bindingBlocker = $derived.by(() => {
   if (!form.purpose || form.purpose === model?.purpose) return
-  if (model?.image_generation_bound && form.purpose !== 'image_generation') return 'image_generation'
-  if (model?.speech_generation_bound && form.purpose !== 'audio_speech') return 'speech_generation'
   if (model?.web_search_bound && form.purpose !== 'web_search') return 'web_search'
 })
 
-function selectedSummary(target: RouteTargetForm): ProviderModelSummary | undefined {
-  return target.inventory.find((item) => item.id === target.model)
+function selectedSummary(target: RouteTargetForm, modelId = target.model): ProviderModelSummary | undefined {
+  return target.inventory.find((item) => item.id === modelId)
 }
 
 async function loadInventory(
@@ -831,11 +903,7 @@ function targetProviderLabel(target: RouteTargetForm): string {
     if (!workerName) return m.model_editor_unconfigured_target()
     return target.engineId ? `${workerName} · ${target.engineId}` : workerName
   }
-  return (
-    providers.find((provider) => provider.id === target.providerId)?.name ||
-    target.providerId ||
-    m.model_editor_unconfigured_target()
-  )
+  return providerById.get(target.providerId)?.name || target.providerId || m.model_editor_unconfigured_target()
 }
 
 function shortProtocolLabel(raw: string): string {
@@ -881,7 +949,7 @@ function providerTypeLabel(providerType: string): string {
   if (descriptorName) return descriptorName
   if (normalized.startsWith('provider:') || normalized.startsWith('unknown:')) {
     const id = normalized.slice(normalized.indexOf(':') + 1)
-    return providers.find((provider) => provider.id === id)?.name || id
+    return providerById.get(id)?.name || id
   }
   if (resolveProtocol(normalized)) return shortProtocolLabel(normalized)
   return normalized
@@ -1146,8 +1214,18 @@ function openWorkerBatchAddForLane(scope: RouteTargetGroupScope): void {
   openBatchAdd(scope, '', '', 'worker')
 }
 
-function handleApplyGroupConfig(nextConfig: TargetGroupConfig, overwriteCustom: boolean): void {
+async function prepareGroupModel(member: RouteTargetForm, modelId: string) {
+  // 先在临时目标上继承目标组配置或加载新模型的默认映射；取消抽屉不改动路由草稿。
+  const draft = createRouteTarget([], { key: member.key, providerId: member.providerId, model: modelId })
+  const inherited = inheritGroupConfigForNewTarget(targets, draft, groupSheet.scope, providers)
+  if (!inherited) await loadThinkingMap(draft)
+  if (draft.validationError) throw new Error(draft.validationError)
+  return { model: modelId, inherited, config: extractTargetGroupConfig(draft) }
+}
+
+function handleApplyGroupConfig(nextConfig: TargetGroupConfig, overwriteCustom: boolean, nextModel: string): void {
   const result = updateModelGroupConfig(targets, groupSheet.scope, groupSheet.model, nextConfig, {
+    nextModel,
     overwriteCustom,
     providerType: groupSheet.providerType,
     providers,
@@ -1751,7 +1829,7 @@ async function saveModel(): Promise<void> {
           toast.error(m.model_editor_model_was_added_but_not_disabled_review_status())
           savedDraft = draftSnapshot()
           await tick()
-          await goto(resolve('/models/[id]', { id: created.model_id }))
+          await goto(resolve(`admin/models/${encodeURIComponent(created.model_id)}`))
           return
         }
       }
@@ -1767,7 +1845,7 @@ async function saveModel(): Promise<void> {
     await tick()
     toast.success(m.model_editor_model_saved())
     onSaved?.()
-    if (!onSaved) await goto(resolve('models'))
+    if (!onSaved) await goto(resolve('admin/models'))
   } catch (error) {
     if (isResourceConflictError(error)) {
       conflictAction = 'save'
@@ -1814,12 +1892,11 @@ async function deleteCurrentModel(): Promise<void> {
       queryClient.invalidateQueries({ queryKey: ['api-keys'] }),
       queryClient.invalidateQueries({ queryKey: ['web-search-config'] }),
       queryClient.invalidateQueries({ queryKey: ['media-understanding-config'] }),
-      queryClient.invalidateQueries({ queryKey: ['media-generation-config'] }),
     ])
     savedDraft = draftSnapshot()
     await tick()
     toast.success(m.models_model_deleted())
-    await goto(resolve('models'))
+    await goto(resolve('admin/models'))
   } catch (error) {
     if (isResourceConflictError(error)) {
       deleteConfirmOpen = false
@@ -1864,7 +1941,7 @@ async function retryConflictAction(): Promise<void> {
     data-lower-priority={insertion.position === 'between' ? insertion.lowerPriority : undefined}
     class={[
       'relative mx-auto flex w-full items-center justify-center rounded-lg border transition-[border-color,background-color,color] duration-150 motion-reduce:transition-none',
-      'h-6',
+      isBetween ? 'min-h-6 text-center' : 'h-6',
       isDragging
         ? 'border-dashed border-primary/60 bg-primary/5 text-primary data-[drag-over=true]:border-primary data-[drag-over=true]:bg-primary/20'
         : 'border-transparent text-muted-foreground',
@@ -1878,70 +1955,55 @@ async function retryConflictAction(): Promise<void> {
       </span>
     {:else if isBetween}
       <span class="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
-        <ArrowDownIcon class="size-3.5" aria-hidden="true" />
+        <ArrowDownIcon class="size-3.5 shrink-0" aria-hidden="true" />
         {m.model_editor_layer_fallback_connector()}
       </span>
     {/if}
   </div>
 {/snippet}
 
-{#snippet targetStatus(target: RouteTargetForm)}
-  {@const status = targetRuntimeStatus(target)}
-  {@const mismatch = targetPurposeMismatch(target)}
-  {#if mismatch}
-    <StatusIndicator compact tone="error" label={m.route_purpose_mismatch()} />
-  {:else if status}
-    {#if status.backend_kind === 'worker'}
-      {@const statusTone = !status.worker_online
-        ? 'error'
-        : !status.model_ready || status.state !== 'available'
-          ? 'warning'
-          : 'healthy'}
-      {@const statusLabel = !status.worker_online
-        ? m.model_editor_target_status_worker_offline()
-        : !status.model_ready
-          ? m.model_editor_target_status_worker_model_unavailable()
-          : status.state !== 'available'
-            ? targetStateLabel(status.state, status.cooldown_remaining_ms)
-            : m.model_editor_target_status_worker_ready()}
-      <span data-slot="worker-runtime-status" class="inline-flex flex-wrap items-center gap-1.5">
-        <StatusIndicator compact tone={statusTone} label={statusLabel} />
-        {#if status.worker_online}
-          <span
-            data-slot="worker-queue-depth-chip"
-            class={[
-              'inline-flex items-center rounded border px-1.5 py-0.5 font-technical text-[11px] leading-tight tabular-nums',
-              status.active_queue_depth > 0
-                ? 'border-warning/40 bg-warning/10 text-warning'
-                : 'border-border/75 bg-muted/35 text-muted-foreground',
-            ]}>
-            {m.model_editor_target_status_worker_queue({ count: status.active_queue_depth })}
-          </span>
-        {/if}
-      </span>
-    {:else}
-      {@const statusLabel = status.credential_invalid
-        ? m.model_editor_target_status_credential_invalid()
-        : status.allowance_suspended
-          ? m.allowances_suspended()
-          : targetStateLabel(status.state, status.cooldown_remaining_ms)}
-      {@const statusTone = status.credential_invalid
-        ? 'error'
-        : status.allowance_suspended
-          ? 'warning'
-          : status.state === 'available'
-            ? 'healthy'
-            : 'warning'}
-      {#if statusTone === 'healthy'}
-        <span class="route-status route-status--compact" data-tone="healthy" role="status" title={statusLabel}>
-          <span class="route-status__mark" aria-hidden="true"></span>
-          <span class="sr-only">{statusLabel}</span>
-        </span>
-      {:else}
-        <StatusIndicator compact tone={statusTone} label={statusLabel} />
-      {/if}
-    {/if}
-  {/if}
+{#snippet targetControls(target: RouteTargetForm, mark: TargetMark | undefined)}
+  <div class="flex shrink-0 items-center">
+    <span
+      data-slot="target-drag-handle"
+      role="presentation"
+      class="flex h-8 w-6 shrink-0 cursor-grab touch-none items-center justify-center rounded text-muted-foreground transition-colors select-none group-hover:text-foreground active:cursor-grabbing pointer-coarse:size-9 @2xl/targets:h-6"
+      onpointerdown={(event) => startTargetPointerDrag(event, target, true)}
+      onclick={() => editTarget(target)}>
+      <GripVerticalIcon class="size-4" aria-hidden="true" />
+    </span>
+    {#if mark}<TargetStatusMark {...mark} />{/if}
+  </div>
+{/snippet}
+
+{#snippet groupGrip(group: RouteTargetModelGroup)}
+  <span
+    data-slot="target-group-drag-handle"
+    role="presentation"
+    title={m.model_editor_group_drag_hint()}
+    class="-my-1 -ml-1.5 flex size-9 shrink-0 cursor-grab touch-none items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground active:cursor-grabbing @2xl/targets:size-7"
+    onpointerdown={(event) => startGroupPointerDrag(event, group)}>
+    <GripVerticalIcon class="size-4" aria-hidden="true" />
+  </span>
+{/snippet}
+
+{#snippet groupConfigAction(group: RouteTargetModelGroup)}
+  <Button
+    type="button"
+    variant="ghost"
+    size="icon"
+    class="size-9 @2xl/targets:size-7"
+    aria-label={m.model_editor_group_config()}
+    title={m.model_editor_group_config()}
+    onclick={() => openGroupConfig(group.scope, group.model, group.providerType)}>
+    <SlidersHorizontalIcon />
+  </Button>
+{/snippet}
+
+{#snippet targetIssues(labels: string[])}
+  {#each labels as label (label)}
+    <Badge variant="destructive" class="h-auto max-w-full whitespace-normal">{label}</Badge>
+  {/each}
 {/snippet}
 
 {#snippet disabledTargetCard(target: RouteTargetForm, disambiguatingTypeLabel = '')}
@@ -1949,84 +2011,83 @@ async function retryConflictAction(): Promise<void> {
   {@const summary = isWorker ? undefined : selectedSummary(target)}
   {@const issueLabels = targetIssueLabels(target, summary)}
   {@const modelIdentity = targetModelIdentity(target, summary)}
-  {@const mismatch = targetPurposeMismatch(target)}
+  {@const { providerDisabled, mark } = targetPresentation(target)}
   {@const isCustom = target.configMode === 'custom'}
-  {@const hasError = mismatch || issueLabels.length > 0}
+  {@const hasError = mark?.tone === 'error' || issueLabels.length > 0}
   <div class="relative min-w-0">
     <div
-      role="button"
-      tabindex="0"
-      aria-label={m.model_editor_edit_destination_value({ index: targetIndex(target) + 1 })}
       data-slot="target-card"
       data-enabled="false"
       data-backend-kind={target.backendKind}
+      data-provider-disabled={providerDisabled ? 'true' : undefined}
       data-key={target.key}
       data-config-mode={target.configMode}
       class={[
-        'group flex w-full min-w-0 cursor-grab select-none flex-col items-start rounded-md border bg-background px-2.5 py-2 pr-10 text-left transition-[border-color,background-color,opacity] hover:border-primary/40 focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 active:cursor-grabbing motion-reduce:transition-none',
+        'group flex w-full min-w-0 items-center rounded-md border bg-background pr-10 transition-[border-color,background-color,opacity] hover:border-primary/40 motion-reduce:transition-none',
         hasError
           ? 'border-destructive/50 bg-destructive/[0.04]'
-          : isCustom
-            ? 'border-warning/50 bg-warning/[0.04]'
-            : 'border-border',
+          : providerDisabled
+            ? 'border-dashed border-border bg-muted/25'
+            : isCustom
+              ? 'border-warning/50 bg-warning/[0.04]'
+              : 'border-border',
         draggedKeys.has(target.key) && 'opacity-50',
-      ]}
-      onpointerdown={(event) => startTargetPointerDrag(event, target, false)}
-      onclick={() => editTarget(target)}
-      onkeydown={(event) => handleTargetCardKeydown(event, target)}>
-      <div class="flex w-full min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-        <span
-          data-slot="target-drag-handle"
-          role="presentation"
-          class="-my-1 -ml-1 flex size-7 shrink-0 touch-none items-center justify-center text-muted-foreground"
-          onpointerdown={(event) => startTargetPointerDrag(event, target, true)}>
-          <GripVerticalIcon class="size-3.5" aria-hidden="true" />
-        </span>
-        {#if isWorker}
+      ]}>
+      {@render targetControls(target, mark)}
+      <div
+        role="button"
+        tabindex="0"
+        aria-label={m.model_editor_edit_destination_value({ index: targetIndex(target) + 1 })}
+        class="flex min-w-0 flex-1 cursor-grab flex-col items-start rounded-md py-2 pr-2.5 pl-1 text-left select-none active:cursor-grabbing"
+        onpointerdown={(event) => startTargetPointerDrag(event, target, false)}
+        onclick={() => editTarget(target)}
+        onkeydown={(event) => handleTargetCardKeydown(event, target)}>
+        <div class="flex w-full min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+          {#if isWorker}
+            <span
+              data-slot="target-worker-badge"
+              class="inline-flex shrink-0 items-center gap-1 rounded border border-border bg-muted/40 px-1.5 py-0.5 text-[11px] font-medium leading-tight text-foreground">
+              <CpuIcon class="size-3" aria-hidden="true" />
+              {m.model_editor_worker_badge()}
+            </span>
+          {/if}
           <span
-            data-slot="target-worker-badge"
-            class="inline-flex shrink-0 items-center gap-1 rounded border border-border bg-muted/40 px-1.5 py-0.5 text-[11px] font-medium leading-tight text-foreground">
-            <CpuIcon class="size-3" aria-hidden="true" />
-            {m.model_editor_worker_badge()}
+            class={[
+              'min-w-0 font-medium wrap-anywhere',
+              modelIdentity.technical && 'font-technical text-sm',
+              providerDisabled && 'text-muted-foreground',
+            ]}>
+            {modelIdentity.label}
           </span>
-        {/if}
-        <span class={['min-w-0 font-medium wrap-anywhere', modelIdentity.technical && 'font-technical text-sm']}>
-          {modelIdentity.label}
-        </span>
-        <span class="text-muted-foreground" aria-hidden="true">·</span>
-        <span class="min-w-0 truncate text-sm text-muted-foreground">
-          {targetProviderLabel(target)}
-        </span>
-        {#if disambiguatingTypeLabel}
-          <span
-            data-slot="target-provider-type"
-            class="inline-flex max-w-[12rem] shrink-0 items-center truncate rounded border border-border/75 bg-muted/40 px-1.5 py-0.5 text-[11px] leading-tight text-muted-foreground">
-            {disambiguatingTypeLabel}
+          <span class="min-w-0 max-w-full text-sm wrap-anywhere text-muted-foreground">
+            {targetProviderLabel(target)}
           </span>
-        {/if}
-        {#if isCustom}
-          <span
-            class="inline-flex shrink-0 items-center rounded border border-warning/40 bg-warning/10 px-1.5 py-0.5 text-[11px] font-medium leading-none text-warning">
-            {m.model_editor_custom_badge()}
-          </span>
-        {/if}
-        {#if mismatch}
-          <StatusIndicator compact label={m.route_purpose_mismatch()} tone="error" />
+          {#if disambiguatingTypeLabel}
+            <span
+              data-slot="target-provider-type"
+              class="max-w-full truncate rounded border border-border/75 bg-muted/40 px-1.5 py-0.5 text-[11px] leading-tight text-muted-foreground">
+              {disambiguatingTypeLabel}
+            </span>
+          {/if}
+          {#if isCustom}
+            <span
+              class="inline-flex shrink-0 items-center rounded border border-warning/40 bg-warning/10 px-1.5 py-0.5 text-[11px] font-medium leading-none text-warning">
+              {m.model_editor_custom_badge()}
+            </span>
+          {/if}
+        </div>
+        {#if issueLabels.length > 0}
+          <div class="mt-1.5 flex w-full min-w-0 flex-wrap gap-1.5">
+            {@render targetIssues(issueLabels)}
+          </div>
         {/if}
       </div>
-      {#if issueLabels.length > 0}
-        <div class="mt-1.5 flex w-full min-w-0 flex-wrap gap-1.5 pl-6">
-          {#each issueLabels as label (label)}
-            <Badge variant="destructive">{label}</Badge>
-          {/each}
-        </div>
-      {/if}
     </div>
     <Button
       type="button"
       variant="ghost"
       size="icon"
-      class="absolute right-1 top-1/2 size-8 -translate-y-1/2"
+      class="absolute top-1/2 right-0 size-10 -translate-y-1/2 @2xl/targets:size-8"
       aria-label={m.model_editor_remove_destination_value({ index: targetIndex(target) + 1 })}
       onclick={() => removeDisabledTarget(target)}>
       <Trash2Icon />
@@ -2034,7 +2095,7 @@ async function retryConflictAction(): Promise<void> {
   </div>
 {/snippet}
 
-<div class="route-page route-page-column min-h-[calc(100svh-5rem)]">
+<RoutePage variant="settings" class="@min-[64rem]/shell-content:[--route-column-width:76rem]">
   <PageHeader title={initialModel ? initialModel.display_name?.trim() || initialModel.model_id : m.common_add_model()}>
     {#snippet meta()}
       {#if initialModel}
@@ -2042,6 +2103,13 @@ async function retryConflictAction(): Promise<void> {
           compact
           label={initialModel.is_enabled ? m.common_enabled_status() : m.common_disabled_status()}
           tone={initialModel.is_enabled ? 'healthy' : 'neutral'} />
+        <span class="text-xs text-muted-foreground tabular-nums">
+          {m.providers_cost_column()}: {routeCosts.isError
+            ? m.providers_cost_not_loaded()
+            : usage && hasMoneyRecords(usage.cost)
+              ? formatMoney(usage.cost, usage.currency)
+              : '—'}
+        </span>
       {/if}
     {/snippet}
     {#snippet actions()}
@@ -2059,241 +2127,240 @@ async function retryConflictAction(): Promise<void> {
   </PageHeader>
 
   <form
-    class="flex flex-1 flex-col gap-8"
+    class="flex min-w-0 flex-1 flex-col gap-5 @2xl/route-page:gap-7"
     onsubmit={(event) => {
       event.preventDefault()
       void saveModel()
     }}>
-    <section class="route-section @container/model-contract" aria-labelledby="route-contract-title">
-      <div class="route-section-header">
-        <div class="flex min-w-0 items-center gap-2">
-          <h2 id="route-contract-title" class="route-section-title">{m.model_editor_client_model()}</h2>
-          <Field.Help hint={m.model_editor_set_model_name_request_type_client_apps_use()} />
+    <div
+      class="grid min-w-0 grid-cols-1 items-start gap-5 @min-[64rem]/route-page:grid-cols-[minmax(0,5fr)_minmax(0,3fr)] @min-[64rem]/route-page:gap-8">
+      <section class="route-section @container/model-contract" aria-labelledby="route-contract-title">
+        <div class="route-section-header">
+          <div class="flex min-w-0 items-center gap-2">
+            <h2 id="route-contract-title" class="route-section-title">{m.model_editor_client_model()}</h2>
+            <Field.Help hint={m.model_editor_set_model_name_request_type_client_apps_use()} />
+          </div>
         </div>
-      </div>
-      <!-- 设置列够宽（≥42rem）时两两并排：Model ID｜显示名称、用途｜请求发送方式；开关行独占一行。 -->
-      <Field.Group class="@2xl/model-contract:grid @2xl/model-contract:grid-cols-2 @2xl/model-contract:gap-x-6">
-        <SettingRow title={m.common_enable_action()} layout="inline" class="py-0 @2xl/model-contract:col-span-2">
-          {#snippet children({ titleId })}
-            <div data-slot="model-enabled-control" class="flex shrink-0 items-center">
-              <Switch
-                id="route-enabled"
-                aria-labelledby={titleId}
-                aria-label={m.common_enable_action()}
-                bind:checked={() => form.enabled, (checked: boolean) => (form.enabled = checked)} />
-            </div>
-          {/snippet}
-        </SettingRow>
-        <Field.Field>
-          <Field.Label for="route-model-id">{m.model_editor_model_id()}</Field.Label>
-          <SearchCombobox
-            id="route-model-id"
-            value={form.modelId}
-            options={canonicalModels.map(idNameOption)}
-            freeText
-            placeholder={m.model_editor_model_id_placeholder()}
-            emptyText={m.common_no_matching_models()}
-            ariaLabel={m.model_editor_model_id()}
-            clearLabel={m.model_editor_clear_selected_model()}
-            onValueChange={(value: string, option?: SearchComboboxOption) => {
-              form.modelId = option ? modelIdFromCatalogId(option.value) : value
-              if (option) form.displayName = option.label
-            }}
-            onClear={() => (form.displayName = '')} />
-        </Field.Field>
-        <Field.Field>
-          <Field.Label for="route-display-name">{m.model_editor_model_name()}</Field.Label>
-          <Input
-            id="route-display-name"
-            bind:value={form.displayName}
-            placeholder={m.model_editor_model_name_placeholder()} />
-        </Field.Field>
-        <Field.Field size="setting">
-          <Field.Label for="route-purpose">{m.route_purpose_label()}</Field.Label>
-          <Select.Root
-            type="single"
-            bind:value={
-              () => form.purpose ?? undefined, (value: RoutePurpose | undefined) => (form.purpose = value ?? null)
-            }>
-            <Select.Trigger id="route-purpose" class="w-full" aria-label={m.route_purpose_label()}>
-              {#if form.purpose}
-                {@const Icon = purposeIcons[form.purpose]}
-                <span class="flex min-w-0 items-center gap-2">
-                  <Icon class="text-muted-foreground" aria-hidden="true" />
-                  {routePurposeLabels[form.purpose]()}
-                </span>
-              {:else}
-                {m.route_purpose_placeholder()}
-              {/if}
-            </Select.Trigger>
-            <Select.Content>
-              <Select.Group>
-                {#each routePurposes as value (value)}
-                  {@const Icon = purposeIcons[value]}
-                  {@const label = routePurposeLabels[value]()}
-                  <Select.Item {value} {label} class="pr-1.5 [&_.cn-select-item-indicator-icon]:hidden">
-                    <Icon class="text-muted-foreground" aria-hidden="true" />{label}
-                  </Select.Item>
-                {/each}
-              </Select.Group>
-            </Select.Content>
-          </Select.Root>
-        </Field.Field>
-        <Field.Field>
-          <Field.Label id="route-balance-label" hint={strategyHelp(form.balance)}>
-            {m.model_editor_how_requests_sent()}
-          </Field.Label>
-          <SegmentedControl
-            id="route-balance"
-            options={balanceOptions}
-            value={form.balance}
-            onValueChange={(value: RouteSelectionStrategy) => {
-              form.balance = value
-            }}
-            ariaLabelledby="route-balance-label"
-            disabled={saving} />
-        </Field.Field>
-      </Field.Group>
-      {#if initialModel && !initialModel.purpose}
-        <p class="mt-3 text-sm text-warning" role="status">{m.route_purpose_reconfigure()}</p>
-      {/if}
-      {#if bindingBlocker}
-        <p class="mt-3 text-sm text-warning" role="status">
-          {#if bindingBlocker === 'image_generation'}
-            {m.backend_error_route_image_generation_bound()}
-            <a class="underline underline-offset-2" href={resolve('media-generation')}>
-              {m.route_purpose_open_media()}
-            </a>
-          {:else if bindingBlocker === 'speech_generation'}
-            {m.backend_error_route_speech_generation_bound()}
-            <a class="underline underline-offset-2" href={resolve('media-generation')}>
-              {m.route_purpose_open_media()}
-            </a>
-          {:else}
-            {m.backend_error_route_web_search_bound()}
-            <a class="underline underline-offset-2" href={resolve('web-search')}>{m.route_purpose_open_search()}</a>
-          {/if}
-        </p>
-      {/if}
-      {#if saveError}<p class="mt-3 text-sm text-destructive" role="alert">{saveError}</p>{/if}
-    </section>
-
-    <section class="route-section" aria-labelledby="route-billing-title">
-      <div class="route-section-header">
-        <div class="flex min-w-0 items-center gap-2">
-          <h2 id="route-billing-title" class="route-section-title">{m.billing_section()}</h2>
-          <Field.Help hint={m.billing_help()} />
-        </div>
-      </div>
-      <Field.Group>
-        <Field.Field size="setting">
-          <Field.FieldLabel for="route-billing-mode">{m.billing_mode()}</Field.FieldLabel>
-          <Select.Root
-            type="single"
-            value={billing.mode}
-            disabled={saving}
-            onValueChange={(value: string) => {
-              if (!value) return
-              const nextMode = value as RouteBillingMode
-              billing.mode = nextMode
-              if (!supportsUnitPeakPricing(nextMode)) {
-                billing.peak = null
-              }
-              billingErrors = []
-            }}>
-            <Select.Trigger id="route-billing-mode" class="w-full" aria-label={m.billing_mode()}>
-              {billingModeLabel(billing.mode)}
-            </Select.Trigger>
-            <Select.Content>
-              <Select.Group>
-                {#each billingModes as mode (mode)}
-                  <Select.Item value={mode}>{billingModeLabel(mode)}</Select.Item>
-                {/each}
-              </Select.Group>
-            </Select.Content>
-          </Select.Root>
-        </Field.Field>
-      </Field.Group>
-      <p id="route-billing-mode-help" class="mt-3 text-sm text-muted-foreground">{m.billing_charged_to_key_help()}</p>
-      {#if isUnitBillingMode(billing.mode)}
-        {@const unitSuffix = billingUnitSuffix(billing.mode)}
-        {@const unitHelp = billingUnitHelp(billing.mode)}
-        <div class="mt-4 grid gap-4 @2xl/model-contract:grid-cols-2 @2xl/model-contract:gap-x-6">
-          <Field.Field
-            size="setting"
-            data-invalid={billingAmountIssue && (billingTouched || billing.amount.length > 0) ? true : undefined}>
-            <Field.FieldLabel for="route-billing-amount">{m.billing_amount()}</Field.FieldLabel>
-            <InputGroup.Root>
-              <InputGroup.Addon align="inline-start">
-                <InputGroup.Text class="font-technical">
-                  {currencyForKind(billing.currency, customCurrency).symbol}
-                </InputGroup.Text>
-              </InputGroup.Addon>
-              <InputGroup.Input
-                id="route-billing-amount"
-                bind:value={billing.amount}
-                oninput={() => (billingTouched = true)}
-                inputmode="decimal"
-                class="font-technical tabular-nums"
-                placeholder="0.00"
-                autocomplete="off"
-                disabled={saving} />
-              <InputGroup.Addon align="inline-end">
-                <InputGroup.Text class="font-technical text-xs">{unitSuffix}</InputGroup.Text>
-              </InputGroup.Addon>
-            </InputGroup.Root>
-            <Field.FieldDescription>{unitHelp}</Field.FieldDescription>
-            {#if billingAmountIssue && (billingTouched || billing.amount.length > 0)}
-              <Field.FieldError>{billingAmountIssue}</Field.FieldError>
-            {/if}
+        <!-- 设置列够宽（≥42rem）时两两并排：Model ID｜显示名称、用途｜请求发送方式；开关行独占一行。 -->
+        <Field.Group
+          class="gap-3 @2xl/model-contract:grid @2xl/model-contract:grid-cols-2 @2xl/model-contract:gap-y-4 @2xl/model-contract:gap-x-6">
+          <SettingRow
+            title={m.common_enable_action()}
+            layout="inline"
+            class="min-h-9 py-0 @2xl/model-contract:col-span-2">
+            {#snippet children({ titleId })}
+              <div data-slot="model-enabled-control" class="flex shrink-0 items-center">
+                <Switch
+                  id="route-enabled"
+                  aria-labelledby={titleId}
+                  aria-label={m.common_enable_action()}
+                  bind:checked={() => form.enabled, (checked: boolean) => (form.enabled = checked)} />
+              </div>
+            {/snippet}
+          </SettingRow>
+          <Field.Field>
+            <Field.Label for="route-model-id">{m.model_editor_model_id()}</Field.Label>
+            <SearchCombobox
+              id="route-model-id"
+              value={form.modelId}
+              options={canonicalModels.map(idNameOption)}
+              freeText
+              placeholder={m.model_editor_model_id_placeholder()}
+              emptyText={m.common_no_matching_models()}
+              ariaLabel={m.model_editor_model_id()}
+              clearLabel={m.model_editor_clear_selected_model()}
+              onValueChange={(value: string, option?: SearchComboboxOption) => {
+                form.modelId = option ? modelIdFromCatalogId(option.value) : value
+                if (option) form.displayName = option.label
+              }}
+              onClear={() => (form.displayName = '')} />
           </Field.Field>
-          {#if customCurrency}
-            <Field.Field size="setting">
-              <Field.FieldLabel for="route-billing-currency">{m.billing_currency()}</Field.FieldLabel>
-              <Select.Root
-                type="single"
-                value={billing.currency}
-                disabled={saving}
-                onValueChange={(value: string) => value && (billing.currency = value as CurrencyKind)}>
-                <Select.Trigger id="route-billing-currency" class="w-full" aria-label={m.billing_currency()}>
-                  {billing.currency === 'custom' ? customCurrency.symbol : m.pricing_currency_usd()}
-                </Select.Trigger>
-                <Select.Content>
-                  <Select.Group>
-                    <Select.Item value="usd">{m.pricing_currency_usd()}</Select.Item>
-                    <Select.Item value="custom">{customCurrency.symbol}</Select.Item>
-                  </Select.Group>
-                </Select.Content>
-              </Select.Root>
-            </Field.Field>
-          {/if}
+          <Field.Field>
+            <Field.Label for="route-display-name">{m.model_editor_model_name()}</Field.Label>
+            <Input
+              id="route-display-name"
+              bind:value={form.displayName}
+              placeholder={m.model_editor_model_name_placeholder()} />
+          </Field.Field>
+          <Field.Field size="setting">
+            <Field.Label for="route-purpose">{m.route_purpose_label()}</Field.Label>
+            <Select.Root
+              type="single"
+              bind:value={
+                () => form.purpose ?? undefined, (value: RoutePurpose | undefined) => (form.purpose = value ?? null)
+              }>
+              <Select.Trigger id="route-purpose" class="w-full" aria-label={m.route_purpose_label()}>
+                {#if form.purpose}
+                  {@const Icon = purposeIcons[form.purpose]}
+                  <span class="flex min-w-0 items-center gap-2">
+                    <Icon class="text-muted-foreground" aria-hidden="true" />
+                    {routePurposeLabels[form.purpose]()}
+                  </span>
+                {:else}
+                  {m.route_purpose_placeholder()}
+                {/if}
+              </Select.Trigger>
+              <Select.Content>
+                <Select.Group>
+                  {#each routePurposes as value (value)}
+                    {@const Icon = purposeIcons[value]}
+                    {@const label = routePurposeLabels[value]()}
+                    <Select.Item {value} {label} class="pr-1.5 [&_.cn-select-item-indicator-icon]:hidden">
+                      <Icon class="text-muted-foreground" aria-hidden="true" />{label}
+                    </Select.Item>
+                  {/each}
+                </Select.Group>
+              </Select.Content>
+            </Select.Root>
+          </Field.Field>
+          <Field.Field>
+            <Field.Label id="route-balance-label" hint={strategyHelp(form.balance)}>
+              {m.model_editor_how_requests_sent()}
+            </Field.Label>
+            <SegmentedControl
+              id="route-balance"
+              options={balanceOptions}
+              value={form.balance}
+              onValueChange={(value: RouteSelectionStrategy) => {
+                form.balance = value
+              }}
+              ariaLabelledby="route-balance-label"
+              disabled={saving} />
+          </Field.Field>
+        </Field.Group>
+        {#if initialModel && !initialModel.purpose}
+          <p class="mt-3 text-sm text-warning" role="status">{m.route_purpose_reconfigure()}</p>
+        {/if}
+        {#if bindingBlocker}
+          <p class="mt-3 text-sm text-warning" role="status">
+            {m.backend_error_route_web_search_bound()}
+            <a class="underline underline-offset-2" href={resolve('admin/web-search')}>
+              {m.route_purpose_open_search()}
+            </a>
+          </p>
+        {/if}
+        {#if saveError}<p class="mt-3 text-sm text-destructive" role="alert">{saveError}</p>{/if}
+      </section>
+
+      <section
+        class="route-section @container/billing @min-[64rem]/route-page:border-s @min-[64rem]/route-page:ps-6"
+        aria-labelledby="route-billing-title">
+        <div class="route-section-header">
+          <div class="flex min-w-0 items-center gap-2">
+            <h2 id="route-billing-title" class="route-section-title">{m.billing_section()}</h2>
+            <Field.Help hint={m.billing_help()} />
+          </div>
         </div>
-        {#if supportsUnitPeakPricing(billing.mode)}
-          <PeakPricingEditor
-            bind:value={billing.peak}
-            disabled={saving}
-            idPrefix="route-billing-unit"
-            onTouch={() => (billingTouched = true)}
-            class="mt-4 border-t border-dashed pt-4" />
-        {/if}
-        {#if billingErrors.length > 0}
-          <ul class="mt-3 list-disc pl-5 text-sm text-destructive" role="alert">
-            {#each billingErrors as issue (issue)}<li>{issue}</li>{/each}
-          </ul>
-        {/if}
-      {:else if billing.mode === 'per_token'}
-        <div class="mt-4">
-          <PriceEditor bind:value={billing.price} {customCurrency} idPrefix="route-billing-price" disabled={saving} />
+        <Field.Group>
+          <Field.Field size="setting">
+            <Field.FieldLabel for="route-billing-mode">{m.billing_mode()}</Field.FieldLabel>
+            <Select.Root
+              type="single"
+              value={billing.mode}
+              disabled={saving}
+              onValueChange={(value: string) => {
+                if (!value) return
+                const nextMode = value as RouteBillingMode
+                billing.mode = nextMode
+                if (!supportsUnitPeakPricing(nextMode)) {
+                  billing.peak = null
+                }
+                billingErrors = []
+              }}>
+              <Select.Trigger id="route-billing-mode" class="w-full" aria-label={m.billing_mode()}>
+                {billingModeLabel(billing.mode)}
+              </Select.Trigger>
+              <Select.Content>
+                <Select.Group>
+                  {#each billingModes as mode (mode)}
+                    <Select.Item value={mode}>{billingModeLabel(mode)}</Select.Item>
+                  {/each}
+                </Select.Group>
+              </Select.Content>
+            </Select.Root>
+          </Field.Field>
+        </Field.Group>
+        <p id="route-billing-mode-help" class="mt-3 text-sm text-muted-foreground">{m.billing_charged_to_key_help()}</p>
+        {#if isUnitBillingMode(billing.mode)}
+          {@const unitSuffix = billingUnitSuffix(billing.mode)}
+          {@const unitHelp = billingUnitHelp(billing.mode)}
+          <div class="mt-4 grid gap-4 @min-[24rem]/billing:grid-cols-2">
+            <Field.Field
+              size="setting"
+              data-invalid={billingAmountIssue && (billingTouched || billing.amount.length > 0) ? true : undefined}>
+              <Field.FieldLabel for="route-billing-amount">{m.billing_amount()}</Field.FieldLabel>
+              <InputGroup.Root>
+                <InputGroup.Addon align="inline-start">
+                  <InputGroup.Text class="font-technical">
+                    {currencyForKind(billing.currency, customCurrency).symbol}
+                  </InputGroup.Text>
+                </InputGroup.Addon>
+                <InputGroup.Input
+                  id="route-billing-amount"
+                  bind:value={billing.amount}
+                  oninput={() => (billingTouched = true)}
+                  inputmode="decimal"
+                  class="font-technical tabular-nums"
+                  placeholder="0.00"
+                  autocomplete="off"
+                  disabled={saving} />
+                <InputGroup.Addon align="inline-end">
+                  <InputGroup.Text class="font-technical text-xs">{unitSuffix}</InputGroup.Text>
+                </InputGroup.Addon>
+              </InputGroup.Root>
+              <Field.FieldDescription>{unitHelp}</Field.FieldDescription>
+              {#if billingAmountIssue && (billingTouched || billing.amount.length > 0)}
+                <Field.FieldError>{billingAmountIssue}</Field.FieldError>
+              {/if}
+            </Field.Field>
+            {#if customCurrency}
+              <Field.Field size="setting">
+                <Field.FieldLabel for="route-billing-currency">{m.billing_currency()}</Field.FieldLabel>
+                <Select.Root
+                  type="single"
+                  value={billing.currency}
+                  disabled={saving}
+                  onValueChange={(value: string) => value && (billing.currency = value as CurrencyKind)}>
+                  <Select.Trigger id="route-billing-currency" class="w-full" aria-label={m.billing_currency()}>
+                    {billing.currency === 'custom' ? customCurrency.symbol : m.pricing_currency_usd()}
+                  </Select.Trigger>
+                  <Select.Content>
+                    <Select.Group>
+                      <Select.Item value="usd">{m.pricing_currency_usd()}</Select.Item>
+                      <Select.Item value="custom">{customCurrency.symbol}</Select.Item>
+                    </Select.Group>
+                  </Select.Content>
+                </Select.Root>
+              </Field.Field>
+            {/if}
+          </div>
+          {#if supportsUnitPeakPricing(billing.mode)}
+            <PeakPricingEditor
+              bind:value={billing.peak}
+              disabled={saving}
+              idPrefix="route-billing-unit"
+              onTouch={() => (billingTouched = true)}
+              class="mt-4 border-t border-dashed pt-4" />
+          {/if}
           {#if billingErrors.length > 0}
             <ul class="mt-3 list-disc pl-5 text-sm text-destructive" role="alert">
               {#each billingErrors as issue (issue)}<li>{issue}</li>{/each}
             </ul>
           {/if}
-        </div>
-      {/if}
-    </section>
+        {:else if billing.mode === 'per_token'}
+          <div class="mt-4">
+            <PriceEditor bind:value={billing.price} {customCurrency} idPrefix="route-billing-price" disabled={saving} />
+            {#if billingErrors.length > 0}
+              <ul class="mt-3 list-disc pl-5 text-sm text-destructive" role="alert">
+                {#each billingErrors as issue (issue)}<li>{issue}</li>{/each}
+              </ul>
+            {/if}
+          </div>
+        {/if}
+      </section>
+    </div>
 
-    <section class="route-section" aria-labelledby="route-targets-title">
+    <section class="route-section @container/targets border-t pt-5" aria-labelledby="route-targets-title">
       <div class={['route-section-header items-center', targetLanes.length > 0 && 'mb-1']}>
         <div class="flex min-w-0 items-center gap-2">
           <h2 id="route-targets-title" class="route-section-title">{m.model_editor_request_destinations()}</h2>
@@ -2380,12 +2447,11 @@ async function retryConflictAction(): Promise<void> {
                         : 'border-border',
                     ]}
                     aria-label={m.model_editor_layer_value({ index: laneIndex + 1 })}>
-                    <div
-                      class="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-muted/30 px-2.5 py-1">
-                      <div class="flex min-w-0 items-center gap-2">
+                    <div class="flex items-center justify-between gap-1 border-b bg-muted/30 py-0.5 pr-1 pl-2.5">
+                      <div class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
                         <span
                           class={[
-                            'inline-flex items-center rounded-md px-2 py-0.5 font-technical text-xs font-medium tabular-nums',
+                            'inline-flex shrink-0 items-center rounded-md px-2 py-0.5 font-technical text-xs font-medium whitespace-nowrap tabular-nums',
                             laneIndex === 0
                               ? 'bg-primary text-primary-foreground'
                               : 'border border-border bg-background text-foreground',
@@ -2396,32 +2462,37 @@ async function retryConflictAction(): Promise<void> {
                           {layerStatsLabel(groups.length, countDistinctTargetAccounts(lane.targets))}
                         </span>
                       </div>
-                      <div class="flex shrink-0 items-center gap-1">
+                      <div class="flex shrink-0 items-center">
                         {#if workersEnabled && workers.length > 0}
                           <Button
                             type="button"
                             variant="ghost"
-                            size="xs"
+                            size="sm"
+                            class="h-9 @max-lg/targets:size-9 @2xl/targets:h-7"
+                            title={m.model_editor_batch_add_lane_action()}
                             onclick={() => openWorkerBatchAddForLane(laneScope)}>
                             <CpuIcon data-icon="inline-start" />
-                            {m.model_editor_batch_add_lane_action()}
+                            <span class="@max-lg/targets:sr-only">{m.model_editor_batch_add_lane_action()}</span>
                           </Button>
                         {/if}
                         {#if laneIndex > 0}
                           <Button
                             type="button"
                             variant="ghost"
-                            size="xs"
+                            size="sm"
+                            class="h-9 @max-xs/targets:size-9 @2xl/targets:h-7"
+                            title={m.model_editor_layer_merge_upper()}
                             onclick={() =>
                               handleMergeLaneIntoUpper(lane.priority, targetLanes[laneIndex - 1].priority)}>
                             <MergeIcon data-icon="inline-start" />
-                            {m.model_editor_layer_merge_upper()}
+                            <span class="@max-xs/targets:sr-only">{m.model_editor_layer_merge_upper()}</span>
                           </Button>
                         {/if}
                         <Button
                           type="button"
                           variant="ghost"
-                          size="icon-xs"
+                          size="icon"
+                          class="size-9 @2xl/targets:size-7"
                           disabled={laneIndex === 0}
                           aria-label={m.model_editor_layer_move_up()}
                           title={m.model_editor_layer_move_up()}
@@ -2431,7 +2502,8 @@ async function retryConflictAction(): Promise<void> {
                         <Button
                           type="button"
                           variant="ghost"
-                          size="icon-xs"
+                          size="icon"
+                          class="size-9 @2xl/targets:size-7"
                           disabled={laneIndex === targetLanes.length - 1}
                           aria-label={m.model_editor_layer_move_down()}
                           title={m.model_editor_layer_move_down()}
@@ -2443,7 +2515,8 @@ async function retryConflictAction(): Promise<void> {
 
                     <div class="divide-y divide-border">
                       {#each groups as group (group.key)}
-                        {@const isWorkerGroup = group.targets[0]?.backendKind === 'worker'}
+                        {@const first = group.targets[0]}
+                        {@const isWorkerGroup = first.backendKind === 'worker'}
                         {@const groupSummary = groupModelSummary(group)}
                         {@const groupName = groupDisplayName(group, groupSummary)}
                         {@const showTechnicalId = Boolean(group.model.trim() && groupName !== group.model.trim())}
@@ -2460,174 +2533,245 @@ async function retryConflictAction(): Promise<void> {
                             routeProviderIdsForModel(group.model),
                           )}
                         {@const isPooled = !isWorkerGroup && group.targets.length >= 2}
-                        {#if !isPooled}
-                          {@const target = group.targets[0]}
-                          {@const isWorker = target.backendKind === 'worker'}
-                          {@const summary = isWorker ? undefined : selectedSummary(target)}
-                          {@const status = targetRuntimeStatus(target)}
-                          {@const mismatch = targetPurposeMismatch(target)}
-                          {@const issueLabels = targetIssueLabels(target, summary)}
-                          {@const modelIdentity = targetModelIdentity(target, summary)}
-                          {@const isCustom = target.configMode === 'custom'}
-                          {@const hasError = mismatch || targetHasRuntimeError(status) || issueLabels.length > 0}
-                          {@const isSoloTopTarget = laneIndex === 0 && lane.targets.length === 1}
-                          {@const isSoloBottomTarget =
-                            laneIndex === targetLanes.length - 1 && lane.targets.length === 1}
-                          {@const disableTargetBlocked = enabledTargetCount <= 1}
-                          <div
-                            data-slot="target-model-group"
-                            data-model={group.model}
-                            data-provider-type={group.providerType}
-                            data-backend-kind={target.backendKind}
-                            data-pooled="false"
-                            class="flex min-w-0 flex-wrap items-start justify-between gap-x-2 gap-y-1 px-2 py-1.5">
-                            <div
-                              role="button"
-                              tabindex="0"
-                              aria-label={m.model_editor_edit_destination_value({ index: targetIndex(target) + 1 })}
-                              data-slot="target-card"
-                              data-enabled="true"
-                              data-backend-kind={target.backendKind}
-                              data-key={target.key}
-                              data-config-mode={target.configMode}
+                        {@const canStep = groups.length > 1}
+                        {@const disableBlocked = enabledTargetCount <= group.targets.length}
+                        {#snippet modelHeading(name: string, technical: boolean, muted = false)}
+                          <div class="flex min-h-8 min-w-0 items-center gap-1 @2xl/targets:min-h-6">
+                            {#if isPooled}{@render groupGrip(group)}{/if}
+                            <span
+                              title={name}
                               class={[
-                                'group flex min-w-0 flex-1 basis-44 cursor-grab select-none items-start gap-1.5 rounded-md border px-1.5 py-1 text-left transition-[border-color,background-color,opacity] focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 active:cursor-grabbing data-[drag-over=true]:border-primary data-[drag-over=true]:bg-primary/10 motion-reduce:transition-none',
-                                hasError
-                                  ? 'border-destructive/45 bg-destructive/[0.04]'
-                                  : isCustom
-                                    ? 'border-warning/45 bg-warning/[0.04]'
-                                    : 'border-transparent hover:bg-muted/50',
-                                draggedKeys.has(target.key) && 'opacity-50',
-                              ]}
-                              onpointerdown={(event) => startTargetPointerDrag(event, target, false)}
-                              onclick={() => editTarget(target)}
-                              onkeydown={(event) => handleTargetCardKeydown(event, target)}>
+                                'truncate text-sm font-medium',
+                                technical && 'font-technical',
+                                muted && 'text-muted-foreground',
+                              ]}>
+                              {name}
+                            </span>
+                          </div>
+                        {/snippet}
+                        {#snippet modelLabels(providerDisabled = false)}
+                          <div class="col-span-full flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                            {#if showTechnicalId}
                               <span
-                                data-slot="target-drag-handle"
-                                role="presentation"
-                                class="-my-0.5 -ml-1 flex size-7 shrink-0 touch-none items-center justify-center rounded text-muted-foreground transition-colors group-hover:text-foreground"
-                                onpointerdown={(event) => startTargetPointerDrag(event, target, true)}>
-                                <GripVerticalIcon class="size-3.5" aria-hidden="true" />
+                                class="max-w-full truncate font-technical text-xs text-muted-foreground"
+                                title={group.model}>
+                                {group.model}
                               </span>
-
-                              <div class="flex min-w-0 flex-1 flex-col gap-0.5">
-                                <div class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
-                                  {@render targetStatus(target)}
-                                  {#if isWorker}
-                                    <span
-                                      data-slot="target-worker-badge"
-                                      class="inline-flex shrink-0 items-center gap-1 rounded border border-border bg-muted/40 px-1.5 py-0.5 text-[11px] font-medium leading-tight text-foreground">
-                                      <CpuIcon class="size-3" aria-hidden="true" />
-                                      {m.model_editor_worker_badge()}
-                                    </span>
-                                  {/if}
-                                  <span
-                                    title={modelIdentity.label}
-                                    class={[
-                                      'max-w-full truncate text-sm font-medium text-foreground',
-                                      modelIdentity.technical && 'font-technical',
-                                    ]}>
-                                    {modelIdentity.label}
-                                  </span>
-                                  {#if showTechnicalId}
-                                    <span class="max-w-full truncate font-technical text-xs text-muted-foreground">
-                                      {group.model}
-                                    </span>
-                                  {/if}
-                                  <span
-                                    class="inline-flex max-w-[16rem] items-center truncate rounded border border-border/75 bg-muted/35 px-1.5 py-0.5 text-xs font-medium leading-tight text-foreground/90">
-                                    {targetProviderLabel(target)}
-                                  </span>
-                                  {#if showDisambiguatingType && groupTypeLabel}
-                                    <span
-                                      data-slot="target-provider-type"
-                                      class="inline-flex max-w-[12rem] items-center truncate rounded border border-border/75 bg-background px-1.5 py-0.5 text-[11px] leading-tight text-muted-foreground">
-                                      {groupTypeLabel}
-                                    </span>
-                                  {/if}
-                                  {#if isCustom}
-                                    <span
-                                      class="inline-flex shrink-0 items-center rounded border border-warning/40 bg-warning/10 px-1.5 py-0.5 text-[11px] font-medium leading-tight text-warning">
-                                      {m.model_editor_custom_badge()}
-                                    </span>
-                                  {/if}
-                                </div>
-
+                            {/if}
+                            {#if isWorkerGroup}
+                              <span
+                                data-slot="target-worker-badge"
+                                class="inline-flex shrink-0 items-center gap-1 rounded border border-border bg-muted/40 px-1.5 py-0.5 text-[11px] font-medium leading-tight text-foreground">
+                                <CpuIcon class="size-3" aria-hidden="true" />
+                                {m.model_editor_worker_badge()}
+                              </span>
+                            {/if}
+                            {#if !isPooled}
+                              <span
+                                class={[
+                                  'max-w-full truncate rounded border px-1.5 py-0.5 text-xs font-medium leading-tight',
+                                  providerDisabled
+                                    ? 'border-dashed border-border/75 bg-muted/20 text-muted-foreground'
+                                    : 'border-border/75 bg-muted/35 text-foreground/90',
+                                ]}>
+                                {targetProviderLabel(first)}
+                              </span>
+                            {/if}
+                            {#if (isPooled || showDisambiguatingType) && groupTypeLabel}
+                              <span
+                                data-slot="target-provider-type"
+                                class="max-w-full truncate rounded border border-border/75 bg-background px-1.5 py-0.5 text-[11px] leading-tight text-muted-foreground">
+                                {groupTypeLabel}
+                              </span>
+                            {/if}
+                            {#if isPooled}
+                              <Badge variant="secondary" class="tabular-nums">
+                                {m.model_editor_group_accounts_count({ count: group.targets.length })}
+                              </Badge>
+                              {#if group.customTargets.length > 0}
+                                <span
+                                  class="rounded-full border border-warning/40 bg-warning/10 px-2 py-0.5 text-xs font-medium text-warning tabular-nums">
+                                  {m.model_editor_group_custom_badge({ count: group.customTargets.length })}
+                                </span>
+                              {/if}
+                            {:else}
+                              {#if first.configMode === 'custom'}
+                                <span
+                                  class="inline-flex shrink-0 items-center rounded border border-warning/40 bg-warning/10 px-1.5 py-0.5 text-[11px] font-medium leading-tight text-warning">
+                                  {m.model_editor_custom_badge()}
+                                </span>
+                              {/if}
+                            {/if}
+                          </div>
+                        {/snippet}
+                        {#snippet modelDetails(issues?: string[])}
+                          {@const config = formatGroupConfigSummary(group.sharedConfig, {
+                            isWorker: isWorkerGroup,
+                            maxQueueWaitMs: first.maxQueueWaitMs,
+                          })}
+                          <div
+                            class={[
+                              'col-span-full flex min-w-0 flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-muted-foreground',
+                              isPooled && '@lg/targets:pl-8 @2xl/targets:pl-6',
+                            ]}>
+                            {#if groupSummary}
+                              <ModelSpecification specification={groupSummary.specification ?? {}} density="target" />
+                            {/if}
+                            {#if isPooled}
+                              <button
+                                type="button"
+                                class="rounded text-left font-technical tabular-nums transition-colors hover:bg-muted hover:text-foreground focus-visible:ring-[3px] focus-visible:ring-ring/50 focus-visible:outline-none"
+                                onclick={() => openGroupConfig(laneScope, group.model, group.providerType)}>
+                                {config}
+                              </button>
+                            {:else}
+                              <span class="font-technical tabular-nums">{config}</span>
+                            {/if}
+                            {#if issues}
+                              {@render targetIssues(issues)}
+                            {/if}
+                          </div>
+                        {/snippet}
+                        <div
+                          data-slot="target-model-group"
+                          data-model={group.model}
+                          data-provider-type={group.providerType}
+                          data-backend-kind={isPooled ? undefined : first.backendKind}
+                          data-pooled={isPooled ? 'true' : 'false'}
+                          class={[
+                            '@container/targets min-w-0 transition-opacity',
+                            activeDrag?.kind === 'group' && activeDrag.key === group.key && 'opacity-50',
+                          ]}>
+                          <div
+                            class={[
+                              'grid min-w-0 items-start px-1.5 py-1',
+                              isPooled ? 'grid-cols-[minmax(0,1fr)_auto]' : 'grid-cols-[auto_minmax(0,1fr)_auto]',
+                              isPooled && 'border-b border-border/60 bg-muted/15',
+                            ]}>
+                            {#if !isPooled}
+                              {@const { providerDisabled, mark } = targetPresentation(first)}
+                              {@const issueLabels = targetIssueLabels(first, groupSummary)}
+                              {@const modelIdentity = targetModelIdentity(first, groupSummary)}
+                              {@const isCustom = first.configMode === 'custom'}
+                              {@const hasError = mark?.tone === 'error' || issueLabels.length > 0}
+                              <div
+                                data-slot="target-card"
+                                data-enabled="true"
+                                data-backend-kind={first.backendKind}
+                                data-provider-disabled={providerDisabled ? 'true' : undefined}
+                                data-key={first.key}
+                                data-config-mode={first.configMode}
+                                class={[
+                                  'group col-span-full row-start-1 grid min-w-0 grid-cols-subgrid items-start rounded-md border pt-0.5 transition-[border-color,background-color,opacity] data-[drag-over=true]:border-primary data-[drag-over=true]:bg-primary/10 motion-reduce:transition-none',
+                                  hasError
+                                    ? 'border-destructive/45 bg-destructive/[0.04]'
+                                    : providerDisabled
+                                      ? isCustom
+                                        ? 'border-dashed border-warning/45 bg-muted/25 hover:bg-muted/40'
+                                        : 'border-dashed border-border bg-muted/25 hover:bg-muted/40'
+                                      : isCustom
+                                        ? 'border-warning/45 bg-warning/[0.04]'
+                                        : 'border-transparent hover:bg-muted/50',
+                                  draggedKeys.has(first.key) && 'opacity-50',
+                                ]}>
+                                {@render targetControls(first, mark)}
                                 <div
-                                  class="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-muted-foreground">
-                                  {#if summary}
-                                    <ModelSpecification specification={summary.specification ?? {}} density="target" />
-                                  {/if}
-                                  <span class="font-technical text-xs text-muted-foreground tabular-nums">
-                                    {formatGroupConfigSummary(group.sharedConfig, {
-                                      isWorker,
-                                      maxQueueWaitMs: target.maxQueueWaitMs,
-                                    })}
-                                  </span>
-                                  {#each issueLabels as label (label)}
-                                    <Badge variant="destructive">{label}</Badge>
-                                  {/each}
+                                  role="button"
+                                  tabindex="0"
+                                  aria-label={m.model_editor_edit_destination_value({ index: targetIndex(first) + 1 })}
+                                  class="col-span-2 grid min-w-0 cursor-grab grid-cols-subgrid gap-y-0.5 rounded-md pr-1.5 pb-1.5 pl-1 text-left select-none active:cursor-grabbing"
+                                  onpointerdown={(event) => startTargetPointerDrag(event, first, false)}
+                                  onclick={() => editTarget(first)}
+                                  onkeydown={(event) => handleTargetCardKeydown(event, first)}>
+                                  <div
+                                    class={[
+                                      'min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5',
+                                      showTechnicalId ? 'contents @lg/targets:flex' : 'flex',
+                                    ]}>
+                                    {@render modelHeading(
+                                      modelIdentity.label,
+                                      modelIdentity.technical,
+                                      providerDisabled,
+                                    )}
+                                    {@render modelLabels(providerDisabled)}
+                                  </div>
+                                  {@render modelDetails(issueLabels)}
                                 </div>
                               </div>
-                            </div>
+                            {:else}
+                              <div
+                                class="col-span-full row-start-1 grid min-w-0 grid-cols-subgrid gap-y-0.5 px-1.5 pt-0.5 pb-1.5">
+                                <div class="contents min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 @lg/targets:flex">
+                                  {@render modelHeading(groupName, !showTechnicalId)}
+                                  {@render modelLabels()}
+                                </div>
+                                {@render modelDetails()}
+                              </div>
+                            {/if}
 
-                            <div class="ml-auto flex shrink-0 items-center gap-0.5 pt-0.5">
+                            <div class="relative col-start-[-2] row-start-1 flex items-center text-muted-foreground">
+                              {#if isPooled}
+                                {@render groupConfigAction(group)}
+                              {/if}
                               {#if canBatchAdd}
                                 <Button
                                   type="button"
                                   variant="ghost"
-                                  size="xs"
-                                  class="h-6 gap-1 px-1.5 text-xs text-muted-foreground hover:text-foreground"
+                                  size="icon"
+                                  class="size-9 @2xl/targets:size-7"
+                                  aria-label={m.model_editor_group_add_accounts()}
+                                  title={m.model_editor_group_add_accounts()}
                                   onclick={() => openBatchAdd(laneScope, group.model, group.providerType)}>
-                                  <PlusIcon data-icon="inline-start" />
-                                  {m.model_editor_group_add_accounts()}
+                                  <UserRoundPlusIcon />
                                 </Button>
                               {/if}
-                              <Button
-                                type="button"
-                                variant="ghost"
-                                size="icon-xs"
-                                class="size-6"
-                                disabled={isSoloTopTarget}
-                                aria-label={m.model_editor_move_destination_value_up({
-                                  index: targetIndex(target) + 1,
-                                })}
-                                title={m.model_editor_move_destination_value_up({ index: targetIndex(target) + 1 })}
-                                onclick={() => handleStepSingleTarget(target, 'up')}>
-                                <ArrowUpIcon />
-                              </Button>
-                              <Button
-                                type="button"
-                                variant="ghost"
-                                size="icon-xs"
-                                class="size-6"
-                                disabled={isSoloBottomTarget}
-                                aria-label={m.model_editor_move_destination_value_down({
-                                  index: targetIndex(target) + 1,
-                                })}
-                                title={m.model_editor_move_destination_value_down({ index: targetIndex(target) + 1 })}
-                                onclick={() => handleStepSingleTarget(target, 'down')}>
-                                <ArrowDownIcon />
-                              </Button>
                               <DropdownMenu.Root>
                                 <DropdownMenu.Trigger>
                                   {#snippet child({ props })}
                                     <Button
                                       type="button"
                                       variant="ghost"
-                                      size="icon-xs"
-                                      class="size-6"
-                                      aria-label={m.model_editor_target_more_actions({
-                                        index: targetIndex(target) + 1,
-                                      })}
+                                      size="icon"
+                                      class="size-9 @2xl/targets:size-7"
+                                      aria-label={isPooled
+                                        ? m.model_editor_group_more_actions({ model: groupName })
+                                        : m.model_editor_target_more_actions({ index: targetIndex(first) + 1 })}
                                       {...props}>
                                       <EllipsisIcon />
                                     </Button>
                                   {/snippet}
                                 </DropdownMenu.Trigger>
-                                <DropdownMenu.Content align="end">
-                                  {#if targetLanes.length > 1 || lane.targets.length > 1}
+                                <DropdownMenu.Content
+                                  align="end"
+                                  class="w-max max-w-[min(20rem,calc(100vw-1rem))] wrap-anywhere">
+                                  {#if targetLanes.length > 1 || canStep}
                                     <DropdownMenu.Group>
+                                      {#if canStep}
+                                        <DropdownMenu.Item
+                                          onclick={() =>
+                                            isPooled
+                                              ? handleStepGroup(group, 'up')
+                                              : handleStepSingleTarget(first, 'up')}>
+                                          <ArrowUpIcon />
+                                          {isPooled
+                                            ? m.model_editor_group_move_up({ model: groupName })
+                                            : m.model_editor_move_destination_value_up({
+                                                index: targetIndex(first) + 1,
+                                              })}
+                                        </DropdownMenu.Item>
+                                        <DropdownMenu.Item
+                                          onclick={() =>
+                                            isPooled
+                                              ? handleStepGroup(group, 'down')
+                                              : handleStepSingleTarget(first, 'down')}>
+                                          <ArrowDownIcon />
+                                          {isPooled
+                                            ? m.model_editor_group_move_down({ model: groupName })
+                                            : m.model_editor_move_destination_value_down({
+                                                index: targetIndex(first) + 1,
+                                              })}
+                                        </DropdownMenu.Item>
+                                      {/if}
                                       {#each targetLanes as destLane, destIdx (destLane.priority)}
                                         {#if destLane.priority !== lane.priority}
                                           <DropdownMenu.Item
@@ -2636,7 +2780,7 @@ async function retryConflictAction(): Promise<void> {
                                           </DropdownMenu.Item>
                                         {/if}
                                       {/each}
-                                      {#if lane.targets.length > 1}
+                                      {#if canStep}
                                         <DropdownMenu.Item onclick={() => handleSplitGroupToNewLayer(group, laneIndex)}>
                                           {m.model_editor_group_split_layer()}
                                         </DropdownMenu.Item>
@@ -2646,247 +2790,93 @@ async function retryConflictAction(): Promise<void> {
                                   {/if}
                                   <DropdownMenu.Group>
                                     <DropdownMenu.Item
-                                      disabled={disableTargetBlocked}
+                                      variant={isPooled ? 'destructive' : 'default'}
+                                      disabled={disableBlocked}
                                       onclick={() => handleDisableGroup(group)}>
-                                      {m.model_editor_target_disable()}
+                                      {isPooled ? m.model_editor_group_disable() : m.model_editor_target_disable()}
                                     </DropdownMenu.Item>
-                                    <DropdownMenu.Item
-                                      variant="destructive"
-                                      disabled={disableTargetBlocked}
-                                      onclick={() => handleRemoveTarget(target)}>
-                                      {m.model_editor_target_remove()}
-                                    </DropdownMenu.Item>
+                                    {#if !isPooled}
+                                      <DropdownMenu.Item
+                                        variant="destructive"
+                                        disabled={disableBlocked}
+                                        onclick={() => handleRemoveTarget(first)}>
+                                        {m.model_editor_target_remove()}
+                                      </DropdownMenu.Item>
+                                    {/if}
                                   </DropdownMenu.Group>
                                 </DropdownMenu.Content>
                               </DropdownMenu.Root>
                             </div>
                           </div>
-                        {:else}
-                          {@const isSoloTopGroup = laneIndex === 0 && groups.length === 1}
-                          {@const isSoloBottomGroup = laneIndex === targetLanes.length - 1 && groups.length === 1}
-                          {@const disableGroupBlocked = enabledTargetCount <= group.targets.length}
-                          {@const groupBeingDragged = activeDrag?.kind === 'group' && activeDrag.key === group.key}
-                          <div
-                            data-slot="target-model-group"
-                            data-model={group.model}
-                            data-provider-type={group.providerType}
-                            data-pooled="true"
-                            class={['min-w-0 transition-opacity', groupBeingDragged && 'opacity-50']}>
-                            <div class="flex flex-col gap-1 border-b border-border/60 bg-muted/15 px-2.5 py-1.5">
-                              <div class="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
-                                <div class="flex min-w-40 flex-1 flex-wrap items-center gap-x-1.5 gap-y-0.5">
-                                  <span
-                                    data-slot="target-group-drag-handle"
-                                    role="presentation"
-                                    title={m.model_editor_group_drag_hint()}
-                                    class="-ml-1 flex size-6 shrink-0 cursor-grab touch-none items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted hover:text-foreground active:cursor-grabbing"
-                                    onpointerdown={(event) => startGroupPointerDrag(event, group)}>
-                                    <GripVerticalIcon class="size-3.5" aria-hidden="true" />
-                                  </span>
-                                  <span
-                                    title={groupName}
-                                    class={[
-                                      'max-w-full truncate font-medium text-foreground',
-                                      !showTechnicalId && 'font-technical text-sm',
-                                    ]}>
-                                    {groupName}
-                                  </span>
-                                  {#if showTechnicalId}
-                                    <span class="max-w-full truncate font-technical text-xs text-muted-foreground">
-                                      {group.model}
-                                    </span>
-                                  {/if}
-                                  {#if groupTypeLabel}
-                                    <span
-                                      data-slot="target-provider-type"
-                                      class="inline-flex max-w-[12rem] shrink-0 items-center truncate rounded border border-border/75 bg-background px-1.5 py-0.5 text-[11px] leading-tight text-muted-foreground">
-                                      {groupTypeLabel}
-                                    </span>
-                                  {/if}
-                                  {#if groupSummary}
-                                    <ModelSpecification
-                                      specification={groupSummary.specification ?? {}}
-                                      density="target" />
-                                  {/if}
-                                </div>
 
-                                <div class="flex shrink-0 flex-wrap items-center gap-1">
-                                  <Button
-                                    type="button"
-                                    variant="outline"
-                                    size="xs"
-                                    class="h-6 gap-1 px-1.5 text-xs"
-                                    onclick={() => openGroupConfig(laneScope, group.model, group.providerType)}>
-                                    <SlidersHorizontalIcon data-icon="inline-start" />
-                                    {m.model_editor_group_config()}
-                                  </Button>
-                                  {#if canBatchAdd}
-                                    <Button
-                                      type="button"
-                                      variant="ghost"
-                                      size="xs"
-                                      class="h-6 gap-1 px-1.5 text-xs"
-                                      onclick={() => openBatchAdd(laneScope, group.model, group.providerType)}>
-                                      <PlusIcon data-icon="inline-start" />
-                                      {m.model_editor_group_add_accounts()}
-                                    </Button>
-                                  {/if}
-                                  <Button
-                                    type="button"
-                                    variant="ghost"
-                                    size="icon-xs"
-                                    class="size-6"
-                                    disabled={isSoloTopGroup}
-                                    aria-label={m.model_editor_group_move_up({ model: groupName })}
-                                    title={m.model_editor_group_move_up({ model: groupName })}
-                                    onclick={() => handleStepGroup(group, 'up')}>
-                                    <ArrowUpIcon />
-                                  </Button>
-                                  <Button
-                                    type="button"
-                                    variant="ghost"
-                                    size="icon-xs"
-                                    class="size-6"
-                                    disabled={isSoloBottomGroup}
-                                    aria-label={m.model_editor_group_move_down({ model: groupName })}
-                                    title={m.model_editor_group_move_down({ model: groupName })}
-                                    onclick={() => handleStepGroup(group, 'down')}>
-                                    <ArrowDownIcon />
-                                  </Button>
-                                  <DropdownMenu.Root>
-                                    <DropdownMenu.Trigger>
-                                      {#snippet child({ props })}
-                                        <Button
-                                          type="button"
-                                          variant="ghost"
-                                          size="icon-xs"
-                                          class="size-6"
-                                          aria-label={m.model_editor_group_more_actions({ model: groupName })}
-                                          {...props}>
-                                          <EllipsisIcon />
-                                        </Button>
-                                      {/snippet}
-                                    </DropdownMenu.Trigger>
-                                    <DropdownMenu.Content align="end">
-                                      <DropdownMenu.Group>
-                                        {#each targetLanes as destLane, destIdx (destLane.priority)}
-                                          {#if destLane.priority !== lane.priority}
-                                            <DropdownMenu.Item
-                                              onclick={() => handleMoveGroupToExistingLayer(group, destLane.priority)}>
-                                              {m.model_editor_group_move_to_layer({ index: destIdx + 1 })}
-                                            </DropdownMenu.Item>
-                                          {/if}
-                                        {/each}
-                                        {#if groups.length > 1}
-                                          <DropdownMenu.Item
-                                            onclick={() => handleSplitGroupToNewLayer(group, laneIndex)}>
-                                            {m.model_editor_group_split_layer()}
-                                          </DropdownMenu.Item>
-                                        {/if}
-                                      </DropdownMenu.Group>
-                                      {#if targetLanes.length > 1 || groups.length > 1}
-                                        <DropdownMenu.Separator />
-                                      {/if}
-                                      <DropdownMenu.Group>
-                                        <DropdownMenu.Item
-                                          variant="destructive"
-                                          disabled={disableGroupBlocked}
-                                          onclick={() => handleDisableGroup(group)}>
-                                          {m.model_editor_group_disable()}
-                                        </DropdownMenu.Item>
-                                      </DropdownMenu.Group>
-                                    </DropdownMenu.Content>
-                                  </DropdownMenu.Root>
-                                </div>
-                              </div>
-
-                              <div class="flex flex-wrap items-center gap-x-2 gap-y-1 pl-6 text-xs">
-                                <Badge variant="secondary" class="tabular-nums">
-                                  {m.model_editor_group_accounts_count({ count: group.targets.length })}
-                                </Badge>
-                                {#if group.customTargets.length > 0}
-                                  <span
-                                    class="inline-flex items-center rounded-full border border-warning/40 bg-warning/10 px-2 py-0.5 text-xs font-medium text-warning tabular-nums">
-                                    {m.model_editor_group_custom_badge({ count: group.customTargets.length })}
-                                  </span>
-                                {/if}
-                                <button
-                                  type="button"
-                                  class="inline-block max-w-full truncate whitespace-nowrap rounded px-1 py-0.5 text-left font-technical text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
-                                  onclick={() => openGroupConfig(laneScope, group.model, group.providerType)}>
-                                  {formatGroupConfigSummary(group.sharedConfig)}
-                                </button>
-                              </div>
-                            </div>
-
-                            <div class="flex flex-wrap gap-1.5 px-2.5 py-2">
+                          {#if isPooled}
+                            <div class="flex flex-wrap gap-1 p-1.5">
                               {#each group.targets as target (target.key)}
                                 {@const summary = selectedSummary(target)}
-                                {@const status = targetRuntimeStatus(target)}
-                                {@const mismatch = targetPurposeMismatch(target)}
+                                {@const { providerDisabled, mark } = targetPresentation(target)}
                                 {@const issueLabels = targetIssueLabels(target, summary)}
                                 {@const modelIdentity = targetModelIdentity(target, summary)}
                                 {@const isCustom = target.configMode === 'custom'}
-                                {@const hasError = mismatch || targetHasRuntimeError(status) || issueLabels.length > 0}
+                                {@const hasError = mark?.tone === 'error' || issueLabels.length > 0}
                                 {@const timeoutDiffHint =
                                   isCustom &&
                                   target.firstTokenTimeoutSeconds !== group.sharedConfig.firstTokenTimeoutSeconds
                                     ? `${target.firstTokenTimeoutSeconds}${m.model_editor_unit_seconds()}`
                                     : ''}
                                 <div
-                                  role="button"
-                                  tabindex="0"
-                                  aria-label={m.model_editor_edit_destination_value({ index: targetIndex(target) + 1 })}
                                   data-slot="target-card"
                                   data-enabled="true"
+                                  data-provider-disabled={providerDisabled ? 'true' : undefined}
                                   data-key={target.key}
                                   data-config-mode={target.configMode}
                                   class={[
-                                    'group relative inline-flex max-w-full min-w-0 cursor-grab select-none flex-wrap items-center gap-1.5 rounded-md border px-2 py-1 text-sm transition-[border-color,background-color,opacity] hover:border-primary/50 focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 active:cursor-grabbing data-[drag-over=true]:border-primary data-[drag-over=true]:bg-primary/10 motion-reduce:transition-none',
+                                    'group flex min-h-9 max-w-full min-w-0 grow items-center rounded-md border text-sm transition-[border-color,background-color,opacity] hover:border-primary/50 data-[drag-over=true]:border-primary data-[drag-over=true]:bg-primary/10 motion-reduce:transition-none @lg/targets:grow-0 @2xl/targets:min-h-7',
                                     hasError
                                       ? 'border-destructive/50 bg-destructive/[0.04]'
-                                      : isCustom
-                                        ? 'border-warning/50 bg-warning/[0.04]'
-                                        : 'border-border bg-card',
+                                      : providerDisabled
+                                        ? isCustom
+                                          ? 'border-dashed border-warning/50 bg-muted/25'
+                                          : 'border-dashed border-border bg-muted/25'
+                                        : isCustom
+                                          ? 'border-warning/50 bg-warning/[0.04]'
+                                          : 'border-border bg-card',
                                     activeDrag?.kind === 'target' && activeDrag.key === target.key && 'opacity-50',
-                                  ]}
-                                  onpointerdown={(event) => startTargetPointerDrag(event, target, false)}
-                                  onclick={() => editTarget(target)}
-                                  onkeydown={(event) => handleTargetCardKeydown(event, target)}>
-                                  <span
-                                    data-slot="target-drag-handle"
-                                    role="presentation"
-                                    class="-my-1 -ml-1 flex size-7 shrink-0 touch-none items-center justify-center text-muted-foreground"
-                                    onpointerdown={(event) => startTargetPointerDrag(event, target, true)}>
-                                    <GripVerticalIcon class="size-3.5" aria-hidden="true" />
-                                  </span>
-
-                                  {@render targetStatus(target)}
-
-                                  <span class="min-w-0 max-w-[14rem] truncate font-medium text-foreground">
-                                    {targetProviderLabel(target)}
-                                  </span>
-
-                                  <span class="sr-only">{modelIdentity.label}</span>
-
-                                  {#if isCustom}
+                                  ]}>
+                                  {@render targetControls(target, mark)}
+                                  <div
+                                    role="button"
+                                    tabindex="0"
+                                    aria-label={m.model_editor_edit_destination_value({
+                                      index: targetIndex(target) + 1,
+                                    })}
+                                    class="flex min-w-0 grow cursor-grab flex-wrap items-center gap-x-1.5 gap-y-0.5 self-stretch rounded-md py-0.5 pr-1.5 pl-1 select-none active:cursor-grabbing"
+                                    onpointerdown={(event) => startTargetPointerDrag(event, target, false)}
+                                    onclick={() => editTarget(target)}
+                                    onkeydown={(event) => handleTargetCardKeydown(event, target)}>
                                     <span
-                                      class="inline-flex shrink-0 items-center gap-1 rounded border border-warning/40 bg-warning/10 px-1.5 py-0.5 text-[11px] font-medium leading-none text-warning">
-                                      {m.model_editor_custom_badge()}
-                                      {#if timeoutDiffHint}
-                                        <span class="font-technical tabular-nums">{timeoutDiffHint}</span>
-                                      {/if}
+                                      class={[
+                                        'mr-auto max-w-full truncate font-medium @lg/targets:max-w-[14rem]',
+                                        providerDisabled ? 'text-muted-foreground' : 'text-foreground',
+                                      ]}>
+                                      {targetProviderLabel(target)}
                                     </span>
-                                  {/if}
-
-                                  {#each issueLabels as label (label)}
-                                    <Badge variant="destructive">{label}</Badge>
-                                  {/each}
+                                    <span class="sr-only">{modelIdentity.label}</span>
+                                    {#if isCustom}
+                                      <span
+                                        class="inline-flex shrink-0 items-center gap-1 rounded border border-warning/40 bg-warning/10 px-1.5 py-0.5 text-[11px] font-medium leading-none text-warning">
+                                        {m.model_editor_custom_badge()}
+                                        {#if timeoutDiffHint}
+                                          <span class="font-technical tabular-nums">{timeoutDiffHint}</span>
+                                        {/if}
+                                      </span>
+                                    {/if}
+                                    {@render targetIssues(issueLabels)}
+                                  </div>
                                 </div>
                               {/each}
                             </div>
-                          </div>
-                        {/if}
+                          {/if}
+                        </div>
                       {/each}
                     </div>
                   </section>
@@ -2943,21 +2933,14 @@ async function retryConflictAction(): Promise<void> {
                         'flex flex-col gap-1.5 rounded-md border border-border/70 bg-muted/20 p-2 transition-opacity',
                         groupBeingDragged && 'opacity-50',
                       ]}>
-                      <div class="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 px-0.5">
-                        <div class="flex min-w-40 flex-1 flex-wrap items-center gap-1.5 text-xs">
-                          <span
-                            data-slot="target-group-drag-handle"
-                            role="presentation"
-                            title={m.model_editor_group_drag_hint()}
-                            class="flex size-5 shrink-0 cursor-grab touch-none items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground active:cursor-grabbing"
-                            onpointerdown={(event) => startGroupPointerDrag(event, group)}>
-                            <GripVerticalIcon class="size-3.5" aria-hidden="true" />
-                          </span>
+                      <div class="flex items-center justify-between gap-1 px-0.5 text-muted-foreground">
+                        <div class="flex min-w-0 flex-1 flex-wrap items-center gap-1.5 text-xs">
+                          {@render groupGrip(group)}
                           <span title={groupName} class="truncate font-medium text-muted-foreground">{groupName}</span>
                           {#if groupTypeLabel}
                             <span
                               data-slot="target-provider-type"
-                              class="inline-flex max-w-[12rem] shrink-0 items-center truncate rounded border border-border/75 bg-background px-1.5 py-0.5 text-[11px] leading-tight text-muted-foreground">
+                              class="max-w-full truncate rounded border border-border/75 bg-background px-1.5 py-0.5 text-[11px] leading-tight text-muted-foreground">
                               {groupTypeLabel}
                             </span>
                           {/if}
@@ -2965,15 +2948,7 @@ async function retryConflictAction(): Promise<void> {
                             {m.model_editor_group_accounts_count({ count: group.targets.length })}
                           </Badge>
                         </div>
-                        <Button
-                          type="button"
-                          variant="outline"
-                          size="xs"
-                          class="h-6 gap-1 px-1.5 text-xs"
-                          onclick={() => openGroupConfig({ enabled: false }, group.model, group.providerType)}>
-                          <SlidersHorizontalIcon data-icon="inline-start" />
-                          {m.model_editor_group_config()}
-                        </Button>
+                        {@render groupConfigAction(group)}
                       </div>
                       <div class="flex flex-col gap-1.5">
                         {#each group.targets as target (target.key)}
@@ -3079,8 +3054,12 @@ async function retryConflictAction(): Promise<void> {
         specification={activeGroupSummary?.specification}
         {savedRouteId}
         providerLabel={targetProviderLabel}
-        thinkingContextFor={(candidate: RouteTargetForm) =>
-          targetThinkingContext(candidate, selectedSummary(candidate))}
+        isProviderDisabled={(member: RouteTargetForm) => targetProviderReason(member) === 'provider_disabled'}
+        modelAlternatives={(members: RouteTargetForm[]) => groupModelAlternatives(targets, members, form.purpose)}
+        onPrepareModel={prepareGroupModel}
+        onRetryInventory={(member: RouteTargetForm) => void loadInventory(member, false, true)}
+        thinkingContextFor={(candidate: RouteTargetForm, modelId: string) =>
+          targetThinkingContext(candidate, selectedSummary(candidate, modelId))}
         onClose={() => (groupSheet.open = false)}
         onApply={handleApplyGroupConfig}
         onInspectMember={(member: RouteTargetForm) => editTarget(member)}
@@ -3112,11 +3091,11 @@ async function retryConflictAction(): Promise<void> {
     </section>
 
     {#if form.purpose === 'inference'}
-      <section class="route-section" aria-labelledby="route-thinking-title">
+      <section class="route-section border-t pt-5" aria-labelledby="route-thinking-title">
         <div class="route-section-header">
           <h2 id="route-thinking-title" class="route-section-title">{m.model_editor_thinking_section()}</h2>
         </div>
-        <Field.Group>
+        <Field.Group class="@2xl/route-page:grid @2xl/route-page:grid-cols-[minmax(0,1fr)_18rem]">
           <Field.Field>
             <div class="flex w-fit min-w-0 items-center gap-2">
               <Field.Title>{m.model_editor_thinking_levels()}</Field.Title>
@@ -3191,18 +3170,14 @@ async function retryConflictAction(): Promise<void> {
       </section>
     {/if}
 
-    <div
-      data-slot="model-editor-footer"
-      class="sticky bottom-0 z-20 mt-auto translate-y-2 border-t bg-background py-2 after:absolute after:inset-x-0 after:top-full after:h-2 after:bg-background after:content-['']">
-      <div class="flex flex-wrap items-center justify-end gap-2">
-        <Button href="/models" variant="outline">{m.common_cancel()}</Button>
-        <Button type="submit" disabled={saving}>
-          {#if saving}<Spinner data-icon="inline-start" />{/if}{m.common_save_model()}
-        </Button>
-      </div>
-    </div>
+    <EditorActions data-slot="model-editor-footer">
+      <Button href="/admin/models" variant="outline">{m.common_cancel()}</Button>
+      <Button type="submit" disabled={saving}>
+        {#if saving}<Spinner data-icon="inline-start" />{/if}{m.common_save_model()}
+      </Button>
+    </EditorActions>
   </form>
-</div>
+</RoutePage>
 
 {#if initialModel}
   <AlertDialog.Root bind:open={deleteConfirmOpen}>

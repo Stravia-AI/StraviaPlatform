@@ -20,7 +20,7 @@ use crate::plugin::{
 use crate::router::{RouteAttemptReservation, SelectedTarget, selected_target_key};
 use stravia_runtime_contract::Deadline;
 use stravia_runtime_contract::protocol::ir::{AiStreamDelta, request::MediaRoutingMode};
-use stravia_vendor_runtime::RuntimeEvent;
+use stravia_vendor_runtime::{RuntimeError, RuntimeEvent};
 use stravia_vendor_sdk::OperationOutput;
 
 mod precommit;
@@ -261,6 +261,8 @@ impl Operation<'_, '_> {
                     .media_routing
                     .as_ref()
                     .is_some_and(|plan| plan.mode == MediaRoutingMode::Native),
+                image_reference_count: 0,
+                requires_transparent_image_background: false,
             }),
         };
         if std::mem::take(&mut prepared.continuation_send_reset) {
@@ -359,6 +361,7 @@ impl Operation<'_, '_> {
             prepared.route.egress,
             execution_handle.protocol(),
             operation_cancellation,
+            prepared.read_scope,
         )
         .await
         .map_err(|error| {
@@ -478,7 +481,20 @@ impl Operation<'_, '_> {
             failure.error = Box::new(error);
             return Err(failure);
         }
-        if let Some(failure) = self.pending_failure.take() {
+        let operation_result = operation_result.expect("operation result");
+        if let Some(mut failure) = self.pending_failure.take() {
+            // 保留预提交的上游错误体；重试与配额暂停需要插件终态携带的延迟。
+            if prepared.preserve_upstream_error
+                && failure.error.upstream_error_kind.is_some()
+                && let Err(error) = &operation_result
+                && let Some(terminal) = error.downcast_ref::<RuntimeError>()
+                && terminal.is_upstream_failure()
+            {
+                if failure.diagnostic.status_code.is_none() {
+                    failure = failure.with_status(terminal.upstream_status());
+                }
+                failure.retry_after = terminal.retry_after().or(failure.retry_after);
+            }
             return Err(failure);
         }
         let VendorExecution {
@@ -486,11 +502,9 @@ impl Operation<'_, '_> {
             publication,
             protocol,
             ..
-        } = operation_result
-            .expect("operation result")
-            .map_err(|error| {
-                classify_vendor_operation_error(error, &prepared.upstream_state, &deadline)
-            })?;
+        } = operation_result.map_err(|error| {
+            classify_vendor_operation_error(error, &prepared.upstream_state, &deadline)
+        })?;
         if protocol.trim() != prepared.protocol_hint {
             return Err(if self.lifecycle.committed {
                 AttemptFailure::terminal(
@@ -666,14 +680,21 @@ impl Operation<'_, '_> {
             // 尚未提交输出的失败也保留上游已报告用量，不提前确认累计中的快照。
             self.attempt.observe_delta(&delta);
         }
-        if !self.lifecycle.committed {
-            if matches!(
-                delta,
-                AiStreamDelta::StreamError { .. } | AiStreamDelta::UnexpectedEof
-            ) {
-                self.pending_failure = Some(stream_delta_failure(&delta, preserve_upstream_error));
-                return Ok(());
+        // 策略拒绝即使在首个增量之后也走失败结算，先发布拒绝缓存，再通知客户端。
+        let settle_failure = match &delta {
+            AiStreamDelta::StreamError { error } => {
+                !self.lifecycle.committed
+                    || (!preserve_upstream_error
+                        && error.kind == super::AiErrorKind::ContentFiltered)
             }
+            AiStreamDelta::UnexpectedEof => !self.lifecycle.committed,
+            _ => false,
+        };
+        if settle_failure {
+            self.pending_failure = Some(stream_delta_failure(&delta, preserve_upstream_error));
+            return Ok(());
+        }
+        if !self.lifecycle.committed {
             let commits = self.precommit.push(delta, publication)?;
             if commits {
                 self.commit(Vec::new(), true).await?;

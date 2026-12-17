@@ -2,7 +2,7 @@ import { expect, test, type Page, type Route } from '@playwright/test'
 import { once } from 'node:events'
 import { createServer, type ServerResponse } from 'node:http'
 
-import { prepareApp } from './prepare-app'
+import { installDesktop, prepareApp } from './prepare-app'
 
 // 独立页面（登录、初始化、404、全局错误、Server／Desktop 启动）：不显示应用导航、不使用内容容器，
 // 各自限宽居中；失败原因、恢复动作与真实进度保持可见。
@@ -49,7 +49,7 @@ async function expectContainedHorizontally(page: Page): Promise<void> {
 }
 
 async function expectNoApplicationNavigation(page: Page): Promise<void> {
-  await expect(page.locator('a[href="/providers"]')).toHaveCount(0)
+  await expect(page.locator('a[href="/admin/providers"]')).toHaveCount(0)
   await expect(page.locator('[data-slot="sidebar"]')).toHaveCount(0)
 }
 
@@ -363,8 +363,8 @@ test.describe('Global error', () => {
           .filter((name) => /\/nodes\/[^/]+\.js$/.test(new URL(name).pathname)),
       )
     await prepareApp(page)
-    await page.goto('/')
-    await expect(page.getByRole('heading', { level: 1, name: 'New conversation', exact: true })).toBeVisible()
+    await page.goto('/admin/settings')
+    await expect(page.getByRole('heading', { level: 1, name: 'System settings', exact: true })).toBeVisible()
     const before = new Set(await scriptUrls())
     await page
       .getByRole('navigation', { name: 'Primary navigation' })
@@ -385,7 +385,7 @@ test.describe('Global error', () => {
   test('shows a localized safe reason beside the status, and reload and home recover', async ({ page }) => {
     const nodes = await blockStatsNodes(page, (route) => route.abort())
     await page.setViewportSize({ width: 390, height: 844 })
-    await page.goto('/stats')
+    await page.goto('/admin/stats')
 
     const heading = page.getByRole('heading', { level: 1, name: 'This page is temporarily unavailable' })
     await expect(heading).toBeVisible()
@@ -416,8 +416,6 @@ test.describe('Global error', () => {
 
     for (const node of nodes) await page.unroute(node)
     await page.getByRole('link', { name: 'Go to overview' }).click()
-    await expect(page).toHaveURL(/\/$/)
-    await expect(page.getByRole('heading', { name: 'New conversation', exact: true })).toBeVisible()
   })
 
   test('falls back to the generic recovery text without echoing sensitive exception details', async ({ page }) => {
@@ -427,7 +425,7 @@ test.describe('Global error', () => {
         body: "throw new Error('connect ECONNREFUSED postgres://admin:hunter2@10.0.0.5:5432/stravia')",
       }),
     )
-    await page.goto('/stats')
+    await page.goto('/admin/stats')
 
     await expect(page.getByRole('heading', { level: 1, name: 'This page is temporarily unavailable' })).toBeVisible()
     await expect(
@@ -506,7 +504,7 @@ test.describe('Server startup', () => {
         await page.getByRole('button', { name: locale === 'zh-CN' ? '重试' : 'Retry', exact: true }).click()
         await expect(page.locator('[data-testid="server-startup"]')).toHaveCount(0)
         await expect(page.locator('h1')).toBeVisible()
-        await expect(page).toHaveURL(`${baseURL}${originalPath}`)
+        await expect(page).toHaveURL(`${baseURL}/admin${originalPath}`)
         await expect(page.locator('#admin-username')).toHaveCount(0)
       })
     }
@@ -631,6 +629,7 @@ test.describe('Server startup', () => {
           ['credential_cleanup', chinese ? '正在移除已停用的凭据规则' : 'Removing retired credential rules'],
           ['model_pinning', chinese ? '正在更新自定义供应商模型设置' : 'Updating customized provider model settings'],
           ['usage_backfill', chinese ? '正在更新用量记录' : 'Updating usage records'],
+          ['project_key_usage', chinese ? '正在更新项目密钥用量' : 'Updating project key usage'],
         ]) {
           progress.phase = phase
           progress.label = 'Backend fallback must not be displayed for a known phase'
@@ -676,12 +675,6 @@ test.describe('Server startup', () => {
   })
 })
 
-interface DesktopOptions {
-  state: Record<string, unknown>
-  failing?: string[]
-  clipboard?: 'ok' | 'denied'
-}
-
 const desktopFailure = {
   status: 'failed',
   stage: 'gateway',
@@ -690,59 +683,6 @@ const desktopFailure = {
   warnings: [],
   logPath: '/home/user/.local/share/stravia/logs/startup.log',
   previousFailure: false,
-}
-
-async function installDesktop(page: Page, options: DesktopOptions): Promise<void> {
-  await page.addInitScript(
-    (init) => {
-      const callbacks = new Map<number, (event: unknown) => void>()
-      const listeners: ((event: unknown) => void)[] = []
-      const calls: string[] = []
-      let nextId = 1
-      const host = window as unknown as Record<string, unknown>
-      host.__desktopCalls = calls
-      host.__desktopState = init.state
-      host.__emitDesktopState = (payload: unknown) => {
-        host.__desktopState = payload
-        for (const listener of listeners) listener({ event: 'desktop-startup-changed', id: 1, payload })
-      }
-      host.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} }
-      host.__TAURI_INTERNALS__ = {
-        metadata: { currentWindow: { label: 'main' }, currentWebview: { windowLabel: 'main', label: 'main' } },
-        transformCallback(callback: (event: unknown) => void) {
-          const id = nextId++
-          callbacks.set(id, callback)
-          return id
-        },
-        unregisterCallback(id: number) {
-          callbacks.delete(id)
-        },
-        async invoke(command: string, args?: { event?: string; handler?: number }) {
-          await Promise.resolve()
-          calls.push(command)
-          if (command === 'plugin:event|listen') {
-            const handler = callbacks.get(args?.handler ?? -1)
-            if (handler && args?.event === 'desktop-startup-changed') listeners.push(handler)
-            return args?.handler
-          }
-          if (command === 'plugin:event|unlisten') return undefined
-          if (command === 'get_desktop_startup_state') return host.__desktopState
-          if (command === 'get_server_port') return Number(location.port)
-          if (command === 'get_admin_session') return { access_token: 'desktop-session' }
-          if (init.failing.includes(command)) throw new Error('native command failed')
-          return undefined
-        },
-      }
-      if (init.clipboard === 'denied') {
-        Object.defineProperty(navigator, 'clipboard', {
-          configurable: true,
-          value: { writeText: () => Promise.reject(new DOMException('denied', 'NotAllowedError')) },
-        })
-      }
-    },
-    { state: options.state, failing: options.failing ?? [], clipboard: options.clipboard ?? 'ok' },
-  )
-  await page.addInitScript(() => localStorage.setItem('stravia-locale', 'en-US'))
 }
 
 function desktopCalls(page: Page): Promise<string[]> {

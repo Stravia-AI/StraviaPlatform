@@ -37,6 +37,7 @@ pub(super) fn standard_input(tool: ConnectClientId) -> ConnectClientApplyInput {
             model("route-two", "Friendly Two"),
         ],
         transparent_image_input_enabled: false,
+        omp: None,
         mappings: None,
     }
 }
@@ -48,6 +49,155 @@ pub(super) fn planned_text(plan: &ConnectClientApplyPlan, suffix: &str) -> Strin
         .find(|file| file.path.ends_with(suffix))
         .unwrap_or_else(|| panic!("missing planned file ending with {suffix}"));
     String::from_utf8(file.bytes.clone()).expect("UTF-8 config")
+}
+
+#[test]
+fn extension_installations_preserve_settings_and_reject_edited_files() {
+    use super::{OmpOptions, connect_client_targets};
+    use std::path::PathBuf;
+
+    let home = tempfile::tempdir().unwrap();
+    let env = environment(home.path());
+    for tool in [
+        ConnectClientId::DeepseekHarness,
+        ConnectClientId::Pi,
+        ConnectClientId::Opencode,
+        ConnectClientId::Openclaw,
+        ConnectClientId::HermesAgent,
+    ] {
+        let mut input = standard_input(tool);
+        input.models.clear();
+        input.omp = Some(OmpOptions {
+            web_search: true,
+            image_generation: false,
+            compaction_model: None,
+        });
+        let portable = preview_connect_client_apply(&input).unwrap();
+        assert!(!portable.preview.contains(&input.api_key));
+        let installed = plan_connect_client_apply(&input, &env, &BTreeMap::new()).unwrap();
+        let snapshot: BTreeMap<_, _> = installed
+            .files
+            .into_iter()
+            .map(|file| (PathBuf::from(file.path), file.bytes))
+            .collect();
+        for file in &portable.downloads {
+            let path =
+                super::support::join_relative(home.path(), file.path.strip_prefix("~/").unwrap());
+            if path.ends_with("stravia.json") {
+                assert_eq!(snapshot[&path], file.content.as_bytes());
+            } else {
+                assert!(!file.content.contains(&input.api_key));
+            }
+        }
+        input.omp = None;
+        let targets = connect_client_targets(&input, &env).unwrap();
+        assert!(
+            snapshot
+                .keys()
+                .all(|path| targets.iter().any(|(_, target)| path == target))
+        );
+        let refreshed = plan_connect_client_apply(&input, &env, &snapshot).unwrap();
+        let config: serde_json::Value =
+            serde_json::from_str(&planned_text(&refreshed, "stravia.json")).unwrap();
+        assert_eq!(config["webSearch"], true);
+        assert_eq!(config["imageGeneration"], false);
+        for file in &refreshed.files {
+            let path = PathBuf::from(&file.path);
+            let mut edited = snapshot.clone();
+            edited.get_mut(&path).unwrap().extend_from_slice(b" ");
+            let error = plan_connect_client_apply(&input, &env, &edited).unwrap_err();
+            assert_eq!(error.path.as_deref(), Some(file.path.as_str()));
+        }
+        input.api_key = "different-test-key".to_owned();
+        assert_eq!(
+            plan_connect_client_apply(&input, &env, &snapshot)
+                .unwrap_err()
+                .code,
+            "merge_error"
+        );
+    }
+}
+
+#[test]
+fn pi_and_hermes_migrate_only_recognizable_static_model_entries() {
+    use super::OmpOptions;
+    use std::path::PathBuf;
+    let home = tempfile::tempdir().unwrap();
+    let env = environment(home.path());
+    for (tool, name) in [
+        (ConnectClientId::Pi, "models.json"),
+        (ConnectClientId::HermesAgent, "config.yaml"),
+    ] {
+        let mut input = standard_input(tool);
+        let legacy = plan_connect_client_apply(&input, &env, &BTreeMap::new()).unwrap();
+        let path = PathBuf::from(
+            legacy
+                .files
+                .iter()
+                .find(|file| file.path.ends_with(name))
+                .unwrap()
+                .path
+                .clone(),
+        );
+        let mut current: serde_json::Value =
+            serde_saphyr::from_str(&planned_text(&legacy, name)).unwrap();
+        current["providers"]["unrelated"] = serde_json::json!({"key":"private-other"});
+        input.models.push(model("new-model", "New model"));
+        input.omp = Some(OmpOptions {
+            web_search: false,
+            image_generation: false,
+            compaction_model: None,
+        });
+        let migrate = |doc: &serde_json::Value| {
+            plan_connect_client_apply(
+                &input,
+                &env,
+                &BTreeMap::from([(path.clone(), serde_json::to_vec(doc).unwrap())]),
+            )
+        };
+        let plan = migrate(&current).unwrap();
+        assert!(!plan.preview.contains("private-other"));
+        let migrated: serde_json::Value =
+            serde_saphyr::from_str(&planned_text(&plan, name)).unwrap();
+        assert!(migrated["providers"].get("stravia").is_none());
+        assert_eq!(
+            migrated["providers"]["unrelated"],
+            current["providers"]["unrelated"]
+        );
+        current["providers"]["stravia"]["custom"] = serde_json::json!(true);
+        assert_eq!(migrate(&current).unwrap_err().code, "merge_error");
+    }
+}
+
+#[test]
+fn hermes_install_keeps_custom_auxiliary_tasks_and_respects_disabled_plugins() {
+    use super::OmpOptions;
+    let home = tempfile::tempdir().unwrap();
+    let env = environment(home.path());
+    let path = home.path().join(".hermes").join("config.yaml");
+    let mut input = standard_input(ConnectClientId::HermesAgent);
+    input.omp = Some(OmpOptions {
+        web_search: true,
+        image_generation: false,
+        compaction_model: None,
+    });
+    let auxiliary = serde_json::json!({"vision": {"model":"other"}, "compression": {"provider":"stravia", "model":"route-one"}});
+    let mut files = BTreeMap::from([(
+        path.clone(),
+        serde_json::to_vec(&serde_json::json!({"auxiliary": auxiliary})).unwrap(),
+    )]);
+    let plan = plan_connect_client_apply(&input, &env, &files).unwrap();
+    let doc: serde_json::Value =
+        serde_saphyr::from_str(&planned_text(&plan, "config.yaml")).unwrap();
+    assert_eq!(doc["auxiliary"], auxiliary);
+    assert_eq!(doc["plugins"]["enabled"], serde_json::json!(["stravia"]));
+    files.insert(path, b"plugins:\n  disabled: [stravia]".to_vec());
+    assert_eq!(
+        plan_connect_client_apply(&input, &env, &files)
+            .unwrap_err()
+            .code,
+        "merge_error"
+    );
 }
 
 #[test]
@@ -144,11 +294,7 @@ fn every_non_claude_client_upserts_owned_configuration_without_selecting_a_model
             "models.json",
             br#"{"providers":{"other":{"name":"Other"}},"defaultModel":"other/current"}"#.as_slice(),
         ),
-        (
-            ConnectClientId::Omp,
-            "models.yml",
-            b"providers:\n  other:\n    name: Other\nmodelRoles:\n  default: other/current\n".as_slice(),
-        ),
+
     ];
 
     for (tool, suffix, bytes) in cases {
@@ -214,23 +360,173 @@ fn every_non_claude_client_upserts_owned_configuration_without_selecting_a_model
     assert_eq!(workbuddy[1]["name"], "Friendly Two");
 }
 
+// Desktop applies the file bytes, never the copyable patch. Feed the first result back
+// through the same public planner to exercise the next update with real config bytes.
+fn reapply(input: &ConnectClientApplyInput, seed: &[u8]) -> Vec<u8> {
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let environment = environment(temporary.path());
+    let fresh = plan_connect_client_apply(input, &environment, &BTreeMap::new()).unwrap();
+    let path = std::path::PathBuf::from(&fresh.paths[0]);
+    assert!(path.starts_with(temporary.path()));
+    let portable = preview_connect_client_apply(input).unwrap();
+    assert!(portable.files.is_empty());
+    let patch = portable.preview.split_once('\n').unwrap().1;
+    assert_eq!(patch, fresh.preview.split_once('\n').unwrap().1);
+    let written = &fresh.files[0].bytes;
+    match input.tool {
+        ConnectClientId::CodexCli => {
+            let preview: toml::Value = toml::from_str(patch).unwrap();
+            let config: toml::Value =
+                toml::from_str(std::str::from_utf8(written).unwrap()).unwrap();
+            assert_eq!(config, preview);
+            let provider = &config["model_providers"]["stravia"];
+            assert_eq!(
+                provider["http_headers"]["X-Stravia-Skip-Injection"].as_str(),
+                Some("web_search.query")
+            );
+        }
+        ConnectClientId::ClaudeCode => {
+            let preview: serde_json::Value = serde_json::from_str(patch).unwrap();
+            let config: serde_json::Value = serde_json::from_slice(written).unwrap();
+            assert_eq!(config, preview);
+            assert_eq!(
+                config["env"]["ANTHROPIC_CUSTOM_HEADERS"],
+                "X-Stravia-Skip-Injection: web_search.query"
+            );
+        }
+        _ => {
+            let preview: serde_json::Value = serde_json::from_str(patch).unwrap();
+            let config: serde_json::Value = serde_json::from_slice(written).unwrap();
+            assert_eq!(config, preview);
+            let options = &config["provider"]["stravia"]["options"];
+            assert!(options.get("headers").is_none());
+        }
+    }
+    assert!(!path.exists());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, seed).unwrap();
+    for _ in 0..2 {
+        let existing = BTreeMap::from([(path.clone(), std::fs::read(&path).unwrap())]);
+        let plan = plan_connect_client_apply(input, &environment, &existing).unwrap();
+        assert_eq!(plan.preview, fresh.preview, "local headers stay private");
+        assert_eq!(plan.paths, fresh.paths);
+        std::fs::write(&path, &plan.files[0].bytes).unwrap();
+    }
+    std::fs::read(path).unwrap()
+}
+
+#[test]
+fn codex_reapply_keeps_provider_headers_without_copying_them_to_other_providers() {
+    let input = standard_input(ConnectClientId::CodexCli);
+    let seed = r#"model = "existing"
+[model_providers.other]
+http_headers = { X-Other = "keep" }
+[model_providers.stravia]
+base_url = "https://old.invalid"
+env_http_headers = { X-Team = "TEAM" }
+[model_providers.stravia.http_headers]
+X-Stravia-Skip-Injection = "media_generation.image, history_recall"
+X-Trace = "custom"
+"#;
+    let bytes = reapply(&input, seed.as_bytes());
+    let config: toml::Value = toml::from_str(std::str::from_utf8(&bytes).unwrap()).unwrap();
+    let before: toml::Value = toml::from_str(seed).unwrap();
+    assert_eq!(config["model"], before["model"]);
+    let providers = &config["model_providers"];
+    assert_eq!(providers["other"], before["model_providers"]["other"]);
+    for field in ["http_headers", "env_http_headers"] {
+        assert_eq!(
+            providers["stravia"][field],
+            before["model_providers"]["stravia"][field]
+        );
+    }
+    assert_eq!(
+        providers["stravia"]["base_url"].as_str(),
+        Some("http://127.0.0.1:7331/v1")
+    );
+}
+
+#[test]
+fn opencode_reapply_keeps_headers_scoped_to_the_same_provider_and_model() {
+    let input = standard_input(ConnectClientId::Opencode);
+    let seed = serde_json::json!({
+        "model": "other/current",
+        "plugin": ["local-plugin"],
+        "provider": {
+            "other": {"options": {"headers": {"X-Other": "keep"}}},
+            "stravia": {
+                "options": {"apiKey": "old", "headers": {
+                    "x-stravia-skip-injection": "media_generation.image", "X-Trace": "custom"
+                }},
+                "models": {
+                    "route-one": {"headers": {"X-Stravia-Skip-Injection": "web_search.query"}},
+                    "stale": {"headers": {"X-Old": "stale"}}
+                }
+            }
+        }
+    });
+    let bytes = reapply(&input, &serde_json::to_vec(&seed).unwrap());
+    let config: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(config["model"], seed["model"]);
+    assert_eq!(config["plugin"], seed["plugin"]);
+    assert_eq!(config["provider"]["other"], seed["provider"]["other"]);
+    let provider = &config["provider"]["stravia"];
+    let before = &seed["provider"]["stravia"];
+    assert_eq!(provider["options"]["apiKey"], input.api_key);
+    assert_eq!(provider["options"]["headers"], before["options"]["headers"]);
+    assert_eq!(
+        provider["models"]["route-one"]["headers"],
+        before["models"]["route-one"]["headers"]
+    );
+    assert!(provider["models"]["route-two"].get("headers").is_none());
+    assert!(provider["models"].get("stale").is_none());
+}
+
+fn claude_input() -> ConnectClientApplyInput {
+    let mut input = standard_input(ConnectClientId::ClaudeCode);
+    input.mappings = Some(super::ClaudeModelMappings {
+        default_model: "route-two".into(),
+        haiku_model: "route-one".into(),
+        sonnet_model: "route-two".into(),
+        opus_model: "route-two".into(),
+    });
+    input
+}
+
+#[test]
+fn claude_reapply_preserves_multiline_headers_while_refreshing_model_mappings() {
+    let input = claude_input();
+    let headers = "X-Team: dev\nX-Stravia-Skip-Injection: web_search.query\nX-Trace: custom";
+    let seed = serde_json::json!({
+        "env": {"ANTHROPIC_CUSTOM_HEADERS": headers, "ANTHROPIC_MODEL": "old"},
+        "model": "existing"
+    });
+    let bytes = reapply(&input, &serde_json::to_vec(&seed).unwrap());
+    let config: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(config["env"]["ANTHROPIC_CUSTOM_HEADERS"], headers);
+    assert_eq!(config["env"]["ANTHROPIC_MODEL"], "route-two");
+    assert_eq!(config["model"], "existing");
+}
+
 #[test]
 fn malformed_global_config_returns_a_structured_error_without_next_bytes() {
     let temporary = tempfile::tempdir().expect("temporary directory");
     let environment = environment(temporary.path());
-    let path = temporary.path().join(".codex").join("config.toml");
-    let existing = BTreeMap::from([(path.clone(), b"[broken".to_vec())]);
+    for input in [
+        standard_input(ConnectClientId::CodexCli),
+        standard_input(ConnectClientId::Opencode),
+        claude_input(),
+    ] {
+        let fresh = plan_connect_client_apply(&input, &environment, &BTreeMap::new()).unwrap();
+        let path = std::path::PathBuf::from(&fresh.paths[0]);
+        let existing = BTreeMap::from([(path.clone(), b"[broken".to_vec())]);
+        let error = plan_connect_client_apply(&input, &environment, &existing)
+            .expect_err("malformed config must be refused");
 
-    let error = plan_connect_client_apply(
-        &standard_input(ConnectClientId::CodexCli),
-        &environment,
-        &existing,
-    )
-    .expect_err("malformed TOML must be refused");
-
-    assert_eq!(error.code, "parse_error");
-    assert_eq!(error.path, Some(path.display().to_string()));
-    assert!(!error.message.is_empty());
+        assert_eq!(error.code, "parse_error");
+        assert_eq!(error.path, Some(path.display().to_string()));
+        assert!(!error.message.is_empty());
+    }
 }
 
 #[test]
@@ -302,7 +598,6 @@ fn all_non_claude_clients_target_responses_and_avoid_compatible_protocols() {
         ConnectClientId::Zcode,
         ConnectClientId::DeepseekHarness,
         ConnectClientId::Pi,
-        ConnectClientId::Omp,
     ];
     for tool in non_claude_clients {
         let plan = preview_connect_client_apply(&standard_input(tool))

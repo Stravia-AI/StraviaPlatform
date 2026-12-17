@@ -33,7 +33,7 @@ import type {
   WorkerDetailView,
 } from '#lib/types/worker.js'
 import {
-  componentProgressPercent,
+  downloadProgressPercent,
   componentStageLabel,
   formatComponentJobMessage,
   type LiveComponentJobState,
@@ -87,7 +87,7 @@ const components = $derived(componentsView?.components ?? [])
 const showMacOsMixedUseGuidance = $derived(
   isMacOsManagedSidecar(worker) && (hasBrowserCapability ?? hasBrowserCapabilitySignal({ components })),
 )
-const addRemoteWorkerHref = `${resolve('/workers')}?create=remote`
+const addRemoteWorkerHref = `${resolve('admin/workers')}?create=remote`
 
 // Per-component UI state (variant selection, preflight report, pending flags)
 let selectedVariants = $state<Record<string, string>>({})
@@ -544,7 +544,7 @@ async function executeUninstall(
 
             <!-- Live SSE `component_job` progress / completion strip -->
             {#if liveJob}
-              {@const pct = componentProgressPercent(liveJob.downloaded_bytes, liveJob.total_bytes)}
+              {@const pct = downloadProgressPercent(liveJob.downloaded_bytes, liveJob.total_bytes)}
               {@const localizedJobMessage = formatComponentJobMessage(liveJob.message, liveJob.status, locale)}
               <div
                 data-slot="component-job-progress"

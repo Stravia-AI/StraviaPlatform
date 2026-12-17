@@ -1,0 +1,54 @@
+diff --git a/dist/cjs/index.js b/dist/cjs/index.js
+--- a/dist/cjs/index.js
++++ b/dist/cjs/index.js
+@@ -1569,18 +1569,19 @@
+     }
+     try {
+         // Try to find in PATH
+-        const { stdout: pathResult } = await execAsync('where msedgedriver.exe 2>nul', {
++        const { stdout: pathResult } = await execFileAsync('where.exe', ['msedgedriver.exe'], {
+             encoding: 'utf8',
+         });
+-        const driverPath = pathResult.trim().split(/\r?\n/)[0];
++        // Trim the selected CRLF-delimited path before probing it.
++        const driverPath = pathResult.split(/\r?\n/)[0].trim();
+         if (driverPath && node_fs.existsSync(driverPath)) {
+             // Get version
+             try {
+-                const { stdout: versionOutput } = await execAsync(`"${driverPath}" --version`, {
++                const { stdout: versionOutput } = await execFileAsync(driverPath, ['--version'], {
+                     encoding: 'utf8',
+                     timeout: 5000,
+                 });
+-                const match = versionOutput.match(/(?:MSEdgeDriver|Microsoft Edge WebDriver) ([\d.]+)/);
++                const match = versionOutput.match(/(?:MSEdgeDriver|Microsoft Edge WebDriver) (\d+\.\d+\.\d+\.\d+)(?=\s|$)/);
+                 if (match) {
+                     log$9.debug(`Found msedgedriver ${match[1]} at ${driverPath}`);
+                     return { path: driverPath, version: match[1] };
+diff --git a/dist/esm/index.js b/dist/esm/index.js
+--- a/dist/esm/index.js
++++ b/dist/esm/index.js
+@@ -1565,18 +1565,19 @@
+     }
+     try {
+         // Try to find in PATH
+-        const { stdout: pathResult } = await execAsync('where msedgedriver.exe 2>nul', {
++        const { stdout: pathResult } = await execFileAsync('where.exe', ['msedgedriver.exe'], {
+             encoding: 'utf8',
+         });
+-        const driverPath = pathResult.trim().split(/\r?\n/)[0];
++        // Trim the selected CRLF-delimited path before probing it.
++        const driverPath = pathResult.split(/\r?\n/)[0].trim();
+         if (driverPath && existsSync(driverPath)) {
+             // Get version
+             try {
+-                const { stdout: versionOutput } = await execAsync(`"${driverPath}" --version`, {
++                const { stdout: versionOutput } = await execFileAsync(driverPath, ['--version'], {
+                     encoding: 'utf8',
+                     timeout: 5000,
+                 });
+-                const match = versionOutput.match(/(?:MSEdgeDriver|Microsoft Edge WebDriver) ([\d.]+)/);
++                const match = versionOutput.match(/(?:MSEdgeDriver|Microsoft Edge WebDriver) (\d+\.\d+\.\d+\.\d+)(?=\s|$)/);
+                 if (match) {
+                     log$9.debug(`Found msedgedriver ${match[1]} at ${driverPath}`);
+                     return { path: driverPath, version: match[1] };

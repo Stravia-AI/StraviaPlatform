@@ -231,7 +231,7 @@ Both editions share the exact same Rust core and embedded Svelte 5 WebUI on a si
 
 ## Development
 
-**Toolchain:** Rust ([`rust-toolchain.toml`](rust-toolchain.toml)) · Bun `1.4.2` ([`package.json`](package.json)) · [Task](Taskfile.yml) · `uv` (Python E2E).
+**Toolchain:** Rust ([`rust-toolchain.toml`](rust-toolchain.toml)) · Bun `1.4.5` ([`package.json`](package.json)) · [Task](Taskfile.yml) · `uv` (Python E2E).
 
 Before invoking `cargo` directly or opening the workspace in an IDE, run `task prepare:crates` (requires Cargo & Git; re-run after `cargo clean`). Task's Rust commands run it automatically. See [dev environment & `patch-crate`](docs/design/architecture.md#开发环境与-patch-crate).
 
@@ -255,7 +255,7 @@ Before invoking `cargo` directly or opening the workspace in an IDE, run `task p
 
 Third-party bundled assets retain their respective licenses:
 - Credential detection rules (Betterleaks): [MIT License](backend/crates/stravia-credential-protection/src/detection/LICENSE.betterleaks)
-- Bundled fonts: [IBM Plex](frontend/stravia-webui/static/fonts/LICENSE-IBM-PLEX.txt) · [Noto Sans SC](frontend/stravia-webui/static/fonts/LICENSE-NOTO-SANS-SC.txt)
+- Bundled fonts: [IBM Plex Sans / Mono / Sans SC (SIL OFL 1.1)](frontend/stravia-webui/static/fonts/LICENSE-IBM-PLEX.txt)
 
 ## Star History
 

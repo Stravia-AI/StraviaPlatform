@@ -104,35 +104,48 @@ impl HookSession for MediaPlanningSession {
             return Ok(ActionBatch::default());
         }
         let request = current;
-        let previous_turn_ids = materialize_media_turns(request, &self.inherited_media_turns);
-        for turn_id in &previous_turn_ids {
-            self.gateway.media_run_snapshots.allow_turn(
-                &self.run_id,
-                &self.principal,
-                turn_id.clone(),
-                self.media_deadline,
-            );
+        let has_images = super::contains_images(request);
+        if !has_images && self.inherited_media_turns.is_empty() {
+            return Ok(ActionBatch::default());
         }
-        if !super::contains_images(request) {
-            if previous_turn_ids.is_empty() {
-                return Ok(ActionBatch::default());
+        self.planned = true;
+        // 显式声明独立有效；冻结的透明注入范围不能因附件或历史回放扩大。
+        let scope = match session.transparent_injections {
+            Some(snapshot) => read_scope.union(snapshot.read),
+            None if self
+                .gateway
+                .host
+                .transparent_injection_enabled(&self.principal)
+                .await =>
+            {
+                read_scope.union(ReadExposureScope::new(false, true))
             }
-            self.planned = true;
-            let route = {
-                match self
-                    .gateway
-                    .host
-                    .match_route(&self.principal, &request.model)
-                    .await
-                {
-                    Ok(route) => route,
-                    Err(error) => return Ok(reject_gateway_error(error)),
-                }
-            };
-            let Some(route) = route else {
-                return Ok(ActionBatch::default());
-            };
-            let (_, _, tool_targets) = classify_targets(&route);
+            None => read_scope,
+        };
+        let inherited = match self.restore_media_turns(request, scope).await? {
+            Some(ReadExposureScope::NONE) if !has_images => return Ok(ActionBatch::default()),
+            Some(scope) => scope,
+            None if has_images => ReadExposureScope::NONE,
+            None => {
+                return Ok(reject(
+                    503,
+                    "media_understanding_unavailable",
+                    "Media Understanding is unavailable",
+                ));
+            }
+        };
+        let route = match self
+            .gateway
+            .host
+            .match_route(&self.principal, &request.model)
+            .await
+        {
+            Ok(Some(route)) => route,
+            Ok(None) => return Ok(ActionBatch::default()),
+            Err(error) => return Ok(reject_gateway_error(error)),
+        };
+        let (native_targets, bridge_targets, tool_targets) = classify_targets(&route);
+        if !has_images {
             if tool_targets.is_empty() {
                 return Ok(reject(
                     400,
@@ -140,58 +153,29 @@ impl HookSession for MediaPlanningSession {
                     "No eligible Target can continue Media Understanding",
                 ));
             }
-            if !transparent_bridge_available(
-                &self.gateway,
-                &self.principal,
-                read_scope,
-                session.transparent_injections,
-                None,
-            )
-            .await
-            {
-                return Ok(reject(
-                    503,
-                    "media_understanding_unavailable",
-                    "Media Understanding is unavailable",
-                ));
+            let mut actions = Vec::new();
+            if inherited.image() {
+                let mut controls = stravia_runtime_contract::protocol::ir::AiRequest::new(
+                    request.model.clone(),
+                    Vec::new(),
+                );
+                controls.instructions = request.instructions.clone();
+                super::ingest::apply_bridge_instructions(&mut controls);
+                actions.push(HookAction::PatchRequest(Box::new(RequestPatch::SetSystem(
+                    controls.instructions,
+                ))));
             }
-            let mut controls = stravia_runtime_contract::protocol::ir::AiRequest::new(
-                request.model.clone(),
-                Vec::new(),
-            );
-            controls.instructions = request.instructions.clone();
-            super::ingest::apply_bridge_instructions(&mut controls);
             let plan = MediaRoutingPlan {
                 mode: MediaRoutingMode::Bridge,
                 target_keys: tool_targets,
                 source_artifact_ids: Vec::new(),
             };
-            return Ok(ActionBatch {
-                actions: vec![
-                    HookAction::PatchRequest(Box::new(RequestPatch::SetSystem(
-                        controls.instructions,
-                    ))),
-                    HookAction::PatchRequest(Box::new(RequestPatch::SetMediaRouting(Some(plan)))),
-                    HookAction::expose_read(ReadExposureScope::new(false, true)),
-                ],
-            });
+            actions.extend([
+                HookAction::PatchRequest(Box::new(RequestPatch::SetMediaRouting(Some(plan)))),
+                HookAction::expose_read(inherited),
+            ]);
+            return Ok(ActionBatch { actions });
         }
-        self.planned = true;
-        let route = {
-            match self
-                .gateway
-                .host
-                .match_route(&self.principal, &request.model)
-                .await
-            {
-                Ok(route) => route,
-                Err(error) => return Ok(reject_gateway_error(error)),
-            }
-        };
-        let Some(route) = route else {
-            return Ok(ActionBatch::default());
-        };
-        let (native_targets, bridge_targets, _) = classify_targets(&route);
         if !native_targets.is_empty() {
             let plan = MediaRoutingPlan {
                 mode: MediaRoutingMode::Native,
@@ -205,14 +189,9 @@ impl HookSession for MediaPlanningSession {
             });
         }
         if bridge_targets.is_empty()
-            || !transparent_bridge_available(
-                &self.gateway,
-                &self.principal,
-                read_scope,
-                session.transparent_injections,
-                Some(MediaKind::Image),
-            )
-            .await
+            || !scope.image()
+            || !super::platform::is_available(&self.gateway, &self.principal, MediaKind::Image)
+                .await
         {
             return Ok(reject(
                 400,
@@ -308,7 +287,12 @@ impl HookSession for MediaPlanningSession {
         actions.extend([
             HookAction::PatchRequest(Box::new(RequestPatch::SetSystem(rewritten.instructions))),
             HookAction::PatchRequest(Box::new(RequestPatch::SetMediaRouting(Some(plan)))),
-            HookAction::expose_read(ReadExposureScope::new(false, true)),
+            HookAction::expose_read(ReadExposureScope::branches(
+                false,
+                false,
+                true,
+                inherited.audio(),
+            )),
         ]);
         Ok(ActionBatch { actions })
     }
@@ -318,27 +302,59 @@ impl HookSession for MediaPlanningSession {
     }
 }
 
-/// `kind` 为 `None` 时只要任一模态可用即可（续接已有媒体结果，模态由父 Turn 决定）。
-async fn transparent_bridge_available(
-    gateway: &crate::host::MediaRuntime,
-    principal: &Principal,
-    read_scope: ReadExposureScope,
-    injections: Option<stravia_runtime_contract::hook::TransparentInjectionSnapshot>,
-    kind: Option<MediaKind>,
-) -> bool {
-    let available = match kind {
-        Some(kind) => super::platform::is_available(gateway, principal, kind).await,
-        None => super::platform::is_any_available(gateway, principal).await,
-    };
-    if !available {
-        return false;
-    }
-    if read_scope.media() {
-        return true;
-    }
-    match injections {
-        Some(snapshot) => snapshot.effective_media_understanding(),
-        None => gateway.host.transparent_injection_enabled(principal).await,
+impl MediaPlanningSession {
+    /// 历史标记只证明来源，不继承上一轮的注入偏好。仅按当前范围恢复可用的父轮次。
+    /// 无需续接返回空范围；需要续接但平台能力不可用时返回 None。
+    async fn restore_media_turns(
+        &self,
+        request: &stravia_runtime_contract::protocol::ir::AiRequest,
+        scope: ReadExposureScope,
+    ) -> Result<Option<ReadExposureScope>, String> {
+        if self.inherited_media_turns.is_empty() || !(scope.image() || scope.audio()) {
+            return Ok(Some(ReadExposureScope::NONE));
+        }
+        let turns = materialize_media_turns(request, &self.inherited_media_turns);
+        if turns.is_empty() {
+            return Ok(Some(ReadExposureScope::NONE));
+        }
+        let Some(service) = self.gateway.host.service().await else {
+            return Ok(None);
+        };
+        let kinds = service
+            .parent_kinds(&self.principal, &turns)
+            .await
+            .map_err(|error| error.message)?;
+        let mut image = None;
+        let mut audio = None;
+        for (turn, kind) in kinds {
+            let available = match kind {
+                MediaKind::Image if scope.image() => &mut image,
+                MediaKind::Audio if scope.audio() => &mut audio,
+                _ => continue,
+            };
+            if available.is_none() {
+                *available =
+                    Some(super::platform::is_available(&self.gateway, &self.principal, kind).await);
+            }
+            if *available == Some(true) {
+                self.gateway.media_run_snapshots.allow_turn(
+                    &self.run_id,
+                    &self.principal,
+                    turn,
+                    self.media_deadline,
+                );
+            }
+        }
+        Ok(match (image, audio) {
+            (None, None) => Some(ReadExposureScope::NONE),
+            (Some(true), _) | (_, Some(true)) => Some(ReadExposureScope::branches(
+                false,
+                false,
+                image == Some(true),
+                audio == Some(true),
+            )),
+            _ => None,
+        })
     }
 }
 

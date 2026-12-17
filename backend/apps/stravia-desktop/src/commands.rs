@@ -5,15 +5,16 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
+use stravia_admin::GatewayAdminExt;
 
-use stravia_core::Gateway;
-use stravia_core::admin::identity::{AdminAuth, AuthError, SessionTokens};
-use stravia_core::admin::provider_allowance::{
+use stravia_admin::identity::{AdminAuth, AuthError, SessionTokens};
+use stravia_admin::provider_allowance::{
     ProviderAllowanceResetError, ProviderAllowanceResetRequest, ProviderAllowanceResetResult,
 };
+use stravia_core::Gateway;
 use stravia_core::connect_client_apply::{
     ConnectClientApplyError, ConnectClientApplyInput, ConnectClientApplyPlan,
-    PlannedConnectClientFile, plan_connect_client_apply,
+    PlannedConnectClientFile, connect_client_targets, plan_connect_client_apply,
 };
 use tauri::{Manager, State};
 
@@ -21,12 +22,6 @@ use crate::desktop_gateway_runtime::{
     DesktopGatewayRuntime, DesktopPortState, DesktopPreferenceStore, PortOperationError,
     lan_ipv4_addresses,
 };
-
-struct StagedConnectClientFile {
-    target: PathBuf,
-    temporary: Option<tempfile::TempPath>,
-    backup: Option<PathBuf>,
-}
 
 pub(crate) struct NativeAdminSession {
     auth: AdminAuth,
@@ -257,34 +252,49 @@ pub fn set_desktop_silent_start(
     client_settings(&app, &store)
 }
 
+/// Preview user-level changes after checking all existing targets, without writing files.
 #[tauri::command]
-pub fn plan_connect_client(
-    input: ConnectClientApplyInput,
+pub async fn plan_connect_client(
+    gateway: State<'_, Gateway>,
+    mut input: ConnectClientApplyInput,
 ) -> Result<ConnectClientApplyPlan, ConnectClientApplyError> {
-    load_connect_client_plan(&input)
+    gateway
+        .admin()
+        .prepare_connect_client(&mut input, true)
+        .await?;
+    run_connect_client(&input, &std::env::vars().collect(), false)
 }
 
+/// Replan on confirmation, stage all files and restore committed changes on failure.
+/// A rollback error lists every target requiring manual recovery.
 #[tauri::command]
-pub fn apply_connect_client(
-    input: ConnectClientApplyInput,
+pub async fn apply_connect_client(
+    gateway: State<'_, Gateway>,
+    mut input: ConnectClientApplyInput,
 ) -> Result<ConnectClientApplyPlan, ConnectClientApplyError> {
-    let plan = load_connect_client_plan(&input)?;
-    apply_planned_files(&plan.files)?;
-    Ok(plan)
+    gateway
+        .admin()
+        .prepare_connect_client(&mut input, true)
+        .await?;
+    run_connect_client(&input, &std::env::vars().collect(), true)
 }
 
-fn load_connect_client_plan(
+fn run_connect_client(
     input: &ConnectClientApplyInput,
+    environment: &BTreeMap<String, String>,
+    apply: bool,
 ) -> Result<ConnectClientApplyPlan, ConnectClientApplyError> {
-    let environment = std::env::vars().collect::<BTreeMap<_, _>>();
-    let unresolved = plan_connect_client_apply(input, &environment, &BTreeMap::new())?;
-    let mut existing_files = BTreeMap::new();
-    for file in &unresolved.files {
-        validate_global_target(file)?;
-        let path = PathBuf::from(&file.path);
+    // Tauri runs asynchronous commands concurrently. Never interleave two local installs.
+    static INSTALL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = INSTALL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut existing = BTreeMap::new();
+    for (root, path) in connect_client_targets(input, environment)? {
+        validate_global_target(&root, &path)?;
         match fs::read(&path) {
             Ok(bytes) => {
-                existing_files.insert(path, bytes);
+                existing.insert(path, bytes);
             }
             Err(cause) if cause.kind() == std::io::ErrorKind::NotFound => {}
             Err(cause) => {
@@ -296,225 +306,209 @@ fn load_connect_client_plan(
             }
         }
     }
-    plan_connect_client_apply(input, &environment, &existing_files)
+    let plan = plan_connect_client_apply(input, environment, &existing)?;
+    if apply {
+        let staged = stage_files(&plan.files, &existing)?;
+        commit_files(staged, input.uses_extension())?;
+    }
+    Ok(plan)
 }
 
-fn validate_global_target(file: &PlannedConnectClientFile) -> Result<(), ConnectClientApplyError> {
-    let root = PathBuf::from(&file.root);
-    let target = PathBuf::from(&file.path);
-    if !root.is_absolute() || !target.is_absolute() || !target.starts_with(&root) {
-        return Err(io_error(
-            "path_escape",
-            "Connect Client Apply target escapes the resolved global directory",
-            &target,
-        ));
-    }
-
-    if let Ok(meta) = fs::symlink_metadata(&target)
-        && meta.file_type().is_symlink()
+fn validate_global_target(root: &Path, target: &Path) -> Result<(), ConnectClientApplyError> {
+    if !root.is_absolute()
+        || !target.starts_with(root)
+        || target == root
+        || target
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir))
     {
         return Err(io_error(
             "path_escape",
-            "Connect Client Apply refuses to overwrite a symbolic link",
-            &target,
+            "Connect Client Apply target escapes the resolved global directory",
+            target,
         ));
     }
-
-    if root.exists() {
-        let canonical_root = fs::canonicalize(&root).map_err(|cause| {
-            io_error(
-                "path_error",
-                format!("Failed to resolve Connect Client global directory: {cause}"),
-                &root,
-            )
-        })?;
-        let existing = if target.exists() {
-            Some(target.as_path())
-        } else {
-            target.parent().filter(|parent| parent.exists())
+    // Check each component from the root down, including dangling links and parents of
+    // missing files. Canonicalizing only the leaf cannot protect a first install.
+    let mut path = root.to_path_buf();
+    let mut components = target
+        .strip_prefix(root)
+        .expect("validated target prefix")
+        .iter();
+    loop {
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(cause) if cause.kind() == std::io::ErrorKind::NotFound => break,
+            Err(cause) => return Err(io_error("path_error", cause.to_string(), &path)),
         };
-        if let Some(existing) = existing {
-            let canonical_target = fs::canonicalize(existing).map_err(|cause| {
-                io_error(
-                    "path_error",
-                    format!("Failed to resolve Connect Client target: {cause}"),
-                    existing,
-                )
-            })?;
-            if !canonical_target.starts_with(&canonical_root) {
-                return Err(io_error(
-                    "path_escape",
-                    "Connect Client Apply target escapes the resolved global directory",
-                    &target,
-                ));
-            }
+        #[cfg(windows)]
+        let redirected = {
+            use std::os::windows::fs::MetadataExt;
+            // FILE_ATTRIBUTE_REPARSE_POINT also covers junctions.
+            meta.file_attributes() & 0x400 != 0
+        };
+        #[cfg(not(windows))]
+        let redirected = meta.is_symlink();
+        if redirected || (path == target && !meta.is_file()) || (path != target && !meta.is_dir()) {
+            return Err(io_error(
+                "path_escape",
+                "Connect Client Apply refuses symbolic links and unexpected file types",
+                &path,
+            ));
         }
+        let Some(next) = components.next() else {
+            break;
+        };
+        path.push(next);
     }
     Ok(())
 }
 
-fn apply_planned_files(files: &[PlannedConnectClientFile]) -> Result<(), ConnectClientApplyError> {
+fn stage_bytes(target: &Path, prefix: &str, bytes: &[u8]) -> std::io::Result<tempfile::TempPath> {
+    let parent = target.parent().expect("validated target has a parent");
+    // Unlike renaming or copying the original, this never inherits a permissive file mode.
+    let mut temporary = tempfile::Builder::new()
+        .prefix(prefix)
+        .tempfile_in(parent)?;
+    temporary.write_all(bytes)?;
+    temporary.as_file().sync_all()?;
+    Ok(temporary.into_temp_path())
+}
+
+struct StagedConnectClientFile<'a> {
+    file: &'a PlannedConnectClientFile,
+    original: Option<&'a Vec<u8>>,
+    temporary: Option<tempfile::TempPath>,
+    backup: Option<tempfile::TempPath>,
+}
+
+fn stage_files<'a>(
+    files: &'a [PlannedConnectClientFile],
+    existing: &'a BTreeMap<PathBuf, Vec<u8>>,
+) -> Result<Vec<StagedConnectClientFile<'a>>, ConnectClientApplyError> {
     let mut staged = Vec::with_capacity(files.len());
     for file in files {
-        validate_global_target(file)?;
-        let target = PathBuf::from(&file.path);
-        let parent = target.parent().ok_or_else(|| {
-            io_error(
-                "path_error",
-                "Connect Client Global Config has no parent directory",
-                &target,
-            )
-        })?;
-        fs::create_dir_all(parent).map_err(|cause| {
-            io_error(
-                "write_error",
-                format!("Failed to create Connect Client global directory: {cause}"),
-                parent,
-            )
-        })?;
-        validate_global_target(file)?;
-        let mut temporary = tempfile::Builder::new()
-            .prefix(".stravia-stage-")
-            .tempfile_in(parent)
-            .map_err(|cause| {
-                io_error(
-                    "write_error",
-                    format!("Failed to stage Connect Client Global Config: {cause}"),
-                    &target,
-                )
-            })?;
-        temporary.write_all(&file.bytes).map_err(|cause| {
-            io_error(
-                "write_error",
-                format!("Failed to stage Connect Client Global Config: {cause}"),
-                &target,
-            )
-        })?;
-        temporary.flush().map_err(|cause| {
-            io_error(
-                "write_error",
-                format!("Failed to flush Connect Client Global Config: {cause}"),
-                &target,
-            )
-        })?;
-        temporary.as_file().sync_all().map_err(|cause| {
-            io_error(
-                "write_error",
-                format!("Failed to sync Connect Client Global Config: {cause}"),
-                &target,
-            )
-        })?;
-        staged.push(StagedConnectClientFile {
-            target,
-            temporary: Some(temporary.into_temp_path()),
-            backup: None,
-        });
-    }
-
-    for index in 0..staged.len() {
-        if !staged[index].target.exists() {
-            continue;
-        }
-        let parent = staged[index]
-            .target
-            .parent()
-            .expect("validated target has a parent");
-        let backup_file = match tempfile::Builder::new()
-            .prefix(".stravia-backup-")
-            .tempfile_in(parent)
-        {
-            Ok(file) => file,
-            Err(cause) => {
-                rollback_backups(&staged[..index]);
-                return Err(io_error(
-                    "write_error",
-                    format!("Failed to reserve Connect Client config backup: {cause}"),
-                    &staged[index].target,
-                ));
-            }
-        };
-        let backup = backup_file.into_temp_path();
-        #[cfg(unix)]
-        let backup_path = match backup.keep() {
-            Ok(path) => path,
-            Err(cause) => {
-                rollback_backups(&staged[..index]);
-                return Err(io_error(
-                    "write_error",
-                    format!(
-                        "Failed to prepare Connect Client config backup: {}",
-                        cause.error
-                    ),
-                    &staged[index].target,
-                ));
-            }
-        };
-        #[cfg(not(unix))]
-        let backup_path = {
-            let path = backup.to_path_buf();
-            if let Err(cause) = backup.close() {
-                rollback_backups(&staged[..index]);
-                return Err(io_error(
-                    "write_error",
-                    format!("Failed to prepare Connect Client config backup: {cause}"),
-                    &staged[index].target,
-                ));
-            }
-            path
-        };
-        if let Err(cause) = fs::rename(&staged[index].target, &backup_path) {
-            let _ = fs::remove_file(&backup_path);
-            rollback_backups(&staged[..index]);
-            return Err(io_error(
-                "write_error",
-                format!("Failed to back up Connect Client Global Config: {cause}"),
-                &staged[index].target,
-            ));
-        }
-        staged[index].backup = Some(backup_path);
-    }
-
-    for index in 0..staged.len() {
-        let temporary = staged[index]
-            .temporary
-            .take()
-            .expect("each staged file is persisted once");
-        if let Err(cause) = temporary.persist_noclobber(&staged[index].target) {
-            for committed in &staged[..index] {
-                if let Err(error) = fs::remove_file(&committed.target) {
-                    tracing::warn!(%error, target = %committed.target.display(), "failed to remove committed Connect Client file during rollback");
+        let target = Path::new(&file.path);
+        let root = Path::new(&file.root);
+        validate_global_target(root, target)?;
+        let original = existing.get(target);
+        if original == Some(&file.bytes) {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let meta = fs::metadata(target)
+                    .map_err(|e| io_error("path_error", e.to_string(), target))?;
+                if meta.permissions().mode() & 0o077 == 0 {
+                    continue;
                 }
             }
-            rollback_backups(&staged);
-            return Err(io_error(
-                "write_error",
-                format!(
-                    "Failed to replace Connect Client Global Config: {}",
-                    cause.error
-                ),
-                &staged[index].target,
-            ));
+            #[cfg(not(unix))]
+            continue;
         }
+        let parent = target.parent().expect("validated target has a parent");
+        let write_error =
+            |cause: std::io::Error| io_error("write_error", cause.to_string(), target);
+        fs::create_dir_all(parent).map_err(write_error)?;
+        validate_global_target(root, target)?;
+        let temporary = stage_bytes(target, ".stravia-stage-", &file.bytes).map_err(write_error)?;
+        let backup = original
+            .map(|bytes| {
+                let name = target
+                    .file_name()
+                    .expect("validated file name")
+                    .to_string_lossy();
+                stage_bytes(target, &format!(".stravia-backup-{name}-"), bytes)
+            })
+            .transpose()
+            .map_err(write_error)?;
+        staged.push(StagedConnectClientFile {
+            file,
+            original,
+            temporary: Some(temporary),
+            backup,
+        });
     }
+    Ok(staged)
+}
 
-    for file in staged {
-        if let Some(backup) = file.backup
-            && let Err(error) = fs::remove_file(&backup)
-        {
-            tracing::warn!(%error, backup = %backup.display(), "failed to remove Connect Client backup file");
-        }
+fn check_snapshot(
+    file: &PlannedConnectClientFile,
+    expected: &[u8],
+) -> Result<(), ConnectClientApplyError> {
+    let path = Path::new(&file.path);
+    let bytes = fs::read(path).map_err(|e| io_error("read_error", e.to_string(), path))?;
+    if bytes != expected {
+        return Err(io_error(
+            "merge_error",
+            "File changed during Connect Client Apply",
+            path,
+        ));
     }
     Ok(())
 }
 
-fn rollback_backups(files: &[StagedConnectClientFile]) {
-    for file in files.iter().rev() {
-        if let Some(backup) = &file.backup
-            && let Err(error) = fs::rename(backup, &file.target)
-        {
-            tracing::warn!(%error, backup = %backup.display(), target = %file.target.display(), "failed to restore Connect Client backup");
+impl StagedConnectClientFile<'_> {
+    fn commit(&mut self) -> Result<(), ConnectClientApplyError> {
+        let path = Path::new(&self.file.path);
+        validate_global_target(Path::new(&self.file.root), path)?;
+        let staged = self.temporary.take().expect("commit once");
+        if let Some(original) = self.original {
+            check_snapshot(self.file, original)?;
+            staged.persist(path)
+        } else {
+            staged.persist_noclobber(path)
+        }
+        .map_err(|cause| io_error("write_error", cause.error.to_string(), path))
+    }
+
+    fn restore(&mut self) -> Result<(), ConnectClientApplyError> {
+        let path = Path::new(&self.file.path);
+        validate_global_target(Path::new(&self.file.root), path)?;
+        check_snapshot(self.file, &self.file.bytes)?;
+        if let Some(mut backup) = self.backup.take() {
+            backup.disable_cleanup(true);
+            backup
+                .persist(path)
+                .map_err(|cause| io_error("rollback_error", cause.error.to_string(), path))
+        } else {
+            fs::remove_file(path)
+                .map_err(|cause| io_error("rollback_error", cause.to_string(), path))
         }
     }
+}
+
+fn commit_files(
+    mut files: Vec<StagedConnectClientFile<'_>>,
+    keep_backups: bool,
+) -> Result<(), ConnectClientApplyError> {
+    for index in 0..files.len() {
+        if let Err(cause) = files[index].commit() {
+            let mut failures = Vec::new();
+            for committed in files[..index].iter_mut().rev() {
+                if committed.restore().is_err() {
+                    if let Some(backup) = &mut committed.backup {
+                        backup.disable_cleanup(true);
+                    }
+                    failures.push(committed.file.path.as_str());
+                }
+            }
+            if !failures.is_empty() {
+                let paths = failures.join(", ");
+                return Err(ConnectClientApplyError {
+                    code: "rollback_error",
+                    message: format!("Apply failed; could not restore: {paths}"),
+                    path: Some(paths),
+                });
+            }
+            return Err(cause);
+        }
+    }
+    if keep_backups {
+        for backup in files.iter_mut().filter_map(|file| file.backup.as_mut()) {
+            backup.disable_cleanup(true);
+        }
+    }
+    Ok(())
 }
 
 fn io_error(
@@ -551,10 +545,170 @@ pub async fn set_desktop_locale(
 }
 
 #[cfg(test)]
+mod connect_client_tests {
+    use super::*;
+
+    fn install(
+        home: &Path,
+        apply: bool,
+    ) -> Result<ConnectClientApplyPlan, ConnectClientApplyError> {
+        let env = BTreeMap::from([(
+            if cfg!(windows) { "USERPROFILE" } else { "HOME" }.to_owned(),
+            home.display().to_string(),
+        )]);
+        let input = serde_json::from_value(serde_json::json!({
+            "tool": "omp", "host": "http://localhost:7331", "apiKey": "synthetic-test-key",
+            "models": [{
+                "modelId": "chat", "displayName": "Chat", "supportsImageInput": true,
+                "supportedThinkingLevels": ["medium"], "defaultThinkingLevel": "medium",
+                "contextWindow": 200000, "supportsRemoteCompaction": true
+            }],
+            "omp": {"webSearch": true, "compactionModel": "chat"}
+        }))
+        .unwrap();
+        run_connect_client(&input, &env, apply)
+    }
+
+    #[test]
+    fn desktop_migrates_once_and_keeps_a_private_restorable_backup() {
+        let home = tempfile::tempdir().unwrap();
+        let agent = home.path().join(".omp/agent");
+        fs::create_dir_all(&agent).unwrap();
+        let legacy = agent.join("models.yml");
+        let original = br#"providers:
+  other:
+    name: Other
+  stravia:
+    baseUrl: http://localhost:7331/v1
+    apiKey: synthetic-test-key
+    api: openai-responses
+    authHeader: true
+    compat: {supportsStrictMode: true, statefulResponses: true}
+    models:
+      - id: chat
+        name: Chat
+        reasoning: true
+        thinking: {mode: effort, efforts: [medium], defaultLevel: medium}
+        input: [text, image]
+        imageCountBudget: 20
+        preferWebsockets: true
+        contextWindow: 200000
+        remoteCompaction: {enabled: true, v2StreamingEnabled: true}
+modelRoles:
+  default: other/current
+"#;
+        fs::write(&legacy, original).unwrap();
+        let preview = install(home.path(), false).unwrap();
+        assert!(preview.paths.contains(&legacy.display().to_string()));
+        assert!(!preview.preview.contains("synthetic-test-key"));
+        assert_eq!(fs::read_dir(&agent).unwrap().count(), 1);
+        assert_eq!(fs::read(&legacy).unwrap(), original.as_slice());
+        let applied = install(home.path(), true).unwrap();
+        assert_eq!(applied.downloads.len(), 2);
+        for download in &applied.downloads {
+            let path = home.path().join(download.path.strip_prefix("~/").unwrap());
+            assert_eq!(fs::read(&path).unwrap(), download.content.as_bytes());
+        }
+        let migrated = fs::read_to_string(&legacy).unwrap();
+        assert!(migrated.contains("Other"));
+        assert!(migrated.contains("other/current"));
+        assert!(!migrated.contains("stravia"));
+        assert!(!migrated.contains("synthetic-test-key"));
+        let reapplied = install(home.path(), true).unwrap();
+        assert_eq!(reapplied.downloads, applied.downloads);
+        assert!(!reapplied.paths.contains(&legacy.display().to_string()));
+        let backups = fs::read_dir(&agent)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(".stravia-backup-")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(fs::read(&backups[0]).unwrap(), original.as_slice());
+        #[cfg(unix)]
+        for path in [&backups[0], &agent.join("stravia.json"), &legacy] {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o077, 0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn desktop_refuses_redirected_omp_directories_and_symlink_files_before_writing() {
+        use std::os::unix::fs::symlink;
+        for suffix in [
+            ".omp",
+            ".omp/agent",
+            ".omp/agent/extensions",
+            ".omp/agent/models.yml",
+            ".omp/agent/stravia.json",
+            ".omp/agent/extensions/stravia.js",
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let external = tempfile::tempdir().unwrap();
+            let link = home.path().join(suffix);
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            symlink(external.path(), &link).unwrap();
+            let error = install(home.path(), true).unwrap_err();
+            assert_eq!(error.code, "path_escape");
+            assert_eq!(fs::read_dir(external.path()).unwrap().count(), 0);
+            assert!(link.is_symlink());
+            assert!(!home.path().join(".omp/agent/stravia.json").is_file());
+            assert!(
+                !home
+                    .path()
+                    .join(".omp/agent/extensions/stravia.js")
+                    .is_file()
+            );
+        }
+    }
+
+    #[test]
+    fn failed_install_restores_originals_and_reports_any_missing_recovery_files() {
+        for missing_backup in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let root = home.path();
+            let original = root.join("original");
+            let new_file = root.join("new");
+            let last = root.join("last");
+            fs::write(&original, b"private-key").unwrap();
+            let snapshot = BTreeMap::from([(original.clone(), b"private-key".to_vec())]);
+            let files = [&original, &new_file, &last].map(|path| PlannedConnectClientFile {
+                root: root.display().to_string(),
+                path: path.display().to_string(),
+                bytes: b"replacement".to_vec(),
+            });
+            let staged = stage_files(&files, &snapshot).unwrap();
+            // Another writer claims the last destination after staging. No clobber on install or rollback.
+            fs::write(&last, b"unrelated").unwrap();
+            if missing_backup {
+                fs::remove_file(staged[0].backup.as_ref().unwrap()).unwrap();
+            }
+            let error = commit_files(staged, false).unwrap_err();
+            assert_eq!(fs::read(last).unwrap(), b"unrelated");
+            assert!(!new_file.exists());
+            assert!(!error.message.contains("private-key"));
+            if missing_backup {
+                assert_eq!(error.code, "rollback_error");
+                assert!(error.message.contains(&original.display().to_string()));
+            } else {
+                assert_eq!(fs::read(original).unwrap(), b"private-key");
+                assert_eq!(error.code, "write_error");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
-    use stravia_core::{Gateway, admin::identity::AdminAuth, config::GatewayConfig};
+    use stravia_admin::identity::AdminAuth;
+    use stravia_core::{Gateway, config::GatewayConfig};
     use stravia_server::{AdminMode, HttpAppConfig, build_http_app, desktop_origins};
 
     use super::NativeAdminSession;
@@ -679,11 +833,11 @@ mod tests {
         session.revoke().await.expect("native session revocation");
         assert!(matches!(
             auth.authenticate(&rebuilt.access_token).await,
-            Err(stravia_core::admin::identity::AuthError::Unauthorized)
+            Err(stravia_admin::identity::AuthError::Unauthorized)
         ));
         assert!(matches!(
             session.get().await,
-            Err(stravia_core::admin::identity::AuthError::Unauthorized)
+            Err(stravia_admin::identity::AuthError::Unauthorized)
         ));
     }
 

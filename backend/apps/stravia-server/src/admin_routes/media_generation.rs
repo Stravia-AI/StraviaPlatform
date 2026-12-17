@@ -1,6 +1,7 @@
 use super::*;
 use axum::extract::Query;
 use serde::Deserialize;
+use stravia_admin::GatewayAdminExt;
 use stravia_core::media_generation::{GenerationError, MediaGenerationConfig, MediaGenerationKind};
 
 #[derive(Deserialize)]

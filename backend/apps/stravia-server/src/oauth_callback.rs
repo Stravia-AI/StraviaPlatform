@@ -1,3 +1,4 @@
+use stravia_admin::GatewayAdminExt;
 mod locale;
 
 use std::collections::HashMap;

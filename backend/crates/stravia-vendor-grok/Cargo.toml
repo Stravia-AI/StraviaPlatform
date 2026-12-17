@@ -31,3 +31,11 @@ uuid = { workspace = true, features = ["v4", "v5"] }
 [build-dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
+
+[dev-dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+parking_lot.workspace = true
+stravia-runtime-contract.workspace = true
+stravia-vendor-runtime.workspace = true
+tokio = { workspace = true, features = ["macros", "rt"] }

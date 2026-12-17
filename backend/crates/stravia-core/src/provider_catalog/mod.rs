@@ -25,11 +25,11 @@ mod source;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use parse::source_reasoning_efforts;
+pub use parse::source_reasoning_efforts;
 use parse::*;
 use persist::*;
-pub(crate) use pricing::{CanonicalModelIndex, OfficialPriceIdentity, has_model_prices};
-pub(crate) use source::icon_content_type;
+pub use pricing::{CanonicalModelIndex, OfficialPriceIdentity, has_model_prices};
+pub use source::icon_content_type;
 pub use source::{CatalogSource, HttpCatalogSource};
 
 pub const CATALOG_BASE_URL: &str = "https://models.stravia.cn";
@@ -45,8 +45,22 @@ const SCOPES_DIRECTORY: &str = "scopes";
 const ACTIVE_MANIFEST_FILE: &str = "active.json";
 const LOGO_DIRECTORY: &str = "logos";
 const FAVICON_DIRECTORY: &str = "favicons";
-const BUILTIN_PROVIDERS: &str = include_str!("../../assets/providers.stravia.json");
-const BUILTIN_CANONICAL_MODELS: &str = include_str!("../../assets/canonical-models.stravia.json");
+const BUILTIN_PROVIDERS_ZST: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/providers.stravia.json.zst"));
+const BUILTIN_CANONICAL_MODELS_ZST: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/canonical-models.stravia.json.zst"
+));
+
+pub(super) fn builtin_providers_bytes() -> Vec<u8> {
+    zstd::stream::decode_all(BUILTIN_PROVIDERS_ZST)
+        .expect("embedded providers catalog must decompress cleanly")
+}
+
+pub(super) fn builtin_canonical_models_bytes() -> Vec<u8> {
+    zstd::stream::decode_all(BUILTIN_CANONICAL_MODELS_ZST)
+        .expect("embedded canonical models catalog must decompress cleanly")
+}
 const BOOTSTRAP_REVISION: &str = "bootstrap";
 const BOOTSTRAP_GENERATED_AT: &str = "built-in";
 static TEMP_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -174,7 +188,7 @@ impl ProviderCatalog {
     }
 
     /// 创建与运行时共用来源规则；缺省值由 Profile 决定，不取决于管理请求的创建分支。
-    pub(crate) async fn resolve_models_source<'a>(
+    pub async fn resolve_models_source<'a>(
         &self,
         descriptor: &'a stravia_vendor_sdk::ProviderDescriptor,
         channel_id: &str,
@@ -328,7 +342,7 @@ impl ProviderCatalog {
     /// revision. The body was fetched by `sync-catalog` in the revision the
     /// snapshot already confirms; a provider absent from the index cannot
     /// acquire a scope.
-    pub(crate) async fn install_provider_scope(
+    pub async fn install_provider_scope(
         &self,
         provider_id: &str,
         body: &[u8],

@@ -95,6 +95,14 @@ impl HookRuntime {
                 ReadExposureScope::NONE
             },
             advertised_read_scope: ReadExposureScope::NONE,
+            image_intent: crate::model_turn::NativeImageIntent::from_request(request),
+            generate_declared: request
+                .tools
+                .iter()
+                .flatten()
+                .any(|tool| tool.name == crate::media_generation::platform::TOOL_NAME),
+            generation_models: None,
+            active_generate_scope: GenerateExposureScope::default(),
             read_declared,
             inject_activity_title: true,
             skips: Vec::new(),
@@ -129,6 +137,10 @@ pub(crate) struct InferenceRun {
     tool_feedback_rounds: u8,
     read_scope: ReadExposureScope,
     advertised_read_scope: ReadExposureScope,
+    image_intent: crate::model_turn::NativeImageIntent,
+    generate_declared: bool,
+    generation_models: Option<Arc<crate::media_generation::config::AvailableGenerationModels>>,
+    active_generate_scope: GenerateExposureScope,
     read_declared: bool,
     inject_activity_title: bool,
     skips: Vec<HookSkip>,
@@ -136,6 +148,22 @@ pub(crate) struct InferenceRun {
 }
 
 impl InferenceRun {
+    /// 每次尝试均使用未受上一目标裁剪的计划。
+    pub(crate) fn client_tool_plan(&self) -> crate::model_turn::ClientToolPlan {
+        crate::model_turn::ClientToolPlan {
+            read: self.advertised_read_scope,
+            generation_models: self.generation_models.clone(),
+            generate_declared: self.generate_declared,
+            native_image: self.image_intent,
+            activity_title: self.inject_activity_title,
+        }
+    }
+
+    /// 在流式工具调用可执行之前锁定本轮成功目标的生成范围。
+    pub(crate) fn select_generate_scope(&mut self, scope: GenerateExposureScope) {
+        self.active_generate_scope = scope;
+    }
+
     pub(crate) fn set_platform_tool_display(
         &mut self,
         display: stravia_runtime_contract::hook::PlatformToolDisplay,
@@ -227,6 +255,7 @@ impl InferenceRun {
                 interaction_id: self.context.interaction_id.clone(),
                 principal: self.context.principal.clone(),
                 read_scope: self.read_scope,
+                generate_scope: self.active_generate_scope,
                 cancellation: self.cancellation.clone(),
                 progress: None,
             },
@@ -259,10 +288,18 @@ impl InferenceRun {
         }
         if !self.dynamic_tools_loaded && !self.context.tools_fixed {
             self.dynamic_tools_loaded = true;
-            for loader in self.dynamic_tool_loaders.iter() {
-                let extra_tools = loader.load(&self.context.principal).await;
-                if let Err(error) = self.tools.extend(extra_tools) {
-                    tracing::warn!(%error, "failed to register dynamic platform tools for inference run");
+            let allow_dynamic = self
+                .context
+                .transparent_injections
+                .is_none_or(|snapshot| snapshot.enabled);
+            if allow_dynamic {
+                for loader in self.dynamic_tool_loaders.iter() {
+                    let extra_tools = loader
+                        .load(&self.context.principal, &self.context.project_id)
+                        .await;
+                    if let Err(error) = self.tools.extend(extra_tools) {
+                        tracing::warn!(%error, "failed to register dynamic platform tools for inference run");
+                    }
                 }
             }
         }
@@ -319,6 +356,7 @@ impl InferenceRun {
                     tools: &mut self.exposed_tools,
                     specs: &mut self.exposed_tool_specs,
                     read_scope: &mut self.read_scope,
+                    generation_models: &mut self.generation_models,
                     advertised_read_scope: &mut self.advertised_read_scope,
                     inject_activity_title: self.inject_activity_title,
                 },
@@ -591,21 +629,46 @@ impl InferenceRun {
         self.exposed_tools.keys().cloned()
     }
 
-    pub(crate) fn remove_exposed_tools(&self, request: &mut AiRequest) {
-        Self::remove_tools_matching(request, |name| self.exposed_tools.contains_key(name));
-    }
-
-    pub(crate) fn remove_named_exposed_tools(request: &mut AiRequest, names: &[String]) {
-        Self::remove_tools_matching(request, |name| names.iter().any(|exposed| exposed == name));
-    }
-
-    fn remove_tools_matching(request: &mut AiRequest, exposed: impl Fn(&str) -> bool) {
-        let Some(tools) = request.tools.as_mut() else {
+    /// 生成链继承客户端声明而非平台合并后的描述、工具选择或插件偏好。
+    pub(crate) fn restore_client_tools(&self, current: &mut Arc<AiRequest>, client: &AiRequest) {
+        if !self.has_exposed_tools() {
             return;
-        };
-        tools.retain(|tool| !exposed(&tool.name));
-        if tools.is_empty() {
-            request.tools = None;
+        }
+        Self::restore_tool_controls(Arc::make_mut(current), client, |name| {
+            self.exposed_tools.contains_key(name)
+        });
+    }
+
+    pub(crate) fn restore_tool_controls(
+        request: &mut AiRequest,
+        client: &AiRequest,
+        exposed: impl Fn(&str) -> bool,
+    ) {
+        // 媒体桥接说明只适用于本次计划，下一次继承时按新的范围重新生成。
+        if request.meta.media_routing.as_ref().is_some_and(|plan| {
+            plan.mode == stravia_runtime_contract::protocol::ir::request::MediaRoutingMode::Bridge
+        }) {
+            request.instructions.clone_from(&client.instructions);
+        }
+        if client
+            .tools
+            .iter()
+            .flatten()
+            .any(|tool| exposed(&tool.name))
+        {
+            request.tools.clone_from(&client.tools);
+        } else if let Some(tools) = request.tools.as_mut() {
+            tools.retain(|tool| !exposed(&tool.name));
+            if tools.is_empty() {
+                request.tools = None;
+            }
+        }
+        if stravia_web_search::native_web_search_requested(client) {
+            request
+                .parameters
+                .native_tools
+                .clone_from(&client.parameters.native_tools);
+            request.tool_choice.clone_from(&client.tool_choice);
         }
     }
 

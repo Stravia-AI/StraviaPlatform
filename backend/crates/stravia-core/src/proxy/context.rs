@@ -223,7 +223,9 @@ impl RequestContext {
     /// Create a fresh context for an inbound request.
     pub fn new(ingress_protocol: ProtocolId, timeout: Duration) -> Self {
         Self {
-            request_id: stravia_runtime_contract::identifier::new_id(),
+            request_id: stravia_runtime_contract::identifier::new_type_id(
+                stravia_runtime_contract::identifier::prefix::REQ,
+            ),
             started_at: Instant::now(),
             deadline: Deadline::from_now(timeout),
             cancellation: CancellationToken::new(),
@@ -371,12 +373,8 @@ mod tests {
             Duration::from_secs(30),
         );
         assert_ne!(a.request_id, b.request_id);
-        assert!(stravia_runtime_contract::identifier::valid_id(
-            &a.request_id
-        ));
-        assert!(stravia_runtime_contract::identifier::valid_id(
-            &b.request_id
-        ));
+        assert!(stravia_runtime_contract::identifier::PlatformRequestId::is_valid(&a.request_id));
+        assert!(stravia_runtime_contract::identifier::PlatformRequestId::is_valid(&b.request_id));
     }
 
     #[test]

@@ -111,6 +111,11 @@ async fn upstream(
         .lock()
         .push((uri.to_string(), headers, body.to_vec()));
     let payload = match uri.path() {
+        "/grounding-api-redirect/ok-A_B==" => {
+            return axum::response::Redirect::to("https://example.com/article?q=a%2Bb#section")
+                .into_response();
+        }
+        "/grounding-api-redirect/expired" => return StatusCode::GONE.into_response(),
         "/token" => {
             let fields: BTreeMap<_, _> = url::form_urlencoded::parse(&body).into_owned().collect();
             if fields
@@ -323,7 +328,7 @@ impl HostServices for Services {
     fn http_start(
         &self,
         request: stravia_vendor_sdk::net::Request,
-        _options: stravia_vendor_sdk::net::Options,
+        options: stravia_vendor_sdk::net::Options,
     ) -> Result<Arc<dyn HostHttpResponse>, HostFailure> {
         let url = url::Url::parse(&request.url).unwrap();
         assert!(matches!(
@@ -333,9 +338,20 @@ impl HostServices for Services {
                     | "cloudcode-pa.googleapis.com"
                     | "aicode.googleapis.com"
                     | "oauth2.googleapis.com"
+                    | "vertexaisearch.cloud.google.com"
                     | "unverified.example"
             )
         ));
+        if url.host_str() == Some("vertexaisearch.cloud.google.com") {
+            assert_eq!(request.method, "GET");
+            assert!(request.body.is_empty());
+            assert!(request.headers.iter().next().is_none());
+            assert!(
+                options
+                    .iter()
+                    .any(|(key, value)| key == "http.redirect" && value == "manual")
+            );
+        }
         let mut local = format!("{}{}", self.root, url.path());
         if let Some(query) = url.query() {
             local.push('?');
@@ -557,6 +573,150 @@ const IMAGE_POLICY_MESSAGE: &str = "Unable to show the generated image. The imag
 
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires task build:vendors:all"]
+async fn acp_reasoning_fork_inherits_only_the_checkpoint_and_isolates_parent_and_child() {
+    use stravia_runtime_contract::protocol::ir::request::{
+        AiItem, AiRequest, MessageContent, Role,
+    };
+    use stravia_runtime_contract::thinking::ThinkingLevel;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let root = format!("http://{}", listener.local_addr().unwrap());
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let app = Router::new().route(
+        "/v1internal:streamGenerateContent",
+        axum::routing::post(move |axum::Json(body): axum::Json<Value>| async move {
+            tx.send(body).unwrap();
+            (
+                [("content-type", "text/event-stream")],
+                concat!(
+                    "data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"thought\":true,\"text\":\"mock reasoning\"}]}}]}}\n\n",
+                    "data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"offline\"}]}}]}}\n\n",
+                    "data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\" success\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":10,\"candidatesTokenCount\":2,\"totalTokenCount\":12}}}\n\n"
+                ),
+            )
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let services = |snapshot| {
+        Arc::new(Services {
+            root: root.clone(),
+            client: reqwest::Client::builder().no_proxy().build().unwrap(),
+            state: Mutex::new(None),
+            conversation: Arc::new(FixtureCell(Mutex::new(snapshot))),
+            fail_conversation: AtomicBool::new(false),
+            deltas: Mutex::new(Vec::new()),
+        })
+    };
+    let parent = services(StateSnapshot {
+        revision: 0,
+        payload: None,
+    });
+    let (runtime, plugin) = load_plugin().await;
+    let mut provider = provider();
+    provider.credentials = BTreeMap::from([
+        ("access_token".into(), json!("test-token")),
+        ("project_id".into(), json!("test-project")),
+    ]);
+    let model = "gemini-3.8-flash-low";
+    provider.model = Some(model.into());
+    provider.model_metadata = Some(stravia_vendor_sdk::ModelMetadata {
+        extensions: BTreeMap::from([(
+            "antigravity".into(),
+            json!({"default":model,"variants":[{"id":model,"effort":"low","metadata":{
+                "modelProvider":4,"apiProvider":1,"supportsThinking":true,"thinkingLevel":1
+            }}]}),
+        )]),
+        ..Default::default()
+    });
+    provider
+        .options
+        .insert("system_prompt_prefix".into(), json!(false));
+    let mut turn = async |services: &Arc<Services>,
+                          history: &mut Vec<AiItem>,
+                          text: &str,
+                          index: u64,
+                          fork: bool| {
+        let mut provider = provider.clone();
+        provider.operation_metadata = BTreeMap::from([
+            ("client_conversation_id".into(), json!("conversation")),
+            ("context_window_id".into(), json!("window")),
+            ("logical_turn_id".into(), json!(text)),
+            ("model_turn_id".into(), json!(text)),
+            ("model_turn_index".into(), json!(index)),
+            ("model_turn_mixed_providers".into(), json!(false)),
+            ("atomic_admission_id".into(), json!(text)),
+            ("atomic_lineage_branched".into(), json!(fork)),
+        ]);
+        history.push(AiItem {
+            role: Role::User,
+            content: MessageContent::Text(text.to_owned().into()),
+            tool_calls: None,
+            tool_call_id: None,
+            meta: None,
+        });
+        let mut request = AiRequest::new(model, history.clone());
+        request.reasoning.level = Some(ThinkingLevel::Low);
+        let OperationOutput::Infer(output) = run(
+            runtime,
+            plugin,
+            services,
+            OperationInput::Infer { provider, request },
+        )
+        .await
+        .unwrap() else {
+            panic!("expected inference")
+        };
+        assert_eq!(output.output_text(), "offline success");
+        assert_eq!(output.reasoning_items().next().unwrap().0, "mock reasoning");
+        assert_eq!(output.usage.completion_tokens, 2);
+        history.extend(output.items);
+        let body = rx.try_recv().unwrap();
+        assert_eq!(
+            body["request"]["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            "LOW"
+        );
+        body
+    };
+    let mut main = Vec::new();
+    let root = turn(&parent, &mut main, "first", 0, false).await;
+    let child = services(parent.conversation.load().await.unwrap());
+    let mut branch = main.clone();
+    let second = turn(&parent, &mut main, "parent-only", 1, false).await;
+    let fork = turn(&child, &mut branch, "child-only", 1, true).await;
+    let next = turn(&child, &mut branch, "child-next", 2, false).await;
+    let last = turn(&parent, &mut main, "parent-next", 2, false).await;
+    let source = &root["request"]["labels"]["cascade_id"];
+    for body in [&second, &last] {
+        let request = &body["request"];
+        assert_eq!(request["labels"]["cascade_id"], *source);
+        assert_eq!(request["sessionId"], root["request"]["sessionId"]);
+        assert!(request["labels"].get("fork_source_cascade_id").is_none());
+        assert!(!request["contents"].to_string().contains("child-only"));
+    }
+    for body in [&fork, &next] {
+        let request = &body["request"];
+        let labels = &request["labels"];
+        assert_ne!(labels["cascade_id"], *source);
+        assert_eq!(labels["fork_source_cascade_id"], *source);
+        assert_eq!(labels["fork_boundary_step_index"], "1");
+        assert_eq!(
+            labels["trajectory_id"],
+            fork["request"]["labels"]["trajectory_id"]
+        );
+        assert_eq!(request["sessionId"], fork["request"]["sessionId"]);
+        assert_ne!(request["sessionId"], root["request"]["sessionId"]);
+        let contents = request["contents"].to_string();
+        assert!(contents.contains("offline success"));
+        assert!(!contents.contains("parent-only"));
+    }
+    assert_eq!(fork["request"]["labels"]["last_step_index"], "2");
+    assert_eq!(next["request"]["labels"]["last_step_index"], "4");
+    assert_eq!(last["request"]["labels"]["last_step_index"], "4");
+    server.abort();
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires task build:vendors:all"]
 async fn trusted_model_turn_gap_preserves_five_segment_dispatch_and_conservative_flags() {
     let fixture = Arc::new(Fixture::default());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -722,7 +882,11 @@ async fn search_discovery_grounding_and_errors_at_real_http_boundary() {
         .with_state(Arc::clone(&fixture));
     let services = Arc::new(Services {
         root: format!("http://{}", listener.local_addr().unwrap()),
-        client: reqwest::Client::builder().no_proxy().build().unwrap(),
+        client: reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap(),
         state: Mutex::new(None),
         conversation: Arc::new(FixtureCell(Mutex::new(StateSnapshot {
             revision: 0,
@@ -834,6 +998,7 @@ async fn search_discovery_grounding_and_errors_at_real_http_boundary() {
             panic!("search output")
         };
         assert_eq!(output.answer, "中文[sc:g1]答案第二段[sc:g2]");
+        assert!(output.limitations.is_empty());
         assert_eq!(output.sources.len(), 2);
         assert_eq!(output.sources[0].id, "g1");
         assert_eq!(output.sources[0].url, "https://example.com/a");
@@ -850,7 +1015,7 @@ async fn search_discovery_grounding_and_errors_at_real_http_boundary() {
         assert_eq!(headers["authorization"], "Bearer test-token");
         assert_eq!(
             headers["user-agent"],
-            "antigravity/cli/1.5.24 (aidev_client; os_type=linux; arch=amd64; cl=1035940972; auth_method=consumer; datacollection_opt_in=false)"
+            "antigravity/cli/1.5.30 (aidev_client; os_type=linux; arch=amd64; cl=1042669935; auth_method=consumer; datacollection_opt_in=false; host_path=unknown/unknown)"
         );
         assert_eq!(headers["accept-encoding"], "gzip");
         assert!(!headers.contains_key("transfer-encoding"));
@@ -878,6 +1043,37 @@ async fn search_discovery_grounding_and_errors_at_real_http_boundary() {
         );
         assert_eq!(envelope["request"]["tools"], json!([tool]));
     }
+    let mut redirected = response.clone();
+    let chunks =
+        &mut redirected["response"]["candidates"][0]["groundingMetadata"]["groundingChunks"];
+    let first = "https://vertexaisearch.cloud.google.com/grounding-api-redirect/ok-A_B==";
+    let expired = "https://vertexaisearch.cloud.google.com/grounding-api-redirect/expired";
+    chunks[0]["web"]["uri"] = json!(first);
+    chunks[1]["web"]["uri"] = json!(first);
+    chunks[2]["web"]["uri"] = json!(expired);
+    *fixture.search_response.lock() = Some((StatusCode::OK, redirected));
+    let before = fixture.received.lock().len();
+    let OperationOutput::Search(output) = run(
+        runtime,
+        plugin,
+        &services,
+        OperationInput::Search {
+            provider: provider.clone(),
+            request: request.clone(),
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!("search output")
+    };
+    assert_eq!(fixture.received.lock().len() - before, 3);
+    assert_eq!(output.answer, "中文[sc:g1]答案第二段[sc:g2]");
+    assert_eq!(
+        output.sources[0].url,
+        "https://example.com/article?q=a%2Bb#section"
+    );
+    assert_eq!(output.sources[0].title.as_deref(), Some("来源一"));
+    assert_eq!(output.sources[1].url, expired);
     let before = fixture.received.lock().len();
     let mut missing = provider.clone();
     missing.model_metadata = None;
@@ -905,6 +1101,30 @@ async fn search_discovery_grounding_and_errors_at_real_http_boundary() {
         .as_object_mut()
         .unwrap()
         .remove("groundingMetadata");
+    no_grounding["response"]["usageMetadata"] = json!({
+        "promptTokenCount": 7, "candidatesTokenCount": 13, "totalTokenCount": 20
+    });
+    *fixture.search_response.lock() = Some((StatusCode::OK, no_grounding));
+    let OperationOutput::Search(output) = run(
+        runtime,
+        plugin,
+        &services,
+        OperationInput::Search {
+            provider: provider.clone(),
+            request: request.clone(),
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!("search output")
+    };
+    assert_eq!(output.answer, "中文答案第二段");
+    assert!(output.sources.is_empty());
+    assert!(output.limitations.iter().any(|s| s.contains("unverified")));
+    let usage = output.usage.unwrap();
+    assert_eq!(usage.prompt_tokens, 7);
+    assert_eq!(usage.completion_tokens, 13);
+
     let mut invalid_utf8 = response.clone();
     invalid_utf8["response"]["candidates"][0]["groundingMetadata"]["groundingSupports"][0]["segment"]
         ["startIndex"] = json!(1);
@@ -916,13 +1136,7 @@ async fn search_discovery_grounding_and_errors_at_real_http_boundary() {
         json!([99]);
     let mut max_tokens = response.clone();
     max_tokens["response"]["candidates"][0]["finishReason"] = json!("MAX_TOKENS");
-    for bad in [
-        no_grounding,
-        invalid_utf8,
-        out_of_bounds,
-        out_of_range,
-        max_tokens,
-    ] {
+    for bad in [invalid_utf8, out_of_bounds, out_of_range, max_tokens] {
         *fixture.search_response.lock() = Some((StatusCode::OK, bad));
         let error = run(
             runtime,
@@ -1042,6 +1256,7 @@ async fn native_images_preserve_selected_model_and_references_at_real_http_bound
             references: references.clone(),
             aspect_ratio: Some(MediaImageAspectRatio::Wide),
             resolution: Some(MediaImageResolution::TwoK),
+            background: None,
         };
         let OperationOutput::MediaImage(output) = run(
             runtime,
@@ -1068,7 +1283,7 @@ async fn native_images_preserve_selected_model_and_references_at_real_http_bound
         assert_eq!(headers["authorization"], "Bearer test-token");
         assert_eq!(
             headers["user-agent"],
-            "antigravity/cli/1.5.24 (aidev_client; os_type=linux; arch=amd64; cl=1035940972; auth_method=consumer; datacollection_opt_in=false)"
+            "antigravity/cli/1.5.30 (aidev_client; os_type=linux; arch=amd64; cl=1042669935; auth_method=consumer; datacollection_opt_in=false; host_path=unknown/unknown)"
         );
         assert_eq!(headers["accept-encoding"], "gzip");
         assert!(!headers.contains_key("transfer-encoding"));
@@ -1116,6 +1331,7 @@ async fn native_images_preserve_selected_model_and_references_at_real_http_bound
         references: Vec::new(),
         aspect_ratio: None,
         resolution: None,
+        background: None,
     };
     for refusal in [
         json!({"response":{"candidates":[{"content":{},"finishMessage":IMAGE_POLICY_MESSAGE}],"usageMetadata":{"promptTokenCount":398,"totalTokenCount":398},"modelVersion":"gemini-3.1-flash-image"}}),
@@ -2269,7 +2485,7 @@ async fn oauth_and_inference_enforce_native_wire_at_real_http_boundary() {
         assert_eq!(headers["accept-encoding"], "gzip");
         assert_eq!(
             headers["user-agent"],
-            "antigravity/cli/1.5.24 (aidev_client; os_type=linux; arch=amd64; cl=1035940972; auth_method=consumer; datacollection_opt_in=false)"
+            "antigravity/cli/1.5.30 (aidev_client; os_type=linux; arch=amd64; cl=1042669935; auth_method=consumer; datacollection_opt_in=false; host_path=unknown/unknown)"
         );
         let body: Value = serde_json::from_slice(body).unwrap();
         assert_eq!(body["project"], "test-project");
@@ -3433,6 +3649,7 @@ async fn load_code_assist_gcp_tos_switches_ccpa_endpoint_to_prod_and_connection_
     assert!(extra_hosts.contains(&"oauth2.googleapis.com"));
     assert!(extra_hosts.contains(&"cloudcode-pa.googleapis.com"));
     assert!(extra_hosts.contains(&"aicode.googleapis.com"));
+    assert!(extra_hosts.contains(&"vertexaisearch.cloud.google.com"));
     assert!(
         !desc
             .config_fields
@@ -5537,17 +5754,25 @@ async fn google_ai_ultra_channel_declares_google_catalog_scope_and_forwards_xhig
         "data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"model_output\"}}\n\n",
         "event: step.delta\n",
         "data: {\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"text\",\"text\":\"ok\"}}\n\n",
-        "event: interaction.completed\n",
-        "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"int_1\",\"usage\":{\"total_input_tokens\":5,\"total_output_tokens\":2}}}\n\n",
     );
+    let response_usage = Arc::new(Mutex::new(json!({})));
+    let upstream_usage = Arc::clone(&response_usage);
     let captured_body: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
     let capture = Arc::clone(&captured_body);
 
     let app = Router::new().fallback(move |_headers: HeaderMap, uri: OriginalUri, body: Bytes| {
         let capture = Arc::clone(&capture);
+        let usage = Arc::clone(&upstream_usage);
         async move {
             if uri.path().ends_with("/interactions:createPerUserQuota") {
                 *capture.lock() = Some(serde_json::from_slice(&body).unwrap());
+                let sse = format!(
+                    "{sse}event: interaction.completed\ndata: {}\n\n",
+                    json!({
+                        "event_type": "interaction.completed",
+                        "interaction": {"id": "int_1", "usage": usage.lock().clone()},
+                    }),
+                );
                 (StatusCode::OK, [("content-type", "text/event-stream")], sse).into_response()
             } else {
                 StatusCode::NOT_FOUND.into_response()
@@ -5674,28 +5899,71 @@ async fn google_ai_ultra_channel_declares_google_catalog_scope_and_forwards_xhig
         value: "xhigh".into(),
     });
 
-    let (infer_op, infer_payload) = OperationInput::Infer {
-        provider: ultra_provider,
-        request,
-    }
-    .encode_for_host()
-    .unwrap();
-    let output = runtime
-        .execute(
-            plugin,
-            "google-ai-ultra",
-            infer_op,
-            infer_payload,
-            OperationScope::new(
-                Arc::clone(&services) as Arc<dyn HostServices>,
-                CancellationToken::new(),
-                Deadline::from_now(Duration::from_secs(60)),
-                0,
-            ),
-        )
-        .await
+    // 无状态客户端可能先回传工具调用，再回传受保护思考；晚到签名不能覆盖先前调用。
+    request.items.extend([
+        AiItem::function_call(
+            serde_json::from_value(json!({
+                "id": "replayed_call",
+                "name": "read",
+                "arguments": "{\"path\":\"demo.txt\"}"
+            }))
+            .unwrap(),
+        ),
+        AiItem::thinking("", Some("native-signature".into())),
+        AiItem::function_call_output("replayed_call", json!("file content")),
+    ]);
+    request.tools = Some(vec![
+        serde_json::from_value(json!({
+            "name": "read",
+            "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}
+        }))
+        .unwrap(),
+    ]);
+
+    // 明确上报的 0 与正值都须穿过真实 Wasm 边界；缺字段仍保持未知。
+    for cached in [Some(0u32), Some(3), None] {
+        let mut usage = json!({"total_input_tokens": 5, "total_output_tokens": 2});
+        if let Some(cached) = cached {
+            usage["total_cached_tokens"] = json!(cached);
+        }
+        *response_usage.lock() = usage;
+        services.deltas.lock().clear();
+
+        let (infer_op, infer_payload) = OperationInput::Infer {
+            provider: ultra_provider.clone(),
+            request: request.clone(),
+        }
+        .encode_for_host()
         .unwrap();
-    assert!(matches!(output, OperationOutput::Infer(_)));
+        let output = runtime
+            .execute(
+                plugin,
+                "google-ai-ultra",
+                infer_op,
+                infer_payload,
+                OperationScope::new(
+                    Arc::clone(&services) as Arc<dyn HostServices>,
+                    CancellationToken::new(),
+                    Deadline::from_now(Duration::from_secs(60)),
+                    0,
+                ),
+            )
+            .await
+            .unwrap();
+        let OperationOutput::Infer(response) = output else {
+            panic!("expected Infer output");
+        };
+        assert_eq!(response.usage.prompt_tokens, 5);
+        assert_eq!(response.usage.completion_tokens, 2);
+        assert_eq!(response.usage.cache_read_tokens, cached);
+        assert!(services.deltas.lock().iter().any(|delta| matches!(
+            delta,
+            AiStreamDelta::Usage(usage)
+                if usage.prompt_tokens == 5
+                    && usage.completion_tokens == 2
+                    && usage.cache_read_tokens == cached
+        )));
+    }
 
     let sent = captured_body.lock().clone().expect("request captured");
     assert_eq!(sent["generation_config"]["thinking_level"], "xhigh");
@@ -5706,5 +5974,21 @@ async fn google_ai_ultra_channel_declares_google_catalog_scope_and_forwards_xhig
             { "type": "document", "mime_type": "application/pdf", "data": "cGRm" },
         ])
     );
+    assert_eq!(
+        sent["input"][1],
+        json!({
+            "type": "function_call",
+            "id": "replayed_call",
+            "name": "read",
+            "arguments": {"path": "demo.txt"},
+            "signature": "skip_thought_signature_validator"
+        })
+    );
+    assert_eq!(
+        sent["input"][2],
+        json!({"type": "thought", "signature": "native-signature"})
+    );
+    assert_eq!(sent["input"][3]["type"], "function_result");
+    assert_eq!(sent["input"][3]["call_id"], "replayed_call");
     server.abort();
 }

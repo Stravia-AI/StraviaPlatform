@@ -20,7 +20,7 @@ stravia-protocol-contract.workspace = true
 serde.workspace = true
 rust_decimal.workspace = true
 serde_json = { workspace = true, features = ["arbitrary_precision"] }
-uuid.workspace = true
+uuid = { workspace = true, features = ["v5"] }
 crc32fast.workspace = true
 
 [build-dependencies]

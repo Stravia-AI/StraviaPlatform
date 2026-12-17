@@ -15,15 +15,14 @@ async fn create_key(gateway: &Gateway) -> crate::db::models::ApiKeyWithBindings 
     gateway
         .admin()
         .create_api_key(crate::db::models::CreateApiKey {
+            project_id: None,
             key: None,
             name: "Upload grant owner".into(),
             rpm_limit: None,
             expires_at: None,
-            mcp_access_enabled: false,
+            history_recall_enabled: false,
             transparent_injection_enabled: false,
-            transparent_injections: Default::default(),
-            allow_all_models: None,
-            model_ids: vec![],
+            spend_reset_policy: None,
             spend_limit: None,
         })
         .await

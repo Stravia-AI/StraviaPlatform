@@ -20,15 +20,14 @@ async fn master_only_injection_can_download_owned_artifacts_without_media_or_net
             .expect("download settings");
         let key = admin
             .create_api_key(crate::db::models::CreateApiKey {
+                project_id: None,
                 key: None,
                 name: "Basic reader".into(),
                 rpm_limit: None,
                 expires_at: None,
-                mcp_access_enabled: false,
+                history_recall_enabled: false,
                 transparent_injection_enabled: enabled,
-                transparent_injections: Default::default(),
-                allow_all_models: None,
-                model_ids: vec![],
+                spend_reset_policy: None,
                 spend_limit: None,
             })
             .await
@@ -64,13 +63,7 @@ async fn master_only_injection_can_download_owned_artifacts_without_media_or_net
         };
         let (url, _, requests) = serve_openai_sequence_with_requests(responses).await;
         let route_id = configure_route_with_id(&gateway, "basic-reader", &[url]).await;
-        admin
-            .update_api_key(
-                &key.id,
-                serde_json::from_value(serde_json::json!({"model_ids":[route_id]})).unwrap(),
-            )
-            .await
-            .expect("bind model");
+        bind_test_route(&gateway, route_id).await;
         let mut user =
             stravia_runtime_contract::protocol::ir::AiItem::output_text("Download my file.");
         user.role = stravia_runtime_contract::protocol::ir::Role::User;
@@ -196,19 +189,25 @@ async fn media_only_injection_rejects_guessed_search_before_research_execution()
     })
     .await
     .expect("enable Networking globally");
+    admin
+        .update_project_web_search_override(
+            crate::db::models::DEFAULT_PROJECT_ID,
+            crate::project_features::FeatureOverride::Override(
+                crate::project_features::WebSearchOverride::default(),
+            ),
+        )
+        .await
+        .expect("disable Networking for the media-only project");
     let key = admin
         .create_api_key(crate::db::models::CreateApiKey {
+            project_id: None,
             key: None,
             name: "Media-only reader".into(),
             rpm_limit: None,
             expires_at: None,
-            mcp_access_enabled: false,
+            history_recall_enabled: false,
             transparent_injection_enabled: true,
-            transparent_injections: crate::db::models::TransparentInjectionSet::from_items([
-                crate::db::models::TransparentInjection::MediaUnderstanding,
-            ]),
-            allow_all_models: None,
-            model_ids: vec![parent.id.into()],
+            spend_reset_policy: None,
             spend_limit: None,
         })
         .await
@@ -244,6 +243,63 @@ async fn media_only_injection_rejects_guessed_search_before_research_execution()
     );
 }
 
+/// Enable image and audio understanding for the default project using a test-owned provider.
+/// Requires an unused `media-vision` route; fixture setup failures panic.
+pub(super) async fn enable_media_reader(gateway: &Gateway, media_url: String) {
+    let admin = gateway.admin();
+    let media_provider = create_test_provider_with_model(
+        gateway,
+        "Media Provider",
+        media_url,
+        "vision",
+        serde_json::json!({
+            "id": "vision",
+            "reasoning_efforts": ["medium"],
+            "modalities": {"input": ["text", "image", "audio"], "output": ["text"]}
+        }),
+    )
+    .await;
+    let media_model = admin
+        .create_model(CreateRoute {
+            purpose: crate::db::models::RoutePurpose::Inference,
+            model_id: "media-vision".into(),
+            display_name: None,
+            balance: None,
+            targets: vec![crate::db::models::CreateTarget {
+                provider_id: media_provider.id,
+                worker_id: None,
+                worker_engine_id: None,
+                model: "vision".into(),
+                enabled: true,
+                priority: None,
+                first_token_timeout_ms: None,
+                target_retry_budget: None,
+                target_cooldown_ms: None,
+                max_queue_wait_ms: None,
+                config_mode: None,
+                thinking_level_map: Vec::new(),
+            }],
+            default_thinking_level: None,
+            billing: None,
+        })
+        .await
+        .expect("Media Model");
+    for kind in stravia_media::MediaKind::ALL {
+        admin
+            .update_media_understanding_config(
+                kind,
+                stravia_media::admin::MediaUnderstandingConfigUpdate {
+                    enabled: true,
+                    model_id: Some(media_model.id.clone().into()),
+                    thinking_level: Some(stravia_runtime_contract::thinking::ThinkingLevel::Medium),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("enable Media Understanding");
+    }
+}
+
 #[tokio::test]
 async fn non_vision_parent_uses_capability_owned_media_model() {
     let source_id = Arc::new(parking_lot::Mutex::new(None));
@@ -266,7 +322,7 @@ async fn non_vision_parent_uses_capability_owned_media_model() {
                 vendor: "custom".into(),
                 channel: "default".into(),
                 protocol: Some("openai-compatible".into()),
-                base_url: parent_url,
+                base_url: parent_url.clone(),
                 models_source: None,
                 static_models: None,
             },
@@ -293,14 +349,14 @@ async fn non_vision_parent_uses_capability_owned_media_model() {
         )
         .await
         .expect("parent Provider Model");
-    let parent_model = admin
+    admin
         .create_model(CreateRoute {
             purpose: crate::db::models::RoutePurpose::Inference,
             model_id: "text-parent".into(),
             display_name: None,
             balance: None,
             targets: vec![crate::db::models::CreateTarget {
-                provider_id: parent_provider.id,
+                provider_id: parent_provider.id.clone(),
                 worker_id: None,
                 worker_engine_id: None,
                 model: "parent".into(),
@@ -318,90 +374,17 @@ async fn non_vision_parent_uses_capability_owned_media_model() {
         })
         .await
         .expect("parent Model");
-    let media_provider = admin
-        .create_provider(CreateProvider {
-            name: Some("Visual Provider".into()),
-            source: ProviderSourceInput::Custom {
-                vendor: "custom".into(),
-                channel: "default".into(),
-                protocol: Some("openai-compatible".into()),
-                base_url: media_url,
-                models_source: None,
-                static_models: None,
-            },
-            credential: ProviderCredentialInput::ApiKey {
-                value: "media-key".into(),
-            },
-            vendor_options: Default::default(),
-            proxy_mode: "none".into(),
-        })
-        .await
-        .expect("Media Provider");
-    admin
-        .create_manual_provider_model(
-            &media_provider.id,
-            "vision",
-            crate::provider_models::CreateManualProviderModel {
-                metadata: serde_json::json!({
-                    "id": "vision",
-                    "reasoning_efforts": ["medium"],
-                    "modalities": {"input": ["text", "image"], "output": ["text"]}
-                }),
-                template_id: None,
-            },
-        )
-        .await
-        .expect("Media Provider Model");
-    let media_model = admin
-        .create_model(CreateRoute {
-            purpose: crate::db::models::RoutePurpose::Inference,
-            model_id: "media-vision".into(),
-            display_name: None,
-            balance: None,
-            targets: vec![crate::db::models::CreateTarget {
-                provider_id: media_provider.id,
-                worker_id: None,
-                worker_engine_id: None,
-                model: "vision".into(),
-                enabled: true,
-                priority: None,
-                first_token_timeout_ms: None,
-                target_retry_budget: None,
-                target_cooldown_ms: None,
-                max_queue_wait_ms: None,
-                config_mode: None,
-                thinking_level_map: Vec::new(),
-            }],
-            default_thinking_level: None,
-            billing: None,
-        })
-        .await
-        .expect("Media Model");
-    admin
-        .update_media_understanding_config(
-            stravia_media::MediaKind::Image,
-            stravia_media::admin::MediaUnderstandingConfigUpdate {
-                enabled: true,
-                model_id: Some(media_model.id.into()),
-                thinking_level: Some(stravia_runtime_contract::thinking::ThinkingLevel::Medium),
-                ..Default::default()
-            },
-        )
-        .await
-        .expect("enable Media Understanding");
+    enable_media_reader(&gateway, media_url).await;
     let api_key = admin
         .create_api_key(crate::db::models::CreateApiKey {
+            project_id: None,
             key: None,
             name: "Media caller".into(),
             rpm_limit: None,
             expires_at: None,
-            mcp_access_enabled: true,
+            history_recall_enabled: false,
             transparent_injection_enabled: true,
-            transparent_injections: crate::db::models::TransparentInjectionSet::from_items([
-                crate::db::models::TransparentInjection::MediaUnderstanding,
-            ]),
-            allow_all_models: None,
-            model_ids: vec![parent_model.id.into()],
+            spend_reset_policy: None,
             spend_limit: None,
         })
         .await
@@ -454,6 +437,10 @@ async fn non_vision_parent_uses_capability_owned_media_model() {
         HeaderValue::from_str(&format!("Bearer {}", api_key.token)).expect("Bearer header"),
     );
 
+    headers.insert(
+        "x-stravia-skip-injection",
+        HeaderValue::from_static("media_understanding.audio"),
+    );
     let response =
         execute_non_stream_request_with_headers(gateway.clone(), headers.clone(), request.clone())
             .await;
@@ -524,6 +511,77 @@ async fn non_vision_parent_uses_capability_owned_media_model() {
         .as_str()
         .expect("first assistant reasoning")
         .to_owned();
+    // Replay a real trusted turn with the image branch excluded. Audio remains
+    // enabled; it cannot authorize a guessed continuation of an image report.
+    let turn_id = media_turn_id(&parent_requests.lock()[1]).expect("first Media Turn");
+    let mut guessed = openai_response("");
+    guessed["choices"][0]["message"]["tool_calls"] = serde_json::json!([{
+        "id":"blocked-continuation", "type":"function",
+        "function":{
+            "name":"StraviaRead",
+            "arguments":serde_json::json!({
+                "path":format!("stravia://turns/{turn_id}"),
+                "body":{"question":"What did you see?"}
+            }).to_string()
+        }
+    }]);
+    guessed["choices"][0]["finish_reason"] = serde_json::json!("tool_calls");
+    let (blocked_url, _, blocked_requests) = serve_openai_sequence_with_requests(vec![
+        guessed,
+        openai_response("No further image analysis."),
+    ])
+    .await;
+    admin
+        .update_provider(
+            &parent_provider.id,
+            crate::db::models::UpdateProvider {
+                base_url: Some(blocked_url),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let blocked = Request::post("/v1/chat/completions")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::AUTHORIZATION, format!("Bearer {}", api_key.token))
+        .header("x-stravia-skip-injection", "media_understanding.image")
+        .body(Body::from(
+            serde_json::json!({
+                "model":"text-parent",
+                "messages":[
+                    {"role":"user","content":"Image prose should remain ordinary text."},
+                    {"role":"assistant","content":first_assistant,"reasoning_content":first_assistant_reasoning},
+                    {"role":"user","content":"What did you see?"}
+                ]
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let response = crate::proxy::server::create_router(gateway.clone())
+        .oneshot(blocked)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    {
+        let requests = blocked_requests.lock();
+        assert_eq!(
+            media_turn_id(&requests[0]).as_deref(),
+            Some(turn_id.as_str())
+        );
+        assert!(!requests[0].contains("Image inputs were replaced"));
+        assert!(requests[1].contains("Media Understanding was not exposed for this run"));
+    }
+    assert_eq!(media_calls.load(Ordering::SeqCst), 1);
+    admin
+        .update_provider(
+            &parent_provider.id,
+            crate::db::models::UpdateProvider {
+                base_url: Some(parent_url),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
     let mut prior_user = request.items[0].clone();
     prior_user.content = stravia_runtime_contract::protocol::ir::MessageContent::Text(
         std::sync::Arc::new("Image prose should remain ordinary text.".into()),
@@ -607,8 +665,11 @@ impl stravia_runtime_contract::hook::HookSession for ClearHiddenMediaPlanSession
 
 #[tokio::test]
 async fn mixed_media_route_prefers_eligible_native_then_bridges_after_output_drift() {
-    let (native_url, native_calls, native_requests) =
-        serve_openai_sequence_with_requests(vec![openai_response("native vision")]).await;
+    let (native_url, native_calls, native_requests) = serve_openai_sequence_with_requests(vec![
+        openai_response("native vision"),
+        openai_response("native without hints"),
+    ])
+    .await;
     let (bridge_url, bridge_calls, bridge_requests) =
         serve_openai_sequence_with_requests(vec![openai_response("bridge after output drift")])
             .await;
@@ -658,7 +719,7 @@ async fn mixed_media_route_prefers_eligible_native_then_bridges_after_output_dri
         }),
     )
     .await;
-    let mixed_model = gateway
+    gateway
         .admin()
         .create_model(CreateRoute {
             purpose: crate::db::models::RoutePurpose::Inference,
@@ -700,7 +761,7 @@ async fn mixed_media_route_prefers_eligible_native_then_bridges_after_output_dri
         })
         .await
         .expect("mixed Media Model");
-    let unsupported_model = gateway
+    gateway
         .admin()
         .create_model(CreateRoute {
             purpose: crate::db::models::RoutePurpose::Inference,
@@ -784,17 +845,14 @@ async fn mixed_media_route_prefers_eligible_native_then_bridges_after_output_dri
     let key = gateway
         .admin()
         .create_api_key(crate::db::models::CreateApiKey {
+            project_id: None,
             key: None,
             name: "Native Media caller".into(),
             rpm_limit: None,
             expires_at: None,
-            mcp_access_enabled: false,
+            history_recall_enabled: false,
             transparent_injection_enabled: true,
-            transparent_injections: crate::db::models::TransparentInjectionSet::from_items([
-                crate::db::models::TransparentInjection::MediaUnderstanding,
-            ]),
-            allow_all_models: None,
-            model_ids: vec![mixed_model.id.into(), unsupported_model.id.into()],
+            spend_reset_policy: None,
             spend_limit: None,
         })
         .await
@@ -849,6 +907,33 @@ async fn mixed_media_route_prefers_eligible_native_then_bridges_after_output_dri
         "{native_request}"
     );
 
+    assert!(native_request.contains("Attachment 1 (image): stravia://artifacts/"));
+    let send_image = |skip: &'static str| {
+        let request = Request::post("/v1/chat/completions")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::AUTHORIZATION, format!("Bearer {}", key.token))
+            .header("x-stravia-skip-injection", skip)
+            .body(Body::from(
+                serde_json::json!({
+                    "model":"mixed-media",
+                    "messages":[{"role":"user","content":[{
+                        "type":"image_url",
+                        "image_url":{"url":format!("data:image/png;base64,{image_data}")}
+                    }]}]
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        crate::proxy::server::create_router(gateway.clone()).oneshot(request)
+    };
+    let response = send_image("media_understanding.image").await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    {
+        let requests = native_requests.lock();
+        assert!(requests[1].contains(image_data));
+        assert!(!requests[1].contains("Attachment 1 (image):"));
+    }
+
     let detail = gateway
         .admin()
         .get_provider_model(&native.id, "native")
@@ -875,6 +960,13 @@ async fn mixed_media_route_prefers_eligible_native_then_bridges_after_output_dri
         )
         .await
         .expect("native Target loses text output");
+    for skip in ["media_understanding.image", "media_understanding", "*"] {
+        let blocked = send_image(skip).await.unwrap();
+        assert_eq!(blocked.status(), StatusCode::BAD_REQUEST);
+        let body = to_bytes(blocked.into_body(), usize::MAX).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("input_modality_unsupported"));
+        assert_eq!(bridge_calls.load(Ordering::SeqCst), 0);
+    }
     let bridge_response = execute_non_stream_request_with_headers(
         gateway.clone(),
         headers.clone(),
@@ -888,7 +980,7 @@ async fn mixed_media_route_prefers_eligible_native_then_bridges_after_output_dri
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     assert_eq!(
         native_calls.load(Ordering::SeqCst),
-        1,
+        2,
         "output-ineligible native Target must not receive another request"
     );
     assert_eq!(bridge_calls.load(Ordering::SeqCst), 1);

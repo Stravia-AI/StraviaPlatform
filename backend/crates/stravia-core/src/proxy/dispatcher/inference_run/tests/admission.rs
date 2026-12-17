@@ -343,15 +343,14 @@ async fn principal_rpm_atomic_burst_isolates_keys_and_retains_cancelled_admissio
     let other_key = gateway
         .admin()
         .create_api_key(crate::db::models::CreateApiKey {
+            project_id: None,
             key: None,
             name: "isolated-principal".into(),
             rpm_limit: Some(1),
             expires_at: None,
-            mcp_access_enabled: false,
+            history_recall_enabled: false,
             transparent_injection_enabled: false,
-            transparent_injections: Default::default(),
-            allow_all_models: None,
-            model_ids: Vec::new(),
+            spend_reset_policy: None,
             spend_limit: None,
         })
         .await

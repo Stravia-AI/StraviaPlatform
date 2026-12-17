@@ -2,6 +2,7 @@ import { expect, test, type Locator, type Page, type Route } from '@playwright/t
 
 import { prepareApp } from './prepare-app'
 
+const windowEndpoints = ['api-keys', 'models', 'overview', 'projects', 'providers', 'series']
 const HOUR = 3_600_000
 const NOW = Date.UTC(2026, 9, 11, 12, 7)
 const LIVE_END = Date.UTC(2026, 9, 11, 12, 15)
@@ -86,7 +87,7 @@ async function expectWindow(requests: URL[], window: Window) {
       )
       return [...new Set(matching.map((url) => url.pathname.split('/').at(-1)))].sort()
     })
-    .toEqual(['api-keys', 'models', 'overview', 'providers', 'series'])
+    .toEqual(windowEndpoints)
   for (const url of requests) {
     expect(url.searchParams.has('start_at')).toBe(true)
     expect(url.searchParams.has('end_at')).toBe(true)
@@ -105,6 +106,82 @@ async function chooseRange(page: Page, start: string, end: string) {
   return dialog
 }
 
+test('project usage pins every query, preserves time and separates billing from global cost', async ({ page }) => {
+  await page.clock.setFixedTime(NOW)
+  const slow = Promise.withResolvers<void>()
+  const held = Promise.withResolvers<void>()
+  const requests = await fixture(page, async (route, url) => {
+    const project = url.searchParams.get('project_ids')
+    if (!url.pathname.endsWith('/overview')) return false
+    if (
+      project === 'alpha' &&
+      Number(url.searchParams.get('end_at')) - Number(url.searchParams.get('start_at')) === 6 * HOUR
+    ) {
+      held.resolve()
+      await slow.promise
+    }
+    const amount = project === 'alpha' ? '42' : '17'
+    await route.fulfill({
+      json: {
+        data: {
+          ...overview(project === 'alpha' ? 9 : 3),
+          billing: { ...knownMoney, amount },
+          actual_cost: { ...knownMoney, amount: '65' },
+        },
+      },
+    })
+    return true
+  })
+  const projects = ['alpha', 'beta'].map((id) => ({ id, name: id, is_enabled: true }))
+  await page.route('**/api/v1/projects', (route) => route.fulfill({ json: { data: projects } }))
+  for (const { id } of projects) {
+    await page.route('**/api/v1/projects/' + id, (route) =>
+      route.fulfill({ json: { data: { id, name: id, is_enabled: true } } }),
+    )
+  }
+  await page.goto('/projects/alpha/stats?provider_ids=old')
+  const metrics = page.locator('.route-metric-strip')
+  await expect(metrics).toContainText('$42')
+  await expect(metrics).not.toContainText('$65')
+  await expect(page.getByRole('heading', { name: 'Project usage' })).toHaveCount(0)
+  await expect(page.getByText('Key breakdown incomplete for this period.')).toBeVisible()
+  await page.locator('[data-slot="select-trigger"]').click()
+  await page.getByRole('option', { name: 'Last 6h', exact: true }).click()
+  await held.promise
+  await expect(page).toHaveURL('/projects/alpha/stats?duration_ms=21600000')
+  await page.getByRole('button', { name: 'Switch project: alpha' }).click()
+  await page.getByRole('searchbox', { name: 'Search projects' }).fill('beta')
+  await page.getByRole('dialog').getByRole('link', { name: 'beta', exact: true }).click()
+  await expect(page).toHaveURL('/projects/beta/stats?duration_ms=21600000')
+  await expect(metrics).toContainText('$17')
+  const late = page.waitForResponse(
+    (r) => r.url().includes('/stats/overview') && new URL(r.url()).searchParams.get('project_ids') === 'alpha',
+  )
+  slow.resolve()
+  await late
+  await expect(metrics).toContainText('$17')
+  await expect(metrics).not.toContainText('$42')
+  await expect(page.locator('[data-slot="select-trigger"]')).toContainText('Last 6h')
+  for (const url of requests) {
+    const param = url.pathname.endsWith('/api-keys') ? 'project_id' : 'project_ids'
+    expect(['alpha', 'beta']).toContain(url.searchParams.get(param))
+    expect(url.searchParams.has('provider_ids')).toBe(false)
+  }
+  const betaRequests = requests.filter((url) => [...url.searchParams.values()].includes('beta'))
+  expect([...new Set(betaRequests.map((url) => url.pathname.split('/').at(-1)))].sort()).toEqual([
+    'api-keys',
+    'models',
+    'overview',
+    'series',
+  ])
+  for (const url of betaRequests) {
+    expect(Number(url.searchParams.get('end_at')) - Number(url.searchParams.get('start_at'))).toBe(6 * HOUR)
+  }
+  await page.goto('/admin/stats')
+  await expect(metrics).toContainText('$65')
+  await expect(metrics).toContainText('$17')
+})
+
 test.describe('statistics absolute time windows', () => {
   test.use({ timezoneId: 'UTC' })
 
@@ -119,7 +196,7 @@ test.describe('statistics absolute time windows', () => {
     expect(await trigger.locator('span').evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(0)
 
     await trigger.click()
-    await expect(page.getByRole('option')).toHaveText([
+    await expect(page.getByRole('listbox').getByRole('option')).toHaveText([
       '最近 6 小时',
       '最近 24 小时',
       '最近 3 天',
@@ -158,7 +235,9 @@ test.describe('statistics absolute time windows', () => {
     for (const [index, [label, hours, seriesBucket]] of presets.entries()) {
       await page.locator('[data-slot="select-trigger"]').click()
       if (index === 0) {
-        await expect(page.getByRole('option')).toHaveText(presets.map(([optionLabel]) => optionLabel))
+        await expect(page.getByRole('listbox').getByRole('option')).toHaveText(
+          presets.map(([optionLabel]) => optionLabel),
+        )
       }
       await page.getByRole('option', { name: label, exact: true }).click()
       const window = { start: LIVE_END - hours * HOUR, end: LIVE_END }
@@ -210,17 +289,16 @@ test.describe('statistics absolute time windows', () => {
       const before = requests.length
       // Latency owns the selected interval even when activity uses the same grain.
       // Register selected-window response boundaries before acting; activity is checked separately.
-      const responses = (cachedGeneration ? [] : ['overview', 'series', 'models', 'providers', 'api-keys']).map(
-        (endpoint) =>
-          page.waitForResponse((response) => {
-            const url = new URL(response.url())
-            return (
-              url.pathname === `/api/v1/stats/${endpoint}` &&
-              Number(url.searchParams.get('start_at')) === window.start &&
-              Number(url.searchParams.get('end_at')) === window.end &&
-              (endpoint !== 'series' || url.searchParams.get('bucket') === '3600')
-            )
-          }),
+      const responses = (cachedGeneration ? [] : windowEndpoints).map((endpoint) =>
+        page.waitForResponse((response) => {
+          const url = new URL(response.url())
+          return (
+            url.pathname === `/api/v1/stats/${endpoint}` &&
+            Number(url.searchParams.get('start_at')) === window.start &&
+            Number(url.searchParams.get('end_at')) === window.end &&
+            (endpoint !== 'series' || url.searchParams.get('bucket') === '3600')
+          )
+        }),
       )
       await action()
       for (const response of await Promise.all(responses)) {
@@ -468,6 +546,10 @@ test.describe('statistics absolute time windows', () => {
       const liveRow = rows.filter({ hasNotText: /Deleted/i })
       await expect(deletedRow).toHaveCount(1)
       await expect(liveRow).toHaveCount(1)
+      if (tableName === 'API Key usage') {
+        await expect(liveRow).toContainText('key-new')
+        await expect(deletedRow).toContainText('key-old')
+      }
       await expect(deletedRow.getByRole('cell', { name: '11', exact: true }).first()).toBeVisible()
       await expect(liveRow.getByRole('cell', { name: '22', exact: true }).first()).toBeVisible()
       await expect(deletedRow.getByRole('link')).toHaveCount(0)

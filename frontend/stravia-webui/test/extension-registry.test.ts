@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import type { Component } from 'svelte'
+import { bookmarkDestination } from '../src/lib/workspace-bookmarks'
 import {
   API_KEY_TOOL_POLICIES_SLOT,
   ensureBuildExtensionsRegistered,
@@ -12,6 +13,29 @@ import {
 const dummyComponent = (() => null) as unknown as Component<any>
 
 describe('WebUiExtensionRegistry', () => {
+  test('a project tab bookmark waits for capabilities and never mounts a disabled extension', () => {
+    const registry = new WebUiExtensionRegistry()
+    registry.register({
+      id: 'reports',
+      projectDetailTabs: [
+        {
+          id: 'report',
+          view: 'monthly report',
+          label: () => 'Reports',
+          capability: 'reports',
+          component: () => Promise.resolve({ default: dummyComponent }),
+        },
+      ],
+    })
+    const url = new URL('https://example.org/projects/team?view=monthly+report#total')
+    const route = { id: 'team', task: '' }
+    expect(bookmarkDestination(url, route, undefined)).toBeNull()
+    expect(bookmarkDestination(url, route, registry.activeProjectDetailTabs([]))).toBe('/projects/team#total')
+    expect(bookmarkDestination(url, route, registry.activeProjectDetailTabs(['reports']))).toBe(
+      '/projects/team/features?view=monthly+report#total',
+    )
+  })
+
   test('CE build entry registers zero modules', () => {
     const registry = ensureBuildExtensionsRegistered()
     expect(registry.listModuleIds()).toEqual([])

@@ -1,6 +1,8 @@
 # Antigravity CLI OAuth 与模型协议调研
 
-初始调研日期：2026-10-04；工具附件实测更新：2026-11-06；CLI 1.5.8 与 Hydrogen 请求更新：2026-11-13；CLI 1.5.13 隔离抓包：2026-11-20。对应实现：`backend/crates/stravia-vendor-antigravity/`。
+从 2026-10-04 的初次调研到 2026-12-12 的 CLI 1.5.30 隔离验证，本文按操作和采样版本区分证据。
+
+[1.5.30 模拟登录与分叉](#2026-12-12agy-1530-模拟登录流式思考与指定轮次分叉) · [OAuth 契约](#3-oauth-契约) · [项目、模型与额度](#4-项目模型与额度) · [模型映射](antigravity-model-mapping.md) · [网页搜索](antigravity-cli-web-search.md) · [条款与风险](#7-条款与运营风险)
 
 ## 结论与证据边界
 
@@ -109,18 +111,18 @@ openid
 
 ### 请求头
 
-模型、项目与额度 POST 采用 2026-11-20 实际捕获的 agy 1.5.13 Linux/amd64 consumer 身份，由插件固定构造身份与内容类型，宿主协商响应压缩：
+模型、项目与额度 POST 采用 2026-12-12 在本地模拟服务观测的 agy 1.5.30 Linux/amd64 ACP consumer 业务 UA，由插件固定构造身份与内容类型，宿主协商响应压缩：
 
 ```text
 Authorization: Bearer <this connection's access token>
 Content-Type: application/json
-User-Agent: antigravity/cli/1.5.13 (aidev_client; os_type=linux; arch=amd64; cl=1025641825; auth_method=consumer)
+User-Agent: antigravity/cli/1.5.30 (aidev_client; os_type=linux; arch=amd64; cl=1042669935; auth_method=consumer; datacollection_opt_in=false; host_path=unknown/unknown)
 Accept-Encoding: gzip
 ```
 
-`/cli/` 不是可省略的展示片段：同一账号、project、端点和请求体下，缺少它时上游仅返回 8 个 Agent 档位；补回后返回 14 个，包含 Gemini 3.7／3.8 Flash。早期最小差分验证表明仅补回 `/cli/` 即可恢复清单，见 [模型映射调研第 9 节](antigravity-model-mapping.md#9-官方有-3738-而-stravia-缺项的根因)。当前版本与构建号取自官方 1.5.13 实际请求，不从发布标签或其它平台的二进制推测；旧版样本仍按其原始版本保留。
+`/cli/` 不是可省略的展示片段：同一账号、project、端点和请求体下，缺少它时上游仅返回 8 个 Agent 档位；补回后返回 14 个，包含 Gemini 3.7／3.8 Flash。早期最小差分验证表明仅补回 `/cli/` 即可恢复清单，见 [模型映射调研第 9 节](antigravity-model-mapping.md#9-官方有-3738-而-stravia-缺项的根因)。当前版本与构建号取自官方 1.5.30 ACP 实际请求，不从发布标签或其它平台的二进制推测；旧版样本仍按其原始版本保留。
 
-这里的模型后端指 agy 实际访问的 `daily-cloudcode-pa.googleapis.com`，不是另一种客户端。本插件的模型后端操作选择 HTTP/1.1；请求体不压缩，响应只声明 gzip 压缩，未压缩响应也可读取。推理声明唯一 `Transfer-Encoding: chunked` 作为宿主传输选项，由宿主实际分帧，不把已编码 JSON 字节伪装成分块正文。模型目录、项目、额度和生图使用定长 JSON。当前宿主网络层不补 `Accept`，推理请求头顺序与同连接 ClientHello 由原生采集 fixture 校验；不是早期 reqwest 默认头路径。1.5.8 的 HTTP ClientHello 新增 `http/1.1` ALPN，内置 `antigravity` shape 升为 revision 2。JSON 排列、TCP 时序及未采集的平台不在一致性承诺内。
+这里的模型后端指 agy 实际访问的 `daily-cloudcode-pa.googleapis.com`，不是另一种客户端。本插件的模型后端操作选择 HTTP/1.1；请求体不压缩，响应只声明 gzip 压缩，未压缩响应也可读取。推理、模型目录、项目、额度和生图均使用定长 JSON。当前宿主网络层不补 `Accept`，推理请求头顺序与同连接 ClientHello 由原生采集 fixture 校验；不是早期 reqwest 默认头路径。1.5.8 的 HTTP ClientHello 新增 `http/1.1` ALPN，内置 `antigravity` shape 升为 revision 2。JSON 排列、TCP 时序及未采集的平台不在一致性承诺内。
 
 OAuth 使用独立的 `oauth2.googleapis.com/token` profile：`Content-Type: application/x-www-form-urlencoded`、`User-Agent: Go-http-client/2.0`、`Accept-Encoding: gzip`，由传输层计算正文长度，当前宿主不补 `Accept`。它不使用模型后端的 CLI UA 或 HTTP/1-only 选项；保持默认 HTTP 协商，历史官方刷新样本使用 HTTP/2。2026-11-13 没有重新验证授权交换或刷新；1.5.13 捕获中的 OAuth HTTP/1.1 与 `Go-http-client/1.1` 受代理强制 HTTP/1.1 限制，不能证明原生默认协议改变。管理员的代理和强制 HTTP/1 配置仍按现有契约生效，不承诺这种非捕获配置下的协议／UA 组合与官方逐字一致。交换和刷新继续使用原有表单认证方式，不新增 Basic 探测或自动重试。
 
@@ -197,9 +199,20 @@ CLI 1.3.2 历史记录中的 Gemini 3.8 Flash Medium/High 预算分别为 `4000`
 
 ## 6. 本地及真实账号验证与限制
 
+### 2026-12-12：agy 1.5.30 模拟登录、流式思考与指定轮次分叉
+
+[默认安装脚本](https://antigravity.google/cli/install.sh)读取的 [Linux amd64 manifest](https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json) 与 [官方 1.5.30 Release](https://github.com/google-antigravity/antigravity-cli/releases/tag/1.5.30) 一致，发布于 2026-12-12 08:02 UTC。从 Release 下载的 [Linux x64 归档](https://github.com/google-antigravity/antigravity-cli/releases/download/1.5.30/agy_cli_linux_x64.tar.gz) 的 SHA-256 为 `716f4af3c71492cb6b42a71bce39cce7f861c301f6919ba5348c295adb036060`，匹配 Release 摘要；SHA-512 匹配 manifest，解包运行 `--version` 返回 `1.5.30`。
+
+独立网络命名空间仅启用 loopback；空 HOME、独立 XDG 目录、空工作区、进程局部临时证书和不转发的本地模拟服务。官方 `agy login --no-browser` 接收合成授权码，完成模拟交换、刷新、用户信息和套餐选择。观测到刷新表单含 `scope`，另有 Business 许可查询；未变更插件 OAuth 机制或扩充授权范围。选择合成 consumer 套餐后，通过 `loadCodeAssist`、`fetchAvailableModels` 获取本地模型。未访问真实账号或推理服务，未执行模型工具；不验证真实套餐、权限、TLS 形态或服务端接受度。
+
+官方 `agy acp --disable-telemetry` 在 `initialize` 声明支持 fork。用 `session/new` 创建父会话，连续两次 `session/prompt`，再以首轮回复的 `messageId` 调用 `session/fork`（嵌套 `_meta.jetbrains.air.fork.messageId`），子会话两轮，最后回到父会话一轮。模拟目录选择 Flash Low，推理请求含 `thinkingConfig: {includeThoughts:true, thinkingLevel:"LOW"}`。CCPA SSE 分别返回思考、两段正文及 STOP/usage，五次均收到思考和正文分片并以 `end_turn` 结束。
+
+- 父会话三次请求的 `last_step_index` 是 0、2、4，父续轮不含子分支历史。子会话只继承首轮，步号为 2、4；生成序号从 1 续计。
+- 两个子请求都使用独立且稳定的 `cascade_id`、`trajectory_id`、`sessionId`；`root_cascade_id` 等于子 cascade，`fork_source_cascade_id` 指向父 cascade，`fork_boundary_step_index` 为字符串 `"1"`。插件按宿主确认的检查点分叉应用这一行为，不把下游传来的 labels 当作分叉证据。此结果针对 ACP 新会话分叉，不是对早期同会话 rewind 的复测。
+
 ### 2026-12-01：CLI 1.5.20 隔离实连抓包、OAuth H2 Shape、Schema 放宽与 AICode Phase B 双栈路由
 
-核对官方 Linux x64 `1.5.20` 二进制（SHA-256 `f4fd2a6b777d25a19f08a48c6959908fd1fbb3bd63d918d4937ae8f925e59b48`），在独立 `HOME`/`XDG_*`、空工作区、进程级临时 CA 与 loopback TLS MITM 代理下，经用户授权只读提取短期 `access_token`（不读取、复制或刷新 `refresh_token`），完成两次独立实连 CCPA 抓包、AICode 控制面/推理探活以及离线 stub 的 `web_search` / `image_gen` 抓包，脱敏夹具见 [Tool Schema 1.5.20 fixture](../../backend/crates/stravia-vendor-antigravity/tests/tool-schema-cli-1.5.20.json)、[inference fixture](../../backend/crates/stravia-core/src/plugin/network/shape/fixtures/antigravity-inference.json)（含 `.repeat.json`）及 [OAuth H2 fixture](../../backend/crates/stravia-core/src/plugin/network/shape/fixtures/antigravity-oauth.json)（含 `.repeat.json`）：
+核对官方 Linux x64 `1.5.20` 二进制（SHA-256 `f4fd2a6b777d25a19f08a48c6959908fd1fbb3bd63d918d4937ae8f925e59b48`），在独立 `HOME`/`XDG_*`、空工作区、进程级临时 CA 与 loopback TLS MITM 代理下，经用户授权只读提取短期 `access_token`（不读取、复制或刷新 `refresh_token`），完成两次独立实连 CCPA 抓包、AICode 控制面/推理探活以及离线 stub 的 `web_search` / `image_gen` 抓包，脱敏夹具见 [Tool Schema 1.5.20 fixture](../../backend/crates/stravia-vendor-antigravity/tests/tool-schema-cli-1.5.20.json)、[inference fixture](../../backend/crates/stravia-vendor-antigravity/tests/fixtures/antigravity-inference.json)（含 `.repeat.json`）及 [OAuth H2 fixture](../../backend/crates/stravia-vendor-antigravity/tests/fixtures/antigravity-oauth.json)（含 `.repeat.json`）：
 
 - **身份 UA 更新**：`antigravity/cli/1.5.20 (aidev_client; os_type=linux; arch=amd64; cl=1031873201; auth_method=consumer)`。
 - **TLS 与 OAuth H2 Shape**：CCPA 推理 `ClientHello` 与 `1.5.18`/`1.5.19` 逐字节一致（`ALPN = ["http/1.1"]`，JA4 `t13d1312h1_f57a46bbacb6_f50d94e863eb`，保持 `antigravity` shape `revision: 2`）；同时采集官方 CLI 1.5.20 Go 标准库 HTTP/2 连接（两次独立实连完全一致：`ALPN = ["h2", "http/1.1"]`，JA4 `t13d1312h2_f57a46bbacb6_f50d94e863eb`，H2 `SETTINGS` 为 `ENABLE_PUSH=0`、`INITIAL_WINDOW_SIZE=4194304`、`MAX_FRAME_SIZE=1048576`、`MAX_HEADER_LIST_SIZE=10485760`，`WINDOW_UPDATE(0, 1073741824)`，伪头序 `[":authority", ":method", ":path", ":scheme"]`，`User-Agent: Go-http-client/2.0`），新增内置 shape `antigravity-oauth` 并切换 `auth.rs::token_request` 使用之（保留 `Auto` 协商兼容 `force_http1` 代理）。注：官方 CLI 1.5.20 在 OAuth 授权码交换与 userinfo 上使用 Go 标准库 H2，在 `withCloudCodeOAuthHTTPClient` refresh 路径回落 HTTP/1.1；Stravia 统一按 `antigravity-oauth` H2 形状发起 OAuth token 请求。
@@ -226,7 +239,7 @@ CLI 1.3.2 历史记录中的 Gemini 3.8 Flash Medium/High 预算分别为 `4000`
 
 当日核对，[GitHub 官方 latest release API](https://api.github.com/repos/google-antigravity/antigravity-cli/releases/latest) 的稳定版与 [Linux amd64 官方 updater manifest](https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json) 的版本一致，均为 `1.5.18`（GitHub 发布于 2026-11-26）。[Linux x64 GitHub 发行包](https://github.com/google-antigravity/antigravity-cli/releases/download/1.5.18/agy_cli_linux_x64.tar.gz)的 asset SHA-256 为 `a4960723ed9cf5b5ac72ed541db8df4d62741795261eb93a4681006ccb23d5ad`；manifest 指向独立下载地址并提供 SHA-512，不凭版本一致断言字节相同。
 
-在临时 HOME/XDG、空工作区、经授权从生产只读数据库提取的临时 consumer access token（不复制或刷新 refresh token）、进程级 CA 与 loopback HTTPS 代理（`HTTPS_PROXY`）下，独立采集五组 `1.5.18` 样本：转发真实 Google 上游并返回 HTTP 200 及 `OK` 输出的三组（`gemini-3.8-flash-low`、`gemini-4-hydrogen-medium`、`gemini-4-hydrogen-xhigh`），以及本地合成 SSE 终止的两组（`gemini-4-neon-xhigh`、`claude-sonnet-5-5-low`）；并对照本机 `1.5.11` 同条件抓包。原始 HOME 与生产数据库未写入；未保留凭据、账号或项目 ID、提示正文或响应正文。同连接 TLS/HTTP 夹具已随当前版本刷新至 [inference fixture](../../backend/crates/stravia-core/src/plugin/network/shape/fixtures/antigravity-inference.json) 与 [XHigh repeat fixture](../../backend/crates/stravia-core/src/plugin/network/shape/fixtures/antigravity-inference.repeat.json)（旧版 1.5.18 独立抓包与 1.5.19 `loadCodeAssist` 夹具已清理）。
+在临时 HOME/XDG、空工作区、经授权从生产只读数据库提取的临时 consumer access token（不复制或刷新 refresh token）、进程级 CA 与 loopback HTTPS 代理（`HTTPS_PROXY`）下，独立采集五组 `1.5.18` 样本：转发真实 Google 上游并返回 HTTP 200 及 `OK` 输出的三组（`gemini-3.8-flash-low`、`gemini-4-hydrogen-medium`、`gemini-4-hydrogen-xhigh`），以及本地合成 SSE 终止的两组（`gemini-4-neon-xhigh`、`claude-sonnet-5-5-low`）；并对照本机 `1.5.11` 同条件抓包。原始 HOME 与生产数据库未写入；未保留凭据、账号或项目 ID、提示正文或响应正文。同连接 TLS/HTTP 夹具已随当前版本刷新至 [inference fixture](../../backend/crates/stravia-vendor-antigravity/tests/fixtures/antigravity-inference.json) 与 [XHigh repeat fixture](../../backend/crates/stravia-vendor-antigravity/tests/fixtures/antigravity-inference.repeat.json)（旧版 1.5.18 独立抓包与 1.5.19 `loadCodeAssist` 夹具已清理）。
 
 与 `1.5.13` 相比，实测网络抓包及 `1.5.18` 二进制反汇编共同证实四项出站协议变化：
 

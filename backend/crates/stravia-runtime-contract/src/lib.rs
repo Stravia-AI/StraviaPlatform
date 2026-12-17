@@ -10,10 +10,12 @@ mod identity;
 pub mod model_turn;
 pub mod protocol;
 pub mod redaction;
+pub mod resource_blocker;
 pub mod turn_chain;
 pub mod wire_debug;
 
 pub use cancellation::CancellationToken;
 pub use deadline::Deadline;
 pub use identity::{Principal, continuation_key_for};
+pub use resource_blocker::{ResourceBlocker, ResourceInUseError};
 pub use stravia_protocol_contract::{json, thinking};

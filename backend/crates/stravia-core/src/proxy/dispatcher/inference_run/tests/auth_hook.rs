@@ -112,25 +112,21 @@ async fn expired_key_is_rejected_before_request_hook_model_rewrite() {
     .await;
     configure_route(&gateway, final_model, &[dummy_provider]).await;
 
-    let final_route = {
+    {
         let cache = gateway.model_cache.read().await;
-        cache
-            .match_model(final_model)
-            .cloned()
-            .expect("final route")
-    };
+        cache.match_model(final_model).expect("final route");
+    }
     let key = gateway
         .admin()
         .create_api_key(crate::db::models::CreateApiKey {
+            project_id: None,
             key: None,
             name: "Expired lifecycle key".into(),
             rpm_limit: None,
             expires_at: Some("2000-01-01T00:00:00Z".into()),
-            mcp_access_enabled: false,
+            history_recall_enabled: false,
             transparent_injection_enabled: false,
-            transparent_injections: Default::default(),
-            allow_all_models: None,
-            model_ids: vec![final_route.id.into()],
+            spend_reset_policy: None,
             spend_limit: None,
         })
         .await
@@ -222,25 +218,25 @@ async fn hook_rewrite_checks_the_final_model_binding() {
     let data_dir = tempfile::tempdir().expect("temporary data directory");
     let gateway = gateway_rewriting_model(&data_dir, final_model).await;
     let dummy_provider = "http://127.0.0.1:9/v1".to_string();
-    let initial_model_id = configure_route_with_id(
+    let initial_id = configure_route_with_id(
         &gateway,
         initial_model,
         std::slice::from_ref(&dummy_provider),
     )
     .await;
     configure_route_with_id(&gateway, final_model, &[dummy_provider]).await;
+    bind_test_route(&gateway, initial_id).await;
     let key = gateway
         .admin()
         .create_api_key(crate::db::models::CreateApiKey {
+            project_id: None,
             key: None,
             name: "Final binding key".into(),
             rpm_limit: None,
             expires_at: None,
-            mcp_access_enabled: false,
+            history_recall_enabled: false,
             transparent_injection_enabled: false,
-            transparent_injections: Default::default(),
-            allow_all_models: None,
-            model_ids: vec![initial_model_id],
+            spend_reset_policy: None,
             spend_limit: None,
         })
         .await

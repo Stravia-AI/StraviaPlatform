@@ -205,11 +205,26 @@ pub fn decode_inference_preserving_upstream_errors(
     .map(DecodedInference::into_output)
 }
 
+/// preserve 模式不采用分类器结果替换上游错误体，只把它携带的上游事实并入
+/// 终止错误：HTTP 状态仅在缺失时补齐，插件给出的重置延迟优先于通用 `Retry-After`。
+fn merge_upstream_facts(mut error: PluginError, classified: Option<PluginError>) -> PluginError {
+    if let Some(classified) = classified
+        && let (ErrorKind::Upstream(original), ErrorKind::Upstream(refined)) =
+            (&mut error.kind, classified.kind)
+    {
+        error.upstream_status = error.upstream_status.or(classified.upstream_status);
+        original.retry_after_milliseconds = refined
+            .retry_after_milliseconds
+            .or(original.retry_after_milliseconds);
+    }
+    error
+}
+
 pub fn decode_compaction_preserving_upstream_errors(
     host: &GuestHost,
     response: HttpResponse,
 ) -> Result<NativeCompactionResponse, PluginError> {
-    preserve_compaction_upstream_errors(host, response, |response| {
+    preserve_compaction_upstream_errors(host, response, no_http_stream_error, |response| {
         decode_compaction(host, response)
     })
 }
@@ -217,6 +232,7 @@ pub fn decode_compaction_preserving_upstream_errors(
 pub fn preserve_compaction_upstream_errors(
     host: &GuestHost,
     response: HttpResponse,
+    classify_error: fn(&Value, bool) -> Option<PluginError>,
     decode: impl FnOnce(HttpResponse) -> Result<NativeCompactionResponse, PluginError>,
 ) -> Result<NativeCompactionResponse, PluginError> {
     let status = response.status()?;
@@ -225,8 +241,9 @@ pub fn preserve_compaction_upstream_errors(
     }
     let headers = response.headers()?;
     let body = read_http_body(&response, MAX_ERROR_BODY)?;
-    let failure = upstream_error(status, &headers, &body);
+    let mut failure = upstream_error(status, &headers, &body);
     if let Ok(raw) = serde_json::from_slice::<Value>(&body) {
+        failure = merge_upstream_facts(failure, classify_error(&raw, false));
         let error = AiError::new(
             AiError::kind_from_status(status, Some(&raw)),
             failure.message.clone(),
@@ -445,7 +462,10 @@ fn decode_inference_with_error_policy(
         let body = read_http_body(&response, MAX_ERROR_BODY)?;
         if let Ok(value) = serde_json::from_slice::<Value>(&body) {
             if preserve_upstream_errors {
-                let upstream = upstream_error(status, &headers, &body);
+                let upstream = merge_upstream_facts(
+                    upstream_error(status, &headers, &body),
+                    classify_error(&value, false),
+                );
                 let error = AiError::new(
                     AiError::kind_from_status(status, Some(&value)),
                     upstream.message.clone(),
@@ -503,19 +523,22 @@ fn decode_inference_with_error_policy(
     let mut accumulator = open_accumulator().map_err(|err| err.into_response_plugin_error())?;
     let mut saw_response_event = false;
     let mut observed_tool_starts = BTreeSet::new();
-    while let Some(chunk) = response.read_body()? {
-        let deltas = decoder
-            .decode_chunk_raw(&chunk)
-            .map_err(|err| err.into_response_plugin_error())?;
-        if !preserve_upstream_errors {
-            classify_raw_stream_error_before_emit(
-                resolved.protocol,
-                saw_response_event,
-                &deltas,
-                classify_error,
-            )?;
-        }
-        saw_response_event |= deltas.iter().any(is_raw_response_event);
+    let mut emit = |mut deltas: Vec<DecodedDelta>| {
+        let classified = classify_raw_stream_error(
+            resolved.protocol,
+            &mut saw_response_event,
+            &deltas,
+            classify_error,
+            preserve_upstream_errors,
+        );
+        let (classified, terminal) = match classified {
+            Some((index, error)) if !preserve_upstream_errors => {
+                // 分类只替换错误终态，不能丢弃同批已产生的正文与用量。
+                deltas.truncate(index);
+                (None, Some(error))
+            }
+            classified => (classified.map(|(_, error)| error), None),
+        };
         emit_raw_deltas_with_hooks(
             host,
             &mut accumulator,
@@ -524,27 +547,21 @@ fn decode_inference_with_error_policy(
             rename_tool,
             &mut callback,
             &mut observed_tool_starts,
+        )
+        .map_err(|error| merge_upstream_facts(error, classified))?;
+        terminal.map_or(Ok(()), Err)
+    };
+    while let Some(chunk) = response.read_body()? {
+        emit(
+            decoder
+                .decode_chunk_raw(&chunk)
+                .map_err(|err| err.into_response_plugin_error())?,
         )?;
     }
-    let deltas = decoder
-        .finish_raw()
-        .map_err(|err| err.into_response_plugin_error())?;
-    if !preserve_upstream_errors {
-        classify_raw_stream_error_before_emit(
-            resolved.protocol,
-            saw_response_event,
-            &deltas,
-            classify_error,
-        )?;
-    }
-    emit_raw_deltas_with_hooks(
-        host,
-        &mut accumulator,
-        deltas,
-        preserve_upstream_errors,
-        rename_tool,
-        &mut callback,
-        &mut observed_tool_starts,
+    emit(
+        decoder
+            .finish_raw()
+            .map_err(|err| err.into_response_plugin_error())?,
     )?;
     let raw_complete = accumulator
         .finish_raw()
@@ -682,15 +699,17 @@ fn decode_normalized_websocket_raw(
                         .and_then(|status| u16::try_from(status).ok()),
                 });
             }
-            if let Some(error) = classify_error(&value, saw_response_event)
-                && (!preserve_upstream_errors
-                    || (continuation_requested
+            let classified = match classify_error(&value, saw_response_event) {
+                Some(error)
+                    if continuation_requested
                         && !saw_response_event
-                        && matches!(error.kind, ErrorKind::ContinuationNotFound)))
-            {
-                reusable = true;
-                return Err(error);
-            }
+                        && matches!(error.kind, ErrorKind::ContinuationNotFound) =>
+                {
+                    reusable = true;
+                    return Err(error);
+                }
+                classified => classified,
+            };
             if !preserve_upstream_errors
                 && original_type == "error"
                 && value
@@ -749,9 +768,26 @@ fn decode_normalized_websocket_raw(
                     .and_then(Value::as_str)
                     .is_some());
             let frame = format!("event: {event_type}\ndata: {text}\n\n");
-            let deltas = decoder
+            let mut deltas = decoder
                 .decode_chunk_raw(frame.as_bytes())
                 .map_err(|err| err.into_response_plugin_error())?;
+            if !preserve_upstream_errors && let Some(error) = classified {
+                // WebSocket 的失败帧同样可能先生成已计费的用量，必须先交付。
+                if let Some(index) = deltas.iter().position(|delta| delta.kind == "stream_error") {
+                    deltas.truncate(index);
+                }
+                emit_raw_deltas_with_hooks(
+                    host,
+                    &mut accumulator,
+                    deltas,
+                    false,
+                    None,
+                    &mut None,
+                    &mut BTreeSet::new(),
+                )?;
+                reusable = true;
+                return Err(error);
+            }
             if terminal
                 && event_type == "response.completed"
                 && value.pointer("/response/status").and_then(Value::as_str) == Some("completed")
@@ -770,7 +806,8 @@ fn decode_normalized_websocket_raw(
                 None,
                 &mut None,
                 &mut BTreeSet::new(),
-            )?;
+            )
+            .map_err(|error| merge_upstream_facts(error, classified))?;
         }
         let deltas = decoder
             .finish_raw()
@@ -814,34 +851,52 @@ fn no_http_stream_error(_: &Value, _: bool) -> Option<PluginError> {
     None
 }
 
-fn classify_raw_stream_error_before_emit(
+fn classify_raw_stream_error(
     protocol: Protocol,
-    mut saw_response_event: bool,
+    saw_response_event: &mut bool,
     deltas: &[DecodedDelta],
     classify_error: fn(&Value, bool) -> Option<PluginError>,
-) -> Result<(), PluginError> {
-    for delta in deltas {
+    preserve_upstream_errors: bool,
+) -> Option<(usize, PluginError)> {
+    for (index, delta) in deltas.iter().enumerate() {
         if delta.kind == "stream_error"
-            && let Ok(AiStreamDelta::StreamError { error }) = delta.decode()
-            && let Some(raw) = &error.raw
+            && let Ok(AiStreamDelta::StreamError { mut error }) = delta.decode()
+            && let Some(mut raw) = error.raw.take()
         {
-            if protocol == Protocol::OpenResponses
-                && !saw_response_event
-                && previous_response_not_found(raw)
+            if !preserve_upstream_errors
+                && protocol == Protocol::OpenResponses
+                && !*saw_response_event
+                && previous_response_not_found(&raw)
             {
-                return Err(PluginError {
-                    kind: ErrorKind::ContinuationNotFound,
-                    message: "upstream continuation is no longer available".into(),
-                    upstream_status: error.status_code,
-                });
+                return Some((
+                    index,
+                    PluginError {
+                        kind: ErrorKind::ContinuationNotFound,
+                        message: "upstream continuation is no longer available".into(),
+                        upstream_status: error.status_code,
+                    },
+                ));
             }
-            if let Some(error) = classify_error(raw, saw_response_event) {
-                return Err(error);
+            // 为分类器还原控制事实；只修改已解码副本，原 delta 的错误体不变。
+            if let Some(envelope) = raw.as_object_mut() {
+                if let Some(status) = error.status_code {
+                    envelope.insert("status_code".into(), Value::from(status));
+                }
+                if let Some(retry_after) = error.retry_after {
+                    envelope.insert(
+                        "headers".into(),
+                        serde_json::json!({"Retry-After": retry_after}),
+                    );
+                }
+            }
+            if let Some(mut classified) = classify_error(&raw, *saw_response_event) {
+                classified.upstream_status = error.status_code.or(classified.upstream_status);
+                return Some((index, classified));
             }
         }
-        saw_response_event |= is_raw_response_event(delta);
+        *saw_response_event |= is_raw_response_event(delta);
     }
-    Ok(())
+    None
 }
 
 pub fn previous_response_not_found(value: &Value) -> bool {
@@ -1224,5 +1279,78 @@ mod tests {
                 Some(AiErrorKind::RateLimitError)
             );
         }
+    }
+
+    #[test]
+    fn classified_upstream_facts_refine_preserved_errors() {
+        let body =
+            br#"{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached"}}"#;
+        let classified = PluginError {
+            kind: ErrorKind::upstream(
+                Some(AiErrorKind::QuotaExceeded),
+                Some(Duration::from_secs(3600)),
+            ),
+            message: "The usage limit has been reached".into(),
+            upstream_status: Some(429),
+        };
+        // 通用分类已有 HTTP 状态与 Retry-After：状态保留，插件给出的重置延迟优先。
+        let preserved = upstream_error(429, &fields(&[("retry-after".into(), "60".into())]), body);
+        let generic_kind = preserved.kind.model_error_kind();
+        let merged = merge_upstream_facts(preserved, Some(classified));
+        assert_eq!(merged.upstream_status, Some(429));
+        assert_eq!(merged.kind.retry_after(), Some(Duration::from_secs(3600)));
+        assert_eq!(merged.kind.model_error_kind(), generic_kind);
+
+        // 终止错误缺少上游事实时补齐，传输故障标记不被丢弃。
+        let merged = merge_upstream_facts(
+            model_error_with_facts(
+                AiErrorKind::Unknown,
+                None,
+                None,
+                "upstream inference stream ended with an error",
+            ),
+            Some(upstream_error(429, &Fields::new(), body)),
+        );
+        assert_eq!(merged.upstream_status, Some(429));
+        assert_eq!(merged.kind.model_error_kind(), Some(AiErrorKind::Unknown));
+        let transport = plugin_error(
+            ErrorKind::upstream_transport(
+                Some(AiErrorKind::ServiceUnavailable),
+                None,
+                stravia_vendor_sdk::TransportFailure::Websocket,
+            ),
+            "inference WebSocket connection limit reached",
+        );
+        let merged = merge_upstream_facts(
+            transport,
+            Some(upstream_error(503, &Fields::new(), b"service unavailable")),
+        );
+        assert_eq!(merged.upstream_status, Some(503));
+        assert!(merged.kind.transport_failure().is_some());
+
+        // 没有分类结果，或分类结果不是上游失败时，终止错误原样保留。
+        let bare = model_error_with_facts(
+            AiErrorKind::Unknown,
+            None,
+            None,
+            "upstream inference stream ended with an error",
+        );
+        let merged = merge_upstream_facts(
+            bare,
+            Some(plugin_error(
+                ErrorKind::ProtectedReasoningRejected,
+                "Codex rejected protected reasoning replay",
+            )),
+        );
+        assert_eq!(merged.upstream_status, None);
+        assert_eq!(merged.kind.retry_after(), None);
+        let unchanged = merge_upstream_facts(
+            model_error(
+                AiErrorKind::Unknown,
+                "upstream inference stream ended with an error",
+            ),
+            None,
+        );
+        assert_eq!(unchanged.upstream_status, None);
     }
 }

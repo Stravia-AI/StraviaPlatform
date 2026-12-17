@@ -16,7 +16,7 @@ const REDIS_ENTRY_OVERHEAD: usize = 256;
 const REDIS_BASE_OVERHEAD: usize = 2048;
 
 #[derive(Clone)]
-pub(crate) struct RuntimeCache {
+pub struct RuntimeCache {
     backend: Backend,
 }
 
@@ -27,19 +27,19 @@ enum Backend {
 }
 
 impl RuntimeCache {
-    pub(crate) fn tinyufo(capacity_bytes: usize) -> Self {
+    pub fn tinyufo(capacity_bytes: usize) -> Self {
         Self {
             backend: Backend::Local(Arc::new(local::LocalCache::new(capacity_bytes))),
         }
     }
 
-    pub(crate) async fn redis(url: &str, capacity_bytes: usize) -> anyhow::Result<Self> {
+    pub async fn redis(url: &str, capacity_bytes: usize) -> anyhow::Result<Self> {
         Ok(Self {
             backend: Backend::Redis(Arc::new(redis::RedisCache::new(url, capacity_bytes).await?)),
         })
     }
 
-    pub(crate) async fn get<T: DeserializeOwned + Send + Sync + 'static>(
+    pub async fn get<T: DeserializeOwned + Send + Sync + 'static>(
         &self,
         domain: &'static str,
         key: &str,
@@ -50,12 +50,19 @@ impl RuntimeCache {
         }
     }
 
-    pub(crate) fn can_admit<T>(
+    /// 只复用进程内已有的共享对象，不为可选的前缀优化增加远端读取和解码。
+    pub(crate) fn get_local<T: Send + Sync + 'static>(
         &self,
         domain: &'static str,
         key: &str,
-        estimated_bytes: usize,
-    ) -> bool {
+    ) -> Option<Arc<T>> {
+        match &self.backend {
+            Backend::Local(cache) => cache.get(domain, key),
+            Backend::Redis(_) => None,
+        }
+    }
+
+    pub fn can_admit<T>(&self, domain: &'static str, key: &str, estimated_bytes: usize) -> bool {
         self.admission_weight::<T>(domain, key, estimated_bytes)
             .is_some()
     }
@@ -68,7 +75,7 @@ impl RuntimeCache {
         }
     }
 
-    pub(crate) async fn put<T: Serialize + Send + Sync + 'static>(
+    pub async fn put<T: Serialize + Send + Sync + 'static>(
         &self,
         domain: &'static str,
         key: &str,
@@ -87,7 +94,7 @@ impl RuntimeCache {
         }
     }
 
-    pub(crate) async fn remove(&self, domain: &'static str, key: &str) {
+    pub async fn remove(&self, domain: &'static str, key: &str) {
         match &self.backend {
             Backend::Local(cache) => cache.remove(domain, key),
             Backend::Redis(cache) => cache.remove(domain, key).await,

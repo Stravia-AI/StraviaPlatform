@@ -67,7 +67,7 @@ let {
         {#each references as reference (reference.target.id)}
           <a
             class="flex items-center rounded-md px-2 py-1 font-medium hover:bg-muted"
-            href={resolve('/models/[id]', { id: reference.route.model_id })}>
+            href={resolve(`admin/models/${encodeURIComponent(reference.route.model_id)}`)}>
             {effectiveModelDisplayName(reference.route)}
             {#if logicalModelSecondaryId(reference.route)}
               · {reference.route.model_id}{/if}

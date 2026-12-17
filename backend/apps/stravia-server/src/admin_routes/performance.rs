@@ -3,6 +3,7 @@ use axum::extract::State;
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
+use stravia_admin::GatewayAdminExt;
 use stravia_core::Gateway;
 
 #[derive(Debug, Deserialize)]

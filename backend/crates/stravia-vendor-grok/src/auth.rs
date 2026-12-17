@@ -1,4 +1,4 @@
-//! Cursor DeepControl OAuth authentication for Grok Build 2.0.9 unified.
+//! Cursor DeepControl OAuth authentication for Grok Build unified.
 //!
 //! Captured wire flow:
 //! - Start: generates PKCE verifier + S256 challenge + UUID, opens
@@ -76,7 +76,7 @@ pub(crate) fn execute(
         AuthStep::Revoke => Ok(AuthResponse::Revoked),
         AuthStep::Exchange { .. } | AuthStep::ManualInput { .. } => Err(common::plugin_error(
             ErrorKind::Unsupported,
-            "Grok Build 2.0.9 uses Cursor DeepControl polling, not callback or manual exchange",
+            "Grok Build unified uses Cursor DeepControl polling, not callback or manual exchange",
         )),
     }
 }

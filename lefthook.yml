@@ -1,0 +1,18 @@
+# Git 钩子由 devenv.nix 统一注册为 nix/git-hook.sh；禁止手动运行 lefthook 时改写钩子。
+no_auto_install: true
+
+pre-commit:
+  parallel: true
+  jobs:
+    - name: rust-fmt
+      run: cargo fmt --all -- --check
+      fail_text: 运行 `cargo fmt --all` 修复后，重新暂存再提交。
+    - name: web-fmt
+      run: bun run format:check:web
+      fail_text: 运行 `bun run format:web` 修复后，重新暂存再提交。
+
+pre-push:
+  jobs:
+    # rsvelte 快检不做类型分析，且会误报组件内的函数类型参数；.svelte 的未使用变量由 lint:web 和 CI 的 ESLint 检查。
+    - name: web-lint
+      run: bun run --filter stravia-webui lint:fast

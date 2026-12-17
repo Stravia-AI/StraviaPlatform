@@ -10,6 +10,7 @@ import { capabilitiesQueryOptions } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { ensureBuildExtensionsRegistered } from '#lib/extensions/index.js'
 import RequestFailure from '#lib/components/request-failure.svelte'
+import RoutePage from '#lib/components/route-page.svelte'
 import { Button } from '#lib/components/ui/button/index.js'
 import { Skeleton } from '#lib/components/ui/skeleton/index.js'
 
@@ -63,43 +64,43 @@ $effect(() => {
   {/if}
 </svelte:head>
 
-{#if capabilitiesQuery.isPending}
-  <div class="route-page flex min-w-0 flex-col gap-6">
+{#snippet loading()}
+  <RoutePage>
     <Skeleton class="h-9 w-56" />
     <Skeleton class="h-24 w-full" />
     <Skeleton class="h-64 w-full" />
-  </div>
+  </RoutePage>
+{/snippet}
+
+{#if capabilitiesQuery.isPending}
+  {@render loading()}
 {:else if capabilitiesQuery.isError}
-  <div class="route-page flex min-w-0 flex-col gap-6">
+  <RoutePage>
     <RequestFailure
       title={m.not_found_page_not_found()}
       message={localizeBackendErrorMessage(capabilitiesQuery.error)}
       retry={() => capabilitiesQuery.refetch()}
       retrying={capabilitiesQuery.isFetching} />
-  </div>
+  </RoutePage>
 {:else if matched}
   {#if loadError}
-    <div class="route-page flex min-w-0 flex-col gap-6">
+    <RoutePage>
       <RequestFailure
         title={m.not_found_page_not_found()}
         message={localizeBackendErrorMessage(loadError)}
         retry={() => {
           reloadToken += 1
         }} />
-    </div>
+    </RoutePage>
   {:else if loadedEntry && loadedEntry.id === matched.route.id}
     {@const LoadedComponent = loadedEntry.component}
     <LoadedComponent params={matched.params} {capabilities} capabilitiesData={capabilitiesQuery.data} />
   {:else}
-    <div class="route-page flex min-w-0 flex-col gap-6">
-      <Skeleton class="h-9 w-56" />
-      <Skeleton class="h-24 w-full" />
-      <Skeleton class="h-64 w-full" />
-    </div>
+    {@render loading()}
   {/if}
 {:else}
-  <div class="route-page grid min-h-[calc(100svh-8rem)] place-items-center">
-    <section class="flex w-full max-w-2xl min-w-0 flex-col gap-4" aria-labelledby="ext-not-found-title">
+  <RoutePage empty>
+    <section class="m-auto flex w-full max-w-2xl min-w-0 flex-col gap-4" aria-labelledby="ext-not-found-title">
       <div class="flex items-baseline gap-3">
         <span
           class="shrink-0 rounded-md border px-2 py-0.5 font-mono text-sm font-semibold text-muted-foreground tabular-nums">
@@ -114,5 +115,5 @@ $effect(() => {
       </p>
       <Button class="self-start" href={resolve('/')}>{m.common_go_overview()}</Button>
     </section>
-  </div>
+  </RoutePage>
 {/if}

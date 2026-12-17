@@ -15,8 +15,11 @@ pub(crate) fn setup(app: &AppHandle) -> tauri::Result<()> {
     }
     if let Some(tray) = app.try_state::<crate::DesktopTray>() {
         // macOS colors template tray images to match its menu bar automatically.
-        tray.tray
-            .set_icon_with_as_template(Some(tray_image()), cfg!(target_os = "macos"))?;
+        if cfg!(target_os = "macos") {
+            tray.tray.set_icon_templated(Some(tray_image()))?;
+        } else {
+            tray.tray.set_icon(Some(tray_image()))?;
+        }
     }
     Ok(())
 }

@@ -1,8 +1,19 @@
 # Kiro CLI 请求对齐调研
 
-调研日期：2026-11-18。下文分开记录官方 SDK 的合成请求、完整 KAS 的隔离执行、2.35.1 的线上成功以及 3.4.0 重新授权前后的线上请求。它们不能相互替代。
+## 2026-12-12：3.10.2 隔离登录、推理与会话分叉
 
-## 2026-11-20 effort 与思考开关抓包
+[默认安装脚本](https://cli.kiro.dev/install)使用 `stable`。[latest manifest](https://prod.download.cli.kiro.dev/stable/latest/manifest.json) 和 [2026-12-10 发布说明](https://kiro.dev/changelog/cli/3-10-2/) 均指向 **3.10.2**。[Linux x86_64 GNU 包](https://prod.download.cli.kiro.dev/stable/3.10.2/kirocli-x86_64-linux.tar.gz)从 `stable/latest` 下载，SHA-256 与清单相符（`af99870412f40defdf81024a55464e7a6844d22840cc206fa87edb552d5e22d0`），解包后 `--version` 为 3.10.2。KAS 的目录、额度与推理请求中两个 UA 的版本字段均为 `KiroCLI/3.10.2 KAS/0.66.159`。本次仅更新版本字段，不以 ACP 推断 TUI 的其他头、直连或 TLS 行为。
+
+- 在独立网络命名空间只启用 loopback，使用临时 HOME、XDG 目录、空工作区、进程级测试 CA 和不转发的本地 HTTPS mock。官方 CLI 设备登录走 AWS OIDC，依次收到 `/client/register`、`/device_authorization`、`/token` 的合成响应，随后 `GetUsageLimits`，登录退出码为 0。`chat --v3 --no-interactive --trust-tools=` 使用此次测试登录，目录与额度均由 mock 提供，主推理 `GenerateAssistantResponse` 收到两段文本并成功输出 `hello world`。不据此声明已验证社交登录、真实账户、实际模型可用性或线上授权。
+- 使用同一官方 `kiro-cli acp --agent-engine=v3 --workspace-trust=untrusted` 和独立测试客户端，`initialize` 返回 `sessionCapabilities.fork`。`session/new` 后设置合成目录模型与 `effortLevel=high`。父会话第一轮完成后执行 `session/fork`，依次继续父第二轮、子第一和第二轮、父第三轮。五次主请求都是 `GenerateAssistantResponse`，分别收到本地 AWS EventStream 的带签名 `reasoningContentEvent`、两段 `assistantResponseEvent` 和含用量及 `END_TURN` 的 `metadataEvent`。五次 ACP 均输出合成推理、完整文本及 `end_turn`，没有执行工具。续轮 history 带 `reasoningContent`。
+- 父子 `conversationId` 不同且分支内稳定，共享父 `rootConversationId`；五个 `agentContinuationId` 各不相同。子首轮只继承检查点、不含父第二轮，子次轮有自己的上一轮，回到父会话时未混入子消息。父 effort 保持 high，子使用合成目录默认 medium。**插件边界**：Wasm 不提供 ACP 会话管理；宿主提交检查点历史，父子继承同一 `client_conversation_id` 作为根。仅当宿主明确标记 fork 且当前线程与来源线程的作用域标识不同时，插件才以根 UUID 和当前线程标识派生稳定子会话 ID。普通请求仍以根作为当前会话，传输亲和键本身不会替换根。契约还覆盖不同根复用同一线程标识时的隔离、签名回放、独立强度和流式返回。
+- 在合成目录同时声明 `thinking.type` 支持 `adaptive/disabled` 和 effort 的情况下，V3 实发 `additionalModelRequestFields` 同时含 `thinking.type: adaptive` 及 `output_config.effort` 或 `reasoning.effort`；仅有 `adaptive/between_tools` 则没有附加 `thinking`。插件按已同步的模型能力发送这两个控制。另测 ACP 单独关闭 thinking 会保留先前选定的 effort；Stravia 的单一 `none` 档没有独立强度，只发送 `disabled`，不臆造 effort。
+
+## 历史调研（2026-11-18 起）
+
+下文分开记录官方 SDK 的合成请求、完整 KAS 的隔离执行、2.35.1 的线上成功以及 3.4.0 重新授权前后的线上请求。它们不能相互替代。
+
+### 2026-11-20 effort 与思考开关抓包
 
 指定的 `kiro-cli` 路径在本次运行时报告版本为 **3.5.0**，不是目录名中的 3.4.0。使用本机 loopback HTTPS 解密代理，只保存模型 ID、能力 schema 和推理控制；不保存认证头、profile、会话 ID、提示正文或完整流量。后续生成探针在代理收到请求时返回本地错误，不转发生成请求；这些捕获证明客户端发出的字段，不证明上游接受或成功生成。
 
@@ -11,7 +22,7 @@
 - 真正的 TUI 中执行 `/reasoning claude-haiku-5.5 thinking=off` 后提交短提示，捕获到 `/v1/responses` 的 `reasoning: {"type":"disabled","effort":"medium"}`。`chat.enableThinking` 不是该模型的推理开关；不能用它替代 `/reasoning` 验证。
 - Stravia 沿用统一规范：可关闭的模型在 `reasoning_efforts` 中加入 canonical `none`，Core 自动生成 `off → Effort("none")`。私有编码器将该值转为 `thinking.type: "disabled"`，而非非法的 `output_config.effort: "none"`；仅原生声明 `reasoning.effort: "none"` 的模型才按原字段发送。前端与 Core 一样认可模型显式声明的 effort，不再仅因协议为私有值而拒绝映射。
 
-## 交互式 TUI 实测
+### 交互式 TUI 实测
 
 在伪终端中启动原版 Linux x86_64 CLI，打开真正的 TUI 后用键盘提交两个短提示。没有调用 `kiro-cli acp`，也没有使用 `--no-interactive` 或 `--output-format stream-json`。CLI 内部启动 KAS（进程入口名仍是 `acp-server.js`，UA 包含 `acp-client/kiro-cli`）；这不表示测试外部 ACP 客户端。在 Node 序列化的 HTTP/1.1 请求头和请求体边界读取字段，保留头名、顺序、允许列出的值与请求形状；不保存 bearer、账号、会话 ID 原值、工具文件正文或系统提示。运行使用临时工作区与 copy-on-write 登录目录，登录由官方 CLI 处理。
 
@@ -21,19 +32,19 @@
 - body 是 `conversationState`、`profileArn`、`agentMode: "vibe"`；state 使用 `chatTriggerType: "MANUAL"`、`agentTaskType: "vibe"`、`origin: "KIRO_CLI"`、指定模型、相同的 `conversationId` / `rootConversationId`，以及每个独立用户轮次的 `agentContinuationId`。第二轮 history 包含第一轮的用户与助手消息。官方 TUI 在 history 前面加自己的启动消息并携带内置工具；Stravia 只发送请求方提供的上下文和工具。
 - TUI 使用浏览器登录分支，带 `profileArn`，不带 `TokenType: API_KEY`。插件的 OAuth 通道对齐 TUI 的双 UA、attribution、模式和尝试字段；实际重试仍由 Stravia 宿主管理。独立 API 密钥通道发送 `TokenType: API_KEY` 和 opt-out，不带 `profileArn`，保留 Stravia 标识与一次 SDK 尝试。两条通道均不读取浏览器或 CLI 登录态。
 
-### Stravia 的 OAuth 授权边界
+#### Stravia 的 OAuth 授权边界
 
 [Kiro 官方认证说明](https://kiro.dev/docs/getting-started/authentication/)公开的是 Kiro 自有客户端的浏览器登录和 device flow。[官方 CLI API key](https://kiro.dev/docs/getting-started/authentication/#api-key-authentication-cli)面向无交互使用。设备授权、刷新和推理所用的上游协议没有面向第三方的稳定性承诺；是否允许设备登录、发行哪个 profile、是否有权使用模型，由账户和组织策略决定。
 
-[`kiro-cli-3.4.0-tui-http.json`](../../backend/crates/stravia-vendor-kiro/kiro-cli-3.4.0-tui-http.json)保存直连 TUI 的脱敏请求形状。Wasm 契约覆盖设备授权、刷新及区域路由，网关验收对照 OAuth 分支的 HTTP 字段顺序与 JSON 形状。设备授权契约使用合成凭据，不是实际账户授权。插件不再提供 API key 通道；下文的 API key 记录仅是历史实验和协议对照。
+[`kiro-cli-http-contract.json`](../../backend/crates/stravia-vendor-kiro/kiro-cli-http-contract.json)以 3.4.0 直连 TUI 脱敏请求为基线，仅将 CLI、KAS 版本替换为 3.10.2 本地 mock 观测值。Wasm 契约覆盖设备授权、刷新及区域路由，网关验收对照 OAuth 分支的 HTTP 字段顺序与 JSON 形状。设备授权契约使用合成凭据，不是实际账户授权。插件不再提供 API key 通道；下文的 API key 记录仅是历史实验和协议对照。
 
-### 四种设备码通道
+#### 四种设备码通道
 
 原生 CLI 设备菜单有 Google、GitHub、AWS Builder ID 和 Your Organization（AWS IAM Identity Center）。外部 IdP 使用浏览器回调而不是设备码，不属于这四种通道。Google 与 GitHub 走 Kiro 的社交端点，分别发送 `loginProvider: Google` 和 `loginProvider: Github`。
 
 AWS 两种通道使用区域 [SSO OIDC](https://docs.aws.amazon.com/singlesignon/latest/OIDCAPIReference/Welcome.html) 的 `/client/register`、`/device_authorization`、`/token`。Builder ID 使用 `us-east-1` 和 `https://view.awsapps.com/start`；实测注册和创建授权均返回 HTTP 200，AWS 返回的是 `view.awsapps.com` 验证链接，不应由客户端猜测。IAM Identity Center 的区域与 Start URL 由用户填写；Kiro profile 通过 management 的 `ListAvailableProfiles` 选择，`optInFeatures.deviceCodeSignIn.toggle` 禁用的 profile 不会被选中。客户端注册密钥只用于 AWS OIDC，不发送给 Kiro management。尚未用真实账户完成 AWS 授权、刷新或组织 profile 验收。
 
-### 设备登录链接去掉 Google 预选
+#### 设备登录链接去掉 Google 预选
 
 在隔离的 HOME 与终端运行官方 `kiro-cli login --use-device-flow`，选择 `Use with Google`。CLI 生成 `https://app.kiro.dev/account/device?user_code=<本次设备码>&login_provider=<Google 预选值>`。仅删除 `login_provider`，保留原来的 `user_code` 并让 CLI 继续等待。用独立 Chromium 会话打开修改后的链接，确认转到 `app.kiro.dev/signin`（HTTP 200），仍携带 `user_code`，同时显示 Google 和 GitHub 选项。
 
@@ -43,7 +54,7 @@ AWS 两种通道使用区域 [SSO OIDC](https://docs.aws.amazon.com/singlesignon
 
 使用上述启动参数向 `prod.us-east-1.auth.desktop.kiro.dev` 发出的请求返回 HTTP 200；启动响应提供 `expiresInMilliseconds` 和 `intervalInMilliseconds`。原生轮询分支（`0xb012f39`）只以 `authorized` 为成功，`0xb01298a` 解析 `expiresIn`，`0xb01303e` 在字段缺失时回退到 3600 秒。插件保留相同规则；刷新缺少新 refresh token 或 profile 时沿用已授权的值。验证探针不输出设备码或令牌，未完成新的真实账户授权和刷新。
 
-## 对照：3.4.0 重新登录后的外部 ACP 线上回合
+### 对照：3.4.0 重新登录后的外部 ACP 线上回合
 
 使用官方 `kiro-cli acp --agent-engine=v3 --auth-method=cli`，通过 `session/new` 建立会话并选择 `qwen3-coder-next`。仅允许读取临时工作区中的一个测试文件。模型目录与 `GetUsageLimits` 均为 HTTP 200。服务实际返回 `usageBreakdownList`，其 `resourceType: "CREDIT"` 标为 `unit: "INVOCATIONS"`，同时具有整数和高精度 usage / limit。只记录字段和单位，不公布账户、余额或订阅身份。
 
@@ -51,7 +62,7 @@ AWS 两种通道使用区域 [SSO OIDC](https://docs.aws.amazon.com/singlesignon
 
 成功连接协商 TLS 1.3、未协商 ALPN；另有[七次公网 ClientHello 实测](kiro-cli-tls.md#已授权的公网-tls-验证)与插件使用的参考样本一致。Google 登录分支请求携带 `profileArn`，未携带 `TokenType: API_KEY`。这次自定义 ACP 客户端的推理头是 `x-amzn-kiro-client-attribution: unrecognized`、`x-amzn-kiro-mode-identifier: default-v2`、`x-amzn-kiro-fallback: 0;max=0`、`amz-sdk-request: attempt=1; max=3`、`x-amzn-kiro-attempt: 1;max=3`；目录 SDK 最大尝试数为 3，额度为 1。这仅是 ACP 对照，不是插件 OAuth 请求的目标；上述线上 200 **不是**插件连接的线上验收。
 
-## 3.4.0 重新登录前的线上请求
+### 3.4.0 重新登录前的线上请求
 
 使用校验过的 Linux x86_64 `kiro-cli 3.4.0`、KAS `0.66.111` 和 Node `22.23.4`，在临时目录以 `chat --v3 --output-format stream-json --model qwen3-coder-next --trust-tools=fs_read` 要求读取单个测试文件。官方 launcher 负责读取登录状态；在其 Node HTTP 请求边界采集字段名、顺序、非敏感取值及响应状态。不保存 bearer、profile ARN 值、可重放 ID、系统提示、文件正文或 TLS 解密材料。TLSv1.3、无协商 ALPN 是此次公网连接观测；完整 [ClientHello](kiro-cli-tls.md) 从同版本隔离连接获取。
 
@@ -62,26 +73,26 @@ AWS 两种通道使用区域 [SSO OIDC](https://docs.aws.amazon.com/singlesignon
 
 隔离服务的工具与多轮行为边界见[Vendor 插件设计](../design/vendor-plugins.md#kiro--kiro)；[额度映射](kiro-cli-credits.md)及 UI 验证使用合成数值，不代表该账号余额。
 
-## 2.35.1 官方 CLI 真实服务探针
+### 2.35.1 官方 CLI 真实服务探针
 
 主代理经用户授权在空目录执行 `kiro-cli chat --v3 --model qwen3-coder-next --trust-tools= --no-interactive`，一次短文本返回 `KIRO_OK.`；stdout/stderr 观察到 `[KRS] GenerateAssistantResponseCommand done totalEvents=10`。这证明该次 CLI 调用获得了结果，但不证明 Wasm 中的 API key 可用，也不能证明 3.4.0 的线上请求格式或其他账户的模型可用性。
 
-## 结论
+### 结论
 
 - 官方 [3.4.0 更新日志](https://kiro.dev/changelog/cli/3-4/)是 2026-11-16 发布；[3.0.0](https://kiro.dev/changelog/cli/3-0/)起符合条件的主机新交互会话及新 ACP 客户端默认 V3，已有 ACP 客户端按文档保留 V2。
 - 3.4.0 V3 KAS 静态默认模型操作是 `GenerateAssistantResponse`。提取 SDK 对 loopback 的实际请求为 `POST /`、`X-Amz-Target: KiroRuntimeService.GenerateAssistantResponse`，而非 schema 注解的 `/generateAssistantResponse`。特性实验 `AB_CREATE_RESPONSE_API=create_response` 可切换主调用至 `CreateResponse`，不能断言所有环境都走默认分支。
 - 模型目录使用独立 management 客户端；实测为 `POST /`、`X-Amz-Target: KiroControlPlaneBearerService.ListAvailableModels`，JSON body 含 origin 和可选 nextToken。模型 ID 应来自账户实际目录。官方[模型目录](https://kiro.dev/docs/models/)列出 Qwen3 Coder Next；上述 2.35.1 探针只证明这次调用可用，不代表其他账户或区域。
 - CLI/ACP 是客户端到本地进程的协议；本节分析的是 KAS 到上游的私有协议，不是 ACP JSON-RPC。官方文档不承诺该上游协议稳定。
 
-## 3.4.0 KAS 上游静态证据
+### 3.4.0 KAS 上游静态证据
 
-### 区域与端点
+#### 区域与端点
 
 生成客户端与路由函数分别解析 `management` 和 `runtime`：商业 AWS 分区按 `https://management.{region}.kiro.dev` 和 `https://runtime.{region}.kiro.dev` 拼接；无有效区域时回退 `us-east-1`。显式 region override 优先，其次 profile ARN 第四段区域、再其次 identity 的 region；显式 endpoint override 替代对应主机。GovCloud 也走 `*.{region}.kiro.dev`；隔离分区代码使用 `https://kiro-{management|runtime}.{region}.{dnsSuffix}`，不能一概硬编码商业主机。
 
 API key 没有显式区域且未同时指定两个端点时，代码通过 management `GetProfile` 探测，候选依次为 `us-east-1`、`eu-central-1`、`us-gov-east-1`、`us-gov-west-1`；显式 region 不需探测。区域是账户/登录路由信息，不应从模型名字推测，也不应对未获授权的区域发探测请求。
 
-### 认证、登录与头
+#### 认证、登录与头
 
 KAS 两个客户端以 identity 的 `accessToken` 创建 Smithy bearer token；发起 API key 操作还注入 `TokenType: API_KEY`。静态映射还包括 `IdC → SSO_OIDC`、`external_idp → EXTERNAL_IDP`、`machine_token → KIRO_MACHINE_TOKEN`；只有 authMethod 已知才添加对应头。`profileArn` 是可选账户字段：API key 的 `EnvAuthProvider.resolveIdentity()` 明确返回空 profile ARN，已登录组织身份可以有 profile ARN。不要将某用户 profile ARN、请求 ID 或机器标识硬编码或复用。
 
@@ -89,7 +100,7 @@ KAS 两个客户端以 identity 的 `accessToken` 创建 Smithy bearer token；�
 
 尽管 `GenerateAssistantResponse` schema 把 `agentMode` 标注为 `x-amzn-kiro-agent-mode`，提取 SDK 实际将它和 `profileArn` 都序列化在 JSON body；没有观察到该 agent-mode header。响应 `x-amzn-kiro-conversation-id` 是服务端会话标识。SDK 重试中间件为一次调用创建 `amz-sdk-invocation-id`，重试时沿用该 ID，并更新 `amz-sdk-request: attempt=…; max=…`；响应的 `x-amzn-requestid` 等是服务端每次请求的诊断 ID，与会话 ID 不同。相关中间件也存在省略重试头的配置，不能称所有请求都必带这些头。代码还存在按条件设置的 opt-out、客户端归属和模式标识等头，不应把测试专用 execution/session headers 或客户端指纹当成通用认证要求。
 
-### 模型目录
+#### 模型目录
 
 尽管 schema 将模型目录标为 `GET /List-Available-Models` 及 query 参数，提取 SDK 实测走 AWS JSON 协议，`POST /` body 包括必需 `origin`，以及可选 `maxResults`、`nextToken`、`profileArn`、`modelProvider`。KAS 实际调用传自身 origin、非空 profile ARN 和上页 nextToken；没有显式传 maxResults 或 modelProvider。响应为 `models`、可选 `defaultModel` 和 `nextToken`；它按页累加有 `modelId` 的模型，提取 `modelName`、描述、provider、token limits、状态以及可选 effort schema 等，并取第一个有效 default model。KAS 限制最多 10 页，触顶可能丢弃后续页；实现分页不能把第一页当完整目录。
 
@@ -97,7 +108,7 @@ KAS 两个客户端以 identity 的 `accessToken` 创建 Smithy bearer token；�
 
 静态追踪的 origin resolver 将客户端名 `kiro-cli`、`kiro-cli-non-interactive` 映射 `KIRO_CLI`，`kiro-ide`、`kiro-vscode` 映射 `AI_EDITOR`；未识别情况通常回退 `AI_EDITOR`，web 客户端和其他模式存在其他分支。目录调用取得 server origin；请求消息取得其配置的 getOrigin。下方独立 SDK 测试中的 origin 是手动传入，不能作为 CLI 默认值的动态证明。
 
-### 生成请求与流
+#### 生成请求与流
 
 Runtime schema 将操作标注为 `POST /generateAssistantResponse`，但实际 SDK 序列化为 `POST /`；请求对象必需 `conversationState`，其 `currentMessage` 与 `chatTriggerType` 必需，另有 `conversationId`、`history`、`rootConversationId`、`agentContinuationId`、`agentTaskType` 等可选字段。KAS 构造器将最近消息作为 currentMessage、之前消息作为 history，并设 `chatTriggerType: "MANUAL"`。消息 union 是 `userInputMessage` 或 `assistantResponseMessage`；user 消息包含必需 `content` 和可选 `origin`、`modelId`、图像、文档及 `userInputMessageContext`（工具定义、结果等）。请求顶层另有可选 `profileArn`、`additionalModelRequestFields`、`systemPrompt` 和 `agentMode`。静态 KAS `buildRequestCommand` 传入这些字段；`system_field_injection` 实验默认 false，启用时才将首条 human 文本抽取为 systemPrompt。这里不是经过服务端验证的最小请求。
 
@@ -105,7 +116,7 @@ KAS 本地 canonical session ID 生成器产生 `sess_` 加 UUID；模型 conver
 
 输出是事件流，schema 列出 assistant response、reasoning、tool use/result、metadata、metering、context usage 和异常等事件；KAS 此操作专用中间件调用二进制事件流解析器，不能把 ACP 的 JSON Lines 当上游流。流失败、传输错误和服务端验证行为未通过真实请求验证。
 
-## 提取 SDK 的 loopback 动态验证
+### 提取 SDK 的 loopback 动态验证
 
 使用 3.4.0 自带 Node，从 bundle 截取未修改的 SDK 和事件流中间件，追加独立驱动；临时 HOME、空工作目录、合成 API key、显式 loopback endpoint。此项实验使用进程网络 guard，阻止非 loopback socket、其他 DNS 和子进程；没有运行完整 ACP/KAS，请求参数均为手动合成输入。它不证明 CLI 默认参数或真实上游服务行为。
 
@@ -136,7 +147,7 @@ KAS 本地 canonical session ID 生成器产生 `sess_` 加 UUID；模型 conver
 
 stub 返回 `application/vnd.amazon.eventstream`，事件帧包含 `:message-type=event`、`:event-type=assistantResponseEvent`、`:content-type=application/json` 和 `{"content":"synthetic answer"}`；提取的官方中间件实际解码为 `{"assistantResponseEvent":{"content":"synthetic answer"}}`，同时读取 stub 提供的会话与请求响应头。该帧由本地 stub 合成，不是服务端输出；其他事件类型和真实网络分片均未动态验证。
 
-## 完整 KAS ACP 到 loopback 的动态验证
+### 完整 KAS ACP 到 loopback 的动态验证
 
 直接运行 3.4.0 官方 KAS JS 和其自带 Node，以 ACP `initialize`（合成 clientInfo `kiro-cli`）、`session/new`、`session/set_config_option` 选择 stub 返回的 `qwen3-coder-next`、`session/prompt` 驱动；不是调用已提取的 SDK。使用临时 HOME、空工作目录和合成 API key，显式 `--endpoint` 与 `--control-plane-endpoint` 都指向本地 HTTP stub；分别设置 `--region=us-east-1`、`--region=eu-central-1` 均到达本地生成请求。进程及子进程位于 `unshare -Urn` 创建的独立用户及网络命名空间，仅启用 loopback；没有真实账号或非 loopback 出站。由于覆盖了 endpoint，这不能动态证明实际 US/EU 公网主机可用性。
 
@@ -147,8 +158,7 @@ stub 返回 `application/vnd.amazon.eventstream`，事件帧包含 `:message-typ
 - 请求 body 的顶层只有 `conversationState` 和 `agentMode: "vibe"`，无 `profileArn`、`systemPrompt` 或 `additionalModelRequestFields`。`conversationState` 包含 `chatTriggerType: "MANUAL"`、`agentTaskType: "vibe"`、`conversationId`、`rootConversationId`、`agentContinuationId`、`history` 和 `currentMessage`。实际测试中前两者等于 ACP 的 `sess_` 会话 ID；continuation ID 是独立值。当前 user 消息携带 `origin: "KIRO_CLI"`、`modelId: "qwen3-coder-next"`、提示文本及 `userInputMessageContext.tools`；history 包含 user 和 assistant 消息。这些字段和工具因配置、模式、上下文而变化。
 - stub 返回空事件流，KAS 因空结果发起新的生成尝试；两次生成请求的 SDK invocation ID 不同，符合它们是不同调用而非同一 SDK 调用内部传输重试。主动结束会话，并未取得真实生成结果或验证上游认证。
 
-
-## 公开 ACP 与未验证范围
+### 公开 ACP 与未验证范围
 
 [官方 V3 ACP 迁移指南](https://kiro.dev/docs/cli/v3/acp-migration/)描述客户端与本地 Kiro 进程之间按行 JSON-RPC 2.0 的通信，包括 `initialize`、`session/set_config_option` 和 `session/prompt`；这不是上游推理协议。[官方防火墙清单](https://kiro.dev/docs/privacy-and-security/firewalls/)是网络允许列表，不能单独证明请求路径或用途。
 

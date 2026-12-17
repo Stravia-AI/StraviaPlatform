@@ -1,9 +1,9 @@
 use super::*;
 use crate::db::models::{
     CreateApiKey, CreateProviderRecord, CreateRoute, CreateTarget, UpdateApiKey,
-    UpsertOAuthCredential,
 };
 use crate::media_generation::{ImageGenerationConfig, MediaGenerationConfig};
+use crate::worker_tests::SpeechWorker;
 use axum::response::IntoResponse;
 use serde_json::{Value, json};
 
@@ -16,6 +16,8 @@ struct GenerationHttpFixture {
     _directory: tempfile::TempDir,
     headers: HeaderMap,
     key_id: String,
+    fail_first_parent: Arc<std::sync::atomic::AtomicBool>,
+    base_url: String,
     parent_requests: Arc<parking_lot::Mutex<Vec<Value>>>,
     generation_requests: Arc<parking_lot::Mutex<Vec<Value>>>,
     upstream: tokio::task::JoinHandle<()>,
@@ -90,18 +92,49 @@ fn image_generation_json(image_usage: ImageUsage) -> Value {
     response
 }
 
+#[derive(Clone, Copy)]
+enum GenerationCall {
+    Image,
+    Speech,
+}
+
+impl GenerationCall {
+    fn function_call(self, index: usize) -> Value {
+        let arguments = match self {
+            Self::Image => json!({
+                "type":"image", "model":"local-image-generation",
+                "input":{"prompt":"A blue square", "aspect_ratio":"16:9", "resolution":"4K"}
+            }),
+            Self::Speech => json!({
+                "type":"speech", "model":"local-speech", "input":{"text":"A blue square"}
+            }),
+        };
+        let suffix = if index == 0 {
+            String::new()
+        } else {
+            format!("_{index}")
+        };
+        json!({
+            "type":"function_call", "id":format!("fc_generate{suffix}"),
+            "call_id":format!("call_generate{suffix}"), "name":"StraviaGenerate",
+            "arguments":arguments.to_string(), "status":"completed"
+        })
+    }
+}
+
 async fn generation_http_fixture(
     execute_generate: bool,
     generation_enabled: bool,
     transparent_injection_enabled: bool,
-    media_generation_selected: bool,
 ) -> GenerationHttpFixture {
     generation_http_fixture_with_usage(
-        execute_generate,
         generation_enabled,
         transparent_injection_enabled,
-        media_generation_selected,
-        1,
+        if execute_generate {
+            &[GenerationCall::Image]
+        } else {
+            &[]
+        },
         false,
         ImageUsage::RequiredOnly,
     )
@@ -109,18 +142,19 @@ async fn generation_http_fixture(
 }
 
 async fn generation_http_fixture_with_usage(
-    execute_generate: bool,
     generation_enabled: bool,
     transparent_injection_enabled: bool,
-    media_generation_selected: bool,
-    image_calls: usize,
+    calls: &'static [GenerationCall],
     retry_first_image: bool,
     image_usage: ImageUsage,
 ) -> GenerationHttpFixture {
     let parent_requests = Arc::new(parking_lot::Mutex::new(Vec::new()));
     let observed_parent = Arc::clone(&parent_requests);
+    let fail_first_parent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let failing = fail_first_parent.clone();
     let parent = move |axum::Json(request): axum::Json<Value>| {
         let observed_parent = Arc::clone(&observed_parent);
+        let fail_first = failing.load(Ordering::Relaxed);
         async move {
             let ordinal = {
                 let mut requests = observed_parent.lock();
@@ -128,44 +162,44 @@ async fn generation_http_fixture_with_usage(
                 requests.push(request.clone());
                 ordinal
             };
-            if execute_generate && ordinal == 0 {
-                let platform_name = request["tools"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .find_map(|tool| {
-                        tool["name"]
-                            .as_str()
-                            .filter(|name| *name == "StraviaGenerate")
-                    })
-                    .expect("Media Generation tool in parent request");
-                let mut response = response_resource(
-                    "resp_generate_call",
-                    vec![json!({
-                        "type": "function_call",
-                        "id": "fc_generate",
-                        "call_id": "call_generate",
-                        "name": platform_name,
-                        "arguments": json!({
-                            "type": "image",
-                            "input": {
-                                "prompt": "A blue square",
-                                "aspect_ratio": "16:9",
-                                "resolution": "4K"
-                            }
-                        }).to_string(),
-                        "status": "completed"
-                    })],
-                );
-                for index in 1..image_calls {
-                    let mut call = response["output"][0].clone();
-                    call["id"] = json!(format!("fc_generate_{index}"));
-                    call["call_id"] = json!(format!("call_generate_{index}"));
-                    response["output"].as_array_mut().unwrap().push(call);
-                }
-                return axum::Json(response);
+            if fail_first && ordinal == 0 {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    axum::Json(json!({"error":{"message":"unavailable"}})),
+                )
+                    .into_response();
             }
-            axum::Json(response_resource(
+            let reply = |body: Value| {
+                if request["stream"] == true {
+                    let mut created = body.clone();
+                    created["status"] = "in_progress".into();
+                    created["output"] = json!([]);
+                    created["usage"] = Value::Null;
+                    let events = [
+                        json!({"type":"response.created","sequence_number":0,"response":created}),
+                        json!({"type":"response.output_item.added","sequence_number":1,"output_index":0,"item":body["output"][0]}),
+                        json!({"type":"response.output_item.done","sequence_number":2,"output_index":0,"item":body["output"][0]}),
+                        json!({"type":"response.completed","sequence_number":3,"response":body}),
+                    ];
+                    let stream = events
+                        .iter()
+                        .map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap()))
+                        .collect::<String>();
+                    ([(header::CONTENT_TYPE, "text/event-stream")], stream).into_response()
+                } else {
+                    axum::Json(body).into_response()
+                }
+            };
+            if !calls.is_empty() && ordinal == usize::from(fail_first) {
+                assert_eq!(generated_tools(&request).len(), 1, "{request}");
+                let output = calls
+                    .iter()
+                    .enumerate()
+                    .map(|(index, call)| call.function_call(index))
+                    .collect();
+                return reply(response_resource("resp_generate_call", output));
+            }
+            reply(response_resource(
                 "resp_parent_final",
                 vec![json!({
                     "type": "message",
@@ -204,7 +238,8 @@ async fn generation_http_fixture_with_usage(
     };
 
     let app = axum::Router::new()
-        .route("/v1/responses", axum::routing::post(parent))
+        .route("/v1/responses", axum::routing::post(parent.clone()))
+        .route("/responses", axum::routing::post(parent))
         .route("/images/generations", axum::routing::post(generation));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -234,10 +269,7 @@ async fn generation_http_fixture_with_usage(
         )
         .await
         .expect("generated image download settings");
-    crate::plugin::test_support::install_distributed_vendor(&gateway, "openai-codex")
-        .await
-        .expect("Codex vendor plugin");
-    let parent_route_id = configure_route_with_protocol(
+    let _parent_route_id = configure_route_with_protocol(
         &gateway,
         PARENT_MODEL,
         &[format!("{base_url}/v1")],
@@ -246,61 +278,8 @@ async fn generation_http_fixture_with_usage(
     )
     .await;
 
-    let generation_provider = gateway
-        .storage
-        .providers()
-        .create(CreateProviderRecord {
-            name: "Local Codex image fixture".into(),
-            vendor: Some("openai-codex".into()),
-            protocol: "open-responses".into(),
-            base_url: base_url.clone(),
-            preset_key: Some("openai".into()),
-            channel: Some("codex".into()),
-            models_source: None,
-            static_models: None,
-            api_key: String::new(),
-            adapter_credentials: "{}".into(),
-            vendor_options: "{}".into(),
-            auth_mode: "oauth".into(),
-            proxy_mode: "none".into(),
-        })
-        .await
-        .expect("local Codex Provider");
+    let provider_id = crate::gateway::create_image_provider(&gateway, base_url.clone()).await;
     gateway
-        .storage
-        .oauth_credentials()
-        .upsert(
-            &generation_provider.id,
-            UpsertOAuthCredential {
-                driver_key: "openai-codex".into(),
-                scheme: "oauth_auth_code_pkce".into(),
-                access_token: "local-test-not-a-production-credential".into(),
-                resource_url: Some(base_url),
-                ..Default::default()
-            },
-        )
-        .await
-        .expect("local Codex credential");
-    gateway
-        .admin()
-        .create_manual_provider_model(
-            &generation_provider.id,
-            "gpt-5.4",
-            crate::provider_models::CreateManualProviderModel {
-                metadata: json!({
-                    "id": "gpt-5.4",
-                    "name": "Local GPT",
-                    "attachment": true,
-                    "tool_call": true,
-                    "capabilities": ["media_image"],
-                    "modalities": {"input": ["text", "image"], "output": ["text", "image"]}
-                }),
-                template_id: None,
-            },
-        )
-        .await
-        .expect("local Codex model");
-    let generation_route = gateway
         .admin()
         .create_model(CreateRoute {
             purpose: crate::db::models::RoutePurpose::ImageGeneration,
@@ -308,7 +287,7 @@ async fn generation_http_fixture_with_usage(
             display_name: Some("Local image generation".into()),
             balance: None,
             targets: vec![CreateTarget {
-                provider_id: generation_provider.id,
+                provider_id,
                 worker_id: None,
                 worker_engine_id: None,
                 model: "gpt-5.4".into(),
@@ -331,7 +310,6 @@ async fn generation_http_fixture_with_usage(
         .update_media_generation_config(MediaGenerationConfig {
             image: ImageGenerationConfig {
                 enabled: generation_enabled,
-                route_id: Some(generation_route.model_id.into()),
             },
             speech: Default::default(),
         })
@@ -343,19 +321,12 @@ async fn generation_http_fixture_with_usage(
         .create_api_key(CreateApiKey {
             key: None,
             name: "media-generation-http-key".into(),
+            project_id: None,
             rpm_limit: None,
             expires_at: None,
-            mcp_access_enabled: false,
+            history_recall_enabled: false,
             transparent_injection_enabled,
-            transparent_injections: if media_generation_selected {
-                crate::db::models::TransparentInjectionSet::from_items([
-                    crate::db::models::TransparentInjection::MediaGeneration,
-                ])
-            } else {
-                Default::default()
-            },
-            allow_all_models: None,
-            model_ids: vec![parent_route_id],
+            spend_reset_policy: None,
             spend_limit: None,
         })
         .await
@@ -364,6 +335,8 @@ async fn generation_http_fixture_with_usage(
 
     GenerationHttpFixture {
         gateway,
+        fail_first_parent,
+        base_url,
         _directory: directory,
         headers,
         key_id: key.id,
@@ -400,7 +373,6 @@ async fn post_responses(fixture: &GenerationHttpFixture, body: Value) -> (Status
 async fn set_generation_injection(
     fixture: &GenerationHttpFixture,
     transparent_injection_enabled: bool,
-    media_generation_selected: bool,
 ) {
     fixture
         .gateway
@@ -410,20 +382,13 @@ async fn set_generation_injection(
             UpdateApiKey {
                 key: None,
                 name: None,
+                project_id: None,
                 rpm_limit: None,
                 is_enabled: None,
-                mcp_access_enabled: None,
+                history_recall_enabled: None,
                 transparent_injection_enabled: Some(transparent_injection_enabled),
-                transparent_injections: Some(if media_generation_selected {
-                    crate::db::models::TransparentInjectionSet::from_items([
-                        crate::db::models::TransparentInjection::MediaGeneration,
-                    ])
-                } else {
-                    Default::default()
-                }),
                 expires_at: None,
-                allow_all_models: None,
-                model_ids: None,
+                spend_reset_policy: None,
                 spend_limit: None,
             },
         )
@@ -448,6 +413,19 @@ fn explicit_generate_tool() -> Value {
     })
 }
 
+fn generation_output(request: &Value, call_id: &str) -> Value {
+    let output = request["input"]
+        .as_array()
+        .and_then(|items| {
+            items
+                .iter()
+                .find(|item| item["type"] == "function_call_output" && item["call_id"] == call_id)
+        })
+        .and_then(|item| item["output"].as_str())
+        .unwrap_or_else(|| panic!("missing {call_id}: {request}"));
+    serde_json::from_str(output).unwrap_or_else(|error| panic!("{call_id} ({error}): {output}"))
+}
+
 fn generated_tools(request: &Value) -> Vec<&Value> {
     request["tools"]
         .as_array()
@@ -465,10 +443,8 @@ fn generated_tools(request: &Value) -> Vec<&Value> {
 async fn response_usage_includes_confirmed_image_generation_and_both_parent_rounds() {
     let fixture = generation_http_fixture_with_usage(
         true,
-        true,
         false,
-        false,
-        1,
+        &[GenerationCall::Image],
         false,
         ImageUsage::Complete,
     )
@@ -509,9 +485,14 @@ async fn response_usage_counts_parallel_image_calls_after_retry_without_inventin
         ImageUsage::RequiredOnly,
         ImageUsage::Unknown,
     ] {
-        let fixture =
-            generation_http_fixture_with_usage(true, true, false, false, 2, true, image_usage)
-                .await;
+        let fixture = generation_http_fixture_with_usage(
+            true,
+            false,
+            &[GenerationCall::Image; 2],
+            true,
+            image_usage,
+        )
+        .await;
         let (status, response) = post_responses(
             &fixture,
             json!({
@@ -552,9 +533,14 @@ async fn response_usage_preserves_unknown_cache_creation_across_internal_calls()
         ImageUsage::MissingCacheWrite,
         ImageUsage::Complete,
     ] {
-        let fixture =
-            generation_http_fixture_with_usage(true, true, false, false, 2, true, image_usage)
-                .await;
+        let fixture = generation_http_fixture_with_usage(
+            true,
+            false,
+            &[GenerationCall::Image; 2],
+            true,
+            image_usage,
+        )
+        .await;
         let (status, response) = post_responses(
             &fixture,
             json!({
@@ -613,7 +599,10 @@ async fn response_usage_preserves_unknown_cache_creation_across_internal_calls()
 
 #[tokio::test]
 async fn explicit_generate_executes_without_injection_permission_and_stays_platform_owned() {
-    let fixture = generation_http_fixture(true, true, false, false).await;
+    let mut fixture = generation_http_fixture(true, true, false).await;
+    fixture
+        .headers
+        .insert("x-stravia-skip-injection", HeaderValue::from_static("*"));
     let (status, response) = post_responses(
         &fixture,
         json!({
@@ -655,23 +644,28 @@ async fn explicit_generate_executes_without_injection_permission_and_stays_platf
         "the forced image call is fulfilled before the answer turn"
     );
     assert_eq!(exposed["strict"], false);
+    assert_eq!(
+        exposed["parameters"]["properties"]["model"]["enum"],
+        json!(["local-image-generation"])
+    );
+    assert!(
+        exposed["description"]
+            .as_str()
+            .unwrap()
+            .contains("local-image-generation")
+    );
     let schema = jsonschema::validator_for(&exposed["parameters"]).unwrap();
-    assert!(schema.is_valid(&json!({"type":"image","input":{"prompt":"A square"}})));
-    assert!(schema.is_valid(&json!({"type":"image","input":{
-        "prompt":"Edit image 1","aspect_ratio":"16:9","resolution":"4K",
-        "reference_images":["https://example.com/image.png"]
-    }})));
-    assert!(!schema.is_valid(&json!({"type":"image","input":{"prompt":"A square","seed":42}})));
-    let generated_result = parent_requests[1]["input"]
-        .as_array()
-        .and_then(|items| {
-            items.iter().find(|item| {
-                item["type"] == "function_call_output" && item["call_id"] == "call_generate"
-            })
-        })
-        .and_then(|item| item["output"].as_str())
-        .and_then(|output| serde_json::from_str::<Value>(output).ok())
-        .expect("generated function output");
+    assert!(schema.is_valid(
+        &json!({"type":"image","model":"local-image-generation","input":{"prompt":"A square"}})
+    ));
+    assert!(schema.is_valid(
+        &json!({"type":"image","model":"local-image-generation","input":{
+            "prompt":"Edit image 1","aspect_ratio":"16:9","resolution":"4K",
+            "reference_images":["https://example.com/image.png"]
+        }})
+    ));
+    assert!(!schema.is_valid(&json!({"type":"image","model":"local-image-generation","input":{"prompt":"A square","seed":42}})));
+    let generated_result = generation_output(&parent_requests[1], "call_generate");
     assert!(
         generated_result["path"]
             .as_str()
@@ -684,15 +678,58 @@ async fn explicit_generate_executes_without_injection_permission_and_stays_platf
     let generation_requests = fixture.generation_requests.lock();
     assert_eq!(generation_requests.len(), 1);
     assert_eq!(generation_requests[0]["model"], "gpt-5.4");
-    assert_eq!(generation_requests[0]["prompt"], "A blue square");
-    assert_eq!(generation_requests[0]["size"], "1536x1024");
-    assert_eq!(generation_requests[0]["quality"], "high");
+    assert_eq!(
+        generation_requests[0]["prompt"],
+        "A blue square\n\nAspect ratio: 16:9."
+    );
+    assert_eq!(generation_requests[0]["size"], "auto");
+    assert_eq!(generation_requests[0]["quality"], "auto");
     assert_eq!(generation_requests[0]["background"], "opaque");
 }
 
 #[tokio::test]
+async fn explicit_generate_and_native_image_survive_all_exclusions_together() {
+    let mut fixture = generation_http_fixture(true, true, true).await;
+    fixture
+        .headers
+        .insert("x-stravia-skip-injection", HeaderValue::from_static("*"));
+    let (status, body) = post_responses(
+        &fixture,
+        json!({
+            "model": PARENT_MODEL, "input":"Draw a square.",
+            "tools":[{"type":"image_generation"}, explicit_generate_tool()],
+            "tool_choice":{"type":"function","name":"StraviaGenerate"}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let requests = fixture.parent_requests.lock();
+    assert_eq!(requests.len(), 2);
+    for request in requests.iter() {
+        assert!(
+            request["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| tool["type"] == "image_generation")
+        );
+        assert_eq!(
+            generated_tools(request)[0]["parameters"]["properties"]["model"]["enum"],
+            json!(["local-image-generation"])
+        );
+    }
+    assert_eq!(requests[1]["tool_choice"], "auto");
+    assert!(
+        requests[1]["input"]
+            .to_string()
+            .contains("stravia://artifacts/")
+    );
+    assert_eq!(fixture.generation_requests.lock().len(), 1);
+}
+
+#[tokio::test]
 async fn disabled_generation_rejects_explicit_use_without_automatic_exposure() {
-    let fixture = generation_http_fixture(false, false, true, true).await;
+    let fixture = generation_http_fixture(false, false, true).await;
 
     let (automatic_status, automatic) = post_responses(
         &fixture,
@@ -729,8 +766,8 @@ async fn disabled_generation_rejects_explicit_use_without_automatic_exposure() {
 }
 
 #[tokio::test]
-async fn transparent_exposure_requires_both_switches_and_preserves_fixed_client_tools() {
-    let fixture = generation_http_fixture(false, true, false, true).await;
+async fn transparent_exposure_respects_key_and_plugin_and_preserves_fixed_client_tools() {
+    let mut fixture = generation_http_fixture(false, true, false).await;
 
     let (status, body) = post_responses(
         &fixture,
@@ -739,15 +776,19 @@ async fn transparent_exposure_requires_both_switches_and_preserves_fixed_client_
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
 
-    set_generation_injection(&fixture, true, false).await;
+    set_generation_injection(&fixture, true).await;
+    fixture.headers.insert(
+        "x-stravia-skip-injection",
+        HeaderValue::from_static("media_generation"),
+    );
     let (status, body) = post_responses(
         &fixture,
-        json!({"model": PARENT_MODEL, "input": "Capability switch is off."}),
+        json!({"model": PARENT_MODEL, "input": "Client supplies media generation."}),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
 
-    set_generation_injection(&fixture, true, true).await;
+    fixture.headers.remove("x-stravia-skip-injection");
     let fixed_client_tool = json!({
         "type": "function",
         "name": "client_generate",
@@ -793,5 +834,528 @@ async fn transparent_exposure_requires_both_switches_and_preserves_fixed_client_
         .find(|tool| tool["name"] == "StraviaGenerate")
         .expect("transparent Media Generation tool");
     assert_eq!(platform["strict"], false);
-    assert_eq!(platform["parameters"]["required"], json!(["type", "input"]));
+    assert_eq!(
+        platform["parameters"]["required"],
+        json!(["type", "model", "input"])
+    );
+}
+
+#[tokio::test]
+async fn responses_does_not_inherit_automatic_bridge_instructions_after_image_exclusion() {
+    let mut fixture = generation_http_fixture(false, false, true).await;
+    media::enable_media_reader(&fixture.gateway, format!("{}/v1", fixture.base_url)).await;
+
+    let (status, initial) = post_responses(
+        &fixture,
+        json!({
+            "model": PARENT_MODEL, "store":true, "instructions":"Answer in English.",
+            "input":[{"role":"user","content":[
+                {"type":"input_text","text":"What color?"},
+                {"type":"input_image","image_url":format!("data:image/png;base64,{PNG}")}
+            ]}]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{initial}");
+    fixture.headers.insert(
+        "x-stravia-skip-injection",
+        HeaderValue::from_static("media_understanding.image"),
+    );
+    let (status, next) = post_responses(
+        &fixture,
+        json!({
+            "model":PARENT_MODEL, "previous_response_id":initial["id"], "input":"Summarize."
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{next}");
+    let requests = fixture.parent_requests.lock();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests[0]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("StraviaRead")
+    );
+    assert_eq!(requests[1]["instructions"], "Answer in English.");
+    assert!(requests[1].get("previous_response_id").is_none());
+}
+
+#[tokio::test]
+async fn native_image_and_plugin_exclusions_follow_effective_responses_controls() {
+    let mut fixture = generation_http_fixture(false, true, true).await;
+    let (status, initial) = post_responses(&fixture, json!({
+        "model": PARENT_MODEL, "input": "First", "store":true, "tools": [{"type":"image_generation"}]
+    })).await;
+    assert_eq!(status, StatusCode::OK, "{initial}");
+    fixture
+        .headers
+        .insert("x-stravia-skip-injection", HeaderValue::from_static("*"));
+    let (status, second) = post_responses(&fixture, json!({
+        "model": PARENT_MODEL, "input": "Inherit", "store":true, "previous_response_id": initial["id"]
+    })).await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    fixture.headers.remove("x-stravia-skip-injection");
+    let (status, third) = post_responses(&fixture, json!({
+        "model": PARENT_MODEL, "input": "Reset", "store":true, "previous_response_id": second["id"], "tools": []
+    })).await;
+    assert_eq!(status, StatusCode::OK, "{third}");
+    let requests = fixture.parent_requests.lock();
+    assert_eq!(requests.len(), 3);
+    for (index, request) in requests.iter().enumerate() {
+        let tools = request["tools"].as_array().unwrap();
+        assert_eq!(
+            tools.iter().any(|t| t["type"] == "image_generation"),
+            index != 2,
+            "{request}"
+        );
+        assert_eq!(
+            tools.iter().any(|t| t["name"] == "StraviaRead"),
+            index != 1,
+            "{request}"
+        );
+        assert_eq!(
+            generated_tools(request).len(),
+            usize::from(index == 2),
+            "{request}"
+        );
+        assert!(request.get("previous_response_id").is_none(), "{request}");
+    }
+    assert!(fixture.generation_requests.lock().is_empty());
+}
+
+#[tokio::test]
+async fn replacing_tools_drops_inherited_native_image_and_its_forced_choice() {
+    let fixture = generation_http_fixture(false, true, true).await;
+    let (status, first) = post_responses(
+        &fixture,
+        json!({
+            "model":PARENT_MODEL, "input":"Initial", "store":true,
+            "tools":[{"type":"image_generation"}], "tool_choice":{"type":"image_generation"}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let (status, second) = post_responses(
+        &fixture,
+        json!({
+            "model":PARENT_MODEL, "input":"Replace", "previous_response_id": first["id"],
+            "tools":[{"type":"function", "name":"lookup", "parameters":{"type":"object"}}]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    let requests = fixture.parent_requests.lock();
+    assert_eq!(requests.len(), 2);
+    let replaced = &requests[1];
+    assert_ne!(replaced["tool_choice"]["type"], "image_generation");
+    let tools = replaced["tools"].as_array().unwrap();
+    assert!(tools.iter().any(|t| t["name"] == "lookup"));
+    assert!(!tools.iter().any(|t| t["type"] == "image_generation"));
+    assert_eq!(generated_tools(replaced).len(), 1);
+    assert!(replaced.get("previous_response_id").is_none());
+}
+
+#[tokio::test]
+async fn only_native_tools_and_explicit_exclusions_suppress_automatic_image_generation() {
+    let mut fixture = generation_http_fixture(false, true, true).await;
+    for (skip, count) in [
+        ("media_generation", 0),
+        ("media_generation.image", 0),
+        ("media_generation.speech", 1),
+    ] {
+        fixture
+            .headers
+            .insert("x-stravia-skip-injection", HeaderValue::from_static(skip));
+        let (status, body) = post_responses(&fixture, json!({
+            "model": PARENT_MODEL, "input": "ordinary function",
+            "tools": [{"type":"function", "name":"image_generation", "parameters":{"type":"object"}}]
+        })).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let requests = fixture.parent_requests.lock();
+        let request = requests.last().unwrap();
+        let tools = request["tools"].as_array().unwrap();
+        assert!(tools.iter().any(|t| t["name"] == "image_generation"));
+        assert!(tools.iter().any(|t| t["name"] == "StraviaRead"));
+        assert_eq!(generated_tools(request).len(), count, "{request}");
+    }
+}
+
+impl GenerationHttpFixture {
+    async fn targets(&self) -> (CreateTarget, CreateTarget) {
+        let routes = self.gateway.storage.routes().list().await.unwrap();
+        let target = |id: &str| {
+            let route = routes.iter().find(|r| r.model_id == id).unwrap();
+            CreateTarget {
+                config_mode: None,
+                ..CreateTarget::from_target_config(&route.targets[0])
+            }
+        };
+        // The shared image fixture declares only a generation operation. Bind a
+        // separate inference-capable model on the same real Codex provider.
+        let mut codex = target("local-image-generation");
+        codex.model = "gpt-5.4-mini".into();
+        self.gateway.admin().create_manual_provider_model(
+            &codex.provider_id, &codex.model,
+            crate::provider_models::CreateManualProviderModel {
+                metadata: json!({"capabilities":["infer"], "tool_call":true, "modalities":{"input":["text","image"], "output":["text"]}}),
+                template_id: None,
+            },
+        ).await.unwrap();
+        (target(PARENT_MODEL), codex)
+    }
+
+    async fn use_targets(&self, mut targets: Vec<CreateTarget>) {
+        for (i, target) in targets.iter_mut().enumerate() {
+            target.priority = Some(100 - i as i32);
+            target.target_retry_budget = Some(0);
+        }
+        self.gateway
+            .admin()
+            .update_model(
+                PARENT_MODEL,
+                crate::db::models::UpdateRoute {
+                    targets: Some(targets),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn enable_speech(&self) -> SpeechWorker {
+        let worker = SpeechWorker::connect(&self.gateway, "tts").await.unwrap();
+        let admin = self.gateway.admin();
+        admin
+            .create_model(CreateRoute {
+                purpose: crate::db::models::RoutePurpose::AudioSpeech,
+                model_id: "local-speech".into(),
+                display_name: None,
+                balance: None,
+                targets: vec![CreateTarget {
+                    provider_id: String::new(),
+                    worker_id: Some(worker.worker_id.clone()),
+                    worker_engine_id: Some(worker.engine_id.clone()),
+                    model: "tts".into(),
+                    enabled: true,
+                    priority: Some(0),
+                    first_token_timeout_ms: None,
+                    target_retry_budget: Some(0),
+                    target_cooldown_ms: None,
+                    max_queue_wait_ms: None,
+                    config_mode: None,
+                    thinking_level_map: vec![],
+                }],
+                default_thinking_level: None,
+                billing: None,
+            })
+            .await
+            .unwrap();
+        admin
+            .update_media_generation_config(MediaGenerationConfig {
+                image: ImageGenerationConfig { enabled: true },
+                speech: crate::media_generation::SpeechGenerationConfig { enabled: true },
+            })
+            .await
+            .unwrap();
+        worker
+    }
+}
+
+#[tokio::test]
+async fn codex_and_standard_responses_failover_project_each_attempt_and_enforce_winning_scope() {
+    for codex_first in [true, false] {
+        let fixture = generation_http_fixture(true, true, true).await;
+        let (standard, codex) = fixture.targets().await;
+        let _worker = fixture.enable_speech().await;
+        fixture
+            .use_targets(if codex_first {
+                vec![codex, standard]
+            } else {
+                vec![standard, codex]
+            })
+            .await;
+        fixture.fail_first_parent.store(true, Ordering::Relaxed);
+        let (status, body) = post_responses(
+            &fixture,
+            json!({
+                "model":PARENT_MODEL, "input":"draw a square", "tools":[{"type":"image_generation"}]
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let requests = fixture.parent_requests.lock();
+        assert_eq!(requests.len(), 3, "{requests:?}");
+        assert_eq!(requests[0]["model"] == "gpt-5.4-mini", codex_first);
+        assert_eq!(requests[1]["model"] == "gpt-5.4-mini", !codex_first);
+        // 工具结果跟进是独立选路的模型轮次，可能已回到恢复可用的高优先级目标。
+        for request in requests.iter() {
+            let codex = match request["model"].as_str() {
+                Some("gpt-5.4-mini") => true,
+                Some("provider-model") => false,
+                _ => panic!("unexpected target: {request}"),
+            };
+            assert_eq!(
+                request["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|t| t["type"] == "image_generation"),
+                !codex,
+                "{request}"
+            );
+            let generate = generated_tools(request);
+            assert_eq!(generate.len(), 1, "{request}");
+            let properties = &generate[0]["parameters"]["properties"];
+            let kinds = &properties["type"]["enum"];
+            assert_eq!(
+                properties["model"]["enum"],
+                if codex {
+                    json!(["local-image-generation", "local-speech"])
+                } else {
+                    json!(["local-speech"])
+                },
+                "{request}"
+            );
+            let schema = jsonschema::validator_for(&generate[0]["parameters"]).unwrap();
+            assert!(
+                schema.is_valid(&json!({
+                    "type":"speech", "model":"local-speech", "input":{"text":"Hello"},
+                    "activity_title":"Read the answer aloud"
+                })),
+                "{request}"
+            );
+            assert!(
+                !schema.is_valid(&json!({
+                    "type":"speech", "model":"local-image-generation", "input":{"text":"Hello"}
+                })),
+                "{request}"
+            );
+            let description = generate[0]["description"].as_str().unwrap();
+            assert!(description.contains("local-speech"));
+            assert_eq!(description.contains("local-image-generation"), codex);
+            assert_eq!(
+                *kinds,
+                if codex {
+                    json!(["image", "speech"])
+                } else {
+                    json!(["speech"])
+                },
+                "{request}"
+            );
+            assert_eq!(description.contains("input.prompt"), codex);
+        }
+        let followup = requests[2]["input"].to_string();
+        assert!(
+            followup.contains(if codex_first {
+                "media_generation_unavailable"
+            } else {
+                "stravia://artifacts/"
+            }),
+            "{followup}"
+        );
+        assert_eq!(
+            fixture.generation_requests.lock().len(),
+            usize::from(!codex_first)
+        );
+    }
+}
+
+#[tokio::test]
+async fn plugin_generation_exclusions_reject_guesses_and_deliver_the_other_artifact() {
+    for (skip, allowed, route, allowed_id, denied_id) in [
+        (
+            "media_generation.image",
+            "speech",
+            "local-speech",
+            "call_generate_1",
+            "call_generate",
+        ),
+        (
+            "media_generation.speech",
+            "image",
+            "local-image-generation",
+            "call_generate",
+            "call_generate_1",
+        ),
+    ] {
+        let mut fixture = generation_http_fixture_with_usage(
+            true,
+            true,
+            &[GenerationCall::Image, GenerationCall::Speech],
+            false,
+            ImageUsage::RequiredOnly,
+        )
+        .await;
+        let mut worker = fixture.enable_speech().await;
+        fixture
+            .headers
+            .insert("x-stravia-skip-injection", HeaderValue::from_static(skip));
+        let (status, body) = tokio::select! {
+            response = post_responses(&fixture, json!({"model":PARENT_MODEL,"input":"Draw and narrate."})) => response,
+            result = worker.serve(&fixture.gateway) => panic!("speech worker exited: {result:?}"),
+        };
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let requests = fixture.parent_requests.lock();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        for request in requests.iter() {
+            let tools = generated_tools(request);
+            assert_eq!(tools.len(), 1, "{request}");
+            let properties = &tools[0]["parameters"]["properties"];
+            assert_eq!(properties["type"]["enum"], json!([allowed]));
+            assert_eq!(properties["model"]["enum"], json!([route]));
+            let description = tools[0]["description"].as_str().unwrap();
+            assert_eq!(
+                description.contains("local-image-generation"),
+                allowed == "image"
+            );
+            assert_eq!(description.contains("local-speech"), allowed == "speech");
+        }
+        let denied = generation_output(&requests[1], denied_id);
+        assert_eq!(
+            denied["error"]["code"], "media_generation_unavailable",
+            "{denied}"
+        );
+        let result = generation_output(&requests[1], allowed_id);
+        assert!(
+            result["path"]
+                .as_str()
+                .is_some_and(|path| path.starts_with("stravia://artifacts/")),
+            "{result}"
+        );
+        assert!(result["download_url"].is_string(), "{result}");
+        let images = fixture.generation_requests.lock();
+        if allowed == "speech" {
+            assert!(images.is_empty());
+            assert_eq!(worker.requests.len(), 1);
+            assert_eq!(worker.requests[0].text, "A blue square");
+            assert_eq!(result["mime_type"], "audio/mpeg");
+            assert_eq!(result["media"]["duration_ms"], 1234);
+            assert_eq!(result["voice_used"], "alloy");
+        } else {
+            assert!(worker.requests.is_empty());
+            assert_eq!(images.len(), 1);
+            assert_eq!(images[0]["model"], "gpt-5.4");
+            assert_eq!(result["media"]["width"], 1, "{result}");
+            assert_eq!(result["media"]["height"], 1, "{result}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn codex_filtering_does_not_restore_plugin_excluded_image_generation() {
+    let mut fixture = generation_http_fixture(false, true, true).await;
+    let (_, codex) = fixture.targets().await;
+    let _worker = fixture.enable_speech().await;
+    fixture.use_targets(vec![codex]).await;
+    fixture.headers.insert(
+        "x-stravia-skip-injection",
+        HeaderValue::from_static("media_generation.image"),
+    );
+    let (status, body) = post_responses(
+        &fixture,
+        json!({
+            "model": PARENT_MODEL, "input":"Explain.", "tools":[{"type":"image_generation"}]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let requests = fixture.parent_requests.lock();
+    assert_eq!(requests.len(), 1);
+    let tools = requests[0]["tools"].as_array().unwrap();
+    assert!(!tools.iter().any(|t| t["type"] == "image_generation"));
+    assert_eq!(
+        generated_tools(&requests[0])[0]["parameters"]["properties"]["model"]["enum"],
+        json!(["local-speech"])
+    );
+    assert!(fixture.generation_requests.lock().is_empty());
+}
+
+#[tokio::test]
+async fn unknown_and_forced_native_image_generation_never_use_platform_substitution() {
+    let fixture = generation_http_fixture(false, true, true).await;
+    let (standard, codex) = fixture.targets().await;
+    let vendor = crate::plugin::test_support::install_test_fixture_vendor(
+        &fixture.gateway,
+        "capability-multi",
+    )
+    .await
+    .unwrap();
+    let provider = fixture
+        .gateway
+        .storage
+        .providers()
+        .create(CreateProviderRecord {
+            name: "Undeclared encoder".into(),
+            vendor: Some(vendor),
+            protocol: "open-responses".into(),
+            base_url: fixture.base_url.clone(),
+            preset_key: None,
+            channel: Some("default".into()),
+            models_source: None,
+            static_models: None,
+            api_key: "fixture".into(),
+            adapter_credentials: "{}".into(),
+            vendor_options: "{}".into(),
+            auth_mode: "apikey".into(),
+            proxy_mode: "none".into(),
+        })
+        .await
+        .unwrap();
+    fixture.gateway.admin().create_manual_provider_model(&provider.id, "unknown", crate::provider_models::CreateManualProviderModel {
+        metadata: json!({"capabilities":["infer","media_image"], "modalities":{"input":["text","image"], "output":["text","image"]}}),
+        template_id: None,
+    }).await.unwrap();
+    let unknown = CreateTarget {
+        provider_id: provider.id,
+        model: "unknown".into(),
+        ..codex.clone()
+    };
+    let mut native =
+        json!({"model":PARENT_MODEL,"input":"draw", "tools":[{"type":"image_generation"}]});
+    fixture.use_targets(vec![unknown.clone()]).await;
+    let (status, error) = post_responses(&fixture, native.clone()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    assert_eq!(
+        error["error"]["code"],
+        "native_image_generation_unsupported"
+    );
+    fixture.use_targets(vec![codex.clone()]).await;
+    for choice in [json!("required"), json!({"type":"image_generation"})] {
+        native["tool_choice"] = choice;
+        let (status, error) = post_responses(&fixture, native.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+        assert_eq!(
+            error["error"]["code"],
+            "native_image_generation_unsupported"
+        );
+    }
+    assert!(fixture.parent_requests.lock().is_empty());
+    fixture.use_targets(vec![unknown, codex, standard]).await;
+    let (status, body) = post_responses(&fixture, native).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let requests = fixture.parent_requests.lock();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["tool_choice"]["type"], "image_generation");
+    assert!(generated_tools(&requests[0]).is_empty());
+    assert!(fixture.generation_requests.lock().is_empty());
+}
+
+#[tokio::test]
+async fn incompatible_fallback_does_not_hide_native_image_upstream_failure() {
+    let fixture = generation_http_fixture(false, true, true).await;
+    let (standard, codex) = fixture.targets().await;
+    fixture.use_targets(vec![standard, codex]).await;
+    fixture.fail_first_parent.store(true, Ordering::Relaxed);
+    let (status, body) = post_responses(
+        &fixture,
+        json!({
+            "model":PARENT_MODEL, "input":"draw", "tools":[{"type":"image_generation"}],
+            "tool_choice":{"type":"image_generation"}
+        }),
+    )
+    .await;
+    assert!(status.is_server_error(), "{status}: {body}");
+    assert_eq!(fixture.parent_requests.lock().len(), 1);
+    assert!(fixture.generation_requests.lock().is_empty());
 }

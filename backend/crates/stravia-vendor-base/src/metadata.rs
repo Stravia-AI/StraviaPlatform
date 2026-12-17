@@ -296,8 +296,8 @@ pub(crate) fn descriptor(vendor_id: &str) -> Option<ProviderDescriptor> {
         "minimax-cn-coding-plan" => monitored_vendor(
             "MiniMax CN Coding Plan",
             "anthropic-messages",
-            "https://api.minimaxi.com/anthropic/v1",
-            &["api.minimaxi.com", "www.minimaxi.com"],
+            "https://api.minimax.cn/anthropic/v1",
+            &["api.minimax.cn", "api.minimaxi.com"],
         ),
         "wafer.ai" => monitored_vendor(
             "Wafer AI",
@@ -352,6 +352,9 @@ pub(crate) fn descriptor(vendor_id: &str) -> Option<ProviderDescriptor> {
     Some(ProviderDescriptor {
         provider_id: vendor_id.to_owned(),
         icon_svg: None,
+        image_reference_limits: Default::default(),
+        default_image_reference_limit: None,
+        supports_transparent_image_background: false,
         catalog_id: CATALOG_VENDOR_IDS
             .contains(&vendor_id)
             .then(|| vendor_id.to_owned()),
@@ -479,6 +482,9 @@ pub(crate) fn compatible_catalog_descriptor(
     ProviderDescriptor {
         provider_id: id.to_owned(),
         icon_svg: None,
+        image_reference_limits: Default::default(),
+        default_image_reference_limit: None,
+        supports_transparent_image_background: false,
         catalog_id: Some(id.to_owned()),
         display_name: name.to_owned(),
         description: Some(format!("Built-in {name} vendor component")),

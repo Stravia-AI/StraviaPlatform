@@ -4,7 +4,7 @@ use super::*;
 use crate::provider_models::{ModelCost, PriceComponents};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CanonicalModelIdentity {
+pub struct CanonicalModelIdentity {
     pub id: String,
     pub name: String,
 }
@@ -12,7 +12,7 @@ pub(crate) struct CanonicalModelIdentity {
 /// 预建的 O(1) 规范模型匹配索引，复用 `match_canonical` 的四级严格-回退语义。
 /// 冲突键以 `None` 占位，保证遇歧义时立即停止而不误合并。
 #[derive(Debug, Clone, Default)]
-pub(crate) struct CanonicalModelIndex {
+pub struct CanonicalModelIndex {
     exact: HashMap<String, CanonicalModelIdentity>,
     unique_leaf: HashMap<String, Option<CanonicalModelIdentity>>,
     unique_normalized_leaf: HashMap<String, Option<CanonicalModelIdentity>>,
@@ -60,7 +60,7 @@ impl CanonicalModelIndex {
     }
 
     /// 解析模型对应的规范模型身份：显式 `canonical_id` 优先，否则按四级规则匹配。
-    pub(crate) fn resolve(
+    pub fn resolve(
         &self,
         model_id: &str,
         name: Option<&str>,
@@ -85,7 +85,7 @@ impl CanonicalModelIndex {
         self.match_canonical(model_id, name).cloned()
     }
 
-    pub(crate) fn match_canonical(
+    pub fn match_canonical(
         &self,
         model_id: &str,
         name: Option<&str>,
@@ -135,17 +135,17 @@ fn canonical_leaf(id: &str) -> &str {
     id.rsplit('/').next().unwrap_or(id)
 }
 
-pub(crate) struct OfficialPriceIdentity {
+pub struct OfficialPriceIdentity {
     pub provider_id: String,
     canonical_id: String,
 }
 
 impl ProviderCatalog {
-    pub(crate) async fn canonical_index(&self) -> Arc<CanonicalModelIndex> {
+    pub async fn canonical_index(&self) -> Arc<CanonicalModelIndex> {
         Arc::clone(&self.snapshot.read().await.canonical_index)
     }
 
-    pub(crate) async fn official_price_identity(
+    pub async fn official_price_identity(
         &self,
         model_id: &str,
         name: Option<&str>,
@@ -176,7 +176,7 @@ impl ProviderCatalog {
 }
 
 impl OfficialPriceIdentity {
-    pub(crate) fn model<'a>(&self, scope: &'a CatalogProviderScope) -> Option<&'a Value> {
+    pub fn model<'a>(&self, scope: &'a CatalogProviderScope) -> Option<&'a Value> {
         let (_, upstream_id) = self.canonical_id.split_once('/')?;
         let compatible = |model: &&CatalogModelSource| {
             model
@@ -335,7 +335,7 @@ fn same_price_name(left: &str, right: &str) -> bool {
     }
 }
 
-pub(crate) fn has_model_prices(cost: &ModelCost) -> bool {
+pub fn has_model_prices(cost: &ModelCost) -> bool {
     fn has_prices(prices: &PriceComponents) -> bool {
         [
             prices.input,

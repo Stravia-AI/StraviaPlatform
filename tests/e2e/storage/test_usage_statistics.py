@@ -20,6 +20,7 @@ import pytest
 
 from tests.common.observation_contents import input_text
 from tests.common.helpers import (
+    create_scoped_project,
     find_free_port, http_request, initialize_server, minimal_mock_provider,
     start_stravia_server, stop_stravia_server, upload_artifact, wait_for_setup_token, wait_until_ready,
 )
@@ -386,7 +387,7 @@ def route_with_targets(env, model, targets):
     route_id = body["data"]["id"]
     status, body = http_request(
         "POST", f"{env['admin']}/api/v1/api-keys",
-        payload={"name": f"{model}-key", "model_ids": [route_id]},
+        payload={"name": f"{model}-key", "project_id": create_scoped_project(env["admin"], env["auth"], [route_id])},
         headers=env["auth"],
     )
     assert status == 200, body
@@ -425,7 +426,6 @@ def age_observations(env):
         (f"UPDATE interaction_observations SET last_active_at={placeholder}", (old,)),
         (f"UPDATE inference_run_observations SET last_active_at={placeholder}", (old,)),
         (f"UPDATE rejected_request_observations SET occurred_at={placeholder}", (old,)),
-        (f"UPDATE observation_events SET occurred_at={placeholder}", (old,)),
     ])
 
 
@@ -1099,6 +1099,10 @@ def test_no_eligible_target_and_quota_suspension_fail_without_upstream_attempts(
     quota_model = "usage-quota-suspended"
     _, quota_key = _create_route(env, quota_model, retry_budget=0)
     suspend_provider_allowance(env, provider_id(env, f"{quota_model}-provider"))
+    # SQL 直写不会刷新 SQLite 的停供快照。清理前一场景的 Provider，经管理 API 使路由缓存失效。
+    for resource in (f"models/{no_target_model}", f"providers/{disabled}"):
+        status, body = http_request("DELETE", f"{env['admin']}/api/v1/{resource}", headers=env["auth"])
+        assert status == 200, body
     status, body = _proxy(env, quota_key, quota_model, [{"role": "user", "content": "quota"}])
     assert status == 429, body
 
@@ -1219,9 +1223,9 @@ def test_capability_upstream_failure_counts_as_upstream_error(usage_env):
         status, body = http_request(
             "POST", f"{env['admin']}/api/v1/api-keys",
             payload={
-                "name": "usage-capability-key", "model_ids": [vision_route],
-                "mcp_access_enabled": True, "transparent_injection_enabled": True,
-                "transparent_injections": ["media_understanding"],
+                "name": "usage-capability-key",
+                "project_id": create_scoped_project(env["admin"], env["auth"], [vision_route]),
+                "transparent_injection_enabled": True,
             },
             headers=env["auth"],
         )

@@ -15,6 +15,72 @@ pub(super) fn is_retryable_same_target_status(status: u16) -> bool {
     matches!(status, 408 | 429 | 500 | 502 | 503 | 529)
 }
 
+/// 只把超过首 Token 窗口的上游限流/额度信号转换为模型暂停；其他 Retry-After 仍走冷却策略。
+fn model_allowance_retry_after(
+    target: &crate::router::selector::SelectedTarget,
+    kind: Option<&stravia_runtime_contract::protocol::ir::AiErrorKind>,
+    status: Option<u16>,
+    retry_after: Option<std::time::Duration>,
+) -> Option<std::time::Duration> {
+    use stravia_runtime_contract::protocol::ir::AiErrorKind;
+
+    retry_after.filter(|&delay| {
+        target.provider_id().is_some()
+            && (status == Some(429)
+                || matches!(
+                    kind,
+                    Some(AiErrorKind::QuotaExceeded | AiErrorKind::RateLimitError)
+                ))
+            && crate::router::selector::retry_after_exceeds_first_token(target, delay)
+    })
+}
+
+/// 返回是否已持久化暂停；写失败保留原始上游错误并沿用原冷却策略。
+async fn suspend_model_allowance(
+    gateway: &crate::Gateway,
+    target: &crate::router::selector::SelectedTarget,
+    delay: std::time::Duration,
+) -> bool {
+    let Some((provider_id, model_id)) = target.destination.as_provider() else {
+        return false;
+    };
+    let now = chrono::Utc::now();
+    let observed_at = now.timestamp_micros();
+    let delay_micros = i64::try_from(delay.as_nanos().div_ceil(1_000)).unwrap_or(i64::MAX);
+    let until_ms = observed_at
+        .saturating_add(delay_micros)
+        .saturating_add(999)
+        .div_euclid(1_000)
+        .min(chrono::DateTime::<chrono::Utc>::MAX_UTC.timestamp_millis());
+    let result = async {
+        // 清单上的精确 ID 是暂停身份：同一模型的不同 Route 可使用宽松匹配名称。
+        let model = gateway
+            .storage
+            .provider_models()
+            .find(provider_id.as_str(), model_id.as_str())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("Provider Model no longer exists"))?;
+        gateway
+            .storage
+            .providers()
+            .record_model_allowance_suspension(
+                provider_id.as_str(),
+                &model.model_id,
+                observed_at,
+                until_ms,
+            )
+            .await
+    }
+    .await;
+    match result {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(%provider_id, %model_id, %error, "failed to suspend upstream model allowance");
+            false
+        }
+    }
+}
+
 /// Whether a Route purpose permits this operation.
 pub(crate) fn route_purpose_supports_capability(
     purpose: crate::db::models::RoutePurpose,
@@ -72,7 +138,7 @@ mod route_purpose_tests {
 }
 
 /// Static capability eligibility shared by route validation and the final send gate.
-pub(crate) fn validate_target_capability(
+pub fn validate_target_capability(
     channel: &stravia_vendor_sdk::ChannelDescriptor,
     model_id: &str,
     model: Option<&crate::provider_models::ProviderModelRecord>,
@@ -135,9 +201,9 @@ use crate::interaction_observation::RunObserver;
 use stravia_runtime_contract::CancellationToken;
 use stravia_runtime_contract::Deadline;
 use stravia_runtime_contract::Principal;
-use stravia_runtime_contract::hook::RouteContext;
+use stravia_runtime_contract::hook::{GenerateExposureScope, ReadExposureScope, RouteContext};
 use stravia_runtime_contract::protocol::ir::AiRequest;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 use stravia_runtime_contract::protocol::ir::{AiResponse, AiStreamDelta};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -184,7 +250,57 @@ pub(crate) fn new_tool_feedback_alias() -> String {
     )
 }
 
+/// 从恢复继承后的客户端请求提取，不从改写后的隐藏轮次反推。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NativeImageIntent {
+    Absent,
+    Optional,
+    Forced,
+}
+
+impl NativeImageIntent {
+    pub(crate) fn from_request(request: &AiRequest) -> Self {
+        use stravia_runtime_contract::protocol::ir::{NativeToolKind, ToolChoice};
+        if matches!(
+            request.tool_choice,
+            Some(ToolChoice::Native(NativeToolKind::ImageGeneration))
+        ) {
+            Self::Forced
+        } else if stravia_protocol_codec::codec::open_responses::hosted_image_generation_requested(
+            request,
+        ) {
+            if matches!(request.tool_choice, Some(ToolChoice::Required))
+                && request.tools.as_ref().is_none_or(Vec::is_empty)
+                && request.parameters.native_tools.iter().all(|tool| {
+                    matches!(
+                        tool,
+                        stravia_runtime_contract::protocol::ir::NativeTool::ImageGeneration(_)
+                    )
+                })
+            {
+                Self::Forced
+            } else {
+                Self::Optional
+            }
+        } else {
+            Self::Absent
+        }
+    }
+}
+
+/// 仅客户端推理携带；不写入可继承参数或 Vendor metadata。
+pub(crate) struct ClientToolPlan {
+    pub read: ReadExposureScope,
+    /// Hook 授权的完整候选列表；每次尝试按实际出口独立投影。
+    pub generation_models: Option<Arc<crate::media_generation::config::AvailableGenerationModels>>,
+    pub generate_declared: bool,
+    pub native_image: NativeImageIntent,
+    pub activity_title: bool,
+}
+
+/// 模型轮次输入。客户端工具计划在同一轮所有目标尝试间共享。
 pub struct TurnInput {
+    pub(crate) client_tools: Option<ClientToolPlan>,
     /// Offered only by an enclosing loop that can handle an error-only tool result.
     pub(crate) tool_feedback_alias: Option<String>,
     pub purpose: ModelTurnPurpose,
@@ -211,6 +327,7 @@ impl TurnInput {
         let mut request = request.into();
         Arc::make_mut(&mut request).normalize_parameters();
         Self {
+            client_tools: None,
             tool_feedback_alias: None,
             purpose: ModelTurnPurpose::Generation,
             principal,
@@ -424,7 +541,9 @@ impl TargetIdentity {
     }
 }
 
+/// 已选定 Target 的模型轮次；执行范围对应最终提供给该 Target 的工具。
 pub struct ModelTurn {
+    pub(crate) generate_scope: GenerateExposureScope,
     pub(crate) tool_feedback_enabled: bool,
     pub(crate) model_turn_id: String,
     pub(crate) provider_request: Arc<AiRequest>,
@@ -435,7 +554,7 @@ pub struct ModelTurn {
 }
 
 impl ModelTurn {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn in_memory(
         route: RouteContext,
         request: AiRequest,
@@ -443,8 +562,11 @@ impl ModelTurn {
     ) -> Self {
         let events = events.into_iter().collect::<Vec<_>>();
         Self {
+            generate_scope: GenerateExposureScope::default(),
             tool_feedback_enabled: false,
-            model_turn_id: stravia_runtime_contract::identifier::new_id(),
+            model_turn_id: stravia_runtime_contract::identifier::new_type_id(
+                stravia_runtime_contract::identifier::prefix::TRN,
+            ),
             target: TargetIdentity {
                 actual_model: request.model.clone(),
                 provider_id: route.provider_id.clone(),
@@ -484,17 +606,17 @@ pub(crate) fn unreachable_executor() -> Arc<dyn ModelTurnExecutor> {
     Arc::new(UnreachableModelTurnExecutor)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Clone)]
-pub(crate) struct InMemoryModelTurnExecutor {
+pub struct InMemoryModelTurnExecutor {
     responses:
         Arc<parking_lot::Mutex<std::collections::VecDeque<Result<AiResponse, ModelTurnError>>>>,
     requests: Arc<parking_lot::Mutex<Vec<AiRequest>>>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl InMemoryModelTurnExecutor {
-    pub(crate) fn scripted(responses: impl IntoIterator<Item = AiResponse>) -> Self {
+    pub fn scripted(responses: impl IntoIterator<Item = AiResponse>) -> Self {
         Self {
             responses: Arc::new(parking_lot::Mutex::new(
                 responses.into_iter().map(Ok).collect(),
@@ -503,12 +625,12 @@ impl InMemoryModelTurnExecutor {
         }
     }
 
-    pub(crate) fn requests(&self) -> Vec<AiRequest> {
+    pub fn requests(&self) -> Vec<AiRequest> {
         self.requests.lock().clone()
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[async_trait]
 impl ModelTurnExecutor for InMemoryModelTurnExecutor {
     async fn execute(&self, input: TurnInput) -> Result<ModelTurn, ModelTurnError> {

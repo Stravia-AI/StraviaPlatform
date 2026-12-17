@@ -3,7 +3,7 @@
 Row counts, encoded payload bytes and on-disk bytes are taken from one
 snapshot-consistent read transaction (`protocol_history_audit._connect`). The
 baseline layout (`turn_contents` + per-event payload) and the ADR-0089 layout
-(`contents`, `observation_blocks`, reference tables) are both described by the
+(`contents`, `observation_events`, ordered references) are both described by the
 same table/column probe; only tables and columns that exist are reported, so a
 missing ADR-0089 table is never counted as zero.
 """
@@ -21,7 +21,7 @@ PAYLOAD_COLUMNS = (
     ("history_markers", "segment_payload"),
     ("observation_events", "payload"),
     ("observation_events", "attrs"),
-    ("observation_blocks", "envelope"),
+    ("observation_events", "envelope"),
 )
 
 

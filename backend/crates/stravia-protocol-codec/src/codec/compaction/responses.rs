@@ -99,12 +99,21 @@ pub fn parse_responses_compaction_stream(body: &[u8]) -> anyhow::Result<NativeCo
         "Responses compaction stream ended without a completed terminal response"
     );
     let response = accumulator.into_ai_response();
+    let compaction_items: Vec<_> = response
+        .items
+        .iter()
+        .filter(|item| item.is_compaction())
+        .collect();
     anyhow::ensure!(
-        response.items.len() == 1 && response.items[0].is_compaction(),
+        compaction_items.len() == 1
+            && response
+                .items
+                .iter()
+                .all(|item| item.is_compaction() || item.is_configuration_update()),
         "Responses compaction requires exactly one native state"
     );
     let stravia_runtime_contract::protocol::ir::MessageContent::Blocks(blocks) =
-        &response.items[0].content
+        &compaction_items[0].content
     else {
         unreachable!("canonical compaction item");
     };

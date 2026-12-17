@@ -16,17 +16,7 @@ export function isAnyMediaGenerationEnabled(view: MediaGenerationConfigView | Me
   return config.image.enabled || config.speech.enabled
 }
 
-export function isCapabilityConfigurationValid(
-  capability: MediaGenerationCapabilityConfig,
-  validation: MediaGenerationValidation | undefined,
-): boolean {
-  return Boolean(validation?.valid && capability.route_id)
-}
-
-/**
- * 关闭已启用子能力始终允许（即便当前保存的路由已失效）；
- * 启用子能力必须已有通过验证的已保存路由。
- */
+/** Turning off is always allowed; turning on requires server-confirmed eligible models. */
 export function canToggleCapability(
   capability: MediaGenerationCapabilityConfig,
   validation: MediaGenerationValidation | undefined,
@@ -34,40 +24,33 @@ export function canToggleCapability(
 ): boolean {
   if (nextEnabled === capability.enabled) return false
   if (!nextEnabled) return true
-  return isCapabilityConfigurationValid(capability, validation)
+  return validation?.valid === true
 }
 
-/** 未选择路由且处于关闭状态属于普通未配置，不显示异常提示；已绑定或已启用但无效时才需要就地告警。 */
+/** Missing candidates need an alert only when the capability is enabled. */
 export function hasActionableValidationIssue(
   capability: MediaGenerationCapabilityConfig,
   validation: MediaGenerationValidation | undefined,
 ): boolean {
   if (!validation || validation.valid) return false
-  return Boolean(capability.route_id || capability.enabled)
+  return capability.enabled
 }
 
+/** Produces an enabled-only update without changing the sibling capability. */
 export function withCapabilityEnabled(
   config: MediaGenerationConfig,
   kind: MediaGenerationKind,
   enabled: boolean,
 ): MediaGenerationConfig {
-  return { ...config, [kind]: { ...config[kind], enabled } }
-}
-
-export function withCapabilityRoute(
-  config: MediaGenerationConfig,
-  kind: MediaGenerationKind,
-  routeId: string | null,
-): MediaGenerationConfig {
-  return { ...config, [kind]: { enabled: config[kind].enabled && Boolean(routeId), route_id: routeId } }
+  return { ...config, [kind]: { enabled } }
 }
 
 function localizeKindCode(kind: MediaGenerationKind, code: string, locale: Locale): string | null {
   const options = { locale }
   if (kind === 'image') {
     switch (code) {
-      case 'media_generation_route_missing':
-        return m.media_generation_image_route_required({}, options)
+      case 'media_generation_no_eligible_routes':
+        return m.media_generation_image_no_eligible_routes({}, options)
       case 'media_generation_route_disabled':
         return m.media_generation_image_route_disabled({}, options)
       case 'media_generation_route_purpose_mismatch':
@@ -85,8 +68,8 @@ function localizeKindCode(kind: MediaGenerationKind, code: string, locale: Local
     }
   }
   switch (code) {
-    case 'media_generation_route_missing':
-      return m.media_generation_speech_route_required({}, options)
+    case 'media_generation_no_eligible_routes':
+      return m.media_generation_speech_no_eligible_routes({}, options)
     case 'media_generation_route_disabled':
       return m.media_generation_speech_route_disabled({}, options)
     case 'media_generation_route_purpose_mismatch':
@@ -104,6 +87,7 @@ function localizeKindCode(kind: MediaGenerationKind, code: string, locale: Local
   }
 }
 
+/** Localizes candidate validation or execution errors for the selected media kind. */
 export function localizeMediaGenerationValidation(
   kind: MediaGenerationKind,
   validation: MediaGenerationValidation | undefined,
@@ -116,6 +100,7 @@ export function localizeMediaGenerationValidation(
   return localizeBackendErrorMessage({ code: validation.code, message: validation.message ?? undefined }, locale)
 }
 
+/** Localizes a failed capability save, preserving unknown backend error details. */
 export function localizeMediaGenerationError(
   kind: MediaGenerationKind,
   error: unknown,
@@ -140,48 +125,39 @@ export interface MediaGenerationSectionStateInput {
   locale?: Locale
 }
 
+/** Display state never treats unloaded, failed, or empty candidate queries as available. */
 export interface MediaGenerationSectionState {
-  savedConfigurationValid: boolean
   toggleDisabled: boolean
   enableDescription: string | undefined
   validationMessage: string
   showValidationAlert: boolean
-  validationAlertVariant: 'destructive' | 'warning'
-  showEmptyRoutesDescription: boolean
-  showAddModelLink: boolean
-  comboboxDisabled: boolean
 }
 
+/** Combines server validation and current candidate loading state without changing saved enablement. */
 export function deriveMediaGenerationSectionState(
   input: MediaGenerationSectionStateInput,
 ): MediaGenerationSectionState {
   const { kind, capability, validation, eligibleRoutesLoaded, eligibleRoutesError, eligibleRouteCount, busy } = input
   const locale = input.locale ?? getLocale()
-  const savedRouteId = capability.route_id ?? null
-  const savedConfigurationValid = isCapabilityConfigurationValid(capability, validation)
-  const toggleDisabled = busy || (!capability.enabled && !savedConfigurationValid)
+  const candidatesAvailable = eligibleRoutesLoaded && !eligibleRoutesError && eligibleRouteCount > 0
+  const canEnable = validation.valid && candidatesAvailable
   const validationMessage = localizeMediaGenerationValidation(kind, validation, locale)
-  const showValidationAlert = hasActionableValidationIssue(capability, validation) && Boolean(validationMessage)
-  const emptyCandidates = eligibleRoutesLoaded && eligibleRouteCount === 0
-
   let enableDescription: string | undefined
-  if (!capability.enabled && !savedConfigurationValid) {
-    enableDescription = savedRouteId
-      ? m.common_enable_requires_saved_settings({}, { locale })
-      : kind === 'image'
-        ? m.media_generation_image_route_required({}, { locale })
-        : m.media_generation_speech_route_required({}, { locale })
+  if (!capability.enabled && !canEnable) {
+    enableDescription = eligibleRoutesError
+      ? kind === 'image'
+        ? m.media_generation_image_routes_not_loaded({}, { locale })
+        : m.media_generation_speech_routes_not_loaded({}, { locale })
+      : !eligibleRoutesLoaded
+        ? m.media_generation_routes_loading({}, { locale })
+        : kind === 'image'
+          ? m.media_generation_image_enable_prerequisite({}, { locale })
+          : m.media_generation_speech_enable_prerequisite({}, { locale })
   }
-
   return {
-    savedConfigurationValid,
-    toggleDisabled,
+    toggleDisabled: busy || (!capability.enabled && !canEnable),
     enableDescription,
     validationMessage,
-    showValidationAlert,
-    validationAlertVariant: capability.enabled ? 'destructive' : 'warning',
-    showEmptyRoutesDescription: emptyCandidates && !savedRouteId,
-    showAddModelLink: emptyCandidates,
-    comboboxDisabled: busy || eligibleRoutesError || eligibleRouteCount === 0,
+    showValidationAlert: hasActionableValidationIssue(capability, validation) && Boolean(validationMessage),
   }
 }

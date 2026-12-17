@@ -47,7 +47,7 @@ interface Props {
   /** 供应商显示名；只复述「供应商 + label」的插件说明不会显示。 */
   vendorName?: string
   disabled?: boolean
-  onChanged?: () => void
+  onChanged?: (fieldKeys: readonly string[]) => void
 }
 
 let {
@@ -85,9 +85,9 @@ const generatorController = new ProviderConfigGroupGeneratorController({
   getLocale: () => localeState.current,
   getValues: () => values,
   getGroupFields: (groupId) => groups.find((group) => group.id === groupId)?.fields,
-  applyValues: (nextValues) => {
+  applyValues: (nextValues, appliedKeys) => {
     values = nextValues
-    onChanged?.()
+    onChanged?.(appliedKeys)
   },
   onSuccess: (_groupId, _appliedKeys, fallbackApplied) => {
     if (fallbackApplied) toast.warning(m.provider_config_group_generated_fallback())
@@ -148,7 +148,7 @@ function stringValue(field: VendorConfigField): string {
 function setValue(field: VendorConfigField, value: unknown): void {
   if (field.group) generatorController.clearError(field.group)
   values = { ...values, [field.key]: value }
-  onChanged?.()
+  onChanged?.([field.key])
 }
 
 function setText(field: VendorConfigField, value: string): void {

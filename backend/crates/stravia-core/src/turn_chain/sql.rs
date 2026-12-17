@@ -1,3 +1,5 @@
+mod sqlite_batch;
+
 use super::*;
 
 use std::collections::HashMap;
@@ -7,6 +9,7 @@ use std::collections::HashMap;
 #[derive(Clone)]
 pub struct SqlTurnChainStore {
     pub(super) backend: Backend,
+    sqlite_groups: std::sync::Arc<sqlite_batch::Groups>,
     pub(super) retention: crate::history_retention::HistoryRetention,
 }
 
@@ -14,6 +17,76 @@ pub struct SqlTurnChainStore {
 pub(super) enum Backend {
     Sqlite(SqlitePool),
     Postgres(PgPool),
+}
+
+// 短列表直接使用行值 IN。长列表展开成 OR 容易命中低选择性索引，且每种长度都
+// 需要单独规划。按去重后的 (指纹,长度) 驱动点查，避免重复项复制候选。
+const PG_PREFIX_BATCH: usize = 16;
+type PrefixRows = Vec<(String, i64, i64)>;
+type ProjectionQuery = stravia_runtime_contract::turn_chain::ReusablePrefixProjectionQuery;
+
+enum PrefixLookup<'a> {
+    Exact(&'a ReusablePrefixQuery),
+    Projection(&'a ProjectionQuery),
+}
+
+async fn postgres_prefix_batch(
+    pool: &PgPool,
+    principal: &str,
+    kind: TurnNodeKind,
+    namespace: &str,
+    lookup: PrefixLookup<'_>,
+) -> Result<PrefixRows, sqlx::Error> {
+    let pairs = match lookup {
+        PrefixLookup::Exact(query) => &query.fingerprints,
+        PrefixLookup::Projection(query) => &query.context_fingerprints,
+    };
+    let (hashes, lengths): (Vec<_>, Vec<_>) = pairs
+        .iter()
+        .map(|(hash, n)| (hash.as_str(), i64::from(*n)))
+        .unzip();
+    let mut sql = sqlx::QueryBuilder::<sqlx::Postgres>::new(
+        "SELECT q.id,q.prefix_item_count,q.prefix_completed_at FROM (SELECT DISTINCT * FROM unnest(",
+    );
+    sql.push_bind(hashes).push("::text[],").push_bind(lengths).push("::bigint[]) AS p(hash,items)) u \
+        CROSS JOIN LATERAL (SELECT n.id,n.prefix_item_count,n.prefix_completed_at FROM turn_nodes n \
+        WHERE n.scope_id=(SELECT id FROM content_scopes WHERE principal=")
+        .push_bind(principal).push(") AND n.kind=").push_bind(kind.as_str())
+        .push(" AND n.prefix_namespace=").push_bind(namespace)
+        .push(" AND n.prefix_item_count=u.items AND NOT EXISTS(SELECT 1 FROM turn_node_retention r \
+            WHERE r.node_pk=n.node_pk AND r.deleting)");
+    match lookup {
+        PrefixLookup::Projection(query) => {
+            sql.push(" AND n.prefix_projection_version=")
+                .push_bind(i64::from(query.version))
+                .push(" AND n.prefix_controls_fingerprint=")
+                .push_bind(&query.controls_fingerprint)
+                .push(" AND n.prefix_context_fingerprint=u.hash");
+        }
+        PrefixLookup::Exact(query) => {
+            sql.push(" AND n.prefix_fingerprint=u.hash");
+            if let Some(proof) = query
+                .projection
+                .as_ref()
+                .filter(|p| p.version == REUSABLE_PREFIX_PROJECTION_VERSION)
+            {
+                let (hashes, lengths): (Vec<_>, Vec<_>) = proof
+                    .context_fingerprints
+                    .iter()
+                    .map(|(hash, n)| (hash.as_str(), i64::from(*n)))
+                    .unzip();
+                sql.push(" AND (n.prefix_projection_version IS NULL OR n.prefix_projection_version<>")
+                    .push_bind(i64::from(proof.version))
+                    .push(" OR n.prefix_controls_fingerprint IS NULL OR n.prefix_context_fingerprint IS NULL OR (n.prefix_controls_fingerprint=")
+                    .push_bind(&proof.controls_fingerprint)
+                    .push(" AND (n.prefix_context_fingerprint,n.prefix_item_count) IN (SELECT * FROM unnest(")
+                    .push_bind(hashes).push("::text[],").push_bind(lengths).push("::bigint[]))))");
+            }
+        }
+    }
+    // 保留参数化内层扫描；否则规划器可能拉平 JOIN，退回整段命名空间扫描。
+    sql.push(" OFFSET 0) q ORDER BY q.prefix_item_count DESC,q.prefix_completed_at DESC,q.id DESC");
+    sql.build_query_as().fetch_all(pool).await
 }
 
 fn storage(error: impl std::fmt::Display) -> TurnUnavailable {
@@ -24,73 +97,99 @@ fn commit_storage(error: impl std::fmt::Display) -> TurnCommitError {
     TurnCommitError::Storage(error.to_string())
 }
 
-/// 在同一事务内按 Principal 锁定依赖行；SQLite 由 `BEGIN IMMEDIATE` 串行化。
-async fn dependency_references_sqlite(
-    connection: &mut sqlx::SqliteConnection<'_>,
-    principal: &str,
-    table: &str,
-    column: &str,
-    references: &[String],
-) -> Result<Vec<String>, TurnCommitError> {
-    if references.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new("SELECT ");
-    query
-        .push(column)
-        .push(" FROM ")
-        .push(table)
-        .push(" WHERE principal=");
-    query
-        .push_bind(principal)
-        .push(" AND ")
-        .push(column)
-        .push(" IN (");
-    let mut list = query.separated(",");
-    for reference in references {
-        list.push_bind(reference);
-    }
-    list.push_unseparated(")");
-    query
-        .build_query_scalar::<String>()
-        .fetch_all(&mut *connection)
-        .await
-        .map_err(commit_storage)
+// 每个依赖批在一条语句内限定 Principal、按固定顺序锁行并登记引用。SQLite
+// 已持有 BEGIN IMMEDIATE。新节点的引用已去重，受信依赖可直接核对插入行数。
+macro_rules! link_dependencies {
+    ($name:ident, $db:ty, $conn:ty, $lock:literal) => {
+        async fn $name(
+            connection: &mut $conn,
+            node_pk: i64,
+            principal: &str,
+            markers: &[String],
+            mappings: &[String],
+            compactions: &[String],
+        ) -> Result<(), TurnCommitError> {
+            for (insert, select, filter, lock, references, required) in [
+                (
+                    "INSERT INTO turn_node_markers(node_pk,reference) SELECT ",
+                    ",reference FROM history_markers WHERE principal=",
+                    " AND reference IN (",
+                    concat!(" ORDER BY reference", $lock),
+                    markers,
+                    false,
+                ),
+                (
+                    "INSERT INTO turn_node_redaction_mappings(node_pk,reference) SELECT ",
+                    ",reference FROM reversible_redaction_mappings WHERE principal=",
+                    " AND reference IN (",
+                    concat!(" ORDER BY reference", $lock),
+                    mappings,
+                    true,
+                ),
+                (
+                    "INSERT INTO turn_node_compactions(node_pk,record_id) SELECT ",
+                    ",id FROM native_compactions WHERE principal=",
+                    " AND id IN (",
+                    concat!(" ORDER BY id", $lock),
+                    compactions,
+                    true,
+                ),
+            ] {
+                for chunk in references.chunks(400) {
+                    let mut query = sqlx::QueryBuilder::<$db>::new(insert);
+                    query.push_bind(node_pk).push(select).push_bind(principal);
+                    query.push(filter);
+                    let mut list = query.separated(",");
+                    for reference in chunk {
+                        list.push_bind(reference);
+                    }
+                    list.push_unseparated(")");
+                    query.push(lock);
+                    let inserted = query
+                        .build()
+                        .execute(&mut *connection)
+                        .await
+                        .map_err(commit_storage)?
+                        .rows_affected();
+                    if required && inserted != chunk.len() as u64 {
+                        return Err(TurnCommitError::DependencyUnavailable);
+                    }
+                }
+            }
+            Ok(())
+        }
+    };
+}
+link_dependencies!(
+    link_dependencies_sqlite,
+    sqlx::Sqlite,
+    sqlx::SqliteConnection<'_>,
+    ""
+);
+link_dependencies!(
+    link_dependencies_postgres,
+    sqlx::Postgres,
+    sqlx::PgConnection<'_>,
+    " FOR KEY SHARE"
+);
+
+macro_rules! insert_node {
+    () => {
+        "INSERT INTO turn_nodes(id,scope_id,kind,parent_pk,payload_version,created_at,\
+         prefix_namespace,prefix_fingerprint,prefix_item_count,prefix_completed_at,\
+         prefix_projection_version,prefix_controls_fingerprint,prefix_context_fingerprint) \
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) \
+         ON CONFLICT(id) DO NOTHING RETURNING node_pk"
+    };
 }
 
-async fn dependency_references_postgres(
-    connection: &mut sqlx::PgConnection<'_>,
-    principal: &str,
-    table: &str,
-    column: &str,
-    references: &[String],
-) -> Result<Vec<String>, TurnCommitError> {
-    if references.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut query = sqlx::QueryBuilder::<sqlx::Postgres>::new("SELECT ");
-    query
-        .push(column)
-        .push(" FROM ")
-        .push(table)
-        .push(" WHERE principal=");
-    query
-        .push_bind(principal)
-        .push(" AND ")
-        .push(column)
-        .push(" IN (");
-    let mut list = query.separated(",");
-    for reference in references {
-        list.push_bind(reference);
-    }
-    list.push_unseparated(") ORDER BY ");
-    query.push(column).push(" FOR KEY SHARE");
-    query
-        .build_query_scalar::<String>()
-        .fetch_all(&mut *connection)
-        .await
-        .map_err(commit_storage)
-}
+// 冲突时 RETURNING 为空，不会给旧节点写入载荷或重置其回收状态。
+const INSERT_NODE_POSTGRES: &str = concat!(
+    "WITH added AS (",
+    insert_node!(),
+    "), payload AS (INSERT INTO turn_node_payloads(node_pk,payload) SELECT node_pk,$14 FROM added) ",
+    "INSERT INTO turn_node_retention(node_pk,deleting) SELECT node_pk,FALSE FROM added RETURNING node_pk"
+);
 
 fn deadline_from_unix_millis(expires_at: i64, now: i64) -> std::time::Instant {
     let remaining =
@@ -164,6 +263,7 @@ impl SqlTurnChainStore {
         Self {
             backend: Backend::Sqlite(pool),
             retention,
+            sqlite_groups: Default::default(),
         }
     }
     pub(crate) fn postgres(
@@ -173,6 +273,7 @@ impl SqlTurnChainStore {
         Self {
             backend: Backend::Postgres(pool),
             retention,
+            sqlite_groups: Default::default(),
         }
     }
 
@@ -373,20 +474,28 @@ impl SqlTurnChainStore {
         .await
     }
 
-    pub(crate) async fn materialize_with_expiry_chain_filtered(
+    /// 先按完整父边校验归属、可见性和根节点，再决定是否只恢复头节点正文。
+    /// 返回的前缀覆盖头节点的直接父节点（含）及其全部祖先，期限仍取自头节点。
+    pub(crate) async fn materialize_with_expiry_chain_filtered<T>(
         &self,
         principal: &Principal,
         kind: TurnNodeKind,
         id: &TurnNodeId,
         plan: content::ChainSlotPlan,
-    ) -> Result<MaterializedTurnChain, TurnUnavailable> {
-        self.materialize_with_expiry_restore_filter(
-            principal,
-            kind,
-            id,
-            Some(content::RestoreFilter::Chain(plan)),
-        )
-        .await
+        cached_parent: impl FnOnce(&TurnNodeId) -> Option<T>,
+    ) -> Result<(MaterializedTurnChain, Option<T>), TurnUnavailable> {
+        let (mut nodes, expires_at) = self.load_stored_chain(principal, kind, id).await?;
+        let parent = nodes
+            .last()
+            .and_then(|node| node.parent_id.as_ref())
+            .and_then(cached_parent);
+        if parent.is_some() {
+            nodes.drain(..nodes.len() - 1);
+        }
+        let chain = self
+            .restore_stored_chain(nodes, expires_at, Some(content::RestoreFilter::Chain(plan)))
+            .await?;
+        Ok((chain, parent))
     }
 
     async fn materialize_with_expiry_restore_filter(
@@ -396,6 +505,16 @@ impl SqlTurnChainStore {
         id: &TurnNodeId,
         filter: Option<content::RestoreFilter>,
     ) -> Result<MaterializedTurnChain, TurnUnavailable> {
+        let (nodes, expires_at) = self.load_stored_chain(principal, kind, id).await?;
+        self.restore_stored_chain(nodes, expires_at, filter).await
+    }
+
+    async fn load_stored_chain(
+        &self,
+        principal: &Principal,
+        kind: TurnNodeKind,
+        id: &TurnNodeId,
+    ) -> Result<(Vec<content::StoredNode>, std::time::Instant), TurnUnavailable> {
         let rows = self.select_ancestors(principal, kind, id, None).await?;
         if rows.first().is_none_or(|row| row.parent_pk.is_some()) {
             return Err(TurnUnavailable::Unavailable);
@@ -410,6 +529,15 @@ impl SqlTurnChainStore {
             .into_iter()
             .map(|row| row.into_stored(kind))
             .collect::<Result<Vec<_>, _>>()?;
+        Ok((nodes, expires_at))
+    }
+
+    async fn restore_stored_chain(
+        &self,
+        nodes: Vec<content::StoredNode>,
+        expires_at: std::time::Instant,
+        filter: Option<content::RestoreFilter>,
+    ) -> Result<MaterializedTurnChain, TurnUnavailable> {
         let nodes = match &self.backend {
             Backend::Sqlite(pool) => {
                 content::restore_sqlite_context_filtered(
@@ -892,12 +1020,13 @@ impl SqlTurnChainStore {
     )]
     pub(crate) async fn commit_with_atomic_checkpoint(
         &self,
-        commit: TurnCommit,
+        mut commit: TurnCommit,
         inline_checkpoint: Option<InlineAtomicCheckpoint>,
     ) -> Result<TurnNodeId, TurnCommitError> {
         let principal = commit.principal.continuation_key();
         let now = chrono::Utc::now().timestamp_millis();
-        let mut encoded = tokio::task::spawn_blocking(move || content::encode(commit.payload))
+        let raw = commit.payload.take();
+        let mut encoded = tokio::task::spawn_blocking(move || content::encode(raw))
             .await
             .map_err(commit_storage)?
             .map_err(commit_storage)?;
@@ -916,130 +1045,137 @@ impl SqlTurnChainStore {
                     .map_err(commit_storage)?
                 }};
             }
-            let ids = match &self.backend {
-                Backend::Sqlite(pool) => hint!(pool, lookup_sqlite),
-                Backend::Postgres(pool) => hint!(pool, lookup_postgres),
+            let ids = if encoded.probe_before_encoding {
+                match &self.backend {
+                    Backend::Sqlite(pool) => hint!(pool, lookup_sqlite),
+                    Backend::Postgres(pool) => hint!(pool, lookup_postgres),
+                }
+            } else {
+                vec![None; encoded.contents.len()]
             };
             content::prepare_missing(&mut encoded.contents, &ids)
                 .await
                 .map_err(commit_storage)?;
         }
         // descriptor 不含数据库分配的 ID，编码和大正文压缩都在写协调之前完成。
-        let payload = std::mem::take(&mut encoded.payload);
+        for references in [
+            &mut commit.marker_references,
+            &mut commit.redaction_references,
+            &mut commit.compaction_record_ids,
+        ] {
+            references.sort_unstable();
+            references.dedup();
+        }
+        let mut prepared = PreparedTurn {
+            commit,
+            inline_checkpoint,
+            encoded,
+            principal,
+            now,
+        };
+        match &self.backend {
+            Backend::Sqlite(pool) => self.sqlite_groups.submit(pool, Box::new(prepared)).await,
+            Backend::Postgres(pool) => {
+                let mut tx = pool.begin_write().await.map_err(commit_storage)?;
+                prepared
+                    .write(CommitConnection::Postgres(&mut tx), false)
+                    .await?;
+                tx.commit().await.map_err(commit_storage)?;
+                Ok(prepared.commit.id)
+            }
+        }
+    }
+}
+
+struct PreparedTurn {
+    commit: TurnCommit,
+    inline_checkpoint: Option<InlineAtomicCheckpoint>,
+    encoded: content::Encoded,
+    principal: String,
+    now: i64,
+}
+
+enum CommitConnection<'a, 'c> {
+    Sqlite(&'a mut sqlx::SqliteConnection<'c>),
+    Postgres(&'a mut sqlx::PgConnection<'c>),
+}
+
+impl PreparedTurn {
+    async fn write(
+        &mut self,
+        connection: CommitConnection<'_, '_>,
+        preserve: bool,
+    ) -> Result<(), TurnCommitError> {
+        let commit = &self.commit;
+        let principal = self.principal.as_str();
         let prefix = commit.reusable_prefix.as_ref();
         let projection = prefix.and_then(|prefix| prefix.projection.as_ref());
-        let mut marker_references = commit.marker_references;
-        marker_references.sort_unstable();
-        marker_references.dedup();
-        let mut redaction_references = commit.redaction_references;
-        redaction_references.sort_unstable();
-        redaction_references.dedup();
-        let mut compaction_record_ids = commit.compaction_record_ids;
-        compaction_record_ids.sort_unstable();
-        compaction_record_ids.dedup();
         macro_rules! persist {
-            ($pool:expr, $lock:literal, $checkpoint_lock:literal, $inline_lock:literal, $inline_pg:expr, $lineage_lock:literal, $resolve_scope:path, $deps:ident, $put:ident, $apply_turns:path, $inline_ckpt:path) => {{
-                let mut transaction = $pool.begin_write().await.map_err(commit_storage)?;
+            ($conn:expr, $lock:literal, $checkpoint_lock:literal, $inline_lock:literal, $postgres:expr, $lineage_lock:literal, $checkpoint_share:literal, $resolve_scope:path, $deps:ident, $put:ident, $apply_turns:path, $inline_ckpt:path) => {{
+                let transaction = $conn;
                 if !$lock.is_empty() { sqlx::query($lock).execute(&mut *transaction).await.map_err(commit_storage)?; }
-                let duplicate: Option<i64> = sqlx::query_scalar(
-                    "SELECT node_pk FROM turn_nodes WHERE id=$1",
-                ).bind(commit.id.as_str())
-                    .fetch_optional(&mut *transaction).await.map_err(commit_storage)?;
-                if duplicate.is_some() { return Err(TurnCommitError::AlreadyExists); }
                 // 共享正文存储的 scope 协议：已有 scope 加 `FOR KEY SHARE`，防止清理方在提交前删除它。
-                let scope = $resolve_scope(&mut transaction, &principal)
+                let scope = $resolve_scope(transaction, principal)
                     .await.map_err(commit_storage)?;
                 // 祖先链只检查存在与 `deleting`；到期但未扫描的链仍可续接。
                 let parent_pk = match commit.parent_id.as_ref() {
                     Some(parent) => {
-                        let rows: Vec<(i64, i64, Option<i64>, i64)> = sqlx::query_as(
+                        // 一条父边至多到达一个根。UNION 终止损坏的环；只有到达同
+                        // scope、同 kind、未删除的根才返回 seed，不传输整条祖先链。
+                        let parent_pk: Option<i64> = sqlx::query_scalar(
                             "WITH RECURSIVE seed AS (\
-                             SELECT n.node_pk,n.parent_pk,n.scope_id FROM turn_nodes n \
-                             JOIN content_scopes s ON s.id=n.scope_id \
-                             WHERE n.id=$1 AND s.principal=$2 AND n.kind=$3 \
+                             SELECT n.node_pk,n.parent_pk FROM turn_nodes n \
+                             WHERE n.id=$1 AND n.scope_id=$2 AND n.kind=$3 \
                              AND NOT EXISTS(SELECT 1 FROM turn_node_retention r WHERE r.node_pk=n.node_pk AND r.deleting)\
-                             ), ancestors(node_pk,parent_pk,scope_id) AS (\
-                             SELECT node_pk,parent_pk,scope_id FROM seed UNION \
-                             SELECT n.node_pk,n.parent_pk,n.scope_id FROM ancestors a \
+                             ), ancestors(node_pk,parent_pk) AS (\
+                             SELECT node_pk,parent_pk FROM seed UNION \
+                             SELECT n.node_pk,n.parent_pk FROM ancestors a \
                              CROSS JOIN turn_nodes n \
-                             WHERE n.node_pk=a.parent_pk AND n.scope_id=a.scope_id AND n.kind=$3 \
+                             WHERE n.node_pk=a.parent_pk AND n.scope_id=$2 AND n.kind=$3 \
                              AND NOT EXISTS(SELECT 1 FROM turn_node_retention r WHERE r.node_pk=n.node_pk AND r.deleting)) \
-                             SELECT a.node_pk,a.scope_id,a.parent_pk,(SELECT node_pk FROM seed) FROM ancestors a",
-                        ).bind(parent.as_str()).bind(&principal).bind(commit.kind.as_str())
-                            .fetch_all(&mut *transaction).await.map_err(commit_storage)?;
-                        let mut roots = 0usize;
-                        for (_, scope_id, parent_pk, _) in &rows {
-                            if *scope_id != scope { return Err(TurnCommitError::ParentUnavailable); }
-                            roots += usize::from(parent_pk.is_none());
+                             SELECT node_pk FROM seed WHERE EXISTS(SELECT 1 FROM ancestors WHERE parent_pk IS NULL)",
+                        ).bind(parent.as_str()).bind(scope).bind(commit.kind.as_str())
+                            .fetch_optional(&mut *transaction).await.map_err(commit_storage)?;
+                        if parent_pk.is_none() {
+                            // 失败路径仍让重复 ID 优先于父节点缺失；正常提交由唯一键判重。
+                            let duplicate: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM turn_nodes WHERE id=$1)")
+                                .bind(commit.id.as_str()).fetch_one(&mut *transaction).await.map_err(commit_storage)?;
+                            return Err(if duplicate { TurnCommitError::AlreadyExists } else { TurnCommitError::ParentUnavailable });
                         }
-                        if roots != 1 || rows.is_empty() {
-                            return Err(TurnCommitError::ParentUnavailable);
-                        }
-                        Some(rows[0].3)
+                        parent_pk
                     }
                     None => None,
                 };
-                let node_pk: Option<i64> = sqlx::query_scalar(
-                    "INSERT INTO turn_nodes(id,scope_id,kind,parent_pk,payload_version,created_at,\
-                     prefix_namespace,prefix_fingerprint,prefix_item_count,prefix_completed_at,\
-                     prefix_projection_version,prefix_controls_fingerprint,prefix_context_fingerprint) \
-                     VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) \
-                     ON CONFLICT(id) DO NOTHING RETURNING node_pk",
+                let insert = sqlx::query_scalar::<_, i64>(
+                    if $postgres { INSERT_NODE_POSTGRES } else { insert_node!() },
                 ).bind(commit.id.as_str()).bind(scope).bind(commit.kind.as_str()).bind(parent_pk)
-                    .bind(i64::from(commit.payload_version)).bind(now)
+                    .bind(i64::from(commit.payload_version)).bind(self.now)
                     .bind(prefix.map(|prefix| prefix.namespace.as_str()))
                     .bind(prefix.map(|prefix| prefix.fingerprint.as_str()))
                     .bind(prefix.map(|prefix| i64::from(prefix.item_count)))
                     .bind(prefix.map(|prefix| prefix.completed_at))
                     .bind(projection.map(|proof| i64::from(proof.version)))
                     .bind(projection.map(|proof| proof.controls_fingerprint.as_str()))
-                    .bind(projection.map(|proof| proof.context_fingerprint.as_str()))
-                    .fetch_optional(&mut *transaction).await.map_err(commit_storage)?;
-                let node_pk = node_pk.ok_or(TurnCommitError::AlreadyExists)?;
-                sqlx::query("INSERT INTO turn_node_payloads(node_pk,payload) VALUES($1,$2)")
-                    .bind(node_pk).bind(payload).execute(&mut *transaction).await.map_err(commit_storage)?;
-                sqlx::query("INSERT INTO turn_node_retention(node_pk,deleting) VALUES($1,FALSE)")
-                    .bind(node_pk).execute(&mut *transaction).await.map_err(commit_storage)?;
-                // 依赖按 Principal 锁定后再写引用行：Marker 缺失只跳过，受信引用缺失即失败。
-                for references in marker_references.chunks(400) {
-                    let found = $deps(
-                        &mut transaction, &principal, "history_markers", "reference", references,
-                    ).await?;
-                    for reference in found {
-                        sqlx::query("INSERT INTO turn_node_markers(node_pk,reference) VALUES($1,$2) ON CONFLICT DO NOTHING")
-                            .bind(node_pk).bind(reference).execute(&mut *transaction).await.map_err(commit_storage)?;
-                    }
+                    .bind(projection.map(|proof| proof.context_fingerprint.as_str()));
+                let node_pk = if $postgres { insert.bind(std::mem::take(&mut self.encoded.payload)) } else { insert }
+                    .fetch_optional(&mut *transaction).await.map_err(commit_storage)?
+                    .ok_or(TurnCommitError::AlreadyExists)?;
+                if !$postgres {
+                    sqlx::query("INSERT INTO turn_node_payloads(node_pk,payload) VALUES($1,$2)")
+                        .bind(node_pk).bind(self.encoded.payload.as_slice()).execute(&mut *transaction).await.map_err(commit_storage)?;
+                    sqlx::query("INSERT INTO turn_node_retention(node_pk,deleting) VALUES($1,FALSE)")
+                        .bind(node_pk).execute(&mut *transaction).await.map_err(commit_storage)?;
                 }
-                for (table, column, references) in [
-                    ("reversible_redaction_mappings", "reference", &redaction_references),
-                    ("native_compactions", "id", &compaction_record_ids),
-                ] {
-                    for chunk in references.chunks(400) {
-                        let found = $deps(
-                            &mut transaction, &principal, table, column, chunk,
-                        ).await?;
-                        if found.len() != chunk.len() {
-                            return Err(TurnCommitError::DependencyUnavailable);
-                        }
-                        for reference in found {
-                            let sql = if table == "native_compactions" {
-                                "INSERT INTO turn_node_compactions(node_pk,record_id) VALUES($1,$2) ON CONFLICT DO NOTHING"
-                            } else {
-                                "INSERT INTO turn_node_redaction_mappings(node_pk,reference) VALUES($1,$2) ON CONFLICT DO NOTHING"
-                            };
-                            sqlx::query(sql)
-                                .bind(node_pk).bind(reference).execute(&mut *transaction).await.map_err(commit_storage)?;
-                        }
-                    }
-                }
-                if let Some(inline) = inline_checkpoint.as_ref() {
+                $deps(transaction, node_pk, principal, &commit.marker_references,
+                      &commit.redaction_references, &commit.compaction_record_ids).await?;
+                if let Some(inline) = self.inline_checkpoint.as_ref() {
                     if !$inline_lock.is_empty() {
                         sqlx::query($inline_lock)
                             .execute(&mut *transaction).await.map_err(commit_storage)?;
                     }
-                    if $inline_pg {
+                    if $postgres {
                         sqlx::query("SELECT pg_advisory_xact_lock(hashtext('lineage:' || $1),hashtext($2))")
-                            .bind(&principal)
+                            .bind(principal)
                             .bind(&inline.admission_id)
                             .execute(&mut *transaction)
                             .await
@@ -1047,8 +1183,8 @@ impl SqlTurnChainStore {
                     }
                     if !inline.pending_model_turns.is_empty() {
                         $apply_turns(
-                            &mut transaction,
-                            &principal,
+                            transaction,
+                            principal,
                             &inline.admission_id,
                             &inline.lease_id,
                             &inline.pending_model_turns,
@@ -1057,8 +1193,8 @@ impl SqlTurnChainStore {
                         .map_err(map_inline_atomic_error)?;
                     }
                     $inline_ckpt(
-                        &mut transaction,
-                        &principal,
+                        transaction,
+                        principal,
                         &inline.admission_id,
                         &inline.checkpoint_id,
                         &inline.lease_id,
@@ -1066,7 +1202,7 @@ impl SqlTurnChainStore {
                     .await
                     .map_err(map_inline_atomic_error)?;
                     sqlx::query("INSERT INTO turn_node_atomic_checkpoints(node_pk,principal,checkpoint_id) VALUES($1,$2,$3)")
-                        .bind(node_pk).bind(&principal).bind(&inline.checkpoint_id)
+                        .bind(node_pk).bind(principal).bind(&inline.checkpoint_id)
                         .execute(&mut *transaction).await.map_err(commit_storage)?;
                 } else if let Some(checkpoint_id) = commit.atomic_checkpoint_id.as_ref() {
                     // SQLite serializes publication and collection with its write transaction.
@@ -1081,57 +1217,65 @@ impl SqlTurnChainStore {
                         "WHERE c.principal=$1 AND c.checkpoint_id=$2", $lineage_lock
                     );
                     let expires_at: Option<i64> = sqlx::query_scalar(lease_sql)
-                        .bind(&principal).bind(checkpoint_id)
+                        .bind(principal).bind(checkpoint_id)
                         .fetch_optional(&mut *transaction).await.map_err(commit_storage)?;
                     if !expires_at.is_some_and(|expiry| expiry > chrono::Utc::now().timestamp_millis()) {
                         return Err(TurnCommitError::AtomicStateUnavailable);
                     }
-                    let found = $deps(
-                        &mut transaction, &principal, "vendor_atomic_checkpoints", "checkpoint_id",
-                        std::slice::from_ref(checkpoint_id),
-                    ).await?;
-                    if found.is_empty() {
+                    let linked = sqlx::query(concat!(
+                        "INSERT INTO turn_node_atomic_checkpoints(node_pk,principal,checkpoint_id) ",
+                        "SELECT $1,principal,checkpoint_id FROM vendor_atomic_checkpoints ",
+                        "WHERE principal=$2 AND checkpoint_id=$3", $checkpoint_share
+                    )).bind(node_pk).bind(principal).bind(checkpoint_id)
+                        .execute(&mut *transaction).await.map_err(commit_storage)?.rows_affected();
+                    if linked != 1 {
                         return Err(TurnCommitError::AtomicStateUnavailable);
                     }
-                    sqlx::query("INSERT INTO turn_node_atomic_checkpoints(node_pk,principal,checkpoint_id) VALUES($1,$2,$3)")
-                        .bind(node_pk).bind(&principal).bind(checkpoint_id)
-                        .execute(&mut *transaction).await.map_err(commit_storage)?;
                 }
-                content::$put(&mut transaction, node_pk, scope, &mut encoded.contents).await.map_err(commit_storage)?;
-                transaction.commit().await.map_err(commit_storage)?;
+                // intern 会释放已入库正文。只有同组其他请求仍可能取消时，保留 Bytes 共享句柄供撤销后重写。
+                let mut shared;
+                let contents = if preserve {
+                    shared = self.encoded.contents.clone();
+                    &mut shared
+                } else {
+                    &mut self.encoded.contents
+                };
+                content::$put(transaction, node_pk, scope, contents).await.map_err(commit_storage)?;
             }};
         }
-        match &self.backend {
-            Backend::Sqlite(pool) => {
+        match connection {
+            CommitConnection::Sqlite(conn) => {
                 persist!(
-                    pool,
+                    conn,
                     "",
                     "UPDATE vendor_atomic_revision SET revision=revision WHERE id=1",
                     "UPDATE vendor_atomic_revision SET revision=revision WHERE id=1",
                     false,
                     "",
+                    "",
                     crate::content_store::sqlite::resolve_scope,
-                    dependency_references_sqlite,
+                    link_dependencies_sqlite,
                     put_sqlite,
                     crate::plugin::store::apply_pending_model_turns_in_tx_sqlite,
                     crate::plugin::store::checkpoint_atomic_state_in_tx_sqlite
                 )
             }
-            Backend::Postgres(pool) => persist!(
-                pool,
+            CommitConnection::Postgres(conn) => persist!(
+                conn,
                 "LOCK TABLE turn_nodes IN ROW EXCLUSIVE MODE",
                 "",
                 "SELECT pg_advisory_xact_lock_shared(7342179085017261)",
                 true,
                 " FOR UPDATE OF l",
+                " FOR KEY SHARE",
                 crate::content_store::postgres::resolve_scope,
-                dependency_references_postgres,
+                link_dependencies_postgres,
                 put_postgres,
                 crate::plugin::store::apply_pending_model_turns_in_tx_postgres,
                 crate::plugin::store::checkpoint_atomic_state_in_tx_postgres
             ),
         }
-        Ok(commit.id)
+        Ok(())
     }
 }
 
@@ -1239,6 +1383,59 @@ impl TurnChainStore for SqlTurnChainStore {
         }
         .map_err(storage)?;
         Ok(MaterializedTurnChain { nodes, expires_at })
+    }
+
+    /// 媒体历史只需要已提交的模态身份，不读取祖先和外置的 transcript 正文。
+    async fn agent_definitions(
+        &self,
+        principal: &Principal,
+        ids: &[TurnNodeId],
+    ) -> Result<
+        Vec<(
+            TurnNodeId,
+            stravia_runtime_contract::agent::AgentDefinitionId,
+        )>,
+        TurnUnavailable,
+    > {
+        let principal = principal.continuation_key();
+        let cutoff = chrono::Utc::now()
+            .timestamp_millis()
+            .saturating_sub(self.retention.window_millis());
+        let ids = serde_json::to_string(ids).map_err(storage)?;
+        macro_rules! query {
+            ($pool:expr, $ids:literal) => {
+                sqlx::query_as::<_, (String, Option<Vec<u8>>)>(concat!(
+                    "SELECT n.id,p.payload FROM turn_nodes n ",
+                    "JOIN content_scopes s ON s.id=n.scope_id ",
+                    "LEFT JOIN turn_node_payloads p ON p.node_pk=n.node_pk ",
+                    "WHERE n.kind='agent' AND s.principal=$1 AND n.created_at>$2 ",
+                    "AND n.id IN (", $ids, ") ",
+                    "AND NOT EXISTS(SELECT 1 FROM turn_node_retention r WHERE r.node_pk=n.node_pk AND r.deleting)"
+                )).bind(&principal).bind(cutoff).bind(&ids).fetch_all($pool).await
+            };
+        }
+        let rows = match &self.backend {
+            Backend::Sqlite(pool) => query!(pool, "SELECT value FROM json_each($3)"),
+            Backend::Postgres(pool) => query!(pool, "SELECT jsonb_array_elements_text($3::jsonb)"),
+        }
+        .map_err(storage)?;
+        rows.into_iter()
+            .map(|(id, payload)| {
+                let descriptor = crate::content_store::decode_descriptor(
+                    &payload.ok_or_else(|| storage("Missing Agent Turn payload"))?,
+                )
+                .map_err(storage)?;
+                let definition = descriptor
+                    .data
+                    .get("definition_id")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| TurnUnavailable::Decode("Missing Agent Definition ID".into()))?;
+                Ok((
+                    TurnNodeId::new(id),
+                    stravia_runtime_contract::agent::AgentDefinitionId::new(definition),
+                ))
+            })
+            .collect()
     }
 
     /// 与 `materialize` 使用同一可见性规则：Principal 范围、统一保留期和未开始删除。
@@ -1373,6 +1570,16 @@ impl TurnChainStore for SqlTurnChainStore {
         }
         let rows = match &self.backend {
             Backend::Sqlite(pool) => select!(pool, sqlx::Sqlite, "VALUES "),
+            Backend::Postgres(pool) if query.fingerprints.len() >= PG_PREFIX_BATCH => {
+                postgres_prefix_batch(
+                    pool,
+                    &principal,
+                    kind,
+                    &query.namespace,
+                    PrefixLookup::Exact(query),
+                )
+                .await
+            }
             Backend::Postgres(pool) => select!(pool, sqlx::Postgres, ""),
         }
         .map_err(storage)?;
@@ -1421,6 +1628,8 @@ impl TurnChainStore for SqlTurnChainStore {
                     .push_bind(i64::from(projection.version))
                     .push(" AND n.prefix_controls_fingerprint=")
                     .push_bind(&projection.controls_fingerprint)
+                    // SQLite 无法从行值 IN 推导非空条件，需显式满足投影部分索引的谓词。
+                    .push(" AND n.prefix_context_fingerprint IS NOT NULL")
                     .push(" AND (n.prefix_context_fingerprint,n.prefix_item_count) IN (")
                     .push($values);
                 for (index, (fingerprint, count)) in
@@ -1449,6 +1658,16 @@ impl TurnChainStore for SqlTurnChainStore {
         }
         let rows = match &self.backend {
             Backend::Sqlite(pool) => select!(pool, sqlx::Sqlite, "VALUES "),
+            Backend::Postgres(pool) if projection.context_fingerprints.len() >= PG_PREFIX_BATCH => {
+                postgres_prefix_batch(
+                    pool,
+                    &principal,
+                    kind,
+                    namespace,
+                    PrefixLookup::Projection(projection),
+                )
+                .await
+            }
             Backend::Postgres(pool) => select!(pool, sqlx::Postgres, ""),
         }
         .map_err(storage)?;

@@ -19,10 +19,9 @@ use stravia_web_access_contract::WebAccessError;
 mod types;
 pub use stravia_web_access_contract::{
     FetchRequest, FetchResult, FetchStatus, SearchRequest, SearchResponse, WebAccessErrorCode,
-    WebAccessPublicError,
 };
 #[cfg(test)]
-use stravia_web_access_contract::{SearchMode, SearchResult};
+use stravia_web_access_contract::{SearchMode, SearchResult, WebAccessPublicError};
 pub use types::*;
 
 mod engine;

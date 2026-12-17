@@ -7,6 +7,8 @@
 //! No decoding passes or network validation are performed. Component context
 //! never crosses model-text field boundaries. Report-only confidence mutations
 //! are evaluated but do not gate local protection.
+#[path = "detection/cl100k.rs"]
+mod cl100k;
 #[path = "detection/expression.rs"]
 mod expression;
 #[path = "detection/pattern.rs"]
@@ -106,8 +108,12 @@ fn detector() -> Result<&'static Detector> {
 }
 
 fn load_snapshot() -> Result<Snapshot> {
-    let mut snapshot: Snapshot = toml::from_str(include_str!("detection/betterleaks.toml"))
-        .map_err(|_| RedactionError::Detection)?;
+    let raw = zstd::stream::decode_all(
+        &include_bytes!(concat!(env!("OUT_DIR"), "/betterleaks.toml.zst"))[..],
+    )
+    .map_err(|_| RedactionError::Detection)?;
+    let text = std::str::from_utf8(&raw).map_err(|_| RedactionError::Detection)?;
+    let mut snapshot: Snapshot = toml::from_str(text).map_err(|_| RedactionError::Detection)?;
     if snapshot.title.is_empty()
         || snapshot.min_version.is_empty()
         || snapshot.betterleaks_min_version.is_empty()
@@ -478,7 +484,7 @@ pub(super) struct Detector {
     all_ascii_keywords: bool,
     prefilter_skips_all: bool,
     filter: Program,
-    tokenizer: OnceLock<Result<tiktoken_rs::CoreBPE>>,
+    tokenizer: OnceLock<Result<cl100k::Cl100kTokenizer>>,
     words: OnceLock<WordList>,
 }
 #[derive(Clone)]

@@ -24,7 +24,19 @@ use stravia_runtime_contract::artifact::ArtifactStore;
 pub(crate) mod image_compression;
 pub(crate) mod ingest;
 pub(crate) mod inline_registry;
-pub(crate) mod stt_bridge;
+pub mod stt_bridge;
+
+/// Match an image MIME type for both attachment hints and StraviaRead routing.
+pub(crate) fn image_mime(mime: &str) -> bool {
+    mime.trim_start()
+        .get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("image/"))
+}
+
+/// Match the audio branch used by Media Understanding when resolving artifacts.
+pub(crate) fn audio_mime(mime: &str) -> bool {
+    stravia_media::MediaKind::of_mime(mime) == stravia_media::MediaKind::Audio
+}
 
 pub(crate) struct AgentHost(pub AgentRunner);
 #[async_trait]
@@ -34,6 +46,15 @@ impl MediaAgentHost for AgentHost {
         id: &AgentDefinitionId,
     ) -> Option<(String, stravia_runtime_contract::thinking::ThinkingLevel)> {
         self.0.definition_model_with_thinking_level(id).await
+    }
+    async fn definition_model_with_thinking_level_for_principal(
+        &self,
+        principal: &Principal,
+        id: &AgentDefinitionId,
+    ) -> Option<(String, stravia_runtime_contract::thinking::ThinkingLevel)> {
+        self.0
+            .definition_model_with_thinking_level_for_principal(principal, id)
+            .await
     }
     async fn parent_artifact_ids(
         &self,
@@ -45,12 +66,12 @@ impl MediaAgentHost for AgentHost {
             .parent_artifact_ids(principal, parent, definition)
             .await
     }
-    async fn parent_definition_id(
+    async fn parent_definitions(
         &self,
         principal: &Principal,
-        parent: &AgentTurnId,
-    ) -> Result<AgentDefinitionId, AgentRunError> {
-        self.0.parent_definition_id(principal, parent).await
+        parents: &[AgentTurnId],
+    ) -> Result<Vec<(AgentTurnId, AgentDefinitionId)>, AgentRunError> {
+        self.0.parent_definitions(principal, parents).await
     }
     fn run(&self, input: AgentInput) -> AgentEventStream {
         self.0.run(input)
@@ -142,10 +163,37 @@ impl MediaHost for GatewayHost {
         Some(route_metadata(&self.0, &route).await)
     }
     async fn audio_config(&self) -> stravia_media::host::SttBridgeAudioConfig {
-        stt_bridge::load_audio_config(&self.0.storage)
+        match stt_bridge::load_audio_config(&self.0.storage).await {
+            Ok(cfg) => cfg.into(),
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "failed to load global audio understanding config; falling back to default"
+                );
+                stravia_media::admin::AudioUnderstandingConfig::default().into()
+            }
+        }
+    }
+    async fn audio_config_for_principal(
+        &self,
+        principal: &Principal,
+    ) -> stravia_media::host::SttBridgeAudioConfig {
+        match self
+            .0
+            .effective_project_config()
+            .resolve_audio_config_for_principal(principal)
             .await
-            .unwrap_or_default()
-            .into()
+        {
+            Ok(cfg) => cfg.into(),
+            Err(error) => {
+                tracing::warn!(
+                    api_key_id = principal.api_key_id(),
+                    %error,
+                    "failed to resolve effective audio understanding config; falling back to default"
+                );
+                stravia_media::admin::AudioUnderstandingConfig::default().into()
+            }
+        }
     }
     async fn authorize_capability(&self, principal: &Principal) -> bool {
         self.0
@@ -160,9 +208,7 @@ impl MediaHost for GatewayHost {
         crate::proxy::security::Security::new(self.0.storage.auth())
             .authorize_transparent_injections(principal)
             .await
-            .is_ok_and(|injections| {
-                injections.contains(crate::db::models::TransparentInjection::MediaUnderstanding)
-            })
+            .is_ok_and(|injections| injections.enabled)
     }
     async fn fetch_public_file(
         &self,

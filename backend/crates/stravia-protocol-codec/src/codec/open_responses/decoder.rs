@@ -1,5 +1,6 @@
 //! Open Responses 2026-04-24 ingress decoder — produces `AiRequest` directly.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use anyhow::Result;
@@ -57,9 +58,13 @@ impl ResponsesDecoder {
         let frequency_penalty = obj.get("frequency_penalty").and_then(Value::as_f64);
         let parallel_tool_calls = obj.get("parallel_tool_calls").and_then(|v| v.as_bool());
 
-        let instructions = match obj.get("instructions") {
-            Some(Value::String(instructions)) => Some(instructions.clone()),
-            Some(Value::Null) | None => None,
+        let (instructions, reset_instructions) = match obj.remove("instructions") {
+            Some(Value::String(text)) => {
+                let reset = text.is_empty();
+                (Some(text), reset)
+            }
+            Some(Value::Null) => (None, true),
+            None => (None, false),
             Some(_) => anyhow::bail!("'instructions' must be a string or null"),
         };
         let warmup = obj.get("generate").and_then(Value::as_bool) == Some(false);
@@ -83,27 +88,27 @@ impl ResponsesDecoder {
                     let drop_empty_companion_pages = items
                         .iter()
                         .any(|item| !is_empty_companion_page_context(item));
-                    let current_items = items
-                        .iter()
-                        .filter(|item| {
-                            !is_item_reference(item)
-                                && !is_additional_tools_item(item)
-                                && !(drop_empty_companion_pages
-                                    && is_empty_companion_page_context(item))
-                        })
-                        .filter_map(|item| {
-                            let id = item.get("id").and_then(Value::as_str)?;
-                            decode_input_item(item).transpose().map(|decoded| {
-                                decoded.map(|mut message| {
-                                    if !is_standalone_unpaired_tool_output(item) {
-                                        set_input_graph_metadata(&mut message, item);
-                                    }
-                                    (id.to_owned(), message)
-                                })
-                            })
-                        })
-                        .collect::<Result<HashMap<_, _>>>()?;
-                    for item in &items {
+                    // Validate named items first (including forward targets). A repeated
+                    // id resolves to the last decoded item, not every occurrence of it.
+                    let mut current_items = HashMap::new();
+                    for (index, item) in items.iter().enumerate() {
+                        let Some(id) = item.get("id").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        if is_item_reference(item)
+                            || is_additional_tools_item(item)
+                            || (drop_empty_companion_pages && is_empty_companion_page_context(item))
+                        {
+                            continue;
+                        }
+                        if let Some(mut message) = decode_input_item(item)? {
+                            if !is_standalone_unpaired_tool_output(item) {
+                                set_input_graph_metadata(&mut message, item);
+                            }
+                            current_items.insert(id.to_owned(), (index, message));
+                        }
+                    }
+                    for (index, ref mut item) in items.into_iter().enumerate() {
                         if drop_empty_companion_pages && is_empty_companion_page_context(item) {
                             continue;
                         }
@@ -112,16 +117,21 @@ impl ResponsesDecoder {
                             continue;
                         }
                         let is_reference = is_item_reference(item);
-                        let decoded = if is_reference {
-                            if let Some(message) = item
+                        if !current_items.is_empty()
+                            && let Some((source, message)) = item
                                 .get("id")
                                 .and_then(Value::as_str)
                                 .and_then(|id| current_items.get(id))
-                            {
-                                Some(message.clone())
-                            } else {
-                                decode_input_item(item)?
-                            }
+                            && (is_reference || index == *source)
+                        {
+                            messages.push(message.clone());
+                            continue;
+                        }
+                        let decoded = if item.is_object() && input_item_type(item) == "message" {
+                            // Graph metadata excludes content. Transfer the text rather
+                            // than keeping both wire and IR copies alive for the turn.
+                            let content = item.get_mut("content").map(Value::take);
+                            decode_message_item(item, content.map(Cow::Owned))?
                         } else {
                             decode_input_item(item)?
                         };
@@ -287,8 +297,10 @@ impl ResponsesDecoder {
             && (ai_req.tools.as_ref().is_some_and(|tools| !tools.is_empty())
                 || !ai_req.parameters.native_tools.is_empty());
         let parameters = &mut ai_req.parameters;
+        if reset_instructions {
+            parameters.reset(ParameterReset::Instructions);
+        }
         for (field, reset) in [
-            ("instructions", ParameterReset::Instructions),
             ("tools", ParameterReset::NativeTools),
             ("temperature", ParameterReset::Temperature),
             ("top_p", ParameterReset::TopP),
@@ -485,37 +497,47 @@ fn validate_field_types(obj: &serde_json::Map<String, Value>) -> Result<()> {
         anyhow::bail!("'tool_choice' must be a string, object, or null");
     }
     if let Some(reasoning) = obj.get("reasoning").and_then(Value::as_object) {
-        if let Some(value) = reasoning.get("effort")
-            && !value.is_null()
-            && !value.as_str().is_some_and(|value| {
-                matches!(
-                    value,
-                    "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
-                )
-            })
-        {
-            anyhow::bail!("unsupported 'reasoning.effort' value");
-        }
-        if let Some(value) = reasoning.get("summary")
-            && !value.is_null()
-            && !value.is_string()
-        {
-            anyhow::bail!("'reasoning.summary' must be a string or null");
-        }
+        validate_reasoning_object(reasoning)?;
     }
 
     if let Some(text) = obj.get("text").and_then(Value::as_object) {
-        if let Some(verbosity) = text.get("verbosity")
-            && !verbosity.is_null()
-            && !verbosity
-                .as_str()
-                .is_some_and(|value| matches!(value, "low" | "medium" | "high"))
-        {
-            anyhow::bail!("unsupported 'text.verbosity' value");
-        }
-        if let Some(format) = text.get("format") {
-            validate_text_format(format)?;
-        }
+        validate_text_object(text)?;
+    }
+    Ok(())
+}
+
+fn validate_reasoning_object(reasoning: &serde_json::Map<String, Value>) -> Result<()> {
+    if let Some(value) = reasoning.get("effort")
+        && !value.is_null()
+        && !value.as_str().is_some_and(|value| {
+            matches!(
+                value,
+                "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+            )
+        })
+    {
+        anyhow::bail!("unsupported 'reasoning.effort' value");
+    }
+    if let Some(value) = reasoning.get("summary")
+        && !value.is_null()
+        && !value.is_string()
+    {
+        anyhow::bail!("'reasoning.summary' must be a string or null");
+    }
+    Ok(())
+}
+
+fn validate_text_object(text: &serde_json::Map<String, Value>) -> Result<()> {
+    if let Some(verbosity) = text.get("verbosity")
+        && !verbosity.is_null()
+        && !verbosity
+            .as_str()
+            .is_some_and(|value| matches!(value, "low" | "medium" | "high"))
+    {
+        anyhow::bail!("unsupported 'text.verbosity' value");
+    }
+    if let Some(format) = text.get("format") {
+        validate_text_format(format)?;
     }
     Ok(())
 }
@@ -610,7 +632,11 @@ fn is_item_reference(item: &Value) -> bool {
 pub(super) fn set_input_graph_metadata(item: &mut AiItem, wire: &Value) {
     // Raw items already preserve every wire field. Copying their payload into
     // graph metadata duplicates media outside the content externalization path.
-    if !item.is_compaction() && !item.is_compaction_trigger() && item.unknown_ref().is_none() {
+    if !item.is_compaction()
+        && !item.is_compaction_trigger()
+        && !item.is_configuration_update()
+        && item.unknown_ref().is_none()
+    {
         let extras: serde_json::Map<String, Value> = wire
             .as_object()
             .into_iter()
@@ -664,9 +690,8 @@ pub(super) fn set_input_graph_metadata(item: &mut AiItem, wire: &Value) {
 }
 
 // ── Input item decoding ───────────────────────────────────────────────────────
-pub fn decode_input_item(item: &Value) -> Result<Option<AiItem>> {
-    let item_type = item
-        .get("type")
+fn input_item_type(item: &Value) -> &str {
+    item.get("type")
         .and_then(|v| v.as_str())
         .unwrap_or_else(|| {
             if is_item_reference(item) {
@@ -674,7 +699,12 @@ pub fn decode_input_item(item: &Value) -> Result<Option<AiItem>> {
             } else {
                 "message"
             }
-        });
+        })
+}
+
+/// Decode a borrowed wire item without resolving references or consuming its fields.
+pub fn decode_input_item(item: &Value) -> Result<Option<AiItem>> {
+    let item_type = input_item_type(item);
     item.as_object()
         .ok_or_else(|| anyhow::anyhow!("input item must be an object"))?;
 
@@ -777,17 +807,8 @@ pub fn decode_input_item(item: &Value) -> Result<Option<AiItem>> {
                 .ok_or_else(|| anyhow::anyhow!("{item_type} missing 'output'"))?;
             let content = match output {
                 Value::String(text) => MessageContent::Text(text.clone().into()),
-                Value::Array(_) => {
-                    decode_message_item(
-                        &serde_json::json!({
-                            "role": "tool",
-                            "content": output
-                        }),
-                        true,
-                    )?
-                    .ok_or_else(|| anyhow::anyhow!("{item_type} content array is empty"))?
-                    .content
-                }
+                Value::Array(_) => decode_message_content(Role::Tool, Cow::Borrowed(output), true)?
+                    .ok_or_else(|| anyhow::anyhow!("{item_type} content array is empty"))?,
                 _ => anyhow::bail!("{item_type} 'output' must be a string or array"),
             };
             let mut decoded = AiItem {
@@ -879,7 +900,9 @@ pub fn decode_input_item(item: &Value) -> Result<Option<AiItem>> {
             Ok(None)
         }
 
-        "message" => decode_message_item(item, false),
+        "configuration_update" => decode_configuration_update_item(item),
+
+        "message" => decode_message_item(item, item.get("content").map(Cow::Borrowed)),
         other if super::is_registered_extension_item(other) => {
             super::validate_extension_item(item, true)?;
             Ok(Some(AiItem::unknown(item.clone())))
@@ -996,35 +1019,27 @@ fn decode_standalone_tool_output(item: &Value, item_type: &str) -> Result<AiItem
         Value::String(text) => {
             MessageContent::Text(format!("{open_tag}\n{text}\n{close_tag}").into())
         }
-        Value::Array(_) => {
-            match decode_message_item(
-                &serde_json::json!({
-                    "role": "user",
-                    "content": output
-                }),
-                true,
-            )? {
-                Some(decoded) => match decoded.content {
-                    MessageContent::Text(text) => {
-                        MessageContent::Text(format!("{open_tag}\n{text}\n{close_tag}").into())
-                    }
-                    MessageContent::Blocks(mut blocks) => {
-                        let mut wrapped = Vec::with_capacity(blocks.len() + 2);
-                        wrapped.push(ContentBlock::Text {
-                            text: open_tag.into(),
-                            cache_control: None,
-                        });
-                        wrapped.append(&mut blocks);
-                        wrapped.push(ContentBlock::Text {
-                            text: close_tag.to_owned().into(),
-                            cache_control: None,
-                        });
-                        MessageContent::Blocks(wrapped)
-                    }
-                },
-                None => MessageContent::Text(format!("{open_tag}\n{close_tag}").into()),
-            }
-        }
+        Value::Array(_) => match decode_message_content(Role::User, Cow::Borrowed(output), true)? {
+            Some(content) => match content {
+                MessageContent::Text(text) => {
+                    MessageContent::Text(format!("{open_tag}\n{text}\n{close_tag}").into())
+                }
+                MessageContent::Blocks(mut blocks) => {
+                    let mut wrapped = Vec::with_capacity(blocks.len() + 2);
+                    wrapped.push(ContentBlock::Text {
+                        text: open_tag.into(),
+                        cache_control: None,
+                    });
+                    wrapped.append(&mut blocks);
+                    wrapped.push(ContentBlock::Text {
+                        text: close_tag.to_owned().into(),
+                        cache_control: None,
+                    });
+                    MessageContent::Blocks(wrapped)
+                }
+            },
+            None => MessageContent::Text(format!("{open_tag}\n{close_tag}").into()),
+        },
         _ => anyhow::bail!("{item_type} 'output' must be a string or array"),
     };
 
@@ -1044,7 +1059,80 @@ fn decode_standalone_tool_output(item: &Value, item_type: &str) -> Result<AiItem
     Ok(message)
 }
 
-fn decode_message_item(item: &Value, allow_video: bool) -> Result<Option<AiItem>> {
+fn decode_configuration_update_item(item: &Value) -> Result<Option<AiItem>> {
+    let obj = item
+        .as_object()
+        .ok_or_else(|| anyhow::anyhow!("configuration_update item must be an object"))?;
+    if obj
+        .get("id")
+        .is_some_and(|id| !id.is_null() && id.as_str().is_none_or(str::is_empty))
+    {
+        anyhow::bail!("configuration_update item id must be a non-empty string or null");
+    }
+
+    let reasoning = match obj.get("reasoning") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let reasoning_obj = value.as_object().ok_or_else(|| {
+                anyhow::anyhow!("configuration_update 'reasoning' must be an object or null")
+            })?;
+            validate_reasoning_object(reasoning_obj)?;
+            let summary = reasoning_obj
+                .get("summary")
+                .and_then(|value| serde_json::from_value(value.clone()).ok());
+            let level = reasoning_obj
+                .get("effort")
+                .and_then(Value::as_str)
+                .map(stravia_runtime_contract::thinking::ThinkingLevel::from_wire)
+                .transpose()?;
+            if level.is_some() || summary.is_some() {
+                Some(ReasoningConfig {
+                    summary,
+                    level,
+                    target_control: None,
+                })
+            } else {
+                None
+            }
+        }
+    };
+
+    let (response_format, verbosity) = match obj.get("text") {
+        None | Some(Value::Null) => (None, None),
+        Some(value) => {
+            let text_obj = value.as_object().ok_or_else(|| {
+                anyhow::anyhow!("configuration_update 'text' must be an object or null")
+            })?;
+            validate_text_object(text_obj)?;
+            let format = parse_response_format(Some(value))?;
+            let verbosity = text_obj
+                .get("verbosity")
+                .and_then(Value::as_str)
+                .map(|value| match value {
+                    "low" => stravia_runtime_contract::protocol::ir::Verbosity::Low,
+                    "medium" => stravia_runtime_contract::protocol::ir::Verbosity::Medium,
+                    "high" => stravia_runtime_contract::protocol::ir::Verbosity::High,
+                    _ => unreachable!("validated text.verbosity"),
+                });
+            (format, verbosity)
+        }
+    };
+
+    let update = stravia_runtime_contract::protocol::ir::ConfigurationUpdate {
+        reasoning,
+        response_format,
+        verbosity,
+    };
+    anyhow::ensure!(
+        !update.is_empty(),
+        "configuration_update item requires at least one reasoning or text setting"
+    );
+    let mut canonical = AiItem::configuration_update(update);
+    set_input_graph_metadata(&mut canonical, item);
+    Ok(Some(canonical))
+}
+
+fn decode_message_item(item: &Value, content: Option<Cow<'_, Value>>) -> Result<Option<AiItem>> {
     let role_str = item.get("role").and_then(|v| v.as_str()).unwrap_or("user");
     let role = match role_str {
         "system" => Role::System,
@@ -1055,9 +1143,41 @@ fn decode_message_item(item: &Value, allow_video: bool) -> Result<Option<AiItem>
         other => anyhow::bail!("unsupported role in responses input: {other}"),
     };
 
-    let content = match item.get("content") {
-        Some(Value::String(text)) => MessageContent::Text(text.clone().into()),
-        Some(Value::Array(blocks)) => {
+    let Some(content) = content else {
+        return Ok(None);
+    };
+    let Some(content) = decode_message_content(role, content, false)? else {
+        return Ok(None);
+    };
+    let mut meta = serde_json::Map::new();
+    if let Some(phase) = item.get("phase") {
+        meta.insert("phase".into(), phase.clone());
+    }
+    Ok(Some(
+        AiItem {
+            role,
+            content,
+            tool_calls: None,
+            tool_call_id: None,
+            meta: (!meta.is_empty()).then(|| {
+                stravia_runtime_contract::protocol::ir::AiItemMetadata::boxed(Value::Object(meta))
+            }),
+        }
+        .with_plain_tool_text_kind(),
+    ))
+}
+
+fn decode_message_content(
+    role: Role,
+    content: Cow<'_, Value>,
+    allow_video: bool,
+) -> Result<Option<MessageContent>> {
+    if let Cow::Owned(Value::String(text)) = content {
+        return Ok(Some(MessageContent::Text(text.into())));
+    }
+    let content = match content.as_ref() {
+        Value::String(text) => MessageContent::Text(text.clone().into()),
+        Value::Array(blocks) => {
             let needs_blocks = blocks.iter().any(|block| {
                 !matches!(
                     block.get("type").and_then(Value::as_str),
@@ -1164,6 +1284,23 @@ fn decode_message_item(item: &Value, allow_video: bool) -> Result<Option<AiItem>
                         });
                         has_media = true;
                     }
+                    "input_audio" if role == Role::User || role == Role::Tool => {
+                        let source = match super::input_audio(block) {
+                            Some(super::InputAudio::Inline(mime, data)) => MediaSource::Base64 {
+                                media_type: mime.to_owned(),
+                                data: data.to_owned(),
+                            },
+                            Some(super::InputAudio::File(id)) => MediaSource::FileId {
+                                file_id: id.to_owned(),
+                                detail: None,
+                            },
+                            None => anyhow::bail!(
+                                "Responses input_audio requires exactly one supported base64 audio_url or non-empty file_id"
+                            ),
+                        };
+                        content_blocks.push(ContentBlock::Audio { source });
+                        has_media = true;
+                    }
                     "input_video" if allow_video => {
                         let video_url = block
                             .get("video_url")
@@ -1195,26 +1332,9 @@ fn decode_message_item(item: &Value, allow_video: bool) -> Result<Option<AiItem>
                 MessageContent::Text(text.into())
             }
         }
-        Some(_) => anyhow::bail!("unsupported content type in responses input item"),
-        None => return Ok(None),
+        _ => anyhow::bail!("unsupported content type in responses input item"),
     };
-
-    let mut meta = serde_json::Map::new();
-    if let Some(phase) = item.get("phase") {
-        meta.insert("phase".into(), phase.clone());
-    }
-    Ok(Some(
-        AiItem {
-            role,
-            content,
-            tool_calls: None,
-            tool_call_id: None,
-            meta: (!meta.is_empty()).then(|| {
-                stravia_runtime_contract::protocol::ir::AiItemMetadata::boxed(Value::Object(meta))
-            }),
-        }
-        .with_plain_tool_text_kind(),
-    ))
+    Ok(Some(content))
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────

@@ -10,8 +10,8 @@ use stravia_runtime_contract::{
     protocol::ir::{AiItem, AiRequest, ContentBlock, MediaSource, MessageContent, Role},
 };
 use stravia_vendor_sdk::{
-    MediaArtifact, MediaImageAspectRatio, MediaImageRequest, MediaImageResolution, MediaReference,
-    OperationOutput,
+    MediaArtifact, MediaImageAspectRatio, MediaImageBackground, MediaImageRequest,
+    MediaImageResolution, MediaReference, OperationOutput,
 };
 
 use super::{GenerationError, config};
@@ -20,9 +20,8 @@ use crate::{
     plugin::{VendorCallContext, VendorRequest},
 };
 
-// 平台对一次调用的素材预算；供应商更小的限制必须由插件明确拒绝。
-pub(crate) const MAX_REFERENCE_IMAGES: usize = 5;
 pub(super) const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_REFERENCE_BYTES: usize = 160 * 1024 * 1024;
 const MAX_IMAGE_EDGE: u32 = 8192;
 const MAX_IMAGE_PIXELS: u64 = 25_000_000;
 
@@ -31,12 +30,13 @@ const MAX_IMAGE_PIXELS: u64 = 25_000_000;
 struct RawGenerateRequest {
     #[serde(rename = "type")]
     media_type: String,
+    model: String,
     input: Value,
 }
 
 pub(crate) enum GenerateRequest {
-    Image(ImageInput),
-    Speech(SpeechInput),
+    Image(String, ImageInput),
+    Speech(String, SpeechInput),
 }
 
 #[derive(Deserialize)]
@@ -47,6 +47,8 @@ pub(crate) struct ImageInput {
     aspect_ratio: Option<MediaImageAspectRatio>,
     #[serde(default, deserialize_with = "optional_non_null")]
     resolution: Option<MediaImageResolution>,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    background: Option<MediaImageBackground>,
     #[serde(default, deserialize_with = "optional_non_null")]
     reference_images: Option<Vec<String>>,
 }
@@ -84,6 +86,12 @@ pub(crate) fn parse_input(input: &Value) -> Result<GenerateRequest, GenerationEr
             format!("Invalid media generation input: {error}"),
         )
     })?;
+    if raw.model.trim().is_empty() {
+        return Err(GenerationError::new(
+            "invalid_generation_input",
+            "model must be a non-empty Route ID",
+        ));
+    }
     match raw.media_type.as_str() {
         "image" => {
             let input = ImageInput::deserialize(raw.input).map_err(|error| {
@@ -99,14 +107,6 @@ pub(crate) fn parse_input(input: &Value) -> Result<GenerateRequest, GenerationEr
                 ));
             }
             let references = input.reference_images.as_deref().unwrap_or_default();
-            if references.len() > MAX_REFERENCE_IMAGES {
-                return Err(GenerationError::new(
-                    "reference_image_limit_exceeded",
-                    format!(
-                        "Image generation accepts at most {MAX_REFERENCE_IMAGES} reference images"
-                    ),
-                ));
-            }
             if references.iter().any(|reference| {
                 if reference.starts_with("stravia://artifacts/") {
                     ArtifactId::from_reference(reference).is_err()
@@ -125,7 +125,7 @@ pub(crate) fn parse_input(input: &Value) -> Result<GenerateRequest, GenerationEr
                     "Reference images must be plain Artifact References without selectors, or public HTTP(S) URLs",
                 ));
             }
-            Ok(GenerateRequest::Image(input))
+            Ok(GenerateRequest::Image(raw.model, input))
         }
         "speech" => {
             let input = SpeechInput::deserialize(raw.input).map_err(|error| {
@@ -143,7 +143,7 @@ pub(crate) fn parse_input(input: &Value) -> Result<GenerateRequest, GenerationEr
             };
             crate::audio_speech::validate_speech_artifact_request("speech", &probe)
                 .map_err(|error| GenerationError::new(error.code, error.message))?;
-            Ok(GenerateRequest::Speech(input))
+            Ok(GenerateRequest::Speech(raw.model, input))
         }
         _ => Err(GenerationError::new(
             "unsupported_generation_type",
@@ -160,23 +160,30 @@ pub(crate) async fn generate_parsed(
     deadline: Instant,
 ) -> Result<Value, GenerationError> {
     match input {
-        GenerateRequest::Image(input) => {
-            generate_image_parsed(gateway, input, principal, cancellation, deadline).await
+        GenerateRequest::Image(model, input) => {
+            generate_image_parsed(gateway, model, input, principal, cancellation, deadline).await
         }
-        GenerateRequest::Speech(input) => {
-            generate_speech_parsed(gateway, input, principal, cancellation, deadline).await
+        GenerateRequest::Speech(model, input) => {
+            generate_speech_parsed(gateway, model, input, principal, cancellation, deadline).await
         }
     }
 }
 
 async fn generate_speech_parsed(
     gateway: &Gateway,
+    model: String,
     input: SpeechInput,
     principal: Principal,
     cancellation: CancellationToken,
     deadline: Instant,
 ) -> Result<Value, GenerationError> {
-    let route = config::validated_speech_route(gateway).await?;
+    let route = config::validated_route_for_principal(
+        gateway,
+        &principal,
+        config::MediaGenerationKind::Speech,
+        &model,
+    )
+    .await?;
     let download_settings = crate::media::ingest::settings(gateway)
         .await
         .map_err(|error| {
@@ -194,14 +201,17 @@ async fn generate_speech_parsed(
     );
     let scope = crate::mcp::bridge::StandaloneMcpObservationScope::enter(gateway, || {
         crate::mcp::bridge::StandaloneMcpObservation {
-            run_id: stravia_runtime_contract::identifier::new_id(),
+            run_id: stravia_runtime_contract::identifier::new_type_id(
+                stravia_runtime_contract::identifier::prefix::RUN,
+            ),
             principal_id: principal.api_key_id().to_owned(),
             tool_name: super::platform::TOOL_NAME.to_owned(),
             route_id: route.model_id.to_string(),
             model_display_name: route.display_name.clone(),
             client_request: observation_request.clone(),
         }
-    });
+    })
+    .await;
     let observer = scope.observer();
     let speech_request = crate::audio_speech::SpeechArtifactRequest {
         text: input.text,
@@ -305,13 +315,29 @@ fn speech_route_error(
 
 async fn generate_image_parsed(
     gateway: &Gateway,
+    model: String,
     input: ImageInput,
     principal: Principal,
     cancellation: CancellationToken,
     deadline: Instant,
 ) -> Result<Value, GenerationError> {
     let references = input.reference_images.unwrap_or_default();
-    let route = config::validated_image_route(gateway).await?;
+    let route = config::validated_route_for_principal(
+        gateway,
+        &principal,
+        config::MediaGenerationKind::Image,
+        &model,
+    )
+    .await?;
+    check_execution(&cancellation, deadline)?;
+    gateway
+        .validate_vendor_image_request(
+            &route,
+            references.len(),
+            input.background == Some(MediaImageBackground::Transparent),
+        )
+        .await
+        .map_err(|error| vendor_route_error(error.into(), &cancellation, deadline, None))?;
     let download_settings = crate::media::ingest::settings(gateway)
         .await
         .map_err(|error| {
@@ -329,14 +355,17 @@ async fn generate_image_parsed(
     );
     let scope = crate::mcp::bridge::StandaloneMcpObservationScope::enter(gateway, || {
         crate::mcp::bridge::StandaloneMcpObservation {
-            run_id: stravia_runtime_contract::identifier::new_id(),
+            run_id: stravia_runtime_contract::identifier::new_type_id(
+                stravia_runtime_contract::identifier::prefix::RUN,
+            ),
             principal_id: principal.api_key_id().to_owned(),
             tool_name: super::platform::TOOL_NAME.to_owned(),
             route_id: route.model_id.to_string(),
             model_display_name: route.display_name.clone(),
             client_request: observation_request.clone(),
         }
-    });
+    })
+    .await;
     let observer = scope.observer();
     let result = scope
         .run(
@@ -362,6 +391,7 @@ async fn generate_image_parsed(
                     references,
                     aspect_ratio: input.aspect_ratio,
                     resolution: input.resolution,
+                    background: input.background,
                 };
                 let mut context = VendorCallContext::new(
                     cancellation,
@@ -571,6 +601,7 @@ async fn materialize_references(
         })
         .unwrap_or_default();
     let mut references = Vec::with_capacity(blocks.len().saturating_sub(1));
+    let mut total_bytes = 0;
     for block in blocks {
         let ContentBlock::Image {
             source: MediaSource::Url(reference),
@@ -590,6 +621,13 @@ async fn materialize_references(
             return Err(GenerationError::new(
                 "unsupported_reference_image",
                 "Reference image exceeds the 32 MiB limit",
+            ));
+        }
+        total_bytes += bytes.len();
+        if total_bytes > MAX_REFERENCE_BYTES {
+            return Err(GenerationError::new(
+                "unsupported_reference_image",
+                "Reference images exceed the combined 160 MiB limit",
             ));
         }
         let (media_type, _, _) = inspect_image_async(
@@ -772,10 +810,24 @@ pub(super) fn vendor_route_error(
             }
             GenerationError::new("upstream_generation_failed", message)
         }
-        _ => GenerationError::new(
-            "upstream_generation_failed",
-            "Upstream image generation failed",
-        ),
+        _ => {
+            if let Some(error) =
+                error.downcast_ref::<stravia_runtime_contract::model_turn::ModelTurnError>()
+                && let Some(code) = match error.code.as_str() {
+                    "reference_image_limit_exceeded" => Some("reference_image_limit_exceeded"),
+                    "transparent_background_unsupported" => {
+                        Some("transparent_background_unsupported")
+                    }
+                    _ => None,
+                }
+            {
+                return GenerationError::new(code, error.message.clone());
+            }
+            GenerationError::new(
+                "upstream_generation_failed",
+                "Upstream image generation failed",
+            )
+        }
     }
 }
 

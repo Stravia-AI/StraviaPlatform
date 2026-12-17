@@ -1,3 +1,4 @@
+use stravia_admin::GatewayAdminExt;
 use stravia_core::{Gateway, config::GatewayConfig, plugin::PluginSource};
 
 pub(super) fn run() -> anyhow::Result<()> {

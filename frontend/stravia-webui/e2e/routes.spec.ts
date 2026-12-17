@@ -47,7 +47,6 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
       display_name: 'Retained route',
       balance: 'traffic_equalization',
       purpose: 'inference',
-      image_generation_bound: false,
       web_search_bound: false,
       is_enabled: true,
       supported_thinking_levels: [],
@@ -181,7 +180,6 @@ test('historical model alias can repair its purpose without replacing its destin
     display_name: 'Historical alias',
     balance: 'traffic_equalization',
     purpose: null,
-    image_generation_bound: false,
     web_search_bound: false,
     is_enabled: true,
     supported_thinking_levels: [],
@@ -235,7 +233,6 @@ test('historical model alias can repair its purpose without replacing its destin
 })
 
 for (const [purpose, next, settings, linkLabel, blockerKind] of [
-  ['image_generation', 'Inference', 'media-generation', 'Open media generation', 'media_generation'],
   ['web_search', 'Image Generation', 'web-search', 'Open web search settings', 'web_search'],
 ] as const) {
   test(`${purpose}-bound route switching exposes a rebind link and conflict dialog without losing its draft`, async ({
@@ -246,7 +243,6 @@ for (const [purpose, next, settings, linkLabel, blockerKind] of [
       model_id: 'bound-route',
       balance: 'traffic_equalization',
       purpose,
-      image_generation_bound: purpose === 'image_generation',
       web_search_bound: purpose === 'web_search',
       is_enabled: true,
       supported_thinking_levels: [],
@@ -259,15 +255,7 @@ for (const [purpose, next, settings, linkLabel, blockerKind] of [
           json: {
             code: 'resource_in_use',
             error: 'Route is still in use',
-            params: {
-              blockers: [
-                {
-                  kind: blockerKind,
-                  id: purpose,
-                  label: purpose === 'image_generation' ? 'Media Generation' : 'Web Search',
-                },
-              ],
-            },
+            params: { blockers: [{ kind: blockerKind, id: purpose, label: 'Web Search' }] },
           },
         })
         return
@@ -281,18 +269,47 @@ for (const [purpose, next, settings, linkLabel, blockerKind] of [
     await page.getByRole('option', { name: next, exact: true }).click()
     await page.locator('#route-display-name').fill('Unsaved switch')
     const recovery = page.getByRole('link', { name: linkLabel, exact: true })
-    await expect(recovery).toHaveAttribute('href', `/${settings}`)
+    await expect(recovery).toHaveAttribute('href', `/admin/${settings}`)
     await expect(recovery).toBeVisible()
     await page.getByRole('button', { name: 'Save model', exact: true }).click()
     const conflictDialog = page.locator('[data-slot="resource-conflict-dialog"]')
     await expect(conflictDialog).toBeVisible()
     await expect(conflictDialog.getByRole('link', { name: 'Open', exact: true })).toHaveAttribute(
       'href',
-      `/${settings}`,
+      `/admin/${settings}`,
     )
     await conflictDialog.getByRole('button', { name: 'Close', exact: true }).click()
     await expect(page.locator('#route-display-name')).toHaveValue('Unsaved switch')
     await expect(selector).toHaveText(next)
+  })
+}
+
+for (const purpose of ['image_generation', 'audio_speech'] as const) {
+  test(`${purpose} models can change purpose without a media generation binding`, async ({ page }) => {
+    const saved = {
+      id: 'media-route',
+      model_id: 'media-route',
+      balance: 'traffic_equalization',
+      purpose,
+      web_search_bound: false,
+      is_enabled: true,
+      supported_thinking_levels: [],
+      targets: [],
+    }
+    let submitted: Record<string, unknown> | undefined
+    await page.route('**/api/v1/models/media-route', (route) => {
+      if (route.request().method() === 'PUT') submitted = route.request().postDataJSON()
+      return route.fulfill({ json: { data: { ...saved, ...submitted } } })
+    })
+    await page.route('**/api/v1/models/media-route/target-statuses', (route) => route.fulfill({ json: { data: [] } }))
+    await page.goto('/models/media-route')
+    const selector = page.getByRole('combobox', { name: 'Purpose', exact: true })
+    await selector.click()
+    await page.getByRole('option', { name: 'Inference', exact: true }).click()
+    await page.getByRole('button', { name: 'Save model', exact: true }).click()
+    await expect.poll(() => submitted?.purpose).toBe('inference')
+    await expect(selector).toHaveText('Inference')
+    await expect(page.locator('[data-slot="resource-conflict-dialog"]')).toHaveCount(0)
   })
 }
 
@@ -661,9 +678,8 @@ test('Models table fits the desktop content width without horizontal scrolling',
           display_name: modelId === 'gpt-5.6-sol' ? 'GPT 5.6 Sol' : null,
           balance: 'weighted',
           purpose: 'inference',
-          image_generation_bound: false,
           web_search_bound: false,
-          is_enabled: true,
+          is_enabled: modelId !== 'gpt-5.6-luna',
           targets: [
             {
               id: `${modelId}-target`,
@@ -693,29 +709,45 @@ test('Models table fits the desktop content width without horizontal scrolling',
     })
   })
   await page.goto('/models')
+  const header = page.locator('header').filter({ has: page.getByRole('heading', { level: 1 }) })
+  await expect(header.getByRole('status')).toHaveText('3 total')
+  await expect(page.getByRole('button', { name: 'View', exact: true })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Columns', exact: true })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Sort', exact: true })).toHaveCount(0)
   const tableContainer = page.locator('[data-slot="table-container"]')
   await expect(tableContainer).toBeVisible()
-  await expect(tableContainer.getByRole('columnheader', { name: 'Display name' })).toBeVisible()
-  await expect(tableContainer.getByRole('columnheader', { name: /^Purpose\b/ })).toBeVisible()
-  await expect(tableContainer.getByRole('columnheader', { name: 'Client Model ID' })).toBeVisible()
-  await expect(tableContainer.getByRole('columnheader', { name: 'Destinations' })).toBeVisible()
+  for (const heading of ['Model', 'Target availability', 'Purpose / input', '24h requests', 'Context']) {
+    await expect(tableContainer.getByRole('columnheader', { name: heading })).toHaveText(heading)
+  }
+  await expect(tableContainer.getByRole('columnheader', { name: 'Status' })).toHaveCount(0)
   await expect(tableContainer.getByText('GPT 5.6 Sol', { exact: true })).toBeVisible()
   await expect(tableContainer.getByText('gpt-5.6-sol', { exact: true })).toBeVisible()
   await expect(tableContainer.getByText('grok-4.6', { exact: true })).toHaveCount(2)
   await expect(tableContainer.getByText('disabled-shadow-model', { exact: true })).toHaveCount(0)
   const rows = tableContainer.getByRole('row')
   const cells = rows.nth(1).getByRole('cell')
-  await expect(cells.nth(0)).toHaveText('GPT 5.6 Sol')
-  await expect(cells.nth(1)).toHaveText('Inference')
-  await expect(rows.nth(1)).toContainText('gpt-5.6-sol')
-  await expect(rows.nth(1)).toContainText('Codex')
-  await expect(rows.nth(1)).toContainText('Enabled')
+  await expect(cells.nth(0)).toContainText('GPT 5.6 Sol')
+  await expect(cells.nth(0)).toContainText('gpt-5.6-sol')
+  await expect(cells.nth(0)).not.toContainText(/Enabled|Disabled/)
+  await expect(cells.nth(3)).toHaveText('—')
+  await expect(rows.nth(1)).toContainText('Inference')
+  await expect(rows.nth(1)).toContainText('Targets available')
+  await expect(rows.nth(1)).not.toContainText('Codex')
+  await expect(rows.nth(1)).not.toContainText('Enabled')
   await expect(rows.nth(1)).not.toContainText('disabled-shadow-model')
-  await expect(rows.nth(2)).toContainText('gpt-5.6-luna')
+  await expect(rows.nth(2).getByRole('cell').nth(0)).toContainText('gpt-5.6-luna')
+  await expect(rows.nth(2).getByRole('cell').nth(0)).toContainText('Disabled')
   await expect(rows.nth(3)).toContainText('grok-4.6')
   expect(await tableContainer.evaluate((element) => element.scrollWidth)).toBeLessThanOrEqual(
     await tableContainer.evaluate((element) => element.clientWidth),
   )
+
+  await page.getByRole('button', { name: 'View', exact: true }).click()
+  await page.getByRole('menuitemcheckbox', { name: 'Status' }).click()
+  await expect(tableContainer.getByRole('columnheader', { name: 'Status' })).toHaveText('Status')
+  await expect(rows.nth(1).getByRole('cell').nth(5)).toContainText('Enabled')
+  await expect(rows.nth(2).getByRole('cell').nth(0)).not.toContainText('Disabled')
+  await expect(rows.nth(2).getByRole('cell').nth(5)).toContainText('Disabled')
 })
 
 for (const { width, locale } of [
@@ -757,7 +789,6 @@ for (const { width, locale } of [
               model_id: 'writing-client',
               display_name: 'Writing assistant',
               purpose: 'inference',
-              image_generation_bound: false,
               web_search_bound: false,
               balance: 'traffic_equalization',
               is_enabled: true,
@@ -771,7 +802,6 @@ for (const { width, locale } of [
               model_id: 'art-client',
               display_name: 'Art studio',
               purpose: 'image_generation',
-              image_generation_bound: false,
               web_search_bound: false,
               balance: 'traffic_equalization',
               is_enabled: false,
@@ -794,6 +824,7 @@ for (const { width, locale } of [
     await expect(results).not.toContainText('Reserve service')
     for (const query of [
       '  WRITING ASSISTANT  ',
+      '  Ｗｒｉｔｉｎｇ　RESERVE-upstream  ',
       'writing-client',
       'internal-writing-route',
       'reserve-upstream',
@@ -811,7 +842,7 @@ for (const { width, locale } of [
     await expect(results.getByText('Art studio', { exact: true })).toBeVisible()
     await expect(results.getByText('Writing assistant', { exact: true })).toHaveCount(0)
     await search.fill('__no_model_matches__')
-    await expect(results).toContainText(zh ? '没有符合搜索条件的模型。' : 'No models match your search.')
+    await expect(page.getByRole('button', { name: zh ? '清除搜索和筛选' : 'Clear search and filters' })).toBeVisible()
     await expect(page.getByRole('link', { name: zh ? '添加模型' : 'Add model', exact: true })).toBeVisible()
     await search.fill('reserve-upstream')
 
@@ -859,7 +890,6 @@ test('Model destinations summarize the preferred layer across any number of laye
     display_name: null,
     balance: 'traffic_equalization',
     purpose: 'inference',
-    image_generation_bound: false,
     web_search_bound: false,
     is_enabled: true,
     targets,
@@ -899,16 +929,13 @@ test('Model destinations summarize the preferred layer across any number of laye
 
   await page.goto('/models')
   const rows = page.locator('[data-slot="table-container"]').getByRole('row')
-  await expect(rows.nth(1)).toContainText('GPT-6-Luna · OpenAI Codex')
-  await expect(rows.nth(1)).toContainText('1 fallback layer (1 available)')
-  await expect(rows.nth(1)).toContainText('1 destination unavailable')
-  await expect(rows.nth(1)).not.toContainText('gpt-6-luna')
-  await expect(rows.nth(2)).toContainText('GPT-6-Luna · OpenAI Codex')
-  await expect(rows.nth(2)).toContainText('Layers 1–2 unavailable')
-  await expect(rows.nth(2)).toContainText('1 fallback layer (1 available)')
-  await expect(rows.nth(3)).toContainText('2 destinations · Traffic equalization')
-  await expect(rows.nth(4)).toContainText('No available destination')
+  await expect(rows.nth(1)).toContainText('Partially available 2/3')
+  await expect(rows.nth(2)).toContainText('Fallback available 2/4')
+  await expect(rows.nth(3)).toContainText('Targets available 2/2')
+  await expect(rows.nth(4)).toContainText('Targets unavailable')
   await expect(rows.nth(4)).toContainText('Credential invalid: 1')
+  await expect(rows.nth(4)).not.toContainText(/Enabled|Disabled/)
+  await expect(page.getByRole('table')).not.toContainText(/GPT-6-Luna|OpenAI Codex|Zhipu|claude-x/i)
 })
 
 test('Mobile model links preserve new-tab navigation and keep row actions independent', async ({ page, context }) => {
@@ -943,7 +970,6 @@ test('Mobile model links preserve new-tab navigation and keep row actions indepe
             display_name: 'Mobile model',
             balance: 'traffic_equalization',
             purpose: 'inference',
-            image_generation_bound: false,
             web_search_bound: false,
             is_enabled: true,
             targets: [],
@@ -966,7 +992,7 @@ test('Mobile model links preserve new-tab navigation and keep row actions indepe
     }),
   )
   const href = await modelLink.getAttribute('href')
-  expect(href).toBe('/models/mobile-model')
+  expect(href).toBe('/admin/models/mobile-model')
   const opened = await context.newPage()
   await prepareApp(opened)
   await opened.goto(href!)
@@ -980,7 +1006,7 @@ test('Mobile model links preserve new-tab navigation and keep row actions indepe
 })
 
 test('Model Route curl always includes the selected API Key', async ({ page }) => {
-  await page.route('**/api/v1/models', async (route) => {
+  await page.route('**/api/v1/projects/project-gpt/models', async (route) => {
     await route.fulfill({
       json: {
         data: [
@@ -990,7 +1016,6 @@ test('Model Route curl always includes the selected API Key', async ({ page }) =
             display_name: 'GPT 5.4',
             balance: 'priority',
             purpose: 'inference',
-            image_generation_bound: false,
             web_search_bound: false,
             target_provider: 'provider',
             target_model: 'gpt-5.4',
@@ -1002,7 +1027,14 @@ test('Model Route curl always includes the selected API Key', async ({ page }) =
       },
     })
   })
-  await page.route('**/api/v1/api-keys', async (route) => {
+  await page.route('**/api/v1/projects/project-gpt', async (route) => {
+    await route.fulfill({
+      json: {
+        data: { id: 'project-gpt', name: 'GPT', is_enabled: true, allow_all_models: false, model_ids: ['model-gpt'] },
+      },
+    })
+  })
+  await page.route('**/api/v1/api-keys?project_id=project-gpt', async (route) => {
     await route.fulfill({
       json: {
         data: [
@@ -1011,17 +1043,15 @@ test('Model Route curl always includes the selected API Key', async ({ page }) =
             key: 'sk-test-secret',
             name: 'GPT key',
             is_enabled: true,
+            project_id: 'project-gpt',
             transparent_injection_enabled: false,
-            transparent_injections: [],
-            allow_all_models: false,
-            model_ids: ['model-gpt'],
           },
         ],
       },
     })
   })
 
-  await page.goto('/connect')
+  await page.goto('/projects/project-gpt/connect')
   await page.getByRole('tab', { name: 'Code' }).click()
   await page.getByRole('combobox', { name: 'Model' }).click()
   await page.getByRole('option', { name: 'gpt-5.4' }).click()
@@ -1042,7 +1072,6 @@ test('Model Route editor omits API Key and payload toggles', async ({ page }) =>
     display_name: 'Team GPT',
     balance: 'priority',
     purpose: 'inference',
-    image_generation_bound: false,
     web_search_bound: false,
     target_provider: 'provider',
     target_model: 'gpt-5.4',
@@ -1095,15 +1124,59 @@ test('Model Route editor omits API Key and payload toggles', async ({ page }) =>
     await route.fulfill({ json: { data: model } })
   })
 
-  await page.goto('/models')
+  await page.route('**/api/v1/stats/models**', (route) =>
+    route.fulfill({
+      json: {
+        data: [
+          {
+            model_id: model.id,
+            deleted: false,
+            model: model.model_id,
+            currency: { kind: 'usd', symbol: '$' },
+            cost: { amount: '7.25', known_count: 1, unknown_count: 0 },
+            billing: { amount: '14.50', known_count: 1, unknown_count: 0 },
+          },
+        ],
+      },
+    }),
+  )
+  await page.route('**/api/v1/projects/team', (route) =>
+    route.fulfill({
+      json: {
+        data: {
+          id: 'team',
+          name: 'Team',
+          description: '',
+          is_default: false,
+          is_enabled: true,
+          allow_all_models: true,
+          model_ids: [],
+          feature_overrides: {},
+          api_key_count: 0,
+          created_at: '',
+          updated_at: '',
+        },
+      },
+    }),
+  )
+  await page.goto('/projects/team')
+  const navigation = page.getByRole('navigation', { name: 'Primary navigation' })
+  await navigation.getByRole('link', { name: 'Global administration' }).click()
+  await navigation.getByRole('link', { name: 'Models', exact: true }).click()
   await expect(page.getByRole('link', { name: 'Edit' })).toHaveCount(0)
   const modelLink = page.getByRole('main').getByRole('link', { name: 'Team GPT', exact: true })
-  await expect(modelLink).toHaveAttribute('href', '/models/gpt-5.4')
+  await expect(modelLink).toHaveAttribute('href', '/admin/models/gpt-5.4')
   await modelLink.click()
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('Team GPT')
   await expect(page.getByRole('heading', { name: 'Edit model' })).toHaveCount(0)
   const editModelId = page.getByRole('combobox', { name: 'Model ID', exact: true })
   const editDisplayName = page.getByLabel('Display name', { exact: true })
+  await expect(editModelId).toHaveValue('gpt-5.4')
+  await expect(page.getByRole('main')).toContainText('Cost · 30 days: $7.25')
+  await page.reload()
+  await navigation.getByRole('link', { name: 'Return to project' }).click()
+  await expect(page).toHaveURL('/projects/team')
+  await page.goBack()
   await expect(editModelId).toHaveValue('gpt-5.4')
   await expect(editDisplayName).toHaveValue('Team GPT')
   await editModelId.fill('custom/edit-model')
@@ -1111,7 +1184,7 @@ test('Model Route editor omits API Key and payload toggles', async ({ page }) =>
   await expect(editModelId).toHaveValue('custom/edit-model')
   await expect(editDisplayName).toHaveValue('Team GPT')
   const editRouteBreadcrumb = page.getByRole('navigation', { name: 'Breadcrumb' })
-  await expect(editRouteBreadcrumb.getByRole('link', { name: 'Models' })).toHaveAttribute('href', '/models')
+  await expect(editRouteBreadcrumb.getByRole('link', { name: 'Models' })).toHaveAttribute('href', '/admin/models')
   await expect(editRouteBreadcrumb.getByText('Edit', { exact: true })).toHaveAttribute('aria-current', 'page')
   await expect(page.getByText('Require API key', { exact: true })).toHaveCount(0)
   await expect(page.getByText('Save request and response content', { exact: true })).toHaveCount(0)
@@ -1165,7 +1238,6 @@ test('Model Route editor derives thinking levels and identifies blocking destina
     target_model: 'wide-model',
     is_enabled: true,
     purpose: 'inference',
-    image_generation_bound: false,
     web_search_bound: false,
     created_at: '2026-08-17T00:00:00Z',
     supported_thinking_levels: ['off', 'low', 'high', 'xhigh'],
@@ -1258,7 +1330,6 @@ test('Model Route editor derives thinking levels and identifies blocking destina
           display_name: null,
           balance: 'priority',
           purpose: 'inference',
-          image_generation_bound: false,
           web_search_bound: false,
           target_provider: 'provider',
           target_model: 'wide-model',
@@ -1306,12 +1377,14 @@ test('Model Route editor derives thinking levels and identifies blocking destina
   for (const box of [nameInputBox, displayInputBox, purposeTriggerBox, balanceTriggerBox, columnBox]) {
     expect(box).not.toBeNull()
   }
-  // 设置列（48rem）在内容容器内居中；列宽足够时字段两两并排，短选项保持 16rem 并靠各自单元格左缘。
-  expect(columnBox!.width).toBeLessThanOrEqual(48 * rem + 1)
+  // 契约和计费共用居中的表单宽度；契约列足够宽时字段两两并排，短选项仍保持语义宽度。
+  const billing = (await page.getByRole('region', { name: 'Billing', exact: true }).boundingBox())!
   const route = (await page.locator('.route-page').boundingBox())!
-  expect(
-    Math.abs(columnBox!.x - route.x - (route.x + route.width - columnBox!.x - columnBox!.width)),
-  ).toBeLessThanOrEqual(1)
+  expect(columnBox!.width).toBeGreaterThan(billing.width)
+  expect(columnBox!.width).toBeLessThanOrEqual(48 * rem + 1)
+  expect(billing.x).toBeGreaterThan(columnBox!.x + columnBox!.width)
+  expect(Math.abs(billing.y - columnBox!.y)).toBeLessThanOrEqual(1)
+  expect(Math.abs(columnBox!.x - route.x - (route.x + route.width - billing.x - billing.width))).toBeLessThanOrEqual(1)
   const columnRight = columnBox!.x + columnBox!.width
   const cellWidth = (columnBox!.width - 1.5 * rem) / 2
   const rightCellX = columnBox!.x + cellWidth + 1.5 * rem
@@ -1571,7 +1644,7 @@ test('Route Builder loads Provider Models and edits priority-lane destinations i
   await expect(page.getByRole('heading', { name: 'Add model' })).toBeVisible()
   await expect(page.getByRole('combobox', { name: 'Purpose', exact: true })).toHaveText('Inference')
   const createRouteBreadcrumb = page.getByRole('navigation', { name: 'Breadcrumb' })
-  await expect(createRouteBreadcrumb.getByRole('link', { name: 'Models' })).toHaveAttribute('href', '/models')
+  await expect(createRouteBreadcrumb.getByRole('link', { name: 'Models' })).toHaveAttribute('href', '/admin/models')
   await expect(createRouteBreadcrumb.getByText('Create', { exact: true })).toHaveAttribute('aria-current', 'page')
   await expect(modelSearch).toHaveAttribute('placeholder', 'Search or enter Model ID')
   await expect(displayName).toHaveAttribute('placeholder', 'e.g. GPT-5.4')
@@ -1780,7 +1853,6 @@ test('Destination status reflects runtime state without overwriting the editor d
     target_model: 'upstream-model',
     is_enabled: true,
     purpose: 'inference',
-    image_generation_bound: false,
     web_search_bound: false,
     created_at: '2026-08-17T00:00:00Z',
     supported_thinking_levels: [],
@@ -1864,34 +1936,40 @@ test('Destination status reflects runtime state without overwriting the editor d
   const resourceTitle = page.getByRole('heading', { level: 1 })
   await expect(resourceTitle).toHaveText('status-route')
   const card = page.locator('[data-slot="target-card"][data-key="target-1"]')
-  await expect(card).toContainText('Cooling down')
-  await expect(card.getByRole('status')).toContainText('left')
+  const mark = card.locator('button[data-tone]')
+  await expect(mark).toHaveAccessibleName('Cooling down · 42s left')
+  await mark.focus()
+  await expect(page.getByRole('tooltip')).toHaveText('Cooling down · 42s left')
+  await page.keyboard.press('Escape')
+  await expect(page.getByRole('tooltip')).toHaveCount(0)
 
   await page.locator('#route-display-name').fill('My unsaved label')
   await expect(resourceTitle).toHaveText('status-route')
   statusMode = 'paused'
-  await expect(card.getByRole('status')).toHaveText('Allowance paused')
+  await expect(mark).toHaveAccessibleName('Allowance paused')
+  await mark.hover()
+  await expect(page.getByRole('tooltip')).toHaveText('Allowance paused')
   statusMode = 'invalid'
-  await expect(card.getByRole('status')).toHaveText('Invalid')
+  await expect(mark).toHaveAccessibleName('Invalid')
   statusMode = 'available'
-  await expect(card.getByRole('status')).toHaveText('Available')
+  await expect(mark).toHaveAccessibleName('Available')
   await expect(page.locator('#route-display-name')).toHaveValue('My unsaved label')
 
   const purposeSelect = page.getByRole('combobox', { name: 'Purpose', exact: true })
   await purposeSelect.click()
   await page.getByRole('option', { name: 'Image Generation', exact: true }).click()
-  await expect(card.getByRole('status')).toHaveText('Destination does not support this purpose')
-  await expect(card.getByRole('status')).toHaveAttribute('data-tone', 'error')
+  await expect(mark).toHaveAccessibleName('Destination does not support this purpose')
+  await expect(mark).toHaveAttribute('data-tone', 'error')
   await expect(page.getByRole('alert')).toHaveCount(0)
   await page.getByRole('button', { name: 'Save model', exact: true }).click()
   await expect(page.getByRole('alert')).toContainText('Provider · upstream-model')
   expect(writes).toBe(0)
   await purposeSelect.click()
   await page.getByRole('option', { name: 'Inference', exact: true }).click()
-  await expect(card.getByRole('status')).toHaveText('Available')
+  await expect(mark).toHaveAccessibleName('Available')
 
   statusMode = 'error'
-  await expect(card.getByRole('status')).toHaveCount(0)
+  await expect(mark).toHaveCount(0)
   const failure = page.getByRole('status').filter({ hasText: 'Destination status unavailable' })
   await expect(failure).toContainText('Status store unavailable')
   const retryButton = page.getByRole('button', { name: 'Retry' })
@@ -1899,7 +1977,7 @@ test('Destination status reflects runtime state without overwriting the editor d
 
   statusMode = 'available'
   await retryButton.click()
-  await expect(card.getByRole('status')).toHaveText('Available')
+  await expect(mark).toHaveAccessibleName('Available')
   await expect(page.getByRole('status').filter({ hasText: 'Destination status unavailable' })).toHaveCount(0)
   await expect(page.locator('#route-display-name')).toHaveValue('My unsaved label')
 })
@@ -1971,11 +2049,11 @@ test('Models empty state is global, never names an arbitrary provider, and point
   await expect(main).not.toContainText('Beta service')
   await expect(main.getByRole('link', { name: 'Browse provider models', exact: true })).toHaveAttribute(
     'href',
-    '/providers',
+    '/admin/providers',
   )
   await expect(main.getByRole('link', { name: 'Add a model manually', exact: true })).toHaveAttribute(
     'href',
-    '/models/new',
+    '/admin/models/new',
   )
 
   // 只有一个供应商时直接进入它的模型清单。
@@ -1983,7 +2061,7 @@ test('Models empty state is global, never names an arbitrary provider, and point
   await page.reload()
   await expect(main.getByRole('link', { name: 'Browse provider models', exact: true })).toHaveAttribute(
     'href',
-    '/providers/alpha?view=models',
+    '/admin/providers/alpha?view=models',
   )
 
   // 没有供应商时仍先引导连接供应商。
@@ -2018,6 +2096,16 @@ test('New model keeps the first destination layer on screen and offers a compact
   await expect(page.locator('[data-slot="target-dock"]')).toHaveCount(0)
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
 
+  const main = page.getByRole('main')
+  const mainBox = (await main.boundingBox())!
+  const bottom = mainBox.y + mainBox.height
+  expect(Math.abs(footerBox.y + footerBox.height - bottom)).toBeLessThanOrEqual(1)
+  await main.evaluate((node) => node.scrollTo({ top: node.scrollHeight }))
+  const lastSection = (await page.getByRole('region', { name: 'Thinking levels', exact: true }).boundingBox())!
+  const scrolledFooter = (await page.locator('[data-slot="model-editor-footer"]').boundingBox())!
+  expect(lastSection.y + lastSection.height).toBeLessThanOrEqual(scrolledFooter.y + 1)
+  expect(Math.abs(scrolledFooter.y + scrolledFooter.height - bottom)).toBeLessThanOrEqual(1)
+
   // 1440：预填一个目标时，首个优先级层完整出现在首屏内。
   await page.setViewportSize({ width: 1440, height: 900 })
   await page.goto('/models/new?provider=geo&model=geo-model')
@@ -2050,7 +2138,6 @@ test('Model editor keeps lanes, disabled area and footer on the form column at e
     display_name: 'Wide route',
     balance: 'traffic_equalization',
     purpose: 'inference',
-    image_generation_bound: false,
     web_search_bound: false,
     is_enabled: true,
     supported_thinking_levels: [],
@@ -2087,7 +2174,19 @@ test('Model editor keeps lanes, disabled area and footer on the form column at e
     const cards = page.locator('[data-slot="target-lane"] [data-slot="target-card"]')
     await expect(cards).toHaveCount(5)
     const { form, stack, dock, footer, save, title } = await stackBoxes()
-    expect(form.width, `form width at ${width}`).toBeLessThanOrEqual(48 * rem + 1)
+    const contract = (await page.getByRole('region', { name: 'Client model', exact: true }).boundingBox())!
+    const billing = (await page.getByRole('region', { name: 'Billing', exact: true }).boundingBox())!
+    expect(Math.abs(contract.x - form.x)).toBeLessThanOrEqual(1)
+    expect(Math.abs(billing.x + billing.width - form.x - form.width)).toBeLessThanOrEqual(1)
+    if (width >= 1440) {
+      expect(contract.width).toBeGreaterThan(billing.width)
+      expect(billing.x).toBeGreaterThan(contract.x + contract.width)
+      expect(Math.abs(contract.y - billing.y)).toBeLessThanOrEqual(1)
+    } else {
+      expect(form.width).toBeLessThanOrEqual(48 * rem + 1)
+      expect(billing.y).toBeGreaterThan(contract.y + contract.height)
+      expect(Math.abs(contract.x - billing.x)).toBeLessThanOrEqual(1)
+    }
     // 页头、层栈、停用区与固定操作区共用表单列的左缘；右缘上，层栈、停用区、固定操作区与主操作按钮对齐。
     expect(Math.abs(title.x - form.x)).toBeLessThanOrEqual(1)
     for (const box of [stack, dock, footer]) {
@@ -2113,6 +2212,7 @@ test('Model editor keeps lanes, disabled area and footer on the form column at e
     const route = (await page.locator('.route-page').boundingBox())!
     expect(Math.abs(form.x - route.x - (route.x + route.width - form.x - form.width))).toBeLessThanOrEqual(1)
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
+    expect(await page.getByRole('main').evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true)
   }
 })
 
@@ -2138,7 +2238,6 @@ async function mockScrollRoute(page: Page): Promise<void> {
     display_name: 'Scroll route',
     balance: 'traffic_equalization',
     purpose: 'inference',
-    image_generation_bound: false,
     web_search_bound: false,
     is_enabled: true,
     supported_thinking_levels: [],
@@ -2228,6 +2327,31 @@ test('Dragging a destination toward the page edge scrolls the page so it can rea
 
 test.describe('touch drag on a phone', () => {
   test.use({ hasTouch: true, isMobile: true, viewport: { width: 390, height: 740 } })
+
+  test('layer and destination actions keep the same draft when the editor changes width', async ({ page }) => {
+    await mockScrollRoute(page)
+    await page.goto('/models/scroll-route')
+    const lanes = page.locator('[data-slot="target-lane"]')
+    const first = lanes.first()
+    await first.getByRole('button', { name: 'Move layer down' }).tap()
+    await expect(first).toContainText('upstream-b')
+    await first.getByRole('button', { name: 'More actions for destination 2' }).tap()
+    await page.getByRole('menuitem', { name: 'Move to Layer 2' }).tap()
+    await expect(lanes).toHaveCount(2)
+    await expect(first).toContainText('upstream-a')
+    await expect(first).toContainText('upstream-b')
+
+    await page.setViewportSize({ width: 1280, height: 900 })
+    await first.getByRole('button', { name: 'More actions for destination 2' }).click()
+    await page.getByRole('menuitem', { name: 'Move destination 2 up' }).click()
+    await expect(lanes).toHaveCount(3)
+    await expect(first).toContainText('upstream-b')
+    await page.setViewportSize({ width: 320, height: 800 })
+    await lanes.nth(1).getByRole('button', { name: 'Merge up' }).tap()
+    await expect(lanes).toHaveCount(2)
+    await expect(first).toContainText('upstream-a')
+    await expect(first).toContainText('upstream-b')
+  })
 
   test('a destination moves between layers and into the disabled area by its handle, and a tap still opens the editor', async ({
     page,
@@ -2322,7 +2446,6 @@ test('Destination provider options filter by route purpose and keep readable nam
     display_name: 'Mismatched route',
     balance: 'traffic_equalization',
     purpose: 'inference',
-    image_generation_bound: false,
     web_search_bound: false,
     is_enabled: true,
     supported_thinking_levels: [],
@@ -2389,7 +2512,7 @@ test('Destination provider options filter by route purpose and keep readable nam
 
   for (const [purposeLabel, expectedOptions] of [
     ['Inference', ['Devin', 'Antigravity3']],
-    ['Web Search', ['Antigravity3', 'Staged Search']],
+    ['Web Search', ['Antigravity3', /Staged Search.*Disabled/]],
     ['Image Generation', ['Image Studio']],
   ] as const) {
     if (purposeLabel !== 'Inference') {
@@ -2428,7 +2551,7 @@ test('Destination provider options filter by route purpose and keep readable nam
     'No models from this provider support the selected purpose. Choose another provider or change the purpose.',
   )
   await providerBox.click()
-  await expect(dialog.getByRole('option')).toHaveText(['Antigravity3', 'Staged Search'])
+  await expect(dialog.getByRole('option')).toHaveText(['Antigravity3', /Staged Search.*Disabled/])
   await dialog.getByRole('option', { name: 'Antigravity3', exact: true }).click()
   await expect(providerBox).toHaveValue('Antigravity3')
 
@@ -2460,7 +2583,6 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
       display_name: 'Unconfigured route',
       balance: 'traffic_equalization',
       purpose: null,
-      image_generation_bound: false,
       web_search_bound: false,
       is_enabled: true,
       supported_thinking_levels: [],
@@ -2564,7 +2686,9 @@ test('Model editor pools same-model accounts, deduplicates strategy labels, and 
   page,
 }) => {
   const providers = [
-    geometryProvider('pool-a', 'Antigravity 1'),
+    geometryProvider('pool-a', 'Antigravity 1', ['inference'], {
+      account_hold: { reason: 'appeal_required', held_at: '2026-08-17T00:00:00Z', updated_at: '2026-08-17T00:00:00Z' },
+    }),
     geometryProvider('pool-b', 'Antigravity 2'),
     geometryProvider('pool-c', 'Antigravity 3'),
     geometryProvider('pool-d', 'Antigravity 4'),
@@ -2604,7 +2728,6 @@ test('Model editor pools same-model accounts, deduplicates strategy labels, and 
     display_name: 'Pooled Neon',
     balance: 'traffic_equalization',
     purpose: 'inference',
-    image_generation_bound: false,
     web_search_bound: false,
     is_enabled: true,
     supported_thinking_levels: ['medium'],
@@ -2630,13 +2753,17 @@ test('Model editor pools same-model accounts, deduplicates strategy labels, and 
       }
     | undefined
   let regenPayload: Record<string, unknown> | undefined
+  const upgrade = { ...summary, id: 'gemini-4.1-neon', name: 'Gemini 4.1 Neon' }
   await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: providers } }))
-  await page.route('**/api/v1/providers/*/models', (route) => route.fulfill({ json: { data: { models: [summary] } } }))
+  await page.route('**/api/v1/providers/*/models', (route) => {
+    const models = [summary, { ...upgrade, available: !route.request().url().includes('/pool-c/') }]
+    return route.fulfill({ json: { data: { models } } })
+  })
   await page.route('**/api/v1/providers/*/model?*', (route) =>
     route.fulfill({
       json: {
         data: {
-          id: 'gemini-4-neon',
+          id: upgrade.id,
           metadata: { reasoning_efforts: ['low', 'medium', 'high'] },
           thinking_level_map: thinkingMap('medium'),
         },
@@ -2650,7 +2777,22 @@ test('Model editor pools same-model accounts, deduplicates strategy labels, and 
     }
     return route.fulfill({ json: { data: saved } })
   })
-  await page.route('**/api/v1/models/pooled-route/target-statuses', (route) => route.fulfill({ json: { data: [] } }))
+  await page.route('**/api/v1/models/pooled-route/target-statuses', (route) =>
+    route.fulfill({
+      json: {
+        data: saved.targets.map((item) => ({
+          target_id: item.id,
+          backend_kind: 'provider',
+          provider_id: item.provider_id,
+          model: item.model,
+          state: 'available',
+          credential_invalid: false,
+          allowance_suspended: item.id === 't2',
+          cooldown_remaining_ms: null,
+        })),
+      },
+    }),
+  )
   await page.route('**/api/v1/models/pooled-route/target-groups/thinking-map/regenerate', (route) => {
     regenPayload = route.request().postDataJSON()
     const nextTargets = saved.targets.map((item) =>
@@ -2674,8 +2816,24 @@ test('Model editor pools same-model accounts, deduplicates strategy labels, and 
   await expect(laneStack).not.toContainText('Latency preference')
   await expect(laneStack).not.toContainText('priority 20')
 
-  // 打开模型组配置抽屉：修改共享超时 300s → 180s（不勾选覆盖独立），并触发组级重新生成思考映射。
+  // 同一挂起账号的独立目标和池内目标都不能因未冷却而显示正常。
   const neonGroup = laneStack.locator('[data-slot="target-model-group"][data-model="gemini-4-neon"]')
+  const cards = neonGroup.locator('[data-slot="target-card"]')
+  await expect(laneStack.getByRole('button', { name: 'Appeal required' })).toHaveCount(2)
+  for (const [name, label, tone] of [
+    ['Antigravity 1', 'Appeal required', 'warning'],
+    ['Antigravity 2', 'Allowance paused', 'warning'],
+    ['Antigravity 3', 'Available', 'healthy'],
+  ]) {
+    const card = cards.filter({ hasText: name })
+    const mark = card.getByRole('button', { name: label, exact: true })
+    await expect(mark).toHaveAttribute('data-tone', tone)
+    await expect(card).not.toContainText(label)
+    await mark.hover()
+    await expect(page.getByRole('tooltip', { name: label, exact: true })).toBeVisible()
+  }
+
+  // 打开模型组配置抽屉：修改共享超时 300s → 180s（不勾选覆盖独立），并触发组级重新生成思考映射。
   await expect(neonGroup.locator('[data-slot="target-card"][data-config-mode="custom"]')).toHaveCount(1)
   await neonGroup.getByRole('button', { name: 'Group config', exact: true }).click()
 
@@ -2692,11 +2850,20 @@ test('Model editor pools same-model accounts, deduplicates strategy labels, and 
       include_custom: false,
     })
 
+  const upstream = groupSheet.getByRole('combobox', { name: 'Upstream model' })
+  await upstream.fill('4.1')
+  await page.getByRole('option', { name: /Gemini 4.1 Neon/ }).click()
+  await expect(upstream).toHaveValue(upgrade.name)
+  await expect(groupSheet.getByRole('button', { name: 'Regenerate group map' })).toHaveCount(0)
+  await groupSheet.getByRole('checkbox').check()
+  await expect(groupSheet.getByRole('button', { name: 'Apply to group' })).toBeDisabled()
+  await groupSheet.getByRole('checkbox').uncheck()
   await groupSheet.getByLabel('First token timeout').fill('180')
   await groupSheet.getByRole('button', { name: 'Apply to group', exact: true }).click()
   await expect(groupSheet).toHaveCount(0)
 
-  // 保存时：pool-a/pool-b 的 gemini-4-neon 更新为 180s + shared，pool-c 保持 60s + custom。
+  // 只有跟随组配置的账号切换模型，独立账号仍绑定原模型。
+  await expect(neonGroup.locator('[data-slot="target-card"]')).toHaveCount(1)
   await page.getByRole('button', { name: 'Save model', exact: true }).click()
   await expect.poll(() => savedPayload?.targets).toBeDefined()
   const byTarget = Object.fromEntries(
@@ -2705,8 +2872,8 @@ test('Model editor pools same-model accounts, deduplicates strategy labels, and 
       item.first_token_timeout_ms,
     ]),
   )
-  expect(byTarget['pool-a:gemini-4-neon:shared']).toBe(180_000)
-  expect(byTarget['pool-b:gemini-4-neon:shared']).toBe(180_000)
+  expect(byTarget['pool-a:gemini-4.1-neon:shared']).toBe(180_000)
+  expect(byTarget['pool-b:gemini-4.1-neon:shared']).toBe(180_000)
   expect(byTarget['pool-c:gemini-4-neon:custom']).toBe(60_000)
   expect(byTarget['pool-a:claude-fallback:shared']).toBe(120_000)
 
@@ -2765,7 +2932,6 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
       display_name: 'Shared Account Route',
       balance: 'traffic_equalization',
       purpose: 'inference',
-      image_generation_bound: false,
       web_search_bound: false,
       is_enabled: true,
       supported_thinking_levels: [],
@@ -2850,7 +3016,6 @@ test('Model editor separates same model across different provider types into ind
     display_name: 'Cross Type Route',
     balance: 'traffic_equalization',
     purpose: 'inference',
-    image_generation_bound: false,
     web_search_bound: false,
     is_enabled: true,
     supported_thinking_levels: ['medium'],
@@ -2859,17 +3024,35 @@ test('Model editor separates same model across different provider types into ind
   }
 
   let regenPayload: Record<string, unknown> | undefined
-  let savedPayload: { targets?: { provider_id: string; first_token_timeout_ms: number }[] } | undefined
+  const upgrade = { ...summary, id: 'gemini-3-pro', name: 'Gemini 3 Pro' }
+  let savedPayload:
+    | {
+        targets?: {
+          provider_id: string
+          model: string
+          first_token_timeout_ms: number
+          thinking_level_map: ReturnType<typeof thinkingMap>
+        }[]
+      }
+    | undefined
   await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: providers } }))
   await page.route('**/api/v1/vendors', (route) => route.fulfill({ json: { data: descriptors } }))
-  await page.route('**/api/v1/providers/*/models', (route) => route.fulfill({ json: { data: { models: [summary] } } }))
+  await page.route('**/api/v1/providers/*/models', (route) => {
+    const models = route.request().url().includes('/or-a/') ? [summary] : [summary, upgrade]
+    return route.fulfill({ json: { data: { models } } })
+  })
+  await page.route(
+    '**/api/v1/providers/ag-b/models',
+    (route) => route.fulfill({ status: 503, json: { error: 'Inventory unavailable' } }),
+    { times: 1 },
+  )
   await page.route('**/api/v1/providers/*/model?*', (route) =>
     route.fulfill({
       json: {
         data: {
-          id: 'gemini-2.5-pro',
+          id: upgrade.id,
           metadata: { reasoning_efforts: ['low', 'medium', 'high'] },
-          thinking_level_map: thinkingMap('medium'),
+          thinking_level_map: thinkingMap('high'),
         },
       },
     }),
@@ -2911,6 +3094,10 @@ test('Model editor separates same model across different provider types into ind
   const groupSheet = page.locator('[data-slot="group-config-sheet"]')
   await expect(groupSheet).toBeVisible()
   await expect(groupSheet.locator('[data-slot="group-provider-type"]')).toHaveText('Antigravity')
+  await expect(groupSheet.getByRole('alert')).toContainText('Antigravity B')
+  await expect(groupSheet.getByRole('combobox', { name: 'Upstream model' })).toBeDisabled()
+  await groupSheet.getByRole('button', { name: 'Retry' }).click()
+  await expect(groupSheet.getByRole('combobox', { name: 'Upstream model' })).toBeEnabled()
   await groupSheet.getByRole('button', { name: 'Regenerate group map', exact: true }).click()
   await expect
     .poll(() => regenPayload)
@@ -2922,6 +3109,16 @@ test('Model editor separates same model across different provider types into ind
       include_custom: false,
     })
 
+  const upstream = groupSheet.getByRole('combobox', { name: 'Upstream model' })
+  await upstream.click()
+  await page.getByRole('option', { name: /Gemini 3 Pro/ }).click()
+  await expect(upstream).toHaveValue(upgrade.name)
+  await groupSheet.getByRole('button', { name: 'Cancel' }).click()
+  await expect(modelGroups).toHaveCount(2)
+  await agGroup.getByRole('button', { name: 'Group config', exact: true }).click()
+  await expect(upstream).toHaveValue(summary.name)
+  await upstream.click()
+  await page.getByRole('option', { name: /Gemini 3 Pro/ }).click()
   await groupSheet.getByLabel('First token timeout').fill('210')
   await groupSheet.getByRole('button', { name: 'Apply to group', exact: true }).click()
   await expect(groupSheet).toHaveCount(0)
@@ -2935,6 +3132,12 @@ test('Model editor separates same model across different provider types into ind
   expect(timeouts['ag-a']).toBe(210_000)
   expect(timeouts['ag-b']).toBe(210_000)
   expect(timeouts['or-a']).toBe(120_000)
+  expect(savedPayload?.targets?.map((item) => item.model)).toEqual([upgrade.id, upgrade.id, summary.id])
+  expect(savedPayload?.targets?.map((item) => item.thinking_level_map[3].control.value)).toEqual([
+    'high',
+    'high',
+    'medium',
+  ])
 })
 
 test('Batch add sheet filters strictly to same provider type accounts that have the target model', async ({ page }) => {
@@ -2970,7 +3173,6 @@ test('Batch add sheet filters strictly to same provider type accounts that have 
     display_name: 'Batch Filter Route',
     balance: 'traffic_equalization',
     purpose: 'inference',
-    image_generation_bound: false,
     web_search_bound: false,
     is_enabled: true,
     supported_thinking_levels: [],
@@ -3069,7 +3271,6 @@ test('Single-account target renders as flat row and upgrades to pooled group whe
     display_name: 'Flat to Pooled Route',
     balance: 'traffic_equalization',
     purpose: 'inference',
-    image_generation_bound: false,
     web_search_bound: false,
     is_enabled: true,
     supported_thinking_levels: [],
@@ -3102,7 +3303,20 @@ test('Single-account target renders as flat row and upgrades to pooled group whe
   )
   await page.route('**/api/v1/models/flat-to-pooled-route', (route) => route.fulfill({ json: { data: saved } }))
   await page.route('**/api/v1/models/flat-to-pooled-route/target-statuses', (route) =>
-    route.fulfill({ json: { data: [] } }),
+    route.fulfill({
+      json: {
+        data: [
+          {
+            target_id: 't1',
+            backend_kind: 'provider',
+            provider_id: 'ag-1',
+            model: 'gemini-2.5-pro',
+            state: 'available',
+            cooldown_remaining_ms: null,
+          },
+        ],
+      },
+    }),
   )
 
   await page.setViewportSize({ width: 1280, height: 900 })
@@ -3117,16 +3331,35 @@ test('Single-account target renders as flat row and upgrades to pooled group whe
   await expect(group).toContainText('Antigravity 1')
   await expect(group).toContainText('300s')
 
-  // 无嵌套 button，点击主行可打开单目标详情抽屉。
+  // 状态标识和编辑入口相互独立，点击标识不打开详情抽屉。
   const card = group.locator('[data-slot="target-card"]')
-  await expect(card.locator('button')).toHaveCount(0)
-  await card.click()
+  const edit = card.getByRole('button', { name: 'Edit destination 1' })
+  await expect(edit.getByRole('button')).toHaveCount(0)
+  await card.getByRole('button', { name: 'Available' }).click()
+  await expect(page.getByRole('tooltip', { name: 'Available' })).toBeVisible()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await edit.click()
   await expect(page.getByRole('dialog')).toBeVisible()
   await page.getByRole('button', { name: 'Confirm', exact: true }).click()
   await expect(page.getByRole('dialog')).toHaveCount(0)
 
+  const add = group.getByRole('button', { name: 'Add accounts', exact: true })
+  for (const width of [1280, 360, 320]) {
+    await page.setViewportSize({ width, height: 800 })
+    const info = (await card.boundingBox())!
+    const name = (await card.getByText('Gemini 2.5 Pro', { exact: true }).boundingBox())!
+    const button = (await add.boundingBox())!
+    expect(info.width).toBeGreaterThan((await group.boundingBox())!.width * 0.9)
+    expect(button.x).toBeGreaterThanOrEqual(name.x + name.width)
+    expect(button.y).toBeLessThanOrEqual(name.y)
+    expect(button.y + button.height).toBeGreaterThanOrEqual(name.y + name.height)
+  }
+  await card.getByText('Gemini 2.5 Pro', { exact: true }).click()
+  await expect(page.locator('[data-slot="target-detail-sheet"]')).toBeVisible()
+  await page.getByRole('button', { name: 'Confirm', exact: true }).click()
+
   // 通过加账号加入第 2 个同类型账号后，自动升级为多账号聚合组并继承 300s 配置。
-  await group.getByRole('button', { name: 'Add accounts', exact: true }).click()
+  await add.click()
   const batchSheet = page.locator('[data-slot="batch-add-sheet"]')
   await expect(batchSheet).toBeVisible()
   await batchSheet.getByText('Antigravity 2').click()
@@ -3139,4 +3372,311 @@ test('Single-account target renders as flat row and upgrades to pooled group whe
   await expect(group.getByRole('button', { name: 'Group config', exact: true })).toBeVisible()
   await expect(group).toContainText('2 accounts')
   await expect(group).toContainText('300s')
+
+  // 短账号并排显示，点按其中一个仍只编辑对应的目标。
+  await page.setViewportSize({ width: 360, height: 800 })
+  const firstAccount = group.getByRole('button', { name: 'Edit destination 1', exact: true })
+  const secondAccount = group.getByRole('button', { name: 'Edit destination 2', exact: true })
+  const left = (await firstAccount.boundingBox())!
+  const right = (await secondAccount.boundingBox())!
+  expect(right.y).toBe(left.y)
+  expect(right.x).toBeGreaterThanOrEqual(left.x + left.width)
+  await secondAccount.click()
+  await expect(page.getByRole('combobox', { name: 'Destination 2 provider' })).toHaveValue('Antigravity 2')
 })
+
+for (const locale of ['en-US', 'zh-CN'] as const) {
+  test(`Disabled providers are clearly marked across model routing layers, dock, and sheets (${locale})`, async ({
+    page,
+  }) => {
+    const zh = locale === 'zh-CN'
+    const disabledProviderLabel = zh ? '供应商已禁用' : 'Provider disabled'
+    const disabledStatusLabel = zh ? '已禁用' : 'Disabled'
+    const availableLabel = zh ? '正常' : 'Available'
+    const disabledNotice = zh
+      ? '该供应商已禁用，重新启用前不会接收请求。'
+      : 'This provider is disabled and will not receive requests until enabled.'
+
+    await page.addInitScript((language) => localStorage.setItem('stravia-locale', language), locale)
+    await page.setViewportSize({ width: 1280, height: 900 })
+
+    const providers = [
+      geometryProvider('codex-disabled', 'OpenAI Codex kkyy', ['inference'], {
+        vendor: 'codex',
+        protocol: 'open-responses',
+        is_enabled: false,
+      }),
+      geometryProvider('ag-active', 'Antigravity 1', ['inference'], {
+        vendor: 'antigravity',
+        protocol: 'gemini',
+        is_enabled: true,
+      }),
+      geometryProvider('ag-disabled', 'Antigravity 2', ['inference'], {
+        vendor: 'antigravity',
+        protocol: 'gemini',
+        is_enabled: false,
+      }),
+      geometryProvider('ag-batch-disabled', 'Antigravity 3', ['inference'], {
+        vendor: 'antigravity',
+        protocol: 'gemini',
+        is_enabled: false,
+      }),
+    ]
+    const descriptors = [
+      { provider_id: 'codex', display_name: 'Codex' },
+      { provider_id: 'antigravity', display_name: 'Antigravity' },
+    ]
+    const codexSummary = {
+      id: 'gpt-6.3-astra',
+      name: 'GPT-6.3-Astra',
+      available: true,
+      route_purposes: ['inference'],
+      specification: {
+        limit: { context: 272_000 },
+        modalities: { input: ['text', 'image', 'audio'], output: ['text'] },
+      },
+    }
+    const agSummary = {
+      id: 'gemini-4-neon',
+      name: 'Gemini 4 Neon',
+      available: true,
+      route_purposes: ['inference'],
+      specification: {
+        limit: { context: 512_000 },
+        modalities: { input: ['text', 'image', 'video'], output: ['text'] },
+      },
+    }
+    const saved = {
+      id: 'disabled-provider-route',
+      model_id: 'disabled-provider-route',
+      display_name: 'Disabled Provider Route',
+      balance: 'traffic_equalization',
+      purpose: 'inference',
+      web_search_bound: false,
+      is_enabled: true,
+      supported_thinking_levels: [],
+      created_at: '2026-08-17T00:00:00Z',
+      targets: [
+        {
+          id: 'target-flat-disabled',
+          backend_kind: 'provider',
+          purpose_mismatch: false,
+          route_purposes: ['inference'],
+          model_id: 'disabled-provider-route',
+          provider_id: 'codex-disabled',
+          model: 'gpt-6.3-astra',
+          model_name: 'GPT-6.3-Astra',
+          enabled: true,
+          priority: 20,
+          first_token_timeout_ms: 120_000,
+          target_retry_budget: 5,
+          target_cooldown_ms: 120_000,
+          config_mode: 'shared',
+          created_at: '2026-08-17T00:00:00Z',
+          thinking_level_map: [],
+        },
+        {
+          id: 'target-pool-active',
+          backend_kind: 'provider',
+          purpose_mismatch: false,
+          route_purposes: ['inference'],
+          model_id: 'disabled-provider-route',
+          provider_id: 'ag-active',
+          model: 'gemini-4-neon',
+          model_name: 'Gemini 4 Neon',
+          enabled: true,
+          priority: 10,
+          first_token_timeout_ms: 120_000,
+          target_retry_budget: 5,
+          target_cooldown_ms: 120_000,
+          config_mode: 'shared',
+          created_at: '2026-08-17T00:00:00Z',
+          thinking_level_map: [],
+        },
+        {
+          id: 'target-pool-disabled',
+          backend_kind: 'provider',
+          purpose_mismatch: false,
+          route_purposes: ['inference'],
+          model_id: 'disabled-provider-route',
+          provider_id: 'ag-disabled',
+          model: 'gemini-4-neon',
+          model_name: 'Gemini 4 Neon',
+          enabled: true,
+          priority: 10,
+          first_token_timeout_ms: 120_000,
+          target_retry_budget: 5,
+          target_cooldown_ms: 120_000,
+          config_mode: 'shared',
+          created_at: '2026-08-17T00:00:00Z',
+          thinking_level_map: [],
+        },
+        {
+          id: 'target-dock-disabled',
+          backend_kind: 'provider',
+          purpose_mismatch: false,
+          route_purposes: ['inference'],
+          model_id: 'disabled-provider-route',
+          provider_id: 'codex-disabled',
+          model: 'gpt-6.3-astra',
+          model_name: 'GPT-6.3-Astra',
+          enabled: false,
+          priority: 0,
+          first_token_timeout_ms: 120_000,
+          target_retry_budget: 5,
+          target_cooldown_ms: 120_000,
+          config_mode: 'shared',
+          created_at: '2026-08-17T00:00:00Z',
+          thinking_level_map: [],
+        },
+      ],
+    }
+
+    let flatProviderDisabled = true
+    await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: providers } }))
+    await page.route('**/api/v1/vendors', (route) => route.fulfill({ json: { data: descriptors } }))
+    await page.route('**/api/v1/providers/codex-disabled/models', (route) =>
+      route.fulfill({ json: { data: { models: [codexSummary] } } }),
+    )
+    await page.route('**/api/v1/providers/ag-*/models', (route) =>
+      route.fulfill({ json: { data: { models: [agSummary] } } }),
+    )
+    await page.route('**/api/v1/providers/*/model?*', (route) =>
+      route.fulfill({ json: { data: { id: 'gpt-6.3-astra', metadata: {}, thinking_level_map: [] } } }),
+    )
+    await page.route('**/api/v1/models/disabled-provider-route', (route) => route.fulfill({ json: { data: saved } }))
+    await page.route('**/api/v1/models/disabled-provider-route/target-statuses', (route) =>
+      route.fulfill({
+        json: {
+          data: [
+            {
+              target_id: 'target-flat-disabled',
+              backend_kind: 'provider',
+              provider_id: 'codex-disabled',
+              model: 'gpt-6.3-astra',
+              state: 'available',
+              provider_disabled: flatProviderDisabled,
+              credential_invalid: false,
+              allowance_suspended: false,
+              cooldown_remaining_ms: null,
+            },
+            {
+              target_id: 'target-pool-active',
+              backend_kind: 'provider',
+              provider_id: 'ag-active',
+              model: 'gemini-4-neon',
+              state: 'available',
+              provider_disabled: false,
+              credential_invalid: false,
+              allowance_suspended: false,
+              cooldown_remaining_ms: null,
+            },
+            {
+              target_id: 'target-pool-disabled',
+              backend_kind: 'provider',
+              provider_id: 'ag-disabled',
+              model: 'gemini-4-neon',
+              state: 'available',
+              provider_disabled: true,
+              credential_invalid: false,
+              allowance_suspended: false,
+              cooldown_remaining_ms: null,
+            },
+          ],
+        },
+      }),
+    )
+
+    await page.goto('/models/disabled-provider-route')
+
+    // 1. Flat single target with disabled provider shows neutral "Provider disabled" instead of green "Available".
+    const flatCard = page.locator('[data-slot="target-card"][data-key="target-1"]')
+    await expect(flatCard).toHaveAttribute('data-provider-disabled', 'true')
+    await expect(flatCard.getByRole('button', { name: disabledProviderLabel })).toHaveAttribute('data-tone', 'neutral')
+
+    // 2. Pooled group marks only the disabled account pill while enabled sibling remains healthy.
+    const activePill = page.locator('[data-slot="target-card"][data-key="target-2"]')
+    await expect(activePill).not.toHaveAttribute('data-provider-disabled', 'true')
+    await expect(activePill.getByRole('button', { name: availableLabel })).toHaveAttribute('data-tone', 'healthy')
+
+    const disabledPill = page.locator('[data-slot="target-card"][data-key="target-3"]')
+    await expect(disabledPill).toHaveAttribute('data-provider-disabled', 'true')
+    await expect(disabledPill.getByRole('button', { name: disabledProviderLabel })).toHaveAttribute(
+      'data-tone',
+      'neutral',
+    )
+
+    // 3. Disabled dock target also surfaces provider-disabled status.
+    const dockCard = page.locator('[data-slot="target-card"][data-key="target-4"]')
+    await expect(dockCard).toHaveAttribute('data-provider-disabled', 'true')
+    await expect(dockCard.getByRole('button', { name: disabledProviderLabel })).toHaveAttribute('data-tone', 'neutral')
+
+    const pooledGroup = page.locator('[data-slot="target-model-group"][data-model="gemini-4-neon"]')
+    const config = pooledGroup.getByRole('button', { name: zh ? '组配置' : 'Group config', exact: true })
+    const add = pooledGroup.getByRole('button', { name: zh ? '加账号' : 'Add accounts', exact: true })
+    await page.setViewportSize({ width: zh ? 360 : 320, height: 800 })
+    const account = (await activePill.boundingBox())!
+    const otherAccount = (await disabledPill.boundingBox())!
+    // 状态文字收进提示后，窄屏也能并排展示两个短账号，且点击区域不重叠。
+    expect(account.height).toBeGreaterThanOrEqual(36)
+    expect(otherAccount.height).toBeGreaterThanOrEqual(36)
+    expect(otherAccount.y).toBe(account.y)
+    expect(otherAccount.x).toBeGreaterThanOrEqual(account.x + account.width)
+    await disabledPill.getByRole('button', { name: disabledProviderLabel }).hover()
+    await expect(page.getByRole('tooltip', { name: disabledProviderLabel })).toBeVisible()
+    expect((await config.boundingBox())!.y).toBe((await add.boundingBox())!.y)
+    for (const lane of await page.locator('[data-slot="target-lane"]').all()) {
+      expect(await lane.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true)
+    }
+
+    // 4. TargetDetailSheet displays disabled notice and marks disabled providers in combobox.
+    await flatCard.click()
+    const detailSheet = page.locator('[data-slot="target-detail-sheet"]')
+    await expect(detailSheet).toBeVisible()
+    await expect(detailSheet.locator('[data-slot="target-provider-disabled-notice"]')).toContainText(disabledNotice)
+    const providerCombobox = detailSheet.getByRole('combobox', {
+      name: zh ? '请求目标 1 的供应商' : 'Destination 1 provider',
+      exact: true,
+    })
+    await providerCombobox.click()
+    await expect(
+      detailSheet.getByRole('option', { name: new RegExp(`OpenAI Codex kkyy.*${disabledStatusLabel}`) }),
+    ).toBeVisible()
+    await page.keyboard.press('Escape')
+    await detailSheet.getByRole('button', { name: zh ? '取消' : 'Cancel', exact: true }).click()
+    await expect(detailSheet).toHaveCount(0)
+
+    // 5. GroupConfigSheet marks disabled member chip.
+    await config.click()
+    const groupSheet = page.locator('[data-slot="group-config-sheet"]')
+    await expect(groupSheet).toBeVisible()
+    const disabledMemberBtn = groupSheet.locator('button[data-provider-disabled="true"]')
+    await expect(disabledMemberBtn).toContainText('Antigravity 2')
+    await expect(disabledMemberBtn).toContainText(disabledProviderLabel)
+    await groupSheet.getByRole('button', { name: zh ? '取消' : 'Cancel', exact: true }).click()
+    await expect(groupSheet).toHaveCount(0)
+
+    // 6. BatchAddSheet marks disabled candidate providers.
+    await add.click()
+    const batchSheet = page.locator('[data-slot="batch-add-sheet"]')
+    await expect(batchSheet).toBeVisible()
+    const candidateRow = batchSheet.locator('label').filter({ hasText: 'Antigravity 3' })
+    await expect(candidateRow).toContainText(disabledStatusLabel)
+    await batchSheet.getByRole('button', { name: zh ? '取消' : 'Cancel', exact: true }).click()
+    await expect(batchSheet).toHaveCount(0)
+
+    // 7. Live status refresh flips flat card back to healthy once provider is re-enabled upstream.
+    flatProviderDisabled = false
+    await expect(flatCard).not.toHaveAttribute('data-provider-disabled', 'true')
+    await expect(flatCard.getByRole('button', { name: availableLabel })).toHaveAttribute('data-tone', 'healthy')
+
+    // 停用区的用途冲突不应遮掉供应商禁用提示。
+    await page.getByRole('combobox', { name: zh ? '用途' : 'Purpose', exact: true }).click()
+    await page.getByRole('option', { name: zh ? '图片生成' : 'Image Generation', exact: true }).click()
+    const dockMark = dockCard.getByRole('button', { name: new RegExp(disabledProviderLabel) })
+    await expect(dockMark).toHaveAttribute('data-tone', 'error')
+    await dockMark.hover()
+    const hint = page.getByRole('tooltip').filter({ hasText: disabledProviderLabel })
+    await expect(hint).toContainText(zh ? '请求目标不支持此用途' : 'Destination does not support this purpose')
+  })
+}

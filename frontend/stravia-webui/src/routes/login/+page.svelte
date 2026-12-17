@@ -1,6 +1,9 @@
 <script lang="ts">
+import RoutePage from '#lib/components/route-page.svelte'
 import { goto } from '$app/navigation'
 import { resolve } from '$app/paths'
+import { useQueryClient } from '@tanstack/svelte-query'
+import { adminIdentityQuery } from '#lib/admin-client.js'
 import * as m from '#lib/paraglide/messages.js'
 import SecretInput from '#lib/components/secret-input.svelte'
 
@@ -13,6 +16,7 @@ import * as Field from '#lib/components/ui/field/index.js'
 import { Input } from '#lib/components/ui/input/index.js'
 import { Spinner } from '#lib/components/ui/spinner/index.js'
 
+const queryClient = useQueryClient()
 let username = $state('')
 let password = $state('')
 let submitting = $state(false)
@@ -34,7 +38,8 @@ async function submit(): Promise<void> {
   submitting = true
   errorKind = undefined
   try {
-    await login(submittedUsername, password)
+    const session = await login(submittedUsername, password)
+    queryClient.setQueryData(adminIdentityQuery.queryKey, { username: session.username })
     await goto(resolve('/'), { replace: true })
   } catch (cause) {
     const status = (cause as { status?: number }).status
@@ -48,11 +53,11 @@ async function submit(): Promise<void> {
 
 <svelte:head><title>{m.login_sign_stravia()} · Stravia</title></svelte:head>
 
-<main class="grid place-items-center bg-background p-4 sm:p-8">
-  <div class="flex w-full max-w-md flex-col gap-8">
-    <header class="flex items-center justify-between gap-4">
+<RoutePage variant="standalone">
+  <div class="flex w-full max-w-md flex-col gap-6">
+    <header class="flex items-center justify-between gap-4 border-b pb-5">
       <div class="flex min-w-0 items-center gap-2" aria-label="Stravia 观策行">
-        <BrandMark class="size-8" state={submitting ? 'running' : 'static'} />
+        <BrandMark class="size-7 shrink-0" state={submitting ? 'running' : 'static'} />
         <p class="text-lg"><BrandWordmark /></p>
         <p class="text-xs tracking-[0.08em] text-muted-foreground">观策行</p>
       </div>
@@ -60,7 +65,11 @@ async function submit(): Promise<void> {
     </header>
 
     <section aria-labelledby="login-title">
-      <h1 id="login-title" class="font-structural text-2xl font-semibold">{m.login_sign_stravia()}</h1>
+      <h1
+        id="login-title"
+        class="font-structural text-[1.375rem] leading-[1.2] font-semibold tracking-[-0.025em] sm:text-2xl sm:leading-[1.15]">
+        {m.login_sign_stravia()}
+      </h1>
       <form
         class="mt-6"
         onsubmit={(event) => {
@@ -97,4 +106,4 @@ async function submit(): Promise<void> {
       </form>
     </section>
   </div>
-</main>
+</RoutePage>

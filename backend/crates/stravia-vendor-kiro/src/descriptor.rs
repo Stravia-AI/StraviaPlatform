@@ -96,6 +96,7 @@ pub(super) fn descriptor() -> VendorDescriptor {
         canonical_format_version: CANONICAL_FORMAT_VERSION,
         kind: VendorKind::Dedicated,
         supports_tool_feedback: false,
+        forwards_responses_image_generation: Some(false),
         egress_shapes: vec![
             serde_json::from_str(include_str!("../egress-shape.json"))
                 .expect("valid Kiro CLI 3.4.0 egress shape"),
@@ -108,6 +109,9 @@ pub(super) fn descriptor() -> VendorDescriptor {
             description: None,
             website: Some("https://kiro.dev".into()),
             implementation: None,
+            image_reference_limits: Default::default(),
+            default_image_reference_limit: None,
+            supports_transparent_image_background: false,
             channels: vec![
                 channel(
                     GOOGLE_CHANNEL,

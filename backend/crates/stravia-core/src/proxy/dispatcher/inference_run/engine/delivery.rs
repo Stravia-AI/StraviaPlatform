@@ -159,6 +159,12 @@ impl DeliveryAdapter {
         }
     }
 
+    pub(super) fn begin_output_segment(&mut self) {
+        if let Self::Stream { encoder, .. } = self {
+            encoder.begin_output_segment();
+        }
+    }
+
     pub(super) fn deliver_canonical(
         &mut self,
         response: &AiResponse,

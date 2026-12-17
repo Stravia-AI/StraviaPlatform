@@ -137,15 +137,19 @@ describe('Vite development proxy', () => {
 })
 
 describe('stripLegacyFontFallbacks', () => {
-  test('drops woff and truetype fallbacks from KaTeX and IBM Plex when woff2 is present', () => {
+  test('drops woff and truetype fallbacks from KaTeX and bundled UI fonts when woff2 is present', () => {
     const css = [
       `@font-face{font-family:KaTeX_AMS;src:url(fonts/KaTeX_AMS-Regular.woff2) format("woff2"),url(fonts/KaTeX_AMS-Regular.woff) format("woff"),url(fonts/KaTeX_AMS-Regular.ttf) format("truetype")}`,
       `@font-face { font-family: 'IBM Plex Sans'; font-weight: 400; src: url(./files/ibm-plex-sans-latin-400-normal.woff2) format('woff2'), url(./files/ibm-plex-sans-latin-400-normal.woff) format('woff'); }`,
+      `@font-face { font-family: 'IBM Plex Sans'; font-weight: 600; src: url(./files/ibm-plex-sans-latin-600-normal.woff2) format('woff2'), url(./files/ibm-plex-sans-latin-600-normal.woff) format('woff'); }`,
+      `@font-face { font-family: 'IBM Plex Mono'; font-weight: 400; src: url(./files/ibm-plex-mono-latin-400-normal.woff2) format('woff2'), url(./files/ibm-plex-mono-latin-400-normal.woff) format('woff'); }`,
     ].join('\n')
 
     const result = stripLegacyFontFallbacks(css)
     expect(result).toContain('url(fonts/KaTeX_AMS-Regular.woff2) format("woff2")')
     expect(result).toContain("url(./files/ibm-plex-sans-latin-400-normal.woff2) format('woff2')")
+    expect(result).toContain("url(./files/ibm-plex-sans-latin-600-normal.woff2) format('woff2')")
+    expect(result).toContain("url(./files/ibm-plex-mono-latin-400-normal.woff2) format('woff2')")
     expect(result).not.toContain('.woff)')
     expect(result).not.toContain('.ttf)')
     expect(result).not.toContain('truetype')

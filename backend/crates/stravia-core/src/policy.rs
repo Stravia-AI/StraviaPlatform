@@ -102,33 +102,41 @@ pub enum PolicyCapability {
 #[derive(Clone, Debug)]
 pub struct PolicyRequestContext<'a> {
     pub api_key_id: &'a str,
+    pub project_id: &'a str,
     pub route_name: Option<&'a str>,
     pub capability: Option<PolicyCapability>,
     pub kind: PolicyRequestKind,
 }
 
 impl<'a> PolicyRequestContext<'a> {
-    pub fn inference(api_key_id: &'a str, route_name: &'a str) -> Self {
+    pub fn inference(api_key_id: &'a str, project_id: &'a str, route_name: &'a str) -> Self {
         Self {
             api_key_id,
+            project_id,
             route_name: Some(route_name),
             capability: None,
             kind: PolicyRequestKind::Inference,
         }
     }
 
-    pub fn mcp(api_key_id: &'a str) -> Self {
+    pub fn mcp(api_key_id: &'a str, project_id: &'a str) -> Self {
         Self {
             api_key_id,
+            project_id,
             route_name: None,
             capability: Some(PolicyCapability::McpAccess),
             kind: PolicyRequestKind::Mcp,
         }
     }
 
-    pub fn capability(api_key_id: &'a str, capability: PolicyCapability) -> Self {
+    pub fn capability(
+        api_key_id: &'a str,
+        project_id: &'a str,
+        capability: PolicyCapability,
+    ) -> Self {
         Self {
             api_key_id,
+            project_id,
             route_name: None,
             capability: Some(capability),
             kind: PolicyRequestKind::Capability,
@@ -235,15 +243,14 @@ mod tests {
         let created = gateway
             .admin()
             .create_api_key(crate::db::models::CreateApiKey {
+                project_id: None,
                 key: None,
                 name: "policy-test-key".to_string(),
                 rpm_limit: None,
-                mcp_access_enabled: true,
+                history_recall_enabled: false,
                 transparent_injection_enabled: false,
-                transparent_injections: crate::db::models::TransparentInjectionSet::default(),
                 expires_at: None,
-                allow_all_models: None,
-                model_ids: Vec::new(),
+                spend_reset_policy: None,
                 spend_limit: None,
             })
             .await

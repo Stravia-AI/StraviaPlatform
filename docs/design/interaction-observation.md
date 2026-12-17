@@ -46,7 +46,7 @@ Observation 不是模型历史、执行调度或 Generation Chain 的事实源�
 
 - 强匹配须达到完整语义单元和公开字节门槛，含完整 User／Assistant 交互或闭合工具关系；典型最低为 2 单元、256 canonical UTF-8 字节、64 Assistant 字节。仅短提示或相同会话名不足以归并。
 - 尾部诊断允许忽略文本单元末尾空白（不影响严格 Generation Chain 与 `received_items` 证明），并在来源侧跳过被客户端整体省略的思考投影单元（客户端回传但篡改思考时仍中断）。对于无 Marker 的纯文本长回答（公开正文不少于 256 字节）且唯一命中来源，若紧邻前一条 User 为来源 User 在换行边界处的严格前缀（如宿主仅在当轮临时附加上下文块、入历史时剥离），允许该 User 补齐 `user + answer` 证据；短回答仍不强行匹配。
-- 当常规尾匹配返回 `no_match`、且本次请求最后一个连续 Assistant 轮次携带已交付的高熵 History Marker（`<!--sh:...-->`，随 Client Output Commit 写入 `observation_delivered_markers`）时，若同 Principal 下该轮全部 Marker 唯一收敛到同一已交付来源、交付不晚于本次入口且剥离 Marker 与尾随空白后的可见正文一致，则按同一 ADR-0053 第 4 级语义建立诊断归属（尾后有新 User 建 child Interaction，无新 User 且在五分钟窗内合并，不伪造执行父边）。
+- 当常规尾匹配返回 `no_match`、且本次请求最后一个连续 Assistant 轮次携带已交付的高熵 History Marker（新格式如 `<!-- Stravia Ref · ... -->` / `[Stravia · Ref · ...]` / `stravia:h:...` 或双读旧 `<!--sh:...-->`，随 Client Output Commit 写入 `observation_delivered_markers`）时，若同 Principal 下该轮全部 Marker 唯一收敛到同一已交付来源、交付不晚于本次入口且剥离 Marker 与尾随空白后的可见正文一致，则按同一 ADR-0053 第 4 级语义建立诊断归属（尾后有新 User 建 child Interaction，无新 User 且在五分钟窗内合并，不伪造执行父边）。
 - 带合法 History Marker 的公开思考投影可核对原样连续性，不恢复隐藏内容，也不计为公开回答。签名、密文等不透明原生状态只以域分隔摘要校验连续性，不计入强匹配阈值；变化即不匹配。无可证回放身份的私有思考使用不可匹配边界。
 - 冷缺窗口可从仍保留的 Generation 客户端视图按需重建；不能完整索引或超出候选核验预算，报告 `index_unavailable` 或 `resource_limit`，不把部分扫描当唯一来源。物理清理过的来源不能复活。
 - `retained_tail_associated` 是诊断推断；`native_compaction_associated` 是已登记原生状态跨越已验证边界，独立于确认的 Generation 父边。三者不互相替代。
@@ -115,7 +115,7 @@ Provider 汇总用上游口径，不是客户端请求分解。比率从窗口�
 - 客户端终态使用独立 Run 账本，不读 Observation；隐藏轮与重试的用量只合计一次，缺失的缓存及推理分项不冒充完整。见[客户端协议](open-responses.md)。
 - Run TPS 使用已交付全耗时（未交付终态可用实际结束时刻）和已知完整输出；Attempt TPS 用自身全耗时。首 Token 延迟含首次 canonical 输出（含可读思考），不从 TPS 分母扣除；缺少有效耗时或必要用量时不猜。
 
-管理面保留每项已报告覆盖和缺失信息。迟到报告先修正可查询数值，再发布同 kind 的持久终态修订，不发单独的易失 usage 通道。
+管理面保留每项已报告覆盖和缺失信息。迟到报告先修正可查询数值，再发布同 kind 的持久终态修订，不发单独的易失 usage 通道。单独补报不改变最近活动时间或延长历史保留期。只有终态而缺少对应尝试时，标记观测缺口并重新计算恢复统计的覆盖范围。
 部分观察丢失、确认用量字段本身未知与没有输出是三种不同状态。
 
 请求记录的轮次筛选（`min_runs`）取完整根链（含子孙交互）的总 Inference Run 数量（对应详情中的 R1、R2…）；`min_runs` 为 0、1 或缺省时不过滤，WebUI 默认值为 2（至少出现第 2 轮）。
@@ -128,26 +128,29 @@ Attempt 自身没有聚合 coverage；Run 与 Interaction 的覆盖同时报告�
 长期统计读取独立数值汇总，不以仍保留的 Observation 明细代替。SQLite 与 PostgreSQL 维护全局、Route、Provider 与 API Key 的绝对时间整刻钟桶，不保存正文、工具内容、Trace 或长期逐请求账本。
 
 - 用量分析的请求级分类来自请求／拒绝事实；通常展示的 Token、首字与 TPS 从已成功尝试汇总。加权 TPS 是 `Σ output / Σ 完整耗时`；缺输出或耗时、分母无效为未知，已知零保留。
-- 同一来源及修订在事务内以 checkpoint 差额更新桶；删除明细只回收工作 checkpoint，不扣长期累计。历史身份按内部 ID，配置删改不抹掉已累计事实，同名重建不合并。
+- 同一来源及修订在事务内以 checkpoint 差额更新桶。批内可以合并中间状态，但不能跨过改变归属、恢复证据或同桶显示名称的修订；删除明细只回收工作 checkpoint，不扣长期累计。历史身份按内部 ID，配置删改不抹掉已累计事实，同名重建不合并。
 - 汇总写入失败回滚来源事务；若进程不能证明携带统计的事实可靠入账，拒绝手动或自动破坏性清理，不能先删来源再丢贡献。纯正文、工具或 Debug 缺口不触发此闸；未保存事实不可从旧 Debug 或上游重建。
 - 查询窗口为绝对时间整刻钟 `[start_at, end_at)`；长窗口合并充分聚合量再算均值与比率。Provider／API Key 边际过滤互斥：API Key 筛选保留请求级终态成功率、自动恢复率与上游尝试计数；Provider 筛选以 `1 - upstream_error / upstream_request` 表达上游尝试成功率，不推算跨供应商请求级恢复率。
-- 「模型占比」支持按配置路由（`group_by=route`，默认）或底层上游模型（`group_by=upstream`）分组，均支持全量、Provider 与 API Key 筛选。全量路由直接复用 `stats_usage_buckets(scope='model')`；筛选路由与底层调用分布由窄表 `stats_model_breakdown_buckets` / `stats_model_breakdown_checkpoints` 按 15 分钟桶持久累计（不写 `canonical_id`、不随明细清理回滚），查询时经 `ProviderCatalog` 内存索引做跨供应商规范模型归并并保留各供应商变体明细。
+- 「模型占比」支持按配置路由（`group_by=route`，默认）或底层上游模型（`group_by=upstream`）分组，均支持全量、Provider 与 API Key 筛选。全量路由直接复用 `stats_usage_buckets(scope='model')`；筛选路由与底层调用分布合并同一快照下仍可修订的模型事实和已归档的 15 分钟桶（不写 `canonical_id`、不随明细清理回滚），查询时经 `ProviderCatalog` 内存索引做跨供应商规范模型归并并保留各供应商变体明细。
 - 清历史、Debug 或本地聊天都不重置 Stats。选路使用自身短窗口原始事实，不读长期桶冒充实时调度。金额规则见[成本与计费](cost-and-billing.md)。
 
 独立持久汇总不设自动过期或长周期降采样，空间随时间和统计维度增长；只剩汇总时，不能追溯已删除正文或恢复秒级历史。
-统计展示保留未知与零的区别，不以所选范围中的小桶均值代替整体；按量金额与用量各有独立口径。
+运行中的上游尝试若没有已结算金额或时长，最近使用时间可延后到尝试结束时更新；请求计数不等待分词或诊断。统计展示保留未知与零的区别，不以所选范围中的小桶均值代替整体；按量金额与用量各有独立口径。
 
 ## 普通事件、内容与实时游标
 
 ### Canonical Item 与事件形态
 
-普通时间线保存准入／执行／交付／终态、模型轮、尝试、工具、使用量、归属和 gap。事件只保存变更顺序及小属性，正文引用共享内容存储；结构见 [SQLite](../database/sqlite.sql)、[PostgreSQL](../database/postgres.sql) 与[共享正文存储](data-layout-performance.md#共享正文存储与引用回收)。
+普通时间线保存准入／执行／交付／终态、模型轮、尝试、工具、使用量、归属和 gap。以 `sequence` 唯一标识一条不可变事实，正文引用共享内容存储；结构见 [SQLite](../database/sqlite.sql)、[PostgreSQL](../database/postgres.sql) 与[共享正文存储](data-layout-performance.md#共享正文存储与引用回收)。
+
+`observation_events` 保留事件当时的准入、状态、错误及规范项元数据。回放历史水位时不从当前 Run 反推旧状态。`observation_event_contents` 按事件和项内序号关联正文；工具结果同一行保留调用 ID 和错误标记。按交互读取可见输出、按调用 ID 查工具结果各有独立的部分索引，不再额外维护一份块表或工具结果表。Run、Interaction 和尝试的当前摘要仍用于列表、结算和活动判断，不能代替历史事实。
 
 - `model_thinking` 与 `client_visible_content` 按真实 Canonical Item 收口，保留 item 与 part 边界。成功保存完整项；可处理的失败或取消仅保存已收到部分并标未完成。崩溃可丢失未落盘项。
 - 可读思考不是客户端可见输出，不含签名、密文或混淆快照；WS 可见正文仅来自实际发成功的消息。物理分块不制造逻辑项。见 [ADR-0062](../adr/0062-persist-diagnostic-content-at-canonical-item-boundaries.md)。
+- 可读思考在请求执行期间只用于实时展示；普通时间线在本次推理运行结束时统一保存各轮规范项，工具往返、轮次结束和读取历史都不会提前保存。实时断线后可以重新获取仍在内存的最新内容；进程异常退出可能丢失整个请求尚未保存的思考，超出暂存容量会标记观测缺口。推理用量、受保护的回放状态与独立的原始诊断不受此延后影响。
 - `user_input_recorded` 保存本轮输入的完整文本单元（不含媒体或纯工具结果），只在模型侧凭据映射完成后发布；失败或取消不提前发布。它与客户端工具结果仍保留实际收到的内容，采集不等于模型侧替换。
 - 工具开始与结果保留可解析 JSON 或原始参数；无字段表示未采集，JSON null 是实际值。客户端结果每批一行，依调用 ID 关联；同一调用在 UI 上就地合并，不把结果重复展示为新调用。
-- Model Turn 开始／结束合并首个／最后一个 attempt；仍需独立观察的 retry、failover 或等待中的后续尝试分别保留。用量进入尝试终态，迟到报告以更高 sequence 修订同一事实；交付并入 Run 结束。见 [ADR-0077](../adr/0077-slim-interaction-observation-and-file-debug-manifests.md)。
+- Model Turn 开始／结束合并首个／最后一个 attempt；仍需独立观察的 retry、failover 或等待中的后续尝试分别保留。用量进入尝试终态，已提交后收到不同的确认时，以更高 sequence 追加同类终态修订，不重写原行也不重复收费。重复确认不占新序号，未报告、未知与零分别处理；交付并入 Run 结束。见 [ADR-0077](../adr/0077-slim-interaction-observation-and-file-debug-manifests.md)。
 - 缺父观察事实时记录 gap，不造孤儿开始事件、假 parent 或零用量。收口并不重新取发生时间：事件保留生产边界的 `occurred_at`，writer 的接收顺序、实际发生时间和持久 sequence 各有意义。
 
 用户输入与客户端工具结果共用映射登记后的发布边界；纯工具续接没有新文本时仍可发表真实结果。
@@ -240,7 +243,7 @@ Bundle 摘要从同一快照重新派生，输入与输出引用按需解析，�
 
 实现入口为 [Core Observation](../../backend/crates/stravia-core/src/interaction_observation/mod.rs) 与 [Server 管理 HTTP](../../backend/apps/stravia-server/src/admin_routes/observations.rs)。以下是客户端依赖的行为，不是 DTO 字段清单。
 
-管理路由统一在 `/api/v1/observations`，遵循[管理身份与入口策略](admin-auth-bootstrap.md)。浏览器页面为 `/logs`，提供交互链路、客户端错误和上游错误三个视图。
+管理路由统一在 `/api/v1/observations`，遵循[管理身份与入口策略](admin-auth-bootstrap.md)。浏览器项目页 `/projects/:id/logs` 提供交互链路、客户端错误和上游错误三个视图；全局页 `/admin/logs` 还提供平台诊断。
 
 - `interactions` 是完整 forest；`interactions/{id}` 打开单个 Interaction，`interactions/{id}/events` 向较早读取或补增量，`interactions/{id}/live` 只订阅其易失正文。
 - `events` 提供全局通知；`client-errors` 与 `upstream-errors` 独立分页和筛选；`rejections` 直接访问未形成 Run 的记录。原始证据须通过诊断包，不能从普通错误详情反查任意 Trace。
@@ -250,8 +253,9 @@ Bundle 摘要从同一快照重新派生，输入与输出引用按需解析，�
 - 摘要只有有序正文引用及长度：输入取根 Run、输出按顺序取全部客户端可见块。`contents` 仅供仍被有效观察引用的资源，不能读取仅被 Turn Chain 或 Marker 引用的历史；按遮罩版本校验私有缓存。无文本但已交付工具等内容时明确「已交付，暂无文本预览」。
 - 详情提供有界最新事件与向上翻页；「对话」按首次接收顺序交错正文、可读思考及工具，结果回填原工具块；「诊断」按发生时刻与 sequence 查 Run、重试、状态和原因。普通详情只展示 Trace 状态，不内嵌原始 Wire，取证用 ZIP。
 - 客户端错误按请求列出 failed／rejected，上游错误按实际尝试列出，可查看该 Run 的尝试时序及其恢复、失败、中断或仍在运行结果。存在所属 Interaction 时可跳转，缺失数据不补造节点。
+- 项目概览的 `client-error-groups` 对项目在所选时间窗口内保留的全部客户端错误分组，返回异常请求总数和最近的五组。拒绝与最终失败分开计数，未计入交互链路的失败也能出现。诊断明细过期或被清理后，这里的数量不一定与长期统计一致。
 - 自动跟随只在有新用户输入或输出时移动到新活动；用户主动浏览、缩放或选旧节点会暂停，显式恢复才追随。时间线向上读历史不被新消息拉走。
-- 深链 `/logs?interaction=<id>` 可定位仍保留的 Interaction，凭据命中可进一步定位 Run 或有证据的块；缺失内容明确提示。无法显示块级命中时定位到 Run，不用相似正文猜位置。无选择不订阅实时正文，错误页不刷新隐藏画布。
+- 全局深链 `/admin/logs?interaction=<id>`（兼容 `/logs?interaction=<id>`） 可定位仍保留的 Interaction，凭据命中可进一步定位 Run 或有证据的块；缺失内容明确提示。无法显示块级命中时定位到 Run，不用相似正文猜位置。无选择不订阅实时正文，错误页不刷新隐藏画布。
 
 ### 浏览与实时一致性
 

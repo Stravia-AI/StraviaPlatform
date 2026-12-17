@@ -24,7 +24,7 @@ use crate::audio_transcription::{
 use crate::db::models::RoutePurpose;
 use crate::interaction_observation::PlatformToolDiagnostics;
 use crate::storage::DynStorage;
-use crate::worker::UpsertAudioTranscriptDerivative;
+use stravia_worker::UpsertAudioTranscriptDerivative;
 
 pub const AUDIO_UNDERSTANDING_CONFIG_SETTINGS_KEY: &str = "media_understanding_audio_config";
 
@@ -33,9 +33,7 @@ const MAX_TRANSCRIPT_DERIVATIVE_BYTES: usize = 2 * 1024 * 1024;
 /// Bounded head prefix read for container sniffing & header duration estimation.
 const SNIFF_HEAD_BYTES: usize = 64 * 1024;
 
-pub(crate) async fn load_audio_config(
-    storage: &DynStorage,
-) -> anyhow::Result<AudioUnderstandingConfig> {
+pub async fn load_audio_config(storage: &DynStorage) -> anyhow::Result<AudioUnderstandingConfig> {
     let raw = storage
         .settings()
         .get(AUDIO_UNDERSTANDING_CONFIG_SETTINGS_KEY)
@@ -166,7 +164,12 @@ async fn read_head_and_tail(
         let (_, bytes) = store
             .read_artifact_bounded(principal, artifact_id, SNIFF_HEAD_BYTES as u64)
             .await
-            .map_err(|_| {
+            .map_err(|error| {
+                tracing::warn!(
+                    artifact_id = artifact_id.as_str(),
+                    %error,
+                    "failed to read audio artifact for container sniffing"
+                );
                 MediaUnderstandingError::new(
                     "media_artifact_unavailable",
                     "Audio Artifact is unavailable",
@@ -177,7 +180,12 @@ async fn read_head_and_tail(
     let (_, head) = store
         .read_artifact_prefix(principal, artifact_id, SNIFF_HEAD_BYTES)
         .await
-        .map_err(|_| {
+        .map_err(|error| {
+            tracing::warn!(
+                artifact_id = artifact_id.as_str(),
+                %error,
+                "failed to read audio artifact prefix for container sniffing"
+            );
             MediaUnderstandingError::new(
                 "media_artifact_unavailable",
                 "Audio Artifact is unavailable",
@@ -277,12 +285,36 @@ pub(crate) struct GatewayAudioSttBridgeHost(pub Gateway);
 #[async_trait]
 impl AudioSttBridgeHost for GatewayAudioSttBridgeHost {
     async fn audio_config(&self) -> Result<SttBridgeAudioConfig, MediaUnderstandingError> {
-        let cfg = load_audio_config(&self.0.storage).await.map_err(|_| {
+        let cfg = load_audio_config(&self.0.storage).await.map_err(|error| {
+            tracing::warn!(%error, "failed to load global audio understanding config");
             MediaUnderstandingError::new(
                 "media_understanding_unavailable",
                 "Audio Understanding configuration is unavailable",
             )
         })?;
+        Ok(cfg.into())
+    }
+
+    async fn audio_config_for_principal(
+        &self,
+        principal: &Principal,
+    ) -> Result<SttBridgeAudioConfig, MediaUnderstandingError> {
+        let cfg = self
+            .0
+            .effective_project_config()
+            .resolve_audio_config_for_principal(principal)
+            .await
+            .map_err(|error| {
+                tracing::warn!(
+                    api_key_id = principal.api_key_id(),
+                    %error,
+                    "failed to resolve effective audio understanding config for principal"
+                );
+                MediaUnderstandingError::new(
+                    "media_understanding_unavailable",
+                    "Audio Understanding configuration is unavailable",
+                )
+            })?;
         Ok(cfg.into())
     }
 

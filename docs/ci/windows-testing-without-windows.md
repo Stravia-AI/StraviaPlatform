@@ -65,7 +65,7 @@
 
 1. **OS 底座黄金镜像（`24G` 虚拟盘，与项目 lockfile 彻底解耦，数月不变）**：
    - 基于微软官方免费提供的 **Windows 10 Enterprise LTSC 2021 Evaluation ISO**（SeaBIOS 引导，无需 OVMF/TPM；`kvm_windows_e2e.sh` 亦通过 `WINDOWS_OVMF_CODE` / `WINDOWS_TPM=1` 兼容 Win11 镜像）。
-   - 所有外部资产（Win10 LTSC ISO、固定版本 `virtio-win` ISO、**离线版 WebView2 Evergreen Standalone Installer**、Win32-OpenSSH `v9.5.0.0p1-Beta`、Node.js 22、Bun `1.4.2`、`uv`、`python-build-standalone` Windows x64 CPython 3.12）全部固定版本化 URL 与 SHA-256，可在断网环境（`OFFLINE_BUILD=1` / Nix `sandbox = true` + `kvm`）下 100% 离线构建。
+   - 所有外部资产（Win10 LTSC ISO、固定版本 `virtio-win` ISO、**离线版 WebView2 Evergreen Standalone Installer**、Win32-OpenSSH `v9.5.0.0p1-Beta`、Node.js 24、Bun `1.4.5`、`uv`、`python-build-standalone` Windows x64 CPython 3.12）全部固定版本化 URL 与 SHA-256，可在断网环境（`OFFLINE_BUILD=1` / Nix `sandbox = true` + `kvm`）下 100% 离线构建。
    - **刻意不预热 `bun-cache` / `uv-cache`**：修改 `bun.lock` / `uv.lock` / `Cargo.lock` 永远不会导致 OS 镜像失效重建。
    - **零静态 SSH 密钥**：构建期仅使用临时密钥完成宿主机→Guest 公钥认证自检，封盘前自动删除镜像内 `authorized_keys`，改为在镜像中预装 `C:\tools\stravia-seed-sync.ps1`（`ONSTART` 任务），每次运行通过仅 ~360 KiB 的临时 `STRAVIA_SEED` 只读 ISO 动态注入一次性公钥。
    - 通过 `Autounattend.xml` + `provision.ps1` 自动完成：最小 VirtIO 驱动（`viostor` / `NetKVM` / `vioserial`）注入、1920x1080 桌面、`AutoAdminLogon` Session 1 自动登录、离线安装上述全部工具链、tiny11maker 风格二次裁剪（卸载完整 Edge 浏览器并严格保留 WebView2 Runtime、移除非必需 Capabilities 与高抖动服务）、`DISM /StartComponentCleanup /ResetBase`、`compact /CompactOS:always`、原生 `.NET FileStream` 空闲块清零与 `qemu-img convert -c -o compression_type=zstd` 压缩为只读基础盘。
@@ -89,7 +89,7 @@
    task build:web:desktop-e2e
 
    # 交叉编译 stravia-desktop.exe（desktop-e2e）
-   (cd backend/apps/stravia-desktop && bunx --bun @tauri-apps/cli@2.12.6 build \
+   (cd backend/apps/stravia-desktop && bunx --bun @tauri-apps/cli@2.13.0 build \
      --ci --debug --no-bundle \
      --runner cargo-xwin \
      --target x86_64-pc-windows-msvc \

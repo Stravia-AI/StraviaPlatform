@@ -4,7 +4,10 @@ use rust_decimal::Decimal;
 use super::*;
 use crate::pricing::{Amount, CostBasis, CustomCurrency};
 use crate::storage::money;
-use crate::storage::traits::{ApiKeySpend, MoneyStore, NewProviderCostPlan, ProviderCostPlan};
+use crate::storage::spend::{Owner, SpendChange, sqlite as spends};
+use crate::storage::traits::{
+    ApiKeySpend, MoneyStore, NewProviderCostPlan, ProjectSpend, ProviderCostPlan,
+};
 
 type PlanRow = (
     String,
@@ -104,6 +107,20 @@ impl MoneyStore for SqliteStorage {
                         .execute(&mut *tx)
                         .await?;
                 }
+                let project_limits: Vec<(String, i64)> = sqlx::query_as(
+                    "SELECT id, spend_limit_nanos FROM projects WHERE spend_limit_nanos IS NOT NULL",
+                )
+                .fetch_all(&mut *tx)
+                .await?;
+                for (id, nanos) in project_limits {
+                    let converted = crate::pricing::display_nanos(0, nanos, Some(&currency))
+                        .context("project spend limit exceeds the supported range")?;
+                    sqlx::query("UPDATE projects SET spend_limit_nanos = ? WHERE id = ?")
+                        .bind(converted)
+                        .bind(id)
+                        .execute(&mut *tx)
+                        .await?;
+                }
                 currency
             }
         };
@@ -181,7 +198,9 @@ impl MoneyStore for SqliteStorage {
                 (Some(period), Some(frozen), Some(currency))
             }
         };
-        let id = stravia_runtime_contract::identifier::new_id();
+        let id = stravia_runtime_contract::identifier::new_type_id(
+            stravia_runtime_contract::identifier::prefix::PRV,
+        );
         let now = Utc::now();
         let previous: i64 = sqlx::query_scalar(
             "SELECT COALESCE(MAX(effective_from), 0) FROM provider_cost_plans \
@@ -226,49 +245,24 @@ impl MoneyStore for SqliteStorage {
     }
 
     async fn api_key_spend(&self, api_key_id: &str) -> anyhow::Result<ApiKeySpend> {
-        let row: Option<(i64, i64, Option<String>)> = sqlx::query_as(
-            "SELECT spent_custom_nanos, spent_usd_unconverted_nanos, reset_at \
-             FROM api_key_spend WHERE api_key_id = ?",
-        )
-        .bind(api_key_id)
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(row
-            .map(
-                |(spent_custom_nanos, spent_usd_unconverted_nanos, reset_at)| ApiKeySpend {
-                    spent_custom_nanos,
-                    spent_usd_unconverted_nanos,
-                    reset_at,
-                },
-            )
-            .unwrap_or_default())
+        spends::get(&self.pool, Owner::Key, api_key_id).await
     }
 
     async fn reset_api_key_spend(&self, api_key_id: &str) -> anyhow::Result<ApiKeySpend> {
-        let now = Self::now_rfc3339();
         let mut tx = self.pool.begin_write().await?;
-        let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM api_keys WHERE id = ?)")
-            .bind(api_key_id)
-            .fetch_one(&mut *tx)
-            .await?;
-        anyhow::ensure!(exists, "api key not found: {api_key_id}");
-        sqlx::query(
-            "INSERT INTO api_key_spend (api_key_id, spent_custom_nanos, \
-             spent_usd_unconverted_nanos, reset_at, updated_at) VALUES (?, 0, 0, ?, ?) \
-             ON CONFLICT(api_key_id) DO UPDATE SET spent_custom_nanos = 0, \
-             spent_usd_unconverted_nanos = 0, reset_at = excluded.reset_at, \
-             updated_at = excluded.updated_at",
-        )
-        .bind(api_key_id)
-        .bind(&now)
-        .bind(&now)
-        .execute(&mut *tx)
-        .await?;
+        let spend = spends::change(&mut tx, Owner::Key, api_key_id, SpendChange::Reset).await?;
         tx.commit().await?;
-        Ok(ApiKeySpend {
-            spent_custom_nanos: 0,
-            spent_usd_unconverted_nanos: 0,
-            reset_at: Some(now),
-        })
+        Ok(spend)
+    }
+
+    async fn project_spend(&self, project_id: &str) -> anyhow::Result<ProjectSpend> {
+        spends::get(&self.pool, Owner::Project, project_id).await
+    }
+
+    async fn reset_project_spend(&self, project_id: &str) -> anyhow::Result<ProjectSpend> {
+        let mut tx = self.pool.begin_write().await?;
+        let spend = spends::change(&mut tx, Owner::Project, project_id, SpendChange::Reset).await?;
+        tx.commit().await?;
+        Ok(spend)
     }
 }

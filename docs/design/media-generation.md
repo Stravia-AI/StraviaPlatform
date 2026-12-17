@@ -1,6 +1,6 @@
 # 媒体生成
 
-媒体生成目前只支持文本生图与参考图编辑。公开工具的 wire name 是 `StraviaGenerate`；两种操作使用同一个工具和图片 Route。
+媒体生成支持文本生图、参考图编辑与语音合成。公开工具的 wire name 是 `StraviaGenerate`；调用方通过顶层 `type` 与 `model` 选择生成类型和对外 Route ID。
 显式调用、MCP 与自动暴露见[平台能力门禁与透明注入](agent-core.md#平台能力门禁与透明注入)；
 有界等待及后台状态查询见[工具执行交接](agent-core.md#工具执行交接)。
 
@@ -9,6 +9,7 @@
 ```json
 {
   "type": "image",
+  "model": "image-quality",
   "input": {
     "prompt": "保留参考图中的小屋，把背景改为雪山",
     "aspect_ratio": "16:9",
@@ -20,19 +21,24 @@
 
 | 字段 | 规则 |
 | --- | --- |
-| `type` | 必填，目前只接受 `image`。 |
+| `type` | 必填，接受 `image` 或 `speech`。 |
+| `model` | 必填，精确匹配对应类型的公开 Route ID，区分大小写；不接受展示名、内部数据库 ID 或 Provider Model ID。 |
 | `input.prompt` | 必填非空白。 |
 | `input.aspect_ratio` | 可选，`1:1`、`3:4`、`4:3`、`9:16`、`16:9`。 |
 | `input.resolution` | 可选，`1K`、`2K`、`4K`。 |
-| `input.reference_images` | 最多 5 项；顺序对应「图 1、图 2……」。省略或空数组表示文生图。 |
+| `input.reference_images` | 顺序对应「图 1、图 2……」；数量取决于所选 Route 的模型。省略或空数组表示文生图。 |
 
-拒绝未知字段；不接受调用方覆盖 model、provider、route，也不接受 count、action 或历史图片索引。
+拒绝未知字段；不接受调用方指定 provider、Target、count、action 或历史图片索引。`model` 不可省略、为空白或为 `null`，没有默认模型；失效时不跨 Route 兜底。
 尺寸档位只是偏好，映射由所选适配器决定，可能近似或使用供应商默认值。
 每次成功只返回一张图片，不能静默截断参考图或忽略它们改做文生图。
 
+工具描述按类型列出当前项目有权访问的可用模型 ID，例如 `image: "image-fast", "image-quality"`、`speech: "speech-natural"`。描述与 schema 来自同一候选清单，`model` 枚举使用公开 ID；执行前重新校验启停、用途、权限与目标能力。关闭或没有可用模型的类型不作为可调用能力宣传。
+
+语音调用同样要求顶层 `model`，`input` 接受非空 `text`（最多 4096 字符）、可选 `voice`、`instructions`（最多 4096 字符）、`speed`（0.25–4.0）和 `format`（`mp3`、`wav`、`opus`、`flac`）。省略音色采用目标默认音色，不允许无头 `pcm` 进入持久化 Artifact。返回 `path`、`mime_type`、`size`、实际 `media.duration_ms`、`voice_used` 与 `download_url`。
+
 ## 图片输入与产物
 
-接受不带选择器的所属 Principal Artifact 引用或公网 HTTP(S) 图片 URL。参考图只支持 JPEG、PNG、WebP，每张最多 32 MiB、25 百万像素，单边不超过 8,192 像素；供应商可有更严限制。
+接受不带选择器的所属 Principal Artifact 引用或公网 HTTP(S) 图片 URL。参考图只支持 JPEG、PNG、WebP，每张最多 32 MiB、25 百万像素，单边不超过 8,192 像素；工具的参考图合计最多 160 MiB，供应商可有更严限制。
 不接受客户端路径或 inline base64；本地文件走 [Artifact 上传](agent-core.md#artifact-与单请求上传)。
 公网输入先安全收存并校验，不透传原始 URL；上游不接收 `stravia://` 引用。
 
@@ -52,15 +58,15 @@
 
 ## Route 与 Provider 接入
 
-管理员在「高级功能 → 媒体生成」绑定一个已保存、启用且有可执行 Target 的 `image_generation` Route。
+管理员在「高级功能 → 媒体生成」分别启停图片和语音生成，只读查看自动派生的可用模型。图片使用已启用、有合法 Target 的 `image_generation` Route，语音使用 `audio_speech` Route；工具再按当前项目模型访问范围过滤。
 Route 的 `purpose` 是单一用途，不和 `inference`（对话推理）或 `web_search`（联网搜索）混用。
-媒体配置引用存在时，即使关闭总开关也不能改为其他用途；需明确解绑，停用或删除 Target 不等于解绑。
+媒体生成不再保存 Route 绑定、默认模型或额外白名单，不再因此阻止路由用途修改或删除。符合条件的新 Route 自动进入候选；“可用”是配置和能力校验结果，不保证上游当前没有余额、容量或网络问题。
 
 - 图片输出资格按 Provider Model 的原始登记判定。缺失、空输出集合、仅有图片输入都不等于图片输出；
-  强制可用不能绕过资格。绑定、候选查询和执行前均校验。
-- 一个图片 Route 可混合文本输入与支持参考图的模型。带参考图时还要求实际模型明确登记图片输入；
-  资格在重新选路与发送前复验，不依据旧附件标志。
-- 输出模态漂移时保留 Target 及绑定，排除失配项，兼容目标仍可执行。
+  强制可用不能绕过资格。候选查询和执行前均校验。
+- 一个图片 Route 可混合文本输入与支持参考图的模型。带参考图时只调度明确登记图片输入且支持该张数的 Target；
+  插件按模型声明上限，未声明的模型最多 5 张，不设统一张数上限。若 Route 内没有模型支持该张数，返回 `reference_image_limit_exceeded`，不会截断，也不会改走别的 Route。资格在重新选路与发送前复验，不依据旧附件标志。
+- 输出模态漂移时保留 Target，排除失配项，兼容目标仍可执行。
   适配器能力与输出登记分开校验：其他适配器不兼容不能静默跳过，禁用项不参与运行态适配器检查。
 - 没有可执行目标时在上游发送前失败。`media_generation_targets_purpose_mismatch` 指向登记或 Target 失配，不是启用状态错误。
 - 合格 Target 使用同一套优先级、均衡/延迟偏好、冷却、重试和切换规则。原生、托管、文生图与图生图不各排优先级；
@@ -73,12 +79,12 @@ Route 的 `purpose` 是单一用途，不和 `inference`（对话推理）或 `w
 **既有 Route 的用途。** SQLite 与 PostgreSQL 的 `0022_default_existing_routes_to_text.sql` 仅把未配置输出的历史 Route 回填为文字，保留明确选择的文字或图片；
 `0057_route_purpose.sql` 分别映射为 `inference` 与 `image_generation`。原 Route、Target、启用状态、调度设置及图片绑定保留；
 外部搜索使用独立复制的 `web_search` Route，不改写原目标用途。原先不具备输出资格的搜索目标在副本中保持不可调度。
-若旧图片引用指向了现在的对话 Route，需修复用途与失配目标、改绑或解绑；这不使历史对话 Route 本身不可执行。
+升级时移除旧媒体生成配置中的 Route 绑定，保留全局和项目级各类型启停状态；既有 Route 与 Target 不受影响。
 通用的备份与耐久规则见[升级迁移原则](data-layout-performance.md#升级迁移原则与约束)。
 
 [Vendor Plugin](vendor-plugins.md) 拥有发现、上游参数与结果解析，宿主拥有工具、权限、输入处理和产物。
 同步只更新未固定的规格；目录能力、当前账号授权与实际生成成功是三件事。
-更新后失去能力的绑定保留并显示不可用，不自动改绑。
+更新后失去能力的 Route 退出可用模型清单，Route 与 Target 保留供修复，不自动替换调用方所选模型。
 
 ### Codex OAuth
 
@@ -149,18 +155,18 @@ Antigravity 只给明确政策 `finishMessage` 的拒绝也归类为 `ContentFil
 
 ## 管理面
 
-`GET/PUT /api/v1/media-generation/config` 读写启停和图片 Route，`GET /api/v1/media-generation/eligible-routes` 列出候选。
+`GET/PUT /api/v1/media-generation/config` 读写 `{image:{enabled},speech:{enabled}}`；项目覆写使用相同的子类型配置。`GET /api/v1/media-generation/eligible-routes?kind=image|speech` 返回 `{id,name}` 候选，`id` 为公开 Route ID。
 
-配置页提供总开关、图片 Route 选择/解绑及配置状态。选择有效 Route 即时保存；失败恢复服务器确认值并就地显示原因。
-解绑需确认，同时关闭媒体生成；配置失效仍可关闭或解绑。
+配置页保留各类型启停开关，模型区域为只读列表，展示名称和模型 ID，不提供选择、绑定或解绑。启停即时保存；失败恢复服务器确认值并就地显示原因。图片和语音保存串行合并，避免完整配置相互覆盖。
 
-没有候选时展示缺失条件与模型管理入口；禁止启用的原因在启停控件处可查。
-保存成功后刷新 Route 的媒体绑定状态，编辑器不能以旧快照判定占用，也不能因刷新覆盖草稿。
+没有候选时展示缺失条件与模型管理入口；加载失败与空清单分开表达，不能将资源总数视为可用数量。配置失效仍允许关闭对应类型。
 
 配置完成不发送测试请求，管理员没有独立的生成、上传、预览或图库入口。实测生成会消耗上游额度；
 保存配置、能力启用和请求成功是不同事实。
 
 ## 客户端直连 API
+
+标准直连 API 已通过 `model` 或路径模型 ID 选路，不依赖工具启停配置；本次工具模型选择不改变其现有授权范围，不新增平行 `/generate` 端点。
 
 除内置 Agent 工具 `StraviaGenerate` 外，网关向持有有效 API Key 且对该 `image_generation` Route 具备访问权限的客户端直接暴露标准生图协议，共享底层路由调度、资格过滤、故障转移、观测与计费管线：
 
@@ -174,8 +180,8 @@ Antigravity 只给明确政策 `finishMessage` 的拒绝也归类为 `ContentFil
 - **OpenAI 端点契约**：
   - 支持 `size`（`auto` 或 `WxH`，映射为平台 `aspect_ratio` / `resolution`）、可选扩展字段 `aspect_ratio` / `resolution`、`n`（1–10，默认 1；`n > 1` 以有界并发多次调用上游，首错即取消其余并发调用并按序返回）及 `response_format`（`b64_json` 默认，或 `url`）。
   - `response_format: "url"` 将生成图片收存到当前 Principal 的 `ArtifactStore`，并签发 15 分钟有效 `download_url`（需已配置 `client_base_url`，生成前校验）。
-  - `/v1/images/edits` 支持 `image` / `image[]` 多图上传及 JSON `image` / `images`；遵循同一参考图预算（JPEG/PNG/WebP、单张 ≤ 32 MiB、≤ 25MP、单边 ≤ 8,192 像素、最多 5 张）。传入 `mask` 返回 `400 unsupported_parameter`，不静默忽略；`quality` / `style` / `user` 等通用字段接受兼容。
+  - `/v1/images/edits` 支持 `image` / `image[]` 多图上传及 JSON `image` / `images`；参考图为 JPEG/PNG/WebP、单张 ≤ 32 MiB、≤ 25 MP、单边 ≤ 8,192 像素。张数沿用 Route 的模型限制，不兼容时返回 `400 reference_image_limit_exceeded`。请求体预算独立于张数。传入 `mask` 返回 `400 unsupported_parameter`，不静默忽略；`quality` / `style` / `user` 等通用字段接受兼容。
 - **Gemini 端点契约**：
   - 复用 `/v1beta/models/{model}:generateContent` 与 `:streamGenerateContent`；按 `model` 查找 Route 用途，`image_generation` 分流到生图执行器，`inference` 维持原对话管线不变。
-  - 按顺序收集全部 `contents[].parts[]` 中的 `inlineData` 作为参考图（最多 5 张，超出返回 `400 INVALID_ARGUMENT`），支持多轮连续改图；支持 `generationConfig.candidateCount`（1–10）、`imageConfig.aspectRatio` 与 `imageConfig.imageSize`。
+  - 按顺序收集全部 `contents[].parts[]` 中的 `inlineData` 作为参考图，不兼容 Route 内模型张数时返回 `400 INVALID_ARGUMENT`。支持多轮连续改图、`generationConfig.candidateCount`（1–10）、`imageConfig.aspectRatio` 与 `imageConfig.imageSize`。
   - `:streamGenerateContent` 在生成完成后以单帧 SSE（`data: <GenerateContentResponse>\n\n`）返回，兼容固定走流式端点的 Gemini SDK。

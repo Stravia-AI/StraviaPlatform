@@ -9,6 +9,7 @@ export {
   type DataTableCellEditEvent,
   type DataTableCellContext,
   type DataTableColumn,
+  type DataTableController,
   type DataTableColumnFilter,
   type DataTableColumnMeta,
   type DataTableEditMode,

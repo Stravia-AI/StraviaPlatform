@@ -28,141 +28,7 @@ async fn load_client_installation_id(
     Ok(Arc::from(stored))
 }
 
-const FIRST_ALLOWANCE_SAMPLE_DELAY: Duration = Duration::from_secs(2);
-const BACKGROUND_UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(15 * 60);
 const BACKGROUND_MARKETPLACE_REFRESH_INTERVAL: Duration = Duration::from_secs(15 * 60);
-
-struct SuspendedAllowanceProviders {
-    ids: std::collections::HashSet<String>,
-    refreshable: Vec<(String, Option<i64>)>,
-}
-
-async fn suspended_allowance_providers(
-    gw: &Gateway,
-) -> anyhow::Result<SuspendedAllowanceProviders> {
-    let (ids, account_held) = tokio::try_join!(
-        gw.storage.providers().allowance_suspended_provider_ids(),
-        gw.storage.providers().account_held_provider_ids(),
-    )?;
-    let mut refreshable = Vec::with_capacity(ids.len());
-    for id in &ids {
-        if account_held.contains(id) {
-            continue;
-        }
-        let Some(provider) = gw.storage.providers().get(id).await? else {
-            continue;
-        };
-        if !provider.is_enabled || provider.credential_invalid() {
-            continue;
-        }
-        let reset_at = gw
-            .storage
-            .providers()
-            .allowance_suspension(id)
-            .await?
-            .and_then(|state| state.earliest_reset_at);
-        refreshable.push((id.clone(), reset_at));
-    }
-    Ok(SuspendedAllowanceProviders { ids, refreshable })
-}
-
-async fn run_allowance_suspension_lifecycle(gw: Gateway, startup: SuspendedAllowanceProviders) {
-    let cancellation = gw.lifecycle.cancellation.clone();
-    let admin = gw.admin();
-    let mut fired = std::collections::HashMap::<String, i64>::new();
-    for (id, reset_at) in startup.refreshable {
-        if let Some(reset_at) = reset_at
-            && reset_at <= chrono::Utc::now().timestamp_millis()
-        {
-            fired.insert(id.clone(), reset_at);
-        }
-        tokio::select! {
-            _ = cancellation.cancelled() => return,
-            result = admin.refresh_provider_allowance(&id) => {
-                if let Err(error) = result { tracing::warn!(provider_id = %id, error = ?error, "startup allowance refresh failed"); }
-            }
-        }
-    }
-    loop {
-        let suspended = match suspended_allowance_providers(&gw).await {
-            Ok(suspended) => suspended,
-            Err(error) => {
-                tracing::warn!(error = ?error, "allowance suspension schedule load failed");
-                // Resume on state changes or the existing sampling cadence;
-                // never spin on a failing database or shorten upstream polling.
-                tokio::select! {
-                    _ = cancellation.cancelled() => return,
-                    _ = gw.provider_allowance_state.changed() => {},
-                    _ = tokio::time::sleep(crate::admin::provider_allowance::SAMPLE_INTERVAL) => {},
-                }
-                continue;
-            }
-        };
-        fired.retain(|id, _| suspended.ids.contains(id));
-        let mut next = None::<(String, i64)>;
-        for (id, reset_at) in suspended.refreshable {
-            let Some(reset_at) = reset_at else { continue };
-            if fired.get(&id) == Some(&reset_at) {
-                continue;
-            }
-            if next.as_ref().is_none_or(|(_, time)| reset_at < *time) {
-                next = Some((id, reset_at));
-            }
-        }
-        let timer = async {
-            if let Some((_, reset_at)) = &next {
-                tokio::time::sleep(Duration::from_millis(
-                    reset_at
-                        .saturating_sub(chrono::Utc::now().timestamp_millis())
-                        .max(0) as u64,
-                ))
-                .await;
-            } else {
-                std::future::pending::<()>().await;
-            }
-        };
-        tokio::select! {
-            _ = cancellation.cancelled() => return,
-            _ = gw.provider_allowance_state.changed() => continue,
-            _ = timer => {}
-        }
-        if let Some((id, reset_at)) = next {
-            fired.insert(id.clone(), reset_at);
-            tokio::select! {
-                _ = cancellation.cancelled() => return,
-                result = admin.refresh_provider_allowance(&id) => {
-                    if let Err(error) = result { tracing::warn!(provider_id = %id, error = ?error, "reset-time allowance refresh failed"); }
-                }
-            }
-        }
-    }
-}
-
-async fn run_provider_allowance_sampler<F, Fut>(
-    cancellation: stravia_runtime_contract::CancellationToken,
-    first_tick: tokio::time::Instant,
-    period: Duration,
-    mut sample: F,
-) where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = anyhow::Result<()>>,
-{
-    let mut interval = tokio::time::interval_at(first_tick, period);
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    loop {
-        tokio::select! {
-            _ = cancellation.cancelled() => return,
-            _ = interval.tick() => {}
-        }
-        let result = tokio::select! {
-            _ = cancellation.cancelled() => return,
-            result = sample() => result,
-        };
-        if let Err(error) = result {
-            tracing::warn!(error = ?error, "provider allowance background sample failed");
-        }
-    }
-}
 
 async fn open_runtime_cache(
     config: &GatewayConfig,
@@ -248,6 +114,12 @@ impl PreparedGateway {
         self.runtime.3.as_ref()
     }
 
+    /// 注入管理面运行时钩子（由 `stravia-admin` 提供）。
+    pub fn admin_runtime(mut self, runtime: Arc<dyn crate::admin_seam::AdminRuntimeSeam>) -> Self {
+        self.admin_runtime = Some(runtime);
+        self
+    }
+
     /// 使用保留的配置与连接池启动 Gateway；初始化错误原样返回。
     /// 不重新连接、迁移数据库，也不把持久存储当作内存存储装配。
     pub async fn start(self) -> anyhow::Result<Gateway> {
@@ -268,6 +140,7 @@ impl PreparedGateway {
             postgres_pool,
             None,
             extension_factory,
+            self.admin_runtime,
         ))
         .await
     }
@@ -289,7 +162,11 @@ impl Gateway {
     pub async fn prepare(mut config: GatewayConfig) -> anyhow::Result<PreparedGateway> {
         config.data_dir = crate::data_paths::resolve_data_dir(&config.data_dir)?;
         let runtime = Box::pin(open_storage_runtime(&config)).await?;
-        Ok(PreparedGateway { config, runtime })
+        Ok(PreparedGateway {
+            config,
+            runtime,
+            admin_runtime: None,
+        })
     }
 
     pub fn builder(config: GatewayConfig) -> GatewayBuilder {
@@ -334,6 +211,14 @@ impl Gateway {
     }
 
     pub async fn from_storage(config: GatewayConfig, storage: DynStorage) -> anyhow::Result<Self> {
+        Self::from_storage_with_admin(config, storage, None).await
+    }
+
+    pub async fn from_storage_with_admin(
+        config: GatewayConfig,
+        storage: DynStorage,
+        admin_runtime: Option<Arc<dyn crate::admin_seam::AdminRuntimeSeam>>,
+    ) -> anyhow::Result<Self> {
         crate::content_store::install_native_sha256();
         Box::pin(Self::from_storage_with_kind(
             config,
@@ -343,15 +228,17 @@ impl Gateway {
             None,
             None,
             None,
+            admin_runtime,
         ))
         .await
     }
 
-    #[cfg(test)]
-    pub(super) async fn from_storage_with_vendor_network(
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) async fn from_storage_with_vendor_network(
         config: GatewayConfig,
         storage: DynStorage,
         network: VendorNetworkConfig,
+        admin_runtime: Option<Arc<dyn crate::admin_seam::AdminRuntimeSeam>>,
     ) -> anyhow::Result<Self> {
         Box::pin(Self::from_storage_with_kind(
             config,
@@ -361,10 +248,12 @@ impl Gateway {
             None,
             Some(network),
             None,
+            admin_runtime,
         ))
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn from_storage_with_kind(
         mut config: GatewayConfig,
         storage: DynStorage,
@@ -373,6 +262,7 @@ impl Gateway {
         postgres_pool: Option<Pool<Postgres>>,
         vendor_network: Option<VendorNetworkConfig>,
         extension_factory: Option<Arc<dyn GatewayExtensionFactory>>,
+        admin_runtime: Option<Arc<dyn crate::admin_seam::AdminRuntimeSeam>>,
     ) -> anyhow::Result<Self> {
         // 注入持久存储时沿用同一连接池，避免历史与插件状态落入两个数据库。
         let sqlite_pool = sqlite_pool.or_else(|| storage.vendor_plugins().sqlite_pool().cloned());
@@ -465,7 +355,7 @@ impl Gateway {
         );
         let client_installation_id = load_client_installation_id(storage.settings()).await?;
         let instance_id =
-            crate::worker::load_instance_id(storage.settings(), &client_installation_id).await?;
+            stravia_worker::load_instance_id(storage.settings(), &client_installation_id).await?;
         let storage = if storage_kind == RuntimeStorageKind::Postgres {
             storage
         } else {
@@ -646,32 +536,18 @@ impl Gateway {
                     .join("crashes"),
             );
         }
-        let allowance_samples = match storage_kind {
-            RuntimeStorageKind::Memory => admin::provider_allowance::AllowanceSampleStore::memory(),
-            RuntimeStorageKind::Sqlite => admin::provider_allowance::AllowanceSampleStore::sqlite(
-                sqlite_pool
-                    .as_ref()
-                    .expect("SQLite Gateway requires a SQLite pool")
-                    .clone(),
-            ),
-            RuntimeStorageKind::Postgres => {
-                admin::provider_allowance::AllowanceSampleStore::postgres(
-                    postgres_pool
-                        .as_ref()
-                        .expect("PostgreSQL Gateway requires a PostgreSQL pool")
-                        .clone(),
-                )
-            }
-        };
-        allowance_samples
-            .cleanup_at(chrono::Utc::now().timestamp_millis())
+        let admin_runtime: Arc<dyn crate::admin_seam::AdminRuntimeSeam> =
+            admin_runtime.unwrap_or_else(|| Arc::new(crate::admin_seam::NoopAdminRuntimeSeam));
+        let official_include_prerelease = admin_runtime
+            .init_before_marketplace(crate::admin_seam::AdminInitContext {
+                storage: &storage,
+                storage_kind,
+                sqlite_pool: sqlite_pool.as_ref(),
+                postgres_pool: postgres_pool.as_ref(),
+                runtime_cache: &runtime_cache,
+                config: &config,
+            })
             .await?;
-        let update_service = Arc::new(admin::updates::UpdateService::updater(
-            Arc::clone(&storage),
-            config.product_update_download_supported,
-            config.update_source_url.clone(),
-            config.system_proxy_source,
-        )?);
         let vendor_plugins = crate::plugin::manager::VendorPlugins::open(
             storage.vendor_plugins().clone(),
             paths.plugins(),
@@ -708,19 +584,6 @@ impl Gateway {
             Arc::new(storage.vendor_plugins().clone()),
             marketplace_client,
         ));
-        let official_include_prerelease = match update_service.current_channel().await {
-            Ok(channel) => channel == admin::updates::UpdateChannel::Beta,
-            Err(error) => {
-                tracing::warn!(
-                    error = ?error,
-                    "failed to load product update channel for official plugin source"
-                );
-                admin::updates::UpdateChannel::default_for_version(
-                    &semver::Version::parse(env!("CARGO_PKG_VERSION"))
-                        .expect("package version must be valid semver"),
-                ) == admin::updates::UpdateChannel::Beta
-            }
-        };
         if let Err(error) = marketplace
             .initialize_official(official_include_prerelease)
             .await
@@ -731,60 +594,61 @@ impl Gateway {
         let custom_currency = storage.money().custom_currency().await?;
         let ephemeral_transfer_root = paths.artifacts().join("worker-ephemeral");
         let ephemeral_transfer_store =
-            crate::worker::EphemeralTransferStore::new(&ephemeral_transfer_root);
+            stravia_worker::EphemeralTransferStore::new(&ephemeral_transfer_root);
         let orphan_ephemeral_cleaner: Arc<
-            parking_lot::RwLock<Arc<dyn crate::worker::OrphanEphemeralFileCleaner>>,
+            parking_lot::RwLock<Arc<dyn stravia_worker::OrphanEphemeralFileCleaner>>,
         > = Arc::new(parking_lot::RwLock::new(Arc::new(
-            crate::worker::LocalEphemeralTransferCleaner::new(ephemeral_transfer_root),
+            stravia_worker::LocalEphemeralTransferCleaner::new(ephemeral_transfer_root),
         )));
         let worker_entitlement_provider: Arc<
-            parking_lot::RwLock<Arc<dyn crate::worker::WorkerEntitlementProvider>>,
+            parking_lot::RwLock<Arc<dyn stravia_worker::WorkerEntitlementProvider>>,
         > = Arc::new(parking_lot::RwLock::new(Arc::new(
-            crate::worker::CeWorkerEntitlementProvider,
+            stravia_worker::CeWorkerEntitlementProvider,
         )));
         let worker_admission_policy: Arc<
-            parking_lot::RwLock<Arc<dyn crate::worker::WorkerAdmissionPolicy>>,
+            parking_lot::RwLock<Arc<dyn stravia_worker::WorkerAdmissionPolicy>>,
         > = Arc::new(parking_lot::RwLock::new(Arc::new(
-            crate::worker::CeSingleWorkerAdmissionPolicy,
+            stravia_worker::CeSingleWorkerAdmissionPolicy,
         )));
         let worker_extension_registry = Arc::new(parking_lot::RwLock::new(
-            crate::worker::WorkerExtensionRegistry::default(),
+            stravia_worker::WorkerExtensionRegistry::default(),
         ));
         let worker_stream_broker =
-            crate::worker::WorkerStreamBroker::new(Arc::clone(&worker_extension_registry));
-        let worker_transfer_service = crate::worker::WorkerTransferService::new(
-            Arc::clone(&storage),
+            stravia_worker::WorkerStreamBroker::new(Arc::clone(&worker_extension_registry));
+        let worker_storage: stravia_worker::DynWorkerStorage = Arc::clone(&storage) as _;
+        let worker_transfer_service = stravia_worker::WorkerTransferService::new(
+            Arc::clone(&worker_storage),
             artifact_store.clone(),
             ephemeral_transfer_store.clone(),
             Arc::clone(&orphan_ephemeral_cleaner),
         );
-        let sidecar_bootstrap = crate::worker::SidecarBootstrapManager::new();
-        let worker_auth = crate::worker::WorkerAuthService::new(
-            Arc::clone(&storage),
+        let sidecar_bootstrap = stravia_worker::SidecarBootstrapManager::new();
+        let worker_auth = stravia_worker::WorkerAuthService::new(
+            Arc::clone(&worker_storage),
             Arc::clone(&instance_id),
             sidecar_bootstrap.clone(),
         );
-        let worker_connection_registry: Arc<dyn crate::worker::WorkerConnectionRegistry> =
-            Arc::new(crate::worker::InMemoryWorkerConnectionRegistry::new(
-                Arc::clone(&storage),
+        let worker_connection_registry: Arc<dyn stravia_worker::WorkerConnectionRegistry> =
+            Arc::new(stravia_worker::InMemoryWorkerConnectionRegistry::new(
+                Arc::clone(&worker_storage),
                 Arc::clone(&instance_id),
-                crate::worker::WorkerControlSeams {
+                stravia_worker::WorkerControlSeams {
                     admission_policy: Arc::clone(&worker_admission_policy),
                     entitlement_provider: Arc::clone(&worker_entitlement_provider),
                     extension_registry: Arc::clone(&worker_extension_registry),
                 },
-                crate::worker::WorkerControlPlaneConfig::default(),
+                stravia_worker::WorkerControlPlaneConfig::default(),
             ));
         let worker_engine_upstream_source: Arc<
-            parking_lot::RwLock<Arc<dyn crate::worker::WorkerEngineUpstreamSource>>,
+            parking_lot::RwLock<Arc<dyn stravia_worker::WorkerEngineUpstreamSource>>,
         > = Arc::new(parking_lot::RwLock::new(Arc::new(
-            crate::worker::GitHubAudioCppSource::with_updater_base_url(
+            stravia_worker::GitHubAudioCppSource::with_updater_base_url(
                 http_client.clone(),
                 config.update_source_url.clone(),
             ),
         )));
-        let worker_download_scheduler = Arc::new(crate::worker::WorkerDownloadScheduler::new(
-            Arc::clone(&storage),
+        let worker_download_scheduler = Arc::new(stravia_worker::WorkerDownloadScheduler::new(
+            worker_storage,
             Arc::clone(&worker_connection_registry),
         ));
         let mut gw = Self {
@@ -809,10 +673,7 @@ impl Gateway {
                 vendor_transport,
                 vendor_resolver,
             ),
-            provider_allowance_state: admin::provider_allowance::ProviderAllowanceState::new(
-                runtime_cache.clone(),
-            ),
-            allowance_samples,
+            admin_runtime: Arc::new(parking_lot::RwLock::new(Arc::clone(&admin_runtime))),
             model_cache,
             cache_affinity: router::cache_affinity::CacheAffinity::new(runtime_cache.clone()),
             route_policy_state: router::RoutePolicyState::new(runtime_cache),
@@ -843,22 +704,25 @@ impl Gateway {
             policy_resolver: Arc::new(crate::policy::AllowAllPolicyResolver),
             web_search_runner_state: Arc::new(tokio::sync::RwLock::new(None)),
             route_media_mutation: Arc::new(tokio::sync::Mutex::new(())),
-            update_service,
             _sqlite_pool: sqlite_pool,
             _postgres_pool: postgres_pool,
             history_marker_execution_gate: Arc::new(tokio::sync::RwLock::new(())),
             lifecycle: Arc::new(GatewayLifecycle::new()),
+            resources: Arc::default(),
             provider_model_sync: Arc::new(
                 super::provider_model_sync::ProviderModelSyncRuntime::default(),
             ),
-            oauth_refresh: Arc::new(crate::admin::OAuthRefreshRuntime::default()),
             principal_admission: Arc::new(admission::PrincipalAdmission::new()),
+            project_admission: Arc::new(admission::ProjectAdmission::new()),
             rpm_admission,
+            project_lifecycle_hook: Arc::new(parking_lot::RwLock::new(Arc::new(
+                crate::project::NoopProjectLifecycleHook,
+            ))),
             worker_delete_guard: Arc::new(parking_lot::RwLock::new(Arc::new(
-                crate::worker::NoopWorkerDeleteGuard,
+                stravia_worker::NoopWorkerDeleteGuard,
             ))),
             maintenance_sweep_hook: Arc::new(parking_lot::RwLock::new(Arc::new(
-                crate::worker::NoopMaintenanceSweepHook,
+                stravia_worker::NoopMaintenanceSweepHook,
             ))),
             worker_entitlement_provider,
             worker_admission_policy,
@@ -883,6 +747,7 @@ impl Gateway {
             0,
             None,
         );
+        gw.vendor_plugins.synchronize(&gw).await?;
         #[cfg(debug_assertions)]
         if let Some(manifest) = std::env::var_os("STRAVIA_DEV_VENDOR_MANIFEST") {
             crate::plugin::development::reconcile(&gw, std::path::Path::new(&manifest)).await?;
@@ -891,7 +756,11 @@ impl Gateway {
         }
         #[cfg(not(debug_assertions))]
         gw.vendor_plugins.reconcile_bundled(&gw).await?;
-        if let Err(error) = gw.admin().upgrade_installed_provider_configurations().await {
+        if let Err(error) = gw
+            .admin_runtime()
+            .upgrade_installed_provider_configurations(&gw)
+            .await
+        {
             tracing::warn!(error = ?error, "provider configuration startup upgrade failed");
         }
         crate::startup_progress::report("gateway_initialize", "Loading provider catalog", 0, None);
@@ -915,6 +784,9 @@ impl Gateway {
         if let Some(provider) = ext.mcp_catalog_provider.take() {
             gw.mcp_catalog_provider = provider;
         }
+        if let Some(hook) = ext.project_lifecycle_hook.take() {
+            *gw.project_lifecycle_hook.write() = hook;
+        }
         if let Some(guard) = ext.worker_delete_guard.take() {
             *gw.worker_delete_guard.write() = guard;
         }
@@ -932,7 +804,7 @@ impl Gateway {
         }
         if !ext.worker_extension_handlers.is_empty() {
             *gw.worker_extension_registry.write() =
-                crate::worker::WorkerExtensionRegistry::new(ext.worker_extension_handlers)?;
+                stravia_worker::WorkerExtensionRegistry::new(ext.worker_extension_handlers)?;
         }
         if let Some(source) = ext.worker_engine_upstream_source.take() {
             *gw.worker_engine_upstream_source.write() = source;
@@ -1000,21 +872,21 @@ impl Gateway {
         }
 
         {
-            let gw_refresh = gw.background_clone();
+            let gw_sync = gw.background_clone();
             let cancellation = gw.lifecycle.cancellation.clone();
             gw.lifecycle.spawn(async move {
-                let mut interval = tokio::time::interval(BACKGROUND_UPDATE_CHECK_INTERVAL);
+                let mut interval = tokio::time::interval(Duration::from_secs(30));
                 loop {
                     tokio::select! {
                         _ = cancellation.cancelled() => return,
                         _ = interval.tick() => {}
                     }
-                    let check = tokio::select! {
+                    let synchronized = tokio::select! {
                         _ = cancellation.cancelled() => return,
-                        result = gw_refresh.update_service.check(crate::admin::updates::UpdateCheckMode::Automatic) => result,
+                        result = gw_sync.vendor_plugins.synchronize(&gw_sync) => result,
                     };
-                    if let Err(error) = check {
-                        tracing::warn!(error = ?error, "background product update check failed");
+                    if let Err(error) = synchronized {
+                        tracing::warn!(%error, "vendor plugin runtime synchronization failed");
                     }
                 }
             });
@@ -1041,72 +913,9 @@ impl Gateway {
             });
         }
 
-        {
-            let gw_refresh = gw.background_clone();
-            let cancellation = gw.lifecycle.cancellation.clone();
-            gw.lifecycle.spawn(async move {
-                let mut interval = tokio::time::interval(Duration::from_secs(120));
-                loop {
-                    tokio::select! {
-                        _ = cancellation.cancelled() => return,
-                        _ = interval.tick() => {}
-                    }
-                    let refresh = {
-                        let admin = gw_refresh.admin();
-                        tokio::select! {
-                            _ = cancellation.cancelled() => return,
-                            result = admin.refresh_oauth_providers() => result,
-                        }
-                    };
-                    if let Err(error) = refresh {
-                        tracing::warn!("background oauth refresh skipped: {error}");
-                    }
-                    let cleanup = {
-                        let admin = gw_refresh.admin();
-                        tokio::select! {
-                            _ = cancellation.cancelled() => return,
-                            result = admin.cleanup_auth_sessions() => result,
-                        }
-                    };
-                    if let Err(error) = cleanup {
-                        tracing::warn!("auth session cleanup skipped: {error}");
-                    }
-                }
-            });
-        }
-
-        if gw.config.allowance_background_refresh {
-            let gw_sample = gw.background_clone();
-            let cancellation = gw.lifecycle.cancellation.clone();
-            gw.lifecycle.spawn(async move {
-                run_provider_allowance_sampler(
-                    cancellation,
-                    maintenance_started_at + FIRST_ALLOWANCE_SAMPLE_DELAY,
-                    admin::provider_allowance::SAMPLE_INTERVAL,
-                    move || {
-                        let admin = gw_sample.admin();
-                        let samples = gw_sample.allowance_samples.clone();
-                        async move {
-                            let refresh = admin.sample_provider_allowances_due().await;
-                            samples
-                                .cleanup_at(chrono::Utc::now().timestamp_millis())
-                                .await?;
-                            refresh
-                        }
-                    },
-                )
-                .await;
-            });
-        }
-
-        {
-            // 在发布 Gateway 前冻结启动恢复集合，后台首次轮询不能纳入后来新增的暂停。
-            let startup = suspended_allowance_providers(&gw).await?;
-            let gw_suspension = gw.background_clone();
-            gw.lifecycle.spawn(async move {
-                run_allowance_suspension_lifecycle(gw_suspension, startup).await;
-            });
-        }
+        gw.admin_runtime()
+            .start_background_tasks(&gw, maintenance_started_at)
+            .await?;
 
         if !gw.config.config_poll_interval.is_zero() {
             let gw_poll = gw.background_clone();
@@ -1177,6 +986,15 @@ impl Gateway {
                                         active_ids.insert(key.id);
                                     }
                                     gw_poll.principal_admission.retain_principals(&active_ids);
+                                }
+                                if let Some(projects) = gw_poll.storage.projects() {
+                                    let listed = projects.list().await?;
+                                    let mut active_ids = std::collections::HashSet::with_capacity(listed.len());
+                                    for project in listed {
+                                        gw_poll.project_admission.set_limit(&project.id, project.rpm_limit);
+                                        active_ids.insert(project.id);
+                                    }
+                                    gw_poll.project_admission.retain_projects(&active_ids);
                                 }
                                 Ok::<(), anyhow::Error>(())
                             } => result,
@@ -1272,18 +1090,26 @@ impl Gateway {
             });
         }
 
+        gw.lifecycle.spawn(Arc::clone(&gw.resources).run(
+            gw.config.data_dir.clone(),
+            gw.lifecycle.cancellation.clone(),
+        ));
         Ok(gw)
     }
 
-    pub fn admin(&self) -> admin::AdminService {
-        admin::AdminService::new(self.clone())
+    /// 返回本实例所选窗口的内存快照，不访问磁盘；首次采样完成前返回 `None`。
+    pub fn runtime_resources(
+        &self,
+        range: crate::runtime_resources::ResourceRange,
+    ) -> Option<crate::runtime_resources::ResourceSnapshot> {
+        self.resources.snapshot(range)
     }
 
-    pub(crate) fn retention(&self) -> &crate::history_retention::HistoryRetention {
+    pub fn retention(&self) -> &crate::history_retention::HistoryRetention {
         &self.retention
     }
 
-    pub(crate) fn history_maintenance(&self) -> crate::history_retention::HistoryMaintenance {
+    pub fn history_maintenance(&self) -> crate::history_retention::HistoryMaintenance {
         crate::history_retention::HistoryMaintenance {
             retention: self.retention.clone(),
             observation: self.observation.clone(),
@@ -1298,7 +1124,7 @@ impl Gateway {
     }
 
     /// 设置保存后立即执行一轮扫描，让调小 N 立即生效。
-    pub(crate) async fn sweep_history(&self) -> anyhow::Result<u64> {
+    pub async fn sweep_history(&self) -> anyhow::Result<u64> {
         self.history_maintenance()
             .sweep_history(chrono::Utc::now().timestamp_millis())
             .await
@@ -1307,11 +1133,11 @@ impl Gateway {
     /// Replace the in-memory currency snapshot after the management write has
     /// committed. Pricing snapshots already captured by in-flight attempts are
     /// not rewritten.
-    pub(crate) fn apply_custom_currency(&self, currency: Option<crate::pricing::CustomCurrency>) {
+    pub fn apply_custom_currency(&self, currency: Option<crate::pricing::CustomCurrency>) {
         *self.custom_currency.write() = currency.map(Arc::new);
     }
 
-    pub(crate) fn custom_currency_snapshot(&self) -> Option<Arc<crate::pricing::CustomCurrency>> {
+    pub fn custom_currency_snapshot(&self) -> Option<Arc<crate::pricing::CustomCurrency>> {
         self.custom_currency.read().clone()
     }
 
@@ -1361,6 +1187,83 @@ impl Gateway {
         Ok(())
     }
 
+    /// Project spend admission. Reads one cumulative row and never writes.
+    /// A configured limit fails closed when the row cannot be read; an
+    /// unlimited Project skips the read entirely.
+    pub(crate) async fn check_project_spend_limit(
+        &self,
+        project_id: &str,
+        spend_limit_nanos: Option<i64>,
+    ) -> Result<(), crate::error::GatewayError> {
+        let Some(limit) = spend_limit_nanos else {
+            return Ok(());
+        };
+        let spend = self
+            .storage
+            .money()
+            .project_spend(project_id)
+            .await
+            .map_err(|error| {
+                tracing::warn!(
+                    project_id,
+                    %error,
+                    "Project spend could not be read; rejecting the root request"
+                );
+                crate::error::GatewayError::internal(anyhow::anyhow!(
+                    "Project spend could not be read"
+                ))
+            })?;
+        let spent = crate::pricing::display_nanos(
+            spend.spent_custom_nanos,
+            spend.spent_usd_unconverted_nanos,
+            self.custom_currency_snapshot().as_deref(),
+        )
+        .ok_or_else(|| {
+            tracing::warn!(
+                project_id,
+                "Project spend display amount overflowed; rejecting the root request"
+            );
+            crate::error::GatewayError::internal(anyhow::anyhow!(
+                "Project spend could not be represented"
+            ))
+        })?;
+        if spent >= limit {
+            return Err(crate::error::GatewayError::ProjectSpendLimitReached);
+        }
+        Ok(())
+    }
+
+    /// Dual-layer spend admission (`Project ∩ API Key`).
+    pub(crate) async fn check_dual_spend_limits(
+        &self,
+        project_id: &str,
+        project_spend_limit_nanos: Option<i64>,
+        api_key_id: &str,
+        api_key_spend_limit_nanos: Option<i64>,
+    ) -> Result<(), crate::error::GatewayError> {
+        self.check_project_spend_limit(project_id, project_spend_limit_nanos)
+            .await?;
+        self.check_api_key_spend_limit(api_key_id, api_key_spend_limit_nanos)
+            .await
+    }
+
+    /// Dual-layer RPM admission (`Project ∩ API Key`).
+    pub(crate) fn acquire_dual_rpm(
+        &self,
+        project_id: &str,
+        project_rpm_limit: Option<i32>,
+        principal: &stravia_runtime_contract::Principal,
+        api_key_rpm_limit: Option<i32>,
+    ) -> Result<(), crate::error::GatewayError> {
+        self.principal_admission.acquire_with_project(
+            &self.project_admission,
+            project_id,
+            project_rpm_limit,
+            principal,
+            api_key_rpm_limit,
+        )
+    }
+
     /// Registered external Web Provider factories injected via [`GatewayBuilder::web_provider_factory`].
     pub fn web_provider_registry(&self) -> &stravia_web_access::WebProviderRegistry {
         self.web_provider_registry.as_ref()
@@ -1368,7 +1271,7 @@ impl Gateway {
 
     /// ADR-0073 收口：把一条上游凭据拒绝证据按条件写落库。代际已变（凭据
     /// 已被新证据替换）时不写；存储失败只记 warn，不改变原请求结果。
-    pub(crate) async fn mark_provider_credential_invalid(
+    pub async fn mark_provider_credential_invalid(
         &self,
         provider_id: &str,
         expected: crate::db::models::ProviderCredentialVersion,
@@ -1396,7 +1299,7 @@ impl Gateway {
 
     /// ADR-0073 收口：新凭据证据出现时清除失效标记（OAuth 刷新成功等不改
     /// Provider 行的路径）；写失败同样只记 warn。
-    pub(crate) async fn clear_provider_credential_invalid(&self, provider_id: &str) {
+    pub async fn clear_provider_credential_invalid(&self, provider_id: &str) {
         if let Err(error) = self
             .storage
             .providers()
@@ -1409,7 +1312,7 @@ impl Gateway {
 
     /// ADR-0111 收口：将一条确定性的上游账号受限/需验证证据按代际条件写落库，
     /// 宿主侧再次校验 URL 安全性；写失败只记 warn，不改变原请求结果。
-    pub(crate) async fn record_provider_account_hold(
+    pub async fn record_provider_account_hold(
         &self,
         provider_id: &str,
         mut evidence: crate::db::models::ProviderAccountHoldEvidence,
@@ -1417,11 +1320,11 @@ impl Gateway {
         evidence.action_url = evidence
             .action_url
             .as_deref()
-            .and_then(crate::admin::provider_account_hold::validate_account_hold_url);
+            .and_then(crate::admin_seam::validate_account_hold_url);
         evidence.learn_more_url = evidence
             .learn_more_url
             .as_deref()
-            .and_then(crate::admin::provider_account_hold::validate_account_hold_url);
+            .and_then(crate::admin_seam::validate_account_hold_url);
         evidence.account_label = evidence
             .account_label
             .as_deref()
@@ -1442,7 +1345,7 @@ impl Gateway {
                     has_action_url = evidence.action_url.is_some(),
                     "provider placed on account hold pending manual intervention"
                 );
-                self.provider_allowance_state.notify_changed();
+                self.admin_runtime().notify_allowance_changed();
                 true
             }
             Ok(false) => false,
@@ -1454,10 +1357,7 @@ impl Gateway {
     }
 
     /// ADR-0111 收口：清除账号挂起并推进 `cleared_at_micros` 水位。
-    pub(crate) async fn clear_provider_account_hold(
-        &self,
-        provider_id: &str,
-    ) -> anyhow::Result<bool> {
+    pub async fn clear_provider_account_hold(&self, provider_id: &str) -> anyhow::Result<bool> {
         let cleared_at_micros = chrono::Utc::now().timestamp_micros();
         let was_held = self
             .storage
@@ -1467,7 +1367,7 @@ impl Gateway {
         if was_held {
             tracing::info!(provider_id, "provider account hold cleared");
         }
-        self.provider_allowance_state.notify_changed();
+        self.admin_runtime().notify_allowance_changed();
         Ok(was_held)
     }
 
@@ -1497,7 +1397,7 @@ impl Gateway {
         self.artifact_store.as_ref()
     }
 
-    pub(crate) async fn vendor_proxy_snapshot(
+    pub async fn vendor_proxy_snapshot(
         &self,
         proxy_mode: &str,
     ) -> anyhow::Result<crate::outbound_proxy::ResolvedOutboundProxy> {

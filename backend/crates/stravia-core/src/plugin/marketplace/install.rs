@@ -9,6 +9,14 @@ use crate::plugin::PluginPreview;
 use crate::plugin::distribution::{self, MAX_COMPONENT_BYTES};
 use crate::plugin::types::PluginInstallOrigin;
 
+/// 同一次签名、身份与双摘要校验得到的不可变字节；持有准备许可直到真实准入结束。
+pub(crate) struct VerifiedInstall {
+    pub component: bytes::Bytes,
+    pub origin: PluginInstallOrigin,
+    pub release: distribution::CatalogRelease,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PreviewInstallRequest {
@@ -38,7 +46,7 @@ fn progress(callback: &Option<Arc<dyn Fn(Progress) + Send + Sync>>, stage: &'sta
     }
 }
 
-fn digest(bytes: &[u8]) -> String {
+pub(super) fn digest(bytes: &[u8]) -> String {
     stravia_runtime_contract::protocol::ir::canonical::hash_hex(&Sha256::digest(bytes).into())
 }
 
@@ -50,6 +58,44 @@ impl PluginMarketplace {
         request: PreviewInstallRequest,
         callback: Option<Arc<dyn Fn(Progress) + Send + Sync>>,
     ) -> Result<PluginPreview, MarketError> {
+        let verified = self.verified_install(gw, request, callback).await?;
+        let preview = gw
+            .vendor_plugins
+            .preview_marketplace(
+                gw,
+                verified.component.clone(),
+                verified.origin.clone(),
+                &verified.release.vendor_id,
+                &verified.release.version,
+                verified.release.compatibility.canonical_format_version,
+            )
+            .await
+            .map_err(|error| {
+                error
+                    .downcast_ref::<stravia_vendor_runtime::LoadError>()
+                    .map(super::admission_error)
+                    .unwrap_or_else(|| MarketError::new("artifact_corrupt", error.to_string()))
+            })?;
+        let mut sessions = self.install_sessions.lock();
+        let current = now();
+        sessions.retain(|_, (_, expires)| *expires > current);
+        if sessions.len() >= 1024 {
+            return Err(MarketError::new(
+                "resource_limit",
+                "Too many pending installation previews",
+            ));
+        }
+        sessions.insert(preview.id.clone(), (session.to_owned(), current + 16 * 60));
+        Ok(preview)
+    }
+
+    /// 市场安装与节点补齐共用来源、当前公钥、目录和双摘要验证，不重新解释 ABI。
+    pub(super) async fn verified_install(
+        &self,
+        gw: &Gateway,
+        request: PreviewInstallRequest,
+        callback: Option<Arc<dyn Fn(Progress) + Send + Sync>>,
+    ) -> Result<VerifiedInstall, MarketError> {
         let permit = Arc::clone(&self.preparations)
             .acquire_owned()
             .await
@@ -155,12 +201,6 @@ impl PluginMarketplace {
         })?;
         if let Some(reason) = super::view::compatibility(&release) {
             return Err(MarketError::new("incompatible", reason));
-        }
-        if release.compatibility.wit_version != "0.6.0" {
-            return Err(MarketError::new(
-                "incompatible",
-                "unsupported plugin WIT version",
-            ));
         }
         if self
             .store
@@ -280,7 +320,6 @@ impl PluginMarketplace {
         .map_err(|e| MarketError::new("artifact_corrupt", e.to_string()))?;
         let component =
             component.map_err(|e| MarketError::new("artifact_corrupt", e.to_string()))?;
-        let _permit = permit;
         progress(&callback, "admission");
         let origin = PluginInstallOrigin {
             source_id: source.id,
@@ -292,33 +331,14 @@ impl PluginMarketplace {
             release_tag: tag,
             release_url,
             catalog_sha256: request.catalog_sha256,
-            artifact_sha256: release.artifact.sha256,
+            artifact_sha256: release.artifact.sha256.clone(),
         };
-        let preview = gw
-            .vendor_plugins
-            .preview_marketplace(
-                gw,
-                component.into(),
-                origin,
-                &release.vendor_id,
-                &release.version,
-                release.compatibility.canonical_format_version,
-            )
-            .await
-            .map_err(|e| MarketError::new("artifact_corrupt", e.to_string()))?;
-        let mut sessions = self.install_sessions.lock();
-        let current = now();
-        sessions.retain(|_, (_, expires)| *expires > current);
-        if sessions.len() >= 1024 {
-            return Err(MarketError::new(
-                "resource_limit",
-                "Too many pending installation previews",
-            ));
-        }
-        // Keep bindings longer than the manager's 15-minute preview lifetime,
-        // including the sub-second truncation of the wall-clock timestamp.
-        sessions.insert(preview.id.clone(), (session.to_owned(), current + 16 * 60));
-        Ok(preview)
+        Ok(VerifiedInstall {
+            component: component.into(),
+            origin,
+            release,
+            _permit: permit,
+        })
     }
 
     pub fn authorize_install_preview(

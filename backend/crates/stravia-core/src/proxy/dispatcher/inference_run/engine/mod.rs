@@ -256,6 +256,7 @@ pub(super) struct GenerationChainRun {
     compaction_source_generation_id: Option<String>,
     vendor_publications: Vec<crate::plugin::VendorPublicationFence>,
     initial_lineage: Option<crate::generation_chain::TurnLineage>,
+    marker_projection: crate::history_marker::MarkerProjection,
 }
 
 struct DispatchContext<'a> {
@@ -401,7 +402,9 @@ struct StandaloneCompactionInput<'a> {
     compaction_records: &'a crate::model_turn::CompactionPublications,
     history_epoch: i64,
     prepared: Option<&'a crate::generation_chain::PreparedCompactionInput>,
-    atomic_parent_checkpoint_id: Option<uuid::Uuid>,
+    history_boundary_gaps: Vec<usize>,
+    marker_projection: crate::history_marker::MarkerProjection,
+    atomic_parent_checkpoint_id: Option<String>,
     compaction_source_generation_id: Option<String>,
     generation_root_id: Option<String>,
     parent_target: crate::router::GenerationParentTarget,
@@ -543,6 +546,8 @@ async fn execute_standalone_compaction(input: StandaloneCompactionInput<'_>) -> 
         compaction_records,
         history_epoch,
         prepared,
+        history_boundary_gaps,
+        marker_projection,
         atomic_parent_checkpoint_id,
         compaction_source_generation_id,
         generation_root_id,
@@ -555,8 +560,10 @@ async fn execute_standalone_compaction(input: StandaloneCompactionInput<'_>) -> 
         principal,
         &ctx.cancellation,
         history_epoch,
-        prepared,
-        atomic_parent_checkpoint_id,
+        prepared.expect("standalone compaction source was prepared before admission"),
+        history_boundary_gaps,
+        marker_projection,
+        atomic_parent_checkpoint_id.as_deref(),
         compaction_source_generation_id,
         generation_root_id,
         parent_target,
@@ -630,6 +637,21 @@ fn prepare_orchestration<'a>(
             .take::<IngressObserver>()
             .expect("Inference Run ingress observer");
         ingress_observer.set_model(&request.model);
+        let mut allowed = match crate::proxy::skip_injection::parse(&headers) {
+            Ok(allowed) => allowed,
+            Err(message) => {
+                return OrchestrationPreparation::Finished(reject_before_admission(
+                    &mut Some(ingress_observer),
+                    "request",
+                    "invalid_skip_injection",
+                    coded_error_response(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_skip_injection",
+                        message,
+                    ),
+                ));
+            }
+        };
         let mut request = request;
         request.meta.source_protocol.get_or_insert(ingress);
         request.normalize_parameters();
@@ -664,12 +686,16 @@ fn prepare_orchestration<'a>(
             }
         };
         let api_key_name = authenticated_principal.api_key_name;
+        let project_id = authenticated_principal.project_id;
+        let project_name = authenticated_principal.project_name;
         let principal = authenticated_principal.principal;
         ingress_observer.set_authenticated_source(principal.api_key_id(), &api_key_name);
+        ingress_observer.set_authenticated_project(&project_id, &project_name);
         let execution_policy = match gw
             .policy_resolver
             .resolve(&crate::policy::PolicyRequestContext::inference(
                 principal.api_key_id(),
+                &project_id,
                 &request.model,
             ))
             .await
@@ -701,6 +727,8 @@ fn prepare_orchestration<'a>(
         let rpm_limit = execution_policy.tighten_rpm_limit(authenticated_principal.rpm_limit);
         let spend_limit_nanos =
             execution_policy.tighten_spend_limit(authenticated_principal.spend_limit_nanos);
+        let project_rpm_limit = authenticated_principal.project_rpm_limit;
+        let project_spend_limit_nanos = authenticated_principal.project_spend_limit_nanos;
         let compact = compaction::standalone_compaction_requested(&request);
         let warmup = ingress == stravia_runtime_contract::protocol::ids::OPEN_RESPONSES_2026_04_24
             && request.parameters.generate == Some(false);
@@ -719,23 +747,38 @@ fn prepare_orchestration<'a>(
         // Spend admission runs before attachment ingestion & RPM so a rejected root
         // request never downloads external attachments or consumes an RPM window.
         if let Err(error) = gw
-            .check_api_key_spend_limit(principal.api_key_id(), spend_limit_nanos)
+            .check_dual_spend_limits(
+                &project_id,
+                project_spend_limit_nanos,
+                principal.api_key_id(),
+                spend_limit_nanos,
+            )
             .await
         {
+            let code = match &error {
+                GatewayError::ProjectSpendLimitReached => "project_spend_limit",
+                _ => "spend_limit",
+            };
             let response = inference_access_error_response(error);
             return OrchestrationPreparation::Finished(reject_before_admission(
                 &mut Some(ingress_observer),
                 "admission",
-                "spend_limit",
+                code,
                 response,
             ));
         }
-        if let Err(error) = gw.principal_admission.acquire(&principal, rpm_limit) {
+        if let Err(error) =
+            gw.acquire_dual_rpm(&project_id, project_rpm_limit, &principal, rpm_limit)
+        {
+            let code = match &error {
+                GatewayError::ProjectRpmExceeded { .. } => "project_rpm_limit",
+                _ => "rpm_limit",
+            };
             let response = inference_access_error_response(error);
             return OrchestrationPreparation::Finished(reject_before_admission(
                 &mut Some(ingress_observer),
                 "admission",
-                "rpm_limit",
+                code,
                 response,
             ));
         }
@@ -850,7 +893,7 @@ fn prepare_orchestration<'a>(
                 };
             request = Arc::clone(&prepared.request);
             let workspace = prepared.discovery_workspace.take();
-            let atomic_parent_checkpoint_id = prepared.atomic_parent_checkpoint_id;
+            let atomic_parent_checkpoint_id = prepared.atomic_parent_checkpoint_id.clone();
             (
                 prepared.parent_id.clone(),
                 prepared.root_id.clone(),
@@ -928,31 +971,33 @@ fn prepare_orchestration<'a>(
         // Generation write's later model legs or upstream stream lifetime.
         drop(discovery_workspace);
         let execution_window = ctx.deadline.remaining();
-        let mut history_boundary_gaps = (0..=request.items.len()).collect::<Vec<_>>();
-        if crate::history_marker::request_needs_marker_resolution(&request) {
-            match crate::history_marker::resolve_request_markers(
-                gw.history_markers.as_ref(),
-                &principal,
-                Arc::make_mut(&mut request),
-            )
-            .await
-            {
-                Ok(resolution) => history_boundary_gaps = resolution.source_item_gaps,
-                Err(error) => {
-                    let response = coded_error_response(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "history_marker_unavailable",
-                        &error.to_string(),
-                    );
-                    return OrchestrationPreparation::Finished(reject_before_admission(
-                        &mut Some(ingress_observer),
-                        "restoration",
-                        "history_marker_unavailable",
-                        response,
-                    ));
+        let (history_boundary_gaps, marker_projection) =
+            if crate::history_marker::request_needs_marker_resolution(&request) {
+                match crate::history_marker::MarkerProjection::resolve(
+                    gw.history_markers.as_ref(),
+                    &principal,
+                    Arc::make_mut(&mut request),
+                )
+                .await
+                {
+                    Ok((resolution, projection)) => (resolution.source_item_gaps, projection),
+                    Err(error) => {
+                        let response = coded_error_response(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "history_marker_unavailable",
+                            &error.to_string(),
+                        );
+                        return OrchestrationPreparation::Finished(reject_before_admission(
+                            &mut Some(ingress_observer),
+                            "restoration",
+                            "history_marker_unavailable",
+                            response,
+                        ));
+                    }
                 }
-            }
-        }
+            } else {
+                ((0..=request.items.len()).collect(), Default::default())
+            };
         if let Err(error) = crate::media::ingest::normalize_shared_request(
             &gw,
             &principal,
@@ -1048,7 +1093,7 @@ fn prepare_orchestration<'a>(
                             .as_ref()
                             .is_some_and(|write| write.has_matching_pending_tool_result())),
                 generation_root_id: generation_root_id.clone(),
-                generation_parent_id: generation_parent_id.clone(),
+                generation_parent_id,
             },
         );
         // Generation Chain has removed restored parent history from this verified
@@ -1061,13 +1106,6 @@ fn prepare_orchestration<'a>(
         observer.capture_client_tool_results(submitted_items);
         if has_new_user {
             observer.capture_user_input(&client_request.items);
-        }
-        if let Some(root_id) = generation_root_id.clone() {
-            observer.record(RunEvent::GenerationAssociated {
-                root_id,
-                parent_id: generation_parent_id,
-                has_new_user,
-            });
         }
         if (compact
             || generation_chain_write
@@ -1132,6 +1170,8 @@ fn prepare_orchestration<'a>(
                 compaction_records: &compaction_records,
                 history_epoch: epoch,
                 prepared: compact_prepared.as_ref(),
+                history_boundary_gaps,
+                marker_projection,
                 atomic_parent_checkpoint_id: compact_atomic_parent_checkpoint_id,
                 compaction_source_generation_id,
                 generation_root_id,
@@ -1164,6 +1204,7 @@ fn prepare_orchestration<'a>(
             compaction_source_generation_id,
             vendor_publications: Vec::new(),
             initial_lineage,
+            marker_projection,
         };
         if warmup {
             let response =
@@ -1171,20 +1212,30 @@ fn prepare_orchestration<'a>(
             phase.finish();
             return OrchestrationPreparation::Finished(response);
         }
-        let transparent_injections = crate::proxy::security::Security::new(gw.storage.auth())
-            .authorize_transparent_injections(&principal)
-            .await
-            .ok()
-            .map(Into::into);
+        // 生成链已恢复继承与重置。原生查询单独交由 WebSearchHook，不包含网页读取。
+        if stravia_web_search::native_web_search_requested(&request) {
+            allowed.read = allowed.read.intersection(
+                stravia_runtime_contract::hook::ReadExposureScope::branches(
+                    false, true, true, true,
+                )
+                .with_history(),
+            );
+        }
+        // 同一次准入取得 Key 偏好和项目，避免请求中途改绑时混用两份配置。
+        let transparent_injections =
+            Some(allowed.intersection(authenticated_principal.injections.into()));
         let session_context = stravia_runtime_contract::hook::SessionContext {
             tools_fixed: false,
             request_id: ctx.request_id.clone(),
-            run_id: stravia_runtime_contract::identifier::new_id(),
+            run_id: stravia_runtime_contract::identifier::new_type_id(
+                stravia_runtime_contract::identifier::prefix::RUN,
+            ),
             interaction_id: Some(observer.interaction_id()),
             ingress,
             transport: stravia_runtime_contract::hook::TransportKind::Http,
             inherited_media_turns,
             principal,
+            project_id,
             transparent_injections,
             cancellation: ctx.cancellation.clone(),
             response_id: generation.write.as_ref().map(|write| write.id().to_owned()),
@@ -1392,7 +1443,7 @@ async fn dispatch_round(
             .await;
         let hook_duration_ms = hook_started.elapsed().as_millis() as u64;
         let request_hook_result = request_hook_result.map(|outcome| {
-            lineage.after_hook(request, &outcome);
+            lineage.after_hook(request, &outcome, &mut generation_chain.marker_projection);
             outcome.control
         });
         if let Some(observer) = observer {
@@ -1611,6 +1662,7 @@ async fn acquire_turn(input: AcquireTurnInput<'_>) -> Result<ModelTurn, RoundOut
         )
         .with_extra_headers(forwarded_client_headers(headers))
         .with_lineage(lineage);
+    turn_input.client_tools = Some(run.client_tool_plan());
     if let Some(alias) = run.offer_tool_feedback(request) {
         turn_input = turn_input.with_tool_feedback_alias(alias);
     }
@@ -1635,8 +1687,10 @@ async fn acquire_turn(input: AcquireTurnInput<'_>) -> Result<ModelTurn, RoundOut
     drop(span);
     let turn = first_attempt.map_err(model_turn_execute_failure)?;
     if let Some(write) = generation.write.as_mut() {
-        let client_view =
-            crate::history_marker::client_shaped_request(effective_request, write.request());
+        let mut client_view = generation
+            .marker_projection
+            .client_shaped_request(effective_request, write.request());
+        run.restore_client_tools(&mut client_view, write.request());
         write.observe_effective(client_view);
     }
     Ok(turn)

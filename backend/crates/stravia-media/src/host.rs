@@ -15,18 +15,26 @@ pub trait MediaAgentHost: Send + Sync {
         &self,
         id: &AgentDefinitionId,
     ) -> Option<(String, ThinkingLevel)>;
+    async fn definition_model_with_thinking_level_for_principal(
+        &self,
+        _principal: &Principal,
+        id: &AgentDefinitionId,
+    ) -> Option<(String, ThinkingLevel)> {
+        self.definition_model_with_thinking_level(id).await
+    }
     async fn parent_artifact_ids(
         &self,
         principal: &Principal,
         parent: &AgentTurnId,
         definition: &AgentDefinitionId,
     ) -> Result<Vec<ArtifactId>, AgentRunError>;
-    /// 续接 Turn 所属的 Definition，用于在没有新 Artifact 时判定模态。
-    async fn parent_definition_id(
+    /// 批量查询当前 Principal 可见的已提交父 Turn 及其 Definition，供续接时判定模态。
+    /// 不可见的 Turn 不返回；读取失败时返回错误，不代替执行时的父链校验。
+    async fn parent_definitions(
         &self,
         principal: &Principal,
-        parent: &AgentTurnId,
-    ) -> Result<AgentDefinitionId, AgentRunError>;
+        parents: &[AgentTurnId],
+    ) -> Result<Vec<(AgentTurnId, AgentDefinitionId)>, AgentRunError>;
     fn run(&self, input: AgentInput) -> AgentEventStream;
 }
 
@@ -95,6 +103,12 @@ pub struct SttTranscriptResult {
 #[async_trait]
 pub trait AudioSttBridgeHost: Send + Sync {
     async fn audio_config(&self) -> Result<SttBridgeAudioConfig, crate::MediaUnderstandingError>;
+    async fn audio_config_for_principal(
+        &self,
+        _principal: &Principal,
+    ) -> Result<SttBridgeAudioConfig, crate::MediaUnderstandingError> {
+        self.audio_config().await
+    }
 
     async fn transcribe_source(
         &self,
@@ -137,6 +151,9 @@ pub trait MediaHost: Send + Sync {
     async fn active_route(&self, id: &str) -> Option<MediaRoute>;
     async fn audio_config(&self) -> SttBridgeAudioConfig {
         SttBridgeAudioConfig::default()
+    }
+    async fn audio_config_for_principal(&self, _principal: &Principal) -> SttBridgeAudioConfig {
+        self.audio_config().await
     }
     async fn authorize_capability(&self, principal: &Principal) -> bool;
     async fn transparent_injection_enabled(&self, principal: &Principal) -> bool;

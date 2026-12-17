@@ -99,6 +99,8 @@ const staleSnapshot = {
   error: { category: 'rate_limited', message: 'safe backend message' },
 }
 
+const currentOutage = { ...staleSnapshot, status: 'fresh', error: undefined }
+
 const errorSnapshot = {
   guard_supported: false,
   missing_guarded_keys: [],
@@ -180,11 +182,12 @@ test('keeps confirmed guards and open details when an older account read finishe
   const releaseRead = requestGate()
   const readFinished = requestGate()
   try {
-    await page.goto('/allowances')
+    await page.goto('/admin/providers/allowances')
     const provider = page.getByTestId('allowance-provider-provider-alpha')
     const toggleDetails = provider.getByRole('button', { name: 'Alpha account allowance details' })
     await toggleDetails.click()
-    const details = provider.getByRole('table', { name: 'Alpha account allowance details' })
+    const dialog = page.getByRole('dialog', { name: 'Alpha account allowance details' })
+    const details = dialog.getByRole('table', { name: 'Alpha account allowance details' })
     const weekly = details.getByRole('switch', { name: 'Pause this provider when Weekly window is exhausted' })
     await expect(weekly).not.toBeChecked()
     const oldSnapshot = structuredClone(snapshots[0])
@@ -266,31 +269,31 @@ test('publishes successful bulk refreshes and toasts the first target failure ev
     }
   })
   try {
-    await page.goto('/allowances')
+    await page.goto('/admin/providers/allowances')
     const beta = page.getByTestId('allowance-provider-provider-beta')
-    await beta.getByRole('button', { name: 'Beta account allowance details' }).click()
-    const details = beta.getByRole('table', { name: 'Beta account allowance details' })
-    await expect(details.getByRole('progressbar', { name: 'Weekly window Remaining' })).toHaveAttribute(
-      'aria-valuenow',
-      '0',
-    )
+    const betaDetailsButton = beta.getByRole('button', { name: 'Beta account allowance details' })
+    await betaDetailsButton.click()
+    const dialog = page.getByRole('dialog', { name: 'Beta account allowance details' })
+    const details = dialog.getByRole('table', { name: 'Beta account allowance details' })
+    await expect(details).toContainText('0%')
+    await expect(details.getByRole('progressbar')).toHaveCount(0)
+    await dialog.getByRole('button', { name: 'Close' }).click()
+    await expect(dialog).toHaveCount(0)
     await page.getByRole('button', { name: 'Refresh all' }).click()
     await Promise.all([successStarted.promise, laterFailureFinished.promise])
     releaseSuccess.release()
-    await expect(details.getByRole('progressbar', { name: 'Weekly window Remaining' })).toHaveAttribute(
-      'aria-valuenow',
-      '75',
-    )
+    await expect(beta).toContainText('75%')
     await expect(page.getByRole('button', { name: 'Refresh all' })).toBeDisabled()
     releaseFirstFailure.release()
     await expect(page.getByText(/Alpha refresh rejected/)).toBeVisible()
     await expect(page.getByText(/Gamma refresh rejected/)).toHaveCount(0)
+    await expect(page.getByRole('button', { name: 'Refresh all' })).toBeEnabled()
+    await betaDetailsButton.click()
     await expect(details).toBeVisible()
-    await expect(details.getByRole('progressbar', { name: 'Weekly window Remaining' })).toHaveAttribute(
+    await expect(details.getByRole('progressbar', { name: 'Weekly window · requests Remaining' })).toHaveAttribute(
       'aria-valuenow',
       '75',
     )
-    await expect(page.getByRole('button', { name: 'Refresh all' })).toBeEnabled()
   } finally {
     releaseFirstFailure.release()
     releaseSuccess.release()
@@ -353,14 +356,12 @@ for (const locale of ['en-US', 'zh-CN']) {
       })
     })
     try {
-      await page.goto('/allowances')
+      await page.goto('/admin/providers/allowances')
+      const detailsName = locale === 'en-US' ? 'Alpha account allowance details' : 'Alpha account 额度详情'
       const provider = page.getByTestId('allowance-provider-provider-alpha')
-      await provider
-        .getByRole('button', {
-          name: locale === 'en-US' ? 'Alpha account allowance details' : 'Alpha account 额度详情',
-        })
-        .click()
-      const weekly = provider.getByRole('switch', {
+      await provider.getByRole('button', { name: detailsName }).click()
+      const dialog = page.getByRole('dialog', { name: detailsName })
+      const weekly = dialog.getByRole('switch', {
         name: locale === 'en-US' ? 'Pause this provider when Weekly window is exhausted' : '每周窗口耗尽时暂停此供应商',
       })
       await weekly.click()
@@ -372,7 +373,7 @@ for (const locale of ['en-US', 'zh-CN']) {
       await expect(weekly).toBeChecked()
       await expect(weekly).toBeEnabled()
       await expect(weekly).toHaveAttribute('aria-busy', 'false')
-      const credits = provider
+      const credits = dialog
         .getByRole('switch', {
           name:
             locale === 'en-US' ? 'Pause this provider when Account balance is exhausted' : '账户余额耗尽时暂停此供应商',
@@ -389,7 +390,7 @@ for (const locale of ['en-US', 'zh-CN']) {
       await expect(credits).toBeChecked()
       await expect(weekly).toBeEnabled()
       await expect(
-        provider
+        dialog
           .getByRole('table')
           .getByRole('progressbar', { name: locale === 'en-US' ? 'Weekly window Remaining' : '每周窗口 剩余' }),
       ).toHaveAttribute('aria-valuenow', '25')
@@ -444,8 +445,11 @@ for (const locale of ['en-US', 'zh-CN']) {
         },
       })
     })
-    await page.goto('/allowances')
-    const weekly = page.getByRole('switch', {
+    await page.goto('/admin/providers/allowances')
+    const detailsName = locale === 'en-US' ? 'Alpha account allowance details' : 'Alpha account 额度详情'
+    const moreActionsName = locale === 'en-US' ? 'More actions for Alpha account' : 'Alpha account 的更多操作'
+    const dialog = page.getByRole('dialog', { name: detailsName })
+    const weekly = dialog.getByRole('switch', {
       name: locale === 'en-US' ? 'Pause this provider when Weekly window is exhausted' : '每周窗口耗尽时暂停此供应商',
     })
     // 暂停状态属于必须立即可见的异常，不能藏在默认折叠的详情里
@@ -455,26 +459,23 @@ for (const locale of ['en-US', 'zh-CN']) {
       .first()
     await pause.click()
     await expect(page.getByRole('tooltip')).toContainText('credits_balance')
-    await expect(weekly).toHaveCount(0)
+    await expect(dialog).toHaveCount(0)
     await pause.press('Escape')
     await expect(page.getByRole('tooltip')).not.toBeVisible()
-    await expect(weekly).toHaveCount(0)
-    await page
-      .getByRole('button', { name: locale === 'en-US' ? 'Alpha account allowance details' : 'Alpha account 额度详情' })
-      .click()
-    const details = page.getByRole('table', {
-      name: locale === 'en-US' ? 'Alpha account allowance details' : 'Alpha account 额度详情',
-    })
+    await expect(dialog).toHaveCount(0)
+    await page.getByRole('button', { name: detailsName }).click()
+    await expect(dialog).toBeVisible()
+    const details = dialog.getByRole('table', { name: detailsName })
     await expect(
       details.getByText(locale === 'en-US' ? 'Pause trigger' : '暂停触发条目', { exact: true }),
     ).toBeVisible()
-    await page
+    await dialog
       .getByRole('button', {
         name: locale === 'en-US' ? 'Show model allowances for Alpha account' : '展开 Alpha account 的模型额度',
       })
       .first()
       .click()
-    const model = page.getByRole('button', { name: 'gpt-5.3-codex-spark' }).first()
+    const model = dialog.getByRole('button', { name: 'gpt-5.3-codex-spark' }).first()
     await model.click()
     await expect(model.locator('..').getByRole('switch')).toHaveCount(0)
     await expect(page.getByTestId('allowance-provider-provider-gamma').getByRole('switch')).toHaveCount(0)
@@ -486,12 +487,58 @@ for (const locale of ['en-US', 'zh-CN']) {
     await expect(page.getByText('Guard update rejected').first()).toBeVisible()
     await expect(weekly).toBeChecked()
     fail = false
-    await page
+    await dialog
       .getByRole('button', { name: locale === 'en-US' ? 'Stop pausing on old-window' : '不再因 old-window 暂停' })
       .first()
       .click()
     await expect.poll(() => submissions.at(-1)).toEqual(['weekly'])
-    await expect(page.getByRole('button', { name: /old-window/ })).toHaveCount(0)
+    await expect(dialog.getByRole('button', { name: /old-window/ })).toHaveCount(0)
+
+    // Navigating via More actions inside the dialog and returning keeps the dialog open;
+    // deep-linking via ?provider= also auto-opens it with unrelated saved filters.
+    const provider = {
+      id: snapshot.provider_id,
+      name: snapshot.provider_name,
+      vendor: snapshot.catalog_provider_id,
+      channel: snapshot.channel,
+      protocol: 'open-responses',
+      base_url: 'https://fixture.invalid',
+      is_enabled: true,
+      configured_credential_fields: [],
+      proxy_mode: 'none',
+      created_at: '',
+      updated_at: '',
+    }
+    await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: [provider] } }))
+    await dialog.getByRole('button', { name: moreActionsName }).click()
+    await page.getByRole('menuitem', { name: locale === 'en-US' ? 'Connection settings' : '连接设置' }).click()
+    await expect(page).toHaveURL('/admin/providers/provider-alpha?view=connection')
+    await page.goBack()
+    await expect(dialog).toBeVisible()
+    await expect(weekly).toBeChecked()
+
+    await page.reload()
+    await expect(weekly).toBeChecked()
+    await page.keyboard.press('Escape')
+    await expect(dialog).toHaveCount(0)
+    await page.getByTestId('allowance-provider-provider-alpha').getByRole('button', { name: moreActionsName }).click()
+    await page.getByRole('menuitem', { name: locale === 'en-US' ? 'Connection settings' : '连接设置' }).click()
+    await expect(page).toHaveURL('/admin/providers/provider-alpha?view=connection')
+    await page.evaluate(() =>
+      localStorage.setItem(
+        'stravia:allowances:filters-v1',
+        JSON.stringify({ catalogFilter: 'github-copilot::default' }),
+      ),
+    )
+    await page.getByRole('link', { name: locale === 'en-US' ? /^Allowance/ : /^额度/ }).click()
+    await page.getByRole('link', { name: locale === 'en-US' ? 'Manage this connection' : '管理此连接' }).click()
+    await expect(page).toHaveURL('/admin/providers/allowances?provider=provider-alpha')
+    await expect(dialog).toBeVisible()
+    await expect(weekly).toBeChecked()
+    await page.reload()
+    await expect(dialog).toBeVisible()
+    await expect(weekly).toBeChecked()
+    await expect(page.getByTestId('allowance-provider-provider-gamma')).toHaveCount(0)
   })
 }
 
@@ -535,15 +582,21 @@ test('pauses invalid credentials without blocking healthy providers and resumes 
       },
     })
   })
-  await page.goto('/allowances')
+  await page.goto('/admin/providers/allowances')
   const invalid = page.getByTestId(`allowance-provider-${freshSnapshot.provider_id}`)
   const healthy = page.getByTestId(`allowance-provider-${staleSnapshot.provider_id}`)
   const invalidRefresh = invalid.getByRole('button', { name: 'Refresh Alpha account' })
   await expect(invalidRefresh).toBeDisabled()
   await expect(invalid.getByTestId(`allowance-credential-invalid-${freshSnapshot.provider_id}`)).toBeVisible()
-  await expect(invalid.getByRole('link')).toHaveAttribute(
+  await invalid.getByRole('button', { name: 'More actions for Alpha account' }).click()
+  await expect(page.getByRole('menuitem', { name: 'Allowance', exact: true })).toHaveAttribute(
     'href',
-    `/providers/${freshSnapshot.provider_id}?view=connection`,
+    `/admin/providers/${freshSnapshot.provider_id}?view=allowance`,
+  )
+  await page.keyboard.press('Escape')
+  await expect(invalid.getByRole('link', { name: 'Manage providers', exact: true })).toHaveAttribute(
+    'href',
+    `/admin/providers/${freshSnapshot.provider_id}?view=connection`,
   )
   await expect(page.getByTestId(`allowance-loading-${freshSnapshot.provider_id}`)).toHaveCount(0)
   await healthy.getByRole('button', { name: 'Refresh Beta account' }).click()
@@ -588,7 +641,7 @@ test('pauses immediately when a snapshot reports persisted credential invalidati
       },
     })
   })
-  await page.goto('/allowances')
+  await page.goto('/admin/providers/allowances')
   const provider = page.getByTestId(`allowance-provider-${freshSnapshot.provider_id}`)
   const refresh = provider.getByRole('button', { name: 'Refresh Alpha account' })
   await expect(refresh).toBeEnabled()
@@ -598,6 +651,7 @@ test('pauses immediately when a snapshot reports persisted credential invalidati
   await expect(refresh).toBeDisabled()
   await expect(provider.getByTestId(`allowance-credential-invalid-${freshSnapshot.provider_id}`)).toBeVisible()
   await expect(provider.getByText(/44[.,]3/)).toBeVisible()
+  await expect(provider).not.toContainText('Model may run out')
   await page.getByRole('button', { name: 'Refresh all' }).click()
   await expect.poll(() => posts.filter((path) => path.includes(staleSnapshot.provider_id)).length).toBe(1)
   expect(posts.filter((path) => path.includes(freshSnapshot.provider_id))).toHaveLength(1)
@@ -609,29 +663,39 @@ test('pauses immediately when a snapshot reports persisted credential invalidati
   await expect.poll(() => posts.filter((path) => path.includes(freshSnapshot.provider_id)).length).toBe(2)
 })
 
-test('renders the matrix, shared summary, timeline, forecast, model details, and refresh actions', async ({ page }) => {
+test('renders the cards, shared summary, timeline, forecast, model details, and refresh actions', async ({ page }) => {
   await page.clock.setFixedTime(new Date('2026-09-02T12:00:00Z'))
-  const posts = await mockAllowances(page, [errorSnapshot, staleSnapshot, freshSnapshot])
-  await page.goto('/allowances')
+  const posts = await mockAllowances(page, [
+    errorSnapshot,
+    currentOutage,
+    freshSnapshot,
+    { ...staleSnapshot, provider_id: 'old', provider_name: 'Historical account' },
+  ])
+  await page.goto('/allowances?view=matrix')
 
   await expect(page.getByRole('heading', { name: 'Allowance overview' })).toBeVisible()
-  const matrix = page.getByRole('list', { name: 'Allowance matrix' })
-  await expect(matrix).toBeVisible()
-  await expect(matrix.getByText('Alpha account')).toBeVisible()
-  await expect(matrix.getByText('Beta account')).toBeVisible()
-  await expect(matrix.getByText('Gamma account')).toBeVisible()
-  await expect(matrix.getByText('Weekly window', { exact: true })).toHaveCount(2)
-  await expect(matrix.getByText('Stale', { exact: true })).toBeVisible()
-  await expect(matrix.getByText('Unavailable', { exact: true })).toBeVisible()
-  await expect(matrix.getByText('Exhausted', { exact: true }).first()).toBeVisible()
-  await expect(matrix.getByText('0.00 USD')).toBeVisible()
+  const cards = page.getByRole('list', { name: 'Allowance cards' })
+  await expect(cards).toBeVisible()
+  await expect(page.getByRole('region', { name: 'Allowance cards' })).toBeVisible()
+  await expect(cards.getByText('Alpha account')).toBeVisible()
+  await expect(cards.getByText('Beta account')).toBeVisible()
+  await expect(cards.getByText('Gamma account')).toBeVisible()
+  await expect(cards.getByText('Weekly window', { exact: true })).toBeVisible()
+  await expect(cards.getByText('Weekly window · requests', { exact: true })).toHaveCount(2)
+  await expect(cards.getByText('Stale', { exact: true })).toBeVisible()
+  await expect(cards.getByText('Unavailable', { exact: true })).toBeVisible()
+  await expect(cards.getByText('Exhausted', { exact: true }).first()).toBeVisible()
+  await expect(cards.getByText('0.00 USD')).toBeVisible()
   // 币种后缀 key（credits_balance_cny）与普通 credits_balance 共用同一标签展示
-  await expect(matrix.getByText('9.99 CNY')).toBeVisible()
-  await expect(matrix.getByText('Account balance', { exact: true })).toHaveCount(2)
-  await expect(matrix.getByText('Showing the last successful result because this refresh failed.')).toBeVisible()
-  await expect(matrix.getByText('Reconnect this provider or update its credential.')).toBeVisible()
+  await expect(cards.getByText('9.99 CNY')).toBeVisible()
+  await expect(cards.getByText('Account balance', { exact: true })).toHaveCount(2)
+  await expect(cards.getByText('Showing the last successful result because this refresh failed.')).toBeVisible()
+  await expect(cards.getByText('Reconnect this provider or update its credential.')).toBeVisible()
 
   const conditionSummary = page.getByRole('region', { name: 'Allowance summary' })
+  const timelineToggle = page.getByRole('button', { name: 'Reset timeline' })
+  const forecastToggle = page.getByRole('button', { name: 'Exhaustion forecast' })
+  const timelinePanel = page.getByRole('region', { name: 'Reset timeline' })
   const forecastPanel = page.getByRole('region', { name: 'Exhaustion forecast' })
   await expect(conditionSummary.getByText('Exhausted', { exact: true })).toBeVisible()
   await expect(conditionSummary.getByText(/Lowest usable remaining/)).toBeVisible()
@@ -642,8 +706,13 @@ test('renders the matrix, shared summary, timeline, forecast, model details, and
   await expect(emptyWindows).toContainText('Beta account')
   await expect(emptyWindows).toContainText('Weekly window')
   await expect(emptyWindows).not.toContainText('Alpha account')
-  await expect(page.getByRole('heading', { name: 'Reset timeline' })).toBeVisible()
+  await expect(timelinePanel).toHaveCount(0)
+  await expect(forecastPanel).toHaveCount(0)
+
+  await forecastToggle.click()
+  await expect(forecastPanel).toBeVisible()
   await expect(page.getByRole('heading', { name: 'Exhaustion forecast' })).toBeVisible()
+  await expect(timelinePanel).toHaveCount(0)
   // 预报依据收进问号，不再常驻
   await expect(page.getByText('Based on the current window')).toHaveCount(0)
   await expect(forecastPanel.getByTestId('allowance-forecast-exhausted')).toHaveAttribute('aria-label', 'Exhausted 1')
@@ -656,66 +725,76 @@ test('renders the matrix, shared summary, timeline, forecast, model details, and
   await expect(forecastPanel).toContainText('exhausted at')
   await expect(forecastPanel).not.toContainText('may exhaust')
 
+  await timelineToggle.click()
+  await expect(forecastPanel).toHaveCount(0)
+  await expect(timelinePanel).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Reset timeline' })).toBeVisible()
   const timeline = page.getByRole('list', { name: 'Reset timeline' })
   const alphaReset = timeline.getByRole('button', { name: /Locate Alpha account · Weekly window/ })
   const betaReset = timeline.getByRole('button', { name: /Locate Beta account · Weekly window/ })
   const alphaId = await alphaReset.getAttribute('aria-controls')
   const betaId = await betaReset.getAttribute('aria-controls')
-  const alphaAllowance = matrix.locator(`[id=${JSON.stringify(alphaId)}]`)
+  const alphaAllowance = cards.locator(`[id=${JSON.stringify(alphaId)}]`)
   const normalBackground = await alphaAllowance.evaluate((element) => getComputedStyle(element).backgroundColor)
   await alphaReset.hover()
-  await expect(matrix.locator('[data-highlighted="true"]')).toHaveAttribute('id', alphaId!)
+  await expect(cards.locator('[data-highlighted="true"]')).toHaveAttribute('id', alphaId!)
   await expect
     .poll(() => alphaAllowance.evaluate((element) => getComputedStyle(element).backgroundColor))
     .not.toBe(normalBackground)
   await betaReset.hover()
-  await expect(matrix.locator('[data-highlighted="true"]')).toHaveAttribute('id', betaId!)
+  await expect(cards.locator('[data-highlighted="true"]')).toHaveAttribute('id', betaId!)
   await page.mouse.move(0, 0)
-  await expect(matrix.locator('[data-highlighted="true"]')).toHaveCount(0)
+  await expect(cards.locator('[data-highlighted="true"]')).toHaveCount(0)
   await expect(alphaAllowance).toHaveCSS('background-color', normalBackground)
   await alphaReset.focus()
-  await expect(matrix.locator('[data-highlighted="true"]')).toHaveAttribute('id', alphaId!)
+  await expect(cards.locator('[data-highlighted="true"]')).toHaveAttribute('id', alphaId!)
   await betaReset.focus()
-  await expect(matrix.locator('[data-highlighted="true"]')).toHaveAttribute('id', betaId!)
-  await page.getByLabel('Search providers').focus()
-  await expect(matrix.locator('[data-highlighted="true"]')).toHaveCount(0)
+  await expect(cards.locator('[data-highlighted="true"]')).toHaveAttribute('id', betaId!)
+  await page.getByRole('textbox', { name: 'Search providers' }).focus()
+  await expect(cards.locator('[data-highlighted="true"]')).toHaveCount(0)
   await alphaReset.click()
   await expect(alphaAllowance).toBeFocused()
-  await expect(matrix.getByRole('button', { name: 'Alpha account allowance details' })).toHaveAttribute(
+  await expect(cards.getByRole('button', { name: 'Alpha account allowance details' })).toHaveAttribute(
     'aria-expanded',
     'false',
   )
 
-  // 套餐不在标题行展示；展开详情后与账号同一行，位于账号右侧
-  await expect(page.getByTestId('allowance-provider-provider-alpha')).not.toContainText('Pro')
-  await matrix.getByRole('button', { name: 'Alpha account allowance details' }).click()
-  // 详情只展示上游账号标识；供应商目录 ID / 渠道不再展示，没有标识的供应商不出现该行
-  await expect(page.getByTestId('allowance-account-provider-alpha')).toHaveText('alpha@example.test')
-  const planDetail = page.getByTestId('allowance-plan-provider-alpha')
-  await expect(planDetail).toHaveText('Pro')
-  await expect(planDetail).toHaveAttribute('aria-label', 'Plan: Pro')
-  const accountBox = await page.getByTestId('allowance-account-provider-alpha').boundingBox()
-  const planBox = await planDetail.boundingBox()
-  expect(planBox!.x).toBeGreaterThan(accountBox!.x + accountBox!.width)
-  expect(Math.abs(planBox!.y - accountBox!.y)).toBeLessThan(accountBox!.height)
-  await expect(matrix.getByText('Account', { exact: true })).toHaveCount(1)
-  await expect(matrix.getByText('openai-codex / codex')).toHaveCount(0)
-  await matrix.getByLabel('Show model allowances for Alpha account').click()
-  await matrix.getByText('gpt-5.3-codex-spark').click()
-  await expect(matrix.getByText(/Resets/).last()).toBeVisible()
-  await matrix.getByRole('button', { name: 'Beta account allowance details' }).click()
-  await expect(matrix.getByRole('button', { name: 'Beta account allowance details' })).toHaveAttribute(
-    'aria-expanded',
-    'true',
-  )
-  await expect(page.getByTestId('allowance-account-provider-beta')).toHaveCount(0)
-  await expect(matrix.getByText('openai / codex')).toHaveCount(0)
+  // 套餐帮助区分连接，账号标识仍只在展开后可见。
+  const plan = page.getByTestId('allowance-plan-provider-alpha')
+  await expect(plan).toBeVisible()
+  await expect(plan).toHaveAttribute('aria-label', 'Plan: Pro')
+  await expect(cards).not.toContainText('alpha@example.test')
+  const alphaDetailsButton = cards.getByRole('button', { name: 'Alpha account allowance details' })
+  await alphaDetailsButton.click()
+  const alphaDialog = page.getByRole('dialog', { name: 'Alpha account allowance details' })
+  await expect(alphaDialog).toBeVisible()
+  await expect(alphaDetailsButton).toHaveAttribute('aria-expanded', 'true')
+  await expect(alphaDialog.getByTestId('allowance-account-provider-alpha')).toHaveText('alpha@example.test')
+  await expect(alphaDialog.getByText('Projected remaining at reset: 24.5%')).toBeVisible()
+  await expect(alphaDialog.getByText('Account', { exact: true })).toHaveCount(1)
+  await expect(alphaDialog.getByText('openai-codex / codex')).toHaveCount(0)
+  await alphaDialog.getByLabel('Show model allowances for Alpha account').click()
+  await alphaDialog.getByRole('button', { name: 'gpt-5.3-codex-spark' }).click()
+  await expect(alphaDialog.getByText('Waiting for update')).toBeVisible()
+  await alphaDialog.getByRole('button', { name: 'Close' }).click()
+  await expect(alphaDialog).toHaveCount(0)
+  await expect(alphaDetailsButton).toHaveAttribute('aria-expanded', 'false')
+
+  const betaDetailsButton = cards.getByRole('button', { name: 'Beta account allowance details' })
+  await betaDetailsButton.click()
+  const betaDialog = page.getByRole('dialog', { name: 'Beta account allowance details' })
+  await expect(betaDialog).toBeVisible()
+  await expect(betaDetailsButton).toHaveAttribute('aria-expanded', 'true')
+  await expect(betaDialog.getByTestId('allowance-account-provider-beta')).toHaveCount(0)
+  await expect(betaDialog.getByText('openai / codex')).toHaveCount(0)
+  await page.keyboard.press('Escape')
+  await expect(betaDialog).toHaveCount(0)
 
   await page.getByRole('button', { name: 'Refresh all' }).click()
   await expect.poll(() => posts).toContain('/api/v1/provider-allowances/provider-alpha/refresh')
   await expect.poll(() => posts).toContain('/api/v1/provider-allowances/provider-beta/refresh')
   await expect.poll(() => posts).toContain('/api/v1/provider-allowances/provider-gamma/refresh')
-  await matrix.getByRole('button', { name: 'Refresh Alpha account' }).click()
+  await cards.getByRole('button', { name: 'Refresh Alpha account' }).click()
   await expect
     .poll(() => posts.filter((path) => path === '/api/v1/provider-allowances/provider-alpha/refresh').length)
     .toBe(2)
@@ -747,19 +826,19 @@ test('renders provider shells first and fills each group as its snapshot arrives
       },
     })
   })
-  await page.goto('/allowances')
+  await page.goto('/admin/providers/allowances')
 
-  const matrix = page.getByRole('list', { name: 'Allowance matrix' })
+  const cards = page.getByRole('list', { name: 'Allowance cards' })
   const conditionSummary = page.getByRole('region', { name: 'Allowance summary' })
   // 组头先行渲染；快照到达前行区与聚合区各自转圈，不出全屏骨架
-  await expect(matrix.getByText('Alpha account')).toBeVisible()
-  await expect(matrix.getByTestId('allowance-loading-provider-alpha')).toBeVisible()
-  await expect(matrix.getByText('Weekly window', { exact: true })).toHaveCount(0)
+  await expect(cards.getByText('Alpha account')).toBeVisible()
+  await expect(cards.getByTestId('allowance-loading-provider-alpha')).toBeVisible()
+  await expect(cards.getByText('Weekly window', { exact: true })).toHaveCount(0)
   await expect(conditionSummary.getByText('Normal', { exact: true })).toHaveCount(0)
 
   releaseSnapshot()
-  await expect(matrix.getByText('Weekly window', { exact: true })).toBeVisible()
-  await expect(matrix.getByTestId('allowance-loading-provider-alpha')).toHaveCount(0)
+  await expect(cards.getByText('Weekly window', { exact: true })).toBeVisible()
+  await expect(cards.getByTestId('allowance-loading-provider-alpha')).toHaveCount(0)
   await expect(conditionSummary.getByText('Normal', { exact: true })).toBeVisible()
 })
 
@@ -773,33 +852,179 @@ test('keeps multiple model allowances open and distinguishes unknown utilization
       ],
     },
   ])
-  await page.goto('/allowances')
-  const matrix = page.getByRole('list', { name: 'Allowance matrix' })
-  await matrix.getByRole('button', { name: 'Alpha account allowance details' }).click()
-  await matrix.getByRole('button', { name: 'Show model allowances for Alpha account' }).click()
-  const opus = matrix.getByRole('button', { name: 'gpt-5.3-codex-spark', exact: true })
-  const sonnet = matrix.getByRole('button', { name: 'gpt-5.4', exact: true })
+  await page.goto('/admin/providers/allowances')
+  const cards = page.getByRole('list', { name: 'Allowance cards' })
+  await cards.getByRole('button', { name: 'Alpha account allowance details' }).click()
+  const dialog = page.getByRole('dialog', { name: 'Alpha account allowance details' })
+  await dialog.getByRole('button', { name: 'Show model allowances for Alpha account' }).click()
+  const opus = dialog.getByRole('button', { name: 'gpt-5.3-codex-spark', exact: true })
+  const sonnet = dialog.getByRole('button', { name: 'gpt-5.4', exact: true })
   await opus.click()
   await sonnet.click()
   await expect(opus).toHaveAttribute('aria-expanded', 'true')
   await expect(sonnet).toHaveAttribute('aria-expanded', 'true')
-  await expect(matrix.getByText('GPT-5.4 window')).toBeVisible()
+  await expect(dialog.getByText('GPT-5.4 window', { exact: true })).toBeVisible()
   await sonnet.click()
   await expect(opus).toHaveAttribute('aria-expanded', 'true')
-  await expect(matrix.getByRole('progressbar', { name: 'Weekly window Remaining' })).toHaveAttribute(
+  await expect(dialog.getByRole('progressbar', { name: 'Weekly window Remaining' })).toHaveAttribute(
     'aria-valuenow',
     '44.375',
   )
   // 余额没有上限可对照，不画进度条，避免把“未知比例”渲染成 0%
-  await expect(matrix.getByRole('progressbar', { name: /Account balance/ })).toHaveCount(0)
+  await expect(dialog.getByRole('progressbar', { name: /Account balance/ })).toHaveCount(0)
+})
+
+for (const width of [320, 390, 1440]) {
+  test(`compares shared pools without reordering windows when risk changes (${width}px)`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 844 })
+    await page.emulateMedia({ colorScheme: 'dark' })
+    await page.addInitScript(() => localStorage.setItem('stravia-locale', 'zh-CN'))
+    await page.clock.setFixedTime(new Date('2026-12-16T02:54:00Z'))
+    const quota = (pool: string, weekly: boolean, used: number) => ({
+      key: `bucket:${pool}:${weekly ? 'long' : 'short'}`,
+      label: `${pool} / ${weekly ? 'Weekly Limit Remaining (weekly)' : 'Five Hour Limit Remaining (5h)'}`,
+      kind: 'quota_window',
+      window_seconds: weekly ? 604800 : 18000,
+      used_percent: used,
+      remaining: { value: 0, unit: 'unknown' },
+      condition: used > 80 ? 'tight' : 'normal',
+      guarded: pool === 'Gemini Models',
+      reset_at: weekly ? Date.parse('2026-12-20T09:09:24Z') : Date.parse('2026-12-16T07:09:52Z'),
+      forecast:
+        used > 80 ? { status: 'will_exhaust', exhausts_at: Date.parse('2026-12-17T00:00:00Z') } : { status: 'unknown' },
+    })
+    const snapshot = {
+      ...freshSnapshot,
+      provider_name: 'Antigravity7',
+      catalog_provider_id: 'antigravity',
+      plan_label: 'Google AI Pro',
+      allowances: [
+        quota('Gemini Models', true, 93.22),
+        quota('Claude and GPT models', true, 0),
+        quota('Gemini Models', false, 0.03),
+        quota('Claude and GPT models', false, 0),
+      ],
+      models: [],
+    }
+    await mockAllowances(page, [snapshot])
+    await page.goto('/admin/providers/allowances')
+    const card = page.getByTestId('allowance-provider-provider-alpha')
+    await expect(card.getByRole('table')).toHaveCount(0)
+    const groups = card.getByRole('group')
+    const claudeGpt = card.getByRole('group', { name: 'Claude / GPT' })
+    const gemini = card.getByRole('group', { name: 'Gemini' })
+    const readings = groups.getByRole('listitem')
+    await expect(groups).toHaveCount(2)
+    await expect(groups.nth(0)).toHaveAccessibleName('Claude / GPT')
+    await expect(groups.nth(1)).toHaveAccessibleName('Gemini')
+    await expect(readings).toContainText(['5 小时', '每周', '5 小时', '每周'])
+    await expect(readings).toContainText(['100%', '100%', '99.97%', '6.78%'])
+    await expect(gemini.getByRole('listitem').nth(1)).toContainText('预计耗尽')
+    await expect(gemini.getByRole('listitem').nth(1)).toContainText('4 天 6 小时后重置')
+    await expect(card).toContainText('下次重置：4 小时 15 分钟后')
+    await expect(claudeGpt).not.toContainText('预计耗尽')
+    await expect(card.getByRole('switch')).toHaveCount(0)
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width)
+    await page.screenshot({ path: test.info().outputPath(`shared-pools-${width}.png`) })
+    const search = page.getByRole('textbox', { name: '搜索供应商' })
+    await search.fill('Claude / GPT 5h')
+    await expect(readings).toHaveCount(4)
+    await search.clear()
+    await page.getByRole('tab', { name: '已用' }).click()
+    await expect(readings).toContainText(['0%', '0%', '0.03%', '93.22%'])
+    snapshot.allowances[0] = quota('Gemini Models', true, 0)
+    snapshot.allowances[3] = quota('Claude and GPT models', false, 90)
+    await card.getByRole('button', { name: '刷新 Antigravity7' }).click()
+    await expect(readings).toContainText(['90%', '0%', '0.03%', '0%'])
+    await expect(claudeGpt.getByRole('listitem').first()).toContainText('预计耗尽')
+    await expect(gemini).not.toContainText('预计耗尽')
+    // 整张卡片可点击：直接点数值也能打开右侧详情抽屉。
+    const firstReading = (await readings.first().boundingBox())!
+    await page.mouse.click(firstReading.x + firstReading.width / 2, firstReading.y + firstReading.height / 2)
+    const dialog = page.getByRole('dialog', { name: 'Antigravity7 额度详情' })
+    await expect(dialog).toBeVisible()
+    const details = dialog.getByRole('table', { name: 'Antigravity7 额度详情' })
+    await expect(details.getByRole('switch')).toHaveCount(4)
+    await expect(details).not.toContainText('剩余额度')
+    await expect(details.getByText(/预计.*耗尽/)).toBeVisible()
+  })
+}
+
+test('keeps model alerts visible beyond the preview and does not merge unknown or disabled pools', async ({ page }) => {
+  const weekly = { ...freshSnapshot.allowances[0], key: 'weekly' }
+  const requests = {
+    key: 'requests',
+    label: 'Calls',
+    kind: 'request_allowance',
+    guarded: false,
+    remaining: { value: 6, unit: 'requests' },
+    limit: { value: 10, unit: 'requests' },
+    forecast: { status: 'unknown' },
+  }
+  await mockAllowances(page, [
+    {
+      ...freshSnapshot,
+      allowances: [
+        requests,
+        { ...weekly, key: 'new', label: 'New group / weekly' },
+        {
+          ...weekly,
+          key: 'disabled',
+          label: 'Gemini Models / Weekly Limit Remaining (weekly) (disabled)',
+          condition: undefined,
+        },
+      ],
+      models: ['A', 'B', 'C', 'D', 'E'].map((model) => ({
+        model,
+        allowances:
+          model === 'E'
+            ? [
+                { ...weekly, used_percent: 100, condition: 'exhausted' },
+                { ...weekly, key: '5h', used_percent: 0 },
+              ]
+            : [weekly],
+      })),
+    },
+  ])
+  await page.goto('/admin/providers/allowances')
+  const card = page.getByTestId('allowance-provider-provider-alpha')
+  await expect(card.getByRole('table')).toHaveCount(0)
+  const groups = card.getByRole('group')
+  await expect(card).toContainText('6 / 10 requests')
+  await expect(card).toContainText('New group / weekly')
+  await expect(card).toContainText('Disabled: 1')
+  await expect(card).not.toContainText('(disabled)')
+  await expect(card).not.toContainText('—')
+  await expect(groups).toHaveCount(4)
+  for (const name of ['A', 'B', 'C', 'E']) await expect(card.getByRole('group', { name })).toBeVisible()
+  await expect(card.getByRole('group', { name: 'D' })).toHaveCount(0)
+  await expect(card.getByRole('group', { name: 'A' }).getByRole('listitem')).toHaveCount(1)
+  const groupE = card.getByRole('group', { name: 'E' })
+  await expect(groupE.getByRole('listitem')).toContainText(['100%', '0%'])
+  await expect(groupE).toContainText('Model exhausted')
+  const search = page.getByRole('textbox', { name: 'Search providers' })
+  await search.fill('5 hours')
+  await expect(groups).toHaveCount(5)
+  await expect(card.getByRole('group', { name: 'D' })).toBeVisible()
+  await search.clear()
+  await expect(card.getByRole('group', { name: 'D' })).toHaveCount(0)
+  await card.getByRole('button', { name: 'Show more models (1)' }).click()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await expect(groups).toHaveCount(5)
+  await expect(card.getByRole('group', { name: 'D' })).toBeVisible()
+  await expect(card).toContainText('Disabled: 1')
+  await expect(card).not.toContainText('(disabled)')
+  await card.getByRole('button', { name: 'Alpha account allowance details' }).click()
+  const dialog = page.getByRole('dialog', { name: 'Alpha account allowance details' })
+  await expect(dialog.getByRole('table', { name: 'Alpha account allowance details' })).toContainText('(disabled)')
 })
 
 test('switches every allowance value between remaining and used and remembers the choice', async ({ page }) => {
   await mockAllowances(page, [freshSnapshot, staleSnapshot])
-  await page.goto('/allowances')
-  const matrix = page.getByRole('list', { name: 'Allowance matrix' })
-  const alpha = matrix.getByTestId('allowance-provider-provider-alpha')
-  const beta = matrix.getByTestId('allowance-provider-provider-beta')
+  await page.goto('/admin/providers/allowances')
+  const cards = page.getByRole('list', { name: 'Allowance cards' })
+  const alpha = cards.getByTestId('allowance-provider-provider-alpha')
+  const beta = cards.getByTestId('allowance-provider-provider-beta')
   const remaining = page.getByRole('tab', { name: 'Remaining' })
   const used = page.getByRole('tab', { name: 'Used' })
   await expect(remaining).toHaveAttribute('aria-selected', 'true')
@@ -810,22 +1035,33 @@ test('switches every allowance value between remaining and used and remembers th
   await expect(used).toHaveAttribute('aria-selected', 'true')
   await expect(alpha).toContainText('55.63%')
   await expect(alpha).not.toContainText('44.38%')
-  await expect(beta).toContainText('111.25%')
+  await expect(beta).toContainText('111.25 / 100 requests')
   // 账户余额本身就是剩余金额，不随显示方式变化
   await expect(alpha).toContainText('9.99 CNY')
   await alpha.getByRole('button', { name: 'Alpha account allowance details' }).click()
-  const details = matrix.getByRole('table', { name: 'Alpha account allowance details' })
+  const dialog = page.getByRole('dialog', { name: 'Alpha account allowance details' })
+  const details = dialog.getByRole('table', { name: 'Alpha account allowance details' })
   await expect(details).toContainText('9.99 CNY')
   await expect(details.getByRole('progressbar', { name: 'Weekly window Used' })).toHaveAttribute(
     'aria-valuenow',
     '55.625',
   )
 
-  await used.click()
-  await expect(used).toHaveAttribute('aria-selected', 'true')
+  const dialogRemaining = dialog.getByRole('tab', { name: 'Remaining' })
+  const dialogUsed = dialog.getByRole('tab', { name: 'Used' })
+  await expect(dialogUsed).toHaveAttribute('aria-selected', 'true')
+  await dialogRemaining.click()
+  await expect(details.getByRole('progressbar', { name: 'Weekly window Remaining' })).toHaveAttribute(
+    'aria-valuenow',
+    '44.375',
+  )
+  await dialogUsed.click()
+  await expect(dialogUsed).toHaveAttribute('aria-selected', 'true')
+  await page.keyboard.press('Escape')
+  await expect(dialog).toHaveCount(0)
   await page.reload()
   await expect(page.getByRole('tab', { name: 'Used' })).toHaveAttribute('aria-selected', 'true')
-  await expect(matrix.getByTestId('allowance-provider-provider-alpha')).toContainText('55.63%')
+  await expect(cards.getByTestId('allowance-provider-provider-alpha')).toContainText('55.63%')
 })
 
 for (const { locale, width, monthly, trial, bonus, used, unit } of [
@@ -840,7 +1076,7 @@ for (const { locale, width, monthly, trial, bonus, used, unit } of [
   },
   { locale: 'zh-CN', width: 375, monthly: '每月窗口', trial: '免费试用', bonus: '赠送额度', used: '已用', unit: '点' },
 ]) {
-  test(`shows Kiro credit pools in the common allowance matrix (${locale}, ${width}px)`, async ({ page }) => {
+  test(`shows Kiro credit pools on the allowance card (${locale}, ${width}px)`, async ({ page }) => {
     await page.setViewportSize({ width, height: 900 })
     await page.addInitScript((value) => localStorage.setItem('stravia-locale', value), locale)
     const quota = (key: string, label: string, spent: number, cap: number) => ({
@@ -867,12 +1103,13 @@ for (const { locale, width, monthly, trial, bonus, used, unit } of [
           quota('monthly', 'monthly', 8.125, 100),
           quota('trial', 'trial', 4.5, 20),
           quota('bonus_0_1', 'bonus', 0, 5),
+          { ...quota('extra', 'Extra', 0, 12), used: undefined, remaining: undefined },
         ],
         models: [],
       },
       freshSnapshot,
     ])
-    await page.goto('/allowances')
+    await page.goto('/admin/providers/allowances')
     const provider = page.getByTestId('allowance-provider-kiro-demo')
     await expect(provider).toContainText(monthly)
     await expect(provider).toContainText(trial)
@@ -880,15 +1117,19 @@ for (const { locale, width, monthly, trial, bonus, used, unit } of [
     await expect(provider).toContainText(`91.88 / 100.00 ${unit}`)
     await expect(provider).toContainText(`15.50 / 20.00 ${unit}`)
     await expect(provider).toContainText(`5.00 / 5.00 ${unit}`)
+    await expect(provider).toContainText(`– / 12.00 ${unit}`)
     await expect(page.getByTestId('allowance-provider-provider-alpha')).toContainText('44.38%')
-    await provider.getByRole('button', { name: /^Kiro demo/ }).click()
-    const details = provider.getByRole('table')
+    const detailsName = locale === 'en-US' ? 'Kiro demo allowance details' : 'Kiro demo 额度详情'
+    await provider.getByRole('button', { name: detailsName }).click()
+    const dialog = page.getByRole('dialog', { name: detailsName })
+    const details = dialog.getByRole('table', { name: detailsName })
     await expect(details).toContainText(`91.88 / 100.00 ${unit}`)
     await expect(details).toContainText(`15.50 / 20.00 ${unit}`)
     await expect(provider).toContainText('Kiro Pro')
-    await page.getByRole('tab', { name: used, exact: true }).click()
+    await dialog.getByRole('tab', { name: used, exact: true }).click()
     await expect(details).toContainText(`8.13 / 100.00 ${unit}`)
     await expect(details).toContainText(`0.00 / 5.00 ${unit}`)
+    await expect(details).toContainText(`– / 12.00 ${unit}`)
     await expect(page.getByTestId('allowance-provider-provider-alpha')).toContainText('55.63%')
     expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBe(
       0,
@@ -897,43 +1138,263 @@ for (const { locale, width, monthly, trial, bonus, used, unit } of [
   })
 }
 
+for (const width of [320, 1440, 2240]) {
+  test(`fits mixed quotas and keeps daily, monthly and billing periods distinct (${width}px)`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 1050 })
+    await page.addInitScript(() => localStorage.setItem('stravia-locale', 'zh-CN'))
+    const base = { kind: 'quota_window', guarded: false, forecast: { status: 'unknown' } }
+    const period = (key: string, used_percent: number) => ({ ...base, key, label: key, used_percent })
+    const amount = (value: number, unit: string) => ({ value, unit })
+    const spend = {
+      ...base,
+      kind: 'balance',
+      key: 'credits',
+      label: 'Credit limit',
+      used: amount(35, 'credits'),
+      remaining: amount(65, 'credits'),
+      limit: amount(100, 'credits'),
+    }
+    const calls = {
+      ...base,
+      kind: 'request_allowance',
+      key: 'premium_interactions',
+      label: 'Premium interactions',
+      used: amount(114, 'requests'),
+      remaining: amount(186, 'requests'),
+      limit: amount(300, 'requests'),
+      used_percent: 38,
+    }
+    const energy = {
+      ...base,
+      key: 'power',
+      label: 'Energy',
+      used: amount(2, 'kWh'),
+      remaining: amount(8, 'kWh'),
+      limit: amount(10, 'kWh'),
+      used_percent: 20,
+    }
+    await mockAllowances(page, [
+      {
+        ...freshSnapshot,
+        models: [{ model: 'Weekly only', allowances: [period('weekly', 15)] }],
+        allowances: [
+          period('billing_cycle', 5),
+          period('monthly', 30),
+          period('1d', 10),
+          period('7d', 40),
+          period('five_hour', 25),
+          calls,
+          spend,
+          energy,
+          ...freshSnapshot.allowances.slice(1),
+          { ...base, key: 'night', label: 'Night pass', window_seconds: 86400, used_percent: 50 },
+        ],
+      },
+    ])
+    await page.goto('/admin/providers/allowances')
+    const card = page.getByTestId('allowance-provider-provider-alpha')
+    await expect(card.getByRole('table')).toHaveCount(0)
+    const primary = card.getByRole('group', { name: '主额度' }).getByRole('listitem')
+    const model = card.getByRole('group', { name: 'Weekly only' }).getByRole('listitem')
+    await expect(primary).toHaveCount(5)
+    await expect(primary).toContainText(['5 小时', '每日', '每周', '每月', '计费周期'])
+    await expect(primary).toContainText(['75%', '90%', '60%', '70%', '95%'])
+    await expect(model).toHaveCount(1)
+    await expect(model).toContainText(['每周'])
+    await expect(model).toContainText(['85%'])
+    await expect(card).not.toContainText('—')
+    await expect(card.getByText('Night pass')).toBeVisible()
+    const measured = card.getByRole('list', { name: '计量额度' })
+    const balances = card.getByRole('list', { name: '余额', exact: true })
+    await expect(measured).toContainText('消费限额')
+    await expect(measured).toContainText('65.00 / 100.00 点')
+    await expect(measured).toContainText('186 / 300 次请求')
+    await expect(measured).toContainText('8 / 10 kWh')
+    await expect(balances).toContainText('9.99 CNY')
+    await expect(balances).toContainText('0.00 USD')
+    await expect(balances.getByRole('progressbar', { includeHidden: true })).toHaveCount(0)
+    await expect(measured.getByRole('progressbar', { includeHidden: true })).toHaveCount(3)
+    const tracks = await card.getByRole('progressbar', { includeHidden: true }).evaluateAll((elements) =>
+      elements.map((el) => {
+        const { left, right } = el.getBoundingClientRect()
+        return { left, right }
+      }),
+    )
+    expect(tracks.length).toBeGreaterThan(1)
+    for (const track of tracks.slice(1)) {
+      expect(Math.abs(track.left - tracks[0].left)).toBeLessThan(1)
+      expect(Math.abs(track.right - tracks[0].right)).toBeLessThan(1)
+    }
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width)
+    await page.screenshot({ path: test.info().outputPath(`mixed-${width}.png`) })
+    await page.getByRole('tab', { name: '已用' }).click()
+    await expect(primary).toContainText(['25%', '10%', '40%', '30%', '5%'])
+    await expect(model).toContainText(['15%'])
+    await expect(measured).toContainText('35.00 / 100.00 点')
+    await expect(measured).toContainText('114 / 300 次请求')
+    await expect(measured).toContainText('2 / 10 kWh')
+    await expect(balances).toContainText('9.99 CNY')
+    await card.getByRole('button', { name: 'Alpha account 额度详情' }).click()
+    const dialog = page.getByRole('dialog', { name: 'Alpha account 额度详情' })
+    const details = dialog.getByRole('table', { name: 'Alpha account 额度详情' })
+    await expect(details).toContainText('35.00 / 100.00 点')
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width)
+  })
+}
+
+test('distinguishes unlimited, unknown, disabled, and capped money from an ordinary balance', async ({ page }) => {
+  const base = { guarded: false, forecast: { status: 'unknown' } }
+  const usd = (value: number) => ({ value, unit: 'currency', currency: 'USD' })
+  await mockAllowances(page, [
+    {
+      ...freshSnapshot,
+      models: [],
+      allowances: [
+        { ...base, kind: 'quota_window', key: 'daily', label: 'Daily', used_percent: 0 },
+        { ...base, kind: 'quota_window', key: 'monthly', label: 'Monthly' },
+        {
+          ...base,
+          kind: 'quota_window',
+          key: 'weekly',
+          label: 'Weekly (disabled)',
+          used_percent: 95,
+          condition: 'tight',
+          reset_at: NOW + HOUR,
+        },
+        {
+          ...base,
+          kind: 'balance',
+          key: 'credits_unlimited',
+          label: 'Unlimited credits',
+          remaining: { value: 0, unit: 'credits' },
+          forecast: { status: 'will_exhaust' },
+        },
+        {
+          ...base,
+          kind: 'balance',
+          key: 'extra_usage',
+          label: 'Extra usage',
+          limit: usd(20),
+          used: usd(8),
+          remaining: usd(12),
+        },
+        { ...base, kind: 'balance', key: 'credits_balance', label: 'Balance', remaining: usd(5) },
+      ],
+    },
+  ])
+  await page.goto('/admin/providers/allowances')
+  const card = page.getByTestId('allowance-provider-provider-alpha')
+  await expect(card.getByRole('table')).toHaveCount(0)
+  const primary = card.getByRole('group', { name: 'Main quota' }).getByRole('listitem')
+  await expect(primary).toHaveCount(2)
+  await expect(primary).toContainText(['Daily', 'Monthly'])
+  await expect(primary).toContainText(['100%', 'No data'])
+  await expect(card.getByText('Disabled: 1')).toBeVisible()
+  await expect(card).not.toContainText(/Alerts:|Tight|Will exhaust/)
+  await expect(page.getByRole('region', { name: 'Allowance summary' })).toContainText('Lowest usable remaining 60%')
+  await expect(card.getByText('Unlimited', { exact: true })).toBeVisible()
+  await expect(card.getByRole('progressbar', { includeHidden: true })).toHaveCount(2)
+  await expect(card.getByRole('list', { name: 'Metered allowances' })).toContainText('12.00 / 20.00 USD')
+  await page.getByRole('tab', { name: 'Used' }).click()
+  await expect(card.getByText('Unlimited', { exact: true })).toBeVisible()
+  await expect(card.getByText('5.00 USD', { exact: true })).toBeVisible()
+  await expect(card.getByRole('list', { name: 'Metered allowances' })).toContainText('8.00 / 20.00 USD')
+  await card.getByRole('button', { name: 'Alpha account allowance details' }).click()
+  const dialog = page.getByRole('dialog', { name: 'Alpha account allowance details' })
+  const details = dialog.getByRole('table', { name: 'Alpha account allowance details' })
+  await expect(details.getByText('Weekly window (disabled)')).toBeVisible()
+  await expect(details.getByRole('progressbar', { name: 'Extra usage Used' })).toHaveAttribute('aria-valuenow', '40')
+  await expect(details).not.toContainText('Will exhaust')
+  await expect(details.getByRole('progressbar', { name: /disabled|Credits|balance|Monthly/ })).toHaveCount(0)
+})
+
+test('locates independent readings with the same guard key and period', async ({ page }) => {
+  await page.clock.setFixedTime(new Date(NOW))
+  const tokens = { ...resetWindow('5h', NOW + HOUR), window_seconds: 18000 }
+  const credits = {
+    ...tokens,
+    used: { value: 4, unit: 'credits' },
+    remaining: { value: 16, unit: 'credits' },
+    limit: { value: 20, unit: 'credits' },
+    used_percent: 20,
+    reset_at: NOW + 2 * HOUR,
+  }
+  const snapshot = { ...freshSnapshot, allowances: [tokens, credits], models: [] }
+  await mockAllowances(page, [snapshot])
+  await page.goto('/admin/providers/allowances')
+  const card = page.getByTestId('allowance-provider-provider-alpha')
+  await page.getByRole('button', { name: 'Reset timeline' }).click()
+  const entries = page.getByRole('list', { name: 'Reset timeline' }).getByRole('button')
+  await expect(entries).toHaveCount(2)
+  await expect(entries.last()).toContainText('5-hour window · credits')
+  await expect(card.getByRole('list', { name: 'Metered allowances' })).toContainText('5-hour window · credits')
+  await entries.first().click()
+  await expect(card.locator(':focus')).toContainText('90%')
+  await entries.last().click()
+  await expect(card.locator(':focus')).toContainText('16.00 / 20.00 credits')
+  const creditsId = await entries.last().getAttribute('aria-controls')
+  snapshot.allowances.reverse()
+  credits.remaining.value = 15
+  credits.used.value = 5
+  credits.used_percent = 25
+  await page.getByRole('button', { name: 'Refresh Alpha account' }).click()
+  await expect(card).toContainText('15.00 / 20.00 credits')
+  await expect(entries.last()).toHaveAttribute('aria-controls', creditsId!)
+  await entries.last().click()
+  await expect(card.locator(':focus')).toContainText('15.00 / 20.00 credits')
+  await card.getByRole('button', { name: 'Alpha account allowance details' }).click()
+  const dialog = page.getByRole('dialog', { name: 'Alpha account allowance details' })
+  const details = dialog.getByRole('table', { name: 'Alpha account allowance details' })
+  await expect(details).toContainText('90%')
+  await expect(details).toContainText('15.00 / 20.00 credits')
+})
+
 test('keeps allowance details visible when refresh replaces provider snapshots', async ({ page }) => {
-  const snapshots = structuredClone([freshSnapshot, staleSnapshot])
-  const posts = await mockAllowances(page, snapshots)
-  await page.goto('/allowances')
-  const matrix = page.getByRole('list', { name: 'Allowance matrix' })
-  const details = matrix.getByRole('table', { name: 'Alpha account allowance details' })
-  await expect(matrix.getByText('Weekly window', { exact: true })).toHaveCount(2)
-  await expect(matrix.getByText('0.00 USD')).toBeVisible()
-  await matrix.getByRole('button', { name: 'Alpha account allowance details' }).click()
+  const alpha = structuredClone(freshSnapshot)
+  const posts = await mockAllowances(page, [alpha, staleSnapshot])
+  await page.goto('/admin/providers/allowances')
+  const cards = page.getByRole('list', { name: 'Allowance cards' })
+  const dialog = page.getByRole('dialog', { name: 'Alpha account allowance details' })
+  const details = dialog.getByRole('table', { name: 'Alpha account allowance details' })
+  await expect(cards.getByText('Weekly window', { exact: true })).toBeVisible()
+  await expect(cards.getByText('Weekly window · requests', { exact: true })).toBeVisible()
+  await expect(cards.getByText('0.00 USD')).toBeVisible()
+  await cards.getByRole('button', { name: 'Alpha account allowance details' }).click()
   await expect(details).toBeVisible()
 
-  snapshots[0].allowances[1].remaining!.value = 12
-  await page.getByRole('button', { name: 'Refresh all' }).click()
+  alpha.allowances[1].remaining.value = 12
+  await dialog.getByRole('button', { name: 'Refresh Alpha account' }).click()
   await expect.poll(() => posts).toContain('/api/v1/provider-allowances/provider-alpha/refresh')
+  await expect(dialog).toBeVisible()
   await expect(details.getByText('12.00 USD')).toBeVisible()
   await expect(details.getByText('Weekly window', { exact: true })).toBeVisible()
 
-  snapshots[0].allowances[1].remaining!.value = 24
-  await matrix.getByRole('button', { name: 'Refresh Alpha account' }).click()
-  await expect.poll(() => posts).toContain('/api/v1/provider-allowances/provider-alpha/refresh')
+  await dialog.getByRole('button', { name: 'Close' }).click()
+  await expect(dialog).toHaveCount(0)
+  alpha.allowances[1].remaining.value = 24
+  await page.getByRole('button', { name: 'Refresh all' }).click()
+  await expect
+    .poll(() => posts.filter((path) => path === '/api/v1/provider-allowances/provider-alpha/refresh').length)
+    .toBe(2)
+  await cards.getByRole('button', { name: 'Alpha account allowance details' }).click()
   await expect(details.getByText('24.00 USD')).toBeVisible()
   await expect(details.getByText('Weekly window', { exact: true })).toBeVisible()
 })
 
 test('does not treat an exhausted allowance without a reset date as exhausted', async ({ page }) => {
   await mockAllowances(page, [freshSnapshot])
-  await page.goto('/allowances')
+  await page.goto('/admin/providers/allowances')
 
-  const matrix = page.getByRole('list', { name: 'Allowance matrix' })
-  const provider = matrix.getByTestId('allowance-provider-provider-alpha')
+  const cards = page.getByRole('list', { name: 'Allowance cards' })
+  const provider = cards.getByTestId('allowance-provider-provider-alpha')
   const forecastPanel = page.getByRole('region', { name: 'Exhaustion forecast' })
-  await expect(matrix.getByText('0.00 USD')).toBeVisible()
+  await expect(cards.getByText('0.00 USD')).toBeVisible()
   await expect(provider.getByText('Exhausted', { exact: true })).toHaveCount(0)
   await expect(
     page.getByRole('region', { name: 'Allowance summary' }).getByText('Normal', { exact: true }),
   ).toBeVisible()
   await expect(page.getByTestId('allowance-empty-windows')).toHaveCount(0)
+  await page.getByRole('button', { name: 'Exhaustion forecast' }).click()
   await expect(forecastPanel.getByTestId('allowance-forecast-exhausted')).toHaveAttribute('aria-label', 'Exhausted 0')
   await expect(forecastPanel.getByTestId('allowance-forecast-no-risk')).toHaveAttribute('aria-label', 'No risk 1')
 
@@ -943,41 +1404,57 @@ test('does not treat an exhausted allowance without a reset date as exhausted', 
 
 test('search and all filters drive the same visible collection', async ({ page }) => {
   await page.clock.setFixedTime(new Date('2026-09-02T12:00:00Z'))
-  await mockAllowances(page, [errorSnapshot, staleSnapshot, freshSnapshot])
-  await page.goto('/allowances')
+  await mockAllowances(page, [errorSnapshot, currentOutage, freshSnapshot])
+  await page.goto('/admin/providers/allowances')
 
-  const search = page.getByLabel('Search providers')
+  const cards = page.getByRole('list', { name: 'Allowance cards' })
+  const search = page.getByRole('textbox', { name: 'Search providers' })
+  const timelineToggle = page.getByRole('button', { name: 'Reset timeline' })
+  const forecastToggle = page.getByRole('button', { name: 'Exhaustion forecast' })
   const timelinePanel = page.getByRole('region', { name: 'Reset timeline' })
   const forecastPanel = page.getByRole('region', { name: 'Exhaustion forecast' })
+
+  await timelineToggle.click()
   await search.fill('alpha')
-  await expect(page.getByRole('list', { name: 'Allowance matrix' }).getByText('Alpha account')).toBeVisible()
-  await expect(page.getByRole('list', { name: 'Allowance matrix' }).getByText('Beta account')).toHaveCount(0)
+  await expect(cards.getByText('Alpha account')).toBeVisible()
+  await expect(cards.getByText('Beta account')).toHaveCount(0)
+  await expect(timelinePanel).toBeVisible()
   await expect(timelinePanel).not.toContainText('Beta account')
+  await forecastToggle.click()
+  await expect(timelinePanel).toHaveCount(0)
   await expect(forecastPanel.getByTestId('allowance-forecast-exhausted')).toHaveAttribute('aria-label', 'Exhausted 0')
   await expect(forecastPanel.getByTestId('allowance-forecast-no-risk')).toHaveAttribute('aria-label', 'No risk 1')
 
   await search.fill('Weekly')
+  await expect(page.getByTestId('allowance-provider-provider-alpha')).toBeVisible()
+  await expect(page.getByTestId('allowance-provider-provider-gamma')).toHaveCount(0)
+  await search.fill('unmatched-window')
   await expect(page.getByText('No allowances match these filters.')).toBeVisible()
   await search.fill('')
 
   await selectFilter(page, 'All provider types', 'openai / codex')
-  await expect(page.getByRole('list', { name: 'Allowance matrix' }).getByText('Beta account')).toBeVisible()
-  await expect(page.getByRole('list', { name: 'Allowance matrix' }).getByText('Alpha account')).toHaveCount(0)
-  await expect(timelinePanel).toContainText('Beta account')
-  await expect(timelinePanel).not.toContainText('Alpha account')
+  await expect(cards.getByText('Beta account')).toBeVisible()
+  await expect(cards.getByText('Alpha account')).toHaveCount(0)
+  await expect(forecastPanel).toBeVisible()
   await expect(forecastPanel.getByTestId('allowance-forecast-exhausted')).toHaveAttribute('aria-label', 'Exhausted 1')
   await expect(forecastPanel.getByTestId('allowance-forecast-will-exhaust')).toHaveAttribute(
     'aria-label',
     'Will exhaust 0',
   )
   await expect(forecastPanel).toContainText('Current windows are already exhausted')
+  await timelineToggle.click()
+  await expect(forecastPanel).toHaveCount(0)
+  await expect(timelinePanel).toContainText('Beta account')
+  await expect(timelinePanel).not.toContainText('Alpha account')
 
   await selectFilter(page, 'Provider type: openai / codex', 'All provider types')
   await selectFilter(page, 'All allowance states', 'Exhausted')
-  await expect(page.getByRole('list', { name: 'Allowance matrix' }).getByText('Alpha account')).toHaveCount(0)
-  await expect(page.getByRole('list', { name: 'Allowance matrix' }).getByText('Beta account')).toBeVisible()
+  await expect(cards.getByText('Alpha account')).toHaveCount(0)
+  await expect(cards.getByText('Beta account')).toBeVisible()
+  await expect(timelinePanel).toBeVisible()
   await expect(timelinePanel).toContainText('Beta account')
   await expect(timelinePanel).not.toContainText('Alpha account')
+  await forecastToggle.click()
   await expect(forecastPanel.getByTestId('allowance-forecast-exhausted')).toHaveAttribute('aria-label', 'Exhausted 1')
   await expect(forecastPanel.getByTestId('allowance-forecast-will-exhaust')).toHaveAttribute(
     'aria-label',
@@ -986,24 +1463,26 @@ test('search and all filters drive the same visible collection', async ({ page }
 
   await selectFilter(page, 'Allowance state: Exhausted', 'All allowance states')
   await selectFilter(page, 'All data states', 'Unavailable')
-  await expect(page.getByRole('list', { name: 'Allowance matrix' }).getByText('Gamma account')).toBeVisible()
-  await expect(page.getByRole('list', { name: 'Allowance matrix' }).getByText('Alpha account')).toHaveCount(0)
-  await expect(timelinePanel).not.toContainText('Alpha account')
-  await expect(timelinePanel).not.toContainText('Beta account')
+  await expect(cards.getByText('Gamma account')).toBeVisible()
+  await expect(cards.getByText('Alpha account')).toHaveCount(0)
+  await expect(forecastPanel).toBeVisible()
   await expect(forecastPanel.getByTestId('allowance-forecast-exhausted')).toHaveAttribute('aria-label', 'Exhausted 0')
   await expect(forecastPanel.getByTestId('allowance-forecast-will-exhaust')).toHaveAttribute(
     'aria-label',
     'Will exhaust 0',
   )
   await expect(forecastPanel.getByTestId('allowance-forecast-no-risk')).toHaveAttribute('aria-label', 'No risk 0')
+  await timelineToggle.click()
+  await expect(timelinePanel).not.toContainText('Alpha account')
+  await expect(timelinePanel).not.toContainText('Beta account')
 })
 
 test('renders the empty and request-error states with recovery guidance', async ({ page }) => {
   await mockAllowances(page, [])
-  await page.goto('/allowances')
+  await page.goto('/admin/providers/allowances')
   await expect(page.getByRole('heading', { name: 'No allowance data available' })).toBeVisible()
   await expect(page.getByText(/Enable and connect a supported provider/)).toBeVisible()
-  await expect(page.getByRole('link', { name: 'Manage providers' })).toHaveAttribute('href', '/providers')
+  await expect(page.getByRole('link', { name: 'Manage providers' })).toHaveAttribute('href', '/admin/providers')
   // 没有支持对象时不显示无关的刷新入口与更新时间
   await expect(page.getByRole('button', { name: 'Refresh all' })).toHaveCount(0)
   await expect(page.getByText('Not updated yet')).toHaveCount(0)
@@ -1020,10 +1499,15 @@ test('renders the empty and request-error states with recovery guidance', async 
   await page.unroute('**/api/v1/provider-allowances**')
   await mockAllowances(page, [freshSnapshot])
   await page.getByRole('button', { name: 'Retry' }).click()
-  await expect(page.getByRole('list', { name: 'Allowance matrix' }).getByText('Alpha account')).toBeVisible()
+  await expect(page.getByRole('list', { name: 'Allowance cards' }).getByText('Alpha account')).toBeVisible()
   await expect(page.getByRole('button', { name: 'Retry' })).toHaveCount(0)
   await expect(page.getByRole('button', { name: 'Refresh all' })).toBeVisible()
-  await expect(page.getByText(/^Updated /)).toBeVisible()
+  await expect(
+    page
+      .getByRole('main')
+      .locator('header')
+      .getByText(/^Updated /),
+  ).toBeVisible()
 })
 
 const NOW = Date.parse('2026-09-02T12:00:00Z')
@@ -1065,13 +1549,51 @@ function timelineSnapshot() {
   }
 }
 
+test('counts down across views and waits for fresh evidence after the reset', async ({ page }) => {
+  await page.clock.install({ time: NOW })
+  const at = NOW + 150_000
+  await mockAllowances(page, [{ ...freshSnapshot, allowances: [resetWindow('weekly', at, 'exhausted')], models: [] }])
+  await page.goto('/admin/providers/allowances')
+  const card = page.getByTestId('allowance-provider-provider-alpha')
+  const summary = page.getByRole('region', { name: 'Allowance summary' })
+  await expect(summary).toContainText('Next reset in 2m')
+  const countdown = card.getByRole('button', { name: 'Resets in 2m' })
+  const localTime = await page.evaluate((ms) => new Date(ms).toTimeString().slice(0, 8), at)
+  const hint = page.getByRole('tooltip')
+  await countdown.hover()
+  await expect(hint).toContainText(`2026 ${localTime}`)
+  await page.mouse.move(0, 0)
+  await expect(hint).toHaveCount(0)
+  await summary.getByRole('button', { name: 'Next reset in 2m' }).focus()
+  await expect(hint).toContainText(`2026 ${localTime}`)
+  await page.getByRole('button', { name: 'Reset timeline' }).click()
+  const timeline = page.getByRole('list', { name: 'Reset timeline' })
+  await expect(timeline).toContainText('In 2m')
+  await page.clock.fastForward(60_001)
+  await expect(timeline).toContainText('In 1m')
+  await expect(card).toContainText('Resets in 1m')
+  await page.clock.setFixedTime(at - 1)
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+  await expect(timeline).toContainText('Resets soon')
+  await page.clock.setFixedTime(at)
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+  await expect(timeline).toHaveCount(0)
+  await summary.getByRole('button', { name: 'Waiting for update' }).focus()
+  await expect(hint).toContainText(`2026 ${localTime}`)
+  await expect(card).toContainText('Exhausted')
+  await page.getByRole('button', { name: 'Exhaustion forecast' }).click()
+  await page.getByRole('button', { name: 'Exception details (1)' }).click()
+  await expect(page.getByTestId('allowance-forecast-items')).toContainText('is exhausted · Waiting for update')
+})
+
 test('timeline previews 10 resets within 168 hours, expands to all future resets and follows filters', async ({
   page,
 }) => {
   await page.clock.setFixedTime(new Date(NOW))
   await mockAllowances(page, [timelineSnapshot()])
-  await page.goto('/allowances')
+  await page.goto('/admin/providers/allowances')
 
+  await page.getByRole('button', { name: 'Reset timeline' }).click()
   const timeline = page.getByRole('list', { name: 'Reset timeline' })
   const entries = timeline.getByRole('button', { name: /^Locate / })
   await expect(entries).toHaveCount(10)
@@ -1085,8 +1607,9 @@ test('timeline previews 10 resets within 168 hours, expands to all future resets
   await expect(timeline.getByRole('button', { name: /Window far/ })).toHaveCount(1)
   await expect(timeline.getByRole('button', { name: /Window past/ })).toHaveCount(0)
   await expect(timeline.getByRole('button', { name: /Window unknown/ })).toHaveCount(0)
-  // 矩阵不受时间轴截断
+  // 卡片不受时间轴截断；过去窗口仍可查看，但不能覆盖下一次重置。
   const provider = page.getByTestId('allowance-provider-provider-alpha')
+  await expect(provider.getByText(/^Next reset /)).toBeVisible()
   await expect(provider.getByText('Window w12', { exact: true })).toBeVisible()
   await expect(provider.getByText('Window past', { exact: true })).toBeVisible()
   await expect(provider.getByText('Window unknown', { exact: true })).toBeVisible()
@@ -1108,48 +1631,69 @@ test('keeps provider details and timeline expansion across filters and refreshes
   await page.clock.setFixedTime(new Date(NOW))
   const snapshots = structuredClone([timelineSnapshot(), staleSnapshot])
   const posts = await mockAllowances(page, snapshots)
-  await page.goto('/allowances')
+  await page.goto('/admin/providers/allowances')
 
   const alpha = page.getByTestId('allowance-provider-provider-alpha')
-  await alpha.getByRole('button', { name: 'Alpha account allowance details' }).click()
-  const details = alpha.getByRole('table', { name: 'Alpha account allowance details' })
+  const alphaDetailsButton = alpha.getByRole('button', { name: 'Alpha account allowance details' })
+  const dialog = page.getByRole('dialog', { name: 'Alpha account allowance details' })
+  const details = dialog.getByRole('table', { name: 'Alpha account allowance details' })
+  await alphaDetailsButton.click()
   await expect(details).toBeVisible()
-  // 账号标识等元数据只在展开详情中
-  await expect(alpha.getByText('alpha@example.test')).toBeVisible()
+  // 账号标识等元数据只在详情抽屉中
+  await expect(alpha.getByText('alpha@example.test')).toHaveCount(0)
+  await expect(dialog.getByText('alpha@example.test')).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(dialog).toHaveCount(0)
+
+  await page.getByRole('button', { name: 'Reset timeline' }).click()
   await page.getByRole('button', { name: 'Expand all' }).click()
   const timeline = page.getByRole('list', { name: 'Reset timeline' })
-  await expect(timeline.getByRole('button', { name: /^Locate / })).toHaveCount(14)
+  await expect(timeline.getByRole('button', { name: /^Locate / })).toHaveCount(13)
+  await expect(timeline).not.toContainText('Beta account')
   const requests: string[] = []
   page.on('request', (request) => requests.push(request.url()))
 
-  // 筛选使该供应商离开再回来，展开状态保留
-  await page.getByLabel('Search providers').fill('beta')
+  // 筛选与重开详情不产生额外请求，时间轴展开状态保留
+  await page.getByRole('textbox', { name: 'Search providers' }).fill('beta')
   await expect(alpha).toHaveCount(0)
-  await page.getByLabel('Search providers').fill('')
-  await expect(alpha.getByRole('table', { name: 'Alpha account allowance details' })).toBeVisible()
+  await page.getByRole('textbox', { name: 'Search providers' }).fill('')
+  await alphaDetailsButton.click()
+  await expect(details).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(dialog).toHaveCount(0)
+
   await selectFilter(page, 'All provider types', 'openai-codex / codex')
   await expect(page.getByTestId('allowance-provider-provider-beta')).toHaveCount(0)
-  await expect(alpha.getByRole('table', { name: 'Alpha account allowance details' })).toBeVisible()
+  await alphaDetailsButton.click()
+  await expect(details).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(dialog).toHaveCount(0)
   await selectFilter(page, 'Provider type: openai-codex / codex', 'All provider types')
 
   // 搜索也命中供应商类型与渠道
-  await page.getByLabel('Search providers').fill('openai-codex')
+  await page.getByRole('textbox', { name: 'Search providers' }).fill('openai-codex')
   await expect(alpha).toBeVisible()
   await expect(page.getByTestId('allowance-provider-provider-beta')).toHaveCount(0)
-  await page.getByLabel('Search providers').fill('')
+  await page.getByRole('textbox', { name: 'Search providers' }).fill('')
 
   // 展开与筛选不产生请求
   expect(requests.filter((url) => url.includes('provider-allowances'))).toEqual([])
 
   await page.getByRole('button', { name: 'Refresh all' }).click()
   await expect.poll(() => posts).toContain('/api/v1/provider-allowances/provider-alpha/refresh')
-  await expect(alpha.getByRole('table', { name: 'Alpha account allowance details' })).toBeVisible()
   await expect(page.getByRole('button', { name: 'Collapse', exact: true })).toHaveAttribute('aria-expanded', 'true')
+  await alphaDetailsButton.click()
+  await expect(details).toBeVisible()
+  await dialog.getByRole('button', { name: 'Refresh Alpha account' }).click()
+  await expect
+    .poll(() => posts.filter((path) => path === '/api/v1/provider-allowances/provider-alpha/refresh').length)
+    .toBe(2)
+  await expect(details).toBeVisible()
 })
 
 test('filters always name their dimension and stay reachable on narrow viewports', async ({ page }) => {
   await mockAllowances(page, [freshSnapshot, staleSnapshot, errorSnapshot])
-  await page.goto('/allowances')
+  await page.goto('/admin/providers/allowances')
   for (const name of ['All provider types', 'All allowance states', 'All data states']) {
     await expect(page.getByRole('combobox', { name, exact: true })).toBeVisible()
   }
@@ -1177,8 +1721,9 @@ for (const width of [390, 320]) {
       },
       staleSnapshot,
     ])
-    await page.goto('/allowances')
+    await page.goto('/admin/providers/allowances')
 
+    await page.getByRole('button', { name: '筛选 · 排序' }).click()
     for (const name of ['全部供应商类型', '全部额度状态', '全部数据状态']) {
       const filter = page.getByRole('combobox', { name, exact: true })
       await expect(filter).toBeVisible()
@@ -1187,12 +1732,12 @@ for (const width of [390, 320]) {
       expect(box.x + box.width).toBeLessThanOrEqual(width)
     }
     // 首批额度不被汇总埋在折叠线以下
-    const matrix = page.getByRole('list', { name: '额度矩阵' })
-    const alpha = matrix.getByTestId('allowance-provider-provider-alpha')
+    const cards = page.getByRole('list', { name: '额度卡片' })
+    const alpha = cards.getByTestId('allowance-provider-provider-alpha')
     await expect(alpha.getByText('每周窗口', { exact: true })).toBeVisible()
     const firstQuota = (await alpha.getByText('每周窗口', { exact: true }).boundingBox())!
     expect(firstQuota.y).toBeLessThan(800)
-    // 暂停原因通过暂停提示直接可达，且点击不会展开该行
+    // 暂停原因通过暂停提示直接可达，且点击不会打开详情抽屉
     const pause = alpha.getByTestId('allowance-suspension')
     await pause.click()
     await expect(page.getByRole('tooltip')).toContainText('触发条目：weekly')
@@ -1200,9 +1745,11 @@ for (const width of [390, 320]) {
       'aria-expanded',
       'false',
     )
+    await expect(page.getByRole('dialog')).toHaveCount(0)
     await page.keyboard.press('Escape')
     await expect(page.getByRole('tooltip')).toHaveCount(0)
     // 时间轴定位可达
+    await page.getByRole('button', { name: '重置时间轴' }).click()
     const locate = page.getByRole('list', { name: '重置时间轴' }).getByRole('button').first()
     await locate.scrollIntoViewIfNeeded()
     await locate.click()
@@ -1213,49 +1760,47 @@ for (const width of [390, 320]) {
   })
 }
 
-test('uses wide workspace for more aligned quota tracks with a bounded rail', async ({ page }) => {
-  const wide = {
+test('lays out allowance cards across responsive columns without horizontal overflow', async ({ page }) => {
+  const snapshots = Array.from({ length: 5 }, (_, index) => ({
     ...freshSnapshot,
-    allowances: Array.from({ length: 9 }, (_, index) => resetWindow(`q${index + 1}`, 1788883200000 + index * HOUR)),
+    provider_id: `provider-grid-${index + 1}`,
+    provider_name: `Account ${index + 1}`,
     models: [],
-  }
-  await mockAllowances(page, [wide])
-  const tracks = async () =>
-    page.getByTestId('allowance-provider-provider-alpha').evaluate((row) => {
-      const items = [...row.querySelectorAll('ul > li[id^="allowance-"]')] as HTMLElement[]
+  }))
+  await mockAllowances(page, snapshots)
+  const list = page.getByRole('list', { name: 'Allowance cards' })
+  const columns = () =>
+    list.evaluate((ul) => {
+      const items = [...ul.children] as HTMLElement[]
       const firstTop = items[0].getBoundingClientRect().top
-      const firstRow = items.filter((item) => Math.abs(item.getBoundingClientRect().top - firstTop) < 2)
-      return {
-        perRow: firstRow.length,
-        maxWidth: Math.max(...items.map((item) => item.getBoundingClientRect().width)),
-        meters: Math.max(
-          ...[...row.querySelectorAll('[role="progressbar"]')].map((meter) => meter.getBoundingClientRect().width),
-        ),
-      }
+      return items.filter((item) => Math.abs(item.getBoundingClientRect().top - firstTop) < 2).length
     })
 
-  await page.setViewportSize({ width: 1440, height: 900 })
-  await page.goto('/allowances')
-  await expect(page.getByTestId('allowance-provider-provider-alpha')).toBeVisible()
-  const narrow = await tracks()
+  await page.setViewportSize({ width: 1680, height: 900 })
+  await page.goto('/admin/providers/allowances')
+  await expect(page.getByTestId('allowance-provider-provider-grid-5')).toBeVisible()
+  // 常驻侧栏已移除，时间轴与预计耗尽默认关闭
+  await expect(page.getByRole('region', { name: 'Reset timeline' })).toHaveCount(0)
+  await expect(page.getByRole('region', { name: 'Exhaustion forecast' })).toHaveCount(0)
 
-  await page.setViewportSize({ width: 2560, height: 1440 })
-  await expect.poll(async () => (await tracks()).perRow).toBeGreaterThan(narrow.perRow)
-  const wideTracks = await tracks()
-  // 轨道与进度条保持有界，新增宽度只用于容纳更多额度
-  expect(wideTracks.maxWidth).toBeLessThanOrEqual(11.5 * 16 + 1)
-  expect(wideTracks.meters).toBeLessThanOrEqual(11.5 * 16 + 1)
-  const rail = page.getByRole('region', { name: 'Reset timeline' })
-  const railBox = (await rail.boundingBox())!
-  expect(railBox.width).toBeLessThanOrEqual(24 * 16 + 1)
-  expect(railBox.width).toBeGreaterThanOrEqual(20 * 16 - 1)
-  const matrixBox = (await page.getByRole('region', { name: 'Allowance matrix' }).boundingBox())!
-  expect(matrixBox.width).toBeGreaterThan(railBox.width * 2)
+  for (const { width, expected } of [
+    { width: 1680, expected: 4 },
+    { width: 1360, expected: 3 },
+    { width: 1024, expected: 2 },
+    { width: 480, expected: 1 },
+  ]) {
+    await page.setViewportSize({ width, height: 900 })
+    await expect.poll(columns).toBe(expected)
+    const overflow = await page.evaluate(
+      () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+    )
+    expect(overflow).toBeLessThanOrEqual(0)
+  }
 })
 
 test('hides unknown reset counts but keeps a reported zero', async ({ page }) => {
   await mockAllowances(page, [freshSnapshot, { ...staleSnapshot, resets: { remaining: 0, grants: [] } }])
-  await page.goto('/allowances')
+  await page.goto('/admin/providers/allowances')
   await expect(page.getByTestId('allowance-provider-provider-alpha')).toBeVisible()
   await expect(page.getByTestId('allowance-reset-count-provider-alpha')).toHaveCount(0)
   await expect(page.getByTestId('allowance-reset-count-provider-beta')).toHaveText('0 resets')
@@ -1278,27 +1823,28 @@ test('confirms a free reset explicitly and leaves ordinary reads non-consuming',
     snapshot.resets.grants[0].remaining -= 1
     await route.fulfill({ json: { data: { outcome: 'reset' } } })
   })
-  await page.goto('/allowances')
+  await page.goto('/admin/providers/allowances')
   const provider = page.getByTestId('allowance-provider-provider-alpha')
   const resetCount = provider.getByTestId('allowance-reset-count-provider-alpha')
   await expect(resetCount).toContainText('2')
   expect(requests).toHaveLength(0)
   await provider.getByRole('button', { name: 'Alpha account allowance details' }).click()
-  const resetDetails = provider.getByRole('button', { name: 'Reset entitlements', exact: true })
-  const resetTable = provider.getByRole('table', { name: 'Reset entitlements', exact: true })
+  const sheet = page.getByRole('dialog', { name: 'Alpha account allowance details' })
+  const resetDetails = sheet.getByRole('button', { name: 'Reset entitlements', exact: true })
+  const resetTable = sheet.getByRole('table', { name: 'Reset entitlements', exact: true })
   await expect(resetDetails).toHaveAttribute('aria-expanded', 'false')
   await expect(resetTable).toBeHidden()
   await resetDetails.click()
   await expect(resetTable).toBeVisible()
-  await expect(provider.getByText('Weekly reset')).toBeVisible()
-  await provider.getByRole('button', { name: 'Reset limits' }).click()
+  await expect(sheet.getByText('Weekly reset')).toBeVisible()
+  await sheet.getByRole('button', { name: 'Reset limits' }).click()
   const dialog = page.getByRole('alertdialog')
   await expect(dialog.getByText(/consumes one free reset entitlement and cannot be undone/)).toBeVisible()
   await expect(dialog.getByRole('button', { name: 'Cancel' })).toBeFocused()
   await dialog.getByRole('button', { name: 'Cancel' }).click()
   expect(requests).toHaveLength(0)
   await expect(resetCount).toContainText('2')
-  await provider.getByRole('button', { name: 'Reset limits' }).click()
+  await sheet.getByRole('button', { name: 'Reset limits' }).click()
   await page.getByRole('alertdialog').getByRole('button', { name: 'Confirm reset' }).click()
   await expect.poll(() => requests.length).toBe(1)
   expect(requests[0]).toMatchObject({
@@ -1326,21 +1872,22 @@ test('retains an unresolved request when the server cannot recover its history',
         json: { error: 'Unknown request', code: 'PROVIDER_ALLOWANCE_RESET_UNKNOWN_REQUEST' },
       })
   })
-  await page.goto('/allowances')
+  await page.goto('/admin/providers/allowances')
   const provider = page.getByTestId('allowance-provider-provider-alpha')
   await provider.getByRole('button', { name: 'Alpha account allowance details' }).click()
-  await provider.getByRole('button', { name: 'Reset entitlements', exact: true }).click()
-  await provider.getByRole('button', { name: 'Reset limits' }).click()
+  const sheet = page.getByRole('dialog', { name: 'Alpha account allowance details' })
+  await sheet.getByRole('button', { name: 'Reset entitlements', exact: true }).click()
+  await sheet.getByRole('button', { name: 'Reset limits' }).click()
   await page.getByRole('alertdialog').getByRole('button', { name: 'Confirm reset' }).click()
-  await expect(provider.getByRole('button', { name: 'Retry pending reset' })).toBeVisible()
-  await provider.getByRole('button', { name: 'Retry pending reset' }).click()
+  await expect(sheet.getByRole('button', { name: 'Retry pending reset' })).toBeVisible()
+  await sheet.getByRole('button', { name: 'Retry pending reset' }).click()
   await expect(page.getByRole('alertdialog').getByRole('button', { name: 'Cancel' })).toBeFocused()
   await page.getByRole('alertdialog').getByRole('button', { name: 'Retry pending reset' }).click()
   await expect(page.getByText(/Check the provider's usage page first/)).toBeVisible()
   expect(requests).toHaveLength(2)
   expect(requests[0].retry).toBe(false)
   expect(requests[1]).toMatchObject({ request_id: requests[0].request_id, retry: true })
-  await expect(provider.getByRole('button', { name: 'Retry pending reset' })).toBeVisible()
+  await expect(sheet.getByRole('button', { name: 'Retry pending reset' })).toBeVisible()
 })
 
 test('shows the stale reason and blocks reset entitlements', async ({ page }) => {
@@ -1349,28 +1896,36 @@ test('shows the stale reason and blocks reset entitlements', async ({ page }) =>
     resets: { remaining: 1, grants: [{ id: 'grant-stale', label: 'Stale grant', remaining: 1, usable: true }] },
   }
   await mockAllowances(page, [snapshot])
-  await page.goto('/allowances')
+  await page.goto('/admin/providers/allowances')
   const provider = page.getByTestId('allowance-provider-provider-beta')
   await provider.getByRole('button', { name: 'Beta account allowance details' }).click()
-  await expect(provider.getByText('Refresh this provider successfully before resetting.')).toBeVisible()
-  await provider.getByRole('button', { name: 'Reset entitlements', exact: true }).click()
-  await expect(provider.getByRole('button', { name: 'Reset limits' })).toBeDisabled()
+  const sheet = page.getByRole('dialog', { name: 'Beta account allowance details' })
+  await expect(sheet.getByText('Refresh this provider successfully before resetting.')).toBeVisible()
+  await sheet.getByRole('button', { name: 'Reset entitlements', exact: true }).click()
+  await expect(sheet.getByRole('button', { name: 'Reset limits' })).toBeDisabled()
 })
 
-test('keeps the matrix and side panels usable on a narrow Chinese viewport', async ({ page }) => {
+test('keeps the cards, details sheet, and inline panels usable on a narrow Chinese viewport', async ({ page }) => {
   await page.setViewportSize({ width: 375, height: 760 })
   await page.addInitScript(() => localStorage.setItem('stravia-locale', 'zh-CN'))
   await mockAllowances(page, [freshSnapshot])
-  await page.goto('/allowances')
+  await page.goto('/admin/providers/allowances')
 
   await expect(page.getByRole('heading', { name: '额度总览' })).toBeVisible()
   await expect(page.getByRole('button', { name: '全部刷新' })).toBeVisible()
-  const matrix = page.getByRole('list', { name: '额度矩阵' })
-  await expect(matrix.getByText('Alpha account')).toBeVisible()
-  await matrix.getByRole('button', { name: 'Alpha account 额度详情' }).click()
-  await expect(matrix.getByRole('switch', { name: '每周窗口耗尽时暂停此供应商' })).toBeVisible()
+  const cards = page.getByRole('list', { name: '额度卡片' })
+  await expect(cards.getByText('Alpha account')).toBeVisible()
+  await cards.getByRole('button', { name: 'Alpha account 额度详情' }).click()
+  const dialog = page.getByRole('dialog', { name: 'Alpha account 额度详情' })
+  await expect(dialog.getByRole('switch', { name: '每周窗口耗尽时暂停此供应商' })).toBeVisible()
+  await dialog.getByRole('button', { name: '关闭' }).click()
+  await expect(dialog).toHaveCount(0)
+
+  await page.getByRole('button', { name: '重置时间轴' }).click()
   await expect(page.getByRole('heading', { name: '重置时间轴' })).toBeVisible()
+  await page.getByRole('button', { name: '预计耗尽' }).click()
   await expect(page.getByRole('heading', { name: '预计耗尽' })).toBeVisible()
+  await expect(page.getByRole('region', { name: '重置时间轴' })).toHaveCount(0)
   const overflow = await page.evaluate(
     () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
   )
@@ -1408,7 +1963,7 @@ test('renders unchecked idle providers without firing GET /{id} and populates on
     await route.fulfill({ json: { data: freshSnapshot } })
   })
 
-  await page.goto('/allowances')
+  await page.goto('/admin/providers/allowances')
   const provider = page.getByTestId('allowance-provider-provider-alpha')
   await expect(provider.getByTestId('allowance-unchecked-provider-alpha')).toHaveText('Not checked yet')
   expect(gets).toEqual([])
@@ -1485,18 +2040,19 @@ test('legacy verification fetches a fresh link for every action', async ({ conte
     })
   })
 
-  await page.goto('/allowances')
+  await page.goto('/admin/providers/allowances')
   const provider = page.getByTestId('allowance-provider-provider-verify')
-  const alert = provider.getByTestId('allowance-verification-provider-verify')
+  const dialog = page.getByRole('dialog', { name: 'Antigravity Primary allowance details' })
+  const alert = dialog.getByTestId('allowance-verification-provider-verify')
   await expect(provider.getByText('Verification required', { exact: true })).toBeVisible()
   await expect(provider.getByText('Unavailable', { exact: true })).toHaveCount(0)
-  await expect(alert).toHaveCount(0)
+  await expect(page.getByTestId('allowance-verification-provider-verify')).toHaveCount(0)
 
   await provider.getByRole('button', { name: 'Antigravity Primary allowance details' }).click()
   await expect(alert).toBeVisible()
   await expect(alert.getByText('Account verification required')).toBeVisible()
   await expect(alert.getByText('csp85123@gmail.com')).toBeVisible()
-  await expect(provider.getByTestId('allowance-account-provider-verify')).toHaveText('csp85123@gmail.com')
+  await expect(dialog.getByTestId('allowance-account-provider-verify')).toHaveText('csp85123@gmail.com')
 
   const linkInput = alert.getByLabel('Verification link', { exact: true })
   await expect(linkInput).toHaveCount(0)
@@ -1539,7 +2095,7 @@ test('legacy verification fetches a fresh link for every action', async ({ conte
   // A fresh response can establish a hold; the returned URL stays visible in the new panel.
   await more.click()
   await page.getByText('View link', { exact: true }).click()
-  const holdPanel = provider.getByTestId('allowance-account-hold-provider-verify')
+  const holdPanel = dialog.getByTestId('allowance-account-hold-provider-verify')
   await expect(holdPanel.getByLabel('Verification link', { exact: true })).toHaveValue(actionUrl(6))
   expect(context.pages()).toEqual([page])
 })
@@ -1589,12 +2145,13 @@ test('legacy appeal retries missing links and request errors, then recovers with
     }
   })
 
-  await page.goto('/allowances')
+  await page.goto('/admin/providers/allowances')
   const row = page.getByTestId(`allowance-provider-${providerId}`)
-  const alert = row.getByTestId(`allowance-verification-${providerId}`)
+  const dialog = page.getByRole('dialog', { name: 'Appeal Account allowance details' })
+  const alert = dialog.getByTestId(`allowance-verification-${providerId}`)
   await expect(row.getByText('Stale', { exact: true })).toBeVisible()
-  await expect(row.getByText('Weekly window', { exact: true })).toBeVisible()
-  await expect(alert).toHaveCount(0)
+  await expect(row.getByRole('list', { name: 'Metered allowances' })).toContainText('Weekly window · requests')
+  await expect(page.getByTestId(`allowance-verification-${providerId}`)).toHaveCount(0)
 
   await row.getByRole('button', { name: 'Appeal Account allowance details' }).click()
   await expect(alert).toContainText('Showing the last successful result because this refresh failed.')
@@ -1661,11 +2218,12 @@ test('verification alert stays readable without overflow on a 320px Chinese view
     },
   ])
 
-  await page.goto('/allowances')
+  await page.goto('/admin/providers/allowances')
   const row = page.getByTestId('allowance-provider-provider-narrow-verify')
-  const alert = row.getByTestId('allowance-verification-provider-narrow-verify')
+  const dialog = page.getByRole('dialog', { name: 'Google Antigravity 额度详情' })
+  const alert = dialog.getByTestId('allowance-verification-provider-narrow-verify')
   await expect(row.getByText('需要验证', { exact: true })).toBeVisible()
-  await expect(alert).toHaveCount(0)
+  await expect(page.getByTestId('allowance-verification-provider-narrow-verify')).toHaveCount(0)
 
   const overflowCollapsed = await page.evaluate(
     () => document.documentElement.scrollWidth - document.documentElement.clientWidth,

@@ -3,12 +3,13 @@ use std::sync::Arc;
 use stravia_worker_contract::{DeploymentMode, NodePolicy, WorkerAdminState};
 
 use super::traits::{
-    Storage, verify_audio_transcript_derivative_storage_contract, verify_worker_storage_contract,
+    Storage, WorkerStorage, verify_audio_transcript_derivative_storage_contract,
+    verify_worker_storage_contract,
 };
 use super::{MemoryStorage, PostgresStorage, SqliteStorage};
 use crate::error::ResourceInUseError;
 use crate::storage::memory_workers::MemoryWorkerRouteBinding;
-use crate::worker::{CreateWorker, NoopWorkerDeleteGuard};
+use stravia_worker::{CreateWorker, NoopWorkerDeleteGuard};
 
 fn remote_worker_input(name: &str) -> CreateWorker {
     CreateWorker {

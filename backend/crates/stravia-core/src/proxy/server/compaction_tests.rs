@@ -215,7 +215,7 @@ async fn registry_failure_gates_http_native_publication_and_standalone_compactio
             metadata: json!({"id":"upstream-model","name":"upstream-model","modalities":{"input":["text"],"output":["text"]}}),
             template_id: None,
         }).await.unwrap();
-        let route = admin.create_model(CreateRoute { purpose: crate::db::models::RoutePurpose::Inference, model_id: "native-publication".into(), display_name: None, balance: None,
+        admin.create_model(CreateRoute { purpose: crate::db::models::RoutePurpose::Inference, model_id: "native-publication".into(), display_name: None, balance: None,
         targets: vec![crate::db::models::CreateTarget {
                         provider_id: provider.id,
                         worker_id: None,
@@ -232,9 +232,9 @@ async fn registry_failure_gates_http_native_publication_and_standalone_compactio
                     }],
             billing: None,
         default_thinking_level: None, }).await.unwrap();
-        let key = admin.create_api_key(CreateApiKey { key: None, name: "local publication client".into(), rpm_limit: None, expires_at: None, mcp_access_enabled: false, transparent_injection_enabled: false,
-            spend_limit: None,
-        transparent_injections: Default::default(), allow_all_models: None, model_ids: vec![route.id.into()], }).await.unwrap();
+        let key = admin.create_api_key(CreateApiKey { project_id: None, key: None, name: "local publication client".into(), rpm_limit: None, expires_at: None, history_recall_enabled: false, transparent_injection_enabled: false,
+        spend_reset_policy: None,
+        spend_limit: None,  }).await.unwrap();
         let mut connection = gateway._sqlite_pool.as_ref().unwrap().begin_write().await.unwrap();
         sqlx::query("CREATE TRIGGER deny_native_publication BEFORE INSERT ON native_compactions BEGIN SELECT RAISE(ABORT, 'injected registration failure'); END")
             .execute(&mut *connection).await.unwrap();
@@ -429,7 +429,7 @@ async fn inbound_responses_websocket_preserves_inline_native_compaction_and_repl
             metadata: json!({"id":"upstream-model","name":"upstream-model","modalities":{"input":["text"],"output":["text"]}}),
             template_id: None,
         }).await.unwrap();
-        let route = admin.create_model(CreateRoute { purpose: crate::db::models::RoutePurpose::Inference, model_id: "native-ws".into(),
+        admin.create_model(CreateRoute { purpose: crate::db::models::RoutePurpose::Inference, model_id: "native-ws".into(),
         display_name: None,
         balance: None,
         targets: vec![crate::db::models::CreateTarget {
@@ -448,14 +448,12 @@ async fn inbound_responses_websocket_preserves_inline_native_compaction_and_repl
                     }],
             billing: None,
         default_thinking_level: None, }).await.unwrap();
-        let key = admin.create_api_key(CreateApiKey { key: None,
+        let key = admin.create_api_key(CreateApiKey { project_id: None, key: None,
         name: "local ingress WebSocket".into(), rpm_limit: None, expires_at: None,
-        mcp_access_enabled: false,
+        history_recall_enabled: false,
         transparent_injection_enabled: false,
-        transparent_injections: Default::default(),
-            spend_limit: None,
-        allow_all_models: None,
-        model_ids: vec![route.id.into()], }).await.unwrap();
+        spend_reset_policy: None,
+        spend_limit: None,  }).await.unwrap();
         let principal = Principal::new(key.id.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -859,7 +857,7 @@ impl Harness {
             )
             .await
             .unwrap();
-        let route = admin
+        admin
             .create_model(CreateRoute {
                 purpose: crate::db::models::RoutePurpose::Inference,
                 model_id: "cross".into(),
@@ -886,16 +884,15 @@ impl Harness {
             .unwrap();
         let key = admin
             .create_api_key(CreateApiKey {
+                project_id: None,
                 key: None,
                 name: "local cross-protocol compaction client".into(),
                 rpm_limit: None,
                 expires_at: None,
-                mcp_access_enabled: false,
+                history_recall_enabled: false,
                 transparent_injection_enabled: false,
+                spend_reset_policy: None,
                 spend_limit: None,
-                transparent_injections: Default::default(),
-                allow_all_models: None,
-                model_ids: vec![route.id.into()],
             })
             .await
             .unwrap();

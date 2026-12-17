@@ -1,11 +1,12 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use base64::Engine;
 use serde::Serialize;
 use serde_json::Value;
 use stravia_vendor_sdk::{
-    GuestHost, MediaArtifact, MediaImageAspectRatio, MediaImageRequest, MediaImageResolution,
-    MediaImageResponse, ProviderSnapshot,
+    GuestHost, MediaArtifact, MediaImageBackground, MediaImageRequest, MediaImageResponse,
+    ProviderSnapshot,
 };
 
 use super::{
@@ -13,11 +14,13 @@ use super::{
     unsupported,
 };
 
-/// Official Codex CLI 0.172.0 (`codex-rs/ext/image-generation/src/tool.rs`)
+/// Official Codex CLI 0.177.3 (`codex-rs/ext/image-generation/src/tool.rs`)
 /// image model identifier sent to `/backend-api/codex/images/{generations,edits}`.
 pub(crate) const IMAGE_MODEL: &str = "gpt-image-2";
 
-const MAX_EDIT_IMAGES: usize = 5;
+/// Official Codex CLI 0.177.3 (`MAX_EDIT_IMAGES`) cap applied uniformly to all
+/// Codex image generation models.
+pub(crate) const IMAGE_REFERENCE_LIMIT: usize = 5;
 const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_ENCODED_IMAGE_BYTES: usize = MAX_IMAGE_BYTES.div_ceil(3) * 4;
 // Non-streaming Images API JSON carries one `b64_json` image plus small metadata.
@@ -88,20 +91,34 @@ fn encode_request(
     if request.prompt.trim().is_empty() {
         return Err(invalid("image prompt must not be empty"));
     }
-    if request.references.len() > MAX_EDIT_IMAGES {
+    if request.references.len() > IMAGE_REFERENCE_LIMIT {
         return Err(invalid(format!(
-            "Codex image editing accepts at most {MAX_EDIT_IMAGES} reference images"
+            "Codex image editing accepts at most {IMAGE_REFERENCE_LIMIT} reference images"
         )));
     }
-    let quality = mapped_quality(request.resolution);
-    let size = mapped_size(request.aspect_ratio);
+    // Official Codex CLI 0.177.3 (`tool.rs:request_for_call_args`) always sends
+    // `quality: "auto"`, `size: "auto"`, and `background: "transparent" | "opaque"`.
+    // When the caller specifies an aspect ratio, append it to the prompt so
+    // `gpt-image-2-codex` selects the requested canvas proportions under `size: "auto"`.
+    let prompt: Cow<'_, str> = match request.aspect_ratio {
+        Some(ratio) => Cow::Owned(format!(
+            "{}\n\nAspect ratio: {}.",
+            request.prompt.trim_end(),
+            ratio.as_str()
+        )),
+        None => Cow::Borrowed(&request.prompt),
+    };
+    let background = match request.background {
+        Some(MediaImageBackground::Transparent) => "transparent",
+        Some(MediaImageBackground::Opaque | MediaImageBackground::Auto) | None => "opaque",
+    };
     if request.references.is_empty() {
         let body = ImageGenerationBody {
-            prompt: &request.prompt,
-            background: "opaque",
+            prompt: &prompt,
+            background,
             model,
-            quality,
-            size,
+            quality: "auto",
+            size: "auto",
         };
         let bytes = serde_json::to_vec(&body)
             .map_err(|_| invalid("Codex image request could not be encoded"))?;
@@ -122,33 +139,15 @@ fn encode_request(
         }
         let body = ImageEditBody {
             images,
-            prompt: &request.prompt,
-            background: "opaque",
+            prompt: &prompt,
+            background,
             model,
-            quality,
-            size,
+            quality: "auto",
+            size: "auto",
         };
         let bytes = serde_json::to_vec(&body)
             .map_err(|_| invalid("Codex image edit request could not be encoded"))?;
         Ok(("/images/edits", bytes))
-    }
-}
-
-fn mapped_size(aspect_ratio: Option<MediaImageAspectRatio>) -> &'static str {
-    match aspect_ratio {
-        Some(MediaImageAspectRatio::Portrait | MediaImageAspectRatio::Tall) => "1024x1536",
-        Some(MediaImageAspectRatio::Landscape | MediaImageAspectRatio::Wide) => "1536x1024",
-        Some(MediaImageAspectRatio::Square) => "1024x1024",
-        None => "auto",
-    }
-}
-
-fn mapped_quality(resolution: Option<MediaImageResolution>) -> &'static str {
-    match resolution {
-        Some(MediaImageResolution::OneK) => "low",
-        Some(MediaImageResolution::TwoK) => "medium",
-        Some(MediaImageResolution::FourK) => "high",
-        None => "auto",
     }
 }
 
@@ -338,12 +337,13 @@ mod tests {
     }
 
     #[test]
-    fn encode_generate_matches_official_wire_field_order() {
+    fn encode_generate_matches_official_0_177_3_wire_shape() {
         let request = MediaImageRequest {
             prompt: "A simple blue circle".into(),
             references: Vec::new(),
             aspect_ratio: None,
             resolution: None,
+            background: None,
         };
         let (path, body) = encode_request(IMAGE_MODEL, &request).expect("encoded generate");
         assert_eq!(path, "/images/generations");
@@ -352,22 +352,25 @@ mod tests {
             r#"{"prompt":"A simple blue circle","background":"opaque","model":"gpt-image-2","quality":"auto","size":"auto"}"#
         );
 
-        let sized = MediaImageRequest {
-            prompt: "Portrait".into(),
+        let sized_and_transparent = MediaImageRequest {
+            prompt: "Portrait icon".into(),
             references: Vec::new(),
-            aspect_ratio: Some(MediaImageAspectRatio::Portrait),
-            resolution: Some(MediaImageResolution::FourK),
+            aspect_ratio: Some(stravia_vendor_sdk::MediaImageAspectRatio::Portrait2x3),
+            resolution: Some(stravia_vendor_sdk::MediaImageResolution::FourK),
+            background: Some(MediaImageBackground::Transparent),
         };
-        let (path, body) = encode_request(IMAGE_MODEL, &sized).expect("encoded sized");
+        let (path, body) =
+            encode_request(IMAGE_MODEL, &sized_and_transparent).expect("encoded sized");
         assert_eq!(path, "/images/generations");
         let parsed: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(parsed["size"], "1024x1536");
-        assert_eq!(parsed["quality"], "high");
-        assert_eq!(parsed["background"], "opaque");
+        assert_eq!(parsed["prompt"], "Portrait icon\n\nAspect ratio: 2:3.");
+        assert_eq!(parsed["size"], "auto");
+        assert_eq!(parsed["quality"], "auto");
+        assert_eq!(parsed["background"], "transparent");
     }
 
     #[test]
-    fn encode_edit_uses_data_urls_and_enforces_reference_limit() {
+    fn encode_edit_uses_data_urls_auto_size_quality_and_enforces_reference_limit() {
         let png = sample_png();
         let request = MediaImageRequest {
             prompt: "Change blue circle to red square".into(),
@@ -375,16 +378,22 @@ mod tests {
                 media_type: "image/png".into(),
                 bytes: png.clone(),
             }],
-            aspect_ratio: Some(MediaImageAspectRatio::Landscape),
-            resolution: Some(MediaImageResolution::TwoK),
+            aspect_ratio: Some(stravia_vendor_sdk::MediaImageAspectRatio::Landscape3x2),
+            resolution: Some(stravia_vendor_sdk::MediaImageResolution::TwoK),
+            background: Some(MediaImageBackground::Transparent),
         };
         let (path, body) = encode_request(IMAGE_MODEL, &request).expect("encoded edit");
         assert_eq!(path, "/images/edits");
         let raw = std::str::from_utf8(&body).unwrap();
         assert!(raw.starts_with(r#"{"images":[{"image_url":"data:image/png;base64,"#));
         let parsed: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(parsed["size"], "1536x1024");
-        assert_eq!(parsed["quality"], "medium");
+        assert_eq!(
+            parsed["prompt"],
+            "Change blue circle to red square\n\nAspect ratio: 3:2."
+        );
+        assert_eq!(parsed["size"], "auto");
+        assert_eq!(parsed["quality"], "auto");
+        assert_eq!(parsed["background"], "transparent");
         assert_eq!(parsed["model"], IMAGE_MODEL);
 
         let too_many = MediaImageRequest {
@@ -397,8 +406,43 @@ mod tests {
                 .collect(),
             aspect_ratio: None,
             resolution: None,
+            background: None,
         };
         assert!(encode_request(IMAGE_MODEL, &too_many).is_err());
+    }
+
+    #[test]
+    fn reference_limits_and_transparent_flag_match_descriptor_for_all_models() {
+        let descriptor = crate::descriptor().providers.remove(0);
+        assert!(descriptor.image_reference_limits.is_empty());
+        assert_eq!(descriptor.default_image_reference_limit, Some(5));
+        assert!(descriptor.supports_transparent_image_background);
+        for model in [IMAGE_MODEL, "unknown-image-model", "gpt-image-2-preview"] {
+            assert_eq!(descriptor.max_image_references(model), 5);
+            let mut request = MediaImageRequest {
+                prompt: "Edit the references".into(),
+                references: (0..5)
+                    .map(|_| MediaReference {
+                        media_type: "image/png".into(),
+                        bytes: sample_png(),
+                    })
+                    .collect(),
+                aspect_ratio: None,
+                resolution: None,
+                background: Some(MediaImageBackground::Auto),
+            };
+            let (path, body) = encode_request(model, &request).unwrap();
+            assert_eq!(path, "/images/edits");
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["model"], model);
+            assert_eq!(body["background"], "opaque");
+            assert_eq!(body["images"].as_array().unwrap().len(), 5);
+            request.references.push(request.references[0].clone());
+            assert!(matches!(
+                encode_request(model, &request).unwrap_err().kind,
+                stravia_vendor_sdk::ErrorKind::Invalid
+            ));
+        }
     }
 
     #[test]

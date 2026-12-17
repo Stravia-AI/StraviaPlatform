@@ -48,7 +48,7 @@ const sidebar = useSidebar()
       data-slot="sidebar"
       data-mobile="true"
       class={cn(
-        'data-[side=left]:w-[min(var(--sidebar-width),100vw)] data-[side=left]:sm:max-w-[var(--sidebar-width)] data-[side=right]:w-[min(var(--sidebar-width),100vw)] data-[side=right]:sm:max-w-[var(--sidebar-width)] bg-sidebar gap-0 p-0 text-sidebar-foreground',
+        'data-[side=left]:w-[min(var(--sidebar-width),100vw)] data-[side=left]:sm:max-w-[var(--sidebar-width)] data-[side=right]:w-[min(var(--sidebar-width),100vw)] data-[side=right]:sm:max-w-[var(--sidebar-width)] bg-sidebar gap-0 p-0 text-sidebar-foreground max-h-dvh [&_[data-slot=sheet-close]]:size-11 [&_[data-slot=sheet-close]]:top-[max(0.5rem,env(safe-area-inset-top))]',
         className,
       )}
       style="--sidebar-width: {SIDEBAR_WIDTH_MOBILE};"
@@ -60,7 +60,8 @@ const sidebar = useSidebar()
         <Sheet.Title>{title}</Sheet.Title>
         {#if description}<Sheet.Description>{description}</Sheet.Description>{/if}
       </Sheet.Header>
-      <div class="flex h-full w-full flex-col">
+      <div
+        class="flex min-h-0 w-full flex-1 flex-col pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] ps-[env(safe-area-inset-left)]">
         {@render children?.()}
       </div>
     </Sheet.Content>
@@ -78,7 +79,7 @@ const sidebar = useSidebar()
     <div
       data-slot="sidebar-gap"
       class={cn(
-        'transition-[width] duration-200 ease-linear relative w-(--sidebar-width) bg-transparent',
+        'transition-[width] duration-200 ease-[cubic-bezier(0.2,0,0,1)] relative w-(--sidebar-width) bg-transparent',
         'group-data-[collapsible=offcanvas]:w-0',
         'group-data-[side=right]:rotate-180',
         variant === 'floating' || variant === 'inset'
@@ -89,7 +90,7 @@ const sidebar = useSidebar()
     <div
       data-slot="sidebar-container"
       class={cn(
-        'absolute top-[var(--sidebar-top,0px)] bottom-0 z-10 hidden w-(--sidebar-width) transition-[left,right,width] duration-200 ease-linear md:flex',
+        'absolute top-[var(--sidebar-top,0px)] bottom-0 z-10 hidden w-(--sidebar-width) transition-[left,right,width] duration-200 ease-[cubic-bezier(0.2,0,0,1)] md:flex',
         side === 'left'
           ? 'start-0 group-data-[collapsible=offcanvas]:start-[calc(var(--sidebar-width)*-1)]'
           : 'end-0 group-data-[collapsible=offcanvas]:end-[calc(var(--sidebar-width)*-1)]',

@@ -30,7 +30,7 @@ mod tests {
     use stravia_runtime_contract::protocol::ir::Role;
 
     fn id(value: &str) -> ArtifactId {
-        if value.len() == 55 && value.bytes().all(|byte| byte.is_ascii_lowercase()) {
+        if stravia_runtime_contract::identifier::is_accepted_artifact_id(value) {
             return ArtifactId::new(value);
         }
         let mut state = value.bytes().fold(0_u64, |state, byte| {

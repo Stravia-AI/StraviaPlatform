@@ -10,6 +10,13 @@ use crate::guest::{ErrorKind, ModelErrorKind, PluginError, UpstreamFailure};
 pub mod keys {
     pub const SHAPE: &str = "shape";
     pub const HTTP_VERSION: &str = "http.version";
+    /// `manual` returns the first HTTP response instead of following redirects.
+    pub const HTTP_REDIRECT: &str = "http.redirect";
+    /// `true` scopes admission failures of a follow-up GET to that request.
+    /// The host still checks eligibility and charges each admitted send.
+    pub const HTTP_OPTIONAL: &str = "http.optional";
+    /// Positive milliseconds to receive response headers, including any redirects.
+    pub const HTTP_HEADERS_TIMEOUT: &str = "http.headers-timeout-millis";
     pub const REQUEST_ENCODING: &str = "http.request-encoding";
     pub const RESPONSE_DECODING: &str = "http.response-decoding";
     pub const WS_COMPRESSION: &str = "ws.compression";
@@ -290,6 +297,11 @@ fn option_valid(key: &str, value: &str) -> Option<bool> {
         keys::CONTINUATION => true,
         keys::COOKIES => CookiePolicy::parse(value).is_ok(),
         keys::HTTP_VERSION => matches!(value, "auto" | "http1" | "http2"),
+        keys::HTTP_REDIRECT => value == "manual",
+        keys::HTTP_OPTIONAL => value == "true",
+        keys::HTTP_HEADERS_TIMEOUT => {
+            value.bytes().all(|c| c.is_ascii_digit()) && value.parse::<u32>().is_ok_and(|ms| ms > 0)
+        }
         keys::REQUEST_ENCODING => matches!(value, "identity" | "gzip" | "deflate" | "br" | "zstd"),
         keys::RESPONSE_DECODING => {
             value == "none"
@@ -645,6 +657,11 @@ mod tests {
     #[test]
     fn host_option_validation_rejects_unknown_and_malformed_values() {
         assert!(validate_host_option("future.option", "x").is_err());
+        assert!(validate_host_option(keys::HTTP_REDIRECT, "manual").is_ok());
+        assert!(validate_host_option(keys::HTTP_REDIRECT, "unknown").is_err());
+        for value in ["", "-1", "0", "+1", "4294967296"] {
+            assert!(validate_host_option(keys::HTTP_HEADERS_TIMEOUT, value).is_err());
+        }
         assert!(validate_host_option(keys::REUSE_MAX_AGE, "-1").is_err());
         assert!(validate_host_option(keys::REUSE_MAX_AGE, "1200").is_ok());
         let mut options = Options::new();

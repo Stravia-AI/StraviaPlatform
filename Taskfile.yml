@@ -2,7 +2,7 @@ version: "3"
 
 vars:
   DESKTOP_DIR: backend/apps/stravia-desktop
-  TAURI_CLI_VERSION: 2.12.6
+  TAURI_CLI_VERSION: 2.13.0
 
 tasks:
   install:patch-crate:
@@ -25,10 +25,10 @@ tasks:
       - Taskfile.yml
       - patches/*+*.patch
     generates:
-      - target/patch/rustls-0.23.46/Cargo.toml
+      - target/patch/rustls-0.23.48/Cargo.toml
       - target/patch/rama-http-core-0.4.0/Cargo.toml
       - target/patch/rama-http-types-0.4.0/Cargo.toml
-      - target/patch/TinyUFO-0.9.0/Cargo.toml
+      - target/patch/TinyUFO-0.9.1/Cargo.toml
     cmds:
       - cargo patch-crate --force
   brand:generate:
@@ -224,6 +224,7 @@ tasks:
       - patches/*+*.patch
       - .cargo/config.toml
       - backend/**/*.rs
+      - backend/crates/stravia-core/src/connect_client_apply/*.{js,py,yaml,yml}
       - backend/**/*.toml
       - backend/**/*.json
       - backend/**/assets/*.pub
@@ -317,8 +318,17 @@ tasks:
     deps: [install:web]
     cmds:
       - bun run check:web
-      - bun run lint:web
+      - bun run --filter stravia-webui lint
       - bun run format:check:web
+
+  check:clippy:
+    desc: Run the workspace Clippy check with the bundled vendor prepared.
+    deps: [build:vendors]
+    # 避免与并行的 dev/test 争用构建锁；显式指定的缓存目录优先。
+    env:
+      CARGO_TARGET_DIR: '{{.CARGO_TARGET_DIR | default (joinPath .ROOT_DIR "target" "clippy")}}'
+    cmds:
+      - &workspace_clippy cargo clippy --locked --workspace --exclude stravia-vendor-capability-contract-fixture --exclude stravia-vendor-lifecycle-contract-fixture --exclude stravia-vendor-management-contract-fixture --exclude stravia-vendor-manual-contract-fixture --exclude stravia-vendor-net-1-0-compat-fixture --exclude stravia-vendor-state-contract-fixture --all-targets -- -D warnings
 
   check:
     desc: Run fast static checks without building embedded WebUI assets.
@@ -326,7 +336,7 @@ tasks:
     cmds:
       - cargo fmt --all -- --check
       - cargo run --locked -p stravia-devtools --no-default-features --bin stravia-wit-compat
-      - cargo clippy --locked --workspace --exclude stravia-vendor-capability-contract-fixture --exclude stravia-vendor-lifecycle-contract-fixture --exclude stravia-vendor-management-contract-fixture --exclude stravia-vendor-manual-contract-fixture --exclude stravia-vendor-net-1-0-compat-fixture --exclude stravia-vendor-state-contract-fixture --all-targets -- -D warnings
+      - *workspace_clippy
 
   test:
     desc: Run WebUI and supported Rust unit tests without building embedded WebUI assets.

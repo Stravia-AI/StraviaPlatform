@@ -1,4 +1,4 @@
-import { mkdir, copyFile } from 'node:fs/promises'
+import { mkdir, copyFile, writeFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -20,36 +20,132 @@ const fixturePackages = {
   'net-1.0-compat': 'stravia-vendor-net-1-0-compat-fixture',
   'state-contract': 'stravia-vendor-state-contract-fixture',
 } as const
-const bundled = await Bun.file(resolve(root, 'target/vendor-plugins/manifest.json')).json() as Array<{
+const bundled = (await Bun.file(resolve(root, 'target/vendor-plugins/manifest.json')).json()) as Array<{
   vendor_id: string
   version: string
 }>
 const baseVersion = bundled.find((plugin) => plugin.vendor_id === 'base')?.version
 if (!baseVersion) throw new Error('Build the bundled base component before the lifecycle fixtures')
 const lifecycle = [
-  ['lifecycle-v1', 'fixture.lifecycle', 'fixture.lifecycle', 'dedicated', '1.0.0', '1', '1', 'Unverified fixture author', 'fixture-lifecycle'],
-  ['lifecycle-v2', 'fixture.lifecycle', 'fixture.lifecycle', 'dedicated', '2.0.0', '1', '1', 'Unverified fixture author', 'fixture-lifecycle'],
-  ['lifecycle-v3', 'fixture.lifecycle', 'fixture.lifecycle', 'dedicated', '3.0.0', '2', '1', 'Unverified fixture author', 'fixture-lifecycle'],
-  ['lifecycle-other-v1', 'fixture.lifecycle.other', 'fixture.lifecycle.other', 'dedicated', '1.0.0', '1', '1', 'Unverified fixture author', 'fixture-lifecycle'],
-  ['lifecycle-host-incompatible', 'fixture.lifecycle', 'fixture.lifecycle', 'dedicated', '4.0.0', '2', '999', 'Unverified fixture author', 'fixture-lifecycle'],
-  ['lifecycle-base-local', 'base', 'openai', 'fallback', '999.0.0', '1', '1', 'Stravia Builtin Team', 'openai-compatible'],
-  ['lifecycle-base-older', 'base', 'openai', 'fallback', '0.0.0', '1', '1', 'Stravia Builtin Team', 'openai-compatible'],
-  ['lifecycle-base-same', 'base', 'openai', 'fallback', baseVersion, '1', '1', 'Stravia Builtin Team', 'openai-compatible'],
-  ['lifecycle-base-incompatible', 'base', 'openai', 'fallback', '0.0.0', '2', '1', 'Stravia Builtin Team', 'openai-compatible'],
+  [
+    'lifecycle-v1',
+    'fixture.lifecycle',
+    'fixture.lifecycle',
+    'dedicated',
+    '1.0.0',
+    '1',
+    '1',
+    'Unverified fixture author',
+    'fixture-lifecycle',
+  ],
+  [
+    'lifecycle-v2',
+    'fixture.lifecycle',
+    'fixture.lifecycle',
+    'dedicated',
+    '2.0.0',
+    '1',
+    '1',
+    'Unverified fixture author',
+    'fixture-lifecycle',
+  ],
+  [
+    'lifecycle-v3',
+    'fixture.lifecycle',
+    'fixture.lifecycle',
+    'dedicated',
+    '3.0.0',
+    '2',
+    '1',
+    'Unverified fixture author',
+    'fixture-lifecycle',
+  ],
+  [
+    'lifecycle-other-v1',
+    'fixture.lifecycle.other',
+    'fixture.lifecycle.other',
+    'dedicated',
+    '1.0.0',
+    '1',
+    '1',
+    'Unverified fixture author',
+    'fixture-lifecycle',
+  ],
+  [
+    'lifecycle-base-local',
+    'base',
+    'openai',
+    'fallback',
+    '999.0.0',
+    '1',
+    '1',
+    'Stravia Builtin Team',
+    'openai-compatible',
+  ],
+  [
+    'lifecycle-base-older',
+    'base',
+    'openai',
+    'fallback',
+    '0.0.0',
+    '1',
+    '1',
+    'Stravia Builtin Team',
+    'openai-compatible',
+  ],
+  [
+    'lifecycle-base-same',
+    'base',
+    'openai',
+    'fallback',
+    baseVersion,
+    '1',
+    '1',
+    'Stravia Builtin Team',
+    'openai-compatible',
+  ],
+  [
+    'lifecycle-base-incompatible',
+    'base',
+    'openai',
+    'fallback',
+    '0.0.0',
+    '2',
+    '1',
+    'Stravia Builtin Team',
+    'openai-compatible',
+  ],
 ] as const
 
-async function buildFixture(directory: keyof typeof fixturePackages, library: string, name: string, env: Record<string, string>) {
-  const child = Bun.spawn([
-    'cargo', 'build', '--locked', '--release', '--target', 'wasm32-wasip2',
-    '--target-dir', target, '--manifest-path', resolve(root, 'Cargo.toml'),
-    '--package', fixturePackages[directory],
-  ], {
-    cwd: root,
-    env: { ...process.env, ...env },
-    stdout: 'inherit',
-    stderr: 'inherit',
-  })
-  if (await child.exited !== 0) throw new Error(`Failed to build ${name}`)
+async function buildFixture(
+  directory: keyof typeof fixturePackages,
+  library: string,
+  name: string,
+  env: Record<string, string>,
+) {
+  const child = Bun.spawn(
+    [
+      'cargo',
+      'build',
+      '--locked',
+      '--release',
+      '--target',
+      'wasm32-wasip2',
+      '--target-dir',
+      target,
+      '--manifest-path',
+      resolve(root, 'Cargo.toml'),
+      '--package',
+      fixturePackages[directory],
+    ],
+    {
+      cwd: root,
+      env: { ...process.env, ...env },
+      stdout: 'inherit',
+      stderr: 'inherit',
+    },
+  )
+  if ((await child.exited) !== 0) throw new Error(`Failed to build ${name}`)
   await copyFile(resolve(target, `wasm32-wasip2/release/${library}.wasm`), resolve(output, `${name}.wasm`))
 }
 
@@ -57,6 +153,8 @@ await mkdir(output, { recursive: true })
 await buildFixture('manual-contract', 'stravia_vendor_manual_contract_fixture', 'manual-entrypoints', {})
 await buildFixture('net-1.0-compat', 'stravia_vendor_net_1_0_compat_fixture', 'net-1.0-compat', {})
 await buildFixture('state-contract', 'stravia_vendor_state_contract_fixture', 'state-contract', {})
+// 有效 Component 刻意缺少必需导出；descriptor 内 panic 是临时执行失败，不是 ABI 拒绝。
+await writeFile(resolve(output, 'lifecycle-host-incompatible.wasm'), Buffer.from([0, 97, 115, 109, 13, 0, 1, 0]))
 for (const [name, vendor, provider, kind, version, stateFormat, canonicalFormat, author, protocol] of lifecycle) {
   await buildFixture('lifecycle-contract', 'stravia_vendor_lifecycle_contract_fixture', name, {
     STRAVIA_FIXTURE_VENDOR_ID: vendor,
@@ -70,7 +168,41 @@ for (const [name, vendor, provider, kind, version, stateFormat, canonicalFormat,
     STRAVIA_FIXTURE_CREDENTIAL_KEY: 'apiKey',
   })
 }
-const capabilityProfiles = ['pure-search', 'pure-image', 'multi', 'removed', 'incompatible', 'base-older', 'dedicated-deepseek']
+const capabilityProfiles = [
+  'pure-search',
+  'pure-image',
+  'multi',
+  'removed',
+  'incompatible',
+  'base-older',
+  'dedicated-deepseek',
+]
+const exactOrigin = { scheme: 'https', host: 'api.example' }
+const networkFixtures = [
+  ['network-v1', '1.0.0', [exactOrigin]],
+  ['network-same', '2.0.0', [{ ...exactOrigin, port: 443 }]],
+  ['network-origin', '2.0.0', [exactOrigin, { scheme: 'https', host: 'extra.example' }]],
+  ['network-port', '2.0.0', [{ ...exactOrigin, port: 8443 }]],
+  ['network-scheme', '2.0.0', [{ scheme: 'http', host: 'api.example' }]],
+  ['network-regex', '2.0.0', [{ scheme: 'https', host: { regex: '.*\\.example' } }]],
+  ['network-pattern-v1', '1.0.0', [{ scheme: 'https', host: { regex: 'api\\.example' } }]],
+  ['network-pattern-wider', '2.0.0', [{ scheme: 'https', host: { regex: '(?:api|extra)\\.example' } }]],
+  ['network-pattern-change', '2.0.0', [{ scheme: 'https', host: { regex: '[a-z]+\\.example' } }]],
+  ['network-field-v1', '1.0.0', [], ['auxUrl']],
+  ['network-field-v2', '2.0.0', [], ['auxUrl', 'targetUrl']],
+] as const
+for (const [name, version, origins, fieldOrigins] of networkFixtures) {
+  await buildFixture('lifecycle-contract', 'stravia_vendor_lifecycle_contract_fixture', name, {
+    STRAVIA_FIXTURE_VENDOR_ID: 'fixture.lifecycle',
+    STRAVIA_FIXTURE_PROVIDER_ID: 'fixture.lifecycle',
+    STRAVIA_FIXTURE_KIND: 'dedicated',
+    STRAVIA_FIXTURE_VERSION: version,
+    STRAVIA_FIXTURE_STATE_FORMAT: '1',
+    STRAVIA_FIXTURE_CANONICAL_FORMAT: '1',
+    STRAVIA_FIXTURE_ORIGINS_JSON: JSON.stringify(origins),
+    STRAVIA_FIXTURE_FIELD_ORIGINS_JSON: JSON.stringify(fieldOrigins ?? ['auxUrl']),
+  })
+}
 for (const profile of capabilityProfiles) {
   await buildFixture('capability-contract', 'stravia_vendor_capability_contract_fixture', `capability-${profile}`, {
     STRAVIA_CAPABILITY_PROFILE: profile,
@@ -82,4 +214,6 @@ for (const profile of managementProfiles) {
     STRAVIA_FIXTURE_PROFILE: profile,
   })
 }
-console.log(`Built ${3 + lifecycle.length + capabilityProfiles.length + managementProfiles.length} real test components in ${output}`)
+console.log(
+  `Built ${4 + lifecycle.length + networkFixtures.length + capabilityProfiles.length + managementProfiles.length} real test components in ${output}`,
+)

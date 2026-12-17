@@ -20,6 +20,8 @@ export interface ClientErrorSummary {
   duration_ms: number | null
   api_key_id: string | null
   api_key_name: string | null
+  project_id?: string | null
+  project_name?: string | null
   client: string | null
   model: string | null
   model_display_name: string | null
@@ -30,6 +32,17 @@ export interface ClientErrorSummary {
   run_id: string | null
   debug_status: string
   observation_gap: boolean
+}
+
+export interface ClientErrorGroup {
+  route_id: string | null
+  model: string | null
+  model_display_name: string | null
+  type: ClientErrorType
+  code: string | null
+  status_code: number | null
+  count: number
+  started_at: number
 }
 
 export interface ClientErrorPage {
@@ -77,6 +90,8 @@ export interface UpstreamErrorSummary {
   model_display_name: string | null
   api_key_id: string | null
   api_key_name: string | null
+  project_id?: string | null
+  project_name?: string | null
   client: string | null
   error: FailureDiagnostic
   outcome: UpstreamErrorOutcome
@@ -164,6 +179,7 @@ export interface ForestQuery {
   worker?: string
   model?: string
   api_key?: string
+  project_id?: string
   status?: string
   min_runs?: number
 }

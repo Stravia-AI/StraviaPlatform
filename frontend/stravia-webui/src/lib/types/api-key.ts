@@ -1,58 +1,54 @@
-import type { ApiKeySpend } from './money'
-
-export const TRANSPARENT_INJECTIONS = [
-  'web_search',
-  'media_understanding',
-  'media_generation',
-  'history_recall',
-] as const
-
-export type TransparentInjection = (typeof TRANSPARENT_INJECTIONS)[number]
+import type { ApiKeySpend, SpendResetPolicy } from './money'
 
 export interface ApiKey {
   id: string
   key: string
   name: string
+  project_id: string
+  project_name?: string
   rpm_limit: number | null
   /** Decimal string in the current display currency; null means unlimited. */
   spend_limit?: string | null
+  /** Omitted on unchanged updates; null disables automatic resets. */
+  spend_reset_policy?: SpendResetPolicy | null
   spend?: ApiKeySpend
   /** 剩余可消费金额（展示币种，已消费超出上限时为 "0"）；不限时为 null。 */
   spend_available?: string | null
   is_enabled: boolean
-  mcp_access_enabled: boolean
   transparent_injection_enabled: boolean
-  transparent_injections: TransparentInjection[]
+  /** Grants read-only recall of retained interactions recorded in this project, across all keys. */
+  history_recall_enabled: boolean
   expires_at?: string | null
   created_at: string
   updated_at: string
-  allow_all_models: boolean
-  model_ids: string[]
 }
 
 export interface CreateApiKey {
   key?: string
   name: string
+  project_id?: string
   rpm_limit?: number | null
   spend_limit?: string | null
-  mcp_access_enabled: boolean
+  /** Omitted on unchanged updates; null disables automatic resets. */
+  spend_reset_policy?: SpendResetPolicy | null
   transparent_injection_enabled: boolean
-  transparent_injections: TransparentInjection[]
+  /** Project-wide history access is off unless explicitly granted. */
+  history_recall_enabled?: boolean
   expires_at?: string
-  allow_all_models: boolean
-  model_ids: string[]
 }
 
 export interface UpdateApiKey {
   key?: string
   name?: string
+  project_id?: string
   rpm_limit?: number | null
   spend_limit?: string | null
+  /** Omitted on unchanged updates; null disables automatic resets. */
+  spend_reset_policy?: SpendResetPolicy | null
   is_enabled?: boolean
-  mcp_access_enabled?: boolean
   transparent_injection_enabled?: boolean
-  transparent_injections?: TransparentInjection[]
-  expires_at?: string
-  allow_all_models?: boolean
-  model_ids?: string[]
+  /** Omit to preserve the grant. Changing projects always revokes it, even when true is sent. */
+  history_recall_enabled?: boolean
+  /** Omit to preserve the precise expiry; null clears it. */
+  expires_at?: string | null
 }

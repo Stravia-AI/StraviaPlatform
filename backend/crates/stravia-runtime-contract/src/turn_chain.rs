@@ -15,15 +15,15 @@ impl TurnNodeId {
     }
 
     pub fn response() -> Self {
-        Self(crate::identifier::new_id())
+        Self(crate::identifier::new_llm_id())
     }
 
     pub fn agent() -> Self {
-        Self(crate::identifier::new_id())
+        Self(crate::identifier::new_llm_id())
     }
 
     pub fn web_search() -> Self {
-        Self(crate::identifier::new_id())
+        Self(crate::identifier::new_llm_id())
     }
 
     pub fn as_str(&self) -> &str {
@@ -33,7 +33,7 @@ impl TurnNodeId {
     pub fn from_reference(reference: &str) -> Result<Self, TurnReferenceError> {
         let id = reference
             .strip_prefix("stravia://turns/")
-            .filter(|id| crate::identifier::valid_id(id))
+            .filter(|id| crate::identifier::is_accepted_llm_id(id))
             .ok_or(TurnReferenceError)?;
         Ok(Self::new(id))
     }
@@ -492,6 +492,32 @@ pub trait TurnChainStore: Send + Sync {
             }
         }
         Err(TurnUnavailable::Unavailable)
+    }
+
+    /// 仅返回当前 Principal 可见的 Agent 节点及其 Definition。不可用的节点省略，存储错误上抛。
+    async fn agent_definitions(
+        &self,
+        principal: &Principal,
+        ids: &[TurnNodeId],
+    ) -> Result<Vec<(TurnNodeId, crate::agent::AgentDefinitionId)>, TurnUnavailable> {
+        let mut definitions = Vec::new();
+        for id in ids {
+            let mut nodes = match self.materialize(principal, TurnNodeKind::Agent, id).await {
+                Ok(nodes) => nodes,
+                Err(TurnUnavailable::Unavailable) => continue,
+                Err(error) => return Err(error),
+            };
+            let node = nodes.pop().filter(|node| &node.id == id).ok_or_else(|| {
+                TurnUnavailable::Decode("Agent Turn missing from ancestry".into())
+            })?;
+            let definition = node
+                .payload
+                .get("definition_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| TurnUnavailable::Decode("Missing Agent Definition ID".into()))?;
+            definitions.push((node.id, crate::agent::AgentDefinitionId::new(definition)));
+        }
+        Ok(definitions)
     }
 
     async fn materialize_with_expiry(

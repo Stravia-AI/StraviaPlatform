@@ -7,7 +7,7 @@ use stravia_vendor_sdk::{
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum NetworkOrigin {
+pub enum NetworkOrigin {
     Exact(String),
     HostRegex {
         scheme: String,
@@ -82,16 +82,16 @@ impl NetworkPolicy {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct NetworkGrant {
-    pub(crate) origin: NetworkOrigin,
-    pub(crate) configuration_field: Option<String>,
-    pub(crate) connection_scoped: bool,
+pub struct NetworkGrant {
+    pub origin: NetworkOrigin,
+    pub configuration_field: Option<String>,
+    pub connection_scoped: bool,
 }
 
 /// Resolves descriptor declarations and administrator-saved connection endpoints.
 /// Dynamic origins come from the already-loaded connection snapshot and are never
 /// accepted from guest output or private state.
-pub(crate) fn resolve_permissions(
+pub fn resolve_permissions(
     descriptor: &ProviderDescriptor,
     base_url: Option<&str>,
     models_source: Option<&str>,

@@ -17,6 +17,15 @@ pub use detection::{
 };
 pub use detection::{builtin_rule_ids, rule_catalog};
 
+/// Run all built-in Betterleaks credential rules against arbitrary text without custom rules.
+pub async fn detect_builtin_text(text: String) -> Result<Vec<CredentialMatch>, RedactionError> {
+    let rules = detection::Rules {
+        custom: Arc::default(),
+        disabled: Arc::default(),
+    };
+    detection::test_text(text, rules).await
+}
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
@@ -71,6 +80,22 @@ pub fn replay_request_redaction(
 pub trait RedactionHost: Send + Sync {
     /// 每个请求读取一次，保证同一请求内的开关与规则集一致。
     async fn policy(&self) -> Result<RedactionPolicy, RedactionError>;
+
+    /// 按主体（API Key）解析有效策略，包含所属项目的覆写与规则集。
+    async fn policy_for_principal(
+        &self,
+        _principal: &Principal,
+    ) -> Result<RedactionPolicy, RedactionError> {
+        self.policy().await
+    }
+
+    /// 按项目解析有效策略（用于项目级测试与观测遮罩）。
+    async fn policy_for_project(
+        &self,
+        _project_id: &str,
+    ) -> Result<RedactionPolicy, RedactionError> {
+        self.policy().await
+    }
 }
 
 /// Owned per-run observation boundary; retained by the committed intern task on cancellation.
@@ -209,7 +234,22 @@ fn restored_in_tool_calls(
 impl RuleScopeSource for ReversibleRedaction {
     async fn rule_scope(&self) -> Result<RuleScope, RedactionError> {
         let policy = self.host.policy().await?;
-        let custom = self.custom_rules.compiled().await?;
+        let custom = self.custom_rules.compiled_for_policy(&policy).await?;
+        Ok(policy.rule_scope(custom.ids().map(str::to_owned)))
+    }
+
+    async fn rule_scope_for_principal(
+        &self,
+        principal: &Principal,
+    ) -> Result<RuleScope, RedactionError> {
+        let policy = self.host.policy_for_principal(principal).await?;
+        let custom = self.custom_rules.compiled_for_policy(&policy).await?;
+        Ok(policy.rule_scope(custom.ids().map(str::to_owned)))
+    }
+
+    async fn rule_scope_for_project(&self, project_id: &str) -> Result<RuleScope, RedactionError> {
+        let policy = self.host.policy_for_project(project_id).await?;
+        let custom = self.custom_rules.compiled_for_policy(&policy).await?;
         Ok(policy.rule_scope(custom.ids().map(str::to_owned)))
     }
 }
@@ -234,11 +274,25 @@ impl ReversibleRedaction {
         }
     }
 
-    /// 只检测本次提交的文本，规则集与实际保护一致（未被禁用的内置规则加已启用的自定义规则）。
+    /// 只检测本次提交的文本，规则集与全局默认保护一致（未被禁用的内置规则加已启用的全局自定义规则）。
     pub async fn test_text(&self, text: String) -> Result<Vec<CredentialMatch>, RedactionError> {
         let policy = self.host.policy().await?;
         let rules = detection::Rules {
-            custom: self.custom_rules.compiled().await?,
+            custom: self.custom_rules.compiled_for_policy(&policy).await?,
+            disabled: policy.disabled_rules,
+        };
+        detection::test_text(text, rules).await
+    }
+
+    /// 按指定项目的生效规则集（项目覆写后的内置规则、全局自定义规则及该项目已启用的内部规则）试跑检测。
+    pub async fn test_text_for_project(
+        &self,
+        project_id: &str,
+        text: String,
+    ) -> Result<Vec<CredentialMatch>, RedactionError> {
+        let policy = self.host.policy_for_project(project_id).await?;
+        let rules = detection::Rules {
+            custom: self.custom_rules.compiled_for_policy(&policy).await?,
             disabled: policy.disabled_rules,
         };
         detection::test_text(text, rules).await
@@ -254,7 +308,7 @@ impl ReversibleRedaction {
         secret: Option<String>,
     ) -> Result<Vec<CredentialTextMatch>, RedactionError> {
         let rules = detection::Rules {
-            custom: self.custom_rules.compiled().await?,
+            custom: self.custom_rules.compiled_all_enabled().await?,
             disabled: Arc::default(),
         };
         detection::locate_text(text, secret, rules).await
@@ -266,12 +320,12 @@ impl ReversibleRedaction {
         request: &mut Arc<AiRequest>,
         observer: Option<Arc<dyn RedactionObserver>>,
     ) -> Result<MappingSnapshot, RedactionError> {
-        let policy = self.host.policy().await?;
+        let policy = self.host.policy_for_principal(principal).await?;
         let enabled = policy.enabled;
         let mut mappings = self.mappings.active(principal).await?;
         if enabled {
             let (texts, origins) = text::request_text_origins(request, true)?;
-            let custom = self.custom_rules.compiled().await?;
+            let custom = self.custom_rules.compiled_for_policy(&policy).await?;
             let scope = policy.rule_scope(custom.ids().map(str::to_owned));
             let rules = detection::Rules {
                 custom,
@@ -534,9 +588,9 @@ mod tests {
         Mapping {
             reference: format!(
                 "{}{}{}",
-                marker::PREFIX,
-                "g".repeat(marker::IDENTIFIER_LEN),
-                marker::SUFFIX
+                marker::LEGACY_PREFIX,
+                "g".repeat(marker::LEGACY_IDENTIFIER_LEN),
+                marker::LEGACY_SUFFIX
             ),
             secret: "sk-known-9f2c41".into(),
             rule_ids: RuleIds::from(
@@ -593,11 +647,11 @@ mod tests {
         let mut excluded = mapping(&[]);
         excluded.reference = format!(
             "{}{}{}",
-            marker::PREFIX,
-            "h".repeat(marker::IDENTIFIER_LEN),
-            marker::SUFFIX
+            marker::LEGACY_PREFIX,
+            "h".repeat(marker::LEGACY_IDENTIFIER_LEN),
+            marker::LEGACY_SUFFIX
         );
-        excluded.secret = "g".repeat(marker::IDENTIFIER_LEN);
+        excluded.secret = "g".repeat(marker::LEGACY_IDENTIFIER_LEN);
         let mappings = [included, excluded];
         let mut request = AiRequest::new("model", Vec::new());
         request.instructions = Some(format!("{} {}", mappings[0].reference, mappings[1].secret));

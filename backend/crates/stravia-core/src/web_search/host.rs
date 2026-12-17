@@ -6,7 +6,7 @@ use stravia_web_search::{
     WebSearchRunner, host::*,
 };
 
-pub(crate) struct SearchHost(pub(crate) crate::Gateway);
+pub struct SearchHost(pub crate::Gateway);
 pub(crate) struct SearchSettings(pub(crate) crate::storage::DynStorage);
 #[async_trait]
 impl SearchSettingsHost for SearchSettings {
@@ -35,8 +35,7 @@ impl PublicSearchHost for SearchHost {
             .await
             .ok()
             .map(|access| SearchAccess {
-                transparent_injection_enabled: access
-                    .contains(crate::db::models::TransparentInjection::WebSearch),
+                transparent_injection_enabled: access.enabled,
             })
     }
     async fn runner_ready(&self) -> bool {
@@ -47,11 +46,41 @@ impl PublicSearchHost for SearchHost {
             .load()
             .await
     }
+    async fn config_for_principal(
+        &self,
+        principal: &Principal,
+    ) -> Result<WebSearchConfig, WebSearchError> {
+        self.0
+            .effective_project_config()
+            .resolve_web_search_for_principal(principal)
+            .await
+    }
     async fn runner(&self) -> Result<WebSearchRunner, WebSearchError> {
         self.0
             .web_search_runner()
             .await
             .map_err(|_| WebSearchError::new("web_search_unavailable", "Web Search is unavailable"))
+    }
+}
+
+pub(crate) struct ProjectWebSearchConfigStore(pub(crate) crate::Gateway);
+
+#[async_trait]
+impl WebSearchConfigStore for ProjectWebSearchConfigStore {
+    async fn load(&self) -> Result<WebSearchConfig, WebSearchError> {
+        SettingsWebSearchConfigStore::new(Arc::new(SearchSettings(self.0.storage.clone())))
+            .load()
+            .await
+    }
+
+    async fn load_for_principal(
+        &self,
+        principal: &Principal,
+    ) -> Result<WebSearchConfig, WebSearchError> {
+        self.0
+            .effective_project_config()
+            .resolve_web_search_for_principal(principal)
+            .await
     }
 }
 #[async_trait]
@@ -167,7 +196,6 @@ impl SearchAdminHost for SearchHost {
     }
     async fn models(&self) -> Result<Vec<SearchRoute>, ()> {
         self.0
-            .admin()
             .list_models()
             .await
             .map(|models| {

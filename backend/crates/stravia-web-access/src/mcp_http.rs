@@ -1,4 +1,4 @@
-//! 沿用 rmcp 3.5 的 HTTP 语义，在 JSON/SSE 解码之前捕获字节。
+//! 沿用 rmcp 的 HTTP 语义，在 JSON/SSE 解码之前捕获字节。
 //! rmcp 在独立 worker 中调用客户端，因此这里显式持有请求的抓包归属。
 use crate::wire::{self, Exchange};
 use futures::StreamExt;
@@ -8,7 +8,7 @@ use rmcp::{
     transport::{
         common::client_side_sse::BoxedSseResponse,
         streamable_http_client::{
-            AuthRequiredError, InsufficientScopeError, StreamableHttpClient,
+            AuthRequiredError, InsufficientScopeError, SseError, StreamableHttpClient,
             StreamableHttpClientTransportConfig, StreamableHttpError, StreamableHttpPostResponse,
         },
         StreamableHttpClientTransport,
@@ -253,7 +253,26 @@ fn sse(
             }
         },
     );
-    sse_stream::SseStream::from_bytes_stream(limited).boxed()
+    // rmcp still exposes sse-stream 0.2 in this alias. Move the decoded fields
+    // across that boundary; do not encode/reparse or inherit connection state.
+    type RmcpSse = <BoxedSseResponse as futures::TryStream>::Ok;
+    sse_stream::SseByteStream::new(limited)
+        .map(|result| {
+            result
+                .map(|event| {
+                    // 关联类型不能用于结构体字面量，因此整体移动全部字段。
+                    let mut mapped = RmcpSse::default();
+                    (mapped.event, mapped.data, mapped.id, mapped.retry) =
+                        (event.event, event.data, event.id, event.retry);
+                    mapped
+                })
+                .map_err(|error| match error {
+                    sse_stream::Error::Body(source) => SseError::Body(source),
+                    sse_stream::Error::Utf8Parse(source) => SseError::Utf8Parse(source),
+                    error => SseError::Body(Box::new(error)),
+                })
+        })
+        .boxed()
 }
 
 impl StreamableHttpClient for Client {
@@ -509,7 +528,7 @@ mod tests {
         status: &str,
         content_type: &str,
         body: &[u8],
-    ) -> (Arc<str>, tokio::task::JoinHandle<Vec<u8>>) {
+    ) -> (Arc<str>, tokio::task::JoinHandle<(Vec<u8>, Vec<u8>)>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let uri: Arc<str> = format!("http://{}/mcp", listener.local_addr().unwrap()).into();
         let head = format!(
@@ -523,20 +542,19 @@ mod tests {
             while !head_bytes.ends_with(b"\r\n\r\n") {
                 head_bytes.push(stream.read_u8().await.unwrap());
             }
-            let length = String::from_utf8(head_bytes)
-                .unwrap()
+            let length = String::from_utf8_lossy(&head_bytes)
                 .lines()
                 .find_map(|line| {
                     line.split_once(':')
                         .filter(|(name, _)| name.eq_ignore_ascii_case("content-length"))
                         .map(|(_, value)| value.trim().parse::<usize>().unwrap())
                 })
-                .unwrap();
+                .unwrap_or(0);
             let mut request_body = vec![0; length];
             stream.read_exact(&mut request_body).await.unwrap();
             stream.write_all(head.as_bytes()).await.unwrap();
             stream.write_all(&body).await.unwrap();
-            request_body
+            (head_bytes, request_body)
         });
         (uri, server)
     }
@@ -567,7 +585,7 @@ mod tests {
             assert!(stream.next().await.is_none());
         });
         worker.await.unwrap();
-        let sent = server.await.unwrap();
+        let (_, sent) = server.await.unwrap();
         let events = sink.0.lock();
         let request = events
             .iter()
@@ -625,7 +643,17 @@ mod tests {
         let StreamableHttpPostResponse::Sse(mut stream, _) = response else {
             panic!("expected SSE")
         };
-        assert!(stream.next().await.unwrap().is_err());
+        let error = stream.next().await.unwrap().unwrap_err();
+        let SseError::Body(source) = error else {
+            panic!("expected event limit body error")
+        };
+        let source = source
+            .downcast_ref::<std::io::Error>()
+            .expect("event limit must retain its original I/O error source");
+        assert_eq!(
+            source.to_string(),
+            "SSE event exceeded the maximum size of 4 bytes"
+        );
         assert!(stream.next().await.is_none());
         assert!(cancelled.load(Ordering::Acquire));
         // rmcp 可能在观察到取消前立即重连；必须在打开新 socket 前拒绝。
@@ -639,6 +667,108 @@ mod tests {
         .expect("fatal reconnect must resolve without waiting for HTTP");
         assert!(matches!(reconnect, Err(Error::UnexpectedServerResponse(_))));
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sse_version_boundary_preserves_metadata_empty_fields_and_blocks() {
+        let raw = b"event: superseded\nevent: endpoint\nid: resume-1\nretry: 37\ndata: /mcp?session=one\n\nid:\nevent:\ndata:\nretry: 18446744073709551615\n\nretry: 0\n\ndata: first\ndata: second\n\n";
+        let (uri, server) = fixture("200 OK", "text/event-stream", raw).await;
+        let response = Client::new(reqwest::Client::builder().no_proxy().build().unwrap())
+            .post_message(uri, ping(), None, None, HashMap::new())
+            .await
+            .unwrap();
+        let StreamableHttpPostResponse::Sse(mut stream, _) = response else {
+            panic!("expected SSE")
+        };
+        let endpoint = stream.next().await.unwrap().unwrap();
+        assert_eq!(endpoint.event.as_deref(), Some("endpoint"));
+        assert_eq!(endpoint.id.as_deref(), Some("resume-1"));
+        assert_eq!(endpoint.retry, Some(37));
+        assert_eq!(endpoint.data.as_deref(), Some("/mcp?session=one"));
+        let empty = stream.next().await.unwrap().unwrap();
+        assert_eq!(empty.event.as_deref(), Some(""));
+        assert_eq!(empty.id.as_deref(), Some(""));
+        assert_eq!(empty.retry, Some(u64::MAX));
+        assert_eq!(empty.data.as_deref(), Some(""));
+        let metadata = stream.next().await.unwrap().unwrap();
+        assert_eq!(metadata.retry, Some(0));
+        assert_eq!(metadata.event, None);
+        assert_eq!(metadata.id, None);
+        assert_eq!(metadata.data, None);
+        let message = stream.next().await.unwrap().unwrap();
+        assert_eq!(message.data.as_deref(), Some("first\nsecond"));
+        assert_eq!(message.event, None);
+        assert_eq!(message.id, None);
+        assert_eq!(message.retry, None);
+        assert!(stream.next().await.is_none());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn malformed_sse_ends_once_without_cancelling_captured_reconnect() {
+        let (uri, server) = fixture("200 OK", "text/event-stream", b"data: \xff\n\n").await;
+        let sink = Sink::default();
+        let client = wire_debug::scope(Some(Capture::new(sink.clone())), async {
+            Client::new(reqwest::Client::builder().no_proxy().build().unwrap())
+        })
+        .await;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let observed = cancelled.clone();
+        client.cancel_on_event_limit(move || {
+            observed.store(true, Ordering::Release);
+        });
+        let response = client
+            .post_message(uri, ping(), None, None, HashMap::new())
+            .await
+            .unwrap();
+        let StreamableHttpPostResponse::Sse(mut stream, _) = response else {
+            panic!("expected SSE")
+        };
+        assert!(matches!(
+            stream.next().await.unwrap(),
+            Err(SseError::Utf8Parse(_))
+        ));
+        assert!(stream.next().await.is_none());
+        assert!(!cancelled.load(Ordering::Acquire));
+        server.await.unwrap();
+
+        let raw = b"id: resumed\ndata: response\n\n";
+        let (uri, server) = fixture("200 OK", "text/event-stream", raw).await;
+        let worker = tokio::spawn(async move {
+            assert!(wire_debug::current().is_none());
+            let mut stream = client
+                .get_stream(
+                    uri,
+                    Some("session-one".into()),
+                    Some("resume-1".into()),
+                    None,
+                    HashMap::new(),
+                )
+                .await
+                .unwrap();
+            let event = stream.next().await.unwrap().unwrap();
+            assert_eq!(event.id.as_deref(), Some("resumed"));
+            assert_eq!(event.data.as_deref(), Some("response"));
+            assert!(stream.next().await.is_none());
+        });
+        worker.await.unwrap();
+        let (head, body) = server.await.unwrap();
+        assert!(body.is_empty());
+        let head = String::from_utf8(head).unwrap().to_ascii_lowercase();
+        assert!(head.starts_with("get /mcp http/1.1\r\n"));
+        assert!(head.contains("\r\nlast-event-id: resume-1\r\n"));
+        assert!(head.contains("\r\nmcp-session-id: session-one\r\n"));
+        assert!(!cancelled.load(Ordering::Acquire));
+        let received = sink
+            .0
+            .lock()
+            .iter()
+            .filter(|event| {
+                event.direction == "upstream_response" && event.message_type == "body_chunk"
+            })
+            .flat_map(|event| event.payload.iter().copied())
+            .collect::<Vec<_>>();
+        assert_eq!(received, b"data: \xff\n\nid: resumed\ndata: response\n\n");
     }
 
     #[tokio::test]

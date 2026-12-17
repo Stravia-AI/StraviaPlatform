@@ -1,4 +1,4 @@
-import { apiKeyAllowsModel, apiKeyReadOnlyReason } from '#lib/connect.js'
+import { apiKeyReadOnlyReason } from '#lib/connect.js'
 import { createUuid } from '#lib/uuid.js'
 import type {
   ConsoleApiKey,
@@ -12,6 +12,7 @@ import type {
   ConsoleGeneration,
   ConsoleImageAttachment,
   ConsoleMessage,
+  ConsoleModel,
   ConsolePlatformActivityBlock,
   ConsolePlatformActivityResult,
   ConsolePlatformActivityStep,
@@ -23,7 +24,6 @@ import type {
   ConsoleTokenUsage,
   ConsoleOutputBlock,
 } from '#lib/console-chat-types.js'
-import type { Route } from '#lib/types.js'
 import type { ThinkingActivity } from '#lib/observation-activities.js'
 
 /** 隐藏普通 HTML 注释及尚未收完的流式注释；不解释 Core 私有历史语法。 */
@@ -386,8 +386,7 @@ export class ConsoleChatController {
   private conversations: ConsoleConversation[] = []
   private preferences: ConsoleChatPreferences = {}
   private apiKeys: ConsoleApiKey[] = []
-  private models: Route[] = []
-  private providers: { id: string; is_enabled: boolean }[] = []
+  private models: ConsoleModel[] = []
   private currentId: string | null = null
   private draftKey: string | null = null
   private draftModel: string | null = null
@@ -424,9 +423,9 @@ export class ConsoleChatController {
   private keys(): ConsoleApiKey[] {
     return this.apiKeys.filter((key) => !apiKeyReadOnlyReason(key, this.now()))
   }
-  private allowedModels(keyId: string | null): Route[] {
+  private allowedModels(keyId: string | null): ConsoleModel[] {
     const key = this.apiKeys.find((candidate) => candidate.id === keyId)
-    return key ? this.models.filter((model) => model.is_enabled && apiKeyAllowsModel(key, model.id)) : []
+    return key ? this.models.filter((model) => model.is_enabled) : []
   }
   readOnlyReasonFor(id: string): ConsoleReadOnlyReason | null {
     if (!this.catalogLoaded) return null
@@ -439,23 +438,10 @@ export class ConsoleChatController {
       : null
   }
   private blocker(): ConsoleChatBlocker | null {
-    if (!this.providers.length) return 'no-services'
-    if (!this.providers.some((provider) => provider.is_enabled)) return 'disabled-services'
     if (!this.models.length) return 'no-models'
-    const enabledServices = new Set(
-      this.providers.filter((provider) => provider.is_enabled).map((provider) => provider.id),
-    )
-    const connectableModels = this.models.filter(
-      (model) =>
-        model.is_enabled &&
-        model.targets.some(
-          (target) => target.enabled && target.backend_kind === 'provider' && enabledServices.has(target.provider_id),
-        ),
-    )
-    if (!connectableModels.length) return 'disabled-models'
+    if (!this.models.some((model) => model.is_enabled)) return 'disabled-models'
     if (!this.apiKeys.length) return 'no-keys'
-    if (!this.keys().some((key) => connectableModels.some((model) => apiKeyAllowsModel(key, model.id))))
-      return 'unavailable-keys'
+    if (!this.keys().length) return 'unavailable-keys'
     return null
   }
   get snapshot(): ConsoleChatSnapshot {
@@ -539,13 +525,14 @@ export class ConsoleChatController {
     })
   }
   private remember(): void {
+    const { projectId } = this.options
     const state = this.snapshot
     this.preferences = {
       ...(state.selectedKeyId ? { apiKeyId: state.selectedKeyId } : {}),
       ...(state.selectedModelId ? { modelId: state.selectedModelId } : {}),
     }
     const preferences = { ...this.preferences }
-    void this.write(() => this.options.store.savePreferences(preferences))
+    void this.write(() => this.options.store.savePreferences(preferences, projectId))
   }
   private reconcile(): void {
     const keys = this.keys()
@@ -561,6 +548,7 @@ export class ConsoleChatController {
     }
     for (const conversation of this.conversations) {
       const available = this.allowedModels(conversation.apiKeyId)
+      if (!available.length) continue
       const model = available.find((candidate) => candidate.id === conversation.selectedModelId)
       if (!model) conversation.selectedModelId = available.length === 1 ? available[0].id : ''
       const selected = available.find((candidate) => candidate.id === conversation.selectedModelId)
@@ -583,7 +571,7 @@ export class ConsoleChatController {
     this.loadError = null
     this.publish()
     await Promise.all([
-      this.options.store.load().then(
+      this.options.store.load(this.options.projectId).then(
         (loaded) => {
           this.conversations = loaded.conversations
           this.preferences = loaded.preferences
@@ -607,9 +595,8 @@ export class ConsoleChatController {
     try {
       const catalog = await this.options.catalog.read()
       if (epoch !== this.catalogEpoch) return
-      this.apiKeys = catalog.apiKeys
+      this.apiKeys = catalog.apiKeys.filter((key) => key.project_id === this.options.projectId)
       this.models = catalog.models.filter((model) => model.purpose === 'inference')
-      this.providers = catalog.providers
       this.catalogLoaded = true
       this.catalogError = null
       this.reconcile()
@@ -651,7 +638,7 @@ export class ConsoleChatController {
   selectModel(id: string | null): void {
     const current = this.current()
     if (this.currentId !== null && !current) return
-    if (this.clearing || (current && this.deleting.has(current.id))) return
+    if (this.clearing || (current && (this.deleting.has(current.id) || this.readOnlyReasonFor(current.id)))) return
     this.inputError = null
     const available = this.allowedModels(current?.apiKeyId ?? this.draftKey)
     const selected = available.find((model) => model.id === id)
@@ -676,14 +663,14 @@ export class ConsoleChatController {
   selectThinking(selection: ConsoleThinkingSelection): void {
     if (selection !== 'default' && !this.snapshot.thinkingLevels.includes(selection)) return
     const current = this.current()
-    if (this.clearing || (current && this.deleting.has(current.id))) return
+    if (this.clearing || (current && (this.deleting.has(current.id) || this.readOnlyReasonFor(current.id)))) return
     if (current) {
       current.thinkingSelection = selection
       void this.save(current)
     } else if (this.currentId === null) this.draftThinking = selection
     this.publish()
   }
-  private reasoning(model: Route, selection: ConsoleThinkingSelection): ConsoleResponsesRequest['reasoning'] {
+  private reasoning(model: ConsoleModel, selection: ConsoleThinkingSelection): ConsoleResponsesRequest['reasoning'] {
     const effort = selection === 'default' ? model.default_thinking_level : selection
     return { summary: 'auto', ...(effort ? { effort: effort === 'off' ? 'none' : effort } : {}) }
   }
@@ -700,7 +687,11 @@ export class ConsoleChatController {
           !this.readOnlyReasonFor(conversation.id)))
     )
   }
-  private imagesCompatible(model: Route, messages: ConsoleMessage[], images: ConsoleImageAttachment[] = []): boolean {
+  private imagesCompatible(
+    model: ConsoleModel,
+    messages: ConsoleMessage[],
+    images: ConsoleImageAttachment[] = [],
+  ): boolean {
     this.inputError = null
     if (
       model.supports_image_input === true ||
@@ -752,6 +743,7 @@ export class ConsoleChatController {
         id: this.id(),
         title,
         titleSource: 'fallback',
+        projectId: this.options.projectId,
         apiKeyId: key.id,
         apiKeyName: key.name,
         selectedModelId: model.id,
@@ -849,15 +841,14 @@ export class ConsoleChatController {
     if (last?.role !== 'assistant' || last.status !== 'failed') return
     const model = this.allowedModels(conversation.apiKeyId).find((candidate) => candidate.model_id === last.routeId)
     if (!model || !this.imagesCompatible(model, conversation.messages)) return
+    const replacement = conversation.messages.slice(0, -1)
     const request: ConsoleResponsesRequest = {
       model: last.routeId,
       stream: true,
-      input: replay(conversation.messages.slice(0, -1)),
+      input: replay(replacement),
       reasoning: last.requestReasoning ?? this.reasoning(model, last.thinkingLevel),
     }
-    const previousMessages = [...conversation.messages]
-    conversation.messages.pop()
-    const result = await this.generate(conversation, request, last.thinkingLevel, previousMessages)
+    const result = await this.generate(conversation, request, last.thinkingLevel, conversation.messages, replacement)
     if (result) this.triggerAutoTitle(conversation)
   }
   async regenerate(): Promise<void> {
@@ -869,18 +860,18 @@ export class ConsoleChatController {
     const last = conversation.messages.at(-1)
     const model = this.snapshot.modelCandidates.find((candidate) => candidate.id === conversation.selectedModelId)
     if (last?.role !== 'assistant' || !model || !this.imagesCompatible(model, conversation.messages)) return
-    const previousMessages = [...conversation.messages]
-    conversation.messages.pop()
+    const replacement = conversation.messages.slice(0, -1)
     const result = await this.generate(
       conversation,
       {
         model: model.model_id,
         stream: true,
-        input: replay(conversation.messages),
+        input: replay(replacement),
         reasoning: this.reasoning(model, conversation.thinkingSelection),
       },
       conversation.thinkingSelection,
-      previousMessages,
+      conversation.messages,
+      replacement,
     )
     if (result) this.triggerAutoTitle(conversation)
   }
@@ -902,18 +893,19 @@ export class ConsoleChatController {
     const model = this.snapshot.modelCandidates.find((candidate) => candidate.id === conversation.selectedModelId)
     const kept = conversation.messages.slice(0, index)
     if (!model || !this.imagesCompatible(model, kept, original.images)) return false
-    const previousMessages = [...conversation.messages]
-    conversation.messages = [...kept, { ...original, id: this.id(), text, createdAt: this.time() }]
+    const replacement = kept
+    replacement.push({ ...original, id: this.id(), text, createdAt: this.time() })
     const result = await this.generate(
       conversation,
       {
         model: model.model_id,
         stream: true,
-        input: replay(conversation.messages),
+        input: replay(replacement),
         reasoning: this.reasoning(model, conversation.thinkingSelection),
       },
       conversation.thinkingSelection,
-      previousMessages,
+      conversation.messages,
+      replacement,
     )
     if (result) this.triggerAutoTitle(conversation)
     return result
@@ -923,6 +915,7 @@ export class ConsoleChatController {
     request: ConsoleResponsesRequest,
     selection: ConsoleThinkingSelection,
     previousMessages: ConsoleMessage[],
+    replacement?: ConsoleMessage[],
   ): Promise<boolean> {
     const previousUpdatedAt = conversation.updatedAt
     const message: ConsoleAssistantMessage = {
@@ -944,9 +937,27 @@ export class ConsoleChatController {
       reasoningItems: new Map(),
       outputBlocks: new Map(),
     }
+    const alive = () => this.active.get(conversation.id) === active && this.conversations.includes(conversation)
+    // Edits, retries and regenerations replace saved history. Keep the original visible and
+    // checkpointable until the project-scoped key lookup succeeds, even on stop/pagehide.
+    let verifiedKey: string | undefined
+    this.active.set(conversation.id, active)
+    if (replacement) {
+      this.publish()
+      try {
+        verifiedKey = await this.options.catalog.revealKey(conversation.apiKeyId)
+      } catch (error) {
+        if (!alive()) return false
+        this.active.delete(conversation.id)
+        this.inputError = chatError(error)
+        await this.refreshCatalog()
+        return false
+      }
+      if (!alive()) return false
+      conversation.messages = replacement
+    }
     conversation.messages.push(message)
     conversation.updatedAt = this.time()
-    this.active.set(conversation.id, active)
     this.publish()
     if (!(await this.save(conversation))) {
       if (this.active.get(conversation.id) === active) {
@@ -957,11 +968,10 @@ export class ConsoleChatController {
       }
       return false
     }
-    const alive = () => this.active.get(conversation.id) === active && this.conversations.includes(conversation)
     const elapsed = () => Math.max(0, this.now() - Date.parse(message.createdAt))
     try {
       if (!alive()) return false
-      const apiKey = await this.options.catalog.revealKey(conversation.apiKeyId)
+      const apiKey = verifiedKey ?? (await this.options.catalog.revealKey(conversation.apiKeyId))
       if (!alive()) return false
       let terminal = false
       for await (const event of this.options.transport.stream({ apiKey, request, signal: active.abort.signal })) {
@@ -1049,6 +1059,7 @@ export class ConsoleChatController {
         if (
           message.error.status === 401 ||
           message.error.status === 403 ||
+          message.error.status === 404 ||
           [
             'invalid_api_key',
             'authentication_error',
@@ -1110,6 +1121,7 @@ export class ConsoleChatController {
     this.publish()
   }
   async delete(id: string): Promise<void> {
+    if (!this.conversations.some((item) => item.id === id)) return
     this.deleting.add(id)
     try {
       await this.stop(id)
@@ -1125,7 +1137,8 @@ export class ConsoleChatController {
     this.clearing = true
     try {
       await this.stopAll()
-      if (!(await this.write(() => this.options.store.clearConversations()))) throw this.storageError
+      if (!(await this.write(() => this.options.store.clearConversations(this.conversations.map((item) => item.id)))))
+        throw this.storageError
       this.conversations = []
       this.newConversation()
     } finally {

@@ -100,8 +100,17 @@ const installed: PluginSummary = {
   affected_bindings: [],
   pending_update: null,
 }
+const official: PluginSourceSummary = {
+  ...source,
+  id: 'official',
+  repository_id: 1350654373,
+  repository: 'Stravia-AI/StraviaPlatform',
+  url: 'https://github.com/Stravia-AI/StraviaPlatform',
+  official: true,
+}
 function view(update = false): MarketplaceView {
   return {
+    auto_updates: [],
     sources: [source],
     entries: [
       {
@@ -124,6 +133,246 @@ async function mockMarketplace(page: Page, plugins: PluginSummary[] = [], update
   await page.route('**/api/v1/plugin-marketplace/refresh', (route) => route.fulfill({ json: { data: view(update) } }))
 }
 
+async function mockSourceSwitch(
+  page: Page,
+  allowSave: (input: { auto_update?: boolean }) => Promise<boolean> = () => Promise.resolve(true),
+) {
+  let current: PluginSourceSummary = { ...source }
+  await page.route(/\/api\/v1\/plugin-sources(?:\/community)?$/, async (route) => {
+    if (route.request().method() === 'GET') return route.fulfill({ json: { data: [current] } })
+    expect(route.request().method()).toBe('PATCH')
+    const input = route.request().postDataJSON() as { auto_update?: boolean }
+    expect(Object.keys(input)).toEqual(['auto_update'])
+    if (!(await allowSave(input))) {
+      return route.fulfill({ status: 503, json: { message: 'Source storage unavailable' } })
+    }
+    current = { ...current, auto_update: input.auto_update }
+    return route.fulfill({ json: { data: current } })
+  })
+}
+
+const autoUpdateSwitch = (page: Page) =>
+  page.getByRole('dialog').getByRole('switch', { name: 'Auto-update', exact: true })
+
+test('automatic-update switch defaults off for each source and persists through the plugin sources sheet', async ({
+  page,
+}) => {
+  await mockMarketplace(page)
+  const { promise: pending, resolve: finishSave } = Promise.withResolvers<void>()
+  const saves: boolean[] = []
+  await mockSourceSwitch(page, async (input) => {
+    saves.push(input.auto_update!)
+    if (saves.length === 1) await pending
+    return true
+  })
+  await page.goto('/vendor-plugins')
+  await page.getByRole('button', { name: 'Plugin sources' }).click()
+  const toggle = autoUpdateSwitch(page)
+  await expect(toggle).not.toBeChecked()
+  await toggle.click()
+  // 开关只反映服务端已确认的值：保存期间不提前显示为开启。
+  await expect(toggle).toBeDisabled()
+  await expect(toggle).not.toBeChecked()
+  finishSave()
+  await expect(toggle).toBeChecked()
+  await page.reload()
+  await page.getByRole('button', { name: 'Plugin sources' }).click()
+  await expect(autoUpdateSwitch(page)).toBeChecked()
+  await autoUpdateSwitch(page).click()
+  await expect(autoUpdateSwitch(page)).not.toBeChecked()
+  expect(saves).toEqual([true, false])
+})
+
+test('automatic-update switch keeps the confirmed state after a failed save and can be retried', async ({ page }) => {
+  await mockMarketplace(page)
+  let fail = true
+  await mockSourceSwitch(page, () => Promise.resolve(!fail))
+  await page.goto('/vendor-plugins')
+  await page.getByRole('button', { name: 'Plugin sources' }).click()
+  const dialog = page.getByRole('dialog')
+  const toggle = autoUpdateSwitch(page)
+  await toggle.click()
+  await expect(dialog.getByRole('alert')).toContainText('HTTP 503')
+  await expect(toggle).toBeEnabled()
+  await expect(toggle).not.toBeChecked()
+  fail = false
+  await toggle.click()
+  await expect(toggle).toBeChecked()
+  await expect(dialog.getByRole('alert')).toHaveCount(0)
+})
+
+test('automatic-update completion refreshes the installed version without a success toast', async ({ page }) => {
+  await page.clock.install()
+  await mockMarketplace(page, [installed])
+  let current = installed
+  const catalog = view()
+  catalog.auto_updates = [
+    {
+      vendor_id: installed.vendor_id,
+      source_id: source.id,
+      installed_version: installed.version,
+      target_version: release.version,
+      state: 'preparing',
+      reason: null,
+    },
+  ]
+  await page.route('**/api/v1/vendor-plugins', (route) => route.fulfill({ json: { data: [current] } }))
+  await page.route('**/api/v1/plugin-marketplace', (route) => route.fulfill({ json: { data: catalog } }))
+  await page.goto('/vendor-plugins')
+  const row = page.getByRole('listitem').filter({ hasText: 'WorkBuddy' })
+  await expect(row).toContainText('Preparing automatic update')
+  current = { ...installed, version: release.version }
+  catalog.auto_updates[0] = {
+    ...catalog.auto_updates[0],
+    installed_version: release.version,
+    target_version: null,
+    state: 'up_to_date',
+  }
+  await page.clock.fastForward(2_100)
+  await expect(row.getByText('1.0.0', { exact: true })).toHaveCount(0)
+  await expect(row.getByLabel('Current version')).toHaveText('2.0.0')
+  await expect(row.getByText('2.0.0', { exact: true })).toHaveCount(1)
+  await expect(row).toContainText('Up to date')
+  await expect(row).not.toContainText('Preparing automatic update')
+  await expect(page.locator('[data-sonner-toast]')).toHaveCount(0)
+})
+
+for (const locale of ['en-US', 'zh-CN'] as const) {
+  test(`automatic-update switch is labeled and operable in ${locale}`, async ({ page }) => {
+    await page.setViewportSize({ width: 320, height: 900 })
+    await mockMarketplace(page)
+    await mockSourceSwitch(page)
+    await page.addInitScript((value) => localStorage.setItem('stravia-locale', value), locale)
+    await page.goto('/vendor-plugins')
+    await page.getByRole('button', { name: locale === 'en-US' ? 'Plugin sources' : '插件源' }).click()
+    const dialog = page.getByRole('dialog')
+    const toggle = dialog.getByRole('switch', { name: locale === 'en-US' ? 'Auto-update' : '自动更新', exact: true })
+    await expect(toggle).not.toBeChecked()
+    await toggle.focus()
+    await page.keyboard.press('Space')
+    await expect(toggle).toBeChecked()
+    await expect(dialog.getByRole('alert')).toHaveCount(0)
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)
+  })
+  const cases = [
+    { state: 'preparing', code: null, en: 'Preparing automatic update', zh: '正在准备自动更新' },
+    {
+      state: 'manual_required',
+      code: 'data_reset_required',
+      en: 'Needs confirmation',
+      zh: '需要人工确认',
+      enReason: /Discards connection data or interrupts active requests/,
+      zhReason: /会丢弃连接数据或中断进行中的请求/,
+    },
+    {
+      state: 'manual_required',
+      code: 'network_permission_expansion',
+      en: 'Needs confirmation',
+      zh: '需要人工确认',
+      enReason: /Requests broader outbound access/,
+      zhReason: /需要扩大出站授权/,
+    },
+    {
+      state: 'host_incompatible',
+      code: 'host_incompatible',
+      en: 'New version · Update Stravia first',
+      zh: '有新版，需先升级 Stravia',
+      enReason: /This Stravia version cannot run this plugin version/,
+      zhReason: /当前 Stravia 版本无法运行此插件版本/,
+    },
+    {
+      state: 'failed',
+      code: 'network',
+      en: 'Update failed',
+      zh: '更新失败',
+      enReason: /Could not reach the source/,
+      zhReason: /无法连接来源/,
+    },
+    {
+      state: 'failed',
+      code: 'install_failed',
+      en: 'Update failed',
+      zh: '更新失败',
+      enReason: /storage and connection settings/,
+      zhReason: /存储和连接设置/,
+    },
+  ] as const
+  for (const scenario of cases) {
+    test(`automatic-update ${scenario.state} ${scenario.code} shows blocked target instead of latest in ${locale}`, async ({
+      page,
+    }) => {
+      await mockMarketplace(page, [installed])
+      await page.addInitScript((value) => localStorage.setItem('stravia-locale', value), locale)
+      const catalog = view()
+      catalog.entries[0].latest = { ...release, version: installed.version }
+      catalog.auto_updates = [
+        {
+          vendor_id: installed.vendor_id,
+          source_id: source.id,
+          installed_version: installed.version,
+          target_version: '2.0.0',
+          state: scenario.state,
+          reason: scenario.code ? { code: scenario.code, message: 'Automatic update blocked' } : null,
+        },
+      ]
+      await page.route('**/api/v1/plugin-marketplace', (route) => route.fulfill({ json: { data: catalog } }))
+      await page.goto('/vendor-plugins')
+      const row = page.getByRole('listitem').filter({ hasText: 'WorkBuddy' })
+      await expect(row).toContainText(locale === 'en-US' ? scenario.en : scenario.zh)
+      await expect(row).toContainText(locale === 'en-US' ? 'Target version: 2.0.0' : '目标版本: 2.0.0')
+      await expect(row.getByText('1.0.0', { exact: true }).first()).toBeVisible()
+      await expect(row).not.toContainText(locale === 'en-US' ? 'Up to date' : '已是最新')
+      if ('enReason' in scenario) {
+        await expect(row).toContainText(locale === 'en-US' ? scenario.enReason : scenario.zhReason)
+      }
+      await page.getByRole('tab', { name: locale === 'en-US' ? /updates/i : '有更新' }).click()
+      await expect(row).toBeVisible()
+      await page.setViewportSize({ width: 320, height: 900 })
+      const mobile = page.getByRole('listitem').filter({ hasText: 'WorkBuddy' })
+      await expect(mobile).toContainText(locale === 'en-US' ? scenario.en : scenario.zh)
+      await expect(mobile).toContainText('2.0.0')
+    })
+  }
+}
+
+test('a target the current host cannot run leaves no manual update action', async ({ page }) => {
+  await mockMarketplace(page, [installed], true)
+  const catalog = view(true)
+  catalog.auto_updates = [
+    {
+      vendor_id: installed.vendor_id,
+      source_id: source.id,
+      installed_version: installed.version,
+      target_version: release.version,
+      state: 'host_incompatible',
+      reason: { code: 'host_incompatible', message: 'Automatic update blocked' },
+    },
+  ]
+  await page.route('**/api/v1/plugin-marketplace', (route) => route.fulfill({ json: { data: catalog } }))
+  await page.goto('/vendor-plugins')
+  const row = page.getByRole('listitem').filter({ hasText: 'WorkBuddy' })
+  await expect(row).toContainText('New version · Update Stravia first')
+  // 手动重试同一目标只会复现准入失败：行内保留状态说明，不提供注定失败的动作。
+  await expect(row.getByRole('button', { name: 'Update', exact: true })).toBeDisabled()
+  const incompatible = { ...release, vendor_id: 'legacy', display_name: 'Legacy', compatible: false }
+  catalog.entries.push(
+    { ...catalog.entries[0], vendor_id: 'legacy', latest: null, releases: [incompatible], update: null },
+    { ...catalog.entries[0], vendor_id: 'other', update: null },
+  )
+  await page.reload()
+  const legacy = page.getByRole('listitem').filter({ hasText: 'Legacy' })
+  await expect(legacy.getByRole('status')).toHaveText('Update Stravia first')
+  await expect(page.getByRole('tab', { name: 'Updates 1' })).toBeVisible()
+  await page.getByRole('button', { name: 'Filters', exact: true }).click()
+  await expect(page.getByRole('button', { name: 'Update Stravia first 2' })).toBeVisible()
+  // 目录候选与被阻塞的目标不是同一版本时，行内动作不受影响。
+  catalog.entries.splice(1)
+  catalog.entries[0].latest = { ...release, version: installed.version }
+  catalog.entries[0].update = null
+  await page.reload()
+  await expect(row.getByRole('button', { name: 'Reinstall from source', exact: true })).toBeEnabled()
+})
+
 test('marketplace browsing, search and installed filters use the cached catalog', async ({ page }) => {
   await mockMarketplace(page)
   await page.goto('/vendor-plugins')
@@ -143,15 +392,239 @@ test('marketplace browsing, search and installed filters use the cached catalog'
   await expect(page.getByText('WorkBuddy')).toHaveCount(0)
 })
 
-test('bundled plugins share the official catalog row without merging other sources', async ({ page }) => {
-  const official: PluginSourceSummary = {
-    ...source,
-    id: 'official',
-    repository_id: 1350654373,
-    repository: 'Stravia-AI/StraviaPlatform',
-    url: 'https://github.com/Stravia-AI/StraviaPlatform',
-    official: true,
+async function twoSources(page: Page) {
+  await mockMarketplace(page, [installed], true)
+  const catalog = view(true)
+  catalog.sources.push(official)
+  catalog.entries.push({ ...catalog.entries[0], source_id: official.id, update: null })
+  await page.route('**/api/v1/plugin-marketplace', (route) => route.fulfill({ json: { data: catalog } }))
+  await page.goto('/admin/vendor-plugins')
+}
+
+test('only the current plugin source compares versions; alternatives explain replacement', async ({ page }) => {
+  await twoSources(page)
+  const rows = page.getByRole('listitem').filter({ hasText: 'WorkBuddy' })
+  const current = rows.filter({ hasText: 'Current source' })
+  await expect(current.getByRole('button', { name: 'Update', exact: true })).toBeEnabled()
+  await expect(current.getByLabel('Current version')).toHaveText('1.0.0')
+  await expect(current.getByLabel('Candidate version')).toHaveText('2.0.0')
+  const candidate = rows.filter({ hasText: official.repository })
+  await expect(candidate).toContainText('Will replace example/plugins')
+  await expect(candidate).not.toContainText('1.0.0')
+  await expect(candidate.getByLabel('Candidate version')).toHaveText('2.0.0')
+  await expect(candidate.getByRole('button', { name: 'Replace source' })).toBeEnabled()
+  await expect(candidate).not.toContainText('KiB')
+  await candidate.getByRole('button', { name: 'Details' }).click()
+  const detail = page.getByRole('dialog', { name: 'WorkBuddy' })
+  await expect(detail).toContainText(official.repository)
+  await expect(detail).toContainText('1 KiB')
+})
+
+test('search and removable source filters operate inside the repository and tab', async ({ page }) => {
+  await twoSources(page)
+  const search = page.getByPlaceholder(/Search plugins/)
+  await search.fill('Ｗｏｒｋ  2.0.0')
+  const rows = page.getByRole('listitem').filter({ hasText: 'WorkBuddy' })
+  await expect(rows).toHaveCount(2)
+  await page.getByRole('button', { name: 'Filters' }).click()
+  await page.getByRole('button', { name: 'Official source 1' }).click()
+  await page.getByRole('button', { name: 'View results (1)' }).click()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await expect(rows).toHaveCount(1)
+  await expect(rows).toContainText('Will replace example/plugins')
+  await page.getByRole('button', { name: 'Official source 1' }).click()
+  await expect(rows).toHaveCount(2)
+  await search.fill('work EXAMPLE')
+  await expect(rows).toHaveCount(1)
+  await expect(rows).toContainText('Current source')
+  await page.getByRole('combobox', { name: 'All sources' }).click()
+  await page.getByRole('option', { name: official.repository }).click()
+  await expect(rows).toHaveCount(1)
+  await expect(rows).toContainText('Will replace example/plugins')
+  await expect(page.getByRole('tab', { name: 'Updates 0' })).toBeVisible()
+  await search.fill('not-a-match')
+  await page.getByRole('button', { name: 'Clear search and filters' }).click()
+  await expect(rows).toHaveCount(1)
+  await expect(rows).toContainText(official.repository)
+  await page.getByRole('tab', { name: 'Installed' }).click()
+  await expect(rows).toHaveCount(0)
+  await page.getByRole('tab', { name: 'Updates' }).click()
+  await expect(rows).toHaveCount(0)
+})
+
+test('version status intersects source type and keyboard replacement stops at review', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 780 })
+  const previous = { ...origin, repository: 'example/' + 'unbroken'.repeat(12) }
+  await mockMarketplace(page, [{ ...installed, origin: previous }], true)
+  const catalog = view(true)
+  catalog.sources[0] = { ...source, repository: previous.repository }
+  catalog.sources.push(official)
+  catalog.entries.push({ ...catalog.entries[0], source_id: official.id, update: null })
+  await page.route('**/api/v1/plugin-marketplace', (route) => route.fulfill({ json: { data: catalog } }))
+  let confirmed = false
+  await page.route('**/api/v1/vendor-plugins/confirm', (route) => {
+    confirmed = true
+    return route.abort()
+  })
+  await page.route('**/api/v1/plugin-marketplace/preview-install', (route) => {
+    expect(route.request().postDataJSON()).toMatchObject({
+      source_id: official.id,
+      vendor_id: installed.vendor_id,
+      version: release.version,
+    })
+    const next = {
+      ...preview,
+      origin: {
+        ...origin,
+        source_id: official.id,
+        repository: official.repository,
+        repository_id: official.repository_id,
+      },
+      previous_origin: previous,
+      previous_version: installed.version,
+    }
+    return route.fulfill({
+      contentType: 'text/event-stream',
+      body: `event: preview\ndata: ${JSON.stringify(next)}\n\n`,
+    })
+  })
+  await page.goto('/admin/vendor-plugins')
+  const menu = page.getByRole('button', { name: 'More actions' })
+  await menu.press('Enter')
+  await expect(page.getByRole('menuitem', { name: 'Import a plugin' })).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(menu).toBeFocused()
+  const filters = page.getByRole('button', { name: 'Filters', exact: true })
+  await filters.click()
+  const panel = page.getByRole('dialog')
+  await panel.getByRole('button', { name: 'Available 1', exact: true }).click()
+  await expect(panel.getByRole('button', { name: 'Other source 0' })).toBeDisabled()
+  await panel.getByRole('button', { name: 'Official source 1' }).click()
+  await panel.getByRole('button', { name: 'View results (1)' }).click()
+  await expect(panel).toHaveCount(0)
+  await expect(filters).toBeFocused()
+  const row = page.getByRole('listitem').filter({ hasText: 'WorkBuddy' })
+  const impact = row.getByText('Will replace ' + previous.repository)
+  const replace = row.getByRole('button', { name: 'Replace source' })
+  await expect(impact).toBeVisible()
+  const bounds = await impact.boundingBox()
+  expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(320)
+  expect(bounds!.y + bounds!.height).toBeLessThanOrEqual((await replace.boundingBox())!.y)
+  await replace.press('Enter')
+  await expect(panel).toContainText(previous.repository)
+  await expect(panel).toContainText(official.repository)
+  await expect(panel.getByRole('button', { name: 'Cancel' })).toBeFocused()
+  await page.keyboard.press('Enter')
+  await expect(panel).toHaveCount(0)
+  expect(confirmed).toBe(false)
+})
+
+test('a repository candidate names the filtered-out local installation it replaces', async ({ page }) => {
+  await mockMarketplace(page, [{ ...installed, origin: null, source: 'local' }])
+  await page.goto('/vendor-plugins')
+  await page.getByRole('combobox', { name: /source/i }).click()
+  await page.getByRole('option', { name: source.repository }).click()
+  const candidate = page.getByRole('listitem').filter({ hasText: 'WorkBuddy' })
+  await expect(candidate).toContainText('Will replace Local')
+  await expect(candidate.getByRole('button', { name: 'Replace source' })).toBeEnabled()
+})
+
+test('local and official copies share one installed row without silently changing origin', async ({ page }) => {
+  const local = { ...installed, source: 'local' as const, origin: null, version: release.version }
+  await mockMarketplace(page, [local])
+  const catalog = view()
+  catalog.sources = [official]
+  catalog.entries[0].source_id = official.id
+  await page.route('**/api/v1/plugin-marketplace', (route) => route.fulfill({ json: { data: catalog } }))
+  await page.route('**/api/v1/plugin-marketplace/preview-install', (route) => {
+    expect(route.request().postDataJSON()).toMatchObject({
+      source_id: official.id,
+      vendor_id: local.vendor_id,
+      version: local.version,
+    })
+    const next = {
+      ...preview,
+      previous_version: local.version,
+      origin: {
+        ...origin,
+        source_id: official.id,
+        repository: official.repository,
+        repository_id: official.repository_id,
+      },
+    }
+    return route.fulfill({
+      contentType: 'text/event-stream',
+      body: `event: preview\ndata: ${JSON.stringify(next)}\n\n`,
+    })
+  })
+  await page.goto('/admin/vendor-plugins')
+  const row = page.getByRole('listitem').filter({ hasText: local.name })
+  await expect(row).toHaveCount(1)
+  await expect(row).toContainText(official.repository)
+  await expect(row.getByText('Local', { exact: true })).toBeVisible()
+  await expect(row.getByText('Installed', { exact: true })).toBeVisible()
+  await expect(row.getByText(local.version, { exact: true })).toHaveCount(1)
+  await expect(row).not.toContainText('Current source')
+  await page.getByRole('tab', { name: /updates/i }).click()
+  await expect(row).toHaveCount(0)
+  await page.getByRole('tab', { name: 'Installed' }).click()
+  await page.getByPlaceholder(/Search plugins/).fill('local')
+  await page.setViewportSize({ width: 320, height: 700 })
+  await row.getByRole('button', { name: 'Details' }).click()
+  const dialog = page.getByRole('dialog')
+  await expect(dialog).toContainText('Local file; publisher not verified.')
+  await dialog.getByRole('button', { name: 'Close' }).click()
+  await row.getByRole('button', { name: 'Replace source' }).click()
+  await expect(dialog).toContainText(official.repository)
+  await expect(dialog).toContainText('Local')
+  await dialog.getByRole('button', { name: 'Cancel' }).click()
+  await expect(row.getByText('Local', { exact: true })).toBeVisible()
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(0)
+})
+
+test('host-blocked updates align with local and bundled rows regardless of their actions', async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem('stravia-locale', 'zh-CN'))
+  const bundled = { ...installed, source: 'builtin' as const, origin: null, builtin_version: installed.version }
+  const local = {
+    ...bundled,
+    vendor_id: 'local',
+    name: 'Local plugin',
+    source: 'local' as const,
+    builtin_version: null,
   }
+  const base = { ...bundled, vendor_id: 'base', name: 'Stravia Base Providers' }
+  await mockMarketplace(page, [bundled, local, base])
+  const catalog = view()
+  catalog.sources = [official]
+  catalog.entries = [bundled, local].map(({ vendor_id, name, version }) => {
+    const newest = { ...release, vendor_id, display_name: name, compatible: false }
+    const latest = { ...release, vendor_id, display_name: name, version }
+    return { ...catalog.entries[0], source_id: official.id, vendor_id, releases: [newest, latest], latest }
+  })
+  await page.route('**/api/v1/plugin-marketplace', (route) => route.fulfill({ json: { data: catalog } }))
+  await page.goto('/vendor-plugins')
+  const rows = page.getByRole('list', { name: '供应商插件' }).getByRole('listitem')
+  await expect(rows).toHaveCount(3)
+  await page.evaluate(() => document.fonts.ready)
+  for (const width of [1440, 640, 320]) {
+    await page.setViewportSize({ width, height: 900 })
+    const positions = await rows
+      .getByRole('status')
+      .or(rows.getByLabel('当前版本'))
+      .evaluateAll((cells) => cells.map((cell) => cell.getBoundingClientRect().x))
+    expect(positions).toHaveLength(6)
+    expect(new Set(positions).size).toBe(1)
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
+  }
+  await expect(rows.getByText('有新版，需先升级 Stravia')).toHaveCount(2)
+  await expect(rows.filter({ hasText: base.name }).getByRole('status')).toHaveText('已安装')
+  await page.getByRole('tab', { name: '有更新 2' }).click()
+  await expect(rows).toHaveCount(2)
+  await expect(rows.getByRole('button', { name: '从来源重新安装' })).toBeEnabled()
+  await expect(rows.getByRole('button', { name: '替换来源' })).toBeEnabled()
+})
+
+test('bundled plugins share the official catalog row without merging other sources', async ({ page }) => {
   const catalog = view()
   catalog.sources.push(official)
   catalog.entries.push({ ...catalog.entries[0], source_id: official.id })
@@ -163,15 +636,19 @@ test('bundled plugins share the official catalog row without merging other sourc
   await page.route('**/api/v1/plugin-marketplace/refresh', (route) => route.fulfill({ json: { data: catalog } }))
 
   await page.goto('/vendor-plugins')
-  const rows = page.getByRole('row').filter({ hasText: 'WorkBuddy' })
+  const rows = page.getByRole('listitem').filter({ hasText: 'WorkBuddy' })
   await expect(rows).toHaveCount(2)
   const officialRow = rows.filter({ hasText: 'Official' })
   await expect(officialRow).toContainText('Bundled')
-  await expect(officialRow.getByRole('cell', { name: '1.0.0', exact: true })).toBeVisible()
+  await expect(officialRow.getByLabel('Current version')).toHaveText('1.0.0')
   await expect(officialRow).toContainText('2.0.0')
   await expect(officialRow.getByText('Installed', { exact: true })).toBeVisible()
   await expect(officialRow.getByRole('button', { name: 'Reinstall from source' })).toBeEnabled()
-  await expect(rows.filter({ hasText: 'example/plugins' })).not.toContainText('1.0.0')
+  const alternative = rows.filter({ hasText: 'example/plugins' })
+  await expect(alternative).not.toContainText('1.0.0')
+  await expect(alternative).toContainText('Will replace Bundled')
+  await expect(alternative.getByRole('button', { name: 'Replace source' })).toBeEnabled()
+  await expect(officialRow).not.toContainText('Will replace')
 
   await page.getByRole('tab', { name: 'Installed' }).click()
   await expect(rows).toHaveCount(1)

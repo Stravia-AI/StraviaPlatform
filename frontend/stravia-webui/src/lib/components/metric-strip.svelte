@@ -22,15 +22,17 @@ let { metrics = [], label, loading = false, loadingLabel, placeholderCount = 6 }
 <div class="route-metric-strip" aria-label={loading ? loadingLabel : label} aria-busy={loading}>
   {#if loading}
     {#each Array(placeholderCount) as _, index (index)}
-      <div class="route-metric-strip__item"><Skeleton class="h-4 w-24" /><Skeleton class="mt-2 h-7 w-20" /></div>
+      <div class="route-metric-strip__item">
+        <Skeleton class="h-5 w-24 max-w-full" /><Skeleton class="mt-1 h-6 w-20 max-w-full" />
+      </div>
     {/each}
   {:else}
     {#each metrics as metric (metric.label)}
       <div class="route-metric-strip__item">
-        <p class="text-xs leading-4 font-medium text-muted-foreground">{metric.label}</p>
+        <p class="text-sm leading-5 font-medium text-muted-foreground">{metric.label}</p>
         <p
           class={[
-            'font-technical mt-1 text-lg leading-6 font-medium tabular-nums sm:text-xl',
+            'font-technical mt-1 text-lg leading-6 font-medium tabular-nums',
             metric.tone === 'error' && 'text-destructive',
           ]}>
           {metric.value}

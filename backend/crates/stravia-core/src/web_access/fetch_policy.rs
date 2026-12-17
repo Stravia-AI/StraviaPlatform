@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 pub struct PublicReadFetchPolicyRequest<'a> {
     pub url: &'a str,
     pub api_key_id: &'a str,
+    pub project_id: &'a str,
 }
 
 /// Neutral routing decision returned by [`PublicReadFetchPolicyHook`].

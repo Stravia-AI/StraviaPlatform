@@ -29,6 +29,9 @@ use super::lifecycle::VendorOperation;
 use super::permissions::NetworkPolicy;
 use crate::outbound_proxy::ResolvedOutboundProxy;
 
+#[cfg(any(test, feature = "test-support"))]
+pub mod shape;
+#[cfg(not(any(test, feature = "test-support")))]
 pub(crate) mod shape;
 use shape::ShapeRegistry;
 pub(crate) mod cookies;
@@ -303,6 +306,19 @@ struct WireDiagnostic<'a> {
     url: &'a Url,
     status_code: Option<u16>,
     headers: Option<&'a [Field]>,
+}
+
+pub(crate) fn is_sensitive_header_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "authorization" | "proxy-authorization" | "cookie" | "set-cookie"
+    ) || lower.contains("token")
+        || lower.contains("secret")
+        || lower.contains("api-key")
+        || lower.contains("api_key")
+        || (lower.ends_with("-key") && lower != "idempotency-key")
+        || lower.starts_with("x-auth-")
 }
 
 impl VendorNetwork {
@@ -640,17 +656,7 @@ impl VendorNetwork {
         let secrets: Vec<&str> = headers
             .iter()
             .filter_map(|field| {
-                let name = field.name.to_ascii_lowercase();
-                let sensitive = matches!(
-                    name.as_str(),
-                    "authorization" | "proxy-authorization" | "cookie" | "set-cookie"
-                ) || name.contains("token")
-                    || name.contains("secret")
-                    || name.contains("api-key")
-                    || name.contains("api_key")
-                    || name.ends_with("-key")
-                    || name.starts_with("x-auth-");
-                sensitive
+                is_sensitive_header_name(&field.name)
                     .then(|| std::str::from_utf8(&field.bytes).ok())
                     .flatten()
                     .filter(|value| !value.is_empty())
@@ -882,7 +888,15 @@ impl VendorNetwork {
         )
         .map_err(|error| HostFailure::new(ErrorKind::Invalid, error))?;
         let network = self.clone();
-        let sending = network.clone();
+        let mut sending = network.clone();
+        // 可选的后续 GET 仍逐次准入、扣额；只隔离失败槽，不能覆盖主请求的准入结果。
+        if method == Method::GET
+            && option(&options, net::keys::HTTP_OPTIONAL) == Some("true")
+            && let Some(admission) = &mut sending.send_admission
+            && admission.sent.load(Ordering::Acquire)
+        {
+            admission.failure = Default::default();
+        }
         let task = tokio::spawn(
             async move {
                 let raw_body = tokio::select! {
@@ -915,9 +929,21 @@ impl VendorNetwork {
                     fields::finish_http(&mut headers, body.len(), shape)
                         .map_err(|error| HostFailure::new(ErrorKind::Invalid, error))?;
                 }
-                sending
-                    .send_http(method, url, headers, body, options, route)
-                    .await
+                let timeout = option(&options, net::keys::HTTP_HEADERS_TIMEOUT).map(|value| {
+                    Duration::from_millis(value.parse().expect("validated header timeout"))
+                });
+                let send = sending.send_http(method, url, headers, body, options, route);
+                match timeout {
+                    Some(limit) => tokio::time::timeout(limit, send).await.map_err(|_| {
+                        HostFailure::upstream(
+                            Some(AiErrorKind::Timeout),
+                            None,
+                            None,
+                            "HTTP response headers timed out",
+                        )
+                    })?,
+                    None => send.await,
+                }
             }
             .in_current_span(),
         );
@@ -1010,7 +1036,9 @@ impl VendorNetwork {
                 },
                 || Value::Null,
             );
-            if !matches!(status, 301 | 302 | 303 | 307 | 308) {
+            if !matches!(status, 301 | 302 | 303 | 307 | 308)
+                || option(&options, net::keys::HTTP_REDIRECT) == Some("manual")
+            {
                 return self
                     .finish_http_response(response, url, method.as_str(), &options)
                     .await;

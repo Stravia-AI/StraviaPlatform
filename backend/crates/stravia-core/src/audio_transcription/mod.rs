@@ -38,9 +38,9 @@ use crate::proxy::security::{ClientCredential, Security};
 use crate::router::selection::RouteSelector;
 use crate::router::selector::{AttemptFailureDisposition, selected_target_key};
 use crate::rpm::RootRequest;
-use crate::worker::crypto::new_uuid_v7;
-use crate::worker::transfers::{IssueDownloadGrantRequest, IssueUploadGrantRequest};
-use crate::worker::types::DownloadTransferSource;
+use stravia_worker::crypto::new_uuid_v7;
+use stravia_worker::transfers::{IssueDownloadGrantRequest, IssueUploadGrantRequest};
+use stravia_worker::types::DownloadTransferSource;
 
 pub use container::{
     AudioSniffError, MAX_AUDIO_TRANSCRIPTION_BYTES, SniffedAudio, SttAudioContainer,
@@ -64,8 +64,8 @@ const TEMP_UPLOAD_ARTIFACT_RETENTION: Duration = Duration::from_secs(300);
 /// and revocation of every issued Worker transfer grant on ALL terminal paths
 /// (success, error, failover exhaustion, cancel, or drop).
 struct TranscriptionCleanupGuard {
-    transfer_service: crate::worker::WorkerTransferService,
-    ephemeral_store: crate::worker::EphemeralTransferStore,
+    transfer_service: stravia_worker::WorkerTransferService,
+    ephemeral_store: stravia_worker::EphemeralTransferStore,
     ephemeral_key: Option<String>,
     dispatched_tasks: Vec<(String, String)>,
     cleaned: bool,
@@ -309,6 +309,12 @@ fn map_gateway_auth_error(err: GatewayError) -> AudioTranscriptionError {
             code: "unauthorized",
             message: err.to_string(),
         },
+        GatewayError::Forbidden {
+            reason: crate::error::AccessDenial::ProjectDisabled,
+        } => AudioTranscriptionError::Forbidden {
+            code: "project_disabled",
+            message: "Project disabled".to_owned(),
+        },
         GatewayError::Forbidden { .. } => AudioTranscriptionError::Forbidden {
             code: "forbidden",
             message: err.to_string(),
@@ -320,9 +326,21 @@ fn map_gateway_auth_error(err: GatewayError) -> AudioTranscriptionError {
                 retry_after_secs: Some(retry_after_secs),
             }
         }
+        GatewayError::ProjectRpmExceeded { retry_after_secs } => {
+            AudioTranscriptionError::RateLimited {
+                code: "STRAVIA_PROJECT_RPM_LIMIT",
+                message: "Project RPM limit exceeded.".to_owned(),
+                retry_after_secs: Some(retry_after_secs),
+            }
+        }
         GatewayError::ApiKeySpendLimitReached => AudioTranscriptionError::RateLimited {
             code: "STRAVIA_SPEND_LIMIT",
             message: "API key spend limit reached.".to_owned(),
+            retry_after_secs: None,
+        },
+        GatewayError::ProjectSpendLimitReached => AudioTranscriptionError::RateLimited {
+            code: "STRAVIA_PROJECT_SPEND_LIMIT",
+            message: "Project spend limit reached.".to_owned(),
             retry_after_secs: None,
         },
         other => AudioTranscriptionError::Internal(other.to_string()),
@@ -623,13 +641,17 @@ pub async fn execute_gateway_transcription(
     };
     let principal = authenticated.principal;
     let api_key_name = authenticated.api_key_name;
+    let project_id = authenticated.project_id;
+    let project_name = authenticated.project_name;
     ingress_observer.set_authenticated_source(principal.api_key_id(), &api_key_name);
+    ingress_observer.set_authenticated_project(&project_id, &project_name);
 
     // 3. PolicyResolver
     let execution_policy = match gateway
         .policy_resolver
         .resolve(&crate::policy::PolicyRequestContext::inference(
             principal.api_key_id(),
+            &project_id,
             &request.fields.model,
         ))
         .await
@@ -696,18 +718,28 @@ pub async fn execute_gateway_transcription(
         );
     }
 
-    // 5. SpendLimit & API Key Root RPM
+    // 5. SpendLimit & Dual-Layer Root RPM
     let rpm_limit = execution_policy.tighten_rpm_limit(authenticated.rpm_limit);
     let spend_limit_nanos = execution_policy.tighten_spend_limit(authenticated.spend_limit_nanos);
 
     if let Err(err) = gateway
-        .check_api_key_spend_limit(principal.api_key_id(), spend_limit_nanos)
+        .check_dual_spend_limits(
+            &project_id,
+            authenticated.project_spend_limit_nanos,
+            principal.api_key_id(),
+            spend_limit_nanos,
+        )
         .await
     {
         reject_early!("admission", map_gateway_auth_error(err));
     }
 
-    if let Err(err) = gateway.principal_admission.acquire(&principal, rpm_limit) {
+    if let Err(err) = gateway.acquire_dual_rpm(
+        &project_id,
+        authenticated.project_rpm_limit,
+        &principal,
+        rpm_limit,
+    ) {
         reject_early!("admission", map_gateway_auth_error(err));
     }
 

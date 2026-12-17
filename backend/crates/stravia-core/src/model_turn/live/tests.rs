@@ -722,6 +722,35 @@ fn vendor_invalid_request_preserves_upstream_429_diagnostic_and_maps_client_400(
 }
 
 #[test]
+fn policy_rejection_respects_authentication_and_native_error_status() {
+    use stravia_runtime_contract::protocol::ir::{AiError, AiErrorKind, AiStreamDelta};
+
+    let failure = |status, preserve| {
+        super::stream_delta_failure(
+            &AiStreamDelta::StreamError {
+                error: AiError::new(AiErrorKind::ContentFiltered, "policy rejection")
+                    .with_status(status)
+                    .with_raw(serde_json::json!({"error":{"code":"cyber_policy"}})),
+            },
+            preserve,
+        )
+    };
+    let auth = failure(401, false);
+    assert_eq!(auth.error.code, "provider_auth_error");
+    assert!(!super::request_level_failure(&auth));
+    let native = failure(403, true);
+    assert_eq!(native.error.upstream_status, Some(403));
+    assert_eq!(
+        native.error.upstream_body.unwrap()["error"]["code"],
+        "cyber_policy"
+    );
+    let ordinary = failure(403, false);
+    assert_eq!(ordinary.diagnostic.status_code, Some(403));
+    assert_eq!(ordinary.error.upstream_status, Some(400));
+    assert!(!super::attempt_failure_retryable(&ordinary));
+}
+
+#[test]
 fn attempt_failure_retryable_matches_routing_classification() {
     let invalid_400 = super::AttemptFailure::upstream(
         stravia_runtime_contract::protocol::ir::AiErrorKind::InvalidRequest,

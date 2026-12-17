@@ -30,6 +30,8 @@ export interface PluginSourceSummary {
   trust_revision: number
   enabled: boolean
   include_prerelease: boolean
+  /** Per-source switch for automatic same-source updates; absent when off. */
+  auto_update?: boolean
   mirrored: boolean | null
   checked_at: number | null
   succeeded_at: number | null
@@ -84,7 +86,18 @@ export interface MarketplaceEntry {
   update: MarketplaceRelease | null
 }
 
+/** Latest automatic-update evaluation; a blocked higher target is not up to date. */
+export interface AutoUpdateStatus {
+  vendor_id: string
+  source_id: string
+  installed_version: string
+  target_version: string | null
+  state: 'up_to_date' | 'preparing' | 'manual_required' | 'host_incompatible' | 'failed'
+  reason: MarketplaceError | null
+}
+
 export interface MarketplaceView {
+  auto_updates: AutoUpdateStatus[]
   sources: PluginSourceSummary[]
   entries: MarketplaceEntry[]
   update_count: number

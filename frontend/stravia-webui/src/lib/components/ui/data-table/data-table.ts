@@ -40,6 +40,7 @@ import {
   tableFeatures,
   type Cell,
   type CellContext,
+  type Column,
   type ColumnDef,
   type ColumnFiltersState,
   type ColumnOrderState,
@@ -266,6 +267,12 @@ export const dataTableFeatures = tableFeatures({
 })
 
 export type DataTable<TData extends RowData> = SvelteTable<typeof dataTableFeatures, TData>
+/** Bind to a DataTable instance to reuse its ordering, column visibility and localized labels in an external toolbar. */
+export interface DataTableController<TData extends RowData> {
+  getTable: () => DataTable<TData>
+  columnLabel: (column: Column<typeof dataTableFeatures, TData, unknown>) => string
+  sortAriaLabel: (column: Column<typeof dataTableFeatures, TData, unknown>) => string
+}
 export type DataTableColumn<TData extends RowData> = ColumnDef<typeof dataTableFeatures, TData, unknown>
 export type DataTableCell<TData extends RowData> = Cell<typeof dataTableFeatures, TData, unknown>
 export type DataTableCellContext<TData extends RowData> = CellContext<typeof dataTableFeatures, TData, unknown>

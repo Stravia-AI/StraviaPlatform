@@ -9,40 +9,22 @@ const apiKey = {
   name: 'Draft client',
   rpm_limit: null,
   is_enabled: true,
-  mcp_access_enabled: false,
+  project_id: 'default',
   transparent_injection_enabled: false,
-  transparent_injections: [],
   expires_at: null,
   created_at: '2026-08-17T00:00:00Z',
   updated_at: '2026-08-17T00:00:00Z',
-  allow_all_models: true,
-  model_ids: [],
 }
 
 async function mockApiKeys(page: Page, options: { update?: (route: Route) => Promise<void> }) {
-  await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: [] } }))
+  await page.route('**/api/v1/projects', (route) =>
+    route.fulfill({ json: { data: [{ id: 'default', name: 'Default project', is_default: true }] } }),
+  )
   await page.route('**/api/v1/api-keys', (route) => route.fulfill({ json: { data: [apiKey] } }))
   await page.route('**/api/v1/api-keys/key-draft', async (route) => {
     if (options.update) await options.update(route)
     else await route.fulfill({ json: { data: apiKey } })
   })
-  await page.route('**/api/v1/web-search/config', (route) => route.fulfill({ json: { data: { enabled: false } } }))
-  await page.route('**/api/v1/media-understanding', (route) =>
-    route.fulfill({ json: { data: { image: { enabled: false }, audio: { enabled: false } } } }),
-  )
-  await page.route('**/api/v1/media-generation/config', (route) =>
-    route.fulfill({
-      json: {
-        data: {
-          config: { image: { enabled: false, route_id: null }, speech: { enabled: false, route_id: null } },
-          validation: {
-            image: { valid: false, code: 'media_generation_route_missing', message: null },
-            speech: { valid: false, code: 'media_generation_route_missing', message: null },
-          },
-        },
-      },
-    }),
-  )
 }
 
 test.beforeEach(async ({ page }) => {
@@ -52,7 +34,7 @@ test.beforeEach(async ({ page }) => {
 
 async function openEditor(page: Page) {
   await page.goto('/api-keys')
-  await page.getByRole('row').filter({ hasText: 'Draft client' }).getByRole('cell').nth(1).click()
+  await page.getByRole('button', { name: 'Draft client', exact: true }).click()
   const editor = page.locator('[data-slot="sheet-content"]')
   await expect(editor.getByRole('heading', { name: 'Edit API Key' })).toBeVisible()
   return editor
@@ -109,7 +91,7 @@ test('with a draft Escape, overlay, close button and Cancel confirm before disca
   await expect(editor).toBeHidden()
 
   // 放弃后重新打开是已保存的值。
-  await page.getByRole('row').filter({ hasText: 'Draft client' }).getByRole('cell').nth(1).click()
+  await page.getByRole('button', { name: 'Draft client', exact: true }).click()
   await expect(editor.getByLabel('Name', { exact: true })).toHaveValue('Draft client')
 })
 
@@ -147,13 +129,13 @@ test('leaving the route with a draft asks first, for links and browser history',
   await expect(name).toHaveValue('Draft client')
 
   // 无草稿：直接离开。
-  await page.locator('a[href="/providers"]').first().click()
+  await page.locator('a[href="/admin/providers"]').first().click()
   await expect(page).toHaveURL(/\/providers$/)
   await page.goBack()
   await expect(page).toHaveURL(/\/api-keys\/key-draft$/)
 
   await name.fill('Renamed client')
-  await page.locator('a[href="/providers"]').first().click()
+  await page.locator('a[href="/admin/providers"]').first().click()
   await expect(discardDialog(page)).toBeVisible()
   await expect(page).toHaveURL(/\/api-keys\/key-draft$/)
   await discardDialog(page).getByRole('button', { name: 'Keep editing' }).click()

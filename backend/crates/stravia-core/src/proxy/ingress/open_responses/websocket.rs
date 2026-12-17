@@ -160,6 +160,8 @@ fn websocket_ingress(
     observer
 }
 
+/// Authenticate and validate connection-scoped headers before upgrading. Invalid
+/// plugin declarations return HTTP 400; each response.create uses the same headers.
 pub async fn handler(
     upgrade: Upgrade,
     State(gateway): State<Gateway>,
@@ -194,6 +196,14 @@ pub async fn handler(
             "authentication_error",
             *response,
         );
+    }
+
+    if let Err(message) = crate::proxy::skip_injection::parse(&headers) {
+        let ingress = handshake_ingress(&gateway, &headers);
+        let code = "invalid_skip_injection";
+        let response =
+            super::responses::protocol_error(StatusCode::BAD_REQUEST, code, None, message);
+        return crate::proxy::ingress::observation::reject(ingress, "protocol", code, response);
     }
 
     let (handshake_sender, handshake_receiver) = tokio::sync::oneshot::channel();

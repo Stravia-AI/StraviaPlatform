@@ -16,58 +16,7 @@
 use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use serde::{Deserialize, Serialize};
-
-/// Structured dependency blocking deletion or destructive mutation of a resource
-/// (returned under HTTP `409 Conflict` with `code: "resource_in_use"`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ResourceBlocker {
-    pub kind: String,
-    pub id: String,
-    pub label: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub detail: Option<String>,
-}
-
-impl ResourceBlocker {
-    pub fn new(
-        kind: impl Into<String>,
-        id: impl Into<String>,
-        label: impl Into<String>,
-        detail: Option<String>,
-    ) -> Self {
-        Self {
-            kind: kind.into(),
-            id: id.into(),
-            label: label.into(),
-            detail,
-        }
-    }
-}
-
-/// Unified typed conflict error returned whenever a resource cannot be deleted
-/// or mutated because active dependents still reference it.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("{message}")]
-pub struct ResourceInUseError {
-    pub message: String,
-    pub blockers: Vec<ResourceBlocker>,
-}
-
-impl ResourceInUseError {
-    pub const CODE: &'static str = "resource_in_use";
-
-    pub fn new(message: impl Into<String>, blockers: Vec<ResourceBlocker>) -> Self {
-        Self {
-            message: message.into(),
-            blockers,
-        }
-    }
-
-    pub const fn code(&self) -> &'static str {
-        Self::CODE
-    }
-}
+pub use stravia_runtime_contract::{ResourceBlocker, ResourceInUseError};
 
 // ── Supporting types ──────────────────────────────────────────────────────────
 
@@ -115,8 +64,10 @@ impl AuthFailure {
 /// Why a request was denied after authentication passed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AccessDenial {
-    /// The key is not authorised to access this model.
+    /// The key's project is not authorised to access this model.
     ModelNotAllowed,
+    /// The key's project is disabled.
+    ProjectDisabled,
     /// IP / CIDR block deny-list hit.
     IpDenied,
     /// Custom reason (e.g. admin-set flag).
@@ -145,9 +96,14 @@ pub enum GatewayError {
     /// Principal 的严格滑动窗口已满，客户端应等待后重新提交根请求。
     PrincipalRpmExceeded { retry_after_secs: u64 },
 
-    /// 根 API Key 的已消费已达到消费上限；不会自动恢复，因此不提供
-    /// `Retry-After`。Key 本身不被禁用。
+    /// Project 的严格滑动窗口已满，客户端应等待后重新提交根请求。
+    ProjectRpmExceeded { retry_after_secs: u64 },
+
+    /// API Key 达到消费上限，不禁用密钥，也不承诺重试时间。
     ApiKeySpendLimitReached,
+
+    /// 项目达到消费上限；额度恢复后仍须通过单 Key 准入。
+    ProjectSpendLimitReached,
 
     /// No model matched the requested model / path.
     ModelNotFound { model: String },
@@ -191,9 +147,10 @@ impl GatewayError {
             GatewayError::BadRequest { .. } => StatusCode::BAD_REQUEST,
             GatewayError::Unauthorized { .. } => StatusCode::UNAUTHORIZED,
             GatewayError::Forbidden { .. } => StatusCode::FORBIDDEN,
-            GatewayError::PrincipalRpmExceeded { .. } | GatewayError::ApiKeySpendLimitReached => {
-                StatusCode::TOO_MANY_REQUESTS
-            }
+            GatewayError::PrincipalRpmExceeded { .. }
+            | GatewayError::ProjectRpmExceeded { .. }
+            | GatewayError::ApiKeySpendLimitReached
+            | GatewayError::ProjectSpendLimitReached => StatusCode::TOO_MANY_REQUESTS,
             GatewayError::ModelNotFound { .. } => StatusCode::NOT_FOUND,
             GatewayError::ProtocolUnsupported { .. } => StatusCode::BAD_REQUEST,
             GatewayError::ProtocolLossyRejected { .. } => StatusCode::UNPROCESSABLE_ENTITY,
@@ -217,7 +174,9 @@ impl GatewayError {
             GatewayError::Unauthorized { .. } => "STRAVIA_AUTH_ERROR",
             GatewayError::Forbidden { .. } => "STRAVIA_FORBIDDEN",
             GatewayError::PrincipalRpmExceeded { .. } => "STRAVIA_RPM_LIMIT",
+            GatewayError::ProjectRpmExceeded { .. } => "STRAVIA_PROJECT_RPM_LIMIT",
             GatewayError::ApiKeySpendLimitReached => "STRAVIA_SPEND_LIMIT",
+            GatewayError::ProjectSpendLimitReached => "STRAVIA_PROJECT_SPEND_LIMIT",
             GatewayError::ModelNotFound { .. } => "STRAVIA_NOT_FOUND",
             GatewayError::ProtocolUnsupported { .. } => "STRAVIA_PROTOCOL_UNSUPPORTED",
             GatewayError::ProtocolLossyRejected { .. } => "STRAVIA_PROTOCOL_LOSSY_REJECTED",
@@ -239,11 +198,14 @@ impl GatewayError {
             }
             GatewayError::Forbidden { reason } => match reason {
                 AccessDenial::ModelNotAllowed => "access to this model is not permitted".into(),
+                AccessDenial::ProjectDisabled => "project disabled".into(),
                 AccessDenial::IpDenied => "request origin is blocked".into(),
                 AccessDenial::Custom(msg) => msg.clone(),
             },
             GatewayError::PrincipalRpmExceeded { .. } => "Principal RPM limit exceeded.".into(),
+            GatewayError::ProjectRpmExceeded { .. } => "Project RPM limit exceeded.".into(),
             GatewayError::ApiKeySpendLimitReached => "API key spend limit reached.".into(),
+            GatewayError::ProjectSpendLimitReached => "Project spend limit reached.".into(),
             GatewayError::ModelNotFound { model } => {
                 format!("no model found for model: {model}")
             }
@@ -327,7 +289,9 @@ impl GatewayError {
         }
         let mut response =
             (status, Json(serde_json::json!({ "error": error_obj }))).into_response();
-        if let Self::PrincipalRpmExceeded { retry_after_secs } = self {
+        if let Self::PrincipalRpmExceeded { retry_after_secs }
+        | Self::ProjectRpmExceeded { retry_after_secs } = self
+        {
             response.headers_mut().insert(
                 axum::http::header::RETRY_AFTER,
                 retry_after_secs
@@ -446,11 +410,227 @@ impl From<anyhow::Error> for GatewayError {
     }
 }
 
+pub(crate) struct MediaErrorProjection {
+    pub(crate) status_code: u16,
+    pub(crate) error_type: &'static str,
+    pub(crate) code: &'static str,
+    pub(crate) message: String,
+}
+
+// Image generation and speech keep their existing OpenAI-style error fields;
+// the general GatewayError renderer has different codes and fallback statuses.
+pub(crate) fn project_media_gateway_error(error: GatewayError) -> MediaErrorProjection {
+    let (status_code, error_type, code, message) = match error {
+        GatewayError::Unauthorized { reason } => {
+            let (code, message) = match reason {
+                AuthFailure::Missing => ("missing_api_key", "Missing API key"),
+                AuthFailure::Invalid => ("invalid_api_key", "Invalid API key"),
+                AuthFailure::Expired => ("expired_api_key", "API key expired"),
+            };
+            (401, "authentication_error", code, message.to_owned())
+        }
+        GatewayError::Forbidden { reason } => {
+            let (code, message) = match reason {
+                AccessDenial::ModelNotAllowed => (
+                    "model_not_allowed",
+                    "API key is not authorized for the requested model".to_owned(),
+                ),
+                AccessDenial::ProjectDisabled => {
+                    ("project_disabled", "Project disabled".to_owned())
+                }
+                AccessDenial::IpDenied => ("ip_denied", "Client IP is not allowed".to_owned()),
+                AccessDenial::Custom(message) => ("access_denied", message),
+            };
+            (403, "permission_error", code, message)
+        }
+        GatewayError::ApiKeySpendLimitReached => (
+            429,
+            "rate_limit_error",
+            "api_key_spend_limit_reached",
+            "API key spend limit reached".to_owned(),
+        ),
+        GatewayError::ProjectSpendLimitReached => (
+            429,
+            "rate_limit_error",
+            "project_spend_limit_reached",
+            "Project spend limit reached".to_owned(),
+        ),
+        GatewayError::PrincipalRpmExceeded { .. } => (
+            429,
+            "rate_limit_error",
+            "rate_limit_exceeded",
+            "API key RPM limit exceeded".to_owned(),
+        ),
+        GatewayError::ProjectRpmExceeded { .. } => (
+            429,
+            "rate_limit_error",
+            "project_rate_limit_exceeded",
+            "Project RPM limit exceeded".to_owned(),
+        ),
+        other => (500, "server_error", "internal_error", other.to_string()),
+    };
+    MediaErrorProjection {
+        status_code,
+        error_type,
+        code,
+        message,
+    }
+}
+
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn media_gateway_error_projections_preserve_public_fields() {
+        type Case = (
+            fn() -> GatewayError,
+            u16,
+            &'static str,
+            &'static str,
+            &'static str,
+        );
+        let cases: &[Case] = &[
+            (
+                || GatewayError::Unauthorized {
+                    reason: AuthFailure::Missing,
+                },
+                401,
+                "authentication_error",
+                "missing_api_key",
+                "Missing API key",
+            ),
+            (
+                || GatewayError::Unauthorized {
+                    reason: AuthFailure::Invalid,
+                },
+                401,
+                "authentication_error",
+                "invalid_api_key",
+                "Invalid API key",
+            ),
+            (
+                || GatewayError::Unauthorized {
+                    reason: AuthFailure::Expired,
+                },
+                401,
+                "authentication_error",
+                "expired_api_key",
+                "API key expired",
+            ),
+            (
+                || GatewayError::Forbidden {
+                    reason: AccessDenial::ModelNotAllowed,
+                },
+                403,
+                "permission_error",
+                "model_not_allowed",
+                "API key is not authorized for the requested model",
+            ),
+            (
+                || GatewayError::Forbidden {
+                    reason: AccessDenial::ProjectDisabled,
+                },
+                403,
+                "permission_error",
+                "project_disabled",
+                "Project disabled",
+            ),
+            (
+                || GatewayError::Forbidden {
+                    reason: AccessDenial::IpDenied,
+                },
+                403,
+                "permission_error",
+                "ip_denied",
+                "Client IP is not allowed",
+            ),
+            (
+                || GatewayError::Forbidden {
+                    reason: AccessDenial::Custom("custom 媒体\n拒绝".to_owned()),
+                },
+                403,
+                "permission_error",
+                "access_denied",
+                "custom 媒体\n拒绝",
+            ),
+            (
+                || GatewayError::ApiKeySpendLimitReached,
+                429,
+                "rate_limit_error",
+                "api_key_spend_limit_reached",
+                "API key spend limit reached",
+            ),
+            (
+                || GatewayError::ProjectSpendLimitReached,
+                429,
+                "rate_limit_error",
+                "project_spend_limit_reached",
+                "Project spend limit reached",
+            ),
+            (
+                || GatewayError::PrincipalRpmExceeded {
+                    retry_after_secs: 7,
+                },
+                429,
+                "rate_limit_error",
+                "rate_limit_exceeded",
+                "API key RPM limit exceeded",
+            ),
+            (
+                || GatewayError::ProjectRpmExceeded {
+                    retry_after_secs: 11,
+                },
+                429,
+                "rate_limit_error",
+                "project_rate_limit_exceeded",
+                "Project RPM limit exceeded",
+            ),
+            (
+                || GatewayError::bad_request("media_invalid", "invalid media"),
+                500,
+                "server_error",
+                "internal_error",
+                "[STRAVIA_BAD_REQUEST] invalid media",
+            ),
+            (
+                || GatewayError::internal(anyhow::anyhow!("media fallback")),
+                500,
+                "server_error",
+                "internal_error",
+                "[STRAVIA_INTERNAL_ERROR] internal error: media fallback",
+            ),
+        ];
+        for &(make_error, status_code, error_type, code, message) in cases {
+            let expected = (status_code, error_type, code, None, message);
+            let image = crate::media_generation::client::ImageGatewayError::from_gateway_error(
+                make_error(),
+            );
+            assert_eq!(
+                (
+                    image.status_code,
+                    image.error_type,
+                    image.code,
+                    image.param.as_deref(),
+                    image.message.as_str()
+                ),
+                expected
+            );
+            let speech = crate::audio_speech::AudioSpeechError::from_gateway_error(make_error());
+            assert_eq!(
+                (
+                    speech.status_code,
+                    speech.error_type,
+                    speech.code,
+                    speech.param.as_deref(),
+                    speech.message.as_str()
+                ),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn bad_request_renders_400() {

@@ -655,6 +655,10 @@ pub struct MediaReference {
 pub enum MediaImageAspectRatio {
     #[serde(rename = "1:1")]
     Square,
+    #[serde(rename = "2:3")]
+    Portrait2x3,
+    #[serde(rename = "3:2")]
+    Landscape3x2,
     #[serde(rename = "3:4")]
     Portrait,
     #[serde(rename = "4:3")]
@@ -663,6 +667,21 @@ pub enum MediaImageAspectRatio {
     Tall,
     #[serde(rename = "16:9")]
     Wide,
+}
+
+impl MediaImageAspectRatio {
+    /// Canonical colon-separated aspect ratio string (`"1:1"`, `"2:3"`, etc.).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Square => "1:1",
+            Self::Portrait2x3 => "2:3",
+            Self::Landscape3x2 => "3:2",
+            Self::Portrait => "3:4",
+            Self::Landscape => "4:3",
+            Self::Tall => "9:16",
+            Self::Wide => "16:9",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -675,6 +694,15 @@ pub enum MediaImageResolution {
     FourK,
 }
 
+/// Requested background transparency mode for image generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaImageBackground {
+    Auto,
+    Opaque,
+    Transparent,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MediaImageRequest {
     pub prompt: String,
@@ -682,6 +710,8 @@ pub struct MediaImageRequest {
     pub references: Vec<MediaReference>,
     pub aspect_ratio: Option<MediaImageAspectRatio>,
     pub resolution: Option<MediaImageResolution>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<MediaImageBackground>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1673,6 +1703,7 @@ mod profile_admission_tests {
                 canonical_format_version: CANONICAL_FORMAT_VERSION,
                 kind: VendorKind::Fallback,
                 supports_tool_feedback: false,
+                forwards_responses_image_generation: None,
                 egress_shapes: Vec::new(),
                 providers: vec![
                     profile("alpha", Capability::Infer),
@@ -1726,6 +1757,9 @@ mod profile_admission_tests {
             capabilities,
             website: None,
             implementation: None,
+            image_reference_limits: Default::default(),
+            default_image_reference_limit: None,
+            supports_transparent_image_background: false,
             config_groups: Vec::new(),
             config_fields: Vec::new(),
             network: NetworkDeclaration::default(),

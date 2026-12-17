@@ -1146,18 +1146,19 @@ async fn inference_defaults_follow_model_effort_and_beta_capabilities() {
         ("claude-haiku-4-5", None, false, false),
         ("claude-haiku-5-5", Some("medium"), true, true),
         ("claude-sonnet-4-5", None, false, false),
-        ("claude-sonnet-4-6", Some("medium"), false, false),
-        ("claude-sonnet-5", Some("medium"), false, false),
+        ("claude-sonnet-4-6", Some("high"), false, false),
+        ("claude-sonnet-5", Some("high"), false, false),
         ("claude-sonnet-5-5", Some("medium"), true, true),
-        ("claude-opus-4-5", Some("medium"), false, false),
-        ("claude-opus-4-7", Some("medium"), false, false),
-        ("claude-opus-4-8", Some("medium"), false, true),
+        ("claude-opus-4-5", Some("high"), false, false),
+        ("claude-opus-4-7", Some("xhigh"), false, false),
+        ("claude-opus-4-8", Some("high"), false, true),
         ("claude-opus-5-5", Some("medium"), true, true),
-        ("claude-fable-5", Some("medium"), false, true),
-        ("claude-fable-5-1", Some("medium"), true, true),
+        ("claude-fable-5", Some("high"), false, true),
+        ("claude-fable-5-1", Some("high"), true, true),
         ("claude-fable-5-2", Some("medium"), true, true),
-        ("claude-fable-5-3", Some("medium"), false, false),
-        ("claude-mythos-5-1", Some("medium"), true, true),
+        ("claude-fable-5-3", Some("high"), false, true),
+        ("claude-mythos-5-1", Some("high"), false, true),
+        ("claude-mythos-5-2", Some("medium"), true, true),
     ] {
         let services = Arc::new(MockServices {
             routes: vec![(
@@ -1189,6 +1190,16 @@ async fn inference_defaults_follow_model_effort_and_beta_capabilities() {
         let sent = &requests[0];
         let body: Value = serde_json::from_slice(&sent.body).unwrap();
         assert_eq!(body["output_config"]["effort"].as_str(), effort, "{model}");
+        if matches!(
+            model,
+            "claude-opus-4-8" | "claude-sonnet-5" | "claude-fable-5-2" | "claude-mythos-5-1"
+        ) {
+            assert_eq!(
+                body["thinking"],
+                json!({"type":"adaptive","display":"updates"}),
+                "{model}"
+            );
+        }
         assert_eq!(
             body["context_management"],
             json!({"edits": [{"type": "clear_thinking_20251015", "keep": "all"}]}),
@@ -1211,11 +1222,12 @@ async fn inference_defaults_follow_model_effort_and_beta_capabilities() {
             tool_changes,
             "{model}"
         );
-        for absent in [
-            "afk-mode-2026-01-31",
-            "dangerous-tool-use-2026-09-03",
-            "mid-conversation-system-clear-at-2026-08-21",
-        ] {
+        assert_eq!(
+            betas.contains(&"mid-conversation-system-clear-at-2026-08-21"),
+            tool_changes || model == "claude-sonnet-5",
+            "{model}"
+        );
+        for absent in ["afk-mode-2026-01-31", "dangerous-tool-use-2026-09-03"] {
             assert!(!betas.contains(&absent), "{model}: {absent}");
         }
     }
@@ -1318,6 +1330,7 @@ async fn discovered_capabilities_can_disable_cli_defaults() {
         "effort-2025-11-24",
         "per-turn-control-2026-07-01",
         "mid-conversation-tool-changes-2026-07-01",
+        "mid-conversation-system-clear-at-2026-08-21",
     ] {
         assert!(!betas.contains(&absent), "{absent}");
     }
@@ -1762,6 +1775,99 @@ async fn retry_fork_and_reload_preserve_visible_prompt_and_tool_lineage() {
     );
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn signed_thinking_fork_and_parent_continue_from_their_own_replies() {
+    let (runtime, plugin) = load_plugin().await;
+    let parent = Arc::new(MockServices::default());
+    let child = Arc::new(MockServices::default());
+    let mut parent_history = Vec::new();
+    let mut child_history = Vec::new();
+    for (branch, prompt, previous, reply) in [
+        ("parent", "first", None, "msg_first"),
+        ("parent", "second", Some("msg_first"), "msg_second"),
+        ("child", "fork", Some("msg_second"), "msg_fork"),
+        ("parent", "parent only", Some("msg_second"), "msg_parent"),
+        ("child", "child only", Some("msg_fork"), "msg_child"),
+    ] {
+        let (services, history) = if branch == "parent" {
+            (&parent, &mut parent_history)
+        } else {
+            if child_history.is_empty() {
+                child_history.clone_from(&parent_history);
+                child
+                    .state
+                    .cells
+                    .lock()
+                    .clone_from(&parent.state.cells.lock());
+            }
+            (&child, &mut child_history)
+        };
+        history.push(json!({"role":"user","content":prompt}));
+        let content = json!([
+            {"type":"thinking","thinking":format!("reason {reply}"),"signature":format!("sig_{reply}")},
+            {"type":"text","text":format!("answer {reply}")}
+        ]);
+        services.script.lock().push_back((
+            200,
+            "application/json",
+            message_reply(reply, content.clone(), "end_turn")
+                .replace("claude-sonnet-4-5", "claude-opus-5-5"),
+            None,
+        ));
+        let mut provider = signed_in();
+        provider.model = Some("claude-opus-5-5".into());
+        let meta = &mut provider.operation_metadata;
+        meta.insert("transport_affinity".into(), json!(branch));
+        if branch == "child" {
+            meta.insert(
+                "forked_from_thread_transport_affinity".into(),
+                json!("parent"),
+            );
+        }
+        for key in ["dialogue_prompt_index", "user_turn_index"] {
+            meta.insert(key.into(), json!(history.len().div_ceil(2)));
+        }
+        let request = anthropic_client_request(json!({
+            "model":"claude-opus-5-5", "max_tokens":4096,
+            "thinking":{"type":"adaptive"}, "output_config":{"effort":"high"}, "messages":history
+        }));
+        let OperationOutput::Infer(output) = run(
+            runtime,
+            plugin,
+            services,
+            OperationInput::Infer { provider, request },
+        )
+        .await
+        .expect("signed turn") else {
+            panic!("expected inference");
+        };
+        assert_eq!(output.id, reply);
+        let sent = services.requests.lock();
+        let body: Value = serde_json::from_slice(&sent.last().unwrap().body).unwrap();
+        assert_eq!(body["thinking"]["type"], "adaptive");
+        assert_eq!(body["output_config"]["effort"], "high");
+        assert_eq!(body["diagnostics"]["previous_message_id"], json!(previous));
+        if prompt == "fork" {
+            assert_eq!(body["thread"], json!({"type":"create"}));
+            assert_eq!(
+                body["messages"][1]["content"][0]["signature"],
+                "sig_msg_first"
+            );
+            assert_eq!(
+                body["messages"][3]["content"][0]["signature"],
+                "sig_msg_second"
+            );
+        } else if let Some(id) = previous {
+            assert_eq!(
+                body["thread"],
+                json!({"type":"continue","previous_message_id":id})
+            );
+            assert_eq!(body["messages"].as_array().unwrap().len(), 1);
+        }
+        history.push(json!({"role":"assistant","content":content}));
+    }
+}
+
 fn message_reply(id: &str, content: Value, stop_reason: &str) -> String {
     json!({
         "id":id, "type":"message", "role":"assistant",
@@ -2070,10 +2176,9 @@ async fn authorization_code_exchange_fills_identity_from_bootstrap() {
     assert_eq!(token["code"], "c");
     assert_eq!(token["state"], state.as_str());
     assert_eq!(token["redirect_uri"], "http://localhost:54545/callback");
-    assert!(
-        requests[1]
-            .url
-            .starts_with("https://api.anthropic.com/api/claude_cli/bootstrap")
+    assert_eq!(
+        requests[1].url,
+        "https://api.anthropic.com/api/claude_cli/bootstrap?entrypoint=cli&model=claude-sonnet-5-5"
     );
 }
 

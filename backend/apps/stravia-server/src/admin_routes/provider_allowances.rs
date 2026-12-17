@@ -3,11 +3,12 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use serde::Deserialize;
-use stravia_core::Gateway;
-use stravia_core::admin::provider_allowance::{
+use stravia_admin::GatewayAdminExt;
+use stravia_admin::provider_allowance::{
     ProviderAllowanceGuardError, ProviderAllowanceLookup, ProviderAllowanceResetError,
     ProviderAllowanceResetRequest,
 };
+use stravia_core::Gateway;
 
 #[derive(Deserialize)]
 pub(super) struct ReplaceProviderAllowanceGuards {

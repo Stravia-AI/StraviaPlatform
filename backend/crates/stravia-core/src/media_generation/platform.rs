@@ -8,12 +8,12 @@ use serde_json::{Value, json};
 use stravia_runtime_contract::{
     CancellationToken, Principal,
     hook::{
-        ActionBatch, EventKind, Hook, HookAction, HookDescriptor, HookEvent, HookId, HookRejection,
-        HookSession, PUBLIC_BOUNDED_TOOL_EXECUTION_LIMIT, PlatformExecutionPolicy, PlatformTool,
-        PlatformToolError, PlatformToolOutput, RequestPatch, SessionContext, ToolExecutionContext,
-        ToolId,
+        ActionBatch, EventKind, GenerateExposureScope, Hook, HookAction, HookDescriptor, HookEvent,
+        HookId, HookRejection, HookSession, PUBLIC_BOUNDED_TOOL_EXECUTION_LIMIT,
+        PlatformExecutionPolicy, PlatformTool, PlatformToolError, PlatformToolOutput, RequestPatch,
+        SessionContext, ToolExecutionContext, ToolId,
     },
-    protocol::ir::ToolChoice,
+    protocol::ir::{ToolChoice, ToolSpec},
 };
 
 use super::{GenerationError, config, execution};
@@ -27,18 +27,25 @@ pub(crate) const TOOL_ID: &str = "media-generation";
 pub(crate) const TOOL_NAME: &str = "StraviaGenerate";
 const LIMIT: Duration = PUBLIC_BOUNDED_TOOL_EXECUTION_LIMIT;
 
-const IMAGE_DESCRIPTION: &str = "Generate one image (`type: \"image\"`) from `input.prompt`, optionally with up to 5 ordered JPEG/PNG/WebP `reference_images` (owned `stravia://artifacts/<artifact-id>` paths without selectors, or public HTTP(S) image URLs; max 32 MiB and 25 MP each). `aspect_ratio` and `resolution` are provider preferences, not guarantees.\nReturns `path` (reusable Artifact reference), actual dimensions (`media.width`, `media.height`), and a 15-minute `download_url`. Display the image directly with `![description](download_url)`—no extra `StraviaRead` is needed for a fresh result.";
+const IMAGE_DESCRIPTION: &str = "Generate one image (`type: \"image\"`) from `input.prompt`, optionally with ordered JPEG/PNG/WebP `reference_images` (owned `stravia://artifacts/<artifact-id>` paths without selectors, or public HTTP(S) image URLs; max 32 MiB and 25 MP each). The selected Route only uses models that support the supplied number of references and, when `background` is `\"transparent\"`, only targets supporting transparent backgrounds. `aspect_ratio` and `resolution` are provider preferences, not guarantees.\nReturns `path` (reusable Artifact reference), actual dimensions (`media.width`, `media.height`), and a 15-minute `download_url`. Display the image directly with `![description](download_url)`—no extra `StraviaRead` is needed for a fresh result.";
 
 const SPEECH_DESCRIPTION: &str = "Generate one speech audio file (`type: \"speech\"`) from `input.text` (non-empty, max 4096 characters), with optional `voice` (omitted uses the configured default voice), optional `instructions` (max 4096 characters), optional `speed` (0.25 to 4.0, default 1.0), and optional `format` (`mp3`, `wav`, `opus`, or `flac`, default `mp3`; headless `pcm` is not allowed).\nReturns `path` (reusable Artifact reference), `mime_type`, `size`, `media.duration_ms`, `voice_used`, and a 15-minute `download_url`.";
 
-const SHARED_FOOTER: &str = "Never output any `stravia://` URI in user-facing text, Markdown links, titles, or alt text; keep `path` internal for `reference_images` or `StraviaRead` (`<path>:download`) when a new link is needed. If link issuance fails after storage, the error returns the retained `artifact`; refresh its link instead of regenerating.\nWaits up to 60s before returning a `stravia://tool-executions/<id>` path; poll it via `StraviaRead` with optional `body.wait` (seconds). Cancelling stops only the local wait and may not stop upstream generation or quota use; retries can repeat generation.";
+const SHARED_FOOTER: &str = "Never output any `stravia://` URI in user-facing text, Markdown links, titles, or alt text; keep `path` internal for `StraviaRead` (`<path>:download`) when a new link is needed. If link issuance fails after storage, the error returns the retained `artifact`; refresh its link instead of regenerating.\nWaits up to 60s before returning a `stravia://tool-executions/<id>` path; poll it via `StraviaRead` with optional `body.wait` (seconds). Cancelling stops only the local wait and may not stop upstream generation or quota use; retries can repeat generation.";
 
-pub(crate) fn render_description(image: bool, speech: bool) -> String {
-    match (image, speech) {
-        (true, false) => format!("{IMAGE_DESCRIPTION}\n{SHARED_FOOTER}"),
-        (false, true) => format!("{SPEECH_DESCRIPTION}\n{SHARED_FOOTER}"),
-        _ => format!("{IMAGE_DESCRIPTION}\n\n{SPEECH_DESCRIPTION}\n\n{SHARED_FOOTER}"),
+pub(crate) fn render_description(image: &[String], speech: &[String]) -> String {
+    let mut sections = Vec::new();
+    for (kind, models, description) in [
+        ("image", image, IMAGE_DESCRIPTION),
+        ("speech", speech, SPEECH_DESCRIPTION),
+    ] {
+        if !models.is_empty() {
+            sections.push(format!("{description}\nAvailable {kind} Route IDs for required top-level \u{0060}model\u{0060}: {}.", serde_json::to_string(models).expect("string lists serialize")));
+        }
     }
+    sections.push("Set top-level type, model, and input. model is an exact, case-sensitive Route ID from the corresponding list, not a Provider Model. No other Route is selected if that Route fails.".to_owned());
+    sections.push(SHARED_FOOTER.to_owned());
+    sections.join("\n\n")
 }
 
 fn image_input_schema() -> Value {
@@ -46,11 +53,11 @@ fn image_input_schema() -> Value {
         "type": "object",
         "properties": {
             "prompt": { "type": "string", "minLength": 1 },
-            "aspect_ratio": { "type": "string", "enum": ["1:1", "3:4", "4:3", "9:16", "16:9"] },
+            "aspect_ratio": { "type": "string", "enum": ["1:1", "2:3", "3:2", "3:4", "4:3", "9:16", "16:9"] },
             "resolution": { "type": "string", "enum": ["1K", "2K", "4K"] },
+            "background": { "type": "string", "enum": ["auto", "opaque", "transparent"] },
             "reference_images": {
                 "type": "array",
-                "maxItems": super::execution::MAX_REFERENCE_IMAGES,
                 "items": { "type": "string", "minLength": 1 }
             }
         },
@@ -85,42 +92,63 @@ fn speech_input_schema() -> Value {
     })
 }
 
-pub(crate) fn input_schema_for(image: bool, speech: bool) -> Value {
-    match (image, speech) {
-        (true, false) => json!({
-            "type": "object",
-            "properties": {
-                "type": { "type": "string", "enum": ["image"] },
-                "input": image_input_schema()
-            },
-            "required": ["type", "input"],
-            "additionalProperties": false
-        }),
-        (false, true) => json!({
-            "type": "object",
-            "properties": {
-                "type": { "type": "string", "enum": ["speech"] },
-                "input": speech_input_schema()
-            },
-            "required": ["type", "input"],
-            "additionalProperties": false
-        }),
-        _ => json!({
-            "type": "object",
-            "properties": {
-                "type": { "type": "string", "enum": ["image", "speech"] },
-                "input": {
-                    "oneOf": [image_input_schema(), speech_input_schema()]
-                }
-            },
-            "required": ["type", "input"],
-            "additionalProperties": false
-        }),
+pub(crate) fn input_schema_for(image: &[String], speech: &[String]) -> Value {
+    let mut kinds = Vec::new();
+    let mut models: Vec<&String> = Vec::new();
+    let mut branches = Vec::new();
+    for (kind, candidates, input) in [
+        ("image", image, image_input_schema()),
+        ("speech", speech, speech_input_schema()),
+    ] {
+        if !candidates.is_empty() {
+            kinds.push(kind);
+            models.extend(candidates);
+            branches.push(json!({"properties": {
+                "type": {"enum": [kind]},
+                "model": {"enum": candidates},
+                "input": input
+            }}));
+        }
     }
+    let input = if branches.len() == 1 {
+        branches[0]["properties"]["input"].take()
+    } else {
+        json!({"type":"object"})
+    };
+    let mut schema = json!({
+        "type": "object",
+        "properties": {
+            "type": {"type": "string", "enum": kinds},
+            "model": {"type": "string", "enum": models},
+            "input": input
+        },
+        "required": ["type", "model", "input"],
+        "additionalProperties": false
+    });
+    if branches.len() > 1 {
+        schema["oneOf"] = json!(branches);
+    }
+    schema
 }
 
 pub(crate) fn input_schema() -> Value {
-    input_schema_for(true, true)
+    input_schema_for(&[], &[])
+}
+
+/// 首次曝光与 Target 裁剪共用同一份描述和约束。
+pub(crate) fn apply_scope(
+    spec: &mut ToolSpec,
+    image: &[String],
+    speech: &[String],
+    activity_title: bool,
+) {
+    spec.description = Some(render_description(image, speech));
+    let schema = input_schema_for(image, speech);
+    spec.parameters = if activity_title {
+        crate::hook::activity::inject_activity_title_parameter(schema, spec.strict.unwrap_or(false))
+    } else {
+        schema
+    };
 }
 
 #[derive(Clone)]
@@ -135,15 +163,56 @@ impl GenerateTool {
         }
     }
 
-    async fn enabled_kinds(&self, principal: &Principal) -> Result<(bool, bool), GenerationError> {
+    async fn available_models(
+        &self,
+        principal: &Principal,
+        requested: GenerateExposureScope,
+    ) -> Result<config::AvailableGenerationModels, GenerationError> {
         self.gateway
             .authorize_capability(principal, crate::policy::PolicyCapability::MediaGeneration)
             .await
             .map_err(|_| {
                 GenerationError::new("authorization_failed", "Principal authorization failed")
             })?;
-        let cfg = config::load(&self.gateway).await?;
-        Ok((cfg.image.enabled, cfg.speech.enabled))
+        let mut cfg = self
+            .gateway
+            .effective_project_config()
+            .resolve_media_generation_for_principal(principal)
+            .await?;
+        cfg.image.enabled &= requested.image;
+        cfg.speech.enabled &= requested.speech;
+        config::available_models(&self.gateway, principal, &cfg).await
+    }
+
+    async fn resolve_mcp_project_id(&self, context: &McpContext) -> String {
+        let trimmed = context.project_id.trim();
+        if !trimmed.is_empty() && trimmed != crate::db::models::DEFAULT_PROJECT_ID {
+            return trimmed.to_owned();
+        }
+        self.gateway
+            .effective_project_config()
+            .resolve_project_id_for_principal(&Principal::new(context.api_key_id.clone()))
+            .await
+    }
+
+    async fn models_for_mcp(
+        &self,
+        context: &McpContext,
+    ) -> Result<config::AvailableGenerationModels, GenerationError> {
+        let principal = Principal::new(context.api_key_id.clone());
+        self.gateway
+            .authorize_capability(&principal, crate::policy::PolicyCapability::MediaGeneration)
+            .await
+            .map_err(|_| {
+                GenerationError::new("authorization_failed", "Principal authorization failed")
+            })?;
+        let project_id = self.resolve_mcp_project_id(context).await;
+        let cfg = self
+            .gateway
+            .effective_project_config()
+            .resolve_media_generation(&project_id)
+            .await?;
+        config::available_models(&self.gateway, &principal, &cfg).await
     }
 
     async fn run(
@@ -153,22 +222,12 @@ impl GenerateTool {
         cancellation: CancellationToken,
         deadline: Instant,
     ) -> Result<Value, GenerationError> {
-        let (image_enabled, speech_enabled) = self.enabled_kinds(&principal).await?;
-        match &request {
-            execution::GenerateRequest::Image(_) if !image_enabled => {
-                return Err(GenerationError::new(
-                    "media_generation_disabled",
-                    "Image generation is disabled",
-                ));
-            }
-            execution::GenerateRequest::Speech(_) if !speech_enabled => {
-                return Err(GenerationError::new(
-                    "media_generation_disabled",
-                    "Speech generation is disabled",
-                ));
-            }
-            _ => {}
-        }
+        self.gateway
+            .authorize_capability(&principal, crate::policy::PolicyCapability::MediaGeneration)
+            .await
+            .map_err(|_| {
+                GenerationError::new("authorization_failed", "Principal authorization failed")
+            })?;
         execution::generate_parsed(&self.gateway, request, principal, cancellation, deadline).await
     }
 
@@ -220,7 +279,7 @@ impl PlatformTool for GenerateTool {
     }
     fn activity_title_fallback(&self, arguments: &Value) -> Option<String> {
         let is_speech = arguments
-            .get("kind")
+            .get("type")
             .and_then(Value::as_str)
             .is_some_and(|kind| kind.eq_ignore_ascii_case("speech"));
         let candidate = arguments
@@ -265,7 +324,7 @@ impl PlatformTool for GenerateTool {
             return Some(PlatformToolActivityResult::Summary { summary: code });
         }
         let is_speech = arguments
-            .get("kind")
+            .get("type")
             .and_then(Value::as_str)
             .is_some_and(|kind| kind.eq_ignore_ascii_case("speech"));
         if is_speech {
@@ -328,6 +387,16 @@ impl PlatformTool for GenerateTool {
             Ok(request) => request,
             Err(error) => return Ok(error_output(error)),
         };
+        let allowed = match &request {
+            execution::GenerateRequest::Image(..) => context.generate_scope.image,
+            execution::GenerateRequest::Speech(..) => context.generate_scope.speech,
+        };
+        if !allowed {
+            return Ok(error_output(GenerationError::new(
+                "media_generation_unavailable",
+                "The requested generation type is unavailable in this run",
+            )));
+        }
         let deadline =
             crate::tool_execution::current_deadline().unwrap_or_else(|| Instant::now() + LIMIT);
         self.run_result(request, context, deadline).await
@@ -342,16 +411,31 @@ impl McpTool for GenerateTool {
     fn description(&self) -> Option<&str> {
         Some(IMAGE_DESCRIPTION)
     }
-    async fn description_for(&self, _context: &McpContext) -> Option<String> {
-        let cfg = config::load(&self.gateway).await.unwrap_or_default();
-        Some(render_description(cfg.image.enabled, cfg.speech.enabled))
+    async fn description_for(&self, context: &McpContext) -> Option<String> {
+        let models = self.models_for_mcp(context).await.ok()?;
+        Some(render_description(&models.image, &models.speech))
     }
     fn input_schema(&self) -> Value {
         input_schema()
     }
-    async fn input_schema_for(&self, _context: &McpContext) -> Value {
-        let cfg = config::load(&self.gateway).await.unwrap_or_default();
-        input_schema_for(cfg.image.enabled, cfg.speech.enabled)
+    async fn input_schema_for(&self, context: &McpContext) -> Value {
+        let models = self.models_for_mcp(context).await.unwrap_or_default();
+        input_schema_for(&models.image, &models.speech)
+    }
+    async fn resolve_metadata(
+        &self,
+        context: &McpContext,
+    ) -> Result<crate::mcp::ResolvedMcpTool, McpToolError> {
+        let models = self
+            .models_for_mcp(context)
+            .await
+            .map_err(|error| McpToolError::new(error.code, error.message))?;
+        Ok(crate::mcp::ResolvedMcpTool {
+            exposed_name: TOOL_NAME.to_owned(),
+            description: Some(render_description(&models.image, &models.speech)),
+            input_schema: input_schema_for(&models.image, &models.speech),
+            output_schema: None,
+        })
     }
     fn deadline(&self) -> Duration {
         LIMIT
@@ -365,15 +449,23 @@ impl McpTool for GenerateTool {
             .map(|cfg| cfg.any_enabled())
             .unwrap_or(false)
     }
+    async fn platform_capability_available_for_project(&self, project_id: &str) -> bool {
+        self.gateway
+            .effective_project_config()
+            .resolve_media_generation(project_id)
+            .await
+            .map(|cfg| cfg.any_enabled())
+            .unwrap_or(false)
+    }
     async fn available(&self, context: &McpContext) -> Result<bool, McpToolError> {
         if !crate::mcp::bridge::api_key_allows_mcp(&self.gateway, &context.api_key_id).await? {
             return Ok(false);
         }
-        let (image, speech) = self
-            .enabled_kinds(&Principal::new(context.api_key_id.clone()))
+        let models = self
+            .models_for_mcp(context)
             .await
             .map_err(|error| McpToolError::new(error.code, error.message))?;
-        Ok(image || speech)
+        Ok(!models.is_empty())
     }
     async fn call(
         &self,
@@ -449,23 +541,28 @@ impl HookSession for GenerateSession {
             .any(|tool| tool.name == TOOL_NAME);
         self.forced_generate = explicit
             && matches!(&current.tool_choice, Some(ToolChoice::Named { name }) if name == TOOL_NAME);
-        let inject = match session.transparent_injections {
-            Some(snapshot) => snapshot.effective_media_generation(),
-            None => Security::new(self.tool.gateway.storage.auth())
-                .authorize_transparent_injections(&self.principal)
-                .await
-                .map_err(|error| error.to_string())?
-                .contains(crate::db::models::TransparentInjection::MediaGeneration),
+        let requested = if explicit {
+            GenerateExposureScope::FULL
+        } else {
+            match session.transparent_injections {
+                Some(snapshot) => snapshot,
+                None => Security::new(self.tool.gateway.storage.auth())
+                    .authorize_transparent_injections(&self.principal)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .into(),
+            }
+            .generate
         };
-        if !explicit && !inject {
+        if !requested.image && !requested.speech {
             return Ok(ActionBatch::default());
         }
-        let (image, speech) = self
+        let models = self
             .tool
-            .enabled_kinds(&self.principal)
+            .available_models(&self.principal, requested)
             .await
             .map_err(|error| error.message)?;
-        if !image && !speech {
+        if models.is_empty() {
             return Ok(if explicit {
                 ActionBatch::one(HookAction::Reject(HookRejection {
                     status: 403,
@@ -489,7 +586,10 @@ impl HookSession for GenerateSession {
                 RequestPatch::ReplaceTools(tools),
             )));
         }
-        actions.push(HookAction::ExposeGenerate { image, speech });
+        actions.push(HookAction::ExposeGenerate {
+            image: models.image,
+            speech: models.speech,
+        });
         Ok(ActionBatch { actions })
     }
 }
@@ -500,15 +600,22 @@ mod tests {
 
     #[test]
     fn dynamic_schema_and_description_reflect_enabled_subtypes() {
-        let image_only = input_schema_for(true, false);
+        let image = vec!["public-image".to_owned()];
+        let speech = vec!["public-speech".to_owned()];
+        let image_only = input_schema_for(&image, &[]);
+        assert_eq!(
+            image_only["properties"]["model"]["enum"],
+            json!(["public-image"])
+        );
+        assert_eq!(image_only["required"], json!(["type", "model", "input"]));
         assert_eq!(image_only["properties"]["type"]["enum"], json!(["image"]));
         assert!(image_only["properties"]["input"]["properties"]["prompt"].is_object());
         assert!(image_only["properties"]["input"]["properties"]["text"].is_null());
-        let img_desc = render_description(true, false);
+        let img_desc = render_description(&image, &[]);
         assert!(img_desc.contains("type: \"image\""));
         assert!(!img_desc.contains("type: \"speech\""));
 
-        let speech_only = input_schema_for(false, true);
+        let speech_only = input_schema_for(&[], &speech);
         assert_eq!(speech_only["properties"]["type"]["enum"], json!(["speech"]));
         assert!(speech_only["properties"]["input"]["properties"]["text"].is_object());
         assert!(speech_only["properties"]["input"]["properties"]["prompt"].is_null());
@@ -516,23 +623,35 @@ mod tests {
             speech_only["properties"]["input"]["properties"]["format"]["enum"],
             json!(["mp3", "wav", "opus", "flac"])
         );
-        let speech_desc = render_description(false, true);
+        let speech_desc = render_description(&[], &speech);
         assert!(speech_desc.contains("type: \"speech\""));
         assert!(!speech_desc.contains("type: \"image\""));
 
-        let both = input_schema_for(true, true);
+        let both = input_schema_for(&image, &speech);
         assert_eq!(
             both["properties"]["type"]["enum"],
             json!(["image", "speech"])
         );
-        assert_eq!(
-            both["properties"]["input"]["oneOf"]
-                .as_array()
-                .unwrap()
-                .len(),
-            2
+        assert_eq!(both["oneOf"].as_array().unwrap().len(), 2);
+        let validator = jsonschema::validator_for(&both).unwrap();
+        assert!(
+            validator.is_valid(
+                &json!({"type":"image","model":"public-image","input":{"prompt":"square"}})
+            )
         );
-        let both_desc = render_description(true, true);
+        assert!(
+            validator.is_valid(
+                &json!({"type":"speech","model":"public-speech","input":{"text":"hello"}})
+            )
+        );
+        assert!(!validator.is_valid(
+            &json!({"type":"image","model":"public-speech","input":{"prompt":"square"}})
+        ));
+        assert!(
+            !validator
+                .is_valid(&json!({"type":"image","model":"public-image","input":{"text":"hello"}}))
+        );
+        let both_desc = render_description(&image, &speech);
         assert!(both_desc.contains("type: \"image\""));
         assert!(both_desc.contains("type: \"speech\""));
     }
@@ -542,6 +661,7 @@ mod tests {
         assert!(
             execution::validate_input(&json!({
                 "type": "speech",
+                "model": "public-speech",
                 "input": { "text": "Hello world", "format": "mp3", "speed": 1.25 }
             }))
             .is_ok()
@@ -549,6 +669,7 @@ mod tests {
 
         let pcm_err = execution::validate_input(&json!({
             "type": "speech",
+            "model": "public-speech",
             "input": { "text": "Hello world", "format": "pcm" }
         }))
         .unwrap_err();
@@ -556,6 +677,7 @@ mod tests {
 
         let aac_err = execution::validate_input(&json!({
             "type": "speech",
+            "model": "public-speech",
             "input": { "text": "Hello world", "format": "aac" }
         }))
         .unwrap_err();
@@ -563,6 +685,7 @@ mod tests {
 
         let unknown_err = execution::validate_input(&json!({
             "type": "speech",
+            "model": "public-speech",
             "input": { "text": "Hello world", "model": "tts-1" }
         }))
         .unwrap_err();
@@ -570,9 +693,42 @@ mod tests {
 
         let bad_type = execution::validate_input(&json!({
             "type": "video",
+            "model": "public-video",
             "input": { "prompt": "cat" }
         }))
         .unwrap_err();
         assert_eq!(bad_type.code, "unsupported_generation_type");
+    }
+    #[test]
+    fn generate_requires_a_nonempty_exact_model() {
+        for media_type in ["image", "speech"] {
+            let input = if media_type == "image" {
+                json!({"prompt":"square"})
+            } else {
+                json!({"text":"hello"})
+            };
+            for model in [
+                None,
+                Some(Value::Null),
+                Some(json!("")),
+                Some(json!(" \t")),
+                Some(json!(42)),
+            ] {
+                let mut request = json!({"type":media_type,"input":input});
+                if let Some(model) = model {
+                    request["model"] = model;
+                }
+                assert_eq!(
+                    execution::validate_input(&request).unwrap_err().code,
+                    "invalid_generation_input"
+                );
+            }
+            assert!(
+                execution::validate_input(
+                    &json!({"type":media_type,"model":"Exact-Route-ID","input":input})
+                )
+                .is_ok()
+            );
+        }
     }
 }

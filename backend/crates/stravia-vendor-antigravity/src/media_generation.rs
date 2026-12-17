@@ -5,11 +5,15 @@ use stravia_protocol_contract::protocol::{
 };
 use stravia_vendor_common::common;
 use stravia_vendor_sdk::{
-    ErrorKind, GuestHost, MediaArtifact, MediaImageAspectRatio, MediaImageRequest,
-    MediaImageResponse, PluginError, ProviderSnapshot, read_http_body,
+    ErrorKind, GuestHost, MediaArtifact, MediaImageAspectRatio, MediaImageBackground,
+    MediaImageRequest, MediaImageResponse, PluginError, ProviderSnapshot, read_http_body,
 };
 
 use crate::{client, wire};
+
+/// All Antigravity image generation models share the official agy CLI / Desktop
+/// `generate_image` tool cap of 3 reference images (`ImagePaths maxItems=3`).
+pub(crate) const IMAGE_REFERENCE_LIMIT: usize = 3;
 
 const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_ENCODED_IMAGE_BYTES: usize = MAX_IMAGE_BYTES.div_ceil(3) * 4;
@@ -97,6 +101,20 @@ fn build_request(request: &MediaImageRequest) -> Result<Value, PluginError> {
     if request.prompt.trim().is_empty() {
         return Err(invalid("Antigravity image prompt must not be empty"));
     }
+    if request.background == Some(MediaImageBackground::Transparent) {
+        return Err(common::plugin_error(
+            ErrorKind::Unsupported,
+            "Antigravity image generation does not support transparent background",
+        ));
+    }
+    if request.references.len() > IMAGE_REFERENCE_LIMIT {
+        return Err(common::plugin_error(
+            ErrorKind::Invalid,
+            format!(
+                "Antigravity image editing accepts at most {IMAGE_REFERENCE_LIMIT} reference images"
+            ),
+        ));
+    }
     let mut parts = Vec::with_capacity(request.references.len() + 1);
     parts.push(json!({"text":request.prompt}));
     for reference in &request.references {
@@ -110,7 +128,7 @@ fn build_request(request: &MediaImageRequest) -> Result<Value, PluginError> {
         }
         parts.push(json!({"inlineData":{"mimeType":reference.media_type, "data":STANDARD.encode(&reference.bytes)}}));
     }
-    // 官方 CLI 1.5.20 BuildImageGenerationRequest 仅发送 aspectRatio，不发送 imageSize。
+    // 官方 CLI 1.5.30 / Desktop 2.40.0 BuildImageGenerationRequest 仅发送 aspectRatio，不发送 imageSize/background/task。
     let image =
         json!({"aspectRatio":request.aspect_ratio.unwrap_or(MediaImageAspectRatio::Square)});
     Ok(json!({
@@ -352,6 +370,7 @@ mod tests {
             references: vec![],
             aspect_ratio: None,
             resolution: None,
+            background: None,
         };
         assert!(matches!(
             build_request(&request).unwrap_err().kind,
@@ -385,6 +404,108 @@ mod tests {
     }
 
     #[test]
+    fn all_image_models_enforce_provider_reference_limit_and_reject_transparent_background() {
+        let descriptor = crate::descriptor().providers.remove(0);
+        assert!(descriptor.image_reference_limits.is_empty());
+        assert_eq!(descriptor.default_image_reference_limit, Some(3));
+        assert!(!descriptor.supports_transparent_image_background);
+        for (model, selector) in [
+            ("gemini-3.1-flash-image", None),
+            ("gemini-nano-banana-3", None),
+            ("unknown-image-model", None),
+            ("account-image-model", Some("gemini-nano-banana-3")),
+            ("account-image-model", Some("unknown-selector")),
+        ] {
+            assert_eq!(descriptor.max_image_references_for(model, selector), 3);
+        }
+
+        let mut request = MediaImageRequest {
+            prompt: "Edit the references".into(),
+            references: (0..3)
+                .map(|_| MediaReference {
+                    media_type: "image/png".into(),
+                    bytes: png(),
+                })
+                .collect(),
+            aspect_ratio: Some(MediaImageAspectRatio::Portrait2x3),
+            resolution: None,
+            background: Some(MediaImageBackground::Opaque),
+        };
+        let body = build_request(&request).unwrap();
+        assert_eq!(body["contents"][0]["parts"].as_array().unwrap().len(), 4);
+        assert_eq!(
+            body["generationConfig"]["imageConfig"],
+            json!({"aspectRatio": "2:3"})
+        );
+        request.references.push(request.references[0].clone());
+        let err = build_request(&request).unwrap_err();
+        assert!(matches!(err.kind, ErrorKind::Invalid));
+        assert_eq!(
+            err.message,
+            "Antigravity image editing accepts at most 3 reference images"
+        );
+
+        let transparent = MediaImageRequest {
+            prompt: "transparent icon".into(),
+            references: Vec::new(),
+            aspect_ratio: Some(MediaImageAspectRatio::Landscape3x2),
+            resolution: None,
+            background: Some(MediaImageBackground::Transparent),
+        };
+        assert!(matches!(
+            build_request(&transparent).unwrap_err().kind,
+            ErrorKind::Unsupported
+        ));
+    }
+
+    #[test]
+    fn generate_rejects_over_limit_references_before_network_for_any_model() {
+        for (model, selector) in [
+            ("gemini-3.1-flash-image", "account-image-selector"),
+            ("gemini-nano-banana-3", " "),
+            ("account-image-model", "unknown-selector"),
+        ] {
+            let provider = ProviderSnapshot {
+                provider_id: "antigravity".into(),
+                channel: "oauth".into(),
+                base_url: crate::BASE_URL.into(),
+                protocol: "google-gemini".into(),
+                options: Default::default(),
+                credentials: Default::default(),
+                model: Some(model.into()),
+                model_metadata: Some(stravia_vendor_sdk::ModelMetadata {
+                    selector: Some(selector.into()),
+                    ..Default::default()
+                }),
+                client_headers: Vec::new(),
+                operation_metadata: Default::default(),
+            };
+            let error = generate(
+                &GuestHost::new(),
+                &provider,
+                MediaImageRequest {
+                    prompt: "Edit the references".into(),
+                    references: (0..4)
+                        .map(|_| MediaReference {
+                            media_type: "image/png".into(),
+                            bytes: png(),
+                        })
+                        .collect(),
+                    aspect_ratio: None,
+                    resolution: None,
+                    background: None,
+                },
+            )
+            .unwrap_err();
+            assert!(matches!(error.kind, ErrorKind::Invalid));
+            assert_eq!(
+                error.message,
+                "Antigravity image editing accepts at most 3 reference images"
+            );
+        }
+    }
+
+    #[test]
     fn response_rejects_candidate_mixing_failed_finish_and_upstream_error() {
         for event in [
             json!({"response":{"candidates":[{}, {}]}}),
@@ -398,7 +519,7 @@ mod tests {
     }
 
     #[test]
-    fn image_envelope_matches_cli_1_5_20_shape_and_omits_image_size() {
+    fn image_envelope_matches_cli_1_5_30_shape_and_omits_image_size() {
         let body = build_request(&MediaImageRequest {
             prompt: "a red cube".into(),
             references: vec![MediaReference {
@@ -407,6 +528,7 @@ mod tests {
             }],
             aspect_ratio: Some(MediaImageAspectRatio::Wide),
             resolution: Some(stravia_vendor_sdk::MediaImageResolution::TwoK),
+            background: Some(MediaImageBackground::Auto),
         })
         .unwrap();
         assert_eq!(

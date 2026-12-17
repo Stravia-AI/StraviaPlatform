@@ -263,7 +263,7 @@ def test_contents_and_detail_mask_credentials_and_hit_detail_degrades_after_mapp
         try:
             status, body = _proxy(env, key, model, [{"role": "user", "content": f"token {SECRET}"}])
             assert status == 200, body
-            reference = REFERENCE.search(json.dumps(received[-1]["body"]))
+            reference = REFERENCE.search(json.dumps(received[-1]["body"], ensure_ascii=False))
             assert reference is not None, "the upstream saw a placeholder, not the credential"
             summary = _completed(env, route_id)
             row = _wait_for("created mapping row", lambda: key_discoveries(env, f"{model}-key"))[0]

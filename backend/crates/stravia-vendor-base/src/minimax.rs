@@ -4,11 +4,19 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use stravia_protocol_contract::protocol::ir::{AiErrorKind, Usage};
 use stravia_vendor_common::common;
+#[cfg(test)]
+use stravia_vendor_sdk::DiscoveredModel;
 use stravia_vendor_sdk::{
-    Capability, DiscoverResponse, DiscoveredModel, ErrorKind, GuestHost, MediaArtifact,
-    MediaImageRequest, MediaImageResponse, OriginDeclaration, PluginError, ProviderDescriptor,
-    ProviderSnapshot, read_http_body,
+    Capability, DiscoverResponse, ErrorKind, GuestHost, MediaArtifact, MediaImageRequest,
+    MediaImageResponse, OriginDeclaration, PluginError, ProviderDescriptor, ProviderSnapshot,
+    read_http_body,
 };
+
+// Both regional OpenAPI schemas enumerate these exact IDs with images.maxItems = 16.
+// https://platform.minimax.io/docs/api-reference/image/generation/api/h3-image-edits.json
+// https://platform.minimax.cn/docs/api-reference/image/generation/api/h3-image-edits.json
+const IMAGE_REFERENCE_LIMITS: &[(&str, usize)] =
+    &[("MiniMax-H3-Image", 16), ("MiniMax-H3-Image-Highspeed", 16)];
 
 const SCHEMA_LIMIT: usize = 2 * 1024 * 1024;
 const REQUEST_LIMIT: usize = 64 * 1024 * 1024;
@@ -26,6 +34,11 @@ pub(crate) fn configure_descriptor(descriptor: &mut ProviderDescriptor) {
     if !supports(&descriptor.provider_id) {
         return;
     }
+    descriptor.image_reference_limits.extend(
+        IMAGE_REFERENCE_LIMITS
+            .iter()
+            .map(|&(model, limit)| (model.to_owned(), limit)),
+    );
     if let Some(channel) = descriptor.channels.iter_mut().find(|c| c.id == "default") {
         channel.capabilities.insert(Capability::MediaImage);
         descriptor.capabilities.insert(Capability::MediaImage);
@@ -140,48 +153,7 @@ fn merge_models(
     restricted: bool,
 ) {
     for id in models {
-        let edit = editable.contains(id);
-        if let Some(model) = response.models.iter_mut().find(|m| m.id == *id) {
-            crate::add_media_image_capability(model);
-            let modalities = model
-                .metadata
-                .entry("modalities".into())
-                .or_insert_with(|| json!({}));
-            if !modalities.is_object() {
-                *modalities = json!({});
-            }
-            for (key, additions) in [
-                (
-                    "input",
-                    if edit {
-                        vec!["text", "image"]
-                    } else {
-                        vec!["text"]
-                    },
-                ),
-                ("output", vec!["image"]),
-            ] {
-                let field = modalities
-                    .as_object_mut()
-                    .unwrap()
-                    .entry(key)
-                    .or_insert_with(|| json!([]));
-                if !field.is_array() {
-                    *field = json!([]);
-                }
-                let array = field.as_array_mut().unwrap();
-                if key == "input" && !edit {
-                    array.retain(|value| value.as_str() != Some("image"));
-                }
-                for addition in additions {
-                    if !array.iter().any(|v| v.as_str() == Some(addition)) {
-                        array.push(json!(addition));
-                    }
-                }
-            }
-        } else if !restricted && response.next_cursor.is_none() {
-            response.models.push(DiscoveredModel { id: id.clone(), display_name: id.clone(), family: None, selector: Some(id.clone()), capabilities: vec!["media_image".into()], metadata: [("modalities".into(), json!({"input": if edit { vec!["text", "image"] } else { vec!["text"] }, "output":["image"]}))].into_iter().collect() });
-        }
+        crate::image_models::merge_entry(response, id, id, editable.contains(id), restricted);
     }
 }
 
@@ -216,12 +188,18 @@ pub(crate) fn generate(
     provider: &ProviderSnapshot,
     request: MediaImageRequest,
 ) -> Result<MediaImageResponse, PluginError> {
-    let model = provider
+    let selector = provider
         .model_metadata
         .as_ref()
         .and_then(|m| m.selector.as_deref())
-        .filter(|s| !s.trim().is_empty())
-        .or(provider.model.as_deref().filter(|s| !s.trim().is_empty()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let model = provider
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(selector)
         .ok_or_else(|| invalid("MiniMax image model is missing"))?;
     let key = provider
         .credentials
@@ -230,7 +208,7 @@ pub(crate) fn generate(
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| common::plugin_error(ErrorKind::Auth, "MiniMax apiKey is missing"))?;
-    let body = build_request(model, &request)?;
+    let body = build_request(model, selector, &request)?;
     let url = endpoint(&provider.base_url, !request.references.is_empty())?;
     let headers = crate::fields(vec![
         ("authorization".into(), format!("Bearer {key}")),
@@ -279,12 +257,30 @@ struct ImageRequest<'a> {
     images: Vec<ImageInput>,
 }
 
-fn build_request(model: &str, request: &MediaImageRequest) -> Result<Vec<u8>, PluginError> {
+fn build_request(
+    model: &str,
+    selector: Option<&str>,
+    request: &MediaImageRequest,
+) -> Result<Vec<u8>, PluginError> {
     if request.prompt.trim().is_empty() {
         return Err(invalid("MiniMax image prompt is empty"));
     }
-    if request.references.len() > 16 {
-        return Err(invalid("MiniMax allows at most 16 reference images"));
+    if request.background == Some(stravia_vendor_sdk::MediaImageBackground::Transparent) {
+        return Err(common::plugin_error(
+            ErrorKind::Unsupported,
+            "MiniMax image generation does not support transparent background",
+        ));
+    }
+    let limit = stravia_vendor_sdk::resolve_image_reference_limit(model, selector, |model_id| {
+        IMAGE_REFERENCE_LIMITS
+            .iter()
+            .find_map(|&(id, limit)| (id == model_id).then_some(limit))
+    });
+    let model = selector.unwrap_or(model);
+    if request.references.len() > limit {
+        return Err(invalid(&format!(
+            "Image model {model} allows at most {limit} reference images"
+        )));
     }
     let mut images = Vec::with_capacity(request.references.len());
     let mut encoded_size = 0usize;
@@ -483,6 +479,55 @@ mod tests {
     }
 
     #[test]
+    fn image_reference_limits_enforce_exact_boundaries_before_send() {
+        for provider_id in [
+            "minimax",
+            "minimax-cn",
+            "minimax-coding-plan",
+            "minimax-cn-coding-plan",
+        ] {
+            for &(model, limit) in IMAGE_REFERENCE_LIMITS {
+                crate::tests::assert_image_reference_boundary(
+                    provider_id,
+                    model,
+                    None,
+                    limit,
+                    |selector, request| build_request(model, selector, request),
+                    generate,
+                );
+            }
+            for model in [
+                "MiniMax-H3-Image-Future",
+                "minimax-h3-image",
+                "manual-model",
+            ] {
+                crate::tests::assert_image_reference_boundary(
+                    provider_id,
+                    model,
+                    None,
+                    5,
+                    |selector, request| build_request(model, selector, request),
+                    generate,
+                );
+            }
+            for (model, selector, limit) in [
+                ("custom-alias", Some("  MiniMax-H3-Image-Highspeed  "), 16),
+                ("MiniMax-H3-Image", Some("custom-deployment"), 16),
+                ("MiniMax-H3-Image", Some("  "), 16),
+            ] {
+                crate::tests::assert_image_reference_boundary(
+                    provider_id,
+                    model,
+                    selector,
+                    limit,
+                    |selector, request| build_request(model, selector, request),
+                    generate,
+                );
+            }
+        }
+    }
+
+    #[test]
     fn dynamic_models_merge_and_static_restriction() {
         let generation = schema_models(
             &schema("/v1/images/generations", json!(["new", "new", "other"])),
@@ -600,13 +645,29 @@ mod tests {
             ],
             aspect_ratio: Some(MediaImageAspectRatio::Wide),
             resolution: Some(MediaImageResolution::FourK),
+            background: None,
         };
         let body: Value =
-            serde_json::from_slice(&build_request("manual-model", &request).unwrap()).unwrap();
+            serde_json::from_slice(&build_request("manual-model", None, &request).unwrap())
+                .unwrap();
         assert_eq!(
             body,
             json!({"model":"manual-model","prompt":" prompt ","n":1,"stream":false,"response_format":"b64_json","output_format":"jpeg","aspect_ratio":"16:9","area":"4K","images":[{"image_url":"data:image/png;base64,AQ=="},{"image_url":"data:image/webp;base64,Ag=="}]})
         );
+
+        let transparent = MediaImageRequest {
+            prompt: "logo".into(),
+            references: vec![],
+            aspect_ratio: Some(MediaImageAspectRatio::Portrait2x3),
+            resolution: None,
+            background: Some(stravia_vendor_sdk::MediaImageBackground::Transparent),
+        };
+        assert!(matches!(
+            build_request("manual-model", None, &transparent)
+                .unwrap_err()
+                .kind,
+            ErrorKind::Unsupported
+        ));
     }
 
     #[test]

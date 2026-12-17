@@ -384,7 +384,7 @@ async function showRunInDiagnostics(runId: string) {
                     <dd class="flex flex-wrap gap-1.5">
                       {#each run.linked_ops as op (op.op_id)}
                         <a
-                          href={resolve(`/logs?tab=platform-errors&op=${encodeURIComponent(op.op_id)}`)}
+                          href={resolve(`admin/logs?tab=platform-errors&op=${encodeURIComponent(op.op_id)}`)}
                           class="font-technical text-xs text-primary underline underline-offset-2">
                           {op.domain} ({op.reason})
                         </a>

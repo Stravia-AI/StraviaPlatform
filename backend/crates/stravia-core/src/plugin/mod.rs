@@ -12,13 +12,16 @@ pub mod catalog_sync;
 #[cfg(debug_assertions)]
 pub(crate) mod development;
 pub mod distribution;
-pub(crate) mod execution;
-mod lifecycle;
-pub(crate) mod manager;
+pub mod execution;
+pub mod lifecycle;
+pub mod manager;
 pub mod marketplace;
+#[cfg(any(test, feature = "test-support"))]
+pub mod network;
+#[cfg(not(any(test, feature = "test-support")))]
 pub(crate) mod network;
-pub(crate) mod permissions;
-pub(crate) mod store;
+pub mod permissions;
+pub mod store;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 mod types;
@@ -27,13 +30,13 @@ pub(crate) mod volatile_state;
 mod volatile_state_tests;
 
 pub(crate) use builtin::CompileCache;
-pub(crate) use execution::{
+pub use execution::{
     VendorCallContext, VendorEvent, VendorExecution, VendorRequest, VendorSessionScope,
 };
 #[cfg(test)]
 pub(crate) use lifecycle::VendorOperationTracker;
-pub(crate) use lifecycle::VendorPublicationFence;
-pub(crate) use store::PluginStorageError;
+pub use lifecycle::VendorPublicationFence;
+pub use store::PluginStorageError;
 pub use store::PluginStore;
 #[cfg(test)]
 pub(crate) use store::atomic_journal::JournalScope;

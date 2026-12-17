@@ -46,7 +46,7 @@
 
 ## 可逆脱敏映射与发布
 
-可逆脱敏映射以 Principal 为唯一权限范围：同 API Key 的并发请求与重启可复用有效记录，其他 Key 的字典不参与检测、替换或还原。**Redaction Marker** 为 `<!--sr:<28 位 ASCII 小写字母>-->`，使用独立随机 ID，无秘密或授权含义；它不是 History Marker。
+可逆脱敏映射以 Principal 为唯一权限范围：同 API Key 的并发请求与重启可复用有效记录，其他 Key 的字典不参与检测、替换或还原。**Redaction Marker** 为 `<!-- Stravia Secret · <7 个 v1 词表小写词> -->`（短期双读旧 `<!--sr:<28 位 ASCII 小写字母>-->`，见 [ADR-0114](../adr/0114-three-layer-identifiers-compact-vocab-and-friendly-markers.md)），使用独立随机 77-bit 紧凑 ID，无秘密或授权含义；它不是 History Marker。
 
 1. 在已完成 Request Hook 与历史恢复的 canonical 请求中检测可读文本，按秘密值去重。先可靠登记新映射，再对本次出站视图做最长优先、单次精确替换，不能替换成未持久化标记。
 2. 创建时保存规则归因 `rule_ids`。已知字面值只有在映射未过期且至少有一条归因规则仍启用时参与替换或管理遮罩；无法归因的保留映射可继续保护但不产生归因复用。真实启用规则重新检出时仍可替换，不篡改创建归因。
@@ -108,4 +108,4 @@ Generation Chain 保存客户端历史并在节点事务登记依赖，不把替
 
 [Wire Debug Capture](interaction-observation.md#wire-debug-与脱敏边界) 是原始应用协议取证，只保证永久过滤 HTTP `Authorization` 值；其它头、正文、URL、工具数据和媒体可能含明文。Debug Bundle 不使用普通管理正文遮罩，不得视作无秘密导出。
 
-[History Recall](history-recall.md) 是同 Principal 的模型可见历史投影，不读 Wire Debug；其凭据处理仍受自身入口及模型发送保护约束。无论读取、回放还是遮罩，都不延长映射保留期。
+[History Recall](history-recall.md) 是获授权 Key 可见的项目历史投影，不读 Wire Debug；其凭据处理仍受自身入口及模型发送保护约束。无论读取、回放还是遮罩，都不延长映射保留期。

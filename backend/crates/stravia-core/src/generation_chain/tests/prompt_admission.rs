@@ -748,7 +748,7 @@ async fn failed_no_human_admission_anchors_following_turns() {
 fn history_boundaries_preserve_gap_identity_and_reject_intra_item_merge() {
     use stravia_runtime_contract::protocol::ir::ToolCall;
     let window = VirtualWindow::root();
-    let admission = uuid::Uuid::new_v4();
+    let admission = stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
     let call = ToolCall {
         id: "call_1".into(),
         name: "lookup".into(),
@@ -759,15 +759,15 @@ fn history_boundaries_preserve_gap_identity_and_reject_intra_item_merge() {
         AiItem::output_text("answer"),
         AiItem::function_call(call.clone()),
     ]);
-    let retained = history_boundary_candidate(admission, window, &split, 1).unwrap();
-    let current = history_boundary_candidate(admission, window, &split, 3).unwrap();
+    let retained = history_boundary_candidate(&admission, window, &split, 1).unwrap();
+    let current = history_boundary_candidate(&admission, window, &split, 3).unwrap();
     assert_ne!(retained.id, current.id);
-    let repeated = history_boundary_candidate(admission, window, &split, 1).unwrap();
+    let repeated = history_boundary_candidate(&admission, window, &split, 1).unwrap();
     assert_ne!(retained.id, repeated.id);
     let map = project_history_boundaries(&split, &current, &[retained.clone(), repeated.clone()])
         .unwrap();
-    assert_eq!(map.boundaries[0].id, retained.id.to_string());
-    assert_eq!(map.boundaries[1].id, repeated.id.to_string());
+    assert_eq!(map.boundaries[0].id, retained.id);
+    assert_eq!(map.boundaries[1].id, repeated.id);
     assert_eq!(
         (map.boundaries[0].item_index, map.boundaries[1].item_index),
         (1, 1)
@@ -802,7 +802,7 @@ fn history_boundaries_preserve_gap_identity_and_reject_intra_item_merge() {
             &merged.items
         )
     );
-    let merged_current = history_boundary_candidate(admission, window, &merged, 1).unwrap();
+    let merged_current = history_boundary_candidate(&admission, window, &merged, 1).unwrap();
     assert!(project_history_boundaries(&merged, &merged_current, &[retained]).is_none());
 }
 
@@ -958,7 +958,8 @@ fn verified_window_proof_is_deterministic_and_scoped() {
     assert_eq!(first.index, 1);
     assert_ne!(first.id, source.id);
     boundary.record_ids = vec!["equivalent-registration".into()];
-    boundary.atomic_checkpoint_id = Some(uuid::Uuid::new_v4());
+    boundary.atomic_checkpoint_id =
+        Some(stravia_runtime_contract::identifier::GenerationChainId::new().into_string());
     boundary.operation_id = "equivalent-operation".into();
     assert_eq!(source.install(&owner, &boundary).unwrap(), first);
     assert_ne!(

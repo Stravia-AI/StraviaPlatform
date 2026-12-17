@@ -57,13 +57,13 @@ pub fn output_schema() -> Value {
     serde_json::json!({
         "type": "object",
         "properties": {
-            "path": { "type": "string", "pattern": "^stravia://turns/[a-z]{28}$" },
+            "path": { "type": "string", "pattern": "^stravia://turns/(([A-Z][a-z]{2,6}){7}|[a-z]{28})$" },
             "completion": { "type": "string", "enum": ["complete", "partial"] },
             "artifacts": {
                 "type": "array",
                 "items": {
                     "type": "object",
-                    "properties": { "path": { "type": "string", "pattern": "^stravia://artifacts/[a-z]{55}$" } },
+                    "properties": { "path": { "type": "string", "pattern": "^stravia://artifacts/(([A-Z][a-z]{2,6}){7}|[a-z]{55})$" } },
                     "required": ["path"],
                     "additionalProperties": false
                 }
@@ -85,7 +85,7 @@ pub async fn is_available(
     let Some(service) = service else {
         return false;
     };
-    let Some(model_id) = service.model_id(kind).await else {
+    let Some(model_id) = service.model_id_for_principal(principal, kind).await else {
         return false;
     };
     let model = gateway.host.active_route(&model_id).await;
@@ -93,7 +93,7 @@ pub async fn is_available(
         return false;
     };
     if kind == MediaKind::Audio {
-        let audio_cfg = gateway.host.audio_config().await;
+        let audio_cfg = gateway.host.audio_config_for_principal(principal).await;
         match audio_cfg.mode {
             crate::admin::AudioUnderstandingMode::NativeInference => {
                 if !model_is_eligible(&model, kind) {

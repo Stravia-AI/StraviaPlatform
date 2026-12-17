@@ -125,6 +125,74 @@ impl AgentCallMcpTool {
             gateway,
         }
     }
+
+    async fn resolve_mcp_project_id(&self, context: &McpContext) -> String {
+        let trimmed = context.project_id.trim();
+        if !trimmed.is_empty() && trimmed != crate::db::models::DEFAULT_PROJECT_ID {
+            return trimmed.to_owned();
+        }
+        self.gateway
+            .effective_project_config()
+            .resolve_project_id_for_principal(&Principal::new(context.api_key_id.clone()))
+            .await
+    }
+
+    async fn effective_model_id(
+        &self,
+        project_id: &str,
+        principal: Option<&Principal>,
+    ) -> Option<String> {
+        let def_id = self.definition_id.as_str();
+        if def_id == stravia_media::MEDIA_DEFINITION_ID {
+            return self
+                .gateway
+                .effective_project_config()
+                .resolve_media_understanding_image(project_id)
+                .await
+                .ok()
+                .filter(|cfg| cfg.enabled)
+                .and_then(|cfg| cfg.model_id);
+        }
+        if def_id == stravia_media::AUDIO_DEFINITION_ID {
+            return self
+                .gateway
+                .effective_project_config()
+                .resolve_media_understanding_audio(project_id)
+                .await
+                .ok()
+                .filter(|(cfg, _)| cfg.enabled)
+                .and_then(|(cfg, _)| cfg.model_id);
+        }
+        if def_id == "web_search" {
+            return self
+                .gateway
+                .effective_project_config()
+                .resolve_web_search(project_id)
+                .await
+                .ok()
+                .filter(|cfg| cfg.enabled)
+                .and_then(|cfg| match cfg.backend {
+                    Some(stravia_web_search::WebSearchBackendDraft::External { route_id }) => {
+                        route_id
+                    }
+                    None => None,
+                });
+        }
+        if let Some(principal) = principal {
+            return self
+                .runner
+                .definition_model_for_principal(principal, &self.definition_id)
+                .await;
+        }
+        self.runner.definition_model(&self.definition_id).await
+    }
+
+    fn is_capability_owned(&self) -> bool {
+        let def_id = self.definition_id.as_str();
+        def_id == stravia_media::MEDIA_DEFINITION_ID
+            || def_id == stravia_media::AUDIO_DEFINITION_ID
+            || def_id == "web_search"
+    }
 }
 #[async_trait]
 impl McpTool for AgentCallMcpTool {
@@ -150,7 +218,20 @@ impl McpTool for AgentCallMcpTool {
             .await
             .models
             .iter()
-            .any(|model| model.id == model_id)
+            .any(|model| model.id == model_id || model.model_id == model_id)
+    }
+
+    async fn platform_capability_available_for_project(&self, project_id: &str) -> bool {
+        let Some(model_id) = self.effective_model_id(project_id, None).await else {
+            return false;
+        };
+        self.gateway
+            .model_cache
+            .read()
+            .await
+            .models
+            .iter()
+            .any(|model| model.id == model_id || model.model_id == model_id)
     }
 
     async fn available(&self, context: &McpContext) -> Result<bool, McpToolError> {
@@ -158,7 +239,9 @@ impl McpTool for AgentCallMcpTool {
             return Ok(false);
         }
 
-        let Some(model_id) = self.runner.definition_model(&self.definition_id).await else {
+        let principal = Principal::new(context.api_key_id.clone());
+        let project_id = self.resolve_mcp_project_id(context).await;
+        let Some(model_id) = self.effective_model_id(&project_id, Some(&principal)).await else {
             return Ok(false);
         };
         let model = self
@@ -168,15 +251,23 @@ impl McpTool for AgentCallMcpTool {
             .await
             .models
             .iter()
-            .find(|model| model.id == model_id)
+            .find(|model| model.id == model_id || model.model_id == model_id)
             .cloned();
         let Some(model) = model else {
             return Ok(false);
         };
-        Ok(Security::new(self.gateway.storage.auth())
-            .authorize_principal_model(&Principal::new(context.api_key_id.clone()), &model)
-            .await
-            .is_ok())
+        let security = Security::new(self.gateway.storage.auth());
+        if self.is_capability_owned() {
+            Ok(security
+                .authorize_principal_capability(&principal)
+                .await
+                .is_ok())
+        } else {
+            Ok(security
+                .authorize_principal_model(&principal, &model)
+                .await
+                .is_ok())
+        }
     }
 
     async fn call(
@@ -197,7 +288,9 @@ impl McpTool for AgentCallMcpTool {
         // attribution; an inherited scope (Hook/Platform tool) is reused.
         let scope = crate::mcp::bridge::StandaloneMcpObservationScope::enter(&self.gateway, || {
             crate::mcp::bridge::StandaloneMcpObservation {
-                run_id: stravia_runtime_contract::identifier::new_id(),
+                run_id: stravia_runtime_contract::identifier::new_type_id(
+                    stravia_runtime_contract::identifier::prefix::RUN,
+                ),
                 principal_id: principal.api_key_id().to_owned(),
                 tool_name: self.name.clone(),
                 route_id: self.name.clone(),
@@ -213,7 +306,8 @@ impl McpTool for AgentCallMcpTool {
                     }],
                 ),
             }
-        });
+        })
+        .await;
         let result = scope
             .run(
                 run_agent_call(
@@ -444,7 +538,7 @@ fn agent_call_input_schema() -> Value {
             },
             "previous_path": {
                 "type": "string",
-                "pattern": "^stravia://turns/[a-z]{28}$",
+                "pattern": "^stravia://turns/(([A-Z][a-z]{2,6}){7}|[a-z]{28})$",
                 "maxLength": MAX_AGENT_CALL_TURN_ID_BYTES
             },
             "artifacts": {
@@ -455,7 +549,7 @@ fn agent_call_input_schema() -> Value {
                     "properties": {
                         "path": {
                             "type": "string",
-                            "pattern": "^stravia://artifacts/[a-z]{55}$",
+                            "pattern": "^stravia://artifacts/(([A-Z][a-z]{2,6}){7}|[a-z]{55})$",
                             "maxLength": MAX_AGENT_CALL_ARTIFACT_ID_BYTES
                         }
                     },

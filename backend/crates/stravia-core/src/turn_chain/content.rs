@@ -14,6 +14,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use anyhow::{Context, ensure};
+use serde::Deserialize;
 use serde_json::Value;
 use stravia_runtime_contract::protocol::ir::AiItem;
 use stravia_runtime_contract::protocol::ir::content::{
@@ -43,15 +44,10 @@ const PROFILE_KEYS: &[&str] = &[
     "__open_responses_effective_request",
 ];
 
-pub(super) struct Extracted {
-    pub data: Value,
-    pub slots: Vec<Slot>,
-    pub contents: Vec<Content>,
-}
-
 pub(crate) struct Encoded {
     pub(crate) payload: Vec<u8>,
     pub(crate) contents: Vec<Content>,
+    pub(super) probe_before_encoding: bool,
 }
 
 pub(super) struct StoredNode {
@@ -96,28 +92,25 @@ struct Extraction {
     slots: Vec<Slot>,
     contents: Vec<Content>,
     index: HashMap<ContentDigest, usize>,
-    /// 被移动进 `contents` 后重新分配；重复正文不会保留第二份。
-    scratch: Vec<u8>,
+    raw_bytes: usize,
 }
 
 impl Extraction {
     fn intern(&mut self, digest: ContentDigest, format: ContentFormat, raw: Vec<u8>) -> usize {
-        if let Some(ordinal) = self.index.get(&digest) {
-            return *ordinal;
-        }
         let ordinal = self.contents.len();
-        self.index.insert(digest, ordinal);
+        match self.index.entry(digest) {
+            std::collections::hash_map::Entry::Occupied(entry) => return *entry.get(),
+            std::collections::hash_map::Entry::Vacant(entry) => entry.insert(ordinal),
+        };
+        self.raw_bytes = self.raw_bytes.saturating_add(raw.len());
         self.contents
             .push(Content::with_digest(digest, format, raw));
         ordinal
     }
 
-    fn intern_text(&mut self, text: &str) -> usize {
+    fn intern_text(&mut self, text: String) -> usize {
         let digest = content_store::content_digest(ContentFormat::Text, text.as_bytes());
-        if let Some(ordinal) = self.index.get(&digest) {
-            return *ordinal;
-        }
-        self.intern(digest, ContentFormat::Text, text.as_bytes().to_vec())
+        self.intern(digest, ContentFormat::Text, text.into_bytes())
     }
 
     /// 把 `target` 序列化为紧凑 JSON 单元并置空；null 是「无内容」，保持内联。
@@ -125,9 +118,7 @@ impl Extraction {
         if target.is_null() {
             return Ok(false);
         }
-        self.scratch.clear();
-        serde_json::to_writer(&mut self.scratch, &*target)?;
-        let raw = std::mem::take(&mut self.scratch);
+        let raw = serde_json::to_vec(&*target)?;
         let digest = content_store::content_digest(ContentFormat::Json, &raw);
         let ordinal = self.intern(digest, ContentFormat::Json, raw);
         self.slots.push(Slot::json(path.to_owned(), ordinal));
@@ -154,9 +145,8 @@ enum Pending {
 /// 规则逐个外置。类型化解析失败时整条保持不透明 JSON 单元，原字节原样保留。
 fn externalize_item(target: &mut Value, path: &str, state: &mut Extraction) -> anyhow::Result<()> {
     let mut pending = Vec::new();
-    state.scratch.clear();
-    serde_json::to_writer(&mut state.scratch, &*target)?;
-    if let Ok(item) = serde_json::from_slice::<AiItem>(&state.scratch) {
+    // 只借用已有 JSON 做类型判定；序列化发生在移出正文之后，避免信封保留原正文容量。
+    if let Ok(item) = AiItem::deserialize(&*target) {
         for unit in item_content_units(&item) {
             let Some(body) = target.pointer_mut(&unit.pointer) else {
                 continue;
@@ -166,10 +156,15 @@ fn externalize_item(target: &mut Value, path: &str, state: &mut Extraction) -> a
             }
             let pointer = format!("{path}{}", unit.pointer);
             match unit.body {
-                ContentUnitBody::Text(text) => {
+                ContentUnitBody::Text(_) => {
+                    let Value::String(text) = body else {
+                        continue;
+                    };
+                    let text = std::mem::take(text);
+                    *body = Value::Null;
                     // 跨协议投影文本拆成字面量加共享正文；拼接校验失败则整串存储。
                     pending.push(
-                        match crate::history_marker::syntax::split_projected_text(text) {
+                        match crate::history_marker::syntax::split_projected_text(&text) {
                             Some((prefix, text, suffix)) => Pending::Text {
                                 pointer,
                                 prefix: Some(prefix),
@@ -179,7 +174,7 @@ fn externalize_item(target: &mut Value, path: &str, state: &mut Extraction) -> a
                             None => Pending::Text {
                                 pointer,
                                 prefix: None,
-                                text: text.to_owned(),
+                                text,
                                 suffix: String::new(),
                             },
                         },
@@ -188,16 +183,13 @@ fn externalize_item(target: &mut Value, path: &str, state: &mut Extraction) -> a
                 ContentUnitBody::Json(_) => {
                     pending.push(Pending::Json {
                         pointer,
-                        raw: serde_json::to_vec(&*body)?,
+                        raw: serde_json::to_vec(&body.take())?,
                     });
                 }
             }
-            *body = Value::Null;
         }
     }
-    state.scratch.clear();
-    serde_json::to_writer(&mut state.scratch, &*target)?;
-    let raw = std::mem::take(&mut state.scratch);
+    let raw = serde_json::to_vec(&*target)?;
     let envelope = state.intern(
         content_store::content_digest(ContentFormat::Json, &raw),
         ContentFormat::Json,
@@ -212,7 +204,7 @@ fn externalize_item(target: &mut Value, path: &str, state: &mut Extraction) -> a
                 text,
                 suffix,
             } => {
-                let ordinal = state.intern_text(&text);
+                let ordinal = state.intern_text(text);
                 state
                     .slots
                     .push(Slot::concat(pointer, ordinal, prefix, suffix));
@@ -223,7 +215,7 @@ fn externalize_item(target: &mut Value, path: &str, state: &mut Extraction) -> a
                 text,
                 ..
             } => {
-                let ordinal = state.intern_text(&text);
+                let ordinal = state.intern_text(text);
                 state.slots.push(Slot::text(pointer, ordinal));
             }
             Pending::Json { pointer, raw } => {
@@ -284,68 +276,69 @@ fn walk(target: &mut Value, path: &mut String, state: &mut Extraction) -> anyhow
 
 /// 外置全部正文单元；重复正文共享一个 `Content`，每次出现保留独立槽位，
 /// 因此顺序、重复、转义与 null 都能还原。
-pub(super) fn extract(payload: Value) -> anyhow::Result<Extracted> {
+pub(crate) fn encode(mut payload: Value) -> anyhow::Result<Encoded> {
     let mut state = Extraction::default();
-    let mut path = String::new();
-    let mut payload = payload;
-    walk(&mut payload, &mut path, &mut state)?;
-    Ok(Extracted {
-        data: payload,
-        slots: state.slots,
+    walk(&mut payload, &mut String::new(), &mut state)?;
+    drop(state.index);
+    let payload = content_store::encode_descriptor(&payload, &state.slots)?;
+    // 小批直接在事务外编码，省去一次单独借连接的非权威探查。任一预算超限
+    // 则先查已存摘要，避免为长历史重复压缩；两种路径都在事务内锁定重检。
+    Ok(Encoded {
+        payload,
+        probe_before_encoding: state.contents.len() > 16 || state.raw_bytes > 4096,
         contents: state.contents,
     })
 }
 
-pub(crate) fn encode(payload: Value) -> anyhow::Result<Encoded> {
-    let Extracted {
-        data,
-        slots,
-        contents,
-    } = extract(payload)?;
-    let payload = content_store::encode_descriptor(&data, &slots)?;
-    Ok(Encoded { payload, contents })
+/// 已 intern 的节点与去重后的正文 ID 建引用。ID 顺序就是 descriptor
+/// 的 ordinal；调用方持有写事务。两库的 UNIQUE(node_pk,content_id) 同时
+/// 拒绝多个 ordinal 指向同一正文，不必为每次提交再构造一份 ID 集合。
+pub(super) async fn link_sqlite(
+    connection: &mut sqlx::SqliteConnection<'_>,
+    node_pk: i64,
+    scope_id: i64,
+    ids: &[i64],
+) -> anyhow::Result<()> {
+    i64::try_from(ids.len()).context("history content ordinal overflow")?;
+    for (base, chunk) in ids.chunks(200).enumerate() {
+        let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+            "INSERT INTO turn_node_contents (node_pk, scope_id, ordinal, content_id) ",
+        );
+        query.push_values(chunk.iter().enumerate(), |mut row, (offset, id)| {
+            let ordinal = base * 200 + offset;
+            row.push_bind(node_pk)
+                .push_bind(scope_id)
+                .push_bind(ordinal as i64)
+                .push_bind(*id);
+        });
+        query.build().execute(&mut *connection).await?;
+    }
+    Ok(())
 }
 
-macro_rules! link_backend {
-    ($name:ident, $db:ty, $conn:ty) => {
-        /// 已 intern 的节点与去重后的正文 ID 建引用。ID 顺序就是 descriptor
-        /// 的 ordinal；调用方持有写事务。
-        pub(super) async fn $name(
-            connection: &mut $conn,
-            node_pk: i64,
-            scope_id: i64,
-            ids: &[i64],
-        ) -> anyhow::Result<()> {
-            if ids.is_empty() {
-                return Ok(());
-            }
-            let mut seen = HashSet::with_capacity(ids.len());
-            for id in ids {
-                ensure!(
-                    seen.insert(*id),
-                    "duplicate history content identity at multiple ordinals"
-                );
-            }
-            i64::try_from(ids.len()).context("history content ordinal overflow")?;
-            for (base, chunk) in ids.chunks(200).enumerate() {
-                let mut query = sqlx::QueryBuilder::<$db>::new(
-                    "INSERT INTO turn_node_contents (node_pk, scope_id, ordinal, content_id) ",
-                );
-                query.push_values(chunk.iter().enumerate(), |mut row, (offset, id)| {
-                    let ordinal = base * 200 + offset;
-                    row.push_bind(node_pk)
-                        .push_bind(scope_id)
-                        .push_bind(ordinal as i64)
-                        .push_bind(*id);
-                });
-                query.build().execute(&mut *connection).await?;
-            }
-            Ok(())
-        }
-    };
+/// 同 SQLite 的引用约束；用数组位置恢复零基 ordinal，避免每行重复绑定节点与 scope。
+pub(super) async fn link_postgres(
+    connection: &mut sqlx::PgConnection<'_>,
+    node_pk: i64,
+    scope_id: i64,
+    ids: &[i64],
+) -> anyhow::Result<()> {
+    i64::try_from(ids.len()).context("history content ordinal overflow")?;
+    for (base, chunk) in ids.chunks(200).enumerate() {
+        sqlx::query(
+            "INSERT INTO turn_node_contents(node_pk,scope_id,ordinal,content_id) \
+             SELECT $1,$2,$3::bigint + pos - 1,id \
+             FROM unnest($4::bigint[]) WITH ORDINALITY AS refs(id,pos)",
+        )
+        .bind(node_pk)
+        .bind(scope_id)
+        .bind((base * 200) as i64)
+        .bind(chunk)
+        .execute(&mut *connection)
+        .await?;
+    }
+    Ok(())
 }
-link_backend!(link_sqlite, sqlx::Sqlite, sqlx::SqliteConnection<'_>);
-link_backend!(link_postgres, sqlx::Postgres, sqlx::PgConnection<'_>);
 
 pub(super) async fn read_sqlite(
     connection: &mut sqlx::SqliteConnection<'_>,
@@ -544,6 +537,15 @@ impl RestoredContent {
     }
 }
 
+fn into_body_value(body: content_store::Body) -> anyhow::Result<Value> {
+    match body.format {
+        ContentFormat::Text => Ok(Value::String(
+            String::from_utf8(body.bytes).context("invalid stored text content")?,
+        )),
+        ContentFormat::Json => body.json(),
+    }
+}
+
 /// 把读取到的正文并入缓存。文本正文在缓存中表示为 `Value::String`，
 /// 值本身仍是原始 UTF-8，不做 JSON 转义。
 fn load_bodies(
@@ -552,7 +554,8 @@ fn load_bodies(
     context: &mut Option<&mut TurnReadContext>,
 ) -> anyhow::Result<()> {
     for body in bodies {
-        let value = body.value()?;
+        let id = body.id;
+        let value = into_body_value(body)?;
         let admit = context
             .as_deref()
             .is_some_and(|context| context.admission_open());
@@ -564,12 +567,12 @@ fn load_bodies(
             context
                 .as_deref_mut()
                 .expect("open content admission")
-                .stage_content(body.id, value.clone(), bytes);
+                .stage_content(id, value.clone(), bytes);
             RestoredContent::Shared(value)
         } else {
             RestoredContent::Owned(value)
         };
-        loaded.insert(body.id, restored);
+        loaded.insert(id, restored);
     }
     Ok(())
 }
@@ -774,13 +777,9 @@ fn plan_upgrade_node(
 
 fn decode_upgrade_body(row: content_store::EncodedBody) -> anyhow::Result<(i64, RestoredContent)> {
     let body = content_store::decode_body(row)?;
-    let value = match body.format {
-        ContentFormat::Text => {
-            Value::String(String::from_utf8(body.bytes).context("invalid stored text content")?)
-        }
-        ContentFormat::Json => body.json()?,
-    };
-    Ok((body.id, RestoredContent::Shared(std::sync::Arc::new(value))))
+    let id = body.id;
+    let value = into_body_value(body)?;
+    Ok((id, RestoredContent::Shared(std::sync::Arc::new(value))))
 }
 
 fn apply_upgrade_node(

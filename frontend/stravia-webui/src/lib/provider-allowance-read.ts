@@ -42,6 +42,8 @@ export interface ProviderAllowanceReadEntry {
   canRetry: boolean
   guardError?: unknown
   refreshError?: unknown
+  /** Failure of an explicit check, distinct from a failed read following a confirmed guard save. */
+  checkError?: unknown
   savingGuards: boolean
   resetting: boolean
   canReset: boolean
@@ -60,7 +62,11 @@ export interface ProviderAllowanceReadSnapshot {
 
 type ProviderAllowanceRefreshFailure = { status: 'failed'; error: unknown } | { status: 'ignored' }
 
-export type ProviderAllowanceRefreshOutcome = { status: 'refreshed' } | ProviderAllowanceRefreshFailure
+/** A completed batch may still have a stale or failed upstream sample; report the first in target order. */
+export type ProviderAllowanceRefreshOutcome =
+  | { status: 'refreshed' }
+  | { status: 'incomplete'; snapshot: ProviderAllowanceSnapshot }
+  | ProviderAllowanceRefreshFailure
 
 export type ProviderAllowanceResetControllerOutcome =
   | { status: 'completed'; outcome: ProviderAllowanceResetOutcome; refreshError?: unknown }
@@ -70,6 +76,8 @@ export type ProviderAllowanceResetControllerOutcome =
 interface ProviderAllowanceReadDeps {
   client: QueryClient
   api: ProviderAllowanceReadApi
+  /** List and connection views observe the batch cache only, never join per-target background reads. */
+  passive?: boolean
   onSnapshot?: (snapshot: ProviderAllowanceReadSnapshot) => void
   now?: () => number
   storage?: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>
@@ -117,6 +125,7 @@ export class ProviderAllowanceReadController {
   readonly #resettingProviders = new Set<string>()
   readonly #guardErrors = new Map<string, unknown>()
   readonly #refreshErrors = new Map<string, unknown>()
+  readonly #checkErrors = new Map<string, { error: unknown; fetchedAt: number }>()
   #metadataEpoch = 0
   #refreshingAll = false
   #started = false
@@ -139,6 +148,7 @@ export class ProviderAllowanceReadController {
     })
     this.#targets = new QueryObserver<ProviderAllowanceTarget[]>(deps.client, {
       queryKey: targetsKey,
+      retry: false,
       queryFn: async () => {
         const epoch = this.#metadataEpoch
         const targets = await deps.api.list()
@@ -220,6 +230,7 @@ export class ProviderAllowanceReadController {
         canRetry: !this.#disposed && Boolean(result) && !invalid && !this.#busy(id),
         guardError: this.#guardErrors.get(id),
         refreshError: this.#refreshErrors.get(id),
+        checkError: this.#checkErrors.get(id)?.error ?? result?.error ?? undefined,
         savingGuards: this.#savingGuards.has(id),
         resetting: this.#resettingProviders.has(id),
         canReset:
@@ -233,7 +244,8 @@ export class ProviderAllowanceReadController {
           !snapshot.error &&
           !result?.isError &&
           snapshot.resets != null &&
-          !this.#refreshErrors.has(id),
+          !this.#refreshErrors.has(id) &&
+          !this.#checkErrors.has(id),
         pendingResetGrantId: this.#pendingResetGrantId(id),
       }
     })
@@ -256,7 +268,7 @@ export class ProviderAllowanceReadController {
   start(): void {
     if (this.#started || this.#disposed) return
     this.#started = true
-    this.#providers.setOptions({ ...this.#providers.options, enabled: true })
+    if (!this.#deps.passive) this.#providers.setOptions({ ...this.#providers.options, enabled: true })
     this.#targets.setOptions({ ...this.#targets.options, enabled: true })
     this.#providers.subscribe(() => this.#changed())
     this.#targets.subscribe(() => this.#changed())
@@ -281,6 +293,7 @@ export class ProviderAllowanceReadController {
     await this.#snapshots.get(id)?.refetch()
   }
 
+  /** Publish the single response, including unsuccessful upstream snapshots needed by verification flows. */
   async refreshProvider(
     id: string,
   ): Promise<{ status: 'refreshed'; snapshot: ProviderAllowanceSnapshot } | ProviderAllowanceRefreshFailure> {
@@ -297,9 +310,7 @@ export class ProviderAllowanceReadController {
     this.#refreshingProviders.add(id)
     this.#changed()
     try {
-      const snapshot = await this.#deps.api.refresh(id)
-      this.#publish(snapshot)
-      this.#refreshErrors.delete(id)
+      const snapshot = await this.#refreshTarget(id)
       await this.#refreshMetadata()
       return this.#disposed ? { status: 'ignored' } : { status: 'refreshed', snapshot }
     } catch (error) {
@@ -307,6 +318,29 @@ export class ProviderAllowanceReadController {
     } finally {
       this.#refreshingProviders.delete(id)
       this.#changed()
+    }
+  }
+
+  async #refreshTarget(id: string): Promise<ProviderAllowanceSnapshot> {
+    // A bulk refresh can overtake a background GET (including a guard read).
+    // Advance before dispatch so neither its data nor its credential evidence wins.
+    this.#readEpochs.set(id, (this.#readEpochs.get(id) ?? 0) + 1)
+    try {
+      const snapshot = await this.#deps.api.refresh(id)
+      this.#publish(snapshot)
+      this.#refreshErrors.delete(id)
+      return snapshot
+    } catch (error) {
+      const previous = this.#snapshots.get(id)?.getCurrentResult().data
+      const target = this.#target(id)
+      this.#checkErrors.set(id, {
+        error,
+        fetchedAt: Math.max(
+          snapshotFetchedMs(previous ?? undefined) ?? -Infinity,
+          snapshotFetchedMs(target?.snapshot) ?? -Infinity,
+        ),
+      })
+      throw error
     }
   }
 
@@ -378,6 +412,7 @@ export class ProviderAllowanceReadController {
     return result
   }
 
+  /** Refresh eligible idle targets concurrently, publish each response, and report the first unsuccessful check. */
   async refreshAll(): Promise<ProviderAllowanceRefreshOutcome> {
     if (!this.#started || this.#disposed || this.#refreshingAll || this.#providers.getCurrentResult().isPending)
       return { status: 'ignored' }
@@ -392,8 +427,7 @@ export class ProviderAllowanceReadController {
       const results = await Promise.allSettled(
         pending.map(async (target) => {
           try {
-            this.#publish(await this.#deps.api.refresh(target.provider_id))
-            this.#refreshErrors.delete(target.provider_id)
+            return await this.#refreshTarget(target.provider_id)
           } finally {
             this.#refreshingProviders.delete(target.provider_id)
             this.#changed()
@@ -402,8 +436,12 @@ export class ProviderAllowanceReadController {
       )
       await this.#refreshMetadata()
       if (this.#disposed) return { status: 'ignored' }
-      const failure = results.find((result) => result.status === 'rejected')
-      return failure ? { status: 'failed', error: failure.reason } : { status: 'refreshed' }
+      for (const result of results) {
+        if (result.status === 'rejected') return { status: 'failed', error: result.reason }
+        if (result.value.status !== 'fresh' || result.value.error)
+          return { status: 'incomplete', snapshot: result.value }
+      }
+      return { status: 'refreshed' }
     } catch (error) {
       return this.#disposed ? { status: 'ignored' } : { status: 'failed', error }
     } finally {
@@ -414,7 +452,7 @@ export class ProviderAllowanceReadController {
 
   async setGuard(id: string, key: string, checked: boolean): Promise<void> {
     if (!this.#started || this.#disposed || this.#busy(id)) return
-    const current = this.#snapshots.get(id)?.getCurrentResult().data ?? this.#target(id)?.snapshot
+    const current = this.snapshot.entries.find((entry) => entry.target.provider_id === id)?.snapshot
     if (!current) return
     const keys = new Set([
       ...current.allowances.filter((item) => item.guarded).map((item) => item.key),
@@ -460,7 +498,7 @@ export class ProviderAllowanceReadController {
       this.#deps.client.setQueryData<ProviderAllowanceTarget[]>(targetsKey, (targets) =>
         targets?.map((target) => (target.provider_id === id ? { ...update.target, snapshot } : target)),
       )
-      this.#publish(snapshot)
+      this.#publish(snapshot, 'guards')
       this.#refreshErrors.delete(id)
       confirmed = true
     } catch (error) {
@@ -542,7 +580,8 @@ export class ProviderAllowanceReadController {
     if (invalidSnapshot(snapshot)) this.#discoveredInvalidAt.set(snapshot.provider_id, this.#now())
   }
 
-  #publish(snapshot: ProviderAllowanceSnapshot): void {
+  #publish(snapshot: ProviderAllowanceSnapshot, source: 'check' | 'guards' = 'check'): void {
+    if (source === 'check') this.#checkErrors.delete(snapshot.provider_id)
     if (!this.#disposed) this.#remember(snapshot)
     this.#deps.client.setQueryData(snapshotKey(snapshot.provider_id), snapshot)
     this.#changed()
@@ -565,14 +604,31 @@ export class ProviderAllowanceReadController {
         if (!ids.has(id)) {
           observer.destroy()
           this.#snapshots.delete(id)
+          this.#checkErrors.delete(id)
         }
       }
       for (const target of targets) {
         const id = target.provider_id
         const invalid = this.#credentialInvalid(id)
+        // Guard confirmations may republish the old sample without a successful check.
+        const failure = this.#checkErrors.get(id)
+        if (failure) {
+          const observed = this.#snapshots.get(id)?.getCurrentResult().data
+          if (
+            [target.snapshot, observed].some(
+              (sample) =>
+                sample?.status === 'fresh' &&
+                !sample.error &&
+                (snapshotFetchedMs(sample) ?? -Infinity) > failure.fetchedAt,
+            )
+          ) {
+            this.#checkErrors.delete(id)
+          }
+        }
         const held = 'account_hold' in target ? target.account_hold : target.snapshot?.account_hold
         // 仅等待健康账号正在进行的后台刷新；账号需要验证时，只在用户操作后重试。
         const enabled =
+          !this.#deps.passive &&
           !this.#providers.getCurrentResult().isPending &&
           !invalid &&
           !held &&

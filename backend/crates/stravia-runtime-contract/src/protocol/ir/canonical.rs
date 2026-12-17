@@ -54,8 +54,9 @@ pub fn register_native_sha256(f: NativeSha256Fn) {
     let _ = NATIVE_SHA256.set(f);
 }
 
+/// 按切片顺序计算拼接字节的 SHA-256；未注册宿主加速实现时使用可移植实现。
 #[inline]
-pub(super) fn sha256_slices(chunks: &[&[u8]]) -> [u8; 32] {
+pub(crate) fn sha256_slices(chunks: &[&[u8]]) -> [u8; 32] {
     if let Some(f) = NATIVE_SHA256.get() {
         return f(chunks);
     }
@@ -963,6 +964,33 @@ fn history_content_block_value(block: &ContentBlock) -> serde_json::Value {
             "type": "compaction", "encrypted_content": encrypted_content,
         }),
         ContentBlock::CompactionTrigger {} => serde_json::json!({"type": "compaction_trigger"}),
+        ContentBlock::ConfigurationUpdate(update) => {
+            let mut obj = serde_json::Map::new();
+            obj.insert("type".into(), "configuration_update".into());
+            if let Some(reasoning) = &update.reasoning {
+                let mut r = serde_json::Map::new();
+                if let Some(level) = reasoning.level {
+                    r.insert("level".into(), serde_json::json!(level));
+                }
+                if let Some(summary) = reasoning.summary {
+                    r.insert("summary".into(), serde_json::json!(summary));
+                }
+                if !r.is_empty() {
+                    obj.insert("reasoning".into(), serde_json::Value::Object(r));
+                }
+            }
+            if let Some(format) = &update.response_format
+                && let Ok(value) = serde_json::to_value(format)
+            {
+                obj.insert("response_format".into(), value);
+            }
+            if let Some(verbosity) = update.verbosity
+                && let Ok(value) = serde_json::to_value(verbosity)
+            {
+                obj.insert("verbosity".into(), value);
+            }
+            serde_json::Value::Object(obj)
+        }
         ContentBlock::RedactedThinking { data } => serde_json::json!({
             "type": "redacted_thinking",
             "data": data,

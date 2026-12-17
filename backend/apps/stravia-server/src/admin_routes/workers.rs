@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::time::{Duration, Instant};
+use stravia_admin::GatewayAdminExt;
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -9,21 +10,21 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use futures::stream;
 use serde::Deserialize;
-use stravia_core::Gateway;
-use stravia_core::admin::worker_components::{
+use stravia_admin::worker_components::{
     ComponentInstallApiRequest, ComponentPreflightApiRequest, ComponentUninstallApiRequest,
 };
-use stravia_core::admin::worker_models::{
+use stravia_admin::worker_models::{
     DeleteWorkerModelQuery, EnqueueModelDownloadRequest, HubResolveApiRequest,
     ImportLocalModelsApiRequest, ModelCardApiRequest, ProbeLocalModelsApiRequest,
     RecordLicenseAcceptanceRequest, StorageGcApiRequest, UpdateWorkerModelRequest,
     WorkerModelDiscoverQuery,
 };
-use stravia_core::admin::workers::{
+use stravia_admin::workers::{
     CreateWorkerRequest, DrainWorkerRequest, IssueEnrollmentTokenRequest, PutHubCredentialRequest,
     UpdateWorkerRequest, WorkerAdminError,
 };
-use stravia_core::worker::{WorkerDownloadSettings, WorkerEvent};
+use stravia_core::Gateway;
+use stravia_worker::{WorkerDownloadSettings, WorkerEvent};
 use stravia_worker_contract::ModelDownloadStage;
 use tokio::sync::broadcast;
 
@@ -911,13 +912,13 @@ mod tests {
     use axum::body::{Body, to_bytes};
     use axum::http::{Request, StatusCode};
     use futures::StreamExt;
+    use stravia_admin::identity::AdminAuth;
     use stravia_core::Gateway;
-    use stravia_core::admin::identity::AdminAuth;
     use stravia_core::config::GatewayConfig;
     use stravia_core::db::identity::RouteId;
     use stravia_core::db::models::{CreateTarget, PutRoute, RoutePurpose, TargetConfigMode};
     use stravia_core::error::ResourceBlocker;
-    use stravia_core::worker::{
+    use stravia_worker::{
         ControlFrame, CreateWorkerModelDownloadJob, WorkerControlStream, WorkerDeleteGuard,
         WorkerEvent, WorkerRuntimeConnectionState,
     };
@@ -1710,14 +1711,14 @@ mod tests {
 
     struct StubUpstreamSource {
         fail_upstream: std::sync::atomic::AtomicBool,
-        release: stravia_core::worker::UpstreamEngineRelease,
-        specs_bundle: stravia_core::worker::UpstreamEngineSpecsBundle,
+        release: stravia_worker::UpstreamEngineRelease,
+        specs_bundle: stravia_worker::UpstreamEngineSpecsBundle,
         hub_repos: Vec<stravia_worker_contract::HubRepoSummary>,
     }
 
     impl StubUpstreamSource {
         fn sample() -> Self {
-            use stravia_core::worker::{
+            use stravia_worker::{
                 EngineSpecSourceKind, UpstreamEngineRelease, UpstreamEngineSpecsBundle,
                 UpstreamReleaseAsset,
             };
@@ -1861,12 +1862,12 @@ mod tests {
     }
 
     #[async_trait]
-    impl stravia_core::worker::WorkerEngineUpstreamSource for StubUpstreamSource {
+    impl stravia_worker::WorkerEngineUpstreamSource for StubUpstreamSource {
         async fn fetch_release(
             &self,
             _engine_id: &str,
             _version: Option<&str>,
-        ) -> anyhow::Result<stravia_core::worker::UpstreamEngineRelease> {
+        ) -> anyhow::Result<stravia_worker::UpstreamEngineRelease> {
             if self.fail_upstream.load(std::sync::atomic::Ordering::SeqCst) {
                 anyhow::bail!("simulated GitHub outage");
             }
@@ -1878,7 +1879,7 @@ mod tests {
             _engine_id: &str,
             _engine_tag: &str,
             _if_none_match: Option<&str>,
-        ) -> anyhow::Result<Option<stravia_core::worker::UpstreamEngineSpecsBundle>> {
+        ) -> anyhow::Result<Option<stravia_worker::UpstreamEngineSpecsBundle>> {
             if self.fail_upstream.load(std::sync::atomic::Ordering::SeqCst) {
                 anyhow::bail!("simulated GitHub outage");
             }
@@ -1898,7 +1899,7 @@ mod tests {
 
     async fn http_fixture_with_upstream(
         dir: &std::path::Path,
-        upstream: Arc<dyn stravia_core::worker::WorkerEngineUpstreamSource>,
+        upstream: Arc<dyn stravia_worker::WorkerEngineUpstreamSource>,
     ) -> anyhow::Result<(Gateway, axum::Router, String)> {
         stravia_core::test_support::enable_shared_test_cache();
         let gateway = Gateway::builder(GatewayConfig {
@@ -1923,7 +1924,7 @@ mod tests {
 
     async fn connect_mock_worker_session(
         gw: &Gateway,
-        auth: stravia_core::worker::AuthenticatedWorker,
+        auth: stravia_worker::AuthenticatedWorker,
         name: &str,
         with_audio_engine: bool,
         runtime_id: &str,
@@ -2059,7 +2060,7 @@ mod tests {
         with_audio_engine: bool,
     ) -> anyhow::Result<(
         String,
-        stravia_core::worker::AuthenticatedWorker,
+        stravia_worker::AuthenticatedWorker,
         WorkerControlStream,
     )> {
         let created = gw
@@ -2581,7 +2582,7 @@ mod tests {
         assert_eq!(after_del.install_state, ModelInstallState::Unavailable);
         assert_eq!(
             after_del.selection_policy,
-            stravia_core::worker::WorkerModelSelectionPolicy::ForceDisabled
+            stravia_worker::WorkerModelSelectionPolicy::ForceDisabled
         );
 
         // 5. Probe-local, import-local, storage/gc round-trips
@@ -2824,7 +2825,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             db_job2.status,
-            stravia_core::worker::WorkerDownloadJobStatus::Running
+            stravia_worker::WorkerDownloadJobStatus::Running
         );
 
         // Drain ModelDownloadPause(job1) and ModelDownloadStart(job2)
@@ -2891,10 +2892,7 @@ mod tests {
                 .get_download_job(&job2_id)
                 .await?
                 .unwrap();
-            assert_eq!(
-                j.status,
-                stravia_core::worker::WorkerDownloadJobStatus::Running
-            );
+            assert_eq!(j.status, stravia_worker::WorkerDownloadJobStatus::Running);
             assert_eq!(j.retry_count, expected_retry);
         }
 
@@ -2911,7 +2909,7 @@ mod tests {
                     .get_download_job(&job2_id)
                     .await?
                     .unwrap();
-                if job.status == stravia_core::worker::WorkerDownloadJobStatus::Failed {
+                if job.status == stravia_worker::WorkerDownloadJobStatus::Failed {
                     return anyhow::Ok(job);
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -2920,7 +2918,7 @@ mod tests {
         .await??;
         assert_eq!(
             failed_j2.status,
-            stravia_core::worker::WorkerDownloadJobStatus::Failed
+            stravia_worker::WorkerDownloadJobStatus::Failed
         );
         assert_eq!(failed_j2.retry_count, 5);
         assert_eq!(
@@ -3057,11 +3055,9 @@ mod tests {
         // - 3h ago (outside 1h, inside 6h)
         // - 8d ago (older than 7d + 1h grace -> swept by retention)
         let now_ms = chrono::Utc::now().timestamp_millis();
-        let current_min_ms = stravia_core::worker::floor_bucket_start_ms(
-            now_ms,
-            stravia_core::worker::TELEMETRY_BUCKET_MS,
-        );
-        let b_20m = stravia_core::worker::WorkerTelemetryBucketRecord {
+        let current_min_ms =
+            stravia_worker::floor_bucket_start_ms(now_ms, stravia_worker::TELEMETRY_BUCKET_MS);
+        let b_20m = stravia_worker::WorkerTelemetryBucketRecord {
             worker_id: worker_id.clone(),
             bucket_start_ms: current_min_ms - 20 * 60_000,
             sample_count: 4,
@@ -3095,12 +3091,12 @@ mod tests {
             updated_at: current_min_ms - 20 * 60_000 + 45_000,
             gpu_devices: Vec::new(),
         };
-        let b_3h = stravia_core::worker::WorkerTelemetryBucketRecord {
+        let b_3h = stravia_worker::WorkerTelemetryBucketRecord {
             bucket_start_ms: current_min_ms - 180 * 60_000,
             updated_at: current_min_ms - 180 * 60_000 + 45_000,
             ..b_20m.clone()
         };
-        let b_8d = stravia_core::worker::WorkerTelemetryBucketRecord {
+        let b_8d = stravia_worker::WorkerTelemetryBucketRecord {
             bucket_start_ms: current_min_ms - 8 * 24 * 3_600_000,
             updated_at: current_min_ms - 8 * 24 * 3_600_000 + 45_000,
             ..b_20m.clone()

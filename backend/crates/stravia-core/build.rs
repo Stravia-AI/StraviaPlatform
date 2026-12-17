@@ -6,9 +6,6 @@ use anyhow::{Context, ensure};
 use serde::Deserialize;
 use stravia_runtime_contract::protocol::ir::canonical::{hash_bytes, hash_hex};
 
-#[path = "../stravia-vendor-sdk/build-support/messages.rs"]
-mod messages;
-
 #[derive(Deserialize)]
 struct ComponentRecord {
     vendor_id: String,
@@ -18,20 +15,41 @@ struct ComponentRecord {
 }
 
 fn main() -> anyhow::Result<()> {
-    messages::generate().expect("compile host language catalogs");
     let manifest_dir = PathBuf::from(
         std::env::var_os("CARGO_MANIFEST_DIR").context("missing CARGO_MANIFEST_DIR")?,
     );
-    // sqlx::migrate! 只跟踪已有文件；目录跟踪确保新增迁移也触发重新嵌入。
-    println!(
-        "cargo:rerun-if-changed={}",
-        manifest_dir.join("migrations").display()
-    );
+    let output = PathBuf::from(std::env::var_os("OUT_DIR").context("missing OUT_DIR")?);
+    let zstd_level = if matches!(std::env::var("OPT_LEVEL").as_deref(), Ok("3" | "s" | "z")) {
+        19
+    } else {
+        9
+    };
+
+    pack_migrations(
+        &manifest_dir.join("migrations/sqlite"),
+        &output.join("sqlite_migrations.zst"),
+        zstd_level,
+    )?;
+    pack_migrations(
+        &manifest_dir.join("migrations/postgres"),
+        &output.join("postgres_migrations.zst"),
+        zstd_level,
+    )?;
+    compress_asset(
+        &manifest_dir.join("assets/providers.stravia.json"),
+        &output.join("providers.stravia.json.zst"),
+        zstd_level,
+    )?;
+    compress_asset(
+        &manifest_dir.join("assets/canonical-models.stravia.json"),
+        &output.join("canonical-models.stravia.json.zst"),
+        zstd_level,
+    )?;
+
     let root = manifest_dir
         .ancestors()
         .nth(3)
         .context("Core is outside the workspace layout")?;
-    let output = PathBuf::from(std::env::var_os("OUT_DIR").context("missing OUT_DIR")?);
     println!("cargo:rerun-if-env-changed=STRAVIA_NO_BUNDLED_VENDORS");
     if cfg!(feature = "no-bundled-vendors")
         || std::env::var_os("STRAVIA_NO_BUNDLED_VENDORS")
@@ -64,11 +82,6 @@ fn main() -> anyhow::Result<()> {
             };
             format!("builtin components are missing; run `{task}` before invoking Cargo directly")
         })?)?;
-    let zstd_level = if std::env::var("OPT_LEVEL").as_deref() == Ok("3") {
-        19
-    } else {
-        9
-    };
     let mut seen = BTreeSet::new();
     let mut selected = Vec::new();
     // 按 manifest.json 声明打包组件（由 backend/vendor-plugins.toml 驱动，不再硬编码厂商名）。
@@ -195,5 +208,70 @@ fn main() -> anyhow::Result<()> {
     }
     source.push_str("];\n");
     fs::write(output.join("vendor_components.rs"), source)?;
+    Ok(())
+}
+
+/// 将指定目录下的 SQLx 迁移脚本按与 `sqlx::migrate!` 一致的规则解析并经 zstd 打包。
+fn pack_migrations(dir: &Path, out_path: &Path, zstd_level: i32) -> anyhow::Result<()> {
+    println!("cargo:rerun-if-changed={}", dir.display());
+    let mut entries: Vec<(i64, String, String, bool)> = Vec::new();
+    for entry in fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))? {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let file_name = file_name.to_string_lossy();
+        let Some((ver_str, rest)) = file_name.split_once('_') else {
+            ensure!(
+                !file_name.ends_with(".sql"),
+                "invalid migration filename {}",
+                path.display()
+            );
+            continue;
+        };
+        if !rest.ends_with(".sql") {
+            continue;
+        }
+        ensure!(
+            !rest.ends_with(".up.sql") && !rest.ends_with(".down.sql"),
+            "reversible migrations are not supported by packed migrator: {}",
+            path.display()
+        );
+        println!("cargo:rerun-if-changed={}", path.display());
+        let version: i64 = ver_str
+            .parse()
+            .with_context(|| format!("parse migration version in {}", path.display()))?;
+        let description = rest.trim_end_matches(".sql").replace('_', " ");
+        let sql = fs::read_to_string(&path)
+            .with_context(|| format!("read migration {}", path.display()))?;
+        let no_tx = sql.starts_with("-- no-transaction");
+        entries.push((version, description, sql, no_tx));
+    }
+    entries.sort_by_key(|(version, _, _, _)| *version);
+
+    let mut raw = Vec::new();
+    raw.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    for (version, description, sql, no_tx) in &entries {
+        raw.extend_from_slice(&version.to_le_bytes());
+        raw.push(u8::from(*no_tx));
+        raw.extend_from_slice(&(description.len() as u32).to_le_bytes());
+        raw.extend_from_slice(description.as_bytes());
+        raw.extend_from_slice(&(sql.len() as u32).to_le_bytes());
+        raw.extend_from_slice(sql.as_bytes());
+    }
+    let compressed = zstd::bulk::compress(&raw, zstd_level)
+        .with_context(|| format!("compress migrations from {}", dir.display()))?;
+    fs::write(out_path, compressed)?;
+    Ok(())
+}
+
+fn compress_asset(src: &Path, out_path: &Path, zstd_level: i32) -> anyhow::Result<()> {
+    println!("cargo:rerun-if-changed={}", src.display());
+    let raw = fs::read(src).with_context(|| format!("read asset {}", src.display()))?;
+    let compressed = zstd::bulk::compress(&raw, zstd_level)
+        .with_context(|| format!("compress asset {}", src.display()))?;
+    fs::write(out_path, compressed)?;
     Ok(())
 }

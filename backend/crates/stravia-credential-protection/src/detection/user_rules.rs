@@ -29,6 +29,7 @@ struct CompiledRule {
     matcher: Matcher,
 }
 
+#[derive(Default)]
 pub struct CompiledCustomRules(Vec<CompiledRule>);
 
 impl CompiledCustomRules {

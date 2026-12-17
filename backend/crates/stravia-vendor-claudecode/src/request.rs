@@ -18,7 +18,7 @@ use crate::thinking::{self, ModelProfile};
 use crate::xxhash::Xxh64;
 
 /// 未配置覆盖值时上报的 Claude Code CLI 正式发行版本。
-pub(crate) const DEFAULT_CLIENT_VERSION: &str = "2.1.334";
+pub(crate) const DEFAULT_CLIENT_VERSION: &str = "2.1.346";
 /// 与该 Claude Code 发布包内的 `@anthropic-ai/sdk` 身份保持一致。
 pub(crate) const SDK_VERSION: &str = "0.128.0";
 const RUNTIME_VERSION: &str = "v26.12.1";
@@ -876,7 +876,8 @@ fn beta_header(object: &Map<String, Value>, caps: &ModelCapabilities) -> String 
     if model.contains("haiku") {
         betas.push("claude-code-20250219");
     }
-    if let Some(profile) = ModelProfile::new(model, caps) {
+    let profile = ModelProfile::new(model, caps);
+    if let Some(profile) = &profile {
         if profile.per_turn_effort() {
             betas.push("per-turn-control-2026-07-01");
         }
@@ -890,6 +891,9 @@ fn beta_header(object: &Map<String, Value>, caps: &ModelCapabilities) -> String 
     // Native first-party defaults PBn and DIr both reject only Claude 3.
     if !claude_3 && caps.thinking != Some(false) {
         betas.push("thinking-token-count-2026-05-13");
+    }
+    if profile.is_some_and(|profile| profile.mid_conversation_system()) {
+        betas.push("mid-conversation-system-clear-at-2026-08-21");
     }
     if has_deferred_tools {
         betas.push(TOOL_SEARCH_BETA);

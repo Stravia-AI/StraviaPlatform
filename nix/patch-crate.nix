@@ -4,6 +4,8 @@
   pkg-config,
   openssl,
   zlib,
+  libgit2,
+  sqlite,
 }:
 rustPlatform.buildRustPackage {
   pname = "patch-crate";
@@ -18,6 +20,8 @@ rustPlatform.buildRustPackage {
   buildInputs = [
     openssl
     zlib
+    libgit2
+    sqlite
   ];
   doCheck = false;
 }

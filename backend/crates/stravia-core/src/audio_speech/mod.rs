@@ -18,7 +18,6 @@ use bytes::Bytes;
 use futures::Stream;
 use serde::{Deserialize, Serialize};
 use stravia_runtime_contract::artifact::{ArtifactId, ArtifactSource};
-use stravia_runtime_contract::identifier::new_id;
 use stravia_runtime_contract::model_turn::ModelTurnError;
 use stravia_runtime_contract::protocol::ir::AiRequest;
 use stravia_runtime_contract::{CancellationToken, Deadline, Principal};
@@ -31,7 +30,7 @@ use tokio::sync::mpsc;
 
 use crate::Gateway;
 use crate::db::models::{RouteConfig, RoutePurpose};
-use crate::error::{AccessDenial, AuthFailure, GatewayError};
+use crate::error::{GatewayError, project_media_gateway_error};
 use crate::interaction_observation::{
     AdmissionFacts, ConfirmedUsage, FailureDiagnostic, IngressStart, RejectedOutcome, RunEvent,
     RunObserver, RunOutcome, RunStart,
@@ -45,7 +44,7 @@ use crate::router::selector::{
     AttemptFailureDisposition, RouteAttemptPolicy, SelectedTarget, selected_target_key,
 };
 use crate::rpm::RootRequest;
-use crate::worker::{
+use stravia_worker::{
     IssueUploadGrantRequest, OpenStreamRequest, OpenedCoreStream, WorkerConnectionRegistry,
     WorkerStreamFrame, WorkerStreamOpenError,
 };
@@ -259,27 +258,13 @@ impl AudioSpeechError {
     }
 
     pub fn from_gateway_error(error: GatewayError) -> Self {
-        match error {
-            GatewayError::Unauthorized { reason } => match reason {
-                AuthFailure::Missing => Self::unauthorized("missing_api_key", "Missing API key"),
-                AuthFailure::Invalid => Self::unauthorized("invalid_api_key", "Invalid API key"),
-                AuthFailure::Expired => Self::unauthorized("expired_api_key", "API key expired"),
-            },
-            GatewayError::Forbidden { reason } => match reason {
-                AccessDenial::ModelNotAllowed => Self::forbidden(
-                    "model_not_allowed",
-                    "API key is not authorized for the requested model",
-                ),
-                AccessDenial::IpDenied => Self::forbidden("ip_denied", "Client IP is not allowed"),
-                AccessDenial::Custom(msg) => Self::forbidden("access_denied", msg),
-            },
-            GatewayError::ApiKeySpendLimitReached => {
-                Self::rate_limited("api_key_spend_limit_reached", "API key spend limit reached")
-            }
-            GatewayError::PrincipalRpmExceeded { .. } => {
-                Self::rate_limited("rate_limit_exceeded", "API key RPM limit exceeded")
-            }
-            other => Self::internal(other.to_string()),
+        let projection = project_media_gateway_error(error);
+        Self {
+            status_code: projection.status_code,
+            error_type: projection.error_type,
+            code: projection.code,
+            param: None,
+            message: projection.message,
         }
     }
 
@@ -773,7 +758,14 @@ struct SpeechTurnObservation {
 
 impl SpeechTurnObservation {
     fn new(observer: Option<RunObserver>, route: &RouteConfig) -> Self {
-        let id = observer.as_ref().map(|_| new_id()).unwrap_or_default();
+        let id = observer
+            .as_ref()
+            .map(|_| {
+                stravia_runtime_contract::identifier::new_type_id(
+                    stravia_runtime_contract::identifier::prefix::TRN,
+                )
+            })
+            .unwrap_or_default();
         if let Some(observer) = &observer {
             observer.record(RunEvent::ModelTurnStarted {
                 retention_detached: false,
@@ -883,7 +875,9 @@ impl AudioSpeechService {
         request: SpeechRequest,
         cancellation: CancellationToken,
     ) -> Result<SpeechDelivery, AudioSpeechError> {
-        let request_id = new_id();
+        let request_id = stravia_runtime_contract::identifier::new_type_id(
+            stravia_runtime_contract::identifier::prefix::REQ,
+        );
         let mut ingress_observer = self.gateway.observation.observe_ingress(IngressStart {
             id: request_id.clone(),
             method: "POST".to_owned(),
@@ -932,9 +926,15 @@ impl AudioSpeechService {
         let principal = authenticated.principal.clone();
         ingress_observer
             .set_authenticated_source(principal.api_key_id(), &authenticated.api_key_name);
+        ingress_observer
+            .set_authenticated_project(&authenticated.project_id, &authenticated.project_name);
 
         // 2. Execution policy check (`PolicyResolver`).
-        let policy_ctx = PolicyRequestContext::inference(principal.api_key_id(), &validated.model);
+        let policy_ctx = PolicyRequestContext::inference(
+            principal.api_key_id(),
+            &authenticated.project_id,
+            &validated.model,
+        );
         let execution_policy = match self.gateway.policy_resolver.resolve(&policy_ctx).await {
             Ok(policy) => {
                 if !policy.allows_route(&validated.model) {
@@ -970,34 +970,48 @@ impl AudioSpeechService {
             }
         };
 
-        // 3. SpendLimit pre-check & API Key Root RPM admission.
+        // 3. SpendLimit pre-check & Dual-Layer Root RPM admission.
         let rpm_limit = execution_policy.tighten_rpm_limit(authenticated.rpm_limit);
         let spend_limit_nanos =
             execution_policy.tighten_spend_limit(authenticated.spend_limit_nanos);
 
         if let Err(err) = self
             .gateway
-            .check_api_key_spend_limit(principal.api_key_id(), spend_limit_nanos)
+            .check_dual_spend_limits(
+                &authenticated.project_id,
+                authenticated.project_spend_limit_nanos,
+                principal.api_key_id(),
+                spend_limit_nanos,
+            )
             .await
         {
+            let code = match &err {
+                GatewayError::ProjectSpendLimitReached => "project_spend_limit",
+                _ => "spend_limit",
+            };
             let speech_err = AudioSpeechError::from_gateway_error(err);
             ingress_observer.reject_pending(RejectedOutcome {
                 stage: "admission".to_owned(),
-                code: "spend_limit".to_owned(),
+                code: code.to_owned(),
                 status_code: speech_err.status_code,
                 failure: None,
             });
             return Err(speech_err);
         }
-        if let Err(err) = self
-            .gateway
-            .principal_admission
-            .acquire(&principal, rpm_limit)
-        {
+        if let Err(err) = self.gateway.acquire_dual_rpm(
+            &authenticated.project_id,
+            authenticated.project_rpm_limit,
+            &principal,
+            rpm_limit,
+        ) {
+            let code = match &err {
+                GatewayError::ProjectRpmExceeded { .. } => "project_rpm_limit",
+                _ => "rpm_limit",
+            };
             let speech_err = AudioSpeechError::from_gateway_error(err);
             ingress_observer.reject_pending(RejectedOutcome {
                 stage: "admission".to_owned(),
-                code: "rpm_limit".to_owned(),
+                code: code.to_owned(),
                 status_code: speech_err.status_code,
                 failure: None,
             });
@@ -1810,7 +1824,9 @@ impl AudioSpeechService {
             ));
         }
 
-        let task_id = TaskId::new(new_id());
+        let task_id = TaskId::new(stravia_runtime_contract::identifier::new_type_id(
+            stravia_runtime_contract::identifier::prefix::TSK,
+        ));
         let timeout_ms = remaining_timeout_ms(deadline);
 
         let open_req = OpenStreamRequest {
@@ -1990,7 +2006,9 @@ impl AudioSpeechService {
             ));
         }
 
-        let task_id = TaskId::new(new_id());
+        let task_id = TaskId::new(stravia_runtime_contract::identifier::new_type_id(
+            stravia_runtime_contract::identifier::prefix::TSK,
+        ));
         let timeout_ms = remaining_timeout_ms(deadline);
         let allowed_mime_prefixes = if validated.response_format == AudioFormat::Pcm {
             vec!["audio/".to_owned(), "application/octet-stream".to_owned()]
@@ -2237,7 +2255,7 @@ struct StartedStreamingAttempt {
     eof_audio_duration_ms: Option<u64>,
     stream_already_eof: bool,
     opened_stream: OpenedCoreStream,
-    task_handle: crate::worker::WorkerTaskHandle,
+    task_handle: stravia_worker::WorkerTaskHandle,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2252,7 +2270,7 @@ async fn drive_committed_tts_stream(
     mut eof_audio_duration_ms: Option<u64>,
     stream_already_eof: bool,
     mut opened_stream: OpenedCoreStream,
-    mut task_handle: crate::worker::WorkerTaskHandle,
+    mut task_handle: stravia_worker::WorkerTaskHandle,
     cancellation: CancellationToken,
     mut policy: RouteAttemptPolicy,
     selected: SelectedTarget,

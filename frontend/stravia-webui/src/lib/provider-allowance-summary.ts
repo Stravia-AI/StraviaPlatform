@@ -1,4 +1,4 @@
-import type { Allowance, AllowanceCondition } from '#lib/types.js'
+import type { Allowance, AllowanceCondition, ProviderAllowanceSnapshot } from '#lib/types.js'
 
 export type ForecastBucket = 'exhausted' | 'will_exhaust' | 'no_risk' | 'unknown'
 
@@ -20,6 +20,13 @@ export function forecastBucket(allowance: Pick<Allowance, 'condition' | 'reset_a
   }
 }
 
+/** 仅识别上游明确标记的禁用或无限额度。这两类读数保留展示和守护，但不参与消耗预警。 */
+export function allowanceSpecialState(item: Allowance): 'disabled' | 'unlimited' | undefined {
+  if (item.label?.endsWith(' (disabled)')) return 'disabled'
+  if (item.kind === 'balance' && item.key === 'credits_unlimited') return 'unlimited'
+}
+
+/** 优先使用上游百分比，否则以同计量的剩余值和正上限推算；缺少依据时不返回比例。 */
 export function remainingPercent(
   allowance: Pick<Allowance, 'used_percent' | 'remaining' | 'limit'>,
 ): number | undefined {
@@ -113,4 +120,59 @@ export function summarizeForecast(allowances: readonly Allowance[]): {
     unknown,
     lowestProjected: projected.length ? Math.min(...projected) : undefined,
   }
+}
+
+/** Sorted readings retain their upstream model identity. Only account readings can carry a routing guard. */
+export interface AllowanceWindow {
+  item: Allowance
+  model?: string
+  risk: number
+}
+
+/** One risk decision per connection. Stale readings are history, never current alerts or resets. */
+export interface AllowanceSummary {
+  windows: AllowanceWindow[]
+  state: 'alert' | 'normal' | 'stale' | 'failed' | 'unknown' | 'unchecked'
+  earliestReset?: number
+}
+
+function windowRisk(item: Allowance): number {
+  if (allowanceSpecialState(item)) return 0
+  const bucket = forecastBucket(item)
+  if (bucket === 'exhausted') return 3
+  if (bucket === 'will_exhaust') return 2
+  return effectiveAllowanceCondition(item) === 'tight' ? 1 : 0
+}
+
+/** 按当前预警、可比较的比例和重置时间排序；禁用和无限项仅展示，不参与风险或重置汇总。 */
+export function summarizeAllowance(
+  snapshot?: Pick<ProviderAllowanceSnapshot, 'status' | 'allowances' | 'models' | 'error'>,
+): AllowanceSummary {
+  if (!snapshot) return { windows: [], state: 'unchecked' }
+  const windows: AllowanceWindow[] = snapshot.allowances.map((item) => ({ item, risk: windowRisk(item) }))
+  for (const { model, allowances } of snapshot.models) {
+    for (const item of allowances) windows.push({ item, model, risk: windowRisk(item) })
+  }
+  windows.sort(
+    (a, b) =>
+      b.risk - a.risk ||
+      Number(Boolean(allowanceSpecialState(a.item))) - Number(Boolean(allowanceSpecialState(b.item))) ||
+      (remainingPercent(a.item) ?? Infinity) - (remainingPercent(b.item) ?? Infinity) ||
+      (a.item.reset_at ?? Infinity) - (b.item.reset_at ?? Infinity),
+  )
+  if (snapshot.status !== 'fresh' || snapshot.error) {
+    return { windows, state: windows.length ? 'stale' : 'failed' }
+  }
+  let earliestReset: number | undefined
+  let available = false
+  let allNormal = true
+  for (const { item } of windows) {
+    const special = allowanceSpecialState(item)
+    if (special === 'disabled') continue
+    available = true
+    if (special === 'unlimited') continue
+    if (item.condition !== 'normal') allNormal = false
+    if (item.reset_at != null && (earliestReset == null || item.reset_at < earliestReset)) earliestReset = item.reset_at
+  }
+  return { windows, state: windows[0]?.risk ? 'alert' : available && allNormal ? 'normal' : 'unknown', earliestReset }
 }

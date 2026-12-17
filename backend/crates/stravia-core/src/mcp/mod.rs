@@ -10,6 +10,9 @@ use serde_json::Value;
 use serde_json::json;
 
 pub(crate) mod bridge;
+#[cfg(any(test, feature = "test-support"))]
+pub mod read;
+#[cfg(not(any(test, feature = "test-support")))]
 pub(crate) mod read;
 mod server;
 
@@ -21,6 +24,7 @@ pub(super) const SUBSCRIPTION_POLL_INTERVAL: Duration = Duration::from_secs(1);
 #[derive(Clone)]
 pub struct McpContext {
     pub api_key_id: String,
+    pub project_id: String,
     execution: Option<McpExecutionContext>,
     request_cancellation: Option<stravia_runtime_contract::CancellationToken>,
 }
@@ -35,9 +39,15 @@ impl McpContext {
     pub fn new(api_key_id: String) -> Self {
         Self {
             api_key_id,
+            project_id: crate::db::models::DEFAULT_PROJECT_ID.to_owned(),
             execution: None,
             request_cancellation: None,
         }
+    }
+
+    pub fn with_project_id(mut self, project_id: String) -> Self {
+        self.project_id = project_id;
+        self
     }
 
     pub fn request_cancellation(&self) -> Option<stravia_runtime_contract::CancellationToken> {
@@ -51,6 +61,7 @@ impl McpContext {
     ) -> Self {
         Self {
             api_key_id,
+            project_id: crate::db::models::DEFAULT_PROJECT_ID.to_owned(),
             execution: Some(McpExecutionContext {
                 cancellation,
                 deadline,
@@ -65,6 +76,7 @@ impl McpContext {
         deadline: std::time::Instant,
     ) -> Self {
         Self::with_execution(self.api_key_id.clone(), cancellation, deadline)
+            .with_project_id(self.project_id.clone())
     }
 
     pub(crate) fn execution(
@@ -144,6 +156,18 @@ pub trait McpTool: Send + Sync + 'static {
     async fn input_schema_for(&self, _context: &McpContext) -> Value {
         self.input_schema()
     }
+    /// Resolves description and schemas together so a tool can share one scoped snapshot.
+    async fn resolve_metadata(
+        &self,
+        context: &McpContext,
+    ) -> Result<ResolvedMcpTool, McpToolError> {
+        Ok(ResolvedMcpTool {
+            exposed_name: self.name().to_owned(),
+            description: self.description_for(context).await,
+            input_schema: self.input_schema_for(context).await,
+            output_schema: self.output_schema(),
+        })
+    }
     fn deadline(&self) -> Duration {
         TOOL_DEADLINE
     }
@@ -157,6 +181,12 @@ pub trait McpTool: Send + Sync + 'static {
     /// configured and enabled at the platform level (independent of any single API key's scope).
     async fn platform_capability_available(&self) -> bool {
         true
+    }
+    /// Whether the underlying platform capability is configured and enabled for `project_id`
+    /// after applying project-level feature overrides.
+    async fn platform_capability_available_for_project(&self, project_id: &str) -> bool {
+        let _ = project_id;
+        self.platform_capability_available().await
     }
     async fn available(&self, context: &McpContext) -> Result<bool, McpToolError>;
     async fn call(
@@ -377,11 +407,12 @@ pub trait McpCatalogProvider: Send + Sync + 'static {
     /// when the path is not served by this provider (404).
     fn parse_scope(&self, path: &str) -> Option<String>;
 
-    /// Authorizes an authenticated API key for the resolved endpoint scope.
+    /// Authorizes an authenticated API key and its Project for the resolved endpoint scope.
     async fn authorize_endpoint(
         &self,
         gateway: &crate::Gateway,
         api_key_id: &str,
+        project_id: &str,
         scope: &str,
     ) -> Result<(), McpEndpointAccessError>;
 
@@ -419,6 +450,7 @@ impl McpCatalogProvider for BuiltinMcpCatalogProvider {
         &self,
         _gateway: &crate::Gateway,
         _api_key_id: &str,
+        _project_id: &str,
         _scope: &str,
     ) -> Result<(), McpEndpointAccessError> {
         Ok(())
@@ -433,15 +465,7 @@ impl McpCatalogProvider for BuiltinMcpCatalogProvider {
         let available = gateway.mcp_registry.available(context).await;
         let mut resolved = Vec::with_capacity(available.len());
         for tool in available {
-            let input_schema = tool.input_schema_for(context).await;
-            let description = tool.description_for(context).await;
-            let output_schema = tool.output_schema();
-            resolved.push(ResolvedMcpTool {
-                exposed_name: tool.name().to_owned(),
-                description,
-                input_schema,
-                output_schema,
-            });
+            resolved.push(tool.resolve_metadata(context).await?);
         }
         Ok(resolved)
     }

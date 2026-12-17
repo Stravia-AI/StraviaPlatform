@@ -56,6 +56,7 @@ impl VendorGuest for LifecycleContractVendor {
                 value => panic!("unknown fixture Vendor kind: {value}"),
             },
             supports_tool_feedback: false,
+            forwards_responses_image_generation: None,
             egress_shapes: Vec::new(),
             providers: vec![ProviderDescriptor {
                 provider_id: build_value("STRAVIA_FIXTURE_PROVIDER_ID", "fixture.lifecycle").into(),
@@ -86,6 +87,9 @@ impl VendorGuest for LifecycleContractVendor {
                 capabilities,
                 website: None,
                 implementation: None,
+                image_reference_limits: Default::default(),
+                default_image_reference_limit: None,
+                supports_transparent_image_background: false,
                 config_groups: vec![
                     ConfigGroup {
                         id: "execution".into(),
@@ -208,8 +212,15 @@ impl VendorGuest for LifecycleContractVendor {
                 ],
                 network: NetworkDeclaration {
                     base_url_field: None,
-                    extra_origins: Vec::new(),
-                    field_origins: vec!["auxUrl".into()],
+                    extra_origins: serde_json::from_str(
+                        option_env!("STRAVIA_FIXTURE_ORIGINS_JSON").unwrap_or("[]"),
+                    )
+                    .expect("fixture origins must be valid declarations"),
+                    field_origins: serde_json::from_str(
+                        option_env!("STRAVIA_FIXTURE_FIELD_ORIGINS_JSON")
+                            .unwrap_or(r#"["auxUrl"]"#),
+                    )
+                    .expect("fixture field origins must be valid declarations"),
                 },
                 data_compat: DataCompatibility {
                     private_state_format: build_value("STRAVIA_FIXTURE_STATE_FORMAT", "1")

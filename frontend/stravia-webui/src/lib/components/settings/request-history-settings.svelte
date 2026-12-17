@@ -8,8 +8,11 @@ import InlineSettingInput from '#lib/components/inline-setting-input.svelte'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import SettingRow from '#lib/components/setting-row.svelte'
 import SettingsSection from '#lib/components/settings/settings-section.svelte'
+import ClearHistoryDialog from '#lib/components/clear-history-dialog.svelte'
+import { Button } from '#lib/components/ui/button/index.js'
 import { Skeleton } from '#lib/components/ui/skeleton/index.js'
 
+let clearOpen = $state(false)
 const queryClient = useQueryClient()
 const retentionQuery = createQuery(() => ({
   queryKey: ['setting', 'log_retention_days'],
@@ -46,7 +49,7 @@ async function save(next: string): Promise<string> {
     <SettingRow
       title={m.settings_retention_period_days()}
       labelFor="log-retention"
-      hint={m.settings_history_retention_description()}
+      description={m.settings_history_retention_description()}
       controlSize="number">
       {#snippet children({ titleId })}
         <InlineSettingInput
@@ -63,4 +66,9 @@ async function save(next: string): Promise<string> {
   {:else}
     <div class="p-4" aria-busy="true"><Skeleton class="h-9" /></div>
   {/if}
+  <SettingRow title={m.common_request_history()} description={m.settings_clear_scope()}>
+    <Button variant="outline" size="sm" onclick={() => (clearOpen = true)}>{m.observation_clear_history()}</Button>
+  </SettingRow>
 </SettingsSection>
+
+<ClearHistoryDialog bind:open={clearOpen} />

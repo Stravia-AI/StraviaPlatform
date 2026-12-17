@@ -5,31 +5,55 @@ pub mod formatter;
 pub mod parser;
 pub mod stream;
 
-use serde_json::Value;
 use stravia_runtime_contract::protocol::ir::{AiError, AiErrorKind};
+
+// 只检查载体；附件准入统一校验 Base64，出站时 payload 也可能是延迟内联标记。
+enum InputAudio<'a> {
+    Inline(&'static str, &'a str),
+    File(&'a str),
+}
+
+fn input_audio(part: &serde_json::Value) -> Option<InputAudio<'_>> {
+    use serde_json::Value;
+    match (part.get("audio_url"), part.get("file_id")) {
+        (Some(Value::String(url)), None) => {
+            let (mime, data) = super::base64_data_url(url)?;
+            let mime = crate::attachment::responses_audio_mime(mime)?;
+            (!data.is_empty()).then_some(InputAudio::Inline(mime, data))
+        }
+        (None, Some(Value::String(id))) if !id.trim().is_empty() => Some(InputAudio::File(id)),
+        _ => None,
+    }
+}
 
 pub(super) fn stream_error_kind(error: &AiError) -> AiErrorKind {
     if !matches!(error.kind, AiErrorKind::StreamMidError) {
         return error.kind.clone();
     }
+    let upstream = error.raw.as_ref().and_then(AiError::upstream_error_object);
+    if upstream.is_some_and(|error| {
+        AiError::upstream_error_discriminators(error).any(|value| value == "usage_limit_reached")
+    }) {
+        return AiErrorKind::QuotaExceeded;
+    }
     if let Some(status) = error.status_code.filter(|status| *status >= 400) {
         return AiError::kind_from_status(status, error.raw.as_ref());
     }
-    let Some(upstream) = error
-        .raw
-        .as_ref()
-        .and_then(|raw| raw.pointer("/response/error").or_else(|| raw.get("error")))
-    else {
+    let Some(upstream) = upstream else {
         return error.kind.clone();
     };
+    // error.type 常为通用的 invalid_request，具体的策略码优先。
+    if upstream
+        .get("code")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(AiError::is_content_filter_code)
+    {
+        return AiErrorKind::ContentFiltered;
+    }
     if AiError::kind_from_status(429, upstream.get("code")) == AiErrorKind::QuotaExceeded {
         return AiErrorKind::QuotaExceeded;
     }
-    for discriminator in [upstream.get("type"), upstream.get("code")]
-        .into_iter()
-        .flatten()
-        .filter_map(serde_json::Value::as_str)
-    {
+    for discriminator in AiError::upstream_error_discriminators(upstream) {
         let classified = match discriminator {
             "authentication_error" => Some(AiErrorKind::AuthenticationError),
             "authorization_error" | "permission_error" | "permission_denied" => {
@@ -171,35 +195,6 @@ pub(super) fn validate_extension_item(
         anyhow::bail!("{item_type} field 'path' must be an exact Turn Reference");
     }
     Ok(())
-}
-
-fn native_compaction_item(item: &stravia_runtime_contract::protocol::ir::AiItem) -> Option<Value> {
-    use stravia_runtime_contract::protocol::ir::{ContentBlock, MessageContent};
-    let MessageContent::Blocks(blocks) = &item.content else {
-        return None;
-    };
-    let (kind, encrypted_content) = match blocks.as_slice() {
-        [ContentBlock::Compaction { encrypted_content }] => {
-            ("compaction", Some(encrypted_content.clone()))
-        }
-        [ContentBlock::CompactionTrigger {}] => ("compaction_trigger", None),
-        _ => return None,
-    };
-    let mut wire = item
-        .meta
-        .as_ref()
-        .and_then(|meta| meta.get("__open_responses_item"))
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    wire.insert("type".into(), kind.into());
-    if let Some(encrypted_content) = encrypted_content {
-        wire.insert("encrypted_content".into(), encrypted_content.into());
-    }
-    if let Some(id) = item.id_ref() {
-        wire.insert("id".into(), id.into());
-    }
-    Some(Value::Object(wire))
 }
 
 /// OpenAI server-side compaction permits dropping input/output before the latest

@@ -17,6 +17,7 @@ import pytest
 
 from tests.common.observation_contents import attempt_finishes, attempt_starts
 from tests.common.helpers import (
+    create_scoped_project,
     WebSession, find_free_port, http_bytes, http_request, initialize_server,
     start_stravia_server, stop_stravia_server, upload_artifact, wait_for_setup_token, wait_until_ready,
 )
@@ -50,7 +51,9 @@ def test_first_currency_converts_limits_once_and_cannot_be_bypassed(usage_env):
     first_configured_at = currency["custom"]["configured_at"]
     updated = admin(env, "GET", f"api-keys/{key['id']}")
     assert Decimal(updated["spend_limit"]) == Decimal("36")
-    assert updated["spend"] == {"spent": "0", "reset_at": None}
+    assert updated["spend"]["spent"] == "0"
+    assert updated["spend"]["reset_at"] is None
+    assert updated["spend"]["next_reset_at"] is None
 
     currency = admin(env, "PUT", "currency", {"symbol": "RMB", "usd_rate": "8"})
     assert currency["custom"]["first_rate"] == "7.2"
@@ -90,8 +93,9 @@ def priced_route(env, name, *, billing=None, spend_limit=None, rpm_limit=None, r
                      "target_retry_budget": retry_budget, "target_cooldown_ms": 0}],
     })
     key = admin(env, "POST", "api-keys", {
-        "name": f"{name}-key", "model_ids": [route["id"]], "spend_limit": spend_limit,
-        "rpm_limit": rpm_limit, "mcp_access_enabled": True,
+        "name": f"{name}-key",
+        "project_id": create_scoped_project(env["admin"], env["auth"], [route["id"]]),
+        "spend_limit": spend_limit, "rpm_limit": rpm_limit,
     })
     return provider, route, key
 
@@ -454,12 +458,62 @@ def test_api_key_spend_available_tracks_limit_and_spend(usage_env):
     wait_spent(env, key, "0.02")
     assert admin(env, "GET", f"api-keys/{key['id']}")["spend_available"] == "0.03"
     unlimited = admin(env, "POST", "api-keys", {
-        "name": "unlimited-spend", "model_ids": [route["id"]],
+        "name": "unlimited-spend", "project_id": key["project_id"],
     })
     assert admin(env, "GET", f"api-keys/{unlimited['id']}")["spend_available"] is None
     # 限额降到已用金额以下时可用余额钳到 0，不出现负余额。
     admin(env, "PUT", f"api-keys/{key['id']}", {"spend_limit": "0.01"})
     assert admin(env, "GET", f"api-keys/{key['id']}")["spend_available"] == "0"
+
+
+def test_spend_reset_independent_windows_concurrent_credit_and_cancellation(usage_env):
+    env = usage_env
+    _, route, key = priced_route(env, "periodic", spend_limit="0.02",
+                                billing={"mode": "per_call", "amount": "0.02", "currency": "usd"})
+    key_path = f"api-keys/{key['id']}"
+    project_path = f"projects/{key['project_id']}"
+    call(env, key, route)
+    wait_spent(env, key, "0.02")
+    # 选取远离当前时刻的重置时间；回拨隔离库里的到期点模拟跨过多个周期。
+    clock = f"{(time.gmtime().tm_hour + 12) % 24:02}:00"
+    weekly = {"type": "interval_days", "days": 7, "first_reset_date": "2020-01-01",
+              "time": clock, "timezone": "UTC"}
+    monthly = {"type": "monthly", "day": 31, "time": clock, "timezone": "UTC"}
+    for path, policy in [(key_path, weekly), (project_path, monthly)]:
+        configured = admin(env, "PUT", path, {"spend_limit": "0.02", "spend_reset_policy": policy})
+        assert configured["spend_available"] == "0" and configured["spend_reset_policy"] == policy
+        assert configured["spend"]["reset_at"] is None
+    param = "%s" if env["backend"] == "postgres" else "?"
+    expire_key = (f"UPDATE api_key_spend SET next_reset_at=1 WHERE api_key_id={param}", (key["id"],))
+    expire_project = (f"UPDATE project_spend SET next_reset_at=1 WHERE project_id={param}", (key["project_id"],))
+    _run_sql(env, [expire_key])
+    renewed = admin(env, "GET", key_path)
+    assert renewed["spend_available"] == "0.02" and renewed["spend"]["reset_at"]
+    assert next(k for k in admin(env, "GET", "api-keys") if k["id"] == key["id"])["spend"] == renewed["spend"]
+    status, _ = _proxy(env, key["key"], route["model_id"], [{"role": "user", "content": "project-full"}])
+    assert status == 429
+    assert admin(env, "GET", project_path)["spend_available"] == "0"
+    _run_sql(env, [expire_project])
+    # 两层都要从已耗尽恢复；首笔入账不能沿用旧消费，也不能被第二笔清掉。
+    call(env, key, route, "renewed")
+    assert wait_spent(env, key, "0.02")["spend"]["reset_at"] == renewed["spend"]["reset_at"]
+    assert admin(env, "GET", project_path)["spend"]["spent"] == "0.02"
+    for path in [key_path, project_path]:
+        raised = admin(env, "PUT", path, {"spend_limit": "1"})
+        assert raised["spend_available"] == "0.98"
+    _run_sql(env, [expire_project, expire_key])
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        list(executor.map(lambda i: call(env, key, route, f"parallel-{i}"), range(4)))
+    current = wait_spent(env, key, "0.08")
+    assert current["spend_reset_policy"] == weekly
+    assert admin(env, "GET", project_path)["spend"]["spent"] == "0.08"
+    cleared = admin(env, "POST", f"{key_path}/spend/reset")
+    assert cleared["spent"] == "0" and cleared["next_reset_at"] == current["spend"]["next_reset_at"]
+    fixed = admin(env, "PUT", project_path, {"spend_reset_policy": None})
+    assert fixed["spend_available"] == "0.92" and fixed["spend"]["next_reset_at"] is None
+    unlimited = admin(env, "PUT", key_path, {"spend_limit": None})
+    assert unlimited["spend_reset_policy"] is None and unlimited["spend_available"] is None
+    money(stats(env, "api-keys")[0]["billing"], "0.12", 6)
 
 
 def test_retry_failure_and_disconnect_never_add_successful_billing(usage_env):
@@ -514,7 +568,7 @@ def test_deleted_key_does_not_abort_inflight_money_observation(usage_env):
     money(stats(env)["actual_cost"], "0.00003", 1)
     # A failed foreign-key credit would poison observation purge and later writes.
     clear(env)
-    fresh = admin(env, "POST", "api-keys", {"name": "following-key", "model_ids": [route["id"]]})
+    fresh = admin(env, "POST", "api-keys", {"name": "following-key", "project_id": key["project_id"]})
     call(env, fresh, route)
     wait_spent(env, fresh, "0.02")
     money(stats(env)["actual_cost"], "0.00006", 2)
@@ -564,7 +618,7 @@ def test_mcp_internal_model_uses_called_route_billing_and_root_key(usage_env):
         "enabled": True, "model_id": route["id"], "thinking_level": "medium",
     })
     admin(env, "PUT", f"api-keys/{key['id']}", {
-        "transparent_injection_enabled": True, "transparent_injections": ["media_understanding"],
+        "transparent_injection_enabled": True,
     })
     auth = {"Authorization": f"Bearer {key['key']}"}
     image = base64.b64decode(PNG)
@@ -637,9 +691,8 @@ def test_crash_during_priced_attempt_records_unknown_cost_without_charge(
         _wait_for("priced attempt start before crash", started_attempt)
         # The attempt is still running, so it is neither a known nor unknown cost yet.
         money(stats(env)["actual_cost"], "0", 0)
-        assert admin(env, "GET", f"api-keys/{key['id']}")["spend"] == {
-            "spent": "0", "reset_at": None,
-        }
+        spend = admin(env, "GET", f"api-keys/{key['id']}")["spend"]
+        assert spend["spent"] == "0" and spend["reset_at"] is None
     finally:
         # Kill without a graceful terminal; only restart recovery may close the attempt.
         if env["process"].poll() is None:
@@ -688,9 +741,8 @@ def test_crash_during_priced_attempt_records_unknown_cost_without_charge(
         money(model_row["billing"], "0", 0)
         api_row = stats(restarted_env, "api-keys")[0]
         money(api_row["billing"], "0", 0)
-        assert admin(restarted_env, "GET", f"api-keys/{key['id']}")["spend"] == {
-            "spent": "0", "reset_at": None,
-        }
+        spend = admin(restarted_env, "GET", f"api-keys/{key['id']}")["spend"]
+        assert spend["spent"] == "0" and spend["reset_at"] is None
 
         def recovered_interrupted_run() -> dict[str, Any] | None:
             detail = _detail(restarted_env, interaction["id"])

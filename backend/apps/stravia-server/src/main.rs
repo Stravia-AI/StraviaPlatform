@@ -18,6 +18,8 @@ static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 // 空闲 worker 不再触发惰性回收时会长期滞留已释放页；在多线程启动前将默认延迟设为 0，
 // 同时保留用户通过 `MIMALLOC_PURGE_DELAY` 显式覆盖的能力。
 const MI_OPTION_PURGE_DELAY: std::ffi::c_int = 15;
+// 限制每个常驻工作线程各自保留的压缩上下文、序列化缓冲和分配器工作集。
+// 高并发部署仍可用 TOKIO_WORKER_THREADS 显式覆盖，不限制 blocking 线程池。
 const DEFAULT_MAX_WORKER_THREADS: usize = 8;
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -419,9 +421,12 @@ mod tests {
     #[test]
     fn resolve_worker_threads_caps_default_and_respects_override() {
         assert_eq!(resolve_worker_threads(None, 64), DEFAULT_MAX_WORKER_THREADS);
-        assert_eq!(resolve_worker_threads(None, 4), 4);
+        assert_eq!(resolve_worker_threads(None, 2), 2);
+        assert_eq!(resolve_worker_threads(None, 8), 8);
+        assert_eq!(resolve_worker_threads(None, 16), 8);
         assert_eq!(resolve_worker_threads(None, 0), 1);
         assert_eq!(resolve_worker_threads(Some("16"), 64), 16);
+        assert_eq!(resolve_worker_threads(Some(" 64 "), 64), 64);
         assert_eq!(
             resolve_worker_threads(Some("0"), 64),
             DEFAULT_MAX_WORKER_THREADS

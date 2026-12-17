@@ -13,7 +13,10 @@ let {
 <tr
   bind:this={ref}
   data-slot="table-row"
-  class={cn('border-b transition-colors hover:bg-muted/50 data-[state=selected]:bg-muted', className)}
+  class={cn(
+    'border-b transition-colors duration-[140ms] hover:bg-accent/50 has-[:focus-visible]:bg-accent/50 focus-visible:-outline-offset-2 data-[state=selected]:bg-accent',
+    className,
+  )}
   {...restProps}>
   {@render children?.()}
 </tr>

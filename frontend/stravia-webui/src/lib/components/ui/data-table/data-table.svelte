@@ -119,6 +119,8 @@ interface Props {
   toolbar?: Snippet<[DataTable<TData>]>
   toolbarEnd?: Snippet<[DataTable<TData>]>
   toolbarLast?: Snippet<[DataTable<TData>]>
+  /** Replace the table viewport (including loading and empty states) with a collection rendered from the same row model. */
+  collection?: Snippet<[DataTable<TData>]>
   empty?: Snippet
   loadingContent?: Snippet
   footer?: Snippet<[DataTable<TData>]>
@@ -231,6 +233,7 @@ let {
   toolbar,
   toolbarEnd,
   toolbarLast,
+  collection,
   empty,
   loadingContent,
   footer,
@@ -642,7 +645,8 @@ function isInteractiveTarget(target: EventTarget | null): boolean {
   )
 }
 
-function columnLabel(column: Column<typeof dataTableFeatures, TData, unknown>): string {
+/** Resolve a column's localized label for an external toolbar using getTable(). */
+export function columnLabel(column: Column<typeof dataTableFeatures, TData, unknown>): string {
   const label = column.columnDef.meta?.label
   if (typeof label === 'function') return label()
   if (label) return label
@@ -715,7 +719,8 @@ function renderedRowStyle(item: RenderedRow<TData>): string | undefined {
   return declarations.length > 0 ? declarations.join(';') : undefined
 }
 
-function sortAriaLabel(column: Column<typeof dataTableFeatures, TData, unknown>): string {
+/** Localized next action shared by header sort buttons and external sort menus. */
+export function sortAriaLabel(column: Column<typeof dataTableFeatures, TData, unknown>): string {
   const next = column.getNextSortingOrder()
   const label = columnLabel(column)
   if (next === 'asc') return resolvedLabels.sortAscending(label)
@@ -1060,7 +1065,7 @@ onMount(() => {
       }
     })
   }
-  if (stickyHeader) {
+  if (stickyHeader && headerElement) {
     headerBlockHeight = headerElement.getBoundingClientRect().height
     resizeObserver?.observe(headerElement)
   }
@@ -1076,7 +1081,7 @@ onMount(() => {
         const state = parseDataTableState(raw, stateKey)
         if (Array.isArray(state.sorting)) sorting = state.sorting
         if (Array.isArray(state.columnFilters)) columnFilters = state.columnFilters
-        if (typeof state.globalFilter === 'string') globalFilter = state.globalFilter
+        if (globalFilterEnabled && typeof state.globalFilter === 'string') globalFilter = state.globalFilter
         if (
           state.pagination &&
           Number.isInteger(state.pagination.pageIndex) &&
@@ -1159,7 +1164,7 @@ $effect(() => {
   bind:this={rootElement}
   data-slot="data-table"
   class={cn('@container/data-table flex min-w-0 flex-col gap-3', workbench && 'h-full min-h-0', className)}
-  style="--data-table-header-background:color-mix(in oklab,var(--muted) 45%,var(--background))">
+  style="--data-table-header-background:color-mix(in oklab,var(--accent) 65%,var(--muted))">
   {#if showToolbar}
     <div class="flex flex-wrap items-center gap-2" data-slot="data-table-toolbar">
       {#if toolbar}{@render toolbar(table)}{/if}
@@ -1207,9 +1212,36 @@ $effect(() => {
     <Paginator {table} {pagination} {resolvedLabels} {pageSizeOptions} {pageCount} />
   {/if}
 
+  {#if collection}
+    {@render collection(table)}
+  {:else}
+    {@render tableViewport()}
+  {/if}
+
+  {#if (paginator && (paginatorPosition === 'bottom' || paginatorPosition === 'both')) || hasSelectionControl || footer}
+    <div class="flex flex-wrap items-center gap-3" data-slot="data-table-footer">
+      {#if hasSelectionControl}
+        <p class="me-auto text-sm text-muted-foreground">
+          {resolvedLabels.selectedRows(
+            table.getFilteredSelectedRowModel().flatRows.length,
+            table.getFilteredRowModel().flatRows.length,
+          )}
+        </p>
+      {:else}
+        <div class="me-auto"></div>
+      {/if}
+      {#if footer}{@render footer(table)}{/if}
+      {#if paginator && (paginatorPosition === 'bottom' || paginatorPosition === 'both')}
+        <Paginator {table} {pagination} {resolvedLabels} {pageSizeOptions} {pageCount} />
+      {/if}
+    </div>
+  {/if}
+</div>
+
+{#snippet tableViewport()}
   <ScrollArea.Root
     type="auto"
-    class={cn('relative min-w-0 rounded-md border border-border/60', workbench && 'flex min-h-0 flex-col')}
+    class={cn('relative min-w-0 rounded-lg border border-border/60', workbench && 'flex min-h-0 flex-col')}
     data-slot="data-table-viewport">
     <ScrollArea.Viewport
       bind:ref={viewportElement}
@@ -1322,21 +1354,22 @@ $effect(() => {
         {/if}
       </Table.Root>
     </ScrollArea.Viewport>
+    <!-- 透明边框也可拖动；悬停时只加粗滑块，不改变轨道尺寸和滚动位置。 -->
     <ScrollArea.Scrollbar
       orientation="vertical"
-      class="z-30 flex w-2.5 translate-x-full touch-none select-none p-0.5"
+      class="z-30 flex w-2 touch-none py-1 select-none"
       style={stickyHeader ? `margin-top:${headerBlockHeight}px` : undefined}>
-      <ScrollArea.Thumb class="relative flex-1 rounded-full bg-muted-foreground/40 hover:bg-muted-foreground/70" />
+      <ScrollArea.Thumb
+        class="relative flex-1 rounded-full border-x-2 border-transparent bg-muted-foreground/35 bg-clip-padding hover:border-x hover:bg-muted-foreground/65 active:bg-muted-foreground/80" />
     </ScrollArea.Scrollbar>
-    <ScrollArea.Scrollbar
-      orientation="horizontal"
-      class="z-30 flex h-2.5 translate-y-full touch-none select-none p-0.5">
-      <ScrollArea.Thumb class="relative flex-1 rounded-full bg-muted-foreground/40 hover:bg-muted-foreground/70" />
+    <ScrollArea.Scrollbar orientation="horizontal" class="z-30 flex h-2 touch-none flex-col px-1 select-none">
+      <ScrollArea.Thumb
+        class="relative flex-1 rounded-full border-y-2 border-transparent bg-muted-foreground/35 bg-clip-padding hover:border-y hover:bg-muted-foreground/65 active:bg-muted-foreground/80" />
     </ScrollArea.Scrollbar>
-    <ScrollArea.Corner class="translate-x-full translate-y-full" />
+    <ScrollArea.Corner />
     {#if loading}
       <div
-        class="absolute inset-0 z-40 grid place-items-center bg-background/70"
+        class="absolute inset-0 z-40 grid place-items-center rounded-[inherit] bg-background/70"
         data-slot="data-table-loading-mask"
         role="status"
         aria-live="polite"
@@ -1351,23 +1384,4 @@ $effect(() => {
       </div>
     {/if}
   </ScrollArea.Root>
-
-  {#if (paginator && (paginatorPosition === 'bottom' || paginatorPosition === 'both')) || hasSelectionControl || footer}
-    <div class="flex flex-wrap items-center gap-3" data-slot="data-table-footer">
-      {#if hasSelectionControl}
-        <p class="me-auto text-sm text-muted-foreground">
-          {resolvedLabels.selectedRows(
-            table.getFilteredSelectedRowModel().flatRows.length,
-            table.getFilteredRowModel().flatRows.length,
-          )}
-        </p>
-      {:else}
-        <div class="me-auto"></div>
-      {/if}
-      {#if footer}{@render footer(table)}{/if}
-      {#if paginator && (paginatorPosition === 'bottom' || paginatorPosition === 'both')}
-        <Paginator {table} {pagination} {resolvedLabels} {pageSizeOptions} {pageCount} />
-      {/if}
-    </div>
-  {/if}
-</div>
+{/snippet}

@@ -130,6 +130,9 @@ struct BoundaryProvenance {
     source: Arc<AiRequest>,
     /// Hook 可改写证明来源；最终持久化仍按原始 writer 的 marker 恢复。
     writer_source: Arc<AiRequest>,
+    /// Marker 展开可将多个来源边界折叠到同一个 gap；Hook 改写后仍需原来的归属。
+    writer_gap: usize,
+    marker_projection: crate::history_marker::MarkerProjection,
     /// Proven source-gap to request-gap projection.
     gaps: Vec<usize>,
     /// Resolved Generation Chain parent, used only to recover legacy proofs.
@@ -137,6 +140,37 @@ struct BoundaryProvenance {
     exposed_tools: Vec<String>,
     /// Host-owned source proof; never reconstructed from guest metadata.
     candidate: HistoryBoundaryCandidate,
+}
+
+impl BoundaryProvenance {
+    /// 隐藏轮的执行输入已展开 Marker，但同一次准入内的前轮证明绑定的是 writer。
+    /// 先分别验证当前执行边界与持久化前缀，再把已验证的旧边界映回执行输入。
+    fn project_writer_history(
+        &self,
+        retained: &[HistoryBoundaryCandidate],
+    ) -> Option<HistoryBoundaryMap> {
+        if Arc::ptr_eq(&self.source, &self.writer_source) {
+            return None;
+        }
+        project_history_boundaries(&self.source, &self.candidate, &[])?;
+        let current = usize::try_from(self.candidate.source_item_gap).ok()?;
+        let (writer, gap, gaps) = self.marker_projection.writer_history(
+            Arc::clone(&self.source),
+            &self.writer_source,
+            current,
+            self.writer_gap,
+        )?;
+        let candidate = self.candidate.at_projected_gap(&writer, gap)?;
+        let mut map = project_history_boundaries(&writer, &candidate, retained)?;
+        for entry in &mut map.boundaries {
+            entry.item_index = if entry.id == candidate.id {
+                current
+            } else {
+                *gaps.get(entry.item_index)?
+            };
+        }
+        Some(map)
+    }
 }
 
 #[derive(Clone)]
@@ -167,8 +201,8 @@ async fn fork_lease_at_epoch(
     admissions: Option<&dyn PromptAdmissionStore>,
     plugin_store: &PluginStore,
     principal: &Principal,
-    admission_id: uuid::Uuid,
-    parent_checkpoint_id: Option<uuid::Uuid>,
+    admission_id: String,
+    parent_checkpoint_id: Option<&str>,
     epoch_fence: EpochFence<'_>,
     cancellation: &CancellationToken,
 ) -> Result<AtomicAdmission, TurnLineageError> {
@@ -227,7 +261,7 @@ async fn fork_lease_at_epoch(
     let lease = AtomicLeaseGuard::fork_at_epoch(
         plugin_store.clone(),
         principal_key.clone(),
-        admission_id,
+        admission_id.clone(),
         parent_checkpoint_id,
         epoch,
     )
@@ -238,7 +272,7 @@ async fn fork_lease_at_epoch(
     let context = AtomicConversationContext {
         principal: principal_key,
         admission_id,
-        atomic_lease_id: lease.lease_id(),
+        atomic_lease_id: lease.lease_id().to_owned(),
     };
     Ok(AtomicAdmission { context, lease })
 }
@@ -328,6 +362,8 @@ impl TurnLineage {
             Some(BoundaryProvenance {
                 source: Arc::clone(&source),
                 writer_source: source,
+                writer_gap: write.history_delta_start?,
+                marker_projection: Default::default(),
                 gaps: history_boundary_gaps,
                 parent_id: write.parent_id().map(str::to_owned),
                 exposed_tools: Vec::new(),
@@ -349,7 +385,7 @@ impl TurnLineage {
             let atomic = write.atomic_conversation_context()?;
             let window = write.virtual_window()?;
             let candidate = history_boundary_candidate(
-                atomic.admission_id,
+                &atomic.admission_id,
                 window,
                 request,
                 history_boundary_gap,
@@ -357,6 +393,9 @@ impl TurnLineage {
             Some(BoundaryProvenance {
                 source: Arc::clone(request),
                 writer_source: write.request_snapshot(),
+                // 隐藏轮次仅追加在已投影的输入之后。
+                writer_gap: write.request().items.len(),
+                marker_projection: Default::default(),
                 gaps: (0..=request.items.len()).collect(),
                 parent_id: write.parent_id().map(str::to_owned),
                 exposed_tools: Vec::new(),
@@ -373,10 +412,15 @@ impl TurnLineage {
         &mut self,
         request: &Arc<AiRequest>,
         outcome: &crate::hook::RequestHookOutcome,
+        markers: &mut crate::history_marker::MarkerProjection,
     ) {
-        let Some(boundary) = self.boundary.take() else {
+        if !outcome.preserves_history() {
+            markers.project_gaps(|span| outcome.project_marker_span(span));
+        }
+        let Some(mut boundary) = self.boundary.take() else {
             return;
         };
+        boundary.marker_projection = markers.clone();
         if outcome.preserves_history() {
             self.boundary = Some(boundary);
             return;
@@ -401,7 +445,8 @@ impl TurnLineage {
         }
     }
 
-    /// Standalone `Compact` (`ModelTurnPurpose::Compact`) admission.
+    /// 独立压缩准入：沿用已验证的来源与差量位置，按 Marker 展开后的 gap 投影边界。
+    /// 无法证明差量位置时保留未知状态，不向供应商伪造完整历史边界。
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn for_compaction(
         admissions: &dyn PromptAdmissionStore,
@@ -409,13 +454,17 @@ impl TurnLineage {
         principal: &Principal,
         cancellation: &CancellationToken,
         history_epoch: i64,
-        prepared: Option<&PreparedCompactionInput>,
-        parent_checkpoint_id: Option<uuid::Uuid>,
+        prepared: &PreparedCompactionInput,
+        history_boundary_gaps: Vec<usize>,
+        marker_projection: crate::history_marker::MarkerProjection,
+        parent_checkpoint_id: Option<&str>,
         compaction_source_generation_id: Option<String>,
         generation_root_id: Option<String>,
         parent_target: GenerationParentTarget,
     ) -> Result<Self, TurnLineageError> {
-        let admission_id = uuid::Uuid::new_v4();
+        let admission_id =
+            stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
+        let prompt_uuid = uuid::Uuid::new_v4();
         let created_at_ms = chrono::Utc::now().timestamp_millis();
         let atomic = fork_lease_at_epoch(
             Some(admissions),
@@ -431,31 +480,30 @@ impl TurnLineage {
         )
         .await?;
 
-        let metadata = prepared.and_then(|prepared| {
-            prepared.user_prompt_metadata_for_admission(admission_id, created_at_ms)
-        });
-        let logical_turn = prepared
-            .and_then(|prepared| prepared.logical_turn_for_admission(admission_id, created_at_ms));
-        let virtual_window = prepared
-            .map(|prepared| prepared.source_window_for_admission(uuid::Uuid::new_v4()))
-            .or_else(|| {
-                metadata
-                    .as_ref()
-                    .and_then(|meta| meta.context_window_id.zip(meta.context_window_index))
-                    .map(|(id, index)| VirtualWindow { id, index })
-            });
-        let client_conversation = prepared
-            .map(|prepared| {
-                let (id, created_at_ms) =
-                    prepared.client_conversation_for_admission(admission_id, created_at_ms);
-                ClientConversation { id, created_at_ms }
+        let metadata = prepared.user_prompt_metadata_for_admission(prompt_uuid, created_at_ms);
+        let logical_turn = prepared.logical_turn_for_admission(prompt_uuid, created_at_ms);
+        let window = prepared.source_window_for_admission(uuid::Uuid::new_v4());
+        let virtual_window = Some(window);
+        let (id, created_at_ms) =
+            prepared.client_conversation_for_admission(prompt_uuid, created_at_ms);
+        let client_conversation = Some(ClientConversation { id, created_at_ms });
+        let boundary = prepared.history_delta_start.and_then(|gap| {
+            Some(BoundaryProvenance {
+                source: Arc::clone(&prepared.request),
+                writer_source: Arc::clone(&prepared.request),
+                writer_gap: gap,
+                marker_projection,
+                gaps: history_boundary_gaps,
+                parent_id: prepared.parent_id.clone(),
+                exposed_tools: Vec::new(),
+                candidate: history_boundary_candidate(
+                    &atomic.context.admission_id,
+                    window,
+                    &prepared.request,
+                    gap,
+                )?,
             })
-            .or_else(|| {
-                metadata.as_ref().map(|meta| ClientConversation {
-                    id: meta.client_conversation_id.clone(),
-                    created_at_ms: meta.client_conversation_created_at_ms,
-                })
-            });
+        });
         let user_prompt = metadata.map(|meta| UserPromptFacts {
             user_prompt_index: meta.user_prompt_index,
             user_turn_index: meta.user_turn_index,
@@ -474,7 +522,7 @@ impl TurnLineage {
             generation_parent_target: parent_target,
             compaction_source_generation_id,
             compaction: CompactionState::Unresolved,
-            boundary: None,
+            boundary,
         })
     }
 
@@ -489,7 +537,8 @@ impl TurnLineage {
         context: &mut crate::plugin::execution::VendorCallContext,
     ) -> anyhow::Result<Option<AtomicLeaseGuard>> {
         let guard = if context.atomic_state.is_none() {
-            let admission_id = uuid::Uuid::new_v4();
+            let admission_id =
+                stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
             let atomic = fork_lease_at_epoch(
                 Some(admissions),
                 plugin_store,
@@ -536,7 +585,7 @@ impl TurnLineage {
         plugin_store: &PluginStore,
         compaction: &Compaction,
         principal: &Principal,
-        request: &AiRequest,
+        request: &Arc<AiRequest>,
         cancellation: &CancellationToken,
     ) -> Result<Self, TurnLineageError> {
         if let Some(lineage) = lineage {
@@ -582,7 +631,7 @@ impl TurnLineage {
         plugin_store: &PluginStore,
         compaction: &Compaction,
         principal: &Principal,
-        request: &AiRequest,
+        request: &Arc<AiRequest>,
         cancellation: &CancellationToken,
     ) -> Result<Self, TurnLineageError> {
         let memory_guard = match admissions.memory_history_lock() {
@@ -597,15 +646,17 @@ impl TurnLineage {
             .resolve(principal, &request.items)
             .await?
             .map(Arc::new);
-        let admission_id = uuid::Uuid::new_v4();
+        let admission_id =
+            stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
+        let prompt_uuid = uuid::Uuid::new_v4();
         let principal_key = principal.continuation_key();
         let lease = AtomicLeaseGuard::fork_at_epoch(
             plugin_store.clone(),
             principal_key.clone(),
-            admission_id,
+            admission_id.clone(),
             resolved
                 .as_deref()
-                .and_then(|source| source.atomic_checkpoint_id),
+                .and_then(|source| source.atomic_checkpoint_id.as_deref()),
             epoch,
         )
         .await
@@ -616,18 +667,18 @@ impl TurnLineage {
             context: AtomicConversationContext {
                 principal: principal_key,
                 admission_id,
-                atomic_lease_id: lease.lease_id(),
+                atomic_lease_id: lease.lease_id().to_owned(),
             },
             lease,
         };
         let created_at_ms = chrono::Utc::now().timestamp_millis();
         let logical_turn = LogicalTurn {
-            id: admission_id,
+            id: prompt_uuid,
             created_at_ms,
         };
         let virtual_window = VirtualWindow::root();
         let client_conversation = ClientConversation {
-            id: admission_id.to_string(),
+            id: prompt_uuid.to_string(),
             created_at_ms,
         };
         let mut lineage = existing.unwrap_or_else(|| Self {
@@ -649,6 +700,29 @@ impl TurnLineage {
             .client_conversation
             .get_or_insert(client_conversation);
         lineage.compaction = CompactionState::Resolved(resolved);
+        // 独立执行没有父历史，整个请求是本次准入的差量；同样提供真实根边界。
+        let source = Arc::clone(request);
+        lineage.boundary = Some(BoundaryProvenance {
+            candidate: history_boundary_candidate(
+                &lineage
+                    .atomic
+                    .as_ref()
+                    .expect("independent admission")
+                    .context
+                    .admission_id,
+                virtual_window,
+                request,
+                0,
+            )
+            .expect("root boundary at gap zero"),
+            source: Arc::clone(&source),
+            writer_source: source,
+            writer_gap: 0,
+            marker_projection: Default::default(),
+            gaps: (0..=request.items.len()).collect(),
+            parent_id: None,
+            exposed_tools: Vec::new(),
+        });
         Ok(lineage)
     }
 
@@ -784,10 +858,11 @@ impl TurnLineage {
 /// Configuration for admitting one `Agent Runner` loop's shared lineage.
 pub(crate) struct AgentRunLineageConfig<'a> {
     pub(crate) principal: &'a Principal,
-    pub(crate) admission_id: uuid::Uuid,
+    pub(crate) admission_id: String,
+    pub(crate) logical_turn_id: uuid::Uuid,
     pub(crate) created_at_ms: i64,
     pub(crate) generation_root_id: String,
-    pub(crate) parent_checkpoint_id: Option<uuid::Uuid>,
+    pub(crate) parent_checkpoint_id: Option<String>,
     pub(crate) history_epoch: Option<i64>,
     pub(crate) virtual_window: Option<VirtualWindow>,
     pub(crate) user_prompt_index: u64,
@@ -799,7 +874,7 @@ pub(crate) struct AgentRunLineageConfig<'a> {
 /// Long-lived lineage held across all Model Turns in a single `Agent Runner` loop.
 pub(crate) struct AgentRunLineage {
     principal: Principal,
-    admission_id: uuid::Uuid,
+    admission_id: String,
     atomic: Option<AtomicAdmission>,
     logical_turn: LogicalTurn,
     virtual_window: Option<VirtualWindow>,
@@ -826,8 +901,8 @@ impl AgentRunLineage {
                     admissions,
                     store,
                     config.principal,
-                    config.admission_id,
-                    config.parent_checkpoint_id,
+                    config.admission_id.clone(),
+                    config.parent_checkpoint_id.as_deref(),
                     EpochFence::Expected {
                         epoch: expected_epoch,
                         mismatch_message: "Agent history was cleared",
@@ -844,7 +919,7 @@ impl AgentRunLineage {
             admission_id: config.admission_id,
             atomic,
             logical_turn: LogicalTurn {
-                id: config.admission_id,
+                id: config.logical_turn_id,
                 created_at_ms: config.created_at_ms,
             },
             virtual_window: config.virtual_window,
@@ -874,10 +949,12 @@ impl AgentRunLineage {
         let boundary = input_gap.and_then(|gap| {
             let window = self.virtual_window?;
             let candidate =
-                history_boundary_candidate(self.admission_id, window, source_request, gap)?;
+                history_boundary_candidate(&self.admission_id, window, source_request, gap)?;
             Some(BoundaryProvenance {
                 source: Arc::clone(source_request),
                 writer_source: Arc::clone(source_request),
+                writer_gap: gap,
+                marker_projection: Default::default(),
                 gaps: (0..=source_request.items.len()).collect(),
                 parent_id: None,
                 exposed_tools: Vec::new(),
@@ -898,14 +975,15 @@ impl AgentRunLineage {
         }
     }
 
-    pub(crate) async fn checkpoint(&self) -> Result<Option<uuid::Uuid>, TurnLineageError> {
+    pub(crate) async fn checkpoint(&self) -> Result<Option<String>, TurnLineageError> {
         let Some(atomic) = &self.atomic else {
             return Ok(None);
         };
-        let checkpoint = uuid::Uuid::new_v4();
+        let checkpoint =
+            stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
         atomic
             .lease
-            .checkpoint(checkpoint)
+            .checkpoint(&checkpoint)
             .await
             .map_err(|error| TurnLineageError::AtomicStateUnavailable(error.to_string()))?;
         Ok(Some(checkpoint))
@@ -1150,6 +1228,9 @@ impl SealedTurnLineage {
             {
                 let mut projected =
                     project_history_boundaries(&boundary.source, candidate, &retained);
+                if projected.is_none() && !retained.is_empty() {
+                    projected = boundary.project_writer_history(&retained);
+                }
                 if projected.is_none()
                     && !retained.is_empty()
                     && let Some(parent_id) = boundary.parent_id.as_deref()
@@ -1181,7 +1262,7 @@ impl SealedTurnLineage {
                     })
                     .filter(|map| {
                         map.valid_for(provider_request.items.len())
-                            && map.current_boundary_id == candidate.id.to_string()
+                            && map.current_boundary_id == candidate.id
                             && map.window_id == candidate.window_id.to_string()
                     })
             } else {
@@ -1198,10 +1279,11 @@ impl SealedTurnLineage {
                 .iter()
                 .find(|entry| entry.id == current_id)
                 .and_then(|entry| {
-                    let (full, gap) = crate::history_marker::client_shaped_request_with_boundary(
+                    let (full, gap) = boundary.marker_projection.client_shaped_request_with_boundary(
                         Arc::clone(&sealed_boundary.effective_source),
                         &boundary.writer_source,
                         entry.item_index,
+                        boundary.writer_gap,
                     )?;
                     let tools_change = full.tools.as_ref().is_some_and(|tools| {
                         tools.iter().any(|tool| {
@@ -1228,9 +1310,10 @@ impl SealedTurnLineage {
                     controls.response_format.clone_from(&full.response_format);
                     controls.parameters.clone_from(&full.parameters);
                     if tools_change {
-                        crate::hook::InferenceRun::remove_named_exposed_tools(
+                        crate::hook::InferenceRun::restore_tool_controls(
                             &mut controls,
-                            &boundary.exposed_tools,
+                            &boundary.writer_source,
+                            |name| boundary.exposed_tools.iter().any(|exposed| exposed == name),
                         );
                     }
                     let mut controls = Arc::new(controls);
@@ -1395,6 +1478,56 @@ mod tests {
         item
     }
 
+    #[tokio::test]
+    async fn hidden_round_verifies_retained_writer_prefix_before_mapping_missing_markers() {
+        let principal = Principal::new("hidden-round");
+        let store = crate::history_marker::SqlHistoryMarkerStore::sqlite(test_sqlite_pool().await);
+        let window = VirtualWindow::root();
+        let writer = Arc::new(AiRequest::new(
+            "model",
+            vec![
+                user_item("question"),
+                AiItem::reasoning(
+                    vec![],
+                    vec![],
+                    Some("<!--sh:abcdefghijklmnopqrstuvwxyzab-->".into()),
+                ),
+                AiItem::output_text("answer"),
+                user_item("continue"),
+            ],
+        ));
+        let mut model = writer.as_ref().clone();
+        let (_, projection) =
+            crate::history_marker::MarkerProjection::resolve(&store, &principal, &mut model)
+                .await
+                .unwrap();
+        let mut retained = history_boundary_candidate("admission", window, &writer, 3).unwrap();
+        let mut hidden = [
+            AiItem::output_text("hidden call"),
+            AiItem::output_text("hidden result"),
+        ];
+        crate::history_marker::mark_current_run_projected(&mut hidden);
+        model.items.extend(hidden);
+        let candidate = history_boundary_candidate("admission", window, &model, 4).unwrap();
+        let boundary = BoundaryProvenance {
+            writer_gap: writer.items.len(),
+            writer_source: writer,
+            marker_projection: projection,
+            gaps: (0..=model.items.len()).collect(),
+            source: Arc::new(model),
+            candidate,
+            parent_id: None,
+            exposed_tools: vec![],
+        };
+        let map = boundary
+            .project_writer_history(std::slice::from_ref(&retained))
+            .unwrap();
+        assert_eq!(map.boundaries[0].item_index, 2);
+        assert_eq!(map.boundaries[1].item_index, 4);
+        retained.source_prefix_hash[0] ^= 1;
+        assert!(boundary.project_writer_history(&[retained]).is_none());
+    }
+
     #[test]
     fn boundary_map_remove_items_preserves_distinct_ids_at_collapsed_gap() {
         let mut boundaries = AttemptBoundaries {
@@ -1482,8 +1615,13 @@ mod tests {
     fn stage_reasoning_change_preserves_boundary_identity_at_unchanged_gap() {
         let source = Arc::new(AiRequest::new("model", vec![AiItem::output_text("answer")]));
         let window = VirtualWindow::root();
-        let original =
-            history_boundary_candidate(uuid::Uuid::new_v4(), window, &source, 1).unwrap();
+        let original = history_boundary_candidate(
+            stravia_runtime_contract::identifier::GenerationChainId::new().into_string(),
+            window,
+            &source,
+            1,
+        )
+        .unwrap();
         let mut reasoning = source.reasoning.clone();
         reasoning.level = Some(ThinkingLevel::High);
         let mut effective = Arc::clone(&source);
@@ -1548,7 +1686,8 @@ mod tests {
         let admissions = storage.prompt_admissions();
         let cancellation = CancellationToken::new();
 
-        let admission_id = uuid::Uuid::new_v4();
+        let admission_id =
+            stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
         let window = VirtualWindow::root();
         let original_request = Arc::new(AiRequest::new(
             "route-1",
@@ -1559,7 +1698,8 @@ mod tests {
             Some(&plugin_store),
             AgentRunLineageConfig {
                 principal: &principal,
-                admission_id,
+                admission_id: admission_id.clone(),
+                logical_turn_id: uuid::Uuid::new_v4(),
                 created_at_ms: 1_000,
                 generation_root_id: "root-lineage".into(),
                 parent_checkpoint_id: None,
@@ -1760,7 +1900,9 @@ mod tests {
             None,
             AgentRunLineageConfig {
                 principal: &principal,
-                admission_id: uuid::Uuid::new_v4(),
+                admission_id: stravia_runtime_contract::identifier::GenerationChainId::new()
+                    .into_string(),
+                logical_turn_id: uuid::Uuid::new_v4(),
                 created_at_ms: 10,
                 generation_root_id: "root".into(),
                 parent_checkpoint_id: None,
@@ -1789,5 +1931,218 @@ mod tests {
         .err()
         .expect("unleased identity rejected");
         assert_eq!(err.code(), "atomic_state_unavailable");
+    }
+
+    #[tokio::test]
+    async fn for_compaction_projects_history_boundaries_for_codex_lite_history() {
+        let principal = Principal::new("key-compact-boundaries");
+        let pool = test_sqlite_pool().await;
+        let storage = crate::storage::SqliteStorage::from_pool(pool.clone());
+        let compaction = Compaction::sqlite(pool.clone());
+        let chain = GenerationChain::from_turn_chain(
+            Arc::new(crate::turn_chain::SqlTurnChainStore::sqlite(
+                pool.clone(),
+                crate::history_retention::HistoryRetention::for_tests(),
+            )),
+            None,
+            crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+            crate::history_retention::HistoryRetention::for_tests(),
+        )
+        .with_prompt_admissions(storage.prompt_admissions())
+        .with_atomic_state(storage.vendor_plugins().clone());
+        let plugin_store = storage.vendor_plugins().clone();
+        let admissions = storage.prompt_admissions();
+        let mappings = SqlMappingStore::sqlite(pool);
+
+        plugin_store
+            .install(
+                &crate::plugin::store::InstalledPlugin {
+                    vendor_id: "openai-codex".into(),
+                    version: "test".into(),
+                    source: "local".into(),
+                    descriptor: "{}".into(),
+                    component: bytes::Bytes::new(),
+                    digest: "test".into(),
+                    revision: 1,
+                    data_epoch: 1,
+                    installed_at: 1,
+                    origin: None,
+                },
+                None,
+                &[],
+            )
+            .await
+            .expect("install test vendor");
+        let provider = storage
+            .providers()
+            .create(crate::db::models::CreateProviderRecord {
+                name: "Codex".into(),
+                vendor: Some("openai-codex".into()),
+                protocol: "open-responses".into(),
+                base_url: "http://127.0.0.1:9".into(),
+                preset_key: None,
+                channel: Some("default".into()),
+                models_source: None,
+                static_models: None,
+                api_key: String::new(),
+                adapter_credentials: "{}".into(),
+                vendor_options: "{}".into(),
+                auth_mode: "apikey".into(),
+                proxy_mode: "none".into(),
+            })
+            .await
+            .expect("create test provider");
+
+        // 模拟一条包含历史消息与 trailing compaction_trigger 的独立压缩请求。
+        let compact_request = Arc::new(AiRequest::new(
+            "gpt-6.2-sol",
+            vec![
+                user_item("inspect the repository"),
+                AiItem {
+                    role: stravia_runtime_contract::protocol::ir::Role::User,
+                    content: stravia_runtime_contract::protocol::ir::MessageContent::Blocks(vec![
+                        stravia_runtime_contract::protocol::ir::ContentBlock::CompactionTrigger {},
+                    ]),
+                    tool_calls: None,
+                    tool_call_id: None,
+                    meta: None,
+                },
+            ],
+        ));
+        let history_epoch = admissions.history_epoch().await.expect("history epoch");
+        for case in 0..5 {
+            let inherited = matches!(case, 1 | 2 | 4);
+            let cancellation = CancellationToken::new();
+            let mut compact_request = Arc::clone(&compact_request);
+            let mut expected_gap = if inherited {
+                let mut source_request =
+                    AiRequest::new("gpt-6.2-sol", vec![user_item("inspect the repository")]);
+                if case == 2 {
+                    let mut control =
+                        AiItem::output_text("Use the current compaction instructions");
+                    control.role = Role::Developer;
+                    source_request.items.insert(0, control);
+                }
+                let mut source = chain
+                    .begin(principal.clone(), source_request)
+                    .await
+                    .expect("begin parent");
+                source.admit_user_prompt().await.expect("admit parent");
+                let mut response = stravia_runtime_contract::protocol::ir::AiResponse::new(
+                    "parent",
+                    "gpt-6.2-sol",
+                );
+                response
+                    .items
+                    .push(AiItem::output_text("inspection completed"));
+                assert!(source.stage(
+                    &mut response,
+                    &super::super::GenerationSource::Hook {
+                        protocol:
+                            stravia_runtime_contract::protocol::ids::OPEN_RESPONSES_2026_04_24,
+                    },
+                    None
+                ));
+                source.persist().await.expect("persist delivered parent");
+                Arc::make_mut(&mut compact_request)
+                    .items
+                    .insert(1, response.items[0].clone());
+                2
+            } else {
+                0
+            };
+            if matches!(case, 2..=4) {
+                let mut control = AiItem::output_text("Use the current compaction instructions");
+                control.role = Role::Developer;
+                let items = &mut Arc::make_mut(&mut compact_request).items;
+                if case == 4 {
+                    items.insert(items.len() - 1, control);
+                } else {
+                    items.insert(0, control);
+                    if inherited {
+                        expected_gap += 1;
+                    }
+                }
+            }
+            let prepared = chain
+                .prepare_compaction(principal.clone(), Arc::clone(&compact_request))
+                .await
+                .expect("prepare compaction");
+            assert_eq!(
+                prepared.parent_id.is_some(),
+                inherited,
+                "case {case}: source ancestry"
+            );
+
+            let lineage = TurnLineage::for_compaction(
+                admissions.as_ref(),
+                &plugin_store,
+                &principal,
+                &cancellation,
+                history_epoch,
+                &prepared,
+                (0..=prepared.request.items.len()).collect(),
+                Default::default(),
+                prepared.atomic_parent_checkpoint_id.as_deref(),
+                prepared.parent_id.clone(),
+                prepared.root_id.clone(),
+                prepared.parent_target.clone(),
+            )
+            .await
+            .expect("for_compaction lineage");
+
+            let mut sealed_request = Arc::clone(&prepared.request);
+            let (sealed, ()) = lineage
+                .seal_before_redaction(&mut sealed_request, &compaction, &principal, async |_| {
+                    Ok::<_, ModelTurnError>(())
+                })
+                .await
+                .expect("seal compaction lineage");
+
+            let boundaries = sealed
+                .prepare_attempt_boundaries(
+                    &plugin_store,
+                    &chain,
+                    &mappings,
+                    &principal,
+                    "openai-codex",
+                    &provider.id,
+                    &sealed_request,
+                )
+                .await
+                .expect("prepare compaction attempt boundaries");
+
+            let mut metadata = BTreeMap::new();
+            sealed.project_vendor_metadata(&mut metadata, &principal, "provider-codex:gpt-6.2-sol");
+            let mut context = crate::plugin::execution::VendorCallContext::new(
+                cancellation.clone(),
+                stravia_runtime_contract::Deadline::never(),
+            );
+            context.metadata = metadata;
+            boundaries.apply_to_vendor_context(&mut context);
+
+            let raw = context.metadata.get("history_boundaries").expect(
+                "standalone compaction must supply history_boundaries for Codex lite_history",
+            );
+            assert_eq!(raw["version"], 1);
+            assert_eq!(raw["coverage"], "complete");
+            assert_eq!(raw["window_id"], context.metadata["context_window_id"]);
+            assert!(
+                raw["boundaries"]
+                    .as_array()
+                    .is_some_and(|entries| !entries.is_empty()),
+                "history_boundaries must contain at least current_boundary_id"
+            );
+            let current = raw["boundaries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["id"] == raw["current_boundary_id"])
+                .unwrap();
+            assert_eq!(
+                current["item_index"], expected_gap,
+                "case {case}: current boundary gap"
+            );
+        }
     }
 }

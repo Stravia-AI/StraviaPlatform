@@ -4,9 +4,7 @@ import { prepareApp } from './prepare-app'
 test.describe('multi-tab state persistence', () => {
   test('connect persists active tab across reload and restores code options on back navigation', async ({ page }) => {
     await prepareApp(page)
-    await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: [] } }))
-    await page.route('**/api/v1/api-keys', (route) => route.fulfill({ json: { data: [] } }))
-    await page.goto('/connect')
+    await page.goto('/projects/default/connect')
 
     await page.getByRole('tab', { name: 'Code', exact: true }).click()
     await expect(page).toHaveURL(/\/connect\?tab=code$/)
@@ -16,8 +14,8 @@ test.describe('multi-tab state persistence', () => {
     await expect(page.getByRole('tab', { name: 'Code', exact: true })).toHaveAttribute('aria-selected', 'true')
 
     await page.getByRole('tab', { name: 'cURL', exact: true }).click()
-    await page.getByRole('link', { name: 'Providers', exact: true }).click()
-    await expect(page).toHaveURL(/\/providers$/)
+    await page.locator('nav a[href="/projects/default/models"]').click()
+    await expect(page).toHaveURL(/\/projects\/default\/models$/)
 
     await page.goBack()
     await expect(page).toHaveURL(/\/connect\?tab=code$/)
@@ -29,7 +27,7 @@ test.describe('multi-tab state persistence', () => {
     await prepareApp(page)
     await page.route('**/api/v1/vendor-plugins', (route) => route.fulfill({ json: { data: [] } }))
     await page.route('**/api/v1/plugin-marketplace**', (route) =>
-      route.fulfill({ json: { data: { sources: [], entries: [], update_count: 0 } } }),
+      route.fulfill({ json: { data: { sources: [], entries: [], update_count: 0, auto_updates: [] } } }),
     )
     await page.goto('/vendor-plugins')
 
@@ -178,7 +176,7 @@ test.describe('multi-tab state persistence', () => {
     // 在同一帧内先点当前路由侧栏链接，再立即切到 Client Errors：
     // SvelteKit 延迟启动的 link 导航不得覆盖随后发生的页签切换。
     await page.evaluate(() => {
-      const link = document.querySelector<HTMLAnchorElement>('a[href="/logs"]')
+      const link = document.querySelector<HTMLAnchorElement>('a[href="/admin/logs"]')
       const tab = Array.from(document.querySelectorAll<HTMLButtonElement>('[role="tab"]')).find(
         (el) => el.textContent?.trim() === 'Client Errors',
       )
@@ -193,7 +191,7 @@ test.describe('multi-tab state persistence', () => {
     await expect(page.locator('table[aria-label="Client Errors"]')).toContainText('race-rejected-model')
 
     // 之后显式再次点击侧栏 /logs 仍应正常回到默认页签。
-    await page.locator('a[href="/logs"]').first().click()
+    await page.locator('a[href="/admin/logs"]').first().click()
     await expect(page).toHaveURL(/\/logs$/)
     await expect(page.getByRole('tab', { name: 'Interaction Chains', exact: true })).toHaveAttribute(
       'aria-selected',

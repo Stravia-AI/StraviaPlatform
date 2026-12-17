@@ -16,8 +16,8 @@ use crate::router::{AttemptFailureDisposition, RouteSelector, selected_target_ke
 
 use super::provider::{AttemptCostContext, AttemptObservation};
 
-pub(crate) struct VendorRouteExecution {
-    pub(crate) output: OperationOutput,
+pub struct VendorRouteExecution {
+    pub output: OperationOutput,
     pub(crate) publication: VendorPublicationFence,
     pub(crate) provider_id: String,
     pub(crate) upstream_model: String,
@@ -44,7 +44,11 @@ impl CapabilityObservation {
     ) -> Self {
         let id = observer
             .as_ref()
-            .map(|_| stravia_runtime_contract::identifier::new_id())
+            .map(|_| {
+                stravia_runtime_contract::identifier::new_type_id(
+                    stravia_runtime_contract::identifier::prefix::ATT,
+                )
+            })
             .unwrap_or_default();
         if let Some(observer) = &observer {
             observer.record(crate::interaction_observation::RunEvent::ModelTurnStarted {
@@ -86,7 +90,27 @@ impl Drop for CapabilityObservation {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("Failed to load the route's provider or model")]
+struct RouteLookupFailed;
+
 impl Gateway {
+    /// 配置不匹配表示不可选；读取存储失败时，不能向接入页返回空候选。
+    pub(crate) async fn vendor_route_eligible(
+        &self,
+        route: &RouteConfig,
+        capability: Capability,
+    ) -> anyhow::Result<bool> {
+        match self
+            .validate_vendor_route_capability(route, capability)
+            .await
+        {
+            Ok(()) => Ok(true),
+            Err(error) if error.is::<RouteLookupFailed>() => Err(error),
+            Err(_) => Ok(false),
+        }
+    }
+
     /// Re-read both the Route and raw model declaration at the send boundary.
     /// Prepared executions and cached selection hints never grant eligibility.
     pub(crate) async fn route_target_output_matches(
@@ -125,8 +149,11 @@ impl Gateway {
             .is_some_and(|model| model.metadata.supports_route_purpose(purpose)))
     }
 
-    /// Output mismatches leave scheduling eligibility first. Every remaining
-    /// enabled destination must still pass the existing adapter checks.
+    /// Output mismatches and disabled Providers leave scheduling eligibility
+    /// first. Every remaining enabled destination with an enabled Provider must
+    /// still pass the existing adapter checks, and at least one such
+    /// destination must remain so multi-target routes fail over cleanly when a
+    /// higher-priority Provider is disabled.
     pub(crate) async fn validate_vendor_route_capability(
         &self,
         route: &RouteConfig,
@@ -147,6 +174,7 @@ impl Gateway {
         );
 
         let mut matching_targets = 0;
+        let mut active_matching_targets = 0;
         for target in route.targets.iter().filter(|target| target.enabled) {
             let Some((provider_id, model_id)) = target.destination.as_provider() else {
                 continue;
@@ -155,7 +183,8 @@ impl Gateway {
                 .storage
                 .provider_models()
                 .find(provider_id.as_str(), model_id.as_str())
-                .await?;
+                .await
+                .map_err(|error| error.context(RouteLookupFailed))?;
             if !model
                 .as_ref()
                 .is_some_and(|model| model.metadata.supports_route_purpose(purpose))
@@ -167,9 +196,12 @@ impl Gateway {
                 .storage
                 .providers()
                 .get(provider_id.as_str())
-                .await?
+                .await
+                .map_err(|error| error.context(RouteLookupFailed))?
                 .ok_or_else(|| anyhow::anyhow!("Target Provider is unavailable"))?;
-            anyhow::ensure!(provider.is_enabled, "Target Provider is disabled");
+            if !provider.is_enabled {
+                continue;
+            }
             let vendor_id = provider
                 .vendor
                 .as_deref()
@@ -189,15 +221,53 @@ impl Gateway {
                 model.as_ref(),
                 capability,
             )?;
+            active_matching_targets += 1;
         }
         anyhow::ensure!(matching_targets > 0, "Route has no purpose-matching Target");
+        anyhow::ensure!(active_matching_targets > 0, "Target Provider is disabled");
         Ok(())
+    }
+
+    fn independent_vendor_selector(
+        &self,
+        image_reference_count: usize,
+        requires_transparent_background: bool,
+    ) -> RouteSelector {
+        RouteSelector::new(
+            self.storage.clone(),
+            self.cache_affinity.clone(),
+            self.generation_chains.continuation_lookup(),
+            self.route_policy_state.clone(),
+            self.custom_currency.clone(),
+        )
+        .with_worker_registry(self.worker_connection_registry.clone())
+        .with_image_requirements(
+            &self.vendor_plugins,
+            image_reference_count,
+            requires_transparent_background,
+        )
+    }
+
+    /// Reject unsupported image reference counts or transparent background requests
+    /// before acquiring the reference bytes.
+    pub(crate) async fn validate_vendor_image_request(
+        &self,
+        route: &RouteConfig,
+        count: usize,
+        requires_transparent_background: bool,
+    ) -> Result<(), super::ModelTurnError> {
+        if count == 0 && !requires_transparent_background {
+            return Ok(());
+        }
+        self.independent_vendor_selector(count, requires_transparent_background)
+            .check_image_requirements(route)
+            .await
     }
 
     /// Executes one independent full-search or image operation through the
     /// same Route policy as model turns. Only a typed upstream failure after a
     /// real `UpstreamStarted` event is eligible for retry or failover.
-    pub(crate) async fn execute_vendor_route(
+    pub async fn execute_vendor_route(
         &self,
         principal: &Principal,
         route: &RouteConfig,
@@ -223,20 +293,22 @@ impl Gateway {
         .await?;
         self.validate_vendor_route_capability(route, capability).await?;
 
-        let requires_image =
-            matches!(&request, VendorRequest::MediaImage(request) if !request.references.is_empty());
+        let (image_reference_count, requires_transparent_image_background) = match &request {
+            VendorRequest::MediaImage(request) => (
+                request.references.len(),
+                request.background == Some(stravia_vendor_sdk::MediaImageBackground::Transparent),
+            ),
+            _ => (0, false),
+        };
+        let requires_image = image_reference_count > 0;
         let estimated_input_tokens = estimated_input_tokens(&request);
         let mut capability_observation =
             CapabilityObservation::new(context.observer.clone(), route, estimated_input_tokens);
 
-        let selector = RouteSelector::new(
-            self.storage.clone(),
-            self.cache_affinity.clone(),
-            self.generation_chains.continuation_lookup(),
-            self.route_policy_state.clone(),
-            self.custom_currency.clone(),
-        )
-        .with_worker_registry(self.worker_connection_registry.clone());
+        let selector = self.independent_vendor_selector(
+            image_reference_count,
+            requires_transparent_image_background,
+        );
         let mut last_error: Option<RouteFailure> = None;
         let mut vendor_leases: BTreeMap<String, PreparedVendorExecution> = BTreeMap::new();
         let mut excluded = std::collections::HashSet::new();
@@ -264,7 +336,10 @@ impl Gateway {
                     if last_error.is_some()
                         && matches!(
                             error.code.as_str(),
-                            "model_unavailable" | "provider_unavailable" | "invalid_request"
+                            "model_unavailable"
+                                | "provider_unavailable"
+                                | "invalid_request"
+                                | "allowance_suspended"
                         ) =>
                 {
                     break 'targets;
@@ -316,6 +391,11 @@ impl Gateway {
                     result = self.storage.providers().get(target_provider_id.as_str()) => result?,
                 }
                 .ok_or_else(|| anyhow::anyhow!("Target Provider is unavailable"))?;
+                if !provider.is_enabled {
+                    policy.skip_current();
+                    excluded.insert(selected_target_key(&target));
+                    continue 'targets;
+                }
                 let attempt = {
                     AttemptObservation::new(
                         context.observer.clone(),
@@ -382,7 +462,20 @@ impl Gateway {
                             prepared = Some(execution);
                             None
                         }
-                        Err(error) => Some(RouteFailure::new(error, false)),
+                        Err(error) => {
+                            if error.is::<crate::plugin::execution::ProviderDisabledError>() {
+                                Some(RouteFailure::new(
+                                    super::ModelTurnError::new(
+                                        "target_ineligible",
+                                        "Target Provider is disabled",
+                                    )
+                                    .into(),
+                                    false,
+                                ))
+                            } else {
+                                Some(RouteFailure::new(error, false))
+                            }
+                        }
                     }
                 } else {
                     None
@@ -398,7 +491,13 @@ impl Gateway {
                     target_provider_id.as_str(),
                     target_model_id.as_str(),
                     capability,
-                ).await? {
+                ).await? || (requires_transparent_image_background && prepared.as_ref().is_some_and(|execution| {
+                    !execution.descriptor().supports_transparent_image_background
+                })) || (image_reference_count > 0 && prepared.as_ref().is_some_and(|execution| {
+                    let selector = execution.provider().model_metadata.as_ref()
+                        .and_then(|metadata| metadata.selector.as_deref());
+                    image_reference_count > execution.descriptor().max_image_references_for(target_model_id.as_str(), selector)
+                })) {
                     break;
                 }
                 let sent = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -449,6 +548,8 @@ impl Gateway {
                             capability,
                             requires_video: false,
                             requires_image,
+                            image_reference_count,
+                            requires_transparent_image_background,
                         }),
                     });
                     attempt_context.model_turn_id = Some(capability_observation.id.clone());
@@ -618,6 +719,17 @@ impl Gateway {
                         let Some(kind) = failure.retry_kind.clone() else {
                             return Err(failure.error);
                         };
+                        if let Some(delay) = super::model_allowance_retry_after(
+                            &target,
+                            Some(&kind),
+                            diagnostic.status_code,
+                            failure.retry_after,
+                        ) && super::suspend_model_allowance(self, &target, delay).await
+                        {
+                            policy.skip_current();
+                            last_error = Some(failure);
+                            break;
+                        }
                         let disposition = policy.record_failure(
                             &target,
                             AttemptFailureSignal {
@@ -699,8 +811,9 @@ impl Gateway {
             }
             Err(failure) => return Err(failure),
         }
-        self.admin()
+        self.admin_runtime()
             .recover_provider_auth_with_lease(
+                self,
                 prepared.provider_id(),
                 prepared,
                 context.cancellation.clone(),

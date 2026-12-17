@@ -11,7 +11,7 @@ from urllib.request import Request, urlopen
 
 import pytest
 
-from tests.common.helpers import http_request
+from tests.common.helpers import create_scoped_project, http_request
 from tests.e2e.admin.test_observations import _create_route
 
 ROOT = "stravia://history/"
@@ -153,9 +153,9 @@ def activity_env(admin_env: dict[str, Any]):
             f"{admin_env['admin']}/api/v1/api-keys",
             payload={
                 "name": "platform-activity-key",
-                "model_ids": [route],
+                "project_id": create_scoped_project(admin_env["admin"], admin_env["auth"], [route]),
+                "history_recall_enabled": True,
                 "transparent_injection_enabled": True,
-                "transparent_injections": ["history_recall"],
             },
             headers=admin_env["auth"],
         )
@@ -245,7 +245,7 @@ def test_responses_auto_streams_activity_and_replays_cleanly(
     reasoning_item = next(
         item for item in completed["output"] if item["type"] == "reasoning"
     )
-    assert reasoning_item["encrypted_content"].startswith("<!--sh:")
+    assert reasoning_item["encrypted_content"].startswith("<!-- Stravia Ref · ")
     assert reasoning_item["stravia_activity"]["status"] == "completed"
 
     # Turn 2 replay: echo completed output items back verbatim (DeepSeek Harness pattern).
@@ -308,7 +308,7 @@ def test_anthropic_and_openai_auto_vs_off_mode(activity_env: dict[str, Any]) -> 
             and ev.get("delta", {}).get("type") == "signature_delta"
         ]
         assert f"[Stravia · StraviaRead] {ACTIVITY_TITLE}" in thinking_text
-        assert any(sig.startswith("stravia_sh:") for sig in signatures), signatures
+        assert any(sig.startswith("stravia:h:") for sig in signatures), signatures
 
         # 2. OpenAI Chat auto mode: streams reasoning_content delta.
         openai_auto = _sse_request(
@@ -350,7 +350,7 @@ def test_anthropic_and_openai_auto_vs_off_mode(activity_env: dict[str, Any]) -> 
         reasoning_off = next(
             item for item in completed_off["output"] if item["type"] == "reasoning"
         )
-        assert reasoning_off["encrypted_content"].startswith("<!--sh:")
+        assert reasoning_off["encrypted_content"].startswith("<!-- Stravia Ref · ")
         assert reasoning_off.get("summary") == []
         assert "stravia_activity" not in reasoning_off
 
@@ -367,6 +367,7 @@ def test_anthropic_and_openai_auto_vs_off_mode(activity_env: dict[str, Any]) -> 
             for chunk in openai_off
             for choice in chunk.get("choices", [])
         )
-        assert "[Stravia · " not in reasoning_off_text
+        assert "[Stravia · StraviaRead]" not in reasoning_off_text
+        assert "[Stravia · Ref · " in reasoning_off_text
     finally:
         _set_display_mode(admin_env, "auto")

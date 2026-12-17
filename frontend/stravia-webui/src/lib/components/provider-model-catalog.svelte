@@ -14,7 +14,8 @@ import { onDestroy, tick, untrack } from 'svelte'
 import SearchIcon from '@lucide/svelte/icons/search'
 import { SvelteURLSearchParams } from 'svelte/reactivity'
 import { toast } from 'svelte-sonner'
-import { admin } from '#lib/admin-client.js'
+import { admin, invalidateRouteCatalogs } from '#lib/admin-client.js'
+import { resumeModelAllowances } from '#lib/model-allowance-suspension.js'
 
 import {
   getModelChanges,
@@ -59,6 +60,7 @@ import type {
   ProviderModelSyncSummary,
 } from '#lib/types.js'
 import type { ProviderModelSubmission } from '#lib/components/price-form.js'
+import EditorActions from '#lib/components/editor-actions.svelte'
 import ProviderModelEditor from '#lib/components/provider-model-editor.svelte'
 import { Badge } from '#lib/components/ui/badge/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
@@ -292,20 +294,25 @@ let specificationDirty = $state(false)
 let rpmDirty = $state(false)
 let rpmSaving = $state(false)
 let addingRouteModelId = $state('')
+let resumingModelId = $state<string | null>(null)
+let allowanceNow = $state(Date.now())
 let confirmBindModel = $state<ProviderModelSummary | null>(null)
 let confirmBindPreferredPurpose = $state<RoutePurpose | undefined>(undefined)
 let confirmBindError = $state('')
 let internalNavigation = false
 
-const modelsQuery = createQuery(() => ({
-  queryKey: ['provider-models', providerId],
-  queryFn: () => admin.providers.models(providerId),
-  refetchInterval: 15_000,
-}))
 const syncStateQuery = createQuery(() => ({
   queryKey: ['provider-model-sync-state', providerId],
   queryFn: () => admin.providers.syncState(providerId),
-  refetchInterval: 5_000,
+  refetchInterval: (query) => (query.state.data?.in_progress || syncing ? 5_000 : 30_000),
+}))
+const modelsQuery = createQuery(() => ({
+  queryKey: ['provider-models', providerId],
+  queryFn: () => admin.providers.models(providerId),
+  refetchInterval: (query) =>
+    syncStateQuery.data?.in_progress || syncing || Object.keys(query.state.data?.allowance_suspensions ?? {}).length > 0
+      ? 15_000
+      : 60_000,
 }))
 const currencyQuery = createQuery(() => ({ queryKey: ['currency'], queryFn: () => admin.currency.get() }))
 const customCurrency = $derived(currencyQuery.data ? { symbol: currencyQuery.data.symbol } : null)
@@ -575,7 +582,7 @@ function modelEditorSearch(modelId: string): string {
 
 function openProviderModel(model: ProviderModelSummary, event: MouseEvent): void {
   if (event.target instanceof Element && event.target.closest('a, button, [role="button"]')) return
-  void goto(resolve(`providers/${encodeURIComponent(providerId)}?${modelEditorSearch(model.id)}`))
+  void goto(resolve(`admin/providers/${encodeURIComponent(providerId)}?${modelEditorSearch(model.id)}`))
 }
 
 function handleProviderModelTableRowClick({ event, original }: DataTableRowPointerEvent<ProviderModelSummary>): void {
@@ -612,7 +619,7 @@ async function addModelToRoute(model: ProviderModelSummary): Promise<void> {
     } else {
       toast.success(m.provider_model_catalog_model_route_created({ id: model.id }))
     }
-    await queryClient.invalidateQueries({ queryKey: ['models'] })
+    await invalidateRouteCatalogs(queryClient)
   } catch (error) {
     toast.error(localizeBackendErrorMessage(error))
   } finally {
@@ -637,11 +644,47 @@ async function confirmAddModelToRoute(
     }
     confirmBindModel = null
     confirmBindPreferredPurpose = undefined
-    await queryClient.invalidateQueries({ queryKey: ['models'] })
+    await invalidateRouteCatalogs(queryClient)
   } catch (error) {
     confirmBindError = localizeBackendErrorMessage(error)
   } finally {
     addingRouteModelId = ''
+  }
+}
+
+function modelAllowanceUntil(modelId: string): number | undefined {
+  const until = modelsQuery.data?.allowance_suspensions?.[modelId]
+  return until !== undefined && until > allowanceNow ? until : undefined
+}
+
+// Expiry removes the local pause at its actual deadline, even between polling reads.
+$effect(() => {
+  const expiries = Object.values(modelsQuery.data?.allowance_suspensions ?? {}).filter((until) => until > allowanceNow)
+  if (expiries.length === 0) return
+  const id = providerId
+  const timer = setTimeout(
+    () => {
+      allowanceNow = Date.now()
+      void queryClient.invalidateQueries({ queryKey: ['provider-models', id] })
+      void queryClient.invalidateQueries({ queryKey: ['providers'] })
+      void queryClient.invalidateQueries({ queryKey: ['model-target-statuses'] })
+    },
+    Math.min(
+      Math.max(0, expiries.reduce((earliest, until) => Math.min(earliest, until), Infinity) - Date.now()),
+      2_147_483_647,
+    ),
+  )
+  return () => clearTimeout(timer)
+})
+
+async function resumeModel(modelId: string): Promise<void> {
+  if (resumingModelId !== null) return
+  resumingModelId = modelId
+  const id = providerId
+  try {
+    await resumeModelAllowances(queryClient, id, modelId)
+  } finally {
+    resumingModelId = null
   }
 }
 
@@ -657,7 +700,7 @@ async function updateModelQuery(modelId?: string): Promise<void> {
   else search.delete('model')
   internalNavigation = true
   try {
-    await goto(resolve(`providers/${encodeURIComponent(providerId)}?${search}`), { replace: true, reset: false })
+    await goto(resolve(`admin/providers/${encodeURIComponent(providerId)}?${search}`), { replace: true, reset: false })
   } finally {
     internalNavigation = false
   }
@@ -821,13 +864,38 @@ function clearManualTemplate(): void {
 
 {#snippet modelAvailability(model: ProviderModelSummary, compact = false)}
   {@const reason = availabilityReason(model)}
-
-  <ModelCellEditor {providerId} {model} field="availability" {compact}>
-    <Badge variant={model.available ? 'secondary' : 'outline'}>
-      {model.available ? m.model_specification_available() : m.common_unavailable()}
-    </Badge>
-  </ModelCellEditor>
-  {#if reason}<p class="mt-1 text-xs text-muted-foreground">{reason}</p>{/if}
+  {@const until = modelAllowanceUntil(model.id)}
+  <div class="flex flex-col items-start gap-1.5">
+    <ModelCellEditor {providerId} {model} field="availability" {compact}>
+      {#if until !== undefined && model.available}
+        <StatusIndicator compact tone="warning" label={m.model_allowance_all()} />
+      {:else}
+        <Badge variant={model.available ? 'secondary' : 'outline'}>
+          {model.available ? m.model_specification_available() : m.common_unavailable()}
+        </Badge>
+      {/if}
+    </ModelCellEditor>
+    {#if reason}<p class="text-xs text-muted-foreground">{reason}</p>{/if}
+    {#if until !== undefined}
+      <div class="flex flex-col items-start gap-1.5">
+        {#if !model.available}<StatusIndicator compact tone="warning" label={m.model_allowance_all()} />{/if}
+        <time
+          class="font-technical text-xs leading-snug text-muted-foreground tabular-nums"
+          datetime={new Date(until).toISOString()}>
+          {m.model_allowance_until({ time: formatLogTime(new Date(until).toISOString(), localeState.current) })}
+        </time>
+        <Button
+          variant="outline"
+          size="xs"
+          disabled={resumingModelId !== null}
+          aria-busy={resumingModelId === model.id}
+          onclick={() => void resumeModel(model.id)}>
+          {#if resumingModelId === model.id}<Spinner data-icon="inline-start" aria-hidden="true" />{/if}
+          {m.model_allowance_resume()}
+        </Button>
+      </div>
+    {/if}
+  </div>
 {/snippet}
 
 {#snippet providerModelRpmCell(context: DataTableCellContext<ProviderModelSummary>)}
@@ -852,7 +920,7 @@ function clearManualTemplate(): void {
     <div class="inline-flex items-center gap-1">
       <a
         class="inline-flex w-fit items-center rounded-md px-2 py-1 text-sm font-medium hover:bg-muted"
-        href={resolve(`providers/${encodeURIComponent(providerId)}?view=routes`)}>
+        href={resolve(`admin/providers/${encodeURIComponent(providerId)}?view=routes`)}>
         {m.provider_model_catalog_used_by_models({ count: references.length })}
       </a>
       {#if routeReferencesReady && model.available && unusedPurposes.length > 0}
@@ -927,7 +995,9 @@ function clearManualTemplate(): void {
 {/if}
 
 {#if (modelEditing.modelId || requestedModelId) && !modelEditing.draft}
-  <section class="route-section content-column" aria-labelledby="provider-model-editor-title">
+  <section
+    class="route-section content-column flex flex-col [&>fieldset]:mb-6 @min-[52rem]/route-page:[--route-column-width:68rem]"
+    aria-labelledby="provider-model-editor-title">
     {#if modelEditing.loading || modelEditing.preparing || modelsQuery.isPending}
       <div class="grid min-h-72 place-items-center"><Spinner /></div>
     {:else if modelEditing.readError || !modelEditing.detail}
@@ -979,7 +1049,7 @@ function clearManualTemplate(): void {
                 onSelect={() =>
                   void goto(
                     resolve(
-                      `models/new?provider=${encodeURIComponent(providerId)}&model=${encodeURIComponent(modelEditing.detail!.id)}`,
+                      `admin/models/new?provider=${encodeURIComponent(providerId)}&model=${encodeURIComponent(modelEditing.detail!.id)}`,
                     ),
                   )}>
                 {m.provider_model_catalog_use_new_model()}
@@ -1023,8 +1093,7 @@ function clearManualTemplate(): void {
           {/key}
         {/snippet}
       </ProviderModelEditor>
-      <div
-        class="sticky bottom-0 z-20 mt-6 flex translate-y-2 flex-wrap items-center justify-end gap-x-4 gap-y-2 border-t bg-background py-2 after:absolute after:inset-x-0 after:top-full after:h-2 after:bg-background after:content-['']">
+      <EditorActions>
         {#if modelEditing.dirty}
           <StatusIndicator tone="warning" label={m.provider_model_editor_unsaved()} class="me-auto" />
         {/if}
@@ -1039,7 +1108,7 @@ function clearManualTemplate(): void {
             {#if modelEditing.busy || rpmSaving}<Spinner data-icon="inline-start" />{/if}{m.common_save_model()}
           </Button>
         </div>
-      </div>
+      </EditorActions>
     {/if}
   </section>
 {:else}
@@ -1179,7 +1248,7 @@ function clearManualTemplate(): void {
             <div class="flex min-w-0 items-start justify-between gap-3">
               <a
                 class="min-w-0 text-left"
-                href={resolve(`providers/${encodeURIComponent(providerId)}?${modelEditorSearch(model.id)}`)}
+                href={resolve(`admin/providers/${encodeURIComponent(providerId)}?${modelEditorSearch(model.id)}`)}
                 aria-label={`${model.name} ${model.id}`}>
                 <span class="block truncate font-medium">{model.name}</span>
                 <span class="block truncate font-technical text-xs text-muted-foreground">{model.id}</span>
@@ -1188,7 +1257,7 @@ function clearManualTemplate(): void {
                 {#if references.length > 0}
                   <a
                     class="inline-flex items-center rounded-md px-2 py-1 text-sm font-medium hover:bg-muted"
-                    href={resolve(`providers/${encodeURIComponent(providerId)}?view=routes`)}>
+                    href={resolve(`admin/providers/${encodeURIComponent(providerId)}?view=routes`)}>
                     {m.provider_model_catalog_used_by_models({ count: references.length })}
                   </a>
                   {#if routeReferencesReady && model.available && unusedPurposes.length > 0}

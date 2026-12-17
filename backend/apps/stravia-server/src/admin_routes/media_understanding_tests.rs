@@ -2,6 +2,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+use stravia_admin::GatewayAdminExt;
 
 use axum::body::Body;
 use axum::extract::State;
@@ -11,17 +12,17 @@ use axum::{Json, Router};
 use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use stravia_core::admin::identity::AdminAuth;
+use stravia_admin::identity::AdminAuth;
 use stravia_core::config::GatewayConfig;
 use stravia_core::db::models::{
     CreateApiKey, CreateProviderRecord, CreateRoute, CreateTarget, RoutePurpose,
 };
 use stravia_core::provider_models::CreateManualProviderModel;
-use stravia_core::worker::CreateWorker;
 use stravia_core::{GatewayBuilder, WorkerControlPlaneConfig};
 use stravia_media::types::{MediaArtifactInput, MediaUnderstandingInput};
 use stravia_runtime_contract::thinking::ThinkingLevel;
 use stravia_runtime_contract::{CancellationToken, Principal};
+use stravia_worker::CreateWorker;
 use stravia_worker_contract::{
     CapabilitySlot, DeploymentMode, HardwareSnapshot, Hello, ModelCapabilityMetadata,
     ModelInstallState, ModelPurposeKind, NodePolicy, NodeSnapshot, PlatformToWorkerMessage,
@@ -344,7 +345,7 @@ async fn admin_http_media_understanding_audio_stt_bridge_roundtrip_and_409_block
         .workers()
         .sync_worker_models(
             &worker.id,
-            &[stravia_core::worker::ReportedWorkerModel {
+            &[stravia_worker::ReportedWorkerModel {
                 engine_id: "audio.cpp".into(),
                 model_id: "whisper-v3".into(),
                 install_state: ModelInstallState::Ready,
@@ -690,15 +691,14 @@ async fn audio_understanding_stt_bridge_e2e_cache_miss_hit_route_switch_and_isol
     let api_key = gateway
         .admin()
         .create_api_key(CreateApiKey {
+            project_id: None,
             name: "stt-bridge-caller".into(),
             key: None,
-            model_ids: Vec::new(),
-            allow_all_models: Some(true),
             rpm_limit: Some(1),
             spend_limit: None,
-            mcp_access_enabled: true,
+            spend_reset_policy: None,
+            history_recall_enabled: false,
             transparent_injection_enabled: true,
-            transparent_injections: Default::default(),
             expires_at: None,
         })
         .await?;

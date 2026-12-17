@@ -685,6 +685,30 @@ async fn document_delivery_follows_the_shared_capability_table() {
             if url.starts_with("https://downloads.example/")
     ));
 
+    // PDF 依赖基础读取，不随图片和 Office 理解一同排除。
+    use stravia_runtime_contract::hook::ReadExposureScope;
+    for scope in [
+        ReadExposureScope::new(false, false),
+        ReadExposureScope::NONE,
+    ] {
+        let mut request = normalized.clone();
+        ingest::materialize_request_for_vendor(
+            &gateway,
+            &owner,
+            &mut request,
+            Some(GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA),
+            "gemini",
+            &stravia_runtime_contract::CancellationToken::new(),
+            scope,
+        )
+        .await
+        .unwrap();
+        let has_hint = request_blocks(&request).iter().any(|block| {
+            matches!(block, ContentBlock::Text { text, .. } if text.contains("stravia://artifacts/"))
+        });
+        assert_eq!(has_hint, scope.basic());
+    }
+
     // OpenAI 的 document 编码为 file_data，只能内联 PDF。
     let mut openai = normalized.clone();
     let transfers = ingest::materialize_request(
@@ -890,10 +914,10 @@ async fn public_model_input_snapshots_media_without_scanning_text() {
         .await
         .unwrap();
     admin.create_manual_provider_model(&provider.id, "vision", crate::provider_models::CreateManualProviderModel {
-        metadata: serde_json::json!({"id":"vision","name":"Vision","modalities":{"input":["text","image"],"output":["text"]}}),
+        metadata: serde_json::json!({"id":"vision","name":"Vision","reasoning_efforts":["medium"],"modalities":{"input":["text","image"],"output":["text"]}}),
         template_id: None,
     }).await.unwrap();
-    let route = admin
+    let vision = admin
         .create_model(crate::db::models::CreateRoute {
             purpose: crate::db::models::RoutePurpose::Inference,
             model_id: "vision".into(),
@@ -918,17 +942,28 @@ async fn public_model_input_snapshots_media_without_scanning_text() {
         })
         .await
         .unwrap();
+    admin
+        .update_media_understanding_config(
+            stravia_media::MediaKind::Image,
+            stravia_media::admin::MediaUnderstandingConfigUpdate {
+                enabled: true,
+                model_id: Some(vision.id.into()),
+                thinking_level: Some(stravia_runtime_contract::thinking::ThinkingLevel::Medium),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
     let key = admin
         .create_api_key(crate::db::models::CreateApiKey {
+            project_id: None,
             key: None,
             name: "attachment-owner".into(),
             rpm_limit: None,
             expires_at: None,
-            mcp_access_enabled: true,
+            history_recall_enabled: false,
             transparent_injection_enabled: false,
-            transparent_injections: Default::default(),
-            allow_all_models: None,
-            model_ids: vec![route.id.into()],
+            spend_reset_policy: None,
             spend_limit: None,
         })
         .await
@@ -957,7 +992,9 @@ async fn public_model_input_snapshots_media_without_scanning_text() {
         .issue(&Principal::new(key.id.clone()))
         .unwrap();
     let body = serde_json::json!({"model":"vision","safety_identifier":upload_grant.key,"tools":[{"type":"function","function":{"name":"client_action","description":"ordinary description","parameters":{"type":"object","properties":{(upload_grant.key.clone()):{"type":"string","description":"ordinary-value"}}}}}],"messages":[{"role":"user","content":[{"type":"text","text":ordinary},{"type":"image_url","image_url":{"url":format!("data:image/png;base64,{encoded}")}}]}]});
-    for (index, enabled) in [false, true, false].into_iter().enumerate() {
+    let reference = artifact.reference();
+    let cases = [(false, false), (true, true), (true, false), (false, false)];
+    for (index, (enabled, skip_image)) in cases.into_iter().enumerate() {
         admin
             .update_api_key(
                 &key.id,
@@ -968,15 +1005,15 @@ async fn public_model_input_snapshots_media_without_scanning_text() {
             )
             .await
             .unwrap();
+        let mut request = Request::post("/v1/chat/completions")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {}", key.token));
+        if skip_image {
+            request = request.header("x-stravia-skip-injection", "media_understanding.image");
+        }
         let response = router
             .clone()
-            .oneshot(
-                Request::post("/v1/chat/completions")
-                    .header("content-type", "application/json")
-                    .header("authorization", format!("Bearer {}", key.token))
-                    .body(Body::from(body.to_string()))
-                    .unwrap(),
-            )
+            .oneshot(request.body(Body::from(body.to_string())).unwrap())
             .await
             .unwrap();
         let status = response.status();
@@ -1022,11 +1059,19 @@ async fn public_model_input_snapshots_media_without_scanning_text() {
             bytes
         );
         assert_eq!(
+            wire[index]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| tool["function"]["name"] == "StraviaRead"),
+            enabled
+        );
+        assert_eq!(
             contents.iter().any(|part| part["text"]
                 .as_str()
-                .is_some_and(|text| text.contains(&artifact.reference()))),
-            enabled,
-            "attachment references must follow the transparent tool injection switch"
+                .is_some_and(|text| text.contains(&reference))),
+            enabled && !skip_image,
+            "image hints must follow this request's effective understanding scope"
         );
     }
     let bad = serde_json::json!({"model":"vision","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"http://127.0.0.1/private"}}]}]});
@@ -1043,7 +1088,7 @@ async fn public_model_input_snapshots_media_without_scanning_text() {
     assert!(rejected.status().is_client_error());
     assert_eq!(
         received.lock().await.len(),
-        3,
+        cases.len(),
         "required attachment failure must precede provider execution"
     );
     use futures::StreamExt;
@@ -1188,7 +1233,7 @@ async fn public_gemini_generated_media_is_reusable_without_inline_history() {
         .await
         .unwrap();
     admin.create_manual_provider_model(&provider.id, "painter", crate::provider_models::CreateManualProviderModel { metadata: serde_json::json!({"id":"painter","name":"Painter","modalities":{"input":["text","image"],"output":["text","image"]}}), template_id: None }).await.unwrap();
-    let route = admin
+    admin
         .create_model(crate::db::models::CreateRoute {
             purpose: crate::db::models::RoutePurpose::Inference,
             model_id: "painter".into(),
@@ -1219,13 +1264,12 @@ async fn public_gemini_generated_media_is_reusable_without_inline_history() {
             .create_api_key(crate::db::models::CreateApiKey {
                 key: None,
                 name: format!("painter-owner-{method}"),
+                project_id: None,
                 rpm_limit: None,
                 expires_at: None,
-                mcp_access_enabled: true,
+                history_recall_enabled: false,
                 transparent_injection_enabled: false,
-                transparent_injections: Default::default(),
-                allow_all_models: None,
-                model_ids: vec![route.id.clone().into()],
+                spend_reset_policy: None,
                 spend_limit: None,
             })
             .await
@@ -1385,6 +1429,7 @@ async fn deferred_inline_media_emits_handles_and_expands_while_bedrock_stays_eag
         Some(GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA),
         "google-gemini/generate-content/v1beta",
         &CancellationToken::new(),
+        stravia_runtime_contract::hook::ReadExposureScope::FULL,
     )
     .await
     .unwrap()
@@ -1421,6 +1466,7 @@ async fn deferred_inline_media_emits_handles_and_expands_while_bedrock_stays_eag
         Some(BEDROCK_CONVERSE_V1),
         "aws-bedrock/converse/v1",
         &CancellationToken::new(),
+        stravia_runtime_contract::hook::ReadExposureScope::FULL,
     )
     .await
     .unwrap();
@@ -1449,6 +1495,7 @@ async fn deferred_inline_media_emits_handles_and_expands_while_bedrock_stays_eag
         None,
         "devin-connect",
         &CancellationToken::new(),
+        stravia_runtime_contract::hook::ReadExposureScope::FULL,
     )
     .await
     .unwrap();

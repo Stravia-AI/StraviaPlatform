@@ -224,14 +224,7 @@ async fn boot_request(State(boot): State<BootState>, request: Request) -> Respon
     // 启动期保留协议命名空间的 503，不让 SPA fallback 冒充 API 响应。
     if path == "/api"
         || path.starts_with("/api/")
-        || path == "/v1"
-        || path.starts_with("/v1/")
-        || path == "/v1beta"
-        || path.starts_with("/v1beta/")
-        || path == "/mcp"
-        || path.starts_with("/mcp/")
-        || path == "/codex"
-        || path.starts_with("/codex/")
+        || crate::is_gateway_namespace(path)
         || path == "/antigravity"
         || path.starts_with("/antigravity/")
     {
@@ -316,6 +309,11 @@ mod tests {
             snapshot.json::<serde_json::Value>().await?["status"],
             "starting"
         );
+        let catalog = format!("{base}/omp/models");
+        assert_eq!(
+            client.get(&catalog).send().await?.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
         for path in [
             "/api/v1/auth/state",
             "/api/v1/setup/claim",
@@ -377,6 +375,11 @@ mod tests {
             .json::<serde_json::Value>()
             .await?;
         assert_eq!(auth["mode"], "setup");
+        // 首次设置阶段还没有网关，协议路径既不是管理入口，也不能返回 SPA。
+        assert_eq!(
+            client.get(&catalog).send().await?.status(),
+            StatusCode::NOT_FOUND
+        );
         assert_eq!(
             client.get(format!("{base}/healthz")).send().await?.status(),
             StatusCode::OK

@@ -157,6 +157,158 @@ impl crate::model_turn::ModelTurnExecutor for CompletedThenErrorExecutor {
 }
 
 #[tokio::test]
+async fn responses_http_policy_rejection_blocks_replay_with_inline_compaction() {
+    let (url, calls) = serve_openai_response(400, serde_json::json!({
+        "error": {"type": "invalid_request", "code": "cyber_policy", "message": "Request rejected"}
+    })).await;
+    let data_dir = tempfile::tempdir().unwrap();
+    let gateway = Gateway::new(crate::config::GatewayConfig {
+        data_dir: data_dir.path().to_path_buf(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let model = "responses-http-policy";
+    configure_route_with_protocol(&gateway, model, &[url], "custom", "open-responses").await;
+    let headers = authorized_headers(&gateway).await;
+    let request = stravia_protocol_codec::transform::ProtocolTransform::global()
+        .bind(OPEN_RESPONSES_2026_04_24, OPEN_RESPONSES_2026_04_24)
+        .unwrap()
+        .decode_request(serde_json::json!({
+            "model": model,
+            "input": [{"role":"user", "content":"test"}],
+            "stream": true,
+            "context_management": [{"type":"compaction", "compact_threshold":2000}]
+        }))
+        .unwrap();
+    for expected_code in ["cyber_policy", "invalid_request"] {
+        let response = execute_request_with_headers(
+            gateway.clone(),
+            headers.clone(),
+            request.clone(),
+            OPEN_RESPONSES_2026_04_24,
+            "/v1/responses",
+        )
+        .await;
+        let status = response.status();
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], expected_code, "{body}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+    close_test_gateway(gateway, data_dir).await;
+}
+
+#[tokio::test]
+async fn responses_policy_rejection_is_terminal_without_penalizing_the_target() {
+    let rejection = serde_json::json!({
+        "type": "error",
+        "error": {
+            "type": "invalid_request",
+            "code": "cyber_policy",
+            "message": "This content was flagged for possible cybersecurity risk."
+        }
+    });
+    let error_event = format!("event: error\ndata: {rejection}\n\n");
+    let success = openai_responses_sse("accepted");
+    let (prefix, _) = success.split_once("event: response.completed").unwrap();
+    let (primary_url, primary_calls) = serve_sse_sequence(vec![
+        error_event.clone(),
+        format!("{prefix}{error_event}"),
+        success,
+    ])
+    .await;
+    let (fallback_url, fallback_calls) =
+        serve_sse_sequence(vec![openai_responses_sse("unexpected fallback")]).await;
+    let data_dir = tempfile::tempdir().unwrap();
+    let gateway = Gateway::new(crate::config::GatewayConfig {
+        data_dir: data_dir.path().to_path_buf(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let model = "responses-policy";
+    configure_route_with_protocol(
+        &gateway,
+        model,
+        &[primary_url, fallback_url],
+        "custom",
+        "open-responses",
+    )
+    .await;
+    let headers = authorized_headers(&gateway).await;
+    let execute = |text: &str| {
+        use stravia_runtime_contract::protocol::ir::{AiItem, MessageContent, Role};
+        let mut request = AiRequest::new(
+            model,
+            vec![AiItem {
+                role: Role::User,
+                content: MessageContent::Text(text.to_owned().into()),
+                tool_calls: None,
+                tool_call_id: None,
+                meta: None,
+            }],
+        );
+        request.stream.enabled = true;
+        execute_request_with_headers(
+            gateway.clone(),
+            headers.clone(),
+            request,
+            OPEN_RESPONSES_2026_04_24,
+            "/v1/responses",
+        )
+    };
+
+    let response = execute("blocked").await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["error"]["code"], "content_filtered");
+    assert!(!body.to_string().contains("cybersecurity"));
+    assert_eq!(primary_calls.load(Ordering::SeqCst), 1);
+
+    let repeat = execute("blocked").await;
+    assert_eq!(repeat.status(), StatusCode::BAD_REQUEST);
+    let body = to_bytes(repeat.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap()["error"]["code"],
+        "invalid_request"
+    );
+    assert_eq!(primary_calls.load(Ordering::SeqCst), 1);
+
+    let response = execute("blocked after output").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let body = std::str::from_utf8(&body).unwrap();
+    let failed = body
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter_map(|data| serde_json::from_str::<serde_json::Value>(data).ok())
+        .find(|event| event["type"] == "response.failed")
+        .expect("failed terminal after output");
+    assert_eq!(failed["response"]["error"]["code"], "content_filtered");
+    assert!(!body.contains("cybersecurity"));
+    assert_eq!(primary_calls.load(Ordering::SeqCst), 2);
+
+    let repeat = execute("blocked after output").await;
+    assert_eq!(repeat.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(primary_calls.load(Ordering::SeqCst), 2);
+
+    // 重试预算为零，改过输入后仍能到达同一目标，说明拒绝没有触发冷却。
+    let response = execute("changed").await;
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert!(
+        std::str::from_utf8(&body)
+            .unwrap()
+            .contains("response.completed")
+    );
+    assert_eq!(primary_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(fallback_calls.load(Ordering::SeqCst), 0);
+    close_test_gateway(gateway, data_dir).await;
+}
+
+#[tokio::test]
 async fn mid_stream_failures_preserve_public_retry_classification() {
     let data_dir = tempfile::tempdir().expect("temporary data directory");
     let gateway = Gateway::new(crate::config::GatewayConfig {
@@ -819,7 +971,7 @@ async fn disconnect_during_post_text_preview_persists_no_marker_or_generation_no
     let mut chunks = response.into_body().into_data_stream();
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
         let mut prefix = String::new();
-        while !prefix.contains(crate::history_marker::PROJECTION_DELIMITER_PREFIX) {
+        while !prefix.contains("<!-- Stravia Thinking · ") {
             let chunk = chunks
                 .next()
                 .await
@@ -1736,7 +1888,9 @@ async fn post_commit_hook_failures_end_the_stream_without_retry_or_response_chai
                     .map(str::to_owned)
             })
             .expect("gateway response ID");
-        assert!(stravia_runtime_contract::identifier::valid_id(&response_id));
+        assert!(stravia_runtime_contract::identifier::is_valid_llm_id(
+            &response_id
+        ));
         let mut continuation = AiRequest::new(failure.id(), Vec::new());
         continuation.meta.source_protocol = Some(OPEN_RESPONSES_2026_04_24);
         continuation.parameters.continuation = Some(

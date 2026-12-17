@@ -1,3 +1,7 @@
+#[cfg(test)]
+#[path = "test_fixture_admin.rs"]
+mod fixture_admin;
+
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -1077,8 +1081,8 @@ impl IsolatedPostgresSchema {
 }
 
 /// 测试用外部 Web Provider 工厂：通过 `GatewayBuilder::web_provider_factory` 注入真实注册缝。
-#[cfg(test)]
-pub(crate) struct StubWebProviderFactory {
+#[cfg(any(test, feature = "test-support"))]
+pub struct StubWebProviderFactory {
     descriptor: stravia_web_access::WebProviderKindDescriptor,
     available: std::sync::Arc<std::sync::atomic::AtomicBool>,
     unavailable_reason: Option<String>,
@@ -1091,9 +1095,9 @@ pub(crate) struct StubWebProviderFactory {
     recorded_outbounds: parking_lot::Mutex<Vec<(String, stravia_web_access::OutboundProxyMode)>>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl StubWebProviderFactory {
-    pub(crate) fn new(kind: impl Into<String>, search: bool, fetch: bool) -> Self {
+    pub fn new(kind: impl Into<String>, search: bool, fetch: bool) -> Self {
         Self {
             descriptor: stravia_web_access::WebProviderKindDescriptor {
                 kind: kind.into(),
@@ -1109,22 +1113,22 @@ impl StubWebProviderFactory {
         }
     }
 
-    pub(crate) fn with_requires_api_key(mut self, requires: bool) -> Self {
+    pub fn with_requires_api_key(mut self, requires: bool) -> Self {
         self.descriptor.requires_api_key = requires;
         self
     }
 
-    pub(crate) fn with_singleton(mut self, singleton: bool) -> Self {
+    pub fn with_singleton(mut self, singleton: bool) -> Self {
         self.descriptor.singleton = singleton;
         self
     }
 
-    pub(crate) fn with_allow_delete(mut self, allow_delete: bool) -> Self {
+    pub fn with_allow_delete(mut self, allow_delete: bool) -> Self {
         self.descriptor.allow_delete = allow_delete;
         self
     }
 
-    pub(crate) fn with_availability(
+    pub fn with_availability(
         mut self,
         available: std::sync::Arc<std::sync::atomic::AtomicBool>,
         reason: impl Into<String>,
@@ -1134,7 +1138,7 @@ impl StubWebProviderFactory {
         self
     }
 
-    pub(crate) fn set_adapter(
+    pub fn set_adapter(
         &self,
         provider_id: impl Into<String>,
         adapter: std::sync::Arc<dyn stravia_web_access::WebProviderAdapter>,
@@ -1142,20 +1146,18 @@ impl StubWebProviderFactory {
         self.adapters.lock().insert(provider_id.into(), adapter);
     }
 
-    pub(crate) fn recorded_outbounds(
-        &self,
-    ) -> Vec<(String, stravia_web_access::OutboundProxyMode)> {
+    pub fn recorded_outbounds(&self) -> Vec<(String, stravia_web_access::OutboundProxyMode)> {
         self.recorded_outbounds.lock().clone()
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 struct NoopTestAdapter {
     id: String,
     capabilities: stravia_web_access::WebProviderCapabilities,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[async_trait::async_trait]
 impl stravia_web_access::WebProviderAdapter for NoopTestAdapter {
     fn provider_id(&self) -> &str {
@@ -1216,7 +1218,7 @@ impl stravia_web_access::WebProviderAdapter for NoopTestAdapter {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[async_trait::async_trait]
 impl stravia_web_access::WebProviderFactory for StubWebProviderFactory {
     fn descriptor(&self) -> stravia_web_access::WebProviderKindDescriptor {

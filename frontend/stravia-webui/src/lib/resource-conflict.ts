@@ -37,25 +37,26 @@ export function blockerKindLabel(kind: string, locale: Locale = getLocale()): st
   }
 }
 
+/** Link a recognized blocker to its global management page; extensions with no known route return null. */
 export function blockerHref(blocker: Pick<ResourceBlocker, 'kind' | 'id'>): string | null {
   const id = blocker.id.trim()
   switch (blocker.kind) {
     case 'route':
-      return id ? `/models/${encodeURIComponent(id)}` : '/models'
+      return id ? `/admin/models/${encodeURIComponent(id)}` : '/admin/models'
     case 'media_generation':
-      return '/media-generation'
+      return '/admin/media-generation'
     case 'media_understanding':
     case 'media_understanding_audio':
     case 'media_understanding_audio_stt':
-      return '/media-understanding'
+      return '/admin/media-understanding'
     case 'web_search':
-      return '/web-search'
+      return '/admin/web-search'
     case 'worker':
-      return id ? `/workers/${encodeURIComponent(id)}` : '/workers'
+      return id ? `/admin/workers/${encodeURIComponent(id)}` : '/admin/workers'
     case 'provider':
-      return id ? `/providers/${encodeURIComponent(id)}` : '/providers'
+      return id ? `/admin/providers/${encodeURIComponent(id)}` : '/admin/providers'
     case 'api_key':
-      return id ? `/api-keys/${encodeURIComponent(id)}` : '/api-keys'
+      return id ? `/admin/api-keys/${encodeURIComponent(id)}` : '/admin/api-keys'
     default:
       return null
   }

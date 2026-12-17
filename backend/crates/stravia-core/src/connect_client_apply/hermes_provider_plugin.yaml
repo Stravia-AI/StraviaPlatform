@@ -1,0 +1,5 @@
+name: stravia-provider
+kind: model-provider
+version: 1.0.0
+description: "Stravia dynamic Responses model provider backed by ~/.hermes/stravia.json."
+author: Stravia

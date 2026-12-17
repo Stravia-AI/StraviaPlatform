@@ -1,0 +1,1 @@
+ALTER TABLE api_keys ADD COLUMN history_recall_enabled BOOLEAN NOT NULL DEFAULT FALSE;

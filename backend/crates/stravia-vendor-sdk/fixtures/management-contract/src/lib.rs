@@ -133,6 +133,7 @@ impl VendorGuest for ManagementContractVendor {
             canonical_format_version: CANONICAL_FORMAT_VERSION,
             kind: VendorKind::Dedicated,
             supports_tool_feedback: false,
+            forwards_responses_image_generation: None,
             egress_shapes: Vec::new(),
             providers: vec![ProviderDescriptor {
                 provider_id: profile.vendor_id().into(),
@@ -176,6 +177,9 @@ impl VendorGuest for ManagementContractVendor {
                 capabilities,
                 website: None,
                 implementation: None,
+                image_reference_limits: Default::default(),
+                default_image_reference_limit: None,
+                supports_transparent_image_background: false,
                 config_groups: vec![ConfigGroup {
                     id: "connection".into(),
                     label: crate::messages::connection(),
@@ -706,6 +710,7 @@ fn core_test_descriptor() -> VendorDescriptor {
         canonical_format_version: CANONICAL_FORMAT_VERSION,
         kind: VendorKind::Dedicated,
         supports_tool_feedback: false,
+        forwards_responses_image_generation: None,
         egress_shapes: Vec::new(),
         providers: vec![ProviderDescriptor {
             provider_id: "fixture.core-test".into(),
@@ -806,6 +811,9 @@ fn core_test_descriptor() -> VendorDescriptor {
             capabilities: union_caps,
             website: None,
             implementation: None,
+            image_reference_limits: Default::default(),
+            default_image_reference_limit: None,
+            supports_transparent_image_background: false,
             config_groups: Vec::new(),
             config_fields: vec![
                 ConfigField {

@@ -1,0 +1,60 @@
+[package]
+name = "stravia-observation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Interaction observation, flight recorder, history recall, content store, history markers, and performance telemetry for Stravia"
+
+[lints]
+workspace = true
+
+[features]
+test-support = ["sqlx/sqlite-deserialize"]
+
+[dependencies]
+stravia-credential-protection = { workspace = true }
+stravia-protocol-codec = { workspace = true }
+stravia-runtime-contract = { workspace = true }
+stravia-web-access = { workspace = true }
+stravia-web-access-contract = { workspace = true }
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+aws-lc-rs = { workspace = true }
+axum = { workspace = true, features = ["http1", "json", "original-uri", "query", "tokio"] }
+base64 = { workspace = true }
+bytes = { workspace = true }
+chrono = { workspace = true, features = ["clock", "serde", "std"] }
+dashmap = { workspace = true }
+futures = { workspace = true }
+http = { workspace = true }
+jiff = { workspace = true }
+log = { workspace = true }
+metrics = { workspace = true }
+metrics-exporter-prometheus = { workspace = true }
+parking_lot = { workspace = true }
+rand = { workspace = true }
+regex = { workspace = true }
+reqwest = { workspace = true, features = ["charset", "form", "http2", "json", "rustls", "stream"] }
+rust_decimal = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true, features = ["arbitrary_precision"] }
+sha2 = { workspace = true }
+sqlx = { workspace = true }
+sysinfo = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["fs", "io-util", "net", "rt", "sync", "time"] }
+tokio-stream = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
+unicode-normalization = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }
+zip = { workspace = true, features = ["deflate-flate2-zlib-rs"] }
+zstd = { workspace = true }
+
+[dev-dependencies]
+stravia-observation = { path = ".", features = ["test-support"] }
+sqlx = { workspace = true, features = ["sqlite-deserialize"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }

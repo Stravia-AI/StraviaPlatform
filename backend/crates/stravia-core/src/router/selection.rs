@@ -23,9 +23,10 @@ use tokio::time::Instant;
 use crate::db::identity::TargetDestination;
 use crate::db::models::{RouteConfig, RoutePurpose, TargetConfig};
 use crate::interaction_observation::{RunEvent, RunObserver};
+use crate::plugin::manager::VendorPlugins;
 use crate::rpm::{AdmissionError, RootRequest, TargetAdmission};
 use crate::storage::DynStorage;
-use crate::worker::{
+use stravia_worker::{
     WorkerConnectionRegistry, WorkerEvent, WorkerModelRecord, WorkerModelSelectionPolicy,
     WorkerRuntimeConnectionState, WorkerRuntimeSnapshot,
 };
@@ -47,6 +48,13 @@ pub(crate) enum SelectionError {
     SchedulingEvidence(anyhow::Error),
     /// Eligibility filtering left the Route without any Target to attempt.
     NoEligibleTarget,
+    /// No enabled image-output Target supports the requested number of references.
+    ImageReferenceLimitExceeded {
+        requested: usize,
+        supported: usize,
+    },
+    /// No enabled image-output Target supports transparent image backgrounds.
+    TransparentBackgroundUnsupported,
     /// Allowance suspension mixed with other eligibility exclusions.
     MixedAllowanceExclusions,
     AllowanceSuspended,
@@ -57,6 +65,8 @@ pub(crate) enum SelectionError {
     /// Every eligible Target belongs to a provider vendor that already rejected
     /// this exact request as invalid.
     VendorRequestRejected,
+    /// The exact request was previously blocked by an upstream content policy.
+    ContentFiltered,
 }
 
 impl SelectionError {
@@ -73,6 +83,19 @@ impl SelectionError {
             Self::NoEligibleTarget => {
                 ModelTurnError::new("model_unavailable", "Model has no eligible Target")
             }
+            Self::ImageReferenceLimitExceeded {
+                requested,
+                supported,
+            } => ModelTurnError::new(
+                "reference_image_limit_exceeded",
+                format!(
+                    "No Target on this Route supports {requested} reference images (maximum: {supported})"
+                ),
+            ),
+            Self::TransparentBackgroundUnsupported => ModelTurnError::new(
+                "transparent_background_unsupported",
+                "No Target on this Route supports transparent image background",
+            ),
             Self::MixedAllowanceExclusions => crate::model_turn::mixed_allowance_exclusions_error(),
             Self::AllowanceSuspended => crate::model_turn::allowance_suspended_error(),
             Self::AccountHeld => crate::model_turn::account_held_error(),
@@ -80,12 +103,23 @@ impl SelectionError {
                 "input_modality_unsupported",
                 "No eligible Target remains for the fixed Media routing plan",
             ),
+            Self::ContentFiltered => ModelTurnError::new(
+                "invalid_request",
+                "This request was previously blocked by the upstream content policy.",
+            ),
             Self::VendorRequestRejected => ModelTurnError::new(
                 "invalid_request",
                 "Request was rejected as invalid by all eligible provider vendors",
             ),
         }
     }
+}
+
+#[derive(Clone)]
+struct ImageRouteRequirements {
+    plugins: Arc<VendorPlugins>,
+    reference_count: usize,
+    requires_transparent_background: bool,
 }
 
 #[derive(Clone)]
@@ -98,6 +132,14 @@ pub(crate) struct RouteSelector {
     /// fields are converted into USD at this rate before deriving weights.
     custom_currency: Arc<parking_lot::RwLock<Option<Arc<crate::pricing::CustomCurrency>>>>,
     worker_registry: Option<Arc<dyn WorkerConnectionRegistry>>,
+    image_requirements: Option<ImageRouteRequirements>,
+}
+
+#[derive(Default)]
+struct TargetEligibility {
+    eligible: HashSet<String>,
+    worker_targets: HashMap<String, WorkerTargetSchedulingState>,
+    provider_model_aliases: HashMap<String, String>,
 }
 
 impl RouteSelector {
@@ -115,6 +157,7 @@ impl RouteSelector {
             policy_state,
             custom_currency,
             worker_registry: None,
+            image_requirements: None,
         }
     }
 
@@ -124,6 +167,38 @@ impl RouteSelector {
     ) -> Self {
         self.worker_registry = Some(worker_registry);
         self
+    }
+
+    /// Apply live vendor image requirements (reference limit and transparent
+    /// background capability) before priority, cooldown, and RPM selection.
+    pub(crate) fn with_image_requirements(
+        mut self,
+        plugins: &Arc<VendorPlugins>,
+        reference_count: usize,
+        requires_transparent_background: bool,
+    ) -> Self {
+        self.image_requirements =
+            (reference_count > 0 || requires_transparent_background).then(|| {
+                ImageRouteRequirements {
+                    plugins: Arc::clone(plugins),
+                    reference_count,
+                    requires_transparent_background,
+                }
+            });
+        self
+    }
+
+    /// Check the same image eligibility used at dispatch before fetching or decoding images.
+    pub(crate) async fn check_image_requirements(
+        &self,
+        route: &RouteConfig,
+    ) -> Result<(), ModelTurnError> {
+        if let Some(requirements) = &self.image_requirements {
+            self.modality_eligible_targets(route, requirements.reference_count > 0)
+                .await
+                .map_err(SelectionError::into_model_error)?;
+        }
+        Ok(())
     }
 
     /// Assemble a ready-to-drive `RouteAttemptPolicy` for one request.
@@ -154,7 +229,11 @@ impl RouteSelector {
             return Err(SelectionError::NoEligibleTarget);
         }
         let purpose = route.purpose.ok_or(SelectionError::UnconfiguredRoute)?;
-        let (eligible, worker_targets) = self.modality_eligible_targets(route, false).await?;
+        let TargetEligibility {
+            eligible,
+            worker_targets,
+            provider_model_aliases,
+        } = self.modality_eligible_targets(route, false).await?;
         let conversation = (purpose == RoutePurpose::Inference)
             .then(|| conversation_identity(request))
             .flatten();
@@ -181,6 +260,7 @@ impl RouteSelector {
             .await
             .map_err(SelectionError::SchedulingEvidence)?;
         snapshot.worker_targets = worker_targets;
+        snapshot.provider_model_aliases = provider_model_aliases;
         let context = RouteAttemptContext {
             cooldown: cooldown.clone(),
             principal: principal.continuation_key(),
@@ -216,10 +296,17 @@ impl RouteSelector {
         if let Some(plan) = media_plan {
             policy.retain(|target| plan.target_keys.contains(&selected_target_key(target)));
         }
-        let rejected_vendors = self
+        let rejected_vendors = match self
             .policy_state
-            .rejected_vendors(principal, &route.id, request)
-            .await;
+            .request_rejection(principal, &route.id, request)
+            .await
+        {
+            Some(super::vendor_rejection::RejectionScope::ContentFiltered) => {
+                return Err(SelectionError::ContentFiltered);
+            }
+            Some(super::vendor_rejection::RejectionScope::Vendors(vendors)) => vendors,
+            None => HashSet::new(),
+        };
         let vendor_by_provider = if rejected_vendors.is_empty() {
             std::collections::HashMap::new()
         } else {
@@ -379,7 +466,11 @@ impl RouteSelector {
         cooldown: &CooldownAttempts,
     ) -> Result<RouteAttemptPolicy, SelectionError> {
         let purpose = route.purpose.ok_or(SelectionError::UnconfiguredRoute)?;
-        let (eligible, worker_targets) = self
+        let TargetEligibility {
+            eligible,
+            worker_targets,
+            provider_model_aliases,
+        } = self
             .modality_eligible_targets(route, requires_image)
             .await?;
         let mut snapshot = self
@@ -387,6 +478,7 @@ impl RouteSelector {
             .await
             .map_err(SelectionError::SchedulingEvidence)?;
         snapshot.worker_targets = worker_targets;
+        snapshot.provider_model_aliases = provider_model_aliases;
         let context = RouteAttemptContext {
             cooldown: cooldown.clone(),
             principal: principal.continuation_key(),
@@ -772,7 +864,9 @@ impl RouteSelector {
         rpm_version: u64,
         policy_version: u64,
         queue_guard: &mut Option<crate::rpm::WorkerWaitSlotGuard>,
-        cap_rx: &mut Option<tokio::sync::broadcast::Receiver<crate::worker::WorkerCapacityChanged>>,
+        cap_rx: &mut Option<
+            tokio::sync::broadcast::Receiver<stravia_worker::WorkerCapacityChanged>,
+        >,
         ev_rx: &mut Option<tokio::sync::broadcast::Receiver<WorkerEvent>>,
         until: Instant,
         cancellation: &CancellationToken,
@@ -853,18 +947,14 @@ impl RouteSelector {
         &self,
         route: &RouteConfig,
         requires_image: bool,
-    ) -> Result<
-        (
-            HashSet<String>,
-            HashMap<String, WorkerTargetSchedulingState>,
-        ),
-        SelectionError,
-    > {
+    ) -> Result<TargetEligibility, SelectionError> {
         let purpose = route.purpose.ok_or(SelectionError::UnconfiguredRoute)?;
-        let mut eligible = HashSet::new();
-        let mut worker_states = HashMap::new();
+        let mut eligibility = TargetEligibility::default();
+        let mut provider_state_by_id: HashMap<&str, (bool, Option<String>)> = HashMap::new();
+        let mut max_supported = 0;
+        let mut any_transparent_supported = false;
         let mut worker_models_cache: HashMap<String, Vec<WorkerModelRecord>> = HashMap::new();
-        let mut worker_records_cache: HashMap<String, Option<crate::worker::WorkerRecord>> =
+        let mut worker_records_cache: HashMap<String, Option<stravia_worker::WorkerRecord>> =
             HashMap::new();
         let mut worker_runtime_cache: HashMap<String, Option<WorkerRuntimeSnapshot>> =
             HashMap::new();
@@ -882,7 +972,7 @@ impl RouteSelector {
                         .find(provider_id.as_str(), model_id.as_str())
                         .await
                         .map_err(SelectionError::SchedulingEvidence)?;
-                    if model.is_some_and(|model| {
+                    if let Some(model) = model.filter(|model| {
                         model.metadata.supports_route_purpose(purpose)
                             && (!requires_image
                                 || model
@@ -893,7 +983,71 @@ impl RouteSelector {
                                         stravia_media::platform::supports_image(&modalities.input)
                                     }))
                     }) {
-                        eligible.insert(key);
+                        if let Some(requirements) = &self.image_requirements {
+                            let (is_enabled, vendor) =
+                                match provider_state_by_id.entry(provider_id.as_str()) {
+                                    std::collections::hash_map::Entry::Occupied(entry) => {
+                                        entry.into_mut()
+                                    }
+                                    std::collections::hash_map::Entry::Vacant(entry) => {
+                                        let provider = self
+                                            .storage
+                                            .providers()
+                                            .get(provider_id.as_str())
+                                            .await
+                                            .map_err(SelectionError::SchedulingEvidence)?;
+                                        entry.insert((
+                                            provider
+                                                .as_ref()
+                                                .is_none_or(|provider| provider.is_enabled),
+                                            provider.and_then(|p| p.vendor),
+                                        ))
+                                    }
+                                };
+                            if !*is_enabled {
+                                continue;
+                            }
+                            let vendor = vendor
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|id| !id.is_empty())
+                                .ok_or_else(|| {
+                                    SelectionError::SchedulingEvidence(anyhow::anyhow!(
+                                        "Target Provider has no Vendor plugin"
+                                    ))
+                                })?;
+                            if requirements.requires_transparent_background {
+                                let supports_transparent = requirements
+                                    .plugins
+                                    .supports_transparent_image_background(vendor)
+                                    .map_err(SelectionError::SchedulingEvidence)?;
+                                if !supports_transparent {
+                                    continue;
+                                }
+                                any_transparent_supported = true;
+                            }
+                            if requirements.reference_count > 0 {
+                                let selector = model
+                                    .metadata
+                                    .extensions
+                                    .get("selector")
+                                    .and_then(serde_json::Value::as_str);
+                                let max = requirements
+                                    .plugins
+                                    .max_image_references(vendor, model_id.as_str(), selector)
+                                    .map_err(SelectionError::SchedulingEvidence)?;
+                                max_supported = max_supported.max(max);
+                                if requirements.reference_count > max {
+                                    continue;
+                                }
+                            }
+                        }
+                        if model.model_id != model_id.as_str() {
+                            eligibility
+                                .provider_model_aliases
+                                .insert(key.clone(), model.model_id);
+                        }
+                        eligibility.eligible.insert(key);
                     }
                 }
                 TargetDestination::WorkerEngine {
@@ -901,8 +1055,15 @@ impl RouteSelector {
                     engine_id,
                     model_id,
                 } => {
-                    if requires_image {
-                        worker_states.insert(key, WorkerTargetSchedulingState::default());
+                    if requires_image
+                        || self
+                            .image_requirements
+                            .as_ref()
+                            .is_some_and(|req| req.requires_transparent_background)
+                    {
+                        eligibility
+                            .worker_targets
+                            .insert(key, WorkerTargetSchedulingState::default());
                         continue;
                     }
                     let state = self
@@ -918,13 +1079,24 @@ impl RouteSelector {
                         .await
                         .map_err(SelectionError::SchedulingEvidence)?;
                     if state.eligible {
-                        eligible.insert(key.clone());
+                        eligibility.eligible.insert(key.clone());
                     }
-                    worker_states.insert(key, state);
+                    eligibility.worker_targets.insert(key, state);
                 }
             }
         }
-        Ok((eligible, worker_states))
+        if let Some(requirements) = &self.image_requirements {
+            if requirements.requires_transparent_background && !any_transparent_supported {
+                return Err(SelectionError::TransparentBackgroundUnsupported);
+            }
+            if requirements.reference_count > 0 && requirements.reference_count > max_supported {
+                return Err(SelectionError::ImageReferenceLimitExceeded {
+                    requested: requirements.reference_count,
+                    supported: max_supported,
+                });
+            }
+        }
+        Ok(eligibility)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -934,7 +1106,7 @@ impl RouteSelector {
         worker_id: &str,
         engine_id: &str,
         model_id: &str,
-        worker_records_cache: &mut HashMap<String, Option<crate::worker::WorkerRecord>>,
+        worker_records_cache: &mut HashMap<String, Option<stravia_worker::WorkerRecord>>,
         worker_models_cache: &mut HashMap<String, Vec<WorkerModelRecord>>,
         worker_runtime_cache: &mut HashMap<String, Option<WorkerRuntimeSnapshot>>,
     ) -> anyhow::Result<WorkerTargetSchedulingState> {
@@ -1084,6 +1256,7 @@ impl RouteSelector {
         let mut any_unpaused = false;
         let mut any_held = false;
         let mut all_only_held = true;
+        let now_unix_ms = chrono::Utc::now().timestamp_millis();
         for target in route
             .targets
             .iter()
@@ -1098,12 +1271,19 @@ impl RouteSelector {
                 continue;
             };
             let provider_id = provider_id.as_str();
-            let is_paused = snapshot.allowance_suspended_providers.contains(provider_id);
+            let key = target_key(provider_id, model.as_str());
+            let is_paused = snapshot.allowance_suspended_providers.contains(provider_id)
+                || snapshot.model_allowance_suspended(
+                    &key,
+                    provider_id,
+                    model.as_str(),
+                    now_unix_ms,
+                );
             let is_held = snapshot.account_held_providers.contains(provider_id);
             let is_invalid = snapshot.credential_invalid_providers.contains(provider_id);
             let is_cooling = self
                 .policy_state
-                .target_status(&target_key(provider_id, model.as_str()))
+                .target_status(&key)
                 .cooldown_remaining_ms
                 .is_some();
             let is_enabled = self
@@ -1159,19 +1339,28 @@ impl RouteSelector {
             });
         }
         let providers = self.storage.providers();
-        let (credential_invalid_providers, allowance_suspended_providers, account_held_providers) =
-            tokio::try_join!(
-                providers.credential_invalid_provider_ids(),
-                providers.allowance_suspended_provider_ids(),
-                providers.account_held_provider_ids(),
-            )?;
-        let mut snapshot = RouteSchedulingSnapshot {
-            targets: usage.targets,
+        let (
             credential_invalid_providers,
             allowance_suspended_providers,
             account_held_providers,
+            model_allowance_suspensions,
+        ) = tokio::try_join!(
+            providers.credential_invalid_provider_ids(),
+            providers.allowance_suspended_provider_ids(),
+            providers.account_held_provider_ids(),
+            providers.model_allowance_suspensions(),
+        )?;
+        let mut snapshot = RouteSchedulingSnapshot {
+            targets: usage.targets,
+            disabled_providers: HashSet::new(),
+            credential_invalid_providers,
+            allowance_suspended_providers,
+            account_held_providers,
+            model_allowance_suspensions,
             worker_targets: HashMap::new(),
+            provider_model_aliases: HashMap::new(),
         };
+        let mut checked_providers = HashSet::new();
         for target in targets {
             let key = persisted_target_key(target);
             let index = snapshot
@@ -1190,6 +1379,17 @@ impl RouteSelector {
             };
             let model = model.as_str();
             let provider_id = provider_id.as_str();
+            if target.enabled
+                && checked_providers.insert(provider_id)
+                && self
+                    .storage
+                    .providers()
+                    .get(provider_id)
+                    .await?
+                    .is_some_and(|provider| !provider.is_enabled)
+            {
+                snapshot.disabled_providers.insert(provider_id.to_owned());
+            }
             let pricing = match self.policy_state.pricing(provider_id, model).await {
                 PricingProbe::Hit(pricing) => pricing,
                 PricingProbe::Miss(generation) => {
@@ -1334,8 +1534,6 @@ mod tests {
     fn route(targets: Vec<TargetConfig>) -> RouteConfig {
         RouteConfig {
             purpose: Some(crate::db::models::RoutePurpose::Inference),
-            image_generation_bound: false,
-            speech_generation_bound: false,
             web_search_bound: false,
             id: "route-id".into(),
             model_id: "route".into(),
@@ -1579,8 +1777,16 @@ mod tests {
         async fn stats_by_api_key(
             &self,
             window: crate::db::models::StatsWindow,
+            project_id: Option<&str>,
         ) -> anyhow::Result<Vec<crate::db::models::ApiKeyStats>> {
-            self.delegate.stats_by_api_key(window).await
+            self.delegate.stats_by_api_key(window, project_id).await
+        }
+
+        async fn stats_by_project(
+            &self,
+            window: crate::db::models::StatsWindow,
+        ) -> anyhow::Result<Vec<crate::db::models::ProjectStats>> {
+            self.delegate.stats_by_project(window).await
         }
     }
 
@@ -1612,6 +1818,12 @@ mod tests {
             std::collections::HashMap<String, crate::provider_models::ProviderModelCounts>,
         > {
             ProviderModelStore::count_by_provider(&self.delegate).await
+        }
+
+        async fn available_model_ids_by_provider(
+            &self,
+        ) -> anyhow::Result<HashMap<String, HashSet<String>>> {
+            self.delegate.available_model_ids_by_provider().await
         }
 
         async fn find(
@@ -1750,6 +1962,16 @@ mod tests {
         }
     }
 
+    impl stravia_worker::WorkerStorage for FixtureStorage {
+        fn settings(&self) -> &dyn SettingsStore {
+            self.delegate.settings()
+        }
+
+        fn workers(&self) -> &dyn crate::storage::WorkerStore {
+            self.delegate.workers()
+        }
+    }
+
     impl Storage for FixtureStorage {
         fn prompt_admissions(&self) -> std::sync::Arc<dyn crate::storage::PromptAdmissionStore> {
             self.delegate.prompt_admissions()
@@ -1772,14 +1994,6 @@ mod tests {
 
         fn provider_models(&self) -> &dyn ProviderModelStore {
             &self.models
-        }
-
-        fn settings(&self) -> &dyn SettingsStore {
-            self.delegate.settings()
-        }
-
-        fn workers(&self) -> &dyn crate::storage::WorkerStore {
-            self.delegate.workers()
         }
 
         fn audio_transcript_derivatives(
@@ -2958,10 +3172,10 @@ mod tests {
 
     struct MockWorkerRegistry {
         process_id: stravia_worker_contract::PlatformProcessId,
-        config: crate::worker::WorkerControlPlaneConfig,
+        config: stravia_worker::WorkerControlPlaneConfig,
         snapshots: parking_lot::RwLock<HashMap<String, WorkerRuntimeSnapshot>>,
         events_tx: tokio::sync::broadcast::Sender<WorkerEvent>,
-        capacity_tx: tokio::sync::broadcast::Sender<crate::worker::WorkerCapacityChanged>,
+        capacity_tx: tokio::sync::broadcast::Sender<stravia_worker::WorkerCapacityChanged>,
     }
 
     impl MockWorkerRegistry {
@@ -2970,7 +3184,7 @@ mod tests {
             let (capacity_tx, _) = tokio::sync::broadcast::channel(64);
             Self {
                 process_id: stravia_worker_contract::PlatformProcessId::new("test-proc"),
-                config: crate::worker::WorkerControlPlaneConfig::default(),
+                config: stravia_worker::WorkerControlPlaneConfig::default(),
                 snapshots: parking_lot::RwLock::new(HashMap::new()),
                 events_tx,
                 capacity_tx,
@@ -3008,13 +3222,15 @@ mod tests {
                     snap.available_capabilities.clone(),
                 )
             };
-            let _ = self.capacity_tx.send(crate::worker::WorkerCapacityChanged {
-                worker_id: worker_id.to_owned(),
-                connection_state: WorkerRuntimeConnectionState::Online,
-                capability_slots: slots,
-                available_capabilities: avail,
-                timestamp_ms: 1_000,
-            });
+            let _ = self
+                .capacity_tx
+                .send(stravia_worker::WorkerCapacityChanged {
+                    worker_id: worker_id.to_owned(),
+                    connection_state: WorkerRuntimeConnectionState::Online,
+                    capability_slots: slots,
+                    available_capabilities: avail,
+                    timestamp_ms: 1_000,
+                });
         }
     }
 
@@ -3028,14 +3244,14 @@ mod tests {
             "test-instance"
         }
 
-        fn config(&self) -> &crate::worker::WorkerControlPlaneConfig {
+        fn config(&self) -> &stravia_worker::WorkerControlPlaneConfig {
             &self.config
         }
 
         async fn serve_connection(
             &self,
-            _auth: crate::worker::AuthenticatedWorker,
-            _stream: crate::worker::WorkerControlStream,
+            _auth: stravia_worker::AuthenticatedWorker,
+            _stream: stravia_worker::WorkerControlStream,
         ) -> anyhow::Result<()> {
             unreachable!()
         }
@@ -3067,17 +3283,17 @@ mod tests {
 
         fn subscribe_capacity_changes(
             &self,
-        ) -> tokio::sync::broadcast::Receiver<crate::worker::WorkerCapacityChanged> {
+        ) -> tokio::sync::broadcast::Receiver<stravia_worker::WorkerCapacityChanged> {
             self.capacity_tx.subscribe()
         }
 
-        fn notify_worker_state_updated(&self, _worker: &crate::worker::WorkerRecord) {}
+        fn notify_worker_state_updated(&self, _worker: &stravia_worker::WorkerRecord) {}
 
         async fn submit_task(
             &self,
             _worker_id: &str,
             _submit: stravia_worker_contract::TaskSubmit,
-        ) -> Result<crate::worker::WorkerTaskHandle, crate::worker::WorkerDispatchError> {
+        ) -> Result<stravia_worker::WorkerTaskHandle, stravia_worker::WorkerDispatchError> {
             unreachable!()
         }
 
@@ -3086,7 +3302,7 @@ mod tests {
             _worker_id: &str,
             _task_id: &stravia_worker_contract::TaskId,
             _reason: stravia_worker_contract::TaskCancelReason,
-        ) -> Result<(), crate::worker::WorkerDispatchError> {
+        ) -> Result<(), stravia_worker::WorkerDispatchError> {
             unreachable!()
         }
 
@@ -3095,7 +3311,7 @@ mod tests {
             _worker_id: &str,
             _open: stravia_worker_contract::OpenStream,
             _timeout: Duration,
-        ) -> Result<(), crate::worker::WorkerDispatchError> {
+        ) -> Result<(), stravia_worker::WorkerDispatchError> {
             unreachable!()
         }
 
@@ -3106,7 +3322,7 @@ mod tests {
             _timeout: Duration,
         ) -> Result<
             stravia_worker_contract::ComponentPreflightResult,
-            crate::worker::WorkerDispatchError,
+            stravia_worker::WorkerDispatchError,
         > {
             unreachable!()
         }
@@ -3115,7 +3331,7 @@ mod tests {
             &self,
             _worker_id: &str,
             _install: stravia_worker_contract::ComponentInstall,
-        ) -> Result<crate::worker::WorkerComponentJobHandle, crate::worker::WorkerDispatchError>
+        ) -> Result<stravia_worker::WorkerComponentJobHandle, stravia_worker::WorkerDispatchError>
         {
             unreachable!()
         }
@@ -3124,7 +3340,7 @@ mod tests {
             &self,
             _worker_id: &str,
             _uninstall: stravia_worker_contract::ComponentUninstall,
-        ) -> Result<crate::worker::WorkerComponentJobHandle, crate::worker::WorkerDispatchError>
+        ) -> Result<stravia_worker::WorkerComponentJobHandle, stravia_worker::WorkerDispatchError>
         {
             unreachable!()
         }
@@ -3133,7 +3349,7 @@ mod tests {
             &self,
             _worker_id: &str,
             _req: stravia_worker_contract::HubResolveRequest,
-        ) -> Result<stravia_worker_contract::HubResolveResponse, crate::worker::WorkerDispatchError>
+        ) -> Result<stravia_worker_contract::HubResolveResponse, stravia_worker::WorkerDispatchError>
         {
             unreachable!()
         }
@@ -3142,7 +3358,7 @@ mod tests {
             &self,
             _worker_id: &str,
             _start: stravia_worker_contract::ModelDownloadStart,
-        ) -> Result<(), crate::worker::WorkerDispatchError> {
+        ) -> Result<(), stravia_worker::WorkerDispatchError> {
             unreachable!()
         }
 
@@ -3150,7 +3366,7 @@ mod tests {
             &self,
             _worker_id: &str,
             _job_id: &stravia_worker_contract::JobId,
-        ) -> Result<(), crate::worker::WorkerDispatchError> {
+        ) -> Result<(), stravia_worker::WorkerDispatchError> {
             unreachable!()
         }
 
@@ -3158,7 +3374,7 @@ mod tests {
             &self,
             _worker_id: &str,
             _job_id: &stravia_worker_contract::JobId,
-        ) -> Result<(), crate::worker::WorkerDispatchError> {
+        ) -> Result<(), stravia_worker::WorkerDispatchError> {
             unreachable!()
         }
 
@@ -3167,7 +3383,7 @@ mod tests {
             _worker_id: &str,
             _job_id: &stravia_worker_contract::JobId,
             _cleanup_staging: bool,
-        ) -> Result<(), crate::worker::WorkerDispatchError> {
+        ) -> Result<(), stravia_worker::WorkerDispatchError> {
             unreachable!()
         }
 
@@ -3176,7 +3392,7 @@ mod tests {
             _worker_id: &str,
             _req: stravia_worker_contract::ModelDeleteRequest,
             _timeout: Duration,
-        ) -> Result<stravia_worker_contract::ModelDeleteResponse, crate::worker::WorkerDispatchError>
+        ) -> Result<stravia_worker_contract::ModelDeleteResponse, stravia_worker::WorkerDispatchError>
         {
             unreachable!()
         }
@@ -3188,7 +3404,7 @@ mod tests {
             _timeout: Duration,
         ) -> Result<
             stravia_worker_contract::ModelProbeLocalResponse,
-            crate::worker::WorkerDispatchError,
+            stravia_worker::WorkerDispatchError,
         > {
             unreachable!()
         }
@@ -3200,7 +3416,7 @@ mod tests {
             _timeout: Duration,
         ) -> Result<
             stravia_worker_contract::ModelImportLocalResponse,
-            crate::worker::WorkerDispatchError,
+            stravia_worker::WorkerDispatchError,
         > {
             unreachable!()
         }
@@ -3210,7 +3426,7 @@ mod tests {
             _worker_id: &str,
             _req: stravia_worker_contract::StorageGcRequest,
             _timeout: Duration,
-        ) -> Result<stravia_worker_contract::StorageGcResponse, crate::worker::WorkerDispatchError>
+        ) -> Result<stravia_worker_contract::StorageGcResponse, stravia_worker::WorkerDispatchError>
         {
             unreachable!()
         }
@@ -3219,7 +3435,7 @@ mod tests {
             &self,
             _worker_id: &str,
             _req: stravia_worker_contract::ExtRequest,
-        ) -> Result<stravia_worker_contract::ExtResponse, crate::worker::WorkerDispatchError>
+        ) -> Result<stravia_worker_contract::ExtResponse, stravia_worker::WorkerDispatchError>
         {
             unreachable!()
         }
@@ -3228,7 +3444,7 @@ mod tests {
             &self,
             _worker_id: &str,
             _cancel: stravia_worker_contract::ExtCancel,
-        ) -> Result<(), crate::worker::WorkerDispatchError> {
+        ) -> Result<(), stravia_worker::WorkerDispatchError> {
             unreachable!()
         }
 
@@ -3237,7 +3453,7 @@ mod tests {
             _worker_id: &str,
         ) -> Result<
             stravia_worker_contract::EffectiveEntitlementBundle,
-            crate::worker::WorkerDispatchError,
+            stravia_worker::WorkerDispatchError,
         > {
             unreachable!()
         }
@@ -3247,7 +3463,7 @@ mod tests {
             _worker_id: &str,
             _draining: bool,
             _reason: Option<String>,
-        ) -> Result<(), crate::worker::WorkerDispatchError> {
+        ) -> Result<(), stravia_worker::WorkerDispatchError> {
             unreachable!()
         }
 
@@ -3255,7 +3471,7 @@ mod tests {
             &self,
             _worker_id: &str,
             _reason: Option<String>,
-        ) -> Result<(), crate::worker::WorkerDispatchError> {
+        ) -> Result<(), stravia_worker::WorkerDispatchError> {
             unreachable!()
         }
 
@@ -3263,7 +3479,7 @@ mod tests {
             &self,
             _worker_id: &str,
             _grace_period: Option<Duration>,
-        ) -> Result<crate::worker::IssuedWorkerCredential, crate::worker::WorkerDispatchError>
+        ) -> Result<stravia_worker::IssuedWorkerCredential, stravia_worker::WorkerDispatchError>
         {
             unreachable!()
         }
@@ -3381,7 +3597,7 @@ mod tests {
     ) -> String {
         let record = storage
             .workers()
-            .create_worker(crate::worker::CreateWorker {
+            .create_worker(stravia_worker::CreateWorker {
                 deployment_mode: stravia_worker_contract::DeploymentMode::Remote,
                 name: name.to_owned(),
                 notes: String::new(),
@@ -3396,7 +3612,7 @@ mod tests {
             .workers()
             .sync_worker_models(
                 &record.id,
-                &[crate::worker::ReportedWorkerModel {
+                &[stravia_worker::ReportedWorkerModel {
                     engine_id: engine_id.to_owned(),
                     model_id: model_id.to_owned(),
                     install_state: ModelInstallState::Ready,
@@ -3577,7 +3793,7 @@ mod tests {
                 &w_forced_off,
                 "kokoro",
                 "v1",
-                crate::worker::UpdateWorkerModelOperations {
+                stravia_worker::UpdateWorkerModelOperations {
                     selection_policy: Some(WorkerModelSelectionPolicy::ForceDisabled),
                     ..Default::default()
                 },
@@ -4309,5 +4525,199 @@ mod tests {
         assert!(other_policy.next_healthy().is_some());
 
         gateway.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn disabled_provider_targets_fall_through_to_next_priority_tier() {
+        let storage = memory();
+        let high = storage
+            .providers()
+            .create(crate::db::models::CreateProviderRecord {
+                name: "Disabled High".into(),
+                vendor: Some("openai".into()),
+                protocol: "openai-compatible".into(),
+                base_url: "http://127.0.0.1:9".into(),
+                preset_key: None,
+                channel: Some("default".into()),
+                models_source: None,
+                static_models: None,
+                api_key: String::new(),
+                adapter_credentials: "{}".into(),
+                vendor_options: "{}".into(),
+                auth_mode: "apikey".into(),
+                proxy_mode: "none".into(),
+            })
+            .await
+            .expect("create high provider");
+        let low = storage
+            .providers()
+            .create(crate::db::models::CreateProviderRecord {
+                name: "Enabled Low".into(),
+                vendor: Some("custom".into()),
+                protocol: "openai-compatible".into(),
+                base_url: "http://127.0.0.1:9".into(),
+                preset_key: None,
+                channel: Some("default".into()),
+                models_source: None,
+                static_models: None,
+                api_key: String::new(),
+                adapter_credentials: "{}".into(),
+                vendor_options: "{}".into(),
+                auth_mode: "apikey".into(),
+                proxy_mode: "none".into(),
+            })
+            .await
+            .expect("create low provider");
+        storage
+            .providers()
+            .update(
+                &high.id,
+                crate::db::models::UpdateProvider {
+                    is_enabled: Some(false),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("disable high provider");
+
+        let fixture = fixture(storage.clone(), no_continuation());
+        let mut search_route = route(vec![target(&high.id, 20), target(&low.id, 10)]);
+        register_targets(&storage, &search_route).await;
+
+        let mut inference_policy = fixture
+            .selector
+            .select(
+                &principal(),
+                &search_route,
+                &request(),
+                None,
+                None,
+                100,
+                &CooldownAttempts::default(),
+                &crate::router::GenerationParentTarget::Unresolved,
+            )
+            .await
+            .expect("inference route should fall through to enabled lower-priority target");
+        assert_eq!(
+            next_provider(&mut inference_policy).as_deref(),
+            Some(low.id.as_str())
+        );
+        assert_eq!(next_provider(&mut inference_policy), None);
+
+        search_route.purpose = Some(RoutePurpose::WebSearch);
+        let mut independent_policy = fixture
+            .selector
+            .select_independent(
+                &principal(),
+                &search_route,
+                100,
+                false,
+                None,
+                &CooldownAttempts::default(),
+            )
+            .await
+            .expect("independent route should fall through to enabled lower-priority target");
+        assert_eq!(
+            next_provider(&mut independent_policy).as_deref(),
+            Some(low.id.as_str())
+        );
+        assert_eq!(next_provider(&mut independent_policy), None);
+
+        // One allowance-suspended provider + one disabled provider remains mixed exclusion.
+        storage
+            .providers()
+            .replace_guarded_allowance_keys(&low.id, &["bucket:weekly".into()])
+            .await
+            .expect("guard key");
+        let low_loaded = storage
+            .providers()
+            .get(&low.id)
+            .await
+            .expect("get low")
+            .expect("low exists");
+        let low_version = crate::db::models::ProviderCredentialVersion {
+            provider_revision: low_loaded.revision,
+            oauth_status_version: None,
+        };
+        assert!(
+            storage
+                .providers()
+                .write_allowance_suspension(
+                    &low.id,
+                    low_version,
+                    &crate::db::models::AllowanceSuspensionState {
+                        suspended: true,
+                        suspended_at: Some("2026-12-13T00:00:00Z".into()),
+                        triggered_keys: vec!["bucket:weekly".into()],
+                        earliest_reset_at: None,
+                        evidence_completed_at: 1,
+                    },
+                    &["bucket:weekly".into()],
+                )
+                .await
+                .expect("suspend low")
+        );
+        let mixed_err = fixture
+            .selector
+            .select_independent(
+                &principal(),
+                &search_route,
+                100,
+                false,
+                None,
+                &CooldownAttempts::default(),
+            )
+            .await
+            .err()
+            .expect("suspended + disabled must return error");
+        assert!(matches!(
+            mixed_err,
+            SelectionError::MixedAllowanceExclusions
+        ));
+
+        // Clear suspension, then disable low provider: all targets disabled -> NoEligibleTarget.
+        assert!(
+            storage
+                .providers()
+                .write_allowance_suspension(
+                    &low.id,
+                    low_version,
+                    &crate::db::models::AllowanceSuspensionState {
+                        suspended: false,
+                        suspended_at: None,
+                        triggered_keys: Vec::new(),
+                        earliest_reset_at: None,
+                        evidence_completed_at: 2,
+                    },
+                    &["bucket:weekly".into()],
+                )
+                .await
+                .expect("unsuspend low")
+        );
+        storage
+            .providers()
+            .update(
+                &low.id,
+                crate::db::models::UpdateProvider {
+                    is_enabled: Some(false),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("disable low provider");
+        let all_disabled_err = fixture
+            .selector
+            .select_independent(
+                &principal(),
+                &search_route,
+                100,
+                false,
+                None,
+                &CooldownAttempts::default(),
+            )
+            .await
+            .err()
+            .expect("all disabled must return error");
+        assert!(matches!(all_disabled_err, SelectionError::NoEligibleTarget));
     }
 }

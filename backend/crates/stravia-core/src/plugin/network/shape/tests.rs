@@ -306,7 +306,7 @@ fn plugin_shape_supports_random_extension_order_and_empty_ws_alpn() {
     );
 }
 
-pub(crate) fn assert_wire_has_no_session_resumption(wire: &[u8]) {
+pub fn assert_wire_has_no_session_resumption(wire: &[u8]) {
     let hello = parse_wire(wire);
     let exts: Vec<u16> = hello.extensions.iter().map(|(id, _)| *id).collect();
     assert!(!exts.contains(&35), "session_ticket (35) must be omitted");
@@ -320,7 +320,7 @@ pub(crate) fn assert_wire_has_no_session_resumption(wire: &[u8]) {
     );
 }
 
-pub(crate) fn assert_wire_server_name(wire: &[u8], host: &str) {
+pub fn assert_wire_server_name(wire: &[u8], host: &str) {
     let hello = parse_wire(wire);
     let sni = extension(&hello, 0);
     assert_eq!(sni.len(), host.len() + 5);
@@ -388,12 +388,7 @@ fn boringssl_padding_tracks_sni_length_and_stays_zero_filled() {
     );
 }
 
-pub(crate) fn assert_wire_matches_fixture(
-    name: &str,
-    wire: &[u8],
-    fixture: &str,
-    random_order: bool,
-) {
+pub fn assert_wire_matches_fixture(name: &str, wire: &[u8], fixture: &str, random_order: bool) {
     let sample: serde_json::Value = serde_json::from_str(fixture).unwrap();
     let expected = &sample["clienthello"];
     let hello = parse_wire(wire);
@@ -514,7 +509,7 @@ fn builtin_shapes_load_and_are_isolated_by_proxy_and_protocol() {
     );
 }
 
-pub(crate) fn assert_default_matches_client_hello(wire: &[u8]) {
+pub fn assert_default_matches_client_hello(wire: &[u8]) {
     let old = parse_wire(wire);
     let registry = ShapeRegistry::builtin().unwrap();
     let new = capture(registry.get("default").unwrap().tls_for("direct", false));

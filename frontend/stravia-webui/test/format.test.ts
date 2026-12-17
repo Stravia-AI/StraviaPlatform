@@ -4,6 +4,7 @@ import {
   computeTps,
   formatBytes,
   formatCompactCount,
+  formatCompactLogTime,
   formatDate,
   formatDuration,
   formatNumber,
@@ -45,6 +46,17 @@ describe('locale-aware standalone values', () => {
     expect(formatDate(value, ZH)).toBe('2026/1/2')
     expect(formatTime(value, EN)).toBe('23:04:05')
     expect(formatTime(value, ZH)).toBe('23:04:05')
+  })
+
+  test('omits year and seconds for same-year compact log times and keeps year across years', () => {
+    const ref = new Date(2026, 11, 16, 12, 0, 0)
+    const sameYear = new Date(2026, 11, 16, 0, 15, 46)
+    const priorYear = new Date(2025, 11, 16, 0, 15, 46)
+    expect(formatCompactLogTime(sameYear, EN, ref)).toBe('Dec 16 00:15')
+    expect(formatCompactLogTime(sameYear, ZH, ref)).toBe('12月16日 00:15')
+    expect(formatCompactLogTime(priorYear, EN, ref)).toBe('12/16/2025 00:15')
+    expect(formatCompactLogTime(priorYear, ZH, ref)).toBe('2025/12/16 00:15')
+    expect(formatCompactLogTime(null, EN, ref)).toBe('–')
   })
 })
 

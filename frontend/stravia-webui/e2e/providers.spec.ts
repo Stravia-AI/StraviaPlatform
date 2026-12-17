@@ -30,6 +30,8 @@ for (const locale of ['en-US', 'zh-CN']) {
       },
     }
     await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: [provider] } }))
+    await page.clock.setFixedTime(provider.allowance_suspension.earliest_reset_at - 65 * 60_000)
+    const reset = locale === 'en-US' ? 'Expected to reset in 1h 5m' : '预计 1 小时 5 分钟后重置'
     await page.route('**/api/v1/providers/paused-provider', (route) => route.fulfill({ json: { data: provider } }))
     await page.route('**/api/v1/providers/paused-provider/models', (route) =>
       route.fulfill({ json: { data: { models: [] } } }),
@@ -49,6 +51,7 @@ for (const locale of ['en-US', 'zh-CN']) {
     expect(height).toBeLessThan(100)
     await pause.hover()
     await expect(page.getByRole('tooltip')).toContainText('weekly')
+    await expect(page.getByRole('tooltip')).toContainText(reset)
     expect((await row.boundingBox())!.height).toBe(height)
     await pause.press('Escape')
     await expect(page.getByRole('tooltip')).not.toBeVisible()
@@ -62,6 +65,7 @@ for (const locale of ['en-US', 'zh-CN']) {
         .filter({ hasText: locale === 'en-US' ? 'Credential invalid' : '凭据失效' })
         .first(),
     ).toBeVisible()
+    await expect(page.getByRole('button', { name: reset })).toBeVisible()
     await page.getByRole('button', { name: pauseLabel, exact: true }).focus()
     await expect(page.getByRole('tooltip')).toContainText('weekly')
     await page.setViewportSize({ width: 320, height: 850 })
@@ -121,7 +125,7 @@ test('Provider detail header names the provider, keeps status on the title row, 
   await page.goto('/providers/missing-provider')
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('Provider not found')
   await expect(page.getByRole('main').getByText('This saved provider is no longer available.')).toHaveCount(0)
-  await expect(page.getByRole('link', { name: 'Back to providers' })).toHaveAttribute('href', '/providers')
+  await expect(page.getByRole('link', { name: 'Back to providers' })).toHaveAttribute('href', '/admin/providers')
 })
 
 interface CheckRequestBody {
@@ -485,7 +489,7 @@ for (const width of [1440, 320]) {
   })
 }
 
-test('configured Providers table shows inventory, linked models and cost, and persists column customization', async ({
+test('configured Providers table shows available inventory, upstream activity and cost, and persists column customization', async ({
   page,
 }) => {
   const timestamp = '2026-01-01T00:00:00Z'
@@ -501,8 +505,8 @@ test('configured Providers table shows inventory, linked models and cost, and pe
       configured_credential_fields: ['api_key'],
       is_enabled: true,
       model_inventory: {
-        total: 10,
-        available: 7,
+        total: 3,
+        available: 1,
         route_purposes: ['inference'],
         in_progress: false,
         last_check: { checked_at: timestamp, outcome: 'success' },
@@ -580,7 +584,7 @@ test('configured Providers table shows inventory, linked models and cost, and pe
             deleted: false,
             provider: 'Alpha Service',
             upstream_request_count: 3,
-            upstream_error_count: 0,
+            upstream_error_count: 2,
             avg_duration_ms: 100,
             avg_output_tps: 10,
             currency: usd,
@@ -602,30 +606,37 @@ test('configured Providers table shows inventory, linked models and cost, and pe
 
   const table = page.getByRole('table', { name: 'Connected AI providers' })
   await expect(table.getByRole('row')).toHaveCount(3)
-  for (const name of ['Provider', 'Protocol', 'Status', 'Upstream models', 'Linked models', 'Cost · 30 days']) {
+  for (const name of ['Provider', 'Status', 'Available models', 'Cost · 30 days']) {
     await expect(table.getByRole('columnheader', { name: new RegExp(name) })).toHaveCount(1)
   }
   // Base URL 与认证方式不再占列，但 Base URL 仍可搜索，详情页保留完整信息。
-  await expect(table.getByRole('columnheader', { name: /Base URL|Authentication/ })).toHaveCount(0)
+  await expect(table.getByRole('columnheader', { name: /Base URL|Authentication|Protocol|Linked models/ })).toHaveCount(
+    0,
+  )
   await expect(table).not.toContainText('https://zeta.example/v1')
 
   const zeta = table.getByRole('row', { name: /Zeta Service/ })
-  await expect(zeta).toContainText('7 / 10')
-  await expect(zeta.getByRole('link', { name: '2', exact: true })).toHaveAttribute(
+  await expect(table).not.toContainText('openai-compatible')
+  await expect(zeta).toContainText('24h · Upstream requests: 4')
+  await expect(zeta).not.toContainText(/errors/i)
+  await expect(zeta.getByRole('link', { name: '1', exact: true })).toHaveAttribute(
     'href',
-    '/providers/zeta-provider?view=routes',
+    '/admin/providers/zeta-provider?view=models',
   )
   await expect(zeta).toContainText('$12.50')
   const alpha = table.getByRole('row', { name: /Alpha Service/ })
-  await expect(alpha).toContainText('0 / 3')
+  await expect(alpha.getByRole('link', { name: '0', exact: true })).toHaveAttribute(
+    'href',
+    '/admin/providers/alpha-provider?view=models',
+  )
   await expect(alpha).toContainText('Sync failed')
-  await expect(alpha).toContainText('Not linked')
+  await expect(alpha).toContainText('Errors: 2')
   await expect(alpha).toContainText('$20.00 / mo')
   await expect(alpha).toContainText('2.50× value')
 
   // 窄屏列表有自己的搜索框（桌面宽度下隐藏），按可访问树取可见的那一个。
   const search = page.getByRole('textbox', { name: 'Search providers…' })
-  await search.fill('Alpha')
+  await search.fill('open-responses')
   await expect(table.getByRole('row')).toHaveCount(2)
   await expect(table).toContainText('Alpha Service')
   await expect(table).not.toContainText('Zeta Service')
@@ -633,19 +644,33 @@ test('configured Providers table shows inventory, linked models and cost, and pe
   await expect(table.getByRole('row')).toHaveCount(2)
   await expect(table).toContainText('Zeta Service')
   await search.fill('__missing__')
-  await expect(table).toContainText('No providers match your search.')
+  await expect(page.getByRole('button', { name: 'Clear search and filters' })).toBeVisible()
   await search.fill('')
 
-  await page.getByRole('button', { name: 'Columns' }).click()
-  await page.getByRole('menuitemcheckbox', { name: 'Linked models' }).click()
-  await expect(table.getByRole('columnheader', { name: /Linked models/ })).toHaveCount(0)
+  const header = page.locator('header').filter({ has: page.getByRole('heading', { level: 1 }) })
+  await expect(header.getByRole('status')).toHaveText('2 total')
+  await expect(page.getByRole('button', { name: 'Columns', exact: true })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Sort', exact: true })).toHaveCount(0)
+
+  await page.getByRole('button', { name: 'View', exact: true }).click()
+  await page.getByRole('menuitemcheckbox', { name: 'Cost · 30 days' }).click()
+  await expect(table.getByRole('columnheader', { name: /Cost · 30 days/ })).toHaveCount(0)
 
   await page.reload()
-  await expect(table.getByRole('columnheader', { name: /Linked models/ })).toHaveCount(0)
-  await table.getByRole('button', { name: 'Sort Upstream models descending' }).click()
+  await expect(table.getByRole('columnheader', { name: /Cost · 30 days/ })).toHaveCount(0)
+  await table.getByRole('button', { name: 'Sort Available models descending' }).click()
   await expect(table.getByRole('row').nth(1)).toContainText('Zeta Service')
-  await table.getByRole('button', { name: 'Sort Upstream models ascending' }).click()
+  await table.getByRole('button', { name: 'Sort Available models ascending' }).click()
   await expect(table.getByRole('row').nth(1)).toContainText('Alpha Service')
+  await page.route('**/api/v1/providers/zeta-provider/models', (route) =>
+    route.fulfill({ json: { data: { models: [] } } }),
+  )
+  await zeta.getByRole('link', { name: '1', exact: true }).click()
+  await expect(page.getByRole('link', { name: 'Upstream models', exact: true })).toHaveAttribute('aria-current', 'page')
+  await expect(page.getByRole('link', { name: /Linked models.*2/ })).toHaveAttribute(
+    'href',
+    '/admin/providers/zeta-provider?view=routes',
+  )
 })
 
 test('provider editor selects a service before validating its configuration', async ({ page }) => {
@@ -1223,7 +1248,7 @@ test('Provider draft keeps partial save failure visible and blocks navigation du
     await expect(baseUrl).toBeDisabled()
     await expect(page.getByRole('button', { name: 'Use another account' })).toBeDisabled()
     await page.getByRole('link', { name: 'Upstream models', exact: true }).click()
-    await expect(page).toHaveURL('/providers/partial-provider?view=connection')
+    await expect(page).toHaveURL('/admin/providers/partial-provider?view=connection')
     await expect(page.getByRole('button', { name: 'Save connection' })).toBeDisabled()
     expect(writes).toBe(1)
     expect(authorizations).toBe(1)
@@ -1239,11 +1264,152 @@ test('Provider draft keeps partial save failure visible and blocks navigation du
     expect(writes).toBe(1)
     expect(binds).toBe(1)
     await page.getByRole('link', { name: 'Upstream models', exact: true }).click()
-    await expect(page).toHaveURL('/providers/partial-provider?view=models')
+    await expect(page).toHaveURL('/admin/providers/partial-provider?view=models')
   } finally {
     bindGate.resolve()
   }
 })
+
+for (const mode of ['create', 'reconnect'] as const) {
+  test(`Antigravity ACP generation retains OAuth through ${mode} and save`, async ({ page }) => {
+    const baseUrl = 'https://antigravity.fixture.invalid'
+    const sessionId = 'antigravity-oauth-session'
+    const fields = [
+      ['acp_workspace_dir', 'Workspace directory', '/work/fixture'],
+      ['acp_app_data_dir', 'Application data directory', '/data/fixture'],
+      ['acp_append_prompt', 'Append instructions', 'Read the current workspace before editing.'],
+      ['acp_system_prompt_ack', 'Acknowledgment', 'Understood.'],
+    ] as const
+    const generated = Object.fromEntries(fields.map(([key, , value]) => [key, value]))
+    const descriptor = {
+      provider_id: 'antigravity',
+      catalog_id: null,
+      display_name: 'Antigravity',
+      description: null,
+      plugin: { id: 'antigravity', name: 'Antigravity' },
+      channels: [
+        {
+          id: 'oauth',
+          name: { 'en-US': 'Antigravity OAuth' },
+          description: { 'en-US': 'OAuth account' },
+          auth: { flow: 'authorization_code' },
+          protocol: 'google-gemini',
+          default_base_url: baseUrl,
+          capabilities: ['infer', 'auth_oauth', 'config_validation'],
+          model_capabilities: [],
+        },
+      ],
+      capabilities: ['infer', 'auth_oauth', 'config_validation'],
+      config_fields: fields.map(([key, label]) => ({
+        key,
+        label: { 'en-US': label },
+        kind: { type: 'string', multiline: key === 'acp_append_prompt' },
+        group: 'acp_prompt',
+        required: false,
+        secret: false,
+      })),
+      config_groups: [
+        {
+          id: 'acp_prompt',
+          label: { 'en-US': 'ACP system prompt configuration' },
+          generator: { label: { 'en-US': 'Generate unique config' } },
+        },
+      ],
+      network: { base_url_field: null, extra_origins: [], field_origins: [] },
+      data_compat: {
+        config_fields_format: 1,
+        private_state_format: 1,
+        credentials_format: 1,
+        model_metadata_format: 1,
+      },
+    } satisfies ProviderMetadata
+    const provider = {
+      id: 'antigravity-provider',
+      name: 'Antigravity',
+      vendor: 'antigravity',
+      channel: 'oauth',
+      protocol: 'google-gemini',
+      base_url: baseUrl,
+      proxy_mode: 'none',
+      vendor_options: {},
+      configured_credential_fields: [],
+      is_enabled: true,
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+    }
+    let saved = provider
+    let createInput: unknown
+    let updateInput: unknown
+    let bindInput: unknown
+    let cancelled = false
+    await page.route('**/api/v1/vendors*', (route) => route.fulfill({ json: { data: [descriptor] } }))
+    await page.route('**/api/v1/platform-llm', (route) => route.fulfill({ json: { data: { status: 'available' } } }))
+    await page.route('**/api/v1/platform-llm/provider-config-group', (route) =>
+      route.fulfill({ json: { data: { values: generated } } }),
+    )
+    await page.route('**/api/v1/oauth/sessions/init', (route) =>
+      route.fulfill({
+        json: {
+          data: { session_id: sessionId, vendor_id: 'antigravity', channel: 'oauth', flow: 'authorization_code' },
+        },
+      }),
+    )
+    await page.route(`**/api/v1/oauth/sessions/${sessionId}/status`, (route) =>
+      route.fulfill({ json: { data: { status: 'ready', expires_in: 600 } } }),
+    )
+    await page.route(`**/api/v1/oauth/sessions/${sessionId}/cancel`, (route) => {
+      cancelled = true
+      return route.fulfill({ json: { data: null } })
+    })
+    await page.route('**/api/v1/providers/oauth', (route) => {
+      createInput = route.request().postDataJSON()
+      return route.fulfill({ json: { data: provider } })
+    })
+    await page.route('**/api/v1/providers', (route) =>
+      route.fulfill({ json: { data: mode === 'reconnect' || createInput ? [saved] : [] } }),
+    )
+    await page.route(`**/api/v1/providers/${provider.id}`, (route) => {
+      if (route.request().method() === 'PUT') {
+        updateInput = route.request().postDataJSON()
+        saved = { ...saved, ...route.request().postDataJSON() }
+      }
+      return route.fulfill({ json: { data: saved } })
+    })
+    await page.route(`**/api/v1/providers/${provider.id}/oauth/bind`, (route) => {
+      bindInput = route.request().postDataJSON()
+      return route.fulfill({ json: { data: saved } })
+    })
+
+    if (mode === 'create') {
+      await page.goto('/providers')
+      await page.getByRole('button', { name: /Add (your first )?provider/ }).click()
+      await page.getByRole('button', { name: /Antigravity.*OAuth account/ }).click()
+    } else {
+      await page.goto(`/providers/${provider.id}?view=connection`)
+    }
+    const authorized = page.getByText('Authorization complete', { exact: true })
+    await page.getByRole('button', { name: 'Get sign-in link', exact: true }).click()
+    await expect(authorized).toBeVisible()
+    await page.getByRole('button', { name: 'Generate unique config', exact: true }).click()
+    for (const [, label, value] of fields) await expect(page.getByLabel(label, { exact: true })).toHaveValue(value)
+    await expect(authorized).toBeVisible()
+    await page.getByLabel('Acknowledgment', { exact: true }).fill('Confirmed.')
+    await expect(authorized).toBeVisible()
+
+    const options = { ...generated, acp_system_prompt_ack: 'Confirmed.' }
+    if (mode === 'create') {
+      await page.getByRole('button', { name: 'Connect', exact: true }).click()
+      await expect.poll(() => createInput).toMatchObject({ session_id: sessionId, input: { vendor_options: options } })
+      await expect(page).toHaveURL(`/admin/providers/${provider.id}?view=connection`)
+    } else {
+      await page.getByRole('button', { name: 'Save connection', exact: true }).click()
+      await expect.poll(() => updateInput).toMatchObject({ vendor_options: options })
+      await expect.poll(() => bindInput).toEqual({ session_id: sessionId })
+      await expect(page.locator('[data-sonner-toast]').getByText('Connection settings saved')).toBeVisible()
+    }
+    expect(cancelled).toBe(false)
+  })
+}
 
 test('Provider Model specifications preserve direction, precision, and unknown states without per-row requests', async ({
   page,
@@ -2505,7 +2671,7 @@ test('Provider detail separates connection, inventory, references, and guarded m
   await page.goto(`/providers/${provider.id}?view=models`)
   await expect(page.getByRole('heading', { name: provider.name })).toBeVisible()
   const providerBreadcrumb = page.getByRole('navigation', { name: 'Breadcrumb' })
-  await expect(providerBreadcrumb.getByRole('link', { name: 'Providers' })).toHaveAttribute('href', '/providers')
+  await expect(providerBreadcrumb.getByRole('link', { name: 'Providers' })).toHaveAttribute('href', '/admin/providers')
   await expect(providerBreadcrumb.getByText(provider.name, { exact: true })).toHaveAttribute('aria-current', 'page')
   const providerViews = page.getByRole('navigation', { name: 'Provider details' })
   await expect(providerViews).toHaveCSS('border-bottom-width', '0px')
@@ -2947,6 +3113,11 @@ test('dependency previews block referenced Provider deletion and explain Route d
   await page.route('**/api/v1/models', async (route) => {
     await route.fulfill({ json: { data: [routeModel] } })
   })
+  await page.route('**/api/v1/projects', async (route) => {
+    await route.fulfill({
+      json: { data: [{ id: 'project-used', is_enabled: true, allow_all_models: false, model_ids: [routeModel.id] }] },
+    })
+  })
   await page.route('**/api/v1/api-keys', async (route) => {
     await route.fulfill({
       json: {
@@ -2956,13 +3127,10 @@ test('dependency previews block referenced Provider deletion and explain Route d
             key: 'sk-test',
             name: 'Production key',
             is_enabled: true,
-            mcp_access_enabled: false,
+            project_id: 'project-used',
             transparent_injection_enabled: false,
-            transparent_injections: [],
             created_at: '2026-08-17T00:00:00Z',
             updated_at: '2026-08-17T00:00:00Z',
-            allow_all_models: false,
-            model_ids: [routeModel.id],
           },
         ],
       },
@@ -3097,7 +3265,7 @@ test('creating a Provider opens its saved detail and recovers automatic model sy
   await expect(page.getByText('Syncing models…')).toBeVisible()
   await expect(page.getByRole('link', { name: 'New model from this provider' })).toHaveAttribute(
     'href',
-    `/models/new?provider=${createdProvider.id}`,
+    `/admin/models/new?provider=${createdProvider.id}`,
   )
 
   initialSync.resolve()
@@ -3113,6 +3281,10 @@ test('creating a Provider opens its saved detail and recovers automatic model sy
   await expect(freshness).toContainText('No longer offered 1')
   await expect(freshness).toContainText('Offered again 2')
   await expect.poll(() => syncCalls).toBe(2)
+  await page.goto(`/providers/${createdProvider.id}?view=models&sync=created`)
+  await expect(page).toHaveURL(`/admin/providers/${createdProvider.id}?view=models`)
+  await expect(page.getByRole('heading', { name: createdProvider.name })).toBeVisible()
+  expect(syncCalls).toBe(2)
 })
 
 test('visible provider model actions bind exact IDs and keep inventory open', async ({ page }) => {
@@ -3287,7 +3459,7 @@ test('visible provider model actions bind exact IDs and keep inventory open', as
   const createdToast = page.locator('[data-sonner-toast]').filter({ hasText: 'Created model gpt-new.' })
   await expect(createdToast).toBeVisible()
   await expect(page.locator('.route-page').getByText('Created model gpt-new.')).toHaveCount(0)
-  await expect(page).toHaveURL(`/providers/${provider.id}?view=models`)
+  await expect(page).toHaveURL(`/admin/providers/${provider.id}?view=models`)
   expect(bindBodies[1]).toEqual({ backend_kind: 'provider', provider_id: provider.id, model: 'gpt-new' })
 
   await page.goto('/models')
@@ -3453,6 +3625,72 @@ const listProviders = [
   },
 ]
 
+test('duplicate names retain independent activity, cost and actions after filtering and sorting', async ({ page }) => {
+  const data = [3, 2, 1].map((available, index) => ({
+    ...listProviders[0],
+    id: 'duplicate-' + index,
+    name: 'Same provider',
+    protocol: index === 1 ? 'anthropic-messages' : 'openai-compatible',
+    model_inventory: { total: 3, available, last_check: null, in_progress: false, route_purposes: ['inference'] },
+  }))
+  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data } }))
+  const spans: number[] = []
+  await page.route('**/api/v1/stats/providers**', (route) => {
+    const params = new URL(route.request().url()).searchParams
+    const days = (Number(params.get('end_at')) - Number(params.get('start_at'))) / 86400000
+    spans.push(days)
+    return route.fulfill({
+      json: {
+        data: [
+          {
+            provider_id: days === 1 ? 'duplicate-1' : 'duplicate-0',
+            provider: 'Same provider',
+            upstream_request_count: days === 1 ? 0 : 100,
+            upstream_error_count: 0,
+            allocated_cost: { amount: '0', known_count: 1, unknown_count: 0 },
+            currency: { kind: 'usd', symbol: '$' },
+          },
+        ],
+      },
+    })
+  })
+  await page.goto('/admin/providers')
+  const header = page.locator('header').filter({ has: page.getByRole('heading', { level: 1 }) })
+  await expect(header.getByRole('status')).toHaveText('3 total')
+  await expect(page.getByRole('button', { name: 'Multiple available models 2' })).toHaveCount(0)
+  await page.getByRole('button', { name: 'Filters', exact: true }).click()
+  const filterPanel = page.getByRole('dialog', { name: 'Filters' })
+  await filterPanel.getByRole('button', { name: 'Multiple available models 2' }).click()
+  await filterPanel.getByRole('button', { name: 'View results (2)' }).click()
+  await expect(filterPanel).toBeHidden()
+  await expect(page.getByRole('button', { name: 'Multiple available models 2' })).toHaveAttribute(
+    'aria-pressed',
+    'true',
+  )
+  await expect(header.getByRole('status')).toHaveText('2 / 3')
+  await page.getByRole('button', { name: 'View', exact: true }).click()
+  await page.getByRole('menuitem', { name: 'Sort Protocol ascending' }).click()
+  const table = page.getByRole('table', { name: 'Connected AI providers' })
+  await expect(table.getByRole('row')).toHaveCount(3)
+  const first = table.getByRole('row').nth(1)
+  const second = table.getByRole('row').nth(2)
+  await expect(first).toContainText('Upstream requests: 0')
+  await expect(first).not.toContainText('$0.00')
+  await expect(second).toContainText('24h · No upstream data')
+  await expect(second).toContainText('$0.00')
+  expect(spans.sort((a, b) => a - b)).toEqual([1, 30])
+  await page.getByRole('button', { name: 'View', exact: true }).click()
+  await page.getByRole('menuitemcheckbox', { name: 'Cost · 30 days' }).click()
+  await page.keyboard.press('Escape')
+  await expect(first.getByRole('link', { name: '2', exact: true })).toHaveAttribute(
+    'href',
+    '/admin/providers/duplicate-1?view=models',
+  )
+  await first.getByRole('link', { name: 'Same provider' }).click()
+  await expect(page).toHaveURL(/duplicate-1\?view=connection$/)
+  await expect(page.locator('header').getByText('anthropic-messages', { exact: true })).toBeVisible()
+})
+
 for (const width of [390, 320]) {
   test(`narrow Provider list is searchable by name and vendor at ${width}px`, async ({ page }) => {
     await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: listProviders } }))
@@ -3468,6 +3706,12 @@ for (const width of [390, 320]) {
     await expect(list.getByText('Zeta Service')).toBeVisible()
     await expect(list.getByText('Alpha Service')).toBeVisible()
 
+    await search.fill('openai-compatible')
+    await expect(list).not.toContainText('openai-compatible')
+    await list.getByRole('button', { name: 'More actions for Zeta Service' }).click()
+    await expect(page.getByRole('menu')).toBeVisible()
+    await expect(page).toHaveURL(/providers$/)
+    await page.keyboard.press('Escape')
     await search.fill('zeta')
     await expect(list.getByText('Zeta Service')).toBeVisible()
     await expect(list.getByText('Alpha Service')).toHaveCount(0)
@@ -3479,14 +3723,14 @@ for (const width of [390, 320]) {
     await expect(list.getByText('openai-codex', { exact: true })).toHaveCount(0)
 
     await search.fill('__missing__')
-    await expect(list.getByText('No providers match your search.')).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Clear search and filters' })).toBeVisible()
     await search.fill('')
     await expect(list.getByText('Zeta Service')).toBeVisible()
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
   })
 }
 
-test('Provider list at 2560px is 1920px wide, keeps filling the remaining height, and hides vendor names', async ({
+test('Provider list keeps actions near names on wide screens, fills remaining height and hides vendor names', async ({
   page,
 }) => {
   const many = Array.from({ length: 40 }, (_, index) => ({
@@ -3502,7 +3746,29 @@ test('Provider list at 2560px is 1920px wide, keeps filling the remaining height
   const viewport = page.locator('[data-slot="data-table-viewport"]')
   const container = page.getByRole('main').locator('> div')
   await expect.poll(async () => Math.round((await container.boundingBox())!.width)).toBe(1920)
-  expect(Math.round((await viewport.boundingBox())!.width)).toBeGreaterThan(1800)
+  const first = table.getByRole('row').nth(1)
+  const name = first.getByRole('link', { name: 'Provider 0', exact: true })
+  const menu = first.getByRole('button', { name: 'More actions for Provider 0' })
+  await expect(name).toBeVisible()
+  const start = (await name.boundingBox())!.x
+  const end = (await menu.boundingBox())!.x
+  expect(end - start).toBeLessThan(1056)
+  expect((await page.getByRole('heading', { level: 1 }).boundingBox())!.x).toBeCloseTo(
+    (await table.boundingBox())!.x,
+    0,
+  )
+  await name.focus()
+  // Inventory and cost links may precede the menu, but focus must not leave the resource.
+  for (let step = 0; step < 5; step++) {
+    await page.keyboard.press('Tab')
+    if (await menu.evaluate((element) => element.matches(':focus'))) break
+    await expect(first.getByRole('link').and(page.locator(':focus'))).toBeVisible()
+  }
+  await expect(menu).toBeFocused()
+  await page.keyboard.press('Enter')
+  await expect(page.getByRole('menu')).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(menu).toBeFocused()
   const bottom = await viewport.evaluate((element) => element.getBoundingClientRect().bottom)
   expect(bottom).toBeGreaterThan(1440 - 120)
   expect(await page.evaluate(() => document.documentElement.scrollHeight <= innerHeight + 1)).toBe(true)
@@ -3763,6 +4029,34 @@ test('Provider connection draft confirms before tab switch, route leave and relo
   await expect(dialog).toHaveCount(0)
 })
 
+test('Tab keeps the API key and reveal button above wrapped connection actions', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 640 })
+  const provider = detailProvider('alpha', { vendor: 'openai-compatible', configured_credential_fields: [] })
+  await mockProviderDetail(page, [provider])
+  await page.goto('/providers/alpha?view=connection')
+  const key = page.getByLabel('API key', { exact: true })
+  const reveal = page.getByRole('button', { name: 'Show secret' })
+  const actions = page.locator('[data-editor-actions]')
+  await expect(key).toBeVisible()
+  await page.getByLabel('Connection name').focus()
+  await page.keyboard.press('Tab')
+  await expect(page.getByLabel('Base URL')).toBeFocused()
+  for (const control of [key, reveal]) {
+    await page.keyboard.press('Tab')
+    if (await page.locator('[data-slot="field-hint"]:focus').count()) await page.keyboard.press('Tab')
+    await expect(control).toBeFocused()
+    const field = (await control.boundingBox())!
+    const bar = (await actions.boundingBox())!
+    expect(field.y + field.height).toBeLessThanOrEqual(bar.y)
+    expect(
+      await control.evaluate((el) => {
+        const { x, y, width, height } = el.getBoundingClientRect()
+        return el.contains(document.elementFromPoint(x + width / 2, y + height / 2))
+      }),
+    ).toBe(true)
+  }
+})
+
 test('Provider connection actions stay in view and lock while saving, and a saved draft leaves without confirmation', async ({
   page,
 }) => {
@@ -3809,9 +4103,7 @@ test('Provider connection actions stay in view and lock while saving, and a save
   await expect(page.getByRole('alertdialog')).toHaveCount(0)
 })
 
-test('Provider connection form fills a centered 48rem column and shows the side status only with real status', async ({
-  page,
-}) => {
+test('Provider connection form centers the fields and optional status as one group', async ({ page }) => {
   await page.setViewportSize({ width: 2560, height: 1440 })
   const withStatus = detailProvider('status-provider', {
     vendor: 'openai-compatible',
@@ -3865,10 +4157,6 @@ test('Provider connection form fills a centered 48rem column and shows the side 
   expect(Math.abs(apiKeyBox.width - formBox.width)).toBeLessThanOrEqual(1)
   expect(apiKeyBox.y).toBeGreaterThanOrEqual(nameBox.y + nameBox.height)
   expect(labelBox.y + labelBox.height).toBeLessThanOrEqual(nameBox.y)
-  // 表单列在路由容器内居中，辅助栏不参与居中。
-  const route = (await page.locator('.route-page').boundingBox())!
-  expect(Math.abs(formBox.x - route.x - (route.x + route.width - formBox.x - formBox.width))).toBeLessThanOrEqual(1)
-
   // 说明只进问号：复述 label 的说明省略，真正的数据流向说明保留在问号里。
   const apiKeyField = page.locator('[data-slot="field"]').filter({ has: page.getByLabel('API key', { exact: true }) })
   await expect(apiKeyField.locator('[data-slot="field-hint"]')).toHaveCount(1)
@@ -3892,7 +4180,10 @@ test('Provider connection form fills a centered 48rem column and shows the side 
   await expect(aside).toContainText('weekly')
   await expect(aside).toContainText('Last model sync')
   const asideBox = (await aside.boundingBox())!
-  expect(asideBox.x).toBeGreaterThanOrEqual(formBox.x + formBox.width)
+  const route = (await page.locator('.route-page').boundingBox())!
+  expect(formBox.width).toBeGreaterThan(asideBox.width)
+  expect(asideBox.x).toBeGreaterThan(formBox.x + formBox.width)
+  expect(Math.abs(formBox.x - route.x - (route.x + route.width - asideBox.x - asideBox.width))).toBeLessThanOrEqual(1)
   expect(Math.abs(asideBox.y - formBox.y)).toBeLessThanOrEqual(40)
 
   // 没有任何真实状态时不显示辅助栏。
@@ -3902,6 +4193,11 @@ test('Provider connection form fills a centered 48rem column and shows the side 
   await page.goto('/providers/clean-provider?view=connection')
   await expect(page.getByRole('button', { name: 'Save connection' })).toBeVisible()
   await expect(page.getByRole('complementary', { name: 'Connection status' })).toHaveCount(0)
+  const cleanForm = (await form.boundingBox())!
+  expect(cleanForm.width).toBeLessThanOrEqual(48 * 16 + 1)
+  expect(Math.abs(cleanForm.x - route.x - (route.x + route.width - cleanForm.x - cleanForm.width))).toBeLessThanOrEqual(
+    1,
+  )
 })
 
 test('Provider connection form no longer carries a cost basis section', async ({ page }) => {

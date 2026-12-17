@@ -8,6 +8,7 @@ import { createServer as createHttpsServer } from 'node:https'
 import { tmpdir } from 'node:os'
 import { resolve, join } from 'node:path'
 import { stripVTControlCharacters } from 'node:util'
+import { isolateUpdateCheck } from './prepare-app'
 
 const root = resolve(import.meta.dirname, '../../..')
 const binary =
@@ -47,23 +48,7 @@ async function api(page: Page, path: string, method = 'GET', body?: unknown): Pr
 async function isolatedContext(browser: Browser) {
   const context = await browser.newContext()
   await context.addInitScript(() => localStorage.setItem('stravia-locale', 'en-US'))
-  // 更新检查不属于入口契约；只隔离此端点，认证、设置和管理准入均走真实 Server。
-  await context.route('**/api/v1/updates/check', (route) =>
-    route.fulfill({
-      json: {
-        data: {
-          current_version: '0.0.0',
-          channel: 'release',
-          check_status: 'up-to-date',
-          last_success_at: null,
-          last_failure: null,
-          available_update: null,
-          skipped: false,
-          download_supported: false,
-        },
-      },
-    }),
-  )
+  await isolateUpdateCheck(context)
   return context
 }
 
@@ -241,9 +226,9 @@ test('HTTP management and HTTPS proxy sessions retain browser cookie boundaries'
     await page.locator('#admin-username').fill('admin')
     await page.locator('input[autocomplete="current-password"]').fill(password)
     await page.locator('button[type="submit"]').click()
-    await expect(page).toHaveURL(`${plainOrigin}/`)
+    await expect(page).toHaveURL(`${plainOrigin}/projects/default`)
     await page.reload()
-    await expect(page).toHaveURL(`${plainOrigin}/`)
+    await expect(page).toHaveURL(`${plainOrigin}/projects/default`)
     expect(await api(page, '/api/v1/auth/refresh', 'POST', {})).toBe(200)
     await context.close()
 
@@ -253,9 +238,9 @@ test('HTTP management and HTTPS proxy sessions retain browser cookie boundaries'
     await securePage.locator('#admin-username').fill('admin')
     await securePage.locator('input[autocomplete="current-password"]').fill(password)
     await securePage.locator('button[type="submit"]').click()
-    await expect(securePage).toHaveURL(`${secureOrigin}/`)
+    await expect(securePage).toHaveURL(`${secureOrigin}/projects/default`)
     await securePage.reload()
-    await expect(securePage).toHaveURL(`${secureOrigin}/`)
+    await expect(securePage).toHaveURL(`${secureOrigin}/projects/default`)
     const accessCookie = (await secureContext.cookies()).find((cookie) => cookie.name === 'stravia_access')
     expect(accessCookie?.secure).toBe(true)
     expect(accessCookie?.httpOnly).toBe(true)

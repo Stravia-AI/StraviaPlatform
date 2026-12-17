@@ -14,6 +14,7 @@ mod opencode_prompt;
 mod prompt_filter;
 mod search;
 mod selector;
+mod ultra_allowance;
 mod ultra_auth;
 mod ultra_catalog;
 mod ultra_wire;
@@ -63,7 +64,7 @@ pub(crate) const BASE_URL: &str = "https://daily-cloudcode-pa.googleapis.com";
 pub(crate) const PROD_BASE_URL: &str = "https://cloudcode-pa.googleapis.com";
 pub(crate) const AICODE_BASE_URL: &str = "https://aicode.googleapis.com";
 pub(crate) const ULTRA_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
-const CLI_USER_AGENT: &str = "antigravity/cli/1.5.24 (aidev_client; os_type=linux; arch=amd64; cl=1035940972; auth_method=consumer; datacollection_opt_in=false)";
+const CLI_USER_AGENT: &str = "antigravity/cli/1.5.30 (aidev_client; os_type=linux; arch=amd64; cl=1042669935; auth_method=consumer; datacollection_opt_in=false; host_path=unknown/unknown)";
 
 pub fn descriptor() -> VendorDescriptor {
     let oauth_capabilities = BTreeSet::from([
@@ -79,6 +80,7 @@ pub fn descriptor() -> VendorDescriptor {
         Capability::Infer,
         Capability::AuthOauth,
         Capability::ModelDiscovery,
+        Capability::Allowance,
         Capability::ConfigValidation,
     ]);
     let capabilities: BTreeSet<Capability> = oauth_capabilities
@@ -87,6 +89,7 @@ pub fn descriptor() -> VendorDescriptor {
         .collect();
     VendorDescriptor {
         supports_tool_feedback: true,
+        forwards_responses_image_generation: Some(false),
         egress_shapes: vec![
             serde_json::from_str(include_str!("../egress-shape.json"))
                 .expect("valid Antigravity egress shape"),
@@ -105,6 +108,9 @@ pub fn descriptor() -> VendorDescriptor {
         kind: VendorKind::Dedicated,
         providers: vec![ProviderDescriptor {
             provider_id: VENDOR_ID.into(),
+            image_reference_limits: Default::default(),
+            default_image_reference_limit: Some(media_generation::IMAGE_REFERENCE_LIMIT),
+            supports_transparent_image_background: false,
             catalog_id: None,
             icon_svg: Some(include_str!("assets/antigravity.svg").into()),
             display_name: "Antigravity".into(),
@@ -403,6 +409,7 @@ pub fn descriptor() -> VendorDescriptor {
                     "aicode.googleapis.com",
                     "generativelanguage.googleapis.com",
                     "www.googleapis.com",
+                    search::GROUNDING_HOST,
                 ]
                 .into_iter()
                 .map(|host| OriginDeclaration {
@@ -553,6 +560,13 @@ pub fn execute(
                 request: _,
             },
         ) => ultra_catalog::discover(host, &provider).map(OperationOutput::Discover),
+        (
+            Route::GoogleAiUltra,
+            OperationInput::Allowance {
+                provider,
+                request: _,
+            },
+        ) => ultra_allowance::execute(host, &provider).map(OperationOutput::Allowance),
         _ => Err(common::unsupported(operation.as_str(), VENDOR_ID, channel)),
     }
 }

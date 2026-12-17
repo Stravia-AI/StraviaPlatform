@@ -4,14 +4,11 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use stravia_media::admin::{
-    AudioUnderstandingMode, MediaUnderstandingConfigUpdate, MediaUnderstandingState,
-};
+use stravia_media::admin::AudioUnderstandingMode;
 use stravia_media::host::{AudioSttBridgeHost, SttBridgeAudioConfig};
 use stravia_media::{
-    ExecutionLocation, MediaKind, MediaOffloadError, MediaPreprocessCapability,
-    MediaPreprocessOutcome, MediaPreprocessRequest, MediaPreprocessorBackend, OffloadPolicy,
-    execute_with_offload_policy,
+    ExecutionLocation, MediaOffloadError, MediaPreprocessCapability, MediaPreprocessOutcome,
+    MediaPreprocessRequest, MediaPreprocessorBackend, OffloadPolicy, execute_with_offload_policy,
 };
 use stravia_runtime_contract::artifact::{ArtifactId, ArtifactRef};
 use stravia_runtime_contract::thinking::ThinkingLevel;
@@ -23,13 +20,10 @@ use stravia_worker_contract::{
 
 use crate::Gateway;
 use crate::config::GatewayConfig;
-use crate::db::models::{
-    CreateProviderRecord, CreateRoute, CreateTarget, RoutePurpose, UpdateRoute,
-};
-use crate::error::ResourceInUseError;
+use crate::db::models::{CreateProviderRecord, CreateRoute, CreateTarget, RoutePurpose};
 use crate::provider_models::CreateManualProviderModel;
 use crate::storage::AudioTranscriptDerivativeStore;
-use crate::worker::{CreateWorker, ReportedWorkerModel, UpsertAudioTranscriptDerivative};
+use stravia_worker::{CreateWorker, ReportedWorkerModel, UpsertAudioTranscriptDerivative};
 
 fn sample_wav(duration_ms: u32) -> Vec<u8> {
     let sample_rate: u32 = 16_000;
@@ -200,193 +194,6 @@ async fn setup_gateway_with_routes(
         .expect("stt route");
 
     (gateway, text_route, stt_route)
-}
-
-#[tokio::test]
-async fn audio_stt_bridge_config_validation_and_route_blocker_protection() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let (gateway, text_route, stt_route) = setup_gateway_with_routes(&dir).await;
-    let admin = gateway.admin();
-
-    // Default audio config is native_inference + disabled, with eligible_stt_routes & eligible_text_models populated.
-    let initial = admin
-        .get_media_understanding_config()
-        .await
-        .expect("initial config");
-    assert_eq!(initial.audio.state, MediaUnderstandingState::Disabled);
-    assert_eq!(
-        initial.audio.mode,
-        Some(AudioUnderstandingMode::NativeInference)
-    );
-    assert_eq!(
-        initial
-            .audio
-            .eligible_stt_routes
-            .as_ref()
-            .expect("eligible_stt_routes")
-            .iter()
-            .map(|r| r.id.as_str())
-            .collect::<Vec<_>>(),
-        vec![stt_route.id.as_str()]
-    );
-    assert_eq!(
-        initial
-            .audio
-            .eligible_text_models
-            .as_ref()
-            .expect("eligible_text_models")
-            .iter()
-            .map(|m| m.id.as_str())
-            .collect::<Vec<_>>(),
-        vec![text_route.id.as_str()]
-    );
-
-    // Reject missing stt_route_id in stt_bridge mode.
-    let missing_stt = admin
-        .update_media_understanding_config(
-            MediaKind::Audio,
-            MediaUnderstandingConfigUpdate {
-                enabled: true,
-                model_id: Some(text_route.id.clone().into()),
-                thinking_level: Some(ThinkingLevel::Medium),
-                mode: Some(AudioUnderstandingMode::SttBridge),
-                stt_route_id: None,
-                ..Default::default()
-            },
-        )
-        .await
-        .expect_err("missing stt_route_id must fail");
-    assert_eq!(missing_stt.code, "MEDIA_UNDERSTANDING_STT_ROUTE_REQUIRED");
-
-    // Reject non-audio_transcription route as stt_route_id.
-    let wrong_stt = admin
-        .update_media_understanding_config(
-            MediaKind::Audio,
-            MediaUnderstandingConfigUpdate {
-                enabled: true,
-                model_id: Some(text_route.id.clone().into()),
-                thinking_level: Some(ThinkingLevel::Medium),
-                mode: Some(AudioUnderstandingMode::SttBridge),
-                stt_route_id: Some(text_route.id.clone().into()),
-                ..Default::default()
-            },
-        )
-        .await
-        .expect_err("non-STT route must fail");
-    assert_eq!(wrong_stt.code, "MEDIA_UNDERSTANDING_STT_ROUTE_UNAVAILABLE");
-
-    // Reject non-inference route as analysis model_id.
-    let wrong_analysis = admin
-        .update_media_understanding_config(
-            MediaKind::Audio,
-            MediaUnderstandingConfigUpdate {
-                enabled: true,
-                model_id: Some(stt_route.id.clone().into()),
-                thinking_level: Some(ThinkingLevel::Medium),
-                mode: Some(AudioUnderstandingMode::SttBridge),
-                stt_route_id: Some(stt_route.id.clone().into()),
-                ..Default::default()
-            },
-        )
-        .await
-        .expect_err("non-inference route must fail");
-    assert_eq!(wrong_analysis.code, "MEDIA_UNDERSTANDING_MODEL_UNAVAILABLE");
-
-    // Valid stt_bridge binding succeeds and persists options.
-    let saved = admin
-        .update_media_understanding_config(
-            MediaKind::Audio,
-            MediaUnderstandingConfigUpdate {
-                enabled: true,
-                model_id: Some(text_route.id.clone().into()),
-                thinking_level: Some(ThinkingLevel::Medium),
-                mode: Some(AudioUnderstandingMode::SttBridge),
-                stt_route_id: Some(stt_route.id.clone().into()),
-                default_language: Some("zh".into()),
-                default_prompt: Some("technical meeting".into()),
-                max_audio_duration_sec: Some(600),
-            },
-        )
-        .await
-        .expect("valid stt_bridge config");
-    assert_eq!(saved.audio.state, MediaUnderstandingState::Available);
-    assert_eq!(saved.audio.mode, Some(AudioUnderstandingMode::SttBridge));
-    assert_eq!(
-        saved.audio.stt_route_id.as_deref(),
-        Some(stt_route.id.as_str())
-    );
-    assert_eq!(saved.audio.default_language.as_deref(), Some("zh"));
-    assert_eq!(
-        saved.audio.default_prompt.as_deref(),
-        Some("technical meeting")
-    );
-    assert_eq!(saved.audio.max_audio_duration_sec, Some(600));
-
-    // Both bound routes are protected from deletion AND purpose changes with ResourceInUseError.
-    let del_stt_err = admin
-        .delete_model(&stt_route.model_id)
-        .await
-        .expect_err("bound stt_route cannot be deleted");
-    let in_use = del_stt_err
-        .downcast_ref::<ResourceInUseError>()
-        .expect("ResourceInUseError");
-    assert_eq!(in_use.code(), "resource_in_use");
-    assert!(
-        in_use
-            .blockers
-            .iter()
-            .any(|b| b.kind == "media_understanding_audio_stt")
-    );
-
-    let del_text_err = admin
-        .delete_model(&text_route.model_id)
-        .await
-        .expect_err("bound inference route cannot be deleted");
-    let in_use = del_text_err
-        .downcast_ref::<ResourceInUseError>()
-        .expect("ResourceInUseError");
-    assert!(
-        in_use
-            .blockers
-            .iter()
-            .any(|b| b.kind == "media_understanding_audio")
-    );
-
-    let change_purpose_err = admin
-        .update_model(
-            &stt_route.model_id,
-            UpdateRoute {
-                purpose: Some(RoutePurpose::Inference),
-                ..Default::default()
-            },
-        )
-        .await
-        .expect_err("bound stt_route purpose cannot be changed");
-    assert!(
-        change_purpose_err
-            .downcast_ref::<ResourceInUseError>()
-            .is_some()
-    );
-
-    // Unbind & disable -> deletion succeeds.
-    admin
-        .update_media_understanding_config(
-            MediaKind::Audio,
-            MediaUnderstandingConfigUpdate {
-                enabled: false,
-                model_id: None,
-                thinking_level: None,
-                mode: Some(AudioUnderstandingMode::NativeInference),
-                stt_route_id: None,
-                ..Default::default()
-            },
-        )
-        .await
-        .expect("disable audio");
-    admin
-        .delete_model(&stt_route.model_id)
-        .await
-        .expect("unbound stt_route can now be deleted");
 }
 
 #[tokio::test]

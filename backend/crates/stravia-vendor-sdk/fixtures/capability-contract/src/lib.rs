@@ -128,6 +128,7 @@ impl VendorGuest for CapabilityContractVendor {
             canonical_format_version: CANONICAL_FORMAT_VERSION,
             kind: profile.kind(),
             supports_tool_feedback: false,
+            forwards_responses_image_generation: None,
             egress_shapes: Vec::new(),
             providers: vec![ProviderDescriptor {
                 provider_id: profile.provider_id().into(),
@@ -158,6 +159,9 @@ impl VendorGuest for CapabilityContractVendor {
                 capabilities,
                 website: None,
                 implementation: None,
+                image_reference_limits: Default::default(),
+                default_image_reference_limit: None,
+                supports_transparent_image_background: false,
                 config_groups: if profile == Profile::BaseOlder {
                     vec![ConfigGroup {
                         id: "authentication".into(),

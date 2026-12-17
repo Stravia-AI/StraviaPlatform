@@ -8,7 +8,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Extension, Json, Router};
 use serde::{Deserialize, Serialize};
-use stravia_core::admin::identity::{
+use stravia_admin::identity::{
     AdminAction, AdminAuthProvider, AdminAuthorizer, AdminResourceRef, AuthError, SessionTokens,
 };
 
@@ -27,15 +27,10 @@ pub(crate) struct AdminHttpState {
 
 impl AdminHttpState {
     #[cfg(test)]
-    pub(crate) fn single_admin(
-        auth: stravia_core::admin::identity::AdminAuth,
-        mode: AdminMode,
-    ) -> Self {
+    pub(crate) fn single_admin(auth: stravia_admin::identity::AdminAuth, mode: AdminMode) -> Self {
         Self {
-            auth_provider: Arc::new(stravia_core::admin::identity::SingleAdminAuthProvider::new(
-                auth,
-            )),
-            authorizer: Arc::new(stravia_core::admin::identity::SingleAdminAuthorizer),
+            auth_provider: Arc::new(stravia_admin::identity::SingleAdminAuthProvider::new(auth)),
+            authorizer: Arc::new(stravia_admin::identity::SingleAdminAuthorizer),
             mode,
         }
     }
@@ -59,8 +54,10 @@ struct LoginInput {
 #[derive(Deserialize)]
 struct CredentialsInput {
     current_password: String,
-    username: String,
-    password: String,
+    #[serde(default)]
+    username: Option<String>,
+    #[serde(default)]
+    password: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -310,12 +307,12 @@ async fn change_credentials(
         .change_credentials(
             &principal,
             &input.current_password,
-            &input.username,
-            &input.password,
+            input.username.as_deref(),
+            input.password.as_deref(),
         )
         .await
     {
-        Ok(()) => {
+        Ok(result) if result.sessions_revoked => {
             let mut response = StatusCode::NO_CONTENT.into_response();
             clear_session_cookies(
                 origin.as_ref().is_some_and(|origin| origin.secure()),
@@ -323,6 +320,12 @@ async fn change_credentials(
             );
             response
         }
+        Ok(result) => (
+            StatusCode::OK,
+            [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+            Json(result),
+        )
+            .into_response(),
         Err(AuthError::InvalidCredentials) => {
             auth_error(StatusCode::UNAUTHORIZED, "invalid_credentials")
         }

@@ -83,7 +83,7 @@ async fn accepts_compatible_vendor_abi_before_descriptor_admission() {
             let bytes = wat::parse_str(format!("(component (import \"{name}\" (instance)))"))
                 .expect("valid component without guest exports");
             match runtime.load(&bytes).await {
-                Err(LoadError::DescriptorExecution(_)) => {}
+                Err(LoadError::IncompatibleComponent(_)) => {}
                 Err(other) => panic!("{name}: compatible ABI rejected before exports: {other:?}"),
                 Ok(_) => panic!("{name}: component without descriptor was admitted"),
             }
@@ -95,7 +95,7 @@ async fn accepts_compatible_vendor_abi_before_descriptor_admission() {
             let bytes = wat::parse_str(format!("(component (import \"{name}\" (instance)))"))
                 .expect("valid component without guest exports");
             match runtime.load(&bytes).await {
-                Err(LoadError::DescriptorExecution(_)) => {}
+                Err(LoadError::IncompatibleComponent(_)) => {}
                 Err(other) => panic!("{name}: compatible ABI rejected before exports: {other:?}"),
                 Ok(_) => panic!("{name}: component without descriptor was admitted"),
             }
@@ -114,7 +114,7 @@ async fn accepts_compatible_vendor_abi_before_descriptor_admission() {
             let bytes =
                 wat::parse_str(format!("(component (import \"{name}\" (instance)))")).unwrap();
             match runtime.load(&bytes).await {
-                Err(LoadError::DescriptorExecution(_)) => {}
+                Err(LoadError::IncompatibleComponent(_)) => {}
                 Err(other) => panic!("{name}: compatible ABI rejected before exports: {other:?}"),
                 Ok(_) => panic!("{name}: component without descriptor was admitted"),
             }
@@ -416,7 +416,7 @@ async fn real_base_executes_with_stable_wasi_patches_and_mixed_imports() {
     incompatible.push_str(&text[end..]);
     let bytes = wat::parse_str(&incompatible).expect("component requiring an unavailable function");
     match runtime.load(&bytes).await {
-        Err(LoadError::DescriptorExecution(_)) => {}
+        Err(LoadError::IncompatibleComponent(_)) => {}
         Err(other) => panic!("expected incompatible interface, got {other:?}"),
         Ok(_) => panic!("an unavailable WASI function was admitted"),
     }

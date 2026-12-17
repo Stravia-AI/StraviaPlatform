@@ -1,4 +1,5 @@
 use std::convert::Infallible;
+use stravia_admin::GatewayAdminExt;
 
 use axum::Json;
 use axum::body::Body;
@@ -8,12 +9,18 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
 use serde::Deserialize;
-use stravia_core::Gateway;
-use stravia_core::admin::{
-    BundleRequest, BundleResourceKind, ClientErrorQuery, ForestQuery, InteractionEventsQuery,
-    ObservationQueryError, ObservationUpdate, PlatformErrorQuery, RejectionQuery, RootChangesQuery,
-    UpstreamErrorQuery,
+use stravia_admin::{
+    BundleRequest, BundleResourceKind, ClientErrorGroupQuery, ClientErrorQuery, ForestQuery,
+    InteractionEventsQuery, ObservationQueryError, ObservationUpdate, PlatformErrorQuery,
+    RejectionQuery, RootChangesQuery, UpstreamErrorQuery,
 };
+use stravia_core::Gateway;
+
+#[derive(Debug, Deserialize)]
+pub(super) struct ProjectQuery {
+    #[serde(alias = "project")]
+    project_id: Option<String>,
+}
 
 #[derive(Debug, Deserialize)]
 pub(super) struct EventQuery {
@@ -61,6 +68,7 @@ fn revalidated_headers(response: &mut Response, etag: &str) {
 
 pub(super) async fn observation_contents(
     State(gateway): State<Gateway>,
+    Query(scope): Query<ProjectQuery>,
     request_headers: HeaderMap,
     Query(query): Query<ContentQuery>,
 ) -> Response {
@@ -68,7 +76,11 @@ pub(super) async fn observation_contents(
         Ok(ids) => ids,
         Err(error) => return observation_query_error(error.into()),
     };
-    match gateway.admin().observation_contents(&ids).await {
+    match gateway
+        .admin()
+        .observation_contents(&ids, scope.project_id.as_deref())
+        .await
+    {
         Ok(batch) => {
             let etag = format!("\"{}\"", batch.etag);
             let mut response = if super::request_matches_etag(&request_headers, &etag) {
@@ -117,12 +129,13 @@ pub(super) async fn interaction_detail(
 
 pub(super) async fn interaction_events(
     State(gateway): State<Gateway>,
+    Query(scope): Query<ProjectQuery>,
     Path(id): Path<String>,
     Query(query): Query<InteractionEventsQuery>,
 ) -> Response {
     match gateway
         .admin()
-        .observation_interaction_events(&id, query)
+        .observation_interaction_events(&id, query, scope.project_id.as_deref())
         .await
     {
         Ok(Some(data)) => Json(serde_json::json!({ "data": data })).into_response(),
@@ -151,11 +164,26 @@ pub(super) async fn client_error_list(
     }
 }
 
+pub(super) async fn client_error_groups(
+    State(gateway): State<Gateway>,
+    Query(query): Query<ClientErrorGroupQuery>,
+) -> Response {
+    match gateway.admin().client_error_groups(query).await {
+        Ok(data) => Json(serde_json::json!({ "data": data })).into_response(),
+        Err(error) => observation_query_error(error),
+    }
+}
+
 pub(super) async fn client_error_detail(
     State(gateway): State<Gateway>,
+    Query(scope): Query<ProjectQuery>,
     Path((kind, id)): Path<(String, String)>,
 ) -> Response {
-    match gateway.admin().client_error_detail(&kind, &id).await {
+    match gateway
+        .admin()
+        .client_error_detail(&kind, &id, scope.project_id)
+        .await
+    {
         Ok(Some(data)) => Json(serde_json::json!({ "data": data })).into_response(),
         Ok(None) => not_found(),
         Err(error) => observation_query_error(error),
@@ -174,9 +202,14 @@ pub(super) async fn upstream_error_list(
 
 pub(super) async fn upstream_error_detail(
     State(gateway): State<Gateway>,
+    Query(scope): Query<ProjectQuery>,
     Path(id): Path<String>,
 ) -> Response {
-    match gateway.admin().upstream_error_detail(&id).await {
+    match gateway
+        .admin()
+        .upstream_error_detail(&id, scope.project_id)
+        .await
+    {
         Ok(Some(data)) => Json(serde_json::json!({ "data": data })).into_response(),
         Ok(None) => not_found(),
         Err(error) => observation_query_error(error),
@@ -185,9 +218,14 @@ pub(super) async fn upstream_error_detail(
 
 pub(super) async fn rejection_detail(
     State(gateway): State<Gateway>,
+    Query(scope): Query<ProjectQuery>,
     Path(id): Path<String>,
 ) -> Response {
-    match gateway.admin().observation_rejection(&id).await {
+    match gateway
+        .admin()
+        .observation_rejection(&id, scope.project_id.as_deref())
+        .await
+    {
         Ok(Some(data)) => Json(serde_json::json!({ "data": data })).into_response(),
         Ok(None) => not_found(),
         Err(_) => observation_unavailable(),
@@ -196,36 +234,38 @@ pub(super) async fn rejection_detail(
 
 pub(super) async fn observation_events(
     State(gateway): State<Gateway>,
+    Query(scope): Query<ProjectQuery>,
     Query(query): Query<EventQuery>,
 ) -> Response {
-    let stream = gateway
-        .admin()
-        .observation_subscribe(query.after)
-        .filter_map(|update| async move {
-            let event = match update {
-                ObservationUpdate::Change(observation) => Event::default()
-                    .event("observation")
-                    .id(observation.sequence.to_string())
-                    .data(
-                        serde_json::to_string(&observation).expect("ObservationEvent serializes"),
-                    ),
-                ObservationUpdate::ResetRequired { snapshot_sequence } => {
-                    Event::default().event("reset_required").data(
-                        serde_json::json!({
-                            "reset_required": true,
-                            "snapshot_sequence": snapshot_sequence,
-                        })
-                        .to_string(),
-                    )
-                }
-                ObservationUpdate::Event(_)
-                | ObservationUpdate::LiveContent(_)
-                | ObservationUpdate::LiveSnapshot { .. }
-                | ObservationUpdate::LiveGap { .. }
-                | ObservationUpdate::LiveFinished { .. } => return None,
-            };
-            Some(Ok::<_, Infallible>(event))
-        });
+    let stream = match scope.project_id {
+        Some(project) => gateway
+            .admin()
+            .project_observation_subscribe(query.after, project),
+        None => gateway.admin().observation_subscribe(query.after),
+    }
+    .filter_map(|update| async move {
+        let event = match update {
+            ObservationUpdate::Change(observation) => Event::default()
+                .event("observation")
+                .id(observation.sequence.to_string())
+                .data(serde_json::to_string(&observation).expect("ObservationEvent serializes")),
+            ObservationUpdate::ResetRequired { snapshot_sequence } => {
+                Event::default().event("reset_required").data(
+                    serde_json::json!({
+                        "reset_required": true,
+                        "snapshot_sequence": snapshot_sequence,
+                    })
+                    .to_string(),
+                )
+            }
+            ObservationUpdate::Event(_)
+            | ObservationUpdate::LiveContent(_)
+            | ObservationUpdate::LiveSnapshot { .. }
+            | ObservationUpdate::LiveGap { .. }
+            | ObservationUpdate::LiveFinished { .. } => return None,
+        };
+        Some(Ok::<_, Infallible>(event))
+    });
 
     Sse::new(stream)
         .keep_alive(KeepAlive::default())
@@ -234,10 +274,16 @@ pub(super) async fn observation_events(
 
 pub(super) async fn interaction_live(
     State(gateway): State<Gateway>,
+    Query(scope): Query<ProjectQuery>,
     Path(id): Path<String>,
 ) -> Response {
-    let stream = match gateway.admin().observation_subscribe_live(id).await {
-        Ok(stream) => stream,
+    let stream = match gateway
+        .admin()
+        .observation_subscribe_live(id, scope.project_id.as_deref())
+        .await
+    {
+        Ok(Some(stream)) => stream,
+        Ok(None) => return not_found(),
         Err(error) => {
             tracing::warn!(%error, "live observation subscription failed");
             return observation_unavailable();
@@ -273,7 +319,13 @@ pub(super) async fn observation_debug(State(gateway): State<Gateway>) -> Respons
     Json(serde_json::json!({ "data": gateway.admin().observation_debug() })).into_response()
 }
 
-pub(super) async fn clear_observation_debug(State(gateway): State<Gateway>) -> Response {
+pub(super) async fn clear_observation_debug(
+    State(gateway): State<Gateway>,
+    Query(scope): Query<ProjectQuery>,
+) -> Response {
+    if scope.project_id.is_some() {
+        return observation_query_error(ObservationQueryError::InvalidFilter.into());
+    }
     match gateway.admin().clear_observation_debug().await {
         Ok(data) => Json(serde_json::json!({ "data": data })).into_response(),
         Err(_) => observation_unavailable(),
@@ -307,6 +359,7 @@ pub(super) async fn platform_error_detail(
 
 pub(super) async fn issue_platform_error_bundle_ticket(
     State(gateway): State<Gateway>,
+    Query(scope): Query<ProjectQuery>,
     Path(id): Path<String>,
     Json(input): Json<BundleTicketInput>,
 ) -> Response {
@@ -315,11 +368,18 @@ pub(super) async fn issue_platform_error_bundle_ticket(
         BundleResourceKind::PlatformOp,
         id,
         input.through_sequence,
+        scope.project_id,
     )
     .await
 }
 
-pub(super) async fn clear_observation_history(State(gateway): State<Gateway>) -> Response {
+pub(super) async fn clear_observation_history(
+    State(gateway): State<Gateway>,
+    Query(scope): Query<ProjectQuery>,
+) -> Response {
+    if scope.project_id.is_some() {
+        return observation_query_error(ObservationQueryError::InvalidFilter.into());
+    }
     match gateway.admin().clear_observation_history().await {
         Ok(data) => Json(serde_json::json!({ "data": data })).into_response(),
         Err(_) => observation_unavailable(),
@@ -328,6 +388,7 @@ pub(super) async fn clear_observation_history(State(gateway): State<Gateway>) ->
 
 pub(super) async fn issue_interaction_bundle_ticket(
     State(gateway): State<Gateway>,
+    Query(scope): Query<ProjectQuery>,
     Path(id): Path<String>,
     Json(input): Json<BundleTicketInput>,
 ) -> Response {
@@ -336,12 +397,14 @@ pub(super) async fn issue_interaction_bundle_ticket(
         BundleResourceKind::Interaction,
         id,
         input.through_sequence,
+        scope.project_id,
     )
     .await
 }
 
 pub(super) async fn issue_rejection_bundle_ticket(
     State(gateway): State<Gateway>,
+    Query(scope): Query<ProjectQuery>,
     Path(id): Path<String>,
     Json(input): Json<BundleTicketInput>,
 ) -> Response {
@@ -350,6 +413,7 @@ pub(super) async fn issue_rejection_bundle_ticket(
         BundleResourceKind::RejectedRequest,
         id,
         input.through_sequence,
+        scope.project_id,
     )
     .await
 }
@@ -359,17 +423,28 @@ async fn issue_bundle_ticket(
     kind: BundleResourceKind,
     resource_id: String,
     through_sequence: Option<i64>,
+    project: Option<String>,
 ) -> Response {
-    let mut response = match gateway
-        .admin()
-        .issue_observation_bundle_ticket(BundleRequest {
-            kind,
-            resource_id,
-            through_sequence,
-        })
-        .await
-    {
-        Ok(data) => Json(serde_json::json!({ "data": data })).into_response(),
+    let admin = gateway.admin();
+    let request = BundleRequest {
+        kind,
+        resource_id,
+        through_sequence,
+    };
+    let ticket = match project {
+        Some(project) => {
+            admin
+                .issue_project_observation_bundle_ticket(request, &project)
+                .await
+        }
+        None => admin
+            .issue_observation_bundle_ticket(request)
+            .await
+            .map(Some),
+    };
+    let mut response = match ticket {
+        Ok(Some(data)) => Json(serde_json::json!({ "data": data })).into_response(),
+        Ok(None) => not_found(),
         Err(_) => bundle_unavailable(),
     };
     apply_download_safety_headers(response.headers_mut());
@@ -378,8 +453,13 @@ async fn issue_bundle_ticket(
 
 pub(super) async fn consume_bundle_ticket(
     State(gateway): State<Gateway>,
+    Query(scope): Query<ProjectQuery>,
     Path(ticket): Path<String>,
 ) -> Response {
+    // The one-time URL identifies an immutable snapshot; it cannot be retargeted.
+    if scope.project_id.is_some() {
+        return bundle_unavailable();
+    }
     let mut response = match gateway
         .admin()
         .consume_observation_bundle_ticket(&ticket)

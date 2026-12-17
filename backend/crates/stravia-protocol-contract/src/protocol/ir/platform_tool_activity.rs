@@ -12,8 +12,33 @@ use serde::{Deserialize, Serialize};
 pub const STRAVIA_RESPONSES_ACTIVITY_ITEM_ID_PREFIX: &str = "rs_stravia_";
 
 /// Controlled prefix carried in Anthropic `thinking.signature` and Google Gemini
-/// `thoughtSignature` for synthesized Platform Tool activity markers.
-pub const STRAVIA_SIGNATURE_MARKER_PREFIX: &str = "stravia_sh:";
+/// `thoughtSignature` for synthesized History Markers (platform tools and protected thinking).
+pub const STRAVIA_SIGNATURE_MARKER_PREFIX: &str = "stravia:h:";
+
+/// Legacy signature marker prefix accepted during the dual-read compatibility window.
+pub const LEGACY_STRAVIA_SIGNATURE_MARKER_PREFIX: &str = "stravia_sh:";
+
+/// New Markdown-invisible History Marker reference token (`<!-- Stravia Ref · <id> -->`).
+pub const STRAVIA_HISTORY_REF_MD_PREFIX: &str = "<!-- Stravia Ref · ";
+pub const STRAVIA_HISTORY_REF_MD_SUFFIX: &str = " -->";
+
+/// New plain-text badge History Marker reference token (`[Stravia · Ref · <id>]`).
+pub const STRAVIA_HISTORY_REF_BADGE_PREFIX: &str = "[Stravia · Ref · ";
+pub const STRAVIA_HISTORY_REF_BADGE_SUFFIX: &str = "]";
+
+/// New plain-text badge Thinking Projection delimiters (`[Stravia · Thinking · <id>]` … `[/Stravia]`).
+pub const STRAVIA_THINKING_BADGE_PREFIX: &str = "[Stravia · Thinking · ";
+pub const STRAVIA_TAG_BADGE_END: &str = "[/Stravia]";
+
+/// New Markdown-invisible Thinking / Text Projection delimiters
+/// (`<!-- Stravia Thinking · <id> -->` / `<!-- Stravia Text · <id> -->` … `<!-- /Stravia -->`).
+pub const STRAVIA_THINKING_MD_PREFIX: &str = "<!-- Stravia Thinking · ";
+pub const STRAVIA_TEXT_MD_PREFIX: &str = "<!-- Stravia Text · ";
+pub const STRAVIA_TAG_MD_END: &str = "<!-- /Stravia -->";
+
+/// Legacy History Marker prefix/suffix accepted during the dual-read compatibility window.
+pub const LEGACY_HISTORY_MARKER_PREFIX: &str = "<!--sh:";
+pub const LEGACY_HISTORY_MARKER_SUFFIX: &str = "-->";
 
 /// Uniform plain-text prefix rendered by text-based protocol carriers
 /// (Open Responses `reasoning.summary`, Anthropic `thinking`, OpenAI Chat
@@ -26,11 +51,31 @@ pub const MAX_ACTIVITY_TITLE_CHARS: usize = 80;
 /// Reserved model-side tool parameter name for natural-language action titles.
 pub const ACTIVITY_TITLE_PARAM: &str = "activity_title";
 
-/// Extract the opaque History Marker reference from a `<!--sh:REF-->` token.
+/// Format a History Marker reference in Markdown-invisible HTML comment syntax.
+pub fn format_history_marker_md(reference: &str) -> String {
+    format!("{STRAVIA_HISTORY_REF_MD_PREFIX}{reference}{STRAVIA_HISTORY_REF_MD_SUFFIX}")
+}
+
+/// Format a History Marker reference in plain-text badge syntax (`reasoning_content`).
+pub fn format_history_marker_badge(reference: &str) -> String {
+    format!("{STRAVIA_HISTORY_REF_BADGE_PREFIX}{reference}{STRAVIA_HISTORY_REF_BADGE_SUFFIX}")
+}
+
+/// Extract the opaque History Marker reference from a new or legacy History Marker token.
 pub fn extract_history_marker_reference(token: &str) -> Option<&str> {
     token
-        .strip_prefix("<!--sh:")
-        .and_then(|rest| rest.strip_suffix("-->"))
+        .strip_prefix(STRAVIA_HISTORY_REF_MD_PREFIX)
+        .and_then(|rest| rest.strip_suffix(STRAVIA_HISTORY_REF_MD_SUFFIX))
+        .or_else(|| {
+            token
+                .strip_prefix(STRAVIA_HISTORY_REF_BADGE_PREFIX)
+                .and_then(|rest| rest.strip_suffix(STRAVIA_HISTORY_REF_BADGE_SUFFIX))
+        })
+        .or_else(|| {
+            token
+                .strip_prefix(LEGACY_HISTORY_MARKER_PREFIX)
+                .and_then(|rest| rest.strip_suffix(LEGACY_HISTORY_MARKER_SUFFIX))
+        })
         .filter(|reference| !reference.is_empty())
 }
 
@@ -39,21 +84,28 @@ pub fn encode_signature_marker(reference: &str) -> String {
     format!("{STRAVIA_SIGNATURE_MARKER_PREFIX}{reference}")
 }
 
-/// Decode a History Marker reference from a controlled signature carrier.
+/// Decode a History Marker reference from a new or legacy controlled signature carrier.
 pub fn decode_signature_marker(signature: &str) -> Option<&str> {
     signature
         .strip_prefix(STRAVIA_SIGNATURE_MARKER_PREFIX)
+        .or_else(|| signature.strip_prefix(LEGACY_STRAVIA_SIGNATURE_MARKER_PREFIX))
         .filter(|reference| !reference.is_empty())
 }
 
-/// Return whether a signature string carries a Stravia synthetic History Marker.
+/// Return whether a signature string carries a Stravia synthetic History Marker (new or legacy).
 pub fn is_stravia_signature_marker(signature: &str) -> bool {
     signature.starts_with(STRAVIA_SIGNATURE_MARKER_PREFIX)
+        || signature.starts_with(LEGACY_STRAVIA_SIGNATURE_MARKER_PREFIX)
 }
 
 /// Return whether a single line is a Stravia-synthesized plain-text activity line.
 pub fn is_stravia_activity_line(line: &str) -> bool {
     let trimmed = line.trim();
+    if trimmed.starts_with(STRAVIA_THINKING_BADGE_PREFIX)
+        || trimmed.starts_with(STRAVIA_HISTORY_REF_BADGE_PREFIX)
+    {
+        return false;
+    }
     trimmed
         .strip_prefix(STRAVIA_ACTIVITY_LINE_PREFIX)
         .is_some_and(|rest| rest.ends_with(']') || rest.contains("] "))
@@ -331,11 +383,41 @@ mod tests {
 
     #[test]
     fn signature_marker_round_trip() {
-        let encoded = encode_signature_marker("abc123");
+        let encoded = encode_signature_marker("AppleDataNodePathUserCodeLink");
+        assert_eq!(encoded, "stravia:h:AppleDataNodePathUserCodeLink");
         assert!(is_stravia_signature_marker(&encoded));
-        assert_eq!(decode_signature_marker(&encoded), Some("abc123"));
+        assert_eq!(
+            decode_signature_marker(&encoded),
+            Some("AppleDataNodePathUserCodeLink")
+        );
+        // Legacy dual-read
+        assert!(is_stravia_signature_marker("stravia_sh:abc123"));
+        assert_eq!(decode_signature_marker("stravia_sh:abc123"), Some("abc123"));
         assert!(!is_stravia_signature_marker("opaque-provider-sig"));
+        assert_eq!(decode_signature_marker("stravia:h:"), None);
         assert_eq!(decode_signature_marker("stravia_sh:"), None);
+    }
+
+    #[test]
+    fn history_marker_reference_extraction_supports_new_and_legacy() {
+        let id = "AppleDataNodePathUserCodeLink";
+        assert_eq!(
+            extract_history_marker_reference(&format_history_marker_md(id)),
+            Some(id)
+        );
+        assert_eq!(
+            extract_history_marker_reference(&format_history_marker_badge(id)),
+            Some(id)
+        );
+        assert_eq!(
+            extract_history_marker_reference("<!--sh:abcdefghijklmnopqrstuvwxyzab-->"),
+            Some("abcdefghijklmnopqrstuvwxyzab")
+        );
+        assert_eq!(extract_history_marker_reference("<!--sh:-->"), None);
+        assert_eq!(
+            extract_history_marker_reference("<!-- Stravia Ref ·  -->"),
+            None
+        );
     }
 
     #[test]
@@ -350,6 +432,18 @@ mod tests {
         assert_eq!(
             strip_stravia_activity_lines(mixed),
             Some("Model thought line\nAnother thought".to_owned())
+        );
+
+        // New Thinking & Ref badges in OpenAI Chat reasoning_content are NOT activity lines.
+        assert!(!is_stravia_activity_line(
+            "[Stravia · Thinking · AppleDataNodePathUserCodeLink]"
+        ));
+        assert!(!is_stravia_activity_line(
+            "[Stravia · Ref · AppleDataNodePathUserCodeLink]"
+        ));
+        assert_eq!(
+            strip_stravia_activity_lines("[Stravia · Thinking · AppleDataNodePathUserCodeLink]"),
+            None
         );
 
         assert_eq!(strip_stravia_activity_lines("Normal model reasoning"), None);

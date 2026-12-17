@@ -23,7 +23,7 @@ interface Mock {
   posts?: unknown[]
   /** 非空时 POST 失败并返回该信息。 */
   postFailure?: string
-  /** 额度快照；缺省时 404，表示该供应商没有额度读取。 */
+  /** 额度快照；缺省时目标集合为空，表示该供应商没有额度读取。 */
   allowance?: Record<string, unknown>
   stats?: unknown[]
   statsSpans?: number[]
@@ -89,10 +89,16 @@ async function mockCostProvider(page: Page, mock: Mock = {}, vendor: 'openai' | 
     mock.statsSpans?.push(end - start)
     await route.fulfill({ json: { data: mock.stats ?? [] } })
   })
-  await page.route('**/api/v1/provider-allowances/cost-provider', async (route) => {
-    if (mock.allowance) await route.fulfill({ json: { data: mock.allowance } })
-    else await route.fulfill({ status: 404, json: { error: 'not found' } })
-  })
+  await page.route('**/api/v1/provider-allowances', (route) =>
+    route.fulfill({
+      json: {
+        data:
+          vendor === 'openai-codex' && mock.allowance
+            ? [{ ...mock.allowance, refreshing: false, snapshot: mock.allowance }]
+            : [],
+      },
+    }),
+  )
   await page.route('**/api/v1/providers**', async (route) => {
     const request = route.request()
     const path = new URL(request.url()).pathname.replace('/api/v1', '')

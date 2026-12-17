@@ -16,8 +16,7 @@ let { title, description, actions, meta }: Props = $props()
 <header class="route-page-header">
   <div class="min-w-0">
     <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
-      <h1
-        class="min-w-0 font-structural text-[1.5rem] leading-[1.15] font-semibold tracking-[-0.025em] text-balance [overflow-wrap:anywhere] sm:text-[1.75rem]">
+      <h1 class="min-w-0 font-structural font-semibold tracking-[-0.025em] text-balance [overflow-wrap:anywhere]">
         {title}
       </h1>
       {#if meta}{@render meta()}{/if}
@@ -27,6 +26,6 @@ let { title, description, actions, meta }: Props = $props()
     {/if}
   </div>
   {#if actions}
-    <div class="flex shrink-0 flex-wrap items-center gap-2">{@render actions()}</div>
+    <div class="flex min-w-0 max-w-full flex-wrap items-center gap-2">{@render actions()}</div>
   {/if}
 </header>

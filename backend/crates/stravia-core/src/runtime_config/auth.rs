@@ -4,13 +4,18 @@ use async_trait::async_trait;
 use rust_decimal::Decimal;
 use sha2::{Digest, Sha256};
 
-use super::RuntimeConfig;
-use crate::db::models::{ApiKeyWithBindings, CreateApiKey, PutRoute, RouteConfig, UpdateApiKey};
+use super::{Domain, Domains, RuntimeConfig};
+use crate::db::models::{
+    ApiKeyWithBindings, CreateApiKey, CreateProject, ProjectWithBindings, PutRoute, RouteConfig,
+    UpdateApiKey, UpdateProject,
+};
 use crate::pricing::CustomCurrency;
 use crate::storage::traits::{
     ApiKeyAccessRecord, ApiKeySpend, ApiKeyStore, AuthAccessStore, MoneyStore, NewProviderCostPlan,
-    ProviderCostPlan, RouteStore,
+    ProjectAccessRecord, ProjectStore, ProviderCostPlan, RouteStore,
 };
+
+const AUTH_DOMAIN: usize = Domain::Auth as usize;
 
 fn token_cache_key(raw_key: &str) -> [u8; 32] {
     Sha256::digest(raw_key.as_bytes()).into()
@@ -25,11 +30,11 @@ impl AuthAccessStore for RuntimeConfig {
         let hash = token_cache_key(raw_key);
         let generation = {
             let state = self.projection.0.lock();
-            if state.trusted && state.mutations == 0 {
+            if state.trusted[AUTH_DOMAIN] && state.mutations[AUTH_DOMAIN] == 0 {
                 if let Some(record) = state.values.auth_by_token_hash.get(&hash) {
                     return Ok(Some(record.clone()));
                 }
-                Some(state.generation)
+                Some(state.generations[AUTH_DOMAIN])
             } else {
                 None
             }
@@ -39,7 +44,10 @@ impl AuthAccessStore for RuntimeConfig {
         // arbitrary invalid tokens so random probes cannot grow cache memory.
         if let (Some(generation), Some(record)) = (generation, loaded.as_ref()) {
             let mut state = self.projection.0.lock();
-            if state.trusted && state.mutations == 0 && state.generation == generation {
+            if state.trusted[AUTH_DOMAIN]
+                && state.mutations[AUTH_DOMAIN] == 0
+                && state.generations[AUTH_DOMAIN] == generation
+            {
                 state.values.auth_by_token_hash.insert(hash, record.clone());
                 state
                     .values
@@ -56,11 +64,11 @@ impl AuthAccessStore for RuntimeConfig {
         };
         let generation = {
             let state = self.projection.0.lock();
-            if state.trusted && state.mutations == 0 {
+            if state.trusted[AUTH_DOMAIN] && state.mutations[AUTH_DOMAIN] == 0 {
                 if let Some(record) = state.values.auth_by_id.get(id) {
                     return Ok(Some(record.clone()));
                 }
-                Some(state.generation)
+                Some(state.generations[AUTH_DOMAIN])
             } else {
                 None
             }
@@ -68,10 +76,44 @@ impl AuthAccessStore for RuntimeConfig {
         let loaded = auth.find_api_key_by_id(id).await?;
         if let (Some(generation), Some(record)) = (generation, loaded.as_ref()) {
             let mut state = self.projection.0.lock();
-            if state.trusted && state.mutations == 0 && state.generation == generation {
+            if state.trusted[AUTH_DOMAIN]
+                && state.mutations[AUTH_DOMAIN] == 0
+                && state.generations[AUTH_DOMAIN] == generation
+            {
                 state
                     .values
                     .auth_by_id
+                    .insert(record.id.clone(), record.clone());
+            }
+        }
+        Ok(loaded)
+    }
+
+    async fn find_project_by_id(&self, id: &str) -> anyhow::Result<Option<ProjectAccessRecord>> {
+        let Some(auth) = self.source.auth() else {
+            return Ok(None);
+        };
+        let generation = {
+            let state = self.projection.0.lock();
+            if state.trusted[AUTH_DOMAIN] && state.mutations[AUTH_DOMAIN] == 0 {
+                if let Some(record) = state.values.projects_by_id.get(id) {
+                    return Ok(Some(record.clone()));
+                }
+                Some(state.generations[AUTH_DOMAIN])
+            } else {
+                None
+            }
+        };
+        let loaded = auth.find_project_by_id(id).await?;
+        if let (Some(generation), Some(record)) = (generation, loaded.as_ref()) {
+            let mut state = self.projection.0.lock();
+            if state.trusted[AUTH_DOMAIN]
+                && state.mutations[AUTH_DOMAIN] == 0
+                && state.generations[AUTH_DOMAIN] == generation
+            {
+                state
+                    .values
+                    .projects_by_id
                     .insert(record.id.clone(), record.clone());
             }
         }
@@ -84,16 +126,18 @@ impl AuthAccessStore for RuntimeConfig {
         };
         let generation = {
             let state = self.projection.0.lock();
-            if state.trusted && state.mutations == 0 {
-                if let Some(record) = state.values.auth_by_id.get(api_key_id) {
-                    if record.allow_all_models {
+            if state.trusted[AUTH_DOMAIN] && state.mutations[AUTH_DOMAIN] == 0 {
+                if let Some(record) = state.values.auth_by_id.get(api_key_id)
+                    && let Some(project) = state.values.projects_by_id.get(&record.project_id)
+                {
+                    if project.allow_all_models {
                         return Ok(true);
                     }
-                    if let Some(bound) = state.values.bound_models.get(api_key_id) {
+                    if let Some(bound) = state.values.bound_models.get(&project.id) {
                         return Ok(bound.iter().any(|id| id == model_id));
                     }
                 }
-                Some(state.generation)
+                Some(state.generations[AUTH_DOMAIN])
             } else {
                 None
             }
@@ -104,23 +148,35 @@ impl AuthAccessStore for RuntimeConfig {
         let Some(record) = self.find_api_key_by_id(api_key_id).await? else {
             return Ok(false);
         };
-        if record.allow_all_models {
-            return Ok(true);
-        }
-        let bound = auth.list_bound_model_ids(&record.id).await?;
-        let allowed = bound.iter().any(|id| id == model_id);
+        let Some(project) = self.find_project_by_id(&record.project_id).await? else {
+            return Ok(false);
+        };
+        let (allowed, bound) = if project.allow_all_models {
+            (true, None)
+        } else {
+            let bound = auth.list_bound_model_ids(&record.id).await?;
+            (bound.iter().any(|id| id == model_id), Some(bound))
+        };
         let unchanged = {
             let mut state = self.projection.0.lock();
-            if state.trusted && state.mutations == 0 && state.generation == generation {
-                state.values.bound_models.insert(record.id, Arc::new(bound));
+            if state.trusted[AUTH_DOMAIN]
+                && state.mutations[AUTH_DOMAIN] == 0
+                && state.generations[AUTH_DOMAIN] == generation
+            {
+                if let Some(bound) = bound {
+                    state
+                        .values
+                        .bound_models
+                        .insert(project.id, Arc::new(bound));
+                }
                 true
             } else {
                 false
             }
         };
         if !unchanged {
-            // A concurrent mutation raced between `find_api_key_by_id` and
-            // `list_bound_model_ids`; defer to the authoritative atomic check.
+            // Key rebinding or project policy changes can race with these
+            // separate reads, including allow-all grants; use the atomic check.
             return auth.model_access_allowed(api_key_id, model_id).await;
         }
         Ok(allowed)
@@ -130,29 +186,31 @@ impl AuthAccessStore for RuntimeConfig {
         let Some(auth) = self.source.auth() else {
             return Ok(Vec::new());
         };
-        let generation = {
+        let cache_entry = {
             let state = self.projection.0.lock();
-            if state.trusted && state.mutations == 0 {
-                if let Some(bound) = state.values.bound_models.get(api_key_id) {
+            if state.trusted[AUTH_DOMAIN]
+                && state.mutations[AUTH_DOMAIN] == 0
+                && let Some(record) = state.values.auth_by_id.get(api_key_id)
+            {
+                if let Some(bound) = state.values.bound_models.get(&record.project_id) {
                     return Ok((**bound).clone());
                 }
-                Some(state.generation)
+                Some((state.generations[AUTH_DOMAIN], record.project_id.clone()))
             } else {
                 None
             }
         };
         let bound = auth.list_bound_model_ids(api_key_id).await?;
-        if let Some(generation) = generation {
+        if let Some((generation, project_id)) = cache_entry {
             let mut state = self.projection.0.lock();
-            if state.trusted
-                && state.mutations == 0
-                && state.generation == generation
-                && state.values.auth_by_id.contains_key(api_key_id)
+            if state.trusted[AUTH_DOMAIN]
+                && state.mutations[AUTH_DOMAIN] == 0
+                && state.generations[AUTH_DOMAIN] == generation
             {
                 state
                     .values
                     .bound_models
-                    .insert(api_key_id.to_owned(), Arc::new(bound.clone()));
+                    .insert(project_id, Arc::new(bound.clone()));
             }
         }
         Ok(bound)
@@ -160,12 +218,103 @@ impl AuthAccessStore for RuntimeConfig {
 }
 
 #[async_trait]
+impl ProjectStore for RuntimeConfig {
+    async fn list(&self) -> anyhow::Result<Vec<ProjectWithBindings>> {
+        let Some(store) = self.source.projects() else {
+            anyhow::bail!("project store is unavailable");
+        };
+        store.list().await
+    }
+
+    async fn get(&self, id: &str) -> anyhow::Result<Option<ProjectWithBindings>> {
+        let Some(store) = self.source.projects() else {
+            anyhow::bail!("project store is unavailable");
+        };
+        store.get(id).await
+    }
+
+    async fn get_default(&self) -> anyhow::Result<Option<ProjectWithBindings>> {
+        let Some(store) = self.source.projects() else {
+            anyhow::bail!("project store is unavailable");
+        };
+        store.get_default().await
+    }
+
+    async fn create(&self, input: CreateProject) -> anyhow::Result<ProjectWithBindings> {
+        let Some(store) = self.source.projects() else {
+            anyhow::bail!("project store is unavailable");
+        };
+        let mutation = self.projection.begin_domains(Domains::AUTH);
+        let result = store.create(input).await;
+        mutation.finish();
+        result
+    }
+
+    async fn update(&self, id: &str, input: UpdateProject) -> anyhow::Result<ProjectWithBindings> {
+        let Some(store) = self.source.projects() else {
+            anyhow::bail!("project store is unavailable");
+        };
+        let mutation = self.projection.begin_domains(Domains::AUTH);
+        let result = store.update(id, input).await;
+        mutation.finish();
+        result
+    }
+
+    async fn update_feature_overrides(
+        &self,
+        id: &str,
+        feature_overrides: serde_json::Value,
+    ) -> anyhow::Result<ProjectWithBindings> {
+        let Some(store) = self.source.projects() else {
+            anyhow::bail!("project store is unavailable");
+        };
+        let mutation = self.projection.begin_domains(Domains::AUTH);
+        let result = store.update_feature_overrides(id, feature_overrides).await;
+        mutation.finish();
+        result
+    }
+
+    async fn delete(&self, id: &str) -> anyhow::Result<()> {
+        let Some(store) = self.source.projects() else {
+            anyhow::bail!("project store is unavailable");
+        };
+        let mutation = self.projection.begin_domains(Domains::AUTH);
+        let result = store.delete(id).await;
+        mutation.finish();
+        result
+    }
+
+    async fn exists_by_name(&self, name: &str, exclude_id: Option<&str>) -> anyhow::Result<bool> {
+        let Some(store) = self.source.projects() else {
+            anyhow::bail!("project store is unavailable");
+        };
+        store.exists_by_name(name, exclude_id).await
+    }
+
+    async fn list_api_key_ids_and_names(
+        &self,
+        project_id: &str,
+    ) -> anyhow::Result<Vec<(String, String)>> {
+        let Some(store) = self.source.projects() else {
+            anyhow::bail!("project store is unavailable");
+        };
+        store.list_api_key_ids_and_names(project_id).await
+    }
+}
+
+#[async_trait]
 impl ApiKeyStore for RuntimeConfig {
-    async fn list(&self) -> anyhow::Result<Vec<ApiKeyWithBindings>> {
+    async fn query_keys(
+        &self,
+        project_id: Option<&str>,
+        search: &str,
+        limit: Option<u32>,
+        offset: u32,
+    ) -> anyhow::Result<(Vec<ApiKeyWithBindings>, i64)> {
         let Some(store) = self.source.api_keys() else {
             anyhow::bail!("API key store is unavailable");
         };
-        store.list().await
+        store.query_keys(project_id, search, limit, offset).await
     }
 
     async fn get(&self, id: &str) -> anyhow::Result<Option<ApiKeyWithBindings>> {
@@ -179,7 +328,7 @@ impl ApiKeyStore for RuntimeConfig {
         let Some(store) = self.source.api_keys() else {
             anyhow::bail!("API key store is unavailable");
         };
-        let mutation = self.projection.begin();
+        let mutation = self.projection.begin_domains(Domains::AUTH);
         let result = store.create(input).await;
         mutation.finish();
         result
@@ -189,7 +338,7 @@ impl ApiKeyStore for RuntimeConfig {
         let Some(store) = self.source.api_keys() else {
             anyhow::bail!("API key store is unavailable");
         };
-        let mutation = self.projection.begin();
+        let mutation = self.projection.begin_domains(Domains::AUTH);
         let result = store.update(id, input).await;
         mutation.finish();
         result
@@ -199,17 +348,22 @@ impl ApiKeyStore for RuntimeConfig {
         let Some(store) = self.source.api_keys() else {
             anyhow::bail!("API key store is unavailable");
         };
-        let mutation = self.projection.begin();
+        let mutation = self.projection.begin_domains(Domains::AUTH);
         let result = store.delete(id).await;
         mutation.finish();
         result
     }
 
-    async fn exists_by_name(&self, name: &str, exclude_id: Option<&str>) -> anyhow::Result<bool> {
+    async fn exists_by_name(
+        &self,
+        project_id: &str,
+        name: &str,
+        exclude_id: Option<&str>,
+    ) -> anyhow::Result<bool> {
         let Some(store) = self.source.api_keys() else {
             anyhow::bail!("API key store is unavailable");
         };
-        store.exists_by_name(name, exclude_id).await
+        store.exists_by_name(project_id, name, exclude_id).await
     }
 
     async fn exists_by_key(&self, key: &str, exclude_id: Option<&str>) -> anyhow::Result<bool> {
@@ -239,9 +393,9 @@ impl RouteStore for RuntimeConfig {
     }
 
     async fn delete(&self, route_id: &str) -> anyhow::Result<()> {
-        // Deleting a route cascades into `api_key_models`; clear cached key
-        // bindings atomically with the delete.
-        let mutation = self.projection.begin();
+        // Deleting a route cascades into `project_models`; clear cached
+        // project bindings atomically with the delete.
+        let mutation = self.projection.begin_domains(Domains::AUTH);
         let result = self.source.routes().delete(route_id).await;
         mutation.finish();
         result
@@ -259,9 +413,9 @@ impl MoneyStore for RuntimeConfig {
         symbol: &str,
         usd_rate: Decimal,
     ) -> anyhow::Result<CustomCurrency> {
-        // Initial custom-currency configuration converts `api_keys.spend_limit_nanos`
-        // in the same transaction; invalidate cached API key records.
-        let mutation = self.projection.begin();
+        // Initial currency configuration converts key and project spend limits
+        // in the same transaction; invalidate their cached access records.
+        let mutation = self.projection.begin_domains(Domains::AUTH);
         let result = self
             .source
             .money()
@@ -287,10 +441,16 @@ impl MoneyStore for RuntimeConfig {
         provider_id: &str,
         input: NewProviderCostPlan,
     ) -> anyhow::Result<ProviderCostPlan> {
-        self.source
+        let mutation = self
+            .projection
+            .begin_provider(Domains::PROVIDERS, provider_id);
+        let result = self
+            .source
             .money()
             .append_provider_cost_plan(provider_id, input)
-            .await
+            .await;
+        mutation.finish();
+        result
     }
 
     async fn api_key_spend(&self, api_key_id: &str) -> anyhow::Result<ApiKeySpend> {
@@ -299,5 +459,19 @@ impl MoneyStore for RuntimeConfig {
 
     async fn reset_api_key_spend(&self, api_key_id: &str) -> anyhow::Result<ApiKeySpend> {
         self.source.money().reset_api_key_spend(api_key_id).await
+    }
+
+    async fn project_spend(
+        &self,
+        project_id: &str,
+    ) -> anyhow::Result<crate::storage::traits::ProjectSpend> {
+        self.source.money().project_spend(project_id).await
+    }
+
+    async fn reset_project_spend(
+        &self,
+        project_id: &str,
+    ) -> anyhow::Result<crate::storage::traits::ProjectSpend> {
+        self.source.money().reset_project_spend(project_id).await
     }
 }

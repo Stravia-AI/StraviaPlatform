@@ -209,7 +209,9 @@ async fn responses_warmup_preserves_authentication_model_grants_and_parent_valid
     .build()
     .await
     .unwrap();
-    configure_route(&gateway, "warmup-allowed", std::slice::from_ref(&upstream)).await;
+    let allowed =
+        configure_route_with_id(&gateway, "warmup-allowed", std::slice::from_ref(&upstream)).await;
+    bind_test_route(&gateway, allowed).await;
     let headers = authorized_headers(&gateway).await;
     configure_route(&gateway, "warmup-forbidden", &[upstream]).await;
     let body = json!({"model":"warmup-allowed", "generate":false});

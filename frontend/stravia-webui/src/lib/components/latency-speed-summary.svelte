@@ -14,17 +14,21 @@ const outputTps = $derived(overview?.avg_output_tps)
 </script>
 
 <div class="flex min-w-0 items-center gap-1">
-  <dl class="font-technical grid grid-cols-[minmax(0,auto)_auto] gap-x-2 gap-y-1 text-xs tabular-nums">
+  <dl class="grid grid-cols-[minmax(0,auto)_auto] gap-x-2 gap-y-0.5 text-sm tabular-nums">
     <dt class="flex items-center gap-2 text-muted-foreground">
       <span class="w-4 shrink-0 border-t-2 border-chart-2" aria-hidden="true"></span>
       {m.stats_first_token_latency()}
     </dt>
-    <dd class="text-right whitespace-nowrap">{firstToken == null ? '—' : `${formatNumber(firstToken / 1000)} s`}</dd>
+    <dd class="font-technical text-right font-medium whitespace-nowrap">
+      {firstToken == null ? '—' : `${formatNumber(firstToken / 1000)} s`}
+    </dd>
     <dt class="flex items-center gap-2 text-muted-foreground">
       <span class="w-4 shrink-0 border-t-2 border-dashed border-chart-1" aria-hidden="true"></span>
       {m.stats_tps()}
     </dt>
-    <dd class="text-right whitespace-nowrap">{outputTps == null ? '—' : `${formatNumber(outputTps)} tok/s`}</dd>
+    <dd class="font-technical text-right font-medium whitespace-nowrap">
+      {outputTps == null ? '—' : `${formatNumber(outputTps)} tok/s`}
+    </dd>
   </dl>
   <Tooltip.Root bind:open delayDuration={0} disableCloseOnTriggerClick>
     <Tooltip.Trigger

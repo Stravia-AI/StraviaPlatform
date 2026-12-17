@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::protocol::ir::canonical::{hash_hex, sha256_slices};
 use crate::protocol::ir::{
     AiItem, AiRequest, CacheControl, ContentBlock, MessageContent, Role, ToolCall,
     ToolResultContentKind,
@@ -20,12 +21,12 @@ impl ContextItemId {
         &self.0
     }
 
-    fn original(canonical: &[u8], occurrence: usize) -> Self {
-        let mut hasher = Sha256::new();
-        hasher.update(b"stravia-context-item-v1\0");
-        hasher.update(canonical);
-        hasher.update((occurrence as u64).to_be_bytes());
-        Self(encode_hasher_digest(hasher))
+    fn original_digest(canonical: &[u8], occurrence: usize) -> [u8; 32] {
+        sha256_slices(&[
+            b"stravia-context-item-v1\0",
+            canonical,
+            &(occurrence as u64).to_be_bytes(),
+        ])
     }
 }
 
@@ -383,39 +384,22 @@ fn push_message_segment(
     });
 }
 
-fn assign_original_ids(items: &mut [ContextItem], previous: &[ContextItem]) {
-    let mut previous_ids: HashMap<Vec<u8>, Vec<ContextItemId>> = HashMap::new();
-    for item in previous {
-        previous_ids
-            .entry(item.canonical_bytes())
-            .or_default()
-            .push(item.id().clone());
-    }
-    let mut occurrences: HashMap<Vec<u8>, usize> = HashMap::new();
-    for item in items {
-        let canonical = item.canonical_bytes();
-        let occurrence = occurrences.get(&canonical).copied().unwrap_or_default();
-        let id = previous_ids
-            .get(&canonical)
-            .and_then(|ids| ids.get(occurrence))
-            .cloned()
-            .unwrap_or_else(|| ContextItemId::original(&canonical, occurrence));
-        *occurrences.entry(canonical).or_default() += 1;
-        *item.id_mut() = id;
-    }
+#[derive(Default)]
+struct Occurrences<'a> {
+    previous: Vec<&'a ContextItemId>,
+    seen: usize,
 }
 
 impl ContextSnapshot {
+    /// 按规范内容和出现次序生成稳定条目 ID，并为每个前缀生成检查点。
     pub fn from_request(request: &AiRequest, completeness: ContextCompleteness) -> Self {
-        let mut items = normalized_context_items(&request.items);
-        assign_original_ids(&mut items, &[]);
         let mut snapshot = Self {
             system: request.instructions.clone(),
-            items,
+            items: normalized_context_items(&request.items),
             completeness,
             checkpoints: Vec::new(),
         };
-        snapshot.rebuild_checkpoints();
+        snapshot.index_items(Some(&[]));
         snapshot
     }
 
@@ -432,6 +416,7 @@ impl ContextSnapshot {
             .unwrap_or_else(|| initial_digest(self.system.as_deref()))
     }
 
+    /// 返回含两端的有序内容指纹；任一 ID 不存在或顺序颠倒时返回定位错误。
     pub fn span_fingerprint(
         &self,
         start: &ContextItemId,
@@ -445,9 +430,10 @@ impl ContextSnapshot {
             hasher.update((canonical.len() as u64).to_be_bytes());
             hasher.update(canonical);
         }
-        Ok(hex_digest(hasher.finalize()))
+        Ok(hash_hex(&hasher.finalize().into()))
     }
 
+    /// 原子替换不重叠的区间并保留替换项 ID。位置无效、区间重叠或 ID 重复时不修改快照。
     pub fn apply_rewrites(
         &mut self,
         rewrites: &[ReplaceContextSpan],
@@ -482,18 +468,16 @@ impl ContextSnapshot {
             next.splice(start..=end, rewrite.replacement.clone());
         }
         self.items = next;
-        self.rebuild_checkpoints();
+        self.index_items(None);
         Ok(())
     }
 
+    /// 用请求重建快照；相同规范内容的第 n 次出现沿用原先第 n 个 ID，包括 Hook 指定的 ID。
     pub fn update_from_request(&mut self, request: &AiRequest, completeness: ContextCompleteness) {
-        let previous = std::mem::take(&mut self.items);
-        let mut items = normalized_context_items(&request.items);
-        assign_original_ids(&mut items, &previous);
-        self.system = request.instructions.clone();
-        self.items = items;
+        let previous = std::mem::replace(&mut self.items, normalized_context_items(&request.items));
+        self.system.clone_from(&request.instructions);
         self.completeness = completeness;
-        self.rebuild_checkpoints();
+        self.index_items(Some(&previous));
     }
 
     pub fn write_to_request(&self, request: &mut AiRequest) {
@@ -585,57 +569,64 @@ impl ContextSnapshot {
         Ok((start_index, end_index))
     }
 
-    fn rebuild_checkpoints(&mut self) {
-        let mut digest = initial_digest(self.system.as_deref());
-        self.checkpoints = self
-            .items
-            .iter()
-            .map(|item| {
-                let canonical = item.canonical_bytes();
-                let mut hasher = Sha256::new();
-                hasher.update(b"stravia-context-checkpoint-v1\0");
-                hasher.update(digest.as_bytes());
-                hasher.update((canonical.len() as u64).to_be_bytes());
-                hasher.update(canonical);
-                digest = hex_digest(hasher.finalize());
-                ContextCheckpoint {
-                    after: Some(item.id().clone()),
-                    digest: digest.clone(),
-                }
-            })
-            .collect();
-    }
-}
-
-fn initial_digest(system: Option<&str>) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(b"stravia-context-checkpoint-v1\0");
-    match system {
-        None => hasher.update([0_u8]),
-        Some(system) => {
-            hasher.update([1_u8]);
-            hasher.update((system.len() as u64).to_be_bytes());
-            hasher.update(system.as_bytes());
+    // 来自请求的条目按出现次序分配 ID；应用改写后（None）必须保留调用方指定的 ID。
+    fn index_items(&mut self, previous: Option<&[ContextItem]>) {
+        let mut occurrences = HashMap::<[u8; 32], Occurrences<'_>>::new();
+        for item in previous.unwrap_or_default() {
+            let key = ContextItemId::original_digest(&item.canonical_bytes(), 0);
+            occurrences.entry(key).or_default().previous.push(item.id());
+        }
+        self.checkpoints.clear();
+        self.checkpoints.reserve(self.items.len());
+        let initial = initial_digest(self.system.as_deref());
+        for item in &mut self.items {
+            let canonical = item.canonical_bytes();
+            if previous.is_some() {
+                // 首次出现的完整 SHA-256 同时作为分组键，避免持有整段历史的序列化副本。
+                let first = ContextItemId::original_digest(&canonical, 0);
+                let group = occurrences.entry(first).or_default();
+                *item.id_mut() = if let Some(&id) = group.previous.get(group.seen) {
+                    id.clone()
+                } else {
+                    let digest = if group.seen == 0 {
+                        first
+                    } else {
+                        ContextItemId::original_digest(&canonical, group.seen)
+                    };
+                    ContextItemId(crate::identifier::encode_digest(&digest))
+                };
+                group.seen += 1;
+            }
+            let prefix = self
+                .checkpoints
+                .last()
+                .map_or(&initial, |last| &last.digest);
+            let digest = sha256_slices(&[
+                CHECKPOINT_DOMAIN,
+                prefix.as_bytes(),
+                &(canonical.len() as u64).to_be_bytes(),
+                &canonical,
+            ]);
+            self.checkpoints.push(ContextCheckpoint {
+                after: Some(item.id().clone()),
+                digest: hash_hex(&digest),
+            });
         }
     }
-    hex_digest(hasher.finalize())
 }
 
-fn encode_hasher_digest(hasher: Sha256) -> String {
-    let digest: [u8; 32] = hasher.finalize().into();
-    crate::identifier::encode_digest(&digest)
-}
+const CHECKPOINT_DOMAIN: &[u8] = b"stravia-context-checkpoint-v1\0";
 
-fn hex_digest(bytes: impl AsRef<[u8]>) -> String {
-    use std::fmt::Write;
-
-    bytes
-        .as_ref()
-        .iter()
-        .fold(String::with_capacity(64), |mut output, byte| {
-            write!(output, "{byte:02x}").expect("writing to String is infallible");
-            output
-        })
+fn initial_digest(system: Option<&str>) -> String {
+    hash_hex(&match system {
+        None => sha256_slices(&[CHECKPOINT_DOMAIN, &[0]]),
+        Some(system) => sha256_slices(&[
+            CHECKPOINT_DOMAIN,
+            &[1],
+            &(system.len() as u64).to_be_bytes(),
+            system.as_bytes(),
+        ]),
+    })
 }
 
 #[cfg(test)]
@@ -687,6 +678,49 @@ mod tests {
         assert_ne!(snapshot.items[3].id(), &first);
         assert_ne!(snapshot.items[3].id(), &second);
         assert_eq!(snapshot.span_fingerprint(&first, &second).unwrap(), span);
+    }
+
+    #[test]
+    fn repeated_replacements_keep_custom_ids_and_original_checkpoints() {
+        let mut snapshot = ContextSnapshot::from_request(&request(1), ContextCompleteness::Full);
+        let start = snapshot.items[0].id().clone();
+        let replacement = ContextItem::message(message("相同\n输入"));
+        let custom_id = replacement.id().clone();
+        snapshot
+            .apply_rewrites(&[ReplaceContextSpan {
+                start: start.clone(),
+                end: start,
+                replacement: vec![replacement],
+            }])
+            .unwrap();
+        let mut updated = AiRequest::new("model", vec![message("相同\n输入"); 2]);
+        updated.instructions = Some("系统".into());
+        snapshot.update_from_request(&updated, ContextCompleteness::Full);
+        assert_eq!(snapshot.items[0].id(), &custom_id);
+        let bytes = snapshot.items[0].canonical_bytes();
+        let mut prefix = Sha256::new();
+        prefix.update(b"stravia-context-checkpoint-v1\0\x01");
+        prefix.update(6u64.to_be_bytes());
+        prefix.update("系统".as_bytes());
+        let mut prefix = hash_hex(&prefix.finalize().into());
+        for (i, item) in snapshot.items.iter().enumerate() {
+            let mut next = Sha256::new();
+            next.update(b"stravia-context-checkpoint-v1\0");
+            next.update(prefix.as_bytes());
+            next.update((bytes.len() as u64).to_be_bytes());
+            next.update(&bytes);
+            prefix = hash_hex(&next.finalize().into());
+            assert_eq!(snapshot.checkpoints[i].after.as_ref(), Some(item.id()));
+            assert_eq!(snapshot.checkpoints[i].digest, prefix);
+        }
+        let mut second = Sha256::new();
+        second.update(b"stravia-context-item-v1\0");
+        second.update(&bytes);
+        second.update(1u64.to_be_bytes());
+        assert_eq!(
+            snapshot.items[1].id().as_str(),
+            crate::identifier::encode_digest(&second.finalize().into())
+        );
     }
 
     #[test]

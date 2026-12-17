@@ -21,7 +21,7 @@
 
 ## 原生客户端实测
 
-使用隔离 HOME、仅当前 access token，不使用或刷新 refresh token。未覆盖 endpoint，通过 loopback HTTPS CONNECT 捕获第一方 `api.anthropic.com` 请求，转发真实上游。交互命令 `claude --model claude-fable-5-2 --effort medium` 返回 HTTP 200 SSE，并以 `message_stop` 结束。完整脱敏请求头和 ClientHello 保存在 [Fable 5.2 fixture](../../backend/crates/stravia-core/src/plugin/network/shape/fixtures/claude-code-fable-5-2.json)。
+使用隔离 HOME、仅当前 access token，不使用或刷新 refresh token。未覆盖 endpoint，通过 loopback HTTPS CONNECT 捕获第一方 `api.anthropic.com` 请求，转发真实上游。交互命令 `claude --model claude-fable-5-2 --effort medium` 返回 HTTP 200 SSE，并以 `message_stop` 结束。完整脱敏请求头和 ClientHello 保存在 [Fable 5.2 fixture](../../backend/crates/stravia-vendor-claudecode/tests/fixtures/claude-code-fable-5-2.json)。
 
 观测到：
 
@@ -51,7 +51,7 @@
 
 最终从真实模型同步、创建 Route 到推理完整通过。原生目录声明的 `max_tokens=128000` 实际进入请求；模型、max_tokens、thinking、output_config、context_management、stream 均与原生交互样本相同。完整 ClientHello、请求头顺序及非动态值相同。原生额外的 advanced-tool-use、afk、dangerous-tool-use、mid-conversation-system-clear beta 不存在于本次无工具、无相关功能的 Stravia 请求；没有 Stravia 独有 beta。system、tools、账号/会话标识和 billing 动态字段不做逐字相等承诺。
 
-执行 `cargo test --locked -p stravia-vendor-claudecode --lib --test contract`：92 个库测试与 19 个 contract 通过；实际 Gateway TLS/header 验收、all-target Clippy（`-D warnings`）与 `cargo fmt --all -- --check` 通过。真实调用使用一次性 Gateway smoke 入口；不是用 mock 响应替代。本节 Fable 验证未覆盖其他账号、全部 effort、长历史思考重放、UI 或 Tauri。上线需要重新构建、导入 Claude Code Wasm 并同步模型。
+本节 Fable 对照来自一次性 Gateway 的真实调用，不是 mock 回放。未覆盖其他账号、全部 effort、长历史思考重放、UI 或 Tauri。
 
 ## Sonnet 5.5 与 Opus 5.5 补充实测
 
@@ -71,12 +71,12 @@
 |原生六档结果|全部 HTTP 200、SSE `message_stop`、`OK`|全部 HTTP 200、SSE `message_stop`、`OK`|
 |Gateway 六档结果|全部 HTTP 200、`OK`|全部 HTTP 200、`OK`|
 
-原 2.1.323 的独立 medium 捕获（`claude-code-sonnet-2-1-323.json`、`claude-code-opus-2-1-323.json`）已由 2.1.334 采集替代并清理，现行脱敏夹具与对齐实证见 [Claude Code 2.1.334 实证](claude-code-2-1-334.md)（[Opus fixture](../../backend/crates/stravia-core/src/plugin/network/shape/fixtures/claude-code.json) 与 [Sonnet fixture](../../backend/crates/stravia-core/src/plugin/network/shape/fixtures/claude-code-sonnet-2-1-334.json)）。两份 fixture 保留完整脱敏 ClientHello、请求头顺序及静态值、正文控制字段和响应完成性；账号、会话、凭据、原始提示及工具正文不保留。请求类别头的已观测静态值 `main` 保留。
+原 2.1.323 的独立 medium 捕获（`claude-code-sonnet-2-1-323.json`、`claude-code-opus-2-1-323.json`）已由 2.1.334 采集替代并清理，现行脱敏夹具与对齐实证见 [Claude Code 2.1.334 实证](claude-code-cli-alignment.md)（[Opus fixture](../../backend/crates/stravia-vendor-claudecode/tests/fixtures/claude-code.json) 与 [Sonnet fixture](../../backend/crates/stravia-vendor-claudecode/tests/fixtures/claude-code-sonnet-2-1-334.json)）。两份 fixture 保留完整脱敏 ClientHello、请求头顺序及静态值、正文控制字段和响应完成性；账号、会话、凭据、原始提示及工具正文不保留。请求类别头的已观测静态值 `main` 保留。
 
 Stravia 对照使用实际发行 Wasm、全新 SQLite、真实 `/v1/models` 同步及 Route 创建，再经 Gateway `/v1/responses` 与宿主 TLS 访问同一上游，Target retry budget 为 0。每个型号按默认、low、medium、high、xhigh、max 顺序调用，未指定客户端输出上限；原生目录的 `max_tokens=128000` 因此实际参与推理。首轮 Sonnet 六档已完成后，临时验证器复用本地 API Key 名称而报 `API_KEY_NAME_CONFLICT`，尚未发送 Opus 推理；改为按型号唯一命名后单独完成 Opus 六档。该验证器错误不是产品或上游模型失败。
 
 逐档比较结果：model、max_tokens、thinking、output_config、context_management、stream 全部相等；完整 ClientHello、请求头名称顺序和非动态值相等。JA4 均为 `t13d1713h1_5b57614c22b0_7f527383e249`，与已有 Fable 样本相同，无需调整宿主 shape 修订。原生 beta 列表比本次无工具、无相关会话功能的 Stravia 请求多 `advanced-tool-use-2025-11-20`、`afk-mode-2026-01-31`、`dangerous-tool-use-2026-09-03`、`mid-conversation-system-clear-at-2026-08-21`；排除这四项后，beta 序列也逐项相等，无 Stravia 独有项。不复制原生 system prompt、内置 tools 或 safeguards，不宣称完整正文逐字相等。
 
-现有共享实现已满足本次 Sonnet/Opus 对照，没有追加型号特判或重复的永久测试行；现有 `inference_defaults_follow_model_effort_and_beta_capabilities` 已覆盖两型号的默认 effort 和能力 beta。本次新增证据是两份独立原生 fixture 与十二组真实逐档对照，而非将 Fable 结果外推。重新执行 `cargo run --locked -p stravia-vendor-base --bin stravia-build-vendors -- --all` 成功，Claude 组件摘要与实际调用时一致。验证后删除临时 Gateway 入口、原始私有流量、安装目录、凭据副本和本地 CA，并停止采集服务。
+Sonnet 和 Opus 各有独立原生样本，共完成十二组真实逐档对照，没有从 Fable 结果外推。重建后的 Claude 组件摘要与实际调用时一致。
 
 范围仅为一个账号、Linux x86_64、交互入口的单轮文本推理；不覆盖其他代际 Sonnet/Opus、关闭思考或手动预算、强制工具选择、多轮签名重放、其他账号与平台、UI/Tauri。未将当前官方 [thinking 能力边界](https://platform.claude.com/docs/en/build-with-claude/thinking)当作这些未执行场景的运行证明。

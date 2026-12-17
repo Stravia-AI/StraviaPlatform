@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use serde::{Deserialize, Serialize};
-use stravia_core::admin::identity::{AdminAuthProvider, AdminAuthorizer};
+use stravia_admin::identity::{AdminAuthProvider, AdminAuthorizer};
 use stravia_core::{Gateway, GatewayExtensionFactory, PreparedGateway};
 
 /// Distribution edition reported by `GET /api/v1/capabilities`.

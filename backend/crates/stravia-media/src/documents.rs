@@ -24,7 +24,7 @@ use office_oxide::ir_render::{ImageEmbed, MarkdownOptions};
 use office_oxide::{Document, DocumentFormat};
 use serde::{Deserialize, Serialize};
 use stravia_runtime_contract::artifact::{ArtifactId, ArtifactRef, MAX_ARTIFACT_BYTES};
-use stravia_runtime_contract::identifier::valid_digest_id;
+use stravia_runtime_contract::identifier::is_accepted_artifact_id;
 use stravia_runtime_contract::{CancellationToken, Principal};
 
 use crate::preprocessor::{
@@ -197,7 +197,7 @@ impl DocumentManifest {
             || manifest
                 .images
                 .iter()
-                .any(|image| !valid_digest_id(image.artifact_id.as_str()))
+                .any(|image| !is_accepted_artifact_id(image.artifact_id.as_str()))
         {
             return Err(MediaStoreError::Corrupt);
         }

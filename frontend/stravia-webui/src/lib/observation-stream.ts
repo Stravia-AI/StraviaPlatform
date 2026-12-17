@@ -10,10 +10,12 @@ export interface ObservationSubscription {
   setCursor(sequence: number): void
 }
 
+/** Replay committed changes in the optional project scope until closed. */
 export function subscribeToObservations(
   snapshotSequence: number,
   onUpdate: (update: ObservationStreamUpdate) => void | Promise<void>,
   onConnectionChange: (connected: boolean) => void,
+  projectId?: string,
 ): ObservationSubscription {
   return subscribeStream(
     snapshotSequence,
@@ -21,13 +23,17 @@ export function subscribeToObservations(
       if (update.type === 'event' || update.type === 'reset_required') return onUpdate(update)
     },
     onConnectionChange,
+    undefined,
+    projectId,
   )
 }
 
+/** Stream volatile content only for the selected interaction and optional project. */
 export function subscribeToInteractionLive(
   interactionId: string,
   onUpdate: (update: ObservationLiveUpdate) => void,
   onConnectionChange: (connected: boolean) => void = () => undefined,
+  projectId?: string,
 ): ObservationSubscription {
   return subscribeStream(
     0,
@@ -36,6 +42,7 @@ export function subscribeToInteractionLive(
     },
     onConnectionChange,
     interactionId,
+    projectId,
   )
 }
 
@@ -44,7 +51,9 @@ function subscribeStream(
   onUpdate: (update: ObservationStreamUpdate | ObservationLiveUpdate) => void | Promise<void>,
   onConnectionChange: (connected: boolean) => void,
   interactionId?: string,
+  projectId?: string,
 ): ObservationSubscription {
+  const scope = projectId ? `project_id=${encodeURIComponent(projectId)}` : ''
   let cursor = snapshotSequence
   let stopped = false
   let controller: AbortController | undefined
@@ -138,8 +147,8 @@ function subscribeStream(
       try {
         const response = await authenticatedFetch(
           interactionId
-            ? `/observations/interactions/${encodeURIComponent(interactionId)}/live`
-            : `/observations/events?after=${cursor}`,
+            ? `/observations/interactions/${encodeURIComponent(interactionId)}/live${scope ? `?${scope}` : ''}`
+            : `/observations/events?after=${cursor}${scope ? `&${scope}` : ''}`,
           { headers: { Accept: 'text/event-stream' }, signal: controller.signal },
         )
         if (!response.ok || !response.body) throw new Error(`Observation stream HTTP ${response.status}`)

@@ -437,7 +437,8 @@ async fn hidden_round_request_hook_response_is_delivered_impl() {
         }],
         "usage": { "prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2 }
     });
-    let (base_url, provider_calls) = serve_openai_sequence(vec![platform_round]).await;
+    let (base_url, provider_calls) =
+        serve_openai_sequence(vec![platform_round.clone(), platform_round]).await;
     let data_dir = tempfile::tempdir().expect("temporary data directory");
     let tool_calls = Arc::new(parking_lot::Mutex::new(Vec::new()));
     let gateway = crate::Gateway::builder(crate::config::GatewayConfig {
@@ -458,10 +459,7 @@ async fn hidden_round_request_hook_response_is_delivered_impl() {
         .await
         .expect("hidden-round Hook response body");
     let body = String::from_utf8_lossy(&body);
-    assert!(
-        body.contains(crate::history_marker::HISTORY_MARKER_PREFIX),
-        "{body}"
-    );
+    assert!(body.contains("[Stravia · Ref · "), "{body}");
     assert!(body.contains("hook completed hidden round"), "{body}");
     assert!(!body.contains("stream_mid_error"), "{body}");
     assert_eq!(provider_calls.load(Ordering::SeqCst), 1);
@@ -480,12 +478,7 @@ async fn hidden_round_request_hook_response_is_delivered_impl() {
         .filter_map(|chunk| chunk["choices"][0]["delta"]["reasoning_content"].as_str())
         .collect::<String>();
     assert_eq!(visible, "hook completed hidden round");
-    assert_eq!(
-        reasoning
-            .matches(crate::history_marker::HISTORY_MARKER_PREFIX)
-            .count(),
-        1
-    );
+    assert_eq!(reasoning.matches("[Stravia · Ref · ").count(), 1);
     let request = stravia_protocol_codec::transform::ProtocolTransform::global()
         .bind(
             OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
@@ -529,6 +522,36 @@ async fn hidden_round_request_hook_response_is_delivered_impl() {
             .await,
         None,
     );
+    let response = execute_protocol_request(
+        gateway.clone(),
+        "hook-followup",
+        OPEN_RESPONSES_2026_04_24,
+        "/v1/responses",
+        true,
+    )
+    .await;
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let events = std::str::from_utf8(&body)
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter(|data| *data != "[DONE]")
+        .map(|data| serde_json::from_str::<serde_json::Value>(data).unwrap())
+        .collect::<Vec<_>>();
+    let done = events
+        .iter()
+        .filter(|event| event["type"] == "response.output_item.done")
+        .map(|event| &event["item"])
+        .collect::<Vec<_>>();
+    assert_eq!(
+        done.last().unwrap()["content"][0]["text"],
+        "hook completed hidden round"
+    );
+    assert_eq!(
+        events.last().unwrap()["response"]["output"],
+        serde_json::json!(done)
+    );
+    assert_eq!(*tool_calls.lock(), vec![1, 1]);
     close_test_gateway(gateway, data_dir).await;
 }
 
@@ -560,17 +583,9 @@ async fn platform_only_stream_continues_with_marker_impl() {
         .await
         .expect("Platform-only stream body");
     let body = String::from_utf8_lossy(&body);
-    assert!(
-        body.contains(crate::history_marker::HISTORY_MARKER_PREFIX),
-        "{body}"
-    );
+    assert!(body.contains("[Stravia · Ref · "), "{body}");
     assert!(!body.contains(r#""content":"\n\n<!--sh:"#), "{body}");
-    assert_eq!(
-        body.matches(crate::history_marker::HISTORY_MARKER_PREFIX)
-            .count(),
-        1,
-        "{body}"
-    );
+    assert_eq!(body.matches("[Stravia · Ref · ").count(), 1, "{body}");
     assert!(body.contains("final answer"), "{body}");
     assert!(!body.contains("platform-call"), "{body}");
     assert!(!body.contains(r#"{\"index\":1}"#), "{body}");
@@ -585,7 +600,7 @@ async fn platform_only_stream_continues_with_marker_impl() {
         })
         .collect::<String>();
     assert!(
-        assistant_reasoning.contains(crate::history_marker::HISTORY_MARKER_PREFIX),
+        assistant_reasoning.contains("[Stravia · Ref · "),
         "{assistant_reasoning}"
     );
     assert!(
@@ -671,16 +686,23 @@ fn bearer_headers(token: &str) -> HeaderMap {
     );
     headers
 }
+async fn bind_test_route(gateway: &Gateway, route_id: String) {
+    gateway
+        .admin()
+        .update_project(
+            crate::db::models::DEFAULT_PROJECT_ID,
+            crate::db::models::UpdateProject {
+                model_ids: Some(vec![route_id]),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("restrict test project to one route");
+}
+
 async fn authorized_headers(gateway: &Gateway) -> HeaderMap {
     const KEY_NAME: &str = "inference-run-test-key";
     let admin = gateway.admin();
-    let model_ids = admin
-        .list_models()
-        .await
-        .expect("list test models")
-        .into_iter()
-        .map(|model| model.id.into())
-        .collect::<Vec<_>>();
     let key = match admin
         .list_api_keys()
         .await
@@ -688,37 +710,11 @@ async fn authorized_headers(gateway: &Gateway) -> HeaderMap {
         .into_iter()
         .find(|key| key.name == KEY_NAME)
     {
-        Some(key) => admin
-            .update_api_key(
-                &key.id,
-                crate::db::models::UpdateApiKey {
-                    key: None,
-                    name: None,
-                    rpm_limit: None,
-                    is_enabled: None,
-                    mcp_access_enabled: None,
-                    transparent_injection_enabled: None,
-                    transparent_injections: None,
-                    expires_at: None,
-                    allow_all_models: None,
-                    model_ids: Some(model_ids),
-                    spend_limit: None,
-                },
-            )
-            .await
-            .expect("bind test API key"),
+        Some(key) => key,
         None => admin
             .create_api_key(crate::db::models::CreateApiKey {
-                key: None,
                 name: KEY_NAME.into(),
-                rpm_limit: None,
-                expires_at: None,
-                mcp_access_enabled: false,
-                transparent_injection_enabled: false,
-                transparent_injections: Default::default(),
-                allow_all_models: None,
-                model_ids,
-                spend_limit: None,
+                ..Default::default()
             })
             .await
             .expect("create test API key"),
@@ -740,16 +736,15 @@ async fn set_rpm_limit(gateway: &Gateway, limit: i32) {
         .update_api_key(
             &key.id,
             crate::db::models::UpdateApiKey {
+                project_id: None,
                 key: None,
                 name: None,
                 rpm_limit: Some(Some(limit)),
                 is_enabled: None,
-                mcp_access_enabled: None,
+                history_recall_enabled: None,
                 transparent_injection_enabled: None,
-                transparent_injections: None,
                 expires_at: None,
-                allow_all_models: None,
-                model_ids: None,
+                spend_reset_policy: None,
                 spend_limit: None,
             },
         )
@@ -761,14 +756,13 @@ async fn set_rpm_limit(gateway: &Gateway, limit: i32) {
 struct AccessMutationFixture {
     gateway: parking_lot::Mutex<Option<Gateway>>,
     key_id: parking_lot::Mutex<Option<String>>,
-    replacement_model_id: parking_lot::Mutex<Option<String>>,
+    replacement_project: parking_lot::Mutex<Option<String>>,
 }
 
 impl AccessMutationFixture {
-    fn set(&self, gateway: Gateway, key_id: String, replacement_model_id: String) {
+    fn set(&self, gateway: Gateway, key_id: String) {
         *self.gateway.lock() = Some(gateway);
         *self.key_id.lock() = Some(key_id);
-        *self.replacement_model_id.lock() = Some(replacement_model_id);
     }
 
     fn gateway(&self) -> Option<Gateway> {
@@ -777,10 +771,6 @@ impl AccessMutationFixture {
 
     fn key_id(&self) -> Option<String> {
         self.key_id.lock().clone()
-    }
-
-    fn replacement_model_id(&self) -> Option<String> {
-        self.replacement_model_id.lock().clone()
     }
 }
 
@@ -1856,35 +1846,23 @@ impl stravia_runtime_contract::hook::PlatformTool for AccessMutationTool {
         let key_id = access.key_id().ok_or_else(|| {
             stravia_runtime_contract::hook::PlatformToolError::new("missing test key")
         })?;
-        let (is_enabled, model_ids) = match self.mutation {
-            TestAccessMutation::DisableKey => (Some(false), None),
-            TestAccessMutation::RevokeBinding => (
-                None,
-                Some(vec![access.replacement_model_id().ok_or_else(|| {
+        let admin = gateway.admin();
+        let mutation = match self.mutation {
+            TestAccessMutation::DisableKey => crate::db::models::UpdateApiKey {
+                is_enabled: Some(false),
+                ..Default::default()
+            },
+            TestAccessMutation::RevokeBinding => crate::db::models::UpdateApiKey {
+                project_id: Some(access.replacement_project.lock().clone().ok_or_else(|| {
                     stravia_runtime_contract::hook::PlatformToolError::new(
-                        "missing replacement model",
+                        "missing replacement project",
                     )
-                })?]),
-            ),
+                })?),
+                ..Default::default()
+            },
         };
-        gateway
-            .admin()
-            .update_api_key(
-                &key_id,
-                crate::db::models::UpdateApiKey {
-                    key: None,
-                    name: None,
-                    rpm_limit: None,
-                    is_enabled,
-                    mcp_access_enabled: None,
-                    transparent_injection_enabled: None,
-                    transparent_injections: None,
-                    expires_at: None,
-                    allow_all_models: None,
-                    model_ids,
-                    spend_limit: None,
-                },
-            )
+        admin
+            .update_api_key(&key_id, mutation)
             .await
             .map_err(|error| {
                 stravia_runtime_contract::hook::PlatformToolError::new(error.to_string())
@@ -2037,30 +2015,40 @@ async fn assert_hidden_round_rechecks_access(
         .await
         .expect("gateway init");
     let model = format!("hidden-round-protected-{}", mutation.tool_id());
-    let replacement_model_id = configure_route_with_id(
+    let replacement = configure_route_with_id(
         &gateway,
         &format!("hidden-round-replacement-{}", mutation.tool_id()),
         std::slice::from_ref(&base_url),
     )
     .await;
-    let model_id = configure_route_with_id(&gateway, &model, &[base_url]).await;
+    let route_id = configure_route_with_id(&gateway, &model, &[base_url]).await;
+    bind_test_route(&gateway, route_id).await;
+    let project = gateway
+        .admin()
+        .create_project(crate::db::models::CreateProject {
+            name: "Replacement project".into(),
+            model_ids: vec![replacement],
+            ..Default::default()
+        })
+        .await
+        .expect("replacement project");
+    *access.replacement_project.lock() = Some(project.id);
     let key = gateway
         .admin()
         .create_api_key(crate::db::models::CreateApiKey {
             key: None,
             name: format!("Hidden-round {} key", mutation.tool_id()),
+            project_id: None,
             rpm_limit: Some(1),
             expires_at: None,
-            mcp_access_enabled: false,
+            history_recall_enabled: false,
             transparent_injection_enabled: false,
-            transparent_injections: Default::default(),
-            allow_all_models: None,
-            model_ids: vec![model_id],
+            spend_reset_policy: None,
             spend_limit: None,
         })
         .await
         .expect("API key");
-    access.set(gateway.clone(), key.id, replacement_model_id);
+    access.set(gateway.clone(), key.id);
     let mut headers = HeaderMap::new();
     headers.insert(
         header::AUTHORIZATION,
@@ -2142,10 +2130,7 @@ async fn buffered_platform_only_executes_hidden_round_impl() {
         .await
         .expect("buffered Platform-only response body");
     let body = String::from_utf8_lossy(&body);
-    assert!(
-        body.contains(crate::history_marker::HISTORY_MARKER_PREFIX),
-        "{body}"
-    );
+    assert!(body.contains("[Stravia · Ref · "), "{body}");
     assert!(body.contains("final answer"), "{body}");
     assert_eq!(provider_calls.load(Ordering::SeqCst), 2);
     assert_eq!(*tool_calls.lock(), vec![1]);
@@ -2210,10 +2195,7 @@ async fn hidden_round_request_hook_rejection_is_delivered_impl() {
         .await
         .expect("hidden-round Hook rejection body");
     let body = String::from_utf8_lossy(&body);
-    assert!(
-        body.contains(crate::history_marker::HISTORY_MARKER_PREFIX),
-        "{body}"
-    );
+    assert!(body.contains("[Stravia · Ref · "), "{body}");
     assert!(body.contains("hidden round rejected"), "{body}");
     assert!(!body.contains("stream aborted"), "{body}");
     assert_eq!(provider_calls.load(Ordering::SeqCst), 1);
@@ -2323,16 +2305,13 @@ async fn mixed_tool_continuation_replays_impl() {
     let first_body = String::from_utf8_lossy(&first_body);
     assert!(first_body.contains("client-call"), "{first_body}");
     assert!(!first_body.contains("platform-call"), "{first_body}");
-    assert!(
-        first_body.contains(crate::history_marker::HISTORY_MARKER_PREFIX),
-        "{first_body}"
-    );
+    assert!(first_body.contains("[Stravia · Ref · "), "{first_body}");
     let reference_start = first_body
-        .find(crate::history_marker::HISTORY_MARKER_PREFIX)
+        .find("[Stravia · Ref · ")
         .expect("History Marker")
-        + crate::history_marker::HISTORY_MARKER_PREFIX.len();
+        + "[Stravia · Ref · ".len();
     let reference_end = first_body[reference_start..]
-        .find("-->")
+        .find(']')
         .expect("History Marker suffix")
         + reference_start;
     let marker =
@@ -2530,10 +2509,13 @@ async fn platform_markers_are_ingress_neutral_impl() {
         let marker_is_reasoning = if ingress == OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1 {
             body_json["choices"][0]["message"]["reasoning_content"]
                 .as_str()
-                .is_some_and(|text| text.contains(crate::history_marker::HISTORY_MARKER_PREFIX))
+                .is_some_and(|text| text.contains("[Stravia · Ref · "))
                 && !body_json["choices"][0]["message"]["content"]
                     .as_str()
-                    .is_some_and(|text| text.contains(crate::history_marker::HISTORY_MARKER_PREFIX))
+                    .is_some_and(|text| {
+                        text.contains("[Stravia · Ref · ")
+                            || text.contains(crate::history_marker::HISTORY_MARKER_PREFIX)
+                    })
         } else if ingress == OPEN_RESPONSES_2026_04_24 {
             body_json["output"]
                 .as_array()
@@ -4276,7 +4258,11 @@ mod persist;
 #[cfg(test)]
 mod projection;
 #[cfg(test)]
+mod read_branches;
+#[cfg(test)]
 mod reversible_redaction;
+#[cfg(test)]
+mod skip_injection;
 #[cfg(test)]
 mod stream_commit;
 #[cfg(test)]

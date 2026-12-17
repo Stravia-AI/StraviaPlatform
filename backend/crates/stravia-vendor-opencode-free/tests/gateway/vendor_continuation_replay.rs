@@ -1,0 +1,304 @@
+use super::*;
+use axum::http::HeaderMap;
+use stravia_admin::GatewayAdminExt;
+
+#[derive(Clone, Debug)]
+struct CapturedOpenCodeRequest {
+    session: String,
+    session_id: String,
+    session_affinity: String,
+    x_session_id: String,
+    project: String,
+    traceparent: String,
+    b3: String,
+    has_legacy_request_header: bool,
+}
+
+#[derive(Clone, Default)]
+struct OpenCodeCapture {
+    requests: Arc<Mutex<Vec<CapturedOpenCodeRequest>>>,
+}
+
+async fn opencode_upstream(
+    State(capture): State<OpenCodeCapture>,
+    headers: HeaderMap,
+    request: AxumRequest,
+) -> Response {
+    let header_str = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("missing")
+            .to_owned()
+    };
+    let captured = CapturedOpenCodeRequest {
+        session: header_str("x-opencode-session"),
+        session_id: header_str("x-opencode-session-id"),
+        session_affinity: header_str("x-session-affinity"),
+        x_session_id: header_str("x-session-id"),
+        project: header_str("x-opencode-project"),
+        traceparent: header_str("traceparent"),
+        b3: header_str("b3"),
+        has_legacy_request_header: headers.contains_key("x-opencode-request"),
+    };
+    let _ = to_bytes(request.into_body(), 4 * 1024 * 1024)
+        .await
+        .unwrap();
+    let number = {
+        let mut requests = capture.requests.lock();
+        requests.push(captured);
+        requests.len()
+    };
+    let delta = if number == 1 {
+        json!({"role":"assistant","tool_calls":[{"index":0,"id":"call_fixture","type":"function","function":{"name":"lookup","arguments":"{}"}}]})
+    } else {
+        json!({"role":"assistant","content":"READY"})
+    };
+    let finish = if number == 1 { "tool_calls" } else { "stop" };
+    let first = json!({"id":format!("chatcmpl-{number}"),"object":"chat.completion.chunk","created":1,
+        "model":"big-pickle","choices":[{"index":0,"delta":delta,"finish_reason":null}]});
+    let last = json!({"id":format!("chatcmpl-{number}"),"object":"chat.completion.chunk","created":1,
+        "model":"big-pickle","choices":[{"index":0,"delta":{},"finish_reason":finish}],
+        "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}});
+    Response::builder()
+        .status(200)
+        .header("content-type", "text/event-stream")
+        .body(Body::from(format!(
+            "data: {first}\n\ndata: {last}\n\ndata: [DONE]\n\n"
+        )))
+        .unwrap()
+}
+
+async fn configure_opencode(gateway: &Gateway, url: String) -> anyhow::Result<(String, String)> {
+    install_distributed_vendor_plugin(gateway, "opencode-free").await?;
+    let provider = gateway
+        .storage
+        .providers()
+        .create(CreateProviderRecord {
+            name: "OpenCode identity fixture".into(),
+            vendor: Some("opencode-free".into()),
+            protocol: "openai-compatible/chat-completions/v1".into(),
+            base_url: url,
+            preset_key: None,
+            channel: Some("default".into()),
+            models_source: None,
+            static_models: None,
+            api_key: String::new(),
+            adapter_credentials: "{}".into(),
+            vendor_options: "{}".into(),
+            auth_mode: "apikey".into(),
+            proxy_mode: "none".to_string(),
+        })
+        .await?;
+    gateway.admin().create_manual_provider_model(&provider.id, "big-pickle", CreateManualProviderModel {
+        metadata:json!({"id":"big-pickle","name":"big-pickle","modalities":{"input":["text"],"output":["text"]}}),
+        template_id:None,
+    }).await?;
+    let route = gateway.admin().create_model(serde_json::from_value(json!({
+        "model_id":"opencode-identity-fixture","purpose":"inference",
+        "targets":[{"backend_kind":"provider","provider_id":provider.id,"model":"big-pickle","enabled":true,"target_retry_budget":0}]
+    }))?).await?;
+    let project_id = replay_project(gateway, &route.id).await?;
+    let owner = replay_token(gateway, &project_id, "OpenCode identity owner").await?;
+    let other = replay_token(gateway, &project_id, "OpenCode identity other principal").await?;
+    Ok((owner, other))
+}
+
+async fn send_opencode(
+    gateway: &Gateway,
+    token: &str,
+    input: Value,
+    parent: Option<&str>,
+) -> anyhow::Result<Value> {
+    let mut body = json!({"model":"opencode-identity-fixture","store":false,"stream":false,"input":input,
+        "tools":[{"type":"function","name":"lookup","description":"fixture lookup","parameters":{"type":"object","properties":{}}}]});
+    if let Some(parent) = parent {
+        body["previous_response_id"] = json!(parent);
+    }
+    let response = create_router(gateway.clone())
+        .oneshot(
+            Request::post("/v1/responses")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::from(body.to_string()))?,
+        )
+        .await?;
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 4 * 1024 * 1024).await?;
+    let body: Value = serde_json::from_slice(&bytes)?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    Ok(body)
+}
+
+// OpenCode's first 48 bits encode the low 36 timestamp bits and a 12-bit
+// counter, with all bits inverted for descending session IDs.
+fn native_timestamp(id: &str, prefix: &str, descending: bool) -> u64 {
+    assert_eq!(id.len(), 30, "{id}");
+    assert!(id.starts_with(prefix), "{id}");
+    let mut encoded = u64::from_str_radix(&id[4..16], 16).expect("native timestamp");
+    if descending {
+        encoded ^= (1u64 << 48) - 1;
+    }
+    encoded >> 12
+}
+
+#[tokio::test]
+async fn opencode_native_identity_follows_prompt_and_conversation_across_gateway_restart()
+-> anyhow::Result<()> {
+    let capture = OpenCodeCapture::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let router = Router::new()
+        .route(
+            "/v1/chat/completions",
+            axum::routing::post(opencode_upstream),
+        )
+        .route(
+            "/models",
+            axum::routing::get(|| async { axum::Json(json!({"data":[{"id":"big-pickle"}]})) }),
+        )
+        .with_state(capture.clone());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router)
+            .await
+            .expect("serve OpenCode fixture");
+    });
+    let directory = tempfile::tempdir()?;
+    sqlite_fixture::seed_database(directory.path()).await?;
+    let config = GatewayConfig {
+        data_dir: directory.path().to_owned(),
+        ..Default::default()
+    };
+    let gateway = Gateway::new(config.clone()).await?;
+    let (token, other) = configure_opencode(&gateway, url).await?;
+    let before = (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_millis() as u64)
+        & ((1 << 36) - 1);
+    let first = send_opencode(&gateway, &token, json!([user("first prompt")]), None).await?;
+    let tool = send_opencode(
+        &gateway,
+        &token,
+        json!([{"type":"function_call_output","call_id":"call_fixture","output":"found"}]),
+        Some(id(&first)),
+    )
+    .await?;
+    let second = send_opencode(
+        &gateway,
+        &token,
+        json!([user("second prompt")]),
+        Some(id(&tool)),
+    )
+    .await?;
+    gateway.shutdown().await;
+    drop(gateway);
+    let gateway = Gateway::new(config).await?;
+    let after_restart = send_opencode(
+        &gateway,
+        &token,
+        json!([user("after restart")]),
+        Some(id(&second)),
+    )
+    .await?;
+    let (left, right, isolated) = tokio::join!(
+        send_opencode(
+            &gateway,
+            &token,
+            json!([user("same branch")]),
+            Some(id(&after_restart))
+        ),
+        send_opencode(
+            &gateway,
+            &token,
+            json!([user("same branch")]),
+            Some(id(&after_restart))
+        ),
+        send_opencode(&gateway, &other, json!([user("first prompt")]), None),
+    );
+    left?;
+    right?;
+    isolated?;
+    let after = (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_millis() as u64)
+        & ((1 << 36) - 1);
+    {
+        let requests = capture.requests.lock();
+        assert_eq!(requests.len(), 7);
+        let trace_id = |req: &CapturedOpenCodeRequest| {
+            let tp: Vec<&str> = req.traceparent.split('-').collect();
+            let b3: Vec<&str> = req.b3.split('-').collect();
+            assert_eq!(tp.len(), 4, "{}", req.traceparent);
+            assert_eq!(b3.len(), 4, "{}", req.b3);
+            assert_eq!(tp[0], "00");
+            assert_eq!(tp[3], "01");
+            assert_eq!(b3[2], "1");
+            assert_eq!(tp[1], b3[0]);
+            assert_eq!(tp[2], b3[1]);
+            tp[1].to_owned()
+        };
+        let root_session = &requests[0].session;
+        let root_project = &requests[0].project;
+        let root_trace = trace_id(&requests[0]);
+        assert_eq!(&requests[1].session, root_session);
+        assert_eq!(&requests[1].project, root_project);
+        assert_eq!(
+            trace_id(&requests[1]),
+            root_trace,
+            "tool continuation retains the user prompt trace identity"
+        );
+        assert_eq!(&requests[2].session, root_session);
+        assert_eq!(&requests[2].project, root_project);
+        assert_ne!(
+            trace_id(&requests[2]),
+            root_trace,
+            "a new user prompt gets a new trace identity"
+        );
+        assert_eq!(
+            &requests[3].session, root_session,
+            "conversation survives restart"
+        );
+        assert_eq!(
+            &requests[3].project, root_project,
+            "project survives restart"
+        );
+        assert_ne!(trace_id(&requests[3]), trace_id(&requests[2]));
+        for req in requests.iter() {
+            assert!(!req.has_legacy_request_header);
+            assert_eq!(req.session_id, req.session);
+            assert_eq!(req.session_affinity, req.session);
+            assert_eq!(req.x_session_id, req.session);
+            assert_eq!(req.project.len(), 40);
+            assert!(
+                req.project
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            );
+            let session_time = native_timestamp(&req.session, "ses_", true);
+            assert!(
+                (before..=after).contains(&session_time),
+                "session time {session_time} outside {before}..={after}"
+            );
+        }
+        let branches: Vec<_> = requests[4..]
+            .iter()
+            .filter(|req| req.session == *root_session)
+            .collect();
+        let isolated: Vec<_> = requests[4..]
+            .iter()
+            .filter(|req| req.session != *root_session)
+            .collect();
+        assert_eq!(branches.len(), 2);
+        assert_eq!(isolated.len(), 1);
+        assert_ne!(
+            trace_id(branches[0]),
+            trace_id(branches[1]),
+            "identical branch admissions get distinct prompt trace IDs"
+        );
+        assert_ne!(trace_id(isolated[0]), root_trace);
+        assert_ne!(isolated[0].project, *root_project);
+    }
+    gateway.shutdown().await;
+    server.abort();
+    Ok(())
+}

@@ -19,6 +19,7 @@ from xml.etree import ElementTree
 import pytest
 
 from tests.common.helpers import (
+    create_scoped_project,
     find_free_port,
     http_request,
     http_bytes,
@@ -536,7 +537,7 @@ def _create_api_key(env: dict[str, str], model_id: str, name: str) -> dict[str, 
     status, resp = http_request(
         "POST",
         f"{env['admin']}/api/v1/api-keys",
-        payload={"name": name, "model_ids": [model_id]},
+        payload={"name": name, "project_id": create_scoped_project(env["admin"], env["auth"], [model_id])},
         headers=env["auth"],
     )
     assert status == 200, f"create api-key failed: {status} {resp}"
@@ -644,6 +645,13 @@ def test_admin_anon_returns_401(admin_env: dict[str, str]) -> None:
 
 @pytest.mark.e2e
 @pytest.mark.admin
+def test_omp_catalog_requires_a_gateway_key(admin_env: dict[str, str]) -> None:
+    status, _ = http_request("GET", f"{admin_env['admin']}/omp/models", headers=admin_env["auth"])
+    assert status == 401
+
+
+@pytest.mark.e2e
+@pytest.mark.admin
 def test_embedded_webui_is_served(admin_env: dict[str, str]) -> None:
     status, body = http_request("GET", admin_env["admin"])
     assert status == 200
@@ -678,7 +686,7 @@ def test_embedded_static_assets_take_priority_over_webui_fallback(
 @pytest.mark.admin
 @pytest.mark.parametrize(
     "path",
-    ["/api", "/api/unknown", "/api/v1/unknown", "/v1/unknown", "/v1beta/unknown"],
+    ["/api", "/api/unknown", "/api/v1/unknown", "/v1/unknown", "/v1beta/unknown", "/omp", "/omp/unknown"],
 )
 def test_reserved_api_namespaces_never_fall_back_to_webui(
     admin_env: dict[str, str], path: str

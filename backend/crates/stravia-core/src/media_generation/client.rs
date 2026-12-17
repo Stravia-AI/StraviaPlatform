@@ -22,22 +22,21 @@ use image::{ImageFormat, ImageReader};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use stravia_runtime_contract::artifact::{ArtifactSettings, bytes_stream};
-use stravia_runtime_contract::identifier::new_id;
 use stravia_runtime_contract::protocol::ir::{AiRequest, Usage};
 use stravia_runtime_contract::{CancellationToken, Deadline, Principal};
 use stravia_vendor_sdk::{
-    Capability, MediaArtifact, MediaImageAspectRatio, MediaImageRequest, MediaImageResolution,
-    MediaReference, OperationOutput,
+    Capability, MediaArtifact, MediaImageAspectRatio, MediaImageBackground, MediaImageRequest,
+    MediaImageResolution, MediaReference, OperationOutput,
 };
 
 use super::GenerationError;
 use super::execution::{
-    MAX_IMAGE_BYTES, MAX_REFERENCE_IMAGES, check_execution, deadline_error, inspect_image_async,
-    interruption, output_storage_error, publication_error, vendor_route_error,
+    MAX_IMAGE_BYTES, check_execution, deadline_error, inspect_image_async, interruption,
+    output_storage_error, publication_error, vendor_route_error,
 };
 use crate::Gateway;
 use crate::db::models::{RouteConfig, RoutePurpose};
-use crate::error::{AccessDenial, AuthFailure, GatewayError};
+use crate::error::{GatewayError, project_media_gateway_error};
 use crate::interaction_observation::{
     AdmissionFacts, FailureDiagnostic, IngressObserver, IngressStart, RejectedOutcome, RunEvent,
     RunObserver, RunOutcome, RunStart,
@@ -49,7 +48,6 @@ use crate::rpm::RootRequest;
 
 pub const MAX_CLIENT_IMAGE_COUNT: usize = 10;
 pub const MAX_CLIENT_IMAGE_BYTES: usize = MAX_IMAGE_BYTES;
-pub const MAX_CLIENT_REFERENCE_IMAGES: usize = MAX_REFERENCE_IMAGES;
 const MAX_CONCURRENT_GENERATIONS: usize = 4;
 const DEFAULT_IMAGE_TIMEOUT: Duration = Duration::from_secs(600);
 
@@ -116,6 +114,8 @@ pub struct OpenAiImageGenerateRequest {
     #[serde(default)]
     pub resolution: Option<String>,
     #[serde(default)]
+    pub background: Option<String>,
+    #[serde(default)]
     pub quality: Option<String>,
     #[serde(default)]
     pub style: Option<String>,
@@ -136,6 +136,7 @@ pub struct OpenAiImageEditRequest {
     pub output_format: Option<String>,
     pub aspect_ratio: Option<String>,
     pub resolution: Option<String>,
+    pub background: Option<String>,
     pub quality: Option<String>,
     pub user: Option<String>,
 }
@@ -251,27 +252,13 @@ impl ImageGatewayError {
     }
 
     pub fn from_gateway_error(error: GatewayError) -> Self {
-        match error {
-            GatewayError::Unauthorized { reason } => match reason {
-                AuthFailure::Missing => Self::unauthorized("missing_api_key", "Missing API key"),
-                AuthFailure::Invalid => Self::unauthorized("invalid_api_key", "Invalid API key"),
-                AuthFailure::Expired => Self::unauthorized("expired_api_key", "API key expired"),
-            },
-            GatewayError::Forbidden { reason } => match reason {
-                AccessDenial::ModelNotAllowed => Self::forbidden(
-                    "model_not_allowed",
-                    "API key is not authorized for the requested model",
-                ),
-                AccessDenial::IpDenied => Self::forbidden("ip_denied", "Client IP is not allowed"),
-                AccessDenial::Custom(msg) => Self::forbidden("access_denied", msg),
-            },
-            GatewayError::ApiKeySpendLimitReached => {
-                Self::rate_limited("api_key_spend_limit_reached", "API key spend limit reached")
-            }
-            GatewayError::PrincipalRpmExceeded { .. } => {
-                Self::rate_limited("rate_limit_exceeded", "API key RPM limit exceeded")
-            }
-            other => Self::internal(other.to_string()),
+        let projection = project_media_gateway_error(error);
+        Self {
+            status_code: projection.status_code,
+            error_type: projection.error_type,
+            code: projection.code,
+            param: None,
+            message: projection.message,
         }
     }
 
@@ -299,6 +286,13 @@ impl ImageGatewayError {
                 error_type: "invalid_request_error",
                 code: error.code,
                 param: Some("image".to_owned()),
+                message: error.message,
+            },
+            "transparent_background_unsupported" => Self {
+                status_code: 400,
+                error_type: "invalid_request_error",
+                code: "unsupported_parameter",
+                param: Some("background".to_owned()),
                 message: error.message,
             },
             "artifact_download_unavailable"
@@ -434,6 +428,7 @@ struct ValidatedClientImageRequest {
     references: Vec<RawReferenceImage>,
     aspect_ratio: Option<MediaImageAspectRatio>,
     resolution: Option<MediaImageResolution>,
+    background: Option<MediaImageBackground>,
     count: usize,
     response_format: ImageResponseFormat,
     output_format: Option<ImageOutputFormat>,
@@ -475,13 +470,19 @@ pub fn parse_openai_size(
     let aspect_ratio = if width == height {
         MediaImageAspectRatio::Square
     } else if width > height {
-        if u64::from(width) * 10 <= u64::from(height) * 15 {
+        // Midpoints between 4:3 (1.333), 3:2 (1.500), and 16:9 (1.778):
+        // 17/12 (~1.417) and 59/36 (~1.639).
+        if u64::from(width) * 12 <= u64::from(height) * 17 {
             MediaImageAspectRatio::Landscape
+        } else if u64::from(width) * 36 <= u64::from(height) * 59 {
+            MediaImageAspectRatio::Landscape3x2
         } else {
             MediaImageAspectRatio::Wide
         }
-    } else if u64::from(height) * 10 <= u64::from(width) * 15 {
+    } else if u64::from(height) * 12 <= u64::from(width) * 17 {
         MediaImageAspectRatio::Portrait
+    } else if u64::from(height) * 36 <= u64::from(width) * 59 {
+        MediaImageAspectRatio::Portrait2x3
     } else {
         MediaImageAspectRatio::Tall
     };
@@ -502,6 +503,8 @@ pub fn parse_aspect_ratio(
 ) -> Result<MediaImageAspectRatio, ImageGatewayError> {
     match raw.trim() {
         "1:1" => Ok(MediaImageAspectRatio::Square),
+        "2:3" => Ok(MediaImageAspectRatio::Portrait2x3),
+        "3:2" => Ok(MediaImageAspectRatio::Landscape3x2),
         "3:4" => Ok(MediaImageAspectRatio::Portrait),
         "4:3" => Ok(MediaImageAspectRatio::Landscape),
         "9:16" => Ok(MediaImageAspectRatio::Tall),
@@ -509,7 +512,29 @@ pub fn parse_aspect_ratio(
         other => Err(ImageGatewayError::unsupported_parameter(
             param,
             format!(
-                "Unsupported aspect ratio '{other}'; supported values are 1:1, 3:4, 4:3, 9:16, 16:9"
+                "Unsupported aspect ratio '{other}'; supported values are 1:1, 2:3, 3:2, 3:4, 4:3, 9:16, 16:9"
+            ),
+        )),
+    }
+}
+
+/// Parses OpenAI `background` (`"auto"`, `"opaque"`, `"transparent"`).
+pub fn parse_background(
+    raw: Option<&str>,
+) -> Result<Option<MediaImageBackground>, ImageGatewayError> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some(value) if value.eq_ignore_ascii_case("auto") => Ok(Some(MediaImageBackground::Auto)),
+        Some(value) if value.eq_ignore_ascii_case("opaque") => {
+            Ok(Some(MediaImageBackground::Opaque))
+        }
+        Some(value) if value.eq_ignore_ascii_case("transparent") => {
+            Ok(Some(MediaImageBackground::Transparent))
+        }
+        Some(other) => Err(ImageGatewayError::unsupported_parameter(
+            "background",
+            format!(
+                "Unsupported background '{other}'; supported values are auto, opaque, transparent"
             ),
         )),
     }
@@ -670,6 +695,7 @@ fn validate_openai_fields(
     output_format: Option<String>,
     aspect_ratio: Option<String>,
     resolution: Option<String>,
+    background: Option<String>,
 ) -> Result<ValidatedClientImageRequest, ImageGatewayError> {
     if has_mask {
         return Err(ImageGatewayError::unsupported_parameter(
@@ -688,12 +714,6 @@ fn validate_openai_fields(
         return Err(ImageGatewayError::invalid_request(
             Some("prompt"),
             "prompt must not be empty",
-        ));
-    }
-    if references.len() > MAX_REFERENCE_IMAGES {
-        return Err(ImageGatewayError::invalid_request(
-            Some("image"),
-            format!("Image generation accepts at most {MAX_REFERENCE_IMAGES} reference images"),
         ));
     }
     let count = validate_count(n, "n")?;
@@ -719,6 +739,15 @@ fn validate_openai_fields(
     };
     let response_format = parse_response_format(response_format.as_deref())?;
     let output_format = parse_output_format(output_format.as_deref())?;
+    let background = parse_background(background.as_deref())?;
+    if background == Some(MediaImageBackground::Transparent)
+        && output_format == Some(ImageOutputFormat::Jpeg)
+    {
+        return Err(ImageGatewayError::invalid_request(
+            Some("output_format"),
+            "Transparent background is not supported with output_format 'jpeg'; use 'png' or 'webp'",
+        ));
+    }
 
     Ok(ValidatedClientImageRequest {
         model,
@@ -726,6 +755,7 @@ fn validate_openai_fields(
         references,
         aspect_ratio: explicit_ratio.or(size_ratio),
         resolution: explicit_res.or(size_res),
+        background,
         count,
         response_format,
         output_format,
@@ -801,14 +831,6 @@ fn parse_gemini_image_request(
                         "inlineData must be a JSON object",
                     ));
                 };
-                if references.len() >= MAX_REFERENCE_IMAGES {
-                    return Err(ImageGatewayError::invalid_request(
-                        Some("contents.parts.inlineData"),
-                        format!(
-                            "Image generation accepts at most {MAX_REFERENCE_IMAGES} reference images"
-                        ),
-                    ));
-                }
                 let data = inline_obj
                     .get("data")
                     .and_then(Value::as_str)
@@ -921,6 +943,7 @@ fn parse_gemini_image_request(
         references,
         aspect_ratio,
         resolution,
+        background: None,
         count,
         response_format: ImageResponseFormat::B64Json,
         output_format: None,
@@ -1141,7 +1164,9 @@ impl ImageGenerationService {
         request: OpenAiImageGenerateRequest,
         cancellation: CancellationToken,
     ) -> Result<Value, ImageGatewayError> {
-        let request_id = new_id();
+        let request_id = stravia_runtime_contract::identifier::new_type_id(
+            stravia_runtime_contract::identifier::prefix::REQ,
+        );
         let ingress_observer = self.gateway.observation.observe_ingress(IngressStart {
             id: request_id.clone(),
             method: "POST".to_owned(),
@@ -1159,6 +1184,7 @@ impl ImageGenerationService {
             request.output_format,
             request.aspect_ratio,
             request.resolution,
+            request.background,
         ) {
             Ok(v) => v,
             Err(err) => {
@@ -1188,7 +1214,9 @@ impl ImageGenerationService {
         request: OpenAiImageEditRequest,
         cancellation: CancellationToken,
     ) -> Result<Value, ImageGatewayError> {
-        let request_id = new_id();
+        let request_id = stravia_runtime_contract::identifier::new_type_id(
+            stravia_runtime_contract::identifier::prefix::REQ,
+        );
         let ingress_observer = self.gateway.observation.observe_ingress(IngressStart {
             id: request_id.clone(),
             method: "POST".to_owned(),
@@ -1214,6 +1242,7 @@ impl ImageGenerationService {
             request.output_format,
             request.aspect_ratio,
             request.resolution,
+            request.background,
         ) {
             Ok(v) => v,
             Err(err) => {
@@ -1317,9 +1346,15 @@ impl ImageGenerationService {
         let principal = authenticated.principal.clone();
         ingress_observer
             .set_authenticated_source(principal.api_key_id(), &authenticated.api_key_name);
+        ingress_observer
+            .set_authenticated_project(&authenticated.project_id, &authenticated.project_name);
 
         // 2. Execution policy check (`PolicyResolver`).
-        let policy_ctx = PolicyRequestContext::inference(principal.api_key_id(), &validated.model);
+        let policy_ctx = PolicyRequestContext::inference(
+            principal.api_key_id(),
+            &authenticated.project_id,
+            &validated.model,
+        );
         let execution_policy = match self.gateway.policy_resolver.resolve(&policy_ctx).await {
             Ok(policy) => {
                 if !policy.allows_route(&validated.model) {
@@ -1350,34 +1385,48 @@ impl ImageGenerationService {
             }
         };
 
-        // 3. SpendLimit pre-check & API Key Root RPM admission.
+        // 3. SpendLimit pre-check & Dual-Layer Root RPM admission.
         let rpm_limit = execution_policy.tighten_rpm_limit(authenticated.rpm_limit);
         let spend_limit_nanos =
             execution_policy.tighten_spend_limit(authenticated.spend_limit_nanos);
 
         if let Err(err) = self
             .gateway
-            .check_api_key_spend_limit(principal.api_key_id(), spend_limit_nanos)
+            .check_dual_spend_limits(
+                &authenticated.project_id,
+                authenticated.project_spend_limit_nanos,
+                principal.api_key_id(),
+                spend_limit_nanos,
+            )
             .await
         {
+            let code = match &err {
+                GatewayError::ProjectSpendLimitReached => "project_spend_limit",
+                _ => "spend_limit",
+            };
             let image_err = ImageGatewayError::from_gateway_error(err);
             ingress_observer.reject_pending(RejectedOutcome {
                 stage: "admission".to_owned(),
-                code: "spend_limit".to_owned(),
+                code: code.to_owned(),
                 status_code: image_err.status_code,
                 failure: None,
             });
             return Err(image_err);
         }
-        if let Err(err) = self
-            .gateway
-            .principal_admission
-            .acquire(&principal, rpm_limit)
-        {
+        if let Err(err) = self.gateway.acquire_dual_rpm(
+            &authenticated.project_id,
+            authenticated.project_rpm_limit,
+            &principal,
+            rpm_limit,
+        ) {
+            let code = match &err {
+                GatewayError::ProjectRpmExceeded { .. } => "project_rpm_limit",
+                _ => "rpm_limit",
+            };
             let image_err = ImageGatewayError::from_gateway_error(err);
             ingress_observer.reject_pending(RejectedOutcome {
                 stage: "admission".to_owned(),
-                code: "rpm_limit".to_owned(),
+                code: code.to_owned(),
                 status_code: image_err.status_code,
                 failure: None,
             });
@@ -1434,6 +1483,26 @@ impl ImageGenerationService {
             return Err(image_err);
         }
 
+        let deadline = Instant::now() + DEFAULT_IMAGE_TIMEOUT;
+        if let Err(error) = self
+            .gateway
+            .validate_vendor_image_request(
+                &route,
+                validated.references.len(),
+                validated.background == Some(MediaImageBackground::Transparent),
+            )
+            .await
+        {
+            let err = ImageGatewayError::from_generation_error(vendor_route_error(
+                error.into(),
+                &cancellation,
+                deadline,
+                None,
+            ));
+            reject_ingress(ingress_observer, "routing", &err);
+            return Err(err);
+        }
+
         // 5. Fail-fast URL download settings check before burning upstream quota.
         let download_settings = if validated.response_format == ImageResponseFormat::Url {
             if self.gateway.artifact_store().is_none() {
@@ -1473,8 +1542,6 @@ impl ImageGenerationService {
         } else {
             None
         };
-
-        let deadline = Instant::now() + DEFAULT_IMAGE_TIMEOUT;
 
         // 6. Validate and decode all reference images before starting upstream calls.
         let mut materialized_references = Vec::with_capacity(validated.references.len());
@@ -1536,6 +1603,7 @@ impl ImageGenerationService {
             references: materialized_references,
             aspect_ratio: validated.aspect_ratio,
             resolution: validated.resolution,
+            background: validated.background,
         };
 
         let execution_result = self
@@ -1854,12 +1922,26 @@ mod tests {
         assert_eq!(
             parse_openai_size("1024x1536").unwrap(),
             (
-                Some(MediaImageAspectRatio::Portrait),
+                Some(MediaImageAspectRatio::Portrait2x3),
                 Some(MediaImageResolution::OneK)
             )
         );
         assert_eq!(
             parse_openai_size("1536x1024").unwrap(),
+            (
+                Some(MediaImageAspectRatio::Landscape3x2),
+                Some(MediaImageResolution::OneK)
+            )
+        );
+        assert_eq!(
+            parse_openai_size("864x1152").unwrap(),
+            (
+                Some(MediaImageAspectRatio::Portrait),
+                Some(MediaImageResolution::OneK)
+            )
+        );
+        assert_eq!(
+            parse_openai_size("1152x864").unwrap(),
             (
                 Some(MediaImageAspectRatio::Landscape),
                 Some(MediaImageResolution::OneK)
@@ -1898,7 +1980,7 @@ mod tests {
     }
 
     #[test]
-    fn gemini_image_request_collects_ordered_inline_data_across_turns_and_enforces_limit() {
+    fn gemini_image_request_collects_ordered_inline_data_across_turns() {
         let png = tiny_png_bytes();
         let b64 = BASE64_STANDARD.encode(&png);
         let body = json!({
@@ -1938,16 +2020,6 @@ mod tests {
         assert_eq!(parsed.count, 2);
         assert_eq!(parsed.aspect_ratio, Some(MediaImageAspectRatio::Wide));
         assert_eq!(parsed.resolution, Some(MediaImageResolution::TwoK));
-
-        // 6 inline images must fail with 400.
-        let six_parts: Vec<Value> = (0..6)
-            .map(|_| json!({ "inlineData": { "mimeType": "image/png", "data": b64 } }))
-            .collect();
-        let mut parts = vec![json!({ "text": "Too many refs" })];
-        parts.extend(six_parts);
-        let overflow = json!({ "contents": [{ "role": "user", "parts": parts }] });
-        let err = parse_gemini_image_request("nano-banana", &overflow).expect_err("over 5 refs");
-        assert_eq!(err.status_code, 400);
     }
 
     #[test]
@@ -1962,6 +2034,7 @@ mod tests {
             }],
             true,
             Some(1),
+            None,
             None,
             None,
             None,
@@ -1987,9 +2060,73 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .expect_err("n=11 should fail");
         assert_eq!(err.status_code, 400);
+    }
+
+    #[test]
+    fn openai_background_and_aspect_ratio_validation_enforces_contracts() {
+        assert_eq!(
+            parse_aspect_ratio("2:3", "aspect_ratio").unwrap(),
+            MediaImageAspectRatio::Portrait2x3
+        );
+        assert_eq!(
+            parse_aspect_ratio("3:2", "aspect_ratio").unwrap(),
+            MediaImageAspectRatio::Landscape3x2
+        );
+        assert_eq!(parse_background(None).unwrap(), None);
+        assert_eq!(
+            parse_background(Some("transparent")).unwrap(),
+            Some(MediaImageBackground::Transparent)
+        );
+        assert_eq!(
+            parse_background(Some("OPAQUE")).unwrap(),
+            Some(MediaImageBackground::Opaque)
+        );
+        assert_eq!(
+            parse_background(Some("auto")).unwrap(),
+            Some(MediaImageBackground::Auto)
+        );
+        let invalid_bg = parse_background(Some("checkerboard")).unwrap_err();
+        assert_eq!(invalid_bg.status_code, 400);
+        assert_eq!(invalid_bg.param.as_deref(), Some("background"));
+
+        let conflict = validate_openai_fields(
+            "img".into(),
+            "logo".into(),
+            Vec::new(),
+            false,
+            None,
+            None,
+            None,
+            Some("jpeg".into()),
+            None,
+            None,
+            Some("transparent".into()),
+        )
+        .expect_err("transparent + jpeg must fail");
+        assert_eq!(conflict.status_code, 400);
+        assert_eq!(conflict.code, "invalid_request_error");
+        assert_eq!(conflict.param.as_deref(), Some("output_format"));
+
+        let ok = validate_openai_fields(
+            "img".into(),
+            "logo".into(),
+            Vec::new(),
+            false,
+            None,
+            None,
+            None,
+            Some("png".into()),
+            Some("2:3".into()),
+            None,
+            Some("transparent".into()),
+        )
+        .expect("transparent + png should succeed");
+        assert_eq!(ok.aspect_ratio, Some(MediaImageAspectRatio::Portrait2x3));
+        assert_eq!(ok.background, Some(MediaImageBackground::Transparent));
     }
 
     #[test]

@@ -20,6 +20,7 @@ import {
 import { ProviderConnectionDraft, type ProviderConnectionSubmission } from '#lib/provider-connection-draft.svelte.js'
 import type { Provider, ProviderValidationIssue, UpdateProvider } from '#lib/types.js'
 import DraftDiscardDialog from '#lib/components/draft-discard-dialog.svelte'
+import EditorActions from '#lib/components/editor-actions.svelte'
 import FormSection from '#lib/components/form-section.svelte'
 import ProviderConfigFields from '#lib/components/provider-config-fields.svelte'
 import ProviderConnectionStatus from '#lib/components/provider-connection-status.svelte'
@@ -99,21 +100,21 @@ const draft = new ProviderConnectionDraft({
     onSaved: async (saved) => {
       baseline.reset()
       invalidateConnectionCheck()
+      onSaved?.(saved)
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ['providers'] }),
         queryClient.invalidateQueries({ queryKey: ['provider-models', provider.id] }),
       ])
       toast.success(m.provider_connection_view_connection_settings_saved())
-      onSaved?.(saved)
     },
     onPartialSave: (saved) => {
       baseline.reset()
       invalidateConnectionCheck()
+      onSaved?.(saved)
       void Promise.all([
         queryClient.invalidateQueries({ queryKey: ['providers'] }),
         queryClient.invalidateQueries({ queryKey: ['provider-models', provider.id] }),
       ]).catch((error) => toast.error(localizeBackendErrorMessage(error)))
-      onSaved?.(saved)
     },
   },
 })
@@ -211,9 +212,9 @@ function nameChanged(): void {
   draft.nameChanged()
 }
 
-function configurationChanged(): void {
+function configurationChanged(fieldKeys?: readonly string[]): void {
   invalidateConnectionCheck()
-  draft.configurationChanged()
+  draft.configurationChanged(fieldKeys)
 }
 
 function proxyModeChanged(next: string): void {
@@ -276,11 +277,11 @@ async function testConnection(): Promise<void> {
     </Alert.Root>
   {/if}
 
-  <!-- 表单始终占居中的设置列；容器足够宽时辅助栏落在表单右侧的空白里，没有内容就不占位，较窄时排在表单之后。 -->
+  <!-- 只有真实状态才占用辅助列，连接字段始终保持可读宽度。 -->
   <div
-    class="mx-auto grid w-full max-w-(--content-column-max-width) gap-6 @min-[96rem]/route-page:max-w-none @min-[96rem]/route-page:grid-cols-[minmax(0,1fr)_minmax(0,var(--content-column-max-width))_minmax(0,1fr)] @min-[96rem]/route-page:items-start @min-[96rem]/route-page:gap-x-12">
+    class="mx-auto grid w-full max-w-(--content-column-max-width) items-start gap-6 @min-[64rem]/route-page:has-[>aside]:max-w-[72rem] @min-[64rem]/route-page:has-[>aside]:grid-cols-[minmax(0,2fr)_minmax(0,1fr)] @min-[64rem]/route-page:gap-x-8">
     <form
-      class="@container/provider-form flex min-w-0 flex-col gap-6 @min-[96rem]/route-page:col-start-2 @min-[96rem]/route-page:row-start-1"
+      class="@container/provider-form flex min-w-0 flex-col gap-6"
       onsubmit={(event) => {
         event.preventDefault()
         save()
@@ -303,7 +304,7 @@ async function testConnection(): Promise<void> {
               required={!supportsConfigValidation}
               disabled={busy}
               aria-invalid={baseUrlIssues.length > 0 || undefined}
-              oninput={configurationChanged} />
+              oninput={() => configurationChanged()} />
             {#each baseUrlIssues as issue, index (`${issue.field}:${issue.code}:${index}`)}
               <Field.Error>{resolvePluginText(issue.message, localeState.current)}</Field.Error>
             {/each}
@@ -375,8 +376,7 @@ async function testConnection(): Promise<void> {
         </p>
       {/if}
       <!-- 固定操作区：在文档流中保留空间，不覆盖最后一个字段；取消在前、保存在后。 -->
-      <div
-        class="sticky bottom-0 z-20 flex translate-y-2 flex-wrap justify-end gap-2 border-t bg-background py-2 after:absolute after:inset-x-0 after:top-full after:h-2 after:bg-background after:content-['']">
+      <EditorActions>
         {#if descriptor && channel}
           <Button
             type="button"
@@ -409,7 +409,7 @@ async function testConnection(): Promise<void> {
           {#if busy}<Spinner data-icon="inline-start" />{/if}
           {m.provider_connection_view_save_connection()}
         </Button>
-      </div>
+      </EditorActions>
     </form>
     <ProviderConnectionStatus {provider} oauth={oauthProvider} discovery={supportsDiscovery} />
   </div>

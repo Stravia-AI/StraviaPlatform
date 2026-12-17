@@ -1,7 +1,6 @@
-use std::{collections::BTreeMap, fmt, str::FromStr};
+use std::collections::BTreeMap;
 
-use serde::de::{self, SeqAccess, Visitor};
-use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::SerializeSeq};
+use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, types::Json};
 pub use stravia_vendor_sdk::AccountHoldReason;
 use stravia_vendor_sdk::{ConnectionCheckVerification, ValidationIssue};
@@ -10,154 +9,6 @@ use crate::pricing::{DisplayCurrency, DisplayMoney};
 use crate::thinking::ThinkingLevelMapping;
 use crate::thinking::mapping_control;
 use stravia_runtime_contract::thinking::ThinkingLevel;
-
-macro_rules! transparent_injections {
-    ($($variant:ident => $name:literal),+ $(,)?) => {
-        /// An optional platform capability that Transparent Injection can expose for a Key.
-        /// Declaration order is the stable canonical order of `TransparentInjectionSet`.
-        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        pub enum TransparentInjection {
-            $($variant),+
-        }
-
-        impl TransparentInjection {
-            pub const ALL: &'static [Self] = &[$(Self::$variant),+];
-
-            pub const fn as_str(self) -> &'static str {
-                match self {
-                    $(Self::$variant => $name),+
-                }
-            }
-        }
-    };
-}
-
-transparent_injections! {
-    WebSearch => "web_search",
-    MediaUnderstanding => "media_understanding",
-    MediaGeneration => "media_generation",
-    HistoryRecall => "history_recall",
-}
-
-impl TransparentInjection {
-    fn allowed_values() -> String {
-        Self::ALL
-            .iter()
-            .map(|item| item.as_str())
-            .collect::<Vec<_>>()
-            .join(", ")
-    }
-}
-
-impl FromStr for TransparentInjection {
-    type Err = anyhow::Error;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::ALL
-            .iter()
-            .copied()
-            .find(|item| item.as_str() == s)
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "unknown transparent injection {s}; allowed values: {}",
-                    Self::allowed_values()
-                )
-            })
-    }
-}
-
-/// Selected Transparent Injections for one API Key. Membership is canonicalized on
-/// construction; the master switch is deliberately not a member of this set.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct TransparentInjectionSet([bool; TransparentInjection::ALL.len()]);
-
-impl TransparentInjectionSet {
-    pub const fn empty() -> Self {
-        Self([false; TransparentInjection::ALL.len()])
-    }
-
-    pub fn from_items<I: IntoIterator<Item = TransparentInjection>>(items: I) -> Self {
-        let mut set = Self::empty();
-        for item in items {
-            set.0[item as usize] = true;
-        }
-        set
-    }
-
-    pub const fn contains(&self, item: TransparentInjection) -> bool {
-        self.0[item as usize]
-    }
-
-    pub fn iter(&self) -> impl Iterator<Item = TransparentInjection> + '_ {
-        TransparentInjection::ALL
-            .iter()
-            .copied()
-            .filter(|item| self.contains(*item))
-    }
-}
-
-impl Serialize for TransparentInjectionSet {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut sequence = serializer.serialize_seq(Some(self.iter().count()))?;
-        for item in self.iter() {
-            sequence.serialize_element(item.as_str())?;
-        }
-        sequence.end()
-    }
-}
-
-impl<'de> Deserialize<'de> for TransparentInjectionSet {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct InjectionSetVisitor;
-
-        fn invalid_array<E: de::Error>() -> E {
-            de::Error::custom(format!(
-                "transparent injections must be an array; allowed values: {}",
-                TransparentInjection::allowed_values()
-            ))
-        }
-
-        impl<'de> Visitor<'de> for InjectionSetVisitor {
-            type Value = TransparentInjectionSet;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                write!(
-                    formatter,
-                    "a JSON array of distinct transparent injections (allowed values: {})",
-                    TransparentInjection::allowed_values()
-                )
-            }
-
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                let mut set = TransparentInjectionSet::empty();
-                while let Some(name) = seq.next_element::<String>().map_err(|error| {
-                    de::Error::custom(format!(
-                        "{error}; allowed values: {}",
-                        TransparentInjection::allowed_values()
-                    ))
-                })? {
-                    let item = name
-                        .parse::<TransparentInjection>()
-                        .map_err(|error| de::Error::custom(error.to_string()))?;
-                    if set.contains(item) {
-                        return Err(de::Error::custom(format!(
-                            "duplicate transparent injection {name}; allowed values: {}",
-                            TransparentInjection::allowed_values()
-                        )));
-                    }
-                    set.0[item as usize] = true;
-                }
-                Ok(set)
-            }
-
-            fn visit_map<A: de::MapAccess<'de>>(self, _: A) -> Result<Self::Value, A::Error> {
-                Err(invalid_array())
-            }
-        }
-
-        deserializer.deserialize_any(InjectionSetVisitor)
-    }
-}
 
 pub fn default_provider_auth_mode() -> String {
     "apikey".to_string()
@@ -357,55 +208,7 @@ pub struct UpsertOAuthCredential {
     pub meta: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, sqlx::Type)]
-#[serde(rename_all = "snake_case")]
-#[sqlx(type_name = "text", rename_all = "snake_case")]
-pub enum RoutePurpose {
-    Inference,
-    ImageGeneration,
-    WebSearch,
-    AudioSpeech,
-    AudioTranscription,
-}
-
-impl RoutePurpose {
-    pub const ALL: [Self; 5] = [
-        Self::Inference,
-        Self::ImageGeneration,
-        Self::WebSearch,
-        Self::AudioSpeech,
-        Self::AudioTranscription,
-    ];
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Inference => "inference",
-            Self::ImageGeneration => "image_generation",
-            Self::WebSearch => "web_search",
-            Self::AudioSpeech => "audio_speech",
-            Self::AudioTranscription => "audio_transcription",
-        }
-    }
-
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "inference" => Some(Self::Inference),
-            "image_generation" => Some(Self::ImageGeneration),
-            "web_search" => Some(Self::WebSearch),
-            "audio_speech" => Some(Self::AudioSpeech),
-            "audio_transcription" => Some(Self::AudioTranscription),
-            _ => None,
-        }
-    }
-
-    pub const fn is_audio(self) -> bool {
-        matches!(self, Self::AudioSpeech | Self::AudioTranscription)
-    }
-
-    pub const fn supports_worker_engine_phase1(self) -> bool {
-        self.is_audio()
-    }
-}
+pub use stravia_observation::types::RoutePurpose;
 
 #[derive(Debug, Clone)]
 pub struct RouteConfig {
@@ -415,8 +218,6 @@ pub struct RouteConfig {
     /// `None` identifies a historical Route awaiting explicit reconfiguration.
     pub purpose: Option<RoutePurpose>,
     /// Read-only management projection; never persisted with the Route.
-    pub image_generation_bound: bool,
-    pub speech_generation_bound: bool,
     pub web_search_bound: bool,
     /// 客户端未表达任何推理意图时应用的 Canonical Thinking Level；
     /// `None` 表示不加控制，由上游模型自行决定。
@@ -485,8 +286,6 @@ pub struct RouteView<'a> {
     pub model_id: &'a str,
     pub display_name: Option<&'a str>,
     pub purpose: Option<RoutePurpose>,
-    pub image_generation_bound: bool,
-    pub speech_generation_bound: bool,
     pub web_search_bound: bool,
     pub default_thinking_level: Option<&'a str>,
     pub billing: Option<&'a crate::pricing::BillingConfig>,
@@ -518,8 +317,6 @@ impl<'a> From<&'a RouteConfig> for RouteView<'a> {
             model_id: &route.model_id,
             display_name: route.display_name.as_deref(),
             purpose: route.purpose,
-            image_generation_bound: route.image_generation_bound,
-            speech_generation_bound: route.speech_generation_bound,
             web_search_bound: route.web_search_bound,
             default_thinking_level: route.default_thinking_level.as_deref(),
             billing: route.billing.as_ref(),
@@ -754,54 +551,204 @@ impl std::str::FromStr for RouteSelectionStrategy {
     }
 }
 
+pub const DEFAULT_PROJECT_ID: &str = "default";
+
+/// 内置图标标识或仅含像素的 PNG 缩略图。只在写入边界解码，不在列表读取时重复处理图片。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::Type)]
+#[sqlx(transparent)]
+#[serde(try_from = "String")]
+pub struct ProjectIcon(String);
+
+impl Default for ProjectIcon {
+    fn default() -> Self {
+        Self("orbit".to_owned())
+    }
+}
+
+impl TryFrom<String> for ProjectIcon {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use image::{ImageFormat, ImageReader, Limits};
+        use std::io::Cursor;
+
+        const PREFIX: &str = "data:image/png;base64,";
+        const INVALID: &str = "expected a built-in project icon or a PNG thumbnail up to 64 × 64";
+        if matches!(
+            value.as_str(),
+            "orbit" | "folder" | "box" | "code" | "rocket" | "globe" | "layers" | "flask-conical"
+        ) {
+            return Ok(Self(value));
+        }
+        if value.len() > 32 * 1024 {
+            return Err(INVALID);
+        }
+        let png = STANDARD
+            .decode(value.strip_prefix(PREFIX).ok_or(INVALID)?)
+            .map_err(|_| INVALID)?;
+        let mut reader = ImageReader::with_format(Cursor::new(png), ImageFormat::Png);
+        let mut limits = Limits::default();
+        limits.max_image_width = Some(64);
+        limits.max_image_height = Some(64);
+        limits.max_alloc = Some(1024 * 1024);
+        reader.limits(limits);
+        let image = reader.decode().map_err(|_| INVALID)?.into_rgba8();
+        // 重新编码，避免把文件元数据、动画帧或图片尾部的任意附加内容存入项目。
+        let mut clean = Cursor::new(Vec::new());
+        image
+            .write_to(&mut clean, ImageFormat::Png)
+            .map_err(|_| INVALID)?;
+        let mut icon = String::from(PREFIX);
+        STANDARD.encode_string(clean.into_inner(), &mut icon);
+        Ok(Self(icon))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
-pub struct ApiKey {
+pub struct Project {
     pub id: String,
-    #[serde(rename = "key")]
-    pub token: String,
     pub name: String,
+    pub description: String,
+    pub icon: ProjectIcon,
+    pub is_default: bool,
+    pub is_enabled: bool,
     pub rpm_limit: Option<i32>,
     /// Display-currency nanos; `None` means unlimited.
     pub spend_limit_nanos: Option<i64>,
-    pub is_enabled: bool,
-    #[serde(default)]
-    pub mcp_access_enabled: bool,
-    #[serde(default)]
-    pub transparent_injection_enabled: bool,
+    pub allow_all_models: bool,
     #[serde(default)]
     #[sqlx(json)]
-    pub transparent_injections: TransparentInjectionSet,
-    pub expires_at: Option<String>,
+    pub feature_overrides_json: serde_json::Value,
     pub created_at: String,
     pub updated_at: String,
-    pub allow_all_models: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ApiKeyWithBindings {
+pub struct ProjectWithBindings {
     pub id: String,
-    #[serde(rename = "key")]
-    pub token: String,
     pub name: String,
+    pub description: String,
+    pub icon: ProjectIcon,
+    pub is_default: bool,
+    pub is_enabled: bool,
     pub rpm_limit: Option<i32>,
     /// Display-currency nanos; `None` means unlimited.
     #[serde(skip)]
     pub spend_limit_nanos: Option<i64>,
     /// Raw cumulative spend; HTTP adapters format it into the display currency.
     #[serde(skip)]
-    pub spend: crate::storage::traits::ApiKeySpend,
+    pub spend: crate::storage::traits::ProjectSpend,
+    pub allow_all_models: bool,
+    pub model_ids: Vec<String>,
+    pub feature_overrides: serde_json::Value,
+    pub api_key_count: i64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateProject {
+    pub name: String,
+    /// Defaults to orbit when omitted.
+    #[serde(default)]
+    pub icon: ProjectIcon,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub is_enabled: Option<bool>,
+    #[serde(default)]
+    pub rpm_limit: Option<i32>,
+    /// Decimal string in the current display currency; `None` means unlimited.
+    #[serde(default)]
+    pub spend_limit: Option<String>,
+    /// 有消费上限时可选。首次清零发生在保存之后的下一个周期边界。
+    #[serde(default)]
+    pub spend_reset_policy: Option<crate::spend_reset::SpendResetPolicy>,
+    #[serde(default)]
+    pub allow_all_models: Option<bool>,
+    #[serde(default)]
+    pub model_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateProject {
+    pub name: Option<String>,
+    /// Omission preserves the current icon; explicit null is invalid.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present"
+    )]
+    pub icon: Option<ProjectIcon>,
+    pub description: Option<String>,
+    pub is_enabled: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub rpm_limit: Option<Option<i32>>,
+    /// Decimal string in the current display currency; omitted preserves,
+    /// `null` clears, a string replaces.
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub spend_limit: Option<Option<String>>,
+    /// 省略保留，显式 null 关闭；取消上限时一并关闭。调整周期不赠送新额度。
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub spend_reset_policy: Option<Option<crate::spend_reset::SpendResetPolicy>>,
+    pub allow_all_models: Option<bool>,
+    pub model_ids: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct ApiKey {
+    pub id: String,
+    #[serde(rename = "key")]
+    pub token: String,
+    pub name: String,
+    pub project_id: String,
+    pub rpm_limit: Option<i32>,
+    /// Display-currency nanos; `None` means unlimited.
+    pub spend_limit_nanos: Option<i64>,
     pub is_enabled: bool,
     #[serde(default)]
-    pub mcp_access_enabled: bool,
-    #[serde(default)]
     pub transparent_injection_enabled: bool,
+    /// Grants read-only access to history recorded under this key's current project.
     #[serde(default)]
-    pub transparent_injections: TransparentInjectionSet,
+    pub history_recall_enabled: bool,
     pub expires_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
-    pub allow_all_models: bool,
-    pub model_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct ApiKeyWithBindings {
+    pub id: String,
+    #[serde(rename = "key")]
+    pub token: String,
+    pub name: String,
+    pub project_id: String,
+    #[serde(default)]
+    pub project_name: String,
+    pub rpm_limit: Option<i32>,
+    /// Display-currency nanos; `None` means unlimited.
+    #[serde(skip)]
+    pub spend_limit_nanos: Option<i64>,
+    /// Raw cumulative spend; HTTP adapters format it into the display currency.
+    #[serde(skip)]
+    #[sqlx(flatten)]
+    pub spend: crate::storage::traits::ApiKeySpend,
+    pub is_enabled: bool,
+    #[serde(default)]
+    pub transparent_injection_enabled: bool,
+    /// Grants read-only access to history recorded under this key's current project.
+    #[serde(default)]
+    pub history_recall_enabled: bool,
+    pub expires_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1268,169 +1215,91 @@ pub struct PutRoute {
     pub billing: Option<Option<crate::pricing::BillingConfig>>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateApiKey {
     #[serde(default)]
     pub key: Option<String>,
     pub name: String,
     #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
     pub rpm_limit: Option<i32>,
     /// Decimal string in the current display currency; `None` means unlimited.
     #[serde(default)]
     pub spend_limit: Option<String>,
+    /// 有消费上限时可选。首次清零发生在保存之后的下一个周期边界。
+    #[serde(default)]
+    pub spend_reset_policy: Option<crate::spend_reset::SpendResetPolicy>,
     pub expires_at: Option<String>,
     #[serde(default)]
-    pub mcp_access_enabled: bool,
-    #[serde(default)]
     pub transparent_injection_enabled: bool,
+    /// Grants read-only access to history recorded under this key's current project.
     #[serde(default)]
-    pub transparent_injections: TransparentInjectionSet,
-    #[serde(default)]
-    pub allow_all_models: Option<bool>,
-    #[serde(default)]
-    pub model_ids: Vec<String>,
+    pub history_recall_enabled: bool,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateApiKey {
     pub key: Option<String>,
     pub name: Option<String>,
+    #[serde(default)]
+    pub project_id: Option<String>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub rpm_limit: Option<Option<i32>>,
     /// Decimal string in the current display currency; omitted preserves,
     /// `null` clears, a string replaces.
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub spend_limit: Option<Option<String>>,
+    /// 省略保留，显式 null 关闭；取消上限时一并关闭。调整周期不赠送新额度。
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub spend_reset_policy: Option<Option<crate::spend_reset::SpendResetPolicy>>,
     pub is_enabled: Option<bool>,
-    pub mcp_access_enabled: Option<bool>,
     pub transparent_injection_enabled: Option<bool>,
-    #[serde(default, deserialize_with = "deserialize_present")]
-    pub transparent_injections: Option<TransparentInjectionSet>,
+    /// Omission preserves the grant. Changing projects always revokes it, even if set to true.
+    pub history_recall_enabled: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub expires_at: Option<Option<String>>,
-    pub allow_all_models: Option<bool>,
-    pub model_ids: Option<Vec<String>>,
-}
-
-#[cfg(test)]
-mod transparent_injection_tests {
-    use super::{TransparentInjection, TransparentInjectionSet};
-
-    #[test]
-    fn default_injection_set_is_empty() {
-        let set = TransparentInjectionSet::default();
-        assert_eq!(
-            serde_json::to_value(set).expect("empty set JSON"),
-            serde_json::json!([])
-        );
-    }
-
-    #[test]
-    fn arbitrary_input_order_serializes_in_canonical_order() {
-        let set = serde_json::from_str::<TransparentInjectionSet>(
-            r#"["history_recall","media_generation","web_search","media_understanding"]"#,
-        )
-        .expect("valid injection set");
-        assert_eq!(
-            set.iter().collect::<Vec<_>>(),
-            TransparentInjection::ALL.to_vec()
-        );
-        assert_eq!(
-            serde_json::to_value(&set).expect("canonical set JSON"),
-            serde_json::json!([
-                "web_search",
-                "media_understanding",
-                "media_generation",
-                "history_recall"
-            ])
-        );
-        let round_trip = serde_json::from_str::<TransparentInjectionSet>(
-            &serde_json::to_string(&set).expect("set JSON"),
-        )
-        .expect("round trip");
-        assert_eq!(round_trip, set);
-    }
-
-    #[test]
-    fn unknown_duplicate_and_non_array_values_are_rejected_with_allowed_values() {
-        for (case, payload) in [
-            ("unknown", r#"["web_search","network_access"]"#),
-            ("duplicate", r#"["web_search","web_search"]"#),
-            ("non-array", r#"{"web_search":true}"#),
-        ] {
-            let error = serde_json::from_str::<TransparentInjectionSet>(payload)
-                .expect_err(case)
-                .to_string();
-            assert!(error.contains("allowed values"), "{case}: {error}");
-            for name in TransparentInjection::ALL.iter().map(|item| item.as_str()) {
-                assert!(error.contains(name), "{case} omitted {name}: {error}");
-            }
-        }
-    }
-
-    #[test]
-    fn every_declared_injection_can_be_selected_and_round_tripped() {
-        for &item in TransparentInjection::ALL {
-            let set = TransparentInjectionSet::from_items([item]);
-            assert!(set.contains(item));
-            let json = serde_json::to_string(&set).expect("serialize selection");
-            let decoded: TransparentInjectionSet =
-                serde_json::from_str(&json).expect("parse selection");
-            assert_eq!(decoded, set);
-        }
-    }
-
-    #[test]
-    fn members_are_queryable_and_update_omission_preserves_the_set() {
-        use super::{CreateApiKey, UpdateApiKey};
-
-        let set = TransparentInjectionSet::from_items([
-            TransparentInjection::MediaGeneration,
-            TransparentInjection::WebSearch,
-        ]);
-        assert!(set.contains(TransparentInjection::WebSearch));
-        assert!(!set.contains(TransparentInjection::MediaUnderstanding));
-
-        let created: CreateApiKey = serde_json::from_value(serde_json::json!({
-            "name": "Injection key",
-            "transparent_injections": ["media_generation", "web_search"]
-        }))
-        .expect("create with injection set");
-        assert_eq!(created.transparent_injections, set);
-
-        let omitted: UpdateApiKey =
-            serde_json::from_value(serde_json::json!({})).expect("omitted injection update");
-        assert_eq!(omitted.transparent_injections, None);
-        let null_error = serde_json::from_value::<UpdateApiKey>(serde_json::json!({
-            "transparent_injections": null
-        }))
-        .expect_err("explicit null must not mean omitted")
-        .to_string();
-        assert!(
-            null_error.contains("allowed values"),
-            "null error: {null_error}"
-        );
-        for name in TransparentInjection::ALL.iter().map(|item| item.as_str()) {
-            assert!(
-                null_error.contains(name),
-                "null error omitted {name}: {null_error}"
-            );
-        }
-        let replaced: UpdateApiKey = serde_json::from_value(serde_json::json!({
-            "transparent_injections": []
-        }))
-        .expect("explicit empty injection update");
-        assert_eq!(
-            replaced.transparent_injections,
-            Some(TransparentInjectionSet::empty())
-        );
-    }
 }
 
 #[cfg(test)]
 mod api_key_tests {
     use super::{CreateApiKey, UpdateApiKey};
+
+    #[test]
+    fn legacy_policy_fields_are_rejected_on_api_key_requests() {
+        let created: CreateApiKey = serde_json::from_value(serde_json::json!({
+            "name": "Injection key",
+            "transparent_injection_enabled": true
+        }))
+        .expect("create with transparent_injection_enabled");
+        assert!(created.transparent_injection_enabled);
+
+        for field in [
+            "transparent_injections",
+            "mcp_access_enabled",
+            "allow_all_models",
+            "model_ids",
+        ] {
+            let mut create = serde_json::json!({ "name": "legacy" });
+            create[field] = serde_json::json!(true);
+            assert!(
+                serde_json::from_value::<CreateApiKey>(create).is_err(),
+                "legacy {field} must be rejected on CreateApiKey"
+            );
+
+            let mut update = serde_json::json!({});
+            update[field] = serde_json::json!(true);
+            assert!(
+                serde_json::from_value::<UpdateApiKey>(update).is_err(),
+                "legacy {field} must be rejected on UpdateApiKey"
+            );
+        }
+    }
 
     #[test]
     fn api_key_update_distinguishes_omitted_and_null_rpm_limit() {
@@ -1609,8 +1478,8 @@ impl StatsWindow {
 }
 
 /// 用量统计的服务端筛选范围：`All` 读取全局桶；过滤值读取对应的边际桶
-/// （`provider` / `api_key` / `worker` scope）。`api_key` 具备完整请求级与上游统计，
-/// `provider` / `worker` 仅提供上游尝试级统计。
+/// （`provider` / `api_key` / `worker` / `project` scope）。`api_key` 与 `project`
+/// 具备完整请求级与上游统计，`provider` / `worker` 仅提供上游尝试级统计。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum StatsFilter {
     #[default]
@@ -1618,6 +1487,7 @@ pub enum StatsFilter {
     Providers(Vec<String>),
     ApiKeys(Vec<String>),
     Workers(Vec<String>),
+    Projects(Vec<String>),
 }
 
 /// 模型分布统计的聚合维度：`Route` 按网关路由模型聚合；`Upstream` 按底层调用模型聚合。
@@ -1644,25 +1514,32 @@ impl StatsModelGroupBy {
 impl StatsFilter {
     pub const MAX_IDS: usize = 100;
 
-    /// 解析互斥的 `provider_ids` / `api_key_ids` / `worker_ids` 查询参数（逗号分隔）。
+    /// 解析互斥的 `provider_ids` / `api_key_ids` / `worker_ids` / `project_ids` 查询参数（逗号分隔）。
     pub fn from_query_params(
         provider_ids: Option<&str>,
         api_key_ids: Option<&str>,
         worker_ids: Option<&str>,
+        project_ids: Option<&str>,
     ) -> Result<Self, StatsQueryError> {
-        match (provider_ids, api_key_ids, worker_ids) {
-            (Some(_), Some(_), None) => Err(StatsQueryError(
-                "provider_ids and api_key_ids cannot be combined",
-            )),
-            (Some(_), Some(_), Some(_)) | (Some(_), None, Some(_)) | (None, Some(_), Some(_)) => {
-                Err(StatsQueryError(
-                    "provider_ids, api_key_ids, and worker_ids cannot be combined",
-                ))
-            }
-            (Some(raw), None, None) => Ok(Self::Providers(Self::parse_ids(raw)?)),
-            (None, Some(raw), None) => Ok(Self::ApiKeys(Self::parse_ids(raw)?)),
-            (None, None, Some(raw)) => Ok(Self::Workers(Self::parse_ids(raw)?)),
-            (None, None, None) => Ok(Self::All),
+        let active = usize::from(provider_ids.is_some())
+            + usize::from(api_key_ids.is_some())
+            + usize::from(worker_ids.is_some())
+            + usize::from(project_ids.is_some());
+        if active > 1 {
+            return Err(StatsQueryError(
+                "provider_ids, api_key_ids, worker_ids, and project_ids cannot be combined",
+            ));
+        }
+        if let Some(raw) = provider_ids {
+            Ok(Self::Providers(Self::parse_ids(raw)?))
+        } else if let Some(raw) = api_key_ids {
+            Ok(Self::ApiKeys(Self::parse_ids(raw)?))
+        } else if let Some(raw) = worker_ids {
+            Ok(Self::Workers(Self::parse_ids(raw)?))
+        } else if let Some(raw) = project_ids {
+            Ok(Self::Projects(Self::parse_ids(raw)?))
+        } else {
+            Ok(Self::All)
         }
     }
 
@@ -1670,9 +1547,10 @@ impl StatsFilter {
     pub fn validate(&self) -> Result<(), StatsQueryError> {
         match self {
             Self::All => Ok(()),
-            Self::Providers(ids) | Self::ApiKeys(ids) | Self::Workers(ids) => {
-                Self::validate_ids(ids)
-            }
+            Self::Providers(ids)
+            | Self::ApiKeys(ids)
+            | Self::Workers(ids)
+            | Self::Projects(ids) => Self::validate_ids(ids),
         }
     }
 
@@ -1768,6 +1646,10 @@ pub struct StatsOverview {
     #[sqlx(flatten)]
     #[serde(skip)]
     pub money: UsageMoneyTotals,
+    /// 所选范围内的内部计费，独立于供应商成本。
+    #[sqlx(skip)]
+    #[serde(default)]
+    pub billing: DisplayMoney,
     /// 实际成本：按量尝试成本 + 订阅摊销（含已删除 Provider）。
     #[sqlx(skip)]
     pub actual_cost: DisplayMoney,
@@ -1961,6 +1843,41 @@ pub struct ApiKeyStats {
     pub api_key_id: String,
     pub api_key_name: String,
     pub request_count: i64,
+    /// 已完成 attempt 的已知净输入合计；任一操作数未知则跳过，全未知为 None。
+    pub total_input_tokens: Option<i64>,
+    pub total_output_tokens: Option<i64>,
+    pub cache_read_tokens: Option<i64>,
+    pub cache_write_tokens: Option<i64>,
+    pub reasoning_tokens: Option<i64>,
+    pub last_used_at: i64,
+    #[sqlx(flatten)]
+    #[serde(skip)]
+    pub money: UsageMoneyTotals,
+    /// 按量成本：全部尝试（订阅 Provider 为等价按量成本）。
+    #[sqlx(skip)]
+    pub cost: DisplayMoney,
+    #[sqlx(skip)]
+    pub billing: DisplayMoney,
+    #[sqlx(skip)]
+    pub currency: DisplayCurrency,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct ProjectStats {
+    pub deleted: bool,
+    pub project_id: String,
+    pub project_name: String,
+    pub request_count: i64,
+    /// 仅 24 小时窗口返回，从 start_at 起按小时排列，与 request_count 同口径。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[sqlx(json(nullable))]
+    pub hourly_requests: Option<[i64; 24]>,
+    pub terminal_request_count: i64,
+    pub failed_request_count: i64,
+    pub recovered_request_count: i64,
+    pub recovery_known_request_count: i64,
+    pub upstream_request_count: i64,
+    pub upstream_error_count: i64,
     /// 已完成 attempt 的已知净输入合计；任一操作数未知则跳过，全未知为 None。
     pub total_input_tokens: Option<i64>,
     pub total_output_tokens: Option<i64>,

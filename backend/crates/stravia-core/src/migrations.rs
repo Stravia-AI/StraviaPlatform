@@ -1,15 +1,76 @@
+mod observation_facts;
+mod project_key_usage;
+
+use std::borrow::Cow;
 use std::path::Path;
+use std::sync::LazyLock;
 
 use crate::startup_progress::report;
 use anyhow::ensure;
 use sha2::{Digest, Sha384};
 use sqlx::{
-    PgPool, Sqlite, SqlitePool, WriteConnection,
-    migrate::{Migrate, Migrator},
+    AssertSqlSafe, PgPool, SqlSafeStr, Sqlite, SqlitePool, WriteConnection,
+    migrate::{Migrate, Migration, MigrationType, Migrator},
 };
 
-static SQLITE_MIGRATOR: Migrator = sqlx::migrate!("./migrations/sqlite");
-static POSTGRES_MIGRATOR: Migrator = sqlx::migrate!("./migrations/postgres");
+static SQLITE_MIGRATOR: LazyLock<Migrator> = LazyLock::new(|| {
+    load_packed_migrator(include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/sqlite_migrations.zst"
+    )))
+});
+static POSTGRES_MIGRATOR: LazyLock<Migrator> = LazyLock::new(|| {
+    load_packed_migrator(include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/postgres_migrations.zst"
+    )))
+});
+
+fn load_packed_migrator(compressed: &[u8]) -> Migrator {
+    let raw = zstd::stream::decode_all(compressed)
+        .expect("embedded migration archive must decompress cleanly");
+    let mut cursor = raw.as_slice();
+    let take_u32 = |buf: &mut &[u8]| -> usize {
+        let (head, tail) = buf.split_at(4);
+        *buf = tail;
+        u32::from_le_bytes(head.try_into().expect("u32")) as usize
+    };
+    let count = take_u32(&mut cursor);
+    let mut migrations = Vec::with_capacity(count);
+    for _ in 0..count {
+        let (ver_bytes, tail) = cursor.split_at(8);
+        let version = i64::from_le_bytes(ver_bytes.try_into().expect("i64"));
+        let no_tx = tail[0] != 0;
+        cursor = &tail[1..];
+        let desc_len = take_u32(&mut cursor);
+        let (desc_bytes, tail) = cursor.split_at(desc_len);
+        let description = std::str::from_utf8(desc_bytes)
+            .expect("embedded migration description must be valid UTF-8")
+            .to_owned();
+        cursor = tail;
+        let sql_len = take_u32(&mut cursor);
+        let (sql_bytes, tail) = cursor.split_at(sql_len);
+        let sql = std::str::from_utf8(sql_bytes)
+            .expect("embedded migration SQL must be valid UTF-8")
+            .to_owned();
+        cursor = tail;
+        migrations.push(Migration::new(
+            version,
+            Cow::Owned(description),
+            MigrationType::Simple,
+            AssertSqlSafe(sql).into_sql_str(),
+            no_tx,
+        ));
+    }
+    assert!(
+        cursor.is_empty(),
+        "embedded migration archive had trailing bytes"
+    );
+    Migrator {
+        migrations: Cow::Owned(migrations),
+        ..Migrator::DEFAULT
+    }
+}
 
 const INCOMPATIBLE_HISTORY: &str =
     "database has unknown, missing, or failed Stravia migration history; refusing to migrate";
@@ -125,7 +186,7 @@ async fn ensure_sqlite_foreign_keys(
 
 /// 已审查外键策略的 SQLite 迁移版本上界；新增迁移必须审查后推进该常量，
 /// 若涉及重建被外键引用的父表，须同时登记到 `SQLITE_FK_REBUILD_VERSIONS`。
-const SQLITE_FK_POLICY_AUDITED_THROUGH: i64 = 77;
+const SQLITE_FK_POLICY_AUDITED_THROUGH: i64 = 96;
 /// 需要关闭外键约束并在迁移前后做全库 `PRAGMA foreign_key_check` 审计的重构/重建迁移。
 const SQLITE_FK_REBUILD_VERSIONS: &[i64] = &[2, 7, 8, 12, 24, 32, 33, 37, 38, 40, 72];
 
@@ -143,6 +204,24 @@ fn sqlite_migration_keeps_foreign_keys(migration: &sqlx::migrate::Migration) -> 
     // 75 仅通过前置 Rust 钩子原地升级 Antigravity 连接的 `providers.vendor_options` JSON 并写入完成标记，不修改表结构或外键；
     // 76 仅新增独立子表 worker_telemetry_gpu_buckets（复合外键引用 worker_telemetry_buckets(worker_id, bucket_start_ms) ON DELETE CASCADE），不修改既有父表；
     // 77 仅清空非 inference 路由下 model_backends.thinking_level_map 的存量非空数组，不修改表结构或外键；
+    // 78 仅给 artifacts 表补充摘要列/索引，不重建父表；
+    // 79 仅给 vendor_atomic_cells 新增 (provider_id) 二级索引以覆盖 providers(id) ON DELETE CASCADE，不修改或重建任何表；
+    // 80 新增 projects / project_models / project_spend 表并给 api_keys 追加 project_id（REFERENCES projects(id)）及默认项目种子，不重建父表；
+    // 81 新增 project_spend 累计统计触发器，不重建任何表；
+    // 82 仅给 credential_custom_rules 追加可空外键列 project_id（REFERENCES projects(id) ON DELETE CASCADE）及索引，不重建任何父表；
+    // 83 仅给观测表追加可空非外键列 project_id / project_name、更新 project_spend 触发器并重建统计源视图与更新触发器，不重建父表；
+    // 84 完成存量 API Key 聚类迁移至 projects/project_models、删除无入站外键子表 api_key_models 及 api_keys 废弃非外键列并重建布尔触发器，不重建父表；
+    // 85 仅新增上游模型额度暂停子表（复合外键引用 provider_models），不修改既有父表；
+    // 86 仅转换 settings 与 projects 中的媒体生成 JSON，不修改表结构或外键；
+    // 87 仅给 api_keys 追加默认关闭的历史回看布尔列并约束取值，不重建父表；
+    // 88 扩展用量源视图并回填项目密钥交叉桶，不重建父表；
+    // 89 改写统计来源视图与等待超时索引，保留历史桶与检查点，不修改表或外键；
+    // 90 归并无外键的模型分解检查点，原汇总表转为归档；来源父表与既有外键不变；
+    // 91 新增事实列和升级游标；92 仅移除无入站引用的旧子表、非键列与游标，父表主键及外键不变；
+    // 93 新增仅在写事务内使用的批标记和来源表，替换统计触发器，不重建已有数据表；
+    // 94 仅给 projects 追加带默认值和取值约束的图标列，不重建父表；
+    // 95 仅删除 projects 的可空非外键列 expires_at，不重建父表；
+    // 96 仅给两张消费累计表追加可空计划和下次边界，不回填、不重建父表；
     // 其余已审查的非重建迁移不删除或重建父表，始终保持外键约束开启。
     // 新迁移须审查后推进 SQLITE_FK_POLICY_AUDITED_THROUGH；未知 SQL 不凭版本号继承已审核 SQL 的检查策略。
     if migration.version < 1
@@ -194,7 +273,7 @@ pub(crate) fn sqlite_template_cache_key(max_version: Option<i64>) -> String {
 
 /// 将 SQLite 数据库迁移到完整版本或指定版本前缀，仅供测试模板缓存构建使用。
 #[cfg(any(test, feature = "test-support"))]
-pub(crate) async fn migrate_sqlite_through(
+pub async fn migrate_sqlite_through(
     pool: &SqlitePool,
     max_version: Option<i64>,
 ) -> anyhow::Result<()> {
@@ -556,7 +635,47 @@ pub async fn run_sqlite_migrator(
             .execute(pinned.connection())
             .await?;
     }
+    if runner.version_exists(88) && last_applied < 88 {
+        runner
+            .run_direct(Some(87), pinned.connection(), false)
+            .await?;
+        ensure_sqlite_foreign_keys(pinned.connection()).await?;
+        project_key_usage::sqlite(pinned.connection()).await?;
+    }
+    // 0090 归并历史检查点，0092 构建可见项和工具索引。只在升级连接上让排序使用临时文件；
+    // 失败或取消时 pinned 关闭连接，成功时恢复调用方配置，正常启动不切换。
+    let migrate_facts = runner.version_exists(92) && last_applied < 92;
+    let spill = migrate_facts || (runner.version_exists(90) && last_applied < 90);
+    let temp_store: i64 = if spill {
+        let mode = sqlx::query_scalar("PRAGMA temp_store")
+            .fetch_one(pinned.connection())
+            .await?;
+        if mode != 1 {
+            sqlx::query("PRAGMA temp_store=FILE")
+                .execute(pinned.connection())
+                .await?;
+        }
+        mode
+    } else {
+        1
+    };
+    if migrate_facts {
+        runner
+            .run_direct(Some(91), pinned.connection(), false)
+            .await?;
+        report("observation_data", "Migrating observation records", 0, None);
+        observation_facts::sqlite(pinned.connection()).await?;
+    }
     runner.run_direct(None, pinned.connection(), false).await?;
+    if temp_store != 1 {
+        sqlx::query(if temp_store == 2 {
+            "PRAGMA temp_store=MEMORY"
+        } else {
+            "PRAGMA temp_store=DEFAULT"
+        })
+        .execute(pinned.connection())
+        .await?;
+    }
     report("migration_verify", "Verifying database integrity", 0, None);
     if requires_rebuild {
         let violations: Vec<(String, i64, String, i64)> =
@@ -811,6 +930,15 @@ pub async fn run_postgres_migrator(
         0,
         None,
     );
+    if runner.version_exists(88) && last_applied < 88 {
+        runner.run_direct(Some(87), &mut *connection, false).await?;
+        project_key_usage::postgres(&mut connection).await?;
+    }
+    if runner.version_exists(92) && last_applied < 92 {
+        runner.run_direct(Some(91), &mut *connection, false).await?;
+        report("observation_data", "Migrating observation records", 0, None);
+        observation_facts::postgres(&mut connection).await?;
+    }
     runner.run_direct(None, &mut *connection, false).await?;
     report(
         "migration_verify",
@@ -909,6 +1037,128 @@ mod tests {
         migrate::{Migration, MigrationType, Migrator},
         sqlite::SqlitePoolOptions,
     };
+
+    macro_rules! generation_config_upgrade_fixture {
+        ($name:ident, $pool:ty, $migrate:ident, $project_update:expr, $project_select:expr) => {
+            async fn $name(pool: &$pool, old: serde_json::Value, image: bool, speech: bool) {
+                sqlx::query("INSERT INTO settings(name,value) VALUES ('media_generation_config',$1) ON CONFLICT(name) DO UPDATE SET value=excluded.value")
+                    .bind(old.to_string()).execute(pool).await.unwrap();
+                let overrides = serde_json::json!({
+                    "media_generation": {
+                        "image": {"mode":"override","config":{"enabled":false,"route_id":"deleted-image","model_ids":["gone"]}},
+                        "speech": {"mode":"override","config":{"enabled":true,"route_id":"deleted-speech"}}
+                    },
+                    "history_recall":{"mode":"override","config":{"enabled":true}},
+                    "future_feature":{"kept":42}
+                });
+                sqlx::query($project_update).bind(overrides.to_string()).execute(pool).await.unwrap();
+                // A separate project exercises explicit inheritance and the inverse booleans.
+                sqlx::query("INSERT INTO projects(id,name) VALUES ('inherit-gen','Inherit generation'),('inverse-gen','Inverse generation')")
+                    .execute(pool).await.unwrap();
+                let inherit = serde_json::json!({"media_generation":{"image":{"mode":"inherit"},"speech":{"mode":"inherit"}},"kept":true});
+                let update_inherit = $project_update.replace("id='default'", "id='inherit-gen'");
+                sqlx::query(sqlx::AssertSqlSafe(update_inherit)).bind(inherit.to_string()).execute(pool).await.unwrap();
+                let inverse = serde_json::json!({"media_generation":{"image":{"mode":"override","config":{"enabled":true,"route_id":null}},"speech":{"mode":"override","config":{"enabled":false,"route_id":"stale"}}}});
+                let update_inverse = $project_update.replace("id='default'", "id='inverse-gen'");
+                sqlx::query(sqlx::AssertSqlSafe(update_inverse)).bind(inverse.to_string()).execute(pool).await.unwrap();
+                $migrate(pool, None).await.unwrap();
+                let raw: String = sqlx::query_scalar("SELECT value FROM settings WHERE name='media_generation_config'").fetch_one(pool).await.unwrap();
+                assert_eq!(serde_json::from_str::<serde_json::Value>(&raw).unwrap(), serde_json::json!({"image":{"enabled":image},"speech":{"enabled":speech}}));
+                let projects: Vec<(String,String)> = sqlx::query_as($project_select).fetch_all(pool).await.unwrap();
+                let read = |id: &str| -> serde_json::Value { serde_json::from_str(&projects.iter().find(|(key,_)| key == id).unwrap().1).unwrap() };
+                let default = read("default");
+                assert_eq!(default["media_generation"], serde_json::json!({"image":{"mode":"override","config":{"enabled":false}},"speech":{"mode":"override","config":{"enabled":true}}}));
+                assert_eq!(default["history_recall"], overrides["history_recall"]);
+                assert_eq!(default["future_feature"], overrides["future_feature"]);
+                assert_eq!(read("inherit-gen"), inherit);
+                assert_eq!(read("inverse-gen")["media_generation"], serde_json::json!({"image":{"mode":"override","config":{"enabled":true}},"speech":{"mode":"override","config":{"enabled":false}}}));
+                let before: Vec<(i64, Vec<u8>)> = sqlx::query_as("SELECT version,checksum FROM _sqlx_migrations ORDER BY version").fetch_all(pool).await.unwrap();
+                $migrate(pool, None).await.unwrap();
+                let after: Vec<(i64, Vec<u8>)> = sqlx::query_as("SELECT version,checksum FROM _sqlx_migrations ORDER BY version").fetch_all(pool).await.unwrap();
+                assert_eq!(before, after);
+                assert_eq!(sqlx::query_scalar::<_,String>("SELECT value FROM settings WHERE name='media_generation_config'").fetch_one(pool).await.unwrap(), raw);
+                assert_eq!(sqlx::query_as::<_,(String,String)>($project_select).fetch_all(pool).await.unwrap(), projects);
+            }
+        };
+    }
+
+    generation_config_upgrade_fixture!(
+        sqlite_generation_config_fixture,
+        sqlx::SqlitePool,
+        migrate_sqlite,
+        "UPDATE projects SET feature_overrides_json=$1 WHERE id='default'",
+        "SELECT id,feature_overrides_json FROM projects ORDER BY id"
+    );
+    generation_config_upgrade_fixture!(
+        postgres_generation_config_fixture,
+        sqlx::PgPool,
+        migrate_postgres,
+        "UPDATE projects SET feature_overrides_json=$1::jsonb WHERE id='default'",
+        "SELECT id,feature_overrides_json::text FROM projects ORDER BY id"
+    );
+
+    fn old_generation_configs() -> [(serde_json::Value, bool, bool); 5] {
+        [
+            (
+                serde_json::json!({"enabled":true,"image":{"route_id":"deleted-route"}}),
+                true,
+                false,
+            ),
+            (
+                serde_json::json!({"enabled":false,"image":{"route_id":null}}),
+                false,
+                false,
+            ),
+            (
+                serde_json::json!({"image":{"enabled":false,"route_id":"stale"},"speech":{"enabled":true,"route_id":"missing"}}),
+                false,
+                true,
+            ),
+            (
+                serde_json::json!({"image":{"enabled":true,"route_id":"missing","model_ids":["removed"]},"speech":{"enabled":false,"route_id":"gone"}}),
+                true,
+                false,
+            ),
+            (
+                serde_json::json!({"enabled":true,"image":{"enabled":false,"route_id":"missing"},"speech":{"enabled":false,"route_id":null}}),
+                false,
+                false,
+            ),
+        ]
+    }
+
+    #[tokio::test]
+    async fn sqlite_generation_config_upgrade_preserves_enablement_and_project_overrides() {
+        for (old, image, speech) in old_generation_configs() {
+            let pool = sqlite_pool_through(85).await;
+            sqlite_generation_config_fixture(&pool, old, image, speech).await;
+            pool.close().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn postgres_generation_config_upgrade_preserves_enablement_and_project_overrides_when_configured()
+     {
+        let Some(url) = std::env::var("STRAVIA_TEST_POSTGRES_URL")
+            .ok()
+            .or_else(|| std::env::var("DB_URL").ok())
+            .or_else(|| std::env::var("DATABASE_URL").ok())
+        else {
+            return;
+        };
+        for (old, image, speech) in old_generation_configs() {
+            let isolated = crate::test_support::IsolatedPostgresSchema::connect_through(
+                &url,
+                "generation_config",
+                85,
+                2,
+            )
+            .await
+            .unwrap();
+            postgres_generation_config_fixture(&isolated.pool, old, image, speech).await;
+            isolated.close().await.unwrap();
+        }
+    }
 
     const RETAINED_VALUE_SQL: &str = "CREATE TABLE retained_value (\n    id INTEGER PRIMARY KEY,\n    value TEXT NOT NULL\n);\nINSERT INTO retained_value VALUES (1, 'kept');\n";
 
@@ -1170,6 +1420,375 @@ mod tests {
             .await
             .expect("cached prefix SQLite file");
         sqlite_file_pool(directory).await
+    }
+
+    // 同一序号的工具引用跨批；最后一个与普通引用冲突。首批必须可恢复，
+    // 失败批不能推进游标或丢弃旧表，纠正源数据后不得重复第一批的引用。
+    macro_rules! observation_fact_fixture {
+        ($test:ident, $pool:ty, $migrate:ident) => {
+            async fn $test(pool: &$pool) -> anyhow::Result<()> {
+                sqlx::raw_sql(r#"
+                    INSERT INTO interaction_observations(id,principal,root_id,root_run_id,first_route_id,status,started_at,last_active_at)
+                        VALUES('i','alice','i','r','route','failed',10,20);
+                    INSERT INTO inference_run_observations(id,interaction_id,ingress_protocol,route_id,status,debug_enabled,started_at,last_active_at,
+                        inferred_retry,grouping_reason,diagnostic_source_run_id,has_new_user,superseded_by,failure_json)
+                        VALUES('r','i','responses','route','superseded',FALSE,10,20,TRUE,'retry','p',TRUE,'child','{"code":"sample"}');
+                    INSERT INTO observation_events(sequence,occurred_at,interaction_id,run_id,kind) VALUES
+                        (0,10,'i','r','run_admitted'),(1,11,'i','r','model_thinking'),(2,12,'i','r','client_tool_result'),
+                        (3,13,'i','r','request_failed'),(4,14,'i','r','run_state_changed'),(5,15,'i','r','client_tool_result');
+                    INSERT INTO observation_blocks(sequence,interaction_id,run_id,model_turn_id,attempt_id,item_ordinal,channel,complete)
+                        VALUES(1,'i','r','turn','attempt',7,'thinking',FALSE);
+                    INSERT INTO content_scopes(id,principal) VALUES(99,'alice');
+                "#).execute(pool).await?;
+                let body = crate::storage_codec::encode(b"body".as_slice().into())?;
+                sqlx::query("INSERT INTO contents(id,scope_id,digest,format,raw_len,body) VALUES(99,99,$1,0,4,$2)")
+                    .bind(vec![0u8;32]).bind(body).execute(pool).await?;
+                sqlx::raw_sql("INSERT INTO observation_event_contents(sequence,ordinal,content_id) VALUES(1,0,99),(5,0,99);
+                    WITH RECURSIVE ids(n) AS (SELECT 0 UNION ALL SELECT n+1 FROM ids WHERE n < 404)
+                    INSERT INTO observation_tool_results(sequence,ordinal,tool_id,is_error,content_id)
+                    SELECT 2,n,'call',n=404,99 FROM ids;
+                    INSERT INTO observation_tool_results(sequence,ordinal,tool_id,is_error,content_id) VALUES(5,0,'conflict',FALSE,99);")
+                    .execute(pool).await?;
+                assert!($migrate(pool,None).await.is_err());
+                let done: i64 = sqlx::query_scalar("SELECT completed FROM observation_fact_cursor WHERE source=2").fetch_one(pool).await?;
+                assert!(done > 0 && done < 405);
+                let retained:i64 = sqlx::query_scalar("SELECT COUNT(*) FROM observation_tool_results").fetch_one(pool).await?;
+                assert_eq!(retained,406);
+                let copied:i64 = sqlx::query_scalar("SELECT COUNT(*) FROM observation_event_contents WHERE sequence=2").fetch_one(pool).await?;
+                assert_eq!(copied,done);
+                sqlx::query("DELETE FROM observation_event_contents WHERE sequence=5").execute(pool).await?;
+                // 只有普通引用、没有旧工具结果行的事件不会经过工具迁移循环。
+                sqlx::raw_sql("INSERT INTO observation_events(sequence,occurred_at,interaction_id,run_id,kind)
+                    VALUES(6,16,'i','r','client_tool_result');
+                    INSERT INTO observation_event_contents(sequence,ordinal,content_id) VALUES(6,0,99);")
+                    .execute(pool).await?;
+                let error = $migrate(pool,None).await.expect_err("invalid reference must block cutover");
+                assert!(format!("{error:#}").contains("sequence 6"), "{error:#}");
+                let retained:i64 = sqlx::query_scalar("SELECT COUNT(*) FROM observation_tool_results").fetch_one(pool).await?;
+                assert_eq!(retained,406);
+                sqlx::query("DELETE FROM observation_event_contents WHERE sequence=6").execute(pool).await?;
+                $migrate(pool,None).await?;
+                $migrate(pool,None).await?;
+                let refs:(i64,i64) = sqlx::query_as("SELECT COUNT(*), COUNT(CASE WHEN ordinal=404 AND is_error THEN 1 END)
+                    FROM observation_event_contents WHERE tool_id='call' AND sequence=2 AND content_id=99").fetch_one(pool).await?;
+                assert_eq!(refs,(405,1));
+                let block:(String,String,i64,bool) = sqlx::query_as("SELECT model_turn_id,attempt_id,item_ordinal,complete FROM observation_events WHERE sequence=1")
+                    .fetch_one(pool).await?;
+                assert_eq!(block,("turn".into(),"attempt".into(),7,false));
+                // 当前 Run 投影改变不应改写旧快照。
+                sqlx::query("UPDATE inference_run_observations SET status='completed',failure_json=NULL WHERE id='r'").execute(pool).await?;
+                let rows:Vec<Vec<u8>> = sqlx::query_scalar("SELECT attrs FROM observation_events WHERE sequence IN (0,3,4) ORDER BY sequence").fetch_all(pool).await?;
+                let payloads:Vec<serde_json::Value> = rows.iter().map(|bytes| -> anyhow::Result<_> {
+                    Ok(serde_json::from_slice(&crate::storage_codec::decode(bytes)?)?)
+                }).collect::<anyhow::Result<_>>()?;
+                assert_eq!(payloads, [serde_json::json!({"inferred_retry":true,"has_new_user":true,"grouping_reason":"retry","diagnostic_source_run_id":"p"}),
+                    serde_json::json!({"error":{"code":"sample"}}),serde_json::json!({"status":"superseded","superseded_by":"child"})]);
+                for sql in ["UPDATE observation_events SET kind='changed' WHERE sequence=0",
+                    "UPDATE observation_event_contents SET tool_id='different' WHERE sequence=2"] {
+                    let error=sqlx::query(sql).execute(pool).await.expect_err("committed facts must be immutable");
+                    assert!(error.to_string().contains("immutable"),"{error}");
+                }
+                sqlx::query("DELETE FROM interaction_observations WHERE id='i'").execute(pool).await?;
+                let refs:i64=sqlx::query_scalar("SELECT COUNT(*) FROM observation_event_contents").fetch_one(pool).await?;
+                assert_eq!(refs,0);
+                Ok(())
+            }
+        };
+    }
+    observation_fact_fixture!(sqlite_upgrade_facts, sqlx::SqlitePool, migrate_sqlite);
+    observation_fact_fixture!(postgres_upgrade_facts, sqlx::PgPool, migrate_postgres);
+
+    #[tokio::test]
+    async fn sqlite_observation_fact_upgrade_resumes_after_conflict() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let pool = sqlite_file_pool_through(directory.path(), 90).await;
+        sqlite_upgrade_facts(&pool).await
+    }
+
+    #[tokio::test]
+    async fn postgres_observation_fact_upgrade_resumes_after_conflict() -> anyhow::Result<()> {
+        let Some(url) = std::env::var("STRAVIA_TEST_POSTGRES_URL")
+            .ok()
+            .or_else(|| std::env::var("DB_URL").ok())
+        else {
+            return Ok(());
+        };
+        let isolated = crate::test_support::IsolatedPostgresSchema::connect_through(
+            &url,
+            "upgrade_facts",
+            90,
+            2,
+        )
+        .await?;
+        let result = tokio::spawn({
+            let pool = isolated.pool.clone();
+            async move { postgres_upgrade_facts(&pool).await }
+        })
+        .await;
+        isolated.close().await?;
+        result?
+    }
+
+    // 相同来源在独立提交、同一批和保存点回滚后必须给出完全相同的贡献。
+    // 两个请求共用 Provider、Key 和模型；第二次尝试覆盖同一桶，迟到用量含真零。
+    const USAGE_RUNS: &str = "
+        INSERT INTO interaction_observations(id,principal,api_key_id,api_key_name,root_id,root_run_id,first_route_id,status,started_at,last_active_at)
+          VALUES('i1','p','k','Key','i1','r1','m','running',899990,899990),('i2','p','k','Key','i2','r2','m','running',899991,899991);
+        INSERT INTO inference_run_observations(id,interaction_id,ingress_protocol,route_id,status,debug_enabled,started_at,last_active_at)
+          VALUES('r1','i1','responses','m','running',FALSE,899990,899990),('r2','i2','responses','m','running',FALSE,899991,899991);
+        UPDATE interaction_observations SET project_id='p', project_name='Project' WHERE id='i2';";
+    const USAGE_STARTS: &str = "
+        INSERT INTO model_turn_observations(id,run_id,interaction_id,route_id,model_display_name,api_key_id,api_key_name,status,started_at,last_event_sequence)
+          VALUES('t1','r1','i1','m','model','k','Key','running',899992,1),('t2','r2','i2','m','renamed','k','New Key','running',899993,2);
+        INSERT INTO target_attempt_observations(id,model_turn_id,run_id,interaction_id,target_id,provider_id,provider_name,upstream_model,protocol,status,started_at,last_event_sequence)
+          VALUES('a1','t1','r1','i1','target','provider','Provider','model','responses','running',899994,3),
+                ('a2','t2','r2','i2','target','provider','New Provider','model','responses','running',899996,4);
+        SAVEPOINT abandoned;
+        UPDATE target_attempt_observations SET status='completed',output_tokens=999,finished_at=900001 WHERE id='a2';
+        ROLLBACK TO SAVEPOINT abandoned;
+        RELEASE SAVEPOINT abandoned;";
+    const USAGE_RETRY: &str = "
+        UPDATE target_attempt_observations SET status='failed',error_source='upstream',duration_ms=2,finished_at=899996 WHERE id='a1';
+        INSERT INTO target_attempt_observations(id,model_turn_id,run_id,interaction_id,target_id,provider_id,provider_name,upstream_model,protocol,status,started_at,last_event_sequence)
+          VALUES('a3','t1','r1','i1','target','provider','Provider','model','responses','running',900001,5);
+        UPDATE target_attempt_observations SET status='completed',finished_at=900012,duration_ms=16,usage_recorded=TRUE,
+          input_tokens=10,output_tokens=8,cache_read_tokens=0,billing_state='charged',billing_usd_nanos=100 WHERE id='a2';
+        UPDATE target_attempt_observations SET status='completed',finished_at=900015,duration_ms=14,usage_recorded=TRUE,
+          input_tokens=5,cache_read_tokens=1,output_tokens=0 WHERE id='a3';
+        UPDATE model_turn_observations SET finished_at=900016,status='completed';
+        UPDATE inference_run_observations SET finished_at=900017,status='completed';
+        UPDATE target_attempt_observations SET output_tokens=0,cache_write_tokens=3 WHERE id='a2';";
+
+    macro_rules! usage_batch_fixture {
+        ($name:ident, $pool:ty, $migrate:ident) => {
+            async fn $name(pool: &$pool) -> anyhow::Result<()> {
+                sqlx::query("INSERT INTO api_keys(id,token,name) VALUES('k','test','Key')").execute(pool).await?;
+                let mut initial=pool.begin().await?;
+                for sql in [USAGE_RUNS, USAGE_STARTS, USAGE_RETRY] {
+                    sqlx::raw_sql(sql).execute(&mut *initial).await?;
+                }
+                initial.commit().await?;
+                sqlx::raw_sql("CREATE TABLE expected_checkpoints AS SELECT * FROM stats_usage_checkpoints;
+                    CREATE TABLE expected_buckets AS SELECT * FROM stats_usage_buckets;").execute(pool).await?;
+                $migrate(pool,None).await?;
+                for phase in ["upgrade", "immediate", "batched"] {
+                    if phase != "upgrade" {
+                        let mut tx = pool.begin().await?;
+                        sqlx::raw_sql("DELETE FROM interaction_observations; DELETE FROM stats_usage_buckets;
+                            DELETE FROM api_key_spend;").execute(&mut *tx).await?;
+                        if phase == "batched" {
+                            sqlx::query("INSERT INTO stats_usage_batch(id) VALUES(1)").execute(&mut *tx).await?;
+                        }
+                        for sql in [USAGE_RUNS, USAGE_STARTS, USAGE_RETRY] {
+                            sqlx::raw_sql(sql).execute(&mut *tx).await?;
+                        }
+                        let charged: i64 = sqlx::query_scalar("SELECT spent_usd_unconverted_nanos FROM api_key_spend WHERE api_key_id='k'")
+                            .fetch_one(&mut *tx).await?;
+                        assert_eq!(charged, 100, "spend must be visible before projecting stats");
+                        if phase == "batched" {
+                            sqlx::query("DELETE FROM stats_usage_batch WHERE id=1").execute(&mut *tx).await?;
+                        }
+                        tx.commit().await?;
+                    }
+                    for query in [
+                        "SELECT COUNT(*) FROM (SELECT * FROM stats_usage_checkpoints EXCEPT SELECT * FROM expected_checkpoints) diff",
+                        "SELECT COUNT(*) FROM (SELECT * FROM expected_checkpoints EXCEPT SELECT * FROM stats_usage_checkpoints) diff",
+                        "SELECT COUNT(*) FROM (SELECT * FROM stats_usage_buckets EXCEPT SELECT * FROM expected_buckets) diff",
+                        "SELECT COUNT(*) FROM (SELECT * FROM expected_buckets EXCEPT SELECT * FROM stats_usage_buckets) diff",
+                        "SELECT COUNT(*) FROM stats_usage_batch_sources",
+                    ] {
+                        let diff:i64=sqlx::query_scalar(query).fetch_one(pool).await?;
+                        assert_eq!(diff,0,"{phase}: {query}");
+                    }
+                }
+                // 误提前提交时，延迟外键必须阻止半批状态逃出写事务。
+                let mut tx=pool.begin().await?;
+                sqlx::query("INSERT INTO stats_usage_batch(id) VALUES(1)").execute(&mut *tx).await?;
+                sqlx::query("UPDATE target_attempt_observations SET output_tokens=42 WHERE id='a2'").execute(&mut *tx).await?;
+                let failed=tx.commit().await.expect_err("unsettled usage batch must not commit");
+                assert!(failed.as_database_error().is_some_and(|error| error.is_foreign_key_violation()),"{failed}");
+                let output:i64 = sqlx::query_scalar("SELECT output_tokens FROM target_attempt_observations WHERE id='a2'").fetch_one(pool).await?;
+                assert_eq!(output,0);
+
+                // 准入已提交且尚无后端；中断通知可能先于首试到达，不能重复增加后端请求。
+                let mut tx = pool.begin().await?;
+                sqlx::raw_sql("DELETE FROM interaction_observations; DELETE FROM stats_usage_buckets;").execute(&mut *tx).await?;
+                sqlx::raw_sql(USAGE_RUNS).execute(&mut *tx).await?;
+                sqlx::raw_sql("INSERT INTO stats_usage_batch(id) VALUES(1);
+                    UPDATE inference_run_observations SET terminal_reason='user_interrupted' WHERE id='r1';").execute(&mut *tx).await?;
+                sqlx::raw_sql(USAGE_STARTS).execute(&mut *tx).await?;
+                sqlx::query("DELETE FROM stats_usage_batch WHERE id=1").execute(&mut *tx).await?;
+                let requests: i64 = sqlx::query_scalar("SELECT request_count FROM stats_usage_buckets WHERE scope='provider' AND identity='provider'")
+                    .fetch_one(&mut *tx).await?;
+                assert_eq!(requests, 2);
+
+                // 第一个来源的迟到修订改回旧值，净差额为零，但最后一次写入仍决定名称。
+                sqlx::raw_sql("UPDATE target_attempt_observations SET status='completed',output_tokens=7,finished_at=900008 WHERE id='a1';
+                    UPDATE target_attempt_observations SET status='completed',output_tokens=8,finished_at=900009 WHERE id='a2';
+                    INSERT INTO stats_usage_batch(id) VALUES(1);
+                    UPDATE target_attempt_observations SET output_tokens=9 WHERE id='a1';
+                    UPDATE target_attempt_observations SET output_tokens=7 WHERE id='a1';
+                    DELETE FROM stats_usage_batch WHERE id=1;").execute(&mut *tx).await?;
+                let last: (String, i64) = sqlx::query_as("SELECT label,output_tokens_sum FROM stats_usage_buckets WHERE scope='provider' AND identity='provider'")
+                    .fetch_one(&mut *tx).await?;
+                assert_eq!(last, ("Provider".into(), 15));
+
+                // Run 先结束，之后才报告缺口；后续缺口刷新前不能追溯改写收尾时可见的证据。
+                sqlx::raw_sql("INSERT INTO stats_usage_batch(id) VALUES(1);
+                    UPDATE inference_run_observations SET status='completed',finished_at=900015 WHERE id='r2';
+                    UPDATE interaction_observations SET observation_gap=TRUE WHERE id='i2';
+                    DELETE FROM stats_usage_batch WHERE id=1;").execute(&mut *tx).await?;
+                let known: i64 = sqlx::query_scalar("SELECT recovery_known_request_count FROM stats_usage_checkpoints WHERE source_id='r2' AND scope='project'")
+                    .fetch_one(&mut *tx).await?;
+                assert_eq!(known, 1);
+                tx.rollback().await?;
+                Ok(())
+            }
+        };
+    }
+    usage_batch_fixture!(sqlite_batch_projection, sqlx::SqlitePool, migrate_sqlite);
+    usage_batch_fixture!(postgres_batch_projection, sqlx::PgPool, migrate_postgres);
+
+    #[tokio::test]
+    async fn sqlite_usage_batch_matches_pre_upgrade_and_rejects_partial_commit()
+    -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let pool = sqlite_file_pool_through(directory.path(), 92).await;
+        sqlite_batch_projection(&pool).await
+    }
+
+    #[tokio::test]
+    async fn postgres_usage_batch_matches_pre_upgrade_and_rejects_partial_commit()
+    -> anyhow::Result<()> {
+        let Some(url) = std::env::var("STRAVIA_TEST_POSTGRES_URL")
+            .ok()
+            .or_else(|| std::env::var("DB_URL").ok())
+        else {
+            return Ok(());
+        };
+        let isolated = crate::test_support::IsolatedPostgresSchema::connect_through(
+            &url,
+            "batch_usage",
+            92,
+            2,
+        )
+        .await?;
+        let result = tokio::spawn({
+            let pool = isolated.pool.clone();
+            async move { postgres_batch_projection(&pool).await }
+        })
+        .await;
+        isolated.close().await?;
+        result?
+    }
+
+    macro_rules! usage_pair_fixture {
+        ($test:ident, $pool:ty, $migrate:ident) => {
+            async fn $test(pool: &$pool) -> anyhow::Result<()> {
+                // Cross the row boundary; the unpaired key must not be assigned to either project.
+                sqlx::query("WITH RECURSIVE ids(n) AS (
+                    SELECT 1 UNION ALL SELECT n + 1 FROM ids WHERE n < 514
+                ) INSERT INTO stats_usage_checkpoints
+                    (source_kind,source_id,scope,identity,bucket_start,label,request_count,last_used_at,billing_custom_nanos)
+                SELECT CASE WHEN n <= 512 THEN 'attempt' ELSE 'turn' END,
+                       CAST(n AS TEXT), scope,
+                       CASE WHEN scope='api_key' THEN 'shared' WHEN n<=512 THEN 'first' ELSE 'second' END,
+                       0, 'label', 1, 1, 25
+                FROM ids CROSS JOIN (SELECT 'api_key' AS scope UNION ALL SELECT 'project') AS scopes
+                WHERE scope='api_key' OR n<514").execute(pool).await?;
+                $migrate(pool,None).await?;
+                let rows: Vec<(String,i64,i64)> = sqlx::query_as("SELECT scope,request_count,billing_custom_nanos
+                    FROM stats_usage_buckets WHERE identity='shared' ORDER BY scope").fetch_all(pool).await?;
+                assert_eq!(rows, [
+                    ("api_key".into(),514,12850),
+                    ("project_api_key:first".into(),512,12800),
+                    ("project_api_key:second".into(),1,25),
+                ]);
+                Ok(())
+            }
+        };
+    }
+    usage_pair_fixture!(sqlite_usage_pairs, sqlx::SqlitePool, migrate_sqlite);
+    usage_pair_fixture!(postgres_usage_pairs, sqlx::PgPool, migrate_postgres);
+
+    #[tokio::test]
+    async fn sqlite_project_usage_pairs_only_retained_facts() -> anyhow::Result<()> {
+        sqlite_usage_pairs(&sqlite_pool_through(87).await).await
+    }
+
+    #[tokio::test]
+    async fn postgres_project_usage_pairs_only_retained_facts_when_configured() -> anyhow::Result<()>
+    {
+        let Some(url) = std::env::var("STRAVIA_TEST_POSTGRES_URL")
+            .ok()
+            .or_else(|| std::env::var("DB_URL").ok())
+            .or_else(|| std::env::var("DATABASE_URL").ok())
+        else {
+            return Ok(());
+        };
+        let isolated = crate::test_support::IsolatedPostgresSchema::connect_through(
+            &url,
+            "project_usage",
+            87,
+            2,
+        )
+        .await?;
+        let result = tokio::spawn({
+            let pool = isolated.pool.clone();
+            async move { postgres_usage_pairs(&pool).await }
+        })
+        .await;
+        isolated.close().await?;
+        result?
+    }
+
+    #[tokio::test]
+    async fn sqlite_project_usage_resumes_after_failed_batch() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let pool = sqlite_file_pool_through(directory.path(), 87).await;
+        sqlx::raw_sql("INSERT INTO stats_usage_checkpoints(source_kind, source_id, scope, identity, bucket_start, label, request_count, last_used_at)
+            SELECT 'turn', id, scope, identity, 0, CASE WHEN id='a' THEN hex(zeroblob(600000)) ELSE 'key' END, 1, 1
+            FROM (SELECT 'a' id UNION ALL SELECT 'b' UNION ALL SELECT 'c') ids
+            CROSS JOIN (SELECT 'api_key' scope,'key' identity UNION ALL SELECT 'project','original') scopes;
+            CREATE TRIGGER reject_tail BEFORE INSERT ON stats_usage_checkpoints WHEN NEW.source_id='c' AND NEW.scope='project_api_key:original'
+            BEGIN SELECT RAISE(ABORT, 'interrupted'); END;").execute(&pool).await?;
+        let run = || async {
+            let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let observed = events.clone();
+            let result = crate::startup_progress::observe_startup(
+                move |event| {
+                    if event.phase == "project_key_usage" && event.total == Some(3) {
+                        observed.lock().unwrap().push(event.completed);
+                    }
+                },
+                migrate_sqlite(&pool, None),
+            )
+            .await;
+            (result, events)
+        };
+        let (failed, events) = run().await;
+        assert!(failed.is_err());
+        assert_eq!(*events.lock().unwrap(), [0, 1]);
+        let count =
+            "SELECT request_count FROM stats_usage_buckets WHERE scope='project_api_key:original'";
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(count).fetch_one(&pool).await?,
+            1
+        );
+        sqlx::query("DROP TRIGGER reject_tail")
+            .execute(&pool)
+            .await?;
+        let (result, events) = run().await;
+        result?;
+        assert_eq!(*events.lock().unwrap(), [1, 3]);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(count).fetch_one(&pool).await?,
+            3
+        );
+        let (result, events) = run().await;
+        result?;
+        assert!(events.lock().unwrap().is_empty());
+        Ok(())
     }
 
     #[tokio::test]
@@ -2040,15 +2659,15 @@ mod tests {
             .execute(&pool)
             .await
             .expect("insert relying on column defaults");
-        let (enabled, mcp, injections): (bool, bool, String) = sqlx::query_as(
-            "SELECT is_enabled, mcp_access_enabled, transparent_injections FROM api_keys WHERE id = 'k'",
+        let (enabled, ti_enabled, project_id): (bool, bool, String) = sqlx::query_as(
+            "SELECT is_enabled, transparent_injection_enabled, project_id FROM api_keys WHERE id = 'k'",
         )
         .fetch_one(&pool)
         .await
         .expect("defaults materialized");
         assert!(enabled);
-        assert!(!mcp);
-        assert_eq!(injections, "[]");
+        assert!(!ti_enabled);
+        assert_eq!(project_id, "default");
 
         let provider_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM web_providers")
             .fetch_one(&pool)
@@ -6042,5 +6661,1188 @@ mod tests {
         .await;
         isolated.close().await.unwrap();
         result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sqlite_v79_to_v80_creates_projects_default_and_backfills_api_keys() {
+        let pool = sqlite_pool_through(79).await;
+
+        sqlx::query(
+            "INSERT INTO api_keys(id, token, name) VALUES ('k1', 'sk-legacy-1', 'Legacy Key')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        migrate_sqlite(&pool, None).await.unwrap();
+        migrate_sqlite(&pool, None).await.unwrap();
+
+        let default_project: (String, String, bool, bool, bool, String) = sqlx::query_as(
+            "SELECT id, name, is_default, is_enabled, allow_all_models, feature_overrides_json FROM projects WHERE is_default = 1",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            default_project,
+            (
+                "default".to_string(),
+                "Default".to_string(),
+                true,
+                true,
+                true,
+                "{}".to_string()
+            )
+        );
+
+        let key_project_id: String =
+            sqlx::query_scalar("SELECT project_id FROM api_keys WHERE id = 'k1'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(key_project_id, "default");
+
+        // Partial unique index forbids a second default project.
+        let dup_default = sqlx::query(
+            "INSERT INTO projects(id, name, is_default) VALUES ('p2', 'Second Default', 1)",
+        )
+        .execute(&pool)
+        .await;
+        assert!(dup_default.is_err());
+
+        // Boolean trigger rejects non-0/1 integers on projects.
+        let bad_bool =
+            sqlx::query("INSERT INTO projects(id, name, is_enabled) VALUES ('p3', 'Bad Bool', 2)")
+                .execute(&pool)
+                .await;
+        assert!(bad_bool.is_err());
+
+        // Foreign key ON DELETE RESTRICT blocks deleting a project referenced by an API key.
+        sqlx::query("PRAGMA foreign_keys = ON")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let delete_referenced = sqlx::query("DELETE FROM projects WHERE id = 'default'")
+            .execute(&pool)
+            .await;
+        assert!(delete_referenced.is_err());
+    }
+
+    #[tokio::test]
+    async fn postgres_v79_to_v80_creates_projects_default_and_backfills_api_keys_when_configured() {
+        let Some(url) = std::env::var("STRAVIA_TEST_POSTGRES_URL")
+            .ok()
+            .or_else(|| std::env::var("DB_URL").ok())
+            .or_else(|| std::env::var("DATABASE_URL").ok())
+        else {
+            return;
+        };
+        let isolated = crate::test_support::IsolatedPostgresSchema::connect_through(
+            &url,
+            "projects_core_v80",
+            79,
+            2,
+        )
+        .await
+        .unwrap();
+
+        let result = tokio::spawn({
+            let pool = isolated.pool.clone();
+            async move {
+                sqlx::query("INSERT INTO api_keys(id, token, name) VALUES ('k1', 'sk-legacy-1', 'Legacy Key')")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+
+                migrate_postgres(&pool, None).await.unwrap();
+                migrate_postgres(&pool, None).await.unwrap();
+
+                let default_project: (String, String, bool, bool, bool, serde_json::Value) = sqlx::query_as(
+                    "SELECT id, name, is_default, is_enabled, allow_all_models, feature_overrides_json FROM projects WHERE is_default = TRUE",
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                assert_eq!(
+                    default_project,
+                    (
+                        "default".to_string(),
+                        "Default".to_string(),
+                        true,
+                        true,
+                        true,
+                        serde_json::json!({})
+                    )
+                );
+
+                let key_project_id: String =
+                    sqlx::query_scalar("SELECT project_id FROM api_keys WHERE id = 'k1'")
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap();
+                assert_eq!(key_project_id, "default");
+
+                let dup_default = sqlx::query(
+                    "INSERT INTO projects(id, name, is_default) VALUES ('p2', 'Second Default', TRUE)",
+                )
+                .execute(&pool)
+                .await;
+                assert!(dup_default.is_err());
+
+                let delete_referenced = sqlx::query("DELETE FROM projects WHERE id = 'default'")
+                    .execute(&pool)
+                    .await;
+                assert!(delete_referenced.is_err());
+            }
+        })
+        .await;
+        isolated.close().await.unwrap();
+        result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sqlite_v80_to_v81_credits_project_spend_and_isolates_key_rebind() {
+        let pool = sqlite_pool_through(80).await;
+        migrate_sqlite(&pool, None).await.unwrap();
+        migrate_sqlite(&pool, None).await.unwrap();
+
+        sqlx::query("INSERT INTO projects(id, name) VALUES ('proj-a', 'Project A'), ('proj-b', 'Project B')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO api_keys(id, token, name, project_id) VALUES ('k1', 'sk-k1', 'Key 1', 'proj-a')")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let now = 1_770_000_000_000_i64;
+        sqlx::query(
+            "INSERT INTO interaction_observations
+             (id,principal,api_key_id,api_key_name,root_id,root_run_id,first_route_id,status,started_at,last_active_at)
+             VALUES ('ix-1','k1','k1','Key 1','ix-1','run-1','route-1','completed',?,?)",
+        )
+        .bind(now)
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO inference_run_observations
+             (id,interaction_id,ingress_protocol,route_id,status,debug_enabled,started_at,last_active_at,finished_at,last_event_sequence)
+             VALUES ('run-1','ix-1','responses','route-1','completed',0,?,?,?,0)",
+        )
+        .bind(now)
+        .bind(now)
+        .bind(now + 100)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO model_turn_observations
+             (id,run_id,interaction_id,route_id,model_display_name,api_key_id,api_key_name,status,started_at,finished_at,last_event_sequence)
+             VALUES ('turn-1','run-1','ix-1','route-1','Route One','k1','Key 1','completed',?,?,0),
+                    ('turn-2','run-1','ix-1','route-1','Route One','k1','Key 1','completed',?,?,0),
+                    ('turn-3','run-1','ix-1','route-1','Route One','k1','Key 1','completed',?,?,0)",
+        )
+        .bind(now)
+        .bind(now + 10)
+        .bind(now + 10)
+        .bind(now + 20)
+        .bind(now + 20)
+        .bind(now + 30)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // 1. Charged on INSERT credits both api_key_spend and proj-a project_spend.
+        sqlx::query(
+            "INSERT INTO target_attempt_observations
+             (id,model_turn_id,run_id,interaction_id,target_id,provider_id,provider_name,upstream_model,protocol,status,started_at,finished_at,duration_ms,last_event_sequence,billing_state,billing_usd_nanos)
+             VALUES ('att-1','turn-1','run-1','ix-1','t1','p1','P1','gpt-4o','openai_chat','completed',?,?,10,0,'charged',500)",
+        )
+        .bind(now)
+        .bind(now + 10)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // 2. Charged on UPDATE OF billing_state credits both api_key_spend and proj-a project_spend.
+        sqlx::query(
+            "INSERT INTO target_attempt_observations
+             (id,model_turn_id,run_id,interaction_id,target_id,provider_id,provider_name,upstream_model,protocol,status,started_at,finished_at,duration_ms,last_event_sequence,billing_state,billing_usd_nanos)
+             VALUES ('att-2','turn-2','run-1','ix-1','t1','p1','P1','gpt-4o','openai_chat','completed',?,?,10,0,'pending',300)",
+        )
+        .bind(now + 10)
+        .bind(now + 20)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE target_attempt_observations SET billing_state = 'charged' WHERE id = 'att-2'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // 3. Reassign key k1 from proj-a to proj-b, then charge att-3:
+        //    proj-a keeps 800, proj-b gets 250, k1 has 1050.
+        sqlx::query("UPDATE api_keys SET project_id = 'proj-b' WHERE id = 'k1'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO target_attempt_observations
+             (id,model_turn_id,run_id,interaction_id,target_id,provider_id,provider_name,upstream_model,protocol,status,started_at,finished_at,duration_ms,last_event_sequence,billing_state,billing_usd_nanos)
+             VALUES ('att-3','turn-3','run-1','ix-1','t1','p1','P1','gpt-4o','openai_chat','completed',?,?,10,0,'charged',250)",
+        )
+        .bind(now + 20)
+        .bind(now + 30)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let key_spend: i64 = sqlx::query_scalar(
+            "SELECT spent_usd_unconverted_nanos FROM api_key_spend WHERE api_key_id = 'k1'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let proj_a_spend: i64 = sqlx::query_scalar(
+            "SELECT spent_usd_unconverted_nanos FROM project_spend WHERE project_id = 'proj-a'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let proj_b_spend: i64 = sqlx::query_scalar(
+            "SELECT spent_usd_unconverted_nanos FROM project_spend WHERE project_id = 'proj-b'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        assert_eq!(key_spend, 1050);
+        assert_eq!(proj_a_spend, 800);
+        assert_eq!(proj_b_spend, 250);
+    }
+
+    #[tokio::test]
+    async fn postgres_v80_to_v81_credits_project_spend_and_isolates_key_rebind_when_configured() {
+        let Some(url) = std::env::var("STRAVIA_TEST_POSTGRES_URL")
+            .ok()
+            .or_else(|| std::env::var("DB_URL").ok())
+            .or_else(|| std::env::var("DATABASE_URL").ok())
+        else {
+            return;
+        };
+        let isolated = crate::test_support::IsolatedPostgresSchema::connect_through(
+            &url,
+            "project_spend_triggers_v81",
+            80,
+            2,
+        )
+        .await
+        .unwrap();
+
+        let result = tokio::spawn({
+            let pool = isolated.pool.clone();
+            async move {
+                migrate_postgres(&pool, None).await.unwrap();
+                migrate_postgres(&pool, None).await.unwrap();
+
+                sqlx::query("INSERT INTO projects(id, name) VALUES ('proj-a', 'Project A'), ('proj-b', 'Project B')")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                sqlx::query("INSERT INTO api_keys(id, token, name, project_id) VALUES ('k1', 'sk-k1', 'Key 1', 'proj-a')")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+
+                let now = 1_770_000_000_000_i64;
+                sqlx::query(
+                    "INSERT INTO interaction_observations
+                     (id,principal,api_key_id,api_key_name,root_id,root_run_id,first_route_id,status,started_at,last_active_at)
+                     VALUES ('ix-1','k1','k1','Key 1','ix-1','run-1','route-1','completed',$1,$2)",
+                )
+                .bind(now)
+                .bind(now)
+                .execute(&pool)
+                .await
+                .unwrap();
+                sqlx::query(
+                    "INSERT INTO inference_run_observations
+                     (id,interaction_id,ingress_protocol,route_id,status,debug_enabled,started_at,last_active_at,finished_at,last_event_sequence)
+                     VALUES ('run-1','ix-1','responses','route-1','completed',FALSE,$1,$2,$3,0)",
+                )
+                .bind(now)
+                .bind(now)
+                .bind(now + 100)
+                .execute(&pool)
+                .await
+                .unwrap();
+                sqlx::query(
+                    "INSERT INTO model_turn_observations
+                     (id,run_id,interaction_id,route_id,model_display_name,api_key_id,api_key_name,status,started_at,finished_at,last_event_sequence)
+                     VALUES ('turn-1','run-1','ix-1','route-1','Route One','k1','Key 1','completed',$1,$2,0),
+                            ('turn-2','run-1','ix-1','route-1','Route One','k1','Key 1','completed',$3,$4,0),
+                            ('turn-3','run-1','ix-1','route-1','Route One','k1','Key 1','completed',$5,$6,0)",
+                )
+                .bind(now)
+                .bind(now + 10)
+                .bind(now + 10)
+                .bind(now + 20)
+                .bind(now + 20)
+                .bind(now + 30)
+                .execute(&pool)
+                .await
+                .unwrap();
+
+                sqlx::query(
+                    "INSERT INTO target_attempt_observations
+                     (id,model_turn_id,run_id,interaction_id,target_id,provider_id,provider_name,upstream_model,protocol,status,started_at,finished_at,duration_ms,last_event_sequence,billing_state,billing_usd_nanos)
+                     VALUES ('att-1','turn-1','run-1','ix-1','t1','p1','P1','gpt-4o','openai_chat','completed',$1,$2,10,0,'charged',500)",
+                )
+                .bind(now)
+                .bind(now + 10)
+                .execute(&pool)
+                .await
+                .unwrap();
+
+                sqlx::query(
+                    "INSERT INTO target_attempt_observations
+                     (id,model_turn_id,run_id,interaction_id,target_id,provider_id,provider_name,upstream_model,protocol,status,started_at,finished_at,duration_ms,last_event_sequence,billing_state,billing_usd_nanos)
+                     VALUES ('att-2','turn-2','run-1','ix-1','t1','p1','P1','gpt-4o','openai_chat','completed',$1,$2,10,0,'pending',300)",
+                )
+                .bind(now + 10)
+                .bind(now + 20)
+                .execute(&pool)
+                .await
+                .unwrap();
+                sqlx::query("UPDATE target_attempt_observations SET billing_state = 'charged' WHERE id = 'att-2'")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+
+                sqlx::query("UPDATE api_keys SET project_id = 'proj-b' WHERE id = 'k1'")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                sqlx::query(
+                    "INSERT INTO target_attempt_observations
+                     (id,model_turn_id,run_id,interaction_id,target_id,provider_id,provider_name,upstream_model,protocol,status,started_at,finished_at,duration_ms,last_event_sequence,billing_state,billing_usd_nanos)
+                     VALUES ('att-3','turn-3','run-1','ix-1','t1','p1','P1','gpt-4o','openai_chat','completed',$1,$2,10,0,'charged',250)",
+                )
+                .bind(now + 20)
+                .bind(now + 30)
+                .execute(&pool)
+                .await
+                .unwrap();
+
+                let key_spend: i64 = sqlx::query_scalar(
+                    "SELECT spent_usd_unconverted_nanos FROM api_key_spend WHERE api_key_id = 'k1'",
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                let proj_a_spend: i64 = sqlx::query_scalar(
+                    "SELECT spent_usd_unconverted_nanos FROM project_spend WHERE project_id = 'proj-a'",
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                let proj_b_spend: i64 = sqlx::query_scalar(
+                    "SELECT spent_usd_unconverted_nanos FROM project_spend WHERE project_id = 'proj-b'",
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+
+                assert_eq!(key_spend, 1050);
+                assert_eq!(proj_a_spend, 800);
+                assert_eq!(proj_b_spend, 250);
+            }
+        })
+        .await;
+        isolated.close().await.unwrap();
+        result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sqlite_v80_to_v82_adds_project_id_to_credential_custom_rules_and_cascades_on_project_delete()
+     {
+        let pool = sqlite_pool_through(80).await;
+
+        sqlx::query(
+            "INSERT INTO credential_custom_rules(id, name, description, enabled, spec, created_at, updated_at)
+             VALUES ('custom.global1', 'Global Rule', 'desc', 1, '{\"mode\":\"simple\",\"text\":\"secret-global\"}', 100, 100)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        migrate_sqlite(&pool, None).await.unwrap();
+        migrate_sqlite(&pool, None).await.unwrap();
+
+        let global_project_id: Option<String> = sqlx::query_scalar(
+            "SELECT project_id FROM credential_custom_rules WHERE id = 'custom.global1'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(global_project_id, None);
+
+        sqlx::query("INSERT INTO projects(id, name) VALUES ('proj-redaction', 'Redaction Proj')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO credential_custom_rules(id, project_id, name, description, enabled, spec, created_at, updated_at)
+             VALUES ('custom.proj1', 'proj-redaction', 'Project Rule', '', 1, '{\"mode\":\"simple\",\"text\":\"secret-proj\"}', 200, 200)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query("PRAGMA foreign_keys = ON")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let invalid_fk = sqlx::query(
+            "INSERT INTO credential_custom_rules(id, project_id, name, description, enabled, spec, created_at, updated_at)
+             VALUES ('custom.bad', 'no-such-project', 'Bad', '', 1, '{\"mode\":\"simple\",\"text\":\"x\"}', 200, 200)",
+        )
+        .execute(&pool)
+        .await;
+        assert!(invalid_fk.is_err());
+
+        sqlx::query("DELETE FROM projects WHERE id = 'proj-redaction'")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let remaining: Vec<(String, Option<String>)> =
+            sqlx::query_as("SELECT id, project_id FROM credential_custom_rules ORDER BY id")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(remaining, vec![("custom.global1".to_string(), None)]);
+    }
+
+    #[tokio::test]
+    async fn postgres_v80_to_v82_adds_project_id_to_credential_custom_rules_and_cascades_on_project_delete_when_configured()
+     {
+        let Some(url) = std::env::var("STRAVIA_TEST_POSTGRES_URL")
+            .ok()
+            .or_else(|| std::env::var("DB_URL").ok())
+            .or_else(|| std::env::var("DATABASE_URL").ok())
+        else {
+            return;
+        };
+        let isolated = crate::test_support::IsolatedPostgresSchema::connect_through(
+            &url,
+            "project_redaction_v82",
+            80,
+            2,
+        )
+        .await
+        .unwrap();
+
+        let result = tokio::spawn({
+            let pool = isolated.pool.clone();
+            async move {
+                sqlx::query(
+                    "INSERT INTO credential_custom_rules(id, name, description, enabled, spec, created_at, updated_at)
+                     VALUES ('custom.global1', 'Global Rule', 'desc', TRUE, '{\"mode\":\"simple\",\"text\":\"secret-global\"}', 100, 100)",
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+
+                migrate_postgres(&pool, None).await.unwrap();
+                migrate_postgres(&pool, None).await.unwrap();
+
+                let global_project_id: Option<String> = sqlx::query_scalar(
+                    "SELECT project_id FROM credential_custom_rules WHERE id = 'custom.global1'",
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                assert_eq!(global_project_id, None);
+
+                sqlx::query("INSERT INTO projects(id, name) VALUES ('proj-redaction', 'Redaction Proj')")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                sqlx::query(
+                    "INSERT INTO credential_custom_rules(id, project_id, name, description, enabled, spec, created_at, updated_at)
+                     VALUES ('custom.proj1', 'proj-redaction', 'Project Rule', '', TRUE, '{\"mode\":\"simple\",\"text\":\"secret-proj\"}', 200, 200)",
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+
+                let invalid_fk = sqlx::query(
+                    "INSERT INTO credential_custom_rules(id, project_id, name, description, enabled, spec, created_at, updated_at)
+                     VALUES ('custom.bad', 'no-such-project', 'Bad', '', TRUE, '{\"mode\":\"simple\",\"text\":\"x\"}', 200, 200)",
+                )
+                .execute(&pool)
+                .await;
+                assert!(invalid_fk.is_err());
+
+                sqlx::query("DELETE FROM projects WHERE id = 'proj-redaction'")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+
+                let remaining: Vec<(String, Option<String>)> = sqlx::query_as(
+                    "SELECT id, project_id FROM credential_custom_rules ORDER BY id",
+                )
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+                assert_eq!(remaining, vec![("custom.global1".to_string(), None)]);
+            }
+        })
+        .await;
+        isolated.close().await.unwrap();
+        result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sqlite_v79_to_latest_stage_a_clusters_legacy_api_keys_and_drops_legacy_contract() {
+        let pool = sqlite_pool_through(79).await;
+
+        for (id, model_id, display_name) in [
+            ("route-1", "gpt-5", "GPT-5"),
+            ("route-2", "claude-4", "Claude 4"),
+            ("route-3", "gemini-2.5", "Gemini 2.5"),
+        ] {
+            sqlx::query("INSERT INTO models (id, model_id, display_name) VALUES (?, ?, ?)")
+                .bind(id)
+                .bind(model_id)
+                .bind(display_name)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+
+        // 1. Default unrestricted, TI disabled -> stays in Default project
+        sqlx::query(
+            "INSERT INTO api_keys (id, token, name, allow_all_models, transparent_injection_enabled, transparent_injections, mcp_access_enabled)
+             VALUES ('k-default', 'sk-default', 'Default Key', 1, 0, '[]', 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // 2. Default unrestricted, TI enabled with standard 3 capabilities -> stays in Default project
+        sqlx::query(
+            "INSERT INTO api_keys (id, token, name, allow_all_models, transparent_injection_enabled, transparent_injections, mcp_access_enabled)
+             VALUES ('k-default-ti', 'sk-default-ti', 'Default TI Key', 1, 1, '[\"web_search\",\"media_understanding\",\"media_generation\"]', 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // 3. Single-key restricted + partial TI -> own project named 'Solo App'
+        sqlx::query(
+            "INSERT INTO api_keys (id, token, name, allow_all_models, transparent_injection_enabled, transparent_injections, mcp_access_enabled)
+             VALUES ('k-solo', 'sk-solo', 'Solo App', 0, 1, '[\"web_search\"]', 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO api_key_models (api_key_id, model_id) VALUES ('k-solo', 'route-1')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // 4 & 5. Two keys with identical fingerprint (route-1 + route-2, all TI incl history_recall) -> shared 'Migrated Project #1'
+        for (id, tok, name) in [
+            ("k-cluster-1", "sk-cluster-1", "Cluster One"),
+            ("k-cluster-2", "sk-cluster-2", "Cluster Two"),
+        ] {
+            sqlx::query(
+                "INSERT INTO api_keys (id, token, name, allow_all_models, transparent_injection_enabled, transparent_injections, mcp_access_enabled)
+                 VALUES (?, ?, ?, 0, 1, '[\"web_search\",\"media_understanding\",\"media_generation\",\"history_recall\"]', 1)",
+            )
+            .bind(id)
+            .bind(tok)
+            .bind(name)
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query("INSERT INTO api_key_models (api_key_id, model_id) VALUES (?, 'route-2')")
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO api_key_models (api_key_id, model_id) VALUES (?, 'route-1')")
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+
+        // 6. Single key whose name collides case-insensitively with 'Default' -> deduplicated to 'default (2)'
+        sqlx::query(
+            "INSERT INTO api_keys (id, token, name, allow_all_models, transparent_injection_enabled, transparent_injections, mcp_access_enabled)
+             VALUES ('k-collide', 'sk-collide', 'default', 0, 0, '[]', 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO api_key_models (api_key_id, model_id) VALUES ('k-collide', 'route-3')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // 7. Another single key named 'default (2)' -> collides with #6's assigned name, so iterative dedup produces 'default (2) (2)'
+        sqlx::query(
+            "INSERT INTO api_keys (id, token, name, allow_all_models, transparent_injection_enabled, transparent_injections, mcp_access_enabled)
+             VALUES ('k-collide-chain', 'sk-collide-chain', 'default (2)', 0, 1, '[\"history_recall\"]', 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO api_key_models (api_key_id, model_id) VALUES ('k-collide-chain', 'route-3')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // 8. Blank-name single-key restricted group -> uses shared fallback counter ('Migrated Project #2')
+        sqlx::query(
+            "INSERT INTO api_keys (id, token, name, allow_all_models, transparent_injection_enabled, transparent_injections, mcp_access_enabled)
+             VALUES ('k-blank', 'sk-blank', '   ', 0, 0, '[]', 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO api_key_models (api_key_id, model_id) VALUES ('k-blank', 'route-2')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        migrate_sqlite(&pool, None).await.unwrap();
+        migrate_sqlite(&pool, None).await.unwrap();
+
+        // Legacy table and columns are gone.
+        let legacy_table_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'api_key_models'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(legacy_table_count, 0);
+
+        let api_key_cols: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_info('api_keys')")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        for dropped in [
+            "allow_all_models",
+            "mcp_access_enabled",
+            "transparent_injections",
+        ] {
+            assert!(
+                !api_key_cols.iter().any(|c| c == dropped),
+                "column {dropped} must be dropped from api_keys"
+            );
+        }
+
+        // Boolean triggers work on the new schema.
+        let bad_bool = sqlx::query(
+            "INSERT INTO api_keys (id, token, name, project_id, is_enabled) VALUES ('k-bad', 'sk-bad', 'Bad', 'default', 2)",
+        )
+        .execute(&pool)
+        .await;
+        assert!(
+            bad_bool.is_err(),
+            "boolean trigger must reject is_enabled=2"
+        );
+
+        sqlx::query(
+            "INSERT INTO api_keys (id, token, name, project_id, is_enabled, transparent_injection_enabled)
+             VALUES ('k-new', 'sk-new', 'New Key', 'default', 1, 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // Verify key assignments.
+        let key_project = |key_id: &'static str| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, String>("SELECT project_id FROM api_keys WHERE id = ?")
+                    .bind(key_id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(key_project("k-default").await, "default");
+        assert_eq!(key_project("k-default-ti").await, "default");
+
+        let solo_proj_id = key_project("k-solo").await;
+        assert_ne!(solo_proj_id, "default");
+        let (solo_name, solo_allow_all, solo_overrides): (String, bool, String) = sqlx::query_as(
+            "SELECT name, allow_all_models, feature_overrides_json FROM projects WHERE id = ?",
+        )
+        .bind(&solo_proj_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(solo_name, "Solo App");
+        assert!(!solo_allow_all);
+        let solo_overrides_val: serde_json::Value = serde_json::from_str(&solo_overrides).unwrap();
+        // Partial legacy transparent_injections must NOT emit disabling overrides
+        // that would tighten explicit or MCP capability calls.
+        assert_eq!(solo_overrides_val, serde_json::json!({}));
+        let solo_models: Vec<String> = sqlx::query_scalar(
+            "SELECT model_id FROM project_models WHERE project_id = ? ORDER BY model_id",
+        )
+        .bind(&solo_proj_id)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(solo_models, vec!["route-1"]);
+
+        let c1_proj_id = key_project("k-cluster-1").await;
+        let c2_proj_id = key_project("k-cluster-2").await;
+        assert_eq!(c1_proj_id, c2_proj_id);
+        assert_ne!(c1_proj_id, "default");
+        let (cluster_name, cluster_allow_all, cluster_overrides): (String, bool, String) =
+            sqlx::query_as(
+                "SELECT name, allow_all_models, feature_overrides_json FROM projects WHERE id = ?",
+            )
+            .bind(&c1_proj_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(cluster_name, "Migrated Project #2");
+        assert!(!cluster_allow_all);
+        let cluster_overrides_val: serde_json::Value =
+            serde_json::from_str(&cluster_overrides).unwrap();
+        assert_eq!(
+            cluster_overrides_val["history_recall"]["config"]["enabled"],
+            serde_json::json!(true)
+        );
+        let cluster_models: Vec<String> = sqlx::query_scalar(
+            "SELECT model_id FROM project_models WHERE project_id = ? ORDER BY model_id",
+        )
+        .bind(&c1_proj_id)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(cluster_models, vec!["route-1", "route-2"]);
+
+        let collide_proj_id = key_project("k-collide").await;
+        assert_ne!(collide_proj_id, "default");
+        let collide_name: String = sqlx::query_scalar("SELECT name FROM projects WHERE id = ?")
+            .bind(&collide_proj_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(collide_name, "default (2)");
+
+        let collide_chain_proj_id = key_project("k-collide-chain").await;
+        let collide_chain_name: String =
+            sqlx::query_scalar("SELECT name FROM projects WHERE id = ?")
+                .bind(&collide_chain_proj_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(collide_chain_name, "default (2) (2)");
+
+        let blank_proj_id = key_project("k-blank").await;
+        let blank_name: String = sqlx::query_scalar("SELECT name FROM projects WHERE id = ?")
+            .bind(&blank_proj_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(blank_name, "Migrated Project #1");
+
+        let fk_violations: Vec<(String, i64, String, i64)> =
+            sqlx::query_as("PRAGMA foreign_key_check")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert!(fk_violations.is_empty(), "FK violations: {fk_violations:?}");
+    }
+
+    #[tokio::test]
+    async fn postgres_v79_to_latest_stage_a_clusters_legacy_api_keys_and_drops_legacy_contract_when_configured()
+     {
+        let Some(url) = std::env::var("STRAVIA_TEST_POSTGRES_URL")
+            .ok()
+            .or_else(|| std::env::var("DB_URL").ok())
+            .or_else(|| std::env::var("DATABASE_URL").ok())
+        else {
+            return;
+        };
+        let isolated = crate::test_support::IsolatedPostgresSchema::connect_through(
+            &url,
+            "stage_a_v79",
+            79,
+            2,
+        )
+        .await
+        .unwrap();
+
+        let result = tokio::spawn({
+            let pool = isolated.pool.clone();
+            async move {
+                for (id, model_id, display_name) in [
+                    ("route-1", "gpt-5", "GPT-5"),
+                    ("route-2", "claude-4", "Claude 4"),
+                    ("route-3", "gemini-2.5", "Gemini 2.5"),
+                ] {
+                    sqlx::query(
+                        "INSERT INTO models (id, model_id, display_name) VALUES ($1, $2, $3)",
+                    )
+                    .bind(id)
+                    .bind(model_id)
+                    .bind(display_name)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                }
+
+                sqlx::query(
+                    "INSERT INTO api_keys (id, token, name, allow_all_models, transparent_injection_enabled, transparent_injections, mcp_access_enabled)
+                     VALUES ('k-default', 'sk-default', 'Default Key', TRUE, FALSE, '[]'::jsonb, FALSE)",
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+
+                sqlx::query(
+                    "INSERT INTO api_keys (id, token, name, allow_all_models, transparent_injection_enabled, transparent_injections, mcp_access_enabled)
+                     VALUES ('k-default-ti', 'sk-default-ti', 'Default TI Key', TRUE, TRUE, '[\"web_search\",\"media_understanding\",\"media_generation\"]'::jsonb, FALSE)",
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+
+                sqlx::query(
+                    "INSERT INTO api_keys (id, token, name, allow_all_models, transparent_injection_enabled, transparent_injections, mcp_access_enabled)
+                     VALUES ('k-solo', 'sk-solo', 'Solo App', FALSE, TRUE, '[\"web_search\"]'::jsonb, FALSE)",
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+                sqlx::query(
+                    "INSERT INTO api_key_models (api_key_id, model_id) VALUES ('k-solo', 'route-1')",
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+
+                for (id, tok, name) in [
+                    ("k-cluster-1", "sk-cluster-1", "Cluster One"),
+                    ("k-cluster-2", "sk-cluster-2", "Cluster Two"),
+                ] {
+                    sqlx::query(
+                        "INSERT INTO api_keys (id, token, name, allow_all_models, transparent_injection_enabled, transparent_injections, mcp_access_enabled)
+                         VALUES ($1, $2, $3, FALSE, TRUE, '[\"web_search\",\"media_understanding\",\"media_generation\",\"history_recall\"]'::jsonb, TRUE)",
+                    )
+                    .bind(id)
+                    .bind(tok)
+                    .bind(name)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                    sqlx::query(
+                        "INSERT INTO api_key_models (api_key_id, model_id) VALUES ($1, 'route-2')",
+                    )
+                    .bind(id)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                    sqlx::query(
+                        "INSERT INTO api_key_models (api_key_id, model_id) VALUES ($1, 'route-1')",
+                    )
+                    .bind(id)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                }
+
+                sqlx::query(
+                    "INSERT INTO api_keys (id, token, name, allow_all_models, transparent_injection_enabled, transparent_injections, mcp_access_enabled)
+                     VALUES ('k-collide', 'sk-collide', 'default', FALSE, FALSE, '[]'::jsonb, FALSE)",
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+                sqlx::query(
+                    "INSERT INTO api_key_models (api_key_id, model_id) VALUES ('k-collide', 'route-3')",
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+
+                migrate_postgres(&pool, None).await.unwrap();
+                migrate_postgres(&pool, None).await.unwrap();
+
+                let legacy_table_count: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM information_schema.tables
+                     WHERE table_schema = current_schema() AND table_name = 'api_key_models'",
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                assert_eq!(legacy_table_count, 0);
+
+                let dropped_cols: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM information_schema.columns
+                     WHERE table_schema = current_schema()
+                       AND table_name = 'api_keys'
+                       AND column_name IN ('allow_all_models', 'mcp_access_enabled', 'transparent_injections')",
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                assert_eq!(dropped_cols, 0);
+
+                let key_project = |key_id: &'static str| {
+                    let pool = pool.clone();
+                    async move {
+                        sqlx::query_scalar::<_, String>(
+                            "SELECT project_id FROM api_keys WHERE id = $1",
+                        )
+                        .bind(key_id)
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap()
+                    }
+                };
+                assert_eq!(key_project("k-default").await, "default");
+                assert_eq!(key_project("k-default-ti").await, "default");
+
+                let solo_proj_id = key_project("k-solo").await;
+                assert_ne!(solo_proj_id, "default");
+                let (solo_name, solo_allow_all, solo_overrides): (String, bool, serde_json::Value) =
+                    sqlx::query_as(
+                        "SELECT name, allow_all_models, feature_overrides_json FROM projects WHERE id = $1",
+                    )
+                    .bind(&solo_proj_id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+                assert_eq!(solo_name, "Solo App");
+                assert!(!solo_allow_all);
+                assert_eq!(solo_overrides, serde_json::json!({}));
+
+                let c1_proj_id = key_project("k-cluster-1").await;
+                let c2_proj_id = key_project("k-cluster-2").await;
+                assert_eq!(c1_proj_id, c2_proj_id);
+                let (cluster_name, cluster_allow_all, cluster_overrides): (
+                    String,
+                    bool,
+                    serde_json::Value,
+                ) = sqlx::query_as(
+                    "SELECT name, allow_all_models, feature_overrides_json FROM projects WHERE id = $1",
+                )
+                .bind(&c1_proj_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                assert_eq!(cluster_name, "Migrated Project #1");
+                assert!(!cluster_allow_all);
+                assert_eq!(
+                    cluster_overrides["history_recall"]["config"]["enabled"],
+                    serde_json::json!(true)
+                );
+                let cluster_models: Vec<String> = sqlx::query_scalar(
+                    "SELECT model_id FROM project_models WHERE project_id = $1 ORDER BY model_id",
+                )
+                .bind(&c1_proj_id)
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+                assert_eq!(cluster_models, vec!["route-1", "route-2"]);
+
+                let collide_proj_id = key_project("k-collide").await;
+                let collide_name: String =
+                    sqlx::query_scalar("SELECT name FROM projects WHERE id = $1")
+                        .bind(&collide_proj_id)
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap();
+                assert_eq!(collide_name, "default (2)");
+            }
+        })
+        .await;
+        isolated.close().await.unwrap();
+        result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sqlite_v94_to_v95_drops_project_expires_at() {
+        let pool = sqlite_pool_through(94).await;
+        sqlx::query(
+            "INSERT INTO projects(id, name, description, is_default, is_enabled, expires_at, rpm_limit, spend_limit_nanos, allow_all_models, icon) \
+             VALUES ('p-exp', 'Legacy Expiring', 'desc', 0, 1, '2030-01-01T00:00:00Z', 60, 5000000000, 1, 'rocket')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        migrate_sqlite(&pool, None).await.unwrap();
+        migrate_sqlite(&pool, None).await.unwrap();
+
+        let has_expires_at: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pragma_table_info('projects') WHERE name = 'expires_at'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(has_expires_at, 0);
+
+        let preserved: (String, String, bool, Option<i32>, Option<i64>, String) = sqlx::query_as(
+            "SELECT name, description, is_enabled, rpm_limit, spend_limit_nanos, icon FROM projects WHERE id = 'p-exp'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            preserved,
+            (
+                "Legacy Expiring".to_string(),
+                "desc".to_string(),
+                true,
+                Some(60),
+                Some(5_000_000_000),
+                "rocket".to_string()
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn postgres_v94_to_v95_drops_project_expires_at_when_configured() {
+        let Some(url) = std::env::var("STRAVIA_TEST_POSTGRES_URL")
+            .ok()
+            .or_else(|| std::env::var("DB_URL").ok())
+            .or_else(|| std::env::var("DATABASE_URL").ok())
+        else {
+            return;
+        };
+        let isolated = crate::test_support::IsolatedPostgresSchema::connect_through(
+            &url,
+            "drop_project_expires_at_v95",
+            94,
+            2,
+        )
+        .await
+        .unwrap();
+
+        let result = tokio::spawn({
+            let pool = isolated.pool.clone();
+            async move {
+                sqlx::query(
+                    "INSERT INTO projects(id, name, description, is_default, is_enabled, expires_at, rpm_limit, spend_limit_nanos, allow_all_models, icon) \
+                     VALUES ('p-exp', 'Legacy Expiring', 'desc', FALSE, TRUE, '2030-01-01T00:00:00Z'::timestamptz, 60, 5000000000, TRUE, 'rocket')",
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+
+                migrate_postgres(&pool, None).await.unwrap();
+                migrate_postgres(&pool, None).await.unwrap();
+
+                let has_expires_at: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM information_schema.columns \
+                     WHERE table_schema = current_schema() AND table_name = 'projects' AND column_name = 'expires_at'",
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                assert_eq!(has_expires_at, 0);
+
+                let preserved: (String, String, bool, Option<i32>, Option<i64>, String) = sqlx::query_as(
+                    "SELECT name, description, is_enabled, rpm_limit, spend_limit_nanos, icon FROM projects WHERE id = 'p-exp'",
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                assert_eq!(
+                    preserved,
+                    (
+                        "Legacy Expiring".to_string(),
+                        "desc".to_string(),
+                        true,
+                        Some(60),
+                        Some(5_000_000_000),
+                        "rocket".to_string()
+                    )
+                );
+            }
+        })
+        .await;
+        isolated.close().await.unwrap();
+        result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn packed_migrators_match_sqlx_directory_source() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        for (label, packed, dir) in [
+            (
+                "sqlite",
+                &*super::SQLITE_MIGRATOR,
+                root.join("migrations/sqlite"),
+            ),
+            (
+                "postgres",
+                &*super::POSTGRES_MIGRATOR,
+                root.join("migrations/postgres"),
+            ),
+        ] {
+            let expected = sqlx::migrate::Migrator::new(dir).await.unwrap();
+            assert_eq!(
+                packed.migrations.len(),
+                expected.migrations.len(),
+                "{label} migration count mismatch"
+            );
+            for (actual, want) in packed.migrations.iter().zip(expected.migrations.iter()) {
+                assert_eq!(actual.version, want.version, "{label} version mismatch");
+                assert_eq!(
+                    actual.description, want.description,
+                    "{label} description mismatch for v{}",
+                    want.version
+                );
+                assert_eq!(
+                    actual.migration_type, want.migration_type,
+                    "{label} type mismatch for v{}",
+                    want.version
+                );
+                assert_eq!(
+                    actual.sql.as_str(),
+                    want.sql.as_str(),
+                    "{label} SQL mismatch for v{}",
+                    want.version
+                );
+                assert_eq!(
+                    actual.checksum, want.checksum,
+                    "{label} checksum mismatch for v{}",
+                    want.version
+                );
+                assert_eq!(
+                    actual.no_tx, want.no_tx,
+                    "{label} no_tx mismatch for v{}",
+                    want.version
+                );
+            }
+        }
     }
 }

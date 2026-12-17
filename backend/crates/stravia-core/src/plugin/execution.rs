@@ -34,10 +34,16 @@ use super::store::{PluginStorageError, PluginStore};
 mod state;
 
 #[cfg(test)]
+#[path = "../../../../tests/vendor-acceptance/alignment.rs"]
 mod alignment_tests;
 
+/// Returned when a Provider is disabled during vendor execution preparation.
+#[derive(Debug, thiserror::Error)]
+#[error("provider is disabled")]
+pub(crate) struct ProviderDisabledError;
+
 #[derive(Debug, Clone)]
-pub(crate) enum VendorRequest {
+pub enum VendorRequest {
     Infer(Arc<AiRequest>),
     Compact(Arc<AiRequest>),
     Search(SearchRequest),
@@ -98,32 +104,32 @@ impl VendorRequest {
     }
 }
 
-pub(crate) struct VendorEvent {
+pub struct VendorEvent {
     pub(crate) event: RuntimeEvent,
     pub(crate) publication: VendorPublicationFence,
 }
 
-pub(crate) struct VendorExecution {
-    pub(crate) output: OperationOutput,
-    pub(crate) publication: VendorPublicationFence,
+pub struct VendorExecution {
+    pub output: OperationOutput,
+    pub publication: VendorPublicationFence,
     /// Persisted credential generation actually used by the successful attempt.
     /// Unpersisted sessions have neither a version nor an OAuth connection.
-    pub(crate) credential_version: Option<ProviderCredentialVersion>,
-    pub(crate) oauth_connection_id: Option<String>,
+    pub credential_version: Option<ProviderCredentialVersion>,
+    pub oauth_connection_id: Option<String>,
     /// Exact protocol hint pinned from the acquired component snapshot.
-    pub(crate) protocol: String,
+    pub protocol: String,
 }
 
 /// OAuth 恢复和失效标记会推进版本，失败写回不能继续使用准备阶段的旧版本。
 #[derive(Debug, thiserror::Error)]
 #[error("vendor operation failed for its captured credential generation")]
-pub(crate) struct VendorFailureCredentialVersion(pub(crate) ProviderCredentialVersion);
+pub struct VendorFailureCredentialVersion(pub ProviderCredentialVersion);
 
 #[derive(Clone, Debug)]
 pub(crate) struct AtomicConversationContext {
     pub(crate) principal: String,
-    pub(crate) admission_id: uuid::Uuid,
-    pub(crate) atomic_lease_id: uuid::Uuid,
+    pub(crate) admission_id: String,
+    pub(crate) atomic_lease_id: String,
 }
 
 pub(crate) struct ModelTurnRegistration {
@@ -176,29 +182,29 @@ impl ModelTurnRegistration {
     }
 }
 
-pub(crate) struct VendorCallContext {
+pub struct VendorCallContext {
     pub(crate) model_turn_registration: Option<Arc<ModelTurnRegistration>>,
     pub(crate) history_boundary_candidate:
         Option<crate::generation_chain::HistoryBoundaryCandidate>,
     pub(crate) atomic_state: Option<AtomicConversationContext>,
-    pub(crate) cancellation: CancellationToken,
-    pub(crate) deadline: Deadline,
-    pub(crate) events: Option<mpsc::Sender<VendorEvent>>,
-    pub(crate) observer: Option<crate::interaction_observation::RunObserver>,
-    pub(crate) operation_sink: Option<Arc<dyn crate::flight_recorder::OperationSink>>,
-    pub(crate) model_turn_id: Option<String>,
-    pub(crate) attempt_id: Option<String>,
-    pub(crate) websocket_affinity: Option<String>,
-    pub(crate) response_continuation_available: Arc<AtomicBool>,
-    pub(crate) client_headers: Vec<(String, String)>,
-    pub(crate) metadata: BTreeMap<String, Value>,
+    pub cancellation: CancellationToken,
+    pub deadline: Deadline,
+    pub events: Option<mpsc::Sender<VendorEvent>>,
+    pub observer: Option<crate::interaction_observation::RunObserver>,
+    pub operation_sink: Option<Arc<dyn crate::flight_recorder::OperationSink>>,
+    pub model_turn_id: Option<String>,
+    pub attempt_id: Option<String>,
+    pub websocket_affinity: Option<String>,
+    pub response_continuation_available: Arc<AtomicBool>,
+    pub client_headers: Vec<(String, String)>,
+    pub metadata: BTreeMap<String, Value>,
     pub(crate) send_admission: Option<crate::rpm::SendAdmission>,
     pub(crate) root_request: crate::rpm::RootRequest,
     pub(crate) inline_media: Option<Arc<crate::media::inline_registry::InlineMediaRegistry>>,
 }
 
 impl VendorCallContext {
-    pub(crate) fn new(cancellation: CancellationToken, deadline: Deadline) -> Self {
+    pub fn new(cancellation: CancellationToken, deadline: Deadline) -> Self {
         Self {
             history_boundary_candidate: None,
             atomic_state: None,
@@ -222,17 +228,17 @@ impl VendorCallContext {
 }
 
 #[derive(Clone)]
-pub(crate) struct VendorSessionScope {
-    pub(crate) vendor_id: String,
+pub struct VendorSessionScope {
+    pub vendor_id: String,
     pub(crate) plugin: AdmittedPlugin,
-    pub(crate) data_epoch: i64,
-    pub(crate) provider: ProviderSnapshot,
-    pub(crate) private_state: Arc<Mutex<Option<Vec<u8>>>>,
+    pub data_epoch: i64,
+    pub provider: ProviderSnapshot,
+    pub private_state: Arc<Mutex<Option<Vec<u8>>>>,
     origins: NetworkPolicy,
 }
 
 #[derive(Clone)]
-pub(crate) struct PreparedVendorExecution {
+pub struct PreparedVendorExecution {
     plugin: AdmittedPlugin,
     operation: Arc<VendorOperation>,
     data_epoch: i64,
@@ -250,27 +256,35 @@ pub(crate) struct PreparedVendorExecution {
 }
 
 impl PreparedVendorExecution {
-    pub(crate) fn protocol(&self) -> &str {
+    pub fn protocol(&self) -> &str {
         &self.provider.protocol
     }
 
-    pub(crate) fn provider_id(&self) -> &str {
+    pub fn provider_id(&self) -> &str {
         &self.provider_id
     }
 
-    pub(crate) fn vendor_id(&self) -> &str {
+    pub fn vendor_id(&self) -> &str {
         &self.vendor_id
     }
 
-    pub(crate) fn supports_tool_feedback(&self) -> bool {
+    pub fn supports_tool_feedback(&self) -> bool {
         self.plugin.component.descriptor().supports_tool_feedback
     }
 
-    pub(crate) fn pinned_component(&self) -> LoadedPlugin {
+    /// 不以独立 MediaImage 操作或图片输入能力推断推理工具的编码能力。
+    pub(crate) fn forwards_responses_image_generation(&self) -> Option<bool> {
+        self.plugin
+            .component
+            .descriptor()
+            .forwards_responses_image_generation
+    }
+
+    pub fn pinned_component(&self) -> LoadedPlugin {
         self.plugin.component.clone()
     }
 
-    pub(crate) fn descriptor(&self) -> &stravia_vendor_sdk::ProviderDescriptor {
+    pub fn descriptor(&self) -> &stravia_vendor_sdk::ProviderDescriptor {
         self.plugin
             .component
             .descriptor()
@@ -278,21 +292,21 @@ impl PreparedVendorExecution {
             .expect("prepared execution retains its admitted provider profile")
     }
 
-    pub(crate) fn provider(&self) -> &ProviderSnapshot {
+    pub fn provider(&self) -> &ProviderSnapshot {
         &self.provider
     }
 
     /// ADR-0073：本执行锁定的凭据代际。上游拒绝证据只能按此代际条件写
     /// `credential_status`——代际已变说明拒绝的是旧凭据，放弃标记。
-    pub(crate) fn credential_version(&self) -> ProviderCredentialVersion {
+    pub fn credential_version(&self) -> ProviderCredentialVersion {
         self.credential_version
     }
 
-    pub(crate) fn started_at_micros(&self) -> i64 {
+    pub fn started_at_micros(&self) -> i64 {
         self.started_at_micros
     }
 
-    pub(crate) fn operation_name(&self) -> &'static str {
+    pub fn operation_name(&self) -> &'static str {
         match self.kind {
             Operation::Infer => "infer",
             Operation::Compact => "compact",
@@ -337,21 +351,19 @@ impl PreparedVendorExecution {
         }
     }
 
-    pub(crate) fn oauth_connection_id(&self) -> Option<&str> {
+    pub fn oauth_connection_id(&self) -> Option<&str> {
         self.oauth_connection_id.as_deref()
     }
 
-    pub(crate) fn proxy_mode(&self) -> &str {
+    pub fn proxy_mode(&self) -> &str {
         &self.proxy_mode
     }
 
-    pub(crate) async fn cancelled(&self) {
+    pub async fn cancelled(&self) {
         self.operation.cancellation().cancelled().await;
     }
 
-    pub(crate) async fn write_fence(
-        &self,
-    ) -> anyhow::Result<tokio::sync::OwnedRwLockReadGuard<()>> {
+    pub async fn write_fence(&self) -> anyhow::Result<tokio::sync::OwnedRwLockReadGuard<()>> {
         self.operation.write_fence().await
     }
 }
@@ -365,8 +377,9 @@ struct ConnectionSnapshot {
 impl Gateway {
     /// Captures the currently loaded component and data epoch for an
     /// unpersisted connection candidate without retaining an operation lease.
+    /// The caller must synchronize installations before capturing the scope.
     /// Execution reacquires admission and validates this epoch before use.
-    pub(crate) fn create_vendor_session_scope(
+    pub fn create_vendor_session_scope(
         &self,
         vendor_id: &str,
         saved_provider_id: Option<&str>,
@@ -424,7 +437,7 @@ impl Gateway {
     }
 
     /// 在任何回放转换前固定实际协议；选择与执行持有同一个组件及操作租约。
-    pub(crate) async fn select_vendor_protocol(
+    pub async fn select_vendor_protocol(
         &self,
         prepared: &mut PreparedVendorExecution,
         request: &AiRequest,
@@ -432,7 +445,16 @@ impl Gateway {
     ) -> anyhow::Result<()> {
         prepared.operation.ensure_current()?;
         if let Some(observer) = &context.observer {
-            register_snapshot_secrets(&observer.protected_secrets(), &prepared.provider);
+            let descriptor = prepared
+                .plugin
+                .component
+                .descriptor()
+                .provider(&prepared.provider.provider_id);
+            register_snapshot_secrets(
+                &observer.protected_secrets(),
+                &prepared.provider,
+                descriptor,
+            );
         }
         let protocol = {
             let selection = self.vendor_plugins.runtime.select_protocol(
@@ -463,7 +485,7 @@ impl Gateway {
         Ok(())
     }
 
-    pub(crate) async fn prepare_vendor_execution(
+    pub async fn prepare_vendor_execution(
         &self,
         provider_id: &str,
         model: Option<&str>,
@@ -489,6 +511,12 @@ impl Gateway {
                 .ok_or_else(|| anyhow::anyhow!("provider is not backed by a vendor plugin"))?
         };
 
+        tokio::select! {
+            biased;
+            _ = context.cancellation.cancelled() => return Err(RuntimeError::Cancelled.into()),
+            () = context.deadline.wait() => return Err(RuntimeError::DeadlineExceeded.into()),
+            result = self.vendor_plugins.synchronize_vendor(self, &vendor_id) => result?,
+        }
         let (plugin, operation, data_epoch) = self.vendor_plugins.acquire(&vendor_id)?;
         self.prepare_vendor_execution_with_admission(
             &vendor_id,
@@ -499,13 +527,61 @@ impl Gateway {
             model,
             kind,
             context,
+            true,
+        )
+        .await
+    }
+
+    /// 仅用于纯本地协议选择/能力探测的准备路径：沿用组件准入与快照校验，
+    /// 但绝不触发上游 OAuth 预刷新，也不做执行态二次快照重读。
+    pub async fn prepare_vendor_protocol_probe(
+        &self,
+        provider_id: &str,
+        model: Option<&str>,
+        kind: Operation,
+        context: &VendorCallContext,
+    ) -> anyhow::Result<PreparedVendorExecution> {
+        let vendor_id = {
+            let provider = tokio::select! {
+                biased;
+                _ = context.cancellation.cancelled() => return Err(RuntimeError::Cancelled.into()),
+                () = context.deadline.wait() => return Err(RuntimeError::DeadlineExceeded.into()),
+                result = self.storage.providers().get(provider_id) => result?,
+            }
+            .ok_or_else(|| anyhow::anyhow!("provider was not found"))?;
+            provider
+                .vendor
+                .as_deref()
+                .map(str::trim)
+                .filter(|vendor| !vendor.is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| anyhow::anyhow!("provider is not backed by a vendor plugin"))?
+        };
+
+        tokio::select! {
+            biased;
+            _ = context.cancellation.cancelled() => return Err(RuntimeError::Cancelled.into()),
+            () = context.deadline.wait() => return Err(RuntimeError::DeadlineExceeded.into()),
+            result = self.vendor_plugins.synchronize_vendor(self, &vendor_id) => result?,
+        }
+        let (plugin, operation, data_epoch) = self.vendor_plugins.acquire(&vendor_id)?;
+        self.prepare_vendor_execution_with_admission(
+            &vendor_id,
+            plugin,
+            operation,
+            data_epoch,
+            provider_id,
+            model,
+            kind,
+            context,
+            false,
         )
         .await
     }
 
     /// Freezes another Provider connection and operation kind under the same
     /// admitted Vendor component, data epoch, and cancellation boundary.
-    pub(crate) async fn prepare_vendor_execution_with_lease(
+    pub async fn prepare_vendor_execution_with_lease(
         &self,
         lease: &PreparedVendorExecution,
         provider_id: &str,
@@ -523,6 +599,7 @@ impl Gateway {
             model,
             kind,
             context,
+            true,
         )
         .await
     }
@@ -538,20 +615,21 @@ impl Gateway {
         model: Option<&str>,
         kind: Operation,
         context: &VendorCallContext,
+        allow_oauth_refresh: bool,
     ) -> anyhow::Result<PreparedVendorExecution> {
         let cancellation = operation.cancellation().clone();
         let prepare = async {
             let connection = self
-                .read_connection_after_admission(provider_id, vendor_id, model)
+                .read_connection_after_admission(provider_id, vendor_id, model, allow_oauth_refresh)
                 .await?;
-            anyhow::ensure!(
-                connection.provider.is_enabled
-                    || matches!(
-                        kind,
-                        Operation::ConfigValidation | Operation::ConnectionCheck | Operation::Auth
-                    ),
-                "provider is disabled"
-            );
+            if !connection.provider.is_enabled
+                && !matches!(
+                    kind,
+                    Operation::ConfigValidation | Operation::ConnectionCheck | Operation::Auth
+                )
+            {
+                return Err(ProviderDisabledError.into());
+            }
             ensure_recovery_complete(
                 &self.vendor_plugins.store,
                 provider_id,
@@ -685,16 +763,19 @@ impl Gateway {
                 credential_version,
                 started_at_micros: chrono::Utc::now().timestamp_micros(),
             };
-            if kind != Operation::Auth
+            if allow_oauth_refresh
+                && kind != Operation::Auth
                 && connection.provider.auth_mode.trim() == "oauth"
-                && connection
-                    .oauth
-                    .as_ref()
-                    .is_some_and(crate::admin::provider_oauth_needs_refresh)
+                && !connection.provider.credential_invalid()
+                && connection.oauth.as_ref().is_some_and(|oauth| {
+                    self.admin_runtime()
+                        .should_refresh_provider_oauth(provider_id, oauth)
+                })
             {
                 // Auth 本身不触发预刷新；共享协调器只为刷新慢路径装箱。
-                self.admin()
+                self.admin_runtime()
                     .refresh_provider_oauth_with_lease(
+                        self,
                         provider_id,
                         &prepared,
                         context.cancellation.clone(),
@@ -704,7 +785,7 @@ impl Gateway {
                     )
                     .await?;
                 let current = self
-                    .read_connection_after_admission(provider_id, vendor_id, model)
+                    .read_connection_after_admission(provider_id, vendor_id, model, true)
                     .await?;
                 anyhow::ensure!(
                     same_provider_generation(&connection.provider, &current.provider)
@@ -757,7 +838,7 @@ impl Gateway {
         }
     }
 
-    pub(crate) async fn execute_prepared_vendor(
+    pub async fn execute_prepared_vendor(
         &self,
         prepared: PreparedVendorExecution,
         request: VendorRequest,
@@ -821,7 +902,8 @@ impl Gateway {
 
         // 管理查询与推理遵守同一规则：先恢复 OAuth，再确认新凭据是否仍被拒绝。
         // 刷新服务的暂时故障直接返回，不把旧 access token 的 401 升级为授权撤销。
-        Box::pin(self.admin().recover_provider_auth_with_lease(
+        Box::pin(self.admin_runtime().recover_provider_auth_with_lease(
+            self,
             &prepared.provider_id,
             &prepared,
             context.cancellation.clone(),
@@ -869,7 +951,7 @@ impl Gateway {
         })
     }
 
-    pub(crate) async fn execute_prepared_vendor_once(
+    pub async fn execute_prepared_vendor_once(
         &self,
         mut prepared: PreparedVendorExecution,
         request: VendorRequest,
@@ -973,7 +1055,7 @@ impl Gateway {
                 );
                 prepared.provider.operation_metadata.insert(
                     "atomic_admission_id".into(),
-                    Value::String(registration.atomic_state.admission_id.to_string()),
+                    Value::String(registration.atomic_state.admission_id.clone()),
                 );
             }
         }
@@ -1007,7 +1089,7 @@ impl Gateway {
     /// Executes the operations that may legitimately target an
     /// unpersisted connection snapshot. It deliberately does not create a
     /// general bypass around Provider-scoped execution.
-    pub(crate) async fn execute_vendor_session(
+    pub async fn execute_vendor_session(
         &self,
         session: &VendorSessionScope,
         request: VendorRequest,
@@ -1095,6 +1177,7 @@ impl Gateway {
         provider_id: &str,
         vendor_id: &str,
         model: Option<&str>,
+        verify_snapshot: bool,
     ) -> anyhow::Result<ConnectionSnapshot> {
         let provider = self
             .storage
@@ -1120,6 +1203,17 @@ impl Gateway {
             }
             None => None,
         };
+
+        if !verify_snapshot {
+            if provider.auth_mode.trim() == "oauth" {
+                anyhow::ensure!(oauth.is_some(), "provider OAuth credential is missing");
+            }
+            return Ok(ConnectionSnapshot {
+                provider,
+                oauth,
+                model: model_record,
+            });
+        }
 
         // Storage backends do not expose a cross-store transaction through the
         // aggregate interface. Re-reading all participating generations keeps
@@ -1286,7 +1380,7 @@ impl Gateway {
             .map_or_else(ProtectedSecrets::default, |observer| {
                 observer.protected_secrets()
             });
-        register_snapshot_secrets(&secrets, &provider);
+        register_snapshot_secrets(&secrets, &provider, Some(descriptor));
         let state = match (provider_id, session_state) {
             (Some(provider_id), None) => StateScope::Provider {
                 store: self.vendor_plugins.store.clone(),
@@ -1656,6 +1750,21 @@ fn websocket_scope_key(
     }
 }
 
+fn is_public_client_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "accept"
+            | "accept-language"
+            | "idempotency-key"
+            | "openai-beta"
+            | "session-id"
+            | "session_id"
+            | "conversation_id"
+            | "thread-id"
+            | "x-client-request-id"
+    )
+}
+
 fn filtered_client_headers(
     headers: &[(String, String)],
     channel: &stravia_vendor_sdk::ChannelDescriptor,
@@ -1664,18 +1773,7 @@ fn filtered_client_headers(
         .iter()
         .filter_map(|(name, value)| {
             let name = name.to_ascii_lowercase();
-            let allowed = matches!(
-                name.as_str(),
-                "accept"
-                    | "accept-language"
-                    | "idempotency-key"
-                    | "openai-beta"
-                    | "session-id"
-                    | "session_id"
-                    | "conversation_id"
-                    | "thread-id"
-                    | "x-client-request-id"
-            ) || channel.allows_client_header(&name);
+            let allowed = is_public_client_header(&name) || channel.allows_client_header(&name);
             (allowed
                 && !value
                     .bytes()
@@ -1723,7 +1821,7 @@ async fn ensure_recovery_complete(
 /// 与推理路径归一化为 upstream `provider_auth_error` 的规则一致：
 /// 上游 401、非 403 的 AuthenticationError，或 Vendor 声明的 Auth 拒绝。
 /// 本地校验、Hook 拒绝与 403 授权失败不算。
-pub(crate) fn is_credential_rejection(error: &anyhow::Error) -> bool {
+pub fn is_credential_rejection(error: &anyhow::Error) -> bool {
     let Some(error) = error.downcast_ref::<RuntimeError>() else {
         return false;
     };
@@ -1834,12 +1932,31 @@ impl ScopedHostServices {
     }
 }
 
-fn register_state_secrets(secrets: &ProtectedSecrets, bytes: &[u8]) {
-    if let Ok(text) = std::str::from_utf8(bytes) {
-        secrets.register([text]);
-    }
+/// 从 `private_state` 提取需要保护的秘密。
+///
+/// JSON 载荷只按秘密字段规则提取，避免把 `redirect_uri`、`region`、`kty: "EC"`、`crv: "P-256"`
+/// 等普通元数据注册进全局字面替换表；非 JSON 原始载荷仅在满足强秘密判定时注册。
+fn register_private_state_secrets(secrets: &ProtectedSecrets, bytes: &[u8]) {
     if let Ok(value) = serde_json::from_slice::<Value>(bytes) {
-        register_value_secrets(secrets, &value);
+        match &value {
+            Value::Object(_) | Value::Array(_) => register_json_secrets(secrets, &value, false, 0),
+            Value::String(text) => register_strong_secret_string(secrets, text),
+            Value::Null | Value::Bool(_) | Value::Number(_) => {}
+        }
+        return;
+    }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        register_strong_secret_string(secrets, text);
+    }
+}
+
+/// 从 Provider 级 atomic/volatile state 提取需要保护的秘密（如 Devin 的 `jwt`）。
+///
+/// 仅检查结构化 JSON 中的凭据字段，跳过普通路由/握手元数据（如 `prod`、`daily`、`turn_metadata`）。
+pub(super) fn register_provider_state_secrets(secrets: &ProtectedSecrets, bytes: &[u8]) {
+    if let Ok(value @ (Value::Object(_) | Value::Array(_))) = serde_json::from_slice::<Value>(bytes)
+    {
+        register_json_secrets(secrets, &value, false, 0);
     }
 }
 
@@ -1921,7 +2038,7 @@ impl HostServices for ScopedHostServices {
         };
         self.ensure_current()?;
         if let Some(bytes) = &result {
-            register_state_secrets(&self.secrets, bytes);
+            register_private_state_secrets(&self.secrets, bytes);
         }
         Ok(result)
     }
@@ -1934,7 +2051,7 @@ impl HostServices for ScopedHostServices {
             .await
             .map_err(|_| cancelled_failure())?;
         self.ensure_current()?;
-        register_state_secrets(&self.secrets, &bytes);
+        register_private_state_secrets(&self.secrets, &bytes);
         match &self.state {
             StateScope::Provider {
                 store,
@@ -2049,32 +2166,210 @@ impl HostServices for ScopedHostServices {
     }
 }
 
-fn register_snapshot_secrets(secrets: &ProtectedSecrets, provider: &ProviderSnapshot) {
-    for value in provider.credentials.values() {
-        register_value_secrets(secrets, value);
-    }
-    secrets.register(
-        provider
-            .client_headers
-            .iter()
-            .map(|(_, value)| value.as_str()),
-    );
+const MAX_EMBEDDED_SECRET_JSON_DEPTH: usize = 4;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SecretKeyKind {
+    /// 明确的凭据/认证秘密字段，值本身（或其嵌套秘密字段）直接注册。
+    Direct,
+    /// 过于泛化的键名（如 `key`/`sig`），仅在值满足强秘密判定时注册，避免误伤 `"default"` 等普通词。
+    StrongOnly,
+    /// HTTP 头集合（对象或 `[name, value]` 数组），只提取敏感头的值。
+    Headers,
+    /// 非秘密字段；若外层已在秘密容器内，仅递归或提取强秘密叶子，否则只继续向下查找嵌套秘密键。
+    None,
 }
 
-fn register_value_secrets(secrets: &ProtectedSecrets, value: &Value) {
+/// 复用 `interaction_observation::is_credential_key` 并补充插件状态/OAuth 专有秘密字段，
+/// 同时排除明确非秘密的 `*_key` 元数据键（例如 `extend_oauth_credentials` 写入的 `driver_key`）。
+fn classify_plugin_secret_key(key: &str) -> SecretKeyKind {
+    let lower = key.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "driver_key" | "prompt_cache_key" | "key_id" | "public_key" | "publickey"
+    ) {
+        return SecretKeyKind::None;
+    }
+    if lower == "headers" || lower.ends_with("_headers") || lower.ends_with("-headers") {
+        return SecretKeyKind::Headers;
+    }
+    if matches!(lower.as_str(), "key" | "sig") {
+        return SecretKeyKind::StrongOnly;
+    }
+    if crate::interaction_observation::is_credential_key(key)
+        || matches!(
+            lower.as_str(),
+            "jwt"
+                | "dpopkey"
+                | "tokens"
+                | "code_verifier"
+                | "codeverifier"
+                | "verifier"
+                | "device_code"
+                | "devicecode"
+                | "authorization_code"
+                | "auth_code"
+        )
+    {
+        SecretKeyKind::Direct
+    } else {
+        SecretKeyKind::None
+    }
+}
+
+fn strip_auth_scheme(value: &str) -> Option<&str> {
+    for scheme in ["bearer ", "basic "] {
+        if let Some((prefix, rest)) = value.split_at_checked(scheme.len())
+            && prefix.eq_ignore_ascii_case(scheme)
+        {
+            let token = rest.trim();
+            return (!token.is_empty()).then_some(token);
+        }
+    }
+    None
+}
+
+fn register_secret_string(secrets: &ProtectedSecrets, text: &str, depth: usize) {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if depth < MAX_EMBEDDED_SECRET_JSON_DEPTH
+        && trimmed.starts_with('{')
+        && let Ok(parsed @ Value::Object(_)) = serde_json::from_str::<Value>(trimmed)
+    {
+        secrets.register([trimmed]);
+        register_json_secrets(secrets, &parsed, false, depth + 1);
+        return;
+    }
+    secrets.register([trimmed]);
+    if let Some(token) = strip_auth_scheme(trimmed) {
+        secrets.register([token]);
+    }
+}
+
+fn register_strong_secret_string(secrets: &ProtectedSecrets, text: &str) {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if !stravia_credential_protection::strength::is_weak(trimmed) {
+        secrets.register([trimmed]);
+    }
+    if let Some(token) = strip_auth_scheme(trimmed)
+        && !stravia_credential_protection::strength::is_weak(token)
+    {
+        secrets.register([token]);
+    }
+}
+
+fn register_headers_value(secrets: &ProtectedSecrets, value: &Value, depth: usize) {
     match value {
-        Value::String(value) => secrets.register([value.as_str()]),
+        Value::Object(entries) => {
+            for (name, val) in entries {
+                if super::network::is_sensitive_header_name(name)
+                    && let Value::String(text) = val
+                {
+                    register_secret_string(secrets, text, depth);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                if let Value::Array(pair) = item
+                    && let [Value::String(name), Value::String(val)] = pair.as_slice()
+                    && super::network::is_sensitive_header_name(name)
+                {
+                    register_secret_string(secrets, val, depth);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn register_secret_value(secrets: &ProtectedSecrets, value: &Value, depth: usize) {
+    match value {
+        Value::String(text) => register_secret_string(secrets, text, depth),
+        // 秘密键指向结构化容器时（如 `dpop_key` JWK 或 `tokens` 缓存表），
+        // 嵌套的秘密键直接注册，其余叶子仅在满足强秘密判定时注册，避免把 `"EC"`、`"P-256"` 当作秘密。
+        Value::Array(_) | Value::Object(_) => register_json_secrets(secrets, value, true, depth),
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+fn register_json_field_secrets(
+    secrets: &ProtectedSecrets,
+    key: &str,
+    value: &Value,
+    in_secret_container: bool,
+    depth: usize,
+) {
+    match classify_plugin_secret_key(key) {
+        SecretKeyKind::Direct => register_secret_value(secrets, value, depth),
+        SecretKeyKind::StrongOnly => match value {
+            Value::String(text) => register_strong_secret_string(secrets, text),
+            Value::Array(_) | Value::Object(_) => {
+                register_json_secrets(secrets, value, true, depth);
+            }
+            Value::Null | Value::Bool(_) | Value::Number(_) => {}
+        },
+        SecretKeyKind::Headers => register_headers_value(secrets, value, depth),
+        SecretKeyKind::None => register_json_secrets(secrets, value, in_secret_container, depth),
+    }
+}
+
+fn register_json_secrets(
+    secrets: &ProtectedSecrets,
+    value: &Value,
+    in_secret_container: bool,
+    depth: usize,
+) {
+    match value {
+        Value::String(text) if in_secret_container => register_strong_secret_string(secrets, text),
         Value::Array(values) => {
-            for value in values {
-                register_value_secrets(secrets, value);
+            for item in values {
+                register_json_secrets(secrets, item, in_secret_container, depth);
             }
         }
         Value::Object(values) => {
-            for value in values.values() {
-                register_value_secrets(secrets, value);
+            // 令牌缓存条目的 `value` 是凭据，即使较短也必须注册。
+            let cached_credential =
+                in_secret_container && values.get("expires_at_unix").is_some_and(Value::is_u64);
+            for (key, item) in values {
+                if cached_credential && key == "value" {
+                    register_secret_value(secrets, item, depth);
+                } else {
+                    register_json_field_secrets(secrets, key, item, in_secret_container, depth);
+                }
             }
         }
-        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+        Value::String(_) | Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+fn register_snapshot_secrets(
+    secrets: &ProtectedSecrets,
+    provider: &ProviderSnapshot,
+    descriptor: Option<&stravia_vendor_sdk::ProviderDescriptor>,
+) {
+    let declared_secrets: BTreeSet<&str> = descriptor
+        .into_iter()
+        .flat_map(|descriptor| descriptor.config_fields.iter())
+        .filter(|field| field.secret)
+        .map(|field| field.key.as_str())
+        .collect();
+    for (key, value) in &provider.credentials {
+        if declared_secrets.contains(key.as_str()) {
+            register_secret_value(secrets, value, 0);
+        } else {
+            register_json_field_secrets(secrets, key, value, false, 0);
+        }
+    }
+    for (name, value) in &provider.client_headers {
+        if !is_public_client_header(name) && super::network::is_sensitive_header_name(name) {
+            register_secret_string(secrets, value, 0);
+        }
     }
 }
 
@@ -2110,15 +2405,17 @@ mod tests {
         let store = PluginStore::sqlite(pool);
         let context = AtomicConversationContext {
             principal: "turn-registration".into(),
-            admission_id: uuid::Uuid::new_v4(),
-            atomic_lease_id: uuid::Uuid::new_v4(),
+            admission_id: stravia_runtime_contract::identifier::GenerationChainId::new()
+                .into_string(),
+            atomic_lease_id: stravia_runtime_contract::identifier::GenerationChainId::new()
+                .into_string(),
         };
         store
             .fork_atomic_state(
                 &context.principal,
-                &context.admission_id.to_string(),
+                &context.admission_id,
                 None,
-                &context.atomic_lease_id.to_string(),
+                &context.atomic_lease_id,
             )
             .await?;
         let a = ModelTurnRegistration::new("turn-a".into(), context.clone());
@@ -2138,15 +2435,17 @@ mod tests {
 
         let second_context = AtomicConversationContext {
             principal: "same-turn-registration".into(),
-            admission_id: uuid::Uuid::new_v4(),
-            atomic_lease_id: uuid::Uuid::new_v4(),
+            admission_id: stravia_runtime_contract::identifier::GenerationChainId::new()
+                .into_string(),
+            atomic_lease_id: stravia_runtime_contract::identifier::GenerationChainId::new()
+                .into_string(),
         };
         store
             .fork_atomic_state(
                 &second_context.principal,
-                &second_context.admission_id.to_string(),
+                &second_context.admission_id,
                 None,
-                &second_context.atomic_lease_id.to_string(),
+                &second_context.atomic_lease_id,
             )
             .await?;
         let first = ModelTurnRegistration::new("first".into(), second_context.clone());
@@ -2168,34 +2467,34 @@ mod tests {
 
         // Verify fork_count -> branched flag: first child is linear (false), second fork from
         // the same parent checkpoint is branched (true).
-        let parent_admission = uuid::Uuid::new_v4();
-        let parent_lease = uuid::Uuid::new_v4();
+        let parent_admission =
+            stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
+        let parent_lease =
+            stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
         store
-            .fork_atomic_state(
-                "fork-principal",
-                &parent_admission.to_string(),
-                None,
-                &parent_lease.to_string(),
-            )
+            .fork_atomic_state("fork-principal", &parent_admission, None, &parent_lease)
             .await?;
-        let checkpoint_id = uuid::Uuid::new_v4().to_string();
+        let checkpoint_id =
+            stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
         store
             .checkpoint_atomic_state(
                 "fork-principal",
-                &parent_admission.to_string(),
+                &parent_admission,
                 &checkpoint_id,
-                &parent_lease.to_string(),
+                &parent_lease,
             )
             .await?;
 
-        let child1_admission = uuid::Uuid::new_v4();
-        let child1_lease = uuid::Uuid::new_v4();
+        let child1_admission =
+            stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
+        let child1_lease =
+            stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
         store
             .fork_atomic_state(
                 "fork-principal",
-                &child1_admission.to_string(),
+                &child1_admission,
                 Some(&checkpoint_id),
-                &child1_lease.to_string(),
+                &child1_lease,
             )
             .await?;
         let child1 = ModelTurnRegistration::new(
@@ -2212,14 +2511,16 @@ mod tests {
         );
 
         // Second child from the same parent checkpoint marks lineage branched = true.
-        let child2_admission = uuid::Uuid::new_v4();
-        let child2_lease = uuid::Uuid::new_v4();
+        let child2_admission =
+            stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
+        let child2_lease =
+            stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
         store
             .fork_atomic_state(
                 "fork-principal",
-                &child2_admission.to_string(),
+                &child2_admission,
                 Some(&checkpoint_id),
-                &child2_lease.to_string(),
+                &child2_lease,
             )
             .await?;
         let child2 = ModelTurnRegistration::new(
@@ -2397,5 +2698,391 @@ mod tests {
         assert!(!is_credential_rejection(&runtime(ErrorKind::Trapped, None)));
         // 非 RuntimeError（如本地 anyhow）不算
         assert!(!is_credential_rejection(&anyhow::anyhow!("local")));
+    }
+
+    #[test]
+    fn snapshot_secrets_protect_credentials_without_redacting_metadata_or_public_headers() {
+        use serde_json::json;
+
+        let mut credentials = BTreeMap::new();
+        credentials.insert("access_token".into(), json!("tok_live_access_1234567890"));
+        credentials.insert("refresh_token".into(), json!("tok_live_refresh_1234567890"));
+        credentials.insert("driver_key".into(), json!("codex"));
+        credentials.insert("scheme".into(), json!("Bearer"));
+        credentials.insert(
+            "scopes".into(),
+            json!(["openid", "profile", "email", "offline_access"]),
+        );
+        credentials.insert(
+            "resource_url".into(),
+            json!("https://chatgpt.com/backend-api/codex"),
+        );
+        credentials.insert(
+            "raw".into(),
+            json!({
+                "token_type": "Bearer",
+                "scope": "openid profile email",
+                "id_token": "tok_live_id_1234567890",
+            }),
+        );
+        credentials.insert(
+            "dpopKey".into(),
+            json!({
+                "kty": "EC",
+                "crv": "P-256",
+                "x": "XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX",
+                "y": "YYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYY",
+                "d": "ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ",
+            }),
+        );
+        credentials.insert("customPassphrase".into(), json!("测试用口令"));
+        credentials.insert(
+            "credentials".into(),
+            json!(
+                r#"{"type":"service_account","project_id":"demo-proj","private_key":"-----BEGIN PRIVATE KEY-----\nSECRET_KEY_MATERIAL\n-----END PRIVATE KEY-----\n"}"#
+            ),
+        );
+        let provider = ProviderSnapshot {
+            provider_id: "codex".into(),
+            channel: "oauth".into(),
+            base_url: "https://chatgpt.com/backend-api/codex".into(),
+            protocol: "open-responses".into(),
+            options: BTreeMap::new(),
+            credentials,
+            model: Some("gpt-6.2-sol".into()),
+            model_metadata: None,
+            client_headers: vec![
+                ("accept".into(), "*/*".into()),
+                ("accept-language".into(), "en".into()),
+                ("idempotency-key".into(), "req-idemp-1".into()),
+                ("x-custom-token".into(), "hdr-secret-999".into()),
+            ],
+            operation_metadata: BTreeMap::new(),
+        };
+        let descriptor = stravia_vendor_sdk::ProviderDescriptor {
+            provider_id: "codex".into(),
+            icon_svg: None,
+            catalog_id: None,
+            display_name: "Codex".into(),
+            description: None,
+            channels: Vec::new(),
+            capabilities: BTreeSet::new(),
+            image_reference_limits: BTreeMap::new(),
+            default_image_reference_limit: None,
+            supports_transparent_image_background: false,
+            config_groups: Vec::new(),
+            config_fields: vec![
+                stravia_vendor_sdk::ConfigField {
+                    key: "customPassphrase".into(),
+                    label: stravia_vendor_sdk::LocalizedText::english("Passphrase"),
+                    description: None,
+                    kind: stravia_vendor_sdk::ConfigFieldKind::String { multiline: false },
+                    required: false,
+                    default_json: None,
+                    group: None,
+                    secret: true,
+                    min: None,
+                    max: None,
+                    max_length: None,
+                    pattern: None,
+                    visible_when: None,
+                },
+                stravia_vendor_sdk::ConfigField {
+                    key: "credentials".into(),
+                    label: stravia_vendor_sdk::LocalizedText::english("Service Account"),
+                    description: None,
+                    kind: stravia_vendor_sdk::ConfigFieldKind::String { multiline: true },
+                    required: false,
+                    default_json: None,
+                    group: None,
+                    secret: true,
+                    min: None,
+                    max: None,
+                    max_length: None,
+                    pattern: None,
+                    visible_when: None,
+                },
+            ],
+            network: stravia_vendor_sdk::NetworkDeclaration {
+                base_url_field: None,
+                extra_origins: Vec::new(),
+                field_origins: Vec::new(),
+            },
+            data_compat: stravia_vendor_sdk::DataCompatibility::default(),
+            website: None,
+            implementation: None,
+        };
+
+        let secrets = ProtectedSecrets::default();
+        register_snapshot_secrets(&secrets, &provider, Some(&descriptor));
+
+        let mut safe_error = "codex Bearer openid profile email EC P-256 service_account demo-proj en */* req-idemp-1".to_owned();
+        secrets.text(&mut safe_error);
+        assert_eq!(
+            safe_error,
+            "codex Bearer openid profile email EC P-256 service_account demo-proj en */* req-idemp-1"
+        );
+
+        let mut leaked = "access=tok_live_access_1234567890 refresh=tok_live_refresh_1234567890 id=tok_live_id_1234567890 dpop=ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ pass=测试用口令 hdr=hdr-secret-999 pem=-----BEGIN PRIVATE KEY-----\nSECRET_KEY_MATERIAL\n-----END PRIVATE KEY-----\n".to_owned();
+        secrets.text(&mut leaked);
+        assert_eq!(
+            leaked,
+            "access=*** refresh=*** id=*** dpop=*** pass=*** hdr=*** pem=***\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn emit_event_preserves_usage_limit_after_codex_lite_journal_and_redacts_real_secrets()
+    -> anyhow::Result<()> {
+        use serde_json::json;
+        use stravia_runtime_contract::identifier::GenerationChainId;
+        use stravia_runtime_contract::protocol::ir::{AiError, AiErrorKind, AiStreamDelta};
+        use stravia_vendor_runtime::host::{HostServices, RuntimeEvent, StateScope as AtomicScope};
+
+        let storage: crate::storage::DynStorage =
+            Arc::new(crate::storage::MemoryStorage::new(vec![], vec![], vec![]));
+        let store = storage.vendor_plugins().clone();
+        store
+            .install(
+                &crate::plugin::store::InstalledPlugin {
+                    vendor_id: "openai-codex".into(),
+                    version: "test".into(),
+                    source: "local".into(),
+                    descriptor: "{}".into(),
+                    component: bytes::Bytes::new(),
+                    digest: "test".into(),
+                    revision: 1,
+                    data_epoch: 1,
+                    installed_at: 1,
+                    origin: None,
+                },
+                None,
+                &[],
+            )
+            .await?;
+        let provider = storage
+            .providers()
+            .create(crate::db::models::CreateProviderRecord {
+                name: "Codex".into(),
+                vendor: Some("openai-codex".into()),
+                protocol: "openai-compatible".into(),
+                base_url: "http://127.0.0.1:9".into(),
+                preset_key: None,
+                channel: Some("default".into()),
+                models_source: None,
+                static_models: None,
+                api_key: String::new(),
+                adapter_credentials: "{}".into(),
+                vendor_options: "{}".into(),
+                auth_mode: "apikey".into(),
+                proxy_mode: "none".into(),
+            })
+            .await?;
+        let atomic_state = AtomicConversationContext {
+            principal: "omp".into(),
+            admission_id: GenerationChainId::new().into_string(),
+            atomic_lease_id: GenerationChainId::new().into_string(),
+        };
+        store
+            .fork_atomic_state(
+                &atomic_state.principal,
+                &atomic_state.admission_id,
+                None,
+                &atomic_state.atomic_lease_id,
+            )
+            .await?;
+
+        let tracker = crate::plugin::lifecycle::VendorOperationTracker::default();
+        let operation = tracker.begin("openai-codex").unwrap();
+        let cancellation = CancellationToken::new();
+        let deadline = Deadline::from_now(std::time::Duration::from_secs(30));
+        let publication = operation.publication_fence(cancellation.clone(), deadline.clone());
+        let (tx, mut rx) = mpsc::channel(4);
+        let secrets = ProtectedSecrets::default();
+
+        let mut credentials = BTreeMap::new();
+        credentials.insert("access_token".into(), json!("tok_live_codex_secret_12345"));
+        credentials.insert("driver_key".into(), json!("codex"));
+        credentials.insert("scheme".into(), json!("Bearer"));
+        credentials.insert("scopes".into(), json!(["openid", "profile", "email"]));
+        let snapshot = ProviderSnapshot {
+            provider_id: "openai-codex".into(),
+            channel: "oauth".into(),
+            base_url: "https://chatgpt.com/backend-api/codex".into(),
+            protocol: "open-responses".into(),
+            options: BTreeMap::new(),
+            credentials,
+            model: Some("gpt-6.2-sol".into()),
+            model_metadata: None,
+            client_headers: vec![("accept-language".into(), "en".into())],
+            operation_metadata: BTreeMap::new(),
+        };
+        register_snapshot_secrets(&secrets, &snapshot, None);
+
+        let services = ScopedHostServices {
+            network: VendorNetwork::new(
+                Arc::new(crate::plugin::network::transport::VendorTransport::new()),
+                crate::plugin::network::VendorNetworkConfig {
+                    shapes: Arc::new(crate::plugin::network::shape::ShapeRegistry::builtin()?),
+                    resolver: Arc::new(crate::plugin::network::transport::SystemResolver),
+                },
+                crate::outbound_proxy::ResolvedOutboundProxy::Direct,
+                NetworkPolicy::compile([])?,
+                operation.clone(),
+                cancellation.clone(),
+                "open-responses".into(),
+            ),
+            operation,
+            cancellation,
+            events: Some(tx),
+            publication,
+            state: StateScope::Provider {
+                store,
+                vendor_id: "openai-codex".into(),
+                provider_id: provider.id.clone(),
+                data_epoch: 1,
+                format_version: "1".into(),
+            },
+            atomic_state: Some(atomic_state),
+            history_boundary_candidate: None,
+            secrets,
+            event_delivery_failed: AtomicBool::new(false),
+        };
+
+        let cell = services
+            .open_state(AtomicScope::Conversation, "codex-lite-history".into())
+            .await
+            .map_err(|err| anyhow::anyhow!("{}: {}", err.code, err.message))?;
+        let update = json!({
+            "boundary_id": "b1",
+            "signature": "s1",
+            "items": [{
+                "type": "additional_tools",
+                "tools": [{"type": "function", "name": "glob", "parameters": {"required": ["path", "limit"]}}]
+            }, {
+                "type": "message",
+                "role": "developer",
+                "content": [{"type": "input_text", "text": "prompt"}]
+            }]
+        })
+        .to_string();
+        let entry = cell
+            .journal_append(update, None)
+            .await
+            .map_err(|err| anyhow::anyhow!("{}: {}", err.code, err.message))?;
+        let _ = entry
+            .read()
+            .await
+            .map_err(|err| anyhow::anyhow!("{}: {}", err.code, err.message))?;
+
+        services
+            .emit_event(RuntimeEvent::Delta(AiStreamDelta::StreamError {
+                error: AiError::new(
+                    AiErrorKind::RateLimitError,
+                    "The usage limit has been reached",
+                ),
+            }))
+            .await
+            .map_err(|err| anyhow::anyhow!("{}", err.message))?;
+        services
+            .emit_event(RuntimeEvent::Delta(AiStreamDelta::StreamError {
+                error: AiError::new(
+                    AiErrorKind::AuthenticationError,
+                    "rejected tok_live_codex_secret_12345 for codex Bearer",
+                ),
+            }))
+            .await
+            .map_err(|err| anyhow::anyhow!("{}", err.message))?;
+
+        let first = rx.recv().await.expect("first event");
+        match first.event {
+            RuntimeEvent::Delta(AiStreamDelta::StreamError { error }) => {
+                assert_eq!(error.message, "The usage limit has been reached");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        let second = rx.recv().await.expect("second event");
+        match second.event {
+            RuntimeEvent::Delta(AiStreamDelta::StreamError { error }) => {
+                assert_eq!(error.message, "rejected *** for codex Bearer");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn private_and_provider_state_secrets_protect_tokens_without_polluting_common_words() {
+        use serde_json::json;
+
+        let secrets = ProtectedSecrets::default();
+        let private_json = serde_json::to_vec(&json!({
+            "version": 1,
+            "code_verifier": "pkce_verifier_secret_value_12345",
+            "redirect_uri": "http://127.0.0.1/callback",
+            "region": "us-east-1",
+            "dpop_key": {
+                "kty": "EC",
+                "crv": "P-256",
+                "x": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                "y": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+                "d": "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"
+            },
+            "tokens": {
+                "vertex:default": {
+                    "value": "ya29.a0AfH6SM_cached_cloud_bearer_token_98765",
+                    "expires_at_unix": 999999
+                },
+                "sap:default": {
+                    "value": "tk-7Q3",
+                    "expires_at_unix": 999999
+                }
+            },
+            "gitlab": {
+                "config_fingerprint": "fp-non-secret",
+                "token": "glpat-direct-token-12345",
+                "headers": [
+                    ["Authorization", "Bearer glpat-header-token-67890"],
+                    ["X-Instance", "prod"]
+                ]
+            }
+        }))
+        .unwrap();
+        register_private_state_secrets(&secrets, &private_json);
+
+        // 非 JSON 强秘密受保护，弱短词不污染
+        register_private_state_secrets(&secrets, b"ok");
+        register_private_state_secrets(&secrets, b"raw-opaque-private-secret-98765");
+
+        // Provider 作用域状态：Devin jwt 受保护，Antigravity 路由状态不污染
+        let devin_provider_state = serde_json::to_vec(&json!({
+            "assignments": {
+                "conv-1": {
+                    "jwt": "eyJhbGciOiJIUzI1NiJ9.devin.secret",
+                    "model_uid": "gpt-6"
+                }
+            }
+        }))
+        .unwrap();
+        let antigravity_route_state = serde_json::to_vec(&json!({
+            "ccpa_endpoint": "prod",
+            "user_tier": "limit",
+            "key": "default",
+            "metadata": {"value": "prod", "expires_at_unix": 999999}
+        }))
+        .unwrap();
+        register_provider_state_secrets(&secrets, &devin_provider_state);
+        register_provider_state_secrets(&secrets, &antigravity_route_state);
+
+        let mut prose = "EC P-256 prod limit default ok fp-non-secret gpt-6 us-east-1".to_owned();
+        secrets.text(&mut prose);
+        assert_eq!(
+            prose,
+            "EC P-256 prod limit default ok fp-non-secret gpt-6 us-east-1"
+        );
+
+        let mut leaked = "v=pkce_verifier_secret_value_12345 d=CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC c=ya29.a0AfH6SM_cached_cloud_bearer_token_98765 s=tk-7Q3 g=glpat-direct-token-12345 h=glpat-header-token-67890 r=raw-opaque-private-secret-98765 j=eyJhbGciOiJIUzI1NiJ9.devin.secret".to_owned();
+        secrets.text(&mut leaked);
+        assert_eq!(leaked, "v=*** d=*** c=*** s=*** g=*** h=*** r=*** j=***");
     }
 }

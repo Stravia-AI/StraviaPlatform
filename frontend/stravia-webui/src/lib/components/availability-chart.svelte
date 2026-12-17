@@ -201,13 +201,13 @@ function onkeydown(event: KeyboardEvent) {
           grid
           ticks={axis.ticks}
           format={(value: number) => formatPercent(value)}
-          tickLabelProps={{ fontSize: 11 }} />
+          tickLabelProps={{ fontSize: 12 }} />
         <Axis
           placement="bottom"
-          ticks={4}
+          ticks={Math.max(2, Math.min(8, Math.floor(chart.width / 104)))}
           format={formatBucket}
           tickOcclusion={{ priority: 'start-end', padding: 8 }}
-          tickLabelProps={{ fontSize: 11 }} />
+          tickLabelProps={{ fontSize: 12 }} />
         {#if hasActiveX}
           <line
             data-slot="active-guide"
@@ -215,9 +215,9 @@ function onkeydown(event: KeyboardEvent) {
             x2={activeX}
             y1={0}
             y2={Math.max(0, baselineY)}
-            stroke="var(--border)"
+            stroke="var(--muted-foreground)"
             stroke-width="1"
-            stroke-dasharray="2 3"
+            stroke-dasharray="3 3"
             class="pointer-events-none"
             aria-hidden="true" />
         {/if}
@@ -462,10 +462,11 @@ function onkeydown(event: KeyboardEvent) {
 <style>
 .stats-trend-chart :global(.lc-grid-y-rule),
 .stats-trend-chart :global(.lc-grid-x-rule) {
-  stroke: color-mix(in oklch, var(--border) 62%, transparent);
+  stroke: color-mix(in oklch, var(--border) 80%, transparent);
 }
 
 .stats-trend-chart :global(.lc-axis-tick-label) {
+  fill: var(--muted-foreground);
   font-variant-numeric: tabular-nums;
 }
 </style>

@@ -10,7 +10,7 @@ use stravia_runtime_contract::{
         ArtifactError, ArtifactReader, ArtifactRef, ArtifactSource, ArtifactStore,
         MAX_ARTIFACT_BYTES,
     },
-    hook::PlatformToolError,
+    hook::{PlatformToolError, ReadExposureScope},
 };
 use stravia_web_access::fetch::ReadText;
 use stravia_web_access_contract::read_path::{LineSelection, ReadOptions};
@@ -24,9 +24,34 @@ const CURSOR_LIMIT: usize = 8192;
 const RANGE_LIMIT: usize = 16;
 const SCAN_BYTES: usize = 64 * 1024;
 
+/// The producing branch travels with the immutable snapshot, never in the editable cursor.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Origin {
+    Owned,
+    Document,
+    Query,
+    Fetch,
+    Media(stravia_media::MediaKind),
+}
+
+impl Origin {
+    pub(super) fn allowed(self, scope: ReadExposureScope) -> bool {
+        match self {
+            Self::Owned => scope.basic(),
+            Self::Query => scope.query(),
+            Self::Fetch => scope.fetch(),
+            Self::Document | Self::Media(stravia_media::MediaKind::Image) => scope.image(),
+            Self::Media(stravia_media::MediaKind::Audio) => scope.audio(),
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Header {
+    #[serde(default)]
+    origin: Option<Origin>,
     version: u8,
     representation: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -46,7 +71,7 @@ struct Cursor {
     offset: usize,
 }
 
-struct Snapshot {
+pub(super) struct Snapshot {
     reader: ArtifactReader,
     file: tokio::fs::File,
     header: Header,
@@ -70,11 +95,13 @@ pub(super) async fn create(
     principal: &Principal,
     retention: Duration,
     text: ReadText,
+    origin: Origin,
     source_url: Option<String>,
     options: &ReadOptions,
 ) -> Result<Value, PlatformToolError> {
     let mut header = Header {
-        version: 1,
+        version: 2,
+        origin: Some(origin),
         representation: text.representation,
         source_url,
         source_truncated: text.source_truncated,
@@ -111,11 +138,22 @@ pub(super) async fn create(
         .open(principal, &artifact.id)
         .await
         .map_err(io_error)?;
-    read(reader, options).await
+    read(
+        Snapshot::open(reader, ReadExposureScope::FULL).await?,
+        options,
+    )
+    .await
 }
 
 impl Snapshot {
-    async fn open(reader: ArtifactReader) -> Result<Self, PlatformToolError> {
+    pub(super) fn origin(&self) -> Origin {
+        self.header.origin.unwrap_or(Origin::Owned)
+    }
+
+    pub(super) async fn open(
+        reader: ArtifactReader,
+        scope: ReadExposureScope,
+    ) -> Result<Self, PlatformToolError> {
         if reader.artifact.mime_type != SNAPSHOT_MIME || reader.artifact.size > MAX_ARTIFACT_BYTES {
             return Err(invalid("Invalid text snapshot type or size"));
         }
@@ -137,13 +175,22 @@ impl Snapshot {
         let header: Header = serde_json::from_slice(&encoded)
             .map_err(|_| invalid("Invalid text snapshot header"))?;
         let body_offset = 4 + header_size as u64;
-        if header.version != 1
+        if !matches!((header.version, header.origin), (1, None) | (2, Some(_)))
             || !matches!(header.representation.as_str(), "markdown" | "raw" | "text")
             || body_offset.checked_add(header.text_bytes) != Some(reader.artifact.size)
         {
             return Err(invalid(
                 "Invalid text snapshot version, representation or body length",
             ));
+        }
+        // 旧快照没有记录来源，不能从可选的展示 URL 推断授权分支。
+        let allowed = match header.origin {
+            Some(origin) => origin.allowed(scope),
+            // History Recall never creates read snapshots.
+            None => scope.with_history() == ReadExposureScope::FULL,
+        };
+        if !allowed {
+            return Err(invalid("Read snapshot is unavailable in this run"));
         }
         // 私有 MIME 和可编辑游标都不证明来源；每次以有界内存校验全部正文。
         let mut remaining = header.text_bytes;
@@ -353,10 +400,9 @@ async fn cursor_for(
 }
 
 pub(super) async fn read(
-    reader: ArtifactReader,
+    mut snapshot: Snapshot,
     options: &ReadOptions,
 ) -> Result<Value, PlatformToolError> {
-    let mut snapshot = Snapshot::open(reader).await?;
     let mut cursor = cursor_for(&mut snapshot, options).await?;
     let mut content = String::with_capacity(PAGE_BYTES.min(snapshot.header.text_bytes as usize));
     let mut returned_ranges = Vec::with_capacity(cursor.ranges.len());
@@ -474,9 +520,8 @@ pub(super) async fn export(
     store: &dyn ArtifactStore,
     principal: &Principal,
     retention: Duration,
-    reader: ArtifactReader,
+    mut snapshot: Snapshot,
 ) -> Result<ArtifactRef, PlatformToolError> {
-    let mut snapshot = Snapshot::open(reader).await?;
     let size = snapshot.header.text_bytes;
     snapshot
         .file

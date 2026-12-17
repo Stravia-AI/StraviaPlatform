@@ -16,12 +16,48 @@ impl OAuthCredentialStore for PostgresOAuthCredentialStore {
             .await?)
     }
 
+    async fn list_for_providers(
+        &self,
+        provider_ids: &[String],
+    ) -> anyhow::Result<std::collections::HashMap<String, OAuthCredential>> {
+        let mut creds = std::collections::HashMap::with_capacity(provider_ids.len());
+        if provider_ids.is_empty() {
+            return Ok(creds);
+        }
+        for chunk in provider_ids.chunks(400) {
+            let mut query = sqlx::QueryBuilder::<sqlx::Postgres>::new(
+                "SELECT provider_id, connection_id, driver_key, scheme, access_token, refresh_token, \
+                 to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS expires_at, \
+                 resource_url, subject_id, scopes, meta, status, status_version, last_error, \
+                 to_char(last_refresh_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS last_refresh_at, \
+                 to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS created_at, \
+                 to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS updated_at \
+                 FROM provider_oauth_credentials WHERE provider_id IN (",
+            );
+            let mut separated = query.separated(", ");
+            for id in chunk {
+                separated.push_bind(id);
+            }
+            separated.push_unseparated(")");
+            let rows = query
+                .build_query_as::<OAuthCredential>()
+                .fetch_all(&self.pool)
+                .await?;
+            for row in rows {
+                creds.insert(row.provider_id.clone(), row);
+            }
+        }
+        Ok(creds)
+    }
+
     async fn upsert(
         &self,
         provider_id: &str,
         input: UpsertOAuthCredential,
     ) -> anyhow::Result<OAuthCredential> {
-        let connection_id = stravia_runtime_contract::identifier::new_id();
+        let connection_id = stravia_runtime_contract::identifier::new_type_id(
+            stravia_runtime_contract::identifier::prefix::OAU,
+        );
         sqlx::query(
     "INSERT INTO provider_oauth_credentials (provider_id, connection_id, driver_key, scheme, access_token, refresh_token, expires_at, resource_url, subject_id, scopes, meta, status, status_version, last_error) VALUES ($1, $2, $3, $4, $5, $6, NULLIF($7, '')::timestamptz, $8, $9, $10, $11, 'connected', 0, NULL) ON CONFLICT(provider_id) DO UPDATE SET connection_id=EXCLUDED.connection_id, driver_key=EXCLUDED.driver_key, scheme=EXCLUDED.scheme, access_token=EXCLUDED.access_token, refresh_token=EXCLUDED.refresh_token, expires_at=EXCLUDED.expires_at, resource_url=EXCLUDED.resource_url, subject_id=EXCLUDED.subject_id, scopes=EXCLUDED.scopes, meta=EXCLUDED.meta, status='connected', status_version=provider_oauth_credentials.status_version+1, last_error=NULL, updated_at=CURRENT_TIMESTAMP",
             )

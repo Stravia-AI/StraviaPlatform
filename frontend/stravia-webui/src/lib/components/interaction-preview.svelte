@@ -8,8 +8,10 @@ import * as m from '#lib/paraglide/messages.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { getInteractionCanvasState } from '#lib/interaction-canvas-context.js'
 import { contentRefsKey } from '#lib/observation-contents.js'
-import { observationContents } from '#lib/observation-contents-client.js'
+import { getObservationContents } from '#lib/observation-contents-client.js'
 import type { ObservationContentSummary } from '#lib/types.js'
+
+const observationContents = getObservationContents()
 
 type ContentStatus = 'ready' | 'loading' | 'failed'
 

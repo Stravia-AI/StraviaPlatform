@@ -28,9 +28,11 @@ pub(super) fn validate_version(version: &CatalogVersion) -> anyhow::Result<()> {
 }
 
 pub(super) fn bootstrap_snapshot() -> anyhow::Result<CatalogSnapshot> {
+    let providers = builtin_providers_bytes();
+    let canonical_models = builtin_canonical_models_bytes();
     parse_snapshot(
-        BUILTIN_PROVIDERS.as_bytes(),
-        BUILTIN_CANONICAL_MODELS.as_bytes(),
+        &providers,
+        &canonical_models,
         CatalogVersion {
             revision: BOOTSTRAP_REVISION.to_string(),
             generated_at: BOOTSTRAP_GENERATED_AT.to_string(),
@@ -381,7 +383,7 @@ pub(super) fn string_array(value: Option<&Value>) -> anyhow::Result<Vec<String>>
         .collect()
 }
 
-pub(crate) fn source_reasoning_efforts(
+pub fn source_reasoning_efforts(
     object: &Map<String, Value>,
 ) -> anyhow::Result<Option<Vec<String>>> {
     let explicit = object

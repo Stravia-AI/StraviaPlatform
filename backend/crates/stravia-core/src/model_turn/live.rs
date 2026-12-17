@@ -31,7 +31,7 @@ use crate::router::{
 };
 use crate::router::{ContinuationLookup, ContinuationTarget};
 use stravia_runtime_contract::Deadline;
-use stravia_runtime_contract::hook::RouteContext;
+use stravia_runtime_contract::hook::{GenerateExposureScope, ReadExposureScope, RouteContext};
 use stravia_runtime_contract::protocol::ir::AiError;
 use stravia_runtime_contract::protocol::ir::AiRequest;
 use stravia_runtime_contract::protocol::ir::AiStreamDelta;
@@ -108,7 +108,9 @@ impl ModelTurnExecutor for LiveModelTurnExecutor {
         };
         let estimated_input_tokens =
             crate::router::selection::estimate_uncached_input_tokens(&input.request);
-        let model_turn_id = stravia_runtime_contract::identifier::new_id();
+        let model_turn_id = stravia_runtime_contract::identifier::new_type_id(
+            stravia_runtime_contract::identifier::prefix::TRN,
+        );
         let operation_started = Instant::now();
         let standalone = input.purpose == super::ModelTurnPurpose::Compact;
         let observer = input.observer.clone();
@@ -401,7 +403,9 @@ fn register_compaction_stream(spec: CompactionStreamSpec) -> super::CanonicalEve
             let operation_id = if matches!(mode, CompactionMode::Standalone) {
                 model_turn_id.clone()
             } else {
-                stravia_runtime_contract::identifier::new_id()
+                stravia_runtime_contract::identifier::new_type_id(
+                    stravia_runtime_contract::identifier::prefix::CMP,
+                )
             };
             let operation_event =
                 |phase, registration_id, error_code| RunEvent::CompactionOperation {
@@ -449,8 +453,9 @@ fn register_compaction_stream(spec: CompactionStreamSpec) -> super::CanonicalEve
                 }
             };
             let atomic_checkpoint_id = if let Some(lease) = atomic_lease.as_ref() {
-                let checkpoint = uuid::Uuid::new_v4();
-                if let Err(error) = lease.checkpoint(checkpoint).await {
+                let checkpoint =
+                    stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
+                if let Err(error) = lease.checkpoint(&checkpoint).await {
                     event = Err(ModelTurnError::new(
                         "atomic_state_unavailable",
                         error.to_string(),
@@ -777,7 +782,10 @@ fn execute_inner(
                     if last_error.is_some()
                         && matches!(
                             error.code.as_str(),
-                            "model_unavailable" | "provider_unavailable" | "invalid_request"
+                            "model_unavailable"
+                                | "provider_unavailable"
+                                | "invalid_request"
+                                | "allowance_suspended"
                         ) =>
                 {
                     break;
@@ -963,7 +971,9 @@ fn execute_inner(
                 }
                 if matches!(
                     failure.error.code.as_str(),
-                    "target_ineligible" | "target_purpose_mismatch"
+                    "target_ineligible"
+                        | "target_purpose_mismatch"
+                        | "native_image_generation_unsupported"
                 ) {
                     if !sent
                         .as_ref()
@@ -973,8 +983,19 @@ fn execute_inner(
                     }
                     attempts.skip_current();
                     excluded.insert(selected_target_key(&target));
-                    last_error = Some(failure);
+                    // 不适配的候选没有发送请求，不能将已发生的上游故障改报为客户端错误。
+                    if !last_error.as_ref().is_some_and(AttemptFailure::is_upstream) {
+                        last_error = Some(failure);
+                    }
                     continue 'targets;
+                }
+                if failure.suspend_model_allowance(gateway, &target).await {
+                    attempts.skip_current();
+                    if native_compaction_requested {
+                        return Err(failure.finish(input.observer.as_ref()));
+                    }
+                    last_error = Some(failure);
+                    break;
                 }
                 if native_compaction_requested {
                     if failure.error.code == "vendor_operation_unsupported" {
@@ -1187,6 +1208,8 @@ impl Drop for UpstreamLocalWork<'_> {
 }
 
 struct PreparedAttempt {
+    read_scope: ReadExposureScope,
+    generate_scope: GenerateExposureScope,
     model_turn_id: String,
     model_turn_registration: Option<Arc<ModelTurnRegistration>>,
     authorization: ModelTurnAuthorization,
@@ -1293,6 +1316,23 @@ impl AttemptFailure {
     fn is_upstream(&self) -> bool {
         self.diagnostic.source.as_deref() == Some("upstream")
     }
+
+    async fn suspend_model_allowance(&self, gateway: &Gateway, target: &SelectedTarget) -> bool {
+        if self.is_upstream()
+            && !self.vendor_invalid_request
+            && let Some(delay) = super::model_allowance_retry_after(
+                target,
+                self.error.upstream_error_kind.as_ref(),
+                self.diagnostic.status_code,
+                self.retry_after,
+            )
+            && !request_level_failure(self)
+        {
+            return super::suspend_model_allowance(gateway, target, delay).await;
+        }
+        false
+    }
+
     fn reroutable(code: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
             error: Box::new(ModelTurnError::new(code, message)),
@@ -1557,9 +1597,19 @@ async fn prepare_attempt(
     }
     // 保留本 Target 钳制之前的档位；选定实际协议后仍从原档位择邻。
     let requested_thinking_level = provider_request.reasoning.level;
+    let has_configuration_updates = provider_request.has_configuration_updates();
+    let any_config_update_thinking_level = has_configuration_updates
+        && provider_request.items.iter().any(|item| {
+            item.configuration_update_ref()
+                .and_then(|update| update.reasoning.as_ref())
+                .and_then(|reasoning| reasoning.level)
+                .is_some()
+        });
     // 无客户端档位或 Route 默认档位时，不克隆、反序列化整份模型 metadata。
-    let canonical_model_metadata = requested_thinking_level
-        .and(provider_model)
+    let canonical_model_metadata = (requested_thinking_level.is_some()
+        || any_config_update_thinking_level)
+        .then_some(provider_model)
+        .flatten()
         .and_then(|metadata| {
             serde_json::from_value::<crate::provider_models::ProviderModelMetadata>(
                 serde_json::Value::Object(metadata.extensions.clone().into_iter().collect()),
@@ -1593,6 +1643,11 @@ async fn prepare_attempt(
     let ingress = input.request.meta.source_protocol;
     let egress =
         stravia_protocol_codec::registry::ProtocolRegistry::global().resolve_alias(&protocol_hint);
+    // 先确定真实协议，再裁剪本 Target 的副本；续接证明和发送必须看到同一工具集合。
+    let generate_scope = match &input.client_tools {
+        Some(plan) => plan.project_generation(&execution, egress, &mut provider_request)?,
+        None => GenerateExposureScope::default(),
+    };
     let protocol_identity = egress
         .map(Into::into)
         .or_else(|| (!protocol_hint.is_empty()).then(|| protocol_hint.clone().into()));
@@ -1638,19 +1693,63 @@ async fn prepare_attempt(
         }))
     });
     // 持久化证明必须绑定 stage 将采用的最终 Target controls。
-    let resolved_thinking = requested_thinking_level.and_then(|requested| {
-        crate::thinking::resolve_runtime_thinking_level(
-            &target.thinking_level_map,
-            requested,
-            &canonical_model_metadata,
-            Some(&protocol_hint),
-        )
+    let preserve_configuration_updates = egress.is_some_and(|endpoint| {
+        endpoint.protocol == stravia_runtime_contract::protocol::ids::Protocol::OpenResponses
     });
-    let resolved_level = resolved_thinking.map(|(level, _)| level);
-    if resolved_level != provider_request.reasoning.level || resolved_thinking.is_some() {
-        let reasoning = &mut Arc::make_mut(&mut provider_request).reasoning;
-        reasoning.level = resolved_level;
-        reasoning.target_control = resolved_thinking.map(|(_, control)| control.clone());
+    if has_configuration_updates && !preserve_configuration_updates {
+        if let Some(effective) = provider_request.effective_configuration_update() {
+            let effective_requested_level = effective
+                .reasoning
+                .as_ref()
+                .and_then(|reasoning| reasoning.level)
+                .or(requested_thinking_level);
+            let request_mut = Arc::make_mut(&mut provider_request);
+            request_mut.apply_configuration_update(&effective);
+            let resolved_thinking = effective_requested_level.and_then(|requested| {
+                crate::thinking::resolve_runtime_thinking_level(
+                    &target.thinking_level_map,
+                    requested,
+                    &canonical_model_metadata,
+                    Some(&protocol_hint),
+                )
+            });
+            let resolved_level = resolved_thinking.map(|(level, _)| level);
+            request_mut.reasoning.level = resolved_level;
+            request_mut.reasoning.target_control =
+                resolved_thinking.map(|(_, control)| control.clone());
+        }
+    } else {
+        let resolved_thinking = requested_thinking_level.and_then(|requested| {
+            crate::thinking::resolve_runtime_thinking_level(
+                &target.thinking_level_map,
+                requested,
+                &canonical_model_metadata,
+                Some(&protocol_hint),
+            )
+        });
+        let resolved_level = resolved_thinking.map(|(level, _)| level);
+        if resolved_level != provider_request.reasoning.level || resolved_thinking.is_some() {
+            let reasoning = &mut Arc::make_mut(&mut provider_request).reasoning;
+            reasoning.level = resolved_level;
+            reasoning.target_control = resolved_thinking.map(|(_, control)| control.clone());
+        }
+        if has_configuration_updates && preserve_configuration_updates {
+            for item in &mut Arc::make_mut(&mut provider_request).items {
+                if let Some(update) = item.configuration_update_mut()
+                    && let Some(reasoning) = update.reasoning.as_mut()
+                    && let Some(requested) = reasoning.level
+                {
+                    let resolved = crate::thinking::resolve_runtime_thinking_level(
+                        &target.thinking_level_map,
+                        requested,
+                        &canonical_model_metadata,
+                        Some(&protocol_hint),
+                    );
+                    reasoning.level = resolved.map(|(level, _)| level);
+                    reasoning.target_control = resolved.map(|(_, control)| control.clone());
+                }
+            }
+        }
     }
     let mut boundaries = lineage
         .prepare_attempt_boundaries(
@@ -1664,6 +1763,23 @@ async fn prepare_attempt(
         )
         .await
         .map_err(|error| AttemptFailure::terminal(error.code(), error.to_string()))?;
+    if has_configuration_updates && !preserve_configuration_updates {
+        let mut config_removed_items = Vec::new();
+        let mut index = 0;
+        Arc::make_mut(&mut provider_request).items.retain(|item| {
+            let original_index = index;
+            index += 1;
+            if item.is_configuration_update() {
+                if boundaries.has_map() {
+                    config_removed_items.push(original_index);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        boundaries.record_removed_items(&config_removed_items);
+    }
     let mut removed_items = Vec::new();
     let thinking_replayed = has_thinking
         && stravia_protocol_codec::transform::prepare_thinking_replay_with_removals(
@@ -1842,6 +1958,11 @@ async fn prepare_attempt(
     }
 
     Ok(PreparedAttempt {
+        read_scope: input
+            .client_tools
+            .as_ref()
+            .map_or(ReadExposureScope::NONE, |plan| plan.read),
+        generate_scope,
         model_turn_id: model_turn_id.to_owned(),
         model_turn_registration,
         authorization: input.authorization,
@@ -2131,6 +2252,7 @@ async fn begin_attempt(
         .then(|| Arc::new(AtomicBool::new(false)));
     let model_turn_id = prepared.model_turn_id.clone();
     let route_context = prepared.route.clone();
+    let generate_scope = prepared.generate_scope;
     let publication = VendorPublication::default();
     // 提供方视图仅用于续接证明和 Target 控制，本地历史仍使用客户端视图。
     // 证明必须涵盖完整输入，不能把 continuation delta 当作完整历史。
@@ -2271,6 +2393,7 @@ async fn begin_attempt(
         Ok(Ok(ready)) => {
             driver.deadline_guard = Some(deadline_guard);
             Ok(ModelTurn {
+                generate_scope,
                 tool_feedback_enabled,
                 model_turn_id,
                 provider_request: effective_request,
@@ -2594,8 +2717,9 @@ async fn drive_vendor_attempt(
                     None,
                     Some(&failure.diagnostic),
                 );
-                let admin = gateway.admin();
-                let refresh = admin.recover_provider_auth_with_lease(
+                let admin_runtime = gateway.admin_runtime();
+                let refresh = admin_runtime.recover_provider_auth_with_lease(
+                    &gateway,
                     &prepared.route.provider_id,
                     &prepared.pinned_execution,
                     operation_cancellation.clone(),
@@ -2668,6 +2792,14 @@ async fn drive_vendor_attempt(
                 first_token_window.notify_one();
             }
             Err(failure) => {
+                if failure.error.upstream_error_kind == Some(AiErrorKind::ContentFiltered)
+                    && !prepared.compact
+                {
+                    policy
+                        .state
+                        .record_content_filter(&principal, &route_id, &canonical_request)
+                        .await;
+                }
                 finish_vendor_failure(
                     &mut lifecycle,
                     &policy,
@@ -2791,6 +2923,7 @@ async fn finish_vendor_failure(
         && failure.error.code != "deadline_exceeded"
         && !failure.vendor_invalid_request
         && !request_level_failure(&failure)
+        && !failure.suspend_model_allowance(gateway, target).await
     {
         policy.record_failure(target, failure.retry_after);
     }
@@ -2898,13 +3031,25 @@ fn classify_upstream_failure(
 ) -> AttemptFailure {
     use stravia_runtime_contract::protocol::ir::{AiError, AiErrorKind};
 
-    let kind = model_error_kind.unwrap_or_else(|| {
-        upstream_status
-            .map(|status| AiError::kind_from_status(status, None))
-            .unwrap_or(AiErrorKind::Unknown)
-    });
-    let authentication_failed = upstream_status == Some(401)
-        || (upstream_status != Some(403) && matches!(&kind, AiErrorKind::AuthenticationError));
+    let kind = match (upstream_status, model_error_kind) {
+        (Some(401), _) => AiErrorKind::AuthenticationError,
+        (_, Some(kind)) => kind,
+        (Some(status), None) => AiError::kind_from_status(status, None),
+        (None, None) => AiErrorKind::Unknown,
+    };
+    if kind == AiErrorKind::ContentFiltered {
+        return AttemptFailure::upstream(
+            kind,
+            upstream_status,
+            "content_filtered",
+            "The upstream content policy blocked this request.",
+            None,
+        )
+        .with_client_status(Some(400))
+        .with_diagnostic_message(diagnostic_message);
+    }
+    let authentication_failed =
+        upstream_status != Some(403) && kind == AiErrorKind::AuthenticationError;
     let (code, message) = if authentication_failed {
         ("provider_auth_error", "Vendor authentication failed")
     } else {
@@ -3027,6 +3172,9 @@ fn stream_delta_failure(delta: &AiStreamDelta, preserve_upstream_error: bool) ->
                 failure.error.message = "Vendor upstream stream error".into();
             }
             if preserve_upstream_error {
+                if let Some(status) = error.status_code.filter(|status| *status >= 400) {
+                    failure.error.upstream_status = Some(status);
+                }
                 failure.error.upstream_body = error.raw.clone().map(|mut body| {
                     crate::interaction_observation::redact_value(&mut body);
                     Box::new(body)
@@ -3356,6 +3504,76 @@ fn request_contains_video(request: &AiRequest) -> bool {
             )
         })
     })
+}
+
+impl super::ClientToolPlan {
+    /// 只修改当前 Target 的工具。确定不编码时保留原自动候选；未知或无法满足强制选择时换目标。
+    fn project_generation(
+        &self,
+        execution: &PreparedVendorExecution,
+        egress: Option<stravia_runtime_contract::protocol::ids::ProtocolId>,
+        request: &mut Arc<AiRequest>,
+    ) -> Result<GenerateExposureScope, AttemptFailure> {
+        use super::NativeImageIntent;
+        use crate::media_generation::platform;
+        use stravia_runtime_contract::protocol::ids::OPEN_RESPONSES_2026_04_24;
+        use stravia_runtime_contract::protocol::ir::NativeTool;
+
+        let models = self.generation_models.as_deref();
+        let generate = GenerateExposureScope {
+            image: models.is_some_and(|m| !m.image.is_empty()),
+            speech: models.is_some_and(|m| !m.speech.is_empty()),
+        };
+        if self.native_image == NativeImageIntent::Absent {
+            return Ok(generate);
+        }
+        let model = execution.provider().model_metadata.as_ref();
+        let delivery = match (execution.forwards_responses_image_generation(), egress) {
+            _ if model.is_some_and(vendor_metadata_declares_only_image_operation) => None,
+            (Some(false), _) => Some(false),
+            (Some(true), Some(protocol)) if protocol != OPEN_RESPONSES_2026_04_24 => Some(false),
+            (Some(true), Some(_)) => model.map(|_| true),
+            _ => None,
+        };
+        match delivery {
+            Some(false) if self.native_image == NativeImageIntent::Optional => {
+                Arc::make_mut(request).parameters.native_tools.retain(|tool| !matches!(tool, NativeTool::ImageGeneration(_)));
+                Ok(generate)
+            }
+            Some(true) if stravia_protocol_codec::codec::open_responses::hosted_image_generation_requested(request) => {
+                // 唯一声明工具的 required 不能被后来注入的平台工具满足。
+                use stravia_runtime_contract::protocol::ir::{NativeToolKind, ToolChoice};
+                if self.native_image == NativeImageIntent::Forced
+                    && matches!(request.tool_choice, Some(ToolChoice::Required))
+                    && request.tools.as_ref().is_some_and(|tools| !tools.is_empty())
+                {
+                    Arc::make_mut(request).tool_choice = Some(ToolChoice::Native(NativeToolKind::ImageGeneration));
+                }
+                if self.generate_declared || !generate.image {
+                    return Ok(generate);
+                }
+                let scope = GenerateExposureScope { image: false, ..generate };
+                let tools = &mut Arc::make_mut(request).tools;
+                if let Some(list) = tools {
+                    if let Some(models) = models.filter(|m| !m.speech.is_empty()) {
+                        if let Some(spec) = list.iter_mut().find(|t| t.name == platform::TOOL_NAME) {
+                            platform::apply_scope(spec, &[], &models.speech, self.activity_title);
+                        }
+                    } else {
+                        list.retain(|t| t.name != platform::TOOL_NAME);
+                        if list.is_empty() {
+                            *tools = None;
+                        }
+                    }
+                }
+                Ok(scope)
+            }
+            _ => Err(AttemptFailure::reroutable(
+                "native_image_generation_unsupported",
+                "No eligible Target can forward the requested native image_generation tool and choice",
+            )),
+        }
+    }
 }
 
 fn vendor_metadata_declares_only_image_operation(

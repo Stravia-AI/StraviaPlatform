@@ -710,8 +710,8 @@ export function isActiveDownloadStatus(status: WorkerDownloadJobStatus): boolean
   return ACTIVE_DOWNLOAD_STATUSES[status]
 }
 
-export function downloadProgressPercent(downloadedBytes: number, totalBytes: number): number | null {
-  if (!Number.isFinite(totalBytes) || totalBytes <= 0) return null
+export function downloadProgressPercent(downloadedBytes: number, totalBytes: number | null | undefined): number | null {
+  if (totalBytes == null || !Number.isFinite(totalBytes) || totalBytes <= 0) return null
   return Math.min(100, Math.max(0, Math.round((Math.max(0, downloadedBytes) / totalBytes) * 100)))
 }
 
@@ -876,14 +876,6 @@ export function patchComponentJobsFromSse(
     updated_at: event.timestamp_ms,
   }
   return { jobs: { ...currentMap, [event.component_id]: nextState } }
-}
-
-export function componentProgressPercent(
-  downloadedBytes: number,
-  totalBytes: number | null | undefined,
-): number | null {
-  if (totalBytes == null || !Number.isFinite(totalBytes) || totalBytes <= 0) return null
-  return Math.min(100, Math.max(0, Math.round((Math.max(0, downloadedBytes) / totalBytes) * 100)))
 }
 
 export function componentStageLabel(stage: string, locale: Locale = getLocale()): string {

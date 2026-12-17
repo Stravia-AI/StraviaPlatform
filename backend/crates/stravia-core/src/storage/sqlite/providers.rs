@@ -1,4 +1,16 @@
 use super::*;
+use crate::storage::money::ProviderWithBasis;
+
+macro_rules! provider_select {
+    ($suffix:literal) => {
+        concat!(
+            "SELECT providers.*, (SELECT basis FROM provider_cost_plans ",
+            "WHERE provider_id = providers.id ORDER BY effective_from DESC, id DESC LIMIT 1) ",
+            "AS latest_basis FROM providers ",
+            $suffix
+        )
+    };
+}
 
 #[derive(Clone)]
 pub(super) struct SqliteProviderStore {
@@ -9,33 +21,27 @@ pub(super) struct SqliteProviderStore {
 #[async_trait]
 impl ProviderStore for SqliteProviderStore {
     async fn list(&self) -> anyhow::Result<Vec<Provider>> {
-        let mut providers = sqlx::query_as::<_, Provider>(
-    "SELECT id, name, vendor, protocol, base_url, preset_key, channel, models_source, static_models, api_key, adapter_credentials, vendor_options, auth_mode, proxy_mode, last_test_success, last_test_at, is_enabled, credential_status, credential_invalid_at, revision, created_at, updated_at FROM providers ORDER BY created_at DESC",
-            )
+        sqlx::query_as::<_, ProviderWithBasis>(provider_select!("ORDER BY created_at DESC"))
             .fetch_all(&self.pool)
-            .await?;
-        let bases = load_cost_bases(&self.pool).await?;
-        for provider in &mut providers {
-            provider.cost_basis = bases.get(&provider.id).copied().unwrap_or_default();
-        }
-        Ok(providers)
+            .await?
+            .into_iter()
+            .map(ProviderWithBasis::decode)
+            .collect()
     }
 
     async fn get(&self, id: &str) -> anyhow::Result<Option<Provider>> {
-        let mut provider = sqlx::query_as::<_, Provider>(
-    "SELECT id, name, vendor, protocol, base_url, preset_key, channel, models_source, static_models, api_key, adapter_credentials, vendor_options, auth_mode, proxy_mode, last_test_success, last_test_at, is_enabled, credential_status, credential_invalid_at, revision, created_at, updated_at FROM providers WHERE id = ?",
-            )
+        sqlx::query_as::<_, ProviderWithBasis>(provider_select!("WHERE id = ?"))
             .bind(id)
             .fetch_optional(&self.pool)
-            .await?;
-        if let Some(provider) = provider.as_mut() {
-            load_cost_basis(&self.pool, provider).await?;
-        }
-        Ok(provider)
+            .await?
+            .map(ProviderWithBasis::decode)
+            .transpose()
     }
 
     async fn create(&self, input: CreateProviderRecord) -> anyhow::Result<Provider> {
-        let id = stravia_runtime_contract::identifier::new_id();
+        let id = stravia_runtime_contract::identifier::new_type_id(
+            stravia_runtime_contract::identifier::prefix::PRV,
+        );
         let vendor = normalize_provider_vendor(input.vendor.as_deref());
         let models_source = input.effective_models_source().map(ToString::to_string);
         if !is_valid_provider_auth_mode(&input.auth_mode) {
@@ -226,7 +232,9 @@ impl ProviderStore for SqliteProviderStore {
                  price_usd_nanos, price_custom_nanos, price_currency, created_at) \
                  VALUES (?, ?, ?, 'usage', NULL, NULL, NULL, NULL, ?)",
             )
-            .bind(stravia_runtime_contract::identifier::new_id())
+            .bind(stravia_runtime_contract::identifier::new_type_id(
+                stravia_runtime_contract::identifier::prefix::PRV,
+            ))
             .bind(id)
             .bind(effective_from)
             .bind(now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
@@ -404,6 +412,52 @@ impl ProviderStore for SqliteProviderStore {
         .transpose()
     }
 
+    async fn list_allowance_suspensions(
+        &self,
+        provider_ids: &[String],
+    ) -> anyhow::Result<
+        std::collections::HashMap<String, crate::db::models::AllowanceSuspensionState>,
+    > {
+        let mut states = std::collections::HashMap::with_capacity(provider_ids.len());
+        if provider_ids.is_empty() {
+            return Ok(states);
+        }
+        for chunk in provider_ids.chunks(400) {
+            let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                "SELECT provider_id, suspended, suspended_at, triggered_keys, earliest_reset_at, evidence_completed_at \
+                 FROM provider_allowance_suspensions WHERE provider_id IN (",
+            );
+            let mut separated = query.separated(", ");
+            for id in chunk {
+                separated.push_bind(id);
+            }
+            separated.push_unseparated(")");
+            let rows: Vec<(String, bool, Option<String>, String, Option<i64>, i64)> =
+                query.build_query_as().fetch_all(&self.pool).await?;
+            for (
+                provider_id,
+                suspended,
+                suspended_at,
+                json,
+                earliest_reset_at,
+                evidence_completed_at,
+            ) in rows
+            {
+                states.insert(
+                    provider_id,
+                    crate::db::models::AllowanceSuspensionState {
+                        suspended,
+                        suspended_at,
+                        triggered_keys: serde_json::from_str(&json)?,
+                        earliest_reset_at,
+                        evidence_completed_at,
+                    },
+                );
+            }
+        }
+        Ok(states)
+    }
+
     async fn allowance_suspended_provider_ids(
         &self,
     ) -> anyhow::Result<std::collections::HashSet<String>> {
@@ -414,6 +468,61 @@ impl ProviderStore for SqliteProviderStore {
         .await?
         .into_iter()
         .collect())
+    }
+
+    async fn model_allowance_suspensions(
+        &self,
+    ) -> anyhow::Result<
+        std::sync::Arc<std::collections::HashMap<String, std::collections::HashMap<String, i64>>>,
+    > {
+        let rows: Vec<(String, String, i64)> = sqlx::query_as(
+            "SELECT provider_id, model_id, until_ms FROM provider_model_allowance_suspensions WHERE until_ms > ?",
+        ).bind(chrono::Utc::now().timestamp_millis()).fetch_all(&self.pool).await?;
+        let mut states =
+            std::collections::HashMap::<String, std::collections::HashMap<String, i64>>::new();
+        for (provider_id, model_id, until_ms) in rows {
+            states
+                .entry(provider_id)
+                .or_default()
+                .insert(model_id, until_ms);
+        }
+        Ok(std::sync::Arc::new(states))
+    }
+
+    async fn record_model_allowance_suspension(
+        &self,
+        provider_id: &str,
+        model_id: &str,
+        observed_at_micros: i64,
+        until_ms: i64,
+    ) -> anyhow::Result<()> {
+        let mut tx = self.pool.begin_write().await?;
+        sqlx::query(
+            "INSERT INTO provider_model_allowance_suspensions (provider_id, model_id, observed_at_micros, until_ms) VALUES (?, ?, ?, ?) ON CONFLICT (provider_id, model_id) DO UPDATE SET observed_at_micros = MAX(provider_model_allowance_suspensions.observed_at_micros, excluded.observed_at_micros), until_ms = MAX(provider_model_allowance_suspensions.until_ms, excluded.until_ms)",
+        ).bind(provider_id).bind(model_id).bind(observed_at_micros).bind(until_ms).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn clear_model_allowance_suspensions(
+        &self,
+        provider_id: &str,
+        model_id: Option<&str>,
+        observed_through_micros: i64,
+    ) -> anyhow::Result<()> {
+        let mut tx = self.pool.begin_write().await?;
+        match model_id {
+            Some(model_id) => {
+                sqlx::query("DELETE FROM provider_model_allowance_suspensions WHERE provider_id = ? AND model_id = ? AND observed_at_micros <= ?")
+                    .bind(provider_id).bind(model_id).bind(observed_through_micros).execute(&mut *tx).await?;
+            }
+            None => {
+                sqlx::query("DELETE FROM provider_model_allowance_suspensions WHERE provider_id = ? AND observed_at_micros <= ?")
+                    .bind(provider_id).bind(observed_through_micros).execute(&mut *tx).await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(())
     }
 
     async fn record_account_hold(
@@ -602,6 +711,89 @@ impl ProviderStore for SqliteProviderStore {
         .transpose()
     }
 
+    async fn list_account_holds(
+        &self,
+        provider_ids: &[String],
+    ) -> anyhow::Result<
+        std::collections::HashMap<String, crate::db::models::ProviderAccountHoldState>,
+    > {
+        let mut states = std::collections::HashMap::with_capacity(provider_ids.len());
+        if provider_ids.is_empty() {
+            return Ok(states);
+        }
+        for chunk in provider_ids.chunks(400) {
+            let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                "SELECT provider_id, held, reason, source_operation, account_label, action_url, learn_more_url, \
+                 held_at, updated_at, evidence_revision, evidence_oauth_connection_id, \
+                 evidence_at_micros, cleared_at_micros \
+                 FROM provider_account_holds WHERE provider_id IN (",
+            );
+            let mut separated = query.separated(", ");
+            for id in chunk {
+                separated.push_bind(id);
+            }
+            separated.push_unseparated(")");
+            let rows: Vec<(
+                String,
+                bool,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                String,
+                i64,
+                Option<String>,
+                i64,
+                i64,
+            )> = query.build_query_as().fetch_all(&self.pool).await?;
+            for (
+                provider_id,
+                held,
+                reason,
+                source_operation,
+                account_label,
+                action_url,
+                learn_more_url,
+                held_at,
+                updated_at,
+                evidence_revision,
+                evidence_oauth_connection_id,
+                evidence_at_micros,
+                cleared_at_micros,
+            ) in rows
+            {
+                let parsed_reason = match reason.as_deref() {
+                    Some(raw) => Some(
+                        stravia_vendor_sdk::AccountHoldReason::parse(raw).ok_or_else(|| {
+                            anyhow::anyhow!("invalid provider account hold reason `{raw}`")
+                        })?,
+                    ),
+                    None => None,
+                };
+                states.insert(
+                    provider_id,
+                    crate::db::models::ProviderAccountHoldState {
+                        held,
+                        reason: parsed_reason,
+                        source_operation,
+                        account_label,
+                        action_url,
+                        learn_more_url,
+                        held_at,
+                        updated_at,
+                        evidence_revision,
+                        evidence_oauth_connection_id,
+                        evidence_at_micros,
+                        cleared_at_micros,
+                    },
+                );
+            }
+        }
+        Ok(states)
+    }
+
     async fn account_held_provider_ids(&self) -> anyhow::Result<std::collections::HashSet<String>> {
         Ok(sqlx::query_scalar::<_, String>(
             "SELECT provider_id FROM provider_account_holds WHERE held = TRUE",
@@ -627,6 +819,7 @@ impl ProviderStore for SqliteProviderStore {
          revision = revision + 1
      WHERE id = ?
        AND revision = ?
+       AND credential_status != 'invalid'
        AND ((? IS NULL AND NOT EXISTS (
                SELECT 1 FROM provider_oauth_credentials WHERE provider_id = providers.id))
             OR (? IS NOT NULL AND EXISTS (
@@ -676,46 +869,6 @@ pub(super) fn normalize_provider_vendor(vendor: Option<&str>) -> Option<String> 
         .map(str::trim)
         .filter(|v| !v.is_empty())
         .map(|v| v.to_lowercase())
-}
-
-async fn load_cost_basis(pool: &SqlitePool, provider: &mut Provider) -> anyhow::Result<()> {
-    let basis: Option<String> = sqlx::query_scalar(
-        "SELECT basis FROM provider_cost_plans WHERE provider_id = ? \
-         ORDER BY effective_from DESC, id DESC LIMIT 1",
-    )
-    .bind(&provider.id)
-    .fetch_optional(pool)
-    .await?;
-    provider.cost_basis = basis
-        .as_deref()
-        .map(crate::storage::money::parse_cost_basis)
-        .transpose()?
-        .unwrap_or_default();
-    Ok(())
-}
-
-async fn load_cost_bases(
-    pool: &SqlitePool,
-) -> anyhow::Result<std::collections::HashMap<String, crate::pricing::CostBasis>> {
-    let rows: Vec<(String, String)> = sqlx::query_as(
-        "SELECT provider_id, basis FROM (\
-           SELECT provider_id, basis, \
-                  ROW_NUMBER() OVER (\
-                    PARTITION BY provider_id ORDER BY effective_from DESC, id DESC\
-                  ) AS row_number \
-           FROM provider_cost_plans\
-         ) WHERE row_number = 1",
-    )
-    .fetch_all(pool)
-    .await?;
-    rows.into_iter()
-        .map(|(provider_id, basis)| {
-            Ok((
-                provider_id,
-                crate::storage::money::parse_cost_basis(&basis)?,
-            ))
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -791,6 +944,21 @@ mod tests {
         };
         crate::storage::traits::verify_oauth_refresh_recovery_storage_contract(&oauth, &provider.id)
             .await
+    }
+
+    #[tokio::test]
+    async fn model_allowance_suspension_storage_contract() -> anyhow::Result<()> {
+        let store = store().await;
+        let provider = create_provider(&store, "model-suspension").await;
+        let other = create_provider(&store, "model-suspension-other").await;
+        let storage = crate::storage::SqliteStorage::from_pool(store.pool.clone());
+        crate::storage::traits::verify_model_allowance_suspension_storage_contract(
+            &store,
+            &storage,
+            &provider.id,
+            &other.id,
+        )
+        .await
     }
 
     #[tokio::test]

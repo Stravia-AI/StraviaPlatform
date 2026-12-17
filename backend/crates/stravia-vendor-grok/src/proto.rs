@@ -1,7 +1,7 @@
-//! Minimal protobuf wire codec and ConnectRPC framing for Cursor / Grok Build 2.0.13.
+//! Minimal protobuf wire codec and ConnectRPC framing for Cursor / Grok Build unified.
 //!
 //! Wire field numbers match the protobuf descriptors extracted from
-//! Grok Build 2.0.13 (`xai-grok-agent-host.cjs`, `aiserver.v1.*`).
+//! Grok Build 2.0.15 (`xai-grok-agent-host.cjs`, `aiserver.v1.*`).
 
 use std::io::Read as _;
 
@@ -409,15 +409,20 @@ pub(crate) struct RoutingMessage<'a> {
     pub(crate) text: &'a str,
 }
 
+pub(crate) struct RunConversation {
+    pub(crate) id: String,
+    pub(crate) fork_source: Option<String>,
+}
+
 pub(crate) fn encode_run_request(
-    conversation_id: &str,
+    conversation: &RunConversation,
     model_id: &str,
     max_mode: bool,
     parameters: &[ModelParameter],
     routing_messages: &[RoutingMessage<'_>],
 ) -> Vec<u8> {
     let mut w = ProtoWriter::new();
-    w.write_string(1, conversation_id);
+    w.write_string(1, &conversation.id);
     w.write_message(3, &encode_requested_model(model_id, max_mode, parameters));
     for msg in routing_messages {
         let mut rm = ProtoWriter::new();
@@ -427,9 +432,12 @@ pub(crate) fn encode_run_request(
     }
     w.write_string(5, "agent");
     w.write_bool(10, true); // supports_long_reasoning_reminder
-    w.write_string(16, "unspecified"); // turn_agent_mode
+    let resumed = routing_messages.iter().any(|msg| msg.role == 2);
+    w.write_string(16, if resumed { "agent" } else { "unspecified" });
     w.write_bool(17, true); // supports_agent_loop_error
-    w.write_string(28, conversation_id); // prompt_cache_key
+    if let Some(source) = &conversation.fork_source {
+        w.write_string(28, source); // prompt_cache_key
+    }
     w.into_bytes()
 }
 

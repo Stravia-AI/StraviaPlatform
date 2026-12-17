@@ -314,6 +314,8 @@ pub(super) async fn normalize_error_response(response: Response) -> Response {
             "allowance_suspended" => Some("allowance_suspended"),
             "api_key_spend_limit_reached" => Some("api_key_spend_limit_reached"),
             "invalid_request" => Some("invalid_request"),
+            "invalid_skip_injection" => Some("invalid_skip_injection"),
+            "native_image_generation_unsupported" => Some("native_image_generation_unsupported"),
             "unsupported_feature" => Some("unsupported_feature"),
             "previous_response_not_found" => Some("previous_response_not_found"),
             "item_reference_not_found" => Some("item_reference_not_found"),

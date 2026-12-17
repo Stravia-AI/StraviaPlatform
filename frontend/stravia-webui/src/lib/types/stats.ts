@@ -11,7 +11,10 @@ export interface StatsWindow {
  * `api_key_ids` 具备完整请求级与上游尝试级指标；`provider_ids` / `worker_ids` 仅提供上游尝试级指标。
  */
 export type StatsFilter =
-  { provider_ids: readonly string[] } | { api_key_ids: readonly string[] } | { worker_ids: readonly string[] }
+  | { provider_ids: readonly string[] }
+  | { api_key_ids: readonly string[] }
+  | { worker_ids: readonly string[] }
+  | { project_ids: readonly string[] }
 
 export interface PhysicalMetricsTotals {
   image_count?: number
@@ -49,6 +52,8 @@ export interface StatsOverview extends PhysicalMetricsTotals {
   /** 成功 Target attempts 的总输出 / 总完整耗时（tok/s）；任一样本缺输出或耗时为 null。 */
   avg_output_tps: number | null
   currency: DisplayCurrency
+  /** Internal charges, independent of provider cost. */
+  billing: MoneyAmount
   actual_cost: MoneyAmount
   /** 窗口内存在订阅生效段时的整体订阅对比；否则为 null。 */
   subscription: SubscriptionValue | null
@@ -168,6 +173,30 @@ export interface ApiKeyStats {
   api_key_id: string
   api_key_name: string
   request_count: number
+  total_input_tokens: number | null
+  total_output_tokens: number | null
+  cache_read_tokens: number | null
+  cache_write_tokens: number | null
+  reasoning_tokens: number | null
+  last_used_at: number
+  currency: DisplayCurrency
+  cost: MoneyAmount
+  billing: MoneyAmount
+}
+
+export interface ProjectStats {
+  deleted: boolean
+  project_id: string
+  project_name: string
+  request_count: number
+  /** 24 consecutive hours from start_at, only for a one-day window. */
+  hourly_requests?: number[]
+  terminal_request_count: number
+  failed_request_count: number
+  recovered_request_count: number
+  recovery_known_request_count: number
+  upstream_request_count: number
+  upstream_error_count: number
   total_input_tokens: number | null
   total_output_tokens: number | null
   cache_read_tokens: number | null

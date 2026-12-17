@@ -9,6 +9,9 @@ pub enum LoadError {
     InvalidComponent(String),
     #[error("plugin imports forbidden interface `{0}`")]
     ForbiddenImport(String),
+    /// Actual import or required-export types cannot be linked by this host.
+    #[error("plugin component contract is incompatible with this host")]
+    IncompatibleComponent(String),
     #[error(
         "plugin interface `{interface}` requires ABI {required}, but this host supports {available}; rebuild the plugin for this host"
     )]

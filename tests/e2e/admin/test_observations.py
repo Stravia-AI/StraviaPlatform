@@ -20,6 +20,8 @@ from urllib.request import Request, urlopen
 import pytest
 
 from tests.common.helpers import (
+    create_scoped_project,
+    WebSession,
     download_observation_bundle,
     encode_storage_json,
     observation_bundle_events,
@@ -28,14 +30,51 @@ from tests.common.helpers import (
     http_request,
     initialize_server,
     minimal_mock_provider,
+    responses_websocket_completed,
     start_stravia_server,
     stop_stravia_server,
     wait_for_setup_token,
     wait_until_ready,
+    websocket_read_exact,
 )
 from tests.common.observation_contents import (
     assert_summary_has_only_refs, attempt_finishes, input_text, output_text,
 )
+
+
+def _restart_observation_server(admin_env: dict[str, Any], stravia_binary: Path) -> None:
+    stop_stravia_server(admin_env["process"], admin_env["logs"])
+    port = urlparse(admin_env["admin"]).port
+    proc, logs = start_stravia_server(
+        stravia_binary=stravia_binary,
+        args=[
+            "--host", "127.0.0.1", "--port", str(port),
+            "--data-dir", str(admin_env["data_dir"]),
+            "--proxy-cors-origin", admin_env["proxy_cors_origin"],
+        ],
+    )
+    admin_env.update({"process": proc, "logs": logs})
+    wait_until_ready(f"{admin_env['admin']}/api/v1/auth/state")
+    session = WebSession(admin_env["admin"])
+    status, body = session.request(
+        "POST", "/api/v1/auth/login",
+        {"username": admin_env["username"], "password": admin_env["password"]},
+    )
+    assert status == 200, body
+    admin_env["auth"] = session.auth_headers()
+
+
+def _create_peer_key(env: dict[str, Any], first_key: str, name: str) -> str:
+    # Same Project, different Principal: Project isolation must not mask this boundary.
+    url = f"{env['admin']}/api/v1/api-keys"
+    status, keys = http_request("GET", url, headers=env["auth"])
+    assert status == 200, keys
+    project_id = next(key["project_id"] for key in keys["data"] if key["key"] == first_key)
+    status, body = http_request(
+        "POST", url, payload={"name": name, "project_id": project_id}, headers=env["auth"],
+    )
+    assert status == 200, body
+    return str(body["data"]["key"])
 
 
 def _create_route(
@@ -96,10 +135,11 @@ def _create_route(
     )
     assert status == 200, body
     route_id = body["data"]["id"]
+    project_id = create_scoped_project(env["admin"], env["auth"], [route_id])
     status, body = http_request(
         "POST",
         f"{env['admin']}/api/v1/api-keys",
-        payload={"name": f"{name}-key", "model_ids": [route_id]},
+        payload={"name": f"{name}-key", "project_id": project_id},
         headers=env["auth"],
     )
     assert status == 200, body
@@ -132,17 +172,9 @@ def test_websocket_waiting_client_disconnects_without_losing_generation(
             f"Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\n\r\n"
         ).encode())
 
-        def read_exact(size: int) -> bytes:
-            result = bytearray()
-            while len(result) < size:
-                chunk = connection.recv(size - len(result))
-                assert chunk, "WebSocket closed before response completed"
-                result.extend(chunk)
-            return bytes(result)
-
         handshake = bytearray()
         while not handshake.endswith(b"\r\n\r\n"):
-            handshake.extend(read_exact(1))
+            handshake.extend(websocket_read_exact(connection, 1))
         assert b" 101 " in handshake, handshake
         send_frame(connection, 1, json.dumps({
             "type": "response.create",
@@ -150,20 +182,8 @@ def test_websocket_waiting_client_disconnects_without_losing_generation(
             "input": [{"role": "user", "content": "observation-branch observation-websocket disconnect"}],
             "tools": [{"type": "function", "name": "local_probe", "parameters": {"type": "object"}}],
         }).encode())
-        while True:
-            opcode, size = read_exact(2)
-            assert not size & 0x80
-            size &= 0x7F
-            if size == 126:
-                size = struct.unpack("!H", read_exact(2))[0]
-            elif size == 127:
-                size = struct.unpack("!Q", read_exact(8))[0]
-            payload = read_exact(size)
-            assert opcode & 0xF == 1, payload
-            event = json.loads(payload)
-            assert event["type"] not in ("error", "response.failed"), event
-            if event["type"] == "response.completed":
-                break
+        event = responses_websocket_completed(connection)
+
         def delivered_waiting() -> dict[str, Any] | None:
             for item in _route_interactions(admin_env, route_id):
                 detail = _detail(admin_env, item["id"])
@@ -1497,14 +1517,7 @@ def test_parentless_root_retry_respects_exact_principal_and_concurrency_boundari
     route_id, first_key = _create_route(
         admin_env, "observation-root-retry", retry_budget=0
     )
-    status, second_principal = http_request(
-        "POST",
-        f"{admin_env['admin']}/api/v1/api-keys",
-        payload={"name": "observation-root-retry-second-key", "model_ids": [route_id]},
-        headers=admin_env["auth"],
-    )
-    assert status == 200, second_principal
-    second_key = str(second_principal["data"]["key"])
+    second_key = _create_peer_key(admin_env, first_key, "observation-root-retry-second-key")
 
     exact_messages = [
         {"role": "user", "content": "observation-root-retry exact-boundary"}
@@ -1663,9 +1676,14 @@ def test_debug_switch_is_snapshotted_per_run_within_one_interaction(
     interaction = _wait_for(
         "always-on flight recorder Interaction", lambda: _route_interactions(admin_env, route_id)
     )[0]
+    # Run rows can commit before deferred trace finalization; a running trace
+    # still contributes "partial" to the Interaction's aggregate debug status.
     detail = _wait_for(
-        "three flight recorder Runs",
-        lambda: (lambda value: value if len(value["runs"]) == 3 else None)(
+        "three finalized flight recorder Runs",
+        lambda: (lambda value: value if len(value["runs"]) == 3
+                 and value["interaction"]["debug_status"] == "complete"
+                 and all(run["trace"] is not None and run["trace"]["status"] == "complete"
+                         for run in value["runs"]) else None)(
             _detail(admin_env, interaction["id"])
         ),
     )
@@ -2088,12 +2106,23 @@ def test_root_batches_filters_and_fixed_anchor_reload_preserve_complete_context(
 ) -> None:
     parent_route, _ = _create_route(admin_env, "observation-branch-context")
     child_route, _ = _create_route(admin_env, "observation-child-context")
+    status, project_body = http_request(
+        "POST",
+        f"{admin_env['admin']}/api/v1/projects",
+        payload={
+            "name": "observation-context-project",
+            "allow_all_models": False,
+            "model_ids": [parent_route, child_route],
+        },
+        headers=admin_env["auth"],
+    )
+    assert status == 200, project_body
     status, key_body = http_request(
         "POST",
         f"{admin_env['admin']}/api/v1/api-keys",
         payload={
             "name": "observation-context-key",
-            "model_ids": [parent_route, child_route],
+            "project_id": project_body["data"]["id"],
         },
         headers=admin_env["auth"],
     )

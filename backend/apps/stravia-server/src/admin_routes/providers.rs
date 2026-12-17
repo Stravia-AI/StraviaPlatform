@@ -1,4 +1,5 @@
 use super::*;
+use stravia_admin::GatewayAdminExt;
 
 // ── Providers ──
 
@@ -10,9 +11,41 @@ pub(super) async fn provider_value(
         .admin()
         .current_provider_cost_plan(&provider.id)
         .await?
-        .map(|plan| stravia_core::admin::provider_cost_plan_value(&plan))
+        .map(|plan| stravia_admin::provider_cost_plan_value(&plan))
         .transpose()?;
     provider_value_with_plan(gw, provider, cost_plan).await
+}
+
+fn provider_value_from_parts(
+    provider: Provider,
+    cost_plan: Option<serde_json::Value>,
+    configured_credential_fields: Vec<String>,
+    allowance_suspension: Option<stravia_core::db::models::AllowanceSuspension>,
+    account_hold: Option<stravia_core::db::models::ProviderAccountHold>,
+    model_allowance_suspension: Option<&str>,
+) -> anyhow::Result<serde_json::Value> {
+    let mut value = serde_json::to_value(provider)?;
+    let fields = value
+        .as_object_mut()
+        .expect("Provider serialization must produce an object");
+    fields.insert(
+        "configured_credential_fields".into(),
+        serde_json::to_value(configured_credential_fields)?,
+    );
+    fields.insert(
+        "allowance_suspension".into(),
+        serde_json::to_value(allowance_suspension)?,
+    );
+    fields.insert("account_hold".into(), serde_json::to_value(account_hold)?);
+    fields.insert(
+        "model_allowance_suspension".into(),
+        serde_json::to_value(model_allowance_suspension)?,
+    );
+    fields.insert(
+        "cost_plan".into(),
+        cost_plan.unwrap_or(serde_json::Value::Null),
+    );
+    Ok(value)
 }
 
 async fn provider_value_with_plan(
@@ -29,48 +62,78 @@ async fn provider_value_with_plan(
         .get_provider_allowance_suspension(&provider.id)
         .await?;
     let account_hold = gw.admin().get_provider_account_hold(&provider.id).await?;
-    let mut value = serde_json::to_value(provider)?;
-    let fields = value
-        .as_object_mut()
-        .expect("Provider serialization must produce an object");
-    fields.insert(
-        "configured_credential_fields".into(),
-        serde_json::to_value(configured_credential_fields)?,
-    );
-    fields.insert(
-        "allowance_suspension".into(),
-        serde_json::to_value(allowance_suspension)?,
-    );
-    fields.insert("account_hold".into(), serde_json::to_value(account_hold)?);
-    fields.insert(
-        "cost_plan".into(),
-        cost_plan.unwrap_or(serde_json::Value::Null),
-    );
-    Ok(value)
+    let model_allowance_suspension = gw
+        .admin()
+        .provider_model_allowance_suspension_summaries()
+        .await?
+        .remove(&provider.id);
+    provider_value_from_parts(
+        provider,
+        cost_plan,
+        configured_credential_fields,
+        allowance_suspension,
+        account_hold,
+        model_allowance_suspension,
+    )
 }
 
 pub(super) async fn list_providers(State(gw): State<Gateway>) -> impl IntoResponse {
     match gw.admin().list_providers().await {
         Ok(providers) => {
-            let mut current_plans = match gw.admin().current_provider_cost_plans().await {
+            let provider_ids: Vec<String> = providers.iter().map(|p| p.id.clone()).collect();
+            let admin = gw.admin();
+            let mut current_plans = match admin.current_provider_cost_plans().await {
                 Ok(plans) => plans,
                 Err(error) => return err(error),
             };
-            let mut inventories = match gw.admin().provider_model_inventories(&providers).await {
+            let mut inventories = match admin.provider_model_inventories(&providers).await {
                 Ok(inventories) => inventories,
                 Err(error) => return err(error),
             };
+            let mut credential_fields = match admin
+                .configured_provider_credential_fields_batch(&providers)
+                .await
+            {
+                Ok(fields) => fields,
+                Err(error) => return err(error),
+            };
+            let mut suspensions = match admin
+                .list_provider_allowance_suspensions(&provider_ids)
+                .await
+            {
+                Ok(suspensions) => suspensions,
+                Err(error) => return err(error),
+            };
+            let mut account_holds = match admin.list_provider_account_holds(&provider_ids).await {
+                Ok(holds) => holds,
+                Err(error) => return err(error),
+            };
+            let mut model_suspensions =
+                match admin.provider_model_allowance_suspension_summaries().await {
+                    Ok(suspensions) => suspensions,
+                    Err(error) => return err(error),
+                };
             let mut data = Vec::with_capacity(providers.len());
             for provider in providers {
                 let provider_id = provider.id.clone();
-                let cost_plan = match current_plans.remove(&provider.id) {
-                    Some(plan) => match stravia_core::admin::provider_cost_plan_value(&plan) {
+                let cost_plan = match current_plans.remove(&provider_id) {
+                    Some(plan) => match stravia_admin::provider_cost_plan_value(&plan) {
                         Ok(value) => Some(value),
                         Err(error) => return err(error),
                     },
                     None => None,
                 };
-                let mut provider = match provider_value_with_plan(&gw, provider, cost_plan).await {
+                let fields = credential_fields.remove(&provider_id).unwrap_or_default();
+                let suspension = suspensions.remove(&provider_id);
+                let hold = account_holds.remove(&provider_id);
+                let mut provider = match provider_value_from_parts(
+                    provider,
+                    cost_plan,
+                    fields,
+                    suspension,
+                    hold,
+                    model_suspensions.remove(&provider_id),
+                ) {
                     Ok(provider) => provider,
                     Err(error) => return err(error),
                 };
@@ -268,7 +331,7 @@ pub(super) async fn create_provider_handler(
 
 pub(super) async fn preview_provider_configuration_handler(
     State(gw): State<Gateway>,
-    Json(input): Json<stravia_core::admin::ProviderConfigurationPreviewInput>,
+    Json(input): Json<stravia_admin::ProviderConfigurationPreviewInput>,
 ) -> impl IntoResponse {
     match gw.admin().preview_provider_configuration(input).await {
         Ok(preview) => Json(serde_json::json!({ "data": preview })).into_response(),
@@ -330,7 +393,7 @@ pub(super) async fn test_provider_handler(
 pub(super) async fn resume_provider_account_hold_handler(
     State(gw): State<Gateway>,
     Path(id): Path<String>,
-    body: Option<Json<stravia_core::admin::provider_account_hold::ProviderAccountHoldResumeInput>>,
+    body: Option<Json<stravia_admin::provider_account_hold::ProviderAccountHoldResumeInput>>,
 ) -> impl IntoResponse {
     let input = body.map(|Json(input)| input).unwrap_or_default();
     match gw
@@ -366,6 +429,29 @@ pub(super) async fn provider_models_handler(
         Ok(models) => Json(serde_json::json!({ "data": models })).into_response(),
         Err(error) => provider_model_err(error),
     }
+}
+
+/// DELETE /providers/{id}/model-allowance-suspension[?model_id=...].
+/// An omitted model ID resumes all models; IDs are URL-decoded exactly, never normalized.
+/// Success is idempotent (204); Core preserves newer evidence and unrelated gates.
+pub(super) async fn clear_provider_model_allowance_suspensions_handler(
+    State(gw): State<Gateway>,
+    Path(id): Path<String>,
+    Query(query): Query<ModelAllowanceSuspensionQuery>,
+) -> axum::response::Response {
+    match gw
+        .admin()
+        .clear_provider_model_allowance_suspensions(&id, query.model_id.as_deref())
+        .await
+    {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => err(error),
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct ModelAllowanceSuspensionQuery {
+    model_id: Option<String>,
 }
 
 pub(super) async fn sync_provider_models_handler(

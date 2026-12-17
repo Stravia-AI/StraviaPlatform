@@ -4,9 +4,11 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use stravia_protocol_contract::protocol::ir::{AiErrorKind, Usage};
 use stravia_vendor_common::common;
+#[cfg(test)]
+use stravia_vendor_sdk::DiscoveredModel;
 use stravia_vendor_sdk::{
-    Capability, DiscoverResponse, DiscoveredModel, ErrorKind, GuestHost, MediaArtifact,
-    MediaImageAspectRatio, MediaImageRequest, MediaImageResolution, MediaImageResponse,
+    Capability, DiscoverResponse, ErrorKind, GuestHost, MediaArtifact, MediaImageAspectRatio,
+    MediaImageBackground, MediaImageRequest, MediaImageResolution, MediaImageResponse,
     OriginDeclaration, PluginError, ProviderDescriptor, ProviderSnapshot, read_http_body,
 };
 
@@ -15,7 +17,36 @@ const REQUEST_LIMIT: usize = 64 * 1024 * 1024;
 const REFERENCE_LIMIT: usize = 30 * 1024 * 1024;
 const IMAGE_LIMIT: usize = 32 * 1024 * 1024;
 const RESPONSE_LIMIT: usize = IMAGE_LIMIT.div_ceil(3) * 4 + 2 * 1024 * 1024;
-const MAX_REFERENCES: usize = 14;
+// Ark and BytePlus publish distinct model catalogs and limits; never infer IDs
+// from family prefixes or transfer LAS / BytePlus-only evidence to Ark.
+// https://docs.volcengine.com/docs/ark/image-generation-tutorial?lang=zh
+// https://docs.volcengine.com/docs/ark/image-generation-api?lang=zh
+const ARK_IMAGE_REFERENCE_LIMITS: &[(&str, usize)] = &[
+    ("doubao-seedream-5-5-261028", 10),
+    ("doubao-seedream-5-0-pro-260628", 10),
+    ("doubao-seedream-5-0-flash-260915", 10),
+    ("doubao-seedream-4-0-260415", 14),
+    ("doubao-seedream-4-0-20260415", 14),
+];
+// https://docs.byteplus.com/en/docs/ModelArk/image-generation-tutorial
+// https://docs.byteplus.com/en/docs/ModelArk/image-generation-api
+const BYTEPLUS_IMAGE_REFERENCE_LIMITS: &[(&str, usize)] = &[
+    ("dola-seedream-5-5-261028", 10),
+    ("dola-seedream-5-0-pro-260628", 10),
+    ("dola-seedream-5-0-flash-260915", 10),
+    ("seedream-5-0-260128", 14),
+    ("seedream-5-0-lite-260128", 14),
+    ("seedream-4-5-251128", 14),
+    ("seedream-4-0-250828", 14),
+];
+
+fn image_reference_limits(provider_id: &str) -> &'static [(&'static str, usize)] {
+    if provider_id == "byteplus" {
+        BYTEPLUS_IMAGE_REFERENCE_LIMITS
+    } else {
+        ARK_IMAGE_REFERENCE_LIMITS
+    }
+}
 
 pub(crate) fn supports(id: &str) -> bool {
     matches!(
@@ -33,6 +64,11 @@ pub(crate) fn configure_descriptor(descriptor: &mut ProviderDescriptor) {
     if !supports(&descriptor.provider_id) {
         return;
     }
+    descriptor.image_reference_limits.extend(
+        image_reference_limits(&descriptor.provider_id)
+            .iter()
+            .map(|&(model, limit)| (model.to_owned(), limit)),
+    );
     if let Some(channel) = descriptor.channels.iter_mut().find(|c| c.id == "default") {
         channel.capabilities.insert(Capability::MediaImage);
         descriptor.capabilities.insert(Capability::MediaImage);
@@ -273,63 +309,13 @@ fn ensure_existing_image_capabilities(response: &mut DiscoverResponse) {
 
 fn merge_models(response: &mut DiscoverResponse, models: &[ImageModelEntry], restricted: bool) {
     for entry in models {
-        let edit = entry.supports_image_input;
-        if let Some(model) = response.models.iter_mut().find(|m| m.id == entry.id) {
-            crate::add_media_image_capability(model);
-            let modalities = model
-                .metadata
-                .entry("modalities".into())
-                .or_insert_with(|| json!({}));
-            if !modalities.is_object() {
-                *modalities = json!({});
-            }
-            for (key, additions) in [
-                (
-                    "input",
-                    if edit {
-                        vec!["text", "image"]
-                    } else {
-                        vec!["text"]
-                    },
-                ),
-                ("output", vec!["image"]),
-            ] {
-                let field = modalities
-                    .as_object_mut()
-                    .unwrap()
-                    .entry(key)
-                    .or_insert_with(|| json!([]));
-                if !field.is_array() {
-                    *field = json!([]);
-                }
-                let array = field.as_array_mut().unwrap();
-                if key == "input" && !edit {
-                    array.retain(|value| value.as_str() != Some("image"));
-                }
-                for addition in additions {
-                    if !array.iter().any(|v| v.as_str() == Some(addition)) {
-                        array.push(json!(addition));
-                    }
-                }
-            }
-        } else if !restricted && response.next_cursor.is_none() {
-            response.models.push(DiscoveredModel {
-                id: entry.id.clone(),
-                display_name: entry.id.clone(),
-                family: None,
-                selector: Some(entry.id.clone()),
-                capabilities: vec!["media_image".into()],
-                metadata: [(
-                    "modalities".into(),
-                    json!({
-                        "input": if edit { vec!["text", "image"] } else { vec!["text"] },
-                        "output": ["image"]
-                    }),
-                )]
-                .into_iter()
-                .collect(),
-            });
-        }
+        crate::image_models::merge_entry(
+            response,
+            &entry.id,
+            &entry.id,
+            entry.supports_image_input,
+            restricted,
+        );
     }
 }
 
@@ -338,16 +324,22 @@ pub(crate) fn generate(
     provider: &ProviderSnapshot,
     request: MediaImageRequest,
 ) -> Result<MediaImageResponse, PluginError> {
-    let model = provider
+    let selector = provider
         .model_metadata
         .as_ref()
         .and_then(|m| m.selector.as_deref())
-        .filter(|s| !s.trim().is_empty())
-        .or(provider.model.as_deref().filter(|s| !s.trim().is_empty()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let model = provider
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(selector)
         .ok_or_else(|| invalid("Volcengine image model is missing"))?;
     let key = api_key(provider)
         .ok_or_else(|| common::plugin_error(ErrorKind::Auth, "Volcengine apiKey is missing"))?;
-    let body = build_request(model, &request)?;
+    let body = build_request(&provider.provider_id, model, selector, &request)?;
     let url = images_endpoint(&provider.base_url)?;
     let headers = crate::fields(vec![
         ("authorization".into(), format!("Bearer {key}")),
@@ -427,16 +419,22 @@ fn map_size(
             let tier = clamp_resolution(model, res.unwrap_or(MediaImageResolution::TwoK));
             Some(match (tier, ratio) {
                 (MediaImageResolution::OneK, MediaImageAspectRatio::Square) => "1024x1024",
+                (MediaImageResolution::OneK, MediaImageAspectRatio::Portrait2x3) => "832x1248",
+                (MediaImageResolution::OneK, MediaImageAspectRatio::Landscape3x2) => "1248x832",
                 (MediaImageResolution::OneK, MediaImageAspectRatio::Portrait) => "864x1152",
                 (MediaImageResolution::OneK, MediaImageAspectRatio::Landscape) => "1152x864",
                 (MediaImageResolution::OneK, MediaImageAspectRatio::Tall) => "800x1424",
                 (MediaImageResolution::OneK, MediaImageAspectRatio::Wide) => "1424x800",
                 (MediaImageResolution::TwoK, MediaImageAspectRatio::Square) => "2048x2048",
+                (MediaImageResolution::TwoK, MediaImageAspectRatio::Portrait2x3) => "1664x2496",
+                (MediaImageResolution::TwoK, MediaImageAspectRatio::Landscape3x2) => "2496x1664",
                 (MediaImageResolution::TwoK, MediaImageAspectRatio::Portrait) => "1728x2304",
                 (MediaImageResolution::TwoK, MediaImageAspectRatio::Landscape) => "2304x1728",
                 (MediaImageResolution::TwoK, MediaImageAspectRatio::Tall) => "1584x2816",
                 (MediaImageResolution::TwoK, MediaImageAspectRatio::Wide) => "2816x1584",
                 (MediaImageResolution::FourK, MediaImageAspectRatio::Square) => "4096x4096",
+                (MediaImageResolution::FourK, MediaImageAspectRatio::Portrait2x3) => "3328x4992",
+                (MediaImageResolution::FourK, MediaImageAspectRatio::Landscape3x2) => "4992x3328",
                 (MediaImageResolution::FourK, MediaImageAspectRatio::Portrait) => "3520x4704",
                 (MediaImageResolution::FourK, MediaImageAspectRatio::Landscape) => "4704x3520",
                 (MediaImageResolution::FourK, MediaImageAspectRatio::Tall) => "3040x5504",
@@ -446,12 +444,31 @@ fn map_size(
     }
 }
 
-fn build_request(model: &str, request: &MediaImageRequest) -> Result<Vec<u8>, PluginError> {
+fn build_request(
+    provider_id: &str,
+    model: &str,
+    selector: Option<&str>,
+    request: &MediaImageRequest,
+) -> Result<Vec<u8>, PluginError> {
     if request.prompt.trim().is_empty() {
         return Err(invalid("Volcengine image prompt is empty"));
     }
-    if request.references.len() > MAX_REFERENCES {
-        return Err(invalid("Volcengine allows at most 14 reference images"));
+    if request.background == Some(MediaImageBackground::Transparent) {
+        return Err(common::plugin_error(
+            ErrorKind::Unsupported,
+            "Volcengine image generation does not support transparent background",
+        ));
+    }
+    let limit = stravia_vendor_sdk::resolve_image_reference_limit(model, selector, |model_id| {
+        image_reference_limits(provider_id)
+            .iter()
+            .find_map(|&(id, limit)| (id == model_id).then_some(limit))
+    });
+    let model = selector.unwrap_or(model);
+    if request.references.len() > limit {
+        return Err(invalid(&format!(
+            "Image model {model} allows at most {limit} reference images"
+        )));
     }
     let mut encoded_images = Vec::with_capacity(request.references.len());
     let mut encoded_size = 0usize;
@@ -851,6 +868,70 @@ mod tests {
     }
 
     #[test]
+    fn image_reference_limits_enforce_regional_boundaries_before_send() {
+        for provider_id in [
+            "volcengine",
+            "volcengine-coding-plan",
+            "volcengine-agent-plan",
+            "volcengine-token-plan",
+            "volcengine-plan",
+            "byteplus",
+        ] {
+            for &(model, limit) in image_reference_limits(provider_id) {
+                crate::tests::assert_image_reference_boundary(
+                    provider_id,
+                    model,
+                    None,
+                    limit,
+                    |selector, request| build_request(provider_id, model, selector, request),
+                    generate,
+                );
+            }
+            let (known_model, known_limit) = image_reference_limits(provider_id)[0];
+            let larger_model = image_reference_limits(provider_id).last().unwrap().0;
+            crate::tests::assert_image_reference_boundary(
+                provider_id,
+                larger_model,
+                Some(known_model),
+                known_limit,
+                |selector, request| build_request(provider_id, larger_model, selector, request),
+                generate,
+            );
+            for (model, selector, limit) in [
+                ("custom-alias", Some(known_model), known_limit),
+                (known_model, Some("custom-endpoint"), known_limit),
+                ("doubao-seedream-5-0-lite-260128", None, 5),
+                ("doubao-seedream-5-0-260128", None, 5),
+                ("doubao-seedream-4-5-251128", None, 5),
+                ("doubao-seedream-5-5-future", None, 5),
+            ] {
+                crate::tests::assert_image_reference_boundary(
+                    provider_id,
+                    model,
+                    selector,
+                    limit,
+                    |selector, request| build_request(provider_id, model, selector, request),
+                    generate,
+                );
+            }
+            // Model IDs published for the other region must not inherit its limit.
+            let foreign_model = if provider_id == "byteplus" {
+                ARK_IMAGE_REFERENCE_LIMITS[0].0
+            } else {
+                BYTEPLUS_IMAGE_REFERENCE_LIMITS[0].0
+            };
+            crate::tests::assert_image_reference_boundary(
+                provider_id,
+                foreign_model,
+                None,
+                5,
+                |selector, request| build_request(provider_id, foreign_model, selector, request),
+                generate,
+            );
+        }
+    }
+
+    #[test]
     fn size_mapping_and_request_encoding() {
         assert_eq!(
             map_size(
@@ -885,6 +966,35 @@ mod tests {
             ),
             Some("2K")
         );
+        assert_eq!(
+            map_size(
+                "doubao-seedream-5.5",
+                Some(MediaImageAspectRatio::Portrait2x3),
+                Some(MediaImageResolution::TwoK)
+            ),
+            Some("1664x2496")
+        );
+        assert_eq!(
+            map_size(
+                "doubao-seedream-4-5-251128",
+                Some(MediaImageAspectRatio::Landscape3x2),
+                Some(MediaImageResolution::FourK)
+            ),
+            Some("4992x3328")
+        );
+        let transparent = MediaImageRequest {
+            prompt: "transparent icon".into(),
+            references: vec![],
+            aspect_ratio: None,
+            resolution: None,
+            background: Some(MediaImageBackground::Transparent),
+        };
+        assert!(matches!(
+            build_request("volcengine", "doubao-seedream-5.5", None, &transparent)
+                .unwrap_err()
+                .kind,
+            ErrorKind::Unsupported
+        ));
 
         let single_ref = MediaImageRequest {
             prompt: "edit single".into(),
@@ -894,10 +1004,12 @@ mod tests {
             }],
             aspect_ratio: Some(MediaImageAspectRatio::Square),
             resolution: None,
+            background: None,
         };
-        let single_body: Value =
-            serde_json::from_slice(&build_request("doubao-seedream-5.5", &single_ref).unwrap())
-                .unwrap();
+        let single_body: Value = serde_json::from_slice(
+            &build_request("volcengine", "doubao-seedream-5.5", None, &single_ref).unwrap(),
+        )
+        .unwrap();
         assert_eq!(
             single_body,
             json!({
@@ -923,9 +1035,16 @@ mod tests {
             ],
             aspect_ratio: None,
             resolution: Some(MediaImageResolution::TwoK),
+            background: None,
         };
         let multi_body: Value = serde_json::from_slice(
-            &build_request("doubao-seedream-5-0-pro-260628", &multi_ref).unwrap(),
+            &build_request(
+                "volcengine",
+                "doubao-seedream-5-0-pro-260628",
+                None,
+                &multi_ref,
+            )
+            .unwrap(),
         )
         .unwrap();
         assert_eq!(

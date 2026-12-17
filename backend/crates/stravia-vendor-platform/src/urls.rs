@@ -78,6 +78,18 @@ mod tests {
             endpoint_url("https://upstream.test/custom", "/v1/chat/completions").unwrap(),
             "https://upstream.test/custom/v1/chat/completions"
         );
+        assert_eq!(
+            endpoint_url("https://api.minimax.cn/anthropic/v1", "/v1/messages").unwrap(),
+            "https://api.minimax.cn/anthropic/v1/messages"
+        );
+        assert_eq!(
+            endpoint_url("https://api.minimax.cn/anthropic", "/v1/messages").unwrap(),
+            "https://api.minimax.cn/anthropic/v1/messages"
+        );
+        assert_eq!(
+            endpoint_url("https://api.minimax.cn/anthropic/v1", "/v1/models").unwrap(),
+            "https://api.minimax.cn/anthropic/v1/models"
+        );
     }
 
     #[test]

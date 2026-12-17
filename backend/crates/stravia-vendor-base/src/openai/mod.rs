@@ -6,7 +6,9 @@ use serde_json::Value;
 use stravia_protocol_contract::protocol::ids::{
     OPEN_RESPONSES_2026_04_24, OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
 };
-use stravia_protocol_contract::protocol::ir::AiRequest;
+use stravia_protocol_contract::protocol::ir::{
+    AiRequest, ContentBlock, MediaSource, MessageContent, Role,
+};
 use stravia_vendor_sdk::{
     Capability, ChannelDescriptor, ConfigField, ConfigFieldKind, ConfigGroup,
     ConfigValidationResponse, ConnectionCheckResponse, ConnectionCheckVerification,
@@ -35,6 +37,9 @@ fn openai_descriptor() -> ProviderDescriptor {
     ProviderDescriptor {
         provider_id: VENDOR_ID.into(),
         icon_svg: None,
+        image_reference_limits: Default::default(),
+        default_image_reference_limit: None,
+        supports_transparent_image_background: false,
         catalog_id: Some(VENDOR_ID.into()),
         display_name: "OpenAI".into(),
         description: Some("OpenAI API-key integration for ordinary API endpoints.".into()),
@@ -124,12 +129,22 @@ pub(crate) fn select_protocol(
         return Ok(provider.protocol.clone());
     }
     stravia_vendor_common::ensure_native_platform();
-    // 思考块无论来源都可由 Responses codec 表示（受保护载荷由 Core 按来源剥离），
-    // 这里的严格编码只拒绝其它硬要求。
+    // 选协议时宿主尚未把录音资产物化为内联数据。纯音频请求不能因当前
+    // 载体尚不可编码而退回只接收 WAV/MP3 的 Chat Completions。
+    let pending_audio = || {
+        request.items.iter().any(|item| {
+        matches!(item.role, Role::User | Role::Tool)
+            && matches!(&item.content, MessageContent::Blocks(parts) if parts.iter().any(|part| {
+                matches!(part, ContentBlock::Audio { source: MediaSource::Url(url) }
+                    if url.starts_with("stravia://artifacts/"))
+            }))
+    })
+    };
     if stravia_vendor_sdk::codec::can_encode_request(
         &OPEN_RESPONSES_2026_04_24.to_string(),
         request,
-    ) {
+    ) || pending_audio()
+    {
         return Ok(OPEN_RESPONSES_2026_04_24.to_string());
     }
 
@@ -719,7 +734,7 @@ mod tests {
 
     #[test]
     fn selection_requires_request_content_or_continuation() {
-        use stravia_protocol_contract::protocol::ir::{AiItem, Continuation, MessageContent, Role};
+        use stravia_protocol_contract::protocol::ir::{AiItem, Continuation};
 
         let provider = provider("openai-compatible");
         let request = AiRequest::new(

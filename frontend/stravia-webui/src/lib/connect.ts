@@ -1,7 +1,6 @@
 import * as m from '#lib/paraglide/messages.js'
-import type { CapabilityStatus } from '#lib/capability-status.js'
 import { effectiveModelDisplayName } from '#lib/logical-model.js'
-import type { ApiKey, Route, RoutePurpose, ThinkingLevel } from '#lib/types.js'
+import type { ApiKey, Project, ProjectModel, Route, RoutePurpose, ThinkingLevel } from '#lib/types.js'
 
 export type CodeLanguage = 'python' | 'typescript' | 'curl'
 export type GatewayProtocol = 'openai-compatible' | 'open-responses' | 'anthropic-messages' | 'google-gemini'
@@ -11,13 +10,15 @@ export type CodeProtocol = GatewayProtocol | ImageCodeProtocol
 export type OpenAiImageSize =
   'auto' | '1024x1024' | '1024x1536' | '1536x1024' | '1792x1024' | '1024x1792' | '2048x2048' | '4096x4096'
 export type OpenAiImageResponseFormat = 'b64_json' | 'url'
+export type OpenAiImageBackground = 'auto' | 'opaque' | 'transparent'
 export type GeminiImageMode = 'text-to-image' | 'image-to-image'
-export type GeminiImageAspectRatio = '1:1' | '3:4' | '4:3' | '9:16' | '16:9'
+export type GeminiImageAspectRatio = '1:1' | '2:3' | '3:2' | '3:4' | '4:3' | '9:16' | '16:9'
 export type GeminiImageSize = '1K' | '2K' | '4K'
 
 export interface CodeImageOptions {
   size: OpenAiImageSize
   responseFormat: OpenAiImageResponseFormat
+  background: OpenAiImageBackground
   n: number
   geminiMode: GeminiImageMode
   geminiAspectRatio: GeminiImageAspectRatio
@@ -29,6 +30,7 @@ export interface CodeImageOptions {
 export const DEFAULT_CODE_IMAGE_OPTIONS: Readonly<CodeImageOptions> = {
   size: '1024x1024',
   responseFormat: 'b64_json',
+  background: 'auto',
   n: 1,
   geminiMode: 'text-to-image',
   geminiAspectRatio: '1:1',
@@ -79,7 +81,37 @@ export interface ClientModelDefinition {
   contextWindow?: number
 }
 
+export type OmpWebSearchStatus = 'available' | 'disabled' | 'unbound'
+export type OmpImageGenerationStatus = 'available' | 'disabled' | 'no_models'
+
+/** Public, case-sensitive route identities, scoped by Core to one Key and purpose. */
+export interface OmpOptions {
+  models: Pick<ClientModelDefinition, 'modelId' | 'displayName'>[]
+  imageGeneration: OmpImageGenerationStatus
+  imageModelCount: number
+  webSearch: OmpWebSearchStatus
+}
+
+const extensionClients = ['omp', 'pi', 'opencode', 'openclaw', 'deepseek-harness', 'hermes-agent'] as const
+type ExtensionClient = (typeof extensionClients)[number]
+
+/** These clients discover models at runtime and can use Stravia tools without a Stravia chat model. */
+export function isExtensionClient(tool: CliToolId): tool is ExtensionClient {
+  return extensionClients.some((client) => client === tool)
+}
+
+/** Only explicit choices override the client's preferences. Model IDs are never display names. */
+export interface OmpSettings {
+  webSearch: boolean
+  imageGeneration: boolean
+  compactionModel?: string
+}
+
+/** Input shared by the portable preview and native planner; extensions share the existing omp wire format. */
 export type ConnectClientApplyRequest =
+  | { tool: ExtensionClient; host: string; apiKey: string; models: OmpOptions['models']; omp: OmpSettings }
+  // Desktop extension-only update: preserve the installed configuration for the same host and Key.
+  | { tool: ExtensionClient; host: string; apiKey: string; models: []; omp?: never }
   | {
       tool: 'claude-code'
       host: string
@@ -88,7 +120,7 @@ export type ConnectClientApplyRequest =
       mappings: ClaudeModelMappings
     }
   | {
-      tool: Exclude<CliToolId, 'claude-code'>
+      tool: Exclude<CliToolId, 'claude-code' | ExtensionClient>
       host: string
       apiKey: string
       models: readonly ClientModelDefinition[]
@@ -140,7 +172,13 @@ export const CLI_TOOLS: ReadonlyArray<{
   },
 ]
 
-export function defineClientModel(model: Route): ClientModelDefinition {
+/** Only OpenCode declares image output in its generated model catalog. */
+export function cliToolSupportsModel(tool: CliToolId, purpose: ProjectModel['purpose']): boolean {
+  return purpose === 'inference' || (tool === 'opencode' && purpose === 'image_generation')
+}
+
+/** Project only client-facing capabilities into the preview and desktop write payload. */
+export function defineClientModel(model: Route | ProjectModel): ClientModelDefinition {
   return {
     modelId: model.model_id,
     purpose: model.purpose,
@@ -153,40 +191,27 @@ export function defineClientModel(model: Route): ClientModelDefinition {
   }
 }
 
-export function apiKeyAllowsModel(key: Pick<ApiKey, 'allow_all_models' | 'model_ids'>, modelId: string): boolean {
-  return key.allow_all_models || key.model_ids.includes(modelId)
+export type ProjectRouteScope = Pick<Project, 'id' | 'is_enabled' | 'allow_all_models' | 'model_ids'>
+
+export function projectAllowsModel(
+  project: Pick<Project, 'allow_all_models' | 'model_ids'> | undefined,
+  modelId: string,
+): boolean {
+  if (!project) return false
+  return project.allow_all_models || project.model_ids.includes(modelId)
 }
 
-export function apiKeyHasWebSearch(
-  key: Pick<ApiKey, 'transparent_injection_enabled' | 'transparent_injections'>,
+export function apiKeyAllowsModel(
+  key: Pick<ApiKey, 'project_id'>,
+  modelId: string,
+  projectsById?: ReadonlyMap<string, Pick<Project, 'allow_all_models' | 'model_ids'>>,
 ): boolean {
-  return key.transparent_injection_enabled && key.transparent_injections.includes('web_search')
+  if (!projectsById) return true
+  return projectAllowsModel(projectsById.get(key.project_id), modelId)
 }
 
 export function cliToolSupportsWebSearchNotice(toolId: CliToolId): boolean {
   return toolId === 'codex-cli' || toolId === 'claude-code' || toolId === 'antigravity'
-}
-
-export type ConnectWebSearchNoticeState =
-  'ready' | 'missing_both' | 'missing_platform' | 'missing_key' | 'loading' | 'unknown'
-
-export function connectWebSearchNoticeState(
-  webSearchStatus: CapabilityStatus,
-  apiKey: Pick<ApiKey, 'transparent_injection_enabled' | 'transparent_injections'> | undefined,
-): ConnectWebSearchNoticeState {
-  const keyHasWebSearch = apiKey ? apiKeyHasWebSearch(apiKey) : undefined
-  if (webSearchStatus === 'enabled') {
-    if (keyHasWebSearch === true) return 'ready'
-    if (keyHasWebSearch === false) return 'missing_key'
-    return 'unknown'
-  }
-  if (webSearchStatus === 'disabled') {
-    if (keyHasWebSearch === false) return 'missing_both'
-    return 'missing_platform'
-  }
-  if (keyHasWebSearch === false) return 'missing_key'
-  if (webSearchStatus === 'loading') return 'loading'
-  return 'unknown'
 }
 
 export function isNonLoopbackHttpUrl(rawUrl: string): boolean {
@@ -223,11 +248,28 @@ export function apiKeyReadOnlyReason(
   return null
 }
 
-export function eligibleConnectKeys(keys: readonly ApiKey[], models: readonly Route[]): ApiKey[] {
+export function projectReadOnlyReason(project: Pick<Project, 'is_enabled'> | undefined): 'deleted' | 'disabled' | null {
+  if (!project) return 'deleted'
+  if (!project.is_enabled) return 'disabled'
+  return null
+}
+
+/** Filter inactive credentials and projects. Omit the model constraint for independently bound tools. */
+export function eligibleConnectKeys(
+  keys: readonly ApiKey[],
+  models: readonly Pick<Route, 'id' | 'is_enabled'>[] | undefined,
+  projects?: readonly ProjectRouteScope[],
+): ApiKey[] {
   const now = Date.now()
+  const projectsById = projects ? new Map(projects.map((project) => [project.id, project])) : undefined
   return keys.filter((key) => {
     if (apiKeyReadOnlyReason(key, now)) return false
-    return models.some((model) => model.is_enabled && apiKeyAllowsModel(key, model.id))
+    if (projectsById) {
+      const project = projectsById.get(key.project_id)
+      if (projectReadOnlyReason(project)) return false
+      return !models || models.some((model) => model.is_enabled && projectAllowsModel(project, model.id))
+    }
+    return !models || models.some((model) => model.is_enabled && apiKeyAllowsModel(key, model.id))
   })
 }
 
@@ -268,6 +310,7 @@ export function buildCode(params: {
   if (protocol === 'openai-images-generations') {
     const prompt = 'A wooden cabin beside a snow-capped mountain at sunrise'
     const sizeArg = img.size === 'auto' ? '' : img.size
+    const bgArg = img.background === 'auto' ? '' : img.background
     if (language === 'curl') {
       const authHeader = apiKey ? `  -H "Authorization: Bearer ${apiKey}" \\\n` : ''
       const payload: Record<string, unknown> = {
@@ -275,6 +318,7 @@ export function buildCode(params: {
         prompt,
         n: img.n,
         ...(sizeArg ? { size: sizeArg } : {}),
+        ...(bgArg ? { background: bgArg } : {}),
         response_format: img.responseFormat,
       }
       return `curl ${host}/v1/images/generations \\
@@ -283,6 +327,7 @@ ${authHeader}  -H "Content-Type: application/json" \\
     }
     if (language === 'python') {
       const sizeLine = sizeArg ? `    size="${sizeArg}",\n` : ''
+      const bgLine = bgArg ? `    background="${bgArg}",\n` : ''
       const readLine =
         img.responseFormat === 'url'
           ? 'print([item.url for item in response.data])'
@@ -295,11 +340,12 @@ response = client.images.generate(
     model="${model}",
     prompt="${prompt}",
     n=${img.n},
-${sizeLine}    response_format="${img.responseFormat}",
+${sizeLine}${bgLine}    response_format="${img.responseFormat}",
 )
 ${readLine}`
     }
     const sizeLine = sizeArg ? `  size: "${sizeArg}",\n` : ''
+    const bgLine = bgArg ? `  background: "${bgArg}",\n` : ''
     const returnLine =
       img.responseFormat === 'url'
         ? 'return response.data?.map((item) => item.url);'
@@ -312,7 +358,7 @@ const response = await client.images.generate({
   model: "${model}",
   prompt: "${prompt}",
   n: ${img.n},
-${sizeLine}  response_format: "${img.responseFormat}",
+${sizeLine}${bgLine}  response_format: "${img.responseFormat}",
 });
 ${returnLine}`
   }
@@ -320,18 +366,21 @@ ${returnLine}`
   if (protocol === 'openai-images-edits') {
     const prompt = 'Keep the cabin in the reference image and change the background to snow mountains'
     const sizeArg = img.size === 'auto' ? '' : img.size
+    const bgArg = img.background === 'auto' ? '' : img.background
     if (language === 'curl') {
       const authHeader = apiKey ? `  -H "Authorization: Bearer ${apiKey}" \\\n` : ''
       const sizeLine = sizeArg ? `  -F "size=${sizeArg}" \\\n` : ''
+      const bgLine = bgArg ? `  -F "background=${bgArg}" \\\n` : ''
       return `curl ${host}/v1/images/edits \\
 ${authHeader}  -F "model=${model}" \\
   -F "prompt=${prompt}" \\
   -F "image[]=@./reference.png" \\
   -F "n=${img.n}" \\
-${sizeLine}  -F "response_format=${img.responseFormat}"`
+${sizeLine}${bgLine}  -F "response_format=${img.responseFormat}"`
     }
     if (language === 'python') {
       const sizeLine = sizeArg ? `    size="${sizeArg}",\n` : ''
+      const bgLine = bgArg ? `        background="${bgArg}",\n` : ''
       const readLine =
         img.responseFormat === 'url'
           ? 'print([item.url for item in response.data])'
@@ -346,11 +395,12 @@ with open("reference.png", "rb") as ref_image:
         image=[ref_image],
         prompt="${prompt}",
         n=${img.n},
-${sizeLine}        response_format="${img.responseFormat}",
+${sizeLine}${bgLine}        response_format="${img.responseFormat}",
     )
 ${readLine}`
     }
     const sizeLine = sizeArg ? `  size: "${sizeArg}",\n` : ''
+    const bgLine = bgArg ? `  background: "${bgArg}",\n` : ''
     const returnLine =
       img.responseFormat === 'url'
         ? 'return response.data?.map((item) => item.url);'
@@ -366,7 +416,7 @@ const response = await client.images.edit({
   image: [refImage],
   prompt: "${prompt}",
   n: ${img.n},
-${sizeLine}  response_format: "${img.responseFormat}",
+${sizeLine}${bgLine}  response_format: "${img.responseFormat}",
 });
 ${returnLine}`
   }

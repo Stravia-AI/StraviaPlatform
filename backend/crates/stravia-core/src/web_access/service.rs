@@ -235,7 +235,7 @@ impl WebAccessService {
             })
     }
 
-    pub(crate) async fn test_provider(&self, provider: WebProvider) -> Result<(), WebAccessError> {
+    pub async fn test_provider(&self, provider: WebProvider) -> Result<(), WebAccessError> {
         tokio::time::timeout(WEB_ACCESS_DEADLINE, self.test_provider_inner(provider))
             .await
             .map_err(|_| {

@@ -130,6 +130,29 @@ test('workbench list scrolls inside the remaining height and keeps the paginator
   expect((await viewport.boundingBox())!.height).toBeLessThan(tall / 2)
 })
 
+test('two-axis rules table leaves the corner free and the final row above the horizontal track', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.goto('/reversible-redaction')
+  await page.getByRole('tab', { name: /Current rules/ }).click()
+  const area = page.locator('[data-slot="data-table-viewport"]')
+  const viewport = area.locator('[data-scroll-area-viewport]')
+  const vertical = area.locator('[data-scroll-area-scrollbar][data-orientation="vertical"]')
+  const horizontal = area.locator('[data-scroll-area-scrollbar][data-orientation="horizontal"]')
+  await expect(vertical).toBeVisible()
+  await expect(horizontal).toBeVisible()
+  await expect
+    .poll(async () => {
+      const [body, v, h] = await boxes([viewport, vertical, horizontal])
+      return (
+        v.x + v.width <= body.x + body.width + 0.5 && h.y + h.height <= body.y + body.height + 0.5 && !overlaps(v, h)
+      )
+    })
+    .toBe(true)
+  await viewport.evaluate((node) => node.scrollTo(node.scrollWidth, node.scrollHeight))
+  const [last, track] = await boxes([area.getByRole('row').last(), horizontal])
+  expect(last.y + last.height).toBeLessThanOrEqual(track.y + 0.5)
+})
+
 test('custom rule Sheet confirms before discarding a draft and closes directly without one', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 800 })
   await page.goto('/reversible-redaction')

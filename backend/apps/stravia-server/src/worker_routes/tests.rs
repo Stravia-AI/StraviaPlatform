@@ -6,15 +6,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
-use stravia_core::admin::identity::AdminAuth;
+use stravia_admin::identity::AdminAuth;
 use stravia_core::config::GatewayConfig;
 use stravia_core::storage::MemoryStorage;
-use stravia_core::worker::crypto::sha256_hex;
-use stravia_core::worker::types::{DownloadTransferSource, TransferGrantStatus};
-use stravia_core::worker::{
-    CreateManagedSidecarWorker, CreateWorker, IssueDownloadGrantRequest, IssueUploadGrantRequest,
-    OpenStreamRequest, UpdateWorker,
-};
 use stravia_core::{
     Gateway, GatewayBuilder, WorkerControlPlaneConfig, WorkerExtensionContext,
     WorkerExtensionHandler, WorkerExtensionStreamInfo, WorkerRuntimeConnectionState, WorkerStream,
@@ -22,6 +16,12 @@ use stravia_core::{
 };
 use stravia_runtime_contract::Principal;
 use stravia_runtime_contract::artifact::{ArtifactId, ArtifactSource};
+use stravia_worker::crypto::sha256_hex;
+use stravia_worker::types::{DownloadTransferSource, TransferGrantStatus};
+use stravia_worker::{
+    CreateManagedSidecarWorker, CreateWorker, IssueDownloadGrantRequest, IssueUploadGrantRequest,
+    OpenStreamRequest, UpdateWorker,
+};
 use stravia_worker_contract::{
     CapabilitySlot, CredentialRotated, DeploymentMode, EnrollRequest, EnrollResponse, ExtEvent,
     ExtOutcome, ExtRequest, ExtResponse, HardwareSnapshot, Hello, HelloAck, HelloRejectCode,
@@ -819,7 +819,7 @@ async fn enroll_remote_worker(
     gateway: &Gateway,
     name: &str,
     admin_state: WorkerAdminState,
-) -> anyhow::Result<(stravia_core::worker::WorkerRecord, String)> {
+) -> anyhow::Result<(stravia_worker::WorkerRecord, String)> {
     let worker = gateway
         .storage()
         .workers()
@@ -1442,7 +1442,7 @@ async fn transfer_download_artifact_ephemeral_range_multiread_and_task_revocatio
             .ephemeral_transfer_store()
             .inspect(&eph.ephemeral_key)
             .await,
-        Err(stravia_core::worker::EphemeralStoreError::NotFound)
+        Err(stravia_worker::EphemeralStoreError::NotFound)
     ));
     let revoked_get = client
         .get(format!("http://{addr}{}", art_grant.grant.url))
@@ -1477,7 +1477,7 @@ async fn transfer_download_artifact_ephemeral_range_multiread_and_task_revocatio
             .ephemeral_transfer_store()
             .inspect(&eph2.ephemeral_key)
             .await,
-        Err(stravia_core::worker::EphemeralStoreError::NotFound)
+        Err(stravia_worker::EphemeralStoreError::NotFound)
     ));
 
     server.shutdown().await?;

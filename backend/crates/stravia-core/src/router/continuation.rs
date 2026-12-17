@@ -102,7 +102,7 @@ pub(crate) fn parent_id_from_request(request: &AiRequest) -> Option<String> {
         .map(str::to_owned)
 }
 
-pub(crate) fn stamp_previous_response_id(request: &mut AiRequest, parent_id: &str) {
+pub fn stamp_previous_response_id(request: &mut AiRequest, parent_id: &str) {
     request.parameters.continuation = Some(Continuation::PreviousResponse(parent_id.to_owned()));
 }
 

@@ -1,13 +1,121 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Map as JsonMap, Value as JsonValue, json};
 
+use super::extension::{self, conflict};
 use super::support::{
-    ConfigPaths, input_modalities, json_plan, output_modalities, parse_json, upsert_json_path,
-    xdg_config_root,
+    ConfigPaths, ensure_json_object_field, error, input_modalities, json_plan, output_modalities,
+    parse_json, xdg_config_root,
 };
-use super::{ConnectClientApplyError, ConnectClientApplyInput, ConnectClientApplyPlan};
+use super::{
+    ConnectClientApplyError, ConnectClientApplyInput, ConnectClientApplyPlan,
+    PlannedConnectClientFile,
+};
+
+const PLUGIN: &str = concat!(
+    include_str!("omp-tools.js"),
+    "\n",
+    include_str!("catalog.js"),
+    "\n",
+    include_str!("opencode.js")
+);
+
+pub(super) fn plugin(
+    input: &ConnectClientApplyInput,
+    paths: &ConfigPaths<'_>,
+    existing: &BTreeMap<PathBuf, Vec<u8>>,
+) -> Result<ConnectClientApplyPlan, ConnectClientApplyError> {
+    let [root] = paths.resolve(["~/.config/opencode"], |environment| {
+        Ok([xdg_config_root(environment)?.join("opencode")])
+    })?;
+    let legacy = root.join("opencode.json");
+    let mut plan = extension::plan(
+        input,
+        paths,
+        existing,
+        root,
+        &[("plugins/stravia.js", PLUGIN)],
+        None,
+    )?;
+    if input.omp.is_some()
+        && let Some(bytes) = migrate(&legacy, existing.get(&legacy), input)?
+    {
+        write!(
+            plan.preview,
+            "\n\n# {}\n- provider.stravia",
+            legacy.display()
+        )
+        .expect("write to string");
+        let path = legacy.display().to_string();
+        plan.paths.push(path.clone());
+        if let Some(root) = plan.files.first().map(|file| file.root.clone()) {
+            plan.files
+                .push(PlannedConnectClientFile { path, bytes, root });
+        }
+    }
+    Ok(plan)
+}
+
+fn migrate(
+    path: &Path,
+    existing: Option<&Vec<u8>>,
+    input: &ConnectClientApplyInput,
+) -> Result<Option<Vec<u8>>, ConnectClientApplyError> {
+    let Some(bytes) = existing else {
+        return Ok(None);
+    };
+    // JSON diagnostics can quote source slices, including other providers' secrets.
+    let mut document = parse_json(path, Some(bytes), false).map_err(|_| {
+        error(
+            "parse_error",
+            "Cannot parse OpenCode configuration",
+            Some(path),
+        )
+    })?;
+    let Some(providers) = document.get_mut("provider") else {
+        return Ok(None);
+    };
+    let providers = providers.as_object_mut().ok_or_else(|| conflict(path))?;
+    let Some(mut provider) = providers.remove("stravia") else {
+        return Ok(None);
+    };
+    // The legacy writer had no ownership marker. Match every field against the selected
+    // instance, key, and authorized catalog before removing the static provider.
+    let models = provider
+        .as_object_mut()
+        .and_then(|fields| fields.remove("models"))
+        .ok_or_else(|| conflict(path))?;
+    if provider
+        != json!({
+            "npm": "@ai-sdk/open-responses",
+            "options": {
+                "name": "stravia",
+                "url": format!("{}/v1/responses", input.host.trim_end_matches('/')),
+                "apiKey": input.api_key,
+            },
+        })
+    {
+        return Err(conflict(path));
+    }
+    let models = models
+        .as_object()
+        .filter(|models| !models.is_empty())
+        .ok_or_else(|| conflict(path))?;
+    let mut authorized = match open_responses_models(input) {
+        JsonValue::Object(map) => map,
+        _ => unreachable!("open_responses_models returns an object"),
+    };
+    for (id, model) in models {
+        if authorized.remove(id).as_ref() != Some(model) {
+            return Err(conflict(path));
+        }
+    }
+    serde_json::to_vec_pretty(&document)
+        .map(Some)
+        .map_err(|_| conflict(path))
+}
 
 pub(super) fn plan(
     input: &ConnectClientApplyInput,
@@ -29,17 +137,36 @@ pub(super) fn plan(
             "apiKey": input.api_key,
         },
     });
-    upsert_json_path(
-        &mut document,
-        &["provider", "stravia"],
-        provider.clone(),
-        &path,
-    )?;
+    let providers = ensure_json_object_field(&mut document, "provider", &path)?;
+    let stravia = ensure_json_object_field(providers, "stravia", &path)?;
+    let mut previous = std::mem::replace(stravia, provider.clone());
+    // Only carry headers forward on matching models. Replacing the rest of the
+    // catalog removes stale models and reasoning defaults when access changes.
+    preserve_headers(&mut previous, stravia);
+    if let Some(models) = previous
+        .get_mut("models")
+        .and_then(JsonValue::as_object_mut)
+    {
+        for (id, old) in models {
+            if let Some(current) = stravia["models"].get_mut(id) {
+                preserve_headers(old, current);
+            }
+        }
+    }
     json_plan(
         path,
         document,
         json!({ "provider": { "stravia": provider } }),
     )
+}
+
+fn preserve_headers(previous: &mut JsonValue, current: &mut JsonValue) {
+    if let Some(headers) = previous.get_mut("headers") {
+        current["headers"] = headers.take();
+    }
+    if let Some(headers) = previous.pointer_mut("/options/headers") {
+        current["options"]["headers"] = headers.take();
+    }
 }
 
 fn open_responses_models(input: &ConnectClientApplyInput) -> JsonValue {
@@ -95,8 +222,15 @@ fn open_responses_models(input: &ConnectClientApplyInput) -> JsonValue {
 
 #[cfg(test)]
 mod tests {
-    use crate::connect_client_apply::tests::{model, standard_input};
-    use crate::connect_client_apply::{ConnectClientId, preview_connect_client_apply};
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    use serde_json::{Value, json};
+
+    use super::{plan, plugin};
+    use crate::connect_client_apply::support::ConfigPaths;
+    use crate::connect_client_apply::tests::{environment, model, planned_text, standard_input};
+    use crate::connect_client_apply::{ConnectClientId, OmpOptions, preview_connect_client_apply};
 
     #[test]
     fn opencode_uses_model_defaults_without_changing_effort_variants() {
@@ -144,5 +278,149 @@ mod tests {
                 }),
             );
         }
+    }
+
+    #[test]
+    fn plugin_plans_portable_local_and_refresh_without_leaking_credentials() {
+        let temporary = tempfile::tempdir().unwrap();
+        let env = environment(temporary.path());
+        let mut input = standard_input(ConnectClientId::Opencode);
+        input.omp = Some(OmpOptions {
+            web_search: true,
+            image_generation: true,
+            compaction_model: None,
+        });
+        let portable = plugin(&input, &ConfigPaths::Portable, &BTreeMap::new()).unwrap();
+        assert_eq!(
+            portable.paths,
+            [
+                "~/.config/opencode/plugins/stravia.js",
+                "~/.config/opencode/stravia.json",
+            ]
+        );
+        assert!(portable.files.is_empty());
+        assert!(!portable.preview.contains(&input.api_key));
+        assert_eq!(portable.downloads.len(), 2);
+        assert!(!portable.downloads[0].content.contains(&input.api_key));
+
+        let local = plugin(&input, &ConfigPaths::Local(&env), &BTreeMap::new()).unwrap();
+        assert_eq!(local.files.len(), 2);
+        assert_eq!(
+            planned_text(&local, "stravia.js"),
+            portable.downloads[0].content
+        );
+        assert_eq!(
+            planned_text(&local, "stravia.json"),
+            portable.downloads[1].content
+        );
+
+        let mut existing: BTreeMap<_, _> = local
+            .files
+            .iter()
+            .map(|file| (PathBuf::from(&file.path), file.bytes.clone()))
+            .collect();
+        existing.insert(
+            temporary.path().join(".config/opencode/opencode.json"),
+            br#"{"provider":{"stravia":{"custom":true}}}"#.to_vec(),
+        );
+        let mut refresh_input = input.clone();
+        refresh_input.omp = None;
+        refresh_input.models.clear();
+        let refreshed = plugin(&refresh_input, &ConfigPaths::Local(&env), &existing).unwrap();
+        assert!(
+            refreshed
+                .paths
+                .iter()
+                .all(|path| !path.ends_with("opencode.json"))
+        );
+        let config: Value =
+            serde_json::from_str(&planned_text(&refreshed, "stravia.json")).unwrap();
+        assert_eq!(config["webSearch"], json!(true));
+        assert_eq!(config["imageGeneration"], json!(true));
+        assert!(config.get("compactionModel").is_none());
+    }
+
+    #[test]
+    fn plugin_migrates_matching_legacy_provider_and_rejects_modified_provider() {
+        let temporary = tempfile::tempdir().unwrap();
+        let env = environment(temporary.path());
+        let mut input = standard_input(ConnectClientId::Opencode);
+        let legacy_path = temporary
+            .path()
+            .join(".config")
+            .join("opencode")
+            .join("opencode.json");
+        let existing_other = serde_json::to_vec_pretty(&json!({
+            "model": "other/default",
+            "provider": {
+                "other": { "options": { "apiKey": "other-secret" } }
+            }
+        }))
+        .unwrap();
+        let legacy_plan = plan(
+            &input,
+            &ConfigPaths::Local(&env),
+            &BTreeMap::from([(legacy_path.clone(), existing_other)]),
+        )
+        .unwrap();
+        let legacy_bytes = legacy_plan.files[0].bytes.clone();
+
+        input.omp = Some(OmpOptions {
+            web_search: true,
+            image_generation: false,
+            compaction_model: None,
+        });
+        // Even an otherwise exact match isn't safe to remove if the user added headers.
+        let mut customized: Value = serde_json::from_slice(&legacy_bytes).unwrap();
+        customized["provider"]["stravia"]["options"]["headers"] = json!({
+            "X-Stravia-Skip-Injection": "web_search.query",
+            "X-Workspace": "private-workspace"
+        });
+        let error = plugin(
+            &input,
+            &ConfigPaths::Local(&env),
+            &BTreeMap::from([(
+                legacy_path.clone(),
+                serde_json::to_vec(&customized).unwrap(),
+            )]),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "merge_error");
+        assert!(!error.message.contains("private-workspace"));
+
+        let migrated = plugin(
+            &input,
+            &ConfigPaths::Local(&env),
+            &BTreeMap::from([(legacy_path.clone(), legacy_bytes)]),
+        )
+        .unwrap();
+        assert!(migrated.preview.contains("- provider.stravia"));
+        assert!(!migrated.preview.contains("other-secret"));
+        let updated: Value =
+            serde_json::from_str(&planned_text(&migrated, "opencode.json")).unwrap();
+        assert!(updated["provider"].get("stravia").is_none());
+        assert_eq!(
+            updated["provider"]["other"]["options"]["apiKey"],
+            "other-secret"
+        );
+        assert_eq!(updated["model"], "other/default");
+
+        let tampered = serde_json::to_vec_pretty(&json!({
+            "provider": {
+                "stravia": {
+                    "npm": "@ai-sdk/open-responses",
+                    "options": { "name": "stravia", "url": "https://other.example/v1/responses", "apiKey": input.api_key },
+                    "models": { "route-one": {} }
+                }
+            }
+        }))
+        .unwrap();
+        let err = plugin(
+            &input,
+            &ConfigPaths::Local(&env),
+            &BTreeMap::from([(legacy_path, tampered)]),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "merge_error");
     }
 }

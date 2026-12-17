@@ -1,4 +1,4 @@
-import type { Page } from '@playwright/test'
+import type { BrowserContext, Page } from '@playwright/test'
 import type { ImageCompressionSettings } from '../src/lib/admin-client'
 import type { UpdateStatus } from '../src/lib/product-update'
 import type { CapabilitiesResponse, ProviderMetadata } from '../src/lib/types'
@@ -214,6 +214,91 @@ const settingValues: Record<string, string> = {
   update_proxy_mode: 'none',
 }
 
+interface DesktopOptions {
+  state: Record<string, unknown>
+  failing?: string[]
+  clipboard?: 'ok' | 'denied'
+}
+
+/** Install the browser-side native boundary before navigating to a Desktop surface. */
+export async function installDesktop(page: Page, options: DesktopOptions): Promise<void> {
+  await page.addInitScript(
+    (init) => {
+      const callbacks = new Map<number, (event: unknown) => void>()
+      const listeners: ((event: unknown) => void)[] = []
+      const calls: string[] = []
+      let nextId = 1
+      const host = window as unknown as Record<string, unknown>
+      host.__desktopCalls = calls
+      host.__desktopState = init.state
+      host.__emitDesktopState = (payload: unknown) => {
+        host.__desktopState = payload
+        for (const listener of listeners) listener({ event: 'desktop-startup-changed', id: 1, payload })
+      }
+      host.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} }
+      host.__TAURI_INTERNALS__ = {
+        metadata: { currentWindow: { label: 'main' }, currentWebview: { windowLabel: 'main', label: 'main' } },
+        transformCallback(callback: (event: unknown) => void) {
+          const id = nextId++
+          callbacks.set(id, callback)
+          return id
+        },
+        unregisterCallback(id: number) {
+          callbacks.delete(id)
+        },
+        async invoke(command: string, args?: { event?: string; handler?: number; input?: unknown }) {
+          await Promise.resolve()
+          calls.push(command)
+          if (command === 'plugin:event|listen') {
+            const handler = callbacks.get(args?.handler ?? -1)
+            if (handler && args?.event === 'desktop-startup-changed') listeners.push(handler)
+            return args?.handler
+          }
+          if (command === 'plugin:event|unlisten') return undefined
+          if (command === 'get_desktop_startup_state') return host.__desktopState
+          if (command === 'get_server_port') return Number(location.port)
+          if (command === 'get_admin_session') return { access_token: 'desktop-session' }
+          if (command === 'plan_connect_client' || command === 'apply_connect_client') {
+            const connect = host.__connectClient as (command: string, input: unknown) => Promise<unknown>
+            return connect(command, args?.input)
+          }
+          if (init.failing.includes(command)) throw new Error('native command failed')
+          return undefined
+        },
+      }
+      if (init.clipboard === 'denied') {
+        Object.defineProperty(navigator, 'clipboard', {
+          configurable: true,
+          value: { writeText: () => Promise.reject(new DOMException('denied', 'NotAllowedError')) },
+        })
+      }
+    },
+    { state: options.state, failing: options.failing ?? [], clipboard: options.clipboard ?? 'ok' },
+  )
+  await page.addInitScript(() => localStorage.setItem('stravia-locale', 'en-US'))
+}
+
+/** 未使用隔离代理的 Server 夹具也会在启动时自行检查更新，不能连接生产更新源。 */
+export function productServerEnv(): NodeJS.ProcessEnv {
+  return { ...process.env, NO_COLOR: '1', STRAVIA_UPDATER_URL: 'https://updates.invalid' }
+}
+
+/** 真实 Server 用例只隔离版本状态和检查，避免新版本发布后出现常驻更新提示。 */
+export async function isolateUpdateCheck(context: BrowserContext): Promise<void> {
+  const data: UpdateStatus = {
+    current_version: '0.0.0',
+    channel: 'release',
+    check_status: 'up-to-date',
+    last_success_at: null,
+    last_failure: null,
+    available_update: null,
+    skipped: false,
+    download_supported: false,
+  }
+  await context.route(/\/api\/v1\/updates(?:\/check)?$/, (route) => route.fulfill({ json: { data } }))
+}
+
+/** Seed a fresh browser and install the API fixtures without overwriting preferences on reload. */
 export async function prepareApp(page: Page): Promise<void> {
   let webAccessSettings = {
     search_provider_ids: [] as string[],
@@ -231,19 +316,52 @@ export async function prepareApp(page: Page): Promise<void> {
     download_supported: false,
   }
   await page.addInitScript(() => {
-    localStorage.setItem('stravia-locale', 'en-US')
+    if (localStorage.getItem('stravia-locale') === null) localStorage.setItem('stravia-locale', 'en-US')
     if (localStorage.getItem('stravia-sidebar-state') === null) {
       localStorage.setItem('stravia-sidebar-state', 'expanded')
     }
-    localStorage.setItem('stravia-theme', 'system')
+    if (localStorage.getItem('stravia-theme') === null) localStorage.setItem('stravia-theme', 'system')
   })
 
   await page.route('**/api/v1/**', async (route) => {
     const request = route.request()
     const path = new URL(request.url()).pathname.replace('/api/v1', '')
 
+    if (path === '/projects/default') {
+      await route.fulfill({
+        json: {
+          data: {
+            id: 'default',
+            name: 'Default',
+            is_default: true,
+            is_enabled: true,
+            allow_all_models: true,
+            model_ids: [],
+          },
+        },
+      })
+      return
+    }
+    if (/^\/projects\/[^/]+\/effective-config$/.test(path)) {
+      const inherited = { mode: 'inherit', override: { mode: 'inherit' }, effective: { enabled: false } }
+      await route.fulfill({
+        json: {
+          data: {
+            project_id: path.split('/')[2],
+            web_search: inherited,
+            media_understanding: { image: inherited, audio: inherited },
+            media_generation: { image: inherited, speech: inherited },
+            reversible_redaction: {
+              ...inherited,
+              effective: { enabled: false, disabled_builtin_rules: [], global_custom_rule_overrides: {} },
+            },
+          },
+        },
+      })
+      return
+    }
     if (path === '/plugin-marketplace') {
-      await route.fulfill({ json: { data: { sources: [], entries: [], update_count: 0 } } })
+      await route.fulfill({ json: { data: { sources: [], entries: [], update_count: 0, auto_updates: [] } } })
       return
     }
     if (path === '/startup') {
@@ -379,6 +497,34 @@ export async function prepareApp(page: Page): Promise<void> {
       })
       return
     }
+    if (path === '/stats/overview') {
+      await route.fulfill({
+        json: {
+          data: {
+            total_requests: 0,
+            terminal_request_count: 0,
+            failed_request_count: 0,
+            total_input_tokens: null,
+            total_output_tokens: null,
+            currency: { kind: 'usd', symbol: '$' },
+            billing: { amount: '0', known_count: 0, unknown_count: 0 },
+          },
+        },
+      })
+      return
+    }
+    if (path === '/stats/runtime-resources') {
+      await route.fulfill({ json: { data: null } })
+      return
+    }
+    if (path === '/observations/client-error-groups') {
+      await route.fulfill({ json: { data: { items: [], total: 0 } } })
+      return
+    }
+    if (path === '/observations/client-errors') {
+      await route.fulfill({ json: { data: { items: [], total: 0, next_cursor: null, snapshot_sequence: 0 } } })
+      return
+    }
     if (path === '/observations/interactions') {
       const now = Date.now()
       await route.fulfill({
@@ -457,11 +603,11 @@ export async function prepareApp(page: Page): Promise<void> {
       return
     }
     if (path === '/media-generation/config') {
-      const missing = { valid: false, code: 'media_generation_route_missing', message: null }
+      const missing = { valid: false, code: 'media_generation_no_eligible_routes', message: null }
       await route.fulfill({
         json: {
           data: {
-            config: { image: { enabled: false, route_id: null }, speech: { enabled: false, route_id: null } },
+            config: { image: { enabled: false }, speech: { enabled: false } },
             validation: { image: missing, speech: missing },
           },
         },

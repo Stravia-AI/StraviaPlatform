@@ -5,6 +5,7 @@ import { formatDuration, formatLogTime } from '#lib/format.js'
 import { getDataTableLabels } from '#lib/data-table-labels.js'
 import { clientErrorTypeLabel, clientErrorTypeTone, failureOriginLabel } from '#lib/observation-labels.js'
 import type { ClientErrorSummary } from '#lib/types.js'
+import ObservationErrorSummary from '#lib/components/observation-error-summary.svelte'
 import { Badge } from '#lib/components/ui/badge/index.js'
 import {
   DataTable,
@@ -15,9 +16,15 @@ import {
 
 let {
   items,
+  selected,
   loading,
   onselect,
-}: { items: ClientErrorSummary[]; loading: boolean; onselect: (request: ClientErrorSummary) => void } = $props()
+}: {
+  items: ClientErrorSummary[]
+  selected?: ClientErrorSummary
+  loading: boolean
+  onselect: (request: ClientErrorSummary) => void
+} = $props()
 const labels = $derived(getDataTableLabels())
 const helper = createDataTableColumnHelper<ClientErrorSummary>()
 
@@ -111,6 +118,8 @@ const columns = helper.columns([
 
 {#snippet requestTime(request: ClientErrorSummary)}
   <button
+    aria-current={selected?.id === request.id && selected.kind === request.kind ? 'true' : undefined}
+    data-observation-key={`client:${request.kind}:${request.id}`}
     class="text-start underline-offset-4 hover:underline"
     onclick={(event) => {
       event.stopPropagation()
@@ -121,14 +130,10 @@ const columns = helper.columns([
 {/snippet}
 
 {#snippet errorCell(request: ClientErrorSummary)}
-  <div class="min-w-0">
-    <span class="block truncate" title={request.error.message ?? request.error.code ?? undefined}>
-      {errorLabel(request)}
-    </span>
-    {#if request.error.status_code !== null}
-      <span class="font-technical text-xs text-muted-foreground">HTTP {request.error.status_code}</span>
-    {/if}
-  </div>
+  <ObservationErrorSummary
+    message={request.error.message}
+    code={request.error.code}
+    status={request.error.status_code} />
 {/snippet}
 
 <div class="client-error-table">
@@ -182,6 +187,7 @@ const columns = helper.columns([
 
 <style>
 .client-error-table {
+  container: failure-results / inline-size;
   display: flex;
   flex: 1;
   flex-direction: column;
@@ -202,6 +208,7 @@ const columns = helper.columns([
   margin: 0;
   padding: 0;
   overflow-y: auto;
+  border-radius: var(--radius-lg);
 }
 .failure-row {
   display: flex;
@@ -213,10 +220,10 @@ const columns = helper.columns([
   cursor: pointer;
 }
 .failure-row:hover,
-.failure-row:focus-visible {
+.failure-row:focus-within {
   background: color-mix(in oklab, var(--muted) 45%, var(--background));
 }
-.failure-row:focus-visible {
+.failure-row:focus-within {
   outline: 2px solid var(--ring);
   outline-offset: -2px;
 }
@@ -269,7 +276,7 @@ const columns = helper.columns([
   overflow-wrap: anywhere;
 }
 /* 按所在工作区宽度切换，与 route-mobile-list 的断点一致。 */
-@container route-page (max-width: 52rem) {
+@container failure-results (max-width: 52rem) {
   .desktop-table {
     display: none;
   }

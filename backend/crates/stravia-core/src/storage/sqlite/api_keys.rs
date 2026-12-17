@@ -1,4 +1,4 @@
-use crate::storage::money::parse_spend_limit;
+use crate::storage::spend::{self, Owner, sqlite as spends};
 
 use super::*;
 
@@ -7,99 +7,109 @@ pub(super) struct SqliteApiKeyStore {
     pub(super) pool: SqlitePool,
 }
 
+const KEY_WITH_SPEND: &str = "SELECT k.id, k.token, k.name, k.project_id, p.name AS project_name,
+    k.rpm_limit, k.spend_limit_nanos, k.is_enabled, k.transparent_injection_enabled,
+    k.history_recall_enabled, k.expires_at, k.created_at, k.updated_at,
+    COALESCE(s.spent_custom_nanos, 0) AS spent_custom_nanos,
+    COALESCE(s.spent_usd_unconverted_nanos, 0) AS spent_usd_unconverted_nanos,
+    s.reset_at, s.reset_policy, s.next_reset_at
+    FROM api_keys k JOIN projects p ON p.id = k.project_id
+    LEFT JOIN api_key_spend s ON s.api_key_id = k.id";
+
 #[async_trait]
 impl ApiKeyStore for SqliteApiKeyStore {
-    async fn list(&self) -> anyhow::Result<Vec<ApiKeyWithBindings>> {
-        let rows = sqlx::query_as::<_, ApiKey>(
-    "SELECT id, token, name, rpm_limit, spend_limit_nanos, is_enabled, mcp_access_enabled, transparent_injection_enabled, transparent_injections, expires_at, created_at, updated_at, allow_all_models FROM api_keys ORDER BY created_at DESC",
-            )
-            .fetch_all(&self.pool)
-            .await?;
-
-        let mut model_ids = load_all_api_key_model_ids(&self.pool).await?;
-        let mut spends = load_all_api_key_spends(&self.pool).await?;
-        let mut items = Vec::with_capacity(rows.len());
-        for row in rows {
-            let key_model_ids = model_ids.remove(&row.id).unwrap_or_default();
-            let spend = spends.remove(&row.id).unwrap_or_default();
-            items.push(ApiKeyWithBindings {
-                id: row.id,
-                token: row.token,
-                name: row.name,
-                rpm_limit: row.rpm_limit,
-                spend_limit_nanos: row.spend_limit_nanos,
-                spend,
-                is_enabled: row.is_enabled,
-                mcp_access_enabled: row.mcp_access_enabled,
-                transparent_injection_enabled: row.transparent_injection_enabled,
-                transparent_injections: row.transparent_injections,
-                expires_at: row.expires_at,
-                created_at: row.created_at,
-                updated_at: row.updated_at,
-                allow_all_models: row.allow_all_models,
-                model_ids: key_model_ids,
-            });
+    async fn query_keys(
+        &self,
+        project_id: Option<&str>,
+        search: &str,
+        limit: Option<u32>,
+        offset: u32,
+    ) -> anyhow::Result<(Vec<ApiKeyWithBindings>, i64)> {
+        const FILTER: &str =
+            "(?1 IS NULL OR k.project_id = ?1) AND instr(lower(k.name), lower(?2)) > 0";
+        let mut rows = sqlx::query_as::<_, ApiKeyWithBindings>(sqlx::AssertSqlSafe(format!(
+            "{KEY_WITH_SPEND} WHERE {FILTER} ORDER BY k.created_at DESC, k.id DESC LIMIT ?3 OFFSET ?4"
+        )))
+        .bind(project_id)
+        .bind(search)
+        .bind(limit.map(i64::from).unwrap_or(-1))
+        .bind(i64::from(offset))
+        .fetch_all(&self.pool)
+        .await?;
+        let total = if limit.is_none() && offset == 0 {
+            rows.len() as i64
+        } else {
+            sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT COUNT(*) FROM api_keys k WHERE {FILTER}"
+            )))
+            .bind(project_id)
+            .bind(search)
+            .fetch_one(&self.pool)
+            .await?
+        };
+        let now = chrono::Utc::now().timestamp();
+        for row in &mut rows {
+            row.spend.advance(now)?;
         }
-        Ok(items)
+        Ok((rows, total))
     }
 
     async fn get(&self, id: &str) -> anyhow::Result<Option<ApiKeyWithBindings>> {
-        let row = sqlx::query_as::<_, ApiKey>(
-    "SELECT id, token, name, rpm_limit, spend_limit_nanos, is_enabled, mcp_access_enabled, transparent_injection_enabled, transparent_injections, expires_at, created_at, updated_at, allow_all_models FROM api_keys WHERE id = ?",
-            )
-            .bind(id)
-            .fetch_optional(&self.pool)
-            .await?;
-
-        let Some(row) = row else {
-            return Ok(None);
-        };
-        let model_ids = list_api_key_model_ids(&self.pool, id).await?;
-        let spend = load_api_key_spend(&self.pool, id).await?;
-        Ok(Some(ApiKeyWithBindings {
-            id: row.id,
-            token: row.token,
-            name: row.name,
-            rpm_limit: row.rpm_limit,
-            spend_limit_nanos: row.spend_limit_nanos,
-            spend,
-            is_enabled: row.is_enabled,
-            mcp_access_enabled: row.mcp_access_enabled,
-            transparent_injection_enabled: row.transparent_injection_enabled,
-            transparent_injections: row.transparent_injections,
-            expires_at: row.expires_at,
-            created_at: row.created_at,
-            updated_at: row.updated_at,
-            allow_all_models: row.allow_all_models,
-            model_ids,
-        }))
+        let mut key = sqlx::query_as::<_, ApiKeyWithBindings>(sqlx::AssertSqlSafe(format!(
+            "{KEY_WITH_SPEND} WHERE k.id = ?"
+        )))
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        if let Some(key) = &mut key {
+            key.spend.advance(chrono::Utc::now().timestamp())?;
+        }
+        Ok(key)
     }
 
     async fn create(&self, input: CreateApiKey) -> anyhow::Result<ApiKeyWithBindings> {
-        let id = stravia_runtime_contract::identifier::new_id();
+        let id = stravia_runtime_contract::identifier::new_type_id(
+            stravia_runtime_contract::identifier::prefix::KEY,
+        );
         let key = input
             .key
             .unwrap_or_else(|| format!("sk-{}", uuid::Uuid::new_v4().simple()));
-        let spend_limit_nanos = parse_spend_limit(input.spend_limit.as_deref())?;
-        let (allow_all_models, model_ids) =
-            crate::storage::resolve_create_model_scope(input.allow_all_models, &input.model_ids)?;
+        let project_id = input
+            .project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .unwrap_or(crate::db::models::DEFAULT_PROJECT_ID)
+            .to_owned();
+        let (spend_limit_nanos, spend_change) = spend::merge_limit(
+            None,
+            Some(input.spend_limit),
+            input.spend_reset_policy.map(Some),
+        )?;
         let mut connection = self.pool.begin_write().await?;
         sqlx::query(
-    "INSERT INTO api_keys (id, token, name, rpm_limit, spend_limit_nanos, mcp_access_enabled, transparent_injection_enabled, transparent_injections, expires_at, allow_all_models) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            )
-            .bind(&id)
-            .bind(&key)
-            .bind(input.name.trim())
-            .bind(input.rpm_limit)
-            .bind(spend_limit_nanos)
-            .bind(input.mcp_access_enabled)
-            .bind(input.transparent_injection_enabled)
-            .bind(sqlx::types::Json(&input.transparent_injections))
-            .bind(input.expires_at.as_ref().map(|v| v.trim()).filter(|v| !v.is_empty()))
-            .bind(allow_all_models)
-            .execute(&mut *connection)
-            .await?;
-        replace_api_key_models_tx(&mut connection, &id, &model_ids).await?;
+            "INSERT INTO api_keys (id, token, name, project_id, rpm_limit, spend_limit_nanos, transparent_injection_enabled, history_recall_enabled, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(&key)
+        .bind(input.name.trim())
+        .bind(&project_id)
+        .bind(input.rpm_limit)
+        .bind(spend_limit_nanos)
+        .bind(input.transparent_injection_enabled)
+        .bind(input.history_recall_enabled)
+        .bind(
+            input
+                .expires_at
+                .as_ref()
+                .map(|v| v.trim())
+                .filter(|v| !v.is_empty()),
+        )
+        .execute(&mut *connection)
+        .await?;
+        if let Some(change) = spend_change {
+            spends::change(&mut connection, Owner::Key, &id, change).await?;
+        }
         connection.commit().await?;
         self.get(&id).await?.context("api key missing after create")
     }
@@ -107,33 +117,38 @@ impl ApiKeyStore for SqliteApiKeyStore {
     async fn update(&self, id: &str, input: UpdateApiKey) -> anyhow::Result<ApiKeyWithBindings> {
         let mut connection = self.pool.begin_write().await?;
         let current = sqlx::query_as::<_, ApiKey>(
-    "SELECT id, token, name, rpm_limit, spend_limit_nanos, is_enabled, mcp_access_enabled, transparent_injection_enabled, transparent_injections, expires_at, created_at, updated_at, allow_all_models FROM api_keys WHERE id = ?",
-            )
-            .bind(id)
-            .fetch_optional(&mut *connection)
-            .await?
-            .context("api key not found for update")?;
+            "SELECT id, token, name, project_id, rpm_limit, spend_limit_nanos, is_enabled, transparent_injection_enabled, history_recall_enabled, expires_at, created_at, updated_at FROM api_keys WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&mut *connection)
+        .await?
+        .context("api key not found for update")?;
 
         let merged = crate::storage::merge_api_key_update(current, input)?;
 
         sqlx::query(
-    "UPDATE api_keys SET token=?, name=?, rpm_limit=?, spend_limit_nanos=?, is_enabled=?, mcp_access_enabled=?, transparent_injection_enabled=?, transparent_injections=?, expires_at=?, allow_all_models=?, updated_at=datetime('now') WHERE id=?",
-            )
-            .bind(&merged.token)
-            .bind(merged.name.trim())
-            .bind(merged.rpm_limit)
-            .bind(merged.spend_limit_nanos)
-            .bind(merged.is_enabled)
-            .bind(merged.mcp_access_enabled)
-            .bind(merged.transparent_injection_enabled)
-            .bind(sqlx::types::Json(&merged.transparent_injections))
-            .bind(merged.expires_at.as_ref().map(|v| v.trim()).filter(|v| !v.is_empty()))
-            .bind(merged.allow_all_models)
-            .bind(id)
-            .execute(&mut *connection)
-            .await?;
-        if let Some(model_ids) = merged.model_ids.as_deref() {
-            replace_api_key_models_tx(&mut connection, id, model_ids).await?;
+            "UPDATE api_keys SET token=?, name=?, project_id=?, rpm_limit=?, spend_limit_nanos=?, is_enabled=?, transparent_injection_enabled=?, history_recall_enabled=?, expires_at=?, updated_at=datetime('now') WHERE id=?",
+        )
+        .bind(&merged.token)
+        .bind(merged.name.trim())
+        .bind(merged.project_id.trim())
+        .bind(merged.rpm_limit)
+        .bind(merged.spend_limit_nanos)
+        .bind(merged.is_enabled)
+        .bind(merged.transparent_injection_enabled)
+        .bind(merged.history_recall_enabled)
+        .bind(
+            merged
+                .expires_at
+                .as_ref()
+                .map(|v| v.trim())
+                .filter(|v| !v.is_empty()),
+        )
+        .bind(id)
+        .execute(&mut *connection)
+        .await?;
+        if let Some(change) = merged.spend_change {
+            spends::change(&mut connection, Owner::Key, id, change).await?;
         }
         connection.commit().await?;
 
@@ -150,26 +165,15 @@ impl ApiKeyStore for SqliteApiKeyStore {
         Ok(())
     }
 
-    async fn exists_by_name(&self, name: &str, exclude_id: Option<&str>) -> anyhow::Result<bool> {
-        let sql = if exclude_id.is_some() {
-            "SELECT id FROM api_keys WHERE lower(trim(name)) = lower(trim(?)) AND id != ? LIMIT 1"
-        } else {
-            "SELECT id FROM api_keys WHERE lower(trim(name)) = lower(trim(?)) LIMIT 1"
-        };
-
-        let row = if let Some(exclude_id) = exclude_id {
-            sqlx::query_scalar::<_, String>(sql)
-                .bind(name)
-                .bind(exclude_id)
-                .fetch_optional(&self.pool)
-                .await?
-        } else {
-            sqlx::query_scalar::<_, String>(sql)
-                .bind(name)
-                .fetch_optional(&self.pool)
-                .await?
-        };
-        Ok(row.is_some())
+    async fn exists_by_name(
+        &self,
+        project_id: &str,
+        name: &str,
+        exclude_id: Option<&str>,
+    ) -> anyhow::Result<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM api_keys WHERE project_id = ?1 AND lower(trim(name)) = lower(trim(?2)) AND (?3 IS NULL OR id != ?3))",
+        ).bind(project_id).bind(name).bind(exclude_id).fetch_one(&self.pool).await?)
     }
 
     async fn exists_by_key(&self, key: &str, exclude_id: Option<&str>) -> anyhow::Result<bool> {
@@ -199,64 +203,37 @@ pub(super) struct SqliteAuthAccessStore {
 #[async_trait]
 impl AuthAccessStore for SqliteAuthAccessStore {
     async fn find_api_key(&self, raw_key: &str) -> anyhow::Result<Option<ApiKeyAccessRecord>> {
-        let row = sqlx::query_as::<
-    _,
-    (
-        String,
-        String,
-        bool,
-        Option<String>,
-        Option<i32>,
-        Option<i64>,
-        bool,
-        sqlx::types::Json<TransparentInjectionSet>,
-        bool,
-    ),
-            >("SELECT id, name, is_enabled, expires_at, rpm_limit, spend_limit_nanos, transparent_injection_enabled, transparent_injections, allow_all_models FROM api_keys WHERE token = ?")
-            .bind(raw_key)
-            .fetch_optional(&self.pool)
-            .await?;
-
-        Ok(row.map(
-            |(
-                id,
-                name,
-                is_enabled,
-                expires_at,
-                rpm_limit,
-                spend_limit_nanos,
-                transparent_injection_enabled,
-                transparent_injections,
-                allow_all_models,
-            )| ApiKeyAccessRecord {
-                id,
-                name,
-                is_enabled,
-                expires_at,
-                rpm_limit,
-                spend_limit_nanos,
-                transparent_injection_enabled,
-                transparent_injections: transparent_injections.into_inner(),
-                allow_all_models,
-            },
-        ))
+        Ok(sqlx::query_as::<_, ApiKeyAccessRecord>(
+            "SELECT id, name, project_id, is_enabled, expires_at, rpm_limit, spend_limit_nanos, transparent_injection_enabled, history_recall_enabled FROM api_keys WHERE token = ?",
+        )
+        .bind(raw_key)
+        .fetch_optional(&self.pool)
+        .await?)
     }
 
     async fn find_api_key_by_id(&self, id: &str) -> anyhow::Result<Option<ApiKeyAccessRecord>> {
+        Ok(sqlx::query_as::<_, ApiKeyAccessRecord>(
+            "SELECT id, name, project_id, is_enabled, expires_at, rpm_limit, spend_limit_nanos, transparent_injection_enabled, history_recall_enabled FROM api_keys WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    async fn find_project_by_id(&self, id: &str) -> anyhow::Result<Option<ProjectAccessRecord>> {
         let row = sqlx::query_as::<
             _,
             (
                 String,
                 String,
                 bool,
-                Option<String>,
+                bool,
                 Option<i32>,
                 Option<i64>,
                 bool,
-                sqlx::types::Json<TransparentInjectionSet>,
-                bool,
+                sqlx::types::Json<serde_json::Value>,
             ),
-        >("SELECT id, name, is_enabled, expires_at, rpm_limit, spend_limit_nanos, transparent_injection_enabled, transparent_injections, allow_all_models FROM api_keys WHERE id = ?")
+        >("SELECT id, name, is_default, is_enabled, rpm_limit, spend_limit_nanos, allow_all_models, feature_overrides_json FROM projects WHERE id = ?")
         .bind(id)
         .fetch_optional(&self.pool)
         .await?;
@@ -264,23 +241,21 @@ impl AuthAccessStore for SqliteAuthAccessStore {
             |(
                 id,
                 name,
+                is_default,
                 is_enabled,
-                expires_at,
                 rpm_limit,
                 spend_limit_nanos,
-                transparent_injection_enabled,
-                transparent_injections,
                 allow_all_models,
-            )| ApiKeyAccessRecord {
+                feature_overrides_json,
+            )| ProjectAccessRecord {
                 id,
                 name,
+                is_default,
                 is_enabled,
-                expires_at,
                 rpm_limit,
                 spend_limit_nanos,
-                transparent_injection_enabled,
-                transparent_injections: transparent_injections.into_inner(),
                 allow_all_models,
+                feature_overrides_json: feature_overrides_json.into_inner(),
             },
         ))
     }
@@ -288,17 +263,17 @@ impl AuthAccessStore for SqliteAuthAccessStore {
     async fn model_access_allowed(&self, api_key_id: &str, model_id: &str) -> anyhow::Result<bool> {
         sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS (
-        SELECT 1 FROM api_keys
-        WHERE id = ?
+        SELECT 1 FROM api_keys k
+        JOIN projects p ON p.id = k.project_id
+        WHERE k.id = ?
           AND (
-              allow_all_models = 1
+              p.allow_all_models = 1
               OR EXISTS (
-                  SELECT 1 FROM api_key_models WHERE api_key_id = ? AND model_id = ?
+                  SELECT 1 FROM project_models pm WHERE pm.project_id = p.id AND pm.model_id = ?
               )
           )
     )",
         )
-        .bind(api_key_id)
         .bind(api_key_id)
         .bind(model_id)
         .fetch_one(&self.pool)
@@ -307,165 +282,15 @@ impl AuthAccessStore for SqliteAuthAccessStore {
     }
 
     async fn list_bound_model_ids(&self, api_key_id: &str) -> anyhow::Result<Vec<String>> {
-        list_api_key_model_ids(&self.pool, api_key_id).await
-    }
-}
-
-pub(super) async fn list_api_key_model_ids(
-    pool: &SqlitePool,
-    api_key_id: &str,
-) -> anyhow::Result<Vec<String>> {
-    Ok(sqlx::query_scalar::<_, String>(
-        "SELECT model_id FROM api_key_models WHERE api_key_id = ? ORDER BY model_id ASC",
-    )
-    .bind(api_key_id)
-    .fetch_all(pool)
-    .await?)
-}
-
-async fn replace_api_key_models_tx(
-    tx: &mut sqlx::SqliteConnection<'_>,
-    api_key_id: &str,
-    model_ids: &[String],
-) -> anyhow::Result<()> {
-    sqlx::query("DELETE FROM api_key_models WHERE api_key_id = ?")
+        Ok(sqlx::query_scalar::<_, String>(
+            "SELECT pm.model_id
+             FROM api_keys k
+             JOIN project_models pm ON pm.project_id = k.project_id
+             WHERE k.id = ?
+             ORDER BY pm.model_id ASC",
+        )
         .bind(api_key_id)
-        .execute(&mut *tx)
-        .await?;
-
-    for model_id in crate::storage::normalized_api_key_model_ids(model_ids) {
-        sqlx::query("INSERT OR IGNORE INTO api_key_models (api_key_id, model_id) VALUES (?, ?)")
-            .bind(api_key_id)
-            .bind(model_id)
-            .execute(&mut *tx)
-            .await?;
-    }
-
-    Ok(())
-}
-
-async fn load_api_key_spend(
-    pool: &SqlitePool,
-    id: &str,
-) -> anyhow::Result<crate::storage::traits::ApiKeySpend> {
-    let row: Option<(i64, i64, Option<String>)> = sqlx::query_as(
-        "SELECT spent_custom_nanos, spent_usd_unconverted_nanos, reset_at \
-         FROM api_key_spend WHERE api_key_id = ?",
-    )
-    .bind(id)
-    .fetch_optional(pool)
-    .await?;
-    Ok(row
-        .map(
-            |(spent_custom_nanos, spent_usd_unconverted_nanos, reset_at)| {
-                crate::storage::traits::ApiKeySpend {
-                    spent_custom_nanos,
-                    spent_usd_unconverted_nanos,
-                    reset_at,
-                }
-            },
-        )
-        .unwrap_or_default())
-}
-
-async fn load_all_api_key_model_ids(
-    pool: &SqlitePool,
-) -> anyhow::Result<std::collections::HashMap<String, Vec<String>>> {
-    let rows: Vec<(String, String)> = sqlx::query_as(
-        "SELECT api_key_id, model_id FROM api_key_models \
-         ORDER BY api_key_id ASC, model_id ASC",
-    )
-    .fetch_all(pool)
-    .await?;
-    let mut by_key = std::collections::HashMap::new();
-    for (api_key_id, model_id) in rows {
-        by_key
-            .entry(api_key_id)
-            .or_insert_with(Vec::new)
-            .push(model_id);
-    }
-    Ok(by_key)
-}
-
-async fn load_all_api_key_spends(
-    pool: &SqlitePool,
-) -> anyhow::Result<std::collections::HashMap<String, crate::storage::traits::ApiKeySpend>> {
-    let rows: Vec<(String, i64, i64, Option<String>)> = sqlx::query_as(
-        "SELECT api_key_id, spent_custom_nanos, spent_usd_unconverted_nanos, reset_at \
-         FROM api_key_spend",
-    )
-    .fetch_all(pool)
-    .await?;
-    Ok(rows
-        .into_iter()
-        .map(
-            |(api_key_id, spent_custom_nanos, spent_usd_unconverted_nanos, reset_at)| {
-                (
-                    api_key_id,
-                    crate::storage::traits::ApiKeySpend {
-                        spent_custom_nanos,
-                        spent_usd_unconverted_nanos,
-                        reset_at,
-                    },
-                )
-            },
-        )
-        .collect())
-}
-
-#[cfg(test)]
-mod tests {
-    use sqlx::sqlite::SqlitePoolOptions;
-
-    use super::*;
-
-    #[tokio::test]
-    async fn sqlite_api_key_model_scope_persists_empty_restricted_allowlist_and_trigger_enforces_bool()
-    -> anyhow::Result<()> {
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await?;
-        sqlx::query("PRAGMA foreign_keys = ON")
-            .execute(&pool)
-            .await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
-        let keys = SqliteApiKeyStore { pool: pool.clone() };
-        let auth = SqliteAuthAccessStore { pool: pool.clone() };
-
-        let zero = keys
-            .create(CreateApiKey {
-                key: None,
-                name: "sqlite-zero-models".into(),
-                rpm_limit: None,
-                spend_limit: None,
-                expires_at: None,
-                mcp_access_enabled: false,
-                transparent_injection_enabled: false,
-                transparent_injections: Default::default(),
-                allow_all_models: Some(false),
-                model_ids: Vec::new(),
-            })
-            .await?;
-        assert!(!zero.allow_all_models);
-        assert!(zero.model_ids.is_empty());
-        assert!(
-            !auth
-                .find_api_key(&zero.token)
-                .await?
-                .expect("record")
-                .allow_all_models
-        );
-        assert!(!auth.model_access_allowed(&zero.id, "any-route").await?);
-
-        // Boolean trigger on `allow_all_models` rejects non-boolean values.
-        assert!(
-            sqlx::query("UPDATE api_keys SET allow_all_models = 2 WHERE id = ?")
-                .bind(&zero.id)
-                .execute(&pool)
-                .await
-                .is_err()
-        );
-        Ok(())
+        .fetch_all(&self.pool)
+        .await?)
     }
 }

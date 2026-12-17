@@ -87,7 +87,7 @@ test('late automatic preference response cannot change another service', async (
   // 使用同一路由的客户端导航，保留组件实例而不通过文档重载取消旧请求。
   await page.evaluate((id) => {
     const link = document.createElement('a')
-    link.href = `/providers/${id}?view=models`
+    link.href = `/admin/providers/${id}?view=models`
     link.textContent = 'Open Other Service'
     document.body.append(link)
   }, other.id)
@@ -128,7 +128,7 @@ for (const outcome of ['failure', 'partial_success'] as const) {
     await expect(notification).toBeVisible()
     await page.evaluate((id) => {
       const link = document.createElement('a')
-      link.href = `/providers/${id}?view=models`
+      link.href = `/admin/providers/${id}?view=models`
       link.textContent = 'Open Other Service'
       document.body.append(link)
     }, other.id)
@@ -169,7 +169,7 @@ for (const destination of ['connection', 'providers', 'narrow-settings']) {
       await page.getByRole('link', { name: 'Providers', exact: true }).first().click()
       await expect(page).toHaveURL(/\/providers$/)
     } else {
-      await page.getByRole('link', { name: 'Settings', exact: true }).click()
+      await page.getByRole('link', { name: 'System settings', exact: true }).click()
       await expect(page).toHaveURL(/\/settings$/)
       await page.setViewportSize({ width: 320, height: 740 })
     }

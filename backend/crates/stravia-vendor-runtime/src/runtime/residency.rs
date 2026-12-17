@@ -410,12 +410,49 @@ pub(super) async fn lease(
 
 impl VendorRuntime {
     /// 在 `directory` 保存并读取准入记录，使 [`restore`](Self::restore) 能在重启后
-    /// 跳过对已校验组件的实例化。只对带持久编译缓存的运行时有意义；目录不属于
-    /// 可淘汰的编译镜像缓存。无法识别当前宿主构建时不启用。
+    /// 跳过对已校验组件的实例化，并跨重启复用确定性拒绝记录。成功记录仅用于
+    /// 带持久编译缓存的运行时；拒绝记录始终可用。目录不属于可淘汰的编译镜像
+    /// 缓存。无法识别当前宿主构建时不启用持久记录。
     #[must_use]
     pub fn with_admission_records(mut self, directory: impl Into<PathBuf>) -> Self {
         self.admissions = super::admission::AdmissionRecords::new(directory.into()).map(Arc::new);
         self
+    }
+
+    /// Return a deterministic rejection for the exact lowercase SHA-256 `digest`
+    /// on this host build, before downloading its component. `None` (including
+    /// missing, corrupt, or obsolete records) never authorizes installation.
+    /// This synchronous lookup reads at most one bounded local record.
+    pub fn cached_rejection(&self, digest: &str) -> Option<LoadError> {
+        let digest = super::admission::decode_digest(digest)?;
+        self.rejections
+            .read(&digest)
+            .or_else(|| self.admissions.as_ref()?.read_rejection(&digest))
+    }
+
+    /// Record a deterministic contract rejection for verified bytes identified by
+    /// the lowercase SHA-256 `digest`. Used by host capability validation after
+    /// [`load`](Self::load), e.g. transport shape compilation. Execution failures
+    /// and cache I/O errors are deliberately ignored, never negative-cached.
+    /// Invalid digests and persistence failures return an I/O error; the bounded
+    /// in-memory record remains usable if persistence fails. Callers must not
+    /// translate transient/configuration failures into contract error variants.
+    pub async fn record_rejection(&self, digest: &str, error: &LoadError) -> std::io::Result<()> {
+        let digest = super::admission::decode_digest(digest).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid component digest")
+        })?;
+        let Some(rejection) = super::admission::Rejection::from_error(error) else {
+            return Ok(());
+        };
+        if let Some(records) = self.admissions.clone() {
+            self.rejections.insert(digest, rejection.clone());
+            tokio::task::spawn_blocking(move || records.write_rejection(&digest, rejection))
+                .await
+                .map_err(std::io::Error::other)??;
+        } else {
+            self.rejections.insert(digest, rejection);
+        }
+        Ok(())
     }
 
     /// 记录 `plugin` 已通过完整校验。应在 [`load`](Self::load) 成功后调用。

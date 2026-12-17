@@ -9,20 +9,21 @@ use std::{
     },
     time::Duration,
 };
+use stravia_admin::GatewayAdminExt;
 
 use async_trait::async_trait;
 use parking_lot::RwLock;
 use serde::Serialize;
+use stravia_admin::updates::UpdateChannel;
 use stravia_core::{
     Gateway,
-    admin::updates::UpdateChannel,
     config::SystemProxySource,
     error::ResourceBlocker,
     outbound_proxy::{ResolvedOutboundProxy, update_proxy_mode},
-    worker::{
-        CreateManagedSidecarWorker, UpdateWorker, WorkerEvent, WorkerListFilter,
-        WorkerRuntimeConnectionState,
-    },
+};
+use stravia_worker::{
+    CreateManagedSidecarWorker, UpdateWorker, WorkerEvent, WorkerListFilter,
+    WorkerRuntimeConnectionState,
 };
 use stravia_worker_contract::{DeploymentMode, RedactedSecret, WorkerAdminState};
 use tauri::Emitter;
@@ -3062,7 +3063,7 @@ sleep 60
     }
 
     #[async_trait]
-    impl stravia_core::worker::WorkerDeleteGuard for StaticTestDeleteGuard {
+    impl stravia_worker::WorkerDeleteGuard for StaticTestDeleteGuard {
         async fn check_delete(&self, _worker_id: &str) -> anyhow::Result<Vec<ResourceBlocker>> {
             Ok(self.blockers.clone())
         }

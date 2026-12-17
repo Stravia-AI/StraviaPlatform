@@ -5,14 +5,18 @@ pub(crate) mod selection;
 pub mod selector;
 pub(crate) mod vendor_rejection;
 
+#[cfg(any(test, feature = "test-support"))]
+pub use continuation::stamp_previous_response_id;
+#[cfg(not(any(test, feature = "test-support")))]
+pub(crate) use continuation::stamp_previous_response_id;
 pub(crate) use continuation::{
     ContinuationLookup, ContinuationTarget, GenerationParentTarget, clear_previous_response_id,
-    parent_id_from_request, stamp_previous_response_id,
+    parent_id_from_request,
 };
 pub use matcher::RouteCache;
 pub(crate) use selection::RouteSelector;
-#[cfg(test)]
-pub(crate) use selector::target_key;
+#[cfg(any(test, feature = "test-support"))]
+pub use selector::target_key;
 pub use selector::{
     AttemptFailureDisposition, ConversationIdentity, RouteAttemptContext, RouteAttemptPolicy,
     RouteAttemptReservation, RoutePolicyState, RouteSchedulingSnapshot, SelectedTarget,

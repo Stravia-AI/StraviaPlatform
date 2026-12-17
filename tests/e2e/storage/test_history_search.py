@@ -1,7 +1,7 @@
 """历史检索 HTTP E2E（SQLite 与 PostgreSQL）：真实 Server、真实后台索引、loopback 假上游。
 
 只通过代理请求与假上游收到的工具结果观察行为：多轮对话检索后按 ``path:L-M`` 回读、链路范围、
-发起检索的 Interaction 不出现在结果中、跨 Key 隔离、清除历史记录，以及升级前已有历史的后台回填。
+发起检索的 Interaction 不出现在结果中、同项目跨 Key 读取、跨项目隔离、清除历史记录，以及升级前无项目历史的隔离。
 """
 
 from __future__ import annotations
@@ -19,6 +19,8 @@ from typing import Any, Iterator
 import pytest
 
 from tests.common.helpers import (
+    WebSession,
+    create_scoped_project,
     find_free_port,
     http_request,
     initialize_server,
@@ -212,10 +214,9 @@ def interaction_paths(page: dict[str, Any]) -> list[str]:
     return INTERACTION_LINE.findall(page["content"])
 
 
-def history_key(env: dict[str, Any], route: str, name: str) -> str:
+def history_key(env: dict[str, Any], project: str, name: str) -> str:
     status, body = http_request("POST", f"{env['admin']}/api/v1/api-keys", payload={
-        "name": name, "model_ids": [route], "transparent_injection_enabled": True,
-        "transparent_injections": ["history_recall"],
+        "name": name, "project_id": project, "transparent_injection_enabled": True, "history_recall_enabled": True,
     }, headers=env["auth"])
     assert status == 200, body
     return body["data"]["key"]
@@ -269,7 +270,7 @@ def completed(env: dict[str, Any], route: str, count: int) -> list[dict[str, Any
 
 
 @BACKENDS
-def test_history_search_reads_hits_excludes_issuer_isolates_keys_and_clears(
+def test_history_search_reads_hits_excludes_issuer_isolates_projects_and_clears(
     stravia_binary: Path, storage_runtime: dict[str, Any], tmp_path: Path, backend: str,
 ) -> None:
     tag = uuid.uuid4().hex[:12]
@@ -277,8 +278,11 @@ def test_history_search_reads_hits_excludes_issuer_isolates_keys_and_clears(
     zebra, cobalt, needle = f"zebra{tag}", f"cobalt{tag}", f"needle{tag}"
     with search_upstream() as upstream, history_server(stravia_binary, storage_runtime, tmp_path, backend, upstream) as (_, env):
         route, _ = _create_route(env, model)
-        owner = history_key(env, route, f"owner-{tag}")
-        other = history_key(env, route, f"other-{tag}")
+        project = create_scoped_project(env["admin"], env["auth"], [route])
+        outside = create_scoped_project(env["admin"], env["auth"], [route])
+        owner = history_key(env, project, f"owner-{tag}")
+        reader = history_key(env, project, f"reader-{tag}")
+        other = history_key(env, outside, f"other-{tag}")
 
         # 两轮对话在归并窗口内续写，归入同一个 Interaction（ADR-0053），各轮输入都可检索。
         first = [{"role": "user", "content": f"PG 迁移 {zebra} 升级钩子失败"}]
@@ -321,6 +325,9 @@ def test_history_search_reads_hits_excludes_issuer_isolates_keys_and_clears(
         page, _ = search(upstream, env, owner, model, needle)
         assert interaction_paths(page) == [issuer_path], page
 
+        shared, selected = search(upstream, env, reader, model, f"迁移 {zebra}", read_hit=True)
+        assert interaction_paths(shared) == [transcript], shared
+        assert selected is not None and f"PG 迁移 {zebra} 升级钩子失败" in selected["content"], selected
         foreign, _ = search(upstream, env, other, model, f"迁移 {zebra}")
         assert not interaction_paths(foreign) and not hit_paths(foreign), foreign
         assert any(NO_HITS in item for item in foreign["limitations"]), foreign
@@ -335,7 +342,7 @@ def test_history_search_reads_hits_excludes_issuer_isolates_keys_and_clears(
 def downgrade_to_pre_search_schema(server: HistoryServer) -> None:
     """删除 0051 创建的对象与迁移记录，得到升级前（≤0050）的真实库形态与已有历史。
 
-    迁移历史必须是连续前缀，因此也回退 0052–0066。0055 只清理凭据数据，
+    迁移历史必须是连续前缀，因此也回退 0052 及以后的迁移。0055 只清理凭据数据，
     该场景不生成凭据映射；0053 会丢弃旧使用时间，所以只允许在映射表为空时重建旧结构；
     0058 会泛化 web_providers 并清理内置本地种子，只允许在 web_providers 为空时重建旧结构；
     0059 仅原地归一化 model_backends.thinking_level_map 中的旧思考控制，不修改表结构；
@@ -356,9 +363,105 @@ def downgrade_to_pre_search_schema(server: HistoryServer) -> None:
     0074 新增 worker_telemetry_buckets 表；
     0075 仅原地升级存量 Antigravity ACP 连接配置，不修改表结构；
     0076 新增 worker_telemetry_gpu_buckets 表；
-    0077 仅清空非 inference 路由下 model_backends.thinking_level_map 的存量非空数组，不修改表结构。
+    0077 仅清空非 inference 路由下 model_backends.thinking_level_map 的存量非空数组，不修改表结构；
+    0078 为 artifacts 新增 content_digest 列与部分唯一索引；
+    0079–0085 新增供应商索引、项目与额度暂停表，回退时将项目路由还原到 Key；
+    0086 仅转换媒体生成配置，本场景没有该配置；
+    0087 新增 Key 级历史回看开关，回退时映射成旧版透明注入项。
+    0088 的项目密钥桶与项目桶一并清理；0089 的统计视图随其他统计来源重建。
+    0090 的模型分解事实及归档随 0068 的模型分解一并移除。
+    0091–0092 将事件中的块和工具引用还原到旧表，并补回 Run 上的旧列。
+    0093 先移除事务批次对象；来源触发器与原有统计一起还原。
+    0094 增加项目图标，0095 移除项目有效期，回退时随 projects 表一并清理。
+    0096 的项目计划随 project_spend 清理，保留的密钥消费表须移除计划列。
     """
     migrations_dir = Path(__file__).resolve().parents[3] / "backend/crates/stravia-core/migrations"
+
+    def pre_observation_facts(backend: str) -> str:
+        folder = migrations_dir / backend
+        shared = (folder / "0037_shared_content_store.sql").read_text()
+        normalized = (folder / "0041_normalize_observation.sql").read_text()
+        tools = shared[shared.index("CREATE TABLE observation_tool_results"):shared.index("-- Marker 段载荷")]
+        blocks = normalized[normalized.index("CREATE TABLE observation_blocks"):normalized.index("ALTER TABLE interaction_observations")]
+        run_columns = "\n".join(
+            line for line in normalized.splitlines()
+            if line.startswith("ALTER TABLE inference_run_observations ADD COLUMN ") and "grouping_reason" not in line
+        )
+        run_index = (folder / "0044_observation_blocks_run_index.sql").read_text()
+        guards = """
+            DROP TRIGGER observation_event_update ON observation_events;
+            DROP TRIGGER observation_reference_update ON observation_event_contents;
+            DROP TRIGGER observation_reference_insert ON observation_event_contents;
+            DROP FUNCTION reject_observation_update(), check_observation_reference();
+        """ if backend == "postgres" else """
+            DROP TRIGGER observation_event_update;
+            DROP TRIGGER observation_reference_update;
+            DROP TRIGGER observation_block_insert;
+            DROP TRIGGER observation_reference_insert;
+        """
+        return f"""
+            {guards}
+            {run_columns}
+            {blocks}
+            {run_index}
+            {tools}
+            INSERT INTO observation_blocks
+                (sequence,interaction_id,run_id,model_turn_id,attempt_id,item_ordinal,channel,complete,envelope)
+                SELECT sequence,interaction_id,run_id,model_turn_id,attempt_id,item_ordinal,
+                    CASE kind WHEN 'model_thinking' THEN 'thinking' ELSE 'visible' END,complete,envelope
+                FROM observation_events WHERE item_ordinal IS NOT NULL;
+            INSERT INTO observation_tool_results(sequence,ordinal,content_id,tool_id,is_error)
+                SELECT sequence,ordinal,content_id,tool_id,is_error
+                FROM observation_event_contents WHERE tool_id IS NOT NULL;
+            DELETE FROM observation_event_contents WHERE tool_id IS NOT NULL;
+            DROP INDEX observation_events_visible_idx;
+            DROP INDEX observation_event_contents_tool_idx;
+            ALTER TABLE observation_event_contents DROP COLUMN is_error;
+            ALTER TABLE observation_event_contents DROP COLUMN tool_id;
+            ALTER TABLE observation_events DROP COLUMN envelope;
+            ALTER TABLE observation_events DROP COLUMN complete;
+            ALTER TABLE observation_events DROP COLUMN item_ordinal;
+            ALTER TABLE observation_events DROP COLUMN attempt_id;
+            ALTER TABLE observation_events DROP COLUMN model_turn_id;
+        """
+
+    # 两种数据库均在删除统计视图和触发器后回退，保留已有 Key、模型绑定和历史记录。
+    pre_project = """
+        ALTER TABLE api_key_spend DROP COLUMN next_reset_at;
+        ALTER TABLE api_key_spend DROP COLUMN reset_policy;
+        ALTER TABLE api_keys DROP COLUMN history_recall_enabled;
+        DROP TABLE provider_model_allowance_suspensions;
+        DROP INDEX vendor_atomic_cells_provider_idx;
+        DELETE FROM stats_usage_checkpoints WHERE scope = 'project' OR scope LIKE 'project_api_key:%';
+        DELETE FROM stats_usage_buckets WHERE scope = 'project' OR scope LIKE 'project_api_key:%';
+        DROP INDEX inference_runs_waiting_active_idx;
+        CREATE INDEX inference_runs_status_idx ON inference_run_observations(status, last_active_at);
+        DROP INDEX idx_interaction_observations_project_id;
+        DROP INDEX idx_model_turn_observations_project_id;
+        DROP INDEX idx_rejected_request_observations_project_id;
+        ALTER TABLE interaction_observations DROP COLUMN project_id;
+        ALTER TABLE interaction_observations DROP COLUMN project_name;
+        ALTER TABLE model_turn_observations DROP COLUMN project_id;
+        ALTER TABLE model_turn_observations DROP COLUMN project_name;
+        ALTER TABLE rejected_request_observations DROP COLUMN project_id;
+        ALTER TABLE rejected_request_observations DROP COLUMN project_name;
+        ALTER TABLE target_attempt_observations DROP COLUMN project_id;
+        DROP INDEX idx_credential_custom_rules_project_id;
+        ALTER TABLE credential_custom_rules DROP COLUMN project_id;
+        CREATE TABLE api_key_models (
+            api_key_id TEXT NOT NULL REFERENCES api_keys(id) ON DELETE CASCADE,
+            model_id TEXT NOT NULL REFERENCES models(id) ON DELETE CASCADE,
+            PRIMARY KEY (api_key_id, model_id)
+        );
+        CREATE INDEX idx_api_key_models_model_id ON api_key_models(model_id);
+        INSERT INTO api_key_models SELECT k.id, m.model_id FROM api_keys k
+            JOIN project_models m ON m.project_id = k.project_id;
+        DROP INDEX idx_api_keys_project_id;
+        ALTER TABLE api_keys DROP COLUMN project_id;
+        DROP TABLE project_spend;
+        DROP TABLE project_models;
+        DROP TABLE projects;
+    """
     if server.dsn is not None:
         import psycopg
 
@@ -382,10 +485,14 @@ def downgrade_to_pre_search_schema(server: HistoryServer) -> None:
         ]
         with psycopg.connect(server.dsn) as connection:
             versions = connection.execute("SELECT version FROM _sqlx_migrations WHERE version >= 51 ORDER BY version").fetchall()
-            assert versions == [(v,) for v in range(51, 78)], versions
+            assert versions == [(v,) for v in range(51, versions[-1][0] + 1)], versions
             assert connection.execute("SELECT COUNT(*) FROM reversible_redaction_mappings").fetchone() == (0,)
             assert connection.execute("SELECT COUNT(*) FROM web_providers").fetchone() == (0,)
             assert connection.execute("SELECT COUNT(*) FROM media_derivatives").fetchone() == (0,)
+            connection.execute("DROP TABLE stats_usage_batch_sources, stats_usage_batch")
+            connection.execute("DROP FUNCTION stats_usage_queue_source() CASCADE")
+            connection.execute("DROP FUNCTION stats_usage_close_batch(), stats_usage_flush_batch()")
+            connection.execute(pre_observation_facts("postgres"))
             connection.execute("DROP TABLE worker_telemetry_gpu_buckets")
             connection.execute("DROP TABLE worker_telemetry_buckets")
             connection.execute("DROP TRIGGER stats_model_breakdown_turn_insert ON model_turn_observations")
@@ -395,21 +502,36 @@ def downgrade_to_pre_search_schema(server: HistoryServer) -> None:
             connection.execute("DROP TRIGGER stats_model_breakdown_attempt_update ON target_attempt_observations")
             connection.execute("DROP TRIGGER stats_model_breakdown_attempt_reclaim ON target_attempt_observations")
             connection.execute("DROP VIEW stats_model_breakdown_turn_source, stats_model_breakdown_attempt_source")
-            connection.execute("DROP TABLE stats_model_breakdown_checkpoints, stats_model_breakdown_buckets")
+            connection.execute("DROP VIEW stats_model_breakdown_buckets, stats_model_live")
+            connection.execute("DROP TABLE stats_model_facts, stats_model_breakdown_archive")
             connection.execute(
-                "DROP FUNCTION stats_model_breakdown_credit(), stats_model_breakdown_delta(),"
-                " stats_model_breakdown_debit(), stats_model_breakdown_turn_refresh(),"
+                "DROP FUNCTION stats_usage_refresh_run(text,boolean), stats_model_breakdown_turn_refresh(),"
                 " stats_model_breakdown_turn_reclaim(), stats_model_breakdown_attempt_refresh(),"
                 " stats_model_breakdown_attempt_reclaim()"
             )
             connection.execute("DROP TRIGGER stats_usage_turn_update ON model_turn_observations")
             connection.execute("DROP TRIGGER stats_usage_attempt_update ON target_attempt_observations")
+            connection.execute("DROP TRIGGER stats_usage_credit_projection ON stats_usage_checkpoints")
+            connection.execute("DROP FUNCTION stats_usage_credit_projection()")
+            connection.execute("DROP TRIGGER stats_usage_credit ON stats_usage_checkpoints")
+            connection.execute(
+                "CREATE TRIGGER stats_usage_credit AFTER INSERT ON stats_usage_checkpoints "
+                "FOR EACH ROW EXECUTE FUNCTION stats_usage_credit()"
+            )
             connection.execute("DROP TRIGGER stats_usage_delta ON stats_usage_checkpoints")
             connection.execute("DROP TRIGGER stats_usage_debit ON stats_usage_checkpoints")
             connection.execute(
                 "DROP VIEW stats_usage_turn_source, stats_usage_attempt_source,"
                 " stats_usage_run_source, stats_usage_rejection_source, stats_usage_run_recovery_source"
             )
+            connection.execute("""
+                DROP TRIGGER project_spend_credit ON target_attempt_observations;
+                DROP FUNCTION project_spend_credit();
+                ALTER TABLE api_keys ADD COLUMN mcp_access_enabled BOOLEAN NOT NULL DEFAULT FALSE;
+                ALTER TABLE api_keys ADD COLUMN transparent_injections JSONB NOT NULL DEFAULT '[]'
+                    CHECK (jsonb_typeof(transparent_injections) = 'array');
+                UPDATE api_keys SET transparent_injections = '["history_recall"]' WHERE history_recall_enabled;
+            """ + pre_project)
             connection.execute("DROP INDEX idx_target_attempts_worker_started")
             connection.execute("ALTER TABLE model_turn_observations DROP COLUMN route_purpose")
             connection.execute(
@@ -479,7 +601,6 @@ def downgrade_to_pre_search_schema(server: HistoryServer) -> None:
             connection.execute(
                 "ALTER TABLE media_derivatives ADD CONSTRAINT media_derivatives_pkey PRIMARY KEY (source_artifact_id)"
             )
-            connection.execute("ALTER TABLE api_keys DROP COLUMN allow_all_models")
             connection.execute("DROP TABLE observation_delivered_markers")
             connection.execute("ALTER TABLE vendor_atomic_checkpoints DROP COLUMN fork_count")
             connection.execute("ALTER TABLE vendor_atomic_lineages DROP COLUMN branched")
@@ -539,7 +660,9 @@ def downgrade_to_pre_search_schema(server: HistoryServer) -> None:
                 "ALTER TABLE vendor_plugins ADD CONSTRAINT vendor_plugins_source_check"
                 " CHECK (source IN ('builtin', 'local'))"
             )
-            connection.execute("DELETE FROM _sqlx_migrations WHERE version BETWEEN 51 AND 77")
+            connection.execute("DROP INDEX idx_artifacts_content_digest")
+            connection.execute("ALTER TABLE artifacts DROP COLUMN content_digest")
+            connection.execute("DELETE FROM _sqlx_migrations WHERE version >= 51")
             [(latest,)] = connection.execute("SELECT MAX(version) FROM _sqlx_migrations").fetchall()
     else:
         # 0012 定义的 Target 表正是 0054 之前的形态；复用其建表、复制和约束。
@@ -552,10 +675,11 @@ def downgrade_to_pre_search_schema(server: HistoryServer) -> None:
         )
         with closing(sqlite3.connect(server.data_dir / "db" / "gateway.db")) as connection, connection:
             versions = connection.execute("SELECT version FROM _sqlx_migrations WHERE version >= 51 ORDER BY version").fetchall()
-            assert versions == [(v,) for v in range(51, 78)], versions
+            assert versions == [(v,) for v in range(51, versions[-1][0] + 1)], versions
             assert connection.execute("SELECT COUNT(*) FROM reversible_redaction_mappings").fetchone() == (0,)
             assert connection.execute("SELECT COUNT(*) FROM web_providers").fetchone() == (0,)
             assert connection.execute("SELECT COUNT(*) FROM media_derivatives").fetchone() == (0,)
+            connection.executescript(pre_observation_facts("sqlite"))
             connection.executescript(target_schema)
             connection.executescript(
                 "DROP TABLE worker_telemetry_gpu_buckets;"
@@ -584,6 +708,20 @@ def downgrade_to_pre_search_schema(server: HistoryServer) -> None:
                 " DROP TRIGGER IF EXISTS stats_usage_rejection_insert;"
                 " DROP TRIGGER IF EXISTS stats_usage_rejection_update;"
                 " DROP TRIGGER IF EXISTS stats_usage_rejection_reclaim;"
+                " DROP TRIGGER stats_usage_batch_gap;"
+                " DROP TRIGGER stats_usage_batch_run_revision;"
+                " DROP TRIGGER stats_usage_batch_turn_revision;"
+                " DROP TRIGGER stats_usage_batch_retry;"
+                " DROP TRIGGER stats_usage_batch_attempt_revision;"
+                " DROP TRIGGER stats_usage_batch_run_insert;"
+                " DROP TRIGGER stats_usage_batch_run_update;"
+                " DROP TRIGGER stats_usage_batch_turn_insert;"
+                " DROP TRIGGER stats_usage_batch_turn_update;"
+                " DROP TRIGGER stats_usage_batch_attempt_insert;"
+                " DROP TRIGGER stats_usage_batch_attempt_update;"
+                " DROP VIEW stats_usage_batch_apply;"
+                " DROP TABLE stats_usage_batch_sources;"
+                " DROP TABLE stats_usage_batch;"
                 " DROP VIEW IF EXISTS stats_usage_turn_source;"
                 " DROP VIEW IF EXISTS stats_usage_attempt_source;"
                 " DROP VIEW IF EXISTS stats_usage_run_source;"
@@ -599,9 +737,22 @@ def downgrade_to_pre_search_schema(server: HistoryServer) -> None:
                 " DROP TRIGGER stats_model_breakdown_attempt_reclaim;"
                 " DROP VIEW stats_model_breakdown_turn_source;"
                 " DROP VIEW stats_model_breakdown_attempt_source;"
-                " DROP TABLE stats_model_breakdown_checkpoints;"
-                " DROP TABLE stats_model_breakdown_buckets;"
-                " ALTER TABLE model_turn_observations DROP COLUMN route_purpose;"
+                " DROP VIEW stats_model_breakdown_buckets;"
+                " DROP VIEW stats_model_live;"
+                " DROP TABLE stats_model_facts;"
+                " DROP TABLE stats_model_breakdown_archive;"
+                " DROP TRIGGER project_spend_credit_insert;"
+                " DROP TRIGGER project_spend_credit_update;"
+                " DROP TRIGGER api_keys_project_id_default_insert;"
+                " DROP TRIGGER api_keys_project_id_not_null_update;"
+                " ALTER TABLE api_keys ADD COLUMN mcp_access_enabled INTEGER NOT NULL DEFAULT 0;"
+                " ALTER TABLE api_keys ADD COLUMN transparent_injections TEXT NOT NULL DEFAULT '[]'"
+                " CHECK (json_valid(transparent_injections) AND json_type(transparent_injections) = 'array');"
+                " UPDATE api_keys SET transparent_injections = json_array('history_recall') WHERE history_recall_enabled = 1;"
+                " DROP TRIGGER api_keys_boolean_insert;"
+                " DROP TRIGGER api_keys_boolean_update;"
+                + pre_project
+                + " ALTER TABLE model_turn_observations DROP COLUMN route_purpose;"
                 " CREATE TABLE target_attempt_observations_old ("
                 " id TEXT PRIMARY KEY,"
                 " model_turn_id TEXT NOT NULL REFERENCES model_turn_observations(id) ON DELETE CASCADE,"
@@ -665,9 +816,6 @@ def downgrade_to_pre_search_schema(server: HistoryServer) -> None:
                 " created_at INTEGER NOT NULL"
                 ");"
                 " CREATE INDEX idx_media_derivatives_derivative ON media_derivatives(derivative_artifact_id);"
-                " DROP TRIGGER IF EXISTS api_keys_boolean_insert;"
-                " DROP TRIGGER IF EXISTS api_keys_boolean_update;"
-                " ALTER TABLE api_keys DROP COLUMN allow_all_models;"
                 " CREATE TRIGGER api_keys_boolean_insert BEFORE INSERT ON api_keys"
                 " WHEN (typeof(NEW.is_enabled) <> 'integer' OR NEW.is_enabled NOT IN (0, 1))"
                 " OR (typeof(NEW.mcp_access_enabled) <> 'integer' OR NEW.mcp_access_enabled NOT IN (0, 1))"
@@ -762,14 +910,16 @@ def downgrade_to_pre_search_schema(server: HistoryServer) -> None:
                 " INSERT INTO vendor_plugins_old SELECT vendor_id, version, source, descriptor, digest,"
                 " revision, data_epoch, installed_at FROM vendor_plugins;"
                 " DROP TABLE vendor_plugins; ALTER TABLE vendor_plugins_old RENAME TO vendor_plugins;"
-                " DELETE FROM _sqlx_migrations WHERE version BETWEEN 51 AND 77;"
+                " DROP INDEX idx_artifacts_content_digest;"
+                " ALTER TABLE artifacts DROP COLUMN content_digest;"
+                " DELETE FROM _sqlx_migrations WHERE version >= 51;"
             )
             [(latest,)] = connection.execute("SELECT MAX(version) FROM _sqlx_migrations").fetchall()
     assert latest == 50, latest
 
 
 @BACKENDS
-def test_history_search_backfills_history_recorded_before_upgrade(
+def test_history_search_preserves_but_hides_pre_project_history(
     stravia_binary: Path, storage_runtime: dict[str, Any], tmp_path: Path, backend: str,
 ) -> None:
     tag = uuid.uuid4().hex[:12]
@@ -777,14 +927,35 @@ def test_history_search_backfills_history_recorded_before_upgrade(
     phrase = f"backfill{tag}"
     with search_upstream() as upstream, history_server(stravia_binary, storage_runtime, tmp_path, backend, upstream) as (server, env):
         route, _ = _create_route(env, model)
-        key = history_key(env, route, f"backfill-{tag}")
+        project = create_scoped_project(env["admin"], env["auth"], [route])
+        key = history_key(env, project, f"backfill-{tag}")
         turn(upstream, env, key, model, [{"role": "user", "content": f"remember {phrase}"}])
-        completed(env, route, 1)
+        [legacy] = completed(env, route, 1)
         server.stop()
         downgrade_to_pre_search_schema(server)
 
         server.start()
-        page = wait_for_hits(upstream, env, key, model, phrase, 1)
+        session = WebSession(server.base)
+        status, body = session.request("POST", "/api/v1/auth/login", {
+            "username": "admin", "password": "correct horse battery staple",
+        })
+        assert status == 200, body
+        env["auth"] = session.auth_headers()
+        detail = _finished_detail(env, legacy["id"])
+        assert detail and f"remember {phrase}" in json.dumps(detail)
+        status, body = http_request("GET", f"{server.base}/api/v1/api-keys", headers=env["auth"])
+        assert status == 200, body
+        [migrated] = [item for item in body["data"] if item["name"] == f"backfill-{tag}"]
+        assert migrated["history_recall_enabled"] is False
+        status, body = http_request(
+            "PUT", f"{server.base}/api/v1/api-keys/{migrated['id']}",
+            payload={"history_recall_enabled": True}, headers=env["auth"],
+        )
+        assert status == 200 and body["data"]["history_recall_enabled"] is True, body
+
+        # 同一 Key 用相同检索词写入新记录，只有带项目快照的新记录可见。
+        turn(upstream, env, key, model, [{"role": "user", "content": f"after upgrade {phrase}"}])
+        wait_for_hits(upstream, env, key, model, phrase, 1)
         page, selected = search(upstream, env, key, model, phrase, read_hit=True)
-        assert hit_paths(page), page
-        assert selected is not None and f"remember {phrase}" in selected["content"], selected
+        assert len(interaction_paths(page)) == 1 and legacy["id"] not in page["content"], page
+        assert selected is not None and f"after upgrade {phrase}" in selected["content"], selected

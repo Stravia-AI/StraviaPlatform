@@ -1,4 +1,5 @@
 use super::*;
+use stravia_runtime_contract::protocol::ir::AiItem;
 use stravia_runtime_contract::protocol::ir::ContentBlock;
 use stravia_runtime_contract::protocol::ir::MessageContent;
 
@@ -8,6 +9,48 @@ fn completed_history(events: &[SseEvent]) -> Vec<serde_json::Value> {
         .filter(|body| body["type"] == "response.output_item.done")
         .map(|body| body["item"].clone())
         .collect()
+}
+
+#[test]
+fn empty_reasoning_delta_opens_signature_carrier_without_emitting_empty_text() {
+    for indexed in [false, true] {
+        let delta = if indexed {
+            AiStreamDelta::ThinkingDeltaWithMetadata {
+                text: String::new(),
+                output_index: Some(0),
+                content_index: Some(0),
+                obfuscation: None,
+            }
+        } else {
+            AiStreamDelta::ThinkingDelta(String::new())
+        };
+        let mut formatter = ResponsesStreamFormatter::new();
+        let events = formatter.format_deltas(&[
+            delta,
+            AiStreamDelta::ItemDone {
+                index: 0,
+                item: AiItem::reasoning(vec![], vec![], Some("protected-state".into())),
+            },
+            AiStreamDelta::Done {
+                stop_reason: "stop".into(),
+            },
+        ]);
+        let bodies = event_bodies(&events);
+        assert!(
+            !bodies
+                .iter()
+                .any(|body| body["type"] == "response.reasoning_text.delta")
+        );
+        let history = completed_history(&events);
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0]["encrypted_content"], "protected-state");
+        assert!(
+            history[0]
+                .get("content")
+                .and_then(serde_json::Value::as_array)
+                .is_none_or(Vec::is_empty)
+        );
+    }
 }
 
 #[test]

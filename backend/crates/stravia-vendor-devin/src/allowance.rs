@@ -1,5 +1,6 @@
 use serde_json::Value;
 use stravia_vendor_common::account::first_account_label;
+use stravia_vendor_common::allowance::condition;
 use stravia_vendor_common::connection_check;
 use stravia_vendor_sdk::{
     AllowanceAmount, AllowanceBilling, AllowanceBillingKind, AllowanceBillingPeriod,
@@ -263,39 +264,6 @@ fn amount(value: f64, unit: &str, currency: Option<&str>) -> AllowanceAmount {
 
 fn set_percent(item: &mut AllowanceItem, value: Option<f64>) {
     item.used_percent = value.map(|value| value.to_string());
-}
-
-fn condition(item: &AllowanceItem) -> Option<String> {
-    let used = item
-        .used_percent
-        .as_deref()
-        .and_then(|value| value.parse::<f64>().ok());
-    let remaining = item
-        .remaining
-        .as_ref()
-        .and_then(|value| value.value.parse::<f64>().ok());
-    if used.is_some_and(|value| value.is_finite() && value >= 100.0)
-        || remaining.is_some_and(|value| value.is_finite() && value <= 0.0)
-    {
-        return Some("exhausted".into());
-    }
-    let remaining_percent = used
-        .filter(|value| value.is_finite())
-        .map(|value| 100.0 - value)
-        .or_else(|| {
-            let limit = item.limit.as_ref()?.value.parse::<f64>().ok()?;
-            let remaining = remaining?;
-            (limit.is_finite() && remaining.is_finite() && limit > 0.0)
-                .then_some(remaining / limit * 100.0)
-        })?;
-    Some(
-        if remaining_percent < 20.0 {
-            "tight"
-        } else {
-            "normal"
-        }
-        .into(),
-    )
 }
 
 fn window_label(key: &str) -> &'static str {

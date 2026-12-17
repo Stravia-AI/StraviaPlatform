@@ -1,11 +1,22 @@
 use super::*;
-use stravia_core::admin::{ProviderCostPlanInput, provider_cost_plan_value};
+use stravia_admin::GatewayAdminExt;
+use stravia_admin::{ProviderCostPlanInput, provider_cost_plan_value};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct CurrencyInput {
     pub symbol: String,
     pub usd_rate: String,
+}
+
+/// Preview the next UTC reset without saving the policy. Invalid policies return 4xx.
+pub(super) async fn preview_spend_reset(
+    Json(policy): Json<stravia_core::spend_reset::SpendResetPolicy>,
+) -> impl IntoResponse {
+    match stravia_admin::AdminService::preview_spend_reset(&policy) {
+        Ok(next) => Json(serde_json::json!({ "data": { "next_reset_at": next } })).into_response(),
+        Err(e) => err(e),
+    }
 }
 
 pub(super) async fn get_currency(State(gw): State<Gateway>) -> impl IntoResponse {

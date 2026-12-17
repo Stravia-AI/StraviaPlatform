@@ -6,7 +6,7 @@
 //!
 //! Read-only model discovery endpoints that do not go through the proxy pipeline:
 //! `models_list` (`/v1/models`), `codex_models_list` (`/codex/models`), and
-//! `antigravity_models_list` (`/antigravity/models`).
+//! `antigravity_models_list` (`/antigravity/models`), `omp_models_list` (`/omp/models`).
 
 use axum::Json;
 use axum::extract::State;
@@ -14,7 +14,7 @@ use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 
 use crate::Gateway;
-use crate::admin::routes::RouteModule;
+
 use crate::connect_client_apply::{ConnectClientModel, antigravity_catalog, codex_catalog};
 use crate::db::models::RoutePurpose;
 use crate::error::GatewayError;
@@ -80,42 +80,31 @@ pub async fn models_list(State(gw): State<Gateway>, headers: HeaderMap) -> Respo
 async fn load_catalog_models(
     gw: &Gateway,
     headers: &HeaderMap,
-) -> Result<(Vec<ConnectClientModel>, bool), Box<Response>> {
+    with_compaction: bool,
+) -> Result<
+    (
+        crate::proxy::security::ModelCatalogAccess,
+        Vec<ConnectClientModel>,
+    ),
+    Box<Response>,
+> {
     let credential = ClientCredential::from_inference_headers(headers);
     let access = Security::new(gw.storage.auth())
         .model_catalog_access(&credential)
         .await
         .map_err(|error| Box::new(error.render(None)))?;
 
-    let mut routes = gw
-        .model_cache
-        .read()
-        .await
-        .models
-        .iter()
-        .filter(|route| {
-            route.purpose == Some(RoutePurpose::Inference)
-                && !route.model_id.trim().is_empty()
-                && access.allows(&route.id)
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    // 缓存里的 Route 不带上下文窗口与图片输入能力，需按已启用 Target 的 Provider Model 投影。
-    RouteModule::new(gw)
-        .project_client_capabilities(&mut routes)
+    let routes = gw
+        .admin_runtime()
+        .client_routes(gw, &access, with_compaction)
         .await
         .map_err(|error| Box::new(GatewayError::internal(error).render(None)))?;
-    routes.sort_by(|left, right| {
-        left.effective_display_name()
-            .cmp(right.effective_display_name())
-            .then_with(|| left.model_id.cmp(&right.model_id))
-    });
 
     let models = routes
         .iter()
         .map(ConnectClientModel::from)
         .collect::<Vec<_>>();
-    Ok((models, access.media_understanding()))
+    Ok((access, models))
 }
 
 // ── GET /codex/models ─────────────────────────────────────────────────────────
@@ -125,11 +114,43 @@ async fn load_catalog_models(
 /// 认证与可见范围同 `/v1/models`。Codex 只能用文本输出的 Route 做对话，其余 Route 不进入目录。
 /// 401/403 会让 Codex 清空目录，所以认证失败按原状态码返回，不降级为空目录。
 pub async fn codex_models_list(State(gw): State<Gateway>, headers: HeaderMap) -> Response {
-    let (models, media_understanding) = match load_catalog_models(&gw, &headers).await {
+    let (access, models) = match load_catalog_models(&gw, &headers, false).await {
         Ok(loaded) => loaded,
         Err(response) => return *response,
     };
-    Json(codex_catalog(&models, media_understanding)).into_response()
+    Json(codex_catalog(&models, access.media_understanding())).into_response()
+}
+
+/// GET /omp/models：按当前 Key 的项目范围返回 Responses 模型及受项目生图开关门控的图片模型；鉴权与投影失败不返回空目录。
+pub async fn omp_models_list(State(gw): State<Gateway>, headers: HeaderMap) -> Response {
+    let (access, models) = match load_catalog_models(&gw, &headers, true).await {
+        Ok(loaded) => loaded,
+        Err(response) => return *response,
+    };
+    let image_models =
+        match crate::media_generation::config::eligible_image_routes_for_access(&gw, &access).await
+        {
+            Ok(routes) => routes.unwrap_or_default(),
+            Err(error) => return GatewayError::internal(error).render(None),
+        };
+    let mut catalog =
+        crate::connect_client_apply::omp_catalog(&models, access.media_understanding());
+    catalog["imageModels"] = serde_json::json!(
+        image_models
+            .into_iter()
+            .map(|route| {
+                serde_json::json!({
+                    "id": route.id,
+                    "name": route.name.as_deref().unwrap_or(route.id.as_str()),
+                })
+            })
+            .collect::<Vec<_>>()
+    );
+    (
+        [(axum::http::header::CACHE_CONTROL, "private, no-store")],
+        Json(catalog),
+    )
+        .into_response()
 }
 
 // ── GET /antigravity/models ───────────────────────────────────────────────────
@@ -138,11 +159,11 @@ pub async fn codex_models_list(State(gw): State<Gateway>, headers: HeaderMap) ->
 ///
 /// 认证与可见范围同 `/codex/models`；Antigravity 客户端与 `agy` CLI 共用此实时目录。
 pub async fn antigravity_models_list(State(gw): State<Gateway>, headers: HeaderMap) -> Response {
-    let (models, media_understanding) = match load_catalog_models(&gw, &headers).await {
+    let (access, models) = match load_catalog_models(&gw, &headers, false).await {
         Ok(loaded) => loaded,
         Err(response) => return *response,
     };
-    Json(antigravity_catalog(&models, media_understanding)).into_response()
+    Json(antigravity_catalog(&models, access.media_understanding())).into_response()
 }
 
 #[cfg(test)]
@@ -259,18 +280,26 @@ mod tests {
             .create_model(create_model("unnamed-model", None))
             .await
             .expect("unnamed model");
+        let project = gateway
+            .admin()
+            .create_project(crate::db::models::CreateProject {
+                name: "Models list project".into(),
+                model_ids: vec![bound.id.clone().into()],
+                ..Default::default()
+            })
+            .await
+            .expect("restricted project");
         let key = gateway
             .admin()
             .create_api_key(crate::db::models::CreateApiKey {
+                project_id: Some(project.id.clone()),
                 key: None,
                 name: "Models list key".into(),
                 rpm_limit: None,
                 expires_at: None,
-                mcp_access_enabled: false,
+                history_recall_enabled: false,
                 transparent_injection_enabled: false,
-                transparent_injections: Default::default(),
-                allow_all_models: Some(false),
-                model_ids: vec![bound.id.clone().into()],
+                spend_reset_policy: None,
                 spend_limit: None,
             })
             .await
@@ -316,20 +345,11 @@ mod tests {
         assert_eq!(listed[0]["display_name"], "Shared label");
         gateway
             .admin()
-            .update_api_key(
-                &key.id,
-                crate::db::models::UpdateApiKey {
-                    key: None,
-                    name: None,
-                    rpm_limit: None,
-                    is_enabled: None,
-                    mcp_access_enabled: None,
-                    transparent_injection_enabled: None,
-                    transparent_injections: None,
-                    expires_at: None,
-                    allow_all_models: Some(false),
+            .update_project(
+                &project.id,
+                crate::db::models::UpdateProject {
                     model_ids: Some(Vec::new()),
-                    spend_limit: None,
+                    ..Default::default()
                 },
             )
             .await
@@ -348,20 +368,11 @@ mod tests {
         );
         gateway
             .admin()
-            .update_api_key(
-                &key.id,
-                crate::db::models::UpdateApiKey {
-                    key: None,
-                    name: None,
-                    rpm_limit: None,
-                    is_enabled: None,
-                    mcp_access_enabled: None,
-                    transparent_injection_enabled: None,
-                    transparent_injections: None,
-                    expires_at: None,
+            .update_project(
+                &project.id,
+                crate::db::models::UpdateProject {
                     allow_all_models: Some(true),
-                    model_ids: Some(Vec::new()),
-                    spend_limit: None,
+                    ..Default::default()
                 },
             )
             .await
@@ -417,16 +428,15 @@ mod tests {
             .update_api_key(
                 &key.id,
                 crate::db::models::UpdateApiKey {
+                    project_id: None,
                     key: None,
                     name: None,
                     rpm_limit: None,
                     is_enabled: Some(false),
-                    mcp_access_enabled: None,
+                    history_recall_enabled: None,
                     transparent_injection_enabled: None,
-                    transparent_injections: None,
                     expires_at: None,
-                    allow_all_models: None,
-                    model_ids: None,
+                    spend_reset_policy: None,
                     spend_limit: None,
                 },
             )
@@ -440,16 +450,15 @@ mod tests {
             .update_api_key(
                 &key.id,
                 crate::db::models::UpdateApiKey {
+                    project_id: None,
                     key: None,
                     name: None,
                     rpm_limit: None,
                     is_enabled: Some(true),
-                    mcp_access_enabled: None,
+                    history_recall_enabled: None,
                     transparent_injection_enabled: None,
-                    transparent_injections: None,
                     expires_at: Some(Some("2000-01-01T00:00:00Z".into())),
-                    allow_all_models: None,
-                    model_ids: None,
+                    spend_reset_policy: None,
                     spend_limit: None,
                 },
             )
@@ -465,8 +474,6 @@ mod tests {
             Vec::new(),
             vec![RouteConfig {
                 purpose: Some(crate::db::models::RoutePurpose::Inference),
-                image_generation_bound: false,
-                speech_generation_bound: false,
                 web_search_bound: false,
                 id: "model-id".into(),
                 model_id: "model".into(),
@@ -508,15 +515,16 @@ mod tests {
         );
     }
 
-    async fn codex_catalog_models(response: Response) -> Vec<serde_json::Value> {
+    async fn catalog_models(response: Response) -> Vec<serde_json::Value> {
         assert_eq!(response.status(), axum::http::StatusCode::OK);
         let body = to_bytes(response.into_body(), usize::MAX)
             .await
-            .expect("Codex catalog body");
-        let catalog: serde_json::Value = serde_json::from_slice(&body).expect("Codex catalog JSON");
+            .expect("client catalog body");
+        let catalog: serde_json::Value =
+            serde_json::from_slice(&body).expect("client catalog JSON");
         catalog["models"]
             .as_array()
-            .expect("Codex catalog models")
+            .expect("client catalog models")
             .clone()
     }
 
@@ -631,21 +639,27 @@ mod tests {
                 .expect("Route");
             routes.insert(model_id, route);
         }
+        let project = gateway
+            .admin()
+            .create_project(crate::db::models::CreateProject {
+                name: "Catalog project".into(),
+                model_ids: ["vision-route", "text-route", "image-route"]
+                    .into_iter()
+                    .map(|name| routes[name].id.clone().into())
+                    .collect(),
+                ..Default::default()
+            })
+            .await
+            .expect("catalog project");
         let create_key = |name: &str, media_understanding: bool| crate::db::models::CreateApiKey {
+            project_id: Some(project.id.clone()),
             key: None,
             name: name.into(),
             rpm_limit: None,
             expires_at: None,
-            mcp_access_enabled: false,
+            history_recall_enabled: false,
             transparent_injection_enabled: media_understanding,
-            transparent_injections: crate::db::models::TransparentInjectionSet::from_items(
-                media_understanding
-                    .then_some(crate::db::models::TransparentInjection::MediaUnderstanding),
-            ),
-            allow_all_models: Some(false),
-            model_ids: ["vision-route", "text-route", "image-route"]
-                .map(|model_id| routes[model_id].id.clone().into())
-                .to_vec(),
+            spend_reset_policy: None,
             spend_limit: None,
         };
         let plain_key = gateway
@@ -680,7 +694,7 @@ mod tests {
             axum::http::StatusCode::UNAUTHORIZED
         );
 
-        let models = codex_catalog_models(
+        let models = catalog_models(
             codex_models_list(State(gateway.clone()), headers_for(&plain_key.token)).await,
         )
         .await;
@@ -703,7 +717,7 @@ mod tests {
         );
         assert_eq!(models[1]["input_modalities"], serde_json::json!(["text"]));
 
-        let models = codex_catalog_models(
+        let models = catalog_models(
             codex_models_list(State(gateway.clone()), headers_for(&media_key.token)).await,
         )
         .await;
@@ -753,7 +767,7 @@ mod tests {
         assert_eq!(agy_models[1]["supportsImages"], false);
 
         let agy_media_body = to_bytes(
-            antigravity_models_list(State(gateway), headers_for(&media_key.token))
+            antigravity_models_list(State(gateway.clone()), headers_for(&media_key.token))
                 .await
                 .into_body(),
             usize::MAX,
@@ -763,6 +777,62 @@ mod tests {
         let agy_media_catalog: serde_json::Value =
             serde_json::from_slice(&agy_media_body).expect("Antigravity media catalog JSON");
         assert_eq!(agy_media_catalog["list"][1]["supportsImages"], true);
+
+        let catalog = |key: &str| omp_models_list(State(gateway.clone()), headers_for(key));
+        assert_eq!(
+            catalog("invalid").await.status(),
+            axum::http::StatusCode::UNAUTHORIZED
+        );
+        let models = catalog_models(catalog(&plain_key.token).await).await;
+        assert_eq!(
+            models
+                .iter()
+                .map(|m| m["id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["vision-route", "text-route"]
+        );
+        assert_eq!(models[0]["contextWindow"], 200_000);
+        assert_eq!(models[0]["imageCountBudget"], 20);
+        assert!(models[1].get("imageCountBudget").is_none());
+        assert_eq!(
+            catalog_models(catalog(&media_key.token).await).await[1]["imageCountBudget"],
+            20
+        );
+        gateway
+            .admin()
+            .update_project(
+                &project.id,
+                crate::db::models::UpdateProject {
+                    model_ids: Some(Vec::new()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("revoke");
+        assert!(
+            catalog_models(catalog(&plain_key.token).await)
+                .await
+                .is_empty()
+        );
+        // 未启用媒体生成图片开关，以及启用但无授权生图 Route 时，/omp/models 均返回空 imageModels。
+        let body = to_bytes(catalog(&plain_key.token).await.into_body(), usize::MAX)
+            .await
+            .expect("omp catalog body");
+        let parsed: serde_json::Value = serde_json::from_slice(&body).expect("omp catalog json");
+        assert_eq!(parsed["imageModels"], serde_json::json!([]));
+        gateway
+            .admin()
+            .update_media_generation_config(crate::media_generation::MediaGenerationConfig {
+                image: crate::media_generation::ImageGenerationConfig { enabled: true },
+                speech: crate::media_generation::SpeechGenerationConfig { enabled: false },
+            })
+            .await
+            .expect("enable image generation");
+        let body = to_bytes(catalog(&plain_key.token).await.into_body(), usize::MAX)
+            .await
+            .expect("omp catalog body");
+        let parsed: serde_json::Value = serde_json::from_slice(&body).expect("omp catalog json");
+        assert_eq!(parsed["imageModels"], serde_json::json!([]));
     }
 
     #[tokio::test]
@@ -829,7 +899,7 @@ mod tests {
         let worker = gateway
             .storage
             .workers()
-            .create_worker(crate::worker::CreateWorker {
+            .create_worker(stravia_worker::CreateWorker {
                 deployment_mode: stravia_worker_contract::DeploymentMode::Remote,
                 name: "Audio Worker".into(),
                 notes: String::new(),
@@ -846,7 +916,7 @@ mod tests {
             .sync_worker_models(
                 &worker.id,
                 &[
-                    crate::worker::ReportedWorkerModel {
+                    stravia_worker::ReportedWorkerModel {
                         engine_id: "kokoro".into(),
                         model_id: "kokoro-82m".into(),
                         install_state: stravia_worker_contract::ModelInstallState::Ready,
@@ -860,7 +930,7 @@ mod tests {
                         disk_bytes: 1024,
                         last_reported_at: 1_000,
                     },
-                    crate::worker::ReportedWorkerModel {
+                    stravia_worker::ReportedWorkerModel {
                         engine_id: "whisper".into(),
                         model_id: "large-v3".into(),
                         install_state: stravia_worker_contract::ModelInstallState::Ready,
@@ -1005,15 +1075,14 @@ mod tests {
         let api_key = gateway
             .admin()
             .create_api_key(crate::db::models::CreateApiKey {
+                project_id: None,
                 key: None,
                 name: "All routes key".into(),
                 rpm_limit: None,
                 expires_at: None,
-                mcp_access_enabled: false,
+                history_recall_enabled: false,
                 transparent_injection_enabled: false,
-                transparent_injections: Default::default(),
-                allow_all_models: Some(true),
-                model_ids: Vec::new(),
+                spend_reset_policy: None,
                 spend_limit: None,
             })
             .await
@@ -1037,8 +1106,7 @@ mod tests {
         );
         assert_eq!(v1_models[1]["stravia:purpose"], "image_generation");
 
-        let codex_models =
-            codex_catalog_models(codex_models_list(State(gateway), headers).await).await;
+        let codex_models = catalog_models(codex_models_list(State(gateway), headers).await).await;
         let codex_slugs: Vec<&str> = codex_models
             .iter()
             .map(|m| m["slug"].as_str().expect("slug"))

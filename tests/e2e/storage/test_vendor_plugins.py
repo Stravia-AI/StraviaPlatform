@@ -153,8 +153,14 @@ def _create_connection(
 def _create_api_key(session: WebSession, route_ids: list[str]) -> dict[str, str]:
     status, body = session.request(
         "POST",
+        "/api/v1/projects",
+        {"name": "vendor lifecycle project", "model_ids": route_ids},
+    )
+    assert status == 200, body
+    status, body = session.request(
+        "POST",
         "/api/v1/api-keys",
-        {"name": "vendor lifecycle storage key", "model_ids": route_ids},
+        {"name": "vendor lifecycle storage key", "project_id": body["data"]["id"]},
     )
     assert status == 200, body
     return {"id": body["data"]["id"], "key": body["data"]["key"]}
@@ -362,12 +368,22 @@ def test_real_vendor_plugin_lifecycle_is_equivalent_across_storage_backends(
             if plugin["source"] == "builtin"
         } == {"base"}
         assert initial_plugins["base"]["status"] == "ready"
-        assert not list((data_dir / "plugins").rglob("*.wasm"))
+        artifact_dir = data_dir / "plugins" / "artifacts"
+        base_digest = initial_plugins["base"]["digest"]
+        base_artifact = artifact_dir / f"{base_digest}.wasm"
+
+        def assert_base_artifact() -> None:
+            assert list((data_dir / "plugins").rglob("*.wasm")) == [base_artifact]
+            with base_artifact.open("rb") as artifact:
+                assert hashlib.file_digest(artifact, "sha256").hexdigest() == base_digest
+
+        assert_base_artifact()
         stop_stravia_server(process, logs)
         process = None
         process, logs, session = _restart_server(stravia_binary, data_dir, port, cache_args)
-        assert _plugins(session)["base"]["status"] == "ready"
-        assert not list((data_dir / "plugins").rglob("*.wasm"))
+        restarted = _plugins(session)["base"]
+        assert restarted["status"] == "ready" and restarted["digest"] == base_digest
+        assert_base_artifact()
         installed = _install_plugin(session, fixtures, "lifecycle-v1.wasm")
         assert (installed["vendor_id"], installed["version"]) == (
             LIFECYCLE_VENDOR,
@@ -380,9 +396,11 @@ def test_real_vendor_plugin_lifecycle_is_equivalent_across_storage_backends(
             OTHER_VENDOR,
             "1.0.0",
         )
-        artifact_dir = data_dir / "plugins" / "artifacts"
-        artifact_files = list(artifact_dir.iterdir())
-        assert len(artifact_files) == 2
+        artifact_files = [path for path in artifact_dir.iterdir() if path.name != ".lifetime.lock"]
+        assert len(artifact_files) == 3
+        assert {artifact.stem for artifact in artifact_files} == {
+            base_digest, installed["digest"], other_installed["digest"],
+        }
         assert all(
             artifact.is_file()
             and artifact.suffix == ".wasm"

@@ -1557,7 +1557,7 @@ impl GenerationChainStore {
                 .is_some_and(|node| node.persisted.effective_state.prompt_zero_proven()),
             parent_atomic_checkpoint_id: nodes
                 .last()
-                .and_then(|node| node.persisted.effective_state.atomic_checkpoint_id),
+                .and_then(|node| node.persisted.effective_state.atomic_checkpoint_id.clone()),
             parent_virtual_window: nodes
                 .last()
                 .and_then(|node| node.persisted.effective_state.virtual_window),
@@ -1641,7 +1641,7 @@ impl GenerationChainStore {
             parent_prompt_admission_id: materialized.effective_state.prompt_admission_id.clone(),
             parent_prompt_metadata: materialized.effective_state.prompt_metadata.clone(),
             parent_prompt_zero_proven: materialized.effective_state.prompt_zero_proven(),
-            parent_atomic_checkpoint_id: materialized.effective_state.atomic_checkpoint_id,
+            parent_atomic_checkpoint_id: materialized.effective_state.atomic_checkpoint_id.clone(),
             parent_virtual_window: materialized.effective_state.virtual_window,
             parent_logical_turn: materialized.effective_state.logical_turn,
             ordinal_delta_unproven: false,
@@ -1787,7 +1787,9 @@ impl GenerationChainStore {
         }
         if let Some(sql) = self.sql_turn_chain.as_deref() {
             crate::performance::record_generation_cache_access(false);
-            let materialized = self.load_pruned_generation(sql, principal, id).await?;
+            let materialized = self
+                .load_pruned_generation(sql, principal, &principal_key, id)
+                .await?;
             self.materialization_cache_insert(principal_key, id.clone(), Arc::clone(&materialized))
                 .await;
             return Ok(materialized);
@@ -1816,7 +1818,8 @@ impl GenerationChainStore {
         }
         crate::performance::record_generation_cache_access(false);
         let materialized = if let Some(sql) = self.sql_turn_chain.as_deref() {
-            self.load_pruned_generation(sql, principal, id).await?
+            self.load_pruned_generation(sql, principal, &principal_key, id)
+                .await?
         } else {
             let chain = self.load_generation_chain(principal, id).await?;
             Arc::new(materialize_generation_nodes(
@@ -1834,6 +1837,7 @@ impl GenerationChainStore {
         &self,
         sql: &crate::turn_chain::SqlTurnChainStore,
         principal: &Principal,
+        principal_key: &str,
         id: &TurnNodeId,
     ) -> Result<Arc<MaterializedGeneration>, String> {
         use tracing::Instrument as _;
@@ -1848,12 +1852,24 @@ impl GenerationChainStore {
                 TurnNodeKind::Response,
                 id,
                 generation_replay_slot_plan,
+                |parent_id| {
+                    let key = generation_cache_key(principal_key, parent_id, None);
+                    self.runtime_cache
+                        .get_local::<MaterializedGeneration>("generation.materialized", &key)
+                        .filter(|parent| self.materialization_is_current(parent))
+                },
             )
             .instrument(span.clone())
             .await;
         span.record("status", if chain.is_ok() { "completed" } else { "error" });
-        let chain = chain.map_err(|error| error.to_string())?;
-        materialize_replay_nodes(chain.nodes, chain.expires_at, self.retention.days()).map(Arc::new)
+        let (chain, parent) = chain.map_err(|error| error.to_string())?;
+        materialize_replay_nodes(
+            chain.nodes,
+            parent.as_deref(),
+            chain.expires_at,
+            self.retention.days(),
+        )
+        .map(Arc::new)
     }
 
     /// 物化时按当时 N 记下有效期；命中时按当前 N 平移。N 调小会缩短缓存寿命，
@@ -1872,6 +1888,11 @@ impl GenerationChainStore {
         }
     }
 
+    fn materialization_is_current(&self, value: &MaterializedGeneration) -> bool {
+        value.payload_version == RESPONSE_PAYLOAD_VERSION
+            && self.generation_deadline(value) > std::time::Instant::now()
+    }
+
     async fn materialization_cache_get(
         &self,
         principal: &str,
@@ -1882,9 +1903,7 @@ impl GenerationChainStore {
             .runtime_cache
             .get::<MaterializedGeneration>("generation.materialized", &key)
             .await?;
-        if self.generation_deadline(&materialized) <= std::time::Instant::now()
-            || materialized.payload_version != RESPONSE_PAYLOAD_VERSION
-        {
+        if !self.materialization_is_current(&materialized) {
             self.runtime_cache
                 .remove("generation.materialized", &key)
                 .await;
@@ -2040,7 +2059,6 @@ impl GenerationChainStore {
             effective_state.context_messages = effective_request.items.len();
             effective_state.append_output(&response);
         }
-        effective_state.refresh_request_semantics(&effective_request);
         if !effective_inline
             && let Some(proof) =
                 effective_request
@@ -2107,9 +2125,7 @@ impl GenerationChainStore {
             replace_client_history.then(|| EffectiveHistoryMutation::Replace {
                 items: HistoryItems::shared(&client_items[..client_history_end]),
             });
-        let atomic_checkpoint_id = effective_state
-            .atomic_checkpoint_id
-            .map(|id| id.to_string());
+        let atomic_checkpoint_id = effective_state.atomic_checkpoint_id.clone();
         let payload = serde_json::to_value(PersistedResponseNode {
             client_delta: RequestDelta {
                 messages: Cow::Borrowed(&client_delta_items),

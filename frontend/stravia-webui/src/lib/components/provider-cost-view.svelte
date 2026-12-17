@@ -24,15 +24,21 @@ import {
 } from '#lib/provider-cost-draft.js'
 import { liveStatsWindow } from '#lib/stats-window.js'
 import { isPlainObject, parseEnum, readViewState, writeViewState } from '#lib/view-state-storage.js'
-import type { NewProviderCostPlan, Provider, ProviderCostPlan, ProviderStats } from '#lib/types.js'
+import type {
+  NewProviderCostPlan,
+  Provider,
+  ProviderCostPlan,
+  ProviderStats,
+  ProviderAllowanceSnapshot,
+} from '#lib/types.js'
 
 interface Props {
   provider: Provider
-  /** 该供应商的通道是否提供额度读取；只有提供时才可能识别出计费方式。 */
-  supportsAllowance: boolean
+  /** Only an eligible connection can supply a cached billing suggestion. */
+  allowance?: ProviderAllowanceSnapshot
 }
 
-let { provider, supportsAllowance }: Props = $props()
+let { provider, allowance }: Props = $props()
 
 const HISTORY_LIMIT = 5
 const DAY_MS = 86_400_000
@@ -56,17 +62,11 @@ const basis = $derived(plan?.basis ?? 'usage')
 const recentPlans = $derived(costPlans.slice(0, HISTORY_LIMIT))
 
 // 额度接口的识别结果只作建议：不自动写入，由用户采用后经 Sheet 显式保存。
-const allowanceQuery = createQuery(() => ({
-  queryKey: ['provider-cost-suggestion', provider.id],
-  queryFn: () => admin.allowances.get(provider.id),
-  enabled: supportsAllowance && provider.is_enabled,
-  retry: false,
-  staleTime: 60_000,
-}))
+
 // 等币种查询落定再给建议，避免先显示美元标价、随后又跳成自定义币种。
 const suggestion = $derived(
   costPlansQuery.data && !currencyQuery.isPending
-    ? costSuggestionFromAllowance(allowanceQuery.data?.billing, allowanceQuery.data?.plan_label, plan, customCurrency)
+    ? costSuggestionFromAllowance(allowance?.billing, allowance?.plan_label, plan, customCurrency)
     : null,
 )
 let dismissed = $state('')
@@ -196,7 +196,7 @@ function suggestionPrice(item: CostSuggestion): string {
 }
 </script>
 
-<div class="mx-auto flex w-full max-w-(--content-column-max-width) flex-col gap-8">
+<div class="content-column flex flex-col gap-8">
   <section class="route-section" aria-labelledby="provider-cost-plan-title">
     <h2 id="provider-cost-plan-title" class="route-section-title">{m.cost_plan_section()}</h2>
     {#if costPlansQuery.error && costPlansQuery.data === undefined}
