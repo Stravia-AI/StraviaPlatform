@@ -8,7 +8,7 @@ import {
   observeElementRect,
   type VirtualItem,
 } from '@tanstack/svelte-virtual'
-import { virtualSegments, type VirtualRow } from '#lib/virtual-list.js'
+import { measureVirtualRow, registerVirtualRow, virtualSegments, type VirtualRow } from '#lib/virtual-list.js'
 
 let {
   items,
@@ -59,13 +59,7 @@ const virtualizer = new Virtualizer<HTMLElement, HTMLElement>({
   observeElementRect,
   observeElementOffset,
   scrollToFn: elementScroll,
-  // 默认实现把行高四舍五入成整数，而文档流里的行高是小数；逐行累积的误差会让阅读位置在补入历史后偏移。
-  // 挂载时的同步测量不可信：子组件的 effect 晚于动作执行，此刻行内容常还是空的，按 0 高度记录会让上方行的锚点补偿把阅读位置整段拽走。
-  // 首次尺寸交给 ResizeObserver（绘制前送达），同步调用沿用已知高度。
-  measureElement: (element, entry, instance) =>
-    entry
-      ? (entry.borderBoxSize?.[0]?.blockSize ?? element.getBoundingClientRect().height)
-      : (instance.measurementsCache[Number(element.dataset.index)]?.size ?? 0),
+  measureElement: measureVirtualRow,
   anchorTo: 'end',
   followOnAppend: true,
   onChange: (instance) => publish(instance),
@@ -163,10 +157,10 @@ const segments = $derived(virtualSegments(virtualItems, items, itemKey, group))
 
 /** 行下标随补入历史而变；每次下标变化后都要重新登记。 */
 function measure(node: HTMLElement, _index: number) {
-  virtualizer.measureElement(node)
+  registerVirtualRow(virtualizer, node)
   return {
     update() {
-      virtualizer.measureElement(node)
+      registerVirtualRow(virtualizer, node)
     },
   }
 }

@@ -10,6 +10,7 @@ const providers = ['OpenAI', 'Anthropic · Claude Code Pro', 'DeepSeek', 'Google
     protocol: index === 1 ? 'anthropic-messages' : 'openai-compatible',
     base_url: 'https://example.invalid/v1',
     is_enabled: true,
+    credential_status: 'ok',
     model_inventory: {
       available: index === 1 ? 2 : 1,
       total: index === 1 ? 2 : 1,
@@ -1235,7 +1236,16 @@ test.describe('provider allowance navigation', () => {
   test('the global overview locates model risk on the same eligible connection only', async ({ page }) => {
     await page.goto('/admin')
     const global = page.getByRole('region', { name: '额度总览' })
-    await expect(global.getByRole('link')).toHaveCount(4)
+    await expect(global.getByRole('link')).toHaveCount(3)
+    await expect(global.getByRole('link', { name: /OpenAI.*旧数据/ })).toHaveAttribute(
+      'href',
+      '/admin/providers/allowances?provider=openai',
+    )
+    await expect(global.getByRole('link', { name: /Anthropic.*预计耗尽/ })).toHaveAttribute(
+      'href',
+      '/admin/providers/allowances?provider=anthropic',
+    )
+    await expect(global).not.toContainText('DeepSeek')
     await expect(global).not.toContainText('Local Ollama')
     await global.getByRole('link', { name: /Google Gemini.*gemini-3-pro.*模型已耗尽/ }).click()
     await expect(page).toHaveURL(/allowances[?]provider=google/)
