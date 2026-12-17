@@ -19,14 +19,16 @@ test('global deep links keep resource IDs, views and anchors and do not alias pr
   }
 })
 
-test('old allowance bookmarks keep the focused provider and anchor without redirecting the new page', () => {
-  const suffix = '?provider=team%2Falpha#weekly'
-  const canonical = '/admin/allowances' + suffix
-  for (const path of ['/allowances', '/admin/providers/allowances']) {
-    const bookmark = new URL(path + suffix, 'https://example.org')
-    expect(bookmarkDestination(bookmark, null, undefined)).toBe(canonical)
+test('focused allowance bookmarks open the provider tab while the overview stays independent', () => {
+  const destination = (path: string) => bookmarkDestination(new URL(path, 'https://example.org'), null, undefined)
+  for (const path of ['/allowances', '/admin/providers/allowances', '/admin/allowances']) {
+    expect(destination(path + '?provider=team%2Falpha#weekly')).toBe(
+      '/admin/providers/team%2Falpha?view=allowance#weekly',
+    )
   }
-  expect(bookmarkDestination(new URL(canonical, 'https://example.org'), null, undefined)).toBeUndefined()
+  expect(destination('/allowances')).toBe('/admin/allowances')
+  expect(destination('/admin/allowances')).toBeUndefined()
+  expect(destination('/admin/allowances?provider=..')).toBeUndefined()
 })
 
 test('return to the originating task including its selection, never to another tab or a global resource', () => {

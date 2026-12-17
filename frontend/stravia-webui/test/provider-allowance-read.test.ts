@@ -779,6 +779,31 @@ describe('provider allowance reads', () => {
     }
   })
 
+  test('leaving stops background requests and the provider tab resumes only batch reads', async () => {
+    let batches = 0
+    const h = harness(['a'], {
+      list: () => {
+        batches++
+        return Promise.resolve([target('a')])
+      },
+    })
+    try {
+      await h.ready()
+      h.controller.stop()
+      await h.client.invalidateQueries({ queryKey: ['provider-allowances'] })
+      expect(batches).toBe(1)
+      h.controller.start('provider')
+      await h.waitFor((state) => !state.fetching && batches === 2)
+      expect(h.calls.reads).toEqual(['a'])
+      h.controller.stop()
+      h.controller.start('overview')
+      await h.waitFor(() => h.calls.reads.length === 2 && !h.entry('a').refreshing)
+      expect(h.calls.reads).toEqual(['a', 'a'])
+    } finally {
+      await h.cleanup()
+    }
+  })
+
   test('pure read: cached or uncached idle targets never trigger GET /{id}', async () => {
     const cached = allowance('cached', 'from-cache')
     const h = harness(['cached', 'unchecked'], {

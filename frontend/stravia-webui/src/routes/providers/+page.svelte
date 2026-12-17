@@ -84,7 +84,7 @@ const providersQuery = createQuery(() => ({
   queryFn: admin.providers.list,
   refetchInterval: 15_000,
 }))
-const reading = new ProviderAllowanceRead(queryClient, { providers: admin.providers.list, ...admin.allowances }, true)
+const reading = ProviderAllowanceRead.use('provider')
 const providers = $derived(providersQuery.data ?? [])
 const eligible = $derived(providers.some((provider) => reading.rows.has(provider.id)))
 const hasReadings = $derived(

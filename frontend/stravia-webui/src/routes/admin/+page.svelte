@@ -261,7 +261,7 @@ const ranking = $derived(projects.data?.toSorted((a, b) => b.request_count - a.r
           {#snippet children(reading: (typeof readings)[number])}
             {@const target = reading.target}
             {@render resource(
-              adminPath('allowances') + '?provider=' + encodeURIComponent(target.provider_id),
+              adminPath('providers/' + encodeURIComponent(target.provider_id)) + '?view=allowance',
               target.provider_name || target.provider_id,
               reading.label,
               reading.tone,

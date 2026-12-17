@@ -1,5 +1,5 @@
 import { SvelteMap } from 'svelte/reactivity'
-import { onDestroy, onMount } from 'svelte'
+import { createContext, onDestroy, onMount } from 'svelte'
 import { summarizeAllowance, type AllowanceSummary } from './provider-allowance-summary'
 import type { ProviderAllowanceReadEntry } from './provider-allowance-read'
 import type { QueryClient } from '@tanstack/svelte-query'
@@ -15,24 +15,39 @@ export interface AllowanceRow {
   summary: AllowanceSummary
 }
 
+const [getReading, setReading] = createContext<ProviderAllowanceRead>()
+
 /** 查询与操作语义在 controller；此壳只连接视图生命周期并镜像只读快照。 */
 export class ProviderAllowanceRead {
   #state = $state.raw<ProviderAllowanceReadSnapshot>()
   readonly #controller: ProviderAllowanceReadController
 
-  /** Provider pages already observe providers and only need the passive batch cache. */
-  constructor(client: QueryClient, api: ProviderAllowanceReadApi, passive = false) {
+  /** 在应用布局的上下文中共享操作互斥与失败证据；挂载额度相关页面后才发起读取。 */
+  static provide(client: QueryClient, api: ProviderAllowanceReadApi): void {
+    const reading = new ProviderAllowanceRead(client, api)
+    setReading(reading)
+    onDestroy(() => reading.#controller.dispose())
+  }
+
+  /** 仅供互斥的总览、供应商列表与详情路由在初始化时调用，卸载自动停止观察。 */
+  static use(view: 'overview' | 'provider'): ProviderAllowanceRead {
+    const reading = getReading()
+    onMount(() => {
+      reading.#controller.start(view)
+      return () => reading.#controller.stop()
+    })
+    return reading
+  }
+
+  private constructor(client: QueryClient, api: ProviderAllowanceReadApi) {
     this.#controller = new ProviderAllowanceReadController({
       client,
-      passive,
       api,
       onSnapshot: (snapshot) => {
         this.#state = snapshot
       },
     })
     this.#state = this.#controller.snapshot
-    onMount(() => this.#controller.start())
-    onDestroy(() => this.#controller.dispose())
   }
 
   get snapshot(): ProviderAllowanceReadSnapshot {

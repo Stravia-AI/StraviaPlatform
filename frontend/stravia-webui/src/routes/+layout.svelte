@@ -36,6 +36,7 @@ import { localeState } from '#lib/localization.svelte.js'
 import * as m from '#lib/paraglide/messages.js'
 import { admin, adminIdentityQuery, isTauri } from '#lib/admin-client.js'
 import { getAuthState, restoreAuthentication } from '#lib/auth.js'
+import { ProviderAllowanceRead } from '#lib/provider-allowance-read.svelte.js'
 
 import {
   createDesktopUpdateBridge,
@@ -133,6 +134,8 @@ const desktopSurfaceState = $derived<DesktopStartupState>(
 const queryClient = new QueryClient({
   defaultOptions: { queries: { refetchOnWindowFocus: false, retry: 1, staleTime: 10_000 } },
 })
+
+ProviderAllowanceRead.provide(queryClient, { providers: admin.providers.list, ...admin.allowances })
 
 const updates = new ProductUpdateCoordinator(admin.updates, browser && isTauri ? createDesktopUpdateBridge() : null)
 

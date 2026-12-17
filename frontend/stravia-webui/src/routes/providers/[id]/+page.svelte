@@ -9,13 +9,9 @@ import PlusIcon from '@lucide/svelte/icons/plus'
 import RefreshCwIcon from '@lucide/svelte/icons/refresh-cw'
 
 import { ProviderAllowanceRead } from '#lib/provider-allowance-read.svelte.js'
-import {
-  allowanceStatus,
-  allowanceTime,
-  allowanceRefreshFailure,
-  allowanceErrorMessage,
-} from '#lib/provider-allowance-format.js'
-import AllowanceReadings from '#lib/components/allowance-readings.svelte'
+import { allowanceErrorMessage } from '#lib/provider-allowance-format.js'
+import { verificationLinks } from '#lib/provider-account-hold.js'
+import ProviderAllowanceView from '#lib/components/provider-allowance-view.svelte'
 import { toast } from 'svelte-sonner'
 import { getModelChanges, syncToast, syncErrorToast, modelChangeReason } from '#lib/model-changes.js'
 
@@ -70,7 +66,7 @@ let accountHoldExpanded = $state(true)
 const provider = $derived(providersQuery.data?.find((item) => item.id === providerId))
 const descriptor = $derived(providerDescriptorsQuery.data?.find((item) => item.provider_id === provider?.vendor))
 const channel = $derived(descriptor?.channels.find((item) => item.id === provider?.channel))
-const reading = new ProviderAllowanceRead(queryClient, { providers: admin.providers.list, ...admin.allowances }, true)
+const reading = ProviderAllowanceRead.use('provider')
 const allowance = $derived(reading.rows.get(providerId))
 
 // A cached absence while revalidating is not an eligibility decision.
@@ -87,15 +83,35 @@ $effect(() => {
   }
 })
 
-async function refreshAllowance() {
-  const result = await reading.refreshProvider(providerId)
-  if (result.status === 'failed') toast.error(localizeBackendErrorMessage(result.error))
-  if (result.status === 'refreshed') {
-    const failure = allowanceRefreshFailure(result.snapshot)
-    if (failure) toast.error(failure)
-    else toast.success(m.allowances_refreshed_provider({ provider: result.snapshot.provider_name }))
+const allowanceEntry = $derived(view === 'allowance' ? allowance?.entry : undefined)
+const accountHold = $derived(allowanceEntry?.target.account_hold ?? provider?.account_hold)
+const suspension = $derived(allowanceEntry ? allowanceEntry.target.suspension : provider?.allowance_suspension)
+const legacyVerification = $derived.by(() => {
+  const error = allowanceEntry?.snapshot?.error
+  if (!accountHold && !allowanceEntry?.credentialInvalid && error?.category === 'verification_required') {
+    return { kind: error.verification?.kind ?? 'verify' }
   }
+})
+
+async function requestVerificationLinks() {
+  const outcome = await reading.refreshProvider(providerId)
+  if (outcome.status === 'failed') throw outcome.error
+  if (outcome.status === 'ignored') return null
+
+  const { snapshot } = outcome
+  if (snapshot.error?.category === 'verification_required') {
+    const verification = snapshot.error.verification
+    return verificationLinks(verification?.url, verification?.learn_more_url)
+  }
+  if (snapshot.error) {
+    return { message: allowanceErrorMessage(snapshot.error.category) }
+  }
+  if (snapshot.status === 'fresh' && !snapshot.account_hold) {
+    toast.success(m.allowances_refreshed_provider({ provider: snapshot.provider_name }))
+  }
+  return null
 }
+
 const canDiscoverModels = $derived(channel?.capabilities.includes('model_discovery') ?? false)
 const usesProviderModels = $derived(
   Boolean(
@@ -203,7 +219,6 @@ async function syncModels(id = providerId): Promise<ProviderModelSyncSummary | u
     <PageHeader title={provider.name.trim() || provider.id}>
       {#snippet meta()}
         {@const credentialInvalid = provider.credential_status === 'invalid'}
-        {@const accountHold = provider.account_hold}
         <div class="flex flex-wrap items-center gap-2">
           <ProviderMark
             icon={descriptor?.catalog_id ?? provider.preset_key ?? provider.vendor ?? 'custom'}
@@ -225,7 +240,7 @@ async function syncModels(id = providerId): Promise<ProviderModelSyncSummary | u
               expanded={accountHoldExpanded}
               onclick={() => (accountHoldExpanded = !accountHoldExpanded)} />
           {/if}
-          {#if provider.allowance_suspension}<AllowanceSuspension suspension={provider.allowance_suspension} />{/if}
+          {#if suspension}<AllowanceSuspension {suspension} />{/if}
           {#if provider.model_allowance_suspension}
             <StatusIndicator
               compact
@@ -282,12 +297,20 @@ async function syncModels(id = providerId): Promise<ProviderModelSyncSummary | u
     </nav>
 
     {#key providerId}
-      {#if provider.account_hold}
+      {#if accountHold || legacyVerification}
         <ProviderAccountHoldPanel
           providerId={provider.id}
           providerName={provider.name.trim() || provider.id}
-          hold={provider.account_hold}
-          collapsible
+          hold={accountHold ?? undefined}
+          {legacyVerification}
+          requestAllowanceLinks={legacyVerification ? requestVerificationLinks : undefined}
+          fallbackAccountLabel={allowanceEntry?.snapshot?.account_label}
+          descriptionPrefix={allowanceEntry?.snapshot?.status === 'stale' ? m.allowances_stale_message() : undefined}
+          disabled={allowanceEntry && !allowanceEntry.canRefresh}
+          testId={allowanceEntry
+            ? `allowance-${accountHold ? 'account-hold' : 'verification'}-${providerId}`
+            : undefined}
+          collapsible={Boolean(accountHold)}
           bind:open={accountHoldExpanded}
           class={effectiveView === 'connection' ? 'content-column' : 'w-full'} />
       {/if}
@@ -297,44 +320,7 @@ async function syncModels(id = providerId): Promise<ProviderModelSyncSummary | u
         <ProviderCostView {provider} allowance={provider.is_enabled ? allowance?.entry.snapshot : undefined} />
       {:else if effectiveView === 'allowance'}
         {#if allowance}
-          {@const { entry, summary } = allowance}
-          {@const snapshot = entry.snapshot}
-          <section class="route-section @container flex flex-col gap-3" aria-labelledby="allowance-details">
-            <div class="flex flex-wrap items-center gap-3">
-              <h2 id="allowance-details" class="font-structural text-base font-semibold">{m.allowances_detail()}</h2>
-              {#if snapshot?.plan_label}<span class="text-muted-foreground">{snapshot.plan_label}</span>{/if}
-              <div class="ms-auto flex flex-wrap items-center gap-2">
-                <Button variant="outline" href="/admin/allowances">{m.allowances_title()}</Button>
-                <Button variant="outline" href={resolve(`admin/allowances?provider=${encodeURIComponent(providerId)}`)}>
-                  {m.allowances_manage_connection()}
-                </Button>
-                <Button
-                  variant="outline"
-                  onclick={refreshAllowance}
-                  disabled={!entry.canRefresh}
-                  aria-busy={entry.refreshing}>
-                  {#if entry.refreshing}<Spinner aria-hidden="true" data-icon="inline-start" />{:else}<RefreshCwIcon
-                      data-icon="inline-start" />{/if}{m.common_refresh()}
-                </Button>
-              </div>
-            </div>
-            {#if summary.state === 'stale' || summary.state === 'failed' || summary.state === 'unchecked'}
-              <StatusIndicator compact {...allowanceStatus(summary, entry.refreshing)} />
-            {/if}
-            <AllowanceReadings {summary} detail fetchedAt={snapshot?.fetched_at} guarded={snapshot?.guard_supported} />
-            {#if entry.checkError}<p role="alert">{localizeBackendErrorMessage(entry.checkError)}</p>
-            {:else if entry.credentialInvalid}<p>{m.allowances_credential_invalid()}</p>
-            {:else if snapshot?.error}<p>{allowanceErrorMessage(snapshot.error.category)}</p>{/if}
-            {#if summary.state === 'stale'}<p>{m.allowances_history()}</p>
-            {:else if snapshot?.fetched_at}
-              <p class="text-xs text-muted-foreground">
-                {m.allowances_last_updated({ time: allowanceTime(snapshot.fetched_at) })}
-                {#if summary.windows.some(({ item }) => item.kind !== 'balance')}
-                  · {m.allowances_updated_hint()}{/if}
-              </p>
-            {/if}
-            {#if snapshot?.missing_guarded_keys?.length}<p class="text-warning">{m.allowances_missing_guards()}</p>{/if}
-          </section>
+          <ProviderAllowanceView {allowance} {reading} />
         {:else if reading.snapshot.loading || reading.snapshot.fetching}<Spinner
             aria-label={m.allowances_loading()} />{/if}
       {:else if effectiveView === 'models' && usesProviderModels}

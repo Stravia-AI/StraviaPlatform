@@ -188,7 +188,7 @@ async function setupHeldApp(page: Page, initialHold: ProviderAccountHold, probes
   return { providerId, resumeRequests, visitedUrls }
 }
 
-test('verification actions are tucked inside detail sheets and fetch a fresh link only on click', async ({
+test('verification actions open on the provider allowance tab and fetch a fresh link only on click', async ({
   page,
   baseURL,
 }) => {
@@ -215,23 +215,20 @@ test('verification actions are tucked inside detail sheets and fetch a fresh lin
   await page.goto(allowancesUrl)
   const card = page.getByTestId(`allowance-provider-${providerId}`)
   const badge = card.getByTestId('provider-account-hold-badge')
-  const sheet = page.getByRole('dialog', { name: 'Antigravity Primary allowance details' })
-  const panel = sheet.getByTestId(`allowance-account-hold-${providerId}`)
+  const panel = page.getByTestId(`allowance-account-hold-${providerId}`)
   const action = panel.getByTestId('account-hold-action-link')
   const refresh = panel.getByTestId('account-hold-refresh')
   const linkField = panel.getByRole('textbox', { name: 'Verification link', exact: true })
   await expect(badge).toBeVisible()
-  await expect(badge).toHaveAttribute('aria-expanded', 'false')
-  await expect(sheet).toHaveCount(0)
+  await expect(page.getByRole('dialog')).toHaveCount(0)
   await expect(panel).toHaveCount(0)
   await expect(page.getByTestId(`allowance-verification-${providerId}`)).toHaveCount(0)
   expect(resumeRequests).toEqual([])
   expect(visitedUrls).toEqual([])
 
   await badge.click()
-  await expect(sheet).toBeVisible()
-  await expect(badge).toHaveAttribute('aria-expanded', 'true')
-  await expect(card.getByTestId(`allowance-account-hold-${providerId}`)).toHaveCount(0)
+  await expect(page).toHaveURL(`/admin/providers/${providerId}?view=allowance`)
+  await expect(page.getByRole('dialog')).toHaveCount(0)
   await expect(panel).toBeVisible()
   await expect(action).toHaveAccessibleName('Open verification')
   await expect(refresh).toHaveAccessibleName('Refresh')
@@ -247,7 +244,7 @@ test('verification actions are tucked inside detail sheets and fetch a fresh lin
   await refresh.click()
   await expect(linkField).toHaveCount(0)
   await expect(panel.getByTestId('account-hold-feedback')).toContainText('Upstream still requires verification.')
-  await expect(page).toHaveURL(allowancesUrl)
+  await expect(page).toHaveURL(`/admin/providers/${providerId}?view=allowance`)
   expect(popupCount).toBe(0)
   expect(visitedUrls).toEqual([])
   expect(resumeRequests).toEqual([false, false])
@@ -262,10 +259,9 @@ test('verification actions are tucked inside detail sheets and fetch a fresh lin
   expect(visitedUrls).toEqual([firstOpenUrl, secondOpenUrl])
   expect(resumeRequests).toEqual([false, false, false, false, false])
 
-  // Closing the sheet tucks the issue panel back away cleanly.
-  await sheet.getByRole('button', { name: 'Close', exact: true }).click()
-  await expect(sheet).toHaveCount(0)
-  await expect(badge).toHaveAttribute('aria-expanded', 'false')
+  await page.goBack()
+  await expect(page).toHaveURL(allowancesUrl)
+  await expect(badge).toBeVisible()
   await expect(panel).toHaveCount(0)
 })
 
@@ -290,8 +286,7 @@ test('missing or unsafe probe links never reuse a stored or previously refreshed
   await page.goto(allowancesUrl)
   const card = page.getByTestId(`allowance-provider-${providerId}`)
   await card.getByTestId('provider-account-hold-badge').click()
-  const sheet = page.getByRole('dialog', { name: 'Antigravity Primary allowance details' })
-  const panel = sheet.getByTestId(`allowance-account-hold-${providerId}`)
+  const panel = page.getByTestId(`allowance-account-hold-${providerId}`)
   const action = panel.getByTestId('account-hold-action-link')
   const feedback = panel.getByTestId('account-hold-feedback')
   const linkField = panel.getByRole('textbox', { name: 'Verification link', exact: true })
@@ -306,7 +301,7 @@ test('missing or unsafe probe links never reuse a stored or previously refreshed
     await expect(action).toBeEnabled()
     await expect(linkField).toHaveCount(0)
     await expect.poll(() => page.context().pages().length).toBe(1)
-    await expect(page).toHaveURL(allowancesUrl)
+    await expect(page).toHaveURL(`/admin/providers/${providerId}?view=allowance`)
     expect(visitedUrls).toEqual([])
   }
   expect(resumeRequests).toEqual([false, false, false])
@@ -324,15 +319,14 @@ for (const status of ['resumed', 'not_held'] as const) {
     await page.goto(allowancesUrl)
     const card = page.getByTestId(`allowance-provider-${providerId}`)
     const badge = card.getByTestId('provider-account-hold-badge')
-    const sheet = page.getByRole('dialog', { name: 'Antigravity Primary allowance details' })
-    const panel = sheet.getByTestId(`allowance-account-hold-${providerId}`)
+    const panel = page.getByTestId(`allowance-account-hold-${providerId}`)
     await expect(badge).toBeVisible()
     await badge.click()
     await panel.getByTestId('account-hold-action-link').click()
     await expect(panel).toHaveCount(0)
-    await expect(badge).toHaveCount(0)
+    await expect(page.getByTestId('provider-account-hold-badge')).toHaveCount(0)
     await expect.poll(() => page.context().pages().length).toBe(1)
-    await expect(page).toHaveURL(allowancesUrl)
+    await expect(page).toHaveURL(`/admin/providers/${providerId}?view=allowance`)
     expect(resumeRequests).toEqual([false])
     expect(visitedUrls).toEqual([])
   })

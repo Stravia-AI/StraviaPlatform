@@ -1,8 +1,7 @@
 <script lang="ts">
 import * as m from '#lib/paraglide/messages.js'
-import { snapshot } from '$app/navigation'
+import { goto, snapshot } from '$app/navigation'
 import { resolve } from '$app/paths'
-import { page } from '$app/state'
 import { createResourceSearch } from '#lib/resource-search.svelte.js'
 import ResourceToolbar from '#lib/components/resource-toolbar.svelte'
 import ProviderMark from '#lib/components/provider-mark.svelte'
@@ -10,34 +9,27 @@ import { allowanceCardReadings } from '#lib/provider-allowance-card.js'
 import { allowanceNow } from '#lib/allowance-clock.js'
 import AllowanceReset from '#lib/components/allowance-reset.svelte'
 import * as Card from '#lib/components/ui/card/index.js'
-import * as Sheet from '#lib/components/ui/sheet/index.js'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import { onMount } from 'svelte'
-import { useQueryClient } from '@tanstack/svelte-query'
 import ChevronDownIcon from '@lucide/svelte/icons/chevron-down'
 import ChevronRightIcon from '@lucide/svelte/icons/chevron-right'
-import CircleHelpIcon from '@lucide/svelte/icons/circle-help'
 import ShieldCheckIcon from '@lucide/svelte/icons/shield-check'
 import SlidersHorizontalIcon from '@lucide/svelte/icons/sliders-horizontal'
 import GaugeIcon from '@lucide/svelte/icons/gauge'
 import { Spinner } from '#lib/components/ui/spinner/index.js'
 import { Progress } from '#lib/components/ui/progress/index.js'
 import * as Collapsible from '#lib/components/ui/collapsible/index.js'
-import * as Accordion from '#lib/components/ui/accordion/index.js'
 import * as Empty from '#lib/components/ui/empty/index.js'
 import * as Alert from '#lib/components/ui/alert/index.js'
-import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js'
 import MoreHorizontalIcon from '@lucide/svelte/icons/more-horizontal'
 import * as DropdownMenu from '#lib/components/ui/dropdown-menu/index.js'
 import RefreshCwIcon from '@lucide/svelte/icons/refresh-cw'
 import { SvelteMap, SvelteSet } from 'svelte/reactivity'
 import { toast } from 'svelte-sonner'
 
-import { admin } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { formatLogTime } from '#lib/format.js'
 import { localeState } from '#lib/localization.svelte.js'
-import { verificationLinks } from '#lib/provider-account-hold.js'
 import {
   allowanceDisplayKind,
   allowanceLabel,
@@ -60,7 +52,6 @@ import {
   effectiveAllowanceCondition,
   forecastBucket,
   nextRelevantResetAt,
-  projectedRemainingPercent,
   type AllowanceWindow,
   summarizeAllowance,
   summarizeForecast,
@@ -70,7 +61,6 @@ import {
 import type {
   Allowance,
   AllowanceCondition,
-  ModelAllowance,
   ProviderAccountHold,
   ProviderAllowanceSnapshot,
   ProviderAllowanceStatus,
@@ -84,13 +74,10 @@ import { Button, buttonVariants } from '#lib/components/ui/button/index.js'
 import * as Field from '#lib/components/ui/field/index.js'
 import * as Select from '#lib/components/ui/select/index.js'
 import { Skeleton } from '#lib/components/ui/skeleton/index.js'
-import { Switch } from '#lib/components/ui/switch/index.js'
-import * as Table from '#lib/components/ui/table/index.js'
 import * as Tabs from '#lib/components/ui/tabs/index.js'
 import * as Tooltip from '#lib/components/ui/tooltip/index.js'
 import AccountHoldBadge from '#lib/components/account-hold-badge.svelte'
 import AllowanceSuspension from '#lib/components/allowance-suspension.svelte'
-import ProviderAccountHoldPanel from '#lib/components/provider-account-hold-panel.svelte'
 import { cn } from '#lib/utils.js'
 import { isPlainObject, parseEnum, parseString, readViewState, writeViewState } from '#lib/view-state-storage.js'
 
@@ -112,7 +99,6 @@ interface AllowancesSnapshot {
   catalogFilter: string
   conditionFilter: 'all' | AllowanceCondition
   freshnessFilter: 'all' | ProviderAllowanceStatus
-  detailsId: string | null
   expandedModels: string[]
   order: string
 }
@@ -145,18 +131,15 @@ function parseAllowancesFilters(value: unknown): Partial<AllowancesPersistedFilt
 }
 
 const storedFilters = readViewState(FILTERS_STORAGE_KEY, parseAllowancesFilters)
-const reading = new ProviderAllowanceRead(useQueryClient(), { providers: admin.providers.list, ...admin.allowances })
+const reading = ProviderAllowanceRead.use('overview')
 const readState = $derived(reading.snapshot)
 let catalogFilter = $state(storedFilters?.catalogFilter ?? 'all')
 let conditionFilter = $state<'all' | AllowanceCondition>(storedFilters?.conditionFilter ?? 'all')
 let freshnessFilter = $state<'all' | ProviderAllowanceStatus>(storedFilters?.freshnessFilter ?? 'all')
 let valueMode = $state<AllowanceValueMode>('remaining')
 const expandedModels = new SvelteSet<string>()
-// 从连接深链进入时直接显示详情，不覆盖已保存的筛选条件。
-const focusedProvider = $derived(page.url.searchParams.get('provider'))
 let order = $state('risk')
 let filtersOpen = $state(false)
-let detailsId = $derived(focusedProvider)
 let insight = $state<'timeline' | 'forecast' | null>(null)
 let timelineExpanded = $state(false)
 let exhaustedOpen = $state(false)
@@ -166,21 +149,13 @@ let focusedAllowanceId = $state<string | null>(null)
 
 snapshot<AllowancesSnapshot>({
   id: 'allowances',
-  capture: () => ({
-    catalogFilter,
-    conditionFilter,
-    freshnessFilter,
-    detailsId,
-    expandedModels: [...expandedModels],
-    order,
-  }),
+  capture: () => ({ catalogFilter, conditionFilter, freshnessFilter, expandedModels: [...expandedModels], order }),
   restore: (value) => {
     order = value.order
 
     catalogFilter = value.catalogFilter
     conditionFilter = value.conditionFilter
     freshnessFilter = value.freshnessFilter
-    detailsId = value.detailsId
     expandedModels.clear()
     for (const id of value.expandedModels) expandedModels.add(id)
   },
@@ -199,12 +174,6 @@ function changeValueMode(next: string): void {
   if (next !== 'remaining' && next !== 'used') return
   valueMode = next
   localStorage.setItem(VALUE_MODE_STORAGE_KEY, next)
-}
-
-let detailsTrigger: HTMLElement | null = null
-function showDetails(providerId: string): void {
-  detailsTrigger = document.getElementById(`allowance-details-${providerId}`)
-  detailsId = providerId
 }
 
 const collator = $derived(new Intl.Collator(localeState.current, { sensitivity: 'base', numeric: true }))
@@ -332,10 +301,6 @@ function rank({ summary }: VisibleProvider) {
   return summary.state === 'normal' ? 0 : -1
 }
 const visibleProviders = $derived.by((): VisibleProvider[] => {
-  if (focusedProvider) {
-    const row = reading.rows.get(focusedProvider)
-    return row ? [visibleEntry(row, 'all')] : []
-  }
   return search.rows.toSorted((a, b) => {
     if (order === 'risk' && rank(a) !== rank(b)) return rank(b) - rank(a)
     if (order === 'reset' && a.nextReset !== b.nextReset) return (a.nextReset ?? Infinity) - (b.nextReset ?? Infinity)
@@ -344,11 +309,6 @@ const visibleProviders = $derived.by((): VisibleProvider[] => {
       a.target.provider_id.localeCompare(b.target.provider_id)
     )
   })
-})
-// 刷新可能让连接移出当前筛选；抽屉仍跟随该连接，避免中断守护或重置操作。
-const detailsProvider = $derived.by(() => {
-  const row = detailsId && reading.rows.get(detailsId)
-  return row ? visibleEntry(row, 'all') : undefined
 })
 const allResolved = $derived(visibleProviders.every((entry) => !entry.pending))
 const modelOnly = $derived(
@@ -366,7 +326,6 @@ const visibleAllowances = $derived.by(() => {
   }
   return active
 })
-const valueModeLabel = $derived(valueMode === 'used' ? m.allowances_used() : m.allowances_remaining())
 const overallCondition = $derived(
   worstAllowanceCondition(visibleAllowances.map(({ allowance }) => effectiveAllowanceCondition(allowance))),
 )
@@ -480,91 +439,6 @@ async function refreshProvider(provider: VisibleProvider): Promise<void> {
   }
 }
 
-async function requestVerificationLinks(provider: VisibleProvider) {
-  const outcome = await reading.refreshProvider(provider.target.provider_id)
-  if (outcome.status === 'failed') throw outcome.error
-  if (outcome.status === 'ignored') return null
-
-  const { snapshot } = outcome
-  if (snapshot.error?.category === 'verification_required') {
-    const verification = snapshot.error.verification
-    return verificationLinks(verification?.url, verification?.learn_more_url)
-  }
-  if (snapshot.error) {
-    return { message: allowanceErrorMessage(snapshot.error.category) }
-  }
-  if (snapshot.status === 'fresh' && !snapshot.account_hold) {
-    toast.success(m.allowances_refreshed_provider({ provider: provider.target.provider_name }))
-  }
-  return null
-}
-
-function resetGrantReason(grant: {
-  id: string
-  remaining: number
-  usable: boolean
-  unavailable_reason?: string | null
-  expires_at?: number | null
-}): string | undefined {
-  if (grant.expires_at != null && grant.expires_at <= Date.now()) return m.allowances_grant_expired()
-  if (grant.remaining === 0) return m.allowances_grant_exhausted()
-  if (grant.usable) return undefined
-  switch (grant.unavailable_reason) {
-    case 'expired':
-      return m.allowances_grant_expired()
-    case 'not_started':
-      return m.allowances_grant_not_started()
-    case 'paused':
-      return m.allowances_grant_paused()
-    case 'not_limited':
-      return m.allowances_grant_not_limited()
-    case 'cooldown':
-      return m.allowances_grant_cooldown()
-    case 'ineligible':
-      return m.allowances_grant_ineligible()
-    case 'exhausted':
-      return m.allowances_grant_exhausted()
-    default:
-      return m.allowances_grant_unavailable()
-  }
-}
-
-async function resetGrant(provider: VisibleProvider, grantId: string): Promise<void> {
-  const result = await reading.resetProvider(provider.target.provider_id, grantId)
-  if (result.status === 'ignored') return
-  if (result.status === 'failed') {
-    const unknownRequest =
-      result.error != null &&
-      typeof result.error === 'object' &&
-      'code' in result.error &&
-      result.error.code === 'PROVIDER_ALLOWANCE_RESET_UNKNOWN_REQUEST'
-    toast.error(unknownRequest ? m.allowances_reset_unknown_request() : m.allowances_reset_uncertain())
-    if (result.refreshError) toast.warning(m.allowances_reset_uncertain_refresh_failed())
-    return
-  }
-  switch (result.outcome) {
-    case 'reset':
-      toast.success(m.allowances_reset_success())
-      break
-    case 'already_used':
-      toast.info(m.allowances_reset_already_used())
-      break
-    case 'not_limited':
-      toast.info(m.allowances_reset_not_limited())
-      break
-    case 'cooldown':
-      toast.info(m.allowances_reset_cooldown())
-      break
-    case 'ineligible':
-      toast.info(m.allowances_reset_ineligible())
-      break
-    case 'unavailable':
-      toast.info(m.allowances_reset_unavailable())
-      break
-  }
-  if (result.refreshError) toast.warning(m.allowances_reset_refresh_failed())
-}
-
 function statusPresentation(status: ProviderAllowanceStatus): { label: string; variant: BadgeVariant } {
   switch (status) {
     case 'fresh':
@@ -642,10 +516,6 @@ function meterToneClass(condition: AllowanceCondition | undefined): string {
   }
 }
 
-function conditionTextClass(condition: AllowanceCondition | undefined): string {
-  return condition === 'exhausted' ? 'text-destructive' : condition === 'tight' ? 'text-warning' : ''
-}
-
 function conditionStatusTone(condition: AllowanceCondition | undefined): 'healthy' | 'warning' | 'error' | 'neutral' {
   switch (condition) {
     case 'normal':
@@ -663,45 +533,12 @@ function providerViewPath(providerId: string, view: 'connection' | 'allowance'):
   return `/admin/providers/${encodeURIComponent(providerId)}?view=${view}`
 }
 
-function triggeredSuspension(provider: VisibleProvider, allowance: Allowance): boolean {
-  return Boolean(provider.snapshot?.suspension?.triggered_keys.includes(allowance.key))
+function openAllowance(providerId: string): void {
+  void goto(resolve(providerViewPath(providerId, 'allowance')))
 }
 </script>
 
 <svelte:head><title>{m.allowances_title()} · Stravia</title></svelte:head>
-
-{#snippet conditionMark(condition: AllowanceCondition | undefined)}
-  {#if condition === 'tight'}
-    <span class="sr-only">{conditionLabel(condition)}</span>
-  {:else if condition === 'exhausted'}
-    <span class="size-1.5 shrink-0 rotate-45 rounded-[1px] bg-destructive" aria-hidden="true"></span>
-    <span class="sr-only">{conditionLabel(condition)}</span>
-  {/if}
-{/snippet}
-
-{#snippet allowanceValue(allowance: Allowance, value: string, historical: boolean)}
-  {@const special = allowanceSpecialState(allowance)}
-  {@const muted = historical || special === 'disabled'}
-  {@const condition = historical || special ? undefined : effectiveAllowanceCondition(allowance)}
-  <span
-    class={cn(
-      'font-technical inline-flex items-center gap-1.5 tabular-nums',
-      'min-w-0 whitespace-normal wrap-anywhere',
-      muted ? 'text-muted-foreground' : conditionTextClass(condition),
-    )}>
-    {@render conditionMark(condition)}{value}
-  </span>
-{/snippet}
-
-{#snippet allowanceMeter(allowance: Allowance, percent: number | undefined, className: string, decorative: boolean)}
-  {#if percent != null}
-    <Progress
-      value={Math.min(100, Math.max(0, percent))}
-      class={cn('h-1.5 shrink-0', meterToneClass(effectiveAllowanceCondition(allowance)), className)}
-      aria-hidden={decorative ? 'true' : undefined}
-      aria-label={decorative ? undefined : `${allowanceLabel(allowance)} ${valueModeLabel}`} />
-  {/if}
-{/snippet}
 
 {#snippet windowReading(provider: VisibleProvider, window: AllowanceWindow, label: string)}
   {@const { item, model } = window}
@@ -725,7 +562,10 @@ function triggeredSuspension(provider: VisibleProvider, allowance: Allowance): b
       )}>
       <span class="min-w-0 text-xs text-muted-foreground wrap-anywhere">{label}</span>
       {#if percent != null}
-        {@render allowanceMeter(item, percent, 'h-1 w-full', true)}
+        <Progress
+          value={Math.min(100, Math.max(0, percent))}
+          class={cn('h-1 w-full shrink-0', meterToneClass(effectiveAllowanceCondition(item)))}
+          aria-hidden="true" />
       {/if}
       <span
         class={cn(
@@ -743,7 +583,7 @@ function triggeredSuspension(provider: VisibleProvider, allowance: Allowance): b
       <div class="flex flex-wrap items-center justify-between gap-x-2 text-xs text-muted-foreground">
         <StatusIndicator compact {...alert} />
         {#if item.reset_at != null}
-          <AllowanceReset at={item.reset_at} onclick={() => showDetails(provider.target.provider_id)} />
+          <AllowanceReset at={item.reset_at} onclick={() => openAllowance(provider.target.provider_id)} />
         {/if}
       </div>
     {/if}
@@ -860,172 +700,6 @@ function triggeredSuspension(provider: VisibleProvider, allowance: Allowance): b
   {/if}
 {/snippet}
 
-{#snippet providerExpandedAlerts(provider: VisibleProvider)}
-  {@const snapshot = provider.snapshot}
-  {@const accountHold = snapshot?.account_hold ?? provider.target.account_hold ?? null}
-  {@const legacyVerification =
-    !accountHold && !provider.credentialInvalid && snapshot?.error?.category === 'verification_required'
-      ? { kind: snapshot.error.verification?.kind ?? 'verify' }
-      : undefined}
-  {#if accountHold || legacyVerification}
-    <ProviderAccountHoldPanel
-      providerId={provider.target.provider_id}
-      providerName={provider.target.provider_name}
-      hold={accountHold ?? undefined}
-      {legacyVerification}
-      requestAllowanceLinks={legacyVerification ? () => requestVerificationLinks(provider) : undefined}
-      disabled={!provider.canRefresh}
-      fallbackAccountLabel={snapshot?.account_label}
-      descriptionPrefix={snapshot?.status === 'stale' ? m.allowances_stale_message() : undefined}
-      testId={`allowance-${accountHold ? 'account-hold' : 'verification'}-${provider.target.provider_id}`} />
-  {/if}
-  {#if snapshot?.missing_guarded_keys?.length}
-    <Alert.Root variant="warning">
-      <Alert.Title>{m.allowances_missing_guards()}</Alert.Title>
-      <Alert.Description>
-        {#each snapshot.missing_guarded_keys as key (key)}
-          <div class="flex flex-wrap items-center gap-2">
-            <span class="font-technical break-all">{key}</span>
-            <Button
-              variant="outline"
-              size="sm"
-              disabled={!provider.canSaveGuards}
-              aria-busy={provider.savingGuards}
-              onclick={() => reading.setGuard(snapshot.provider_id, key, false)}>
-              {#if provider.savingGuards}<Spinner
-                  aria-hidden="true" />{m.allowances_guard_saving()}{:else}{m.allowances_remove_guard({ key })}{/if}
-            </Button>
-          </div>
-        {/each}
-      </Alert.Description>
-    </Alert.Root>
-  {/if}
-  {#if provider.checkError != null}
-    <Alert.Root variant="warning" role="status">
-      <Alert.Description>{localizeBackendErrorMessage(provider.checkError)}</Alert.Description>
-    </Alert.Root>
-  {/if}
-  {#if provider.refreshError != null}
-    <Alert.Root variant="warning" role="status">
-      <Alert.Description>
-        {m.allowances_guard_refresh_failed()}
-        {localizeBackendErrorMessage(provider.refreshError)}
-      </Alert.Description>
-    </Alert.Root>
-  {/if}
-  {#if provider.guardError != null}
-    <Alert.Root variant="destructive">
-      <Alert.Description>{localizeBackendErrorMessage(provider.guardError)}</Alert.Description>
-    </Alert.Root>
-  {/if}
-{/snippet}
-
-{#snippet guardControl(provider: VisibleProvider, snapshot: ProviderAllowanceSnapshot, allowance: Allowance)}
-  <span class="inline-flex items-center gap-2">
-    <span class="hidden text-xs text-muted-foreground @xl:inline">{m.allowances_guard_column()}</span>
-    <Tooltip.Root delayDuration={0}>
-      <Tooltip.Trigger
-        type="button"
-        class="inline-flex shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors duration-[140ms] ease-[cubic-bezier(0.2,0,0,1)] hover:text-foreground"
-        aria-label={m.allowances_guard_help_label()}>
-        <CircleHelpIcon class="size-3.5" />
-      </Tooltip.Trigger>
-      <Tooltip.Content class="max-w-80 text-pretty">{m.allowances_guard_help()}</Tooltip.Content>
-    </Tooltip.Root>
-    <Switch
-      bind:checked={
-        () => allowance.guarded,
-        (checked: boolean) => {
-          void reading.setGuard(snapshot.provider_id, allowance.key, checked)
-        }
-      }
-      disabled={!provider.canSaveGuards}
-      aria-busy={provider.savingGuards}
-      aria-label={m.allowances_guard_item({ item: allowanceLabel(allowance) })} />
-  </span>
-{/snippet}
-
-{#snippet windowForecast(item: Allowance)}
-  {@const projected = projectedRemainingPercent(item)}
-  {#if forecastBucket(item) === 'will_exhaust'}
-    <span class="text-xs text-warning">
-      {item.forecast.exhausts_at == null
-        ? m.allowances_forecast_will_exhaust()
-        : m.allowances_depleted_by({ time: allowanceTime(item.forecast.exhausts_at) })}
-    </span>
-  {:else if projected != null}
-    <span class="text-xs text-muted-foreground">
-      {m.allowances_projected({ value: formatAllowancePercent(projected, localeState.current) })}
-    </span>
-  {/if}
-{/snippet}
-
-{#snippet allowanceDetailTable(provider: VisibleProvider)}
-  {@const snapshot = provider.snapshot}
-  {@const guardSnapshot = snapshot?.guard_supported ? snapshot : undefined}
-  <Table.Root
-    class="block table-fixed @2xl:table"
-    aria-label={m.allowances_provider_details({ provider: provider.target.provider_name })}>
-    <colgroup class="hidden @2xl:table-column-group">
-      <col />
-      <col class="w-24 @md:w-44" />
-      <col class="hidden w-48 @2xl:table-column" />
-      {#if guardSnapshot}<col class="w-52" />{/if}
-    </colgroup>
-    <Table.Header class="sr-only">
-      <Table.Row>
-        <Table.Head>{m.allowances_item()}</Table.Head>
-        <Table.Head>{valueModeLabel}</Table.Head>
-        <Table.Head class="hidden @2xl:table-cell">{m.allowances_reset()}</Table.Head>
-        {#if guardSnapshot}<Table.Head>{m.allowances_guard_column()}</Table.Head>{/if}
-      </Table.Row>
-    </Table.Header>
-    <Table.Body class="block @2xl:table-row-group">
-      {#each provider.allowances as allowance (windowIds.get(allowance))}
-        {@const triggered = triggeredSuspension(provider, allowance)}
-        {@const historical = provider.summary.state === 'stale'}
-        {@const readingValue = allowanceReading(allowance, valueMode, localeState.current)}
-        <Table.Row
-          class={cn(
-            'grid grid-cols-[minmax(0,1fr)_auto] items-center py-1 last:border-b-0 hover:bg-muted/30 @2xl:table-row @2xl:h-8 @2xl:py-0',
-            triggered && 'bg-warning/10 hover:bg-warning/15',
-          )}>
-          <Table.Cell class="col-span-2 ps-0 py-1 whitespace-normal">
-            <div class="flex min-w-0 flex-wrap items-center gap-2">
-              <span class="min-w-0 break-words font-medium">{allowanceLabel(allowance)}</span>
-              {#if triggered}<Badge variant="outline">{m.allowances_suspension_trigger()}</Badge>{/if}
-              {#if !historical && !allowanceSpecialState(allowance)}{@render windowForecast(allowance)}{/if}
-              {#if !historical && allowance.reset_at != null}
-                <span class="font-technical text-xs text-muted-foreground tabular-nums @2xl:hidden">
-                  <AllowanceReset at={allowance.reset_at} />
-                </span>
-              {/if}
-            </div>
-          </Table.Cell>
-          <Table.Cell class="py-1">
-            <div class="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
-              {@render allowanceValue(allowance, readingValue.value, historical)}
-              {#if !historical}{@render allowanceMeter(
-                  allowance,
-                  readingValue.percent,
-                  'hidden w-16 @md:block',
-                  false,
-                )}{/if}
-            </div>
-          </Table.Cell>
-          <Table.Cell
-            class="font-technical hidden py-1 whitespace-normal text-muted-foreground tabular-nums @2xl:table-cell">
-            {#if !historical && allowance.reset_at != null}<AllowanceReset at={allowance.reset_at} />{/if}
-          </Table.Cell>
-          {#if guardSnapshot}
-            <Table.Cell class="py-1">{@render guardControl(provider, guardSnapshot, allowance)}</Table.Cell>
-          {/if}
-        </Table.Row>
-      {/each}
-    </Table.Body>
-  </Table.Root>
-{/snippet}
-
 {#snippet valueModeTabs()}
   <Tabs.Root bind:value={() => valueMode, changeValueMode}>
     <Tabs.List aria-label={m.allowances_value_mode()}>
@@ -1104,14 +778,10 @@ function triggeredSuspension(provider: VisibleProvider, allowance: Allowance): b
         'allowance-card relative isolate h-full gap-2 transition-colors hover:ring-primary/40',
         highlightedAllowanceId?.startsWith(allowancePrefix(providerId)) && 'ring-primary',
       )}>
-      <button
-        type="button"
-        id={`allowance-details-${providerId}`}
-        class="absolute inset-0 z-1 cursor-pointer rounded-xl focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-        aria-label={m.allowances_provider_details({ provider: name })}
-        aria-haspopup="dialog"
-        aria-expanded={detailsId === providerId}
-        onclick={() => showDetails(providerId)}></button>
+      <a
+        href={resolve(providerViewPath(providerId, 'allowance'))}
+        class="absolute inset-0 z-1 rounded-xl focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+        aria-label={m.allowances_provider_details({ provider: name })}></a>
       <Card.Header class="gap-x-1 gap-y-0">
         <Card.Title class="flex min-w-0 items-center gap-2">
           <ProviderMark icon={provider.target.catalog_provider_id} logo={providerId} {name} />
@@ -1149,10 +819,7 @@ function triggeredSuspension(provider: VisibleProvider, allowance: Allowance): b
         {#if accountHold || suspension}
           <div class="flex flex-wrap items-center gap-1">
             {#if accountHold}<span class="relative z-10 inline-flex">
-                <AccountHoldBadge
-                  hold={accountHold}
-                  expanded={detailsId === providerId}
-                  onclick={() => showDetails(providerId)} />
+                <AccountHoldBadge hold={accountHold} onclick={() => openAllowance(providerId)} />
               </span>{/if}
             {#if suspension}<span class="relative z-10 inline-flex"><AllowanceSuspension {suspension} /></span>{/if}
           </div>
@@ -1169,7 +836,7 @@ function triggeredSuspension(provider: VisibleProvider, allowance: Allowance): b
           {#if stale && snapshot?.fetched_at}
             <span>{m.allowances_previous({ value: formatLogTime(snapshot.fetched_at, localeState.current) })}</span>
           {:else if resetAt != null}
-            <AllowanceReset at={resetAt} mode="next" onclick={() => showDetails(providerId)} />
+            <AllowanceReset at={resetAt} mode="next" onclick={() => openAllowance(providerId)} />
           {:else if snapshot?.fetched_at}
             <span>{m.allowances_last_updated({ time: allowanceTime(snapshot.fetched_at) })}</span>
           {:else}
@@ -1190,241 +857,6 @@ function triggeredSuspension(provider: VisibleProvider, allowance: Allowance): b
   </li>
 {/snippet}
 
-{#snippet providerDetails(provider: VisibleProvider)}
-  {@const providerId = provider.target.provider_id}
-  {@const snapshot = provider.snapshot}
-  <Sheet.Header class="gap-3 border-b">
-    <Sheet.Title>
-      {m.allowances_provider_details({ provider: provider.target.provider_name || providerId })}
-    </Sheet.Title>
-    {#if snapshot?.plan_label}<Sheet.Description>{snapshot.plan_label}</Sheet.Description>{/if}
-    <div class="flex flex-wrap items-center justify-between gap-2">
-      {@render valueModeTabs()}
-      {@render providerActions(provider)}
-    </div>
-  </Sheet.Header>
-  <div class="@container grid min-h-0 min-w-0 content-start gap-3 overflow-y-auto px-4 pb-4">
-    {#if provider.summary.state === 'stale'}
-      <div class="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-        <StatusIndicator compact tone="warning" label={m.allowances_status_stale()} />
-        {#if snapshot?.fetched_at}{m.allowances_previous({
-            value: formatLogTime(snapshot.fetched_at, localeState.current),
-          })}{/if}
-      </div>
-    {:else if provider.summary.state === 'alert'}
-      {#each provider.summary.windows as window (window.item)}
-        {#if window.model && window.risk}
-          <div class="flex min-w-0 flex-wrap items-center gap-2 text-sm wrap-anywhere">
-            <StatusIndicator compact {...allowanceWindowAlert(window)!} />
-            <span>{window.model} · {allowanceLabel(window.item)}</span>
-          </div>
-        {/if}
-      {/each}
-    {/if}
-    {@render providerInlineAlerts(provider)}
-    {@render providerExpandedAlerts(provider)}
-    {#if provider.pending || provider.unchecked || provider.failed}
-      {@render cardReadings(provider, allowanceCardReadings(provider.summary, false))}
-    {/if}
-    <Collapsible.Root>
-      {#if snapshot?.account_label || snapshot?.resets?.grants.length}
-        <div class="flex min-h-10 min-w-0 items-center gap-2">
-          <div class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
-            {#if snapshot.account_label}
-              <dl class="flex min-w-0 flex-wrap items-baseline gap-x-2">
-                <dt class="sr-only">{m.allowances_detail_account()}</dt>
-                <dd class="break-all" data-testid={`allowance-account-${providerId}`}>
-                  {snapshot.account_label}
-                </dd>
-              </dl>
-            {/if}
-          </div>
-          {#if snapshot?.resets && snapshot.resets.grants.length > 0}
-            <!-- 保留 40px 命中区，不撑大按钮的可见高度与焦点轮廓。 -->
-            <Collapsible.Trigger
-              class="group relative inline-flex h-6 shrink-0 items-center gap-1 rounded-sm text-xs font-medium after:absolute after:inset-x-0 after:-inset-y-2 after:content-['']">
-              <ChevronRightIcon class="size-3.5 shrink-0 group-data-[state=open]:rotate-90" aria-hidden="true" />
-              {m.allowances_reset_grants()}
-            </Collapsible.Trigger>
-          {/if}
-        </div>
-      {/if}
-      {#if provider.pendingResetGrantId && !provider.resetting}
-        {@const pendingGrantId = provider.pendingResetGrantId}
-        <div class="flex flex-wrap items-center gap-2 py-2" role="status">
-          <p>{m.allowances_grant_pending()}</p>
-          {#if !provider.canReset}<p>{m.allowances_grant_stale()}</p>{/if}
-          <AlertDialog.Root>
-            <AlertDialog.Trigger
-              disabled={!provider.canReset || provider.resetting}
-              class={buttonVariants({ variant: 'outline', size: 'sm' })}>
-              {m.allowances_grant_retry()}
-            </AlertDialog.Trigger>
-            <AlertDialog.Content
-              onOpenAutoFocus={(event: Event) => {
-                event.preventDefault()
-                document.getElementById(`allowance-retry-cancel-${providerId}`)?.focus()
-              }}>
-              <AlertDialog.Header>
-                <AlertDialog.Title>
-                  {m.allowances_grant_retry_title({ provider: provider.target.provider_name })}
-                </AlertDialog.Title>
-                <AlertDialog.Description>{m.allowances_grant_retry_description()}</AlertDialog.Description>
-              </AlertDialog.Header>
-              <AlertDialog.Footer>
-                <AlertDialog.Cancel id={`allowance-retry-cancel-${providerId}`}>
-                  {m.allowances_grant_cancel()}
-                </AlertDialog.Cancel>
-                <AlertDialog.Action variant="destructive" onclick={() => resetGrant(provider, pendingGrantId)}>
-                  {m.allowances_grant_retry()}
-                </AlertDialog.Action>
-              </AlertDialog.Footer>
-            </AlertDialog.Content>
-          </AlertDialog.Root>
-        </div>
-      {/if}
-      {#if snapshot?.resets && snapshot.resets.grants.length > 0}
-        {#if provider.resetting}
-          <p class="py-2 text-sm" role="status">{m.allowances_grant_busy()}</p>
-        {:else if !provider.canReset && !provider.pendingResetGrantId}
-          <p class="py-2 text-sm" role="status">{m.allowances_grant_stale()}</p>
-        {/if}
-        <Collapsible.Content>
-          <Table.Root class="block table-fixed @2xl:table" aria-label={m.allowances_reset_grants()}>
-            <colgroup class="hidden @2xl:table-column-group">
-              <col />
-              <col class="w-24 @md:w-44" />
-              <col class="hidden w-48 @2xl:table-column" />
-              <col class="w-52" />
-            </colgroup>
-            <Table.Header class="sr-only">
-              <Table.Row>
-                <Table.Head>{m.allowances_reset_grants()}</Table.Head>
-                <Table.Head>{m.allowances_remaining()}</Table.Head>
-                <Table.Head class="hidden @2xl:table-cell">{m.allowances_grant_expiry()}</Table.Head>
-                <Table.Head>{m.allowances_grant_action()}</Table.Head>
-              </Table.Row>
-            </Table.Header>
-            <Table.Body class="block @2xl:table-row-group">
-              {#each snapshot.resets.grants as grant (grant.id)}
-                {@const reason = resetGrantReason(grant)}
-                <Table.Row
-                  class="grid grid-cols-[minmax(0,1fr)_auto] items-center py-1 last:border-b-0 hover:bg-muted/30 @2xl:table-row @2xl:h-8 @2xl:py-0">
-                  <Table.Cell class="col-span-2 ps-0 py-1 whitespace-normal">
-                    <div class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-                      <span class="min-w-0 break-words font-medium">{grant.label}</span>
-                      {#if reason}<span class="text-xs">{reason}</span>{/if}
-                      <span class="font-technical text-xs text-muted-foreground tabular-nums @2xl:hidden">
-                        {grant.expires_at != null
-                          ? m.allowances_grant_until({ time: formatLogTime(grant.expires_at, localeState.current) })
-                          : m.allowances_grant_no_expiry()}
-                      </span>
-                    </div>
-                  </Table.Cell>
-                  <Table.Cell class="font-technical py-1 tabular-nums">
-                    {m.allowances_free_resets_compact({ count: String(grant.remaining) })}
-                  </Table.Cell>
-                  <Table.Cell class="font-technical hidden py-1 text-muted-foreground tabular-nums @2xl:table-cell">
-                    {grant.expires_at != null
-                      ? m.allowances_grant_until({ time: formatLogTime(grant.expires_at, localeState.current) })
-                      : m.allowances_grant_no_expiry()}
-                  </Table.Cell>
-                  <Table.Cell class="py-0.5">
-                    <AlertDialog.Root>
-                      <AlertDialog.Trigger
-                        disabled={!provider.canReset ||
-                          provider.resetting ||
-                          Boolean(provider.pendingResetGrantId) ||
-                          reason != null}
-                        class={buttonVariants({ variant: 'outline', size: 'xs' })}>
-                        {m.allowances_grant_reset()}
-                      </AlertDialog.Trigger>
-                      <AlertDialog.Content
-                        onOpenAutoFocus={(event: Event) => {
-                          event.preventDefault()
-                          document.getElementById(`allowance-reset-cancel-${providerId}-${grant.id}`)?.focus()
-                        }}>
-                        <AlertDialog.Header>
-                          <AlertDialog.Title>
-                            {m.allowances_grant_confirm_title({
-                              provider: provider.target.provider_name,
-                              grant: grant.label,
-                            })}
-                          </AlertDialog.Title>
-                          <AlertDialog.Description>
-                            {m.allowances_grant_confirm_description()}
-                          </AlertDialog.Description>
-                        </AlertDialog.Header>
-                        <AlertDialog.Footer>
-                          <AlertDialog.Cancel id={`allowance-reset-cancel-${providerId}-${grant.id}`}>
-                            {m.allowances_grant_cancel()}
-                          </AlertDialog.Cancel>
-                          <AlertDialog.Action variant="destructive" onclick={() => resetGrant(provider, grant.id)}>
-                            {m.allowances_grant_confirm()}
-                          </AlertDialog.Action>
-                        </AlertDialog.Footer>
-                      </AlertDialog.Content>
-                    </AlertDialog.Root>
-                  </Table.Cell>
-                </Table.Row>
-              {/each}
-            </Table.Body>
-          </Table.Root>
-        </Collapsible.Content>
-      {/if}
-    </Collapsible.Root>
-    {#if provider.allowances.length > 0}
-      {@render allowanceDetailTable(provider)}
-    {/if}
-    {#if snapshot && snapshot.models.length > 0}
-      <Collapsible.Root class="mt-1">
-        <Collapsible.Trigger
-          class="inline-flex items-center gap-1 text-sm font-medium"
-          aria-label={m.allowances_show_model_allowances({ provider: provider.target.provider_name })}>
-          {m.allowances_model_allowances()}<ChevronDownIcon class="size-3.5" />
-        </Collapsible.Trigger>
-        <Collapsible.Content class="mt-2 max-w-2xl">
-          {@render modelRows(snapshot.models, provider.summary.state === 'stale')}
-        </Collapsible.Content>
-      </Collapsible.Root>
-    {/if}
-  </div>
-{/snippet}
-
-{#snippet compactAllowanceRows(allowances: Allowance[], historical: boolean)}
-  <div class="grid gap-2">
-    {#each allowances as allowance (allowance)}
-      <div class="grid gap-2 rounded-md border bg-muted/20 p-3 text-sm sm:grid-cols-[minmax(0,1fr)_auto_auto]">
-        <div class="grid min-w-0 gap-1 wrap-anywhere">
-          <span class="font-medium">{allowanceLabel(allowance)}</span>
-          {#if !historical && !allowanceSpecialState(allowance)}{@render windowForecast(allowance)}{/if}
-        </div>
-        {@render allowanceValue(
-          allowance,
-          allowanceReading(allowance, valueMode, localeState.current).value,
-          historical,
-        )}
-        {#if !historical && allowance.reset_at != null}
-          <span class="font-technical text-muted-foreground tabular-nums">
-            <AllowanceReset at={allowance.reset_at} />
-          </span>
-        {/if}
-      </div>
-    {/each}
-  </div>
-{/snippet}
-
-{#snippet modelRows(models: ModelAllowance[], historical: boolean)}
-  <Accordion.Root type="multiple" class="grid gap-2">
-    {#each models as model (model.model)}
-      <Accordion.Item value={model.model}>
-        <Accordion.Trigger><span class="min-w-0 break-all">{model.model}</span></Accordion.Trigger>
-        <Accordion.Content>{@render compactAllowanceRows(model.allowances, historical)}</Accordion.Content>
-      </Accordion.Item>
-    {/each}
-  </Accordion.Root>
-{/snippet}
-
 <RoutePage empty={!readState.loading && !readState.loadError && !hasEntries}>
   <PageHeader title={m.allowances_title()}>
     {#snippet meta()}
@@ -1437,9 +869,7 @@ function triggeredSuspension(provider: VisibleProvider, allowance: Allowance): b
       {/if}
     {/snippet}
     {#snippet actions()}
-      {#if focusedProvider}
-        <Button variant="outline" href="/admin/allowances">{m.allowances_title()}</Button>
-      {:else if hasEntries}
+      {#if hasEntries}
         <Button onclick={refreshAll} disabled={readState.refreshAllDisabled}>
           {#if readState.refreshingAll}<Spinner
               data-icon="inline-start"
@@ -1482,111 +912,105 @@ function triggeredSuspension(provider: VisibleProvider, allowance: Allowance): b
     <section
       class="route-section @container grid min-w-0 gap-2.5 [--resource-control-height:2rem]"
       aria-label={m.allowances_title()}>
-      {#if !focusedProvider}
-        <ResourceToolbar
-          {search}
-          searchOnly
-          label={m.allowances_search_label()}
-          placeholder={m.allowances_search_placeholder()}>
-          {#snippet actions()}
-            <Button
-              variant="outline"
-              size="icon"
-              class="size-9 @2xl:hidden"
-              aria-label={m.resource_filter() + ' · ' + m.resource_sort()}
-              aria-expanded={filtersOpen}
-              aria-controls="allowance-filters"
-              data-selected={hasFilters || filtersOpen}
-              onclick={() => (filtersOpen = !filtersOpen)}>
-              <SlidersHorizontalIcon />
-            </Button>
-            <div
-              id="allowance-filters"
-              class={cn(
-                'order-last min-w-0 w-full grid-cols-2 gap-2 @2xl:grid @2xl:grid-cols-4 @4xl:order-none @4xl:w-auto @4xl:flex',
-                filtersOpen ? 'grid' : 'hidden',
-              )}>
-              <Select.Root type="single" bind:value={catalogFilter}>
-                <Select.Trigger
-                  class="min-w-0 w-full justify-between @4xl:w-auto @4xl:max-w-48"
-                  aria-label={catalogFilterLabel}>
-                  <span class="truncate">{catalogFilterLabel}</span>
-                </Select.Trigger>
-                <Select.Content>
-                  <Select.Group>
-                    <Select.Item value="all">{m.allowances_filter_catalog_all()}</Select.Item>
-                    {#each catalogOptions as option (option.value)}
-                      <Select.Item value={option.value}>{option.label}</Select.Item>
-                    {/each}
-                  </Select.Group>
-                </Select.Content>
-              </Select.Root>
-              <Select.Root type="single" bind:value={conditionFilter}>
-                <Select.Trigger
-                  class="min-w-0 w-full justify-between @4xl:w-auto @4xl:max-w-48"
-                  aria-label={conditionFilterLabel}>
-                  <span class="truncate">{conditionFilterLabel}</span>
-                </Select.Trigger>
-                <Select.Content>
-                  <Select.Group>
-                    <Select.Item value="all">{m.allowances_filter_condition_all()}</Select.Item>
-                    <Select.Item value="normal">{m.allowances_condition_normal()}</Select.Item>
-                    <Select.Item value="tight">{m.allowances_condition_tight()}</Select.Item>
-                    <Select.Item value="exhausted">{m.allowances_condition_exhausted()}</Select.Item>
-                  </Select.Group>
-                </Select.Content>
-              </Select.Root>
-              <Select.Root type="single" bind:value={freshnessFilter}>
-                <Select.Trigger
-                  class="min-w-0 w-full justify-between @4xl:w-auto @4xl:max-w-48"
-                  aria-label={freshnessFilterLabel}>
-                  <span class="truncate">{freshnessFilterLabel}</span>
-                </Select.Trigger>
-                <Select.Content>
-                  <Select.Group>
-                    <Select.Item value="all">{m.allowances_filter_freshness_all()}</Select.Item>
-                    <Select.Item value="fresh">{m.allowances_status_fresh()}</Select.Item>
-                    <Select.Item value="stale">{m.allowances_status_stale()}</Select.Item>
-                    <Select.Item value="error">{m.allowances_status_error()}</Select.Item>
-                  </Select.Group>
-                </Select.Content>
-              </Select.Root>
-              <Select.Root type="single" bind:value={order}>
-                <Select.Trigger
-                  aria-label={sorts.find((s) => s.id === order)?.label}
-                  class="min-w-0 w-full @4xl:w-auto">
-                  {sorts.find((s) => s.id === order)?.label}
-                </Select.Trigger>
-                <Select.Content>
-                  <Select.Group>
-                    {#each sorts as sort (sort.id)}<Select.Item value={sort.id}>{sort.label}</Select.Item>{/each}
-                  </Select.Group>
-                </Select.Content>
-              </Select.Root>
-            </div>
-          {/snippet}
-        </ResourceToolbar>
-      {/if}
-      <div class="flex min-w-0 flex-wrap items-center justify-between gap-x-4 gap-y-2">
-        {#if !focusedProvider}
-          <div class="flex flex-wrap items-center gap-1.5">
-            {#each states as option (option.id)}
-              <Button
-                size="xs"
-                variant="outline"
-                aria-pressed={option.selected}
-                class="h-8 gap-1.5 px-1.5 text-xs tabular-nums aria-pressed:border-primary/60 aria-pressed:bg-accent @2xl:h-[1.625rem] @lg:px-2"
-                onclick={() => {
-                  search.reset()
-                  if (option.id !== 'all') search.toggle(option)
-                }}>
-                {option.label}
-                {option.count}
-              </Button>
-            {/each}
-            {#if hasFilters}<Button variant="link" size="xs" onclick={resetFilters}>{m.resource_reset()}</Button>{/if}
+      <ResourceToolbar
+        {search}
+        searchOnly
+        label={m.allowances_search_label()}
+        placeholder={m.allowances_search_placeholder()}>
+        {#snippet actions()}
+          <Button
+            variant="outline"
+            size="icon"
+            class="size-9 @2xl:hidden"
+            aria-label={m.resource_filter() + ' · ' + m.resource_sort()}
+            aria-expanded={filtersOpen}
+            aria-controls="allowance-filters"
+            data-selected={hasFilters || filtersOpen}
+            onclick={() => (filtersOpen = !filtersOpen)}>
+            <SlidersHorizontalIcon />
+          </Button>
+          <div
+            id="allowance-filters"
+            class={cn(
+              'order-last min-w-0 w-full grid-cols-2 gap-2 @2xl:grid @2xl:grid-cols-4 @4xl:order-none @4xl:w-auto @4xl:flex',
+              filtersOpen ? 'grid' : 'hidden',
+            )}>
+            <Select.Root type="single" bind:value={catalogFilter}>
+              <Select.Trigger
+                class="min-w-0 w-full justify-between @4xl:w-auto @4xl:max-w-48"
+                aria-label={catalogFilterLabel}>
+                <span class="truncate">{catalogFilterLabel}</span>
+              </Select.Trigger>
+              <Select.Content>
+                <Select.Group>
+                  <Select.Item value="all">{m.allowances_filter_catalog_all()}</Select.Item>
+                  {#each catalogOptions as option (option.value)}
+                    <Select.Item value={option.value}>{option.label}</Select.Item>
+                  {/each}
+                </Select.Group>
+              </Select.Content>
+            </Select.Root>
+            <Select.Root type="single" bind:value={conditionFilter}>
+              <Select.Trigger
+                class="min-w-0 w-full justify-between @4xl:w-auto @4xl:max-w-48"
+                aria-label={conditionFilterLabel}>
+                <span class="truncate">{conditionFilterLabel}</span>
+              </Select.Trigger>
+              <Select.Content>
+                <Select.Group>
+                  <Select.Item value="all">{m.allowances_filter_condition_all()}</Select.Item>
+                  <Select.Item value="normal">{m.allowances_condition_normal()}</Select.Item>
+                  <Select.Item value="tight">{m.allowances_condition_tight()}</Select.Item>
+                  <Select.Item value="exhausted">{m.allowances_condition_exhausted()}</Select.Item>
+                </Select.Group>
+              </Select.Content>
+            </Select.Root>
+            <Select.Root type="single" bind:value={freshnessFilter}>
+              <Select.Trigger
+                class="min-w-0 w-full justify-between @4xl:w-auto @4xl:max-w-48"
+                aria-label={freshnessFilterLabel}>
+                <span class="truncate">{freshnessFilterLabel}</span>
+              </Select.Trigger>
+              <Select.Content>
+                <Select.Group>
+                  <Select.Item value="all">{m.allowances_filter_freshness_all()}</Select.Item>
+                  <Select.Item value="fresh">{m.allowances_status_fresh()}</Select.Item>
+                  <Select.Item value="stale">{m.allowances_status_stale()}</Select.Item>
+                  <Select.Item value="error">{m.allowances_status_error()}</Select.Item>
+                </Select.Group>
+              </Select.Content>
+            </Select.Root>
+            <Select.Root type="single" bind:value={order}>
+              <Select.Trigger aria-label={sorts.find((s) => s.id === order)?.label} class="min-w-0 w-full @4xl:w-auto">
+                {sorts.find((s) => s.id === order)?.label}
+              </Select.Trigger>
+              <Select.Content>
+                <Select.Group>
+                  {#each sorts as sort (sort.id)}<Select.Item value={sort.id}>{sort.label}</Select.Item>{/each}
+                </Select.Group>
+              </Select.Content>
+            </Select.Root>
           </div>
-        {/if}
+        {/snippet}
+      </ResourceToolbar>
+      <div class="flex min-w-0 flex-wrap items-center justify-between gap-x-4 gap-y-2">
+        <div class="flex flex-wrap items-center gap-1.5">
+          {#each states as option (option.id)}
+            <Button
+              size="xs"
+              variant="outline"
+              aria-pressed={option.selected}
+              class="h-8 gap-1.5 px-1.5 text-xs tabular-nums aria-pressed:border-primary/60 aria-pressed:bg-accent @2xl:h-[1.625rem] @lg:px-2"
+              onclick={() => {
+                search.reset()
+                if (option.id !== 'all') search.toggle(option)
+              }}>
+              {option.label}
+              {option.count}
+            </Button>
+          {/each}
+          {#if hasFilters}<Button variant="link" size="xs" onclick={resetFilters}>{m.resource_reset()}</Button>{/if}
+        </div>
         <div class="ms-auto">{@render valueModeTabs()}</div>
       </div>
       {#if !modelOnly && visibleProviders.length}
@@ -1852,18 +1276,16 @@ function triggeredSuspension(provider: VisibleProvider, allowance: Allowance): b
       {#if visibleProviders.length === 0}
         <Empty.Root class="p-8">
           <Empty.Header><Empty.Description>{m.allowances_filter_empty()}</Empty.Description></Empty.Header>
-          {#if !focusedProvider}
-            <Empty.Content>
-              <Button
-                variant="outline"
-                onclick={() => {
-                  resetFilters()
-                  search.view.query = ''
-                }}>
-                {m.resource_clear()}
-              </Button>
-            </Empty.Content>
-          {/if}
+          <Empty.Content>
+            <Button
+              variant="outline"
+              onclick={() => {
+                resetFilters()
+                search.view.query = ''
+              }}>
+              {m.resource_clear()}
+            </Button>
+          </Empty.Content>
         </Empty.Root>
       {:else}
         <ul class="allowance-grid" aria-label={m.allowances_cards_title()}>
@@ -1875,26 +1297,6 @@ function triggeredSuspension(provider: VisibleProvider, allowance: Allowance): b
     </section>
   {/if}
 </RoutePage>
-
-<Sheet.Root
-  open={Boolean(detailsProvider)}
-  onOpenChange={(open) => {
-    if (!open) detailsId = null
-  }}>
-  <Sheet.Content
-    side="right"
-    closeLabel={m.common_close()}
-    class="data-[side=right]:w-full data-[side=right]:sm:max-w-[50rem]"
-    onCloseAutoFocus={(event: Event) => {
-      if (detailsTrigger?.isConnected) {
-        event.preventDefault()
-        detailsTrigger.focus({ preventScroll: true })
-      }
-      detailsTrigger = null
-    }}>
-    {#if detailsProvider}{@render providerDetails(detailsProvider)}{/if}
-  </Sheet.Content>
-</Sheet.Root>
 
 <style>
 .allowance-grid {

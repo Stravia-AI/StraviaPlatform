@@ -55,7 +55,12 @@ export function bookmarkDestination(
   }
   if (pathname === '/settings' && (view === 'account' || (view === 'advanced' && hash === '#experimental-features')))
     return '/account' + hash
-  if (pathname === adminPath('providers/allowances')) return adminPath('allowances') + search + hash
+  if (pathname === '/allowances' || adminResource(pathname) === '/allowances') {
+    const id = searchParams.get('provider')
+    if (id && id !== '.' && id !== '..') return adminPath(`providers/${encodeURIComponent(id)}?view=allowance`) + hash
+    if (pathname !== adminPath('allowances')) return adminPath('allowances') + search + hash
+    return
+  }
   const destination = adminPath(pathname.slice(1))
   if (!adminResource(destination)) return
   if (pathname.startsWith('/providers/') && searchParams.has('sync')) {

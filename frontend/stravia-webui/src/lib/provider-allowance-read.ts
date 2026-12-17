@@ -76,8 +76,6 @@ export type ProviderAllowanceResetControllerOutcome =
 interface ProviderAllowanceReadDeps {
   client: QueryClient
   api: ProviderAllowanceReadApi
-  /** List and connection views observe the batch cache only, never join per-target background reads. */
-  passive?: boolean
   onSnapshot?: (snapshot: ProviderAllowanceReadSnapshot) => void
   now?: () => number
   storage?: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>
@@ -129,6 +127,7 @@ export class ProviderAllowanceReadController {
   #metadataEpoch = 0
   #refreshingAll = false
   #started = false
+  #view?: 'overview' | 'provider'
   #disposed = false
   #updatingQueries = false
 
@@ -265,19 +264,34 @@ export class ProviderAllowanceReadController {
     }
   }
 
-  start(): void {
-    if (this.#started || this.#disposed) return
-    this.#started = true
-    if (!this.#deps.passive) this.#providers.setOptions({ ...this.#providers.options, enabled: true })
-    this.#targets.setOptions({ ...this.#targets.options, enabled: true })
-    this.#providers.subscribe(() => this.#changed())
-    this.#targets.subscribe(() => this.#changed())
+  /** 挂载当前路由；供应商页自行观察连接列表，只被动读取额度批次。 */
+  start(view: 'overview' | 'provider' = 'overview'): void {
+    if (this.#disposed || this.#view === view) return
+    this.#view = view
+    this.#providers.setOptions({ ...this.#providers.options, enabled: view === 'overview' })
+    if (!this.#started) {
+      this.#started = true
+      this.#targets.setOptions({ ...this.#targets.options, enabled: true })
+      this.#providers.subscribe(() => this.#changed())
+      this.#targets.subscribe(() => this.#changed())
+    }
+    this.#changed()
+  }
+
+  /** 离开页面不丢弃正在提交的操作或失败证据；最后一次写回结束即停止轮询。 */
+  stop(): void {
+    this.#view = undefined
     this.#changed()
   }
 
   dispose(): void {
     if (this.#disposed) return
     this.#disposed = true
+    this.#detach()
+  }
+
+  #detach(): void {
+    this.#started = false
     this.#providers.destroy()
     this.#targets.destroy()
     for (const observer of this.#snapshots.values()) observer.destroy()
@@ -505,10 +519,10 @@ export class ProviderAllowanceReadController {
       if (!this.#disposed) this.#guardErrors.set(id, error)
     } finally {
       this.#savingGuards.delete(id)
+      // 先登记后续读取，再通知视图，避免离页时在写入与回读之间释放观察器。
+      if (!this.#disposed && (confirmed || interruptedGuardRead)) void this.#finishGuardRefresh(id, epoch)
       this.#changed()
     }
-    // 失败写入没有改变已确认守护；恢复它打断的那次读取，不对普通保存失败额外读上游。
-    if (confirmed || interruptedGuardRead) void this.#finishGuardRefresh(id, epoch)
   }
 
   async #finishGuardRefresh(id: string, epoch: number): Promise<void> {
@@ -596,6 +610,17 @@ export class ProviderAllowanceReadController {
 
   #changed(): void {
     if (this.#disposed || !this.#started || this.#updatingQueries) return
+    if (
+      !this.#view &&
+      !this.#refreshingAll &&
+      !this.#refreshingProviders.size &&
+      !this.#savingGuards.size &&
+      !this.#resettingProviders.size &&
+      !this.#guardReadEpochs.size
+    ) {
+      this.#detach()
+      return
+    }
     this.#updatingQueries = true
     try {
       const targets = this.#targets.getCurrentResult().data ?? []
@@ -628,7 +653,7 @@ export class ProviderAllowanceReadController {
         const held = 'account_hold' in target ? target.account_hold : target.snapshot?.account_hold
         // 仅等待健康账号正在进行的后台刷新；账号需要验证时，只在用户操作后重试。
         const enabled =
-          !this.#deps.passive &&
+          this.#view === 'overview' &&
           !this.#providers.getCurrentResult().isPending &&
           !invalid &&
           !held &&

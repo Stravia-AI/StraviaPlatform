@@ -1064,7 +1064,7 @@ test.describe('provider allowance navigation', () => {
     await expect(page.getByText(/已刷新 OpenAI/)).toHaveCount(0)
   })
 
-  test('compares targets and manages account windows without switching views', async ({ page }) => {
+  test('opens account controls from a card and preserves the overview sort on return', async ({ page }) => {
     const actions: string[] = []
     page.on('request', (request) => {
       if (request.url().includes('/provider-allowances/')) actions.push(request.method())
@@ -1127,23 +1127,18 @@ test.describe('provider allowance navigation', () => {
     await expect.poll(() => actions).toEqual(['POST', 'POST', 'POST', 'POST'])
     await expect(cards.last()).toContainText('本次刷新失败，当前显示上次成功结果。')
     await expect(page.getByText('已刷新全部供应商额度。')).toHaveCount(0)
+    await expect(cards.first().getByRole('switch')).toHaveCount(0)
     await cards
       .first()
-      .getByRole('button', { name: /额度详情/ })
+      .getByRole('link', { name: /额度详情/ })
       .click()
-    const sheet = page.getByRole('dialog', { name: 'Anthropic · Claude Code Pro 额度详情' })
-    await expect(sheet).toBeVisible()
-    await expect(sheet.getByRole('switch')).toHaveCount(2)
-    await expect(page.getByTestId('allowance-provider-anthropic').locator('[role="switch"]')).toHaveCount(0)
-    await capture(page, 'state-quota-matrix')
-    await (await allowanceMenuItem(sheet)).click()
     await expect(page).toHaveURL('/admin/providers/anthropic?view=allowance')
+    await expect(page.getByRole('dialog')).toHaveCount(0)
     await expect(page.getByRole('heading', { name: '账户额度' })).toBeVisible()
+    await expect(page.getByRole('region', { name: '额度明细' }).getByRole('switch')).toHaveCount(2)
+    await capture(page, 'state-quota-matrix')
     await page.goBack()
-    await expect(sheet).toBeVisible()
-    await expect(sheet.getByRole('switch')).toHaveCount(2)
-    await page.keyboard.press('Escape')
-    await expect(sheet).toHaveCount(0)
+    await expect(page).toHaveURL('/admin/allowances')
     await expect(page.getByRole('combobox', { name: '名称' })).toBeVisible()
     await expect(cards.first()).toContainText('Anthropic')
   })
@@ -1164,7 +1159,7 @@ test.describe('provider allowance navigation', () => {
     await expect(weeklyItem).toHaveAttribute('id', targetId!)
     await expect(weeklyItem).toBeFocused()
     await expect(page.getByRole('dialog')).toHaveCount(0)
-    await expect(page.getByRole('button', { name: /Anthropic.*额度详情/ })).toHaveAttribute('aria-expanded', 'false')
+    await expect(page).toHaveURL('/admin/allowances')
   })
   test('provider details keep a disabled guard and prefer reported utilization to opaque quantities', async ({
     page,
@@ -1182,7 +1177,7 @@ test.describe('provider allowance navigation', () => {
     await expect(main.getByText('Shared quota', { exact: true })).toBeVisible()
     await expect(main).toContainText('剩余 50%')
     await expect(main.getByText('每周窗口（已禁用）')).toBeVisible()
-    await expect(main.getByText('耗尽时暂停此供应商', { exact: true })).toBeVisible()
+    await expect(main.getByRole('switch', { name: /每周窗口（已禁用）耗尽时暂停此供应商/ })).toBeChecked()
     await expect(main.getByRole('progressbar', { name: /每周窗口/ })).toHaveCount(0)
   })
   test('a model outage does not change the healthy account window on the same connection', async ({ page }) => {
@@ -1239,26 +1234,19 @@ test.describe('provider allowance navigation', () => {
     await expect(global.getByRole('link')).toHaveCount(3)
     await expect(global.getByRole('link', { name: /OpenAI.*旧数据/ })).toHaveAttribute(
       'href',
-      '/admin/allowances?provider=openai',
+      '/admin/providers/openai?view=allowance',
     )
     await expect(global.getByRole('link', { name: /Anthropic.*预计耗尽/ })).toHaveAttribute(
       'href',
-      '/admin/allowances?provider=anthropic',
+      '/admin/providers/anthropic?view=allowance',
     )
     await expect(global).not.toContainText('DeepSeek')
     await expect(global).not.toContainText('Local Ollama')
     await global.getByRole('link', { name: /Google Gemini.*gemini-3-pro.*模型已耗尽/ }).click()
-    await expect(page).toHaveURL('/admin/allowances?provider=google')
-    const sheet = page.getByRole('dialog', { name: 'Google Gemini 额度详情' })
-    await expect(sheet).toBeVisible()
-    await expect(sheet.getByRole('button', { name: '展开 Google Gemini 的模型额度' })).toBeVisible()
-    await page.keyboard.press('Escape')
-    await expect(sheet).toHaveCount(0)
-    const cards = page.getByRole('list', { name: '额度卡片' })
-    await expect(cards).toContainText('Google Gemini')
-    await expect(cards).not.toContainText('Anthropic')
+    await expect(page).toHaveURL('/admin/providers/google?view=allowance')
+    await expect(page.getByRole('dialog')).toHaveCount(0)
     await expect(page.getByRole('heading', { name: /账户额度/ })).toHaveCount(0)
-    await (await allowanceMenuItem(cards)).click()
+    await expect(page.getByRole('main')).toContainText('gemini-3-pro')
     await expect(page.getByRole('heading', { name: '模型额度' })).toBeVisible()
   })
   test('shows only current connection risks and preserves eligibility across history', async ({ page }) => {
