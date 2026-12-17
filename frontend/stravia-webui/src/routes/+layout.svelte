@@ -7,6 +7,7 @@ import { page } from '$app/state'
 import { QueryClient, QueryClientProvider } from '@tanstack/svelte-query'
 import { mode, ModeWatcher } from 'mode-watcher'
 import { appearance } from '#lib/appearance.svelte.js'
+import { personalSettings } from '#lib/personal-settings.svelte.js'
 import { onMount, untrack } from 'svelte'
 import type { Component, Snippet } from 'svelte'
 import '../app.css'
@@ -141,6 +142,10 @@ const updates = new ProductUpdateCoordinator(admin.updates, browser && isTauri ?
 
 setProductUpdateCoordinator(updates)
 
+$effect(() => {
+  if (updatesReady) return personalSettings.connect()
+})
+
 // 登录页与初始化页不会触发更新查询；登录后通过 SPA 跳转离开公开鉴权页时再加载本地状态并触发自动检查。
 $effect(() => {
   if (!updatesReady) return
@@ -272,6 +277,7 @@ onMount(() => {
 
         return false
       }
+      if (state.authenticated) await personalSettings.refresh()
     } catch (cause) {
       if (desktop) {
         failDesktopStartup('session', 'frontend_auth_bootstrap_failed')
@@ -348,10 +354,7 @@ onMount(() => {
 })
 </script>
 
-<svelte:window
-  onstorage={(event: StorageEvent) => appearance.sync(event)}
-  onpagehide={() => void chats.stopAll()}
-  onbeforeunload={() => void chats.stopAll()} />
+<svelte:window onpagehide={() => void chats.stopAll()} onbeforeunload={() => void chats.stopAll()} />
 
 <ModeWatcher defaultMode="system" modeStorageKey="stravia-theme" disableHeadScriptInjection synchronousModeChanges />
 

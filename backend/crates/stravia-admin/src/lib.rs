@@ -13,6 +13,7 @@ use stravia_core::auth::types::{
 };
 use stravia_core::db::models::*;
 
+pub mod account_preferences;
 mod api_keys;
 mod auth_data;
 mod connect_clients;

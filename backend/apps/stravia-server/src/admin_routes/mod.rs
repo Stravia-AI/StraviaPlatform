@@ -32,6 +32,7 @@ use stravia_web_search::WebSearchConfig;
 use crate::oauth_callback::OAuthCallbackManager;
 use stravia_core::db::models::*;
 
+mod account_preferences;
 mod connect_clients;
 mod money;
 mod performance;
@@ -622,6 +623,7 @@ fn create_router_inner(
         .route("/updates/check", post(check_updates))
         .route("/updates/channel", put(set_update_channel))
         .route("/updates/skipped-version", put(set_skipped_update_version))
+        .merge(account_preferences::routes())
         .route("/settings/outbound-proxy/system", get(get_system_proxy))
         .route("/settings/outbound-proxy/probe", post(probe_outbound_proxy))
         .route("/settings/{key}", get(get_setting).put(set_setting))

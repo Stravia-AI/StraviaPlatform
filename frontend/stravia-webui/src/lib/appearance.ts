@@ -1,7 +1,6 @@
 /** 选项顺序也是键盘浏览顺序；首项是缺失或非法偏好使用的默认值。 */
 export const palettes = ['steel', 'sky', 'teal', 'emerald', 'amber', 'coral', 'rose', 'iris'] as const
 export const builtinBackgrounds = ['none', 'winter'] as const
-export const backgrounds = ['none', 'winter', 'custom'] as const
 
 /** 允许上传的自定义背景图片 MIME 类型；不接收 SVG，避免内联脚本风险。 */
 export const CUSTOM_BACKGROUND_FORMATS = ['image/png', 'image/jpeg', 'image/webp'] as const
@@ -18,7 +17,7 @@ export type Palette = (typeof palettes)[number]
 /** 内置工作区背景标识。 */
 export type BuiltinBackground = (typeof builtinBackgrounds)[number]
 /** 本机工作区背景，不替换原生窗口材质。 */
-export type Background = (typeof backgrounds)[number]
+export type Background = BuiltinBackground | 'custom'
 export type CustomBackgroundValidationError = 'empty' | 'unsupported_format' | 'too_large'
 
 /** 仅接收本机保存的完整配色标识，未知值回到钢蓝。 */
@@ -28,7 +27,8 @@ export function parsePalette(value: string | null | undefined): Palette {
 
 /** 仅接收受控背景标识，不把外部地址或 CSS 片段传入界面。 */
 export function parseBackground(value: string | null | undefined): Background {
-  return backgrounds.find((item) => item === value) ?? backgrounds[0]
+  if (value === 'custom') return value
+  return builtinBackgrounds.find((item) => item === value) ?? builtinBackgrounds[0]
 }
 
 /** 校验上传文件类型与体积；通过返回 `null`。 */

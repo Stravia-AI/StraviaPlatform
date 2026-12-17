@@ -1,11 +1,18 @@
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import { expect, test, type Request } from '@playwright/test'
+import { expect, test as base, type Page, type Request } from '@playwright/test'
 
-import { prepareApp } from './prepare-app'
+import { prepareApp, type PreferenceStore } from './prepare-app'
 
-test.beforeEach(async ({ page }) => {
-  await prepareApp(page)
+const test = base.extend<{ preferences: PreferenceStore }>({
+  preferences: [
+    async ({ page }, use) => {
+      const preferences: PreferenceStore = new Map()
+      await prepareApp(page, { preferences })
+      await use(preferences)
+    },
+    { auto: true },
+  ],
 })
 
 test('saved paper and system mode match before and after the SPA loads', async ({ page }) => {
@@ -82,6 +89,8 @@ test('unknown preferences fall back and changes from other windows apply without
   })
   await expect(page.getByRole('radio', { name: 'Iris' })).toBeChecked()
   await expect(page.getByRole('radio', { name: 'Winter' })).toBeChecked()
+  await peer.evaluate(() => localStorage.setItem('stravia-background', 'custom'))
+  await expect(page.getByRole('radio', { name: 'None', exact: true })).toBeChecked()
   await peer.evaluate(() => {
     localStorage.removeItem('stravia-palette')
     localStorage.setItem('stravia-background', 'solid')
@@ -254,7 +263,197 @@ const secondWallpaper = readFileSync(
   fileURLToPath(new URL('../src/assets/backgrounds/winter-mobile-dark.webp', import.meta.url)),
 )
 
-test('custom background upload persists across reload, supports replace and remove, and rejects invalid files', async ({
+async function savePalette(page: Page, label: string, palette: string) {
+  const saved = page.waitForResponse(
+    (response) =>
+      response.url().endsWith('/account/preferences') &&
+      response.request().method() === 'PUT' &&
+      response.request().postDataJSON().palette === palette,
+  )
+  await page.locator('#appearance').getByRole('radio', { name: label }).click()
+  expect((await saved).ok()).toBe(true)
+}
+
+test('a clean browser restores preferences on login, syncs on focus and isolates the next admin', async ({
+  page,
+  preferences,
+  browser,
+  baseURL,
+}) => {
+  await page.goto('/account')
+  const panel = page.locator('#appearance')
+  await panel.getByRole('radio', { name: 'Dark' }).click()
+  await panel.getByRole('radio', { name: 'Sky' }).click()
+  await page.locator('#experimental-features-enabled').click()
+  await panel
+    .locator('input[type=file]')
+    .setInputFiles({ name: 'lake.webp', mimeType: 'image/webp', buffer: firstWallpaper })
+  const editor = page.getByRole('dialog', { name: 'Adjust background' })
+  await editor.getByRole('textbox').fill('Evening lake')
+  await editor.getByRole('radio', { name: 'Left', exact: true }).click()
+  await editor.getByRole('slider', { name: 'Side highlight' }).press('ArrowLeft')
+  await editor.getByRole('button', { name: 'Save' }).click()
+  await expect(panel.getByRole('radio', { name: 'Evening lake' })).toBeChecked()
+  await panel.getByRole('radio', { name: '简体中文' }).click()
+  await expect.poll(() => preferences.get('playwright-admin')?.locale).toBe('zh-CN')
+
+  const device = await browser.newContext({ baseURL, locale: 'en-US' })
+  try {
+    const other = await device.newPage()
+    await prepareApp(other, { preferences, signedOut: true, seedBrowser: false })
+    const menu = other.getByRole('button', { name: /^(Personal menu|个人菜单)$/ })
+    async function signIn(username: string) {
+      await other.locator('#admin-username').fill(username)
+      await other.locator('input[autocomplete="current-password"]').fill('test-only-password')
+      await other.locator('button[type="submit"]').click()
+      await menu.click()
+      await other.getByRole('menuitem', { name: /^(Personal settings|个人设置)$/ }).click()
+      await expect(other.getByRole('main').getByText(username, { exact: true })).toBeVisible()
+    }
+    await other.goto('/login')
+    await expect(other.locator('html')).toHaveAttribute('lang', 'en-US')
+    await signIn('playwright-admin')
+    const restored = other.locator('#appearance')
+    for (const name of ['深色', '晴蓝', '简体中文', 'Evening lake']) {
+      await expect(restored.getByRole('radio', { name, exact: true })).toBeChecked()
+    }
+    await expect(other.locator('#experimental-features-enabled')).toHaveAttribute('aria-checked', 'true')
+    const preview = restored.locator('[data-scene="custom"] img')
+    const bytes = await preview.evaluate(async (image: HTMLImageElement) => {
+      await image.decode()
+      const blob = await (await fetch(image.src)).blob()
+      const { promise, resolve, reject } = Promise.withResolvers<string>()
+      const reader = new FileReader()
+      reader.onload = () => resolve(reader.result as string)
+      reader.onerror = () => reject(reader.error)
+      reader.readAsDataURL(blob)
+      return promise
+    })
+    const uploaded = preferences.get('playwright-admin')!.image!
+    expect(bytes).toBe(`data:${uploaded.mime};base64,${uploaded.data}`)
+    await restored.getByRole('radio', { name: 'Evening lake' }).click()
+    const adjusted = other.getByRole('dialog', { name: '调整背景' })
+    await expect(adjusted.getByRole('radio', { name: '靠左' })).toBeChecked()
+    await expect(adjusted.getByRole('slider', { name: '留白区域高亮' })).toHaveAttribute('aria-valuenow', '95')
+    await adjusted.getByRole('button', { name: '取消' }).click()
+
+    await panel.getByRole('radio', { name: 'Evening lake' }).click()
+    const edit = page.getByRole('dialog', { name: '调整背景' })
+    await edit.getByRole('textbox').fill('Sunset')
+    await edit.getByRole('button', { name: '保存', exact: true }).click()
+    await expect(panel.getByRole('radio', { name: 'Sunset' })).toBeChecked()
+    await savePalette(page, '鸢尾', 'iris')
+    const timeOrigin = await other.evaluate(() => {
+      window.dispatchEvent(new Event('focus'))
+      return performance.timeOrigin
+    })
+    await expect(restored.getByRole('radio', { name: '鸢尾' })).toBeChecked()
+    await expect(restored.getByRole('radio', { name: 'Sunset' })).toBeChecked()
+    expect(await other.evaluate(() => performance.timeOrigin)).toBe(timeOrigin)
+
+    await menu.click()
+    await other.getByRole('menuitem', { name: '退出登录' }).click()
+    await expect(other).toHaveURL(/\/login$/)
+    await signIn('another-admin')
+    await expect(restored.getByRole('button', { name: /^(Upload image|上传图片)$/ })).toBeVisible()
+    await expect(preview).toHaveCount(0)
+    await expect(other.locator('html')).toHaveAttribute('data-background', 'none')
+    await expect(other.locator('#experimental-features-enabled')).toHaveAttribute('aria-checked', 'false')
+    expect(preferences.get('another-admin')?.image).toBeFalsy()
+  } finally {
+    await device.close()
+  }
+})
+
+test('no idle polling; reconnect and returning to a visible page pull changed preferences', async ({
+  page,
+  preferences,
+}) => {
+  await page.clock.install()
+  let reads = 0
+  page.on('request', (request) => {
+    if (request.method() === 'GET' && request.url().endsWith('/account/preferences')) reads++
+  })
+  await page.goto('/account')
+  await savePalette(page, 'Sky', 'sky')
+  const account = preferences.get('playwright-admin')!
+  const initial = reads
+  account.palette = 'iris'
+  await page.clock.fastForward(60_000)
+  await expect(page.getByRole('radio', { name: 'Sky' })).toBeChecked()
+  expect(reads).toBe(initial)
+  await page.evaluate(() => window.dispatchEvent(new Event('online')))
+  await expect(page.getByRole('radio', { name: 'Iris' })).toBeChecked()
+  account.experimental = true
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+  await expect(page.locator('#experimental-features-enabled')).toHaveAttribute('aria-checked', 'true')
+})
+
+test('a stalled image download does not block other account preferences', async ({ page, preferences }) => {
+  preferences.set('playwright-admin', {
+    theme: 'dark',
+    palette: 'iris',
+    background: 'winter',
+    experimental: true,
+    locale: 'en-US',
+    custom: { name: 'Lake', revision: 'v1', position: 0, highlight: 100 },
+    image: null,
+  })
+  const download = Promise.withResolvers<void>()
+  await page.route('**/api/v1/account/preferences/background', async (route) => {
+    await download.promise
+    await route.fulfill({ status: 500, json: { error: 'Unavailable' } })
+  })
+  await page.goto('/account', { waitUntil: 'domcontentloaded' })
+  try {
+    await expect(page.getByRole('radio', { name: 'Winter' })).toBeChecked()
+    await expect(page.getByRole('radio', { name: 'Iris' })).toBeChecked()
+    await savePalette(page, 'Sky', 'sky')
+  } finally {
+    download.resolve()
+  }
+  await expect(page.getByText('Could not sync your preferences')).toBeVisible()
+  await expect(page.getByRole('radio', { name: 'Sky' })).toBeChecked()
+})
+
+test('a failed palette change restores the last saved choice and shows a retry message', async ({ page }) => {
+  await page.goto('/account')
+  const panel = page.locator('#appearance')
+  await savePalette(page, 'Sky', 'sky')
+  await page.route('**/api/v1/account/preferences', (route) => {
+    if (route.request().method() === 'PUT') {
+      return route.fulfill({ status: 500, json: { error: 'Storage unavailable' } })
+    }
+    return route.fallback()
+  })
+  await panel.getByRole('radio', { name: 'Iris' }).click()
+  await expect(page.locator('[data-sonner-toast]')).toContainText('Could not save your preferences. Try again.')
+  await expect(panel.getByRole('radio', { name: 'Sky' })).toBeChecked()
+  await expect(page.locator('html')).toHaveAttribute('data-palette', 'sky')
+})
+
+test('a rejected image upload reports the account failure and leaves the previous choice selected', async ({
+  page,
+}) => {
+  await page.goto('/account')
+  const panel = page.locator('#appearance')
+  await panel.getByRole('radio', { name: 'Winter' }).click()
+  await page.route('**/api/v1/account/preferences', (route) => {
+    const request = route.request()
+    if (request.method() === 'PUT' && request.postDataJSON().custom) {
+      return route.fulfill({ status: 500, json: { error: 'Storage unavailable' } })
+    }
+    return route.fallback()
+  })
+  await panel
+    .locator('input[type=file]')
+    .setInputFiles({ name: 'lake.webp', mimeType: 'image/webp', buffer: firstWallpaper })
+  await expect(panel.getByRole('alert')).toHaveText('Could not save the background image to your account.')
+  await expect(panel.getByRole('radio', { name: 'Winter' })).toBeChecked()
+  await expect(panel.getByRole('button', { name: 'Upload image' })).toBeVisible()
+})
+
+test('custom backgrounds keep the chosen name across replacement, support removal and reject invalid input', async ({
   page,
 }) => {
   await page.setViewportSize({ width: 390, height: 844 })
@@ -263,6 +462,8 @@ test('custom background upload persists across reload, supports replace and remo
   const root = page.locator('html')
   const wallpaper = page.locator('main.shell-wallpaper')
   const fileInput = panel.locator('input[type="file"]')
+  const editor = page.getByRole('dialog', { name: 'Adjust background' })
+  const name = editor.getByRole('textbox', { name: 'Background name' })
 
   await expect(panel.getByRole('button', { name: 'Upload image' })).toBeVisible()
   await fileInput.setInputFiles({
@@ -275,17 +476,21 @@ test('custom background upload persists across reload, supports replace and remo
 
   await fileInput.setInputFiles({ name: 'corrupt.png', mimeType: 'image/png', buffer: Buffer.from('not-a-png') })
   await expect(panel.getByRole('alert')).toContainText('Could not read that image')
+  await expect(editor).toBeHidden()
   await expect(root).toHaveAttribute('data-background', 'none')
 
   await fileInput.setInputFiles({ name: 'scene.webp', mimeType: 'image/webp', buffer: firstWallpaper })
-  const customRadio = panel.getByRole('radio', { name: 'Custom', exact: true })
+  await expect(name).toHaveValue('scene')
+  await editor.getByRole('button', { name: 'Cancel' }).click()
+  const customRadio = panel.getByRole('radio', { name: 'scene', exact: true })
   await expect(customRadio).toBeChecked()
+  await expect(panel.getByRole('button', { name: 'Upload image' })).toHaveCount(0)
   await expect(root).toHaveAttribute('data-background', 'custom')
   await expect.poll(() => wallpaper.evaluate((el) => getComputedStyle(el).backgroundImage)).toContain('blob:')
   expect(await panel.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true)
 
   await page.reload()
-  await expect(panel.getByRole('radio', { name: 'Custom', exact: true })).toBeChecked()
+  await expect(customRadio).toBeChecked()
   await expect(root).toHaveAttribute('data-background', 'custom')
   await expect.poll(() => wallpaper.evaluate((el) => getComputedStyle(el).backgroundImage)).toContain('blob:')
   const reloadedBlobUrl = await root.evaluate((el) => el.style.getPropertyValue('--custom-scene'))
@@ -293,22 +498,185 @@ test('custom background upload persists across reload, supports replace and remo
     .locator('[data-scene="custom"] img')
     .evaluate((image: HTMLImageElement) => image.decode().then(() => [image.naturalWidth, image.naturalHeight]))
 
-  await fileInput.setInputFiles({ name: 'scene-2.webp', mimeType: 'image/webp', buffer: secondWallpaper })
+  await expect(editor).toBeHidden()
+  await customRadio.click()
+  await expect(name).toHaveValue('scene')
+  await name.fill('   ')
+  await expect(editor.getByRole('button', { name: 'Save' })).toBeDisabled()
+  await name.fill('  Evening lake  ')
+  await name.press('Enter')
+  const renamed = panel.getByRole('radio', { name: 'Evening lake', exact: true })
+  await expect(renamed).toBeChecked()
+  await renamed.click()
+  await name.fill('Discarded')
+  await editor.getByRole('button', { name: 'Cancel' }).click()
+  await renamed.click()
+  await expect(name).toHaveValue('Evening lake')
+  const chooser = page.waitForEvent('filechooser')
+  await editor.getByRole('button', { name: 'Replace image' }).click()
+  await (await chooser).setFiles({ name: 'scene-2.webp', mimeType: 'image/webp', buffer: secondWallpaper })
+  await expect(name).toHaveValue('Evening lake')
+  await editor.getByRole('button', { name: 'Save' }).click()
   await expect.poll(() => root.evaluate((el) => el.style.getPropertyValue('--custom-scene'))).not.toBe(reloadedBlobUrl)
-  await expect(panel.getByRole('radio', { name: 'Custom', exact: true })).toBeChecked()
+  await expect(customRadio).toHaveCount(0)
 
   await page.reload()
-  await expect(panel.getByRole('radio', { name: 'Custom', exact: true })).toBeChecked()
+  await expect(renamed).toBeChecked()
+  await expect(panel.locator('input[name="background"]')).toHaveCount(3)
+  await expect(panel.getByRole('button', { name: 'Upload image' })).toHaveCount(0)
   const replacedNaturalSize = await panel
     .locator('[data-scene="custom"] img')
     .evaluate((image: HTMLImageElement) => image.decode().then(() => [image.naturalWidth, image.naturalHeight]))
   expect(replacedNaturalSize).not.toEqual(firstNaturalSize)
 
-  await panel.getByRole('button', { name: 'Remove', exact: true }).click()
+  await renamed.hover()
+  await panel.getByRole('button', { name: 'Remove: Evening lake' }).click()
+  await expect(page.getByRole('alertdialog')).toContainText(
+    'This removes “Evening lake” from your account. The original file won’t change.',
+  )
+  await page.getByRole('alertdialog').getByRole('button', { name: 'Remove' }).click()
   await expect(panel.getByRole('radio', { name: 'None', exact: true })).toBeChecked()
   await expect(panel.getByRole('button', { name: 'Upload image' })).toBeVisible()
   await expect(root).toHaveAttribute('data-background', 'none')
   await expect.poll(() => root.evaluate((el) => el.style.getPropertyValue('--custom-scene'))).toBe('')
+})
+
+test('one custom slot syncs framing and deletion without replacing the selected built-in background', async ({
+  page,
+  context,
+  preferences,
+}) => {
+  await page.setViewportSize({ width: 1600, height: 950 })
+  await page.goto('/account')
+  const peer = await context.newPage()
+  await prepareApp(peer, { preferences })
+  await peer.goto('/account')
+  const panel = page.locator('#appearance')
+  const custom = panel.getByRole('radio', { name: 'lake' })
+  const none = panel.getByRole('radio', { name: 'None', exact: true })
+  const upload = panel.getByRole('button', { name: 'Upload image' })
+  const editor = page.getByRole('dialog', { name: 'Adjust background' })
+  const offset = () =>
+    page.locator('main.shell-wallpaper').evaluate((main) => {
+      const outer = main.getBoundingClientRect()
+      const inner = main.firstElementChild!.getBoundingClientRect()
+      return Math.round(inner.left + inner.right - outer.left - outer.right)
+    })
+  const chooser = page.waitForEvent('filechooser')
+  await upload.click()
+  await (await chooser).setFiles({ name: 'lake.webp', mimeType: 'image/webp', buffer: firstWallpaper })
+  await expect(editor.getByRole('textbox', { name: 'Background name' })).toHaveValue('lake')
+  await editor.getByRole('button', { name: 'Save' }).click()
+  await expect(custom).toBeChecked()
+  await expect(peer.getByRole('radio', { name: 'lake' })).toBeChecked()
+  await expect(peer.getByRole('dialog', { name: 'Adjust background' })).toBeHidden()
+  await expect(peer.getByRole('button', { name: 'Upload image' })).toHaveCount(0)
+  const adjust = panel.getByRole('button', { name: 'Adjust background: lake' })
+  await page.mouse.move(0, 0)
+  await expect(adjust).toHaveCSS('pointer-events', 'none')
+  await custom.press('Tab')
+  await expect(adjust).toBeFocused()
+  await expect(adjust).toHaveCSS('pointer-events', 'auto')
+  await adjust.press('Enter')
+  await editor.getByRole('radio', { name: 'Left', exact: true }).click()
+  await editor.getByRole('slider', { name: 'Side highlight' }).press('ArrowLeft')
+  await editor.getByRole('button', { name: 'Save' }).click()
+  await expect.poll(offset).toBeLessThan(-150)
+  await none.click()
+  await expect.poll(offset).toBe(0)
+  await expect(upload).toHaveCount(0)
+  await custom.click()
+  await expect.poll(offset).toBeLessThan(-150)
+  await custom.click()
+  await editor.getByRole('radio', { name: 'Right', exact: true }).click()
+  await editor.getByRole('button', { name: 'Save' }).click()
+  await expect.poll(offset).toBeGreaterThan(150)
+  await page.reload()
+  await expect(custom).toBeChecked()
+  await expect.poll(offset).toBeGreaterThan(150)
+  await custom.click()
+  await expect(editor.getByRole('slider', { name: 'Side highlight' })).toHaveAttribute('aria-valuenow', '95')
+  await editor.getByRole('radio', { name: 'Center', exact: true }).click()
+  await editor.getByRole('button', { name: 'Cancel' }).click()
+  await expect.poll(offset).toBeGreaterThan(150)
+  await page.setViewportSize({ width: 320, height: 740 })
+  await expect.poll(offset).toBe(0)
+  expect(await panel.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true)
+  await custom.click()
+  await expect(editor.getByRole('textbox', { name: 'Background name' })).toHaveValue('lake')
+  expect(await editor.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true)
+  await editor.getByRole('button', { name: 'Cancel' }).click()
+  const winter = panel.getByRole('radio', { name: 'Winter' })
+  await winter.click()
+  await expect(peer.getByRole('radio', { name: 'Winter' })).toBeChecked()
+  await peer.getByRole('radio', { name: 'lake' }).hover()
+  await peer.getByRole('button', { name: 'Adjust background: lake' }).click()
+  const staleEditor = peer.getByRole('dialog', { name: 'Adjust background' })
+  await staleEditor.getByRole('textbox').fill('Stale name')
+  const remove = panel.getByRole('button', { name: 'Remove: lake' })
+  const confirm = page.getByRole('alertdialog')
+  await page.mouse.move(0, 0)
+  await expect(remove).toHaveCSS('pointer-events', 'none')
+  await custom.hover()
+  await remove.click()
+  await confirm.getByRole('button', { name: 'Cancel' }).click()
+  await expect(custom).not.toBeChecked()
+  await custom.hover()
+  await remove.click()
+  await confirm.getByRole('button', { name: 'Remove' }).click()
+  await expect(custom).toHaveCount(0)
+  await expect(winter).toBeChecked()
+  await expect(upload).toBeVisible()
+  await panel
+    .locator('input[type=file]')
+    .setInputFiles({ name: 'mountain.webp', mimeType: 'image/webp', buffer: secondWallpaper })
+  await expect(editor.getByRole('textbox', { name: 'Background name' })).toHaveValue('mountain')
+  await editor.getByRole('button', { name: 'Cancel' }).click()
+  await expect(panel.getByRole('radio', { name: 'mountain' })).toBeChecked()
+  await staleEditor.getByRole('button', { name: 'Save' }).click()
+  await expect(staleEditor.getByRole('alert')).toBeVisible()
+  await staleEditor.getByRole('button', { name: 'Cancel' }).click()
+  await expect(peer.getByRole('radio', { name: 'mountain' })).toBeChecked()
+  await peer.reload()
+  await expect(peer.getByRole('radio', { name: 'mountain' })).toBeChecked()
+  await expect(peer.locator('input[name="background"]')).toHaveCount(3)
+})
+
+test('a legacy image stays local until saved and keeps its localized default name', async ({ page, preferences }) => {
+  await page.goto('/stravia-favicon.svg')
+  await page.evaluate(async (bytes) => {
+    const blob = await (await fetch(`data:image/webp;base64,${bytes}`)).blob()
+    const { promise, resolve, reject } = Promise.withResolvers<void>()
+    const db = indexedDB.open('stravia-appearance', 1)
+    db.onupgradeneeded = () => db.result.createObjectStore('backgrounds')
+    db.onsuccess = () => {
+      const tx = db.result.transaction('backgrounds', 'readwrite')
+      tx.objectStore('backgrounds').put(blob, 'custom')
+      tx.oncomplete = () => {
+        db.result.close()
+        resolve()
+      }
+      tx.onabort = () => reject(tx.error)
+    }
+    db.onerror = () => reject(db.error)
+    await promise
+    localStorage.setItem('stravia-background', 'custom')
+  }, firstWallpaper.toString('base64'))
+  await page.goto('/account')
+  const old = page.getByRole('radio', { name: 'Custom', exact: true })
+  await expect(old).toBeChecked()
+  await expect(page.getByRole('button', { name: 'Upload image' })).toHaveCount(0)
+  await expect(page.locator('#appearance input[type=file]')).toHaveCount(0)
+  await old.click()
+  const editor = page.getByRole('dialog', { name: 'Adjust background' })
+  await editor.getByRole('radio', { name: 'Right', exact: true }).click()
+  expect(preferences.get('playwright-admin')?.image).toBeFalsy()
+  await editor.getByRole('button', { name: 'Save' }).click()
+  await expect
+    .poll(() => preferences.get('playwright-admin')?.image)
+    .toEqual({ mime: 'image/webp', data: firstWallpaper.toString('base64') })
+  await page.getByRole('radio', { name: '简体中文' }).click()
+  await expect(page.getByRole('radio', { name: '自定义', exact: true })).toBeChecked()
 })
 
 test('keyboard focus on a primary action has a solid contrasting outline', async ({ page }) => {

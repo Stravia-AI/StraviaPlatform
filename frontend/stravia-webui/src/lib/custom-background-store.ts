@@ -10,6 +10,18 @@ const DATABASE_VERSION = 1
 const BACKGROUNDS_STORE = 'backgrounds'
 const CUSTOM_BACKGROUND_KEY = 'custom'
 
+/** 同源窗口的图片变更通知，也是旧版裸 Blob 的版本标记。 */
+export const customBackgroundRevKey = 'stravia-custom-background-rev'
+
+/** 每个账号一张自定义图。position 为内容左右偏移（-100…100），highlight 为留白高亮百分比。 */
+export interface CustomBackground {
+  revision: string
+  name: string
+  blob: Blob
+  position: number
+  highlight: number
+}
+
 export type CustomBackgroundErrorKind = 'invalid_image' | 'storage_failed'
 
 export class CustomBackgroundError extends Error {
@@ -129,59 +141,82 @@ export async function encodeCustomBackground(file: File): Promise<Blob> {
   }
 }
 
-/** Reads the persisted custom background Blob from IndexedDB, or `null` if absent/unavailable. */
-export async function loadCustomBackground(): Promise<Blob | null> {
+/** 为本机背景生成唯一版本号，非安全上下文中也能工作。 */
+export function backgroundRevision(): string {
+  return typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `${Date.now()}-${Math.random().toString(36).slice(2)}`
+}
+
+function readBackground(value: unknown): CustomBackground | null {
+  if (!value || typeof value !== 'object') return null
+  // 旧图只在用户保存编辑时原位升级，避免配额不足导致连预览和删除都不可用。
+  if (value instanceof Blob) {
+    if (!value.size) return null
+    let revision = 'legacy:'
+    try {
+      revision += localStorage.getItem(customBackgroundRevKey) ?? ''
+    } catch {
+      // 禁止读取偏好时，仍可使用 IndexedDB 中的旧图。
+    }
+    return { revision, blob: value, name: '', position: 0, highlight: 100 }
+  }
+  const { revision, name, blob, position, highlight } = value as Partial<CustomBackground>
+  if (typeof revision !== 'string' || typeof name !== 'string' || !(blob instanceof Blob) || !blob.size) return null
+  return {
+    revision,
+    name,
+    blob,
+    position: typeof position === 'number' && Math.abs(position) <= 100 ? position : 0,
+    highlight: typeof highlight === 'number' && highlight >= 0 && highlight <= 100 ? highlight : 100,
+  }
+}
+
+/** 账号缓存与未上传的旧图分开标记。旧版单图只归属首次接管的账号，不能被第二个账号读取。 */
+export async function loadCustomBackground(
+  owner: string,
+): Promise<{ item: CustomBackground; localOnly: boolean } | null> {
   if (typeof indexedDB === 'undefined') return null
   const database = await openDatabase()
-  const { promise, resolve, reject } = Promise.withResolvers<Blob | null>()
-  const transaction = database.transaction(BACKGROUNDS_STORE, 'readonly')
-  const lookup = transaction.objectStore(BACKGROUNDS_STORE).get(CUSTOM_BACKGROUND_KEY) as IDBRequest<unknown>
-  transaction.oncomplete = () => {
+  const { promise, resolve, reject } = Promise.withResolvers<{ item: CustomBackground; localOnly: boolean } | null>()
+  const transaction = database.transaction(BACKGROUNDS_STORE, 'readwrite')
+  const store = transaction.objectStore(BACKGROUNDS_STORE)
+  const key = [CUSTOM_BACKGROUND_KEY, owner]
+  const lookup = store.get(key) as IDBRequest<unknown>
+  let cached: { item: CustomBackground; localOnly: boolean } | null = null
+  lookup.onsuccess = () => {
     const value = lookup.result
-    resolve(value instanceof Blob && value.size > 0 ? value : null)
+    const item = readBackground(value)
+    if (item && value && typeof value === 'object') {
+      cached = { item, localOnly: 'localOnly' in value && value.localOnly === true }
+      return
+    }
+    const legacy = store.get(CUSTOM_BACKGROUND_KEY)
+    legacy.onsuccess = () => {
+      const item = readBackground(legacy.result)
+      if (!item) return
+      cached = { item, localOnly: true }
+      store.put({ ...item, localOnly: true }, key)
+      store.delete(CUSTOM_BACKGROUND_KEY)
+    }
   }
+  transaction.oncomplete = () => resolve(cached)
   transaction.onabort = () =>
-    reject(new CustomBackgroundError('storage_failed', 'Appearance storage read aborted', transaction.error))
-  transaction.onerror = () =>
-    reject(new CustomBackgroundError('storage_failed', 'Appearance storage read failed', transaction.error))
+    reject(new CustomBackgroundError('storage_failed', 'Background read aborted', transaction.error))
   return promise
 }
 
-/** Persists the encoded custom background Blob in IndexedDB. */
-export async function saveCustomBackground(blob: Blob): Promise<void> {
+/** 仅缓存已提交的版本；命中时仍以账号返回的版本为准。 */
+export async function cacheCustomBackground(owner: string, next: CustomBackground | null): Promise<void> {
   const database = await openDatabase()
   const { promise, resolve, reject } = Promise.withResolvers<void>()
   const transaction = database.transaction(BACKGROUNDS_STORE, 'readwrite')
+  const store = transaction.objectStore(BACKGROUNDS_STORE)
+  const key = [CUSTOM_BACKGROUND_KEY, owner]
+  if (next) store.put(next, key)
+  else store.delete(key)
   transaction.oncomplete = () => resolve()
   transaction.onabort = () =>
-    reject(new CustomBackgroundError('storage_failed', 'Appearance storage write aborted', transaction.error))
-  transaction.onerror = () =>
-    reject(new CustomBackgroundError('storage_failed', 'Appearance storage write failed', transaction.error))
-  try {
-    transaction.objectStore(BACKGROUNDS_STORE).put(blob, CUSTOM_BACKGROUND_KEY)
-  } catch (cause) {
-    transaction.abort()
-    reject(new CustomBackgroundError('storage_failed', 'Appearance storage write threw', cause))
-  }
-  return promise
-}
-
-/** Removes any stored custom background Blob from IndexedDB. */
-export async function deleteCustomBackground(): Promise<void> {
-  if (typeof indexedDB === 'undefined') return
-  const database = await openDatabase()
-  const { promise, resolve, reject } = Promise.withResolvers<void>()
-  const transaction = database.transaction(BACKGROUNDS_STORE, 'readwrite')
-  transaction.oncomplete = () => resolve()
-  transaction.onabort = () =>
-    reject(new CustomBackgroundError('storage_failed', 'Appearance storage delete aborted', transaction.error))
-  transaction.onerror = () =>
-    reject(new CustomBackgroundError('storage_failed', 'Appearance storage delete failed', transaction.error))
-  try {
-    transaction.objectStore(BACKGROUNDS_STORE).delete(CUSTOM_BACKGROUND_KEY)
-  } catch (cause) {
-    transaction.abort()
-    reject(new CustomBackgroundError('storage_failed', 'Appearance storage delete threw', cause))
-  }
+    reject(new CustomBackgroundError('storage_failed', 'Background cache write aborted', transaction.error))
   return promise
 }

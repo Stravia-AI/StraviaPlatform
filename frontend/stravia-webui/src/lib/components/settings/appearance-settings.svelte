@@ -1,8 +1,11 @@
 <script lang="ts">
 import CheckIcon from '@lucide/svelte/icons/check'
+import SlidersHorizontalIcon from '@lucide/svelte/icons/sliders-horizontal'
 import Trash2Icon from '@lucide/svelte/icons/trash-2'
 import UploadIcon from '@lucide/svelte/icons/upload'
-import { setMode, userPrefersMode } from 'mode-watcher'
+import { userPrefersMode } from 'mode-watcher'
+import { personalSettings } from '#lib/personal-settings.svelte.js'
+import type { PreferenceValues } from '#lib/account-preferences.js'
 
 import {
   CUSTOM_BACKGROUND_FORMATS,
@@ -11,7 +14,9 @@ import {
   validateCustomBackgroundFile,
 } from '#lib/appearance.js'
 import { appearance } from '#lib/appearance.svelte.js'
-import { CustomBackgroundError } from '#lib/custom-background-store.js'
+import { CustomBackgroundError, type CustomBackground } from '#lib/custom-background-store.js'
+import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js'
+import BackgroundEditor from './background-editor.svelte'
 import { Button } from '#lib/components/ui/button/index.js'
 import * as Field from '#lib/components/ui/field/index.js'
 import { Spinner } from '#lib/components/ui/spinner/index.js'
@@ -23,7 +28,7 @@ import SettingRow from '#lib/components/setting-row.svelte'
 import SettingsSection from '#lib/components/settings/settings-section.svelte'
 import { SegmentedControl, type SegmentedControlOption } from '#lib/components/ui/segmented-control/index.js'
 
-type ThemePreference = 'system' | 'light' | 'dark'
+type ThemePreference = PreferenceValues['theme']
 
 const currentTheme = $derived<ThemePreference>(userPrefersMode.current ?? 'system')
 
@@ -51,14 +56,16 @@ const paletteLabels = {
 
 const backgroundLabels = { none: m.settings_background_none, winter: m.settings_background_winter }
 
-let fileInput: HTMLInputElement
+let fileInput = $state<HTMLInputElement>()
 let uploading = $state(false)
 let removing = $state(false)
+let editing = $state.raw<(CustomBackground & { url: string }) | null>(null)
+let deleting = $state.raw<CustomBackground | null>(null)
 let uploadError = $state('')
 
-async function selectBackgroundFile(): Promise<void> {
-  const file = fileInput.files?.[0]
-  fileInput.value = ''
+async function selectBackgroundFile(input: HTMLInputElement): Promise<void> {
+  const file = input.files?.[0]
+  input.value = ''
   if (!file || uploading || removing) return
   uploadError = ''
   if (validateCustomBackgroundFile(file) !== null) {
@@ -67,7 +74,8 @@ async function selectBackgroundFile(): Promise<void> {
   }
   uploading = true
   try {
-    await appearance.uploadCustomBackground(file)
+    await personalSettings.uploadCustomBackground(file)
+    if (appearance.background === 'custom') editing = appearance.customBackground ?? null
   } catch (cause) {
     uploadError =
       cause instanceof CustomBackgroundError && cause.kind === 'storage_failed'
@@ -79,11 +87,12 @@ async function selectBackgroundFile(): Promise<void> {
 }
 
 async function removeCustomBackground(): Promise<void> {
-  if (uploading || removing) return
+  if (!deleting || uploading || removing) return
   uploadError = ''
   removing = true
   try {
-    await appearance.removeCustomBackground()
+    await personalSettings.removeCustomBackground(deleting)
+    deleting = null
   } catch {
     uploadError = m.settings_background_storage_failed()
   } finally {
@@ -98,7 +107,7 @@ async function removeCustomBackground(): Promise<void> {
       id="theme-preference"
       options={themeOptions}
       value={currentTheme}
-      onValueChange={setMode}
+      onValueChange={(value: ThemePreference) => personalSettings.change('theme', value)}
       ariaLabel={m.settings_theme_preference()} />
   </SettingRow>
   <SettingRow title={m.settings_palette()}>
@@ -111,7 +120,7 @@ async function removeCustomBackground(): Promise<void> {
               name="palette"
               {value}
               checked={appearance.palette === value}
-              onchange={() => appearance.setPalette(value)} />
+              onchange={() => personalSettings.change('palette', value)} />
             {#if appearance.palette === value}
               <CheckIcon aria-hidden="true" class="swatch-check" />
             {/if}
@@ -121,7 +130,12 @@ async function removeCustomBackground(): Promise<void> {
       </Field.Set>
     {/snippet}
   </SettingRow>
-  <SettingRow title={m.settings_background()} layout="stacked">
+  <SettingRow
+    title={m.settings_background()}
+    description={appearance.customBackground?.localOnly
+      ? m.settings_background_local_only()
+      : m.settings_background_sync()}
+    layout="stacked">
     {#snippet children({ titleId })}
       <div class="flex min-w-0 flex-col gap-2.5">
         <Field.Set
@@ -137,7 +151,7 @@ async function removeCustomBackground(): Promise<void> {
                 {checked}
                 onchange={() => {
                   uploadError = ''
-                  appearance.setBackground(value)
+                  personalSettings.change('background', value)
                 }} />
               <span aria-hidden="true" data-scene={value} class="preview scene">
                 {#if value === 'winter'}
@@ -150,32 +164,66 @@ async function removeCustomBackground(): Promise<void> {
               {/if}
             </label>
           {/each}
-          {#if appearance.customBackgroundUrl}
+          {#if appearance.customBackground}
+            {@const item = appearance.customBackground}
             {@const checked = appearance.background === 'custom'}
-            <label class="choice">
-              <input
-                type="radio"
-                name="background"
-                value="custom"
-                {checked}
-                onchange={() => {
-                  uploadError = ''
-                  appearance.setBackground('custom')
-                }} />
-              <span aria-hidden="true" data-scene="custom" class="preview scene">
-                <img src={appearance.customBackgroundUrl} alt="" class="size-full object-cover" />
-              </span>
-              <span class="text-xs font-medium">{m.settings_background_custom()}</span>
-              {#if checked}
-                <span aria-hidden="true" class="indicator"><CheckIcon strokeWidth={3} /></span>
-              {/if}
-            </label>
+            {@const name = item.name || m.settings_background_custom()}
+            <div class="custom-choice">
+              <label class="choice" title={name}>
+                <input
+                  type="radio"
+                  name="background"
+                  value="custom"
+                  {checked}
+                  onclick={() => {
+                    if (checked) editing = item
+                  }}
+                  onchange={() => {
+                    uploadError = ''
+                    if (item.localOnly) {
+                      appearance.setBackground('custom')
+                      editing = item
+                    } else personalSettings.change('background', 'custom')
+                  }} />
+                <span aria-hidden="true" data-scene="custom" class="preview scene">
+                  <img src={item.url} alt="" loading="lazy" class="size-full object-cover" />
+                </span>
+                <span class="truncate px-1 text-xs font-medium" dir="auto">{name}</span>
+                {#if checked}
+                  <span aria-hidden="true" class="indicator"><CheckIcon strokeWidth={3} /></span>
+                {/if}
+              </label>
+              <div class="choice-actions">
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="icon-sm"
+                  aria-label="{m.settings_background_edit()}: {name}"
+                  title={m.settings_background_edit()}
+                  onclick={() => (editing = item)}>
+                  <SlidersHorizontalIcon />
+                </Button>
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="icon-sm"
+                  aria-label="{m.settings_background_remove()}: {name}"
+                  title={m.settings_background_remove()}
+                  disabled={uploading || removing}
+                  onclick={() => {
+                    uploadError = ''
+                    deleting = item
+                  }}>
+                  <Trash2Icon />
+                </Button>
+              </div>
+            </div>
           {:else}
             <button
               type="button"
               class="choice upload-choice"
-              disabled={uploading || removing}
-              onclick={() => fileInput.click()}>
+              disabled={appearance.customBackground === undefined || uploading || removing}
+              onclick={() => fileInput?.click()}>
               <span aria-hidden="true" data-scene="upload" class="preview scene upload-preview">
                 {#if uploading}
                   <Spinner class="size-4 text-muted-foreground" />
@@ -185,38 +233,16 @@ async function removeCustomBackground(): Promise<void> {
               </span>
               <span class="text-xs font-medium">{m.settings_background_upload()}</span>
             </button>
+            <input
+              bind:this={fileInput}
+              type="file"
+              accept={CUSTOM_BACKGROUND_FORMATS.join(',')}
+              hidden
+              aria-label={m.settings_background_upload()}
+              onchange={(event) => selectBackgroundFile(event.currentTarget)} />
           {/if}
         </Field.Set>
-        <input
-          bind:this={fileInput}
-          type="file"
-          accept={CUSTOM_BACKGROUND_FORMATS.join(',')}
-          hidden
-          aria-label={appearance.hasCustomBackground ? m.settings_background_replace() : m.settings_background_upload()}
-          onchange={selectBackgroundFile} />
-        {#if appearance.hasCustomBackground}
-          <div class="flex flex-wrap items-center gap-2">
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={uploading || removing}
-              onclick={() => fileInput.click()}>
-              {#if uploading}<Spinner data-icon="inline-start" />{:else}<UploadIcon data-icon="inline-start" />{/if}
-              {m.settings_background_replace()}
-            </Button>
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              disabled={uploading || removing}
-              onclick={removeCustomBackground}>
-              <Trash2Icon data-icon="inline-start" />
-              {m.settings_background_remove()}
-            </Button>
-          </div>
-        {/if}
-        {#if uploadError}<Field.FieldError role="alert">{uploadError}</Field.FieldError>{/if}
+        {#if uploadError && !deleting}<Field.FieldError role="alert">{uploadError}</Field.FieldError>{/if}
       </div>
     {/snippet}
   </SettingRow>
@@ -225,15 +251,57 @@ async function removeCustomBackground(): Promise<void> {
       id="interface-language"
       options={languageOptions}
       value={localeState.current}
-      onValueChange={(value: Locale) => localeState.set(value)}
+      onValueChange={(value: Locale) => personalSettings.change('locale', value)}
       ariaLabel={m.locale_language_label()} />
   </SettingRow>
 </SettingsSection>
+
+{#if editing}
+  <BackgroundEditor item={editing} onclose={() => (editing = null)} />
+{/if}
+
+<AlertDialog.Root
+  bind:open={
+    () => !!deleting,
+    (open) => {
+      if (!open && !removing) {
+        deleting = null
+        uploadError = ''
+      }
+    }
+  }>
+  <AlertDialog.Content onEscapeKeydown={(event: KeyboardEvent) => removing && event.preventDefault()}>
+    <AlertDialog.Header>
+      <AlertDialog.Title>{m.settings_background_remove_title()}</AlertDialog.Title>
+      <AlertDialog.Description class="wrap-anywhere">
+        {#if appearance.customBackground?.localOnly}
+          {m.settings_background_remove_local({ name: deleting?.name || m.settings_background_custom() })}
+        {:else}
+          {m.settings_background_remove_hint({ name: deleting?.name || m.settings_background_custom() })}
+        {/if}
+      </AlertDialog.Description>
+    </AlertDialog.Header>
+    {#if uploadError}<Field.FieldError role="alert">{uploadError}</Field.FieldError>{/if}
+    <AlertDialog.Footer>
+      <AlertDialog.Cancel disabled={removing}>{m.common_cancel()}</AlertDialog.Cancel>
+      <AlertDialog.Action
+        variant="destructive"
+        disabled={removing}
+        onclick={(event: MouseEvent) => {
+          event.preventDefault()
+          void removeCustomBackground()
+        }}>
+        {m.settings_background_remove()}
+      </AlertDialog.Action>
+    </AlertDialog.Footer>
+  </AlertDialog.Content>
+</AlertDialog.Root>
 
 <style>
 .choice {
   position: relative;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   min-width: 0;
   align-content: start;
   gap: 0.375rem;
@@ -269,6 +337,26 @@ async function removeCustomBackground(): Promise<void> {
 .choice:focus-visible {
   outline: 2px solid var(--ring);
   outline-offset: 2px;
+}
+
+.custom-choice {
+  position: relative;
+  min-width: 0;
+}
+
+.choice-actions {
+  position: absolute;
+  top: 0.5rem;
+  left: 0.5rem;
+  display: flex;
+  gap: 0.25rem;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .custom-choice:not(:hover, :has(:focus-visible)) .choice-actions {
+    opacity: 0;
+    pointer-events: none;
+  }
 }
 
 .upload-choice {

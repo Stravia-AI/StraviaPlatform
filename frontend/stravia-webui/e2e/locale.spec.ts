@@ -15,22 +15,7 @@ async function prepareLocalePage(page: Page, languages: string[], savedLocale?: 
     { clientLanguages: languages, locale: savedLocale },
   )
 
-  await page.route('**/api/v1/**', async (route) => {
-    const path = new URL(route.request().url()).pathname
-    if (path.endsWith('/projects/default'))
-      return route.fulfill({ json: { data: { id: 'default', name: 'Default', is_enabled: true } } })
-    if (path.endsWith('/startup')) {
-      await route.fulfill({ json: { status: 'ready', progress: null } })
-      return
-    }
-    if (path.endsWith('/auth/state')) {
-      await route.fulfill({
-        json: { mode: 'server', authenticated: true, setup_authorized: false, username: 'locale-admin' },
-      })
-      return
-    }
-    await route.fulfill({ json: { data: [] } })
-  })
+  await prepareApp(page, { seedBrowser: false })
 }
 
 test('document declares the saved UI language before application modules load and opts out of translation', async ({

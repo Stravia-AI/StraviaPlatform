@@ -7,6 +7,45 @@ pub(super) struct SqliteSettingsStore {
 
 #[async_trait]
 impl SettingsStore for SqliteSettingsStore {
+    async fn compare_and_set(
+        &self,
+        key: &str,
+        expected: Option<&str>,
+        value: &str,
+        companion: Option<(&str, Option<&str>)>,
+    ) -> anyhow::Result<bool> {
+        let mut tx = self.pool.begin_write().await?;
+        let query = match expected {
+            Some(old) => sqlx::query(
+                "UPDATE settings SET value = ?, updated_at = datetime('now') WHERE name = ? AND value = ?",
+            )
+            .bind(value)
+            .bind(key)
+            .bind(old),
+            None => sqlx::query(
+                "INSERT INTO settings (name, value) VALUES (?, ?) ON CONFLICT(name) DO NOTHING",
+            )
+            .bind(key)
+            .bind(value),
+        };
+        let matched = query.execute(&mut *tx).await?.rows_affected() == 1;
+        if matched && let Some((name, next)) = companion {
+            match next {
+                Some(data) => sqlx::query(
+                    "INSERT INTO settings (name, value) VALUES (?, ?) ON CONFLICT(name) \
+                     DO UPDATE SET value = excluded.value, updated_at = datetime('now')",
+                )
+                .bind(name)
+                .bind(data),
+                None => sqlx::query("DELETE FROM settings WHERE name = ?").bind(name),
+            }
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(matched)
+    }
+
     async fn get_or_insert(&self, key: &str, value: &str) -> anyhow::Result<String> {
         let mut connection = self.pool.begin_write().await?;
         sqlx::query(

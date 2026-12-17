@@ -1391,6 +1391,32 @@ impl RouteStore for MemoryStorage {
 
 #[async_trait]
 impl SettingsStore for MemoryStorage {
+    async fn compare_and_set(
+        &self,
+        key: &str,
+        expected: Option<&str>,
+        value: &str,
+        companion: Option<(&str, Option<&str>)>,
+    ) -> anyhow::Result<bool> {
+        let mut settings = self.settings.write().await;
+        let current = settings.iter().find(|(k, _)| k == key);
+        if current.map(|(_, v)| v.as_str()) != expected {
+            return Ok(false);
+        }
+        for (name, next) in std::iter::once((key, Some(value))).chain(companion) {
+            let index = settings.iter().position(|(k, _)| k == name);
+            match (index, next) {
+                (Some(i), Some(v)) => settings[i].1 = v.to_owned(),
+                (None, Some(v)) => settings.push((name.to_owned(), v.to_owned())),
+                (Some(i), None) => {
+                    settings.swap_remove(i);
+                }
+                (None, None) => {}
+            }
+        }
+        Ok(true)
+    }
+
     async fn get_or_insert(&self, key: &str, value: &str) -> anyhow::Result<String> {
         let mut settings = self.settings.write().await;
         if let Some((_, existing)) = settings.iter().find(|(name, _)| name == key) {

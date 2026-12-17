@@ -7,6 +7,45 @@ pub(super) struct PostgresSettingsStore {
 
 #[async_trait]
 impl SettingsStore for PostgresSettingsStore {
+    async fn compare_and_set(
+        &self,
+        key: &str,
+        expected: Option<&str>,
+        value: &str,
+        companion: Option<(&str, Option<&str>)>,
+    ) -> anyhow::Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        let query = match expected {
+            Some(old) => sqlx::query(
+                "UPDATE settings SET value = $1, updated_at = CURRENT_TIMESTAMP WHERE name = $2 AND value = $3",
+            )
+            .bind(value)
+            .bind(key)
+            .bind(old),
+            None => sqlx::query(
+                "INSERT INTO settings (name, value) VALUES ($1, $2) ON CONFLICT(name) DO NOTHING",
+            )
+            .bind(key)
+            .bind(value),
+        };
+        let matched = query.execute(&mut *tx).await?.rows_affected() == 1;
+        if matched && let Some((name, next)) = companion {
+            match next {
+                Some(data) => sqlx::query(
+                    "INSERT INTO settings (name, value) VALUES ($1, $2) ON CONFLICT(name) \
+                     DO UPDATE SET value = EXCLUDED.value, updated_at = CURRENT_TIMESTAMP",
+                )
+                .bind(name)
+                .bind(data),
+                None => sqlx::query("DELETE FROM settings WHERE name = $1").bind(name),
+            }
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(matched)
+    }
+
     async fn get_or_insert(&self, key: &str, value: &str) -> anyhow::Result<String> {
         let mut tx = self.pool.begin().await?;
         sqlx::query(

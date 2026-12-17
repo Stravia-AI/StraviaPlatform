@@ -2,6 +2,7 @@
 import * as m from '#lib/paraglide/messages.js'
 import { EXPERIMENTAL_FEATURE_CATALOG } from '#lib/experimental-features.js'
 import { experimentalFeatures } from '#lib/experimental-features.svelte.js'
+import { personalSettings } from '#lib/personal-settings.svelte.js'
 import { formatList } from '#lib/format.js'
 import SettingRow from '#lib/components/setting-row.svelte'
 import SettingsSection from '#lib/components/settings/settings-section.svelte'
@@ -21,7 +22,9 @@ const includedFeatures = $derived(formatList(EXPERIMENTAL_FEATURE_CATALOG.map((f
       <Switch
         id="experimental-features-enabled"
         aria-describedby={descriptionId}
-        bind:checked={() => experimentalFeatures.enabled, (next: boolean) => experimentalFeatures.setEnabled(next)} />
+        bind:checked={
+          () => experimentalFeatures.enabled, (next: boolean) => personalSettings.change('experimental', next)
+        } />
     {/snippet}
   </SettingRow>
 </SettingsSection>

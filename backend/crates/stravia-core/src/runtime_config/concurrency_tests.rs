@@ -36,6 +36,19 @@ impl ControlledStorage {
 
 #[async_trait]
 impl SettingsStore for ControlledStorage {
+    async fn compare_and_set(
+        &self,
+        key: &str,
+        expected: Option<&str>,
+        value: &str,
+        companion: Option<(&str, Option<&str>)>,
+    ) -> anyhow::Result<bool> {
+        self.source
+            .settings()
+            .compare_and_set(key, expected, value, companion)
+            .await
+    }
+
     async fn get_or_insert(&self, key: &str, value: &str) -> anyhow::Result<String> {
         self.source.settings().get_or_insert(key, value).await
     }

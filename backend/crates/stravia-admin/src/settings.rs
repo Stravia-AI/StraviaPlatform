@@ -21,6 +21,7 @@ fn reject_managed_or_reserved_setting(key: &str) -> anyhow::Result<()> {
     }
     if key == "vendor_plugin_auto_update_revision"
         || key.starts_with("vendor_plugin_auto_update_status:")
+        || key.starts_with(crate::account_preferences::KEY_PREFIX)
         || key == "artifact_upload_signing_key"
         || key == stravia_worker::INSTANCE_ID_KEY
         || key == stravia_worker::WORKER_HUB_CREDENTIALS_KEY_SETTING

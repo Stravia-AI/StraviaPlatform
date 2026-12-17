@@ -8,6 +8,7 @@ import * as m from '#lib/paraglide/messages.js'
 import SecretInput from '#lib/components/secret-input.svelte'
 
 import { login } from '#lib/auth.js'
+import { personalSettings } from '#lib/personal-settings.svelte.js'
 import BrandMark from '#lib/components/brand-mark.svelte'
 import BrandWordmark from '#lib/components/brand-wordmark.svelte'
 import LanguageSelector from '#lib/components/language-selector.svelte'
@@ -40,6 +41,7 @@ async function submit(): Promise<void> {
   try {
     const session = await login(submittedUsername, password)
     queryClient.setQueryData(adminIdentityQuery.queryKey, { username: session.username })
+    await personalSettings.refresh()
     await goto(resolve('/'), { replace: true })
   } catch (cause) {
     const status = (cause as { status?: number }).status

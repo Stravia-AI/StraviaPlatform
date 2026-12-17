@@ -1,4 +1,4 @@
-import type { BrowserContext, Page } from '@playwright/test'
+import type { BrowserContext, Page, Route } from '@playwright/test'
 import type { ImageCompressionSettings } from '../src/lib/admin-client'
 import type { UpdateStatus } from '../src/lib/product-update'
 import type { CapabilitiesResponse, ProviderMetadata } from '../src/lib/types'
@@ -298,8 +298,84 @@ export async function isolateUpdateCheck(context: BrowserContext): Promise<void>
   await context.route(/\/api\/v1\/updates(?:\/check)?$/, (route) => route.fulfill({ json: { data } }))
 }
 
-/** Seed a fresh browser and install the API fixtures without overwriting preferences on reload. */
-export async function prepareApp(page: Page): Promise<void> {
+interface BackgroundMetadata {
+  revision: string
+  name: string
+  position: number
+  highlight: number
+}
+
+interface AccountPreferences {
+  theme: string | null
+  palette: string | null
+  locale: string | null
+  experimental: boolean | null
+  background: string | null
+  custom: BackgroundMetadata | null
+  image: { mime: string; data: string } | null
+}
+
+/** Share one map across pages or devices in a test; mock usernames are stable owner IDs. */
+export type PreferenceStore = Map<string, AccountPreferences>
+
+interface PreferencePatch extends Partial<Omit<AccountPreferences, 'custom' | 'image'>> {
+  owner: string
+  custom?: { previous: string | null; value: (BackgroundMetadata & { image?: AccountPreferences['image'] }) | null }
+}
+
+function handlePreferences(route: Route, store: PreferenceStore, owner: string | null, path: string) {
+  if (!owner) return route.fulfill({ status: 401, json: { error: 'Unauthorized' } })
+  const current: AccountPreferences = store.get(owner) ?? {
+    theme: null,
+    palette: null,
+    locale: null,
+    experimental: null,
+    background: null,
+    custom: null,
+    image: null,
+  }
+  const { image, ...preferences } = current
+  if (path === '/account/preferences/background') {
+    const data = image && current.custom ? { owner, revision: current.custom.revision, ...image } : null
+    return route.fulfill({ json: { data } })
+  }
+  const request = route.request()
+  if (request.method() === 'GET') return route.fulfill({ json: { data: { owner, ...preferences } } })
+  if (request.method() !== 'PUT') return route.fulfill({ status: 405 })
+  const { owner: expected, custom, ...changes } = request.postDataJSON() as PreferencePatch
+  if (expected !== owner) return route.fulfill({ status: 403, json: { error: 'Wrong owner' } })
+  const next = { ...current, ...changes }
+  if (custom) {
+    if (custom.previous !== (current.custom?.revision ?? null)) {
+      return route.fulfill({ status: 409, json: { error: 'Background changed' } })
+    }
+    if (custom.value) {
+      const { image: upload, ...metadata } = custom.value
+      next.custom = metadata
+      next.image = upload ?? image
+      if (!next.image) return route.fulfill({ status: 400, json: { error: 'Missing image' } })
+    } else {
+      next.custom = null
+      next.image = null
+      if (next.background === 'custom') next.background = 'none'
+    }
+  }
+  store.set(owner, next)
+  return route.fulfill({ json: { ok: true } })
+}
+
+interface AppOptions {
+  preferences?: PreferenceStore
+  signedOut?: boolean
+  seedBrowser?: boolean
+}
+
+/** Install isolated API fixtures unless a preference store is supplied. Disable seeding to test a clean browser. */
+export async function prepareApp(
+  page: Page,
+  { preferences = new Map(), signedOut, seedBrowser = true }: AppOptions = {},
+): Promise<void> {
+  let username: string | null = signedOut ? null : 'playwright-admin'
   let webAccessSettings = {
     search_provider_ids: [] as string[],
     fetch_provider_ids: [] as string[],
@@ -315,13 +391,15 @@ export async function prepareApp(page: Page): Promise<void> {
     skipped: false,
     download_supported: false,
   }
-  await page.addInitScript(() => {
-    if (localStorage.getItem('stravia-locale') === null) localStorage.setItem('stravia-locale', 'en-US')
-    if (localStorage.getItem('stravia-sidebar-state') === null) {
-      localStorage.setItem('stravia-sidebar-state', 'expanded')
-    }
-    if (localStorage.getItem('stravia-theme') === null) localStorage.setItem('stravia-theme', 'system')
-  })
+  if (seedBrowser) {
+    await page.addInitScript(() => {
+      if (localStorage.getItem('stravia-locale') === null) localStorage.setItem('stravia-locale', 'en-US')
+      if (localStorage.getItem('stravia-sidebar-state') === null) {
+        localStorage.setItem('stravia-sidebar-state', 'expanded')
+      }
+      if (localStorage.getItem('stravia-theme') === null) localStorage.setItem('stravia-theme', 'system')
+    })
+  }
 
   await page.route('**/api/v1/**', async (route) => {
     const request = route.request()
@@ -371,9 +449,23 @@ export async function prepareApp(page: Page): Promise<void> {
 
     if (path === '/auth/state') {
       await route.fulfill({
-        json: { mode: 'server', authenticated: true, setup_authorized: false, username: 'playwright-admin' },
+        json: { mode: 'server', authenticated: username !== null, setup_authorized: false, username },
       })
       return
+    }
+    if (path === '/auth/login') {
+      username = request.postDataJSON().username
+      return route.fulfill({
+        json: { data: { username, access_expires_at: 4_102_444_800, session_expires_at: 4_102_444_800 } },
+      })
+    }
+    if (path === '/auth/logout') {
+      username = null
+      return route.fulfill({ status: 204 })
+    }
+    if (path === '/auth/refresh' && !username) return route.fulfill({ status: 401 })
+    if (path === '/account/preferences' || path === '/account/preferences/background') {
+      return handlePreferences(route, preferences, username, path)
     }
     if (path === '/status') {
       await route.fulfill({ json: { data: { status: 'running' } } })

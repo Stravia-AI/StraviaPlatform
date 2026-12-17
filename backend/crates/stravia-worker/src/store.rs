@@ -23,6 +23,16 @@ use crate::types::{
 pub trait SettingsStore: Send + Sync {
     async fn get(&self, key: &str) -> anyhow::Result<Option<String>>;
     async fn set(&self, key: &str, value: &str) -> anyhow::Result<()>;
+    /// Atomically replace a matching value (`None` expects absence) and optionally
+    /// set or delete a distinct companion key. A mismatch returns false and writes
+    /// neither key; storage failures abort the transaction and return an error.
+    async fn compare_and_set(
+        &self,
+        key: &str,
+        expected: Option<&str>,
+        value: &str,
+        companion: Option<(&str, Option<&str>)>,
+    ) -> anyhow::Result<bool>;
     /// Atomically preserve an existing setting or insert and return the supplied value.
     async fn get_or_insert(&self, key: &str, value: &str) -> anyhow::Result<String>;
     /// Atomically increment an unsigned integer setting and return the new value.

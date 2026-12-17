@@ -26,6 +26,26 @@ pub(crate) mod ingest;
 pub(crate) mod inline_registry;
 pub mod stt_bridge;
 
+/// 在阻塞任务内校验自定义背景，沿用 WebUI 的单边和总像素预算，拒绝损坏或格式不符的图片。
+pub fn valid_raster_image(bytes: &[u8], mime: &str) -> bool {
+    use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
+
+    let Some(format) = ImageFormat::from_mime_type(mime) else {
+        return false;
+    };
+    let mut reader = ImageReader::with_format(std::io::Cursor::new(bytes), format);
+    let mut limits = Limits::default();
+    limits.max_alloc = Some(256 * 1024 * 1024);
+    reader.limits(limits);
+    let Ok(decoder) = reader.into_decoder() else {
+        return false;
+    };
+    let (width, height) = decoder.dimensions();
+    width.max(height) <= 12_000
+        && u64::from(width) * u64::from(height) <= 40_000_000
+        && DynamicImage::from_decoder(decoder).is_ok()
+}
+
 /// Match an image MIME type for both attachment hints and StraviaRead routing.
 pub(crate) fn image_mime(mime: &str) -> bool {
     mime.trim_start()

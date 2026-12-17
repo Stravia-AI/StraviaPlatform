@@ -65,6 +65,87 @@ async fn contents_fixture(directory: &Path) -> anyhow::Result<(Gateway, axum::Ro
     Ok((gateway, app, tokens.access_token))
 }
 
+#[tokio::test]
+async fn account_preferences_require_admin_and_bind_updates_to_current_owner() -> anyhow::Result<()>
+{
+    use serde_json::{Value, json};
+
+    let dir = tempfile::tempdir()?;
+    let (gateway, app, token) = contents_fixture(dir.path()).await?;
+    let path = "/api/v1/account/preferences";
+    let image_path = "/api/v1/account/preferences/background";
+    let auth = format!("Bearer {token}");
+    for request in [
+        Request::get(path),
+        Request::put(path),
+        Request::get(image_path),
+    ] {
+        let response = app.clone().oneshot(request.body(Body::empty())?).await?;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+    let get = |uri: &'static str| {
+        let app = app.clone();
+        let request = Request::get(uri).header("authorization", &auth);
+        async move {
+            let response = app.oneshot(request.body(Body::empty())?).await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()["cache-control"], "private, no-store");
+            let bytes = to_bytes(response.into_body(), usize::MAX).await?;
+            Ok::<Value, anyhow::Error>(serde_json::from_slice(&bytes)?)
+        }
+    };
+    let put = |payload: Value| {
+        let request = Request::put(path)
+            .header("authorization", &auth)
+            .header("content-type", "application/json")
+            .body(Body::from(payload.to_string()))
+            .unwrap();
+        app.clone().oneshot(request)
+    };
+    let initial = get(path).await?;
+    let owner = initial["data"]["owner"].as_str().unwrap();
+    assert_eq!(get(image_path).await?, json!({"data": null}));
+    let wrong = put(json!({"owner":"someone-else", "theme":"light"})).await?;
+    assert_eq!(wrong.status(), StatusCode::FORBIDDEN);
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    let upload = json!({
+        "owner": owner, "background":"custom", "locale":"zh-CN",
+        "custom": {"previous":null, "value":{
+            "revision":"v1", "name":"pic", "position":5, "highlight":10,
+            "image":{"mime":"image/png", "data":png}
+        }}
+    });
+    // Cross the default JSON limit without constructing a multi-megabyte PNG.
+    let padded = |uri: &str, payload: &Value| {
+        let mut body = " ".repeat(2 * 1024 * 1024);
+        body.push_str(&payload.to_string());
+        let request = Request::put(uri)
+            .header("authorization", &auth)
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        app.clone().oneshot(request)
+    };
+    let generic = padded("/api/v1/settings/example", &json!({"value":"x"})).await?;
+    assert_eq!(generic.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let response = padded(path, &upload).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = to_bytes(response.into_body(), usize::MAX).await?;
+    assert_eq!(serde_json::from_slice::<Value>(&bytes)?, json!({"ok":true}));
+    assert_eq!(put(upload).await?.status(), StatusCode::CONFLICT);
+    let metadata = get(path).await?;
+    assert_eq!(metadata["data"]["locale"], "zh-CN");
+    assert!(metadata["data"]["custom"].get("image").is_none());
+    assert_eq!(
+        get(image_path).await?,
+        json!({
+            "data":{"owner":owner, "revision":"v1", "mime":"image/png", "data":png}
+        })
+    );
+    gateway.shutdown().await;
+    Ok(())
+}
+
 async fn get_contents(
     app: &axum::Router,
     token: &str,

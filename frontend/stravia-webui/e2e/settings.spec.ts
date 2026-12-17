@@ -753,9 +753,7 @@ test('hosts without account credentials still offer personal preferences', async
   await expect(page.getByRole('heading', { name: 'Account', exact: true })).toHaveCount(0)
 })
 
-test('personal settings separate device preferences from account credentials and instance controls', async ({
-  page,
-}) => {
+test('web personal settings group preferences and credentials without device controls', async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 740 })
   await page.goto('/settings')
   const trigger = page.getByRole('button', { name: 'Personal menu' })
@@ -764,16 +762,12 @@ test('personal settings separate device preferences from account credentials and
   await expect(page).toHaveURL(/\/account$/)
   await expect(trigger).toBeFocused()
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('Personal settings')
-  await expect(page.getByRole('heading', { level: 2 })).toHaveText([
-    'Appearance',
-    'Account',
-    'This device only',
-    'Experimental features',
-  ])
+  await expect(page.getByRole('heading', { level: 2 })).toHaveText(['Appearance', 'Account', 'Experimental features'])
   await expect(
     page.locator('#desktop-launch-at-login, #desktop-silent-start, #proxy, #desktop-fixed-port'),
   ).toHaveCount(0)
-  await expect(page.getByRole('region', { name: 'This device only' }).getByRole('switch')).toBeEnabled()
+  await expect(page.locator('#device')).toHaveCount(0)
+  await expect(page.locator('#experimental-features').getByRole('switch')).toBeEnabled()
   expect(await page.getByRole('main').evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true)
 })
 

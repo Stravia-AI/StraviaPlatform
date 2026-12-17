@@ -4,6 +4,7 @@ import * as m from '#lib/paraglide/messages.js'
 import { adminIdentityQuery, isTauri } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { hasExperimentalFeatures } from '#lib/experimental-features.js'
+import { personalSettings } from '#lib/personal-settings.svelte.js'
 import PageHeader from '#lib/components/page-header.svelte'
 import RoutePage from '#lib/components/route-page.svelte'
 import RequestFailure from '#lib/components/request-failure.svelte'
@@ -21,6 +22,12 @@ const auth = createQuery(() => ({ ...adminIdentityQuery, enabled: !isTauri }))
 
 <RoutePage variant="settings">
   <PageHeader title={m.account_personal_settings()} />
+  {#if personalSettings.syncError}
+    <RequestFailure
+      title={m.account_preferences_sync_failed()}
+      message={m.account_preferences_retry()}
+      retry={() => personalSettings.refresh()} />
+  {/if}
   <AppearanceSettings />
   {#if !isTauri}
     {#if auth.isPending}
@@ -35,10 +42,10 @@ const auth = createQuery(() => ({ ...adminIdentityQuery, enabled: !isTauri }))
       <AccountCredentialsSettings username={auth.data.username?.trim() ?? ''} />
     {/if}
   {/if}
-  {#if isTauri || hasExperimentalFeatures()}
+  {#if hasExperimentalFeatures()}<ExperimentalFeaturesSettings />{/if}
+  {#if isTauri}
     <SettingsSection id="device" title={m.account_device_only()}>
-      {#if isTauri}<DesktopStartupSettings />{/if}
-      {#if hasExperimentalFeatures()}<ExperimentalFeaturesSettings />{/if}
+      <DesktopStartupSettings />
     </SettingsSection>
   {/if}
 </RoutePage>

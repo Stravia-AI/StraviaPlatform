@@ -1129,19 +1129,6 @@ onMount(() => {
   --scene: url('../../assets/backgrounds/winter-mobile-dark.webp');
 }
 
-:global(html[data-background='custom']) .shell-wallpaper {
-  --custom-veil: color-mix(in oklab, var(--background) 82%, transparent);
-  background-image: linear-gradient(var(--custom-veil), var(--custom-veil)), var(--custom-scene);
-  background-position: center;
-  background-size: cover;
-  background-attachment: scroll;
-  background-repeat: no-repeat;
-}
-
-:global(html.dark[data-background='custom']) .shell-wallpaper {
-  --custom-veil: color-mix(in oklab, var(--background) 85%, transparent);
-}
-
 @media (width < 85rem) {
   /* Chromium 会从 local 背景的绘制区域扣除两侧预留的滚动条，导致横幅右侧空出两条滚动条的宽度。 */
   :global(html[data-background='winter']) .shell-main {
@@ -1167,7 +1154,7 @@ onMount(() => {
     --edge-top: color-mix(in oklab, var(--background) 38%, transparent);
     --edge-bottom-mid: color-mix(in oklab, var(--background) 45%, transparent);
     padding-top: 0;
-    padding-right: 18.5cqi;
+    --space-right: 18.5cqi;
     background-image:
       linear-gradient(
         to right,
@@ -1199,8 +1186,9 @@ onMount(() => {
     padding-top: var(--page-inset);
   }
 
-  :global(html[data-background='winter']) .shell-main .shell-content {
-    width: min(100%, var(--content-max-width), 81.5cqi - 2 * var(--page-inset));
+  :global(html[data-background]:not([data-background='none'])) .shell-wallpaper {
+    padding-left: var(--space-left, 0px);
+    padding-right: var(--space-right, 0px);
   }
 }
 
@@ -1222,7 +1210,11 @@ onMount(() => {
   container: shell-content / inline-size;
   display: flex;
   flex-direction: column;
-  width: min(100%, var(--content-max-width), 100cqi - 2 * var(--page-inset));
+  width: min(
+    100%,
+    var(--content-max-width),
+    100cqi - var(--space-left, 0px) - var(--space-right, 0px) - 2 * var(--page-inset)
+  );
   min-height: 100%;
   margin-inline: auto;
 }
