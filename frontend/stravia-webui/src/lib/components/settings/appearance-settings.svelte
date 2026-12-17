@@ -282,11 +282,6 @@ async function removeCustomBackground(): Promise<void> {
   cursor: not-allowed;
 }
 
-.upload-preview {
-  display: grid;
-  place-items: center;
-}
-
 .indicator {
   position: absolute;
   top: 0.375rem;
@@ -312,6 +307,11 @@ async function removeCustomBackground(): Promise<void> {
   border-radius: calc(var(--radius) - 0.1875rem);
   background: var(--background);
   pointer-events: none;
+}
+
+.upload-preview {
+  display: grid;
+  place-items: center;
 }
 
 .swatch {
