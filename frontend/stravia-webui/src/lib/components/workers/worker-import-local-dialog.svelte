@@ -280,7 +280,7 @@ async function handleImport(): Promise<void> {
                     class="mt-1" />
                   <div class="min-w-0 flex-1 space-y-2">
                     <div class="flex flex-wrap items-center justify-between gap-2">
-                      <Badge variant="outline" class="font-technical text-[11px]">{draft.candidate.engine_id}</Badge>
+                      <Badge size="compact" variant="outline" class="font-technical">{draft.candidate.engine_id}</Badge>
                       <span class="font-technical text-xs text-muted-foreground tabular-nums">
                         {formatBytes(draft.candidate.total_bytes)}
                       </span>

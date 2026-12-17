@@ -36,6 +36,7 @@ export interface RouteTargetForm {
   custom: boolean
   persisted: boolean
   loading: boolean
+  loadError: string
   validationError: string
   thinkingLevelMap: ThinkingLevelMapping[]
 }
@@ -290,6 +291,36 @@ export interface RouteTargetInsertionPlan {
 const i32Minimum = -2_147_483_648
 const i32Maximum = 2_147_483_647
 
+/** Refresh a single model's generated rows. Keep manual choices even for levels absent in sparse details. */
+export function mergeThinkingDefaults(
+  current: readonly ThinkingLevelMapping[],
+  defaults: readonly ThinkingLevelMapping[],
+): ThinkingLevelMapping[] {
+  if (!current.some((row) => row.source === 'overridden')) return cloneThinkingMap(defaults)
+  const result: ThinkingLevelMapping[] = []
+  for (const level of THINKING_LEVELS) {
+    const override = current.find((row) => row.level === level && row.source === 'overridden')
+    const row = override ?? defaults.find((row) => row.level === level)
+    if (row) result.push({ ...row, control: { ...row.control } })
+  }
+  return result
+}
+
+/** A row reset writes only that level; regeneration replaces the entire map. Never share controls between drafts. */
+export function applyThinkingReset(
+  current: readonly ThinkingLevelMapping[],
+  saved: readonly ThinkingLevelMapping[],
+  level?: ThinkingLevel,
+): ThinkingLevelMapping[] {
+  if (!level) return cloneThinkingMap(saved)
+  const rows: ThinkingLevelMapping[] = []
+  for (const key of THINKING_LEVELS) {
+    const row = (key === level ? saved : current).find((item) => item.level === key)
+    if (row) rows.push({ ...row, control: { ...row.control } })
+  }
+  return rows
+}
+
 function cloneThinkingMap(rows: readonly ThinkingLevelMapping[]): ThinkingLevelMapping[] {
   return rows.map((row) => ({ ...row, control: { ...row.control } }))
 }
@@ -371,6 +402,7 @@ export function createRouteTarget(targets: RouteTargetForm[], values: Partial<Ro
     custom: false,
     persisted: false,
     loading: false,
+    loadError: '',
     validationError: '',
     thinkingLevelMap: [],
     ...values,
@@ -930,9 +962,10 @@ export function updateModelGroupConfig(
     }
     if (options.nextModel && options.nextModel !== normalized) {
       candidate.model = options.nextModel
-      candidate.modelName = candidate.inventory.find((item) => item.id === options.nextModel)?.name.trim() || null
+      candidate.modelName = candidate.inventory.find((item) => item.id === options.nextModel)?.name?.trim() || null
       candidate.custom = false
       candidate.validationError = ''
+      candidate.loadError = ''
       candidate.id = undefined
       candidate.persisted = false
       candidate.thinkingLevelMap = []

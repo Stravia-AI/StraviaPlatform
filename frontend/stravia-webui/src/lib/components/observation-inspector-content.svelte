@@ -292,7 +292,7 @@ async function showRunInDiagnostics(runId: string) {
                     <span class="run-metric-value">{target.model}</span>
                     {#if target.provider}<span class="run-metric-label">· {target.provider}</span>{/if}
                     {#if target.isWorker}
-                      <Badge variant="secondary" class="h-4 rounded-sm px-1.5 text-[10px] font-medium">
+                      <Badge variant="secondary" size="xs">
                         {m.observation_backend_worker_badge()}
                       </Badge>
                     {/if}
@@ -500,7 +500,7 @@ async function showRunInDiagnostics(runId: string) {
         <dd class="flex flex-wrap items-center gap-1.5" data-backend-kind={errorBackend.kind}>
           <span>{errorBackend.label}</span>
           {#if errorBackend.isWorker}
-            <Badge variant="secondary" class="h-4 rounded-sm px-1.5 text-[10px] font-medium">
+            <Badge variant="secondary" size="xs">
               {m.observation_backend_worker_badge()}
             </Badge>
           {/if}
@@ -593,7 +593,7 @@ async function showRunInDiagnostics(runId: string) {
                 data-backend-kind={attemptBackend.kind}>
                 <span>{attemptBackend.label}</span>
                 {#if attemptBackend.isWorker}
-                  <Badge variant="secondary" class="h-4 rounded-sm px-1.5 text-[10px] font-medium">
+                  <Badge variant="secondary" size="xs">
                     {m.observation_backend_worker_badge()}
                   </Badge>
                 {/if}

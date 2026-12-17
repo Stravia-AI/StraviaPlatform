@@ -5,9 +5,7 @@ import CopyIcon from '@lucide/svelte/icons/copy'
 import FileTextIcon from '@lucide/svelte/icons/file-text'
 import LogOutIcon from '@lucide/svelte/icons/log-out'
 import RotateCcwIcon from '@lucide/svelte/icons/rotate-ccw'
-import { userPrefersMode } from 'mode-watcher'
 import type { MouseEventHandler } from 'svelte/elements'
-import { onMount } from 'svelte'
 
 import { copyText } from '#lib/clipboard.js'
 import BrandMark from '#lib/components/brand-mark.svelte'
@@ -19,19 +17,12 @@ import { Spinner } from '#lib/components/ui/spinner/index.js'
 import { exitDesktop, openDesktopLogs, restartDesktop } from '#lib/desktop-startup.js'
 import type { DesktopStartupStage, DesktopStartupState } from '#lib/desktop-startup.js'
 import * as m from '#lib/paraglide/messages.js'
-import { createWindowChrome } from '#lib/window-chrome.js'
+import { useShellWindow } from '#lib/shell-window.svelte.js'
 
 let { state: startup }: { state: DesktopStartupState } = $props()
 
-const windowChrome = createWindowChrome()
-const windowMaterial = windowChrome.material
-const translucentChrome = windowMaterial !== 'opaque'
-let isWindowMaximized = $state(false)
-let isWindowFullscreen = $state(false)
-const showWindowFrame = $derived(
-  windowChrome.controls === 'custom' && windowMaterial === 'opaque' && !isWindowMaximized,
-)
-const showNativeTrafficLights = $derived(windowChrome.controls === 'native' && !isWindowFullscreen)
+const host = useShellWindow()
+const { windowChrome, translucentChrome } = host
 let pendingAction = $state<'restart' | 'exit' | 'logs' | null>(null)
 let feedback = $state.raw<{ message: string; error: boolean } | null>(null)
 
@@ -44,11 +35,6 @@ const technicalDiagnostics = $derived.by(() => {
   ]
   if (startup.logPath) diagnostics.push(`${m.desktop_startup_technical_log()}: ${startup.logPath}`)
   return diagnostics.join('\n')
-})
-
-$effect(() => {
-  const themePreference = userPrefersMode.current
-  windowChrome.syncTheme(themePreference === 'system' ? null : themePreference)
 })
 
 function stageLabel(value: DesktopStartupStage): string {
@@ -113,58 +99,13 @@ async function runAction(action: 'restart' | 'exit' | 'logs'): Promise<void> {
     pendingAction = null
   }
 }
-
-onMount(() => {
-  let releaseWindowMaterial: (() => void) | undefined
-  if (translucentChrome) {
-    const root = document.documentElement
-    const owners = Number.parseInt(root.dataset.windowMaterialOwners ?? '0', 10) || 0
-    root.dataset.windowMaterialOwners = String(owners + 1)
-    root.dataset.windowMaterial = windowMaterial
-    root.classList.add('window-material')
-    releaseWindowMaterial = () => {
-      const remaining = Math.max(0, (Number.parseInt(root.dataset.windowMaterialOwners ?? '1', 10) || 1) - 1)
-      if (remaining === 0) {
-        delete root.dataset.windowMaterialOwners
-        delete root.dataset.windowMaterial
-        root.classList.remove('window-material')
-      } else {
-        root.dataset.windowMaterialOwners = String(remaining)
-      }
-    }
-  }
-
-  let disposed = false
-  let stopWindowObservation: (() => void) | undefined
-  if (windowChrome.controls === 'custom') {
-    void windowChrome
-      .observeMaximized((maximized) => (isWindowMaximized = maximized))
-      .then((stop) => {
-        if (disposed) stop()
-        else stopWindowObservation = stop
-      })
-  } else if (windowChrome.controls === 'native') {
-    void windowChrome
-      .observeFullscreen((fullscreen) => (isWindowFullscreen = fullscreen))
-      .then((stop) => {
-        if (disposed) stop()
-        else stopWindowObservation = stop
-      })
-  }
-
-  return () => {
-    disposed = true
-    releaseWindowMaterial?.()
-    stopWindowObservation?.()
-  }
-})
 </script>
 
 <div
   class={[
     'relative flex h-svh min-h-0 flex-col overflow-hidden text-foreground',
     translucentChrome ? 'bg-transparent' : 'bg-background',
-    showWindowFrame ? 'shell-window-frame' : '',
+    host.showFrame ? 'shell-window-frame' : '',
   ]}
   data-testid="desktop-startup"
   data-status={startup.status}>
@@ -176,7 +117,7 @@ onMount(() => {
     <div
       class={[
         'flex min-w-0 items-center gap-2 px-(--shell-gutter) transition-[padding] duration-200 ease-[cubic-bezier(0.2,0,0,1)]',
-        showNativeTrafficLights ? 'ps-20' : '',
+        host.trafficLights ? 'ps-20' : '',
       ]}
       aria-label="Stravia 观策行">
       <BrandMark class="size-6" state={startup.status === 'starting' ? 'running' : 'static'} />
@@ -185,7 +126,7 @@ onMount(() => {
     <div class="min-w-0 flex-1"></div>
     {#if windowChrome.controls === 'custom'}
       <WindowControls
-        isMaximized={isWindowMaximized}
+        isMaximized={host.maximized}
         minimizeLabel={m.app_shell_minimize_window()}
         maximizeLabel={m.app_shell_maximize_window()}
         restoreLabel={m.app_shell_restore_window()}

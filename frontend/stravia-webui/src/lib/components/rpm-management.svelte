@@ -1,6 +1,5 @@
 <script lang="ts">
 import * as m from '#lib/paraglide/messages.js'
-import { createQuery, useQueryClient } from '@tanstack/svelte-query'
 import { toast } from 'svelte-sonner'
 
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
@@ -8,15 +7,15 @@ import { formatNumber } from '#lib/format.js'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import SettingRow from '#lib/components/setting-row.svelte'
 import SettingsSection from '#lib/components/settings/settings-section.svelte'
-import SettingsSheet from '#lib/components/settings/settings-sheet.svelte'
+import FormSheet from '#lib/components/form-sheet.svelte'
 import { Button } from '#lib/components/ui/button/index.js'
 import * as Field from '#lib/components/ui/field/index.js'
 import { Input } from '#lib/components/ui/input/index.js'
 import { Skeleton } from '#lib/components/ui/skeleton/index.js'
-import { loadRpm, saveRpm, rpmQueryKey, type RpmConfig } from '#lib/rpm.js'
+import { createRpmWriter, createRpmQuery, type RpmConfig } from '#lib/rpm.js'
 
-const client = useQueryClient()
-const query = createQuery(() => ({ queryKey: rpmQueryKey, queryFn: loadRpm }))
+const query = createRpmQuery()
+const write = createRpmWriter()
 
 type Draft = Pick<RpmConfig, 'preferred_wait_ms' | 'total_wait_ms' | 'queue_capacity'>
 
@@ -39,19 +38,16 @@ function openEditor(): void {
 }
 
 async function save(): Promise<void> {
+  if (saving) return
   saving = true
   error = ''
   try {
-    // 保存前读取其他表面的最新配置，只提交本表面拥有的字段。
-    const latest = await loadRpm()
-    const next = {
-      ...latest,
+    const queue = {
       preferred_wait_ms: Number(draft.preferred_wait_ms),
       total_wait_ms: Number(draft.total_wait_ms),
       queue_capacity: Number(draft.queue_capacity),
     }
-    await saveRpm(next)
-    client.setQueryData(rpmQueryKey, next)
+    await write((latest) => ({ ...latest, ...queue }))
     open = false
     toast.success(m.rpm_saved())
   } catch (cause) {
@@ -84,7 +80,7 @@ async function save(): Promise<void> {
   {/if}
 </SettingsSection>
 
-<SettingsSheet
+<FormSheet
   bind:open
   title={m.rpm_wait_title()}
   draft={() => draft}
@@ -124,4 +120,4 @@ async function save(): Promise<void> {
         disabled={saving} />
     </Field.Field>
   </Field.FieldGroup>
-</SettingsSheet>
+</FormSheet>

@@ -295,6 +295,47 @@ test('detail footer saves an RPM-only change once without rewriting the model sp
   expect(fixture.writes).toEqual([])
 })
 
+test('RPM failure after a successful specification save protects the remaining draft and retries only RPM', async ({
+  page,
+}) => {
+  const fixture = await setup(page)
+  const gate = deferred()
+  let writes = 0
+  await page.route('**/api/v1/settings/rpm_admission', async (route) => {
+    if (route.request().method() === 'PUT' && ++writes === 1) {
+      await gate.promise
+      await route.fulfill({ status: 400, json: { error: 'RPM unavailable' } })
+    } else await route.fulfill({ json: { data: null } })
+  })
+  fixture.save = async (route, detail, body) => {
+    const saved = applyChanges(detail, body.changes as Record<string, unknown>)
+    await route.fulfill({ json: { data: { ...saved, revision: 2 } } })
+  }
+  await openModel(page, 'Alpha Model')
+  const limit = page.getByRole('spinbutton', { name: 'Requests per minute', exact: true })
+  const save = page.getByRole('button', { name: 'Save model', exact: true })
+  await nameField(page).fill('Saved specification')
+  await limit.fill('75')
+  await save.click()
+  await expect.poll(() => writes).toBe(1)
+  await expect(page.getByText('Model details saved', { exact: false }).first()).toBeVisible()
+  await expect(nameField(page)).toBeDisabled()
+  await page.evaluate(() => history.back())
+  await expect(page).toHaveURL(/model=model-a/)
+  gate.resolve()
+  await expect(limit).toHaveAttribute('aria-invalid', 'true')
+  await page.getByRole('button', { name: 'Cancel', exact: true }).click()
+  await expect(discardDialog(page)).toBeVisible()
+  await page.getByRole('button', { name: 'Keep editing' }).click()
+  await expect(limit).toHaveValue('75')
+  await save.click()
+  await expect(page.getByText('RPM settings saved')).toBeVisible()
+  expect(writes).toBe(2)
+  expect(fixture.writes).toHaveLength(1)
+  await page.getByRole('button', { name: 'Cancel', exact: true }).click()
+  await expect(page).toHaveURL(`/admin${basePath}?view=models`)
+})
+
 test('late Alpha detail cannot replace Beta after an in-app model switch', async ({ page }) => {
   const fixture = await setup(page)
   const gate = deferred()

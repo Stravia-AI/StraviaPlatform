@@ -59,7 +59,7 @@ function handleNavigate(): void {
 }
 </script>
 
-<AlertDialog.Root {open} onOpenChange={handleOpenChange}>
+<AlertDialog.Root pending={busy} bind:open={() => open, handleOpenChange}>
   <AlertDialog.Content data-slot="resource-conflict-dialog" class="max-w-[calc(100%-2rem)]! sm:max-w-lg! shadow-lg">
     <AlertDialog.Header class="place-items-start! text-left!">
       <div class="flex w-full items-start gap-2.5">
@@ -91,7 +91,7 @@ function handleNavigate(): void {
         {#each groups as group (group.kind)}
           <div class="overflow-hidden rounded-lg border border-border bg-card" data-blocker-kind={group.kind}>
             <div class="flex items-center justify-between gap-2 border-b border-border bg-muted/35 px-3 py-1.5">
-              <Badge variant="secondary" class="text-[11px] font-medium">
+              <Badge size="compact" variant="secondary">
                 {blockerKindLabel(group.kind)}
               </Badge>
               <span class="font-technical text-xs text-muted-foreground tabular-nums">{group.items.length}</span>
@@ -118,7 +118,13 @@ function handleNavigate(): void {
                     {/if}
                   </div>
                   {#if href}
-                    <Button {href} variant="outline" size="xs" class="shrink-0" onclick={handleNavigate}>
+                    <Button
+                      {href}
+                      variant="outline"
+                      size="xs"
+                      class="shrink-0"
+                      disabled={busy}
+                      onclick={handleNavigate}>
                       {m.resource_conflict_open_blocker()}
                       <ArrowUpRightIcon data-icon="inline-end" />
                     </Button>

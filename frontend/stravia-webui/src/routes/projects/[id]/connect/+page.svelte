@@ -1379,6 +1379,22 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
 </RoutePage>
 
 <style>
+@layer components {
+  section :global(.route-code-plane) {
+    max-height: 32rem;
+    overflow: auto;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    background: color-mix(in oklch, var(--foreground) 3%, var(--background));
+    padding: 1rem;
+    font-family: var(--font-technical);
+    font-size: 0.75rem;
+    line-height: 1.65;
+    tab-size: 2;
+    white-space: pre-wrap;
+  }
+}
+
 @container route-page (min-width: 68rem) {
   .route-code-plane {
     min-height: 0;

@@ -5,6 +5,7 @@ import CalendarRangeIcon from '@lucide/svelte/icons/calendar-range'
 import * as m from '#lib/paraglide/messages.js'
 import { formatLogTime } from '#lib/format.js'
 import { Button } from '#lib/components/ui/button/index.js'
+import * as ButtonGroup from '#lib/components/ui/button-group/index.js'
 import * as Select from '#lib/components/ui/select/index.js'
 
 interface PresetOption {
@@ -78,18 +79,20 @@ let {
       </Select.Group>
     </Select.Content>
   </Select.Root>
-  <Button variant="ghost" size="sm" disabled={olderDisabled} aria-label={olderLabel} onclick={() => onolder()}>
-    {m.observation_older_window()}
-  </Button>
-  <Button variant="ghost" size="sm" class="range-picker" aria-label={rangeLabel} onclick={() => onrange()}>
-    <CalendarRangeIcon data-icon="inline-start" />
-    <span class="range-label">
-      {formatLogTime(startMs)} — {live ? m.observation_live() : formatLogTime(endMs)}
-    </span>
-  </Button>
-  <Button variant="ghost" size="sm" disabled={newerDisabled} aria-label={newerLabel} onclick={() => onnewer()}>
-    {m.observation_newer_window()}
-  </Button>
+  <ButtonGroup.Root aria-label={selectLabel} class="window-commands min-w-0 max-w-full items-center">
+    <Button variant="ghost" size="sm" disabled={olderDisabled} aria-label={olderLabel} onclick={() => onolder()}>
+      {m.observation_older_window()}
+    </Button>
+    <Button variant="ghost" size="sm" class="range-picker" aria-label={rangeLabel} onclick={() => onrange()}>
+      <CalendarRangeIcon data-icon="inline-start" />
+      <span class="range-label">
+        {formatLogTime(startMs)} — {live ? m.observation_live() : formatLogTime(endMs)}
+      </span>
+    </Button>
+    <Button variant="ghost" size="sm" disabled={newerDisabled} aria-label={newerLabel} onclick={() => onnewer()}>
+      {m.observation_newer_window()}
+    </Button>
+  </ButtonGroup.Root>
   {#if trailing}{@render trailing()}{/if}
 </div>
 
@@ -101,6 +104,11 @@ let {
   align-items: center;
   gap: 0.3rem;
 }
+.window-controls :global(.range-picker) {
+  height: auto;
+  min-width: 0;
+  flex-shrink: 1;
+}
 .range-label {
   font-family: var(--font-technical);
   font-size: 0.75rem;
@@ -111,10 +119,24 @@ let {
   .window-controls {
     justify-content: space-between;
   }
+  .window-controls :global(.window-commands) {
+    display: contents;
+  }
   .window-controls :global(.range-picker) {
     order: 1;
     width: 100%;
-    height: auto;
+  }
+}
+@container route-page (width < 34rem) {
+  .window-controls :global([data-slot='select-trigger']) {
+    flex: 1 1 0;
+  }
+  .window-controls :global([data-slot='button']) {
+    padding-inline: 0.375rem;
+    min-height: 2rem;
+  }
+  .range-label {
+    text-wrap: balance;
   }
 }
 </style>

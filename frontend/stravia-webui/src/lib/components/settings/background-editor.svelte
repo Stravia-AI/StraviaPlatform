@@ -5,6 +5,8 @@ import { onDestroy } from 'svelte'
 import { CUSTOM_BACKGROUND_FORMATS, validateCustomBackgroundFile } from '#lib/appearance.js'
 import { personalSettings } from '#lib/personal-settings.svelte.js'
 import { encodeCustomBackground, type CustomBackground } from '#lib/custom-background-store.js'
+import { DraftGuard } from '#lib/draft-guard.svelte.js'
+import DraftDiscardDialog from '#lib/components/draft-discard-dialog.svelte'
 import { Button } from '#lib/components/ui/button/index.js'
 import * as Dialog from '#lib/components/ui/dialog/index.js'
 import * as Field from '#lib/components/ui/field/index.js'
@@ -25,6 +27,11 @@ let fileInput: HTMLInputElement
 let busy = $state(false)
 let error = $state('')
 let destroyed = false
+const guard = new DraftGuard({
+  busy: () => busy,
+  dirty: () =>
+    replacement !== null || name !== initialName || position !== item.position || highlight !== item.highlight,
+})
 const positions = $derived([
   { value: '-100', label: m.settings_background_left() },
   { value: '0', label: m.settings_background_center() },
@@ -81,10 +88,20 @@ async function save(): Promise<void> {
 }
 </script>
 
-<Dialog.Root bind:open={() => true, (open) => !open && !busy && onclose()}>
+<Dialog.Root
+  bind:open={
+    () => true,
+    guard.openChange((open) => {
+      if (!open) onclose()
+    })
+  }>
   <Dialog.Content
     class="sm:max-w-[34rem]"
     showCloseButton={!busy}
+    onOpenAutoFocus={(event: Event) => {
+      event.preventDefault()
+      document.getElementById('background-name')?.focus()
+    }}
     onEscapeKeydown={(event: KeyboardEvent) => busy && event.preventDefault()}
     onInteractOutside={(event: Event) => busy && event.preventDefault()}>
     <Dialog.Header class="gap-1">
@@ -146,8 +163,11 @@ async function save(): Promise<void> {
             disabled={busy}
             dir="auto"
             autocomplete="off"
-            aria-invalid={!name.trim()} />
-          {#if !name.trim()}<Field.Error role="alert">{m.settings_background_name_required()}</Field.Error>{/if}
+            aria-invalid={!name.trim()}
+            aria-describedby={!name.trim() ? 'background-name-error' : undefined} />
+          {#if !name.trim()}<Field.Error id="background-name-error">
+              {m.settings_background_name_required()}
+            </Field.Error>{/if}
         </Field.Field>
         <Field.Field>
           <div class="flex flex-wrap items-center justify-between gap-2">
@@ -190,7 +210,9 @@ async function save(): Promise<void> {
     </form>
     {#if error}<Field.Error role="alert">{error}</Field.Error>{/if}
     <Dialog.Footer class="flex-row justify-end">
-      <Button type="button" variant="outline" disabled={busy} onclick={onclose}>{m.common_cancel()}</Button>
+      <Button type="button" variant="outline" disabled={busy} onclick={() => guard.request(onclose)}>
+        {m.common_cancel()}
+      </Button>
       <Button type="submit" form="background-settings" disabled={busy || !name.trim()}>
         {#if busy}<Spinner data-icon="inline-start" />{/if}
         {m.common_save()}
@@ -198,3 +220,4 @@ async function save(): Promise<void> {
     </Dialog.Footer>
   </Dialog.Content>
 </Dialog.Root>
+<DraftDiscardDialog {guard} />

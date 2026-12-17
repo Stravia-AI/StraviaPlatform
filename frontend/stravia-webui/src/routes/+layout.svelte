@@ -1,16 +1,17 @@
 <script lang="ts">
 import RoutePage from '#lib/components/route-page.svelte'
 import { browser } from '$app/env'
-import { afterNavigate } from '$app/navigation'
+import { afterNavigate, goto } from '$app/navigation'
 import { resolve } from '$app/paths'
 import { page } from '$app/state'
 import { QueryClient, QueryClientProvider } from '@tanstack/svelte-query'
-import { mode, ModeWatcher } from 'mode-watcher'
-import { appearance } from '#lib/appearance.svelte.js'
+import { ModeWatcher } from 'mode-watcher'
+import { useShellAppearance } from '#lib/shell-appearance.svelte.js'
+import { provideDraftNavigation } from '#lib/draft-guard.svelte.js'
 import { personalSettings } from '#lib/personal-settings.svelte.js'
-import { onMount, untrack } from 'svelte'
-import type { Component, Snippet } from 'svelte'
+import { onMount, type Snippet } from 'svelte'
 import '../app.css'
+import '#lib/components/shell.css'
 import AppShell from '#lib/components/app-shell.svelte'
 import { ensureBuildExtensionsRegistered } from '#lib/extensions/index.js'
 import DesktopStartup from '#lib/components/desktop-startup.svelte'
@@ -25,6 +26,7 @@ import { Button } from '#lib/components/ui/button/index.js'
 import { Toaster } from '#lib/components/ui/sonner/index.js'
 import * as Tooltip from '#lib/components/ui/tooltip/index.js'
 import { projectPath, projectRoute } from '#lib/project-workspace.js'
+import { projectReturn } from '#lib/admin-workspace.js'
 import { setConnectSetup } from '#lib/connect-setup.js'
 import { ConsoleChats, setConsoleChats } from '#lib/console-chat.svelte.js'
 import type { ConnectSetup } from '#lib/connect-setup.js'
@@ -46,6 +48,7 @@ import {
 } from '#lib/product-update.svelte.js'
 
 let { children }: { children: Snippet } = $props()
+provideDraftNavigation()
 const connectSetup = $state<ConnectSetup>({ draft: undefined, createKey: false })
 setConnectSetup(connectSetup)
 const chats = new ConsoleChats()
@@ -76,39 +79,9 @@ const extensions = ensureBuildExtensionsRegistered()
 const matchedPublicRoute = $derived(extensions.matchPublicRoute(page.url.pathname))
 const isPublicExtensionRoute = $derived(matchedPublicRoute !== null)
 const isPublicAuthRoute = $derived(page.url.pathname === '/login' || page.url.pathname === '/setup')
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-let loadedPublicRoute = $state<{ id: string; component: Component<any> } | null>(null)
-let publicRouteError = $state<unknown>(null)
-
-$effect(() => {
-  const current = matchedPublicRoute
-  if (!current) {
-    loadedPublicRoute = null
-    publicRouteError = null
-    return
-  }
-  const route = current.route
-  if (untrack(() => loadedPublicRoute?.id === route.id)) {
-    publicRouteError = null
-    return
-  }
-  let cancelled = false
-  loadedPublicRoute = null
-  publicRouteError = null
-  void route
-    .load()
-    .then((mod) => {
-      if (cancelled) return
-      loadedPublicRoute = { id: route.id, component: mod.default }
-    })
-    .catch((error: unknown) => {
-      if (cancelled) return
-      publicRouteError = error
-    })
-  return () => {
-    cancelled = true
-  }
-})
+// The registry returns the same route object for parameter-only changes. Load once per matched route.
+const publicRoute = $derived(matchedPublicRoute?.route)
+const publicModule = $derived(publicRoute?.load())
 
 let desktopStartup = $state.raw<DesktopStartupState>(initialDesktopStartupState)
 let serverStartup = $state.raw<ServerStartupState>(initialServerStartupState)
@@ -182,49 +155,11 @@ $effect(() => {
 const desktopE2eBridge =
   browser && isTauri && import.meta.env.MODE === 'desktop-e2e' ? import('@wdio/tauri-plugin') : Promise.resolve()
 
+useShellAppearance()
 if (browser) {
-  appearance.restore()
-  document.documentElement.style.removeProperty('background-color')
   localeState.restore()
   experimentalFeatures.restore()
 }
-
-// 首次挂载只记录表面色。保留 ModeWatcher 对文字和控件的即时换色，仅让壳层底色补间。
-let previousPaint: { mode: string; palette: string; paper: string; sidebar: string } | undefined
-$effect(() => {
-  const scheme = mode.current
-  if (!scheme) return
-  const root = document.documentElement
-  const style = getComputedStyle(root)
-  const next = {
-    mode: scheme,
-    palette: appearance.palette,
-    paper: style.getPropertyValue('--background').trim(),
-    sidebar: style.getPropertyValue('--sidebar').trim(),
-  }
-  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', next.paper)
-  const previous = previousPaint
-  previousPaint = next
-  if (!previous || (previous.mode === scheme && previous.palette === next.palette)) return
-  if (matchMedia('(prefers-reduced-motion: reduce)').matches) return
-
-  const animations: Animation[] = []
-  const sameMode = previous.mode === scheme
-  function blend(selector: string, before: string, after: string) {
-    // 跨明暗从接近新纸面的亮度开始，避免经过灰底灰字。末帧自动回到当前 CSS 表面。
-    const from = sameMode ? before : `color-mix(in oklab, ${after}, ${before} 7%)`
-    for (const surface of document.querySelectorAll(selector)) {
-      animations.push(surface.animate([{ backgroundColor: from, offset: 0 }], { duration: 170, easing: 'ease-out' }))
-    }
-  }
-  if (root.dataset.background === 'none') blend('.shell-wallpaper', previous.paper, next.paper)
-  if (!root.classList.contains('window-material')) {
-    blend('.shell-titlebar, [data-slot="sidebar-inner"]', previous.sidebar, next.sidebar)
-  }
-  return () => {
-    for (const animation of animations) animation.cancel()
-  }
-})
 
 onMount(() => {
   let disposed = false
@@ -263,6 +198,12 @@ onMount(() => {
       }
       if (!desktop && (state.mode === 'server' || state.mode === 'unavailable') && !state.authenticated) {
         if (!authenticationPage) {
+          // Keep a project deep link on this login history entry, not in a cross-tab preference or a redirect parameter.
+          const destination = projectReturn(page.url, undefined)
+          if (destination) {
+            await goto(resolve('/login'), { replace: true, persistState: true, state: { projectReturn: destination } })
+            return true
+          }
           window.location.replace('/login')
           return false
         }
@@ -273,8 +214,7 @@ onMount(() => {
           ((state.mode === 'server' || state.mode === 'unavailable') && state.authenticated)) &&
         (authenticationPage || setupPage)
       ) {
-        window.location.replace('/')
-
+        window.location.replace(authenticationPage ? (page.state.projectReturn ?? '/') : '/')
         return false
       }
       if (state.authenticated) await personalSettings.refresh()
@@ -354,7 +294,8 @@ onMount(() => {
 })
 </script>
 
-<svelte:window onpagehide={() => void chats.stopAll()} onbeforeunload={() => void chats.stopAll()} />
+<!-- beforeunload can still be cancelled by the user. Live chunks are already checkpointed locally. -->
+<svelte:window onpagehide={() => void chats.stopAll()} />
 
 <ModeWatcher defaultMode="system" modeStorageKey="stravia-theme" disableHeadScriptInjection synchronousModeChanges />
 
@@ -366,16 +307,17 @@ onMount(() => {
           class: 'pointer-events-none',
           classes: { actionButton: 'pointer-events-auto', cancelButton: 'pointer-events-auto' },
         }} />
-      {#if publicRouteError}
-        <RoutePage variant="standalone" class="h-svh overflow-y-auto">
-          <p class="text-sm text-destructive">
-            {publicRouteError instanceof Error ? publicRouteError.message : m.workers_detail_load_failed()}
-          </p>
-        </RoutePage>
-      {:else if loadedPublicRoute && loadedPublicRoute.id === matchedPublicRoute.route.id}
-        {@const PublicRouteComponent = loadedPublicRoute.component}
-        <PublicRouteComponent params={matchedPublicRoute.params} />
-      {/if}
+      {#key publicRoute}
+        {#await publicModule then mod}
+          {#if mod && matchedPublicRoute}<mod.default params={matchedPublicRoute.params} />{/if}
+        {:catch error}
+          <RoutePage variant="standalone" class="h-svh overflow-y-auto">
+            <p class="text-sm text-destructive">
+              {error instanceof Error ? error.message : m.workers_detail_load_failed()}
+            </p>
+          </RoutePage>
+        {/await}
+      {/key}
     </Tooltip.Provider>
   </QueryClientProvider>
 {:else if isTauri && (!authReady || desktopStartup.status !== 'ready')}

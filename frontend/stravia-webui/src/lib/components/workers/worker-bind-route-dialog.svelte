@@ -202,7 +202,7 @@ async function submitBind(event: SubmitEvent): Promise<void> {
                 <span class="text-sm font-medium text-foreground">
                   {preselectedModel.display_name?.trim() || preselectedModel.model_id}
                 </span>
-                <Badge variant="outline" class="font-technical text-[11px]">{preselectedModel.engine_id}</Badge>
+                <Badge size="compact" variant="outline" class="font-technical">{preselectedModel.engine_id}</Badge>
               </div>
               <TechnicalValue value={preselectedModel.model_id} class="text-muted-foreground" />
             </div>

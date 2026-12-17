@@ -66,6 +66,7 @@ let failedCursor = $state<number | null>(null)
 const failed = $derived(failedCursor !== null && failedCursor === olderCursor)
 let hasNewActivity = $state(false)
 let activityCursor = untrack(() => olderCursor)
+let previousActivityKey = untrack(() => activityKey)
 
 // Tab 隐藏时视口尺寸归零、滚动位置丢失；重新显示时按隐藏前到底部的距离还原阅读位置。
 let visibleHeight = 0
@@ -137,9 +138,12 @@ $effect(() => {
   const key = activityKey
   const cursor = olderCursor
   untrack(() => {
+    // Layout changes can invalidate the prop getters without changing the source revision.
+    const changed = !Object.is(key, previousActivityKey)
     const prepended = cursor !== activityCursor
+    previousActivityKey = key
     activityCursor = cursor
-    if (key === undefined || prepended || !viewport) return
+    if (!changed || key === undefined || prepended || !viewport) return
     if (!pinned) hasNewActivity = true
   })
 })

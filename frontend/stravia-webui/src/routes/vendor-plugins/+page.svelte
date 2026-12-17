@@ -995,7 +995,7 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
             id="marketplace-source-filter"
             class={cn(
               'max-w-full min-w-0 @3xl/route-page:flex-[0_0_12rem]',
-              search.chips.length ? 'basis-full' : 'flex-[1_0_13rem]',
+              search.chipGroups.length ? 'basis-full' : 'flex-[1_0_13rem]',
             )}
             value={sourceFilter}
             options={sources.map((source) => ({ value: source.id, label: source.repository }))}
@@ -1058,7 +1058,7 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
   <Sheet.Content
     bind:ref={detailContent}
     side="right"
-    class="route-overlay-content-md w-full! gap-0"
+    width="40rem"
     closeLabel={m.common_close()}
     onOpenAutoFocus={focusDetailClose}
     onCloseAutoFocus={(event: Event) => {
@@ -1186,7 +1186,7 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
   </Sheet.Content>
 </Sheet.Root>
 
-<AlertDialog.Root bind:open={() => uninstallOpen, setUninstallOpen}>
+<AlertDialog.Root bind:open={() => uninstallOpen, setUninstallOpen} pending={uninstalling}>
   {#if uninstallTarget}
     <AlertDialog.Content class="max-h-[calc(100svh-2rem)] overflow-y-auto sm:max-w-lg">
       <AlertDialog.Header>
@@ -1212,16 +1212,8 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
       </div>
 
       <AlertDialog.Footer>
-        <AlertDialog.Cancel disabled={uninstalling}>{m.common_cancel()}</AlertDialog.Cancel>
-        <AlertDialog.Action
-          variant="destructive"
-          disabled={uninstalling}
-          aria-busy={uninstalling}
-          onclick={(event: MouseEvent) => {
-            event.preventDefault()
-            void uninstallPlugin()
-          }}>
-          {#if uninstalling}<Spinner data-icon="inline-start" />{/if}
+        <AlertDialog.Cancel>{m.common_cancel()}</AlertDialog.Cancel>
+        <AlertDialog.Action variant="destructive" onclick={() => void uninstallPlugin()}>
           {uninstalling ? m.vendor_plugins_uninstalling() : m.vendor_plugins_uninstall_confirm()}
         </AlertDialog.Action>
       </AlertDialog.Footer>

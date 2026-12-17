@@ -1,48 +1,28 @@
 <script lang="ts">
-import { spendRefresh } from '#lib/spend.js'
 import * as m from '#lib/paraglide/messages.js'
 import { resolve } from '$app/paths'
-import { goto, onNavigate } from '$app/navigation'
+import { useWorkspaceNavigation } from '#lib/workspace-navigation.svelte.js'
 import { page } from '$app/state'
-import { createQuery, skipToken } from '@tanstack/svelte-query'
+import { createQuery } from '@tanstack/svelte-query'
 import ArrowLeftIcon from '@lucide/svelte/icons/arrow-left'
-import BlocksIcon from '@lucide/svelte/icons/blocks'
-import ChartNoAxesCombinedIcon from '@lucide/svelte/icons/chart-no-axes-combined'
 import ChevronDownIcon from '@lucide/svelte/icons/chevron-down'
 import ChevronRightIcon from '@lucide/svelte/icons/chevron-right'
-import CogIcon from '@lucide/svelte/icons/cog'
-import CpuIcon from '@lucide/svelte/icons/cpu'
 import FolderKanbanIcon from '@lucide/svelte/icons/folder-kanban'
 import GaugeIcon from '@lucide/svelte/icons/gauge'
 import GlobeIcon from '@lucide/svelte/icons/globe'
-import KeyRoundIcon from '@lucide/svelte/icons/key-round'
 import MenuIcon from '@lucide/svelte/icons/menu'
-import ListTreeIcon from '@lucide/svelte/icons/list-tree'
 import PanelLeftIcon from '@lucide/svelte/icons/panel-left'
-import PackageOpenIcon from '@lucide/svelte/icons/package-open'
-import PlugZapIcon from '@lucide/svelte/icons/plug-zap'
-import ScrollTextIcon from '@lucide/svelte/icons/scroll-text'
 import UserRoundIcon from '@lucide/svelte/icons/user-round'
 import SignOutIcon from '@lucide/svelte/icons/log-out'
-import WalletIcon from '@lucide/svelte/icons/wallet'
-import { userPrefersMode } from 'mode-watcher'
 import { onMount, tick, untrack } from 'svelte'
 import type { Snippet } from 'svelte'
 import { toast } from 'svelte-sonner'
-import { admin, adminIdentityQuery, capabilitiesQueryOptions, isTauri } from '#lib/admin-client.js'
+import { admin, adminIdentityQuery, isTauri } from '#lib/admin-client.js'
 import { logout } from '#lib/auth.js'
 import { getConsoleChats } from '#lib/console-chat.svelte.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
-import type { ExperimentalFeatureId } from '#lib/experimental-features.js'
-import { experimentalFeatures } from '#lib/experimental-features.svelte.js'
-import { ensureBuildExtensionsRegistered, type ExtensionNavSection } from '#lib/extensions/index.js'
-import { createWindowChrome } from '#lib/window-chrome.js'
-import { projectRoute, workspaceProject } from '#lib/project-workspace.js'
-import { rememberProject } from '#lib/project-selection.js'
-import { featureTemplates } from '#lib/feature-templates.js'
-import { adminPath, projectReturn } from '#lib/admin-workspace.js'
-import { bookmarkDestination } from '#lib/workspace-bookmarks.js'
-import { projectNavigation } from '#lib/project-navigation.js'
+import { useShellWindow } from '#lib/shell-window.svelte.js'
+import { adminPath } from '#lib/admin-workspace.js'
 import ProjectSwitcher from '#lib/components/project-switcher.svelte'
 import ProjectLaunch from '#lib/components/project-launch.svelte'
 import ProjectScope from '#lib/components/project-scope.svelte'
@@ -69,21 +49,14 @@ const shellMode = $derived(
     : ('navigation' as const),
 )
 const SIDEBAR_STORAGE_KEY = 'stravia-sidebar-state'
-const windowChrome = createWindowChrome()
-const windowMaterial = windowChrome.material
-const translucentChrome = windowMaterial !== 'opaque'
+const host = useShellWindow()
+const { windowChrome, translucentChrome } = host
 let navigationOpen = $state(false)
 let jumpOpen = $state(false)
 let navigationPanel = $state<HTMLElement | null>(null)
 let navigationTrigger = $state<HTMLButtonElement | null>(null)
 let isDesktopNavigation = $state(false)
 let sidebarCollapsed = $state(false)
-let isWindowMaximized = $state(false)
-let isWindowFullscreen = $state(false)
-const showWindowFrame = $derived(
-  windowChrome.controls === 'custom' && windowMaterial === 'opaque' && !isWindowMaximized,
-)
-const showNativeTrafficLights = $derived(windowChrome.controls === 'native' && !isWindowFullscreen)
 let signedOut = $state(false)
 const hasNavigation = $derived(!signedOut && shellMode === 'navigation')
 
@@ -95,83 +68,36 @@ const marketplaceQuery = createQuery(() => ({
 }))
 const marketplaceUpdateCount = $derived(marketplaceQuery.data?.update_count ?? 0)
 
-// 版本能力决定哪些扩展入口出现；社区版构建不注册任何扩展模块，导航与今天完全一致。
-const extensions = ensureBuildExtensionsRegistered()
-const capabilitiesQuery = createQuery(() => ({ ...capabilitiesQueryOptions(), enabled: hasNavigation }))
-const capabilities = $derived(capabilitiesQuery.data?.capabilities ?? [])
+const workspace = useWorkspaceNavigation(
+  () => hasNavigation,
+  () => jumpOpen,
+)
+const { projectQuery, capabilitiesQuery, workspaceHref, isCurrent } = workspace
+const {
+  route,
+  managedId,
+  projectId,
+  project,
+  projectNav,
+  inAdmin,
+  currentPath,
+  returnTask,
+  bookmark,
+  navigationGroups,
+  jumpItems,
+  breadcrumbItems,
+  shellTopSlots,
+} = $derived(workspace.current)
 const showAccount = $derived(
   hasNavigation && !isTauri && capabilitiesQuery.isSuccess && capabilitiesQuery.data.auth_mode !== 'single_admin',
 )
 const auth = createQuery(() => ({ ...adminIdentityQuery, enabled: showAccount }))
 const username = $derived(showAccount && auth.isSuccess ? auth.data?.username?.trim() : undefined)
 const initial = $derived(username && new Intl.Segmenter().segment(username).containing(0)?.segment.toUpperCase())
-const shellTopSlots = $derived.by(() =>
-  extensions
-    .activeSlots(capabilities, 'shell:top')
-    .map((contribution) => ({
-      id: contribution.id,
-      title: contribution.title?.().trim() || null,
-      description: contribution.description?.().trim() || null,
-      href: contribution.href,
-    }))
-    .filter((contribution) => contribution.title !== null || contribution.description !== null),
-)
-
-const inAdmin = $derived(page.url.pathname === '/admin' || page.url.pathname.startsWith('/admin/'))
-const currentPath = $derived(inAdmin ? page.url.pathname.slice('/admin'.length) : page.url.pathname)
-
-// Persist only on this history entry: reload/back restore their own origin, a fresh deep link has none.
-const returnTask = $derived(page.state.projectReturn)
-onNavigate(({ type, to }) => {
-  if (!to || type === 'popstate') return
-  const source = projectReturn(page.shallow?.url ?? page.url, returnTask)
-  const { pathname, search, hash } = to.url
-  if (!source || !(pathname === '/admin' || pathname.startsWith('/admin/'))) return
-  return () => {
-    if (page.state.projectReturn === source) return
-    void goto(resolve(pathname + search + hash), {
-      replace: true,
-      reset: false,
-      shallow: true,
-      state: { ...page.state, projectReturn: source },
-      persistState: true,
-    })
-  }
-})
-
-function workspaceHref(href: string): string {
-  return adminPath(href.slice(1))
-}
-const route = $derived(hasNavigation ? projectRoute(page.route.id, page.params.id) : null)
-const managedId = $derived(page.route.id === '/admin/projects/[id]' ? page.params.id : undefined)
-const projectId = $derived(route?.id ?? managedId)
-const projectQuery = createQuery(() => {
-  const id = projectId
-  return {
-    queryKey: ['project', id],
-    queryFn: id ? () => admin.projects.get(id) : skipToken,
-    staleTime: 0,
-    ...spendRefresh,
-  }
-})
-const inaccessibleProject = $derived.by(() => {
-  const error = projectQuery.error
-  return (
-    !!error &&
-    (error.message === 'project not found' || ('status' in error && (error.status === 403 || error.status === 404)))
-  )
-})
-const project = $derived(
-  projectQuery.isError && (!managedId || !projectQuery.data || inaccessibleProject)
-    ? undefined
-    : workspaceProject(managedId ? { id: managedId, task: '' } : route, projectQuery.data),
-)
 const chat = $derived.by(() => {
   const id = route && project?.id
   return id ? untrack(() => chats.forProject(id)) : null
 })
-const breadcrumbProviderId = $derived(page.route.id === '/providers/[id]' ? (page.params.id ?? '') : '')
-const breadcrumbWorkerId = $derived(page.route.id === '/workers/[id]' ? (page.params.id ?? '') : '')
 
 const navigationTriggerLabel = $derived(
   isDesktopNavigation
@@ -180,228 +106,6 @@ const navigationTriggerLabel = $derived(
       : m.app_shell_collapse_navigation()
     : m.app_shell_open_navigation(),
 )
-
-$effect(() => {
-  const themePreference = userPrefersMode.current
-
-  windowChrome.syncTheme(themePreference === 'system' ? null : themePreference)
-})
-
-interface NavigationItem {
-  href: string
-  label: () => string
-  icon: typeof CogIcon
-  beta?: boolean
-  experimentalFeature?: ExperimentalFeatureId
-  /** 扩展入口提供的短标记；内置入口不使用。 */
-  badge?: () => string
-}
-
-interface NavigationGroup {
-  section?: ExtensionNavSection
-  label: () => string
-  items: NavigationItem[]
-}
-
-const builtInNavigationGroups = $derived<NavigationGroup[]>([
-  {
-    label: m.app_shell_nav_resources,
-    items: [
-      { href: '/projects', label: m.app_shell_nav_projects, icon: FolderKanbanIcon },
-      { href: '/api-keys', label: m.app_shell_nav_api_keys, icon: KeyRoundIcon },
-    ],
-  },
-  {
-    section: 'setup',
-    label: m.app_shell_nav_infrastructure,
-    items: [
-      { href: '/providers', label: m.app_shell_nav_model_services, icon: PlugZapIcon },
-      { href: '/allowances', label: m.app_shell_nav_allowances, icon: WalletIcon },
-      { href: '/workers', label: m.app_shell_nav_workers, icon: CpuIcon, experimentalFeature: 'workers' },
-      { href: '/models', label: m.app_shell_nav_models, icon: ListTreeIcon },
-    ],
-  },
-
-  {
-    section: 'advanced',
-    label: m.app_shell_nav_platform,
-    items: [
-      { href: '/features', label: m.feature_defaults_title, icon: BlocksIcon },
-      { href: '/vendor-plugins', label: m.app_shell_nav_vendor_plugins, icon: PackageOpenIcon },
-    ],
-  },
-
-  {
-    section: 'monitor',
-    label: m.app_shell_nav_observability,
-    items: [
-      { href: '/logs', label: m.app_shell_nav_request_history, icon: ScrollTextIcon },
-      { href: '/stats', label: m.app_shell_nav_usage, icon: ChartNoAxesCombinedIcon },
-    ],
-  },
-
-  {
-    section: 'system',
-    label: m.app_shell_nav_system,
-    items: [{ href: '/settings', label: m.app_shell_nav_settings, icon: CogIcon }],
-  },
-])
-
-// 能力开启的扩展入口接在所属分组的内置项之后，侧栏与 breadcrumb 共用同一份导航。
-const navigationGroups = $derived(
-  builtInNavigationGroups.map((group) => ({
-    ...group,
-    items: [
-      ...group.items.filter(
-        (item) => !item.experimentalFeature || experimentalFeatures.isEnabled(item.experimentalFeature),
-      ),
-      ...(group.section ? extensions.activeNavItems(capabilities, group.section) : []).map(
-        ({ href, label, badge }): NavigationItem => ({ href, label, badge, icon: BlocksIcon }),
-      ),
-    ],
-  })),
-)
-
-type BreadcrumbItem = { label: string; href?: string }
-
-const breadcrumbProvidersQuery = createQuery(() => ({
-  queryKey: ['providers'],
-  queryFn: admin.providers.list,
-  enabled: Boolean(breadcrumbProviderId),
-}))
-const breadcrumbWorkersQuery = createQuery(() => ({
-  queryKey: ['workers'],
-  queryFn: admin.workers.list,
-  enabled: Boolean(breadcrumbWorkerId) && experimentalFeatures.isEnabled('workers'),
-}))
-const visitedId = $derived(route && !projectQuery.isFetching ? project?.id : undefined)
-$effect(() => {
-  if (visitedId) rememberProject(visitedId)
-})
-
-$effect(() => {
-  if (route && inaccessibleProject && !projectQuery.isFetching) {
-    void goto(resolve('/projects?unavailable'), { replace: true })
-  }
-})
-
-const projectTabs = $derived(extensions.activeProjectDetailTabs(capabilities))
-const projectNav = $derived(
-  route ? projectNavigation(route, page.params.feature ? null : page.url.searchParams.get('view'), projectTabs) : null,
-)
-// 跳转只列当前工作空间已有的页面，沿用侧栏的能力、实验功能和扩展筛选。
-const jumpItems = $derived.by(() => {
-  if (!jumpOpen) return []
-  if (route) {
-    if (!project || !projectNav) return []
-    const { items, active } = projectNav
-    return items.map((item) => ({ ...item, current: item === active }))
-  }
-  const overview = {
-    href: adminPath(),
-    label: m.app_shell_nav_admin,
-    icon: GlobeIcon,
-    current: inAdmin && !currentPath,
-  }
-  if (!inAdmin) {
-    return [
-      { href: '/projects', label: m.projects_all, icon: FolderKanbanIcon, current: currentPath === '/projects' },
-      overview,
-    ]
-  }
-  return [
-    overview,
-    ...navigationGroups.flatMap((group) =>
-      group.items.map((item) => ({ ...item, href: workspaceHref(item.href), current: isCurrent(item.href) })),
-    ),
-  ]
-})
-const bookmark = $derived(bookmarkDestination(page.url, route, capabilitiesQuery.data ? projectTabs : undefined))
-$effect(() => {
-  if (bookmark) void goto(resolve(bookmark), { replace: true })
-})
-const activeTemplate = $derived(inAdmin ? featureTemplates.find((item) => item.href === currentPath) : undefined)
-const breadcrumbItems = $derived.by((): BreadcrumbItem[] => {
-  const items = taskBreadcrumbs()
-  if (!inAdmin) return items
-  const label = m.app_shell_nav_admin()
-  return items.length ? [{ label, href: adminPath() }, ...items] : [{ label }]
-})
-
-function taskBreadcrumbs(): BreadcrumbItem[] {
-  if (projectNav) return [{ label: projectNav.active.label() }]
-  if (activeTemplate)
-    return [{ label: m.feature_defaults_title(), href: adminPath('features') }, { label: activeTemplate.label() }]
-  if (!inAdmin && currentPath === '/projects') return [{ label: m.projects_all() }]
-  if (currentPath === '/account') return [{ label: m.account_personal_settings() }]
-
-  const navigationItem = findNavigationItem(currentPath)
-
-  if (currentPath.startsWith('/ext/')) {
-    const matchedExtension = extensions.matchRoute(capabilities, currentPath.slice('/ext'.length))
-    if (navigationItem) {
-      const parent = { label: navigationItem.label() }
-      const itemPath = navigationHrefPath(navigationItem.href)
-      if (currentPath === itemPath) return [parent]
-      const leafLabel = matchedExtension?.route.breadcrumbLabel?.()
-      return leafLabel ? [{ ...parent, href: workspaceHref(navigationItem.href) }, { label: leafLabel }] : [parent]
-    }
-    const leafLabel = matchedExtension?.route.breadcrumbLabel?.()
-    return leafLabel ? [{ label: leafLabel }] : []
-  }
-
-  if (!navigationItem) return []
-
-  const parent = { label: navigationItem.label() }
-
-  if (currentPath === navigationHrefPath(navigationItem.href)) return [parent]
-
-  if (managedId) return [{ ...parent, href: adminPath('projects') }, { label: project?.name.trim() || managedId }]
-  if (breadcrumbProviderId) {
-    const providerName =
-      breadcrumbProvidersQuery.data?.find((provider) => provider.id === breadcrumbProviderId)?.name ??
-      m.common_model_service_details()
-    return [{ ...parent, href: workspaceHref(navigationItem.href) }, { label: providerName }]
-  }
-  if (breadcrumbWorkerId) {
-    const matchedWorker = breadcrumbWorkersQuery.data?.find((worker) => worker.id === breadcrumbWorkerId)
-    const workerName = matchedWorker?.name.trim() || matchedWorker?.id || m.workers_detail_title()
-    return [{ ...parent, href: workspaceHref(navigationItem.href) }, { label: workerName }]
-  }
-  if (page.route.id === '/models/[id]') {
-    return [{ ...parent, href: workspaceHref(navigationItem.href) }, { label: m.common_edit() }]
-  }
-  if (page.route.id === '/api-keys/[id]') {
-    return [{ ...parent, href: workspaceHref(navigationItem.href) }, { label: m.common_edit() }]
-  }
-  if (page.route.id === '/models/new') {
-    return [{ ...parent, href: workspaceHref(navigationItem.href) }, { label: m.app_shell_create() }]
-  }
-
-  return [parent]
-}
-
-function navigationHrefPath(href: string): string {
-  return href.split(/[?#]/, 1)[0] ?? href
-}
-
-function findNavigationItem(pathname: string): NavigationItem | undefined {
-  for (const group of navigationGroups) {
-    for (const item of group.items) {
-      const itemPath = navigationHrefPath(item.href)
-      if (pathname === itemPath || pathname.startsWith(`${itemPath}/`)) {
-        return item
-      }
-    }
-  }
-  return undefined
-}
-
-function isCurrent(href: string): boolean {
-  if (activeTemplate && href === '/features') return true
-  const itemPath = navigationHrefPath(href)
-  return itemPath === '/' ? currentPath === '/' : currentPath === itemPath || currentPath.startsWith(`${itemPath}/`)
-}
 
 async function signOut(): Promise<void> {
   try {
@@ -431,6 +135,7 @@ function handleGlobalKeydown(event: KeyboardEvent): void {
     !hasNavigation ||
     !isDesktopNavigation ||
     event.defaultPrevented ||
+    event.isComposing ||
     event.altKey ||
     event.shiftKey ||
     (!event.ctrlKey && !event.metaKey) ||
@@ -479,49 +184,7 @@ onMount(() => {
   media.addEventListener('change', syncNavigationMode)
   sidebarCollapsed = localStorage.getItem(SIDEBAR_STORAGE_KEY) === 'collapsed'
 
-  let releaseWindowMaterial: (() => void) | undefined
-  if (translucentChrome) {
-    const root = document.documentElement
-    const owners = Number.parseInt(root.dataset.windowMaterialOwners ?? '0', 10) || 0
-    root.dataset.windowMaterialOwners = String(owners + 1)
-    root.dataset.windowMaterial = windowMaterial
-    root.classList.add('window-material')
-    releaseWindowMaterial = () => {
-      const remaining = Math.max(0, (Number.parseInt(root.dataset.windowMaterialOwners ?? '1', 10) || 1) - 1)
-      if (remaining === 0) {
-        delete root.dataset.windowMaterialOwners
-        delete root.dataset.windowMaterial
-        root.classList.remove('window-material')
-      } else {
-        root.dataset.windowMaterialOwners = String(remaining)
-      }
-    }
-  }
-
-  let disposed = false
-  let stopWindowObservation: (() => void) | undefined
-  if (windowChrome.controls === 'custom') {
-    void windowChrome
-      .observeMaximized((maximized) => (isWindowMaximized = maximized))
-      .then((stop) => {
-        if (disposed) stop()
-        else stopWindowObservation = stop
-      })
-  } else if (windowChrome.controls === 'native') {
-    void windowChrome
-      .observeFullscreen((fullscreen) => (isWindowFullscreen = fullscreen))
-      .then((stop) => {
-        if (disposed) stop()
-        else stopWindowObservation = stop
-      })
-  }
-
-  return () => {
-    disposed = true
-    media.removeEventListener('change', syncNavigationMode)
-    releaseWindowMaterial?.()
-    stopWindowObservation?.()
-  }
+  return () => media.removeEventListener('change', syncNavigationMode)
 })
 </script>
 
@@ -757,7 +420,7 @@ onMount(() => {
   class={[
     'shell-root relative flex h-svh min-h-0 flex-col overflow-hidden text-foreground',
     translucentChrome ? 'bg-transparent' : 'bg-background',
-    showWindowFrame ? 'shell-window-frame' : '',
+    host.showFrame ? 'shell-window-frame' : '',
   ]}>
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <header
@@ -773,8 +436,8 @@ onMount(() => {
         hasNavigation && !sidebarCollapsed && 'md:w-(--sidebar-width)',
         hasNavigation &&
           sidebarCollapsed &&
-          (showNativeTrafficLights ? 'md:w-[calc(5rem+var(--sidebar-width-icon))]' : 'md:w-(--sidebar-width-icon)'),
-        showNativeTrafficLights && 'ps-20 md:ps-20',
+          (host.trafficLights ? 'md:w-[calc(5rem+var(--sidebar-width-icon))]' : 'md:w-(--sidebar-width-icon)'),
+        host.trafficLights && 'ps-20 md:ps-20',
       ]}>
       {#if !hasNavigation || (isDesktopNavigation && !sidebarCollapsed)}
         <div class="shell-brand flex min-w-0 items-center gap-2 ps-1 pe-2" aria-label="Stravia 观策行">
@@ -879,7 +542,7 @@ onMount(() => {
     {/if}
     {#if windowChrome.controls === 'custom'}
       <WindowControls
-        isMaximized={isWindowMaximized}
+        isMaximized={host.maximized}
         minimizeLabel={m.app_shell_minimize_window()}
         maximizeLabel={m.app_shell_maximize_window()}
         restoreLabel={m.app_shell_restore_window()}
@@ -983,7 +646,7 @@ onMount(() => {
               {#key project.id}
                 <ProjectScope {project}>{@render children()}</ProjectScope>
               {/key}
-            {:else if projectQuery.isPending}
+            {:else if !projectQuery.isFetchedAfterMount || projectQuery.isPending}
               <p role="status" class="text-sm text-muted-foreground">{m.common_loading()}</p>
             {:else}
               <RequestFailure

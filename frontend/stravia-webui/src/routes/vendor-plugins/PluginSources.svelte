@@ -15,6 +15,9 @@ import { Input } from '#lib/components/ui/input/index.js'
 import { Label } from '#lib/components/ui/label/index.js'
 import * as Sheet from '#lib/components/ui/sheet/index.js'
 import { Spinner } from '#lib/components/ui/spinner/index.js'
+import * as Alert from '#lib/components/ui/alert/index.js'
+import DraftDiscardDialog from '#lib/components/draft-discard-dialog.svelte'
+import { DraftGuard } from '#lib/draft-guard.svelte.js'
 import { Switch } from '#lib/components/ui/switch/index.js'
 
 let { open = $bindable(false), onchanged }: { open?: boolean; onchanged: () => void } = $props()
@@ -65,7 +68,11 @@ function releaseUrl(value: string): string | undefined {
   }
 }
 
+const guard = new DraftGuard({ dirty: () => open && adding && Boolean(url || fingerprint), busy: () => open && busy })
+
 function resetFlow() {
+  url = ''
+  fingerprint = ''
   adding = false
   preview = undefined
   trustSource = undefined
@@ -82,6 +89,7 @@ async function changed() {
 }
 
 async function run(action: () => Promise<void>) {
+  if (busy) return
   busy = true
   error = undefined
   try {
@@ -111,8 +119,6 @@ function confirmTrust() {
     if (trustSource) await api.pluginSources.trustConfirm(trustSource.id, { preview_id: current.preview_id })
     else await api.pluginSources.confirm({ preview_id: current.preview_id })
     resetFlow()
-    url = ''
-    fingerprint = ''
     await changed()
   })
 }
@@ -152,22 +158,31 @@ function dateLabel(timestamp: number): string {
 }
 </script>
 
-<Sheet.Root bind:open>
-  <Sheet.Content side="right" class="w-full! gap-0 sm:max-w-xl!" closeLabel={m.common_close()}>
+<Sheet.Root
+  bind:open={
+    () => open,
+    guard.openChange((next) => {
+      open = next
+      if (!next) resetFlow()
+    })
+  }>
+  <Sheet.Content side="right" width="36rem" locked={guard.busy} closeLabel={m.common_close()}>
     <Sheet.Header class="pr-12">
       <Sheet.Title>{m.plugin_sources_title()}</Sheet.Title>
       <Sheet.Description>{m.plugin_sources_description()}</Sheet.Description>
     </Sheet.Header>
     <div class="route-overlay-body space-y-5">
       {#if error}
-        <div role="alert" class="rounded-lg border border-destructive/40 bg-destructive/5 p-3 text-sm text-destructive">
-          {errorMessage(error)}
-          {#if errorCode(error) === 'not_cataloged' && releaseUrl(url)}
-            <button type="button" onclick={() => void openExternalUrl(releaseUrl(url)!)} class="ml-1 underline">
-              {m.plugin_sources_releases()}
-            </button>
-          {/if}
-        </div>
+        <Alert.Root variant="destructive" role="alert">
+          <Alert.Description>
+            {errorMessage(error)}
+            {#if errorCode(error) === 'not_cataloged' && releaseUrl(url)}
+              <button type="button" onclick={() => void openExternalUrl(releaseUrl(url)!)} class="ml-1 underline">
+                {m.plugin_sources_releases()}
+              </button>
+            {/if}
+          </Alert.Description>
+        </Alert.Root>
       {/if}
       {#if preview}
         <div class="space-y-4">
@@ -195,7 +210,9 @@ function dateLabel(timestamp: number): string {
             </p>
             <TechnicalValue value={preview.fingerprint} class="whitespace-normal break-all" copyable />
           </div>
-          <p class="rounded-lg border border-warning/40 bg-warning/5 p-3 text-sm">{m.plugin_sources_risk()}</p>
+          <Alert.Root variant="warning" role="note">
+            <Alert.Description>{m.plugin_sources_risk()}</Alert.Description>
+          </Alert.Root>
           <div>
             <p class="mb-2 font-medium">{m.plugin_sources_plugins()}</p>
             {#if preview.releases.length}
@@ -235,6 +252,7 @@ function dateLabel(timestamp: number): string {
           <div class="space-y-2">
             <Label for="plugin-source-url">{m.plugin_sources_url()}</Label><Input
               id="plugin-source-url"
+              disabled={busy}
               type="url"
               bind:value={url}
               placeholder="https://github.com/owner/repo"
@@ -243,11 +261,12 @@ function dateLabel(timestamp: number): string {
           <div class="space-y-2">
             <Label for="plugin-source-fingerprint">{m.plugin_sources_fingerprint_optional()}</Label><Input
               id="plugin-source-fingerprint"
+              disabled={busy}
               bind:value={fingerprint}
               autocomplete="off" />
           </div>
           <div class="flex flex-wrap gap-2">
-            <Button type="button" variant="outline" disabled={busy} onclick={resetFlow}>
+            <Button type="button" variant="outline" disabled={busy} onclick={() => guard.request(resetFlow)}>
               {m.plugin_sources_cancel()}
             </Button><Button type="submit" disabled={busy}>
               {#if busy}<Spinner />{/if}{m.plugin_sources_preview()}
@@ -370,7 +389,10 @@ function dateLabel(timestamp: number): string {
   </Sheet.Content>
 </Sheet.Root>
 
+<DraftDiscardDialog {guard} />
+
 <AlertDialog.Root
+  pending={busy}
   bind:open={
     () => !!deleteSource,
     (next) => {
@@ -390,16 +412,9 @@ function dateLabel(timestamp: number): string {
       </AlertDialog.Header>
       {#if error}<p role="alert" class="text-sm text-destructive">{errorMessage(error)}</p>{/if}
       <AlertDialog.Footer>
-        <AlertDialog.Cancel disabled={busy}>{m.plugin_sources_cancel()}</AlertDialog.Cancel>
-        <AlertDialog.Action
-          variant="destructive"
-          disabled={busy}
-          aria-busy={busy}
-          onclick={(event: MouseEvent) => {
-            event.preventDefault()
-            if (deleteSource) remove(deleteSource)
-          }}>
-          {#if busy}<Spinner />{/if}{m.plugin_sources_delete()}
+        <AlertDialog.Cancel>{m.plugin_sources_cancel()}</AlertDialog.Cancel>
+        <AlertDialog.Action variant="destructive" onclick={() => deleteSource && remove(deleteSource)}>
+          {m.plugin_sources_delete()}
         </AlertDialog.Action>
       </AlertDialog.Footer>
     </AlertDialog.Content>

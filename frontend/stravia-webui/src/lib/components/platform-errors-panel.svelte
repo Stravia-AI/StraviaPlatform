@@ -414,10 +414,12 @@ const columns = helper.columns([
               {#each detail.error_chain as cause, index (index)}
                 <li class="rounded-md border border-border bg-muted/20 p-2.5 text-xs">
                   <div class="flex flex-wrap items-center gap-1.5">
-                    <Badge variant="outline" class="font-technical text-[11px]">{cause.layer}/{cause.component}</Badge>
+                    <Badge size="compact" variant="outline" class="font-technical">
+                      {cause.layer}/{cause.component}
+                    </Badge>
                     <span class="font-technical font-medium">{cause.code}</span>
                     {#if cause.http_status}
-                      <Badge variant="destructive" class="font-technical text-[11px]">{cause.http_status}</Badge>
+                      <Badge size="compact" variant="destructive" class="font-technical">{cause.http_status}</Badge>
                     {/if}
                   </div>
                   <p class="mt-1.5 whitespace-pre-wrap break-words font-technical text-[11px] text-foreground/90">

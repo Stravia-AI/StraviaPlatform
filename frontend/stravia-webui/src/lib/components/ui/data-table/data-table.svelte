@@ -1241,7 +1241,12 @@ $effect(() => {
 {#snippet tableViewport()}
   <ScrollArea.Root
     type="auto"
-    class={cn('relative min-w-0 rounded-lg border border-border/60', workbench && 'flex min-h-0 flex-col')}
+    class={cn(
+      'relative min-w-0 rounded-lg border border-border/60',
+      // 只在横向溢出时给末行留出滑块空间，滚到底仍可操作整行。
+      '[&:has(>[data-orientation=horizontal])_[data-slot=table-container]]:pb-2',
+      workbench && 'flex min-h-0 flex-col',
+    )}
     data-slot="data-table-viewport">
     <ScrollArea.Viewport
       bind:ref={viewportElement}

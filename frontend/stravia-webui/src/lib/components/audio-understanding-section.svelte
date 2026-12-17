@@ -1,7 +1,7 @@
 <script lang="ts">
 import ChevronRightIcon from '@lucide/svelte/icons/chevron-right'
 import { resolve } from '$app/paths'
-import { useQueryClient } from '@tanstack/svelte-query'
+import { createSnapshotWriter } from '#lib/snapshot-writer.js'
 import { untrack } from 'svelte'
 import { toast } from 'svelte-sonner'
 
@@ -41,7 +41,12 @@ import {
   type AudioUnderstandingDraft,
 } from '#lib/media-understanding.js'
 import * as m from '#lib/paraglide/messages.js'
-import type { AudioUnderstandingMode, MediaUnderstandingKindConfig, ThinkingLevel } from '#lib/types.js'
+import type {
+  AudioUnderstandingMode,
+  MediaUnderstandingConfigView,
+  MediaUnderstandingKindConfig,
+  ThinkingLevel,
+} from '#lib/types.js'
 
 interface Props {
   config: MediaUnderstandingKindConfig
@@ -49,7 +54,7 @@ interface Props {
 
 let { config }: Props = $props()
 
-const queryClient = useQueryClient()
+const write = createSnapshotWriter<MediaUnderstandingConfigView>(() => ['media-understanding-config'])
 const advancedPanelId = 'media-audio-advanced-panel'
 
 const saved = $derived(normalizeAudioConfig(config))
@@ -167,8 +172,8 @@ async function toggleEnabled(enabled: boolean): Promise<void> {
   toggleSaving = true
   toggleError = ''
   try {
-    const view = await admin.mediaUnderstanding.update('audio', buildAudioTogglePayload(saved, enabled))
-    queryClient.setQueryData(['media-understanding-config'], view)
+    const input = buildAudioTogglePayload(saved, enabled)
+    await write(() => admin.mediaUnderstanding.update('audio', input))
   } catch (error) {
     toggleError = localizeBackendErrorMessage(error)
   } finally {
@@ -177,16 +182,16 @@ async function toggleEnabled(enabled: boolean): Promise<void> {
 }
 
 async function save(): Promise<void> {
-  if (saving || !validation.canSave) return
+  if (saving || toggleSaving || !validation.canSave) return
   saving = true
   saveError = ''
   try {
-    const view = await admin.mediaUnderstanding.update('audio', buildAudioSavePayload(saved, draft))
+    const input = buildAudioSavePayload(saved, draft)
+    const view = await write(() => admin.mediaUnderstanding.update('audio', input))
     const nextSaved = normalizeAudioConfig(view.audio)
     previousSaved = nextSaved
     previousSignature = savedAudioBindingSignature(nextSaved)
     draft = createAudioDraft(view.audio)
-    queryClient.setQueryData(['media-understanding-config'], view)
     toast.success(m.media_understanding_settings_saved())
   } catch (error) {
     saveError = localizeBackendErrorMessage(error)
@@ -405,10 +410,12 @@ async function save(): Promise<void> {
       {/if}
     {/if}
 
-    <Collapsible.Root bind:open={advancedOpen} class="w-full min-w-0 border-t border-border/60">
+    <Collapsible.Root
+      bind:open={() => advancedOpen || validation.durationInvalid, (open) => (advancedOpen = open)}
+      class="w-full min-w-0 border-t border-border/60">
       <Collapsible.Trigger
         type="button"
-        aria-expanded={advancedOpen}
+        aria-expanded={advancedOpen || validation.durationInvalid}
         aria-controls={advancedPanelId}
         class="group/advanced flex min-h-11 w-full items-center justify-between gap-3 px-4 py-2.5 text-left text-[0.8125rem] font-medium text-muted-foreground motion-safe:transition-colors motion-safe:duration-[140ms] ease-[cubic-bezier(0.2,0,0,1)] hover:bg-muted/35 hover:text-foreground dark:hover:bg-muted/20">
         <span class="flex min-w-0 items-center gap-2">
@@ -538,10 +545,15 @@ async function save(): Promise<void> {
           <span></span>
         {/if}
         <div class="ms-auto flex items-center gap-2">
-          <Button type="button" variant="outline" size="sm" disabled={saving} onclick={resetDraft}>
+          <Button type="button" variant="outline" size="sm" disabled={saving} onclick={() => guard.request(resetDraft)}>
             {m.common_cancel()}
           </Button>
-          <Button type="button" size="sm" disabled={saving || !validation.canSave} aria-busy={saving} onclick={save}>
+          <Button
+            type="button"
+            size="sm"
+            disabled={saving || toggleSaving || !validation.canSave}
+            aria-busy={saving}
+            onclick={save}>
             {#if saving}<Spinner data-icon="inline-start" />{/if}{m.media_understanding_audio_save_settings()}
           </Button>
         </div>

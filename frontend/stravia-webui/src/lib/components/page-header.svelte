@@ -29,3 +29,64 @@ let { title, description, actions, meta }: Props = $props()
     <div class="flex min-w-0 max-w-full flex-wrap items-center gap-2">{@render actions()}</div>
   {/if}
 </header>
+
+<style>
+@layer components {
+  .route-page-header {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 1.5rem;
+  }
+
+  /* 区段之间 32px；页头到首个内容 24px，由页头收回 8px。 */
+  :global(.route-page) > .route-page-header {
+    margin-block-end: -0.5rem;
+  }
+
+  :global(.route-page:is([data-resource], [data-variant='canvas'])) .route-page-header {
+    flex-wrap: wrap;
+    padding-top: 0.5rem;
+  }
+
+  h1 {
+    font-size: 1.25rem;
+    line-height: 1.2;
+  }
+
+  @container route-page (width >= 36rem) {
+    h1 {
+      font-size: 1.5rem;
+      line-height: 1.15;
+    }
+  }
+
+  @container route-page (width >= 48rem) {
+    :global(.route-page:is([data-resource], [data-variant='canvas'])) .route-page-header h1 {
+      font-size: 1.375rem;
+    }
+  }
+
+  :global(.route-page[data-resource]) .route-page-header > * {
+    max-width: 100%;
+  }
+
+  @container route-page (width < 36rem) {
+    .route-page-header {
+      align-items: flex-start;
+      flex-direction: column;
+      gap: 0.75rem;
+    }
+
+    .route-page-header > :last-child:not(:first-child) {
+      width: 100%;
+      min-width: 0;
+      max-width: 100%;
+    }
+
+    :global(.route-page[data-resource]) .route-page-header {
+      padding-top: 0.25rem;
+    }
+  }
+}
+</style>

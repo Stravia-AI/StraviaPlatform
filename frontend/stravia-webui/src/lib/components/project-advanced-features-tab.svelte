@@ -7,6 +7,7 @@ import { toast } from 'svelte-sonner'
 import { DraftBaseline, DraftGuard } from '#lib/draft-guard.svelte.js'
 import DraftDiscardDialog from '#lib/components/draft-discard-dialog.svelte'
 import { admin } from '#lib/admin-client.js'
+import { createSnapshotWriter } from '#lib/snapshot-writer.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { logicalModelOption, sortLogicalModels } from '#lib/logical-model.js'
 import type {
@@ -40,6 +41,7 @@ interface Props {
 let { project, capabilities, feature }: Props = $props()
 
 const queryClient = useQueryClient()
+const commit = createSnapshotWriter<EffectiveProjectConfigView>(() => ['project-effective-config', project.id])
 
 const effectiveQuery = createQuery(() => ({
   queryKey: ['project-effective-config', project.id],
@@ -134,8 +136,10 @@ const guard = new DraftGuard({
 })
 
 type CapabilityCard = 'web_search' | 'mu_image' | 'mu_audio' | 'mg_image' | 'mg_speech'
+const errors = $state<Partial<Record<CapabilityCard, string>>>({})
 
 function syncWebSearch(view: EffectiveProjectConfigView): void {
+  errors.web_search = ''
   wsMode = view.web_search.mode
   wsEnabled = view.web_search.effective.enabled
   wsRouteId = view.web_search.effective.backend?.route_id ?? ''
@@ -144,6 +148,7 @@ function syncWebSearch(view: EffectiveProjectConfigView): void {
 }
 
 function syncMediaUnderstandingImage(view: EffectiveProjectConfigView): void {
+  errors.mu_image = ''
   muImgMode = view.media_understanding.image.mode
   muImgEnabled = view.media_understanding.image.effective.enabled
   muImgModelId = view.media_understanding.image.effective.model_id ?? ''
@@ -153,6 +158,7 @@ function syncMediaUnderstandingImage(view: EffectiveProjectConfigView): void {
 }
 
 function syncMediaUnderstandingAudio(view: EffectiveProjectConfigView): void {
+  errors.mu_audio = ''
   muAudMode = view.media_understanding.audio.mode
   muAudEnabled = view.media_understanding.audio.effective.enabled
   muAudExecMode = view.media_understanding.audio.effective.mode ?? 'native_inference'
@@ -170,6 +176,7 @@ function syncMediaUnderstandingAudio(view: EffectiveProjectConfigView): void {
 }
 
 function syncMediaGenerationImage(view: EffectiveProjectConfigView): void {
+  errors.mg_image = ''
   mgImgMode = view.media_generation.image.mode
   mgImgEnabled = view.media_generation.image.effective.enabled
   syncedMgImgKey = `${view.project_id}:${JSON.stringify(view.media_generation.image)}`
@@ -177,6 +184,7 @@ function syncMediaGenerationImage(view: EffectiveProjectConfigView): void {
 }
 
 function syncMediaGenerationSpeech(view: EffectiveProjectConfigView): void {
+  errors.mg_speech = ''
   mgSpeechMode = view.media_generation.speech.mode
   mgSpeechEnabled = view.media_generation.speech.effective.enabled
   syncedMgSpeechKey = `${view.project_id}:${JSON.stringify(view.media_generation.speech)}`
@@ -196,15 +204,15 @@ $effect(() => {
     return
   }
   const wsKey = `${effective.project_id}:${JSON.stringify(effective.web_search)}`
-  if (wsKey !== syncedWsKey) syncWebSearch(effective)
+  if (wsKey !== syncedWsKey && !wsBaseline.dirty) syncWebSearch(effective)
   const muImgKey = `${effective.project_id}:${JSON.stringify(effective.media_understanding.image)}`
-  if (muImgKey !== syncedMuImgKey) syncMediaUnderstandingImage(effective)
+  if (muImgKey !== syncedMuImgKey && !muImgBaseline.dirty) syncMediaUnderstandingImage(effective)
   const muAudKey = `${effective.project_id}:${JSON.stringify(effective.media_understanding.audio)}`
-  if (muAudKey !== syncedMuAudKey) syncMediaUnderstandingAudio(effective)
+  if (muAudKey !== syncedMuAudKey && !muAudBaseline.dirty) syncMediaUnderstandingAudio(effective)
   const mgImgKey = `${effective.project_id}:${JSON.stringify(effective.media_generation.image)}`
-  if (mgImgKey !== syncedMgImgKey) syncMediaGenerationImage(effective)
+  if (mgImgKey !== syncedMgImgKey && !mgImgBaseline.dirty) syncMediaGenerationImage(effective)
   const mgSpeechKey = `${effective.project_id}:${JSON.stringify(effective.media_generation.speech)}`
-  if (mgSpeechKey !== syncedMgSpeechKey) syncMediaGenerationSpeech(effective)
+  if (mgSpeechKey !== syncedMgSpeechKey && !mgSpeechBaseline.dirty) syncMediaGenerationSpeech(effective)
 })
 
 const imageUnderstandingModels = $derived(effective?.media_understanding.image.effective.eligible_models ?? [])
@@ -226,12 +234,12 @@ async function applyUpdated(card: CapabilityCard, next: EffectiveProjectConfigVi
   else if (card === 'mu_audio') syncMediaUnderstandingAudio(next)
   else if (card === 'mg_image') syncMediaGenerationImage(next)
   else if (card === 'mg_speech') syncMediaGenerationSpeech(next)
-  queryClient.setQueryData(['project-effective-config', project.id], next)
   await queryClient.invalidateQueries({ queryKey: ['project', project.id] })
 }
 
 async function saveWebSearch(): Promise<void> {
   if (wsSaving) return
+  errors.web_search = ''
   wsSaving = true
   try {
     const payload =
@@ -244,11 +252,12 @@ async function saveWebSearch(): Promise<void> {
               backend: wsRouteId.trim() ? { kind: 'external' as const, route_id: wsRouteId.trim() } : null,
             },
           } as const)
-    const updated = await admin.projects.features.updateWebSearch(project.id, payload)
+    const id = project.id
+    const updated = await commit(() => admin.projects.features.updateWebSearch(id, payload))
     await applyUpdated('web_search', updated)
     toast.success(m.projects_features_saved())
   } catch (error) {
-    toast.error(localizeBackendErrorMessage(error))
+    errors.web_search = localizeBackendErrorMessage(error)
   } finally {
     wsSaving = false
   }
@@ -256,6 +265,7 @@ async function saveWebSearch(): Promise<void> {
 
 async function saveMediaUnderstandingImage(): Promise<void> {
   if (muImgSaving) return
+  errors.mu_image = ''
   muImgSaving = true
   try {
     const payload =
@@ -269,11 +279,12 @@ async function saveMediaUnderstandingImage(): Promise<void> {
               thinking_level: muImgThinking || null,
             },
           } as const)
-    const updated = await admin.projects.features.updateMediaUnderstandingImage(project.id, payload)
+    const id = project.id
+    const updated = await commit(() => admin.projects.features.updateMediaUnderstandingImage(id, payload))
     await applyUpdated('mu_image', updated)
     toast.success(m.projects_features_saved())
   } catch (error) {
-    toast.error(localizeBackendErrorMessage(error))
+    errors.mu_image = localizeBackendErrorMessage(error)
   } finally {
     muImgSaving = false
   }
@@ -281,6 +292,7 @@ async function saveMediaUnderstandingImage(): Promise<void> {
 
 async function saveMediaUnderstandingAudio(): Promise<void> {
   if (muAudSaving) return
+  errors.mu_audio = ''
   muAudSaving = true
   try {
     const maxDurationText = String(muAudMaxDuration ?? '').trim()
@@ -290,7 +302,7 @@ async function saveMediaUnderstandingAudio(): Promise<void> {
       parsedMaxDuration !== null &&
       (!Number.isInteger(parsedMaxDuration) || parsedMaxDuration <= 0)
     ) {
-      toast.error(m.projects_features_invalid_duration())
+      errors.mu_audio = m.projects_features_invalid_duration()
       return
     }
     const payload =
@@ -309,11 +321,12 @@ async function saveMediaUnderstandingAudio(): Promise<void> {
               max_audio_duration_sec: parsedMaxDuration,
             },
           } as const)
-    const updated = await admin.projects.features.updateMediaUnderstandingAudio(project.id, payload)
+    const id = project.id
+    const updated = await commit(() => admin.projects.features.updateMediaUnderstandingAudio(id, payload))
     await applyUpdated('mu_audio', updated)
     toast.success(m.projects_features_saved())
   } catch (error) {
-    toast.error(localizeBackendErrorMessage(error))
+    errors.mu_audio = localizeBackendErrorMessage(error)
   } finally {
     muAudSaving = false
   }
@@ -321,17 +334,19 @@ async function saveMediaUnderstandingAudio(): Promise<void> {
 
 async function saveMediaGenerationImage(): Promise<void> {
   if (mgImgSaving) return
+  errors.mg_image = ''
   mgImgSaving = true
   try {
     const payload =
       mgImgMode === 'inherit'
         ? ({ mode: 'inherit' } as const)
         : ({ mode: 'override', config: { enabled: mgImgEnabled } } as const)
-    const updated = await admin.projects.features.updateMediaGenerationImage(project.id, payload)
+    const id = project.id
+    const updated = await commit(() => admin.projects.features.updateMediaGenerationImage(id, payload))
     await applyUpdated('mg_image', updated)
     toast.success(m.projects_features_saved())
   } catch (error) {
-    toast.error(localizeBackendErrorMessage(error))
+    errors.mg_image = localizeBackendErrorMessage(error)
   } finally {
     mgImgSaving = false
   }
@@ -339,17 +354,19 @@ async function saveMediaGenerationImage(): Promise<void> {
 
 async function saveMediaGenerationSpeech(): Promise<void> {
   if (mgSpeechSaving) return
+  errors.mg_speech = ''
   mgSpeechSaving = true
   try {
     const payload =
       mgSpeechMode === 'inherit'
         ? ({ mode: 'inherit' } as const)
         : ({ mode: 'override', config: { enabled: mgSpeechEnabled } } as const)
-    const updated = await admin.projects.features.updateMediaGenerationSpeech(project.id, payload)
+    const id = project.id
+    const updated = await commit(() => admin.projects.features.updateMediaGenerationSpeech(id, payload))
     await applyUpdated('mg_speech', updated)
     toast.success(m.projects_features_saved())
   } catch (error) {
-    toast.error(localizeBackendErrorMessage(error))
+    errors.mg_speech = localizeBackendErrorMessage(error)
   } finally {
     mgSpeechSaving = false
   }
@@ -365,7 +382,7 @@ async function saveMediaGenerationSpeech(): Promise<void> {
     retry={() => effectiveQuery.refetch()}
     retrying={effectiveQuery.isFetching} />
 {:else if effectiveQuery.isPending || !effective}
-  <div class="space-y-4">
+  <div class="flex flex-col gap-4">
     <Skeleton class="h-14 w-full" />
     <Skeleton class="h-14 w-full" />
   </div>
@@ -379,8 +396,9 @@ async function saveMediaGenerationSpeech(): Promise<void> {
         bind:enabled={wsEnabled}
         dirty={wsBaseline.dirty}
         saving={wsSaving}
+        error={errors.web_search}
         save={saveWebSearch}
-        cancel={() => syncWebSearch(effective)}>
+        cancel={() => guard.request(() => syncWebSearch(effective))}>
         {#if wsMode === 'override'}
           <div class="mt-4 grid gap-3">
             <Field.Field class="min-w-0">
@@ -426,8 +444,9 @@ async function saveMediaGenerationSpeech(): Promise<void> {
         bind:enabled={muImgEnabled}
         dirty={muImgBaseline.dirty}
         saving={muImgSaving}
+        error={errors.mu_image}
         save={saveMediaUnderstandingImage}
-        cancel={() => syncMediaUnderstandingImage(effective)}>
+        cancel={() => guard.request(() => syncMediaUnderstandingImage(effective))}>
         {#if muImgMode === 'override'}
           <div class="mt-4 grid gap-4 @lg/feature:grid-cols-2">
             <Field.Field class="min-w-0">
@@ -467,8 +486,9 @@ async function saveMediaGenerationSpeech(): Promise<void> {
         bind:enabled={muAudEnabled}
         dirty={muAudBaseline.dirty}
         saving={muAudSaving}
+        error={errors.mu_audio}
         save={saveMediaUnderstandingAudio}
-        cancel={() => syncMediaUnderstandingAudio(effective)}>
+        cancel={() => guard.request(() => syncMediaUnderstandingAudio(effective))}>
         {#if muAudMode === 'override'}
           <div class="mt-4 grid gap-4">
             <Field.Field>
@@ -558,8 +578,9 @@ async function saveMediaGenerationSpeech(): Promise<void> {
         bind:enabled={mgImgEnabled}
         dirty={mgImgBaseline.dirty}
         saving={mgImgSaving}
+        error={errors.mg_image}
         save={saveMediaGenerationImage}
-        cancel={() => syncMediaGenerationImage(effective)}>
+        cancel={() => guard.request(() => syncMediaGenerationImage(effective))}>
         <div class="mt-4 grid gap-3">
           <Field.Field>
             <Field.Label>{m.media_generation_image_route_title()}</Field.Label>
@@ -603,8 +624,9 @@ async function saveMediaGenerationSpeech(): Promise<void> {
         bind:enabled={mgSpeechEnabled}
         dirty={mgSpeechBaseline.dirty}
         saving={mgSpeechSaving}
+        error={errors.mg_speech}
         save={saveMediaGenerationSpeech}
-        cancel={() => syncMediaGenerationSpeech(effective)}>
+        cancel={() => guard.request(() => syncMediaGenerationSpeech(effective))}>
         <div class="mt-4 grid gap-3">
           <Field.Field>
             <Field.Label>{m.media_generation_speech_route_title()}</Field.Label>
@@ -638,7 +660,7 @@ async function saveMediaGenerationSpeech(): Promise<void> {
         </div>
       </ProjectFeatureSection>
     {:else if feature === 'reversible-redaction'}
-      <ProjectRedactionSection projectId={project.id} effective={effective.reversible_redaction} />
+      <ProjectRedactionSection {commit} projectId={project.id} effective={effective.reversible_redaction} />
     {:else}
       <ProjectFeatureCenter {effective} />
     {/if}

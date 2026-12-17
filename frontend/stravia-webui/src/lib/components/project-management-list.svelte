@@ -1,9 +1,7 @@
 <script lang="ts">
 import SpendSummary from '#lib/components/spend-summary.svelte'
 import type { Snippet } from 'svelte'
-import { goto } from '$app/navigation'
-import { resolve } from '$app/paths'
-import ProjectIcon from '#lib/components/project-icon.svelte'
+import ProjectIdentity from '#lib/components/project-identity.svelte'
 import { createQuery } from '@tanstack/svelte-query'
 import { renderSnippet } from '@tanstack/svelte-table'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
@@ -19,12 +17,11 @@ import ResourceToolbar from '#lib/components/resource-toolbar.svelte'
 import ResourceTableActions from '#lib/components/resource-table-actions.svelte'
 import ResourceNoResults from '#lib/components/resource-no-results.svelte'
 import StatusIndicator from '#lib/components/status-indicator.svelte'
-import { Badge } from '#lib/components/ui/badge/index.js'
+import * as Item from '#lib/components/ui/item/index.js'
 import {
   DataTable,
   createDataTableColumnHelper,
   type DataTableController,
-  type DataTableRowPointerEvent,
 } from '#lib/components/ui/data-table/index.js'
 
 let {
@@ -107,29 +104,10 @@ const columns = column.columns([
     size: 70,
   }),
 ])
-function handleRowClick({ event, original }: DataTableRowPointerEvent<Project>) {
-  if (event.target instanceof Element && event.target.closest('a, button, [role="button"]')) return
-  void goto(resolve(detailPath(original.id)))
-}
 </script>
 
 {#snippet identity(project: Project)}
-  <div class="flex min-w-0 items-center gap-2">
-    <span class="grid size-7 shrink-0 place-items-center rounded-md border bg-muted text-muted-foreground">
-      <ProjectIcon icon={project.icon} class="size-4" />
-    </span>
-    <div class="min-w-0">
-      <div class="flex flex-wrap items-center gap-x-2">
-        <a
-          class="min-w-0 justify-start! font-medium wrap-anywhere underline-offset-2 hover:underline"
-          href={resolve(detailPath(project.id))}>
-          {project.name}
-        </a>
-        {#if project.is_default}<Badge variant="secondary">{m.projects_default_badge()}</Badge>{/if}
-      </div>
-      {#if project.description}<p class="wrap-anywhere text-xs text-muted-foreground">{project.description}</p>{/if}
-    </div>
-  </div>
+  <ProjectIdentity {project} href={detailPath(project.id)} />
 {/snippet}
 
 {#snippet quotas(project: Project)}
@@ -201,14 +179,15 @@ function handleRowClick({ event, original }: DataTableRowPointerEvent<Project>) 
     getRowId={(project: Project) => project.id}
     ariaLabel={m.projects_title()}
     sortMode="multiple"
-    stateKey="stravia:projects:table-v1"
-    onRowClick={handleRowClick} />
+    stateKey="stravia:projects:table-v1" />
 </div>
 <div class="route-mobile-list">
   {#each visibleProjects as project (project.id)}
-    <article aria-label={project.name} class="route-mobile-row items-center gap-2! px-2 py-2!">
-      {@render identity(project)}
-      <div class="flex items-center gap-1">{@render status(project)}{@render actions(project)}</div>
+    <article aria-label={project.name} class="route-mobile-row px-2">
+      <Item.Root size="xs" class="col-span-full flex-nowrap border-0 p-0">
+        {@render identity(project)}
+        <Item.Actions class="shrink-0 gap-1">{@render status(project)}{@render actions(project)}</Item.Actions>
+      </Item.Root>
       <dl
         class="col-span-full grid grid-cols-[auto_minmax(0,1fr)] items-center gap-x-3 gap-y-2 text-xs text-muted-foreground">
         <dt>{m.projects_api_keys_count()}</dt>

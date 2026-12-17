@@ -9,7 +9,7 @@ import RequestFailure from '#lib/components/request-failure.svelte'
 import { overviewWindow } from '#lib/overview-window.svelte.js'
 import { renderSnippet } from '@tanstack/svelte-table'
 import BoxesIcon from '@lucide/svelte/icons/boxes'
-import ProjectIcon from '#lib/components/project-icon.svelte'
+import ProjectIdentity from '#lib/components/project-identity.svelte'
 import KeyRoundIcon from '@lucide/svelte/icons/key-round'
 import PlugIcon from '@lucide/svelte/icons/plug'
 import ResourceNoResults from '#lib/components/resource-no-results.svelte'
@@ -21,7 +21,6 @@ import {
   DataTable,
   createDataTableColumnHelper,
   type DataTableController,
-  type DataTableRowPointerEvent,
 } from '#lib/components/ui/data-table/index.js'
 import { formatNumber } from '#lib/format.js'
 import { getDataTableLabels } from '#lib/data-table-labels.js'
@@ -31,17 +30,8 @@ import { projectPath } from '#lib/project-workspace.js'
 import { createResourceSearch, enabledFilter } from '#lib/resource-search.svelte.js'
 import type { Project, ProjectStats } from '#lib/types.js'
 
-let {
-  projects,
-  recent,
-  detailPath,
-  onRowClick,
-}: {
-  projects: Project[]
-  recent: string[]
-  detailPath: (id: string) => string
-  onRowClick: (event: DataTableRowPointerEvent<Project>) => void
-} = $props()
+let { projects, recent, detailPath }: { projects: Project[]; recent: string[]; detailPath: (id: string) => string } =
+  $props()
 const capabilities = createQuery(capabilitiesQueryOptions)
 const currency = createQuery(() => ({
   ...currencyQueryOptions(),
@@ -111,32 +101,19 @@ const labels = $derived(getDataTableLabels())
 {#snippet entry(project: Project)}
   {@const stats = byProject[project.id]}
   <div class="entry grid min-w-0 items-center gap-x-4 gap-y-1 text-sm">
-    <div class="flex min-w-0 items-center gap-3 @lg/route-page:gap-4">
-      <span class="grid size-7 shrink-0 place-items-center rounded-md border bg-accent text-primary">
-        <ProjectIcon icon={project.icon} class="size-4" />
-      </span>
-      <div class="flex min-w-0 flex-wrap items-center gap-2">
-        <a
-          class="min-w-0 wrap-anywhere font-medium underline-offset-2 hover:underline"
-          href={resolve(detailPath(project.id))}>
-          {project.name}
-        </a>
+    <ProjectIdentity {project} href={detailPath(project.id)}>
+      {#snippet badges()}
         {#if recent.includes(project.id)}<Badge variant="secondary">{m.projects_recent()}</Badge>{/if}
-        {#if project.is_default}<Badge variant="secondary">{m.projects_default_badge()}</Badge>{/if}
         {#if !project.is_enabled}<StatusIndicator compact label={m.common_disabled_status()} />{/if}
-      </div>
-    </div>
-    {#if project.description || project.spend_limit !== undefined}
-      <div class="wrap-anywhere text-xs text-muted-foreground @lg/route-page:ps-11">
-        {#if project.description}<p>{project.description}</p>{/if}
+      {/snippet}
+      {#snippet summary()}
         {#if project.spend_limit === null}
-          {m.projects_spend_limit()}: {m.api_key_editor_unlimited()}
-        {:else}
+          <span class="text-xs text-muted-foreground">{m.projects_spend_limit()}: {m.api_key_editor_unlimited()}</span>
+        {:else if project.spend_limit !== undefined}
           <SpendSummary source={project} {symbol} projectBudget />
         {/if}
-      </div>
-    {/if}
-
+      {/snippet}
+    </ProjectIdentity>
     <a
       href={resolve(projectPath(project.id, 'stats') + queryString)}
       data-slot="project-activity"
@@ -198,7 +175,6 @@ const labels = $derived(getDataTableLabels())
   data={search.rows}
   {columns}
   {labels}
-  {onRowClick}
   ariaLabel={m.projects_all()}
   getRowId={(project: Project) => project.id}
   tableClass="table-fixed"
@@ -218,7 +194,7 @@ const labels = $derived(getDataTableLabels())
   }
   .activity {
     grid-column: 2;
-    grid-row: 1 / span 3;
+    grid-row: 1 / span 2;
     align-self: center;
   }
   .activity svg {
@@ -226,7 +202,7 @@ const labels = $derived(getDataTableLabels())
   }
   .shortcuts {
     grid-column: 1;
-    grid-row: 3;
+    grid-row: 2;
   }
 }
 @container route-page (width < 32rem) {
@@ -239,6 +215,8 @@ const labels = $derived(getDataTableLabels())
 }
 .shortcuts a {
   display: inline-flex;
+  min-width: 0;
+  overflow-wrap: anywhere;
   min-height: 1.75rem;
   align-items: center;
   gap: 0.375rem;

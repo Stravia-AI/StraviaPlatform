@@ -167,12 +167,13 @@ function focusClose(event: Event): void {
     bind:ref={content}
     closeLabel={m.common_close()}
     onOpenAutoFocus={focusClose}
-    class="data-[side=right]:w-full data-[side=right]:sm:max-w-xl overflow-y-auto">
+    width="36rem"
+    class="gap-4">
     <Sheet.Header class="pr-12">
       <Sheet.Title>{title}</Sheet.Title>
     </Sheet.Header>
     {#if record}
-      <div class="flex min-w-0 flex-col gap-6 px-4 pb-6">
+      <div class="flex min-h-0 min-w-0 flex-col gap-6 overflow-y-auto px-4 pb-6">
         <dl class="summary-meta">
           <dt>{m.credential_protection_hit_records_rule_sets()}</dt>
           <dd>

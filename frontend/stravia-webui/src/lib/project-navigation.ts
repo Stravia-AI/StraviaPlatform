@@ -10,6 +10,7 @@ import SettingsIcon from '@lucide/svelte/icons/settings'
 import * as m from '#lib/paraglide/messages.js'
 import type { ProjectDetailTabContribution } from './extensions/registry'
 import { projectPath, type ProjectRoute } from './project-workspace'
+import { projectTaskSearch } from './workspace-bookmarks'
 
 interface ProjectTask {
   task: string
@@ -45,31 +46,7 @@ export function projectSwitchPath(
   query: Pick<URLSearchParams, 'get' | 'has'>,
 ): string {
   if (!active) return projectPath(id)
-  const path = taskPath(id, active)
-  const tab = query.get('tab')
-  if (active.task === 'chat' && query.get('view') === 'history') return path + '?view=history'
-  if (active.task === 'connect' && (tab === 'code' || tab === 'mcp')) return path + '?tab=' + tab
-  if (active.task !== 'stats' && active.task !== 'logs') return path
-  const next = new URLSearchParams()
-  if (active.task === 'logs' && (tab === 'client-errors' || tab === 'upstream-errors')) next.set('tab', tab)
-  if (!query.has('start_at') && !query.has('end_at')) {
-    const duration = Number(query.get('duration_ms'))
-    if (Number.isSafeInteger(duration) && duration > 0) next.set('duration_ms', String(duration))
-  } else {
-    const start = Number(query.get('start_at'))
-    const end = Number(query.get('end_at'))
-    if (
-      query.get('start_at')?.trim() &&
-      Number.isSafeInteger(start) &&
-      Number.isSafeInteger(end) &&
-      start >= 0 &&
-      end > start
-    ) {
-      next.set('start_at', String(start))
-      next.set('end_at', String(end))
-    }
-  }
-  return next.size ? path + '?' + next.toString() : path
+  return taskPath(id, active) + projectTaskSearch(active.task, query)
 }
 
 /** `items` 包含全部跳转目标；`groups` 只包含滚动区，固定在底部的对话仍参与面包屑和项目切换。 */

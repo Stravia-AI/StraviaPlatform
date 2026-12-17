@@ -29,6 +29,21 @@ interface Selection {
   id: string
   label: string
 }
+
+interface FilterOption extends Selection {
+  quick?: boolean
+  selected: boolean
+  count: number
+}
+
+interface FilterGroup {
+  id: string
+  label: string
+  picker?: ResourceFilter<unknown>['picker']
+  options: FilterOption[]
+  selected: string[]
+}
+
 class View {
   query = $state('')
   selected = $state.raw<Selection[]>([])
@@ -82,8 +97,11 @@ export function createResourceSearch<T>(config: {
     const counts = filters.map((): Record<string, number> => Object.create(null) as Record<string, number>)
     const words = terms ? terms.split(' ') : []
     const matched: T[] = []
+    // An absent selected facet cannot match. Don't broaden results during a refresh.
+    const missingGroup = view.selected.some((item) => !filters.some((group) => group.id === item.group))
+    const rowCount = missingGroup ? 0 : rows.length
     // Missing exactly one group still contributes to that group's alternatives.
-    rows: for (let i = 0; i < rows.length; i++) {
+    rows: for (let i = 0; i < rowCount; i++) {
       if (words.length && !words.every((word) => text[i].includes(word))) continue
       const fields = facets[i]
       let failed = -1
@@ -99,26 +117,42 @@ export function createResourceSearch<T>(config: {
         for (const id of fields[g]) counts[g][id] = (counts[g][id] ?? 0) + 1
       }
     }
-    const groups = filters.map((group, index) => ({
-      id: group.id,
-      label: group.label,
-      picker: group.picker,
-      options: group.options.map((option) => ({
-        ...option,
-        group: group.id,
-        selected: selected.get(group.id)?.some((item) => item.id === option.id) ?? false,
-        count: counts[index][option.id] ?? 0,
-      })),
-    }))
-    const chips = groups.flatMap((group) => group.options.filter((option) => option.quick))
-    for (const group of groups)
-      for (const option of group.options) if (!option.quick && option.selected) chips.push(option)
-    // Keep a removable chip when a selected option disappears during a refresh.
-    for (const item of view.selected) {
-      if (!chips.some((chip) => chip.group === item.group && chip.id === item.id))
-        chips.push({ ...item, selected: true, count: 0 })
+    const groups: FilterGroup[] = filters.map((group, index) => {
+      const ids = selected.get(group.id)?.map((item) => item.id) ?? []
+      return {
+        id: group.id,
+        label: group.label,
+        picker: group.picker,
+        selected: ids,
+        options: group.options.map((option) => ({
+          ...option,
+          group: group.id,
+          selected: ids.includes(option.id),
+          count: counts[index][option.id] ?? 0,
+        })),
+      }
+    })
+    // A refresh can remove an option (or its whole group). Keep it removable in both views.
+    for (const [id, items] of selected) {
+      let group = groups.find((candidate) => candidate.id === id)
+      if (!group) {
+        group = { id, label: m.resource_filter(), options: [], selected: items.map((item) => item.id) }
+        groups.push(group)
+      }
+      for (const item of items) {
+        if (!group.options.some((option) => option.id === item.id))
+          group.options.push({ ...item, selected: true, count: 0 })
+      }
     }
-    return { matched, groups, chips }
+    return { matched, groups }
+  })
+  const chipGroups = $derived.by(() => {
+    const visible: FilterGroup[] = []
+    for (const group of result.groups) {
+      const options = group.options.filter((option) => option.quick || option.selected)
+      if (options.length) visible.push({ ...group, options })
+    }
+    return visible
   })
   return {
     get view() {
@@ -133,11 +167,20 @@ export function createResourceSearch<T>(config: {
     get groups() {
       return result.groups
     },
-    get chips() {
-      return result.chips
+    get chipGroups() {
+      return chipGroups
     },
     get active() {
       return Boolean(terms || view.selected.length)
+    },
+    /** Replace one facet's selected IDs from either control, leaving every other facet untouched. */
+    setGroup(group: FilterGroup, ids: string[]) {
+      const next = view.selected.filter((item) => item.group !== group.id)
+      for (const id of ids) {
+        const option = group.options.find((option) => option.id === id)
+        if (option) next.push({ group: group.id, id, label: option.label })
+      }
+      view.selected = next
     },
     toggle({ group, id, label }: Selection) {
       const remaining = view.selected.filter((item) => item.group !== group || item.id !== id)

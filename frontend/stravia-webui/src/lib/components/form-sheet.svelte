@@ -1,14 +1,22 @@
 <script lang="ts" module>
 import type { Snippet } from 'svelte'
 
-export interface SettingsSheetProps {
+/** 显式提交的编辑会话。成功时由调用方关闭；校验和保存失败保留当前草稿。 */
+export interface FormSheetProps {
   open: boolean
   /** 任务标题，如「编辑代理」。 */
   title: string
   /** 保存按钮文字。 */
   submitLabel: string
   /** 草稿的可序列化快照；打开时记为基线，与基线不同即有未保存草稿，关闭前需确认放弃。 */
-  draft: () => unknown
+  draft: (() => unknown) | { readonly dirty: boolean }
+  description?: string
+  width?: string
+  /** 只有默认的首个可编辑控件不合适时才需要指定。 */
+  initialFocus?: () => HTMLElement | null
+  /** 取消、提交之前的次要操作。 */
+  actions?: Snippet
+  cancelLabel?: string
   /** 保存中：锁定提交、编辑与关闭。 */
   saving?: boolean
   /** 无可保存的改动时禁用保存。 */
@@ -28,6 +36,7 @@ const PRIMARY_CONTROL_SELECTOR = [
   'input:not([type="hidden"]):not([disabled])',
   'textarea:not([disabled])',
   'select:not([disabled])',
+  '[role="radio"][aria-checked="true"]',
   '[role="combobox"]:not([disabled]):not([aria-disabled="true"])',
   '[role="switch"]:not([disabled]):not([aria-disabled="true"])',
 ].join(', ')
@@ -63,7 +72,7 @@ function findInitialFocusTarget(container: HTMLElement): HTMLElement | null {
 
 <script lang="ts">
 import * as m from '#lib/paraglide/messages.js'
-import { untrack } from 'svelte'
+import { tick, untrack } from 'svelte'
 
 import DraftDiscardDialog from '#lib/components/draft-discard-dialog.svelte'
 import { DraftBaseline, DraftGuard } from '#lib/draft-guard.svelte.js'
@@ -75,7 +84,12 @@ import { Spinner } from '#lib/components/ui/spinner/index.js'
 let {
   open = $bindable(),
   title,
+  description,
+  width = '32rem',
   draft,
+  initialFocus,
+  actions,
+  cancelLabel = m.common_cancel(),
   submitLabel,
   saving = false,
   submitDisabled = false,
@@ -84,13 +98,35 @@ let {
   onsubmit,
   onclose,
   children,
-}: SettingsSheetProps = $props()
+}: FormSheetProps = $props()
 
 const noteId = $props.id()
 let content = $state<HTMLElement | null>(null)
 
-const baseline = new DraftBaseline(() => draft())
-const guard = new DraftGuard({ dirty: () => open && baseline.dirty, busy: () => saving })
+// 异步预填或保持打开的多操作表单由调用方在水合、保存时维护基线。
+const baseline = new DraftBaseline(() => (typeof draft === 'function' ? draft() : null))
+let submitting = $state(false)
+const busy = $derived(saving || submitting)
+const guard = new DraftGuard({
+  dirty: () => open && (typeof draft === 'function' ? baseline.dirty : draft.dirty),
+  busy: () => open && busy,
+})
+
+async function submit(event: SubmitEvent): Promise<void> {
+  event.preventDefault()
+  if (!open || busy || submitDisabled) return
+  submitting = true
+  try {
+    await onsubmit()
+  } finally {
+    submitting = false
+  }
+  await tick()
+  if (!open || busy || !content) return
+  const invalid = Array.from(content.querySelectorAll<HTMLElement>('[aria-invalid="true"]')).find(isAutoFocusable)
+  if (invalid) invalid.focus()
+  else if (error) content.querySelector('[role="alert"]')?.scrollIntoView({ block: 'nearest' })
+}
 
 // 调用方先写好草稿再打开，因此打开时的快照就是基线；保存成功后由调用方直接关闭，不经过守卫。
 $effect.pre(() => {
@@ -105,55 +141,50 @@ function apply(next: boolean): void {
 // 默认初始焦点会落在首个字段的问号提示（field-hint）上，打开即弹出气泡并吞掉第一次 Escape。
 function focusInitialControl(event: Event): void {
   if (!content) return
-  const target = findInitialFocusTarget(content)
+  const target = initialFocus?.() ?? findInitialFocusTarget(content)
   if (!target) return
   event.preventDefault()
   target.focus({ preventScroll: true })
 }
 </script>
 
-<!--
-  设置页的显式保存表面：只读摘要的「编辑」与需要补齐字段的开关都打开它。
-  取消、遮罩与 Escape 都等同于取消，保持原值；保存中锁定关闭。
--->
 <Sheet.Root bind:open={() => open, guard.openChange(apply)}>
   <Sheet.Content
     bind:ref={content}
     side="right"
-    class="route-overlay-content w-full! gap-0 overflow-hidden p-0 sm:max-w-[32rem]!"
+    {width}
     closeLabel={m.common_close()}
     locked={guard.busy}
     onOpenAutoFocus={focusInitialControl}>
     <Sheet.Header class="border-b pr-12">
       <Sheet.Title>{title}</Sheet.Title>
+      {#if description}<Sheet.Description>{description}</Sheet.Description>{/if}
     </Sheet.Header>
-    <form
-      class="route-overlay-form"
-      onsubmit={(event) => {
-        event.preventDefault()
-        if (!saving) void onsubmit()
-      }}>
+    <form class="route-overlay-form" onsubmit={submit} aria-busy={busy}>
       <div class="route-overlay-body flex flex-col gap-4">
-        {@render children()}
+        <fieldset disabled={busy} class="flex min-w-0 flex-col gap-4 border-0 p-0">
+          {@render children()}
+        </fieldset>
         {#if error}
           <Alert.Root variant="destructive" role="alert">
             <Alert.Description>{error}</Alert.Description>
           </Alert.Root>
         {/if}
       </div>
-      <Sheet.Footer class="route-overlay-footer pb-[max(0.75rem,env(safe-area-inset-bottom))]">
+      <Sheet.Footer>
+        {@render actions?.()}
         {#if footerNote}<p id={noteId} class="me-auto min-w-0 flex-1 text-sm text-muted-foreground">
             {footerNote}
           </p>{/if}
-        <Button type="button" variant="outline" disabled={saving} onclick={() => guard.request(() => apply(false))}>
-          {m.common_cancel()}
+        <Button type="button" variant="outline" disabled={busy} onclick={() => guard.request(() => apply(false))}>
+          {cancelLabel}
         </Button>
         <Button
           type="submit"
-          disabled={saving || submitDisabled}
-          aria-busy={saving}
+          disabled={busy || submitDisabled}
+          aria-busy={busy}
           aria-describedby={footerNote ? noteId : undefined}>
-          {#if saving}<Spinner data-icon="inline-start" />{/if}{submitLabel}
+          {#if busy}<Spinner data-icon="inline-start" aria-hidden="true" />{/if}{submitLabel}
         </Button>
       </Sheet.Footer>
     </form>

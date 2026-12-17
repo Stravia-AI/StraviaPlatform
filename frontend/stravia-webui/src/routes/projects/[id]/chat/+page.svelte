@@ -6,6 +6,7 @@ import { getConsoleChats, setConsoleChat } from '#lib/console-chat.svelte.js'
 import { apiKeyExpiryTime } from '#lib/connect.js'
 import History from '#lib/components/console-chat-history.svelte'
 import Chat from '#lib/components/console-chat-view.svelte'
+import ConversationDialogs from '#lib/components/console-chat-dialogs.svelte'
 import * as m from '#lib/paraglide/messages.js'
 
 // ProjectScope remounts the page by ID. Never present cached key eligibility on return.
@@ -37,5 +38,9 @@ $effect(() => {
   {#if !ready}<title>{m.console_chat_chat()} · Stravia</title>{/if}
 </svelte:head>
 {#if !ready}<p role="status">{m.console_chat_loading()}</p>
-{:else if page.url.searchParams.get('view') === 'history'}<History />
-{:else}<Chat />{/if}
+{:else}
+  <ConversationDialogs>
+    {#if page.url.searchParams.get('view') === 'history'}<History />
+    {:else}<Chat />{/if}
+  </ConversationDialogs>
+{/if}

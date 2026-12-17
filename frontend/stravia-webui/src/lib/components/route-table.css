@@ -1,0 +1,160 @@
+@layer components {
+  .route-table-workspace {
+    display: flex;
+    flex: 1 0 0;
+    min-width: 0;
+    min-height: 24rem;
+    flex-direction: column;
+  }
+
+  /* 表格行数不决定页面高度，但工具栏、最小工作区和页尾必须撑开短窗口的滚动范围。 */
+  @container route-page (width > 52rem) {
+    .route-page[data-variant='table']:not(.route-page-empty) > .route-table-workspace {
+      contain: size;
+    }
+  }
+
+  .route-desktop-table {
+    display: block;
+  }
+
+  .route-mobile-list {
+    display: none;
+  }
+
+  @container route-page (width > 52rem) {
+    .route-table-workspace > .route-desktop-table {
+      display: flex;
+      min-height: 0;
+      flex: 1;
+      flex-direction: column;
+    }
+  }
+
+  @container route-page (max-width: 52rem) {
+    .route-table-workspace {
+      flex: none;
+      min-height: 0;
+    }
+
+    .route-desktop-table {
+      display: none;
+    }
+
+    .route-mobile-list {
+      display: block;
+    }
+  }
+
+  .route-mobile-row {
+    display: grid;
+    min-width: 0;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: clamp(0.5rem, 2cqi, 0.75rem);
+    padding-block: 1rem;
+    overflow-wrap: anywhere;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .route-mobile-row:has(:focus-visible) {
+    background: color-mix(in oklab, var(--accent) 50%, transparent);
+  }
+
+  .route-mobile-row:first-child {
+    border-top: 1px solid var(--border);
+  }
+
+  @media (max-width: 767px) {
+    .route-desktop-table {
+      display: none;
+    }
+
+    .route-mobile-list {
+      display: block;
+    }
+  }
+
+  .route-page[data-resource='comparison'] :is([data-slot='data-table-viewport'], .route-mobile-list) {
+    --data-table-header-background: color-mix(in oklab, var(--muted) 45%, var(--background));
+    border-radius: var(--radius-lg);
+  }
+
+  html[data-background]:not([data-background='none'])
+    .route-page[data-resource='comparison']
+    :is([data-slot='data-table-viewport'], .route-mobile-list) {
+    background: color-mix(in oklab, var(--background) 24%, transparent);
+    backdrop-filter: blur(12px);
+  }
+
+  .route-page[data-resource='comparison'] .route-mobile-row {
+    padding: 0.75rem;
+    gap: 0.5rem;
+  }
+
+  .route-page[data-resource='comparison'] .route-mobile-row:first-child {
+    border-top: 0;
+  }
+
+  .route-page[data-resource='comparison'] .route-mobile-row:last-child {
+    border-bottom: 0;
+  }
+
+  .route-page[data-resource] :is(td, .route-mobile-row) :focus-visible {
+    scroll-margin-block: 3rem;
+  }
+}
+
+/* DataTable 默认单元格和表头使用工具类；资源表的密度同层覆盖，不能降至组件层。 */
+@layer utilities {
+  .route-page[data-resource='comparison'] [data-slot='table-header'] {
+    box-shadow: 0 1px 0 var(--border);
+  }
+
+  .route-page[data-resource='comparison'] :is([data-slot='table-row'], .route-mobile-row) {
+    border-color: color-mix(in oklab, var(--border) 55%, transparent);
+  }
+
+  .route-page[data-resource] [data-slot='data-table-toolbar'] > div:has([data-slot='input-group']) {
+    justify-content: flex-start;
+  }
+
+  .route-page[data-resource] [data-slot='data-table-viewport'] {
+    border: 0;
+  }
+
+  .route-page[data-resource] [data-slot='data-table-toolbar'] button {
+    min-height: var(--resource-control-height);
+  }
+
+  /* 表格高度是下限，翻译、技术值和异常状态可撑高行。 */
+  .route-page[data-resource] :is([data-slot='table-head'], [data-slot='table-cell']) {
+    padding-inline: clamp(0.3125rem, 0.8cqi, 0.5rem);
+    white-space: normal;
+  }
+
+  .route-page[data-resource] :is([data-slot='table-head'], [data-slot='table-cell']):first-child {
+    padding-inline-start: 0.875rem;
+  }
+
+  .route-page[data-resource] :is([data-slot='table-head'], [data-slot='table-cell']):last-child {
+    padding-inline-end: 0.5rem;
+  }
+
+  .route-page[data-resource] th {
+    height: 2.25rem;
+    padding-block: 0;
+  }
+
+  .route-page[data-resource] th [data-slot='button'] {
+    height: auto;
+    min-height: 1.75rem;
+    padding-inline: 0;
+    font-size: inherit;
+    white-space: normal;
+  }
+
+  .route-page[data-resource] tr:not([aria-hidden='true']) > td {
+    height: var(--resource-row-height);
+    padding-block: 0.625rem;
+  }
+}

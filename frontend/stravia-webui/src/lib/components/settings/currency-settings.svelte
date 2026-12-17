@@ -2,13 +2,14 @@
 import * as m from '#lib/paraglide/messages.js'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
 import { toast } from 'svelte-sonner'
+import { createSettingWrite } from './setting-write.js'
 
 import { admin, currencyQueryKey, currencyQueryOptions } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { formatAmountNumber } from '#lib/money.js'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import SettingRow from '#lib/components/setting-row.svelte'
-import SettingsSheet from '#lib/components/settings/settings-sheet.svelte'
+import FormSheet from '#lib/components/form-sheet.svelte'
 import SettingsSection from '#lib/components/settings/settings-section.svelte'
 import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js'
 import * as Field from '#lib/components/ui/field/index.js'
@@ -17,6 +18,7 @@ import { Skeleton } from '#lib/components/ui/skeleton/index.js'
 
 const queryClient = useQueryClient()
 const currencyQuery = createQuery(() => currencyQueryOptions())
+const saveCurrency = createSettingWrite(currencyQueryKey, admin.currency.save)
 const currency = $derived(currencyQuery.data ?? null)
 
 let editorOpen = $state(false)
@@ -45,7 +47,7 @@ function openEditor(): void {
 }
 
 function requestSave(): void {
-  if (!canSave) return
+  if (saving || !canSave) return
   if (!currency) {
     confirmOpen = true
     return
@@ -54,11 +56,11 @@ function requestSave(): void {
 }
 
 async function save(): Promise<void> {
+  if (saving || !canSave) return
   saving = true
   error = ''
   try {
-    const saved = await admin.currency.save({ symbol: symbolDraft.trim(), usd_rate: rateDraft.trim() })
-    queryClient.setQueryData(currencyQueryKey, saved)
+    await saveCurrency({ symbol: symbolDraft.trim(), usd_rate: rateDraft.trim() })
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: ['api-keys'] }),
       queryClient.invalidateQueries({ queryKey: ['stats-overview'] }),
@@ -100,7 +102,7 @@ async function save(): Promise<void> {
   {/if}
 </SettingsSection>
 
-<SettingsSheet
+<FormSheet
   bind:open={editorOpen}
   title={currency ? m.currency_edit() : m.currency_set()}
   draft={() => ({ symbol: symbolDraft, rate: rateDraft })}
@@ -116,37 +118,48 @@ async function save(): Promise<void> {
     <Input
       id="currency-symbol"
       bind:value={symbolDraft}
+      aria-invalid={!!symbolIssue}
+      aria-describedby={symbolIssue && symbolDraft
+        ? 'currency-symbol-help currency-symbol-error'
+        : 'currency-symbol-help'}
       maxlength={8}
       disabled={saving}
       placeholder="¥"
       autocomplete="off" />
-    <Field.FieldDescription>{m.currency_symbol_help()}</Field.FieldDescription>
-    {#if symbolIssue && symbolDraft.length > 0}<Field.FieldError>{symbolIssue}</Field.FieldError>{/if}
+    <Field.FieldDescription id="currency-symbol-help">{m.currency_symbol_help()}</Field.FieldDescription>
+    {#if symbolIssue && symbolDraft.length > 0}<Field.FieldError id="currency-symbol-error">
+        {symbolIssue}
+      </Field.FieldError>{/if}
   </Field.Field>
   <Field.Field data-invalid={rateIssue ? true : undefined}>
     <Field.FieldLabel for="currency-rate">{m.currency_rate()}</Field.FieldLabel>
     <Input
       id="currency-rate"
       bind:value={rateDraft}
+      aria-invalid={!!rateIssue}
+      aria-describedby={rateIssue && rateDraft ? 'currency-rate-help currency-rate-error' : 'currency-rate-help'}
       inputmode="decimal"
       disabled={saving}
       class="font-technical"
       placeholder="7.2"
       autocomplete="off" />
-    <Field.FieldDescription>{m.currency_rate_help()}</Field.FieldDescription>
-    {#if rateIssue && rateDraft.length > 0}<Field.FieldError>{rateIssue}</Field.FieldError>{/if}
+    <Field.FieldDescription id="currency-rate-help">{m.currency_rate_help()}</Field.FieldDescription>
+    {#if rateIssue && rateDraft.length > 0}<Field.FieldError id="currency-rate-error">
+        {rateIssue}
+      </Field.FieldError>{/if}
   </Field.Field>
-</SettingsSheet>
+</FormSheet>
 
-<AlertDialog.Root bind:open={confirmOpen}>
+<AlertDialog.Root bind:open={confirmOpen} pending={saving}>
   <AlertDialog.Content>
     <AlertDialog.Header>
       <AlertDialog.Title>{m.currency_first_save_title()}</AlertDialog.Title>
       <AlertDialog.Description>{m.currency_first_save_body()}</AlertDialog.Description>
     </AlertDialog.Header>
+    {#if error}<Field.Error>{error}</Field.Error>{/if}
     <AlertDialog.Footer>
-      <AlertDialog.Cancel onclick={() => (confirmOpen = false)}>{m.common_cancel()}</AlertDialog.Cancel>
-      <AlertDialog.Action disabled={saving} onclick={() => void save()}>
+      <AlertDialog.Cancel>{m.common_cancel()}</AlertDialog.Cancel>
+      <AlertDialog.Action onclick={() => void save()}>
         {m.currency_first_save_confirm()}
       </AlertDialog.Action>
     </AlertDialog.Footer>

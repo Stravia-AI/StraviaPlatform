@@ -35,6 +35,17 @@ function trigger(key: string): HTMLElement | undefined {
 let returnKey = ''
 let resizing = $state(false)
 let panel = $state<HTMLElement>()
+let body = $state<HTMLElement>()
+
+// Move the existing inspector into the modal, not a second render of the snippet.
+// The virtualizer, expanded rows and paused live reader belong to the selection.
+function hostInspector(host: HTMLElement) {
+  if (!body || !panel) return
+  const content = body
+  const dock = panel
+  host.append(content)
+  return () => dock.append(content)
+}
 let stopResize: (() => void) | undefined
 
 function remPx(): number {
@@ -171,7 +182,7 @@ function resizeWithKeyboard(event: KeyboardEvent): void {
     <Sheet.Content
       portalProps={{ to: portalTarget }}
       side="right"
-      class="w-full! max-w-none! gap-0"
+      width="100%"
       showCloseButton={false}
       aria-describedby={undefined}
       onCloseAutoFocus={(event: Event) => {
@@ -180,31 +191,31 @@ function resizeWithKeyboard(event: KeyboardEvent): void {
         else panel?.focus()
       }}>
       <Sheet.Title class="sr-only">{m.observation_details()}</Sheet.Title>
-      {@render children()}
+      <div class="contents" {@attach hostInspector}></div>
     </Sheet.Content>
   </Sheet.Root>
-{:else}
-  <aside
-    bind:this={panel}
-    tabindex="-1"
-    class={['inspector', { resizing }]}
-    style:--inspector-width={`${appliedRem}rem`}
-    aria-label={m.observation_details()}>
-    <div
-      class="resize-handle"
-      aria-label={m.observation_resize_inspector()}
-      aria-orientation="horizontal"
-      role="slider"
-      aria-valuenow={Math.round(appliedRem * 10) / 10}
-      aria-valuemin={MIN_REM}
-      aria-valuemax={Math.max(MIN_REM, Math.round(maxRem * 10) / 10)}
-      tabindex="0"
-      onpointerdown={beginResize}
-      onkeydown={resizeWithKeyboard}>
-    </div>
-    {@render children()}
-  </aside>
 {/if}
+<aside
+  hidden={stacked}
+  bind:this={panel}
+  tabindex="-1"
+  class={['inspector', { resizing }]}
+  style:--inspector-width={`${appliedRem}rem`}
+  aria-label={m.observation_details()}>
+  <div
+    class="resize-handle"
+    aria-label={m.observation_resize_inspector()}
+    aria-orientation="horizontal"
+    role="slider"
+    aria-valuenow={Math.round(appliedRem * 10) / 10}
+    aria-valuemin={MIN_REM}
+    aria-valuemax={Math.max(MIN_REM, Math.round(maxRem * 10) / 10)}
+    tabindex="0"
+    onpointerdown={beginResize}
+    onkeydown={resizeWithKeyboard}>
+  </div>
+  <div class="contents" bind:this={body}>{@render children()}</div>
+</aside>
 
 <style>
 .inspector {
@@ -217,6 +228,9 @@ function resizeWithKeyboard(event: KeyboardEvent): void {
   flex-direction: column;
   border-inline-start: 1px solid var(--border);
   background: var(--background);
+}
+.inspector[hidden] {
+  display: none;
 }
 .resize-handle {
   position: absolute;

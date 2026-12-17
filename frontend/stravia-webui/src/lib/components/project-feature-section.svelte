@@ -1,6 +1,7 @@
 <script lang="ts">
 import type { Snippet } from 'svelte'
 import * as m from '#lib/paraglide/messages.js'
+import * as Alert from '#lib/components/ui/alert/index.js'
 import type { FeatureOverrideMode } from '#lib/types.js'
 import EditorActions from '#lib/components/editor-actions.svelte'
 import StatusIndicator from '#lib/components/status-indicator.svelte'
@@ -18,6 +19,7 @@ interface Props {
   enabled: boolean
   dirty: boolean
   saving: boolean
+  error?: string
   save: () => Promise<void>
   cancel: () => void
   children?: Snippet
@@ -32,6 +34,7 @@ let {
   enabled = $bindable(),
   dirty,
   saving,
+  error,
   save,
   cancel,
   children,
@@ -65,12 +68,15 @@ const active = $derived(mode === 'override' ? enabled : (view.global_enabled ?? 
     </div>
     {@render children?.()}
   </fieldset>
+  {#if dirty && error}<Alert.Root variant="destructive" role="alert">
+      <Alert.Description>{error}</Alert.Description>
+    </Alert.Root>{/if}
   {#if dirty || saving}
     <EditorActions>
       <span class="me-auto text-xs text-muted-foreground">{m.projects_features_unsaved()}</span>
       <Button variant="outline" disabled={saving} onclick={cancel}>{m.common_cancel()}</Button>
-      <Button disabled={saving} onclick={save}>
-        {#if saving}<Spinner />{/if}{m.common_save()}
+      <Button disabled={saving} aria-busy={saving} onclick={save}>
+        {#if saving}<Spinner data-icon="inline-start" aria-hidden="true" />{/if}{m.common_save()}
       </Button>
     </EditorActions>
   {/if}

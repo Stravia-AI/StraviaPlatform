@@ -51,7 +51,7 @@ const totalBlockedImages = $derived(Math.max(0, blockedExternalImages) + parsed.
   data-slot="safe-markdown">
   {#if totalBlockedImages > 0}
     <div class="flex items-center gap-2">
-      <Badge variant="secondary" class="gap-1.5 text-[11px] font-normal text-muted-foreground">
+      <Badge size="compact" variant="secondary" class="gap-1.5 font-normal text-muted-foreground">
         <ShieldAlertIcon class="size-3 shrink-0" aria-hidden="true" />
         {m.workers_card_blocked_images({ count: totalBlockedImages })}
       </Badge>

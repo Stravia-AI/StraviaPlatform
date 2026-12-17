@@ -282,7 +282,7 @@ function saveProvider(): void {
 <Sheet.Root bind:open={() => open, guard.openChange(handleOpenChange)}>
   <Sheet.Content
     side="right"
-    class="provider-overlay-content w-full! gap-0 overflow-hidden p-0"
+    width="clamp(40rem, 82vw, 56rem)"
     locked={guard.busy}
     closeLabel={m.provider_editor_close_service_setup()}>
     <Sheet.Header class="border-b">
@@ -332,7 +332,7 @@ function saveProvider(): void {
             data-provider-grid
             role="group"
             aria-label={m.provider_editor_available_services()}
-            class="provider-picker-grid">
+            class="grid grid-cols-[repeat(auto-fill,minmax(min(100%,15.5rem),1fr))] gap-[clamp(0.5rem,1.5vw,0.75rem)] wrap-anywhere">
             {#each providerOptions as option (option.key)}{@render providerOptionCard(option)}{/each}
           </div>
         {:else}
@@ -362,7 +362,7 @@ function saveProvider(): void {
           </Empty.Root>
         {/if}
       </div>
-      <Sheet.Footer class="route-overlay-footer flex-row justify-start">
+      <Sheet.Footer class="justify-start">
         <Sheet.Close type="button" class={buttonVariants({ variant: 'outline' })}>
           {m.common_cancel()}
         </Sheet.Close>
@@ -486,7 +486,7 @@ function saveProvider(): void {
           {/if}
         </div>
 
-        <Sheet.Footer class="route-overlay-footer flex-row justify-between sm:justify-between">
+        <Sheet.Footer class="justify-between">
           <Button type="button" variant="outline" disabled={draft.submitting} onclick={() => guard.request(goBack)}>
             {m.provider_editor_back()}
           </Button>

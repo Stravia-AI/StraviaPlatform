@@ -565,36 +565,28 @@ export function buildFilesFromDiscoverPackage(
   return { ok: true, files }
 }
 
+/** Resolve every selected path from the manifest or its variant; never enqueue a partial selection. */
 export function buildFilesFromHubSelection(
   repo: HubResolvedRepoView,
   selectedPaths: readonly string[],
 ): ResolvedDownloadFiles {
   const revision = repo.revision?.trim() || 'main'
-  const selectedSet = new Set(selectedPaths)
-  const matchedEntries = repo.files.filter((entry) => selectedSet.has(entry.path))
-  const sourceEntries =
-    matchedEntries.length > 0
-      ? matchedEntries.map((entry) => ({ path: entry.path, size_bytes: entry.size_bytes, checksum: entry.checksum }))
-      : repo.variants
-          .filter((variant) => selectedSet.has(variant.filename))
-          .map((variant) => ({ path: variant.filename, size_bytes: variant.size_bytes, checksum: variant.checksum }))
-
-  if (sourceEntries.length === 0) {
-    return { ok: false, reason: 'no_files', files: [] }
-  }
-
+  if (!selectedPaths.length) return { ok: false, reason: 'no_files', files: [] }
   const files: ModelDownloadFile[] = []
-  for (const entry of sourceEntries) {
+  for (const path of new Set(selectedPaths)) {
+    const entry =
+      repo.files.find((file) => file.path === path) ?? repo.variants.find((variant) => variant.filename === path)
+    if (!entry) return { ok: false, reason: 'no_files', files: [] }
     const checksum = coerceFileChecksum(entry.checksum, entry.size_bytes)
     if (!checksum) {
       return { ok: false, reason: 'missing_checksum', files: [] }
     }
     files.push({
-      file_key: entry.path,
+      file_key: path,
       size_bytes: entry.size_bytes,
       checksum,
-      candidate_urls: [buildHubCandidateUrl(repo.hub, repo.repo_id, revision, entry.path)],
-      hub_path: entry.path,
+      candidate_urls: [buildHubCandidateUrl(repo.hub, repo.repo_id, revision, path)],
+      hub_path: path,
     })
   }
   return { ok: true, files }
@@ -754,17 +746,21 @@ export function downloadStatusPresentation(
   }
 }
 
+/** Patch only the addressed worker's current attempt. Ignore older progress and repeated terminal events. */
 export function patchDownloadJobsFromSse(
   jobs: readonly LiveDownloadJob[],
   event: ModelDownloadEventPayload,
 ): { jobs: LiveDownloadJob[]; needsRefetch: boolean; completedModel: string | null } {
-  const idx = jobs.findIndex((item) => item.id === event.job_id)
+  const idx = jobs.findIndex((item) => item.id === event.job_id && item.worker_id === event.worker_id)
   if (idx === -1) {
     const completedModel = event.finished?.outcome.status === 'completed' ? event.finished.outcome.model.model_id : null
     return { jobs: [...jobs], needsRefetch: true, completedModel }
   }
 
   const current = jobs[idx]
+  if (event.timestamp_ms < current.updated_at || !isActiveDownloadStatus(current.status)) {
+    return { jobs: [...jobs], needsRefetch: false, completedModel: null }
+  }
   if (event.finished) {
     const outcome = event.finished.outcome
     let nextStatus: WorkerDownloadJobStatus = current.status

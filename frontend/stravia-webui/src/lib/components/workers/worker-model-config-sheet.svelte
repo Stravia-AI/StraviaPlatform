@@ -8,7 +8,7 @@ import { toast } from 'svelte-sonner'
 
 import { admin } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
-import { DraftBaseline, DraftGuard } from '#lib/draft-guard.svelte.js'
+import { DraftBaseline } from '#lib/draft-guard.svelte.js'
 import type { WorkerDetailView, WorkerModelInventoryItem, WorkerModelSelectionPolicy } from '#lib/types/worker.js'
 import {
   parseTtsDefaults,
@@ -16,7 +16,7 @@ import {
   validateVoiceAliasRows,
   type VoiceAliasRow,
 } from '#lib/worker-models-workspace.js'
-import DraftDiscardDialog from '#lib/components/draft-discard-dialog.svelte'
+import FormSheet from '#lib/components/form-sheet.svelte'
 import SettingRow from '#lib/components/setting-row.svelte'
 import SettingsSection from '#lib/components/settings/settings-section.svelte'
 import TechnicalValue from '#lib/components/technical-value.svelte'
@@ -25,8 +25,6 @@ import { Button } from '#lib/components/ui/button/index.js'
 import * as Field from '#lib/components/ui/field/index.js'
 import { Input } from '#lib/components/ui/input/index.js'
 import { SegmentedControl, type SegmentedControlOption } from '#lib/components/ui/segmented-control/index.js'
-import * as Sheet from '#lib/components/ui/sheet/index.js'
-import { Spinner } from '#lib/components/ui/spinner/index.js'
 import { Switch } from '#lib/components/ui/switch/index.js'
 
 interface Props {
@@ -66,7 +64,6 @@ let syncedModelIdentity = ''
 let syncedUpdatedAt: number | null = null
 
 const baseline = new DraftBaseline(() => form)
-const guard = new DraftGuard({ dirty: () => Boolean(open && model && baseline.dirty), busy: () => saving })
 
 $effect(() => {
   if (!open || !model) {
@@ -131,8 +128,7 @@ function updateAliasField(index: number, field: 'alias' | 'target', value: strin
   form.voiceAliases = form.voiceAliases.map((row, i) => (i === index ? { ...row, [field]: value } : row))
 }
 
-async function handleSave(event: SubmitEvent): Promise<void> {
-  event.preventDefault()
+async function handleSave(): Promise<void> {
   if (!model || saving || validationError) return
 
   saving = true
@@ -172,177 +168,143 @@ async function handleSave(event: SubmitEvent): Promise<void> {
 }
 </script>
 
-<Sheet.Root bind:open={() => open, guard.openChange((next) => (open = next))}>
-  <Sheet.Content
-    side="right"
-    data-slot="worker-model-config-sheet"
-    class="route-overlay-content w-full! gap-0 overflow-hidden p-0 sm:max-w-[40rem]!"
-    locked={guard.busy}
-    closeLabel={m.common_close()}>
-    <Sheet.Header class="border-b">
-      <Sheet.Title>{m.workers_models_config_title()}</Sheet.Title>
-      {#if model}
-        <div class="mt-1 flex flex-wrap items-center gap-2">
-          <Badge variant="outline" class="font-technical text-[11px]">{model.engine_id}</Badge>
-          <TechnicalValue value={model.model_id} copyable class="text-muted-foreground" />
-        </div>
-      {/if}
-    </Sheet.Header>
+{#if model}
+  <FormSheet
+    bind:open
+    width="40rem"
+    title={m.workers_models_config_title()}
+    draft={baseline}
+    submitLabel={m.workers_save_settings()}
+    submitDisabled={Boolean(validationError) || !baseline.dirty}
+    error={validationError || saveError}
+    {saving}
+    onsubmit={handleSave}>
+    <div class="flex flex-wrap items-center gap-2">
+      <Badge variant="outline" size="compact" class="font-technical">{model.engine_id}</Badge>
+      <TechnicalValue value={model.model_id} copyable class="text-muted-foreground" />
+    </div>
+    <div class="flex flex-col gap-8">
+      <SettingsSection id="worker-model-general" title={m.workers_models_config_general_section()}>
+        <fieldset class="m-0 border-0 p-0" disabled={saving}>
+          <SettingRow
+            title={m.workers_models_config_display_name()}
+            labelFor="worker-model-display-name"
+            hint={m.workers_models_config_display_name_hint()}
+            layout="stacked">
+            <Input id="worker-model-display-name" bind:value={form.displayName} placeholder={model.model_id} />
+          </SettingRow>
 
-    {#if model}
-      <form id="worker-model-config-form" class="route-overlay-form" onsubmit={handleSave}>
-        <div class="route-overlay-body flex flex-col gap-8">
-          <SettingsSection id="worker-model-general" title={m.workers_models_config_general_section()}>
-            <fieldset class="m-0 border-0 p-0" disabled={saving}>
-              <SettingRow
-                title={m.workers_models_config_display_name()}
-                labelFor="worker-model-display-name"
-                hint={m.workers_models_config_display_name_hint()}
-                layout="stacked">
-                <Input id="worker-model-display-name" bind:value={form.displayName} placeholder={model.model_id} />
-              </SettingRow>
+          <SettingRow
+            title={m.workers_models_config_selection_policy()}
+            hint={m.workers_models_config_selection_policy_hint()}
+            layout="auto">
+            {#snippet children({ titleId })}
+              <SegmentedControl
+                options={selectionPolicyOptions}
+                value={form.selectionPolicy}
+                ariaLabelledby={titleId}
+                onValueChange={(value: WorkerModelSelectionPolicy) => {
+                  form.selectionPolicy = value
+                }} />
+            {/snippet}
+          </SettingRow>
+        </fieldset>
+      </SettingsSection>
 
-              <SettingRow
-                title={m.workers_models_config_selection_policy()}
-                hint={m.workers_models_config_selection_policy_hint()}
-                layout="auto">
-                {#snippet children({ titleId })}
-                  <SegmentedControl
-                    options={selectionPolicyOptions}
-                    value={form.selectionPolicy}
-                    ariaLabelledby={titleId}
-                    onValueChange={(value: WorkerModelSelectionPolicy) => {
-                      form.selectionPolicy = value
-                    }} />
-                {/snippet}
-              </SettingRow>
-            </fieldset>
-          </SettingsSection>
-
-          <SettingsSection
-            id="worker-model-tts-defaults"
-            title={isTtsCapable
-              ? m.workers_models_config_tts_section()
-              : m.workers_models_config_voice_defaults_section()}>
-            <fieldset class="m-0 border-0 p-0" disabled={saving}>
-              <SettingRow
-                title={m.workers_models_config_default_voice()}
-                labelFor="worker-model-default-voice"
-                hint={m.workers_models_config_default_voice_hint()}
-                layout="stacked">
-                <div class="flex w-full flex-col gap-2">
-                  <Input
-                    id="worker-model-default-voice"
-                    class="font-technical"
-                    bind:value={form.defaultVoice}
-                    placeholder={model.capabilities.default_voice || 'af_heart'} />
-                  {#if model.capabilities.builtin_voices.length > 0}
-                    <div class="flex flex-wrap items-center gap-1.5">
-                      <span class="text-xs text-muted-foreground">{m.workers_models_config_builtin_voices()}</span>
-                      {#each model.capabilities.builtin_voices.slice(0, 12) as voice (voice)}
-                        <Button
-                          type="button"
-                          variant={form.defaultVoice.trim() === voice ? 'default' : 'outline'}
-                          size="xs"
-                          class="font-technical text-[11px]"
-                          onclick={() => (form.defaultVoice = voice)}>
-                          {voice}
-                        </Button>
-                      {/each}
-                    </div>
-                  {/if}
-                </div>
-              </SettingRow>
-
-              <SettingRow
-                title={m.workers_models_config_voice_aliases()}
-                hint={m.workers_models_config_voice_aliases_hint()}
-                layout="stacked">
-                <div class="flex w-full flex-col gap-2.5" data-slot="voice-aliases-editor">
-                  {#if form.voiceAliases.length === 0}
-                    <p class="text-xs text-muted-foreground">{m.workers_models_config_voice_aliases_empty()}</p>
-                  {:else}
-                    <div class="flex flex-col gap-2">
-                      {#each form.voiceAliases as row, idx (idx)}
-                        <div class="grid grid-cols-[1fr_1fr_auto] items-center gap-2">
-                          <Field.Field>
-                            <Input
-                              aria-label={m.workers_models_config_alias_key_aria({ index: idx + 1 })}
-                              class="font-technical text-xs"
-                              placeholder="alloy"
-                              value={row.alias}
-                              oninput={(e: Event) =>
-                                updateAliasField(idx, 'alias', (e.currentTarget as HTMLInputElement).value)} />
-                          </Field.Field>
-                          <Field.Field>
-                            <Input
-                              aria-label={m.workers_models_config_alias_target_aria({ index: idx + 1 })}
-                              class="font-technical text-xs"
-                              placeholder={model.capabilities.default_voice || 'af_heart'}
-                              value={row.target}
-                              oninput={(e: Event) =>
-                                updateAliasField(idx, 'target', (e.currentTarget as HTMLInputElement).value)} />
-                          </Field.Field>
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="icon-sm"
-                            class="text-muted-foreground hover:text-destructive"
-                            aria-label={m.workers_models_config_remove_alias_aria({ index: idx + 1 })}
-                            onclick={() => removeAliasRow(idx)}>
-                            <Trash2Icon class="size-4" />
-                          </Button>
-                        </div>
-                      {/each}
-                    </div>
-                  {/if}
-
-                  <div>
-                    <Button type="button" variant="outline" size="sm" onclick={addAliasRow}>
-                      <PlusIcon data-icon="inline-start" />{m.workers_models_config_add_alias()}
+      <SettingsSection
+        id="worker-model-tts-defaults"
+        title={isTtsCapable ? m.workers_models_config_tts_section() : m.workers_models_config_voice_defaults_section()}>
+        <fieldset class="m-0 border-0 p-0" disabled={saving}>
+          <SettingRow
+            title={m.workers_models_config_default_voice()}
+            labelFor="worker-model-default-voice"
+            hint={m.workers_models_config_default_voice_hint()}
+            layout="stacked">
+            <div class="flex w-full flex-col gap-2">
+              <Input
+                id="worker-model-default-voice"
+                class="font-technical"
+                bind:value={form.defaultVoice}
+                placeholder={model.capabilities.default_voice || 'af_heart'} />
+              {#if model.capabilities.builtin_voices.length > 0}
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <span class="text-xs text-muted-foreground">{m.workers_models_config_builtin_voices()}</span>
+                  {#each model.capabilities.builtin_voices.slice(0, 12) as voice (voice)}
+                    <Button
+                      type="button"
+                      variant={form.defaultVoice.trim() === voice ? 'default' : 'outline'}
+                      size="xs"
+                      class="font-technical text-[11px]"
+                      onclick={() => (form.defaultVoice = voice)}>
+                      {voice}
                     </Button>
-                  </div>
+                  {/each}
                 </div>
-              </SettingRow>
+              {/if}
+            </div>
+          </SettingRow>
 
-              <SettingRow
-                title={m.workers_models_config_fallback_voice()}
-                hint={m.workers_models_config_fallback_voice_hint()}
-                layout="inline">
-                {#snippet children({ titleId })}
-                  <Switch aria-labelledby={titleId} bind:checked={form.fallbackUnknownVoiceToDefault} />
-                {/snippet}
-              </SettingRow>
-            </fieldset>
-          </SettingsSection>
+          <SettingRow
+            title={m.workers_models_config_voice_aliases()}
+            hint={m.workers_models_config_voice_aliases_hint()}
+            layout="stacked">
+            <div class="flex w-full flex-col gap-2.5" data-slot="voice-aliases-editor">
+              {#if form.voiceAliases.length === 0}
+                <p class="text-xs text-muted-foreground">{m.workers_models_config_voice_aliases_empty()}</p>
+              {:else}
+                <div class="flex flex-col gap-2">
+                  {#each form.voiceAliases as row, idx (idx)}
+                    <div class="grid grid-cols-[1fr_1fr_auto] items-center gap-2">
+                      <Field.Field>
+                        <Input
+                          aria-label={m.workers_models_config_alias_key_aria({ index: idx + 1 })}
+                          class="font-technical text-xs"
+                          placeholder="alloy"
+                          value={row.alias}
+                          oninput={(e: Event) =>
+                            updateAliasField(idx, 'alias', (e.currentTarget as HTMLInputElement).value)} />
+                      </Field.Field>
+                      <Field.Field>
+                        <Input
+                          aria-label={m.workers_models_config_alias_target_aria({ index: idx + 1 })}
+                          class="font-technical text-xs"
+                          placeholder={model.capabilities.default_voice || 'af_heart'}
+                          value={row.target}
+                          oninput={(e: Event) =>
+                            updateAliasField(idx, 'target', (e.currentTarget as HTMLInputElement).value)} />
+                      </Field.Field>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon-sm"
+                        class="text-muted-foreground hover:text-destructive"
+                        aria-label={m.workers_models_config_remove_alias_aria({ index: idx + 1 })}
+                        onclick={() => removeAliasRow(idx)}>
+                        <Trash2Icon class="size-4" />
+                      </Button>
+                    </div>
+                  {/each}
+                </div>
+              {/if}
 
-          {#if validationError}
-            <p class="text-sm text-destructive" role="alert">{validationError}</p>
-          {/if}
-          {#if saveError}
-            <p class="text-sm text-destructive" role="alert">{saveError}</p>
-          {/if}
-        </div>
+              <div>
+                <Button type="button" variant="outline" size="sm" onclick={addAliasRow}>
+                  <PlusIcon data-icon="inline-start" />{m.workers_models_config_add_alias()}
+                </Button>
+              </div>
+            </div>
+          </SettingRow>
 
-        <Sheet.Footer class="route-overlay-footer flex-row! flex-wrap items-center justify-end gap-2 border-t">
-          <Button
-            type="button"
-            variant="outline"
-            disabled={saving}
-            onclick={() =>
-              guard.request(() => {
-                open = false
-              })}>
-            {m.common_cancel()}
-          </Button>
-          <Button type="submit" disabled={saving || Boolean(validationError) || !baseline.dirty}>
-            {#if saving}<Spinner data-icon="inline-start" />{/if}
-            {m.workers_save_settings()}
-          </Button>
-        </Sheet.Footer>
-      </form>
-    {/if}
-  </Sheet.Content>
-</Sheet.Root>
-
-<DraftDiscardDialog {guard} />
+          <SettingRow
+            title={m.workers_models_config_fallback_voice()}
+            hint={m.workers_models_config_fallback_voice_hint()}
+            layout="inline">
+            {#snippet children({ titleId })}
+              <Switch aria-labelledby={titleId} bind:checked={form.fallbackUnknownVoiceToDefault} />
+            {/snippet}
+          </SettingRow>
+        </fieldset>
+      </SettingsSection>
+    </div>
+  </FormSheet>
+{/if}

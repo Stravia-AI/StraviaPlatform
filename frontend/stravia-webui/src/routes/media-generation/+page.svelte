@@ -2,6 +2,7 @@
 import * as m from '#lib/paraglide/messages.js'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
 import { admin } from '#lib/admin-client.js'
+import { createSnapshotWriter } from '#lib/snapshot-writer.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import type { MediaGenerationConfig, MediaGenerationConfigView } from '#lib/types.js'
 import MediaGenerationSection from '#lib/components/media-generation-section.svelte'
@@ -17,21 +18,16 @@ const configQuery = createQuery(() => ({
   queryFn: admin.mediaGeneration.config.get,
 }))
 
-// 串行提交完整配置，避免图像与语音两个区段同时操作时以过期快照互相覆盖。
-let writeChain: Promise<unknown> = Promise.resolve()
+const write = createSnapshotWriter<MediaGenerationConfigView>(() => ['media-generation-config'])
 
 function commitConfig(
   buildNext: (current: MediaGenerationConfig) => MediaGenerationConfig,
 ): Promise<MediaGenerationConfigView> {
-  const task = writeChain.then(async () => {
+  return write(async () => {
     const latest = queryClient.getQueryData<MediaGenerationConfigView>(['media-generation-config']) ?? configQuery.data
     if (!latest) throw new Error(m.media_generation_settings_not_loaded())
-    const view = await admin.mediaGeneration.config.update(buildNext(latest.config))
-    queryClient.setQueryData(['media-generation-config'], view)
-    return view
+    return admin.mediaGeneration.config.update(buildNext(latest.config))
   })
-  writeChain = task.catch(() => undefined)
-  return task
 }
 </script>
 

@@ -306,7 +306,8 @@ describe('Stravia desktop smoke', () => {
       await local.click()
       await $('a=成本').click()
       await expect($('main')).toHaveText(expect.stringContaining('成本方式'))
-      await expect($('a=额度')).not.toExist()
+      await expect($('main a[href*="view=allowance"]')).not.toExist()
+      await expect($('nav a[href="/admin/allowances"]')).toHaveText('额度')
       await captureResource('providers-no-quota')
 
       await openAdminTask('models')

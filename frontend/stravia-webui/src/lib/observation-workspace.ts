@@ -32,8 +32,8 @@ import type {
 export const OBSERVATION_TABS = ['interactions', 'client-errors', 'upstream-errors', 'platform-errors'] as const
 export type ObservationTab = (typeof OBSERVATION_TABS)[number]
 
-export interface ObservationWorkspacePersistedState {
-  activeTab: ObservationTab
+/** Applied filter dimensions shared by the forest and error tabs. */
+export interface ObservationFilters {
   providerFilter: string
   workerFilter: string
   modelFilter: string
@@ -43,6 +43,26 @@ export interface ObservationWorkspacePersistedState {
   minRunStop: number
   clientErrorTypeFilter: ClientErrorType | 'all'
   upstreamErrorOutcomeFilter: UpstreamErrorOutcome | 'all'
+}
+
+/** A fresh filter draft with all dimensions cleared, including the minimum round threshold. */
+export function clearedObservationFilters(): ObservationFilters {
+  return {
+    providerFilter: 'all',
+    workerFilter: 'all',
+    modelFilter: 'all',
+    apiKeyFilter: 'all',
+    projectFilter: 'all',
+    statusFilter: 'all',
+    clientErrorTypeFilter: 'all',
+    upstreamErrorOutcomeFilter: 'all',
+    minRunStop: 0,
+  }
+}
+
+/** The current query, tab and window anchor saved for a single history entry. */
+export interface ObservationWorkspacePersistedState extends ObservationFilters {
+  activeTab: ObservationTab
   durationMs: number
   customRange: boolean
   windowIndex: number
@@ -61,10 +81,12 @@ const ERROR_BATCH_SIZE = 30
 const EMPTY_LIVE_BLOCKS: LiveContentBlock[] = []
 export const OBSERVATION_REFRESH_WINDOW_MS = 100
 
-export function isValidObservationRange(startMs: number, endMs: number): boolean {
+/** Validate millisecond bounds. User commands stop at now; imported stats buckets can include the current interval. */
+export function isValidObservationRange(startMs: number, endMs: number, maxEndMs = Infinity): boolean {
   return (
     Number.isFinite(startMs) &&
     Number.isFinite(endMs) &&
+    endMs <= maxEndMs &&
     endMs > startMs &&
     endMs - startMs <= OBSERVATION_MAX_WINDOW_MS
   )
@@ -377,12 +399,9 @@ export class ObservationWorkspaceController {
     this.#windowStart = this.#windowEnd - this.#durationMs
   }
 
-  captureState(): ObservationWorkspacePersistedState {
-    const activeTab: ObservationTab = (OBSERVATION_TABS as readonly string[]).includes(this.#activeTab)
-      ? (this.#activeTab as ObservationTab)
-      : 'interactions'
+  /** Return a detached draft. Changes do not affect the stream until applyFilters. */
+  captureFilters(): ObservationFilters {
     return {
-      activeTab,
       providerFilter: this.#providerFilter,
       workerFilter: this.#workerFilter,
       modelFilter: this.#modelFilter,
@@ -392,6 +411,16 @@ export class ObservationWorkspaceController {
       minRunStop: this.#minRunStop,
       clientErrorTypeFilter: this.#clientErrorTypeFilter,
       upstreamErrorOutcomeFilter: this.#upstreamErrorOutcomeFilter,
+    }
+  }
+
+  captureState(): ObservationWorkspacePersistedState {
+    const activeTab: ObservationTab = (OBSERVATION_TABS as readonly string[]).includes(this.#activeTab)
+      ? (this.#activeTab as ObservationTab)
+      : 'interactions'
+    return {
+      activeTab,
+      ...this.captureFilters(),
       durationMs: this.#durationMs,
       customRange: this.#customRange,
       windowIndex: this.#windowIndex,
@@ -405,26 +434,7 @@ export class ObservationWorkspaceController {
     if (state.activeTab && (OBSERVATION_TABS as readonly string[]).includes(state.activeTab)) {
       this.#activeTab = state.activeTab
     }
-    if (typeof state.providerFilter === 'string') this.#providerFilter = state.providerFilter
-    if (typeof state.workerFilter === 'string') this.#workerFilter = state.workerFilter
-    if (typeof state.modelFilter === 'string') this.#modelFilter = state.modelFilter
-    if (typeof state.apiKeyFilter === 'string') this.#apiKeyFilter = state.apiKeyFilter
-    if (typeof state.projectFilter === 'string') this.#projectFilter = state.projectFilter
-    if (typeof state.statusFilter === 'string') this.#statusFilter = state.statusFilter
-    if (
-      typeof state.minRunStop === 'number' &&
-      Number.isInteger(state.minRunStop) &&
-      state.minRunStop >= 0 &&
-      state.minRunStop < OBSERVATION_MIN_RUN_STOPS.length
-    ) {
-      this.#minRunStop = state.minRunStop
-    }
-    if (typeof state.clientErrorTypeFilter === 'string') {
-      this.#clientErrorTypeFilter = state.clientErrorTypeFilter
-    }
-    if (typeof state.upstreamErrorOutcomeFilter === 'string') {
-      this.#upstreamErrorOutcomeFilter = state.upstreamErrorOutcomeFilter
-    }
+    this.#restoreFilters(state)
     if (state.customRange && typeof state.windowStart === 'number' && typeof state.windowEnd === 'number') {
       if (isValidObservationRange(state.windowStart, state.windowEnd)) {
         this.#customRange = true
@@ -529,8 +539,9 @@ export class ObservationWorkspaceController {
     await this.#reloadWindow()
   }
 
+  /** Load an exact fixed interval in milliseconds; invalid or future bounds leave the selection intact. */
   async applyRange(startMs: number, endMs: number): Promise<void> {
-    if (!isValidObservationRange(startMs, endMs)) return
+    if (!isValidObservationRange(startMs, endMs, this.#now())) return
     this.#windowStart = startMs
     this.#windowEnd = endMs
     this.#durationMs = endMs - startMs
@@ -539,10 +550,13 @@ export class ObservationWorkspaceController {
     await this.#reloadWindow()
   }
 
+  /** Move by whole windows (positive means older). Never truncate a fixed interval to fit the present. */
   async changeWindow(delta: number): Promise<void> {
     if (this.#customRange) {
-      this.#windowStart -= delta * this.#durationMs
-      this.#windowEnd -= delta * this.#durationMs
+      const end = this.#windowEnd - delta * this.#durationMs
+      if (end > this.#now()) return
+      this.#windowStart = end - this.#durationMs
+      this.#windowEnd = end
     } else {
       if (this.#liveWindow) this.#anchorAt = this.#windowEnd
       this.#windowIndex = Math.max(0, this.#windowIndex + delta)
@@ -579,7 +593,32 @@ export class ObservationWorkspaceController {
     return this.#retryReset()
   }
 
-  async applyFilters(): Promise<void> {
+  #restoreFilters(state: Partial<ObservationFilters>): void {
+    if (typeof state.providerFilter === 'string') this.#providerFilter = state.providerFilter
+    if (typeof state.workerFilter === 'string') this.#workerFilter = state.workerFilter
+    if (typeof state.modelFilter === 'string') this.#modelFilter = state.modelFilter
+    if (typeof state.apiKeyFilter === 'string') this.#apiKeyFilter = state.apiKeyFilter
+    if (typeof state.projectFilter === 'string') this.#projectFilter = state.projectFilter
+    if (typeof state.statusFilter === 'string') this.#statusFilter = state.statusFilter
+    if (
+      typeof state.minRunStop === 'number' &&
+      Number.isInteger(state.minRunStop) &&
+      state.minRunStop >= 0 &&
+      state.minRunStop < OBSERVATION_MIN_RUN_STOPS.length
+    ) {
+      this.#minRunStop = state.minRunStop
+    }
+    if (typeof state.clientErrorTypeFilter === 'string') {
+      this.#clientErrorTypeFilter = state.clientErrorTypeFilter
+    }
+    if (typeof state.upstreamErrorOutcomeFilter === 'string') {
+      this.#upstreamErrorOutcomeFilter = state.upstreamErrorOutcomeFilter
+    }
+  }
+
+  /** Commit the supplied dimensions together, then refresh the active tab and invalidate stale reads. */
+  async applyFilters(filters?: Partial<ObservationFilters>): Promise<void> {
+    if (filters) this.#restoreFilters(filters)
     this.#rangeVersion += 1
     this.#resetRefreshState()
     this.closeInspector()
@@ -597,65 +636,6 @@ export class ObservationWorkspaceController {
       this.#updateLiveBounds()
       this.#publish()
     } else await this.#loadForest(true)
-  }
-
-  clearFilters(): void {
-    this.#providerFilter = 'all'
-    this.#workerFilter = 'all'
-    this.#modelFilter = 'all'
-    this.#apiKeyFilter = 'all'
-    this.#projectFilter = 'all'
-    this.#statusFilter = 'all'
-    this.#clientErrorTypeFilter = 'all'
-    this.#upstreamErrorOutcomeFilter = 'all'
-    // 滑到 0（全部）才显示被默认 2 轮次阈值隐藏的单轮链路。
-    this.#minRunStop = 0
-    this.#publish()
-  }
-
-  setProviderFilter(value: string): void {
-    this.#providerFilter = value
-    this.#publish()
-  }
-
-  setWorkerFilter(value: string): void {
-    this.#workerFilter = value
-    this.#publish()
-  }
-
-  setModelFilter(value: string): void {
-    this.#modelFilter = value
-    this.#publish()
-  }
-
-  setApiKeyFilter(value: string): void {
-    this.#apiKeyFilter = value
-    this.#publish()
-  }
-
-  setProjectFilter(value: string): void {
-    this.#projectFilter = value
-    this.#publish()
-  }
-
-  setStatusFilter(value: string): void {
-    this.#statusFilter = value
-    this.#publish()
-  }
-
-  setMinRunStop(value: number): void {
-    this.#minRunStop = value
-    this.#publish()
-  }
-
-  setClientErrorTypeFilter(value: ClientErrorType | 'all'): void {
-    this.#clientErrorTypeFilter = value
-    this.#publish()
-  }
-
-  setUpstreamErrorOutcomeFilter(value: UpstreamErrorOutcome | 'all'): void {
-    this.#upstreamErrorOutcomeFilter = value
-    this.#publish()
   }
 
   async tabChanged(value: string): Promise<void> {

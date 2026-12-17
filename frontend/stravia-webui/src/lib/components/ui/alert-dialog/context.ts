@@ -1,7 +1,9 @@
 import { getContext, setContext } from 'svelte'
 
+/** 异步确认由调用方在成功后关闭；等待中禁止取消和重复提交。 */
 export interface AlertDialogContextValue {
-  close: () => void
+  readonly pending: boolean
+  closeAfterAction: () => void
 }
 
 const alertDialogContextKey = Symbol('alert-dialog')

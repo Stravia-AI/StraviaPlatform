@@ -1,5 +1,7 @@
 <script lang="ts">
 import * as m from '#lib/paraglide/messages.js'
+import { DraftGuard } from '#lib/draft-guard.svelte.js'
+import DraftDiscardDialog from '#lib/components/draft-discard-dialog.svelte'
 import RotateCcwIcon from '@lucide/svelte/icons/rotate-ccw'
 import TriangleAlertIcon from '@lucide/svelte/icons/triangle-alert'
 import { idNameOption } from '#lib/search-combobox-option.js'
@@ -19,6 +21,7 @@ import type {
   ThinkingLevelMapping,
 } from '#lib/types.js'
 import {
+  applyThinkingReset,
   checkGroupThinkingCompatibility,
   commonGroupEffortSupport,
   isValidTargetRetryBudget,
@@ -106,7 +109,9 @@ let targetRetryBudget = $state(5)
 let targetCooldownSeconds = $state(120)
 let originalMap = $state<ThinkingLevelMapping[]>([])
 let replacement = $state<GroupModelChange>()
-let loadingModel = $state(false)
+let modelRequest = 0
+let pendingModel = $state('')
+const loadingModel = $derived(Boolean(pendingModel))
 let modelError = $state('')
 const selectedModel = $derived(replacement?.model ?? model)
 const thinkingLevelMap = $derived(replacement?.config.thinkingLevelMap ?? originalMap)
@@ -114,6 +119,17 @@ let overwriteCustom = $state(false)
 let busyThinkingAction = $state(false)
 let actionError = $state('')
 let lastSessionId = -1
+const guard = new DraftGuard({
+  dirty: () =>
+    open &&
+    (Boolean(replacement || pendingModel) ||
+      overwriteCustom ||
+      firstTokenTimeoutSeconds !== initialConfig.firstTokenTimeoutSeconds ||
+      targetRetryBudget !== initialConfig.targetRetryBudget ||
+      targetCooldownSeconds !== initialConfig.targetCooldownSeconds ||
+      JSON.stringify(originalMap) !== JSON.stringify(initialConfig.thinkingLevelMap)),
+  busy: () => open && busyThinkingAction,
+})
 
 $effect(() => {
   if (open && sessionId !== lastSessionId) {
@@ -122,7 +138,7 @@ $effect(() => {
     targetRetryBudget = initialConfig.targetRetryBudget
     targetCooldownSeconds = initialConfig.targetCooldownSeconds
     replacement = undefined
-    loadingModel = false
+    pendingModel = ''
     modelError = ''
     originalMap = initialConfig.thinkingLevelMap.map((row) => ({ ...row, control: { ...row.control } }))
     overwriteCustom = false
@@ -137,7 +153,7 @@ const compatBasis = $derived(affectedMembers.length > 0 ? affectedMembers : memb
 const membersLoading = $derived(members.some((member) => member.loading))
 
 const inventoryFailure = $derived(
-  affectedMembers.find((member) => !member.loading && !member.inventory.length && member.validationError),
+  affectedMembers.find((member) => !member.loading && !member.inventory.length && member.loadError),
 )
 const alternatives = $derived(membersLoading ? [] : modelAlternatives(affectedMembers))
 const selectedAlternative = $derived(alternatives.find((item) => item.id === selectedModel))
@@ -219,21 +235,24 @@ function changeThinkingEffort(row: ThinkingLevelMapping, value: string): void {
 async function selectGroupModel(modelId: string): Promise<void> {
   actionError = ''
   modelError = ''
+  const request = ++modelRequest
+  pendingModel = ''
   if (modelId === selectedModel) return
   if (modelId === model) {
     replacement = undefined
     return
   }
   const session = sessionId
-  loadingModel = true
+  pendingModel = modelId
+  const current = () => open && sessionId === session && request === modelRequest && pendingModel === modelId
   try {
     // 优先使用不会随“覆盖独立配置”开关退出的账号作为映射基线。
     const change = await onPrepareModel(sharedMembers[0] ?? affectedMembers[0], modelId)
-    if (sessionId === session) replacement = change
+    if (current()) replacement = change
   } catch (error) {
-    if (sessionId === session) modelError = error instanceof Error ? error.message : String(error)
+    if (current()) modelError = error instanceof Error ? error.message : String(error)
   } finally {
-    if (sessionId === session) loadingModel = false
+    if (current()) pendingModel = ''
   }
 }
 
@@ -259,9 +278,7 @@ async function handleResetGroupRow(level: ThinkingLevel): Promise<void> {
   actionError = ''
   try {
     const nextMap = await onResetGroupRow(level, overwriteCustom)
-    if (nextMap) {
-      originalMap = nextMap.map((row) => ({ ...row, control: { ...row.control } }))
-    }
+    if (nextMap) originalMap = applyThinkingReset(originalMap, nextMap, level)
   } catch (error) {
     actionError = error instanceof Error ? error.message : String(error)
   } finally {
@@ -289,12 +306,12 @@ function handleApply(): void {
 <Sheet.Root
   {open}
   onOpenChange={(nextOpen) => {
-    if (!nextOpen) onClose()
+    if (!nextOpen) guard.request(onClose)
   }}>
   <Sheet.Content
     side="right"
     data-slot="group-config-sheet"
-    class="w-full! gap-0 overflow-hidden p-0 sm:max-w-xl!"
+    width="36rem"
     locked={busyThinkingAction}
     closeLabel={m.common_close()}>
     <Sheet.Header class="border-b pr-12">
@@ -327,7 +344,7 @@ function handleApply(): void {
       </div>
     </Sheet.Header>
 
-    <div class="route-overlay-body flex flex-col gap-5">
+    <div inert={busyThinkingAction} aria-busy={busyThinkingAction} class="route-overlay-body flex flex-col gap-5">
       <div class="flex flex-col gap-2">
         <div class="flex flex-wrap items-baseline justify-between gap-2">
           <h3 class="text-sm font-medium text-foreground">{m.model_editor_group_members()}</h3>
@@ -350,15 +367,13 @@ function handleApply(): void {
                     ? 'border-warning/50 bg-warning/[0.06] text-foreground'
                     : 'border-border bg-card text-foreground',
               ]}
-              onclick={() => onInspectMember(member)}>
+              onclick={() => guard.request(() => onInspectMember(member))}>
               {#if memberProviderDisabled}
                 <StatusIndicator compact tone="neutral" label={m.model_editor_target_status_provider_disabled()} />
               {/if}
               <span class="max-w-[14rem] truncate font-medium">{providerLabel(member)}</span>
               {#if memberIsCustom}
-                <span class="rounded bg-warning/15 px-1 py-0.5 text-[11px] font-medium leading-none text-warning">
-                  {m.model_editor_custom_badge()}
-                </span>
+                <Badge size="compact" variant="warning">{m.model_editor_custom_badge()}</Badge>
               {/if}
             </button>
           {/each}
@@ -389,17 +404,17 @@ function handleApply(): void {
         </Field.Label>
         <SearchCombobox
           id="group-model"
-          value={selectedModel}
+          value={pendingModel || selectedModel}
           options={modelOptions}
           placeholder={m.model_editor_choose_model()}
           emptyText={m.common_no_matching_models()}
           ariaLabel={m.providers_route_upstream_model()}
-          disabled={busyThinkingAction || loadingModel || membersLoading || (!replacement && !alternatives.length)}
+          disabled={busyThinkingAction || membersLoading || (!replacement && !alternatives.length)}
           onValueChange={(value: string) => void selectGroupModel(value)} />
         {#if inventoryFailure}
           {@const failed = inventoryFailure}
           <div class="flex flex-wrap items-center justify-between gap-2">
-            <Field.Error>{providerLabel(failed)}: {failed.validationError}</Field.Error>
+            <Field.Error>{providerLabel(failed)}: {failed.loadError}</Field.Error>
             <Button type="button" variant="outline" size="xs" onclick={() => onRetryInventory(failed)}>
               {m.common_retry()}
             </Button>
@@ -419,7 +434,7 @@ function handleApply(): void {
             <Field.Description>{m.model_editor_group_model_merge()}</Field.Description>
           {/if}
         {/if}
-        {#if selectedSpecification}
+        {#if selectedSpecification && !loadingModel}
           <ModelSpecification specification={selectedSpecification} />
         {/if}
       </Field.Field>
@@ -660,16 +675,18 @@ function handleApply(): void {
       {/if}
     </div>
 
-    <div class="route-overlay-footer">
+    <Sheet.Footer>
       <p class="mr-auto text-xs text-muted-foreground tabular-nums">
         {m.model_editor_group_apply_hint({ affected: affectedMembers.length, total: members.length })}
       </p>
-      <Button type="button" variant="outline" disabled={busyThinkingAction} onclick={onClose}>
+      <Button type="button" variant="outline" disabled={busyThinkingAction} onclick={() => guard.request(onClose)}>
         {m.common_cancel()}
       </Button>
       <Button type="button" disabled={!canApply} onclick={handleApply}>
         {m.model_editor_group_apply()}
       </Button>
-    </div>
+    </Sheet.Footer>
   </Sheet.Content>
 </Sheet.Root>
+
+<DraftDiscardDialog {guard} />

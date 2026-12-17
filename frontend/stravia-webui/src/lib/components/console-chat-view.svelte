@@ -22,6 +22,7 @@ import { formatLogTime, formatNumber } from '#lib/format.js'
 import * as m from '#lib/paraglide/messages.js'
 import ConsoleChatActions from '#lib/components/console-chat-actions.svelte'
 import ConsoleChatComposer from '#lib/components/console-chat-composer.svelte'
+import ConsoleChatNotices from '#lib/components/console-chat-notices.svelte'
 import RoutePage from '#lib/components/route-page.svelte'
 import ConsoleResponseProgress from '#lib/components/console-response-progress.svelte'
 import ConversationMessage from '#lib/components/conversation-message.svelte'
@@ -109,7 +110,11 @@ function saveDraft() {
   if (text || images.length) chat.drafts.set(previousAddress, { text, images })
   else chat.drafts.delete(previousAddress)
 }
-onDestroy(saveDraft)
+let disposed = false
+onDestroy(() => {
+  disposed = true
+  saveDraft()
+})
 $effect(() => {
   const id = page.url.searchParams.get('conversation')
   if (id !== previousAddress) {
@@ -194,12 +199,9 @@ async function send() {
       await goto(resolve(`${chat.path}?conversation=${encodeURIComponent(id)}`), { reset: false })
     }
     sent = await pending
-    if (
-      !sent &&
-      id &&
-      !chat.snapshot.conversations.some((item) => item.id === id) &&
-      page.url.searchParams.get('conversation') === id
-    ) {
+    // Completion belongs to the original stream, not to a later reader sharing the composer.
+    if (disposed || page.url.searchParams.get('conversation') !== id) return
+    if (!sent && id && !chat.snapshot.conversations.some((item) => item.id === id)) {
       preservedNavigation = null
       rolledBack = true
       await goto(resolve(chat.path), { reset: false })
@@ -208,12 +210,12 @@ async function send() {
     toast.error(localizeBackendErrorMessage(cause))
   }
   // 未成功时把草稿还给仍停留在原处的用户；生成期间已写下的下一条优先，不覆盖。
-  const here = page.url.searchParams.get('conversation')
-  if (!sent && !text && !images.length && (rolledBack ? here === null : here === id)) {
+  if (disposed || page.url.searchParams.get('conversation') !== (rolledBack ? null : id)) return
+  if (!sent && !text && !images.length) {
     text = draft
     images = attachments
   }
-  composer?.focus()
+  if (document.activeElement === document.body) composer?.focus()
 }
 async function newConversation() {
   chat.newConversation()
@@ -469,20 +471,7 @@ async function submitEdit(id: string) {
       <ConsoleChatActions {conversation} />
     </div>
   </header>
-  {#if snapshot.storageError}<p role="alert" class="text-destructive">
-      {m.console_chat_storage_error()}
-      {localizeBackendErrorMessage(snapshot.storageError)}
-    </p>{/if}
-  {#if snapshot.loadError || snapshot.catalogError}
-    <div role="alert" class="flex flex-col items-start gap-3">
-      <p class="text-destructive">{localizeBackendErrorMessage(snapshot.loadError ?? snapshot.catalogError)}</p>
-      <Button
-        variant="outline"
-        onclick={() => void command(() => (snapshot.loadError ? chat.start() : chat.refreshCatalog()))}>
-        {m.console_chat_retry()}
-      </Button>
-    </div>
-  {/if}
+  <ConsoleChatNotices refreshLabel={m.console_chat_retry()} />
   {#if snapshot.loading}<div role="status" aria-label={m.console_chat_loading()} class="flex flex-col gap-4">
       <Skeleton class="h-8 w-48" /><Skeleton class="h-32 w-full" />
     </div>

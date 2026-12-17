@@ -1,4 +1,5 @@
 <script lang="ts">
+import './provider-mark.css'
 import PlugIcon from '@lucide/svelte/icons/plug'
 import { catalogLogoUrl } from '#lib/admin-client.js'
 import { cn } from '#lib/utils.js'

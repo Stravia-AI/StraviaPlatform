@@ -65,6 +65,23 @@ describe('draft guard close paths', () => {
     expect(confirmingDuringAction).toBe(false)
   })
 
+  test('a second exit cannot replace the pending action or run it during a save', async () => {
+    const { guard, state } = setup({ dirty: true })
+    const actions: string[] = []
+    guard.request(() => actions.push('cancel'))
+    expect(guard.request(() => actions.push('close'))).toBe('blocked')
+    const nav = navigation()
+    guard.guardNavigation(nav, () => actions.push('navigate'))
+    expect(nav.cancelled).toBe(true)
+    state.busy = true
+    await guard.confirmDiscard()
+    expect(actions).toEqual([])
+    state.busy = false
+    await guard.confirmDiscard()
+    await guard.confirmDiscard()
+    expect(actions).toEqual(['cancel'])
+  })
+
   test('locks every close path while saving', () => {
     const { guard, state } = setup({ dirty: true, busy: true })
     let closed = 0

@@ -1,0 +1,49 @@
+@layer components {
+  /* 无边框实色桌面窗口（Win10 / Linux）在未最大化时绘制 1px 内框线，避免深色窗口与桌面粘连，不改变布局尺寸。 */
+  .shell-window-frame::after {
+    position: absolute;
+    inset: 0;
+    z-index: 50;
+    pointer-events: none;
+    box-shadow: inset 0 0 0 1px var(--shell-window-frame);
+    content: '';
+  }
+
+  /* 编辑预览与工作区共用构图。只淡化留白一侧的遮罩，正文下方保持原有对比度。 */
+  html[data-background='custom'] .shell-wallpaper,
+  .custom-background-preview {
+    --shift: var(--custom-position, 0);
+    --space-left: max(0cqi, calc(var(--shift) * 18.5cqi));
+    --space-right: max(0cqi, calc(var(--shift) * -18.5cqi));
+    --custom-veil: color-mix(in oklab, var(--background) 82%, transparent);
+    --custom-edge: color-mix(in oklab, transparent var(--custom-highlight, 100%), var(--custom-veil));
+    background-image:
+      linear-gradient(
+        to right,
+        var(--custom-edge) calc(var(--space-left) * 0.3),
+        var(--custom-veil) var(--space-left),
+        var(--custom-veil) calc(100% - var(--space-right)),
+        var(--custom-edge) calc(100% - var(--space-right) * 0.3)
+      ),
+      var(--custom-scene);
+    background-position: calc(50% - var(--shift) * 50%) center;
+    background-size: cover;
+    background-repeat: no-repeat;
+  }
+
+  html.dark[data-background='custom'] .shell-wallpaper,
+  html.dark .custom-background-preview {
+    --custom-veil: color-mix(in oklab, var(--background) 85%, transparent);
+  }
+
+  .custom-background-preview {
+    padding-left: calc(0.75rem + var(--space-left));
+    padding-right: calc(0.75rem + var(--space-right));
+  }
+
+  @media (width < 85rem) {
+    html[data-background='custom'] .shell-wallpaper {
+      --shift: 0;
+    }
+  }
+}

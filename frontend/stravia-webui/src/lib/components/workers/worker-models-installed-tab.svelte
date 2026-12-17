@@ -1,7 +1,7 @@
 <script lang="ts">
 import * as m from '#lib/paraglide/messages.js'
 import { resolve } from '$app/paths'
-import { createQuery, useQueryClient } from '@tanstack/svelte-query'
+import { useQueryClient } from '@tanstack/svelte-query'
 import ArrowUpCircleIcon from '@lucide/svelte/icons/arrow-up-circle'
 import BookOpenIcon from '@lucide/svelte/icons/book-open'
 import FolderInputIcon from '@lucide/svelte/icons/folder-input'
@@ -12,6 +12,8 @@ import SearchIcon from '@lucide/svelte/icons/search'
 import SlidersHorizontalIcon from '@lucide/svelte/icons/sliders-horizontal'
 import Trash2Icon from '@lucide/svelte/icons/trash-2'
 import { toast } from 'svelte-sonner'
+import { onDestroy } from 'svelte'
+import { SvelteSet } from 'svelte/reactivity'
 
 import { admin, isResourceConflictError } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
@@ -41,6 +43,8 @@ import { Spinner } from '#lib/components/ui/spinner/index.js'
 
 interface Props {
   worker: WorkerDetailView
+  routes: Route[]
+  enqueueing: boolean
   models: WorkerModelInventoryItem[]
   isPending: boolean
   isFetching: boolean
@@ -56,6 +60,8 @@ interface Props {
 
 let {
   worker,
+  routes,
+  enqueueing,
   models,
   isPending,
   isFetching,
@@ -72,12 +78,9 @@ let {
 const queryClient = useQueryClient()
 const isOnline = $derived(worker.connection_state === 'online' && worker.admin_state !== 'revoked')
 
-// Fetch routes so each installed model can show its bound routes & link directly to them
-const routesQuery = createQuery(() => ({ queryKey: ['models'], queryFn: admin.models.list }))
-
 const boundRoutesByModelKey = $derived.by(() => {
   const map: Record<string, Route[]> = {}
-  for (const route of routesQuery.data ?? []) {
+  for (const route of routes) {
     for (const target of route.targets) {
       if (target.backend_kind === 'worker' && target.worker_id === worker.id) {
         const key = `${target.engine_id}::${target.model}`
@@ -139,15 +142,37 @@ function openConfig(item: WorkerModelInventoryItem): void {
 }
 
 // Check Update per model
-let checkingUpdateKey = $state<string | null>(null)
-let updateResultByKey = $state<Record<string, ModelCheckUpdateResponse>>({})
+const checkingUpdates = new SvelteSet<string>()
+let updateResultByKey = $state.raw<Record<string, ModelCheckUpdateResponse>>({})
+let disposed = false
+onDestroy(() => {
+  disposed = true
+})
+
+function updateKey(item: WorkerModelInventoryItem): string {
+  const source = item.source
+  return JSON.stringify([
+    item.engine_id,
+    item.model_id,
+    source?.source_kind,
+    source?.source_repo,
+    source?.source_revision,
+    source?.manifest_digest,
+  ])
+}
 
 async function handleCheckUpdate(item: WorkerModelInventoryItem): Promise<void> {
-  const key = `${item.engine_id}::${item.model_id}`
-  if (checkingUpdateKey) return
-  checkingUpdateKey = key
+  const key = updateKey(item)
+  if (checkingUpdates.has(key)) return
+  checkingUpdates.add(key)
+  const current = () =>
+    !disposed &&
+    models.some(
+      (model) => model.engine_id === item.engine_id && model.model_id === item.model_id && updateKey(model) === key,
+    )
   try {
     const res = await admin.workers.models.checkUpdate(worker.id, item.engine_id, item.model_id)
+    if (!current()) return
     updateResultByKey = { ...updateResultByKey, [key]: res }
     if (res.has_update) {
       toast.info(m.workers_models_update_found_toast({ name: item.display_name || item.model_id }))
@@ -155,9 +180,9 @@ async function handleCheckUpdate(item: WorkerModelInventoryItem): Promise<void> 
       toast.success(m.workers_models_up_to_date_toast({ name: item.display_name || item.model_id }))
     }
   } catch (err) {
-    toast.error(localizeBackendErrorMessage(err))
+    if (current()) toast.error(localizeBackendErrorMessage(err))
   } finally {
-    checkingUpdateKey = null
+    checkingUpdates.delete(key)
   }
 }
 
@@ -214,32 +239,37 @@ async function executeDelete(item: WorkerModelInventoryItem, fromConflict = fals
 let gcDialogOpen = $state(false)
 let gcLoading = $state(false)
 let gcRunning = $state(false)
-let gcPreview = $state<{ reclaimed_bytes: number; removed_blob_count: number; removed_staging_dirs: number } | null>(
-  null,
-)
+let gcGeneration = 0
+let gcPreview = $state.raw<{
+  reclaimed_bytes: number
+  removed_blob_count: number
+  removed_staging_dirs: number
+} | null>(null)
 let gcError = $state('')
 
 async function openGcDialog(): Promise<void> {
+  const generation = ++gcGeneration
   gcDialogOpen = true
   gcPreview = null
   gcError = ''
   gcLoading = true
   try {
     const res = await admin.workers.storageGc(worker.id, { dry_run: true, prune_stale_staging: true })
+    if (generation !== gcGeneration) return
     if (res.error) {
       gcError = res.error.message
     } else {
       gcPreview = res
     }
   } catch (err) {
-    gcError = localizeBackendErrorMessage(err)
+    if (generation === gcGeneration) gcError = localizeBackendErrorMessage(err)
   } finally {
-    gcLoading = false
+    if (generation === gcGeneration) gcLoading = false
   }
 }
 
 async function runStorageGc(): Promise<void> {
-  if (gcRunning) return
+  if (gcRunning || gcLoading || !gcPreview) return
   gcRunning = true
   gcError = ''
   try {
@@ -389,7 +419,9 @@ function sourceKindLabel(sourceKind: WorkerModelSourceKind | undefined): string 
       {#each filteredModels as item (`${item.engine_id}::${item.model_id}`)}
         {@const key = `${item.engine_id}::${item.model_id}`}
         {@const boundRoutes = boundRoutesByModelKey[key] ?? []}
-        {@const updateInfo = updateResultByKey[key]}
+        {@const sourceKey = updateKey(item)}
+        {@const checking = checkingUpdates.has(sourceKey)}
+        {@const updateInfo = updateResultByKey[sourceKey]}
         {@const sourceRepo = item.source?.source_repo ?? null}
         {@const sourceRev = item.source?.source_revision ?? null}
         {@const licId = item.license_badge?.license_id ?? item.source?.license_id ?? null}
@@ -404,9 +436,9 @@ function sourceKindLabel(sourceKind: WorkerModelSourceKind | undefined): string 
                 <h3 class="text-sm font-semibold text-foreground">
                   {item.display_name?.trim() || item.model_id}
                 </h3>
-                <Badge variant="outline" class="font-technical text-[11px]">{item.engine_id}</Badge>
+                <Badge variant="outline" size="compact" class="font-technical">{item.engine_id}</Badge>
                 {#if item.source?.source_kind}
-                  <Badge variant="secondary" class="text-[11px]">{sourceKindLabel(item.source.source_kind)}</Badge>
+                  <Badge variant="secondary" size="compact">{sourceKindLabel(item.source.source_kind)}</Badge>
                 {/if}
                 <StatusIndicator
                   compact
@@ -414,8 +446,9 @@ function sourceKindLabel(sourceKind: WorkerModelSourceKind | undefined): string 
                   label={policyDisabled ? m.workers_models_policy_force_disabled() : m.workers_models_policy_auto()} />
                 {#if licId}
                   <Badge
-                    variant={licMeta?.tone === 'warning' ? 'outline' : 'secondary'}
-                    class="font-technical text-[11px]">
+                    size="compact"
+                    variant={licMeta?.tone === 'warning' ? 'warning' : 'secondary'}
+                    class="font-technical">
                     {licId}
                   </Badge>
                 {/if}
@@ -432,10 +465,10 @@ function sourceKindLabel(sourceKind: WorkerModelSourceKind | undefined): string 
               <!-- Capabilities + bound routes row -->
               <div class="flex flex-wrap items-center gap-1.5 pt-0.5 text-xs">
                 {#each item.capabilities.supported_purposes as purpose (purpose)}
-                  <Badge variant="outline" class="font-technical text-[11px]">{purposeBadgeLabel(purpose)}</Badge>
+                  <Badge variant="outline" size="compact" class="font-technical">{purposeBadgeLabel(purpose)}</Badge>
                 {/each}
                 {#if item.capabilities.supports_streaming}
-                  <Badge variant="secondary" class="text-[11px]">{m.workers_discover_streaming_badge()}</Badge>
+                  <Badge variant="secondary" size="compact">{m.workers_discover_streaming_badge()}</Badge>
                 {/if}
                 {#if item.capabilities.languages.length > 0}
                   <span class="font-technical text-muted-foreground">
@@ -492,9 +525,9 @@ function sourceKindLabel(sourceKind: WorkerModelSourceKind | undefined): string 
                   type="button"
                   variant="outline"
                   size="xs"
-                  disabled={checkingUpdateKey === key}
+                  disabled={checking}
                   onclick={() => void handleCheckUpdate(item)}>
-                  {#if checkingUpdateKey === key}
+                  {#if checking}
                     <Spinner data-icon="inline-start" />
                   {:else}
                     <ArrowUpCircleIcon data-icon="inline-start" />
@@ -528,7 +561,11 @@ function sourceKindLabel(sourceKind: WorkerModelSourceKind | undefined): string 
                     {/if}
                   </span>
                 </div>
-                <Button type="button" size="xs" disabled={!isOnline} onclick={() => onDownloadUpdate(item, updateInfo)}>
+                <Button
+                  type="button"
+                  size="xs"
+                  disabled={enqueueing || !isOnline || checking}
+                  onclick={() => onDownloadUpdate(item, updateInfo)}>
                   {m.workers_models_download_update_action()}
                 </Button>
               {:else}
@@ -551,11 +588,7 @@ function sourceKindLabel(sourceKind: WorkerModelSourceKind | undefined): string 
 <WorkerModelConfigSheet bind:open={configOpen} {worker} model={configModel} />
 
 <!-- Uninstall Model Confirmation AlertDialog -->
-<AlertDialog.Root
-  open={deleteConfirmOpen}
-  onOpenChange={(nextOpen: boolean) => {
-    if (!deleting) deleteConfirmOpen = nextOpen
-  }}>
+<AlertDialog.Root bind:open={deleteConfirmOpen} pending={deleting}>
   <AlertDialog.Content>
     <AlertDialog.Header>
       <AlertDialog.Title>
@@ -572,12 +605,11 @@ function sourceKindLabel(sourceKind: WorkerModelSourceKind | undefined): string 
     </label>
 
     <AlertDialog.Footer>
-      <AlertDialog.Cancel disabled={deleting}>{m.common_cancel()}</AlertDialog.Cancel>
+      <AlertDialog.Cancel>{m.common_cancel()}</AlertDialog.Cancel>
       <AlertDialog.Action
         variant="destructive"
-        disabled={deleting || !deleteTarget}
+        disabled={!deleteTarget}
         onclick={() => deleteTarget && void executeDelete(deleteTarget)}>
-        {#if deleting}<Spinner data-icon="inline-start" />{/if}
         {m.workers_models_action_uninstall()}
       </AlertDialog.Action>
     </AlertDialog.Footer>
@@ -596,11 +628,7 @@ function sourceKindLabel(sourceKind: WorkerModelSourceKind | undefined): string 
   onRetry={conflictTarget ? () => executeDelete(conflictTarget!, true) : undefined} />
 
 <!-- Storage GC Preview & Run Dialog -->
-<AlertDialog.Root
-  open={gcDialogOpen}
-  onOpenChange={(nextOpen: boolean) => {
-    if (!gcRunning) gcDialogOpen = nextOpen
-  }}>
+<AlertDialog.Root bind:open={gcDialogOpen} pending={gcRunning}>
   <AlertDialog.Content>
     <AlertDialog.Header>
       <AlertDialog.Title>{m.workers_models_gc_dialog_title()}</AlertDialog.Title>
@@ -612,8 +640,6 @@ function sourceKindLabel(sourceKind: WorkerModelSourceKind | undefined): string 
         <Spinner />
         <span>{m.workers_models_gc_scanning()}</span>
       </div>
-    {:else if gcError}
-      <p class="py-2 text-sm text-destructive" role="alert">{gcError}</p>
     {:else if gcPreview}
       <dl class="grid grid-cols-2 gap-3 rounded-lg border border-border bg-card p-3 text-xs">
         <div>
@@ -631,10 +657,15 @@ function sourceKindLabel(sourceKind: WorkerModelSourceKind | undefined): string 
       </dl>
     {/if}
 
+    {#if gcError}
+      <p class="text-sm wrap-anywhere text-destructive" role="alert">{gcError}</p>
+      {#if !gcPreview}
+        <Button type="button" variant="outline" onclick={() => void openGcDialog()}>{m.common_retry()}</Button>
+      {/if}
+    {/if}
     <AlertDialog.Footer>
-      <AlertDialog.Cancel disabled={gcRunning}>{m.common_cancel()}</AlertDialog.Cancel>
-      <AlertDialog.Action disabled={gcLoading || gcRunning || Boolean(gcError)} onclick={() => void runStorageGc()}>
-        {#if gcRunning}<Spinner data-icon="inline-start" />{/if}
+      <AlertDialog.Cancel>{m.common_cancel()}</AlertDialog.Cancel>
+      <AlertDialog.Action disabled={gcLoading || !gcPreview} onclick={() => void runStorageGc()}>
         {m.workers_models_gc_confirm_action()}
       </AlertDialog.Action>
     </AlertDialog.Footer>

@@ -103,7 +103,7 @@ const copyPrimary: MouseEventHandler<HTMLElement> = ({ currentTarget }) => {
             {#if applying}<Spinner data-icon="inline-start" />{/if}
             {applying ? m.connect_applying() : applyLabel}
           </Button>
-          <AlertDialog.Root bind:open={confirming}>
+          <AlertDialog.Root bind:open={confirming} pending={applying}>
             <AlertDialog.Content>
               <AlertDialog.Header>
                 <AlertDialog.Title>{confirmTitle}</AlertDialog.Title>
@@ -111,7 +111,11 @@ const copyPrimary: MouseEventHandler<HTMLElement> = ({ currentTarget }) => {
               </AlertDialog.Header>
               <AlertDialog.Footer>
                 <AlertDialog.Cancel>{m.common_cancel()}</AlertDialog.Cancel>
-                <AlertDialog.Action onclick={() => void onApply()}>
+                <AlertDialog.Action
+                  onclick={async () => {
+                    await onApply()
+                    confirming = false
+                  }}>
                   {confirmApplyLabel}
                 </AlertDialog.Action>
               </AlertDialog.Footer>
@@ -189,13 +193,11 @@ const copyPrimary: MouseEventHandler<HTMLElement> = ({ currentTarget }) => {
                     <div class="flex flex-wrap items-center gap-2">
                       <span class="font-technical text-xs font-medium text-foreground">{name}</span>
                       {#if executable}
-                        <Badge variant="secondary" class="px-1.5 py-0 text-[11px] font-normal">
+                        <Badge variant="secondary" size="compact">
                           {m.connect_harness_badge_extension()}
                         </Badge>
                       {:else if name === 'stravia.json'}
-                        <Badge
-                          variant="outline"
-                          class="border-warning/35 bg-warning/10 px-1.5 py-0 text-[11px] font-normal text-warning">
+                        <Badge variant="warning" size="compact">
                           {m.connect_harness_badge_secret()}
                         </Badge>
                       {/if}

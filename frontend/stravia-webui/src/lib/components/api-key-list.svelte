@@ -11,6 +11,7 @@ import MoreHorizontalIcon from '@lucide/svelte/icons/more-horizontal'
 import PlusIcon from '@lucide/svelte/icons/plus'
 import { toast } from 'svelte-sonner'
 import { onDestroy, onMount } from 'svelte'
+import { SvelteSet } from 'svelte/reactivity'
 
 import { admin, currencyQueryOptions } from '#lib/admin-client.js'
 import { getConnectSetup } from '#lib/connect-setup.js'
@@ -31,10 +32,10 @@ import {
   createDataTableColumnHelper,
   type DataTableCellContext,
   type DataTableController,
-  type DataTableRowPointerEvent,
 } from '#lib/components/ui/data-table/index.js'
 import * as DropdownMenu from '#lib/components/ui/dropdown-menu/index.js'
 import * as Empty from '#lib/components/ui/empty/index.js'
+import * as Item from '#lib/components/ui/item/index.js'
 import CopyIcon from '@lucide/svelte/icons/copy'
 import KeyRoundIcon from '@lucide/svelte/icons/key-round'
 import { copyText } from '#lib/clipboard.js'
@@ -116,7 +117,7 @@ const refreshedKey = $derived(
 let editorSession = $state(0)
 let deleteTarget = $state<ApiKey>()
 let deleteOpen = $state(false)
-let actingKeyId = $state<string>()
+const actingKeyIds = new SvelteSet<string>()
 
 let table = $state<DataTableController<ApiKey>>()
 let pagination = $state({ pageIndex: 0, pageSize: 25 })
@@ -250,15 +251,6 @@ function balanceLabel(apiKey: ApiKey): string {
       : '—'
 }
 
-function openApiKey(apiKey: ApiKey, event: MouseEvent): void {
-  if (event.target instanceof Element && event.target.closest('a, button, [role="button"]')) return
-  void openEditor(apiKey)
-}
-
-function handleApiKeyTableRowClick({ event, original }: DataTableRowPointerEvent<ApiKey>): void {
-  openApiKey(original, event)
-}
-
 function openCreate(): void {
   void openEditor()
 }
@@ -290,22 +282,24 @@ function askDelete(apiKey: ApiKey): void {
 }
 
 async function toggleKey(apiKey: ApiKey): Promise<void> {
-  actingKeyId = apiKey.id
+  if (actingKeyIds.has(apiKey.id)) return
+  actingKeyIds.add(apiKey.id)
   try {
     await admin.apiKeys.update(apiKey.id, { is_enabled: !apiKey.is_enabled }, projectId)
     await queryClient.invalidateQueries({ queryKey: ['api-keys'] })
   } catch (error) {
     if (!disposed) toast.error(localizeBackendErrorMessage(error))
   } finally {
-    actingKeyId = undefined
+    actingKeyIds.delete(apiKey.id)
   }
 }
 
 async function deleteKey(): Promise<void> {
-  if (!deleteTarget) return
-  actingKeyId = deleteTarget.id
+  if (!deleteTarget || actingKeyIds.has(deleteTarget.id)) return
+  const id = deleteTarget.id
+  actingKeyIds.add(id)
   try {
-    await admin.apiKeys.delete(deleteTarget.id, projectId)
+    await admin.apiKeys.delete(id, projectId)
     await queryClient.invalidateQueries({ queryKey: ['api-keys'] })
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: ['projects'] }),
@@ -317,7 +311,7 @@ async function deleteKey(): Promise<void> {
   } catch (error) {
     if (!disposed) toast.error(localizeBackendErrorMessage(error))
   } finally {
-    actingKeyId = undefined
+    actingKeyIds.delete(id)
   }
 }
 </script>
@@ -352,7 +346,7 @@ async function deleteKey(): Promise<void> {
     <Button
       size="icon-sm"
       variant="ghost"
-      aria-label={m.api_keys_copy({ name: apiKey.name })}
+      aria-label={m.api_keys_copy({ name: apiKey.name || apiKey.id })}
       onclick={async (event: MouseEvent & { currentTarget: HTMLElement }) => {
         const trigger = event.currentTarget
         let detail = apiKey
@@ -380,7 +374,7 @@ async function deleteKey(): Promise<void> {
           {...props}
           size="icon-sm"
           variant="ghost"
-          aria-label={m.api_keys_more_actions_value({ name: apiKey.name })}>
+          aria-label={m.api_keys_more_actions_value({ name: apiKey.name || apiKey.id })}>
           <MoreHorizontalIcon />
         </Button>
       {/snippet}
@@ -390,13 +384,16 @@ async function deleteKey(): Promise<void> {
         {#if project}<DropdownMenu.Item onSelect={() => void openEditor(apiKey)}>
             {m.api_key_editor_edit_api_key()}
           </DropdownMenu.Item>{/if}
-        <DropdownMenu.Item onSelect={() => void toggleKey(apiKey)} disabled={actingKeyId === apiKey.id}>
+        <DropdownMenu.Item onSelect={() => void toggleKey(apiKey)} disabled={actingKeyIds.has(apiKey.id)}>
           {apiKey.is_enabled ? m.api_keys_disable_api_key() : m.api_keys_enable_api_key()}
         </DropdownMenu.Item>
       </DropdownMenu.Group>
       <DropdownMenu.Separator />
       <DropdownMenu.Group>
-        <DropdownMenu.Item variant="destructive" onSelect={() => askDelete(apiKey)}>
+        <DropdownMenu.Item
+          variant="destructive"
+          disabled={actingKeyIds.has(apiKey.id)}
+          onSelect={() => askDelete(apiKey)}>
           {m.api_keys_delete_api_key()}
         </DropdownMenu.Item>
       </DropdownMenu.Group>
@@ -405,7 +402,10 @@ async function deleteKey(): Promise<void> {
 {/snippet}
 
 {#snippet projectCell(context: DataTableCellContext<ApiKey>)}
-  {@const apiKey = context.row.original}
+  {@render ownerLink(context.row.original)}
+{/snippet}
+
+{#snippet ownerLink(apiKey: ApiKey)}
   <a
     href={resolve('/projects/[id]', { id: apiKey.project_id })}
     class="inline-flex items-center text-sm whitespace-normal wrap-anywhere underline-offset-2 hover:underline">
@@ -453,15 +453,15 @@ async function deleteKey(): Promise<void> {
 {/snippet}
 
 {#snippet nameCell(context: DataTableCellContext<ApiKey>)}
-  <div class="flex items-start gap-2">
-    <span class="grid size-7 shrink-0 place-items-center rounded-md bg-accent text-primary">
-      <KeyRoundIcon class="size-4" />
-    </span>
-    <div class="flex min-w-0 flex-col items-start gap-1">
-      <div class="flex flex-wrap items-center gap-x-2">{@render identity(context.row.original)}</div>
+  <Item.Root size="xs" class="items-start flex-nowrap border-0 p-0">
+    <Item.Media variant="icon" class="size-7 rounded-md bg-accent text-primary">
+      <KeyRoundIcon />
+    </Item.Media>
+    <Item.Content>
+      <Item.Title>{@render identity(context.row.original)}</Item.Title>
       {@render activity(context.row.original)}
-    </div>
-  </div>
+    </Item.Content>
+  </Item.Root>
 {/snippet}
 
 {#snippet expiryCell(context: DataTableCellContext<ApiKey>)}
@@ -549,23 +549,24 @@ async function deleteKey(): Promise<void> {
           stickyHeader
           sortMode="multiple"
           resizableColumns
-          stateKey={project ? 'stravia:project-api-keys:' + project.id : 'stravia:api-keys:table-v2'}
-          onRowClick={handleApiKeyTableRowClick} />
+          stateKey={project ? 'stravia:project-api-keys:' + project.id : 'stravia:api-keys:table-v2'} />
       </div>
       <div class="route-mobile-list">
         {#each visibleKeys as apiKey (apiKey.id)}
           <div class="route-mobile-row">
-            <div class="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5 text-xs text-muted-foreground">
-              <div class="flex min-w-0 flex-wrap items-center gap-x-2 text-foreground">{@render identity(apiKey)}</div>
-              {#if !project}<span class="rounded-sm bg-muted px-1.5 py-0.5">{owner(apiKey)}</span>{/if}
-              <span class="font-technical">{limitsLabel(apiKey)}</span>
-              <span>{m.api_keys_available_balance()}: {balanceLabel(apiKey)}</span>
-              <SpendSummary source={apiKey} {symbol} />
-              {@render status(apiKey)}
-              {@render expiry(apiKey)}
-              <div class="mt-1 w-full">{@render activity(apiKey)}</div>
-            </div>
-            <div class="flex items-start gap-1">{@render keyActions(apiKey)}</div>
+            <Item.Root class="col-span-full flex-nowrap items-start border-0 p-0">
+              <Item.Content class="flex-row flex-wrap items-center gap-x-3 gap-y-1.5 text-xs text-muted-foreground">
+                <Item.Title class="text-foreground">{@render identity(apiKey)}</Item.Title>
+                {#if !project}{@render ownerLink(apiKey)}{/if}
+                <span class="font-technical">{limitsLabel(apiKey)}</span>
+                <span>{m.api_keys_available_balance()}: {balanceLabel(apiKey)}</span>
+                <SpendSummary source={apiKey} {symbol} />
+                {@render status(apiKey)}
+                {@render expiry(apiKey)}
+                <div class="mt-1 w-full">{@render activity(apiKey)}</div>
+              </Item.Content>
+              <Item.Actions class="gap-1">{@render keyActions(apiKey)}</Item.Actions>
+            </Item.Root>
           </div>
         {:else}
           {@render empty()}
@@ -598,7 +599,7 @@ async function deleteKey(): Promise<void> {
     apiKey={editorApiKey} />
 {/key}
 
-<AlertDialog.Root bind:open={deleteOpen}>
+<AlertDialog.Root bind:open={deleteOpen} pending={!!deleteTarget && actingKeyIds.has(deleteTarget.id)}>
   <AlertDialog.Content>
     <AlertDialog.Header>
       <AlertDialog.Title>

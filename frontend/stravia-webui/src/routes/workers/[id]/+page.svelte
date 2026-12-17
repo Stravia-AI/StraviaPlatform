@@ -49,10 +49,14 @@ import type {
   ResourceBlocker,
   WorkerDeploymentMode,
   WorkerDetailView,
-  WorkerSseEvent,
   WorkerTelemetryHistoryView,
 } from '#lib/types/worker.js'
-import { patchComponentJobsFromSse, type LiveComponentJobState } from '#lib/worker-models-workspace.js'
+import {
+  patchComponentJobsFromSse,
+  patchDownloadJobsFromSse,
+  type LiveComponentJobState,
+  type LiveDownloadJob,
+} from '#lib/worker-models-workspace.js'
 import { applyWorkerTelemetrySseToHistory } from '#lib/worker-telemetry-history.js'
 import { subscribeWorkerEvents } from '#lib/workers-sse.js'
 import {
@@ -200,7 +204,6 @@ $effect(() => {
 // Single SSE subscription scoped to this worker.
 let tasksRefreshSignal = $state(0)
 let liveComponentJobs = $state<Record<string, LiveComponentJobState>>({})
-let latestModelsEvent = $state<{ seq: number; event: WorkerSseEvent } | null>(null)
 let sseEverConnected = $state(false)
 let sseConnected = $state(false)
 
@@ -214,7 +217,6 @@ function dismissLiveComponentJob(componentId: string): void {
 $effect(() => {
   const id = workerId
   liveComponentJobs = {}
-  latestModelsEvent = null
   sseEverConnected = false
   sseConnected = false
   if (!id) return
@@ -248,8 +250,18 @@ $effect(() => {
           void queryClient.invalidateQueries({ queryKey: ['worker', id] })
         }
       }
-      if (event.type === 'model_download' || event.type === 'worker_models_changed') {
-        latestModelsEvent = { seq: (latestModelsEvent?.seq ?? 0) + 1, event }
+      if (event.type === 'model_download') {
+        // Patch at the event boundary: a reactive latest-event prop coalesces bursts and replays on tab remount.
+        const queryKey = ['worker-downloads', id]
+        const jobs = queryClient.getQueryData<LiveDownloadJob[]>(queryKey)
+        const patched = patchDownloadJobsFromSse(jobs ?? [], event.payload)
+        if (jobs) queryClient.setQueryData(queryKey, patched.jobs)
+        if (patched.needsRefetch) void queryClient.invalidateQueries({ queryKey })
+        if (patched.completedModel) {
+          if (activeView === 'models')
+            toast.success(m.workers_downloads_completed_toast({ model: patched.completedModel }))
+          void queryClient.invalidateQueries({ queryKey: ['worker-models', id] })
+        }
       }
       if (event.type === 'worker_models_changed') {
         void queryClient.invalidateQueries({ queryKey: ['worker-models', id] })
@@ -890,7 +902,7 @@ async function executeDelete(fromConflictRetry = false): Promise<void> {
           {/snippet}
         </WorkerOverviewView>
       {:else if activeView === 'models'}
-        <WorkerModelsView {worker} latestEvent={latestModelsEvent} />
+        <WorkerModelsView {worker} routes={routesQuery.data ?? []} />
       {:else if activeView === 'routes'}
         <WorkerRoutesView {worker} />
       {:else if activeView === 'tasks'}
@@ -928,11 +940,7 @@ async function executeDelete(fromConflictRetry = false): Promise<void> {
     maxOnlineWorkers={quotaMaxOnlineWorkers} />
 
   <!-- Revoke Worker AlertDialog -->
-  <AlertDialog.Root
-    open={revokeConfirmOpen}
-    onOpenChange={(nextOpen: boolean) => {
-      if (!revoking) revokeConfirmOpen = nextOpen
-    }}>
+  <AlertDialog.Root bind:open={revokeConfirmOpen} pending={revoking}>
     <AlertDialog.Content>
       <AlertDialog.Header>
         <AlertDialog.Title>{m.workers_revoke_confirm_title({ name: workerDisplayName(worker) })}</AlertDialog.Title>
@@ -941,9 +949,8 @@ async function executeDelete(fromConflictRetry = false): Promise<void> {
         </AlertDialog.Description>
       </AlertDialog.Header>
       <AlertDialog.Footer>
-        <AlertDialog.Cancel disabled={revoking}>{m.common_cancel()}</AlertDialog.Cancel>
-        <AlertDialog.Action variant="destructive" disabled={revoking} onclick={() => void handleRevoke()}>
-          {#if revoking}<Spinner data-icon="inline-start" />{/if}
+        <AlertDialog.Cancel>{m.common_cancel()}</AlertDialog.Cancel>
+        <AlertDialog.Action variant="destructive" onclick={() => void handleRevoke()}>
           {m.workers_action_revoke()}
         </AlertDialog.Action>
       </AlertDialog.Footer>
@@ -951,11 +958,7 @@ async function executeDelete(fromConflictRetry = false): Promise<void> {
   </AlertDialog.Root>
 
   <!-- Delete Worker AlertDialog -->
-  <AlertDialog.Root
-    open={deleteConfirmOpen}
-    onOpenChange={(nextOpen: boolean) => {
-      if (!deleting) deleteConfirmOpen = nextOpen
-    }}>
+  <AlertDialog.Root bind:open={deleteConfirmOpen} pending={deleting}>
     <AlertDialog.Content>
       <AlertDialog.Header>
         <AlertDialog.Title>{m.workers_delete_confirm_title({ name: workerDisplayName(worker) })}</AlertDialog.Title>
@@ -964,9 +967,8 @@ async function executeDelete(fromConflictRetry = false): Promise<void> {
         </AlertDialog.Description>
       </AlertDialog.Header>
       <AlertDialog.Footer>
-        <AlertDialog.Cancel disabled={deleting}>{m.common_cancel()}</AlertDialog.Cancel>
-        <AlertDialog.Action variant="destructive" disabled={deleting} onclick={() => void executeDelete(false)}>
-          {#if deleting}<Spinner data-icon="inline-start" />{/if}
+        <AlertDialog.Cancel>{m.common_cancel()}</AlertDialog.Cancel>
+        <AlertDialog.Action variant="destructive" onclick={() => void executeDelete(false)}>
           {m.workers_action_delete()}
         </AlertDialog.Action>
       </AlertDialog.Footer>

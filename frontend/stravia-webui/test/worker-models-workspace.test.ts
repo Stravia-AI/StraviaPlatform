@@ -364,6 +364,24 @@ describe('SSE download & component job patching', () => {
     expect(step2.completedModel).toBe('kokoro-82m')
     expect(step2.needsRefetch).toBe(true)
     expect(step2.jobs[0]).toMatchObject({ status: 'completed', downloaded_bytes: 1_000_000, bytes_per_sec: null })
+    expect(patchDownloadJobsFromSse(step2.jobs, completedEvent).completedModel).toBeNull()
+  })
+
+  test('late progress cannot reopen a finished download', () => {
+    const finished = {
+      ...baseJob,
+      status: 'completed' as const,
+      downloaded_bytes: 1_000_000,
+      finished_at: baseJob.updated_at,
+    }
+    const late = patchDownloadJobsFromSse([finished], {
+      worker_id: 'wrk_01',
+      job_id: 'dl_01',
+      timestamp_ms: baseJob.updated_at - 1,
+      progress: { job_id: 'dl_01', stage: 'downloading', downloaded_bytes: 100, total_bytes: 1_000_000 },
+    })
+    expect(late.jobs[0]).toEqual(finished)
+    expect(late.completedModel).toBeNull()
   })
 
   test('flags refetch when download SSE event refers to an unknown job_id', () => {
@@ -534,6 +552,13 @@ describe('download file payload builders', () => {
       ],
       hardware_fit: fit,
     }
+
+    // A partial manifest must not silently drop a file selected from the variants list.
+    const partial = buildFilesFromHubSelection({ ...resolved, files: [resolved.files[0]] }, [
+      'kokoro-q8.gguf',
+      'kokoro-f16.gguf',
+    ])
+    expect(partial.files.map((file) => file.file_key)).toEqual(['kokoro-q8.gguf', 'kokoro-f16.gguf'])
 
     const hubFiles = buildFilesFromHubSelection(resolved, ['kokoro-f16.gguf'])
     expect(hubFiles.ok).toBe(true)

@@ -4,7 +4,8 @@ import LocateFixedIcon from '@lucide/svelte/icons/locate-fixed'
 import MoreHorizontalIcon from '@lucide/svelte/icons/more-horizontal'
 import PlusIcon from '@lucide/svelte/icons/plus'
 import TriangleAlertIcon from '@lucide/svelte/icons/triangle-alert'
-import { createQuery, useQueryClient } from '@tanstack/svelte-query'
+import { createQuery } from '@tanstack/svelte-query'
+import { createSettingWrite } from './setting-write.js'
 import { onDestroy } from 'svelte'
 import { toast } from 'svelte-sonner'
 
@@ -20,11 +21,11 @@ import CountryFlag from '#lib/components/country-flag.svelte'
 import { proxyDisplayName, redactProxyUrl } from '#lib/proxy-display.js'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import SettingsSection from '#lib/components/settings/settings-section.svelte'
-import SettingsSheet from '#lib/components/settings/settings-sheet.svelte'
+import FormSheet from '#lib/components/form-sheet.svelte'
 import TechnicalValue from '#lib/components/technical-value.svelte'
 import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js'
 import { Badge } from '#lib/components/ui/badge/index.js'
-import { Button, buttonVariants } from '#lib/components/ui/button/index.js'
+import { Button } from '#lib/components/ui/button/index.js'
 import * as DropdownMenu from '#lib/components/ui/dropdown-menu/index.js'
 import * as Field from '#lib/components/ui/field/index.js'
 import { Input } from '#lib/components/ui/input/index.js'
@@ -39,8 +40,8 @@ interface ProbeState {
   error?: string
 }
 
-const queryClient = useQueryClient()
-const proxyQuery = createQuery(() => ({ queryKey: ['outbound-proxy-settings'], queryFn: admin.settings.proxy }))
+const queryKey = ['outbound-proxy-settings'] as const
+const proxyQuery = createQuery(() => ({ queryKey, queryFn: admin.settings.proxy }))
 const systemProxyQuery = createQuery(() => ({
   queryKey: ['outbound-proxy-system'],
   queryFn: admin.settings.systemProxy,
@@ -53,7 +54,8 @@ let urlDraft = $state('')
 let saving = $state(false)
 let editorError = $state('')
 
-let deleteTarget = $state<OutboundProxyEntry | null>(null)
+let deleteTarget = $state.raw<OutboundProxyEntry | null>(null)
+let deleteError = $state('')
 let deleteOpen = $state(false)
 let deletingId = $state<string | null>(null)
 
@@ -74,12 +76,22 @@ const systemSourceLabel = $derived(
 )
 const systemProbe = $derived(probes[PROXY_MODE_SYSTEM])
 
-async function saveProxyList(nextProxies: OutboundProxyEntry[]): Promise<ProxySettings> {
-  const settings: ProxySettings = { proxies: nextProxies }
+type ProxyChange = { add: OutboundProxyEntry } | { id: string; update?: Pick<OutboundProxyEntry, 'name' | 'url'> }
+const saveProxyList = createSettingWrite<ProxyChange, ProxySettings>(queryKey, async (change, current) => {
+  if (!current) throw new Error(m.settings_some_settings_not_loaded())
+  const list = current.proxies
+  if (!('add' in change) && !list.some((item) => item.id === change.id)) throw new Error(m.common_unavailable())
+  const settings = {
+    proxies:
+      'add' in change
+        ? [...list, change.add]
+        : change.update
+          ? list.map((item) => (item.id === change.id ? { ...item, ...change.update } : item))
+          : list.filter((item) => item.id !== change.id),
+  }
   await admin.settings.saveProxy(settings)
-  queryClient.setQueryData(['outbound-proxy-settings'], settings)
   return settings
-}
+})
 
 function clearProbe(key: string): void {
   probeGenerations[key] = (probeGenerations[key] ?? 0) + 1
@@ -130,8 +142,7 @@ async function submitEditor(): Promise<void> {
   try {
     if (editingId === null) {
       const id = createUuid()
-      const nextProxies: OutboundProxyEntry[] = [...proxies, { id, name: trimmedName, url: trimmedUrl }]
-      await saveProxyList(nextProxies)
+      await saveProxyList({ add: { id, name: trimmedName, url: trimmedUrl } })
       editorOpen = false
       toast.success(m.settings_proxy_added())
       void probeTarget(id)
@@ -139,10 +150,7 @@ async function submitEditor(): Promise<void> {
       const targetId = editingId
       const previous = proxies.find((item) => item.id === targetId)
       const urlChanged = previous ? previous.url.trim() !== trimmedUrl : true
-      const nextProxies = proxies.map((item) =>
-        item.id === targetId ? { ...item, name: trimmedName, url: trimmedUrl } : item,
-      )
-      await saveProxyList(nextProxies)
+      await saveProxyList({ id: targetId, update: { name: trimmedName, url: trimmedUrl } })
       if (urlChanged) clearProbe(targetId)
       editorOpen = false
       toast.success(m.settings_proxy_settings_saved())
@@ -156,6 +164,7 @@ async function submitEditor(): Promise<void> {
 
 function requestDelete(entry: OutboundProxyEntry): void {
   deleteTarget = entry
+  deleteError = ''
   deleteOpen = true
 }
 
@@ -163,17 +172,15 @@ async function confirmDelete(): Promise<void> {
   const target = deleteTarget
   if (!target || deletingId !== null || !proxyQuery.data) return
   deletingId = target.id
+  deleteError = ''
   try {
-    const nextProxies = proxies.filter((item) => item.id !== target.id)
-    await saveProxyList(nextProxies)
+    await saveProxyList({ id: target.id })
     clearProbe(target.id)
     deleteOpen = false
     deleteTarget = null
     toast.success(m.settings_proxy_deleted())
   } catch (cause) {
-    deleteOpen = false
-    deleteTarget = null
-    toast.error(localizeBackendErrorMessage(cause))
+    deleteError = localizeBackendErrorMessage(cause)
   } finally {
     deletingId = null
   }
@@ -288,7 +295,7 @@ async function confirmDelete(): Promise<void> {
 
 <SettingsSection id="proxy" title={m.settings_proxy()}>
   {#snippet action()}
-    <Button type="button" variant="outline" size="sm" disabled={!proxyQuery.data} onclick={openAdd}>
+    <Button id="proxy-add" type="button" variant="outline" size="sm" disabled={!proxyQuery.data} onclick={openAdd}>
       <PlusIcon data-icon="inline-start" />{m.settings_proxy_add()}
     </Button>
   {/snippet}
@@ -395,7 +402,7 @@ async function confirmDelete(): Promise<void> {
                 void probeTarget(entry.id)
               })}
               <DropdownMenu.Root>
-                <DropdownMenu.Trigger disabled={isDeleting}>
+                <DropdownMenu.Trigger id={`proxy-actions-${entry.id}`} disabled={isDeleting}>
                   {#snippet child({ props })}
                     <Button
                       {...props}
@@ -439,7 +446,7 @@ async function confirmDelete(): Promise<void> {
   </div>
 </SettingsSection>
 
-<SettingsSheet
+<FormSheet
   bind:open={editorOpen}
   title={editingId ? m.settings_edit_proxy() : m.settings_proxy_add()}
   draft={() => ({ name: nameDraft, url: urlDraft })}
@@ -475,29 +482,28 @@ async function confirmDelete(): Promise<void> {
         autocomplete="off" />
     </Field.Field>
   </Field.FieldGroup>
-</SettingsSheet>
+</FormSheet>
 
-<AlertDialog.Root
-  bind:open={
-    () => deleteOpen,
-    (next: boolean) => {
-      if (deletingId === null) deleteOpen = next
-    }
-  }>
-  <AlertDialog.Content>
+<AlertDialog.Root bind:open={deleteOpen} pending={deletingId !== null}>
+  <AlertDialog.Content
+    onCloseAutoFocus={(event: Event) => {
+      const trigger = document.getElementById(deleteTarget ? `proxy-actions-${deleteTarget.id}` : 'proxy-add')
+      if (trigger) {
+        event.preventDefault()
+        trigger.focus()
+      }
+    }}>
     <AlertDialog.Header>
       <AlertDialog.Title>{m.settings_proxy_delete_title()}</AlertDialog.Title>
       <AlertDialog.Description>
         {m.settings_proxy_delete_description({ name: deleteTarget ? proxyDisplayName(deleteTarget) : '' })}
       </AlertDialog.Description>
     </AlertDialog.Header>
+    {#if deleteError}<Field.Error>{deleteError}</Field.Error>{/if}
     <AlertDialog.Footer>
-      <AlertDialog.Cancel disabled={deletingId !== null}>{m.common_cancel()}</AlertDialog.Cancel>
-      <AlertDialog.Action
-        class={buttonVariants({ variant: 'destructive' })}
-        disabled={deletingId !== null}
-        onclick={() => void confirmDelete()}>
-        {#if deletingId !== null}<Spinner data-icon="inline-start" />{/if}{m.settings_proxy_delete()}
+      <AlertDialog.Cancel>{m.common_cancel()}</AlertDialog.Cancel>
+      <AlertDialog.Action variant="destructive" onclick={() => void confirmDelete()}>
+        {m.settings_proxy_delete()}
       </AlertDialog.Action>
     </AlertDialog.Footer>
   </AlertDialog.Content>

@@ -1,6 +1,7 @@
 import { expect, test, type Page } from '@playwright/test'
 
 import { prepareApp } from './prepare-app'
+import { exerciseRuleDismissal, exerciseRuleSave } from './custom-rule-editor'
 
 const modelId = '4d93a8ac-0d1f-4891-8780-55c2f566c084'
 const secondModelId = 'd414f418-547e-4269-b917-fec9a10c39bb'
@@ -221,7 +222,8 @@ test('overview ranks models against all requests and keeps hidden models reachab
   await expect(main).toContainText('450 ms')
   const ranking = main.getByRole('region', { name: 'Requests by model' })
   await expect(ranking.getByRole('listitem').first()).toContainText('75%')
-  await expect(ranking.getByRole('link').first()).toHaveText('Route 5')
+  await expect(ranking.getByRole('link').first()).toHaveAccessibleName('Route 5')
+  await expect(ranking.getByRole('link').first()).toContainText('75%')
   await expect(ranking.getByRole('link', { name: 'Route 4' })).toHaveCount(0)
   await ranking.getByRole('button', { name: 'View all 6' }).click()
   await expect(ranking.getByRole('link', { name: 'Route 4' })).toHaveAttribute('href', /model=model-4/)
@@ -264,6 +266,47 @@ test('each tab restores its own project, task, and navigation across reload and 
   await navigation.locator('a[href="/projects/team"]').click()
   await expect(trigger).toBeFocused()
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('Team')
+})
+
+test('project request windows are tab-local and switching carries time but not the source model', async ({
+  page,
+  context,
+}) => {
+  const other = await context.newPage()
+  await prepareApp(other)
+  for (const tab of [page, other]) {
+    await tab.route('**/api/v1/projects', (route) => route.fulfill({ json: { data: [project, beta] } }))
+    await tab.route('**/api/v1/projects/beta', (route) => route.fulfill({ json: { data: beta } }))
+  }
+  const end = Math.floor(Date.now() / 60_000) * 60_000 - 60_000
+  const start = end - 600_000
+  const range = `tab=client-errors&start_at=${start}&end_at=${end}`
+  const errors = '**/api/v1/observations/client-errors?**'
+  const initial = page.waitForRequest(errors)
+  await page.goto(`/projects/team/logs?${range}&model=${modelId}`)
+  expect(new URL((await initial).url()).searchParams.get('model')).toBe(modelId)
+  const betaRange = `tab=client-errors&start_at=${start - 600_000}&end_at=${start}`
+  const otherInitial = other.waitForRequest(errors)
+  await other.goto(`/projects/beta/logs?${betaRange}`)
+  expect(new URL((await otherInitial).url()).searchParams.get('end_at')).toBe(String(start))
+  await page.getByRole('button', { name: 'Switch project: Team' }).click()
+  const target = page.getByRole('link', { name: 'Beta', exact: true })
+  await expect(target).toHaveAttribute('href', `/projects/beta/logs?${range}`)
+  const switched = page.waitForRequest((request) => {
+    const url = new URL(request.url())
+    return url.pathname.endsWith('/observations/client-errors') && url.searchParams.get('project_id') === 'beta'
+  })
+  await target.click()
+  const query = new URL((await switched).url()).searchParams
+  expect(query.get('start_at')).toBe(String(start))
+  expect(query.get('end_at')).toBe(String(end))
+  expect(query.has('model')).toBe(false)
+  const restored = other.waitForRequest(errors)
+  await other.reload()
+  const restoredQuery = new URL((await restored).url()).searchParams
+  expect(restoredQuery.get('project_id')).toBe('beta')
+  expect(restoredQuery.get('end_at')).toBe(String(start))
+  await expect(page).toHaveURL(`/projects/beta/logs?${range}`)
 })
 
 test('global administration retains the originating task across reload and history', async ({ page }) => {
@@ -645,6 +688,70 @@ test('project icon uploads preview locally, reject invalid replacements and reve
   await expect(preview).toHaveCount(0)
 })
 
+test('returning to a cached project waits for access before mounting its tasks', async ({ page }) => {
+  const returning = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  let revoked = false
+  await page.route('**/api/v1/projects', (route) =>
+    route.fulfill({ json: { data: revoked ? [beta] : [project, beta] } }),
+  )
+  await page.route('**/api/v1/projects/beta', (route) => route.fulfill({ json: { data: beta } }))
+  await page.route('**/api/v1/projects/team', async (route) => {
+    if (!revoked) return route.fallback()
+    returning.resolve()
+    await release.promise
+    await route.fulfill({ status: 403, json: { error: 'Access denied' } })
+  })
+  await page.goto('/projects/team/settings')
+  const name = page.getByRole('heading', { name: 'Team', exact: true })
+  await expect(name).toBeVisible()
+  await page.getByRole('button', { name: 'Switch project: Team' }).click()
+  await page.getByRole('link', { name: 'Beta', exact: true }).click()
+  await expect(page.getByRole('heading', { name: 'Beta', exact: true })).toBeVisible()
+  revoked = true
+  await page.goBack()
+  await returning.promise
+  try {
+    await expect(page).toHaveURL('/projects/team/settings')
+    await expect(name).toHaveCount(0)
+    await expect(page.getByRole('heading', { name: 'Beta', exact: true })).toHaveCount(0)
+  } finally {
+    release.resolve()
+  }
+  await expect(page.getByRole('alert')).toContainText('no longer accessible')
+  await expect(page.getByRole('link', { name: 'Beta', exact: true })).toBeVisible()
+})
+
+test('switching away from a project override preserves the editor until discard and opens only the target list', async ({
+  page,
+}) => {
+  await page.route('**/api/v1/projects', (route) => route.fulfill({ json: { data: [project, beta] } }))
+  await page.route('**/api/v1/projects/beta', (route) => route.fulfill({ json: { data: beta } }))
+  await page.route('**/api/v1/projects/beta/effective-config', (route) =>
+    route.fulfill({ json: { data: { ...effective, project_id: 'beta' } } }),
+  )
+  await page.goto('/projects/team/features/web-search')
+  const override = page.getByRole('radio', { name: 'Project override' })
+  await override.click()
+  await page.getByRole('switch').click()
+  const chooseBeta = async () => {
+    await page.getByRole('button', { name: 'Switch project: Team' }).click()
+    await page.getByRole('link', { name: 'Beta', exact: true }).click()
+  }
+  await chooseBeta()
+  await page.getByRole('button', { name: 'Keep editing' }).click()
+  await expect(page).toHaveURL('/projects/team/features/web-search')
+  await expect(override).toBeChecked()
+  await expect(page.getByRole('switch')).toBeChecked()
+  await chooseBeta()
+  await page.getByRole('button', { name: 'Discard changes' }).click()
+  await expect(page).toHaveURL('/projects/beta/features')
+  await expect(page.getByRole('link', { name: /Web search/ })).toContainText('Inherit global')
+  await page.goBack()
+  await expect(page).toHaveURL('/projects/team/features/web-search')
+  await expect(page.getByRole('radio', { name: 'Inherit global' })).toBeChecked()
+})
+
 test('a project that disappears while switching leads back to the accessible list', async ({ page }) => {
   await page.route('**/api/v1/projects', (route) => route.fulfill({ json: { data: [project] } }))
   await page.route('**/api/v1/projects/beta', (route) =>
@@ -1001,7 +1108,25 @@ test('Project can enable search despite a disabled default, then restore inherit
   await expect(link).toContainText('Disabled')
   await link.click()
   await expect(page).toHaveURL(/team\/features\/web-search$/)
-  await page.getByRole('radio', { name: 'Project override' }).click()
+  const mode = page.getByRole('radiogroup', { name: 'Web search' })
+  const inherit = mode.getByRole('radio', { name: 'Inherit global' })
+  const override = mode.getByRole('radio', { name: 'Project override' })
+  await expect(inherit).toBeChecked()
+  await inherit.press('End')
+  await expect(override).toBeFocused()
+  await expect(override).toBeChecked()
+  await override.press('Home')
+  await expect(inherit).toBeFocused()
+  await expect(inherit).toBeChecked()
+  await inherit.press('ArrowLeft')
+  await expect(override).toBeFocused()
+  await override.press('Space')
+  await expect(override).toBeChecked()
+  await override.click()
+  await expect(override).toBeChecked()
+  await page.keyboard.press('Tab')
+  await page.keyboard.press('Shift+Tab')
+  await expect(override).toBeFocused()
   await page.getByRole('switch').click()
   await page.getByRole('combobox').click()
   await page.getByRole('option', { name: 'Search service' }).click()
@@ -1091,6 +1216,165 @@ test('Project search, understanding and generation overrides save independently 
   }
 })
 
+test('project saves keep an independent failed override editable while the next section succeeds', async ({ page }) => {
+  const gate = Promise.withResolvers<void>()
+  const writes: string[] = []
+  await page.route('**/api/v1/projects/team/features/media-generation/*', async (route) => {
+    const kind = new URL(route.request().url()).pathname.split('/').at(-1)!
+    writes.push(kind)
+    if (kind === 'image') {
+      await gate.promise
+      return route.fulfill({ status: 400, json: { error: 'Image override rejected' } })
+    }
+    const override = route.request().postDataJSON()
+    const speech = { ...generation, mode: override.mode, effective: override.config, override }
+    const image = { ...generation, global_enabled: true }
+    return route.fulfill({ json: { data: { ...effective, media_generation: { image, speech } } } })
+  })
+  await page.goto('/projects/team/features/media-generation')
+  const image = page.getByRole('region', { name: 'Image Generation', exact: true })
+  const speech = page.getByRole('region', { name: 'Speech Generation', exact: true })
+  const save = (section: typeof image) => section.getByRole('button', { name: 'Save', exact: true })
+  for (const section of [image, speech]) {
+    await section.getByRole('radio', { name: 'Project override' }).click()
+    await section.getByRole('switch').click()
+    await save(section).click()
+    await expect(save(section)).toBeDisabled()
+  }
+  await expect.poll(() => writes).toEqual(['image'])
+  gate.resolve()
+  await expect(image.getByRole('alert')).toContainText('Image override rejected')
+  await expect(save(speech)).toHaveCount(0)
+  await expect(speech.getByRole('switch')).toBeChecked()
+  await expect(image.getByRole('switch')).toBeChecked()
+  await expect(save(image)).toBeEnabled()
+  expect(writes).toEqual(['image', 'speech'])
+})
+
+const privateRules = '/api/v1/projects/team/redaction/custom-rules'
+
+async function openPrivateRules(page: Page, initiallyEmpty = false) {
+  await page.route('**/api/v1/reversible-redaction/rules', (route) => route.fulfill({ json: { data: { rules: [] } } }))
+  const globalWrites: string[] = []
+  await page.route(/\/api\/v1\/reversible-redaction\/custom-rules(?:\/[^/]+)?$/, (route) => {
+    if (route.request().method() !== 'GET') globalWrites.push(route.request().url())
+    return route.fulfill({ json: { data: [] } })
+  })
+  let rules = initiallyEmpty
+    ? []
+    : [
+        {
+          id: 'private',
+          name: 'Internal token',
+          enabled: true,
+          description: '',
+          spec: { mode: 'simple', text: 'internal-secret' },
+        },
+      ]
+  let failCreation = true
+  await page.route(new RegExp(`${privateRules}(?:/[^/]+)?$`), (route) => {
+    const request = route.request()
+    if (request.method() === 'GET') return route.fulfill({ json: { data: rules } })
+    if (request.method() === 'POST' && failCreation) {
+      failCreation = false
+      return route.fulfill({ status: 503, json: { error: 'Project save unavailable' } })
+    }
+    if (request.method() === 'DELETE') rules = []
+    else rules = [{ ...request.postDataJSON(), id: 'private' }]
+    return route.fulfill({ json: { data: rules[0] ?? null } })
+  })
+  await page.goto('/projects/team/features')
+  await page.getByRole('link', { name: /Credential Protection/ }).click()
+  await page.getByRole('tab', { name: 'Project rules' }).click()
+  return { trigger: page.getByRole('button', { name: 'Edit custom rule' }), globalWrites }
+}
+
+test('private rules protect every dismissal path and cancel navigation without losing input', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 })
+  const { trigger } = await openPrivateRules(page)
+  await exerciseRuleDismissal(page, trigger)
+  await trigger.click()
+  const name = page.getByLabel('Rule name')
+  await name.fill('Private draft')
+  await page.goBack()
+  const confirm = page.getByRole('alertdialog', { name: 'Discard unsaved changes?' })
+  await confirm.getByRole('button', { name: 'Keep editing' }).click()
+  await expect(name).toHaveValue('Private draft')
+  await page.goBack()
+  await confirm.getByRole('button', { name: 'Discard changes' }).click()
+  await expect(page).toHaveURL(/team\/features$/)
+  await expect(confirm).toHaveCount(0)
+})
+
+test('private rule validation, pending save and retry stay scoped to the project', async ({ page }) => {
+  const { trigger, globalWrites } = await openPrivateRules(page)
+  await exerciseRuleSave(page, trigger, `${privateRules}/private`)
+  expect(globalWrites).toEqual([])
+})
+
+test('private creation retries with the original text on a small screen and reopens masked', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 520 })
+  const { trigger, globalWrites } = await openPrivateRules(page, true)
+  await page.getByRole('button', { name: 'Add project rule' }).click()
+  const editor = page.getByRole('dialog', { name: 'Add project rule' })
+  await editor.getByLabel('Rule name').fill('Local token')
+  const secret = editor.getByLabel('Text to protect')
+  await editor.getByRole('button', { name: 'Show secret' }).click()
+  await secret.fill('project-only-text')
+  const create = editor.getByRole('button', { name: 'Add rule' })
+  await expect(create).toBeInViewport()
+  await create.click()
+  await expect(editor.getByRole('alert')).toContainText('Project save unavailable')
+  await expect(secret).toHaveValue('project-only-text')
+  const request = page.waitForRequest(
+    (request) => request.method() === 'POST' && new URL(request.url()).pathname === privateRules,
+  )
+  await create.click()
+  expect((await request).postDataJSON()).toEqual({
+    name: 'Local token',
+    description: '',
+    enabled: true,
+    spec: { mode: 'simple', text: 'project-only-text' },
+  })
+  await expect(editor).toBeHidden()
+  await expect(page.getByText('Local token', { exact: true })).toBeVisible()
+  await trigger.click()
+  const reopened = page.getByRole('dialog', { name: 'Edit custom rule' })
+  await expect(reopened.getByLabel('Text to protect')).toHaveValue('project-only-text')
+  await expect(reopened.getByRole('button', { name: 'Show secret' })).toHaveAttribute('aria-pressed', 'false')
+  expect(globalWrites).toEqual([])
+})
+
+test('private deletion keeps confirmation pending and retries without touching global rules', async ({ page }) => {
+  const { globalWrites } = await openPrivateRules(page)
+  const gate = Promise.withResolvers<void>()
+  let attempts = 0
+  await page.route(`**${privateRules}/private`, async (route) => {
+    expect(route.request().method()).toBe('DELETE')
+    if (++attempts > 1) return route.fallback()
+    await gate.promise
+    return route.fulfill({ status: 503, json: { error: 'Fixture delete unavailable' } })
+  })
+  await page.getByRole('button', { name: 'Delete rule' }).click()
+  const confirm = page.getByRole('alertdialog', { name: 'Delete “Internal token”?' })
+  const remove = confirm.getByRole('button', { name: 'Delete rule' })
+  try {
+    await remove.click()
+    await page.keyboard.press('Escape')
+    await expect(remove).toBeDisabled()
+    await expect(confirm.getByRole('button', { name: 'Cancel' })).toBeDisabled()
+  } finally {
+    gate.resolve()
+  }
+  await expect(confirm.getByRole('alert')).toContainText('Fixture delete unavailable')
+  await remove.click()
+  await expect(confirm).toBeHidden()
+  await expect(page.getByText('Internal token')).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Add project rule' })).toBeFocused()
+  expect(attempts).toBe(2)
+  expect(globalWrites).toEqual([])
+})
+
 test('Project credential protection protects unsaved changes, persists a project override and returns to the global default', async ({
   page,
 }) => {
@@ -1121,21 +1405,47 @@ test('Project credential protection protects unsaved changes, persists a project
   await expect(page.getByRole('tabpanel')).toContainText('Disabled')
   const rule = page.getByRole('switch', { name: /Example key/ })
   await rule.click()
-  await page.getByRole('button', { name: 'Cancel', exact: true }).click()
+  const cancel = page.getByRole('button', { name: 'Cancel', exact: true })
+  await cancel.click()
+  await page.getByRole('button', { name: 'Keep editing' }).click()
+  await expect(rule).not.toBeChecked()
+  await cancel.click()
+  await page.getByRole('button', { name: 'Discard changes' }).click()
   await expect(page.getByRole('radio', { name: 'Inherit global' })).toBeChecked()
   await page.getByRole('radio', { name: 'Project override' }).click()
   await expect(rule).toBeChecked()
   await toggle.click()
   await page.getByRole('tab', { name: 'Project rules' }).click()
-  await page.getByRole('button', { name: 'Keep editing' }).click()
+  await page.getByRole('button', { name: 'Add project rule' }).click()
+  const editor = page.getByRole('dialog', { name: 'Add project rule' })
+  await editor.getByLabel('Rule name').fill('Private draft')
+  await page.goBack()
+  const confirm = page.getByRole('alertdialog', { name: 'Discard unsaved changes?' })
+  await expect(confirm).toHaveCount(1)
+  await confirm.getByRole('button', { name: 'Keep editing' }).click()
+  await expect(editor.getByLabel('Rule name')).toHaveValue('Private draft')
+  await editor.getByRole('button', { name: 'Cancel' }).click()
+  await page.getByRole('button', { name: 'Discard changes' }).click()
+  await expect(editor).toBeHidden()
+  await page.getByRole('tab', { name: 'Protection', exact: true }).click()
   await expect(toggle).toBeChecked()
   const back = page.getByRole('link', { name: 'Advanced Features', exact: true }).last()
   await back.click()
   await page.getByRole('button', { name: 'Keep editing' }).click()
   await expect(toggle).toBeChecked()
   const save = page.getByRole('button', { name: 'Save', exact: true })
+  await page.route(
+    endpoint,
+    (route) => route.fulfill({ status: 503, json: { error: 'Protection override unavailable' } }),
+    { times: 1 },
+  )
+  await save.click()
+  const failure = page.getByRole('tabpanel').getByRole('alert')
+  await expect(failure).toContainText('Protection override unavailable')
+  await expect(toggle).toBeChecked()
   await save.click()
   await expect(save).toHaveCount(0)
+  await expect(failure).toHaveCount(0)
   await expect(page.getByRole('status').filter({ hasText: 'Enabled' }).first()).toBeVisible()
   await page.reload()
   await expect(toggle).toBeChecked()

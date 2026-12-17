@@ -42,3 +42,29 @@ let { metrics = [], label, loading = false, loadingLabel, placeholderCount = 6 }
     {/each}
   {/if}
 </div>
+
+<style>
+@layer components {
+  .route-metric-strip {
+    display: grid;
+    min-width: 0;
+    padding: 1rem clamp(0.875rem, 1.5cqi, 1.5rem);
+    background: color-mix(in oklch, var(--primary) 4%, var(--card));
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr));
+    gap: 1rem;
+  }
+
+  .route-metric-strip__item {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  @container route-page (width < 36rem) {
+    .route-metric-strip {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+}
+</style>

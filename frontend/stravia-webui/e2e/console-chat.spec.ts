@@ -1160,6 +1160,28 @@ test('generation survives route changes and concurrent conversations appear in r
   await expect(page.getByRole('article', { name: 'Assistant response' })).toContainText('First finished in background')
 })
 
+test('a response ending in the background cannot steal focus from another conversation', async ({ page }) => {
+  await prepareChat(page)
+  await page.goto('/projects/default/chat')
+  await send(page, 'First turn', 1)
+  await page.getByRole('button', { name: 'New conversation', exact: true }).click()
+  await expect(page).toHaveURL('/projects/default/chat')
+  const message = page.getByRole('textbox', { name: 'Message', exact: true })
+  await message.fill('Next conversation draft')
+  const recent = page.getByRole('button', { name: 'Recent conversations' })
+  await recent.focus()
+  await complete(page, 0, 'First answer')
+  await expect(recent).toBeFocused()
+  await page.keyboard.press('Enter')
+  const item = page.getByRole('menuitem', { name: 'First turn' })
+  await expect(item).toBeVisible()
+  await expect(item.getByRole('status')).toHaveCount(0)
+  await page.keyboard.press('Escape')
+  await expect(recent).toBeFocused()
+  await expect(message).toHaveValue('Next conversation draft')
+  await expect(page.getByText('First answer')).toHaveCount(0)
+})
+
 test('management session expiry does not interrupt Key-authenticated generation or erase local history', async ({
   page,
 }) => {
@@ -1284,6 +1306,11 @@ test('history searches message content, renames, deletes and confirms exact clea
   await expect(rename).not.toContainText('Choose a title')
   await expect(rename.getByRole('textbox', { name: 'Title' })).toBeVisible()
   await rename.getByRole('textbox').fill('Renamed browser conversation')
+  await page.setViewportSize({ width: 320, height: 520 })
+  await page.keyboard.press('Escape')
+  await page.getByRole('button', { name: 'Keep editing' }).click()
+  await expect(rename.getByRole('textbox')).toHaveValue('Renamed browser conversation')
+  await page.setViewportSize({ width: 1280, height: 800 })
   await rename.getByRole('button', { name: /Save|Rename/, exact: true }).click()
   await expect(rename).toHaveCount(0)
   await search.fill('Renamed')

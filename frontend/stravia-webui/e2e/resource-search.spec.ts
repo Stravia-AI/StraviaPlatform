@@ -73,7 +73,7 @@ test.beforeEach(async ({ page }) => {
   await page.clock.setFixedTime(new Date('2026-12-15T00:03:00+08:00'))
   await page.addInitScript(() => {
     localStorage.setItem('stravia-locale', 'zh-CN')
-    if (location.pathname === '/admin/models') localStorage.setItem('stravia-experimental-features', 'true')
+    if (location.pathname.startsWith('/admin/models')) localStorage.setItem('stravia-experimental-features', 'true')
     localStorage.setItem('stravia-sidebar-state', innerWidth < 768 ? 'collapsed' : 'expanded')
   })
   await page.route('**/api/v1/**/logo', (route) => route.fulfill({ status: 404 }))
@@ -221,6 +221,130 @@ test('resource filters count other groups and retain a removable zero match', as
   await expect(input).toHaveValue('Claude')
   await expect(page.getByRole('button', { name: /^支持图片/ })).toHaveCount(0)
 })
+
+for (const width of [320, 1440]) {
+  test(`IME keys and nested Escape preserve the ${width}px provider picker and its outer filter`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 780 })
+    await page.goto('/admin/models')
+    const filter = page.getByRole('button', { name: '筛选', exact: true })
+    await filter.click()
+    const panel = page.getByRole('dialog', { name: '筛选' })
+    const service = panel.getByRole('combobox', { name: '全部供应商' })
+    await service.focus()
+    await service.dispatchEvent('compositionstart')
+    await service.press('Escape')
+    await expect(service).toBeFocused()
+    await page.keyboard.insertText('anthropic')
+    const candidate = page.getByRole('option', { name: /Anthropic.* 2/ })
+    await expect(candidate).toBeVisible()
+    await service.press('ArrowDown')
+    await service.press('Enter')
+    await service.press('Escape')
+    await expect(candidate).toBeVisible()
+    await expect(service).toHaveValue('anthropic')
+    await service.dispatchEvent('compositionend', { data: 'anthropic' })
+    await service.press('Escape')
+    await expect(candidate).toBeHidden()
+    await expect(service).toHaveValue('')
+    await expect(service).toBeFocused()
+    await expect(panel.getByRole('button', { name: '查看 6 项' })).toBeVisible()
+    await service.press('Escape')
+    await expect(panel).toBeHidden()
+    await expect(filter).toBeFocused()
+  })
+}
+
+test('confirming a model ID composition never chooses a catalog match or submits the draft', async ({ page }) => {
+  await page.goto('/admin/models/new')
+  const id = page.getByRole('combobox', { name: '模型 ID', exact: true })
+  const name = page.getByRole('textbox', { name: '显示名称', exact: true })
+  await name.fill('中文草稿')
+  await id.fill('claude')
+  const candidate = page.getByRole('option', { name: /Claude Opus/ })
+  await expect(candidate).toBeVisible()
+  await id.dispatchEvent('keydown', { key: 'Escape', keyCode: 229, bubbles: true })
+  await expect(candidate).toBeVisible()
+  await id.dispatchEvent('compositionstart')
+  await id.press('Enter')
+  await expect(candidate).toBeVisible()
+  await expect(name).toHaveValue('中文草稿')
+  await page.keyboard.insertText('自定义')
+  await id.dispatchEvent('compositionend', { data: '自定义' })
+  await id.press('Enter')
+  await expect(id).toHaveValue('claude自定义')
+  await expect(id).toBeFocused()
+  await expect(page).toHaveURL(/\/models\/new$/)
+})
+
+test('matching names and IDs in different filter groups retain independent pressed states', async ({ page }) => {
+  const provider = { ...providers[1], id: 'image', name: '支持图片' }
+  const data = models.map((model) => ({
+    ...model,
+    targets: model.targets.map((target) =>
+      target.provider_id === 'anthropic' ? { ...target, provider_id: provider.id } : target,
+    ),
+  }))
+  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: [...providers, provider] } }))
+  await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data } }))
+  await page.goto('/admin/models')
+  const filter = page.getByRole('button', { name: '筛选', exact: true })
+  await expect(filter).not.toHaveAttribute('aria-pressed')
+  await filter.click()
+  const panel = page.getByRole('dialog', { name: '筛选' })
+  await panel.getByRole('combobox', { name: '全部供应商' }).fill('image')
+  await page.getByRole('option', { name: /支持图片 2/ }).click()
+  const input = panel.getByRole('group', { name: '输入能力' }).getByRole('button', { name: '支持图片 2' })
+  await expect(input).toHaveAttribute('aria-pressed', 'false')
+  await input.press('Space')
+  await panel.getByRole('button', { name: '查看 2 项' }).click()
+  await expect(panel).toBeHidden()
+  const chip = (name: string) =>
+    page.getByRole('group', { name, exact: true }).getByRole('button', { name: '支持图片 2' })
+  await expect(chip('输入能力')).toHaveAttribute('aria-pressed', 'true')
+  await chip('供应商').press('Enter')
+  await expect(chip('供应商')).toHaveCount(0)
+  await expect(page.getByRole('button', { name: '支持图片 4' })).toHaveAttribute('aria-pressed', 'true')
+  await expect(page.getByRole('row', { name: /GPT-5.4/ })).toBeVisible()
+  await expect(page.getByRole('row', { name: /DeepSeek/ })).toHaveCount(0)
+})
+
+test('a refreshed-away choice stays removable from the open filter panel', async ({ page }) => {
+  const worker = { id: 'node', name: 'Node', admin_state: 'active', connection_state: 'online' }
+  const pending = Promise.withResolvers<void>()
+  await page.route('**/api/v1/workers', async (route) => {
+    await pending.promise
+    await route.fulfill({ json: { data: [worker] } })
+  })
+  const model = {
+    ...models[0],
+    targets: [
+      {
+        backend_kind: 'worker',
+        worker_id: worker.id,
+        model: 'private',
+        engine_id: 'engine',
+        enabled: true,
+        priority: 1,
+      },
+    ],
+  }
+  await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: [model, models[5]] } }))
+  await page.goto('/admin/models')
+  await expect(page.getByRole('button', { name: '目标不可用 1' })).toBeVisible()
+  await page.getByRole('button', { name: '筛选', exact: true }).click()
+  const panel = page.getByRole('dialog', { name: '筛选' })
+  await panel.getByRole('button', { name: '目标状态未知 1' }).click()
+  await expect(panel.getByRole('button', { name: '查看 1 项' })).toBeVisible()
+  pending.resolve()
+  const stale = panel.getByRole('button', { name: '目标状态未知 0' })
+  await expect(stale).toHaveAttribute('aria-pressed', 'true')
+  await expect(panel.getByRole('button', { name: '查看 0 项' })).toBeVisible()
+  await stale.press('Space')
+  await expect(stale).toHaveCount(0)
+  await panel.getByRole('button', { name: '查看 2 项' }).click()
+  await expect(page.getByRole('row', { name: /Claude Opus/ })).toBeVisible()
+})
+
 test('model marks follow calling IDs, not display names or relay providers, at both widths', async ({ page }) => {
   const data = ['gpt-6.3-astra', 'openrouter/Claude-Sonnet-4.5', 'fast', 'gemini-3-pro'].map((model_id, index) => ({
     ...models[0],
@@ -306,6 +430,28 @@ test('model status and client ID lead to independent actions even in a short wor
     await page.setViewportSize({ width, height: 760 })
     await expect(input).toBeInViewport()
     await expect(page.getByRole('button', { name: /Llama.*更多操作/ })).toBeInViewport({ ratio: 1 })
+  }
+})
+
+test('batch destinations skip the unavailable provider source without clearing the worker selection', async ({
+  page,
+}) => {
+  await page.route('**/api/v1/workers', (route) =>
+    route.fulfill({
+      json: { data: [{ id: 'node', name: 'Node', tags: [], admin_state: 'active', connection_state: 'online' }] },
+    }),
+  )
+  await page.route('**/api/v1/workers/node/models', (route) => route.fulfill({ json: { data: [] } }))
+  await page.goto('/admin/models/new')
+  await page.getByRole('button', { name: '批量添加', exact: true }).click()
+  const source = page.getByRole('radiogroup', { name: '目标来源' })
+  await expect(source.getByRole('radio', { name: '模型服务' })).toBeDisabled()
+  const worker = source.getByRole('radio', { name: '执行节点' })
+  await expect(worker).toBeChecked()
+  for (const key of ['Home', 'ArrowUp', 'ArrowRight', 'Space']) {
+    await worker.press(key)
+    await expect(worker).toBeFocused()
+    await expect(worker).toBeChecked()
   }
 })
 

@@ -846,11 +846,7 @@ async function executeDelete(worker: WorkerSummaryView, fromConflictRetry = fals
   maxOnlineWorkers={quotaMaxOnlineWorkers}
   onSwitched={handleQuotaSwitched} />
 
-<AlertDialog.Root
-  open={deleteConfirmOpen}
-  onOpenChange={(nextOpen: boolean) => {
-    if (!deleting) deleteConfirmOpen = nextOpen
-  }}>
+<AlertDialog.Root bind:open={deleteConfirmOpen} pending={deleting}>
   <AlertDialog.Content>
     <AlertDialog.Header>
       <AlertDialog.Title>
@@ -861,12 +857,11 @@ async function executeDelete(worker: WorkerSummaryView, fromConflictRetry = fals
       </AlertDialog.Description>
     </AlertDialog.Header>
     <AlertDialog.Footer>
-      <AlertDialog.Cancel disabled={deleting}>{m.common_cancel()}</AlertDialog.Cancel>
+      <AlertDialog.Cancel>{m.common_cancel()}</AlertDialog.Cancel>
       <AlertDialog.Action
         variant="destructive"
-        disabled={deleting || !deleteTarget}
+        disabled={!deleteTarget}
         onclick={() => deleteTarget && void executeDelete(deleteTarget)}>
-        {#if deleting}<Spinner data-icon="inline-start" />{/if}
         {m.workers_action_delete()}
       </AlertDialog.Action>
     </AlertDialog.Footer>

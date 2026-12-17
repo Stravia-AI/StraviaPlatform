@@ -42,7 +42,7 @@ export class DraftGuardController {
   }
 
   request(action: Action): DraftGuardDecision {
-    if (this.#state.busy()) return 'blocked'
+    if (this.confirming || this.#state.busy()) return 'blocked'
     if (!this.#state.dirty()) {
       action()
       return 'run'
@@ -54,7 +54,7 @@ export class DraftGuardController {
   /** 执行被挂起的动作。先清除挂起状态，避免动作触发的二次关闭重复进入确认。 */
   async confirmDiscard(): Promise<void> {
     const action = this.#pending
-    if (!action) return
+    if (!action || this.#state.busy()) return
     this.#setPending(undefined)
     await action()
   }
@@ -72,7 +72,7 @@ export class DraftGuardController {
       this.#allowNextNavigation = false
       return
     }
-    if (this.#state.busy()) {
+    if (this.confirming || this.#state.busy()) {
       navigation.cancel()
       return
     }

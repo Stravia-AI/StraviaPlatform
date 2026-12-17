@@ -97,7 +97,7 @@ function removeTier(index: number): void {
 {#snippet pinControl(field: string, label: string)}
   {#if pinnedFields?.has(field)}
     <span class="flex shrink-0 items-center gap-1">
-      <Badge variant="outline" class="px-1.5 py-0 text-[0.6875rem]">{m.provider_model_editor_pinned()}</Badge>
+      <Badge size="compact" variant="outline">{m.provider_model_editor_pinned()}</Badge>
       <Button
         type="button"
         variant="ghost"

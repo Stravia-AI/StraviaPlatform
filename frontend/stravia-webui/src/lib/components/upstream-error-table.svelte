@@ -121,7 +121,7 @@ const columns = helper.columns([
   <div class="flex min-w-0 items-center gap-1.5" data-backend-kind={backend.kind}>
     <span class="min-w-0 truncate" title={backend.label}>{backend.label}</span>
     {#if backend.isWorker}
-      <Badge variant="secondary" class="h-4 shrink-0 rounded-sm px-1.5 text-[10px] font-medium">
+      <Badge size="xs" variant="secondary" class="shrink-0">
         {m.observation_backend_worker_badge()}
       </Badge>
     {/if}

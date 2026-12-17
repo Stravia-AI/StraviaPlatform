@@ -44,6 +44,7 @@ import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js'
 import { Badge } from '#lib/components/ui/badge/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
 import { Checkbox } from '#lib/components/ui/checkbox/index.js'
+import * as Item from '#lib/components/ui/item/index.js'
 import { Progress } from '#lib/components/ui/progress/index.js'
 import { Skeleton } from '#lib/components/ui/skeleton/index.js'
 import { Spinner } from '#lib/components/ui/spinner/index.js'
@@ -72,12 +73,13 @@ const queryClient = useQueryClient()
 const workerStateQuery = createQuery(() => desktopWorkerStateQueryOptions())
 const workerState = $derived<DesktopWorkerState | null>(workerStateQuery.data ?? null)
 
-$effect(() => {
-  const unsubscribe = subscribeDesktopWorkerState((nextState) => {
-    queryClient.setQueryData(DESKTOP_WORKER_STATE_QUERY_KEY, nextState)
-  })
-  return () => unsubscribe()
-})
+function publishWorkerState(next: DesktopWorkerState): void {
+  // 主动获取的快照比推送或本机操作结果旧，不能随后覆盖进度。
+  void queryClient.cancelQueries({ queryKey: DESKTOP_WORKER_STATE_QUERY_KEY, exact: true })
+  queryClient.setQueryData(DESKTOP_WORKER_STATE_QUERY_KEY, next)
+}
+
+$effect(() => subscribeDesktopWorkerState(publishWorkerState))
 
 const isWorkerDetail = $derived(context === 'worker-detail')
 const workerDetailId = $derived(workerState?.worker_id?.trim() || null)
@@ -164,7 +166,7 @@ const migrationStageText = $derived(
 const storageActionsBusy = $derived(pickingTarget || migrating || Boolean(activeOperation))
 
 function syncDesktopWorkerCache(next: DesktopWorkerState): void {
-  queryClient.setQueryData(DESKTOP_WORKER_STATE_QUERY_KEY, next)
+  publishWorkerState(next)
   void queryClient.invalidateQueries({ queryKey: ['workers'] })
   if (next.worker_id) {
     void queryClient.invalidateQueries({ queryKey: ['worker', next.worker_id] })
@@ -201,21 +203,15 @@ function handleMigrationDialogOpenChange(nextOpen: boolean): void {
   }
 }
 
-function confirmMigration(): void {
+async function confirmMigration(): Promise<void> {
   const targetPath = pendingMigrationTarget
-  if (!targetPath || migrating) return
-  pendingMigrationTarget = null
-  migrationConfirmOpen = false
-  void executeMigration(targetPath)
-}
-
-async function executeMigration(targetPath: string): Promise<void> {
-  if (migrating) return
+  if (!targetPath || storageActionsBusy) return
   migrating = true
   migrationError = null
   try {
     const next = await migrateDesktopWorkerRuntimeRoot(targetPath)
     syncDesktopWorkerCache(next)
+    handleMigrationDialogOpenChange(false)
     toast.success(m.settings_worker_runtime_migration_success())
   } catch (err) {
     migrationError = formatDesktopWorkerError(err)
@@ -237,6 +233,7 @@ let conflictBlockers = $state<ResourceBlocker[]>([])
 let conflictScopes = $state<WorkerStoragePurgeScope[]>([])
 let conflictRetrying = $state(false)
 let conflictForcing = $state(false)
+const canResolveConflict = $derived(conflictScopes.length > 0 && isStoppedForPurge && !storageActionsBusy)
 
 const effectiveSelectedScopes = $derived(
   visibleStorageTiers.filter((tier) => selectedScopes.includes(tier.scope)).map((tier) => tier.scope),
@@ -256,7 +253,6 @@ function openPurgeDialog(): void {
 }
 
 function handlePurgeDialogOpenChange(nextOpen: boolean): void {
-  if (purging) return
   purgeDialogOpen = nextOpen
   if (!nextOpen) {
     purgeError = null
@@ -278,7 +274,8 @@ async function executePurge(
   scopes: readonly WorkerStoragePurgeScope[],
   options: { force?: boolean; fromConflict?: boolean } = {},
 ): Promise<void> {
-  if (scopes.length === 0 || purging || conflictRetrying || conflictForcing) return
+  if (scopes.length === 0 || purging || conflictRetrying || conflictForcing || storageActionsBusy || !isStoppedForPurge)
+    return
   if (options.force) conflictForcing = true
   else if (options.fromConflict) conflictRetrying = true
   else purging = true
@@ -381,16 +378,15 @@ async function executePurge(
     {#if showCompactSummary}
       <!-- Compact Summary Card (Global Settings when a local Sidecar worker exists) -->
       <div data-slot="worker-runtime-summary">
-        <SettingRow title={m.settings_worker_runtime_root_label()} layout="auto">
-          {#snippet note()}
-            <div class="mt-0.5 min-w-0">
-              <TechnicalValue
-                value={workerState.runtime_root || '—'}
-                copyable={Boolean(workerState.runtime_root)}
-                class="max-w-full whitespace-normal break-all text-muted-foreground" />
-            </div>
-          {/snippet}
-          <div
+        <Item.Root class="@container/setting-row px-(--settings-row-inset,1rem)">
+          <Item.Content class="basis-64">
+            <Item.Title>{m.settings_worker_runtime_root_label()}</Item.Title>
+            <TechnicalValue
+              value={workerState.runtime_root || '—'}
+              copyable={Boolean(workerState.runtime_root)}
+              class="max-w-full whitespace-normal break-all text-muted-foreground" />
+          </Item.Content>
+          <Item.Actions
             class="flex w-full items-baseline justify-between gap-2 border-t border-border/40 pt-2 @min-[32rem]/setting-row:w-auto @min-[32rem]/setting-row:shrink-0 @min-[32rem]/setting-row:flex-col @min-[32rem]/setting-row:items-end @min-[32rem]/setting-row:gap-0.5 @min-[32rem]/setting-row:border-t-0 @min-[32rem]/setting-row:pt-0">
             <span class="text-xs leading-snug text-muted-foreground">
               {m.settings_worker_runtime_disk_usage_title()}
@@ -398,8 +394,8 @@ async function executePurge(
             <span data-slot="disk-usage-total" class="font-technical text-sm font-medium text-foreground tabular-nums">
               {formatBytes(totalBytes)}
             </span>
-          </div>
-        </SettingRow>
+          </Item.Actions>
+        </Item.Root>
 
         {#if showMigrationProgress}
           {@render migrationProgressBlock()}
@@ -434,7 +430,7 @@ async function executePurge(
       </SettingRow>
 
       <!-- Live Migration Progress Block -->
-      {#if showMigrationProgress}
+      {#if showMigrationProgress && !migrationConfirmOpen}
         {@render migrationProgressBlock()}
       {:else if otherOperationActive}
         <div
@@ -450,14 +446,14 @@ async function executePurge(
       {/if}
 
       <!-- Inline Migration Error Alert -->
-      {#if migrationError}
+      {#if migrationError && !migrationConfirmOpen}
         <div class="border-t border-border/60 px-4 py-3" data-slot="runtime-root-migration-error">
           <Alert.Root variant="destructive">
             <TriangleAlertIcon />
             <Alert.Title class="flex flex-wrap items-center gap-2">
               <span>{m.settings_worker_runtime_migration_error_title()}</span>
               {#if migrationError.code}
-                <Badge variant="outline" class="font-technical text-[11px]">{migrationError.code}</Badge>
+                <Badge variant="outline" size="compact" class="font-technical">{migrationError.code}</Badge>
               {/if}
             </Alert.Title>
             <Alert.Description class="flex flex-col items-start gap-1.5">
@@ -547,7 +543,7 @@ async function executePurge(
 
 {#if !showCompactSummary}
   <!-- Migration Confirmation AlertDialog -->
-  <AlertDialog.Root open={migrationConfirmOpen} onOpenChange={handleMigrationDialogOpenChange}>
+  <AlertDialog.Root bind:open={() => migrationConfirmOpen, handleMigrationDialogOpenChange} pending={migrating}>
     <AlertDialog.Content
       data-slot="runtime-root-migration-dialog"
       class="max-w-[calc(100%-2rem)]! sm:max-w-lg! shadow-lg">
@@ -585,9 +581,20 @@ async function executePurge(
         </div>
       {/if}
 
+      {#if showMigrationProgress}
+        {@render migrationProgressBlock()}
+      {:else if migrationError}
+        <Alert.Root variant="destructive">
+          <Alert.Title>{m.settings_worker_runtime_migration_error_title()}</Alert.Title>
+          <Alert.Description>{migrationError.message}</Alert.Description>
+        </Alert.Root>
+      {/if}
       <AlertDialog.Footer class="flex-row! flex-wrap justify-end gap-2">
         <AlertDialog.Cancel>{m.common_cancel()}</AlertDialog.Cancel>
-        <AlertDialog.Action data-slot="confirm-runtime-root-migration-btn" onclick={confirmMigration}>
+        <AlertDialog.Action
+          data-slot="confirm-runtime-root-migration-btn"
+          disabled={storageActionsBusy}
+          onclick={() => void confirmMigration()}>
           {m.settings_worker_runtime_migration_confirm_action()}
         </AlertDialog.Action>
       </AlertDialog.Footer>
@@ -595,11 +602,10 @@ async function executePurge(
   </AlertDialog.Root>
 
   <!-- Tiered Storage Purge AlertDialog -->
-  <AlertDialog.Root open={purgeDialogOpen} onOpenChange={handlePurgeDialogOpenChange}>
+  <AlertDialog.Root bind:open={() => purgeDialogOpen, handlePurgeDialogOpenChange} pending={purging}>
     <AlertDialog.Content
       data-slot="worker-storage-purge-dialog"
-      class="max-w-[calc(100%-2rem)]! sm:max-w-lg! shadow-lg"
-      onEscapeKeydown={(event: KeyboardEvent) => purging && event.preventDefault()}>
+      class="max-w-[calc(100%-2rem)]! sm:max-w-lg! shadow-lg">
       <AlertDialog.Header class="place-items-start! text-left!">
         <AlertDialog.Title>{m.settings_worker_runtime_purge_dialog_title()}</AlertDialog.Title>
         <AlertDialog.Description class="text-pretty">
@@ -687,7 +693,7 @@ async function executePurge(
               <div class="flex flex-wrap items-center gap-2">
                 <span>{purgeError.message}</span>
                 {#if purgeError.code}
-                  <Badge variant="outline" class="font-technical text-[11px]">{purgeError.code}</Badge>
+                  <Badge variant="outline" size="compact" class="font-technical">{purgeError.code}</Badge>
                 {/if}
               </div>
               {#if purgeError.rawDetail}
@@ -701,21 +707,15 @@ async function executePurge(
       </div>
 
       <AlertDialog.Footer class="flex-row! flex-wrap justify-end gap-2">
-        <AlertDialog.Cancel disabled={purging}>{m.common_cancel()}</AlertDialog.Cancel>
-        <Button
-          type="button"
+        <AlertDialog.Cancel>{m.common_cancel()}</AlertDialog.Cancel>
+        <AlertDialog.Action
           variant="destructive"
           data-slot="confirm-worker-storage-purge-btn"
           disabled={purgeSubmitDisabled}
-          aria-busy={purging}
           onclick={() => void executePurge(effectiveSelectedScopes)}>
-          {#if purging}
-            <Spinner data-icon="inline-start" />
-          {:else}
-            <Trash2Icon data-icon="inline-start" />
-          {/if}
+          {#if !purging}<Trash2Icon data-icon="inline-start" />{/if}
           {m.settings_worker_runtime_purge_submit()}
-        </Button>
+        </AlertDialog.Action>
       </AlertDialog.Footer>
     </AlertDialog.Content>
   </AlertDialog.Root>
@@ -727,10 +727,10 @@ async function executePurge(
     description={m.settings_worker_runtime_purge_conflict_desc()}
     blockers={conflictBlockers}
     retrying={conflictRetrying}
-    onRetry={conflictScopes.length > 0 ? () => executePurge(conflictScopes, { fromConflict: true }) : undefined}
+    onRetry={canResolveConflict ? () => executePurge(conflictScopes, { fromConflict: true }) : undefined}
     forcing={conflictForcing}
     forceLabel={m.settings_worker_runtime_purge_force_action()}
-    onForce={conflictScopes.length > 0
+    onForce={canResolveConflict
       ? () => executePurge(conflictScopes, { force: true, fromConflict: true })
       : undefined} />
 {/if}

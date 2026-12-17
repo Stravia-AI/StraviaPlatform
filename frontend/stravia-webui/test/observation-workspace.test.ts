@@ -372,6 +372,21 @@ describe('start and forest paging', () => {
     expect(h.snap().loading).toBe(false)
   })
 
+  test('a fixed window advances by its full span only once the end is no longer in the future', async () => {
+    const h = harness()
+    await h.controller.start()
+    await h.controller.applyRange(880_001, 940_001)
+    await h.controller.changeWindow(-1)
+    await h.controller.applyRange(940_001, 1_000_001)
+    expect(h.snap().windowEnd).toBe(940_001)
+    expect(h.calls.filter((call) => call.method === 'forest')).toHaveLength(2)
+    await h.advance(1)
+    await h.controller.changeWindow(-1)
+    expect(h.snap().windowStart).toBe(940_001)
+    expect(h.snap().windowEnd).toBe(1_000_001)
+    expect(h.snap().liveWindow).toBe(false)
+  })
+
   test('stale forest responses are discarded after a window change', async () => {
     const first = deferred<ForestPage>()
     const second = deferred<ForestPage>()
@@ -1093,8 +1108,7 @@ describe('bounded refresh orchestration', () => {
     })
     await h.controller.start()
     await h.emit(streamEvent(11, 'i1', 999_500))
-    h.controller.setProviderFilter('new')
-    await h.controller.applyFilters()
+    await h.controller.applyFilters({ providerFilter: 'new' })
     pending.resolve(changePage(11, 'stale'))
     await h.advance(0)
     expect(h.snap().canvasRoots).toEqual([])
@@ -1527,8 +1541,7 @@ describe('state capture and restore', () => {
         return Promise.resolve({ items: [], total: 0, next_cursor: null, snapshot_sequence: 1 })
       },
     })
-    first.controller.setProviderFilter('p1')
-    first.controller.setClientErrorTypeFilter('rejected')
+    await first.controller.applyFilters({ providerFilter: 'p1', clientErrorTypeFilter: 'rejected' })
     await first.controller.choosePreset(60)
     await first.controller.tabChanged('client-errors')
     const captured = first.controller.captureState()

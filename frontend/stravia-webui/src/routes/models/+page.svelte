@@ -452,7 +452,7 @@ async function performDelete(target: Route): Promise<boolean> {
 }
 
 async function deleteModel(): Promise<void> {
-  if (!deleteTarget) return
+  if (!deleteTarget || actingModelId === deleteTarget.id) return
   await performDelete(deleteTarget)
 }
 
@@ -749,7 +749,7 @@ async function retryConflictDelete(): Promise<void> {
   </section>
 </RoutePage>
 
-<AlertDialog.Root bind:open={deleteOpen}>
+<AlertDialog.Root bind:open={deleteOpen} pending={!!deleteTarget && actingModelId === deleteTarget.id}>
   <AlertDialog.Content>
     <AlertDialog.Header>
       <AlertDialog.Title>
@@ -822,7 +822,7 @@ async function retryConflictDelete(): Promise<void> {
   width: 8rem;
 }
 
-.partial :global(.route-status) {
+.partial :global([data-slot='status-indicator']) {
   color: var(--foreground);
 }
 

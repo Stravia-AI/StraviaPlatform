@@ -33,6 +33,8 @@ export class ProviderModelEditing {
   confirmDiscard = (): Promise<void> => this.#controller.confirmDiscard()
   keepEditing = (): void => this.#controller.keepEditing()
   markDirty = (dirty: boolean): void => this.#controller.markDirty(dirty)
+  /** Report RPM changes separately from model specification edits. */
+  markRpmDirty = (dirty: boolean): void => this.#controller.markRpmDirty(dirty)
   close = (): void => this.#controller.close()
   setDrawerOpen = (open: boolean): void => this.#controller.setDrawerOpen(open)
   prepareManual = (providerId: string, templateId: string, existingModelIds: readonly string[]): Promise<boolean> =>

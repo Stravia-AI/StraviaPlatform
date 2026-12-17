@@ -1,5 +1,6 @@
 <script lang="ts">
 import XIcon from '@lucide/svelte/icons/x'
+import { consumeCompositionKey } from '#lib/composition-key.js'
 import { tick } from 'svelte'
 
 import * as Command from '#lib/components/ui/command/index.js'
@@ -18,6 +19,9 @@ interface Props {
   placeholder: string
   emptyText: string
   ariaLabel?: string
+  /** Reference the description/error IDs on the editable input, not the surrounding popover. */
+  ariaDescribedby?: string
+  ariaInvalid?: boolean
   /** 提供时显示清除按钮；清除写回空字符串。 */
   clearLabel?: string
   /** 允许输入列表外的任意值（如模型 ID）；否则只能从列表选择，未选中就离开时还原为当前值。 */
@@ -37,6 +41,8 @@ let {
   placeholder,
   emptyText,
   ariaLabel,
+  ariaDescribedby,
+  ariaInvalid,
   clearLabel,
   freeText = false,
   disabled = false,
@@ -114,6 +120,7 @@ function handleFocus(): void {
 }
 
 function handleKeydown(event: KeyboardEvent): void {
+  if (consumeCompositionKey(event, composing)) return
   if (event.key === 'Home' || event.key === 'End') {
     event.stopPropagation()
     return
@@ -121,20 +128,15 @@ function handleKeydown(event: KeyboardEvent): void {
   if (event.key === 'Enter') {
     event.preventDefault()
     event.stopPropagation()
-    if (composing || event.isComposing || event.keyCode === 229) return
     if (open && highlightedOption) choose(highlightedOption)
     else closeList()
   } else if (event.key === 'Escape') {
     // 列表已关且没有未提交的搜索词时交给外层（如关闭 Sheet / Dialog）。
-    if (composing || event.isComposing || (!open && query === null)) return
+    if (!open && query === null) return
     event.preventDefault()
     event.stopPropagation()
     closeList()
   } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-    if (composing || event.isComposing) {
-      event.stopPropagation()
-      return
-    }
     openList()
   }
 }
@@ -156,6 +158,8 @@ function handleKeydown(event: KeyboardEvent): void {
         {disabled}
         role="combobox"
         aria-label={ariaLabel}
+        aria-describedby={ariaDescribedby}
+        aria-invalid={ariaInvalid}
         aria-autocomplete="list"
         aria-haspopup="listbox"
         aria-expanded={open}
@@ -168,7 +172,10 @@ function handleKeydown(event: KeyboardEvent): void {
           keepSelectionOnMouseUp = false
         }}
         onclick={openList}
-        onblur={closeList}
+        onblur={() => {
+          composing = false
+          closeList()
+        }}
         oninput={(event: Event) => changeText(inputValue(event))}
         oncompositionstart={() => (composing = true)}
         oncompositionend={() => (composing = false)}

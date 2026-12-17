@@ -329,7 +329,7 @@ function handleRangeChange(next: ResourceRange) {
   onOpenChange={(nextOpen) => {
     if (!nextOpen) hoverAtMs = null
   }}>
-  <Sheet.Content side="right" closeLabel={m.common_close()} class="w-full! gap-0 overflow-hidden p-0 sm:max-w-3xl!">
+  <Sheet.Content side="right" closeLabel={m.common_close()} width="48rem">
     <Sheet.Header class="border-b border-border/70 px-5 py-4">
       <div class="flex flex-wrap items-center gap-x-3 gap-y-1 pe-8">
         <Sheet.Title>{m.runtime_resources_detail_title()}</Sheet.Title>

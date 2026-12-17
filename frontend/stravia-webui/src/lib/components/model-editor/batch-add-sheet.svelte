@@ -1,5 +1,7 @@
 <script lang="ts">
 import * as m from '#lib/paraglide/messages.js'
+import { DraftGuard } from '#lib/draft-guard.svelte.js'
+import DraftDiscardDialog from '#lib/components/draft-discard-dialog.svelte'
 import SearchIcon from '@lucide/svelte/icons/search'
 import { untrack } from 'svelte'
 import { SvelteMap, SvelteSet } from 'svelte/reactivity'
@@ -102,8 +104,7 @@ let loadingWorkerModels = $state(false)
 let workerModelsError = $state('')
 
 let lastSessionId = -1
-let fetchGeneration = 0
-let workerFetchGeneration = 0
+let generation = 0
 
 const hasProviderGroupContext = $derived(Boolean(model.trim() && providerType.trim()))
 const sourceOptions = $derived<readonly SegmentedControlOption<TargetBackendKind>[]>([
@@ -112,6 +113,8 @@ const sourceOptions = $derived<readonly SegmentedControlOption<TargetBackendKind
 ])
 
 function fetchMissingInventories(): void {
+  const request = ++generation
+  const session = sessionId
   if (!hasProviderGroupContext) {
     loadingInventories = false
     return
@@ -130,7 +133,6 @@ function fetchMissingInventories(): void {
     return
   }
 
-  const generation = ++fetchGeneration
   loadingInventories = true
   void Promise.all(
     missing.map(async (provider) => {
@@ -142,7 +144,7 @@ function fetchMissingInventories(): void {
       }
     }),
   ).then((results) => {
-    if (generation !== fetchGeneration) return
+    if (!open || source !== 'provider' || session !== sessionId || request !== generation) return
     let failures = 0
     for (const result of results) {
       if (result.failed || !result.models) {
@@ -157,6 +159,10 @@ function fetchMissingInventories(): void {
 }
 
 function fetchWorkerInventory(workerId: string): void {
+  const request = ++generation
+  const session = sessionId
+  const current = () =>
+    open && source === 'worker' && session === sessionId && request === generation && workerId === selectedWorkerId
   workerModelsError = ''
   if (!workerId) {
     loadingWorkerModels = false
@@ -166,17 +172,17 @@ function fetchWorkerInventory(workerId: string): void {
     loadingWorkerModels = false
     return
   }
-  const generation = ++workerFetchGeneration
+
   loadingWorkerModels = true
   void admin.workers
     .listModels(workerId)
     .then((items) => {
-      if (generation !== workerFetchGeneration) return
+      if (!current()) return
       fetchedWorkerInventories.set(workerId, items)
       loadingWorkerModels = false
     })
     .catch((error) => {
-      if (generation !== workerFetchGeneration) return
+      if (!current()) return
       workerModelsError = localizeBackendErrorMessage(error)
       loadingWorkerModels = false
     })
@@ -184,14 +190,15 @@ function fetchWorkerInventory(workerId: string): void {
 
 $effect(() => {
   if (!open) {
-    fetchGeneration += 1
-    workerFetchGeneration += 1
+    generation += 1
     loadingInventories = false
     loadingWorkerModels = false
     return
   }
   if (sessionId === lastSessionId) return
   lastSessionId = sessionId
+  fetchedInventories.clear()
+  fetchedWorkerInventories.clear()
   const nextSource: TargetBackendKind = !allowWorkers ? 'provider' : !hasProviderGroupContext ? 'worker' : initialSource
   source = nextSource
   search = ''
@@ -225,7 +232,7 @@ function handleSourceChange(nextSource: TargetBackendKind): void {
     if (!selectedWorkerId && workers.length === 1) {
       selectedWorkerId = workers[0].id
     }
-    if (selectedWorkerId) fetchWorkerInventory(selectedWorkerId)
+    fetchWorkerInventory(selectedWorkerId)
   }
 }
 
@@ -372,18 +379,18 @@ function handleSubmit(): void {
 }
 
 const activeSelectedCount = $derived(source === 'worker' ? selectedWorkerModelKeys.size : selectedIds.size)
+const guard = new DraftGuard({
+  dirty: () => open && (selectedIds.size > 0 || selectedWorkerModelKeys.size > 0),
+  busy: () => false,
+})
 </script>
 
 <Sheet.Root
   {open}
   onOpenChange={(nextOpen) => {
-    if (!nextOpen) onClose()
+    if (!nextOpen) guard.request(onClose)
   }}>
-  <Sheet.Content
-    side="right"
-    data-slot="batch-add-sheet"
-    class="w-full! gap-0 overflow-hidden p-0 sm:max-w-lg!"
-    closeLabel={m.common_close()}>
+  <Sheet.Content side="right" data-slot="batch-add-sheet" closeLabel={m.common_close()}>
     <Sheet.Header class="border-b pr-12">
       <Sheet.Title class="wrap-anywhere">
         {#if source === 'provider' && hasProviderGroupContext}
@@ -510,7 +517,7 @@ const activeSelectedCount = $derived(source === 'worker' ? selectedWorkerModelKe
                     {:else if entry.alreadyInOtherScope}
                       <Badge variant="secondary">{m.model_editor_batch_add_in_other_scope()}</Badge>
                     {:else if entry.hasSyncedModel}
-                      <Badge variant="outline" class="border-success/40 text-success">
+                      <Badge variant="success">
                         {m.model_editor_batch_add_synced_model()}
                       </Badge>
                     {/if}
@@ -534,7 +541,7 @@ const activeSelectedCount = $derived(source === 'worker' ? selectedWorkerModelKe
             <Empty.Description>{m.model_editor_no_workers_hint()}</Empty.Description>
           </Empty.Header>
           <Empty.Content>
-            <Button href="/admin/workers" variant="outline" size="sm" onclick={onClose}>
+            <Button href="/admin/workers" variant="outline" size="sm">
               {m.model_editor_manage_workers()}
             </Button>
           </Empty.Content>
@@ -641,7 +648,7 @@ const activeSelectedCount = $derived(source === 'worker' ? selectedWorkerModelKe
                           label={entry.ready
                             ? m.model_editor_worker_model_ready()
                             : m.model_editor_worker_model_unavailable()} />
-                        <Badge variant="secondary" class="text-[11px]">
+                        <Badge variant="secondary" size="compact">
                           {entry.item.vram_state === 'loaded'
                             ? m.model_editor_worker_vram_loaded()
                             : m.model_editor_worker_vram_idle()}
@@ -650,7 +657,7 @@ const activeSelectedCount = $derived(source === 'worker' ? selectedWorkerModelKe
                           <span class="font-technical text-xs text-muted-foreground tabular-nums">{vramText}</span>
                         {/if}
                         {#each caps as cap (cap)}
-                          <Badge variant="outline" class="text-[11px]">{cap}</Badge>
+                          <Badge variant="outline" size="compact">{cap}</Badge>
                         {/each}
                       </div>
                     </div>
@@ -670,11 +677,11 @@ const activeSelectedCount = $derived(source === 'worker' ? selectedWorkerModelKe
       {/if}
     </div>
 
-    <div class="route-overlay-footer">
+    <Sheet.Footer>
       <span class="mr-auto text-xs text-muted-foreground tabular-nums">
         {m.model_editor_batch_add_selected_count({ count: activeSelectedCount })}
       </span>
-      <Button type="button" variant="outline" onclick={onClose}>{m.common_cancel()}</Button>
+      <Button type="button" variant="outline" onclick={() => guard.request(onClose)}>{m.common_cancel()}</Button>
       <Button type="button" disabled={activeSelectedCount === 0} onclick={handleSubmit}>
         {#if source === 'worker'}
           {activeSelectedCount === 1
@@ -686,6 +693,8 @@ const activeSelectedCount = $derived(source === 'worker' ? selectedWorkerModelKe
             : m.model_editor_batch_add_submit({ count: activeSelectedCount })}
         {/if}
       </Button>
-    </div>
+    </Sheet.Footer>
   </Sheet.Content>
 </Sheet.Root>
+
+<DraftDiscardDialog {guard} />

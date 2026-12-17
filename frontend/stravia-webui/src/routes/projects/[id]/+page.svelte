@@ -1,6 +1,7 @@
 <script lang="ts">
 import SpendSummary from '#lib/components/spend-summary.svelte'
 import RoutePage from '#lib/components/route-page.svelte'
+import '#lib/components/overview.css'
 import { untrack } from 'svelte'
 import { resolve } from '$app/paths'
 import { createQuery } from '@tanstack/svelte-query'

@@ -837,13 +837,15 @@ async function installPersistentObservationStream(page: Page): Promise<void> {
     const browser: Window = window
     const original = browser.fetch.bind(browser)
     const liveScopes: string[] = []
-    Object.assign(window, { observationLiveScopes: liveScopes })
+    const eventScopes: string[] = []
+    Object.assign(window, { observationLiveScopes: liveScopes, observationEventScopes: eventScopes })
     browser.fetch = async (input, init) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
       const globalScope = url.includes('/observations/events?')
       const liveScope = /\/observations\/interactions\/[^/]+\/live(?:\?|$)/.test(url)
       if (!globalScope && !liveScope) return original(input, init)
       if (liveScope) liveScopes.push(url)
+      if (globalScope) eventScopes.push(url)
       let remove = () => {}
       const body = new ReadableStream<Uint8Array>({
         start(controller) {
@@ -1290,7 +1292,8 @@ test.describe('Interaction Observation canvas', () => {
     const paragraphs = Array.from({ length: 1000 }, (_, index) =>
       `Readable paragraph ${index + 1}: 中文 e\u0301 👩🏽‍💻 ${'body content '.repeat(8)}`.trimEnd(),
     )
-    await installObservationFixture(page, false, false, false, (detail) => {
+    await installPersistentObservationStream(page)
+    const fixture = await installObservationFixture(page, false, false, false, (detail) => {
       if (detail.interaction.id !== 'interaction-cinder') return
       detail.interaction.input = contentOf('Short question')
       detail.input_text = 'Short question'
@@ -1308,6 +1311,21 @@ test.describe('Interaction Observation canvas', () => {
     await conversation.press('Control+Home')
     await expect(conversation.getByText(paragraphs[0], { exact: true })).toBeInViewport()
     await expect(conversation.getByText(paragraphs[999], { exact: true })).toHaveCount(0)
+    const activity = page.getByRole('button', { name: 'New activity · Back to latest', exact: true })
+    await expect(activity).toHaveCount(0)
+    for (const width of [390, 1280]) {
+      await page.setViewportSize({ width, height: 800 })
+      const inspector = page.getByRole(width === 390 ? 'dialog' : 'complementary', { name: 'Observation details' })
+      await expect(inspector.getByText(paragraphs[0], { exact: true })).toBeInViewport()
+      await expect(activity).toHaveCount(0)
+    }
+    expect(fixture.detailRequests).toHaveLength(1)
+    expect(
+      await page.evaluate(() => {
+        const requests = window as unknown as { observationLiveScopes: string[]; observationEventScopes: string[] }
+        return [requests.observationEventScopes.length, requests.observationLiveScopes.length]
+      }),
+    ).toEqual([1, 1])
     await expect(page.getByRole('button', { name: 'New activity · Back to latest', exact: true })).toHaveCount(0)
     await conversation.press('Control+End')
     await expect(conversation.getByText(paragraphs[999], { exact: true })).toBeInViewport()
@@ -1711,6 +1729,30 @@ test.describe('Interaction Observation canvas', () => {
       })
     }
   }
+
+  test('closing unapplied filters preserves the current project query and restores the applied values', async ({
+    page,
+  }) => {
+    const fixture = await installObservationFixture(page)
+    await page.goto('/projects/default/logs')
+    const filters = page.getByRole('button', { name: /^Filters(?: · \d+)?$/ })
+    await filters.click()
+    const status = page.getByLabel('Status', { exact: true })
+    await status.click()
+    await page.getByRole('option', { name: 'Running', exact: true }).click()
+    await page.getByRole('button', { name: 'Apply filters' }).click()
+    await expect.poll(() => fixture.forestRequests.at(-1)?.searchParams.get('status')).toBe('running')
+    await expect(filters).toBeFocused()
+    await filters.click()
+    await page.getByRole('button', { name: 'Clear filters', exact: true }).click()
+    await page.getByRole('button', { name: 'Close observation filters' }).click()
+    await expect(filters).toBeFocused()
+    await page.getByRole('button', { name: 'Older', exact: true }).click()
+    await expect.poll(() => fixture.forestRequests.at(-1)?.searchParams.get('end_at')).toBe(String(startedAt - 300_000))
+    expect(fixture.forestRequests.at(-1)?.searchParams.get('status')).toBe('running')
+    await filters.click()
+    await expect(status).toHaveText('Running')
+  })
 
   test('removes a filtered root only when its final matching interaction stops matching', async ({ page }) => {
     const fixture = await installObservationFixture(page)
@@ -2690,6 +2732,40 @@ test.describe('Interaction Observation canvas', () => {
     await expect(table.getByRole('button')).toHaveCount(1)
   })
 
+  test('client error filters distinguish a local rejection from an upstream failure with the same status', async ({
+    page,
+  }) => {
+    const fixture = await installObservationFixture(page)
+    fixture.addFailure(
+      failedRequest('invalid-model', 'run', startedAt + 1_000, {
+        type: 'rejected',
+        error: { message: 'Model not permitted', status_code: 400 },
+      }),
+    )
+    fixture.addFailure(
+      failedRequest('upstream-bad-request', 'run', startedAt + 2_000, {
+        type: 'failed',
+        error: { source: 'upstream', message: 'Upstream returned 400', status_code: 400 },
+      }),
+    )
+    await page.goto('/projects/default/logs?tab=client-errors')
+    const table = page.getByRole('table', { name: 'Client Errors' })
+    await expect(table.getByRole('row').filter({ hasText: 'Model not permitted' })).toContainText('Rejected Request')
+    await expect(table.getByRole('row').filter({ hasText: 'Upstream returned 400' })).toContainText('Failed Request')
+    await page.getByRole('button', { name: 'Filters' }).click()
+    await page.getByLabel('Type', { exact: true }).click()
+    await page.getByRole('option', { name: 'Rejected Request' }).click()
+    await page.getByRole('button', { name: 'Apply filters' }).click()
+    await expect.poll(() => fixture.failureRequests.at(-1)?.searchParams.get('type')).toBe('rejected')
+    expect(fixture.failureRequests.at(-1)?.searchParams.get('project_id')).toBe('default')
+    await expect(table).not.toContainText('Upstream returned 400')
+    await expect(table).toContainText('Model not permitted')
+    await expect.poll(() => new URL(page.url()).searchParams.get('type')).toBe('rejected')
+    await page.reload()
+    await expect(table).toContainText('Model not permitted')
+    await expect(table).not.toContainText('Upstream returned 400')
+  })
+
   test('a failure between clock ticks becomes visible live without moving an applied fixed range', async ({ page }) => {
     const fixture = await installObservationFixture(page)
     fixture.addFailure(
@@ -3381,6 +3457,10 @@ test.describe('Interaction Observation canvas', () => {
         {
           attempt_id: 'current-attempt',
           status: 'completed',
+          cost_basis: 'subscription',
+          cost: { amount: '1.25', currency: { symbol: '$' } },
+          billing_state: 'charged',
+          billing: { amount: '2.50', currency: { symbol: '$' } },
           duration_ms: 18750,
           first_token_ms: 7650,
           usage: { output_tokens: 1110 },
@@ -3414,7 +3494,9 @@ test.describe('Interaction Observation canvas', () => {
     await expect(runRow.getByTitle('Token speed', { exact: true })).toHaveText('– tok/s')
     await runRow.click()
     // Attempt-local output / full duration: 1110 / 18.75 = 59.2; first-token wait is not subtracted.
-    await expect(diagnostics.locator('.stream-row[data-sequence="12"]')).toContainText('59.2 tok/s')
+    const attempt = diagnostics.getByRole('button', { name: /59\.2 tok\/s/ })
+    await expect(attempt).toHaveAccessibleName(/Equivalent usage cost\s*\$1\.25.*Charged to key\s*\$2\.50/)
+    await expect(attempt).not.toContainText('Attempt cost')
     const groups = diagnostics.locator('button[data-group="tools"]')
     await expect(groups).toHaveCount(2)
     await expect(groups.first()).toHaveAccessibleName(/^Bash × 4 · Sent to client/)
@@ -5128,10 +5210,13 @@ test.describe('Interaction Observation canvas', () => {
     await expect(page.getByRole('tooltip')).toBeHidden()
     await page.getByRole('button', { name: 'Choose date and time range', exact: true }).click()
     const dialog = page.getByRole('dialog', { name: 'Date and time range', exact: true })
-    const start = '2026-09-06T08:00'
-    const end = '2026-09-07T08:00'
+    const start = localRangeValue(-DAY)
+    const end = localRangeValue(0)
+    await dialog.getByLabel('Start time', { exact: true }).fill(end)
+    await dialog.getByLabel('End time', { exact: true }).fill(localRangeValue(360_000))
+    await expect(dialog.getByRole('button', { name: 'Apply', exact: true })).toBeDisabled()
     await dialog.getByLabel('Start time', { exact: true }).fill(start)
-    await dialog.getByLabel('End time', { exact: true }).fill('2026-09-07T08:01')
+    await dialog.getByLabel('End time', { exact: true }).fill(localRangeValue(60_000))
     await expect(dialog.getByRole('button', { name: 'Apply', exact: true })).toBeDisabled()
     await dialog.getByLabel('End time', { exact: true }).fill(end)
     await dialog.getByRole('button', { name: 'Apply', exact: true }).click()
@@ -5146,6 +5231,41 @@ test.describe('Interaction Observation canvas', () => {
         return [Number(params?.get('start_at')), Number(params?.get('end_at'))]
       })
       .toEqual(expected)
+  })
+
+  test('time commands keep a fixed project window adjacent and never advance into the future', async ({ page }) => {
+    const fixture = await installObservationFixture(page)
+    await page.setViewportSize({ width: 320, height: 720 })
+    await page.goto('/projects/default/logs')
+    const group = page.getByRole('group', { name: 'Time range', exact: true })
+    const older = group.getByRole('button', { name: 'Older', exact: true })
+    const newer = group.getByRole('button', { name: 'Newer', exact: true })
+    const range = group.getByRole('button', { name: 'Choose date and time range' })
+    await expect(newer).toBeDisabled()
+    await expect(older).toBeEnabled()
+    // Playwright also matches ordinary buttons without aria-pressed for pressed: false.
+    for (const command of [older, range, newer]) await expect(command).not.toHaveAttribute('aria-pressed')
+    await range.press('Enter')
+    const dialog = page.getByRole('dialog', { name: 'Date and time range' })
+    await dialog.getByLabel('Start time', { exact: true }).fill(localRangeValue(0))
+    await dialog.getByLabel('End time', { exact: true }).fill(localRangeValue(240_000))
+    await dialog.getByRole('button', { name: 'Apply' }).click()
+    const windowRequest = () => {
+      const query = fixture.forestRequests.at(-1)?.searchParams
+      return [query?.get('project_id'), Number(query?.get('start_at')), Number(query?.get('end_at'))]
+    }
+    await expect.poll(windowRequest).toEqual(['default', startedAt, startedAt + 240_000])
+    await expect(older).toBeEnabled()
+    await expect(newer).toBeDisabled()
+    await older.press('Space')
+    await expect.poll(windowRequest).toEqual(['default', startedAt - 240_000, startedAt])
+    await newer.click()
+    await expect.poll(windowRequest).toEqual(['default', startedAt, startedAt + 240_000])
+    await expect(range).toBeInViewport({ ratio: 1 })
+    await expect.poll(() => new URL(page.url()).searchParams.get('end_at')).toBe(String(startedAt + 240_000))
+    await expect(older).toBeEnabled()
+    await expect(newer).toBeDisabled()
+    for (const command of [older, range, newer]) await expect(command).not.toHaveAttribute('aria-pressed')
   })
 
   test('live presets expire old roots while an applied custom range stays fixed', async ({ page }) => {

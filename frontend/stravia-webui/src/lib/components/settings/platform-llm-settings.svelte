@@ -1,7 +1,8 @@
 <script lang="ts">
 import * as m from '#lib/paraglide/messages.js'
 import { resolve } from '$app/paths'
-import { createQuery, useQueryClient } from '@tanstack/svelte-query'
+import { createQuery } from '@tanstack/svelte-query'
+import { createSettingWrite } from './setting-write.js'
 import { toast } from 'svelte-sonner'
 
 import { admin, platformLlmQueryKey, platformLlmQueryOptions } from '#lib/admin-client.js'
@@ -16,7 +17,7 @@ import RequestFailure from '#lib/components/request-failure.svelte'
 import SearchCombobox from '#lib/components/search-combobox.svelte'
 import SettingRow from '#lib/components/setting-row.svelte'
 import SettingsSection from '#lib/components/settings/settings-section.svelte'
-import SettingsSheet from '#lib/components/settings/settings-sheet.svelte'
+import FormSheet from '#lib/components/form-sheet.svelte'
 import StatusIndicator from '#lib/components/status-indicator.svelte'
 import TechnicalValue from '#lib/components/technical-value.svelte'
 import * as Alert from '#lib/components/ui/alert/index.js'
@@ -24,7 +25,7 @@ import { buttonVariants } from '#lib/components/ui/button/index.js'
 import * as Field from '#lib/components/ui/field/index.js'
 import { Skeleton } from '#lib/components/ui/skeleton/index.js'
 
-const queryClient = useQueryClient()
+const saveRoute = createSettingWrite(platformLlmQueryKey, admin.platformLlm.update)
 const configQuery = createQuery(() => platformLlmQueryOptions())
 const config = $derived(configQuery.data ?? null)
 
@@ -70,8 +71,7 @@ async function save(): Promise<void> {
   saving = true
   saveError = ''
   try {
-    const view = await admin.platformLlm.update({ route_id: draftRouteId || null })
-    queryClient.setQueryData(platformLlmQueryKey, view)
+    const view = await saveRoute({ route_id: draftRouteId || null })
     editorOpen = false
     toast.success(view.route_id ? m.platform_llm_saved() : m.platform_llm_cleared())
   } catch (cause) {
@@ -141,7 +141,7 @@ async function save(): Promise<void> {
   {/if}
 </SettingsSection>
 
-<SettingsSheet
+<FormSheet
   bind:open={editorOpen}
   title={savedRouteId ? m.platform_llm_edit_title() : m.platform_llm_configure_title()}
   draft={() => draftRouteId}
@@ -158,6 +158,8 @@ async function save(): Promise<void> {
       </Field.Label>
       <SearchCombobox
         id="platform-llm-route"
+        ariaInvalid={draftUnavailable}
+        ariaDescribedby={clearingBinding || draftUnavailable ? 'platform-llm-route-feedback' : undefined}
         value={draftRouteId}
         options={routeOptions}
         clearLabel={m.platform_llm_clear_selection()}
@@ -168,9 +170,9 @@ async function save(): Promise<void> {
         disabled={saving}
         onValueChange={selectRoute} />
       {#if clearingBinding}
-        <Field.Description>{m.platform_llm_clear_impact()}</Field.Description>
+        <Field.Description id="platform-llm-route-feedback">{m.platform_llm_clear_impact()}</Field.Description>
       {:else if draftUnavailable}
-        <Field.Error>{m.platform_llm_draft_unavailable()}</Field.Error>
+        <Field.Error id="platform-llm-route-feedback">{m.platform_llm_draft_unavailable()}</Field.Error>
       {/if}
     </Field.Field>
     {#if eligibleRoutes.length === 0}
@@ -182,4 +184,4 @@ async function save(): Promise<void> {
       </div>
     {/if}
   </Field.Group>
-</SettingsSheet>
+</FormSheet>

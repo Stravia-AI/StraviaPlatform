@@ -11,20 +11,14 @@ import PlusIcon from '@lucide/svelte/icons/plus'
 import RefreshCwIcon from '@lucide/svelte/icons/refresh-cw'
 import SlidersHorizontalIcon from '@lucide/svelte/icons/sliders-horizontal'
 import { onDestroy, tick, untrack } from 'svelte'
+import { SvelteMap } from 'svelte/reactivity'
 import SearchIcon from '@lucide/svelte/icons/search'
 import { SvelteURLSearchParams } from 'svelte/reactivity'
 import { toast } from 'svelte-sonner'
 import { admin, invalidateRouteCatalogs } from '#lib/admin-client.js'
-import { resumeModelAllowances } from '#lib/model-allowance-suspension.js'
+import { createInventory } from './provider-model-catalog/inventory.svelte.js'
 
-import {
-  getModelChanges,
-  summaryDescription,
-  sourceLabel,
-  syncToast,
-  syncErrorToast,
-  modelChangeReason,
-} from '#lib/model-changes.js'
+import { getModelChanges, summaryDescription, sourceLabel, modelChangeReason } from '#lib/model-changes.js'
 import { Switch } from '#lib/components/ui/switch/index.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { ProviderModelEditing } from '#lib/provider-model-editing.svelte.js'
@@ -99,7 +93,8 @@ interface Props {
   providerId: string
   routes: Route[]
   routeReferencesReady: boolean
-  onSync?: (providerId: string) => Promise<ProviderModelSyncSummary | undefined> | ProviderModelSyncSummary | undefined
+  syncing: boolean
+  onSync: (providerId: string) => Promise<ProviderModelSyncSummary | undefined>
 }
 
 type AvailabilityFilter = 'all' | 'available' | 'unavailable'
@@ -244,7 +239,7 @@ function parseCatalogViewState(value: unknown): ProviderModelCatalogViewState | 
   }
 }
 
-let { providerId, routes, routeReferencesReady, onSync }: Props = $props()
+let { providerId, routes, routeReferencesReady, onSync, syncing }: Props = $props()
 const initialProviderId = untrack(() => providerId)
 const savedViewState = readViewState(CATALOG_VIEW_STATE_KEY, parseCatalogViewState)
 const queryClient = useQueryClient()
@@ -281,64 +276,21 @@ snapshot<ProviderModelCatalogSnapshot>({
 let filtersOpen = $state(false)
 let manualOpen = $state(false)
 let manualTemplateId = $state('')
-let syncing = $state(false)
 const changesSheet = getModelChanges()
-let preferenceSaving = $state(false)
-let preferenceError = $state('')
-let preferenceEpoch = 0
+const inventory = createInventory(initialProviderId, () => syncing)
+const { modelsQuery, syncStateQuery, rpmQuery } = inventory
 let editor = $state<{ submit: () => void }>()
 let rpmForm = $state<{ save: () => Promise<void> }>()
-// 详情页底部只有一个「保存模型」：模型规格与 RPM 限额是两个独立资源，按各自是否有改动分别提交。
-let specificationDirty = $state(false)
-
-let rpmDirty = $state(false)
 let rpmSaving = $state(false)
+let rpmSession = $state(0)
 let addingRouteModelId = $state('')
-let resumingModelId = $state<string | null>(null)
-let allowanceNow = $state(Date.now())
 let confirmBindModel = $state<ProviderModelSummary | null>(null)
 let confirmBindPreferredPurpose = $state<RoutePurpose | undefined>(undefined)
 let confirmBindError = $state('')
 let internalNavigation = false
 
-const syncStateQuery = createQuery(() => ({
-  queryKey: ['provider-model-sync-state', providerId],
-  queryFn: () => admin.providers.syncState(providerId),
-  refetchInterval: (query) => (query.state.data?.in_progress || syncing ? 5_000 : 30_000),
-}))
-const modelsQuery = createQuery(() => ({
-  queryKey: ['provider-models', providerId],
-  queryFn: () => admin.providers.models(providerId),
-  refetchInterval: (query) =>
-    syncStateQuery.data?.in_progress || syncing || Object.keys(query.state.data?.allowance_suspensions ?? {}).length > 0
-      ? 15_000
-      : 60_000,
-}))
 const currencyQuery = createQuery(() => ({ queryKey: ['currency'], queryFn: () => admin.currency.get() }))
 const customCurrency = $derived(currencyQuery.data ? { symbol: currencyQuery.data.symbol } : null)
-async function saveAutomaticSync(enabled: boolean): Promise<void> {
-  const id = providerId
-  const epoch = ++preferenceEpoch
-  preferenceSaving = true
-  preferenceError = ''
-  try {
-    const state = await admin.providers.updateSyncState(id, { automatic_sync: enabled })
-    if (id !== providerId || epoch !== preferenceEpoch) return
-    queryClient.setQueryData(['provider-model-sync-state', id], state)
-  } catch (error) {
-    if (id === providerId && epoch === preferenceEpoch) preferenceError = localizeBackendErrorMessage(error)
-  } finally {
-    if (id === providerId && epoch === preferenceEpoch) preferenceSaving = false
-  }
-}
-$effect(() => {
-  if (providerId) {
-    preferenceEpoch += 1
-    preferenceSaving = false
-    preferenceError = ''
-    syncing = false
-  }
-})
 const canonicalModelsQuery = createQuery(() => ({
   queryKey: ['catalog', 'canonical-models'],
   queryFn: () => admin.catalog.canonicalModels(),
@@ -348,7 +300,10 @@ const editing = new ProviderModelEditing({
   api: admin.providers,
   navigate: updateModelQuery,
   refresh: refreshModelData,
-  settleEditor: tick,
+  settleEditor: () => {
+    if (!editing.state.rpmDirty) rpmSession++
+    return tick()
+  },
   onSuccess: (operation: ProviderModelEditingOperation) => {
     if (operation === 'save') toast.success(m.provider_model_catalog_model_details_saved())
     else if (operation === 'restore') toast.success(m.provider_model_catalog_sync_restored())
@@ -360,6 +315,7 @@ const editing = new ProviderModelEditing({
 })
 
 const modelEditing = $derived(editing.state)
+const detailBusy = $derived(modelEditing.busy || rpmSaving)
 const displayedSyncSummary = $derived(syncStateQuery.data?.last_check)
 const models = $derived(modelsQuery.data?.models ?? [])
 const requestedModelId = $derived(page.url.searchParams.get('model') ?? '')
@@ -505,12 +461,12 @@ $effect(() => {
 beforeNavigate((navigation) => {
   if (navigation.shallow && navigation.type === 'goto') return
   if (internalNavigation) return
-  if (!modelEditing.busy && !modelEditing.dirty) return
+  if (!detailBusy && !modelEditing.dirty) return
 
   navigation.cancel()
 
   // SvelteKit 对卸载取消使用原生提示；页内导航复用同一丢弃确认。
-  if (navigation.willUnload || modelEditing.busy || !navigation.to) return
+  if (navigation.willUnload || detailBusy || !navigation.to) return
   const { pathname, search, hash } = navigation.to.url
   const destination = resolve(`${pathname.slice(resolve('').length)}${search}${hash}` as Path)
   const delta = navigation.type === 'popstate' ? navigation.delta : null
@@ -520,19 +476,24 @@ beforeNavigate((navigation) => {
   })
 })
 
-onDestroy(() => {
-  preferenceEpoch += 1
-  editing.dispose()
-})
+onDestroy(editing.dispose)
 
-function modelReferences(modelId: string): Array<{ route: Route; target: Route['targets'][number] }> {
-  return routes.flatMap((route) =>
-    route.targets
-      .filter(
-        (target) => target.backend_kind === 'provider' && target.provider_id === providerId && target.model === modelId,
-      )
-      .map((target) => ({ route, target })),
-  )
+type ModelReference = { route: Route; target: Route['targets'][number] }
+const referencesByModel = $derived.by(() => {
+  const index = new SvelteMap<string, ModelReference[]>()
+  for (const route of routes) {
+    for (const target of route.targets) {
+      if (target.backend_kind !== 'provider' || target.provider_id !== providerId) continue
+      const entries = index.get(target.model)
+      if (entries) entries.push({ route, target })
+      else index.set(target.model, [{ route, target }])
+    }
+  }
+  return index
+})
+const noReferences: ModelReference[] = []
+function modelReferences(modelId: string): ModelReference[] {
+  return referencesByModel.get(modelId) ?? noReferences
 }
 
 function routeForModel(model: ProviderModelSummary): Route | undefined {
@@ -652,42 +613,6 @@ async function confirmAddModelToRoute(
   }
 }
 
-function modelAllowanceUntil(modelId: string): number | undefined {
-  const until = modelsQuery.data?.allowance_suspensions?.[modelId]
-  return until !== undefined && until > allowanceNow ? until : undefined
-}
-
-// Expiry removes the local pause at its actual deadline, even between polling reads.
-$effect(() => {
-  const expiries = Object.values(modelsQuery.data?.allowance_suspensions ?? {}).filter((until) => until > allowanceNow)
-  if (expiries.length === 0) return
-  const id = providerId
-  const timer = setTimeout(
-    () => {
-      allowanceNow = Date.now()
-      void queryClient.invalidateQueries({ queryKey: ['provider-models', id] })
-      void queryClient.invalidateQueries({ queryKey: ['providers'] })
-      void queryClient.invalidateQueries({ queryKey: ['model-target-statuses'] })
-    },
-    Math.min(
-      Math.max(0, expiries.reduce((earliest, until) => Math.min(earliest, until), Infinity) - Date.now()),
-      2_147_483_647,
-    ),
-  )
-  return () => clearTimeout(timer)
-})
-
-async function resumeModel(modelId: string): Promise<void> {
-  if (resumingModelId !== null) return
-  resumingModelId = modelId
-  const id = providerId
-  try {
-    await resumeModelAllowances(queryClient, id, modelId)
-  } finally {
-    resumingModelId = null
-  }
-}
-
 function availabilityReason(model: ProviderModelSummary): string | null {
   if (model.available) return null
   if (model.selection_policy === 'force_disabled') return m.provider_model_catalog_hidden_adding_models()
@@ -720,43 +645,10 @@ async function refreshModelData(operation: ProviderModelEditingOperation): Promi
   if (failure?.status === 'rejected') throw failure.reason
 }
 
-async function syncModels(id = providerId): Promise<void> {
-  const sync = onSync
-  if (sync) {
-    if (id === providerId) syncing = true
-    try {
-      const summary = await sync(id)
-      if (!summary) return
-      if (id === providerId) {
-        await modelsQuery.refetch()
-        await syncStateQuery.refetch()
-      }
-    } finally {
-      if (id === providerId) syncing = false
-    }
-    return
-  }
-  if (id === providerId) syncing = true
-  const retry = () => {
-    if (id === providerId) editing.requestLeave(() => syncModels(id))
-    else void syncModels(id)
-  }
-  try {
-    const summary = await admin.providers.syncModels(id)
-    syncToast(summary, changesSheet.reveal, retry)
-    await queryClient.invalidateQueries({ queryKey: ['provider-models', id] })
-    await queryClient.invalidateQueries({ queryKey: ['provider-model-sync-state', id] })
-  } catch (error) {
-    syncErrorToast(error, changesSheet.reveal, retry)
-    await queryClient.invalidateQueries({ queryKey: ['provider-model-sync-state', id] })
-  } finally {
-    if (id === providerId) syncing = false
-  }
-}
-
 function requestSync(): void {
-  const id = providerId
-  editing.requestLeave(() => syncModels(id))
+  editing.requestLeave(async () => {
+    await onSync(initialProviderId)
+  })
 }
 
 async function prepareManualModel(): Promise<void> {
@@ -778,16 +670,10 @@ function selectManualTemplate(templateId: string): void {
   manualTemplateId = templateId
 }
 
-async function saveModelDetail(): Promise<void> {
-  // 只改了 RPM 时不重写模型规格，避免无意义地推进规格修订号。
-  if (specificationDirty || !rpmDirty) editor?.submit()
-  if (!rpmDirty || !rpmForm) return
-  rpmSaving = true
-  try {
-    await rpmForm.save()
-  } finally {
-    rpmSaving = false
-  }
+function saveModelDetail(): void {
+  if (detailBusy) return
+  if (modelEditing.specificationDirty) editor?.submit()
+  if (modelEditing.rpmDirty) void rpmForm?.save()
 }
 
 function clearManualTemplate(): void {
@@ -864,7 +750,7 @@ function clearManualTemplate(): void {
 
 {#snippet modelAvailability(model: ProviderModelSummary, compact = false)}
   {@const reason = availabilityReason(model)}
-  {@const until = modelAllowanceUntil(model.id)}
+  {@const until = inventory.allowanceUntil(model.id)}
   <div class="flex flex-col items-start gap-1.5">
     <ModelCellEditor {providerId} {model} field="availability" {compact}>
       {#if until !== undefined && model.available}
@@ -887,10 +773,10 @@ function clearManualTemplate(): void {
         <Button
           variant="outline"
           size="xs"
-          disabled={resumingModelId !== null}
-          aria-busy={resumingModelId === model.id}
-          onclick={() => void resumeModel(model.id)}>
-          {#if resumingModelId === model.id}<Spinner data-icon="inline-start" aria-hidden="true" />{/if}
+          disabled={inventory.resumingModelId !== null}
+          aria-busy={inventory.resumingModelId === model.id}
+          onclick={() => void inventory.resumeModel(model.id)}>
+          {#if inventory.resumingModelId === model.id}<Spinner data-icon="inline-start" aria-hidden="true" />{/if}
           {m.model_allowance_resume()}
         </Button>
       </div>
@@ -899,7 +785,12 @@ function clearManualTemplate(): void {
 {/snippet}
 
 {#snippet providerModelRpmCell(context: DataTableCellContext<ProviderModelSummary>)}
-  <RpmLimit {providerId} modelId={context.row.original.id} modelName={context.row.original.name} />
+  <RpmLimit
+    {providerId}
+    modelId={context.row.original.id}
+    modelName={context.row.original.name}
+    query={rpmQuery}
+    limit={inventory.rpmLimit(context.row.original.id)} />
 {/snippet}
 
 {#snippet providerModelSourceCell(context: DataTableCellContext<ProviderModelSummary>)}
@@ -1037,7 +928,7 @@ function clearManualTemplate(): void {
                 {...props}
                 variant="ghost"
                 size="icon"
-                disabled={modelEditing.busy}
+                disabled={detailBusy}
                 aria-label={m.provider_model_catalog_model_actions()}>
                 <MoreHorizontalIcon />
               </Button>
@@ -1069,27 +960,23 @@ function clearManualTemplate(): void {
         bind:this={editor}
         detail={modelEditing.detail}
         draft={modelEditing.draft}
-        disabled={modelEditing.busy}
+        disabled={detailBusy}
         {customCurrency}
         onSave={(submission: ProviderModelSubmission) => void editing.save(submission)}
         onSelectionChange={(policy: ProviderModelSelectionPolicy) => void editing.changeSelection(policy)}
         onRestore={(fields: string[]) => editing.restore(fields)}
         saveError={modelEditing.writeError ? localizeBackendErrorMessage(modelEditing.writeError) : ''}
-        onDirtyChange={(value: boolean) => {
-          specificationDirty = value
-          editing.markDirty(value || rpmDirty)
-        }}>
+        onDirtyChange={editing.markDirty}>
         {#snippet rpm()}
-          {#key modelEditing.detail!.id}
+          {#key rpmSession}
             <RpmForm
               bind:this={rpmForm}
               {providerId}
+              query={rpmQuery}
               modelId={modelEditing.detail!.id}
-              embedded
-              onDirtyChange={(value: boolean) => {
-                rpmDirty = value
-                editing.markDirty(value || specificationDirty)
-              }} />
+              onSubmitDetail={saveModelDetail}
+              onSavingChange={(value: boolean) => (rpmSaving = value)}
+              onDirtyChange={editing.markRpmDirty} />
           {/key}
         {/snippet}
       </ProviderModelEditor>
@@ -1098,14 +985,11 @@ function clearManualTemplate(): void {
           <StatusIndicator tone="warning" label={m.provider_model_editor_unsaved()} class="me-auto" />
         {/if}
         <div class="flex gap-2">
-          <Button variant="outline" onclick={() => editing.close()} disabled={modelEditing.busy || rpmSaving}>
+          <Button variant="outline" onclick={() => editing.close()} disabled={detailBusy}>
             {m.common_cancel()}
           </Button>
-          <Button
-            onclick={saveModelDetail}
-            disabled={modelEditing.busy || rpmSaving}
-            aria-busy={modelEditing.busy || rpmSaving}>
-            {#if modelEditing.busy || rpmSaving}<Spinner data-icon="inline-start" />{/if}{m.common_save_model()}
+          <Button onclick={saveModelDetail} disabled={detailBusy} aria-busy={detailBusy}>
+            {#if detailBusy}<Spinner data-icon="inline-start" />{/if}{m.common_save_model()}
           </Button>
         </div>
       </EditorActions>
@@ -1122,10 +1006,10 @@ function clearManualTemplate(): void {
             <Switch
               id="automatic-model-sync"
               checked={syncStateQuery.data.automatic_sync}
-              disabled={preferenceSaving}
-              onCheckedChange={(value: boolean) => void saveAutomaticSync(value)} />
+              disabled={inventory.preferenceSaving}
+              onCheckedChange={(value: boolean) => void inventory.saveAutomaticSync(value)} />
             <label for="automatic-model-sync" class="font-medium">{m.model_changes_automatic()}</label>
-            {#if preferenceSaving}<Spinner />{/if}
+            {#if inventory.preferenceSaving}<Spinner />{/if}
           </div>
         {/if}
         <div class="ms-auto flex flex-wrap gap-2">
@@ -1176,9 +1060,9 @@ function clearManualTemplate(): void {
       {/if}
     </div>
 
-    {#if preferenceError}<RequestFailure
-        message={preferenceError}
-        retry={() => saveAutomaticSync(!syncStateQuery.data?.automatic_sync)} />{/if}
+    {#if inventory.preferenceError}<RequestFailure
+        message={inventory.preferenceError}
+        retry={() => inventory.saveAutomaticSync()} />{/if}
     {#if syncStateQuery.isError}<RequestFailure
         message={localizeBackendErrorMessage(syncStateQuery.error)}
         retry={() => syncStateQuery.refetch()} />{/if}
@@ -1298,7 +1182,13 @@ function clearManualTemplate(): void {
               <div class="flex min-w-0 items-center gap-1.5">
                 <dt class="shrink-0 text-xs text-muted-foreground">{m.rpm_column()}</dt>
                 <dd class="min-w-0 flex-1">
-                  <RpmLimit {providerId} modelId={model.id} modelName={model.name} compact />
+                  <RpmLimit
+                    {providerId}
+                    modelId={model.id}
+                    modelName={model.name}
+                    query={rpmQuery}
+                    limit={inventory.rpmLimit(model.id)}
+                    compact />
                 </dd>
               </div>
               <div class="col-span-2 flex min-w-0 items-center gap-1.5">

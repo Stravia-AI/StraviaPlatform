@@ -1,6 +1,7 @@
 import { SvelteSet } from 'svelte/reactivity'
 import {
   ObservationWorkspaceController,
+  type ObservationFilters,
   type ObservationWorkspaceApi,
   type ObservationWorkspaceHooks,
   type ObservationWorkspacePersistedState,
@@ -142,18 +143,8 @@ export class ObservationWorkspace {
   refreshAnchor = (focusId?: string): Promise<void> => this.#controller.refreshAnchor(focusId)
   reloadForest = (): Promise<void> => this.#controller.reloadForest()
   refreshData = (): Promise<void> => this.#controller.refreshData()
-  applyFilters = (): Promise<void> => this.#controller.applyFilters()
-  clearFilters = (): void => this.#controller.clearFilters()
-  setProviderFilter = (value: string): void => this.#controller.setProviderFilter(value)
-  setWorkerFilter = (value: string): void => this.#controller.setWorkerFilter(value)
-  setModelFilter = (value: string): void => this.#controller.setModelFilter(value)
-  setApiKeyFilter = (value: string): void => this.#controller.setApiKeyFilter(value)
-  setProjectFilter = (value: string): void => this.#controller.setProjectFilter(value)
-  setStatusFilter = (value: string): void => this.#controller.setStatusFilter(value)
-  setMinRunStop = (value: number): void => this.#controller.setMinRunStop(value)
-  setClientErrorTypeFilter = (value: ClientErrorType | 'all'): void => this.#controller.setClientErrorTypeFilter(value)
-  setUpstreamErrorOutcomeFilter = (value: UpstreamErrorOutcome | 'all'): void =>
-    this.#controller.setUpstreamErrorOutcomeFilter(value)
+  captureFilters = (): ObservationFilters => this.#controller.captureFilters()
+  applyFilters = (filters?: Partial<ObservationFilters>): Promise<void> => this.#controller.applyFilters(filters)
   tabChanged = (value: string): Promise<void> => this.#controller.tabChanged(value)
   loadNextRootBatch = (): Promise<void> => this.#controller.loadNextRootBatch()
   fitAll = (): Promise<void> => this.#controller.fitAll()

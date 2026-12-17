@@ -93,6 +93,24 @@ test.describe('Login', () => {
     }
   })
 
+  test('opening a project bookmark signed out resumes its own address after login reload', async ({ page }) => {
+    await prepareApp(page, { signedOut: true })
+    await page.route('**/api/v1/projects/team', (route) =>
+      route.fulfill({
+        json: { data: { id: 'team', name: 'Team', is_enabled: true, allow_all_models: true, model_ids: [] } },
+      }),
+    )
+    const target = '/projects/team/settings#budget'
+    await page.goto(target)
+    await expect(page).toHaveURL('/login')
+    await page.reload()
+    await page.getByLabel('Username').fill('admin')
+    await page.getByLabel('Password', { exact: true }).fill('secret')
+    await page.keyboard.press('Enter')
+    await expect(page).toHaveURL(target)
+    await expect(page.getByRole('button', { name: 'Switch project: Team' })).toBeVisible()
+  })
+
   test('keeps the login form usable and provides recovery when the server is unavailable', async ({ page }) => {
     await mockServer(page, signedOut)
     await page.route('**/api/v1/auth/login', (route) => route.fulfill({ status: 503, json: { error: 'down' } }))
@@ -195,6 +213,32 @@ test.describe('Setup', () => {
     expect(claims).toEqual(['one-time-token', 'one-time-token'])
   })
 
+  test('a delayed connection test cannot approve a different configuration', async ({ page }) => {
+    await mockServer(page, authorized)
+    const release = Promise.withResolvers<void>()
+    const started = Promise.withResolvers<void>()
+    await page.route('**/api/v1/setup/test', async (route) => {
+      started.resolve()
+      await release.promise
+      await route.fulfill({ status: 204 })
+    })
+    await page.goto('/setup')
+    await page.locator('#database-backend').click()
+    await page.getByRole('option', { name: 'PostgreSQL' }).click()
+    const url = page.locator('#postgres-url')
+    await url.fill('postgresql://db/first')
+    const check = page.getByRole('button', { name: 'Test connection', exact: true })
+    await check.click()
+    await started.promise
+    await url.fill('postgresql://db/second')
+    release.resolve()
+    await expect(check).toBeEnabled()
+    await expect(page.getByRole('button', { name: 'Complete setup', exact: true })).toBeDisabled()
+    await expect(page.getByText('Database connection succeeded. You can complete setup.')).toHaveCount(0)
+    await check.click()
+    await expect(page.getByText('Database connection succeeded. You can complete setup.')).toBeVisible()
+  })
+
   test('submits database, pool and administrator values as one draft after a fresh connection test', async ({
     page,
   }) => {
@@ -258,6 +302,11 @@ test.describe('Setup', () => {
     await page.locator('#min-connections').fill('0')
     const invalid = page.getByText('Connection pool values must be whole numbers greater than 0.', { exact: true })
     await expect(invalid).toBeVisible()
+    await expect(page.locator('#min-connections')).toHaveAccessibleDescription(
+      'Connection pool values must be whole numbers greater than 0.',
+    )
+    await expect(page.locator('#min-connections')).toHaveAttribute('aria-invalid', 'true')
+    await expect(page.locator('#postgres-url')).toHaveAttribute('aria-invalid', 'false')
     await expect(page.getByRole('button', { name: 'Test connection', exact: true })).toBeDisabled()
     await advanced.click()
     await expect(invalid).toBeVisible()

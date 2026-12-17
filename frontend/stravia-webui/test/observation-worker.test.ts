@@ -8,7 +8,11 @@ import {
   resolveExecutionBackend,
   shouldShowWorkerFilter,
 } from '../src/lib/observation-worker'
-import { ObservationWorkspaceController, type ObservationWorkspaceApi } from '../src/lib/observation-workspace'
+import {
+  clearedObservationFilters,
+  ObservationWorkspaceController,
+  type ObservationWorkspaceApi,
+} from '../src/lib/observation-workspace'
 import * as m from '../src/lib/paraglide/messages.js'
 import type { ForestQuery, InteractionDetail, ObservationEvent, RunDetail } from '../src/lib/types/observation'
 
@@ -347,8 +351,7 @@ describe('observation timeline, activities, and event summary worker integration
     await controller.tabChanged('upstream-errors')
     expect(upstreamQueries.at(-1)?.worker).toBe('w-gpu-1')
 
-    controller.clearFilters()
-    await controller.applyFilters()
+    await controller.applyFilters(clearedObservationFilters())
     expect(upstreamQueries.at(-1)?.worker).toBeUndefined()
     expect(latestSnapshot).toEqual({ workerFilter: 'all', activeFilterCount: 0 })
     controller.dispose()

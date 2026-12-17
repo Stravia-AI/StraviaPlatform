@@ -18,6 +18,7 @@ function modelLogo(modelId: string) {
 </script>
 
 <script lang="ts">
+import './provider-mark.css'
 let { modelId }: { modelId: string } = $props()
 const src = $derived(modelLogo(modelId))
 let failed = $state<string>()

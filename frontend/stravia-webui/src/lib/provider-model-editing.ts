@@ -41,6 +41,9 @@ export interface ProviderModelEditingSnapshot {
   loading: boolean
   preparing: boolean
   busy: boolean
+  /** The detail footer saves two independent resources; only successful writes clear their section. */
+  specificationDirty: boolean
+  rpmDirty: boolean
   dirty: boolean
   discardOpen: boolean
   deleteOpen: boolean
@@ -68,6 +71,8 @@ export class ProviderModelEditingController {
     loading: false,
     preparing: false,
     busy: false,
+    specificationDirty: false,
+    rpmDirty: false,
     dirty: false,
     discardOpen: false,
     deleteOpen: false,
@@ -78,7 +83,7 @@ export class ProviderModelEditingController {
   #epoch = 0
   #disposed = false
   #discarding = false
-  #pending: (() => void | Promise<void>) | undefined
+  #pending: { action: () => void | Promise<void>; specificationOnly: boolean } | undefined
   #refreshOperation: ProviderModelEditingOperation | undefined
   #templateId: string | undefined
 
@@ -91,6 +96,7 @@ export class ProviderModelEditingController {
   #patch(patch: Partial<ProviderModelEditingSnapshot>): void {
     if (this.#disposed) return
     this.#state = { ...this.#state, ...patch }
+    this.#state.dirty = this.#state.specificationDirty || this.#state.rpmDirty
     this.#deps.onSnapshot?.(this.#state)
   }
   #current(epoch: number): boolean {
@@ -109,7 +115,8 @@ export class ProviderModelEditingController {
       drawerOpen: false,
       loading: false,
       preparing: false,
-      dirty: false,
+      specificationDirty: false,
+      rpmDirty: false,
       discardOpen: false,
       deleteOpen: false,
       readError: undefined,
@@ -131,10 +138,14 @@ export class ProviderModelEditingController {
       if (!this.#disposed) this.#deps.onError(error, 'navigation')
     }
   }
+  /** Ask once before leaving either dirty section. */
   requestLeave(action: () => void | Promise<void>): void {
-    if (this.#disposed || this.#state.busy || this.#discarding) return
-    if (this.#state.dirty) {
-      if (!this.#pending) this.#pending = action
+    this.#requestDiscard(action, false)
+  }
+  #requestDiscard(action: () => void | Promise<void>, specificationOnly: boolean): void {
+    if (this.#disposed || this.#state.busy || this.#discarding || this.#pending) return
+    if (specificationOnly ? this.#state.specificationDirty : this.#state.dirty) {
+      this.#pending = { action, specificationOnly }
       this.#patch({ discardOpen: true })
     } else void this.#action(action)
   }
@@ -145,12 +156,13 @@ export class ProviderModelEditingController {
   }
   async confirmDiscard(): Promise<void> {
     if (this.#disposed || this.#state.busy || this.#discarding || !this.#pending) return
-    const action = this.#pending
+    const { action, specificationOnly } = this.#pending
     this.#pending = undefined
     this.#discarding = true
     const detail = this.#state.detail
     this.#patch({
-      dirty: false,
+      specificationDirty: false,
+      rpmDirty: specificationOnly && this.#state.rpmDirty,
       discardOpen: false,
       writeError: undefined,
       detail: detail ? { ...detail, metadata: structuredClone(detail.metadata) } : undefined,
@@ -165,8 +177,14 @@ export class ProviderModelEditingController {
     }
     if (!this.#disposed) await this.#action(action)
   }
-  markDirty(dirty: boolean): void {
-    if (!this.#state.busy && !this.#state.preparing && !this.#discarding && this.#state.detail) this.#patch({ dirty })
+  /** Update the specification draft while its editor is unlocked. */
+  markDirty(specificationDirty: boolean): void {
+    if (!this.#state.busy && !this.#state.preparing && !this.#discarding && this.#state.detail)
+      this.#patch({ specificationDirty })
+  }
+  /** An RPM save can finish while a concurrent specification save is refreshing. */
+  markRpmDirty(rpmDirty: boolean): void {
+    if (!this.#discarding && this.#state.detail) this.#patch({ rpmDirty })
   }
   async select(providerId: string, modelId: string): Promise<void> {
     if (this.#disposed || this.#state.busy || this.#discarding) return
@@ -317,7 +335,12 @@ export class ProviderModelEditingController {
                   revision: saved.revision,
                 },
               }
-            : { detail: saved, draft: false, dirty: false, drawerOpen: draft ? false : this.#state.drawerOpen },
+            : {
+                detail: saved,
+                draft: false,
+                specificationDirty: false,
+                drawerOpen: draft ? false : this.#state.drawerOpen,
+              },
         )
       this.#deps.onSuccess(operation)
       await this.#refresh(operation)
@@ -344,10 +367,12 @@ export class ProviderModelEditingController {
   }
   restore(fields: string[]): void {
     if (this.#state.draft || fields.length === 0) return
-    this.requestLeave(() =>
-      this.#write('restore', (providerId, detail) =>
-        this.#deps.api.restoreModelSync(providerId, detail.id, fields, detail.revision),
-      ),
+    this.#requestDiscard(
+      () =>
+        this.#write('restore', (providerId, detail) =>
+          this.#deps.api.restoreModelSync(providerId, detail.id, fields, detail.revision),
+        ),
+      true,
     )
   }
   requestDelete(): void {

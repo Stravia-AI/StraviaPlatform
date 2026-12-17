@@ -296,6 +296,187 @@ test('Tab keeps worker notes and policy controls above unsaved actions', async (
     const field = (await control.boundingBox())!
     expect(field.y + field.height, id).toBeLessThanOrEqual((await actions.boundingBox())!.y)
   }
+  const tasks = page.locator('#worker-policy-max-tasks')
+  await tasks.fill('0')
+  await expect(tasks).toHaveAttribute('aria-invalid', 'true')
+  await expect(tasks).toHaveAccessibleDescription(/.+/)
+  await tasks.fill('2')
+  await expect(tasks).toHaveAttribute('aria-invalid', 'false')
+})
+
+test('changing hub while resolving invalidates late results even after returning to the same source', async ({
+  page,
+}) => {
+  await openWorkers(page)
+  const gate = Promise.withResolvers<void>()
+  const sources: string[] = []
+  await page.route('**/workers/edge-a/models/hub-resolve', async (route) => {
+    const { hub } = route.request().postDataJSON()
+    sources.push(hub)
+    const first = sources.length === 1
+    if (first) await gate.promise
+    const repo = {
+      hub,
+      repo_id: first ? 'old/result' : 'new/result',
+      license_class: 'unclear',
+      variants: [],
+      files: [],
+    }
+    await route.fulfill({ json: { data: { repos: [repo] } } })
+  })
+  await page.goto('/admin/workers/edge-a?view=models&tab=hub')
+  await page.getByLabel('仓库 ID', { exact: true }).fill('audio')
+  const resolve = page.getByRole('button', { name: '解析仓库' })
+  const firstRequest = page.waitForRequest('**/workers/edge-a/models/hub-resolve')
+  await resolve.click()
+  await expect.poll(() => sources).toEqual(['modelscope'])
+  await page.getByRole('radio', { name: 'Hugging Face' }).click()
+  await page.getByRole('radio', { name: 'ModelScope' }).click()
+  await resolve.click()
+  await expect(page.getByRole('heading', { name: 'new/result' })).toBeVisible()
+  gate.resolve()
+  // A browser may abort the request or complete its intercepted response. Neither may replace the active result.
+  const late = await (await firstRequest).response()
+  if (late) await late.finished()
+  await expect(page.getByRole('heading', { name: 'new/result' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'old/result' })).toHaveCount(0)
+  await page.getByRole('radio', { name: 'Hugging Face' }).click()
+  await expect(page.getByRole('heading', { name: 'new/result' })).toHaveCount(0)
+  expect(sources).toEqual(['modelscope', 'modelscope'])
+})
+
+test('a cancelled storage preview cannot unlock or replace the next scan, and cleanup can retry', async ({ page }) => {
+  await openWorkers(page)
+  const first = Promise.withResolvers<void>()
+  const second = Promise.withResolvers<void>()
+  let scans = 0
+  let cleanups = 0
+  const path = '**/workers/edge-a/storage/gc'
+  await page.route(path, async (route) => {
+    const { dry_run } = route.request().postDataJSON()
+    if (dry_run) {
+      const current = ++scans
+      await (current === 1 ? first : second).promise
+      await route.fulfill({
+        json: { data: { reclaimed_bytes: 120, removed_blob_count: current * 11, removed_staging_dirs: 0 } },
+      })
+    } else if (++cleanups === 1) {
+      await route.fulfill({ json: { data: { error: { message: 'Cleanup unavailable' } } } })
+    } else
+      await route.fulfill({ json: { data: { reclaimed_bytes: 120, removed_blob_count: 22, removed_staging_dirs: 0 } } })
+  })
+  await page.goto('/admin/workers/edge-a?view=models')
+  const open = page.getByRole('button', { name: '存储清理' })
+  const dialog = page.getByRole('alertdialog')
+  const run = dialog.getByRole('button', { name: '立即清理' })
+  await open.click()
+  await expect.poll(() => scans).toBe(1)
+  await page.keyboard.press('Escape')
+  await open.click()
+  await expect.poll(() => scans).toBe(2)
+  const late = page.waitForResponse(path)
+  first.resolve()
+  await (await late).finished()
+  await expect(run).toBeDisabled()
+  second.resolve()
+  await expect(dialog.getByText('22', { exact: true })).toBeVisible()
+  await run.click()
+  await expect(dialog.getByRole('alert')).toHaveText('Cleanup unavailable')
+  await expect(dialog.getByText('22', { exact: true })).toBeVisible()
+  await run.click()
+  await expect(dialog).toHaveCount(0)
+  expect(cleanups).toBe(2)
+})
+
+test('hub keeps custom model IDs through file selection and memory/license confirmations', async ({ page }) => {
+  await openWorkers(page)
+  const variants = ['model.gguf', 'voices.json'].map((filename) => ({
+    filename,
+    size_bytes: 1024,
+    checksum: { kind: 'sha256', sha256: 'a'.repeat(64) },
+    hardware_fit: { tier: 'insufficient_memory', estimated_vram_bytes: 8192, available_memory_bytes: 4096 },
+  }))
+  const repo = {
+    hub: 'modelscope',
+    repo_id: 'org/repo',
+    license_class: 'non_commercial',
+    files: [],
+    variants,
+    model_source_key: 'modelscope:org/repo@main',
+    license_id: 'cc-by-nc-4.0',
+  }
+  await page.route('**/workers/edge-a/models/hub-resolve', (route) =>
+    route.fulfill({ json: { data: { repos: [repo] } } }),
+  )
+  const attempts: unknown[] = []
+  const licenses: unknown[] = []
+  const permission = Promise.withResolvers<void>()
+  await page.route('**/workers/edge-a/models/license-acceptances', async (route) => {
+    licenses.push(route.request().postDataJSON())
+    await permission.promise
+    await route.fulfill({ json: { data: {} } })
+  })
+  await page.route('**/workers/edge-a/model-downloads', async (route) => {
+    if (route.request().method() !== 'POST') return route.fallback()
+    attempts.push(route.request().postDataJSON())
+    if (attempts.length === 1)
+      return route.fulfill({
+        status: 412,
+        json: {
+          code: 'license_acceptance_required',
+          error: 'License required',
+          params: {
+            model_source_key: repo.model_source_key,
+            license_id: repo.license_id,
+            license_class: repo.license_class,
+          },
+        },
+      })
+    if (attempts.length === 2) return route.fulfill({ status: 400, json: { error: 'Queue unavailable' } })
+    await route.fulfill({
+      json: {
+        data: {
+          id: 'job-a',
+          worker_id: local.id,
+          engine_id: 'audio.cpp',
+          worker_model_id: 'custom-a',
+          status: 'queued',
+          updated_at: 1700000000000,
+          downloaded_bytes: 0,
+          total_bytes: 2048,
+        },
+      },
+    })
+  })
+  await page.goto('/admin/workers/edge-a?view=models&tab=hub')
+  await page.getByLabel('仓库 ID', { exact: true }).fill('org/repo')
+  await page.getByRole('button', { name: '解析仓库' }).click()
+  const id = page.getByLabel('节点模型 ID', { exact: true })
+  await id.fill('custom-a')
+  await page.getByRole('checkbox', { name: /voices.json/ }).click()
+  await expect(id).toHaveValue('custom-a')
+  await page.getByRole('button', { name: '下载所选文件' }).click()
+  expect(attempts).toHaveLength(0)
+  await page.getByRole('button', { name: '仍要下载' }).click()
+  const license = page.getByRole('dialog', { name: '确认模型许可协议' })
+  await license.getByRole('checkbox').click()
+  const accept = license.getByRole('button', { name: '同意并下载' })
+  await accept.click()
+  await expect.poll(() => licenses.length).toBe(1)
+  await page.keyboard.press('Escape')
+  await expect(accept).toBeDisabled()
+  permission.resolve()
+  await expect(license.getByRole('alert').filter({ hasText: 'Queue unavailable' })).toBeVisible()
+  await accept.click()
+  await expect(page.getByRole('tab', { name: /下载队列/ })).toHaveAttribute('aria-selected', 'true')
+  expect(licenses).toEqual([{ model_source_key: repo.model_source_key, license_id: repo.license_id }])
+  expect(attempts).toHaveLength(3)
+  expect(attempts[0]).toMatchObject({
+    worker_model_id: 'custom-a',
+    files: [{ file_key: 'model.gguf' }, { file_key: 'voices.json' }],
+  })
+  expect(attempts[1]).toEqual(attempts[0])
+  expect(attempts[2]).toEqual(attempts[0])
 })
 
 test('empty worker registry offers enrollment, not search recovery', async ({ page }) => {

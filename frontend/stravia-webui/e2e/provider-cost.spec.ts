@@ -214,6 +214,7 @@ test('an invalid subscription price blocks saving and names the problem', async 
   await expect(sheet.getByText('Enter an amount of 0 or more.')).toBeVisible()
   expect(posts).toEqual([])
 
+  await expect(price).toHaveAccessibleDescription('Enter an amount of 0 or more.')
   await price.fill('10')
   await expect(sheet.getByText('Enter an amount of 0 or more.')).toHaveCount(0)
 })
@@ -315,6 +316,11 @@ test('a detected priced subscription is adopted through the Sheet, never written
   const sheet = page.getByRole('dialog', { name: 'Edit cost basis' })
   await expect(sheet.getByRole('radio', { name: 'Subscription-based' })).toHaveAttribute('aria-checked', 'true')
   await expect(sheet.getByLabel('Subscription price')).toHaveValue('100')
+  await expect(sheet.getByRole('radio', { name: 'Subscription-based' })).toBeFocused()
+  await page.keyboard.press('Escape')
+  await expect(sheet).toBeHidden()
+  await expect(page.getByRole('alertdialog')).toHaveCount(0)
+  await banner.getByRole('button', { name: 'Adopt' }).click()
   expect(posts).toEqual([])
   await sheet.getByRole('button', { name: 'Save', exact: true }).click()
 

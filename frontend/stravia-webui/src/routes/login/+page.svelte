@@ -1,6 +1,7 @@
 <script lang="ts">
 import RoutePage from '#lib/components/route-page.svelte'
 import { goto } from '$app/navigation'
+import { page } from '$app/state'
 import { resolve } from '$app/paths'
 import { useQueryClient } from '@tanstack/svelte-query'
 import { adminIdentityQuery } from '#lib/admin-client.js'
@@ -34,7 +35,7 @@ const error = $derived(
 
 async function submit(): Promise<void> {
   const submittedUsername = username.trim()
-  if (!submittedUsername || !password) return
+  if (submitting || !submittedUsername || !password) return
 
   submitting = true
   errorKind = undefined
@@ -42,7 +43,7 @@ async function submit(): Promise<void> {
     const session = await login(submittedUsername, password)
     queryClient.setQueryData(adminIdentityQuery.queryKey, { username: session.username })
     await personalSettings.refresh()
-    await goto(resolve('/'), { replace: true })
+    await goto(resolve(page.state.projectReturn ?? '/'), { replace: true })
   } catch (cause) {
     const status = (cause as { status?: number }).status
     errorKind = status === 400 || status === 401 ? 'invalid' : 'unavailable'
@@ -86,6 +87,8 @@ async function submit(): Promise<void> {
               bind:ref={usernameInput}
               bind:value={username}
               autocomplete="username"
+              readonly={submitting}
+              aria-describedby={error ? 'login-password-error' : undefined}
               aria-invalid={error ? true : undefined}
               autofocus />
           </Field.Field>
@@ -95,6 +98,7 @@ async function submit(): Promise<void> {
               id="admin-password"
               bind:value={password}
               autocomplete="current-password"
+              readonly={submitting}
               showLabel={m.login_show_password()}
               hideLabel={m.login_hide_password()}
               aria-describedby={error ? 'login-password-error' : undefined}

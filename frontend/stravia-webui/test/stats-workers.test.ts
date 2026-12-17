@@ -22,7 +22,18 @@ describe('stats workers progressive visibility', () => {
   })
 })
 
-describe('mutually exclusive stats cross-filtering across providers, api keys, and workers', () => {
+describe('mutually exclusive stats cross-filtering', () => {
+  test('project bookmarks survive empty traffic and inactive table updates until explicitly deselected', () => {
+    let state = toggleStatsSelection(clearStatsSelection(), 'apiKeys', 'key-a', true)
+    state = applyStatsSelectionChange(state, 'projects', { quiet: true, active: true })
+    state = applyStatsSelectionChange(state, 'apiKeys', {})
+    expect(deriveStatsFilter(state, { apiKeyIds: [] })).toEqual({ project_ids: ['active', 'quiet'] })
+    state = toggleStatsSelection(state, 'projects', 'active', false)
+    expect(deriveStatsFilter(state, {})).toEqual({ project_ids: ['quiet'] })
+    state = toggleStatsSelection(state, 'projects', 'quiet', false)
+    expect(deriveStatsFilter(state, {})).toBeUndefined()
+  })
+
   test('selecting a worker clears previously selected providers or api keys', () => {
     let state = clearStatsSelection()
     state = toggleStatsSelection(state, 'providers', 'prov-openai', true)

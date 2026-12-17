@@ -16,7 +16,7 @@ import ProxySelect from '#lib/components/proxy-select.svelte'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import SearchCombobox from '#lib/components/search-combobox.svelte'
 import SettingRow from '#lib/components/setting-row.svelte'
-import SettingsSheet from '#lib/components/settings/settings-sheet.svelte'
+import FormSheet from '#lib/components/form-sheet.svelte'
 import StatusIndicator from '#lib/components/status-indicator.svelte'
 import * as Alert from '#lib/components/ui/alert/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
@@ -413,7 +413,7 @@ async function selectFetchProxyMode(nextMode: string): Promise<void> {
   </section>
 </RoutePage>
 
-<SettingsSheet
+<FormSheet
   bind:open={clearOpen}
   title={m.web_search_unlink_external_route()}
   submitLabel={m.web_search_unlink_route_submit()}
@@ -424,4 +424,4 @@ async function selectFetchProxyMode(nextMode: string): Promise<void> {
   draft={() => null}
   onsubmit={unlinkRoute}>
   <SettingRow title={m.web_search_external_route()} value={clearSummary} layout="inline" />
-</SettingsSheet>
+</FormSheet>

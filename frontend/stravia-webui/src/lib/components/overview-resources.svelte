@@ -5,6 +5,8 @@ import ArrowUpRightIcon from '@lucide/svelte/icons/arrow-up-right'
 import { admin } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import RequestFailure from '#lib/components/request-failure.svelte'
+import StatusIndicator from '#lib/components/status-indicator.svelte'
+import * as Item from '#lib/components/ui/item/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
 import { Skeleton } from '#lib/components/ui/skeleton/index.js'
 import { Spinner } from '#lib/components/ui/spinner/index.js'
@@ -91,10 +93,10 @@ const diskServiceText = $derived(formatRateBps(diskTotalBps(current, 'service'),
 )}
   <div
     class="grid grid-cols-[minmax(4.25rem,0.9fr)_minmax(4.5rem,1fr)_minmax(4.5rem,1fr)] items-center gap-x-3 py-2.5 @min-[23rem]/resources:grid-cols-[minmax(4.25rem,0.9fr)_minmax(4.75rem,1fr)_minmax(4.75rem,1fr)_minmax(4.75rem,1.25fr)]">
-    <span class="truncate text-sm text-foreground">{label}</span>
+    <span class="wrap-anywhere text-sm text-foreground">{label}</span>
     <span
       class={[
-        'truncate font-technical text-sm font-medium tabular-nums',
+        'wrap-anywhere font-technical text-sm font-medium tabular-nums',
         hostValue === '—' ? 'text-muted-foreground' : 'text-foreground',
       ]}
       title={hostValue}>
@@ -102,7 +104,7 @@ const diskServiceText = $derived(formatRateBps(diskTotalBps(current, 'service'),
     </span>
     <span
       class={[
-        'truncate font-technical text-sm font-medium tabular-nums',
+        'wrap-anywhere font-technical text-sm font-medium tabular-nums',
         serviceValue === '—' ? 'text-muted-foreground' : 'text-foreground',
       ]}
       title={serviceValue}>
@@ -126,33 +128,31 @@ const diskServiceText = $derived(formatRateBps(diskTotalBps(current, 'service'),
 <section
   class="route-section @container/resources flex min-w-0 flex-col gap-3"
   aria-label={m.runtime_resources_title()}>
-  <div class="flex flex-wrap items-start justify-between gap-x-3 gap-y-1">
-    <div class="min-w-0">
+  <Item.Root size="xs" class="items-start justify-between gap-x-3 gap-y-1 border-0 p-0">
+    <Item.Content class="basis-48">
       <h2 class="route-section-title">{m.runtime_resources_title()}</h2>
-      {#if metaLine}
-        <p class="mt-0.5 truncate font-technical text-xs text-muted-foreground" title={metaLine}>{metaLine}</p>
-      {/if}
-    </div>
-    <div class="flex shrink-0 items-center gap-1.5 pt-0.5 text-xs text-muted-foreground">
-      {#if liveQuery.error && snapshot}
-        <span class="size-1.5 shrink-0 rounded-full bg-warning" aria-hidden="true"></span>
-        <span class="text-destructive">{m.runtime_resources_refresh_failed()}</span>
-        <Button
-          type="button"
-          variant="ghost"
-          size="xs"
-          class="h-5 px-1.5"
-          disabled={liveQuery.isFetching}
-          onclick={() => void liveQuery.refetch()}>
-          {#if liveQuery.isFetching}<Spinner data-icon="inline-start" />{/if}
-          {m.common_retry()}
-        </Button>
-      {:else if snapshot}
-        <span class="size-1.5 shrink-0 rounded-full bg-success" aria-hidden="true"></span>
-        <span>{m.runtime_resources_live_interval()}</span>
-      {/if}
-    </div>
-  </div>
+      {#if metaLine}<Item.Description class="mt-0.5 font-technical">{metaLine}</Item.Description>{/if}
+    </Item.Content>
+    {#if snapshot}
+      <Item.Actions class="gap-1.5">
+        {#if liveQuery.error}
+          <StatusIndicator compact tone="warning" label={m.runtime_resources_refresh_failed()} />
+          <Button
+            type="button"
+            variant="ghost"
+            size="xs"
+            class="h-5 px-1.5"
+            disabled={liveQuery.isFetching}
+            onclick={() => void liveQuery.refetch()}>
+            {#if liveQuery.isFetching}<Spinner data-icon="inline-start" />{/if}
+            {m.common_retry()}
+          </Button>
+        {:else}
+          <StatusIndicator compact tone="healthy" label={m.runtime_resources_live_interval()} />
+        {/if}
+      </Item.Actions>
+    {/if}
+  </Item.Root>
 
   {#if liveQuery.error && !snapshot}
     <RequestFailure
@@ -169,15 +169,6 @@ const diskServiceText = $derived(formatRateBps(diskTotalBps(current, 'service'),
   {:else if snapshot === null}
     <div class="flex flex-col gap-3 border-t border-border/60 pt-3">
       <p class="text-sm text-muted-foreground">{m.runtime_resources_warming_up()}</p>
-      <div class="flex justify-end">
-        <button
-          type="button"
-          class="inline-flex items-center gap-1 rounded-sm text-xs font-medium text-muted-foreground transition-colors hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-          onclick={() => (detailOpen = true)}>
-          <span>{m.runtime_resources_view_detail()}</span>
-          <ArrowUpRightIcon class="size-3.5" />
-        </button>
-      </div>
     </div>
   {:else if snapshot}
     <div class="min-w-0">
@@ -218,19 +209,16 @@ const diskServiceText = $derived(formatRateBps(diskTotalBps(current, 'service'),
           1_000,
         )}
       </div>
-
-      <div
-        class="mt-1 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-t border-border/50 pt-2.5 text-xs text-muted-foreground">
-        <span class="truncate">{uptimeText ?? ''}</span>
-        <button
-          type="button"
-          class="ms-auto inline-flex items-center gap-1 rounded-sm font-medium text-muted-foreground transition-colors hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-          onclick={() => (detailOpen = true)}>
-          <span>{m.runtime_resources_view_detail()}</span>
-          <ArrowUpRightIcon class="size-3.5" />
-        </button>
-      </div>
     </div>
+  {/if}
+  {#if snapshot || (snapshot === null && !liveQuery.error)}
+    <Item.Footer class="flex-wrap border-t border-border/50 pt-2 text-xs text-muted-foreground">
+      {#if uptimeText}<span>{uptimeText}</span>{/if}
+      <Button variant="link" size="xs" class="ms-auto px-0" onclick={() => (detailOpen = true)}>
+        {m.runtime_resources_view_detail()}
+        <ArrowUpRightIcon data-icon="inline-end" />
+      </Button>
+    </Item.Footer>
   {/if}
 </section>
 

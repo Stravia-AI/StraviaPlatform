@@ -47,7 +47,8 @@ let editor = $state<{ submit: () => void }>()
 <Sheet.Root bind:open={() => open, onOpenChange}>
   <Sheet.Content
     side="right"
-    class="provider-model-drawer w-full! max-w-none! gap-0 overflow-hidden p-0 sm:max-w-[960px]!"
+    width="960px"
+    class="provider-model-drawer"
     locked={saving}
     closeLabel={m.provider_model_catalog_close_model_editor()}>
     {#if detail}
@@ -80,7 +81,7 @@ let editor = $state<{ submit: () => void }>()
             {onDirtyChange} />
         {/if}
       </div>
-      <Sheet.Footer class="route-overlay-footer">
+      <Sheet.Footer>
         <Button variant="outline" onclick={onClose} disabled={saving}>{m.common_cancel()}</Button>
         <Button onclick={() => editor?.submit()} disabled={saving}>
           {#if saving}<Spinner data-icon="inline-start" />{/if}

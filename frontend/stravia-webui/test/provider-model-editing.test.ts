@@ -244,6 +244,28 @@ describe('provider model editing', () => {
     expect(writes[1]).toEqual(['provider', 'A', { name: 'unsaved specification' }, 2])
   })
 
+  test('saving one section does not clear the other section’s unsaved changes', async () => {
+    const { controller } = harness()
+    await controller.select('provider', 'A')
+    controller.markDirty(true)
+    controller.markRpmDirty(true)
+    await controller.save({ kind: 'update', changes: { name: 'Saved' } })
+    controller.close()
+    expect(controller.snapshot.discardOpen).toBe(true)
+    controller.keepEditing()
+    controller.markRpmDirty(false)
+    expect(controller.snapshot.dirty).toBe(false)
+
+    controller.markDirty(true)
+    controller.markRpmDirty(true)
+    controller.markRpmDirty(false)
+    controller.close()
+    expect(controller.snapshot.discardOpen).toBe(true)
+    await controller.confirmDiscard()
+    await controller.select('provider', 'B')
+    expect(controller.snapshot.dirty).toBe(false)
+  })
+
   test('write failure retains confirmed detail and dirty state', async () => {
     const failure = new Error('conflict')
     const { controller, errors, refreshes } = harness({}, { updateModel: () => Promise.reject(failure) })

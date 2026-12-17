@@ -807,8 +807,15 @@ export const admin = {
           'GET',
           `/workers/${encodeURIComponent(workerId)}/models/discover${queryString(query)}`,
         ),
-      hubResolve: (workerId: string, req: HubResolveApiRequest) =>
-        request<HubResolveApiResponse>('POST', `/workers/${encodeURIComponent(workerId)}/models/hub-resolve`, req),
+      /** Resolve a hub search for the selected worker; reject on abort or API failure. */
+      hubResolve: (workerId: string, req: HubResolveApiRequest, signal: AbortSignal) =>
+        request<HubResolveApiResponse>(
+          'POST',
+          `/workers/${encodeURIComponent(workerId)}/models/hub-resolve`,
+          req,
+          true,
+          signal,
+        ),
       card: (workerId: string, req: ModelCardApiRequest) =>
         request<ModelCardApiResponse>('POST', `/workers/${encodeURIComponent(workerId)}/models/card`, req),
       acceptLicense: (workerId: string, req: RecordLicenseAcceptanceRequest) =>

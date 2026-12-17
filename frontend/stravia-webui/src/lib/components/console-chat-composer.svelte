@@ -4,6 +4,7 @@ import KeyRoundIcon from '@lucide/svelte/icons/key-round'
 import XIcon from '@lucide/svelte/icons/x'
 import SendIcon from '@lucide/svelte/icons/arrow-up'
 import StopIcon from '@lucide/svelte/icons/square'
+import { getAbortSignal } from 'svelte'
 import { getConsoleChat } from '#lib/console-chat.svelte.js'
 import type { ConsoleImageAttachment } from '#lib/console-chat-types.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
@@ -34,25 +35,26 @@ const conversation = $derived(snapshot.currentConversation)
 const generating = $derived(Boolean(conversation && snapshot.generations[conversation.id]))
 const incompatible = $derived((images.length > 0 || snapshot.historyHasImages) && !snapshot.modelSupportsImages)
 let fileInput = $state<HTMLInputElement | null>(null)
-let reading = $state(false)
-let imageError = $state('')
-let dragging = $state(false)
-let draftEpoch = 0
-let previousId: string | null = null
-$effect(() => {
-  const id = snapshot.currentConversationId
-  if (id !== previousId) {
-    previousId = id
-    draftEpoch++
-    imageError = ''
-    dragging = false
-  }
+class AttachmentDraft {
+  reading = $state(false)
+  dragging = $state(false)
+  error = $state('')
+  readonly signal = getAbortSignal()
+}
+// A streaming snapshot is replaced for every chunk, but only a new conversation should cancel a file read.
+const draftId = $derived(snapshot.currentConversationId)
+const attachments = $derived.by(() => {
+  void draftId
+  return new AttachmentDraft()
 })
-function readImage(file: File): Promise<ConsoleImageAttachment> {
+function readImage(file: File, signal: AbortSignal): Promise<ConsoleImageAttachment> {
   if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type))
     throw new Error(m.console_chat_image_attachment_invalid())
   return new Promise((resolve, reject) => {
     const reader = new FileReader()
+    const abort = () => reader.abort()
+    signal.addEventListener('abort', abort, { once: true })
+    reader.onloadend = () => signal.removeEventListener('abort', abort)
     reader.onerror = () => reject(reader.error ?? new Error(m.console_chat_image_read_error()))
     reader.onabort = () => reject(new Error(m.console_chat_image_read_error()))
     reader.onload = () => {
@@ -72,18 +74,17 @@ function readImage(file: File): Promise<ConsoleImageAttachment> {
   })
 }
 async function addFiles(files: File[]) {
-  if (!files.length || reading) return
-  imageError = ''
-  reading = true
-  const epoch = draftEpoch
+  const draft = attachments
+  if (!files.length || draft.reading) return
+  draft.error = ''
+  draft.reading = true
   try {
-    const added = await Promise.all(files.map(readImage))
-    if (epoch === draftEpoch) images = [...images, ...added]
+    const added = await Promise.all(files.map((file) => readImage(file, draft.signal)))
+    if (!draft.signal.aborted) images = [...images, ...added]
   } catch (cause) {
-    if (epoch === draftEpoch) imageError = localizeBackendErrorMessage(cause)
+    if (!draft.signal.aborted) draft.error = localizeBackendErrorMessage(cause)
   } finally {
-    reading = false
-    if (fileInput) fileInput.value = ''
+    draft.reading = false
   }
 }
 function paste(event: ClipboardEvent) {
@@ -95,7 +96,7 @@ function paste(event: ClipboardEvent) {
 }
 function drop(event: DragEvent) {
   event.preventDefault()
-  dragging = false
+  attachments.dragging = false
   void addFiles(Array.from(event.dataTransfer?.files ?? []))
 }
 </script>
@@ -131,20 +132,20 @@ function drop(event: DragEvent) {
   <form
     class={[
       'relative flex min-w-0 flex-col gap-2 rounded-xl border bg-card px-3 pt-3 pb-2 shadow-[0_-6px_20px_-10px_rgb(0_0_0/0.16)] transition-[border-color,box-shadow] duration-[140ms] dark:shadow-[0_-6px_20px_-10px_rgb(0_0_0/0.7)] focus-within:border-ring focus-within:ring-3 focus-within:ring-ring/50',
-      dragging && 'outline-2 outline-primary',
+      attachments.dragging && 'outline-2 outline-primary',
     ]}
     onsubmit={(event) => {
       event.preventDefault()
-      if (!incompatible && !reading) void onsend()
+      if (!incompatible && !attachments.reading) void onsend()
     }}
     ondragover={(event) => {
       if (event.dataTransfer?.types.includes('Files')) {
         event.preventDefault()
-        dragging = true
+        attachments.dragging = true
       }
     }}
     ondragleave={(event) => {
-      if (!event.currentTarget.contains(event.relatedTarget as Node | null)) dragging = false
+      if (!event.currentTarget.contains(event.relatedTarget as Node | null)) attachments.dragging = false
     }}
     ondrop={drop}>
     <Field.FieldGroup>
@@ -165,7 +166,7 @@ function drop(event: DragEvent) {
               const input = event.currentTarget as HTMLTextAreaElement
               input.setRangeText('\n', input.selectionStart, input.selectionEnd, 'end')
               input.dispatchEvent(new Event('input', { bubbles: true }))
-            } else if (!event.repeat && !generating && !incompatible && !reading) {
+            } else if (!event.repeat && !generating && !incompatible && !attachments.reading) {
               void onsend()
             }
           }} />
@@ -190,7 +191,7 @@ function drop(event: DragEvent) {
         {/each}
       </ul>
     {/if}
-    {#if imageError}<p role="alert" class="text-sm text-destructive">{imageError}</p>{/if}
+    {#if attachments.error}<Field.FieldError>{attachments.error}</Field.FieldError>{/if}
     {#if incompatible}<p role="alert" class="text-sm text-destructive">
         {m.console_chat_image_input_unsupported()}
       </p>{/if}
@@ -210,14 +211,18 @@ function drop(event: DragEvent) {
         multiple
         class="hidden"
         aria-label={m.console_chat_add_images()}
-        onchange={(event) => void addFiles(Array.from(event.currentTarget.files ?? []))} />
+        onchange={(event) => {
+          const files = Array.from(event.currentTarget.files ?? [])
+          event.currentTarget.value = ''
+          void addFiles(files)
+        }} />
       <Button
         type="button"
         variant="ghost"
         size="icon"
         class="rounded-full"
-        disabled={reading}
-        aria-busy={reading}
+        disabled={attachments.reading}
+        aria-busy={attachments.reading}
         aria-label={m.console_chat_add_images()}
         onclick={() => fileInput?.click()}>
         <PlusIcon />
@@ -240,7 +245,11 @@ function drop(event: DragEvent) {
           size="icon"
           class="rounded-full"
           aria-label={m.console_chat_send()}
-          disabled={!text.trim() || !snapshot.selectedKeyId || !snapshot.selectedModelId || incompatible || reading}>
+          disabled={!text.trim() ||
+            !snapshot.selectedKeyId ||
+            !snapshot.selectedModelId ||
+            incompatible ||
+            attachments.reading}>
           <SendIcon />
         </Button>
       {/if}

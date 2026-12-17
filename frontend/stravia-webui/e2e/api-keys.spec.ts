@@ -550,8 +550,11 @@ test('API Key direct page and Sheet share field order and semantic widths', asyn
   const route = (await page.locator('.route-page').boundingBox())!
   expect(Math.abs(formBox.x - route.x - (route.x + route.width - formBox.x - formBox.width))).toBeLessThanOrEqual(1)
   const nameBox = await box('#api-key-name')
-  expect(Math.abs(nameBox.x - formBox.x)).toBeLessThanOrEqual(1)
-  expect(Math.abs(nameBox.width - basics.width)).toBeLessThanOrEqual(1)
+  const nameLabel = await box('label[for="api-key-name"]')
+  expect(nameBox.x).toBeGreaterThan(nameLabel.x + nameLabel.width)
+  expect(nameLabel.y).toBeGreaterThanOrEqual(nameBox.y)
+  expect(nameLabel.y + nameLabel.height).toBeLessThanOrEqual(nameBox.y + nameBox.height + 1)
+  expect(Math.abs(nameBox.x + nameBox.width - basics.x - basics.width)).toBeLessThanOrEqual(1)
   expect((await box('#api-key-expires')).width).toBeLessThanOrEqual(18 * rem + 1)
   expect((await box('#api-key-secret')).width).toBeLessThanOrEqual(basics.width + 1)
 
@@ -568,6 +571,16 @@ test('API Key direct page and Sheet share field order and semantic widths', asyn
   // The configuration summary that used to repeat under every title is gone.
   await expect(sheet.getByText(/Set RPM, expiry, model access/)).toHaveCount(0)
   expect(await editorControlIds(sheet)).toEqual(pageOrder)
+  // 抽屉滑入时两次跨进程测量可能落在不同帧，必须在同一帧比较控件和标签。
+  const offsets = await sheet.getByLabel('Name', { exact: true }).evaluate((input: HTMLInputElement) => {
+    const label = input.labels?.[0]
+    if (!label) throw new Error('Missing API Key name label')
+    const field = input.getBoundingClientRect()
+    const caption = label.getBoundingClientRect()
+    return { gap: field.top - caption.bottom, left: field.left - caption.left }
+  })
+  expect(offsets.gap).toBeGreaterThan(0)
+  expect(Math.abs(offsets.left)).toBeLessThanOrEqual(1)
 })
 
 for (const locale of ['en-US', 'zh-CN'] as const) {
@@ -673,7 +686,7 @@ test('API Key direct page locks editing and leaving while saving and keeps the d
   release()
   await expect(name).toBeEnabled()
   await expect(name).toHaveValue('Renamed on page')
-  await expect(page.locator('[data-sonner-toast]')).toBeVisible()
+  await expect(page.getByRole('alert')).toContainText('Save rejected')
   // The draft survived, so leaving now asks first.
   await page.locator('a[href="/admin/providers"]').first().click()
   await expect(page.getByRole('alertdialog', { name: 'Discard unsaved changes?' })).toBeVisible()

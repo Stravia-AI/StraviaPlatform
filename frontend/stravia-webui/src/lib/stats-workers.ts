@@ -11,11 +11,11 @@ export interface StatsSelectionState {
   projects: RowSelectionState
 }
 
+/** Full, unsliced dimension IDs, omitted while loading. Project scope is independent of traffic. */
 export interface AvailableStatsSelectionIds {
   providerIds?: readonly string[]
   apiKeyIds?: readonly string[]
   workerIds?: readonly string[]
-  projectIds?: readonly string[]
 }
 
 /** 零 Worker 纯云端不变量：仅当已注册至少一个节点或当前时间窗有节点流量时展示 Workers 统计表。 */
@@ -58,14 +58,14 @@ export function applyStatsSelectionChange(
 }
 
 function selectedIds(selection: RowSelectionState, rowIds: readonly string[] | undefined): string[] {
+  const ids = Object.keys(selection)
+  if (ids.length === 0) return ids
   const rows = rowIds && new Set(rowIds)
-  return Object.keys(selection)
-    .filter((id) => selection[id] && (rows == null || rows.has(id)))
-    .sort()
+  return ids.filter((id) => selection[id] && (rows == null || rows.has(id))).sort()
 }
 
 /**
- * 推导互斥的 StatsFilter；已选 id 与当前窗口内的行取交集，
+ * 推导互斥的 StatsFilter；项目即使没有流量也不扩大范围，其余已选 id 与当前窗口内的行取交集，
  * 行尚未加载时先按已选 id 请求，避免窗口切换时闪现未筛选数据。
  */
 export function deriveStatsFilter(
@@ -76,7 +76,7 @@ export function deriveStatsFilter(
   if (providerIds.length > 0) return { provider_ids: providerIds }
   const workerIds = selectedIds(state.workers, available.workerIds)
   if (workerIds.length > 0) return { worker_ids: workerIds }
-  const projectIds = selectedIds(state.projects, available.projectIds)
+  const projectIds = selectedIds(state.projects, undefined)
   if (projectIds.length > 0) return { project_ids: projectIds }
   const apiKeyIds = selectedIds(state.apiKeys, available.apiKeyIds)
   return apiKeyIds.length > 0 ? { api_key_ids: apiKeyIds } : undefined

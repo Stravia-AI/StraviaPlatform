@@ -393,6 +393,95 @@ test('selecting Providers filters the charts and clears API Key selection, and v
   await expect(region(page, 'Request success')).toBeVisible()
 })
 
+for (const width of [1600, 320]) {
+  test(`all four dimensions use stable IDs and one chart scope at ${width}px`, async ({ page }) => {
+    await prepareApp(page)
+    await page.addInitScript(() => localStorage.setItem('stravia-experimental-features', 'true'))
+    const requests = await stubStats(page)
+    await page.route('**/api/v1/workers', (route) => route.fulfill({ json: { data: [] } }))
+    await page.route('**/api/v1/stats/workers**', (route) =>
+      route.fulfill({
+        json: {
+          data: ['a', 'b'].map((id) => ({
+            worker_id: `node-${id}`,
+            worker_name: 'Same name',
+            upstream_request_count: 5,
+            upstream_error_count: 1,
+            currency: CURRENCY,
+            cost: money,
+            avg_duration_ms: 10,
+            image_count: 0,
+            input_characters: 0,
+            audio_duration_ms: 0,
+          })),
+        },
+      }),
+    )
+    await page.route('**/api/v1/stats/projects**', (route) =>
+      route.fulfill({
+        json: {
+          data: ['a', 'b'].map((id) => ({
+            project_id: `team-${id}`,
+            project_name: `Team ${id}`,
+            request_count: 5,
+            currency: CURRENCY,
+            billing: money,
+            last_used_at: END - HOUR,
+            total_input_tokens: 5,
+            total_output_tokens: 7,
+            cache_read_tokens: 0,
+            cache_write_tokens: 1,
+          })),
+        },
+      }),
+    )
+    await page.setViewportSize({ width, height: 900 })
+    await page.goto('/stats')
+    const row = (name: string, text: string) =>
+      region(page, name)
+        .getByRole(width === 320 ? 'button' : 'row')
+        .filter({ hasText: text })
+    const selected = width === 320 ? 'aria-pressed' : 'aria-selected'
+    const scope = async (key: string, ids: string) => {
+      for (const endpoint of ['overview', 'series', 'models']) {
+        await expect
+          .poll(() => {
+            const request = lastRequest(requests, endpoint, () => true)
+            return request && [...request.searchParams].filter(([param]) => param.endsWith('_ids'))
+          })
+          .toEqual([[key, ids]])
+      }
+    }
+    const alpha = row('Providers', 'Alpha')
+    const first = row('Workers', 'node-a')
+    const second = row('Workers', 'node-b')
+    await alpha.click()
+    await scope('provider_ids', 'provider-a')
+    await second.click()
+    await expect(alpha).toHaveAttribute(selected, 'false')
+    await expect(first).toHaveAttribute(selected, 'false')
+    await scope('worker_ids', 'node-b')
+    await first.click()
+    await scope('worker_ids', 'node-a,node-b')
+    await expect(region(page, 'Upstream success')).toBeVisible()
+    await region(page, 'API Key usage').getByRole('radio', { name: 'Projects' }).click()
+    await row('Project usage', 'Team b').click()
+    await row('Project usage', 'Team a').click()
+    await scope('project_ids', 'team-a,team-b')
+    await expect(second).toHaveAttribute(selected, 'false')
+    await expect(region(page, 'Request success')).toBeVisible()
+    await region(page, 'Project usage').getByRole('radio', { name: 'API Keys' }).click()
+    const key = row('API Key usage', 'Desktop client')
+    await key.click()
+    await scope('api_key_ids', 'key-a')
+    await expect(metric(page, 'Input Tokens')).toContainText('222')
+    await key.click()
+    await expect(key).toHaveAttribute(selected, 'false')
+    await expect(metric(page, 'Input Tokens')).toContainText('600')
+    await expect(page.getByRole('button', { name: 'Clear selection' })).toHaveCount(0)
+  })
+}
+
 test('mobile rows select by tap or Enter and expose the pressed state', async ({ page }) => {
   await openUsage(page)
   await page.setViewportSize({ width: 390, height: 900 })

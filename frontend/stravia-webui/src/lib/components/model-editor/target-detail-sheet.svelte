@@ -54,6 +54,7 @@ import SearchCombobox from '#lib/components/search-combobox.svelte'
 import StatusIndicator from '#lib/components/status-indicator.svelte'
 import { Badge } from '#lib/components/ui/badge/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
+import * as Alert from '#lib/components/ui/alert/index.js'
 import * as Field from '#lib/components/ui/field/index.js'
 import { Input } from '#lib/components/ui/input/index.js'
 import * as InputGroup from '#lib/components/ui/input-group/index.js'
@@ -89,14 +90,16 @@ interface Props {
   selectedWorkerModel: (target: RouteTargetForm) => WorkerModelInventoryItem | undefined
   workerModelCandidates: (target: RouteTargetForm) => WorkerModelInventoryItem[]
   thinkingContextFor: (target: RouteTargetForm, summary: ProviderModelSummary | undefined) => ThinkingControlContext
-  onOpenChange: (open: boolean) => void
+  saving: boolean
+  onRetryLoad: (target: RouteTargetForm) => void
+  onEditCustomModel: (target: RouteTargetForm, value: string) => void
   onClose: (save: boolean) => void
   onDelete: () => void
   onRetryWorkers?: () => void
   onChangeBackendKind: (target: RouteTargetForm, backendKind: TargetBackendKind) => void
-  onChangeProvider: (target: RouteTargetForm, providerId: string) => Promise<void>
-  onSelectModel: (target: RouteTargetForm, modelId: string) => Promise<void>
-  onChangeWorker: (target: RouteTargetForm, workerId: string) => Promise<void>
+  onChangeProvider: (target: RouteTargetForm, providerId: string) => void
+  onSelectModel: (target: RouteTargetForm, modelId: string) => void
+  onChangeWorker: (target: RouteTargetForm, workerId: string) => void
   onSelectWorkerModel: (target: RouteTargetForm, engineId: string, modelId: string) => void
   onUseInventory: (target: RouteTargetForm) => void
   onResetThinkingRow: (target: RouteTargetForm, level: ThinkingLevel) => Promise<void>
@@ -130,7 +133,9 @@ let {
   selectedWorkerModel,
   workerModelCandidates,
   thinkingContextFor,
-  onOpenChange,
+  saving,
+  onRetryLoad,
+  onEditCustomModel,
   onClose,
   onDelete,
   onRetryWorkers,
@@ -248,7 +253,11 @@ function handleToggleEnabled(
 }
 </script>
 
-<Sheet.Root {open} {onOpenChange}>
+<Sheet.Root
+  {open}
+  onOpenChange={(next) => {
+    if (!next) onClose(false)
+  }}>
   {#if target}
     {@const isWorker = target.backendKind === 'worker'}
     {@const summary = isWorker ? undefined : selectedSummary(target)}
@@ -276,14 +285,14 @@ function handleToggleEnabled(
     {@const showThinkingSection =
       !isWorker &&
       purpose === 'inference' &&
-      !target.loading &&
       Boolean(target.providerId && target.model?.trim()) &&
       target.thinkingLevelMap.length > 0}
 
     <Sheet.Content
       side="right"
       data-slot="target-detail-sheet"
-      class="w-full! gap-0 overflow-hidden p-0 sm:max-w-xl!"
+      width="36rem"
+      locked={saving}
       closeLabel={m.common_close()}>
       <Sheet.Header class="border-b pr-12">
         <div class="flex flex-wrap items-center gap-2">
@@ -302,7 +311,7 @@ function handleToggleEnabled(
             <Badge variant="outline" data-slot="target-detail-provider-type">{providerTypeLabel}</Badge>
           {/if}
           {#if target.configMode === 'custom'}
-            <Badge variant="outline" class="border-warning/50 bg-warning/10 text-warning">
+            <Badge variant="warning">
               {m.model_editor_custom_badge()}
             </Badge>
           {/if}
@@ -315,7 +324,11 @@ function handleToggleEnabled(
         </div>
       </Sheet.Header>
 
-      <div class="route-overlay-body flex flex-col gap-5" aria-labelledby={`target-title-${target.key}`}>
+      <div
+        inert={saving}
+        aria-busy={saving}
+        class="route-overlay-body flex flex-col gap-5"
+        aria-labelledby={`target-title-${target.key}`}>
         <div
           class="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-muted/25 px-3 py-2.5">
           <div class="min-w-0 flex-1">
@@ -389,7 +402,8 @@ function handleToggleEnabled(
                   <StatusIndicator
                     compact
                     tone="neutral"
-                    class="items-start whitespace-normal [&_.route-status__mark]:mt-[0.35rem]"
+                    align="start"
+                    class="whitespace-normal"
                     label={m.model_editor_provider_disabled_notice()} />
                 </div>
               {/if}
@@ -412,7 +426,8 @@ function handleToggleEnabled(
                 <Input
                   id={`target-model-${target.key}`}
                   class="font-technical"
-                  bind:value={target.model}
+                  value={target.model}
+                  oninput={(event: Event) => onEditCustomModel(target, inputValue(event))}
                   aria-label={m.model_editor_destination_value_custom_model_id({ index: index + 1 })}
                   placeholder="private-model" />
                 <Field.Description class="text-warning">
@@ -430,9 +445,9 @@ function handleToggleEnabled(
                   placeholder={m.model_editor_choose_model()}
                   emptyText={m.common_no_matching_models()}
                   ariaLabel={m.model_editor_destination_value_model({ index: index + 1 })}
-                  disabled={!target.providerId || target.loading || candidates.length === 0}
+                  disabled={!target.providerId || candidates.length === 0}
                   onValueChange={(value: string) => void onSelectModel(target, value)} />
-                {#if purpose && providers.length > 0 && target.providerId && !target.loading && !target.validationError && candidates.length === 0}
+                {#if purpose && providers.length > 0 && target.providerId && !target.loading && !target.loadError && !target.validationError && candidates.length === 0}
                   <p class="text-sm text-warning" role="status">
                     {m.route_purpose_no_candidates()}
                   </p>
@@ -460,16 +475,14 @@ function handleToggleEnabled(
           {/if}
         {:else}
           {#if workersError}
-            <div
-              role="alert"
-              class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/40 bg-destructive/[0.04] px-3 py-2.5 text-sm text-destructive">
-              <span>{workersError}</span>
-              {#if onRetryWorkers}
-                <Button type="button" variant="outline" size="xs" onclick={onRetryWorkers}>
-                  {m.common_retry()}
-                </Button>
-              {/if}
-            </div>
+            <Alert.Root variant="destructive">
+              <Alert.Description class="flex flex-wrap items-center justify-between gap-2">
+                {workersError}
+                {#if onRetryWorkers}
+                  <Button type="button" variant="outline" size="xs" onclick={onRetryWorkers}>{m.common_retry()}</Button>
+                {/if}
+              </Alert.Description>
+            </Alert.Root>
           {:else if workersLoading && workers.length === 0}
             <div class="flex items-center gap-2 rounded-lg border border-dashed p-4 text-sm text-muted-foreground">
               <Spinner />{m.model_editor_loading_worker_models()}
@@ -532,7 +545,7 @@ function handleToggleEnabled(
                   }} />
                 {#if !purpose}
                   <p class="text-sm text-warning" role="status">{m.route_purpose_select_first()}</p>
-                {:else if target.workerId && !target.loading && !target.validationError}
+                {:else if target.workerId && !target.loading && !target.loadError && !target.validationError}
                   {#if target.workerInventory.length === 0}
                     <p class="text-sm text-warning" role="status">{m.model_editor_no_worker_models()}</p>
                   {:else if workerCandidates.length === 0}
@@ -570,7 +583,7 @@ function handleToggleEnabled(
                   <span class="font-technical text-muted-foreground">
                     {workerModel.engine_id} / {workerModel.model_id}
                   </span>
-                  <Badge variant="secondary" class="text-[11px]">
+                  <Badge variant="secondary" size="compact">
                     {workerModel.vram_state === 'loaded'
                       ? m.model_editor_worker_vram_loaded()
                       : m.model_editor_worker_vram_idle()}
@@ -582,13 +595,24 @@ function handleToggleEnabled(
                 {#if caps.length > 0}
                   <div class="flex flex-wrap gap-1.5">
                     {#each caps as cap (cap)}
-                      <Badge variant="outline" class="text-[11px]">{cap}</Badge>
+                      <Badge variant="outline" size="compact">{cap}</Badge>
                     {/each}
                   </div>
                 {/if}
               </div>
             {/if}
           {/if}
+        {/if}
+
+        {#if target.loadError}
+          <Alert.Root variant="destructive">
+            <Alert.Description class="flex flex-wrap items-center justify-between gap-2">
+              {target.loadError}
+              <Button type="button" variant="outline" size="xs" onclick={() => onRetryLoad(target)}>
+                {m.common_retry()}
+              </Button>
+            </Alert.Description>
+          </Alert.Root>
         {/if}
 
         {#if showConfigModePanel}
@@ -816,11 +840,11 @@ function handleToggleEnabled(
                     <h4 class="font-medium">{m.model_editor_thinking_map()}</h4>
                     <Field.Help hint={m.model_editor_thinking_map_help()} />
                   </div>
-                  {#if target.id}
+                  {#if target.persisted && target.id && !target.loading}
                     <p class="mt-1 text-sm text-muted-foreground">{m.model_editor_thinking_map_immediate()}</p>
                   {/if}
                 </div>
-                {#if target.id}
+                {#if target.persisted && target.id && !target.loading}
                   <Button
                     type="button"
                     variant="outline"
@@ -909,7 +933,7 @@ function handleToggleEnabled(
                         {/if}
                       {/if}
                     </div>
-                    {#if target.id}
+                    {#if target.persisted && target.id && !target.loading}
                       <Button
                         type="button"
                         variant="ghost"
@@ -942,20 +966,21 @@ function handleToggleEnabled(
         {/if}
       </div>
 
-      <div class="route-overlay-footer">
-        <Button type="button" variant="outline" onclick={() => onClose(false)}>
+      <Sheet.Footer>
+        <Button type="button" variant="outline" disabled={saving} onclick={() => onClose(false)}>
           {m.common_cancel()}
         </Button>
         <Button
           type="button"
-          disabled={target.loading || (target.enabled && !configured) || maxQueueWaitInvalid}
+          disabled={saving || target.loading || (target.enabled && !configured) || maxQueueWaitInvalid}
           onclick={() => onClose(true)}>
+          {#if saving}<Spinner data-icon="inline-start" />{/if}
           {m.common_confirm()}
         </Button>
         <p class="text-sm text-muted-foreground sm:order-first sm:mr-auto sm:self-center">
           {m.model_editor_target_draft_note()}
         </p>
-      </div>
+      </Sheet.Footer>
     </Sheet.Content>
   {/if}
 </Sheet.Root>

@@ -70,6 +70,35 @@ test('project shortcuts respect recent, default and description filters across n
   await expect(page).toHaveURL('/projects/test')
 })
 
+test('project summaries expose a native detail link and independent, named keyboard shortcuts', async ({ page }) => {
+  await page.route('**/api/v1/stats/projects**', (route) => route.fulfill({ json: { data: [] } }))
+  const main = await openProjects(
+    page,
+    projects.map((item) => ({ ...item, description: `${item.name} workspace` })),
+  )
+  const detail = main.getByRole('link', { name: 'omp', exact: true })
+  await expect(detail).toHaveAttribute('href', '/projects/omp')
+  await expect(detail).toHaveAccessibleDescription(/omp workspace/)
+
+  await page.setViewportSize({ width: 320, height: 560 })
+  await detail.focus()
+  for (const [name, href] of [
+    [/Usage.*omp/, /^\/projects\/omp\/stats\?start_at=\d+&end_at=\d+$/],
+    [/API Keys.*omp/, '/projects/omp/api-keys'],
+    [/Available models.*omp/, '/projects/omp/models'],
+    [/Connect clients.*omp/, '/projects/omp/connect'],
+  ] as const) {
+    await page.keyboard.press('Tab')
+    const shortcut = main.getByRole('link', { name })
+    await expect(shortcut).toBeFocused()
+    await expect(shortcut).toHaveAttribute('href', href)
+  }
+  await page.keyboard.press('Enter')
+  await expect(page).toHaveURL('/projects/omp/connect')
+  await page.goBack()
+  await expect(page).toHaveURL('/projects')
+})
+
 test('one usage window separates reported zero from missing and deleted projects', async ({ page }) => {
   const requests: string[] = []
   page.on('request', (req) => {
@@ -153,23 +182,23 @@ test('a restricted identity never requests the instance activity summary', async
 test('name sorting and search follow the list to a narrow screen and back from a shortcut', async ({ page }) => {
   const main = await openProjects(page)
   const first = main.getByRole('link').first()
-  await expect(first).toHaveText('omp')
+  await expect(first).toHaveAccessibleName('omp')
   await main.getByRole('button', { name: 'Sort', exact: true }).click()
   await page.getByRole('menuitem', { name: 'Sort Name ascending' }).click()
-  await expect(first).toHaveText('Default')
+  await expect(first).toHaveAccessibleName('Default')
   await main.getByRole('textbox').fill('t')
   for (const width of [1090, 920, 768, 500, 320]) {
     await page.setViewportSize({ width, height: 590 })
-    await expect(first).toHaveText('Default')
+    await expect(first).toHaveAccessibleName('Default')
     await expect(main.getByRole('textbox')).toHaveValue('t')
     await expect(main.getByRole('button', { name: 'Create project' })).toBeVisible()
     expect(await main.evaluate((node) => node.scrollWidth <= node.clientWidth)).toBe(true)
   }
   await main.getByRole('button', { name: 'Sort Name descending' }).click()
-  await expect(first).toHaveText('test')
+  await expect(first).toHaveAccessibleName('test')
   await main.getByRole('link', { name: /Available models.*test/ }).press('Enter')
   await expect(page).toHaveURL('/projects/test/models')
   await page.goBack()
-  await expect(first).toHaveText('test')
+  await expect(first).toHaveAccessibleName('test')
   await expect(main.getByRole('textbox')).toHaveValue('t')
 })

@@ -11,6 +11,7 @@ import type {
   CustomCredentialRuleInput,
 } from '../src/lib/types'
 import { prepareApp } from './prepare-app'
+import { exerciseRuleDismissal, exerciseRuleSave } from './custom-rule-editor'
 
 function builtin(index: number): CredentialRule {
   return {
@@ -1644,6 +1645,26 @@ test.describe('custom rule Sheet', () => {
   const sheetOf = (page: Page) => page.locator('[data-slot="sheet-content"]')
   const discard = (page: Page) => page.getByRole('alertdialog', { name: 'Discard unsaved changes?' })
 
+  test('protects the global rule across every dismissal path', async ({ page }) => {
+    const state = await mockRedaction(page, { custom: [savedRule] })
+    await page.setViewportSize({ width: 1280, height: 800 })
+    await page.goto('/reversible-redaction')
+    await openRules(page)
+    await exerciseRuleDismissal(page, page.getByRole('button', { name: 'Internal token' }))
+    expect(state.writes).toEqual([])
+  })
+
+  test('associates validation errors and saves only the selected global rule mode once', async ({ page }) => {
+    await mockRedaction(page, { custom: [savedRule] })
+    await page.goto('/reversible-redaction')
+    await openRules(page)
+    await exerciseRuleSave(
+      page,
+      page.getByRole('button', { name: 'Internal token' }),
+      '/api/v1/reversible-redaction/custom-rules/custom-1',
+    )
+  })
+
   test('keeps the enabled switch as an unsaved draft until the rule is saved', async ({ page }) => {
     const state = await mockRedaction(page, { custom: [savedRule] })
     await page.setViewportSize({ width: 1280, height: 800 })
@@ -1684,7 +1705,9 @@ test.describe('custom rule Sheet', () => {
     // 可选解释仅在问号提示中；停用会停止替换的风险提示必须常驻。
     await expect(sheet.locator('[data-slot="sheet-description"]')).toHaveCount(0)
     await expect(sheet.locator('[data-slot="field-description"]')).toHaveCount(1)
-    await expect(sheet.locator('#custom-rule-enabled-help')).toContainText('are no longer replaced')
+    await expect(sheet.getByRole('switch', { name: 'Enable this rule' })).toHaveAccessibleDescription(
+      /are no longer replaced/,
+    )
     const helps = sheet.getByRole('button', { name: 'More about this field' })
     await helps.first().focus()
     await expect(page.getByText('Enter the exact text to protect (case-sensitive)')).toBeVisible()
@@ -1794,15 +1817,12 @@ test.describe('custom rule Sheet', () => {
     await expect(confirm).toBeVisible()
     state.failNextWrite = { status: 503, json: { error: 'Fixture delete unavailable' } }
     await confirm.getByRole('button', { name: 'Delete rule' }).click()
-    await expect(sheet.getByRole('alert').filter({ hasText: 'Fixture delete unavailable' })).toBeVisible()
-    await expect(sheet).toBeVisible()
+    await expect(confirm.getByRole('alert')).toContainText('Fixture delete unavailable')
+    await confirm.getByRole('button', { name: 'Cancel' }).click()
     await expect(sheet.getByLabel('Rule name')).toHaveValue('Internal token')
-
     await sheet.getByRole('button', { name: 'Delete rule' }).click()
-    await page
-      .getByRole('alertdialog', { name: 'Delete “Internal token”?' })
-      .getByRole('button', { name: 'Delete rule' })
-      .click()
+    await expect(confirm.getByRole('alert')).toHaveCount(0)
+    await confirm.getByRole('button', { name: 'Delete rule' }).click()
     await expect(sheet).toBeHidden()
     await expect(page.getByRole('button', { name: 'Internal token' })).toHaveCount(0)
     expect(state.writes.map((write) => write.method)).toEqual(['DELETE', 'DELETE'])

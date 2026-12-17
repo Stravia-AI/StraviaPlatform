@@ -2596,7 +2596,7 @@
   "observation_start_time": "Start time",
   "observation_end_time": "End time",
   "observation_range_local_time": "Times use your local time zone. The end time is exclusive.",
-  "observation_range_invalid": "Enter valid times. End time must be after start time, with a range of at most 24 hours.",
+  "observation_range_invalid": "End time must be after start time and no later than now. Choose a range of at most 24 hours.",
   "observation_apply_range": "Apply",
   "app_shell_nav_vendor_plugins": "Vendor plugins",
   "vendor_plugins_title": "Vendor plugins",

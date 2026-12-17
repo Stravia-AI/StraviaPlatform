@@ -2,7 +2,6 @@
 import * as m from '#lib/paraglide/messages.js'
 import { page } from '$app/state'
 import { afterNavigate } from '$app/navigation'
-import { resolve } from '$app/paths'
 import { createQuery } from '@tanstack/svelte-query'
 
 import { capabilitiesQueryOptions, isTauri } from '#lib/admin-client.js'
@@ -22,7 +21,7 @@ import PlatformToolDisplaySettings from '#lib/components/settings/platform-tool-
 import ProxySettings from '#lib/components/settings/proxy-settings.svelte'
 import RequestHistorySettings from '#lib/components/settings/request-history-settings.svelte'
 import { provideSettingsSections } from '#lib/components/settings/section-index.js'
-import SettingsSection from '#lib/components/settings/settings-section.svelte'
+import ExtensionSettings from '#lib/components/settings/extension-settings.svelte'
 import { ensureBuildExtensionsRegistered } from '#lib/extensions/index.js'
 import SettingsNav from '#lib/components/settings/settings-nav.svelte'
 import PageHeader from '#lib/components/page-header.svelte'
@@ -33,7 +32,7 @@ import { resolveSettingsGroup, settingsGroupLabels } from '#lib/settings-groups.
 
 // 行内输入的未保存草稿：切换分组或离开设置页前确认，没有草稿时不打扰。
 const inlineDrafts = provideInlineDraftRegistry()
-const guard = new DraftGuard({ dirty: () => inlineDrafts.dirty, busy: () => false })
+const guard = new DraftGuard({ dirty: () => inlineDrafts.dirty, busy: () => inlineDrafts.busy })
 
 const requested = $derived(page.url.searchParams.get('view'))
 const group = $derived(resolveSettingsGroup(requested))
@@ -44,42 +43,10 @@ const capabilitiesQuery = createQuery(() => capabilitiesQueryOptions())
 const capabilities = $derived(capabilitiesQuery.data?.capabilities ?? [])
 const hasBrowserCapability = $derived(hasBrowserCapabilitySignal({ capabilities }))
 
-interface RenderableSlotContribution {
-  id: string
-  title: string | null
-  description: string | null
-  href?: string
-}
-
-interface RenderableExtensionSettingsGroup {
-  id: string
-  label: string
-  description: string | null
-  slots: RenderableSlotContribution[]
-}
-
-function renderableSlots(slot: string): RenderableSlotContribution[] {
-  return extensions
-    .activeSlots(capabilities, slot)
-    .map((contribution) => ({
-      id: contribution.id,
-      title: contribution.title?.().trim() || null,
-      description: contribution.description?.().trim() || null,
-      href: contribution.href,
-    }))
-    .filter((contribution) => contribution.title !== null || contribution.description !== null)
-}
-
-const generalTopSlots = $derived(renderableSlots('settings:general:top'))
-const extensionSettingsGroups = $derived.by((): RenderableExtensionSettingsGroup[] =>
+const extensionSettingsGroups = $derived(
   extensions
     .activeSettingsGroups(capabilities)
-    .map((item) => ({
-      id: item.id,
-      label: item.label().trim(),
-      description: item.description?.().trim() || null,
-      slots: renderableSlots(`settings:${item.id}`),
-    }))
+    .map((item) => ({ id: item.id, label: item.label().trim(), description: item.description?.().trim() }))
     .filter((item) => item.label.length > 0),
 )
 const activeExtensionGroup = $derived(
@@ -115,50 +82,9 @@ $effect(() => {
 
 <svelte:head><title>{groupTitle} · {m.settings_settings()} · Stravia</title></svelte:head>
 
-{#snippet extensionSlotList(slotName: string, items: readonly RenderableSlotContribution[])}
-  {#if items.length > 0}
-    <div class="flex min-w-0 flex-col gap-2" data-extension-slot={slotName}>
-      {#each items as contribution (contribution.id)}
-        <div
-          class="flex min-w-0 flex-col gap-0.5 border-t py-2.5 text-sm"
-          data-extension-contribution={contribution.id}>
-          {#if contribution.title && contribution.href}
-            <a
-              class="w-fit font-medium break-words text-pretty text-primary underline-offset-4 hover:underline"
-              href={resolve(contribution.href)}>
-              {contribution.title}
-            </a>
-          {:else if contribution.title}
-            <p class="font-medium break-words text-pretty">{contribution.title}</p>
-          {/if}
-          {#if contribution.description}
-            {#if !contribution.title && contribution.href}
-              <a
-                class="w-fit text-xs break-words text-pretty text-primary underline-offset-4 hover:underline"
-                href={resolve(contribution.href)}>
-                {contribution.description}
-              </a>
-            {:else}
-              <p class="text-xs break-words text-pretty text-muted-foreground">{contribution.description}</p>
-            {/if}
-          {/if}
-        </div>
-      {/each}
-    </div>
-  {/if}
-{/snippet}
-
-{#snippet extensionSettingsGroupSection(extGroup: RenderableExtensionSettingsGroup)}
-  <SettingsSection id={extGroup.id} title={extGroup.label}>
-    {#if extGroup.description || extGroup.slots.length > 0}
-      <div class="flex min-w-0 flex-col gap-2 p-4" data-extension-settings-group={extGroup.id}>
-        {#if extGroup.description}
-          <p class="text-sm break-words text-pretty text-muted-foreground">{extGroup.description}</p>
-        {/if}
-        {@render extensionSlotList(`settings:${extGroup.id}`, extGroup.slots)}
-      </div>
-    {/if}
-  </SettingsSection>
+{#snippet extensionGroup(item: (typeof extensionSettingsGroups)[number])}
+  {@const slotName = `settings:${item.id}`}
+  <ExtensionSettings group={item} {slotName} contributions={extensions.activeSlots(capabilities, slotName)} />
 {/snippet}
 
 <RoutePage variant="settings" class="settings-page">
@@ -170,19 +96,19 @@ $effect(() => {
     </div>
     <div class="settings-column" style:--category-height={navHeight + 'px'}>
       {#if activeExtensionGroup}
-        {@render extensionSettingsGroupSection(activeExtensionGroup)}
+        {@render extensionGroup(activeExtensionGroup)}
       {:else if group === 'general'}
-        {@render extensionSlotList('settings:general:top', generalTopSlots)}
+        <ExtensionSettings
+          slotName="settings:general:top"
+          contributions={extensions.activeSlots(capabilities, 'settings:general:top')} />
         <CurrencySettings />
         <PlatformLlmSettings />
         <PlatformToolDisplaySettings />
         <ProductUpdateSettings />
         <AboutSettings />
-        {#if extensionSettingsGroups.length > 0}
-          {#each extensionSettingsGroups as extGroup (extGroup.id)}
-            {@render extensionSettingsGroupSection(extGroup)}
-          {/each}
-        {/if}
+        {#each extensionSettingsGroups as extGroup (extGroup.id)}
+          {@render extensionGroup(extGroup)}
+        {/each}
       {:else if group === 'network'}
         <ProxySettings />
         {#if isTauri}<DesktopServiceSettings />{/if}

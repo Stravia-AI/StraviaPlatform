@@ -6,6 +6,7 @@ import { resetTime, spendChanges, spendDraft } from '#lib/spend.js'
 import { createSpendEditor } from '#lib/spend-editor.svelte.js'
 import SpendSummary from '#lib/components/spend-summary.svelte'
 import * as m from '#lib/paraglide/messages.js'
+import * as Alert from '#lib/components/ui/alert/index.js'
 import { resolve } from '$app/paths'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
 import CopyIcon from '@lucide/svelte/icons/copy'
@@ -101,6 +102,7 @@ const selectedProjectLabel = $derived(
     (changingProject ? form.projectId : (apiKey?.project_name ?? form.projectId)),
 )
 let saving = $state(false)
+let saveError = $state('')
 let resettingSpend = $state(false)
 let resetConfirmOpen = $state(false)
 let moveConfirmOpen = $state(false)
@@ -169,6 +171,7 @@ const lastResetLabel = $derived(counter?.reset_at ? resetTime(counter.reset_at) 
 
 async function saveKey(moveConfirmed = false): Promise<void> {
   if (saving) return
+  saveError = ''
   if (!form.name.trim()) {
     toast.error(m.api_key_editor_api_key_name_required())
     return
@@ -215,6 +218,7 @@ async function saveKey(moveConfirmed = false): Promise<void> {
       if (form.expiresAt === localDateTime(apiKey.expires_at)) delete changes.expires_at
       else changes.expires_at = input.expires_at ?? null
       await admin.apiKeys.update(apiKey.id, changes, project?.id)
+      moveConfirmOpen = false
       baseline.reset()
       if (presentation === 'sheet') open = false
       toast.success(m.api_key_editor_api_key_saved())
@@ -231,7 +235,7 @@ async function saveKey(moveConfirmed = false): Promise<void> {
     ])
     savedExisting = apiKey != null
   } catch (error) {
-    toast.error(localizeBackendErrorMessage(error))
+    saveError = localizeBackendErrorMessage(error)
   } finally {
     saving = false
   }
@@ -246,7 +250,7 @@ async function saveKey(moveConfirmed = false): Promise<void> {
     <section class="route-section" aria-labelledby="key-basics">
       <h2 class="route-section-title" id="key-basics">{m.projects_basics()}</h2>
       <Field.Group class="gap-4">
-        <Field.Field>
+        <Field.Field orientation="responsive">
           <Field.Label for="api-key-name">{m.common_name()}</Field.Label>
           <Input id="api-key-name" bind:value={form.name} required />
         </Field.Field>
@@ -430,6 +434,14 @@ async function saveKey(moveConfirmed = false): Promise<void> {
     }} />
 {/snippet}
 
+{#snippet saveFailure()}
+  {#if saveError}
+    <Alert.Root variant="destructive" role="alert">
+      <Alert.Description>{saveError}</Alert.Description>
+    </Alert.Root>
+  {/if}
+{/snippet}
+
 {#snippet editorForm(pageMode: boolean)}
   <form
     class={pageMode ? 'flex min-w-0 flex-1 flex-col gap-6' : 'route-overlay-form'}
@@ -443,6 +455,7 @@ async function saveKey(moveConfirmed = false): Promise<void> {
         {@render keyFields()}
       </fieldset>
       {@render mcpPolicySlot()}
+      {#if !moveConfirmOpen}{@render saveFailure()}{/if}
       <EditorActions>
         <Button href={resolve('admin/api-keys')} variant="outline" disabled={saving}>{m.common_cancel()}</Button>
 
@@ -456,8 +469,9 @@ async function saveKey(moveConfirmed = false): Promise<void> {
           {@render keyFields()}
         </fieldset>
         {@render mcpPolicySlot()}
+        {#if !moveConfirmOpen}{@render saveFailure()}{/if}
       </div>
-      <Sheet.Footer class="route-overlay-footer">
+      <Sheet.Footer>
         <Button type="button" variant="outline" disabled={saving} onclick={() => guard.request(() => setOpen(false))}>
           {m.common_cancel()}
         </Button><Button type="submit" disabled={saving || !!spendLimitIssue}>
@@ -477,7 +491,6 @@ async function saveKey(moveConfirmed = false): Promise<void> {
   <Sheet.Root bind:open={() => open, guard.openChange(setOpen)}>
     <Sheet.Content
       side="right"
-      class="route-overlay-content w-full! gap-0 overflow-hidden p-0"
       locked={guard.busy}
       onOpenAutoFocus={(event: Event) => {
         if (!focusHistoryRecall || !apiKey) return
@@ -513,7 +526,7 @@ async function saveKey(moveConfirmed = false): Promise<void> {
             </Field.Field>
           </Field.Group>
         </div>
-        <Sheet.Footer class="route-overlay-footer">
+        <Sheet.Footer>
           <Sheet.Close class={buttonVariants({ variant: 'default' })}>{m.api_key_editor_done()}</Sheet.Close>
         </Sheet.Footer>
       {:else}
@@ -523,7 +536,7 @@ async function saveKey(moveConfirmed = false): Promise<void> {
   </Sheet.Root>
 {/if}
 
-<AlertDialog.Root bind:open={moveConfirmOpen}>
+<AlertDialog.Root bind:open={moveConfirmOpen} pending={saving}>
   <AlertDialog.Content>
     <AlertDialog.Header>
       <AlertDialog.Title>{m.api_key_editor_move_title()}</AlertDialog.Title>
@@ -538,16 +551,17 @@ async function saveKey(moveConfirmed = false): Promise<void> {
         {/if}
       </AlertDialog.Description>
     </AlertDialog.Header>
+    {@render saveFailure()}
     <AlertDialog.Footer>
       <AlertDialog.Cancel>{m.common_cancel()}</AlertDialog.Cancel>
-      <AlertDialog.Action disabled={saving} onclick={() => void saveKey(true)}>
+      <AlertDialog.Action onclick={() => void saveKey(true)}>
         {m.api_key_editor_move()}
       </AlertDialog.Action>
     </AlertDialog.Footer>
   </AlertDialog.Content>
 </AlertDialog.Root>
 
-<AlertDialog.Root bind:open={resetConfirmOpen}>
+<AlertDialog.Root bind:open={resetConfirmOpen} pending={resettingSpend}>
   <AlertDialog.Content>
     <AlertDialog.Header>
       <AlertDialog.Title>{m.spend_reset_title()}</AlertDialog.Title>

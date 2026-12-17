@@ -36,6 +36,7 @@ import { Skeleton } from '#lib/components/ui/skeleton/index.js'
 
 interface Props {
   open?: boolean
+  enqueueing: boolean
   worker: WorkerDetailView
   target: ModelCardTarget | null
   onDownloadPackage?: (item: DiscoverModelItem, pkg: DiscoverModelPackage) => void
@@ -45,6 +46,7 @@ interface Props {
 
 let {
   open = $bindable(false),
+  enqueueing,
   worker,
   target,
   onDownloadPackage,
@@ -104,7 +106,8 @@ const safeLicenseUrl = $derived(
   <Sheet.Content
     side="right"
     data-slot="worker-model-card-sheet"
-    class="route-overlay-content w-full! gap-0 overflow-hidden p-0 sm:max-w-[40rem]!"
+    width="40rem"
+    locked={enqueueing}
     closeLabel={m.common_close()}>
     <Sheet.Header class="border-b">
       <Sheet.Title>{target?.display_name || target?.repo_id || m.workers_card_title()}</Sheet.Title>
@@ -112,7 +115,7 @@ const safeLicenseUrl = $derived(
         <div class="mt-1 flex flex-wrap items-center gap-2">
           <code class="font-technical text-xs text-muted-foreground break-all">{target.repo_id}</code>
           {#if card?.revision}
-            <Badge variant="outline" class="font-technical text-[11px]">{card.revision}</Badge>
+            <Badge variant="outline" size="compact" class="font-technical">{card.revision}</Badge>
           {/if}
         </div>
       {/if}
@@ -144,28 +147,28 @@ const safeLicenseUrl = $derived(
               {#if fitMeta.tier === 'recommended' || fitMeta.tier === 'insufficient_memory'}
                 <StatusIndicator compact tone={fitMeta.tone} label={fitMeta.label} />
               {:else}
-                <Badge variant={fitMeta.tier === 'compatible' ? 'secondary' : 'outline'} class="text-[11px]">
+                <Badge variant={fitMeta.tier === 'compatible' ? 'secondary' : 'outline'} size="compact">
                   {fitMeta.label}
                 </Badge>
               {/if}
             {/if}
 
-            <Badge variant={licMeta.tone === 'warning' ? 'outline' : 'secondary'} class="gap-1 text-[11px]">
+            <Badge variant={licMeta.tone === 'warning' ? 'warning' : 'secondary'} size="compact">
               {effectiveLicenseId || licMeta.label}
             </Badge>
 
             {#if effectiveGated}
-              <Badge variant="outline" class="gap-1 border-warning/40 text-[11px] text-warning">
+              <Badge variant="warning" size="compact">
                 <LockIcon class="size-3" />{m.workers_license_gated_badge()}
               </Badge>
             {/if}
 
             {#each effectiveTasks as task (task)}
-              <Badge variant="outline" class="font-technical text-[11px] uppercase">{task}</Badge>
+              <Badge variant="outline" size="compact" class="font-technical uppercase">{task}</Badge>
             {/each}
 
             {#if effectiveStreaming}
-              <Badge variant="secondary" class="text-[11px]">{m.workers_discover_streaming_badge()}</Badge>
+              <Badge variant="secondary" size="compact">{m.workers_discover_streaming_badge()}</Badge>
             {/if}
           </div>
 
@@ -205,12 +208,12 @@ const safeLicenseUrl = $derived(
             <div class="flex flex-wrap items-center gap-1.5 text-xs">
               <span class="font-medium text-muted-foreground">{m.workers_card_voices()}</span>
               {#if effectiveDefaultVoice}
-                <Badge variant="default" class="font-technical text-[11px]">
+                <Badge variant="default" size="compact" class="font-technical">
                   {effectiveDefaultVoice} ({m.workers_default_placeholder()})
                 </Badge>
               {/if}
               {#each effectiveVoices.filter((v) => v !== effectiveDefaultVoice).slice(0, 12) as voice (voice)}
-                <Badge variant="outline" class="font-technical text-[11px]">{voice}</Badge>
+                <Badge variant="outline" size="compact" class="font-technical">{voice}</Badge>
               {/each}
               {#if effectiveVoices.length > 13}
                 <span class="font-technical text-muted-foreground">+{effectiveVoices.length - 13}</span>
@@ -268,15 +271,15 @@ const safeLicenseUrl = $derived(
                     <div class="flex flex-wrap items-center gap-2">
                       <span class="text-xs font-medium text-foreground">{pkg.label || pkg.package_id}</span>
                       {#if pkg.quant}
-                        <Badge variant="outline" class="font-technical text-[11px] uppercase">{pkg.quant}</Badge>
+                        <Badge variant="outline" size="compact" class="font-technical uppercase">{pkg.quant}</Badge>
                       {/if}
                       {#if pkg.available_hubs?.includes('modelscope')}
-                        <Badge variant="secondary" class="text-[11px]">{m.workers_discover_mirror_cn_badge()}</Badge>
+                        <Badge variant="secondary" size="compact">{m.workers_discover_mirror_cn_badge()}</Badge>
                       {/if}
                       {#if pkgFit.tier === 'recommended' || pkgFit.tier === 'insufficient_memory'}
                         <StatusIndicator compact tone={pkgFit.tone} label={pkgFit.label} />
                       {:else}
-                        <Badge variant={pkgFit.tier === 'compatible' ? 'secondary' : 'outline'} class="text-[11px]">
+                        <Badge variant={pkgFit.tier === 'compatible' ? 'secondary' : 'outline'} size="compact">
                           {pkgFit.label}
                         </Badge>
                       {/if}
@@ -309,7 +312,7 @@ const safeLicenseUrl = $derived(
                       type="button"
                       variant={pkgFit.requiresSoftConfirm ? 'outline' : 'default'}
                       size="xs"
-                      disabled={!pkgFiles.ok}
+                      disabled={enqueueing || !pkgFiles.ok}
                       onclick={() => onDownloadPackage?.(discoverItem, pkg)}>
                       <DownloadIcon data-icon="inline-start" />{m.workers_discover_download_action()}
                     </Button>
@@ -336,7 +339,7 @@ const safeLicenseUrl = $derived(
                       {#if varFit.tier === 'recommended' || varFit.tier === 'insufficient_memory'}
                         <StatusIndicator compact tone={varFit.tone} label={varFit.label} />
                       {:else}
-                        <Badge variant={varFit.tier === 'compatible' ? 'secondary' : 'outline'} class="text-[11px]">
+                        <Badge variant={varFit.tier === 'compatible' ? 'secondary' : 'outline'} size="compact">
                           {varFit.label}
                         </Badge>
                       {/if}
@@ -364,7 +367,7 @@ const safeLicenseUrl = $derived(
                       type="button"
                       variant={varFit.requiresSoftConfirm ? 'outline' : 'default'}
                       size="xs"
-                      disabled={!varFiles.ok}
+                      disabled={enqueueing || !varFiles.ok}
                       onclick={() => onDownloadCardVariant?.(card, variant)}>
                       <DownloadIcon data-icon="inline-start" />{m.workers_discover_download_action()}
                     </Button>

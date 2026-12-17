@@ -47,10 +47,8 @@ const sidebar = useSidebar()
       data-sidebar="sidebar"
       data-slot="sidebar"
       data-mobile="true"
-      class={cn(
-        'data-[side=left]:w-[min(var(--sidebar-width),100vw)] data-[side=left]:sm:max-w-[var(--sidebar-width)] data-[side=right]:w-[min(var(--sidebar-width),100vw)] data-[side=right]:sm:max-w-[var(--sidebar-width)] bg-sidebar gap-0 p-0 text-sidebar-foreground max-h-dvh [&_[data-slot=sheet-close]]:size-11 [&_[data-slot=sheet-close]]:top-[max(0.5rem,env(safe-area-inset-top))]',
-        className,
-      )}
+      width="var(--sidebar-width)"
+      class={cn('bg-sidebar text-sidebar-foreground [&_[data-slot=sheet-close]]:size-11', className)}
       style="--sidebar-width: {SIDEBAR_WIDTH_MOBILE};"
       {side}
       {closeLabel}

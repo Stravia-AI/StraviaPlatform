@@ -4,6 +4,7 @@ import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import * as m from '#lib/paraglide/messages.js'
 import RequestFailure from './request-failure.svelte'
 import { Button } from './ui/button/index.js'
+import * as Item from './ui/item/index.js'
 import { Skeleton } from './ui/skeleton/index.js'
 
 let {
@@ -30,10 +31,10 @@ const visible = $derived(!expanded && rows.length > limit ? rows.slice(0, limit)
 </script>
 
 <section class="route-section" aria-label={title}>
-  <div class="mb-2 flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
-    <h2 class="route-section-title">{title}</h2>
+  <Item.Root class="mb-2 justify-between gap-x-3 gap-y-1 border-0 p-0">
+    <h2 class="route-section-title min-w-0 wrap-anywhere">{title}</h2>
     {#if !query.error && !query.isPending && rows.length}
-      <div class="flex flex-wrap items-center gap-2 text-xs text-muted-foreground tabular-nums">
+      <Item.Actions class="flex-wrap text-xs text-muted-foreground tabular-nums">
         {#if rows.length > limit}
           {#if !expanded}{m.stats_top_range({ count: limit, total: rows.length })}{/if}
           <Button
@@ -48,9 +49,9 @@ const visible = $derived(!expanded && rows.length > limit ? rows.slice(0, limit)
         {:else}
           {summary ?? m.resource_count({ total: rows.length })}
         {/if}
-      </div>
+      </Item.Actions>
     {/if}
-  </div>
+  </Item.Root>
   {#if query.error}
     <RequestFailure
       title={m.common_unavailable()}

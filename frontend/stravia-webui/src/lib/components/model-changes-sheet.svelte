@@ -262,7 +262,7 @@ $effect(() => {
 <Sheet.Root bind:open>
   <Sheet.Content
     side="right"
-    class="w-full! max-w-[32rem]!"
+    class="gap-4"
     closeLabel={m.common_close()}
     aria-describedby={undefined}
     onCloseAutoFocus={(event: Event) => {

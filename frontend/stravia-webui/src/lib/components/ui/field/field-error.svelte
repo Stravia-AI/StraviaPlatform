@@ -35,7 +35,7 @@ const singleErrorMessage = $derived(errors && errors.length === 1 && errors[0]?.
     bind:this={ref}
     role="alert"
     data-slot="field-error"
-    class={cn('text-sm text-destructive font-normal', className)}
+    class={cn('text-sm font-normal wrap-anywhere text-destructive', className)}
     {...restProps}>
     {#if children}
       {@render children()}

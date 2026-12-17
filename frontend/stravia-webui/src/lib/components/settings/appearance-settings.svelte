@@ -261,16 +261,17 @@ async function removeCustomBackground(): Promise<void> {
 {/if}
 
 <AlertDialog.Root
+  pending={removing}
   bind:open={
     () => !!deleting,
     (open) => {
-      if (!open && !removing) {
+      if (!open) {
         deleting = null
         uploadError = ''
       }
     }
   }>
-  <AlertDialog.Content onEscapeKeydown={(event: KeyboardEvent) => removing && event.preventDefault()}>
+  <AlertDialog.Content>
     <AlertDialog.Header>
       <AlertDialog.Title>{m.settings_background_remove_title()}</AlertDialog.Title>
       <AlertDialog.Description class="wrap-anywhere">
@@ -283,14 +284,8 @@ async function removeCustomBackground(): Promise<void> {
     </AlertDialog.Header>
     {#if uploadError}<Field.FieldError role="alert">{uploadError}</Field.FieldError>{/if}
     <AlertDialog.Footer>
-      <AlertDialog.Cancel disabled={removing}>{m.common_cancel()}</AlertDialog.Cancel>
-      <AlertDialog.Action
-        variant="destructive"
-        disabled={removing}
-        onclick={(event: MouseEvent) => {
-          event.preventDefault()
-          void removeCustomBackground()
-        }}>
+      <AlertDialog.Cancel>{m.common_cancel()}</AlertDialog.Cancel>
+      <AlertDialog.Action variant="destructive" onclick={() => void removeCustomBackground()}>
         {m.settings_background_remove()}
       </AlertDialog.Action>
     </AlertDialog.Footer>

@@ -1,0 +1,68 @@
+@layer components {
+  .route-page.overview-page {
+    padding: clamp(0rem, 1.5cqi - 0.5rem, 1.5rem);
+    gap: clamp(1.75rem, 3cqi, 3rem);
+  }
+
+  .overview-page .route-page-header h1 {
+    font-size: clamp(1.5rem, 2.5cqi, 2rem);
+    font-weight: 550;
+  }
+
+  .overview-page .route-section-title {
+    font-size: clamp(1.125rem, 1.45vw, 1.375rem);
+    font-weight: 550;
+    letter-spacing: -0.015em;
+  }
+
+  .overview-layout {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 1.75rem;
+  }
+
+  .overview-column {
+    container: overview / inline-size;
+    display: flex;
+    min-width: 0;
+    flex-direction: column;
+    gap: 1.75rem;
+  }
+
+  @container route-page (width >= 56rem) {
+    .overview-layout {
+      grid-template-columns: minmax(0, 53fr) minmax(0, 47fr);
+      gap: clamp(1.5rem, 4.5cqi, 4rem);
+    }
+  }
+
+  .overview-link {
+    position: relative;
+    z-index: 0;
+    transition: color 140ms ease-out;
+  }
+
+  .overview-link::before {
+    position: absolute;
+    inset: 2px -0.25rem;
+    z-index: -1;
+    border-radius: var(--radius-md);
+    background: transparent;
+    pointer-events: none;
+    content: '';
+    transition: background-color 140ms ease-out;
+  }
+
+  .overview-link:is(:hover, :focus-visible)::before {
+    background: color-mix(in oklab, var(--accent) 55%, transparent);
+  }
+
+  .overview-link:focus-visible {
+    outline: none;
+  }
+
+  .overview-link:focus-visible::before {
+    outline: 2px solid var(--ring);
+    outline-offset: -2px;
+  }
+}

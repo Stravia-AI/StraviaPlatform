@@ -55,6 +55,48 @@ const exact: ModelChangeRecord = {
     },
   ],
 }
+test('automatic sync stays locked across catalog remounts until the original save completes', async ({ page }) => {
+  await prepareApp(page)
+  const gate = Promise.withResolvers<void>()
+  let enabled = true
+  let writes = 0
+  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: [provider] } }))
+  await page.route('**/api/v1/providers/*/models', (route) => route.fulfill({ json: { data: { models: [] } } }))
+  await page.route('**/api/v1/providers/*/models/sync-state', async (route) => {
+    if (route.request().method() === 'PUT') {
+      writes++
+      await gate.promise
+      enabled = route.request().postDataJSON().automatic_sync
+    }
+    await route.fulfill({
+      json: {
+        data: {
+          automatic_sync: enabled,
+          in_progress: false,
+          pause_reason: null,
+          last_check: null,
+          has_successful_sync: true,
+        },
+      },
+    })
+  })
+  await page.goto(`/providers/${provider.id}?view=models`)
+  const toggle = page.getByRole('switch', { name: 'Automatic sync' })
+  try {
+    await toggle.click()
+    await expect.poll(() => writes).toBe(1)
+    await page.getByRole('link', { name: 'Connection settings', exact: true }).click()
+    await expect(toggle).toHaveCount(0)
+    await page.goBack()
+    await expect(toggle).toBeDisabled()
+  } finally {
+    gate.resolve()
+  }
+  await expect(toggle).toBeEnabled()
+  await expect(toggle).not.toBeChecked()
+  expect(writes).toBe(1)
+})
+
 test('late automatic preference response cannot change another service', async ({ page }) => {
   await prepareApp(page)
   const other = { ...provider, id: 'other-provider', name: 'Other Service' }

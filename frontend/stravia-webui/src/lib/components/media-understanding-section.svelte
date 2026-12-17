@@ -1,7 +1,7 @@
 <script lang="ts">
 import * as m from '#lib/paraglide/messages.js'
 import { resolve } from '$app/paths'
-import { useQueryClient } from '@tanstack/svelte-query'
+import { createSnapshotWriter } from '#lib/snapshot-writer.js'
 import { toast } from 'svelte-sonner'
 import { admin } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
@@ -10,14 +10,14 @@ import { supportedThinkingLevel } from '#lib/media-understanding.js'
 import SearchCombobox from '#lib/components/search-combobox.svelte'
 import SettingRow from '#lib/components/setting-row.svelte'
 import SettingsSection from '#lib/components/settings/settings-section.svelte'
-import SettingsSheet from '#lib/components/settings/settings-sheet.svelte'
+import FormSheet from '#lib/components/form-sheet.svelte'
 import * as Alert from '#lib/components/ui/alert/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
 import * as Field from '#lib/components/ui/field/index.js'
 import * as Select from '#lib/components/ui/select/index.js'
 import { Spinner } from '#lib/components/ui/spinner/index.js'
 import { Switch } from '#lib/components/ui/switch/index.js'
-import type { MediaUnderstandingKindConfig, ThinkingLevel } from '#lib/types.js'
+import type { MediaUnderstandingConfigView, MediaUnderstandingKindConfig, ThinkingLevel } from '#lib/types.js'
 
 interface Props {
   kind: 'image'
@@ -26,7 +26,7 @@ interface Props {
 
 let { kind, config }: Props = $props()
 
-const queryClient = useQueryClient()
+const write = createSnapshotWriter<MediaUnderstandingConfigView>(() => ['media-understanding-config'])
 
 const labels = {
   title: () => m.media_understanding_image_title(),
@@ -81,12 +81,8 @@ async function toggleEnabled(enabled: boolean): Promise<void> {
   toggleSaving = true
   toggleError = ''
   try {
-    const view = await admin.mediaUnderstanding.update(kind, {
-      enabled,
-      model_id: config.model_id,
-      thinking_level: config.thinking_level,
-    })
-    queryClient.setQueryData(['media-understanding-config'], view)
+    const input = { enabled, model_id: config.model_id, thinking_level: config.thinking_level }
+    await write(() => admin.mediaUnderstanding.update(kind, input))
   } catch (error) {
     toggleError = localizeBackendErrorMessage(error)
   } finally {
@@ -95,16 +91,12 @@ async function toggleEnabled(enabled: boolean): Promise<void> {
 }
 
 async function save(): Promise<void> {
-  if (saving || !canSaveDraft) return
+  if (saving || toggleSaving || !canSaveDraft) return
   saving = true
   saveError = ''
   try {
-    const view = await admin.mediaUnderstanding.update(kind, {
-      enabled: config.enabled,
-      model_id: modelId || null,
-      thinking_level: thinkingLevel || null,
-    })
-    queryClient.setQueryData(['media-understanding-config'], view)
+    const input = { enabled: config.enabled, model_id: modelId || null, thinking_level: thinkingLevel || null }
+    await write(() => admin.mediaUnderstanding.update(kind, input))
     editorOpen = false
     toast.success(m.media_understanding_settings_saved())
   } catch (error) {
@@ -171,11 +163,11 @@ function selectThinkingLevel(value?: string): void {
   {/if}
 </SettingsSection>
 
-<SettingsSheet
+<FormSheet
   bind:open={editorOpen}
   title={labels.editBinding()}
   submitLabel={labels.saveBinding()}
-  submitDisabled={!canSaveDraft}
+  submitDisabled={toggleSaving || !canSaveDraft}
   {saving}
   error={saveError}
   draft={() => ({ modelId, thinkingLevel })}
@@ -214,4 +206,4 @@ function selectThinkingLevel(value?: string): void {
       </Select.Root>
     </Field.Field>
   </Field.Group>
-</SettingsSheet>
+</FormSheet>

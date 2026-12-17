@@ -252,6 +252,9 @@ function contrastIssues(target: 'palette' | 'focus'): string[] {
   for (const surface of ['primary', 'accent', 'sidebar-accent', 'destructive']) {
     check(surface + '-foreground', surface)
   }
+  for (const tone of ['warning', 'destructive', 'success']) {
+    for (const surface of ['background', 'card', 'popover']) check(tone, surface)
+  }
   check('input', 'background', 3)
   return issues
 }
@@ -510,6 +513,11 @@ test('custom backgrounds keep the chosen name across replacement, support remova
   await renamed.click()
   await name.fill('Discarded')
   await editor.getByRole('button', { name: 'Cancel' }).click()
+  const discard = page.getByRole('alertdialog', { name: 'Discard unsaved changes?' })
+  await discard.getByRole('button', { name: 'Keep editing' }).click()
+  await expect(name).toHaveValue('Discarded')
+  await name.press('Escape')
+  await discard.getByRole('button', { name: 'Discard changes' }).click()
   await renamed.click()
   await expect(name).toHaveValue('Evening lake')
   const chooser = page.waitForEvent('filechooser')
@@ -598,6 +606,7 @@ test('one custom slot syncs framing and deletion without replacing the selected 
   await expect(editor.getByRole('slider', { name: 'Side highlight' })).toHaveAttribute('aria-valuenow', '95')
   await editor.getByRole('radio', { name: 'Center', exact: true }).click()
   await editor.getByRole('button', { name: 'Cancel' }).click()
+  await page.getByRole('alertdialog').getByRole('button', { name: 'Discard changes' }).click()
   await expect.poll(offset).toBeGreaterThan(150)
   await page.setViewportSize({ width: 320, height: 740 })
   await expect.poll(offset).toBe(0)
@@ -636,6 +645,7 @@ test('one custom slot syncs framing and deletion without replacing the selected 
   await staleEditor.getByRole('button', { name: 'Save' }).click()
   await expect(staleEditor.getByRole('alert')).toBeVisible()
   await staleEditor.getByRole('button', { name: 'Cancel' }).click()
+  await peer.getByRole('alertdialog').getByRole('button', { name: 'Discard changes' }).click()
   await expect(peer.getByRole('radio', { name: 'mountain' })).toBeChecked()
   await peer.reload()
   await expect(peer.getByRole('radio', { name: 'mountain' })).toBeChecked()
@@ -677,6 +687,83 @@ test('a legacy image stays local until saved and keeps its localized default nam
     .toEqual({ mime: 'image/webp', data: firstWallpaper.toString('base64') })
   await page.getByRole('radio', { name: '简体中文' }).click()
   await expect(page.getByRole('radio', { name: '自定义', exact: true })).toBeChecked()
+})
+
+test('a short, narrow password sheet keeps its last field and actions reachable after resize', async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: 'reduce', colorScheme: 'dark' })
+  await page.goto('/account')
+  await page.getByRole('button', { name: 'Edit Password', exact: true }).click()
+  const sheet = page.getByRole('dialog', { name: 'Change password' })
+  const heading = sheet.getByRole('heading', { name: 'Change password' })
+  const last = sheet.getByLabel('Confirm password')
+  const save = sheet.getByRole('button', { name: 'Save password', exact: true })
+  const draft = '密碼-test'.repeat(12)
+  await sheet.getByLabel('Current password').fill('current')
+  await sheet.getByLabel('New password').fill(draft)
+  await last.fill('different')
+  await expect(save).toBeDisabled()
+  await page.setViewportSize({ width: 320, height: 288 })
+  const error = sheet.getByText('The passwords must match.')
+  await error.scrollIntoViewIfNeeded()
+  await expect(error).toBeInViewport({ ratio: 1 })
+  await expect(heading).toBeInViewport({ ratio: 1 })
+  await expect(save).toBeInViewport({ ratio: 1 })
+  await last.fill(draft)
+  await expect(last).toBeInViewport({ ratio: 1 })
+  await expect(error).toHaveCount(0)
+  await expect(save).toBeEnabled()
+  await save.click({ trial: true })
+  await expect(heading).toBeInViewport({ ratio: 1 })
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await expect(last).toHaveValue(draft)
+  const label = sheet.getByText('Confirm password', { exact: true })
+  const bounds = (await label.boundingBox())!
+  expect(bounds.y + bounds.height).toBeLessThanOrEqual((await last.boundingBox())!.y)
+})
+
+test('a long Chinese rule explanation stays beside its switch at 320px', async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem('stravia-locale', 'zh-CN'))
+  await page.emulateMedia({ reducedMotion: 'reduce' })
+  await page.route('**/api/v1/reversible-redaction/rules', (route) =>
+    route.fulfill({ json: { data: { rules: [], prefilter: '', filter: '' } } }),
+  )
+  await page.route('**/api/v1/reversible-redaction/discoveries?**', (route) =>
+    route.fulfill({ json: { data: { items: [], next_cursor: null } } }),
+  )
+  await page.goto('/reversible-redaction')
+  await page.getByRole('tab', { name: /现有规则/ }).click()
+  await page.getByRole('button', { name: '添加自定义规则' }).click()
+  const sheet = page.getByRole('dialog', { name: '添加自定义规则' })
+  const toggle = sheet.getByRole('switch', { name: '启用此规则' })
+  await expect(toggle).toBeChecked()
+  await page.setViewportSize({ width: 320, height: 520 })
+  await toggle.click()
+  await expect(toggle).not.toBeChecked()
+  const help = sheet.getByText(/^停用或删除此规则/)
+  await help.scrollIntoViewIfNeeded()
+  await expect(help).toBeInViewport({ ratio: 1 })
+  await expect(toggle).toBeInViewport({ ratio: 1 })
+  const text = (await help.boundingBox())!
+  const control = (await toggle.boundingBox())!
+  expect(text.x + text.width).toBeLessThanOrEqual(control.x)
+  await expect(sheet.getByRole('button', { name: '添加规则' })).toBeInViewport({ ratio: 1 })
+})
+
+test('provider actions start at the leading edge and split across the next step', async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: 'reduce' })
+  await page.goto('/providers')
+  await page.getByRole('button', { name: /Add (your first )?provider/ }).click()
+  const sheet = page.getByRole('dialog')
+  const cancel = sheet.getByRole('button', { name: 'Cancel', exact: true })
+  await expect(cancel).toBeVisible()
+  const bounds = (await sheet.boundingBox())!
+  const first = (await cancel.boundingBox())!
+  expect(first.x).toBeLessThan(bounds.x + bounds.width / 4)
+  await sheet.getByRole('button', { name: /^OpenAI Compatible / }).click()
+  const back = sheet.getByRole('button', { name: 'Back', exact: true })
+  await expect(back).toBeVisible()
+  expect((await back.boundingBox())!.x).toBeCloseTo(first.x, 0)
+  expect((await cancel.boundingBox())!.x).toBeGreaterThan(bounds.x + bounds.width / 2)
 })
 
 test('keyboard focus on a primary action has a solid contrasting outline', async ({ page }) => {

@@ -13,6 +13,7 @@ import {
   hasOtherSameTypeProvidersForModel,
   inheritGroupConfigForNewTarget,
   mergeLaneIntoUpper,
+  mergeThinkingDefaults,
   millisecondsToSeconds,
   moveModelGroupToDock,
   moveModelGroupToInsertion,
@@ -130,6 +131,28 @@ describe('route targets form', () => {
     expect(buildRouteTargets([target]).targets[0].thinking_level_map?.map((row) => row.level)).toEqual([
       'medium',
       'high',
+    ])
+  })
+
+  test('a sparse model refresh fills defaults without losing manual efforts or hidden levels', () => {
+    const target = createRouteTarget([], {
+      providerId: 'provider-a',
+      model: 'model-a',
+      enabled: true,
+      thinkingLevelMap: [
+        { level: 'off', control: { type: 'hidden' }, source: 'overridden' },
+        { level: 'high', control: { type: 'effort', value: 'deep' }, source: 'overridden' },
+        { level: 'max', control: { type: 'effort', value: 'max' }, source: 'generated' },
+      ],
+    })
+    target.thinkingLevelMap = mergeThinkingDefaults(target.thinkingLevelMap, [
+      { level: 'medium', control: { type: 'effort', value: 'medium' }, source: 'generated' },
+      { level: 'high', control: { type: 'hidden' }, source: 'generated' },
+    ])
+    expect(routeSupportedThinkingLevels([target])).toEqual(['medium', 'high'])
+    expect(buildRouteTargets([target]).targets[0].thinking_level_map).toEqual([
+      { level: 'off', control: { type: 'hidden' }, source: 'overridden' },
+      { level: 'high', control: { type: 'effort', value: 'deep' }, source: 'overridden' },
     ])
   })
 

@@ -10,6 +10,7 @@ import { cn } from '#lib/utils.js'
 import ResourceCount from '#lib/components/resource-count.svelte'
 import ResourceTableActions from '#lib/components/resource-table-actions.svelte'
 import SearchCombobox from '#lib/components/search-combobox.svelte'
+import { consumeCompositionKey } from '#lib/composition-key.js'
 import { idNameOption } from '#lib/search-combobox-option.js'
 import type { ResourceSearch } from '#lib/resource-search.svelte.js'
 import { Button } from '#lib/components/ui/button/index.js'
@@ -17,6 +18,7 @@ import type { DataTableController } from '#lib/components/ui/data-table/index.js
 import * as InputGroup from '#lib/components/ui/input-group/index.js'
 import * as Popover from '#lib/components/ui/popover/index.js'
 import * as Sheet from '#lib/components/ui/sheet/index.js'
+import * as ToggleGroup from '#lib/components/ui/toggle-group/index.js'
 
 let {
   search,
@@ -48,6 +50,7 @@ const narrow = $derived(width < 600)
 const Root = $derived(narrow ? Sheet.Root : Popover.Root)
 const Trigger = $derived(narrow ? Sheet.Trigger : Popover.Trigger)
 const selected = $derived(search.view.selected.length)
+const hasChips = $derived(!searchOnly && search.chipGroups.length > 0)
 const groups = $derived(
   search.groups.filter(
     (group) =>
@@ -56,7 +59,25 @@ const groups = $derived(
   ),
 )
 
-function keydown(event: KeyboardEvent) {
+function inputKeydown(event: KeyboardEvent) {
+  if (consumeCompositionKey(event, composing)) return
+  if (
+    event.key !== 'Escape' ||
+    open ||
+    event.defaultPrevented ||
+    event.altKey ||
+    event.metaKey ||
+    event.ctrlKey ||
+    event.shiftKey
+  )
+    return
+  event.stopPropagation()
+  event.preventDefault()
+  if (search.view.query) search.view.query = ''
+  else input?.blur()
+}
+
+function focusShortcut(event: KeyboardEvent) {
   if (
     event.defaultPrevented ||
     event.altKey ||
@@ -64,17 +85,10 @@ function keydown(event: KeyboardEvent) {
     event.ctrlKey ||
     event.shiftKey ||
     event.isComposing ||
-    composing ||
     event.keyCode === 229 ||
     open
   )
     return
-  if (event.key === 'Escape' && input && event.target === input) {
-    event.preventDefault()
-    if (search.view.query) search.view.query = ''
-    else input.blur()
-    return
-  }
   if (event.key !== '/' || !input?.getClientRects().length || !(event.target instanceof Element)) return
   if (
     event.target.closest(
@@ -112,34 +126,44 @@ function rememberPosition(node: HTMLElement) {
 }
 </script>
 
-<svelte:window onkeydown={keydown} />
+<svelte:window onkeydown={focusShortcut} />
 
-{#snippet chip(option: ResourceSearch['chips'][number], inPanel = false)}
-  <Button
-    size="xs"
-    variant="outline"
-    aria-pressed={option.selected}
-    aria-label={option.label + ' ' + option.count}
-    class={cn(
-      'h-auto max-w-full gap-1.5 border-input px-2 py-1 text-xs leading-4 whitespace-normal text-muted-foreground aria-pressed:border-primary/60 aria-pressed:bg-accent aria-pressed:text-accent-foreground',
-      inPanel ? (narrow ? 'min-h-10' : 'min-h-7') : 'min-h-(--resource-condition-height)',
-      !inPanel && 'shadow-none',
-      narrow && !inPanel && 'px-1.5',
-    )}
-    disabled={!option.count && !option.selected}
-    onclick={() => search.toggle(option)}>
-    <span class="min-w-0 wrap-anywhere">{option.label}</span>
-    <span class="font-technical tabular-nums">{option.count}</span>
-    {#if option.selected}
-      {#if inPanel}<CheckIcon data-icon="inline-end" />{:else}<XIcon data-icon="inline-end" />{/if}
-    {/if}
-  </Button>
+{#snippet choices(group: ResourceSearch['groups'][number], inPanel = false)}
+  {@const options = inPanel && group.picker ? group.options.filter((option) => option.selected) : group.options}
+  <ToggleGroup.Root
+    type="multiple"
+    variant="filter"
+    size="chip"
+    spacing={2}
+    rovingFocus={false}
+    class={inPanel ? 'max-w-full flex-wrap' : 'contents'}
+    aria-label={group.label}
+    bind:value={() => group.selected, (ids: string[]) => search.setGroup(group, ids)}>
+    {#each options as option (option.id)}
+      <ToggleGroup.Item
+        value={option.id}
+        aria-label={option.label + ' ' + option.count}
+        class={cn(
+          inPanel ? (narrow ? 'min-h-10' : 'min-h-7') : 'min-h-(--resource-condition-height)',
+          narrow && !inPanel && 'px-1.5',
+        )}
+        disabled={!option.count && !option.selected}>
+        <span class="min-w-0 wrap-anywhere">{option.label}</span>
+        <span class="font-technical tabular-nums">{option.count}</span>
+        {#if option.selected}
+          {#if inPanel}<CheckIcon data-icon="inline-end" />{:else}<XIcon data-icon="inline-end" />{/if}
+        {/if}
+      </ToggleGroup.Item>
+    {/each}
+  </ToggleGroup.Root>
 {/snippet}
 
 {#snippet chipList()}
-  {#each searchOnly ? [] : search.chips as option (JSON.stringify([option.group, option.id]))}
-    {@render chip(option)}
-  {/each}
+  {#if hasChips}
+    {#each search.chipGroups as group (group.id)}
+      {@render choices(group)}
+    {/each}
+  {/if}
   {#if search.active}
     <Button size="xs" variant="link" class={narrow ? 'px-0.5' : undefined} onclick={search.clear}>
       {m.common_clear()}
@@ -164,8 +188,8 @@ function rememberPosition(node: HTMLElement) {
   </div>
   <div class="flex min-h-0 flex-col gap-4 overflow-y-auto overscroll-contain p-4">
     {#each groups as group (group.id)}
-      <fieldset class="min-w-0">
-        <legend class="mb-1.5 text-xs font-medium">{group.label}</legend>
+      <div class="flex min-w-0 flex-col gap-1.5">
+        <h3 class="text-xs font-medium">{group.label}</h3>
         {#if group.picker}
           <SearchCombobox
             id={id + '-' + group.id}
@@ -185,12 +209,10 @@ function rememberPosition(node: HTMLElement) {
               if (option) search.toggle(option)
             }} />
         {/if}
-        <div class="flex flex-wrap gap-2">
-          {#each group.options as option (option.id)}
-            {#if !group.picker || option.selected}{@render chip(option, true)}{/if}
-          {/each}
-        </div>
-      </fieldset>
+        {#if !group.picker || group.selected.length}
+          {@render choices(group, true)}
+        {/if}
+      </div>
     {/each}
   </div>
   <div
@@ -223,6 +245,8 @@ function rememberPosition(node: HTMLElement) {
           aria-keyshortcuts="/"
           {placeholder}
           autocomplete="off"
+          onkeydown={inputKeydown}
+          onblur={() => (composing = false)}
           oncompositionstart={() => (composing = true)}
           oncompositionend={() => {
             composing = false
@@ -274,7 +298,7 @@ function rememberPosition(node: HTMLElement) {
           <Sheet.Content
             side="bottom"
             aria-describedby={undefined}
-            class="max-h-[85svh] gap-0 rounded-t-xl p-0"
+            class="max-h-[85svh] rounded-t-xl"
             showCloseButton={false}>
             {@render panel()}
           </Sheet.Content>
@@ -292,7 +316,7 @@ function rememberPosition(node: HTMLElement) {
     {/if}
   </div>
   {#if unifiedView && !narrow}
-    {#if (!searchOnly && search.chips.length) || search.active}
+    {#if hasChips || search.active}
       <div class="flex max-w-full flex-wrap items-center gap-2">
         {@render chipList()}
       </div>
@@ -312,12 +336,9 @@ function rememberPosition(node: HTMLElement) {
     {:else}
       {@render actions?.()}
     {/if}
-    {#if (!searchOnly && search.chips.length) || search.active || !unifiedView}
-      <div
-        class={narrow && !searchOnly && search.chips.length
-          ? 'mt-0.5 flex w-full flex-wrap items-center gap-1.5'
-          : 'contents'}>
-        {#if (!searchOnly && search.chips.length) || search.active}
+    {#if hasChips || search.active || !unifiedView}
+      <div class={narrow && hasChips ? 'mt-0.5 flex w-full flex-wrap items-center gap-1.5' : 'contents'}>
+        {#if hasChips || search.active}
           <div class={narrow ? 'contents' : 'flex max-w-full flex-wrap items-center gap-2'}>
             {@render chipList()}
           </div>

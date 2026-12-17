@@ -1,6 +1,7 @@
 <script lang="ts">
 import * as m from '#lib/paraglide/messages.js'
-import { createQuery, useQueryClient } from '@tanstack/svelte-query'
+import { createQuery } from '@tanstack/svelte-query'
+import { createSettingWrite } from './setting-write.js'
 
 import { admin } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
@@ -14,11 +15,12 @@ import { Spinner } from '#lib/components/ui/spinner/index.js'
 type PlatformToolDisplayMode = 'auto' | 'off'
 
 const SETTING_KEY = 'platform_tool_display'
-const queryClient = useQueryClient()
-const displayQuery = createQuery(() => ({
-  queryKey: ['setting', SETTING_KEY],
-  queryFn: () => admin.settings.get(SETTING_KEY),
-}))
+const queryKey = ['setting', SETTING_KEY] as const
+const saveDisplay = createSettingWrite(queryKey, async (next: PlatformToolDisplayMode) => {
+  await admin.settings.set(SETTING_KEY, next)
+  return next
+})
+const displayQuery = createQuery(() => ({ queryKey, queryFn: () => admin.settings.get(SETTING_KEY) }))
 
 let saving = $state(false)
 let saveError = $state('')
@@ -39,8 +41,7 @@ async function handleValueChange(next: PlatformToolDisplayMode): Promise<void> {
   saveError = ''
   failedMode = null
   try {
-    await admin.settings.set(SETTING_KEY, next)
-    queryClient.setQueryData(['setting', SETTING_KEY], next)
+    await saveDisplay(next)
   } catch (error) {
     saveError = localizeBackendErrorMessage(error)
     failedMode = next

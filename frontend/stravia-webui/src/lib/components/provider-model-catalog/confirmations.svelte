@@ -48,8 +48,8 @@ let {
   </AlertDialog.Content>
 </AlertDialog.Root>
 
-<AlertDialog.Root bind:open={() => deleteOpen, onDeleteOpenChange}>
-  <AlertDialog.Content onEscapeKeydown={(event: KeyboardEvent) => saving && event.preventDefault()}>
+<AlertDialog.Root pending={saving} bind:open={() => deleteOpen, onDeleteOpenChange}>
+  <AlertDialog.Content>
     <AlertDialog.Header>
       <AlertDialog.Title>
         {m.provider_model_catalog_delete_value({ id: detail?.metadata.name || detail?.id || m.common_model() })}
@@ -77,8 +77,8 @@ let {
       </div>
     {/if}
     <AlertDialog.Footer>
-      <AlertDialog.Cancel disabled={saving}>{m.common_cancel()}</AlertDialog.Cancel>
-      <AlertDialog.Action variant="destructive" disabled={saving || !routeReferencesReady} onclick={onDelete}>
+      <AlertDialog.Cancel>{m.common_cancel()}</AlertDialog.Cancel>
+      <AlertDialog.Action variant="destructive" disabled={!routeReferencesReady} onclick={onDelete}>
         {m.provider_model_catalog_remove_list()}
       </AlertDialog.Action>
     </AlertDialog.Footer>

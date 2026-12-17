@@ -620,7 +620,7 @@ async function handleImportOfflinePackage(event: SubmitEvent): Promise<void> {
               <div class="flex flex-wrap items-center gap-2">
                 <span>{installError.message}</span>
                 {#if installError.code}
-                  <Badge variant="outline" class="font-technical text-[11px]">{installError.code}</Badge>
+                  <Badge size="compact" variant="outline" class="font-technical">{installError.code}</Badge>
                 {/if}
               </div>
               {#if installError.rawDetail}
@@ -801,7 +801,7 @@ async function handleImportOfflinePackage(event: SubmitEvent): Promise<void> {
               <div class="flex flex-wrap items-center gap-2">
                 <span>{offlineError.message}</span>
                 {#if offlineError.code}
-                  <Badge variant="outline" class="font-technical text-[11px]">{offlineError.code}</Badge>
+                  <Badge size="compact" variant="outline" class="font-technical">{offlineError.code}</Badge>
                 {/if}
               </div>
               {#if offlineError.rawDetail}

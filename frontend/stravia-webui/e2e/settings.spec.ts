@@ -78,6 +78,88 @@ test('file settings save switches immediately and keep an unsaved address draft 
   await expect(upload).toBeChecked()
 })
 
+test('file edits merge in order, isolate failures and do not block unrelated settings', async ({ page }) => {
+  let saved = {
+    client_base_url: 'https://original.example',
+    external_signed_downloads: false,
+    file_public_base_url: null,
+    upload_prompt_injection: false,
+    s3: null,
+    image_compression: { ...defaultImageCompressionSettings },
+  }
+  const writes: (typeof saved)[] = []
+  const first = Promise.withResolvers<void>()
+  const failure = Promise.withResolvers<void>()
+  await page.route('**/api/v1/settings/artifact_settings', async (route) => {
+    if (route.request().method() === 'PUT') {
+      const value = JSON.parse(route.request().postDataJSON().value) as typeof saved
+      writes.push(value)
+      if (writes.length === 1) await first.promise
+      else if (writes.length === 3) {
+        await failure.promise
+        return route.fulfill({ status: 503, json: { error: 'Upload setting unavailable' } })
+      }
+      saved = value
+    }
+    await route.fulfill({ json: { data: JSON.stringify(saved) } })
+  })
+  await page.route('**/api/v1/settings/log_retention_days', (route) =>
+    route.fulfill({ json: { data: route.request().method() === 'PUT' ? null : '7' } }),
+  )
+  await page.goto('/settings?view=data')
+  const client = page.locator('#artifact-client-base-url')
+  const upload = page.locator('#artifact-upload-injection')
+  const compression = page.locator('#artifact-image-compression')
+  const retention = page.locator('#log-retention')
+  await client.fill('https://edited.example')
+  await upload.click()
+  await expect.poll(() => writes.length).toBe(1)
+  await compression.click()
+  await expect(compression).toBeDisabled()
+  await expect(upload).toBeDisabled()
+  await retention.fill('30')
+  await retention.press('Enter')
+  await expect(page.locator('#logs').getByRole('status')).toContainText('Saved')
+  expect(writes).toHaveLength(1)
+  first.resolve()
+  await expect(compression).toBeEnabled()
+  await expect(compression).not.toBeChecked()
+  await expect(upload).toBeChecked()
+  await expect(client).toHaveValue('https://edited.example')
+  expect(writes[1]).toMatchObject({
+    client_base_url: 'https://original.example',
+    upload_prompt_injection: true,
+    image_compression: { enabled: false },
+  })
+
+  await upload.click()
+  await expect.poll(() => writes.length).toBe(3)
+  await client.press('Enter')
+  await expect(client).toBeDisabled()
+  await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Network' }).click()
+  await expect(page).toHaveURL(/view=data$/)
+  await expect(discardDialog(page)).toHaveCount(0)
+  failure.resolve()
+  await expect(client).toBeEnabled()
+  await expect(upload).toHaveAccessibleDescription(/Upload setting unavailable/)
+  await expect(upload).toBeChecked()
+  expect(writes[3]).toMatchObject({
+    client_base_url: 'https://edited.example',
+    upload_prompt_injection: true,
+    image_compression: { enabled: false },
+  })
+  await compression.click()
+  await expect(compression).toBeChecked()
+  await expect(upload).toHaveAccessibleDescription(/Upload setting unavailable/)
+  await upload.click()
+  await expect(upload).not.toBeChecked()
+  await expect(upload).not.toHaveAccessibleDescription(/Upload setting unavailable/)
+  await page.reload()
+  await expect(client).toHaveValue('https://edited.example')
+  await expect(compression).toBeChecked()
+  await expect(upload).not.toBeChecked()
+})
+
 test('external signed downloads and S3 storage take effect only after their sheet is saved', async ({ page }) => {
   let saved = {
     client_base_url: 'https://client.example/prefix',
@@ -742,6 +824,50 @@ test('large text keeps diagnostics actions readable in the narrowest settings co
   await expect(download).toBeInViewport({ ratio: 1 })
   const main = page.getByRole('main')
   expect(await main.evaluate((node) => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(1)
+})
+
+test('an old preference read cannot undo local writes or swallow a newer sync request', async ({ page }) => {
+  const stale = Promise.withResolvers<void>()
+  const readStarted = Promise.withResolvers<void>()
+  const writeStarted = Promise.withResolvers<void>()
+  const save = Promise.withResolvers<void>()
+  let holdRead = false
+  let palette = 'sky'
+  let background = 'none'
+  await page.route('**/api/v1/account/preferences', async (route) => {
+    if (route.request().method() === 'PUT') {
+      writeStarted.resolve()
+      await save.promise
+      palette = route.request().postDataJSON().palette
+      return route.fulfill({ json: { ok: true } })
+    }
+    const data = { owner: 'playwright-admin', palette, background, custom: null }
+    if (holdRead) {
+      holdRead = false
+      readStarted.resolve()
+      await stale.promise
+    }
+    await route.fulfill({ json: { data } })
+  })
+  await page.goto('/account')
+  await expect(page.getByRole('radio', { name: 'Sky' })).toBeChecked()
+  holdRead = true
+  await page.evaluate(() => window.dispatchEvent(new Event('online')))
+  await readStarted.promise
+  const iris = page.getByRole('radio', { name: 'Iris' })
+  await iris.click()
+  await writeStarted.promise
+  background = 'winter'
+  await page.evaluate(() => window.dispatchEvent(new Event('online')))
+  save.resolve()
+  const winter = page.getByRole('radio', { name: 'Winter' })
+  await expect(winter).toBeChecked()
+  expect(palette).toBe('iris')
+  const oldResponse = page.waitForResponse('**/api/v1/account/preferences')
+  stale.resolve()
+  await (await oldResponse).finished()
+  await expect(winter).toBeChecked()
+  await expect(iris).toBeChecked()
 })
 
 test('hosts without account credentials still offer personal preferences', async ({ page }) => {
@@ -1588,6 +1714,7 @@ test('named proxy list adds and deletes entries while keeping a failed add draft
   let saved: { proxies: Array<{ id: string; name: string; url: string }> } = { proxies: [] }
   const submitted: (typeof saved)[] = []
   let rejectSave = true
+  const deletion = Promise.withResolvers<void>()
   await page.route('**/api/v1/settings/outbound-proxy/system', (route) =>
     route.fulfill({ json: { data: { source: 'os', detected_url: null } } }),
   )
@@ -1600,6 +1727,7 @@ test('named proxy list adds and deletes entries while keeping a failed add draft
     if (route.request().method() === 'PUT') {
       const value = JSON.parse(route.request().postDataJSON().value) as typeof saved
       submitted.push(value)
+      if (value.proxies.length === 0) await deletion.promise
       if (rejectSave) return route.fulfill({ status: 503, json: { error: 'Proxy storage unavailable' } })
       saved = value
     }
@@ -1640,9 +1768,22 @@ test('named proxy list adds and deletes entries while keeping a failed add draft
   await proxySection.getByRole('button', { name: 'More actions', exact: true }).click()
   await page.getByRole('menuitem', { name: 'Delete', exact: true }).click()
   const confirmDelete = page.getByRole('alertdialog', { name: 'Delete proxy' })
-  await confirmDelete.getByRole('button', { name: 'Delete', exact: true }).click()
+  const remove = confirmDelete.getByRole('button', { name: 'Delete', exact: true })
+  rejectSave = true
+  await remove.click()
+  await expect(remove).toBeDisabled()
+  await expect(confirmDelete.getByRole('button', { name: 'Cancel' })).toBeDisabled()
+  await page.keyboard.press('Escape')
+  await expect(confirmDelete).toBeVisible()
+  deletion.resolve()
+  await expect(confirmDelete.getByRole('alert')).toContainText('Proxy storage unavailable')
+  await expect(confirmDelete).toContainText('Tokyo')
+  expect(submitted).toHaveLength(3)
+  rejectSave = false
+  await remove.click()
   await expect(confirmDelete).toHaveCount(0)
   await expect(proxySection).toContainText('No custom proxies configured.')
+  await expect(proxySection.getByRole('button', { name: 'Add proxy', exact: true })).toBeFocused()
   expect(saved.proxies).toEqual([])
 })
 

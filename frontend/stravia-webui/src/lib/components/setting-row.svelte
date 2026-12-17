@@ -48,6 +48,7 @@ import { fieldControlWidths } from '#lib/components/ui/field/field-sizes.js'
 import FieldHelp from '#lib/components/ui/field/field-help.svelte'
 import TechnicalValue from '#lib/components/technical-value.svelte'
 import { Label } from '#lib/components/ui/label/index.js'
+import * as Item from '#lib/components/ui/item/index.js'
 import { cn } from '#lib/utils.js'
 
 let {
@@ -78,6 +79,7 @@ const hasControl = $derived(Boolean(children || value !== undefined || onedit))
 -->
 <div
   data-slot="setting-row"
+  style:--setting-control-width={controlSize ? fieldControlWidths[controlSize] : undefined}
   data-layout={layout}
   data-nested={nested ? 'true' : undefined}
   class={cn(
@@ -88,9 +90,9 @@ const hasControl = $derived(Boolean(children || value !== undefined || onedit))
     'in-data-[slot=settings-section-panel]:px-(--settings-row-inset,1rem) in-data-[slot=settings-section-panel]:min-h-12.5 in-data-[slot=settings-section-panel]:py-2.75 in-data-[slot=settings-section-panel]:hover:bg-muted/35 dark:in-data-[slot=settings-section-panel]:hover:bg-muted/20',
     className,
   )}>
-  <div
+  <Item.Root
     class={cn(
-      'flex min-w-0 gap-2',
+      'flex-nowrap items-stretch gap-2 border-0 p-0',
       nested && 'ms-2 border-s border-border ps-3.5 in-data-[slot=settings-section-panel]:ms-0',
       layout === 'inline'
         ? ['justify-between gap-4', description || note ? 'items-start' : 'items-center']
@@ -101,9 +103,9 @@ const hasControl = $derived(Boolean(children || value !== undefined || onedit))
               description || note ? '@min-[32rem]/setting-row:items-start' : '@min-[32rem]/setting-row:items-center',
             ],
     )}>
-    <div
+    <Item.Content
       class={cn(
-        'flex min-w-0 flex-1 flex-col gap-0.5',
+        'gap-0.5',
         hasControl &&
           layout === 'auto' &&
           !controlSize &&
@@ -111,28 +113,27 @@ const hasControl = $derived(Boolean(children || value !== undefined || onedit))
             ? '@min-[32rem]/setting-row:min-w-40'
             : '@min-[32rem]/setting-row:flex-none @min-[32rem]/setting-row:max-w-[45%]'),
       )}>
-      <div class="flex min-w-0 items-center gap-2">
+      <Item.Title class="flex-nowrap">
         {#if labelFor}
           <Label id={titleId} for={labelFor} class="min-w-0 text-sm leading-snug font-medium">{title}</Label>
         {:else}
-          <span id={titleId} class="min-w-0 text-sm leading-snug font-medium">{title}</span>
+          <span id={titleId} class="min-w-0">{title}</span>
         {/if}
         {#if hint}<FieldHelp {hint} />{/if}
-      </div>
+      </Item.Title>
       {#if description}
-        <p id={descriptionId} class="text-xs leading-normal text-muted-foreground">{description}</p>
+        <Item.Description id={descriptionId} class="text-xs">{description}</Item.Description>
       {/if}
       {@render note?.()}
-    </div>
+    </Item.Content>
     {#if hasControl}
-      <div
+      <Item.Actions
         data-slot="setting-row-control"
-        style:--setting-control-width={controlSize ? fieldControlWidths[controlSize] : undefined}
         class={cn(
-          'flex min-w-0 items-center gap-3',
+          'gap-3',
           onedit && 'justify-between',
           layout === 'inline'
-            ? 'shrink-0 justify-end'
+            ? ['shrink-0 justify-end', value !== undefined && 'max-w-[65%]']
             : layout === 'stacked'
               ? 'w-full'
               : [
@@ -142,7 +143,7 @@ const hasControl = $derived(Boolean(children || value !== undefined || onedit))
           controlSize && layout === 'auto' && '@min-[32rem]/setting-row:w-(--setting-control-width)',
         )}>
         {#if value !== undefined}
-          <TechnicalValue {value} class="text-muted-foreground" />
+          <TechnicalValue {value} wrap class="text-muted-foreground" />
         {/if}
         {@render children?.({ titleId, descriptionId })}
         {#if onedit}
@@ -152,11 +153,12 @@ const hasControl = $derived(Boolean(children || value !== undefined || onedit))
             variant="outline"
             size="sm"
             aria-labelledby="{editId} {titleId}"
+            aria-describedby={descriptionId}
             onclick={onedit}>
             {m.common_edit()}
           </Button>
         {/if}
-      </div>
+      </Item.Actions>
     {/if}
-  </div>
+  </Item.Root>
 </div>

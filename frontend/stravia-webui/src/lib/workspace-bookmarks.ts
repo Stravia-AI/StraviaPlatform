@@ -6,6 +6,37 @@ function connectTab(query: Pick<URLSearchParams, 'get'>) {
   return tab === 'code' || tab === 'mcp' ? tab : undefined
 }
 
+/** Build a query suffix for a new project. Copy only portable sub-tasks and complete windows, never resource IDs. */
+export function projectTaskSearch(task: string, query: Pick<URLSearchParams, 'get' | 'has'>): string {
+  if (task === 'chat' && query.get('view') === 'history') return '?view=history'
+  if (task === 'connect') {
+    const tab = connectTab(query)
+    return tab ? `?tab=${tab}` : ''
+  }
+  if (task !== 'stats' && task !== 'logs') return ''
+  const next = new URLSearchParams()
+  const tab = query.get('tab')
+  if (task === 'logs' && (tab === 'client-errors' || tab === 'upstream-errors')) next.set('tab', tab)
+  if (!query.has('start_at') && !query.has('end_at')) {
+    const duration = Number(query.get('duration_ms'))
+    if (Number.isSafeInteger(duration) && duration > 0) next.set('duration_ms', String(duration))
+  } else {
+    const start = Number(query.get('start_at'))
+    const end = Number(query.get('end_at'))
+    if (
+      query.get('start_at')?.trim() &&
+      Number.isSafeInteger(start) &&
+      Number.isSafeInteger(end) &&
+      start >= 0 &&
+      end > start
+    ) {
+      next.set('start_at', String(start))
+      next.set('end_at', String(end))
+    }
+  }
+  return next.size ? '?' + next.toString() : ''
+}
+
 /** Continue an unscoped bookmark only after the user chooses a project. Never forward arbitrary paths or key IDs. */
 export function selectedProjectPath(id: string, query: Pick<URLSearchParams, 'get'>): string {
   const task = query.get('task')
@@ -24,7 +55,8 @@ export function bookmarkDestination(
   const { pathname, search, hash } = url
   const searchParams = new URLSearchParams(search)
   const view = searchParams.get('view')
-  if (route?.task === 'features' && view && pathname === projectPath(route.id, 'features')) {
+  // The router decodes the project ID. Comparing the raw pathname to a rebuilt URL misses equivalent encodings.
+  if (route?.task === 'features' && view && /^\/projects\/[^/]+\/features\/?$/.test(pathname)) {
     if (!tabs) return null
     if (!tabs.some((tab) => tab.view === view)) return projectPath(route.id)
   }

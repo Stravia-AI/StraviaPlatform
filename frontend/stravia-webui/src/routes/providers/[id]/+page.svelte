@@ -57,11 +57,19 @@ const providerDescriptorsQuery = createQuery(() => ({
 }))
 
 const routesQuery = createQuery(() => ({ queryKey: ['models'], queryFn: admin.models.list }))
-let syncStatus = $state<'idle' | 'syncing' | 'success' | 'error'>('idle')
-let syncProviderId = $state('')
 const changesSheet = getModelChanges()
-let syncError = $state('')
-let autoSyncStarted = $state(false)
+// Returning to the same provider starts a new session, not the old in-flight sync.
+class SyncSession {
+  status = $state<'idle' | 'syncing' | 'success' | 'error'>('idle')
+  error = $state('')
+  automatic = $state(false)
+  readonly id: string
+
+  constructor(id: string) {
+    this.id = id
+  }
+}
+const syncSession = $derived(new SyncSession(providerId))
 let accountHoldExpanded = $state(true)
 const provider = $derived(providersQuery.data?.find((item) => item.id === providerId))
 const descriptor = $derived(providerDescriptorsQuery.data?.find((item) => item.provider_id === provider?.vendor))
@@ -149,8 +157,8 @@ afterNavigate(({ type, from, shallow }) => {
     createdProvider = type === 'goto' && from?.route.id === '/providers' ? page.state.createdProvider : undefined
 })
 $effect(() => {
-  if (createdProvider === providerId && provider && canDiscoverModels && !autoSyncStarted) {
-    autoSyncStarted = true
+  if (createdProvider === providerId && provider && canDiscoverModels && !syncSession.automatic) {
+    syncSession.automatic = true
     void syncModels()
   }
 })
@@ -161,27 +169,26 @@ function handleProviderSaved(saved: Provider): void {
   )
 }
 
-async function syncModels(id = providerId): Promise<ProviderModelSyncSummary | undefined> {
-  if (id === providerId && !canDiscoverModels) return undefined
-  if (id === providerId) {
-    syncProviderId = id
-    syncStatus = 'syncing'
-    syncError = ''
-  }
+async function syncModels(id = providerId, session = syncSession): Promise<ProviderModelSyncSummary | undefined> {
+  if (session.id !== id || session.status === 'syncing') return undefined
+  // 通知跨页面保留；重试原连接时只更新发起操作的会话，不修改后来打开的页面。
+  const retry = () => void syncModels(id, session)
+  session.status = 'syncing'
+  session.error = ''
   try {
     const summary = await admin.providers.syncModels(id)
-    if (id === providerId) syncStatus = 'success'
-    await queryClient.invalidateQueries({ queryKey: ['provider-models', id] })
-    await queryClient.invalidateQueries({ queryKey: ['provider-model-sync-state', id] })
-    syncToast(summary, changesSheet.reveal, () => void syncModels(id))
-    return summary
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ['provider-models', id] }),
+      queryClient.invalidateQueries({ queryKey: ['provider-model-sync-state', id] }),
+    ])
+    session.status = 'success'
+    syncToast(summary, changesSheet.reveal, retry)
+    return session === syncSession ? summary : undefined
   } catch (error) {
-    if (id === providerId) {
-      syncStatus = 'error'
-      syncError = modelChangeReason(localizeBackendErrorMessage(error))
-    }
-    syncErrorToast(error, changesSheet.reveal, () => void syncModels(id))
     await queryClient.invalidateQueries({ queryKey: ['provider-model-sync-state', id] })
+    session.status = 'error'
+    session.error = modelChangeReason(localizeBackendErrorMessage(error))
+    syncErrorToast(error, changesSheet.reveal, retry)
     return undefined
   }
 }
@@ -324,9 +331,9 @@ async function syncModels(id = providerId): Promise<ProviderModelSyncSummary | u
         {:else if reading.snapshot.loading || reading.snapshot.fetching}<Spinner
             aria-label={m.allowances_loading()} />{/if}
       {:else if effectiveView === 'models' && usesProviderModels}
-        {#if syncProviderId === providerId && (syncStatus === 'syncing' || syncStatus === 'error')}
+        {#if syncSession.status === 'syncing' || syncSession.status === 'error'}
           <section class="rounded-xl border p-4" aria-live="polite">
-            {#if syncStatus === 'syncing'}
+            {#if syncSession.status === 'syncing'}
               <div class="flex items-center gap-3">
                 <Spinner />
                 <div>
@@ -336,15 +343,15 @@ async function syncModels(id = providerId): Promise<ProviderModelSyncSummary | u
                   </p>
                 </div>
               </div>
-            {:else if syncStatus === 'error'}
+            {:else if syncSession.status === 'error'}
               <div class="flex flex-wrap items-center justify-between gap-3">
                 <div>
                   <p class="font-medium text-destructive">
-                    {autoSyncStarted
+                    {syncSession.automatic
                       ? m.providers_connection_saved_but_models_couldn_t_synced()
                       : m.model_changes_failed()}
                   </p>
-                  <p class="mt-1 text-sm text-muted-foreground">{syncError}</p>
+                  <p class="mt-1 text-sm text-muted-foreground">{syncSession.error}</p>
                 </div>
                 <Button variant="outline" onclick={() => void syncModels()}>
                   <RefreshCwIcon data-icon="inline-start" />{m.common_try_again()}
@@ -357,7 +364,8 @@ async function syncModels(id = providerId): Promise<ProviderModelSyncSummary | u
           providerId={provider.id}
           routes={routesQuery.data ?? []}
           routeReferencesReady={!routesQuery.isPending && !routesQuery.isError}
-          onSync={canDiscoverModels ? syncModels : undefined} />
+          syncing={syncSession.status === 'syncing'}
+          onSync={syncModels} />
       {:else}
         <section class="route-section" aria-labelledby="provider-route-references-title">
           <h2 id="provider-route-references-title" class="sr-only">{m.providers_used_models()}</h2>

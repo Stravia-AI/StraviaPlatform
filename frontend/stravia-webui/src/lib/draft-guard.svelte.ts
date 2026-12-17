@@ -1,11 +1,42 @@
 import { beforeNavigate, goto } from '$app/navigation'
 import { resolve } from '$app/paths'
-import { untrack } from 'svelte'
+import { createContext, onDestroy, untrack } from 'svelte'
+import { SvelteMap } from 'svelte/reactivity'
 import type { Path } from '$app/types'
 import { DraftGuardController, type DraftGuardDecision, type DraftGuardState } from '#lib/draft-guard.js'
 
+const [getDrafts, setDrafts] = createContext<Map<DraftGuardController, DraftGuardState>>()
+
+/** 根布局初始化一次。整页离开只确认一次；局部关闭仍由各自的守卫处理。 */
+export function provideDraftNavigation(): void {
+  const drafts = setDrafts(new SvelteMap())
+  beforeNavigate((navigation) => {
+    if (navigation.shallow && navigation.type === 'goto') return
+    let owner: DraftGuardController | undefined
+    for (const [guard, state] of drafts) {
+      if (guard.confirming || state.busy()) {
+        navigation.cancel()
+        return
+      }
+      // 子编辑器晚于所在页面注册；优先使用最内层确认框。
+      if (state.dirty()) owner = guard
+    }
+    if (!owner) return
+    let leave: (() => unknown) | undefined
+    if (navigation.type === 'popstate') {
+      const delta = navigation.delta
+      if (delta !== undefined) leave = () => window.history.go(delta)
+    } else if (navigation.to && !navigation.willUnload) {
+      const { pathname, search, hash } = navigation.to.url
+      const destination = resolve(`${pathname.slice(resolve('').length)}${search}${hash}` as Path)
+      leave = () => goto(destination)
+    }
+    owner.guardNavigation(navigation, leave)
+  })
+}
+
 /**
- * 资源草稿的离开保护（Svelte 壳）。必须在组件初始化时创建，因为它注册 `beforeNavigate`。
+ * 资源草稿的离开保护（Svelte 壳）。必须在组件初始化时创建，随组件销毁注销。
  *
  * ```svelte
  * const guard = new DraftGuard({ dirty: () => baseline.dirty, busy: () => saving })
@@ -33,21 +64,9 @@ export class DraftGuard {
       this.confirming = confirming
     })
 
-    beforeNavigate((navigation) => {
-      // 同页 shallow goto（例如更新 query）不是离开。
-      if (navigation.shallow && navigation.type === 'goto') return
-      const { to } = navigation
-      let leave: (() => unknown) | undefined
-      if (navigation.type === 'popstate') {
-        const delta = navigation.delta
-        leave = delta === undefined ? undefined : () => window.history.go(delta)
-      } else if (to) {
-        const { pathname, search, hash } = to.url
-        const destination = resolve(`${pathname.slice(resolve('').length)}${search}${hash}` as Path)
-        leave = () => goto(destination)
-      }
-      this.#controller.guardNavigation(navigation, leave)
-    })
+    const drafts = getDrafts()
+    drafts.set(this.#controller, state)
+    onDestroy(() => drafts.delete(this.#controller))
   }
 
   get busy(): boolean {

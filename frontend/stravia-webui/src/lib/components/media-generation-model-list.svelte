@@ -4,6 +4,7 @@ import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import TechnicalValue from '#lib/components/technical-value.svelte'
 import { Skeleton } from '#lib/components/ui/skeleton/index.js'
+import * as Item from '#lib/components/ui/item/index.js'
 import { sortLogicalModels } from '#lib/logical-model.js'
 import type { EligibleMediaGenerationRoute, MediaGenerationKind } from '#lib/types.js'
 import { cn } from '#lib/utils.js'
@@ -47,14 +48,16 @@ const sortedRoutes = $derived(
     {#each sortedRoutes as route (route.id)}
       {@const name = route.name?.trim() ?? ''}
       {@const named = Boolean(name) && name !== route.id}
-      <li class="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1 py-2 first:pt-0 last:pb-0">
-        {#if named}
-          <span class="min-w-0 text-sm">{name}</span>
-        {/if}
-        <!-- 未命名模型的 ID 就是主识别信息：靠左按技术值显示；有名称时靠右作为只读值。 -->
-        <div class={cn('flex min-w-0 max-w-full items-center', named && 'ml-auto')}>
-          <TechnicalValue value={route.id} copyable class={named ? 'text-muted-foreground' : undefined} />
-        </div>
+      <li class="min-w-0 py-2 first:pt-0 last:pb-0">
+        <Item.Root class="gap-x-4 gap-y-1 border-0 p-0">
+          {#if named}
+            <Item.Title>{name}</Item.Title>
+          {/if}
+          <!-- 未命名模型的 ID 就是主识别信息：靠左按技术值显示；有名称时靠右作为只读值。 -->
+          <Item.Actions class={cn('max-w-full', named && 'ms-auto')}>
+            <TechnicalValue value={route.id} wrap copyable class={named ? 'text-muted-foreground' : undefined} />
+          </Item.Actions>
+        </Item.Root>
       </li>
     {/each}
   </ul>

@@ -1,6 +1,7 @@
 <script lang="ts">
 import * as m from '#lib/paraglide/messages.js'
-import { createQuery, useQueryClient } from '@tanstack/svelte-query'
+import { createQuery } from '@tanstack/svelte-query'
+import { createSettingWrite } from './setting-write.js'
 import DownloadIcon from '@lucide/svelte/icons/download'
 import Trash2Icon from '@lucide/svelte/icons/trash-2'
 import { listen } from '@tauri-apps/api/event'
@@ -15,21 +16,26 @@ import RequestFailure from '#lib/components/request-failure.svelte'
 import SettingRow from '#lib/components/setting-row.svelte'
 import SettingsSection from '#lib/components/settings/settings-section.svelte'
 import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js'
-import { Button, buttonVariants } from '#lib/components/ui/button/index.js'
+import { Button } from '#lib/components/ui/button/index.js'
+import * as Field from '#lib/components/ui/field/index.js'
 import { Skeleton } from '#lib/components/ui/skeleton/index.js'
 import { Spinner } from '#lib/components/ui/spinner/index.js'
 import { Switch } from '#lib/components/ui/switch/index.js'
 
-const queryClient = useQueryClient()
-const debugQuery = createQuery(() => ({ queryKey: ['observation-debug'], queryFn: admin.observations.debug }))
+const debugKey = ['observation-debug'] as const
+const recordingKey = ['performance-recording'] as const
+const clearDebug = createSettingWrite(debugKey, (_input: void) => admin.observations.clearDebug())
+const saveRecording = createSettingWrite(recordingKey, (enabled: boolean) => admin.performance.setRecording(enabled))
+const debugQuery = createQuery(() => ({ queryKey: debugKey, queryFn: admin.observations.debug }))
 const recordingQuery = createQuery(() => ({
-  queryKey: ['performance-recording'],
+  queryKey: recordingKey,
   queryFn: admin.performance.recordingState,
   refetchInterval: (query) => (query.state.data?.enabled ? 5000 : false),
 }))
 let changingRecording = $state(false)
 let clearingDebug = $state(false)
 let clearConfirmOpen = $state(false)
+let clearError = $state('')
 let downloadingPerformance = $state(false)
 let performanceDownloadHref: string | undefined
 let performanceDownloadDisposed = false
@@ -63,12 +69,12 @@ function formatRemaining(ms: number | null | undefined): string {
 async function clearDebugData(): Promise<void> {
   if (clearingDebug) return
   clearingDebug = true
+  clearError = ''
   try {
-    const updated = await admin.observations.clearDebug()
-    queryClient.setQueryData(['observation-debug'], updated)
+    await clearDebug()
     clearConfirmOpen = false
   } catch (error) {
-    toast.error(localizeBackendErrorMessage(error))
+    clearError = localizeBackendErrorMessage(error)
   } finally {
     clearingDebug = false
   }
@@ -78,8 +84,7 @@ async function setRecording(enabled: boolean): Promise<void> {
   if (changingRecording) return
   changingRecording = true
   try {
-    const updated = await admin.performance.setRecording(enabled)
-    queryClient.setQueryData(['performance-recording'], updated)
+    await saveRecording(enabled)
   } catch (error) {
     toast.error(localizeBackendErrorMessage(error))
   } finally {
@@ -196,6 +201,7 @@ async function downloadPerformance(): Promise<void> {
         disabled={clearingDebug}
         aria-busy={clearingDebug}
         onclick={() => {
+          clearError = ''
           clearConfirmOpen = true
         }}>
         {#if clearingDebug}
@@ -210,23 +216,21 @@ async function downloadPerformance(): Promise<void> {
     {@render queryFeedback(debugQuery, m.settings_diagnostics_load_failed())}
   {/if}
   {#if recordingQuery.isSuccess}
+    {@const recording = recordingQuery.data}
     <SettingRow
       layout="inline"
       title={m.settings_performance_recording()}
       labelFor="diagnostics-performance-recording"
       hint={m.settings_performance_recording_description()}
-      value={recordingQuery.data.enabled
-        ? m.settings_performance_recording_active({ remaining: formatRemaining(recordingQuery.data.remaining_ms) })
+      value={recording.enabled
+        ? m.settings_performance_recording_active({ remaining: formatRemaining(recording.remaining_ms) })
         : undefined}>
       {#if changingRecording}<Spinner aria-label={m.settings_saving()} />{/if}
       <Switch
         id="diagnostics-performance-recording"
-        checked={recordingQuery.data.enabled}
         disabled={changingRecording}
         aria-busy={changingRecording}
-        onCheckedChange={(checked: boolean) => {
-          void setRecording(checked)
-        }} />
+        bind:checked={() => recording.enabled, (enabled: boolean) => void setRecording(enabled)} />
     </SettingRow>
   {:else}
     {@render queryFeedback(recordingQuery, m.settings_performance_recording())}
@@ -250,7 +254,7 @@ async function downloadPerformance(): Promise<void> {
   </SettingRow>
 </SettingsSection>
 
-<AlertDialog.Root bind:open={clearConfirmOpen}>
+<AlertDialog.Root bind:open={clearConfirmOpen} pending={clearingDebug}>
   <AlertDialog.Content>
     <AlertDialog.Header>
       <AlertDialog.Title>{m.observation_clear_debug()}</AlertDialog.Title>
@@ -258,15 +262,10 @@ async function downloadPerformance(): Promise<void> {
         {m.observation_clear_debug_warning({ retained: formatBytes(debugQuery.data?.retained_bytes ?? 0) })}
       </AlertDialog.Description>
     </AlertDialog.Header>
+    {#if clearError}<Field.Error>{clearError}</Field.Error>{/if}
     <AlertDialog.Footer>
-      <AlertDialog.Cancel disabled={clearingDebug}>{m.common_cancel()}</AlertDialog.Cancel>
-      <AlertDialog.Action
-        class={buttonVariants({ variant: 'destructive' })}
-        disabled={clearingDebug}
-        aria-busy={clearingDebug}
-        onclick={() => {
-          void clearDebugData()
-        }}>
+      <AlertDialog.Cancel>{m.common_cancel()}</AlertDialog.Cancel>
+      <AlertDialog.Action variant="destructive" onclick={() => void clearDebugData()}>
         {m.observation_clear_debug()}
       </AlertDialog.Action>
     </AlertDialog.Footer>

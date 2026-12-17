@@ -266,7 +266,7 @@ function formatPhysicalMetrics(item: WorkerTaskItem): string[] {
           role="row"
           class={['grid gap-x-5 gap-y-2 py-3 not-first:border-t @min-[52rem]/worker-tasks:items-center', columns]}>
           <div role="cell">
-            <Badge variant="outline" class="text-[11px] font-normal">{kindBadgeLabel(item.kind)}</Badge>
+            <Badge size="compact" variant="outline" class="font-normal">{kindBadgeLabel(item.kind)}</Badge>
           </div>
 
           <div role="cell">
@@ -284,7 +284,7 @@ function formatPhysicalMetrics(item: WorkerTaskItem): string[] {
                 <span class="font-technical text-[11px] text-muted-foreground">{item.engine_id}</span>
               {/if}
               {#if item.stage}
-                <Badge variant="secondary" class="font-technical text-[11px]">{item.stage}</Badge>
+                <Badge size="compact" variant="secondary" class="font-technical">{item.stage}</Badge>
               {/if}
             </div>
             {#if pct !== null}

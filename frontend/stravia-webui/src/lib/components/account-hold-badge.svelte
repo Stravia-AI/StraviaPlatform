@@ -5,6 +5,8 @@ import { formatLogTime } from '#lib/format.js'
 import { localeState } from '#lib/localization.svelte.js'
 import { accountHoldReasonLabel, accountHoldStatusTone } from '#lib/provider-account-hold.js'
 import { cn } from '#lib/utils.js'
+import { badgeVariants } from '#lib/components/ui/badge/index.js'
+import StatusIndicator from '#lib/components/status-indicator.svelte'
 import * as Tooltip from '#lib/components/ui/tooltip/index.js'
 
 interface Props {
@@ -36,11 +38,8 @@ function handleClick(): void {
   <Tooltip.Trigger
     type="button"
     class={cn(
-      'relative inline-flex shrink-0 items-center gap-1.5 rounded-md border px-2 py-0.5 text-start text-xs leading-4 font-medium whitespace-nowrap transition-colors duration-[140ms] ease-[cubic-bezier(0.2,0,0,1)]',
+      badgeVariants({ variant: tone === 'error' ? 'destructive' : 'warning' }),
       onclick ? 'cursor-pointer' : 'cursor-help',
-      tone === 'error'
-        ? 'border-destructive/40 bg-destructive/10 text-destructive hover:bg-destructive/15'
-        : 'border-warning/40 bg-warning/10 text-warning hover:bg-warning/15',
       className,
     )}
     aria-label={label}
@@ -49,12 +48,7 @@ function handleClick(): void {
     onclick={handleClick}
     data-testid="provider-account-hold-badge"
     data-hold-reason={hold.reason}>
-    {#if tone === 'error'}
-      <span class="size-1.5 shrink-0 rotate-45 rounded-[1px] bg-destructive" aria-hidden="true"></span>
-    {:else}
-      <span class="h-0.5 w-2.5 shrink-0 rounded-full bg-warning" aria-hidden="true"></span>
-    {/if}
-    <span>{label}</span>
+    <StatusIndicator compact {tone} {label} />
   </Tooltip.Trigger>
   <Tooltip.Content id={hintId} role="tooltip" sideOffset={4} class="max-w-[min(22rem,calc(100vw-2rem))]">
     <div class="grid gap-1.5">

@@ -1,9 +1,7 @@
 <script lang="ts">
 import * as m from '#lib/paraglide/messages.js'
 import PencilIcon from '@lucide/svelte/icons/pencil'
-import { createQuery } from '@tanstack/svelte-query'
-
-import { loadRpm, rpmQueryKey } from '#lib/rpm.js'
+import type { createRpmQuery } from '#lib/rpm.js'
 import { Button } from '#lib/components/ui/button/index.js'
 import * as Popover from '#lib/components/ui/popover/index.js'
 import { Spinner } from '#lib/components/ui/spinner/index.js'
@@ -14,25 +12,37 @@ let {
   modelId,
   modelName,
   compact = false,
-}: { providerId: string; modelId: string; modelName: string; compact?: boolean } = $props()
+  query,
+  limit,
+}: {
+  providerId: string
+  modelId: string
+  modelName: string
+  compact?: boolean
+  query: ReturnType<typeof createRpmQuery>
+  limit?: number
+} = $props()
 
-const query = createQuery(() => ({ queryKey: rpmQueryKey, queryFn: loadRpm }))
-const destination = $derived(
-  query.data?.destinations.find((item) => item.provider_id === providerId && item.model === modelId),
-)
 const summary = $derived(
   query.isPending
     ? m.common_settings_loading()
     : query.error || !query.data
       ? m.common_unavailable()
-      : destination?.rpm_limit
-        ? m.rpm_value({ limit: destination.rpm_limit })
+      : limit
+        ? m.rpm_value({ limit })
         : m.api_key_editor_unlimited(),
 )
 let open = $state(false)
+let saving = $state(false)
 </script>
 
-<Popover.Root bind:open>
+<Popover.Root
+  bind:open={
+    () => open,
+    (value) => {
+      if (!saving) open = value
+    }
+  }>
   <Popover.Trigger>
     {#snippet child({ props })}
       <Button
@@ -61,7 +71,13 @@ let open = $state(false)
       {/if}
     </Popover.Header>
     {#if open}
-      <RpmForm {providerId} {modelId} onSaved={() => (open = false)} onCancel={() => (open = false)} />
+      <RpmForm
+        {providerId}
+        {modelId}
+        {query}
+        onSavingChange={(value: boolean) => (saving = value)}
+        onSaved={() => (open = false)}
+        onCancel={() => (open = false)} />
     {/if}
   </Popover.Content>
 </Popover.Root>

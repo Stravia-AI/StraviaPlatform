@@ -1,5 +1,33 @@
 import { expect, test } from 'bun:test'
+import { bookmarkDestination, projectTaskSearch } from '../src/lib/workspace-bookmarks'
 import { canDeleteProject, projectRoute, projectPath, workspaceProject } from '../src/lib/project-workspace'
+
+test('project switches keep a complete time window and portable task, never the old object or filter', () => {
+  const selection = new URLSearchParams(
+    'tab=client-errors&start_at=0&end_at=900000&interaction=a&api_key_id=b&project_id=old',
+  )
+  expect(projectTaskSearch('logs', selection)).toBe('?tab=client-errors&start_at=0&end_at=900000')
+  expect(projectTaskSearch('stats', selection)).toBe('?start_at=0&end_at=900000')
+  expect(projectTaskSearch('api-keys', selection)).toBe('')
+  expect(projectTaskSearch('logs', new URLSearchParams('tab=platform-errors&duration_ms=3600000&worker=w'))).toBe(
+    '?duration_ms=3600000',
+  )
+  for (const query of ['start_at=&end_at=1', 'start_at=2&end_at=1', 'start_at=10&duration_ms=500', 'duration_ms=1.5']) {
+    expect(projectTaskSearch('stats', new URLSearchParams(query))).toBe('')
+  }
+  expect(projectTaskSearch('chat', new URLSearchParams('view=history&conversation=c'))).toBe('?view=history')
+  expect(projectTaskSearch('connect', new URLSearchParams('tab=mcp&key_id=k'))).toBe('?tab=mcp')
+})
+
+test('feature bookmarks wait for extension eligibility even when the project segment is percent-encoded', () => {
+  const url = new URL('https://example.org/projects/%74eam/features?view=report')
+  const route = { id: 'team', task: 'features' }
+  expect(bookmarkDestination(url, route, undefined)).toBeNull()
+  expect(bookmarkDestination(url, route, [])).toBe('/projects/team')
+  expect(bookmarkDestination(url, route, [{ view: 'report' }])).toBeUndefined()
+  url.pathname += '/web-search'
+  expect(bookmarkDestination(url, route, undefined)).toBeUndefined()
+})
 
 test('an in-flight response can only supply the project its tab is displaying', () => {
   const first = projectRoute('/projects/[id]', 'first')

@@ -70,6 +70,7 @@ import PageHeader from '#lib/components/page-header.svelte'
 import RoutePage from '#lib/components/route-page.svelte'
 import StatusIndicator from '#lib/components/status-indicator.svelte'
 import { Badge, type BadgeVariant } from '#lib/components/ui/badge/index.js'
+import * as ToggleGroup from '#lib/components/ui/toggle-group/index.js'
 import { Button, buttonVariants } from '#lib/components/ui/button/index.js'
 import * as Field from '#lib/components/ui/field/index.js'
 import * as Select from '#lib/components/ui/select/index.js'
@@ -453,7 +454,7 @@ function statusPresentation(status: ProviderAllowanceStatus): { label: string; v
 function rowStatusPresentation(
   snapshot: ProviderAllowanceSnapshot,
   accountHold: ProviderAccountHold | null,
-): { label: string; variant: BadgeVariant; className?: string } | undefined {
+): { label: string; variant: BadgeVariant } | undefined {
   if (snapshot.status === 'fresh') return undefined
   if (snapshot.status === 'error') {
     if (accountHold) return undefined
@@ -463,8 +464,7 @@ function rowStatusPresentation(
           snapshot.error.verification?.kind === 'appeal'
             ? m.allowances_status_appeal_required()
             : m.allowances_status_verification_required(),
-        variant: 'outline',
-        className: 'border-warning/40 text-warning',
+        variant: 'warning',
       }
     }
   }
@@ -804,7 +804,7 @@ function openAllowance(providerId: string): void {
               {:else if provider.summary.state === 'normal'}
                 <span>{m.allowances_condition_normal()}</span>
               {/if}
-              {#if presentation}<Badge variant={presentation.variant} class={presentation.className}>
+              {#if presentation}<Badge variant={presentation.variant}>
                   {presentation.label}
                 </Badge>{/if}
               {#if provider.checkError || provider.refreshError}<span class="text-warning">
@@ -995,20 +995,29 @@ function openAllowance(providerId: string): void {
       </ResourceToolbar>
       <div class="flex min-w-0 flex-wrap items-center justify-between gap-x-4 gap-y-2">
         <div class="flex flex-wrap items-center gap-1.5">
-          {#each states as option (option.id)}
-            <Button
-              size="xs"
-              variant="outline"
-              aria-pressed={option.selected}
-              class="h-8 gap-1.5 px-1.5 text-xs tabular-nums aria-pressed:border-primary/60 aria-pressed:bg-accent @2xl:h-[1.625rem] @lg:px-2"
-              onclick={() => {
-                search.reset()
-                if (option.id !== 'all') search.toggle(option)
-              }}>
-              {option.label}
-              {option.count}
-            </Button>
-          {/each}
+          <ToggleGroup.Root
+            type="multiple"
+            variant="filter"
+            size="chip"
+            spacing={2}
+            class="flex-wrap"
+            aria-label={m.common_status()}
+            bind:value={
+              () => states.filter((state) => state.selected).map((state) => state.id),
+              (values: string[]) => {
+                const group = search.groups[0]
+                if (group.selected.length && values.includes('all')) search.reset()
+                else
+                  search.setGroup(
+                    group,
+                    values.filter((id) => id !== 'all'),
+                  )
+              }
+            }>
+            {#each states as option (option.id)}
+              <ToggleGroup.Item value={option.id}>{option.label} {option.count}</ToggleGroup.Item>
+            {/each}
+          </ToggleGroup.Root>
           {#if hasFilters}<Button variant="link" size="xs" onclick={resetFilters}>{m.resource_reset()}</Button>{/if}
         </div>
         <div class="ms-auto">{@render valueModeTabs()}</div>

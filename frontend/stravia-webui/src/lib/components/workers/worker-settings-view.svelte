@@ -292,18 +292,22 @@ function parseOptionalInt(raw: string, min: number): { value: number | null; val
 }
 
 const validationIssue = $derived.by(() => {
-  if (!form.name.trim()) return m.workers_create_name_required()
-  if (!parseOptionalInt(form.maxConcurrentTasks, 1).valid) return m.workers_policy_positive_int_error()
-  if (!parseOptionalInt(form.maxConcurrentSessions, 1).valid) return m.workers_policy_positive_int_error()
-  if (!parseOptionalInt(form.maxVramMb, 1).valid) return m.workers_policy_positive_int_error()
-  if (!parseOptionalInt(form.idleUnloadSecs, 0).valid) return m.workers_policy_non_negative_int_error()
+  if (!form.name.trim()) return { field: 'worker-edit-name', message: m.workers_create_name_required() }
+  if (!parseOptionalInt(form.maxConcurrentTasks, 1).valid)
+    return { field: 'worker-policy-max-tasks', message: m.workers_policy_positive_int_error() }
+  if (!parseOptionalInt(form.maxConcurrentSessions, 1).valid)
+    return { field: 'worker-policy-max-sessions', message: m.workers_policy_positive_int_error() }
+  if (!parseOptionalInt(form.maxVramMb, 1).valid)
+    return { field: 'worker-policy-max-vram', message: m.workers_policy_positive_int_error() }
+  if (!parseOptionalInt(form.idleUnloadSecs, 0).valid)
+    return { field: 'worker-policy-idle-unload', message: m.workers_policy_non_negative_int_error() }
   if (form.maxDownloadMib.trim() && mibToBytesPerSec(form.maxDownloadMib) === null) {
-    return m.workers_download_rate_limit_invalid()
+    return { field: 'worker-policy-download-rate', message: m.workers_download_rate_limit_invalid() }
   }
   if (form.proxyMode === 'explicit' && !form.proxyUrl.trim()) {
-    return m.workers_policy_proxy_url_required()
+    return { field: 'worker-policy-proxy-url', message: m.workers_policy_proxy_url_required() }
   }
-  return ''
+  return null
 })
 
 function resetSettingsForm(): void {
@@ -314,11 +318,7 @@ function resetSettingsForm(): void {
 
 async function saveWorkerSettings(event: SubmitEvent): Promise<void> {
   event.preventDefault()
-  if (savingSettings) return
-  if (validationIssue) {
-    settingsError = validationIssue
-    return
-  }
+  if (savingSettings || !baseline.dirty || validationIssue) return
 
   savingSettings = true
   settingsError = ''
@@ -503,7 +503,13 @@ async function saveWorkerSettings(event: SubmitEvent): Promise<void> {
     <fieldset class="m-0 flex min-w-0 flex-col gap-8 border-0 p-0" disabled={savingSettings}>
       <SettingsSection id="worker-general-settings" title={m.workers_general_section()}>
         <SettingRow title={m.common_name()} labelFor="worker-edit-name" layout="stacked">
-          <Input id="worker-edit-name" bind:value={form.name} required autocomplete="off" />
+          <Input
+            id="worker-edit-name"
+            aria-invalid={validationIssue?.field === 'worker-edit-name'}
+            aria-describedby={validationIssue?.field === 'worker-edit-name' ? 'worker-policy-issue' : undefined}
+            bind:value={form.name}
+            required
+            autocomplete="off" />
         </SettingRow>
         <SettingRow
           title={m.workers_tags_label()}
@@ -533,12 +539,14 @@ async function saveWorkerSettings(event: SubmitEvent): Promise<void> {
           controlSize="number">
           <Input
             id="worker-policy-max-tasks"
+            aria-invalid={validationIssue?.field === 'worker-policy-max-tasks'}
+            aria-describedby={validationIssue?.field === 'worker-policy-max-tasks' ? 'worker-policy-issue' : undefined}
             type="number"
             min="1"
             step="1"
             class="font-technical"
             placeholder={m.workers_default_placeholder()}
-            bind:value={form.maxConcurrentTasks} />
+            bind:value={() => form.maxConcurrentTasks, (value) => (form.maxConcurrentTasks = String(value ?? ''))} />
         </SettingRow>
 
         <SettingRow
@@ -548,12 +556,18 @@ async function saveWorkerSettings(event: SubmitEvent): Promise<void> {
           controlSize="number">
           <Input
             id="worker-policy-max-sessions"
+            aria-invalid={validationIssue?.field === 'worker-policy-max-sessions'}
+            aria-describedby={validationIssue?.field === 'worker-policy-max-sessions'
+              ? 'worker-policy-issue'
+              : undefined}
             type="number"
             min="1"
             step="1"
             class="font-technical"
             placeholder={m.workers_default_placeholder()}
-            bind:value={form.maxConcurrentSessions} />
+            bind:value={
+              () => form.maxConcurrentSessions, (value) => (form.maxConcurrentSessions = String(value ?? ''))
+            } />
         </SettingRow>
 
         <SettingRow
@@ -564,12 +578,14 @@ async function saveWorkerSettings(event: SubmitEvent): Promise<void> {
           <InputGroup.Root>
             <InputGroup.Input
               id="worker-policy-max-vram"
+              aria-invalid={validationIssue?.field === 'worker-policy-max-vram'}
+              aria-describedby={validationIssue?.field === 'worker-policy-max-vram' ? 'worker-policy-issue' : undefined}
               type="number"
               min="1"
               step="1"
               class="font-technical"
               placeholder={m.workers_default_placeholder()}
-              bind:value={form.maxVramMb} />
+              bind:value={() => form.maxVramMb, (value) => (form.maxVramMb = String(value ?? ''))} />
             <InputGroup.Addon align="inline-end">
               <InputGroup.Text class="font-technical text-xs">MiB</InputGroup.Text>
             </InputGroup.Addon>
@@ -584,12 +600,16 @@ async function saveWorkerSettings(event: SubmitEvent): Promise<void> {
           <InputGroup.Root>
             <InputGroup.Input
               id="worker-policy-idle-unload"
+              aria-invalid={validationIssue?.field === 'worker-policy-idle-unload'}
+              aria-describedby={validationIssue?.field === 'worker-policy-idle-unload'
+                ? 'worker-policy-issue'
+                : undefined}
               type="number"
               min="0"
               step="1"
               class="font-technical"
               placeholder={m.workers_default_placeholder()}
-              bind:value={form.idleUnloadSecs} />
+              bind:value={() => form.idleUnloadSecs, (value) => (form.idleUnloadSecs = String(value ?? ''))} />
             <InputGroup.Addon align="inline-end">
               <InputGroup.Text class="font-technical text-xs">s</InputGroup.Text>
             </InputGroup.Addon>
@@ -610,12 +630,16 @@ async function saveWorkerSettings(event: SubmitEvent): Promise<void> {
           <InputGroup.Root>
             <InputGroup.Input
               id="worker-policy-download-rate"
+              aria-invalid={validationIssue?.field === 'worker-policy-download-rate'}
+              aria-describedby={validationIssue?.field === 'worker-policy-download-rate'
+                ? 'worker-policy-issue'
+                : undefined}
               type="number"
               min="0"
               step="any"
               class="font-technical"
               placeholder={m.workers_default_placeholder()}
-              bind:value={form.maxDownloadMib} />
+              bind:value={() => form.maxDownloadMib, (value) => (form.maxDownloadMib = String(value ?? ''))} />
             <InputGroup.Addon align="inline-end">
               <InputGroup.Text class="font-technical text-xs">MiB/s</InputGroup.Text>
             </InputGroup.Addon>
@@ -641,6 +665,10 @@ async function saveWorkerSettings(event: SubmitEvent): Promise<void> {
           <SettingRow title={m.workers_policy_proxy_url()} labelFor="worker-policy-proxy-url" layout="stacked" nested>
             <SecretInput
               id="worker-policy-proxy-url"
+              aria-invalid={validationIssue?.field === 'worker-policy-proxy-url'}
+              aria-describedby={validationIssue?.field === 'worker-policy-proxy-url'
+                ? 'worker-policy-issue'
+                : undefined}
               class="font-technical"
               bind:value={form.proxyUrl}
               resetKey={worker.id}
@@ -664,7 +692,9 @@ async function saveWorkerSettings(event: SubmitEvent): Promise<void> {
       </SettingsSection>
     </fieldset>
 
-    {#if settingsError}
+    {#if validationIssue}
+      <p id="worker-policy-issue" class="text-sm text-destructive" role="alert">{validationIssue.message}</p>
+    {:else if settingsError}
       <p class="text-sm text-destructive" role="alert">{settingsError}</p>
     {/if}
 
@@ -677,7 +707,7 @@ async function saveWorkerSettings(event: SubmitEvent): Promise<void> {
           type="button"
           variant="outline"
           disabled={savingSettings || !baseline.dirty}
-          onclick={resetSettingsForm}>
+          onclick={() => guard.request(resetSettingsForm)}>
           {m.common_cancel()}
         </Button>
         <Button type="submit" disabled={savingSettings || !baseline.dirty || Boolean(validationIssue)}>
@@ -743,6 +773,7 @@ async function saveWorkerSettings(event: SubmitEvent): Promise<void> {
   <!-- Revoke Active Enrollment Token Confirmation -->
   <AlertDialog.Root
     open={revokeTokenConfirmOpen}
+    pending={Boolean(revokingTokenId)}
     onOpenChange={(nextOpen: boolean) => {
       if (!revokingTokenId) {
         revokeTokenConfirmOpen = nextOpen
@@ -760,9 +791,8 @@ async function saveWorkerSettings(event: SubmitEvent): Promise<void> {
         <AlertDialog.Cancel disabled={Boolean(revokingTokenId)}>{m.common_cancel()}</AlertDialog.Cancel>
         <AlertDialog.Action
           variant="destructive"
-          disabled={Boolean(revokingTokenId) || !revokeTokenTarget}
+          disabled={!revokeTokenTarget}
           onclick={() => void handleRevokeToken()}>
-          {#if revokingTokenId}<Spinner data-icon="inline-start" />{/if}
           {m.workers_token_revoke()}
         </AlertDialog.Action>
       </AlertDialog.Footer>
@@ -770,20 +800,15 @@ async function saveWorkerSettings(event: SubmitEvent): Promise<void> {
   </AlertDialog.Root>
 
   <!-- 5-Minute Dual-Key Credential Rotation Confirmation -->
-  <AlertDialog.Root
-    open={rotateConfirmOpen}
-    onOpenChange={(nextOpen: boolean) => {
-      if (!rotatingCredentials) rotateConfirmOpen = nextOpen
-    }}>
+  <AlertDialog.Root bind:open={rotateConfirmOpen} pending={rotatingCredentials}>
     <AlertDialog.Content>
       <AlertDialog.Header>
         <AlertDialog.Title>{m.workers_rotate_confirm_title()}</AlertDialog.Title>
         <AlertDialog.Description>{m.workers_rotate_confirm_description()}</AlertDialog.Description>
       </AlertDialog.Header>
       <AlertDialog.Footer>
-        <AlertDialog.Cancel disabled={rotatingCredentials}>{m.common_cancel()}</AlertDialog.Cancel>
-        <AlertDialog.Action disabled={rotatingCredentials} onclick={() => void handleRotateCredentials()}>
-          {#if rotatingCredentials}<Spinner data-icon="inline-start" />{/if}
+        <AlertDialog.Cancel>{m.common_cancel()}</AlertDialog.Cancel>
+        <AlertDialog.Action onclick={() => void handleRotateCredentials()}>
           {m.workers_rotate_credentials()}
         </AlertDialog.Action>
       </AlertDialog.Footer>

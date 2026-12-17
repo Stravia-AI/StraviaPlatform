@@ -200,10 +200,10 @@ async function confirmCancel(): Promise<void> {
             <div class="min-w-0 flex-1 space-y-1">
               <div class="flex flex-wrap items-center gap-2">
                 <h3 class="text-sm font-semibold text-foreground">{job.worker_model_id}</h3>
-                <Badge variant="outline" class="font-technical text-[11px]">{job.engine_id}</Badge>
+                <Badge variant="outline" size="compact" class="font-technical">{job.engine_id}</Badge>
                 <StatusIndicator compact tone={statusMeta.tone} label={statusMeta.label} />
                 {#if isActive && stageText}
-                  <Badge variant="secondary" class="text-[11px]">{stageText}</Badge>
+                  <Badge variant="secondary" size="compact">{stageText}</Badge>
                 {/if}
               </div>
 
@@ -328,11 +328,7 @@ async function confirmCancel(): Promise<void> {
 </div>
 
 <!-- Cancel Download Confirmation AlertDialog -->
-<AlertDialog.Root
-  open={cancelDialogOpen}
-  onOpenChange={(nextOpen: boolean) => {
-    if (!cancelling) cancelDialogOpen = nextOpen
-  }}>
+<AlertDialog.Root bind:open={cancelDialogOpen} pending={cancelling}>
   <AlertDialog.Content>
     <AlertDialog.Header>
       <AlertDialog.Title>
@@ -341,9 +337,8 @@ async function confirmCancel(): Promise<void> {
       <AlertDialog.Description>{m.workers_downloads_cancel_confirm_desc()}</AlertDialog.Description>
     </AlertDialog.Header>
     <AlertDialog.Footer>
-      <AlertDialog.Cancel disabled={cancelling}>{m.common_cancel()}</AlertDialog.Cancel>
-      <AlertDialog.Action variant="destructive" disabled={cancelling} onclick={() => void confirmCancel()}>
-        {#if cancelling}<Spinner data-icon="inline-start" />{/if}
+      <AlertDialog.Cancel>{m.common_cancel()}</AlertDialog.Cancel>
+      <AlertDialog.Action variant="destructive" onclick={() => void confirmCancel()}>
         {m.workers_downloads_action_cancel()}
       </AlertDialog.Action>
     </AlertDialog.Footer>

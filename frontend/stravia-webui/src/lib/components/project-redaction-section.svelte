@@ -1,47 +1,38 @@
 <script lang="ts">
 import * as m from '#lib/paraglide/messages.js'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
+import { untrack } from 'svelte'
 import { SvelteMap, SvelteSet } from 'svelte/reactivity'
 import { toast } from 'svelte-sonner'
 import PencilIcon from '@lucide/svelte/icons/pencil'
 import PlusIcon from '@lucide/svelte/icons/plus'
 import ScanTextIcon from '@lucide/svelte/icons/scan-text'
 import TrashIcon from '@lucide/svelte/icons/trash-2'
-import TypeIcon from '@lucide/svelte/icons/case-sensitive'
-import RegexIcon from '@lucide/svelte/icons/regex'
 
 import { DraftBaseline, DraftGuard } from '#lib/draft-guard.svelte.js'
 import DraftDiscardDialog from '#lib/components/draft-discard-dialog.svelte'
 import { admin } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { credentialRulesQuery, customCredentialRulesQuery } from '#lib/credential-protection-queries.js'
-import {
-  customRuleFieldError,
-  draftFromRule,
-  draftToInput,
-  emptyDraft,
-  isFieldError,
-  type CustomRuleField,
-  type CustomRuleFieldError,
-} from '#lib/credential-custom-rule.js'
 import type {
   CredentialMatch,
   CustomCredentialRule,
+  CustomCredentialRuleInput,
+  EffectiveProjectConfigView,
   EffectiveReversibleRedactionView,
   FeatureOverrideMode,
 } from '#lib/types.js'
 import CredentialMatchItem from '#lib/components/credential-match-item.svelte'
-import SecretTextarea from '#lib/components/secret-textarea.svelte'
+import CustomRuleSheet from '#lib/components/custom-rule-sheet.svelte'
+import CustomRuleDeleteDialog from '#lib/components/custom-rule-delete-dialog.svelte'
 import ProjectFeatureSection from '#lib/components/project-feature-section.svelte'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import * as Alert from '#lib/components/ui/alert/index.js'
-import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js'
 import { Badge } from '#lib/components/ui/badge/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
 import { SegmentedControl } from '#lib/components/ui/segmented-control/index.js'
 import * as Field from '#lib/components/ui/field/index.js'
 import { Input } from '#lib/components/ui/input/index.js'
-import * as Sheet from '#lib/components/ui/sheet/index.js'
 import { Spinner } from '#lib/components/ui/spinner/index.js'
 import { Switch } from '#lib/components/ui/switch/index.js'
 import * as Tabs from '#lib/components/ui/tabs/index.js'
@@ -50,9 +41,11 @@ import { Textarea } from '#lib/components/ui/textarea/index.js'
 interface Props {
   projectId: string
   effective: EffectiveReversibleRedactionView
+  /** 与其他能力共享项目配置快照；按序提交并返回已发布的快照，写入失败时抛出原始错误。 */
+  commit: (write: () => Promise<EffectiveProjectConfigView>) => Promise<EffectiveProjectConfigView>
 }
 
-let { projectId, effective }: Props = $props()
+let { projectId, effective, commit }: Props = $props()
 
 const queryClient = useQueryClient()
 
@@ -69,37 +62,28 @@ const globalCustomRules = $derived(globalCustomRulesQuery.data ?? [])
 const projectCustomRules = $derived(projectCustomRulesQuery.data ?? [])
 
 // Override draft state
-let syncedKey = $state('')
 let mode = $state<FeatureOverrideMode>('inherit')
 let enabled = $state(false)
 let disabledBuiltin = $state<string[]>([])
 let globalCustomOverrides = $state<Record<string, boolean>>({})
 let builtinSearch = $state('')
 let savingOverride = $state(false)
+let overrideError = $state('')
 const baseline = new DraftBaseline(() => [mode, enabled, disabledBuiltin, globalCustomOverrides])
 
-let tab = $state('settings')
-function changeTab(next: string): void {
-  if (next === tab) return
-  guard.request(() => {
-    resetOverride()
-    tab = next
-  })
-}
-
-function resetOverride(): void {
-  mode = effective.mode
-  enabled = effective.effective.enabled
-  disabledBuiltin = [...effective.effective.disabled_builtin_rules]
-  globalCustomOverrides = { ...effective.effective.global_custom_rule_overrides }
+function resetOverride(view: EffectiveReversibleRedactionView = effective): void {
+  overrideError = ''
+  mode = view.mode
+  enabled = view.effective.enabled
+  disabledBuiltin = [...view.effective.disabled_builtin_rules]
+  globalCustomOverrides = { ...view.effective.global_custom_rule_overrides }
   baseline.reset()
 }
 
+// ProjectScope 按项目重建。后台刷新同一项目时，不覆盖未保存的覆写。
 $effect(() => {
-  const key = `${projectId}:${JSON.stringify(effective)}`
-  if (key === syncedKey) return
-  syncedKey = key
-  resetOverride()
+  const view = effective
+  if (!untrack(() => baseline.dirty)) resetOverride(view)
 })
 
 const disabledBuiltinSet = $derived(new Set(disabledBuiltin))
@@ -142,7 +126,9 @@ function setGlobalRuleChoice(ruleId: string, choice: GlobalCustomOverrideChoice)
 }
 
 async function saveOverride(): Promise<void> {
+  if (savingOverride) return
   savingOverride = true
+  overrideError = ''
   try {
     const hasLoadedGlobalRules = globalCustomRulesQuery.isSuccess
     const validGlobalIds = new Set(globalCustomRules.map((r) => r.id))
@@ -163,106 +149,57 @@ async function saveOverride(): Promise<void> {
               global_custom_rule_overrides: cleanedGlobalOverrides,
             },
           } as const)
-    const updated = await admin.projects.features.updateReversibleRedaction(projectId, payload)
-    queryClient.setQueryData(['project-effective-config', projectId], updated)
+    const scope = projectId
+    const updated = await commit(() => admin.projects.features.updateReversibleRedaction(scope, payload))
+    resetOverride(updated.reversible_redaction)
     toast.success(m.projects_redaction_override_saved())
   } catch (error) {
-    toast.error(localizeBackendErrorMessage(error))
+    overrideError = localizeBackendErrorMessage(error)
   } finally {
     savingOverride = false
   }
 }
 
-// Project custom rule sheet state
-let sheetOpen = $state(false)
-let editingRule = $state.raw<CustomCredentialRule | null>(null)
-let ruleDraft = $state(emptyDraft())
-let ruleFieldError = $state.raw<CustomRuleFieldError | null>(null)
-let ruleFormError = $state('')
-let ruleSaving = $state(false)
-let ruleSession = $state(0)
+let customSheet = $state<{ show: (rule: CustomCredentialRule | null) => void }>()
+let addRuleButton = $state<HTMLButtonElement | null>(null)
 let deleteTarget = $state.raw<CustomCredentialRule | null>(null)
 let ruleDeleting = $state(false)
-let togglingRuleId = $state<string | null>(null)
+let togglingRule = $state(false)
 
-const ruleBaseline = new DraftBaseline(() => ruleDraft)
 const guard = new DraftGuard({
-  dirty: () => baseline.dirty || (sheetOpen && ruleBaseline.dirty),
-  busy: () => savingOverride || ruleSaving || ruleDeleting || togglingRuleId !== null,
+  dirty: () => baseline.dirty,
+  busy: () => savingOverride || ruleDeleting || togglingRule,
 })
 
-function openRuleSheet(target: CustomCredentialRule | null): void {
-  editingRule = target
-  ruleDraft = target ? draftFromRule(target) : emptyDraft()
-  ruleBaseline.reset()
-  ruleFieldError = null
-  ruleFormError = ''
-  ruleSession += 1
-  sheetOpen = true
-}
-
-function errorFor(field: CustomRuleField): string | undefined {
-  return ruleFieldError?.field === field ? ruleFieldError.message : undefined
-}
-
-async function saveProjectRule(): Promise<void> {
-  if (ruleSaving) return
-  const input = draftToInput(ruleDraft)
-  if (isFieldError(input)) {
-    ruleFieldError = input
-    return
-  }
-  ruleSaving = true
-  ruleFieldError = null
-  ruleFormError = ''
-  try {
-    if (editingRule) {
-      await admin.projects.redaction.customRules.update(projectId, editingRule.id, input)
-    } else {
-      await admin.projects.redaction.customRules.create(projectId, input)
-    }
-    await queryClient.invalidateQueries({ queryKey: ['project-redaction-custom-rules', projectId] })
-    toast.success(m.credential_custom_saved())
-    sheetOpen = false
-  } catch (error) {
-    ruleFieldError = customRuleFieldError(error)
-    if (!ruleFieldError) ruleFormError = localizeBackendErrorMessage(error)
-  } finally {
-    ruleSaving = false
-  }
+async function saveProjectRule(id: string | null, input: CustomCredentialRuleInput): Promise<void> {
+  const scope = projectId
+  if (id === null) await admin.projects.redaction.customRules.create(scope, input)
+  else await admin.projects.redaction.customRules.update(scope, id, input)
+  await queryClient.invalidateQueries({ queryKey: ['project-redaction-custom-rules', scope] })
 }
 
 async function toggleProjectRule(rule: CustomCredentialRule, nextEnabled: boolean): Promise<void> {
-  togglingRuleId = rule.id
+  if (togglingRule) return
+  togglingRule = true
   try {
-    await admin.projects.redaction.customRules.update(projectId, rule.id, {
+    await saveProjectRule(rule.id, {
       name: rule.name,
       description: rule.description,
       enabled: nextEnabled,
       spec: rule.spec,
     })
-    await queryClient.invalidateQueries({ queryKey: ['project-redaction-custom-rules', projectId] })
     toast.success(m.credential_custom_saved())
   } catch (error) {
     toast.error(localizeBackendErrorMessage(error))
   } finally {
-    togglingRuleId = null
+    togglingRule = false
   }
 }
 
-async function confirmDeleteProjectRule(): Promise<void> {
-  if (!deleteTarget || ruleDeleting) return
-  ruleDeleting = true
-  try {
-    await admin.projects.redaction.customRules.delete(projectId, deleteTarget.id)
-    await queryClient.invalidateQueries({ queryKey: ['project-redaction-custom-rules', projectId] })
-    toast.success(m.credential_custom_deleted())
-    deleteTarget = null
-  } catch (error) {
-    toast.error(localizeBackendErrorMessage(error))
-  } finally {
-    ruleDeleting = false
-  }
+async function deleteProjectRule(id: string): Promise<void> {
+  const scope = projectId
+  await admin.projects.redaction.customRules.delete(scope, id)
+  await queryClient.invalidateQueries({ queryKey: ['project-redaction-custom-rules', scope] })
 }
 
 // Dry-run test state
@@ -305,8 +242,7 @@ function selectMatch(match: CredentialMatch): void {
 
 <DraftDiscardDialog {guard} />
 
-<!-- 关闭草稿确认框时焦点会回到目标页签，不应再次触发切换。 -->
-<Tabs.Root activationMode="manual" bind:value={() => tab, changeTab} class="min-w-0 gap-0">
+<Tabs.Root activationMode="manual" value="settings" class="min-w-0 gap-0">
   <Tabs.List variant="line" aria-label={m.reversible_redaction_title()}>
     <Tabs.Trigger value="settings">{m.projects_redaction_settings()}</Tabs.Trigger>
     <Tabs.Trigger value="rules">{m.projects_redaction_project_rules_title()}</Tabs.Trigger>
@@ -320,8 +256,9 @@ function selectMatch(match: CredentialMatch): void {
       bind:enabled
       dirty={baseline.dirty}
       saving={savingOverride}
+      error={overrideError}
       save={saveOverride}
-      cancel={resetOverride}>
+      cancel={() => guard.request(() => resetOverride())}>
       {#if mode === 'override'}
         <div class="mt-5 flex flex-wrap items-center justify-between gap-3">
           <div class="flex items-center gap-2">
@@ -371,12 +308,13 @@ function selectMatch(match: CredentialMatch): void {
                 <Switch
                   aria-label={m.credential_protection_rule_toggle({ name: rule.name })}
                   checked={!disabledBuiltinSet.has(rule.id)}
+                  disabled={savingOverride}
                   onCheckedChange={(checked: boolean) => toggleBuiltinRule(rule.id, checked)} />
               </div>
             {/each}
           </div>
         {/if}
-        <div class="my-5 space-y-3">
+        <div class="my-5 flex flex-col gap-3">
           <h3 class="route-section-title">{m.projects_redaction_global_custom_rules()}</h3>
           {#if globalCustomRulesQuery.isError}
             <RequestFailure
@@ -395,6 +333,7 @@ function selectMatch(match: CredentialMatch): void {
                   <SegmentedControl
                     ariaLabel={rule.name}
                     value={globalRuleChoice(rule.id)}
+                    disabled={savingOverride}
                     options={[
                       {
                         value: 'inherit',
@@ -416,7 +355,7 @@ function selectMatch(match: CredentialMatch): void {
   </Tabs.Content>
   <Tabs.Content value="rules" class="flex min-w-0 flex-col gap-3 pt-4">
     <div class="flex justify-end">
-      <Button type="button" size="sm" onclick={() => openRuleSheet(null)}>
+      <Button bind:ref={addRuleButton} type="button" size="sm" onclick={() => customSheet?.show(null)}>
         <PlusIcon data-icon="inline-start" />
         {m.projects_redaction_project_rules_add()}
       </Button>
@@ -451,23 +390,25 @@ function selectMatch(match: CredentialMatch): void {
               <Switch
                 aria-label={m.credential_protection_rule_toggle({ name: rule.name })}
                 checked={rule.enabled}
-                disabled={togglingRuleId === rule.id}
+                disabled={togglingRule}
                 onCheckedChange={(checked: boolean) => void toggleProjectRule(rule, checked)} />
               <Button
                 type="button"
                 size="icon"
                 variant="ghost"
                 aria-label={m.credential_custom_edit()}
-                onclick={() => openRuleSheet(rule)}>
-                <PencilIcon class="size-4" />
+                disabled={togglingRule}
+                onclick={() => customSheet?.show(rule)}>
+                <PencilIcon />
               </Button>
               <Button
                 type="button"
                 size="icon"
                 variant="ghost"
                 aria-label={m.credential_custom_delete()}
+                disabled={togglingRule}
                 onclick={() => (deleteTarget = rule)}>
-                <TrashIcon class="size-4" />
+                <TrashIcon />
               </Button>
             </div>
           </div>
@@ -511,148 +452,12 @@ function selectMatch(match: CredentialMatch): void {
   </Tabs.Content>
 </Tabs.Root>
 
-<!-- Project custom rule editor sheet -->
-<Sheet.Root bind:open={sheetOpen}>
-  <Sheet.Content
-    locked={ruleSaving}
-    closeLabel={m.common_close()}
-    class="gap-0 data-[side=right]:w-full data-[side=right]:sm:max-w-xl">
-    <Sheet.Header class="border-b pr-12">
-      <Sheet.Title>{editingRule ? m.credential_custom_edit() : m.projects_redaction_project_rules_add()}</Sheet.Title>
-    </Sheet.Header>
-    <form
-      class="flex min-h-0 flex-1 flex-col"
-      autocomplete="off"
-      onsubmit={(event) => {
-        event.preventDefault()
-        void saveProjectRule()
-      }}>
-      <div class="flex-1 overflow-y-auto px-4 py-5">
-        <Field.Group>
-          <Field.Field orientation="vertical" data-invalid={!!errorFor('name')}>
-            <Field.Label for="proj-custom-rule-name">{m.credential_protection_rule_name()}</Field.Label>
-            <Input
-              id="proj-custom-rule-name"
-              bind:value={ruleDraft.name}
-              placeholder={m.credential_custom_name_placeholder()}
-              disabled={ruleSaving} />
-            <Field.Error>{errorFor('name')}</Field.Error>
-          </Field.Field>
-
-          <Field.Field orientation="vertical">
-            <Field.Label for="proj-custom-rule-desc">{m.credential_custom_description()}</Field.Label>
-            <Input id="proj-custom-rule-desc" bind:value={ruleDraft.description} disabled={ruleSaving} />
-          </Field.Field>
-
-          <div class="flex items-center justify-between gap-4">
-            <div class="text-sm font-medium">{m.common_enabled_status()}</div>
-            <Switch bind:checked={ruleDraft.enabled} disabled={ruleSaving} />
-          </div>
-
-          <Field.Field orientation="vertical">
-            <Field.Label>{m.credential_custom_mode()}</Field.Label>
-            <Tabs.Root bind:value={ruleDraft.mode} class="gap-4">
-              <Tabs.List>
-                <Tabs.Trigger value="simple" disabled={ruleSaving}>
-                  <TypeIcon />{m.credential_custom_mode_simple()}
-                </Tabs.Trigger>
-                <Tabs.Trigger value="pattern" disabled={ruleSaving}>
-                  <RegexIcon />{m.credential_custom_mode_pattern()}
-                </Tabs.Trigger>
-              </Tabs.List>
-
-              <Tabs.Content value="simple" class="flex flex-col gap-4">
-                <Field.Field orientation="vertical" data-invalid={!!errorFor('text')}>
-                  <Field.Label for="proj-custom-rule-text">{m.credential_custom_text()}</Field.Label>
-                  <SecretTextarea
-                    id="proj-custom-rule-text"
-                    bind:value={ruleDraft.text}
-                    resetKey={ruleSession}
-                    rows={4}
-                    spellcheck={false}
-                    autocapitalize="off"
-                    disabled={ruleSaving} />
-                  <Field.Error>{errorFor('text')}</Field.Error>
-                </Field.Field>
-              </Tabs.Content>
-
-              <Tabs.Content value="pattern" class="flex flex-col gap-4">
-                <Field.Field orientation="vertical" data-invalid={!!errorFor('regex')}>
-                  <Field.Label for="proj-custom-rule-regex">{m.credential_protection_rule_expression()}</Field.Label>
-                  <Input
-                    id="proj-custom-rule-regex"
-                    class="font-technical"
-                    bind:value={ruleDraft.regex}
-                    spellcheck={false}
-                    autocapitalize="off"
-                    disabled={ruleSaving} />
-                  <Field.Error>{errorFor('regex')}</Field.Error>
-                </Field.Field>
-                <Field.Field orientation="vertical" data-invalid={!!errorFor('secret_group')}>
-                  <Field.Label for="proj-custom-rule-group">{m.credential_custom_group()}</Field.Label>
-                  <Input
-                    id="proj-custom-rule-group"
-                    class="font-technical w-28"
-                    inputmode="numeric"
-                    bind:value={ruleDraft.secretGroup}
-                    disabled={ruleSaving} />
-                  <Field.Error>{errorFor('secret_group')}</Field.Error>
-                </Field.Field>
-                <Field.Field orientation="vertical" data-invalid={!!errorFor('keywords')}>
-                  <Field.Label for="proj-custom-rule-keywords">{m.credential_protection_keywords()}</Field.Label>
-                  <Input
-                    id="proj-custom-rule-keywords"
-                    bind:value={ruleDraft.keywords}
-                    placeholder={m.credential_custom_keywords_placeholder()}
-                    disabled={ruleSaving} />
-                  <Field.Error>{errorFor('keywords')}</Field.Error>
-                </Field.Field>
-                <Field.Field orientation="vertical" data-invalid={!!errorFor('min_entropy')}>
-                  <Field.Label for="proj-custom-rule-entropy">{m.credential_custom_min_entropy()}</Field.Label>
-                  <Input
-                    id="proj-custom-rule-entropy"
-                    class="font-technical w-28"
-                    inputmode="decimal"
-                    bind:value={ruleDraft.minEntropy}
-                    disabled={ruleSaving} />
-                  <Field.Error>{errorFor('min_entropy')}</Field.Error>
-                </Field.Field>
-              </Tabs.Content>
-            </Tabs.Root>
-          </Field.Field>
-
-          {#if ruleFormError}
-            <Alert.Root variant="destructive">
-              <Alert.Description>{ruleFormError}</Alert.Description>
-            </Alert.Root>
-          {/if}
-        </Field.Group>
-      </div>
-      <Sheet.Footer class="border-t">
-        <Button type="button" variant="outline" disabled={ruleSaving} onclick={() => (sheetOpen = false)}>
-          {m.common_cancel()}
-        </Button>
-        <Button type="submit" disabled={ruleSaving}>
-          {#if ruleSaving}<Spinner class="mr-1" />{/if}
-          {m.common_save()}
-        </Button>
-      </Sheet.Footer>
-    </form>
-  </Sheet.Content>
-</Sheet.Root>
-
-<AlertDialog.Root open={deleteTarget !== null} onOpenChange={(open) => !open && (deleteTarget = null)}>
-  <AlertDialog.Content>
-    <AlertDialog.Header>
-      <AlertDialog.Title>{m.credential_custom_delete_title({ name: deleteTarget?.name ?? '' })}</AlertDialog.Title>
-      <AlertDialog.Description>{m.credential_custom_delete_description()}</AlertDialog.Description>
-    </AlertDialog.Header>
-    <AlertDialog.Footer>
-      <AlertDialog.Cancel disabled={ruleDeleting}>{m.common_cancel()}</AlertDialog.Cancel>
-      <AlertDialog.Action variant="destructive" disabled={ruleDeleting} onclick={confirmDeleteProjectRule}>
-        {#if ruleDeleting}<Spinner class="mr-1" />{/if}
-        {m.credential_custom_delete()}
-      </AlertDialog.Action>
-    </AlertDialog.Footer>
-  </AlertDialog.Content>
-</AlertDialog.Root>
+<CustomRuleSheet
+  bind:this={customSheet}
+  createTitle={m.projects_redaction_project_rules_add()}
+  onsave={saveProjectRule} />
+<CustomRuleDeleteDialog
+  bind:target={deleteTarget}
+  bind:pending={ruleDeleting}
+  ondelete={deleteProjectRule}
+  focusAfterDelete={() => addRuleButton?.focus()} />

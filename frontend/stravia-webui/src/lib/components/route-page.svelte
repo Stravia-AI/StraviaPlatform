@@ -1,5 +1,7 @@
 <script lang="ts">
 import type { HTMLAttributes } from 'svelte/elements'
+import './route-page.css'
+import './route-table.css'
 
 /** 页面只选择内容布局；Shell 负责边距、可用高度和页面滚动。独立页自行提供 main 地标。 */
 interface Props extends HTMLAttributes<HTMLElement> {

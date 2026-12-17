@@ -2593,7 +2593,7 @@
   "observation_start_time": "开始时间",
   "observation_end_time": "结束时间",
   "observation_range_local_time": "使用本地时区，不包含结束时刻。",
-  "observation_range_invalid": "请输入有效时间，结束时间须晚于开始时间，且跨度不能超过 24 小时。",
+  "observation_range_invalid": "结束时间须晚于开始时间，且不能晚于当前时间。最大跨度为 24 小时。",
   "observation_apply_range": "应用",
   "app_shell_nav_vendor_plugins": "供应商插件",
   "vendor_plugins_title": "供应商插件",

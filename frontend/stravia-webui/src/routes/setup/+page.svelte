@@ -33,18 +33,20 @@ let claiming = $state(false)
 let testing = $state(false)
 let completing = $state(false)
 let databaseTested = $state(false)
+let databaseRevision = 0
 let error = $state('')
 let testError = $state('')
 let advancedOpen = $state(false)
 
 const passwordsMatch = $derived(password === confirmingPassword)
-const poolSettingsValid = $derived(
-  [maxConnections, minConnections, idleTimeoutSeconds].every(
-    (value) => !value.trim() || (/^\d+$/.test(value) && Number(value) > 0),
-  ),
-)
-const poolInvalid = $derived(backend === 'postgres' && !poolSettingsValid)
-const databaseReady = $derived(backend === 'sqlite' || (postgresUrl.trim().length > 0 && poolSettingsValid))
+function invalidPoolValue(value: string): boolean {
+  return !!value.trim() && (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value)) || Number(value) <= 0)
+}
+const maxInvalid = $derived(invalidPoolValue(maxConnections))
+const minInvalid = $derived(invalidPoolValue(minConnections))
+const idleInvalid = $derived(invalidPoolValue(idleTimeoutSeconds))
+const poolInvalid = $derived(backend === 'postgres' && (maxInvalid || minInvalid || idleInvalid))
+const databaseReady = $derived(backend === 'sqlite' || (postgresUrl.trim().length > 0 && !poolInvalid))
 
 onMount(() => {
   clientBaseUrl = `${window.location.origin}${window.location.pathname.replace(/\/setup\/?$/, '').replace(/\/$/, '')}`
@@ -85,12 +87,13 @@ function databaseConfig(): DatabaseConfig {
 
 // 数据库类型、URL 或连接池任一变化，都必须重新通过真实连接测试。
 function invalidateDatabaseTest(): void {
+  databaseRevision++
   databaseTested = false
   testError = ''
 }
 
 async function claim(): Promise<void> {
-  if (!token.trim()) return
+  if (claiming || !token.trim()) return
   claiming = true
   error = ''
   try {
@@ -105,21 +108,22 @@ async function claim(): Promise<void> {
 }
 
 async function testConnection(): Promise<void> {
-  if (!databaseReady) return
+  if (testing || completing || !databaseReady) return
   testing = true
   invalidateDatabaseTest()
+  const revision = databaseRevision
   try {
     await testDatabase(databaseConfig())
-    databaseTested = true
+    if (revision === databaseRevision) databaseTested = true
   } catch (cause) {
-    testError = errorMessage(cause)
+    if (revision === databaseRevision) testError = errorMessage(cause)
   } finally {
     testing = false
   }
 }
 
 async function complete(): Promise<void> {
-  if (!databaseReady || !databaseTested || !passwordsMatch) return
+  if (completing || !databaseReady || !databaseTested || !passwordsMatch) return
   completing = true
   error = ''
   try {
@@ -177,11 +181,13 @@ async function complete(): Promise<void> {
                 class="font-technical"
                 type="password"
                 bind:value={token}
+                readonly={claiming}
+                aria-describedby={error ? 'token-help token-error' : 'token-help'}
                 autocomplete="off"
                 aria-invalid={error ? true : undefined}
                 autofocus />
-              <Field.FieldDescription>{m.setup_token_help()}</Field.FieldDescription>
-              {#if error}<Field.FieldError>{error}</Field.FieldError>{/if}
+              <Field.FieldDescription id="token-help">{m.setup_token_help()}</Field.FieldDescription>
+              {#if error}<Field.FieldError id="token-error">{error}</Field.FieldError>{/if}
             </Field.Field>
             <Button class="self-start" type="submit" disabled={claiming || !token.trim()}>
               {#if claiming}<Spinner data-icon="inline-start" />{/if}{m.setup_continue()}
@@ -210,6 +216,7 @@ async function complete(): Promise<void> {
               <Select.Root
                 type="single"
                 value={backend}
+                disabled={completing}
                 onValueChange={(value: string) => {
                   if (value === 'sqlite' || value === 'postgres') {
                     backend = value
@@ -228,7 +235,7 @@ async function complete(): Promise<void> {
               </Select.Root>
             </Field.Field>
             {#if backend === 'postgres'}
-              <Field.Field orientation="vertical" data-invalid={!databaseReady ? true : undefined}>
+              <Field.Field orientation="vertical" data-invalid={!postgresUrl.trim() || undefined}>
                 <Field.FieldLabel for="postgres-url">{m.setup_postgres_url()}</Field.FieldLabel>
                 <Input
                   id="postgres-url"
@@ -237,52 +244,64 @@ async function complete(): Promise<void> {
                   bind:value={postgresUrl}
                   oninput={invalidateDatabaseTest}
                   autocomplete="off"
-                  aria-invalid={!databaseReady}
+                  readonly={completing}
+                  aria-invalid={!postgresUrl.trim()}
                   placeholder="postgresql://user:password@host/database" />
               </Field.Field>
               <Collapsible.Root bind:open={advancedOpen} class="flex flex-col gap-3">
-                <Collapsible.Trigger class={buttonVariants({ variant: 'outline', class: 'self-start' })}>
+                <Collapsible.Trigger
+                  aria-describedby={poolInvalid ? 'pool-error' : undefined}
+                  class={buttonVariants({ variant: 'outline', class: 'self-start' })}>
                   {m.common_advanced()}
                 </Collapsible.Trigger>
                 <Collapsible.Content>
                   <div class="grid gap-4 sm:grid-cols-3">
-                    <Field.Field orientation="vertical" size="number">
+                    <Field.Field orientation="vertical" size="number" data-invalid={maxInvalid || undefined}>
                       <Field.FieldLabel for="max-connections">{m.setup_max_connections()}</Field.FieldLabel>
                       <Input
                         id="max-connections"
                         type="text"
                         inputmode="numeric"
                         bind:value={maxConnections}
+                        readonly={completing}
+                        aria-invalid={maxInvalid}
+                        aria-describedby={maxInvalid ? 'pool-error' : undefined}
                         oninput={invalidateDatabaseTest} />
                     </Field.Field>
-                    <Field.Field orientation="vertical" size="number">
+                    <Field.Field orientation="vertical" size="number" data-invalid={minInvalid || undefined}>
                       <Field.FieldLabel for="min-connections">{m.setup_min_connections()}</Field.FieldLabel>
                       <Input
                         id="min-connections"
                         type="text"
                         inputmode="numeric"
                         bind:value={minConnections}
+                        readonly={completing}
+                        aria-invalid={minInvalid}
+                        aria-describedby={minInvalid ? 'pool-error' : undefined}
                         oninput={invalidateDatabaseTest} />
                     </Field.Field>
-                    <Field.Field orientation="vertical" size="number">
+                    <Field.Field orientation="vertical" size="number" data-invalid={idleInvalid || undefined}>
                       <Field.FieldLabel for="idle-timeout">{m.setup_idle_timeout()}</Field.FieldLabel>
                       <Input
                         id="idle-timeout"
                         type="text"
                         inputmode="numeric"
                         bind:value={idleTimeoutSeconds}
+                        readonly={completing}
+                        aria-invalid={idleInvalid}
+                        aria-describedby={idleInvalid ? 'pool-error' : undefined}
                         oninput={invalidateDatabaseTest} />
                     </Field.Field>
                   </div>
                 </Collapsible.Content>
               </Collapsible.Root>
-              {#if poolInvalid}<Field.FieldError>{m.setup_pool_invalid()}</Field.FieldError>{/if}
+              {#if poolInvalid}<Field.FieldError id="pool-error">{m.setup_pool_invalid()}</Field.FieldError>{/if}
             {/if}
             <div class="flex flex-col items-start gap-2">
               <Button
                 type="button"
                 variant="outline"
-                disabled={testing || !databaseReady}
+                disabled={testing || completing || !databaseReady}
                 onclick={() => void testConnection()}>
                 {#if testing}<Spinner data-icon="inline-start" />{:else if databaseTested}<CheckIcon
                     data-icon="inline-start" />{/if}
@@ -302,16 +321,27 @@ async function complete(): Promise<void> {
           <Field.FieldGroup>
             <Field.Field orientation="vertical">
               <Field.FieldLabel for="setup-client-base-url">{m.artifact_client_base_url()}</Field.FieldLabel>
-              <Field.FieldDescription>{m.artifact_client_base_help()}</Field.FieldDescription>
-              <Input id="setup-client-base-url" type="url" required bind:value={clientBaseUrl} />
+              <Field.FieldDescription id="client-url-help">{m.artifact_client_base_help()}</Field.FieldDescription>
+              <Input
+                id="setup-client-base-url"
+                type="url"
+                aria-describedby="client-url-help"
+                readonly={completing}
+                required
+                bind:value={clientBaseUrl} />
             </Field.Field>
             <Field.Field orientation="vertical">
               <Field.FieldLabel for="setup-username">{m.login_username()}</Field.FieldLabel>
-              <Input id="setup-username" bind:value={username} autocomplete="username" />
+              <Input id="setup-username" bind:value={username} readonly={completing} autocomplete="username" />
             </Field.Field>
             <Field.Field orientation="vertical">
               <Field.FieldLabel for="setup-password">{m.login_password()}</Field.FieldLabel>
-              <Input id="setup-password" type="password" bind:value={password} autocomplete="new-password" />
+              <Input
+                id="setup-password"
+                type="password"
+                bind:value={password}
+                readonly={completing}
+                autocomplete="new-password" />
             </Field.Field>
             <Field.Field
               orientation="vertical"
@@ -321,10 +351,12 @@ async function complete(): Promise<void> {
                 id="setup-confirm-password"
                 type="password"
                 bind:value={confirmingPassword}
+                readonly={completing}
+                aria-describedby={confirmingPassword.length > 0 && !passwordsMatch ? 'password-match-error' : undefined}
                 autocomplete="new-password"
                 aria-invalid={confirmingPassword.length > 0 && !passwordsMatch} />
               {#if confirmingPassword.length > 0 && !passwordsMatch}
-                <Field.FieldError>{m.setup_passwords_must_match()}</Field.FieldError>
+                <Field.FieldError id="password-match-error">{m.setup_passwords_must_match()}</Field.FieldError>
               {/if}
             </Field.Field>
           </Field.FieldGroup>

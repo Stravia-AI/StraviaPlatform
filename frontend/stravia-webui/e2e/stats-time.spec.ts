@@ -106,6 +106,55 @@ async function chooseRange(page: Page, start: string, end: string) {
   return dialog
 }
 
+test('a fixed global window survives another tab choosing a different live preset', async ({ page, context }) => {
+  await page.clock.setFixedTime(NOW)
+  const first = await fixture(page)
+  await page.goto('/stats')
+  const previous = { start: LIVE_END - 48 * HOUR, end: LIVE_END - 24 * HOUR }
+  await page.getByRole('button', { name: 'Previous window' }).click()
+  await expectWindow(first, previous)
+  const other = await context.newPage()
+  const second = await fixture(other)
+  await other.goto('/stats')
+  await other.getByRole('combobox', { name: 'Select time range' }).click()
+  await other.getByRole('option', { name: 'Last 6h', exact: true }).click()
+  await expectWindow(second, { start: LIVE_END - 6 * HOUR, end: LIVE_END })
+  await other.close()
+  first.length = 0
+  await page.reload()
+  await expectWindow(first, previous)
+  await expect(page.getByRole('button', { name: 'Date and time range', exact: true })).not.toContainText('Live')
+})
+
+test('a bookmarked quiet project stays scoped while rankings load and after they return empty', async ({ page }) => {
+  await page.clock.setFixedTime(NOW)
+  const rankings = Promise.withResolvers<void>()
+  const requests = await fixture(page, async (route, url) => {
+    if (url.pathname.endsWith('/projects')) await rankings.promise
+    if (!url.searchParams.has('project_ids')) return false
+    await route.fulfill({ json: { data: url.pathname.endsWith('/overview') ? overview(0) : [] } })
+    return true
+  })
+  await page.goto('/stats?project_id=quiet')
+  await expect(page.getByText('No usage recorded in this time range.')).toBeVisible()
+  await page.getByRole('button', { name: 'Previous window' }).click()
+  await expectWindow(requests, { start: LIVE_END - 48 * HOUR, end: LIVE_END - 24 * HOUR })
+  rankings.resolve()
+  await page.getByRole('region', { name: 'API Key usage' }).getByRole('radio', { name: 'Projects' }).click()
+  await expect(page.getByText('No Project traffic.', { exact: true })).toBeVisible()
+  await expect(page.getByText('Selected Projects: 1')).toBeVisible()
+  await expect(page.getByText('No usage recorded in this time range.')).toBeVisible()
+  for (const url of requests) {
+    if (url.pathname.endsWith('/api-keys')) expect(url.searchParams.get('project_id')).toBe('quiet')
+    if (/\/(series|models|overview)$/.test(url.pathname)) expect(url.searchParams.get('project_ids')).toBe('quiet')
+  }
+  await page.getByRole('button', { name: 'Clear selection' }).click()
+  await expect(page.getByText('No usage recorded in this time range.')).toHaveCount(0)
+  await expect
+    .poll(() => requests.findLast((url) => url.pathname.endsWith('/overview'))?.searchParams.has('project_ids'))
+    .toBe(false)
+})
+
 test('project usage pins every query, preserves time and separates billing from global cost', async ({ page }) => {
   await page.clock.setFixedTime(NOW)
   const slow = Promise.withResolvers<void>()
@@ -752,7 +801,9 @@ test.describe('statistics resource breakdowns', () => {
       await page.goto('/stats')
       const region = page.getByRole('region', { name: regionName, exact: true })
       const table = region.getByRole('table')
-      await expect(table.getByRole('row').nth(1)).toContainText(`${label} 01`)
+      const original = table.getByRole('row').filter({ hasText: `${label} 01` })
+      await original.click()
+      await expect(original).toHaveAttribute('aria-selected', 'true')
 
       const header = table.getByRole('columnheader', { name: /Requests/ })
       await header.getByRole('button').click()
@@ -767,6 +818,22 @@ test.describe('statistics resource breakdowns', () => {
       await expect(table.getByRole('row')).toHaveCount(1 + 12)
       await expect(table.getByRole('row').nth(1)).toContainText(`${label} 12`)
       await expect(table.getByRole('row').nth(12)).toContainText(`${label} 01`)
+      await expect(original).toHaveAttribute('aria-selected', 'true')
+      await region.getByRole('button', { name: 'Show top 8', exact: true }).click()
+      await page.setViewportSize({ width: 320, height: 800 })
+      const leading = region.getByRole('button', { name: new RegExp(`${label} 12`) })
+      await leading.click()
+      await expect(leading).toHaveAttribute('aria-pressed', 'true')
+      await expect(
+        page.getByRole('status').filter({ hasText: `Selected ${name === 'providers' ? 'Providers' : name}: 2` }),
+      ).toBeVisible()
+      await region.getByRole('button', { name: 'View all 12', exact: true }).click()
+      await expect(region.getByRole('button', { name: new RegExp(`${label} 01`) })).toHaveAttribute(
+        'aria-pressed',
+        'true',
+      )
+      await page.setViewportSize({ width: 1600, height: 1000 })
+      await expect(table.getByRole('row', { selected: true })).toHaveCount(2)
     })
 
     test(`${name} stay complete and reachable in the narrow list`, async ({ page }) => {

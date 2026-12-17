@@ -1,8 +1,9 @@
 <script lang="ts">
 import * as m from '#lib/paraglide/messages.js'
-import { beforeNavigate, goto } from '$app/navigation'
+import { goto } from '$app/navigation'
 import { resolve } from '$app/paths'
-import type { Path } from '$app/types'
+import { DraftGuard } from '#lib/draft-guard.svelte.js'
+import DraftDiscardDialog from '#lib/components/draft-discard-dialog.svelte'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
 import ArrowDownIcon from '@lucide/svelte/icons/arrow-down'
 import ArrowUpIcon from '@lucide/svelte/icons/arrow-up'
@@ -21,18 +22,17 @@ import SearchIcon from '@lucide/svelte/icons/search'
 import SlidersHorizontalIcon from '@lucide/svelte/icons/sliders-horizontal'
 import Trash2Icon from '@lucide/svelte/icons/trash-2'
 import UserRoundPlusIcon from '@lucide/svelte/icons/user-round-plus'
-import { tick, untrack, type ComponentProps } from 'svelte'
-import { SvelteMap } from 'svelte/reactivity'
+import { onMount, tick, untrack, type ComponentProps } from 'svelte'
 import { toast } from 'svelte-sonner'
 import { admin, currencyQueryOptions, invalidateRouteCatalogs } from '#lib/admin-client.js'
 import { isResourceConflictError } from '#lib/auth.js'
 import { modelIdFromCatalogId } from '#lib/catalog-model-id.js'
 import { localizeBackendErrorMessage, unrepresentableThinkingTarget } from '#lib/backend-error.js'
-import { startDragAutoscroll } from '#lib/drag-autoscroll.js'
 import { experimentalFeatures } from '#lib/experimental-features.svelte.js'
-import { beginPointerDrag } from '#lib/pointer-drag.js'
-import { accountHoldReasonLabel, accountHoldStatusTone } from '#lib/provider-account-hold.js'
-import { providerUnavailableReason } from '#lib/route-destinations.js'
+import { createTargetRuntime } from './model-editor/target-runtime.svelte.js'
+import { createTargetLanes } from './model-editor/target-lanes.svelte.js'
+import { createTargetEditor } from './model-editor/target-editor.svelte.js'
+import { createTargetLoader } from './model-editor/target-loader.js'
 import { idNameOption, type SearchComboboxOption } from '#lib/search-combobox-option.js'
 import { formatList } from '#lib/format.js'
 import { currencyForKind, formatMoney, hasMoneyRecords } from '#lib/money.js'
@@ -69,13 +69,11 @@ import type {
   Route,
   RouteSelectionStrategy,
   TargetBackendKind,
-  TargetRuntimeStatus,
   ThinkingLevel,
   ThinkingLevelMapping,
   WorkerModelInventoryItem,
 } from '#lib/types.js'
 import {
-  addRouteTarget,
   buildRouteTargets,
   countDistinctTargetAccounts,
   createRouteTarget,
@@ -85,24 +83,13 @@ import {
   groupModelAlternatives,
   hasOtherSameTypeProvidersForModel,
   inheritGroupConfigForNewTarget,
-  isTargetConfigured,
+  applyThinkingReset,
+  mergeThinkingDefaults,
   isWorkerModelSelectable,
-  mergeLaneIntoUpper,
-  moveModelGroupToDock,
-  moveModelGroupToInsertion,
-  moveModelGroupToLane,
-  moveRouteTargetToDock,
-  moveRouteTargetToInsertion,
-  moveTargetToLaneWithInheritance,
-  priorityLanes,
   providersForRoutePurpose,
   removeRouteTarget,
-  reorderRouteTargetBefore,
   routeSupportedThinkingLevels,
-  stepModelGroup,
-  stepTargetSplitMerge,
   summarizeTargetGroupConfig,
-  swapAdjacentLanes,
   targetProviderType,
   THINKING_LEVELS,
   updateModelGroupConfig,
@@ -147,8 +134,6 @@ interface Props {
   onSaved?: () => void
 }
 
-type ActiveDrag = { kind: 'target'; key: string } | { kind: 'group'; key: string; keys: string[]; model: string } | null
-
 interface GroupSheetState {
   open: boolean
   sessionId: number
@@ -174,13 +159,6 @@ const purposeIcons = {
   audio_speech: AudioLinesIcon,
   audio_transcription: MicIcon,
 } satisfies Record<RoutePurpose, typeof MessageSquareIcon>
-
-const DROP_ZONE_SELECTOR = [
-  '[data-slot="target-priority-connector"]',
-  '[data-slot="target-card"][data-enabled="true"]',
-  '[data-slot="target-lane"]',
-  '[data-slot="target-dock"]',
-].join(', ')
 
 let { model, providers, initialProviderId = '', initialModelId = '', onSaved }: Props = $props()
 const initialModel = untrack(() => model)
@@ -210,13 +188,11 @@ const customCurrency = $derived(billingCurrencyQuery.data ?? null)
 const billingModes = $derived(orderedBillingModesForPurpose(form.purpose))
 const billingAmountIssue = $derived(isUnitBillingMode(billing.mode) ? validateUnitBillingAmount(billing.amount) : '')
 
-let targets = $state<RouteTargetForm[]>(
+const targets = $state<RouteTargetForm[]>(
   untrack(() => createRouteTargetForms(initialModel, initialProviderId, initialModelId)),
 )
-const workerInventoryCache = new SvelteMap<string, WorkerModelInventoryItem[]>()
 let saving = $state(false)
 let saveError = $state('')
-let initialized = $state(false)
 
 let deleteConfirmOpen = $state(false)
 let deleting = $state(false)
@@ -226,11 +202,17 @@ let conflictTitle = $state('')
 let conflictBlockers = $state<ResourceBlocker[]>([])
 let conflictRetrying = $state(false)
 
-let targetEditorOpen = $state(false)
-let targetEditorTarget = $state<RouteTargetForm>()
-let targetEditorIsNew = $state(false)
-let targetEditorInitiallyEnabled = $state(false)
-let targetEditorClosing = false
+const loader = createTargetLoader(() => form.purpose, acceptDefaults)
+const targetEditor = createTargetEditor({
+  targets,
+  route: initialModel,
+  loader,
+  providers: () => providers,
+  workers: () => workers,
+  unwritableThinkingLevels,
+  acceptImmediateThinkingMap,
+})
+const targetEditorTarget = $derived(targetEditor.target)
 
 let groupSheet = $state<GroupSheetState>({
   open: false,
@@ -249,11 +231,7 @@ let batchAddSheet = $state<BatchAddSheetState>({
   providerType: '',
 })
 
-let activeDrag = $state<ActiveDrag>(null)
-let leaveConfirmOpen = $state(false)
-let pendingNavigation = $state<() => void | Promise<void>>()
-
-function draftTarget(target: RouteTargetForm) {
+function draftTarget(target: RouteTargetForm, overridesOnly = false) {
   return {
     key: target.key,
     id: target.id,
@@ -269,12 +247,14 @@ function draftTarget(target: RouteTargetForm) {
     targetRetryBudget: target.targetRetryBudget,
     targetCooldownSeconds: target.targetCooldownSeconds,
     maxQueueWaitMs: target.maxQueueWaitMs,
-    thinkingLevelMap: target.thinkingLevelMap.map((row) => ({ ...row, control: { ...row.control } })),
+    thinkingLevelMap: (overridesOnly
+      ? target.thinkingLevelMap.filter((row) => row.source === 'overridden')
+      : target.thinkingLevelMap
+    ).map((row) => ({ ...row, control: { ...row.control } })),
   }
 }
 
 function draftSnapshot() {
-  const editedTarget = targetEditorOpen ? targetEditorTarget : undefined
   return {
     form: { ...form },
     billing: {
@@ -284,29 +264,24 @@ function draftSnapshot() {
       peak: $state.snapshot(billing.peak),
       price: $state.snapshot(billing.price),
     },
-    targets: targets
-      .map((target) => draftTarget(editedTarget?.key === target.key ? editedTarget : target))
-      .toSorted((left, right) => left.key.localeCompare(right.key)),
+    targets: targets.map((target) => draftTarget(target)).toSorted((left, right) => left.key.localeCompare(right.key)),
   }
 }
 
 let savedDraft = $state.raw(untrack(draftSnapshot))
 const draftChanged = $derived(JSON.stringify(draftSnapshot()) !== JSON.stringify(savedDraft))
 
-beforeNavigate((navigation) => {
-  if (navigation.shallow && navigation.type === 'goto') return
-  if (!draftChanged) return
-
-  navigation.cancel()
-
-  if (navigation.willUnload || !navigation.to?.url) return
-
-  const { pathname, search, hash } = navigation.to.url
-  const href = `${pathname.slice(resolve('').length)}${search}${hash}` as Path
-
-  pendingNavigation = navigation.type === 'popstate' ? () => history.go(navigation.delta) : () => goto(resolve(href))
-
-  leaveConfirmOpen = true
+const guard = new DraftGuard({ dirty: () => draftChanged, busy: () => saving || deleting })
+// Parent and child edits are independent. Only overrides (not asynchronous generated defaults) are edits.
+let targetBaseline = $state.raw<RouteTargetForm>()
+const targetGuard = new DraftGuard({
+  dirty: () =>
+    Boolean(
+      targetEditorTarget &&
+      targetBaseline &&
+      JSON.stringify(draftTarget(targetEditorTarget, true)) !== JSON.stringify(draftTarget(targetBaseline, true)),
+    ),
+  busy: () => targetEditor.saving,
 })
 
 const workersEnabled = $derived(experimentalFeatures.isEnabled('workers'))
@@ -321,16 +296,33 @@ const workers = $derived(workersQueryEnabled ? (workersQuery.data ?? []) : [])
 
 const availableProviders = $derived(providersForRoutePurpose(providers, form.purpose))
 const providerById = $derived(new Map(providers.map((provider) => [provider.id, provider] as const)))
-const targetLanes = $derived(priorityLanes(targets))
-const enabledTargetCount = $derived(targets.filter((target) => target.enabled).length)
-const disabledTargets = $derived(targets.filter((target) => !target.enabled))
-const disabledGroups = $derived(groupLaneTargetsByModel(disabledTargets, { enabled: false }, providers))
-const disabledDuplicatedModels = $derived(duplicatedModelsInGroups(disabledGroups))
-const isDragging = $derived(activeDrag !== null)
-const draggedKeys = $derived.by(() => {
-  if (!activeDrag) return new Set<string>()
-  return activeDrag.kind === 'target' ? new Set([activeDrag.key]) : new Set(activeDrag.keys)
+const lanes = createTargetLanes({
+  targets,
+  providers: () => providers,
+  targetProviderLabel,
+  editTarget,
+  blockEnableForUnwritableThinking,
 })
+const {
+  startTargetPointerDrag,
+  startGroupPointerDrag,
+  handleStepSingleTarget,
+  handleTargetCardKeydown,
+  handleSwapLanes,
+  handleMergeLaneIntoUpper,
+  handleStepGroup,
+  handleMoveGroupToExistingLayer,
+  handleSplitGroupToNewLayer,
+  handleDisableGroup,
+} = lanes
+const activeDrag = $derived(lanes.activeDrag)
+const isDragging = $derived(activeDrag !== null)
+const draggedKeys = $derived(lanes.draggedKeys)
+const targetLanes = $derived(lanes.targetLanes)
+const disabledTargets = $derived(lanes.disabledTargets)
+const enabledTargetCount = $derived(targets.length - disabledTargets.length)
+const disabledGroups = $derived(lanes.dock.groups)
+const disabledDuplicatedModels = $derived(lanes.dock.duplicatedModels)
 
 const knownInventories = $derived(
   new Map(
@@ -345,15 +337,14 @@ const knownInventories = $derived(
 )
 
 const knownWorkerInventories = $derived(
-  new Map<string, WorkerModelInventoryItem[]>([
-    ...workerInventoryCache,
-    ...targets
+  new Map(
+    targets
       .filter(
         (target) =>
           target.backendKind === 'worker' && target.workerId && !target.loading && target.workerInventory.length > 0,
       )
       .map((target) => [target.workerId, target.workerInventory] as const),
-  ]),
+  ),
 )
 
 const existingWorkerDestinations = $derived(
@@ -363,10 +354,6 @@ const existingWorkerDestinations = $derived(
       .map((target) => `${target.workerId}\u0000${workerModelCompositeKey(target.engineId, target.model.trim())}`),
   ),
 )
-
-$effect(() => {
-  if (isDragging) return startDragAutoscroll()
-})
 
 const canonicalModelsQuery = createQuery(() => ({
   queryKey: ['catalog', 'canonical-models'],
@@ -389,117 +376,14 @@ const providerDescriptorNames = $derived(
   ),
 )
 
-// Destination runtime status is a read-only projection of the saved route's circuit state;
-// it refreshes on its own cadence and never writes back into the form draft.
-const TARGET_STATUS_REFRESH_MS = 2_000
 const savedRouteId = $derived(model?.model_id ?? '')
-const targetStatusesQuery = createQuery(() => ({
-  queryKey: ['model-target-statuses', savedRouteId],
-  queryFn: () => admin.models.targetStatuses(savedRouteId),
-  enabled: Boolean(savedRouteId),
-  refetchInterval: (query) => (query.state.status === 'error' ? false : TARGET_STATUS_REFRESH_MS),
-  retry: false,
-}))
-const targetStatusesFailed = $derived(Boolean(savedRouteId) && targetStatusesQuery.isError)
-const targetStatusMap = $derived.by(() => {
-  const statuses = Object.create(null) as Record<string, TargetRuntimeStatus>
-  if (targetStatusesFailed) return statuses
-  for (const status of targetStatusesQuery.data ?? []) {
-    if (status.target_id) statuses[status.target_id] = status
-  }
-  return statuses
-})
-
-function targetRuntimeStatus(target: RouteTargetForm): TargetRuntimeStatus | undefined {
-  if (!target.persisted || !target.id) return undefined
-  const status = targetStatusMap[target.id]
-  const modelId = target.model.trim()
-  if (!status || status.model !== modelId) return undefined
-  if (target.backendKind === 'worker') {
-    if (status.backend_kind !== 'worker') return undefined
-    if (status.worker_id !== target.workerId || status.engine_id !== target.engineId) return undefined
-    return status
-  }
-  if (status.backend_kind !== 'provider' || status.provider_id !== target.providerId) return undefined
-  return status
-}
-
-function targetStateLabel(state: TargetRuntimeStatus['state'], cooldownMs: number | null): string {
-  const label = {
-    available: m.model_editor_target_status_available(),
-    cooling_down: m.model_editor_target_status_cooling_down(),
-    half_open: m.model_editor_target_status_half_open(),
-    probing: m.model_editor_target_status_probing(),
-  }[state]
-  const seconds = cooldownMs === null ? 0 : Math.ceil(cooldownMs / 1000)
-  return state === 'cooling_down' && seconds > 0
-    ? m.model_editor_target_status_cooldown_remaining({ label, seconds })
-    : label
-}
-
 type TargetMark = ComponentProps<typeof TargetStatusMark>
-
-function targetProviderReason(target: RouteTargetForm, runtime = targetRuntimeStatus(target)) {
-  if (target.backendKind !== 'provider') return null
-  const provider = providerById.get(target.providerId)
-  const status = runtime?.backend_kind === 'provider' ? runtime : undefined
-  if (!provider) return status?.provider_disabled ? 'provider_disabled' : null
-  return providerUnavailableReason(provider, status)
-}
-
-function targetStatus(
-  target: RouteTargetForm,
-  status: TargetRuntimeStatus | undefined,
-  reason: ReturnType<typeof targetProviderReason>,
-): TargetMark | undefined {
-  if (targetPurposeMismatch(target)) {
-    const mismatch = m.route_purpose_mismatch()
-    const label =
-      !target.enabled && reason === 'provider_disabled'
-        ? formatList([m.model_editor_target_status_provider_disabled(), mismatch])
-        : mismatch
-    return { tone: 'error', label }
-  }
-  if (reason === 'provider_disabled')
-    return { tone: 'neutral', label: m.model_editor_target_status_provider_disabled() }
-  if (!target.enabled || !status) return
-  if (status.backend_kind === 'worker') {
-    if (!status.worker_online) return { tone: 'error', label: m.model_editor_target_status_worker_offline() }
-    const ready = status.model_ready && status.state === 'available'
-    const label = !status.model_ready
-      ? m.model_editor_target_status_worker_model_unavailable()
-      : ready
-        ? m.model_editor_target_status_worker_ready()
-        : targetStateLabel(status.state, status.cooldown_remaining_ms)
-    return {
-      tone: ready ? 'healthy' : 'warning',
-      label: `${label} · ${m.model_editor_target_status_worker_queue({ count: status.active_queue_depth })}`,
-    }
-  }
-  const provider = providerById.get(status.provider_id)
-  if (!provider) return
-  switch (reason) {
-    case 'credential_invalid':
-      return { tone: 'error', label: m.model_editor_target_status_credential_invalid() }
-    case 'account_held': {
-      const { reason: hold } = provider.account_hold!
-      return { tone: accountHoldStatusTone(hold), label: accountHoldReasonLabel(hold) }
-    }
-    case 'allowance_suspended':
-      return { tone: 'warning', label: m.allowances_suspended() }
-    case null:
-      return {
-        tone: status.state === 'available' ? 'healthy' : 'warning',
-        label: targetStateLabel(status.state, status.cooldown_remaining_ms),
-      }
-  }
-}
-
-function targetPresentation(target: RouteTargetForm) {
-  const runtime = targetRuntimeStatus(target)
-  const reason = targetProviderReason(target, runtime)
-  return { providerDisabled: reason === 'provider_disabled', mark: targetStatus(target, runtime, reason) }
-}
+const runtime = createTargetRuntime(
+  () => savedRouteId,
+  () => providerById,
+  targetPurposeMismatch,
+)
+const { targetStatusesQuery, targetPresentation, targetProviderReason } = runtime
 
 const balanceOptions = $derived<readonly SegmentedControlOption<RouteSelectionStrategy>[]>([
   { value: 'traffic_equalization', label: m.model_editor_traffic_equalization() },
@@ -515,16 +399,11 @@ function strategyHelp(strategy: RouteSelectionStrategy): string {
   }
 }
 
-$effect(() => {
-  if (!initialized) {
-    initialized = true
-    for (const target of targets) {
-      if (target.backendKind === 'worker') {
-        if (target.workerId) void loadWorkerInventory(target)
-      } else if (target.providerId) {
-        void loadInventory(target, true)
-      }
-    }
+onMount(() => {
+  for (const target of targets) void loader.load(target)
+  return () => {
+    for (const target of targets) loader.cancel(target)
+    if (targetEditorTarget) loader.cancel(targetEditorTarget)
   }
 })
 
@@ -535,9 +414,7 @@ function modelCandidates(target: RouteTargetForm): ProviderModelSummary[] {
 
 function selectedWorkerModel(target: RouteTargetForm): WorkerModelInventoryItem | undefined {
   if (target.backendKind !== 'worker') return undefined
-  const inventory =
-    target.workerInventory.length > 0 ? target.workerInventory : (workerInventoryCache.get(target.workerId) ?? [])
-  return inventory.find((item) => item.engine_id === target.engineId && item.model_id === target.model)
+  return target.workerInventory.find((item) => item.engine_id === target.engineId && item.model_id === target.model)
 }
 
 function workerModelCandidates(target: RouteTargetForm): WorkerModelInventoryItem[] {
@@ -597,300 +474,59 @@ function selectedSummary(target: RouteTargetForm, modelId = target.model): Provi
   return target.inventory.find((item) => item.id === modelId)
 }
 
-async function loadInventory(
-  target: RouteTargetForm,
-  initializeDraft = false,
-  preserveThinkingMap = false,
-): Promise<void> {
-  if (!target.providerId) return
-  target.loading = true
-  target.validationError = ''
-  try {
-    target.inventory = (await admin.providers.models(target.providerId)).models
-    if (target.model) {
-      const summary = selectedSummary(target)
-      target.custom = !summary
-      if (summary?.name.trim()) target.modelName = summary.name.trim()
-      if (summary && !target.persisted && (!preserveThinkingMap || target.thinkingLevelMap.length === 0)) {
-        await loadThinkingMap(target)
-        // 初次加载的映射不是表单编辑；只推进该字段基线，保留加载期间的其他草稿。
-        if (initializeDraft) acceptImmediateThinkingMap(target, target.thinkingLevelMap)
-      }
-    }
-  } catch (error) {
-    target.inventory = []
-    target.validationError = localizeBackendErrorMessage(error)
-  } finally {
-    target.loading = false
+function acceptDefaults(target: RouteTargetForm, defaults: ThinkingLevelMapping[]) {
+  // Only a new, URL-prefilled target belongs to the clean draft. Never advance unrelated fields.
+  const saved = savedDraft.targets.find((candidate) => candidate.key === target.key)
+  if (!saved || saved.id || saved.providerId !== target.providerId || saved.model !== target.model) return
+  const original = targets.find((candidate) => candidate.key === target.key)
+  if (!original || original.model !== target.model || original.providerId !== target.providerId) return
+  if (original !== target) {
+    if (targetEditorTarget !== target) return
+    loader.cancel(original)
+    original.inventory = target.inventory
+    original.modelName = target.modelName
+    original.custom = target.custom
+    original.thinkingLevelMap = mergeThinkingDefaults(original.thinkingLevelMap, defaults)
   }
-}
-
-const workerInventoryGenerations = new WeakMap<RouteTargetForm, number>()
-
-function bumpWorkerInventoryGeneration(target: RouteTargetForm): number {
-  const next = (workerInventoryGenerations.get(target) ?? 0) + 1
-  workerInventoryGenerations.set(target, next)
-  return next
-}
-
-async function loadWorkerInventory(target: RouteTargetForm): Promise<void> {
-  const generation = bumpWorkerInventoryGeneration(target)
-  const requestedWorkerId = target.workerId
-  if (!requestedWorkerId || target.backendKind !== 'worker') {
-    target.loading = false
-    return
+  savedDraft = {
+    ...savedDraft,
+    targets: savedDraft.targets.map((item) =>
+      item === saved ? { ...item, thinkingLevelMap: mergeThinkingDefaults(item.thinkingLevelMap, defaults) } : item,
+    ),
   }
-  const cached = workerInventoryCache.get(requestedWorkerId)
-  if (cached) {
-    target.loading = false
-    target.workerInventory = [...cached]
-    const matched = selectedWorkerModel(target)
-    if (matched?.display_name?.trim()) target.modelName = matched.display_name.trim()
-    return
-  }
-  target.loading = true
-  target.validationError = ''
-  try {
-    const items = await admin.workers.listModels(requestedWorkerId)
-    workerInventoryCache.set(requestedWorkerId, items)
-    if (
-      workerInventoryGenerations.get(target) !== generation ||
-      target.workerId !== requestedWorkerId ||
-      target.backendKind !== 'worker'
-    ) {
-      return
-    }
-    target.workerInventory = [...items]
-    const matched = selectedWorkerModel(target)
-    if (matched?.display_name?.trim()) target.modelName = matched.display_name.trim()
-  } catch (error) {
-    if (
-      workerInventoryGenerations.get(target) !== generation ||
-      target.workerId !== requestedWorkerId ||
-      target.backendKind !== 'worker'
-    ) {
-      return
-    }
-    target.workerInventory = []
-    target.validationError = m.model_editor_worker_models_load_failed({ error: localizeBackendErrorMessage(error) })
-  } finally {
-    if (workerInventoryGenerations.get(target) === generation) {
-      target.loading = false
-    }
-  }
-}
-
-function changeBackendKind(target: RouteTargetForm, backendKind: TargetBackendKind): void {
-  if (target.backendKind === backendKind) return
-  bumpWorkerInventoryGeneration(target)
-  target.loading = false
-  target.backendKind = backendKind
-  target.providerId = ''
-  target.workerId = ''
-  target.engineId = ''
-  target.model = ''
-  target.modelName = null
-  target.inventory = []
-  target.workerInventory = []
-  target.custom = false
-  target.persisted = false
-  target.validationError = ''
-  target.thinkingLevelMap = []
-  target.maxQueueWaitMs = null
-  if (backendKind === 'worker' && workers.length === 1) {
-    void changeWorker(target, workers[0].id)
-  }
-}
-
-async function changeWorker(target: RouteTargetForm, workerId: string): Promise<void> {
-  if (target.workerId === workerId) return
-  target.workerId = workerId
-  target.engineId = ''
-  target.model = ''
-  target.modelName = null
-  target.workerInventory = []
-  target.persisted = false
-  target.validationError = ''
-  await loadWorkerInventory(target)
-}
-
-function selectWorkerModel(target: RouteTargetForm, engineId: string, modelId: string): void {
-  target.engineId = engineId
-  target.model = modelId
-  target.validationError = ''
-  const matched = selectedWorkerModel(target)
-  target.modelName = matched?.display_name?.trim() || null
-}
-
-async function changeProvider(target: RouteTargetForm, providerId: string): Promise<void> {
-  if (target.providerId === providerId) return
-  target.providerId = providerId
-  target.model = ''
-  target.modelName = null
-  target.inventory = []
-  target.custom = false
-  target.persisted = false
-  target.validationError = ''
-  target.thinkingLevelMap = []
-  await loadInventory(target)
-}
-
-async function selectModel(target: RouteTargetForm, modelId: string): Promise<void> {
-  target.model = modelId
-  target.custom = false
-  target.validationError = ''
-  target.thinkingLevelMap = []
-  const summary = selectedSummary(target)
-  target.modelName = summary?.name.trim() || null
-  const scope: RouteTargetGroupScope = target.enabled
-    ? { enabled: true, priority: target.priority }
-    : { enabled: false }
-  const peers = targets.filter((candidate) => candidate.key !== target.key)
-  const inherited = target.configMode === 'shared' && inheritGroupConfigForNewTarget(peers, target, scope, providers)
-  if (form.purpose === 'inference' && (!inherited || target.thinkingLevelMap.length === 0)) {
-    await loadThinkingMap(target)
-  }
-}
-
-async function loadThinkingMap(target: RouteTargetForm): Promise<void> {
-  if (target.backendKind !== 'provider' || form.purpose !== 'inference' || !target.providerId || !target.model) return
-  target.loading = true
-  try {
-    const detail = await admin.providers.model(target.providerId, target.model)
-    target.thinkingLevelMap = detail.thinking_level_map?.map((row) => ({ ...row, control: { ...row.control } })) ?? []
-  } catch (error) {
-    target.validationError = m.model_editor_model_details_load_failed({ error: localizeBackendErrorMessage(error) })
-  } finally {
-    target.loading = false
-  }
-}
-
-function useInventory(target: RouteTargetForm): void {
-  target.custom = false
-  target.model = ''
-  target.modelName = null
-  target.validationError = ''
 }
 
 function addTarget(initialKind?: TargetBackendKind): void {
   const kind: TargetBackendKind =
     initialKind ?? (workersEnabled && providers.length === 0 && workers.length > 0 ? 'worker' : 'provider')
-  const target = addRouteTarget(targets)
-  if (kind === 'worker') {
-    target.backendKind = 'worker'
-    if (workers.length === 1) target.workerId = workers[0].id
-  }
-  editTarget(target, true)
+  targetEditor.open(undefined, kind)
+  targetBaseline = { ...targetEditorTarget!, thinkingLevelMap: [] }
 }
 
-function cloneTarget(target: RouteTargetForm): RouteTargetForm {
-  return {
-    ...target,
-    inventory: [...target.inventory],
-    workerInventory: [...target.workerInventory],
-    thinkingLevelMap: target.thinkingLevelMap.map((row) => ({ ...row, control: { ...row.control } })),
-  }
-}
-
-function editTarget(target: RouteTargetForm, isNew = false): void {
+function editTarget(target: RouteTargetForm) {
   groupSheet.open = false
   batchAddSheet.open = false
-  targetEditorClosing = false
-  targetEditorTarget = cloneTarget(target)
-  targetEditorIsNew = isNew
-  targetEditorInitiallyEnabled = target.enabled
-  targetEditorOpen = true
-  if (targetEditorTarget.backendKind === 'worker') {
-    if (targetEditorTarget.workerId && (target.loading || targetEditorTarget.workerInventory.length === 0)) {
-      void loadWorkerInventory(targetEditorTarget)
-    }
-  } else if (targetEditorTarget.providerId && (target.loading || targetEditorTarget.inventory.length === 0)) {
-    void loadInventory(targetEditorTarget)
-  }
+  targetBaseline = target
+  targetEditor.open(target)
+}
+function handleRemoveTarget(target: RouteTargetForm): void {
+  const index = targets.indexOf(target)
+  if (removeRouteTarget(targets, index)) loader.cancel(target)
+  else toast.error(m.model_editor_last_enabled_target_required())
 }
 
-function closeTargetEditor(save: boolean): void {
-  const target = targetEditorTarget
-  if (save && target?.enabled && target.backendKind === 'provider' && form.purpose === 'inference') {
-    const levels = unwritableThinkingLevels(target)
-    if (levels.length > 0) {
-      target.validationError = m.model_editor_thinking_enable_blocked({ levels: formatList(levels) })
-      return
-    }
-  }
-  targetEditorClosing = true
-  if (target) {
-    const index = targets.findIndex((candidate) => candidate.key === target.key)
-    if (save && index >= 0) {
-      const previous = targets[index]
-      const scopeChanged =
-        previous.enabled !== target.enabled ||
-        previous.priority !== target.priority ||
-        previous.model.trim() !== target.model.trim() ||
-        targetProviderType(previous, providers) !== targetProviderType(target, providers)
-      if (scopeChanged && target.configMode === 'shared') {
-        const nextScope: RouteTargetGroupScope = target.enabled
-          ? { enabled: true, priority: target.priority }
-          : { enabled: false }
-        const peers = targets.filter((candidate) => candidate.key !== target.key)
-        inheritGroupConfigForNewTarget(peers, target, nextScope, providers)
-      }
-      Object.assign(targets[index], cloneTarget(target))
-    } else if (!save && targetEditorIsNew && index >= 0) {
-      removeRouteTarget(targets, index)
-    }
-  }
-  targetEditorTarget = undefined
-  targetEditorIsNew = false
-  targetEditorInitiallyEnabled = false
-  targetEditorOpen = false
-}
-
-function deleteEditedTarget(): void {
-  const target = targetEditorTarget
-  if (!target || target.enabled) return
-  targetEditorClosing = true
-  const index = targets.findIndex((candidate) => candidate.key === target.key)
-  if (index >= 0) removeRouteTarget(targets, index)
-  targetEditorTarget = undefined
-  targetEditorIsNew = false
-  targetEditorOpen = false
-}
-
-function removeDisabledTarget(target: RouteTargetForm): void {
-  if (target.enabled) return
-  const index = targets.findIndex((candidate) => candidate.key === target.key)
-  if (index >= 0) removeRouteTarget(targets, index)
-}
-
-function acceptImmediateThinkingMap(target: RouteTargetForm, thinkingLevelMap: ThinkingLevelMapping[]): void {
-  const nextMap = thinkingLevelMap.map((row) => ({ ...row, control: { ...row.control } }))
-  target.thinkingLevelMap = nextMap
-  const currentTarget = targets.find((candidate) => candidate.key === target.key)
-  if (currentTarget) currentTarget.thinkingLevelMap = nextMap
+function acceptImmediateThinkingMap(target: RouteTargetForm, map: ThinkingLevelMapping[], level?: ThinkingLevel): void {
+  target.thinkingLevelMap = applyThinkingReset(target.thinkingLevelMap, map, level)
+  const original = targets.find((candidate) => candidate.key === target.key)
+  if (original) original.thinkingLevelMap = applyThinkingReset(original.thinkingLevelMap, map, level)
   savedDraft = {
     ...savedDraft,
     targets: savedDraft.targets.map((candidate) =>
-      candidate.key === target.key ? { ...candidate, thinkingLevelMap: nextMap } : candidate,
+      candidate.key === target.key
+        ? { ...candidate, thinkingLevelMap: applyThinkingReset(candidate.thinkingLevelMap, map, level) }
+        : candidate,
     ),
   }
-}
-
-async function discardDraftAndLeave(): Promise<void> {
-  const navigate = pendingNavigation
-
-  pendingNavigation = undefined
-  leaveConfirmOpen = false
-
-  if (!navigate) return
-
-  savedDraft = draftSnapshot()
-  await tick()
-  await navigate()
-}
-
-function keepEditing(): void {
-  pendingNavigation = undefined
 }
 
 function targetIndex(target: RouteTargetForm): number {
@@ -955,20 +591,6 @@ function providerTypeLabel(providerType: string): string {
   return normalized
 }
 
-function duplicatedModelsInGroups(groups: readonly RouteTargetModelGroup[]): Set<string> {
-  const counts: Record<string, number> = {}
-  for (const group of groups) {
-    const modelId = group.model.trim()
-    if (!modelId) continue
-    counts[modelId] = (counts[modelId] ?? 0) + 1
-  }
-  return new Set(
-    Object.entries(counts)
-      .filter(([, count]) => count > 1)
-      .map(([modelId]) => modelId),
-  )
-}
-
 function routeProviderIdsForModel(modelId: string): Set<string> {
   const normalized = modelId.trim()
   if (!normalized) return new Set<string>()
@@ -995,7 +617,7 @@ function targetModelIdentity(
       ? { label: modelId, technical: true }
       : { label: m.model_editor_choose_worker_model(), technical: false }
   }
-  const name = summary?.name.trim() || target.modelName?.trim()
+  const name = summary?.name?.trim() || target.modelName?.trim()
   if (name) return { label: name, technical: name === modelId }
   return modelId ? { label: modelId, technical: true } : { label: m.model_editor_choose_model(), technical: false }
 }
@@ -1010,7 +632,7 @@ function groupModelSummary(group: RouteTargetModelGroup): ProviderModelSummary |
 }
 
 function groupDisplayName(group: RouteTargetModelGroup, summary: ProviderModelSummary | undefined): string {
-  const fromSummary = summary?.name.trim()
+  const fromSummary = summary?.name?.trim()
   if (fromSummary) return fromSummary
   for (const member of group.targets) {
     if (member.backendKind === 'worker') {
@@ -1059,6 +681,7 @@ function layerStatsLabel(groupCount: number, accountCount: number): string {
 
 function targetIssueLabels(target: RouteTargetForm, summary: ProviderModelSummary | undefined): string[] {
   const labels: string[] = []
+  if (target.loadError) labels.push(target.loadError)
   if (target.backendKind === 'worker') {
     const workerModel = selectedWorkerModel(target)
     if (target.persisted && workerModel && workerModel.install_state !== 'ready') {
@@ -1071,10 +694,6 @@ function targetIssueLabels(target: RouteTargetForm, summary: ProviderModelSummar
     labels.push(m.model_editor_thinking_map_unwritable())
   }
   return labels
-}
-
-function targetConfigured(target: RouteTargetForm): boolean {
-  return isTargetConfigured(target)
 }
 
 function matchesScope(target: RouteTargetForm, scope: RouteTargetGroupScope): boolean {
@@ -1178,14 +797,12 @@ const batchAddModelName = $derived.by(() => {
     ) ?? targets.find((candidate) => candidate.model.trim() === normalized)
   if (!sample) return normalized
   const summary = selectedSummary(sample)
-  return summary?.name.trim() || sample.modelName?.trim() || normalized
+  return summary?.name?.trim() || sample.modelName?.trim() || normalized
 })
 const batchAddLayerNumber = $derived(layerNumberForScope(batchAddSheet.scope))
 const batchAddProviderTypeLabel = $derived(providerTypeLabel(batchAddSheet.providerType))
 
 function openGroupConfig(scope: RouteTargetGroupScope, modelId: string, providerType: string): void {
-  targetEditorOpen = false
-  targetEditorTarget = undefined
   batchAddSheet.open = false
   groupSheet = { open: true, sessionId: groupSheet.sessionId + 1, scope, model: modelId, providerType }
 }
@@ -1197,8 +814,6 @@ function openBatchAdd(
   initialSource: TargetBackendKind = 'provider',
 ): void {
   if (initialSource === 'provider' && (!modelId.trim() || !providerType.trim())) return
-  targetEditorOpen = false
-  targetEditorTarget = undefined
   groupSheet.open = false
   batchAddSheet = {
     open: true,
@@ -1218,8 +833,8 @@ async function prepareGroupModel(member: RouteTargetForm, modelId: string) {
   // 先在临时目标上继承目标组配置或加载新模型的默认映射；取消抽屉不改动路由草稿。
   const draft = createRouteTarget([], { key: member.key, providerId: member.providerId, model: modelId })
   const inherited = inheritGroupConfigForNewTarget(targets, draft, groupSheet.scope, providers)
-  if (!inherited) await loadThinkingMap(draft)
-  if (draft.validationError) throw new Error(draft.validationError)
+  if (!inherited) await loader.load(draft, 'details')
+  if (draft.loadError) throw new Error(draft.loadError)
   return { model: modelId, inherited, config: extractTargetGroupConfig(draft) }
 }
 
@@ -1246,6 +861,7 @@ function resolveGroupServerPriority(scope: RouteTargetGroupScope, members: Route
 function applyServerGroupThinkingResponse(
   updated: Route,
   affectedIds: ReadonlySet<string>,
+  level?: ThinkingLevel,
 ): ThinkingLevelMapping[] | null {
   let firstMap: ThinkingLevelMapping[] | null = null
   const updatedById = new Map(updated.targets.map((item) => [item.id, item]))
@@ -1253,16 +869,14 @@ function applyServerGroupThinkingResponse(
     if (!saved.id || !affectedIds.has(saved.id)) return saved
     const fresh = updatedById.get(saved.id)
     if (!fresh) return saved
-    const cloned = fresh.thinking_level_map.map((row) => ({ ...row, control: { ...row.control } }))
-    return { ...saved, thinkingLevelMap: cloned }
+    return { ...saved, thinkingLevelMap: applyThinkingReset(saved.thinkingLevelMap, fresh.thinking_level_map, level) }
   })
   for (const target of targets) {
     if (!target.id || !affectedIds.has(target.id)) continue
     const fresh = updatedById.get(target.id)
     if (!fresh) continue
-    const cloned = fresh.thinking_level_map.map((row) => ({ ...row, control: { ...row.control } }))
-    target.thinkingLevelMap = cloned
-    if (!firstMap) firstMap = cloned
+    target.thinkingLevelMap = applyThinkingReset(target.thinkingLevelMap, fresh.thinking_level_map, level)
+    firstMap ??= target.thinkingLevelMap
   }
   savedDraft = { ...savedDraft, targets: nextSavedTargets }
   return firstMap
@@ -1310,7 +924,7 @@ async function handleResetGroupThinkingRow(
       include_custom: overwriteCustom,
     })
     const affectedIds = new Set(affected.map((member) => member.id).filter((id): id is string => Boolean(id)))
-    return applyServerGroupThinkingResponse(updated, affectedIds)
+    return applyServerGroupThinkingResponse(updated, affectedIds, level)
   } catch (error) {
     throw new Error(localizeBackendErrorMessage(error))
   }
@@ -1326,7 +940,6 @@ function handleBatchAddSubmit(
   batchAddSheet.open = false
   if (providerIds.length === 0 || !modelId) return
 
-  const created: { target: RouteTargetForm; inherited: boolean }[] = []
   for (const providerId of providerIds) {
     const preloaded = loadedInventories.get(providerId)
     const draft = createRouteTarget(targets, {
@@ -1336,30 +949,21 @@ function handleBatchAddSubmit(
       enabled: scope.enabled,
       priority: scope.enabled ? scope.priority : 0,
       configMode: 'shared',
-      inventory: preloaded ? [...preloaded] : [],
+      inventory: preloaded ?? [],
     })
-    const inherited = inheritGroupConfigForNewTarget(targets, draft, scope, providers)
+    inheritGroupConfigForNewTarget(targets, draft, scope, providers)
     targets.push(draft)
-    created.push({ target: draft, inherited })
+    // Svelte tracks the inserted proxy, not the object passed to push.
+    const target = targets[targets.length - 1]
+    if (!target.inventory.length) void loader.load(target)
+    else {
+      const summary = selectedSummary(target)
+      target.custom = !summary
+      if (summary?.name?.trim()) target.modelName = summary.name.trim()
+      if (summary && !target.thinkingLevelMap.length) void loader.load(target, 'details')
+    }
   }
-
-  void Promise.all(
-    created.map(async ({ target, inherited }) => {
-      if (target.inventory.length > 0) {
-        const summary = selectedSummary(target)
-        target.custom = !summary
-        const trimmedName = summary?.name?.trim()
-        if (trimmedName) target.modelName = trimmedName
-        if (summary && (!inherited || target.thinkingLevelMap.length === 0)) {
-          await loadThinkingMap(target)
-        }
-      } else {
-        await loadInventory(target, false, inherited)
-      }
-    }),
-  )
-
-  toast.success(m.model_editor_batch_add_added_toast({ count: created.length }))
+  toast.success(m.model_editor_batch_add_added_toast({ count: providerIds.length }))
 }
 
 function handleBatchAddWorkers(
@@ -1370,9 +974,6 @@ function handleBatchAddWorkers(
   const scope = batchAddSheet.scope
   batchAddSheet.open = false
   if (!workerId || items.length === 0) return
-  if (loadedInventory.length > 0) {
-    workerInventoryCache.set(workerId, loadedInventory)
-  }
   for (const item of items) {
     const draft = createRouteTarget(targets, {
       backendKind: 'worker',
@@ -1383,257 +984,11 @@ function handleBatchAddWorkers(
       enabled: scope.enabled,
       priority: scope.enabled ? scope.priority : 0,
       configMode: 'shared',
-      workerInventory: [...loadedInventory],
+      workerInventory: loadedInventory,
     })
     targets.push(draft)
   }
   toast.success(m.model_editor_batch_add_added_toast({ count: items.length }))
-}
-
-// ==================== Unified Pointer Drag Engine ====================
-
-async function dropSingleTarget(key: string, zone: Element): Promise<void> {
-  const slot = zone.getAttribute('data-slot')
-  if (!slot) return
-  if (slot === 'target-dock') {
-    if (!moveRouteTargetToDock(targets, key)) {
-      toast.error(m.model_editor_last_enabled_target_required())
-    }
-    return
-  }
-
-  const target = targets.find((candidate) => candidate.key === key)
-  if (!target) return
-
-  if (slot === 'target-priority-connector') {
-    if (!targetConfigured(target)) {
-      toast.error(m.model_editor_complete_target_before_enabling())
-      return
-    }
-    if (!target.enabled && (await blockEnableForUnwritableThinking(target))) return
-    const insertion = insertionFromZone(zone)
-    if (!insertion) return
-    if (!moveRouteTargetToInsertion(targets, key, insertion)) {
-      toast.error(m.model_editor_cannot_create_priority_layer())
-    }
-    return
-  }
-
-  const priority = Number(zone.closest('[data-slot="target-lane"]')?.getAttribute('data-priority'))
-  if (!Number.isFinite(priority)) return
-  const beforeKey = slot === 'target-card' ? (zone.getAttribute('data-key') ?? undefined) : undefined
-
-  if (beforeKey && target.enabled && target.priority === priority) {
-    reorderRouteTargetBefore(targets, key, beforeKey)
-    return
-  }
-  if (!target.enabled && (await blockEnableForUnwritableThinking(target))) return
-  const moved = moveTargetToLaneWithInheritance(targets, key, priority, providers)
-  if (!moved.ok) {
-    toast.error(m.model_editor_complete_target_before_enabling())
-    return
-  }
-  if (moved.inheritedFromGroup) {
-    toast.info(m.model_editor_group_inherited_toast({ provider: targetProviderLabel(target) }))
-  }
-}
-
-async function dropModelGroup(keys: readonly string[], zone: Element): Promise<void> {
-  const slot = zone.getAttribute('data-slot')
-  if (!slot) return
-  if (slot === 'target-dock') {
-    if (!moveModelGroupToDock(targets, keys)) {
-      toast.error(m.model_editor_last_enabled_target_required())
-    }
-    return
-  }
-
-  const members = targets.filter((candidate) => keys.includes(candidate.key))
-  if (members.length === 0) return
-  if (members.some((member) => !targetConfigured(member))) {
-    toast.error(m.model_editor_complete_target_before_enabling())
-    return
-  }
-  for (const member of members) {
-    if (!member.enabled && (await blockEnableForUnwritableThinking(member))) return
-  }
-
-  if (slot === 'target-priority-connector') {
-    const insertion = insertionFromZone(zone)
-    if (!insertion) return
-    if (!moveModelGroupToInsertion(targets, keys, insertion)) {
-      toast.error(m.model_editor_cannot_create_priority_layer())
-    }
-    return
-  }
-
-  const priority = Number(zone.closest('[data-slot="target-lane"]')?.getAttribute('data-priority'))
-  if (!Number.isFinite(priority)) return
-  const moved = moveModelGroupToLane(targets, keys, priority, providers)
-  if (!moved.ok) {
-    toast.error(m.model_editor_complete_target_before_enabling())
-    return
-  }
-  if (moved.syncedShared > 0) {
-    toast.info(m.model_editor_group_synced_toast({ count: moved.syncedShared }))
-  }
-}
-
-function insertionFromZone(zone: Element): RouteTargetInsertion | null {
-  const position = zone.getAttribute('data-position') ?? ''
-  if (position === 'top' || position === 'empty') return { position: 'top' }
-  if (position === 'bottom') return { position: 'bottom' }
-  const upperPriority = Number(zone.getAttribute('data-upper-priority'))
-  const lowerPriority = Number(zone.getAttribute('data-lower-priority'))
-  if (!Number.isFinite(upperPriority) || !Number.isFinite(lowerPriority)) return null
-  return { position: 'between', upperPriority, lowerPriority }
-}
-
-function startTargetPointerDrag(event: PointerEvent, target: RouteTargetForm, fromHandle: boolean): void {
-  if (!fromHandle) {
-    if (event.pointerType === 'touch') return
-    if ((event.target as Element | null)?.closest('button, a, input, select')) return
-  } else {
-    event.stopPropagation()
-  }
-  const source = (event.currentTarget as HTMLElement).closest<HTMLElement>('[data-slot="target-card"]')
-  if (!source) return
-  beginPointerDrag(event, {
-    source,
-    zoneSelector: DROP_ZONE_SELECTOR,
-    onStart: () => {
-      activeDrag = { kind: 'target', key: target.key }
-    },
-    onDrop: async (zone) => {
-      try {
-        if (zone) await dropSingleTarget(target.key, zone)
-      } finally {
-        activeDrag = null
-      }
-    },
-    onCancel: () => {
-      activeDrag = null
-    },
-  })
-}
-
-function startGroupPointerDrag(event: PointerEvent, group: RouteTargetModelGroup): void {
-  event.stopPropagation()
-  const source = (event.currentTarget as HTMLElement).closest<HTMLElement>('[data-slot="target-model-group"]')
-  if (!source) return
-  const keys = group.targets.map((member) => member.key)
-  beginPointerDrag(event, {
-    source,
-    zoneSelector: DROP_ZONE_SELECTOR,
-    onStart: () => {
-      activeDrag = { kind: 'group', key: group.key, keys, model: group.model }
-    },
-    onDrop: async (zone) => {
-      try {
-        if (zone) await dropModelGroup(keys, zone)
-      } finally {
-        activeDrag = null
-      }
-    },
-    onCancel: () => {
-      activeDrag = null
-    },
-  })
-}
-
-function handleStepSingleTarget(target: RouteTargetForm, direction: 'up' | 'down'): void {
-  const result = stepTargetSplitMerge(targets, target.key, direction, providers)
-  if (result.ok && result.inheritedFromGroup) {
-    toast.info(m.model_editor_group_inherited_toast({ provider: targetProviderLabel(target) }))
-  }
-}
-
-function handleRemoveTarget(target: RouteTargetForm): void {
-  const index = targets.findIndex((candidate) => candidate.key === target.key)
-  if (index < 0) return
-  if (!removeRouteTarget(targets, index)) {
-    toast.error(m.model_editor_last_enabled_target_required())
-  }
-}
-
-function handleTargetCardKeydown(event: KeyboardEvent, target: RouteTargetForm): void {
-  if (event.target !== event.currentTarget) return
-  if (event.key === 'Enter' || event.key === ' ') {
-    event.preventDefault()
-    editTarget(target)
-    return
-  }
-  if (
-    !event.ctrlKey &&
-    !event.metaKey &&
-    !event.shiftKey &&
-    (event.key === 'ArrowUp' || event.key === 'ArrowDown') &&
-    target.enabled
-  ) {
-    event.preventDefault()
-    handleStepSingleTarget(target, event.key === 'ArrowUp' ? 'up' : 'down')
-  }
-}
-
-// ==================== Layer & Group Quick Actions ====================
-
-function handleSwapLanes(upperPriority: number, lowerPriority: number): void {
-  swapAdjacentLanes(targets, upperPriority, lowerPriority)
-}
-
-function handleMergeLaneIntoUpper(lowerPriority: number, upperPriority: number): void {
-  const result = mergeLaneIntoUpper(targets, lowerPriority, upperPriority, providers)
-  if (result.syncedShared > 0) {
-    toast.info(m.model_editor_group_synced_toast({ count: result.syncedShared }))
-  }
-}
-
-function handleStepGroup(group: RouteTargetModelGroup, direction: 'up' | 'down'): void {
-  stepModelGroup(
-    targets,
-    group.targets.map((member) => member.key),
-    direction,
-  )
-}
-
-function handleMoveGroupToExistingLayer(group: RouteTargetModelGroup, targetPriority: number): void {
-  const moved = moveModelGroupToLane(
-    targets,
-    group.targets.map((member) => member.key),
-    targetPriority,
-    providers,
-  )
-  if (!moved.ok) {
-    toast.error(m.model_editor_complete_target_before_enabling())
-    return
-  }
-  if (moved.syncedShared > 0) {
-    toast.info(m.model_editor_group_synced_toast({ count: moved.syncedShared }))
-  }
-}
-
-function handleSplitGroupToNewLayer(group: RouteTargetModelGroup, laneIndex: number): void {
-  const keys = group.targets.map((member) => member.key)
-  const currentLane = targetLanes[laneIndex]
-  if (!currentLane) return
-  const insertion: RouteTargetInsertion =
-    laneIndex < targetLanes.length - 1
-      ? { position: 'between', upperPriority: currentLane.priority, lowerPriority: targetLanes[laneIndex + 1].priority }
-      : { position: 'bottom' }
-  if (!moveModelGroupToInsertion(targets, keys, insertion)) {
-    toast.error(m.model_editor_cannot_create_priority_layer())
-  }
-}
-
-function handleDisableGroup(group: RouteTargetModelGroup): void {
-  if (
-    !moveModelGroupToDock(
-      targets,
-      group.targets.map((member) => member.key),
-    )
-  ) {
-    toast.error(m.model_editor_last_enabled_target_required())
-  }
 }
 
 function insertionLabel(insertion: RouteTargetInsertion, upperLayer: number | null, lowerLayer: number | null): string {
@@ -1694,48 +1049,22 @@ function unwritableThinkingLevels(target: RouteTargetForm, summary = selectedSum
 async function blockEnableForUnwritableThinking(target: RouteTargetForm): Promise<boolean> {
   if (target.backendKind !== 'provider' || form.purpose !== 'inference') return false
   if (target.thinkingLevelMap.length === 0 && target.providerId && target.model.trim()) {
-    await loadThinkingMap(target)
+    if (!(await loader.load(target, 'details'))) {
+      if (target.loadError) toast.error(target.loadError)
+      return true
+    }
   }
   const levels = unwritableThinkingLevels(target)
   if (levels.length === 0) return false
   toast.error(m.model_editor_thinking_enable_blocked({ levels: formatList(levels) }))
-  activeDrag = null
   editTarget(target)
   return true
-}
-
-async function resetThinkingRow(target: RouteTargetForm, level: ThinkingLevel): Promise<void> {
-  if (!initialModel || !target.id) return
-  target.validationError = ''
-  try {
-    const updated = await admin.models.resetThinkingMapping(initialModel.model_id, target.id, level)
-    acceptImmediateThinkingMap(
-      target,
-      updated.targets.find((candidate) => candidate.id === target.id)?.thinking_level_map ?? target.thinkingLevelMap,
-    )
-  } catch (error) {
-    target.validationError = localizeBackendErrorMessage(error)
-  }
-}
-
-async function regenerateThinkingMap(target: RouteTargetForm): Promise<void> {
-  if (!initialModel || !target.id) return
-
-  target.validationError = ''
-  try {
-    const updated = await admin.models.regenerateThinkingMap(initialModel.model_id, target.id)
-    acceptImmediateThinkingMap(
-      target,
-      updated.targets.find((candidate) => candidate.id === target.id)?.thinking_level_map ?? target.thinkingLevelMap,
-    )
-  } catch (error) {
-    target.validationError = localizeBackendErrorMessage(error)
-  }
 }
 
 // ==================== Save & Delete Model ====================
 
 async function saveModel(): Promise<void> {
+  if (saving || deleting || targetEditorTarget) return
   saveError = ''
   billingErrors = []
   billingTouched = true
@@ -1828,6 +1157,7 @@ async function saveModel(): Promise<void> {
           await invalidateRouteCatalogs(queryClient)
           toast.error(m.model_editor_model_was_added_but_not_disabled_review_status())
           savedDraft = draftSnapshot()
+          saving = false
           await tick()
           await goto(resolve(`admin/models/${encodeURIComponent(created.model_id)}`))
           return
@@ -1842,6 +1172,7 @@ async function saveModel(): Promise<void> {
       queryClient.invalidateQueries({ queryKey: ['providers'] }),
     ])
     savedDraft = draftSnapshot()
+    saving = false
     await tick()
     toast.success(m.model_editor_model_saved())
     onSaved?.()
@@ -1880,7 +1211,7 @@ async function saveModel(): Promise<void> {
 }
 
 async function deleteCurrentModel(): Promise<void> {
-  if (!initialModel) return
+  if (!initialModel || saving || deleting) return
   deleting = true
   try {
     await admin.models.delete(initialModel.model_id)
@@ -1894,6 +1225,7 @@ async function deleteCurrentModel(): Promise<void> {
       queryClient.invalidateQueries({ queryKey: ['media-understanding-config'] }),
     ])
     savedDraft = draftSnapshot()
+    deleting = false
     await tick()
     toast.success(m.models_model_deleted())
     await goto(resolve('admin/models'))
@@ -2044,12 +1376,10 @@ async function retryConflictAction(): Promise<void> {
         onkeydown={(event) => handleTargetCardKeydown(event, target)}>
         <div class="flex w-full min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
           {#if isWorker}
-            <span
-              data-slot="target-worker-badge"
-              class="inline-flex shrink-0 items-center gap-1 rounded border border-border bg-muted/40 px-1.5 py-0.5 text-[11px] font-medium leading-tight text-foreground">
+            <Badge size="compact" variant="outline" data-slot="target-worker-badge">
               <CpuIcon class="size-3" aria-hidden="true" />
               {m.model_editor_worker_badge()}
-            </span>
+            </Badge>
           {/if}
           <span
             class={[
@@ -2063,17 +1393,14 @@ async function retryConflictAction(): Promise<void> {
             {targetProviderLabel(target)}
           </span>
           {#if disambiguatingTypeLabel}
-            <span
-              data-slot="target-provider-type"
-              class="max-w-full truncate rounded border border-border/75 bg-muted/40 px-1.5 py-0.5 text-[11px] leading-tight text-muted-foreground">
+            <Badge size="compact" variant="outline" data-slot="target-provider-type" class="max-w-full truncate">
               {disambiguatingTypeLabel}
-            </span>
+            </Badge>
           {/if}
           {#if isCustom}
-            <span
-              class="inline-flex shrink-0 items-center rounded border border-warning/40 bg-warning/10 px-1.5 py-0.5 text-[11px] font-medium leading-none text-warning">
+            <Badge size="compact" variant="warning">
               {m.model_editor_custom_badge()}
-            </span>
+            </Badge>
           {/if}
         </div>
         {#if issueLabels.length > 0}
@@ -2089,7 +1416,7 @@ async function retryConflictAction(): Promise<void> {
       size="icon"
       class="absolute top-1/2 right-0 size-10 -translate-y-1/2 @2xl/targets:size-8"
       aria-label={m.model_editor_remove_destination_value({ index: targetIndex(target) + 1 })}
-      onclick={() => removeDisabledTarget(target)}>
+      onclick={() => handleRemoveTarget(target)}>
       <Trash2Icon />
     </Button>
   </div>
@@ -2127,6 +1454,8 @@ async function retryConflictAction(): Promise<void> {
   </PageHeader>
 
   <form
+    inert={saving || deleting}
+    aria-busy={saving || deleting}
     class="flex min-w-0 flex-1 flex-col gap-5 @2xl/route-page:gap-7"
     onsubmit={(event) => {
       event.preventDefault()
@@ -2386,7 +1715,7 @@ async function retryConflictAction(): Promise<void> {
         </div>
       </div>
 
-      {#if savedRouteId && targetStatusesFailed}
+      {#if savedRouteId && runtime.failed}
         <div class="mb-3 flex items-center gap-3">
           <StatusIndicator
             class="min-w-0 flex-1"
@@ -2435,8 +1764,7 @@ async function retryConflictAction(): Promise<void> {
               <div class="flex flex-col">
                 {#each targetLanes as lane, laneIndex (lane.priority)}
                   {@const laneScope = { enabled: true as const, priority: lane.priority }}
-                  {@const groups = groupLaneTargetsByModel(lane.targets, laneScope, providers)}
-                  {@const laneDuplicatedModels = duplicatedModelsInGroups(groups)}
+                  {@const { groups, duplicatedModels: laneDuplicatedModels } = lanes.groupLane(lane.targets, laneScope)}
                   <section
                     data-slot="target-lane"
                     data-priority={lane.priority}
@@ -2559,12 +1887,10 @@ async function retryConflictAction(): Promise<void> {
                               </span>
                             {/if}
                             {#if isWorkerGroup}
-                              <span
-                                data-slot="target-worker-badge"
-                                class="inline-flex shrink-0 items-center gap-1 rounded border border-border bg-muted/40 px-1.5 py-0.5 text-[11px] font-medium leading-tight text-foreground">
+                              <Badge size="compact" variant="outline" data-slot="target-worker-badge">
                                 <CpuIcon class="size-3" aria-hidden="true" />
                                 {m.model_editor_worker_badge()}
-                              </span>
+                              </Badge>
                             {/if}
                             {#if !isPooled}
                               <span
@@ -2578,28 +1904,28 @@ async function retryConflictAction(): Promise<void> {
                               </span>
                             {/if}
                             {#if (isPooled || showDisambiguatingType) && groupTypeLabel}
-                              <span
+                              <Badge
+                                size="compact"
+                                variant="outline"
                                 data-slot="target-provider-type"
-                                class="max-w-full truncate rounded border border-border/75 bg-background px-1.5 py-0.5 text-[11px] leading-tight text-muted-foreground">
+                                class="max-w-full truncate">
                                 {groupTypeLabel}
-                              </span>
+                              </Badge>
                             {/if}
                             {#if isPooled}
                               <Badge variant="secondary" class="tabular-nums">
                                 {m.model_editor_group_accounts_count({ count: group.targets.length })}
                               </Badge>
                               {#if group.customTargets.length > 0}
-                                <span
-                                  class="rounded-full border border-warning/40 bg-warning/10 px-2 py-0.5 text-xs font-medium text-warning tabular-nums">
+                                <Badge variant="warning" class="tabular-nums">
                                   {m.model_editor_group_custom_badge({ count: group.customTargets.length })}
-                                </span>
+                                </Badge>
                               {/if}
                             {:else}
                               {#if first.configMode === 'custom'}
-                                <span
-                                  class="inline-flex shrink-0 items-center rounded border border-warning/40 bg-warning/10 px-1.5 py-0.5 text-[11px] font-medium leading-tight text-warning">
+                                <Badge size="compact" variant="warning">
                                   {m.model_editor_custom_badge()}
-                                </span>
+                                </Badge>
                               {/if}
                             {/if}
                           </div>
@@ -2862,13 +2188,12 @@ async function retryConflictAction(): Promise<void> {
                                     </span>
                                     <span class="sr-only">{modelIdentity.label}</span>
                                     {#if isCustom}
-                                      <span
-                                        class="inline-flex shrink-0 items-center gap-1 rounded border border-warning/40 bg-warning/10 px-1.5 py-0.5 text-[11px] font-medium leading-none text-warning">
+                                      <Badge size="compact" variant="warning">
                                         {m.model_editor_custom_badge()}
                                         {#if timeoutDiffHint}
                                           <span class="font-technical tabular-nums">{timeoutDiffHint}</span>
                                         {/if}
-                                      </span>
+                                      </Badge>
                                     {/if}
                                     {@render targetIssues(issueLabels)}
                                   </div>
@@ -2938,11 +2263,13 @@ async function retryConflictAction(): Promise<void> {
                           {@render groupGrip(group)}
                           <span title={groupName} class="truncate font-medium text-muted-foreground">{groupName}</span>
                           {#if groupTypeLabel}
-                            <span
+                            <Badge
+                              size="compact"
+                              variant="outline"
                               data-slot="target-provider-type"
-                              class="max-w-full truncate rounded border border-border/75 bg-background px-1.5 py-0.5 text-[11px] leading-tight text-muted-foreground">
+                              class="max-w-full truncate">
                               {groupTypeLabel}
-                            </span>
+                            </Badge>
                           {/if}
                           <Badge variant="secondary" class="shrink-0 tabular-nums">
                             {m.model_editor_group_accounts_count({ count: group.targets.length })}
@@ -2976,11 +2303,12 @@ async function retryConflictAction(): Promise<void> {
       {/if}
 
       <TargetDetailSheet
-        open={targetEditorOpen}
+        open={Boolean(targetEditorTarget)}
         target={targetEditorTarget}
-        index={targetEditorTarget ? targetIndex(targetEditorTarget) : 0}
-        isNew={targetEditorIsNew}
-        wasInitiallyEnabled={targetEditorInitiallyEnabled}
+        index={targetEditorTarget && !targetEditor.isNew ? targetIndex(targetEditorTarget) : targets.length}
+        isNew={targetEditor.isNew}
+        saving={targetEditor.saving}
+        wasInitiallyEnabled={targetEditor.initiallyEnabled}
         purpose={form.purpose}
         providers={availableProviders}
         allProviders={providers}
@@ -3005,35 +2333,35 @@ async function retryConflictAction(): Promise<void> {
         {selectedWorkerModel}
         {workerModelCandidates}
         thinkingContextFor={targetThinkingContext}
-        onOpenChange={(open: boolean) => {
-          if (open) {
-            targetEditorClosing = false
-          } else if (!targetEditorClosing && targetEditorTarget) {
-            closeTargetEditor(false)
-          }
+        onClose={(save: boolean) => {
+          if (save) targetEditor.close(true)
+          else targetGuard.request(() => targetEditor.close(false))
         }}
-        onClose={closeTargetEditor}
-        onDelete={deleteEditedTarget}
+        onDelete={() => targetGuard.request(targetEditor.remove)}
         onRetryWorkers={() => void workersQuery.refetch()}
-        onChangeBackendKind={changeBackendKind}
-        onChangeProvider={changeProvider}
-        onSelectModel={selectModel}
-        onChangeWorker={changeWorker}
-        onSelectWorkerModel={selectWorkerModel}
-        onUseInventory={useInventory}
-        onResetThinkingRow={resetThinkingRow}
-        onRegenerateThinkingMap={regenerateThinkingMap}
-        onOpenGroupConfig={() => {
-          const current = targetEditorTarget
-          if (!current) return
-          const scope: RouteTargetGroupScope = current.enabled
-            ? { enabled: true, priority: current.priority }
-            : { enabled: false }
-          const modelId = current.model
-          const providerType = targetProviderType(current, providers)
-          closeTargetEditor(false)
-          openGroupConfig(scope, modelId, providerType)
-        }} />
+        onRetryLoad={(target: RouteTargetForm) =>
+          void loader.load(target, target.inventory.length ? 'details' : 'inventory')}
+        onChangeBackendKind={targetEditor.changeBackendKind}
+        onChangeProvider={targetEditor.changeProvider}
+        onSelectModel={targetEditor.selectModel}
+        onChangeWorker={targetEditor.changeWorker}
+        onSelectWorkerModel={targetEditor.selectWorkerModel}
+        onUseInventory={targetEditor.clearModel}
+        onEditCustomModel={targetEditor.editCustomModel}
+        onResetThinkingRow={targetEditor.updateThinkingMap}
+        onRegenerateThinkingMap={targetEditor.updateThinkingMap}
+        onOpenGroupConfig={() =>
+          targetGuard.request(() => {
+            const current = targetEditorTarget
+            if (!current) return
+            const scope: RouteTargetGroupScope = current.enabled
+              ? { enabled: true, priority: current.priority }
+              : { enabled: false }
+            const modelId = current.model
+            const providerType = targetProviderType(current, providers)
+            targetEditor.close(false)
+            openGroupConfig(scope, modelId, providerType)
+          })} />
 
       <GroupConfigSheet
         open={groupSheet.open && Boolean(activeGroupData)}
@@ -3057,7 +2385,7 @@ async function retryConflictAction(): Promise<void> {
         isProviderDisabled={(member: RouteTargetForm) => targetProviderReason(member) === 'provider_disabled'}
         modelAlternatives={(members: RouteTargetForm[]) => groupModelAlternatives(targets, members, form.purpose)}
         onPrepareModel={prepareGroupModel}
-        onRetryInventory={(member: RouteTargetForm) => void loadInventory(member, false, true)}
+        onRetryInventory={(member: RouteTargetForm) => void loader.load(member)}
         thinkingContextFor={(candidate: RouteTargetForm, modelId: string) =>
           targetThinkingContext(candidate, selectedSummary(candidate, modelId))}
         onClose={() => (groupSheet.open = false)}
@@ -3180,7 +2508,7 @@ async function retryConflictAction(): Promise<void> {
 </RoutePage>
 
 {#if initialModel}
-  <AlertDialog.Root bind:open={deleteConfirmOpen}>
+  <AlertDialog.Root bind:open={deleteConfirmOpen} pending={deleting}>
     <AlertDialog.Content>
       <AlertDialog.Header>
         <AlertDialog.Title>
@@ -3191,9 +2519,8 @@ async function retryConflictAction(): Promise<void> {
         </AlertDialog.Description>
       </AlertDialog.Header>
       <AlertDialog.Footer>
-        <AlertDialog.Cancel disabled={deleting}>{m.common_cancel()}</AlertDialog.Cancel>
-        <AlertDialog.Action variant="destructive" disabled={deleting} onclick={() => void deleteCurrentModel()}>
-          {#if deleting}<Spinner data-icon="inline-start" />{/if}
+        <AlertDialog.Cancel>{m.common_cancel()}</AlertDialog.Cancel>
+        <AlertDialog.Action variant="destructive" onclick={() => void deleteCurrentModel()}>
           {m.models_delete_model_label()}
         </AlertDialog.Action>
       </AlertDialog.Footer>
@@ -3208,17 +2535,8 @@ async function retryConflictAction(): Promise<void> {
   retrying={conflictRetrying}
   onRetry={retryConflictAction} />
 
-<AlertDialog.Root bind:open={leaveConfirmOpen}>
-  <AlertDialog.Content>
-    <AlertDialog.Header>
-      <AlertDialog.Title>{m.model_editor_discard_unsaved_changes()}</AlertDialog.Title>
-      <AlertDialog.Description>{m.model_editor_unsaved_changes_warning()}</AlertDialog.Description>
-    </AlertDialog.Header>
-    <AlertDialog.Footer>
-      <AlertDialog.Cancel onclick={keepEditing}>{m.model_editor_keep_editing()}</AlertDialog.Cancel>
-      <AlertDialog.Action variant="destructive" onclick={() => void discardDraftAndLeave()}>
-        {m.model_editor_discard_changes()}
-      </AlertDialog.Action>
-    </AlertDialog.Footer>
-  </AlertDialog.Content>
-</AlertDialog.Root>
+<DraftDiscardDialog
+  {guard}
+  title={m.model_editor_discard_unsaved_changes()}
+  description={m.model_editor_unsaved_changes_warning()} />
+<DraftDiscardDialog guard={targetGuard} />

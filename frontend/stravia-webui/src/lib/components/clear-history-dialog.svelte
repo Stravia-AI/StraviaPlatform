@@ -13,6 +13,7 @@ const queryClient = useQueryClient()
 let clearing = $state(false)
 
 async function clearHistory(): Promise<void> {
+  if (clearing) return
   clearing = true
   try {
     const result = await admin.observations.clearHistory()
@@ -37,21 +38,15 @@ async function clearHistory(): Promise<void> {
 }
 </script>
 
-<AlertDialog.Root bind:open>
+<AlertDialog.Root bind:open pending={clearing}>
   <AlertDialog.Content>
     <AlertDialog.Header>
       <AlertDialog.Title>{m.observation_clear_history()}</AlertDialog.Title>
       <AlertDialog.Description>{m.observation_clear_warning()}</AlertDialog.Description>
     </AlertDialog.Header>
     <AlertDialog.Footer>
-      <AlertDialog.Cancel disabled={clearing}>{m.common_cancel()}</AlertDialog.Cancel>
-      <AlertDialog.Action
-        variant="destructive"
-        disabled={clearing}
-        onclick={(event: MouseEvent) => {
-          event.preventDefault()
-          void clearHistory()
-        }}>
+      <AlertDialog.Cancel>{m.common_cancel()}</AlertDialog.Cancel>
+      <AlertDialog.Action variant="destructive" onclick={() => void clearHistory()}>
         {clearing ? m.observation_clearing() : m.observation_clear_history()}
       </AlertDialog.Action>
     </AlertDialog.Footer>

@@ -1,5 +1,6 @@
 <script lang="ts">
 import RoutePage from '#lib/components/route-page.svelte'
+import '#lib/components/overview.css'
 import { resolve } from '$app/paths'
 import * as m from '#lib/paraglide/messages.js'
 import { createQuery } from '@tanstack/svelte-query'
@@ -12,6 +13,7 @@ import { formatNumber } from '#lib/format.js'
 import { overviewWindow } from '#lib/overview-window.svelte.js'
 import { STATS_TOP_N } from '#lib/stats-table.js'
 import { Button } from '#lib/components/ui/button/index.js'
+import * as Item from '#lib/components/ui/item/index.js'
 import PageHeader from '#lib/components/page-header.svelte'
 import ArrowUpRightIcon from '@lucide/svelte/icons/arrow-up-right'
 import ChevronRightIcon from '@lucide/svelte/icons/chevron-right'
@@ -148,16 +150,14 @@ const ranking = $derived(projects.data?.toSorted((a, b) => b.request_count - a.r
   label: string,
   tone: 'neutral' | 'error' | 'healthy' | 'warning' = 'neutral',
 )}
-  <a
-    href={resolve(href)}
-    aria-label={name + ' · ' + label}
-    class="overview-link flex items-center justify-between gap-3 py-2.5 hover:text-primary">
-    <span class="min-w-0 flex-1 wrap-anywhere" title={name}>{name}</span><StatusIndicator
-      compact
-      {tone}
-      {label}
-      class="max-w-[65%] wrap-anywhere whitespace-normal!" />
-  </a>
+  <Item.Root class="flex-nowrap gap-3 border-0 px-0">
+    {#snippet child({ props })}
+      <a {...props} href={resolve(href)} aria-label={name + ' · ' + label}>
+        <Item.Content>{name}</Item.Content>
+        <StatusIndicator compact {tone} {label} class="max-w-[65%]" />
+      </a>
+    {/snippet}
+  </Item.Root>
 {/snippet}
 
 <RoutePage class="overview-page">
@@ -207,10 +207,7 @@ const ranking = $derived(projects.data?.toSorted((a, b) => b.request_count - a.r
         {#snippet children(group: (typeof connectionIssues.groups)[number])}
           <details class="group">
             <summary class="overview-link flex cursor-pointer items-center gap-2 py-2">
-              <span class="flex min-w-0 items-center gap-2 wrap-anywhere">
-                <span class="size-1.5 shrink-0 rounded-full bg-warning" aria-hidden="true"></span>
-                {group.label}
-              </span>
+              <StatusIndicator compact tone="warning" label={group.label} />
               <span class="ms-auto tabular-nums">{formatNumber(group.items.length)}</span>
               <ChevronRightIcon class="size-3.5 text-muted-foreground group-open:rotate-90" />
             </summary>

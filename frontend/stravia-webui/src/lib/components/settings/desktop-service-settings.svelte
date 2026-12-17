@@ -1,6 +1,9 @@
 <script lang="ts">
 import * as m from '#lib/paraglide/messages.js'
-import { createQuery, useQueryClient } from '@tanstack/svelte-query'
+import { createQuery } from '@tanstack/svelte-query'
+import { onDestroy } from 'svelte'
+import { registerInlineDraft } from '#lib/inline-draft-registry.svelte.js'
+import { createSettingWrite } from './setting-write.js'
 import ClipboardCopyIcon from '@lucide/svelte/icons/clipboard-copy'
 import RefreshCwIcon from '@lucide/svelte/icons/refresh-cw'
 import type { MouseEventHandler } from 'svelte/elements'
@@ -27,9 +30,10 @@ import { Spinner } from '#lib/components/ui/spinner/index.js'
 import { Switch } from '#lib/components/ui/switch/index.js'
 import { inputValue } from '#lib/utils.js'
 
-const queryClient = useQueryClient()
+const queryKey = ['desktop-port-state'] as const
+const updatePort = createSettingWrite(queryKey, (command: typeof getDesktopPortState) => command())
 const portQuery = createQuery(() => ({
-  queryKey: ['desktop-port-state'],
+  queryKey,
   queryFn: getDesktopPortState,
   refetchInterval: (query) =>
     query.state.data?.ownerLookup === 'identifying' || query.state.data?.candidateError?.ownerLookup === 'identifying'
@@ -60,6 +64,9 @@ const portValue = $derived(portDraft ?? baselinePort)
 const parsedPort = $derived(parsePort(portValue))
 const canSave = $derived(portState != null && parsedPort != null && parsedPort !== portState.fixedPort)
 const portDirty = $derived(portDraft !== undefined && portDraft !== baselinePort)
+const busy = $derived(saving || rechecking || externalToggling)
+registerInlineDraft({ dirty: () => portDirty, busy: () => busy })
+onDestroy(() => clearTimeout(portSavedTimer))
 const displayedOperationError = $derived(
   operationError &&
     (portState?.candidatePort === parsedPort ? (portState?.candidateError ?? operationError) : operationError),
@@ -95,7 +102,7 @@ function ownersLabel(owners: PortOwner[]): string {
 }
 
 function requestSavePort(): void {
-  if (saving || rechecking) return
+  if (busy) return
   if (parsedPort == null) {
     validationError = m.desktop_client_port_invalid()
     return
@@ -112,9 +119,7 @@ function requestSavePort(): void {
 }
 
 function confirmPortChange(): void {
-  const port = pendingPort
-  pendingPort = undefined
-  if (port != null) void savePort(port)
+  if (pendingPort != null) void savePort(pendingPort)
 }
 
 function onPortKeydown(event: KeyboardEvent): void {
@@ -130,12 +135,13 @@ function onPortKeydown(event: KeyboardEvent): void {
 }
 
 async function savePort(port: number): Promise<void> {
+  if (busy) return
   saving = true
   validationError = undefined
   operationError = undefined
   try {
-    const nextState = await setDesktopFixedPort(port)
-    queryClient.setQueryData(['desktop-port-state'], nextState)
+    await updatePort(() => setDesktopFixedPort(port))
+    confirmationOpen = false
     portDraft = undefined
     portSaved = true
     clearTimeout(portSavedTimer)
@@ -152,13 +158,12 @@ async function savePort(port: number): Promise<void> {
 }
 
 async function recheckPort(): Promise<void> {
+  if (busy) return
   rechecking = true
   validationError = undefined
   operationError = undefined
   try {
-    const nextState = await recheckDesktopFixedPort()
-    queryClient.setQueryData(['desktop-port-state'], nextState)
-    portDraft = undefined
+    await updatePort(recheckDesktopFixedPort)
   } catch (error) {
     operationError = asDesktopPortOperationError(error)
     if (!operationError) {
@@ -170,6 +175,8 @@ async function recheckPort(): Promise<void> {
 }
 
 function requestExternalAccess(enabled: boolean): void {
+  if (busy) return
+  externalError = undefined
   if (enabled) {
     externalConfirmOpen = true
     return
@@ -178,11 +185,12 @@ function requestExternalAccess(enabled: boolean): void {
 }
 
 async function applyExternalAccess(enabled: boolean): Promise<void> {
+  if (busy) return
   externalToggling = true
   externalError = undefined
   try {
-    const nextState = await setDesktopExternalAccess(enabled)
-    queryClient.setQueryData(['desktop-port-state'], nextState)
+    await updatePort(() => setDesktopExternalAccess(enabled))
+    externalConfirmOpen = false
     void clientQuery.refetch()
   } catch (error) {
     externalError = asDesktopPortOperationError(error) ?? {
@@ -214,7 +222,7 @@ async function copyLanUrl(trigger: HTMLElement): Promise<void> {
     <p role="status" class="flex items-center gap-2 px-4 py-3 text-sm text-muted-foreground">
       <Spinner />{m.desktop_client_loading()}
     </p>
-  {:else if portQuery.isError}
+  {:else if portQuery.isError && !portState}
     <div class="p-4" role="alert">
       <p class="text-sm font-medium text-destructive">{m.desktop_client_unavailable()}</p>
       <p class="mt-1 text-sm text-muted-foreground">{String(portQuery.error)}</p>
@@ -222,7 +230,7 @@ async function copyLanUrl(trigger: HTMLElement): Promise<void> {
         {m.common_retry()}
       </Button>
     </div>
-  {:else if clientQuery.isError}
+  {:else if clientQuery.isError && !clientState}
     <div class="p-4" role="alert">
       <p class="text-sm font-medium text-destructive">{m.desktop_client_settings_unavailable()}</p>
       <p class="mt-1 text-sm text-muted-foreground">{String(clientQuery.error)}</p>
@@ -248,8 +256,9 @@ async function copyLanUrl(trigger: HTMLElement): Promise<void> {
             min="1024"
             max="65535"
             value={portValue}
-            disabled={saving}
+            disabled={saving || rechecking}
             aria-invalid={validationError != null || displayedOperationError != null}
+            aria-describedby={validationError || displayedOperationError ? 'desktop-port-error' : undefined}
             oninput={(event: Event) => setPortDraft(inputValue(event))}
             onkeydown={onPortKeydown} />
         </InputGroup.Root>
@@ -259,18 +268,14 @@ async function copyLanUrl(trigger: HTMLElement): Promise<void> {
               <span class="text-xs text-muted-foreground" role="status">{m.common_saved()}</span>
             {/if}
             {#if portDirty || saving}
-              <Button
-                size="sm"
-                disabled={!canSave || saving || rechecking}
-                aria-busy={saving}
-                onclick={requestSavePort}>
+              <Button size="sm" disabled={!canSave || busy} aria-busy={saving} onclick={requestSavePort}>
                 {#if saving}<Spinner data-icon="inline-start" />{/if}
                 {m.desktop_client_save_port()}
               </Button>
               <Button size="sm" variant="ghost" disabled={saving} onclick={revertPort}>{m.common_cancel()}</Button>
             {/if}
             {#if portState.mode === 'fallback' && portState.fixedPort != null}
-              <Button size="sm" variant="outline" disabled={saving || rechecking} onclick={() => void recheckPort()}>
+              <Button size="sm" variant="outline" disabled={busy} onclick={() => void recheckPort()}>
                 {#if rechecking}<Spinner data-icon="inline-start" />{:else}<RefreshCwIcon
                     data-icon="inline-start" />{/if}
                 {m.desktop_client_recheck_port()}
@@ -300,9 +305,11 @@ async function copyLanUrl(trigger: HTMLElement): Promise<void> {
         <p class="mt-1 text-muted-foreground">{portState.configError}</p>
       </div>
     {/if}
-    {#if validationError}<Field.FieldError class="px-4 pb-3">{validationError}</Field.FieldError>{/if}
+    {#if validationError}<Field.FieldError id="desktop-port-error" class="px-4 pb-3">
+        {validationError}
+      </Field.FieldError>{/if}
     {#if displayedOperationError}
-      <Field.FieldError class="px-4 pb-3">
+      <Field.FieldError id="desktop-port-error" class="px-4 pb-3">
         {displayedOperationError.code === 'bindFailed'
           ? m.desktop_client_port_not_bound()
           : displayedOperationError.code === 'storeWriteFailed'
@@ -331,7 +338,8 @@ async function copyLanUrl(trigger: HTMLElement): Promise<void> {
       <Switch
         id="desktop-external-access"
         bind:checked={() => portState.externalAccess, requestExternalAccess}
-        disabled={externalToggling || saving || rechecking} />
+        aria-describedby={externalError ? 'desktop-access-error' : undefined}
+        disabled={busy} />
     </SettingRow>
     {#if portState.externalAccess}
       <SettingRow nested title={m.desktop_client_external_address()} labelFor="desktop-external-address">
@@ -372,7 +380,7 @@ async function copyLanUrl(trigger: HTMLElement): Promise<void> {
       </SettingRow>
     {/if}
     {#if externalError}
-      <Field.FieldError class="px-4 pb-3">
+      <Field.FieldError id="desktop-access-error" class="px-4 pb-3">
         {externalError.code === 'bindFailed'
           ? m.desktop_client_external_not_switched()
           : m.desktop_client_settings_not_saved()}
@@ -382,7 +390,7 @@ async function copyLanUrl(trigger: HTMLElement): Promise<void> {
   {/if}
 </SettingsSection>
 
-<AlertDialog.Root bind:open={confirmationOpen}>
+<AlertDialog.Root bind:open={confirmationOpen} pending={saving}>
   <AlertDialog.Content>
     <AlertDialog.Header>
       <AlertDialog.Title>{m.desktop_client_change_port_title()}</AlertDialog.Title>
@@ -393,8 +401,11 @@ async function copyLanUrl(trigger: HTMLElement): Promise<void> {
         })}
       </AlertDialog.Description>
     </AlertDialog.Header>
+    {#if validationError || displayedOperationError}
+      <Field.Error>{validationError || displayedOperationError?.message}</Field.Error>
+    {/if}
     <AlertDialog.Footer>
-      <AlertDialog.Cancel onclick={() => (pendingPort = undefined)}>
+      <AlertDialog.Cancel>
         {m.desktop_client_keep_current_port()}
       </AlertDialog.Cancel>
       <AlertDialog.Action onclick={confirmPortChange}>{m.desktop_client_change_port()}</AlertDialog.Action>
@@ -402,7 +413,7 @@ async function copyLanUrl(trigger: HTMLElement): Promise<void> {
   </AlertDialog.Content>
 </AlertDialog.Root>
 
-<AlertDialog.Root bind:open={externalConfirmOpen}>
+<AlertDialog.Root bind:open={externalConfirmOpen} pending={externalToggling}>
   <AlertDialog.Content>
     <AlertDialog.Header>
       <AlertDialog.Title>{m.desktop_client_external_confirm_title()}</AlertDialog.Title>
@@ -410,6 +421,7 @@ async function copyLanUrl(trigger: HTMLElement): Promise<void> {
         {m.desktop_client_external_confirm_description()}
       </AlertDialog.Description>
     </AlertDialog.Header>
+    {#if externalError}<Field.Error>{externalError.message}</Field.Error>{/if}
     <AlertDialog.Footer>
       <AlertDialog.Cancel>{m.common_cancel()}</AlertDialog.Cancel>
       <AlertDialog.Action onclick={() => void applyExternalAccess(true)}>

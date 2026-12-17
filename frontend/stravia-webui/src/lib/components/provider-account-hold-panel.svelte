@@ -23,7 +23,6 @@ import AccountVerificationActions from '#lib/components/account-verification-act
 import * as Alert from '#lib/components/ui/alert/index.js'
 import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
-import { Spinner } from '#lib/components/ui/spinner/index.js'
 
 interface Props {
   providerId: string
@@ -208,6 +207,7 @@ async function confirmManualReset(): Promise<void> {
   {/if}
   <AlertDialog.Root
     open={manualResetOpen}
+    pending={resetting}
     onOpenChange={(nextOpen: boolean) => {
       if (!resetting) {
         manualResetOpen = nextOpen
@@ -219,8 +219,7 @@ async function confirmManualReset(): Promise<void> {
       onOpenAutoFocus={(event: Event) => {
         event.preventDefault()
         document.getElementById(cancelResetId)?.focus()
-      }}
-      onEscapeKeydown={(event: KeyboardEvent) => resetting && event.preventDefault()}>
+      }}>
       <AlertDialog.Header>
         <AlertDialog.Title>{m.account_hold_manual_reset_title({ provider: providerName })}</AlertDialog.Title>
         <AlertDialog.Description>{m.account_hold_manual_reset_description()}</AlertDialog.Description>
@@ -229,17 +228,9 @@ async function confirmManualReset(): Promise<void> {
         <p class="text-sm text-destructive" role="alert">{resetDialogError}</p>
       {/if}
       <AlertDialog.Footer>
-        <AlertDialog.Cancel id={cancelResetId} disabled={resetting}>{m.common_cancel()}</AlertDialog.Cancel>
-        <AlertDialog.Action
-          data-testid="account-hold-manual-reset-confirm"
-          disabled={resetting}
-          aria-busy={resetting}
-          onclick={(event: MouseEvent) => {
-            event.preventDefault()
-            void confirmManualReset()
-          }}>
+        <AlertDialog.Cancel id={cancelResetId}>{m.common_cancel()}</AlertDialog.Cancel>
+        <AlertDialog.Action data-testid="account-hold-manual-reset-confirm" onclick={() => void confirmManualReset()}>
           {#if resetting}
-            <Spinner data-icon="inline-start" aria-hidden="true" />
             {m.account_hold_resetting()}
           {:else}
             {m.account_hold_manual_reset_confirm()}

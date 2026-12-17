@@ -239,7 +239,7 @@ async function executeUnbind(ref: RouteReference, fromConflictRetry = false): Pr
             </span>
             <div class="flex flex-wrap items-center gap-1.5">
               <span class="font-technical text-xs break-all text-foreground">{ref.target.model}</span>
-              <Badge variant="outline" class="font-technical text-[11px]">{ref.target.engine_id}</Badge>
+              <Badge size="compact" variant="outline" class="font-technical">{ref.target.engine_id}</Badge>
             </div>
           </div>
 
@@ -268,7 +268,7 @@ async function executeUnbind(ref: RouteReference, fromConflictRetry = false): Pr
                 <StatusIndicator compact tone={statusMeta.tone} label={statusMeta.label} />
               {/if}
               {#if runtimeStatus && runtimeStatus.active_queue_depth > 0}
-                <Badge variant="secondary" class="font-technical text-[11px] tabular-nums">
+                <Badge size="compact" variant="secondary" class="font-technical tabular-nums">
                   {m.model_editor_target_status_worker_queue({ count: runtimeStatus.active_queue_depth })}
                 </Badge>
               {/if}
@@ -296,11 +296,7 @@ async function executeUnbind(ref: RouteReference, fromConflictRetry = false): Pr
 <WorkerBindRouteDialog bind:open={bindOpen} {worker} />
 
 <!-- Unbind Confirmation AlertDialog -->
-<AlertDialog.Root
-  open={unbindOpen}
-  onOpenChange={(nextOpen: boolean) => {
-    if (!unbinding) unbindOpen = nextOpen
-  }}>
+<AlertDialog.Root bind:open={unbindOpen} pending={unbinding}>
   <AlertDialog.Content>
     <AlertDialog.Header>
       <AlertDialog.Title>
@@ -316,12 +312,11 @@ async function executeUnbind(ref: RouteReference, fromConflictRetry = false): Pr
       </AlertDialog.Description>
     </AlertDialog.Header>
     <AlertDialog.Footer>
-      <AlertDialog.Cancel disabled={unbinding}>{m.common_cancel()}</AlertDialog.Cancel>
+      <AlertDialog.Cancel>{m.common_cancel()}</AlertDialog.Cancel>
       <AlertDialog.Action
         variant="destructive"
-        disabled={unbinding || !unbindTarget}
+        disabled={!unbindTarget}
         onclick={() => unbindTarget && void executeUnbind(unbindTarget)}>
-        {#if unbinding}<Spinner data-icon="inline-start" />{/if}
         {m.workers_routes_unbind_action()}
       </AlertDialog.Action>
     </AlertDialog.Footer>

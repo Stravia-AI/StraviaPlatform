@@ -4,7 +4,7 @@ import { resolve } from '$app/paths'
 import { renderSnippet } from '@tanstack/svelte-table'
 import { getConsoleChat } from '#lib/console-chat.svelte.js'
 import type { ConsoleConversation } from '#lib/console-chat-types.js'
-import { localizeBackendErrorMessage } from '#lib/backend-error.js'
+import ConsoleChatNotices from '#lib/components/console-chat-notices.svelte'
 import { formatLogTime, formatNumber } from '#lib/format.js'
 import { getDataTableLabels } from '#lib/data-table-labels.js'
 import { isPlainObject, parseString, readViewState, writeViewState } from '#lib/view-state-storage.js'
@@ -111,18 +111,7 @@ function lastModel(item: ConsoleConversation) {
     conversation={context.row.original} />{/snippet}
 <RoutePage variant="table" {empty}>
   <PageHeader title={m.console_chat_all()} description={m.console_chat_local_history()} actions={pageActions} />
-  {#if snapshot.loadError}<div role="alert" class="flex flex-col items-start gap-2">
-      <p class="text-destructive">{localizeBackendErrorMessage(snapshot.loadError)}</p>
-      <Button variant="outline" onclick={() => void chat.start()}>{m.console_chat_retry()}</Button>
-    </div>
-  {:else if snapshot.storageError}<p role="alert" class="text-destructive">
-      {m.console_chat_storage_error()}
-      {localizeBackendErrorMessage(snapshot.storageError)}
-    </p>{/if}
-  {#if snapshot.catalogError}<div role="alert" class="flex flex-col items-start gap-2">
-      <p class="text-destructive">{localizeBackendErrorMessage(snapshot.catalogError)}</p>
-      <Button variant="outline" onclick={() => void chat.refreshCatalog()}>{m.console_chat_refresh()}</Button>
-    </div>{/if}
+  <ConsoleChatNotices refreshLabel={m.console_chat_refresh()} />
   {#if snapshot.loading}<p role="status">{m.console_chat_loading()}</p>
   {:else if empty}
     <section class="route-section" aria-labelledby="conversations-empty-title">

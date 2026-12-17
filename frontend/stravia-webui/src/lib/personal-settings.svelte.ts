@@ -60,7 +60,7 @@ class PersonalSettings {
   #generation = 0
   #latest = new Map<Field, number>()
   #pending = 0
-  #refreshing = false
+  #refreshing?: number
   #refreshAfterWrite = false
   #selection = 0
   #imageGeneration = 0
@@ -76,9 +76,10 @@ class PersonalSettings {
       this.#refreshAfterWrite = true
       return
     }
-    if (this.#refreshing) return
-    this.#refreshing = true
     const generation = this.#generation
+    // 写入使前一次读取失效，重连等新的同步请求无需等待旧读取返回。
+    if (this.#refreshing === generation) return
+    this.#refreshing = generation
     try {
       const snapshot = await readPreferences()
       if (generation !== this.#generation) return
@@ -115,7 +116,7 @@ class PersonalSettings {
         this.#syncError = true
       }
     } finally {
-      this.#refreshing = false
+      if (this.#refreshing === generation) this.#refreshing = undefined
     }
   }
 
@@ -175,7 +176,8 @@ class PersonalSettings {
     return background
   }
 
-  #finishWrite(): void {
+  #finishWrite(account: AccountPreferences): void {
+    if (account !== this.#account) return
     this.#pending--
     if (!this.#pending && this.#refreshAfterWrite) {
       this.#refreshAfterWrite = false
@@ -224,7 +226,7 @@ class PersonalSettings {
             console.warn('Cannot clear pending preference', error)
           }
         }
-        this.#finishWrite()
+        this.#finishWrite(account)
       })
   }
 
@@ -247,22 +249,21 @@ class PersonalSettings {
           next,
           upload: !!old?.localOnly || old?.blob !== next?.blob,
         })
-        await cacheImage(account.owner, next)
       }
       if (account !== this.#account) return
+      // 先发布已确认的回滚基线。写入本机缓存期间用户可能已切换到另一个背景。
+      if (select) this.#saved.background = 'custom'
+      else if (!next && this.#saved.background === 'custom') this.#saved.background = 'none'
       appearance.applyRecord(next)
-      if (select && selection === this.#selection) {
-        this.#saved.background = 'custom'
-        appearance.setBackground('custom')
-      } else if (!next && appearance.background === 'custom') {
-        this.#saved.background = 'none'
-        appearance.setBackground('none')
-      }
+      if (select && selection === this.#selection) appearance.setBackground('custom')
+      else if (!next && appearance.background === 'custom') appearance.setBackground('none')
+      if (next || !old?.localOnly) await cacheImage(account.owner, next)
+      if (account !== this.#account) return
       cachePreference(customBackgroundRevKey, next?.revision ?? backgroundRevision())
     } catch (error) {
       throw new CustomBackgroundError('storage_failed', 'Could not save account background', error)
     } finally {
-      this.#finishWrite()
+      this.#finishWrite(account)
     }
   }
 
@@ -328,6 +329,9 @@ class PersonalSettings {
       this.#generation++
       this.#imageGeneration++
       this.#latest.clear()
+      this.#pending = 0
+      this.#refreshing = undefined
+      this.#syncError = false
       this.#account = undefined
       this.#saved = undefined
       this.#refreshAfterWrite = false

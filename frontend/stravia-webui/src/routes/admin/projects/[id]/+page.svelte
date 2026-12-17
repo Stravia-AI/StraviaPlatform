@@ -4,6 +4,7 @@ import { resetTime, spendChanges, spendDraft } from '#lib/spend.js'
 import { createSpendEditor } from '#lib/spend-editor.svelte.js'
 import SpendSummary from '#lib/components/spend-summary.svelte'
 import * as m from '#lib/paraglide/messages.js'
+import * as Alert from '#lib/components/ui/alert/index.js'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
 import ChevronsUpDownIcon from '@lucide/svelte/icons/chevrons-up-down'
 import { toast } from 'svelte-sonner'
@@ -52,6 +53,7 @@ let formAllowAllModels = $state(true)
 let formModelIds = $state<string[]>([])
 
 let saving = $state(false)
+let saveError = $state('')
 let resettingSpend = $state(false)
 let resetConfirmOpen = $state(false)
 let modelPickerOpen = $state(false)
@@ -86,6 +88,7 @@ const lastResetLabel = $derived(
 )
 
 function reset(project: Project) {
+  saveError = ''
   initial = project
   formIcon = project.icon ?? 'orbit'
   formName = project.name
@@ -149,6 +152,7 @@ async function saveProject(event: SubmitEvent): Promise<void> {
     toast.error(spendLimitIssue)
     return
   }
+  saveError = ''
   saving = true
   try {
     const updated = await admin.projects.update(project.id, projectChanges())
@@ -160,7 +164,7 @@ async function saveProject(event: SubmitEvent): Promise<void> {
     ])
     toast.success(m.projects_saved())
   } catch (error) {
-    toast.error(localizeBackendErrorMessage(error))
+    saveError = localizeBackendErrorMessage(error)
   } finally {
     saving = false
   }
@@ -346,6 +350,9 @@ async function resetSpent(): Promise<void> {
         </SettingRow>
       </section>
     </fieldset>
+    {#if saveError}<Alert.Root variant="destructive" role="alert">
+        <Alert.Description>{saveError}</Alert.Description>
+      </Alert.Root>{/if}
     <EditorActions>
       <Button
         type="button"
@@ -361,7 +368,7 @@ async function resetSpent(): Promise<void> {
   </form>
 </RoutePage>
 
-<AlertDialog.Root bind:open={resetConfirmOpen}>
+<AlertDialog.Root bind:open={resetConfirmOpen} pending={resettingSpend}>
   <AlertDialog.Content>
     <AlertDialog.Header>
       <AlertDialog.Title>{m.projects_budget_reset_title()}</AlertDialog.Title>

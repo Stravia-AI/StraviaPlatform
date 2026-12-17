@@ -89,10 +89,7 @@ const options = $derived(catalogFilterOptions())
 {/snippet}
 
 <Sheet.Root bind:open>
-  <Sheet.Content
-    side="right"
-    class="w-full! max-w-none! gap-0 p-0 sm:max-w-sm!"
-    closeLabel={m.provider_model_catalog_close_model_filters()}>
+  <Sheet.Content side="right" width="24rem" closeLabel={m.provider_model_catalog_close_model_filters()}>
     <Sheet.Header class="border-b">
       <Sheet.Title>{m.provider_model_catalog_filter_models()}</Sheet.Title>
       <Sheet.Description>{m.provider_model_catalog_filter_models_description()}</Sheet.Description>
@@ -123,7 +120,7 @@ const options = $derived(catalogFilterOptions())
         </Field.FieldSet>
       </Field.FieldGroup>
     </div>
-    <Sheet.Footer class="route-overlay-footer">
+    <Sheet.Footer>
       <Button variant="outline" onclick={onClear}>{m.provider_model_catalog_clear_filters()}</Button>
       <Sheet.Close class="rounded-md bg-primary px-3 py-2 text-primary-foreground">
         {m.provider_model_catalog_show_models()}

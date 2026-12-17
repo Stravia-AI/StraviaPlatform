@@ -9,7 +9,13 @@ import { admin } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { formatNumber } from '#lib/format.js'
 
-import type { CredentialMatch, CredentialRule, CredentialRuleCatalog, CustomCredentialRule } from '#lib/types.js'
+import type {
+  CredentialMatch,
+  CredentialRule,
+  CredentialRuleCatalog,
+  CustomCredentialRule,
+  CustomCredentialRuleInput,
+} from '#lib/types.js'
 import {
   disabledRuleIdsAfterToggle,
   filterRuleRows,
@@ -42,7 +48,7 @@ import RefreshCwIcon from '@lucide/svelte/icons/refresh-cw'
 import SearchIcon from '@lucide/svelte/icons/search'
 import { Badge } from '#lib/components/ui/badge/index.js'
 import * as Select from '#lib/components/ui/select/index.js'
-import CustomRuleSheet from './custom-rule-sheet.svelte'
+import CustomRuleSheet from '#lib/components/custom-rule-sheet.svelte'
 import HitRecords from './hit-records.svelte'
 import PlusIcon from '@lucide/svelte/icons/plus'
 import * as Tabs from '#lib/components/ui/tabs/index.js'
@@ -204,6 +210,7 @@ let ruleOpen = $state(false)
 let detailsOpen = $state(false)
 let selectedRule = $state.raw<CredentialRule>()
 let customSheet = $state<{ show: (rule: CustomCredentialRule | null) => void }>()
+let addRuleButton = $state<HTMLButtonElement | null>(null)
 let originFilter = $state<string>(storedView?.originFilter ?? 'all')
 let savingRuleId = $state<string | null>(null)
 let ruleSaveError = $state('')
@@ -663,7 +670,7 @@ function selectMatch(match: CredentialMatch): void {
             </Select.Root>
             <Field.Help hint={m.credential_protection_rule_disable_effect()} />
           {/if}
-          <Button onclick={() => customSheet?.show(null)}>
+          <Button bind:ref={addRuleButton} onclick={() => customSheet?.show(null)}>
             <PlusIcon data-icon="inline-start" />{m.credential_custom_add()}
           </Button>
         </div>
@@ -899,19 +906,27 @@ function selectMatch(match: CredentialMatch): void {
 
 <CustomRuleSheet
   bind:this={customSheet}
-  onchanged={() => void queryClient.invalidateQueries({ queryKey: CUSTOM_CREDENTIAL_RULES_KEY })} />
+  createTitle={m.credential_custom_add()}
+  focusAfterDelete={() => addRuleButton?.focus()}
+  onsave={async (id: string | null, input: CustomCredentialRuleInput) => {
+    if (id === null) await admin.credentialProtection.customRules.create(input)
+    else await admin.credentialProtection.customRules.update(id, input)
+    await queryClient.invalidateQueries({ queryKey: CUSTOM_CREDENTIAL_RULES_KEY })
+  }}
+  ondelete={async (id: string) => {
+    await admin.credentialProtection.customRules.delete(id)
+    await queryClient.invalidateQueries({ queryKey: CUSTOM_CREDENTIAL_RULES_KEY })
+  }} />
 
 <Sheet.Root bind:open={ruleOpen}>
-  <Sheet.Content
-    closeLabel={m.common_close()}
-    class="data-[side=right]:w-full data-[side=right]:sm:max-w-xl overflow-y-auto">
+  <Sheet.Content closeLabel={m.common_close()} width="36rem" class="gap-4">
     <Sheet.Header class="pr-12">
       <Sheet.Title>{selectedRule?.name ?? m.credential_protection_catalog_title()}</Sheet.Title>
       <Sheet.Description>{selectedRule?.description}</Sheet.Description>
       {#if selectedRule}<TechnicalValue value={selectedRule.id} copyable />{/if}
     </Sheet.Header>
     {#if selectedRule}
-      <div class="flex min-w-0 flex-col gap-5 px-4 pb-6">
+      <div class="flex min-h-0 min-w-0 flex-col gap-5 overflow-y-auto px-4 pb-6">
         <section aria-labelledby="rule-keywords-title">
           <div class="mb-2 flex items-center gap-2">
             <h3 id="rule-keywords-title" class="text-sm font-medium">{m.credential_protection_keywords()}</h3>
@@ -1020,14 +1035,12 @@ function selectMatch(match: CredentialMatch): void {
 </Sheet.Root>
 
 <Sheet.Root bind:open={detailsOpen}>
-  <Sheet.Content
-    closeLabel={m.common_close()}
-    class="data-[side=right]:w-full data-[side=right]:sm:max-w-xl overflow-y-auto">
+  <Sheet.Content closeLabel={m.common_close()} width="36rem" class="gap-4">
     <Sheet.Header>
       <Sheet.Title>{m.credential_protection_details()}</Sheet.Title>
       <Sheet.Description>{m.reversible_redaction_summary()}</Sheet.Description>
     </Sheet.Header>
-    <div class="flex flex-col gap-5 px-4 pb-6">
+    <div class="flex min-h-0 flex-col gap-5 overflow-y-auto px-4 pb-6">
       <p class="text-sm text-muted-foreground">{m.reversible_redaction_scope()}</p>
       <div class="flex flex-col gap-3 text-sm text-muted-foreground">
         <p>{m.reversible_redaction_protection()}</p>

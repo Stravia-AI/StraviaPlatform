@@ -81,7 +81,7 @@ function handleOpenChange(nextOpen: boolean): void {
           <div class="min-w-0">
             <dt class="text-muted-foreground">{m.workers_license_id_label()}</dt>
             <dd class="mt-0.5 flex flex-wrap items-center gap-1.5">
-              <Badge variant="outline" class="font-technical text-[11px]">{context.licenseId}</Badge>
+              <Badge size="compact" variant="outline" class="font-technical">{context.licenseId}</Badge>
               <StatusIndicator compact tone={licMeta.tone} label={licMeta.label} />
             </dd>
           </div>

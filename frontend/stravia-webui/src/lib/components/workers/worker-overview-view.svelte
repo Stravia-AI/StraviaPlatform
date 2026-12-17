@@ -289,7 +289,7 @@ const multiGpuCards = $derived.by(() => {
           <dt class="text-muted-foreground">{m.workers_meta_components()}</dt>
           <dd class="mt-1 flex flex-wrap gap-1.5">
             {#each worker.runtime_snapshot.installed_components as component (`${component.component_id}:${component.version}`)}
-              <Badge variant="outline" class="font-technical text-[11px]">
+              <Badge size="compact" variant="outline" class="font-technical">
                 {component.variant
                   ? `${component.component_id} ${component.version} · ${component.variant}`
                   : `${component.component_id} ${component.version}`}

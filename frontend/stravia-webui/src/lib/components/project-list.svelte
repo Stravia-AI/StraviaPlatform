@@ -5,8 +5,7 @@ import { createSpendEditor } from '#lib/spend-editor.svelte.js'
 import ProjectEntryList from '#lib/components/project-entry-list.svelte'
 import RoutePage from '#lib/components/route-page.svelte'
 import * as m from '#lib/paraglide/messages.js'
-import { DraftBaseline, DraftGuard } from '#lib/draft-guard.svelte.js'
-import DraftDiscardDialog from '#lib/components/draft-discard-dialog.svelte'
+import FormSheet from '#lib/components/form-sheet.svelte'
 import { recentProjectIds } from '#lib/project-selection.js'
 import { canDeleteProject, projectPath } from '#lib/project-workspace.js'
 import { page } from '$app/state'
@@ -30,12 +29,10 @@ import PageHeader from '#lib/components/page-header.svelte'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
-import type { DataTableRowPointerEvent } from '#lib/components/ui/data-table/index.js'
 import * as DropdownMenu from '#lib/components/ui/dropdown-menu/index.js'
 import * as Empty from '#lib/components/ui/empty/index.js'
 import * as Field from '#lib/components/ui/field/index.js'
 import { Input } from '#lib/components/ui/input/index.js'
-import * as Sheet from '#lib/components/ui/sheet/index.js'
 import { Skeleton } from '#lib/components/ui/skeleton/index.js'
 import { Switch } from '#lib/components/ui/switch/index.js'
 import { Textarea } from '#lib/components/ui/textarea/index.js'
@@ -74,8 +71,7 @@ const spend = createSpendEditor(
   () => quota,
   () => createOpen,
 )
-const baseline = new DraftBaseline(() => [createName, createDescription, createEnabled, quota])
-const guard = new DraftGuard({ dirty: () => createOpen && baseline.dirty, busy: () => creating })
+let createError = $state('')
 
 let deleteTarget = $state<Project>()
 let deleteOpen = $state(false)
@@ -100,20 +96,20 @@ function openCreate(): void {
   createDescription = ''
   createEnabled = true
   quota = spendDraft()
-  baseline.reset()
+  createError = ''
   createOpen = true
 }
 
-async function submitCreate(event: SubmitEvent): Promise<void> {
-  event.preventDefault()
+async function submitCreate(): Promise<void> {
+  createError = ''
   if (creating) return
   if (!createName.trim()) {
-    toast.error(m.projects_name_required())
+    createError = m.projects_name_required()
     return
   }
   const issue = spend.issue
   if (issue) {
-    toast.error(issue)
+    createError = issue
     return
   }
   creating = true
@@ -130,15 +126,10 @@ async function submitCreate(event: SubmitEvent): Promise<void> {
     creating = false
     await goto(resolve(selectedProjectPath(created.id, page.url.searchParams)))
   } catch (error) {
-    toast.error(localizeBackendErrorMessage(error))
+    createError = localizeBackendErrorMessage(error)
   } finally {
     creating = false
   }
-}
-
-function handleRowClick({ event, original }: DataTableRowPointerEvent<Project>): void {
-  if (event.target instanceof Element && event.target.closest('a, button, [role="button"]')) return
-  void goto(resolve(detailPath(original.id)))
 }
 
 async function toggleProject(project: Project): Promise<void> {
@@ -266,67 +257,45 @@ async function confirmDelete(): Promise<void> {
         </Empty.Header>
       </Empty.Root>
     {:else if projects.length && !governance}
-      <ProjectEntryList {projects} {recent} {detailPath} onRowClick={handleRowClick} />
+      <ProjectEntryList {projects} {recent} {detailPath} />
     {:else if projects.length && governance}
       <ProjectManagementList {projects} {detailPath} actions={projectActions} />
     {/if}
   </section>
 </RoutePage>
 
-<Sheet.Root bind:open={() => createOpen, guard.openChange((next) => (createOpen = next))}>
-  <Sheet.Content locked={guard.busy} class="route-overlay-content w-full! gap-0 overflow-hidden p-0">
-    <Sheet.Header>
-      <Sheet.Title>{m.projects_create()}</Sheet.Title>
-      <Sheet.Description>{m.projects_create_description()}</Sheet.Description>
-    </Sheet.Header>
-    <form class="route-overlay-form" onsubmit={submitCreate}>
-      <fieldset class="route-overlay-body min-w-0" disabled={creating}>
-        <Field.Group>
-          <Field.Field>
-            <Field.Label for="project-create-name">{m.projects_name()}</Field.Label>
-            <Input
-              id="project-create-name"
-              bind:value={createName}
-              placeholder={m.projects_name_placeholder()}
-              required />
-          </Field.Field>
-          <Field.Field>
-            <Field.Label for="project-create-description">{m.projects_description_label()}</Field.Label>
-            <Textarea
-              id="project-create-description"
-              bind:value={createDescription}
-              placeholder={m.projects_description_placeholder()}
-              rows={3} />
-          </Field.Field>
-          <SpendFields id="project-create-spend" projectBudget bind:draft={quota} editor={spend} />
-          <div class="flex items-center justify-between gap-4 py-1">
-            <span class="text-sm font-medium">{m.common_enabled_status()}</span>
-            <Switch aria-label={m.common_enabled_status()} bind:checked={createEnabled} />
-          </div>
-        </Field.Group>
-      </fieldset>
-      <Sheet.Footer class="route-overlay-footer">
-        <Button
-          type="button"
-          variant="outline"
-          disabled={creating}
-          onclick={() => guard.request(() => (createOpen = false))}>
-          {m.common_cancel()}
-        </Button>
-        <Button type="submit" disabled={creating || !!spend.issue}>{m.projects_create()}</Button>
-      </Sheet.Footer>
-    </form>
-  </Sheet.Content>
-</Sheet.Root>
-<DraftDiscardDialog {guard} />
+<FormSheet
+  bind:open={createOpen}
+  title={m.projects_create()}
+  description={m.projects_create_description()}
+  draft={() => [createName, createDescription, createEnabled, quota]}
+  saving={creating}
+  error={createError}
+  submitLabel={m.projects_create()}
+  submitDisabled={!!spend.issue}
+  onsubmit={submitCreate}>
+  <Field.Group>
+    <Field.Field>
+      <Field.Label for="project-create-name">{m.projects_name()}</Field.Label>
+      <Input id="project-create-name" bind:value={createName} placeholder={m.projects_name_placeholder()} required />
+    </Field.Field>
+    <Field.Field>
+      <Field.Label for="project-create-description">{m.projects_description_label()}</Field.Label>
+      <Textarea
+        id="project-create-description"
+        bind:value={createDescription}
+        placeholder={m.projects_description_placeholder()}
+        rows={3} />
+    </Field.Field>
+    <SpendFields id="project-create-spend" projectBudget bind:draft={quota} editor={spend} />
+    <div class="flex items-center justify-between gap-4 py-1">
+      <span class="text-sm font-medium">{m.common_enabled_status()}</span>
+      <Switch aria-label={m.common_enabled_status()} bind:checked={createEnabled} />
+    </div>
+  </Field.Group>
+</FormSheet>
 
-<AlertDialog.Root
-  bind:open={
-    () => deleteOpen,
-    (open) => {
-      if (!deleting) deleteOpen = open
-    }
-  }>
+<AlertDialog.Root bind:open={deleteOpen} pending={deleting}>
   {#if deleteTarget}
     <AlertDialog.Content class="max-h-[90dvh] overflow-auto wrap-anywhere">
       {#if !canDeleteProject(deleteTarget) || conflict}

@@ -9,7 +9,7 @@ import { changeCredentials } from '#lib/auth.js'
 import { extractBackendErrorCode, localizeBackendErrorMessage } from '#lib/backend-error.js'
 import SettingRow from '#lib/components/setting-row.svelte'
 import SettingsSection from '#lib/components/settings/settings-section.svelte'
-import SettingsSheet from '#lib/components/settings/settings-sheet.svelte'
+import FormSheet from '#lib/components/form-sheet.svelte'
 import * as Field from '#lib/components/ui/field/index.js'
 import { Input } from '#lib/components/ui/input/index.js'
 
@@ -54,7 +54,7 @@ function openUsernameEditor(): void {
 }
 
 async function saveUsername(): Promise<void> {
-  if (usernameIncomplete) return
+  if (savingUsername || usernameIncomplete) return
   savingUsername = true
   usernameError = ''
   try {
@@ -68,6 +68,7 @@ async function saveUsername(): Promise<void> {
       return
     }
     const updatedUsername = result.username?.trim() || trimmedUsername
+    await queryClient.cancelQueries({ queryKey: adminIdentityQuery.queryKey, exact: true })
     queryClient.setQueryData(adminIdentityQuery.queryKey, { username: updatedUsername })
     usernameOpen = false
     nextUsername = updatedUsername
@@ -93,7 +94,7 @@ function openPasswordEditor(): void {
 }
 
 async function savePassword(): Promise<void> {
-  if (passwordIncomplete) return
+  if (savingPassword || passwordIncomplete) return
   savingPassword = true
   passwordError = ''
   try {
@@ -116,7 +117,7 @@ async function savePassword(): Promise<void> {
   <SettingRow title={m.login_password()} layout="inline" onedit={openPasswordEditor} />
 </SettingsSection>
 
-<SettingsSheet
+<FormSheet
   bind:open={usernameOpen}
   title={m.account_change_username()}
   draft={() => [nextUsername, usernameCurrentPassword]}
@@ -142,9 +143,9 @@ async function savePassword(): Promise<void> {
         aria-invalid={usernameError ? true : undefined} />
     </Field.Field>
   </Field.FieldGroup>
-</SettingsSheet>
+</FormSheet>
 
-<SettingsSheet
+<FormSheet
   bind:open={passwordOpen}
   title={m.account_change_password()}
   draft={() => [passwordCurrentPassword, newPassword, confirmPassword]}
@@ -183,8 +184,11 @@ async function savePassword(): Promise<void> {
         bind:value={confirmPassword}
         disabled={savingPassword}
         autocomplete="new-password"
-        aria-invalid={passwordMismatch} />
-      {#if passwordMismatch}<Field.FieldError>{m.setup_passwords_must_match()}</Field.FieldError>{/if}
+        aria-invalid={passwordMismatch}
+        aria-describedby={passwordMismatch ? 'confirm-password-error' : undefined} />
+      {#if passwordMismatch}<Field.FieldError id="confirm-password-error">
+          {m.setup_passwords_must_match()}
+        </Field.FieldError>{/if}
     </Field.Field>
   </Field.FieldGroup>
-</SettingsSheet>
+</FormSheet>

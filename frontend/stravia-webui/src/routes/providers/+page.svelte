@@ -552,7 +552,7 @@ async function deleteProvider(): Promise<void> {
 }
 
 async function copyProvider(): Promise<void> {
-  if (!copyTarget) return
+  if (!copyTarget || actingProviderId === copyTarget.id) return
   actingProviderId = copyTarget.id
   try {
     await admin.providers.copy(copyTarget.id, { append_targets: appendTargets })
@@ -1021,17 +1021,9 @@ async function copyProvider(): Promise<void> {
   </Dialog.Content>
 </Dialog.Root>
 
-<AlertDialog.Root
-  bind:open={
-    () => deleteOpen,
-    (open: boolean) => {
-      if (!deleting && !removingTargetId) deleteOpen = open
-    }
-  }>
+<AlertDialog.Root bind:open={deleteOpen} pending={deleting || !!removingTargetId}>
   {@const references = deleteTarget ? providerReferences(deleteTarget) : []}
-  <AlertDialog.Content
-    class="gap-3"
-    onEscapeKeydown={(event: KeyboardEvent) => (deleting || !!removingTargetId) && event.preventDefault()}>
+  <AlertDialog.Content class="gap-3">
     <AlertDialog.Header>
       <AlertDialog.Title>
         {deleteTarget && providerDependenciesUnavailable
@@ -1090,7 +1082,7 @@ async function copyProvider(): Promise<void> {
       <p class="text-sm text-destructive" role="alert">{targetDeletionError}</p>
     {/if}
     <AlertDialog.Footer>
-      <AlertDialog.Cancel disabled={deleting || !!removingTargetId}>{m.common_cancel()}</AlertDialog.Cancel>
+      <AlertDialog.Cancel>{m.common_cancel()}</AlertDialog.Cancel>
       {#if deleteTarget && references.length > 0 && deleteTarget.is_enabled}
         <Button
           variant="outline"
@@ -1101,20 +1093,15 @@ async function copyProvider(): Promise<void> {
       {/if}
       <AlertDialog.Action
         variant="destructive"
-        disabled={deleting || !!removingTargetId || providerDependenciesUnavailable || references.length > 0}
-        aria-busy={deleting}
-        onclick={(event: MouseEvent) => {
-          event.preventDefault()
-          void deleteProvider()
-        }}>
-        {#if deleting}<Spinner data-icon="inline-start" />{/if}
+        disabled={providerDependenciesUnavailable || references.length > 0}
+        onclick={() => void deleteProvider()}>
         {m.providers_delete_service_label()}
       </AlertDialog.Action>
     </AlertDialog.Footer>
   </AlertDialog.Content>
 </AlertDialog.Root>
 
-<AlertDialog.Root bind:open={copyOpen}>
+<AlertDialog.Root bind:open={copyOpen} pending={!!copyTarget && actingProviderId === copyTarget.id}>
   <AlertDialog.Content>
     <AlertDialog.Header>
       <AlertDialog.Title>{m.providers_duplicate_model_service()}</AlertDialog.Title>
@@ -1123,7 +1110,10 @@ async function copyProvider(): Promise<void> {
       </AlertDialog.Description>
     </AlertDialog.Header>
     <Field.Field orientation="horizontal">
-      <Checkbox id="append-model-targets" bind:checked={appendTargets} />
+      <Checkbox
+        id="append-model-targets"
+        disabled={!!copyTarget && actingProviderId === copyTarget.id}
+        bind:checked={appendTargets} />
       <Field.Label for="append-model-targets">{m.providers_add_copy_same_models()}</Field.Label>
     </Field.Field>
     <AlertDialog.Footer>

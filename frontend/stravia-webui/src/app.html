@@ -62,6 +62,10 @@
     <meta name="application-name" content="Stravia" />
     <meta name="google" content="notranslate" />
     <link rel="icon" href="%sveltekit.assets%/stravia-favicon.svg" type="image/svg+xml" sizes="any" />
+    <!-- 路由分包可能先于 Tailwind 入口加载，先固定层顺序，避免基础样式覆盖组件或工具类。 -->
+    <style>
+      @layer properties, theme, base, components, utilities;
+    </style>
     %sveltekit.head%
   </head>
   <body data-sveltekit-preload-data="hover">

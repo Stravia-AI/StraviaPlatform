@@ -77,6 +77,38 @@ for (const mobile of [false, true])
     })
   })
 
+test('a compact key summary keeps owner navigation and destructive actions independent', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 560 })
+  const pending = Promise.withResolvers<void>()
+  const calls: string[] = []
+  await page.route('**/api/v1/api-keys/key-0', async (route) => {
+    calls.push(route.request().method())
+    if (calls.length === 1) {
+      await pending.promise
+      return route.fulfill({ status: 503, json: { error: 'Unavailable' } })
+    }
+    return route.fulfill({ json: { data: null } })
+  })
+  await page.goto('/admin/api-keys')
+  const main = page.getByRole('main')
+  await expect(main.getByRole('link', { name: 'Default', exact: true })).toHaveAttribute('href', '/projects/default')
+  await main.getByRole('button', { name: 'Desktop client 的更多操作' }).press('Enter')
+  await page.getByRole('menuitem', { name: '删除 API 密钥…' }).click()
+  const dialog = page.getByRole('alertdialog', { name: /Desktop client/ })
+  const confirm = dialog.getByRole('button', { name: '删除 API 密钥' })
+  await confirm.click()
+  await expect(confirm).toBeDisabled()
+  await page.keyboard.press('Enter')
+  await page.keyboard.press('Escape')
+  await expect(dialog.getByRole('button', { name: '取消' })).toBeDisabled()
+  pending.resolve()
+  await expect(confirm).toBeEnabled()
+  await confirm.press('Enter')
+  await expect(dialog).toBeHidden()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await expect(page).toHaveURL('/admin/api-keys')
+  expect(calls).toEqual(['DELETE', 'DELETE'])
+})
 test('authorized copy and menu do not open details; pasted secrets cannot find keys', async ({ page, context }) => {
   await context.grantPermissions(['clipboard-read', 'clipboard-write'])
   const value = crypto.randomUUID()

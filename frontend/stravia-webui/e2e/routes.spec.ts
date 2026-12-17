@@ -313,6 +313,242 @@ for (const purpose of ['image_generation', 'audio_speech'] as const) {
   })
 }
 
+async function holdRouteResponse(page: Page, url: string) {
+  const requested = Promise.withResolvers<void>()
+  const response = Promise.withResolvers<{ status: number; json: unknown }>()
+  const finished = Promise.withResolvers<void>()
+  await page.route(
+    url,
+    async (route) => {
+      requested.resolve()
+      const body = await response.promise
+      const received = page.waitForEvent('requestfinished', (request) => request === route.request())
+      await route.fulfill(body)
+      await received
+      finished.resolve()
+    },
+    { times: 1 },
+  )
+  return {
+    requested: requested.promise,
+    async send(json: unknown, status = 200) {
+      response.resolve({ status, json })
+      await finished.promise
+    },
+  }
+}
+
+function raceInventory(...ids: string[]) {
+  return {
+    data: {
+      models: ids.map((id) => ({ id, name: id, available: true, route_purposes: ['inference'], specification: {} })),
+    },
+  }
+}
+
+async function prepareDestinationRace(page: Page) {
+  await page.route('**/api/v1/providers', (route) =>
+    route.fulfill({
+      json: {
+        data: ['A', 'B'].map((id) => ({
+          id,
+          name: `Provider ${id}`,
+          vendor: 'openai-compatible',
+          protocol: 'openai-compatible',
+          channel: 'default',
+          is_enabled: true,
+          model_inventory: { total: 2, available: 2, route_purposes: ['inference'] },
+        })),
+      },
+    }),
+  )
+  await page.route('**/api/v1/providers/*/models', (route) =>
+    route.fulfill({ json: raceInventory('fresh-one', 'fresh-two') }),
+  )
+  await page.route('**/api/v1/providers/*/model?*', (route) =>
+    route.fulfill({
+      json: {
+        data: {
+          id: new URL(route.request().url()).searchParams.get('model'),
+          thinking_level_map: thinkingMap(new Set(['high'])),
+        },
+      },
+    }),
+  )
+}
+
+test('destination inventories ignore late successes and failures across provider and worker switches', async ({
+  page,
+}) => {
+  await prepareDestinationRace(page)
+  await page.addInitScript(() => localStorage.setItem('stravia-experimental-features', 'true'))
+  await page.route('**/api/v1/workers', (route) =>
+    route.fulfill({
+      json: { data: ['edge', 'local'].map((id) => ({ id, name: id, connection_state: 'online', tags: [] })) },
+    }),
+  )
+  await page.goto('/models/new')
+  await page.getByRole('button', { name: 'Add destination' }).click()
+  const dialog = page.getByRole('dialog', { name: 'Edit destination 1', exact: true })
+  const provider = dialog.getByRole('combobox', { name: 'Destination 1 provider', exact: true })
+  const choose = async (id: string) => {
+    await provider.fill(`Provider ${id}`)
+    await page.getByRole('option', { name: `Provider ${id}` }).click()
+  }
+  const a = await holdRouteResponse(page, '**/api/v1/providers/A/models')
+  await choose('A')
+  await a.requested
+  const b = await holdRouteResponse(page, '**/api/v1/providers/B/models')
+  await choose('B')
+  await b.requested
+  const latest = await holdRouteResponse(page, '**/api/v1/providers/A/models')
+  await choose('A')
+  await latest.requested
+  await a.send(raceInventory('obsolete'))
+  await b.send({ error: 'obsolete failure' }, 500)
+  await expect(dialog.getByText('Loading models and supported features…')).toBeVisible()
+  await expect(dialog).not.toContainText('obsolete failure')
+  const source = dialog.getByRole('radiogroup', { name: 'Target source' })
+  const worker = await holdRouteResponse(page, '**/api/v1/workers/edge/models**')
+  await source.getByRole('radio', { name: 'Worker' }).click()
+  const chooseWorker = async (id: string) => {
+    await dialog.getByRole('combobox', { name: 'Worker', exact: true }).fill(id)
+    await page.getByRole('option', { name: new RegExp(id) }).click()
+  }
+  await chooseWorker('edge')
+  await worker.requested
+  await latest.send({ error: 'wrong source' }, 500)
+  await expect(dialog.getByText('Loading installed models...')).toBeVisible()
+  await expect(dialog).not.toContainText('wrong source')
+  const local = await holdRouteResponse(page, '**/api/v1/workers/local/models**')
+  await chooseWorker('local')
+  await local.requested
+  const newest = await holdRouteResponse(page, '**/api/v1/workers/edge/models**')
+  await chooseWorker('edge')
+  await newest.requested
+  const installed = (id: string) => ({
+    data: [
+      {
+        engine_id: 'engine',
+        model_id: id,
+        display_name: id,
+        install_state: 'ready',
+        selection_policy: 'auto',
+        capabilities: { supported_purposes: ['inference'] },
+      },
+    ],
+  })
+  await worker.send(installed('stale'))
+  await expect(dialog.getByText('Loading installed models...')).toBeVisible()
+  await newest.send(installed('installed'))
+  const workerModel = dialog.getByRole('combobox', { name: 'Worker model' })
+  await workerModel.click()
+  await expect(page.getByRole('option', { name: /stale/ })).toHaveCount(0)
+  await page.getByRole('option', { name: /installed/ }).click()
+  await source.getByRole('radio', { name: 'Model service' }).click()
+  await choose('A')
+  const model = dialog.getByRole('combobox', { name: 'Destination 1 model', exact: true })
+  await expect(model).toBeEnabled()
+  await local.send({ error: 'old worker' }, 500)
+  await model.click()
+  await expect(page.getByRole('option', { name: 'fresh-one' })).toBeVisible()
+  await expect(dialog).not.toContainText('old worker')
+})
+
+test('reopened destination keeps manual mapping while obsolete model details finish', async ({ page }) => {
+  await prepareDestinationRace(page)
+  await page.route('**/api/v1/models', (route) =>
+    route.fulfill({ json: { data: route.request().method() === 'POST' ? { model_id: 'race' } : [] } }),
+  )
+  await page.goto('/models/new?provider=A&model=fresh-one')
+  await page.getByRole('combobox', { name: 'Model ID', exact: true }).fill('race')
+  const edit = page.getByRole('button', { name: 'Edit destination 1', exact: true })
+  const dialog = page.getByRole('dialog')
+  const high = dialog.getByRole('combobox', { name: 'Mapping for high', exact: true })
+  const choose = async (name: string) => {
+    await dialog.getByRole('combobox', { name: 'Destination 1 model', exact: true }).fill(name)
+    await page.getByRole('option', { name }).click()
+  }
+  await edit.click({ position: { x: 4, y: 4 } })
+  await expect(high).toHaveText('Map to level')
+  const closed = await holdRouteResponse(page, '**/api/v1/providers/A/model?*')
+  await choose('fresh-one')
+  await closed.requested
+  await dialog.getByRole('button', { name: 'Cancel', exact: true }).click()
+  await edit.click({ position: { x: 4, y: 4 } })
+  const old = await holdRouteResponse(page, '**/api/v1/providers/A/model?*')
+  await choose('fresh-two')
+  await old.requested
+  await choose('fresh-one')
+  await expect(high).toHaveText('Map to level')
+  const fresh = await holdRouteResponse(page, '**/api/v1/providers/A/model?*')
+  await choose('fresh-one')
+  await fresh.requested
+  await high.click()
+  await page.getByRole('option', { name: 'Disable level' }).click()
+  await dialog.getByRole('spinbutton', { name: /First token timeout/ }).fill('17')
+  await old.send({ data: { thinking_level_map: thinkingMap(new Set(['low'])) } })
+  await closed.send({ error: 'closed session error' }, 500)
+  await expect(dialog.getByRole('button', { name: 'Confirm' })).toBeDisabled()
+  await expect(dialog).not.toContainText('closed session error')
+  await fresh.send({ data: { thinking_level_map: thinkingMap(new Set(['medium', 'high'])) } })
+  await expect(dialog.getByRole('combobox', { name: 'Mapping for medium' })).toHaveText('Map to level')
+  await expect(high).toHaveText('Disable level')
+  await dialog.getByRole('button', { name: 'Confirm' }).click()
+  await edit.click({ position: { x: 4, y: 4 } })
+  await expect(high).toHaveText('Disable level')
+  await expect(dialog.getByRole('spinbutton', { name: /First token timeout/ })).toHaveValue('17')
+  await dialog.getByRole('button', { name: 'Cancel', exact: true }).click()
+  const saved = page.waitForRequest(
+    (request) => request.method() === 'POST' && request.url().endsWith('/api/v1/models'),
+  )
+  await page.getByRole('button', { name: 'Save model', exact: true }).click()
+  expect((await saved).postDataJSON().targets).toMatchObject([
+    {
+      provider_id: 'A',
+      model: 'fresh-one',
+      first_token_timeout_ms: 17000,
+      thinking_level_map: [{ level: 'high', control: { type: 'hidden' }, source: 'overridden' }],
+    },
+  ])
+})
+
+test('prefill and another destination can load independently, retry, and cancel without losing route edits', async ({
+  page,
+}) => {
+  await prepareDestinationRace(page)
+  const first = await holdRouteResponse(page, '**/api/v1/providers/A/model?*')
+  await page.goto('/models/new?provider=A&model=fresh-one')
+  await first.requested
+  const label = page.getByLabel('Display name', { exact: true })
+  await label.fill('Still my draft')
+  await page.getByRole('button', { name: 'Add destination' }).click()
+  const dialog = page.getByRole('dialog')
+  const second = await holdRouteResponse(page, '**/api/v1/providers/B/models')
+  await dialog.getByRole('combobox', { name: 'Destination 2 provider', exact: true }).click()
+  await page.getByRole('option', { name: 'Provider B' }).click()
+  await second.requested
+  await first.send({ data: { thinking_level_map: thinkingMap(new Set(['medium'])) } })
+  await expect(dialog.getByText('Loading models and supported features…')).toBeVisible()
+  await second.send({ error: 'Inventory temporarily unavailable' }, 500)
+  await dialog.getByRole('button', { name: 'Retry', exact: true }).click()
+  await dialog.getByRole('combobox', { name: 'Destination 2 model', exact: true }).click()
+  await page.getByRole('option', { name: 'fresh-two' }).click()
+  await expect(dialog.getByRole('combobox', { name: 'Mapping for high' })).toHaveText('Map to level')
+  await page.setViewportSize({ width: 320, height: 500 })
+  await dialog.getByRole('button', { name: 'Cancel', exact: true }).click()
+  const discard = page.getByRole('alertdialog')
+  await discard.getByRole('button', { name: 'Keep editing' }).click()
+  await expect(dialog.getByRole('combobox', { name: 'Destination 2 model', exact: true })).toHaveValue('fresh-two')
+  await page.keyboard.press('Escape')
+  await discard.getByRole('button', { name: 'Discard changes' }).click()
+  await expect(label).toHaveValue('Still my draft')
+  await expect(page.getByRole('button', { name: 'Edit destination 2' })).toHaveCount(0)
+  await page.getByRole('button', { name: 'Edit destination 1', exact: true }).click({ position: { x: 4, y: 4 } })
+  await expect(dialog.getByRole('combobox', { name: 'Mapping for medium' })).toHaveText('Map to level')
+  await expect(dialog.getByRole('combobox', { name: 'Mapping for high' })).toHaveText('Disable level')
+})
+
 test('prefilled model metadata stays clean without erasing a user draft', async ({ page }) => {
   let holdDetails = false
   let releaseDetails!: () => void
@@ -645,6 +881,8 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
 
 test.beforeEach(async ({ page }) => {
   await prepareApp(page)
+  // Unlisted provider inventories are empty lists, not the generic API array used by prepareApp.
+  await page.route('**/api/v1/providers/*/models', (route) => route.fulfill({ json: { data: { models: [] } } }))
 })
 
 test('Models table fits the desktop content width without horizontal scrolling', async ({ page }) => {
@@ -824,7 +1062,7 @@ for (const { width, locale } of [
     await expect(results).not.toContainText('Reserve service')
     for (const query of [
       '  WRITING ASSISTANT  ',
-      '  Ｗｒｉｔｉｎｇ　RESERVE-upstream  ',
+      '  Ｗｒｉｔｉｎｇ\u3000RESERVE-upstream  ',
       'writing-client',
       'internal-writing-route',
       'reserve-upstream',
@@ -1430,6 +1668,7 @@ test('Model Route editor derives thinking levels and identifies blocking destina
       await effort.fill('vendor-custom')
       await expect(effort).not.toHaveAttribute('aria-invalid', 'true')
       await page.getByRole('dialog').getByRole('button', { name: 'Cancel', exact: true }).click()
+      await page.getByRole('alertdialog').getByRole('button', { name: 'Discard changes' }).click()
     } else {
       await page.getByRole('button', { name: 'Confirm' }).click()
     }
@@ -1670,11 +1909,11 @@ test('Route Builder loads Provider Models and edits priority-lane destinations i
   await page.getByRole('option', { name: /GPT-5\.4.*openai\/gpt-5\.4/ }).click()
   await displayName.fill('')
   await page.getByRole('button', { name: 'Add destination' }).click()
-  await page.getByLabel('Destination 1 provider', { exact: true }).click()
+  await page.getByRole('combobox', { name: 'Destination 1 provider', exact: true }).click()
   await page.getByRole('option', { name: 'Provider A' }).click()
-  await expect(page.getByLabel('Destination 1 model', { exact: true })).toHaveValue('')
-  await expect(page.getByLabel('Destination 1 model', { exact: true })).toBeEnabled()
-  await page.getByLabel('Destination 1 model', { exact: true }).click()
+  await expect(page.getByRole('combobox', { name: 'Destination 1 model', exact: true })).toHaveValue('')
+  await expect(page.getByRole('combobox', { name: 'Destination 1 model', exact: true })).toBeEnabled()
+  await page.getByRole('combobox', { name: 'Destination 1 model', exact: true }).click()
   await expect(page.getByRole('option', { name: /GPT Available.*gpt-available/ })).toBeVisible()
   await expect(page.getByRole('option', { name: /GPT Unavailable/ })).toHaveCount(0)
   await expect(page.getByRole('option', { name: /Image Model/ })).toHaveCount(0)
@@ -1714,7 +1953,7 @@ test('Route Builder loads Provider Models and edits priority-lane destinations i
   await page.getByRole('combobox', { name: 'Destination 2 provider', exact: true }).fill('Provider A')
   await expect(page.getByRole('option', { name: 'Provider B' })).toHaveCount(0)
   await page.getByRole('option', { name: 'Provider A' }).click()
-  await page.getByLabel('Destination 2 model', { exact: true }).click()
+  await page.getByRole('combobox', { name: 'Destination 2 model', exact: true }).click()
   await page.getByRole('option', { name: /GPT Available.*gpt-available/ }).click()
   await page.getByRole('button', { name: 'Confirm' }).click()
   await expect(page.getByRole('button', { name: 'Edit destination 2' })).toContainText('GPT Available')
@@ -1750,12 +1989,12 @@ test('Route Builder loads Provider Models and edits priority-lane destinations i
   await expect(page.getByLabel('Layer 1')).toBeVisible()
 
   await page.getByRole('button', { name: 'Edit destination 1' }).click()
-  await page.getByLabel('Destination 1 provider', { exact: true }).click()
+  await page.getByRole('combobox', { name: 'Destination 1 provider', exact: true }).click()
   await page.getByRole('option', { name: 'Provider B' }).click()
-  await expect(page.getByLabel('Destination 1 model', { exact: true })).toHaveValue('')
+  await expect(page.getByRole('combobox', { name: 'Destination 1 model', exact: true })).toHaveValue('')
   await expect(page.getByRole('button', { name: 'Confirm', exact: true })).toBeDisabled()
   await expect(page.getByRole('dialog').getByRole('group', { name: 'Model specification' })).toHaveCount(0)
-  await page.getByLabel('Destination 1 model', { exact: true }).click()
+  await page.getByRole('combobox', { name: 'Destination 1 model', exact: true }).click()
   await page.getByRole('option', { name: /GPT Available.*gpt-available/ }).click()
   await page.getByRole('button', { name: 'Confirm' }).click()
 
@@ -1766,7 +2005,7 @@ test('Route Builder loads Provider Models and edits priority-lane destinations i
   await expect(validationError).toBeVisible()
   await expect(modelSearch).toHaveValue('gpt-5.4')
   await page.getByRole('button', { name: 'Edit destination 1' }).click()
-  await expect(page.getByLabel('Destination 1 model', { exact: true })).toHaveValue('GPT Available')
+  await expect(page.getByRole('combobox', { name: 'Destination 1 model', exact: true })).toHaveValue('GPT Available')
   await page.getByRole('button', { name: 'Confirm' }).click()
   await expect(page.getByRole('switch', { name: 'Enabled' })).not.toBeChecked()
   // 指针停在 toast 上会暂停它的计时；节奏调整后确认按钮落在 toast 下方，先移开。
@@ -1791,9 +2030,9 @@ test('Route Builder loads Provider Models and edits priority-lane destinations i
   await page.getByRole('combobox', { name: 'Purpose', exact: true }).click()
   await page.getByRole('option', { name: 'Web Search', exact: true }).click()
   await page.getByRole('button', { name: 'Add destination' }).click()
-  await page.getByLabel('Destination 1 provider', { exact: true }).click()
+  await page.getByRole('combobox', { name: 'Destination 1 provider', exact: true }).click()
   await page.getByRole('option', { name: 'Provider A' }).click()
-  await page.getByLabel('Destination 1 model', { exact: true }).click()
+  await page.getByRole('combobox', { name: 'Destination 1 model', exact: true }).click()
   await expect(page.getByRole('option', { name: /GPT Available|Image Model/ })).toHaveCount(0)
   await page.getByRole('option', { name: /Search only/ }).click()
   await page.getByRole('button', { name: 'Confirm', exact: true }).click()
@@ -2828,7 +3067,9 @@ test('Model editor pools same-model accounts, deduplicates strategy labels, and 
     const card = cards.filter({ hasText: name })
     const mark = card.getByRole('button', { name: label, exact: true })
     await expect(mark).toHaveAttribute('data-tone', tone)
-    await expect(card).not.toContainText(label)
+    // A compact mark keeps an accessible label without printing the full status in the row.
+    const markBox = await mark.boundingBox()
+    expect(markBox!.width).toBeLessThanOrEqual(markBox!.height)
     await mark.hover()
     await expect(page.getByRole('tooltip', { name: label, exact: true })).toBeVisible()
   }
@@ -3114,6 +3355,7 @@ test('Model editor separates same model across different provider types into ind
   await page.getByRole('option', { name: /Gemini 3 Pro/ }).click()
   await expect(upstream).toHaveValue(upgrade.name)
   await groupSheet.getByRole('button', { name: 'Cancel' }).click()
+  await page.getByRole('alertdialog').getByRole('button', { name: 'Discard changes' }).click()
   await expect(modelGroups).toHaveCount(2)
   await agGroup.getByRole('button', { name: 'Group config', exact: true }).click()
   await expect(upstream).toHaveValue(summary.name)

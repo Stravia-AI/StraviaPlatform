@@ -16,6 +16,7 @@ import { projectSearchText, recentProjectIds } from '#lib/project-selection.js'
 import { projectSwitchPath, type projectNavigation } from '#lib/project-navigation.js'
 import RequestFailure from './request-failure.svelte'
 import { Input } from './ui/input/index.js'
+import * as Item from './ui/item/index.js'
 import { Button } from './ui/button/index.js'
 import * as Popover from './ui/popover/index.js'
 
@@ -41,6 +42,7 @@ let searchInput = $state<HTMLInputElement | null>(null)
 let search = $state('')
 let recent = $state.raw<string[]>([])
 const label = $derived(`${m.projects_switch()}: ${name}`)
+const address = $derived(page.shallow?.url ?? page.url)
 const projects = createQuery(() => ({
   queryKey: ['projects'],
   queryFn: admin.projects.list,
@@ -127,20 +129,26 @@ function toggle(next: boolean) {
         {#each matches as group (group.label)}
           {#if group.label}<p class="px-2 py-1 text-xs text-muted-foreground">{group.label}</p>{/if}
           {#each group.items as item (item.id)}
-            <a
-              class="flex min-h-11 items-center gap-2 rounded-md px-2 py-1.5 transition-colors hover:bg-accent focus-visible:bg-accent aria-current:bg-accent aria-current:font-medium aria-current:text-accent-foreground md:min-h-9"
-              aria-current={item.id === id ? 'true' : undefined}
-              href={resolve(
-                item.id === id
-                  ? page.url.pathname + page.url.search + page.url.hash
-                  : projectSwitchPath(item.id, active, page.url.searchParams),
-              )}
-              data-sveltekit-reset={mobile ? false : undefined}
-              onclick={() => (open = false)}>
-              <ProjectGlyph icon={item.icon} class="size-4 shrink-0" />
-              <span class="min-w-0 flex-1 wrap-anywhere">{item.name}</span>
-              {#if item.id === id}<CheckIcon class="size-4" />{/if}
-            </a>
+            <Item.Root
+              size="xs"
+              class="min-h-11 flex-nowrap px-2 py-1.5 hover:bg-accent focus-visible:bg-accent aria-current:bg-accent aria-current:font-medium aria-current:text-accent-foreground md:min-h-9">
+              {#snippet child({ props })}
+                <a
+                  {...props}
+                  aria-current={item.id === id ? 'true' : undefined}
+                  href={resolve(
+                    item.id === id
+                      ? address.pathname + address.search + address.hash
+                      : projectSwitchPath(item.id, active, address.searchParams),
+                  )}
+                  data-sveltekit-reset={mobile ? false : undefined}
+                  onclick={() => (open = false)}>
+                  <Item.Media variant="icon"><ProjectGlyph icon={item.icon} class="size-4" /></Item.Media>
+                  <Item.Content class="min-w-0 wrap-anywhere">{item.name}</Item.Content>
+                  {#if item.id === id}<CheckIcon class="size-4 shrink-0" />{/if}
+                </a>
+              {/snippet}
+            </Item.Root>
           {:else}
             <p class="px-2 text-muted-foreground">{m.projects_no_matches()}</p>
           {/each}

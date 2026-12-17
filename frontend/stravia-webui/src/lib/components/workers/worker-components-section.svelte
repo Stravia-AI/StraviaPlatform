@@ -879,11 +879,7 @@ async function executeUninstall(
 </section>
 
 <!-- Uninstall Component Confirmation -->
-<AlertDialog.Root
-  open={uninstallConfirmOpen}
-  onOpenChange={(nextOpen: boolean) => {
-    if (!uninstalling) uninstallConfirmOpen = nextOpen
-  }}>
+<AlertDialog.Root bind:open={uninstallConfirmOpen} pending={uninstalling}>
   {@const uninstallTitle = uninstallTarget ? resolveWorkerComponentPresentation(uninstallTarget, locale).title : ''}
   <AlertDialog.Content>
     <AlertDialog.Header>
@@ -895,12 +891,11 @@ async function executeUninstall(
       </AlertDialog.Description>
     </AlertDialog.Header>
     <AlertDialog.Footer>
-      <AlertDialog.Cancel disabled={uninstalling}>{m.common_cancel()}</AlertDialog.Cancel>
+      <AlertDialog.Cancel>{m.common_cancel()}</AlertDialog.Cancel>
       <AlertDialog.Action
         variant="destructive"
-        disabled={uninstalling || !uninstallTarget}
+        disabled={!uninstallTarget}
         onclick={() => uninstallTarget && void executeUninstall(uninstallTarget)}>
-        {#if uninstalling}<Spinner data-icon="inline-start" />{/if}
         {m.workers_comp_uninstall_action()}
       </AlertDialog.Action>
     </AlertDialog.Footer>

@@ -1,3 +1,5 @@
+import { createQuery } from '@tanstack/svelte-query'
+import { createSnapshotWriter } from '#lib/snapshot-writer.js'
 import { admin } from '#lib/admin-client.js'
 
 export interface DestinationRpmLimit {
@@ -13,15 +15,27 @@ export interface RpmConfig {
   destinations: DestinationRpmLimit[]
 }
 
-export const rpmQueryKey = ['setting', 'rpm_admission']
+const rpmQueryKey = ['setting', 'rpm_admission']
 
-export async function loadRpm(): Promise<RpmConfig> {
+async function loadRpm(): Promise<RpmConfig> {
   const value = await admin.settings.get('rpm_admission')
   return value === null
     ? { preferred_wait_ms: 5000, total_wait_ms: 30000, queue_capacity: 128, destinations: [] }
     : (JSON.parse(value) as RpmConfig)
 }
 
-export function saveRpm(config: RpmConfig): Promise<void> {
-  return admin.settings.set('rpm_admission', JSON.stringify(config))
+/** Observe one RPM snapshot per page, shared across all visible and compact rows. */
+export function createRpmQuery() {
+  return createQuery(() => ({ queryKey: rpmQueryKey, queryFn: loadRpm }))
+}
+
+/** Serialize read/merge/write for the RPM setting only. Reject to the owning form on failure. */
+export function createRpmWriter() {
+  const write = createSnapshotWriter<RpmConfig>(() => rpmQueryKey)
+  return (merge: (current: RpmConfig) => RpmConfig) =>
+    write(async () => {
+      const next = merge(await loadRpm())
+      await admin.settings.set('rpm_admission', JSON.stringify(next))
+      return next
+    })
 }
