@@ -2,7 +2,7 @@ mod agent_call;
 mod hooks;
 mod remote_mcp;
 
-pub(crate) use agent_call::{AgentCallMcpTool, AgentCallPlatformTool};
+pub(crate) use agent_call::{AgentCallPlatformTool, AgentCallPublicTool};
 pub(crate) use hooks::AgentDefinitionHook;
 pub use remote_mcp::{RemoteMcpToolSource, discover_remote_mcp_tools};
 
@@ -23,8 +23,8 @@ use super::{
 };
 use crate::Gateway;
 use crate::hook::tool::blocks_to_value;
-use crate::mcp::{McpContext, McpTool, McpToolError, McpToolOutput};
 use crate::proxy::security::Security;
+use crate::public_tools::{PublicTool, ToolContext, ToolError, ToolOutput};
 use stravia_runtime_contract::CancellationToken;
 use stravia_runtime_contract::Principal;
 use stravia_runtime_contract::hook::ActionBatch;
@@ -129,14 +129,16 @@ impl AgentTool for PlatformToolAgentAdapter {
     }
 }
 
-pub struct McpToolAgentAdapter {
-    tool: Arc<dyn McpTool>,
+/// 将宿主公开的叶工具绑定到指定 Agent 工具版本，不引入整个公开目录。
+pub struct PublicToolAgentAdapter {
+    tool: Arc<dyn PublicTool>,
     id: VersionedToolId,
     description: String,
 }
 
-impl McpToolAgentAdapter {
-    pub fn new(tool: Arc<dyn McpTool>, version: u32) -> Self {
+impl PublicToolAgentAdapter {
+    /// 使用工具注册名和给定的版本号；执行时重新核对调用主体是否可用。
+    pub fn new(tool: Arc<dyn PublicTool>, version: u32) -> Self {
         Self {
             id: VersionedToolId {
                 id: tool.name().to_owned(),
@@ -149,7 +151,7 @@ impl McpToolAgentAdapter {
 }
 
 #[async_trait]
-impl AgentTool for McpToolAgentAdapter {
+impl AgentTool for PublicToolAgentAdapter {
     fn id(&self) -> VersionedToolId {
         self.id.clone()
     }
@@ -167,25 +169,33 @@ impl AgentTool for McpToolAgentAdapter {
         context: AgentToolContext,
         input: Value,
     ) -> Result<AgentToolOutput, AgentToolError> {
-        let mcp = McpContext::with_execution(
-            context.principal.api_key_id().to_owned(),
-            context.cancellation.clone(),
-            context.deadline,
-        );
+        let tool_context = match context.principal.cli_identity() {
+            Some((user, project)) => ToolContext::cli(user.to_owned(), project.to_owned())
+                .for_call(context.cancellation.clone(), context.deadline),
+            None => ToolContext::with_execution(
+                context
+                    .principal
+                    .api_key_id()
+                    .expect("non-CLI principal")
+                    .to_owned(),
+                context.cancellation.clone(),
+                context.deadline,
+            ),
+        };
         if !self
             .tool
-            .available(&mcp)
+            .available(&tool_context)
             .await
             .map_err(|error| AgentToolError::new(error.code, error.message))?
         {
             return Err(AgentToolError::new(
                 "mcp_tool_unavailable",
-                "MCP Agent Tool is unavailable for this principal",
+                "Public Agent Tool is unavailable for this principal",
             ));
         }
         let output = self
             .tool
-            .call(input, &mcp)
+            .call(input, &tool_context)
             .await
             .map_err(|error| AgentToolError::new(error.code, error.message))?;
         Ok(AgentToolOutput {

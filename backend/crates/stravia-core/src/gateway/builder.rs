@@ -6,8 +6,8 @@ pub struct GatewayBuilder {
     hooks: Vec<Arc<dyn Hook>>,
     tools: Vec<Arc<dyn PlatformTool>>,
     dynamic_tool_loaders: Vec<Arc<dyn crate::hook::DynamicPlatformToolLoader>>,
-    mcp_tools: Vec<Arc<dyn McpTool>>,
-    mcp_catalog_provider: Option<Arc<dyn crate::mcp::McpCatalogProvider>>,
+    public_tools: Vec<Arc<dyn PublicTool>>,
+    tool_catalog_provider: Option<Arc<dyn crate::public_tools::ToolCatalogProvider>>,
     agent_definitions: Vec<stravia_runtime_contract::agent::AgentDefinitionSpec>,
     web_provider_factories: Vec<Arc<dyn stravia_web_access::WebProviderFactory>>,
     public_read_fetch_policy_hook: Option<Arc<dyn crate::web_access::PublicReadFetchPolicyHook>>,
@@ -34,8 +34,8 @@ impl GatewayBuilder {
             hooks: Vec::new(),
             tools: Vec::new(),
             dynamic_tool_loaders: Vec::new(),
-            mcp_tools: Vec::new(),
-            mcp_catalog_provider: None,
+            public_tools: Vec::new(),
+            tool_catalog_provider: None,
             agent_definitions: Vec::new(),
             web_provider_factories: Vec::new(),
             public_read_fetch_policy_hook: None,
@@ -77,16 +77,18 @@ impl GatewayBuilder {
         self
     }
 
-    pub fn mcp_tool(mut self, tool: Arc<dyn McpTool>) -> Self {
-        self.mcp_tools.push(tool);
+    /// 注册公开工具。启动时拒绝重复名称或无效 schema；Agent 仍需显式装配工具版本。
+    pub fn public_tool(mut self, tool: Arc<dyn PublicTool>) -> Self {
+        self.public_tools.push(tool);
         self
     }
 
-    pub fn mcp_catalog_provider(
+    /// 替换默认目录的作用域授权、发现和调用策略，优先于宿主扩展工厂。
+    pub fn tool_catalog_provider(
         mut self,
-        provider: Arc<dyn crate::mcp::McpCatalogProvider>,
+        provider: Arc<dyn crate::public_tools::ToolCatalogProvider>,
     ) -> Self {
-        self.mcp_catalog_provider = Some(provider);
+        self.tool_catalog_provider = Some(provider);
         self
     }
 
@@ -122,7 +124,7 @@ impl GatewayBuilder {
     }
 
     /// Install an external [`crate::policy::PolicyResolver`] enforced fail-closed
-    /// across inference, MCP, and platform capability gates.
+    /// across inference and platform capability gates.
     pub fn policy_resolver(mut self, resolver: Arc<dyn crate::policy::PolicyResolver>) -> Self {
         self.policy_resolver = Some(resolver);
         self
@@ -212,9 +214,9 @@ impl GatewayBuilder {
             mut hooks,
             mut tools,
             mut dynamic_tool_loaders,
-            mut mcp_tools,
-            mut mcp_catalog_provider,
-            agent_definitions,
+            mut public_tools,
+            mut tool_catalog_provider,
+            mut agent_definitions,
             mut web_provider_factories,
             mut public_read_fetch_policy_hook,
             mut policy_resolver,
@@ -244,13 +246,14 @@ impl GatewayBuilder {
             hooks.extend(ext.hooks);
             tools.extend(ext.platform_tools);
             dynamic_tool_loaders.extend(ext.dynamic_tool_loaders);
-            mcp_tools.extend(ext.mcp_tools);
+            public_tools.extend(ext.public_tools);
+            agent_definitions.extend(ext.agent_definitions);
             web_provider_factories.extend(ext.web_provider_factories);
             if public_read_fetch_policy_hook.is_none() {
                 public_read_fetch_policy_hook = ext.public_read_fetch_policy_hook;
             }
-            if mcp_catalog_provider.is_none() {
-                mcp_catalog_provider = ext.mcp_catalog_provider;
+            if tool_catalog_provider.is_none() {
+                tool_catalog_provider = ext.tool_catalog_provider;
             }
             if policy_resolver.is_none() {
                 policy_resolver = ext.policy_resolver;
@@ -289,8 +292,8 @@ impl GatewayBuilder {
         if let Some(resolver) = policy_resolver {
             gateway.policy_resolver = resolver;
         }
-        if let Some(provider) = mcp_catalog_provider {
-            gateway.mcp_catalog_provider = provider;
+        if let Some(provider) = tool_catalog_provider {
+            gateway.tool_catalog_provider = provider;
         }
         if let Some(hook) = project_lifecycle_hook {
             *gateway.project_lifecycle_hook.write() = hook;
@@ -356,7 +359,7 @@ impl GatewayBuilder {
             hooks,
             tools,
             dynamic_tool_loaders,
-            mcp_tools,
+            public_tools,
             agent_definitions,
         )
         .await?;

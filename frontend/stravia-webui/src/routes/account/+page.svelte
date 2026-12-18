@@ -10,6 +10,7 @@ import RoutePage from '#lib/components/route-page.svelte'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import AccountCredentialsSettings from '#lib/components/settings/account-credentials-settings.svelte'
 import AppearanceSettings from '#lib/components/settings/appearance-settings.svelte'
+import CliDeviceSettings from '#lib/components/settings/cli-device-settings.svelte'
 import DesktopStartupSettings from '#lib/components/settings/desktop-startup-settings.svelte'
 import ExperimentalFeaturesSettings from '#lib/components/settings/experimental-features-settings.svelte'
 import SettingsSection from '#lib/components/settings/settings-section.svelte'
@@ -42,6 +43,7 @@ const auth = createQuery(() => ({ ...adminIdentityQuery, enabled: !isTauri }))
       <AccountCredentialsSettings username={auth.data.username?.trim() ?? ''} />
     {/if}
   {/if}
+  <CliDeviceSettings />
   {#if hasExperimentalFeatures()}<ExperimentalFeaturesSettings />{/if}
   {#if isTauri}
     <SettingsSection id="device" title={m.account_device_only()}>

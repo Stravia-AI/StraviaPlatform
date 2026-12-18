@@ -87,6 +87,31 @@ impl<'a> RequestLabels<'a> {
             used_non_gemini_model: labels.used_non_gemini_model.to_string(),
         }
     }
+
+    fn to_json(&self) -> Result<Value, PluginError> {
+        serde_json::to_value(self)
+            .map_err(|_| invalid("Antigravity request labels could not be encoded"))
+    }
+
+    fn business_labels(&self) -> Value {
+        // Business 仅在请求头携带请求与轨迹身份；分叉只体现为轮换后的 cascade_id。
+        let mut labels = json!({
+            "cascade_id": self.cascade_id,
+            "root_cascade_id": self.root_cascade_id,
+            "trajectory_source": "cortex_trajectory_source_cli",
+            "last_step_index": self.last_step_index,
+            "used_claude": self.used_claude,
+            "used_claude_conservative": self.used_claude_conservative,
+            "used_non_gemini_model": self.used_non_gemini_model,
+        });
+        if let Some(model) = self.model_enum {
+            labels["model_enum"] = json!(model);
+        }
+        if let Some(id) = &self.last_execution_id {
+            labels["last_execution_id"] = json!(id);
+        }
+        labels
+    }
 }
 
 fn serialize_agent_request_id<S: serde::Serializer>(
@@ -336,14 +361,19 @@ pub(crate) fn infer(
     drop_trailing_model_turns(&mut body);
     validate_contents_ending(&body)?;
     strip_malformed_thought_signatures(&mut body);
-    let resolved_backend = crate::aicode::resolve_inference_backend(&provider)?;
-    // CLI 1.5.20 ccpahttp.(*Transport).Stream 与 Unary 共用带 Content-Length 的 HTTP/1.1 缓冲请求。
-    let headers = client::headers(&provider)?;
-    // 提前校验凭据与 CCPA project（仅当必定走 CCPA 时提前要求 project_id）。
-    let preloaded_project = if matches!(resolved_backend, crate::aicode::ResolvedBackend::Ccpa) {
-        Some(client::project(host, &provider)?)
-    } else {
+    let personal = if provider.channel == crate::BUSINESS_CHANNEL {
+        crate::business::Binding::from_provider(&provider)?;
         None
+    } else {
+        let backend = crate::aicode::resolve_inference_backend(&provider)?;
+        let headers = client::headers(&provider)?;
+        // 仅当必定走 CCPA 时提前要求 project_id。
+        let project = if matches!(backend, crate::aicode::ResolvedBackend::Ccpa) {
+            Some(client::project(host, &provider)?)
+        } else {
+            None
+        };
+        Some((backend, headers, project))
     };
     host.emit_started()?;
     let (reservation, lifecycle_labels) = crate::lifecycle::Reservation::begin(lifecycle_input)?;
@@ -374,12 +404,6 @@ pub(crate) fn infer(
         apply_system_prompt_prefix(&mut body, parts, &lifecycle_labels.cascade_id, &acp_config);
         crate::acp::apply_tool_alignment(&mut body, is_claude, feedback_alias, &feedback_history)
     });
-    // 对齐 CLI 1.5.24：sessionId 始终由按账号隔离的 cascade_id 经 FNV-1a64 派生，
-    // 同账号切模型保持恒定；ACP 分叉与跨账号 failover 使用独立会话。
-    body.as_object_mut().expect("request was validated").insert(
-        "sessionId".into(),
-        json!(native_session_id(&lifecycle_labels.cascade_id)),
-    );
     let steps = lifecycle_labels.last_step_index.saturating_add(1);
     let labels = RequestLabels::new(lifecycle_labels, model_enum);
     let label_request_id = labels.request_id.clone();
@@ -388,11 +412,32 @@ pub(crate) fn infer(
         .get("protected_reasoning_untrusted")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let send = |request| {
+        read_inference_response(
+            host,
+            client::http_start(host, request)?,
+            tool_name_map.as_ref(),
+            protected_reasoning_untrusted,
+        )
+    };
     let result = (|| {
+        let Some((resolved_backend, headers, preloaded_project)) = personal else {
+            body["labels"] = labels.business_labels();
+            return send(crate::business::generate(
+                &provider,
+                &model,
+                body,
+                crate::business::Call::Agent {
+                    trajectory_id: labels.trajectory_id,
+                    request_id: &labels.request_id,
+                },
+            )?);
+        };
+        // 个人通道的 sessionId 按账号隔离，同账号切模型保持恒定，分叉时轮换。
+        body["sessionId"] = Value::String(native_session_id(&labels.cascade_id));
         match resolved_backend {
             crate::aicode::ResolvedBackend::Aicode { forced, mut state } => {
-                let labels_json = serde_json::to_value(&labels)
-                    .map_err(|_| invalid("Antigravity request labels could not be encoded"))?;
+                let labels_json = labels.to_json()?;
                 match crate::aicode::infer(
                     host,
                     &provider,
@@ -438,24 +483,15 @@ pub(crate) fn infer(
         };
         let bytes = serde_json::to_vec(&envelope)
             .map_err(|_| invalid("Antigravity request could not be encoded"))?;
-        let response = client::http_start(
-            host,
-            stravia_vendor_sdk::net::Request {
-                method: "POST".into(),
-                url: format!(
-                    "{}?alt=sse",
-                    client::endpoint(host, &provider, "streamGenerateContent")
-                ),
-                headers,
-                body: bytes,
-            },
-        )?;
-        read_inference_response(
-            host,
-            response,
-            tool_name_map.as_ref(),
-            protected_reasoning_untrusted,
-        )
+        send(stravia_vendor_sdk::net::Request {
+            method: "POST".into(),
+            url: format!(
+                "{}?alt=sse",
+                client::endpoint(&provider, "streamGenerateContent")
+            ),
+            headers,
+            body: bytes,
+        })
     })();
     reservation.finish(
         result
@@ -1435,13 +1471,13 @@ fn is_claude_target(
         }
         if api.as_i64().is_some() || api.as_str().is_some() {
             if let Some(mp) = model_provider {
-                return mp.as_i64() == Some(3) || mp.as_str() == Some("MODEL_PROVIDER_ANTHROPIC");
+                return crate::selector::anthropic(mp);
             }
             return false;
         }
     }
     if let Some(mp) = model_provider {
-        if mp.as_i64() == Some(3) || mp.as_str() == Some("MODEL_PROVIDER_ANTHROPIC") {
+        if crate::selector::anthropic(mp) {
             return true;
         }
         if mp.as_i64().is_some() || mp.as_str().is_some() {

@@ -689,8 +689,8 @@ impl Gateway {
             media_derivatives,
             media_understanding: Arc::new(tokio::sync::RwLock::new(None)),
             hook_runtime: HookRuntime::default(),
-            mcp_registry: McpToolRegistry::default(),
-            mcp_catalog_provider: Arc::new(crate::mcp::BuiltinMcpCatalogProvider),
+            public_tool_registry: PublicToolRegistry::default(),
+            tool_catalog_provider: Arc::new(crate::public_tools::BuiltinToolCatalogProvider),
             history_markers,
             reasoning_rejections: history_marker::ReasoningRejections::default(),
             redaction,
@@ -781,8 +781,8 @@ impl Gateway {
         if let Some(resolver) = ext.policy_resolver.take() {
             gw.policy_resolver = resolver;
         }
-        if let Some(provider) = ext.mcp_catalog_provider.take() {
-            gw.mcp_catalog_provider = provider;
+        if let Some(provider) = ext.tool_catalog_provider.take() {
+            gw.tool_catalog_provider = provider;
         }
         if let Some(hook) = ext.project_lifecycle_hook.take() {
             *gw.project_lifecycle_hook.write() = hook;
@@ -831,8 +831,8 @@ impl Gateway {
             ext.hooks,
             ext.platform_tools,
             ext.dynamic_tool_loaders,
-            ext.mcp_tools,
-            Vec::new(),
+            ext.public_tools,
+            ext.agent_definitions,
         )
         .await?;
         // 两类周期任务共用起点，避免各自首次轮询的延迟改变错峰相位。
@@ -1233,9 +1233,10 @@ impl Gateway {
         Ok(())
     }
 
-    /// Dual-layer spend admission (`Project ∩ API Key`).
-    pub(crate) async fn check_dual_spend_limits(
+    /// 根请求只检查已入账的消费，不预留余额。共享密钥不读用户额度。
+    pub(crate) async fn check_spend_limits(
         &self,
+        owner_user_id: Option<&str>,
         project_id: &str,
         project_spend_limit_nanos: Option<i64>,
         api_key_id: &str,
@@ -1244,12 +1245,44 @@ impl Gateway {
         self.check_project_spend_limit(project_id, project_spend_limit_nanos)
             .await?;
         self.check_api_key_spend_limit(api_key_id, api_key_spend_limit_nanos)
-            .await
+            .await?;
+        if let Some(id) = owner_user_id {
+            self.check_user_spend_limit(id).await?;
+        }
+        Ok(())
     }
 
-    /// Dual-layer RPM admission (`Project ∩ API Key`).
-    pub(crate) fn acquire_dual_rpm(
+    /// 检查用户当前周期；额度和累计同一快照读取，存储失败或金额溢出时拒绝准入。
+    pub(crate) async fn check_user_spend_limit(
         &self,
+        id: &str,
+    ) -> Result<(), crate::error::GatewayError> {
+        use crate::error::GatewayError;
+        let row = self.storage.money().user_spend(id).await.map_err(|error| {
+            tracing::warn!(%error, "User spend could not be read; rejecting the root request");
+            GatewayError::internal(anyhow::anyhow!("User spend could not be read"))
+        })?;
+        if let Some(limit) = row.spend_limit_nanos {
+            let spent = crate::pricing::display_nanos(
+                row.spend.spent_custom_nanos,
+                row.spend.spent_usd_unconverted_nanos,
+                self.custom_currency_snapshot().as_deref(),
+            )
+            .ok_or_else(|| {
+                GatewayError::internal(anyhow::anyhow!("User spend could not be represented"))
+            })?;
+            if spent >= limit {
+                return Err(GatewayError::UserSpendLimitReached);
+            }
+        }
+        Ok(())
+    }
+
+    /// 根请求只准入一次，同时检查项目、密钥以及适用的个人上限。
+    pub(crate) fn acquire_root_rpm(
+        &self,
+        owner_user_id: Option<&str>,
+        user_rpm_limit: Option<i32>,
         project_id: &str,
         project_rpm_limit: Option<i32>,
         principal: &stravia_runtime_contract::Principal,
@@ -1261,6 +1294,9 @@ impl Gateway {
             project_rpm_limit,
             principal,
             api_key_rpm_limit,
+            owner_user_id
+                .zip(user_rpm_limit)
+                .map(|(id, limit)| admission::UserRpm { id, limit }),
         )
     }
 

@@ -8,7 +8,7 @@
 
 | 官方 CLI | 本地 CLI 观测 | 插件验证与限制 |
 | --- | --- | --- |
-| [Antigravity 1.5.30](antigravity-oauth.md#2026-12-12agy-1530-模拟登录流式思考与指定轮次分叉) | 登录、流式思考、从指定轮次分叉 | [生命周期验收](../../backend/crates/stravia-vendor-antigravity/tests/gateway/shape.rs)区分父子分支与重启恢复。 |
+| [Antigravity 1.6.0](antigravity-oauth.md#2026-12-18agy-160-隔离验证) | 分阶段授权、项目、目录、额度、推理、分叉、搜索、生图 | [生命周期验收](../../backend/crates/stravia-vendor-antigravity/tests/gateway/shape.rs)区分父子分支与重启恢复。 |
 | [Claude Code 2.1.346](claude-code-cli-alignment.md) | 授权码登录、刷新、带思考历史的五轮父子会话 | [契约测试](../../backend/crates/stravia-vendor-claudecode/tests/contract.rs)验证签名思考块和分支锚点。跨进程样本不能证明同进程线程续接。 |
 | [Devin 3000.17.16](devin-cli-alignment.md) | 手动授权码兑换后停在套餐校验，**未完成登录** | 推理和分叉仅有 [Wasm 历史重放验证](../../backend/crates/stravia-vendor-devin/tests/gateway/vendor_builtin_contract.rs)，不是 CLI `/fork` 实测。 |
 | [Grok Build unified 2.0.15](grok-oauth.md) | 设备登录、模型发现、新建、续接、分叉及返回父会话 | [契约测试](../../backend/crates/stravia-vendor-grok/tests/contract.rs)验证分支历史。CLI 与插件的流传输方式不同。 |
@@ -19,6 +19,7 @@
 | 问题 | 证据与采样范围 |
 | --- | --- |
 | Antigravity 如何取得项目、目录和额度？ | [OAuth 与请求协议](antigravity-oauth.md)区分静态分析、隔离捕获及授权实连。 |
+| Antigravity Business 如何选择组织并调用区域服务？ | [Business / Teams](antigravity-oauth.md#business--teams)记录许可选择、区域、额度可见性、工具与分叉的隔离样本。 |
 | 同名模型是否应合并？不同档位实际调用哪个模型？ | [Antigravity 模型映射](antigravity-model-mapping.md)记录 Agent 清单、重定向、档位、跨模型续接和缓存对照。 |
 | 网页搜索摘要的来源如何核验？ | [Antigravity 搜索](antigravity-cli-web-search.md)区分 CLI 工具、独立搜索请求与真实引用。 |
 | Claude Code 的默认思考和 beta 如何随模型变化？ | [2.1.323 三模型实连](claude-code-fable-5-2.md)与 [2.1.334 历史捕获](claude-code-cli-alignment.md#21334-历史基线)是不同批次。 |

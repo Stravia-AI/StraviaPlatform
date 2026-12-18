@@ -1,5 +1,8 @@
 {
   "channel_oauth": "Antigravity OAuth",
+  "channel_business": "Antigravity 企业版 / 团队版",
+  "channel_business_description": "使用组织已分配的许可证。有多个许可证时，在授权码或刷新令牌后加一个空格和项目 ID。仅在服务端开放时显示额度。",
+  "business_authorization_description": "使用工作账号登录并粘贴授权码。有多个许可证时，输入「授权码 项目ID」或「授权码 项目ID/区域/套餐ID」。只绑定唯一匹配的许可证。需要 Google Cloud Platform 权限。第三方 OAuth 接入可能违反 Google 条款并导致账号暂停。",
   "channel_description": "使用 Antigravity 订阅模型、网页搜索与账户额度监控。",
   "channel_google_ai_ultra": "Google AI Ultra (OpenCode)",
   "channel_google_ai_ultra_description": "通过 OpenCode 的 Google Interactions API（DPoP OAuth）使用 Google AI Ultra 订阅模型。",
@@ -30,7 +33,7 @@
   "opencode_system_prompt_ack": "调用方系统提示词确认回复",
   "opencode_system_prompt_ack_description": "将调用方系统提示词迁入对话开头后插入的极简英文助手确认回复（input[1]）。留空将在保存时自动随机生成。",
   "authorization_code": "授权码",
-  "authorization_description": "通过 Google 登录后，粘贴 Antigravity 回调页面显示的授权码。第三方 OAuth 接入可能违反 Google 条款并导致账号暂停。",
+  "authorization_description": "通过 Google 登录后，粘贴 Antigravity 回调页面显示的授权码。插件通过 Flexible API 分步请求个人资料和个人版模型所需的权限，包括 Cloud Platform。第三方 OAuth 接入可能违反 Google 条款并导致账号暂停。",
   "ultra_callback_url": "回调地址",
   "ultra_callback_url_description": "在浏览器完成 Google 登录；若本地回调端口不可达，请复制浏览器地址栏中完整的 http://127.0.0.1:... 回调 URL 并粘贴到此处。"
 }

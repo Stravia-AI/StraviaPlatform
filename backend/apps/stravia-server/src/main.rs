@@ -10,6 +10,9 @@ use stravia_server::{
     standalone_local_origins, start_http_server,
 };
 
+#[cfg(feature = "test-harness")]
+use stravia_server::test_cli_catalog;
+
 // 请求与后台写入跨线程交接大型历史树；及时复用释放页，避免逐线程 arena 驻留。
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -177,8 +180,18 @@ struct Args {
     test_redis_url: Option<String>,
 
     #[cfg(feature = "test-harness")]
+    #[arg(long, hide = true)]
+    test_tool_wait_elapsed: bool,
+
+    #[cfg(feature = "test-harness")]
     #[arg(long, hide = true, value_parser = test_loopback_address)]
     test_handoff_barrier: Option<std::net::SocketAddr>,
+    #[cfg(feature = "test-harness")]
+    #[arg(long, hide = true)]
+    test_cli_accounting: Option<String>,
+    #[cfg(feature = "test-harness")]
+    #[arg(long, hide = true)]
+    test_cli_catalog: Option<PathBuf>,
 }
 
 #[cfg(feature = "test-harness")]
@@ -254,13 +267,20 @@ async fn run_server(
         args.proxy_cors_origins.clone()
     };
 
+    let extensions = stravia_server::HttpAppExtensions::default();
+    #[cfg(feature = "test-harness")]
+    let extensions =
+        extensions.with_gateway_extensions(std::sync::Arc::new(test_cli_catalog::Host {
+            catalog: args.test_cli_catalog.clone(),
+            accounting: args.test_cli_accounting.is_some(),
+        }));
     let mut startup = StartupHttpApp::new(ServerStartupConfig {
         config_path,
         gateway,
         admin_entry,
         proxy_cors_origins,
         serve_embedded_webui: true,
-        extensions: Default::default(),
+        extensions,
     });
     let server =
         start_http_server(listener_address(&args.host, args.port), startup.router()).await?;
@@ -323,7 +343,11 @@ fn base_gateway_config(args: &Args, data_dir: PathBuf) -> GatewayConfig {
         allowance_background_refresh: true,
         catalog_base_url,
         #[cfg(feature = "test-harness")]
+        test_tool_wait_elapsed: args.test_tool_wait_elapsed,
+        #[cfg(feature = "test-harness")]
         test_handoff_barrier: args.test_handoff_barrier,
+        #[cfg(feature = "test-harness")]
+        test_cli_accounting: args.test_cli_accounting.clone(),
         ..Default::default()
     }
 }

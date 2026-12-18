@@ -12,12 +12,6 @@ use axum::routing::post;
 use axum::{Json, Router};
 use base64::Engine as _;
 use futures::StreamExt as _;
-use rmcp::model::{CallToolRequestParams, InitializeRequestParams, ProtocolVersion};
-use rmcp::service::RunningService;
-use rmcp::transport::{
-    StreamableHttpClientTransport, streamable_http_client::StreamableHttpClientTransportConfig,
-};
-use rmcp::{ClientLifecycleMode, ClientServiceExt, RoleClient};
 use serde_json::{Value, json};
 use stravia_core::Gateway;
 use stravia_core::config::GatewayConfig;
@@ -29,6 +23,7 @@ use stravia_core::db::models::{
 use stravia_core::media_generation::{ImageGenerationConfig, MediaGenerationConfig};
 use stravia_core::plugin::{ConfirmPluginUpdate, PluginSource};
 use stravia_core::provider_models::CreateManualProviderModel;
+use stravia_core::public_tools::{AuthorizedTools, ToolContext, ToolOutput};
 
 use stravia_runtime_contract::artifact::ArtifactId;
 use stravia_runtime_contract::protocol::ir::AiResponse;
@@ -47,8 +42,6 @@ mod vendor_acceptance;
 const SOURCE_URL: &str = "https://93.184.216.34/verified";
 const PNG_BASE64: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
-
-type McpClient = RunningService<RoleClient, InitializeRequestParams>;
 
 struct TestHarness {
     _data_dir: tempfile::TempDir,
@@ -101,12 +94,12 @@ impl TestHarness {
                 .await
                 .expect("serve capability contract gateway");
         });
-        let endpoint = format!("http://{address}/mcp");
+        let endpoint = format!("http://{address}");
         gateway
             .admin()
             .set_setting(
                 "artifact_settings",
-                &json!({"client_base_url": endpoint.trim_end_matches("/mcp")}).to_string(),
+                &json!({"client_base_url": endpoint}).to_string(),
             )
             .await?;
         Ok(Self {
@@ -154,8 +147,8 @@ impl TestHarness {
         Ok(())
     }
 
-    async fn connect(&self) -> McpClient {
-        connect_mcp(&self.endpoint, &self.token).await
+    async fn tools(&self) -> AuthorizedTools {
+        key_tools(&self.gateway, &self.key_id, &self.project_id).await
     }
 }
 
@@ -476,19 +469,14 @@ async fn upstream_handler(
     }
 }
 
-async fn connect_mcp(endpoint: &str, token: &str) -> McpClient {
-    let config = StreamableHttpClientTransportConfig::with_uri(endpoint.to_owned())
-        .auth_header(token.to_owned());
-    let transport = StreamableHttpClientTransport::with_client(reqwest::Client::new(), config);
-    InitializeRequestParams::default()
-        .serve_with_lifecycle(
-            transport,
-            ClientLifecycleMode::Discover {
-                preferred_versions: vec![ProtocolVersion::V_2026_07_28],
-            },
+async fn key_tools(gateway: &Gateway, id: &str, project: &str) -> AuthorizedTools {
+    gateway
+        .authorize_tools(
+            ToolContext::new(id.to_owned()).with_project_id(project.to_owned()),
+            "unified",
         )
         .await
-        .expect("connect official MCP client")
+        .unwrap()
 }
 
 fn fixture_path(name: &str) -> PathBuf {
@@ -794,19 +782,12 @@ async fn mark_base_as_previous_builtin(directory: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn call_generate(
-    client: &McpClient,
-    model: &str,
-    mut input: Value,
-) -> rmcp::model::CallToolResult {
+async fn call_generate(client: &AuthorizedTools, model: &str, mut input: Value) -> ToolOutput {
     input["model"] = json!(model);
     client
-        .call_tool(
-            CallToolRequestParams::new("StraviaGenerate")
-                .with_arguments(input.as_object().expect("generation input object").clone()),
-        )
+        .call("StraviaGenerate", input, Default::default())
         .await
-        .expect("StraviaGenerate tools/call")
+        .expect("StraviaGenerate")
 }
 
 #[tokio::test]
@@ -1691,7 +1672,7 @@ async fn image_route_filters_reference_inputs_before_priority_and_failover() -> 
     )
     .await?;
     configure_image_generation(&harness.gateway, &route.model_id).await?;
-    let client = harness.connect().await;
+    let client = harness.tools().await;
 
     text_upstream
         .push_json("/image", StatusCode::OK, image_response())
@@ -1702,10 +1683,10 @@ async fn image_route_filters_reference_inputs_before_priority_and_failover() -> 
         json!({"type":"image","input":{"prompt":"generate without a reference","reference_images":[]}}),
     )
     .await;
-    assert_ne!(generated.is_error, Some(true), "{generated:?}");
+    assert!(!generated.is_error, "{generated:?}");
     assert_eq!(text_upstream.call_count("/image").await, 1);
     assert_eq!(image_upstream.call_count("/image").await, 0);
-    let reference = generated.structured_content.expect("generated Artifact")["path"]
+    let reference = generated.structured_content["path"]
         .as_str()
         .expect("Artifact Reference")
         .to_owned();
@@ -1727,7 +1708,7 @@ async fn image_route_filters_reference_inputs_before_priority_and_failover() -> 
         json!({"type":"image","input":{"prompt":"generate through the fallback"}}),
     )
     .await;
-    assert_ne!(fallback.is_error, Some(true), "{fallback:?}");
+    assert!(!fallback.is_error, "{fallback:?}");
     assert_eq!(text_upstream.call_count("/image").await, 2);
     assert_eq!(image_upstream.call_count("/image").await, 1);
 
@@ -1743,7 +1724,7 @@ async fn image_route_filters_reference_inputs_before_priority_and_failover() -> 
         json!({"type":"image","input":{"prompt":"edit the reference","reference_images":[reference]}}),
     )
     .await;
-    assert_ne!(edited.is_error, Some(true), "{edited:?}");
+    assert!(!edited.is_error, "{edited:?}");
     assert_eq!(
         text_upstream.call_count("/image").await,
         2,
@@ -1768,7 +1749,7 @@ async fn image_route_filters_reference_inputs_before_priority_and_failover() -> 
         json!({"type":"image","input":{"prompt":"cannot edit","reference_images":[reference]}}),
     )
     .await;
-    assert_eq!(rejected.is_error, Some(true), "{rejected:?}");
+    assert!(rejected.is_error, "{rejected:?}");
     assert_eq!(text_upstream.call_count("/image").await, 2);
 
     // 保存后的规格漂移立即生效，旧附件标志不能代替实际图片输入登记。
@@ -1799,7 +1780,7 @@ async fn image_route_filters_reference_inputs_before_priority_and_failover() -> 
         json!({"type":"image","input":{"prompt":"cannot edit after input drift","reference_images":[reference]}}),
     )
     .await;
-    assert_eq!(drifted.is_error, Some(true), "{drifted:?}");
+    assert!(drifted.is_error, "{drifted:?}");
     assert_eq!(text_upstream.call_count("/image").await, 2);
     assert_eq!(image_upstream.call_count("/image").await, 2);
     Ok(())
@@ -1827,14 +1808,13 @@ async fn pure_image_vendor_stores_real_owned_png_and_cannot_chat() -> anyhow::Re
         stravia_core::db::models::RoutePurpose::ImageGeneration,
     )
     .await?;
-    let client = harness.connect().await;
+    let client = harness.tools().await;
     assert!(
         client
-            .list_tools(None)
+            .list()
             .await?
-            .tools
             .iter()
-            .all(|tool| tool.name != "StraviaGenerate"),
+            .all(|tool| tool.exposed_name != "StraviaGenerate"),
         "disabled platform capability must hide the media tool"
     );
 
@@ -1880,12 +1860,11 @@ async fn pure_image_vendor_stores_real_owned_png_and_cannot_chat() -> anyhow::Re
     configure_image_generation(&harness.gateway, &route.model_id).await?;
     assert!(
         client
-            .list_tools(None)
+            .list()
             .await?
-            .tools
             .iter()
-            .any(|tool| tool.name == "StraviaGenerate"),
-        "MCP access may use an enabled media tool without transparent injection"
+            .any(|tool| tool.exposed_name == "StraviaGenerate"),
+        "Key access may use an enabled media tool without transparent injection"
     );
     upstream
         .push_json("/image", StatusCode::OK, image_response())
@@ -1900,10 +1879,8 @@ async fn pure_image_vendor_stores_real_owned_png_and_cannot_chat() -> anyhow::Re
         }),
     )
     .await;
-    assert_ne!(generated.is_error, Some(true), "{generated:?}");
-    let output = generated
-        .structured_content
-        .expect("structured generation result");
+    assert!(!generated.is_error, "{generated:?}");
+    let output = generated.structured_content;
     assert_eq!(output["mime_type"], "image/png");
     assert_eq!(output["media"], json!({"width":1,"height":1}));
     let expected_bytes = base64::engine::general_purpose::STANDARD.decode(PNG_BASE64)?;
@@ -1928,8 +1905,8 @@ async fn pure_image_vendor_stores_real_owned_png_and_cannot_chat() -> anyhow::Re
         "Artifact identity must not grant cross-Principal access"
     );
 
-    let (_other_id, other_token) = harness.create_key("Different capability owner").await?;
-    let other_client = connect_mcp(&harness.endpoint, &other_token).await;
+    let (other_id, _) = harness.create_key("Different capability owner").await?;
+    let other_client = key_tools(&harness.gateway, &other_id, &harness.project_id).await;
     let calls_before_foreign_reference = upstream.call_count("/image").await;
     let foreign = call_generate(
         &other_client,
@@ -1940,7 +1917,7 @@ async fn pure_image_vendor_stores_real_owned_png_and_cannot_chat() -> anyhow::Re
         }),
     )
     .await;
-    assert_eq!(foreign.is_error, Some(true));
+    assert!(foreign.is_error);
     assert_eq!(
         upstream.call_count("/image").await,
         calls_before_foreign_reference,
@@ -1950,7 +1927,7 @@ async fn pure_image_vendor_stores_real_owned_png_and_cannot_chat() -> anyhow::Re
     harness.allow_routes(vec![route.id.to_string()]).await?;
     let calls_before_chat = upstream.call_count("/image").await;
     let response = reqwest::Client::new()
-        .post(harness.endpoint.trim_end_matches("/mcp").to_owned() + "/v1/responses")
+        .post(harness.endpoint.to_owned() + "/v1/responses")
         .bearer_auth(&harness.token)
         .json(&json!({"model":route.model_id,"input":"this must not become image generation"}))
         .send()
@@ -2139,7 +2116,7 @@ async fn model_turn_guest_input_error(
             )
         };
         let response = client
-            .post(harness.endpoint.trim_end_matches("/mcp").to_owned() + path)
+            .post(harness.endpoint.to_owned() + path)
             .bearer_auth(&harness.token)
             .json(&request)
             .send()
@@ -2298,7 +2275,7 @@ async fn mixed_capability_channel_keeps_image_only_models_out_of_chat() -> anyho
         .set_setting(
             "artifact_settings",
             &json!({
-                "client_base_url": harness.endpoint.trim_end_matches("/mcp"),
+                "client_base_url": harness.endpoint,
                 "external_signed_downloads": true,
                 "file_public_base_url": "https://files.invalid/not-the-client"
             })
@@ -2308,20 +2285,18 @@ async fn mixed_capability_channel_keeps_image_only_models_out_of_chat() -> anyho
     upstream
         .push_json("/image", StatusCode::OK, image_response())
         .await;
-    let client = harness.connect().await;
+    let client = harness.tools().await;
     let generated = call_generate(
         &client,
         &image_route.model_id,
         json!({"type":"image","input":{"prompt":"mixed-channel image remains available"}}),
     )
     .await;
-    assert_ne!(generated.is_error, Some(true), "{generated:?}");
+    assert!(!generated.is_error, "{generated:?}");
     assert_eq!(upstream.call_count("/image").await, 1);
-    let image = generated
-        .structured_content
-        .expect("generated image result");
+    let image = generated.structured_content;
     let download_url = image["download_url"].as_str().expect("image download URL");
-    assert!(download_url.starts_with(harness.endpoint.trim_end_matches("/mcp")));
+    assert!(download_url.starts_with(&harness.endpoint));
     assert!(image.get("expires_at").is_none());
     let downloaded = reqwest::get(download_url).await?;
     assert_eq!(downloaded.status(), StatusCode::OK);
@@ -2333,7 +2308,7 @@ async fn mixed_capability_channel_keeps_image_only_models_out_of_chat() -> anyho
             .as_slice()
     );
 
-    let endpoint = harness.endpoint.trim_end_matches("/mcp").to_owned() + "/v1/responses";
+    let endpoint = harness.endpoint.to_owned() + "/v1/responses";
     let rejected = reqwest::Client::new()
         .post(&endpoint)
         .bearer_auth(&harness.token)
@@ -2372,7 +2347,7 @@ async fn mixed_capability_channel_keeps_image_only_models_out_of_chat() -> anyho
     assert!(chat_body.contains("Legacy text inference remains available"));
     assert_eq!(upstream.call_count("/infer").await, 1);
     for base in ["", "file:///invalid-client-base"] {
-        // 模拟缺失或损坏的持久配置；管理面正常保存会先拒绝这些值。
+        // 模拟缺失或损坏的持久配置；管理面允许清空地址，但仍拒绝非法 URL。
         harness
             .gateway
             .storage
@@ -2388,7 +2363,7 @@ async fn mixed_capability_channel_keeps_image_only_models_out_of_chat() -> anyho
             json!({"type":"image","input":{"prompt":"must not incur a paid call"}}),
         )
         .await;
-        assert_eq!(rejected.is_error, Some(true));
+        assert!(rejected.is_error);
         assert_eq!(upstream.call_count("/image").await, 1);
     }
 
@@ -2397,14 +2372,14 @@ async fn mixed_capability_channel_keeps_image_only_models_out_of_chat() -> anyho
         .admin()
         .set_setting(
             "artifact_settings",
-            &json!({"client_base_url":harness.endpoint.trim_end_matches("/mcp")}).to_string(),
+            &json!({"client_base_url":harness.endpoint}).to_string(),
         )
         .await?;
     let (entered, release, responded) = upstream
         .push_barrier("/image", StatusCode::OK, image_response())
         .await;
     let pending = {
-        let client = harness.connect().await;
+        let client = harness.tools().await;
         let image_model = image_route.model_id.clone();
         tokio::spawn(async move {
             call_generate(
@@ -2429,10 +2404,8 @@ async fn mixed_capability_channel_keeps_image_only_models_out_of_chat() -> anyho
     release.send(()).expect("release image response");
     responded.await?;
     let failed = pending.await?;
-    assert_eq!(failed.is_error, Some(true));
-    let failed = failed
-        .structured_content
-        .expect("structured download failure");
+    assert!(failed.is_error);
+    let failed = failed.structured_content;
     assert_eq!(failed["error"]["code"], "artifact_download_failed");
     let retained =
         ArtifactId::from_reference(failed["artifact"]["path"].as_str().expect("retained image"))?;
@@ -2527,7 +2500,7 @@ async fn compatible_update_keeps_search_and_image_retries_on_the_pinned_componen
         })
     };
     let image_task = {
-        let client = harness.connect().await;
+        let client = harness.tools().await;
         let image_model = image_route.model_id.clone();
         tokio::spawn(async move {
             call_generate(
@@ -2564,13 +2537,8 @@ async fn compatible_update_keeps_search_and_image_retries_on_the_pinned_componen
     let search = completed_search(search_task.await?);
     assert!(search.report.answer.contains("Pinned Search result"));
     let image = image_task.await?;
-    assert_ne!(image.is_error, Some(true), "{image:?}");
-    assert!(
-        image
-            .structured_content
-            .as_ref()
-            .is_some_and(|value| value.get("path").is_some())
-    );
+    assert!(!image.is_error, "{image:?}");
+    assert!(image.structured_content.get("path").is_some());
     assert_eq!(upstream.call_count("/search").await, 2);
     assert_eq!(upstream.call_count("/image").await, 2);
     Ok(())
@@ -2667,7 +2635,7 @@ async fn compatible_update_keeps_search_and_image_failover_on_the_supplier_compo
         })
     };
     let image_task = {
-        let client = harness.connect().await;
+        let client = harness.tools().await;
         let image_model = image_route.model_id.clone();
         tokio::spawn(async move {
             call_generate(
@@ -2709,13 +2677,8 @@ async fn compatible_update_keeps_search_and_image_failover_on_the_supplier_compo
             .contains("Pinned supplier Search fallback")
     );
     let image = image_task.await?;
-    assert_ne!(image.is_error, Some(true), "{image:?}");
-    assert!(
-        image
-            .structured_content
-            .as_ref()
-            .is_some_and(|value| value.get("path").is_some())
-    );
+    assert!(!image.is_error, "{image:?}");
+    assert!(image.structured_content.get("path").is_some());
     assert_eq!(primary_upstream.call_count("/search").await, 1);
     assert_eq!(fallback_upstream.call_count("/search").await, 1);
     assert_eq!(primary_upstream.call_count("/image").await, 1);
@@ -2799,7 +2762,7 @@ async fn incompatible_update_cancels_search_and_image_retry_backoff_without_repl
         })
     };
     let image_task = {
-        let client = harness.connect().await;
+        let client = harness.tools().await;
         let image_model = image_route.model_id.clone();
         tokio::spawn(async move {
             call_generate(
@@ -2842,21 +2805,15 @@ async fn incompatible_update_cancels_search_and_image_retry_backoff_without_repl
     let search = failed_search(search_task.await?);
     assert_eq!(search.code, "cancelled");
     let image = image_task.await?;
-    assert_eq!(image.is_error, Some(true));
+    assert!(image.is_error);
     assert_eq!(
         image
             .structured_content
-            .as_ref()
-            .and_then(|value| value.pointer("/error/code"))
+            .pointer("/error/code")
             .and_then(Value::as_str),
         Some("cancelled")
     );
-    assert!(
-        image
-            .structured_content
-            .as_ref()
-            .is_none_or(|value| value.get("path").is_none())
-    );
+    assert!(image.structured_content.get("path").is_none());
     assert_eq!(
         upstream.call_count("/search").await,
         1,
@@ -3043,7 +3000,7 @@ async fn incompatible_update_cancels_late_inference_search_and_image_without_har
         .push_barrier("/image", StatusCode::OK, image_response())
         .await;
     let infer_task = {
-        let endpoint = harness.endpoint.trim_end_matches("/mcp").to_owned() + "/v1/responses";
+        let endpoint = harness.endpoint.to_owned() + "/v1/responses";
         let token = harness.token.clone();
         let route_id = image_route.model_id.clone();
         tokio::spawn(async move {
@@ -3073,7 +3030,7 @@ async fn incompatible_update_cancels_late_inference_search_and_image_without_har
         })
     };
     let image_task = {
-        let client = harness.connect().await;
+        let client = harness.tools().await;
         let image_model = image_route.model_id.clone();
         tokio::spawn(async move {
             call_generate(
@@ -3123,20 +3080,16 @@ async fn incompatible_update_cancels_late_inference_search_and_image_without_har
             .contains("Late inference must not be published")
     );
     assert_eq!(failed_search(search_terminal).code, "cancelled");
-    assert_eq!(image_terminal.is_error, Some(true));
+    assert!(image_terminal.is_error);
     assert_eq!(
         image_terminal
             .structured_content
-            .as_ref()
-            .and_then(|value| value.pointer("/error/code"))
+            .pointer("/error/code")
             .and_then(Value::as_str),
         Some("cancelled")
     );
     assert!(
-        image_terminal
-            .structured_content
-            .as_ref()
-            .is_none_or(|value| value.get("path").is_none()),
+        image_terminal.structured_content.get("path").is_none(),
         "cancelled old image bytes must not be published as an Artifact"
     );
 
@@ -3158,7 +3111,7 @@ async fn incompatible_update_cancels_late_inference_search_and_image_without_har
         )
         .await;
     let after_reset = reqwest::Client::new()
-        .post(harness.endpoint.trim_end_matches("/mcp").to_owned() + "/v1/responses")
+        .post(harness.endpoint.to_owned() + "/v1/responses")
         .bearer_auth(&harness.token)
         .json(&json!({"model":image_route.model_id,"input":"verify reset state"}))
         .send()
@@ -3299,12 +3252,12 @@ async fn newer_builtin_removes_bound_search_and_media_without_confirmation_or_re
         .await?;
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let first_endpoint = format!("http://{}/mcp", listener.local_addr()?);
+    let first_endpoint = format!("http://{}", listener.local_addr()?);
     first
         .admin()
         .set_setting(
             "artifact_settings",
-            &json!({"client_base_url":first_endpoint.trim_end_matches("/mcp")}).to_string(),
+            &json!({"client_base_url":first_endpoint}).to_string(),
         )
         .await?;
     let first_router = stravia_core::proxy::server::create_router(first.clone());
@@ -3340,14 +3293,14 @@ async fn newer_builtin_removes_bound_search_and_media_without_confirmation_or_re
     upstream
         .push_json("/image", StatusCode::OK, image_response())
         .await;
-    let first_client = connect_mcp(&first_endpoint, &key.token).await;
+    let first_client = key_tools(&first, &key.id, &key.project_id).await;
     let prior_image = call_generate(
         &first_client,
         &image_route.model_id,
         json!({"type":"image","input":{"prompt":"bound before bundled update"}}),
     )
     .await;
-    assert_ne!(prior_image.is_error, Some(true), "{prior_image:?}");
+    assert!(!prior_image.is_error, "{prior_image:?}");
     drop(first_client);
     first_server.abort();
     let _ = first_server.await;
@@ -3402,12 +3355,12 @@ async fn newer_builtin_removes_bound_search_and_media_without_confirmation_or_re
     );
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let restarted_endpoint = format!("http://{}/mcp", listener.local_addr()?);
+    let restarted_endpoint = format!("http://{}", listener.local_addr()?);
     restarted
         .admin()
         .set_setting(
             "artifact_settings",
-            &json!({"client_base_url":restarted_endpoint.trim_end_matches("/mcp")}).to_string(),
+            &json!({"client_base_url":restarted_endpoint}).to_string(),
         )
         .await?;
     let restarted_router = stravia_core::proxy::server::create_router(restarted.clone());
@@ -3430,20 +3383,16 @@ async fn newer_builtin_removes_bound_search_and_media_without_confirmation_or_re
     );
     assert_eq!(upstream.call_count("/search").await, search_calls);
     let image_calls = upstream.call_count("/image").await;
-    let restarted_client = connect_mcp(&restarted_endpoint, &key.token).await;
-    let rejected_image = call_generate(
-        &restarted_client,
-        &image_route.model_id,
-        json!({"type":"image","input":{"prompt":"removed builtin image capability"}}),
-    )
-    .await;
-    assert_eq!(rejected_image.is_error, Some(true));
-    assert!(
-        rejected_image
-            .structured_content
-            .as_ref()
-            .is_none_or(|value| value.get("path").is_none())
-    );
+    let restarted_client = key_tools(&restarted, &key.id, &key.project_id).await;
+    let rejected_image = restarted_client
+        .call(
+            "StraviaGenerate",
+            json!({"type":"image","model":image_route.model_id,"input":{"prompt":"removed builtin image capability"}}),
+            Default::default(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(rejected_image.code, "tool_unavailable");
     assert_eq!(upstream.call_count("/image").await, image_calls);
     drop(restarted_client);
     restarted_server.abort();
@@ -4267,14 +4216,14 @@ async fn disabled_provider_falls_through_to_next_target_for_search_and_image() -
     active_image_upstream
         .push_json("/image", StatusCode::OK, image_response())
         .await;
-    let client = harness.connect().await;
+    let client = harness.tools().await;
     let generated = call_generate(
         &client,
         &image_route.model_id,
         json!({"type":"image","input":{"prompt":"fallback image","reference_images":[]}}),
     )
     .await;
-    assert_ne!(generated.is_error, Some(true), "{generated:?}");
+    assert!(!generated.is_error, "{generated:?}");
     assert_eq!(disabled_image_upstream.call_count("/image").await, 0);
     assert_eq!(active_image_upstream.call_count("/image").await, 1);
 

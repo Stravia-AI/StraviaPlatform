@@ -374,8 +374,19 @@ def downgrade_to_pre_search_schema(server: HistoryServer) -> None:
     0093 先移除事务批次对象；来源触发器与原有统计一起还原。
     0094 增加项目图标，0095 移除项目有效期，回退时随 projects 表一并清理。
     0096 的项目计划随 project_spend 清理，保留的密钥消费表须移除计划列。
+    0097 为密钥增加个人所有者，旧版本不含该归属。
+    0098 新增独立 CLI 授权表，回退后由升级重新创建。
+    0103 的用户消费触发器、归属视图和累计表须在移除密钥所有者之前清理。
+    0104 的独立用户 RPM 配置表由升级重新创建。
+    0105 的续期摘要、活动时间与部分唯一索引随 cli_grants 一并移除。
     """
     migrations_dir = Path(__file__).resolve().parents[3] / "backend/crates/stravia-core/migrations"
+
+    def assert_migrations_applied(connection: Any) -> None:
+        # 预留编号允许跳号，但每个迁移文件必须且只能成功执行一次。
+        versions = sorted(int(path.name.split("_", 1)[0]) for path in (migrations_dir / server.backend).glob("*.sql"))
+        applied = connection.execute("SELECT version, success FROM _sqlx_migrations ORDER BY version").fetchall()
+        assert applied == [(version, True) for version in versions]
 
     def pre_observation_facts(backend: str) -> str:
         folder = migrations_dir / backend
@@ -427,6 +438,13 @@ def downgrade_to_pre_search_schema(server: HistoryServer) -> None:
 
     # 两种数据库均在删除统计视图和触发器后回退，保留已有 Key、模型绑定和历史记录。
     pre_project = """
+        DROP VIEW personal_key_owners;
+        DROP TABLE deleted_personal_key_owners;
+        DROP TABLE user_spend;
+        DROP TABLE user_rpm_limits;
+        DROP TABLE cli_grants;
+        ALTER TABLE interaction_observations DROP COLUMN cli_user_id;
+        ALTER TABLE api_keys DROP COLUMN owner_user_id;
         ALTER TABLE api_key_spend DROP COLUMN next_reset_at;
         ALTER TABLE api_key_spend DROP COLUMN reset_policy;
         ALTER TABLE api_keys DROP COLUMN history_recall_enabled;
@@ -484,8 +502,7 @@ def downgrade_to_pre_search_schema(server: HistoryServer) -> None:
             pg_0025.index("CREATE TRIGGER stats_usage_attempt_update"):pg_0025.index("DROP TRIGGER stats_usage_run_change")
         ]
         with psycopg.connect(server.dsn) as connection:
-            versions = connection.execute("SELECT version FROM _sqlx_migrations WHERE version >= 51 ORDER BY version").fetchall()
-            assert versions == [(v,) for v in range(51, versions[-1][0] + 1)], versions
+            assert_migrations_applied(connection)
             assert connection.execute("SELECT COUNT(*) FROM reversible_redaction_mappings").fetchone() == (0,)
             assert connection.execute("SELECT COUNT(*) FROM web_providers").fetchone() == (0,)
             assert connection.execute("SELECT COUNT(*) FROM media_derivatives").fetchone() == (0,)
@@ -525,6 +542,10 @@ def downgrade_to_pre_search_schema(server: HistoryServer) -> None:
                 " stats_usage_run_source, stats_usage_rejection_source, stats_usage_run_recovery_source"
             )
             connection.execute("""
+                DROP TRIGGER user_spend_credit ON target_attempt_observations;
+                DROP FUNCTION user_spend_credit();
+                DROP TRIGGER retain_personal_key_owner ON api_keys;
+                DROP FUNCTION retain_personal_key_owner();
                 DROP TRIGGER project_spend_credit ON target_attempt_observations;
                 DROP FUNCTION project_spend_credit();
                 ALTER TABLE api_keys ADD COLUMN mcp_access_enabled BOOLEAN NOT NULL DEFAULT FALSE;
@@ -674,8 +695,7 @@ def downgrade_to_pre_search_schema(server: HistoryServer) -> None:
             + sqlite_0036[sqlite_0036.index("-- checkpoint 行被改写时，"):]
         )
         with closing(sqlite3.connect(server.data_dir / "db" / "gateway.db")) as connection, connection:
-            versions = connection.execute("SELECT version FROM _sqlx_migrations WHERE version >= 51 ORDER BY version").fetchall()
-            assert versions == [(v,) for v in range(51, versions[-1][0] + 1)], versions
+            assert_migrations_applied(connection)
             assert connection.execute("SELECT COUNT(*) FROM reversible_redaction_mappings").fetchone() == (0,)
             assert connection.execute("SELECT COUNT(*) FROM web_providers").fetchone() == (0,)
             assert connection.execute("SELECT COUNT(*) FROM media_derivatives").fetchone() == (0,)
@@ -741,6 +761,9 @@ def downgrade_to_pre_search_schema(server: HistoryServer) -> None:
                 " DROP VIEW stats_model_live;"
                 " DROP TABLE stats_model_facts;"
                 " DROP TABLE stats_model_breakdown_archive;"
+                " DROP TRIGGER user_spend_credit_update;"
+                " DROP TRIGGER user_spend_credit_insert;"
+                " DROP TRIGGER retain_personal_key_owner;"
                 " DROP TRIGGER project_spend_credit_insert;"
                 " DROP TRIGGER project_spend_credit_update;"
                 " DROP TRIGGER api_keys_project_id_default_insert;"

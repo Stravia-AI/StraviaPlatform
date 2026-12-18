@@ -2,6 +2,9 @@ import type { ApiKeySpend, SpendResetPolicy } from './money'
 
 export interface ApiKey {
   id: string
+  /** Immutable billing ownership. Shared project keys have no personal owner. */
+  ownership: 'personal' | 'shared'
+  owner_user_id: string | null
   key: string
   name: string
   project_id: string
@@ -24,6 +27,8 @@ export interface ApiKey {
 }
 
 export interface CreateApiKey {
+  /** Defaults to the authenticated user's personal key. */
+  ownership?: ApiKey['ownership']
   key?: string
   name: string
   project_id?: string

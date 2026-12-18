@@ -28,7 +28,7 @@ test('file settings save switches immediately and keep an unsaved address draft 
     client_base_url: 'https://client.example:8443/prefix',
     external_signed_downloads: false,
     file_public_base_url: null as string | null,
-    upload_prompt_injection: false,
+    image_compression: { ...defaultImageCompressionSettings, enabled: false },
     s3: null,
   }
   let rejectSave = false
@@ -44,24 +44,25 @@ test('file settings save switches immediately and keep an unsaved address draft 
   await page.goto('/settings?view=data')
   const section = page.locator('#artifacts')
   const client = page.locator('#artifact-client-base-url')
-  const upload = page.locator('#artifact-upload-injection')
+  const compression = page.locator('#artifact-image-compression')
 
   // Typing alone writes nothing; the switch beside it saves on its own and leaves the draft untouched.
   await client.fill('https://edited.example:9443/deployment')
   expect(writes).toHaveLength(0)
-  await upload.click()
-  await expect(upload).toBeChecked()
+  await compression.click()
+  await expect(compression).toBeChecked()
   await expect.poll(() => writes.length).toBe(1)
-  expect(saved.upload_prompt_injection).toBe(true)
+  expect(saved.image_compression.enabled).toBe(true)
   expect(saved.client_base_url).toBe('https://client.example:8443/prefix')
+  expect(saved).not.toHaveProperty('upload_prompt_injection')
   await expect(client).toHaveValue('https://edited.example:9443/deployment')
 
   // A failed switch returns to the confirmed value and offers a retry; the address draft survives.
   rejectSave = true
-  await upload.click()
+  await compression.click()
   await expect(section.getByRole('alert').filter({ hasText: 'File settings unavailable' })).toBeVisible()
-  await expect(upload).toBeChecked()
-  expect(saved.upload_prompt_injection).toBe(true)
+  await expect(compression).toBeChecked()
+  expect(saved.image_compression.enabled).toBe(true)
   await expect(client).toHaveValue('https://edited.example:9443/deployment')
 
   // The address saves only on Enter or Save, and keeps the draft when the save fails.
@@ -72,18 +73,17 @@ test('file settings save switches immediately and keep an unsaved address draft 
   await section.getByRole('button', { name: 'Save', exact: true }).click()
   await expect(client).toHaveValue('https://edited.example:9443/deployment')
   await expect.poll(() => saved.client_base_url).toBe('https://edited.example:9443/deployment')
-  expect(saved.upload_prompt_injection).toBe(true)
+  expect(saved.image_compression.enabled).toBe(true)
   await page.reload()
   await expect(client).toHaveValue('https://edited.example:9443/deployment')
-  await expect(upload).toBeChecked()
+  await expect(compression).toBeChecked()
 })
 
 test('file edits merge in order, isolate failures and do not block unrelated settings', async ({ page }) => {
   let saved = {
     client_base_url: 'https://original.example',
-    external_signed_downloads: false,
-    file_public_base_url: null,
-    upload_prompt_injection: false,
+    external_signed_downloads: true,
+    file_public_base_url: 'https://downloads.example',
     s3: null,
     image_compression: { ...defaultImageCompressionSettings },
   }
@@ -97,7 +97,7 @@ test('file edits merge in order, isolate failures and do not block unrelated set
       if (writes.length === 1) await first.promise
       else if (writes.length === 3) {
         await failure.promise
-        return route.fulfill({ status: 503, json: { error: 'Upload setting unavailable' } })
+        return route.fulfill({ status: 503, json: { error: 'Compression setting unavailable' } })
       }
       saved = value
     }
@@ -108,15 +108,15 @@ test('file edits merge in order, isolate failures and do not block unrelated set
   )
   await page.goto('/settings?view=data')
   const client = page.locator('#artifact-client-base-url')
-  const upload = page.locator('#artifact-upload-injection')
+  const external = page.locator('#artifact-external-downloads')
   const compression = page.locator('#artifact-image-compression')
   const retention = page.locator('#log-retention')
   await client.fill('https://edited.example')
-  await upload.click()
+  await external.click()
   await expect.poll(() => writes.length).toBe(1)
   await compression.click()
   await expect(compression).toBeDisabled()
-  await expect(upload).toBeDisabled()
+  await expect(external).toBeDisabled()
   await retention.fill('30')
   await retention.press('Enter')
   await expect(page.locator('#logs').getByRole('status')).toContainText('Saved')
@@ -124,15 +124,15 @@ test('file edits merge in order, isolate failures and do not block unrelated set
   first.resolve()
   await expect(compression).toBeEnabled()
   await expect(compression).not.toBeChecked()
-  await expect(upload).toBeChecked()
+  await expect(external).not.toBeChecked()
   await expect(client).toHaveValue('https://edited.example')
   expect(writes[1]).toMatchObject({
     client_base_url: 'https://original.example',
-    upload_prompt_injection: true,
+    external_signed_downloads: false,
     image_compression: { enabled: false },
   })
 
-  await upload.click()
+  await compression.click()
   await expect.poll(() => writes.length).toBe(3)
   await client.press('Enter')
   await expect(client).toBeDisabled()
@@ -141,23 +141,24 @@ test('file edits merge in order, isolate failures and do not block unrelated set
   await expect(discardDialog(page)).toHaveCount(0)
   failure.resolve()
   await expect(client).toBeEnabled()
-  await expect(upload).toHaveAccessibleDescription(/Upload setting unavailable/)
-  await expect(upload).toBeChecked()
+  await expect(compression).toHaveAccessibleDescription(/Compression setting unavailable/)
+  await expect(compression).not.toBeChecked()
   expect(writes[3]).toMatchObject({
     client_base_url: 'https://edited.example',
-    upload_prompt_injection: true,
+    external_signed_downloads: false,
     image_compression: { enabled: false },
   })
+  await external.click()
+  await page.getByRole('dialog').getByRole('button', { name: 'Enable external signed downloads' }).click()
+  await expect(external).toBeChecked()
+  await expect(compression).toHaveAccessibleDescription(/Compression setting unavailable/)
   await compression.click()
   await expect(compression).toBeChecked()
-  await expect(upload).toHaveAccessibleDescription(/Upload setting unavailable/)
-  await upload.click()
-  await expect(upload).not.toBeChecked()
-  await expect(upload).not.toHaveAccessibleDescription(/Upload setting unavailable/)
+  await expect(compression).not.toHaveAccessibleDescription(/Compression setting unavailable/)
   await page.reload()
   await expect(client).toHaveValue('https://edited.example')
   await expect(compression).toBeChecked()
-  await expect(upload).not.toBeChecked()
+  await expect(external).toBeChecked()
 })
 
 test('external signed downloads and S3 storage take effect only after their sheet is saved', async ({ page }) => {
@@ -165,7 +166,6 @@ test('external signed downloads and S3 storage take effect only after their shee
     client_base_url: 'https://client.example/prefix',
     external_signed_downloads: false,
     file_public_base_url: null as string | null,
-    upload_prompt_injection: false,
     s3: null as null | Record<string, unknown>,
   }
   const writes: (typeof saved)[] = []
@@ -236,7 +236,6 @@ test('inline image compression defaults to enabled, toggles immediately, and sav
     client_base_url: 'https://client.example/prefix',
     external_signed_downloads: false,
     file_public_base_url: null as string | null,
-    upload_prompt_injection: false,
     s3: null,
     image_compression: { ...defaultImageCompressionSettings },
   }
@@ -373,11 +372,13 @@ for (const locale of ['en-US', 'zh-CN']) {
     )
     await page.goto('/settings?view=data')
     await expect(page.locator('#artifacts').getByRole('alert')).toBeVisible()
-    await expect(page.locator('#artifact-upload-injection')).toHaveCount(0)
+    await expect(page.locator('#artifact-client-base-url')).toHaveCount(0)
     failed = false
     await page.locator('#artifacts').getByRole('button').click()
-    await expect(page.locator('#artifact-upload-injection')).toBeChecked()
     await expect(page.locator('#artifact-client-base-url')).toHaveValue('https://saved.example/path')
+    await expect(page.locator('#artifact-upload-injection')).toHaveCount(0)
+    await expect(page.locator('#artifacts')).toContainText(locale === 'zh-CN' ? '透明注入' : 'transparent injection')
+    await expect(page.locator('#artifacts')).toContainText(locale === 'zh-CN' ? '升级' : 'upgrade')
     await page.setViewportSize({ width: 320, height: 900 })
     await expect(page.locator('#artifact-client-base-url')).toBeVisible()
     await expect(page.locator('#artifact-client-base-url')).toBeInViewport()
@@ -849,6 +850,30 @@ test('hosts without account credentials still offer personal preferences', async
   await page.goto('/account')
   await expect(page.getByRole('heading', { name: 'Appearance' })).toBeVisible()
   await expect(page.getByRole('heading', { name: 'Account', exact: true })).toHaveCount(0)
+})
+
+test('personal limits show the amount without guessing an unavailable currency', async ({ page }) => {
+  await page.route('**/api/v1/currency', (route) => route.fulfill({ status: 503, json: { error: 'Unavailable' } }))
+  await page.route('**/api/v1/user-quota/spend', (route) =>
+    route.fulfill({
+      json: {
+        data: {
+          user_id: 'playwright-admin',
+          can_manage: true,
+          spend_limit: '38.45',
+          spend_available: '16.00',
+          spend_reset_policy: null,
+          spend: { spent: '22.45', reset_at: null },
+        },
+      },
+    }),
+  )
+  await page.goto('/admin/settings?view=general')
+  const limits = page.locator('#user-limits')
+  await expect(limits).toContainText('Custom currency could not be loaded')
+  await expect(limits).toContainText('38.45')
+  await expect(limits).not.toContainText('$')
+  await expect(limits.getByRole('button', { name: 'Remove personal spend limit' })).toBeEnabled()
 })
 
 test('web personal settings group preferences and credentials without device controls', async ({ page }) => {

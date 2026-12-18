@@ -1,6 +1,129 @@
 use super::*;
+use identity::{
+    AdminAction, AdminAuthorizer, AdminPrincipal, AdminResourceRef, AuthorizationDenied,
+};
+
+/// 控制台新密钥的消费归属；不参与推理主体的解析。
+#[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyOwnership {
+    #[default]
+    Personal,
+    Shared,
+}
+
+impl KeyOwnership {
+    pub(crate) fn of(key: &ApiKeyWithBindings) -> Self {
+        if key.owner_user_id.is_some() {
+            Self::Personal
+        } else {
+            Self::Shared
+        }
+    }
+}
+
+/// 仅创建时允许选择类型。所有者只从已认证的管理身份取得。
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateManagedApiKey {
+    #[serde(default)]
+    pub ownership: KeyOwnership,
+    #[serde(flatten)]
+    pub input: CreateApiKey,
+}
+
+async fn authorize_key_write(
+    principal: &AdminPrincipal,
+    authorizer: &dyn AdminAuthorizer,
+    id: Option<&str>,
+    project_id: &str,
+    ownership: KeyOwnership,
+) -> Result<(), AuthorizationDenied> {
+    if principal.user_id.trim().is_empty()
+        || principal
+            .project_scopes
+            .as_ref()
+            .is_some_and(|scopes| !scopes.iter().any(|p| p == project_id))
+    {
+        return Err(AuthorizationDenied::forbidden(
+            "forbidden",
+            "Project access required",
+        ));
+    }
+    let resource = AdminResourceRef {
+        kind: "api_key",
+        id,
+        project_id: Some(project_id),
+    };
+    authorizer
+        .authorize(principal, AdminAction::Write, &resource)
+        .await?;
+    authorize_ownership(principal, authorizer, &resource, ownership).await
+}
+
+async fn authorize_ownership(
+    principal: &AdminPrincipal,
+    authorizer: &dyn AdminAuthorizer,
+    resource: &AdminResourceRef<'_>,
+    ownership: KeyOwnership,
+) -> Result<(), AuthorizationDenied> {
+    if ownership == KeyOwnership::Shared {
+        authorizer
+            .authorize(principal, AdminAction::ManageSecurity, resource)
+            .await?;
+    }
+    Ok(())
+}
 
 impl AdminService {
+    /// 读取当前管理用户的跨项目 RPM，None 表示不限；无稳定身份或存储不可用时拒绝。
+    pub async fn user_rpm_limit(&self, principal: &AdminPrincipal) -> anyhow::Result<Option<i32>> {
+        anyhow::ensure!(
+            !principal.user_id.trim().is_empty(),
+            "User identity required"
+        );
+        self.api_keys_store()?
+            .user_rpm_limit(&principal.user_id)
+            .await
+    }
+
+    /// 只有全局安全管理员可修改自己的入口 RPM。正整数设置上限，None 恢复不限。
+    /// 认证、授权、输入检查失败时不写入；存储或通知失败向调用者返回错误。
+    pub async fn set_user_rpm_limit(
+        &self,
+        principal: &AdminPrincipal,
+        authorizer: &dyn AdminAuthorizer,
+        limit: Option<i32>,
+    ) -> anyhow::Result<()> {
+        if principal.user_id.trim().is_empty() || principal.project_scopes.is_some() {
+            return Err(AuthorizationDenied::forbidden(
+                "forbidden",
+                "Global security management required",
+            )
+            .into());
+        }
+        authorizer
+            .authorize(
+                principal,
+                AdminAction::ManageSecurity,
+                &AdminResourceRef::new("user_quota", Some(&principal.user_id)),
+            )
+            .await?;
+        let limit = validate_rpm_limit(limit)?;
+        // 与配置重载和其他写入串行，避免较早的解除操作清空新配置的窗口。
+        let _write = stravia_core::rpm::CONFIG_WRITE.lock().await;
+        self.api_keys_store()?
+            .set_user_rpm_limit(&principal.user_id, limit)
+            .await?;
+        if limit.is_none() {
+            self.gw
+                .principal_admission
+                .clear_user_window(&principal.user_id);
+        }
+        stravia_core::storage::bump_config_epoch(self.gw.storage.settings()).await?;
+        Ok(())
+    }
+
     // ── API Keys ──
 
     pub async fn list_api_keys(&self) -> anyhow::Result<Vec<ApiKeyWithBindings>> {
@@ -52,21 +175,44 @@ impl AdminService {
         self.scoped_api_key(id, None).await
     }
 
-    /// Create a key in the requested project. Reject conflicting ownership instead of falling back to the default.
+    /// 按当前身份在目标项目创建密钥。共享密钥另需该项目的安全管理权限；拒绝时不写入。
     pub async fn create_scoped_api_key(
         &self,
+        principal: &AdminPrincipal,
+        authorizer: &dyn AdminAuthorizer,
         scope: Option<&str>,
-        mut input: CreateApiKey,
+        CreateManagedApiKey {
+            ownership,
+            mut input,
+        }: CreateManagedApiKey,
     ) -> anyhow::Result<ApiKeyWithBindings> {
         if let Some(project_id) = scope.map(str::trim) {
             check_project_binding(project_id, input.project_id.as_deref())?;
             input.project_id = Some(project_id.to_owned());
         }
-        self.create_api_key(input).await
+        let project_id = self
+            .resolve_project_id_for_api_key(input.project_id.as_deref())
+            .await?;
+        authorize_key_write(principal, authorizer, None, &project_id, ownership).await?;
+        let owner = (ownership == KeyOwnership::Personal).then_some(principal.user_id.as_str());
+        self.create_key_for(project_id, owner, input).await
     }
 
-    /// Create globally, resolving omitted ownership to the default project.
+    /// 仅用于受信任的单管理员调用；创建默认项目或指定项目的个人密钥，失败时返回校验或存储错误。
     pub async fn create_api_key(&self, input: CreateApiKey) -> anyhow::Result<ApiKeyWithBindings> {
+        let project_id = self
+            .resolve_project_id_for_api_key(input.project_id.as_deref())
+            .await?;
+        self.create_key_for(project_id, Some(identity::SINGLE_ADMIN_USER_ID), input)
+            .await
+    }
+
+    async fn create_key_for(
+        &self,
+        project_id: String,
+        owner_user_id: Option<&str>,
+        input: CreateApiKey,
+    ) -> anyhow::Result<ApiKeyWithBindings> {
         let _save = stravia_core::rpm::CONFIG_WRITE.lock().await;
         let name = normalize_name(&input.name, "api key name")?;
         let key = normalize_api_key(input.key)?;
@@ -75,24 +221,24 @@ impl AdminService {
         }
         let rpm_limit = validate_rpm_limit(input.rpm_limit)?;
         let expires_at = normalize_api_key_expiry(input.expires_at)?;
-        let project_id = self
-            .resolve_project_id_for_api_key(input.project_id.as_deref())
-            .await?;
         self.ensure_api_key_name_unique(&project_id, None, &name)
             .await?;
         let result = self
             .api_keys_store()?
-            .create(stravia_core::db::models::CreateApiKey {
-                key,
-                name,
-                project_id: Some(project_id),
-                rpm_limit,
-                transparent_injection_enabled: input.transparent_injection_enabled,
-                history_recall_enabled: input.history_recall_enabled,
-                expires_at,
-                spend_limit: input.spend_limit,
-                spend_reset_policy: input.spend_reset_policy,
-            })
+            .create(
+                owner_user_id,
+                stravia_core::db::models::CreateApiKey {
+                    key,
+                    name,
+                    project_id: Some(project_id),
+                    rpm_limit,
+                    transparent_injection_enabled: input.transparent_injection_enabled,
+                    history_recall_enabled: input.history_recall_enabled,
+                    expires_at,
+                    spend_limit: input.spend_limit,
+                    spend_reset_policy: input.spend_reset_policy,
+                },
+            )
             .await?;
         self.gw.principal_admission.set_limit(&result.id, rpm_limit);
         stravia_core::storage::bump_config_epoch(self.gw.storage.settings()).await?;
@@ -105,12 +251,16 @@ impl AdminService {
         id: &str,
         input: UpdateApiKey,
     ) -> anyhow::Result<ApiKeyWithBindings> {
-        self.update_scoped_api_key(id, None, input).await
+        let _save = stravia_core::rpm::CONFIG_WRITE.lock().await;
+        let current = self.get_api_key(id).await?;
+        self.persist_key_update(current, input).await
     }
 
-    /// Check ownership under the same write lock as rebinding. Scoped edits cannot move a key.
+    /// 在同一写锁内校验来源和目标项目权限。项目工作台不能改绑，跨项目改绑自动撤销历史回看。
     pub async fn update_scoped_api_key(
         &self,
+        principal: &AdminPrincipal,
+        authorizer: &dyn AdminAuthorizer,
         id: &str,
         scope: Option<&str>,
         input: UpdateApiKey,
@@ -120,6 +270,30 @@ impl AdminService {
         if scope.is_some() {
             check_project_binding(&current.project_id, input.project_id.as_deref())?;
         }
+        let ownership = KeyOwnership::of(&current);
+        authorize_key_write(
+            principal,
+            authorizer,
+            Some(id),
+            &current.project_id,
+            ownership,
+        )
+        .await?;
+        if let Some(target) = input.project_id.as_deref().map(str::trim)
+            && target != current.project_id
+            && !target.is_empty()
+        {
+            authorize_key_write(principal, authorizer, Some(id), target, ownership).await?;
+        }
+        self.persist_key_update(current, input).await
+    }
+
+    async fn persist_key_update(
+        &self,
+        current: ApiKeyWithBindings,
+        input: UpdateApiKey,
+    ) -> anyhow::Result<ApiKeyWithBindings> {
+        let id = current.id.as_str();
         let name = normalize_name(&input.name.unwrap_or(current.name), "api key name")?;
         let key = match input.key {
             Some(value) => {
@@ -180,30 +354,54 @@ impl AdminService {
         Ok(result)
     }
 
-    /// Reset spend only for a key still owned by the requested project.
+    // 调用方持有 CONFIG_WRITE。控制台沿用原路由权限；CLI 的共享密钥额外要求项目安全管理权限。
+    async fn check_key_target(
+        &self,
+        id: &str,
+        scope: Option<&str>,
+        cli: Option<(&AdminPrincipal, &dyn AdminAuthorizer)>,
+    ) -> anyhow::Result<()> {
+        if scope.is_some() || cli.is_some() {
+            let current = self.scoped_api_key(id, scope).await?;
+            if let Some((principal, authorizer)) = cli {
+                let resource = AdminResourceRef {
+                    kind: "api_key",
+                    id: Some(id),
+                    project_id: Some(&current.project_id),
+                };
+                authorize_ownership(principal, authorizer, &resource, KeyOwnership::of(&current))
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 清零指定范围内的密钥消费。CLI 必须传入已认证主体与授权器；越界、拒绝或存储失败返回错误。
     pub async fn reset_scoped_api_key_spend(
         &self,
         id: &str,
         scope: Option<&str>,
+        cli: Option<(&AdminPrincipal, &dyn AdminAuthorizer)>,
     ) -> anyhow::Result<stravia_core::storage::traits::ApiKeySpend> {
         let _save = stravia_core::rpm::CONFIG_WRITE.lock().await;
-        if scope.is_some() {
-            self.scoped_api_key(id, scope).await?;
-        }
+        self.check_key_target(id, scope, cli).await?;
         self.reset_api_key_spend(id).await
     }
 
     /// Delete a key from the global management view.
     pub async fn delete_api_key(&self, id: &str) -> anyhow::Result<()> {
-        self.delete_scoped_api_key(id, None).await
+        self.delete_scoped_api_key(id, None, None).await
     }
 
-    /// Refuse to delete a key that moved out of the requested project.
-    pub async fn delete_scoped_api_key(&self, id: &str, scope: Option<&str>) -> anyhow::Result<()> {
+    /// 删除指定范围内的密钥。CLI 必须传入已认证主体与授权器；越界、拒绝或存储失败返回错误。
+    pub async fn delete_scoped_api_key(
+        &self,
+        id: &str,
+        scope: Option<&str>,
+        cli: Option<(&AdminPrincipal, &dyn AdminAuthorizer)>,
+    ) -> anyhow::Result<()> {
         let _save = stravia_core::rpm::CONFIG_WRITE.lock().await;
-        if scope.is_some() {
-            self.scoped_api_key(id, scope).await?;
-        }
+        self.check_key_target(id, scope, cli).await?;
         self.api_keys_store()?.delete(id).await?;
         self.gw.principal_admission.remove_principal(id);
         stravia_core::storage::bump_config_epoch(self.gw.storage.settings()).await?;

@@ -170,6 +170,8 @@ export interface WorkerStats {
 
 export interface ApiKeyStats {
   deleted: boolean
+  /** Stable personal billing identity; shared keys have no personal owner. */
+  owner_user_id: string | null
   api_key_id: string
   api_key_name: string
   request_count: number

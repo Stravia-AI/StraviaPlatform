@@ -679,6 +679,8 @@ test.describe('Server startup', () => {
           ['model_pinning', chinese ? '正在更新自定义供应商模型设置' : 'Updating customized provider model settings'],
           ['usage_backfill', chinese ? '正在更新用量记录' : 'Updating usage records'],
           ['project_key_usage', chinese ? '正在更新项目密钥用量' : 'Updating project key usage'],
+          ['api_key_ownership', chinese ? '正在更新密钥归属' : 'Updating API key ownership'],
+          ['schema_migrations', chinese ? '正在应用数据库更新' : 'Applying database updates'],
         ]) {
           progress.phase = phase
           progress.label = 'Backend fallback must not be displayed for a known phase'

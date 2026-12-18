@@ -73,7 +73,6 @@ image = { workspace = true }
 rama-http-types = { workspace = true }
 rcgen = { workspace = true }
 reqwest-websocket = { workspace = true }
-rmcp = { workspace = true }
 rustls = { workspace = true }
 sqlx = { workspace = true, features = ["sqlite-deserialize"] }
 tempfile = { workspace = true }

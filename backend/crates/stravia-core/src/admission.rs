@@ -9,9 +9,16 @@ use stravia_runtime_contract::Principal;
 
 const WINDOW: Duration = Duration::from_secs(60);
 
-/// 单实例 Principal RPM：检查与记录在同一锁内完成，结束或取消不返还额度。
+/// 单实例入口 RPM。用户与 Principal 各有独立窗口，结束或取消不返还额度。
 pub struct PrincipalAdmission {
     state: Mutex<HashMap<String, PrincipalWindow>>,
+    users: Mutex<HashMap<String, PrincipalWindow>>,
+}
+
+/// 已配置跨项目上限的个人所有者。仅用于限流，不替代推理 Principal。
+pub(crate) struct UserRpm<'a> {
+    pub id: &'a str,
+    pub limit: i32,
 }
 
 struct PrincipalWindow {
@@ -62,7 +69,13 @@ impl PrincipalAdmission {
     pub(crate) fn new() -> Self {
         Self {
             state: Mutex::new(HashMap::new()),
+            users: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// 仅在持久化解除上限后丢弃旧窗口；调整正数上限保留已经准入的记录。
+    pub fn clear_user_window(&self, user_id: &str) {
+        self.users.lock().remove(user_id);
     }
 
     pub fn set_limit(&self, principal_id: &str, rpm_limit: Option<i32>) {
@@ -103,7 +116,7 @@ impl PrincipalAdmission {
         }
         let mut state = self.state.lock();
         let window = state
-            .entry(principal.api_key_id().to_owned())
+            .entry(principal.api_key_id().unwrap().to_owned())
             .or_insert_with(|| PrincipalWindow {
                 limit: rpm_limit,
                 starts: VecDeque::new(),
@@ -116,7 +129,7 @@ impl PrincipalAdmission {
         Ok(())
     }
 
-    /// 原子校验并同时扣减 Project 与 Principal 两层 RPM 窗口；任一层超限时均不消耗另一层额度。
+    /// 所有适用层均通过后才记录同一个根请求。共享 Key 没有个人窗口。
     pub(crate) fn acquire_with_project(
         &self,
         project_admission: &ProjectAdmission,
@@ -124,49 +137,35 @@ impl PrincipalAdmission {
         project_rpm_limit: Option<i32>,
         principal: &Principal,
         principal_rpm_limit: Option<i32>,
+        user: Option<UserRpm<'_>>,
     ) -> Result<(), GatewayError> {
-        if project_rpm_limit.is_none() && principal_rpm_limit.is_none() {
+        if project_rpm_limit.is_none() && principal_rpm_limit.is_none() && user.is_none() {
             return Ok(());
         }
+        // 固定加锁顺序，在锁内采时保证并发请求按时间入队。
+        let mut projects = project_admission.state.lock();
+        let mut keys = self.state.lock();
+        let mut users = user.map(|user| (self.users.lock(), user));
         let now = Instant::now();
-        let mut project_state = project_admission.state.lock();
-        let mut principal_state = self.state.lock();
-
-        if project_rpm_limit.is_some() {
-            let window = project_state
-                .entry(project_id.to_owned())
-                .or_insert_with(|| PrincipalWindow {
-                    limit: project_rpm_limit,
-                    starts: VecDeque::new(),
-                });
-            window
-                .check(project_rpm_limit, now)
-                .map_err(|retry_after_secs| GatewayError::ProjectRpmExceeded {
-                    retry_after_secs,
-                })?;
-        }
-        if principal_rpm_limit.is_some() {
-            let window = principal_state
-                .entry(principal.api_key_id().to_owned())
-                .or_insert_with(|| PrincipalWindow {
-                    limit: principal_rpm_limit,
-                    starts: VecDeque::new(),
-                });
-            window
-                .check(principal_rpm_limit, now)
-                .map_err(|retry_after_secs| GatewayError::PrincipalRpmExceeded {
-                    retry_after_secs,
-                })?;
-        }
-
-        if project_rpm_limit.is_some()
-            && let Some(window) = project_state.get_mut(project_id)
-        {
-            window.starts.push_back(now);
-        }
-        if principal_rpm_limit.is_some()
-            && let Some(window) = principal_state.get_mut(principal.api_key_id())
-        {
+        let project = PrincipalWindow::checked(&mut projects, project_id, project_rpm_limit, now)
+            .map_err(|retry_after_secs| GatewayError::ProjectRpmExceeded {
+            retry_after_secs,
+        })?;
+        let key = match principal.api_key_id() {
+            Some(id) => PrincipalWindow::checked(&mut keys, id, principal_rpm_limit, now).map_err(
+                |retry_after_secs| GatewayError::PrincipalRpmExceeded { retry_after_secs },
+            )?,
+            None => None,
+        };
+        let owner = match &mut users {
+            Some((windows, user)) => {
+                PrincipalWindow::checked(windows, user.id, Some(user.limit), now).map_err(
+                    |retry_after_secs| GatewayError::UserRpmExceeded { retry_after_secs },
+                )?
+            }
+            None => None,
+        };
+        for window in [project, key, owner].into_iter().flatten() {
             window.starts.push_back(now);
         }
         Ok(())
@@ -174,6 +173,29 @@ impl PrincipalAdmission {
 }
 
 impl PrincipalWindow {
+    fn checked<'a>(
+        state: &'a mut HashMap<String, Self>,
+        id: &str,
+        limit: Option<i32>,
+        now: Instant,
+    ) -> Result<Option<&'a mut Self>, u64> {
+        if limit.is_none() {
+            return Ok(None);
+        }
+        if !state.contains_key(id) {
+            state.insert(
+                id.to_owned(),
+                Self {
+                    limit,
+                    starts: VecDeque::new(),
+                },
+            );
+        }
+        let window = state.get_mut(id).expect("window was just initialized");
+        window.check(limit, now)?;
+        Ok(Some(window))
+    }
+
     fn check(&mut self, effective_limit: Option<i32>, now: Instant) -> Result<(), u64> {
         let Some(limit) = effective_limit else {
             return Ok(());
@@ -210,7 +232,7 @@ mod tests {
     fn acquire_honors_dynamically_tightened_rpm_limit() {
         let admission = PrincipalAdmission::new();
         let principal = Principal::new("key-1");
-        admission.set_limit(principal.api_key_id(), Some(10));
+        admission.set_limit(principal.api_key_id().unwrap(), Some(10));
 
         admission.acquire(&principal, Some(1)).unwrap();
         let err = admission.acquire(&principal, Some(1)).unwrap_err();
@@ -230,6 +252,44 @@ mod tests {
         assert!(matches!(err, GatewayError::PrincipalRpmExceeded { .. }));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn user_rpm_releases_each_root_at_sixty_seconds_and_isolates_owners() {
+        let keys = PrincipalAdmission::new();
+        let projects = ProjectAdmission::new();
+        let admit = |owner: &str, project: &str, key: &str| {
+            keys.acquire_with_project(
+                &projects,
+                project,
+                None,
+                &Principal::new(key),
+                None,
+                Some(UserRpm {
+                    id: owner,
+                    limit: 2,
+                }),
+            )
+        };
+        admit("alice", "a", "a1").unwrap();
+        tokio::time::advance(Duration::from_secs(20)).await;
+        admit("alice", "b", "b1").unwrap();
+        admit("bob", "a", "a2").unwrap();
+        tokio::time::advance(Duration::from_millis(39_999)).await;
+        assert!(matches!(
+            admit("alice", "a", "a1"),
+            Err(GatewayError::UserRpmExceeded {
+                retry_after_secs: 1
+            })
+        ));
+        tokio::time::advance(Duration::from_millis(1)).await;
+        admit("alice", "b", "b1").unwrap();
+        assert!(matches!(
+            admit("alice", "a", "a1"),
+            Err(GatewayError::UserRpmExceeded {
+                retry_after_secs: 20
+            })
+        ));
+    }
+
     #[test]
     fn dual_acquire_enforces_both_layers_atomically() {
         let principal_admission = PrincipalAdmission::new();
@@ -239,23 +299,23 @@ mod tests {
 
         // Project limit = 2, key_a limit = 1, key_b limit = 5.
         principal_admission
-            .acquire_with_project(&project_admission, "proj-1", Some(2), &key_a, Some(1))
+            .acquire_with_project(&project_admission, "proj-1", Some(2), &key_a, Some(1), None)
             .unwrap();
 
         // Second call from key_a fails on Principal RPM and must NOT consume the 2nd project slot.
         let err = principal_admission
-            .acquire_with_project(&project_admission, "proj-1", Some(2), &key_a, Some(1))
+            .acquire_with_project(&project_admission, "proj-1", Some(2), &key_a, Some(1), None)
             .unwrap_err();
         assert!(matches!(err, GatewayError::PrincipalRpmExceeded { .. }));
 
         // key_b can still use the 2nd project slot.
         principal_admission
-            .acquire_with_project(&project_admission, "proj-1", Some(2), &key_b, Some(5))
+            .acquire_with_project(&project_admission, "proj-1", Some(2), &key_b, Some(5), None)
             .unwrap();
 
         // Third call from key_b fails on Project RPM.
         let err = principal_admission
-            .acquire_with_project(&project_admission, "proj-1", Some(2), &key_b, Some(5))
+            .acquire_with_project(&project_admission, "proj-1", Some(2), &key_b, Some(5), None)
             .unwrap_err();
         assert!(matches!(err, GatewayError::ProjectRpmExceeded { .. }));
     }

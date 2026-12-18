@@ -220,10 +220,7 @@ test('API Key editor keeps optional help in tooltips and required scope visible 
     // Access scope is required information and stays visible without hover.
     await expect(overlay.locator('#api-key-project')).toHaveText('Default project')
     await expect(
-      overlay.getByText(
-        'Automatically makes the selected features available to compatible model requests without changing client settings',
-        { exact: false },
-      ),
+      overlay.getByText(/selected features.*temporary upload credentials.*direct API key uploads/),
     ).toBeVisible()
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
   }

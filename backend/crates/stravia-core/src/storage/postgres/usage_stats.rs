@@ -449,7 +449,7 @@ ORDER BY request_count DESC, provider_id, model_key",
         let end_at = window.end_at.unwrap_or(i64::MAX);
         let scope = project_id.map(|id| format!("project_api_key:{id}"));
         let query = sqlx::query_as::<_, ApiKeyStats>(sqlx::AssertSqlSafe(format!(
-            "SELECT COALESCE(entity_id, '') AS api_key_id, MAX(label) AS api_key_name, NOT EXISTS (SELECT 1 FROM api_keys live WHERE live.id = b.entity_id) AS deleted, (COALESCE(SUM(request_count), 0))::BIGINT AS request_count,
+            "SELECT COALESCE(entity_id, '') AS api_key_id, MAX(label) AS api_key_name, (SELECT owner_user_id FROM personal_key_owners WHERE api_key_id = b.entity_id) AS owner_user_id, NOT EXISTS (SELECT 1 FROM api_keys live WHERE live.id = b.entity_id) AS deleted, (COALESCE(SUM(request_count), 0))::BIGINT AS request_count,
        CASE WHEN SUM(input_tokens_known) > 0 THEN (SUM(input_tokens_sum))::BIGINT END AS total_input_tokens,
        CASE WHEN SUM(output_tokens_known) > 0 THEN (SUM(output_tokens_sum))::BIGINT END AS total_output_tokens,
        CASE WHEN SUM(cache_read_tokens_known) > 0 THEN (SUM(cache_read_tokens_sum))::BIGINT END AS cache_read_tokens,
@@ -462,6 +462,27 @@ ORDER BY request_count DESC, provider_id, model_key",
         .bind(end_at)
         .bind(scope.as_deref().unwrap_or("api_key"));
         Ok(query.fetch_all(&self.pool).await?)
+    }
+
+    async fn stats_by_source(
+        &self,
+        window: crate::db::models::StatsWindow,
+        project_id: Option<&str>,
+    ) -> anyhow::Result<Vec<crate::db::models::UsageSourceStats>> {
+        window.validate()?;
+        let key = project_id.map(|id| format!("project_api_key:{id}"));
+        let cli = project_id.map(|id| format!("project_cli:{id}"));
+        Ok(
+            sqlx::query_as(sqlx::AssertSqlSafe(crate::storage::sql::usage_sources(
+                MONEY_TOTALS_COLUMNS,
+            )))
+            .bind(window.start_at.unwrap_or(i64::MIN))
+            .bind(window.end_at.unwrap_or(i64::MAX))
+            .bind(key.as_deref().unwrap_or("api_key"))
+            .bind(cli.as_deref().unwrap_or("cli"))
+            .fetch_all(&self.pool)
+            .await?,
+        )
     }
 
     async fn stats_by_project(&self, window: StatsWindow) -> anyhow::Result<Vec<ProjectStats>> {

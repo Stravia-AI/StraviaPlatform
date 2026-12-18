@@ -25,7 +25,7 @@ from tests.e2e.admin.test_observations import (
     _client_errors, _detail, _proxy, _route_interactions, _wait_for,
 )
 from tests.e2e.storage.test_usage_statistics import (  # noqa: F401
-    PNG, _run_sql, clear, stats, usage_env, usage_upstream,
+    PNG, _run_sql, clear, provider, stats, usage_env, usage_upstream,
 )
 
 pytestmark = [pytest.mark.e2e, pytest.mark.storage]
@@ -41,6 +41,32 @@ def admin(env: dict[str, Any], method: str, path: str, payload: Any = None) -> A
         assert body == {"ok": True}, body
         return None
     return body["data"]
+
+
+def test_user_spend_configuration_reset_and_currency(usage_env):
+    env = usage_env
+    path = "user-quota/spend"
+    before = admin(env, "GET", path)
+    assert before["spend_limit"] is None and before["spend"]["spent"] == "0"
+    policy = {"type": "interval_days", "days": 7, "first_reset_date": "2099-01-01",
+              "time": "00:15", "timezone": "Asia/Shanghai"}
+    updated = admin(env, "PUT", path, {"spend_limit": "5", "spend_reset_policy": policy})
+    assert updated["spend_available"] == "5"
+    assert updated["spend"]["next_reset_at"] == "2098-12-31T16:15:00Z"
+    for invalid in [{"spend_limit": "-1"}, {"spend_limit": None, "spend_reset_policy": policy},
+                    {"user_id": "other", "spend_limit": "1"}, {"rpm_limit": 1}]:
+        status, body = http_request("PUT", f"{env['admin']}/api/v1/{path}",
+                                    payload=invalid, headers=env["auth"])
+        assert 400 <= status < 500 or "error" in body
+        assert admin(env, "GET", path) == updated
+    admin(env, "PUT", "currency", {"symbol": "¥", "usd_rate": "7.2"})
+    admin(env, "PUT", "currency", {"symbol": "¥", "usd_rate": "8"})
+    assert admin(env, "GET", path)["spend_limit"] == "36"
+    reset = admin(env, "POST", f"{path}/reset")
+    assert reset["spend"]["reset_at"] and reset["spend_reset_policy"] == policy
+    assert reset["spend"]["next_reset_at"] == updated["spend"]["next_reset_at"]
+    unlimited = admin(env, "PUT", path, {"spend_limit": None})
+    assert unlimited["spend_available"] is None and unlimited["spend_reset_policy"] is None
 
 
 def test_first_currency_converts_limits_once_and_cannot_be_bypassed(usage_env):
@@ -177,6 +203,80 @@ def test_frozen_money_survives_rate_changes_reset_and_detail_deletion(usage_env)
     money(stats(env)["actual_cost"], "0.00045", 2)
 
 
+def test_user_spend_across_projects_and_independent_resets(usage_env):
+    env = usage_env
+    _, route, key = priced_route(env, "user-budget", spend_limit="0.04",
+                                billing={"mode": "per_call", "amount": "0.02", "currency": "usd"})
+    first = key["project_id"]
+    second = create_scoped_project(env["admin"], env["auth"], [route["id"]])
+    shared = admin(env, "POST", "api-keys", {"name": "shared", "ownership": "shared", "project_id": first})
+    other = admin(env, "POST", "api-keys", {"name": "other", "project_id": first})
+    user = "user-quota/spend"
+    policy = {"type": "monthly", "day": 1, "timezone": "UTC",
+              "time": f"{(time.gmtime().tm_hour + 12) % 24:02}:00"}
+    owner = admin(env, "PUT", user, {"spend_limit": "0.03", "spend_reset_policy": policy})["user_id"]
+    admin(env, "PUT", "user-quota/rpm", {"rpm_limit": 4})
+    key_path = f"api-keys/{key['id']}"
+    project = f"projects/{second}"
+    admin(env, "PUT", project, {"spend_limit": "0.02"})
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        pending = executor.submit(call, env, key, route, "blocked")
+        assert env["entered"].wait(10)
+        try:
+            admin(env, "PUT", key_path, {"project_id": second})
+            call(env, other, route)
+            wait_spent(env, other, "0.02")
+        finally:
+            env["release"].set()
+        pending.result(timeout=15)
+    wait_spent(env, key, "0.02")
+
+    def spent(path):
+        return admin(env, "GET", path)["spend"]["spent"]
+
+    def reject(subject):
+        status, body = _proxy(env, subject["key"], route["model_id"], [{"role": "user", "content": "over"}])
+        assert status == 429, body
+        return body["error"]
+
+    assert spent(user) == "0.04" and spent(project) == "0"
+    assert reject(key)["code"] == "user_spend_limit_reached"
+    assert reject(other)["code"] == "user_spend_limit_reached"
+    call(env, shared, route)
+    wait_spent(env, shared, "0.02")
+    assert spent(user) == "0.04" and spent(f"projects/{first}") == "0.06"
+    _run_sql(env, [("UPDATE user_spend SET next_reset_at=1", ())])
+    assert spent(user) == "0" and spent(key_path) == "0.02"
+    call(env, key, route)
+    wait_spent(env, key, "0.04")
+    assert spent(user) == spent(project) == "0.02"
+    reject(key)
+    admin(env, "POST", f"{project}/spend/reset")
+    assert spent(user) == "0.02" and spent(key_path) == "0.04"
+    assert reject(key)["code"] == "api_key_spend_limit_reached"
+    admin(env, "POST", f"{key_path}/spend/reset")
+    assert spent(user) == "0.02" and spent(project) == "0"
+    call(env, key, route)
+    wait_spent(env, key, "0.02")
+    assert spent(user) == "0.04"
+    admin(env, "POST", f"{user}/reset")
+    assert spent(user) == "0" and spent(project) == spent(key_path) == "0.02"
+    assert reject(key)["type"] == "STRAVIA_PROJECT_SPEND_LIMIT"
+    # 只有四次个人根请求占用了 RPM；共享请求与消费拒绝不计，重置消费不清空窗口。
+    assert reject(other)["type"] == "STRAVIA_USER_RPM_LIMIT"
+    admin(env, "DELETE", key_path)
+    clear(env)
+    keys = {r["api_key_id"]: r for r in stats(env, "api-keys")}
+    assert keys[key["id"]]["owner_user_id"] == keys[other["id"]]["owner_user_id"] == owner
+    assert keys[shared["id"]]["owner_user_id"] is None
+    money(keys[shared["id"]]["billing"], "0.02", 1)
+    money(keys[key["id"]]["billing"], "0.06", 3)
+    projects = {r["project_id"]: r for r in stats(env, "projects")}
+    money(projects[first]["billing"], "0.06", 3)
+    money(projects[second]["billing"], "0.04", 2)
+    money(stats(env)["billing"], "0.10", 5)
+
+
 def test_spend_limit_rejects_every_protocol_without_rpm_or_retry_after(usage_env):
     env = usage_env
     _, route, key = priced_route(env, "spend-admission", spend_limit="0.02", rpm_limit=2,
@@ -202,27 +302,13 @@ def test_spend_limit_rejects_every_protocol_without_rpm_or_retry_after(usage_env
         if kind == "insufficient_quota":
             assert error["code"] == "api_key_spend_limit_reached"
 
-    status, headers, raw = http_bytes("POST", env["proxy"] + "/mcp", {
-        "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
-            "name": "StraviaRead", "arguments": {"path": "stravia://artifacts/nonexistent"},
-            "_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
-                      "io.modelcontextprotocol/clientCapabilities": {}},
-        },
-    }, {"authorization": f"Bearer {key['key']}", "accept": "application/json, text/event-stream",
-        "MCP-Protocol-Version": "2026-07-28", "Mcp-Method": "tools/call", "Mcp-Name": "StraviaRead"})
-    assert status == 429, (status, raw)
-    assert "retry-after" not in headers
-    error = json.loads(raw)["error"]
-    assert error["type"] == "STRAVIA_SPEND_LIMIT", error
-    assert error["code"] == 429, error
-
     def rejected():
         rows = _client_errors(env, type="rejected")["items"]
-        return rows if len(rows) == 5 else None
+        return rows if len(rows) == len(protocols) else None
     rejections = _wait_for("spend-limit rejected request records", rejected)
     assert all(row["error"]["code"] == "spend_limit" for row in rejections)
 
-    # Four protocol rejections and MCP must not consume the second RPM slot.
+    # Protocol rejections must not consume the second RPM slot.
     raised = admin(env, "PUT", f"api-keys/{key['id']}", {"spend_limit": "0.04"})
     assert raised["is_enabled"] is True
     call(env, key, route, "after-raise")
@@ -563,6 +649,7 @@ def test_deleted_key_does_not_abort_inflight_money_observation(usage_env):
         rows = stats(env, "api-keys")
         return next((row for row in rows if row["api_key_id"] == key["id"] and row["billing"]["known_count"] == 1), None)
     row = _wait_for("deleted key retained charge", completed_charge)
+    assert admin(env, "GET", "user-quota/spend")["spend"]["spent"] == "0.02"
     assert row["deleted"] is True
     money(row["billing"], "0.02", 1)
     money(stats(env)["actual_cost"], "0.00003", 1)
@@ -606,13 +693,43 @@ def test_spend_read_failure_fails_closed_before_upstream(usage_env):
     finally:
         _run_sql(env, [("ALTER TABLE unavailable_test_spend RENAME TO api_key_spend", ())])
     assert stats(env)["upstream_request_count"] == 0
+    admin(env, "PUT", "user-quota/spend", {"spend_limit": "1"})
+    _run_sql(env, [("ALTER TABLE user_spend RENAME TO unavailable_test_spend", ())])
+    try:
+        status, _ = _proxy(env, key["key"], route["model_id"], [{"role": "user", "content": "must-not-run"}])
+        assert status >= 500
+    finally:
+        _run_sql(env, [("ALTER TABLE unavailable_test_spend RENAME TO user_spend", ())])
+    assert stats(env)["upstream_request_count"] == 0
     call(env, key, route)
     wait_spent(env, key, "0.02")
 
 
-def test_mcp_internal_model_uses_called_route_billing_and_root_key(usage_env):
+def key_reader(env, key, route_ids=(), *, explicit=True):
+    """通过真实模型轮次以 Key 使用 StraviaRead；仅控制回环上游发出的工具调用。"""
+    pid = provider(env, "key-reader", env["mock"])
+    parent = admin(env, "POST", "models", {
+        "model_id": "key-reader", "purpose": "inference",
+        "targets": [{"backend_kind": "provider", "provider_id": pid, "model": "gpt-4o-mini"}],
+    })
+    admin(env, "PUT", "projects/" + key["project_id"], {"model_ids": [*route_ids, parent["id"]]})
+
+    def read(path):
+        extra = {} if not explicit else {"tools": [{"type": "function", "function": {
+            "name": "StraviaRead", "parameters": {"type": "object"},
+        }}]}
+        status, response = _proxy(env, key["key"], parent["model_id"], [
+            {"role": "user", "content": "key-read " + path},
+        ], body_extra=extra)
+        assert status == 200, response
+        return response["choices"][0]["message"]["content"]
+
+    return read
+
+
+def test_injected_internal_model_uses_called_route_billing_and_root_key(usage_env):
     env = usage_env
-    _, route, key = priced_route(env, "mcp-media-billing", input_modalities=("text", "image"),
+    _, route, key = priced_route(env, "injected-media-billing", input_modalities=("text", "image"),
                                 billing={"mode": "per_call", "amount": "0.03", "currency": "usd"})
     admin(env, "PUT", "media-understanding/image", {
         "enabled": True, "model_id": route["id"], "thinking_level": "medium",
@@ -624,24 +741,51 @@ def test_mcp_internal_model_uses_called_route_billing_and_root_key(usage_env):
     image = base64.b64decode(PNG)
     status, artifact = upload_artifact(env["proxy"], auth, image, "image/png")
     assert status == 201, artifact
-    status, result = http_request("POST", env["proxy"] + "/mcp", {
-        "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
-            "name": "StraviaRead", "arguments": {"path": artifact["path"]},
-            "_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
-                      "io.modelcontextprotocol/clientCapabilities": {}},
-        },
-    }, {**auth, "Accept": "application/json, text/event-stream", "MCP-Protocol-Version": "2026-07-28",
-        "Mcp-Method": "tools/call", "Mcp-Name": "StraviaRead"}, timeout=60)
-    assert status == 200, result
-    assert not result["result"]["isError"], result
+    reader = key_reader(env, key, [route["id"]], explicit=False)
+    result = json.loads(reader(artifact["path"]))
+    assert result["report"]["artifacts"] == [{"path": artifact["path"]}], result
     wait_spent(env, key, "0.03")
+    assert admin(env, "GET", "user-quota/spend")["spend"]["spent"] == "0.03"
     rows = stats(env, "api-keys")
     assert [row["api_key_id"] for row in rows] == [key["id"]]
     money(rows[0]["billing"], "0.03", 1)
-    route_stats = stats(env, "models")[0]
-    assert route_stats["model_id"] == route["id"]
+    route_stats, = [row for row in stats(env, "models") if row["model_id"] == route["id"]]
     money(route_stats["cost"], "0.00003", 1)
     money(route_stats["billing"], "0.03", 1)
+
+
+def test_user_spend_survives_restart_without_replaying_history(usage_env, stravia_binary: Path):
+    env = usage_env
+    _, route, key = priced_route(env, "restart-budget",
+                                 billing={"mode": "per_call", "amount": "0.02", "currency": "usd"})
+    path = "user-quota/spend"
+    call(env, key, route)
+    wait_spent(env, key, "0.02")
+    admin(env, "POST", f"{path}/reset")
+    admin(env, "PUT", path, {"spend_limit": "0.02"})
+    call(env, key, route)
+    wait_spent(env, key, "0.04")
+    before = admin(env, "GET", path)
+    assert before["spend"]["spent"] == "0.02"
+    stop_stravia_server(env["process"], [])
+    base = f"http://127.0.0.1:{find_free_port()}"
+    args = ["--data-dir", str(env["data_dir"]), "--host", "127.0.0.1", "--port", base.rsplit(":", 1)[1],
+            *env["storage_runtime"]["server_args"](env["backend"])]
+    process, logs = start_stravia_server(stravia_binary=stravia_binary, args=args)
+    try:
+        wait_until_ready(base + "/readyz")
+        session = WebSession(base)
+        status, _ = session.request("POST", "/api/v1/auth/login", {
+            "username": "admin", "password": "correct horse battery staple",
+        })
+        assert status == 200
+        restarted = {**env, "admin": base, "proxy": base, "auth": session.auth_headers()}
+        assert admin(restarted, "GET", path) == before
+        status, body = _proxy(restarted, key["key"], route["model_id"], [{"role": "user", "content": "over"}])
+        assert status == 429 and body["error"]["code"] == "user_spend_limit_reached"
+        money(stats(restarted)["billing"], "0.04", 2)
+    finally:
+        stop_stravia_server(process, logs)
 
 
 def test_crash_during_priced_attempt_records_unknown_cost_without_charge(

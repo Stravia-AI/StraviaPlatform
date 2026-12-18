@@ -1203,6 +1203,24 @@ describe('Stravia desktop smoke', () => {
     }
   })
 
+  it('removes an existing personal RPM limit through native authenticated settings', async () => {
+    const port = (await browser.tauri.execute(({ core }) => core.invoke('get_server_port'))) as number
+    const path = '/user-quota/rpm'
+    expect((await fetch(`http://127.0.0.1:${port}/api/v1${path}`)).status).toBe(401)
+    const original = await adminRequest(port, path)
+    try {
+      await adminRequest(port, path, { method: 'PUT', body: JSON.stringify({ rpm_limit: 31 }) })
+      await openSettingsGroup('general')
+      await expect($('#user-limits')).toHaveText(expect.stringContaining('31 RPM'))
+      await $('#user-limits button[aria-label="Remove personal RPM limit"]').click()
+      await $('[role="alertdialog"] button[data-slot="alert-dialog-action"]').click()
+      await expect($('#user-limits')).not.toExist()
+      expect(await adminRequest(port, path)).toEqual({ rpm_limit: null })
+    } finally {
+      await adminRequest(port, path, { method: 'PUT', body: JSON.stringify(original) })
+    }
+  })
+
   it('persists the complete client address through native authenticated settings without weakening access checks', async () => {
     await browser.execute(() => {
       localStorage.setItem('stravia-locale', 'en-US')

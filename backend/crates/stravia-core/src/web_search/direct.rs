@@ -1,4 +1,4 @@
-//! Synchronous Search Report delivery, independent of MCP and inference tools.
+//! Synchronous Search Report delivery, independent of CLI and inference tools.
 
 use std::sync::{Arc, LazyLock};
 
@@ -145,7 +145,7 @@ pub(crate) async fn admit(
     auth: AuthenticatedPrincipal,
     request: PublicSearchRequest,
 ) -> Result<AdmittedSearch, GatewayError> {
-    let key_id = auth.principal.api_key_id();
+    let key_id = auth.principal.api_key_id().expect("authenticated API key");
     let capability = PolicyCapability::WebSearch;
     let policy = gateway
         .policy_resolver
@@ -181,14 +181,17 @@ pub(crate) async fn admit(
         .ok_or_else(unavailable)?;
     ingress.set_model(route.model_id.as_str());
     gateway
-        .check_dual_spend_limits(
+        .check_spend_limits(
+            auth.owner_user_id.as_deref(),
             &auth.project_id,
             auth.project_spend_limit_nanos,
             key_id,
             policy.tighten_spend_limit(auth.spend_limit_nanos),
         )
         .await?;
-    gateway.acquire_dual_rpm(
+    gateway.acquire_root_rpm(
+        auth.owner_user_id.as_deref(),
+        auth.user_rpm_limit,
         &auth.project_id,
         auth.project_rpm_limit,
         &auth.principal,
@@ -217,8 +220,17 @@ pub(crate) async fn search(
     let observer = ingress.admit(
         RunStart {
             id: ctx.request_id.clone(),
-            principal: auth.principal.api_key_id().into(),
-            api_key_id: Some(auth.principal.api_key_id().into()),
+            principal: auth
+                .principal
+                .api_key_id()
+                .expect("authenticated API key")
+                .into(),
+            api_key_id: Some(
+                auth.principal
+                    .api_key_id()
+                    .expect("authenticated API key")
+                    .into(),
+            ),
             api_key_name: Some(auth.api_key_name),
             route_id: route.id.to_string(),
             model_display_name: route.display_name,

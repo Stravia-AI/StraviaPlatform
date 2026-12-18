@@ -274,6 +274,42 @@ test('a global template change updates inheriting projects without touching proj
   })
 })
 
+test('general settings only offer removal of existing personal limits', async ({ page, management }) => {
+  const section = page.locator('#user-limits')
+  const spend = '/user-quota/spend'
+  const rpm = '/user-quota/rpm'
+  await Promise.all([
+    page.waitForResponse((response) => response.url().endsWith(spend) && response.ok()),
+    page.waitForResponse((response) => response.url().endsWith(rpm) && response.ok()),
+    page.goto(management.origin + '/admin/settings?view=general'),
+  ])
+  await expect(page.locator('#currency')).toBeVisible()
+  await expect(section).toHaveCount(0)
+  await expect(page.getByText(/^(User quota|Personal request rate)$/)).toHaveCount(0)
+
+  await api(page, rpm, 'PUT', { rpm_limit: 27 })
+  await api(page, spend, 'PUT', { spend_limit: '0.75' })
+  await page.reload()
+  await expect(section).toContainText('27 RPM')
+  await expect(section).toContainText('$0.75')
+  await expect(section.getByRole('button', { name: /^Remove personal/ })).toHaveCount(2)
+  await expect(section.getByRole('button', { name: /^(Edit|Reset)/ })).toHaveCount(0)
+  await section.getByRole('button', { name: 'Remove personal RPM limit' }).click()
+  const dialog = page.getByRole('alertdialog')
+  await dialog.getByRole('button', { name: 'Cancel' }).click()
+  expect(await api(page, rpm)).toEqual({ rpm_limit: 27 })
+
+  await page.evaluate(() => localStorage.setItem('stravia-locale', 'zh-CN'))
+  await page.setViewportSize({ width: 390, height: 780 })
+  await page.reload()
+  await section.getByRole('button', { name: '解除个人 RPM 上限' }).click()
+  await dialog.getByRole('button', { name: '解除限制' }).click()
+  await expect(section).not.toContainText('27 RPM')
+  expect(await api(page, rpm)).toEqual({ rpm_limit: null })
+  await expect(section).toContainText('$0.75')
+  expect(await api(page, spend)).toMatchObject({ spend_limit: '0.75' })
+})
+
 test('real management persists root and destination RPM limits and queue settings in both locales', async ({
   page,
   management,

@@ -6,7 +6,8 @@ use crate::pricing::{Amount, CostBasis, CustomCurrency};
 use crate::storage::money;
 use crate::storage::spend::{Owner, SpendChange, postgres as spends};
 use crate::storage::traits::{
-    ApiKeySpend, MoneyStore, NewProviderCostPlan, ProjectSpend, ProviderCostPlan,
+    ApiKeySpend, MoneyStore, NewProviderCostPlan, ProjectSpend, ProviderCostPlan, UserSpend,
+    UserSpendChange,
 };
 
 const CURRENCY_WRITE_LOCK: i64 = 0x0053_5452_4156_4941;
@@ -138,6 +139,7 @@ impl MoneyStore for PostgresStorage {
                         .execute(&mut *tx)
                         .await?;
                 }
+                spends::convert_user_limits(&mut tx, &currency).await?;
                 currency
             }
         };
@@ -260,6 +262,26 @@ impl MoneyStore for PostgresStorage {
             price_currency: currency,
             created_at,
         })
+    }
+
+    async fn user_spend(&self, user_id: &str) -> anyhow::Result<UserSpend> {
+        spends::get_user(&self.pool, user_id).await
+    }
+
+    async fn change_user_spend(
+        &self,
+        user_id: &str,
+        change: UserSpendChange,
+    ) -> anyhow::Result<UserSpend> {
+        let mut tx = self.pool.begin_write().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock_shared($1)")
+            .bind(CURRENCY_WRITE_LOCK)
+            .execute(&mut *tx)
+            .await?;
+        lock_spend_change(&mut tx).await?;
+        let row = spends::change_user(&mut tx, user_id, change).await?;
+        tx.commit().await?;
+        Ok(row)
     }
 
     async fn api_key_spend(&self, api_key_id: &str) -> anyhow::Result<ApiKeySpend> {

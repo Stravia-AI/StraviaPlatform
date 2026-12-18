@@ -1,4 +1,5 @@
-import { execFile } from 'node:child_process'
+import { ChildProcess, execFile } from 'node:child_process'
+import { subscribe, unsubscribe } from 'node:diagnostics_channel'
 import { rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
@@ -7,10 +8,29 @@ import TauriWorkerService, { launcher as TauriLauncher } from '@wdio/tauri-servi
 
 export default TauriWorkerService
 
+// 内嵌驱动由 WDIO launcher 启动，重启用例在另一个 worker 中运行。
+// 只传递本次实际启动的 Desktop PID，不依赖 WDIO 私有进程表或按进程名查找。
+function trackDesktop(message: unknown) {
+  if (!message || typeof message !== 'object' || !('process' in message)) return
+  const child = message.process
+  if (!(child instanceof ChildProcess)) return
+  child.once('spawn', () => {
+    if (child.spawnfile === process.env.STRAVIA_DESKTOP_E2E_BINARY && child.pid) {
+      process.env.STRAVIA_DESKTOP_E2E_PID = String(child.pid)
+    }
+  })
+}
+
 // WDIO runs user onComplete hooks BEFORE launcher teardown. Directory cleanup
 // belongs here, after the service has deleted sessions and stopped its drivers.
 export class launcher extends TauriLauncher {
+  override async onPrepare(...args: Parameters<TauriLauncher['onPrepare']>) {
+    subscribe('child_process', trackDesktop)
+    await super.onPrepare(...args)
+  }
+
   override async onComplete(...args: Parameters<TauriLauncher['onComplete']>) {
+    unsubscribe('child_process', trackDesktop)
     await super.onComplete(...args)
     const runRoot = process.env.STRAVIA_DESKTOP_E2E_RUN_ROOT
     if (!runRoot) return

@@ -558,7 +558,7 @@ jobs:
   # in one container to reuse stravia-core, target/release, sccache, and WebUI dist.
   # Linux arm64 server runs in its own parallel job (`build-linux-arm64-server`) to shorten critical path.
   build-linux-x64:
-    name: Linux builds (x64 server + x64 desktop)
+    name: Linux builds (x64 server + desktop + CLI)
     needs:
       - prepare
       - build-shared-assets
@@ -652,6 +652,23 @@ jobs:
         env:
           CARGO_CACHE_HIT: ${{ steps.cargo-cache.outputs.cache-hit }}
         run: bash .github/scripts/prepare_cargo_deps.sh
+
+      - name: Build, package and run Linux x86_64 CLI
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          cargo build --locked -p stravia-cli --release --target x86_64-unknown-linux-gnu
+          python3 .github/scripts/package_cli.py pack --target x86_64-unknown-linux-gnu --version "${VERSION}"
+          python3 .github/scripts/package_cli.py smoke --target x86_64-unknown-linux-gnu --version "${VERSION}"
+
+      - name: Upload Linux x86_64 CLI asset
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: cli-linux-x86_64-gnu
+          path: target/cli-dist/*
+          if-no-files-found: error
+          retention-days: 7
 
       - name: Build & package Linux x86_64 server
         env:
@@ -764,7 +781,7 @@ jobs:
           key: sccache-linux-x64-release-${{ hashFiles('Cargo.lock', '.cargo/config.toml', 'rust-toolchain.toml') }}-${{ github.run_id }}
 
   build-linux-arm64-server:
-    name: Linux server cross-build (aarch64)
+    name: Linux server + CLI cross-build (aarch64)
     needs:
       - prepare
       - build-shared-assets
@@ -838,7 +855,7 @@ jobs:
           CARGO_CACHE_HIT: ${{ steps.cargo-cache.outputs.cache-hit }}
         run: bash .github/scripts/prepare_cargo_deps.sh
 
-      - name: Build & package Linux aarch64 server (cross)
+      - name: Build & package Linux aarch64 server and CLI (cross)
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
@@ -847,6 +864,8 @@ jobs:
           AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
         run: |
           set -euo pipefail
+          cargo build --locked -p stravia-cli --release --target aarch64-unknown-linux-gnu
+          python3 .github/scripts/package_cli.py pack --target aarch64-unknown-linux-gnu --version "${VERSION}"
           cargo build --locked -p stravia-server --release --target aarch64-unknown-linux-gnu
           asset="stravia-server-v${VERSION}-linux-aarch64-gnu"
           mkdir -p "package/${asset}" dist-server-arm64
@@ -857,6 +876,14 @@ jobs:
           else
             tar -C package -czf "dist-server-arm64/${asset}.tar.gz" "${asset}"
           fi
+
+      - name: Upload Linux aarch64 CLI asset
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: cli-linux-aarch64-gnu
+          path: target/cli-dist/*
+          if-no-files-found: error
+          retention-days: 7
 
       - name: Upload Linux aarch64 server asset
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
@@ -909,7 +936,7 @@ jobs:
   # Combined Windows MSVC cross-build per arch: compiles server + desktop NSIS in one container
   # sharing cargo-xwin SDK, target/<triple>/release/, sccache, and prebuilt WebUI dist.
   build-windows:
-    name: Windows builds (${{ matrix.suffix }} server + desktop)
+    name: Windows builds (${{ matrix.suffix }} server + desktop + CLI)
     needs:
       - prepare
       - build-shared-assets
@@ -1019,7 +1046,7 @@ jobs:
           CARGO_CACHE_HIT: ${{ steps.cargo-cache.outputs.cache-hit }}
         run: bash .github/scripts/prepare_cargo_deps.sh
 
-      - name: Build & package Windows server + desktop NSIS (shared target/)
+      - name: Build & package Windows CLI + server + desktop NSIS (shared target/)
         shell: bash
         env:
           TARGET_TRIPLE: ${{ matrix.target }}
@@ -1040,6 +1067,16 @@ jobs:
             chmod +x "${shim_dir}/clang"
             export PATH="${shim_dir}:${PATH}"
           fi
+
+          # 独立 CLI 不经 NSIS 安装，不能依赖用户已安装 Visual C++ Redistributable。
+          RUSTFLAGS="-C link-arg=/OPT:REF -C link-arg=/OPT:ICF -C target-feature=+crt-static" \
+            cargo xwin build --locked -p stravia-cli --release --target "${TARGET_TRIPLE}"
+          imports="$(llvm-readobj --coff-imports "target/${TARGET_TRIPLE}/release/stravia.exe")"
+          if grep -Eiq 'Name: (vcruntime|msvcp)[0-9]' <<<"${imports}"; then
+            echo "Unexpected Visual C++ runtime dependency in ${TARGET_TRIPLE} CLI" >&2
+            exit 1
+          fi
+          python3 .github/scripts/package_cli.py pack --target "${TARGET_TRIPLE}" --version "${VERSION}"
 
           cargo xwin build --locked -p stravia-server --release --target "${TARGET_TRIPLE}"
           server_asset="stravia-server-v${VERSION}-${SUFFIX}"
@@ -1066,6 +1103,14 @@ jobs:
           desktop_asset="stravia-desktop-v${VERSION}-${SUFFIX}-setup.exe"
           cp "${bundles[0]}" "dist-desktop/${desktop_asset}"
           cp "${bundles[0]}.sig" "dist-desktop/${desktop_asset}.sig"
+
+      - name: Upload Windows CLI asset
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: cli-${{ matrix.suffix }}
+          path: target/cli-dist/*
+          if-no-files-found: error
+          retention-days: 7
 
       - name: Upload Windows server asset
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
@@ -1408,7 +1453,7 @@ jobs:
           key: sccache-linux-arm64-${{ hashFiles('Cargo.lock', '.cargo/config.toml', 'rust-toolchain.toml') }}-${{ github.run_id }}
 
   build-macos-cross:
-    name: Desktop cross-build (${{ matrix.suffix }}, osxcross)
+    name: Desktop + CLI cross-build (${{ matrix.suffix }}, osxcross)
     needs:
       - prepare
       - build-shared-assets
@@ -1519,6 +1564,22 @@ jobs:
         env:
           CARGO_CACHE_HIT: ${{ steps.cargo-cache.outputs.cache-hit }}
         run: bash .github/scripts/prepare_cargo_deps.sh
+
+      - name: Cross-compile and package macOS CLI via osxcross
+        env:
+          CMAKE_TOOLCHAIN_FILE: ${{ github.workspace }}/${{ matrix.cmake_file }}
+        run: |
+          set -euo pipefail
+          cargo build --locked -p stravia-cli --release --target ${{ matrix.target }}
+          python3 .github/scripts/package_cli.py pack --target ${{ matrix.target }} --version "${{ needs.prepare.outputs.version }}"
+
+      - name: Upload macOS CLI asset
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: cli-${{ matrix.suffix }}
+          path: target/cli-dist/*
+          if-no-files-found: error
+          retention-days: 7
 
       - name: Cross-compile macOS desktop binary via osxcross
         env:
@@ -1649,6 +1710,45 @@ jobs:
     steps:
       - name: Checkout manifest generator
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Download CLI linux-x86_64-gnu
+        uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
+        with:
+          name: cli-linux-x86_64-gnu
+          path: release-assets
+
+      - name: Download CLI linux-aarch64-gnu
+        uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
+        with:
+          name: cli-linux-aarch64-gnu
+          path: release-assets
+
+      - name: Download CLI windows-x86_64
+        uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
+        with:
+          name: cli-windows-x86_64
+          path: release-assets
+
+      - name: Download CLI windows-aarch64
+        uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
+        with:
+          name: cli-windows-aarch64
+          path: release-assets
+
+      - name: Download CLI darwin-x86_64
+        uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
+        with:
+          name: cli-darwin-x86_64
+          path: release-assets
+
+      - name: Download CLI darwin-aarch64
+        uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
+        with:
+          name: cli-darwin-aarch64
+          path: release-assets
+
+      - name: Check all six CLI archives before checksumming
+        run: python3 .github/scripts/package_cli.py check --version "${{ needs.prepare.outputs.version }}" --output-dir release-assets
 
       - name: Download server linux-x86_64-gnu
         uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4

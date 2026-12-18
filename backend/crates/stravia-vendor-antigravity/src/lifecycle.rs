@@ -333,6 +333,8 @@ impl Input {
             }
         }
         let history_steps_hint = step_count.saturating_sub(1);
+        let google = model.is_some_and(crate::selector::google);
+        let anthropic = model.is_some_and(crate::selector::anthropic);
         Ok(Self {
             cascade,
             window,
@@ -345,15 +347,13 @@ impl Input {
             history_has_prior_turns,
             history_steps_hint,
             result_counts,
-            api_known: api.is_some_and(|v| v.as_i64().is_some() || v.as_str().is_some()),
-            claude: api.is_some_and(|v| {
-                v.as_i64() == Some(26) || v.as_str() == Some("API_PROVIDER_ANTHROPIC_VERTEX")
-            }) || model.is_some_and(|v| {
-                v.as_i64() == Some(3) || v.as_str() == Some("MODEL_PROVIDER_ANTHROPIC")
-            }),
-            google: model.is_some_and(|v| {
-                v.as_i64() == Some(4) || v.as_str() == Some("MODEL_PROVIDER_GOOGLE")
-            }),
+            api_known: api.is_some_and(|v| v.as_i64().is_some() || v.as_str().is_some())
+                || (provider.channel == crate::BUSINESS_CHANNEL && (google || anthropic)),
+            claude: anthropic
+                || api.is_some_and(|v| {
+                    v.as_i64() == Some(26) || v.as_str() == Some("API_PROVIDER_ANTHROPIC_VERTEX")
+                }),
+            google,
         })
     }
 }

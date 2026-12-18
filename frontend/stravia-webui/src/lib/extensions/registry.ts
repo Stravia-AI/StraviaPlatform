@@ -11,7 +11,6 @@ export const API_KEY_TOOL_POLICIES_SLOT = 'api-key:tool-policies' as const
 
 export type WebUiExtensionSlotName =
   | 'shell:top'
-  | 'api-key:mcp-policy'
   | typeof WEB_SEARCH_FETCH_EXTENSIONS_SLOT
   | typeof WORKER_DETAIL_TABS_SLOT
   | typeof PROJECT_DETAIL_TABS_SLOT
@@ -36,7 +35,6 @@ export interface ProjectDetailTabSlotProps {
 
 export interface ApiKeyToolPoliciesSlotProps {
   apiKeyId: string | null
-  mcpAccessEnabled: boolean
   transparentInjectionEnabled: boolean
   capabilities: readonly string[]
 }

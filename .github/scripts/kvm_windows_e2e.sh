@@ -8,7 +8,7 @@
 #       * AutoLogon into interactive desktop Session 1 (1920x1080)
 #       * WebView2 Standalone Runtime, OpenSSH Server (dynamic STRAVIA_SEED key sync),
 #         Node.js 24, Bun 1.4.5, uv, standalone Python 3.12
-#   - Cross-compiled `stravia-desktop.exe` (debug + desktop-e2e feature) and
+#   - Cross-compiled `stravia-desktop.exe` (debug + desktop-e2e feature), `stravia.exe` and
 #     `target/vendor-test-fixtures/` already built on the Linux host.
 #
 # Key environment options:
@@ -377,6 +377,14 @@ if [[ "${WINDOWS_WARM_CACHE_ONLY}" != "1" ]]; then
     "${DESKTOP_EXE}"
     target/vendor-test-fixtures
   )
+  if [[ ",${WINDOWS_SUITES}," == *",desktop,"* ]]; then
+    cli_exe="$(dirname "${DESKTOP_EXE}")/stravia.exe"
+    if [[ ! -f "${REPO_ROOT}/${cli_exe}" ]]; then
+      echo "ERROR: Cross-compiled CLI binary not found: ${cli_exe}" >&2
+      exit 1
+    fi
+    TAR_ITEMS+=("${cli_exe}")
+  fi
   if [[ ",${WINDOWS_SUITES}," == *",storage-failures,"* ]]; then
     TAR_ITEMS+=(
       "${HARNESS_EXE}"

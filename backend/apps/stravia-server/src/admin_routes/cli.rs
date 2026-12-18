@@ -1,0 +1,166 @@
+//! 浏览器批准受 require_admin（会话、Origin、CSRF 和权限）保护；CLI 请求不读取 Cookie。
+use crate::{
+    admin_entry::RequestOrigin,
+    http_auth::{bearer_token, clear_root_access_cookie},
+};
+use axum::{
+    Extension, Form, Json, Router,
+    extract::{Path, State},
+    http::{StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::{delete, post},
+};
+use axum::{extract::Query, http::HeaderMap, routing::get};
+use serde::Deserialize;
+use serde_json::json;
+use stravia_admin::identity::{
+    AdminPrincipal,
+    cli::{AuthorizationRequest, CliAuth, CliError, TokenRequest},
+};
+
+pub(super) mod device;
+
+pub(super) fn browser_router(auth: CliAuth) -> Router {
+    Router::new()
+        .route("/cli/authorize", get(consent).post(decide))
+        .with_state(auth)
+}
+
+pub(super) fn devices_router(auth: CliAuth) -> Router {
+    Router::new()
+        .route("/cli/devices", get(devices))
+        .route("/cli/devices/{id}", delete(revoke_device))
+        .with_state(auth)
+}
+
+async fn devices(
+    State(auth): State<CliAuth>,
+    Extension(user): Extension<AdminPrincipal>,
+) -> Response {
+    match auth.devices(&user).await {
+        Ok(devices) => success(devices),
+        Err(error) => failure(error),
+    }
+}
+
+async fn revoke_device(
+    State(auth): State<CliAuth>,
+    Extension(user): Extension<AdminPrincipal>,
+    Path(id): Path<String>,
+) -> Response {
+    match auth.revoke_device(&user, &id).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => failure(error),
+    }
+}
+
+pub(super) fn client_router(auth: CliAuth) -> Router {
+    Router::new()
+        .route("/cli/token", post(exchange))
+        .route("/cli/me", get(identity))
+        .route("/cli/logout", post(logout))
+        .with_state(auth)
+}
+
+#[derive(Deserialize)]
+struct Decision {
+    #[serde(flatten)]
+    request: AuthorizationRequest,
+    approved: bool,
+    project_id: Option<String>,
+}
+
+async fn consent(
+    State(auth): State<CliAuth>,
+    Extension(user): Extension<AdminPrincipal>,
+    Query(request): Query<AuthorizationRequest>,
+) -> Response {
+    match auth.consent_projects(&user, &request).await {
+        Ok(projects) => success(json!({"username": user.username, "projects": projects})),
+        Err(error) => failure(error),
+    }
+}
+
+async fn decide(
+    Extension(origin): Extension<RequestOrigin>,
+    State(auth): State<CliAuth>,
+    Extension(user): Extension<AdminPrincipal>,
+    Json(input): Json<Decision>,
+) -> Response {
+    match auth
+        .decide(&user, input.request, input.approved, input.project_id)
+        .await
+    {
+        Ok(uri) => {
+            let mut response = success(json!({"redirect_uri": uri.as_str()}));
+            clear_root_access_cookie(origin.secure(), response.headers_mut());
+            response
+        }
+        Err(error) => failure(error),
+    }
+}
+
+async fn exchange(
+    State(auth): State<CliAuth>,
+    input: Result<Form<TokenRequest>, axum::extract::rejection::FormRejection>,
+) -> Response {
+    let Ok(Form(input)) = input else {
+        return failure(CliError::InvalidRequest);
+    };
+    match auth.token(input).await {
+        Ok(token) => success(token),
+        Err(error) => failure(error),
+    }
+}
+
+async fn identity(
+    State(auth): State<CliAuth>,
+    Extension(origin): Extension<RequestOrigin>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(token) = bearer_token(&headers) else {
+        return failure(CliError::Unauthorized);
+    };
+    let session = match auth.authenticate(token).await {
+        Ok(session) => session,
+        Err(error) => return failure(error),
+    };
+    match auth.accessible_projects(&session.user).await {
+        Ok(projects) => success(json!({
+            "instance": origin.as_str(),
+            "user": {"id": session.user.user_id, "username": session.user.username},
+            "default_project_id": session.default_project_id,
+            "projects": projects,
+        })),
+        Err(error) => failure(error),
+    }
+}
+
+async fn logout(State(auth): State<CliAuth>, headers: HeaderMap) -> Response {
+    let Some(token) = bearer_token(&headers) else {
+        return failure(CliError::Unauthorized);
+    };
+    match auth.logout(token).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => failure(error),
+    }
+}
+
+/// 管理与工具共用的纯数据参数声明；额外约束由注册点添加。
+pub(super) fn parameter(name: &str, kind: &str, help: &str, required: bool) -> serde_json::Value {
+    json!({"name":name,"kind":kind,"help":help,"required":required})
+}
+
+pub(super) fn success(value: impl serde::Serialize) -> Response {
+    ([(header::CACHE_CONTROL, "no-store")], Json(value)).into_response()
+}
+
+pub(super) fn failure(error: CliError) -> Response {
+    let status = match error {
+        CliError::InvalidRequest | CliError::InvalidGrant => StatusCode::BAD_REQUEST,
+        CliError::Unauthorized => StatusCode::UNAUTHORIZED,
+        CliError::Forbidden => StatusCode::FORBIDDEN,
+        CliError::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+    };
+    (status, success(json!({"error": error.to_string()}))).into_response()
+}

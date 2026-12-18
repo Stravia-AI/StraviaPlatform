@@ -146,6 +146,10 @@ impl Storage for SqliteStorage {
         Some(self.admin_identity_store.as_ref())
     }
 
+    fn cli_grants(&self) -> Option<&dyn super::cli_grants::CliGrantStore> {
+        Some(self)
+    }
+
     fn usage_stats(&self) -> &dyn UsageStatsStore {
         self.usage_stats_store.as_ref()
     }

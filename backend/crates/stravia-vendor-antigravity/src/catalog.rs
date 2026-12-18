@@ -8,10 +8,21 @@ use stravia_vendor_sdk::{
 
 use crate::selector::{self, SelectorTable, Variant};
 
+/// Discover the bound account's models. Business reads only its regional config;
+/// personal routing state and license warming are restricted to personal accounts.
 pub(crate) fn execute(
     host: &GuestHost,
     provider: &ProviderSnapshot,
 ) -> Result<DiscoverResponse, PluginError> {
+    if provider.channel == crate::BUSINESS_CHANNEL {
+        let payload = crate::business::fetch_config(host, provider)?;
+        return crate::aicode::discover_from_config(&payload, &provider.channel).ok_or_else(|| {
+            plugin_error(
+                ErrorKind::upstream_unknown(),
+                "Upstream Antigravity Business catalog has an unsupported shape",
+            )
+        });
+    }
     let backend = crate::aicode::ApiBackend::from_provider(provider)?;
     if backend == crate::aicode::ApiBackend::Aicode {
         let payload = crate::aicode::fetch_config(host, provider).map_err(|failure| {
@@ -29,7 +40,7 @@ pub(crate) fn execute(
         })?;
         // 同步预热 userTier，失败不阻断目录发现。
         let _ = crate::aicode::fetch_licenses(host, provider);
-        return crate::aicode::discover_from_config(&payload).ok_or_else(|| {
+        return crate::aicode::discover_from_config(&payload, &provider.channel).ok_or_else(|| {
             plugin_error(
                 ErrorKind::upstream_unknown(),
                 "Upstream AICode catalog has an unsupported shape",

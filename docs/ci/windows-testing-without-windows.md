@@ -73,7 +73,7 @@
    - `kvm_windows_e2e.sh` 将 Windows 侧的 `bun-cache` 与 `uv-cache` 独立保存在宿主机 `WINDOWS_DEPS_CACHE_DIR`（默认 `~/.cache/stravia-win-vm/deps-cache/`），按 `bun.lock` / `uv.lock` 的 SHA-256 前 16 位索引（`bun-cache-<hash>.tar`、`uv-cache-<hash>.tar`）。
    - 首次在线运行（或执行 `WINDOWS_WARM_CACHE_ONLY=1`）自动在 Guest 内填充缓存并原子回传至宿主机；后续所有运行（含 `WINDOWS_OFFLINE=1` 断网模式）直接上传并解压复用，无需重建 OS 镜像。
 3. **每次运行零污染启动 + Session 1 交互执行**：
-   - Linux 宿主机先用 `cargo-xwin` 交叉编译 `stravia-desktop.exe`（`--config tauri.e2e.conf.json`）、`stravia-storage-test-harness.exe` 与 `target/vendor-test-fixtures/`（**不在 Windows VM 内编译 Rust**）。
+   - Linux 宿主机先用 `cargo-xwin` 交叉编译 `stravia-desktop.exe`（`--config tauri.e2e.conf.json`）、同目录的 `stravia.exe`、`stravia-storage-test-harness.exe` 与 `target/vendor-test-fixtures/`（**不在 Windows VM 内编译 Rust**）。
    - `kvm_windows_e2e.sh` 用 `qemu-img create -f qcow2 -F qcow2 -b "$BASE_IMAGE_ABS" "$OVERLAY_IMG"` 创建毫秒级写时复制差分盘、生成一次性 ed25519 密钥与 `seed.iso` 并启动无头 QEMU/KVM；在 `WINDOWS_OFFLINE=1` 下若镜像同目录存在 `metadata.json`，默认将 QEMU `-rtc` 钉在镜像构建日，避免只读不可变 Eval 镜像超过 90 天后触发评估水印与 1 小时自动关机。
    - **规避 SSH Session 0 陷阱**：等待 `explorer.exe` 在 Session 1 就绪后，通过 `schtasks /Create ... /IT /RL HIGHEST` 将测试脚本投递到已登录的**交互式桌面 Session 1** 执行，实时流式回传日志与退出码，确保 WebView2 合成器、窗口焦点、系统托盘和原生剪贴板行为与真实用户桌面一致。
    - 默认完整覆盖 `desktop`、`legacy`、`database`、`storage-failures` 4 套测试（可通过 `WINDOWS_SUITES` 按需筛选）。结束时 `trap` 自动关闭 QEMU 并删除临时差分盘。
@@ -94,6 +94,9 @@
      --runner cargo-xwin \
      --target x86_64-pc-windows-msvc \
      --config tauri.e2e.conf.json -- --locked)
+
+   # desktop 套件从真实 CLI 发起原生登录
+   cargo xwin build --locked -p stravia-cli --target x86_64-pc-windows-msvc
 
    # 若需跑 storage-failures 套件，另编 Windows 存储测试 harness
    cargo xwin build --locked -p stravia-server --bin stravia-storage-test-harness \

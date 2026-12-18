@@ -146,6 +146,123 @@ async fn account_preferences_require_admin_and_bind_updates_to_current_owner() -
     Ok(())
 }
 
+#[tokio::test]
+async fn desktop_cli_tools_require_oauth_and_read_the_current_project() -> anyhow::Result<()> {
+    use serde_json::{Value, from_value, json};
+    use stravia_admin::identity::cli::CliAuth;
+    let directory = tempfile::tempdir()?;
+    let (gateway, app, native) = contents_fixture(directory.path()).await?;
+    for endpoint in [
+        "authorize",
+        "device/code",
+        "device/token",
+        "device/verify",
+        "device/authorize",
+    ] {
+        let request = Request::post(format!("/api/v1/cli/{endpoint}")).body(Body::empty())?;
+        let response = app.clone().oneshot(request).await?;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{endpoint}");
+    }
+    let state =
+        AdminHttpState::single_admin(AdminAuth::new(gateway.storage.clone()), AdminMode::Desktop);
+    let user = state.auth_provider.authenticate(&native).await?;
+    let cli = CliAuth::new(
+        gateway.storage.clone(),
+        state.auth_provider,
+        state.authorizer,
+    );
+    let redirect = "http://127.0.0.1:8888/callback";
+    let callback = cli
+        .decide(
+            &user,
+            from_value(json!({
+                "client_id": "stravia-cli", "response_type": "code", "redirect_uri": redirect,
+                "state": "login", "code_challenge_method": "S256",
+                "code_challenge": "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+            }))?,
+            true,
+            Some("default".into()),
+        )
+        .await?;
+    let code = callback
+        .query_pairs()
+        .find(|(key, _)| key == "code")
+        .unwrap()
+        .1;
+    let token = cli
+        .exchange(from_value(json!({
+            "client_id": "stravia-cli", "grant_type": "authorization_code", "code": code,
+            "redirect_uri": redirect,"code_verifier": "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+        }))?)
+        .await?
+        .access_token;
+    for (endpoint, command) in [
+        ("commands", "project list"),
+        ("projects/default/commands", "read"),
+    ] {
+        for (bearer, status) in [
+            (&native, StatusCode::UNAUTHORIZED),
+            (&token, StatusCode::OK),
+        ] {
+            let request = Request::get(format!("/api/v1/cli/{endpoint}"))
+                .header("authorization", format!("Bearer {bearer}"))
+                .body(Body::empty())?;
+            let response = app.clone().oneshot(request).await?;
+            assert_eq!(response.status(), status);
+            if status == StatusCode::OK {
+                assert_eq!(response.headers()["cache-control"], "no-store");
+                let catalog: Value = serde_json::from_slice(
+                    &to_bytes(response.into_body(), 4 * 1024 * 1024).await?,
+                )?;
+                assert_eq!(catalog["version"], 1);
+                assert!(
+                    catalog["commands"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|entry| entry["path"] == command)
+                );
+            }
+        }
+    }
+    let path = "/api/v1/cli/projects/default/tools";
+    let list = |token: &str| {
+        Request::get(path)
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+    };
+    assert_eq!(
+        app.clone().oneshot(list(&native)?).await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    gateway
+        .admin()
+        .update_project_web_fetch_override(
+            "default",
+            from_value(json!({
+                "mode":"override", "config":{"enabled":true}
+            }))?,
+        )
+        .await?;
+    let response = app.clone().oneshot(list(&token)?).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
+    assert_eq!(body["tools"][0]["name"], "StraviaRead");
+    let response = app
+        .oneshot(
+            Request::post(format!("{path}/StraviaRead"))
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"arguments":{"path":"http://127.0.0.1/"}}"#))?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let result: Value = serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
+    assert_eq!(result["project_id"], "default");
+    assert_eq!(result["structured_content"]["error"]["code"], "read_failed");
+    Ok(())
+}
+
 async fn get_contents(
     app: &axum::Router,
     token: &str,

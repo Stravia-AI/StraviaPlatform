@@ -265,6 +265,70 @@ fn plugin_shape_enforces_order_advertise_only_suites_and_raw_extensions() {
 }
 
 #[test]
+fn plugin_shape_ech_grease_is_ordered_and_fresh_per_connection() {
+    let base = Arc::new(ShapeRegistry::builtin().unwrap());
+    let shape: EgressShape = serde_json::from_value(serde_json::json!({
+        "name": "grease",
+        "revision": 1,
+        "tls": { "ech_grease": true, "extension_order": [0, 65037, 5] }
+    }))
+    .unwrap();
+    let registry = base.with_plugin("component", &[shape]).unwrap();
+    let config = registry
+        .get("plugin:grease")
+        .unwrap()
+        .tls_for("direct", false);
+    let first = capture(config.clone());
+    let second = capture(config);
+    for hello in [&first, &second] {
+        assert_eq!(hello.extensions[0].0, 0);
+        assert_eq!(hello.extensions[1].0, 65037);
+        assert_eq!(hello.extensions[2].0, 5);
+        let body = extension(hello, 65037);
+        assert_eq!(body.len(), 314);
+        assert_eq!(body[0], 0); // outer
+        assert_eq!(u16_at(body, 1), 1); // HKDF-SHA256
+        assert!(matches!(u16_at(body, 3), 1..=3));
+        assert_eq!(u16_at(body, 6), 32);
+        assert_eq!(u16_at(body, 40), 272);
+    }
+    let a = extension(&first, 65037);
+    let b = extension(&second, 65037);
+    // AEAD and config_id may coincide; compare the independent large random fields.
+    assert_ne!(&a[8..40], &b[8..40]);
+    assert_ne!(&a[42..], &b[42..]);
+}
+
+#[test]
+fn plugin_shape_ech_grease_is_opt_in_and_cannot_be_injected_raw() {
+    let base = Arc::new(ShapeRegistry::builtin().unwrap());
+    let mut shape: EgressShape = serde_json::from_value(serde_json::json!({
+        "name": "plain",
+        "revision": 1,
+        "tls": { "extension_order": [65037, 0] }
+    }))
+    .unwrap();
+    let tls = serde_json::to_value(&shape.tls).unwrap();
+    assert!(tls.get("ech_grease").is_none());
+    let registry = base
+        .with_plugin("component", std::slice::from_ref(&shape))
+        .unwrap();
+    let hello = capture(
+        registry
+            .get("plugin:plain")
+            .unwrap()
+            .tls_for("direct", false),
+    );
+    assert!(hello.extensions.iter().all(|(id, _)| *id != 65037));
+
+    shape.tls.raw_extensions = serde_json::from_value(serde_json::json!([
+        { "type": 65037, "data": "" }
+    ]))
+    .unwrap();
+    assert!(base.with_plugin("component", &[shape]).is_err());
+}
+
+#[test]
 fn plugin_shape_supports_random_extension_order_and_empty_ws_alpn() {
     let base = Arc::new(ShapeRegistry::builtin().unwrap());
     let shape: EgressShape = serde_json::from_value(serde_json::json!({

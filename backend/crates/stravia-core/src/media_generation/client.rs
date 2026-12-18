@@ -1344,17 +1344,14 @@ impl ImageGenerationService {
             }
         };
         let principal = authenticated.principal.clone();
-        ingress_observer
-            .set_authenticated_source(principal.api_key_id(), &authenticated.api_key_name);
+        let key_id = principal.api_key_id().expect("authenticated API key");
+        ingress_observer.set_authenticated_source(key_id, &authenticated.api_key_name);
         ingress_observer
             .set_authenticated_project(&authenticated.project_id, &authenticated.project_name);
 
         // 2. Execution policy check (`PolicyResolver`).
-        let policy_ctx = PolicyRequestContext::inference(
-            principal.api_key_id(),
-            &authenticated.project_id,
-            &validated.model,
-        );
+        let policy_ctx =
+            PolicyRequestContext::inference(key_id, &authenticated.project_id, &validated.model);
         let execution_policy = match self.gateway.policy_resolver.resolve(&policy_ctx).await {
             Ok(policy) => {
                 if !policy.allows_route(&validated.model) {
@@ -1392,16 +1389,18 @@ impl ImageGenerationService {
 
         if let Err(err) = self
             .gateway
-            .check_dual_spend_limits(
+            .check_spend_limits(
+                authenticated.owner_user_id.as_deref(),
                 &authenticated.project_id,
                 authenticated.project_spend_limit_nanos,
-                principal.api_key_id(),
+                key_id,
                 spend_limit_nanos,
             )
             .await
         {
             let code = match &err {
                 GatewayError::ProjectSpendLimitReached => "project_spend_limit",
+                GatewayError::UserSpendLimitReached => "user_spend_limit",
                 _ => "spend_limit",
             };
             let image_err = ImageGatewayError::from_gateway_error(err);
@@ -1413,7 +1412,9 @@ impl ImageGenerationService {
             });
             return Err(image_err);
         }
-        if let Err(err) = self.gateway.acquire_dual_rpm(
+        if let Err(err) = self.gateway.acquire_root_rpm(
+            authenticated.owner_user_id.as_deref(),
+            authenticated.user_rpm_limit,
             &authenticated.project_id,
             authenticated.project_rpm_limit,
             &principal,
@@ -1421,6 +1422,7 @@ impl ImageGenerationService {
         ) {
             let code = match &err {
                 GatewayError::ProjectRpmExceeded { .. } => "project_rpm_limit",
+                GatewayError::UserRpmExceeded { .. } => "user_rpm_limit",
                 _ => "rpm_limit",
             };
             let image_err = ImageGatewayError::from_gateway_error(err);
@@ -1580,8 +1582,8 @@ impl ImageGenerationService {
         let run_observer = ingress_observer.admit(
             RunStart {
                 id: request_id,
-                principal: principal.api_key_id().to_owned(),
-                api_key_id: Some(principal.api_key_id().to_owned()),
+                principal: key_id.to_owned(),
+                api_key_id: Some(key_id.to_owned()),
                 api_key_name: Some(authenticated.api_key_name),
                 route_id: route.id.to_string(),
                 model_display_name: route.display_name.clone(),

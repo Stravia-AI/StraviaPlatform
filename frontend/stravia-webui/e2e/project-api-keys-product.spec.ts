@@ -1,17 +1,17 @@
 import { test as base, expect } from '@playwright/test'
 import { createServer } from 'node:http'
+import { createHash, randomBytes } from 'node:crypto'
 import { once } from 'node:events'
 import { spawn } from 'node:child_process'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { copyFile, mkdtemp, readFile, rm } from 'node:fs/promises'
+import { onboardCli } from './cli-onboarding'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { stripVTControlCharacters } from 'node:util'
 import type { ApiKey, Project } from '../src/lib/types'
 import { isolateUpdateCheck, productServerEnv } from './prepare-app'
 
-const test = base.extend<{
-  instance: { origin: string; api: <T = unknown>(path: string, method?: string, body?: unknown) => Promise<T> }
-}>({
+const test = base.extend<{ instance: Instance }>({
   instance: async ({ context, page }, use) => {
     base.setTimeout(120_000)
     const directory = await mkdtemp(join(tmpdir(), 'stravia-project-keys-'))
@@ -54,7 +54,7 @@ const test = base.extend<{
       })
       await isolateUpdateCheck(context)
       await context.addInitScript(() => {
-        localStorage.setItem('stravia-locale', 'en-US')
+        if (!localStorage.getItem('stravia-locale')) localStorage.setItem('stravia-locale', 'en-US')
         localStorage.setItem('stravia-sidebar-state', 'expanded')
       })
 
@@ -82,7 +82,10 @@ const test = base.extend<{
       await page.locator('input[autocomplete="current-password"]').fill('isolated project password')
       await page.locator('button[type="submit"]').click()
       await expect(page.locator('#admin-username')).toBeHidden()
-      await use({ origin: ready.origin, api })
+      const cli =
+        process.env.STRAVIA_CLI_BINARY ??
+        join(dirname(binary), process.platform === 'win32' ? 'stravia.exe' : 'stravia')
+      await use({ origin: ready.origin, api, cli })
     } finally {
       if (server.exitCode === null) server.kill()
       await closed
@@ -90,6 +93,234 @@ const test = base.extend<{
     }
   },
 })
+
+for (const [locale, method] of [
+  ['en-US', 'browser'],
+  ['zh-CN', 'device'],
+] as const) {
+  test(`Connect CLI instructions reach first discovery without a model or API Key (${locale}, ${method})`, async ({
+    page,
+    instance: { origin, api, cli },
+  }) => {
+    const project = await api<Project>('/projects', 'POST', { name: 'CLI onboarding' })
+    await api(`/projects/${project.id}/features/web-fetch`, 'PUT', { mode: 'override', config: { enabled: true } })
+    const home = await mkdtemp(join(tmpdir(), 'stravia-cli-onboarding-'))
+    const binary = join(home, process.platform === 'win32' ? 'stravia.exe' : 'stravia')
+    try {
+      await copyFile(cli, binary)
+      await onboardCli(page, origin, project, binary, home, locale, method === 'device')
+    } finally {
+      await rm(home, { recursive: true, force: true })
+    }
+  })
+}
+
+for (const locale of ['en-US', 'zh-CN']) {
+  test(`CLI devices can be distinguished and revoked independently (${locale})`, async ({
+    page,
+    context,
+    instance: { origin },
+    request,
+  }) => {
+    const issue = async () => {
+      const redirect_uri = 'http://127.0.0.1:8001/callback'
+      const code_verifier = randomBytes(32).toString('base64url')
+      const decision = await context.request.post(`${origin}/api/v1/cli/authorize`, {
+        headers: { 'x-stravia-csrf': '1', origin },
+        data: {
+          client_id: 'stravia-cli',
+          response_type: 'code',
+          redirect_uri,
+          state: 'cli-device',
+          code_challenge: createHash('sha256').update(code_verifier).digest('base64url'),
+          code_challenge_method: 'S256',
+          approved: true,
+          project_id: 'default',
+        },
+      })
+      expect(decision.status()).toBe(200)
+      const code = new URL((await decision.json()).redirect_uri).searchParams.get('code')!
+      const issued = await request.post(`${origin}/api/v1/cli/token`, {
+        form: { client_id: 'stravia-cli', grant_type: 'authorization_code', redirect_uri, code_verifier, code },
+      })
+      expect(issued.status()).toBe(200)
+      return (await issued.json()) as { access_token: string; refresh_token: string; device_id: string }
+    }
+    const first = await issue()
+    const second = await issue()
+    const english = locale === 'en-US'
+    await page.setViewportSize({ width: 320, height: 640 })
+    await page.goto(`${origin}/account`)
+    if (!english) await page.getByRole('radio', { name: '简体中文' }).click()
+    const devices = page.getByRole('region', { name: english ? 'CLI devices' : 'CLI 设备' })
+    const firstLabel = first.device_id.slice(0, 10)
+    const secondLabel = second.device_id.slice(0, 10)
+    await expect(devices).toContainText(firstLabel)
+    await expect(devices).toContainText(secondLabel)
+    const markup = await page.content()
+    for (const pair of [first, second]) {
+      expect(markup.includes(pair.access_token) || markup.includes(pair.refresh_token)).toBe(false)
+    }
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320)
+    await devices.getByRole('button', { name: `${english ? 'Revoke' : '撤销'} ${firstLabel}` }).click()
+    const dialog = page.getByRole('alertdialog')
+    await expect(dialog).toContainText(firstLabel)
+    await dialog.getByRole('button', { name: english ? 'Revoke' : '撤销' }).click()
+    await expect(devices).not.toContainText(firstLabel)
+    await expect(devices).toContainText(secondLabel)
+    for (const pair of [first, second]) {
+      const me = await request.get(`${origin}/api/v1/cli/me`, {
+        headers: { authorization: `Bearer ${pair.access_token}` },
+      })
+      expect(me.status()).toBe(pair === first ? 401 : 200)
+    }
+  })
+
+  test(`CLI device authorization from another browser (${locale})`, async ({
+    page,
+    instance: { origin, api },
+    request,
+  }) => {
+    const english = locale === 'en-US'
+    const project = await api<Project>('/projects', 'POST', { name: 'Headless project' })
+    await api('/auth/logout', 'POST')
+    const start = await request.post(`${origin}/api/v1/cli/device/code`, { form: { client_id: 'stravia-cli' } })
+    expect(start.status()).toBe(200)
+    const device = await start.json()
+    await page.setViewportSize({ width: 320, height: 640 })
+    await page.goto(device.verification_uri)
+    await page.locator('#admin-username').fill('admin')
+    await page.locator('input[autocomplete="current-password"]').fill('isolated project password')
+    await page.locator('button[type="submit"]').click()
+    await expect(page.getByRole('heading', { name: 'Authorize Stravia CLI' })).toBeVisible()
+    if (!english) {
+      await page.getByRole('combobox', { name: 'Language' }).click()
+      await page.getByRole('option', { name: '简体中文' }).click()
+    }
+    const code = page.getByRole('textbox', { name: english ? 'Device code' : '设备短码' })
+    const next = page.getByRole('button', { name: english ? 'Continue' : '继续', exact: true })
+    await code.fill('WRONG-00000')
+    await next.click()
+    await expect(page.getByText(english ? /Invalid or expired code/ : /短码错误或已过期/)).toBeVisible()
+    await code.fill(device.user_code)
+    await next.click()
+    await expect(page.getByText(device.user_code, { exact: true })).toBeVisible()
+    await expect(page.getByText(origin, { exact: true })).toBeVisible()
+    await expect(page.getByText(english ? 'Signed in as admin' : '当前登录用户：admin')).toBeVisible()
+    const confirm = page.getByRole('button', { name: english ? 'Approve' : '批准', exact: true })
+    await expect(confirm).toBeDisabled()
+    if (english) {
+      await page.getByRole('combobox', { name: 'Default project for this login' }).click()
+      await page.getByRole('option', { name: 'Headless project' }).click()
+    }
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320)
+    await (english ? confirm : page.getByRole('button', { name: '拒绝', exact: true })).click()
+    await expect(page.getByText(english ? /Device approved/ : /已拒绝设备登录/)).toBeVisible()
+    await page.close()
+    const issued = await request.post(`${origin}/api/v1/cli/device/token`, {
+      form: {
+        client_id: 'stravia-cli',
+        grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
+        device_code: device.device_code,
+      },
+    })
+    if (!english) {
+      expect(await issued.json()).toEqual({ error: 'access_denied' })
+      return
+    }
+    expect(issued.status()).toBe(200)
+    const headers = { authorization: `Bearer ${(await issued.json()).access_token}` }
+    const me = `${origin}/api/v1/cli/me`
+    const identity = await request.get(me, { headers })
+    expect(await identity.json()).toMatchObject({
+      instance: origin,
+      user: { id: 'instance-admin', username: 'admin' },
+      default_project_id: project.id,
+    })
+    expect((await request.post(`${origin}/api/v1/cli/logout`, { headers })).status()).toBe(204)
+    expect((await request.get(me, { headers })).status()).toBe(401)
+  })
+
+  test(`CLI authorization after real login selects a project without sharing browser cookies (${locale})`, async ({
+    page,
+    instance: { origin, api },
+    request,
+  }) => {
+    const project = await api<Project>('/projects', 'POST', { name: 'CLI project' })
+    await api('/auth/logout', 'POST')
+    await page.setViewportSize({ width: 320, height: 640 })
+    const listener = createServer((req, res) => {
+      if (!req.url?.startsWith('/callback?')) return res.writeHead(404).end()
+      res.end('Returned to CLI')
+      listener.emit('callback', new URLSearchParams(req.url.split('?')[1]), Boolean(req.headers.cookie))
+    })
+    listener.listen(0, '127.0.0.1')
+    await once(listener, 'listening')
+    try {
+      const address = listener.address()
+      if (!address || typeof address === 'string') throw new Error('Missing callback listener')
+      const redirect_uri = `http://127.0.0.1:${address.port}/callback`
+      const code_verifier = randomBytes(32).toString('base64url')
+      const params = new URLSearchParams({
+        client_id: 'stravia-cli',
+        response_type: 'code',
+        redirect_uri,
+        state: 'test-cli-state',
+        code_challenge: createHash('sha256').update(code_verifier).digest('base64url'),
+        code_challenge_method: 'S256',
+      })
+      await page.goto(`${origin}/cli/authorize?${params}`)
+      await page.locator('#admin-username').fill('admin')
+      await page.locator('input[autocomplete="current-password"]').fill('isolated project password')
+      await page.locator('button[type="submit"]').click()
+      const english = locale === 'en-US'
+      await expect(page.getByRole('heading', { name: 'Authorize Stravia CLI' })).toBeVisible()
+      if (!english) {
+        await page.getByRole('combobox', { name: 'Language' }).click()
+        await page.getByRole('option', { name: '简体中文' }).click()
+      }
+      await expect(
+        page.getByRole('heading', { name: english ? 'Authorize Stravia CLI' : '授权 Stravia CLI' }),
+      ).toBeVisible()
+      await expect(page.getByText(origin, { exact: true })).toBeVisible()
+      const selector = page.getByRole('combobox', {
+        name: english ? 'Default project for this login' : '本次登录的默认项目',
+      })
+      await selector.click()
+      await page.getByRole('option', { name: 'CLI project' }).click()
+      await expect(selector).toContainText('CLI project')
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320)
+      const callback = once(listener, 'callback')
+      await page.getByRole('button', { name: english ? 'Approve' : '取消', exact: true }).click()
+      const [query, cookies] = await callback
+      expect(cookies).toBe(false)
+      expect(query.get('state')).toBe('test-cli-state')
+      if (!english) {
+        expect(query.get('error')).toBe('access_denied')
+        expect(query.has('code')).toBe(false)
+        return
+      }
+      await page.close()
+      const issued = await request.post(`${origin}/api/v1/cli/token`, {
+        form: {
+          client_id: 'stravia-cli',
+          grant_type: 'authorization_code',
+          redirect_uri,
+          code_verifier,
+          code: query.get('code'),
+        },
+      })
+      expect(issued.status()).toBe(200)
+      const identity = await request.get(`${origin}/api/v1/cli/me`, {
+        headers: { authorization: `Bearer ${(await issued.json()).access_token}` },
+      })
+      expect((await identity.json()).default_project_id).toBe(project.id)
+    } finally {
+      listener.closeAllConnections()
+      listener.close()
+    }
+  })
+}
 
 test('Connect downloads the selected client extension and a private configuration from the real server', async ({
   page,
@@ -170,6 +401,9 @@ test('project keys stay in their workspace; editing and failed saves preserve pe
   await expect(editor.getByRole('combobox', { name: 'Project' })).toHaveCount(0)
   const name = editor.getByLabel('Name', { exact: true })
   await name.fill('Shared client')
+  const shared = editor.getByRole('switch', { name: 'Project shared key' })
+  await expect(shared).not.toBeChecked()
+  await shared.click()
   const recall = editor.getByRole('switch', { name: 'History recall' })
   await recall.click()
   const save = editor.getByRole('button', { name: 'Save API Key' })
@@ -177,7 +411,13 @@ test('project keys stay in their workspace; editing and failed saves preserve pe
   await editor.getByRole('button', { name: 'Done' }).click()
   expect(await api('/api-keys?project_id=default')).toEqual([])
   const [created]: ApiKey[] = await api('/api-keys?project_id=' + team.id)
-  expect(created).toMatchObject({ name: 'Shared client', project_id: team.id, history_recall_enabled: true })
+  expect(created).toMatchObject({
+    name: 'Shared client',
+    project_id: team.id,
+    ownership: 'shared',
+    owner_user_id: null,
+    history_recall_enabled: true,
+  })
   await page.getByRole('link', { name: 'Continue setup', exact: true }).click()
   await expect(page).toHaveURL(project + '/connect')
   await expect(page.locator('#cli-tool')).toContainText('OpenCode')
@@ -185,7 +425,11 @@ test('project keys stay in their workspace; editing and failed saves preserve pe
   await api('/api-keys', 'POST', { name: 'Shared client' })
   await api('/api-keys', 'POST', { name: 'Reserved', project_id: team.id })
   await page.goto(project + '/api-keys')
+  await expect(page.getByRole('row').filter({ hasText: 'Shared client' })).toContainText('Project shared key')
+  await expect(page.getByRole('row').filter({ hasText: 'Reserved' })).toContainText('Personal key')
   await page.getByRole('button', { name: 'Shared client', exact: true }).click()
+  await expect(shared).toHaveCount(0)
+  await expect(editor.getByText('Project shared key', { exact: true })).toBeVisible()
   await expect(recall).toBeChecked()
   await name.fill('Reserved')
   await page.keyboard.press('Escape')
@@ -206,13 +450,20 @@ test('project keys stay in their workspace; editing and failed saves preserve pe
   await page.goto(ready.origin + '/projects/default/api-keys')
   await expect(page.getByRole('button', { name: 'Shared client', exact: true })).toBeVisible()
   await expect(page.getByRole('button', { name: 'Updated', exact: true })).toHaveCount(0)
+  await page.evaluate(() => localStorage.setItem('stravia-locale', 'zh-CN'))
+  await page.reload()
+  await expect(page.getByRole('row').filter({ hasText: 'Shared client' })).toContainText('个人密钥')
+  await page.getByRole('button', { name: 'Shared client', exact: true }).click()
+  await expect(editor.getByText('个人密钥', { exact: true })).toBeVisible()
 })
 
-test('global key moves preserve historical requests and spend and change admission for subsequent calls', async ({
-  page,
-  context,
-  instance: { origin, api },
-}) => {
+type Instance = {
+  origin: string
+  cli: string
+  api: <T = unknown>(path: string, method?: string, body?: unknown) => Promise<T>
+}
+
+async function withBilledProjects(api: Instance['api'], run: (source: Project, target: Project) => Promise<void>) {
   const provider = createServer((request, response) => {
     request.resume()
     response.writeHead(200, { 'content-type': 'application/json' })
@@ -274,6 +525,19 @@ test('global key moves preserve historical requests and spend and change admissi
       allow_all_models: false,
       model_ids: [after.id],
     })
+    await run(source, target)
+  } finally {
+    provider.closeAllConnections()
+    provider.close()
+  }
+}
+
+test('global key moves preserve historical requests and spend and change admission for subsequent calls', async ({
+  page,
+  context,
+  instance: { origin, api },
+}) => {
+  await withBilledProjects(api, async (source, target) => {
     await api(`/projects/${source.id}/features/web-search`, 'PUT', {
       mode: 'override',
       config: { enabled: false, backend: null },
@@ -331,7 +595,12 @@ test('global key moves preserve historical requests and spend and change admissi
       await expect(page.getByRole('button', { name: 'Mobile', exact: true })).toBeVisible()
       await expect(page.getByRole('button', { name: 'Reserved', exact: true })).toHaveCount(0)
       const retained = await api<Project>(path)
-      expect(retained).toMatchObject({ id: source.id, rpm_limit: 20, allow_all_models: false, model_ids: [before.id] })
+      expect(retained).toMatchObject({
+        id: source.id,
+        rpm_limit: 20,
+        allow_all_models: false,
+        model_ids: source.model_ids,
+      })
       expect(Number(retained.spend_limit)).toBe(10)
       expect(Number(retained.spend?.spent)).toBe(0.25)
       expect(await api(path + '/effective-config')).toMatchObject({
@@ -380,8 +649,71 @@ test('global key moves preserve historical requests and spend and change admissi
     await expect.poll(() => history(target)).toHaveLength(1)
     expect(await history(target)).not.toEqual(original)
     expect(await history(source)).toEqual(original)
-  } finally {
-    provider.closeAllConnections()
-    provider.close()
-  }
+  })
+})
+
+test('user spend is shared across projects but not with a shared key', async ({
+  page,
+  context,
+  instance: { origin, api },
+}) => {
+  await withBilledProjects(api, async (source, target) => {
+    const ask = async (key: ApiKey, model: string) =>
+      (
+        await context.request.post(origin + '/v1/chat/completions', {
+          headers: { Authorization: 'Bearer ' + key.key },
+          data: { model, messages: [{ role: 'user', content: model }] },
+        })
+      ).status()
+    const first = await api<ApiKey>('/api-keys', 'POST', { name: 'First', project_id: source.id })
+    const second = await api<ApiKey>('/api-keys', 'POST', { name: 'Second', project_id: target.id })
+    const spend = async (project: Project) => Number((await api<Project>('/projects/' + project.id)).spend?.spent)
+    expect(await ask(first, 'before-move')).toBe(200)
+    expect(await ask(second, 'after-move')).toBe(200)
+    await expect.poll(() => spend(source)).toBe(0.25)
+    await expect.poll(() => spend(target)).toBe(0.5)
+    const quota = '/user-quota/spend'
+    const limit = await api(quota, 'PUT', {
+      spend_limit: '0.75',
+      spend_reset_policy: {
+        type: 'monthly',
+        day: new Date().getUTCDate() < 15 ? 20 : 5,
+        time: '00:00',
+        timezone: 'UTC',
+      },
+    })
+    expect(limit).toMatchObject({ spend: { spent: '0.75' }, spend_available: '0' })
+    expect(await ask(second, 'after-move')).toBe(429)
+    const shared = await api<ApiKey>('/api-keys', 'POST', { name: 'Pool', ownership: 'shared', project_id: target.id })
+    expect(await ask(shared, 'after-move')).toBe(200)
+    await expect.poll(() => spend(target)).toBe(1)
+    await page.goto(origin + '/admin/stats')
+    await expect(page.getByRole('row').filter({ hasText: 'Personal key' }).filter({ hasText: 'First' })).toContainText(
+      '$0.25',
+    )
+    await expect(page.getByRole('row').filter({ hasText: 'Personal key' }).filter({ hasText: 'Second' })).toContainText(
+      '$0.50',
+    )
+    await expect(page.getByRole('row').filter({ hasText: 'Project shared key' })).toContainText('$0.50')
+    await page.setViewportSize({ width: 390, height: 844 })
+    await page.evaluate(() => localStorage.setItem('stravia-locale', 'zh-CN'))
+    await page.goto(origin + '/settings?view=general')
+    await expect(page.getByText(/下次重置:/)).toBeVisible()
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390)
+    const limits = page.getByRole('region', { name: '已有个人限制' })
+    await expect(limits).toContainText('$0.75')
+    await expect(limits.getByRole('button')).toHaveCount(1)
+    await limits.getByRole('button', { name: '解除个人消费上限' }).click()
+    const dialog = page.getByRole('alertdialog')
+    await expect(dialog).toContainText('已消费金额不会清零')
+    await dialog.getByRole('button', { name: '解除限制' }).click()
+    await expect(limits).toHaveCount(0)
+    expect(await api(quota)).toMatchObject({
+      spend_limit: null,
+      spend_reset_policy: null,
+      spend: { spent: '0.75', next_reset_at: null },
+    })
+    expect(await spend(target)).toBe(1)
+    expect(await ask(second, 'after-move')).toBe(200)
+  })
 })

@@ -239,6 +239,11 @@ impl KnownSecrets {
         )
     }
 
+    /// 跨主体渲染时还必须屏蔽不依赖密钥即可使用的临时下载授权。
+    pub fn is_shared_history(&self) -> bool {
+        self.source.is_some()
+    }
+
     /// 是否无需检查秘密或已有标记；此时 `replace` 直接借用输入。
     pub fn is_empty(&self) -> bool {
         self.source.is_none() && self.entries.is_empty()

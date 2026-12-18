@@ -12,7 +12,7 @@ use crate::db::models::{
 use crate::pricing::CustomCurrency;
 use crate::storage::traits::{
     ApiKeyAccessRecord, ApiKeySpend, ApiKeyStore, AuthAccessStore, MoneyStore, NewProviderCostPlan,
-    ProjectAccessRecord, ProjectStore, ProviderCostPlan, RouteStore,
+    ProjectAccessRecord, ProjectStore, ProviderCostPlan, RouteStore, UserSpend, UserSpendChange,
 };
 
 const AUTH_DOMAIN: usize = Domain::Auth as usize;
@@ -118,6 +118,14 @@ impl AuthAccessStore for RuntimeConfig {
             }
         }
         Ok(loaded)
+    }
+
+    async fn project_model_ids(&self, project_id: &str) -> anyhow::Result<Vec<String>> {
+        self.source
+            .auth()
+            .ok_or_else(|| anyhow::anyhow!("authorization is unavailable"))?
+            .project_model_ids(project_id)
+            .await
     }
 
     async fn model_access_allowed(&self, api_key_id: &str, model_id: &str) -> anyhow::Result<bool> {
@@ -304,6 +312,23 @@ impl ProjectStore for RuntimeConfig {
 
 #[async_trait]
 impl ApiKeyStore for RuntimeConfig {
+    async fn user_rpm_limit(&self, user_id: &str) -> anyhow::Result<Option<i32>> {
+        let Some(store) = self.source.api_keys() else {
+            anyhow::bail!("API key store is unavailable");
+        };
+        store.user_rpm_limit(user_id).await
+    }
+
+    async fn set_user_rpm_limit(&self, user_id: &str, limit: Option<i32>) -> anyhow::Result<()> {
+        let Some(store) = self.source.api_keys() else {
+            anyhow::bail!("API key store is unavailable");
+        };
+        let mutation = self.projection.begin_domains(Domains::AUTH);
+        let result = store.set_user_rpm_limit(user_id, limit).await;
+        mutation.finish();
+        result
+    }
+
     async fn query_keys(
         &self,
         project_id: Option<&str>,
@@ -324,12 +349,16 @@ impl ApiKeyStore for RuntimeConfig {
         store.get(id).await
     }
 
-    async fn create(&self, input: CreateApiKey) -> anyhow::Result<ApiKeyWithBindings> {
+    async fn create(
+        &self,
+        owner_user_id: Option<&str>,
+        input: CreateApiKey,
+    ) -> anyhow::Result<ApiKeyWithBindings> {
         let Some(store) = self.source.api_keys() else {
             anyhow::bail!("API key store is unavailable");
         };
         let mutation = self.projection.begin_domains(Domains::AUTH);
-        let result = store.create(input).await;
+        let result = store.create(owner_user_id, input).await;
         mutation.finish();
         result
     }
@@ -451,6 +480,18 @@ impl MoneyStore for RuntimeConfig {
             .await;
         mutation.finish();
         result
+    }
+
+    async fn user_spend(&self, user_id: &str) -> anyhow::Result<UserSpend> {
+        self.source.money().user_spend(user_id).await
+    }
+
+    async fn change_user_spend(
+        &self,
+        user_id: &str,
+        change: UserSpendChange,
+    ) -> anyhow::Result<UserSpend> {
+        self.source.money().change_user_spend(user_id, change).await
     }
 
     async fn api_key_spend(&self, api_key_id: &str) -> anyhow::Result<ApiKeySpend> {

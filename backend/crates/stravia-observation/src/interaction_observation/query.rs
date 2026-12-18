@@ -63,6 +63,7 @@ const ROOT_RUN_COUNT_SQL: &str = concat!(
 const ROOT_QUERY_CHUNK: usize = 400;
 // 直接从当前窗口的 attempts 派生累计与覆盖信息，旧版持久化的 NULL 汇总无需回填。
 const INTERACTION_SELECT: &str = "SELECT i.id,i.root_id,i.parent_interaction_id,i.generation_root_id,i.first_route_id,i.first_model_display_name,i.project_id,i.project_name,i.status,i.started_at,i.last_active_at,
+i.cli_user_id, i.api_key_id, (SELECT owner_user_id FROM personal_key_owners WHERE api_key_id = i.api_key_id) AS key_owner,
 CAST(SUM(CASE WHEN a.input_tokens IS NOT NULL AND (a.cache_read_tokens IS NOT NULL OR COALESCE(a.route_purpose,(SELECT mdl.purpose FROM models mdl WHERE mdl.id=r.route_id LIMIT 1),'inference')<>'inference') THEN CASE WHEN a.input_tokens>COALESCE(a.cache_read_tokens,0) THEN a.input_tokens-COALESCE(a.cache_read_tokens,0) ELSE 0 END END) AS BIGINT) input_tokens,
 CAST(SUM(a.output_tokens) AS BIGINT) output_tokens,
 CAST(SUM(a.cache_read_tokens) AS BIGINT) cache_read_tokens,
@@ -179,6 +180,9 @@ fn forest_window(query: &ForestQuery) -> anyhow::Result<QueryWindow> {
 
 #[derive(FromRow, Clone)]
 struct InteractionRow {
+    cli_user_id: Option<String>,
+    api_key_id: Option<String>,
+    key_owner: Option<String>,
     id: String,
     root_id: String,
     parent_interaction_id: Option<String>,
@@ -3178,6 +3182,14 @@ fn summary(
     });
     InteractionSummary {
         context_events: Vec::new(),
+        usage_source: if r.cli_user_id.is_some() {
+            Some("cli".into())
+        } else if r.key_owner.is_some() {
+            Some("personal_key".into())
+        } else {
+            r.api_key_id.map(|_| "shared_key".into())
+        },
+        owner_user_id: r.cli_user_id.or(r.key_owner),
         id: r.id,
         root_id: r.root_id,
         parent_interaction_id: r.parent_interaction_id,
@@ -5371,6 +5383,7 @@ mod tests {
             api_key_name: run.api_key_name.map(str::to_owned),
             project_id: run.project_id.map(str::to_owned),
             project_name: run.project_id.map(|p| format!("Name {p}")),
+            ..Default::default()
         };
         store
             .admit(Admission {
@@ -5598,6 +5611,7 @@ mod tests {
                     api_key_name: Some("Alpha Key".into()),
                     project_id: Some("proj-a".into()),
                     project_name: Some("Name proj-a".into()),
+                    ..Default::default()
                 },
                 debug_enabled: false,
                 occurred_at: base + 5_000,
@@ -5717,6 +5731,7 @@ mod tests {
                     api_key_name: Some("Alpha Key".into()),
                     project_id: Some("proj-a".into()),
                     project_name: Some("Name proj-a".into()),
+                    ..Default::default()
                 },
                 debug_enabled: false,
                 occurred_at: base + 4_000,
@@ -5742,10 +5757,9 @@ mod tests {
                 },
                 metadata: &crate::interaction_observation::RequestMetadata {
                     model: Some("gpt-5".into()),
-                    api_key_id: None,
-                    api_key_name: None,
                     project_id: Some("proj-a".into()),
                     project_name: Some("Name proj-a".into()),
+                    ..Default::default()
                 },
                 debug_enabled: false,
                 occurred_at: base + 2_000,
@@ -5884,10 +5898,9 @@ mod tests {
                 },
                 metadata: &crate::interaction_observation::RequestMetadata {
                     model: Some("gpt-5".into()),
-                    api_key_id: None,
-                    api_key_name: None,
                     project_id: Some("proj-a".into()),
                     project_name: Some("Name proj-a".into()),
+                    ..Default::default()
                 },
                 debug_enabled: false,
                 occurred_at: base + 5_900,
@@ -5911,10 +5924,9 @@ mod tests {
                 },
                 metadata: &crate::interaction_observation::RequestMetadata {
                     model: Some("gpt-5".into()),
-                    api_key_id: None,
-                    api_key_name: None,
                     project_id: Some("proj-a".into()),
                     project_name: Some("Name proj-a".into()),
+                    ..Default::default()
                 },
                 debug_enabled: false,
                 occurred_at: window_end,
@@ -6169,10 +6181,9 @@ mod tests {
                     },
                     metadata: &crate::interaction_observation::RequestMetadata {
                         model: model.map(str::to_owned),
-                        api_key_id: None,
-                        api_key_name: None,
                         project_id: Some("proj-ties".into()),
                         project_name: Some("Name proj-ties".into()),
+                        ..Default::default()
                     },
                     debug_enabled: false,
                     occurred_at: tie_at,

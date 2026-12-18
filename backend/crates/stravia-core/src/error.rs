@@ -99,11 +99,17 @@ pub enum GatewayError {
     /// Project 的严格滑动窗口已满，客户端应等待后重新提交根请求。
     ProjectRpmExceeded { retry_after_secs: u64 },
 
+    /// 个人所有者的跨项目严格滑动窗口已满，客户端应等待后重新提交根请求。
+    UserRpmExceeded { retry_after_secs: u64 },
+
     /// API Key 达到消费上限，不禁用密钥，也不承诺重试时间。
     ApiKeySpendLimitReached,
 
     /// 项目达到消费上限；额度恢复后仍须通过单 Key 准入。
     ProjectSpendLimitReached,
+
+    /// 个人密钥所属用户跨项目的已用金额达到上限。
+    UserSpendLimitReached,
 
     /// No model matched the requested model / path.
     ModelNotFound { model: String },
@@ -149,7 +155,9 @@ impl GatewayError {
             GatewayError::Forbidden { .. } => StatusCode::FORBIDDEN,
             GatewayError::PrincipalRpmExceeded { .. }
             | GatewayError::ProjectRpmExceeded { .. }
+            | GatewayError::UserRpmExceeded { .. }
             | GatewayError::ApiKeySpendLimitReached
+            | GatewayError::UserSpendLimitReached
             | GatewayError::ProjectSpendLimitReached => StatusCode::TOO_MANY_REQUESTS,
             GatewayError::ModelNotFound { .. } => StatusCode::NOT_FOUND,
             GatewayError::ProtocolUnsupported { .. } => StatusCode::BAD_REQUEST,
@@ -175,8 +183,10 @@ impl GatewayError {
             GatewayError::Forbidden { .. } => "STRAVIA_FORBIDDEN",
             GatewayError::PrincipalRpmExceeded { .. } => "STRAVIA_RPM_LIMIT",
             GatewayError::ProjectRpmExceeded { .. } => "STRAVIA_PROJECT_RPM_LIMIT",
+            GatewayError::UserRpmExceeded { .. } => "STRAVIA_USER_RPM_LIMIT",
             GatewayError::ApiKeySpendLimitReached => "STRAVIA_SPEND_LIMIT",
             GatewayError::ProjectSpendLimitReached => "STRAVIA_PROJECT_SPEND_LIMIT",
+            GatewayError::UserSpendLimitReached => "STRAVIA_USER_SPEND_LIMIT",
             GatewayError::ModelNotFound { .. } => "STRAVIA_NOT_FOUND",
             GatewayError::ProtocolUnsupported { .. } => "STRAVIA_PROTOCOL_UNSUPPORTED",
             GatewayError::ProtocolLossyRejected { .. } => "STRAVIA_PROTOCOL_LOSSY_REJECTED",
@@ -204,8 +214,10 @@ impl GatewayError {
             },
             GatewayError::PrincipalRpmExceeded { .. } => "Principal RPM limit exceeded.".into(),
             GatewayError::ProjectRpmExceeded { .. } => "Project RPM limit exceeded.".into(),
+            GatewayError::UserRpmExceeded { .. } => "User RPM limit exceeded.".into(),
             GatewayError::ApiKeySpendLimitReached => "API key spend limit reached.".into(),
             GatewayError::ProjectSpendLimitReached => "Project spend limit reached.".into(),
+            GatewayError::UserSpendLimitReached => "User spend limit reached.".into(),
             GatewayError::ModelNotFound { model } => {
                 format!("no model found for model: {model}")
             }
@@ -290,6 +302,7 @@ impl GatewayError {
         let mut response =
             (status, Json(serde_json::json!({ "error": error_obj }))).into_response();
         if let Self::PrincipalRpmExceeded { retry_after_secs }
+        | Self::UserRpmExceeded { retry_after_secs }
         | Self::ProjectRpmExceeded { retry_after_secs } = self
         {
             response.headers_mut().insert(
@@ -449,6 +462,12 @@ pub(crate) fn project_media_gateway_error(error: GatewayError) -> MediaErrorProj
             "api_key_spend_limit_reached",
             "API key spend limit reached".to_owned(),
         ),
+        GatewayError::UserSpendLimitReached => (
+            429,
+            "rate_limit_error",
+            "user_spend_limit_reached",
+            "User spend limit reached".to_owned(),
+        ),
         GatewayError::ProjectSpendLimitReached => (
             429,
             "rate_limit_error",
@@ -466,6 +485,12 @@ pub(crate) fn project_media_gateway_error(error: GatewayError) -> MediaErrorProj
             "rate_limit_error",
             "project_rate_limit_exceeded",
             "Project RPM limit exceeded".to_owned(),
+        ),
+        GatewayError::UserRpmExceeded { .. } => (
+            429,
+            "rate_limit_error",
+            "user_rate_limit_exceeded",
+            "User RPM limit exceeded".to_owned(),
         ),
         other => (500, "server_error", "internal_error", other.to_string()),
     };
@@ -587,6 +612,15 @@ mod tests {
                 "rate_limit_error",
                 "project_rate_limit_exceeded",
                 "Project RPM limit exceeded",
+            ),
+            (
+                || GatewayError::UserRpmExceeded {
+                    retry_after_secs: 2,
+                },
+                429,
+                "rate_limit_error",
+                "user_rate_limit_exceeded",
+                "User RPM limit exceeded",
             ),
             (
                 || GatewayError::bad_request("media_invalid", "invalid media"),

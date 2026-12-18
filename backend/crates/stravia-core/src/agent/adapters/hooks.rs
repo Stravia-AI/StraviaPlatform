@@ -28,6 +28,7 @@ impl Hook for AgentDefinitionHook {
     fn create_session(&self, context: &SessionContext) -> Box<dyn HookSession> {
         Box::new(AgentDefinitionHookSession {
             definitions: self.definitions.clone(),
+            tools_fixed: context.tools_fixed,
             expose_turn_ids: context.ingress
                 == stravia_runtime_contract::protocol::ids::OPEN_RESPONSES_2026_04_24,
             turn_ids: Vec::new(),
@@ -37,6 +38,7 @@ impl Hook for AgentDefinitionHook {
 
 struct AgentDefinitionHookSession {
     definitions: AgentDefinitionRegistry,
+    tools_fixed: bool,
     expose_turn_ids: bool,
     turn_ids: Vec<String>,
 }
@@ -45,7 +47,8 @@ struct AgentDefinitionHookSession {
 impl HookSession for AgentDefinitionHookSession {
     async fn handle(&mut self, event: HookEvent<'_>) -> Result<ActionBatch, String> {
         match event {
-            HookEvent::Request { .. } => {
+            // Agent 子轮次的工具集由 Definition 固定，不再注入公开 Agent（包括自身）。
+            HookEvent::Request { .. } if !self.tools_fixed => {
                 let actions = self
                     .definitions
                     .list_public()

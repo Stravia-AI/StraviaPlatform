@@ -313,26 +313,10 @@ def test_restarting_with_entry_list_gates_existing_admin_without_gating_model_ap
         assert _request(base, "/api/v1/auth/state", headers=[("Host", "second.test")])[0] == 200
         assert _request(base, "/v1/models")[0] == 401
         assert _request(base, "/v1/models", headers=protocol_headers)[0] == 200
-        initialize = {
-            "jsonrpc": "2.0", "id": 1, "method": "initialize",
-            "params": {"protocolVersion": "2025-06-18", "capabilities": {},
-                       "clientInfo": {"name": "entry-regression", "version": "1"}},
-        }
-        accept = [("Accept", "application/json, text/event-stream")]
-        assert _request(base, "/mcp", method="POST", headers=accept, payload=initialize)[0] == 401
-        status, initialized = _request(base, "/mcp", method="POST",
-                                       headers=[*accept, *protocol_headers], payload=initialize)
-        assert status == 200
-        if isinstance(initialized, bytes):
-            for event in initialized.replace(b"\r\n", b"\n").split(b"\n\n"):
-                data = b"\n".join(line[5:].lstrip() for line in event.splitlines() if line.startswith(b"data:"))
-                if data:
-                    message = json.loads(data)
-                    if message.get("id") == 1:
-                        initialized = message
-                        break
-        assert isinstance(initialized, dict)
-        assert initialized["result"]["protocolVersion"] == "2025-06-18"
+        # 退役路径不再享有模型入口的独立认证豁免；允许的管理来源也不能握手。
+        for path in ("/mcp", "/mcp/group/demo"):
+            assert _request(base, path, method="POST", headers=protocol_headers, payload={})[0] == 403
+            assert _request(base, path, method="POST", headers=allowed, payload={})[0] == 404
     finally:
         stop_stravia_server(proc, logs)
     proc, logs = start_stravia_server(

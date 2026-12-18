@@ -22,7 +22,7 @@ from tests.common.observation_contents import input_text
 from tests.common.helpers import (
     create_scoped_project,
     find_free_port, http_request, initialize_server, minimal_mock_provider,
-    start_stravia_server, stop_stravia_server, upload_artifact, wait_for_setup_token, wait_until_ready,
+    start_stravia_server, stop_stravia_server, wait_for_setup_token, wait_until_ready,
 )
 from tests.e2e.admin.test_observations import (
     _create_route, _detail, _finished_detail, _proxy, _route_interactions, _wait_for,
@@ -61,7 +61,7 @@ def usage_upstream():
                 entered.set()
                 assert release.wait(15), "test did not close cancelled stream"
                 return
-            if scenario == "blocked":
+            if scenario == "blocked" or (isinstance(content, list) and getattr(self.server, "block_media", False)):
                 entered.set()
                 assert release.wait(15), "test did not release upstream barrier"
             if scenario == "stream-error":
@@ -108,6 +108,9 @@ def usage_upstream():
                          "prompt_tokens_details": {"cached_tokens": 0},
                          "completion_tokens_details": {"reasoning_tokens": 0}}
             answer = "ok"
+            if scenario == "upload-grant":
+                self.server.upload_prompt = "/v1/artifacts" in json.dumps(request)
+                answer = "<stravia-upload-key>"
             if isinstance(content, list):
                 sources = []
                 for part in content:
@@ -124,7 +127,19 @@ def usage_upstream():
                         "answer": "A single pixel. " + " ".join(f"[{path}]" for path in sources),
                         "artifacts": [{"path": path} for path in sources], "limitations": [],
                     })
-            if scenario in ("tool-call", "tool-call-recovered"):
+            if request["messages"][-1]["role"] == "tool" and request["messages"][-1].get("tool_call_id") == "private-read":
+                answer = content
+            if scenario.startswith("key-read "):
+                assert any(t["function"]["name"] == "StraviaRead" for t in request["tools"])
+                body = json.dumps({
+                    "id": "read", "object": "chat.completion", "model": request["model"],
+                    "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
+                        "role": "assistant", "content": None, "tool_calls": [{"id": "private-read", "type": "function",
+                        "function": {"name": "StraviaRead", "arguments": json.dumps({"path": scenario[9:]})}}],
+                    }}], "usage": usage,
+                }).encode()
+                content_type = "application/json"
+            elif scenario in ("tool-call", "tool-call-recovered"):
                 # 客户端工具交接：运行以 waiting_client 收口，而不是 completed。
                 body = json.dumps({
                     "id": "local-tool-call", "object": "chat.completion", "model": request["model"],
@@ -196,6 +211,7 @@ def _usage_server(backend, stravia_binary: Path, storage_runtime: dict[str, Any]
             session = initialize_server(base, wait_for_setup_token(logs, process), database)
             yield {"admin": base, "proxy": base, "auth": session.auth_headers(),
                    "mock": f"http://127.0.0.1:{upstream.server_port}", "entered": entered, "release": release,
+                   "upstream": upstream,
                    "attempts": attempts,
                    "backend": backend, "data_dir": data_dir, "schema": schema,
                    "storage_runtime": storage_runtime, "process": process}
@@ -1220,46 +1236,19 @@ def test_capability_upstream_failure_counts_as_upstream_error(usage_env):
             headers=env["auth"],
         )
         assert status == 200, body
-        status, body = http_request(
-            "POST", f"{env['admin']}/api/v1/api-keys",
-            payload={
-                "name": "usage-capability-key",
-                "project_id": create_scoped_project(env["admin"], env["auth"], [vision_route]),
-                "transparent_injection_enabled": True,
-            },
-            headers=env["auth"],
-        )
-        assert status == 200, body
-        key = body["data"]["key"]
-        auth = {"Authorization": f"Bearer {key}"}
+        # OAuth 工具是独立根请求；图片理解实际访问失败的回环供应商。
+        from tests.e2e.storage.test_cli_files import frame, send
+        from tests.e2e.storage.test_cli_tools import login, tools
+
+        project = create_scoped_project(env["admin"], env["auth"], [vision_route])
         image = base64.b64decode(PNG)
-        status, artifact = upload_artifact(env["proxy"], auth, image, "image/png")
-        assert status == 201 and artifact["mime_type"] == "image/png", artifact
-        # 媒体理解由 MCP 读取同步触发；它经 Provider 发出的尝试属于 capability。
-        status, queried = http_request(
-            "POST", f"{env['proxy']}/mcp",
-            {
-                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                "params": {
-                    "name": "StraviaRead", "arguments": {"path": artifact["path"]},
-                    "_meta": {
-                        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-                        "io.modelcontextprotocol/clientCapabilities": {},
-                    },
-                },
-            },
-            {
-                **auth, "Accept": "application/json, text/event-stream",
-                "MCP-Protocol-Version": "2026-07-28",
-                "Mcp-Method": "tools/call", "Mcp-Name": "StraviaRead",
-            },
-            timeout=60,
-        )
-        assert status == 200, queried
+        file = {"pointer": "/path", "mime_type": "image/png", "size": len(image)}
+        response = send(tools(env, project), login(env, project), frame({"path": None}, [file], image))
+        assert response.status_code == 200 and response.json()["is_error"], response.text
 
         clear(env)
         overview = stats(env)
-        # MCP 读取是独立运行：失败计入失败的请求，capability 尝试计入上游口径。
+        # CLI 读取是独立运行：失败计入失败的请求，capability 尝试计入上游口径。
         assert overview["total_requests"] == 1
         assert_split(overview, terminal=1, failed=1, upstream=1, errors=1)
         rows = {row["provider_id"]: row for row in stats(env, "providers")}

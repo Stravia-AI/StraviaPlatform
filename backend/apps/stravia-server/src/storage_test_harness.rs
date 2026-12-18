@@ -192,6 +192,7 @@ async fn prepare_usage_upgrade_fixture(fixture: &str) -> anyhow::Result<()> {
                 | "cost-and-billing"
                 | "shared-content-history"
                 | "legacy-credential-mappings"
+                | "cli-before-rotation"
         ),
         "invalid upgrade fixture"
     );
@@ -201,6 +202,7 @@ async fn prepare_usage_upgrade_fixture(fixture: &str) -> anyhow::Result<()> {
         "cost-and-billing" => 29,
         "shared-content-history" => 36,
         "legacy-credential-mappings" => 54,
+        "cli-before-rotation" => 103,
         _ => 17,
     };
     let backend = env::var("STRAVIA_STORAGE_BACKEND").context("STRAVIA_STORAGE_BACKEND")?;
@@ -226,7 +228,7 @@ async fn prepare_usage_upgrade_fixture(fixture: &str) -> anyhow::Result<()> {
             );
             if matches!(
                 fixture,
-                "shared-content-history" | "legacy-credential-mappings"
+                "shared-content-history" | "legacy-credential-mappings" | "cli-before-rotation"
             ) {
                 // 历史转换依赖宿主钩子，不能只执行 schema SQL 来构造旧库。
                 stravia_core::migrations::run_sqlite_migrator(&pool, &prefix, None).await?;
@@ -262,7 +264,7 @@ async fn prepare_usage_upgrade_fixture(fixture: &str) -> anyhow::Result<()> {
                 );
                 if matches!(
                     fixture,
-                    "shared-content-history" | "legacy-credential-mappings"
+                    "shared-content-history" | "legacy-credential-mappings" | "cli-before-rotation"
                 ) {
                     stravia_core::migrations::run_postgres_migrator(&pool, &prefix, None).await?;
                 } else {

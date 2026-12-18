@@ -340,11 +340,14 @@ async fn concurrent_key_rebinding_cannot_grant_old_project_permissions() -> anyh
     let key = source
         .api_keys()
         .expect("api keys")
-        .create(CreateApiKey {
-            name: "moving key".into(),
-            project_id: Some(old.id.clone()),
-            ..Default::default()
-        })
+        .create(
+            None,
+            CreateApiKey {
+                name: "moving key".into(),
+                project_id: Some(old.id.clone()),
+                ..Default::default()
+            },
+        )
         .await?;
     let controlled = Arc::new(ControlledStorage::new(source));
     let config = RuntimeConfig::attach(controlled.clone()).await?;
@@ -427,11 +430,14 @@ async fn concurrent_project_model_changes_do_not_freeze_old_permissions() -> any
     let key = config
         .api_keys()
         .expect("api keys")
-        .create(CreateApiKey {
-            name: "restricted key".into(),
-            project_id: Some(project.id.clone()),
-            ..Default::default()
-        })
+        .create(
+            None,
+            CreateApiKey {
+                name: "restricted key".into(),
+                project_id: Some(project.id.clone()),
+                ..Default::default()
+            },
+        )
         .await?;
 
     auth.find_api_key(&key.token).await?.expect("key");

@@ -45,7 +45,6 @@ fn response_compression() -> CompressionLayer<impl Predicate> {
 mod search;
 
 pub fn create_router(gateway: Gateway) -> Router {
-    let mcp_router = crate::mcp::router(gateway.clone());
     let observation_gateway = gateway.clone();
     let router = Router::new()
         .route("/v1/web/search", post(search::handler))
@@ -76,7 +75,6 @@ pub fn create_router(gateway: Gateway) -> Router {
         .route("/omp/models", get(handler::omp_models_list))
         .route("/antigravity/models", get(handler::antigravity_models_list))
         .with_state(gateway)
-        .merge(mcp_router)
         .fallback(protocol_not_found)
         .method_not_allowed_fallback(protocol_not_found);
 

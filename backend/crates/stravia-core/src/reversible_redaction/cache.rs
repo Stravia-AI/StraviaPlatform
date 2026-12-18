@@ -143,7 +143,8 @@ fn snapshot_weight(mappings: &Vec<Mapping>) -> usize {
 #[async_trait]
 impl MappingStore for CachedMappingStore {
     async fn active(&self, principal: &Principal) -> Result<MappingSnapshot, RedactionError> {
-        let key = principal.api_key_id();
+        let key = principal.continuation_key();
+        let key = key.as_str();
         if let Some(entry) = self.cached::<MappingSnapshot>(MAPPINGS, key).await {
             return Ok(Arc::clone(&entry.value));
         }

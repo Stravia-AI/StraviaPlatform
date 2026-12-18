@@ -101,7 +101,7 @@ impl PlatformTool for AgentCallPlatformTool {
     }
 }
 
-pub(crate) struct AgentCallMcpTool {
+pub(crate) struct AgentCallPublicTool {
     definition_id: AgentDefinitionId,
     name: String,
     description: String,
@@ -109,7 +109,7 @@ pub(crate) struct AgentCallMcpTool {
     gateway: Gateway,
 }
 
-impl AgentCallMcpTool {
+impl AgentCallPublicTool {
     pub(crate) fn new(
         definition_id: AgentDefinitionId,
         slug: &str,
@@ -126,14 +126,14 @@ impl AgentCallMcpTool {
         }
     }
 
-    async fn resolve_mcp_project_id(&self, context: &McpContext) -> String {
+    async fn resolve_project_id(&self, context: &ToolContext, principal: &Principal) -> String {
         let trimmed = context.project_id.trim();
         if !trimmed.is_empty() && trimmed != crate::db::models::DEFAULT_PROJECT_ID {
             return trimmed.to_owned();
         }
         self.gateway
             .effective_project_config()
-            .resolve_project_id_for_principal(&Principal::new(context.api_key_id.clone()))
+            .resolve_project_id_for_principal(principal)
             .await
     }
 
@@ -195,9 +195,14 @@ impl AgentCallMcpTool {
     }
 }
 #[async_trait]
-impl McpTool for AgentCallMcpTool {
+impl PublicTool for AgentCallPublicTool {
     fn name(&self) -> &str {
         &self.name
+    }
+
+    fn supports_cli(&self) -> bool {
+        // 仅从 AgentDefinitionRegistry::list_public 装配，不以名称前缀授予访问权。
+        true
     }
 
     fn description(&self) -> Option<&str> {
@@ -234,14 +239,26 @@ impl McpTool for AgentCallMcpTool {
             .any(|model| model.id == model_id || model.model_id == model_id)
     }
 
-    async fn available(&self, context: &McpContext) -> Result<bool, McpToolError> {
-        if !crate::mcp::bridge::api_key_allows_mcp(&self.gateway, &context.api_key_id).await? {
+    async fn available(&self, context: &ToolContext) -> Result<bool, ToolError> {
+        let principal = &context.execution_principal();
+        if context.result_only {
+            let Some(model_id) = self
+                .runner
+                .definition_model_for_principal(principal, &self.definition_id)
+                .await
+            else {
+                return Ok(false);
+            };
+            return Ok(Security::new(self.gateway.storage.auth())
+                .cli_result_models(&context.project_id)
+                .await
+                .is_ok_and(|models| models.allows(&model_id)));
+        }
+        if !crate::public_tools::bridge::principal_available(&self.gateway, principal).await? {
             return Ok(false);
         }
-
-        let principal = Principal::new(context.api_key_id.clone());
-        let project_id = self.resolve_mcp_project_id(context).await;
-        let Some(model_id) = self.effective_model_id(&project_id, Some(&principal)).await else {
+        let project_id = self.resolve_project_id(context, principal).await;
+        let Some(model_id) = self.effective_model_id(&project_id, Some(principal)).await else {
             return Ok(false);
         };
         let model = self
@@ -259,39 +276,37 @@ impl McpTool for AgentCallMcpTool {
         let security = Security::new(self.gateway.storage.auth());
         if self.is_capability_owned() {
             Ok(security
-                .authorize_principal_capability(&principal)
+                .authorize_principal_capability(principal)
                 .await
                 .is_ok())
         } else {
             Ok(security
-                .authorize_principal_model(&principal, &model)
+                .authorize_principal_model(principal, &model)
                 .await
                 .is_ok())
         }
     }
 
-    async fn call(
-        &self,
-        arguments: Value,
-        context: &McpContext,
-    ) -> Result<McpToolOutput, McpToolError> {
+    async fn call(&self, arguments: Value, context: &ToolContext) -> Result<ToolOutput, ToolError> {
         use stravia_runtime_contract::protocol::ir::{AiItem, AiRequest, MessageContent, Role};
 
-        let principal = Principal::new(context.api_key_id.clone());
+        let principal = context.execution_principal();
+        let principal_is_cli = principal.cli_identity().is_some();
         let cancellation = context
             .execution()
             .map(|(cancellation, _)| cancellation)
             .or_else(|| context.request_cancellation())
             .unwrap_or_default();
-        // MCP tool calls have no inference ingress of their own. Admit a
+        // Standalone calls have no inference ingress of their own. Admit a
         // standalone Run so the Agent's model turns carry cost and billing
         // attribution; an inherited scope (Hook/Platform tool) is reused.
-        let scope = crate::mcp::bridge::StandaloneMcpObservationScope::enter(&self.gateway, || {
-            crate::mcp::bridge::StandaloneMcpObservation {
+        let scope = crate::public_tools::bridge::StandaloneToolObservationScope::enter(
+            &self.gateway,
+            || crate::public_tools::bridge::StandaloneToolObservation {
                 run_id: stravia_runtime_contract::identifier::new_type_id(
                     stravia_runtime_contract::identifier::prefix::RUN,
                 ),
-                principal_id: principal.api_key_id().to_owned(),
+                principal: principal.clone(),
                 tool_name: self.name.clone(),
                 route_id: self.name.clone(),
                 model_display_name: Some(self.definition_id.as_str().to_owned()),
@@ -305,8 +320,8 @@ impl McpTool for AgentCallMcpTool {
                         meta: None,
                     }],
                 ),
-            }
-        })
+            },
+        )
         .await;
         let result = scope
             .run(
@@ -326,9 +341,30 @@ impl McpTool for AgentCallMcpTool {
                 },
             )
             .await;
-        let output =
-            result.map_err(|error| McpToolError::new("agent_call_failed", error.message))?;
-        Ok(McpToolOutput::success(output))
+        match result {
+            Ok(output) => Ok(ToolOutput::success(output)),
+            Err(error) if principal_is_cli => match error.code.as_str() {
+                "invalid_agent_input"
+                | "artifact_limit"
+                | "artifact_bytes_limit"
+                | "artifact_mime_type_denied" => {
+                    Err(ToolError::new("invalid_input", error.message))
+                }
+                "parent_turn_unavailable"
+                | "parent_turn_definition_mismatch"
+                | "artifact_unavailable" => {
+                    // 不区分过期、不存在、异主体或不同定义，不公开存储错误。
+                    Ok(ToolOutput::execution_error(serde_json::json!({
+                        "error": {"code": "reference_unavailable", "message": "Agent reference unavailable"}
+                    })))
+                }
+                "cancelled" => Err(ToolError::new("cancelled", error.message)),
+                _ => Ok(ToolOutput::execution_error(serde_json::json!({
+                    "error": {"code": "agent_call_failed", "message": "Agent execution failed"}
+                }))),
+            },
+            Err(error) => Err(ToolError::new("agent_call_failed", error.message)),
+        }
     }
 }
 

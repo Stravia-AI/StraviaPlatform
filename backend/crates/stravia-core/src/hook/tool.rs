@@ -423,7 +423,7 @@ mod tests {
                     cancellation: stravia_runtime_contract::CancellationToken::new(),
                     progress: None,
                 },
-                crate::tool_execution::ExecutionSource::Mcp,
+                crate::tool_execution::ExecutionSource::Standalone,
             )
             .await
             .result;

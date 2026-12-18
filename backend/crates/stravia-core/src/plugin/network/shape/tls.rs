@@ -467,6 +467,14 @@ impl ResolvedTls {
             // rustls uses its first group for the initial share; the hook keeps
             // the independently captured supported_groups wire order intact.
             provider.kx_groups[..=selected].rotate_right(1);
+            if requested
+                == [
+                    rustls::NamedGroup::X25519MLKEM768,
+                    rustls::NamedGroup::secp384r1,
+                ]
+            {
+                provider.kx_groups[0] = super::kx::X25519MLKEM768_WITH_P384;
+            }
             let active = provider.kx_groups[0]
                 .start()
                 .map_err(|e| ShapeError::field("key_shares", e))?;
@@ -651,6 +659,7 @@ impl ResolvedTls {
             supported_groups,
             extension_order: shape.extension_order.clone(),
             raw_extensions,
+            ech_grease: shape.ech_grease,
             omit_extensions: shape.omit_extensions.clone(),
             padding,
             renegotiation,

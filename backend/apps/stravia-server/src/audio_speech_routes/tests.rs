@@ -86,10 +86,17 @@ impl WorkerAdmissionPolicy for MultiWorkerTestAdmissionPolicy {
 async fn start_test_server(
     _use_sqlite: bool,
 ) -> anyhow::Result<(Gateway, crate::RunningHttpServer, tempfile::TempDir)> {
+    start_server_with_tool_wait(false).await
+}
+
+async fn start_server_with_tool_wait(
+    test_tool_wait_elapsed: bool,
+) -> anyhow::Result<(Gateway, crate::RunningHttpServer, tempfile::TempDir)> {
     stravia_core::test_support::enable_shared_test_cache();
     let tmp = tempfile::tempdir()?;
     let gateway = GatewayBuilder::new(GatewayConfig {
         data_dir: tmp.path().to_path_buf(),
+        test_tool_wait_elapsed,
         ..Default::default()
     })
     .worker_control_plane_config(WorkerControlPlaneConfig::default())
@@ -1591,18 +1598,28 @@ async fn media_generation_config_http_roundtrip_and_dynamic_candidates() -> anyh
 #[tokio::test]
 async fn stravia_generate_speech_e2e_with_mock_worker_artifact_billing_and_schema()
 -> anyhow::Result<()> {
+    speech_generation(false).await
+}
+
+#[tokio::test]
+async fn stravia_generate_speech_cli_handoff_rechecks_access_without_rebilling()
+-> anyhow::Result<()> {
+    speech_generation(true).await
+}
+
+async fn speech_generation(cli_handoff: bool) -> anyhow::Result<()> {
     use stravia_core::media_generation::{
         ImageGenerationConfig, MediaGenerationConfig, SpeechGenerationConfig,
     };
 
-    let (gateway, server, _tmp) = start_test_server(false).await?;
+    let (gateway, server, _tmp) = start_server_with_tool_wait(cli_handoff).await?;
     let addr = server.local_addr();
     let (worker_id, worker_cred) = create_active_worker(&gateway, "tts-tool-worker").await?;
 
     let mut non_stream_caps = default_streaming_caps();
     non_stream_caps.supports_streaming = false;
 
-    let mut ws = connect_mock_worker(
+    let ws = connect_mock_worker(
         addr,
         &worker_cred,
         tts_hello("rt-tool", "audio_cpp", "kokoro-82m", non_stream_caps),
@@ -1645,17 +1662,33 @@ async fn stravia_generate_speech_e2e_with_mock_worker_artifact_billing_and_schem
             transparent_injection_enabled: true,
         })
         .await?;
+    let mp3 = valid_mp3_bytes();
+    let mp3_len = mp3.len() as u64;
+    let (release, worker_release) = oneshot::channel();
+    let worker_task = tokio::spawn(speech_tool_worker(
+        ws,
+        addr,
+        worker_cred,
+        mp3.clone(),
+        cli_handoff.then_some(worker_release),
+    ));
+    if cli_handoff {
+        cli_speech_handoff(&gateway, api_key.id, release, &mp3).await?;
+        worker_task.await?;
+        server.shutdown().await?;
+        return Ok(());
+    }
     let principal = Principal::new(api_key.id.clone());
-    let mcp_ctx = stravia_core::mcp::McpContext::new(api_key.id.clone());
+    let tool_ctx = stravia_core::public_tools::ToolContext::new(api_key.id.clone());
 
-    // 1. Neither enabled -> StraviaGenerate is NOT available via MCP.
-    let mcp_tool = gateway
-        .mcp_registry()
+    // 1. Neither enabled -> StraviaGenerate is NOT available via the public tool registry.
+    let public_tool = gateway
+        .public_tool_registry()
         .internal_tools()
         .into_iter()
         .find(|t| t.name() == "StraviaGenerate")
-        .expect("StraviaGenerate registered in MCP registry");
-    assert!(!mcp_tool.available(&mcp_ctx).await?);
+        .expect("StraviaGenerate registered in the public tool registry");
+    assert!(!public_tool.available(&tool_ctx).await?);
 
     // 2. Enable speech only -> StraviaGenerate is available with speech-only dynamic schema.
     let saved = gateway
@@ -1666,8 +1699,8 @@ async fn stravia_generate_speech_e2e_with_mock_worker_artifact_billing_and_schem
         })
         .await?;
     assert!(saved.validation.speech.valid);
-    assert!(mcp_tool.available(&mcp_ctx).await?);
-    let schema = mcp_tool.input_schema_for(&mcp_ctx).await;
+    assert!(public_tool.available(&tool_ctx).await?);
+    let schema = public_tool.input_schema_for(&tool_ctx).await;
     assert_eq!(schema["properties"]["type"]["enum"], json!(["speech"]));
     assert_eq!(
         schema["properties"]["model"]["enum"],
@@ -1677,10 +1710,10 @@ async fn stravia_generate_speech_e2e_with_mock_worker_artifact_billing_and_schem
     assert!(schema["properties"]["input"]["properties"]["prompt"].is_null());
 
     // 3. Reject pcm & aac & disabled image subtype before hitting Worker.
-    let pcm_out = mcp_tool
+    let pcm_out = public_tool
         .call(
             json!({"type": "speech", "model": "tts-tool-route", "input": {"text": "hello", "format": "pcm"}}),
-            &mcp_ctx,
+            &tool_ctx,
         )
         .await?;
     assert!(pcm_out.is_error);
@@ -1689,10 +1722,10 @@ async fn stravia_generate_speech_e2e_with_mock_worker_artifact_billing_and_schem
         "unsupported_parameter"
     );
 
-    let aac_out = mcp_tool
+    let aac_out = public_tool
         .call(
             json!({"type": "speech", "model": "tts-tool-route", "input": {"text": "hello", "format": "aac"}}),
-            &mcp_ctx,
+            &tool_ctx,
         )
         .await?;
     assert!(aac_out.is_error);
@@ -1701,10 +1734,10 @@ async fn stravia_generate_speech_e2e_with_mock_worker_artifact_billing_and_schem
         "unsupported_parameter"
     );
 
-    let img_out = mcp_tool
+    let img_out = public_tool
         .call(
             json!({"type": "image", "model": "tts-tool-route", "input": {"prompt": "a blue cat"}}),
-            &mcp_ctx,
+            &tool_ctx,
         )
         .await?;
     assert!(img_out.is_error);
@@ -1723,7 +1756,7 @@ async fn stravia_generate_speech_e2e_with_mock_worker_artifact_billing_and_schem
         .await?;
     assert!(!saved.validation.image.valid);
     assert!(saved.validation.speech.valid);
-    let metadata = mcp_tool.resolve_metadata(&mcp_ctx).await?;
+    let metadata = public_tool.resolve_metadata(&tool_ctx).await?;
     assert_eq!(
         metadata.input_schema["properties"]["type"]["enum"],
         json!(["speech"])
@@ -1746,17 +1779,17 @@ async fn stravia_generate_speech_e2e_with_mock_worker_artifact_billing_and_schem
             .unwrap()
             .contains("Available image Route IDs")
     );
-    let mismatch = mcp_tool.call(json!({"type":"image","model":"tts-tool-route","input":{"prompt":"no speech as image"}}), &mcp_ctx).await?;
+    let mismatch = public_tool.call(json!({"type":"image","model":"tts-tool-route","input":{"prompt":"no speech as image"}}), &tool_ctx).await?;
     assert_eq!(
         mismatch.structured_content["error"]["code"],
         "media_generation_route_purpose_mismatch"
     );
     let internal_id = gateway.admin().get_model("tts-tool-route").await?.id;
     for model in [internal_id.as_str(), "TTS-TOOL-ROUTE"] {
-        let rejected = mcp_tool
+        let rejected = public_tool
             .call(
                 json!({"type":"speech","model":model,"input":{"text":"must not send"}}),
-                &mcp_ctx,
+                &tool_ctx,
             )
             .await?;
         assert_eq!(
@@ -1765,12 +1798,14 @@ async fn stravia_generate_speech_e2e_with_mock_worker_artifact_billing_and_schem
         );
     }
 
-    // 4. Execute StraviaGenerate(type: "speech") end-to-end with Mock Worker!
-    let mp3 = valid_mp3_bytes();
-    let mp3_len = mp3.len() as u64;
-    let cred_clone = worker_cred.clone();
-    let mp3_for_worker = mp3.clone();
-    let worker_task = tokio::spawn(async move {
+    async fn speech_tool_worker(
+        mut ws: WebSocketStream<TcpStream>,
+        addr: SocketAddr,
+        worker_cred: String,
+        mp3: Vec<u8>,
+        release: Option<oneshot::Receiver<()>>,
+    ) {
+        let mp3_len = mp3.len() as u64;
         let http = reqwest::Client::new();
         while let Some(Ok(WsMessage::Text(text))) = ws.next().await {
             if let PlatformToWorkerMessage::TaskSubmit(submit) =
@@ -1779,14 +1814,24 @@ async fn stravia_generate_speech_e2e_with_mock_worker_artifact_billing_and_schem
                 let TaskPayload::Tts(tts) = &submit.payload else {
                     panic!("expected Tts");
                 };
-                assert_eq!(tts.voice, "af_heart");
-                assert_eq!(tts.text, "你好世界");
+                assert_eq!(submit.model_id.as_str(), "kokoro-82m");
+                assert_eq!(tts.response_format, AudioFormat::Mp3);
+                if let Some(release) = release {
+                    assert_eq!(tts.voice, "af_bella");
+                    assert_eq!(tts.text, "朗读测试");
+                    assert_eq!(tts.instructions.as_deref(), Some("quietly"));
+                    assert_eq!(tts.speed, Some(1.25));
+                    release.await.unwrap();
+                } else {
+                    assert_eq!(tts.voice, "af_heart");
+                    assert_eq!(tts.text, "你好世界");
+                }
                 let grant = submit.transfer_grants.get("output").expect("upload grant");
                 let up = http
                     .put(format!("http://{addr}{}", grant.url))
-                    .header("authorization", format!("Bearer {cred_clone}"))
+                    .header("authorization", format!("Bearer {worker_cred}"))
                     .header("content-type", "audio/mpeg")
-                    .body(mp3_for_worker.clone())
+                    .body(mp3)
                     .send()
                     .await
                     .unwrap();
@@ -1811,15 +1856,16 @@ async fn stravia_generate_speech_e2e_with_mock_worker_artifact_billing_and_schem
                 ))
                 .unwrap();
                 ws.send(WsMessage::Text(finished.into())).await.unwrap();
-                break;
+                return;
             }
         }
-    });
+        panic!("worker disconnected before speech generation");
+    }
 
-    let ok_out = mcp_tool
+    let ok_out = public_tool
         .call(
             json!({"type": "speech", "model": "tts-tool-route", "input": {"text": "你好世界", "format": "mp3"}}),
-            &mcp_ctx,
+            &tool_ctx,
         )
         .await?;
     assert!(
@@ -1857,8 +1903,124 @@ async fn stravia_generate_speech_e2e_with_mock_worker_artifact_billing_and_schem
         .expect("artifact metadata");
     assert_eq!(meta.mime_type, "audio/mpeg");
     assert_eq!(meta.size, mp3_len);
-
     worker_task.await?;
     server.shutdown().await?;
+    Ok(())
+}
+
+async fn cli_speech_handoff(
+    gateway: &Gateway,
+    key_id: String,
+    release: oneshot::Sender<()>,
+    mp3: &[u8],
+) -> anyhow::Result<()> {
+    use stravia_core::media_generation::{
+        ImageGenerationConfig, MediaGenerationConfig, SpeechGenerationConfig,
+    };
+    use stravia_core::public_tools::ToolContext;
+    gateway
+        .admin()
+        .update_media_generation_config(MediaGenerationConfig {
+            image: ImageGenerationConfig { enabled: true },
+            speech: SpeechGenerationConfig { enabled: true },
+        })
+        .await?;
+    let auth = AdminAuth::new(gateway.storage.clone());
+    auth.ensure_native_admin().await?;
+    let native = auth.login_native().await?;
+    let state = crate::http_auth::AdminHttpState::single_admin(auth, AdminMode::Desktop);
+    let user = state
+        .auth_provider
+        .authenticate(&native.access_token)
+        .await?;
+    let context = ToolContext::cli(user.user_id.clone(), "default".into());
+    let tools = gateway.authorize_tools(context, "unified").await.unwrap();
+    let descriptor = tools
+        .list()
+        .await?
+        .into_iter()
+        .find(|t| t.exposed_name == "StraviaGenerate")
+        .expect("CLI speech tool");
+    let props = &descriptor.input_schema["properties"];
+    assert_eq!(props["type"]["enum"], json!(["speech"]));
+    assert_eq!(props["model"]["enum"], json!(["tts-tool-route"]));
+    assert!(props["input"]["properties"]["reference_images"].is_null());
+    let generate = tools.call(
+        "StraviaGenerate",
+        json!({"type":"speech", "model":"tts-tool-route", "input":{
+            "text":"朗读测试", "voice":"af_bella", "instructions":"quietly", "speed":1.25, "format":"mp3"
+        }}),
+        Default::default(),
+    );
+    let task = generate.await?.structured_content;
+    assert!(matches!(
+        task["status"].as_str(),
+        Some("pending" | "running")
+    ));
+    let query = json!({"path":task["path"],"body":{"wait":30}});
+    release.send(()).unwrap();
+    let output = tools
+        .call("StraviaRead", query.clone(), Default::default())
+        .await?;
+    assert_eq!(output.structured_content["status"], "completed");
+    let audio = &output.structured_content["result"];
+    assert_eq!(audio["voice_used"], "af_bella");
+    assert_eq!(audio["media"]["duration_ms"], 1_234);
+    assert_eq!(audio["size"], mp3.len());
+    assert_eq!(audio["mime_type"], "audio/mpeg");
+    let cli_path = audio["path"].as_str().unwrap();
+    assert!(cli_path.starts_with("stravia://artifacts/"));
+    assert_eq!(
+        reqwest::get(audio["download_url"].as_str().unwrap())
+            .await?
+            .bytes()
+            .await?,
+        mp3
+    );
+    for other in [
+        ToolContext::new(key_id),
+        ToolContext::cli("other-user".into(), "default".into()),
+    ] {
+        let other = gateway.authorize_tools(other, "unified").await.unwrap();
+        let denied = other
+            .call("StraviaRead", query.clone(), Default::default())
+            .await?;
+        assert!(denied.is_error && denied.structured_content.get("result").is_none());
+        let download = other
+            .call(
+                "StraviaRead",
+                json!({"path":format!("{cli_path}:download")}),
+                Default::default(),
+            )
+            .await?;
+        // 同步窗口已耗尽；独立的下载授权请求也可能先交付任务引用。
+        if !download.is_error {
+            let lookup = json!({"path":download.structured_content["path"],"body":{"wait":30}});
+            let terminal = other
+                .call("StraviaRead", lookup, Default::default())
+                .await?;
+            assert_eq!(terminal.structured_content["status"], "failed");
+            assert!(terminal.structured_content.get("result").is_none());
+        }
+        assert!(download.structured_content.get("download_url").is_none());
+    }
+    gateway
+        .admin()
+        .update_media_generation_config(MediaGenerationConfig {
+            image: ImageGenerationConfig { enabled: true },
+            speech: SpeechGenerationConfig { enabled: false },
+        })
+        .await?;
+    let revoked = tools
+        .call("StraviaRead", query, Default::default())
+        .await
+        .unwrap_err();
+    assert_eq!(revoked.code, "authorization_failed");
+    gateway.admin().observation_flush().await?;
+    let usage = gateway
+        .admin()
+        .user_spend(&user, state.authorizer.as_ref(), None)
+        .await?;
+    assert_eq!(usage["spend"]["spent"], "0.00006");
     Ok(())
 }

@@ -42,6 +42,11 @@ async function submit(): Promise<void> {
   try {
     const session = await login(submittedUsername, password)
     queryClient.setQueryData(adminIdentityQuery.queryKey, { username: session.username })
+    const cli = page.url.searchParams.get('cli')
+    if (cli?.startsWith('?')) {
+      window.location.replace(`/cli/authorize${cli}`)
+      return
+    }
     await personalSettings.refresh()
     await goto(resolve(page.state.projectReturn ?? '/'), { replace: true })
   } catch (cause) {

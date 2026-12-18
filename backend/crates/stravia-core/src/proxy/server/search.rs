@@ -24,14 +24,17 @@ async fn admit(
 ) -> Result<direct::AdmittedSearch, GatewayError> {
     let headers = http.headers();
     let credential = if headers.get_all(header::AUTHORIZATION).iter().count() == 1 {
-        ClientCredential::from_mcp_headers(headers)
+        ClientCredential::from_bearer_headers(headers)
     } else {
         ClientCredential::from_secret(None)
     };
     let auth = Security::new(gateway.storage.auth())
         .authenticated_principal(&credential)
         .await?;
-    ingress.set_authenticated_source(auth.principal.api_key_id(), &auth.api_key_name);
+    ingress.set_authenticated_source(
+        auth.principal.api_key_id().expect("authenticated API key"),
+        &auth.api_key_name,
+    );
     ingress.set_authenticated_project(&auth.project_id, &auth.project_name);
     if http.uri().query().is_some_and(|query| !query.is_empty()) {
         return Err(GatewayError::bad_request(

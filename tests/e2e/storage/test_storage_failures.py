@@ -508,6 +508,11 @@ def media_background_upstream():
                         {'id': 'client-probe', 'type': 'function',
                          'function': {'name': 'local_probe', 'arguments': '{}'}}]}
                     finish = 'tool_calls'
+                elif len(parent_requests) == 3:
+                    message = {'role': 'assistant', 'content': '', 'tool_calls': [
+                        {'id': 'query-task', 'type': 'function', 'function': {'name': 'StraviaRead',
+                         'arguments': json.dumps({'path': self.server.task_path, 'body': {'wait': 30}})}}]}
+                    finish = 'tool_calls'
                 else:
                     message = {'role': 'assistant', 'content': 'background continuation completed'}
                     finish = 'stop'
@@ -645,17 +650,14 @@ def test_storage_failure_preserves_published_background_media_task(
             assert delivered['status'] == 'running', delivered
             assert not release.is_set(), 'Marker restoration waited for background completion'
             release.set()
-            status, queried = http_request('POST', env['proxy'] + '/mcp', {
-                'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call', 'params': {
-                    'name': 'StraviaRead', 'arguments': {'path': delivered['path'], 'body': {'wait': 30}},
-                    '_meta': {'io.modelcontextprotocol/protocolVersion': '2026-07-28',
-                              'io.modelcontextprotocol/clientCapabilities': {}}}},
-                {**auth, 'Accept': 'application/json, text/event-stream',
-                 'MCP-Protocol-Version': '2026-07-28', 'Mcp-Method': 'tools/call',
-                 'Mcp-Name': 'StraviaRead'}, timeout=45)
+            upstream.task_path = delivered['path']
+            status, queried = http_request('POST', env['proxy'] + '/v1/chat/completions', {
+                'model': 'background-media-parent', 'messages': [{'role': 'user', 'content': 'read the task'}],
+                'tools': [{'type': 'function', 'function': {'name': 'StraviaRead', 'parameters': {'type': 'object'}}}],
+            }, auth, timeout=45)
             assert status == 200, queried
-            assert not queried['result']['isError'], queried
-            completed = queried['result']['structuredContent']
+            result, = [m for m in parent_requests[-1]['messages'] if m.get('tool_call_id') == 'query-task']
+            completed = json.loads(result['content'])
             assert completed['status'] == 'completed', completed
             assert completed['result']['report']['answer'] == (
                 f'A blue square from the real media provider. [{upstream.artifact_path}]')

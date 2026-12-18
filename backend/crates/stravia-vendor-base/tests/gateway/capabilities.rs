@@ -5,7 +5,7 @@ use stravia_admin::GatewayAdminExt;
 async fn minimax_profiles_generate_and_edit_owned_images_through_base() -> anyhow::Result<()> {
     let harness = TestHarness::new().await?;
     let upstream = LocalUpstream::start().await?;
-    let client = harness.connect().await;
+    let client = harness.tools().await;
     let expected_bytes = base64::engine::general_purpose::STANDARD.decode(PNG_BASE64)?;
     let mut second_png = std::io::Cursor::new(Vec::new());
     image::DynamicImage::new_rgb8(2, 3).write_to(&mut second_png, image::ImageFormat::Png)?;
@@ -69,8 +69,8 @@ async fn minimax_profiles_generate_and_edit_owned_images_through_base() -> anyho
             }),
         )
         .await;
-        assert_ne!(generated.is_error, Some(true), "{profile}: {generated:?}");
-        let output = generated.structured_content.expect("generated Artifact");
+        assert!(!generated.is_error, "{profile}: {generated:?}");
+        let output = generated.structured_content;
         assert_eq!(output["mime_type"], "image/png");
         assert_eq!(output["media"], json!({"width":1,"height":1}));
         let reference = output["path"]
@@ -110,8 +110,8 @@ async fn minimax_profiles_generate_and_edit_owned_images_through_base() -> anyho
                 json!({"type":"image","input":{"prompt":"second image"}}),
             )
             .await;
-            assert_ne!(second.is_error, Some(true), "{second:?}");
-            let second_reference = second.structured_content.expect("second Artifact")["path"]
+            assert!(!second.is_error, "{second:?}");
+            let second_reference = second.structured_content["path"]
                 .as_str()
                 .expect("second Artifact reference")
                 .to_owned();
@@ -127,11 +127,8 @@ async fn minimax_profiles_generate_and_edit_owned_images_through_base() -> anyho
                 "type":"image",
                 "input":{"prompt":"edit both images","reference_images":[first_reference.as_ref().unwrap(),second_reference],"aspect_ratio":"16:9","resolution":"4K"}
             })).await;
-            assert_ne!(edited.is_error, Some(true), "{edited:?}");
-            assert_eq!(
-                edited.structured_content.expect("edited Artifact")["mime_type"],
-                "image/png"
-            );
+            assert!(!edited.is_error, "{edited:?}");
+            assert_eq!(edited.structured_content["mime_type"], "image/png");
         }
     }
 
@@ -269,7 +266,7 @@ async fn volcengine_profiles_discover_generate_and_edit_owned_images_through_bas
 
     let harness = TestHarness::new_with_catalog(Some(catalog_url)).await?;
     harness.gateway.catalog_sync.refresh().await?;
-    let client = harness.connect().await;
+    let client = harness.tools().await;
 
     // 1) Standard Volcengine Ark discovery merges dynamic /api/v3/models image models
     //    with existing catalog text models and preserves image_to_image input support.
@@ -509,8 +506,8 @@ async fn volcengine_profiles_discover_generate_and_edit_owned_images_through_bas
             }),
         )
         .await;
-        assert_ne!(generated.is_error, Some(true), "{profile}: {generated:?}");
-        let output = generated.structured_content.expect("generated Artifact");
+        assert!(!generated.is_error, "{profile}: {generated:?}");
+        let output = generated.structured_content;
         assert_eq!(output["mime_type"], "image/png");
         assert_eq!(output["media"], json!({"width": 1, "height": 1}));
         let reference = output["path"]
@@ -546,8 +543,8 @@ async fn volcengine_profiles_discover_generate_and_edit_owned_images_through_bas
                 json!({"type": "image", "input": {"prompt": "second volc image"}}),
             )
             .await;
-            assert_ne!(second.is_error, Some(true), "{second:?}");
-            let second_reference = second.structured_content.expect("second Artifact")["path"]
+            assert!(!second.is_error, "{second:?}");
+            let second_reference = second.structured_content["path"]
                 .as_str()
                 .expect("second Artifact reference")
                 .to_owned();
@@ -570,11 +567,8 @@ async fn volcengine_profiles_discover_generate_and_edit_owned_images_through_bas
                 }),
             )
             .await;
-            assert_ne!(edited.is_error, Some(true), "{edited:?}");
-            assert_eq!(
-                edited.structured_content.expect("edited Artifact")["mime_type"],
-                "image/png"
-            );
+            assert!(!edited.is_error, "{edited:?}");
+            assert_eq!(edited.structured_content["mime_type"], "image/png");
         }
     }
 
@@ -621,7 +615,7 @@ async fn alibaba_profiles_discover_generate_and_edit_owned_images_through_base()
 -> anyhow::Result<()> {
     let harness = TestHarness::new().await?;
     let upstream = LocalUpstream::start().await?;
-    let client = harness.connect().await;
+    let client = harness.tools().await;
     let expected_bytes = base64::engine::general_purpose::STANDARD.decode(PNG_BASE64)?;
     let mut second_png = std::io::Cursor::new(Vec::new());
     image::DynamicImage::new_rgb8(2, 3).write_to(&mut second_png, image::ImageFormat::Png)?;
@@ -900,8 +894,8 @@ async fn alibaba_profiles_discover_generate_and_edit_owned_images_through_base()
             }),
         )
         .await;
-        assert_ne!(generated.is_error, Some(true), "{profile}: {generated:?}");
-        let output = generated.structured_content.expect("generated Artifact");
+        assert!(!generated.is_error, "{profile}: {generated:?}");
+        let output = generated.structured_content;
         assert_eq!(output["mime_type"], "image/png");
         assert_eq!(output["media"], json!({"width": 1, "height": 1}));
         let reference = output["path"]
@@ -948,8 +942,8 @@ async fn alibaba_profiles_discover_generate_and_edit_owned_images_through_base()
                 json!({"type": "image", "input": {"prompt": "second alibaba image"}}),
             )
             .await;
-            assert_ne!(second.is_error, Some(true), "{second:?}");
-            let second_reference = second.structured_content.expect("second Artifact")["path"]
+            assert!(!second.is_error, "{second:?}");
+            let second_reference = second.structured_content["path"]
                 .as_str()
                 .expect("second Artifact reference")
                 .to_owned();
@@ -989,11 +983,8 @@ async fn alibaba_profiles_discover_generate_and_edit_owned_images_through_base()
                 }),
             )
             .await;
-            assert_ne!(edited.is_error, Some(true), "{edited:?}");
-            assert_eq!(
-                edited.structured_content.expect("edited Artifact")["mime_type"],
-                "image/png"
-            );
+            assert!(!edited.is_error, "{edited:?}");
+            assert_eq!(edited.structured_content["mime_type"], "image/png");
         }
     }
 

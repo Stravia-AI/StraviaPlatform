@@ -1,0 +1,33 @@
+[package]
+name = "stravia-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Stravia native command-line client"
+
+[[bin]]
+name = "stravia"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+axum = { workspace = true, features = ["http1", "tokio", "query"] }
+base64.workspace = true
+clap = { workspace = true, features = ["string"] }
+futures.workspace = true
+rand.workspace = true
+reqwest = { workspace = true, features = ["form", "json", "stream"] }
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt", "signal", "sync", "time"] }
+toml.workspace = true
+url.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["fs", "process"] }

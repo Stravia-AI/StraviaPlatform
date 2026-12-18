@@ -248,7 +248,7 @@ async fn s3_presigned_download_grant_and_fallback_modes() -> anyhow::Result<()> 
         .issue_download_grant(IssueDownloadGrantRequest {
             worker_id: worker.id.clone(),
             task_id: "task-s3-2".to_owned(),
-            principal: Some(owner.api_key_id().to_owned()),
+            principal: Some(owner.api_key_id().unwrap().to_owned()),
             source: DownloadTransferSource::Artifact {
                 artifact_id: local_art.id.as_str().to_owned(),
             },

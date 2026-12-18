@@ -924,17 +924,14 @@ impl AudioSpeechService {
             }
         };
         let principal = authenticated.principal.clone();
-        ingress_observer
-            .set_authenticated_source(principal.api_key_id(), &authenticated.api_key_name);
+        let key_id = principal.api_key_id().expect("authenticated API key");
+        ingress_observer.set_authenticated_source(key_id, &authenticated.api_key_name);
         ingress_observer
             .set_authenticated_project(&authenticated.project_id, &authenticated.project_name);
 
         // 2. Execution policy check (`PolicyResolver`).
-        let policy_ctx = PolicyRequestContext::inference(
-            principal.api_key_id(),
-            &authenticated.project_id,
-            &validated.model,
-        );
+        let policy_ctx =
+            PolicyRequestContext::inference(key_id, &authenticated.project_id, &validated.model);
         let execution_policy = match self.gateway.policy_resolver.resolve(&policy_ctx).await {
             Ok(policy) => {
                 if !policy.allows_route(&validated.model) {
@@ -977,16 +974,18 @@ impl AudioSpeechService {
 
         if let Err(err) = self
             .gateway
-            .check_dual_spend_limits(
+            .check_spend_limits(
+                authenticated.owner_user_id.as_deref(),
                 &authenticated.project_id,
                 authenticated.project_spend_limit_nanos,
-                principal.api_key_id(),
+                key_id,
                 spend_limit_nanos,
             )
             .await
         {
             let code = match &err {
                 GatewayError::ProjectSpendLimitReached => "project_spend_limit",
+                GatewayError::UserSpendLimitReached => "user_spend_limit",
                 _ => "spend_limit",
             };
             let speech_err = AudioSpeechError::from_gateway_error(err);
@@ -998,7 +997,9 @@ impl AudioSpeechService {
             });
             return Err(speech_err);
         }
-        if let Err(err) = self.gateway.acquire_dual_rpm(
+        if let Err(err) = self.gateway.acquire_root_rpm(
+            authenticated.owner_user_id.as_deref(),
+            authenticated.user_rpm_limit,
             &authenticated.project_id,
             authenticated.project_rpm_limit,
             &principal,
@@ -1006,6 +1007,7 @@ impl AudioSpeechService {
         ) {
             let code = match &err {
                 GatewayError::ProjectRpmExceeded { .. } => "project_rpm_limit",
+                GatewayError::UserRpmExceeded { .. } => "user_rpm_limit",
                 _ => "rpm_limit",
             };
             let speech_err = AudioSpeechError::from_gateway_error(err);
@@ -1072,8 +1074,8 @@ impl AudioSpeechService {
         let run_observer = ingress_observer.admit(
             RunStart {
                 id: request_id,
-                principal: principal.api_key_id().to_owned(),
-                api_key_id: Some(principal.api_key_id().to_owned()),
+                principal: key_id.to_owned(),
+                api_key_id: Some(key_id.to_owned()),
                 api_key_name: Some(authenticated.api_key_name),
                 route_id: route.id.to_string(),
                 model_display_name: route.display_name.clone(),
@@ -1259,7 +1261,6 @@ impl AudioSpeechService {
                     &selected,
                     &target_ctx,
                     &route,
-                    principal,
                     "worker_tts_artifact",
                 );
 
@@ -1466,7 +1467,6 @@ impl AudioSpeechService {
                     &selected,
                     &target_ctx,
                     route,
-                    principal,
                     if validated.stream_format == SpeechStreamFormat::Sse {
                         "worker_tts_sse"
                     } else if target_ctx.capabilities.supports_streaming {
@@ -1783,7 +1783,6 @@ impl AudioSpeechService {
         selected: &SelectedTarget,
         target_ctx: &WorkerTargetContext,
         route: &RouteConfig,
-        principal: &Principal,
         protocol: &str,
     ) -> AttemptObservation {
         let cost_basis = target_ctx.worker_cost.cost_basis();
@@ -1802,7 +1801,7 @@ impl AudioSpeechService {
                 worker_cost: Some(target_ctx.worker_cost.clone()),
                 cost_basis,
                 billing: route.billing.clone(),
-                api_key_id: Some(principal.api_key_id().to_owned()),
+                billable: true,
                 currency: self.gateway.custom_currency_snapshot(),
                 route_purpose: route.purpose,
             },
@@ -2022,7 +2021,7 @@ impl AudioSpeechService {
             .issue_upload_grant(IssueUploadGrantRequest {
                 worker_id: target_ctx.worker_id.clone(),
                 task_id: task_id.as_str().to_owned(),
-                principal: principal.api_key_id().to_owned(),
+                principal: principal.continuation_key(),
                 max_bytes: None,
                 allowed_mime_prefixes,
                 ttl_ms: None,

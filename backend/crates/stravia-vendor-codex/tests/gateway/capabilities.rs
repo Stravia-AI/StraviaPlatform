@@ -148,7 +148,7 @@ async fn manually_installed_codex_component_reuses_one_connection_for_search_and
         ("X-CODEX-WINDOW-ID", "raw-window"),
     ];
     let mut infer_request = reqwest::Client::new()
-        .post(harness.endpoint.trim_end_matches("/mcp").to_owned() + "/v1/responses")
+        .post(harness.endpoint.to_owned() + "/v1/responses")
         .bearer_auth(&harness.token)
         .header("cookie", "client-session=never-upstream")
         .header("idempotency-key", "public-client-request")
@@ -208,7 +208,7 @@ async fn manually_installed_codex_component_reuses_one_connection_for_search_and
         )
         .await;
     let child = reqwest::Client::new()
-        .post(harness.endpoint.trim_end_matches("/mcp").to_owned() + "/v1/responses")
+        .post(harness.endpoint.to_owned() + "/v1/responses")
         .bearer_auth(&harness.token)
         .header("x-session-id", "shared-client-session")
         .header("x-client-request-id", "child-request-correlation")
@@ -287,15 +287,15 @@ async fn manually_installed_codex_component_reuses_one_connection_for_search_and
             }),
         )
         .await;
-    let client = harness.connect().await;
+    let client = harness.tools().await;
     let generated = call_generate(
         &client,
         &image_route.model_id,
         json!({"type":"image","input":{"prompt":"Codex hosted image"}}),
     )
     .await;
-    assert_ne!(generated.is_error, Some(true), "{generated:?}");
-    let image = generated.structured_content.expect("Codex image result");
+    assert!(!generated.is_error, "{generated:?}");
+    let image = generated.structured_content;
     assert_eq!(image["mime_type"], "image/png");
     assert_eq!(image["media"], json!({"width":1,"height":1}));
     let reference = image["path"]
@@ -331,11 +331,8 @@ async fn manually_installed_codex_component_reuses_one_connection_for_search_and
         }),
     )
     .await;
-    assert_ne!(edited.is_error, Some(true), "{edited:?}");
-    assert_eq!(
-        edited.structured_content.expect("Codex edited image")["mime_type"],
-        "image/png"
-    );
+    assert!(!edited.is_error, "{edited:?}");
+    assert_eq!(edited.structured_content["mime_type"], "image/png");
 
     let (_, other_token) = harness.create_key("Isolated Codex consumer").await?;
     upstream
@@ -357,7 +354,7 @@ async fn manually_installed_codex_component_reuses_one_connection_for_search_and
         )
         .await;
     let isolated = reqwest::Client::new()
-        .post(harness.endpoint.trim_end_matches("/mcp").to_owned() + "/v1/responses")
+        .post(harness.endpoint.to_owned() + "/v1/responses")
         .bearer_auth(&other_token)
         .header("x-session-id", "shared-client-session")
         .header("session_id", "lower-priority-client-session")
@@ -780,7 +777,7 @@ async fn manually_installed_codex_component_continues_client_tool_results_on_one
     let follow_up = "Now give a short follow-up.";
     for turn in 0..4 {
         let response = client
-            .post(harness.endpoint.trim_end_matches("/mcp").to_owned() + "/v1/responses")
+            .post(harness.endpoint.to_owned() + "/v1/responses")
             .bearer_auth(&harness.token)
             .header("x-session-id", "codex-client-tool-session")
             .header("x-client-request-id", format!("codex-tool-request-{turn}"))

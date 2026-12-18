@@ -1270,9 +1270,15 @@ test('Provider draft keeps partial save failure visible and blocks navigation du
   }
 })
 
-for (const mode of ['create', 'reconnect'] as const) {
-  test(`Antigravity ACP generation retains OAuth through ${mode} and save`, async ({ page }) => {
+for (const [mode, channel] of [
+  ['create', 'oauth'],
+  ['reconnect', 'oauth'],
+  ['create', 'business'],
+  ['reconnect', 'business'],
+] as const) {
+  test(`Antigravity ACP generation retains OAuth through ${mode} and save (${channel})`, async ({ page }) => {
     const baseUrl = 'https://antigravity.fixture.invalid'
+    const channelName = channel === 'business' ? 'Antigravity Business / Teams' : 'Antigravity OAuth'
     const sessionId = 'antigravity-oauth-session'
     const fields = [
       ['acp_workspace_dir', 'Workspace directory', '/work/fixture'],
@@ -1289,8 +1295,8 @@ for (const mode of ['create', 'reconnect'] as const) {
       plugin: { id: 'antigravity', name: 'Antigravity' },
       channels: [
         {
-          id: 'oauth',
-          name: { 'en-US': 'Antigravity OAuth' },
+          id: channel,
+          name: { 'en-US': channelName },
           description: { 'en-US': 'OAuth account' },
           auth: { flow: 'authorization_code' },
           protocol: 'google-gemini',
@@ -1327,7 +1333,7 @@ for (const mode of ['create', 'reconnect'] as const) {
       id: 'antigravity-provider',
       name: 'Antigravity',
       vendor: 'antigravity',
-      channel: 'oauth',
+      channel,
       protocol: 'google-gemini',
       base_url: baseUrl,
       proxy_mode: 'none',
@@ -1349,9 +1355,7 @@ for (const mode of ['create', 'reconnect'] as const) {
     )
     await page.route('**/api/v1/oauth/sessions/init', (route) =>
       route.fulfill({
-        json: {
-          data: { session_id: sessionId, vendor_id: 'antigravity', channel: 'oauth', flow: 'authorization_code' },
-        },
+        json: { data: { session_id: sessionId, vendor_id: 'antigravity', channel, flow: 'authorization_code' } },
       }),
     )
     await page.route(`**/api/v1/oauth/sessions/${sessionId}/status`, (route) =>

@@ -1,4 +1,4 @@
-use crate::client;
+use crate::{BUSINESS_CHANNEL, business, client};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -17,7 +17,28 @@ const CLIENT_SECRET: &str = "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";
 const AUTHORIZE_URL: &str = "https://accounts.google.com/o/oauth2/auth";
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const REDIRECT_URI: &str = "https://antigravity.google/oauth-callback";
-const SCOPES: &str = "https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile https://www.googleapis.com/auth/cclog https://www.googleapis.com/auth/experimentsandconfigs https://www.googleapis.com/auth/aicode openid";
+const FLEXIBLE_SCOPE: &str = "https://www.googleapis.com/auth/flexible-api";
+const EXCHANGE_SCOPE: &str = "openid https://www.googleapis.com/auth/userinfo.email";
+const PROFILE_SCOPE: &str = "openid https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile";
+macro_rules! service_scope {
+    ($suffix:literal) => {
+        concat!("https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile https://www.googleapis.com/auth/cclog https://www.googleapis.com/auth/experimentsandconfigs", $suffix)
+    };
+}
+const BUSINESS_SCOPE: &str = service_scope!("");
+const CONSUMER_SCOPE: &str = service_scope!(" https://www.googleapis.com/auth/aicode");
+const USERINFO_URL: &str = "https://www.googleapis.com/oauth2/v2/userinfo";
+const GO_UA: &[u8] = b"Go-http-client/1.1";
+
+// 交换成功后不能再次消费授权码；仅在得到业务令牌后才允许发现项目或发布凭据。
+#[derive(Clone, Copy, Serialize, Deserialize)]
+enum LoginStep {
+    Profile,
+    UserInfo,
+    Consumer,
+    Business,
+    BusinessIdentity,
+}
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Session {
@@ -32,6 +53,10 @@ pub(crate) struct Session {
     #[serde(default)]
     pub(crate) operation: Option<String>,
     provider_id: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    business: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    login_step: Option<LoginStep>,
 }
 
 pub(crate) fn execute(
@@ -53,20 +78,39 @@ pub(crate) fn execute(
             let code = callback
                 .get("code")
                 .ok_or_else(|| auth("Google OAuth callback omitted authorization code"))?;
-            exchange(host, provider, session, code)
+            exchange(
+                host,
+                provider,
+                session,
+                code,
+                business::Selection::default(),
+            )
         }
         AuthStep::ManualInput { value } => {
             let session = load(host, provider)?;
-            exchange(host, provider, session, value.trim())
+            let (code, selection) = credential_input(provider, &value)?;
+            exchange(host, provider, session, code, selection)
         }
         AuthStep::RefreshToken { refresh_token } => {
-            refresh_with_token(host, provider, &refresh_token)
+            let (refresh, selection) = credential_input(provider, &refresh_token)?;
+            refresh_with_token(host, provider, refresh, selection)
         }
         AuthStep::Refresh => refresh(host, provider),
         AuthStep::Poll | AuthStep::Revoke => Err(plugin_error(
             ErrorKind::Unsupported,
             "Antigravity OAuth does not support this authentication step",
         )),
+    }
+}
+
+fn credential_input<'a>(
+    provider: &ProviderSnapshot,
+    input: &'a str,
+) -> Result<(&'a str, business::Selection<'a>), PluginError> {
+    if provider.channel == BUSINESS_CHANNEL {
+        business::Selection::split(input)
+    } else {
+        Ok((input.trim(), business::Selection::default()))
     }
 }
 
@@ -87,6 +131,8 @@ fn start(host: &GuestHost, provider: &ProviderSnapshot) -> Result<AuthResponse, 
         expires_at_unix_ms: None,
         operation: None,
         provider_id: provider.provider_id.clone(),
+        business: provider.channel == BUSINESS_CHANNEL,
+        login_step: None,
     };
     let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .encode(Sha256::digest(session.verifier.as_bytes()));
@@ -96,7 +142,7 @@ fn start(host: &GuestHost, provider: &ProviderSnapshot) -> Result<AuthResponse, 
         ("client_id", CLIENT_ID),
         ("redirect_uri", REDIRECT_URI),
         ("response_type", "code"),
-        ("scope", SCOPES),
+        ("scope", FLEXIBLE_SCOPE),
         ("state", &session.state),
         ("access_type", "offline"),
         ("prompt", "consent"),
@@ -118,6 +164,7 @@ fn exchange(
     provider: &ProviderSnapshot,
     mut session: Session,
     code: &str,
+    selection: business::Selection<'_>,
 ) -> Result<AuthResponse, PluginError> {
     if code.trim().is_empty() || code.bytes().any(|byte| byte.is_ascii_control()) {
         return Err(invalid(
@@ -138,26 +185,177 @@ fn exchange(
                 ("redirect_uri", &session.redirect_uri),
                 ("code_verifier", &session.verifier),
             ],
+            Some(EXCHANGE_SCOPE),
         )?;
         let (values, expires) = token_values(&token, BTreeMap::new(), true)?;
         session.values = values;
         session.expires_at_unix_ms = expires;
         session.verifier.clear();
-        session.state.clear();
+        session.login_step = Some(LoginStep::Profile);
         save(host, &session)?;
     }
-    // 宿主只允许 Credentials 完成手动授权；项目异步创建由后续真实发现请求推进。
-    let mut account = provider.clone();
-    account.credentials = session.values.clone();
-    let discovery = client::discover_project(host, &account, &mut session)?;
-    if let Some(project) = discovery {
-        session.values.insert("project_id".into(), json!(project));
+    while let Some(step) = session.login_step {
+        match step {
+            LoginStep::Profile => {
+                grant_session_scope(host, &mut session, PROFILE_SCOPE)?;
+                session.login_step = Some(LoginStep::UserInfo);
+            }
+            LoginStep::UserInfo | LoginStep::BusinessIdentity => {
+                if let Err(error) = load_identity(host, &mut session) {
+                    // 401 否定的是资料令牌，不是已轮换的 refresh grant。只在下次续办时重取。
+                    if error.upstream_status == Some(401) {
+                        session.login_step = Some(match step {
+                            LoginStep::BusinessIdentity => LoginStep::Business,
+                            _ => LoginStep::Profile,
+                        });
+                        save(host, &session)?;
+                    }
+                    return Err(error);
+                }
+                session.login_step = match step {
+                    LoginStep::BusinessIdentity => None,
+                    _ if session.business => Some(LoginStep::Business),
+                    _ => Some(LoginStep::Consumer),
+                };
+            }
+            LoginStep::Consumer | LoginStep::Business => {
+                let scope = if session.business {
+                    BUSINESS_SCOPE
+                } else {
+                    CONSUMER_SCOPE
+                };
+                grant_session_scope(host, &mut session, scope)?;
+                session.values.insert("flexible_api".into(), json!(true));
+                session.login_step = session.business.then_some(LoginStep::BusinessIdentity);
+            }
+        }
+        save(host, &session)?;
     }
+    complete_login(host, provider, session, selection)
+}
+
+fn complete_login(
+    host: &GuestHost,
+    provider: &ProviderSnapshot,
+    mut session: Session,
+    selection: business::Selection<'_>,
+) -> Result<AuthResponse, PluginError> {
+    if session.business {
+        business::authorize(host, &mut session.values, &selection)?;
+    } else {
+        // 个人项目异步创建由后续真实发现请求推进，企业版绝不创建项目。
+        let mut account = provider.clone();
+        account.credentials = session.values.clone();
+        if let Some(project) = client::discover_project(host, &account, &mut session)? {
+            session.values.insert("project_id".into(), json!(project));
+        }
+    }
+    session.state.clear();
     save(host, &session)?;
     Ok(AuthResponse::Credentials {
         values: session.values,
         expires_at_unix_ms: session.expires_at_unix_ms,
     })
+}
+
+fn grant_session_scope(
+    host: &GuestHost,
+    session: &mut Session,
+    scope: &str,
+) -> Result<(), PluginError> {
+    let refresh = session
+        .values
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .ok_or_else(|| auth("Google OAuth refresh token is missing"))?;
+    let token = refresh_grant(host, refresh, Some(scope))?;
+    // 新令牌未报告 scope 时，不沿用上一阶段的身份范围。
+    session.values.remove("scopes");
+    (session.values, session.expires_at_unix_ms) =
+        token_values(&token, std::mem::take(&mut session.values), true)?;
+    Ok(())
+}
+
+fn load_identity(host: &GuestHost, session: &mut Session) -> Result<(), PluginError> {
+    let access = session
+        .values
+        .get("access_token")
+        .and_then(Value::as_str)
+        .ok_or_else(|| auth("Google OAuth profile token is missing"))?;
+    let mut headers = stravia_vendor_sdk::net::Fields::new();
+    headers.slot("Host");
+    headers.append("User-Agent", GO_UA);
+    headers.append("Authorization", format!("Bearer {access}").into_bytes());
+    headers.append("Accept-Encoding", b"gzip".as_slice());
+    let profile = client::request_json(host, "GET", USERINFO_URL.into(), headers, Vec::new())?;
+    let id = profile
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| {
+            plugin_error(
+                ErrorKind::upstream_unknown(),
+                "Google userinfo omitted account ID",
+            )
+        })?;
+    if session
+        .values
+        .get("account_id")
+        .is_some_and(|known| known != id)
+    {
+        return Err(auth(
+            "Google OAuth profile does not match the authorized account",
+        ));
+    }
+    session.values.insert("account_id".into(), json!(id));
+    for key in ["email", "name"] {
+        if let Some(value) = profile
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            session.values.insert(key.into(), json!(value));
+        }
+    }
+    Ok(())
+}
+
+fn refresh_grant(
+    host: &GuestHost,
+    refresh: &str,
+    scope: Option<&str>,
+) -> Result<Value, PluginError> {
+    let token = token_request(
+        host,
+        &[
+            ("grant_type", "refresh_token"),
+            ("client_id", CLIENT_ID),
+            ("client_secret", CLIENT_SECRET),
+            ("refresh_token", refresh),
+        ],
+        scope,
+    )?;
+    // OAuth 允许省略与请求一致的 scope；明确缩减授权时不能发布业务凭据。
+    if let Some(required_scope @ (CONSUMER_SCOPE | BUSINESS_SCOPE)) = scope
+        && let Some(granted) = token.get("scope")
+    {
+        let granted = granted.as_str().ok_or_else(|| {
+            plugin_error(
+                ErrorKind::upstream_unknown(),
+                "Google OAuth returned malformed scope",
+            )
+        })?;
+        if !required_scope.split_ascii_whitespace().all(|required| {
+            granted
+                .split_ascii_whitespace()
+                .any(|scope| scope == required)
+        }) {
+            return Err(auth(
+                "Google OAuth did not grant all required Antigravity scopes",
+            ));
+        }
+    }
+    Ok(token)
 }
 
 fn refresh(host: &GuestHost, provider: &ProviderSnapshot) -> Result<AuthResponse, PluginError> {
@@ -173,15 +371,15 @@ fn refresh(host: &GuestHost, provider: &ProviderSnapshot) -> Result<AuthResponse
             }
         }
     }
-    let token = token_request(
-        host,
-        &[
-            ("grant_type", "refresh_token"),
-            ("client_id", CLIENT_ID),
-            ("client_secret", CLIENT_SECRET),
-            ("refresh_token", refresh),
-        ],
-    )?;
+    // 旧连接没有 flexible-api 授权；刷新沿用原 grant，不追加 scope。
+    let flexible = previous.get("flexible_api").and_then(Value::as_bool) == Some(true);
+    let scope = if provider.channel == BUSINESS_CHANNEL {
+        business::Binding::from_provider(provider)?;
+        Some(BUSINESS_SCOPE)
+    } else {
+        flexible.then_some(CONSUMER_SCOPE)
+    };
+    let token = refresh_grant(host, refresh, scope)?;
     let (values, expires_at_unix_ms) = token_values(&token, previous, false)?;
     if let Some(session) = &mut binding {
         session.values = values.clone();
@@ -198,6 +396,7 @@ fn refresh_with_token(
     host: &GuestHost,
     provider: &ProviderSnapshot,
     refresh_token: &str,
+    selection: business::Selection<'_>,
 ) -> Result<AuthResponse, PluginError> {
     let refresh = refresh_token.trim();
     if refresh.is_empty() || refresh.bytes().any(|byte| byte.is_ascii_control()) {
@@ -205,18 +404,18 @@ fn refresh_with_token(
             "Google OAuth refresh token is missing or malformed",
         ));
     }
-    let token = token_request(
-        host,
-        &[
-            ("grant_type", "refresh_token"),
-            ("client_id", CLIENT_ID),
-            ("client_secret", CLIENT_SECRET),
-            ("refresh_token", refresh),
-        ],
-    )?;
+    let scope = if provider.channel == BUSINESS_CHANNEL {
+        BUSINESS_SCOPE
+    } else {
+        CONSUMER_SCOPE
+    };
+    let token = refresh_grant(host, refresh, Some(scope))?;
     let (values, expires_at_unix_ms) = token_values(
         &token,
-        BTreeMap::from([("refresh_token".into(), json!(refresh))]),
+        BTreeMap::from([
+            ("refresh_token".into(), json!(refresh)),
+            ("flexible_api".into(), json!(true)),
+        ]),
         true,
     )?;
     let mut session = Session {
@@ -228,50 +427,44 @@ fn refresh_with_token(
         expires_at_unix_ms,
         operation: None,
         provider_id: provider.provider_id.clone(),
+        business: provider.channel == BUSINESS_CHANNEL,
+        login_step: None,
     };
-    save(host, &session)?;
-    let mut account = provider.clone();
-    account.credentials = session.values.clone();
-    if let Some(project) = client::discover_project(host, &account, &mut session)? {
-        session.values.insert("project_id".into(), json!(project));
+    if session.business {
+        load_identity(host, &mut session)?;
+    } else {
+        save(host, &session)?;
     }
-    save(host, &session)?;
-    Ok(AuthResponse::Credentials {
-        values: session.values,
-        expires_at_unix_ms: session.expires_at_unix_ms,
-    })
+    complete_login(host, provider, session, selection)
 }
 
-fn token_request(host: &GuestHost, params: &[(&str, &str)]) -> Result<Value, PluginError> {
-    let form: String = url::form_urlencoded::Serializer::new(String::new())
-        .extend_pairs(params.iter().copied())
-        .finish();
+fn token_request(
+    host: &GuestHost,
+    params: &[(&str, &str)],
+    scope: Option<&str>,
+) -> Result<Value, PluginError> {
+    let mut form = url::form_urlencoded::Serializer::new(String::new());
+    form.extend_pairs(params.iter().copied());
+    if let Some(scope) = scope {
+        form.append_pair("scope", scope);
+    }
     let mut headers = stravia_vendor_sdk::net::Fields::new();
     headers.slot("Host");
-    headers.append("User-Agent", b"Go-http-client/2.0".as_slice());
+    headers.append("User-Agent", GO_UA);
     headers.slot("Content-Length");
     headers.append(
         "Content-Type",
         b"application/x-www-form-urlencoded".as_slice(),
     );
     headers.append("Accept-Encoding", b"gzip".as_slice());
-    let mut options = stravia_vendor_sdk::net::Options::new();
-    // 使用 Go 标准库 HTTP/2 形状（ALPN h2/http/1.1 + Go H2 SETTINGS/WINDOW_UPDATE），
-    // 与 Go-http-client/2.0 一致；保留 Auto 协商以便 force_http1 代理与本地 H1 测试平滑回落。
-    options
-        .shape("plugin:antigravity-oauth")
-        .expect("valid shape");
-    options
-        .response_decoding(&[stravia_vendor_sdk::net::Coding::Gzip])
-        .expect("valid decoding");
-    let response = host.http_start(
+    let response = client::http_start(
+        host,
         stravia_vendor_sdk::net::Request {
             method: "POST".into(),
             url: TOKEN_URL.into(),
             headers,
-            body: form.into_bytes(),
+            body: form.finish().into_bytes(),
         },
-        &options,
     )?;
     let status = response.status()?;
     let headers = response.headers()?;
@@ -346,6 +539,9 @@ fn token_values(
                 .and_then(Value::as_str)
                 .filter(|value| !value.is_empty())
             {
+                if key == "account_id" && values.get(key).is_some_and(|known| known != value) {
+                    return Err(auth("Google OAuth identity changed during refresh"));
+                }
                 values.insert(key.into(), json!(value));
             }
         }
@@ -388,6 +584,8 @@ pub(crate) fn bound_project(
         expires_at_unix_ms: None,
         operation: None,
         provider_id: provider.provider_id.clone(),
+        business: provider.channel == BUSINESS_CHANNEL,
+        login_step: None,
     });
     if let Some(project) = session
         .values
@@ -506,7 +704,10 @@ fn load(host: &GuestHost, provider: &ProviderSnapshot) -> Result<Session, Plugin
 fn decode_session(provider: &ProviderSnapshot, bytes: &[u8]) -> Result<Session, PluginError> {
     let session: Session = serde_json::from_slice(bytes)
         .map_err(|_| auth("Antigravity OAuth session is malformed"))?;
-    if session.version != 1 || session.provider_id != provider.provider_id {
+    if session.version != 1
+        || session.provider_id != provider.provider_id
+        || session.business != (provider.channel == BUSINESS_CHANNEL)
+    {
         return Err(auth(
             "Antigravity OAuth session does not match this provider",
         ));

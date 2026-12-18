@@ -1235,6 +1235,7 @@ async fn execute_observed(
             let code = match diagnostic.code.as_deref() {
                 Some("allowance_suspended") => "allowance_suspended",
                 Some("STRAVIA_SPEND_LIMIT" | "spend_limit") => "api_key_spend_limit_reached",
+                Some("STRAVIA_USER_SPEND_LIMIT" | "user_spend_limit") => "user_spend_limit_reached",
                 _ => return None,
             };
             Some(match ingress.protocol {

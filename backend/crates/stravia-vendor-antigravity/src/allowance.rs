@@ -27,12 +27,52 @@ fn verification_response(
     }
 }
 
+fn require_business_quota(config: &Value) -> Result<(), PluginError> {
+    let visible = config
+        .pointer("/experimentConfig/experimentFlags")
+        .and_then(Value::as_array)
+        .is_some_and(|flags| {
+            flags.iter().any(|flag| {
+                flag.get("name").and_then(Value::as_str) == Some("enable-ge-baic-quota-visibility")
+                    && flag.get("boolValue").and_then(Value::as_bool) == Some(true)
+            })
+        });
+    if !visible {
+        return Err(plugin_error(
+            ErrorKind::Unsupported,
+            "Quota visibility is not enabled for this Antigravity Business account",
+        ));
+    }
+    Ok(())
+}
+
+/// Read upstream allowance windows. Business requires a live visibility grant;
+/// permission errors propagate without personal-account verification or fallback.
 pub(crate) fn execute(
     host: &GuestHost,
     provider: &ProviderSnapshot,
 ) -> Result<AllowanceResponse, PluginError> {
-    let backend = crate::aicode::ApiBackend::from_provider(provider)?;
     let stored = |key: &str| provider.credentials.get(key).and_then(Value::as_str);
+    if provider.channel == crate::BUSINESS_CHANNEL {
+        require_business_quota(&crate::business::fetch_config(host, provider)?)?;
+        let payload = crate::business::fetch_quota(host, provider)?;
+        let mut response = parse(&payload).ok_or_else(|| {
+            plugin_error(
+                ErrorKind::upstream_unknown(),
+                "Upstream Antigravity Business quota has no valid allowances or an unsupported shape",
+            )
+        })?;
+        response.account_label = first_account_label([
+            stored("email"),
+            stored("name"),
+            stored("organization_display_name"),
+        ]);
+        response.plan_label = stored("tier_display_name")
+            .and_then(display_name)
+            .or_else(|| stored("user_tier").and_then(display_name));
+        return Ok(response);
+    }
+    let backend = crate::aicode::ApiBackend::from_provider(provider)?;
     let account_label = first_account_label([stored("email"), stored("name")]);
     if backend == crate::aicode::ApiBackend::Aicode {
         let payload = match crate::aicode::fetch_quota_status(host, provider) {
@@ -120,7 +160,7 @@ pub(crate) fn execute(
             "Upstream quota summary has no valid allowances or an unsupported shape",
         )
     })?;
-    // 登录时由 Google id_token 的 `email`、`name` 声明保存。
+    // 使用登录时取得的 Google 账号显示信息。
     response.account_label = account_label;
     // 等级只是附加展示信息，与 Command Code 的订阅查询一致：该请求失败时不让额度读取失败。
     let discovery = crate::client::post_json(
@@ -398,6 +438,29 @@ pub(crate) fn decimal(value: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn business_quota_requires_explicit_visibility_not_dark_launch() {
+        let visibility = "enable-ge-baic-quota-visibility";
+        for config in [
+            json!({}),
+            json!({"experimentConfig":{"experimentFlags":[
+                {"name":"dark-launch-aicode-quota-status","boolValue":true},
+                {"name":visibility,"boolValue":false}
+            ]}}),
+            json!({"experimentConfig":{"experimentFlags":[{"name":visibility,"boolValue":"true"}]}}),
+        ] {
+            assert!(matches!(
+                require_business_quota(&config).unwrap_err().kind,
+                ErrorKind::Unsupported
+            ));
+        }
+        let config = json!({"experimentConfig":{"experimentFlags":[
+            {"name":"unrelated","boolValue":false},
+            {"name":visibility,"boolValue":true}
+        ]}});
+        require_business_quota(&config).unwrap();
+    }
 
     #[test]
     fn plan_label_comes_from_paid_tier_not_the_product_named_current_tier() {

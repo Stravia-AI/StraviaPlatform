@@ -285,7 +285,7 @@ export class ProviderConnectionDraftController {
     const target = this.#deps.target()
     return (
       target?.descriptor.provider_id === 'antigravity' &&
-      target.channel.id === 'oauth' &&
+      target.channel.protocol === 'google-gemini' &&
       fieldKeys.every(
         (key) =>
           Object.hasOwn(antigravityAcpPromptKeys, key) &&

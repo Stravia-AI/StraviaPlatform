@@ -25,6 +25,7 @@ mod audio_speech_routes;
 mod audio_transcription_routes;
 mod image_routes;
 pub use admin_entry::AdminEntryPolicy;
+pub use admin_routes::desktop_cli_router;
 pub mod extensions;
 pub use extensions::{
     CapabilitiesResponse, CapabilitiesSnapshot, CapabilityProvider, CeCapabilityProvider, Edition,
@@ -34,6 +35,8 @@ mod http_auth;
 mod oauth_callback;
 mod setup;
 mod startup;
+#[cfg(feature = "test-harness")]
+pub mod test_cli_catalog;
 mod worker_routes;
 
 pub use startup::StartupHttpApp;
@@ -289,13 +292,16 @@ async fn api_not_found() -> StatusCode {
 fn is_gateway_namespace(path: &str) -> bool {
     matches!(
         path.strip_prefix('/').and_then(|p| p.split('/').next()),
-        Some("v1" | "v1beta" | "mcp" | "codex" | "omp")
+        Some("v1" | "v1beta" | "codex" | "omp")
     )
 }
 
 #[cfg(all(feature = "embed-webui", not(debug_assertions)))]
 fn is_reserved_api_namespace(path: &str) -> bool {
+    // 已退役的协议路径也不能命中 SPA 首页；它们不再享有网关的管理入口豁免。
     is_gateway_namespace(path)
+        || path == "/mcp"
+        || path.starts_with("/mcp/")
         || matches!(path, "/api" | "/worker")
         || path.starts_with("/api/")
         || path.starts_with("/worker/")
@@ -356,7 +362,7 @@ fn build_admin_cors_layer(origins: &[String]) -> CorsLayer {
 fn build_proxy_cors_layer(origins: &[String]) -> CorsLayer {
     build_cors_layer(
         origins,
-        [Method::GET, Method::POST, Method::DELETE, Method::OPTIONS],
+        [Method::GET, Method::POST, Method::OPTIONS],
         [
             header::AUTHORIZATION,
             header::CONTENT_TYPE,
@@ -370,12 +376,8 @@ fn build_proxy_cors_layer(origins: &[String]) -> CorsLayer {
             header::HeaderName::from_static("openai-project"),
             header::HeaderName::from_static("idempotency-key"),
             header::HeaderName::from_static("x-request-id"),
-            header::HeaderName::from_static("mcp-protocol-version"),
-            header::HeaderName::from_static("mcp-session-id"),
-            header::HeaderName::from_static("last-event-id"),
         ],
     )
-    .expose_headers([header::HeaderName::from_static("mcp-session-id")])
 }
 
 fn build_cors_layer<const METHOD_COUNT: usize, const HEADER_COUNT: usize>(
@@ -680,7 +682,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ce_excludes_external_and_http_mcp_management_routes_and_scoped_endpoints() {
+    async fn inbound_mcp_and_commercial_management_endpoints_are_absent() {
         use axum::body::Body;
         use axum::http::{Method, Request, StatusCode, header};
         use tower::ServiceExt;
@@ -712,7 +714,7 @@ mod tests {
             );
         }
 
-        // Create an API key with built-in MCP enabled to verify /mcp works while scoped subpaths 404
+        // 即使携带有效的模型 Key，也没有入站协议入口。
         let create_key = app
             .clone()
             .oneshot(
@@ -739,6 +741,9 @@ mod tests {
         let api_key = key_json["data"]["key"].as_str().expect("api key token");
 
         for scoped_path in [
+            "/mcp",
+            "/mcp/",
+            "/mcp/category/internal",
             "/mcp/category/external",
             "/mcp/category/http",
             "/mcp/server/demo",
@@ -750,6 +755,7 @@ mod tests {
                     Request::builder()
                         .method(Method::POST)
                         .uri(scoped_path)
+                        .header(header::HOST, "127.0.0.1")
                         .header(header::AUTHORIZATION, format!("Bearer {api_key}"))
                         .header(header::CONTENT_TYPE, "application/json")
                         .header(header::ACCEPT, "application/json, text/event-stream")
@@ -766,33 +772,5 @@ mod tests {
                 "scoped MCP path {scoped_path} must be 404 in CE"
             );
         }
-
-        // Built-in /mcp endpoint stays operational in CE
-        let init_res = app
-            .oneshot(
-                Request::builder()
-                    .method(Method::POST)
-                    .uri("/mcp")
-                    .header(header::HOST, "127.0.0.1")
-                    .header(header::AUTHORIZATION, format!("Bearer {api_key}"))
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .header(header::ACCEPT, "application/json, text/event-stream")
-                    .body(Body::from(
-                        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#,
-                    ))
-                    .unwrap(),
-                )
-            .await
-            .unwrap();
-        let init_status = init_res.status();
-        let init_body = axum::body::to_bytes(init_res.into_body(), 1024 * 64)
-            .await
-            .unwrap();
-        assert_eq!(
-            init_status,
-            StatusCode::OK,
-            "body: {}",
-            String::from_utf8_lossy(&init_body)
-        );
     }
 }

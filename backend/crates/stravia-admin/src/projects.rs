@@ -198,6 +198,24 @@ impl AdminService {
             .await
     }
 
+    /// 单独保存 CLI 内置网页读取权限，继承时跟随项目联网搜索。项目或存储不可用时返回错误。
+    pub async fn update_project_web_fetch_override(
+        &self,
+        project_id: &str,
+        input: stravia_core::FeatureOverride<stravia_core::project_features::WebFetchConfig>,
+    ) -> anyhow::Result<stravia_core::EffectiveProjectConfigView> {
+        let _save = stravia_core::rpm::CONFIG_WRITE.lock().await;
+        let project = self.get_project(project_id).await?;
+        let mut overrides =
+            stravia_core::ProjectFeatureOverrides::from_json(&project.feature_overrides)?;
+        overrides.web_fetch = input;
+        self.projects_store()?
+            .update_feature_overrides(project_id, overrides.to_json()?)
+            .await?;
+        stravia_core::storage::bump_config_epoch(self.gw.storage.settings()).await?;
+        self.get_project_effective_config(project_id).await
+    }
+
     pub async fn update_project_web_search_override(
         &self,
         project_id: &str,

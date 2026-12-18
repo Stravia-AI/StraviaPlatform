@@ -97,7 +97,7 @@ async fn platform_output_roundtrip(blocks: Vec<ContentBlock>) -> (AiRequest, Pla
                 cancellation: CancellationToken::new(),
                 progress: None,
             },
-            crate::tool_execution::ExecutionSource::Mcp,
+            crate::tool_execution::ExecutionSource::Standalone,
         )
         .await
         .result;
@@ -1492,6 +1492,62 @@ async fn cancellation_after_before_commit_starts_still_commits_agent_turn() {
         .expect("started pre-commit must finish its durable Agent Turn commit");
     assert_eq!(chain.len(), 1);
     assert!(matches!(events.last(), Some(AgentEvent::Completed(_))));
+}
+
+#[tokio::test]
+async fn registered_public_tool_outside_the_definition_is_neither_exposed_nor_executable() {
+    let directory = tempfile::tempdir().unwrap();
+    let gateway = crate::Gateway::new(crate::config::GatewayConfig {
+        data_dir: directory.path().to_owned(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let reader = gateway
+        .public_tool_registry()
+        .internal_tools()
+        .into_iter()
+        .find(|tool| tool.name() == "StraviaRead")
+        .unwrap();
+    let mut response = AiResponse::new("response-1", "model-1");
+    response.extend_tool_calls(vec![ToolCall {
+        id: "unassigned".into(),
+        name: "StraviaRead".into(),
+        arguments: r#"{"path":"stravia://history/"}"#.into(),
+    }]);
+    response.stop_reason = Some("tool_calls".into());
+    let model = Arc::new(crate::agent::InMemoryModelTurnExecutor::scripted([
+        response,
+    ]));
+    let runner = AgentRunner::new(
+        enabled_registry().await,
+        model.clone(),
+        vec![
+            Arc::new(EchoTool),
+            Arc::new(crate::agent::PublicToolAgentAdapter::new(reader, 1)),
+        ],
+        Arc::new(crate::turn_chain::test_store().await),
+    )
+    .unwrap();
+    let events = runner
+        .run(AgentInput {
+            principal: Principal::new("owner"),
+            definition_id: AgentDefinitionId::new("research"),
+            parent_turn_id: None,
+            prompt: "question".into(),
+            artifacts: Vec::new(),
+            cancellation: CancellationToken::new(),
+        })
+        .collect::<Vec<_>>()
+        .await;
+    assert!(
+        matches!(events.last(), Some(AgentEvent::Failed { error }) if error.code == "tool_not_allowed"),
+        "{events:?}"
+    );
+    let requests = model.requests();
+    let tools = requests[0].tools.as_deref().unwrap();
+    assert!(tools.iter().any(|tool| tool.name == "echo"));
+    assert!(!tools.iter().any(|tool| tool.name == "StraviaRead"));
 }
 
 #[tokio::test]

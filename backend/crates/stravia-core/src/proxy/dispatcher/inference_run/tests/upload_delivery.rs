@@ -50,6 +50,104 @@ async fn upload_delivery_http_stream_matches_split_placeholders_without_retyping
     upload_delivery_roundtrip(true).await;
 }
 
+#[tokio::test]
+async fn upload_delivery_after_upgrade_uses_current_key_and_address() {
+    upload_after_upgrade(Default::default()).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated STRAVIA_TEST_POSTGRES_URL and STRAVIA_TEST_REDIS_URL"]
+async fn postgres_upload_delivery_after_upgrade_uses_current_key_and_address() {
+    let db = crate::test_support::IsolatedPostgresSchema::connect_latest(
+        &std::env::var("STRAVIA_TEST_POSTGRES_URL").unwrap(),
+        "upload_upgrade",
+        1,
+    )
+    .await
+    .unwrap();
+    let mut config = crate::config::GatewayConfig::default();
+    config.storage.backend = crate::config::StorageBackendKind::Postgres;
+    config.storage.postgres.url = Some(db.isolated_url().unwrap());
+    config.cache.redis_url = Some(std::env::var("STRAVIA_TEST_REDIS_URL").unwrap());
+    upload_after_upgrade(config).await;
+    db.close().await.unwrap();
+}
+
+async fn upload_after_upgrade(mut config: crate::config::GatewayConfig) {
+    let directory = tempfile::tempdir().unwrap();
+    config.data_dir = directory.path().to_owned();
+    let (url, _, requests) =
+        serve_openai_sequence_with_requests(vec![openai_response(PLACEHOLDER); 8]).await;
+    let mut gateway = Gateway::new(config.clone()).await.unwrap();
+    configure_route(&gateway, "upload-upgrade", &[url]).await;
+    let owner = gateway
+        .admin()
+        .create_api_key(crate::db::models::CreateApiKey {
+            name: "Upload client".into(),
+            transparent_injection_enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let other = authorized_headers(&gateway).await;
+    for old_switch in [false, true] {
+        for address in ["https://client.example/prefix", ""] {
+            // 直接放入旧版保存的 JSON，避免新版管理面在重启前规范化它。
+            gateway
+                .storage
+                .settings()
+                .set(
+                    "artifact_settings",
+                    &json!({"client_base_url":address,"upload_prompt_injection":old_switch})
+                        .to_string(),
+                )
+                .await
+                .unwrap();
+            gateway.shutdown().await;
+            drop(gateway);
+            gateway = Gateway::new(config.clone()).await.unwrap();
+            let router = crate::proxy::server::create_router(gateway.clone());
+            for (headers, expected) in [
+                (bearer_headers(&owner.token), !address.is_empty()),
+                (other.clone(), false),
+            ] {
+                let mut request = Request::post("/v1/chat/completions")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({"model":"upload-upgrade","messages":[{"role":"user","content":"Upload my file"}]}).to_string()))
+                    .unwrap();
+                request.headers_mut().extend(headers);
+                let response = router.clone().oneshot(request).await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                let body: Value = serde_json::from_slice(&body).unwrap();
+                let content = body["choices"][0]["message"]["content"].as_str().unwrap();
+                let upstream = requests.lock().pop().unwrap();
+                assert_eq!(upstream.contains("/v1/artifacts"), expected);
+                assert!(!upstream.contains("stravia_upload_"));
+                if !expected {
+                    assert!(content == PLACEHOLDER);
+                    continue;
+                }
+                assert!(upstream.contains(address) && upstream.contains(PLACEHOLDER));
+                assert!(content.starts_with("stravia_upload_"));
+                let upload = router
+                    .clone()
+                    .oneshot(
+                        Request::post("/v1/artifacts")
+                            .header(header::AUTHORIZATION, format!("Bearer {content}"))
+                            .header(header::CONTENT_TYPE, "text/plain")
+                            .body(Body::from("uploaded"))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(upload.status(), StatusCode::CREATED);
+            }
+        }
+    }
+    gateway.shutdown().await;
+}
+
 async fn upload_delivery_roundtrip(stream: bool) {
     let captured = Arc::new(parking_lot::Mutex::new(Vec::<Value>::new()));
     let requests = Arc::clone(&captured);
@@ -144,9 +242,8 @@ async fn upload_delivery_roundtrip(stream: bool) {
         Arc::new(move || clock.load(Ordering::SeqCst)),
     ));
     configure_route(&gateway, "upload-delivery", &[provider_url]).await;
-    let mut settings = stravia_runtime_contract::artifact::ArtifactSettings {
+    let settings = stravia_runtime_contract::artifact::ArtifactSettings {
         client_base_url: "http://client.example/deployment".into(),
-        upload_prompt_injection: true,
         ..Default::default()
     };
     gateway
@@ -164,7 +261,16 @@ async fn upload_delivery_roundtrip(stream: bool) {
         .await
         .unwrap();
     let mut observations = gateway.observation.subscribe(0);
-    let headers = authorized_headers(&gateway).await;
+    let owner = gateway
+        .admin()
+        .create_api_key(crate::db::models::CreateApiKey {
+            name: "Upload delivery".into(),
+            transparent_injection_enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let headers = bearer_headers(&owner.token);
     let router = crate::proxy::server::create_router(gateway.clone());
     let mut request = Request::post("/v1/chat/completions")
         .header(header::CONTENT_TYPE, "application/json")
@@ -257,12 +363,14 @@ async fn upload_delivery_roundtrip(stream: bool) {
     // Replaying an expired delivered key while injection is disabled must still
     // restore placeholders before admission and Provider input, not raw wire capture.
     now.fetch_add(16 * 60 * 1000, Ordering::SeqCst);
-    settings.upload_prompt_injection = false;
     gateway
         .admin()
-        .set_setting(
-            "artifact_settings",
-            &serde_json::to_string(&settings).unwrap(),
+        .update_api_key(
+            &owner.id,
+            crate::db::models::UpdateApiKey {
+                transparent_injection_enabled: Some(false),
+                ..Default::default()
+            },
         )
         .await
         .unwrap();

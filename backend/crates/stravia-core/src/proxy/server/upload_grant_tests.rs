@@ -11,19 +11,22 @@ use crate::Gateway;
 use crate::agent::upload_grant::UploadGrantIssuer;
 use crate::config::GatewayConfig;
 
-async fn create_key(gateway: &Gateway) -> crate::db::models::ApiKeyWithBindings {
+const CLIENT_ADDRESS: &str = r#"{"client_base_url":"https://client.example/prefix"}"#;
+
+async fn create_key(gateway: &Gateway, injection: bool) -> crate::db::models::ApiKeyWithBindings {
+    if injection {
+        gateway
+            .admin()
+            .set_setting("artifact_settings", CLIENT_ADDRESS)
+            .await
+            .unwrap();
+    }
     gateway
         .admin()
         .create_api_key(crate::db::models::CreateApiKey {
-            project_id: None,
-            key: None,
             name: "Upload grant owner".into(),
-            rpm_limit: None,
-            expires_at: None,
-            history_recall_enabled: false,
-            transparent_injection_enabled: false,
-            spend_reset_policy: None,
-            spend_limit: None,
+            transparent_injection_enabled: injection,
+            ..Default::default()
         })
         .await
         .expect("API key")
@@ -58,7 +61,7 @@ async fn upload_grant_is_multifile_fixed_lifetime_and_upload_only() {
     })
     .await
     .unwrap();
-    let key = create_key(&gateway).await;
+    let key = create_key(&gateway, true).await;
     let now = Arc::new(AtomicI64::new(1_800_000_000_000));
     let clock = Arc::clone(&now);
     gateway.upload_grants = Arc::new(UploadGrantIssuer::with_clock(
@@ -126,7 +129,7 @@ async fn issued_upload_grant_survives_restart_but_not_owner_revocation() {
         ..Default::default()
     };
     let gateway = Gateway::new(config.clone()).await.unwrap();
-    let key = create_key(&gateway).await;
+    let key = create_key(&gateway, true).await;
     let principal = stravia_runtime_contract::Principal::new(&key.id);
     let grant = gateway.upload_grants.issue(&principal).unwrap();
     gateway.shutdown().await;
@@ -134,20 +137,51 @@ async fn issued_upload_grant_survives_restart_but_not_owner_revocation() {
 
     let gateway = Gateway::new(config).await.unwrap();
     let router = create_router(gateway.clone());
-    // 默认关闭注入，不撤销已经交付的授权；上传认证仍检查所属 API Key。
     upload(&router, &grant.key, "after restart").await;
-    gateway.admin().delete_api_key(&key.id).await.unwrap();
-    let denied = router
-        .oneshot(
-            Request::post("/v1/artifacts")
-                .header("authorization", format!("Bearer {}", grant.key))
-                .header("content-type", "text/plain")
-                .body(Body::from("x"))
-                .unwrap(),
-        )
+    let admin = gateway.admin();
+    let denied = async |status: StatusCode| {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::post("/v1/artifacts")
+                    .header("authorization", format!("Bearer {}", grant.key))
+                    .header("content-type", "text/plain")
+                    .body(Body::from("x"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status);
+        assert!(!json_body(response).await.to_string().contains(&grant.key));
+    };
+    admin
+        .set_setting("artifact_settings", r#"{"client_base_url":""}"#)
         .await
         .unwrap();
-    assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+    denied(StatusCode::FORBIDDEN).await;
+    admin
+        .set_setting("artifact_settings", CLIENT_ADDRESS)
+        .await
+        .unwrap();
+    for (injection, enabled) in [(false, true), (true, false)] {
+        admin
+            .update_api_key(
+                &key.id,
+                crate::db::models::UpdateApiKey {
+                    transparent_injection_enabled: Some(injection),
+                    is_enabled: Some(enabled),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        denied(StatusCode::FORBIDDEN).await;
+        if enabled {
+            upload(&router, &key.token, "direct upload").await;
+        }
+    }
+    admin.delete_api_key(&key.id).await.unwrap();
+    denied(StatusCode::UNAUTHORIZED).await;
     gateway.shutdown().await;
 }
 
@@ -160,7 +194,7 @@ async fn signed_download_reads_the_completed_file_without_an_api_key() {
     })
     .await
     .unwrap();
-    let key = create_key(&gateway).await;
+    let key = create_key(&gateway, false).await;
     let router = create_router(gateway.clone());
     let completed = upload(&router, &key.token, "complete file bytes").await;
     assert!(completed.get("id").is_none());

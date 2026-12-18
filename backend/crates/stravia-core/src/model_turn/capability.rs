@@ -412,7 +412,7 @@ impl Gateway {
                             worker_cost: None,
                             cost_basis: provider.cost_basis,
                             billing: route.billing.clone(),
-                            api_key_id: Some(principal.api_key_id().to_owned()),
+                            billable: true,
                             currency: self.custom_currency_snapshot(),
                             route_purpose: route.purpose,
                         },

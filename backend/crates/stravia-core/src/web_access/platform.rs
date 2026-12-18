@@ -18,13 +18,13 @@ use super::{SearchRequest, WebAccessError};
 pub(crate) fn internal_platform_tools(gateway: &crate::Gateway) -> Vec<Arc<dyn PlatformTool>> {
     vec![Arc::new(InternalReadTool {
         gateway: gateway.clone(),
-        reader: crate::mcp::read::ReadTool::internal(gateway),
+        reader: crate::public_tools::read::ReadTool::internal(gateway),
     })]
 }
 
 struct InternalReadTool {
     gateway: crate::Gateway,
-    reader: crate::mcp::read::ReadTool,
+    reader: crate::public_tools::read::ReadTool,
 }
 
 #[async_trait]
@@ -105,7 +105,10 @@ impl PlatformTool for InternalReadTool {
             .web_access()
             .search_in_run(
                 &context.run_id,
-                context.principal.api_key_id(),
+                context
+                    .principal
+                    .api_key_id()
+                    .ok_or_else(|| PlatformToolError::new("API key required"))?,
                 SearchRequest {
                     query: search.query,
                     max_results: DEFAULT_SEARCH_RESULTS,

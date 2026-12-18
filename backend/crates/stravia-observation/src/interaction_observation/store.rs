@@ -1188,8 +1188,8 @@ impl ObservationStore {
                 // 本命令的末序号；可选诊断回滚时才需把水位恢复到准入事件。
                 let last = follow_up_sequences.last().copied().unwrap_or(first);
                 sqlx::query(
-                    "INSERT INTO interaction_observations (id,principal,api_key_id,api_key_name,project_id,project_name,generation_root_id,parent_interaction_id,root_id,root_run_id,first_route_id,first_model_display_name,status,started_at,last_active_at,last_event_sequence)
-                        VALUES (?,?,?,?,?,?,?,?,COALESCE((SELECT root_id FROM interaction_observations WHERE id=?),?,?),?,?,?,'running',?,?,?)
+                    "INSERT INTO interaction_observations (id,principal,api_key_id,api_key_name,project_id,project_name,cli_user_id,generation_root_id,parent_interaction_id,root_id,root_run_id,first_route_id,first_model_display_name,status,started_at,last_active_at,last_event_sequence)
+                        VALUES (?,?,?,?,?,?,?,?,?,COALESCE((SELECT root_id FROM interaction_observations WHERE id=?),?,?),?,?,?,'running',?,?,?)
                         ON CONFLICT(id) DO UPDATE SET status='running',last_active_at=MAX(interaction_observations.last_active_at,excluded.last_active_at),last_event_sequence=excluded.last_event_sequence;
                      INSERT INTO inference_run_observations (id,interaction_id,parent_run_id,generation_parent_id,ingress_protocol,route_id,model_display_name,status,debug_enabled,started_at,last_active_at,last_event_sequence,request_model,grouping_reason)
                         VALUES (?,?,?,?,?,?,?,'running',?,?,?,?,?,?);
@@ -1199,6 +1199,7 @@ impl ObservationStore {
                 .bind(admission.interaction_id).bind(&admission.start.principal).bind(&admission.start.api_key_id).bind(&admission.start.api_key_name)
                 .bind(admission.metadata.and_then(|m| m.project_id.as_deref()))
                 .bind(admission.metadata.and_then(|m| m.project_name.as_deref()))
+                .bind(admission.metadata.and_then(|m| m.cli_user_id.as_deref()))
                 .bind(admission.generation_root_id).bind(admission.parent_interaction_id)
                 .bind(admission.parent_interaction_id).bind(generation_fallback).bind(admission.interaction_id)
                 .bind(&admission.start.id).bind(&admission.start.route_id).bind(&admission.start.model_display_name)
@@ -1269,8 +1270,8 @@ impl ObservationStore {
                     "WITH ids AS MATERIALIZED (
                         SELECT ARRAY(SELECT nextval('observation_event_sequence') FROM generate_series(1, $22::bigint)) AS seq
                     ), owner AS (
-                        INSERT INTO interaction_observations (id,principal,api_key_id,api_key_name,project_id,project_name,generation_root_id,parent_interaction_id,root_id,root_run_id,first_route_id,first_model_display_name,status,started_at,last_active_at,last_event_sequence)
-                        SELECT $1,$2,$3,$4,$5,$6,$7,$8,COALESCE((SELECT root_id FROM interaction_observations WHERE id=$8),$9,$1),$10,$11,$12,'running',$13,$13,seq[cardinality(seq)] FROM ids
+                        INSERT INTO interaction_observations (id,principal,api_key_id,api_key_name,project_id,project_name,cli_user_id,generation_root_id,parent_interaction_id,root_id,root_run_id,first_route_id,first_model_display_name,status,started_at,last_active_at,last_event_sequence)
+                        SELECT $1,$2,$3,$4,$5,$6,$23,$7,$8,COALESCE((SELECT root_id FROM interaction_observations WHERE id=$8),$9,$1),$10,$11,$12,'running',$13,$13,seq[cardinality(seq)] FROM ids
                         ON CONFLICT (id) DO UPDATE SET status='running',last_active_at=GREATEST(interaction_observations.last_active_at,EXCLUDED.last_active_at),last_event_sequence=EXCLUDED.last_event_sequence
                         RETURNING id,last_event_sequence
                     ), admitted AS (
@@ -1293,6 +1294,7 @@ impl ObservationStore {
                 .bind(admission.metadata.and_then(|metadata| metadata.model.as_deref()))
                 .bind(admission.grouping_reason).bind(encode_attrs(&admitted)?)
                 .bind(checked_event_count(1 + admission.follow_ups.len())?)
+                .bind(admission.metadata.and_then(|m| m.cli_user_id.as_deref()))
                 .fetch_one(&mut *tx).await?;
                 let sequence = sequences[0];
                 let follow_up_sequences = &sequences[1..];

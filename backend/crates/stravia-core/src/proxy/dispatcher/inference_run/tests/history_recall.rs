@@ -29,8 +29,8 @@ async fn merged_full_read_scope_does_not_count_as_client_declaration() {
         })
         .await
         .expect("API key");
-    let hook = crate::mcp::read::ReadPlanningHook {
-        tool: crate::mcp::read::ReadTool::new(&gateway),
+    let hook = crate::public_tools::read::ReadPlanningHook {
+        tool: crate::public_tools::read::ReadTool::new(&gateway),
     };
     let session = SessionContext {
         tools_fixed: false,
@@ -73,7 +73,7 @@ async fn merged_full_read_scope_does_not_count_as_client_declaration() {
         })
         .expect("injected reader");
     assert!(scope.history(), "merged scope must retain history");
-    let description = crate::mcp::read::render_description(advertised.unwrap_or(scope));
+    let description = crate::public_tools::read::render_description(advertised.unwrap_or(scope));
     assert!(description.contains("History Recall"), "{description}");
     drop(hook);
     close_test_gateway(gateway, data_dir).await;

@@ -4,6 +4,8 @@ status: accepted
 
 # 用单请求上传取代三步分片上传
 
+> **临时上传授权调整**：按 [ADR-0116](0116-replace-inbound-mcp-with-cli.md) 移除独立开关；提供上传说明、签发和使用临时授权均要求所属 Key 开启透明注入且已配置可用上传地址。关闭透明注入后，未过期的临时授权也不能继续使用。API Key 直接上传仍遵循下文的单请求契约，CLI 随工具请求提交文件不依赖该开关。
+
 Artifact 的外部上传只保留一个端点：`POST /v1/artifacts`。请求体就是文件字节，`Content-Type` 就是 MIME，成功返回 201 与 `{"path","mime_type","size"}`。原先的「创建上传 → 逐片 PUT → 完成」三步接口以及 `x-upload-token` 一并删除，不留别名。本决定局部取代 [ADR-0049](0049-snapshot-explicit-media-inputs-as-artifacts.md) 中“一个文件的多个上传分片只计一个任务”的表述（额度规则本身不变），以及 [ADR-0048](0048-separate-artifact-references-from-transfer-grants.md) 中“上传会话仍各自独立”的措辞。
 
 ## 背景

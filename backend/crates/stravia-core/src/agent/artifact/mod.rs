@@ -12,7 +12,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use stravia_runtime_contract::{
-    Principal,
+    DataPrincipal,
     agent::ArtifactPolicy,
     identifier::{
         derive_artifact_id, is_accepted_artifact_id, is_accepted_upload_id, is_safe_storage_id,
@@ -21,8 +21,8 @@ use stravia_runtime_contract::{
 };
 
 pub use stravia_runtime_contract::artifact::*;
-const MAX_PRINCIPAL_STAGING_BYTES: u64 = 4 * MAX_ARTIFACT_BYTES;
-const MAX_PRINCIPAL_STAGING_UPLOADS: i64 = 16;
+pub(crate) const MAX_PRINCIPAL_STAGING_BYTES: u64 = 4 * MAX_ARTIFACT_BYTES;
+pub(crate) const MAX_PRINCIPAL_STAGING_UPLOADS: i64 = 16;
 
 pub(crate) const ARTIFACT_STORAGE_FAILURE_MESSAGE: &str = "Artifact storage failed";
 

@@ -1,4 +1,5 @@
 use stravia_admin::GatewayAdminExt;
+mod cli_approval;
 mod commands;
 mod desktop_gateway_runtime;
 mod desktop_icons;
@@ -239,6 +240,8 @@ pub fn run() {
             startup::exit_desktop,
             startup::open_desktop_logs,
             commands::get_admin_session,
+            cli_approval::get_cli_approval,
+            cli_approval::decide_cli_approval,
             commands::reset_provider_allowance,
             commands::get_server_port,
             commands::get_desktop_port_state,
@@ -346,6 +349,9 @@ async fn shutdown_sidecar_before_http<F, Fut>(
 
 pub(crate) async fn shutdown_desktop(app: &tauri::AppHandle, startup: &StartupController) {
     startup.wait_for_initialization().await;
+    if let Some(approvals) = app.try_state::<cli_approval::Approvals>() {
+        approvals.shutdown();
+    }
     let supervisor = app.try_state::<Arc<worker_sidecar::supervisor::DesktopWorkerSupervisor>>();
     shutdown_sidecar_before_http(supervisor.as_deref(), || async {
         if let Some(runtime) = app.try_state::<Arc<DesktopGatewayRuntime>>() {
@@ -530,9 +536,11 @@ async fn initialize_desktop(
         let progress_app = app.clone();
         gateway = Some({
             use stravia_admin::GatewayBuilderAdminExt;
-            stravia_core::startup_progress::observe_startup(
-                move |progress| progress_startup.progress(&progress_app, progress),
-                stravia_core::GatewayBuilder::new(GatewayConfig {
+            #[cfg(feature = "desktop-e2e")]
+            let parity = std::env::var_os("STRAVIA_CLI_PARITY_PYTHON").is_some();
+            #[cfg(feature = "desktop-e2e")]
+            let model = std::env::var("STRAVIA_CLI_PARITY_MODEL").ok().filter(|_| parity);
+            let config = GatewayConfig {
                     data_dir: data_dir.clone(),
                     product_update_download_supported: true,
                     system_proxy_source: stravia_core::config::SystemProxySource::OperatingSystem,
@@ -550,10 +558,28 @@ async fn initialize_desktop(
                         "STRAVIA_TEST_PLUGIN_MARKETPLACE_URL",
                     )
                     .ok(),
+                    #[cfg(feature = "desktop-e2e")]
+                    test_cli_accounting: model.clone(),
+                    #[cfg(feature = "desktop-e2e")]
+                    test_tool_wait_elapsed: model.is_some(),
                     ..Default::default()
-                })
-                .with_admin()
-                .build(),
+                };
+            stravia_core::startup_progress::observe_startup(
+                move |progress| progress_startup.progress(&progress_app, progress),
+                async {
+                    // 计量 Agent 必须在首次同步定义时注册，不能等 Builder 二次装配。
+                    #[cfg(feature = "desktop-e2e")]
+                    if parity {
+                        use stravia_admin::PreparedGatewayAdminExt;
+                        let host = stravia_server::test_cli_catalog::Host {
+                            catalog: Some(data_dir.join("extensions.json")),
+                            accounting: model.is_some(),
+                        };
+                        return Gateway::prepare(config).await?.with_admin()
+                            .start_with_extensions(Some(Arc::new(host))).await;
+                    }
+                    stravia_core::GatewayBuilder::new(config).with_admin().build().await
+                },
             )
             .await?
         });
@@ -586,6 +612,7 @@ async fn initialize_desktop(
         stage = StartupStage::Http;
         startup.stage(&app, stage);
         let cors_origins = desktop_origins();
+        let extensions = cli_approval::install(&app, gateway_ref, admin_auth.clone())?;
         let app_router = build_http_app(
             Gateway::clone(gateway_ref),
             HttpAppConfig {
@@ -595,7 +622,7 @@ async fn initialize_desktop(
                 desktop_cors_origins: cors_origins.clone(),
                 proxy_cors_origins: cors_origins,
                 serve_embedded_webui: false,
-                extensions: Default::default(),
+                extensions,
             },
         );
         let port_store = desktop_preference_store(&app, &data_dir)?;

@@ -13,6 +13,7 @@ import { Switch } from '#lib/components/ui/switch/index.js'
 interface Props {
   title: string
   showTitle?: boolean
+  inheritLabel?: string
   view: { effective: { enabled: boolean }; global_enabled?: boolean }
   available?: boolean
   mode: FeatureOverrideMode
@@ -28,6 +29,7 @@ interface Props {
 let {
   title,
   showTitle = false,
+  inheritLabel,
   view,
   available = true,
   mode = $bindable(),
@@ -51,7 +53,7 @@ const active = $derived(mode === 'override' ? enabled : (view.global_enabled ?? 
         ariaLabelledby={id}
         value={mode}
         options={[
-          { value: 'inherit', label: m.projects_features_mode_inherit() },
+          { value: 'inherit', label: inheritLabel ?? m.projects_features_mode_inherit() },
           { value: 'override', label: m.projects_features_mode_override() },
         ]}
         onValueChange={(next: FeatureOverrideMode) => (mode = next)}

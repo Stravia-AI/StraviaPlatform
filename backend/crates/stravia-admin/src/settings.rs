@@ -101,6 +101,7 @@ impl AdminService {
     }
 
     /// Validate and save a public instance setting, rejecting reserved keys.
+    /// Clearing the artifact client address disables temporary uploads and client relay links.
     pub async fn set_setting(&self, key: &str, value: &str) -> anyhow::Result<()> {
         reject_managed_or_reserved_setting(key)?;
         if key == stravia_core::outbound_proxy::SETTINGS_KEY {
@@ -213,7 +214,8 @@ impl AdminService {
             let _save = SAVE.lock().await;
             let settings: stravia_core::agent::artifact::ArtifactSettings =
                 serde_json::from_str(value)?;
-            settings.validate_for_save()?;
+            // 允许清空地址以停止临时上传。首次设置和依赖下载链接的生成请求仍须提供地址。
+            settings.validate()?;
             let previous = self.gw.storage.settings().get(key).await?;
             let previous: stravia_core::agent::artifact::ArtifactSettings = previous
                 .as_deref()
@@ -404,6 +406,53 @@ mod tests {
             .await?;
         admin.set_setting(SETTINGS_KEY, &only_jp).await?;
 
+        gateway.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn artifact_settings_drop_legacy_upload_switch_and_allow_clearing_address()
+    -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let gateway = Gateway::new(GatewayConfig {
+            data_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        })
+        .await?;
+        let admin = gateway.admin();
+        let legacy =
+            r#"{"client_base_url":"https://client.example","upload_prompt_injection":true}"#;
+        gateway
+            .storage
+            .settings()
+            .set("artifact_settings", legacy)
+            .await?;
+        let current = async || -> anyhow::Result<serde_json::Value> {
+            Ok(serde_json::from_str(
+                &admin.get_setting("artifact_settings").await?.unwrap(),
+            )?)
+        };
+        let settings = current().await?;
+        assert_eq!(settings["client_base_url"], "https://client.example");
+        assert!(settings.get("upload_prompt_injection").is_none());
+        admin
+            .set_setting(
+                "artifact_settings",
+                r#"{"client_base_url":"","upload_prompt_injection":true}"#,
+            )
+            .await?;
+        let cleared = current().await?;
+        assert_eq!(cleared["client_base_url"], "");
+        assert!(cleared.get("upload_prompt_injection").is_none());
+        assert!(
+            admin
+                .set_setting(
+                    "artifact_settings",
+                    r#"{"client_base_url":"file:///local"}"#
+                )
+                .await
+                .is_err()
+        );
         gateway.shutdown().await;
         Ok(())
     }

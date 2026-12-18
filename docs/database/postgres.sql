@@ -224,6 +224,19 @@ $$;
 
 
 --
+-- Name: retain_personal_key_owner(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.retain_personal_key_owner() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    INSERT INTO deleted_personal_key_owners VALUES (OLD.id, OLD.owner_user_id);
+    RETURN OLD;
+END $$;
+
+
+--
 -- Name: retain_terminal_tool_execution(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -1526,6 +1539,31 @@ BEGIN
 END $$;
 
 
+--
+-- Name: user_spend_credit(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.user_spend_credit() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF TG_OP = 'UPDATE' AND OLD.billing_state = 'charged' THEN
+        RETURN NEW;
+    END IF;
+    INSERT INTO user_spend(user_id, spent_custom_nanos, spent_usd_unconverted_nanos)
+    SELECT COALESCE(i.cli_user_id, o.owner_user_id), COALESCE(NEW.billing_custom_nanos, 0),
+        CASE WHEN NEW.billing_custom_nanos IS NULL THEN COALESCE(NEW.billing_usd_nanos, 0) ELSE 0 END
+    FROM model_turn_observations t
+    LEFT JOIN interaction_observations i ON i.id = t.interaction_id
+    LEFT JOIN personal_key_owners o ON o.api_key_id = t.api_key_id
+    WHERE t.id = NEW.model_turn_id AND COALESCE(i.cli_user_id, o.owner_user_id) IS NOT NULL
+    ON CONFLICT(user_id) DO UPDATE SET
+        spent_custom_nanos = user_spend.spent_custom_nanos + excluded.spent_custom_nanos,
+        spent_usd_unconverted_nanos = user_spend.spent_usd_unconverted_nanos + excluded.spent_usd_unconverted_nanos;
+    RETURN NEW;
+END $$;
+
+
 SET default_table_access_method = heap;
 
 --
@@ -1620,6 +1658,7 @@ CREATE TABLE public.api_keys (
     spend_limit_nanos bigint,
     project_id text DEFAULT 'default'::text NOT NULL,
     history_recall_enabled boolean DEFAULT false NOT NULL,
+    owner_user_id text,
     CONSTRAINT api_keys_rpm_limit_check CHECK (((rpm_limit IS NULL) OR (rpm_limit > 0))),
     CONSTRAINT api_keys_spend_limit_nanos_check CHECK (((spend_limit_nanos IS NULL) OR (spend_limit_nanos > 0)))
 );
@@ -1710,6 +1749,28 @@ CREATE TABLE public.audio_transcript_derivatives (
 
 
 --
+-- Name: cli_grants; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.cli_grants (
+    id text NOT NULL,
+    auth_mode text NOT NULL,
+    user_id text NOT NULL,
+    credential_revision bigint NOT NULL,
+    default_project_id text NOT NULL,
+    token_hash text NOT NULL,
+    code_challenge text,
+    redirect_uri text,
+    expires_at bigint NOT NULL,
+    revoked_at bigint,
+    refresh_hash text,
+    issued_at bigint,
+    access_expires_at bigint,
+    CONSTRAINT cli_grants_check CHECK (((code_challenge IS NULL) = (redirect_uri IS NULL)))
+);
+
+
+--
 -- Name: content_gc; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -1788,6 +1849,16 @@ CREATE TABLE public.credential_mapping_reuses (
     tool_id text DEFAULT ''::text NOT NULL,
     latest_input boolean DEFAULT false NOT NULL,
     last_reused_at bigint NOT NULL
+);
+
+
+--
+-- Name: deleted_personal_key_owners; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.deleted_personal_key_owners (
+    api_key_id text NOT NULL,
+    owner_user_id text NOT NULL
 );
 
 
@@ -1948,7 +2019,8 @@ CREATE TABLE public.interaction_observations (
     last_event_sequence bigint DEFAULT 0 NOT NULL,
     input_sequence bigint,
     project_id text,
-    project_name text
+    project_name text,
+    cli_user_id text
 );
 
 
@@ -2220,6 +2292,21 @@ CREATE TABLE public.observation_tail_sources (
     generation_node_id text,
     expires_at bigint NOT NULL
 );
+
+
+--
+-- Name: personal_key_owners; Type: VIEW; Schema: public; Owner: -
+--
+
+CREATE VIEW public.personal_key_owners AS
+ SELECT api_keys.id AS api_key_id,
+    api_keys.owner_user_id
+   FROM public.api_keys
+  WHERE (api_keys.owner_user_id IS NOT NULL)
+UNION ALL
+ SELECT deleted_personal_key_owners.api_key_id,
+    deleted_personal_key_owners.owner_user_id
+   FROM public.deleted_personal_key_owners;
 
 
 --
@@ -3049,7 +3136,16 @@ CREATE VIEW public.stats_usage_attempt_source AS
  SELECT 'attempt'::text AS source_kind,
     a.id AS source_id,
         CASE d.kind
-            WHEN 'project_key'::text THEN ('project_api_key:'::text || a.project_id)
+            WHEN 'api_key'::text THEN
+            CASE
+                WHEN (a.cli_user_id IS NULL) THEN 'api_key'::text
+                ELSE 'cli'::text
+            END
+            WHEN 'project_key'::text THEN (
+            CASE
+                WHEN (a.cli_user_id IS NULL) THEN 'project_api_key:'::text
+                ELSE 'project_cli:'::text
+            END || a.project_id)
             ELSE d.kind
         END AS scope,
         CASE d.kind
@@ -3058,7 +3154,7 @@ CREATE VIEW public.stats_usage_attempt_source AS
             WHEN 'project'::text THEN a.project_id
             WHEN 'provider'::text THEN a.provider_id
             WHEN 'worker'::text THEN a.worker_id
-            ELSE COALESCE(a.api_key_id, ''::text)
+            ELSE COALESCE(a.cli_user_id, a.api_key_id, ''::text)
         END AS identity,
     ((a.started_at / 900000) * 900000) AS bucket_start,
         CASE d.kind
@@ -3067,7 +3163,7 @@ CREATE VIEW public.stats_usage_attempt_source AS
             WHEN 'project'::text THEN a.project_id
             WHEN 'provider'::text THEN NULLIF(a.provider_id, ''::text)
             WHEN 'worker'::text THEN NULLIF(a.worker_id, ''::text)
-            ELSE a.api_key_id
+            ELSE COALESCE(a.cli_user_id, a.api_key_id)
         END AS entity_id,
         CASE d.kind
             WHEN 'global'::text THEN ''::text
@@ -3077,7 +3173,7 @@ CREATE VIEW public.stats_usage_attempt_source AS
               WHERE (p.id = a.project_id)), a.project_id)
             WHEN 'provider'::text THEN COALESCE(NULLIF(a.provider_name, ''::text), a.provider_id)
             WHEN 'worker'::text THEN COALESCE(NULLIF(a.worker_name, ''::text), a.worker_id)
-            ELSE COALESCE(NULLIF(a.api_key_name, ''::text), a.api_key_id, 'Unknown API Key'::text)
+            ELSE COALESCE(a.cli_user_id, NULLIF(a.api_key_name, ''::text), a.api_key_id, 'Unknown API Key'::text)
         END AS label,
     0 AS request_count,
     0 AS terminal_request_count,
@@ -3266,6 +3362,7 @@ CREATE VIEW public.stats_usage_attempt_source AS
             a_1.input_characters,
             a_1.audio_duration_ms,
             COALESCE(NULLIF(a_1.project_id, ''::text), mt.project_id) AS project_id,
+            i.cli_user_id,
             mt.project_name,
             mt.api_key_id,
             mt.api_key_name,
@@ -3280,8 +3377,9 @@ CREATE VIEW public.stats_usage_attempt_source AS
                     WHEN (((a_1.image_count IS NOT NULL) OR (a_1.input_characters IS NOT NULL) OR (a_1.audio_duration_ms IS NOT NULL)) AND (a_1.input_tokens IS NULL) AND (a_1.output_tokens IS NULL)) THEN 'non_inference'::text
                     ELSE 'inference'::text
                 END) AS effective_purpose
-           FROM (public.target_attempt_observations a_1
-             JOIN public.model_turn_observations mt ON ((mt.id = a_1.model_turn_id)))) a
+           FROM ((public.target_attempt_observations a_1
+             JOIN public.model_turn_observations mt ON ((mt.id = a_1.model_turn_id)))
+             LEFT JOIN public.interaction_observations i ON ((i.id = mt.interaction_id)))) a
      CROSS JOIN dimensions d)
   WHERE (((d.kind <> ALL (ARRAY['project'::text, 'project_key'::text])) OR (a.project_id <> ''::text)) AND ((d.kind <> ALL (ARRAY['provider'::text, 'worker'::text])) OR (d.kind = a.backend_kind)) AND ((a.status <> 'running'::text) OR (a.duration_ms IS NOT NULL) OR (a.cost_usd_nanos IS NOT NULL) OR (a.cost_custom_nanos IS NOT NULL) OR (a.billing_state = ANY (ARRAY['charged'::text, 'unknown'::text]))));
 
@@ -3541,31 +3639,37 @@ CREATE VIEW public.stats_usage_run_recovery_source AS
 
 CREATE VIEW public.stats_usage_run_source AS
  WITH dimensions(kind) AS (
-         VALUES ('global'::text), ('api_key'::text), ('project'::text)
+         VALUES ('global'::text), ('api_key'::text), ('project'::text), ('cli'::text), ('project_cli'::text)
         )
  SELECT 'run'::text AS source_kind,
     r.id AS source_id,
-    d.kind AS scope,
+        CASE
+            WHEN (d.kind = 'project_cli'::text) THEN ('project_cli:'::text || i.project_id)
+            ELSE d.kind
+        END AS scope,
         CASE d.kind
             WHEN 'global'::text THEN ''::text
             WHEN 'api_key'::text THEN i.api_key_id
-            ELSE i.project_id
+            WHEN 'project'::text THEN i.project_id
+            ELSE i.cli_user_id
         END AS identity,
     ((r.started_at / 900000) * 900000) AS bucket_start,
         CASE d.kind
             WHEN 'api_key'::text THEN i.api_key_id
             WHEN 'project'::text THEN i.project_id
-            ELSE NULL::text
+            ELSE i.cli_user_id
         END AS entity_id,
         CASE d.kind
             WHEN 'global'::text THEN ''::text
             WHEN 'api_key'::text THEN COALESCE(NULLIF(i.api_key_name, ''::text), i.api_key_id)
+            WHEN 'cli'::text THEN i.cli_user_id
+            WHEN 'project_cli'::text THEN i.cli_user_id
             ELSE COALESCE(NULLIF(i.project_name, ''::text), ( SELECT p.name
                FROM public.projects p
               WHERE (p.id = i.project_id)), i.project_id)
         END AS label,
         CASE
-            WHEN (d.kind = 'global'::text) THEN 1
+            WHEN ((d.kind = 'global'::text) OR (i.cli_user_id IS NOT NULL)) THEN 1
             ELSE 0
         END AS request_count,
         CASE
@@ -3625,7 +3729,7 @@ CREATE VIEW public.stats_usage_run_source AS
          OFFSET 0) recovery)
      LEFT JOIN public.interaction_observations i ON ((i.id = r.interaction_id)))
      CROSS JOIN dimensions d)
-  WHERE ((d.kind = 'global'::text) OR ((((d.kind = 'api_key'::text) AND (i.api_key_id <> ''::text)) OR ((d.kind = 'project'::text) AND (i.project_id <> ''::text))) AND (r.status = ANY (ARRAY['completed'::text, 'failed'::text, 'waiting_client'::text, 'superseded'::text])) AND (r.finished_at IS NOT NULL) AND ((r.failure_json IS NOT NULL) OR (COALESCE(r.terminal_reason, ''::text) <> ALL (ARRAY['cancelled'::text, 'client_disconnected'::text, 'websocket_delivery_dropped'::text, 'request_aborted'::text]))) AND (NOT r.rejected_before_target)))
+  WHERE ((d.kind = 'global'::text) OR ((i.cli_user_id IS NOT NULL) AND (d.kind = ANY (ARRAY['cli'::text, 'project_cli'::text, 'project'::text]))) OR ((((d.kind = 'api_key'::text) AND (i.api_key_id <> ''::text)) OR ((d.kind = 'project'::text) AND (i.project_id <> ''::text))) AND (r.status = ANY (ARRAY['completed'::text, 'failed'::text, 'waiting_client'::text, 'superseded'::text])) AND (r.finished_at IS NOT NULL) AND ((r.failure_json IS NOT NULL) OR (COALESCE(r.terminal_reason, ''::text) <> ALL (ARRAY['cancelled'::text, 'client_disconnected'::text, 'websocket_delivery_dropped'::text, 'request_aborted'::text]))) AND (NOT r.rejected_before_target)))
 UNION ALL
  SELECT 'run'::text AS source_kind,
     r.id AS source_id,
@@ -3779,9 +3883,10 @@ CREATE VIEW public.stats_usage_turn_source AS
     0 AS audio_duration_ms_sum,
     0 AS audio_duration_known_count,
     0 AS tps_excluded_attempt_count
-   FROM (public.model_turn_observations t
+   FROM ((public.model_turn_observations t
+     LEFT JOIN public.interaction_observations i ON ((i.id = t.interaction_id)))
      CROSS JOIN dimensions d)
-  WHERE ((d.kind <> ALL (ARRAY['project'::text, 'project_key'::text])) OR (t.project_id <> ''::text));
+  WHERE (((d.kind <> ALL (ARRAY['project'::text, 'project_key'::text])) OR (t.project_id <> ''::text)) AND ((i.cli_user_id IS NULL) OR (d.kind <> ALL (ARRAY['api_key'::text, 'project_key'::text, 'project'::text]))));
 
 
 --
@@ -3917,6 +4022,33 @@ ALTER TABLE public.content_scopes ALTER COLUMN id ADD GENERATED BY DEFAULT AS ID
     NO MINVALUE
     NO MAXVALUE
     CACHE 1
+);
+
+
+--
+-- Name: user_rpm_limits; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.user_rpm_limits (
+    user_id text NOT NULL,
+    rpm_limit integer,
+    CONSTRAINT user_rpm_limits_rpm_limit_check CHECK ((rpm_limit > 0))
+);
+
+
+--
+-- Name: user_spend; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.user_spend (
+    user_id text NOT NULL,
+    spend_limit_nanos bigint,
+    spent_custom_nanos bigint DEFAULT 0 NOT NULL,
+    spent_usd_unconverted_nanos bigint DEFAULT 0 NOT NULL,
+    reset_at text,
+    reset_policy jsonb,
+    next_reset_at bigint,
+    CONSTRAINT user_spend_spend_limit_nanos_check CHECK (((spend_limit_nanos IS NULL) OR (spend_limit_nanos > 0)))
 );
 
 
@@ -4619,6 +4751,22 @@ ALTER TABLE ONLY public.audio_transcript_derivatives
 
 
 --
+-- Name: cli_grants cli_grants_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.cli_grants
+    ADD CONSTRAINT cli_grants_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: cli_grants cli_grants_token_hash_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.cli_grants
+    ADD CONSTRAINT cli_grants_token_hash_key UNIQUE (token_hash);
+
+
+--
 -- Name: content_gc content_gc_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -4664,6 +4812,14 @@ ALTER TABLE ONLY public.credential_custom_rules
 
 ALTER TABLE ONLY public.credential_mapping_reuses
     ADD CONSTRAINT credential_mapping_reuses_pkey PRIMARY KEY (marker, interaction_id, source_type, tool_id, latest_input);
+
+
+--
+-- Name: deleted_personal_key_owners deleted_personal_key_owners_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.deleted_personal_key_owners
+    ADD CONSTRAINT deleted_personal_key_owners_pkey PRIMARY KEY (api_key_id);
 
 
 --
@@ -5267,6 +5423,22 @@ ALTER TABLE ONLY public.content_scopes
 
 
 --
+-- Name: user_rpm_limits user_rpm_limits_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.user_rpm_limits
+    ADD CONSTRAINT user_rpm_limits_pkey PRIMARY KEY (user_id);
+
+
+--
+-- Name: user_spend user_spend_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.user_spend
+    ADD CONSTRAINT user_spend_pkey PRIMARY KEY (user_id);
+
+
+--
 -- Name: vendor_atomic_boundary_facts vendor_atomic_boundary_facts_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -5504,6 +5676,20 @@ ALTER TABLE ONLY public.worker_transfer_grants
 
 ALTER TABLE ONLY public.workers
     ADD CONSTRAINT workers_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: cli_grants_expiry; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX cli_grants_expiry ON public.cli_grants USING btree (expires_at);
+
+
+--
+-- Name: cli_grants_refresh; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX cli_grants_refresh ON public.cli_grants USING btree (refresh_hash) WHERE (refresh_hash IS NOT NULL);
 
 
 --
@@ -6501,6 +6687,13 @@ CREATE TRIGGER public_tool_executions_release_marker AFTER DELETE ON public.publ
 
 
 --
+-- Name: api_keys retain_personal_key_owner; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER retain_personal_key_owner AFTER DELETE ON public.api_keys FOR EACH ROW WHEN ((old.owner_user_id IS NOT NULL)) EXECUTE FUNCTION public.retain_personal_key_owner();
+
+
+--
 -- Name: history_markers retain_terminal_tool_execution; Type: TRIGGER; Schema: public; Owner: -
 --
 
@@ -6687,6 +6880,13 @@ CREATE TRIGGER turn_node_redaction_mappings_release AFTER DELETE ON public.turn_
 --
 
 CREATE TRIGGER turn_nodes_release_parent AFTER DELETE ON public.turn_nodes REFERENCING OLD TABLE AS old_rows FOR EACH STATEMENT EXECUTE FUNCTION public.turn_nodes_release_parent();
+
+
+--
+-- Name: target_attempt_observations user_spend_credit; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER user_spend_credit AFTER INSERT OR UPDATE OF billing_state ON public.target_attempt_observations FOR EACH ROW WHEN ((new.billing_state = 'charged'::text)) EXECUTE FUNCTION public.user_spend_credit();
 
 
 --

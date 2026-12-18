@@ -16,7 +16,8 @@ test('project switches keep a complete time window and portable task, never the 
     expect(projectTaskSearch('stats', new URLSearchParams(query))).toBe('')
   }
   expect(projectTaskSearch('chat', new URLSearchParams('view=history&conversation=c'))).toBe('?view=history')
-  expect(projectTaskSearch('connect', new URLSearchParams('tab=mcp&key_id=k'))).toBe('?tab=mcp')
+  expect(projectTaskSearch('connect', new URLSearchParams('tab=mcp&key_id=k'))).toBe('')
+  expect(projectTaskSearch('connect', new URLSearchParams('tab=stravia-cli&key_id=k'))).toBe('?tab=stravia-cli')
 })
 
 test('feature bookmarks wait for extension eligibility even when the project segment is percent-encoded', () => {

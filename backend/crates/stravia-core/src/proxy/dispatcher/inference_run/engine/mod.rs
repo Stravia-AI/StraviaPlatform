@@ -107,7 +107,7 @@ fn reject_before_admission(
 ) -> Response {
     // Rejection rows carry the stable reason code. The already-rendered wire
     // body is replaced later by the protocol rewrite, which accepts this code.
-    if code == "spend_limit"
+    if matches!(code, "spend_limit" | "user_spend_limit")
         && let Some(mut diagnostic) = response
             .extensions()
             .get::<crate::interaction_observation::FailureDiagnostic>()
@@ -689,12 +689,13 @@ fn prepare_orchestration<'a>(
         let project_id = authenticated_principal.project_id;
         let project_name = authenticated_principal.project_name;
         let principal = authenticated_principal.principal;
-        ingress_observer.set_authenticated_source(principal.api_key_id(), &api_key_name);
+        let key_id = principal.api_key_id().expect("authenticated API key");
+        ingress_observer.set_authenticated_source(key_id, &api_key_name);
         ingress_observer.set_authenticated_project(&project_id, &project_name);
         let execution_policy = match gw
             .policy_resolver
             .resolve(&crate::policy::PolicyRequestContext::inference(
-                principal.api_key_id(),
+                key_id,
                 &project_id,
                 &request.model,
             ))
@@ -747,16 +748,18 @@ fn prepare_orchestration<'a>(
         // Spend admission runs before attachment ingestion & RPM so a rejected root
         // request never downloads external attachments or consumes an RPM window.
         if let Err(error) = gw
-            .check_dual_spend_limits(
+            .check_spend_limits(
+                authenticated_principal.owner_user_id.as_deref(),
                 &project_id,
                 project_spend_limit_nanos,
-                principal.api_key_id(),
+                key_id,
                 spend_limit_nanos,
             )
             .await
         {
             let code = match &error {
                 GatewayError::ProjectSpendLimitReached => "project_spend_limit",
+                GatewayError::UserSpendLimitReached => "user_spend_limit",
                 _ => "spend_limit",
             };
             let response = inference_access_error_response(error);
@@ -767,11 +770,17 @@ fn prepare_orchestration<'a>(
                 response,
             ));
         }
-        if let Err(error) =
-            gw.acquire_dual_rpm(&project_id, project_rpm_limit, &principal, rpm_limit)
-        {
+        if let Err(error) = gw.acquire_root_rpm(
+            authenticated_principal.owner_user_id.as_deref(),
+            authenticated_principal.user_rpm_limit,
+            &project_id,
+            project_rpm_limit,
+            &principal,
+            rpm_limit,
+        ) {
             let code = match &error {
                 GatewayError::ProjectRpmExceeded { .. } => "project_rpm_limit",
+                GatewayError::UserRpmExceeded { .. } => "user_rpm_limit",
                 _ => "rpm_limit",
             };
             let response = inference_access_error_response(error);
@@ -800,7 +809,7 @@ fn prepare_orchestration<'a>(
         let mut request = Arc::new(request);
         let client_request = Arc::clone(&request);
         ctx.auth_subject = Some(crate::proxy::context::AuthSubject {
-            api_key_id: Some(principal.api_key_id().to_owned()),
+            api_key_id: Some(key_id.to_owned()),
             label: Some(api_key_name.clone()),
         });
         let compact_history_epoch = if compact {
@@ -998,7 +1007,7 @@ fn prepare_orchestration<'a>(
             } else {
                 ((0..=request.items.len()).collect(), Default::default())
             };
-        if let Err(error) = crate::media::ingest::normalize_shared_request(
+        if let Err(error) = crate::media::ingest::normalize_shared_attachments(
             &gw,
             &principal,
             &mut request,
@@ -1077,8 +1086,8 @@ fn prepare_orchestration<'a>(
         let observer = ingress_observer.admit(
             RunStart {
                 id: ctx.request_id.clone(),
-                principal: principal.api_key_id().to_owned(),
-                api_key_id: Some(principal.api_key_id().to_owned()),
+                principal: key_id.to_owned(),
+                api_key_id: Some(key_id.to_owned()),
                 api_key_name: Some(api_key_name),
                 route_id,
                 model_display_name,

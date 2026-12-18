@@ -3,6 +3,7 @@ mod acp_config;
 mod aicode;
 mod allowance;
 mod auth;
+mod business;
 mod catalog;
 mod client;
 mod connection;
@@ -41,6 +42,7 @@ use stravia_vendor_sdk::{
 
 const VENDOR_ID: &str = "antigravity";
 const CHANNEL: &str = "oauth";
+const BUSINESS_CHANNEL: &str = "business";
 pub(crate) const GOOGLE_AI_ULTRA_CHANNEL: &str = "google-ai-ultra";
 const GOOGLE_INTERACTIONS_PROTOCOL: &str = "google-interactions";
 const GOOGLE_INTERACTIONS_STATIC_PROTOCOL: &str = "google-interactions/v1beta";
@@ -64,8 +66,57 @@ pub(crate) const BASE_URL: &str = "https://daily-cloudcode-pa.googleapis.com";
 pub(crate) const PROD_BASE_URL: &str = "https://cloudcode-pa.googleapis.com";
 pub(crate) const AICODE_BASE_URL: &str = "https://aicode.googleapis.com";
 pub(crate) const ULTRA_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
-const CLI_USER_AGENT: &str = "antigravity/cli/1.5.30 (aidev_client; os_type=linux; arch=amd64; cl=1042669935; auth_method=consumer; datacollection_opt_in=false; host_path=unknown/unknown)";
 
+/// 个人与企业版共享 ACP 能力，许可证、授权范围与上游服务按通道独立绑定。
+fn cli_channel(business: bool, capabilities: BTreeSet<Capability>) -> ChannelDescriptor {
+    let (id, name, description, instructions, base) = if business {
+        (
+            BUSINESS_CHANNEL,
+            messages::channel_business(),
+            messages::channel_business_description(),
+            messages::business_authorization_description(),
+            business::BASE_URL,
+        )
+    } else {
+        (
+            CHANNEL,
+            messages::channel_oauth(),
+            messages::channel_description(),
+            messages::authorization_description(),
+            BASE_URL,
+        )
+    };
+    ChannelDescriptor {
+        id: id.into(),
+        catalog_id: None,
+        name,
+        description: Some(description),
+        auth: Some(AuthDescriptor {
+            flow: AuthFlow::AuthorizationCode,
+            callback: None,
+            manual_input: Some(AuthManualInput {
+                input_type: AuthManualInputType::Text,
+                label: messages::authorization_code(),
+                description: Some(instructions),
+                secret: true,
+            }),
+            supports_refresh_token: true,
+        }),
+        protocol: Some("google-gemini".into()),
+        protocols: Vec::new(),
+        static_protocol: Some(stravia_vendor_sdk::StaticProtocol::Fixed(
+            GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA.to_string(),
+        )),
+        default_base_url: Some(base.into()),
+        default_models_source: None,
+        consumes_catalog_models: false,
+        capabilities,
+        client_header_names: BTreeSet::new(),
+        model_capabilities: BTreeSet::new(),
+    }
+}
+
+/// 声明本插件的通道、能力、固定网络范围与配置表单。
 pub fn descriptor() -> VendorDescriptor {
     let oauth_capabilities = BTreeSet::from([
         Capability::Infer,
@@ -93,15 +144,13 @@ pub fn descriptor() -> VendorDescriptor {
         egress_shapes: vec![
             serde_json::from_str(include_str!("../egress-shape.json"))
                 .expect("valid Antigravity egress shape"),
-            serde_json::from_str(include_str!("../egress-shape-oauth.json"))
-                .expect("valid Antigravity OAuth egress shape"),
             serde_json::from_str(include_str!("../egress-shape-opencode.json"))
                 .expect("valid OpenCode Google AI Ultra egress shape"),
         ],
         vendor_id: VENDOR_ID.into(),
         version: semver::Version::parse(env!("CARGO_PKG_VERSION")).expect("valid package version"),
         display_name: "Antigravity".into(),
-        description: Some("Antigravity CLI OAuth models, Google AI Ultra (OpenCode) Interactions channel, grounded web search, native image generation, and account quota monitoring.".into()),
+        description: Some("Antigravity CLI personal and Business models, Google AI Ultra (OpenCode) Interactions, grounded web search, native image generation, and account quota monitoring.".into()),
         icon_svg: None,
         authors: vec!["Stravia".into()],
         canonical_format_version: CANONICAL_FORMAT_VERSION,
@@ -116,34 +165,8 @@ pub fn descriptor() -> VendorDescriptor {
             display_name: "Antigravity".into(),
             description: Some("Third-party OAuth access may violate Google's terms and lead to account suspension.".into()),
             channels: vec![
-                ChannelDescriptor {
-                    id: CHANNEL.into(),
-                    catalog_id: None,
-                    name: messages::channel_oauth(),
-                    description: Some(messages::channel_description()),
-                    auth: Some(AuthDescriptor {
-                        flow: AuthFlow::AuthorizationCode,
-                        callback: None,
-                        manual_input: Some(AuthManualInput {
-                            input_type: AuthManualInputType::Text,
-                            label: messages::authorization_code(),
-                            description: Some(messages::authorization_description()),
-                            secret: true,
-                        }),
-                        supports_refresh_token: true,
-                    }),
-                    protocol: Some("google-gemini".into()),
-                    protocols: Vec::new(),
-                    static_protocol: Some(stravia_vendor_sdk::StaticProtocol::Fixed(
-                        GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA.to_string(),
-                    )),
-                    default_base_url: Some(BASE_URL.into()),
-                    default_models_source: None,
-                    consumes_catalog_models: false,
-                    capabilities: oauth_capabilities,
-                    client_header_names: BTreeSet::new(),
-                    model_capabilities: BTreeSet::new(),
-                },
+                cli_channel(false, oauth_capabilities.clone()),
+                cli_channel(true, oauth_capabilities),
                 ChannelDescriptor {
                     id: GOOGLE_AI_ULTRA_CHANNEL.into(),
                     catalog_id: Some("google".into()),
@@ -405,8 +428,8 @@ pub fn descriptor() -> VendorDescriptor {
                 base_url_field: None,
                 extra_origins: [
                     "oauth2.googleapis.com",
-                    "cloudcode-pa.googleapis.com",
                     "aicode.googleapis.com",
+                    business::HOST,
                     "generativelanguage.googleapis.com",
                     "www.googleapis.com",
                     search::GROUNDING_HOST,
@@ -417,6 +440,7 @@ pub fn descriptor() -> VendorDescriptor {
                     host: host.into(),
                     port: None,
                 })
+                .chain(business::regional_origins())
                 .collect(),
                 field_origins: Vec::new(),
             },
@@ -439,11 +463,17 @@ fn require_route(channel: &str, provider: &ProviderSnapshot) -> Result<Route, Pl
         ));
     }
     match channel {
-        CHANNEL => Ok(Route::Oauth),
+        BUSINESS_CHANNEL if provider.base_url.trim_end_matches('/') != business::BASE_URL => {
+            Err(common::plugin_error(
+                ErrorKind::Invalid,
+                "Antigravity Business requires https://businessaicode.googleapis.com; the license determines the region",
+            ))
+        }
+        CHANNEL | BUSINESS_CHANNEL => Ok(Route::Oauth),
         GOOGLE_AI_ULTRA_CHANNEL => Ok(Route::GoogleAiUltra),
         _ => Err(common::plugin_error(
             ErrorKind::Unsupported,
-            "Antigravity requires its OAuth or Google AI Ultra channel",
+            "Antigravity requires its OAuth, Business, or Google AI Ultra channel",
         )),
     }
 }

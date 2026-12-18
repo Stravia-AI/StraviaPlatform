@@ -174,19 +174,24 @@ def websocket_read_exact(connection: socket.socket, size: int) -> bytes:
     return bytes(result)
 
 
+def websocket_read_json(connection: socket.socket) -> dict[str, Any]:
+    """Read one unmasked JSON text frame sent by a loopback server."""
+    opcode, size = websocket_read_exact(connection, 2)
+    assert not size & 0x80
+    size &= 0x7F
+    if size == 126:
+        size = struct.unpack("!H", websocket_read_exact(connection, 2))[0]
+    elif size == 127:
+        size = struct.unpack("!Q", websocket_read_exact(connection, 8))[0]
+    payload = websocket_read_exact(connection, size)
+    assert opcode & 0xF == 1, payload
+    return json.loads(payload)
+
+
 def responses_websocket_completed(connection: socket.socket) -> dict[str, Any]:
     """Return the completed Responses event, asserting no error event."""
     while True:
-        opcode, size = websocket_read_exact(connection, 2)
-        assert not size & 0x80
-        size &= 0x7F
-        if size == 126:
-            size = struct.unpack("!H", websocket_read_exact(connection, 2))[0]
-        elif size == 127:
-            size = struct.unpack("!Q", websocket_read_exact(connection, 8))[0]
-        payload = websocket_read_exact(connection, size)
-        assert opcode & 0xF == 1, payload
-        event = json.loads(payload)
+        event = websocket_read_json(connection)
         assert event["type"] not in ("error", "response.failed"), event
         if event["type"] == "response.completed":
             return event

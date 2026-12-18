@@ -1,7 +1,7 @@
 import { getContext, setContext } from 'svelte'
 
 export interface InteractionCanvasState {
-  readonly panning: boolean
+  readonly suppressPreviewHover: boolean
 }
 
 const INTERACTION_CANVAS_CONTEXT = Symbol('interaction-canvas-state')

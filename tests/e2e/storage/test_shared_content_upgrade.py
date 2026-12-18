@@ -467,7 +467,11 @@ def assert_api_key_injections_converted(env: dict[str, Any]) -> None:
     assert status == 200, body
     keys = {item["name"]: item for item in body["data"]}
     for key in keys.values():
+        assert key["ownership"] == "shared" and key["owner_user_id"] is None
         assert key["history_recall_enabled"] is False, key
+    status, quota = http_request("GET", f"{env['admin']}/api/v1/user-quota/spend", headers=env["auth"])
+    assert status == 200 and quota["data"]["spend_limit"] is None
+    assert quota["data"]["spend"]["spent"] == "0"
     for suffix in (
         "none", "web", "understanding", "generation", "web-understanding", "web-generation",
         "understanding-generation", "all-disabled", "all-enabled",

@@ -82,6 +82,11 @@ export interface EffectiveReversibleRedactionView {
 export interface EffectiveProjectConfigView {
   project_id: string
   web_search: EffectiveWebSearchView
+  web_fetch: {
+    mode: FeatureOverrideMode
+    override: FeatureOverride<{ enabled: boolean }>
+    effective: { enabled: boolean }
+  }
   media_understanding: { image: EffectiveMediaUnderstandingImageView; audio: EffectiveMediaUnderstandingAudioView }
   media_generation: { image: EffectiveMediaGenerationCapabilityView; speech: EffectiveMediaGenerationCapabilityView }
   reversible_redaction: EffectiveReversibleRedactionView

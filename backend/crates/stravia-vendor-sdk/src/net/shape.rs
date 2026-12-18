@@ -40,6 +40,9 @@ pub struct TlsShape {
     pub extension_order: Option<Vec<u16>>,
     pub omit_extensions: Vec<u16>,
     pub raw_extensions: Vec<RawExtensionShape>,
+    /// Send randomized GREASE ECH when offering TLS 1.3. This does not encrypt the SNI.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ech_grease: bool,
     pub padding: Option<String>,
     pub renegotiation: Option<String>,
     pub ec_point_formats: Option<Vec<u8>>,

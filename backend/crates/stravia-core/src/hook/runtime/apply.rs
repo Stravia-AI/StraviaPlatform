@@ -414,7 +414,7 @@ fn apply_request_actions_staged(
                 } else {
                     raw_read_schema
                 };
-                spec.description = Some(crate::mcp::read::render_description(
+                spec.description = Some(crate::public_tools::read::render_description(
                     staged_advertised_read_scope,
                 ));
                 let tools = staged_request.to_mut().tools.get_or_insert_with(Vec::new);

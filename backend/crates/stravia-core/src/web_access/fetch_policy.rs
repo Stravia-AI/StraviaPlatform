@@ -50,6 +50,20 @@ impl Default for PublicReadFetchPolicyDecision {
 /// only when `!options.raw && !options.download`.
 #[async_trait::async_trait]
 pub trait PublicReadFetchPolicyHook: Send + Sync {
+    /// CLI 没有 Key 或可借用的登录 Profile。旧宿主未定义用户策略时禁止抓取。
+    async fn evaluate_cli(
+        &self,
+        _url: &str,
+        _user_id: &str,
+        _project_id: &str,
+    ) -> PublicReadFetchPolicyDecision {
+        PublicReadFetchPolicyDecision::FailClosed {
+            public_message: "CLI web access is unavailable".into(),
+            fallback_reason: None,
+            metadata: BTreeMap::new(),
+        }
+    }
+
     async fn evaluate(
         &self,
         request: &PublicReadFetchPolicyRequest<'_>,

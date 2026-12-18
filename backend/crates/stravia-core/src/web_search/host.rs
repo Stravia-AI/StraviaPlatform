@@ -30,6 +30,15 @@ impl SearchSettingsHost for SearchSettings {
 #[async_trait]
 impl PublicSearchHost for SearchHost {
     async fn authorize(&self, principal: &Principal) -> Option<SearchAccess> {
+        if principal.cli_identity().is_some() {
+            self.0
+                .authorize_capability(principal, crate::policy::PolicyCapability::WebSearch)
+                .await
+                .ok()?;
+            return Some(SearchAccess {
+                transparent_injection_enabled: false,
+            });
+        }
         self.0
             .authorize_capability_injections(principal, crate::policy::PolicyCapability::WebSearch)
             .await

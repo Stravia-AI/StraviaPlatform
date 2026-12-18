@@ -87,7 +87,10 @@ impl UploadGrantIssuer {
     pub(crate) fn issue(&self, principal: &Principal) -> Result<UploadGrant, ArtifactError> {
         let expires_at = (self.clock)().saturating_add(GRANT_LIFETIME_MILLIS);
         let claims = UploadClaims {
-            sub: principal.api_key_id().to_owned(),
+            sub: principal
+                .api_key_id()
+                .ok_or(ArtifactError::Unauthorized)?
+                .to_owned(),
             expires_at,
             nonce: URL_SAFE_NO_PAD.encode(rand::random::<[u8; 24]>()),
             purpose: "artifact-upload".to_owned(),
@@ -131,30 +134,51 @@ impl UploadGrantIssuer {
 pub(crate) use stravia_observation::seam::UPLOAD_PLACEHOLDER;
 pub(crate) use stravia_observation::seam::{scrub_upload_grant_value, scrub_upload_grants};
 
-pub(crate) async fn upload_prompt_enabled(gateway: &crate::Gateway) -> Result<bool, ArtifactError> {
-    Ok(gateway
-        .load_artifact_settings()
-        .await?
-        .upload_prompt_injection)
+/// 指引、交付和上传分别复验当前地址、Key 和项目，不把签名或推理准入快照当作持续授权。
+pub(crate) async fn authorize_upload(
+    gateway: &crate::Gateway,
+    principal: &Principal,
+) -> Result<String, ArtifactError> {
+    use crate::error::GatewayError;
+    let base = gateway.load_artifact_settings().await?.client_base_url;
+    if base.is_empty() {
+        return Err(ArtifactError::Forbidden);
+    }
+    let injections = crate::proxy::security::Security::new(gateway.storage.auth())
+        .authorize_transparent_injections(principal)
+        .await
+        .map_err(|error| match error {
+            GatewayError::Unauthorized { .. } => ArtifactError::Unauthorized,
+            GatewayError::Forbidden { .. } => ArtifactError::Forbidden,
+            error => ArtifactError::Storage(error.to_string()),
+        })?;
+    if !injections.enabled {
+        return Err(ArtifactError::Forbidden);
+    }
+    Ok(base)
+}
+
+/// 取消上传权限只停止指引和凭据替换，不中断普通模型输出；存储故障仍须上报。
+pub(crate) async fn upload_prompt_base(
+    gateway: &crate::Gateway,
+    principal: &Principal,
+) -> Result<Option<String>, ArtifactError> {
+    match authorize_upload(gateway, principal).await {
+        Ok(base) => Ok(Some(base)),
+        Err(ArtifactError::Forbidden | ArtifactError::Unauthorized) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 pub(crate) async fn upload_instructions(
     gateway: &crate::Gateway,
+    principal: &Principal,
 ) -> Result<Option<String>, ArtifactError> {
-    let settings = gateway.load_artifact_settings().await?;
-    if !settings.upload_prompt_injection {
+    let Some(base) = upload_prompt_base(gateway, principal).await? else {
         return Ok(None);
-    }
-    if settings.client_base_url.is_empty() {
-        return Err(ArtifactError::Invalid(
-            "client access address is required for upload instructions".into(),
-        ));
-    }
+    };
     // 保存的地址含单引号时仍不能逃出 shell 引号。
-    let base = settings
-        .client_base_url
-        .trim_end_matches('/')
-        .replace('\'', "'\\''");
+    let base = base.trim_end_matches('/').replace('\'', "'\\''");
     Ok(Some(format!(
         r#"To submit a local file, run or show this client-side upload command (requires curl and a POSIX shell; max 100 MiB per file; never ask Stravia to fetch a local path). The temporary credential grants uploads only for 15 minutes across multiple files. Set `FILE` and its actual `MIME` type:
 ```sh

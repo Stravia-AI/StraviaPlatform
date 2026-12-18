@@ -57,11 +57,12 @@ struct UploadProjection {
 }
 
 impl UploadProjection {
-    async fn refresh(&mut self) -> Result<(), HistoryMarkerError> {
+    async fn refresh(&mut self, principal: &Principal) -> Result<(), HistoryMarkerError> {
         if let Some(gateway) = &self.gateway {
-            self.enabled = crate::agent::upload_grant::upload_prompt_enabled(gateway)
+            self.enabled = crate::agent::upload_grant::upload_prompt_base(gateway, principal)
                 .await
-                .map_err(|error| HistoryMarkerError::Storage(error.to_string()))?;
+                .map_err(|error| HistoryMarkerError::Storage(error.to_string()))?
+                .is_some();
         }
         Ok(())
     }
@@ -693,7 +694,7 @@ impl ClientProjectionSession {
         if !has_candidate {
             return Ok(std::borrow::Cow::Borrowed(response));
         }
-        self.upload.refresh().await?;
+        self.upload.refresh(&self.principal).await?;
         if !self.upload.enabled {
             return Ok(std::borrow::Cow::Borrowed(response));
         }
@@ -1085,7 +1086,7 @@ impl ClientProjectionSession {
     ) -> Result<Vec<ProjectedDeltaBatch>, HistoryMarkerError> {
         deltas = self.filter_platform_deltas(deltas);
         if !self.upload.pending.is_empty() || deltas.iter().any(UploadProjection::candidate) {
-            self.upload.refresh().await?;
+            self.upload.refresh(&self.principal).await?;
         }
         let mut ready = Vec::new();
         for delta in deltas {
@@ -4262,9 +4263,17 @@ mod tests {
             &[17; 32],
             Arc::new(move || clock.load(Ordering::SeqCst)),
         ));
-        let mut settings = stravia_runtime_contract::artifact::ArtifactSettings {
+        let owner = gateway
+            .admin()
+            .create_api_key(crate::db::models::CreateApiKey {
+                name: "long-upload-owner".into(),
+                transparent_injection_enabled: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let settings = stravia_runtime_contract::artifact::ArtifactSettings {
             client_base_url: "https://client.example/prefix".into(),
-            upload_prompt_injection: true,
             ..Default::default()
         };
         gateway
@@ -4275,7 +4284,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let (session, _, principal) = projection_session_fixture("long-upload-owner").await;
+        let (session, _, principal) = projection_session_fixture(&owner.id).await;
         let mut session = session.with_upload_gateway(gateway.clone());
         begin_openai_leg(&mut session);
         let first = deliver(&mut session).await;
@@ -4294,21 +4303,22 @@ mod tests {
             principal
         );
 
-        let (next, _, _) = projection_session_fixture("long-upload-owner").await;
+        let (next, _, _) = projection_session_fixture(&owner.id).await;
         let mut next = next.with_upload_gateway(gateway.clone());
         begin_openai_leg(&mut next);
         assert_ne!(deliver(&mut next).await, renewed);
-        settings.upload_prompt_injection = false;
         gateway
             .admin()
-            .set_setting(
-                "artifact_settings",
-                &serde_json::to_string(&settings).unwrap(),
+            .update_api_key(
+                &owner.id,
+                crate::db::models::UpdateApiKey {
+                    transparent_injection_enabled: Some(false),
+                    ..Default::default()
+                },
             )
             .await
             .unwrap();
         assert_eq!(deliver(&mut session).await, UPLOAD_PLACEHOLDER);
-        assert!(gateway.upload_grants.authenticate(&renewed).is_ok());
         gateway.shutdown().await;
     }
 

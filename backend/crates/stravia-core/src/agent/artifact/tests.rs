@@ -1,4 +1,5 @@
 use super::*;
+use stravia_runtime_contract::Principal;
 
 #[tokio::test]
 async fn artifact_ingest_reuse_and_thinking_wait_for_same_pool_write_lease() {

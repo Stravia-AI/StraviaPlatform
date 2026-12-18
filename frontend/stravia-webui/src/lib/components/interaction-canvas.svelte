@@ -94,9 +94,11 @@ let positions = $state.raw(new Map<string, LayoutPosition>())
 let canvasElement = $state<HTMLDivElement>()
 let minimapOpen = $state(false)
 let panning = $state(false)
+// 拖动结束后分页可能把另一张卡片移到静止指针下。只有主动移动才恢复悬停。
+let blockHoverAfterDrag = false
 setInteractionCanvasState({
-  get panning() {
-    return panning
+  get suppressPreviewHover() {
+    return panning || blockHoverAfterDrag
   },
 })
 let requestId = 0
@@ -418,6 +420,7 @@ function handleMoveStart(event: MouseEvent | TouchEvent | null): void {
 }
 
 function handleMoveEnd(event: MouseEvent | TouchEvent | null): void {
+  if (event?.type === 'mouseup') blockHoverAfterDrag = true
   panning = false
   // 程序定位没有源事件；结束回调可能晚于定位 Promise，不能依赖临时布尔标记。
   if (!event) return
@@ -518,6 +521,9 @@ export async function focusLatest(): Promise<void> {
   bind:this={canvasElement}
   class="observation-canvas"
   data-panning={panning ? '' : undefined}
+  onpointermovecapture={(event) => {
+    if (!event.buttons && (event.movementX || event.movementY)) blockHoverAfterDrag = false
+  }}
   onfocusin={revealKeyboardFocus}
   onfocusout={(event) => {
     if (!(event.relatedTarget instanceof Element) || !event.currentTarget.contains(event.relatedTarget)) {

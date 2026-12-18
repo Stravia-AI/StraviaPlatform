@@ -14,6 +14,17 @@ pub(crate) fn execute(
     host: &GuestHost,
     provider: &ProviderSnapshot,
 ) -> Result<ConnectionCheckResponse, PluginError> {
+    if provider.channel == crate::BUSINESS_CHANNEL {
+        let config = crate::business::fetch_config(host, provider)?;
+        if !crate::aicode::valid_business_config(&config) {
+            return Err(connection_check::invalid_response(
+                "Antigravity Business response omitted a valid experience catalog",
+            ));
+        }
+        return Ok(ConnectionCheckResponse {
+            verified: ConnectionCheckVerification::Credentials,
+        });
+    }
     let project = existing_project(host, provider)?;
     let body = serde_json::to_vec(&json!({"project": project})).map_err(|_| {
         plugin_error(
@@ -25,8 +36,8 @@ pub(crate) fn execute(
         host,
         Request {
             method: "POST".into(),
-            url: client::endpoint(host, provider, "fetchAvailableModels"),
-            headers: client::headers(provider)?,
+            url: client::endpoint(provider, "fetchAvailableModels"),
+            headers: client::inventory_headers(provider)?,
             body,
         },
     )?;

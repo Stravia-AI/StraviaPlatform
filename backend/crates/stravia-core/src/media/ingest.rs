@@ -41,14 +41,30 @@ pub(crate) async fn normalize_request(
     cancellation: &CancellationToken,
 ) -> Result<(), ArtifactError> {
     scrub_request(request)?;
-    append_upload_instructions(gateway, request).await?;
     let retention = retention(gateway).await?;
     normalize_request_blocks(gateway, principal, request, cancellation, retention).await
 }
 
-/// Shared requests stay borrowed until scrubbing, instructions, or attachments
-/// require mutation. SQL settings and attachment validation still run per call.
+/// 上传指引只加到本次模型轮次的副本。若提前写入客户端请求，会覆盖续接继承的
+/// instructions，也会在用户关闭透明注入后从生成链恢复旧指引。
 pub(crate) async fn normalize_shared_request(
+    gateway: &crate::Gateway,
+    principal: &Principal,
+    request: &mut Arc<AiRequest>,
+    cancellation: &CancellationToken,
+) -> Result<(), ArtifactError> {
+    normalize_shared_attachments(gateway, principal, request, cancellation).await?;
+    if let Some(instructions) =
+        crate::agent::upload_grant::upload_instructions(gateway, principal).await?
+        && needs_upload_instructions(request, &instructions)
+    {
+        append_instructions(Arc::make_mut(request), &instructions);
+    }
+    Ok(())
+}
+
+/// 归一化恢复后的共享请求，仅在需要脱敏或收存附件时才复制。
+pub(crate) async fn normalize_shared_attachments(
     gateway: &crate::Gateway,
     principal: &Principal,
     request: &mut Arc<AiRequest>,
@@ -56,11 +72,6 @@ pub(crate) async fn normalize_shared_request(
 ) -> Result<(), ArtifactError> {
     if request_contains_upload_grant(request)? {
         scrub_request(Arc::make_mut(request))?;
-    }
-    if let Some(instructions) = crate::agent::upload_grant::upload_instructions(gateway).await?
-        && needs_upload_instructions(request, &instructions)
-    {
-        append_instructions(Arc::make_mut(request), &instructions);
     }
     let retention = retention(gateway).await?;
     if request
@@ -160,18 +171,6 @@ fn append_instructions(request: &mut AiRequest, instructions: &str) {
         current.push_str("\n\n");
     }
     current.push_str(instructions);
-}
-
-async fn append_upload_instructions(
-    gateway: &crate::Gateway,
-    request: &mut AiRequest,
-) -> Result<(), ArtifactError> {
-    if let Some(instructions) = crate::agent::upload_grant::upload_instructions(gateway).await?
-        && needs_upload_instructions(request, &instructions)
-    {
-        append_instructions(request, &instructions);
-    }
-    Ok(())
 }
 
 async fn normalize_request_blocks(

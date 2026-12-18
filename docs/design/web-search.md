@@ -2,15 +2,15 @@
 
 Web Search 返回搜索报告，包含答案、可用来源及限制说明；Web Fetch 读取具体公网 URL，不启动研究会话。
 两者经同一个 [StraviaRead](agent-core.md#straviaread-统一读取契约) 入口，共用 Web Search 平台 Gate 和 `web_search` 注入项；
-显式调用与 MCP 的权限见[平台能力门禁与透明注入](agent-core.md#平台能力门禁与透明注入)。
+显式调用与 CLI 的权限见[平台能力门禁与透明注入](agent-core.md#平台能力门禁与透明注入)。
 
 [stravia-web-search](../../backend/crates/stravia-web-search/) 拥有搜索执行、External Route backend 与配置策略。
-Core 通过宿主接口提供外部搜索执行与权限校验，并装配 MCP 和管理入口。
+Core 通过宿主接口提供外部搜索执行与权限校验，并装配公开工具和管理入口。
 基础来源及网络执行归 [Web Access Provider](web-access-providers.md)，不用完整搜索接口替代基础抓取。
 
 ## 接入客户端直连 API
 
-`POST /v1/web/search` 同步执行一次完整搜索。用 `Authorization: Bearer <Stravia API Key>` 鉴权，发送 `Content-Type: application/json`。不需要 MCP、透明注入或对话模型。使用该 Key 所属项目当前生效的联网搜索开关和后端绑定，不允许客户端自选路由。示例：
+`POST /v1/web/search` 同步执行一次完整搜索。用 `Authorization: Bearer <Stravia API Key>` 鉴权，发送 `Content-Type: application/json`。不需要透明注入或对话模型。使用该 Key 所属项目当前生效的联网搜索开关和后端绑定，不允许客户端自选路由。示例：
 
 ```json
 {
@@ -67,7 +67,7 @@ Core 通过宿主接口提供外部搜索执行与权限校验，并装配 MCP �
 
 ## 协议原生搜索适配
 
-客户端声明协议原生搜索（Open Responses `web_search` 或预览变体、Anthropic Messages 版本化搜索、Gemini `googleSearch` 或 Chat `web_search_options`）时，`WebSearchHook` 校验访问权限与 `allowed_domains`（拒绝 `blocked_domains` 与超限列表），从发往上游的请求中剥离原生搜索声明，将查询合并到 `StraviaRead`，不要求开启透明注入或接入 MCP。即使另有显式读取声明，原生域名限制仍适用。网页读取独立按显式来源和[本轮透明注入范围](agent-core.md#避免与客户端插件重复提供工具)决定。
+客户端声明协议原生搜索（Open Responses `web_search` 或预览变体、Anthropic Messages 版本化搜索、Gemini `googleSearch` 或 Chat `web_search_options`）时，`WebSearchHook` 校验访问权限与 `allowed_domains`（拒绝 `blocked_domains` 与超限列表），从发往上游的请求中剥离原生搜索声明，将查询合并到 `StraviaRead`，不要求开启透明注入。即使另有显式读取声明，原生域名限制仍适用。网页读取独立按显式来源和[本轮透明注入范围](agent-core.md#避免与客户端插件重复提供工具)决定。
 
 对于 Anthropic Messages 入口，每次经 `StraviaRead` 完成的搜索还会向客户端投影原生 `server_tool_use`（ID 带 `srvtoolu_stravia_` 前缀）与 `web_search_tool_result` 块，并在 `usage.server_tool_use.web_search_requests` 中计次（覆盖流式 SSE、非流式响应及跨协议上游）。多轮回放时，入站接受这些块，出站到任意上游前统一剥离 `srvtoolu_stravia_` 合成块，真实搜索上下文通过 Platform History Marker 恢复。
 

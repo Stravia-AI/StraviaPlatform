@@ -10,25 +10,24 @@ import { page } from '$app/state'
 import { untrack } from 'svelte'
 import type { MouseEventHandler } from 'svelte/elements'
 import { createQuery, skipToken } from '@tanstack/svelte-query'
-import BlocksIcon from '@lucide/svelte/icons/blocks'
 import ClipboardCopyIcon from '@lucide/svelte/icons/clipboard-copy'
 import CheckIcon from '@lucide/svelte/icons/check'
 import Code2Icon from '@lucide/svelte/icons/code-2'
+import TerminalIcon from '@lucide/svelte/icons/terminal'
 import TerminalSquareIcon from '@lucide/svelte/icons/terminal-square'
 import { toast } from 'svelte-sonner'
 
-import { admin, capabilitiesQueryOptions, isTauri, proxyBase } from '#lib/admin-client.js'
+import { admin, isTauri, proxyBase } from '#lib/admin-client.js'
 import { adminPath } from '#lib/admin-workspace.js'
 import { getProjectWorkspace, projectPath } from '#lib/project-workspace.js'
 import { capabilityStatus } from '#lib/capability-status.js'
-import { getConnectSetup } from '#lib/connect-setup.js'
+import { CONNECT_TABS, connectTab, getConnectSetup } from '#lib/connect-setup.js'
+import { experimentalFeatures } from '#lib/experimental-features.svelte.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { copyText } from '#lib/clipboard.js'
 import { applyConnectClient, asConnectClientApplyError, planConnectClient } from '#lib/connect-client-apply.js'
-import { ensureBuildExtensionsRegistered } from '#lib/extensions/index.js'
 import { logicalModelOption, sortLogicalModels } from '#lib/logical-model.js'
 import { syncQueryParams } from '#lib/url-query-nav.js'
-import { parseEnumParam } from '#lib/url-query-state.js'
 import {
   apiKeyExpiryTime,
   apiKeyReadOnlyReason,
@@ -64,12 +63,10 @@ import ConnectAgentPrompt from '#lib/components/connect-agent-prompt.svelte'
 import ConnectControlRow from '#lib/components/connect-control-row.svelte'
 import ConnectHarnessInstall from '#lib/components/connect-harness-install.svelte'
 import ConnectOmpOptions from '#lib/components/connect-omp-options.svelte'
-import ExtensionSlot from '#lib/components/extension-slot.svelte'
+import ConnectStraviaCli from '#lib/components/connect-stravia-cli.svelte'
 import PageHeader from '#lib/components/page-header.svelte'
 import SearchCombobox from '#lib/components/search-combobox.svelte'
 import SettingsSection from '#lib/components/settings/settings-section.svelte'
-import StatusIndicator from '#lib/components/status-indicator.svelte'
-import TechnicalValue from '#lib/components/technical-value.svelte'
 import { Button } from '#lib/components/ui/button/index.js'
 import * as Empty from '#lib/components/ui/empty/index.js'
 import { Input } from '#lib/components/ui/input/index.js'
@@ -77,7 +74,6 @@ import * as Select from '#lib/components/ui/select/index.js'
 import { Skeleton } from '#lib/components/ui/skeleton/index.js'
 import * as Tabs from '#lib/components/ui/tabs/index.js'
 
-const CONNECT_TABS = ['cli', 'code', 'mcp'] as const
 type ConnectTab = (typeof CONNECT_TABS)[number]
 
 interface ConnectSnapshot {
@@ -89,8 +85,6 @@ interface ConnectSnapshot {
   cliToolId: CliToolId
   cliKeyId: string
   claudeModelIds: Record<keyof ClaudeModelMappings, string>
-  mcpKeyId: string
-  mcpSnippetFormat: 'json' | 'curl'
 }
 
 const emptyKey = 'sk-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'
@@ -101,14 +95,22 @@ const projectId = untrack(() => currentProject().id)
 const initial = untrack(() => (setup.draft?.projectId === projectId ? setup.draft : undefined))
 setup.draft = undefined
 setup.createKey = false
+const currentUrl = $derived(page.shallow?.url ?? page.url)
+let initialTabOverride = $state<ConnectTab | undefined>(initial?.tab)
+let syncedInitialTab = false
+const cliEnabled = $derived(experimentalFeatures.isEnabled('stravia-cli'))
+let requestedTab = $derived<ConnectTab>(initialTabOverride ?? connectTab(currentUrl.searchParams))
+const tab = $derived(requestedTab === 'stravia-cli' && !cliEnabled ? 'cli' : requestedTab)
 const modelsQuery = createQuery(() => ({
   queryKey: ['project-models', projectId],
+  enabled: tab !== 'stravia-cli',
   queryFn: () => admin.projects.models(projectId),
   staleTime: 0,
   gcTime: 0,
 }))
 const keysQuery = createQuery(() => ({
   queryKey: ['api-keys', { projectId }],
+  enabled: tab !== 'stravia-cli',
   queryFn: () => admin.apiKeys.listByProject(projectId),
   staleTime: 0,
   gcTime: 0,
@@ -118,18 +120,6 @@ const proxyQuery = createQuery(() => ({
   queryFn: proxyBase,
   staleTime: Number.POSITIVE_INFINITY,
 }))
-const capabilitiesQuery = createQuery(() => capabilitiesQueryOptions())
-const capabilities = $derived(capabilitiesQuery.data?.capabilities ?? [])
-const extensions = ensureBuildExtensionsRegistered()
-const hasConnectMcpSlot = $derived(
-  extensions.activeSlots(capabilities, 'connect:mcp-endpoints').some((item) => typeof item.component === 'function'),
-)
-const currentUrl = $derived(page.shallow?.url ?? page.url)
-let initialTabOverride = $state<ConnectTab | undefined>(initial?.tab)
-let syncedInitialTab = false
-let tab = $derived<ConnectTab>(
-  initialTabOverride ?? parseEnumParam(currentUrl.searchParams, 'tab', CONNECT_TABS, 'cli'),
-)
 let codeLanguage = $state<CodeLanguage>(initial?.codeLanguage ?? 'python')
 let codeProtocol = $state<CodeProtocol>(initial?.codeProtocol ?? 'openai-compatible')
 let codeModelId = $state(initial?.codeModelId ?? '')
@@ -137,8 +127,6 @@ let codeKeyId = $state(initial?.codeKeyId ?? '')
 let codeImageOptions = $state<CodeImageOptions>({ ...DEFAULT_CODE_IMAGE_OPTIONS, ...initial?.codeImageOptions })
 let cliToolId = $state<CliToolId>(initial?.cliToolId ?? 'codex-cli')
 let cliKeyId = $state(initial?.cliKeyId ?? '')
-let mcpKeyId = $state(initial?.mcpKeyId ?? '')
-let mcpSnippetFormat = $state<'json' | 'curl'>(initial?.mcpSnippetFormat ?? 'json')
 let applyingClient = $state(false)
 let agentPrompt = $state.raw<{ cancelCopy(): void }>()
 let applyFailure = $state.raw<{ input: ConnectClientApplyRequest; message: string; path?: string }>()
@@ -157,7 +145,7 @@ afterNavigate(() => {
     if (
       initialTabOverride === target &&
       (syncedUrl.searchParams.get('tab') === target ||
-        (target === 'cli' && parseEnumParam(syncedUrl.searchParams, 'tab', CONNECT_TABS, 'cli') === 'cli'))
+        (target === 'cli' && connectTab(syncedUrl.searchParams) === 'cli'))
     ) {
       initialTabOverride = undefined
     }
@@ -169,7 +157,7 @@ function selectTab(next: string): void {
   const target = next as ConnectTab
   syncedInitialTab = true
   initialTabOverride = undefined
-  tab = target
+  requestedTab = target
   void syncQueryParams({ tab: target }, { defaults: { tab: 'cli' }, shallow: false })
 }
 
@@ -184,8 +172,6 @@ snapshot<ConnectSnapshot>({
     cliToolId,
     cliKeyId,
     claudeModelIds: { ...claudeModelIds },
-    mcpKeyId,
-    mcpSnippetFormat,
   }),
   restore: (value) => {
     if (initial) return
@@ -197,8 +183,6 @@ snapshot<ConnectSnapshot>({
     cliToolId = value.cliToolId
     cliKeyId = value.cliKeyId
     claudeModelIds = { ...value.claudeModelIds }
-    mcpKeyId = value.mcpKeyId
-    mcpSnippetFormat = value.mcpSnippetFormat
   },
 })
 
@@ -244,13 +228,16 @@ const cliKeys = $derived(eligibleConnectKeys(activeKeys, usesExtension ? undefin
 const host = $derived(proxyQuery.data ?? window.location.origin)
 // A cached key or model may have moved out of this project since the last visit.
 const resourcesPending = $derived.by(() => {
+  if (tab === 'stravia-cli') return proxyQuery.isPending
   // 逐项订阅状态。概览已缓存相同数据时，先返回的查询可能只有加载状态发生变化。
   const modelsReady = modelsQuery.isFetchedAfterMount
   const keysReady = keysQuery.isFetchedAfterMount
   const proxyPending = proxyQuery.isPending
   return !modelsReady || !keysReady || proxyPending
 })
-const blockingResourceError = $derived(modelsQuery.error ?? keysQuery.error ?? proxyQuery.error)
+const blockingResourceError = $derived(
+  tab === 'stravia-cli' ? proxyQuery.error : (modelsQuery.error ?? keysQuery.error ?? proxyQuery.error),
+)
 const codeModel = $derived(codeModels.find((model) => model.id === codeModelId))
 const codeKeys = $derived(codeModel ? eligibleConnectKeys(activeKeys, [codeModel], [currentProject()]) : [])
 const selectedCodeKey = $derived(
@@ -266,12 +253,14 @@ const webSearchQuery = createQuery(() => ({
   queryKey: ['project-effective-config', projectId],
   queryFn: () => admin.projects.effectiveConfig(projectId),
   staleTime: 0,
-  enabled: needsWebSearchConfig,
+  enabled: tab === 'cli' && needsWebSearchConfig,
 }))
 const webSearchStatus = $derived(capabilityStatus(webSearchQuery, (config) => config.web_search.effective.enabled))
 const codeApiKey = $derived(selectedCodeKey?.key ?? emptyKey)
 // Cache keys identify the credential revision, never the secret. A late response belongs only to its own selection.
-const ompKey = $derived(usesExtension && !resourcesPending && !blockingResourceError ? selectedCliKey : undefined)
+const ompKey = $derived(
+  tab === 'cli' && usesExtension && !resourcesPending && !blockingResourceError ? selectedCliKey : undefined,
+)
 const ompUpgrade = $derived(isTauri && usesExtension && updateExtensionOnly)
 const ompQuery = createQuery(() => {
   const key = ompKey
@@ -311,7 +300,7 @@ const claudeMappings = $derived.by((): ClaudeModelMappings | undefined => {
   return mappings as ClaudeModelMappings
 })
 const connectClientInput = $derived.by((): ConnectClientApplyRequest | undefined => {
-  if (resourcesPending || blockingResourceError || !selectedCliKey) return undefined
+  if (tab !== 'cli' || resourcesPending || blockingResourceError || !selectedCliKey) return undefined
   if (isExtensionClient(cliToolId)) {
     if (ompUpgrade) return { tool: cliToolId, host, apiKey: selectedCliKey.key, models: [] }
     if (!ompOptions || !ompSettings) return undefined
@@ -363,38 +352,6 @@ const generatedCode = $derived(
   }),
 )
 const generatedCliConfig = $derived(connectPlan?.preview ?? '')
-
-const selectedMcpKey = $derived(
-  activeKeys.find((key) => key.id === mcpKeyId) ?? (activeKeys.length === 1 ? activeKeys[0] : undefined),
-)
-const builtinMcpUrl = $derived(`${host.replace(/\/+$/, '')}/mcp`)
-const generatedMcpSnippet = $derived.by(() => {
-  const token = selectedMcpKey?.key || '<YOUR_STRAVIA_API_KEY>'
-  if (mcpSnippetFormat === 'json') {
-    return JSON.stringify(
-      { mcpServers: { stravia: { url: builtinMcpUrl, headers: { Authorization: `Bearer ${token}` } } } },
-      null,
-      2,
-    )
-  }
-  const payload = JSON.stringify({
-    jsonrpc: '2.0',
-    id: 1,
-    method: 'initialize',
-    params: {
-      protocolVersion: '2025-03-26',
-      capabilities: {},
-      clientInfo: { name: 'stravia-curl-check', version: '1.0' },
-    },
-  })
-  return [
-    `curl -sS -X POST '${builtinMcpUrl.replaceAll("'", "'\\''")}' \\`,
-    `  -H 'Content-Type: application/json' \\`,
-    `  -H 'Accept: application/json, text/event-stream' \\`,
-    `  -H 'Authorization: Bearer ${token.replaceAll("'", "'\\''")}' \\`,
-    `  -d '${payload.replaceAll("'", "'\\''")}'`,
-  ].join('\n')
-})
 
 const chatCodeProtocols = [
   { id: 'openai-compatible' as const, name: () => 'OpenAI Compatible', path: () => '/v1/chat/completions' },
@@ -470,8 +427,6 @@ const copyGeneratedCliConfig: MouseEventHandler<HTMLElement> = ({ currentTarget 
   void copyOutput(generatedCliConfig, currentTarget)
 const copyGeneratedCode: MouseEventHandler<HTMLElement> = ({ currentTarget }) =>
   void copyOutput(generatedCode, currentTarget)
-const copyGeneratedMcpSnippet: MouseEventHandler<HTMLElement> = ({ currentTarget }) =>
-  void copyOutput(generatedMcpSnippet, currentTarget)
 
 async function copyOutput(value: string, trigger: HTMLElement): Promise<void> {
   agentPrompt?.cancelCopy()
@@ -507,6 +462,10 @@ async function applySelectedClient(): Promise<void> {
 }
 
 function retryResources(): void {
+  if (tab === 'stravia-cli') {
+    void proxyQuery.refetch()
+    return
+  }
   void Promise.all([modelsQuery.refetch(), keysQuery.refetch(), proxyQuery.refetch()])
 }
 
@@ -523,8 +482,6 @@ function saveConnectDraft(createKey = false): void {
     cliKeyId: selectedCliKey?.id ?? '',
     ompSettings: ompSettings && { ...ompSettings },
     claudeModelIds: { ...claudeModelIds },
-    mcpKeyId: selectedMcpKey?.id ?? '',
-    mcpSnippetFormat,
   }
   setup.createKey = createKey
 }
@@ -573,34 +530,39 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
 <RoutePage variant="split" class="route-tabbed">
   <PageHeader title={m.connect_connect_apps()} />
 
-  {#if resourcesPending}
-    <div class="route-tab-bar" aria-label={m.connect_loading_output_modes()}>
-      <div class="route-tabs flex min-h-11 items-center">
-        <Skeleton class="h-5 w-20" /><Skeleton class="h-5 w-16" /><Skeleton class="h-5 w-14" />
-      </div>
-    </div>
-    <div class="grid gap-6 @min-[68rem]/route-page:grid-cols-[minmax(20rem,24rem)_minmax(0,1fr)]">
-      <Skeleton class="h-96" />
-      <Skeleton class="h-96" />
-    </div>
-  {:else if blockingResourceError}
-    <RequestFailure
-      title={m.connect_connection_setup_unavailable()}
-      message={localizeBackendErrorMessage(blockingResourceError)}
-      retry={retryResources}
-      retrying={modelsQuery.isFetching || keysQuery.isFetching || proxyQuery.isFetching} />
-  {:else}
-    <Tabs.Root bind:value={() => tab, selectTab} class="min-h-0 min-w-0 flex-1">
-      <div class="route-tab-bar">
-        <Tabs.List variant="line" class="route-tabs" aria-label={m.connect_setup_format()}>
-          <Tabs.Trigger value="cli">
-            <TerminalSquareIcon data-icon="inline-start" />{m.connect_clients_label()}
+  <Tabs.Root bind:value={() => tab, selectTab} class="min-h-0 min-w-0 flex-1">
+    <div class="route-tab-bar">
+      <Tabs.List variant="line" class="route-tabs" aria-label={m.connect_setup_format()}>
+        <Tabs.Trigger value="cli">
+          <TerminalSquareIcon data-icon="inline-start" />{m.connect_clients_label()}
+        </Tabs.Trigger>
+        <Tabs.Trigger value="code"><Code2Icon data-icon="inline-start" />{m.connect_code()}</Tabs.Trigger>
+        {#if cliEnabled}
+          <Tabs.Trigger value="stravia-cli">
+            <TerminalIcon data-icon="inline-start" />{m.connect_stravia_cli()}
           </Tabs.Trigger>
-          <Tabs.Trigger value="code"><Code2Icon data-icon="inline-start" />{m.connect_code()}</Tabs.Trigger>
-          <Tabs.Trigger value="mcp"><BlocksIcon data-icon="inline-start" />{m.connect_mcp_tab()}</Tabs.Trigger>
-        </Tabs.List>
-      </div>
+        {/if}
+      </Tabs.List>
+    </div>
 
+    {#if resourcesPending}
+      <div
+        class="grid gap-6 @min-[68rem]/route-page:grid-cols-[minmax(20rem,24rem)_minmax(0,1fr)]"
+        aria-label={m.connect_loading_output_modes()}>
+        <Skeleton class="h-96" />
+        <Skeleton class="h-96" />
+      </div>
+    {:else if blockingResourceError}
+      <RequestFailure
+        title={m.connect_connection_setup_unavailable()}
+        message={localizeBackendErrorMessage(blockingResourceError)}
+        retry={retryResources}
+        retrying={modelsQuery.isFetching || keysQuery.isFetching || proxyQuery.isFetching} />
+    {:else if tab === 'stravia-cli'}
+      <Tabs.Content value="stravia-cli" class="mt-5 min-h-0 min-w-0 @min-[68rem]/route-page:overflow-y-auto">
+        <ConnectStraviaCli {host} {projectId} onCopy={copyOutput} />
+      </Tabs.Content>
+    {:else}
       <Tabs.Content value="cli" class="mt-5 min-h-0 data-active:flex data-active:flex-col">
         <div
           class="grid grid-cols-1 gap-4 sm:gap-6 @min-[68rem]/route-page:min-h-0 @min-[68rem]/route-page:flex-1 @min-[68rem]/route-page:grid-cols-[minmax(20rem,24rem)_minmax(0,1fr)] @min-[68rem]/route-page:grid-rows-[minmax(0,1fr)]">
@@ -1262,129 +1224,13 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
           </section>
         </div>
       </Tabs.Content>
-
-      <Tabs.Content value="mcp" class="mt-5 min-h-0 data-active:flex data-active:flex-col">
-        {#if tab === 'mcp'}
-          <div
-            class="grid min-w-0 grid-cols-1 gap-6 @min-[68rem]/route-page:min-h-0 @min-[68rem]/route-page:flex-1 @min-[68rem]/route-page:grid-cols-[minmax(20rem,24rem)_minmax(0,1fr)] @min-[68rem]/route-page:grid-rows-[minmax(0,1fr)]">
-            <section
-              class="flex min-w-0 flex-col gap-5 @min-[68rem]/route-page:min-h-0 @min-[68rem]/route-page:[&>*]:shrink-0 @min-[68rem]/route-page:overflow-y-auto"
-              aria-labelledby="mcp-controls-title">
-              <h2 id="mcp-controls-title" class="sr-only">{m.connect_mcp_setup()}</h2>
-              <SettingsSection id="connect-mcp-access" title={m.connect_section_mcp_access()}>
-                <ConnectControlRow label={m.common_api_key()} labelFor="mcp-key">
-                  {#snippet headerAction()}
-                    {#if selectedMcpKey}
-                      {@render keyHeaderActions()}
-                    {/if}
-                  {/snippet}
-                  <Select.Root
-                    type="single"
-                    bind:value={
-                      () => selectedMcpKey?.id ?? '',
-                      (value: string) => {
-                        mcpKeyId = value
-                      }
-                    }
-                    disabled={activeKeys.length === 0}>
-                    <Select.Trigger id="mcp-key" class="w-full min-w-0">
-                      <span class="truncate">
-                        {selectedMcpKey
-                          ? `${selectedMcpKey.name} · ${maskApiKey(selectedMcpKey.key)}`
-                          : m.connect_select_api_key()}
-                      </span>
-                    </Select.Trigger>
-                    <Select.Content>
-                      <Select.Group>
-                        {#each activeKeys as key (key.id)}
-                          <Select.Item value={key.id} label={key.name}>
-                            {key.name} · {maskApiKey(key.key)}
-                          </Select.Item>
-                        {/each}
-                      </Select.Group>
-                    </Select.Content>
-                  </Select.Root>
-                  {#snippet below()}
-                    {#if activeKeys.length === 0}
-                      <p class="text-xs text-muted-foreground">{m.connect_mcp_no_active_keys()}</p>
-                    {:else if !selectedMcpKey}
-                      <p class="text-xs text-muted-foreground">{m.connect_mcp_select_key_hint()}</p>
-                    {/if}
-                    {#if !selectedMcpKey}
-                      {@render emptyKeyActions()}
-                    {/if}
-                  {/snippet}
-                </ConnectControlRow>
-              </SettingsSection>
-
-              {#if !hasConnectMcpSlot && selectedMcpKey}
-                <div class="min-w-0">
-                  <StatusIndicator
-                    class="max-w-full wrap-anywhere whitespace-normal!"
-                    tone="healthy"
-                    label={m.connect_mcp_project_scope({
-                      project: selectedMcpKey.project_name || selectedMcpKey.project_id,
-                    })} />
-                </div>
-              {/if}
-            </section>
-
-            {#if hasConnectMcpSlot}
-              <section class="flex min-h-0 min-w-0 flex-col" aria-labelledby="mcp-output-title">
-                <ExtensionSlot
-                  slot="connect:mcp-endpoints"
-                  {capabilities}
-                  props={{ host, apiKey: selectedMcpKey, capabilities }}
-                  class="min-h-0 flex-1" />
-              </section>
-            {:else}
-              <section class="flex min-h-0 min-w-0 flex-col gap-4" aria-labelledby="mcp-output-title">
-                <div class="flex flex-col gap-1 border-b pb-3">
-                  <div class="flex items-center justify-between gap-2">
-                    <span class="text-xs font-medium text-muted-foreground">
-                      {m.connect_mcp_endpoint_url_label()}
-                    </span>
-                    <a
-                      href={resolve(adminPath('logs') + '?tab=platform-errors&domain=mcp')}
-                      class="text-xs text-primary underline underline-offset-2">
-                      {m.observation_platform_errors()}
-                    </a>
-                  </div>
-                  <TechnicalValue value={builtinMcpUrl} copyable />
-                </div>
-
-                <div class="flex shrink-0 flex-wrap items-center justify-between gap-4">
-                  <h2 id="mcp-output-title" class="route-section-title font-structural">
-                    {m.connect_mcp_config_heading()}
-                  </h2>
-                  <Button onclick={copyGeneratedMcpSnippet} disabled={!selectedMcpKey}>
-                    <ClipboardCopyIcon data-icon="inline-start" />{mcpSnippetFormat === 'json'
-                      ? m.connect_mcp_copy_json()
-                      : m.connect_mcp_copy_curl()}
-                  </Button>
-                </div>
-
-                <Tabs.Root bind:value={mcpSnippetFormat} class="min-h-0 flex-1">
-                  <Tabs.List class="shrink-0" aria-label={m.connect_mcp_config_heading()}>
-                    <Tabs.Trigger value="json">{m.connect_mcp_snippet_json_tab()}</Tabs.Trigger>
-                    <Tabs.Trigger value="curl">{m.connect_mcp_snippet_curl_tab()}</Tabs.Trigger>
-                  </Tabs.List>
-                  <Tabs.Content value={mcpSnippetFormat} class="mt-3 min-h-0 data-active:flex data-active:flex-col">
-                    <pre class="route-code-plane min-h-96 flex-1">{generatedMcpSnippet}</pre>
-                  </Tabs.Content>
-                </Tabs.Root>
-              </section>
-            {/if}
-          </div>
-        {/if}
-      </Tabs.Content>
-    </Tabs.Root>
-  {/if}
+    {/if}
+  </Tabs.Root>
 </RoutePage>
 
 <style>
 @layer components {
-  section :global(.route-code-plane) {
+  :global(.route-tabbed .route-code-plane) {
     max-height: 32rem;
     overflow: auto;
     border: 1px solid var(--border);

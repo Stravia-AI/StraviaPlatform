@@ -1,8 +1,11 @@
 ---
-status: accepted
+status: superseded
+superseded_by: 0116-replace-inbound-mcp-with-cli.md
 ---
 
 # Keep the MCP tool server independent of Web Access
+
+> **已取代**：[ADR-0116](0116-replace-inbound-mcp-with-cli.md) 选择独立 CLI 和 HTTP 工具目录取代入站 MCP。Server 和 Desktop 均已停用 `/mcp`，不保留兼容入口。平台工具、透明注入和 Stravia 主动连接外部 MCP 的能力不随入站服务移除。
 
 ## 背景与决策
 

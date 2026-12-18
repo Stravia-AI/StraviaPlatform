@@ -309,6 +309,14 @@ mod tests {
             snapshot.json::<serde_json::Value>().await?["status"],
             "starting"
         );
+        for path in ["/mcp", "/mcp/server/demo"] {
+            let response = client
+                .post(format!("{base}{path}"))
+                .header("host", "allowed.test")
+                .send()
+                .await?;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        }
         let catalog = format!("{base}/omp/models");
         assert_eq!(
             client.get(&catalog).send().await?.status(),
@@ -320,7 +328,6 @@ mod tests {
             "/v1/responses",
             "/codex/models",
             "/antigravity/models",
-            "/mcp",
         ] {
             let response = client
                 .post(format!("{base}{path}"))

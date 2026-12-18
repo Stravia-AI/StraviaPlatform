@@ -953,17 +953,17 @@ async fn media_generation_runtime_respects_per_project_overrides_and_routes() ->
     assert!(cfg_default.speech.enabled);
     assert!(!cfg_b.speech.enabled);
 
-    // Verify StraviaGenerate MCP tool reflects per-project effective availability & schema.
+    // Verify StraviaGenerate public tool reflects per-project effective availability & schema.
     let generate_tool = gw
-        .mcp_registry()
+        .public_tool_registry()
         .internal_tools()
         .into_iter()
         .find(|tool| tool.name() == "StraviaGenerate")
-        .expect("StraviaGenerate MCP tool");
-    let ctx_default = stravia_core::mcp::McpContext::new(key_default.id.clone())
+        .expect("StraviaGenerate public tool");
+    let ctx_default = stravia_core::public_tools::ToolContext::new(key_default.id.clone())
         .with_project_id(DEFAULT_PROJECT_ID.to_owned());
-    let ctx_b =
-        stravia_core::mcp::McpContext::new(key_b.id.clone()).with_project_id(project_b.clone());
+    let ctx_b = stravia_core::public_tools::ToolContext::new(key_b.id.clone())
+        .with_project_id(project_b.clone());
     assert!(generate_tool.available(&ctx_default).await?);
     assert!(!generate_tool.available(&ctx_b).await?);
 
@@ -1019,17 +1019,17 @@ async fn web_search_and_public_read_fetch_policy_hook_receive_exact_project_id()
         })
     );
 
-    // Invoke StraviaRead via MCP tool seam on a public URL for Project B's key — even with Global Web Search OFF,
+    // Invoke StraviaRead via public tool seam on a public URL for Project B's key — even with Global Web Search OFF,
     // Project B has networking enabled so PublicReadFetchPolicyHook MUST be called with exact project_id.
     let read_tool = gw
-        .mcp_registry()
+        .public_tool_registry()
         .internal_tools()
         .into_iter()
         .find(|tool| tool.name() == "StraviaRead")
-        .expect("StraviaRead MCP tool");
+        .expect("StraviaRead public tool");
 
-    let ctx_b =
-        stravia_core::mcp::McpContext::new(key_b.id.clone()).with_project_id(project_b.clone());
+    let ctx_b = stravia_core::public_tools::ToolContext::new(key_b.id.clone())
+        .with_project_id(project_b.clone());
     let output_b = read_tool
         .call(json!({ "path": "https://example.com/project-b" }), &ctx_b)
         .await;
@@ -1054,7 +1054,7 @@ async fn web_search_and_public_read_fetch_policy_hook_receive_exact_project_id()
     }
 
     // Calling StraviaRead for Default project's key (where web_search is still OFF) is rejected before fetch policy.
-    let ctx_default = stravia_core::mcp::McpContext::new(key_default.id.clone())
+    let ctx_default = stravia_core::public_tools::ToolContext::new(key_default.id.clone())
         .with_project_id(DEFAULT_PROJECT_ID.to_owned());
     let output_default = read_tool
         .call(

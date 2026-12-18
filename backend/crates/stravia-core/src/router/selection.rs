@@ -1782,6 +1782,14 @@ mod tests {
             self.delegate.stats_by_api_key(window, project_id).await
         }
 
+        async fn stats_by_source(
+            &self,
+            window: crate::db::models::StatsWindow,
+            project_id: Option<&str>,
+        ) -> anyhow::Result<Vec<crate::db::models::UsageSourceStats>> {
+            self.delegate.stats_by_source(window, project_id).await
+        }
+
         async fn stats_by_project(
             &self,
             window: crate::db::models::StatsWindow,

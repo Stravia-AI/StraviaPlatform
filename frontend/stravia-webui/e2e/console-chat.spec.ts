@@ -40,7 +40,6 @@ const key = {
   allow_all_models: false,
   model_ids: ['console-model'],
   rpm_limit: null,
-  mcp_access_enabled: false,
   transparent_injection_enabled: false,
   transparent_injections: [],
   created_at: '2026-01-01T00:00:00Z',

@@ -93,7 +93,7 @@ impl TestFixtureAdmin<'_> {
         }
         if key == "artifact_settings" {
             let settings: crate::agent::artifact::ArtifactSettings = serde_json::from_str(value)?;
-            settings.validate_for_save()?;
+            settings.validate()?;
             let store = self
                 .gw
                 .artifact_store()
@@ -815,7 +815,7 @@ impl TestFixtureAdmin<'_> {
             .storage
             .api_keys()
             .ok_or_else(|| anyhow::anyhow!("api_keys store unavailable"))?
-            .create(input)
+            .create(None, input)
             .await?;
         self.gw
             .principal_admission

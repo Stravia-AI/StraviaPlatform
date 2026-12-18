@@ -149,11 +149,14 @@ impl RedactionHost for SettingsHost {
         &self,
         principal: &Principal,
     ) -> Result<RedactionPolicy, RedactionError> {
+        if let Some((_, project)) = principal.cli_identity() {
+            return self.policy_for_project(project).await;
+        }
         let Some(auth) = self.storage.auth() else {
             return read_policy(&self.storage, &self.retention).await;
         };
         let record = auth
-            .find_api_key_by_id(principal.api_key_id())
+            .find_api_key_by_id(principal.api_key_id().ok_or(RedactionError::Storage)?)
             .await
             .map_err(|error| {
                 tracing::warn!(

@@ -242,12 +242,7 @@ async fn antigravity_real_wasm_inference_matches_inference_capture() -> anyhow::
     assert_eq!(fields.len(), expected.len());
     for ((name, value), expected) in fields.iter().zip(expected) {
         assert_eq!(*name, expected["name"].as_str().unwrap());
-        // The historical fixture still supplies the transport baseline, not the CLI version.
-        let expected_value = if *name == "User-Agent" {
-            "antigravity/cli/1.5.30 (aidev_client; os_type=linux; arch=amd64; cl=1042669935; auth_method=consumer; datacollection_opt_in=false; host_path=unknown/unknown)"
-        } else {
-            expected["value"].as_str().unwrap()
-        };
+        let expected_value = expected["value"].as_str().unwrap();
         if expected_value != "<redacted>" {
             assert_eq!(*value, expected_value);
         }
@@ -278,16 +273,68 @@ async fn antigravity_real_wasm_inference_matches_inference_capture() -> anyhow::
 #[tokio::test]
 async fn antigravity_native_tool_feedback_buffered_suggests_declared_caller_tool()
 -> anyhow::Result<()> {
-    native_tool_feedback_case(false, "read_file").await
+    native_tool_feedback_case(false, "read_file", false).await
 }
 
 #[tokio::test]
 async fn antigravity_native_tool_feedback_streaming_does_not_invent_caller_tool()
 -> anyhow::Result<()> {
-    native_tool_feedback_case(true, "lookup").await
+    native_tool_feedback_case(true, "lookup", false).await
 }
 
-async fn native_tool_feedback_case(stream: bool, caller_tool: &str) -> anyhow::Result<()> {
+#[tokio::test]
+async fn antigravity_business_login_and_streaming_feedback_use_the_licensed_region()
+-> anyhow::Result<()> {
+    native_tool_feedback_case(true, "read_file", true).await
+}
+
+async fn business_provider(
+    gateway: &Gateway,
+) -> anyhow::Result<stravia_core::db::models::Provider> {
+    let base_url = "https://businessaicode.googleapis.com";
+    let session = gateway
+        .admin()
+        .init_oauth_session_with_refresh_token(
+            AuthSessionCandidate {
+                vendor_id: "antigravity".into(),
+                channel: "business".into(),
+                provider_id: None,
+                base_url: base_url.into(),
+                protocol: Some("google-gemini".into()),
+                options: Default::default(),
+                credentials: Default::default(),
+                proxy_mode: "none".into(),
+            },
+            "synthetic-refresh team".into(),
+        )
+        .await?;
+    gateway
+        .admin()
+        .create_provider_with_oauth_session(
+            &session.session_id,
+            CreateProvider {
+                name: Some("Antigravity Business".into()),
+                source: ProviderSourceInput::Custom {
+                    vendor: "antigravity".into(),
+                    channel: "business".into(),
+                    protocol: Some("google-gemini".into()),
+                    base_url: base_url.into(),
+                    models_source: None,
+                    static_models: None,
+                },
+                credential: ProviderCredentialInput::None,
+                vendor_options: Default::default(),
+                proxy_mode: "none".into(),
+            },
+        )
+        .await
+}
+
+async fn native_tool_feedback_case(
+    stream: bool,
+    caller_tool: &str,
+    business: bool,
+) -> anyhow::Result<()> {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     const NATIVE_CALL_ID: &str = "call_native_read_only";
@@ -295,7 +342,26 @@ async fn native_tool_feedback_case(stream: bool, caller_tool: &str) -> anyhow::R
     const FINAL_TEXT: &str = "Continued without native file access.";
 
     let requests = AtomicUsize::new(0);
-    let server = local_tls_server(2, move |_| {
+    let server = local_tls_server(if business { 5 } else { 2 }, move |request| {
+        if business {
+            match request.path.as_str() {
+                "/token" => {
+                    let form: BTreeMap<_,_> = url::form_urlencoded::parse(&request.body).into_owned().collect();
+                    assert_eq!(form["refresh_token"], "synthetic-refresh");
+                    assert!(!form["scope"].contains("/auth/aicode"));
+                    return LocalResponse::json(json!({"access_token":"synthetic-access","expires_in":3600}));
+                }
+                "/oauth2/v2/userinfo" => return LocalResponse::json(json!({"id":"test-account"})),
+                "/v1beta:fetchLicenses" => {
+                    assert_eq!(request.headers["host"], "businessaicode.googleapis.com");
+                    return LocalResponse::json(json!({"licenses":[
+                        {"projectId":"other","location":"global","userTier":"other-tier"},
+                        {"projectId":"team","location":"us","userTier":"ws-gemini-teams-standard-tier"}
+                    ]}));
+                }
+                _ => assert_eq!(request.headers["host"],"businessaicode.us.rep.googleapis.com"),
+            }
+        }
         let part = if requests.fetch_add(1, Ordering::Relaxed) == 0 {
             json!({"functionCall": {
                 "id": NATIVE_CALL_ID, "name": "read_file", "args": {"path": NATIVE_PATH}
@@ -303,9 +369,10 @@ async fn native_tool_feedback_case(stream: bool, caller_tool: &str) -> anyhow::R
         } else {
             json!({"text": FINAL_TEXT})
         };
-        let event = json!({"response": {"candidates": [{
+        let event = json!({"candidates": [{
             "index": 0, "content": {"role": "model", "parts": [part]}, "finishReason": "STOP"
-        }]}});
+        }]});
+        let event = if business { event } else { json!({"response": event}) };
         LocalResponse {
             status: "200 OK",
             content_type: "text/event-stream",
@@ -322,7 +389,11 @@ async fn native_tool_feedback_case(stream: bool, caller_tool: &str) -> anyhow::R
         Arc::new(stravia_core::storage::SqliteStorage::from_pool(pool)),
     )
     .await?;
-    let provider = synthetic_oauth_provider(&gateway, "antigravity", false).await?;
+    let provider = if business {
+        business_provider(&gateway).await?
+    } else {
+        synthetic_oauth_provider(&gateway, "antigravity", false).await?
+    };
     let model = "gemini-2.5-pro";
     gateway
         .admin()
@@ -436,15 +507,43 @@ async fn native_tool_feedback_case(stream: bool, caller_tool: &str) -> anyhow::R
     );
 
     let observed = with_real_time_limit(server.task).await???;
-    let [initial, follow_up] = observed.as_slice() else {
+    let calls = if business {
+        &observed[3..]
+    } else {
+        observed.as_slice()
+    };
+    let [initial, follow_up] = calls else {
         panic!("expected the initial inference and one hidden follow-up");
     };
     for request in [initial, follow_up] {
         assert_eq!(request.method, "POST");
-        assert_eq!(request.path, "/v1internal:streamGenerateContent?alt=sse");
+        if business {
+            assert_eq!(
+                request.path,
+                "/v1beta/projects/team/locations/us:streamGenerateContent?alt=sse"
+            );
+            assert_eq!(request.headers["x-goog-user-project"], "team");
+            assert_eq!(request.headers["x-aicode-account-track"], "business");
+        } else {
+            assert_eq!(request.path, "/v1internal:streamGenerateContent?alt=sse");
+        }
+    }
+    if business {
+        for key in ["x-aicode-prompt-id", "x-aicode-trajectory-id"] {
+            assert_eq!(initial.headers[key], follow_up.headers[key]);
+        }
+        assert_ne!(
+            initial.headers["x-aicode-request-id"],
+            follow_up.headers["x-aicode-request-id"]
+        );
     }
     let initial: Value = serde_json::from_slice(&initial.body)?;
-    let declarations = initial["request"]["tools"][0]["functionDeclarations"]
+    let initial = if business {
+        &initial
+    } else {
+        &initial["request"]
+    };
+    let declarations = initial["tools"][0]["functionDeclarations"]
         .as_array()
         .context("upstream function declarations")?;
     assert!(declarations.iter().any(|decl| decl["name"] == "read_file"));
@@ -456,7 +555,12 @@ async fn native_tool_feedback_case(stream: bool, caller_tool: &str) -> anyhow::R
     );
 
     let follow_up: Value = serde_json::from_slice(&follow_up.body)?;
-    let mut tool_parts = follow_up["request"]["contents"]
+    let follow_up = if business {
+        &follow_up
+    } else {
+        &follow_up["request"]
+    };
+    let mut tool_parts = follow_up["contents"]
         .as_array()
         .context("follow-up contents")?
         .iter()

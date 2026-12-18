@@ -44,6 +44,19 @@ pub(crate) struct Selection<'a> {
     pub max_output_tokens: Option<i32>,
 }
 
+// Business 的 ModelProvider 使用短枚举名；个人目录还会返回数字或带前缀的名字。
+pub(super) fn anthropic(model: &Value) -> bool {
+    model.as_i64() == Some(3)
+        || matches!(
+            model.as_str(),
+            Some("MODEL_PROVIDER_ANTHROPIC" | "ANTHROPIC")
+        )
+}
+
+pub(super) fn google(model: &Value) -> bool {
+    model.as_i64() == Some(4) || matches!(model.as_str(), Some("MODEL_PROVIDER_GOOGLE" | "GOOGLE"))
+}
+
 pub(crate) fn user_facing_slug(id: &str) -> &str {
     // 官方 CLI 1.5.20 cli/backend/backend.map.init.0 的 5 条显示别名；显示别名不能替换请求身份。
     match id {

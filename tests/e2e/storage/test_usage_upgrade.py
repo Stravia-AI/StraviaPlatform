@@ -121,7 +121,7 @@ def assert_retained_contract(env, actual):
         "avg_output_tps": None,
     }]
     assert actual["api-keys"] == [{
-        **historical_money("api-keys"),
+        **historical_money("api-keys"), "owner_user_id": None,
         "api_key_id": "deleted-key", "deleted": True, "api_key_name": "Old Key",
         "request_count": 2, "total_input_tokens": 8, "total_output_tokens": 0,
         "cache_read_tokens": 2, "cache_write_tokens": None, "reasoning_tokens": None,
@@ -361,7 +361,7 @@ def assert_classification_contract(env, actual):
         "avg_duration_ms": 100, "avg_output_tps": 40,
     }]
     assert actual["api-keys"] == [{
-        **historical_money("api-keys"),
+        **historical_money("api-keys"), "owner_user_id": None,
         "api_key_id": "key-1", "deleted": True, "api_key_name": "Key One",
         "request_count": 3, "total_input_tokens": 8, "total_output_tokens": 4,
         "cache_read_tokens": 2, "cache_write_tokens": 1, "reasoning_tokens": 0,
@@ -390,7 +390,7 @@ def assert_classification_contract(env, actual):
         "avg_duration_ms": 300, "avg_output_tps": 10,
     }]
     assert stats(env, "api-keys", start_at=4500000, end_at=5400000) == [{
-        **historical_money("api-keys"),
+        **historical_money("api-keys"), "owner_user_id": None,
         "api_key_id": "key-1", "deleted": True, "api_key_name": "Key One",
         "request_count": 1, "total_input_tokens": 6, "total_output_tokens": 3,
         "cache_read_tokens": 1, "cache_write_tokens": None, "reasoning_tokens": None,

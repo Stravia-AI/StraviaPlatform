@@ -60,7 +60,7 @@ CREATE TABLE api_keys (
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 , transparent_injection_enabled INTEGER NOT NULL DEFAULT 0, rpm_limit INTEGER CHECK (rpm_limit IS NULL OR rpm_limit > 0), spend_limit_nanos INTEGER
-    CHECK (spend_limit_nanos IS NULL OR spend_limit_nanos > 0), project_id TEXT REFERENCES projects(id) ON DELETE RESTRICT, history_recall_enabled INTEGER NOT NULL DEFAULT 0);
+    CHECK (spend_limit_nanos IS NULL OR spend_limit_nanos > 0), project_id TEXT REFERENCES projects(id) ON DELETE RESTRICT, history_recall_enabled INTEGER NOT NULL DEFAULT 0, owner_user_id TEXT);
 
 CREATE TABLE artifact_download_grants (
     token_hash TEXT PRIMARY KEY,
@@ -109,6 +109,20 @@ CREATE TABLE audio_transcript_derivatives (
     PRIMARY KEY (source_artifact_id, stt_route_id, params_hash)
 );
 
+CREATE TABLE cli_grants (
+    id TEXT PRIMARY KEY NOT NULL,
+    auth_mode TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    credential_revision INTEGER NOT NULL,
+    default_project_id TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    code_challenge TEXT,
+    redirect_uri TEXT,
+    expires_at INTEGER NOT NULL,
+    revoked_at INTEGER, refresh_hash TEXT, issued_at INTEGER, access_expires_at INTEGER,
+    CHECK ((code_challenge IS NULL) = (redirect_uri IS NULL))
+);
+
 CREATE TABLE content_gc (
     content_id INTEGER PRIMARY KEY REFERENCES contents(id) ON DELETE CASCADE
 );
@@ -148,6 +162,11 @@ tool_id TEXT NOT NULL DEFAULT '',
 latest_input INTEGER NOT NULL DEFAULT 0,
 last_reused_at INTEGER NOT NULL,
 PRIMARY KEY (marker, interaction_id, source_type, tool_id, latest_input)
+);
+
+CREATE TABLE deleted_personal_key_owners (
+    api_key_id TEXT PRIMARY KEY NOT NULL,
+    owner_user_id TEXT NOT NULL
 );
 
 CREATE TABLE history_marker_contents (
@@ -265,7 +284,7 @@ CREATE TABLE interaction_observations (
     last_active_at INTEGER NOT NULL,
     observation_gap INTEGER NOT NULL DEFAULT 0,
     last_event_sequence INTEGER NOT NULL DEFAULT 0,
-    input_sequence BIGINT, project_id TEXT, project_name TEXT);
+    input_sequence BIGINT, project_id TEXT, project_name TEXT, cli_user_id TEXT);
 
 CREATE TABLE "media_derivatives" (
     principal              TEXT NOT NULL,
@@ -986,6 +1005,21 @@ CREATE TABLE turn_nodes (
         ON DELETE NO ACTION DEFERRABLE INITIALLY DEFERRED
 );
 
+CREATE TABLE user_rpm_limits (
+    user_id TEXT PRIMARY KEY NOT NULL,
+    rpm_limit INTEGER CHECK (rpm_limit > 0 AND rpm_limit <= 2147483647)
+);
+
+CREATE TABLE user_spend (
+    user_id TEXT PRIMARY KEY NOT NULL,
+    spend_limit_nanos BIGINT CHECK (spend_limit_nanos IS NULL OR spend_limit_nanos > 0),
+    spent_custom_nanos BIGINT NOT NULL DEFAULT 0,
+    spent_usd_unconverted_nanos BIGINT NOT NULL DEFAULT 0,
+    reset_at TEXT,
+    reset_policy TEXT,
+    next_reset_at BIGINT
+);
+
 CREATE TABLE vendor_atomic_boundary_facts (
     node_id TEXT PRIMARY KEY,
     principal TEXT NOT NULL,
@@ -1359,6 +1393,10 @@ CREATE TABLE workers (
     updated_at        INTEGER NOT NULL
 );
 
+CREATE INDEX cli_grants_expiry ON cli_grants (expires_at);
+
+CREATE UNIQUE INDEX cli_grants_refresh ON cli_grants (refresh_hash) WHERE refresh_hash IS NOT NULL;
+
 CREATE INDEX credential_mapping_reuses_interaction_idx
     ON credential_mapping_reuses(interaction_id);
 
@@ -1715,6 +1753,11 @@ CREATE INDEX vendor_atomic_journal_pins_lease_idx ON vendor_atomic_journal_pins(
 
 CREATE INDEX vendor_atomic_lineages_created_idx ON vendor_atomic_lineages(created_at_ms);
 
+CREATE VIEW personal_key_owners AS
+SELECT id AS api_key_id, owner_user_id FROM api_keys WHERE owner_user_id IS NOT NULL
+UNION ALL
+SELECT api_key_id, owner_user_id FROM deleted_personal_key_owners;
+
 CREATE VIEW stats_model_breakdown_attempt_source AS
 WITH filters(kind) AS (VALUES ('backend'), ('api_key'), ('project')),
      models(kind) AS (VALUES ('upstream'), ('route'))
@@ -1849,23 +1892,24 @@ WITH dimensions(kind) AS (VALUES ('global'), ('model'), ('api_key'), ('project_k
 SELECT
     'attempt' AS source_kind,
     a.id AS source_id,
-    CASE d.kind WHEN 'project_key' THEN 'project_api_key:' || a.project_id
+    CASE d.kind WHEN 'api_key' THEN CASE WHEN a.cli_user_id IS NULL THEN 'api_key' ELSE 'cli' END
+        WHEN 'project_key' THEN (CASE WHEN a.cli_user_id IS NULL THEN 'project_api_key:' ELSE 'project_cli:' END) || a.project_id
         ELSE d.kind END AS scope,
     CASE d.kind WHEN 'global' THEN '' WHEN 'model' THEN a.route_id
         WHEN 'project' THEN a.project_id
         WHEN 'provider' THEN a.provider_id WHEN 'worker' THEN a.worker_id
-        ELSE COALESCE(a.api_key_id, '') END AS identity,
+        ELSE COALESCE(a.cli_user_id, a.api_key_id, '') END AS identity,
     (a.started_at / 900000) * 900000 AS bucket_start,
     CASE d.kind WHEN 'global' THEN NULL WHEN 'model' THEN NULLIF(a.route_id, '')
         WHEN 'project' THEN a.project_id
         WHEN 'provider' THEN NULLIF(a.provider_id, '') WHEN 'worker' THEN NULLIF(a.worker_id, '')
-        ELSE a.api_key_id END AS entity_id,
+        ELSE COALESCE(a.cli_user_id, a.api_key_id) END AS entity_id,
     CASE d.kind WHEN 'global' THEN '' WHEN 'model' THEN COALESCE(NULLIF(a.model_display_name, ''), a.route_id)
         WHEN 'project' THEN COALESCE(NULLIF(a.project_name, ''),
             (SELECT p.name FROM projects p WHERE p.id = a.project_id), a.project_id)
         WHEN 'provider' THEN COALESCE(NULLIF(a.provider_name, ''), a.provider_id)
         WHEN 'worker' THEN COALESCE(NULLIF(a.worker_name, ''), a.worker_id)
-        ELSE COALESCE(NULLIF(a.api_key_name, ''), a.api_key_id, 'Unknown API Key') END AS label,
+        ELSE COALESCE(a.cli_user_id, NULLIF(a.api_key_name, ''), a.api_key_id, 'Unknown API Key') END AS label,
     0 AS request_count,
     0 AS terminal_request_count,
     0 AS failed_request_count,
@@ -1916,7 +1960,7 @@ FROM (
         a.cache_read_tokens, a.cache_write_tokens, a.reasoning_tokens, a.cost_custom_nanos, a.cost_usd_nanos,
         a.cost_basis, a.billing_custom_nanos, a.billing_usd_nanos, a.billing_state, a.image_count,
         a.input_characters, a.audio_duration_ms, COALESCE(NULLIF(a.project_id, ''), mt.project_id) AS project_id,
-        mt.project_name, mt.api_key_id, mt.api_key_name, mt.route_id, mt.started_at, mt.model_display_name,
+        i.cli_user_id, mt.project_name, mt.api_key_id, mt.api_key_name, mt.route_id, mt.started_at, mt.model_display_name,
         COALESCE(
         a.route_purpose,
         mt.route_purpose,
@@ -1930,6 +1974,7 @@ FROM (
     ) AS effective_purpose
     FROM target_attempt_observations a
     JOIN model_turn_observations mt ON mt.id = a.model_turn_id
+    LEFT JOIN interaction_observations i ON i.id = mt.interaction_id
 ) a
 CROSS JOIN dimensions d
 WHERE (d.kind NOT IN ('project', 'project_key') OR a.project_id <> '')
@@ -2031,17 +2076,18 @@ FROM (
 ) AS facts;
 
 CREATE VIEW stats_usage_run_source AS
-WITH dimensions(kind) AS (VALUES ('global'), ('api_key'), ('project'))
+WITH dimensions(kind) AS (VALUES ('global'), ('api_key'), ('project'), ('cli'), ('project_cli'))
 SELECT
     'run' AS source_kind,
     r.id AS source_id,
-    d.kind AS scope,
-    CASE d.kind WHEN 'global' THEN '' WHEN 'api_key' THEN r.api_key_id ELSE r.project_id END AS identity,
+    CASE WHEN d.kind = 'project_cli' THEN 'project_cli:' || r.project_id ELSE d.kind END AS scope,
+    CASE d.kind WHEN 'global' THEN '' WHEN 'api_key' THEN r.api_key_id WHEN 'project' THEN r.project_id ELSE r.cli_user_id END AS identity,
     (r.started_at / 900000) * 900000 AS bucket_start,
-    CASE d.kind WHEN 'api_key' THEN r.api_key_id WHEN 'project' THEN r.project_id END AS entity_id,
+    CASE d.kind WHEN 'api_key' THEN r.api_key_id WHEN 'project' THEN r.project_id ELSE r.cli_user_id END AS entity_id,
     CASE d.kind WHEN 'global' THEN '' WHEN 'api_key' THEN COALESCE(NULLIF(r.api_key_name, ''), r.api_key_id)
+        WHEN 'cli' THEN r.cli_user_id WHEN 'project_cli' THEN r.cli_user_id
         ELSE COALESCE(NULLIF(r.project_name, ''), (SELECT p.name FROM projects p WHERE p.id = r.project_id), r.project_id) END AS label,
-    CASE WHEN d.kind = 'global' THEN 1 ELSE 0 END AS request_count,
+    CASE WHEN d.kind = 'global' OR r.cli_user_id IS NOT NULL THEN 1 ELSE 0 END AS request_count,
     r.terminal_request_count AS terminal_request_count,
     CASE WHEN r.status = 'failed' THEN r.terminal_request_count ELSE 0 END AS failed_request_count,
     r.recovered_request_count,
@@ -2086,7 +2132,7 @@ SELECT
     0 AS audio_duration_known_count,
     0 AS tps_excluded_attempt_count
 FROM (
-    SELECT r.id, r.started_at, i.api_key_id, i.api_key_name, i.project_id, i.project_name,
+    SELECT r.id, r.started_at, i.cli_user_id, i.api_key_id, i.api_key_name, i.project_id, i.project_name,
         -- 未结束时两项恢复指标必为零，不展开恢复证据子查询。
         CASE WHEN r.finished_at IS NULL THEN 0 ELSE recovery.recovered_request_count END AS recovered_request_count,
         CASE WHEN r.finished_at IS NULL THEN 0 ELSE recovery.recovery_known_request_count END AS recovery_known_request_count,
@@ -2105,7 +2151,7 @@ FROM (
     GROUP BY r.id
 ) r
 CROSS JOIN dimensions d
-WHERE d.kind = 'global' OR (r.terminal_request_count = 1 AND (
+WHERE d.kind = 'global' OR (r.cli_user_id IS NOT NULL AND d.kind IN ('cli','project_cli','project')) OR (r.terminal_request_count = 1 AND (
     (d.kind = 'api_key' AND r.api_key_id <> '') OR (d.kind = 'project' AND r.project_id <> '')
 ))
 UNION ALL
@@ -2233,8 +2279,10 @@ SELECT
     0 AS audio_duration_known_count,
     0 AS tps_excluded_attempt_count
 FROM model_turn_observations t
+LEFT JOIN interaction_observations i ON i.id = t.interaction_id
 CROSS JOIN dimensions d
-WHERE (d.kind NOT IN ('project', 'project_key') OR t.project_id <> '');
+WHERE (d.kind NOT IN ('project', 'project_key') OR t.project_id <> '')
+  AND (i.cli_user_id IS NULL OR d.kind NOT IN ('api_key','project_key','project'));
 
 CREATE TRIGGER api_key_spend_credit_insert AFTER INSERT ON target_attempt_observations
 WHEN NEW.billing_state = 'charged'
@@ -2562,6 +2610,12 @@ BEGIN SELECT RAISE(ABORT, 'invalid boolean value'); END;
 CREATE TRIGGER rejected_request_observations_boolean_update BEFORE UPDATE ON rejected_request_observations
 WHEN (typeof(NEW.debug_enabled) <> 'integer' OR NEW.debug_enabled NOT IN (0, 1))
 BEGIN SELECT RAISE(ABORT, 'invalid boolean value'); END;
+
+CREATE TRIGGER retain_personal_key_owner AFTER DELETE ON api_keys
+WHEN OLD.owner_user_id IS NOT NULL
+BEGIN
+    INSERT INTO deleted_personal_key_owners VALUES (OLD.id, OLD.owner_user_id);
+END;
 
 CREATE TRIGGER retain_terminal_tool_execution AFTER UPDATE OF execution_state ON history_markers
 WHEN OLD.execution_state IN ('pending','running') AND NEW.execution_state IN ('completed','failed','interrupted')
@@ -3620,6 +3674,36 @@ BEGIN
     WHERE OLD.parent_pk IS NOT NULL
       AND EXISTS (SELECT 1 FROM turn_nodes WHERE node_pk = OLD.parent_pk)
       AND NOT EXISTS (SELECT 1 FROM turn_nodes WHERE parent_pk = OLD.parent_pk);
+END;
+
+CREATE TRIGGER user_spend_credit_insert AFTER INSERT ON target_attempt_observations
+WHEN NEW.billing_state = 'charged'
+BEGIN
+    INSERT INTO user_spend(user_id, spent_custom_nanos, spent_usd_unconverted_nanos)
+    SELECT COALESCE(i.cli_user_id, o.owner_user_id), COALESCE(NEW.billing_custom_nanos, 0),
+        CASE WHEN NEW.billing_custom_nanos IS NULL THEN COALESCE(NEW.billing_usd_nanos, 0) ELSE 0 END
+    FROM model_turn_observations t
+    LEFT JOIN interaction_observations i ON i.id = t.interaction_id
+    LEFT JOIN personal_key_owners o ON o.api_key_id = t.api_key_id
+    WHERE t.id = NEW.model_turn_id AND COALESCE(i.cli_user_id, o.owner_user_id) IS NOT NULL
+    ON CONFLICT(user_id) DO UPDATE SET
+        spent_custom_nanos = user_spend.spent_custom_nanos + excluded.spent_custom_nanos,
+        spent_usd_unconverted_nanos = user_spend.spent_usd_unconverted_nanos + excluded.spent_usd_unconverted_nanos;
+END;
+
+CREATE TRIGGER user_spend_credit_update AFTER UPDATE OF billing_state ON target_attempt_observations
+WHEN NEW.billing_state = 'charged' AND OLD.billing_state IS NOT 'charged'
+BEGIN
+    INSERT INTO user_spend(user_id, spent_custom_nanos, spent_usd_unconverted_nanos)
+    SELECT COALESCE(i.cli_user_id, o.owner_user_id), COALESCE(NEW.billing_custom_nanos, 0),
+        CASE WHEN NEW.billing_custom_nanos IS NULL THEN COALESCE(NEW.billing_usd_nanos, 0) ELSE 0 END
+    FROM model_turn_observations t
+    LEFT JOIN interaction_observations i ON i.id = t.interaction_id
+    LEFT JOIN personal_key_owners o ON o.api_key_id = t.api_key_id
+    WHERE t.id = NEW.model_turn_id AND COALESCE(i.cli_user_id, o.owner_user_id) IS NOT NULL
+    ON CONFLICT(user_id) DO UPDATE SET
+        spent_custom_nanos = user_spend.spent_custom_nanos + excluded.spent_custom_nanos,
+        spent_usd_unconverted_nanos = user_spend.spent_usd_unconverted_nanos + excluded.spent_usd_unconverted_nanos;
 END;
 
 CREATE TRIGGER web_providers_boolean_insert BEFORE INSERT ON web_providers

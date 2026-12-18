@@ -1,4 +1,4 @@
-//! Execution policy extension seam for inference, MCP, and platform capabilities.
+//! Execution policy extension seam for inference and platform capabilities.
 //!
 //! Community Edition installs [`AllowAllPolicyResolver`], which imposes no extra
 //! restrictions beyond existing API key, route, spend, and RPM rules. Commercial
@@ -20,7 +20,6 @@ pub struct CapabilityOverrides {
     pub web_search: Option<bool>,
     pub media_understanding: Option<bool>,
     pub media_generation: Option<bool>,
-    pub mcp_access: Option<bool>,
 }
 
 /// Effective execution policy resolved for a single authenticated request.
@@ -50,7 +49,6 @@ impl ExecutionPolicy {
             PolicyCapability::WebSearch => overrides.web_search,
             PolicyCapability::MediaUnderstanding => overrides.media_understanding,
             PolicyCapability::MediaGeneration => overrides.media_generation,
-            PolicyCapability::McpAccess => overrides.mcp_access,
         };
         decision != Some(false)
     }
@@ -85,7 +83,6 @@ impl ExecutionPolicy {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PolicyRequestKind {
     Inference,
-    Mcp,
     Capability,
 }
 
@@ -95,7 +92,6 @@ pub enum PolicyCapability {
     WebSearch,
     MediaUnderstanding,
     MediaGeneration,
-    McpAccess,
 }
 
 /// Read-only context supplied to [`PolicyResolver::resolve`].
@@ -116,16 +112,6 @@ impl<'a> PolicyRequestContext<'a> {
             route_name: Some(route_name),
             capability: None,
             kind: PolicyRequestKind::Inference,
-        }
-    }
-
-    pub fn mcp(api_key_id: &'a str, project_id: &'a str) -> Self {
-        Self {
-            api_key_id,
-            project_id,
-            route_name: None,
-            capability: Some(PolicyCapability::McpAccess),
-            kind: PolicyRequestKind::Mcp,
         }
     }
 
@@ -178,6 +164,19 @@ impl PolicyDenial {
 /// Extension trait resolving per-request execution policies.
 #[async_trait]
 pub trait PolicyResolver: Send + Sync {
+    /// 为 OAuth 用户解析项目工具策略。仅支持 Key 的宿主必须显式接入后才允许 CLI 执行。
+    async fn resolve_cli(
+        &self,
+        _user_id: &str,
+        _project_id: &str,
+        _capability: PolicyCapability,
+    ) -> Result<ExecutionPolicy, PolicyDenial> {
+        Err(PolicyDenial::forbidden(
+            "cli_forbidden",
+            "CLI access denied",
+        ))
+    }
+
     async fn resolve(
         &self,
         ctx: &PolicyRequestContext<'_>,
@@ -190,6 +189,15 @@ pub struct AllowAllPolicyResolver;
 
 #[async_trait]
 impl PolicyResolver for AllowAllPolicyResolver {
+    async fn resolve_cli(
+        &self,
+        _user_id: &str,
+        _project_id: &str,
+        _capability: PolicyCapability,
+    ) -> Result<ExecutionPolicy, PolicyDenial> {
+        Ok(ExecutionPolicy::default())
+    }
+
     async fn resolve(
         &self,
         _ctx: &PolicyRequestContext<'_>,
@@ -337,41 +345,6 @@ mod tests {
         let body = to_bytes(response.into_body(), 1024 * 64).await.unwrap();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(json["error"]["code"], "policy_route_denied");
-    }
-
-    #[tokio::test]
-    async fn mcp_fails_closed_when_policy_denies_mcp_access() {
-        let resolver = Arc::new(StaticPolicyResolver {
-            result: Ok(ExecutionPolicy {
-                capability_overrides: Some(CapabilityOverrides {
-                    mcp_access: Some(false),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }),
-        });
-        let (gateway, _key_id, raw_key, _dir) = build_gateway_with_key(Some(resolver)).await;
-        let app = create_router(gateway);
-
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/mcp")
-                    .header(header::AUTHORIZATION, format!("Bearer {raw_key}"))
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(
-                        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(response.status(), StatusCode::FORBIDDEN);
-        let body = to_bytes(response.into_body(), 1024 * 64).await.unwrap();
-        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(json["error"]["code"], "policy_capability_denied");
     }
 
     #[tokio::test]
